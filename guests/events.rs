@@ -7,7 +7,9 @@ pub const BASE: u64 = 32;
 // The Passenger watchdog keeps six pipe pairs alongside epoll, eventfd
 // and Unix sockets. The independently running Passenger core needs another
 // event table's worth of objects. Epoll can address the entire table.
-const N: usize = if crate::link::channel::CORE_THREADS > 1 { 64 }
+// On the R640, both Passenger spawn helpers hit EMFILE with 64 shared objects.
+const N: usize = if crate::link::channel::WORKER_VMS > 0 { 96 }
+    else if crate::link::channel::CORE_THREADS > 1 { 64 }
     else if crate::link::channel::EXEC_THREADS > 2 { 32 } else { 16 };
 pub const FD_LIMIT: u64 = BASE + N as u64;
 
@@ -896,5 +898,18 @@ fn passenger_can_bind_five_simultaneous_named_listeners() {
         assert!(fd >= 0);
         assert_eq!(events.unix_bind(fd as u64, &[b'/', b'a' + i], 0o700), 0);
         assert_eq!(events.unix_listen(fd as u64), 0);
+    }
+}
+
+#[test]
+fn passenger_helpers_can_open_pipes_while_core_holds_sixty_four_objects() {
+    if crate::link::channel::WORKER_VMS == 0 { return; }
+    let mut events = Events::new();
+    for _ in 0..32 { events.pipe(0).unwrap(); }
+    for process in [1, 2] {
+        events.select_process(process).unwrap();
+        let [reader, writer] = events.pipe(CLOEXEC).unwrap();
+        assert!(reader >= 96 && writer > reader);
+        assert!(u64::try_from(writer).unwrap() < crate::files::DIR_FDS.start);
     }
 }
