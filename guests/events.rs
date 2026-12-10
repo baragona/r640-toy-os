@@ -70,6 +70,7 @@ impl Events {
             _ => 0,
         }
     }
+    #[cfg(test)]
     pub fn any_alias(&self, fd: u64) -> bool {
         if !(8..16).contains(&fd) { return false; }
         let mask = 0x0001_0001_0001_0001u64 << (fd - 8 + 4);

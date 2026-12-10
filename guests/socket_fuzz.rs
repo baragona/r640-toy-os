@@ -124,6 +124,17 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [CLOSE, fresh, 0, 0], &[]).0, 0);
 }
 
+fn console_duplicates_belong_to_each_process(service: &mut sockets::Sockets) {
+    use abi::*;
+    let fd = request(service, 0, [FCNTL, 2, 1030, 10], &[]).0;
+    assert_eq!(fd, 10);
+    assert_eq!(request(service, 0, [FCNTL, fd as u64, 1, 0], &[]).0, 1);
+    assert_eq!(request(service, 2, [FCNTL, 1, 0, 10], &[]).0, fd);
+    assert_eq!(request(service, 2, [CLOSE, fd as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [FCNTL, fd as u64, 1, 0], &[]).0, 1);
+    assert_eq!(request(service, 0, [CLOSE, fd as u64, 0, 0], &[]).0, 0);
+}
+
 fn blocking_pipe_read_waits_for_data(service: &mut sockets::Sockets) {
     use abi::*;
     let (result, bytes) = request(service, 0, [PIPE2, 0, 0, 0], &[]);
@@ -279,6 +290,7 @@ fn socket_packets_and_ethernet_frames() {
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
     blocking_pipe_read_waits_for_data(&mut service);
     if link::channel::PREFORK {
+        console_duplicates_belong_to_each_process(&mut service);
         unix_listener_round_trip(&mut service);
         subprocess_exit_wakes_pipe_poll(&mut service, 0);
         subprocess_exit_wakes_pipe_poll(&mut service, THREAD_SLOTS - 1);

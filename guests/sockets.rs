@@ -32,7 +32,7 @@ pub struct Sockets {
     last_file: [u8; 128],
     files: crate::files::Files,
     events: crate::events::Events,
-    console_aliases: [Option<(u64, bool)>; 8],
+    console_aliases: [[Option<(u64, bool)>; 8]; THREAD_SLOTS],
     closed_stdio: [u8; THREAD_SLOTS],
     package_cloexec: [u8; THREAD_SLOTS],
     service_generation: u32,
@@ -111,7 +111,7 @@ impl Sockets {
             last_file: [0; 128],
             files: crate::files::Files::new(),
             events: crate::events::Events::new(),
-            console_aliases: [None; 8],
+            console_aliases: [[None; 8]; THREAD_SLOTS],
             closed_stdio: [0; THREAD_SLOTS],
             package_cloexec: [0; THREAD_SLOTS],
             service_generation: 0,
@@ -233,7 +233,7 @@ impl Sockets {
         }
         self.closed_stdio.fill(0);
         self.package_cloexec.fill(0);
-        self.console_aliases.fill(None);
+        self.console_aliases.fill([None; 8]);
         self.stdio_flags.fill(0);
         self.listener = Listener::Closed;
         self.listener_owners = 0;
@@ -261,6 +261,7 @@ impl Sockets {
             self.files.inherit_descriptors(0, worker);
             self.events.inherit(0, worker)?;
             self.closed_stdio[worker] = self.closed_stdio[0];
+            self.console_aliases[worker] = self.console_aliases[0];
             self.package_cloexec[worker] = self.package_cloexec[0];
             self.listener_owners = (self.listener_owners & !(1 << worker)) | ((self.listener_owners & 1) << worker);
             self.fork_generation = generation;
@@ -283,16 +284,21 @@ impl Sockets {
                 }
             }
             self.package_cloexec[child] = 0;
+            self.console_aliases[child].fill(None);
             self.listener_owners &= !(1 << child);
             if current != 0 {
                 self.package_cloexec[child] = self.package_cloexec[parent];
                 self.files.inherit_descriptors(parent, child);
                 self.events.inherit(parent, child)?;
                 self.closed_stdio[child] = self.closed_stdio[parent];
+                self.console_aliases[child] = self.console_aliases[parent];
                 if self.listener_owners & (1 << parent) != 0 { self.listener_owners |= 1 << child; }
             }
         }
         if (parent_changed || current != self.subprocess_generation) && current & crate::link::channel::EXEC_GENERATION != 0 {
+            for alias in &mut self.console_aliases[child] {
+                if alias.is_some_and(|(_, cloexec)| cloexec) { *alias = None; }
+            }
             self.events.close_on_exec(child)?;
             self.files.select_process(child)?;
             for fd in crate::files::FILE_FD..crate::link::channel::PACKAGE_FD {
@@ -401,7 +407,7 @@ impl Sockets {
         let standard = (fd < 3).then(|| 1u8 << fd);
         let closed = standard.is_some_and(|bit| self.closed_stdio[process] & bit != 0);
         let alias_index = fd.wrapping_sub(CONSOLE_ALIAS_BASE) as usize;
-        let alias = self.console_aliases.get(alias_index).copied().flatten();
+        let alias = self.console_aliases[process].get(alias_index).copied().flatten();
         // Duplicates share stream state. FD_CLOEXEC and close are descriptor-local.
         let fd = if matches!(nr, WRITE | DUP) || (nr == FCNTL && matches!(b, 3 | 4)) {
             alias.map_or(fd, |(stream, _)| stream)
@@ -479,7 +485,7 @@ impl Sockets {
             FCNTL if matches!(b, 0 | 1030) && self.events.pipe_inode(fd).is_some() => {
                 // F_DUPFD and F_DUPFD_CLOEXEC share the open pipe description.
                 if c >= 48 { -22 } else if let Some(target) = (c.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
-                    .find(|&n| self.console_aliases[(n - CONSOLE_ALIAS_BASE) as usize].is_none()
+                    .find(|&n| self.console_aliases[process][(n - CONSOLE_ALIAS_BASE) as usize].is_none()
                         && self.events.pipe_inode(n).is_none()) {
                     let result = self.events.redirect_pipe(fd, target);
                     if result >= 0 && b == 1030 { self.events.fcntl(target, 2, 1); }
@@ -735,17 +741,21 @@ impl Sockets {
                     Err(e) => e,
                 }
             }
-            DUP if !SSH && !crate::link::channel::SQL_RECOVERY_TEST && matches!(fd, 1 | 2) => {
-                if let Some(i) = (0..self.console_aliases.len()).find(|&i| self.console_aliases[i].is_none() && !self.events.any_alias(CONSOLE_ALIAS_BASE + i as u64)) {
-                    self.console_aliases[i] = Some((fd, false));
-                    (CONSOLE_ALIAS_BASE + i as u64) as i64
+            DUP | FCNTL if !SSH && !crate::link::channel::SQL_RECOVERY_TEST
+                && matches!(fd, 1 | 2) && (nr == DUP || matches!(b, 0 | 1030)) => {
+                let minimum = if nr == DUP { 0 } else { c };
+                if minimum >= 48 { -22 } else if let Some(target) = (minimum.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
+                    .find(|&n| self.console_aliases[process][(n - CONSOLE_ALIAS_BASE) as usize].is_none()
+                        && self.events.pipe_inode(n).is_none()) {
+                    self.console_aliases[process][(target - CONSOLE_ALIAS_BASE) as usize] = Some((fd, nr == FCNTL && b == 1030));
+                    target as i64
                 } else { -24 }
             }
             DUP => -9,
-            CLOSE if alias.is_some() => { self.console_aliases[alias_index] = None; 0 }
+            CLOSE if alias.is_some() => { self.console_aliases[process][alias_index] = None; 0 }
             FCNTL if alias.is_some() && b == 1 => i64::from(alias?.1),
             FCNTL if alias.is_some() && b == 2 => {
-                self.console_aliases[alias_index] = Some((alias?.0, c & 1 != 0));
+                self.console_aliases[process][alias_index] = Some((alias?.0, c & 1 != 0));
                 0
             }
             FCNTL if fd <= 2 => {
