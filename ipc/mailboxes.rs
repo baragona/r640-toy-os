@@ -416,6 +416,12 @@ impl Endpoint<'_> {
     pub fn interrupt_read(&self) {
         self.own.interrupted.store((1u64 << 32) | u64::from(self.own.published.load(Acquire)), Release);
     }
+    pub fn cancel_call(&self) {
+        self.own.interrupted.store((2u64 << 32) | u64::from(self.own.published.load(Acquire)), Release);
+    }
+    pub fn call_cancelled(&self) -> bool {
+        self.peer.interrupted.load(Acquire) == (2u64 << 32) | u64::from(self.own.acknowledged.load(Relaxed))
+    }
     pub fn read_interrupted(&self) -> bool {
         self.peer.interrupted.load(Acquire) == (1u64 << 32) | u64::from(self.own.acknowledged.load(Relaxed))
     }

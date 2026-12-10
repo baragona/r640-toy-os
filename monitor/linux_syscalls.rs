@@ -137,6 +137,15 @@ impl Process {
 
     pub fn waiting_slot(&self) -> Option<usize> { self.pending.map(|_| self.slot) }
 
+    pub fn drain_on_exit(&mut self) -> bool {
+        if self.pending.is_none() { return true; }
+        let Some(endpoint) = socket_endpoint(self.slot) else { return false };
+        endpoint.cancel_call();
+        if endpoint.try_receive(&mut []) == Received::Empty { return false; }
+        self.pending = None;
+        true
+    }
+
     pub fn interrupt_read(&self) {
         if matches!(self.pending, Some(Reply::Read { .. })) {
             if let Some(endpoint) = socket_endpoint(self.slot) { endpoint.interrupt_read(); }

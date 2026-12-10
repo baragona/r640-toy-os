@@ -200,6 +200,14 @@ immutable SQLite fixture and check its UUID and title. Release Redis only
 after that response arrives, then check the returned Redis value and the
 distinct worker PIDs.
 
+For worker recovery, keep the Redis reply held and have the other worker
+send `kill(pid, SIGKILL)`. The Redis connection must close before its reply
+is released. The surviving PID must serve the same database record, then
+complete a second pair of overlapping requests with a new PID. Linux and
+the 17-thread R640 release image both passed four consecutive cycles. Both
+returned HTTP 502 to the client whose worker was killed. Passenger uses
+`kill(pid, 0)` to check child existence during cleanup.
+
 Set `LINUX_RESTART_ON_TEMPFAIL=1` to supervise the prefork service. When the
 master is down to its main thread, its worker and subprocess have exited, and
 it calls `exit_group(75)`, the supervisor launches the original command with

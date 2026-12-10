@@ -19,7 +19,7 @@ pub enum Termination {
     Signal(FatalSignal),
 }
 #[derive(Clone, Copy)]
-pub enum FatalSignal { IllegalInstruction = 4, Arithmetic = 8, SegmentationFault = 11 }
+pub enum FatalSignal { IllegalInstruction = 4, Arithmetic = 8, Killed = 9, SegmentationFault = 11 }
 impl FatalSignal {
     pub fn from_exception(vector: u8) -> Option<Self> {
         match vector {
@@ -45,6 +45,10 @@ impl<const N: usize> Children<N> {
         if entry.is_some() { return None; }
         *entry = Some(Child { pid, state: State::Running });
         Some(())
+    }
+
+    pub fn pid_at(&self, slot: usize) -> Option<i32> {
+        Some(self.slots.get(slot)?.as_ref()?.pid)
     }
 
     pub fn start_available(&mut self, pid: i32) -> Option<usize> {
@@ -109,4 +113,15 @@ fn parent_reaps_a_faulted_child_by_signal_and_can_reuse_the_slot() {
     assert_eq!(children.try_wait(11, |status| status == 11), 11);
     children.start(0, 12).unwrap();
     assert_eq!(children.try_wait(12, |_| false), 0);
+}
+
+#[test]
+fn killed_child_is_visible_until_wait_collects_its_signal() {
+    let mut children = Children::<1>::new();
+    children.start(0, 19).unwrap();
+    assert_eq!(children.pid_at(0), Some(19));
+    children.terminated(0, Termination::Signal(FatalSignal::Killed)).unwrap();
+    assert_eq!(children.pid_at(0), Some(19));
+    assert_eq!(children.try_wait(19, |status| status == 9), 19);
+    assert_eq!(children.pid_at(0), None);
 }

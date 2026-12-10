@@ -267,6 +267,10 @@ impl Threads {
         Some(parent.pid)
     }
 
+    pub fn worker_pid_at(&self, index: usize) -> Option<i32> {
+        self.children.pid_at(ForkTarget::Worker(index).wait_slot())
+    }
+
     pub fn worker_terminated(&mut self, index: usize, status: Termination) -> Option<()> {
         self.children.terminated(ForkTarget::Worker(index).wait_slot(), status)
     }
@@ -336,6 +340,14 @@ impl Threads {
         thread.signal_stack = SignalStack::DISABLED;
         thread.pending_signal = None;
         thread.signal_return = None;
+    }
+
+    pub fn drain_on_exit(&mut self) -> bool {
+        let mut drained = true;
+        for thread in self.slots.iter_mut().filter(|t| t.id != 0) {
+            drained &= thread.syscall.drain_on_exit();
+        }
+        drained
     }
 
     pub fn retire_group(&mut self) {

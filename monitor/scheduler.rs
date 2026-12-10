@@ -98,6 +98,36 @@ static EPTS: [super::lock::Lock<Ept>; VM_COUNT] = [const { super::lock::Lock::ne
 fn worker_report(worker: usize) -> usize {
     channel::TEST_REPORT + channel::REPORT_WORKERS + worker * channel::WORKER_REPORT_SIZE
 }
+// Each worker has one scheduling claim shared by its Linux threads.
+static KILL_PID: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
+
+fn signal_worker(caller: Role, pid: u64, signal: u64) -> i64 {
+    use core::sync::atomic::Ordering::Release;
+    if pid == 0 || pid > i32::MAX as u64 { return -22; }
+    let sender = match caller {
+        Role::ForkChild => None,
+        Role::Worker(index) if Role::worker_parent(index) == Role::ForkChild => Some(index),
+        _ => return -1,
+    };
+    // The parent owns this PID table through exit and wait4. A signal-zero
+    // probe can still find a zombie until its wait status is collected.
+    FORK_THREADS.wait(|parent| {
+        for (index, pending) in KILL_PID.iter().enumerate() {
+            if parent.worker_pid_at(index) != Some(pid as i32) { continue; }
+            if signal == 0 { return 0; }
+            if sender.is_none() || sender == Some(index) { return -1; }
+            let Some(endpoint) = memory::socket_endpoint(channel::worker_mailbox(index)) else { return -3 };
+            if endpoint.own.fork_generation.load(core::sync::atomic::Ordering::Acquire) != 0 {
+                pending.store(pid as u32, Release);
+                BELLS.ring(WORKER_QUEUE_BASE + index);
+            }
+            return 0;
+        }
+        -3
+    })
+}
+
 // Preserve terminations when Passenger reuses a short-lived helper's VM slot.
 fn publish_worker_termination(id: usize, worker: usize, status: super::threads::Termination) -> Option<()> {
     let parent = match Role::worker_parent(worker) {
@@ -106,6 +136,7 @@ fn publish_worker_termination(id: usize, worker: usize, status: super::threads::
         _ => &FORK_THREADS,
     };
     parent.wait(|group| {
+        KILL_PID[worker].store(0, core::sync::atomic::Ordering::Release);
         ADMISSION[id].set_context_ready(false);
         memory::socket_endpoint(channel::worker_mailbox(worker))?.own.fork_generation.store(0, core::sync::atomic::Ordering::Release);
         group.worker_terminated(worker, status)
@@ -320,6 +351,27 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             if ADMISSION[id].retiring() { cpu.alive = false; return None; }
             if !cpu.alive {
                 return Some(false);
+            }
+            if let Role::Worker(index) = ROLES[vm_index(id)] {
+                if KILL_PID[index].load(core::sync::atomic::Ordering::Acquire) != 0 {
+                    let drained = WORKER_THREADS[index].wait(|group| {
+                        if !group.drain_on_exit() { return false; }
+                        for (_, endpoint) in group.live_endpoints() {
+                            CLOCK_SLOTS.fetch_and(!(1 << endpoint), Relaxed);
+                            if let Some(mail) = memory::socket_endpoint(endpoint) {
+                                mail.own.waiting_for_reply.store(0, Relaxed);
+                            }
+                        }
+                        group.retire_group();
+                        true
+                    });
+                    if drained {
+                        cpu.spin_reply = None;
+                        RAM[vm_index(id)].release_shared();
+                        publish_worker_termination(id, index, super::threads::Termination::Signal(super::threads::FatalSignal::Killed))?;
+                    }
+                    return Some(true);
+                }
             }
             let migrates = affinity(id).count_ones() > 1;
             if migrates || cpu.needs_attach {
@@ -1030,6 +1082,10 @@ fn step(
             vmx::resume_syscall(next)?;
             let nr = cpu.regs.gpr[0];
             let arg = cpu.regs.gpr[5];
+            if nr == 62 && matches!(cpu.regs.gpr[4], 0 | 9) && matches!(role, Role::ForkChild | Role::Worker(_)) {
+                cpu.regs.gpr[0] = signal_worker(role, arg, cpu.regs.gpr[4]) as u64;
+                return Some(());
+            }
             let diagnostic_args = [arg, cpu.regs.gpr[4], cpu.regs.gpr[3]];
             let alive = threads.wait(|group| {
                 if !group.select_live(slot, cpu.generation) {

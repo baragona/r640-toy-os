@@ -307,6 +307,19 @@ fn blocking_pipe_read_waits_for_data(service: &mut sockets::Sockets) {
     poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Message(8));
     assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -4);
+    // Termination can arrive before the service accepts a call or after it parks.
+    // The next request on this mailbox must still receive its own response.
+    for service_already_polled in [false, true] {
+        assert!(waiter.send(&[READ, reader, 0, 1].map(u64::to_le_bytes).concat()));
+        if service_already_polled {
+            poll_mailboxes(service, &mut frame);
+            assert_eq!(waiter.receive(&mut reply), Received::Empty);
+        }
+        waiter.cancel_call();
+        poll_mailboxes(service, &mut frame);
+        assert_eq!(waiter.receive(&mut reply), Received::Message(8));
+        assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -4);
+    }
     assert!(waiter.send(&[READ, reader, 0, 1].map(u64::to_le_bytes).concat()));
     poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Empty);
