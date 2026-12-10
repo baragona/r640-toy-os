@@ -116,7 +116,7 @@ impl Threads {
     /// Called after advancing the parent's syscall RIP, with its peers stopped
     /// and the destination group locked. Only publish the child after copying.
     pub fn fork_into(&mut self, source: &Ram, child: &mut Self, dest: &Ram,
-                     regs: &Registers, child_tid: usize) -> Option<u64> {
+                     regs: &Registers, child_tid: usize, nested: bool) -> Option<u64> {
         // The translation rendezvous has stopped all parent vCPUs. The child
         // inherits the calling thread alone, even when another thread owns slot 0.
         if self.slots[self.active].id == 0 || child.live_mask() != 0 { return Some(EAGAIN); }
@@ -139,12 +139,16 @@ impl Threads {
         dest.write(child_tid, &pid.to_le_bytes()).then_some(())?;
         if self.children.start(0, pid as i32).is_none() { return Some(EAGAIN); }
         let endpoint = child.slots[0].syscall.endpoint_slot();
-        super::memory::socket_endpoint(0)?.peer.packages.inherit(parent_table, endpoint)?;
+        let table = if nested { super::channel::SUBPROCESS_TABLE } else { endpoint };
+        let mut syscall = super::linux_syscalls::Process::new(endpoint);
+        syscall.select_file_table(table)?;
+        super::memory::socket_endpoint(0)?.peer.packages.inherit(parent_table, table)?;
         let mut child_regs = regs.clone();
         child_regs.gpr[0] = 0;
         child.slots[0] = Thread { signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
-            syscall: super::linux_syscalls::Process::new(endpoint) };
-        mailbox.own.fork_generation.store(pid, core::sync::atomic::Ordering::Release);
+            syscall };
+        let generation = if nested { &mailbox.own.vfork_generation } else { &mailbox.own.fork_generation };
+        generation.store(pid, core::sync::atomic::Ordering::Release);
         self.next_id = next;
         Some(u64::from(pid))
     }
@@ -264,6 +268,8 @@ impl Threads {
         self.next_id = next;
         Some(pid)
     }
+
+    pub fn reset_exec_signal_stack(&mut self) { self.slots[self.active].signal_stack = SignalStack::DISABLED; }
 
     pub fn retire_group(&mut self) {
         for t in &mut self.slots {

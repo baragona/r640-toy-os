@@ -14,6 +14,14 @@ const FORK_EXEC_OWNER: usize = usize::MAX - 1;
 const NO_VFORK_PARENT: usize = usize::MAX;
 static VFORK_PARENT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(NO_VFORK_PARENT);
 static EXEC_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+// After a fork child execs in VM 0 its former VM 3 has no live thread.
+// The exec process retains table 3; its own fork uses table 2 on mailbox 3.
+static NESTED_CHILD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+// Different parents can allocate the same numeric PID. Force the destination
+// VMCS to load its saved user state on the first turn of every new child.
+static FORK_FIRST_ENTRY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static FORK_IMAGE_IS_EXEC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static NESTED_EXEC_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 const RESTART_ON_TEMPFAIL: bool = matches!(option_env!("LINUX_RESTART_ON_TEMPFAIL"), Some(v) if matches!(v.as_bytes(), b"1"));
 const _: () = assert!(!RESTART_ON_TEMPFAIL || PREFORK);
 static RESTART_REQUESTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -260,6 +268,17 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             } else {
                 step(cpu, id, id.saturating_sub(LINUX_ID), device, previous, core, &mut ept_seen[id.min(LINUX_ID)])
             };
+            if id == 3 && result.is_some() {
+                let pid = NESTED_EXEC_PID.swap(0, core::sync::atomic::Ordering::AcqRel);
+                if pid != 0 {
+                    let pointer = EPTS[id].wait(|table| table.pointer());
+                    cpu.init(hw, pointer, Some(0), vmx::Entry::Supervisor((
+                        memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64)), QUANTA[id].load(Relaxed))?;
+                    cpu.regs.gpr[5] = memory::shim_context(0) as u64;
+                    cpu.generation = pid;
+                    cpu.needs_attach = true;
+                }
+            }
             if ROLES[id.min(LINUX_ID)] == Role::ExecChild && (!cpu.alive || result.is_none()) {
                 // The worker may already be reading the pipes or waiting for this PID.
                 let status = EXIT_CODES[0].load(core::sync::atomic::Ordering::Acquire);
@@ -290,12 +309,14 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 let owner = VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire);
                 let child_status = if status == u32::MAX { 128 } else { status as u8 };
                 if owner == FORK_EXEC_OWNER {
-                    THREADS.wait(|parent| {
+                    CPUS[3].wait(|_| {
                         FORK_THREADS.wait(|worker| worker.retire_group());
+                        NESTED_CHILD.store(false, core::sync::atomic::Ordering::Release);
+                        memory::socket_endpoint(3)?.own.vfork_generation.store(0, core::sync::atomic::Ordering::Release);
                         memory::socket_endpoint(0)?.own.fork_generation.store(0, core::sync::atomic::Ordering::Release);
-                        parent.child_exited(child_status);
                         Some(())
                     })?;
+                    THREADS.wait(|parent| parent.child_exited(child_status));
                 } else {
                     let parent = match owner {
                         LINUX_ID => &THREADS,
@@ -566,7 +587,7 @@ impl Manager {
 }
 fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64)> {
     let role = ROLES[i];
-    let image = if role == Role::ExecChild {
+    let image = if role == Role::ExecChild || role == Role::ForkChild && FORK_IMAGE_IS_EXEC.load(Relaxed) {
         memory::workload::FILES.iter().find(|(name, _)| *name == channel::EXEC_CHILD_PATH)?.1
     } else { IMAGES[i] };
     let initialize = |ept: &mut Ept| {
@@ -696,7 +717,7 @@ fn step(
     let threads = if role == Role::ForkChild { &FORK_THREADS } else if matches!(role, Role::SqlRecovery | Role::ExecChild) { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
     let started = channel::EXEC_CHILD && EXEC_STARTED.load(core::sync::atomic::Ordering::Acquire);
     if role == Role::ExecChild && !started { return Some(()); }
-    if role == Role::ForkChild && VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER {
+    if role == Role::ForkChild && VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER && !NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
         return Some(());
     }
     let changed_vm = *previous != Some(role);
@@ -721,6 +742,9 @@ fn step(
     if role.linux_abi() {
         if !threads.wait(|g| {
             if slot != 0 && g.vfork_active() { return Some(false); }
+            if role == Role::ForkChild && FORK_FIRST_ENTRY.swap(false, core::sync::atomic::Ordering::AcqRel) {
+                cpu.generation = 0;
+            }
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
             if !ready && role == Role::ExecChild && channel::EXEC_THREADS > 1 {
                 // Both contexts have one queue claim. Poll each pending call
@@ -887,6 +911,27 @@ fn step(
                 }
                 if PREFORK && matches!(role, Role::ForkChild | Role::Linux) {
                     if nr == 59 && channel::EXEC_CHILD && role == Role::ForkChild && !group.vfork_active() {
+                        if NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
+                            static CAPTURE: super::lock::Lock<exec_arguments::Arguments> =
+                                super::lock::Lock::new(exec_arguments::Arguments::new());
+                            return CAPTURE.wait(|args| {
+                                if let Err(errno) = args.capture(ram, channel::EXEC_CHILD_PATH.as_bytes(), arg as usize,
+                                    [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize]) {
+                                    cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
+                                    return Some(true);
+                                }
+                                let mut ids = [0; 8];
+                                ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
+                                let ids = u64::from_ne_bytes(ids);
+                                initialize_image(3, memory::boot::EXEC, true)?;
+                                args.install(ram, ids).ok()?;
+                                group.reset_exec_signal_stack();
+                                memory::socket_endpoint(3)?.own.vfork_generation.store(ids as u32 | channel::EXEC_GENERATION,
+                                    core::sync::atomic::Ordering::Release);
+                                NESTED_EXEC_PID.store(ids as u32, core::sync::atomic::Ordering::Release);
+                                Some(true)
+                            });
+                        }
                         if started || VFORK_PARENT.compare_exchange(NO_VFORK_PARENT, FORK_EXEC_OWNER,
                             core::sync::atomic::Ordering::AcqRel, Relaxed).is_err() {
                             cpu.regs.gpr[0] = (-11i64) as u64;
@@ -903,6 +948,7 @@ fn step(
                             let table = group.syscall().endpoint_slot();
                             RECOVERY_THREADS.wait(|exec| exec.syscall().select_file_table(table))?;
                             ram.release_shared();
+                            group.retire_group();
                             memory::socket_endpoint(0)?.own.fork_generation.store(
                                 ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
                             EXEC_STARTED.store(true, core::sync::atomic::Ordering::Release);
@@ -946,8 +992,29 @@ fn step(
                         return Some(true);
                     }
                 }
-                if PREFORK && role == Role::Linux && nr == 56 && arg == 0x0120_0011 && cpu.regs.gpr[4] == 0 {
-                    let ret = FORK_THREADS.wait(|child| group.fork_into(ram, child, &RAM[3], &cpu.regs, cpu.regs.gpr[9] as usize))?;
+                if PREFORK && matches!(role, Role::Linux | Role::ExecChild) && nr == 56 && arg == 0x0120_0011 && cpu.regs.gpr[4] == 0 {
+                    let nested = role == Role::ExecChild;
+                    let owner = VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire);
+                    let ret = if (nested && owner != FORK_EXEC_OWNER) || (!nested && owner == FORK_EXEC_OWNER)
+                        || NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
+                        (-11i64) as u64
+                    } else {
+                        let _stopped = TRANSLATIONS[3].stop(crate::smp::kick);
+                        FORK_THREADS.wait(|child| {
+                            if child.live_mask() != 0 { return Some((-11i64) as u64); }
+                            if FORK_IMAGE_IS_EXEC.load(Relaxed) != nested {
+                                FORK_IMAGE_IS_EXEC.store(nested, Relaxed);
+                                initialize_image(3, memory::boot::MAIN, true)?;
+                            }
+                            let ret = group.fork_into(ram, child, &RAM[3], &cpu.regs, cpu.regs.gpr[9] as usize, nested)?;
+                            if (ret as i64) > 0 {
+                                FORK_FIRST_ENTRY.store(true, core::sync::atomic::Ordering::Release);
+                                if nested { NESTED_CHILD.store(true, core::sync::atomic::Ordering::Release); }
+                                BELLS.ring(3);
+                            }
+                            Some(ret)
+                        })?
+                    };
                     cpu.regs.gpr[0] = ret;
                     return Some(true);
                 }
@@ -1007,7 +1074,16 @@ fn step(
                 check_tables(id.min(LINUX_ID));
             }
             if !alive && role == Role::ForkChild {
-                THREADS.wait(|parent| parent.child_exited(arg as u8));
+                if NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
+                    RECOVERY_THREADS.wait(|parent| {
+                        memory::socket_endpoint(3)?.own.vfork_generation.store(0, core::sync::atomic::Ordering::Release);
+                        parent.child_exited(arg as u8);
+                        NESTED_CHILD.store(false, core::sync::atomic::Ordering::Release);
+                        Some(())
+                    })?;
+                } else {
+                    THREADS.wait(|parent| parent.child_exited(arg as u8));
+                }
                 return Some(());
             }
             if !alive {

@@ -6,45 +6,75 @@ fn read(ram: &Ram, at: usize, out: &mut [u8]) -> Result<(), i32> {
     (ram.user_range(at, out.len(), false) && ram.read(at, out)).then_some(()).ok_or(14)
 }
 
-/// The destination VM is dormant until the caller publishes success. Only
-/// private pointers into its initial user stack enter its boot record.
-pub fn prepare(source: &Ram, dest: &Ram, allowed: &[u8], path: usize, vectors: [usize; 2], ids: u64) -> Result<(), i32> {
-    for (i, expected) in allowed.iter().copied().chain([0]).enumerate() {
-        let mut byte = [0];
-        read(source, path.checked_add(i).ok_or(14)?, &mut byte)?;
-        if byte[0] != expected { return Err(2); }
+const STRINGS: usize = boot::INITIAL_SP + boot::STRING_OFFSET;
+
+/// Copy every user pointer before replacing the old address space.
+pub struct Arguments {
+    counts: [usize; 2],
+    offsets: [usize; boot::EXEC_POINTERS],
+    strings: [u8; STACK_TOP - STRINGS],
+    used: usize,
+    session: [u8; 8],
+}
+
+impl Arguments {
+    pub const fn new() -> Self {
+        Self { counts: [0; 2], offsets: [0; boot::EXEC_POINTERS], strings: [0; STACK_TOP - STRINGS],
+            used: 0, session: [0; 8] }
     }
-    let record = |offset, value: u64| dest.write(BOOT_INFO + offset, &value.to_ne_bytes()).then_some(()).ok_or(14);
-    let mut count = 0;
-    let mut cursor = boot::INITIAL_SP + boot::STRING_OFFSET;
-    for (group, vector) in vectors.into_iter().enumerate() {
-        let start = count;
-        if vector != 0 {
-            loop {
-                let mut pointer = [0; 8];
-                read(source, vector.checked_add((count - start) * 8).ok_or(14)?, &mut pointer)?;
-                let mut addr = usize::from_ne_bytes(pointer);
-                if addr == 0 { break; }
-                if count == boot::EXEC_POINTERS { return Err(7); }
-                record(core::mem::offset_of!(boot::Boot, exec_pointers) + count * 8, cursor as u64)?;
-                loop {
-                    let mut byte = [0];
-                    if cursor == STACK_TOP { return Err(7); }
-                    read(source, addr, &mut byte)?;
-                    dest.write(cursor, &byte).then_some(()).ok_or(14)?;
-                    cursor += 1;
-                    if byte[0] == 0 { break; }
-                    addr = addr.checked_add(1).ok_or(14)?;
-                }
-                count += 1;
-            }
+
+    pub fn capture(&mut self, source: &Ram, allowed: &[u8], path: usize, vectors: [usize; 2]) -> Result<(), i32> {
+        for (i, expected) in allowed.iter().copied().chain([0]).enumerate() {
+            let mut byte = [0];
+            read(source, path.checked_add(i).ok_or(14)?, &mut byte)?;
+            if byte[0] != expected { return Err(2); }
         }
-        record(core::mem::offset_of!(boot::Boot, exec_counts) + group * 8, (count - start) as u64)?;
+        self.used = 0;
+        let mut count = 0;
+        for (group, vector) in vectors.into_iter().enumerate() {
+            let start = count;
+            if vector != 0 {
+                loop {
+                    let mut pointer = [0; 8];
+                    read(source, vector.checked_add((count - start) * 8).ok_or(14)?, &mut pointer)?;
+                    let mut addr = usize::from_ne_bytes(pointer);
+                    if addr == 0 { break; }
+                    *self.offsets.get_mut(count).ok_or(7)? = self.used;
+                    loop {
+                        let byte = self.strings.get_mut(self.used).ok_or(7)?;
+                        read(source, addr, core::slice::from_mut(byte))?;
+                        self.used += 1;
+                        if *byte == 0 { break; }
+                        addr = addr.checked_add(1).ok_or(14)?;
+                    }
+                    count += 1;
+                }
+            }
+            self.counts[group] = count - start;
+        }
+        source.read(super::memory::SESSION_LEADER, &mut self.session).then_some(()).ok_or(14)
     }
-    let mut session = [0; 8];
-    source.read(super::memory::SESSION_LEADER, &mut session).then_some(()).ok_or(14)?;
-    dest.write(super::memory::SESSION_LEADER, &session).then_some(()).ok_or(14)?;
-    record(core::mem::offset_of!(boot::Boot, exec_pid), ids)
+
+    pub fn install(&self, dest: &Ram, ids: u64) -> Result<(), i32> {
+        let record = |offset, value: u64| dest.write(BOOT_INFO + offset, &value.to_ne_bytes()).then_some(()).ok_or(14);
+        for (index, &offset) in self.offsets[..self.counts.iter().sum()].iter().enumerate() {
+            record(core::mem::offset_of!(boot::Boot, exec_pointers) + index * 8, (STRINGS + offset) as u64)?;
+        }
+        for (group, count) in self.counts.into_iter().enumerate() {
+            record(core::mem::offset_of!(boot::Boot, exec_counts) + group * 8, count as u64)?;
+        }
+        dest.write(STRINGS, &self.strings[..self.used]).then_some(()).ok_or(14)?;
+        dest.write(super::memory::SESSION_LEADER, &self.session).then_some(()).ok_or(14)?;
+        record(core::mem::offset_of!(boot::Boot, exec_pid), ids)
+    }
+}
+
+pub fn prepare(source: &Ram, dest: &Ram, allowed: &[u8], path: usize, vectors: [usize; 2], ids: u64) -> Result<(), i32> {
+    static CAPTURE: super::lock::Lock<Arguments> = super::lock::Lock::new(Arguments::new());
+    CAPTURE.wait(|args| {
+        args.capture(source, allowed, path, vectors)?;
+        args.install(dest, ids)
+    })
 }
 
 #[test]
@@ -75,5 +105,12 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     }
     let mut contents = [0; 24];
     CHILD.read(strings, &mut contents);
+    assert_eq!(&contents, b"/bin/tool\0arg\0KEY=value\0");
+    // In-place exec discards all the old user pages between validation and installation.
+    let mut captured = Arguments::new();
+    captured.capture(&SOURCE, b"/bin/tool", base, vecs).unwrap();
+    assert!(SOURCE.write(base, &[0; 96]));
+    captured.install(&SOURCE, 27).unwrap();
+    assert!(SOURCE.read(strings, &mut contents));
     assert_eq!(&contents, b"/bin/tool\0arg\0KEY=value\0");
 }
