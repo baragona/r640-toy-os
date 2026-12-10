@@ -78,6 +78,7 @@ pub struct Sockets<'a> {
     listener_owners: u16,
     listener_nonblocking: bool,
     streams: [Stream; 3],
+    dial_completion_pending: bool,
     slot: usize,
     waiting: [Option<[u8; HEADER]>; SOCKET_ENDPOINTS],
     notified: [bool; SOCKET_ENDPOINTS],
@@ -173,6 +174,7 @@ impl<'a> Sockets<'a> {
             listener_cloexec: false,
             listener_owners: 0,
             listener_nonblocking: false,
+            dial_completion_pending: false,
             streams: core::array::from_fn(|_| Stream {
                 client: None,
                 cloexec: [None; PROCESS_TABLES],
@@ -496,6 +498,20 @@ impl<'a> Sockets<'a> {
     }
 
     pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
+        let mut n = self.poll_socket(out)?;
+        if n < 34 || out[12..14] != [8, 0] || out[30..34] != crate::net::ADDRESS { return Some(n); }
+        // Deliver local TCP through the same receive path, without touching the NIC.
+        let mac: [u8; 6] = out[..6].try_into().ok()?;
+        let physical_mac = self.local_mac;
+        let mut packet = [0; crate::link::channel::FRAME_CAPACITY];
+        while n != 0 {
+            packet.get_mut(..n)?.copy_from_slice(&out[..n]);
+            n = self.receive(&packet[..n], &mac, out).unwrap_or(0);
+        }
+        self.local_mac = physical_mac;
+        None
+    }
+    fn poll_socket(&mut self, out: &mut [u8]) -> Option<usize> {
         // Exec and exit release descriptors without an output frame. Send the
         // final FIN here, once every process has dropped its reference.
         for stream in &mut self.streams {
@@ -515,7 +531,7 @@ impl<'a> Sockets<'a> {
             .unwrap_or(0);
         if self.streams[DIAL_SLOT].client.is_some() {
             if let Some(n) = self
-                .local_mac
+                .local_mac.or_else(|| self.streams[DIAL_SLOT].tcp.local_dial().then_some([2, 0, 0, 0, 0, 1]))
                 .and_then(|mac| self.streams[DIAL_SLOT].tcp.dial_packet(mac, now, out))
             {
                 return Some(n);
@@ -979,7 +995,8 @@ impl<'a> Sockets<'a> {
                     self.streams[DIAL_SLOT].nonblocking = self.listener_nonblocking;
                     self.listener = Listener::Dialing;
                 }
-                if self.streams[DIAL_SLOT].nonblocking {
+                self.dial_completion_pending = self.streams[DIAL_SLOT].nonblocking;
+                if self.dial_completion_pending {
                     -115
                 } else {
                     return self.wait_or_again(false);
@@ -990,6 +1007,13 @@ impl<'a> Sockets<'a> {
                 if tcp.stream_id().is_some() { 0 }
                 else if tcp.reusable() { -111 }
                 else { return self.wait_or_again(false); }
+            }
+            CONNECT if outbound && body.len() == 16 && body[..2] == [2, 0] => {
+                let tcp = &self.streams[DIAL_SLOT].tcp;
+                if tcp.connecting() { -114 } // EALREADY
+                else if tcp.stream_id().is_some() {
+                    if core::mem::take(&mut self.dial_completion_pending) { 0 } else { -106 }
+                } else { -111 }
             }
             CONNECT => -22,
             SETSOCKOPT

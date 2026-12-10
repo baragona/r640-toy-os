@@ -91,17 +91,22 @@ impl Server {
     pub fn dial(&mut self, ip: [u8; 4], port: u16, entropy: u64) {
         *self = Self::new(49152 | ((entropy >> 32) as u16 & 0x3fff));
         self.token = 1;
-        self.peer_ip = ip;
+        self.peer_ip = if ip == [0; 4] || ip[0] == 127 { ADDRESS } else { ip };
         self.port = port;
         self.tx = entropy as u32;
-        self.phase = Phase::Resolving;
+        self.phase = if self.peer_ip == ADDRESS { Phase::Connecting } else { Phase::Resolving };
     }
+    pub fn local_dial(&self) -> bool { self.peer_ip == ADDRESS }
     fn next_hop(&self) -> [u8; 4] {
         crate::route::next_hop(self.peer_ip, crate::net::GATEWAY, 24)
     }
     pub fn dial_packet(&mut self, mac: [u8; 6], now: u64, out: &mut [u8]) -> Option<usize> {
         if now < self.retry_at {
             return None;
+        }
+        if self.local_dial() {
+            self.local_mac = mac;
+            self.peer_mac = mac;
         }
         let n = match self.phase {
             Phase::Resolving => crate::route::who_has(out, mac, self.next_hop()),
