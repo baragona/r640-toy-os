@@ -45,6 +45,7 @@ const TEMP_OWNER: u32 = 65534;
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
     PackageDirectory(usize, usize),
+    RuntimeDirectory(usize),
     Temporary(usize),
     TmpDir,
     Root,
@@ -120,6 +121,7 @@ impl Node {
         match self {
             Self::Temporary(i) => 32 + i as u64,
             Self::PackageDirectory(i, len) => ((i as u64 + 1) << 32) | len as u64,
+            Self::RuntimeDirectory(i) => 0x400 + i as u64,
             Self::TmpDir => 31,
             Self::ContentionScript => 24,
             Self::TlsIdentity => 25,
@@ -414,13 +416,22 @@ impl Files {
         Some((FILE_FD + fd as u64) as i64)
     }
 
+    pub fn runtime_directory_name(&self, fd: u64) -> Option<&[u8]> {
+        let h = self.handles[self.process].get(Self::index(fd))?.as_ref()?;
+        let Node::RuntimeDirectory(i) = h.node else { return None; };
+        let d = self.temporary_directories.get(i)?;
+        Some(&d.name[..d.length])
+    }
+
     pub fn open(&mut self, dir: u64, path: &[u8], flags: u64) -> i64 {
         if dir as u32 != AT_FDCWD {
             return -2;
         }
         let mut scratch = [0; 256];
         let normalized = Self::package_path(path, &mut scratch).unwrap_or(path);
-        let Some(node) = Node::lookup(path).or_else(|| Self::package_directory(normalized)) else {
+        let runtime_dir = normalized.strip_suffix(b"/").unwrap_or(normalized).strip_prefix(b"/tmp/").and_then(|name|
+            self.temporary_directories.iter().position(|d| d.matches(name))).map(Node::RuntimeDirectory);
+        let Some(node) = runtime_dir.or_else(|| Node::lookup(path)).or_else(|| Self::package_directory(normalized)) else {
             return -2;
         };
         // These virtual files cannot become a controlling terminal, so O_NOCTTY is a no-op.
@@ -446,6 +457,8 @@ impl Files {
             3 | 0xc0 | 0x200 | 0x20000
         } else if node == Node::Null {
             3 | 0x40 | 0x200 | 0x400 // O_APPEND has no offset effect on /dev/null.
+        } else if matches!(node, Node::RuntimeDirectory(_)) {
+            0x20000 // O_NOFOLLOW on a directory we created.
         } else if key.is_some() {
             2 | 0xc0
         } else if node == Node::Pid {
@@ -839,7 +852,7 @@ impl Files {
                 (Node::Hello, b"hello.txt"),
             ],
             Node::PackageDirectory(..) => &[],
-            Node::TmpDir => return Err(-95),
+            Node::TmpDir | Node::RuntimeDirectory(_) => return Err(-95),
             Node::Temporary(_) | Node::Null | Node::Urandom
             | Node::TlsIdentity | Node::TlsCa | Node::ContentionScript
             | Node::AuthDir
@@ -984,6 +997,12 @@ impl Files {
             } else {
                 return -2;
             };
+            if let Node::RuntimeDirectory(i) = node {
+                let result = Self::write_stat(out, 0, node.inode(), 0o040000 | self.temporary_directories[i].mode, 0);
+                out[28..32].copy_from_slice(&TEMP_OWNER.to_ne_bytes());
+                out[32..36].copy_from_slice(&TEMP_OWNER.to_ne_bytes());
+                return result;
+            }
             if let Node::PackageDirectory(..) = node {
                 return Self::write_stat(out, 4, node.inode(), node.mode(), 0);
             }

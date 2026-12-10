@@ -550,14 +550,22 @@ impl<'a> Sockets<'a> {
         let packages = pool.table(process)?;
         self.files.select_process(process)?;
         self.events.select_process(process)?;
+        // Linux ignores dirfd for an absolute path. For a relative path, resolve
+        // the caller's own open directory before looking up the in-memory file.
+        let at_path = matches!(nr, OPENAT | NEWFSTATAT) && !body.is_empty();
+        let runtime_dir = (at_path && !body.starts_with(b"/")).then(|| self.files.runtime_directory_name(fd)).flatten();
+        let fd = if at_path && (body.starts_with(b"/") || runtime_dir.is_some()) { (-100i64) as u64 } else { fd };
         let directory = self.files.directory();
+        let base_path = runtime_dir.unwrap_or(directory);
         let mut absolute = [0; LIMIT];
         let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
             || matches!(nr, OPENAT | NEWFSTATAT) && fd as i32 == -100);
-        let prefix = if directory == b"/" { 0 } else { directory.len() };
+        let lead = if runtime_dir.is_some() { b"/tmp/".as_slice() } else { b"" };
+        let prefix = if base_path == b"/" { 0 } else { lead.len() + base_path.len() };
         let too_long = relative && prefix + 1 + body.len() > LIMIT;
         let body = if relative && !too_long {
-            absolute[..prefix].copy_from_slice(&directory[..prefix]);
+            absolute[..lead.len()].copy_from_slice(lead);
+            absolute[lead.len()..prefix].copy_from_slice(&base_path[..prefix - lead.len()]);
             absolute[prefix] = b'/';
             absolute[prefix + 1..prefix + 1 + body.len()].copy_from_slice(body);
             &absolute[..prefix + 1 + body.len()]

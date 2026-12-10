@@ -173,6 +173,26 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [CLOSE, fresh, 0, 0], &[]).0, 0);
 }
 
+// Passenger keeps a directory handle and opens its worker's response relative to it.
+fn response_file_under_directory_fd(service: &mut sockets::Sockets) {
+    use abi::*;
+    let cwd = (-100i64) as u64;
+    let dir = b"/tmp/spawn-response";
+    assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], dir).0, 0);
+    let fd = request(service, 0, [OPENAT, cwd, 0, 0x10000 | 0x20000], dir).0;
+    assert!(fd >= 0, "opening runtime directory returned {fd}");
+    let fd = fd as u64;
+    let output = request(service, 0, [OPENAT, fd, 0o600, 0x41], b"properties").0;
+    assert!(output >= 0);
+    assert_eq!(request(service, 0, [WRITE, output as u64, 0, 2], b"ok").0, 2);
+    assert_eq!(request(service, 0, [CLOSE, output as u64, 0, 0], &[]).0, 0);
+    let input = request(service, 0, [OPENAT, fd, 0, 0x20000], b"properties").0;
+    assert!(input >= 0);
+    assert_eq!(request(service, 0, [READ, input as u64, 0, 2], &[]), (2, b"ok".to_vec()));
+    assert_eq!(request(service, 0, [CLOSE, input as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+}
+
 // A shell may close stderr before duplicating a pipe at the lowest free descriptor.
 fn pipe_can_replace_closed_stderr(service: &mut sockets::Sockets) {
     use abi::*;
@@ -454,6 +474,7 @@ fn socket_packets_and_ethernet_frames() {
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
     blocking_pipe_read_waits_for_data(&mut service);
     if link::channel::WORKER_VMS >= 3 {
+        response_file_under_directory_fd(&mut service);
         daemon_parent_exit_releases_its_pipe_writer(&mut service);
         service = sockets::Sockets::new(&blocked_writes);
         daemon_can_redirect_its_standard_streams(&mut service);
