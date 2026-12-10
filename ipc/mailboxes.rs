@@ -20,7 +20,7 @@ pub const THREAD_SLOTS: usize = 4;
 // Initial Nginx process, daemonized master and worker, watchdog, core, helper and two WSGI workers.
 pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else { THREAD_SLOTS };
 const _: () = assert!(PROCESS_TABLES <= u16::BITS as usize);
-pub const MAX_THREAD_CONTEXTS: usize = if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
+pub const MAX_THREAD_CONTEXTS: usize = if THREAD_POOL_LIMIT >= 32 { 32 } else if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
 const EXEC_ENDPOINTS: usize = if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { 0 };
 pub const fn worker_mailbox(worker: usize) -> usize { EXEC_ENDPOINTS + CORE_THREADS - 1 + worker }
@@ -36,14 +36,14 @@ pub const THREAD_POOL_LIMIT: usize = match option_env!("LINUX_THREAD_POOL") {
     Some(s) => match s.as_bytes() {
         [] => BASE_HELPERS,
         [a @ b'1'..=b'9'] => (*a - b'0') as usize,
-        [a @ b'1'..=b'3', b @ b'0'..=b'9'] => ((*a - b'0') * 10 + (*b - b'0')) as usize,
+        [a @ b'1'..=b'4', b @ b'0'..=b'9'] => ((*a - b'0') * 10 + (*b - b'0')) as usize,
         _ => panic!("invalid workload thread pool size"),
     },
 };
 const _: () = assert!(THREAD_POOL_LIMIT <= BASE_HELPERS
-    || (CORE_THREADS == 17 && THREAD_POOL_LIMIT <= 32));
+    || (CORE_THREADS == 17 && THREAD_POOL_LIMIT <= 40));
 pub const SOCKET_ENDPOINTS: usize = BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(BASE_HELPERS);
-pub const DMA_BASE: usize = if SOCKET_ENDPOINTS > BASE_ENDPOINTS { 0x190000 } else { 0x180000 };
+pub const DMA_BASE: usize = if MAILBOX_END > 0x180000 { MAILBOX_END.next_multiple_of(0x10000) } else { 0x180000 };
 pub const TEMP_BLOCK_BASE: usize = if SOCKET_ENDPOINTS > BASE_ENDPOINTS { 0x1d1000 } else { 0x180000 };
 pub const fn core_thread_mailbox(slot: usize) -> usize {
     assert!(slot < CORE_THREADS);

@@ -30,8 +30,8 @@ SECTIONS {
            REQUEST_PAGE == ipc_base + 2 * 4096 && RESPONSE_PAGE == ipc_base + 3 * 4096 &&
            WEB_REQUEST == ipc_base + 4 * 4096 && WEB_RESPONSE == ipc_base + 5 * 4096 && SOCKET_CALL == ipc_base + 6 * 4096 && SOCKET_RETURN == SOCKET_CALL + socket_endpoints * 4096 && SIZEOF(.ipc) == (6 + 2 * socket_endpoints) * 4096, "IPC page layout mismatch")
     report_base = ipc_base == 0x132000 ? 0x1d0000 : ipc_base + SIZEOF(.ipc);
-    dma_base = ipc_base + SIZEOF(.ipc) > 0x180000 ? 0x190000 : 0x180000;
-    blocks_base = dma_base == 0x190000 ? report_base + 4096 : 0x180000;
+    dma_base = MAX(0x180000, ALIGN(ipc_base + SIZEOF(.ipc), 0x10000));
+    blocks_base = dma_base > 0x180000 ? report_base + 4096 : 0x180000;
     ASSERT(ipc_base + SIZEOF(.ipc) <= dma_base, "IPC overlaps DMA")
     . = dma_base;
     .dma (NOLOAD) : { *(.dma.rx_ring) rx_ring_end = .; *(.dma.tx_ring) tx_ring_end = .;

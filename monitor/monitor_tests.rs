@@ -1153,6 +1153,13 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     let mut ept = Ept::new();
     let role = channel::Role::Worker(2);
     ept.init(&RAM, role, &elf).unwrap();
+    for slot in 0..channel::MAX_THREAD_CONTEXTS {
+        let header = memory::shim_context(slot);
+        assert_eq!(ept.permissions(header), 3);
+        assert_eq!(ept.permissions(header - PAGE), 0);
+        assert!(!RAM.user_range(header, 8, false));
+        assert!(!RAM.user_range(header, 8, true));
+    }
     assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
     assert_eq!(ept.permissions(STACK_TOP), 5);
     assert!(!RAM.user_range(STACK_TOP, 1, true));

@@ -187,8 +187,12 @@ impl Ept {
                         continue;
                     }
                 }
-                if role.linux_abi() && (TRAP_STACK_BASE..trap_stack_top(context_count(role) - 1)).contains(&gpa) {
-                    let slot = (gpa - TRAP_STACK_BASE) / (2 * PAGE);
+                let trap_slot = if (TRAP_STACK_BASE..SIGNAL_ACTIONS).contains(&gpa) {
+                    Some((gpa - TRAP_STACK_BASE) / (2 * PAGE))
+                } else if (EXTRA_STACK_BASE..EXTRA_STACK_END).contains(&gpa) {
+                    Some(PREFIX_STACKS + (gpa - EXTRA_STACK_BASE) / (2 * PAGE))
+                } else { None };
+                if let Some(slot) = trap_slot.filter(|&s| role.linux_abi() && s < context_count(role)) {
                     let top = trap_stack_top(slot);
                     let rsp0 = ram.table_word(tss_address(slot) + 4) as usize;
                     assert_eq!(rsp0 % 16, 0);

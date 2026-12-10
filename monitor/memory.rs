@@ -60,13 +60,23 @@ pub use super::shim_syscalls::SIGNAL_ACTIONS;
 // Process-wide supervisor state, copied along with signal dispositions on fork.
 pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<shim_syscalls::Dispositions>();
 const _: () = assert!(SESSION_LEADER + 8 <= SIGNAL_ACTIONS + PAGE);
+// Worker contexts beyond the shim prefix use a separate supervisor-only bank.
+const PREFIX_STACKS: usize = (SIGNAL_ACTIONS - TRAP_STACK_BASE) / (2 * PAGE);
+const EXTRA_STACK_BASE: usize = 0x1a0000;
+const EXTRA_STACK_END: usize = EXTRA_STACK_BASE
+    + super::channel::MAX_THREAD_CONTEXTS.saturating_sub(PREFIX_STACKS) * 2 * PAGE;
 const _: () = assert!(super::channel::MAX_THREAD_CONTEXTS * TSS_STRIDE <= PAGE
-    && TRAP_STACK_BASE + super::channel::MAX_THREAD_CONTEXTS * 2 * PAGE <= SIGNAL_ACTIONS
+    && FIRST_TSS_SELECTOR + super::channel::MAX_THREAD_CONTEXTS * 16 <= SHIM_IDT - GDT
+    && (EXTRA_STACK_END == EXTRA_STACK_BASE || super::channel::MAILBOX_END <= EXTRA_STACK_BASE)
+    && EXTRA_STACK_END <= super::resource_manager_calls::PAGE_WINDOW
     && SIGNAL_ACTIONS + PAGE <= LINUX_USER_START
     && size_of::<super::shim_syscalls::SignalAction>() * super::shim_syscalls::SIGNAL_COUNT <= PAGE);
 pub fn tss_address(slot: usize) -> usize { TSS + slot * TSS_STRIDE }
 pub fn tss_selector(slot: usize) -> usize { FIRST_TSS_SELECTOR + slot * 16 }
-fn trap_stack_top(slot: usize) -> usize { TRAP_STACK_BASE + (slot + 1) * 2 * PAGE }
+fn trap_stack_top(slot: usize) -> usize {
+    if slot < PREFIX_STACKS { TRAP_STACK_BASE + (slot + 1) * 2 * PAGE }
+    else { EXTRA_STACK_BASE + (slot - PREFIX_STACKS + 1) * 2 * PAGE }
+}
 fn context_count(role: Role) -> usize {
     match role { Role::Linux => super::channel::THREAD_SLOTS, Role::ExecChild => super::channel::EXEC_THREADS, Role::ForkChild => super::channel::CORE_THREADS, Role::Worker(_) => super::channel::MAX_THREAD_CONTEXTS, _ => 1 }
 }
@@ -799,6 +809,7 @@ impl Ram {
         };
         addr >= if self.high().is_some() { LINUX_USER_START } else { ENTRY }
             && end < self.limit()
+            && !(self.high().is_some() && EXTRA_STACK_BASE < EXTRA_STACK_END && addr < EXTRA_STACK_END && end >= EXTRA_STACK_BASE)
             && (addr / PAGE..=end / PAGE).all(|p| self.1[p].load(Relaxed) & perm as u8 != 0)
     }
     pub fn executable_address(&self, addr: u64) -> bool { self.permitted(addr as usize, 1, EXEC) }
@@ -973,7 +984,7 @@ impl Ept {
         // remain supervisor-only, including in the kernel and driver guests.
         for addr in (0..ram.limit()).step_by(PAGE) {
             let user_start = if role.linux_abi() { LINUX_USER_START } else { ENTRY };
-            let access = if addr < user_start {
+            let access = if addr < user_start || matches!(role, Role::Worker(_)) && (EXTRA_STACK_BASE..EXTRA_STACK_END).contains(&addr) {
                 GuestPage::Supervisor
             } else if role.linux_abi() && (addr < super::channel::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
                 // ELF, stack and heap acquire user access only when backed.
