@@ -956,7 +956,7 @@ impl<'a> Sockets<'a> {
                 b,
                 c,
                 body,
-                (c == LISTENER && self.listener != Listener::Closed)
+                (c == LISTENER && owns_listener && self.listener != Listener::Closed)
                     || self
                         .streams
                         .get(c.wrapping_sub(CLIENT) as usize)
@@ -1271,6 +1271,7 @@ impl<'a> Sockets<'a> {
             }
             SOCKET if self.listener != Listener::Closed || self.events.is_unix(LISTENER) => -24,
             SOCKET => {
+                self.events.forget(LISTENER);
                 self.listener_owners = 1 << process;
                 self.listener = Listener::Created;
                 self.listener_nonblocking = b & SOCK_NONBLOCK != 0;
@@ -1444,7 +1445,11 @@ impl<'a> Sockets<'a> {
             return self.wait_or_again(false);
         }
         if nr == CLOSE && result == 0 {
-            if fd < crate::events::BASE { self.events.forget(fd); }
+            // A Unix alias can have the same number as a different process's
+            // listener. Keep the TCP watch until the last listener reference closes.
+            if fd < crate::events::BASE && (fd != LISTENER || self.listener == Listener::Closed) {
+                self.events.forget(fd);
+            }
             // A later open may reuse the same number before this waiter runs.
             for (slot, header) in self.waiting.iter_mut().enumerate() {
                 let Some(header) = header else { continue };

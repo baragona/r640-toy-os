@@ -19,6 +19,8 @@ const CLOEXEC: u64 = 0x80000;
 #[derive(Clone, Copy)]
 struct Watch {
     fd: u64,
+    // Event objects keep this canonical number until their last descriptor closes.
+    object_fd: u64,
     mask: u32,
     delivered: u32,
     data: [u8; 8],
@@ -349,7 +351,7 @@ impl Events {
         for d in self.objects.iter_mut().flatten() {
             if let Object::Epoll(w) = &mut d.object {
                 for slot in w {
-                    if slot.is_some_and(|v| v.fd == fd) {
+                    if slot.is_some_and(|v| v.object_fd == fd) {
                         *slot = None
                     }
                 }
@@ -484,7 +486,10 @@ impl Events {
         }
     }
     pub fn readiness(&self, fd: u64) -> Option<u32> {
-        Some(match &self.entry(fd)?.object {
+        self.object_readiness(self.index(fd)?)
+    }
+    fn object_readiness(&self, index: usize) -> Option<u32> {
+        Some(match &self.objects.get(index)?.as_ref()?.object {
             Object::UnixSocket { pending, .. } => u32::from(pending.is_some()),
             Object::Counter(v) => u32::from(*v != 0) | 4,
             Object::Reader { len, eof, .. } => u32::from(*len != 0) | (u32::from(*eof) << 4),
@@ -499,6 +504,7 @@ impl Events {
         })
     }
     pub fn ctl(&mut self, ep: u64, op: u64, fd: u64, event: &[u8], socket: bool) -> i64 {
+        let object_fd = self.index(fd).map_or(fd, |i| BASE + i as u64);
         if !socket && self.entry(fd).is_none() {
             return -9;
         }
@@ -512,7 +518,7 @@ impl Events {
         else {
             return -9;
         };
-        let old = w.iter().position(|s| s.is_some_and(|v| v.fd == fd));
+        let old = w.iter().position(|s| s.is_some_and(|v| v.fd == fd && v.object_fd == object_fd));
         let slot = match (op, old) {
             (1, None) => match w.iter().position(Option::is_none) {
                 Some(n) => n,
@@ -535,7 +541,7 @@ impl Events {
             return -22;
         }
         w[slot] = Some(Watch {
-            fd,
+            fd, object_fd,
             mask,
             delivered: 0,
             data: bytes[4..].try_into().unwrap(),
@@ -544,9 +550,10 @@ impl Events {
     }
     // An edge becomes eligible again when the underlying queue drains.
     pub fn drained(&mut self, fd: u64, bits: u32) {
+        let object_fd = self.index(fd).map_or(fd, |i| BASE + i as u64);
         for descriptor in self.objects.iter_mut().flatten() {
             if let Object::Epoll(watches) = &mut descriptor.object {
-                for watch in watches.iter_mut().flatten().filter(|w| w.fd == fd) {
+                for watch in watches.iter_mut().flatten().filter(|w| w.object_fd == object_fd) {
                     watch.delivered &= !bits;
                 }
             }
@@ -577,7 +584,10 @@ impl Events {
         let mut n = 0;
         let mut watches = *w;
         for watch in watches.iter_mut().flatten() {
-            let ready = self.readiness(watch.fd).unwrap_or_else(|| socket(watch.fd)) & (watch.mask | 8 | 16);
+            let state = if let Some(index) = watch.object_fd.checked_sub(BASE) {
+                self.object_readiness(index as usize).unwrap_or(0)
+            } else { socket(watch.object_fd) };
+            let ready = state & (watch.mask | 8 | 16);
             watch.delivered &= ready;
             let pending = if watch.mask & EDGE != 0 {
                 ready & !watch.delivered

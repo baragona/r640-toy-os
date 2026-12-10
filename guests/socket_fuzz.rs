@@ -339,6 +339,7 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
         interest[0] = 1;
         interest[4] = 77;
         assert_eq!(request(service, slot, [abi::EPOLL_CTL, epoll, 1, fd], &interest).0, 0);
+        assert_eq!(request(service, link::channel::worker_mailbox(0), [abi::CLOSE, fd, 0, 0], &[]).0, 0);
         assert_eq!(request(service, slot, [abi::EPOLL_PWAIT, epoll, 8, 0], &[]), (1, interest.to_vec()));
         assert_eq!(request(service, slot, [abi::CLOSE, epoll, 0, 0], &[]).0, 0);
         for worker in [0, 3] {
