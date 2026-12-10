@@ -38,7 +38,7 @@ fn additional_thread_slots_can_be_admitted_in_any_order() {
     assert_eq!(threads.admit_slot(1), Some(()));
     assert_eq!(threads.admit_slot(1), Some(()));
     assert_eq!(threads.admit_slot(2), Some(()));
-    assert_eq!(threads.admit_slot(channel::THREAD_SLOTS), None);
+    assert_eq!(threads.admit_slot(channel::MAX_THREAD_CONTEXTS), None);
 }
 
 #[test]
@@ -894,7 +894,7 @@ fn guest_memory_copies_require_contiguous_backing() {
 fn unanswered_linux_thread_does_not_occupy_another_threads_mailbox() {
     use channel::{Direction, Endpoint, Received};
     use memory::socket_endpoint;
-    assert!(socket_endpoint(channel::THREAD_SLOTS).is_none());
+    assert!(socket_endpoint(channel::SOCKET_ENDPOINTS).is_none());
     assert!(socket_endpoint(usize::MAX).is_none());
     let stalled = socket_endpoint(2).unwrap();
     let running = socket_endpoint(3).unwrap();
