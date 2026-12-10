@@ -528,6 +528,19 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     }
     let stream = request(service, 0, [abi::ACCEPT, fd, 0, 0x800], &[]).0 as u64;
     assert_eq!(stream, 4);
+    if link::channel::WORKER_VMS != 0 {
+        // A spawn helper closes fd 4 during redirection while Nginx owns this connection.
+        assert_eq!(request(service, 2, [abi::CLOSE, stream, 0, 0], &[]).0, -9);
+        let slot = link::channel::worker_mailbox(0);
+        let page = &link::SOCKET_CALL[slot];
+        page.fork_generation.store(102, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(service, slot, [abi::FCNTL, stream, 2, 1], &[]).0, 0);
+        assert_eq!(request(service, 0, [abi::FCNTL, stream, 1, 0], &[]).0, 0);
+        page.fork_generation.store(102 | link::channel::EXEC_GENERATION, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(service, slot, [abi::CLOSE, stream, 0, 0], &[]).0, -9);
+        page.fork_generation.store(0, std::sync::atomic::Ordering::Release);
+
+    }
     assert_eq!(request(service, 0, [abi::READ, stream, abi::MSG_PEEK | abi::MSG_DONTWAIT, 1], &[]).0, -11);
     frame[16..18].copy_from_slice(&43u16.to_be_bytes());
     frame[54..].copy_from_slice(b"abc");
