@@ -324,6 +324,16 @@ impl<'a> Sockets<'a> {
         Some(())
     }
 
+    fn process_id(&self, table: usize) -> u32 {
+        let generation = match table {
+            0 => self.service_generation.max(1),
+            crate::link::channel::SUBPROCESS_TABLE => self.subprocess_generation,
+            _ if table == THREAD_SLOTS - 1 => self.fork_generation,
+            _ => self.worker_generations.iter().enumerate().find_map(|(index, &value)|
+                (crate::link::channel::worker_table(index) == table).then_some(value)).unwrap_or(0),
+        };
+        generation & !crate::link::channel::EXEC_GENERATION
+    }
     fn sync_process_descriptors(&mut self) -> Option<()> {
         if !crate::link::channel::PREFORK { return Some(()); }
         let generation = Link::socket_endpoint(0).peer.service_generation.load(core::sync::atomic::Ordering::Acquire);
@@ -524,6 +534,8 @@ impl<'a> Sockets<'a> {
         let owns_listener = self.listener_owners & (1 << process) != 0;
         let result: i64 = match nr {
             _ if too_long => -36,
+            IOCTL if b == FIOASYNC => self.events.set_async(fd, c != 0),
+            FCNTL if b == F_SETOWN => self.events.set_async_owner(fd, c, self.process_id(process)),
             SOCKET if crate::link::channel::PREFORK && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
                 self.events.unix_socket(b & !1),
             BIND | CONNECT if self.events.is_unix(fd) => {
@@ -1146,14 +1158,7 @@ impl<'a> Sockets<'a> {
                 self.call_len = 0;
                 return None;
             }
-            OPENAT => match process_maps_open(match process {
-                0 => self.service_generation.max(1),
-                crate::link::channel::SUBPROCESS_TABLE => self.subprocess_generation & !crate::link::channel::EXEC_GENERATION,
-                _ if process == THREAD_SLOTS - 1 => self.fork_generation & !crate::link::channel::EXEC_GENERATION,
-                _ => self.worker_generations.iter().enumerate().find_map(|(index, &generation)|
-                    (crate::link::channel::worker_table(index) == process)
-                        .then_some(generation & !crate::link::channel::EXEC_GENERATION)).unwrap_or(0),
-            }, fd, body, c)
+            OPENAT => match process_maps_open(self.process_id(process), fd, body, c)
                 .or_else(|| crate::files::Files::package_open(fd, body, c)) {
                 Some(Ok(index)) => packages.open(index).map_or(-24, |fd| {
                     let bit = 1u8 << (fd - crate::link::channel::PACKAGE_FD);

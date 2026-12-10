@@ -14,6 +14,7 @@ pub const FD_LIMIT: u64 = BASE + N as u64;
 const EDGE: u32 = 1 << 31;
 const WATCHES: usize = 12;
 const NONBLOCK: u64 = 0x800;
+const ASYNC: u64 = 0x2000;
 const CLOEXEC: u64 = 0x80000;
 #[derive(Clone, Copy)]
 struct Watch {
@@ -37,6 +38,7 @@ struct Descriptor {
     object: Object,
     flags: u64,
     pipe_inode: Option<u64>,
+    async_owner: u32,
     owners: [u16; PROCESS_TABLES],
     cloexec: [u16; PROCESS_TABLES],
 }
@@ -144,7 +146,7 @@ impl Events {
     }
     fn add(&mut self, object: Object, flags: u64) -> Result<u64, i64> {
         let i = self.objects.iter().position(Option::is_none).ok_or(-24i64)?;
-        self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, owners: [0; PROCESS_TABLES],
+        self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, async_owner: 0, owners: [0; PROCESS_TABLES],
             cloexec: [0; PROCESS_TABLES] });
         let d = self.objects[i].as_mut().unwrap();
         d.owners[self.process] = 1;
@@ -354,6 +356,19 @@ impl Events {
             }
         }
     }
+    pub fn set_async(&mut self, fd: u64, enabled: bool) -> i64 {
+        let Some(d) = self.entry_mut(fd) else { return -9; };
+        if !matches!(d.object, Object::UnixStream { .. }) { return -25; }
+        if enabled { d.flags |= ASYNC; } else { d.flags &= !ASYNC; }
+        0
+    }
+    pub fn set_async_owner(&mut self, fd: u64, owner: u64, caller: u32) -> i64 {
+        let Some(d) = self.entry_mut(fd) else { return -9; };
+        if !matches!(d.object, Object::UnixStream { .. }) { return -22; }
+        if owner != 0 && owner != u64::from(caller) { return -3; }
+        d.async_owner = owner as u32;
+        0
+    }
     pub fn fcntl(&mut self, fd: u64, op: u64, value: u64) -> i64 {
         let owner = self.bit(fd);
         let process = self.process;
@@ -364,8 +379,9 @@ impl Events {
                 d.cloexec[process] = (d.cloexec[process] & !owner) | if value & 1 != 0 { owner } else { 0 };
                 0
             }
+            9 if matches!(d.object, Object::UnixStream { .. }) => i64::from(d.async_owner),
             3 => {
-                (d.flags & NONBLOCK) as i64
+                (d.flags & (NONBLOCK | ASYNC)) as i64
                     | match d.object {
                         Object::Writer(_) => 1,
                         Object::Reader { .. } => 0,
@@ -685,6 +701,22 @@ fn forked_feedback_descriptor_survives_exec_and_parent_keeps_its_endpoint() {
     let mut bytes = [0; 2];
     assert_eq!(events.read(parent, &mut bytes), 2);
     assert_eq!(&bytes, b"ok");
+}
+
+#[test]
+fn async_socket_configuration_is_shared_by_inherited_handles_and_scoped_to_the_caller() {
+    let mut events = Events::new();
+    let [fd, _] = events.socket_pair(0).unwrap().map(|value| value as u64);
+    assert_eq!(events.set_async(fd, true), 0);
+    assert_eq!(events.set_async_owner(fd, 42, 41), -3);
+    assert_eq!(events.set_async_owner(fd, 41, 41), 0);
+    events.inherit(0, 1).unwrap();
+    events.select_process(1).unwrap();
+    assert_eq!(events.fcntl(fd, 9, 0), 41);
+    assert_eq!(events.fcntl(fd, 3, 0) as u64 & ASYNC, ASYNC);
+    assert_eq!(events.set_async(fd, false), 0);
+    events.select_process(0).unwrap();
+    assert_eq!(events.fcntl(fd, 3, 0) as u64 & ASYNC, 0);
 }
 
 #[test]

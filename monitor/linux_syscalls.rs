@@ -465,7 +465,15 @@ impl Process {
                 ];
                 None
             }
-            16 => Some(25),
+            IOCTL if b == FIOASYNC => {
+                if !ram.user_range(c as usize, 4, false) { Some(14) } else {
+                    let mut enabled = [0; 4];
+                    ram.read(c as usize, &mut enabled);
+                    args = [IOCTL, a, FIOASYNC, u64::from(u32::from_ne_bytes(enabled) != 0)];
+                    None
+                }
+            }
+            IOCTL => Some(25),
             FCNTL if matches!(b, 5 | 6) => {
                 let query = b == 5;
                 if !ram.user_range(c as usize, FLOCK_BYTES, query) {
@@ -480,7 +488,7 @@ impl Process {
             }
             FCNTL => {
                 // Getter and unsupported commands have no argument buffer.
-                args[3] = if matches!(b, 0 | 2 | 4 | 1030) {
+                args[3] = if matches!(b, 0 | 2 | 4 | F_SETOWN | 1030) {
                     c as u32 as u64
                 } else {
                     0
