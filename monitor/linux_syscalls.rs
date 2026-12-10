@@ -13,6 +13,8 @@ use super::{
 pub const SCHED_GETAFFINITY: u64 = 204;
 const WRITEV: u64 = 20;
 const PPOLL: u64 = 271;
+const GETRESUID: u64 = 118;
+const GETRESGID: u64 = 120;
 const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV. IPC still carries at most LIMIT bytes.
 
 // Every argument form of a listed call must preserve guest mappings and JIT
@@ -411,6 +413,17 @@ impl Process {
                     };
                     None
                 }
+            }
+            GETRESUID | GETRESGID => {
+                let identity = super::shim_syscalls::USER_ID.to_ne_bytes();
+                for dst in [a, b, c] {
+                    if !ram.user_range(dst as usize, identity.len(), true) || !ram.write(dst as usize, &identity) {
+                        gpr[0] = (-14i64) as u64;
+                        return Some(true);
+                    }
+                }
+                gpr[0] = 0;
+                return Some(true);
             }
             PRLIMIT64 if c != 0 || gpr[9] != 0 => {
                 let dst = gpr[9] as usize;
@@ -1096,6 +1109,22 @@ mod tests {
         let mut old = [0; RLIMIT_BYTES];
         assert!(MAPPED.read(dst, &mut old));
         assert_eq!(old, [13; RLIMIT_BYTES]);
+        for nr in [118, 120] {
+            let mut regs = [0; 15];
+            regs[0] = nr;
+            for (offset, reg) in [5, 4, 3].into_iter().enumerate() {
+                regs[reg] = (dst + offset * 4) as u64;
+            }
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(regs[0], 0);
+            let mut ids = [0; 12];
+            assert!(MAPPED.read(dst, &mut ids));
+            assert_eq!(ids.as_slice(), super::super::shim_syscalls::USER_ID.to_ne_bytes().repeat(3));
+            regs[0] = nr;
+            regs[4] = u64::MAX;
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(regs[0] as i64, -14);
+        }
         MAPPED.write(dst, &[0; 4]);
         for nr in (0..=1024).chain([0x4000_0000, u64::MAX]) {
             let mut process = Process::new(0);
@@ -1172,7 +1201,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 83 | 87 | 89 | 90 | 257 | 262 | 293 => {
+                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 83 | 87 | 89 | 90 | 118 | 120 | 257 | 262 | 293 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),
