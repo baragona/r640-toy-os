@@ -931,6 +931,9 @@ impl Ept {
         }
         let stack_size = match role {
             role if role.linux_abi() => LINUX_STACK_BYTES,
+            // The prefork kernel keeps four temporary file buffers and their
+            // initialization space on its private stack.
+            Role::Kernel if super::channel::PREFORK => 160 * 1024,
             Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O
             _ => 32 * 1024,
         };
