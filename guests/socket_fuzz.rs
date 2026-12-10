@@ -474,6 +474,35 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
         assert_eq!(request(service, 2, [abi::WRITE, peer, 0, 1], b"x").0, 1);
         assert_eq!(request(service, 2, select, &[]).0, 1);
         assert_eq!(request(service, 2, poll, &[]).0, 1);
+        // The real WSGI loader waits on its owner pipe and Unix listener. During
+        // concurrent Passenger startup the listener can occupy the upper fd word.
+        let mut handles = Vec::new();
+        loop {
+            let fd = request(service, 2, [abi::EVENTFD2, 0, 0, 0], &[]).0;
+            assert!(fd >= 0);
+            handles.push(fd as u64);
+            if fd >= 64 { break; }
+        }
+        let counter = *handles.last().unwrap();
+        let high_mask = 1u64 << (counter - 64);
+        let select_call = [abi::SELECT, 0, 0, u64::MAX].map(u64::to_le_bytes).concat();
+        let call = [select_call.as_slice(), &high_mask.to_le_bytes(), &[0; 8]].concat();
+        let waiter = Endpoint { outbound: Direction::SocketCall, own: &link::SOCKET_CALL[2], peer: &link::SOCKET_RETURN[2] };
+        assert!(waiter.send(&call));
+        poll_mailboxes(service, &mut out);
+        let mut reply = [0; 40];
+        assert_eq!(waiter.receive(&mut reply), Received::Empty);
+        let writer = link::channel::worker_mailbox(0);
+        let old = link::SOCKET_CALL[writer].file_table.swap(link::SOCKET_CALL[2].file_table.load(Relaxed), Relaxed);
+        assert_eq!(request(service, writer, [abi::WRITE, counter, 0, 8], &1u64.to_le_bytes()).0, 8);
+        link::SOCKET_CALL[writer].file_table.store(old, Relaxed);
+        poll_mailboxes(service, &mut out);
+        assert_eq!(waiter.receive(&mut reply), Received::Message(40));
+        assert_eq!(reply[..8], 1i64.to_le_bytes());
+        assert_eq!(reply[8..16], [0; 8]);
+        assert_eq!(reply[16..24], high_mask.to_le_bytes());
+        assert_eq!(reply[24..], [0; 16]);
+        for fd in handles { assert_eq!(request(service, 2, [abi::CLOSE, fd, 0, 0], &[]).0, 0); }
         for handle in [end, peer, 3] {
             assert_eq!(request(service, 2, [abi::CLOSE, handle, 0, 0], &[]).0, 0);
         }

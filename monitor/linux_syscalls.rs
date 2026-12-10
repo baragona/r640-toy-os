@@ -73,7 +73,8 @@ enum Reply {
     Connect,
     Select {
         ptr: [usize; 3],
-        requested: [u64; 2],
+        requested: [u128; 2],
+        bytes: usize,
     },
     Events {
         dst: usize,
@@ -242,22 +243,17 @@ impl Process {
                     ram.write(dst, data);
                     true
                 }
-                Reply::Select { ptr, requested } => {
-                    if data.len() != 16 {
-                        return true;
-                    }
-                    let ready = [word(data, 0).unwrap(), word(data, 1).unwrap(), 0];
-                    if ready[0] & !requested[0] != 0
-                        || ready[1] & !requested[1] != 0
+                Reply::Select { ptr, requested, bytes } => {
+                    let Ok(masks) = <&[u8; 32]>::try_from(data) else { return true; };
+                    let (read, write) = masks.split_at(16);
+                    let ready = [u128::from_le_bytes(read.try_into().unwrap()),
+                        u128::from_le_bytes(write.try_into().unwrap()), 0];
+                    if ready[0] & !requested[0] != 0 || ready[1] & !requested[1] != 0
                         || u64::from(ready[0].count_ones() + ready[1].count_ones()) != ret as u64
-                        || ptr.iter().any(|&p| p != 0 && !ram.user_range(p, 8, true))
-                    {
-                        return true;
-                    }
+                        || ptr.iter().any(|&p| p != 0 && bytes != 0 && !ram.user_range(p, bytes, true))
+                    { return true; }
                     for (p, mask) in ptr.into_iter().zip(ready) {
-                        if p != 0 {
-                            ram.write(p, &mask.to_ne_bytes());
-                        }
+                        if p != 0 && bytes != 0 { ram.write(p, &mask.to_le_bytes()[..bytes]); }
                     }
                     true
                 }
@@ -591,23 +587,24 @@ impl Process {
                     error
                 }
             }
-            SELECT | 270 if a > 64 || (nr == 270 && gpr[8] != 0) => Some(22),
+            SELECT | 270 if a > 128 || (nr == 270 && gpr[8] != 0) => Some(22),
             SELECT | 270 => {
                 let ptr = [b as usize, c as usize, gpr[9] as usize];
                 let timeout = gpr[7] as usize;
-                if ptr.iter().any(|&p| p != 0 && !ram.user_range(p, 8, true))
+                let bytes = a.div_ceil(64) as usize * 8;
+                if ptr.iter().any(|&p| p != 0 && bytes != 0 && !ram.user_range(p, bytes, true))
                     || (timeout != 0 && !ram.user_range(timeout, 16, false))
                 {
                     Some(14)
                 } else {
                     let mut sets = [0; 2];
-                    let include = u64::MAX.checked_shr(64 - a as u32).unwrap_or(0);
+                    let include = u128::MAX.checked_shr(128 - a as u32).unwrap_or(0);
                     for (set, p) in sets.iter_mut().zip(ptr) {
-                        let mut data = [0; 8];
-                        if p != 0 {
-                            ram.read(p, &mut data);
+                        let mut data = [0; 16];
+                        if p != 0 && bytes != 0 {
+                            ram.read(p, &mut data[..bytes]);
                         }
-                        *set = u64::from_ne_bytes(data) & include;
+                        *set = u128::from_le_bytes(data) & include;
                     }
                     let deadline = if timeout == 0 {
                         u64::MAX
@@ -629,10 +626,16 @@ impl Process {
                             .saturating_add(seconds.saturating_mul(1000))
                             .saturating_add(fraction.div_ceil(units / 1000))
                     };
-                    args = [SELECT, sets[0], sets[1], deadline];
+                    args = [SELECT, sets[0] as u64, sets[1] as u64, deadline];
+                    if bytes > 8 {
+                        for mask in sets {
+                            packet[size..size + 8].copy_from_slice(&((mask >> 64) as u64).to_le_bytes());
+                            size += 8;
+                        }
+                    }
                     expected = Reply::Select {
                         ptr,
-                        requested: sets,
+                        requested: sets, bytes,
                     };
                     None
                 }
@@ -1039,6 +1042,21 @@ mod tests {
             let mut result = 0;
             assert!(process.complete(&RAM, &mut result, Received::Message(8 + bytes), &packet));
             assert!(process.pending.is_none());
+            assert_eq!(result as i64, want);
+        }
+    }
+
+    #[test]
+    fn select_reply_accepts_only_requested_high_descriptors_and_exact_count() {
+        let wanted = 1u128 << 97;
+        for (returned, count, want) in [(wanted, 1i64, 1i64), (wanted << 1, 1, -5), (wanted, 0, -5)] {
+            let mut process = Process::new(0);
+            process.pending = Some(Reply::Select { ptr: [0; 3], requested: [wanted, 0], bytes: 16 });
+            let mut packet = [0u8; 40];
+            packet[..8].copy_from_slice(&count.to_le_bytes());
+            packet[8..24].copy_from_slice(&returned.to_le_bytes());
+            let mut result = 0;
+            assert!(process.complete(&RAM, &mut result, Received::Message(packet.len()), &packet));
             assert_eq!(result as i64, want);
         }
     }

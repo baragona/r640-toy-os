@@ -525,8 +525,8 @@ impl<'a> Sockets<'a> {
             self.waiting[self.slot] = None;
             self.call[..HEADER].copy_from_slice(&header);
             self.call_len = HEADER;
-            if word(&header, 0) == Some(WRITE) {
-                let n = (word(&header, 3)? as usize).min(LIMIT);
+            if matches!(word(&header, 0), Some(WRITE | SELECT)) {
+                let n = if word(&header, 0) == Some(SELECT) { 16 } else { (word(&header, 3)? as usize).min(LIMIT) };
                 self.blocked_writes.restore(self.slot, &mut self.call[HEADER..HEADER + n]);
                 self.call_len += n;
             }
@@ -838,13 +838,17 @@ impl<'a> Sockets<'a> {
                     _ => -92,
                 }
             }
+            SELECT if !body.is_empty() && body.len() != 16 => -22,
             SELECT => {
-                let mut ready = [0u64; 2];
-                let mut watched = fd | b;
+                let high = if body.is_empty() { &[0u8; 16][..] } else { body };
+                let read = u128::from(fd) | (u128::from(word(high, 0)?) << 64);
+                let write = u128::from(b) | (u128::from(word(high, 1)?) << 64);
+                let mut ready = [0u128; 2];
+                let mut watched = read | write;
                 let mut invalid = false;
                 while watched != 0 {
                     let i = watched.trailing_zeros() as u64;
-                    let bit = 1u64 << i;
+                    let bit = 1u128 << i;
                     watched &= !bit;
                     let state = if let Some(state) = self.files.fifo_readiness(i).or_else(|| self.events.readiness(i)) {
                         state
@@ -869,10 +873,10 @@ impl<'a> Sockets<'a> {
                         break;
                     };
                     if state & (1 | 8 | 16) != 0 {
-                        ready[0] |= fd & bit;
+                        ready[0] |= read & bit;
                     }
                     if state & 4 != 0 {
-                        ready[1] |= b & bit;
+                        ready[1] |= write & bit;
                     }
                 }
                 if invalid {
@@ -880,11 +884,12 @@ impl<'a> Sockets<'a> {
                 } else {
                     let n = ready[0].count_ones() + ready[1].count_ones();
                     if n == 0 && !self.deadline_reached(c) {
+                        self.blocked_writes.save(self.slot, high);
                         return self.wait_or_again(false);
                     }
-                    self.reply[8..16].copy_from_slice(&ready[0].to_ne_bytes());
-                    self.reply[16..24].copy_from_slice(&ready[1].to_ne_bytes());
-                    copied = 16;
+                    self.reply[8..24].copy_from_slice(&ready[0].to_le_bytes());
+                    self.reply[24..40].copy_from_slice(&ready[1].to_le_bytes());
+                    copied = 32;
                     n as i64
                 }
             }
