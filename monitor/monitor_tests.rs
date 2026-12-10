@@ -129,7 +129,7 @@ fn first_guest_has_private_code_stack_and_no_channel_grants() {
     let role = channel::Role::Manager;
     assert_eq!(ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf"))), Some(0));
     assert_eq!(ept.permissions(ENTRY), 5);
-    assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
+    assert_eq!(ept.permissions(RAM.start(role).1 as usize), 3);
     for address in (channel::BASE..=channel::TEST_REPORT).step_by(PAGE) {
         assert_eq!(ept.permissions(address), 0);
     }
@@ -169,6 +169,29 @@ fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
     for addr in (channel::BASE..=channel::TEST_REPORT).step_by(PAGE) {
         assert_eq!(server.permissions(addr), 0);
         assert_eq!(shell.permissions(addr), 0);
+    }
+}
+
+#[test]
+fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
+    static RAM: Ram = Ram::new();
+    let role = channel::Role::Kernel;
+    let mut ept = Ept::new();
+    ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf"))).unwrap();
+    let sp = RAM.start(role).1 as usize;
+    assert_eq!(sp % 16, 8);
+    assert_eq!(ept.permissions(sp), 3);
+    assert_eq!(ept.permissions(resource_manager_calls::PAGE_WINDOW), 0);
+    if channel::WORKER_VMS != 0 {
+        assert_eq!(sp + 8, ENTRY);
+        let base = ENTRY - 384 * 1024;
+        for page in (base..ENTRY).step_by(PAGE) {
+            assert_eq!(ept.permissions(page), 3);
+            let mut pte = [0; 8];
+            assert!(RAM.read(0x6000 + page / PAGE * 8, &mut pte));
+            assert_eq!(u64::from_le_bytes(pte) & 7, 7);
+        }
+        assert_eq!(ept.permissions(base - PAGE), 0);
     }
 }
 
@@ -288,7 +311,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                     || ept.permissions(addr) & 1 != 0))
                     || (role == channel::Role::Kernel
                         && addr >= 0x20000
-                        && ept.permissions(addr) == 1)
+                        && (ept.permissions(addr) == 1 || channel::WORKER_VMS != 0 && (ENTRY - 384 * 1024..ENTRY).contains(&addr)))
             );
         }
         assert_eq!(entry(0x2010), 0);
@@ -304,7 +327,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             )
         );
         assert_eq!(ept.permissions(RAM[i].start(role).0 as usize), 5);
-        assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
+        assert_eq!(ept.permissions(RAM[i].start(role).1 as usize), 3);
         assert_eq!(ept.permissions(0), 0);
         for addr in (0..memory::LINUX_END).step_by(PAGE) {
             assert_ne!(ept.permissions(addr) & 6, 6, "writable executable page");
