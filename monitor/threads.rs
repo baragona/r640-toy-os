@@ -117,16 +117,19 @@ impl Threads {
     /// and the destination group locked. Only publish the child after copying.
     pub fn fork_into(&mut self, source: &Ram, child: &mut Self, dest: &Ram,
                      regs: &Registers, child_tid: usize) -> Option<u64> {
-        if self.live_mask() != 1 || child.live_mask() != 0 { return Some(EAGAIN); }
+        // The translation rendezvous has stopped all parent vCPUs. The child
+        // inherits the calling thread alone, even when another thread owns slot 0.
+        if self.slots[self.active].id == 0 || child.live_mask() != 0 { return Some(EAGAIN); }
         if !source.user_range(child_tid, 4, true) { return Some(EFAULT); }
-        let pid = self.next_id;
+        let parent_pid = read64(source, super::memory::process_ids_slot(self.active)) as u32;
+        if parent_pid == 0 { return None; }
+        let pid = self.next_id.max(parent_pid.checked_add(1)?);
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
-        let mailbox = super::memory::socket_endpoint(self.slots[self.active].syscall.endpoint_slot())?;
+        let parent_table = self.slots[self.active].syscall.file_table();
+        let mailbox = super::memory::socket_endpoint(parent_table)?;
         let state = vmx::user_state()?;
         source.copy_process_image(dest)?;
         let context = super::memory::shim_context(0);
-        let parent_pid = read64(source, super::memory::process_ids_slot(self.active)) as u32;
-        if parent_pid == 0 { return None; }
         let ids = u64::from(pid) | (u64::from(parent_pid) << 32);
         let mask = read64(source, super::memory::signal_mask_slot(self.active));
         for (addr, value) in [(context, u64::from(pid)), (super::memory::process_ids_slot(0), ids),
@@ -136,7 +139,7 @@ impl Threads {
         dest.write(child_tid, &pid.to_le_bytes()).then_some(())?;
         if self.children.start(0, pid as i32).is_none() { return Some(EAGAIN); }
         let endpoint = child.slots[0].syscall.endpoint_slot();
-        super::memory::socket_endpoint(0)?.peer.packages.inherit(self.slots[self.active].syscall.endpoint_slot(), endpoint)?;
+        super::memory::socket_endpoint(0)?.peer.packages.inherit(parent_table, endpoint)?;
         let mut child_regs = regs.clone();
         child_regs.gpr[0] = 0;
         child.slots[0] = Thread { signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,

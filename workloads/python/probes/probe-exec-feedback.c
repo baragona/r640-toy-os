@@ -35,17 +35,43 @@ static void *record_tid(void *destination) {
     return NULL;
 }
 
-static int join_five_threads(void) {
+// Fork while the leader and four sibling threads are still live. Only the
+// calling thread should survive in the child, with a private copy of its TLS.
+static void *fork_from_helper(void *destination) {
+    local_tid = gettid();
+    atomic_fetch_add(&arrived, 1);
+    while (atomic_load(&arrived) != helpers) sched_yield();
+    const pid_t parent = getpid();
+    const pid_t caller = local_tid;
+    const pid_t child = fork();
+    int status;
+    if (child == 0) {
+        if (getppid() != parent || gettid() != getpid() || local_tid != caller) _exit(42);
+        struct identity ids = {getpid(), getppid()};
+        if (write(feedback_fd, &ids, sizeof(ids)) != sizeof(ids)) _exit(43);
+        local_tid = 0;
+        atomic_store(&released, 1);
+        _exit(23);
+    }
+    int failed = child < 0 || waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 23 || atomic_load(&released) || local_tid != caller;
+    *(pid_t *)destination = local_tid;
+    atomic_store(&released, 1);
+    return failed ? (void *)1 : NULL;
+}
+
+static int join_five_threads(int fork_helper) {
     pthread_t threads[helpers];
     pid_t ids[helpers];
     for (int i = 0; i < helpers; i++) {
-        int err = pthread_create(&threads[i], NULL, record_tid, &ids[i]);
+        int err = pthread_create(&threads[i], NULL, fork_helper && i == 0 ? fork_from_helper : record_tid, &ids[i]);
         if (err) return err;
     }
     while (atomic_load(&arrived) != helpers) sched_yield();
-    atomic_store(&released, 1);
+    if (!fork_helper) atomic_store(&released, 1);
     for (int i = 0; i < helpers; i++) {
-        if (pthread_join(threads[i], NULL) || ids[i] == getpid()) return 40;
+        void *result;
+        if (pthread_join(threads[i], &result) || result || ids[i] == getpid()) return 40;
         for (int j = 0; j < i; j++) if (ids[j] == ids[i]) return 41;
     }
     return 0;
@@ -59,9 +85,9 @@ int main(int argc, char **argv) {
         if (error) return error;
         return pthread_join(thread, &result) || result != NULL;
     }
-    if (argc == 2 && (strcmp(argv[1], "child") == 0 || strcmp(argv[1], "child-six") == 0)) {
-        if (strcmp(argv[1], "child-six") == 0) {
-            int err = join_five_threads();
+    if (argc == 2 && (strcmp(argv[1], "child") == 0 || strcmp(argv[1], "child-six") == 0 || strcmp(argv[1], "child-fork") == 0)) {
+        if (strcmp(argv[1], "child") != 0) {
+            int err = join_five_threads(strcmp(argv[1], "child-fork") == 0);
             if (err) return err;
         }
         struct identity ids = { getpid(), getppid() };
@@ -78,6 +104,7 @@ int main(int argc, char **argv) {
         if (pair[1] != feedback_fd) close(pair[1]);
         const char *mode = argc == 2 && strcmp(argv[1], "--pthread") == 0 ? "child-thread" : "child";
         if (argc == 2 && strcmp(argv[1], "--six-threads") == 0) mode = "child-six";
+        if (argc == 2 && strcmp(argv[1], "--nested-fork") == 0) mode = "child-fork";
         execl("/worker", "/worker", mode, (char *)0);
         _exit(5);
     }
@@ -86,6 +113,11 @@ int main(int argc, char **argv) {
     int status;
     if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) return 6;
     struct identity ids;
+    if (argc == 2 && strcmp(argv[1], "--nested-fork") == 0) {
+        struct identity grandchild;
+        if (read(pair[0], &grandchild, sizeof(grandchild)) != sizeof(grandchild) ||
+            grandchild.parent != child || grandchild.child == child || grandchild.child == getpid()) return 8;
+    }
     if (read(pair[0], &ids, sizeof(ids)) != sizeof(ids)) return 7;
     printf("child pid=%d waited=%d reported parent=%d parent=%d\n",
            ids.child, child, ids.parent, getpid());

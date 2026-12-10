@@ -637,6 +637,7 @@ mod ticks {
 #[path = "../guests/files.rs"]
 mod files;
 mod link {
+    pub(crate) use crate::channel;
     use super::files::DatabaseFile;
     pub(crate) static DB_FILES: [DatabaseFile; 2] = [const { DatabaseFile::new() }; 2];
 }

@@ -286,6 +286,18 @@ impl Sockets {
         Some(())
     }
 
+    fn inherit_process_descriptors(&mut self, parent: usize, child: usize) -> Option<()> {
+        self.files.inherit_descriptors(parent, child);
+        self.events.inherit(parent, child)?;
+        self.closed_stdio[child] = self.closed_stdio[parent];
+        self.console_aliases[child] = self.console_aliases[parent];
+        self.stdio_flags[child] = self.stdio_flags[parent];
+        self.package_cloexec[child] = self.package_cloexec[parent];
+        self.listener_owners &= !(1 << child);
+        if self.listener_owners & (1 << parent) != 0 { self.listener_owners |= 1 << child; }
+        Some(())
+    }
+
     fn sync_process_descriptors(&mut self) -> Option<()> {
         if !crate::link::channel::PREFORK { return Some(()); }
         let generation = Link::socket_endpoint(0).peer.service_generation.load(core::sync::atomic::Ordering::Acquire);
@@ -306,13 +318,7 @@ impl Sockets {
             self.notified.fill(true);
         } else if (generation ^ self.fork_generation) & !crate::link::channel::EXEC_GENERATION != 0 {
             let worker = THREAD_SLOTS - 1;
-            self.files.inherit_descriptors(0, worker);
-            self.events.inherit(0, worker)?;
-            self.closed_stdio[worker] = self.closed_stdio[0];
-            self.console_aliases[worker] = self.console_aliases[0];
-            self.stdio_flags[worker] = self.stdio_flags[0];
-            self.package_cloexec[worker] = self.package_cloexec[0];
-            self.listener_owners = (self.listener_owners & !(1 << worker)) | ((self.listener_owners & 1) << worker);
+            self.inherit_process_descriptors(0, worker)?;
         }
         if generation != self.fork_generation && generation & crate::link::channel::EXEC_GENERATION != 0 {
             self.close_on_exec(THREAD_SLOTS - 1)?;
@@ -339,13 +345,7 @@ impl Sockets {
             self.console_aliases[child].fill(None);
             self.listener_owners &= !(1 << child);
             if current != 0 {
-                self.package_cloexec[child] = self.package_cloexec[parent];
-                self.files.inherit_descriptors(parent, child);
-                self.events.inherit(parent, child)?;
-                self.closed_stdio[child] = self.closed_stdio[parent];
-                self.console_aliases[child] = self.console_aliases[parent];
-                self.stdio_flags[child] = self.stdio_flags[parent];
-                if self.listener_owners & (1 << parent) != 0 { self.listener_owners |= 1 << child; }
+                self.inherit_process_descriptors(parent, child)?;
             }
         }
         if (parent_changed || current != self.subprocess_generation) && current & crate::link::channel::EXEC_GENERATION != 0 {

@@ -132,6 +132,7 @@ impl Process {
     }
     pub fn publish_file_table(&mut self) -> Option<()> { self.select_file_table(self.file_table) }
     pub fn endpoint_slot(&self) -> usize { self.slot }
+    pub fn file_table(&self) -> usize { self.file_table }
 
     pub fn waiting_slot(&self) -> Option<usize> { self.pending.map(|_| self.slot) }
 
