@@ -6,12 +6,11 @@ pub const SHELL: u64 = 1;
 pub const SQL_WRITER: u64 = 2;
 pub const SQL_RECOVERY: u64 = 3;
 pub const EXEC: u64 = 4;
-pub const EXEC_POINTERS: usize = 21;
-pub const STRING_OFFSET: usize = 512;
+pub const EXEC_POINTERS: usize = 64;
+pub const STRING_OFFSET: usize = 1024;
 
 /// Read-only inputs consumed by the shim before it starts userspace.
 #[repr(C)]
-#[derive(Default)]
 pub struct Boot {
     pub header: Header,
     pub header_segment: u64, // mapped address of the segment containing the program headers
@@ -26,6 +25,15 @@ pub struct Boot {
     pub exec_counts: [u64; 2], // argc, envc
     pub exec_filename: u64,
     pub exec_pointers: [u64; EXEC_POINTERS],
+}
+
+impl Default for Boot {
+    fn default() -> Self {
+        Self { header: Header::default(), header_segment: 0, segment_offset: 0,
+            program_bias: 0, interpreter_bias: 0, interpreter_entry: 0, variant: MAIN,
+            entropy: [0; 2], paging: [0; 4], exec_pid: 0, exec_counts: [0; 2],
+            exec_filename: 0, exec_pointers: [0; EXEC_POINTERS] }
+    }
 }
 
 pub const INITIAL_SP: usize = 0x20_0000 - 8192;

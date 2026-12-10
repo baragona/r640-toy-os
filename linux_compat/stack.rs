@@ -4,8 +4,8 @@
 // The loader places the image facts, environment count,
 // argument count and argument pointers in the private shim boot page.
 pub const HEADER_WORDS: usize = 7;
-pub const BOOT_WORDS: usize = 64;
-pub const STACK_WORDS: usize = 50; // leaves room for AT_EXECFN with a full argument vector
+pub const BOOT_WORDS: usize = HEADER_WORDS + super::boot::EXEC_POINTERS;
+pub const STACK_WORDS: usize = super::boot::EXEC_POINTERS + 3 + 26; // argc, terminators and 13 auxiliary pairs
 
 pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS], filename: u64) -> Option<()> {
     let [phdr, phnum, interpreter, entry, random, envc, argc] = *boot.first_chunk::<HEADER_WORDS>()?;
@@ -39,14 +39,15 @@ fn full_stack_keeps_environment_and_auxiliary_vector_within_the_header() {
     let mut boot = [0; BOOT_WORDS];
     let mut out = [u64::MAX; STACK_WORDS];
     boot[5] = 1;
-    boot[27] = 0x1234;
-    boot[6] = 20;
-    boot[7..27].fill(0x9876);
+    let argc = super::boot::EXEC_POINTERS - 1;
+    boot[HEADER_WORDS + argc] = 0x1234;
+    boot[6] = argc as u64;
+    boot[HEADER_WORDS..HEADER_WORDS + argc].fill(0x9876);
     assert_eq!(initialize(&mut out, &boot, 0x4567), Some(()));
-    assert_eq!(out[0], 20);
-    assert_eq!(&out[21..24], &[0, 0x1234, 0]);
-    assert_eq!(&out[46..], &[31, 0x4567, 0, 0]);
-    for count in [21, u64::MAX] {
+    assert_eq!(out[0], argc as u64);
+    assert_eq!(&out[argc + 1..argc + 4], &[0, 0x1234, 0]);
+    assert_eq!(&out[STACK_WORDS - 4..], &[31, 0x4567, 0, 0]);
+    for count in [argc as u64 + 1, u64::MAX] {
         boot[6] = count;
         let original = out;
         assert_eq!(initialize(&mut out, &boot, 0x4567), None);
