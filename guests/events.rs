@@ -13,6 +13,8 @@ pub const FD_LIMIT: u64 = BASE + N as u64;
 
 const EDGE: u32 = 1 << 31;
 const WATCHES: usize = 12;
+// The native Passenger configuration with two WSGI workers keeps five named listeners open.
+const UNIX_NAMES: usize = if crate::link::channel::WORKER_VMS > 0 { 5 } else { 4 };
 const NONBLOCK: u64 = 0x800;
 const ASYNC: u64 = 0x2000;
 const CLOEXEC: u64 = 0x80000;
@@ -57,13 +59,13 @@ struct UnixName {
 }
 pub struct Events {
     objects: [Option<Descriptor>; N],
-    names: [Option<UnixName>; 4],
+    names: [Option<UnixName>; UNIX_NAMES],
     next_inode: u64,
     process: usize,
 }
 impl Events {
     pub const fn new() -> Self {
-        Self { objects: [None; N], names: [None; 4], next_inode: 1, process: 0 }
+        Self { objects: [None; N], names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         if process >= PROCESS_TABLES { return None; }
@@ -864,4 +866,16 @@ fn closing_a_workers_pipe_preserves_its_siblings_inherited_writer() {
     assert_eq!(&data, b"b");
     assert_eq!(events.read(r, &mut data), 0);
     assert!(events.select_process(PROCESS_TABLES).is_none());
+}
+
+#[test]
+fn passenger_can_bind_five_simultaneous_named_listeners() {
+    if crate::link::channel::WORKER_VMS == 0 { return; }
+    let mut events = Events::new();
+    for i in 0..5 {
+        let fd = events.unix_socket(0);
+        assert!(fd >= 0);
+        assert_eq!(events.unix_bind(fd as u64, &[b'/', b'a' + i], 0o700), 0);
+        assert_eq!(events.unix_listen(fd as u64), 0);
+    }
 }
