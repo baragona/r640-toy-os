@@ -809,7 +809,7 @@ impl Files {
         // refer to the same bytes. CPython checks this while resolving argv[0].
         if path == b"/python" || Node::lookup(path).is_some()
             || Self::package_open(u64::from(AT_FDCWD), path, 0).is_some()
-            || Self::packaged_child(path).is_some() {
+            || Self::package_directory(path).is_some() {
             -22
         } else {
             -2
@@ -1256,6 +1256,7 @@ impl Files {
 #[test]
 fn packaged_stat_preserves_the_linux_record_layout() {
     let mut record = [0xff; 144];
+    assert_eq!(Files::readlink(b""), -2);
     for (index, (_, data)) in package::FILES.iter().enumerate() {
         let name = package::FILES[index].0.as_bytes();
         assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 0x80000), Some(Ok(index as u64)));
