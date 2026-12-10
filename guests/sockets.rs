@@ -460,8 +460,11 @@ impl Sockets {
                 self.events.unix_socket(b & !1),
             BIND | CONNECT if self.events.is_unix(fd) => {
                 let path = body.strip_prefix(&[1, 0]).and_then(|p| {
-                    let p = p.strip_suffix(&[0]).unwrap_or(p);
-                    (p.starts_with(b"/") && !p.contains(&0)).then_some(p)
+                    // Pathname sockets use the first NUL as terminator. Callers
+                    // may pass sizeof(sockaddr_un), including trailing padding.
+                    if p.len() > UNIX_ADDRESS_BYTES - 2 { return None; }
+                    let end = p.iter().position(|&byte| byte == 0).unwrap_or(p.len());
+                    p.starts_with(b"/").then_some(&p[..end])
                 });
                 match path {
                     None => -22,

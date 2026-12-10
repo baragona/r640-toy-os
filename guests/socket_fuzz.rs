@@ -85,9 +85,11 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     let mut address = vec![1, 0];
     address.extend_from_slice(b"/tmp/local-service");
     address.push(0);
+    let mut padded = address.clone();
+    padded.resize(UNIX_ADDRESS_BYTES, 0xa5);
     let server = request(service, 0, [SOCKET, 1, 1, 0], &[]).0 as u64;
     let client = request(service, 2, [SOCKET, 1, 1, 0], &[]).0 as u64;
-    assert_eq!(request(service, 0, [BIND, server, 0, address.len() as u64], &address).0, 0);
+    assert_eq!(request(service, 0, [BIND, server, 0, padded.len() as u64], &padded).0, 0);
     assert_eq!(request(service, 0, [LISTEN, server, 1, 0], &[]).0, 0);
     let ep = request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
     let mut event = [0; 12];
