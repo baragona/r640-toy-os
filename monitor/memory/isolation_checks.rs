@@ -129,7 +129,10 @@ impl Ept {
                 let page = gpa % LINUX_END;
                 if base < ram.limit() {
                     let pte = ram.table_word(0x6000 + page / PAGE * 8);
-                    if role.linux_abi() && page >= ENTRY
+                    if role.linux_abi() && page < LINUX_USER_START {
+                        assert_eq!(pte & 4, 0, "user permission inside supervisor prefix");
+                    }
+                    if role.linux_abi() && page >= LINUX_USER_START
                         && (page < super::super::channel::BASE || page >= STACK_TOP - LINUX_STACK_BYTES)
                     {
                         let user_present = pte & 5 == 5;
@@ -216,7 +219,7 @@ impl Ept {
                 }
                 assert!(matches!(leaf & 4095, 49 | 51 | 53));
                 assert_eq!(leaf & !4095, ram.physical(page).unwrap());
-                if page < ENTRY && page < 0x6000 + ram.limit() / STACK_TOP * PAGE {
+                if page < 0x6000 + ram.limit() / STACK_TOP * PAGE {
                     assert_eq!(leaf & 7, READ);
                 }
             }

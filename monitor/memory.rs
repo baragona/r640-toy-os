@@ -62,7 +62,7 @@ pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<shim_syscalls::Disp
 const _: () = assert!(SESSION_LEADER + 8 <= SIGNAL_ACTIONS + PAGE);
 const _: () = assert!(super::channel::MAX_THREAD_CONTEXTS * TSS_STRIDE <= PAGE
     && TRAP_STACK_BASE + super::channel::MAX_THREAD_CONTEXTS * 2 * PAGE <= SIGNAL_ACTIONS
-    && SIGNAL_ACTIONS + PAGE <= ENTRY
+    && SIGNAL_ACTIONS + PAGE <= LINUX_USER_START
     && size_of::<super::shim_syscalls::SignalAction>() * super::shim_syscalls::SIGNAL_COUNT <= PAGE);
 pub fn tss_address(slot: usize) -> usize { TSS + slot * TSS_STRIDE }
 pub fn tss_selector(slot: usize) -> usize { FIRST_TSS_SELECTOR + slot * 16 }
@@ -73,6 +73,10 @@ fn context_count(role: Role) -> usize {
 
 // The low 2 MiB retain the original layout. Only the Linux task gets private
 // backing above 4 MiB for conventional static x86-64 Linux executables.
+// Large process page tables and shim stacks can extend past the native
+// guest entry point. Keep the whole prefix supervisor-only for Linux.
+pub const LINUX_USER_START: usize = if shim_syscalls::WORKER_POOL_512 { SIGNAL_ACTIONS + PAGE } else { ENTRY };
+const _: () = assert!(LINUX_USER_START <= super::channel::BASE);
 const LINUX_STACK_BYTES: usize = 128 * 1024;
 const HIGH_BASE: usize = 4 << 20;
 // Passenger can start a fixed ELF whose PT_LOAD crosses the normal shared-mmap
@@ -84,7 +88,7 @@ pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
 pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
 pub const LINUX_END: usize = if shim_syscalls::LARGE_PREFORK {
     assert!(super::channel::PREFORK);
-    if shim_syscalls::WORKER_POOL_384 { 384 << 20 } else { 448 << 20 }
+    if shim_syscalls::WORKER_POOL_512 { 512 << 20 } else if shim_syscalls::WORKER_POOL_384 { 384 << 20 } else { 448 << 20 }
 } else if NODE || super::channel::PREFORK || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
     128 << 20
 } else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
@@ -428,7 +432,7 @@ impl Ram {
         if let Some(mappings) = self.shared() { mappings.inherit(self, child, child.shared()?); }
         // These are the only user address ranges granted to an ELF task. Keep
         // each VM's own supervisor structures, resource grants and EPT pointers.
-        let pages = (ENTRY..super::channel::BASE).step_by(PAGE)
+        let pages = (LINUX_USER_START..super::channel::BASE).step_by(PAGE)
             .chain((STACK_TOP - LINUX_STACK_BYTES..STACK_TOP).step_by(PAGE))
             .chain(((if self.low_elf() { BANK_BASE } else { HIGH_BASE })..self.limit()).step_by(PAGE));
         for addr in pages {
@@ -790,7 +794,7 @@ impl Ram {
         let Some(end) = addr.checked_add(len - 1) else {
             return false;
         };
-        addr >= ENTRY
+        addr >= if self.high().is_some() { LINUX_USER_START } else { ENTRY }
             && end < self.limit()
             && (addr / PAGE..=end / PAGE).all(|p| self.1[p].load(Relaxed) & perm as u8 != 0)
     }
@@ -964,7 +968,8 @@ impl Ept {
         // Only payload pages are user-accessible. Paging and descriptor tables
         // remain supervisor-only, including in the kernel and driver guests.
         for addr in (0..ram.limit()).step_by(PAGE) {
-            let access = if addr < ENTRY {
+            let user_start = if role.linux_abi() { LINUX_USER_START } else { ENTRY };
+            let access = if addr < user_start {
                 GuestPage::Supervisor
             } else if role.linux_abi() && (addr < super::channel::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
                 // ELF, stack and heap acquire user access only when backed.
@@ -1125,7 +1130,7 @@ impl Ept {
                     for p in (addr..end).step_by(PAGE) {
                         ram.word(0x6000 + p / PAGE * 8, GuestPage::Read.encode(p));
                     }
-                } else if addr < ENTRY
+                } else if addr < (if role.linux_abi() { LINUX_USER_START } else { ENTRY })
                     || (end > super::channel::BASE
                         && !kernel_files && !temp_blocks && !(role.linux_abi() && end <= ram.limit()
                             && (addr >= HIGH_BASE || ram.low_elf() && addr >= boot::INITIAL_STACK_END)))

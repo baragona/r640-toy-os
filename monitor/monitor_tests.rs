@@ -306,7 +306,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_eq!(
                 entry(0x6000 + addr / PAGE * 8) & 4 != 0,
-                (addr >= ENTRY && (!role.linux_abi()
+                (addr >= (if role.linux_abi() { memory::LINUX_USER_START } else { ENTRY }) && (!role.linux_abi()
                     || (channel::BASE..STACK_TOP - 128 * 1024).contains(&addr)
                     || ept.permissions(addr) & 1 != 0))
                     || (role == channel::Role::Kernel
@@ -1153,6 +1153,10 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     interp[32..40].copy_from_slice(&(loader.len() as u64 + 1).to_le_bytes());
     elf[256..256 + loader.len()].copy_from_slice(loader);
     ept.reload_process(&RAM, role, &elf).unwrap();
+    for supervisor in [memory::SHIM_ENTRY, memory::SIGNAL_ACTIONS, memory::LINUX_USER_START - PAGE] {
+        assert!(!RAM.user_range(supervisor, 1, false));
+        assert!(!RAM.user_range(supervisor, 1, true));
+    }
     let page = RAM.stage_callback().unwrap();
     let alias = page + memory::LINUX_END;
     assert_eq!((ept.permissions(page), ept.permissions(alias)), (3, 0));
