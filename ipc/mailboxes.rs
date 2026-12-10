@@ -13,7 +13,7 @@ pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
     Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, _ => panic!("unsupported Passenger core thread count") },
 };
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD && EXEC_THREADS == 6);
-pub const BASE: usize = if CORE_THREADS > 1 { 0x140000 } else { 0x160000 };
+pub const BASE: usize = if CORE_THREADS > 1 { 0x130000 } else { 0x160000 };
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
@@ -25,7 +25,11 @@ const EXEC_ENDPOINTS: usize = if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS 
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 5 } else { 0 };
 pub const fn worker_mailbox(worker: usize) -> usize { EXEC_ENDPOINTS + CORE_THREADS - 1 + worker }
 pub const fn worker_table(worker: usize) -> usize { if worker == 0 { 1 } else { worker + 3 } }
-pub const SOCKET_ENDPOINTS: usize = worker_mailbox(WORKER_VMS);
+pub const fn worker_helper_mailbox(worker: usize) -> Option<usize> {
+    let offset = match worker { 1 => 0, 2 => 1, 4 => 2, _ => return None };
+    if worker < WORKER_VMS { Some(worker_mailbox(WORKER_VMS) + offset) } else { None }
+}
+pub const SOCKET_ENDPOINTS: usize = worker_mailbox(WORKER_VMS) + if WORKER_VMS == 0 { 0 } else { 3 };
 pub const fn core_thread_mailbox(slot: usize) -> usize {
     assert!(slot < CORE_THREADS);
     if slot == 0 { THREAD_SLOTS - 1 } else { EXEC_ENDPOINTS + slot - 1 }
@@ -163,6 +167,9 @@ fn exec_thread_mailboxes_fit_the_image_and_do_not_overlap_other_processes() {
     for worker in 0..WORKER_VMS {
         assert!(!core::mem::replace(&mut used[worker_mailbox(worker)], true));
         assert!(!core::mem::replace(&mut tables[worker_table(worker)], true));
+        if let Some(helper) = worker_helper_mailbox(worker) {
+            assert!(!core::mem::replace(&mut used[helper], true));
+        }
     }
     assert!(TEST_REPORT + 4096 <= 0x180000); // DMA region in guest_layout.ld
 }

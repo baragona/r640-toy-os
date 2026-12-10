@@ -11,7 +11,7 @@ esac
 ipc_base=0x160000
 case "${LINUX_CORE_THREADS:-1}" in
     1) ;;
-    15) endpoints=$((endpoints + 14 + 5)); ipc_base=0x140000 ;;
+    15) endpoints=$((endpoints + 14 + 5 + 3)); ipc_base=0x130000 ;;
     *) exit 1 ;;
 esac
 for role in app kernel driver web manager; do

@@ -172,6 +172,10 @@ const QUEUE_BASES: [usize; VM_COUNT + 1] = {
     }
     bases
 };
+static WORKER_HELPERS: [[super::lock::Lock<vmx::Cpu>; 1]; channel::WORKER_VMS] =
+    [const { [super::lock::Lock::new(vmx::Cpu::new())] }; channel::WORKER_VMS];
+static WORKER_TURNS: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; channel::WORKER_VMS];
 static WORKER_EXEC_PID: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
 static WORKER_THREADS: [super::lock::Lock<super::threads::Threads>; channel::WORKER_VMS] = {
@@ -295,6 +299,8 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 Some((&EXEC_PTHREADS[..], &EXEC_PTHREAD_TURN, &RECOVERY_THREADS))
             } else if id == 3 && channel::CORE_THREADS > 1 && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
                 Some((&CORE_PTHREADS[..], &CORE_PTHREAD_TURN, &FORK_THREADS))
+            } else if let Role::Worker(index) = ROLES[vm_index(id)] {
+                channel::worker_helper_mailbox(index).map(|_| (&WORKER_HELPERS[index][..], &WORKER_TURNS[index], &WORKER_THREADS[index]))
             } else { None };
             let helper = helpers.and_then(|(contexts, turn, threads)| {
                 let slot = turn.fetch_add(1, Relaxed) % (contexts.len() + 1);
@@ -302,15 +308,16 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 threads.wait(|group| (group.live_mask() & (1 << slot) != 0).then_some((slot, context)))
             });
             let result = if let Some((slot, context)) = helper {
+                let vm = vm_index(id);
                 context.wait(|thread| {
                     if !thread.alive {
-                        let pointer = EPTS[id].wait(|table| table.pointer());
-                        thread.init(hw, pointer, Some(slot), vmx::Entry::User(RAM[id].start(ROLES[id])), QUANTA[id].load(Relaxed))?;
+                        let pointer = EPTS[vm].wait(|table| table.pointer());
+                        thread.init(hw, pointer, Some(slot), vmx::Entry::User(RAM[vm].start(ROLES[vm])), QUANTA[vm].load(Relaxed))?;
                         thread.generation = 0;
                     }
                     thread.attach(hw)?;
-                    thread.set_quantum(QUANTA[id].load(Relaxed));
-                    let result = step(thread, id, slot, device, previous, core, &mut ept_seen[id]);
+                    thread.set_quantum(QUANTA[vm].load(Relaxed));
+                    let result = step(thread, id, slot, device, previous, core, &mut ept_seen[vm]);
                     thread.detach()?;
                     if !thread.alive { cpu.alive = false; }
                     result
@@ -329,6 +336,9 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     if ROLES[vm] == Role::ForkChild {
                         for helper in &CORE_PTHREADS { helper.wait(|thread| thread.alive = false); }
                         CORE_PTHREAD_TURN.store(0, Relaxed);
+                    }
+                    if let Role::Worker(index) = ROLES[vm] {
+                        WORKER_HELPERS[index][0].wait(|thread| thread.alive = false);
                     }
                     let pointer = EPTS[vm].wait(|table| table.pointer());
                     cpu.init(hw, pointer, Some(0), vmx::Entry::Supervisor((
@@ -818,7 +828,7 @@ fn step(
                 cpu.generation = 0;
             }
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
-            if !ready && (role == Role::ExecChild && channel::EXEC_THREADS > 1 || role == Role::ForkChild && channel::CORE_THREADS > 1 && NESTED_CHILD.load(Relaxed)) {
+            if !ready && (matches!(role, Role::Worker(n) if channel::worker_helper_mailbox(n).is_some()) || role == Role::ExecChild && channel::EXEC_THREADS > 1 || role == Role::ForkChild && channel::CORE_THREADS > 1 && NESTED_CHILD.load(Relaxed)) {
                 // Both contexts have one queue claim. Poll each pending call
                 // on its turn; parking the claim would also park its sibling.
                 if g.syscall().needs_clock() {
@@ -983,6 +993,12 @@ fn step(
                 }
                 if let Role::Worker(worker) = role {
                     if nr == 59 {
+                        // Replacing the leader VMCS requires that no sibling still owns
+                        // registers, pending replies or an entry into the old image.
+                        if slot != 0 || group.live_mask() != 1 {
+                            cpu.regs.gpr[0] = (-11i64) as u64;
+                            return Some(true);
+                        }
                         const PYTHON: &str = "/opt/venv/bin/python3.14";
                         static CAPTURE: super::lock::Lock<exec_arguments::Arguments> =
                             super::lock::Lock::new(exec_arguments::Arguments::new());
@@ -1001,6 +1017,7 @@ fn step(
                                 initialize_elf(vm_index(id), memory::boot::EXEC, true, image)?;
                                 args.install(ram, ids).ok()?;
                                 group.reset_exec_signal_stack();
+                                if channel::worker_helper_mailbox(worker).is_some() { group.admit_slot(1)?; }
                                 memory::socket_endpoint(channel::worker_mailbox(worker))?.own.fork_generation.store(
                                     ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
                                 if DIAGNOSTIC {

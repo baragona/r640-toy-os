@@ -184,6 +184,9 @@ pub fn run() -> ! {
         reserve_bank(schedule);
         create_suspended(schedule as u8, boot::MAIN, false);
         grant_reply(crate::link::channel::worker_mailbox(worker) as u32, schedule, 0);
+        if let Some(helper) = crate::link::channel::worker_helper_mailbox(worker) {
+            grant_reply(helper as u32, schedule, 0);
+        }
         assert_eq!(__cpuid_count(abi::RESUME + schedule, 0).eax, 0);
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);

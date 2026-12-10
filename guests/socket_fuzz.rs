@@ -49,7 +49,7 @@ fn request(
     assert!(endpoint.send(&packet));
     let mut frame = [0; link::channel::FRAME_CAPACITY];
     let mut reply = [0; 8 + abi::LIMIT];
-    for _ in 0..32 {
+    for _ in 0..2 * link::channel::SOCKET_ENDPOINTS {
         service.poll(&mut frame);
         if let Received::Message(n) = endpoint.receive(&mut reply) {
             return (

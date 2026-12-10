@@ -62,7 +62,7 @@ pub fn tss_address(slot: usize) -> usize { TSS + slot * TSS_STRIDE }
 pub fn tss_selector(slot: usize) -> usize { FIRST_TSS_SELECTOR + slot * 16 }
 fn trap_stack_top(slot: usize) -> usize { TRAP_STACK_BASE + (slot + 1) * 2 * PAGE }
 fn context_count(role: Role) -> usize {
-    match role { Role::Linux => super::channel::THREAD_SLOTS, Role::ExecChild => super::channel::EXEC_THREADS, Role::ForkChild => super::channel::CORE_THREADS, _ => 1 }
+    match role { Role::Linux => super::channel::THREAD_SLOTS, Role::ExecChild => super::channel::EXEC_THREADS, Role::ForkChild => super::channel::CORE_THREADS, Role::Worker(index) if super::channel::worker_helper_mailbox(index).is_some() => 2, _ => 1 }
 }
 
 // The low 2 MiB retain the original layout. Only the Linux task gets private

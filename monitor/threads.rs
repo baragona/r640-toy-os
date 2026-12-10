@@ -77,6 +77,12 @@ struct SuspendedParent {
     pid: u32,
 }
 
+fn worker_pid() -> Option<u32> {
+    static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1 << 24);
+    NEXT.fetch_update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed,
+        |pid| (pid < 0x3fff_ffff).then_some(pid + 1)).ok()
+}
+
 #[derive(Clone, Copy)]
 pub enum ForkTarget { First, Nested, Worker(usize) }
 impl ForkTarget {
@@ -131,9 +137,7 @@ impl Threads {
         if parent_pid == 0 { return None; }
         let pid = match target {
             ForkTarget::Worker(_) => {
-                static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1 << 24);
-                NEXT.fetch_update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed,
-                    |pid| (pid < 0x3fff_ffff).then_some(pid + 1)).ok()?
+                worker_pid()?
             }
             _ => self.next_id.max(parent_pid.checked_add(1)?),
         };
@@ -408,7 +412,9 @@ impl Threads {
                     return Some(EAGAIN);
                 };
                 let process_id = read64(ram, super::memory::process_ids_slot(self.active)) as u32;
-                let id = self.next_id.max(process_id.checked_add(1)?);
+                let id = if self.slots[0].syscall.endpoint_slot() >= super::channel::worker_mailbox(0) {
+                    worker_pid()?
+                } else { self.next_id.max(process_id.checked_add(1)?) };
                 self.next_id = id.checked_add(1)?;
                 let mut state = vmx::user_state()?;
                 state.rsp = b;
@@ -433,6 +439,10 @@ impl Threads {
                             super::channel::exec_thread_mailbox(i)
                         } else if super::channel::CORE_THREADS > 1 && self.slots[0].syscall.endpoint_slot() == super::channel::THREAD_SLOTS - 1 {
                             super::channel::core_thread_mailbox(i)
+                        } else if let Some(worker) = (0..super::channel::WORKER_VMS).find(|&n|
+                            super::channel::worker_mailbox(n) == self.slots[0].syscall.endpoint_slot()) {
+                            if i != 1 { return Some(EINVAL); }
+                            super::channel::worker_helper_mailbox(worker)?
                         } else { i }),
                 };
                 self.slots[i].syscall.publish_file_table()?;
