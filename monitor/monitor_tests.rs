@@ -1111,3 +1111,37 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
         assert_eq!(&bytes, b"parent");
     }
 }
+
+#[test]
+fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
+    if channel::WORKER_VMS == 0 { return; }
+    static HIGH: memory::LinuxPages = memory::LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    let mut elf = vec![0; PAGE + 1];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+    elf[24..32].copy_from_slice(&(STACK_TOP as u64).to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+    for (i, (offset, addr, size, perms)) in [
+        (0, STACK_TOP - PAGE, PAGE, 6u32), (PAGE, STACK_TOP, 1, 5),
+    ].into_iter().enumerate() {
+        let h = &mut elf[64 + i * 56..][..56];
+        h[..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        h[4..8].copy_from_slice(&perms.to_le_bytes());
+        for (slot, value) in h[8..].chunks_exact_mut(8).zip([offset, addr, addr, size, size, PAGE]) {
+            slot.copy_from_slice(&(value as u64).to_le_bytes());
+        }
+    }
+    elf[PAGE] = 0xc3;
+    let mut ept = Ept::new();
+    let role = channel::Role::Worker(2);
+    ept.init(&RAM, role, &elf).unwrap();
+    assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
+    assert_eq!(ept.permissions(STACK_TOP), 5);
+    assert!(!RAM.user_range(STACK_TOP, 1, true));
+    assert_eq!(RAM.map_shared(PAGE, 3), Err(22));
+    ept.check_isolation(&RAM, role);
+}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-use super::memory::{boot, Ram, BOOT_INFO, STACK_TOP};
+use super::memory::{boot, Ram, BOOT_INFO};
 
 fn read(ram: &Ram, at: usize, out: &mut [u8]) -> Result<(), i32> {
     (ram.user_range(at, out.len(), false) && ram.read(at, out)).then_some(()).ok_or(14)
@@ -12,7 +12,7 @@ const STRINGS: usize = boot::INITIAL_SP + boot::STRING_OFFSET;
 pub struct Arguments {
     counts: [usize; 2],
     offsets: [usize; boot::EXEC_POINTERS],
-    strings: [u8; STACK_TOP - STRINGS],
+    strings: [u8; boot::INITIAL_STACK_END - STRINGS],
     used: usize,
     filename_offset: usize,
     session: [u8; 8],
@@ -20,7 +20,7 @@ pub struct Arguments {
 
 impl Arguments {
     pub const fn new() -> Self {
-        Self { counts: [0; 2], offsets: [0; boot::EXEC_POINTERS], strings: [0; STACK_TOP - STRINGS],
+        Self { counts: [0; 2], offsets: [0; boot::EXEC_POINTERS], strings: [0; boot::INITIAL_STACK_END - STRINGS],
             used: 0, filename_offset: 0, session: [0; 8] }
     }
 
@@ -91,7 +91,7 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     static SOURCE: Ram = Ram::with_linux_pages(&HIGH);
     static CHILD: Ram = Ram::new();
     Ept::new().init(&SOURCE, super::channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
-    let base = STACK_TOP - 256;
+    let base = super::memory::STACK_TOP - 256;
     SOURCE.write(base, b"/bin/tool\0arg\0KEY=value\0");
     SOURCE.write(base + 48, &(base as u64).to_le_bytes());
     SOURCE.write(base + 56, &(base as u64 + 10).to_le_bytes());

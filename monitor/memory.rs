@@ -75,6 +75,9 @@ fn context_count(role: Role) -> usize {
 // backing above 4 MiB for conventional static x86-64 Linux executables.
 const LINUX_STACK_BYTES: usize = 128 * 1024;
 const HIGH_BASE: usize = 4 << 20;
+// Passenger can start a fixed ELF whose PT_LOAD crosses the normal shared-mmap
+// window. Its own bank backs those pages exclusively for that executable.
+const BANK_BASE: usize = if super::channel::WORKER_VMS != 0 { STACK_TOP } else { HIGH_BASE };
 const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
@@ -156,7 +159,7 @@ impl FileViews {
 mod test_backing;
 #[repr(C, align(4096))]
 pub struct LinuxPages(
-    #[cfg(not(test))] [AtomicU8; LINUX_END - HIGH_BASE],
+    #[cfg(not(test))] [AtomicU8; LINUX_END - BANK_BASE],
     #[cfg(test)] test_backing::TestBacking,
     [AtomicU8; JIT_BYTES],
     AtomicUsize,
@@ -164,13 +167,14 @@ pub struct LinuxPages(
     [LeafTable; if NODE { 2 } else { 0 }],
     file_mappings::FileMappings,
     [shared_anonymous::Mappings; super::channel::PREFORK as usize],
+    AtomicBool, // fixed executable owns the normally shared low range
 );
 const _: () = assert!(core::mem::offset_of!(LinuxPages, 1) % PAGE == 0);
 impl LinuxPages {
     pub const fn new() -> Self {
         Self(
             #[cfg(not(test))]
-            [const { AtomicU8::new(0) }; LINUX_END - HIGH_BASE],
+            [const { AtomicU8::new(0) }; LINUX_END - BANK_BASE],
             #[cfg(test)]
             test_backing::TestBacking::new(),
             [const { AtomicU8::new(0) }; JIT_BYTES],
@@ -179,6 +183,7 @@ impl LinuxPages {
             [const { LeafTable::empty() }; if NODE { 2 } else { 0 }],
             file_mappings::FileMappings::new(),
             [const { shared_anonymous::Mappings::empty() }; super::channel::PREFORK as usize],
+            AtomicBool::new(false),
         )
     }
 }
@@ -374,11 +379,11 @@ impl Ram {
         }
     }
     pub(super) fn backing(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
-        if (STACK_TOP..HIGH_BASE).contains(&addr) { return self.shared()?.bytes(addr, len); }
+        if (STACK_TOP..HIGH_BASE).contains(&addr) && !self.low_elf() { return self.shared()?.bytes(addr, len); }
         let (backing, start) = if addr < STACK_TOP {
             (&self.0[..], addr)
         } else {
-            (&self.high()?.0[..], addr.checked_sub(HIGH_BASE)?)
+            (&self.high()?.0[..], addr.checked_sub(BANK_BASE)?)
         };
         backing.get(start..start.checked_add(len)?)
     }
@@ -393,7 +398,7 @@ impl Ram {
     /// On failure the caller must keep the destination inactive.
     pub(super) fn copy_process_image(&self, child: &Self) -> Option<()> {
         let floor = self.4.load(Relaxed);
-        if NODE || floor < HIGH_BASE || floor != child.4.load(Relaxed)
+        if NODE || self.low_elf() != child.low_elf() || floor < HIGH_BASE || floor != child.4.load(Relaxed)
             || self.heap_end() != child.heap_end() || core::ptr::eq(self.high()?, child.high()?) {
             return None;
         }
@@ -404,7 +409,7 @@ impl Ram {
         // each VM's own supervisor structures, resource grants and EPT pointers.
         let pages = (ENTRY..super::channel::BASE).step_by(PAGE)
             .chain((STACK_TOP - LINUX_STACK_BYTES..STACK_TOP).step_by(PAGE))
-            .chain((HIGH_BASE..self.limit()).step_by(PAGE));
+            .chain(((if self.low_elf() { BANK_BASE } else { HIGH_BASE })..self.limit()).step_by(PAGE));
         for addr in pages {
             let index = addr / PAGE;
             let flags = self.1[index].load(Relaxed);
@@ -536,7 +541,12 @@ impl Ram {
         }
         [self.4.load(Relaxed), floor, free, largest]
     }
-    fn shared(&self) -> Option<&'static shared_anonymous::Mappings> { self.high()?.6.first() }
+    fn low_elf(&self) -> bool {
+        BANK_BASE == STACK_TOP && self.high().is_some_and(|bank| bank.7.load(Relaxed))
+    }
+    fn shared(&self) -> Option<&'static shared_anonymous::Mappings> {
+        if self.low_elf() { None } else { self.high()?.6.first() }
+    }
     // Whole-process exit and image replacement both exclude all guest vCPUs.
     pub(super) fn release_shared(&self) {
         if let Some(mappings) = self.shared() { mappings.clear(self); }
@@ -824,7 +834,7 @@ impl Ept {
             || addr % PAGE != 0
             || end > ram.limit()
             || addr >= end
-            || (end > STACK_TOP && addr < HIGH_BASE)
+            || (end > STACK_TOP && addr < HIGH_BASE && !ram.low_elf())
         {
             return None;
         }
@@ -873,6 +883,19 @@ impl Ept {
         self.init(ram, role, elf)
     }
     pub fn init(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
+        if let Some(bank) = ram.high() {
+            let mut low = false;
+            if BANK_BASE == STACK_TOP && matches!(role, Role::Worker(_)) && u16_at(elf, 16)? == 2 {
+                let ph = usize::try_from(u64_at(elf, 32)?).ok()?;
+                for i in 0..usize::from(u16_at(elf, 56)?) {
+                    let h = elf.get(ph.checked_add(i * 56)?..)?.get(..56)?;
+                    if u32_at(h, 0)? == 1 && u64_at(h, 16)? == boot::INITIAL_STACK_END as u64 { low = true; }
+                }
+            }
+            bank.7.store(low, Relaxed);
+        }
+        #[cfg(test)]
+        { self.shared_bank = None; self.views = None; }
         self.root.link(0, &self.pointers);
         self.pointers.link(0, &self.low_directory);
         for n in 0..ram.limit() / STACK_TOP {
@@ -975,9 +998,10 @@ impl Ept {
             _ => 32 * 1024,
         };
         let top = stack_top(role);
-        self.map(ram, top - stack_size, top, Perms::Write)?;
+        let stack_end = if ram.low_elf() { boot::INITIAL_STACK_END } else { top };
+        self.map(ram, top - stack_size, stack_end, Perms::Write)?;
         if role.linux_abi() || top == ENTRY {
-            for page in (top - stack_size..top).step_by(PAGE) {
+            for page in (top - stack_size..stack_end).step_by(PAGE) {
                 ram.word(0x6000 + page / PAGE * 8, GuestPage::Write.encode(page));
             }
         }
@@ -1063,7 +1087,8 @@ impl Ept {
                     }
                 } else if addr < ENTRY
                     || (end > super::channel::BASE
-                        && !kernel_files && !temp_blocks && !(role.linux_abi() && addr >= HIGH_BASE && end <= ram.limit()))
+                        && !kernel_files && !temp_blocks && !(role.linux_abi() && end <= ram.limit()
+                            && (addr >= HIGH_BASE || ram.low_elf() && addr >= boot::INITIAL_STACK_END)))
                 {
                     return None;
                 }
@@ -1088,7 +1113,7 @@ impl Ept {
                         ram.word(0x6000 + addr / PAGE * 8, access.encode(addr));
                     }
                 }
-                ram.write(addr, elf.get(file..file.checked_add(size)?)?);
+                if size != 0 { ram.write(addr, elf.get(file..file.checked_add(size)?)?).then_some(())?; }
             }
             if !executable_entry { return None; }
             entry = image_entry;

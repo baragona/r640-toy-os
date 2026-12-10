@@ -36,7 +36,9 @@ impl Default for Boot {
     }
 }
 
-pub const INITIAL_SP: usize = 0x20_0000 - 8192;
+// Leave the final low-memory page available for a fixed ELF program header.
+pub const INITIAL_STACK_END: usize = 0x1f_f000;
+pub const INITIAL_SP: usize = INITIAL_STACK_END - 8192;
 
 #[repr(transparent)]
 pub struct Header(pub [u8; 64]);
