@@ -3,7 +3,11 @@
 // Process-local descriptors for the Linux event loop. The bounded tables
 // belong to the kernel sibling, which already owns file and socket state.
 pub const BASE: u64 = 32;
-const N: usize = 16;
+// The Passenger watchdog keeps six pipe pairs alongside epoll, eventfd
+// and Unix sockets. Keep all descriptor numbers representable by select.
+const N: usize = if crate::link::channel::EXEC_THREADS > 2 { 32 } else { 16 };
+pub const FD_LIMIT: u64 = BASE + N as u64;
+const _: () = assert!(FD_LIMIT <= u64::BITS as u64);
 const EDGE: u32 = 1 << 31;
 const WATCHES: usize = 12;
 const NONBLOCK: u64 = 0x800;
@@ -745,4 +749,19 @@ fn replacement_listener_keeps_its_name_when_the_old_listener_closes() {
     let client = events.unix_socket(0) as u64;
     assert_eq!(events.unix_connect(client, path), 0);
     assert!(events.unix_accept(replacement, 0) >= 0);
+}
+
+#[test]
+fn threaded_watchdog_can_keep_its_event_loops_and_pipes_open() {
+    if crate::link::channel::EXEC_THREADS <= 2 { return; }
+    let mut events = Events::new();
+    for _ in 0..6 { events.pipe(CLOEXEC).unwrap(); }
+    for _ in 0..3 {
+        assert!(events.create(CLOEXEC) >= BASE as i64);
+        assert!(events.counter(0, NONBLOCK | CLOEXEC) >= BASE as i64);
+    }
+    for _ in 18..N { assert!(events.unix_socket(0) >= BASE as i64); }
+    assert_eq!(events.counter(0, 0), -24);
+    assert_eq!(events.close(FD_LIMIT - 1), 0);
+    assert_eq!(events.counter(0, 0), FD_LIMIT as i64 - 1);
 }

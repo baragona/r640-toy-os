@@ -529,7 +529,7 @@ impl Sockets {
             DUP2 => -9,
             FCNTL if matches!(b, 0 | 1030) && self.events.pipe_inode(fd).is_some() => {
                 // F_DUPFD and F_DUPFD_CLOEXEC share the open pipe description.
-                if c >= 48 { -22 } else if let Some(target) = (c..3).find(|&n| self.closed_stdio[process] & (1 << n) != 0)
+                if c >= crate::events::FD_LIMIT { -22 } else if let Some(target) = (c..3).find(|&n| self.closed_stdio[process] & (1 << n) != 0)
                     .or_else(|| (c.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
                         .find(|&n| self.console_aliases[process][(n - CONSOLE_ALIAS_BASE) as usize].is_none()
                             && self.events.pipe_inode(n).is_none())) {
@@ -793,7 +793,7 @@ impl Sockets {
             DUP | FCNTL if !SSH && !crate::link::channel::SQL_RECOVERY_TEST
                 && matches!(fd, 1 | 2) && (nr == DUP || matches!(b, 0 | 1030)) => {
                 let minimum = if nr == DUP { 0 } else { c };
-                if minimum >= 48 { -22 } else if let Some(target) = (minimum.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
+                if minimum >= crate::events::FD_LIMIT { -22 } else if let Some(target) = (minimum.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
                     .find(|&n| self.console_aliases[process][(n - CONSOLE_ALIAS_BASE) as usize].is_none()
                         && self.events.pipe_inode(n).is_none()) {
                     self.console_aliases[process][(target - CONSOLE_ALIAS_BASE) as usize] = Some((fd, nr == FCNTL && b == 1030));
@@ -1352,7 +1352,7 @@ fn resource_limit(pid: u64, resource: u64, want_old: u64, new: &[u8]) -> Result<
     if pid != 0 || want_old > 1 { return Err(-38); }
     let limits = match resource {
         STACK => [512 * 1024, u64::MAX],
-        NOFILE => [48, 48],
+        NOFILE => [crate::events::FD_LIMIT; 2],
         _ => return Err(-38),
     };
     if !new.is_empty() {
