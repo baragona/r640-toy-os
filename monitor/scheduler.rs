@@ -1335,6 +1335,16 @@ fn step(
             }
             if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
                 let report = channel::TEST_REPORT;
+                let result = cpu.regs.gpr[0];
+                if let Role::Worker(worker) = role {
+                    if (nr == 9 && (result as i64) < 0) || (nr == 12 && arg != 0 && result != arg) {
+                        let start = report + channel::REPORT_ALLOCATION_FAILURES + worker * channel::ALLOCATION_FAILURE_BYTES;
+                        let values = [nr, diagnostic_args[0], diagnostic_args[1], diagnostic_args[2], result];
+                        for (i, value) in values.into_iter().chain(ram.allocation_stats()[1..].iter().map(|v| *v as u64)).enumerate() {
+                            RAM[1].write(start + i * 8, &value.to_le_bytes());
+                        }
+                    }
+                }
                 if nr == 9 && cpu.regs.gpr[0] as i64 == -12 {
                     for (i, value) in ram.allocation_stats().into_iter().enumerate() {
                         RAM[1].write(report + 328 + i * 8, &value.to_le_bytes());
