@@ -765,10 +765,20 @@ impl Files {
     }
     // A directory created by the sole unprivileged guest identity can retain
     // its owner/group. An ownership transfer requires privileges.
+    fn retain_owner(uid: u32, gid: u32) -> i64 {
+        if [uid, gid].into_iter().all(|id| matches!(id, TEMP_OWNER | u32::MAX)) { 0 } else { -1 }
+    }
+    pub fn fchown(&mut self, fd: u64, uid: u32, gid: u32) -> i64 {
+        match self.handle(fd).map(|h| h.node) {
+            Ok(Node::Temporary(_) | Node::RuntimeDirectory(_)) => Self::retain_owner(uid, gid),
+            Ok(_) => -30,
+            Err(errno) => errno,
+        }
+    }
     pub fn chown_directory(&self, path: &[u8], uid: u32, gid: u32) -> i64 {
         let Some(name) = path.strip_prefix(b"/tmp/") else { return -30 };
         if self.temporary_index(path).is_none() && !self.temporary_directories.iter().any(|d| d.matches(name)) { return -2; }
-        if [uid, gid].into_iter().all(|id| matches!(id, TEMP_OWNER | u32::MAX)) { 0 } else { -1 }
+        Self::retain_owner(uid, gid)
     }
     pub fn chmod_directory(&mut self, path: &[u8], mode: u32) -> Option<i64> {
         let name = path.strip_prefix(b"/tmp/")?;

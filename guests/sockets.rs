@@ -1184,6 +1184,7 @@ impl<'a> Sockets<'a> {
                 result
             }
             FSYNC | FDATASYNC => self.files.sync(fd),
+            FCHOWN => self.files.fchown(fd, b as u32, c as u32),
             FCHMOD => self.files.fchmod(fd, b as u32),
             FTRUNCATE => self.files.truncate(fd, b),
             UNLINK => self.events.unix_unlink(body).unwrap_or_else(|| self.files.unlink(body)),

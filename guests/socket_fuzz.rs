@@ -194,6 +194,9 @@ fn response_file_under_directory_fd(service: &mut sockets::Sockets) {
     }
     let output = request(service, 0, [OPENAT, fd, 0o600, 0x41], b"properties").0;
     assert!(output >= 0);
+    assert_eq!(request(service, 0, [FCHOWN, output as u64, 65534, 65534], &[]).0, 0);
+    assert_eq!(request(service, 2, [FCHOWN, output as u64, 65534, 65534], &[]).0, -9);
+    assert_eq!(request(service, 0, [FCHOWN, output as u64, 0, 65534], &[]).0, -1);
     assert_eq!(request(service, 0, [WRITE, output as u64, 0, 2], b"ok").0, 2);
     assert_eq!(request(service, 0, [CLOSE, output as u64, 0, 0], &[]).0, 0);
     for directory in journey { assert_eq!(request(service, 0, [CLOSE, directory, 0, 0], &[]).0, 0); }
