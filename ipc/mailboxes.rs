@@ -59,6 +59,13 @@ pub const PREFORK: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matc
 pub const EXEC_GENERATION: u32 = 1 << 31;
 pub const EXEC_CHILD_PATH: &str = match option_env!("LINUX_EXEC_CHILD") { Some(s) => s, None => "" };
 pub const EXEC_CHILD: bool = !EXEC_CHILD_PATH.is_empty();
+// Endpoint 1 is lent to a second pthread in the exec image; both threads
+// share the exec VM's existing scheduling grant.
+pub const EXEC_THREADS: usize = match option_env!("LINUX_EXEC_THREADS") {
+    None => 1,
+    Some(n) => match n.as_bytes() { b"1" => 1, b"2" => 2, _ => panic!("unsupported exec thread count") },
+};
+const _: () = assert!(EXEC_THREADS == 1 || EXEC_CHILD);
 const _: () = assert!(!EXEC_CHILD || PREFORK);
 pub const SQL_CONTENTION: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-contention"));
 pub const SQL_RECOVERY_TEST: bool = (SQL_CONTENTION || matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-file")))
@@ -80,6 +87,7 @@ impl Role {
 // Secondary threads in the primary Linux VM use their local slot as their
 // socket endpoint. Its contiguous grant must end before any sibling's slot.
 pub fn primary_socket_capacity(roles: &[Role]) -> usize {
+    if EXEC_THREADS == 2 && roles.contains(&Role::ExecChild) { return 1; }
     roles.iter().filter_map(|role| role.primary_socket_slot())
         .filter(|slot| *slot != 0).min().unwrap_or(THREAD_SLOTS)
 }

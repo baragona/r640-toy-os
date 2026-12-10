@@ -48,7 +48,7 @@ static FORK_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::L
     super::threads::Threads::child_group(Role::ForkChild.primary_socket_slot().unwrap()),
 );
 static RECOVERY_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
-    super::threads::Threads::with_endpoint(Role::SqlRecovery.primary_socket_slot().unwrap(), 1),
+    super::threads::Threads::with_endpoint(Role::SqlRecovery.primary_socket_slot().unwrap(), channel::EXEC_THREADS),
 );
 // A workload exit publishes its status before its final vCPU retires.
 static EXIT_CODES: [core::sync::atomic::AtomicU32; ROLES.len()] =
@@ -217,6 +217,10 @@ static CPUS: [super::lock::Lock<vmx::Cpu>; VCPUS] =
 fn affinity(id: usize) -> usize {
     PLACEMENT[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire) as usize
 }
+// This auxiliary VMCS runs under VM zero's queue claim and consumes the
+// same quantum. Always detach before releasing the claim on a pooled core.
+static EXEC_PTHREAD: super::lock::Lock<vmx::Cpu> = super::lock::Lock::new(vmx::Cpu::new());
+static EXEC_PTHREAD_TURN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
     // One generation per EPT on this logical processor. The cache stays
     // on the core when a pooled VMCS moves to another processor.
@@ -235,11 +239,34 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 cpu.needs_attach = false;
             }
             cpu.set_quantum(QUANTA[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire));
-            let result = step(cpu, id, device, previous, core, &mut ept_seen[id.min(LINUX_ID)]);
+            let secondary = channel::EXEC_THREADS == 2 && id == 0
+                && RECOVERY_THREADS.wait(|g| g.live_mask() & 2 != 0)
+                && EXEC_PTHREAD_TURN.fetch_xor(true, Relaxed);
+            let result = if secondary {
+                EXEC_PTHREAD.wait(|thread| {
+                    if !thread.alive {
+                        let pointer = EPTS[0].wait(|table| table.pointer());
+                        thread.init(hw, pointer, Some(1), vmx::Entry::User(RAM[0].start(Role::ExecChild)), QUANTA[0].load(Relaxed))?;
+                        thread.generation = 0;
+                    }
+                    thread.attach(hw)?;
+                    thread.set_quantum(QUANTA[0].load(Relaxed));
+                    let result = step(thread, id, 1, device, previous, core, &mut ept_seen[0]);
+                    thread.detach()?;
+                    if !thread.alive { cpu.alive = false; }
+                    result
+                })
+            } else {
+                step(cpu, id, id.saturating_sub(LINUX_ID), device, previous, core, &mut ept_seen[id.min(LINUX_ID)])
+            };
             if ROLES[id.min(LINUX_ID)] == Role::ExecChild && (!cpu.alive || result.is_none()) {
                 // The worker may already be reading the pipes or waiting for this PID.
                 let status = EXIT_CODES[0].load(core::sync::atomic::Ordering::Acquire);
                 let clean_exit = result.is_some() && !cpu.alive && status <= u8::MAX.into();
+                if channel::EXEC_THREADS == 2 {
+                    EXEC_PTHREAD.wait(|thread| thread.alive = false);
+                    EXEC_PTHREAD_TURN.store(false, Relaxed);
+                }
                 if clean_exit {
                     // This role has one vCPU. Its queue claim stays held while its
                     // process RAM and VMCS are restored. The worker cannot submit
@@ -254,7 +281,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     cpu.needs_attach = true;
                     let endpoint = Role::ExecChild.primary_socket_slot()?;
                     RECOVERY_THREADS.wait(|g| {
-                        *g = super::threads::Threads::with_endpoint(endpoint, 1);
+                        *g = super::threads::Threads::with_endpoint(endpoint, channel::EXEC_THREADS);
                         g.syscall().select_file_table(endpoint)
                     })?;
                     EXIT_CODES[id].store(u32::MAX, Relaxed);
@@ -655,6 +682,7 @@ fn elapsed_ms() -> Option<u64> { let (s,n) = crate::ticks::clock(1)?; Some(s*100
 fn step(
     cpu: &mut vmx::Cpu,
     id: usize,
+    slot: usize,
     device: Option<&mut nic_mmio::Device>,
     previous: &mut Option<Role>,
     core: usize,
@@ -664,7 +692,6 @@ fn step(
     let ram = &RAM[id.min(LINUX_ID)];
     let shell = role.linux_abi() && id < LINUX_ID;
     let threads = if role == Role::ForkChild { &FORK_THREADS } else if matches!(role, Role::SqlRecovery | Role::ExecChild) { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
-    let slot = id.saturating_sub(LINUX_ID);
     let started = channel::EXEC_CHILD && EXEC_STARTED.load(core::sync::atomic::Ordering::Acquire);
     if role == Role::ExecChild && !started { return Some(()); }
     if role == Role::ForkChild && VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER {
@@ -693,7 +720,13 @@ fn step(
         if !threads.wait(|g| {
             if slot != 0 && g.vfork_active() { return Some(false); }
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
-            if !ready {
+            if !ready && role == Role::ExecChild && channel::EXEC_THREADS == 2 {
+                // Both contexts have one queue claim. Poll each pending call
+                // on its turn; parking the claim would also park its sibling.
+                if g.syscall().needs_clock() {
+                    CLOCK_SLOTS.fetch_or(1 << g.syscall().endpoint_slot(), core::sync::atomic::Ordering::Release);
+                }
+            } else if !ready {
                 if let Some(endpoint) = g.syscall().waiting_slot() {
                     if g.syscall().needs_clock() { CLOCK_SLOTS.fetch_or(1 << endpoint, core::sync::atomic::Ordering::Release); }
                     let mailbox = memory::socket_endpoint(endpoint)?;

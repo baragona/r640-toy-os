@@ -368,8 +368,9 @@ impl Threads {
                 let Some(i) = self.slots.iter().zip(self.admitted).position(|(t, admitted)| admitted && t.id == 0) else {
                     return Some(EAGAIN);
                 };
-                let id = self.next_id;
-                self.next_id = self.next_id.checked_add(1)?;
+                let process_id = read64(ram, super::memory::process_ids_slot(self.active)) as u32;
+                let id = self.next_id.max(process_id.checked_add(1)?);
+                self.next_id = id.checked_add(1)?;
                 let mut state = vmx::user_state()?;
                 state.rsp = b;
                 state.fs = e;
@@ -390,6 +391,7 @@ impl Threads {
                     state,
                     syscall: self.slots[self.active].syscall.child(i),
                 };
+                self.slots[i].syscall.publish_file_table()?;
                 ram.write(c as usize, &id.to_ne_bytes());
                 u64::from(id)
             }

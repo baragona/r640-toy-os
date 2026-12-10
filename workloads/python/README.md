@@ -174,7 +174,14 @@ libraries in the payload. The worker can use `vfork`, redirect pipes and call
 `execve` with arguments and an environment. A successful exec starts the image
 in a separate VM and releases the worker to read the pipes and wait for the
 exit status. After a normal process exit, the same VM can run a fresh copy of
-the packaged executable.
+the packaged executable. An ordinary fork child can also replace its image
+and keep its PID and inherited descriptors.
+
+For a threaded exec child, set `LINUX_EXEC_THREADS=2`. The two pthreads
+take turns on the exec VM's scheduling grant. Each has its own VMCS, trap
+stack and socket request mailbox. This configuration reserves mailbox 1
+for the second pthread and leaves the original Linux process with one thread.
+The default exec child has one thread.
 
 Set `LINUX_RESTART_ON_TEMPFAIL=1` to supervise the prefork service. When the
 master is down to its main thread, its worker and subprocess have exited, and

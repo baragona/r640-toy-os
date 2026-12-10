@@ -127,6 +127,7 @@ pub fn run() -> ! {
         create_suspended(3, variant, false);
     }
     if sql_test || exec { grant_reply(2, 0, 0); }
+    if crate::link::channel::EXEC_THREADS == 2 { grant_reply(1, 0, 0); }
     if sql_test || shell || fork_child { grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0); }
     if counts[2] != 0 {
         let device = __cpuid_count(abi::FIND_DEVICE + namespace(2), 0).eax;
