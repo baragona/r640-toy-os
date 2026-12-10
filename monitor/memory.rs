@@ -528,6 +528,10 @@ impl Ram {
         [self.4.load(Relaxed), floor, free, largest]
     }
     fn shared(&self) -> Option<&'static shared_anonymous::Mappings> { self.high()?.6.first() }
+    // Whole-process exit and image replacement both exclude all guest vCPUs.
+    pub(super) fn release_shared(&self) {
+        if let Some(mappings) = self.shared() { mappings.clear(self); }
+    }
     pub fn map_shared(&self, len: usize, prot: u64) -> Result<usize, i32> {
         self.shared().ok_or(22)?.allocate(self, len, prot)
     }
@@ -834,7 +838,7 @@ impl Ept {
             return None;
         }
         let bank = ram.high()?;
-        if let Some(mappings) = ram.shared() { mappings.clear(ram); }
+        ram.release_shared();
         let grants = PAGE_WINDOW / PAGE..PAGE_WINDOW / PAGE + PAGE_SLOTS;
         // The capability manager owns the optional grant window across exec.
         // Mailbox frames live outside Ram and keep their own lifetime.

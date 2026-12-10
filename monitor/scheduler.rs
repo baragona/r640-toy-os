@@ -906,6 +906,7 @@ fn step(
                         FUTEX_STATE[vcpu].store(FUTEX_IDLE, Relaxed);
                     }
                     EXIT_CODES[id.min(LINUX_ID)].store(u32::from(arg as u8), core::sync::atomic::Ordering::Release);
+                    ram.release_shared();
                     group.retire_group();
                     if !shell {
                         publish_thread_contexts(group);

@@ -972,7 +972,10 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
     assert_eq!(seen, [0]);
     assert!(CHILD.read(page, &mut seen));
     assert_eq!(seen, [19]);
-    CHILD.change_anonymous(page, PAGE, None).unwrap();
+    CHILD.release_shared();
+    assert_eq!(child.permissions(page), 0);
+    assert!(CHILD.physical(page).is_none());
+    assert!(SOURCE.user_range(fresh, PAGE, true));
     SOURCE.change_anonymous(fresh, PAGE, None).unwrap();
 }
 
