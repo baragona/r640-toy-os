@@ -50,6 +50,7 @@ enum Node {
     TlsIdentity,
     TlsCa,
     Null,
+    Urandom,
     Www,
     Hello,
     Transfer,
@@ -93,6 +94,7 @@ impl Node {
             b"/db" if SQLITE_FILES => Some(Self::Database),
             b"/db-journal" if SQLITE_FILES => Some(Self::Journal),
             b"/tmp" | b"/tmp/" if TEMP_FILES != 0 => Some(Self::TmpDir),
+            b"/dev/urandom" => Some(Self::Urandom),
             b"/dev/null" => Some(Self::Null),
             b"/" => Some(Self::Root),
             b"/www" | b"/www/" => Some(Self::Www),
@@ -131,6 +133,7 @@ impl Node {
             Self::TempHost => 18,
             Self::Root => 1,
             Self::Null => 19,
+            Self::Urandom => 27,
             Self::Www => 2,
             Self::Hello => 3,
             Self::Transfer => 20,
@@ -160,6 +163,8 @@ impl Node {
     fn mode(self) -> u32 {
         if self == Self::TmpDir {
             0o41777
+        } else if self == Self::Urandom {
+            0o20444
         } else if self == Self::Null {
             0o20666
         } else if self.db_index().is_some() || matches!(self, Self::Pid | Self::Host | Self::TempHost) {
@@ -218,6 +223,21 @@ pub struct Files {
     keys: [[u8; 256]; 2],
     key_lengths: [Option<usize>; 2],
 }
+#[cfg(not(test))]
+fn random_word() -> Option<[u8; 8]> {
+    let sample = core::arch::x86_64::__cpuid_count(crate::link::channel::RANDOM_WORD_LEAF, 0);
+    let word = (u64::from(sample.ecx) << 32) | u64::from(sample.ebx);
+    (sample.eax == 1).then(|| word.to_le_bytes())
+}
+
+#[cfg(test)]
+fn random_word() -> Option<[u8; 8]> {
+    use std::io::Read;
+    let mut word = [0; 8];
+    std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut word).ok()?;
+    Some(word)
+}
+
 impl Files {
     pub fn new() -> Self {
         Self {
@@ -463,6 +483,17 @@ impl Files {
     }
     pub fn read(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
         let h = *self.handle(fd)?;
+        if h.node == Node::Urandom {
+            let mut done = 0;
+            for chunk in out.chunks_mut(8) {
+                let Some(word) = random_word() else {
+                    return if done == 0 { Err(-11) } else { Ok(done) };
+                };
+                chunk.copy_from_slice(&word[..chunk.len()]);
+                done += chunk.len();
+            }
+            return Ok(done);
+        }
         let n = self.pread(fd, h.pos as u64, out)?;
         self.position(h.description, h.pos + n);
         Ok(n)
@@ -747,7 +778,7 @@ impl Files {
             ],
             Node::PackageDirectory(..) => &[],
             Node::TmpDir => return Err(-95),
-            Node::Temporary(_) | Node::Null
+            Node::Temporary(_) | Node::Null | Node::Urandom
             | Node::TlsIdentity | Node::TlsCa | Node::ContentionScript
             | Node::AuthDir
             | Node::Authorized
@@ -1198,4 +1229,18 @@ fn configured_database_survives_closing_all_process_descriptors() {
     let mut data = [0; 6];
     assert_eq!(files.pread(reader, 0, &mut data), Ok(6));
     assert_eq!(&data, b"record");
+}
+
+#[test]
+fn urandom_reads_partial_words_and_reports_character_device() {
+    let mut files = Files::new();
+    let fd = files.open(u64::from(AT_FDCWD), b"/dev/urandom", 0x80000);
+    assert!(fd >= 0);
+    let mut stat = [0; 144];
+    assert_eq!(files.stat(fd as u64, b"", AT_EMPTY_PATH, &mut stat), 0);
+    assert_eq!(u32::from_le_bytes(stat[24..28].try_into().unwrap()), 0o20444);
+    let mut bytes = [0xab; 19];
+    assert_eq!(files.read(fd as u64, &mut bytes[1..18]), Ok(17));
+    assert_eq!((bytes[0], bytes[18]), (0xab, 0xab));
+    assert_eq!(files.read(fd as u64, &mut []), Ok(0));
 }

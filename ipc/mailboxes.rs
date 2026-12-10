@@ -20,6 +20,7 @@ pub const REPORT_VCPUS: usize = REPORT_JIT + 4 * size_of::<u64>();
 pub const REPORT_PROCESS: usize = REPORT_VCPUS + 8;
 pub const REPORT_UNSUPPORTED: usize = REPORT_PROCESS + 256;
 pub const REPORT_BYTES: usize = REPORT_UNSUPPORTED + 128;
+pub const RANDOM_WORD_LEAF: u32 = 0x4000_8400;
 pub const RETIRE_LEAF: u32 = 0x4000_8300;
 pub const WRITER_RETIRE_HANDLE: u32 = 1;
 pub const CONTENTION_READER_SIGNAL: u32 = 2;

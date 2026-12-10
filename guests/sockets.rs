@@ -248,13 +248,48 @@ impl Sockets {
         Some(())
     }
 
+    fn close_on_exec(&mut self, process: usize) -> Option<()> {
+        let pool = &Link::socket_endpoint(0).own.packages;
+        for alias in &mut self.console_aliases[process] {
+            if alias.is_some_and(|(_, cloexec)| cloexec) { *alias = None; }
+        }
+        self.events.close_on_exec(process)?;
+        self.files.select_process(process)?;
+        for fd in crate::files::FILE_FD..crate::link::channel::PACKAGE_FD {
+            if self.files.cloexec(fd).is_some_and(|flag| *flag) { self.files.close(fd); }
+        }
+        for bit in 0..8 {
+            if self.package_cloexec[process] & (1 << bit) != 0 {
+                pool.table(process)?.close(crate::link::channel::PACKAGE_FD + bit);
+            }
+        }
+        self.package_cloexec[process] = 0;
+        if self.listener_cloexec {
+            self.listener_owners &= !(1 << process);
+            if self.listener_owners == 0 { self.listener = Listener::Closed; }
+        }
+        Some(())
+    }
+
     fn sync_process_descriptors(&mut self) -> Option<()> {
         if !crate::link::channel::PREFORK { return Some(()); }
         let generation = Link::socket_endpoint(0).peer.service_generation.load(core::sync::atomic::Ordering::Acquire);
         if generation != self.service_generation { self.reset_service(generation)?; }
         let pool = &Link::socket_endpoint(0).own.packages;
         let generation = Link::socket_endpoint(0).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
-        if generation != self.fork_generation {
+        if generation == 0 && self.fork_generation != 0 {
+            let worker = THREAD_SLOTS - 1;
+            self.files.select_process(worker)?;
+            self.files.drop_process_files();
+            self.events.close_all(worker)?;
+            for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
+                pool.table(worker)?.close(fd);
+            }
+            self.console_aliases[worker].fill(None);
+            self.listener_owners &= !(1 << worker);
+            if self.listener_owners == 0 { self.listener = Listener::Closed; }
+            self.notified.fill(true);
+        } else if (generation ^ self.fork_generation) & !crate::link::channel::EXEC_GENERATION != 0 {
             let worker = THREAD_SLOTS - 1;
             self.files.inherit_descriptors(0, worker);
             self.events.inherit(0, worker)?;
@@ -263,8 +298,11 @@ impl Sockets {
             self.stdio_flags[worker] = self.stdio_flags[0];
             self.package_cloexec[worker] = self.package_cloexec[0];
             self.listener_owners = (self.listener_owners & !(1 << worker)) | ((self.listener_owners & 1) << worker);
-            self.fork_generation = generation;
         }
+        if generation != self.fork_generation && generation & crate::link::channel::EXEC_GENERATION != 0 {
+            self.close_on_exec(THREAD_SLOTS - 1)?;
+        }
+        self.fork_generation = generation;
         let worker = THREAD_SLOTS - 1;
         let child = crate::link::channel::SUBPROCESS_TABLE;
         let main_generation = Link::socket_endpoint(0).peer.vfork_generation.load(core::sync::atomic::Ordering::Acquire);
@@ -296,20 +334,7 @@ impl Sockets {
             }
         }
         if (parent_changed || current != self.subprocess_generation) && current & crate::link::channel::EXEC_GENERATION != 0 {
-            for alias in &mut self.console_aliases[child] {
-                if alias.is_some_and(|(_, cloexec)| cloexec) { *alias = None; }
-            }
-            self.events.close_on_exec(child)?;
-            self.files.select_process(child)?;
-            for fd in crate::files::FILE_FD..crate::link::channel::PACKAGE_FD {
-                if self.files.cloexec(fd).is_some_and(|flag| *flag) { self.files.close(fd); }
-            }
-            for bit in 0..8 {
-                if self.package_cloexec[child] & (1 << bit) != 0 {
-                    pool.table(child)?.close(crate::link::channel::PACKAGE_FD + bit);
-                }
-            }
-            self.package_cloexec[child] = 0;
+            self.close_on_exec(child)?;
         }
         if parent_changed || current != self.subprocess_generation {
             // Closing inherited pipe ends can finish a poll with no further syscall from the child.
@@ -1029,7 +1054,7 @@ impl Sockets {
             OPENAT => match process_maps_open(match process {
                 0 => self.service_generation.max(1),
                 crate::link::channel::SUBPROCESS_TABLE => self.subprocess_generation & !crate::link::channel::EXEC_GENERATION,
-                _ if process == THREAD_SLOTS - 1 => self.fork_generation,
+                _ if process == THREAD_SLOTS - 1 => self.fork_generation & !crate::link::channel::EXEC_GENERATION,
                 _ => 0,
             }, fd, body, c)
                 .or_else(|| crate::files::Files::package_open(fd, body, c)) {
@@ -1282,7 +1307,14 @@ impl Sockets {
             let n = body.len().min(40);
             row[24..24 + n].copy_from_slice(&body[..n]);
         }
-        if nr == READ && result == -11 && self.events.is_blocking_pipe(fd) {
+        if nr == WRITE && result == -11 && self.events.blocking_unix_stream(fd) {
+            self.blocked_writes[self.slot][..body.len()].copy_from_slice(body);
+            return self.wait_or_again(false);
+        }
+        if nr == READ && result > 0 && self.events.is_unix(fd) {
+            self.notified.fill(true);
+        }
+        if nr == READ && result == -11 && self.events.waits_for_read(fd) {
             return self.wait_or_again(false);
         }
         if nr == CLOSE && result == 0 {

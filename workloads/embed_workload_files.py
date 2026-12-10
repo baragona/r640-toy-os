@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Embed optional read-only workload files listed as guest-path / payload-filename."""
 import json
+import os
 import pathlib
 import sys
 import struct
@@ -22,7 +23,7 @@ def needs_interpreter(path):
     return any(struct.unpack_from("<I", elf, offset + i * stride)[0] == 3 for i in range(count))
 
 
-if needs_interpreter(program):
+if needs_interpreter(program) or os.environ.get("LINUX_EXEC_CHILD"):
     arguments = root / (program.name + ".argv")
     if arguments.exists():
         args = arguments.read_bytes().splitlines()

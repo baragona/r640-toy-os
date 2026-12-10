@@ -290,8 +290,11 @@ impl Events {
         }
         Ok([left as i32, right as i32])
     }
-    pub fn is_blocking_pipe(&self, fd: u64) -> bool {
-        self.entry(fd).is_some_and(|d| d.pipe_inode.is_some() && d.flags & NONBLOCK == 0)
+    pub fn blocking_unix_stream(&self, fd: u64) -> bool {
+        self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, Object::UnixStream { .. }))
+    }
+    pub fn waits_for_read(&self, fd: u64) -> bool {
+        self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, Object::Reader { .. } | Object::UnixStream { .. }))
     }
     pub fn pipe_inode(&self, fd: u64) -> Option<u64> { self.entry(fd)?.pipe_inode }
     pub fn close(&mut self, fd: u64) -> i64 {

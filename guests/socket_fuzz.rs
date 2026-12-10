@@ -104,8 +104,28 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     let (accepted, peer) = request(service, 0, [ACCEPT, server, 1, SOCK_CLOEXEC], &[]);
     assert!(accepted >= 0);
     assert_eq!(peer, [1, 0]);
+    let read = [READ, accepted as u64, 0, 3].map(u64::to_le_bytes).concat();
+    assert!(waiter.send(&read));
+    for _ in 0..8 { service.poll(&mut frame); }
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
     assert_eq!(request(service, 2, [WRITE, client, 0, 3], b"abc").0, 3);
-    assert_eq!(request(service, 0, [READ, accepted as u64, 0, 3], &[]), (3, b"abc".to_vec()));
+    for _ in 0..8 { service.poll(&mut frame); }
+    assert_eq!(waiter.receive(&mut reply), Received::Message(11));
+    assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), 3);
+    assert_eq!(&reply[8..11], b"abc");
+    // Fill the receive buffer, then let the reader free space for a blocked writer.
+    assert_eq!(request(service, 2, [WRITE, client, 0, 256], &[42; 256]).0, 256);
+    let writer = Endpoint { outbound: Direction::SocketCall, own: &link::SOCKET_CALL[2], peer: &link::SOCKET_RETURN[2] };
+    let mut pending = [WRITE, client, 0, 1].map(u64::to_le_bytes).concat();
+    pending.push(7);
+    assert!(writer.send(&pending));
+    for _ in 0..8 { service.poll(&mut frame); }
+    assert_eq!(writer.receive(&mut reply), Received::Empty);
+    assert_eq!(request(service, 0, [READ, accepted as u64, 0, 256], &[]), (256, vec![42; 256]));
+    for _ in 0..8 { service.poll(&mut frame); }
+    assert_eq!(writer.receive(&mut reply), Received::Message(8));
+    assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), 1);
+    assert_eq!(request(service, 0, [READ, accepted as u64, 0, 1], &[]), (1, vec![7]));
     assert_eq!(request(service, 2, [CLOSE, server, 0, 0], &[]).0, -9);
     for (slot, fd) in [(0, ep), (0, accepted as u64), (2, client), (0, server)] {
         assert_eq!(request(service, slot, [CLOSE, fd, 0, 0], &[]).0, 0);
