@@ -51,6 +51,9 @@ const TSS_STRIDE: usize = 128;
 const FIRST_TSS_SELECTOR: usize = 5 * 8;
 const TRAP_STACK_BASE: usize = BOOT_LEAF + PAGE;
 pub use super::shim_syscalls::SIGNAL_ACTIONS;
+// Process-wide supervisor state, copied along with signal dispositions on fork.
+pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<shim_syscalls::Dispositions>();
+const _: () = assert!(SESSION_LEADER + 8 <= SIGNAL_ACTIONS + PAGE);
 const _: () = assert!(super::channel::THREAD_SLOTS * TSS_STRIDE <= PAGE
     && TRAP_STACK_BASE + super::channel::THREAD_SLOTS * 2 * PAGE <= SIGNAL_ACTIONS
     && SIGNAL_ACTIONS + PAGE <= ENTRY
@@ -917,6 +920,7 @@ impl Ept {
             }
             self.map(ram, SHIM_ENTRY + PAGE, SHIM_STACK_TOP, Perms::Write)?;
             self.map(ram, SIGNAL_ACTIONS, SIGNAL_ACTIONS + PAGE, Perms::Write)?;
+            ram.word(SESSION_LEADER, 1);
             let root = shim_paging::PROCESS_ROOT;
             self.map(ram, root, root + shim_paging::DIRECTORY_PAGES * PAGE, Perms::Write)?;
         }

@@ -43,6 +43,7 @@ struct SuspendedParent {
     state: UserState,
     context: [u8; core::mem::size_of::<super::shim_syscalls::ThreadContext>()],
     actions: [u8; core::mem::size_of::<super::shim_syscalls::Dispositions>()],
+    session_leader: u64,
     pid: u32,
 }
 
@@ -129,7 +130,8 @@ impl Threads {
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
         let mut parent = SuspendedParent { regs: regs.clone(), state: vmx::user_state()?,
             context: [0; size_of::<super::shim_syscalls::ThreadContext>()],
-            actions: [0; size_of::<super::shim_syscalls::Dispositions>()], pid };
+            actions: [0; size_of::<super::shim_syscalls::Dispositions>()],
+            session_leader: read64(ram, super::memory::SESSION_LEADER), pid };
         ram.read(super::memory::shim_context(0), &mut parent.context).then_some(())?;
         ram.read(super::memory::SIGNAL_ACTIONS, &mut parent.actions).then_some(())?;
         let Some(slot) = self.children.start_available(pid as i32) else { return Some(EAGAIN); };
@@ -178,6 +180,7 @@ impl Threads {
         self.slots[0].syscall.select_file_table(endpoint)?;
         ram.write(super::memory::shim_context(0), &parent.context).then_some(())?;
         ram.write(super::memory::SIGNAL_ACTIONS, &parent.actions).then_some(())?;
+        ram.write(super::memory::SESSION_LEADER, &parent.session_leader.to_le_bytes()).then_some(())?;
         parent.state.restore()?;
         *regs = parent.regs;
         regs.gpr[0] = u64::from(parent.pid);
@@ -302,6 +305,14 @@ impl Threads {
         let g = &regs.gpr;
         let (a, b, c, d, e, f) = (g[5], g[4], g[3], g[9], g[7], g[8]);
         Some(match g[0] {
+            // There is no controlling terminal. Without setpgid, the session
+            // leader is also the process group leader.
+            112 => {
+                let pid = read64(ram, super::memory::process_ids_slot(self.active)) as u32 as u64;
+                if pid == 0 || pid == read64(ram, super::memory::SESSION_LEADER) { return Some((-1i64) as u64); }
+                ram.write(super::memory::SESSION_LEADER, &pid.to_le_bytes()).then_some(())?;
+                pid
+            }
             61 if c <= 1 && d == 0 && (a as i32 == -1 || a as i32 > 0) => {
                 let result = reap(&mut self.children, ram, a as i32, b as usize);
                 if result == 0 && c == 0 {
@@ -477,6 +488,9 @@ fn vfork_child_shares_bytes_but_exit_restores_parent_state() {
     let child = read64(&RAM, super::memory::process_ids_slot(0));
     assert_eq!(child >> 32, 2);
     assert_eq!(worker.vfork(&RAM, &mut regs, 0), Some(EAGAIN));
+    regs.gpr[0] = 112;
+    assert_eq!(worker.call(&RAM, &mut regs), Some(child as u32 as u64));
+    assert_eq!(worker.call(&RAM, &mut regs), Some((-1i64) as u64));
     regs.gpr[4] = 0;
     RAM.write(super::memory::SIGNAL_ACTIONS, &[9]);
     RAM.write(super::memory::clear_tid_slot(0), &12u64.to_le_bytes());
@@ -488,6 +502,7 @@ fn vfork_child_shares_bytes_but_exit_restores_parent_state() {
     assert_eq!(read64(&RAM, super::memory::process_ids_slot(0)), 2);
     assert_eq!(read64(&RAM, super::memory::clear_tid_slot(0)), 0);
     assert_eq!(read64(&RAM, super::memory::SIGNAL_ACTIONS), 0);
+    assert_eq!(read64(&RAM, super::memory::SESSION_LEADER), 0);
     assert_eq!(read64(&RAM, shared), 7);
     assert_eq!(worker.children.try_wait(child as i32, |status| status == 7 << 8), child as i32 as i64);
 }

@@ -41,6 +41,9 @@ pub fn prepare(source: &Ram, dest: &Ram, allowed: &[u8], path: usize, vectors: [
         }
         record(core::mem::offset_of!(boot::Boot, exec_counts) + group * 8, (count - start) as u64)?;
     }
+    let mut session = [0; 8];
+    source.read(super::memory::SESSION_LEADER, &mut session).then_some(()).ok_or(14)?;
+    dest.write(super::memory::SESSION_LEADER, &session).then_some(()).ok_or(14)?;
     record(core::mem::offset_of!(boot::Boot, exec_pid), ids)
 }
 
