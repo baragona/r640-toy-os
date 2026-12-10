@@ -806,6 +806,7 @@ impl Sockets {
                         0
                     }
                     3 => 0x8000, // O_RDONLY | O_LARGEFILE on x86-64
+                    4 if c == 0 => 0, // F_SETFL(O_RDONLY) clears mutable status flags.
                     _ => -22,
                 }
             }

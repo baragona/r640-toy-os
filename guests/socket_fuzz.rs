@@ -278,6 +278,7 @@ fn socket_packets_and_ethernet_frames() {
     if let Some(&(path, data)) = package::FILES.first() {
         let fd = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0, 0], path.as_bytes()).0;
         assert_eq!(fd as u64, link::channel::PACKAGE_FD);
+        assert_eq!(request(&mut service, 0, [abi::FCNTL, fd as u64, 4, 0], &[]).0, 0);
         let stat = [abi::NEWFSTATAT, fd as u64, 0, 0x1000];
         let (ret, record) = request(&mut service, 1, stat, &[]);
         assert_eq!((ret, record.len()), (0, abi::STAT_BYTES));
