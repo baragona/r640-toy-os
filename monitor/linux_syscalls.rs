@@ -12,6 +12,7 @@ use super::{
 
 pub const SCHED_GETAFFINITY: u64 = 204;
 const WRITEV: u64 = 20;
+const PPOLL: u64 = 271;
 const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV. IPC still carries at most LIMIT bytes.
 
 // Every argument form of a listed call must preserve guest mappings and JIT
@@ -607,7 +608,8 @@ impl Process {
                     None
                 }
             }
-            POLL => {
+            PPOLL if gpr[9] != 0 => Some(22),
+            POLL | PPOLL => {
                 if !(1..=2).contains(&b) {
                     Some(22)
                 } else if !ram.user_range(a as usize, b as usize * 8, true) {
@@ -617,7 +619,20 @@ impl Process {
                         POLL,
                         u64::MAX,
                         u64::MAX,
-                        if (c as i32) < 0 {
+                        if nr == PPOLL && c != 0 {
+                            let mut ts = [0; 16];
+                            if !ram.user_range(c as usize, ts.len(), false) || !ram.read(c as usize, &mut ts) {
+                                gpr[0] = (-14i64) as u64;
+                                return Some(true);
+                            }
+                            let secs = word(&ts, 0)?;
+                            let nanos = word(&ts, 1)?;
+                            if secs > i64::MAX as u64 || nanos >= 1_000_000_000 {
+                                gpr[0] = (-22i64) as u64;
+                                return Some(true);
+                            }
+                            now_ms().saturating_add(secs.saturating_mul(1000)).saturating_add(nanos.div_ceil(1_000_000))
+                        } else if nr == PPOLL || (c as i32) < 0 {
                             u64::MAX
                         } else {
                             now_ms().saturating_add(c as u32 as u64)
@@ -1086,6 +1101,7 @@ mod tests {
             let mut process = Process::new(0);
             let mut regs = [0; 15];
             regs[0] = nr;
+            if nr == 271 { regs[5] = dst as u64; regs[4] = 1; }
             if nr == 53 {
                 regs[5] = 1; // AF_UNIX
                 regs[4] = 1; // SOCK_STREAM
@@ -1109,7 +1125,7 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 72
+                0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 72
                 | 74 | 75 | 77 | 79 | 91 | 95 | 217 | 280 | 288 | 290 | 291 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
@@ -1123,6 +1139,7 @@ mod tests {
                             19 | 45 => 0,
                             288 => 43,
                             270 => 23,
+                            271 => 7,
                             n => n,
                         })
                     );

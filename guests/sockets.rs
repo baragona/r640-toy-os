@@ -639,6 +639,8 @@ impl Sockets {
                     let requested = (spec >> 32) as u16;
                     let state = if target < 0 {
                         0
+                    } else if self.files.status_flags(target as u64).is_some() || packages.lookup(target as u64).is_some() {
+                        1 | 4 // Regular file I/O can proceed immediately, including reads at EOF.
                     } else if target as u64 == LISTENER && self.listener == Listener::Listening {
                         u32::from(available.is_some())
                     } else if target as u64 == LISTENER && self.listener == Listener::Dialing {
