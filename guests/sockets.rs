@@ -923,6 +923,7 @@ impl Sockets {
                 0
             }
             FSYNC | FDATASYNC => self.files.sync(fd),
+            FCHMOD => self.files.fchmod(fd, b as u32),
             FTRUNCATE => self.files.truncate(fd, b),
             UNLINK => self.events.unix_unlink(body).unwrap_or_else(|| self.files.unlink(body)),
             CHDIR => self.files.change_directory(body),

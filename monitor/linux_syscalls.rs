@@ -528,7 +528,7 @@ impl Process {
                     None
                 } else { Some(14) }
             }
-            UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
+            FCHMOD | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
             OPENAT | NEWFSTATAT | READLINK | MKDIR | CHMOD | UNLINK | CHDIR => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)
@@ -1110,7 +1110,7 @@ mod tests {
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
                 0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 72
-                | 74 | 75 | 77 | 79 | 95 | 217 | 280 | 288 | 290 | 291 => {
+                | 74 | 75 | 77 | 79 | 91 | 95 | 217 | 280 | 288 | 290 | 291 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,

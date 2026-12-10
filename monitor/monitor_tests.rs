@@ -636,6 +636,10 @@ mod ticks {
 
 #[path = "../guests/files.rs"]
 mod files;
+mod link {
+    use super::files::DatabaseFile;
+    pub(crate) static DB_FILES: [DatabaseFile; 2] = [const { DatabaseFile::new() }; 2];
+}
 #[test]
 fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
     let mut files = files::Files::new();

@@ -70,6 +70,7 @@ pub const EPOLL_PWAIT: u64 = 281;
 pub const EVENTFD2: u64 = 290;
 pub const EPOLL_CREATE1: u64 = 291;
 pub const CHMOD: u64 = 90;
+pub const FCHMOD: u64 = 91;
 pub const SOCKETPAIR: u64 = 53;
 pub const PIPE2: u64 = 293;
 pub const EPOLL_EVENT_BYTES: usize = 12;

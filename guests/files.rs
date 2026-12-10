@@ -322,22 +322,30 @@ impl Files {
     pub fn create_temp(&mut self, dir: u64, path: &[u8], flags: u64, mode: u32) -> Option<i64> {
         if TEMP_FILES == 0 || dir as u32 != AT_FDCWD { return None; }
         let name = path.strip_prefix(b"/tmp/")?;
-        if name.is_empty() || name.contains(&b'/') || name == b"." || name == b".." { return None; }
+        if name.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b"..")) { return None; }
         const O_CREAT: u64 = 0x40;
         const O_EXCL: u64 = 0x80;
-        // Ordinary lookups of absent temporary files use the normal open path (ENOENT).
-        if flags & O_CREAT == 0 && self.temporary_index(name).is_none() { return None; }
-        if self.temporary_directories.iter().any(|d| d.matches(name)) { return Some(-17); }
-        if flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL { return Some(-95); }
-        if flags & !(0xc0 | 0x80000 | 0x20000 | 0x8000 | 2) != 0 { return Some(-22); }
-        if self.temporary_index(name).is_some() { return Some(-17); }
-        let Some(fd) = self.handles[self.process].iter().position(Option::is_none) else { return Some(-24) };
-        let Some(index) = self.temporary.iter().enumerate().position(|(i, file)| file.name().is_empty()
-            && !self.handles.iter().flatten().flatten().any(|h| h.node == Node::Temporary(i))) else { return Some(-28) };
-        let Some(description) = self.free_description() else { return Some(-24); };
-        if let Err(e) = self.temporary[index].create(name, mode & !self.masks[self.process] & 0o777) {
-            return Some(e);
+        const O_TRUNC: u64 = 0x200;
+        let existing = self.temporary_index(name);
+        if flags & O_CREAT == 0 && existing.is_none() { return None; }
+        if let Some(slash) = name.iter().rposition(|&b| b == b'/') {
+            if !self.temporary_directories.iter().any(|d| d.matches(&name[..slash])) { return Some(-2); }
         }
+        if self.temporary_directories.iter().any(|d| d.matches(name)) { return Some(-17); }
+        if existing.is_some() && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return Some(-17); }
+        if flags & !(O_CREAT | O_EXCL | O_TRUNC | 0x80000 | 0x20000 | 0x8000 | 3) != 0
+            || flags & 3 == 3 || flags & O_TRUNC != 0 && flags & 3 == 0 { return Some(-22); }
+        let Some(fd) = self.handles[self.process].iter().position(Option::is_none) else { return Some(-24) };
+        let Some(description) = self.free_description() else { return Some(-24); };
+        let index = if let Some(i) = existing {
+            if flags & O_TRUNC != 0 { self.temporary[i].clear_contents(); }
+            i
+        } else {
+            let Some(i) = self.temporary.iter().enumerate().position(|(i, file)| file.name().is_empty()
+                && !self.handles.iter().flatten().flatten().any(|h| h.node == Node::Temporary(i))) else { return Some(-28) };
+            if let Err(e) = self.temporary[i].create(name, mode & !self.masks[self.process] & 0o777) { return Some(e); }
+            i
+        };
         self.handles[self.process][fd] = Some(Open {
             description, node: Node::Temporary(index), pos: 0, status_flags: Open::status_flags(flags), cloexec: flags & 0x80000 != 0,
         });
@@ -472,7 +480,9 @@ impl Files {
         Ok(bytes.len())
     }
     pub fn pread(&mut self, fd: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
-        let node = self.handle(fd)?.node;
+        let handle = self.handle(fd)?;
+        if handle.status_flags & 3 == 1 { return Err(-9); }
+        let node = handle.node;
         if offset > i64::MAX as u64 {
             return Err(-22);
         }
@@ -521,6 +531,13 @@ impl Files {
         if Node::lookup(path).is_some() || parent == b"/tmp" && (self.temporary_index(name).is_some()
             || self.temporary_directories.iter().any(|d| d.matches(name))) { return Err(-98); }
         Ok(0o777 & !self.masks[self.process])
+    }
+    pub fn fchmod(&mut self, fd: u64, mode: u32) -> i64 {
+        match self.handle(fd).map(|h| h.node) {
+            Ok(Node::Temporary(i)) => { self.temporary[i].mode = mode & 0o777; 0 }
+            Ok(_) => -30,
+            Err(e) => e,
+        }
     }
     pub fn chmod_directory(&mut self, path: &[u8], mode: u32) -> Option<i64> {
         let name = path.strip_prefix(b"/tmp/")?;
@@ -991,6 +1008,29 @@ fn stat_reports_implicit_packaged_directories_at_component_boundaries() {
     }
     let absent = format!("{parent}-absent");
     assert_eq!(files.stat(u64::from(AT_FDCWD), absent.as_bytes(), 0, &mut stat), -2);
+}
+
+#[test]
+fn nested_configuration_can_be_created_truncated_and_reopened() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    let path = b"/tmp/server/nginx.conf";
+    let flags = 0x80241; // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC
+    assert_eq!(files.mkdir(b"/tmp/server", 0o700), 0);
+    let fd = files.create_temp(cwd, path, flags, 0o644).unwrap();
+    assert_eq!(fd as u64, FILE_FD);
+    assert_eq!(files.fchmod(fd as u64, 0o640), 0);
+    let mut stat = [0; 144];
+    assert_eq!(files.stat(cwd, path, 0, &mut stat), 0);
+    assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()), 0o100640);
+    assert_eq!(files.write(fd as u64, &[42; 6476]), Ok(6476));
+    assert_eq!(files.read(fd as u64, &mut [0]), Err(-9));
+    assert_eq!(files.close(fd as u64), 0);
+    let reader = files.create_temp(cwd, path, 0, 0).unwrap() as u64;
+    assert_eq!(files.read(reader, &mut [0; 4]), Ok(4));
+    assert_eq!(files.create_temp(cwd, path, flags, 0o600), Some(fd + 1));
+    assert_eq!(files.read(reader, &mut [0]), Ok(0));
 }
 
 #[test]
