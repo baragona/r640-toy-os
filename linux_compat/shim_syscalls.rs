@@ -155,6 +155,7 @@ const GETUID: u64 = 102;
 const GETGID: u64 = 104;
 const GETEUID: u64 = 107;
 const GETEGID: u64 = 108;
+const GETGROUPS: u64 = 115;
 const SETRESUID: u64 = 117;
 const SETRESGID: u64 = 119;
 const GETTID: u64 = 186;
@@ -165,7 +166,7 @@ pub fn handles_syscall(nr: u64) -> bool {
     matches!(nr,
         TIME | GETTIMEOFDAY | CLOCK_GETTIME | CLOCK_GETRES | RT_SIGACTION | RT_SIGPROCMASK
         | GETPID | GETPPID | GETTID | SET_TID_ADDRESS
-        | GETUID | GETGID | GETEUID | GETEGID | SETRESUID | SETRESGID
+        | GETUID | GETGID | GETEUID | GETEGID | GETGROUPS | SETRESUID | SETRESGID
     )
 }
 
@@ -179,9 +180,22 @@ pub fn process_identity(arg: u64, effective: u32, saved: u32, nr: u64, thread: &
             thread.tid as i64
         }
         GETUID | GETGID | GETEUID | GETEGID => i64::from(USER_ID),
+        // The guest has a primary GID and an empty supplementary group list.
+        GETGROUPS if (arg as i32) < 0 => -22,
+        GETGROUPS => 0,
         SETRESUID | SETRESGID if [arg as u32, effective, saved].iter().all(|&id| matches!(id, USER_ID | u32::MAX)) => 0,
         SETRESUID | SETRESGID => -1, // EPERM
         _ => -38,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn supplementary_groups_are_empty_for_both_query_and_copy() {
+    let mut thread = ThreadContext::default();
+    assert!(handles_syscall(115));
+    for (size, expected) in [(0, 0), (1, 0), (u64::MAX, -22)] {
+        assert_eq!(process_identity(size, 0, 0, 115, &mut thread), expected);
     }
 }
 
