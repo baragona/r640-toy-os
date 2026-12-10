@@ -417,13 +417,13 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     }
                     thread.attach(hw)?;
                     thread.set_quantum(QUANTA[vm].load(Relaxed));
-                    let result = step(thread, id, slot, device, previous, core, &mut ept_seen[vm]);
+                    let result = step(thread, id, (slot, tid), device, previous, core, &mut ept_seen[vm]);
                     thread.detach()?;
                     if !thread.alive { cpu.alive = false; }
                     result
                 })
             } else {
-                step(cpu, id, id - QUEUE_BASES[vm_index(id)], device, previous, core, &mut ept_seen[vm_index(id)])
+                step(cpu, id, (id - QUEUE_BASES[vm_index(id)], None), device, previous, core, &mut ept_seen[vm_index(id)])
             };
             if result.is_some() {
                 let vm = vm_index(id);
@@ -896,13 +896,14 @@ fn elapsed_ms() -> Option<u64> { let (s,n) = crate::ticks::clock(1)?; Some(s*100
 fn step(
     cpu: &mut vmx::Cpu,
     id: usize,
-    slot: usize,
+    context: (usize, Option<u32>),
     device: Option<&mut nic_mmio::Device>,
     previous: &mut Option<Role>,
     core: usize,
     ept_seen: &mut u64,
 ) -> Option<()> {
     let role = ROLES[vm_index(id)];
+    let (slot, expected_tid) = context;
     let ram = &RAM[vm_index(id)];
     let shell = role.linux_abi() && role != Role::Linux;
     let threads = if let Role::Worker(n) = role { &WORKER_THREADS[n] } else if role == Role::ForkChild { &FORK_THREADS } else if matches!(role, Role::SqlRecovery | Role::ExecChild) { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
@@ -932,6 +933,11 @@ fn step(
     cpu.select()?;
     if role.linux_abi() {
         if !threads.wait(|g| {
+            // A pooled VMCS belongs to the selected thread incarnation. The
+            // slot may have been recycled while the scheduler took its lock.
+            if expected_tid.is_some_and(|tid| g.pooled_helper(slot).map(|(_, id)| id) != Some(tid)) {
+                return Some(false);
+            }
             if slot != 0 && g.vfork_active() { return Some(false); }
             if role == Role::ForkChild && FORK_FIRST_ENTRY.swap(false, core::sync::atomic::Ordering::AcqRel) {
                 cpu.generation = 0;
