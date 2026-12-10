@@ -36,7 +36,7 @@ enum Object {
     Reader { buf: [u8; 64], len: usize, eof: bool },
     Writer(u64),
     UnixSocket { listening: bool, pending: Option<usize> },
-    UnixStream { peer: Option<usize>, buf: [u8; 256], len: usize },
+    UnixStream { peer: Option<usize>, read_closed: bool, write_closed: bool, buf: [u8; 256], len: usize },
 }
 #[derive(Clone, Copy)]
 struct Descriptor {
@@ -278,7 +278,7 @@ impl Events {
             Some(Object::UnixSocket { listening: true, .. }) => return -11,
             _ => return -111,
         }
-        let stream = |i| Object::UnixStream { peer: Some(i), buf: [0; 256], len: 0 };
+        let stream = |i| Object::UnixStream { peer: Some(i), read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
         let accepted = match self.add(stream(client), 0) { Ok(fd) => (fd - BASE) as usize, Err(e) => return e };
         self.objects[accepted].as_mut().unwrap().owners[self.process] = 0;
         self.objects[accepted].as_mut().unwrap().address = Some(name.address);
@@ -298,7 +298,7 @@ impl Events {
     }
     pub fn socket_pair(&mut self, flags: u64) -> Result<[i32; 2], i64> {
         if flags & !(CLOEXEC | NONBLOCK) != 0 { return Err(-22); }
-        let endpoint = |peer| Object::UnixStream { peer, buf: [0; 256], len: 0 };
+        let endpoint = |peer| Object::UnixStream { peer, read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
         let left = self.add(endpoint(None), flags)?;
         let li = (left - BASE) as usize;
         let right = match self.add(endpoint(Some(li)), flags) {
@@ -309,6 +309,21 @@ impl Events {
             *peer = Some((right - BASE) as usize);
         }
         Ok([left as i32, right as i32])
+    }
+    pub fn unix_shutdown(&mut self, fd: u64, how: u64) -> i64 {
+        if how > 2 { return -22; }
+        let Some(Object::UnixStream { peer, read_closed, write_closed, .. }) =
+            self.entry_mut(fd).map(|d| &mut d.object) else { return -107; };
+        *read_closed |= how != 1;
+        *write_closed |= how != 0;
+        if let Some(i) = *peer {
+            if let Some(Object::UnixStream { read_closed, write_closed, .. }) =
+                self.objects[i].as_mut().map(|d| &mut d.object) {
+                *read_closed |= how != 0;
+                *write_closed |= how != 1;
+            }
+        }
+        0
     }
     pub fn blocking_unix_stream(&self, fd: u64) -> bool {
         self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, Object::UnixStream { .. }))
@@ -410,8 +425,8 @@ impl Events {
     }
     pub fn peek(&self, fd: u64, out: &mut [u8]) -> i64 {
         match self.entry(fd).map(|d| &d.object) {
-            Some(Object::UnixStream { buf, len, peer }) => {
-                if *len == 0 && peer.is_some() && !out.is_empty() { return -11; }
+            Some(Object::UnixStream { buf, len, peer, read_closed, .. }) => {
+                if *len == 0 && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
                 let n = out.len().min(*len);
                 out[..n].copy_from_slice(&buf[..n]);
                 n as i64
@@ -431,8 +446,8 @@ impl Events {
                 self.drained(fd, 1);
                 8
             }
-            Some(Object::UnixStream { buf, len, peer }) => {
-                if *len == 0 && peer.is_some() && !out.is_empty() { return -11; }
+            Some(Object::UnixStream { buf, len, peer, read_closed, .. }) => {
+                if *len == 0 && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
                 let n = (*len).min(out.len());
                 out[..n].copy_from_slice(&buf[..n]);
                 buf.copy_within(n..*len, 0);
@@ -480,7 +495,8 @@ impl Events {
                 *n = sum;
                 8
             }
-            Object::UnixStream { peer, .. } => {
+            Object::UnixStream { peer, write_closed, .. } => {
+                if *write_closed { return -32; }
                 let Some(i) = *peer else { return -32; };
                 let Some(Object::UnixStream { buf, len, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) else { return -32; };
                 let n = (buf.len() - *len).min(input.len());
@@ -516,11 +532,11 @@ impl Events {
             Object::UnixSocket { pending, .. } => u32::from(pending.is_some()),
             Object::Counter(v) => u32::from(*v != 0) | 4,
             Object::Reader { len, eof, .. } => u32::from(*len != 0) | (u32::from(*eof) << 4),
-            Object::UnixStream { peer, len, .. } => {
+            Object::UnixStream { peer, len, read_closed, write_closed, .. } => {
                 let writable = peer.is_some_and(|i| matches!(
                     self.objects[i].as_ref().map(|d| &d.object),
                     Some(Object::UnixStream { buf, len, .. }) if *len < buf.len()));
-                u32::from(*len != 0 || peer.is_none()) | (u32::from(writable) << 2) | (u32::from(peer.is_none()) << 4)
+                u32::from(*len != 0 || *read_closed || peer.is_none()) | (u32::from(writable || *write_closed) << 2) | (u32::from(peer.is_none() || (*read_closed && *write_closed)) << 4) | (u32::from(*read_closed || peer.is_none()) << 13)
             }
             Object::Writer(_) => 4,
             Object::Epoll(_) => 0,
@@ -783,6 +799,23 @@ fn unix_stream_pair_keeps_peer_identity_until_last_close() {
     assert_eq!(&buf[..4], b"left");
     assert_eq!(events.read(b, &mut buf), 0);
     assert_eq!(events.write(b, b"x"), -32);
+}
+
+#[test]
+fn unix_half_close_delivers_queued_data_then_eof_without_closing_reverse_path() {
+    let mut events = Events::new();
+    let [a, b] = events.socket_pair(0).unwrap().map(|fd| fd as u64);
+    assert_eq!(events.write(a, b"end"), 3);
+    assert_eq!(events.unix_shutdown(a, 1), 0);
+    assert_eq!(events.write(a, b"x"), -32);
+    assert_ne!(events.readiness(b).unwrap() & 0x2000, 0);
+    let mut buf = [0; 3];
+    assert_eq!(events.read(b, &mut buf), 3);
+    assert_eq!(&buf, b"end");
+    assert_eq!(events.read(b, &mut buf), 0);
+    assert_eq!(events.write(b, b"ack"), 3);
+    assert_eq!(events.read(a, &mut buf), 3);
+    assert_eq!(&buf, b"ack");
 }
 
 #[test]

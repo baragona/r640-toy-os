@@ -677,6 +677,7 @@ impl<'a> Sockets<'a> {
                     Ok(n) => { copied = n; 0 }
                     Err(e) => e,
                 },
+            SHUTDOWN if self.events.is_unix(fd) => self.events.unix_shutdown(fd, b),
             LISTEN if self.events.is_unix(fd) => self.events.unix_listen(fd),
             ACCEPT if self.events.is_unix(fd) => {
                 let accepted = self.events.unix_accept(fd, c);
