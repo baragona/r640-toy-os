@@ -55,6 +55,7 @@ pub struct Sockets<'a> {
     console_len: [usize; 2],
     #[cfg(linux_diagnostic)]
     startup_stderr_len: usize,
+    fifo_open: [Option<u64>; SOCKET_ENDPOINTS],
     #[cfg(linux_diagnostic)]
     last_file: [u8; 128],
     files: crate::files::Files,
@@ -139,6 +140,7 @@ impl<'a> Sockets<'a> {
             console_len: [0; 2],
             #[cfg(linux_diagnostic)]
             startup_stderr_len: 0,
+            fifo_open: [None; SOCKET_ENDPOINTS],
             #[cfg(linux_diagnostic)]
             last_file: [0; 128],
             files: crate::files::Files::new(),
@@ -552,14 +554,14 @@ impl<'a> Sockets<'a> {
         self.events.select_process(process)?;
         // Linux ignores dirfd for an absolute path. For a relative path, resolve
         // the caller's own open directory before looking up the in-memory file.
-        let at_path = matches!(nr, OPENAT | NEWFSTATAT) && !body.is_empty();
+        let at_path = matches!(nr, OPENAT | MKNODAT | NEWFSTATAT) && !body.is_empty();
         let runtime_dir = (at_path && !body.starts_with(b"/")).then(|| self.files.runtime_directory_name(fd)).flatten();
         let fd = if at_path && (body.starts_with(b"/") || runtime_dir.is_some()) { (-100i64) as u64 } else { fd };
         let directory = self.files.directory();
         let base_path = runtime_dir.unwrap_or(directory);
         let mut absolute = [0; LIMIT];
         let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
-            || matches!(nr, OPENAT | NEWFSTATAT) && fd as i32 == -100);
+            || matches!(nr, OPENAT | MKNODAT | NEWFSTATAT) && fd as i32 == -100);
         let lead = if runtime_dir.is_some() { b"/tmp/".as_slice() } else { b"" };
         let prefix = if base_path == b"/" { 0 } else { lead.len() + base_path.len() };
         let too_long = relative && prefix + 1 + body.len() > LIMIT;
@@ -597,6 +599,17 @@ impl<'a> Sockets<'a> {
         let owns_listener = self.listener_owners & (1 << process) != 0;
         let result: i64 = match nr {
             _ if too_long => -36,
+            MKNODAT => self.files.make_fifo(fd, body, c as u32),
+            OPENAT if self.fifo_open[self.slot].is_some() => {
+                let handle = self.fifo_open[self.slot]?;
+                if !self.files.blocking_fifo(handle) {
+                    self.fifo_open[self.slot] = None;
+                    -9
+                } else if self.files.fifo_open_ready(handle) {
+                    self.fifo_open[self.slot] = None;
+                    handle as i64
+                } else { return self.wait_or_again(false); }
+            }
             READ if b & MSG_PEEK != 0 && self.events.is_unix(fd) => {
                 let n = self.events.peek(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
                 copied = n.max(0) as usize;
@@ -823,7 +836,7 @@ impl<'a> Sockets<'a> {
                     let i = watched.trailing_zeros() as u64;
                     let bit = 1u64 << i;
                     watched &= !bit;
-                    let state = if let Some(state) = self.events.readiness(i) {
+                    let state = if let Some(state) = self.files.fifo_readiness(i).or_else(|| self.events.readiness(i)) {
                         state
                     } else if !SSH && matches!(i, 1 | 2) {
                         4 // Console output is always writable.
@@ -845,7 +858,7 @@ impl<'a> Sockets<'a> {
                         invalid = true;
                         break;
                     };
-                    if state & 1 != 0 {
+                    if state & (1 | 8 | 16) != 0 {
                         ready[0] |= fd & bit;
                     }
                     if state & 4 != 0 {
@@ -873,7 +886,7 @@ impl<'a> Sockets<'a> {
                     let requested = (spec >> 32) as u16;
                     let state = if target < 0 {
                         0
-                    } else if let Some(state) = self.events.readiness(target as u64) {
+                    } else if let Some(state) = self.files.fifo_readiness(target as u64).or_else(|| self.events.readiness(target as u64)) {
                         state
                     } else if self.files.status_flags(target as u64).is_some() || packages.lookup(target as u64).is_some() {
                         1 | 4 // Regular file I/O can proceed immediately, including reads at EOF.
@@ -1494,6 +1507,20 @@ impl<'a> Sockets<'a> {
             let n = body.len().min(40);
             row[24..24 + n].copy_from_slice(&body[..n]);
         }
+        if nr == OPENAT && result >= 0 && self.files.blocking_fifo(result as u64) {
+            self.notified.fill(true);
+            if !self.files.fifo_open_ready(result as u64) {
+                self.fifo_open[self.slot] = Some(result as u64);
+                return self.wait_or_again(false);
+            }
+        }
+        if matches!(nr, READ | WRITE) && self.files.blocking_fifo(fd) && result == -11 {
+            if nr == WRITE { self.blocked_writes.save(self.slot, body); }
+            return self.wait_or_again(false);
+        }
+        if matches!(nr, OPENAT | READ | WRITE) && result >= 0 && self.files.is_fifo(if nr == OPENAT { result as u64 } else { fd }) {
+            self.notified.fill(true);
+        }
         if nr == WRITE && result == -11 && self.events.blocking_unix_stream(fd) {
             self.blocked_writes.save(self.slot, body);
             return self.wait_or_again(false);
@@ -1514,6 +1541,9 @@ impl<'a> Sockets<'a> {
             for (slot, header) in self.waiting.iter_mut().enumerate() {
                 let Some(header) = header else { continue };
                 let caller = Link::socket_endpoint(slot).peer.file_table.load(core::sync::atomic::Ordering::Acquire);
+                if usize::from(caller) == process && self.fifo_open[slot] == Some(fd) {
+                    self.fifo_open[slot] = Some(u64::MAX);
+                }
                 if usize::from(caller) == process && word(header, 1) == Some(fd) {
                     header[8..16].copy_from_slice(&u64::from(i32::MAX as u32).to_le_bytes());
                 }

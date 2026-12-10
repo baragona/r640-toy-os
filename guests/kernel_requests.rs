@@ -88,6 +88,7 @@ pub const UTIMENSAT: u64 = 280;
 pub const UMASK: u64 = 95;
 pub const UNAME: u64 = 63;
 pub const UTS_BYTES: usize = 6 * 65;
+pub const MKNODAT: u64 = 259;
 pub const MKDIR: u64 = 83;
 pub const CONNECT: u64 = 42;
 pub const GETSOCKOPT: u64 = 55;

@@ -190,6 +190,37 @@ fn response_file_under_directory_fd(service: &mut sockets::Sockets) {
     assert!(input >= 0);
     assert_eq!(request(service, 0, [READ, input as u64, 0, 2], &[]), (2, b"ok".to_vec()));
     assert_eq!(request(service, 0, [CLOSE, input as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [MKNODAT, fd, 0, 0o020600], b"device").0, -1);
+    assert_eq!(request(service, 0, [MKNODAT, fd, 0, 0o010600], b"finish").0, 0);
+    let path = b"/tmp/spawn-response/finish";
+    assert_eq!(request(service, 2, [OPENAT, cwd, 0, 0x801], path).0, -6);
+    let reader = request(service, 0, [OPENAT, fd, 0, 0x800], b"finish").0;
+    assert!(reader >= 0);
+    let writer = request(service, 2, [OPENAT, cwd, 0, 1], path).0;
+    assert!(writer >= 0);
+    assert_eq!(request(service, 0, [READ, reader as u64, 0, 1], &[]).0, -11);
+    assert_eq!(request(service, 2, [WRITE, writer as u64, 0, 1], b"1").0, 1);
+    assert_eq!(request(service, 2, [CLOSE, writer as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [READ, reader as u64, 0, 1], &[]), (1,b"1".to_vec()));
+    assert_eq!(request(service, 0, [READ, reader as u64, 0, 1], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, reader as u64, 0, 0], &[]).0, 0);
+    let waiter = Endpoint { outbound: Direction::SocketCall, own: &link::SOCKET_CALL[0], peer: &link::SOCKET_RETURN[0] };
+    let mut open = [OPENAT, fd, 0, 0x20000].map(u64::to_le_bytes).concat();
+    open.extend_from_slice(b"finish");
+    assert!(waiter.send(&open));
+    let mut frame = [0; link::channel::FRAME_CAPACITY];
+    let mut reply = [0; 8];
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    let writer = request(service, 2, [OPENAT, cwd, 0, 1], path).0;
+    assert!(writer >= 0);
+    assert_eq!(request(service, 2, [WRITE, writer as u64, 0, 1], b"1").0, 1);
+    assert_eq!(request(service, 2, [CLOSE, writer as u64, 0, 0], &[]).0, 0);
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Message(8));
+    let reader = u64::from_le_bytes(reply);
+    assert_eq!(request(service, 0, [READ, reader, 0, 1], &[]), (1,b"1".to_vec()));
+    assert_eq!(request(service, 0, [CLOSE, reader, 0, 0], &[]).0, 0);
     assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
 }
 

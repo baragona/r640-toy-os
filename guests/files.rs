@@ -5,6 +5,9 @@
 mod ram_file;
 #[path = "temporary_file.rs"]
 mod temporary_file;
+#[path = "named_pipe.rs"]
+mod named_pipe;
+const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 2 };
 const TEMP_FILES: usize = if matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork")) { 24 } else { 0 };
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
@@ -216,13 +219,15 @@ impl TemporaryDirectory {
 }
 
 use crate::link::channel::PROCESS_TABLES;
-const OPEN_FILES: usize = 4;
+const OPEN_FILES: usize = if crate::link::channel::WORKER_VMS == 0 { 4 } else { 8 };
+const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::link::channel::PACKAGE_FD);
 const HANDLE_SLOTS: usize = OPEN_FILES + 3; // Standard streams can be redirected to files.
 
 pub struct Files {
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
     handles: [[Option<Open>; HANDLE_SLOTS]; PROCESS_TABLES],
     process: usize,
+    pipes: [named_pipe::NamedPipe; NAMED_PIPES],
     temporary: [temporary_file::TemporaryFile; TEMP_FILES],
     blocks: temporary_file::Blocks<TEMP_BLOCKS>,
     masks: [u32; PROCESS_TABLES],
@@ -257,6 +262,7 @@ impl Files {
             handles: [[None; HANDLE_SLOTS]; PROCESS_TABLES],
             process: 0,
             blocks: temporary_file::Blocks::new(),
+            pipes: [const { named_pipe::NamedPipe::new() }; NAMED_PIPES],
             temporary: [const { temporary_file::TemporaryFile::empty() }; TEMP_FILES],
             masks: [0o022; PROCESS_TABLES],
             directories: [b"/"; PROCESS_TABLES],
@@ -368,9 +374,13 @@ impl Files {
 
     fn reclaim_unlinked(&mut self) {
         for (index, file) in self.temporary.iter_mut().enumerate() {
-            if file.len() != 0 && file.name().is_empty() &&
+            if (file.fifo.is_some() || file.len() != 0 && file.name().is_empty()) &&
                 !self.handles.iter().flatten().flatten().any(|h| h.node == Node::Temporary(index)) {
-                file.clear_contents(&mut self.blocks);
+                if let Some(pipe) = file.fifo {
+                    self.pipes[pipe].clear();
+                    if file.name().is_empty() { file.fifo = None; }
+                }
+                if file.name().is_empty() { file.clear_contents(&mut self.blocks); }
             }
         }
     }
@@ -380,6 +390,67 @@ impl Files {
         parent == b"/tmp" || parent.strip_prefix(b"/tmp/").is_some_and(|name|
             self.temporary_directories.iter().any(|d| d.matches(name))
                 || Self::package_directory(parent).is_some())
+    }
+
+    fn fifo_peers(&self, inode: usize) -> [bool; 2] {
+        let mut peers = [false; 2];
+        for h in self.handles.iter().flatten().flatten().filter(|h| h.node == Node::Temporary(inode)) {
+            if h.status_flags & 3 != 1 { peers[0] = true; }
+            if h.writable() { peers[1] = true; }
+        }
+        peers
+    }
+
+    pub fn make_fifo(&mut self, dir: u64, path: &[u8], mode: u32) -> i64 {
+        // Only a FIFO can be created. Device nodes have no guest representation.
+        if mode & 0o170000 != 0o010000 { return -1; }
+        if !path.starts_with(b"/tmp/") { return -30; }
+        if self.temporary_index(path).is_some() { return -17; }
+        let Some(pipe) = (0..NAMED_PIPES).find(|&pipe|
+            !self.temporary.iter().enumerate().any(|(i, f)| f.fifo == Some(pipe)
+                && (!f.name().is_empty() || self.fifo_peers(i) != [false; 2]))) else { return -28; };
+        let fd = self.create_temp(dir, path, 0xc1, mode).unwrap_or(-2);
+        if fd < 0 { return fd; }
+        self.close(fd as u64);
+        let Some(inode) = self.temporary_index(path) else { return -2; };
+        self.temporary[inode].fifo = Some(pipe);
+        self.pipes[pipe] = named_pipe::NamedPipe::new();
+        0
+    }
+
+    fn fifo_handle(&self, fd: u64) -> Option<(Open, usize, usize)> {
+        let h = *self.handles[self.process].get(Self::index(fd))?.as_ref()?;
+        let Node::Temporary(inode) = h.node else { return None; };
+        Some((h, inode, self.temporary[inode].fifo?))
+    }
+
+    pub fn is_fifo(&self, fd: u64) -> bool { self.fifo_handle(fd).is_some() }
+
+    pub fn blocking_fifo(&self, fd: u64) -> bool {
+        self.fifo_handle(fd).is_some_and(|(h, _, _)| h.status_flags & 0x800 == 0)
+    }
+
+    pub fn fifo_readiness(&self, fd: u64) -> Option<u32> {
+        let (h, inode, pipe) = self.fifo_handle(fd)?;
+        let peers = self.fifo_peers(inode);
+        let pipe = &self.pipes[pipe];
+        let mut mask = 0;
+        if h.status_flags & 3 != 1 {
+            if pipe.readable() { mask |= 1; }
+            if !peers[1] && pipe.opened[1] != h.pos as u64 { mask |= 16; }
+        }
+        if h.writable() {
+            if pipe.writable() { mask |= 4; }
+            if !peers[0] { mask |= 8; }
+        }
+        Some(mask)
+    }
+
+    pub fn fifo_open_ready(&self, fd: u64) -> bool {
+        let Some((h, inode, pipe)) = self.fifo_handle(fd) else { return false; };
+        let peer = usize::from(h.status_flags & 3 == 0);
+        h.status_flags & 0x800 != 0 || h.status_flags & 3 == 2 ||
+            self.fifo_peers(inode)[peer] || self.pipes[pipe].opened[peer] != h.pos as u64
     }
 
     pub fn create_temp(&mut self, dir: u64, path: &[u8], flags: u64, mode: u32) -> Option<i64> {
@@ -409,9 +480,20 @@ impl Files {
             if let Err(e) = self.temporary[i].create(&mut self.blocks, key, mode & !self.masks[self.process] & 0o777) { return Some(e); }
             i
         };
+        let mut pos = 0;
+        if let Some(pipe) = self.temporary[index].fifo {
+            let access = flags & 3;
+            let peers = self.fifo_peers(index);
+            if access == 1 && flags & 0x800 != 0 && !peers[0] { return Some(-6); }
+            let opened = &mut self.pipes[pipe].opened;
+            let other = usize::from(access == 0);
+            pos = opened[other].wrapping_sub(u64::from(peers[other])) as usize;
+            if access != 1 { opened[0] = opened[0].wrapping_add(1); }
+            if access != 0 { opened[1] = opened[1].wrapping_add(1); }
+        }
         self.handles[self.process][fd] = Some(Open {
             flock: 0,
-            description, node: Node::Temporary(index), pos: 0, status_flags: Open::status_flags(flags), cloexec: flags & 0x80000 != 0,
+            description, node: Node::Temporary(index), pos, status_flags: Open::status_flags(flags), cloexec: flags & 0x80000 != 0,
         });
         Some((FILE_FD + fd as u64) as i64)
     }
@@ -548,6 +630,11 @@ impl Files {
     }
     pub fn read(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
         let h = *self.handle(fd)?;
+        if let Some((_, inode, pipe)) = self.fifo_handle(fd) {
+            if h.status_flags & 3 == 1 { return Err(-9); }
+            let writes = self.fifo_peers(inode)[1];
+            return self.pipes[pipe].read(out, writes);
+        }
         if h.node == Node::Urandom {
             let mut done = 0;
             for chunk in out.chunks_mut(8) {
@@ -567,6 +654,10 @@ impl Files {
         let h = *self.handle(fd)?;
         if !h.writable() {
             return Err(-9);
+        }
+        if let Some((_, inode, pipe)) = self.fifo_handle(fd) {
+            let reads = self.fifo_peers(inode)[0];
+            return self.pipes[pipe].write(bytes, reads);
         }
         if let Node::Temporary(i) = h.node {
             let pos = if h.status_flags & 0x400 != 0 { self.temporary[i].len() } else { h.pos };
@@ -595,6 +686,7 @@ impl Files {
         Ok(bytes.len())
     }
     pub fn pread(&mut self, fd: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
+        if self.fifo_handle(fd).is_some() { return Err(-29); }
         let handle = self.handle(fd)?;
         if handle.status_flags & 3 == 1 { return Err(-9); }
         let node = handle.node;
@@ -664,7 +756,7 @@ impl Files {
     // its owner/group. An ownership transfer requires privileges.
     pub fn chown_directory(&self, path: &[u8], uid: u32, gid: u32) -> i64 {
         let Some(name) = path.strip_prefix(b"/tmp/") else { return -30 };
-        if !self.temporary_directories.iter().any(|d| d.matches(name)) { return -2; }
+        if self.temporary_index(path).is_none() && !self.temporary_directories.iter().any(|d| d.matches(name)) { return -2; }
         if [uid, gid].into_iter().all(|id| matches!(id, TEMP_OWNER | u32::MAX)) { 0 } else { -1 }
     }
     pub fn chmod_directory(&mut self, path: &[u8], mode: u32) -> Option<i64> {
@@ -809,6 +901,7 @@ impl Files {
 
     pub fn seek(&mut self, fd: u64, offset: i64, whence: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
+        if self.fifo_handle(fd).is_some() { return -29; }
         let length = match h.node {
             Node::Temporary(i) => self.temporary[i].len(),
             other => match other.contents() { Some(bytes) => bytes.len(), None => return -22 },
@@ -1008,7 +1101,8 @@ impl Files {
             }
             if let Node::Temporary(i) = node {
                 let file = &self.temporary[i];
-                let result = Self::write_stat(out, 0, node.inode(), 0o100000 | file.mode, file.len() as u64);
+                let kind = if file.fifo.is_some() { 0o010000 } else { 0o100000 };
+                let result = Self::write_stat(out, 0, node.inode(), kind | file.mode, file.len() as u64);
                 out[88..96].copy_from_slice(&file.modified[0].to_ne_bytes());
                 out[96..104].copy_from_slice(&file.modified[1].to_ne_bytes());
                 return result;
