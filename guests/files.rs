@@ -240,8 +240,8 @@ pub struct Files {
     pid: [u8; 32],
     pid_len: usize,
     db_lengths: [Option<usize>; 2],
-    db_readers: [u8; 512],
-    db_writers: [u8; 512],
+    db_readers: [u16; 512],
+    db_writers: [u16; 512],
     keys: [[u8; 256]; 2],
     key_lengths: [Option<usize>; 2],
 }
@@ -833,7 +833,7 @@ impl Files {
         if kind != 2 && (start < LOCK_BASE || end > LOCK_END) { return -22; }
         let start = (start.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
         let end = (end.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
-        let Some(bit) = 1u8.checked_shl(self.process as u32) else { return -22 };
+        let Some(bit) = 1u16.checked_shl(self.process as u32) else { return -22 };
         for i in start..end {
             let writers = self.db_writers[i] & !bit;
             let readers = self.db_readers[i] & !bit;
@@ -887,7 +887,7 @@ impl Files {
         Some(())
     }
     fn release_database_locks(&mut self, process: usize) {
-        let keep = !(1u8 << process);
+        let keep = !(1u16 << process);
         for (reader, writer) in self.db_readers.iter_mut().zip(&mut self.db_writers) {
             *reader &= keep;
             *writer &= keep;

@@ -7,8 +7,9 @@ import struct
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("address")
 parser.add_argument("--threads", action="store_true", help="show last syscall in each thread slot")
-parser.add_argument("--endpoint", type=int, choices=range(32), help="inspect an individual kernel mailbox wait and its epoll interests")
-parser.add_argument("--socket-history", type=int, choices=range(32), help="show recent socket calls for one kernel mailbox")
+parser.add_argument("--endpoint", type=int, choices=range(34), help="inspect an individual kernel mailbox wait and its epoll interests")
+parser.add_argument("--socket-history", type=int, choices=range(34), help="show recent socket calls for one kernel mailbox")
+parser.add_argument("--worker-calls", type=int, choices=range(8), help="show recent dispatched syscalls and immediate errors for one worker")
 parser.add_argument("--workers", action="store_true", help="show PID, executable and latest syscall for Passenger process slots")
 parser.add_argument("--exits", action="store_true", help="show recent process exit statuses and vCPU faults")
 parser.add_argument("--processes", action="store_true", help="show recent worker and subprocess creation, redirection and exit calls")
@@ -73,6 +74,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         data = client.recv(257)
         nr, fd, count, deadline = struct.unpack_from("<4Q", data)
         table, notified, owners, listening, ready = data[32:37]
+        owners |= data[37] << 8
         print(f"endpoint {args.endpoint}, table {table}, pending {nr} fd {fd} count {count} deadline {deadline}, notified {notified}, listener owners {owners:#x}, listening {listening}, waiting connections {ready}")
         for watch, mask, delivered in struct.iter_unpack("<QII", data[64:]):
             if mask:
@@ -82,11 +84,21 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         for result, fd, tag in struct.iter_unpack("<iHH", client.recv(257)):
             if tag >> 15:
                 print(f"socket call {tag & 0x7fff}, fd or family {fd}, result {result}")
+    if args.worker_calls is not None:
+        client.send((b"worker-calls" + bytes([args.worker_calls])).ljust(256, b"\0"))
+        for record in sorted(struct.unpack("<32Q", client.recv(257))):
+            if record:
+                print(f"dispatch {record >> 32}, syscall {record & 0xffff}, immediate errno {(record >> 16) & 0xffff}")
     if args.workers:
-        client.send(b"worker-slots".ljust(160, b"\0"))
-        for slot, (pid, image, syscall, result, fault) in enumerate(struct.iter_unpack("<IIQqQ", client.recv(161))):
+        client.send(b"worker-slots".ljust(256, b"\0"))
+        try:
+            slots = client.recv(257)
+        except socket.timeout:
+            client.send(b"worker-slots".ljust(160, b"\0"))
+            slots = client.recv(161)
+        for slot, (pid, image, syscall, result, fault) in enumerate(struct.iter_unpack("<IIQqQ", slots)):
             if pid:
-                executable = {1: "nginx", 2: "PassengerAgent", 3: "Ruby", 4: "Python", 5: "sh", 6: "id", 7: "rm"}.get(image, "unknown")
+                executable = {1: "nginx", 2: "PassengerAgent", 3: "Ruby", 4: "Python", 5: "sh", 6: "id", 7: "rm", 8: "env", 9: "chmod"}.get(image, "unknown")
                 print(f"worker VM {slot}: PID {pid}, {executable}, syscall {syscall}, register {result}, VM exit fault {fault - 1 if fault else None}")
     if args.exits:
         client.send(b"process-exits".ljust(128, b"\0"))

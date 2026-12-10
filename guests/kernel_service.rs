@@ -22,6 +22,8 @@ fn report(payload: &mut [u8]) -> bool {
         p if p.len() == 128 && p.starts_with(b"linux-mappings") => 200,
         p if p.len() == 128 && p.starts_with(b"unsupported-calls") => crate::link::channel::REPORT_UNSUPPORTED,
         p if p.starts_with(b"worker-slots") && p.len() == crate::link::channel::WORKER_VMS * crate::link::channel::WORKER_REPORT_SIZE => crate::link::channel::REPORT_WORKERS,
+        p if p.len() == crate::link::channel::WORKER_CALL_BYTES && p.starts_with(b"worker-calls") && usize::from(p[12]) < crate::link::channel::WORKER_VMS =>
+            crate::link::channel::REPORT_WORKER_CALLS + usize::from(p[12]) * crate::link::channel::WORKER_CALL_BYTES,
         p if p.len() == 128 && p.starts_with(b"process-exits") => crate::link::channel::REPORT_EXITS,
         p if p.len() == 256 && p.starts_with(b"process-calls") => crate::link::channel::REPORT_PROCESS,
         p if p.len() == 32 && p.starts_with(b"jit-counts-v1") => REPORT_JIT,

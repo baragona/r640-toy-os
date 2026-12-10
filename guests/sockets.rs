@@ -75,7 +75,7 @@ pub struct Sockets<'a> {
     local_mac: Option<[u8; 6]>,
     listener: Listener,
     listener_cloexec: bool,
-    listener_owners: u8,
+    listener_owners: u16,
     listener_nonblocking: bool,
     streams: [Stream; 3],
     slot: usize,
@@ -222,7 +222,8 @@ impl<'a> Sockets<'a> {
             request.fill(0);
             request[32] = process as u8;
             request[33] = self.notified[slot] as u8;
-            request[34] = self.listener_owners;
+            request[34] = self.listener_owners as u8;
+            request[37] = (self.listener_owners >> 8) as u8;
             request[35] = (self.listener == Listener::Listening) as u8;
             request[36] = self.streams[..DIAL_SLOT].iter().filter(|s| s.client.is_none() && s.tcp.stream_id().is_some()).count() as u8;
             if let Some(header) = wait {

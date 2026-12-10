@@ -18,11 +18,11 @@ pub const BASE: usize = if CORE_THREADS > 1 { 0x130000 } else { 0x160000 };
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
 // Initial Nginx process, daemonized master and worker, watchdog, core, helper and two WSGI workers.
-pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 8 } else { THREAD_SLOTS };
-const _: () = assert!(PROCESS_TABLES <= u8::BITS as usize);
+pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else { THREAD_SLOTS };
+const _: () = assert!(PROCESS_TABLES <= u16::BITS as usize);
 pub const MAX_THREAD_CONTEXTS: usize = if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
 const EXEC_ENDPOINTS: usize = if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
-pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 5 } else { 0 };
+pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { 0 };
 pub const fn worker_mailbox(worker: usize) -> usize { EXEC_ENDPOINTS + CORE_THREADS - 1 + worker }
 pub const fn worker_table(worker: usize) -> usize { if worker == 0 { 1 } else { worker + 3 } }
 pub const fn worker_helper_mailbox(worker: usize) -> Option<usize> {
@@ -48,7 +48,9 @@ pub const REPORT_UNSUPPORTED: usize = REPORT_PROCESS + 256;
 pub const REPORT_WORKERS: usize = REPORT_UNSUPPORTED + 128;
 pub const WORKER_REPORT_SIZE: usize = 32;
 pub const REPORT_EXITS: usize = REPORT_WORKERS + WORKER_VMS * WORKER_REPORT_SIZE;
-pub const REPORT_BYTES: usize = REPORT_EXITS + 128;
+pub const REPORT_WORKER_CALLS: usize = REPORT_EXITS + 128;
+pub const WORKER_CALL_BYTES: usize = 256;
+pub const REPORT_BYTES: usize = REPORT_WORKER_CALLS + WORKER_VMS * WORKER_CALL_BYTES;
 const _: () = assert!(REPORT_BYTES <= 4096);
 pub const RANDOM_WORD_LEAF: u32 = 0x4000_8400;
 pub const RETIRE_LEAF: u32 = 0x4000_8300;
@@ -110,6 +112,9 @@ impl Role {
         match index {
             0 => Self::Linux,       // Nginx daemonizes.
             3 => Self::Worker(0),   // The daemonized master starts its HTTP worker.
+            5 => Self::Worker(1),   // Each spawn process waits for its own short-lived utilities.
+            6 => Self::Worker(2),
+            7 => Self::Worker(4),
             _ => Self::ForkChild,   // Passenger core starts the helper and WSGI workers.
         }
     }

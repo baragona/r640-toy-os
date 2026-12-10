@@ -203,6 +203,15 @@ static WORKER_HELPERS: [[super::lock::Lock<vmx::Cpu>; 1]; channel::WORKER_VMS] =
     [const { [super::lock::Lock::new(vmx::Cpu::new())] }; channel::WORKER_VMS];
 static WORKER_TURNS: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; channel::WORKER_VMS];
+// A forked child must begin with the same ELF layout as its parent before
+// copying the mutable pages. Only a monitor-validated exec changes this tag.
+static WORKER_IMAGE: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
+const WORKER_PROGRAMS: [(&str, u32); 8] = [
+    (channel::EXEC_CHILD_PATH, 2), ("/usr/bin/ruby3.3", 3), ("/opt/venv/bin/python3.14", 4),
+    ("/bin/sh", 5), ("/usr/bin/id", 6), ("/usr/bin/rm", 7),
+    ("/usr/bin/env", 8), ("/usr/bin/chmod", 9),
+];
 static WORKER_EXEC_PID: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
 static WORKER_THREADS: [super::lock::Lock<super::threads::Threads>; channel::WORKER_VMS] = {
@@ -690,9 +699,21 @@ impl Manager {
 }
 fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64)> {
     let role = ROLES[i];
-    let image = if role == Role::ExecChild || role == Role::ForkChild && FORK_IMAGE_IS_EXEC.load(Relaxed) || matches!(role, Role::Worker(n) if Role::worker_parent(n) == Role::ForkChild) {
-        memory::workload::FILES.iter().find(|(name, _)| *name == channel::EXEC_CHILD_PATH)?.1
-    } else { IMAGES[i.min(LINUX_ID)] };
+    let kind = match role {
+        Role::ExecChild => 2,
+        Role::ForkChild if FORK_IMAGE_IS_EXEC.load(Relaxed) => 2,
+        Role::Worker(worker) => match Role::worker_parent(worker) {
+            Role::ForkChild => 2,
+            Role::Worker(parent) => WORKER_IMAGE[parent].load(Relaxed).max(1),
+            _ => 1,
+        },
+        _ => 1,
+    };
+    let image = if kind == 1 { IMAGES[i.min(LINUX_ID)] } else {
+        let path = WORKER_PROGRAMS.iter().find(|(_, tag)| *tag == kind)?.0;
+        memory::workload::FILES.iter().find(|(name, _)| *name == path)?.1
+    };
+    if let Role::Worker(worker) = role { WORKER_IMAGE[worker].store(kind, Relaxed); }
     initialize_elf(i, argument, reload, image)
 }
 
@@ -1027,16 +1048,11 @@ fn step(
                             return Some(true);
                         }
                         // Only named executables from the immutable package may replace a worker.
-                        let executables: [(&str, u32); 6] = [
-                            (channel::EXEC_CHILD_PATH, 2), ("/usr/bin/ruby3.3", 3),
-                            ("/opt/venv/bin/python3.14", 4), ("/bin/sh", 5),
-                            ("/usr/bin/id", 6), ("/usr/bin/rm", 7),
-                        ];
                         static CAPTURE: super::lock::Lock<exec_arguments::Arguments> =
                             super::lock::Lock::new(exec_arguments::Arguments::new());
                         return CAPTURE.wait(|args| {
                             // Passenger may re-exec its own helper before replacing it with Python.
-                            for (path, image_kind) in executables {
+                            for (path, image_kind) in WORKER_PROGRAMS {
                                 let Some((_, image)) = memory::workload::FILES.iter().find(|(name, _)| *name == path) else { continue; };
                                 match args.capture(ram, path.as_bytes(), arg as usize, [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize]) {
                                     Err(2) => continue,
@@ -1055,6 +1071,7 @@ fn step(
                                 if DIAGNOSTIC {
                                     RAM[1].write(worker_report(worker) + 4, &image_kind.to_le_bytes());
                                 }
+                                WORKER_IMAGE[worker].store(image_kind, Relaxed);
                                 WORKER_EXEC_PID[worker].store(ids as u32, core::sync::atomic::Ordering::Release);
                                 return Some(true);
                             }
@@ -1155,7 +1172,7 @@ fn step(
                 }
                 if channel::WORKER_VMS != 0 && nr == 56 && arg == 0x0120_0011 && cpu.regs.gpr[4] == 0
                     && (role == Role::Linux && VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER
-                        || role == Role::ForkChild && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) || role == Role::Worker(0)) {
+                        || role == Role::ForkChild && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) || matches!(role, Role::Worker(_)) && (0..channel::WORKER_VMS).any(|w| Role::worker_parent(w) == role)) {
                     let mut result = (-11i64) as u64;
                     for (worker, destination) in WORKER_THREADS.iter().enumerate() {
                         if Role::worker_parent(worker) != role { continue; }
@@ -1173,7 +1190,7 @@ fn step(
                         })?;
                         if result as i64 > 0 {
                             if DIAGNOSTIC {
-                                let image_kind: u32 = if role == Role::ForkChild { 2 } else { 1 };
+                                let image_kind = WORKER_IMAGE[worker].load(Relaxed);
                                 RAM[1].write(worker_report(worker), &[0; channel::WORKER_REPORT_SIZE]);
                                 RAM[1].write(worker_report(worker), &(result as u32).to_le_bytes());
                                 RAM[1].write(worker_report(worker) + 4, &image_kind.to_le_bytes());
