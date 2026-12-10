@@ -86,7 +86,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.send(b"worker-slots".ljust(160, b"\0"))
         for slot, (pid, image, syscall, result, fault) in enumerate(struct.iter_unpack("<IIQqQ", client.recv(161))):
             if pid:
-                executable = {1: "nginx", 2: "PassengerAgent", 3: "Ruby", 4: "Python"}.get(image, "unknown")
+                executable = {1: "nginx", 2: "PassengerAgent", 3: "Ruby", 4: "Python", 5: "sh", 6: "id", 7: "rm"}.get(image, "unknown")
                 print(f"worker VM {slot}: PID {pid}, {executable}, syscall {syscall}, register {result}, VM exit fault {fault - 1 if fault else None}")
     if args.exits:
         client.send(b"process-exits".ljust(128, b"\0"))

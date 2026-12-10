@@ -1013,12 +1013,17 @@ fn step(
                             cpu.regs.gpr[0] = (-11i64) as u64;
                             return Some(true);
                         }
-                        const PYTHON: &str = "/opt/venv/bin/python3.14";
+                        // Only named executables from the immutable package may replace a worker.
+                        let executables: [(&str, u32); 6] = [
+                            (channel::EXEC_CHILD_PATH, 2), ("/usr/bin/ruby3.3", 3),
+                            ("/opt/venv/bin/python3.14", 4), ("/bin/sh", 5),
+                            ("/usr/bin/id", 6), ("/usr/bin/rm", 7),
+                        ];
                         static CAPTURE: super::lock::Lock<exec_arguments::Arguments> =
                             super::lock::Lock::new(exec_arguments::Arguments::new());
                         return CAPTURE.wait(|args| {
                             // Passenger may re-exec its own helper before replacing it with Python.
-                            for path in [channel::EXEC_CHILD_PATH, "/usr/bin/ruby3.3", PYTHON] {
+                            for (path, image_kind) in executables {
                                 let Some((_, image)) = memory::workload::FILES.iter().find(|(name, _)| *name == path) else { continue; };
                                 match args.capture(ram, path.as_bytes(), arg as usize, [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize]) {
                                     Err(2) => continue,
@@ -1035,7 +1040,6 @@ fn step(
                                 memory::socket_endpoint(channel::worker_mailbox(worker))?.own.fork_generation.store(
                                     ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
                                 if DIAGNOSTIC {
-                                    let image_kind: u32 = if path == PYTHON { 4 } else if path == channel::EXEC_CHILD_PATH { 2 } else { 3 };
                                     RAM[1].write(worker_report(worker) + 4, &image_kind.to_le_bytes());
                                 }
                                 WORKER_EXEC_PID[worker].store(ids as u32, core::sync::atomic::Ordering::Release);
