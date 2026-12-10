@@ -215,10 +215,11 @@ impl TemporaryDirectory {
 
 use crate::link::channel::PROCESS_TABLES;
 const OPEN_FILES: usize = 4;
+const HANDLE_SLOTS: usize = OPEN_FILES + 3; // Standard streams can be redirected to files.
 
 pub struct Files {
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
-    handles: [[Option<Open>; OPEN_FILES]; PROCESS_TABLES],
+    handles: [[Option<Open>; HANDLE_SLOTS]; PROCESS_TABLES],
     process: usize,
     temporary: [temporary_file::TemporaryFile; TEMP_FILES],
     blocks: temporary_file::Blocks<TEMP_BLOCKS>,
@@ -251,7 +252,7 @@ impl Files {
     pub fn new() -> Self {
         Self {
             temporary_directories: [TemporaryDirectory { name: [0; 108], length: 0, mode: 0 }; TEMP_DIRS],
-            handles: [[None; OPEN_FILES]; PROCESS_TABLES],
+            handles: [[None; HANDLE_SLOTS]; PROCESS_TABLES],
             process: 0,
             blocks: temporary_file::Blocks::new(),
             temporary: [const { temporary_file::TemporaryFile::empty() }; TEMP_FILES],
@@ -331,14 +332,16 @@ impl Files {
     }
 
     fn index(fd: u64) -> usize {
-        fd.wrapping_sub(FILE_FD) as usize
+        if fd < 3 { OPEN_FILES + fd as usize }
+        else if (FILE_FD..FILE_FD + OPEN_FILES as u64).contains(&fd) { (fd - FILE_FD) as usize }
+        else { usize::MAX }
     }
     pub fn umask(&mut self, value: u32) -> i64 {
         core::mem::replace(&mut self.masks[self.process], value & 0o777) as i64
     }
 
     fn free_description(&self) -> Option<u8> {
-        (0..(OPEN_FILES * PROCESS_TABLES) as u8).find(|id| !self.handles.iter().flatten().flatten().any(|h| h.description == *id))
+        (0..(HANDLE_SLOTS * PROCESS_TABLES) as u8).find(|id| !self.handles.iter().flatten().flatten().any(|h| h.description == *id))
     }
     fn position(&mut self, description: u8, pos: usize) {
         for h in self.handles.iter_mut().flatten().flatten() {
@@ -392,7 +395,7 @@ impl Files {
         if existing.is_some() && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return Some(-17); }
         if flags & !(O_CREAT | O_EXCL | O_TRUNC | 0x400 | 0x80000 | 0x20000 | 0x8000 | 3) != 0
             || flags & 3 == 3 || flags & O_TRUNC != 0 && flags & 3 == 0 { return Some(-22); }
-        let Some(fd) = self.handles[self.process].iter().position(Option::is_none) else { return Some(-24) };
+        let Some(fd) = self.handles[self.process][..OPEN_FILES].iter().position(Option::is_none) else { return Some(-24) };
         let Some(description) = self.free_description() else { return Some(-24); };
         let index = if let Some(i) = existing {
             if flags & O_TRUNC != 0 { self.temporary[i].clear_contents(&mut self.blocks); }
@@ -455,7 +458,7 @@ impl Files {
         if flags & 0x10000 != 0 && node.mode() & 0o170000 != 0o040000 {
             return -20;
         }
-        let Some(i) = self.handles[self.process].iter().position(Option::is_none) else {
+        let Some(i) = self.handles[self.process][..OPEN_FILES].iter().position(Option::is_none) else {
             return -24;
         };
         let Some(description) = self.free_description() else { return -24; };
@@ -478,6 +481,16 @@ impl Files {
             cloexec: flags & 0x80000 != 0,
         });
         (FILE_FD + i as u64) as i64
+    }
+    pub fn redirect_standard(&mut self, source: u64, destination: u64) -> Option<i64> {
+        if destination >= 3 { return None; }
+        let mut open = *self.handle(source).ok()?;
+        if source != destination {
+            self.close(destination);
+            open.cloexec = false;
+            self.handles[self.process][Self::index(destination)] = Some(open);
+        }
+        Some(destination as i64)
     }
     pub fn close(&mut self, fd: u64) -> i64 {
         let Some(handle) = self.handles[self.process].get_mut(Self::index(fd)).and_then(Option::take) else {
@@ -954,7 +967,7 @@ impl Files {
                 }
             }
         }
-        let (inode, mode, len) = if dir < 3 && path.is_empty() && flags == AT_EMPTY_PATH {
+        let (inode, mode, len) = if dir < 3 && self.handles[self.process][Self::index(dir)].is_none() && path.is_empty() && flags == AT_EMPTY_PATH {
             (4 + dir, 0o10600, 0)
         } else {
             let node = if path.is_empty() && flags == AT_EMPTY_PATH {

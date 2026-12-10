@@ -17,12 +17,12 @@ pub const BASE: usize = if CORE_THREADS > 1 { 0x140000 } else { 0x160000 };
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
-// Nginx master and worker, watchdog, Passenger core and two WSGI workers.
-pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 6 } else { THREAD_SLOTS };
+// Initial Nginx process, daemonized master and worker, watchdog, core, helper and two WSGI workers.
+pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 8 } else { THREAD_SLOTS };
 const _: () = assert!(PROCESS_TABLES <= u8::BITS as usize);
 pub const MAX_THREAD_CONTEXTS: usize = if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
 const EXEC_ENDPOINTS: usize = if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
-pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 3 } else { 0 };
+pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 5 } else { 0 };
 pub const fn worker_mailbox(worker: usize) -> usize { EXEC_ENDPOINTS + CORE_THREADS - 1 + worker }
 pub const fn worker_table(worker: usize) -> usize { if worker == 0 { 1 } else { worker + 3 } }
 pub const SOCKET_ENDPOINTS: usize = worker_mailbox(WORKER_VMS);
@@ -98,6 +98,20 @@ pub const SQL_RECOVERY_TEST: bool = (SQL_CONTENTION || matches!(option_env!("LIN
     && matches!(option_env!("LINUX_EXECUTABLE"), Some(name) if matches!(name.as_bytes(), b"sqlite3"))
     && matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
 impl Role {
+    pub const fn worker_parent(index: usize) -> Self {
+        match index {
+            0 => Self::Linux,       // Nginx daemonizes.
+            3 => Self::Worker(0),   // The daemonized master starts its HTTP worker.
+            _ => Self::ForkChild,   // Passenger core starts the helper and WSGI workers.
+        }
+    }
+    pub const fn worker_parent_table(index: usize) -> usize {
+        match Self::worker_parent(index) {
+            Self::Linux => 0,
+            Self::Worker(parent) => worker_table(parent),
+            _ => SUBPROCESS_TABLE,
+        }
+    }
     pub const fn primary_socket_slot(self) -> Option<usize> {
         match self {
             Self::Worker(worker) => Some(worker_mailbox(worker)),

@@ -7,7 +7,7 @@ use super::{
 
 // The four original reply handles precede the page grants. Additional
 // exec-thread replies live above the device and memory-bank handles.
-pub const EXTRA_REPLIES: usize = if super::channel::CORE_THREADS > 1 { 80 } else { 60 };
+pub const EXTRA_REPLIES: usize = if super::channel::CORE_THREADS > 1 { 88 } else { 60 };
 fn reply_slot(mailbox: usize) -> Option<usize> {
     if mailbox < 4 { Some(16 + mailbox) } else { EXTRA_REPLIES.checked_add(mailbox - 4) }
 }

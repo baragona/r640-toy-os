@@ -287,6 +287,15 @@ impl<'a> Sockets<'a> {
         }
         self.events.close_on_exec(process)?;
         self.files.select_process(process)?;
+        for fd in 0..3 {
+            if self.stdio_flags[process][fd] & SOCK_CLOEXEC != 0 {
+                self.files.close(fd as u64);
+                self.events.select_process(process)?;
+                self.events.close(fd as u64);
+                self.closed_stdio[process] |= 1 << fd;
+                self.stdio_flags[process][fd] = 0;
+            }
+        }
         for fd in crate::files::FILE_FD..crate::link::channel::PACKAGE_FD {
             if self.files.cloexec(fd).is_some_and(|flag| *flag) { self.files.close(fd); }
         }
@@ -374,7 +383,7 @@ impl<'a> Sockets<'a> {
             self.subprocess_generation = current;
         }
         for worker in 0..self.worker_generations.len() {
-            use crate::link::channel::{worker_mailbox, worker_table, EXEC_GENERATION, SUBPROCESS_TABLE};
+            use crate::link::channel::{worker_mailbox, worker_table, EXEC_GENERATION, Role};
             let current = Link::socket_endpoint(worker_mailbox(worker)).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
             let previous = self.worker_generations[worker];
             if current == previous { continue; }
@@ -385,7 +394,7 @@ impl<'a> Sockets<'a> {
                 self.events.close_all(table)?;
                 self.listener_owners &= !(1 << table);
                 if current != 0 {
-                    let parent = if worker == 0 { 0 } else { SUBPROCESS_TABLE };
+                    let parent = Role::worker_parent_table(worker);
                     self.inherit_process_descriptors(parent, table)?;
                 } else {
                     for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
@@ -572,19 +581,27 @@ impl<'a> Sockets<'a> {
                 }
                 result
             }
+            DUP2 if !closed && fd == b && fd < 3 => fd as i64,
+            DUP2 if !shell && b < 3 && self.files.status_flags(fd).is_some() => {
+                let result = self.files.redirect_standard(fd, b)?;
+                self.events.close(b);
+                self.closed_stdio[process] &= !(1 << b);
+                self.stdio_flags[process][b as usize] = u64::from(self.files.status_flags(b)?);
+                result
+            }
             DUP2 if !shell && self.events.pipe_inode(fd).is_some() && b < 3 => {
                 let result = self.events.redirect_pipe(fd, b);
-                if result >= 0 { self.closed_stdio[process] &= !(1 << b); }
+                if result >= 0 { self.files.close(b); self.closed_stdio[process] &= !(1 << b); }
                 result
             }
             // Restore a saved standard stream after a shell redirection.
             DUP2 if b < 3 && alias.is_some_and(|(stream, _)| stream == b) => {
                 self.events.close(b);
+                self.files.close(b);
                 self.closed_stdio[process] &= !(1 << b);
                 self.stdio_flags[process][b as usize] &= !SOCK_CLOEXEC;
                 b as i64
             }
-            DUP2 if !closed && fd == b && fd < 3 => fd as i64,
             DUP2 => -9,
             FCNTL if matches!(b, 0 | 1030) && self.events.pipe_inode(fd).is_some() => {
                 // F_DUPFD and F_DUPFD_CLOEXEC share the open pipe description.
@@ -617,7 +634,15 @@ impl<'a> Sockets<'a> {
                     _ => -22,
                 }
             }
+            READ if standard.is_some() && self.files.status_flags(fd).is_some() =>
+                match self.files.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]) {
+                    Ok(n) => { copied = n; n as i64 }
+                    Err(errno) => errno,
+                },
+            WRITE if standard.is_some() && self.files.status_flags(fd).is_some() && c == body.len() as u64 =>
+                self.files.write(fd, body).map_or_else(|e| e, |n| n as i64),
             CLOSE if standard.is_some() => {
+                self.files.close(fd);
                 self.events.close(fd);
                 self.closed_stdio[process] |= standard.unwrap_or(0);
                 0
@@ -874,7 +899,8 @@ impl<'a> Sockets<'a> {
                         *flags = (*flags & !SOCK_CLOEXEC) | ((c & 1) * SOCK_CLOEXEC);
                         0
                     }
-                    3 => i64::from(fd != 0) | (*flags & SOCK_NONBLOCK) as i64,
+                    3 => self.files.status_flags(fd).map_or_else(|| i64::from(fd != 0), |value| i64::from(value & !0x800))
+                        | (*flags & SOCK_NONBLOCK) as i64,
                     4 => {
                         *flags = (*flags & !SOCK_NONBLOCK) | (c & SOCK_NONBLOCK);
                         0

@@ -230,6 +230,20 @@ fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets, slot: usize) 
     worker.file_table.store(0, Relaxed);
 }
 
+fn daemon_can_redirect_its_standard_streams(service: &mut sockets::Sockets) {
+    use abi::*;
+    let slot = 2;
+    let (null, _) = request(service, slot, [OPENAT, (-100i64) as u64, 0, 2], b"/dev/null");
+    assert!(null >= 3);
+    for target in [0, 1] {
+        assert_eq!(request(service, slot, [DUP2, null as u64, target, 0], &[]).0, target as i64);
+    }
+    assert_eq!(request(service, slot, [CLOSE, null as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, slot, [READ, 0, 0, 4], &[]).0, 0);
+    assert_eq!(request(service, slot, [WRITE, 1, 0, 4], b"test").0, 4);
+    for fd in [0, 1] { assert_eq!(request(service, slot, [CLOSE, fd, 0, 0], &[]).0, 0); }
+}
+
 fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     use abi::*;
     use link::channel::{worker_mailbox, worker_table, SUBPROCESS_TABLE};
@@ -359,7 +373,11 @@ fn socket_packets_and_ethernet_frames() {
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
     blocking_pipe_read_waits_for_data(&mut service);
-    if link::channel::WORKER_VMS == 3 { worker_processes_share_inherited_pipe(&mut service); }
+    if link::channel::WORKER_VMS >= 3 {
+        daemon_can_redirect_its_standard_streams(&mut service);
+        service = sockets::Sockets::new(&blocked_writes);
+        worker_processes_share_inherited_pipe(&mut service);
+    }
     if link::channel::PREFORK {
         console_duplicates_belong_to_each_process(&mut service);
         pipe_can_replace_closed_stderr(&mut service);

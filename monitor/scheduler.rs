@@ -650,7 +650,7 @@ impl Manager {
 }
 fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64)> {
     let role = ROLES[i];
-    let image = if role == Role::ExecChild || role == Role::ForkChild && FORK_IMAGE_IS_EXEC.load(Relaxed) || matches!(role, Role::Worker(n) if n != 0) {
+    let image = if role == Role::ExecChild || role == Role::ForkChild && FORK_IMAGE_IS_EXEC.load(Relaxed) || matches!(role, Role::Worker(n) if Role::worker_parent(n) == Role::ForkChild) {
         memory::workload::FILES.iter().find(|(name, _)| *name == channel::EXEC_CHILD_PATH)?.1
     } else { IMAGES[i.min(LINUX_ID)] };
     initialize_elf(i, argument, reload, image)
@@ -985,7 +985,7 @@ fn step(
                             super::lock::Lock::new(exec_arguments::Arguments::new());
                         return CAPTURE.wait(|args| {
                             // Passenger may re-exec its own helper before replacing it with Python.
-                            for path in [channel::EXEC_CHILD_PATH, PYTHON] {
+                            for path in [channel::EXEC_CHILD_PATH, "/usr/bin/ruby3.3", PYTHON] {
                                 let Some((_, image)) = memory::workload::FILES.iter().find(|(name, _)| *name == path) else { continue; };
                                 match args.capture(ram, path.as_bytes(), arg as usize, [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize]) {
                                     Err(2) => continue,
@@ -1100,10 +1100,10 @@ fn step(
                 }
                 if channel::WORKER_VMS != 0 && nr == 56 && arg == 0x0120_0011 && cpu.regs.gpr[4] == 0
                     && (role == Role::Linux && VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER
-                        || role == Role::ForkChild && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire)) {
+                        || role == Role::ForkChild && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) || role == Role::Worker(0)) {
                     let mut result = (-11i64) as u64;
                     for (worker, destination) in WORKER_THREADS.iter().enumerate() {
-                        if (worker == 0) != (role == Role::Linux) { continue; }
+                        if Role::worker_parent(worker) != role { continue; }
                         // The parent group serializes both allocation and exit publication.
                         // Never wait for a live child to stop while holding its parent's lock.
                         let publication = memory::socket_endpoint(channel::worker_mailbox(worker))?;
@@ -1208,7 +1208,11 @@ fn step(
             if let Role::Worker(worker) = role {
                 if !alive {
                     drop(_exclusive);
-                    let parent = if worker == 0 { &THREADS } else { &FORK_THREADS };
+                    let parent = match Role::worker_parent(worker) {
+                        Role::Linux => &THREADS,
+                        Role::Worker(index) => &WORKER_THREADS[index],
+                        _ => &FORK_THREADS,
+                    };
                     parent.wait(|group| {
                         ADMISSION[id].set_context_ready(false);
                         memory::socket_endpoint(channel::worker_mailbox(worker))?.own.fork_generation.store(0, core::sync::atomic::Ordering::Release);
