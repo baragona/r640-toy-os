@@ -29,7 +29,7 @@ SECTIONS {
     ASSERT(RX_PAGE == ipc_base && TX_PAGE == ipc_base + 1 * 4096 &&
            REQUEST_PAGE == ipc_base + 2 * 4096 && RESPONSE_PAGE == ipc_base + 3 * 4096 &&
            WEB_REQUEST == ipc_base + 4 * 4096 && WEB_RESPONSE == ipc_base + 5 * 4096 && SOCKET_CALL == ipc_base + 6 * 4096 && SOCKET_RETURN == SOCKET_CALL + socket_endpoints * 4096 && SIZEOF(.ipc) == (6 + 2 * socket_endpoints) * 4096, "IPC page layout mismatch")
-    .report (ipc_base + SIZEOF(.ipc)) (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
+    report_base = ipc_base == 0x132000 ? 0x1d0000 : ipc_base + SIZEOF(.ipc);
     . = 0x180000;
     .dma (NOLOAD) : { *(.dma.rx_ring) rx_ring_end = .; *(.dma.tx_ring) tx_ring_end = .;
         . = ALIGN(4096); rx_start = .; *(.dma.rx)
@@ -42,5 +42,6 @@ SECTIONS {
     .kernel_files 0x1a0000 (NOLOAD) : { *(.kernel_files) } :files
     ASSERT(SIZEOF(.kernel_files) <= 0x20000, "kernel files overlap grant window")
     .grant_probe 0x1c0000 (NOLOAD) : { KEEP(*(.grant_probe)) } :NONE
+    .report report_base (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
     /DISCARD/ : { *(.eh_frame*) *(.comment*) *(.note*) }
 }

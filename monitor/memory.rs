@@ -78,6 +78,9 @@ fn context_count(role: Role) -> usize {
 pub const LINUX_USER_START: usize = if shim_syscalls::WORKER_POOL_512 { SIGNAL_ACTIONS + PAGE } else { ENTRY };
 const _: () = assert!(LINUX_USER_START <= super::channel::BASE);
 const LINUX_STACK_BYTES: usize = 128 * 1024;
+const _: () = assert!(super::channel::TEST_REPORT < super::resource_manager_calls::PAGE_WINDOW ||
+    (super::channel::TEST_REPORT >= super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::PAGE_SLOTS * PAGE &&
+     super::channel::TEST_REPORT + PAGE <= STACK_TOP - LINUX_STACK_BYTES));
 const HIGH_BASE: usize = 4 << 20;
 // Passenger can start a fixed ELF whose PT_LOAD crosses the normal shared-mmap
 // window. Its own bank backs those pages exclusively for that executable.

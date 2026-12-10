@@ -11,6 +11,7 @@ esac
 ipc_base=0x160000
 case "${LINUX_CORE_THREADS:-1}" in
     1) ;;
+    17) endpoints=$((endpoints + 16 + 8 + 3)); ipc_base=0x132000 ;;
     15|16) endpoints=$((endpoints + LINUX_CORE_THREADS - 1 + 8 + 3)); ipc_base=0x130000 ;;
     *) exit 1 ;;
 esac

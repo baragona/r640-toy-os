@@ -10,10 +10,10 @@ use core::sync::atomic::{
 
 pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
     None => 1,
-    Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, b"16" => 16, _ => panic!("unsupported Passenger core thread count") },
+    Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, b"16" => 16, b"17" => 17, _ => panic!("unsupported Passenger core thread count") },
 };
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD && EXEC_THREADS == 6);
-pub const BASE: usize = if CORE_THREADS > 1 { 0x130000 } else { 0x160000 };
+pub const BASE: usize = if CORE_THREADS == 17 { 0x132000 } else if CORE_THREADS > 1 { 0x130000 } else { 0x160000 };
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
@@ -62,7 +62,8 @@ pub const WRITER_RETIRE_HANDLE: u32 = 1;
 pub const CONTENTION_READER_SIGNAL: u32 = 2;
 pub const SOCKET_BELL_BASE: u32 = 4;
 pub const DOORBELL_LEAF: u32 = 0x40006402;
-pub const TEST_REPORT: usize = BASE + MAILBOX_COUNT * 4096;
+pub const MAILBOX_END: usize = BASE + MAILBOX_COUNT * 4096;
+pub const TEST_REPORT: usize = if CORE_THREADS == 17 { 0x1d0000 } else { MAILBOX_END };
 pub const MAC_BYTES: usize = 6;
 const ETHERNET_HEADER: usize = 2 * MAC_BYTES + 2;
 pub const FRAME_CAPACITY: usize = 2048;
@@ -187,7 +188,8 @@ fn exec_thread_mailboxes_fit_the_image_and_do_not_overlap_other_processes() {
             assert!(!core::mem::replace(&mut used[helper], true));
         }
     }
-    assert!(TEST_REPORT + 4096 <= 0x180000); // DMA region in guest_layout.ld
+    assert!(MAILBOX_END <= 0x180000); // DMA region in guest_layout.ld
+    assert!(TEST_REPORT + 4096 <= 0x180000 || TEST_REPORT == 0x1d0000);
 }
 
 #[derive(Clone, Copy)]

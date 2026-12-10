@@ -29,6 +29,7 @@ pub const WORKER_POOL_512: bool = matches!(option_env!("LINUX_PREFORK_MIB"), Som
 pub const SHIM_ENTRY: usize = if WORKER_POOL_512 { 0x106000 } else if WORKER_POOL_384 { 0xc8000 } else if LARGE_PREFORK { 0xe8000 } else { 0x80000 };
 // Move the signal page past the extra pairs of trap-stack and guard pages.
 const EXTRA_TRAP_PAGES: usize = match option_env!("LINUX_CORE_THREADS") {
+    Some(s) if matches!(s.as_bytes(), b"17") => 26,
     Some(s) if matches!(s.as_bytes(), b"16") => 24,
     Some(s) if matches!(s.as_bytes(), b"15") => 22,
     _ => match option_env!("LINUX_EXEC_THREADS") {
