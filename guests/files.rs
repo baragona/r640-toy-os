@@ -805,8 +805,11 @@ impl Files {
         0
     }
     pub fn readlink(path: &[u8]) -> i64 {
-        // This filesystem has no symlinks. The loader supplies /python as argv[0].
-        if path == b"/python" || Node::lookup(path).is_some() {
+        // A packaged executable is a regular file even when several names
+        // refer to the same bytes. CPython checks this while resolving argv[0].
+        if path == b"/python" || Node::lookup(path).is_some()
+            || Self::package_open(u64::from(AT_FDCWD), path, 0).is_some()
+            || Self::packaged_child(path).is_some() {
             -22
         } else {
             -2
@@ -1261,6 +1264,7 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 0x80802), Some(Err(-13)));
         assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 2), Some(Err(-13)));
         assert_eq!(Files::package_open(3, name, 0), None);
+        assert_eq!(Files::readlink(name), -22);
         assert_eq!(Files::package_stat(index as u64, &mut record), 0);
         let mut expected = [0u8; 144];
         expected[..8].copy_from_slice(&2u64.to_le_bytes());
