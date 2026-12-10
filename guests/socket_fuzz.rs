@@ -459,7 +459,9 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     frame[12..15].copy_from_slice(&[8, 0, 0x45]);
     frame[16..18].copy_from_slice(&40u16.to_be_bytes());
     frame[23] = 6;
-    frame[26..30].copy_from_slice(&[192, 0, 2, 10]);
+    let mut remote = net::ADDRESS;
+    remote[3] ^= 1;
+    frame[26..30].copy_from_slice(&remote);
     frame[30..34].copy_from_slice(&net::ADDRESS);
     frame[34..38].copy_from_slice(&[0xc0, 1, high, low]);
     frame[46..50].copy_from_slice(&[0x50, 2, 0x10, 0]);
