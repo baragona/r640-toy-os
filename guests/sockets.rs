@@ -453,7 +453,7 @@ impl<'a> Sockets<'a> {
             self.subprocess_generation = current;
         }
         for worker in 0..self.worker_generations.len() {
-            use crate::link::channel::{worker_mailbox, worker_table, EXEC_GENERATION, Role};
+            use crate::link::channel::{worker_mailbox, worker_table, EXEC_GENERATION};
             let current = Link::socket_endpoint(worker_mailbox(worker)).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
             let previous = self.worker_generations[worker];
             if current == previous { continue; }
@@ -465,7 +465,8 @@ impl<'a> Sockets<'a> {
                 for stream in &mut self.streams { stream.cloexec[table] = None; }
                 self.listener_owners &= !(1 << table);
                 if current != 0 {
-                    let parent = Role::worker_parent_table(worker);
+                    let parent = usize::from(Link::socket_endpoint(worker_mailbox(worker)).peer.fork_parent_table.load(Relaxed));
+                    if parent >= crate::link::channel::PROCESS_TABLES || parent == table { return None; }
                     self.inherit_process_descriptors(parent, table)?;
                 } else {
                     for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
@@ -478,6 +479,10 @@ impl<'a> Sockets<'a> {
             }
             if current & EXEC_GENERATION != 0 { self.close_on_exec(table)?; }
             self.worker_generations[worker] = current;
+            if current != 0 {
+                Link::socket_endpoint(worker_mailbox(worker)).own.inherited_pid.store(
+                    current & !EXEC_GENERATION, core::sync::atomic::Ordering::Release);
+            }
             self.notified.fill(true);
         }
         // A daemonizing parent may exit immediately after publishing its child.
@@ -559,7 +564,7 @@ impl<'a> Sockets<'a> {
             return None;
         }
         self.slot = (self.slot + 1) % SOCKET_ENDPOINTS;
-        if self.waiting[self.slot].is_some() { self.sync_process_descriptors()?; }
+        if self.slot == 0 || self.waiting[self.slot].is_some() { self.sync_process_descriptors()?; }
         if let Some(header) = self.waiting[self.slot] {
             let expired = matches!(word(&header, 0), Some(POLL | EPOLL_PWAIT | SELECT))
                 && word(&header, 3).is_some_and(|deadline| self.deadline_reached(deadline));

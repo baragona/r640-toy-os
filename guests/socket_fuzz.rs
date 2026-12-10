@@ -402,6 +402,7 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     for worker in [1, 2] {
         let page = &link::SOCKET_CALL[worker_mailbox(worker)];
         page.file_table.store(worker_table(worker) as u8, Relaxed);
+        page.fork_parent_table.store(parent as u8, Relaxed);
         page.fork_generation.store(100 + worker as u32, std::sync::atomic::Ordering::Release);
     }
     assert_eq!(request(service, parent, [CLOSE, writer, 0, 0], &[]).0, 0);
@@ -413,9 +414,11 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     for fd in [3,4] { assert_eq!(request(service, child, [CLOSE, fd, 0, 0], &[]).0, 0); }
     assert_eq!(request(service, child, [WRITE, 1, 0, 1], b"w").0, 1);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]), (1, b"w".to_vec()));
-    let utility = worker_mailbox(6);
-    assert_eq!(link::channel::Role::worker_parent_table(6), worker_table(2));
-    link::SOCKET_CALL[utility].file_table.store(worker_table(6) as u8, Relaxed);
+    // Reuse the first child VM as a child of the second. Its parent now
+    // has a higher VM number and a different set of standard descriptors.
+    let utility = worker_mailbox(1);
+    link::SOCKET_CALL[utility].fork_parent_table.store(worker_table(2) as u8, Relaxed);
+    link::SOCKET_CALL[utility].file_table.store(worker_table(1) as u8, Relaxed);
     link::SOCKET_CALL[utility].fork_generation.store(206, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, utility, [WRITE, 2, 0, 1], b"u").0, 1);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]), (1, b"u".to_vec()));
@@ -538,6 +541,7 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
         for (worker, pid) in [(0, 100), (3, 101)] {
             let endpoint = &link::SOCKET_CALL[link::channel::worker_mailbox(worker)];
             endpoint.file_table.store(link::channel::worker_table(worker) as u8, Relaxed);
+            endpoint.fork_parent_table.store(if worker == 0 { 0 } else { link::channel::worker_table(0) as u8 }, Relaxed);
             endpoint.fork_generation.store(pid, std::sync::atomic::Ordering::Release);
         }
         let slot = link::channel::worker_mailbox(3);

@@ -102,20 +102,30 @@ fn worker_report(worker: usize) -> usize {
 static KILL_PID: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
 
+// A VM slot is initialized under an exclusive claim. The VM number stored here
+// identifies the caller; its child PID is validated again when publishing exit.
+static PROCESS_PARENTS: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; channel::WORKER_VMS];
+
+fn worker_parent(index: usize) -> Option<Role> {
+    let encoded = PROCESS_PARENTS[index].load(core::sync::atomic::Ordering::Acquire);
+    ROLES.get(encoded.checked_sub(1)?).copied()
+}
+
 fn signal_worker(caller: Role, pid: u64, signal: u64) -> i64 {
     use core::sync::atomic::Ordering::Release;
     if pid == 0 || pid > i32::MAX as u64 { return -22; }
     let sender = match caller {
         Role::ForkChild => None,
-        Role::Worker(index) if Role::worker_parent(index) == Role::ForkChild => Some(index),
+        Role::Worker(index) if worker_parent(index) == Some(Role::ForkChild) => Some(index),
         _ => return -1,
     };
     // The parent owns this PID table through exit and wait4. A signal-zero
     // probe can still find a zombie until its wait status is collected.
     FORK_THREADS.wait(|parent| {
+        if signal == 0 { return if parent.has_child(pid as i32) { 0 } else { -3 }; }
         for (index, pending) in KILL_PID.iter().enumerate() {
             if parent.worker_pid_at(index) != Some(pid as i32) { continue; }
-            if signal == 0 { return 0; }
             if sender.is_none() || sender == Some(index) { return -1; }
             let Some(endpoint) = memory::socket_endpoint(channel::worker_mailbox(index)) else { return -3 };
             if endpoint.own.fork_generation.load(core::sync::atomic::Ordering::Acquire) != 0 {
@@ -130,16 +140,20 @@ fn signal_worker(caller: Role, pid: u64, signal: u64) -> i64 {
 
 // Preserve terminations when Passenger reuses a short-lived helper's VM slot.
 fn publish_worker_termination(id: usize, worker: usize, status: super::threads::Termination) -> Option<()> {
-    let parent = match Role::worker_parent(worker) {
+    let parent = match worker_parent(worker)? {
         Role::Linux => &THREADS,
+        Role::ExecChild => &RECOVERY_THREADS,
         Role::Worker(index) => &WORKER_THREADS[index],
         _ => &FORK_THREADS,
     };
     parent.wait(|group| {
         KILL_PID[worker].store(0, core::sync::atomic::Ordering::Release);
         ADMISSION[id].set_context_ready(false);
-        memory::socket_endpoint(channel::worker_mailbox(worker))?.own.fork_generation.store(0, core::sync::atomic::Ordering::Release);
-        group.worker_terminated(worker, status)
+        let pid = memory::socket_endpoint(channel::worker_mailbox(worker))?.own.fork_generation
+            .swap(0, core::sync::atomic::Ordering::AcqRel) & !channel::EXEC_GENERATION;
+        if group.worker_pid_at(worker) == Some(pid as i32) { group.worker_terminated(worker, status)?; }
+        PROCESS_PARENTS[worker].store(0, core::sync::atomic::Ordering::Release);
+        Some(())
     })
 }
 
@@ -230,8 +244,9 @@ const QUEUE_BASES: [usize; VM_COUNT + 1] = {
     }
     bases
 };
-static WORKER_HELPERS: [[super::lock::Lock<vmx::Cpu>; 1]; channel::WORKER_VMS] =
-    [const { [super::lock::Lock::new(vmx::Cpu::new())] }; channel::WORKER_VMS];
+const POOL_SIZE: usize = channel::THREAD_POOL_MASK.count_ones() as usize;
+static POOLED_PTHREADS: [super::lock::Lock<vmx::Cpu>; POOL_SIZE] =
+    [const { super::lock::Lock::new(vmx::Cpu::new()) }; POOL_SIZE];
 static WORKER_TURNS: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; channel::WORKER_VMS];
 // A forked child must begin with the same ELF layout as its parent before
@@ -241,15 +256,8 @@ static WORKER_IMAGE: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
 use channel::WORKER_PROGRAMS;
 static WORKER_EXEC_PID: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
-static WORKER_THREADS: [super::lock::Lock<super::threads::Threads>; channel::WORKER_VMS] = {
-    let mut groups = [const { super::lock::Lock::new(super::threads::Threads::child_group(0)) }; channel::WORKER_VMS];
-    let mut i = 0;
-    while i < groups.len() {
-        groups[i] = super::lock::Lock::new(super::threads::Threads::child_group(channel::worker_mailbox(i)));
-        i += 1;
-    }
-    groups
-};
+static WORKER_THREADS: [super::lock::Lock<super::threads::Threads>; channel::WORKER_VMS] =
+    [const { super::lock::Lock::new(super::threads::Threads::child_group(0)) }; channel::WORKER_VMS];
 
 fn publish_thread_contexts(group: &super::threads::Threads) {
     let live = group.live_mask();
@@ -336,8 +344,6 @@ fn affinity(id: usize) -> usize {
 // Each helper runs under its process's queue claim and detaches before
 // that claim can move to another physical core.
 static EXEC_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::EXEC_THREADS - 1] = [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::EXEC_THREADS - 1];
-static CORE_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::CORE_THREADS - 1] =
-    [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::CORE_THREADS - 1];
 static CORE_PTHREAD_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static EXEC_PTHREAD_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
@@ -380,21 +386,31 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             }
             cpu.set_quantum(QUANTA[vm_index(id)].load(core::sync::atomic::Ordering::Acquire));
             let helpers = if id == 0 && channel::EXEC_THREADS > 1 {
-                Some((&EXEC_PTHREADS[..], &EXEC_PTHREAD_TURN, &RECOVERY_THREADS))
+                Some((&EXEC_PTHREAD_TURN, &RECOVERY_THREADS, channel::EXEC_THREADS))
             } else if id == 3 && channel::CORE_THREADS > 1 && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
-                Some((&CORE_PTHREADS[..], &CORE_PTHREAD_TURN, &FORK_THREADS))
+                Some((&CORE_PTHREAD_TURN, &FORK_THREADS, channel::CORE_THREADS))
             } else if let Role::Worker(index) = ROLES[vm_index(id)] {
-                channel::worker_helper_mailbox(index).map(|_| (&WORKER_HELPERS[index][..], &WORKER_TURNS[index], &WORKER_THREADS[index]))
+                Some((&WORKER_TURNS[index], &WORKER_THREADS[index], channel::MAX_THREAD_CONTEXTS))
             } else { None };
-            let helper = helpers.and_then(|(contexts, turn, threads)| {
-                let slot = turn.fetch_add(1, Relaxed) % (contexts.len() + 1);
-                let context = contexts.get(slot.checked_sub(1)?)?;
-                threads.wait(|group| (group.live_mask() & (1 << slot) != 0).then_some((slot, context)))
+            let helper = helpers.and_then(|(turn, threads, limit)| {
+                threads.wait(|group| {
+                    let live = group.live_mask();
+                    if live == 0 { return None; }
+                    let pos = turn.fetch_add(1, Relaxed) % live.count_ones() as usize;
+                    let slot = (0..limit).filter(|slot| live & (1 << slot) != 0).nth(pos)?;
+                    if slot == 0 { return None; }
+                    if POOL_SIZE != 0 {
+                        let (index, tid) = group.pooled_helper(slot)?;
+                        Some((slot, &POOLED_PTHREADS[index], Some(tid)))
+                    } else {
+                        (group.live_mask() & (1 << slot) != 0).then_some((slot, &EXEC_PTHREADS[slot - 1], None))
+                    }
+                })
             });
-            let result = if let Some((slot, context)) = helper {
+            let result = if let Some((slot, context, tid)) = helper {
                 let vm = vm_index(id);
                 context.wait(|thread| {
-                    if !thread.alive {
+                    if !thread.alive || tid.is_some_and(|tid| thread.generation != tid) {
                         let pointer = EPTS[vm].wait(|table| table.pointer());
                         thread.init(hw, pointer, Some(slot), vmx::Entry::User(RAM[vm].start(ROLES[vm])), QUANTA[vm].load(Relaxed))?;
                         thread.generation = 0;
@@ -418,11 +434,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 };
                 if pid != 0 {
                     if ROLES[vm] == Role::ForkChild {
-                        for helper in &CORE_PTHREADS { helper.wait(|thread| thread.alive = false); }
                         CORE_PTHREAD_TURN.store(0, Relaxed);
-                    }
-                    if let Role::Worker(index) = ROLES[vm] {
-                        WORKER_HELPERS[index][0].wait(|thread| thread.alive = false);
                     }
                     let pointer = EPTS[vm].wait(|table| table.pointer());
                     cpu.init(hw, pointer, Some(0), vmx::Entry::Supervisor((
@@ -535,6 +547,7 @@ const MAILBOX_BASE: usize = 45;
 const DEVICE_SLOT: usize = MAILBOX_BASE + channel::SOCKET_ENDPOINTS;
 const MEMORY_BASE: usize = DEVICE_SLOT + 1;
 const _: () = assert!(MEMORY_BASE + memory::MEMORY_BANKS <= super::allocation::EXTRA_REPLIES);
+const _: () = assert!(channel::WORKER_VMS == 0 || super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS - 4 <= super::resource_manager_calls::WORKER_SCHEDULE as usize);
 const MANAGER_HANDLES: usize = if channel::WORKER_VMS == 0 { super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS - 4 } else { super::resource_manager_calls::WORKER_SCHEDULE as usize + 2 * channel::WORKER_VMS };
 struct Manager { banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MANAGER_HANDLES }> }
 static MANAGER: super::lock::Lock<Manager> =
@@ -750,9 +763,9 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     let kind = match role {
         Role::ExecChild => 2,
         Role::ForkChild if FORK_IMAGE_IS_EXEC.load(Relaxed) => 2,
-        Role::Worker(worker) => match Role::worker_parent(worker) {
-            Role::ForkChild => 2,
-            Role::Worker(parent) => WORKER_IMAGE[parent].load(Relaxed).max(1),
+        Role::Worker(worker) => match worker_parent(worker) {
+            Some(Role::ForkChild | Role::ExecChild) => 2,
+            Some(Role::Worker(parent)) => WORKER_IMAGE[parent].load(Relaxed).max(1),
             _ => 1,
         },
         _ => 1,
@@ -924,7 +937,7 @@ fn step(
                 cpu.generation = 0;
             }
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
-            if !ready && (matches!(role, Role::Worker(n) if channel::worker_helper_mailbox(n).is_some()) || role == Role::ExecChild && channel::EXEC_THREADS > 1 || role == Role::ForkChild && channel::CORE_THREADS > 1 && NESTED_CHILD.load(Relaxed)) {
+            if !ready && (matches!(role, Role::Worker(_)) || role == Role::ExecChild && channel::EXEC_THREADS > 1 || role == Role::ForkChild && channel::CORE_THREADS > 1 && NESTED_CHILD.load(Relaxed)) {
                 // Both contexts have one queue claim. Poll each pending call
                 // on its turn; parking the claim would also park its sibling.
                 if g.syscall().needs_clock() {
@@ -1231,24 +1244,24 @@ fn step(
                         return Some(true);
                     }
                 }
-                if channel::WORKER_VMS != 0 && nr == 56 && arg == 0x0120_0011 && cpu.regs.gpr[4] == 0
-                    && (role == Role::Linux && VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER
-                        || role == Role::ForkChild && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) || matches!(role, Role::Worker(_)) && (0..channel::WORKER_VMS).any(|w| Role::worker_parent(w) == role)) {
+                let clone_process = nr == 56 && matches!(arg, 17 | 0x0120_0011) && cpu.regs.gpr[4] == 0;
+                if channel::WORKER_VMS != 0 && (nr == 57 || clone_process)
+                    && (role == Role::Linux && (nr == 57 || VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER)
+                        || role == Role::ExecChild && (nr == 57 || NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire))
+                        || role == Role::ForkChild && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) || matches!(role, Role::Worker(_))) {
                     let mut result = (-11i64) as u64;
                     for (worker, destination) in WORKER_THREADS.iter().enumerate() {
-                        if Role::worker_parent(worker) != role { continue; }
-                        // The parent group serializes both allocation and exit publication.
-                        // Never wait for a live child to stop while holding its parent's lock.
-                        let publication = memory::socket_endpoint(channel::worker_mailbox(worker))?;
-                        if publication.own.fork_generation.load(core::sync::atomic::Ordering::Acquire) != 0 { continue; }
+                        let owner = &PROCESS_PARENTS[worker];
+                        if owner.compare_exchange(0, vm_index(id) + 1, core::sync::atomic::Ordering::AcqRel,
+                            core::sync::atomic::Ordering::Relaxed).is_err() { continue; }
                         let vm = ORIGINAL_VMS + worker;
                         let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
                         result = destination.wait(|child| {
                             if child.live_mask() != 0 { return Some((-11i64) as u64); }
                             initialize_image(vm, memory::boot::MAIN, true)?;
-                            group.fork_into(ram, child, &RAM[vm], &cpu.regs, cpu.regs.gpr[9] as usize,
+                            group.fork_into(ram, child, &RAM[vm], &cpu.regs, (nr == 56 && arg == 0x0120_0011).then_some(cpu.regs.gpr[9] as usize),
                                 super::threads::ForkTarget::Worker(worker))
-                        })?;
+                        }).unwrap_or((-12i64) as u64);
                         if result as i64 > 0 {
                             if DIAGNOSTIC {
                                 let image_kind = WORKER_IMAGE[worker].load(Relaxed);
@@ -1261,6 +1274,7 @@ fn step(
                             BELLS.ring(queue);
                             break;
                         }
+                        owner.store(0, core::sync::atomic::Ordering::Release);
                     }
                     cpu.regs.gpr[0] = result;
                     return Some(true);
@@ -1279,7 +1293,7 @@ fn step(
                                 FORK_IMAGE_IS_EXEC.store(nested, Relaxed);
                                 initialize_image(3, memory::boot::MAIN, true)?;
                             }
-                            let ret = group.fork_into(ram, child, &RAM[3], &cpu.regs, cpu.regs.gpr[9] as usize, if nested { super::threads::ForkTarget::Nested } else { super::threads::ForkTarget::First })?;
+                            let ret = group.fork_into(ram, child, &RAM[3], &cpu.regs, Some(cpu.regs.gpr[9] as usize), if nested { super::threads::ForkTarget::Nested } else { super::threads::ForkTarget::First })?;
                             if (ret as i64) > 0 {
                                 FORK_FIRST_ENTRY.store(true, core::sync::atomic::Ordering::Release);
                                 if nested { NESTED_CHILD.store(true, core::sync::atomic::Ordering::Release); }
@@ -1635,7 +1649,7 @@ fn step(
                         // Otherwise retain its occupied thread slots until reset.
                         let reusable = threads.wait(|group| {
                             let reusable = slot == 0 && group.live_mask() == 1 && group.syscall().waiting_slot().is_none()
-                                && !(0..channel::WORKER_VMS).any(|n| Role::worker_parent(n) == role);
+                                && !(0..channel::WORKER_VMS).any(|n| worker_parent(n) == Some(role));
                             if reusable {
                                 cpu.spin_reply = None;
                                 group.retire_group();

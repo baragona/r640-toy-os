@@ -15,6 +15,9 @@ case "${LINUX_CORE_THREADS:-1}" in
     15|16) endpoints=$((endpoints + LINUX_CORE_THREADS - 1 + 8 + 3)); ipc_base=0x130000 ;;
     *) exit 1 ;;
 esac
+if [ "${LINUX_CORE_THREADS:-1}" = 17 ] && [ "${LINUX_THREAD_POOL:-0}" -gt 24 ]; then
+    endpoints=$((endpoints + LINUX_THREAD_POOL - 24))
+fi
 for role in app kernel driver web manager; do
     # The kernel's packaged path index can exceed the space between code and
     # mailboxes. Place its constants in the existing read-only library segment.

@@ -526,19 +526,19 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             }
         }
         assert_eq!(dma != 0, role == channel::Role::Nic);
-        let bytes = if role == channel::Role::Kernel {
-            files::TEMP_BLOCKS * files::temporary_file::BLOCK
-        } else { dma };
+        let (base, bytes) = if role == channel::Role::Kernel {
+            if channel::TEMP_BLOCK_BASE != DMA { assert_eq!(ept.permissions(DMA), 0); }
+            (channel::TEMP_BLOCK_BASE, files::TEMP_BLOCKS * files::temporary_file::BLOCK)
+        } else { (DMA, dma) };
         for offset in (0..bytes).step_by(PAGE) {
-            assert_eq!(ept.permissions(DMA + offset), 3);
+            assert_eq!(ept.permissions(base + offset), 3);
             if role == channel::Role::Kernel {
-                // Both siblings use this guest address. Only the NIC's physical pages are DMA buffers.
-                assert_ne!(RAM[i].physical(DMA + offset), RAM[2].physical(DMA + offset));
+                assert_ne!(RAM[i].physical(base + offset), RAM[2].physical(DMA + offset));
             } else {
                 assert!(role == channel::Role::Nic);
             }
         }
-        assert_eq!(ept.permissions(DMA + bytes), 0);
+        assert_eq!(ept.permissions(base + bytes), 0);
         for j in 0..i {
             assert!(
                 RAM[i]

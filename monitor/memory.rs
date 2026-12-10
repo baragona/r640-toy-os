@@ -15,7 +15,7 @@ pub const ENTRY: usize = 0x10_0000;
 use super::channel::{Direction, Page as Mailbox, MAILBOX_COUNT};
 static MAILBOXES: [Mailbox; MAILBOX_COUNT] = [const { Mailbox::empty() }; MAILBOX_COUNT];
 const KERNEL_FILE_STORAGE: usize = 0x1a_0000;
-pub const DMA: usize = 0x18_0000;
+pub const DMA: usize = super::channel::DMA_BASE;
 pub const STACK_TOP: usize = 0x20_0000;
 // The larger kernel guest stack ends immediately below its executable image.
 // Keep the page below the stack unmapped as a guard (checked by the guest linker).
@@ -68,7 +68,7 @@ pub fn tss_address(slot: usize) -> usize { TSS + slot * TSS_STRIDE }
 pub fn tss_selector(slot: usize) -> usize { FIRST_TSS_SELECTOR + slot * 16 }
 fn trap_stack_top(slot: usize) -> usize { TRAP_STACK_BASE + (slot + 1) * 2 * PAGE }
 fn context_count(role: Role) -> usize {
-    match role { Role::Linux => super::channel::THREAD_SLOTS, Role::ExecChild => super::channel::EXEC_THREADS, Role::ForkChild => super::channel::CORE_THREADS, Role::Worker(index) if super::channel::worker_helper_mailbox(index).is_some() => 2, _ => 1 }
+    match role { Role::Linux => super::channel::THREAD_SLOTS, Role::ExecChild => super::channel::EXEC_THREADS, Role::ForkChild => super::channel::CORE_THREADS, Role::Worker(_) => super::channel::MAX_THREAD_CONTEXTS, _ => 1 }
 }
 
 // The low 2 MiB retain the original layout. Only the Linux task gets private
@@ -1118,8 +1118,8 @@ impl Ept {
                     _ => return None,
                 };
                 // Only the kernel guest may populate these two zero-filled private storage regions.
-                let temp_blocks = role == Role::Kernel && addr == DMA && size == 0
-                    && end <= KERNEL_FILE_STORAGE && matches!(perms, Perms::Write);
+                let temp_blocks = role == Role::Kernel && addr == super::channel::TEMP_BLOCK_BASE && size == 0
+                    && end <= super::channel::TEMP_BLOCK_BASE + 0x20000 && matches!(perms, Perms::Write);
                 let kernel_files = role == Role::Kernel && addr == KERNEL_FILE_STORAGE && size == 0
                     && end <= super::resource_manager_calls::PAGE_WINDOW && matches!(perms, Perms::Write);
                 if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms as u64 == 3 {

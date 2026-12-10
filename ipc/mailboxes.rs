@@ -29,11 +29,46 @@ pub const fn worker_helper_mailbox(worker: usize) -> Option<usize> {
     let offset = match worker { 1 => 0, 2 => 1, 4 => 2, _ => return None };
     if worker < WORKER_VMS { Some(worker_mailbox(WORKER_VMS) + offset) } else { None }
 }
-pub const SOCKET_ENDPOINTS: usize = worker_mailbox(WORKER_VMS) + if WORKER_VMS == 0 { 0 } else { 3 };
+const BASE_ENDPOINTS: usize = worker_mailbox(WORKER_VMS) + if WORKER_VMS == 0 { 0 } else { 3 };
+const BASE_HELPERS: usize = if WORKER_VMS == 0 { 0 } else { EXEC_THREADS + CORE_THREADS + 1 };
+pub const THREAD_POOL_LIMIT: usize = match option_env!("LINUX_THREAD_POOL") {
+    None => BASE_HELPERS,
+    Some(s) => match s.as_bytes() {
+        [] => BASE_HELPERS,
+        [a @ b'1'..=b'9'] => (*a - b'0') as usize,
+        [a @ b'1'..=b'3', b @ b'0'..=b'9'] => ((*a - b'0') * 10 + (*b - b'0')) as usize,
+        _ => panic!("invalid workload thread pool size"),
+    },
+};
+const _: () = assert!(THREAD_POOL_LIMIT <= BASE_HELPERS
+    || (CORE_THREADS == 17 && THREAD_POOL_LIMIT <= 32));
+pub const SOCKET_ENDPOINTS: usize = BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(BASE_HELPERS);
+pub const DMA_BASE: usize = if SOCKET_ENDPOINTS > BASE_ENDPOINTS { 0x190000 } else { 0x180000 };
+pub const TEMP_BLOCK_BASE: usize = if SOCKET_ENDPOINTS > BASE_ENDPOINTS { 0x1d1000 } else { 0x180000 };
 pub const fn core_thread_mailbox(slot: usize) -> usize {
     assert!(slot < CORE_THREADS);
     if slot == 0 { THREAD_SLOTS - 1 } else { EXEC_ENDPOINTS + slot - 1 }
 }
+// The prefork workload shares helper contexts. Leader endpoints retain their
+// process identity for fork, exec and descriptor inheritance.
+pub const THREAD_POOL_MASK: u64 = {
+    let mut mask = 0u64;
+    if WORKER_VMS != 0 {
+        let mut i = 1;
+        while i < EXEC_THREADS { mask |= 1 << exec_thread_mailbox(i); i += 1; }
+        i = 1;
+        while i < CORE_THREADS { mask |= 1 << core_thread_mailbox(i); i += 1; }
+        i = 0;
+        while i < WORKER_VMS {
+            if let Some(endpoint) = worker_helper_mailbox(i) { mask |= 1 << endpoint; }
+            i += 1;
+        }
+    }
+    let mut extra = BASE_ENDPOINTS;
+    while extra < SOCKET_ENDPOINTS { mask |= 1 << extra; extra += 1; }
+    while mask.count_ones() as usize > THREAD_POOL_LIMIT { mask &= mask - 1; }
+    mask
+};
 pub const MAILBOX_COUNT: usize = 6 + 2 * SOCKET_ENDPOINTS;
 pub const fn exec_thread_mailbox(slot: usize) -> usize {
     assert!(slot < EXEC_THREADS);
@@ -118,23 +153,6 @@ pub const SQL_RECOVERY_TEST: bool = (SQL_CONTENTION || matches!(option_env!("LIN
     && matches!(option_env!("LINUX_EXECUTABLE"), Some(name) if matches!(name.as_bytes(), b"sqlite3"))
     && matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
 impl Role {
-    pub const fn worker_parent(index: usize) -> Self {
-        match index {
-            0 => Self::Linux,       // Nginx daemonizes.
-            3 => Self::Worker(0),   // The daemonized master starts its HTTP worker.
-            5 => Self::Worker(1),   // Each spawn process waits for its own short-lived utilities.
-            6 => Self::Worker(2),
-            7 => Self::Worker(4),
-            _ => Self::ForkChild,   // Passenger core starts the helper and WSGI workers.
-        }
-    }
-    pub const fn worker_parent_table(index: usize) -> usize {
-        match Self::worker_parent(index) {
-            Self::Linux => 0,
-            Self::Worker(parent) => worker_table(parent),
-            _ => SUBPROCESS_TABLE,
-        }
-    }
     pub const fn primary_socket_slot(self) -> Option<usize> {
         match self {
             Self::Worker(worker) => Some(worker_mailbox(worker)),
@@ -188,7 +206,7 @@ fn exec_thread_mailboxes_fit_the_image_and_do_not_overlap_other_processes() {
             assert!(!core::mem::replace(&mut used[helper], true));
         }
     }
-    assert!(MAILBOX_END <= 0x180000); // DMA region in guest_layout.ld
+    assert!(MAILBOX_END <= DMA_BASE); // DMA region in guest_layout.ld
     assert!(TEST_REPORT + 4096 <= 0x180000 || TEST_REPORT == 0x1d0000);
 }
 
@@ -357,6 +375,8 @@ pub struct Page {
     pub waiting_for_reply: AtomicU8,
     // Set on the request page before its Linux vCPU runs. Only the monitor writes it.
     pub file_table: AtomicU8,
+    pub inherited_pid: AtomicU32, // reply page: file descriptors installed by the kernel
+    pub fork_parent_table: AtomicU8,
     pub service_generation: AtomicU32, // primary request page: new supervised prefork process
     pub exited_generation: AtomicU32, // primary request page: release this process's file table after fork inheritance
     pub fork_generation: AtomicU32, // published before parent or child returns to userspace
@@ -377,6 +397,8 @@ impl Page {
             writer_closed: AtomicU8::new(0),
             waiting_for_reply: AtomicU8::new(0),
             file_table: AtomicU8::new(u8::MAX),
+            inherited_pid: AtomicU32::new(0),
+            fork_parent_table: AtomicU8::new(0),
             service_generation: AtomicU32::new(0),
             exited_generation: AtomicU32::new(0),
             fork_generation: AtomicU32::new(0),

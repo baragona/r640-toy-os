@@ -5,6 +5,8 @@ use super::{
     vmx::{self, Registers, UserState},
 };
 
+#[path = "thread_pool.rs"]
+mod thread_pool;
 #[path = "child_processes.rs"]
 mod child_processes;
 pub(super) use child_processes::{FatalSignal, Termination};
@@ -59,6 +61,8 @@ struct SignalReturn {
     state: UserState,
     mask: u64,
 }
+static HELPERS: thread_pool::ThreadPool = thread_pool::ThreadPool::new(super::channel::THREAD_POOL_MASK);
+
 struct Thread {
     pending_signal: Option<SignalDelivery>,
     signal_return: Option<SignalReturn>,
@@ -108,7 +112,9 @@ impl ForkTarget {
 pub struct Threads {
     parent: Option<SuspendedParent>,
     running_subprocess: Option<usize>,
+    pending_inheritance: Option<(usize, u32)>,
     slots: [Thread; MAX_THREADS],
+    leases: [Option<thread_pool::ThreadLease<'static>>; MAX_THREADS],
     active: usize,
     next_id: u32,
     children: child_processes::Children<MAX_THREADS>,
@@ -128,7 +134,9 @@ impl Threads {
         Self {
             parent: None,
             running_subprocess: None,
+            pending_inheritance: None,
             slots,
+            leases: [const { None }; MAX_THREADS],
             active: 0,
             next_id: 2,
             children: child_processes::Children::new(),
@@ -144,11 +152,11 @@ impl Threads {
     /// Called after advancing the parent's syscall RIP, with its peers stopped
     /// and the destination group locked. Only publish the child after copying.
     pub fn fork_into(&mut self, source: &Ram, child: &mut Self, dest: &Ram,
-                     regs: &Registers, child_tid: usize, target: ForkTarget) -> Option<u64> {
+                     regs: &Registers, child_tid: Option<usize>, target: ForkTarget) -> Option<u64> {
         // The translation rendezvous has stopped all parent vCPUs. The child
         // inherits the calling thread alone, even when another thread owns slot 0.
         if self.slots[self.active].id == 0 || child.live_mask() != 0 { return Some(EAGAIN); }
-        if !source.user_range(child_tid, 4, true) { return Some(EFAULT); }
+        if child_tid.is_some_and(|addr| !source.user_range(addr, 4, true)) { return Some(EFAULT); }
         let parent_pid = read64(source, super::memory::process_ids_slot(self.active)) as u32;
         if parent_pid == 0 { return None; }
         let pid = match target {
@@ -166,13 +174,16 @@ impl Threads {
         let ids = u64::from(pid) | (u64::from(parent_pid) << 32);
         let mask = read64(source, super::memory::signal_mask_slot(self.active));
         for (addr, value) in [(context, u64::from(pid)), (super::memory::process_ids_slot(0), ids),
-            (super::memory::clear_tid_slot(0), child_tid as u64), (super::memory::signal_mask_slot(0), mask)] {
+            (super::memory::clear_tid_slot(0), child_tid.unwrap_or(0) as u64), (super::memory::signal_mask_slot(0), mask)] {
             dest.write(addr, &value.to_le_bytes()).then_some(())?;
         }
-        dest.write(child_tid, &pid.to_le_bytes()).then_some(())?;
-        child.admitted[1..].fill(false);
-        if self.children.start(target.wait_slot(), pid as i32).is_none() { return Some(EAGAIN); }
-        let endpoint = child.slots[0].syscall.endpoint_slot();
+        if let Some(addr) = child_tid { dest.write(addr, &pid.to_le_bytes()).then_some(())?; }
+        child.children = child_processes::Children::new();
+        child.admitted[1..].fill(matches!(target, ForkTarget::Worker(_)));
+        let endpoint = match target {
+            ForkTarget::Worker(index) => super::channel::worker_mailbox(index),
+            _ => child.slots[0].syscall.endpoint_slot(),
+        };
         let table = match target {
             ForkTarget::Worker(index) => super::channel::worker_table(index),
             ForkTarget::Nested => super::channel::SUBPROCESS_TABLE,
@@ -183,13 +194,22 @@ impl Threads {
         super::memory::socket_endpoint(0)?.peer.packages.inherit(parent_table, table)?;
         let mut child_regs = regs.clone();
         child_regs.gpr[0] = 0;
-        child.slots[0] = Thread { pending_signal: None, signal_return: None, signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
-            syscall };
         let generation = match target {
-            ForkTarget::Worker(_) => &super::memory::socket_endpoint(endpoint)?.own.fork_generation,
+            ForkTarget::Worker(_) => {
+                let page = super::memory::socket_endpoint(endpoint)?.own;
+                page.fork_parent_table.store(parent_table as u8, core::sync::atomic::Ordering::Relaxed);
+                &page.fork_generation
+            }
             ForkTarget::Nested => &mailbox.own.vfork_generation,
             ForkTarget::First => &mailbox.own.fork_generation,
         };
+        if self.children.start(target.wait_slot(), pid as i32).is_none() { return Some(EAGAIN); }
+        child.slots[0] = Thread { pending_signal: None, signal_return: None, signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
+            syscall };
+        if let ForkTarget::Worker(_) = target {
+            child.pending_inheritance = Some((endpoint, pid));
+            self.pending_inheritance = child.pending_inheritance;
+        }
         generation.store(pid, core::sync::atomic::Ordering::Release);
         if !matches!(target, ForkTarget::Worker(_)) { self.next_id = next; }
         Some(u64::from(pid))
@@ -267,8 +287,10 @@ impl Threads {
         Some(parent.pid)
     }
 
+    pub fn has_child(&self, pid: i32) -> bool { self.children.contains(pid) }
+
     pub fn worker_pid_at(&self, index: usize) -> Option<i32> {
-        self.children.pid_at(ForkTarget::Worker(index).wait_slot())
+        self.children.running_pid(ForkTarget::Worker(index).wait_slot())
     }
 
     pub fn worker_terminated(&mut self, index: usize, status: Termination) -> Option<()> {
@@ -305,6 +327,13 @@ impl Threads {
         self.slots.iter().enumerate().filter(|(_, t)| t.id != 0)
             .map(|(slot, t)| (slot, t.syscall.endpoint_slot()))
     }
+    pub fn pooled_helper(&self, slot: usize) -> Option<(usize, u32)> {
+        let lease = self.leases.get(slot)?.as_ref()?;
+        let tid = self.slots[slot].id;
+        let below = (1u64 << lease.index()) - 1;
+        (tid != 0).then_some(((super::channel::THREAD_POOL_MASK & below).count_ones() as usize, tid))
+    }
+
     pub fn live_mask(&self) -> usize {
         self.slots
             .iter()
@@ -329,6 +358,7 @@ impl Threads {
         if self.active != 0 || self.slots[1..].iter().any(|t| t.syscall.waiting_slot().is_some()) {
             return false;
         }
+        for lease in &mut self.leases[1..] { *lease = None; }
         for thread in &mut self.slots[1..] {
             if thread.id != 0 { *thread = Thread::empty(); }
         }
@@ -351,7 +381,10 @@ impl Threads {
     }
 
     pub fn retire_group(&mut self) {
-        for t in &mut self.slots {
+        for (t, lease) in self.slots.iter_mut().zip(&mut self.leases) {
+            if let Some(lease) = lease.take() {
+                if !t.syscall.drain_on_exit() { lease.defer(); }
+            }
             t.id = 0;
         }
     }
@@ -367,6 +400,14 @@ impl Threads {
         regs: &mut Registers,
     ) -> Option<bool> {
         self.active = slot;
+        if let Some((endpoint, pid)) = self.pending_inheritance {
+            // Freeze both sides of fork until the socket service takes its
+            // snapshot. Either process could immediately close fds or fork again.
+            let installed = super::memory::socket_endpoint(endpoint)?.peer.inherited_pid
+                .load(core::sync::atomic::Ordering::Acquire);
+            if installed < pid { return Some(false); }
+            self.pending_inheritance = None;
+        }
         let t = &mut self.slots[slot];
         if t.id == 0 {
             return Some(false);
@@ -404,6 +445,7 @@ impl Threads {
             let Some(stack) = stack.filter(|sp| ram.user_range(*sp as usize, 8, true)
                 && ram.executable_address(signal.handler) && ram.executable_address(signal.restorer)) else {
                 t.id = 0;
+                self.leases[slot] = None;
                 return Some(false);
             };
             ram.write(stack as usize, &signal.restorer.to_le_bytes()).then_some(())?;
@@ -509,7 +551,17 @@ impl Threads {
                     return Some(EAGAIN);
                 };
                 let process_id = read64(ram, super::memory::process_ids_slot(self.active)) as u32;
-                let id = if self.slots[0].syscall.endpoint_slot() >= super::channel::worker_mailbox(0) {
+                // Leaders have dedicated endpoints. Only helper threads compete
+                // for the workload's bounded set of VMCS/mailbox pairs.
+                let leader = self.slots[0].syscall.endpoint_slot();
+                let lease = if super::channel::WORKER_VMS != 0 && i != 0 && (leader == 2 ||
+                    leader == super::channel::core_thread_mailbox(0) || leader >= super::channel::worker_mailbox(0)) {
+                    HELPERS.reclaim(|slot| super::memory::socket_endpoint(slot).is_some_and(|mail|
+                        mail.try_receive(&mut []) != super::channel::Received::Empty));
+                    let Some(lease) = HELPERS.acquire() else { return Some(EAGAIN); };
+                    Some(lease)
+                } else { None };
+                let id = if lease.is_some() || leader >= super::channel::worker_mailbox(0) {
                     worker_pid()?
                 } else { self.next_id.max(process_id.checked_add(1)?) };
                 self.next_id = id.checked_add(1)?;
@@ -533,7 +585,7 @@ impl Threads {
                     regs: child,
                     state,
                     syscall: self.slots[self.active].syscall.child(
-                        if super::channel::EXEC_THREADS > 2 && self.slots[0].syscall.endpoint_slot() == 2 {
+                        if let Some(lease) = &lease { lease.index() } else if super::channel::EXEC_THREADS > 2 && self.slots[0].syscall.endpoint_slot() == 2 {
                             super::channel::exec_thread_mailbox(i)
                         } else if super::channel::CORE_THREADS > 1 && self.slots[0].syscall.endpoint_slot() == super::channel::THREAD_SLOTS - 1 {
                             super::channel::core_thread_mailbox(i)
@@ -543,6 +595,7 @@ impl Threads {
                             super::channel::worker_helper_mailbox(worker)?
                         } else { i }),
                 };
+                self.leases[i] = lease;
                 self.slots[i].syscall.publish_file_table()?;
                 ram.write(c as usize, &id.to_ne_bytes());
                 u64::from(id)
@@ -626,6 +679,7 @@ impl Threads {
                 // Before adding asynchronous retirement, invalidate or drain in-flight
                 // requests and late replies before assigning this mailbox to a new thread.
                 self.slots[self.active].id = 0;
+                self.leases[self.active] = None;
                 0
             }
             _ => return None,

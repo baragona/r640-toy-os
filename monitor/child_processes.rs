@@ -9,6 +9,7 @@ enum State {
 }
 #[derive(Clone, Copy)]
 struct Child {
+    execution_slot: usize,
     pid: i32,
     state: State,
 }
@@ -38,21 +39,24 @@ impl<const N: usize> Children<N> {
     pub const fn new() -> Self { Self { slots: [None; N] } }
 
     pub fn start(&mut self, slot: usize, pid: i32) -> Option<()> {
-        if pid <= 0 || self.slots.iter().flatten().any(|child| child.pid == pid) {
-            return None;
-        }
-        let entry = self.slots.get_mut(slot)?;
-        if entry.is_some() { return None; }
-        *entry = Some(Child { pid, state: State::Running });
+        if slot >= N || pid <= 0 || self.contains(pid) || self.running_pid(slot).is_some() { return None; }
+        let entry = self.slots.iter_mut().find(|entry| entry.is_none())?;
+        *entry = Some(Child { execution_slot: slot, pid, state: State::Running });
         Some(())
     }
 
-    pub fn pid_at(&self, slot: usize) -> Option<i32> {
-        Some(self.slots.get(slot)?.as_ref()?.pid)
+    pub fn contains(&self, pid: i32) -> bool {
+        self.slots.iter().flatten().any(|child| child.pid == pid)
+    }
+
+    pub fn running_pid(&self, slot: usize) -> Option<i32> {
+        self.slots.iter().flatten()
+            .find(|child| child.execution_slot == slot && child.state == State::Running)
+            .map(|child| child.pid)
     }
 
     pub fn start_available(&mut self, pid: i32) -> Option<usize> {
-        let slot = self.slots.iter().position(Option::is_none)?;
+        let slot = (0..N).find(|&slot| self.running_pid(slot).is_none())?;
         self.start(slot, pid)?;
         Some(slot)
     }
@@ -62,8 +66,7 @@ impl<const N: usize> Children<N> {
     }
 
     pub fn terminated(&mut self, slot: usize, termination: Termination) -> Option<()> {
-        let child = self.slots.get_mut(slot)?.as_mut()?;
-        if child.state != State::Running { return None; }
+        let child = self.slots.iter_mut().flatten().find(|c| c.execution_slot == slot && c.state == State::Running)?;
         child.state = State::Exited(match termination { Termination::Exit(code) => i32::from(code) << 8, Termination::Signal(sig) => sig as i32 });
         Some(())
     }
@@ -119,9 +122,22 @@ fn parent_reaps_a_faulted_child_by_signal_and_can_reuse_the_slot() {
 fn killed_child_is_visible_until_wait_collects_its_signal() {
     let mut children = Children::<1>::new();
     children.start(0, 19).unwrap();
-    assert_eq!(children.pid_at(0), Some(19));
+    assert!(children.contains(19));
     children.terminated(0, Termination::Signal(FatalSignal::Killed)).unwrap();
-    assert_eq!(children.pid_at(0), Some(19));
+    assert!(children.contains(19));
     assert_eq!(children.try_wait(19, |status| status == 9), 19);
-    assert_eq!(children.pid_at(0), None);
+    assert!(!children.contains(19));
+}
+
+#[test]
+fn replacing_an_unreaped_child_keeps_both_wait_statuses() {
+    let mut children = Children::<2>::new();
+    children.start(0, 10).unwrap();
+    children.terminated(0, Termination::Signal(FatalSignal::Killed)).unwrap();
+    children.start(0, 11).unwrap();
+    assert_eq!(children.running_pid(0), Some(11));
+    assert!(children.contains(10));
+    children.exited(0, 13).unwrap();
+    assert_eq!(children.try_wait(11, |status| status == 13 << 8), 11);
+    assert_eq!(children.try_wait(10, |status| status == 9), 10);
 }

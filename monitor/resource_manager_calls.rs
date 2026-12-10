@@ -53,4 +53,4 @@ pub const FREE_MEMORY_BANK: u32 = 0x4000_8c00;
 pub const CANCEL_MEMORY: u32 = 0x4000_8b00;
 
 // Worker schedule handles occupy a separate range from the five original namespaces.
-pub const WORKER_SCHEDULE: u32 = 128;
+pub const WORKER_SCHEDULE: u32 = 160;

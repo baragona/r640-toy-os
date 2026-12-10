@@ -30,14 +30,17 @@ SECTIONS {
            REQUEST_PAGE == ipc_base + 2 * 4096 && RESPONSE_PAGE == ipc_base + 3 * 4096 &&
            WEB_REQUEST == ipc_base + 4 * 4096 && WEB_RESPONSE == ipc_base + 5 * 4096 && SOCKET_CALL == ipc_base + 6 * 4096 && SOCKET_RETURN == SOCKET_CALL + socket_endpoints * 4096 && SIZEOF(.ipc) == (6 + 2 * socket_endpoints) * 4096, "IPC page layout mismatch")
     report_base = ipc_base == 0x132000 ? 0x1d0000 : ipc_base + SIZEOF(.ipc);
-    . = 0x180000;
+    dma_base = ipc_base + SIZEOF(.ipc) > 0x180000 ? 0x190000 : 0x180000;
+    blocks_base = dma_base == 0x190000 ? report_base + 4096 : 0x180000;
+    ASSERT(ipc_base + SIZEOF(.ipc) <= dma_base, "IPC overlaps DMA")
+    . = dma_base;
     .dma (NOLOAD) : { *(.dma.rx_ring) rx_ring_end = .; *(.dma.tx_ring) tx_ring_end = .;
         . = ALIGN(4096); rx_start = .; *(.dma.rx)
         tx_start = .; *(.dma.tx)
         . = ALIGN(4096); } :dma
-    ASSERT(SIZEOF(.dma) == 0 || (rx_ring_end == 0x180100 && tx_ring_end == 0x180200 && rx_start == 0x181000 && tx_start == 0x189000 && . == 0x191000), "unexpected I350 DMA layout")
+    ASSERT(SIZEOF(.dma) == 0 || (rx_ring_end == dma_base + 0x100 && tx_ring_end == dma_base + 0x200 && rx_start == dma_base + 0x1000 && tx_start == dma_base + 0x9000 && . == dma_base + 0x11000), "unexpected I350 DMA layout")
     ASSERT(. <= 0x1c0000, "DMA pool overlaps guest stack")
-    .temporary_blocks 0x180000 (NOLOAD) : { *(.temporary_blocks) } :blocks
+    .temporary_blocks blocks_base (NOLOAD) : { *(.temporary_blocks) } :blocks
     ASSERT(SIZEOF(.temporary_blocks) <= 0x20000, "temporary storage overlaps database storage")
     .kernel_files 0x1a0000 (NOLOAD) : { *(.kernel_files) } :files
     ASSERT(SIZEOF(.kernel_files) <= 0x20000, "kernel files overlap grant window")
