@@ -1389,12 +1389,12 @@ fn step(
             return Some(());
         }
     }
-    if ring3 && role == Role::Linux && reason == 48 && {
+    if ring3 && matches!(role, Role::Linux | Role::Worker(_)) && reason == 48 && {
         let address = vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)? as usize;
         let access = vmx::read(vmcs_fields::EXIT_QUALIFICATION)?;
         threads.wait(|_| {
-            let handled = ram.code_fault(address, access);
-            if handled { check_tables(LINUX_ID); }
+            let handled = if role == Role::Linux { ram.code_fault(address, access) } else { ram.seal_callback(address, access) };
+            if handled { check_tables(vm_index(id)); }
             handled
         })
     } {

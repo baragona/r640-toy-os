@@ -357,6 +357,11 @@ impl Process {
                 gpr[0] = result.err().map_or(0, |e| (-i64::from(e)) as u64);
                 return Some(true);
             }
+            9 if a == 0 && b == super::memory::PAGE as u64 && c == 7 && gpr[9] == 0x22
+                && gpr[7] as i32 == -1 && gpr[8] == 0 => {
+                gpr[0] = ram.stage_callback().map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
+                return Some(true);
+            }
             9 if gpr[9] == 0x21 && gpr[7] as i32 == -1 && gpr[8] == 0 => {
                 gpr[0] = ram.map_shared(b as usize, c).map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
                 return Some(true);

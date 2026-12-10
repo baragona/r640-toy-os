@@ -1144,4 +1144,25 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     assert!(!RAM.user_range(STACK_TOP, 1, true));
     assert_eq!(RAM.map_shared(PAGE, 3), Err(22));
     ept.check_isolation(&RAM, role);
+    let loader = b"/lib64/ld-linux-x86-64.so.2";
+    if !memory::workload::FILES.iter().any(|(name, _)| name.as_bytes() == loader) { return; }
+    elf[56..58].copy_from_slice(&3u16.to_le_bytes());
+    let interp = &mut elf[176..232];
+    interp[..4].copy_from_slice(&3u32.to_le_bytes());
+    interp[8..16].copy_from_slice(&256u64.to_le_bytes());
+    interp[32..40].copy_from_slice(&(loader.len() as u64 + 1).to_le_bytes());
+    elf[256..256 + loader.len()].copy_from_slice(loader);
+    ept.reload_process(&RAM, role, &elf).unwrap();
+    let page = RAM.stage_callback().unwrap();
+    let alias = page + memory::LINUX_END;
+    assert_eq!((ept.permissions(page), ept.permissions(alias)), (3, 0));
+    assert!(!RAM.seal_callback(page, 2));
+    assert!(!RAM.seal_callback(page - PAGE, 4));
+    assert!(RAM.seal_callback(page + 3, 4));
+    assert_eq!((ept.permissions(page), ept.permissions(alias)), (1, 5));
+    assert!(!RAM.user_range(page, 1, true));
+    ept.check_isolation(&RAM, role);
+    RAM.change_anonymous(page, PAGE, None).unwrap();
+    assert_eq!(ept.permissions(alias), 0);
+    assert!(!RAM.seal_callback(page, 4));
 }

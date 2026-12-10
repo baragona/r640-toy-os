@@ -434,7 +434,7 @@ impl Ram {
         for addr in pages {
             let index = addr / PAGE;
             let flags = self.1[index].load(Relaxed);
-            let perms = flags & !ANONYMOUS;
+            let perms = flags & !(ANONYMOUS | CALLBACK_STAGING);
             let file_exec = flags == (ANONYMOUS | EXEC as u8 | READ as u8);
             let pte = match perms {
                 0 => GuestPage::Absent,
@@ -574,6 +574,24 @@ impl Ram {
     }
     pub fn map_shared(&self, len: usize, prot: u64) -> Result<usize, i32> {
         self.shared().ok_or(22)?.allocate(self, len, prot)
+    }
+    // A private foreign-function callback is initialized as data. Its first
+    // instruction fetch seals that page through the same EPT views as ELF code.
+    pub fn stage_callback(&self) -> Result<usize, i32> {
+        if !self.low_elf() || !self.has_file_views() { return Err(22); }
+        let page = self.map_anonymous(PAGE, 3)?;
+        self.1[page / PAGE].fetch_or(CALLBACK_STAGING, Relaxed);
+        Ok(page)
+    }
+    pub(super) fn seal_callback(&self, physical: usize, access: u64) -> bool {
+        if access & 7 != 4 { return false; }
+        let page = physical & !(PAGE - 1);
+        if self.1.get(page / PAGE).map(|flags| flags.load(Relaxed)) != Some(ANONYMOUS | CALLBACK_STAGING | 3) { return false; }
+        let (Some(views), Some(frame)) = (self.file_views(), OwnedPage::ram(self, page)) else { return false };
+        views.protect(page, frame, true);
+        self.anon_protection(page, 5);
+        self.mapping_changed();
+        true
     }
     pub fn map_anonymous(&self, len: usize, prot: u8) -> Result<usize, i32> {
         if !matches!(prot, 0 | 1 | 3) { return Err(22); }
@@ -810,6 +828,7 @@ pub struct Ept {
     #[cfg(test)]
     shared_bank: Option<&'static shared_anonymous::Mappings>,
 }
+const CALLBACK_STAGING: u8 = 16;
 const ANONYMOUS: u8 = 8; // Software ownership bit, never copied into an EPT entry.
 const READ: u64 = 1;
 const WRITE: u64 = 2;
