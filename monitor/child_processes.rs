@@ -13,6 +13,24 @@ struct Child {
     state: State,
 }
 
+#[derive(Clone, Copy)]
+pub enum Termination {
+    Exit(u8),
+    Signal(FatalSignal),
+}
+#[derive(Clone, Copy)]
+pub enum FatalSignal { IllegalInstruction = 4, Arithmetic = 8, SegmentationFault = 11 }
+impl FatalSignal {
+    pub fn from_exception(vector: u8) -> Option<Self> {
+        match vector {
+            0 | 16 | 19 => Some(Self::Arithmetic),
+            6 => Some(Self::IllegalInstruction),
+            12..=14 => Some(Self::SegmentationFault),
+            _ => None,
+        }
+    }
+}
+
 pub struct Children<const N: usize> {
     slots: [Option<Child>; N],
 }
@@ -36,9 +54,13 @@ impl<const N: usize> Children<N> {
     }
 
     pub fn exited(&mut self, slot: usize, status: u8) -> Option<()> {
+        self.terminated(slot, Termination::Exit(status))
+    }
+
+    pub fn terminated(&mut self, slot: usize, termination: Termination) -> Option<()> {
         let child = self.slots.get_mut(slot)?.as_mut()?;
         if child.state != State::Running { return None; }
-        child.state = State::Exited(i32::from(status) << 8);
+        child.state = State::Exited(match termination { Termination::Exit(code) => i32::from(code) << 8, Termination::Signal(sig) => sig as i32 });
         Some(())
     }
 
@@ -76,4 +98,15 @@ fn wait_distinguishes_running_missing_and_reapable_children() {
     assert_eq!(children.try_wait(-1, |status| status == 42 << 8), 3);
     assert_eq!(children.try_wait(3, |_| unreachable!()), -10);
     assert_eq!(children.start(1, 4), Some(()));
+}
+
+#[test]
+fn parent_reaps_a_faulted_child_by_signal_and_can_reuse_the_slot() {
+    let mut children = Children::<1>::new();
+    children.start(0, 11).unwrap();
+    let sig = FatalSignal::from_exception(13).unwrap();
+    children.terminated(0, Termination::Signal(sig)).unwrap();
+    assert_eq!(children.try_wait(11, |status| status == 11), 11);
+    children.start(0, 12).unwrap();
+    assert_eq!(children.try_wait(12, |_| false), 0);
 }

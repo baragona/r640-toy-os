@@ -99,6 +99,19 @@ fn worker_report(worker: usize) -> usize {
     channel::TEST_REPORT + channel::REPORT_WORKERS + worker * channel::WORKER_REPORT_SIZE
 }
 // Preserve terminations when Passenger reuses a short-lived helper's VM slot.
+fn publish_worker_termination(id: usize, worker: usize, status: super::threads::Termination) -> Option<()> {
+    let parent = match Role::worker_parent(worker) {
+        Role::Linux => &THREADS,
+        Role::Worker(index) => &WORKER_THREADS[index],
+        _ => &FORK_THREADS,
+    };
+    parent.wait(|group| {
+        ADMISSION[id].set_context_ready(false);
+        memory::socket_endpoint(channel::worker_mailbox(worker))?.own.fork_generation.store(0, core::sync::atomic::Ordering::Release);
+        group.worker_terminated(worker, status)
+    })
+}
+
 fn report_exit(role: Role, fault: bool, code: u32, rip: u64) {
     if !DIAGNOSTIC { return; }
     let source = match role {
@@ -1244,6 +1257,15 @@ fn step(
             if !alive { report_exit(role, false, u32::from(arg as u8), 0); }
             if DIAGNOSTIC {
                 if let Role::Worker(worker) = role {
+                    static SEQUENCE: [AtomicU64; channel::WORKER_VMS] = [const { AtomicU64::new(0) }; channel::WORKER_VMS];
+                    let seq = SEQUENCE[worker].fetch_add(1, Relaxed);
+                    let result = cpu.regs.gpr[0] as i64;
+                    // Record only the syscall number and an immediate errno, never guest arguments or result pointers.
+                    let errno = if (-4095..0).contains(&result) { (-result) as u64 } else { 0 };
+                    let record = ((seq + 1) << 32) | (errno << 16) | (nr & 0xffff);
+                    let offset = channel::REPORT_WORKER_CALLS + worker * channel::WORKER_CALL_BYTES
+                        + (seq as usize % (channel::WORKER_CALL_BYTES / 8)) * 8;
+                    RAM[1].write(channel::TEST_REPORT + offset, &record.to_le_bytes());
                     RAM[1].write(worker_report(worker) + 8, &nr.to_le_bytes());
                     RAM[1].write(worker_report(worker) + 16, &cpu.regs.gpr[0].to_le_bytes());
                 }
@@ -1264,16 +1286,7 @@ fn step(
             if let Role::Worker(worker) = role {
                 if !alive {
                     drop(_exclusive);
-                    let parent = match Role::worker_parent(worker) {
-                        Role::Linux => &THREADS,
-                        Role::Worker(index) => &WORKER_THREADS[index],
-                        _ => &FORK_THREADS,
-                    };
-                    parent.wait(|group| {
-                        ADMISSION[id].set_context_ready(false);
-                        memory::socket_endpoint(channel::worker_mailbox(worker))?.own.fork_generation.store(0, core::sync::atomic::Ordering::Release);
-                        group.worker_exited(worker, arg as u8)
-                    })?;
+                    publish_worker_termination(id, worker, super::threads::Termination::Exit(arg as u8))?;
                     return Some(());
                 }
             }
@@ -1510,6 +1523,32 @@ fn step(
                 channel::TEST_REPORT + 24,
                 &vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?.to_le_bytes(),
             );
+        }
+        if let Role::Worker(worker) = role {
+            if ring3 && reason == 0 {
+                let info = vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?;
+                if info & 0x8000_0700 == 0x8000_0300 {
+                    if let Some(signal) = super::threads::FatalSignal::from_exception(info as u8) {
+                        // The worker's queue claim serializes its leader and helper. Reuse
+                        // only a lone leader with no outstanding IPC and no child workers.
+                        // Otherwise retain its occupied thread slots until reset.
+                        let reusable = threads.wait(|group| {
+                            let reusable = slot == 0 && group.live_mask() == 1 && group.syscall().waiting_slot().is_none()
+                                && !(0..channel::WORKER_VMS).any(|n| Role::worker_parent(n) == role);
+                            if reusable {
+                                cpu.spin_reply = None;
+                                group.retire_group();
+                                ram.release_shared();
+                            }
+                            reusable
+                        });
+                        drop(_exclusive);
+                        publish_worker_termination(id, worker, super::threads::Termination::Signal(signal))?;
+                        cpu.alive = reusable;
+                        return Some(());
+                    }
+                }
+            }
         }
         // A privilege failure or unsupported exit retires only this guest.
         if option_env!("APP_FAULT_TEST") == Some("1") && role == Role::App && ring3 && reason == 48

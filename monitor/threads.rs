@@ -7,6 +7,7 @@ use super::{
 
 #[path = "child_processes.rs"]
 mod child_processes;
+pub(super) use child_processes::{FatalSignal, Termination};
 use super::channel::MAX_THREAD_CONTEXTS as MAX_THREADS;
 const EFAULT: u64 = (-14i64) as u64;
 const EINVAL: u64 = (-22i64) as u64;
@@ -251,8 +252,8 @@ impl Threads {
         Some(parent.pid)
     }
 
-    pub fn worker_exited(&mut self, index: usize, status: u8) -> Option<()> {
-        self.children.exited(ForkTarget::Worker(index).wait_slot(), status)
+    pub fn worker_terminated(&mut self, index: usize, status: Termination) -> Option<()> {
+        self.children.terminated(ForkTarget::Worker(index).wait_slot(), status)
     }
 
     pub fn child_exited(&mut self, status: u8) {
