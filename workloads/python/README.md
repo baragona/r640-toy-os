@@ -229,3 +229,12 @@ shared helper-thread budget. With `LINUX_CORE_THREADS=17` and
 `LINUX_EXEC_THREADS=6`, it can be raised to 40. Each worker can then
 hold up to 32 contexts including its leader. Set `LINUX_WORKER_VCPUS=2`
 to schedule those threads on two vCPUs per worker. The default is one.
+
+On an R640 with the 40-helper, two-vCPU configuration, one Django worker
+started and joined eight event-blocked threads twice while a second worker
+served a database-backed HTTP request. The first worker then started 20
+threads, hit the workload limit, joined one, and started a replacement.
+In three further requests, 20 threads in the same process each computed a
+verified digest and reported their vCPU through Linux `getcpu`. Both
+vCPUs ran threads in each request. An earlier repeat returned HTTP 502.
+Its cause is unknown.
