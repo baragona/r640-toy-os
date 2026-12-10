@@ -9,7 +9,7 @@ PHDRS {
     files PT_LOAD FLAGS(6);
 }
 SECTIONS {
-    .library 0x20000 : { KEEP(*(.python_library)) } :library
+    .library 0x20000 : { KEEP(*(.python_library)) INCLUDE early_rodata.ld } :library
     ASSERT(. <= 0x100000, "Python library overlaps guest entry")
     . = 0x100000;
     .text : { KEEP(*(.entry)) *(.text .text.*)
