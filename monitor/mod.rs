@@ -15,6 +15,7 @@ mod jit;
 mod linux_syscalls;
 mod lock;
 mod memory;
+pub(crate) use memory::reserve_worker_banks;
 mod exec_arguments;
 mod page;
 mod package;

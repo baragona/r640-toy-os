@@ -84,7 +84,7 @@ pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
 pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
 pub const LINUX_END: usize = if shim_syscalls::LARGE_PREFORK {
     assert!(super::channel::PREFORK);
-    448 << 20
+    if shim_syscalls::WORKER_POOL_384 { 384 << 20 } else { 448 << 20 }
 } else if NODE || super::channel::PREFORK || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
     128 << 20
 } else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
@@ -155,11 +155,25 @@ impl FileViews {
         true
     }
 }
+// Large Passenger pools exceed the EFI image's 32-bit size field.
+const FIRMWARE_BANKS: bool = shim_syscalls::LARGE_PREFORK && super::channel::WORKER_VMS != 0;
+const STATIC_BANK_BYTES: usize = if FIRMWARE_BANKS { 0 } else { LINUX_END - BANK_BASE };
+#[cfg(not(test))]
+pub(crate) fn reserve_worker_banks(mut allocate: impl FnMut(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
+    if FIRMWARE_BANKS {
+        for bank in &BANKS {
+            let bytes = allocate(LINUX_END - BANK_BASE)?;
+            if bytes.len() != LINUX_END - BANK_BASE || bytes.as_ptr() as usize % PAGE != 0 { return None; }
+            bank.8.wait(|slot| if slot.is_some() { None } else { *slot = Some(bytes); Some(()) })?;
+        }
+    }
+    Some(())
+}
 #[cfg(test)]
 mod test_backing;
 #[repr(C, align(4096))]
 pub struct LinuxPages(
-    #[cfg(not(test))] [AtomicU8; LINUX_END - BANK_BASE],
+    #[cfg(not(test))] [AtomicU8; STATIC_BANK_BYTES],
     #[cfg(test)] test_backing::TestBacking,
     [AtomicU8; JIT_BYTES],
     AtomicUsize,
@@ -168,13 +182,19 @@ pub struct LinuxPages(
     file_mappings::FileMappings,
     [shared_anonymous::Mappings; super::channel::PREFORK as usize],
     AtomicBool, // fixed executable owns the normally shared low range
+    #[cfg(not(test))] super::lock::Lock<Option<&'static [AtomicU8]>>,
 );
 const _: () = assert!(core::mem::offset_of!(LinuxPages, 1) % PAGE == 0);
 impl LinuxPages {
+    fn bytes(&self) -> Option<&[AtomicU8]> {
+        #[cfg(not(test))]
+        if FIRMWARE_BANKS { return self.8.wait(|slot| *slot); }
+        Some(&self.0[..])
+    }
     pub const fn new() -> Self {
         Self(
             #[cfg(not(test))]
-            [const { AtomicU8::new(0) }; LINUX_END - BANK_BASE],
+            [const { AtomicU8::new(0) }; STATIC_BANK_BYTES],
             #[cfg(test)]
             test_backing::TestBacking::new(),
             [const { AtomicU8::new(0) }; JIT_BYTES],
@@ -184,6 +204,7 @@ impl LinuxPages {
             file_mappings::FileMappings::new(),
             [const { shared_anonymous::Mappings::empty() }; super::channel::PREFORK as usize],
             AtomicBool::new(false),
+            #[cfg(not(test))] super::lock::Lock::new(None),
         )
     }
 }
@@ -383,7 +404,7 @@ impl Ram {
         let (backing, start) = if addr < STACK_TOP {
             (&self.0[..], addr)
         } else {
-            (&self.high()?.0[..], addr.checked_sub(BANK_BASE)?)
+            (self.high()?.bytes()?, addr.checked_sub(BANK_BASE)?)
         };
         backing.get(start..start.checked_add(len)?)
     }
@@ -866,7 +887,7 @@ impl Ept {
                 for byte in page { byte.store(0, Relaxed); }
             }
         }
-        for byte in bank.0.iter() { byte.store(0, Relaxed); }
+        for byte in bank.bytes()?.iter() { byte.store(0, Relaxed); }
         for (index, slot) in self.ram.iter().flat_map(|table| &table.0).enumerate() {
             if !grants.contains(&index) {
                 slot.set(EptLeaf::EMPTY);

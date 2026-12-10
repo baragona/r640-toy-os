@@ -15,7 +15,7 @@ mod monitor;
 mod smp;
 mod ticks;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use core::ptr::{null, null_mut};
 use uefi_raw::{
@@ -27,12 +27,12 @@ use uefi_raw::{
 struct Tables {
     root: [AtomicU64; 512],
     pointers: [AtomicU64; 512],
-    directories: [[AtomicU64; 512]; 8],
+    directories: [[AtomicU64; 512]; 32],
 }
 static TABLES: Tables = Tables {
     root: [const { AtomicU64::new(0) }; 512],
     pointers: [const { AtomicU64::new(0) }; 512],
-    directories: [const { [const { AtomicU64::new(0) }; 512] }; 8],
+    directories: [const { [const { AtomicU64::new(0) }; 512] }; 32],
 };
 
 impl Tables {
@@ -112,6 +112,25 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
             return Status::UNSUPPORTED;
         }
     }
+    if monitor::reserve_worker_banks(|len| {
+        use uefi_raw::table::boot::{AllocateType, MemoryType};
+        const PAGE: usize = 4096;
+        let mut address = (1u64 << 39) - 1;
+        if len == 0 || len % PAGE != 0 { return None; }
+        // SAFETY: boot services are live. The output receives a fresh, exclusive allocation.
+        let status = unsafe { (services.allocate_pages)(AllocateType::MAX_ADDRESS, MemoryType::LOADER_DATA, len / PAGE, &mut address) };
+        if status != Status::SUCCESS || address == 0 || address % PAGE as u64 != 0 { return None; }
+        let end = address.checked_add(len as u64)?;
+        if end > 1 << 39 { return None; }
+        for index in (address as usize >> 30)..=((end as usize - 1) >> 30) {
+            tables.map_gib(index, &mut next)?;
+        }
+        let base = address as *mut AtomicU8;
+        // SAFETY: this entire allocation belongs to this bank. Zero initializes every AtomicU8 before publication.
+        unsafe { base.write_bytes(0, len) };
+        // SAFETY: the mapped, initialized bank is permanently reserved and has no other Rust references.
+        Some(unsafe { core::slice::from_raw_parts_mut(base, len) })
+    }).is_none() { return Status::OUT_OF_RESOURCES; }
     tables.root[0].store(tables.pointers.as_ptr() as u64 | 3, Relaxed);
     if let Err(status) = boot.prepare() {
         return status;

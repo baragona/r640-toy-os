@@ -19,12 +19,13 @@ pub const LARGE_PREFORK: bool = match option_env!("LINUX_PREFORK_MIB") {
     None => false,
     Some(value) => match value.as_bytes() {
         b"128" => false,
-        b"448" => true,
+        b"384" | b"448" => true,
         _ => panic!("unsupported prefork memory size"),
     }
 };
 // Leave room below the shim for one leaf table per 2 MiB of workload memory.
-pub const SHIM_ENTRY: usize = if LARGE_PREFORK { 0xe8000 } else { 0x80000 };
+pub const WORKER_POOL_384: bool = matches!(option_env!("LINUX_PREFORK_MIB"), Some(s) if matches!(s.as_bytes(), b"384"));
+pub const SHIM_ENTRY: usize = if WORKER_POOL_384 { 0xc8000 } else if LARGE_PREFORK { 0xe8000 } else { 0x80000 };
 // Move the signal page past the extra pairs of trap-stack and guard pages.
 const EXTRA_TRAP_PAGES: usize = if matches!(option_env!("LINUX_CORE_THREADS"), Some(s) if matches!(s.as_bytes(), b"15")) { 22 } else { match option_env!("LINUX_EXEC_THREADS") {
     Some(n) => match n.as_bytes() { b"5" => 2, b"6" => 4, _ => 0 },
