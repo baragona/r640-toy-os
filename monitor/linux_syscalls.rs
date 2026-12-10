@@ -124,7 +124,7 @@ impl Process {
     }
     pub fn select_file_table(&mut self, table: usize) -> Option<()> {
         let mailbox = socket_endpoint(self.slot)?;
-        socket_endpoint(table)?;
+        if table >= super::channel::PROCESS_TABLES { return None; }
         if self.pending.is_some() { return None; }
         self.file_table = table;
         mailbox.own.file_table.store(table as u8, core::sync::atomic::Ordering::Release);

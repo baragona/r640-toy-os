@@ -230,6 +230,28 @@ fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets, slot: usize) 
     worker.file_table.store(0, Relaxed);
 }
 
+fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
+    use abi::*;
+    use link::channel::{worker_mailbox, worker_table, SUBPROCESS_TABLE};
+    let parent = SUBPROCESS_TABLE;
+    let (result, descriptors) = request(service, parent, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(result, 0);
+    let reader = u32::from_le_bytes(descriptors[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(descriptors[4..].try_into().unwrap()) as u64;
+    for worker in [1, 2] {
+        let page = &link::SOCKET_CALL[worker_mailbox(worker)];
+        page.file_table.store(worker_table(worker) as u8, Relaxed);
+        page.fork_generation.store(100 + worker as u32, std::sync::atomic::Ordering::Release);
+    }
+    assert_eq!(request(service, parent, [CLOSE, writer, 0, 0], &[]).0, 0);
+    link::SOCKET_CALL[worker_mailbox(1)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, worker_mailbox(2), [WRITE, writer, 0, 1], b"w").0, 1);
+    assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]), (1, b"w".to_vec()));
+    link::SOCKET_CALL[worker_mailbox(2)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]).0, 0);
+    assert_eq!(request(service, parent, [CLOSE, reader, 0, 0], &[]).0, 0);
+}
+
 fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     let [high, low] = sockets::LISTEN_PORT.to_be_bytes();
     let address = [2, 0, high, low, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -327,7 +349,8 @@ fn socket_packets_and_ethernet_frames() {
         .unwrap_or(16_000);
     assert!(rounds >= 256);
     let mut random = Random(seed);
-    let mut service = sockets::Sockets::new();
+    let blocked_writes = sockets::BlockedWrites::new();
+    let mut service = sockets::Sockets::new(&blocked_writes);
     let mut output = [0; link::channel::FRAME_CAPACITY];
     let mut input = [0; link::channel::FRAME_CAPACITY];
     let mut packet = [0; abi::HEADER + abi::LIMIT];
@@ -336,6 +359,7 @@ fn socket_packets_and_ethernet_frames() {
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
     blocking_pipe_read_waits_for_data(&mut service);
+    if link::channel::WORKER_VMS == 3 { worker_processes_share_inherited_pipe(&mut service); }
     if link::channel::PREFORK {
         console_duplicates_belong_to_each_process(&mut service);
         pipe_can_replace_closed_stderr(&mut service);
@@ -420,7 +444,7 @@ fn socket_packets_and_ethernet_frames() {
                 client.receive(&mut reply);
                 client.own.monotonic_ms.store(0, Relaxed);
             }
-            service = sockets::Sockets::new();
+            service = sockets::Sockets::new(&blocked_writes);
             seed_stream(&mut service, &mac);
         }
         let slot = round % THREAD_SLOTS;

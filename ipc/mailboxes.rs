@@ -17,9 +17,15 @@ pub const BASE: usize = if CORE_THREADS > 1 { 0x140000 } else { 0x160000 };
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
+// Nginx master and worker, watchdog, Passenger core and two WSGI workers.
+pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 6 } else { THREAD_SLOTS };
+const _: () = assert!(PROCESS_TABLES <= u8::BITS as usize);
 pub const MAX_THREAD_CONTEXTS: usize = if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
 const EXEC_ENDPOINTS: usize = if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
-pub const SOCKET_ENDPOINTS: usize = EXEC_ENDPOINTS + CORE_THREADS - 1;
+pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 3 } else { 0 };
+pub const fn worker_mailbox(worker: usize) -> usize { EXEC_ENDPOINTS + CORE_THREADS - 1 + worker }
+pub const fn worker_table(worker: usize) -> usize { if worker == 0 { 1 } else { worker + 3 } }
+pub const SOCKET_ENDPOINTS: usize = worker_mailbox(WORKER_VMS);
 pub const fn core_thread_mailbox(slot: usize) -> usize {
     assert!(slot < CORE_THREADS);
     if slot == 0 { THREAD_SLOTS - 1 } else { EXEC_ENDPOINTS + slot - 1 }
@@ -65,6 +71,7 @@ pub enum Role {
     Linux,
     Shell,
     ForkChild,
+    Worker(usize),
     ExecChild,
     SqlWriter,
     SqlRecovery,
@@ -93,6 +100,7 @@ pub const SQL_RECOVERY_TEST: bool = (SQL_CONTENTION || matches!(option_env!("LIN
 impl Role {
     pub const fn primary_socket_slot(self) -> Option<usize> {
         match self {
+            Self::Worker(worker) => Some(worker_mailbox(worker)),
             Self::Linux => Some(0),
             Self::Shell | Self::SqlWriter | Self::ForkChild => Some(THREAD_SLOTS - 1),
             Self::SqlRecovery | Self::ExecChild => Some(2),
@@ -100,7 +108,7 @@ impl Role {
         }
     }
     pub fn linux_abi(self) -> bool {
-        matches!(self, Self::Linux | Self::Shell | Self::ForkChild | Self::ExecChild | Self::SqlWriter | Self::SqlRecovery)
+        matches!(self, Self::Linux | Self::Shell | Self::ForkChild | Self::Worker(_) | Self::ExecChild | Self::SqlWriter | Self::SqlRecovery)
     }
 }
 // Secondary threads in the primary Linux VM use their local slot as their
@@ -133,6 +141,12 @@ fn exec_thread_mailboxes_fit_the_image_and_do_not_overlap_other_processes() {
         let mailbox = core_thread_mailbox(slot);
         assert!(!used[mailbox]);
         used[mailbox] = true;
+    }
+    let mut tables = [false; PROCESS_TABLES];
+    for table in [0, SUBPROCESS_TABLE, THREAD_SLOTS - 1] { tables[table] = true; }
+    for worker in 0..WORKER_VMS {
+        assert!(!core::mem::replace(&mut used[worker_mailbox(worker)], true));
+        assert!(!core::mem::replace(&mut tables[worker_table(worker)], true));
     }
     assert!(TEST_REPORT + 4096 <= 0x180000); // DMA region in guest_layout.ld
 }
@@ -216,9 +230,9 @@ impl Direction {
 pub const PROC_MAPS_INDEX: usize = u32::MAX as usize - 1;
 pub const PACKAGE_FD: u64 = 24;
 const PACKAGE_SLOTS: usize = 8;
-const PACKAGE_DESCRIPTIONS: usize = PACKAGE_SLOTS * THREAD_SLOTS;
+const PACKAGE_DESCRIPTIONS: usize = PACKAGE_SLOTS * PROCESS_TABLES;
 pub struct PackageSlots {
-    handles: [[AtomicU8; PACKAGE_SLOTS]; THREAD_SLOTS],
+    handles: [[AtomicU8; PACKAGE_SLOTS]; PROCESS_TABLES],
     descriptions: [AtomicU64; PACKAGE_DESCRIPTIONS],
     references: [AtomicU32; PACKAGE_DESCRIPTIONS],
 }
@@ -230,7 +244,7 @@ pub struct PackageTable<'a> {
 impl PackageSlots {
     pub const fn new() -> Self {
         Self {
-            handles: [const { [const { AtomicU8::new(0) }; PACKAGE_SLOTS] }; THREAD_SLOTS],
+            handles: [const { [const { AtomicU8::new(0) }; PACKAGE_SLOTS] }; PROCESS_TABLES],
             descriptions: [const { AtomicU64::new(0) }; PACKAGE_DESCRIPTIONS],
             references: [const { AtomicU32::new(0) }; PACKAGE_DESCRIPTIONS],
         }

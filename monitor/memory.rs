@@ -177,7 +177,7 @@ impl LinuxPages {
     }
 }
 
-pub const MEMORY_BANKS: usize = 1 + (super::channel::SQL_RECOVERY_TEST || super::channel::EXEC_CHILD) as usize
+pub const MEMORY_BANKS: usize = super::channel::WORKER_VMS + 1 + (super::channel::SQL_RECOVERY_TEST || super::channel::EXEC_CHILD) as usize
     + (super::channel::SQL_RECOVERY_TEST || super::channel::PREFORK || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
 static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
@@ -837,7 +837,7 @@ impl Ept {
     /// reload leaves the process stopped. Device and kernel images are ineligible.
     pub(super) fn reload_process(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
         use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
-        if !super::channel::PREFORK || !matches!(role, Role::Linux | Role::ForkChild | Role::ExecChild) {
+        if !super::channel::PREFORK || !matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild) {
             return None;
         }
         let bank = ram.high()?;

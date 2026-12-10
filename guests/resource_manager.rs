@@ -66,6 +66,7 @@ pub fn run() -> ! {
     assert!(!(sql_test || exec) || scheduling_policy::VCPUS[0] > 0);
     assert!(!(sql_test || shell || fork_child) || scheduling_policy::VCPUS[3] > 0);
     let mut counts = [0; scheduling_policy::QUANTA.len()];
+    let mut linux_mask = 0;
     for (slot, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {
         let grant = __cpuid_count(abi::CAPACITY + slot as u32, 0);
         assert!(grant.eax != u32::MAX && grant.ebx != 0);
@@ -80,6 +81,7 @@ pub fn run() -> ! {
         // thread per VM. Other workloads use the configured scheduling policy.
         let count = if slot == 4 && sql_test { 1 } else { grant.eax.min(scheduling_policy::VCPUS[slot]) };
         counts[slot] = count;
+        if slot == 4 { linux_mask = mask; }
         for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum)] {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
@@ -174,6 +176,15 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::CREATE_VCPU + 4, slot).eax, u32::MAX);
         grant_reply(slot, 4, slot);
         assert_eq!(__cpuid_count(abi::RESUME + 4, slot).eax, 0);
+    }
+    for worker in 0..crate::link::channel::WORKER_VMS {
+        let schedule = abi::WORKER_SCHEDULE + worker as u32;
+        assert_eq!(__cpuid_count(abi::SET_AFFINITY + schedule, linux_mask).eax, 0);
+        assert_eq!(__cpuid_count(abi::SET_QUANTUM + schedule, scheduling_policy::QUANTA[4]).eax, 0);
+        reserve_bank(schedule);
+        create_suspended(schedule as u8, boot::MAIN, false);
+        grant_reply(crate::link::channel::worker_mailbox(worker) as u32, schedule, 0);
+        assert_eq!(__cpuid_count(abi::RESUME + schedule, 0).eax, 0);
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);
     #[cfg(linux_diagnostic)]

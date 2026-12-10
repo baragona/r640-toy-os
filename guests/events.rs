@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Process-local descriptors for the Linux event loop. The bounded tables
 // belong to the kernel sibling, which already owns file and socket state.
+use crate::link::channel::PROCESS_TABLES;
 pub const BASE: u64 = 32;
 // The Passenger watchdog keeps six pipe pairs alongside epoll, eventfd
 // and Unix sockets. The independently running Passenger core needs another
@@ -36,8 +37,8 @@ struct Descriptor {
     object: Object,
     flags: u64,
     pipe_inode: Option<u64>,
-    owners: u64,
-    cloexec: u64,
+    owners: [u16; PROCESS_TABLES],
+    cloexec: [u16; PROCESS_TABLES],
 }
 #[derive(Clone, Copy)]
 struct UnixAddress {
@@ -54,23 +55,20 @@ pub struct Events {
     objects: [Option<Descriptor>; N],
     names: [Option<UnixName>; 4],
     next_inode: u64,
-    owner: u64,
+    process: usize,
 }
 impl Events {
     pub const fn new() -> Self {
-        Self { objects: [None; N], names: [None; 4], next_inode: 1, owner: 1 }
+        Self { objects: [None; N], names: [None; 4], next_inode: 1, process: 0 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
-        self.owner = Self::process_bit(process)?;
+        if process >= PROCESS_TABLES { return None; }
+        self.process = process;
         Some(())
     }
-    // A 16-bit lane per process holds the native descriptor, the three
-    // standard streams, and the eight duplicate slots below the file table.
-    fn process_bit(process: usize) -> Option<u64> {
-        1u64.checked_shl(process.checked_mul(16)?.try_into().ok()?)
-    }
-    fn bit(&self, fd: u64) -> u64 {
-        self.owner << match fd {
+    // Each process has its own aliases for this open description.
+    fn bit(&self, fd: u64) -> u16 {
+        1 << match fd {
             0..=2 => fd + 1,
             3 => 12, // Unix-stream alias over the process-local TCP listener number
             8..=15 => fd - 8 + 4,
@@ -80,43 +78,41 @@ impl Events {
     #[cfg(test)]
     pub fn any_alias(&self, fd: u64) -> bool {
         if !(8..16).contains(&fd) { return false; }
-        let mask = 0x0001_0001_0001_0001u64 << (fd - 8 + 4);
-        self.objects.iter().flatten().any(|d| d.owners & mask != 0)
+        let mask = self.bit(fd);
+        self.objects.iter().flatten().any(|d| d.owners.iter().any(|bits| bits & mask != 0))
     }
     fn index(&self, fd: u64) -> Option<usize> {
         let bit = self.bit(fd);
         if matches!(fd, 0..=3 | 8..=15) {
-            return self.objects.iter().position(|d| d.as_ref().is_some_and(|d| d.owners & bit != 0));
+            return self.objects.iter().position(|d| d.as_ref().is_some_and(|d| d.owners[self.process] & bit != 0));
         }
         let i = usize::try_from(fd.checked_sub(BASE)?).ok()?;
-        self.objects.get(i)?.as_ref().filter(|d| d.owners & bit != 0)?;
+        self.objects.get(i)?.as_ref().filter(|d| d.owners[self.process] & bit != 0)?;
         Some(i)
     }
     pub fn inherit(&mut self, parent: usize, child: usize) -> Option<()> {
-        if parent == child { return None; }
-        let src = Self::process_bit(parent)?;
-        let dst = Self::process_bit(child)?;
+        if parent == child || parent >= PROCESS_TABLES { return None; }
         self.close_all(child)?;
         for d in self.objects.iter_mut().flatten() {
-            d.owners |= ((d.owners / src) & u16::MAX as u64) * dst;
-            d.cloexec |= ((d.cloexec / src) & u16::MAX as u64) * dst;
+            d.owners[child] = d.owners[parent];
+            d.cloexec[child] = d.cloexec[parent];
         }
         Some(())
     }
     pub fn close_all(&mut self, process: usize) -> Option<()> {
-        let saved = self.owner;
+        let saved = self.process;
         self.select_process(process)?;
         for fd in (0..4).chain(8..16).chain(BASE..BASE + N as u64) { self.close(fd); }
-        self.owner = saved;
+        self.process = saved;
         Some(())
     }
     pub fn close_on_exec(&mut self, process: usize) -> Option<()> {
-        let saved = self.owner;
+        let saved = self.process;
         self.select_process(process)?;
         for fd in (0..4).chain(8..16).chain(BASE..BASE + N as u64) {
             if self.fcntl(fd, 1, 0) == 1 { self.close(fd); }
         }
-        self.owner = saved;
+        self.process = saved;
         Some(())
     }
     fn entry(&self, fd: u64) -> Option<&Descriptor> {
@@ -132,7 +128,7 @@ impl Events {
         if source != 3 {
             self.close(3);
             let bit = self.bit(3);
-            self.objects[index].as_mut().unwrap().owners |= bit;
+            self.objects[index].as_mut().unwrap().owners[self.process] |= bit;
         }
         3
     }
@@ -142,14 +138,17 @@ impl Events {
         if source != target {
             self.close(target);
             let bit = self.bit(target);
-            self.objects[index].as_mut().unwrap().owners |= bit;
+            self.objects[index].as_mut().unwrap().owners[self.process] |= bit;
         }
         target as i64
     }
     fn add(&mut self, object: Object, flags: u64) -> Result<u64, i64> {
         let i = self.objects.iter().position(Option::is_none).ok_or(-24i64)?;
-        self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, owners: self.owner,
-            cloexec: if flags & CLOEXEC != 0 { self.owner } else { 0 } });
+        self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, owners: [0; PROCESS_TABLES],
+            cloexec: [0; PROCESS_TABLES] });
+        let d = self.objects[i].as_mut().unwrap();
+        d.owners[self.process] = 1;
+        d.cloexec[self.process] = u16::from(flags & CLOEXEC != 0);
         Ok(BASE + i as u64)
     }
     pub fn create(&mut self, flags: u64) -> i64 {
@@ -266,7 +265,7 @@ impl Events {
         }
         let stream = |i| Object::UnixStream { peer: Some(i), buf: [0; 256], len: 0 };
         let accepted = match self.add(stream(client), 0) { Ok(fd) => (fd - BASE) as usize, Err(e) => return e };
-        self.objects[accepted].as_mut().unwrap().owners = 0;
+        self.objects[accepted].as_mut().unwrap().owners[self.process] = 0;
         self.objects[accepted].as_mut().unwrap().address = Some(name.address);
         self.objects[client].as_mut().unwrap().object = stream(accepted);
         self.objects[server].as_mut().unwrap().object = Object::UnixSocket { listening: true, pending: Some(accepted) };
@@ -276,9 +275,9 @@ impl Events {
         let Some(Object::UnixSocket { listening: true, pending }) = self.entry_mut(fd).map(|d| &mut d.object) else { return -22; };
         let Some(i) = pending.take() else { return -11; };
         let d = self.objects[i].as_mut().unwrap();
-        d.owners = self.owner;
+        d.owners[self.process] = 1;
         d.flags = flags & NONBLOCK;
-        d.cloexec = if flags & CLOEXEC != 0 { self.owner } else { 0 };
+        d.cloexec[self.process] = u16::from(flags & CLOEXEC != 0);
         self.drained(fd, 1);
         (BASE + i as u64) as i64
     }
@@ -307,16 +306,16 @@ impl Events {
         let owner = self.bit(fd);
         let Some(index) = self.index(fd) else { return -9; };
         let d = self.objects[index].as_mut().unwrap();
-        d.owners &= !owner;
-        d.cloexec &= !owner;
-        if d.owners != 0 { return 0; }
+        d.owners[self.process] &= !owner;
+        d.cloexec[self.process] &= !owner;
+        if d.owners.iter().any(|&bits| bits != 0) { return 0; }
         let object = d.object;
         for n in self.names.iter_mut().flatten() {
             if n.socket == Some(index) { n.socket = None; }
         }
         match object {
             Object::UnixSocket { pending: Some(i), .. } => {
-                self.objects[i].as_mut().unwrap().owners = self.owner;
+                self.objects[i].as_mut().unwrap().owners[self.process] = 1;
                 self.close(BASE + i as u64);
             }
             Object::UnixStream { peer: Some(i), .. } => {
@@ -357,11 +356,12 @@ impl Events {
     }
     pub fn fcntl(&mut self, fd: u64, op: u64, value: u64) -> i64 {
         let owner = self.bit(fd);
+        let process = self.process;
         let Some(d) = self.entry_mut(fd) else { return -9; };
         match op {
-            1 => i64::from(d.cloexec & owner != 0),
+            1 => i64::from(d.cloexec[process] & owner != 0),
             2 => {
-                d.cloexec = (d.cloexec & !owner) | if value & 1 != 0 { owner } else { 0 };
+                d.cloexec[process] = (d.cloexec[process] & !owner) | if value & 1 != 0 { owner } else { 0 };
                 0
             }
             3 => {
@@ -784,4 +784,29 @@ fn core_epoll_delivers_pipe_readiness_above_fd_63() {
     let mut received = [0; 12];
     assert_eq!(events.wait(epoll, &mut received, |_| 0), 1);
     assert_eq!(received, event);
+}
+
+#[test]
+fn closing_a_workers_pipe_preserves_its_siblings_inherited_writer() {
+    let mut events = Events::new();
+    let parent = PROCESS_TABLES - 3;
+    let first = PROCESS_TABLES - 2;
+    let second = PROCESS_TABLES - 1;
+    events.select_process(parent).unwrap();
+    let [r, w] = events.pipe(0).unwrap().map(|fd| fd as u64);
+    events.inherit(parent, first).unwrap();
+    events.inherit(parent, second).unwrap();
+    events.close(w);
+    events.select_process(first).unwrap();
+    events.close(w);
+    assert_eq!(events.write(w, b"a"), -9);
+    events.select_process(second).unwrap();
+    assert_eq!(events.write(w, b"b"), 1);
+    events.close(w);
+    events.select_process(parent).unwrap();
+    let mut data = [0];
+    assert_eq!(events.read(r, &mut data), 1);
+    assert_eq!(&data, b"b");
+    assert_eq!(events.read(r, &mut data), 0);
+    assert!(events.select_process(PROCESS_TABLES).is_none());
 }

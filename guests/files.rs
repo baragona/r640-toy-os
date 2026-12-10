@@ -213,14 +213,17 @@ impl TemporaryDirectory {
     }
 }
 
+use crate::link::channel::PROCESS_TABLES;
+const OPEN_FILES: usize = 4;
+
 pub struct Files {
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
-    handles: [[Option<Open>; 4]; 4],
+    handles: [[Option<Open>; OPEN_FILES]; PROCESS_TABLES],
     process: usize,
     temporary: [temporary_file::TemporaryFile; TEMP_FILES],
     blocks: temporary_file::Blocks<TEMP_BLOCKS>,
-    masks: [u32; 4],
-    directories: [&'static [u8]; 4],
+    masks: [u32; PROCESS_TABLES],
+    directories: [&'static [u8]; PROCESS_TABLES],
     pid: [u8; 32],
     pid_len: usize,
     db_lengths: [Option<usize>; 2],
@@ -248,12 +251,12 @@ impl Files {
     pub fn new() -> Self {
         Self {
             temporary_directories: [TemporaryDirectory { name: [0; 108], length: 0, mode: 0 }; TEMP_DIRS],
-            handles: [[None; 4]; 4],
+            handles: [[None; OPEN_FILES]; PROCESS_TABLES],
             process: 0,
             blocks: temporary_file::Blocks::new(),
             temporary: [const { temporary_file::TemporaryFile::empty() }; TEMP_FILES],
-            masks: [0o022; 4],
-            directories: [b"/"; 4],
+            masks: [0o022; PROCESS_TABLES],
+            directories: [b"/"; PROCESS_TABLES],
             pid: [0; 32],
             pid_len: 0,
             db_lengths: [None; 2],
@@ -335,7 +338,7 @@ impl Files {
     }
 
     fn free_description(&self) -> Option<u8> {
-        (0..16).find(|id| !self.handles.iter().flatten().flatten().any(|h| h.description == *id))
+        (0..(OPEN_FILES * PROCESS_TABLES) as u8).find(|id| !self.handles.iter().flatten().flatten().any(|h| h.description == *id))
     }
     fn position(&mut self, description: u8, pos: usize) {
         for h in self.handles.iter_mut().flatten().flatten() {

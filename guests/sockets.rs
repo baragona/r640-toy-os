@@ -3,7 +3,7 @@
 #[path = "kernel_requests.rs"]
 mod abi;
 use super::{link::Link, tcp::Server};
-use crate::link::channel::{Received, SOCKET_ENDPOINTS, THREAD_SLOTS};
+use crate::link::channel::{Received, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
 use abi::*;
 use core::sync::atomic::Ordering::Relaxed;
 
@@ -23,7 +23,21 @@ const TLS_REQUEST: &[u8] = b"GET /transfer.bin HTTP/1.0\r\n\r\n";
 #[cfg(linux_diagnostic)]
 static STARTUP_STDERR: [core::sync::atomic::AtomicU8; 4096] =
     [const { core::sync::atomic::AtomicU8::new(0) }; 4096];
-pub struct Sockets {
+// A blocked write retains its bytes until the pipe or stream becomes writable.
+// The kernel owns one instance in private static storage outside its fixed stack.
+pub struct BlockedWrites([[core::sync::atomic::AtomicU8; LIMIT]; SOCKET_ENDPOINTS]);
+impl BlockedWrites {
+    pub const fn new() -> Self {
+        Self([const { [const { core::sync::atomic::AtomicU8::new(0) }; LIMIT] }; SOCKET_ENDPOINTS])
+    }
+    fn save(&self, slot: usize, bytes: &[u8]) {
+        for (cell, &byte) in self.0[slot][..bytes.len()].iter().zip(bytes) { cell.store(byte, Relaxed); }
+    }
+    fn restore(&self, slot: usize, bytes: &mut [u8]) {
+        for (cell, byte) in self.0[slot][..bytes.len()].iter().zip(bytes) { *byte = cell.load(Relaxed); }
+    }
+}
+pub struct Sockets<'a> {
     stdin_position: usize,
     #[cfg(linux_diagnostic)]
     tls_output: (usize, bool),
@@ -39,14 +53,15 @@ pub struct Sockets {
     last_file: [u8; 128],
     files: crate::files::Files,
     events: crate::events::Events,
-    console_aliases: [[Option<(u64, bool)>; 8]; THREAD_SLOTS],
-    closed_stdio: [u8; THREAD_SLOTS],
-    package_cloexec: [u8; THREAD_SLOTS],
+    console_aliases: [[Option<(u64, bool)>; 8]; PROCESS_TABLES],
+    closed_stdio: [u8; PROCESS_TABLES],
+    package_cloexec: [u8; PROCESS_TABLES],
     service_generation: u32,
     fork_generation: u32,
+    worker_generations: [u32; crate::link::channel::WORKER_VMS],
     subprocess_generation: u32,
     subprocess_parent: usize,
-    stdio_flags: [[u64; 3]; THREAD_SLOTS],
+    stdio_flags: [[u64; 3]; PROCESS_TABLES],
     shell_io: crate::shell_io::ShellIo,
     shell_fd: bool,
     local_mac: Option<[u8; 6]>,
@@ -58,7 +73,7 @@ pub struct Sockets {
     slot: usize,
     waiting: [Option<[u8; HEADER]>; SOCKET_ENDPOINTS],
     notified: [bool; SOCKET_ENDPOINTS],
-    blocked_writes: [[u8; LIMIT]; SOCKET_ENDPOINTS],
+    blocked_writes: &'a BlockedWrites,
     call: [u8; HEADER + LIMIT],
     #[cfg(linux_diagnostic)]
     writer_holds_lock: bool,
@@ -95,14 +110,14 @@ const TCP_NODELAY: u64 = 1;
 const DIAL_FD: u64 = CLIENT + DIAL_SLOT as u64;
 const SHELL_FD: u64 = 7;
 const CONSOLE_ALIAS_BASE: u64 = SHELL_FD + 1;
-impl Sockets {
+impl<'a> Sockets<'a> {
     #[cfg(linux_diagnostic)]
     fn retire_writer() {
         #[cfg(not(test))]
         assert_eq!(core::arch::x86_64::__cpuid_count(crate::link::channel::RETIRE_LEAF,
             crate::link::channel::WRITER_RETIRE_HANDLE).eax, 0);
     }
-    pub fn new() -> Self {
+    pub fn new(blocked_writes: &'a BlockedWrites) -> Self {
         Self {
             #[cfg(linux_diagnostic)]
             console: [[0; 256]; 2],
@@ -119,14 +134,15 @@ impl Sockets {
             last_file: [0; 128],
             files: crate::files::Files::new(),
             events: crate::events::Events::new(),
-            console_aliases: [[None; 8]; THREAD_SLOTS],
-            closed_stdio: [0; THREAD_SLOTS],
-            package_cloexec: [0; THREAD_SLOTS],
+            console_aliases: [[None; 8]; PROCESS_TABLES],
+            closed_stdio: [0; PROCESS_TABLES],
+            package_cloexec: [0; PROCESS_TABLES],
             service_generation: 0,
             fork_generation: 0,
+            worker_generations: [0; crate::link::channel::WORKER_VMS],
             subprocess_generation: 0,
             subprocess_parent: 0,
-            stdio_flags: [[0; 3]; THREAD_SLOTS],
+            stdio_flags: [[0; 3]; PROCESS_TABLES],
             shell_io: crate::shell_io::ShellIo::new(),
             shell_fd: false,
             local_mac: None,
@@ -147,7 +163,7 @@ impl Sockets {
             slot: 0,
             waiting: [None; SOCKET_ENDPOINTS],
             notified: [false; SOCKET_ENDPOINTS],
-            blocked_writes: [[0; LIMIT]; SOCKET_ENDPOINTS],
+            blocked_writes,
             call: [0; HEADER + LIMIT],
             #[cfg(linux_diagnostic)]
             writer_holds_lock: false,
@@ -240,7 +256,7 @@ impl Sockets {
     // Only a quiescent prefork service can start a new generation. Drop the
     // exited processes' handles while retaining this kernel's filesystem.
     fn reset_service(&mut self, generation: u32) -> Option<()> {
-        for process in 0..THREAD_SLOTS {
+        for process in 0..PROCESS_TABLES {
             self.events.close_all(process)?;
             self.files.reset_process(process)?;
         }
@@ -258,6 +274,7 @@ impl Sockets {
         self.waiting.fill(None);
         self.notified.fill(true);
         self.fork_generation = 0;
+        self.worker_generations.fill(0);
         self.subprocess_generation = 0;
         self.service_generation = generation;
         Some(())
@@ -356,6 +373,33 @@ impl Sockets {
             self.notified.fill(true);
             self.subprocess_generation = current;
         }
+        for worker in 0..self.worker_generations.len() {
+            use crate::link::channel::{worker_mailbox, worker_table, EXEC_GENERATION, SUBPROCESS_TABLE};
+            let current = Link::socket_endpoint(worker_mailbox(worker)).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
+            let previous = self.worker_generations[worker];
+            if current == previous { continue; }
+            let table = worker_table(worker);
+            if (current ^ previous) & !EXEC_GENERATION != 0 {
+                self.files.select_process(table)?;
+                self.files.drop_process_files();
+                self.events.close_all(table)?;
+                self.listener_owners &= !(1 << table);
+                if current != 0 {
+                    let parent = if worker == 0 { 0 } else { SUBPROCESS_TABLE };
+                    self.inherit_process_descriptors(parent, table)?;
+                } else {
+                    for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
+                        pool.table(table)?.close(fd);
+                    }
+                    self.console_aliases[table].fill(None);
+                    self.package_cloexec[table] = 0;
+                    if self.listener_owners == 0 { self.listener = Listener::Closed; }
+                }
+            }
+            if current & EXEC_GENERATION != 0 { self.close_on_exec(table)?; }
+            self.worker_generations[worker] = current;
+            self.notified.fill(true);
+        }
         Some(())
     }
 
@@ -406,7 +450,7 @@ impl Sockets {
             self.call_len = HEADER;
             if word(&header, 0) == Some(WRITE) {
                 let n = (word(&header, 3)? as usize).min(LIMIT);
-                self.call[HEADER..HEADER + n].copy_from_slice(&self.blocked_writes[self.slot][..n]);
+                self.blocked_writes.restore(self.slot, &mut self.call[HEADER..HEADER + n]);
                 self.call_len += n;
             }
         } else {
@@ -607,7 +651,7 @@ impl Sockets {
             {
                 let n = self.shell_io.write(shell, body);
                 if n == -11 && shell {
-                    self.blocked_writes[self.slot][..body.len()].copy_from_slice(body);
+                    self.blocked_writes.save(self.slot, body);
                     return self.wait_or_again(false);
                 }
                 self.notified.fill(true);
@@ -1080,7 +1124,9 @@ impl Sockets {
                 0 => self.service_generation.max(1),
                 crate::link::channel::SUBPROCESS_TABLE => self.subprocess_generation & !crate::link::channel::EXEC_GENERATION,
                 _ if process == THREAD_SLOTS - 1 => self.fork_generation & !crate::link::channel::EXEC_GENERATION,
-                _ => 0,
+                _ => self.worker_generations.iter().enumerate().find_map(|(index, &generation)|
+                    (crate::link::channel::worker_table(index) == process)
+                        .then_some(generation & !crate::link::channel::EXEC_GENERATION)).unwrap_or(0),
             }, fd, body, c)
                 .or_else(|| crate::files::Files::package_open(fd, body, c)) {
                 Some(Ok(index)) => packages.open(index).map_or(-24, |fd| {
@@ -1309,7 +1355,7 @@ impl Sockets {
                 if n == 0 && !body.is_empty() {
                     let nonblocking = s.nonblocking || b == MSG_DONTWAIT;
                     if !nonblocking {
-                        self.blocked_writes[self.slot][..body.len()].copy_from_slice(body);
+                        self.blocked_writes.save(self.slot, body);
                     }
                     return self.wait_or_again(nonblocking);
                 }
@@ -1339,7 +1385,7 @@ impl Sockets {
             row[24..24 + n].copy_from_slice(&body[..n]);
         }
         if nr == WRITE && result == -11 && self.events.blocking_unix_stream(fd) {
-            self.blocked_writes[self.slot][..body.len()].copy_from_slice(body);
+            self.blocked_writes.save(self.slot, body);
             return self.wait_or_again(false);
         }
         if nr == READ && result > 0 && self.events.is_unix(fd) {

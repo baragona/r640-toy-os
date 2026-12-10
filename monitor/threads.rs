@@ -77,6 +77,12 @@ struct SuspendedParent {
     pid: u32,
 }
 
+#[derive(Clone, Copy)]
+pub enum ForkTarget { First, Nested, Worker(usize) }
+impl ForkTarget {
+    fn wait_slot(self) -> usize { match self { Self::Worker(index) => 1 + index, _ => 0 } }
+}
+
 pub struct Threads {
     parent: Option<SuspendedParent>,
     running_subprocess: Option<usize>,
@@ -116,14 +122,21 @@ impl Threads {
     /// Called after advancing the parent's syscall RIP, with its peers stopped
     /// and the destination group locked. Only publish the child after copying.
     pub fn fork_into(&mut self, source: &Ram, child: &mut Self, dest: &Ram,
-                     regs: &Registers, child_tid: usize, nested: bool) -> Option<u64> {
+                     regs: &Registers, child_tid: usize, target: ForkTarget) -> Option<u64> {
         // The translation rendezvous has stopped all parent vCPUs. The child
         // inherits the calling thread alone, even when another thread owns slot 0.
         if self.slots[self.active].id == 0 || child.live_mask() != 0 { return Some(EAGAIN); }
         if !source.user_range(child_tid, 4, true) { return Some(EFAULT); }
         let parent_pid = read64(source, super::memory::process_ids_slot(self.active)) as u32;
         if parent_pid == 0 { return None; }
-        let pid = self.next_id.max(parent_pid.checked_add(1)?);
+        let pid = match target {
+            ForkTarget::Worker(_) => {
+                static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1 << 24);
+                NEXT.fetch_update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed,
+                    |pid| (pid < 0x3fff_ffff).then_some(pid + 1)).ok()?
+            }
+            _ => self.next_id.max(parent_pid.checked_add(1)?),
+        };
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
         let parent_table = self.slots[self.active].syscall.file_table();
         let mailbox = super::memory::socket_endpoint(parent_table)?;
@@ -138,9 +151,13 @@ impl Threads {
         }
         dest.write(child_tid, &pid.to_le_bytes()).then_some(())?;
         child.admitted[1..].fill(false);
-        if self.children.start(0, pid as i32).is_none() { return Some(EAGAIN); }
+        if self.children.start(target.wait_slot(), pid as i32).is_none() { return Some(EAGAIN); }
         let endpoint = child.slots[0].syscall.endpoint_slot();
-        let table = if nested { super::channel::SUBPROCESS_TABLE } else { endpoint };
+        let table = match target {
+            ForkTarget::Worker(index) => super::channel::worker_table(index),
+            ForkTarget::Nested => super::channel::SUBPROCESS_TABLE,
+            ForkTarget::First => endpoint,
+        };
         let mut syscall = super::linux_syscalls::Process::new(endpoint);
         syscall.select_file_table(table)?;
         super::memory::socket_endpoint(0)?.peer.packages.inherit(parent_table, table)?;
@@ -148,9 +165,13 @@ impl Threads {
         child_regs.gpr[0] = 0;
         child.slots[0] = Thread { signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
             syscall };
-        let generation = if nested { &mailbox.own.vfork_generation } else { &mailbox.own.fork_generation };
+        let generation = match target {
+            ForkTarget::Worker(_) => &super::memory::socket_endpoint(endpoint)?.own.fork_generation,
+            ForkTarget::Nested => &mailbox.own.vfork_generation,
+            ForkTarget::First => &mailbox.own.fork_generation,
+        };
         generation.store(pid, core::sync::atomic::Ordering::Release);
-        self.next_id = next;
+        if !matches!(target, ForkTarget::Worker(_)) { self.next_id = next; }
         Some(u64::from(pid))
     }
 
@@ -224,6 +245,10 @@ impl Threads {
         *regs = parent.regs;
         regs.gpr[0] = u64::from(parent.pid);
         Some(parent.pid)
+    }
+
+    pub fn worker_exited(&mut self, index: usize, status: u8) -> Option<()> {
+        self.children.exited(ForkTarget::Worker(index).wait_slot(), status)
     }
 
     pub fn child_exited(&mut self, status: u8) {
