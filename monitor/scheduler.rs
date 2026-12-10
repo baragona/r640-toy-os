@@ -207,11 +207,7 @@ static WORKER_TURNS: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
 // copying the mutable pages. Only a monitor-validated exec changes this tag.
 static WORKER_IMAGE: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
-const WORKER_PROGRAMS: [(&str, u32); 8] = [
-    (channel::EXEC_CHILD_PATH, 2), ("/usr/bin/ruby3.3", 3), ("/opt/venv/bin/python3.14", 4),
-    ("/bin/sh", 5), ("/usr/bin/id", 6), ("/usr/bin/rm", 7),
-    ("/usr/bin/env", 8), ("/usr/bin/chmod", 9),
-];
+use channel::WORKER_PROGRAMS;
 static WORKER_EXEC_PID: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
 static WORKER_THREADS: [super::lock::Lock<super::threads::Threads>; channel::WORKER_VMS] = {
@@ -1040,6 +1036,16 @@ fn step(
                     return Some(false);
                 }
                 if let Role::Worker(worker) = role {
+                    if nr == 89 {
+                        let kind = WORKER_IMAGE[worker].load(Relaxed);
+                        if let Some(&(path, _)) = WORKER_PROGRAMS.iter().find(|(_, tag)| *tag == kind) {
+                            if let Some(result) = exec_arguments::read_exe_link(ram, arg as usize,
+                                cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize, path) {
+                                cpu.regs.gpr[0] = result as u64;
+                                return Some(true);
+                            }
+                        }
+                    }
                     if nr == 59 {
                         // Only named executables from the immutable package may replace a worker.
                         static CAPTURE: super::lock::Lock<exec_arguments::Arguments> =

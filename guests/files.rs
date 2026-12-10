@@ -1232,8 +1232,10 @@ impl Files {
     pub fn process_maps_stat(out: &mut [u8]) -> i64 { Self::write_stat(out, 5, 1, 0o100444, 0) }
 
     pub fn package_stat(index: u64, out: &mut [u8]) -> i64 {
-        let Some(&(_, len)) = package::PACKAGE_META.get(index as usize) else { return -9; };
-        Self::write_stat(out, 2, index + 1, 0o100444, len)
+        let Some(&(path, len)) = package::PACKAGE_META.get(index as usize) else { return -9; };
+        let executable = crate::link::channel::WORKER_VMS != 0
+            && crate::link::channel::WORKER_PROGRAMS.iter().any(|&(name, _)| name == path);
+        Self::write_stat(out, 2, index + 1, if executable { 0o100555 } else { 0o100444 }, len)
     }
 
     pub fn write_stat(out: &mut [u8], device: u64, inode: u64, mode: u32, len: u64) -> i64 {
@@ -1264,7 +1266,9 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         expected[..8].copy_from_slice(&2u64.to_le_bytes());
         expected[8..16].copy_from_slice(&(index as u64 + 1).to_le_bytes());
         expected[16..24].copy_from_slice(&1u64.to_le_bytes());
-        expected[24..28].copy_from_slice(&0o100444u32.to_le_bytes());
+        let mode = if crate::link::channel::WORKER_VMS != 0 && crate::link::channel::WORKER_PROGRAMS.iter()
+            .any(|&(path, _)| path.as_bytes() == name) { 0o100555u32 } else { 0o100444 };
+        expected[24..28].copy_from_slice(&mode.to_le_bytes());
         expected[48..56].copy_from_slice(&(data.len() as u64).to_le_bytes());
         expected[56..64].copy_from_slice(&4096u64.to_le_bytes());
         assert_eq!(record, expected);

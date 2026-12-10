@@ -6,6 +6,20 @@ fn read(ram: &Ram, at: usize, out: &mut [u8]) -> Result<(), i32> {
     (ram.user_range(at, out.len(), false) && ram.read(at, out)).then_some(()).ok_or(14)
 }
 
+/// Read the immutable exec path recorded by the monitor. Ordinary filesystem
+/// symlinks continue through the kernel guest's pathname handling.
+pub fn read_exe_link(ram: &Ram, path: usize, dst: usize, capacity: usize, executable: &str) -> Option<i64> {
+    for (i, &expected) in b"/proc/self/exe\0".iter().enumerate() {
+        let mut byte = [0];
+        if path.checked_add(i).is_none_or(|at| read(ram, at, &mut byte).is_err()) { return Some(-14); }
+        if byte[0] != expected { return None; }
+    }
+    if capacity == 0 { return Some(-22); }
+    let n = capacity.min(executable.len());
+    if !ram.user_range(dst, n, true) || !ram.write(dst, &executable.as_bytes()[..n]) { return Some(-14); }
+    Some(n as i64)
+}
+
 const STRINGS: usize = boot::INITIAL_SP + boot::STRING_OFFSET;
 
 /// Copy every user pointer before replacing the old address space.
@@ -92,7 +106,16 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     static CHILD: Ram = Ram::new();
     Ept::new().init(&SOURCE, super::channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
     let base = super::memory::STACK_TOP - 256;
+    assert!(SOURCE.write(base, b"/proc/self/exe\0"));
+    assert!(SOURCE.write(base + 32, b"......"));
+    assert_eq!(read_exe_link(&SOURCE, base, base + 32, 4, "/bin/tool"), Some(4));
+    let mut truncated = [0; 6];
+    assert!(SOURCE.read(base + 32, &mut truncated));
+    assert_eq!(truncated, *b"/bin..");
+    assert_eq!(read_exe_link(&SOURCE, base, usize::MAX, 4, "/bin/tool"), Some(-14));
+    assert_eq!(read_exe_link(&SOURCE, base, base + 32, 0, "/bin/tool"), Some(-22));
     SOURCE.write(base, b"/bin/tool\0arg\0KEY=value\0");
+    assert_eq!(read_exe_link(&SOURCE, base, base + 32, 4, "/bin/tool"), None);
     SOURCE.write(base + 48, &(base as u64).to_le_bytes());
     SOURCE.write(base + 56, &(base as u64 + 10).to_le_bytes());
     SOURCE.write(base + 80, &(base as u64 + 14).to_le_bytes());

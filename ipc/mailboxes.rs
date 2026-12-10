@@ -91,6 +91,11 @@ pub const SUBPROCESS_TABLE: usize = 2;
 pub const PREFORK: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork"));
 pub const EXEC_GENERATION: u32 = 1 << 31;
 pub const EXEC_CHILD_PATH: &str = match option_env!("LINUX_EXEC_CHILD") { Some(s) => s, None => "" };
+pub const WORKER_PROGRAMS: [(&str, u32); 8] = [
+    (EXEC_CHILD_PATH, 2), ("/usr/bin/ruby3.3", 3), ("/opt/venv/bin/python3.14", 4),
+    ("/bin/sh", 5), ("/usr/bin/id", 6), ("/usr/bin/rm", 7),
+    ("/usr/bin/env", 8), ("/usr/bin/chmod", 9),
+];
 pub const EXEC_CHILD: bool = !EXEC_CHILD_PATH.is_empty();
 // All exec threads share one scheduling grant. Larger groups get separate
 // kernel request channels after the original four endpoints.
