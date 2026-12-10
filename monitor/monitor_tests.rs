@@ -271,7 +271,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 &low_table, sp, core::mem::size_of::<launch::InitialStack>()
             ));
             let mut strings = [0; 7680];
-            launch::prepare(&boot, sp + 512, (sp + 384) as u64, &mut strings, &mut words).expect("guest initial stack");
+            launch::prepare(&boot, sp + 512, (sp + stack::STACK_WORDS * 8) as u64, &mut strings, &mut words).expect("guest initial stack");
             assert!(RAM[i].write(sp + 512, &strings));
             for (n, value) in words.into_iter().enumerate() {
                 assert!(RAM[i].write(sp + 8 * n, &value.to_le_bytes()));

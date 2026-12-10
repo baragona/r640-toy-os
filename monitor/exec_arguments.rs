@@ -14,13 +14,14 @@ pub struct Arguments {
     offsets: [usize; boot::EXEC_POINTERS],
     strings: [u8; STACK_TOP - STRINGS],
     used: usize,
+    filename_offset: usize,
     session: [u8; 8],
 }
 
 impl Arguments {
     pub const fn new() -> Self {
         Self { counts: [0; 2], offsets: [0; boot::EXEC_POINTERS], strings: [0; STACK_TOP - STRINGS],
-            used: 0, session: [0; 8] }
+            used: 0, filename_offset: 0, session: [0; 8] }
     }
 
     pub fn capture(&mut self, source: &Ram, allowed: &[u8], path: usize, vectors: [usize; 2]) -> Result<(), i32> {
@@ -52,6 +53,11 @@ impl Arguments {
             }
             self.counts[group] = count - start;
         }
+        self.filename_offset = self.used;
+        let end = self.used.checked_add(allowed.len()).ok_or(7)?;
+        self.strings.get_mut(self.used..end).ok_or(7)?.copy_from_slice(allowed);
+        *self.strings.get_mut(end).ok_or(7)? = 0;
+        self.used = end + 1;
         source.read(super::memory::SESSION_LEADER, &mut self.session).then_some(()).ok_or(14)
     }
 
@@ -63,6 +69,7 @@ impl Arguments {
         for (group, count) in self.counts.into_iter().enumerate() {
             record(core::mem::offset_of!(boot::Boot, exec_counts) + group * 8, count as u64)?;
         }
+        record(core::mem::offset_of!(boot::Boot, exec_filename), (STRINGS + self.filename_offset) as u64)?;
         dest.write(STRINGS, &self.strings[..self.used]).then_some(()).ok_or(14)?;
         dest.write(super::memory::SESSION_LEADER, &self.session).then_some(()).ok_or(14)?;
         record(core::mem::offset_of!(boot::Boot, exec_pid), ids)
@@ -106,6 +113,11 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     let mut contents = [0; 24];
     CHILD.read(strings, &mut contents);
     assert_eq!(&contents, b"/bin/tool\0arg\0KEY=value\0");
+    let mut filename = [0; 8];
+    assert!(CHILD.read(BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_filename), &mut filename));
+    let mut path = [0; 10];
+    assert!(CHILD.read(usize::from_ne_bytes(filename), &mut path));
+    assert_eq!(&path, b"/bin/tool\0");
     // In-place exec discards all the old user pages between validation and installation.
     let mut captured = Arguments::new();
     captured.capture(&SOURCE, b"/bin/tool", base, vecs).unwrap();

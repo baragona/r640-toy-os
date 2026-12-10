@@ -5,9 +5,9 @@
 // argument count and argument pointers in the private shim boot page.
 pub const HEADER_WORDS: usize = 7;
 pub const BOOT_WORDS: usize = 64;
-pub const STACK_WORDS: usize = 48; // the random seed starts at byte 384
+pub const STACK_WORDS: usize = 50; // leaves room for AT_EXECFN with a full argument vector
 
-pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS]) -> Option<()> {
+pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS], filename: u64) -> Option<()> {
     let [phdr, phnum, interpreter, entry, random, envc, argc] = *boot.first_chunk::<HEADER_WORDS>()?;
     let argc = usize::try_from(argc).ok()?;
     let args = boot.get(HEADER_WORDS..HEADER_WORDS.checked_add(argc)?)?;
@@ -19,7 +19,7 @@ pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS]) -> Opt
     let aux = [
         [3, phdr], [4, 56], [5, phnum], [6, 4096], [7, interpreter],
         [9, entry], [25, random], [11, user_id], [12, user_id],
-        [13, user_id], [14, user_id], [0, 0],
+        [13, user_id], [14, user_id], [31, filename], [0, 0],
     ];
     if vector + aux.len() * 2 > out.len() { return None; }
     out[0] = argc as u64;
@@ -42,14 +42,14 @@ fn full_stack_keeps_environment_and_auxiliary_vector_within_the_header() {
     boot[27] = 0x1234;
     boot[6] = 20;
     boot[7..27].fill(0x9876);
-    assert_eq!(initialize(&mut out, &boot), Some(()));
+    assert_eq!(initialize(&mut out, &boot, 0x4567), Some(()));
     assert_eq!(out[0], 20);
     assert_eq!(&out[21..24], &[0, 0x1234, 0]);
-    assert_eq!(&out[46..], &[0, 0]);
+    assert_eq!(&out[46..], &[31, 0x4567, 0, 0]);
     for count in [21, u64::MAX] {
         boot[6] = count;
         let original = out;
-        assert_eq!(initialize(&mut out, &boot), None);
+        assert_eq!(initialize(&mut out, &boot, 0x4567), None);
         assert_eq!(out, original);
     }
 }
@@ -63,7 +63,7 @@ fn environment_vector_ends_before_auxiliary_entries() {
         boot[7] = 0x2000;
         boot[8..8 + environment.len()].copy_from_slice(environment);
         let mut out = [u64::MAX; STACK_WORDS];
-        initialize(&mut out, &boot).unwrap();
+        initialize(&mut out, &boot, 0x4567).unwrap();
         assert_eq!(&out[..3], &[1, 0x2000, 0]);
         assert_eq!(&out[3..3 + environment.len()], environment);
         assert_eq!(&out[3 + environment.len()..5 + environment.len()], &[0, 3]);

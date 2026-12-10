@@ -24,6 +24,7 @@ pub struct Boot {
     pub paging: [usize; 4],
     pub exec_pid: u64, // low word pid, high word parent pid
     pub exec_counts: [u64; 2], // argc, envc
+    pub exec_filename: u64,
     pub exec_pointers: [u64; EXEC_POINTERS],
 }
 

@@ -10,7 +10,7 @@ mod workload {
 pub struct InitialStack {
     header: [u64; super::stack::STACK_WORDS],
     seed: [u64; 2],
-    reserved: [u8; 112],
+    reserved: [u8; 96],
     strings: [u8; 7680],
 }
 const _: () = assert!(core::mem::size_of::<InitialStack>() == 8192);
@@ -31,7 +31,7 @@ pub fn prepare(
     strings_base: usize,
     random: u64,
     strings: &mut [u8],
-    header: &mut [u64; 48],
+    header: &mut [u64; super::stack::STACK_WORDS],
 ) -> Option<()> {
     // The shim chooses argv and envp for the supplied executable variant.
     use super::boot::{MAIN, SHELL, SQL_RECOVERY, SQL_WRITER};
@@ -43,7 +43,7 @@ pub fn prepare(
         layout[5] = boot.exec_counts[1];
         layout[6] = boot.exec_counts[0];
         for (slot, pointer) in layout[7..].iter_mut().zip(boot.exec_pointers) { *slot = pointer; }
-        return super::stack::initialize(header, &layout);
+        return super::stack::initialize(header, &layout, boot.exec_filename);
     }
     let args: &[&[u8]] = if role == MAIN && !workload::ARGS.is_empty() {
         workload::ARGS
@@ -190,14 +190,14 @@ pub fn prepare(
         *layout.get_mut(7 + args.len() + index)? = copy(value)?;
         layout[5] += 1;
     }
-    super::stack::initialize(header, &layout)
+    super::stack::initialize(header, &layout, layout[7])
 }
 
 #[cfg(test)]
 #[test]
 fn auxiliary_vector_points_to_this_process_entropy() {
     let mut stack = InitialStack { header: [0; super::stack::STACK_WORDS], seed: [0; 2],
-        reserved: [0; 112], strings: [0; 7680] };
+        reserved: [0; 96], strings: [0; 7680] };
     let mut boot = super::boot::Boot { entropy: [0x1234, 0x5678], ..Default::default() };
     boot.header.0.copy_from_slice(&include_bytes!(env!("LINUX_HTTPD"))[..64]);
     stack.initialize(&boot).unwrap();
