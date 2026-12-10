@@ -1276,6 +1276,19 @@ fn step(
                 }
                 Some(alive)
             })?;
+            if DIAGNOSTIC && role == Role::ForkChild {
+                let start = channel::TEST_REPORT + channel::REPORT_CORE_CALLS + slot * 16;
+                let result = cpu.regs.gpr[0] as i64;
+                let errno = if (-4095..0).contains(&result) { (-result) as u64 } else { 0 };
+                let detail = match nr {
+                    202 => (arg as u32 as u64) | ((diagnostic_args[1] & 0xffff) << 32),
+                    56 | 61 | 0 | 1 | 3 | 7 | 23 | 232 | 271 | 281 => arg & 0xffff_ffff,
+                    _ => 0,
+                };
+                let site = (rip as u32 as u64) | ((nr & 0xffff) << 32) | (errno << 48);
+                RAM[1].write(start, &site.to_le_bytes());
+                RAM[1].write(start + 8, &detail.to_le_bytes());
+            }
             if !alive { report_exit(role, false, u32::from(arg as u8), 0); }
             if DIAGNOSTIC {
                 if let Role::Worker(worker) = role {

@@ -13,6 +13,7 @@ fn report(payload: &mut [u8]) -> bool {
     use crate::link::channel::{REPORT_JIT, REPORT_RUNTIME, REPORT_SCHEDULER, REPORT_VCPUS};
     let start = match &*payload {
         b"linux-status-v01" => 0,
+        p if p.len() == crate::link::channel::CORE_CALL_BYTES && p.starts_with(b"core-calls") => crate::link::channel::REPORT_CORE_CALLS,
         b"linux-detail-v02" => 16,
         b"vm-quies" => 192,
         b"run-time" => REPORT_RUNTIME,
