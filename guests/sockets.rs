@@ -18,6 +18,11 @@ pub(super) const LISTEN_PORT: u16 = match option_env!("LINUX_LISTEN_PORT") {
 };
 const TLS_CLIENT: bool = matches!(env!("LINUX_MODE").as_bytes(), b"tls-client" | b"tls-client-wrong");
 const TLS_REQUEST: &[u8] = b"GET /transfer.bin HTTP/1.0\r\n\r\n";
+// The single kernel vCPU appends to this diagnostic buffer. Keep it off
+// its fixed stack, which also holds the live descriptor and inode tables.
+#[cfg(linux_diagnostic)]
+static STARTUP_STDERR: [core::sync::atomic::AtomicU8; 4096] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; 4096];
 pub struct Sockets {
     stdin_position: usize,
     #[cfg(linux_diagnostic)]
@@ -28,6 +33,8 @@ pub struct Sockets {
     console: [[u8; 256]; 2],
     #[cfg(linux_diagnostic)]
     console_len: [usize; 2],
+    #[cfg(linux_diagnostic)]
+    startup_stderr_len: usize,
     #[cfg(linux_diagnostic)]
     last_file: [u8; 128],
     files: crate::files::Files,
@@ -107,6 +114,8 @@ impl Sockets {
             #[cfg(linux_diagnostic)]
             console_len: [0; 2],
             #[cfg(linux_diagnostic)]
+            startup_stderr_len: 0,
+            #[cfg(linux_diagnostic)]
             last_file: [0; 128],
             files: crate::files::Files::new(),
             events: crate::events::Events::new(),
@@ -168,6 +177,12 @@ impl Sockets {
         }
         if request.len() != 256 {
             return false;
+        }
+        if request.starts_with(b"startup-stderr") {
+            let start = usize::from(request[14]) * request.len();
+            let Some(chunk) = STARTUP_STDERR.get(start..start + request.len()) else { return false; };
+            for (dst, byte) in request.iter_mut().zip(chunk) { *dst = byte.load(Relaxed); }
+            return true;
         }
         let stream = match request.get(..6) {
             Some(b"stdout") => 0,
@@ -1127,6 +1142,12 @@ impl Sockets {
                             self.tls_output.1 &= expected == Some(byte);
                             self.tls_output.0 = offset.saturating_add(1);
                         }
+                    }
+                    if fd == 2 {
+                        let available = &STARTUP_STDERR[self.startup_stderr_len..];
+                        let n = available.len().min(body.len());
+                        for (dst, &byte) in available.iter().zip(body) { dst.store(byte, Relaxed); }
+                        self.startup_stderr_len += n;
                     }
                     let stream = (fd - 1) as usize;
                     for &byte in body {

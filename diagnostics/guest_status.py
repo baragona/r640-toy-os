@@ -15,6 +15,7 @@ parser.add_argument("--scheduler", action="store_true", help="show guest runtime
 parser.add_argument("--jit", action="store_true", help="show JIT page flips and completed table checks")
 parser.add_argument("--vcpus", action="store_true", help="show initialized vCPUs per VM")
 parser.add_argument("--unsupported", action="store_true", help="show the most recent syscalls returning ENOSYS in the dispatcher")
+parser.add_argument("--startup-stderr", action="store_true", help="read the first 4096 bytes of standard error")
 args = parser.parse_args()
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
     client.settimeout(3)
@@ -99,6 +100,15 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         sample = client.recv(65)
         for i, (number, result) in enumerate(struct.iter_unpack("<Qq", sample)):
             print(f"slot {i}: syscall {number}, dispatcher register {result}")
+    if args.startup_stderr:
+        chunks = []
+        for page in range(16):
+            client.send((b"startup-stderr" + bytes([page])).ljust(256, b"\0"))
+            chunk = client.recv(257)
+            if len(chunk) != 256:
+                raise ValueError("incomplete startup stderr response")
+            chunks.append(chunk)
+        print("startup stderr:", repr(b"".join(chunks).rstrip(b"\0")))
     for stream in (b"stdout", b"stderr"):
         client.send(stream.ljust(256, b"\0"))
         try:
