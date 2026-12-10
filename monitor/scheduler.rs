@@ -927,6 +927,10 @@ fn step(
                 RAM[1].write(trace, &nr.to_le_bytes());
                 RAM[1].write(trace + 8, &cpu.regs.gpr[0].to_le_bytes());
                 if cpu.regs.gpr[0] == (-38i64) as u64 {
+                    static UNSUPPORTED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+                    let seq = UNSUPPORTED_SEQUENCE.fetch_add(1, Relaxed);
+                    let record = ((seq + 1) << 32) | u64::from(nr as u32);
+                    RAM[1].write(report + channel::REPORT_UNSUPPORTED + (seq as usize % 16) * 8, &record.to_le_bytes());
                     let mut seen = [0];
                     RAM[1].read(report, &mut seen);
                     if seen == [0] {

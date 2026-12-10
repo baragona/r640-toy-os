@@ -20,6 +20,7 @@ fn report(payload: &mut [u8]) -> bool {
         p if p.len() == 64 && p.starts_with(b"linux-fault-v01") => 32,
         p if p.len() == 64 && p.starts_with(b"linux-threads-v1") => 96,
         p if p.len() == 128 && p.starts_with(b"linux-mappings") => 200,
+        p if p.len() == 128 && p.starts_with(b"unsupported-calls") => crate::link::channel::REPORT_UNSUPPORTED,
         p if p.len() == 256 && p.starts_with(b"process-calls") => crate::link::channel::REPORT_PROCESS,
         p if p.len() == 32 && p.starts_with(b"jit-counts-v1") => REPORT_JIT,
         p if p.len() == 32 && p.starts_with(b"scheduler-v1") => REPORT_SCHEDULER,

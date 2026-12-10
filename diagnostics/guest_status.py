@@ -14,6 +14,7 @@ parser.add_argument("--sockets", action="store_true", help="show completed kerne
 parser.add_argument("--scheduler", action="store_true", help="show guest runtime and scheduler counters")
 parser.add_argument("--jit", action="store_true", help="show JIT page flips and completed table checks")
 parser.add_argument("--vcpus", action="store_true", help="show initialized vCPUs per VM")
+parser.add_argument("--unsupported", action="store_true", help="show the most recent syscalls returning ENOSYS in the dispatcher")
 args = parser.parse_args()
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
     client.settimeout(3)
@@ -58,6 +59,10 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         records = struct.iter_unpack("<QQQq", client.recv(129))
         for name, (a, b, c, result) in zip(("mmap", "mprotect", "clone", "arch_prctl"), records):
             print(f"{name}({a:#x}, {b:#x}, {c:#x}) = {result:#x}")
+    if args.unsupported:
+        client.send(b"unsupported-calls".ljust(128, b"\0"))
+        records = sorted(struct.unpack("<16Q", client.recv(129)))
+        print("Recent ENOSYS syscalls:", [record & 0xffffffff for record in records if record])
     if args.processes:
         client.send(b"process-calls".ljust(256, b"\0"))
         for label, result in sorted(struct.iter_unpack("<Qq", client.recv(257))):
