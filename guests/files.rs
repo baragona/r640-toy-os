@@ -388,12 +388,13 @@ impl Files {
         const O_CREAT: u64 = 0x40;
         const O_EXCL: u64 = 0x80;
         const O_TRUNC: u64 = 0x200;
+        const O_NONBLOCK: u64 = 0x800; // Retained by F_GETFL. Memory-backed file I/O is always ready.
         let existing = self.temporary_index(key);
         if flags & O_CREAT == 0 && existing.is_none() { return None; }
         if key.starts_with(b"/tmp/") && !self.temporary_parent_exists(path) { return Some(-2); }
         if key.starts_with(b"/tmp/") && self.temporary_directories.iter().any(|d| d.matches(name)) { return Some(-17); }
         if existing.is_some() && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return Some(-17); }
-        if flags & !(O_CREAT | O_EXCL | O_TRUNC | 0x400 | 0x80000 | 0x20000 | 0x8000 | 3) != 0
+        if flags & !(O_CREAT | O_EXCL | O_TRUNC | O_NONBLOCK | 0x400 | 0x80000 | 0x20000 | 0x8000 | 3) != 0
             || flags & 3 == 3 || flags & O_TRUNC != 0 && flags & 3 == 0 { return Some(-22); }
         let Some(fd) = self.handles[self.process][..OPEN_FILES].iter().position(Option::is_none) else { return Some(-24) };
         let Some(description) = self.free_description() else { return Some(-24); };
@@ -1141,6 +1142,22 @@ fn independent_append_descriptors_write_at_the_current_end() {
     let mut bytes = [0; 3];
     assert_eq!(files.pread(b, 0, &mut bytes), Ok(3));
     assert_eq!(&bytes, b"abc");
+}
+
+#[test]
+fn nginx_can_reopen_a_runtime_file_for_nonblocking_reads() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    let path = b"/tmp/runtime.log";
+    let writer = files.create_temp(cwd, path, 0x41, 0o600).unwrap() as u64;
+    assert_eq!(files.write(writer, b"ready"), Ok(5));
+    let reader = files.create_temp(cwd, path, 0x800, 0).unwrap();
+    assert!(reader >= 0, "nonblocking open returned {reader}");
+    let mut bytes = [0; 5];
+    assert_eq!(files.read(reader as u64, &mut bytes), Ok(5));
+    assert_eq!(&bytes, b"ready");
+    assert_eq!(files.status_flags(reader as u64).unwrap() & 0x800, 0x800);
 }
 
 #[test]
