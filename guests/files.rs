@@ -8,11 +8,13 @@ mod temporary_file;
 #[path = "named_pipe.rs"]
 mod named_pipe;
 const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 2 };
-const TEMP_FILES: usize = if matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork")) { 24 } else { 0 };
+// A native Passenger launch used 72 temporary regular files and 84 blocks
+// during startup. Reserve room for two overlapping worker handshakes.
+const TEMP_FILES: usize = if crate::link::channel::WORKER_VMS != 0 { 144 } else if matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork")) { 24 } else { 0 };
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
 const TEMP_DIRS: usize = if TEMP_FILES == 0 { 4 } else if crate::link::channel::WORKER_VMS != 0 { 40 } else { 16 };
-const TEMP_BLOCKS: usize = if TEMP_FILES == 0 { 0 } else { 64 };
+const TEMP_BLOCKS: usize = if crate::link::channel::WORKER_VMS != 0 { 192 } else if TEMP_FILES == 0 { 0 } else { 64 };
 const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
     || matches!(option_env!("LINUX_SQLITE_FILE"), Some(flag) if matches!(flag.as_bytes(), b"1"));
 const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
@@ -1449,6 +1451,30 @@ fn urandom_reads_partial_words_and_reports_character_device() {
     assert_eq!(files.read(fd as u64, &mut bytes[1..18]), Ok(17));
     assert_eq!((bytes[0], bytes[18]), (0xab, 0xab));
     assert_eq!(files.read(fd as u64, &mut []), Ok(0));
+}
+
+#[test]
+fn concurrent_worker_spawn_files_remain_readable_after_close() {
+    if crate::link::channel::WORKER_VMS == 0 { return; }
+    let mut files = Files::new();
+    for worker in 0..2 {
+        for step in 0..64 {
+            let path = format!("/tmp/worker-{worker}-arg-{step}");
+            let fd = files.create_temp(u64::from(AT_FDCWD), path.as_bytes(), 0xc2, 0o600).unwrap();
+            assert!(fd >= 0);
+            let size = if step % 4 == 0 { 513 } else { 1 };
+            assert_eq!(files.write(fd as u64, &[step; 513][..size]), Ok(size));
+            assert_eq!(files.close(fd as u64), 0);
+        }
+    }
+    for worker in 0..2 {
+        let path = format!("/tmp/worker-{worker}-arg-63");
+        let fd = files.create_temp(u64::from(AT_FDCWD), path.as_bytes(), 0, 0).unwrap();
+        let mut byte = [0];
+        assert_eq!(files.read(fd as u64, &mut byte), Ok(1));
+        assert_eq!(byte, [63]);
+        assert_eq!(files.close(fd as u64), 0);
+    }
 }
 
 #[test]
