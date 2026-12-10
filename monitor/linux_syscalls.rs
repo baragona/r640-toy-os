@@ -294,7 +294,7 @@ impl Process {
             SENDTO | RECVFROM
                 if (gpr[9] == 0
                     || (nr == SENDTO && gpr[9] == 0x4000)
-                    || (nr == RECVFROM && gpr[9] == MSG_DONTWAIT))
+                    || (nr == RECVFROM && gpr[9] & !(MSG_DONTWAIT | MSG_PEEK) == 0))
                     && gpr[7] == 0
                     && gpr[8] == 0 =>
             {

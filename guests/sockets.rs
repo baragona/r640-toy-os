@@ -589,6 +589,12 @@ impl<'a> Sockets<'a> {
         let owns_listener = self.listener_owners & (1 << process) != 0;
         let result: i64 = match nr {
             _ if too_long => -36,
+            READ if b & MSG_PEEK != 0 && self.events.is_unix(fd) => {
+                let n = self.events.peek(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
+                copied = n.max(0) as usize;
+                n
+            }
+            READ if b & MSG_PEEK != 0 && self.streams.get(index).is_none_or(|s| s.client.is_none()) => -88,
             IOCTL if b == FIOASYNC => self.events.set_async(fd, c != 0),
             FCNTL if b == F_SETOWN => self.events.set_async_owner(fd, c, self.process_id(process)),
             SOCKET if crate::link::channel::PREFORK && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
@@ -1403,7 +1409,7 @@ impl<'a> Sockets<'a> {
                     0
                 } else {
                     return self
-                        .wait_or_again(self.streams[index].nonblocking || b == MSG_DONTWAIT);
+                        .wait_or_again(self.streams[index].nonblocking || b & MSG_DONTWAIT != 0);
                 }
             }
             CLOSE => {
@@ -1421,14 +1427,15 @@ impl<'a> Sockets<'a> {
             READ if c == 0 => 0,
             READ => {
                 let max = (c as usize).min(LIMIT);
-                let Some(n) = self.streams[index]
-                    .tcp
-                    .stream_read(&mut self.reply[8..8 + max])
-                else {
+                let s = &mut self.streams[index];
+                let destination = &mut self.reply[8..8 + max];
+                let peek = b & MSG_PEEK != 0;
+                let received = if peek { s.tcp.stream_peek(destination) } else { s.tcp.stream_read(destination) };
+                let Some(n) = received else {
                     return self
-                        .wait_or_again(self.streams[index].nonblocking || b == MSG_DONTWAIT);
+                        .wait_or_again(self.streams[index].nonblocking || b & MSG_DONTWAIT != 0);
                 };
-                if n != 0 {
+                if n != 0 && !peek {
                     frame = self.streams[index].tcp.window_update(out);
                 }
                 if !self.streams[index].tcp.readable() {
@@ -1483,10 +1490,10 @@ impl<'a> Sockets<'a> {
             self.blocked_writes.save(self.slot, body);
             return self.wait_or_again(false);
         }
-        if nr == READ && result > 0 && self.events.is_unix(fd) {
+        if nr == READ && result > 0 && b & MSG_PEEK == 0 && self.events.is_unix(fd) {
             self.notified.fill(true);
         }
-        if nr == READ && result == -11 && self.events.waits_for_read(fd) {
+        if nr == READ && result == -11 && b & MSG_DONTWAIT == 0 && self.events.waits_for_read(fd) {
             return self.wait_or_again(false);
         }
         if nr == CLOSE && result == 0 {

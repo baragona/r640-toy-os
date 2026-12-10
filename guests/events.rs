@@ -399,6 +399,18 @@ impl Events {
             _ => -22,
         }
     }
+    pub fn peek(&self, fd: u64, out: &mut [u8]) -> i64 {
+        match self.entry(fd).map(|d| &d.object) {
+            Some(Object::UnixStream { buf, len, peer }) => {
+                if *len == 0 && peer.is_some() && !out.is_empty() { return -11; }
+                let n = out.len().min(*len);
+                out[..n].copy_from_slice(&buf[..n]);
+                n as i64
+            }
+            Some(Object::UnixSocket { .. }) => -107,
+            _ => -88,
+        }
+    }
     pub fn read(&mut self, fd: u64, out: &mut [u8]) -> i64 {
         match self.entry_mut(fd).map(|d| &mut d.object) {
             Some(Object::Counter(n)) if out.len() >= 8 => {

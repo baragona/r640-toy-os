@@ -120,6 +120,10 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(waiter.receive(&mut reply), Received::Message(11));
     assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), 3);
     assert_eq!(&reply[8..11], b"abc");
+    assert_eq!(request(service, 0, [READ, accepted as u64, MSG_PEEK | MSG_DONTWAIT, 1], &[]).0, -11);
+    assert_eq!(request(service, 2, [WRITE, client, 0, 1], b"p").0, 1);
+    assert_eq!(request(service, 0, [READ, accepted as u64, MSG_PEEK, 1], &[]), (1, b"p".to_vec()));
+    assert_eq!(request(service, 0, [READ, accepted as u64, 0, 1], &[]), (1, b"p".to_vec()));
     // Fill the receive buffer, then let the reader free space for a blocked writer.
     assert_eq!(request(service, 2, [WRITE, client, 0, 256], &[42; 256]).0, 256);
     let writer = Endpoint { outbound: Direction::SocketCall, own: &link::SOCKET_CALL[2], peer: &link::SOCKET_RETURN[2] };
@@ -401,10 +405,12 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     }
     let stream = request(service, 0, [abi::ACCEPT, fd, 0, 0x800], &[]).0 as u64;
     assert_eq!(stream, 4);
+    assert_eq!(request(service, 0, [abi::READ, stream, abi::MSG_PEEK | abi::MSG_DONTWAIT, 1], &[]).0, -11);
     frame[16..18].copy_from_slice(&43u16.to_be_bytes());
     frame[54..].copy_from_slice(b"abc");
     checksums(&mut frame);
     service.receive(&frame, mac, &mut out);
+    assert_eq!(request(service, 0, [abi::READ, stream, abi::MSG_PEEK, 1], &[]), (1, b"a".to_vec()));
     assert_eq!(
         request(service, 0, [abi::READ, stream, 0, 3], &[]),
         (3, b"abc".to_vec())

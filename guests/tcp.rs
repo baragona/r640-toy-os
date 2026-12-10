@@ -347,12 +347,16 @@ impl Server {
         }
         u32::from(self.readable()) | (u32::from(self.writable() != 0) * 4)
     }
-    pub fn stream_read(&mut self, out: &mut [u8]) -> Option<usize> {
+    pub fn stream_peek(&self, out: &mut [u8]) -> Option<usize> {
         if self.used == 0 && !self.eof && !out.is_empty() {
             return None;
         }
         let n = out.len().min(self.used);
         out[..n].copy_from_slice(&self.message[TOKEN_BYTES..TOKEN_BYTES + n]);
+        Some(n)
+    }
+    pub fn stream_read(&mut self, out: &mut [u8]) -> Option<usize> {
+        let n = self.stream_peek(out)?;
         self.message
             .copy_within(TOKEN_BYTES + n..TOKEN_BYTES + self.used, TOKEN_BYTES);
         self.used -= n;
