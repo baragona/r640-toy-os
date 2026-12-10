@@ -693,6 +693,45 @@ fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
 }
 
 #[test]
+fn alternate_stack_registration_preserves_previous_state_on_error() {
+    static HIGH: memory::LinuxPages = memory::LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    let mut ept = Ept::new();
+    ept.init(&RAM, channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    let mut threads = threads::Threads::new();
+    let input = STACK_TOP - 256;
+    let output = input + 24;
+    let mut call = |new: usize, old: usize| {
+        let mut regs = vmx::Registers::new();
+        regs.gpr[0] = 131;
+        regs.gpr[5] = new as u64;
+        regs.gpr[4] = old as u64;
+        threads.call(&RAM, &mut regs).unwrap() as i64
+    };
+    let mut request = [0; 24];
+    request[..8].copy_from_slice(&((STACK_TOP - 8192) as u64).to_le_bytes());
+    request[16..].copy_from_slice(&4096u64.to_le_bytes());
+    assert!(RAM.write(input, &request));
+    assert_eq!(call(input, output), 0);
+    let mut previous = [0; 24];
+    assert!(RAM.read(output, &mut previous));
+    assert_eq!(previous[8], 2); // SS_DISABLE before first registration
+    assert!(RAM.write(input + 16, &1u64.to_le_bytes()));
+    assert_eq!(call(input, 0), -12);
+    assert!(RAM.write(input + 8, &2u64.to_le_bytes()));
+    assert_eq!(call(input, usize::MAX), -14);
+    assert_eq!(call(0, output), 0);
+    assert!(RAM.read(output, &mut previous));
+    assert_eq!(previous, request);
+    assert_eq!(call(input, 0), 0);
+    assert_eq!(call(0, output), 0);
+    assert!(RAM.read(output, &mut previous));
+    let mut disabled = [0; 24];
+    disabled[8] = 2;
+    assert_eq!(previous, disabled);
+}
+
+#[test]
 fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     static HIGH: memory::LinuxPages = memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);

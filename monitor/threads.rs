@@ -19,7 +19,35 @@ struct Wait {
     deadline: Option<(u64, u64)>,
     timeout_result: i64,
 }
+// x86-64 stack_t: sp, flags plus padding, size. The guest owns the storage.
+#[derive(Clone, Copy)]
+struct SignalStack([u8; 24]);
+impl SignalStack {
+    const DISABLED: Self = {
+        let mut bytes = [0; 24];
+        bytes[8] = 2; // SS_DISABLE
+        Self(bytes)
+    };
+
+    fn configure(&mut self, ram: &Ram, input: usize, output: usize) -> u64 {
+        let mut next = *self;
+        if input != 0 {
+            if !ram.user_range(input, 24, false) || !ram.read(input, &mut next.0) { return EFAULT; }
+            let flags = u32::from_le_bytes(next.0[8..12].try_into().unwrap());
+            if flags == 2 { next = Self::DISABLED; }
+            else if flags != 0 { return EINVAL; }
+            else if u64::from_le_bytes(next.0[16..24].try_into().unwrap()) < 2048 {
+                return (-12i64) as u64;
+            }
+            next.0[12..16].fill(0);
+        }
+        if output != 0 && (!ram.user_range(output, 24, true) || !ram.write(output, &self.0)) { return EFAULT; }
+        *self = next;
+        0
+    }
+}
 struct Thread {
+    signal_stack: SignalStack,
     id: u32,
     wait: Option<Wait>,
     wait_child: Option<(i32, usize)>,
@@ -30,6 +58,7 @@ struct Thread {
 impl Thread {
     const fn empty() -> Self {
         Self {
+            signal_stack: SignalStack::DISABLED,
             id: 0,
             wait: None, wait_child: None,
             regs: Registers::new(),
@@ -39,6 +68,7 @@ impl Thread {
     }
 }
 struct SuspendedParent {
+    signal_stack: SignalStack,
     regs: Registers,
     state: UserState,
     context: [u8; core::mem::size_of::<super::shim_syscalls::ThreadContext>()],
@@ -109,7 +139,7 @@ impl Threads {
         super::memory::socket_endpoint(0)?.peer.packages.inherit(self.slots[self.active].syscall.endpoint_slot(), endpoint)?;
         let mut child_regs = regs.clone();
         child_regs.gpr[0] = 0;
-        child.slots[0] = Thread { id: pid, wait: None, wait_child: None, regs: child_regs, state,
+        child.slots[0] = Thread { signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
             syscall: super::linux_syscalls::Process::new(endpoint) };
         mailbox.own.fork_generation.store(pid, core::sync::atomic::Ordering::Release);
         self.next_id = next;
@@ -128,7 +158,7 @@ impl Threads {
         let mailbox = super::memory::socket_endpoint(endpoint)?;
         let pid = self.next_id.max(65536);
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
-        let mut parent = SuspendedParent { regs: regs.clone(), state: vmx::user_state()?,
+        let mut parent = SuspendedParent { signal_stack: self.slots[0].signal_stack, regs: regs.clone(), state: vmx::user_state()?,
             context: [0; size_of::<super::shim_syscalls::ThreadContext>()],
             actions: [0; size_of::<super::shim_syscalls::Dispositions>()],
             session_leader: read64(ram, super::memory::SESSION_LEADER), pid };
@@ -181,6 +211,7 @@ impl Threads {
         ram.write(super::memory::shim_context(0), &parent.context).then_some(())?;
         ram.write(super::memory::SIGNAL_ACTIONS, &parent.actions).then_some(())?;
         ram.write(super::memory::SESSION_LEADER, &parent.session_leader.to_le_bytes()).then_some(())?;
+        self.slots[0].signal_stack = parent.signal_stack;
         parent.state.restore()?;
         *regs = parent.regs;
         regs.gpr[0] = u64::from(parent.pid);
@@ -305,6 +336,7 @@ impl Threads {
         let g = &regs.gpr;
         let (a, b, c, d, e, f) = (g[5], g[4], g[3], g[9], g[7], g[8]);
         Some(match g[0] {
+            131 => self.slots[self.active].signal_stack.configure(ram, a as usize, b as usize),
             // There is no controlling terminal. Without setpgid, the session
             // leader is also the process group leader.
             112 => {
@@ -351,6 +383,7 @@ impl Threads {
                 let mask = read64(ram, super::memory::signal_mask_slot(self.active));
                 ram.write(super::memory::signal_mask_slot(i), &mask.to_ne_bytes()).then_some(())?;
                 self.slots[i] = Thread {
+                    signal_stack: SignalStack::DISABLED,
                     id,
                     wait: None, wait_child: None,
                     regs: child,
