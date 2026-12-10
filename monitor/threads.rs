@@ -47,7 +47,21 @@ impl SignalStack {
         0
     }
 }
+const SIGUSR1: u64 = 10;
+const USR1_MASK: u64 = 1 << (SIGUSR1 - 1);
+struct SignalDelivery {
+    handler: u64,
+    restorer: u64,
+    mask: u64,
+}
+struct SignalReturn {
+    registers: Registers,
+    state: UserState,
+    mask: u64,
+}
 struct Thread {
+    pending_signal: Option<SignalDelivery>,
+    signal_return: Option<SignalReturn>,
     signal_stack: SignalStack,
     id: u32,
     wait: Option<Wait>,
@@ -59,6 +73,7 @@ struct Thread {
 impl Thread {
     const fn empty() -> Self {
         Self {
+            pending_signal: None, signal_return: None,
             signal_stack: SignalStack::DISABLED,
             id: 0,
             wait: None, wait_child: None,
@@ -168,7 +183,7 @@ impl Threads {
         super::memory::socket_endpoint(0)?.peer.packages.inherit(parent_table, table)?;
         let mut child_regs = regs.clone();
         child_regs.gpr[0] = 0;
-        child.slots[0] = Thread { signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
+        child.slots[0] = Thread { pending_signal: None, signal_return: None, signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
             syscall };
         let generation = match target {
             ForkTarget::Worker(_) => &super::memory::socket_endpoint(endpoint)?.own.fork_generation,
@@ -316,7 +331,12 @@ impl Threads {
         true
     }
 
-    pub fn reset_exec_signal_stack(&mut self) { self.slots[self.active].signal_stack = SignalStack::DISABLED; }
+    pub fn reset_exec_signal_stack(&mut self) {
+        let thread = &mut self.slots[self.active];
+        thread.signal_stack = SignalStack::DISABLED;
+        thread.pending_signal = None;
+        thread.signal_return = None;
+    }
 
     pub fn retire_group(&mut self) {
         for t in &mut self.slots {
@@ -360,7 +380,28 @@ impl Threads {
             regs.gpr[0] = result as u64;
             t.wait_child = None;
         }
-        Some(t.syscall.ready(ram, &mut regs.gpr[0]))
+        if !t.syscall.ready(ram, &mut regs.gpr[0]) { return Some(false); }
+        if let Some(signal) = &t.pending_signal {
+            let mask_addr = super::memory::signal_mask_slot(slot);
+            let old_mask = read64(ram, mask_addr);
+            if t.signal_return.is_some() || old_mask & USR1_MASK != 0 || !UserState::in_user_mode()? { return Some(true); }
+            let state = vmx::user_state()?;
+            // Honor the x86-64 red zone and the SysV entry alignment. Only the
+            // return address is user-controlled. Restoration uses the saved VM state.
+            let stack = state.rsp.checked_sub(128).and_then(|sp| (sp & !15).checked_sub(8));
+            let Some(stack) = stack.filter(|sp| ram.user_range(*sp as usize, 8, true)
+                && ram.executable_address(signal.handler) && ram.executable_address(signal.restorer)) else {
+                t.id = 0;
+                return Some(false);
+            };
+            ram.write(stack as usize, &signal.restorer.to_le_bytes()).then_some(())?;
+            ram.write(mask_addr, &(old_mask | USR1_MASK | signal.mask).to_le_bytes()).then_some(())?;
+            t.signal_return = Some(SignalReturn { registers: regs.clone(), state, mask: old_mask });
+            regs.gpr[5] = SIGUSR1;
+            state.enter_signal(signal.handler, stack)?;
+            t.pending_signal = None;
+        }
+        Some(true)
     }
     pub fn timed_futex(&self, slot: usize) -> bool {
         self.slots[slot].wait.is_some_and(|w| w.deadline.is_some())
@@ -392,6 +433,37 @@ impl Threads {
         let g = &regs.gpr;
         let (a, b, c, d, e, f) = (g[5], g[4], g[3], g[9], g[7], g[8]);
         Some(match g[0] {
+            // Passenger interrupts the two helper threads observing a spawn.
+            // Only a same-group, non-restarting, one-argument signal is supported.
+            234 if self.slots[0].syscall.endpoint_slot() == super::channel::core_thread_mailbox(0)
+                && super::channel::CORE_THREADS > 1 && c == SIGUSR1 => {
+                let pid = read64(ram, super::memory::process_ids_slot(self.active)) as u32;
+                if a != u64::from(pid) || b == 0 { return Some((-3i64) as u64); }
+                let Some(slot) = self.slots.iter().position(|t| u64::from(t.id) == b) else { return Some((-3i64) as u64) };
+                let base = super::memory::SIGNAL_ACTIONS + (SIGUSR1 as usize - 1) * 32;
+                let handler = read64(ram, base);
+                if handler == 1 { return Some(0); }
+                let restorer = read64(ram, base + 16);
+                if read64(ram, base + 8) != 0x04000000 || !ram.executable_address(handler) || !ram.executable_address(restorer) {
+                    return Some((-95i64) as u64);
+                }
+                let t = &mut self.slots[slot];
+                t.pending_signal = Some(SignalDelivery { handler, restorer, mask: read64(ram, base + 24) });
+                if read64(ram, super::memory::signal_mask_slot(slot)) & USR1_MASK == 0 {
+                    t.syscall.interrupt_read();
+                    if t.wait_child.take().is_some() || t.wait.is_some() {
+                        t.wait = Some(Wait { addr: 0, bits: 0, deadline: Some((1, 0)), timeout_result: -4 });
+                    }
+                }
+                0
+            }
+            15 => {
+                let Some(saved) = self.slots[self.active].signal_return.take() else { return Some(EINVAL); };
+                saved.state.restore()?;
+                ram.write(super::memory::signal_mask_slot(self.active), &saved.mask.to_le_bytes()).then_some(())?;
+                *regs = saved.registers;
+                regs.gpr[0]
+            }
             131 => self.slots[self.active].signal_stack.configure(ram, a as usize, b as usize),
             // There is no controlling terminal. Without setpgid, the session
             // leader is also the process group leader.
@@ -442,6 +514,7 @@ impl Threads {
                 let mask = read64(ram, super::memory::signal_mask_slot(self.active));
                 ram.write(super::memory::signal_mask_slot(i), &mask.to_ne_bytes()).then_some(())?;
                 self.slots[i] = Thread {
+                    pending_signal: None, signal_return: None,
                     signal_stack: SignalStack::DISABLED,
                     id,
                     wait: None, wait_child: None,
@@ -559,6 +632,31 @@ fn read64(ram: &Ram, addr: usize) -> u64 {
 fn millis(id: u64) -> Option<u64> {
     let (s, n) = crate::ticks::clock(id)?;
     Some(s.saturating_mul(1000) + n / 1_000_000)
+}
+
+#[test]
+fn usr1_requires_a_live_thread_in_the_callers_group_and_a_valid_disposition() {
+    if super::channel::CORE_THREADS < 2 { return; }
+    static RAM: Ram = Ram::new();
+    let mut group = Threads::with_endpoint(super::channel::core_thread_mailbox(0), 2);
+    assert!(RAM.write(super::memory::process_ids_slot(0), &5u64.to_le_bytes()));
+    group.slots[1].id = 99;
+    let mut regs = Registers::new();
+    regs.gpr[0] = 234;
+    regs.gpr[5] = 6;
+    regs.gpr[4] = 99;
+    regs.gpr[3] = SIGUSR1;
+    assert_eq!(group.call(&RAM, &mut regs), Some((-3i64) as u64));
+    regs.gpr[5] = 5;
+    regs.gpr[4] = 100;
+    assert_eq!(group.call(&RAM, &mut regs), Some((-3i64) as u64));
+    regs.gpr[4] = 99;
+    assert_eq!(group.call(&RAM, &mut regs), Some((-95i64) as u64));
+    assert!(RAM.write(super::memory::SIGNAL_ACTIONS + 9*32, &1u64.to_le_bytes()));
+    assert_eq!(group.call(&RAM, &mut regs), Some(0));
+    assert!(group.slots[1].pending_signal.is_none());
+    regs.gpr[0] = 15;
+    assert_eq!(group.call(&RAM, &mut regs), Some(EINVAL));
 }
 
 #[test]

@@ -137,6 +137,12 @@ impl Process {
 
     pub fn waiting_slot(&self) -> Option<usize> { self.pending.map(|_| self.slot) }
 
+    pub fn interrupt_read(&self) {
+        if matches!(self.pending, Some(Reply::Read { .. })) {
+            if let Some(endpoint) = socket_endpoint(self.slot) { endpoint.interrupt_read(); }
+        }
+    }
+
     pub fn needs_clock(&self) -> bool {
         self.pending.is_some_and(|expected| self.socket_io || matches!(
             expected,

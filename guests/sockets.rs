@@ -543,6 +543,12 @@ impl<'a> Sockets<'a> {
         if let Some(header) = self.waiting[self.slot] {
             let expired = matches!(word(&header, 0), Some(POLL | EPOLL_PWAIT | SELECT))
                 && word(&header, 3).is_some_and(|deadline| self.deadline_reached(deadline));
+            if word(&header, 0) == Some(READ) && Link::socket_endpoint(self.slot).read_interrupted() {
+                self.waiting[self.slot] = None;
+                self.reply[..8].copy_from_slice(&(-4i64).to_le_bytes());
+                self.reply_len = 8;
+                return None;
+            }
             if !self.notified[self.slot] && !expired {
                 return None;
             }

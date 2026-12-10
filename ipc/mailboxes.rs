@@ -347,6 +347,7 @@ impl PackageTable<'_> {
 pub struct Page {
     published: AtomicU32,
     acknowledged: AtomicU32,
+    interrupted: AtomicU64, // valid bit and generation of one interrupted blocking read
     length: AtomicU32,
     payload: [AtomicU8; MAX_FRAME],
     pub canary: AtomicU8,
@@ -367,6 +368,7 @@ impl Page {
         Self {
             published: AtomicU32::new(0),
             acknowledged: AtomicU32::new(0),
+            interrupted: AtomicU64::new(0),
             length: AtomicU32::new(0),
             payload: [const { AtomicU8::new(0) }; MAX_FRAME],
             canary: AtomicU8::new(0),
@@ -409,6 +411,12 @@ impl Endpoint<'_> {
         self.peer.published.load(Acquire) != self.own.acknowledged.load(Relaxed)
     }
 
+    pub fn interrupt_read(&self) {
+        self.own.interrupted.store((1u64 << 32) | u64::from(self.own.published.load(Acquire)), Release);
+    }
+    pub fn read_interrupted(&self) -> bool {
+        self.peer.interrupted.load(Acquire) == (1u64 << 32) | u64::from(self.own.acknowledged.load(Relaxed))
+    }
     pub fn send(&self, bytes: &[u8]) -> bool {
         if !self.outbound.permits(bytes.len()) {
             return false;
@@ -421,6 +429,7 @@ impl Endpoint<'_> {
         for (slot, b) in self.own.payload.iter().zip(bytes) {
             slot.store(*b, Relaxed);
         }
+        self.own.interrupted.store(0, Relaxed);
         self.own.length.store(bytes.len() as u32, Relaxed);
         self.own.published.store(previous.wrapping_add(1), Release);
         true

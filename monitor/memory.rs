@@ -798,6 +798,7 @@ impl Ram {
             && end < self.limit()
             && (addr / PAGE..=end / PAGE).all(|p| self.1[p].load(Relaxed) & perm as u8 != 0)
     }
+    pub fn executable_address(&self, addr: u64) -> bool { self.permitted(addr as usize, 1, EXEC) }
     pub fn is_syscall(&self, rip: usize) -> bool {
         self.code_pair(rip, [0x0f, 0x05])
     }

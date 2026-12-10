@@ -298,6 +298,13 @@ fn blocking_pipe_read_waits_for_data(service: &mut sockets::Sockets) {
     let mut reply = [0; 9];
     poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    waiter.interrupt_read();
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Message(8));
+    assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -4);
+    assert!(waiter.send(&[READ, reader, 0, 1].map(u64::to_le_bytes).concat()));
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
     assert_eq!(request(service, 1, [WRITE, writer, 0, 1], b"x").0, 1);
     poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Message(9));

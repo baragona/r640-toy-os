@@ -632,6 +632,8 @@ mod vmx {
         pub const fn new() -> Self {
             Self { cr3: 0, rsp: 0, fs: 0 }
         }
+        pub fn in_user_mode() -> Option<bool> { Some(true) }
+        pub fn enter_signal(self, _: u64, _: u64) -> Option<()> { Some(()) }
         pub fn restore(&self) -> Option<()> {
             CURRENT_CR3.set(self.cr3);
             Some(())

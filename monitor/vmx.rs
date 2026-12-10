@@ -439,6 +439,14 @@ mod vmcs {
                 interruptibility: 0,
             }
         }
+        pub fn in_user_mode() -> Option<bool> { Some(read(GUEST_CS_SELECTOR)? & 3 == 3) }
+        pub fn enter_signal(mut self, handler: u64, stack: u64) -> Option<()> {
+            if read(GUEST_CS_SELECTOR)? & 3 != 3 { return None; }
+            self.rip = handler;
+            self.rsp = stack;
+            self.flags &= !((1 << 8) | (1 << 10) | (1 << 16));
+            self.restore()
+        }
         pub fn restore(&self) -> Option<()> {
             for (field, value) in [
                 (GUEST_CR3, self.cr3),
