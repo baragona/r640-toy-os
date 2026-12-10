@@ -39,8 +39,7 @@ pub struct Sockets {
     fork_generation: u32,
     subprocess_generation: u32,
     subprocess_parent: usize,
-    stdio_flags: [u64; 3],
-    shell_stdio_flags: [u64; 3],
+    stdio_flags: [[u64; 3]; THREAD_SLOTS],
     shell_io: crate::shell_io::ShellIo,
     shell_fd: bool,
     local_mac: Option<[u8; 6]>,
@@ -118,8 +117,7 @@ impl Sockets {
             fork_generation: 0,
             subprocess_generation: 0,
             subprocess_parent: 0,
-            stdio_flags: [0; 3],
-            shell_stdio_flags: [0; 3],
+            stdio_flags: [[0; 3]; THREAD_SLOTS],
             shell_io: crate::shell_io::ShellIo::new(),
             shell_fd: false,
             local_mac: None,
@@ -234,7 +232,7 @@ impl Sockets {
         self.closed_stdio.fill(0);
         self.package_cloexec.fill(0);
         self.console_aliases.fill([None; 8]);
-        self.stdio_flags.fill(0);
+        self.stdio_flags.fill([0; 3]);
         self.listener = Listener::Closed;
         self.listener_owners = 0;
         self.listener_nonblocking = false;
@@ -262,6 +260,7 @@ impl Sockets {
             self.events.inherit(0, worker)?;
             self.closed_stdio[worker] = self.closed_stdio[0];
             self.console_aliases[worker] = self.console_aliases[0];
+            self.stdio_flags[worker] = self.stdio_flags[0];
             self.package_cloexec[worker] = self.package_cloexec[0];
             self.listener_owners = (self.listener_owners & !(1 << worker)) | ((self.listener_owners & 1) << worker);
             self.fork_generation = generation;
@@ -292,6 +291,7 @@ impl Sockets {
                 self.events.inherit(parent, child)?;
                 self.closed_stdio[child] = self.closed_stdio[parent];
                 self.console_aliases[child] = self.console_aliases[parent];
+                self.stdio_flags[child] = self.stdio_flags[parent];
                 if self.listener_owners & (1 << parent) != 0 { self.listener_owners |= 1 << child; }
             }
         }
@@ -479,6 +479,13 @@ impl Sockets {
                 let result = self.events.redirect_pipe(fd, b);
                 if result >= 0 { self.closed_stdio[process] &= !(1 << b); }
                 result
+            }
+            // Restore a saved standard stream after a shell redirection.
+            DUP2 if b < 3 && alias.is_some_and(|(stream, _)| stream == b) => {
+                self.events.close(b);
+                self.closed_stdio[process] &= !(1 << b);
+                self.stdio_flags[process][b as usize] &= !SOCK_CLOEXEC;
+                b as i64
             }
             DUP2 if !closed && fd == b && fd < 3 => fd as i64,
             DUP2 => -9,
@@ -763,8 +770,7 @@ impl Sockets {
                 0
             }
             FCNTL if fd <= 2 => {
-                let flags = if shell { &mut self.shell_stdio_flags } else { &mut self.stdio_flags };
-                let flags = &mut flags[fd as usize];
+                let flags = &mut self.stdio_flags[process][fd as usize];
                 match b {
                     1 => i64::from(*flags & SOCK_CLOEXEC != 0),
                     2 => {

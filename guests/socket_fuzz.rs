@@ -132,11 +132,16 @@ fn pipe_can_replace_closed_stderr(service: &mut sockets::Sockets) {
     assert_eq!(result, 0);
     let reader = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
     let writer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    let saved = request(service, slot, [FCNTL, 2, 0, 10], &[]).0 as u64;
+    assert_eq!(saved, 10);
     assert_eq!(request(service, slot, [CLOSE, 2, 0, 0], &[]).0, 0);
     assert_eq!(request(service, slot, [FCNTL, writer, 0, 2], &[]).0, 2);
     assert_eq!(request(service, slot, [WRITE, 2, 0, 2], b"ok").0, 2);
     assert_eq!(request(service, slot, [READ, reader, 0, 2], &[]), (2, b"ok".to_vec()));
-    for fd in [reader, writer, 2] { assert_eq!(request(service, slot, [CLOSE, fd, 0, 0], &[]).0, 0); }
+    assert_eq!(request(service, slot, [DUP2, saved, 2, 0], &[]).0, 2);
+    for fd in [saved, writer] { assert_eq!(request(service, slot, [CLOSE, fd, 0, 0], &[]).0, 0); }
+    assert_eq!(request(service, slot, [READ, reader, 0, 2], &[]).0, 0);
+    assert_eq!(request(service, slot, [CLOSE, reader, 0, 0], &[]).0, 0);
 }
 
 fn console_duplicates_belong_to_each_process(service: &mut sockets::Sockets) {
