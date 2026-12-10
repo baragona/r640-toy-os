@@ -760,7 +760,8 @@ impl Process {
                     }
                 }
             }
-            READV if c > 16 || !ram.user_range(b as usize, c as usize * 16, false) => Some(14),
+            READV | WRITEV if c > IOV_MAX as u64 => Some(22),
+            READV if !ram.user_range(b as usize, c as usize * 16, false) => Some(14),
             READV => {
                 let mut dst = 0;
                 let mut capacity = 0;
@@ -781,11 +782,12 @@ impl Process {
                 }
             }
             WRITEV => {
-                if c > 16 || !ram.user_range(b as usize, (c as usize) * 16, false) {
+                if !ram.user_range(b as usize, (c as usize) * 16, false) {
                     Some(14)
                 } else {
                     let mut err = None;
                     for i in 0..c as usize {
+                        if size == packet.len() { break; }
                         let mut v = [0; 16];
                         ram.read(b as usize + i * 16, &mut v);
                         let ptr = word(&v, 0)? as usize;
@@ -1116,6 +1118,23 @@ mod tests {
         let mut out = [0; 4];
         MAPPED.read(dst, &mut out);
         assert_eq!(&out, b"test");
+        // Passenger uses one iovec per response header before the body.
+        let many = dst + 512;
+        for i in 0..32 {
+            MAPPED.write(many + i * 16, &(dst as u64).to_ne_bytes());
+            MAPPED.write(many + i * 16 + 8, &4u64.to_ne_bytes());
+        }
+        regs[0] = WRITEV;
+        regs[4] = many as u64;
+        regs[3] = 32;
+        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        let mut gathered = [0; HEADER + 128];
+        assert_eq!(kernel.receive(&mut gathered), Received::Message(gathered.len()));
+        assert_eq!(word(&gathered, 3), Some(128));
+        assert!(gathered[HEADER..].chunks_exact(4).all(|bytes| bytes == b"test"));
+        assert!(kernel.send(&128u64.to_ne_bytes()));
+        assert!(process.ready(&MAPPED, &mut regs[0]));
+
         let mut regs = [0; 15];
         regs[0] = EPOLL_CREATE;
         regs[5] = 512;
