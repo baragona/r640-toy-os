@@ -6,6 +6,7 @@ PHDRS {
     ro PT_LOAD FLAGS(4);
     data PT_LOAD FLAGS(6);
     dma PT_LOAD FLAGS(6);
+    blocks PT_LOAD FLAGS(6);
     files PT_LOAD FLAGS(6);
 }
 SECTIONS {
@@ -36,6 +37,8 @@ SECTIONS {
         . = ALIGN(4096); } :dma
     ASSERT(SIZEOF(.dma) == 0 || (rx_ring_end == 0x180100 && tx_ring_end == 0x180200 && rx_start == 0x181000 && tx_start == 0x189000 && . == 0x191000), "unexpected I350 DMA layout")
     ASSERT(. <= 0x1c0000, "DMA pool overlaps guest stack")
+    .temporary_blocks 0x180000 (NOLOAD) : { *(.temporary_blocks) } :blocks
+    ASSERT(SIZEOF(.temporary_blocks) <= 0x20000, "temporary storage overlaps database storage")
     .kernel_files 0x1a0000 (NOLOAD) : { *(.kernel_files) } :files
     ASSERT(SIZEOF(.kernel_files) <= 0x20000, "kernel files overlap grant window")
     .grant_probe 0x1c0000 (NOLOAD) : { KEEP(*(.grant_probe)) } :NONE

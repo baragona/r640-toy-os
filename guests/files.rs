@@ -4,7 +4,7 @@
 #[path = "ram_file.rs"]
 mod ram_file;
 #[path = "temporary_file.rs"]
-mod temporary_file;
+pub(crate) mod temporary_file;
 #[path = "named_pipe.rs"]
 mod named_pipe;
 const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 2 };
@@ -14,7 +14,7 @@ const TEMP_FILES: usize = if crate::link::channel::WORKER_VMS != 0 { 144 } else 
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
 const TEMP_DIRS: usize = if TEMP_FILES == 0 { 4 } else if crate::link::channel::WORKER_VMS != 0 { 40 } else { 16 };
-const TEMP_BLOCKS: usize = if crate::link::channel::WORKER_VMS != 0 { 192 } else if TEMP_FILES == 0 { 0 } else { 64 };
+pub(crate) const TEMP_BLOCKS: usize = if crate::link::channel::WORKER_VMS != 0 { 192 } else if TEMP_FILES == 0 { 0 } else { 64 };
 const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
     || matches!(option_env!("LINUX_SQLITE_FILE"), Some(flag) if matches!(flag.as_bytes(), b"1"));
 const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };

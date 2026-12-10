@@ -1044,7 +1044,9 @@ impl Ept {
                     6 => Perms::Write,
                     _ => return None,
                 };
-                // Only the kernel ELF can request private RAM for its database and journal.
+                // Only the kernel guest may populate these two zero-filled private storage regions.
+                let temp_blocks = role == Role::Kernel && addr == DMA && size == 0
+                    && end <= KERNEL_FILE_STORAGE && matches!(perms, Perms::Write);
                 let kernel_files = role == Role::Kernel && addr == KERNEL_FILE_STORAGE && size == 0
                     && end <= super::resource_manager_calls::PAGE_WINDOW && matches!(perms, Perms::Write);
                 if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms as u64 == 3 {
@@ -1061,7 +1063,7 @@ impl Ept {
                     }
                 } else if addr < ENTRY
                     || (end > super::channel::BASE
-                        && !kernel_files && !(role.linux_abi() && addr >= HIGH_BASE && end <= ram.limit()))
+                        && !kernel_files && !temp_blocks && !(role.linux_abi() && addr >= HIGH_BASE && end <= ram.limit()))
                 {
                     return None;
                 }

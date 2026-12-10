@@ -3,15 +3,39 @@
 
 // Allocate file data from a fixed block pool. A PID or password file costs
 // one block, and each inode can still grow to the original 8 KiB limit.
-const BLOCK: usize = 512;
+pub(crate) const BLOCK: usize = 512;
 const FILE_BLOCKS: usize = 8192 / BLOCK;
 const NONE: u8 = u8::MAX;
+use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+pub(crate) type Block = [AtomicU8; BLOCK];
+
+// The kernel guest is single-threaded. Its fixed block pool lives in private
+// zero-filled RAM, so building the socket service never copies it on the stack.
+#[cfg(not(test))]
+use crate::link::TEMPORARY_BLOCKS as DATA;
+
 pub struct Blocks<const N: usize> {
-    data: [[u8; BLOCK]; N],
+    #[cfg(test)]
+    data: [Block; N],
     used: [bool; N],
 }
 impl<const N: usize> Blocks<N> {
-    pub const fn new() -> Self { assert!(N <= NONE as usize); Self { data: [[0; BLOCK]; N], used: [false; N] } }
+    pub const fn new() -> Self {
+        assert!(N <= NONE as usize);
+        #[cfg(not(test))]
+        assert!(N == DATA.len());
+        Self {
+            #[cfg(test)]
+            data: [const { [const { AtomicU8::new(0) }; BLOCK] }; N],
+            used: [false; N]
+        }
+    }
+    fn data(&self) -> &[Block] {
+        #[cfg(test)]
+        { &self.data }
+        #[cfg(not(test))]
+        { &DATA }
+    }
 }
 pub struct TemporaryFile {
     name: [u8; 108],
@@ -51,7 +75,7 @@ impl TemporaryFile {
         let count = self.length.saturating_sub(offset).min(out.len());
         for (pos, dest) in (offset..).zip(&mut out[..count]) {
             let index = self.blocks[pos / BLOCK];
-            *dest = if index == NONE { 0 } else { pool.data[index as usize][pos % BLOCK] };
+            *dest = if index == NONE { 0 } else { pool.data()[index as usize][pos % BLOCK].load(Relaxed) };
         }
         count
     }
@@ -65,10 +89,10 @@ impl TemporaryFile {
             let free = pool.used.iter().position(|&used| !used).ok_or(-28)?;
             *index = u8::try_from(free).map_err(|_| -28)?;
             pool.used[free] = true;
-            pool.data[free].fill(0);
+            for byte in &pool.data()[free] { byte.store(0, Relaxed); }
         }
         for (pos, &byte) in (start..end).zip(data) {
-            pool.data[self.blocks[pos / BLOCK] as usize][pos % BLOCK] = byte;
+            pool.data()[self.blocks[pos / BLOCK] as usize][pos % BLOCK].store(byte, Relaxed);
         }
         self.length = self.length.max(end);
         Ok(())
