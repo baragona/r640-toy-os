@@ -484,11 +484,15 @@ impl Sockets {
             DUP2 => -9,
             FCNTL if matches!(b, 0 | 1030) && self.events.pipe_inode(fd).is_some() => {
                 // F_DUPFD and F_DUPFD_CLOEXEC share the open pipe description.
-                if c >= 48 { -22 } else if let Some(target) = (c.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
-                    .find(|&n| self.console_aliases[process][(n - CONSOLE_ALIAS_BASE) as usize].is_none()
-                        && self.events.pipe_inode(n).is_none()) {
+                if c >= 48 { -22 } else if let Some(target) = (c..3).find(|&n| self.closed_stdio[process] & (1 << n) != 0)
+                    .or_else(|| (c.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
+                        .find(|&n| self.console_aliases[process][(n - CONSOLE_ALIAS_BASE) as usize].is_none()
+                            && self.events.pipe_inode(n).is_none())) {
                     let result = self.events.redirect_pipe(fd, target);
-                    if result >= 0 && b == 1030 { self.events.fcntl(target, 2, 1); }
+                    if result >= 0 {
+                        if target < 3 { self.closed_stdio[process] &= !(1 << target); }
+                        if b == 1030 { self.events.fcntl(target, 2, 1); }
+                    }
                     result
                 } else { -24 }
             }

@@ -124,6 +124,21 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [CLOSE, fresh, 0, 0], &[]).0, 0);
 }
 
+// A shell may close stderr before duplicating a pipe at the lowest free descriptor.
+fn pipe_can_replace_closed_stderr(service: &mut sockets::Sockets) {
+    use abi::*;
+    let slot = 2;
+    let (result, pair) = request(service, slot, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(result, 0);
+    let reader = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    assert_eq!(request(service, slot, [CLOSE, 2, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, slot, [FCNTL, writer, 0, 2], &[]).0, 2);
+    assert_eq!(request(service, slot, [WRITE, 2, 0, 2], b"ok").0, 2);
+    assert_eq!(request(service, slot, [READ, reader, 0, 2], &[]), (2, b"ok".to_vec()));
+    for fd in [reader, writer, 2] { assert_eq!(request(service, slot, [CLOSE, fd, 0, 0], &[]).0, 0); }
+}
+
 fn console_duplicates_belong_to_each_process(service: &mut sockets::Sockets) {
     use abi::*;
     let fd = request(service, 0, [FCNTL, 2, 1030, 10], &[]).0;
@@ -291,6 +306,7 @@ fn socket_packets_and_ethernet_frames() {
     blocking_pipe_read_waits_for_data(&mut service);
     if link::channel::PREFORK {
         console_duplicates_belong_to_each_process(&mut service);
+        pipe_can_replace_closed_stderr(&mut service);
         unix_listener_round_trip(&mut service);
         subprocess_exit_wakes_pipe_poll(&mut service, 0);
         subprocess_exit_wakes_pipe_poll(&mut service, THREAD_SLOTS - 1);
