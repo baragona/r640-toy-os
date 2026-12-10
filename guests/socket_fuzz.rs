@@ -173,7 +173,8 @@ fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets, slot: usize) 
 }
 
 fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
-    let address = [2, 0, 0x1f, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let [high, low] = sockets::LISTEN_PORT.to_be_bytes();
+    let address = [2, 0, high, low, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let fd = request(service, 0, [abi::SOCKET, 2, 0x801, 6], &[]).0 as u64;
     if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
         assert_eq!(fd, 7);
@@ -207,6 +208,9 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     }
     assert_eq!(request(service, 0, [abi::GETSOCKOPT, fd, 6, 3], &[]).0, -92);
     assert_eq!(request(service, 0, [abi::SETSOCKOPT, fd, 1, 99], &[0; 4]).0, -92);
+    let mut other_port = address;
+    other_port[3] ^= 1;
+    assert_eq!(request(service, 0, [abi::BIND, fd, 0, 16], &other_port).0, -99);
     assert_eq!(request(service, 0, [abi::BIND, fd, 0, 16], &address).0, 0);
     assert_eq!(request(service, 0, [abi::LISTEN, fd, 1, 0], &[]).0, 0);
     let mut frame = [0; 57];
@@ -217,7 +221,7 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     frame[23] = 6;
     frame[26..30].copy_from_slice(&[192, 0, 2, 10]);
     frame[30..34].copy_from_slice(&net::ADDRESS);
-    frame[34..38].copy_from_slice(&[0xc0, 1, 0x1f, 0x90]);
+    frame[34..38].copy_from_slice(&[0xc0, 1, high, low]);
     frame[46..50].copy_from_slice(&[0x50, 2, 0x10, 0]);
     checksums(&mut frame[..54]);
     assert_eq!(service.receive(&frame[..54], mac, &mut out), Some(54));
@@ -396,7 +400,8 @@ fn socket_packets_and_ethernet_frames() {
                 args = [abi::BIND, 3, 0, 16];
                 n = 16;
                 packet[abi::HEADER..abi::HEADER + 16].fill(0);
-                packet[abi::HEADER..abi::HEADER + 4].copy_from_slice(&[2, 0, 0x1f, 0x90]);
+                let [high, low] = sockets::LISTEN_PORT.to_be_bytes();
+                packet[abi::HEADER..abi::HEADER + 4].copy_from_slice(&[2, 0, high, low]);
             }
             2 => {
                 args = [abi::LISTEN, 3, 1, 0];
@@ -423,7 +428,7 @@ fn socket_packets_and_ethernet_frames() {
             input[20..22].fill(0);
             input[23] = 6;
             input[30..34].copy_from_slice(&net::ADDRESS);
-            input[36..38].copy_from_slice(&8080u16.to_be_bytes());
+            input[36..38].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
             input[46] = 0x50;
             if round % 4 == 0 {
                 input[47] = 2;

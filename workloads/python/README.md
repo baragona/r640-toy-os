@@ -154,6 +154,9 @@ mask, listening socket, pipes and open files. Inherited packaged-file descriptor
 share their read offsets. The master can wait for the worker or poll with
 `waitpid(-1, WNOHANG)`.
 
+The kernel guest accepts one TCP listen port, configured at image build time
+with `LINUX_LISTEN_PORT` (default 8080).
+
 A prefork image can reserve one additional writable file at an absolute path
 with the Docker build argument `LINUX_RUNTIME_FILE`. For an application log,
 leave the path out of the immutable file manifest and let the server create it.

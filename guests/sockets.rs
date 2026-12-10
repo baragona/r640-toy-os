@@ -9,6 +9,13 @@ use core::sync::atomic::Ordering::Relaxed;
 
 // One listener and a bounded set of independent accepted streams. Descriptors and the bind policy
 // belong to the kernel VM; the Linux binary receives only syscall results.
+pub(super) const LISTEN_PORT: u16 = match option_env!("LINUX_LISTEN_PORT") {
+    Some(text) => match u16::from_str_radix(text, 10) {
+        Ok(port) if port > 0 => port,
+        _ => panic!("LINUX_LISTEN_PORT must be 1..65535"),
+    },
+    None => 8080,
+};
 const TLS_CLIENT: bool = matches!(env!("LINUX_MODE").as_bytes(), b"tls-client" | b"tls-client-wrong");
 const TLS_REQUEST: &[u8] = b"GET /transfer.bin HTTP/1.0\r\n\r\n";
 pub struct Sockets {
@@ -128,7 +135,7 @@ impl Sockets {
                 client: None,
                 cloexec: false,
                 nonblocking: false,
-                tcp: Server::new(8080),
+                tcp: Server::new(LISTEN_PORT),
             }),
             slot: 0,
             waiting: [None; THREAD_SLOTS],
@@ -233,7 +240,7 @@ impl Sockets {
         self.listener_nonblocking = false;
         self.listener_cloexec = false;
         for stream in &mut self.streams {
-            *stream = Stream { client: None, cloexec: false, nonblocking: false, tcp: Server::new(8080) };
+            *stream = Stream { client: None, cloexec: false, nonblocking: false, tcp: Server::new(LISTEN_PORT) };
         }
         self.waiting.fill(None);
         self.notified.fill(true);
@@ -1092,7 +1099,7 @@ impl Sockets {
             }
             BIND | LISTEN | ACCEPT if fd != LISTENER || self.listener == Listener::Closed => -9,
             BIND if self.listener != Listener::Created || c != 16 || body.len() != 16 => -22,
-            BIND if body[..4] != [2, 0, 0x1f, 0x90]
+            BIND if body[..2] != [2, 0] || body[2..4] != LISTEN_PORT.to_be_bytes()
                 || !(body[4..8] == [0; 4] || body[4..8] == crate::net::ADDRESS) =>
             {
                 -99
