@@ -107,7 +107,7 @@ fn service_timers(ms: u64) {
         }
     }
     let clocks = CLOCK_SLOTS.load(core::sync::atomic::Ordering::Acquire);
-    for slot in 0..channel::THREAD_SLOTS {
+    for slot in 0..channel::SOCKET_ENDPOINTS {
         if clocks & (1 << slot) != 0 {
             if let Some(endpoint) = memory::socket_endpoint(slot) {
                 endpoint.own.monotonic_ms.fetch_max(ms, Relaxed);
@@ -123,7 +123,7 @@ fn service_timers(ms: u64) {
     BELLS.tick();
 }
 
-const CAP_SLOTS: usize = channel::SOCKET_BELL_BASE as usize + channel::THREAD_SLOTS;
+const CAP_SLOTS: usize = channel::SOCKET_BELL_BASE as usize + channel::SOCKET_ENDPOINTS;
 static CAPS: [super::lock::Lock<Space<CAP_SLOTS>>; 5] =
     [const { super::lock::Lock::new(Space::new()) }; 5];
 
@@ -217,10 +217,10 @@ static CPUS: [super::lock::Lock<vmx::Cpu>; VCPUS] =
 fn affinity(id: usize) -> usize {
     PLACEMENT[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire) as usize
 }
-// This auxiliary VMCS runs under VM zero's queue claim and consumes the
-// same quantum. Always detach before releasing the claim on a pooled core.
-static EXEC_PTHREAD: super::lock::Lock<vmx::Cpu> = super::lock::Lock::new(vmx::Cpu::new());
-static EXEC_PTHREAD_TURN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+// Each auxiliary VMCS runs under VM zero's queue claim and detaches before
+// that claim can move to another physical core.
+static EXEC_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::EXEC_THREADS - 1] = [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::EXEC_THREADS - 1];
+static EXEC_PTHREAD_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
     // One generation per EPT on this logical processor. The cache stays
     // on the core when a pooled VMCS moves to another processor.
@@ -239,19 +239,20 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 cpu.needs_attach = false;
             }
             cpu.set_quantum(QUANTA[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire));
-            let secondary = channel::EXEC_THREADS == 2 && id == 0
-                && RECOVERY_THREADS.wait(|g| g.live_mask() & 2 != 0)
-                && EXEC_PTHREAD_TURN.fetch_xor(true, Relaxed);
-            let result = if secondary {
-                EXEC_PTHREAD.wait(|thread| {
+            let exec_slot = if channel::EXEC_THREADS > 1 && id == 0 {
+                let candidate = EXEC_PTHREAD_TURN.fetch_add(1, Relaxed) % channel::EXEC_THREADS;
+                if RECOVERY_THREADS.wait(|group| group.live_mask() & (1 << candidate) != 0) { candidate } else { 0 }
+            } else { 0 };
+            let result = if exec_slot != 0 {
+                EXEC_PTHREADS.get(exec_slot - 1)?.wait(|thread| {
                     if !thread.alive {
                         let pointer = EPTS[0].wait(|table| table.pointer());
-                        thread.init(hw, pointer, Some(1), vmx::Entry::User(RAM[0].start(Role::ExecChild)), QUANTA[0].load(Relaxed))?;
+                        thread.init(hw, pointer, Some(exec_slot), vmx::Entry::User(RAM[0].start(Role::ExecChild)), QUANTA[0].load(Relaxed))?;
                         thread.generation = 0;
                     }
                     thread.attach(hw)?;
                     thread.set_quantum(QUANTA[0].load(Relaxed));
-                    let result = step(thread, id, 1, device, previous, core, &mut ept_seen[0]);
+                    let result = step(thread, id, exec_slot, device, previous, core, &mut ept_seen[0]);
                     thread.detach()?;
                     if !thread.alive { cpu.alive = false; }
                     result
@@ -263,9 +264,9 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 // The worker may already be reading the pipes or waiting for this PID.
                 let status = EXIT_CODES[0].load(core::sync::atomic::Ordering::Acquire);
                 let clean_exit = result.is_some() && !cpu.alive && status <= u8::MAX.into();
-                if channel::EXEC_THREADS == 2 {
-                    EXEC_PTHREAD.wait(|thread| thread.alive = false);
-                    EXEC_PTHREAD_TURN.store(false, Relaxed);
+                if channel::EXEC_THREADS > 1 {
+                    for helper in &EXEC_PTHREADS { helper.wait(|thread| thread.alive = false); }
+                    EXEC_PTHREAD_TURN.store(0, Relaxed);
                 }
                 if clean_exit {
                     // This role has one vCPU. Its queue claim stays held while its
@@ -357,9 +358,10 @@ static QUANTA: [core::sync::atomic::AtomicU32; 5] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 const NAMESPACE_BASE: usize = 6;
 const MAILBOX_BASE: usize = 45;
-const DEVICE_SLOT: usize = 49;
+const DEVICE_SLOT: usize = MAILBOX_BASE + channel::SOCKET_ENDPOINTS;
 const MEMORY_BASE: usize = DEVICE_SLOT + 1;
-struct Manager { banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MEMORY_BASE + memory::MEMORY_BANKS }> }
+const _: () = assert!(MEMORY_BASE + memory::MEMORY_BANKS <= super::allocation::EXTRA_REPLIES);
+struct Manager { banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS - 4 }> }
 static MANAGER: super::lock::Lock<Manager> =
     super::lock::Lock::new(Manager { banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
@@ -380,7 +382,7 @@ impl Manager {
             self.authority.install(vm, Right::Schedule { vm, vcpus, cores })?;
         }
         for bank in 0..memory::MEMORY_BANKS { self.authority.install(MEMORY_BASE + bank, Right::MemoryBank(bank))?; }
-        for mailbox in 0..channel::THREAD_SLOTS {
+        for mailbox in 0..channel::SOCKET_ENDPOINTS {
             self.authority.install(MAILBOX_BASE + mailbox, Right::Mailbox(mailbox))?;
         }
         for id in 0..ROLES.len() {
@@ -720,7 +722,7 @@ fn step(
         if !threads.wait(|g| {
             if slot != 0 && g.vfork_active() { return Some(false); }
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
-            if !ready && role == Role::ExecChild && channel::EXEC_THREADS == 2 {
+            if !ready && role == Role::ExecChild && channel::EXEC_THREADS > 1 {
                 // Both contexts have one queue claim. Poll each pending call
                 // on its turn; parking the claim would also park its sibling.
                 if g.syscall().needs_clock() {
@@ -951,7 +953,7 @@ fn step(
                 }
                 if nr == super::linux_syscalls::SCHED_GETAFFINITY {
                     cpu.regs.gpr[0] = group.get_affinity(ram, arg as i32, cpu.regs.gpr[4] as usize,
-                        cpu.regs.gpr[3] as usize, affinity(id));
+                        cpu.regs.gpr[3] as usize, if role == Role::ExecChild { 1 } else { affinity(id) });
                     return Some(true);
                 }
                 if let Some(ret) = group.call(ram, &mut cpu.regs) {

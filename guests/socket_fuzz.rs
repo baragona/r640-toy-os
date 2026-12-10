@@ -61,6 +61,11 @@ fn request(
     panic!("no reply to operation {}", args[0]);
 }
 
+// Visit every mailbox and allow one poll per reply publication.
+fn poll_mailboxes(service: &mut sockets::Sockets, frame: &mut [u8; link::channel::FRAME_CAPACITY]) {
+    for _ in 0..2 * link::channel::SOCKET_ENDPOINTS { service.poll(frame); }
+}
+
 fn checksums(frame: &mut [u8]) {
     frame[24..26].fill(0);
     let ip_sum = net::checksum(&frame[14..34]);
@@ -94,11 +99,11 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     let wait = [EPOLL_PWAIT, ep, 1, u64::MAX].map(u64::to_le_bytes).concat();
     assert!(waiter.send(&wait));
     let mut frame = [0; link::channel::FRAME_CAPACITY];
-    for _ in 0..8 { service.poll(&mut frame); }
+    poll_mailboxes(service, &mut frame);
     let mut reply = [0; 20];
     assert_eq!(waiter.receive(&mut reply), Received::Empty);
     assert_eq!(request(service, 2, [CONNECT, client, 0, address.len() as u64], &address).0, 0);
-    for _ in 0..8 { service.poll(&mut frame); }
+    poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Message(20));
     assert_eq!(&reply[8..], &event);
     let (accepted, peer) = request(service, 0, [ACCEPT, server, 1, SOCK_CLOEXEC], &[]);
@@ -106,10 +111,10 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(peer, [1, 0]);
     let read = [READ, accepted as u64, 0, 3].map(u64::to_le_bytes).concat();
     assert!(waiter.send(&read));
-    for _ in 0..8 { service.poll(&mut frame); }
+    poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Empty);
     assert_eq!(request(service, 2, [WRITE, client, 0, 3], b"abc").0, 3);
-    for _ in 0..8 { service.poll(&mut frame); }
+    poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Message(11));
     assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), 3);
     assert_eq!(&reply[8..11], b"abc");
@@ -119,10 +124,10 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     let mut pending = [WRITE, client, 0, 1].map(u64::to_le_bytes).concat();
     pending.push(7);
     assert!(writer.send(&pending));
-    for _ in 0..8 { service.poll(&mut frame); }
+    poll_mailboxes(service, &mut frame);
     assert_eq!(writer.receive(&mut reply), Received::Empty);
     assert_eq!(request(service, 0, [READ, accepted as u64, 0, 256], &[]), (256, vec![42; 256]));
-    for _ in 0..8 { service.poll(&mut frame); }
+    poll_mailboxes(service, &mut frame);
     assert_eq!(writer.receive(&mut reply), Received::Message(8));
     assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), 1);
     assert_eq!(request(service, 0, [READ, accepted as u64, 0, 1], &[]), (1, vec![7]));
@@ -185,10 +190,10 @@ fn blocking_pipe_read_waits_for_data(service: &mut sockets::Sockets) {
     assert!(waiter.send(&[READ, reader, 0, 1].map(u64::to_le_bytes).concat()));
     let mut frame = [0; link::channel::FRAME_CAPACITY];
     let mut reply = [0; 9];
-    for _ in 0..8 { service.poll(&mut frame); }
+    poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Empty);
     assert_eq!(request(service, 1, [WRITE, writer, 0, 1], b"x").0, 1);
-    for _ in 0..8 { service.poll(&mut frame); }
+    poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Message(9));
     assert_eq!(reply, [1, 0, 0, 0, 0, 0, 0, 0, b'x']);
     assert_eq!(request(service, 0, [FCNTL, reader, 4, 0x800], &[]).0, 0);
@@ -213,10 +218,10 @@ fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets, slot: usize) 
     assert!(waiter.send(&[POLL, reader | (1 << 32), u64::MAX, u64::MAX].map(u64::to_le_bytes).concat()));
     let mut frame = [0; link::channel::FRAME_CAPACITY];
     let mut reply = [0; 10];
-    for _ in 0..8 { service.poll(&mut frame); }
+    poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Empty);
     worker.vfork_generation.store(0, std::sync::atomic::Ordering::Release);
-    for _ in 0..8 { service.poll(&mut frame); }
+    poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Message(10));
     assert_ne!(u16::from_le_bytes(reply[8..].try_into().unwrap()) & 16, 0);
     assert_eq!(request(service, slot, [CLOSE, reader, 0, 0], &[]).0, 0);

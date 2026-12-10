@@ -12,7 +12,13 @@ pub const BASE: usize = 0x160000;
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
-pub const MAILBOX_COUNT: usize = 6 + 2 * THREAD_SLOTS;
+pub const MAX_THREAD_CONTEXTS: usize = if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
+pub const SOCKET_ENDPOINTS: usize = if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
+pub const MAILBOX_COUNT: usize = 6 + 2 * SOCKET_ENDPOINTS;
+pub const fn exec_thread_mailbox(slot: usize) -> usize {
+    assert!(slot < EXEC_THREADS);
+    if slot == 0 { 2 } else if EXEC_THREADS == 2 { 1 } else { THREAD_SLOTS + slot - 1 }
+}
 pub const REPORT_RUNTIME: usize = 360;
 pub const REPORT_SCHEDULER: usize = REPORT_RUNTIME + size_of::<u64>();
 pub const REPORT_JIT: usize = REPORT_SCHEDULER + 4 * size_of::<u64>();
@@ -59,11 +65,14 @@ pub const PREFORK: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matc
 pub const EXEC_GENERATION: u32 = 1 << 31;
 pub const EXEC_CHILD_PATH: &str = match option_env!("LINUX_EXEC_CHILD") { Some(s) => s, None => "" };
 pub const EXEC_CHILD: bool = !EXEC_CHILD_PATH.is_empty();
-// Endpoint 1 is lent to a second pthread in the exec image; both threads
-// share the exec VM's existing scheduling grant.
+// All exec threads share one scheduling grant. Larger groups get separate
+// kernel request channels after the original four endpoints.
 pub const EXEC_THREADS: usize = match option_env!("LINUX_EXEC_THREADS") {
     None => 1,
-    Some(n) => match n.as_bytes() { b"1" => 1, b"2" => 2, _ => panic!("unsupported exec thread count") },
+    Some(n) => match n.as_bytes() {
+        [digit @ b'1'..=b'6'] => (*digit - b'0') as usize,
+        _ => panic!("unsupported exec thread count"),
+    },
 };
 const _: () = assert!(EXEC_THREADS == 1 || EXEC_CHILD);
 const _: () = assert!(!EXEC_CHILD || PREFORK);
@@ -99,6 +108,20 @@ fn primary_socket_grant_stops_at_the_first_sibling_mailbox() {
     assert_eq!(primary_socket_capacity(&[Role::SqlWriter, Role::Linux, Role::SqlRecovery]), 2);
 }
 
+#[test]
+fn exec_thread_mailboxes_fit_the_image_and_do_not_overlap_other_processes() {
+    let mut used = [false; SOCKET_ENDPOINTS];
+    let main = primary_socket_capacity(&[Role::ExecChild, Role::Linux, Role::ForkChild]);
+    used[..main].fill(true);
+    used[Role::ForkChild.primary_socket_slot().unwrap()] = true;
+    for slot in 0..EXEC_THREADS {
+        let mailbox = exec_thread_mailbox(slot);
+        assert!(!used[mailbox]);
+        used[mailbox] = true;
+    }
+    assert!(TEST_REPORT + 4096 <= 0x180000); // DMA region in guest_layout.ld
+}
+
 #[derive(Clone, Copy)]
 pub enum Direction {
     Rx,
@@ -126,13 +149,13 @@ impl Direction {
     }
     pub const fn index(self) -> usize {
         match self {
-            Self::SocketReturn => Self::SocketCall as usize + THREAD_SLOTS,
+            Self::SocketReturn => Self::SocketCall as usize + SOCKET_ENDPOINTS,
             _ => self as usize,
         }
     }
     pub const fn pages(self) -> usize {
         match self {
-            Self::SocketCall | Self::SocketReturn => THREAD_SLOTS,
+            Self::SocketCall | Self::SocketReturn => SOCKET_ENDPOINTS,
             _ => 1,
         }
     }

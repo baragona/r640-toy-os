@@ -177,11 +177,12 @@ exit status. After a normal process exit, the same VM can run a fresh copy of
 the packaged executable. An ordinary fork child can also replace its image
 and keep its PID and inherited descriptors.
 
-For a threaded exec child, set `LINUX_EXEC_THREADS=2`. The two pthreads
-take turns on the exec VM's scheduling grant. Each has its own VMCS, trap
-stack and socket request mailbox. This configuration reserves mailbox 1
-for the second pthread and leaves the original Linux process with one thread.
-The default exec child has one thread.
+Set `LINUX_EXEC_THREADS` to reserve one through six pthread contexts for
+the exec child. They take turns on its scheduling grant. Each has its own
+VMCS, trap stack and socket request mailbox. The two-thread build lends mailbox 1 to the
+second pthread, leaving one for the original Linux process. Builds with three
+or more contexts allocate additional mailboxes. The default exec child has
+one thread.
 
 Set `LINUX_RESTART_ON_TEMPFAIL=1` to supervise the prefork service. When the
 master is down to its main thread, its worker and subprocess have exited, and

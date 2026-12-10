@@ -54,8 +54,8 @@ pub use super::shim_syscalls::SIGNAL_ACTIONS;
 // Process-wide supervisor state, copied along with signal dispositions on fork.
 pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<shim_syscalls::Dispositions>();
 const _: () = assert!(SESSION_LEADER + 8 <= SIGNAL_ACTIONS + PAGE);
-const _: () = assert!(super::channel::THREAD_SLOTS * TSS_STRIDE <= PAGE
-    && TRAP_STACK_BASE + super::channel::THREAD_SLOTS * 2 * PAGE <= SIGNAL_ACTIONS
+const _: () = assert!(super::channel::MAX_THREAD_CONTEXTS * TSS_STRIDE <= PAGE
+    && TRAP_STACK_BASE + super::channel::MAX_THREAD_CONTEXTS * 2 * PAGE <= SIGNAL_ACTIONS
     && SIGNAL_ACTIONS + PAGE <= ENTRY
     && size_of::<super::shim_syscalls::SignalAction>() * super::shim_syscalls::SIGNAL_COUNT <= PAGE);
 pub fn tss_address(slot: usize) -> usize { TSS + slot * TSS_STRIDE }
@@ -197,7 +197,7 @@ pub struct Ram(
 const LINUX_SP: usize = boot::INITIAL_SP;
 pub const BOOT_INFO: usize = SHIM_STACK_TOP - PAGE;
 pub fn socket_endpoint(slot: usize) -> Option<super::channel::Endpoint<'static>> {
-    if slot >= super::channel::THREAD_SLOTS {
+    if slot >= super::channel::SOCKET_ENDPOINTS {
         return None;
     }
     Some(super::channel::Endpoint {
@@ -721,7 +721,7 @@ impl Ram {
     pub fn copy_shim_output(&self, slot: usize, dst: usize, source: usize, len: usize) -> bool {
         let mut scratch = [0; 256];
         let Some(bytes) = scratch.get_mut(..len) else { return false };
-        slot < super::channel::THREAD_SLOTS && source >= trap_stack_top(slot) - PAGE
+        slot < super::channel::MAX_THREAD_CONTEXTS && source >= trap_stack_top(slot) - PAGE
             && source.checked_add(len).is_some_and(|end| end <= shim_context(slot))
             && self.user_range(dst, len, true) && self.read(source, bytes) && self.write(dst, bytes)
     }

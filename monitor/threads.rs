@@ -7,7 +7,7 @@ use super::{
 
 #[path = "child_processes.rs"]
 mod child_processes;
-use super::channel::THREAD_SLOTS as MAX_THREADS;
+use super::channel::MAX_THREAD_CONTEXTS as MAX_THREADS;
 const EFAULT: u64 = (-14i64) as u64;
 const EINVAL: u64 = (-22i64) as u64;
 const EAGAIN: u64 = (-11i64) as u64;
@@ -88,7 +88,7 @@ pub struct Threads {
 }
 impl Threads {
     pub const fn new() -> Self {
-        Self::with_endpoint(0, MAX_THREADS)
+        Self::with_endpoint(0, super::channel::THREAD_SLOTS)
     }
     pub const fn with_endpoint(endpoint: usize, slot_limit: usize) -> Self {
         let mut slots = [const { Thread::empty() }; MAX_THREADS];
@@ -389,7 +389,10 @@ impl Threads {
                     wait: None, wait_child: None,
                     regs: child,
                     state,
-                    syscall: self.slots[self.active].syscall.child(i),
+                    syscall: self.slots[self.active].syscall.child(
+                        if super::channel::EXEC_THREADS > 2 && self.slots[0].syscall.endpoint_slot() == 2 {
+                            super::channel::exec_thread_mailbox(i)
+                        } else { i }),
                 };
                 self.slots[i].syscall.publish_file_table()?;
                 ram.write(c as usize, &id.to_ne_bytes());

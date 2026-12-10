@@ -5,7 +5,12 @@ use super::{
     resource_manager_calls::*,
 };
 
-const REPLY_BASE: usize = 16;
+// The four original reply handles precede the page grants. Additional
+// exec-thread replies live above the device and memory-bank handles.
+pub const EXTRA_REPLIES: usize = 60;
+fn reply_slot(mailbox: usize) -> Option<usize> {
+    if mailbox < 4 { Some(16 + mailbox) } else { EXTRA_REPLIES.checked_add(mailbox - 4) }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RuntimeRequest {
@@ -106,7 +111,7 @@ pub fn bind_reply<const S: usize>(
     let slot = (operand & 255) as usize;
     let id = bases.get(vm)?.checked_add(slot)?;
     if slot >= vcpus || !*created.get(id)? { return None; }
-    authority.install(REPLY_BASE + mailbox, Right::Reply { mailbox, vcpu: id })
+    authority.install(reply_slot(mailbox)?, Right::Reply { mailbox, vcpu: id })
 }
 
 // Only the manager grants capabilities into guest namespaces. Its single
@@ -115,7 +120,7 @@ pub fn unbind_reply<const S: usize>(
     authority: &mut Space<S>, mailbox_handle: u32, delegated: impl FnOnce(Right) -> bool,
 ) -> Option<()> {
     let Right::Mailbox(mailbox) = authority.get(u64::from(mailbox_handle))? else { return None };
-    let slot = REPLY_BASE.checked_add(mailbox)?;
+    let slot = reply_slot(mailbox)?;
     let right = authority.get(slot as u64)?;
     if !matches!(right, Right::Reply { mailbox: bound, .. } if bound == mailbox) || delegated(right) {
         return None;

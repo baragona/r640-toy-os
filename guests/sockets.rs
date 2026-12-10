@@ -3,7 +3,7 @@
 #[path = "kernel_requests.rs"]
 mod abi;
 use super::{link::Link, tcp::Server};
-use crate::link::channel::{Received, THREAD_SLOTS};
+use crate::link::channel::{Received, SOCKET_ENDPOINTS, THREAD_SLOTS};
 use abi::*;
 use core::sync::atomic::Ordering::Relaxed;
 
@@ -49,9 +49,9 @@ pub struct Sockets {
     listener_nonblocking: bool,
     streams: [Stream; 3],
     slot: usize,
-    waiting: [Option<[u8; HEADER]>; THREAD_SLOTS],
-    notified: [bool; THREAD_SLOTS],
-    blocked_writes: [[u8; LIMIT]; THREAD_SLOTS],
+    waiting: [Option<[u8; HEADER]>; SOCKET_ENDPOINTS],
+    notified: [bool; SOCKET_ENDPOINTS],
+    blocked_writes: [[u8; LIMIT]; SOCKET_ENDPOINTS],
     call: [u8; HEADER + LIMIT],
     #[cfg(linux_diagnostic)]
     writer_holds_lock: bool,
@@ -136,9 +136,9 @@ impl Sockets {
                 tcp: Server::new(LISTEN_PORT),
             }),
             slot: 0,
-            waiting: [None; THREAD_SLOTS],
-            notified: [false; THREAD_SLOTS],
-            blocked_writes: [[0; LIMIT]; THREAD_SLOTS],
+            waiting: [None; SOCKET_ENDPOINTS],
+            notified: [false; SOCKET_ENDPOINTS],
+            blocked_writes: [[0; LIMIT]; SOCKET_ENDPOINTS],
             call: [0; HEADER + LIMIT],
             #[cfg(linux_diagnostic)]
             writer_holds_lock: false,
@@ -349,7 +349,7 @@ impl Sockets {
             self.shell_io.half_close(true);
             self.notified.fill(true);
         }
-        let now = (0..THREAD_SLOTS)
+        let now = (0..SOCKET_ENDPOINTS)
             .map(|i| Link::socket_endpoint(i).peer.monotonic_ms.load(Relaxed))
             .max()
             .unwrap_or(0);
@@ -378,7 +378,7 @@ impl Sockets {
             }
             return None;
         }
-        self.slot = (self.slot + 1) % THREAD_SLOTS;
+        self.slot = (self.slot + 1) % SOCKET_ENDPOINTS;
         if self.waiting[self.slot].is_some() { self.sync_process_descriptors()?; }
         if let Some(header) = self.waiting[self.slot] {
             let expired = matches!(word(&header, 0), Some(POLL | EPOLL_PWAIT | SELECT))

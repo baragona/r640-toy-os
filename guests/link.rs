@@ -35,12 +35,12 @@ pub static WEB_REQUEST: Page = Page::empty();
 pub static WEB_RESPONSE: Page = Page::empty();
 #[cfg_attr(not(test), link_section = ".ipc.socket_call")]
 #[cfg_attr(not(test), no_mangle)]
-pub static SOCKET_CALL: [Page; channel::THREAD_SLOTS] =
-    [const { Page::empty() }; channel::THREAD_SLOTS];
+pub static SOCKET_CALL: [Page; channel::SOCKET_ENDPOINTS] =
+    [const { Page::empty() }; channel::SOCKET_ENDPOINTS];
 #[cfg_attr(not(test), link_section = ".ipc.socket_return")]
 #[cfg_attr(not(test), no_mangle)]
-pub static SOCKET_RETURN: [Page; channel::THREAD_SLOTS] =
-    [const { Page::empty() }; channel::THREAD_SLOTS];
+pub static SOCKET_RETURN: [Page; channel::SOCKET_ENDPOINTS] =
+    [const { Page::empty() }; channel::SOCKET_ENDPOINTS];
 #[cfg(all(role = "kernel", app_fault_test))]
 #[cfg_attr(not(test), link_section = ".ipc.report")]
 #[cfg_attr(not(test), no_mangle)]
