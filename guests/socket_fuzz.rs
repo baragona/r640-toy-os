@@ -233,7 +233,7 @@ fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets, slot: usize) 
 fn daemon_can_redirect_its_standard_streams(service: &mut sockets::Sockets) {
     use abi::*;
     let slot = 2;
-    let (null, _) = request(service, slot, [OPENAT, (-100i64) as u64, 0, 2], b"/dev/null");
+    let (null, _) = request(service, slot, [OPENAT, (-100i64) as u64, 0, 2 | 0x400], b"/dev/null");
     assert!(null >= 3);
     for target in [0, 1] {
         assert_eq!(request(service, slot, [DUP2, null as u64, target, 0], &[]).0, target as i64);

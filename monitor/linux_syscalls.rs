@@ -793,6 +793,12 @@ impl Process {
                 }
             }
             DUP2 => { args = [nr, a, b, 0]; None }
+            EPOLL_CREATE if (a as i32) <= 0 => Some(22),
+            EPOLL_CREATE => {
+                // Linux checks a positive historical size hint and creates an unflagged epoll fd.
+                args = [EPOLL_CREATE1, 0, 0, 0];
+                None
+            }
             DUP | EPOLL_CREATE1 | EVENTFD2 => {
                 args = [nr, a, if nr == EVENTFD2 { b } else { 0 }, 0];
                 None
@@ -1080,6 +1086,15 @@ mod tests {
         let mut out = [0; 4];
         MAPPED.read(dst, &mut out);
         assert_eq!(&out, b"test");
+        let mut regs = [0; 15];
+        regs[0] = EPOLL_CREATE;
+        regs[5] = 512;
+        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        assert_eq!(kernel.receive(&mut call), Received::Message(HEADER));
+        assert_eq!((word(&call, 0), word(&call, 1)), (Some(EPOLL_CREATE1), Some(0)));
+        assert!(kernel.send(&32u64.to_ne_bytes()));
+        assert!(process.ready(&MAPPED, &mut regs[0]));
+        assert_eq!(regs[0], 32);
         // Memcached batches responses into a single sendmsg. A partial write
         // can use the first nonempty vector even when many more follow it.
         let header = dst + 512;
@@ -1221,7 +1236,7 @@ mod tests {
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),
                         54 => assert!(alive && regs[0] as i64 == -92),
-                        7 | 9 | 10 | 11 | 42 | 232 | 233 | 281 => assert!(alive && regs[0] as i64 == -22),
+                        7 | 9 | 10 | 11 | 42 | EPOLL_CREATE | 232 | 233 | 281 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
                         318 => assert!(alive && regs[0] == 0),

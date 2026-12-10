@@ -1184,7 +1184,7 @@ fn step(
                 }
                 if nr == super::linux_syscalls::SCHED_GETAFFINITY {
                     cpu.regs.gpr[0] = group.get_affinity(ram, arg as i32, cpu.regs.gpr[4] as usize,
-                        cpu.regs.gpr[3] as usize, if role == Role::ExecChild || role == Role::ForkChild { 1 } else { affinity(id) });
+                        cpu.regs.gpr[3] as usize, if matches!(role, Role::ExecChild | Role::ForkChild | Role::Worker(_)) { 1 } else { affinity(id) });
                     return Some(true);
                 }
                 if let Some(ret) = group.call(ram, &mut cpu.regs) {

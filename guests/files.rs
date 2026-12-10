@@ -444,7 +444,7 @@ impl Files {
             }
             3 | 0xc0 | 0x200 | 0x20000
         } else if node == Node::Null {
-            3 | 0x40 | 0x200
+            3 | 0x40 | 0x200 | 0x400 // O_APPEND has no offset effect on /dev/null.
         } else if key.is_some() {
             2 | 0xc0
         } else if node == Node::Pid {
