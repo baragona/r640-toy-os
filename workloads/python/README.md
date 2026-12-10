@@ -190,6 +190,16 @@ and execs. The core has one scheduling grant and its own descriptor table.
 `probe-exec-feedback.c --passenger-core` exercises both generations and
 checks that the grandchild can report its identity over the inherited socket.
 
+The two-worker Passenger/Django run on the diskless R640 uses
+`LINUX_PREFORK_MIB=512`, `LINUX_EXEC_THREADS=6` and `LINUX_CORE_THREADS=17`.
+On the Linux reference, Passenger core briefly had 17 live threads while
+starting the workers and settled at 15. To check that a blocked dependency
+leaves the other worker available, hold a disposable Redis GET reply after
+Redis returns it. From a separate HTTP connection, read a known chat from an
+immutable SQLite fixture and check its UUID and title. Release Redis only
+after that response arrives, then check the returned Redis value and the
+distinct worker PIDs.
+
 Set `LINUX_RESTART_ON_TEMPFAIL=1` to supervise the prefork service. When the
 master is down to its main thread, its worker and subprocess have exited, and
 it calls `exit_group(75)`, the supervisor launches the original command with
