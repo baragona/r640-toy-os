@@ -381,7 +381,12 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     }
     assert_eq!(request(service, parent, [CLOSE, writer, 0, 0], &[]).0, 0);
     link::SOCKET_CALL[worker_mailbox(1)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
-    assert_eq!(request(service, worker_mailbox(2), [WRITE, writer, 0, 1], b"w").0, 1);
+    let child = worker_mailbox(2);
+    for (source, target) in [(reader,3), (writer,4), (3,0), (4,1), (4,2)] {
+        assert_eq!(request(service, child, [DUP2, source, target, 0], &[]).0, target as i64);
+    }
+    for fd in [3,4] { assert_eq!(request(service, child, [CLOSE, fd, 0, 0], &[]).0, 0); }
+    assert_eq!(request(service, child, [WRITE, 1, 0, 1], b"w").0, 1);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]), (1, b"w".to_vec()));
     link::SOCKET_CALL[worker_mailbox(2)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]).0, 0);

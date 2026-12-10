@@ -664,7 +664,7 @@ impl<'a> Sockets<'a> {
             CHMOD => self.files.chmod_directory(body, b as u32)
                 .unwrap_or_else(|| self.events.unix_chmod(body, b as u32)),
             BIND | LISTEN | ACCEPT | CLOSE | FCNTL | GETSOCKNAME | SETSOCKOPT
-                if crate::link::channel::PREFORK && fd == LISTENER && !owns_listener && !unix_alias => -9,
+                if crate::link::channel::PREFORK && fd == LISTENER && !owns_listener && !unix_alias && self.events.pipe_inode(fd).is_none() => -9,
             CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,
             NEWFSTATAT if closed && body.is_empty() && c == 0x1000 => -9,
             DUP2 if !shell && b == LISTENER && self.events.is_unix(fd) => {
@@ -681,6 +681,15 @@ impl<'a> Sockets<'a> {
                 self.events.close(b);
                 self.closed_stdio[process] &= !(1 << b);
                 self.stdio_flags[process][b as usize] = u64::from(self.files.status_flags(b)?);
+                result
+            }
+            DUP2 if !shell && self.events.pipe_inode(fd).is_some() && matches!(b, LISTENER | CLIENT)
+                && crate::link::channel::WORKER_VMS != 0 && (0..crate::link::channel::WORKER_VMS).any(|w| crate::link::channel::worker_table(w) == process) => {
+                let result = self.events.redirect_pipe(fd, b);
+                if result >= 0 && b == LISTENER && owns_listener {
+                    self.listener_owners &= !(1 << process);
+                    if self.listener_owners == 0 { self.listener = Listener::Closed; }
+                }
                 result
             }
             DUP2 if !shell && self.events.pipe_inode(fd).is_some() && b < 3 => {
@@ -711,7 +720,7 @@ impl<'a> Sockets<'a> {
                     result
                 } else { -24 }
             }
-            CLOSE if (CONSOLE_ALIAS_BASE..crate::files::FILE_FD).contains(&fd) && self.events.pipe_inode(fd).is_some() => self.events.close(fd),
+            CLOSE if (matches!(fd, LISTENER | CLIENT) || (CONSOLE_ALIAS_BASE..crate::files::FILE_FD).contains(&fd)) && self.events.pipe_inode(fd).is_some() => self.events.close(fd),
             READ | WRITE | FCNTL if fd < crate::events::BASE && self.events.pipe_inode(fd).is_some() => {
                 match nr {
                     FCNTL => self.events.fcntl(fd, b, c),
@@ -1493,14 +1502,17 @@ impl<'a> Sockets<'a> {
             _ => -38,
         };
         #[cfg(linux_diagnostic)]
-        if let Some(i) = [SOCKET, BIND, LISTEN, ACCEPT, CONNECT, GETSOCKOPT, READ, WRITE, CLOSE, EPOLL_CTL, EPOLL_PWAIT, SHUTDOWN].iter().position(|&call| call == nr) {
-            let history = &SOCKET_HISTORY[self.slot];
-            let cursor = &mut self.history_cursor[self.slot];
-            // SOCKET's first argument is the address family. Other traced calls take an fd.
-            let entry = (1 << 63) | (nr << 48) | ((fd & 0xffff) << 32) | u64::from(result as u32);
-            history[*cursor].store(entry, Relaxed);
-            *cursor = (*cursor + 1) % history.len();
-            self.trace[i] = (self.trace[i].0.saturating_add(1), fd as u32, result);
+        {
+            let index = [SOCKET, BIND, LISTEN, ACCEPT, CONNECT, GETSOCKOPT, READ, WRITE, CLOSE, EPOLL_CTL, EPOLL_PWAIT, SHUTDOWN]
+                .iter().position(|&call| call == nr);
+            if let Some(i) = index { self.trace[i] = (self.trace[i].0.saturating_add(1), fd as u32, result); }
+            if index.is_some() || matches!(nr, PIPE2 | DUP2 | FCNTL | FCHOWN | MKNODAT | UNLINKAT) {
+                let history = &SOCKET_HISTORY[self.slot];
+                let cursor = &mut self.history_cursor[self.slot];
+                let entry = (1 << 63) | (nr << 48) | ((fd & 0xffff) << 32) | u64::from(result as u32);
+                history[*cursor].store(entry, Relaxed);
+                *cursor = (*cursor + 1) % history.len();
+            }
         }
         #[cfg(linux_diagnostic)]
         if matches!(nr, OPENAT | NEWFSTATAT) {

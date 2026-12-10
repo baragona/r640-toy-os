@@ -76,7 +76,8 @@ impl Events {
     fn bit(&self, fd: u64) -> u16 {
         1 << match fd {
             0..=2 => fd + 1,
-            3 => 12, // Unix-stream alias over the process-local TCP listener number
+            3 => 12, // aliases used by Passenger while redirecting child I/O
+            4 => 13,
             8..=15 => fd - 8 + 4,
             _ => 0,
         }
@@ -89,7 +90,7 @@ impl Events {
     }
     fn index(&self, fd: u64) -> Option<usize> {
         let bit = self.bit(fd);
-        if matches!(fd, 0..=3 | 8..=15) {
+        if matches!(fd, 0..=4 | 8..=15) {
             return self.objects.iter().position(|d| d.as_ref().is_some_and(|d| d.owners[self.process] & bit != 0));
         }
         let i = usize::try_from(fd.checked_sub(BASE)?).ok()?;
@@ -108,14 +109,14 @@ impl Events {
     pub fn close_all(&mut self, process: usize) -> Option<()> {
         let saved = self.process;
         self.select_process(process)?;
-        for fd in (0..4).chain(8..16).chain(BASE..BASE + N as u64) { self.close(fd); }
+        for fd in (0..5).chain(8..16).chain(BASE..BASE + N as u64) { self.close(fd); }
         self.process = saved;
         Some(())
     }
     pub fn close_on_exec(&mut self, process: usize) -> Option<()> {
         let saved = self.process;
         self.select_process(process)?;
-        for fd in (0..4).chain(8..16).chain(BASE..BASE + N as u64) {
+        for fd in (0..5).chain(8..16).chain(BASE..BASE + N as u64) {
             if self.fcntl(fd, 1, 0) == 1 { self.close(fd); }
         }
         self.process = saved;
@@ -140,7 +141,7 @@ impl Events {
     }
     pub fn redirect_pipe(&mut self, source: u64, target: u64) -> i64 {
         let Some(index) = self.index(source) else { return -9; };
-        if !matches!(target, 0..=2 | 8..=15) || self.pipe_inode(source).is_none() { return -9; }
+        if !matches!(target, 0..=4 | 8..=15) || self.pipe_inode(source).is_none() { return -9; }
         if source != target {
             self.close(target);
             let bit = self.bit(target);
