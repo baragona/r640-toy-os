@@ -3,6 +3,14 @@
 // Process-local descriptors for the Linux event loop. The bounded tables
 // belong to the kernel sibling, which already owns file and socket state.
 use crate::link::channel::PROCESS_TABLES;
+use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+pub(super) const PIPE_BYTES: usize = 1024;
+pub struct PipeBuffers([[AtomicU8; PIPE_BYTES]; N / 2]);
+impl PipeBuffers {
+    pub const fn new() -> Self {
+        Self([const { [const { AtomicU8::new(0) }; PIPE_BYTES] }; N / 2])
+    }
+}
 pub const BASE: u64 = 32;
 // The Passenger watchdog keeps six pipe pairs alongside epoll, eventfd
 // and Unix sockets. The independently running Passenger core needs another
@@ -33,7 +41,7 @@ struct Watch {
 enum Object {
     Epoll([Option<Watch>; WATCHES]),
     Counter(u64),
-    Reader { buf: [u8; crate::sockets::abi::LIMIT], len: usize, eof: bool },
+    Reader { buffer: usize, head: usize, len: usize, eof: bool },
     Writer(u64),
     UnixSocket { listening: bool, pending: Option<usize> },
     UnixStream { peer: Option<usize>, read_closed: bool, write_closed: bool, buf: [u8; 256], len: usize },
@@ -59,15 +67,18 @@ struct UnixName {
     socket: Option<usize>,
     mode: u32,
 }
-pub struct Events {
+pub struct Events<'a> {
+    pipes: &'a PipeBuffers,
     objects: [Option<Descriptor>; N],
     names: [Option<UnixName>; UNIX_NAMES],
     next_inode: u64,
     process: usize,
 }
-impl Events {
-    pub const fn new() -> Self {
-        Self { objects: [None; N], names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
+impl<'a> Events<'a> {
+    #[cfg(test)]
+    pub fn new() -> Self { Self::with_buffers(Box::leak(Box::new(PipeBuffers::new()))) }
+    pub const fn with_buffers(pipes: &'a PipeBuffers) -> Self {
+        Self { pipes, objects: [None; N], names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         if process >= PROCESS_TABLES { return None; }
@@ -178,11 +189,13 @@ impl Events {
         if flags & !(CLOEXEC | NONBLOCK) != 0 {
             return Err(-22);
         }
+        let buffer = (0..self.pipes.0.len()).find(|i| !self.objects.iter().flatten().any(|d|
+            matches!(d.object, Object::Reader { buffer, .. } if buffer == *i))).ok_or(-23i64)?;
         let inode = self.next_inode;
         let next = inode.checked_add(1).ok_or(-75i64)?;
         let r = self.add(
             Object::Reader {
-                buf: [0; crate::sockets::abi::LIMIT],
+                buffer, head: 0,
                 len: 0,
                 eof: false,
             },
@@ -436,6 +449,7 @@ impl Events {
         }
     }
     pub fn read(&mut self, fd: u64, out: &mut [u8]) -> i64 {
+        let pipes = self.pipes;
         match self.entry_mut(fd).map(|d| &mut d.object) {
             Some(Object::Counter(n)) if out.len() >= 8 => {
                 if *n == 0 {
@@ -459,13 +473,15 @@ impl Events {
                 }
                 n as i64
             }
-            Some(Object::Reader { buf, len, eof }) => {
+            Some(Object::Reader { buffer, head, len, eof }) => {
                 if *len == 0 && !*eof && !out.is_empty() {
                     return -11;
                 };
                 let n = (*len).min(out.len());
-                out[..n].copy_from_slice(&buf[..n]);
-                buf.copy_within(n..*len, 0);
+                for (offset, dst) in out[..n].iter_mut().enumerate() {
+                    *dst = pipes.0[*buffer][(*head + offset) % PIPE_BYTES].load(Relaxed);
+                }
+                *head = (*head + n) % PIPE_BYTES;
                 *len -= n;
                 if *len == 0 {
                     self.drained(fd, 1);
@@ -477,6 +493,7 @@ impl Events {
         }
     }
     pub fn write(&mut self, fd: u64, input: &[u8]) -> i64 {
+        let pipes = self.pipes;
         let Some(d) = self.entry_mut(fd) else {
             return -9;
         };
@@ -508,16 +525,18 @@ impl Events {
             Object::Writer(r) => {
                 let r = *r;
                 let Some(Descriptor {
-                    object: Object::Reader { buf, len, .. },
+                    object: Object::Reader { buffer, head, len, .. },
                     ..
                 }) = self.objects.get_mut(r.wrapping_sub(BASE) as usize).and_then(Option::as_mut)
                 else {
                     return -32;
                 };
-                if input.len() > buf.len() - *len {
+                if input.len() > PIPE_BYTES - *len {
                     return -11;
                 };
-                buf[*len..*len + input.len()].copy_from_slice(input);
+                for (offset, &byte) in input.iter().enumerate() {
+                    pipes.0[*buffer][(*head + *len + offset) % PIPE_BYTES].store(byte, Relaxed);
+                }
                 *len += input.len();
                 input.len() as i64
             }
@@ -805,11 +824,11 @@ fn unix_stream_pair_keeps_peer_identity_until_last_close() {
 fn pipe_accepts_a_full_syscall_payload_after_the_reader_drains_it() {
     let mut events = Events::new();
     let [r, w] = events.pipe(0).unwrap().map(|n| n as u64);
-    let payload = [42; crate::sockets::abi::LIMIT];
+    let payload = [42; PIPE_BYTES];
     assert!(events.waits_for_write(w));
     assert_eq!(events.write(w, &payload), payload.len() as i64);
     assert_eq!(events.write(w, b"x"), -11);
-    let mut received = [0; crate::sockets::abi::LIMIT];
+    let mut received = [0; PIPE_BYTES];
     assert_eq!(events.read(r, &mut received), payload.len() as i64);
     assert_eq!(received, payload);
     assert_eq!(events.write(w, b"x"), 1);

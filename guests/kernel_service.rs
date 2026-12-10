@@ -43,8 +43,8 @@ fn report(payload: &mut [u8]) -> bool {
 
 pub fn run() -> ! {
     let mut tcp = crate::tcp::Server::new(80);
-    static BLOCKED_WRITES: crate::sockets::BlockedWrites = crate::sockets::BlockedWrites::new();
-    let mut sockets = crate::sockets::Sockets::new(&BLOCKED_WRITES);
+    static SOCKET_BUFFERS: crate::sockets::SocketBuffers = crate::sockets::SocketBuffers::new();
+    let mut sockets = crate::sockets::Sockets::new(&SOCKET_BUFFERS);
     let mut web = Link::web();
     let mut driver = Link::first();
     let mut app = Link::second();

@@ -599,8 +599,8 @@ fn socket_packets_and_ethernet_frames() {
         .unwrap_or(16_000);
     assert!(rounds >= 256);
     let mut random = Random(seed);
-    let blocked_writes = sockets::BlockedWrites::new();
-    let mut service = sockets::Sockets::new(&blocked_writes);
+    let buffers = sockets::SocketBuffers::new();
+    let mut service = sockets::Sockets::new(&buffers);
     let mut output = [0; link::channel::FRAME_CAPACITY];
     let mut input = [0; link::channel::FRAME_CAPACITY];
     let mut packet = [0; abi::HEADER + abi::LIMIT];
@@ -612,9 +612,9 @@ fn socket_packets_and_ethernet_frames() {
     if link::channel::WORKER_VMS >= 3 {
         response_file_under_directory_fd(&mut service);
         daemon_parent_exit_releases_its_pipe_writer(&mut service);
-        service = sockets::Sockets::new(&blocked_writes);
+        service = sockets::Sockets::new(&buffers);
         daemon_can_redirect_its_standard_streams(&mut service);
-        service = sockets::Sockets::new(&blocked_writes);
+        service = sockets::Sockets::new(&buffers);
         worker_processes_share_inherited_pipe(&mut service);
     }
     if link::channel::PREFORK {
@@ -701,7 +701,7 @@ fn socket_packets_and_ethernet_frames() {
                 client.receive(&mut reply);
                 client.own.monotonic_ms.store(0, Relaxed);
             }
-            service = sockets::Sockets::new(&blocked_writes);
+            service = sockets::Sockets::new(&buffers);
             seed_stream(&mut service, &mac);
         }
         let slot = round % THREAD_SLOTS;

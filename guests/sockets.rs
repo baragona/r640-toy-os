@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 #[path = "kernel_requests.rs"]
-pub(super) mod abi;
+mod abi;
 use super::{link::Link, tcp::Server};
 use crate::link::channel::{Received, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
 use abi::*;
@@ -25,16 +25,20 @@ static STARTUP_STDERR: [core::sync::atomic::AtomicU8; 4096] =
     [const { core::sync::atomic::AtomicU8::new(0) }; 4096];
 // A blocked write retains its bytes until the pipe or stream becomes writable.
 // The kernel owns one instance in private static storage outside its fixed stack.
-pub struct BlockedWrites([[core::sync::atomic::AtomicU8; LIMIT]; SOCKET_ENDPOINTS]);
-impl BlockedWrites {
+const _: () = assert!(crate::events::PIPE_BYTES >= LIMIT);
+pub struct SocketBuffers {
+    pending: [[core::sync::atomic::AtomicU8; LIMIT]; SOCKET_ENDPOINTS],
+    pipes: crate::events::PipeBuffers,
+}
+impl SocketBuffers {
     pub const fn new() -> Self {
-        Self([const { [const { core::sync::atomic::AtomicU8::new(0) }; LIMIT] }; SOCKET_ENDPOINTS])
+        Self { pending: [const { [const { core::sync::atomic::AtomicU8::new(0) }; LIMIT] }; SOCKET_ENDPOINTS], pipes: crate::events::PipeBuffers::new() }
     }
     fn save(&self, slot: usize, bytes: &[u8]) {
-        for (cell, &byte) in self.0[slot][..bytes.len()].iter().zip(bytes) { cell.store(byte, Relaxed); }
+        for (cell, &byte) in self.pending[slot][..bytes.len()].iter().zip(bytes) { cell.store(byte, Relaxed); }
     }
     fn restore(&self, slot: usize, bytes: &mut [u8]) {
-        for (cell, byte) in self.0[slot][..bytes.len()].iter().zip(bytes) { *byte = cell.load(Relaxed); }
+        for (cell, byte) in self.pending[slot][..bytes.len()].iter().zip(bytes) { *byte = cell.load(Relaxed); }
     }
 }
 // Keep call metadata only. Arguments may point into private workload data.
@@ -59,7 +63,7 @@ pub struct Sockets<'a> {
     #[cfg(linux_diagnostic)]
     last_file: [u8; 128],
     files: crate::files::Files,
-    events: crate::events::Events,
+    events: crate::events::Events<'a>,
     console_aliases: [[Option<(u64, bool)>; 8]; PROCESS_TABLES],
     closed_stdio: [u8; PROCESS_TABLES],
     package_cloexec: [u8; PROCESS_TABLES],
@@ -82,7 +86,7 @@ pub struct Sockets<'a> {
     slot: usize,
     waiting: [Option<[u8; HEADER]>; SOCKET_ENDPOINTS],
     notified: [bool; SOCKET_ENDPOINTS],
-    blocked_writes: &'a BlockedWrites,
+    buffers: &'a SocketBuffers,
     call: [u8; HEADER + LIMIT],
     #[cfg(linux_diagnostic)]
     writer_holds_lock: bool,
@@ -133,7 +137,7 @@ impl<'a> Sockets<'a> {
         assert_eq!(core::arch::x86_64::__cpuid_count(crate::link::channel::RETIRE_LEAF,
             crate::link::channel::WRITER_RETIRE_HANDLE).eax, 0);
     }
-    pub fn new(blocked_writes: &'a BlockedWrites) -> Self {
+    pub fn new(buffers: &'a SocketBuffers) -> Self {
         Self {
             #[cfg(linux_diagnostic)]
             console: [[0; 256]; 2],
@@ -152,7 +156,7 @@ impl<'a> Sockets<'a> {
             #[cfg(linux_diagnostic)]
             last_file: [0; 128],
             files: crate::files::Files::new(),
-            events: crate::events::Events::new(),
+            events: crate::events::Events::with_buffers(&buffers.pipes),
             console_aliases: [[None; 8]; PROCESS_TABLES],
             closed_stdio: [0; PROCESS_TABLES],
             package_cloexec: [0; PROCESS_TABLES],
@@ -184,7 +188,7 @@ impl<'a> Sockets<'a> {
             slot: 0,
             waiting: [None; SOCKET_ENDPOINTS],
             notified: [false; SOCKET_ENDPOINTS],
-            blocked_writes,
+            buffers,
             call: [0; HEADER + LIMIT],
             #[cfg(linux_diagnostic)]
             writer_holds_lock: false,
@@ -573,7 +577,7 @@ impl<'a> Sockets<'a> {
             self.call_len = HEADER;
             if matches!(word(&header, 0), Some(WRITE | SELECT)) {
                 let n = if word(&header, 0) == Some(SELECT) { 16 } else { (word(&header, 3)? as usize).min(LIMIT) };
-                self.blocked_writes.restore(self.slot, &mut self.call[HEADER..HEADER + n]);
+                self.buffers.restore(self.slot, &mut self.call[HEADER..HEADER + n]);
                 self.call_len += n;
             }
         } else {
@@ -828,7 +832,7 @@ impl<'a> Sockets<'a> {
             {
                 let n = self.shell_io.write(shell, body);
                 if n == -11 && shell {
-                    self.blocked_writes.save(self.slot, body);
+                    self.buffers.save(self.slot, body);
                     return self.wait_or_again(false);
                 }
                 self.notified.fill(true);
@@ -932,7 +936,7 @@ impl<'a> Sockets<'a> {
                 } else {
                     let n = ready[0].count_ones() + ready[1].count_ones();
                     if n == 0 && !self.deadline_reached(c) {
-                        self.blocked_writes.save(self.slot, high);
+                        self.buffers.save(self.slot, high);
                         return self.wait_or_again(false);
                     }
                     self.reply[8..24].copy_from_slice(&ready[0].to_le_bytes());
@@ -1554,7 +1558,7 @@ impl<'a> Sockets<'a> {
                 if n == 0 && !body.is_empty() {
                     let nonblocking = s.nonblocking || b == MSG_DONTWAIT;
                     if !nonblocking {
-                        self.blocked_writes.save(self.slot, body);
+                        self.buffers.save(self.slot, body);
                     }
                     return self.wait_or_again(nonblocking);
                 }
@@ -1600,14 +1604,14 @@ impl<'a> Sockets<'a> {
             }
         }
         if matches!(nr, READ | WRITE) && self.files.blocking_fifo(fd) && result == -11 {
-            if nr == WRITE { self.blocked_writes.save(self.slot, body); }
+            if nr == WRITE { self.buffers.save(self.slot, body); }
             return self.wait_or_again(false);
         }
         if matches!(nr, OPENAT | READ | WRITE) && result >= 0 && self.files.is_fifo(if nr == OPENAT { result as u64 } else { fd }) {
             self.notified.fill(true);
         }
         if nr == WRITE && result == -11 && self.events.waits_for_write(fd) {
-            self.blocked_writes.save(self.slot, body);
+            self.buffers.save(self.slot, body);
             return self.wait_or_again(false);
         }
         if (nr == READ && result > 0 && b & MSG_PEEK == 0 && (self.events.is_unix(fd) || self.events.pipe_inode(fd).is_some()))
