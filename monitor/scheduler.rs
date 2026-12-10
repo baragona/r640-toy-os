@@ -95,6 +95,9 @@ use core::sync::atomic::AtomicU64;
 const CHECK_TABLES: bool = matches!(option_env!("CHECK_GUEST_TABLES"), Some(v) if matches!(v.as_bytes(), b"1"));
 const _: () = assert!(!CHECK_TABLES || DIAGNOSTIC);
 static EPTS: [super::lock::Lock<Ept>; VM_COUNT] = [const { super::lock::Lock::new(Ept::new()) }; VM_COUNT];
+fn worker_report(worker: usize) -> usize {
+    channel::TEST_REPORT + channel::REPORT_WORKERS + worker * channel::WORKER_REPORT_SIZE
+}
 fn check_tables(index: usize) {
     if CHECK_TABLES {
         EPTS[index].wait(|ept| ept.check_isolation(&RAM[index], ROLES[index]));
@@ -1000,6 +1003,10 @@ fn step(
                                 group.reset_exec_signal_stack();
                                 memory::socket_endpoint(channel::worker_mailbox(worker))?.own.fork_generation.store(
                                     ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
+                                if DIAGNOSTIC {
+                                    let image_kind: u32 = if path == PYTHON { 4 } else if path == channel::EXEC_CHILD_PATH { 2 } else { 3 };
+                                    RAM[1].write(worker_report(worker) + 4, &image_kind.to_le_bytes());
+                                }
                                 WORKER_EXEC_PID[worker].store(ids as u32, core::sync::atomic::Ordering::Release);
                                 return Some(true);
                             }
@@ -1117,6 +1124,12 @@ fn step(
                                 super::threads::ForkTarget::Worker(worker))
                         })?;
                         if result as i64 > 0 {
+                            if DIAGNOSTIC {
+                                let image_kind: u32 = if role == Role::ForkChild { 2 } else { 1 };
+                                RAM[1].write(worker_report(worker), &[0; channel::WORKER_REPORT_SIZE]);
+                                RAM[1].write(worker_report(worker), &(result as u32).to_le_bytes());
+                                RAM[1].write(worker_report(worker) + 4, &image_kind.to_le_bytes());
+                            }
                             let queue = QUEUE_BASES[vm];
                             ADMISSION[queue].set_context_ready(true);
                             BELLS.ring(queue);
@@ -1193,12 +1206,19 @@ fn step(
                 }
                 Some(alive)
             })?;
-            if DIAGNOSTIC && (role == Role::ExecChild || (role == Role::ForkChild
-                && matches!(nr, 33 | 56 | 58 | 59 | 60 | 61 | 80 | 231 | 247 | 293 | 435))) {
+            if DIAGNOSTIC {
+                if let Role::Worker(worker) = role {
+                    RAM[1].write(worker_report(worker) + 8, &nr.to_le_bytes());
+                    RAM[1].write(worker_report(worker) + 16, &cpu.regs.gpr[0].to_le_bytes());
+                }
+            }
+            if DIAGNOSTIC && matches!(role, Role::ExecChild | Role::ForkChild | Role::Worker(_))
+                && matches!(nr, 33 | 56 | 58 | 59 | 60 | 61 | 80 | 231 | 247 | 293 | 435) {
                 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
                 let sequence = SEQUENCE.fetch_add(1, Relaxed);
                 let start = channel::TEST_REPORT + channel::REPORT_PROCESS + (sequence as usize % 16) * 16;
-                let label = ((sequence + 1) << 32) | (u64::from(role == Role::ExecChild) << 16) | (nr & 0xffff);
+                let process = match role { Role::ExecChild => 1, Role::Worker(index) => 2 + index as u64, _ => 0 };
+                let label = ((sequence + 1) << 32) | (process << 16) | (nr & 0xffff);
                 RAM[1].write(start, &label.to_le_bytes());
                 RAM[1].write(start + 8, &cpu.regs.gpr[0].to_le_bytes());
             }
@@ -1414,6 +1434,11 @@ fn step(
         return vmx::advance();
     }
     if reason != TIMER_EXIT || !ring3 {
+        if DIAGNOSTIC {
+            if let Role::Worker(worker) = role {
+                RAM[1].write(worker_report(worker) + 24, &(1 + reason).to_le_bytes());
+            }
+        }
         if option_env!("LINUX_DIAGNOSTIC") == Some("1") && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild) {
             let rsp = vmx::read(vmcs_fields::GUEST_RSP)?;
             for (i, value) in [
