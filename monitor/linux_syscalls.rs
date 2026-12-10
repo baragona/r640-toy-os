@@ -559,7 +559,7 @@ impl Process {
                 } else { Some(14) }
             }
             FLOCK | FCHMOD | FCHOWN | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
-            OPENAT | MKNODAT | NEWFSTATAT | READLINK | MKDIR | CHMOD | CHOWN | UNLINK | CHDIR => {
+            OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | READLINK | MKDIR | CHMOD | CHOWN | UNLINK | CHDIR => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)
                 } else {
@@ -1232,7 +1232,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 83 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 257 | MKNODAT | 262 | 293 => {
+                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 83 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 257 | MKNODAT | 262 | 263 | 293 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),

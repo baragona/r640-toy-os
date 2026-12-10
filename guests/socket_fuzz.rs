@@ -235,6 +235,23 @@ fn response_file_under_directory_fd(service: &mut sockets::Sockets) {
     let reader = u64::from_le_bytes(reply);
     assert_eq!(request(service, 0, [READ, reader, 0, 1], &[]), (1,b"1".to_vec()));
     assert_eq!(request(service, 0, [CLOSE, reader, 0, 0], &[]).0, 0);
+    // GNU rm holds a duplicate while getdents64 advances the shared cursor,
+    // then removes the children relative to that duplicate.
+    let duplicate = request(service, 0, [FCNTL, fd, 1030, 3], &[]).0 as u64;
+    assert!(files::DIR_FDS.contains(&duplicate) && duplicate != fd);
+    assert_eq!(request(service, 0, [NEWFSTATAT, cwd, 0, 0x100], b"/").0, 0);
+    assert_eq!(request(service, 0, [UNLINKAT, cwd, 0, 0x200], dir).0, -39);
+    let (bytes, contents) = request(service, 0, [GETDENTS64, fd, 0, 96], &[]);
+    assert!(bytes > 0);
+    assert!(contents.windows(11).any(|name| name == b"properties\0"));
+    assert_eq!(request(service, 0, [UNLINKAT, duplicate, 0, 0], b"properties").0, 0);
+    let (_, rest) = request(service, 0, [GETDENTS64, duplicate, 0, 96], &[]);
+    assert!(rest.windows(7).any(|name| name == b"finish\0") || contents.windows(7).any(|name| name == b"finish\0"));
+    assert_eq!(request(service, 0, [UNLINKAT, duplicate, 0, 0], b"finish").0, 0);
+    assert_eq!(request(service, 0, [UNLINKAT, cwd, 0, 0x200], dir).0, 0);
+    assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], dir).0, 0);
+    assert_eq!(request(service, 0, [UNLINKAT, duplicate, 0, 0], b"next").0, -9);
+    assert_eq!(request(service, 0, [CLOSE, duplicate, 0, 0], &[]).0, 0);
     assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
 }
 

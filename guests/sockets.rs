@@ -554,14 +554,14 @@ impl<'a> Sockets<'a> {
         self.events.select_process(process)?;
         // Linux ignores dirfd for an absolute path. For a relative path, resolve
         // the caller's own open directory before looking up the in-memory file.
-        let at_path = matches!(nr, OPENAT | MKNODAT | NEWFSTATAT) && !body.is_empty();
+        let at_path = matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT) && !body.is_empty();
         let runtime_dir = (at_path && !body.starts_with(b"/")).then(|| self.files.runtime_directory_name(fd)).flatten();
         let fd = if at_path && (body.starts_with(b"/") || runtime_dir.is_some()) { (-100i64) as u64 } else { fd };
         let directory = self.files.directory();
         let base_path = runtime_dir.unwrap_or(directory);
         let mut absolute = [0; LIMIT];
         let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
-            || matches!(nr, OPENAT | MKNODAT | NEWFSTATAT) && fd as i32 == -100);
+            || matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT) && fd as i32 == -100);
         let lead = if runtime_dir.is_some() { b"/tmp/".as_slice() } else { b"" };
         let prefix = if base_path == b"/" { 0 } else { lead.len() + base_path.len() };
         let too_long = relative && prefix + 1 + body.len() > LIMIT;
@@ -961,7 +961,7 @@ impl<'a> Sockets<'a> {
             GETDENTS64 => {
                 match self
                     .files
-                    .entries(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)])
+                    .directory_entries(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)], self.events.named_paths())
                 {
                     Ok(n) => {
                         copied = n;
@@ -970,6 +970,8 @@ impl<'a> Sockets<'a> {
                     Err(e) => e,
                 }
             }
+            FCNTL if crate::files::DIR_FDS.contains(&fd) && matches!(b, 0 | 1030) =>
+                self.files.duplicate_directory(fd, c, b == 1030),
             DUP | FCNTL if !SSH && !crate::link::channel::SQL_RECOVERY_TEST
                 && matches!(fd, 1 | 2) && (nr == DUP || matches!(b, 0 | 1030)) => {
                 let minimum = if nr == DUP { 0 } else { c };
@@ -1187,7 +1189,10 @@ impl<'a> Sockets<'a> {
             FCHOWN => self.files.fchown(fd, b as u32, c as u32),
             FCHMOD => self.files.fchmod(fd, b as u32),
             FTRUNCATE => self.files.truncate(fd, b),
-            UNLINK => self.events.unix_unlink(body).unwrap_or_else(|| self.files.unlink(body)),
+            UNLINKAT if fd as i32 != -100 => -9,
+            UNLINKAT if c == 0x200 => self.files.remove_directory(body, &self.events),
+            UNLINKAT if c != 0 => -22,
+            UNLINKAT | UNLINK => self.events.unix_unlink(body).unwrap_or_else(|| self.files.unlink(body)),
             CHDIR => self.files.change_directory(body),
             MKDIR => self.files.mkdir(body, b as u32),
             PREAD => match self

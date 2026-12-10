@@ -100,6 +100,7 @@ pub const SELECT: u64 = 23;
 pub const FSYNC: u64 = 74;
 pub const FDATASYNC: u64 = 75;
 pub const FTRUNCATE: u64 = 77;
+pub const UNLINKAT: u64 = 263;
 pub const UNLINK: u64 = 87;
 pub const FLOCK: u64 = 73;
 pub const FLOCK_BYTES: usize = 32; // x86-64 struct flock

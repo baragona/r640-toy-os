@@ -508,7 +508,7 @@ impl Files {
         let h = self.handles[self.process].get(Self::index(fd))?.as_ref()?;
         let Node::RuntimeDirectory(i) = h.node else { return None; };
         let d = self.temporary_directories.get(i)?;
-        Some(&d.name[..d.length])
+        (d.length != 0).then_some(&d.name[..d.length])
     }
 
     pub fn open(&mut self, dir: u64, path: &[u8], flags: u64) -> i64 {
@@ -795,7 +795,9 @@ impl Files {
         if self.temporary_index(path).is_some() || self.temporary_directories.iter().any(|d| d.matches(name)) {
             return -17;
         }
-        let Some(d) = self.temporary_directories.iter_mut().find(|d| d.length == 0) else { return -28; };
+        let Some(slot) = self.temporary_directories.iter().enumerate().position(|(i, d)| d.length == 0
+            && !self.handles.iter().flatten().flatten().any(|h| h.node == Node::RuntimeDirectory(i))) else { return -28; };
+        let d = &mut self.temporary_directories[slot];
         let Some(dst) = d.name.get_mut(..name.len()) else { return -36; };
         dst.copy_from_slice(name);
         d.length = name.len();
@@ -898,6 +900,30 @@ impl Files {
         let Some(length) = self.db_lengths[k].as_mut() else { return -2 };
         DB_FILES[k].resize(length, len as usize).err().unwrap_or(0)
     }
+    pub fn duplicate_directory(&mut self, fd: u64, minimum: u64, cloexec: bool) -> i64 {
+        let Ok(mut open) = self.handle(fd).copied() else { return -9; };
+        if minimum >= DIR_FDS.end { return -22; }
+        let Some(dest) = (minimum.max(DIR_FDS.start)..DIR_FDS.end)
+            .find(|&n| self.handles[self.process][Self::index(n)].is_none()) else { return -24; };
+        open.cloexec = cloexec;
+        self.handles[self.process][Self::index(dest)] = Some(open);
+        dest as i64
+    }
+
+    pub fn remove_directory(&mut self, path: &[u8], events: &crate::events::Events) -> i64 {
+        let Some(name) = path.strip_prefix(b"/tmp/").filter(|n| !n.is_empty()) else { return -30; };
+        let Some(index) = self.temporary_directories.iter().position(|d| d.matches(name)) else {
+            return if self.temporary_index(path).is_some() { -20 } else { -2 };
+        };
+        let below = |child: &[u8], parent: &[u8]| child.strip_prefix(parent).is_some_and(|rest| rest.starts_with(b"/"));
+        if self.temporary_directories.iter().any(|d| below(&d.name[..d.length], name))
+            || self.temporary.iter().any(|f| below(f.name(), path))
+            || events.named_paths().any(|(_, child)| below(child, path))
+            || Self::packaged_child(path).is_some() { return -39; }
+        self.temporary_directories[index].length = 0;
+        0
+    }
+
     pub fn unlink(&mut self, path: &[u8]) -> i64 {
         if let Some(i) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)) {
             self.temporary[i].unlink();
@@ -940,7 +966,39 @@ impl Files {
         pos
     }
     pub fn entries(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
+        self.directory_entries(fd, out, core::iter::empty())
+    }
+    pub fn directory_entries<'a>(&mut self, fd: u64, out: &mut [u8], sockets: impl Iterator<Item=(usize, &'a [u8])>) -> Result<usize, i64> {
         let mut h = *self.handle(fd)?;
+        if let Node::RuntimeDirectory(index) = h.node {
+            let d = &self.temporary_directories[index];
+            if d.length == 0 { return Ok(0); }
+            let parent = &d.name[..d.length];
+            let parent_node = parent.iter().rposition(|&b| b == b'/')
+                .and_then(|end| self.temporary_directories.iter().position(|d| d.matches(&parent[..end])))
+                .map_or(Node::TmpDir, Node::RuntimeDirectory);
+            let dirs = self.temporary_directories.iter().enumerate().map(|(i, d)|
+                (2 + i, &d.name[..d.length], Node::RuntimeDirectory(i).inode(), 4));
+            let files = self.temporary.iter().enumerate().filter_map(|(i, f)|
+                Some((2 + TEMP_DIRS + i, f.name().strip_prefix(b"/tmp/")?, Node::Temporary(i).inode(), if f.fifo.is_some() {1} else {8})));
+            let sockets = sockets.filter_map(|(i, name)|
+                Some((2 + TEMP_DIRS + TEMP_FILES + i, name.strip_prefix(b"/tmp/")?, 0x800 + i as u64, 12)));
+            let dots = [(0, b".".as_slice(), h.node.inode(), 4), (1, b"..".as_slice(), parent_node.inode(), 4)];
+            let mut used = 0;
+            for (slot, name, inode, kind) in dots.into_iter().chain(dirs.chain(files).chain(sockets).filter_map(|(slot, path, ino, kind)| {
+                let name = path.strip_prefix(parent)?.strip_prefix(b"/")?;
+                (!name.is_empty() && !name.contains(&b'/')).then_some((slot, name, ino, kind))
+            })) {
+                if slot < h.pos { continue; }
+                let Some(n) = Self::dirent(&mut out[used..], slot + 1, name, inode, kind) else {
+                    if used == 0 { return Err(-22); } break;
+                };
+                used += n;
+                h.pos = slot + 1;
+            }
+            self.position(h.description, h.pos);
+            return Ok(used);
+        }
         let children: &[(Node, &[u8])] = match h.node {
             Node::Lib => &[
                 (Node::Lib, b"."),
@@ -1012,26 +1070,25 @@ impl Files {
         let entries = children.iter().map(|&(node, name)| (name, node.inode(),
             if node.mode() & 0o170000 == 0o040000 { 4 } else { 8 }));
         for (name, inode, kind) in entries.chain(dots).chain(packaged).skip(h.pos) {
-            // linux_dirent64, including a NUL name and alignment padding.
-            let n = (19 + name.len() + 1).next_multiple_of(8);
-            let Some(entry) = out.get_mut(used..used + n) else {
-                if used == 0 {
-                    return Err(-22);
-                } else {
-                    break;
-                }
+            let Some(n) = Self::dirent(&mut out[used..], h.pos + 1, name, inode, kind) else {
+                if used == 0 { return Err(-22); } break;
             };
-            entry.fill(0);
-            entry[..8].copy_from_slice(&inode.to_ne_bytes());
-            entry[8..16].copy_from_slice(&((h.pos + 1) as i64).to_ne_bytes());
-            entry[16..18].copy_from_slice(&(n as u16).to_ne_bytes());
-            entry[18] = kind;
-            entry[19..19 + name.len()].copy_from_slice(name);
             used += n;
             h.pos += 1;
         }
         self.position(h.description, h.pos);
         Ok(used)
+    }
+    fn dirent(out: &mut [u8], next: usize, name: &[u8], inode: u64, kind: u8) -> Option<usize> {
+        let len = (19 + name.len() + 1).next_multiple_of(8);
+        let entry = out.get_mut(..len)?;
+        entry.fill(0);
+        entry[..8].copy_from_slice(&inode.to_ne_bytes());
+        entry[8..16].copy_from_slice(&(next as i64).to_ne_bytes());
+        entry[16..18].copy_from_slice(&(len as u16).to_ne_bytes());
+        entry[18] = kind;
+        entry[19..19 + name.len()].copy_from_slice(name);
+        Some(len)
     }
     fn package_directory(path: &[u8]) -> Option<Node> {
         let directory = path.strip_suffix(b"/").unwrap_or(path);
@@ -1103,7 +1160,7 @@ impl Files {
                     return -9;
                 };
                 h.node
-            } else if dir as u32 == AT_FDCWD && flags == 0 {
+            } else if dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100) {
                 let Some(n) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)).map(Node::Temporary).or_else(|| Node::lookup(path)) else {
                     return -2;
                 };

@@ -236,6 +236,12 @@ impl Events {
         self.objects[i].as_mut().unwrap().address = Some(address);
         0
     }
+    pub fn named_paths(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        self.names.iter().enumerate().filter_map(|(index, slot)| {
+            let address = &slot.as_ref()?.address;
+            Some((index, &address.path[..address.len]))
+        })
+    }
     pub fn unix_unlink(&mut self, path: &[u8]) -> Option<i64> {
         let index = self.name_index(path)?;
         self.names[index] = None;
