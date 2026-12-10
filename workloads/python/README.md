@@ -222,3 +222,10 @@ reopening a connection and is discarded on reboot.
 
 [The fork probe](probes/fork.py) checks identities, exit status, parent memory
 and slot reuse.
+
+
+In the Passenger prefork profile, `LINUX_THREAD_POOL` sets the workload's
+shared helper-thread budget. With `LINUX_CORE_THREADS=17` and
+`LINUX_EXEC_THREADS=6`, it can be raised to 40. Each worker can then
+hold up to 32 contexts including its leader. Set `LINUX_WORKER_VCPUS=2`
+to schedule those threads on two vCPUs per worker. The default is one.

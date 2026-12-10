@@ -80,6 +80,20 @@ pub fn eligible<const N: usize>(
     candidates
 }
 
+/// Rotate through live threads assigned to one execution lane. A stable
+/// assignment keeps two vCPUs from choosing the same thread between exits.
+pub fn thread_for_turn(live: usize, lane: usize, lanes: usize, turn: usize) -> Option<usize> {
+    let mut eligible = live & match (lane, lanes) {
+        (0, 1) => usize::MAX,
+        (0..=1, 2) => (usize::MAX / 3) << lane,
+        _ => return None,
+    };
+    for _ in 0..turn.checked_rem(eligible.count_ones() as usize)? {
+        eligible &= eligible - 1;
+    }
+    Some(eligible.trailing_zeros() as usize)
+}
+
 pub struct Turn<'a> {
     ready: &'a AtomicUsize,
     bit: usize,
@@ -97,6 +111,18 @@ impl Turn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn twenty_threads_rotate_on_two_disjoint_lanes() {
+        let live = (1 << 20) - 1;
+        for lane in 0..2 {
+            for turn in 0..20 {
+                assert_eq!(thread_for_turn(live, lane, 2, turn), Some(2 * (turn % 10) + lane));
+            }
+        }
+        assert_eq!(thread_for_turn(0b10100, 1, 2, 0), None);
+        assert_eq!(thread_for_turn(0b10100, 0, 2, 1), Some(4));
+    }
+
     #[test]
     fn round_robin_crosses_word_boundaries_and_wraps() {
         let queue = RunQueue::new([1, 2, 4]);

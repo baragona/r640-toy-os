@@ -183,6 +183,10 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::SET_QUANTUM + schedule, scheduling_policy::QUANTA[4]).eax, 0);
         reserve_bank(schedule);
         create_suspended(schedule as u8, boot::MAIN, false);
+        for lane in 1..crate::link::channel::WORKER_VCPUS as u32 {
+            assert_eq!(__cpuid_count(abi::CREATE_VCPU + schedule, lane).eax, 0);
+            assert_eq!(__cpuid_count(abi::RESUME + schedule, lane).eax, 0);
+        }
         grant_reply(crate::link::channel::worker_mailbox(worker) as u32, schedule, 0);
         if let Some(helper) = crate::link::channel::worker_helper_mailbox(worker) {
             grant_reply(helper as u32, schedule, 0);

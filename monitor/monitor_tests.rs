@@ -1160,6 +1160,18 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
         assert!(!RAM.user_range(header, 8, false));
         assert!(!RAM.user_range(header, 8, true));
     }
+    let cpu_out = STACK_TOP - 16;
+    let node_out = STACK_TOP - 8;
+    assert_eq!(linux_syscalls::getcpu(&RAM, cpu_out, node_out, 1), 0);
+    let mut out = [0; 4];
+    assert!(RAM.read(cpu_out, &mut out));
+    assert_eq!(u32::from_le_bytes(out), 1);
+    assert!(RAM.read(node_out, &mut out));
+    assert_eq!(u32::from_le_bytes(out), 0);
+    assert_eq!(linux_syscalls::getcpu(&RAM, cpu_out, memory::shim_context(0), 0) as i64, -14);
+    assert!(RAM.read(cpu_out, &mut out));
+    assert_eq!(u32::from_le_bytes(out), 1);
+    assert_eq!(linux_syscalls::getcpu(&RAM, 0, 0, 1), 0);
     assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
     assert_eq!(ept.permissions(STACK_TOP), 5);
     assert!(!RAM.user_range(STACK_TOP, 1, true));

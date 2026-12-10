@@ -42,6 +42,12 @@ pub const THREAD_POOL_LIMIT: usize = match option_env!("LINUX_THREAD_POOL") {
 };
 const _: () = assert!(THREAD_POOL_LIMIT <= BASE_HELPERS
     || (CORE_THREADS == 17 && THREAD_POOL_LIMIT <= 40));
+// Execution capacity is independent of the maximum number of live threads.
+pub const WORKER_VCPUS: usize = match option_env!("LINUX_WORKER_VCPUS") {
+    None => 1,
+    Some(n) => match n.as_bytes() { b"" | b"1" => 1, b"2" => 2, _ => panic!("unsupported worker vCPU count") },
+};
+const _: () = assert!(WORKER_VCPUS == 1 || WORKER_VMS != 0);
 pub const SOCKET_ENDPOINTS: usize = BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(BASE_HELPERS);
 pub const DMA_BASE: usize = if MAILBOX_END > 0x180000 { MAILBOX_END.next_multiple_of(0x10000) } else { 0x180000 };
 pub const TEMP_BLOCK_BASE: usize = if SOCKET_ENDPOINTS > BASE_ENDPOINTS { 0x1d1000 } else { 0x180000 };

@@ -11,6 +11,17 @@ use super::{
 };
 
 pub const SCHED_GETAFFINITY: u64 = 204;
+pub const GETCPU: u64 = 309;
+
+pub fn getcpu(ram: &Ram, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64 {
+    for ptr in [cpu_ptr, node_ptr] {
+        if ptr != 0 && !ram.user_range(ptr, size_of::<u32>(), true) { return (-14i64) as u64; }
+    }
+    for (ptr, value) in [(cpu_ptr, vcpu), (node_ptr, 0)] {
+        if ptr != 0 && !ram.write(ptr, &value.to_le_bytes()) { return (-14i64) as u64; }
+    }
+    0
+}
 const WRITEV: u64 = 20;
 const PPOLL: u64 = 271;
 const GETRESUID: u64 = 118;
