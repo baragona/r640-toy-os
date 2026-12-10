@@ -304,6 +304,18 @@ impl Threads {
         Some(pid)
     }
 
+    // Called by the leader under the worker queue claim and translation stop.
+    // An outstanding kernel RPC still owns its reply mailbox until consumption.
+    pub fn retire_exec_siblings(&mut self) -> bool {
+        if self.active != 0 || self.slots[1..].iter().any(|t| t.syscall.waiting_slot().is_some()) {
+            return false;
+        }
+        for thread in &mut self.slots[1..] {
+            if thread.id != 0 { *thread = Thread::empty(); }
+        }
+        true
+    }
+
     pub fn reset_exec_signal_stack(&mut self) { self.slots[self.active].signal_stack = SignalStack::DISABLED; }
 
     pub fn retire_group(&mut self) {
@@ -654,4 +666,18 @@ fn supervised_relaunch_uses_a_fresh_tid_and_preserves_cpu_admission() {
     assert!(group.select_live(0, 9));
     assert!(!group.select_live(0, 1));
     assert_eq!(group.next_id, 10);
+}
+
+#[test]
+fn leader_exec_retires_sibling_futex_wait_and_preserves_the_leader() {
+    let mut group = Threads::new();
+    group.slots[1].id = 7;
+    group.slots[1].wait = Some(Wait { addr: 4096, bits: 1, deadline: None, timeout_result: 0 });
+    group.active = 1;
+    assert!(!group.retire_exec_siblings());
+    assert_eq!(group.live_mask(), 3);
+    group.active = 0;
+    assert!(group.retire_exec_siblings());
+    assert_eq!(group.live_mask(), 1);
+    assert!(group.slots[1].wait.is_none());
 }

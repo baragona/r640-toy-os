@@ -1041,12 +1041,6 @@ fn step(
                 }
                 if let Role::Worker(worker) = role {
                     if nr == 59 {
-                        // Replacing the leader VMCS requires that no sibling still owns
-                        // registers, pending replies or an entry into the old image.
-                        if slot != 0 || group.live_mask() != 1 {
-                            cpu.regs.gpr[0] = (-11i64) as u64;
-                            return Some(true);
-                        }
                         // Only named executables from the immutable package may replace a worker.
                         static CAPTURE: super::lock::Lock<exec_arguments::Arguments> =
                             super::lock::Lock::new(exec_arguments::Arguments::new());
@@ -1062,6 +1056,11 @@ fn step(
                                 let mut ids = [0; 8];
                                 ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
                                 let ids = u64::from_le_bytes(ids);
+                                // Validate the path and arguments before ending any siblings.
+                                if !group.retire_exec_siblings() {
+                                    cpu.regs.gpr[0] = (-11i64) as u64;
+                                    return Some(true);
+                                }
                                 initialize_elf(vm_index(id), memory::boot::EXEC, true, image)?;
                                 args.install(ram, ids).ok()?;
                                 group.reset_exec_signal_stack();
