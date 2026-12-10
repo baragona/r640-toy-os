@@ -230,6 +230,24 @@ fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets, slot: usize) 
     worker.file_table.store(0, Relaxed);
 }
 
+fn daemon_parent_exit_releases_its_pipe_writer(service: &mut sockets::Sockets) {
+    use abi::*;
+    let (ret, fds) = request(service, 0, [PIPE2, 0, 0x800, 0], &[]);
+    assert_eq!(ret, 0);
+    let reader = u64::from(u32::from_le_bytes(fds[..4].try_into().unwrap()));
+    let writer = u64::from(u32::from_le_bytes(fds[4..].try_into().unwrap()));
+    let slot = link::channel::worker_mailbox(0);
+    let child = &link::SOCKET_CALL[slot];
+    child.file_table.store(link::channel::worker_table(0) as u8, Relaxed);
+    child.fork_generation.store(100, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, slot, [CLOSE, writer, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, slot, [READ, reader, 0, 1], &[]).0, -11);
+    link::SOCKET_CALL[0].exited_generation.store(1, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, slot, [READ, reader, 0, 1], &[]).0, 0);
+    child.fork_generation.store(0, Relaxed);
+    link::SOCKET_CALL[0].exited_generation.store(0, Relaxed);
+}
+
 fn daemon_can_redirect_its_standard_streams(service: &mut sockets::Sockets) {
     use abi::*;
     let slot = 2;
@@ -395,6 +413,8 @@ fn socket_packets_and_ethernet_frames() {
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
     blocking_pipe_read_waits_for_data(&mut service);
     if link::channel::WORKER_VMS >= 3 {
+        daemon_parent_exit_releases_its_pipe_writer(&mut service);
+        service = sockets::Sockets::new(&blocked_writes);
         daemon_can_redirect_its_standard_streams(&mut service);
         service = sockets::Sockets::new(&blocked_writes);
         worker_processes_share_inherited_pipe(&mut service);

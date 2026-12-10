@@ -1258,6 +1258,11 @@ fn step(
                     return Some(());
                 }
             }
+            if !alive && role == Role::Linux && channel::WORKER_VMS != 0 {
+                let page = memory::socket_endpoint(0)?.own;
+                let pid = page.service_generation.load(core::sync::atomic::Ordering::Acquire).max(1);
+                page.exited_generation.store(pid, core::sync::atomic::Ordering::Release);
+            }
             if !alive && role == Role::ForkChild {
                 if NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
                     RECOVERY_THREADS.wait(|parent| {

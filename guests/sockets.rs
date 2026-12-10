@@ -57,6 +57,7 @@ pub struct Sockets<'a> {
     closed_stdio: [u8; PROCESS_TABLES],
     package_cloexec: [u8; PROCESS_TABLES],
     service_generation: u32,
+    exited_generation: u32,
     fork_generation: u32,
     worker_generations: [u32; crate::link::channel::WORKER_VMS],
     subprocess_generation: u32,
@@ -138,6 +139,7 @@ impl<'a> Sockets<'a> {
             closed_stdio: [0; PROCESS_TABLES],
             package_cloexec: [0; PROCESS_TABLES],
             service_generation: 0,
+            exited_generation: 0,
             fork_generation: 0,
             worker_generations: [0; crate::link::channel::WORKER_VMS],
             subprocess_generation: 0,
@@ -354,6 +356,7 @@ impl<'a> Sockets<'a> {
     }
     fn sync_process_descriptors(&mut self) -> Option<()> {
         if !crate::link::channel::PREFORK { return Some(()); }
+        let exited = Link::socket_endpoint(0).peer.exited_generation.load(core::sync::atomic::Ordering::Acquire);
         let generation = Link::socket_endpoint(0).peer.service_generation.load(core::sync::atomic::Ordering::Acquire);
         if generation != self.service_generation { self.reset_service(generation)?; }
         let pool = &Link::socket_endpoint(0).own.packages;
@@ -435,6 +438,23 @@ impl<'a> Sockets<'a> {
             }
             if current & EXEC_GENERATION != 0 { self.close_on_exec(table)?; }
             self.worker_generations[worker] = current;
+            self.notified.fill(true);
+        }
+        // A daemonizing parent may exit immediately after publishing its child.
+        // Install every inherited table above before releasing the parent's handles.
+        if exited == self.service_generation.max(1) && exited != self.exited_generation {
+            self.files.select_process(0)?;
+            self.files.drop_process_files();
+            self.events.close_all(0)?;
+            for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
+                pool.table(0)?.close(fd);
+            }
+            self.closed_stdio[0] = 7;
+            self.console_aliases[0].fill(None);
+            self.package_cloexec[0] = 0;
+            self.listener_owners &= !1;
+            if self.listener_owners == 0 { self.listener = Listener::Closed; }
+            self.exited_generation = exited;
             self.notified.fill(true);
         }
         Some(())
