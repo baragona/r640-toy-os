@@ -309,6 +309,7 @@ impl Process {
         let (nr, a, b, c, stat_flags) = match nr {
             22 => (PIPE2, a, 0, 0, 0),
             2 => (OPENAT, -100i64 as u64, a, b, c),
+            CHOWN => (nr, 0, a, c, b),
             MKDIR | CHMOD => (nr, 0, a, 0, b),
             READLINK | UNLINK | CHDIR => (nr, 0, a, 0, 0),
             4 | 6 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
@@ -547,8 +548,8 @@ impl Process {
                     None
                 } else { Some(14) }
             }
-            FCHMOD | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
-            OPENAT | NEWFSTATAT | READLINK | MKDIR | CHMOD | UNLINK | CHDIR => {
+            FLOCK | FCHMOD | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
+            OPENAT | NEWFSTATAT | READLINK | MKDIR | CHMOD | CHOWN | UNLINK | CHDIR => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)
                 } else {
@@ -565,7 +566,7 @@ impl Process {
                         ram.read(addr, &mut packet[HEADER + i..HEADER + i + 1]);
                         if packet[HEADER + i] == 0 {
                             size = HEADER + i;
-                            args[2] = if matches!(nr, OPENAT | MKDIR | CHMOD) { stat_flags & 0o777 } else { 0 };
+                            args[2] = if nr == CHOWN { stat_flags } else if matches!(nr, OPENAT | MKDIR | CHMOD) { stat_flags & 0o777 } else { 0 };
                             if nr == NEWFSTATAT {
                                 args[3] = stat_flags;
                                 expected = Reply::Fixed {
@@ -1160,7 +1161,7 @@ mod tests {
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
                 0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 72
-                | 74 | 75 | 77 | 79 | 91 | 95 | 217 | 280 | 288 | 290 | 291 => {
+                | 73 | 74 | 75 | 77 | 79 | 91 | 95 | 217 | 280 | 288 | 290 | 291 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
@@ -1206,7 +1207,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 83 | 87 | 89 | 90 | 118 | 120 | 257 | 262 | 293 => {
+                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 83 | 87 | 89 | 90 | 92 | 118 | 120 | 257 | 262 | 293 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),

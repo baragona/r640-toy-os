@@ -419,7 +419,7 @@ impl Sockets {
         self.events.select_process(process)?;
         let directory = self.files.directory();
         let mut absolute = [0; LIMIT];
-        let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | CHMOD | UNLINK)
+        let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
             || matches!(nr, OPENAT | NEWFSTATAT) && fd as i32 == -100);
         let prefix = if directory == b"/" { 0 } else { directory.len() };
         let too_long = relative && prefix + 1 + body.len() > LIMIT;
@@ -495,6 +495,7 @@ impl Sockets {
                 copied = STAT_BYTES;
                 crate::files::Files::write_stat(&mut self.reply[8..8+copied], 0, 0x800 + index as u64, 0o140000 | mode, 0)
             }
+            CHOWN => self.files.chown_directory(body, b as u32, c as u32),
             CHMOD => self.files.chmod_directory(body, b as u32)
                 .unwrap_or_else(|| self.events.unix_chmod(body, b as u32)),
             BIND | LISTEN | ACCEPT | CLOSE | FCNTL | GETSOCKNAME | SETSOCKOPT
@@ -991,6 +992,12 @@ impl Sockets {
                 }
                 copied = UTS_BYTES;
                 0
+            }
+            FLOCK => {
+                let (result, released) = self.files.flock(fd, b);
+                if released { self.notified.fill(true); }
+                if result == -11 && b & 4 == 0 { return self.wait_or_again(false); }
+                result
             }
             FSYNC | FDATASYNC => self.files.sync(fd),
             FCHMOD => self.files.fchmod(fd, b as u32),

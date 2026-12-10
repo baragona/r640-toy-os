@@ -5,9 +5,11 @@
 mod ram_file;
 #[path = "temporary_file.rs"]
 mod temporary_file;
-const TEMP_FILES: usize = if matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork")) { 4 } else { 0 };
+const TEMP_FILES: usize = if matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork")) { 24 } else { 0 };
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
+const TEMP_DIRS: usize = if TEMP_FILES == 0 { 4 } else { 16 };
+const TEMP_BLOCKS: usize = if TEMP_FILES == 0 { 0 } else { 64 };
 const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
     || matches!(option_env!("LINUX_SQLITE_FILE"), Some(flag) if matches!(flag.as_bytes(), b"1"));
 const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
@@ -38,6 +40,8 @@ static LIBRARY: [u8; include_bytes!(env!("PYTHON_ZIP")).len()] =
 pub const FILE_FD: u64 = 16;
 const AT_FDCWD: u32 = (-100i32) as u32;
 const AT_EMPTY_PATH: u64 = 0x1000;
+// The Linux shim reports this identity for both effective user and group.
+const TEMP_OWNER: u32 = 65534;
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
     PackageDirectory(usize, usize),
@@ -180,6 +184,7 @@ impl Node {
 }
 #[derive(Clone, Copy)]
 struct Open {
+    flock: u8,
     description: u8,
     node: Node,
     pos: usize,
@@ -209,10 +214,11 @@ impl TemporaryDirectory {
 }
 
 pub struct Files {
-    temporary_directories: [TemporaryDirectory; 4],
+    temporary_directories: [TemporaryDirectory; TEMP_DIRS],
     handles: [[Option<Open>; 4]; 4],
     process: usize,
     temporary: [temporary_file::TemporaryFile; TEMP_FILES],
+    blocks: temporary_file::Blocks<TEMP_BLOCKS>,
     masks: [u32; 4],
     directories: [&'static [u8]; 4],
     pid: [u8; 32],
@@ -241,9 +247,10 @@ fn random_word() -> Option<[u8; 8]> {
 impl Files {
     pub fn new() -> Self {
         Self {
-            temporary_directories: [TemporaryDirectory { name: [0; 108], length: 0, mode: 0 }; 4],
+            temporary_directories: [TemporaryDirectory { name: [0; 108], length: 0, mode: 0 }; TEMP_DIRS],
             handles: [[None; 4]; 4],
             process: 0,
+            blocks: temporary_file::Blocks::new(),
             temporary: [const { temporary_file::TemporaryFile::empty() }; TEMP_FILES],
             masks: [0o022; 4],
             directories: [b"/"; 4],
@@ -259,6 +266,7 @@ impl Files {
     pub fn inherit_descriptors(&mut self, parent: usize, child: usize) {
         self.release_database_locks(child);
         self.handles[child] = self.handles[parent];
+        self.reclaim_unlinked();
         self.masks[child] = self.masks[parent];
         self.directories[child] = self.directories[parent];
     }
@@ -350,6 +358,14 @@ impl Files {
         self.temporary.iter().position(|file| file.name() == name)
     }
 
+    fn reclaim_unlinked(&mut self) {
+        for (index, file) in self.temporary.iter_mut().enumerate() {
+            if file.len() != 0 && file.name().is_empty() &&
+                !self.handles.iter().flatten().flatten().any(|h| h.node == Node::Temporary(index)) {
+                file.clear_contents(&mut self.blocks);
+            }
+        }
+    }
     fn temporary_parent_exists(&self, path: &[u8]) -> bool {
         let Some(index) = path.iter().rposition(|&b| b == b'/') else { return false; };
         let parent = &path[..index];
@@ -376,15 +392,16 @@ impl Files {
         let Some(fd) = self.handles[self.process].iter().position(Option::is_none) else { return Some(-24) };
         let Some(description) = self.free_description() else { return Some(-24); };
         let index = if let Some(i) = existing {
-            if flags & O_TRUNC != 0 { self.temporary[i].clear_contents(); }
+            if flags & O_TRUNC != 0 { self.temporary[i].clear_contents(&mut self.blocks); }
             i
         } else {
             let Some(i) = self.temporary.iter().enumerate().position(|(i, file)| file.name().is_empty()
                 && !self.handles.iter().flatten().flatten().any(|h| h.node == Node::Temporary(i))) else { return Some(-28) };
-            if let Err(e) = self.temporary[i].create(key, mode & !self.masks[self.process] & 0o777) { return Some(e); }
+            if let Err(e) = self.temporary[i].create(&mut self.blocks, key, mode & !self.masks[self.process] & 0o777) { return Some(e); }
             i
         };
         self.handles[self.process][fd] = Some(Open {
+            flock: 0,
             description, node: Node::Temporary(index), pos: 0, status_flags: Open::status_flags(flags), cloexec: flags & 0x80000 != 0,
         });
         Some((FILE_FD + fd as u64) as i64)
@@ -451,6 +468,7 @@ impl Files {
             if flags & 0x200 != 0 { *len = 0; }
         }
         self.handles[self.process][i] = Some(Open {
+            flock: 0,
             description, node,
             status_flags: Open::status_flags(flags),
             pos: 0,
@@ -462,6 +480,7 @@ impl Files {
         let Some(handle) = self.handles[self.process].get_mut(Self::index(fd)).and_then(Option::take) else {
             return -9;
         };
+        if matches!(handle.node, Node::Temporary(_)) { self.reclaim_unlinked(); }
         if handle.node == Node::Database {
             // POSIX record locks are released when this process closes any
             // descriptor referring to the inode.
@@ -474,6 +493,22 @@ impl Files {
             .get_mut(Self::index(fd))
             .and_then(Option::as_mut)
             .ok_or(-9)
+    }
+    // Linux flock locks belong to the open file description, including
+    // references inherited across fork. Independent opens can conflict.
+    pub fn flock(&mut self, fd: u64, operation: u64) -> (i64, bool) {
+        let handle = match self.handle(fd) { Ok(h) => *h, Err(e) => return (e, false) };
+        if !matches!(handle.node, Node::Temporary(_)) { return (-95, false); }
+        let requested = match operation & !4 { 1 => 1, 2 => 2, 8 => 0, _ => return (-22, false) };
+        if requested == handle.flock { return (0, false); }
+        let conflict = requested != 0 && self.handles.iter().flatten().flatten().any(|h|
+            h.node == handle.node && h.description != handle.description && h.flock != 0 &&
+            (requested == 2 || h.flock == 2));
+        // Converting a lock drops the old mode before acquiring the new one.
+        for h in self.handles.iter_mut().flatten().flatten().filter(|h| h.description == handle.description) {
+            h.flock = if conflict { 0 } else { requested };
+        }
+        (if conflict { -11 } else { 0 }, handle.flock != 0)
     }
     pub fn status_flags(&mut self, fd: u64) -> Option<u32> {
         Some(self.handle(fd).ok()?.status_flags)
@@ -504,8 +539,8 @@ impl Files {
             return Err(-9);
         }
         if let Node::Temporary(i) = h.node {
-            let pos = if h.status_flags & 0x400 != 0 { self.temporary[i].contents().len() } else { h.pos };
-            self.temporary[i].write(pos, bytes)?;
+            let pos = if h.status_flags & 0x400 != 0 { self.temporary[i].len() } else { h.pos };
+            self.temporary[i].write(&mut self.blocks, pos, bytes)?;
             self.position(h.description, pos + bytes.len());
             return Ok(bytes.len());
         }
@@ -539,7 +574,8 @@ impl Files {
         if let Some(k) = node.db_index() {
             return Ok(DB_FILES[k].read(self.db_lengths[k].ok_or(-2)?, offset as usize, out));
         }
-        let bytes = if let Node::Temporary(i) = node { self.temporary[i].contents() } else if matches!(node, Node::Host | Node::TempHost) {
+        if let Node::Temporary(i) = node { return Ok(self.temporary[i].read(&self.blocks, offset as usize, out)); }
+        let bytes = if matches!(node, Node::Host | Node::TempHost) {
             let k = usize::from(node == Node::TempHost);
             &self.keys[k][..self.key_lengths[k].ok_or(-2)?]
         } else if node == Node::Executable {
@@ -563,7 +599,7 @@ impl Files {
         if let Node::Temporary(index) = h.node {
             if !h.writable() { return Err(-9); }
             if offset > i64::MAX as u64 { return Err(-22); }
-            self.temporary[index].write(offset as usize, data)?;
+            self.temporary[index].write(&mut self.blocks, offset as usize, data)?;
             return Ok(data.len());
         }
         if h.node != Node::Pid || !h.writable() {
@@ -593,6 +629,13 @@ impl Files {
             Ok(_) => -30,
             Err(e) => e,
         }
+    }
+    // A directory created by the sole unprivileged guest identity can retain
+    // its owner/group. An ownership transfer requires privileges.
+    pub fn chown_directory(&self, path: &[u8], uid: u32, gid: u32) -> i64 {
+        let Some(name) = path.strip_prefix(b"/tmp/") else { return -30 };
+        if !self.temporary_directories.iter().any(|d| d.matches(name)) { return -2; }
+        if [uid, gid].into_iter().all(|id| matches!(id, TEMP_OWNER | u32::MAX)) { 0 } else { -1 }
     }
     pub fn chmod_directory(&mut self, path: &[u8], mode: u32) -> Option<i64> {
         let name = path.strip_prefix(b"/tmp/")?;
@@ -688,6 +731,7 @@ impl Files {
     }
     pub fn drop_process_files(&mut self) {
         self.handles[self.process].fill(None);
+        self.reclaim_unlinked();
         self.release_database_locks(self.process);
     }
     pub fn reset_process(&mut self, process: usize) -> Option<()> {
@@ -714,6 +758,7 @@ impl Files {
     pub fn unlink(&mut self, path: &[u8]) -> i64 {
         if let Some(i) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)) {
             self.temporary[i].unlink();
+            self.reclaim_unlinked();
             return 0;
         }
         let Some(node) = Node::lookup(path) else { return -2 };
@@ -734,14 +779,14 @@ impl Files {
 
     pub fn seek(&mut self, fd: u64, offset: i64, whence: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
-        let file = match h.node {
-            Node::Temporary(i) => self.temporary[i].contents(),
-            other => match other.contents() { Some(bytes) => bytes, None => return -22 },
+        let length = match h.node {
+            Node::Temporary(i) => self.temporary[i].len(),
+            other => match other.contents() { Some(bytes) => bytes.len(), None => return -22 },
         };
         let base = match whence {
             0 => 0,
             1 => h.pos,
-            2 => file.len(),
+            2 => length,
             _ => return -22,
         };
         let Some(pos) = (base as i64).checked_add(offset).filter(|p| *p >= 0) else {
@@ -891,7 +936,10 @@ impl Files {
             .then(|| Self::package_path(path, &mut scratch)).flatten() {
             if let Some((index, d)) = path.strip_prefix(b"/tmp/").and_then(|name|
                 self.temporary_directories.iter().enumerate().find(|(_, d)| d.matches(name))) {
-                return Self::write_stat(out, 0, 0x400 + index as u64, 0o040000 | d.mode, 0);
+                let result = Self::write_stat(out, 0, 0x400 + index as u64, 0o040000 | d.mode, 0);
+                out[28..32].copy_from_slice(&TEMP_OWNER.to_ne_bytes());
+                out[32..36].copy_from_slice(&TEMP_OWNER.to_ne_bytes());
+                return result;
             }
             if let Some(index) = package::PACKAGE_META.iter().position(|(name, _)| name.as_bytes() == path) {
                 return Self::package_stat(index as u64, out);
@@ -924,7 +972,7 @@ impl Files {
             }
             if let Node::Temporary(i) = node {
                 let file = &self.temporary[i];
-                let result = Self::write_stat(out, 0, node.inode(), 0o100000 | file.mode, file.contents().len() as u64);
+                let result = Self::write_stat(out, 0, node.inode(), 0o100000 | file.mode, file.len() as u64);
                 out[88..96].copy_from_slice(&file.modified[0].to_ne_bytes());
                 out[96..104].copy_from_slice(&file.modified[1].to_ne_bytes());
                 return result;
@@ -1189,6 +1237,9 @@ fn temporary_working_directory_supports_chmod_and_nested_logs() {
     assert_eq!(files.mkdir(b"/tmp/service/logs", 0o755), -2);
     assert_eq!(files.mkdir(b"/tmp/service", 0o700), 0);
     assert_eq!(files.chmod_directory(b"/tmp/service", 0o755), Some(0));
+    assert_eq!(files.chown_directory(b"/tmp/service", 65534, u32::MAX), 0);
+    assert_eq!(files.chown_directory(b"/tmp/service", 0, 65534), -1);
+    assert_eq!(files.chown_directory(b"/tmp/missing", 65534, 65534), -2);
     assert_eq!(files.mkdir(b"/tmp/service/logs", 0o700), 0);
     assert_eq!(files.mkdir(b"/tmp/service/../outside", 0o700), -2);
     let mut stat = [0; 144];
@@ -1243,4 +1294,54 @@ fn urandom_reads_partial_words_and_reports_character_device() {
     assert_eq!(files.read(fd as u64, &mut bytes[1..18]), Ok(17));
     assert_eq!((bytes[0], bytes[18]), (0xab, 0xab));
     assert_eq!(files.read(fd as u64, &mut []), Ok(0));
+}
+
+#[test]
+fn passenger_instance_files_share_the_temporary_storage_budget() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    for dir in ["/tmp/passenger.test", "/tmp/passenger.test/agents.s", "/tmp/passenger.test/apps.s",
+                "/tmp/passenger.test/web_server_info", "/tmp/passenger.test/spawn"] {
+        assert_eq!(files.mkdir(dir.as_bytes(), 0o700), 0);
+    }
+    let names = ["properties.json", "lock", "watchdog.pid", "core.pid", "full_admin_password.txt",
+                 "creation_finalized", "web_server_info/control_process.pid", "read_only_admin_password.txt"];
+    for (index, name) in names.iter().enumerate() {
+        let path = format!("/tmp/passenger.test/{name}");
+        let fd = files.create_temp(u64::from(AT_FDCWD), path.as_bytes(), 0xc2, 0o600).unwrap();
+        assert!(fd >= 0);
+        assert_eq!(files.write(fd as u64, &[index as u8]), Ok(1));
+        assert_eq!(files.close(fd as u64), 0);
+    }
+    for (index, name) in names.iter().enumerate() {
+        let path = format!("/tmp/passenger.test/{name}");
+        let fd = files.create_temp(u64::from(AT_FDCWD), path.as_bytes(), 0, 0).unwrap();
+        let mut byte = [0xff];
+        assert_eq!(files.read(fd as u64, &mut byte), Ok(1));
+        assert_eq!(byte, [index as u8]);
+        assert_eq!(files.close(fd as u64), 0);
+    }
+}
+
+#[test]
+fn flock_follows_open_file_descriptions_through_fork_and_last_close() {
+    if TEMP_FILES == 0 { return; }
+    let mut f = Files::new();
+    let path = b"/tmp/lock";
+    let a = f.create_temp(u64::from(AT_FDCWD), path, 0x42, 0o600).unwrap() as u64;
+    assert_eq!(f.flock(a, 2).0, 0);
+    f.inherit_descriptors(0, 1);
+    assert_eq!(f.close(a), 0);
+    let b = f.create_temp(u64::from(AT_FDCWD), path, 2, 0).unwrap() as u64;
+    assert_eq!(f.flock(b, 1 | 4).0, -11);
+    f.select_process(1).unwrap();
+    assert_eq!(f.flock(a, 1).0, 0);
+    f.select_process(0).unwrap();
+    assert_eq!(f.flock(b, 1).0, 0);
+    assert_eq!(f.flock(b, 2 | 4).0, -11);
+    f.select_process(1).unwrap();
+    assert_eq!(f.close(a), 0);
+    f.select_process(0).unwrap();
+    assert_eq!(f.flock(b, 2).0, 0);
+    assert_eq!(f.flock(b, 8).0, 0);
 }
