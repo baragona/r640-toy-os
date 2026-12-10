@@ -33,7 +33,7 @@ struct Watch {
 enum Object {
     Epoll([Option<Watch>; WATCHES]),
     Counter(u64),
-    Reader { buf: [u8; crate::abi::LIMIT], len: usize, eof: bool },
+    Reader { buf: [u8; crate::sockets::abi::LIMIT], len: usize, eof: bool },
     Writer(u64),
     UnixSocket { listening: bool, pending: Option<usize> },
     UnixStream { peer: Option<usize>, read_closed: bool, write_closed: bool, buf: [u8; 256], len: usize },
@@ -182,7 +182,7 @@ impl Events {
         let next = inode.checked_add(1).ok_or(-75i64)?;
         let r = self.add(
             Object::Reader {
-                buf: [0; crate::abi::LIMIT],
+                buf: [0; crate::sockets::abi::LIMIT],
                 len: 0,
                 eof: false,
             },
@@ -805,11 +805,11 @@ fn unix_stream_pair_keeps_peer_identity_until_last_close() {
 fn pipe_accepts_a_full_syscall_payload_after_the_reader_drains_it() {
     let mut events = Events::new();
     let [r, w] = events.pipe(0).unwrap().map(|n| n as u64);
-    let payload = [42; crate::abi::LIMIT];
+    let payload = [42; crate::sockets::abi::LIMIT];
     assert!(events.waits_for_write(w));
     assert_eq!(events.write(w, &payload), payload.len() as i64);
     assert_eq!(events.write(w, b"x"), -11);
-    let mut received = [0; crate::abi::LIMIT];
+    let mut received = [0; crate::sockets::abi::LIMIT];
     assert_eq!(events.read(r, &mut received), payload.len() as i64);
     assert_eq!(received, payload);
     assert_eq!(events.write(w, b"x"), 1);

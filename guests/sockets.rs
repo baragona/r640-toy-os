@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 #[path = "kernel_requests.rs"]
-mod abi;
+pub(super) mod abi;
 use super::{link::Link, tcp::Server};
 use crate::link::channel::{Received, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
 use abi::*;
