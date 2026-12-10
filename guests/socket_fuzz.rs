@@ -282,6 +282,10 @@ fn socket_packets_and_ethernet_frames() {
     if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
         link::SOCKET_CALL[THREAD_SLOTS - 1].file_table.store((THREAD_SLOTS - 1) as u8, Relaxed);
     }
+    let dir = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0, 0x90000], b"/www").0;
+    assert_eq!(dir as u64, files::FILE_FD);
+    assert_eq!(request(&mut service, 0, [abi::FCNTL, dir as u64, 3, 0], &[]).0, 0x18000);
+    assert_eq!(request(&mut service, 0, [abi::CLOSE, dir as u64, 0, 0], &[]).0, 0);
     let fd = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0, 0], b"/www/hello.txt").0;
     assert_eq!(fd as u64, files::FILE_FD);
     // A separately provisioned caller cannot close the primary process's descriptor.

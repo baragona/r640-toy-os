@@ -846,6 +846,8 @@ impl Sockets {
                 }
                 n
             }
+            FCNTL if b == 3 && (crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).contains(&fd) =>
+                self.files.status_flags(fd).map_or(-9, i64::from),
             FCNTL if matches!(b, 3 | 4) => {
                 let mode = if fd == LISTENER && self.listener != Listener::Closed {
                     Some(&mut self.listener_nonblocking)

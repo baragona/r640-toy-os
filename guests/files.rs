@@ -177,8 +177,18 @@ struct Open {
     node: Node,
     pos: usize,
     cloexec: bool,
-    writable: bool,
+    status_flags: u32,
 }
+
+impl Open {
+    fn status_flags(flags: u64) -> u32 {
+        // x86-64 open adds O_LARGEFILE. Creation and descriptor flags are separate.
+        const RETAINED: u32 = 3 | 0x800 | 0x10000 | 0x20000; // access, NONBLOCK, DIRECTORY, NOFOLLOW
+        (flags as u32 & RETAINED) | 0x8000
+    }
+    fn writable(self) -> bool { matches!(self.status_flags & 3, 1 | 2) }
+}
+
 #[derive(Clone, Copy)]
 struct TemporaryDirectory {
     name: [u8; 108],
@@ -327,7 +337,7 @@ impl Files {
             return Some(e);
         }
         self.handles[self.process][fd] = Some(Open {
-            description, node: Node::Temporary(index), pos: 0, writable: flags & 2 != 0, cloexec: flags & 0x80000 != 0,
+            description, node: Node::Temporary(index), pos: 0, status_flags: Open::status_flags(flags), cloexec: flags & 0x80000 != 0,
         });
         Some((FILE_FD + fd as u64) as i64)
     }
@@ -394,7 +404,7 @@ impl Files {
         }
         self.handles[self.process][i] = Some(Open {
             description, node,
-            writable: matches!(flags & 3, 1 | 2),
+            status_flags: Open::status_flags(flags),
             pos: 0,
             cloexec: flags & 0x80000 != 0,
         });
@@ -417,6 +427,9 @@ impl Files {
             .and_then(Option::as_mut)
             .ok_or(-9)
     }
+    pub fn status_flags(&mut self, fd: u64) -> Option<u32> {
+        Some(self.handle(fd).ok()?.status_flags)
+    }
     pub fn cloexec(&mut self, fd: u64) -> Option<&mut bool> {
         Some(&mut self.handle(fd).ok()?.cloexec)
     }
@@ -428,7 +441,7 @@ impl Files {
     }
     pub fn write(&mut self, fd: u64, bytes: &[u8]) -> Result<usize, i64> {
         let h = *self.handle(fd)?;
-        if !h.writable {
+        if !h.writable() {
             return Err(-9);
         }
         if let Node::Temporary(i) = h.node {
@@ -444,7 +457,7 @@ impl Files {
             Node::TempHost => 1,
             _ => return Err(-9),
         };
-        if !h.writable {
+        if !h.writable() {
             return Err(-9);
         }
         let end = h.pos.checked_add(bytes.len()).ok_or(-27)?;
@@ -482,10 +495,10 @@ impl Files {
     pub fn pwrite(&mut self, fd: u64, offset: u64, data: &[u8]) -> Result<usize, i64> {
         let h = self.handle(fd)?;
         if let Some(k) = h.node.db_index() {
-            if !h.writable { return Err(-9); }
+            if !h.writable() { return Err(-9); }
             return DB_FILES[k].write(self.db_lengths[k].as_mut().ok_or(-2)?, offset as usize, data);
         }
-        if h.node != Node::Pid || !h.writable {
+        if h.node != Node::Pid || !h.writable() {
             return Err(-9);
         }
         let start = offset as usize;
@@ -613,7 +626,7 @@ impl Files {
     pub fn truncate(&mut self, fd: u64, len: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
         let Some(k) = h.node.db_index() else { return -22 };
-        if !h.writable { return -9; }
+        if !h.writable() { return -9; }
         let Some(length) = self.db_lengths[k].as_mut() else { return -2 };
         DB_FILES[k].resize(length, len as usize).err().unwrap_or(0)
     }
