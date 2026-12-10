@@ -325,6 +325,26 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     frame[47] = 16;
     checksums(&mut frame[..54]);
     service.receive(&frame[..54], mac, &mut out);
+    if link::channel::WORKER_VMS != 0 {
+        // The daemon inherits the HTTP listener, then its worker inherits it again.
+        // A completed TCP handshake must be observable in the worker's epoll table.
+        for (worker, pid) in [(0, 100), (3, 101)] {
+            let endpoint = &link::SOCKET_CALL[link::channel::worker_mailbox(worker)];
+            endpoint.file_table.store(link::channel::worker_table(worker) as u8, Relaxed);
+            endpoint.fork_generation.store(pid, std::sync::atomic::Ordering::Release);
+        }
+        let slot = link::channel::worker_mailbox(3);
+        let epoll = request(service, slot, [abi::EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
+        let mut interest = [0; 12];
+        interest[0] = 1;
+        interest[4] = 77;
+        assert_eq!(request(service, slot, [abi::EPOLL_CTL, epoll, 1, fd], &interest).0, 0);
+        assert_eq!(request(service, slot, [abi::EPOLL_PWAIT, epoll, 8, 0], &[]), (1, interest.to_vec()));
+        assert_eq!(request(service, slot, [abi::CLOSE, epoll, 0, 0], &[]).0, 0);
+        for worker in [0, 3] {
+            link::SOCKET_CALL[link::channel::worker_mailbox(worker)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
     let stream = request(service, 0, [abi::ACCEPT, fd, 0, 0x800], &[]).0 as u64;
     assert_eq!(stream, 4);
     frame[16..18].copy_from_slice(&43u16.to_be_bytes());

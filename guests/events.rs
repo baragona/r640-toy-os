@@ -552,6 +552,19 @@ impl Events {
             }
         }
     }
+    #[cfg(linux_diagnostic)]
+    pub fn describe_epoll(&self, process: usize, ep: u64, out: &mut [u8]) {
+        let Some(i) = ep.checked_sub(BASE).and_then(|fd| usize::try_from(fd).ok()) else { return; };
+        let Some(d) = self.objects.get(i).and_then(Option::as_ref) else { return; };
+        if d.owners.get(process).copied().unwrap_or(0) == 0 { return; }
+        if let Object::Epoll(watches) = &d.object {
+            for (record, watch) in out.chunks_exact_mut(16).zip(watches.iter().flatten()) {
+                record[..8].copy_from_slice(&watch.fd.to_le_bytes());
+                record[8..12].copy_from_slice(&watch.mask.to_le_bytes());
+                record[12..].copy_from_slice(&watch.delivered.to_le_bytes());
+            }
+        }
+    }
     pub fn wait(&mut self, ep: u64, out: &mut [u8], socket: impl Fn(u64) -> u32) -> i64 {
         let Some(Descriptor {
             object: Object::Epoll(w),
