@@ -124,6 +124,29 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [CLOSE, fresh, 0, 0], &[]).0, 0);
 }
 
+fn blocking_pipe_read_waits_for_data(service: &mut sockets::Sockets) {
+    use abi::*;
+    let (result, bytes) = request(service, 0, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(result, 0);
+    let reader = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(bytes[4..].try_into().unwrap()) as u64;
+    let waiter = Endpoint { outbound: Direction::SocketCall, own: &link::SOCKET_CALL[0], peer: &link::SOCKET_RETURN[0] };
+    assert!(waiter.send(&[READ, reader, 0, 1].map(u64::to_le_bytes).concat()));
+    let mut frame = [0; link::channel::FRAME_CAPACITY];
+    let mut reply = [0; 9];
+    for _ in 0..8 { service.poll(&mut frame); }
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    assert_eq!(request(service, 1, [WRITE, writer, 0, 1], b"x").0, 1);
+    for _ in 0..8 { service.poll(&mut frame); }
+    assert_eq!(waiter.receive(&mut reply), Received::Message(9));
+    assert_eq!(reply, [1, 0, 0, 0, 0, 0, 0, 0, b'x']);
+    assert_eq!(request(service, 0, [FCNTL, reader, 4, 0x800], &[]).0, 0);
+    assert_eq!(request(service, 0, [READ, reader, 0, 1], &[]).0, -11);
+    assert_eq!(request(service, 0, [CLOSE, writer, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [READ, reader, 0, 1], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, reader, 0, 0], &[]).0, 0);
+}
+
 // A subprocess can close the final writer by exiting without sending a socket request.
 fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets) {
     use abi::*;
@@ -251,6 +274,7 @@ fn socket_packets_and_ethernet_frames() {
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
+    blocking_pipe_read_waits_for_data(&mut service);
     if link::channel::PREFORK {
         unix_listener_round_trip(&mut service);
         subprocess_exit_wakes_pipe_poll(&mut service);

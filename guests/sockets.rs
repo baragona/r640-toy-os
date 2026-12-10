@@ -1233,6 +1233,9 @@ impl Sockets {
             let n = body.len().min(40);
             row[24..24 + n].copy_from_slice(&body[..n]);
         }
+        if nr == READ && result == -11 && self.events.is_blocking_pipe(fd) {
+            return self.wait_or_again(false);
+        }
         if nr == CLOSE && result == 0 {
             if fd < crate::events::BASE { self.events.forget(fd); }
             // A later open may reuse the same number before this waiter runs.
