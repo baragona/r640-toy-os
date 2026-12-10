@@ -21,14 +21,14 @@ SECTIONS {
     . = ALIGN(4096);
     .data : { *(.data .data.* .got .got.*) } :data
     .bss (NOLOAD) : { *(.bss .bss.* COMMON) } :data
-    ASSERT(. <= 0x160000, "guest private image overlaps IPC mailboxes")
-    .ipc 0x160000 (NOLOAD) : {
+    ASSERT(. <= ipc_base, "guest private image overlaps IPC mailboxes")
+    .ipc ipc_base (NOLOAD) : {
         KEEP(*(.ipc.rx)) KEEP(*(.ipc.tx)) KEEP(*(.ipc.request)) KEEP(*(.ipc.response)) KEEP(*(.ipc.web_request)) KEEP(*(.ipc.web_response)) KEEP(*(.ipc.socket_call)) KEEP(*(.ipc.socket_return))
     } :NONE
-    ASSERT(RX_PAGE == 0x160000 && TX_PAGE == 0x161000 &&
-           REQUEST_PAGE == 0x162000 && RESPONSE_PAGE == 0x163000 &&
-           WEB_REQUEST == 0x164000 && WEB_RESPONSE == 0x165000 && SOCKET_CALL == 0x166000 && SOCKET_RETURN == SOCKET_CALL + socket_endpoints * 4096 && SIZEOF(.ipc) == (6 + 2 * socket_endpoints) * 4096, "IPC page layout mismatch")
-    .report (0x160000 + SIZEOF(.ipc)) (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
+    ASSERT(RX_PAGE == ipc_base && TX_PAGE == ipc_base + 1 * 4096 &&
+           REQUEST_PAGE == ipc_base + 2 * 4096 && RESPONSE_PAGE == ipc_base + 3 * 4096 &&
+           WEB_REQUEST == ipc_base + 4 * 4096 && WEB_RESPONSE == ipc_base + 5 * 4096 && SOCKET_CALL == ipc_base + 6 * 4096 && SOCKET_RETURN == SOCKET_CALL + socket_endpoints * 4096 && SIZEOF(.ipc) == (6 + 2 * socket_endpoints) * 4096, "IPC page layout mismatch")
+    .report (ipc_base + SIZEOF(.ipc)) (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
     . = 0x180000;
     .dma (NOLOAD) : { *(.dma.rx_ring) rx_ring_end = .; *(.dma.tx_ring) tx_ring_end = .;
         . = ALIGN(4096); rx_start = .; *(.dma.rx)

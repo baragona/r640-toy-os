@@ -184,6 +184,12 @@ second pthread, leaving one for the original Linux process. Builds with three
 or more contexts allocate additional mailboxes. The default exec child has
 one thread.
 
+With a six-thread watchdog and the 128 MiB prefork image, set
+`LINUX_CORE_THREADS=15` to reserve fifteen contexts for the process it forks
+and execs. The core has one scheduling grant and its own descriptor table.
+`probe-exec-feedback.c --passenger-core` exercises both generations and
+checks that the grandchild can report its identity over the inherited socket.
+
 Set `LINUX_RESTART_ON_TEMPFAIL=1` to supervise the prefork service. When the
 master is down to its main thread, its worker and subprocess have exited, and
 it calls `exit_group(75)`, the supervisor launches the original command with

@@ -379,7 +379,9 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 let ram = &RAM[i];
                 let (rip, sp) = ram.start(role);
                 let argc = entry(sp as usize);
-                let mut aux = sp as usize + 8 * (argc as usize + 3);
+                let mut envp = sp as usize + 8 * (argc as usize + 2);
+                while entry(envp) != 0 { envp += 8; }
+                let mut aux = envp + 8;
                 let mut values = [0u64; 10];
                 loop {
                     let tag = entry(aux);
@@ -974,6 +976,26 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
     let mut data = [0; 8];
     assert_eq!(client.receive(&mut data), Received::Message(8));
     assert_eq!(data, [7; 8]);
+}
+
+#[test]
+fn passenger_core_has_a_guarded_trap_stack_for_each_admitted_thread() {
+    if channel::CORE_THREADS == 1 { return; }
+    static BANK: memory::LinuxPages = memory::LinuxPages::new();
+    static CHILD: Ram = Ram::with_linux_pages(&BANK);
+    let mut ept = Ept::new();
+    let elf = memory::workload::FILES.iter().find(|(name, _)| *name == channel::EXEC_CHILD_PATH).unwrap().1;
+    ept.init(&CHILD, channel::Role::ForkChild, elf).unwrap();
+    for slot in 0..channel::CORE_THREADS {
+        let context = memory::shim_context(slot);
+        assert_eq!(ept.permissions(context), 3);
+        assert_eq!(ept.permissions(context - PAGE), 0);
+        assert!(!CHILD.user_range(context, 8, true));
+        let mut rsp = [0; 8];
+        assert!(CHILD.read(memory::tss_address(slot) + 4, &mut rsp));
+        assert_eq!(u64::from_le_bytes(rsp), context as u64);
+    }
+    ept.check_isolation(&CHILD, channel::Role::ForkChild);
 }
 
 #[test]

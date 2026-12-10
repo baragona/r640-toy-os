@@ -225,9 +225,12 @@ static CPUS: [super::lock::Lock<vmx::Cpu>; VCPUS] =
 fn affinity(id: usize) -> usize {
     PLACEMENT[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire) as usize
 }
-// Each auxiliary VMCS runs under VM zero's queue claim and detaches before
+// Each helper runs under its process's queue claim and detaches before
 // that claim can move to another physical core.
 static EXEC_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::EXEC_THREADS - 1] = [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::EXEC_THREADS - 1];
+static CORE_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::CORE_THREADS - 1] =
+    [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::CORE_THREADS - 1];
+static CORE_PTHREAD_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static EXEC_PTHREAD_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
     // One generation per EPT on this logical processor. The cache stays
@@ -247,20 +250,26 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 cpu.needs_attach = false;
             }
             cpu.set_quantum(QUANTA[id.min(LINUX_ID)].load(core::sync::atomic::Ordering::Acquire));
-            let exec_slot = if channel::EXEC_THREADS > 1 && id == 0 {
-                let candidate = EXEC_PTHREAD_TURN.fetch_add(1, Relaxed) % channel::EXEC_THREADS;
-                if RECOVERY_THREADS.wait(|group| group.live_mask() & (1 << candidate) != 0) { candidate } else { 0 }
-            } else { 0 };
-            let result = if exec_slot != 0 {
-                EXEC_PTHREADS.get(exec_slot - 1)?.wait(|thread| {
+            let helpers = if id == 0 && channel::EXEC_THREADS > 1 {
+                Some((&EXEC_PTHREADS[..], &EXEC_PTHREAD_TURN, &RECOVERY_THREADS))
+            } else if id == 3 && channel::CORE_THREADS > 1 && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
+                Some((&CORE_PTHREADS[..], &CORE_PTHREAD_TURN, &FORK_THREADS))
+            } else { None };
+            let helper = helpers.and_then(|(contexts, turn, threads)| {
+                let slot = turn.fetch_add(1, Relaxed) % (contexts.len() + 1);
+                let context = contexts.get(slot.checked_sub(1)?)?;
+                threads.wait(|group| (group.live_mask() & (1 << slot) != 0).then_some((slot, context)))
+            });
+            let result = if let Some((slot, context)) = helper {
+                context.wait(|thread| {
                     if !thread.alive {
-                        let pointer = EPTS[0].wait(|table| table.pointer());
-                        thread.init(hw, pointer, Some(exec_slot), vmx::Entry::User(RAM[0].start(Role::ExecChild)), QUANTA[0].load(Relaxed))?;
+                        let pointer = EPTS[id].wait(|table| table.pointer());
+                        thread.init(hw, pointer, Some(slot), vmx::Entry::User(RAM[id].start(ROLES[id])), QUANTA[id].load(Relaxed))?;
                         thread.generation = 0;
                     }
                     thread.attach(hw)?;
-                    thread.set_quantum(QUANTA[0].load(Relaxed));
-                    let result = step(thread, id, exec_slot, device, previous, core, &mut ept_seen[0]);
+                    thread.set_quantum(QUANTA[id].load(Relaxed));
+                    let result = step(thread, id, slot, device, previous, core, &mut ept_seen[id]);
                     thread.detach()?;
                     if !thread.alive { cpu.alive = false; }
                     result
@@ -271,6 +280,8 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             if id == 3 && result.is_some() {
                 let pid = NESTED_EXEC_PID.swap(0, core::sync::atomic::Ordering::AcqRel);
                 if pid != 0 {
+                    for helper in &CORE_PTHREADS { helper.wait(|thread| thread.alive = false); }
+                    CORE_PTHREAD_TURN.store(0, Relaxed);
                     let pointer = EPTS[id].wait(|table| table.pointer());
                     cpu.init(hw, pointer, Some(0), vmx::Entry::Supervisor((
                         memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64)), QUANTA[id].load(Relaxed))?;
@@ -746,7 +757,7 @@ fn step(
                 cpu.generation = 0;
             }
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
-            if !ready && role == Role::ExecChild && channel::EXEC_THREADS > 1 {
+            if !ready && (role == Role::ExecChild && channel::EXEC_THREADS > 1 || role == Role::ForkChild && channel::CORE_THREADS > 1 && NESTED_CHILD.load(Relaxed)) {
                 // Both contexts have one queue claim. Poll each pending call
                 // on its turn; parking the claim would also park its sibling.
                 if g.syscall().needs_clock() {
@@ -912,6 +923,12 @@ fn step(
                 if PREFORK && matches!(role, Role::ForkChild | Role::Linux) {
                     if nr == 59 && channel::EXEC_CHILD && role == Role::ForkChild && !group.vfork_active() {
                         if NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
+                            // This handoff installs a fresh leader VMCS. Only the
+                            // single surviving thread after fork can use it.
+                            if slot != 0 || group.live_mask() != 1 {
+                                cpu.regs.gpr[0] = (-11i64) as u64;
+                                return Some(true);
+                            }
                             static CAPTURE: super::lock::Lock<exec_arguments::Arguments> =
                                 super::lock::Lock::new(exec_arguments::Arguments::new());
                             return CAPTURE.wait(|args| {
@@ -926,6 +943,7 @@ fn step(
                                 initialize_image(3, memory::boot::EXEC, true)?;
                                 args.install(ram, ids).ok()?;
                                 group.reset_exec_signal_stack();
+                                for slot in 1..channel::CORE_THREADS { group.admit_slot(slot)?; }
                                 memory::socket_endpoint(3)?.own.vfork_generation.store(ids as u32 | channel::EXEC_GENERATION,
                                     core::sync::atomic::Ordering::Release);
                                 NESTED_EXEC_PID.store(ids as u32, core::sync::atomic::Ordering::Release);
@@ -1020,7 +1038,7 @@ fn step(
                 }
                 if nr == super::linux_syscalls::SCHED_GETAFFINITY {
                     cpu.regs.gpr[0] = group.get_affinity(ram, arg as i32, cpu.regs.gpr[4] as usize,
-                        cpu.regs.gpr[3] as usize, if role == Role::ExecChild { 1 } else { affinity(id) });
+                        cpu.regs.gpr[3] as usize, if role == Role::ExecChild || role == Role::ForkChild { 1 } else { affinity(id) });
                     return Some(true);
                 }
                 if let Some(ret) = group.call(ram, &mut cpu.regs) {
@@ -1044,9 +1062,7 @@ fn step(
                         && FORK_THREADS.wait(|worker| worker.live_mask() == 0) {
                         RESTART_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
                     }
-                    for peer in 0..channel::THREAD_SLOTS {
-                        if group.live_mask() & (1 << peer) == 0 { continue; }
-                        let endpoint = if shell { group.syscall().endpoint_slot() } else { peer };
+                    for (peer, endpoint) in group.live_endpoints() {
                         let vcpu = if shell { id } else { LINUX_ID + peer };
                         memory::socket_endpoint(endpoint)?.own.waiting_for_reply.store(0, Relaxed);
                         CLOCK_SLOTS.fetch_and(!(1 << endpoint), Relaxed);

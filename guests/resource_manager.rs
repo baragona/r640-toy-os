@@ -127,6 +127,7 @@ pub fn run() -> ! {
         create_suspended(3, variant, false);
     }
     if sql_test || exec { grant_reply(2, 0, 0); }
+    for slot in 1..crate::link::channel::CORE_THREADS { grant_reply(crate::link::channel::core_thread_mailbox(slot) as u32, 3, 0); }
     for slot in 1..crate::link::channel::EXEC_THREADS { grant_reply(crate::link::channel::exec_thread_mailbox(slot) as u32, 0, 0); }
     if sql_test || shell || fork_child { grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0); }
     if counts[2] != 0 {

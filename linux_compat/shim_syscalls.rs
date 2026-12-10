@@ -26,10 +26,10 @@ pub const LARGE_PREFORK: bool = match option_env!("LINUX_PREFORK_MIB") {
 // Leave room below the shim for one leaf table per 2 MiB of workload memory.
 pub const SHIM_ENTRY: usize = if LARGE_PREFORK { 0xe8000 } else { 0x80000 };
 // Move the signal page past the extra pairs of trap-stack and guard pages.
-const EXTRA_TRAP_PAGES: usize = match option_env!("LINUX_EXEC_THREADS") {
+const EXTRA_TRAP_PAGES: usize = if matches!(option_env!("LINUX_CORE_THREADS"), Some(s) if matches!(s.as_bytes(), b"15")) { 22 } else { match option_env!("LINUX_EXEC_THREADS") {
     Some(n) => match n.as_bytes() { b"5" => 2, b"6" => 4, _ => 0 },
     None => 0,
-};
+} };
 pub const SIGNAL_ACTIONS: usize = SHIM_ENTRY + (17 + EXTRA_TRAP_PAGES) * 4096;
 pub type Dispositions = [SignalAction; SIGNAL_COUNT];
 pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {

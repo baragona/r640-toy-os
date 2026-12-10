@@ -8,6 +8,12 @@ case "${LINUX_EXEC_THREADS:-1}" in
     3|4|5|6) endpoints=$((3 + LINUX_EXEC_THREADS)) ;;
     *) exit 1 ;;
 esac
+ipc_base=0x160000
+case "${LINUX_CORE_THREADS:-1}" in
+    1) ;;
+    15) endpoints=$((endpoints + 14)); ipc_base=0x140000 ;;
+    *) exit 1 ;;
+esac
 for role in app kernel driver web manager; do
     set --
     if [ "${APP_FAULT_TEST:-0}" = 1 ]; then set -- --cfg app_fault_test; fi
@@ -15,6 +21,6 @@ for role in app kernel driver web manager; do
     # guest_layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.
     rustc guests/guest_main.rs "$@" --edition=2021 --target x86_64-unknown-none \
         --cfg "role=\"$role\"" -C panic=abort -C opt-level=z -C lto -C strip=symbols \
-        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-Tguests/guest_layout.ld \
+        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-Tguests/guest_layout.ld \
         -o "$out/$role.elf"
 done

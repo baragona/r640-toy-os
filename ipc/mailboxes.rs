@@ -8,12 +8,22 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
-pub const BASE: usize = 0x160000;
+pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
+    None => 1,
+    Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, _ => panic!("unsupported Passenger core thread count") },
+};
+const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD && EXEC_THREADS == 6);
+pub const BASE: usize = if CORE_THREADS > 1 { 0x140000 } else { 0x160000 };
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
-pub const MAX_THREAD_CONTEXTS: usize = if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
-pub const SOCKET_ENDPOINTS: usize = if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
+pub const MAX_THREAD_CONTEXTS: usize = if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
+const EXEC_ENDPOINTS: usize = if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
+pub const SOCKET_ENDPOINTS: usize = EXEC_ENDPOINTS + CORE_THREADS - 1;
+pub const fn core_thread_mailbox(slot: usize) -> usize {
+    assert!(slot < CORE_THREADS);
+    if slot == 0 { THREAD_SLOTS - 1 } else { EXEC_ENDPOINTS + slot - 1 }
+}
 pub const MAILBOX_COUNT: usize = 6 + 2 * SOCKET_ENDPOINTS;
 pub const fn exec_thread_mailbox(slot: usize) -> usize {
     assert!(slot < EXEC_THREADS);
@@ -116,6 +126,11 @@ fn exec_thread_mailboxes_fit_the_image_and_do_not_overlap_other_processes() {
     used[Role::ForkChild.primary_socket_slot().unwrap()] = true;
     for slot in 0..EXEC_THREADS {
         let mailbox = exec_thread_mailbox(slot);
+        assert!(!used[mailbox]);
+        used[mailbox] = true;
+    }
+    for slot in 1..CORE_THREADS {
+        let mailbox = core_thread_mailbox(slot);
         assert!(!used[mailbox]);
         used[mailbox] = true;
     }

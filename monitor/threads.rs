@@ -137,6 +137,7 @@ impl Threads {
             dest.write(addr, &value.to_le_bytes()).then_some(())?;
         }
         dest.write(child_tid, &pid.to_le_bytes()).then_some(())?;
+        child.admitted[1..].fill(false);
         if self.children.start(0, pid as i32).is_none() { return Some(EAGAIN); }
         let endpoint = child.slots[0].syscall.endpoint_slot();
         let table = if nested { super::channel::SUBPROCESS_TABLE } else { endpoint };
@@ -250,6 +251,10 @@ impl Threads {
         let mask = u64::MAX.checked_shl(count as u32).map_or(u64::MAX, |bits| !bits);
         if !ram.user_range(dst, word, true) || !ram.write(dst, &mask.to_le_bytes()) { return EFAULT; }
         word as u64
+    }
+    pub fn live_endpoints(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.slots.iter().enumerate().filter(|(_, t)| t.id != 0)
+            .map(|(slot, t)| (slot, t.syscall.endpoint_slot()))
     }
     pub fn live_mask(&self) -> usize {
         self.slots
@@ -401,6 +406,8 @@ impl Threads {
                     syscall: self.slots[self.active].syscall.child(
                         if super::channel::EXEC_THREADS > 2 && self.slots[0].syscall.endpoint_slot() == 2 {
                             super::channel::exec_thread_mailbox(i)
+                        } else if super::channel::CORE_THREADS > 1 && self.slots[0].syscall.endpoint_slot() == super::channel::THREAD_SLOTS - 1 {
+                            super::channel::core_thread_mailbox(i)
                         } else { i }),
                 };
                 self.slots[i].syscall.publish_file_table()?;

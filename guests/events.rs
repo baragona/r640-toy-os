@@ -4,10 +4,12 @@
 // belong to the kernel sibling, which already owns file and socket state.
 pub const BASE: u64 = 32;
 // The Passenger watchdog keeps six pipe pairs alongside epoll, eventfd
-// and Unix sockets. Keep all descriptor numbers representable by select.
-const N: usize = if crate::link::channel::EXEC_THREADS > 2 { 32 } else { 16 };
+// and Unix sockets. The independently running Passenger core needs another
+// event table's worth of objects. Epoll can address the entire table.
+const N: usize = if crate::link::channel::CORE_THREADS > 1 { 64 }
+    else if crate::link::channel::EXEC_THREADS > 2 { 32 } else { 16 };
 pub const FD_LIMIT: u64 = BASE + N as u64;
-const _: () = assert!(FD_LIMIT <= u64::BITS as u64);
+
 const EDGE: u32 = 1 << 31;
 const WATCHES: usize = 12;
 const NONBLOCK: u64 = 0x800;
@@ -764,4 +766,22 @@ fn threaded_watchdog_can_keep_its_event_loops_and_pipes_open() {
     assert_eq!(events.counter(0, 0), -24);
     assert_eq!(events.close(FD_LIMIT - 1), 0);
     assert_eq!(events.counter(0, 0), FD_LIMIT as i64 - 1);
+}
+
+#[test]
+fn core_epoll_delivers_pipe_readiness_above_fd_63() {
+    if crate::link::channel::CORE_THREADS == 1 { return; }
+    let mut events = Events::new();
+    let epoll = events.create(CLOEXEC) as u64;
+    for _ in BASE + 1..64 { assert!(events.counter(0, 0) >= 0); }
+    let [reader, writer] = events.pipe(CLOEXEC).unwrap();
+    assert_eq!(reader, 64);
+    let mut event = [0; 12];
+    event[0] = 1;
+    event[4..].copy_from_slice(&1234u64.to_ne_bytes());
+    assert_eq!(events.ctl(epoll, 1, reader as u64, &event, false), 0);
+    assert_eq!(events.write(writer as u64, b"x"), 1);
+    let mut received = [0; 12];
+    assert_eq!(events.wait(epoll, &mut received, |_| 0), 1);
+    assert_eq!(received, event);
 }
