@@ -37,10 +37,16 @@ impl BlockedWrites {
         for (cell, byte) in self.0[slot][..bytes.len()].iter().zip(bytes) { *byte = cell.load(Relaxed); }
     }
 }
+// Keep call metadata only. Arguments may point into private workload data.
+#[cfg(linux_diagnostic)]
+static SOCKET_HISTORY: [[core::sync::atomic::AtomicU64; 32]; SOCKET_ENDPOINTS] =
+    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 32] }; SOCKET_ENDPOINTS];
 pub struct Sockets<'a> {
     stdin_position: usize,
     #[cfg(linux_diagnostic)]
     tls_output: (usize, bool),
+    #[cfg(linux_diagnostic)]
+    history_cursor: [usize; SOCKET_ENDPOINTS],
     #[cfg(linux_diagnostic)]
     trace: [(u32, u32, i64); 12],
     #[cfg(linux_diagnostic)]
@@ -126,6 +132,8 @@ impl<'a> Sockets<'a> {
             #[cfg(linux_diagnostic)]
             tls_output: (0, true),
             #[cfg(linux_diagnostic)]
+            history_cursor: [0; SOCKET_ENDPOINTS],
+            #[cfg(linux_diagnostic)]
             trace: [(0, 0, 0); 12],
             #[cfg(linux_diagnostic)]
             console_len: [0; 2],
@@ -195,6 +203,15 @@ impl<'a> Sockets<'a> {
         }
         if request.len() != 256 {
             return false;
+        }
+        if request.starts_with(b"socket-history") {
+            let slot = usize::from(request[14]);
+            let Some(history) = SOCKET_HISTORY.get(slot) else { return false; };
+            let start = self.history_cursor[slot];
+            for (i, dst) in request.chunks_exact_mut(8).enumerate() {
+                dst.copy_from_slice(&history[(start + i) % history.len()].load(Relaxed).to_le_bytes());
+            }
+            return true;
         }
         if request.starts_with(b"endpoint-wait") {
             let slot = usize::from(request[13]);
@@ -1441,6 +1458,12 @@ impl<'a> Sockets<'a> {
         };
         #[cfg(linux_diagnostic)]
         if let Some(i) = [SOCKET, BIND, LISTEN, ACCEPT, CONNECT, GETSOCKOPT, READ, WRITE, CLOSE, EPOLL_CTL, EPOLL_PWAIT, SHUTDOWN].iter().position(|&call| call == nr) {
+            let history = &SOCKET_HISTORY[self.slot];
+            let cursor = &mut self.history_cursor[self.slot];
+            // SOCKET's first argument is the address family. Other traced calls take an fd.
+            let entry = (1 << 63) | (nr << 48) | ((fd & 0xffff) << 32) | u64::from(result as u32);
+            history[*cursor].store(entry, Relaxed);
+            *cursor = (*cursor + 1) % history.len();
             self.trace[i] = (self.trace[i].0.saturating_add(1), fd as u32, result);
         }
         #[cfg(linux_diagnostic)]

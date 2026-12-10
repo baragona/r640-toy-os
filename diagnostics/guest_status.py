@@ -8,6 +8,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("address")
 parser.add_argument("--threads", action="store_true", help="show last syscall in each thread slot")
 parser.add_argument("--endpoint", type=int, choices=range(32), help="inspect an individual kernel mailbox wait and its epoll interests")
+parser.add_argument("--socket-history", type=int, choices=range(32), help="show recent socket calls for one kernel mailbox")
 parser.add_argument("--workers", action="store_true", help="show PID, executable and latest syscall for Passenger process slots")
 parser.add_argument("--processes", action="store_true", help="show recent worker and subprocess creation, redirection and exit calls")
 parser.add_argument("--files", action="store_true", help="show the last open and stat calls")
@@ -75,6 +76,11 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         for watch, mask, delivered in struct.iter_unpack("<QII", data[64:]):
             if mask:
                 print(f"watch fd {watch}, mask {mask:#x}, delivered {delivered:#x}")
+    if args.socket_history is not None:
+        client.send((b"socket-history" + bytes([args.socket_history])).ljust(256, b"\0"))
+        for result, fd, tag in struct.iter_unpack("<iHH", client.recv(257)):
+            if tag >> 15:
+                print(f"socket call {tag & 0x7fff}, fd or family {fd}, result {result}")
     if args.workers:
         client.send(b"worker-slots".ljust(160, b"\0"))
         for slot, (pid, image, syscall, result, fault) in enumerate(struct.iter_unpack("<IIQqQ", client.recv(161))):
