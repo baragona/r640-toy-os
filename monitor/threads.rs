@@ -144,7 +144,7 @@ impl Threads {
         }
         super::memory::socket_endpoint(0)?.peer.packages.inherit(endpoint, super::channel::SUBPROCESS_TABLE)?;
         self.slots[0].syscall.select_file_table(super::channel::SUBPROCESS_TABLE)?;
-        mailbox.own.fork_generation.store(pid, core::sync::atomic::Ordering::Release);
+        mailbox.own.vfork_generation.store(pid, core::sync::atomic::Ordering::Release);
         self.next_id = next;
         self.parent = Some(parent);
         Some(0)
@@ -154,13 +154,13 @@ impl Threads {
     pub fn begin_exec(&mut self, ram: &Ram, regs: &mut Registers) -> Option<()> {
         let pid = self.restore_parent(ram, regs)?;
         let mailbox = super::memory::socket_endpoint(self.slots[0].syscall.endpoint_slot())?;
-        mailbox.own.fork_generation.store(pid | super::channel::EXEC_GENERATION,
+        mailbox.own.vfork_generation.store(pid | super::channel::EXEC_GENERATION,
             core::sync::atomic::Ordering::Release);
         Some(())
     }
     pub fn finish_exec(&mut self, status: u8) -> Option<()> {
         let mailbox = super::memory::socket_endpoint(self.slots[0].syscall.endpoint_slot())?;
-        mailbox.own.fork_generation.store(0, core::sync::atomic::Ordering::Release);
+        mailbox.own.vfork_generation.store(0, core::sync::atomic::Ordering::Release);
         self.children.exited(self.running_subprocess.take()?, status)
     }
     pub fn exit_vfork(&mut self, ram: &Ram, regs: &mut Registers, status: u8) -> Option<bool> {

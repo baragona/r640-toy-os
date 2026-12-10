@@ -157,7 +157,7 @@ fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets) {
     assert_eq!(ret, 0);
     let reader = u32::from_le_bytes(fds[..4].try_into().unwrap()) as u64;
     let writer = u32::from_le_bytes(fds[4..].try_into().unwrap()) as u64;
-    worker.fork_generation.store(65536, std::sync::atomic::Ordering::Release);
+    worker.vfork_generation.store(65536, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, slot, [CLOSE, writer, 0, 0], &[]).0, 0);
     let waiter = Endpoint { outbound: Direction::SocketCall, own: worker, peer: &link::SOCKET_RETURN[slot] };
     assert!(waiter.send(&[POLL, reader | (1 << 32), u64::MAX, u64::MAX].map(u64::to_le_bytes).concat()));
@@ -165,7 +165,7 @@ fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets) {
     let mut reply = [0; 10];
     for _ in 0..8 { service.poll(&mut frame); }
     assert_eq!(waiter.receive(&mut reply), Received::Empty);
-    worker.fork_generation.store(0, std::sync::atomic::Ordering::Release);
+    worker.vfork_generation.store(0, std::sync::atomic::Ordering::Release);
     for _ in 0..8 { service.poll(&mut frame); }
     assert_eq!(waiter.receive(&mut reply), Received::Message(10));
     assert_ne!(u16::from_le_bytes(reply[8..].try_into().unwrap()) & 16, 0);

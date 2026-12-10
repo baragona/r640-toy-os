@@ -258,7 +258,7 @@ impl Sockets {
         }
         let worker = THREAD_SLOTS - 1;
         let child = crate::link::channel::SUBPROCESS_TABLE;
-        let current = Link::socket_endpoint(worker).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
+        let current = Link::socket_endpoint(worker).peer.vfork_generation.load(core::sync::atomic::Ordering::Acquire);
         if (current ^ self.subprocess_generation) & !crate::link::channel::EXEC_GENERATION != 0 {
             self.files.select_process(child)?;
             self.files.drop_process_files();

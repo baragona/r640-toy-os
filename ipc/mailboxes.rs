@@ -256,6 +256,7 @@ pub struct Page {
     pub file_table: AtomicU8,
     pub service_generation: AtomicU32, // primary request page: new supervised prefork process
     pub fork_generation: AtomicU32, // published before parent or child returns to userspace
+    pub vfork_generation: AtomicU32, // child borrowing this process address space, including its exec phase
     pub packages: PackageSlots,
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
@@ -273,6 +274,7 @@ impl Page {
             file_table: AtomicU8::new(u8::MAX),
             service_generation: AtomicU32::new(0),
             fork_generation: AtomicU32::new(0),
+            vfork_generation: AtomicU32::new(0),
             packages: PackageSlots::new(),
             monotonic_ms: AtomicU64::new(0),
         }

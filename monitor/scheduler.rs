@@ -266,7 +266,9 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 for table in 0..channel::THREAD_SLOTS {
                     let packages = primary.peer.packages.table(table)?;
                     for fd in channel::PACKAGE_FD..channel::PACKAGE_FD + 8 { packages.close(fd); }
-                    memory::socket_endpoint(table)?.own.fork_generation.store(0, Relaxed);
+                    let request = memory::socket_endpoint(table)?.own;
+                    request.fork_generation.store(0, Relaxed);
+                    request.vfork_generation.store(0, Relaxed);
                 }
                 primary.own.service_generation.store(pid, core::sync::atomic::Ordering::Release);
                 cpu.init(hw, pointer, Some(0), vmx::Entry::Supervisor(
