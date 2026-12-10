@@ -937,6 +937,46 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
 }
 
 #[test]
+fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
+    if !channel::PREFORK { return; }
+    static SOURCE_BANK: memory::LinuxPages = memory::LinuxPages::new();
+    static CHILD_BANK: memory::LinuxPages = memory::LinuxPages::new();
+    static SOURCE: Ram = Ram::with_linux_pages(&SOURCE_BANK);
+    static CHILD: Ram = Ram::with_linux_pages(&CHILD_BANK);
+    let elf = include_bytes!(env!("LINUX_HTTPD"));
+    let mut parent = Ept::new();
+    let mut child = Ept::new();
+    parent.init(&SOURCE, channel::Role::Linux, elf).unwrap();
+    child.init(&CHILD, channel::Role::ForkChild, elf).unwrap();
+    let page = SOURCE.map_shared(1280, 3).unwrap();
+    assert!(SOURCE.write(page, &[7]));
+    assert!(CHILD.physical(page).is_none());
+    SOURCE.copy_process_image(&CHILD).unwrap();
+    assert_eq!(SOURCE.physical(page), CHILD.physical(page));
+    assert!(CHILD.write(page, &[19]));
+    let mut seen = [0];
+    assert!(SOURCE.read(page, &mut seen));
+    assert_eq!(seen, [19]);
+    CHILD.change_anonymous(page, PAGE, Some(1)).unwrap();
+    assert!(!CHILD.user_range(page, 1, true));
+    assert_eq!(child.permissions(page), 1);
+    assert_eq!(parent.permissions(page), 3);
+    assert!(SOURCE.user_range(page, 1, true));
+    parent.check_isolation(&SOURCE, channel::Role::Linux);
+    child.check_isolation(&CHILD, channel::Role::ForkChild);
+    SOURCE.change_anonymous(page, PAGE, None).unwrap();
+    assert!(SOURCE.physical(page).is_none());
+    let fresh = SOURCE.map_shared(1, 3).unwrap();
+    assert_ne!(SOURCE.physical(fresh), CHILD.physical(page));
+    assert!(SOURCE.read(fresh, &mut seen));
+    assert_eq!(seen, [0]);
+    assert!(CHILD.read(page, &mut seen));
+    assert_eq!(seen, [19]);
+    CHILD.change_anonymous(page, PAGE, None).unwrap();
+    SOURCE.change_anonymous(fresh, PAGE, None).unwrap();
+}
+
+#[test]
 fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     if !matches!(env!("LINUX_MODE"), "python-web" | "python-prefork") { return; }
     static SOURCE_BANK: memory::LinuxPages = memory::LinuxPages::new();

@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-// Each guest owns its RAM. Only endpoint pages alias between guest EPTs.
+// Each guest owns its RAM. Endpoints and explicitly inherited shared mappings may alias.
 use super::{channel::Role, jit};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 mod page_entries;
 mod file_mappings;
+mod shared_anonymous;
 use page_entries::{AtomicLeaf, EptDirectory, EptLeaf, GuestPage, OwnedPage, Perms};
 
 pub mod workload { include!(env!("WORKLOAD_FILES")); }
@@ -153,6 +154,7 @@ pub struct LinuxPages(
     FileViews,
     [LeafTable; if NODE { 2 } else { 0 }],
     file_mappings::FileMappings,
+    [shared_anonymous::Mappings; super::channel::PREFORK as usize],
 );
 const _: () = assert!(core::mem::offset_of!(LinuxPages, 1) % PAGE == 0);
 impl LinuxPages {
@@ -167,6 +169,7 @@ impl LinuxPages {
             FileViews::new(),
             [const { LeafTable::empty() }; if NODE { 2 } else { 0 }],
             file_mappings::FileMappings::new(),
+            [const { shared_anonymous::Mappings::empty() }; super::channel::PREFORK as usize],
         )
     }
 }
@@ -362,6 +365,7 @@ impl Ram {
         }
     }
     pub(super) fn backing(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
+        if (STACK_TOP..HIGH_BASE).contains(&addr) { return self.shared()?.bytes(addr, len); }
         let (backing, start) = if addr < STACK_TOP {
             (&self.0[..], addr)
         } else {
@@ -384,8 +388,9 @@ impl Ram {
             || self.heap_end() != child.heap_end() || core::ptr::eq(self.high()?, child.high()?) {
             return None;
         }
-        let child_views = child.file_views()?;
-        self.file_views()?;
+        let child_views = child.file_views();
+        if self.file_views().is_some() != child_views.is_some() { return None; }
+        if let Some(mappings) = self.shared() { mappings.inherit(self, child, child.shared()?); }
         // These are the only user address ranges granted to an ELF task. Keep
         // each VM's own supervisor structures, resource grants and EPT pointers.
         let pages = (ENTRY..super::channel::BASE).step_by(PAGE)
@@ -405,7 +410,7 @@ impl Ram {
                 _ => return None,
             };
             if addr >= floor && addr < self.heap_end() {
-                child_views.protect(addr, OwnedPage::ram(child, addr)?, file_exec);
+                if let Some(views) = child_views { views.protect(addr, OwnedPage::ram(child, addr)?, file_exec); }
             }
             // PROT_NONE mappings still contain data visible after mprotect.
             if flags != 0 {
@@ -522,6 +527,10 @@ impl Ram {
         }
         [self.4.load(Relaxed), floor, free, largest]
     }
+    fn shared(&self) -> Option<&'static shared_anonymous::Mappings> { self.high()?.6.first() }
+    pub fn map_shared(&self, len: usize, prot: u64) -> Result<usize, i32> {
+        self.shared().ok_or(22)?.allocate(self, len, prot)
+    }
     pub fn map_anonymous(&self, len: usize, prot: u8) -> Result<usize, i32> {
         if !matches!(prot, 0 | 1 | 3) { return Err(22); }
         let floor = self.5.load(Relaxed).next_multiple_of(PAGE);
@@ -609,6 +618,7 @@ impl Ram {
         Ok(())
     }
     pub fn change_anonymous(&self, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
+        if (STACK_TOP..HIGH_BASE).contains(&addr) { return self.shared().ok_or(12)?.change(self, addr, len, prot); }
         self.update_anonymous(addr, len, prot, false)
     }
     // MAP_FIXED can replace only data pages already reserved by this process.
@@ -753,6 +763,8 @@ pub struct Ept {
     ram: [LeafTable; LINUX_END / STACK_TOP],
     #[cfg(test)]
     views: Option<&'static FileViews>,
+    #[cfg(test)]
+    shared_bank: Option<&'static shared_anonymous::Mappings>,
 }
 const ANONYMOUS: u8 = 8; // Software ownership bit, never copied into an EPT entry.
 const READ: u64 = 1;
@@ -768,6 +780,8 @@ impl Ept {
             ram: [const { LeafTable::empty() }; LINUX_END / STACK_TOP],
             #[cfg(test)]
             views: None,
+            #[cfg(test)]
+            shared_bank: None,
         }
     }
     pub fn pointer(&self) -> u64 {
@@ -820,6 +834,7 @@ impl Ept {
             return None;
         }
         let bank = ram.high()?;
+        if let Some(mappings) = ram.shared() { mappings.clear(ram); }
         let grants = PAGE_WINDOW / PAGE..PAGE_WINDOW / PAGE + PAGE_SLOTS;
         // The capability manager owns the optional grant window across exec.
         // Mailbox frames live outside Ram and keep their own lifetime.
@@ -849,6 +864,11 @@ impl Ept {
         self.pointers.link(0, &self.low_directory);
         for n in 0..ram.limit() / STACK_TOP {
             self.low_directory.link_leaves(n, &self.ram[n]);
+        }
+        if let Some(mappings) = ram.shared().filter(|_| role.linux_abi()) {
+            self.low_directory.link_leaves(1, &mappings.table);
+            #[cfg(test)]
+            { self.shared_bank = Some(mappings); }
         }
         // Guest CR3, PDPT and PD. Pre-set accessed/dirty bits so the processor
         // need not write the read-only stage-one tables. EPT sets final rights.
@@ -1158,6 +1178,9 @@ impl Ept {
         Some((leaf & !(PAGE as u64 - 1), leaf & 7))
     }
     pub fn permissions(&self, gpa: usize) -> u64 {
+        if let Some(mappings) = self.shared_bank.filter(|_| (STACK_TOP..HIGH_BASE).contains(&gpa)) {
+            return mappings.table.0[(gpa - STACK_TOP) / PAGE].get().bits() & 7;
+        }
         if let Some(views) = self.views {
             let bank = gpa / STACK_TOP;
             let tables = if gpa < LINUX_END { &views.data } else { &views.exec };

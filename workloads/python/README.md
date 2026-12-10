@@ -154,6 +154,12 @@ mask, listening socket, pipes and open files. Inherited packaged-file descriptor
 share their read offsets. The master can wait for the worker or poll with
 `waitpid(-1, WNOHANG)`.
 
+Prefork processes can create up to eight anonymous shared mappings of one page
+each. A fork inherits the same physical frames. Each process can change its own
+read/write permissions or unmap independently, and an exec drops its mappings.
+The frames cannot be executed. `probes/probe-shared-fork.c` checks that a child
+write reaches the parent only through the shared mapping.
+
 The kernel guest accepts one TCP listen port, configured at image build time
 with `LINUX_LISTEN_PORT` (default 8080).
 
