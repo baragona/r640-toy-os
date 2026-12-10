@@ -33,7 +33,7 @@ struct Watch {
 enum Object {
     Epoll([Option<Watch>; WATCHES]),
     Counter(u64),
-    Reader { buf: [u8; 64], len: usize, eof: bool },
+    Reader { buf: [u8; crate::abi::LIMIT], len: usize, eof: bool },
     Writer(u64),
     UnixSocket { listening: bool, pending: Option<usize> },
     UnixStream { peer: Option<usize>, read_closed: bool, write_closed: bool, buf: [u8; 256], len: usize },
@@ -182,7 +182,7 @@ impl Events {
         let next = inode.checked_add(1).ok_or(-75i64)?;
         let r = self.add(
             Object::Reader {
-                buf: [0; 64],
+                buf: [0; crate::abi::LIMIT],
                 len: 0,
                 eof: false,
             },
@@ -325,8 +325,8 @@ impl Events {
         }
         0
     }
-    pub fn blocking_unix_stream(&self, fd: u64) -> bool {
-        self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, Object::UnixStream { .. }))
+    pub fn waits_for_write(&self, fd: u64) -> bool {
+        self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, Object::Writer(_) | Object::UnixStream { .. }))
     }
     pub fn waits_for_read(&self, fd: u64) -> bool {
         self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, Object::Reader { .. } | Object::UnixStream { .. }))
@@ -799,6 +799,20 @@ fn unix_stream_pair_keeps_peer_identity_until_last_close() {
     assert_eq!(&buf[..4], b"left");
     assert_eq!(events.read(b, &mut buf), 0);
     assert_eq!(events.write(b, b"x"), -32);
+}
+
+#[test]
+fn pipe_accepts_a_full_syscall_payload_after_the_reader_drains_it() {
+    let mut events = Events::new();
+    let [r, w] = events.pipe(0).unwrap().map(|n| n as u64);
+    let payload = [42; crate::abi::LIMIT];
+    assert!(events.waits_for_write(w));
+    assert_eq!(events.write(w, &payload), payload.len() as i64);
+    assert_eq!(events.write(w, b"x"), -11);
+    let mut received = [0; crate::abi::LIMIT];
+    assert_eq!(events.read(r, &mut received), payload.len() as i64);
+    assert_eq!(received, payload);
+    assert_eq!(events.write(w, b"x"), 1);
 }
 
 #[test]

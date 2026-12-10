@@ -1582,11 +1582,12 @@ impl<'a> Sockets<'a> {
         if matches!(nr, OPENAT | READ | WRITE) && result >= 0 && self.files.is_fifo(if nr == OPENAT { result as u64 } else { fd }) {
             self.notified.fill(true);
         }
-        if nr == WRITE && result == -11 && self.events.blocking_unix_stream(fd) {
+        if nr == WRITE && result == -11 && self.events.waits_for_write(fd) {
             self.blocked_writes.save(self.slot, body);
             return self.wait_or_again(false);
         }
-        if ((nr == READ && result > 0 && b & MSG_PEEK == 0) || (nr == SHUTDOWN && result == 0)) && self.events.is_unix(fd) {
+        if (nr == READ && result > 0 && b & MSG_PEEK == 0 && (self.events.is_unix(fd) || self.events.pipe_inode(fd).is_some()))
+            || (nr == SHUTDOWN && result == 0 && self.events.is_unix(fd)) {
             self.notified.fill(true);
         }
         if nr == READ && result == -11 && b & MSG_DONTWAIT == 0 && self.events.waits_for_read(fd) {
