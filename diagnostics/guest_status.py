@@ -9,7 +9,8 @@ parser.add_argument("address")
 parser.add_argument("--threads", action="store_true", help="show last syscall in each thread slot")
 parser.add_argument("--endpoint", type=int, choices=range(34), help="inspect an individual kernel mailbox wait and its epoll interests")
 parser.add_argument("--socket-history", type=int, choices=range(34), help="show recent socket calls for one kernel mailbox")
-parser.add_argument("--core-calls", action="store_true", help="show latest dispatched calls of the fifteen Passenger core threads")
+parser.add_argument("--core-threads", type=int, choices=(15, 16), default=15, help="Passenger core contexts reserved by this image")
+parser.add_argument("--core-calls", action="store_true", help="show latest dispatched calls of the Passenger core threads")
 parser.add_argument("--worker-allocation", type=int, choices=range(8), help="show the latest refused brk or mmap for a worker slot")
 parser.add_argument("--worker-calls", type=int, choices=range(8), help="show recent dispatched syscalls and immediate errors for one worker")
 parser.add_argument("--workers", action="store_true", help="show PID, executable and latest syscall for Passenger process slots")
@@ -60,8 +61,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         publish, reopen, checks, _ = struct.unpack("<4Q", client.recv(33))
         print(f"JIT RW->RX: {publish}, RX->RW: {reopen}, completed table walks: {checks}")
     if args.core_calls:
-        client.send(b"core-calls".ljust(240, b"\0"))
-        for slot, (site, detail) in enumerate(struct.iter_unpack("<QQ", client.recv(241))):
+        size = args.core_threads * 16
+        client.send(b"core-calls".ljust(size, b"\0"))
+        for slot, (site, detail) in enumerate(struct.iter_unpack("<QQ", client.recv(size + 1))):
             if site:
                 print(f"core thread {slot}: syscall {(site >> 32) & 0xffff}, errno {site >> 48}, RIP {site & 0xffffffff:#x}, argument {detail & 0xffffffff:#x}, futex operation {detail >> 32:#x}")
     if args.worker_allocation is not None:

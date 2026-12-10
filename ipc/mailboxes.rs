@@ -10,7 +10,7 @@ use core::sync::atomic::{
 
 pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
     None => 1,
-    Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, _ => panic!("unsupported Passenger core thread count") },
+    Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, b"16" => 16, _ => panic!("unsupported Passenger core thread count") },
 };
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD && EXEC_THREADS == 6);
 pub const BASE: usize = if CORE_THREADS > 1 { 0x130000 } else { 0x160000 };

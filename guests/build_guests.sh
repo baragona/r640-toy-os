@@ -11,14 +11,14 @@ esac
 ipc_base=0x160000
 case "${LINUX_CORE_THREADS:-1}" in
     1) ;;
-    15) endpoints=$((endpoints + 14 + 8 + 3)); ipc_base=0x130000 ;;
+    15|16) endpoints=$((endpoints + LINUX_CORE_THREADS - 1 + 8 + 3)); ipc_base=0x130000 ;;
     *) exit 1 ;;
 esac
 for role in app kernel driver web manager; do
     # The kernel's packaged path index can exceed the space between code and
     # mailboxes. Place its constants in the existing read-only library segment.
     library_limit=0x100000
-    if [ "$role" = kernel ] && [ "${LINUX_CORE_THREADS:-1}" = 15 ]; then
+    if [ "$role" = kernel ] && [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; then
         library_limit=0x9f000 # guard page below the 384 KiB stack ending at guest entry
         echo '*(.rodata .rodata.*)' > "$out/early_rodata.ld"
     else
