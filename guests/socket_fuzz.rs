@@ -90,6 +90,11 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     let server = request(service, 0, [SOCKET, 1, 1, 0], &[]).0 as u64;
     let client = request(service, 2, [SOCKET, 1, 1, 0], &[]).0 as u64;
     assert_eq!(request(service, 0, [BIND, server, 0, padded.len() as u64], &padded).0, 0);
+    let (status, metadata) = request(service, 0, [NEWFSTATAT, (-100i64) as u64, 0, 0x100], b"/tmp/local-service");
+    assert_eq!(status, 0);
+    assert_eq!(u32::from_ne_bytes(metadata[24..28].try_into().unwrap()) & 0o170000, 0o140000);
+    assert_eq!(u32::from_ne_bytes(metadata[28..32].try_into().unwrap()), 65534);
+    assert_eq!(u32::from_ne_bytes(metadata[32..36].try_into().unwrap()), 65534);
     assert_eq!(request(service, 0, [LISTEN, server, 1, 0], &[]).0, 0);
     let ep = request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
     let mut event = [0; 12];

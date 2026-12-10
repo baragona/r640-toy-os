@@ -689,7 +689,7 @@ impl<'a> Sockets<'a> {
             NEWFSTATAT if fd as i32 == -100 && matches!(c, 0 | 0x100) && self.events.unix_mode(body).is_some() => {
                 let (index, mode) = self.events.unix_mode(body)?;
                 copied = STAT_BYTES;
-                crate::files::Files::write_stat(&mut self.reply[8..8+copied], 0, 0x800 + index as u64, 0o140000 | mode, 0)
+                crate::files::Files::owned_stat(&mut self.reply[8..8+copied], 0x800 + index as u64, 0o140000 | mode, 0)
             }
             CHOWN => self.files.chown_directory(body, b as u32, c as u32),
             CHMOD => self.files.chmod_directory(body, b as u32)

@@ -1140,10 +1140,7 @@ impl Files {
             .then(|| Self::package_path(path, &mut scratch)).flatten() {
             if let Some((index, d)) = path.strip_prefix(b"/tmp/").and_then(|name|
                 self.temporary_directories.iter().enumerate().find(|(_, d)| d.matches(name))) {
-                let result = Self::write_stat(out, 0, 0x400 + index as u64, 0o040000 | d.mode, 0);
-                out[28..32].copy_from_slice(&TEMP_OWNER.to_ne_bytes());
-                out[32..36].copy_from_slice(&TEMP_OWNER.to_ne_bytes());
-                return result;
+                return Self::owned_stat(out, 0x400 + index as u64, 0o040000 | d.mode, 0);
             }
             if let Some(index) = package::PACKAGE_META.iter().position(|(name, _)| name.as_bytes() == path) {
                 return Self::package_stat(index as u64, out);
@@ -1172,10 +1169,7 @@ impl Files {
                 return -2;
             };
             if let Node::RuntimeDirectory(i) = node {
-                let result = Self::write_stat(out, 0, node.inode(), 0o040000 | self.temporary_directories[i].mode, 0);
-                out[28..32].copy_from_slice(&TEMP_OWNER.to_ne_bytes());
-                out[32..36].copy_from_slice(&TEMP_OWNER.to_ne_bytes());
-                return result;
+                return Self::owned_stat(out, node.inode(), 0o040000 | self.temporary_directories[i].mode, 0);
             }
             if let Node::PackageDirectory(..) = node {
                 return Self::write_stat(out, 4, node.inode(), node.mode(), 0);
@@ -1183,7 +1177,7 @@ impl Files {
             if let Node::Temporary(i) = node {
                 let file = &self.temporary[i];
                 let kind = if file.fifo.is_some() { 0o010000 } else { 0o100000 };
-                let result = Self::write_stat(out, 0, node.inode(), kind | file.mode, file.len() as u64);
+                let result = Self::owned_stat(out, node.inode(), kind | file.mode, file.len() as u64);
                 out[88..96].copy_from_slice(&file.modified[0].to_ne_bytes());
                 out[96..104].copy_from_slice(&file.modified[1].to_ne_bytes());
                 return result;
@@ -1239,6 +1233,13 @@ impl Files {
         let executable = crate::link::channel::WORKER_VMS != 0
             && crate::link::channel::WORKER_PROGRAMS.iter().any(|&(name, _)| name == path);
         Self::write_stat(out, 2, index + 1, if executable { 0o100555 } else { 0o100444 }, len)
+    }
+
+    pub fn owned_stat(out: &mut [u8], inode: u64, mode: u32, len: u64) -> i64 {
+        let result = Self::write_stat(out, 0, inode, mode, len);
+        out[28..32].copy_from_slice(&TEMP_OWNER.to_ne_bytes());
+        out[32..36].copy_from_slice(&TEMP_OWNER.to_ne_bytes());
+        result
     }
 
     pub fn write_stat(out: &mut [u8], device: u64, inode: u64, mode: u32, len: u64) -> i64 {
