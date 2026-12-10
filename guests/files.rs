@@ -314,6 +314,14 @@ impl Files {
             if h.description == description { h.pos = pos; }
         }
     }
+    // /var/run aliases /run in the workload image. Keep its files distinct from /tmp.
+    fn writable_file_key(path: &[u8]) -> Option<&[u8]> {
+        if path.starts_with(b"/tmp/") { return Some(path); }
+        let canonical = path.strip_prefix(b"/var").unwrap_or(path);
+        let name = canonical.strip_prefix(b"/run/")?;
+        (!matches!(name, b"" | b"." | b"..") && !name.contains(&b'/')).then_some(canonical)
+    }
+
     fn temporary_index(&self, name: &[u8]) -> Option<usize> {
         if name.is_empty() { return None; }
         self.temporary.iter().position(|file| file.name() == name)
@@ -321,17 +329,18 @@ impl Files {
 
     pub fn create_temp(&mut self, dir: u64, path: &[u8], flags: u64, mode: u32) -> Option<i64> {
         if TEMP_FILES == 0 || dir as u32 != AT_FDCWD { return None; }
-        let name = path.strip_prefix(b"/tmp/")?;
+        let key = Self::writable_file_key(path)?;
+        let name = key.strip_prefix(b"/tmp/").or_else(|| key.strip_prefix(b"/run/"))?;
         if name.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b"..")) { return None; }
         const O_CREAT: u64 = 0x40;
         const O_EXCL: u64 = 0x80;
         const O_TRUNC: u64 = 0x200;
-        let existing = self.temporary_index(name);
+        let existing = self.temporary_index(key);
         if flags & O_CREAT == 0 && existing.is_none() { return None; }
         if let Some(slash) = name.iter().rposition(|&b| b == b'/') {
             if !self.temporary_directories.iter().any(|d| d.matches(&name[..slash])) { return Some(-2); }
         }
-        if self.temporary_directories.iter().any(|d| d.matches(name)) { return Some(-17); }
+        if key.starts_with(b"/tmp/") && self.temporary_directories.iter().any(|d| d.matches(name)) { return Some(-17); }
         if existing.is_some() && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return Some(-17); }
         if flags & !(O_CREAT | O_EXCL | O_TRUNC | 0x80000 | 0x20000 | 0x8000 | 3) != 0
             || flags & 3 == 3 || flags & O_TRUNC != 0 && flags & 3 == 0 { return Some(-22); }
@@ -343,7 +352,7 @@ impl Files {
         } else {
             let Some(i) = self.temporary.iter().enumerate().position(|(i, file)| file.name().is_empty()
                 && !self.handles.iter().flatten().flatten().any(|h| h.node == Node::Temporary(i))) else { return Some(-28) };
-            if let Err(e) = self.temporary[i].create(name, mode & !self.masks[self.process] & 0o777) { return Some(e); }
+            if let Err(e) = self.temporary[i].create(key, mode & !self.masks[self.process] & 0o777) { return Some(e); }
             i
         };
         self.handles[self.process][fd] = Some(Open {
@@ -510,6 +519,12 @@ impl Files {
             if !h.writable() { return Err(-9); }
             return DB_FILES[k].write(self.db_lengths[k].as_mut().ok_or(-2)?, offset as usize, data);
         }
+        if let Node::Temporary(index) = h.node {
+            if !h.writable() { return Err(-9); }
+            if offset > i64::MAX as u64 { return Err(-22); }
+            self.temporary[index].write(offset as usize, data)?;
+            return Ok(data.len());
+        }
         if h.node != Node::Pid || !h.writable() {
             return Err(-9);
         }
@@ -528,7 +543,7 @@ impl Files {
         if matches!(name, b"" | b"." | b"..") { return Err(-22); }
         if parent != b"/tmp" && !parent.strip_prefix(b"/tmp/").is_some_and(|p|
             self.temporary_directories.iter().any(|d| d.matches(p))) { return Err(-2); }
-        if Node::lookup(path).is_some() || parent == b"/tmp" && (self.temporary_index(name).is_some()
+        if Node::lookup(path).is_some() || parent == b"/tmp" && (self.temporary_index(path).is_some()
             || self.temporary_directories.iter().any(|d| d.matches(name))) { return Err(-98); }
         Ok(0o777 & !self.masks[self.process])
     }
@@ -553,7 +568,7 @@ impl Files {
             if matches!(&name[slash + 1..], b"" | b"." | b"..")
                 || !self.temporary_directories.iter().any(|d| d.matches(&name[..slash])) { return -2; }
         }
-        if self.temporary_index(name).is_some() || self.temporary_directories.iter().any(|d| d.matches(name)) {
+        if self.temporary_index(path).is_some() || self.temporary_directories.iter().any(|d| d.matches(name)) {
             return -17;
         }
         let Some(d) = self.temporary_directories.iter_mut().find(|d| d.length == 0) else { return -28; };
@@ -659,7 +674,7 @@ impl Files {
         DB_FILES[k].resize(length, len as usize).err().unwrap_or(0)
     }
     pub fn unlink(&mut self, path: &[u8]) -> i64 {
-        if let Some(i) = path.strip_prefix(b"/tmp/").and_then(|name| self.temporary_index(name)) {
+        if let Some(i) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)) {
             self.temporary[i].unlink();
             return 0;
         }
@@ -859,7 +874,7 @@ impl Files {
                 };
                 h.node
             } else if dir as u32 == AT_FDCWD && flags == 0 {
-                let Some(n) = path.strip_prefix(b"/tmp/").and_then(|name| self.temporary_index(name)).map(Node::Temporary).or_else(|| Node::lookup(path)) else {
+                let Some(n) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)).map(Node::Temporary).or_else(|| Node::lookup(path)) else {
                     return -2;
                 };
                 n
@@ -1008,6 +1023,23 @@ fn stat_reports_implicit_packaged_directories_at_component_boundaries() {
     }
     let absent = format!("{parent}-absent");
     assert_eq!(files.stat(u64::from(AT_FDCWD), absent.as_bytes(), 0, &mut stat), -2);
+}
+
+#[test]
+fn runtime_pid_file_has_two_paths_and_is_separate_from_tmp() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    let fd = files.create_temp(cwd, b"/var/run/service.pid", 0x42, 0o644).unwrap() as u64;
+    assert_eq!(files.pwrite(fd, 0, b"32"), Ok(2));
+    assert_eq!(files.write(fd, b"4"), Ok(1));
+    let reader = files.create_temp(cwd, b"/run/service.pid", 0, 0).unwrap() as u64;
+    let mut contents = [0; 2];
+    assert_eq!(files.read(reader, &mut contents), Ok(2));
+    assert_eq!(&contents, b"42");
+    assert_eq!(files.create_temp(cwd, b"/tmp/service.pid", 0, 0), None);
+    assert_eq!(files.unlink(b"/run/service.pid"), 0);
+    assert_eq!(files.create_temp(cwd, b"/var/run/service.pid", 0, 0), None);
 }
 
 #[test]

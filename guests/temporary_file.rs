@@ -3,7 +3,7 @@
 
 // Fixed storage per inode keeps creates and writes independent of allocation.
 pub struct TemporaryFile {
-    name: [u8; 64],
+    name: [u8; 69],
     name_len: usize,
     pub mode: u32,
     bytes: [u8; 8192],
@@ -12,7 +12,7 @@ pub struct TemporaryFile {
 }
 impl TemporaryFile {
     pub const fn empty() -> Self {
-        Self { name: [0; 64], name_len: 0, mode: 0, bytes: [0; 8192], length: 0, modified: [0; 2] }
+        Self { name: [0; 69], name_len: 0, mode: 0, bytes: [0; 8192], length: 0, modified: [0; 2] }
     }
     pub fn create(&mut self, name: &[u8], mode: u32) -> Result<(), i64> {
         if name.is_empty() || name.len() > self.name.len() { return Err(-36); }
