@@ -17,6 +17,12 @@ static MAILBOXES: [Mailbox; MAILBOX_COUNT] = [const { Mailbox::empty() }; MAILBO
 const KERNEL_FILE_STORAGE: usize = 0x1a_0000;
 pub const DMA: usize = 0x18_0000;
 pub const STACK_TOP: usize = 0x20_0000;
+// The larger kernel guest stack ends immediately below its executable image.
+// Keep the page below the stack unmapped as a guard (checked by the guest linker).
+const WORKER_KERNEL_STACK_BYTES: usize = 384 * 1024;
+fn stack_top(role: Role) -> usize {
+    if role == Role::Kernel && super::channel::WORKER_VMS != 0 { ENTRY } else { STACK_TOP }
+}
 #[allow(dead_code)]
 #[path = "../linux_compat/paging.rs"]
 pub mod shim_paging;
@@ -713,7 +719,7 @@ impl Ram {
         if role.linux_abi() {
             (self.2.load(Relaxed) as u64, LINUX_SP as u64)
         } else {
-            (ENTRY as u64, (STACK_TOP - 8) as u64)
+            (ENTRY as u64, (stack_top(role) - 8) as u64)
         }
     }
     // Called under the VM's mapping lock. The interrupt stack has a guard
@@ -962,15 +968,16 @@ impl Ept {
             // The prefork kernel keeps four temporary file buffers and their
             // initialization space on its private stack.
             // Includes the core and watchdog event descriptors and per-thread pending I/O.
-            Role::Kernel if super::channel::WORKER_VMS != 0 => 512 * 1024,
+            Role::Kernel if super::channel::WORKER_VMS != 0 => WORKER_KERNEL_STACK_BYTES,
             Role::Kernel if super::channel::CORE_THREADS > 1 => 232 * 1024,
             Role::Kernel if super::channel::PREFORK => 160 * 1024,
             Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O
             _ => 32 * 1024,
         };
-        self.map(ram, STACK_TOP - stack_size, STACK_TOP, Perms::Write)?;
-        if role.linux_abi() {
-            for page in (STACK_TOP - stack_size..STACK_TOP).step_by(PAGE) {
+        let top = stack_top(role);
+        self.map(ram, top - stack_size, top, Perms::Write)?;
+        if role.linux_abi() || top == ENTRY {
+            for page in (top - stack_size..top).step_by(PAGE) {
                 ram.word(0x6000 + page / PAGE * 8, GuestPage::Write.encode(page));
             }
         }

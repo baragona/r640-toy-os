@@ -17,7 +17,9 @@ esac
 for role in app kernel driver web manager; do
     # The kernel's packaged path index can exceed the space between code and
     # mailboxes. Place its constants in the existing read-only library segment.
+    library_limit=0x100000
     if [ "$role" = kernel ] && [ "${LINUX_CORE_THREADS:-1}" = 15 ]; then
+        library_limit=0x9f000 # guard page below the 384 KiB stack ending at guest entry
         echo '*(.rodata .rodata.*)' > "$out/early_rodata.ld"
     else
         : > "$out/early_rodata.ld"
@@ -28,6 +30,6 @@ for role in app kernel driver web manager; do
     # guest_layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.
     rustc guests/guest_main.rs "$@" --edition=2021 --target x86_64-unknown-none \
         --cfg "role=\"$role\"" -C panic=abort -C opt-level=z -C lto -C strip=symbols \
-        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$out" -C link-arg=-Tguests/guest_layout.ld \
+        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$out" -C link-arg=-Tguests/guest_layout.ld \
         -o "$out/$role.elf"
 done

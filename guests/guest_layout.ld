@@ -10,7 +10,7 @@ PHDRS {
 }
 SECTIONS {
     .library 0x20000 : { KEEP(*(.python_library)) INCLUDE early_rodata.ld } :library
-    ASSERT(. <= 0x100000, "Python library overlaps guest entry")
+    ASSERT(. <= library_limit, "read-only library overlaps reserved guest memory")
     . = 0x100000;
     .text : { KEEP(*(.entry)) *(.text .text.*)
         /* CPL3 virtual halt ABI: the monitor recognizes HLT followed by RET. */
