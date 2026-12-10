@@ -66,6 +66,7 @@ impl Events {
     fn bit(&self, fd: u64) -> u64 {
         self.owner << match fd {
             0..=2 => fd + 1,
+            3 => 12, // Unix-stream alias over the process-local TCP listener number
             8..=15 => fd - 8 + 4,
             _ => 0,
         }
@@ -78,7 +79,7 @@ impl Events {
     }
     fn index(&self, fd: u64) -> Option<usize> {
         let bit = self.bit(fd);
-        if matches!(fd, 0..=2 | 8..=15) {
+        if matches!(fd, 0..=3 | 8..=15) {
             return self.objects.iter().position(|d| d.as_ref().is_some_and(|d| d.owners & bit != 0));
         }
         let i = usize::try_from(fd.checked_sub(BASE)?).ok()?;
@@ -99,14 +100,14 @@ impl Events {
     pub fn close_all(&mut self, process: usize) -> Option<()> {
         let saved = self.owner;
         self.select_process(process)?;
-        for fd in (0..3).chain(8..16).chain(BASE..BASE + N as u64) { self.close(fd); }
+        for fd in (0..4).chain(8..16).chain(BASE..BASE + N as u64) { self.close(fd); }
         self.owner = saved;
         Some(())
     }
     pub fn close_on_exec(&mut self, process: usize) -> Option<()> {
         let saved = self.owner;
         self.select_process(process)?;
-        for fd in (0..3).chain(8..16).chain(BASE..BASE + N as u64) {
+        for fd in (0..4).chain(8..16).chain(BASE..BASE + N as u64) {
             if self.fcntl(fd, 1, 0) == 1 { self.close(fd); }
         }
         self.owner = saved;
@@ -118,6 +119,16 @@ impl Events {
     fn entry_mut(&mut self, fd: u64) -> Option<&mut Descriptor> {
         let i = self.index(fd)?;
         self.objects[i].as_mut()
+    }
+    pub fn duplicate_stream_on_listener_fd(&mut self, source: u64) -> i64 {
+        let Some(index) = self.index(source) else { return -9; };
+        if !matches!(self.objects[index].as_ref().map(|d| &d.object), Some(Object::UnixStream { .. })) { return -9; }
+        if source != 3 {
+            self.close(3);
+            let bit = self.bit(3);
+            self.objects[index].as_mut().unwrap().owners |= bit;
+        }
+        3
     }
     pub fn redirect_pipe(&mut self, source: u64, target: u64) -> i64 {
         let Some(index) = self.index(source) else { return -9; };
@@ -647,6 +658,24 @@ fn shell_can_save_redirect_and_restore_stdout() {
     assert_eq!(&byte, b"o");
     assert_eq!(events.read(err, &mut byte), 1);
     assert_eq!(&byte, b"e");
+}
+
+#[test]
+fn forked_feedback_descriptor_survives_exec_and_parent_keeps_its_endpoint() {
+    let mut events = Events::new();
+    let [parent, worker] = events.socket_pair(CLOEXEC).unwrap().map(|fd| fd as u64);
+    events.inherit(0, 3).unwrap();
+    events.select_process(3).unwrap();
+    assert_eq!(events.close(parent), 0);
+    assert_eq!(events.duplicate_stream_on_listener_fd(worker), 3);
+    events.close_on_exec(3).unwrap();
+    assert_eq!(events.fcntl(worker, 1, 0), -9);
+    assert_eq!(events.write(3, b"ok"), 2);
+    events.select_process(0).unwrap();
+    assert_eq!(events.fcntl(3, 1, 0), -9);
+    let mut bytes = [0; 2];
+    assert_eq!(events.read(parent, &mut bytes), 2);
+    assert_eq!(&bytes, b"ok");
 }
 
 #[test]

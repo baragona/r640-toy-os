@@ -427,6 +427,7 @@ impl Sockets {
         // The shell's mailbox is chosen by its own VMCS group. It cannot use
         // the SSH server's sockets, files, handles or control descriptors.
 
+        let unix_alias = fd == LISTENER && self.events.is_unix(fd);
         let owns_listener = self.listener_owners & (1 << process) != 0;
         let result: i64 = match nr {
             _ if too_long => -36,
@@ -472,9 +473,17 @@ impl Sockets {
             CHMOD => self.files.chmod_directory(body, b as u32)
                 .unwrap_or_else(|| self.events.unix_chmod(body, b as u32)),
             BIND | LISTEN | ACCEPT | CLOSE | FCNTL | GETSOCKNAME | SETSOCKOPT
-                if crate::link::channel::PREFORK && fd == LISTENER && !owns_listener => -9,
+                if crate::link::channel::PREFORK && fd == LISTENER && !owns_listener && !unix_alias => -9,
             CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,
             NEWFSTATAT if closed && body.is_empty() && c == 0x1000 => -9,
+            DUP2 if !shell && b == LISTENER && self.events.is_unix(fd) => {
+                let result = self.events.duplicate_stream_on_listener_fd(fd);
+                if result >= 0 && owns_listener {
+                    self.listener_owners &= !(1 << process);
+                    if self.listener_owners == 0 { self.listener = Listener::Closed; }
+                }
+                result
+            }
             DUP2 if !shell && self.events.pipe_inode(fd).is_some() && b < 3 => {
                 let result = self.events.redirect_pipe(fd, b);
                 if result >= 0 { self.closed_stdio[process] &= !(1 << b); }
@@ -865,9 +874,9 @@ impl Sockets {
                 }
                 ret
             }
-            FCNTL if fd >= crate::events::BASE => self.events.fcntl(fd, b, c),
-            CLOSE if fd >= crate::events::BASE => self.events.close(fd),
-            READ if fd >= crate::events::BASE => {
+            FCNTL if unix_alias || fd >= crate::events::BASE => self.events.fcntl(fd, b, c),
+            CLOSE if unix_alias || fd >= crate::events::BASE => self.events.close(fd),
+            READ if unix_alias || fd >= crate::events::BASE => {
                 let n = self
                     .events
                     .read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
@@ -876,7 +885,7 @@ impl Sockets {
                 }
                 n
             }
-            WRITE if fd >= crate::events::BASE && c == body.len() as u64 => {
+            WRITE if (unix_alias || fd >= crate::events::BASE) && c == body.len() as u64 => {
                 let n = self.events.write(fd, body);
                 if n >= 0 {
                     self.notified.fill(true)
@@ -1109,7 +1118,7 @@ impl Sockets {
                 stream.cloexec = b & SOCK_CLOEXEC != 0;
                 DIAL_FD as i64
             }
-            SOCKET if self.listener != Listener::Closed => -24,
+            SOCKET if self.listener != Listener::Closed || self.events.is_unix(LISTENER) => -24,
             SOCKET => {
                 self.listener_owners = 1 << process;
                 self.listener = Listener::Created;
