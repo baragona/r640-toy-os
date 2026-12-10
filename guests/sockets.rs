@@ -809,13 +809,15 @@ impl<'a> Sockets<'a> {
                     let i = watched.trailing_zeros() as u64;
                     let bit = 1u64 << i;
                     watched &= !bit;
-                    let state = if !SSH && matches!(i, 1 | 2) {
+                    let state = if let Some(state) = self.events.readiness(i) {
+                        state
+                    } else if !SSH && matches!(i, 1 | 2) {
                         4 // Console output is always writable.
                     } else if TLS_CLIENT && i == 0 {
                         1
-                    } else if i == LISTENER && self.listener == Listener::Listening {
+                    } else if i == LISTENER && owns_listener && self.listener == Listener::Listening {
                         u32::from(available.is_some())
-                    } else if i == LISTENER && self.listener == Listener::Dialing {
+                    } else if i == LISTENER && owns_listener && self.listener == Listener::Dialing {
                         let tcp = &self.streams[DIAL_SLOT].tcp;
                         u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
                     } else if let Some(stream) = self.streams.get(i.wrapping_sub(CLIENT) as usize).filter(|s| s.client.is_some()) {
@@ -825,8 +827,6 @@ impl<'a> Sockets<'a> {
                         u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
                     } else if self.shell_fd && i == SHELL_FD {
                         self.shell_io.ready()
-                    } else if let Some(state) = self.events.readiness(i) {
-                        state
                     } else {
                         invalid = true;
                         break;
@@ -859,11 +859,13 @@ impl<'a> Sockets<'a> {
                     let requested = (spec >> 32) as u16;
                     let state = if target < 0 {
                         0
+                    } else if let Some(state) = self.events.readiness(target as u64) {
+                        state
                     } else if self.files.status_flags(target as u64).is_some() || packages.lookup(target as u64).is_some() {
                         1 | 4 // Regular file I/O can proceed immediately, including reads at EOF.
-                    } else if target as u64 == LISTENER && self.listener == Listener::Listening {
+                    } else if target as u64 == LISTENER && owns_listener && self.listener == Listener::Listening {
                         u32::from(available.is_some())
-                    } else if target as u64 == LISTENER && self.listener == Listener::Dialing {
+                    } else if target as u64 == LISTENER && owns_listener && self.listener == Listener::Dialing {
                         let tcp = &self.streams[DIAL_SLOT].tcp;
                         if tcp.stream_id().is_some() {
                             u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
@@ -875,7 +877,7 @@ impl<'a> Sockets<'a> {
                     } else if let Some(stream) = self.streams.get((target as u64).wrapping_sub(CLIENT) as usize).filter(|s| s.client.is_some()) {
                         stream.tcp.readiness()
                     } else {
-                        self.events.readiness(target as u64).unwrap_or(32)
+                        32 // POLLNVAL
                     };
                     let ready = state as u16 & (requested | 8 | 16 | 32);
                     hits += i64::from(ready != 0);

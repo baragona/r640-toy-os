@@ -362,6 +362,23 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     checksums(&mut frame[..54]);
     service.receive(&frame[..54], mac, &mut out);
     if link::channel::WORKER_VMS != 0 {
+        // Passenger's feedback socket is fd 3 in a different process. Connecting
+        // to Nginx must never look like the watchdog has written to that socket.
+        let (ok, pair) = request(service, 2, [abi::SOCKETPAIR, 1, 1, 0], &[]);
+        assert_eq!(ok, 0);
+        let end = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+        let peer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+        assert_eq!(request(service, 2, [abi::DUP2, end, 3, 0], &[]).0, 3);
+        let select = [abi::SELECT, 1 << 3, 0, 0];
+        let poll = [abi::POLL, (1 << 32) | 3, u64::MAX, 0];
+        assert_eq!(request(service, 2, select, &[]).0, 0);
+        assert_eq!(request(service, 2, poll, &[]).0, 0);
+        assert_eq!(request(service, 2, [abi::WRITE, peer, 0, 1], b"x").0, 1);
+        assert_eq!(request(service, 2, select, &[]).0, 1);
+        assert_eq!(request(service, 2, poll, &[]).0, 1);
+        for handle in [end, peer, 3] {
+            assert_eq!(request(service, 2, [abi::CLOSE, handle, 0, 0], &[]).0, 0);
+        }
         // The daemon inherits the HTTP listener, then its worker inherits it again.
         // A completed TCP handshake must be observable in the worker's epoll table.
         for (worker, pid) in [(0, 100), (3, 101)] {
