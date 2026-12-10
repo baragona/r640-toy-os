@@ -1205,8 +1205,8 @@ impl Files {
         let mut scratch = [0; 256];
         let path = Self::package_path(path, &mut scratch)?;
         let index = package::PACKAGE_META.iter().position(|(name, _)| name.as_bytes() == path)?;
-        // O_NONBLOCK has no effect on immutable, memory-backed regular files.
-        const READ_ONLY_FLAGS: u64 = 0x80000 | 0x8000 | 0x800; // CLOEXEC | LARGEFILE | NONBLOCK
+        // Every packaged entry is a regular file, so O_NOFOLLOW is satisfied.
+        const READ_ONLY_FLAGS: u64 = 0x80000 | 0x20000 | 0x8000 | 0x800; // CLOEXEC | NOFOLLOW | LARGEFILE | NONBLOCK
         Some(if flags & !READ_ONLY_FLAGS == 0 { Ok(index as u64) } else { Err(-13) })
     }
 
@@ -1262,6 +1262,7 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         let name = package::FILES[index].0.as_bytes();
         assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 0x80000), Some(Ok(index as u64)));
         // Ruby opens its script with O_RDONLY | O_CLOEXEC | O_NONBLOCK.
+        assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 0xa0000), Some(Ok(index as u64)));
         assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 0x80800), Some(Ok(index as u64)));
         assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 0x80802), Some(Err(-13)));
         assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 2), Some(Err(-13)));
