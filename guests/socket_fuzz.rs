@@ -133,6 +133,24 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(writer.receive(&mut reply), Received::Message(8));
     assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), 1);
     assert_eq!(request(service, 0, [READ, accepted as u64, 0, 1], &[]), (1, vec![7]));
+    // Nginx uses an edge-triggered, nonblocking upstream. A short write
+    // must produce a new writable edge once Passenger consumes some bytes.
+    assert_eq!(request(service, 2, [FCNTL, client, 4, SOCK_NONBLOCK], &[]).0, 0);
+    let upstream_ep = request(service, 2, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
+    let mut writable = [0; 12];
+    writable[..4].copy_from_slice(&(4u32 | (1 << 31)).to_le_bytes());
+    writable[4..].copy_from_slice(&client.to_le_bytes());
+    assert_eq!(request(service, 2, [EPOLL_CTL, upstream_ep, 1, client], &writable).0, 0);
+    let poll = [EPOLL_PWAIT, upstream_ep, 1, 0];
+    let mut ready = writable;
+    ready[..4].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(request(service, 2, poll, &[]), (1, ready.to_vec()));
+    assert_eq!(request(service, 2, [WRITE, client, 0, 300], &[42; 300]).0, 256);
+    assert_eq!(request(service, 2, [WRITE, client, 0, 44], &[7; 44]).0, -11);
+    assert_eq!(request(service, 0, [READ, accepted as u64, 0, 44], &[]), (44, vec![42; 44]));
+    assert_eq!(request(service, 2, poll, &[]), (1, ready.to_vec()));
+    assert_eq!(request(service, 2, [WRITE, client, 0, 44], &[7; 44]).0, 44);
+    assert_eq!(request(service, 2, [CLOSE, upstream_ep, 0, 0], &[]).0, 0);
     assert_eq!(request(service, 2, [CLOSE, server, 0, 0], &[]).0, -9);
     for (slot, fd) in [(0, ep), (0, accepted as u64), (2, client), (0, server)] {
         assert_eq!(request(service, slot, [CLOSE, fd, 0, 0], &[]).0, 0);
