@@ -449,7 +449,8 @@ impl Sockets {
                 copied = STAT_BYTES;
                 crate::files::Files::write_stat(&mut self.reply[8..8+copied], 0, 0x800 + index as u64, 0o140000 | mode, 0)
             }
-            CHMOD => self.events.unix_chmod(body, b as u32),
+            CHMOD => self.files.chmod_directory(body, b as u32)
+                .unwrap_or_else(|| self.events.unix_chmod(body, b as u32)),
             BIND | LISTEN | ACCEPT | CLOSE | FCNTL | GETSOCKNAME | SETSOCKOPT
                 if crate::link::channel::PREFORK && fd == LISTENER && !owns_listener => -9,
             CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,

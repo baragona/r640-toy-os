@@ -158,7 +158,9 @@ impl Node {
         }
     }
     fn mode(self) -> u32 {
-        if self == Self::Null {
+        if self == Self::TmpDir {
+            0o41777
+        } else if self == Self::Null {
             0o20666
         } else if self.db_index().is_some() || matches!(self, Self::Pid | Self::Host | Self::TempHost) {
             0o100600
@@ -520,11 +522,20 @@ impl Files {
             || self.temporary_directories.iter().any(|d| d.matches(name))) { return Err(-98); }
         Ok(0o777 & !self.masks[self.process])
     }
+    pub fn chmod_directory(&mut self, path: &[u8], mode: u32) -> Option<i64> {
+        let name = path.strip_prefix(b"/tmp/")?;
+        let directory = self.temporary_directories.iter_mut().find(|d| d.matches(name))?;
+        directory.mode = mode & 0o777;
+        Some(0)
+    }
     pub fn mkdir(&mut self, path: &[u8], mode: u32) -> i64 {
         if Node::lookup(path).is_some() || Self::packaged_child(path).is_some() { return -17; }
         let Some(name) = path.strip_prefix(b"/tmp/") else { return -30; };
         if name.is_empty() || matches!(name, b"." | b"..") { return -17; }
-        if name.contains(&b'/') { return -2; }
+        if let Some(slash) = name.iter().rposition(|&b| b == b'/') {
+            if matches!(&name[slash + 1..], b"" | b"." | b"..")
+                || !self.temporary_directories.iter().any(|d| d.matches(&name[..slash])) { return -2; }
+        }
         if self.temporary_index(name).is_some() || self.temporary_directories.iter().any(|d| d.matches(name)) {
             return -17;
         }
@@ -1043,6 +1054,22 @@ fn temporary_directory_mode_survives_duplicate_mkdir() {
     let mut stat = [0; 144];
     assert_eq!(files.stat(AT_FDCWD.into(), path, 0, &mut stat), 0);
     assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()), 0o40750);
+}
+
+#[test]
+fn temporary_working_directory_supports_chmod_and_nested_logs() {
+    let mut files = Files::new();
+    assert_eq!(Node::TmpDir.mode(), 0o41777);
+    assert_eq!(files.mkdir(b"/tmp/service/logs", 0o755), -2);
+    assert_eq!(files.mkdir(b"/tmp/service", 0o700), 0);
+    assert_eq!(files.chmod_directory(b"/tmp/service", 0o755), Some(0));
+    assert_eq!(files.mkdir(b"/tmp/service/logs", 0o700), 0);
+    assert_eq!(files.mkdir(b"/tmp/service/../outside", 0o700), -2);
+    let mut stat = [0; 144];
+    for (path, mode) in [(b"/tmp/service".as_slice(), 0o40755u32), (b"/tmp/service/logs", 0o40700)] {
+        assert_eq!(files.stat(AT_FDCWD.into(), path, 0, &mut stat), 0);
+        assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()), mode);
+    }
 }
 
 #[test]
