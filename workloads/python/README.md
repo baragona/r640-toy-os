@@ -154,6 +154,11 @@ mask, listening socket, pipes and open files. Inherited packaged-file descriptor
 share their read offsets. The master can wait for the worker or poll with
 `waitpid(-1, WNOHANG)`.
 
+A prefork image can reserve one additional writable file at an absolute path
+with the Docker build argument `LINUX_RUNTIME_FILE`. For an application log,
+leave the path out of the immutable file manifest and let the server create it.
+It uses one temporary inode, supports append, and is discarded on reboot.
+
 To let the worker run a packaged executable, set `LINUX_EXEC_CHILD` to its
 absolute guest path, such as `/bin/sh`, and include its ELF interpreter and
 libraries in the payload. The worker can use `vfork`, redirect pipes and call

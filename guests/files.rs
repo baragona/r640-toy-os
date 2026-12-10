@@ -185,7 +185,7 @@ struct Open {
 impl Open {
     fn status_flags(flags: u64) -> u32 {
         // x86-64 open adds O_LARGEFILE. Creation and descriptor flags are separate.
-        const RETAINED: u32 = 3 | 0x800 | 0x10000 | 0x20000; // access, NONBLOCK, DIRECTORY, NOFOLLOW
+        const RETAINED: u32 = 3 | 0x400 | 0x800 | 0x10000 | 0x20000; // access, NONBLOCK, DIRECTORY, NOFOLLOW
         (flags as u32 & RETAINED) | 0x8000
     }
     fn writable(self) -> bool { matches!(self.status_flags & 3, 1 | 2) }
@@ -317,6 +317,9 @@ impl Files {
     // /var/run aliases /run in the workload image. Keep its files distinct from /tmp.
     fn writable_file_key(path: &[u8]) -> Option<&[u8]> {
         if path.starts_with(b"/tmp/") { return Some(path); }
+        if path.starts_with(b"/") && option_env!("LINUX_RUNTIME_FILE").is_some_and(|allowed| path == allowed.as_bytes()) {
+            return Some(path);
+        }
         let canonical = path.strip_prefix(b"/var").unwrap_or(path);
         let name = canonical.strip_prefix(b"/run/")?;
         (!matches!(name, b"" | b"." | b"..") && !name.contains(&b'/')).then_some(canonical)
@@ -338,7 +341,7 @@ impl Files {
     pub fn create_temp(&mut self, dir: u64, path: &[u8], flags: u64, mode: u32) -> Option<i64> {
         if TEMP_FILES == 0 || dir as u32 != AT_FDCWD { return None; }
         let key = Self::writable_file_key(path)?;
-        let name = key.strip_prefix(b"/tmp/").or_else(|| key.strip_prefix(b"/run/"))?;
+        let name = key.strip_prefix(b"/tmp/").or_else(|| key.strip_prefix(b"/run/")).unwrap_or(&key[1..]);
         if name.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b"..")) { return None; }
         const O_CREAT: u64 = 0x40;
         const O_EXCL: u64 = 0x80;
@@ -348,7 +351,7 @@ impl Files {
         if key.starts_with(b"/tmp/") && !self.temporary_parent_exists(path) { return Some(-2); }
         if key.starts_with(b"/tmp/") && self.temporary_directories.iter().any(|d| d.matches(name)) { return Some(-17); }
         if existing.is_some() && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return Some(-17); }
-        if flags & !(O_CREAT | O_EXCL | O_TRUNC | 0x80000 | 0x20000 | 0x8000 | 3) != 0
+        if flags & !(O_CREAT | O_EXCL | O_TRUNC | 0x400 | 0x80000 | 0x20000 | 0x8000 | 3) != 0
             || flags & 3 == 3 || flags & O_TRUNC != 0 && flags & 3 == 0 { return Some(-22); }
         let Some(fd) = self.handles[self.process].iter().position(Option::is_none) else { return Some(-24) };
         let Some(description) = self.free_description() else { return Some(-24); };
@@ -470,8 +473,9 @@ impl Files {
             return Err(-9);
         }
         if let Node::Temporary(i) = h.node {
-            self.temporary[i].write(h.pos, bytes)?;
-            self.position(h.description, h.pos + bytes.len());
+            let pos = if h.status_flags & 0x400 != 0 { self.temporary[i].contents().len() } else { h.pos };
+            self.temporary[i].write(pos, bytes)?;
+            self.position(h.description, pos + bytes.len());
             return Ok(bytes.len());
         }
         if h.node == Node::Null {
@@ -1026,6 +1030,22 @@ fn stat_reports_implicit_packaged_directories_at_component_boundaries() {
     }
     let absent = format!("{parent}-absent");
     assert_eq!(files.stat(u64::from(AT_FDCWD), absent.as_bytes(), 0, &mut stat), -2);
+}
+
+#[test]
+fn independent_append_descriptors_write_at_the_current_end() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    let path = b"/tmp/log";
+    let a = files.create_temp(cwd, path, 0x441, 0o644).unwrap() as u64;
+    let b = files.create_temp(cwd, path, 0x402, 0).unwrap() as u64;
+    assert_eq!(files.write(a, b"a"), Ok(1));
+    assert_eq!(files.write(b, b"b"), Ok(1));
+    assert_eq!(files.write(a, b"c"), Ok(1));
+    let mut bytes = [0; 3];
+    assert_eq!(files.pread(b, 0, &mut bytes), Ok(3));
+    assert_eq!(&bytes, b"abc");
 }
 
 #[test]
