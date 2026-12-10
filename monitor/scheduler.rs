@@ -98,6 +98,20 @@ static EPTS: [super::lock::Lock<Ept>; VM_COUNT] = [const { super::lock::Lock::ne
 fn worker_report(worker: usize) -> usize {
     channel::TEST_REPORT + channel::REPORT_WORKERS + worker * channel::WORKER_REPORT_SIZE
 }
+// Preserve terminations when Passenger reuses a short-lived helper's VM slot.
+fn report_exit(role: Role, fault: bool, code: u32, rip: u64) {
+    if !DIAGNOSTIC { return; }
+    let source = match role {
+        Role::Linux => 0, Role::ExecChild => 1, Role::ForkChild => 2,
+        Role::Worker(slot) => 3 + slot, _ => return,
+    };
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQUENCE.fetch_add(1, Relaxed);
+    let offset = channel::TEST_REPORT + channel::REPORT_EXITS + (seq as usize % 8) * 16;
+    let label = ((seq + 1) << 48) | ((source as u64) << 40) | (u64::from(fault) << 32) | u64::from(code);
+    RAM[1].write(offset + 8, &rip.to_le_bytes());
+    RAM[1].write(offset, &label.to_le_bytes());
+}
 fn check_tables(index: usize) {
     if CHECK_TABLES {
         EPTS[index].wait(|ept| ept.check_isolation(&RAM[index], ROLES[index]));
@@ -1223,6 +1237,7 @@ fn step(
                 }
                 Some(alive)
             })?;
+            if !alive { report_exit(role, false, u32::from(arg as u8), 0); }
             if DIAGNOSTIC {
                 if let Role::Worker(worker) = role {
                     RAM[1].write(worker_report(worker) + 8, &nr.to_le_bytes());
@@ -1462,6 +1477,7 @@ fn step(
             }
         }
         if option_env!("LINUX_DIAGNOSTIC") == Some("1") && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild) {
+            report_exit(role, true, reason as u32, vmx::read(vmcs_fields::GUEST_RIP)?);
             let rsp = vmx::read(vmcs_fields::GUEST_RSP)?;
             for (i, value) in [
                 vmx::read(vmcs_fields::EXIT_QUALIFICATION)?,

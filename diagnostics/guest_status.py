@@ -10,6 +10,7 @@ parser.add_argument("--threads", action="store_true", help="show last syscall in
 parser.add_argument("--endpoint", type=int, choices=range(32), help="inspect an individual kernel mailbox wait and its epoll interests")
 parser.add_argument("--socket-history", type=int, choices=range(32), help="show recent socket calls for one kernel mailbox")
 parser.add_argument("--workers", action="store_true", help="show PID, executable and latest syscall for Passenger process slots")
+parser.add_argument("--exits", action="store_true", help="show recent process exit statuses and vCPU faults")
 parser.add_argument("--processes", action="store_true", help="show recent worker and subprocess creation, redirection and exit calls")
 parser.add_argument("--files", action="store_true", help="show the last open and stat calls")
 parser.add_argument("--mappings", action="store_true", help="show the latest memory and thread setup calls")
@@ -87,6 +88,15 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             if pid:
                 executable = {1: "nginx", 2: "PassengerAgent", 3: "Ruby", 4: "Python"}.get(image, "unknown")
                 print(f"worker VM {slot}: PID {pid}, {executable}, syscall {syscall}, register {result}, VM exit fault {fault - 1 if fault else None}")
+    if args.exits:
+        client.send(b"process-exits".ljust(128, b"\0"))
+        for label, rip in sorted(struct.iter_unpack("<QQ", client.recv(129))):
+            if label:
+                source = label >> 40 & 0xff
+                role = {0: "Linux parent", 1: "exec child", 2: "fork child"}.get(source, f"worker VM {source - 3}")
+                code = label & 0xffffffff
+                outcome = f"vCPU retired on VM exit {code} at {rip:#x}" if label >> 32 & 1 else f"process exited with status {code}"
+                print(f"{label >> 48} {role}: {outcome}")
     if args.processes:
         client.send(b"process-calls".ljust(256, b"\0"))
         for label, result in sorted(struct.iter_unpack("<Qq", client.recv(257))):
