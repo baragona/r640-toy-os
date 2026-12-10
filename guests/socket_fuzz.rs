@@ -148,9 +148,8 @@ fn blocking_pipe_read_waits_for_data(service: &mut sockets::Sockets) {
 }
 
 // A subprocess can close the final writer by exiting without sending a socket request.
-fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets) {
+fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets, slot: usize) {
     use abi::*;
-    let slot = THREAD_SLOTS - 1;
     let worker = &link::SOCKET_CALL[slot];
     worker.file_table.store(slot as u8, Relaxed);
     let (ret, fds) = request(service, slot, [PIPE2, 0, 0, 0], &[]);
@@ -277,7 +276,8 @@ fn socket_packets_and_ethernet_frames() {
     blocking_pipe_read_waits_for_data(&mut service);
     if link::channel::PREFORK {
         unix_listener_round_trip(&mut service);
-        subprocess_exit_wakes_pipe_poll(&mut service);
+        subprocess_exit_wakes_pipe_poll(&mut service, 0);
+        subprocess_exit_wakes_pipe_poll(&mut service, THREAD_SLOTS - 1);
     }
     if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
         link::SOCKET_CALL[THREAD_SLOTS - 1].file_table.store((THREAD_SLOTS - 1) as u8, Relaxed);

@@ -31,6 +31,7 @@ pub struct Sockets {
     service_generation: u32,
     fork_generation: u32,
     subprocess_generation: u32,
+    subprocess_parent: usize,
     stdio_flags: [u64; 3],
     shell_stdio_flags: [u64; 3],
     shell_io: crate::shell_io::ShellIo,
@@ -109,6 +110,7 @@ impl Sockets {
             service_generation: 0,
             fork_generation: 0,
             subprocess_generation: 0,
+            subprocess_parent: 0,
             stdio_flags: [0; 3],
             shell_stdio_flags: [0; 3],
             shell_io: crate::shell_io::ShellIo::new(),
@@ -253,13 +255,18 @@ impl Sockets {
             self.events.inherit(0, worker)?;
             self.closed_stdio[worker] = self.closed_stdio[0];
             self.package_cloexec[worker] = self.package_cloexec[0];
-            self.listener_owners = (self.listener_owners & 1) | ((self.listener_owners & 1) << worker);
+            self.listener_owners = (self.listener_owners & !(1 << worker)) | ((self.listener_owners & 1) << worker);
             self.fork_generation = generation;
         }
         let worker = THREAD_SLOTS - 1;
         let child = crate::link::channel::SUBPROCESS_TABLE;
-        let current = Link::socket_endpoint(worker).peer.vfork_generation.load(core::sync::atomic::Ordering::Acquire);
-        if (current ^ self.subprocess_generation) & !crate::link::channel::EXEC_GENERATION != 0 {
+        let main_generation = Link::socket_endpoint(0).peer.vfork_generation.load(core::sync::atomic::Ordering::Acquire);
+        let (parent, current) = if main_generation != 0 { (0, main_generation) } else {
+            (worker, Link::socket_endpoint(worker).peer.vfork_generation.load(core::sync::atomic::Ordering::Acquire))
+        };
+        let parent_changed = self.subprocess_parent != parent;
+        self.subprocess_parent = parent;
+        if parent_changed || (current ^ self.subprocess_generation) & !crate::link::channel::EXEC_GENERATION != 0 {
             self.files.select_process(child)?;
             self.files.drop_process_files();
             self.events.close_all(child)?;
@@ -271,14 +278,14 @@ impl Sockets {
             self.package_cloexec[child] = 0;
             self.listener_owners &= !(1 << child);
             if current != 0 {
-                self.package_cloexec[child] = self.package_cloexec[worker];
-                self.files.inherit_descriptors(worker, child);
-                self.events.inherit(worker, child)?;
-                self.closed_stdio[child] = self.closed_stdio[worker];
-                if self.listener_owners & (1 << worker) != 0 { self.listener_owners |= 1 << child; }
+                self.package_cloexec[child] = self.package_cloexec[parent];
+                self.files.inherit_descriptors(parent, child);
+                self.events.inherit(parent, child)?;
+                self.closed_stdio[child] = self.closed_stdio[parent];
+                if self.listener_owners & (1 << parent) != 0 { self.listener_owners |= 1 << child; }
             }
         }
-        if current != self.subprocess_generation && current & crate::link::channel::EXEC_GENERATION != 0 {
+        if (parent_changed || current != self.subprocess_generation) && current & crate::link::channel::EXEC_GENERATION != 0 {
             self.events.close_on_exec(child)?;
             self.files.select_process(child)?;
             for fd in crate::files::FILE_FD..crate::link::channel::PACKAGE_FD {
@@ -291,7 +298,7 @@ impl Sockets {
             }
             self.package_cloexec[child] = 0;
         }
-        if current != self.subprocess_generation {
+        if parent_changed || current != self.subprocess_generation {
             // Closing inherited pipe ends can finish a poll with no further syscall from the child.
             self.notified.fill(true);
             self.subprocess_generation = current;

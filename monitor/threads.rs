@@ -115,10 +115,13 @@ impl Threads {
         Some(u64::from(pid))
     }
 
-    /// The single-threaded worker lends its address space and vCPU to the child
+    /// The calling thread lends its address space and vCPU to the child
     /// until exit or exec. Only the shim's process-owned signal state is saved.
     pub fn vfork(&mut self, ram: &Ram, regs: &mut Registers, stack: u64) -> Option<u64> {
-        if self.running_subprocess.is_some() || self.live_mask() != 1 { return Some(EAGAIN); }
+        if self.running_subprocess.is_some() || self.active != 0 || self.slots[1..].iter().any(|t|
+            t.id != 0 && t.wait.is_none() && t.wait_child.is_none() && t.syscall.waiting_slot().is_none()) {
+            return Some(EAGAIN);
+        }
         if stack != 0 && !ram.user_range((stack - 1) as usize, 1, true) { return Some(EFAULT); }
         let endpoint = self.slots[0].syscall.endpoint_slot();
         let mailbox = super::memory::socket_endpoint(endpoint)?;
@@ -487,6 +490,19 @@ fn vfork_child_shares_bytes_but_exit_restores_parent_state() {
     assert_eq!(read64(&RAM, super::memory::SIGNAL_ACTIONS), 0);
     assert_eq!(read64(&RAM, shared), 7);
     assert_eq!(worker.children.try_wait(child as i32, |status| status == 7 << 8), child as i32 as i64);
+}
+
+#[test]
+fn primary_vfork_requires_its_other_threads_to_be_waiting() {
+    static RAM: Ram = Ram::new();
+    let mut group = Threads::with_endpoint(0, 2);
+    let mut regs = Registers::new();
+    group.slots[1].id = 2;
+    assert_eq!(group.vfork(&RAM, &mut regs, 0), Some(EAGAIN));
+    group.slots[1].wait_child = Some((3, 0));
+    assert_eq!(group.vfork(&RAM, &mut regs, 0), Some(0));
+    assert_eq!(group.exit_vfork(&RAM, &mut regs, 0), Some(true));
+    assert_eq!(group.slots[1].wait_child, Some((3, 0)));
 }
 
 #[test]

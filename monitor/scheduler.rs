@@ -6,6 +6,10 @@ use channel::{Role, PREFORK, SQL_RECOVERY_TEST};
 use core::sync::atomic::Ordering::Relaxed;
 use memory::{Ept, Ram, Table};
 use super::exec_arguments;
+// Both prefork groups can launch a subprocess, but only one descriptor table and
+// one exec image are reserved. Hold ownership from vfork through child exit.
+const NO_VFORK_PARENT: usize = usize::MAX;
+static VFORK_PARENT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(NO_VFORK_PARENT);
 static EXEC_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 const RESTART_ON_TEMPFAIL: bool = matches!(option_env!("LINUX_RESTART_ON_TEMPFAIL"), Some(v) if matches!(v.as_bytes(), b"1"));
 const _: () = assert!(!RESTART_ON_TEMPFAIL || PREFORK);
@@ -249,9 +253,17 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     RECOVERY_THREADS.wait(|g| *g = super::threads::Threads::with_endpoint(endpoint, 1));
                     EXIT_CODES[id].store(u32::MAX, Relaxed);
                 }
-                FORK_THREADS.wait(|g| {
+                let parent = match VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) {
+                    LINUX_ID => &THREADS,
+                    3 => &FORK_THREADS,
+                    _ => return None,
+                };
+                parent.wait(|g| {
                     g.finish_exec(if status == u32::MAX { 128 } else { status as u8 })?;
-                    if clean_exit { EXEC_STARTED.store(false, core::sync::atomic::Ordering::Release); }
+                    if clean_exit {
+                        EXEC_STARTED.store(false, core::sync::atomic::Ordering::Release);
+                        VFORK_PARENT.store(NO_VFORK_PARENT, core::sync::atomic::Ordering::Release);
+                    }
                     Some(())
                 })?;
             }
@@ -658,6 +670,7 @@ fn step(
     cpu.select()?;
     if role.linux_abi() {
         if !threads.wait(|g| {
+            if slot != 0 && g.vfork_active() { return Some(false); }
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
             if !ready {
                 if let Some(endpoint) = g.syscall().waiting_slot() {
@@ -816,7 +829,7 @@ fn step(
                 if !group.select_live(slot, cpu.generation) {
                     return Some(false);
                 }
-                if PREFORK && role == Role::ForkChild {
+                if PREFORK && matches!(role, Role::ForkChild | Role::Linux) {
                     if nr == 59 && channel::EXEC_CHILD && group.vfork_active() {
                         let result = if started { Err(11) } else {
                             let mut ids = [0; 8];
@@ -832,12 +845,24 @@ fn step(
                         }
                         return Some(true);
                     }
+                    if group.vfork_active() && matches!(nr, 56 | 57 | 58 | 435) {
+                        cpu.regs.gpr[0] = (-11i64) as u64;
+                        return Some(true);
+                    }
                     if nr == 58 || (nr == 56 && arg == 0x4111) {
                         let stack = if nr == 58 { 0 } else { cpu.regs.gpr[4] };
-                        cpu.regs.gpr[0] = group.vfork(ram, &mut cpu.regs, stack)?;
+                        if VFORK_PARENT.compare_exchange(NO_VFORK_PARENT, id, core::sync::atomic::Ordering::AcqRel, Relaxed).is_err() {
+                            cpu.regs.gpr[0] = (-11i64) as u64;
+                        } else {
+                            cpu.regs.gpr[0] = group.vfork(ram, &mut cpu.regs, stack)?;
+                            if cpu.regs.gpr[0] != 0 {
+                                VFORK_PARENT.store(NO_VFORK_PARENT, core::sync::atomic::Ordering::Release);
+                            }
+                        }
                         return Some(true);
                     }
                     if matches!(nr, 60 | 231) && group.exit_vfork(ram, &mut cpu.regs, arg as u8)? {
+                        VFORK_PARENT.store(NO_VFORK_PARENT, core::sync::atomic::Ordering::Release);
                         return Some(true);
                     }
                 }
@@ -868,7 +893,7 @@ fn step(
                 cpu.spin_reply = group.syscall().waiting_slot();
                 if !alive {
                     if RESTART_ON_TEMPFAIL && id == LINUX_ID && nr == 231 && arg == 75 && group.live_mask() == 1
-                        && !EXEC_STARTED.load(core::sync::atomic::Ordering::Acquire)
+                        && VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == NO_VFORK_PARENT
                         && FORK_THREADS.wait(|worker| worker.live_mask() == 0) {
                         RESTART_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
                     }
