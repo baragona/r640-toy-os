@@ -962,6 +962,7 @@ impl Ept {
             // The prefork kernel keeps four temporary file buffers and their
             // initialization space on its private stack.
             // Includes the core and watchdog event descriptors and per-thread pending I/O.
+            Role::Kernel if super::channel::WORKER_VMS != 0 => 272 * 1024,
             Role::Kernel if super::channel::CORE_THREADS > 1 => 232 * 1024,
             Role::Kernel if super::channel::PREFORK => 160 * 1024,
             Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O

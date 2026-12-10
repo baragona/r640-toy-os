@@ -335,7 +335,7 @@ impl<'a> Sockets<'a> {
                 self.stdio_flags[process][fd] = 0;
             }
         }
-        for fd in crate::files::FILE_FD..crate::link::channel::PACKAGE_FD {
+        for fd in (crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).chain(crate::files::DIR_FDS) {
             if self.files.cloexec(fd).is_some_and(|flag| *flag) { self.files.close(fd); }
         }
         for bit in 0..8 {
@@ -1084,9 +1084,9 @@ impl<'a> Sockets<'a> {
                 }
                 ret
             }
-            FCNTL if unix_alias || fd >= crate::events::BASE => self.events.fcntl(fd, b, c),
-            CLOSE if unix_alias || fd >= crate::events::BASE => self.events.close(fd),
-            READ if unix_alias || fd >= crate::events::BASE => {
+            FCNTL if unix_alias || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) => self.events.fcntl(fd, b, c),
+            CLOSE if unix_alias || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) => self.events.close(fd),
+            READ if unix_alias || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) => {
                 let n = self
                     .events
                     .read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
@@ -1095,14 +1095,14 @@ impl<'a> Sockets<'a> {
                 }
                 n
             }
-            WRITE if (unix_alias || fd >= crate::events::BASE) && c == body.len() as u64 => {
+            WRITE if (unix_alias || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd)) && c == body.len() as u64 => {
                 let n = self.events.write(fd, body);
                 if n >= 0 {
                     self.notified.fill(true)
                 }
                 n
             }
-            FCNTL if b == 3 && (crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).contains(&fd) =>
+            FCNTL if b == 3 && ((crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).contains(&fd) || crate::files::DIR_FDS.contains(&fd)) =>
                 self.files.status_flags(fd).map_or(-9, i64::from),
             FCNTL if matches!(b, 3 | 4) => {
                 let mode = if fd == LISTENER && self.listener != Listener::Closed {
@@ -1264,7 +1264,7 @@ impl<'a> Sockets<'a> {
                         else { crate::files::Files::package_stat(index as u64, out) }
                     }
                     Some(_) => -22,
-                    None if body.is_empty() && c == 0x1000 && (fd >= crate::events::BASE || self.events.pipe_inode(fd).is_some()) =>
+                    None if body.is_empty() && c == 0x1000 && ((crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) || self.events.pipe_inode(fd).is_some()) =>
                         self.events.pipe_inode(fd).map_or(-9, |inode| crate::files::Files::pipe_stat(inode, out)),
                     None => self.files.stat(fd, body, c, out),
                 };
@@ -1563,7 +1563,7 @@ fn resource_limit(pid: u64, resource: u64, want_old: u64, new: &[u8]) -> Result<
     if pid != 0 || want_old > 1 { return Err(-38); }
     let limits = match resource {
         STACK => [512 * 1024, u64::MAX],
-        NOFILE => [crate::events::FD_LIMIT; 2],
+        NOFILE => [crate::files::DIR_FDS.end; 2],
         _ => return Err(-38),
     };
     if !new.is_empty() {

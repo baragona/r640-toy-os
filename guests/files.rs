@@ -11,7 +11,7 @@ const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else {
 const TEMP_FILES: usize = if matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork")) { 24 } else { 0 };
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
-const TEMP_DIRS: usize = if TEMP_FILES == 0 { 4 } else { 16 };
+const TEMP_DIRS: usize = if TEMP_FILES == 0 { 4 } else if crate::link::channel::WORKER_VMS != 0 { 40 } else { 16 };
 const TEMP_BLOCKS: usize = if TEMP_FILES == 0 { 0 } else { 64 };
 const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
     || matches!(option_env!("LINUX_SQLITE_FILE"), Some(flag) if matches!(flag.as_bytes(), b"1"));
@@ -190,7 +190,7 @@ impl Node {
 #[derive(Clone, Copy)]
 struct Open {
     flock: u8,
-    description: u8,
+    description: u16,
     node: Node,
     pos: usize,
     cloexec: bool,
@@ -221,7 +221,10 @@ impl TemporaryDirectory {
 use crate::link::channel::PROCESS_TABLES;
 const OPEN_FILES: usize = if crate::link::channel::WORKER_VMS == 0 { 4 } else { 8 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::link::channel::PACKAGE_FD);
-const HANDLE_SLOTS: usize = OPEN_FILES + 3; // Standard streams can be redirected to files.
+// Passenger keeps the spawn journey directories open across its worker handshake.
+const DIR_HANDLES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 32 };
+pub const DIR_FDS: core::ops::Range<u64> = crate::events::FD_LIMIT..crate::events::FD_LIMIT + DIR_HANDLES as u64;
+const HANDLE_SLOTS: usize = OPEN_FILES + DIR_HANDLES + 3; // Standard streams can be redirected to files.
 
 pub struct Files {
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
@@ -340,7 +343,8 @@ impl Files {
     }
 
     fn index(fd: u64) -> usize {
-        if fd < 3 { OPEN_FILES + fd as usize }
+        if fd < 3 { OPEN_FILES + DIR_HANDLES + fd as usize }
+        else if DIR_FDS.contains(&fd) { OPEN_FILES + (fd - DIR_FDS.start) as usize }
         else if (FILE_FD..FILE_FD + OPEN_FILES as u64).contains(&fd) { (fd - FILE_FD) as usize }
         else { usize::MAX }
     }
@@ -348,10 +352,10 @@ impl Files {
         core::mem::replace(&mut self.masks[self.process], value & 0o777) as i64
     }
 
-    fn free_description(&self) -> Option<u8> {
-        (0..(HANDLE_SLOTS * PROCESS_TABLES) as u8).find(|id| !self.handles.iter().flatten().flatten().any(|h| h.description == *id))
+    fn free_description(&self) -> Option<u16> {
+        (0..(HANDLE_SLOTS * PROCESS_TABLES) as u16).find(|id| !self.handles.iter().flatten().flatten().any(|h| h.description == *id))
     }
-    fn position(&mut self, description: u8, pos: usize) {
+    fn position(&mut self, description: u16, pos: usize) {
         for h in self.handles.iter_mut().flatten().flatten() {
             if h.description == description { h.pos = pos; }
         }
@@ -554,7 +558,12 @@ impl Files {
         if flags & 0x10000 != 0 && node.mode() & 0o170000 != 0o040000 {
             return -20;
         }
-        let Some(i) = self.handles[self.process][..OPEN_FILES].iter().position(Option::is_none) else {
+        let (slots, fd_base) = if DIR_HANDLES != 0 && matches!(node, Node::RuntimeDirectory(_)) {
+            (OPEN_FILES..OPEN_FILES + DIR_HANDLES, DIR_FDS.start)
+        } else {
+            (0..OPEN_FILES, FILE_FD)
+        };
+        let Some(offset) = self.handles[self.process][slots.clone()].iter().position(Option::is_none) else {
             return -24;
         };
         let Some(description) = self.free_description() else { return -24; };
@@ -569,14 +578,14 @@ impl Files {
             let len = self.db_lengths[k].get_or_insert(0);
             if flags & 0x200 != 0 { *len = 0; }
         }
-        self.handles[self.process][i] = Some(Open {
+        self.handles[self.process][slots.start + offset] = Some(Open {
             flock: 0,
             description, node,
             status_flags: Open::status_flags(flags),
             pos: 0,
             cloexec: flags & 0x80000 != 0,
         });
-        (FILE_FD + i as u64) as i64
+        (fd_base + offset as u64) as i64
     }
     pub fn redirect_standard(&mut self, source: u64, destination: u64) -> Option<i64> {
         if destination >= 3 { return None; }

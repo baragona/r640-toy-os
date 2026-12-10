@@ -182,10 +182,21 @@ fn response_file_under_directory_fd(service: &mut sockets::Sockets) {
     let fd = request(service, 0, [OPENAT, cwd, 0, 0x10000 | 0x20000], dir).0;
     assert!(fd >= 0, "opening runtime directory returned {fd}");
     let fd = fd as u64;
+    let mut journey = Vec::new();
+    for step in 0..28 {
+        let path = format!("/tmp/spawn-step-{step}");
+        assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], path.as_bytes()).0, 0);
+        let directory = request(service, 0, [OPENAT, cwd, 0, 0x90000], path.as_bytes()).0 as u64;
+        assert!(files::DIR_FDS.contains(&directory));
+        assert_eq!(request(service, 0, [FCNTL, directory, 1, 0], &[]).0, 1);
+        assert_eq!(request(service, 0, [NEWFSTATAT, directory, 0, 0x1000], &[]).0, 0);
+        journey.push(directory);
+    }
     let output = request(service, 0, [OPENAT, fd, 0o600, 0x41], b"properties").0;
     assert!(output >= 0);
     assert_eq!(request(service, 0, [WRITE, output as u64, 0, 2], b"ok").0, 2);
     assert_eq!(request(service, 0, [CLOSE, output as u64, 0, 0], &[]).0, 0);
+    for directory in journey { assert_eq!(request(service, 0, [CLOSE, directory, 0, 0], &[]).0, 0); }
     let input = request(service, 0, [OPENAT, fd, 0, 0x20000], b"properties").0;
     assert!(input >= 0);
     assert_eq!(request(service, 0, [READ, input as u64, 0, 2], &[]), (2, b"ok".to_vec()));
