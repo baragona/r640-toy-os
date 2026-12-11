@@ -6,6 +6,17 @@ use crate::link::{
 };
 
 // Fixed Ethernet, IPv4 and UDP headers, as validated by net::reply.
+// This grant covers the workload socket service. The kernel's diagnostic
+// endpoint and the independent demo web service have their own paths.
+const WORKLOAD_LAN: bool = match option_env!("WORKLOAD_NETWORK") {
+    Some(mode) => match mode.as_bytes() {
+        b"loopback" => false,
+        b"lan" => true,
+        _ => panic!("unknown workload network grant"),
+    },
+    None => true,
+};
+
 const UDP_DATA: usize = 14 + 20 + 8;
 
 #[cfg(linux_diagnostic)]
@@ -58,7 +69,7 @@ pub fn run() -> ! {
             if let Some((mac, data)) = message.split_first_chunk::<MAC_BYTES>() {
                 if let Some(n) = tcp
                     .receive(data, mac, &mut frame)
-                    .or_else(|| sockets.receive(data, mac, &mut frame))
+                    .or_else(|| if WORKLOAD_LAN { sockets.receive(data, mac, &mut frame) } else { None })
                 {
                     if n != 0 {
                         driver.send(&frame[..n]);
@@ -104,7 +115,7 @@ pub fn run() -> ! {
             }
         }
         if let Some(n) = sockets.poll(&mut frame) {
-            driver.send(&frame[..n]);
+            if WORKLOAD_LAN { driver.send(&frame[..n]); }
         }
         if let Some(n) = tcp.poll(&mut web, &mut frame) {
             driver.send(&frame[..n]);
