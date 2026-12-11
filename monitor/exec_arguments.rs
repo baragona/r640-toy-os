@@ -259,3 +259,13 @@ fn script_exec_preserves_tail_and_environment_through_nested_headers() {
         assert_eq!(args.strings[args.offsets[i]..].split(|&c| c == 0).next(), Some(expected.as_bytes()));
     }
 }
+
+#[test]
+fn script_exec_rejects_an_ungranted_interpreter_and_cycles() {
+    let mut args = Arguments::new();
+    args.capture_image_launch(b"\x01\x00script\0", b"/script").unwrap();
+    let files: [(&str, &[u8]); 2] = [("/script", b"#!/tool\n"), ("/tool", b"\x7fELF")];
+    assert_eq!(args.executable(&["/script"], &files, 0), Err(2));
+    let cycle: [(&str, &[u8]); 1] = [("/script", b"#!/script\n")];
+    assert_eq!(args.executable(&["/script"], &cycle, 0), Err(40));
+}
