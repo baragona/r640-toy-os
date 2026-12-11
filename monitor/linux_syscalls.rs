@@ -30,6 +30,65 @@ const GETRESUID: u64 = 118;
 const GETRESGID: u64 = 120;
 const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV. IPC still carries at most LIMIT bytes.
 
+fn copy_in(ram: &Ram, addr: usize, out: &mut [u8]) -> Result<(), i32> {
+    (ram.user_range(addr, out.len(), false) && ram.read(addr, out)).then_some(()).ok_or(14)
+}
+
+fn copy_out(ram: &Ram, dst: usize, data: &[u8]) -> bool {
+    data.is_empty() || (ram.user_range(dst, data.len(), true) && ram.write(dst, data))
+}
+
+fn wait_deadline(ram: &Ram, ptr: usize, units_per_second: u64) -> Result<u64, i32> {
+    if ptr == 0 { return Ok(u64::MAX); }
+    let mut time = [0; 16];
+    copy_in(ram, ptr, &mut time)?;
+    let words = time.as_chunks::<8>().0;
+    let seconds = u64::from_ne_bytes(words[0]);
+    let fraction = u64::from_ne_bytes(words[1]);
+    if seconds > i64::MAX as u64 || fraction >= units_per_second { return Err(22); }
+    Ok(now_ms().saturating_add(seconds.saturating_mul(1000))
+        .saturating_add(fraction.div_ceil(units_per_second / 1000)))
+}
+
+// Return the length including the terminator so two pathnames can be packed
+// back to back. Stop at NUL before inspecting the next guest address.
+fn copy_cstr(ram: &Ram, start: usize, out: &mut [u8]) -> Result<usize, i32> {
+    for (offset, byte) in out.iter_mut().enumerate() {
+        let addr = start.checked_add(offset).ok_or(14)?;
+        copy_in(ram, addr, core::slice::from_mut(byte))?;
+        if *byte == 0 { return Ok(offset + 1); }
+    }
+    Err(36)
+}
+
+// Reads and message sends use the first nonempty vector. writev gathers as
+// many vectors as fit in one service request. Only inspect bytes we consume.
+fn marshal_iovecs(ram: &Ram, vectors: usize, count: usize, op: u64,
+    payload: &mut [u8]) -> Result<(usize, usize), i32> {
+    if count > IOV_MAX {
+        return Err(if matches!(op, SENDMSG | RECVMSG) { 90 } else { 22 });
+    }
+    const VECTOR_BYTES: usize = 2 * size_of::<u64>();
+    if !ram.user_range(vectors, count * VECTOR_BYTES, false) { return Err(14); }
+    let receive = matches!(op, READV | RECVMSG);
+    let mut first = 0;
+    let mut used = 0;
+    for index in 0..count {
+        let mut fields = [0; VECTOR_BYTES];
+        if !ram.read(vectors + index * VECTOR_BYTES, &mut fields) { return Err(14); }
+        let ptr = u64::from_ne_bytes(fields.as_chunks::<8>().0[0]) as usize;
+        let len = u64::from_ne_bytes(fields.as_chunks::<8>().0[1]) as usize;
+        let take = len.min(payload.len() - used);
+        if take == 0 { continue; }
+        if !ram.user_range(ptr, take, receive) { return Err(14); }
+        if used == 0 { first = ptr; }
+        if !receive && !ram.read(ptr, &mut payload[used..used + take]) { return Err(14); }
+        used += take;
+        if op != WRITEV || used == payload.len() { break; }
+    }
+    Ok((first, used))
+}
+
 // Every argument form of a listed call must preserve guest mappings and JIT
 // state. Copy validation and reply delivery both run under the Linux VM lock.
 pub fn can_run_with_peers(nr: u64) -> bool {
@@ -224,8 +283,7 @@ impl Process {
             if ret < -4095 || ret > count as i64 || data.len() != if read { ret.max(0) as usize } else { 0 } { return true; }
             if read && !data.is_empty() {
                 let Some(dst) = base.checked_add(done) else { return true; };
-                if !ram.user_range(dst, data.len(), true) { return true; }
-                ram.write(dst, data);
+                if !copy_out(ram, dst, data) { return true; }
             }
             if ret < 0 {
                 *result = if done == 0 { ret as u64 } else { done as u64 };
@@ -270,30 +328,11 @@ impl Process {
                     ram.write(header + 48, &0u32.to_ne_bytes()); // msg_flags
                     true
                 }
-                Reply::Read { dst, capacity } => {
-                    if data.len() != ret as usize
-                        || data.len() > capacity
-                        || !ram.user_range(dst, data.len(), true)
-                    {
-                        return true;
-                    }
-                    if !data.is_empty() {
-                        ram.write(dst, data);
-                    }
-                    true
-                }
-                Reply::Events { dst, capacity } => {
-                    if ret as usize > capacity
-                        || data.len() != ret as usize * EPOLL_EVENT_BYTES
-                        || !ram.user_range(dst, data.len(), true)
-                    {
-                        return true;
-                    }
-                    if !data.is_empty() {
-                        ram.write(dst, data);
-                    }
-                    true
-                }
+                Reply::Read { dst, capacity } =>
+                    ret as usize <= capacity && data.len() == ret as usize && copy_out(ram, dst, data),
+                Reply::Events { dst, capacity } =>
+                    ret as usize <= capacity && (ret as usize).checked_mul(EPOLL_EVENT_BYTES) == Some(data.len())
+                        && copy_out(ram, dst, data),
                 Reply::FileIo { .. } => false,
                 Reply::Write { capacity } => data.is_empty() && ret as usize <= capacity,
                 Reply::Address { dst, len, capacity } => {
@@ -310,13 +349,7 @@ impl Process {
                     ram.write(len, &(data.len() as u32).to_ne_bytes());
                     true
                 }
-                Reply::Fixed { dst, len } => {
-                    if ret != 0 || data.len() != len || !ram.user_range(dst, len, true) {
-                        return true;
-                    }
-                    ram.write(dst, data);
-                    true
-                }
+                Reply::Fixed { dst, len } => ret == 0 && data.len() == len && copy_out(ram, dst, data),
                 Reply::Select { ptr, requested, bytes } => {
                     let Ok(masks) = <&[u8; 32]>::try_from(data) else { return true; };
                     let (read, write) = masks.split_at(16);
@@ -656,21 +689,11 @@ impl Process {
             }
             FLOCK | FCHMOD | FCHOWN | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
             RENAME => {
-                let paths = (|| {
-                    for pointer in [a, b] {
-                        for offset in 0.. {
-                            let byte = packet.get_mut(size).ok_or(36)?;
-                            let address = (pointer as usize).checked_add(offset).ok_or(14)?;
-                            if !ram.user_range(address, 1, false) { return Err(14); }
-                            ram.read(address, core::slice::from_mut(byte));
-                            size += 1;
-                            if *byte == 0 { break; }
-                        }
-                    }
-                    Ok(())
-                })();
                 args = [nr, 0, 0, 0];
-                paths.err()
+                [a, b].into_iter().try_for_each(|ptr| {
+                    size += copy_cstr(ram, ptr as usize, &mut packet[size..])?;
+                    Ok(())
+                }).err()
             }
             FACCESSAT2 if c & !7 != 0 => Some(22),
             FACCESSAT2 if stat_flags & !0x200 != 0 => Some(38),
@@ -678,32 +701,18 @@ impl Process {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)
                 } else {
-                    let mut error = Some(36); // ENAMETOOLONG
-                    for i in 0..LIMIT {
-                        let Some(addr) = (b as usize).checked_add(i) else {
-                            error = Some(14);
-                            break;
-                        };
-                        if !ram.user_range(addr, 1, false) {
-                            error = Some(14);
-                            break;
-                        }
-                        ram.read(addr, &mut packet[HEADER + i..HEADER + i + 1]);
-                        if packet[HEADER + i] == 0 {
-                            size = HEADER + i;
+                    match copy_cstr(ram, b as usize, &mut packet[HEADER..]) {
+                        Err(errno) => Some(errno),
+                        Ok(len) => {
+                            size = HEADER + len - 1;
                             args[2] = if nr == CHOWN { stat_flags } else if matches!(nr, OPENAT | MKDIR | CHMOD) { stat_flags & 0o777 } else { 0 };
                             if nr == NEWFSTATAT {
                                 args[3] = stat_flags;
-                                expected = Reply::Fixed {
-                                    dst: c as usize,
-                                    len: STAT_BYTES,
-                                };
+                                expected = Reply::Fixed { dst: c as usize, len: STAT_BYTES };
                             }
-                            error = None;
-                            break;
+                            None
                         }
                     }
-                    error
                 }
             }
             SELECT | 270 if a > 128 || (nr == 270 && gpr[8] != 0) => Some(22),
@@ -712,7 +721,6 @@ impl Process {
                 let timeout = gpr[7] as usize;
                 let bytes = a.div_ceil(64) as usize * 8;
                 if ptr.iter().any(|&p| p != 0 && bytes != 0 && !ram.user_range(p, bytes, true))
-                    || (timeout != 0 && !ram.user_range(timeout, 16, false))
                 {
                     Some(14)
                 } else {
@@ -725,25 +733,10 @@ impl Process {
                         }
                         *set = u128::from_le_bytes(data) & include;
                     }
-                    let deadline = if timeout == 0 {
-                        u64::MAX
-                    } else {
-                        let mut ts = [0; 16];
-                        ram.read(timeout, &mut ts);
-                        let seconds = word(&ts, 0)?;
-                        let fraction = word(&ts, 1)?;
-                        let units = if nr == SELECT {
-                            1_000_000
-                        } else {
-                            1_000_000_000
-                        };
-                        if seconds > i64::MAX as u64 || fraction >= units {
-                            gpr[0] = (-22i64) as u64;
-                            return Some(true);
-                        }
-                        now_ms()
-                            .saturating_add(seconds.saturating_mul(1000))
-                            .saturating_add(fraction.div_ceil(units / 1000))
+                    let units = if nr == SELECT { 1_000_000 } else { 1_000_000_000 };
+                    let deadline = match wait_deadline(ram, timeout, units) {
+                        Ok(value) => value,
+                        Err(errno) => { gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
                     };
                     args = [SELECT, sets[0] as u64, sets[1] as u64, deadline];
                     if bytes > 8 {
@@ -785,20 +778,12 @@ impl Process {
                         POLL,
                         u64::MAX,
                         u64::MAX,
-                        if nr == PPOLL && c != 0 {
-                            let mut ts = [0; 16];
-                            if !ram.user_range(c as usize, ts.len(), false) || !ram.read(c as usize, &mut ts) {
-                                gpr[0] = (-14i64) as u64;
-                                return Some(true);
+                        if nr == PPOLL {
+                            match wait_deadline(ram, c as usize, 1_000_000_000) {
+                                Ok(value) => value,
+                                Err(errno) => { gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
                             }
-                            let secs = word(&ts, 0)?;
-                            let nanos = word(&ts, 1)?;
-                            if secs > i64::MAX as u64 || nanos >= 1_000_000_000 {
-                                gpr[0] = (-22i64) as u64;
-                                return Some(true);
-                            }
-                            now_ms().saturating_add(secs.saturating_mul(1000)).saturating_add(nanos.div_ceil(1_000_000))
-                        } else if nr == PPOLL || (c as i32) < 0 {
+                        } else if (c as i32) < 0 {
                             u64::MAX
                         } else {
                             now_ms().saturating_add(c as u32 as u64)
@@ -843,93 +828,34 @@ impl Process {
                 }
             }
             SETSOCKOPT => Some(92),
-            SENDMSG | RECVMSG => {
-                let receive = nr == RECVMSG;
-                let allowed = if receive { MSG_DONTWAIT } else { MSG_DONTWAIT | 0x4000 | 0x8000 };
-                if c & !allowed != 0 { Some(95) }
-                else if !ram.user_range(b as usize, 56, receive) { Some(14) }
-                else {
+            READV | WRITEV | SENDMSG | RECVMSG => {
+                let message = matches!(nr, SENDMSG | RECVMSG);
+                let receive = matches!(nr, READV | RECVMSG);
+                let vectors = (|| {
+                    if !message { return Ok((b as usize, c as usize)); }
+                    let allowed = if receive { MSG_DONTWAIT } else { MSG_DONTWAIT | 0x4000 | 0x8000 };
+                    if c & !allowed != 0 { return Err(95); }
                     let mut header = [0; 56];
-                    ram.read(b as usize, &mut header);
-                    let vectors = word(&header, 2)? as usize;
-                    let count = word(&header, 3)? as usize;
-                    if !receive && (word(&header, 1)? as u32 != 0 || word(&header, 5)? != 0) { Some(95) }
-                    else if count > IOV_MAX { Some(90) } // EMSGSIZE
-                    else if !ram.user_range(vectors, count * 16, false) { Some(14) }
-                    else {
-                        let mut dst = 0;
-                        let mut capacity = 0;
-                        let mut error = None;
-                        // Stream operations may complete partially. Use the first
-                        // nonempty iovec, bounded by the kernel mailbox size.
-                        for i in 0..count {
-                            let mut vector = [0; 16];
-                            ram.read(vectors + 16*i, &mut vector);
-                            let take = (word(&vector, 1)? as usize).min(LIMIT);
-                            if take == 0 { continue; }
-                            dst = word(&vector, 0)? as usize;
-                            if !ram.user_range(dst, take, receive) { error = Some(14); break; }
-                            capacity = take;
-                            if !receive {
-                                size += take;
-                                ram.read(dst, &mut packet[HEADER..size]);
-                            }
-                            break;
-                        }
-                        args = [if receive { READ } else { WRITE }, a, c & MSG_DONTWAIT, capacity as u64];
-                        expected = if receive { Reply::StreamMessage { header: b as usize, dst, capacity } }
-                            else { Reply::Write { capacity } };
-                        error
+                    if !ram.user_range(b as usize, header.len(), receive) || !ram.read(b as usize, &mut header) {
+                        return Err(14);
                     }
-                }
-            }
-            READV | WRITEV if c > IOV_MAX as u64 => Some(22),
-            READV if !ram.user_range(b as usize, c as usize * 16, false) => Some(14),
-            READV => {
-                let mut dst = 0;
-                let mut capacity = 0;
-                for i in 0..c as usize {
-                    let mut vector = [0; 16];
-                    ram.read(b as usize + 16 * i, &mut vector);
-                    capacity = (word(&vector, 1)? as usize).min(LIMIT);
-                    if capacity != 0 {
-                        dst = word(&vector, 0)? as usize;
-                        break;
+                    let field = |i: usize| u64::from_ne_bytes(header.as_chunks::<8>().0[i]);
+                    if !receive && (field(1) as u32 != 0 || field(5) != 0) {
+                        return Err(95);
                     }
-                }
-                if !ram.user_range(dst, capacity, true) { Some(14) }
-                else {
-                    args = [READ, a, 0, capacity as u64];
-                    expected = Reply::Read { dst, capacity };
-                    None
-                }
-            }
-            WRITEV => {
-                if !ram.user_range(b as usize, (c as usize) * 16, false) {
-                    Some(14)
-                } else {
-                    let mut err = None;
-                    for i in 0..c as usize {
-                        if size == packet.len() { break; }
-                        let mut v = [0; 16];
-                        ram.read(b as usize + i * 16, &mut v);
-                        let ptr = word(&v, 0)? as usize;
-                        let take = (word(&v, 1)? as usize).min(packet.len() - size);
-                        if take == 0 {
-                            continue;
-                        }
-                        if !ram.user_range(ptr, take, false) {
-                            err = Some(14);
-                            break;
-                        }
-                        ram.read(ptr, &mut packet[size..size + take]);
-                        size += take;
+                    Ok((field(2) as usize, field(3) as usize))
+                })();
+                match vectors.and_then(|(ptr, count)| marshal_iovecs(ram, ptr, count, nr, &mut packet[HEADER..])) {
+                    Err(errno) => Some(errno),
+                    Ok((dst, capacity)) => {
+                        args = [if receive { READ } else { WRITE }, a, if message { c & MSG_DONTWAIT } else { 0 }, capacity as u64];
+                        expected = match nr {
+                            RECVMSG => Reply::StreamMessage { header: b as usize, dst, capacity },
+                            READV => Reply::Read { dst, capacity },
+                            _ => { size += capacity; Reply::Write { capacity } }
+                        };
+                        None
                     }
-                    args = [WRITE, a, 0, (size - HEADER) as u64];
-                    expected = Reply::Write {
-                        capacity: size - HEADER,
-                    };
-                    err
                 }
             }
             DUP3 if a as u32 == b as u32 || c as u32 & !O_CLOEXEC != 0 => Some(22),
