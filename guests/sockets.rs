@@ -1140,7 +1140,8 @@ impl<'a> Sockets<'a> {
                 }
             }
             FCNTL if crate::files::DIR_FDS.contains(&fd) && matches!(b, 0 | 1030) =>
-                self.files.duplicate_directory(fd, c, b == 1030),
+                self.files.duplicate(fd, c, b == 1030),
+            DUP if self.files.status_flags(fd).is_some() => self.files.duplicate(fd, 0, false),
             DUP | FCNTL if !SSH && !crate::link::channel::SQL_RECOVERY_TEST
                 && matches!(fd, 1 | 2) && (nr == DUP || matches!(b, 0 | 1030)) => {
                 let minimum = if nr == DUP { 0 } else { c };

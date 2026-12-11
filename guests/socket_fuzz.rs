@@ -681,6 +681,16 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, [abi::CLOSE, server as u64, 0, 0], &[]).0, 0);
     }
     if link::channel::CONTAINER_PROCESS {
+        let fd = u64::try_from(request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0o600, 0o20200002 | 0x80000], b"/tmp/").0).unwrap();
+        let copy = u64::try_from(request(&mut service, 0, [abi::DUP, fd, 0, 0], &[]).0).unwrap();
+        assert_ne!(fd, copy);
+        assert_eq!(request(&mut service, 0, [abi::FCNTL, copy, 1, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::WRITE, fd, 0, 3], b"abc").0, 3);
+        assert_eq!(request(&mut service, 0, [abi::LSEEK, copy, 0, 1], &[]).0, 3);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::LSEEK, copy, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::READ, copy, 0, 3], &[]), (3, b"abc".to_vec()));
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, copy, 0, 0], &[]).0, 0);
         let exec = link::channel::exec_thread_mailbox(0);
         link::SOCKET_CALL[exec].file_table.store(exec as u8, Relaxed);
         let socket = [abi::SOCKET, 2, 1, 6];

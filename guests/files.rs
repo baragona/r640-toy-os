@@ -1015,10 +1015,11 @@ impl Files {
         let Some(length) = self.db_lengths[k].as_mut() else { return -2 };
         self.databases[k].resize(length, len as usize).err().unwrap_or(0)
     }
-    pub fn duplicate_directory(&mut self, fd: u64, minimum: u64, cloexec: bool) -> i64 {
+    pub fn duplicate(&mut self, fd: u64, minimum: u64, cloexec: bool) -> i64 {
         let Ok(mut open) = self.handle(fd).copied() else { return -9; };
-        if minimum >= DIR_FDS.end { return -22; }
-        let Some(dest) = (minimum.max(DIR_FDS.start)..DIR_FDS.end)
+        let range = if DIR_FDS.contains(&fd) { DIR_FDS } else { FILE_FD..FILE_FD + OPEN_FILES as u64 };
+        if minimum >= range.end { return -22; }
+        let Some(dest) = (minimum.max(range.start)..range.end)
             .find(|&n| self.handles[self.process][Self::index(n)].is_none()) else { return -24; };
         open.cloexec = cloexec;
         self.handles[self.process][Self::index(dest)] = Some(open);
