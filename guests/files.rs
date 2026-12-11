@@ -431,7 +431,7 @@ impl Files {
     fn available_fd(&self, minimum: u64, directory: bool) -> Option<u64> {
         // Passenger reserves the upper range for directory handles. A standalone
         // tmpfs workload can use it for ordinary files once the low range fills.
-        let directory_only = crate::link::channel::WORKER_VMS != 0;
+        let directory_only = crate::link::channel::CORE_THREADS > 1;
         (FILE_FD..FILE_FD + OPEN_FILES as u64).filter(|_| !(directory_only && directory))
             .chain(HIGH_FILE_FDS.filter(|_| !directory_only || directory))
             .find(|&fd| fd >= minimum && self.handles[self.process][Self::index(fd)].is_none())
@@ -2084,4 +2084,16 @@ fn empty_packaged_directory_lists_only_dot_entries() {
         assert_eq!(&entry[19..19 + name.len()], name);
     }
     assert_eq!(files.entries(fd, &mut entry), Ok(0));
+}
+
+#[test]
+fn mounted_peer_child_can_use_spare_handles_for_regular_files() {
+    if !crate::link::channel::PEER_FORK || extra_mount().is_none() { return; }
+    let mut files = Files::new();
+    files.select_process(crate::link::channel::worker_table(0)).unwrap();
+    for i in 0..=OPEN_FILES {
+        let name = format!("/tmp/data-{i}");
+        let fd = files.create_temp(u64::from(AT_FDCWD), name.as_bytes(), 0xc2, 0o600).unwrap();
+        assert!(fd >= 0, "open file {i} returned {fd}");
+    }
 }
