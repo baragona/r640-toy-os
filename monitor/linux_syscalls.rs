@@ -598,6 +598,23 @@ impl Process {
                 None
             }
             FLOCK | FCHMOD | FCHOWN | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
+            RENAME => {
+                let paths = (|| {
+                    for pointer in [a, b] {
+                        for offset in 0.. {
+                            let byte = packet.get_mut(size).ok_or(36)?;
+                            let address = (pointer as usize).checked_add(offset).ok_or(14)?;
+                            if !ram.user_range(address, 1, false) { return Err(14); }
+                            ram.read(address, core::slice::from_mut(byte));
+                            size += 1;
+                            if *byte == 0 { break; }
+                        }
+                    }
+                    Ok(())
+                })();
+                args = [nr, 0, 0, 0];
+                paths.err()
+            }
             OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | READLINK | MKDIR | CHMOD | CHOWN | UNLINK | CHDIR => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)

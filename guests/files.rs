@@ -978,6 +978,41 @@ impl Files {
         0
     }
 
+    pub fn rename(&mut self, packet: &[u8], events: &crate::events::Events) -> i64 {
+        let Some(paths) = packet.strip_suffix(&[0]) else { return -22 };
+        let Some(split) = paths.iter().position(|&b| b == 0) else { return -22 };
+        let cwd = self.directory();
+        fn resolve<'a>(cwd: &[u8], path: &'a [u8], scratch: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
+            if path.is_empty() || path.contains(&0) { return Err(-2); }
+            if path.starts_with(b"/") { return Ok(path); }
+            let prefix = cwd.strip_suffix(b"/").unwrap_or(cwd);
+            let len = prefix.len() + 1 + path.len();
+            let out = scratch.get_mut(..len).ok_or(-36)?;
+            out[..prefix.len()].copy_from_slice(prefix);
+            out[prefix.len()] = b'/';
+            out[prefix.len()+1..].copy_from_slice(path);
+            Ok(out)
+        }
+        let mut source_buf = [0; 256];
+        let mut dest_buf = [0; 256];
+        let source = match resolve(cwd, &paths[..split], &mut source_buf) { Ok(p) => p, Err(e) => return e };
+        let dest = match resolve(cwd, &paths[split+1..], &mut dest_buf) { Ok(p) => p, Err(e) => return e };
+        let Some(index) = self.temporary_index(source) else { return -2 };
+        if !source.starts_with(b"/tmp/") { return -30; }
+        let Some(name) = dest.strip_prefix(b"/tmp/") else { return -18 };
+        if name.split(|&b| b == b'/').any(|p| matches!(p, b"" | b"." | b"..")) { return -22; }
+        if !self.temporary_parent_exists(dest) { return -2; }
+        if self.temporary_directories.iter().any(|d| d.matches(name)) || self.package_directory(dest).is_some() { return -21; }
+        if self.image.files.iter().any(|(p, _)| p.as_bytes() == dest) || events.named_paths().any(|(_, p)| p == dest) { return -30; }
+        let replaced = self.temporary_index(dest);
+        if replaced == Some(index) { return 0; }
+        if let Err(e) = self.temporary[index].rename(dest) { return e; }
+        if let Some(i) = replaced {
+            self.temporary[i].unlink();
+            self.reclaim_unlinked();
+        }
+        0
+    }
     pub fn unlink(&mut self, path: &[u8]) -> i64 {
         if let Some(i) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)) {
             self.temporary[i].unlink();
@@ -1765,4 +1800,25 @@ fn writable_root_lists_immediate_children_and_resumes_from_cookie() {
         names.push(record[..record.iter().position(|&b| b == 0).unwrap()].to_vec());
     }
     assert_eq!(names, [b".".as_slice(), b"..", b"data", b"visible"]);
+}
+
+#[test]
+fn replacing_a_file_preserves_both_open_inodes() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    let events = crate::events::Events::new();
+    let cwd = u64::from(AT_FDCWD);
+    let src = files.create_temp(cwd, b"/tmp/src", 0x42, 0o600).unwrap() as u64;
+    let dst = files.create_temp(cwd, b"/tmp/dst", 0x42, 0o600).unwrap() as u64;
+    assert_eq!(files.write(src, b"A"), Ok(1));
+    assert_eq!(files.write(dst, b"B"), Ok(1));
+    assert_eq!(files.rename(b"/tmp/src\0/tmp/missing/entry\0", &events), -2);
+    assert_eq!(files.rename(b"/tmp/src\0/tmp/dst\0", &events), 0);
+    assert_eq!(files.create_temp(cwd, b"/tmp/src", 0, 0), None);
+    let reopened = files.create_temp(cwd, b"/tmp/dst", 0, 0).unwrap() as u64;
+    for (fd, expected) in [(src, b'A'), (dst, b'B'), (reopened, b'A')] {
+        let mut data = [0];
+        assert_eq!(files.pread(fd, 0, &mut data), Ok(1));
+        assert_eq!(data[0], expected);
+    }
 }

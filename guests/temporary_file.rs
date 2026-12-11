@@ -42,6 +42,12 @@ impl TemporaryFile {
         Ok(())
     }
     pub fn name(&self) -> &[u8] { &self.name[..self.name_len] }
+    pub fn rename(&mut self, name: &[u8]) -> Result<(), i64> {
+        let dest = self.name.get_mut(..name.len()).ok_or(-36)?;
+        dest.copy_from_slice(name);
+        self.name_len = name.len();
+        Ok(())
+    }
     pub fn unlink(&mut self) { self.name_len = 0; }
     pub fn clear_contents<const N: usize>(&mut self, pool: &mut Blocks<N>) {
         self.release_from(pool, 0);

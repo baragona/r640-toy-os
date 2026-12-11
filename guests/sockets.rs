@@ -1361,6 +1361,7 @@ impl<'a> Sockets<'a> {
             FCHMOD => self.files.fchmod(fd, b as u32),
             FALLOCATE => self.files.allocate(fd, b as i64, c as i64),
             FTRUNCATE => self.files.truncate(fd, b),
+            RENAME => self.files.rename(body, &self.events),
             UNLINKAT if fd as i32 != -100 => -9,
             UNLINKAT if c == 0x200 => self.files.remove_directory(body, &self.events),
             UNLINKAT if c != 0 => -22,
