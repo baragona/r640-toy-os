@@ -1478,7 +1478,11 @@ fn step(
                         });
                     }
                 }
-                if PREFORK && matches!(role, Role::ForkChild | Role::Linux) {
+                // An independently started primary has an idle exec VM. The
+                // manager owns that slot in health-gated deployments.
+                let primary_exec = channel::CONTAINER_PROCESS && !channel::EXEC_AFTER_LISTEN
+                    && role == Role::Linux && slot == 0;
+                if primary_exec || PREFORK && matches!(role, Role::ForkChild | Role::Linux) {
                     if nr == 59 && channel::EXEC_CHILD && role == Role::ForkChild && !group.vfork_active() {
                         if NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
                             // This handoff installs a fresh leader VMCS. Only the
@@ -1541,6 +1545,10 @@ fn step(
                         };
                         if let Err(errno) = result { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; }
                         else {
+                            if primary_exec {
+                                // The exec mailbox is distinct from the inherited file table.
+                                RECOVERY_THREADS.wait(|exec| exec.syscall().select_file_table(channel::SUBPROCESS_TABLE))?;
+                            }
                             group.begin_exec(ram, &mut cpu.regs)?;
                             EXEC_STARTED.store(true, core::sync::atomic::Ordering::Release);
                             BELLS.tick();

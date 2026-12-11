@@ -725,11 +725,24 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(stat(&mut service, flags | 0x800), expected);
     }
     if link::channel::CONTAINER_PROCESS && !link::channel::PREFORK {
+        subprocess_exit_wakes_pipe_poll(&mut service, 0);
         let open = |service: &mut sockets::Sockets<'_>, flags| {
             u64::try_from(request(service, 0, [abi::OPENAT, (-100i64) as u64, 0, flags], b"/tmp").0).unwrap()
         };
         let inherited = open(&mut service, 0x10000);
         let cloexec = open(&mut service, 0x10000 | 0x80000);
+        // The child sends requests on its exec mailbox using the inherited
+        // subprocess table. Exec and close must leave the parent intact.
+        let child = link::channel::exec_thread_mailbox(0);
+        let table = &link::SOCKET_CALL[child].file_table;
+        table.store(link::channel::SUBPROCESS_TABLE as u8, Relaxed);
+        let generation = &link::SOCKET_CALL[0].vfork_generation;
+        generation.store(65537 | link::channel::EXEC_GENERATION, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(&mut service, child, [abi::CLOSE, cloexec, 0, 0], &[]).0, -9);
+        assert_eq!(request(&mut service, child, [abi::CLOSE, inherited, 0, 0], &[]).0, 0);
+        generation.store(0, std::sync::atomic::Ordering::Release);
+        table.store(child as u8, Relaxed);
+        assert_eq!(request(&mut service, 0, [abi::FCNTL, cloexec, 1, 0], &[]).0, 1);
         link::SOCKET_CALL[0].fork_generation.fetch_add(1, Relaxed);
         assert_eq!(request(&mut service, 0, [abi::CLOSE, cloexec, 0, 0], &[]).0, -9);
         assert_eq!(request(&mut service, 0, [abi::CLOSE, inherited, 0, 0], &[]).0, 0);
