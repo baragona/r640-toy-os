@@ -4,15 +4,23 @@
 // Each allocated block belongs to one inode. Holes consume no blocks.
 pub(crate) const BLOCK: usize = 512;
 const NONE: usize = usize::MAX;
-use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
-pub(crate) type Block = [AtomicU8; BLOCK];
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+pub(crate) struct Block {
+    bytes: [AtomicU8; BLOCK],
+    // Initialized when the block is first taken from the private pool.
+    logical: AtomicUsize,
+    next: AtomicUsize,
+}
+impl Block {
+    pub(crate) const fn empty() -> Self {
+        Self { bytes: [const { AtomicU8::new(0) }; BLOCK], logical: AtomicUsize::new(0), next: AtomicUsize::new(0) }
+    }
+}
 
 // The kernel guest is single-threaded. Its fixed block pool lives in private
 // zero-filled RAM, so building the socket service never copies it on the stack.
 pub struct Blocks<const N: usize> {
     data: super::FileBacking<[Block; N]>,
-    logical: [usize; N],
-    next: [usize; N],
     // Released blocks reuse their inode link until the next allocation.
     released: usize,
     unused: usize,
@@ -20,13 +28,13 @@ pub struct Blocks<const N: usize> {
 }
 impl<const N: usize> Blocks<N> {
     pub fn new(data: super::FileBacking<[Block; N]>) -> Self {
-        Self { data, logical: [NONE; N], next: [NONE; N], released: NONE, unused: 0, available: N }
+        Self { data, released: NONE, unused: 0, available: N }
     }
     // reserve checks the entire operation against available before taking blocks.
     fn take(&mut self, logical: usize, next: usize) -> usize {
         let index = if self.released != NONE {
             let index = self.released;
-            self.released = self.next[index];
+            self.released = self.data[index].next.load(Relaxed);
             index
         } else {
             let index = self.unused;
@@ -34,14 +42,14 @@ impl<const N: usize> Blocks<N> {
             index
         };
         self.available -= 1;
-        self.logical[index] = logical;
-        self.next[index] = next;
-        for byte in &self.data[index] { byte.store(0, Relaxed); }
+        self.data[index].logical.store(logical, Relaxed);
+        self.data[index].next.store(next, Relaxed);
+        for byte in &self.data[index].bytes { byte.store(0, Relaxed); }
         index
     }
     fn release(&mut self, index: usize) -> usize {
         self.available += 1;
-        let next = core::mem::replace(&mut self.next[index], self.released);
+        let next = self.data[index].next.swap(self.released, Relaxed);
         self.released = index;
         next
     }
@@ -82,11 +90,13 @@ impl TemporaryFile {
     }
     // Links are ordered by logical block number, so truncation drops a suffix.
     fn release_from<const N: usize>(&mut self, pool: &mut Blocks<N>, first: usize) {
-        let mut link = &mut self.head;
-        while *link != NONE && pool.logical[*link] < first {
-            link = &mut pool.next[*link];
+        let mut index = self.head;
+        let mut previous = NONE;
+        while index != NONE && pool.data[index].logical.load(Relaxed) < first {
+            previous = index;
+            index = pool.data[index].next.load(Relaxed);
         }
-        let mut index = core::mem::replace(link, NONE);
+        if previous == NONE { self.head = NONE; } else { pool.data[previous].next.store(NONE, Relaxed); }
         while index != NONE {
             index = pool.release(index);
         }
@@ -99,11 +109,11 @@ impl TemporaryFile {
             if tail != 0 {
                 let mut index = self.head;
                 while index != NONE {
-                    if pool.logical[index] == length / BLOCK {
-                        for byte in &pool.data[index][tail..] { byte.store(0, Relaxed); }
+                    if pool.data[index].logical.load(Relaxed) == length / BLOCK {
+                        for byte in &pool.data[index].bytes[tail..] { byte.store(0, Relaxed); }
                         break;
                     }
-                    index = pool.next[index];
+                    index = pool.data[index].next.load(Relaxed);
                 }
             }
         }
@@ -118,12 +128,12 @@ impl TemporaryFile {
         while copied < count {
             let pos = offset + copied;
             let logical = pos / BLOCK;
-            while index != NONE && pool.logical[index] < logical { index = pool.next[index]; }
+            while index != NONE && pool.data[index].logical.load(Relaxed) < logical { index = pool.data[index].next.load(Relaxed); }
             let within = pos % BLOCK;
             let n = (BLOCK - within).min(count - copied);
             let dest = &mut out[copied..copied+n];
-            if index != NONE && pool.logical[index] == logical {
-                for (dst, src) in dest.iter_mut().zip(&pool.data[index][within..]) { *dst = src.load(Relaxed); }
+            if index != NONE && pool.data[index].logical.load(Relaxed) == logical {
+                for (dst, src) in dest.iter_mut().zip(&pool.data[index].bytes[within..]) { *dst = src.load(Relaxed); }
             } else { dest.fill(0); }
             copied += n;
         }
@@ -136,7 +146,7 @@ impl TemporaryFile {
             let base = logical * BLOCK;
             let begin = start.max(base);
             let limit = end.min(base + BLOCK);
-            for (dst, src) in block[begin-base..limit-base].iter().zip(&data[begin-start..limit-start]) {
+            for (dst, src) in block.bytes[begin-base..limit-base].iter().zip(&data[begin-start..limit-start]) {
                 dst.store(*src, Relaxed);
             }
         })
@@ -153,27 +163,27 @@ impl TemporaryFile {
         let range = start / BLOCK..end.div_ceil(BLOCK);
         let mut needed = range.len();
         let mut index = self.head;
-        while index != NONE && pool.logical[index] < range.end {
-            if range.contains(&pool.logical[index]) { needed -= 1; }
-            index = pool.next[index];
+        while index != NONE && pool.data[index].logical.load(Relaxed) < range.end {
+            if range.contains(&pool.data[index].logical.load(Relaxed)) { needed -= 1; }
+            index = pool.data[index].next.load(Relaxed);
         }
         if needed > pool.available { return Err(-28); }
 
         let mut previous = NONE;
         let mut current = self.head;
-        while current != NONE && pool.logical[current] < range.start {
+        while current != NONE && pool.data[current].logical.load(Relaxed) < range.start {
             previous = current;
-            current = pool.next[current];
+            current = pool.data[current].next.load(Relaxed);
         }
         for logical in range {
-            if current == NONE || pool.logical[current] != logical {
+            if current == NONE || pool.data[current].logical.load(Relaxed) != logical {
                 let free = pool.take(logical, current);
-                if previous == NONE { self.head = free; } else { pool.next[previous] = free; }
+                if previous == NONE { self.head = free; } else { pool.data[previous].next.store(free, Relaxed); }
                 current = free;
             }
             visit(logical, &pool.data[current]);
             previous = current;
-            current = pool.next[current];
+            current = pool.data[current].next.load(Relaxed);
         }
         self.length = self.length.max(end);
         Ok(())
@@ -182,7 +192,7 @@ impl TemporaryFile {
 
 #[test]
 fn pool_exhaustion_is_atomic_and_reused_blocks_hide_old_contents() {
-    let mut blocks = Blocks::<2>::new(Box::new([const { [const { AtomicU8::new(0) }; BLOCK] }; 2]));
+    let mut blocks = Blocks::<2>::new(Box::new([const { Block::empty() }; 2]));
     let mut first = TemporaryFile::empty();
     let mut second = TemporaryFile::empty();
     first.write(&mut blocks, 0, &[0xa5; BLOCK]).unwrap();
@@ -201,7 +211,7 @@ fn pool_exhaustion_is_atomic_and_reused_blocks_hide_old_contents() {
 
 #[test]
 fn truncate_releases_blocks_and_regrowth_reads_zeroes() {
-    let mut pool = Blocks::<2>::new(Box::new([const { [const { AtomicU8::new(0) }; BLOCK] }; 2]));
+    let mut pool = Blocks::<2>::new(Box::new([const { Block::empty() }; 2]));
     let mut file = TemporaryFile::empty();
     file.write(&mut pool, 0, &[7; BLOCK * 2]).unwrap();
     file.resize(&mut pool, 1).unwrap();
@@ -218,7 +228,7 @@ fn truncate_releases_blocks_and_regrowth_reads_zeroes() {
 
 #[test]
 fn sparse_writes_in_reverse_order_preserve_holes() {
-    let mut pool = Blocks::<2>::new(Box::new([const { [const { AtomicU8::new(0) }; BLOCK] }; 2]));
+    let mut pool = Blocks::<2>::new(Box::new([const { Block::empty() }; 2]));
     let mut file = TemporaryFile::empty();
     let offset = 1500 * 1024 * 1024 - 1;
     file.write(&mut pool, offset, &[9]).unwrap();
@@ -233,7 +243,7 @@ fn sparse_writes_in_reverse_order_preserve_holes() {
 
 #[test]
 fn reservations_charge_only_holes_and_fail_atomically() {
-    let mut pool = Blocks::<3>::new(Box::new([const { [const { AtomicU8::new(0) }; BLOCK] }; 3]));
+    let mut pool = Blocks::<3>::new(Box::new([const { Block::empty() }; 3]));
     let mut file = TemporaryFile::empty();
     file.write(&mut pool, BLOCK, &[42]).unwrap();
     assert_eq!(file.allocate(&mut pool, 0, 4 * BLOCK), Err(-28));

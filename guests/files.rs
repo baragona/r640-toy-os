@@ -44,7 +44,7 @@ impl WritableStorage {
         { Self { blocks: &crate::link::TEMPORARY_BLOCKS, databases: &crate::link::DB_FILES } }
         #[cfg(test)]
         { Self {
-            blocks: Box::new([const { [const { core::sync::atomic::AtomicU8::new(0) }; temporary_file::BLOCK] }; TEMP_BLOCKS]),
+            blocks: Box::new([const { temporary_file::Block::empty() }; TEMP_BLOCKS]),
             databases: Box::new([const { DatabaseFile::new() }; 2]),
         } }
     }

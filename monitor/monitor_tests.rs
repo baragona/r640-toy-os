@@ -528,7 +528,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         assert_eq!(dma != 0, role == channel::Role::Nic);
         let (base, bytes) = if role == channel::Role::Kernel {
             if channel::TEMP_BLOCK_BASE != DMA { assert_eq!(ept.permissions(DMA), 0); }
-            (channel::TEMP_BLOCK_BASE, files::TEMP_BLOCKS * files::temporary_file::BLOCK)
+            (channel::TEMP_BLOCK_BASE, core::mem::size_of::<[files::temporary_file::Block; files::TEMP_BLOCKS]>())
         } else { (DMA, dma) };
         for offset in (0..bytes).step_by(PAGE) {
             assert_eq!(ept.permissions(base + offset), 3);
@@ -538,7 +538,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert!(role == channel::Role::Nic);
             }
         }
-        assert_eq!(ept.permissions(base + bytes), 0);
+        assert_eq!(ept.permissions(base + bytes.next_multiple_of(PAGE)), 0);
         for j in 0..i {
             assert!(
                 RAM[i]
