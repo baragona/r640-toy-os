@@ -67,8 +67,9 @@ supplied the application syscalls in this run. The private EFI build includes th
 SET/GET in that image still needs verification on the R640.
 
 On an R640 the private EFI image created both process VMs and their service
-kernels. The Redis health command exited with status zero. The first boot
-produced no peer Python exit record during the 150-second observation window.
+kernels. The Redis health command exited with status zero. A second boot traced the manager observing that status and resuming the peer.
+The peer ran the ELF loader, issued file and memory syscalls, then exited
+with status 1. An exit of zero from the client is still required to verify SET/GET.
 For boot diagnostics, MONITOR_SERIAL=1 emits bounded COM1 records for manager
 progress, peer VM exits and syscall numbers. The production target requires
 MONITOR_SERIAL=0.
