@@ -38,7 +38,7 @@ impl Mappings {
             _ => EptLeaf::EMPTY,
         };
         self.table.0[slot].set(leaf);
-        ram.word(0x6000 + page / PAGE * 8, pte.encode(page));
+        ram.word(super::guest_pte_address(page), pte.encode(page));
         ram.1[page / PAGE].store(prot, Relaxed);
         ram.mapping_changed();
     }

@@ -222,7 +222,13 @@ const JIT_PT: usize = 0x50000;
 const USER_PTE: u64 = 0x67; // present, writable, user, accessed, dirty
 const STAGING_PTE: u64 = USER_PTE | (1 << 9); // software-owned marker
 
-const LEAF_TABLE_END: usize = shim_paging::FIRST_USER_TABLE + LINUX_END / STACK_TOP * PAGE;
+fn guest_pte_address(addr: usize) -> usize {
+    shim_paging::FIRST_USER_TABLE + (addr / PAGE) * size_of::<u64>()
+}
+const fn guest_leaf_table(bank: usize) -> usize {
+    shim_paging::FIRST_USER_TABLE + bank * PAGE
+}
+const LEAF_TABLE_END: usize = guest_leaf_table(LINUX_END / STACK_TOP);
 const _: () = assert!(LEAF_TABLE_END <= SHIM_ENTRY && (!NODE || LEAF_TABLE_END <= JIT_PT));
 const FILE_BANKS: usize = if workload::FILES.is_empty() { 0 } else { LINUX_END / STACK_TOP };
 const _: () = assert!(LINUX_END / STACK_TOP + FILE_BANKS <= 512);
@@ -625,7 +631,7 @@ impl Ram {
             if flags != 0 {
                 self.copy_private_page(child, addr)?;
             }
-            child.word(0x6000 + index * 8, pte.encode(addr));
+            child.word(guest_pte_address(addr), pte.encode(addr));
             child.1[index].store(flags, Relaxed);
             child.high()?.5.set(index, self.high()?.5.get(index));
         }
@@ -678,10 +684,10 @@ impl Ram {
                 for byte in bytes {
                     byte.store(0, Relaxed);
                 }
-                self.word(0x6000 + page / PAGE * 8, GuestPage::Write.encode(page));
+                self.word(guest_pte_address(page), GuestPage::Write.encode(page));
                 self.1[page / PAGE].store((READ | WRITE) as u8, Relaxed);
             } else {
-                self.word(0x6000 + page / PAGE * 8, 0);
+                self.word(guest_pte_address(page), 0);
                 self.1[page / PAGE].store(0, Relaxed);
             }
         }
@@ -717,7 +723,7 @@ impl Ram {
             5 => GuestPage::FileExec,
             _ => return,
         };
-        self.word(0x6000 + page / PAGE * 8, pte.encode(page));
+        self.word(guest_pte_address(page), pte.encode(page));
         self.1[page / PAGE].store(ANONYMOUS | prot, Relaxed);
     }
     pub fn allocation_stats(&self) -> [usize; 4] {
@@ -921,7 +927,7 @@ impl Ram {
             return Err(13);
         }
         for page in pages {
-            self.word(0x6000 + page / PAGE * 8, GuestPage::Read.encode(page));
+            self.word(guest_pte_address(page), GuestPage::Read.encode(page));
             self.1[page / PAGE].fetch_and(!(WRITE as u8), Relaxed);
         }
         Ok(())
@@ -1174,7 +1180,7 @@ impl Ept {
             }
         } else {
             for n in 0..ram.limit() / STACK_TOP {
-                ram.word(0x3000 + n * 8, (0x6000 + n * PAGE) as u64 | 0x27);
+                ram.word(0x3000 + n * 8, guest_leaf_table(n) as u64 | 0x27);
             }
         }
         // Only payload pages are user-accessible. Paging and descriptor tables
@@ -1189,9 +1195,9 @@ impl Ept {
             } else {
                 GuestPage::Write
             };
-            ram.word(0x6000 + addr / PAGE * 8, access.encode(addr));
+            ram.word(guest_pte_address(addr), access.encode(addr));
         }
-        self.map(ram, BOOT_ROOT, 0x6000 + ram.limit() / STACK_TOP * PAGE, Perms::Read)?;
+        self.map(ram, BOOT_ROOT, guest_leaf_table(ram.limit() / STACK_TOP), Perms::Read)?;
         if NODE && role.linux_abi() {
             let high = ram.high()?;
             self.map(ram, JIT_PT, JIT_PT + PAGE, Perms::Read)?;
@@ -1265,7 +1271,7 @@ impl Ept {
         self.map(ram, top - stack_size, stack_end, Perms::Write)?;
         if role.linux_abi() || top == ENTRY {
             for page in (top - stack_size..stack_end).step_by(PAGE) {
-                ram.word(0x6000 + page / PAGE * 8, GuestPage::Write.encode(page));
+                ram.word(guest_pte_address(page), GuestPage::Write.encode(page));
             }
         }
         let mut interpreter = None;
@@ -1359,7 +1365,7 @@ impl Ept {
                 {
                     // Read-only library segment inside the kernel sibling's own low memory.
                     for p in (addr..end).step_by(PAGE) {
-                        ram.word(0x6000 + p / PAGE * 8, GuestPage::Read.encode(p));
+                        ram.word(guest_pte_address(p), GuestPage::Read.encode(p));
                     }
                 } else if addr < (if role.linux_abi() { LINUX_USER_START } else { ENTRY })
                     || (end > super::channel::BASE
@@ -1386,7 +1392,7 @@ impl Ept {
                 if role.linux_abi() {
                     for addr in (page..end).step_by(PAGE) {
                         let access = if matches!(perms, Perms::Write) { GuestPage::Write } else { GuestPage::Read };
-                        ram.word(0x6000 + addr / PAGE * 8, access.encode(addr));
+                        ram.word(guest_pte_address(addr), access.encode(addr));
                     }
                 }
                 if size != 0 { ram.write(addr, elf.get(file..file.checked_add(size)?)?).then_some(())?; }
@@ -1419,7 +1425,7 @@ impl Ept {
                         { self.views = Some(views); }
                     }
                     for page in (heap..end).step_by(PAGE) {
-                        ram.word(0x6000 + page / PAGE * 8, 0);
+                        ram.word(guest_pte_address(page), 0);
                         ram.1[page / PAGE].store(0, Relaxed);
                     }
                 }
@@ -1436,7 +1442,7 @@ impl Ept {
                 ram.word(BOOT_INFO + core::mem::offset_of!(boot::Boot, interpreter_entry), u64_at(loader, 24)?);
             }
             let shape = BOOT_INFO + core::mem::offset_of!(boot::Boot, paging);
-            let layout = [0x6000, ram.limit() / STACK_TOP, if NODE { JIT_PT } else { 0 },
+            let layout = [shim_paging::FIRST_USER_TABLE, ram.limit() / STACK_TOP, if NODE { JIT_PT } else { 0 },
                 if NODE { jit::BASE / STACK_TOP } else { 0 }];
             for (index, value) in layout.into_iter().enumerate() { ram.word(shape + index * 8, value as u64); }
             ram.2.store(entry, Relaxed);
