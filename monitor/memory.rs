@@ -170,7 +170,9 @@ pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
 pub const LINUX_END: usize = if shim_syscalls::LARGE_PREFORK {
     assert!(super::channel::PREFORK);
     if shim_syscalls::WORKER_POOL_512 { 512 << 20 } else if shim_syscalls::WORKER_POOL_384 { 384 << 20 } else { 448 << 20 }
-} else if NODE || super::channel::PREFORK || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
+} else if NODE || super::channel::PREFORK || super::channel::PRIVATE_ETHERNET
+    || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
+    // The second image has its own interpreter and imports, even when the primary is Redis.
     128 << 20
 } else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
     64 << 20

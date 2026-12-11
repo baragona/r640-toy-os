@@ -63,13 +63,17 @@ The image's Python Redis client resolved `redis` to `10.78.0.2`, wrote a
 value with SET and read it back with GET from Redis 5.0.14. The client and
 Redis had separate Linux network namespaces. Test adapters forwarded their
 RESP bytes through the two compiled toy kernels using the socket ABI. Linux
-supplied the application syscalls in this run. The private EFI build includes the peer process and its startup arguments.
-SET/GET in that image still needs verification on the R640.
+supplied the application syscalls in this run.
 
-On an R640 the private EFI image created both process VMs and their service
-kernels. The Redis health command exited with status zero. A second boot traced the manager observing that status and resuming the peer.
-The peer ran the ELF loader, issued file and memory syscalls, then exited
-with status 1. An exit of zero from the client is still required to verify SET/GET.
+On an R640, the private EFI image ran Redis and its Python client in separate
+native containers. The resource manager observed the redis-cli health command
+exit zero and resumed the Python VM. With 64 MiB banks, Python raised
+MemoryError while importing the Redis client. With 128 MiB banks, the same
+client resolved the service name, checked the SET acknowledgement, compared
+the GET result with its expected value and exited zero. This hardware run
+covered one deployment. Concurrent duplicate deployments and teardown have
+only been exercised in the QEMU socket ABI test above.
+
 For boot diagnostics, MONITOR_SERIAL=1 emits bounded COM1 records for manager
 progress, peer VM exits and syscall numbers. The production target requires
 MONITOR_SERIAL=0.
