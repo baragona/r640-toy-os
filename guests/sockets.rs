@@ -261,6 +261,7 @@ impl<'a> Sockets<'a> {
         request.copy_from_slice(&self.console[stream]);
         true
     }
+    pub fn set_interface_mac(&mut self, mac: [u8; 6]) { self.local_mac = Some(mac); }
     pub fn receive(&mut self, frame: &[u8], mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
         self.local_mac = Some(*mac);
         if self.streams[DIAL_SLOT].client.is_some() {

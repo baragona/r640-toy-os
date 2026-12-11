@@ -152,6 +152,13 @@ impl Link {
         }
         sent
     }
+    #[cfg(role = "kernel")]
+    pub fn receive_ethernet_peer(&mut self) -> Option<&[u8]> {
+        match self.endpoint.receive_ethernet_peer(&mut self.scratch) {
+            channel::Received::Message(n) => Some(&self.scratch[..n]),
+            _ => None,
+        }
+    }
     pub fn receive(&mut self) -> Option<&[u8]> {
         #[cfg(role = "kernel")]
         let received = self.endpoint.try_receive(&mut self.scratch);

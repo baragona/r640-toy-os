@@ -32,7 +32,7 @@ const ORIGINAL_ROLES: [Role; 5] = [
     if channel::EXEC_CHILD { Role::ExecChild } else if SQL_RECOVERY_TEST { Role::SqlRecovery } else { Role::App },
     Role::Kernel,
     Role::Nic,
-    if PREFORK { Role::ForkChild } else if SSH { Role::Shell } else if SQL_RECOVERY_TEST { Role::SqlWriter } else { Role::Web },
+    if channel::PRIVATE_ETHERNET { Role::Kernel } else if PREFORK { Role::ForkChild } else if SSH { Role::Shell } else if SQL_RECOVERY_TEST { Role::SqlWriter } else { Role::Web },
     Role::Linux,
 ];
 const ORIGINAL_VMS: usize = ORIGINAL_ROLES.len();
@@ -53,7 +53,7 @@ const IMAGES: [&[u8]; 5] = [
     if SSH {
         include_bytes!(env!("SHELL_ELF"))
     } else if SQL_RECOVERY_TEST || PREFORK { include_bytes!(env!("LINUX_HTTPD")) } else {
-        include_bytes!(concat!(env!("GUEST_DIR"), "/web.elf"))
+        include_bytes!(concat!(env!("GUEST_DIR"), "/auxiliary.elf"))
     },
     include_bytes!(env!("LINUX_HTTPD")),
 ];
@@ -79,7 +79,13 @@ static RECOVERY_THREADS: super::lock::Lock<super::threads::Threads> = super::loc
 static EXIT_CODES: [core::sync::atomic::AtomicU32; ROLES.len()] =
     [const { core::sync::atomic::AtomicU32::new(u32::MAX) }; ROLES.len()];
 static TRANSLATIONS: [super::rendezvous::Rendezvous; VM_COUNT] = [const { super::rendezvous::Rendezvous::new() }; VM_COUNT];
-static RAM: [Ram; VM_COUNT] = [const { Ram::new() }; VM_COUNT];
+static RAM: [Ram; VM_COUNT] = {
+    let mut guests = [const { Ram::new() }; VM_COUNT];
+    if channel::PRIVATE_ETHERNET {
+        guests[3] = Ram::with_mailboxes(&[], &memory::PEER_MAILBOXES);
+    }
+    guests
+};
 // VM memory and device ownership are initialized before a core enters this loop.
 use super::runqueue::Doorbells;
 const BELL_BANKS: usize = (VCPUS + 1).div_ceil(super::runqueue::BELL_BANK_SLOTS);

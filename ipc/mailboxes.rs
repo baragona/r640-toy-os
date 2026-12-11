@@ -18,6 +18,7 @@ pub const BASE: usize = if CORE_THREADS == 17 { 0x132000 } else if CORE_THREADS 
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
 // Initial Nginx process, daemonized master and worker, watchdog, core, helper and two WSGI workers.
+pub const PRIVATE_ETHERNET: bool = matches!(option_env!("WORKLOAD_NETWORK"), Some(mode) if matches!(mode.as_bytes(), b"private"));
 pub const CONTAINER_PROCESS: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"container"));
 pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else { THREAD_SLOTS + CONTAINER_PROCESS as usize };
 const _: () = assert!(PROCESS_TABLES <= u16::BITS as usize);
@@ -487,6 +488,17 @@ impl Endpoint<'_> {
 
     // A dispatcher checking several mailboxes yields once after the pass.
     pub fn try_receive(&self, dst: &mut [u8]) -> Received {
+        self.receive_from(dst, self.outbound.reverse())
+    }
+
+    // Both endpoints of a private Ethernet pair publish raw transmit frames.
+    // Physical NIC receive messages additionally carry the local MAC prefix.
+    pub fn receive_ethernet_peer(&self, dst: &mut [u8]) -> Received {
+        if !matches!(self.outbound, Direction::Tx) { return Received::Invalid; }
+        self.receive_from(dst, Direction::Tx)
+    }
+
+    fn receive_from(&self, dst: &mut [u8], source: Direction) -> Received {
         let seen = self.own.acknowledged.load(Relaxed);
         let next = self.peer.published.load(Acquire);
         if next == seen {
@@ -496,7 +508,7 @@ impl Endpoint<'_> {
         // The peer controls all its page bytes. Validate once before indexing,
         // and give the parser a private snapshot, even if the peer misbehaves.
         let valid = next == seen.wrapping_add(1)
-            && self.outbound.reverse().permits(len)
+            && source.permits(len)
             && len <= dst.len();
         if valid {
             for (out, slot) in dst[..len].iter_mut().zip(&self.peer.payload) {

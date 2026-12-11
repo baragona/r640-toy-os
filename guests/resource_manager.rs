@@ -67,7 +67,7 @@ pub fn run() -> ! {
     let fork_child = crate::link::channel::PREFORK;
     let shell = option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti");
     assert!(!(sql_test || exec) || scheduling_policy::VCPUS[0] > 0);
-    assert!(!(sql_test || shell || fork_child) || scheduling_policy::VCPUS[3] > 0);
+    assert!(!(sql_test || shell || fork_child || crate::link::channel::PRIVATE_ETHERNET) || scheduling_policy::VCPUS[3] > 0);
     let mut counts = [0; scheduling_policy::QUANTA.len()];
     let mut linux_mask = 0;
     for (slot, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {
@@ -104,7 +104,7 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::GRANT + namespace(1), right).eax, 0);
     }
     for vm in [0, 3] {
-        if counts[vm as usize] == 0 || sql_test || vm == 0 && exec || vm == 3 && (shell || fork_child) { continue; }
+        if counts[vm as usize] == 0 || sql_test || vm == 0 && exec || vm == 3 && (shell || fork_child || crate::link::channel::PRIVATE_ETHERNET) { continue; }
         // Install wait in the receiver and the matching signal in the kernel service.
         assert_eq!(__cpuid_count(abi::GRANT + namespace(vm), abi::WAIT_SLOT << 8).eax, 0);
         let signal = control_grant(vm, false, vm);

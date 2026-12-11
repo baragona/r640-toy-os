@@ -13,14 +13,42 @@ pub mod workload { include!(env!("WORKLOAD_FILES")); }
 pub use super::page::{Table, PAGE};
 pub const ENTRY: usize = 0x10_0000;
 use super::channel::{Direction, Page as Mailbox, MAILBOX_COUNT};
+/// A point-to-point Ethernet grant. Each kernel writes its transmit page and
+/// reads the other end's transmit page. Neither end receives a physical NIC.
+pub struct EthernetPair([Mailbox; 2]);
+impl EthernetPair {
+    pub const fn new() -> Self { Self([const { Mailbox::empty() }; 2]) }
+}
+#[derive(Clone, Copy)]
+pub enum EthernetEnd { First, Second }
 pub struct MailboxBank {
+    ethernet: Option<(&'static EthernetPair, EthernetEnd)>,
     pages: [Mailbox; MAILBOX_COUNT],
     clock_slots: AtomicUsize,
 }
-pub(super) static PRIMARY_MAILBOXES: MailboxBank = MailboxBank::new();
+static DEPLOYMENT_ETHERNET: EthernetPair = EthernetPair::new();
+pub(super) static PEER_MAILBOXES: MailboxBank = MailboxBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::Second);
+pub(super) static PRIMARY_MAILBOXES: MailboxBank = if super::channel::PRIVATE_ETHERNET {
+    MailboxBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::First)
+} else { MailboxBank::new() };
 
 impl MailboxBank {
-    pub const fn new() -> Self { Self { pages: [const { Mailbox::empty() }; MAILBOX_COUNT], clock_slots: AtomicUsize::new(0) } }
+    pub const fn new() -> Self { Self { ethernet: None, pages: [const { Mailbox::empty() }; MAILBOX_COUNT], clock_slots: AtomicUsize::new(0) } }
+
+    pub const fn with_ethernet(pair: &'static EthernetPair, end: EthernetEnd) -> Self {
+        Self { ethernet: Some((pair, end)), ..Self::new() }
+    }
+
+    fn guest_page(&self, role: Role, direction: Direction, slot: usize) -> Option<&Mailbox> {
+        if let Some((pair, end)) = self.ethernet {
+            if role == Role::Kernel && matches!(direction, Direction::Tx | Direction::Rx) {
+                if slot != 0 { return None; }
+                let transmit = matches!(end, EthernetEnd::Second) as usize;
+                return pair.0.get(transmit ^ matches!(direction, Direction::Rx) as usize);
+            }
+        }
+        self.page(direction, slot)
+    }
 
     fn page(&self, direction: Direction, slot: usize) -> Option<&Mailbox> {
         if slot >= direction.pages() { return None; }
@@ -1364,3 +1392,41 @@ impl Ept {
 
 #[path = "memory/isolation_checks.rs"]
 mod invariants;
+
+
+#[cfg(test)]
+mod private_ethernet_tests {
+    use super::*;
+    use super::super::channel::{Endpoint, Received, FRAME_CAPACITY};
+
+    #[test]
+    fn ethernet_grants_connect_only_the_selected_kernels() {
+        static FIRST: EthernetPair = EthernetPair::new();
+        static SECOND: EthernetPair = EthernetPair::new();
+        static A: MailboxBank = MailboxBank::with_ethernet(&FIRST, EthernetEnd::First);
+        static B: MailboxBank = MailboxBank::with_ethernet(&FIRST, EthernetEnd::Second);
+        static C: MailboxBank = MailboxBank::with_ethernet(&SECOND, EthernetEnd::First);
+        let port = |bank: &'static MailboxBank| Endpoint {
+            outbound: Direction::Tx,
+            own: bank.guest_page(Role::Kernel, Direction::Tx, 0).unwrap(),
+            peer: bank.guest_page(Role::Kernel, Direction::Rx, 0).unwrap(),
+        };
+        let (a, b, c) = (port(&A), port(&B), port(&C));
+        assert!(core::ptr::eq(a.own, b.peer) && core::ptr::eq(a.peer, b.own));
+        for dir in [Direction::Tx, Direction::Rx] {
+            let nic = A.guest_page(Role::Nic, dir, 0).unwrap();
+            assert!(!core::ptr::eq(nic, a.own) && !core::ptr::eq(nic, a.peer));
+        }
+        let short = [1; 14];
+        let long = [2; FRAME_CAPACITY];
+        let mut input = [0; FRAME_CAPACITY];
+        assert!(a.send(&short) && b.send(&long));
+        assert!(!a.send(&short));
+        assert_eq!(c.receive_ethernet_peer(&mut input), Received::Empty);
+        assert_eq!(b.receive_ethernet_peer(&mut input), Received::Message(short.len()));
+        assert_eq!(&input[..short.len()], &short);
+        assert_eq!(a.receive_ethernet_peer(&mut input), Received::Message(long.len()));
+        assert_eq!(input, long);
+        assert!(a.send(&short));
+    }
+}

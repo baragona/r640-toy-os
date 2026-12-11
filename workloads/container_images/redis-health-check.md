@@ -41,3 +41,17 @@ For a client image, put one IPv4 address and service name per line in a
 The build adds the records to that image's `/etc/hosts` and rejects duplicate
 names. Each deployment can use the name `redis` independently. The network
 attachment and routing for that address must be configured separately.
+
+For the two-kernel private network build, add a `peer-payload` build context
+and set `PEER_EXECUTABLE` to its packaged executable name. Set
+`WORKLOAD_NETWORK=private`, with `TOY_IPV4` and `PEER_IPV4` set to distinct
+IPv4 host addresses in the same /24 (for example `0x0a4e0002` and
+`0x0a4e0003`). The auxiliary VM runs the peer image's kernel service. Each
+kernel writes one Ethernet page and reads the other. The physical NIC has
+separate pages. LAN diagnostics are unavailable on this private path.
+
+The socket ABI was exercised under QEMU with two simultaneous deployment
+pairs using identical addresses and port 6379. Both exchanged TCP data.
+The second connection remained usable after the first pair exited. This test
+drove the compiled kernel services directly. Launching the peer Python
+process and verifying Redis SET/GET are still pending.

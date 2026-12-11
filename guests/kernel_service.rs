@@ -10,7 +10,7 @@ use crate::link::{
 // endpoint and the independent demo web service have their own paths.
 const WORKLOAD_LAN: bool = match option_env!("WORKLOAD_NETWORK") {
     Some(mode) => match mode.as_bytes() {
-        b"loopback" => false,
+        b"loopback" | b"private" => false,
         b"lan" => true,
         _ => panic!("unknown workload network grant"),
     },
@@ -52,10 +52,48 @@ fn report(payload: &mut [u8]) -> bool {
     true
 }
 
+// Private pairs carry raw Ethernet frames. Backpressure on the peer's page
+// retains the frame until acknowledged, without needing a host-side queue.
+fn run_private(sockets: &mut crate::sockets::Sockets<'_>) -> ! {
+    let ip = crate::net::ADDRESS;
+    let mac = [2, 0, ip[0], ip[1], ip[2], ip[3]];
+    sockets.set_interface_mac(mac);
+    let mut port = Link::first();
+    let mut out = [0; FRAME_CAPACITY];
+    let mut incoming = [0; FRAME_CAPACITY];
+    let mut received = 0;
+    let mut pending = 0;
+    loop {
+        // Acknowledge input even while waiting for the other side to take our
+        // output. Otherwise two simultaneous transmissions can stall both ends.
+        if received == 0 {
+            if let Some(frame) = port.receive_ethernet_peer() {
+                received = frame.len();
+                incoming[..received].copy_from_slice(frame);
+            }
+        }
+        if pending != 0 && port.send(&out[..pending]) { pending = 0; }
+        if pending == 0 {
+            if received != 0 {
+                let frame = &incoming[..received];
+                pending = sockets.receive(frame, &mac, &mut out).unwrap_or_else(|| {
+                    if frame.get(12..14) != Some(&[8, 6]) { return 0; }
+                    out[..received].copy_from_slice(frame);
+                    crate::net::reply(&mut out[..received], &mac, &mut false).unwrap_or(0)
+                });
+                received = 0;
+            }
+            if pending == 0 { pending = sockets.poll(&mut out).unwrap_or(0); }
+        }
+        core::hint::spin_loop();
+    }
+}
+
 pub fn run() -> ! {
     let mut tcp = crate::tcp::Server::new(80);
     static SOCKET_BUFFERS: crate::sockets::SocketBuffers = crate::sockets::SocketBuffers::new();
     let mut sockets = crate::sockets::Sockets::new(&SOCKET_BUFFERS);
+    if option_env!("WORKLOAD_NETWORK") == Some("private") { run_private(&mut sockets); }
     let mut web = Link::web();
     let mut driver = Link::first();
     let mut app = Link::second();

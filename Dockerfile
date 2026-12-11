@@ -14,6 +14,7 @@ COPY guests ./guests
 COPY monitor ./monitor
 COPY --from=linux-payload / /tmp/extra-linux/
 ARG TEST_PEER_EXECUTABLE
+ARG PEER_EXECUTABLE=${TEST_PEER_EXECUTABLE}
 ARG LINUX_EXECUTABLE=httpd
 ARG LINUX_MODE=arithmetic
 ARG LINUX_PREFORK_MIB=128
@@ -26,6 +27,7 @@ ARG LINUX_CORE_THREADS=1
 ARG LINUX_THREAD_POOL
 ARG LINUX_WORKER_VCPUS=1
 ARG LINUX_RUNTIME_FILE
+ARG PEER_IPV4
 ARG WORKLOAD_NETWORK=lan
 ARG LINUX_LISTEN_PORT=8080
 ARG LINUX_BIND=10.0.2.15
@@ -45,11 +47,11 @@ ENV SHIM_IMAGE=/tmp/linux/shim.bin
 ENV RUSTFLAGS="-C link-arg=/timestamp:0"
 RUN --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     export CONTAINER_EXEC_REQUEST=/tmp/container-exec-request WORKLOAD_FILES=/tmp/workload-files.rs && python3 workloads/embed_workload_files.py /tmp/extra-linux "$WORKLOAD_FILES" "$LINUX_EXECUTABLE" && \
-    peer_test= && if [ -n "$TEST_PEER_EXECUTABLE" ]; then \
-        test "$TEST_PEER_EXECUTABLE" = "$(basename -- "$TEST_PEER_EXECUTABLE")" && \
-        test -f "/tmp/peer-payload/$TEST_PEER_EXECUTABLE" && \
-        env -u CONTAINER_EXEC_REQUEST -u LINUX_EXEC_CHILD IMAGE_LAUNCH_REQUEST=/tmp/peer-launch python3 workloads/embed_workload_files.py /tmp/peer-payload /tmp/peer-files.rs "$TEST_PEER_EXECUTABLE" && \
-        export PEER_LAUNCH=/tmp/peer-launch PEER_IMAGE_FILES=/tmp/peer-files.rs PEER_PROGRAM="/tmp/peer-payload/$TEST_PEER_EXECUTABLE" && peer_test=--cfg=peer_image_test; \
+    peer_test= && if [ -n "$PEER_EXECUTABLE" ]; then \
+        test "$PEER_EXECUTABLE" = "$(basename -- "$PEER_EXECUTABLE")" && \
+        test -f "/tmp/peer-payload/$PEER_EXECUTABLE" && \
+        env -u CONTAINER_EXEC_REQUEST -u LINUX_EXEC_CHILD IMAGE_LAUNCH_REQUEST=/tmp/peer-launch python3 workloads/embed_workload_files.py /tmp/peer-payload /tmp/peer-files.rs "$PEER_EXECUTABLE" && \
+        export PEER_LAUNCH=/tmp/peer-launch PEER_IMAGE_FILES=/tmp/peer-files.rs PEER_PROGRAM="/tmp/peer-payload/$PEER_EXECUTABLE" && peer_test=--cfg=peer_image_test; \
     fi && \
     export TLS_IDENTITY=/dev/null TLS_CA=/dev/null && \
     case "$LINUX_MODE" in tls-server) export TLS_IDENTITY=/run/secrets/tls_identity && test -s "$TLS_IDENTITY";; tls-client*) export TLS_CA=/run/secrets/tls_ca && test -s "$TLS_CA";; esac && \

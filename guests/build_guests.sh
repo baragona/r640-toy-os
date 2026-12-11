@@ -22,6 +22,7 @@ fi
 images="app kernel driver web manager"
 if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-kernel"; fi
 for image in $images; do (
+    primary_ipv4=$TOY_IPV4
     role=$image
     files=$WORKLOAD_FILES
     executable=$LINUX_EXECUTABLE
@@ -29,6 +30,15 @@ for image in $images; do (
         test "$LINUX_MODE" = container
         export TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null
         unset LINUX_RUNTIME_FILE
+        if [ "${WORKLOAD_NETWORK:-}" = private ]; then
+            export TOY_IPV4=${PEER_IPV4:?private peer needs an IPv4 address}
+            python3 - "$primary_ipv4" "$TOY_IPV4" <<'PYNET'
+import sys
+a, b = (int(ip, 16) for ip in sys.argv[1:])
+if a == b or a >> 8 != b >> 8 or any(ip & 255 in (0, 255) for ip in (a, b)):
+    sys.exit("private Ethernet requires two distinct host addresses in the same /24")
+PYNET
+        fi
         role=kernel
         files=$PEER_IMAGE_FILES
         executable=${PEER_PROGRAM##*/}
@@ -51,3 +61,11 @@ for image in $images; do (
         -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$out" -C link-arg=-Tguests/guest_layout.ld \
         -o "$out/$image.elf"
 ); done
+# The scheduler's auxiliary slot normally hosts the demo web guest.
+# A private deployment starts the second kernel there with its own image root.
+auxiliary=web
+if [ "${WORKLOAD_NETWORK:-}" = private ]; then
+    test "${LINUX_MODE:-}" = container && test -n "${PEER_IMAGE_FILES:-}" || exit 1
+    auxiliary=peer-kernel
+fi
+ln -f "$out/$auxiliary.elf" "$out/auxiliary.elf"
