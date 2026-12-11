@@ -53,6 +53,14 @@ and resumes the process after the first container's health check exits zero. Eac
 kernel writes one Ethernet page and reads the other. The physical NIC has
 separate pages. LAN diagnostics are unavailable on this private path.
 
+Set PRIVATE_STREAM=1 with WORKLOAD_NETWORK=private to give the two kernel
+services one full-duplex byte stream on their granted TX/RX pages. The
+services select it for a connection to the configured peer IP and port.
+Connect, accept, poll/epoll, reads, writes and half-close operate on those
+pages. This profile has no inter-container Ethernet dispatcher. Loopback
+remains available for the Redis health command. Each pair of pages supports
+one connection over its lifetime.
+
 In this profile the manager uses ATTACH_SERVICE_VM with a container handle
 and an unstarted kernel namespace. The monitor checks that both use the same
 mailbox bank. STOP_CONTAINER requests retirement of every vCPU owned by that

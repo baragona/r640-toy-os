@@ -428,6 +428,39 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     assert_eq!(request(service, parent, [CLOSE, reader, 0, 0], &[]).0, 0);
 }
 
+fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
+    use abi::*;
+    let peer = link::channel::local_stream::Stream { own: &link::RX_PAGE, peer: &link::TX_PAGE };
+    peer.set_listening(true);
+    let fd = request(service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
+    let mut address = [0; 16];
+    address[..2].copy_from_slice(&2u16.to_ne_bytes());
+    address[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+    address[4..8].copy_from_slice(&ip);
+    assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
+    assert!(peer.accept());
+    assert_eq!(request(service, 0, [GETPEERNAME, fd, 0, 0], &[]), (0, address.to_vec()));
+    let ep = request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
+    let mut interest = [0; EPOLL_EVENT_BYTES];
+    interest[..4].copy_from_slice(&1u32.to_ne_bytes());
+    interest[4..].copy_from_slice(&123u64.to_ne_bytes());
+    assert_eq!(request(service, 0, [EPOLL_CTL, ep, 1, fd], &interest).0, 0);
+    let wait = [EPOLL_PWAIT, ep, 1, 0];
+    assert_eq!(request(service, 0, wait, &[]).0, 0);
+    assert_eq!(peer.write(b"PING"), Ok(4));
+    assert_eq!(request(service, 0, wait, &[]), (1, interest.to_vec()));
+    assert_eq!(request(service, 0, [READ, fd, MSG_PEEK, 2], &[]), (2, b"PI".to_vec()));
+    assert_eq!(request(service, 0, [READ, fd, 0, 8], &[]), (4, b"PING".to_vec()));
+    assert_eq!(request(service, 0, [WRITE, fd, 0, 4], b"PONG").0, 4);
+    let mut response = [0; 4];
+    assert_eq!(peer.read(&mut response, false), Ok(4));
+    assert_eq!(&response, b"PONG");
+    peer.shutdown_write();
+    assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, ep, 0, 0], &[]).0, 0);
+}
+
 fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     let [high, low] = sockets::LISTEN_PORT.to_be_bytes();
     let address = [2, 0, high, low, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -651,6 +684,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, exec, socket, &[]).0, fd);
         assert_eq!(request(&mut service, exec, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
     }
+    if let Some(ip) = crate::net::STREAM_PEER { granted_byte_stream(&mut service, ip); }
     blocking_pipe_read_waits_for_data(&mut service);
     if link::channel::WORKER_VMS >= 3 {
         response_file_under_directory_fd(&mut service);

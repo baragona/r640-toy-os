@@ -8,6 +8,9 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
+#[path = "local_stream.rs"]
+pub mod local_stream;
+
 pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
     None => 1,
     Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, b"16" => 16, b"17" => 17, _ => panic!("unsupported Passenger core thread count") },
@@ -397,6 +400,7 @@ pub struct Page {
     pub fork_generation: AtomicU32, // published before parent or child returns to userspace
     pub vfork_generation: AtomicU32, // child borrowing this process address space, including its exec phase
     pub packages: PackageSlots,
+    stream_flags: AtomicU8,
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
 const _: () = assert!(core::mem::size_of::<Page>() == 4096);
@@ -419,6 +423,7 @@ impl Page {
             fork_generation: AtomicU32::new(0),
             vfork_generation: AtomicU32::new(0),
             packages: PackageSlots::new(),
+            stream_flags: AtomicU8::new(0),
             monotonic_ms: AtomicU64::new(0),
         }
     }

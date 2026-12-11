@@ -14,8 +14,6 @@ mod allocation;
 #[allow(dead_code)]
 #[path = "../ipc/mailboxes.rs"]
 mod channel;
-#[path = "../ipc/local_stream.rs"]
-mod local_stream;
 mod lock;
 #[allow(dead_code)]
 mod memory;

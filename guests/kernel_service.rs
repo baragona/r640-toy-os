@@ -95,6 +95,10 @@ pub fn run() -> ! {
     let mut tcp = crate::tcp::Server::new(80);
     static SOCKET_BUFFERS: crate::sockets::SocketBuffers = crate::sockets::SocketBuffers::new();
     let mut sockets = crate::sockets::Sockets::new(&SOCKET_BUFFERS);
+    if crate::net::STREAM_PEER.is_some() {
+        let mut frame = [0; FRAME_CAPACITY];
+        loop { sockets.poll(&mut frame); core::hint::spin_loop(); }
+    }
     if option_env!("WORKLOAD_NETWORK") == Some("private") { run_private(&mut sockets); }
     let mut web = Link::web();
     let mut driver = Link::first();

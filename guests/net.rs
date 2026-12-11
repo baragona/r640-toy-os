@@ -20,6 +20,10 @@ const fn ipv4(hex: &str) -> [u8; 4] {
     value.to_be_bytes()
 }
 pub(crate) const ADDRESS: [u8; 4] = ipv4(env!("TOY_IPV4"));
+pub(crate) const STREAM_PEER: Option<[u8; 4]> = match (option_env!("PRIVATE_STREAM"), option_env!("STREAM_PEER_IPV4")) {
+    (Some(mode), Some(ip)) if matches!(mode.as_bytes(), b"1") => Some(ipv4(ip)),
+    _ => None,
+};
 pub(crate) const GATEWAY: [u8; 4] = ipv4(env!("TOY_GATEWAY"));
 fn word(p: &[u8], i: usize) -> u16 {
     u16::from_be_bytes([p[i], p[i + 1]])

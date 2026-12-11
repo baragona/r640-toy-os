@@ -23,6 +23,10 @@ images="app kernel driver web manager"
 if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-kernel"; fi
 for image in $images; do (
     primary_ipv4=$TOY_IPV4
+    if [ "${PRIVATE_STREAM:-0}" = 1 ]; then
+        test "${WORKLOAD_NETWORK:-}" = private
+        export STREAM_PEER_IPV4=${PEER_IPV4:?missing private stream destination}
+    fi
     role=$image
     files=$WORKLOAD_FILES
     executable=$LINUX_EXECUTABLE
@@ -31,6 +35,7 @@ for image in $images; do (
         export TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null
         unset LINUX_RUNTIME_FILE
         if [ "${WORKLOAD_NETWORK:-}" = private ]; then
+            export STREAM_PEER_IPV4=$primary_ipv4
             export TOY_IPV4=${PEER_IPV4:?private peer needs an IPv4 address}
             python3 - "$primary_ipv4" "$TOY_IPV4" <<'PYNET'
 import sys
