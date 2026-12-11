@@ -25,7 +25,7 @@ def needs_interpreter(path):
     return any(struct.unpack_from("<I", elf, offset + i * stride)[0] == 3 for i in range(count))
 
 
-if needs_interpreter(program) or os.environ.get("LINUX_EXEC_CHILD"):
+if os.environ.get("IMAGE_LAUNCH_REQUEST") or needs_interpreter(program) or os.environ.get("LINUX_EXEC_CHILD"):
     arguments = root / (program.name + ".argv")
     if arguments.exists():
         args = arguments.read_bytes().splitlines()
@@ -44,6 +44,16 @@ if needs_interpreter(program) or os.environ.get("LINUX_EXEC_CHILD"):
         if not guest.startswith("/") or pathlib.Path(source).name != source:
             raise ValueError(line)
         rows.append((guest, str(root / source)))
+def launch_request(command, environment, executable):
+    items = command + environment
+    if not command or not command[0] or len(items) > 64 or any(b"\0" in item for item in items):
+        raise ValueError("invalid container launch arguments")
+    strings = b"".join(item + b"\0" for item in items)
+    if len(strings) + len(executable.encode()) + 1 > 8192 - 1024:
+        raise ValueError("container launch arguments exceed the initial stack")
+    return bytes([len(command), len(environment)]) + strings
+
+
 request_path = os.environ.get("CONTAINER_EXEC_REQUEST")
 if request_path:
     command_file = root / "container-exec.argv"
@@ -52,15 +62,16 @@ if request_path:
         executable = os.environ.get("LINUX_EXEC_CHILD")
         if not executable or executable not in dict(rows):
             raise ValueError("container exec requires a packaged secondary executable")
-        command = command_file.read_bytes().splitlines()
-        items = command + environment
-        if not command or not command[0] or len(items) > 64 or any(b"\0" in item for item in items):
-            raise ValueError("invalid container exec arguments")
-        strings = b"".join(item + b"\0" for item in items)
-        if len(strings) + len(executable.encode()) + 1 > 8192 - 1024:
-            raise ValueError("container exec arguments exceed the initial stack")
-        request = bytes([len(command), len(environment)]) + strings
+        request = launch_request(command_file.read_bytes().splitlines(), environment, executable)
     pathlib.Path(request_path).write_bytes(request)
+
+# The manager starts a peer from its own image configuration. Keep this
+# independent of the health-check command in the primary container.
+image_request = os.environ.get("IMAGE_LAUNCH_REQUEST")
+if image_request:
+    if not args:
+        raise ValueError("container image has no initial command")
+    pathlib.Path(image_request).write_bytes(launch_request(args, environment, args[0].decode()))
 
 if len(dict(rows)) != len(rows):
     raise ValueError("duplicate guest path")

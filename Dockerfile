@@ -48,8 +48,8 @@ RUN --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target
     peer_test= && if [ -n "$TEST_PEER_EXECUTABLE" ]; then \
         test "$TEST_PEER_EXECUTABLE" = "$(basename -- "$TEST_PEER_EXECUTABLE")" && \
         test -f "/tmp/peer-payload/$TEST_PEER_EXECUTABLE" && \
-        env -u CONTAINER_EXEC_REQUEST -u LINUX_EXEC_CHILD python3 workloads/embed_workload_files.py /tmp/peer-payload /tmp/peer-files.rs "$TEST_PEER_EXECUTABLE" && \
-        export PEER_IMAGE_FILES=/tmp/peer-files.rs PEER_PROGRAM="/tmp/peer-payload/$TEST_PEER_EXECUTABLE" && peer_test=--cfg=peer_image_test; \
+        env -u CONTAINER_EXEC_REQUEST -u LINUX_EXEC_CHILD IMAGE_LAUNCH_REQUEST=/tmp/peer-launch python3 workloads/embed_workload_files.py /tmp/peer-payload /tmp/peer-files.rs "$TEST_PEER_EXECUTABLE" && \
+        export PEER_LAUNCH=/tmp/peer-launch PEER_IMAGE_FILES=/tmp/peer-files.rs PEER_PROGRAM="/tmp/peer-payload/$TEST_PEER_EXECUTABLE" && peer_test=--cfg=peer_image_test; \
     fi && \
     export TLS_IDENTITY=/dev/null TLS_CA=/dev/null && \
     case "$LINUX_MODE" in tls-server) export TLS_IDENTITY=/run/secrets/tls_identity && test -s "$TLS_IDENTITY";; tls-client*) export TLS_CA=/run/secrets/tls_ca && test -s "$TLS_CA";; esac && \

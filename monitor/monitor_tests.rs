@@ -1058,6 +1058,24 @@ fn both_image_executables_load_their_own_interpreter() {
         assert_eq!(code, loader[offset..][..code.len()]);
         table.check_isolation(ram, channel::Role::Linux);
     }
+    let request = include_bytes!(env!("PEER_LAUNCH"));
+    let address = memory::STACK_TOP - request.len();
+    assert!(MAIN.write(address, request));
+    let mut launch = exec_arguments::Arguments::new();
+    launch.capture_launch(&MAIN, address, peer::ARGS[0]).unwrap();
+    launch.install(&PEER, 1).unwrap();
+    let mut counts = [0; 16];
+    assert!(PEER.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_counts), &mut counts));
+    assert_eq!(word(&counts, 0), peer::ARGS.len());
+    assert_eq!(word(&counts, 8), peer::ENVIRONMENT.len());
+    for (index, expected) in peer::ARGS.iter().chain(peer::ENVIRONMENT).enumerate() {
+        let mut pointer = [0; 8];
+        assert!(PEER.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_pointers) + index * 8, &mut pointer));
+        let mut value = vec![0; expected.len() + 1];
+        assert!(PEER.read(usize::from_le_bytes(pointer), &mut value));
+        assert_eq!(value.pop(), Some(0));
+        assert_eq!(value, *expected);
+    }
     assert_ne!(MAIN.physical(memory::BOOT_INFO), PEER.physical(memory::BOOT_INFO));
 }
 
