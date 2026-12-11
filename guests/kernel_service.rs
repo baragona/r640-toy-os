@@ -21,32 +21,42 @@ const UDP_DATA: usize = 14 + 20 + 8;
 
 #[cfg(linux_diagnostic)]
 fn report(payload: &mut [u8]) -> bool {
-    use crate::link::channel::{REPORT_JIT, REPORT_RUNTIME, REPORT_SCHEDULER, REPORT_VCPUS};
-    let start = match &*payload {
-        b"linux-status-v01" => 0,
-        p if p.len() == crate::link::channel::CORE_CALL_BYTES && p.starts_with(b"core-calls") => crate::link::channel::REPORT_CORE_CALLS,
-        b"linux-detail-v02" => 16,
-        b"vm-quies" => 192,
-        b"run-time" => REPORT_RUNTIME,
-        b"vm-count" => REPORT_VCPUS,
-        p if p.len() == 64 && p.starts_with(b"linux-fault-v01") => 32,
-        p if p.len() == 64 && p.starts_with(b"linux-threads-v1") => 96,
-        p if p.len() == 128 && p.starts_with(b"linux-mappings") => 200,
-        p if p.len() == 128 && p.starts_with(b"unsupported-calls") => crate::link::channel::REPORT_UNSUPPORTED,
-        p if p.starts_with(b"worker-slots") && p.len() == crate::link::channel::WORKER_VMS * crate::link::channel::WORKER_REPORT_SIZE => crate::link::channel::REPORT_WORKERS,
-        p if p.len() == crate::link::channel::WORKER_CALL_BYTES && p.starts_with(b"worker-calls") && usize::from(p[12]) < crate::link::channel::WORKER_VMS =>
-            crate::link::channel::REPORT_WORKER_CALLS + usize::from(p[12]) * crate::link::channel::WORKER_CALL_BYTES,
-        p if p.len() == crate::link::channel::ALLOCATION_FAILURE_BYTES && p.starts_with(b"worker-alloc") && usize::from(p[12]) < crate::link::channel::WORKER_VMS =>
-            crate::link::channel::REPORT_ALLOCATION_FAILURES + usize::from(p[12]) * crate::link::channel::ALLOCATION_FAILURE_BYTES,
-        p if p.len() == 128 && p.starts_with(b"process-exits") => crate::link::channel::REPORT_EXITS,
-        p if p.len() == 256 && p.starts_with(b"process-calls") => crate::link::channel::REPORT_PROCESS,
-        p if p.len() == 32 && p.starts_with(b"jit-counts-v1") => REPORT_JIT,
-        p if p.len() == 32 && p.starts_with(b"scheduler-v1") => REPORT_SCHEDULER,
-        p if p.len() == 32 && p.starts_with(b"vm-cores-v2") => 160,
-        p if p.len() == 32 && p.starts_with(b"linux-allocation") => 328,
-        _ => return false,
-    };
-    for (dst, byte) in payload.iter_mut().zip(&crate::link::LINUX_REPORT[start..]) {
+    use crate::link::channel;
+
+    // Each request doubles as the output buffer. Its full length selects
+    // the wire format, while the prefix identifies the report.
+    const REPORTS: &[(&[u8], usize, usize)] = &[
+        (b"linux-status-v01", b"linux-status-v01".len(), 0),
+        (b"linux-detail-v02", b"linux-detail-v02".len(), 16),
+        (b"linux-fault-v01", 64, 32),
+        (b"linux-threads-v1", 64, 96),
+        (b"vm-cores-v2", 32, 160),
+        (b"vm-quies", 8, 192),
+        (b"linux-mappings", 128, 200),
+        (b"linux-allocation", 32, 328),
+        (b"run-time", 8, channel::REPORT_RUNTIME),
+        (b"vm-count", 8, channel::REPORT_VCPUS),
+        (b"jit-counts-v1", 32, channel::REPORT_JIT),
+        (b"scheduler-v1", 32, channel::REPORT_SCHEDULER),
+        (b"process-calls", 256, channel::REPORT_PROCESS),
+        (b"unsupported-calls", 128, channel::REPORT_UNSUPPORTED),
+        (b"worker-slots", channel::WORKER_VMS * channel::WORKER_REPORT_SIZE, channel::REPORT_WORKERS),
+        (b"process-exits", 128, channel::REPORT_EXITS),
+        (b"core-calls", channel::CORE_CALL_BYTES, channel::REPORT_CORE_CALLS),
+    ];
+    let indexed = [
+        (b"worker-calls", channel::WORKER_CALL_BYTES, channel::REPORT_WORKER_CALLS),
+        (b"worker-alloc", channel::ALLOCATION_FAILURE_BYTES, channel::REPORT_ALLOCATION_FAILURES),
+    ];
+    let start = REPORTS.iter().find_map(|&(name, len, start)| {
+        (payload.len() == len && payload.starts_with(name)).then_some(start)
+    }).or_else(|| indexed.iter().find_map(|&(name, len, start)| {
+        let worker = usize::from(*payload.get(name.len())?);
+        (payload.len() == len && payload.starts_with(name) && worker < channel::WORKER_VMS)
+            .then(|| start + worker * len)
+    }));
+    let Some(bytes) = start.and_then(|s| crate::link::LINUX_REPORT.get(s..s + payload.len())) else { return false; };
+    for (dst, byte) in payload.iter_mut().zip(bytes) {
         *dst = byte.load(core::sync::atomic::Ordering::Relaxed);
     }
     true
