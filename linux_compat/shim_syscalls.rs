@@ -52,6 +52,7 @@ pub const COPY_OUT: u32 = 0x4000_a400;
 // ECX selects realtime (0) or elapsed (1). EDX:EAX returns seconds and EBX
 // nanoseconds from the same sample. All-ones seconds indicates no sample.
 pub const CLOCK_SAMPLE: u32 = 0x4000_a300;
+pub const TIMES: u64 = 100;
 pub const CLOCK_GETTIME: u64 = 228;
 pub const CLOCK_GETRES: u64 = 229;
 
@@ -106,6 +107,23 @@ fn timeval_uses_realtime_microseconds_and_checked_optional_outputs() {
     assert_eq!(gettimeofday(0, 0, |_| panic!(), |_, _| panic!()), 0);
     assert_eq!(gettimeofday(0, 1, |_| panic!(), |_, _| false), -14);
     assert_eq!(gettimeofday(1, 0, |_| (19, 0), |_, _| false), -14);
+}
+
+// x86-64 Linux reports elapsed time in USER_HZ (100 Hz). Process and
+// child CPU accounting are currently unavailable in the guest.
+pub fn times(dst: u64, sample: (u64, u32), copy: impl FnOnce(u64, &[u8; 32]) -> bool) -> i64 {
+    let (seconds, nanos) = sample;
+    if seconds == u64::MAX { return -22; }
+    if dst != 0 && !copy(dst, &[0; 32]) { return -14; }
+    seconds.wrapping_mul(100).wrapping_add(u64::from(nanos / 10_000_000)) as i64
+}
+
+#[test]
+fn times_returns_elapsed_ticks_and_checks_optional_tms() {
+    assert!(!handles_syscall(TIMES));
+    assert_eq!(times(0, (2, 9_999_999), |_, _| panic!()), 200);
+    assert_eq!(times(7, (2, 10_000_000), |dst, buf| dst == 7 && *buf == [0; 32]), 201);
+    assert_eq!(times(7, (2, 0), |_, _| false), -14);
 }
 
 pub fn clock_gettime(id: u64, dst: u64, sample: impl FnOnce(u32) -> (u64, u32),

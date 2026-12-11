@@ -365,6 +365,13 @@ impl Process {
         if !core::ptr::eq(self.mailboxes, ram.mailboxes()) { return None; }
         let (nr, a, b, c) = (gpr[0], gpr[5], gpr[4], gpr[3]); // RAX, RDI, RSI, RDX
                                                               // The connected forms of sendto/recvfrom have read/write semantics.
+        if nr == super::shim_syscalls::TIMES {
+            let clock = crate::ticks::clock(1).unwrap_or((u64::MAX, 0));
+            gpr[0] = super::shim_syscalls::times(a, (clock.0, clock.1 as u32), |dst, buf| {
+                ram.user_range(dst as usize, buf.len(), true) && ram.write(dst as usize, buf)
+            }) as u64;
+            return Some(true);
+        }
         let nr = match nr {
             SENDTO | RECVFROM
                 if (gpr[9] == 0
@@ -1321,6 +1328,17 @@ mod tests {
         MAPPED.write(vector + 16, &(dst as u64).to_ne_bytes());
         MAPPED.write(vector + 24, &4u64.to_ne_bytes());
         let mut process = Process::new(0);
+        for (address, expected) in [(dst, 100), (0, 100), (usize::MAX - 15, -14)] {
+            let mut call = [0; 15];
+            call[0] = 100; // times(2), using the one-second test clock
+            call[5] = address as u64;
+            assert!(MAPPED.write(dst, &[0xab; 32]));
+            assert_eq!(process.call(&MAPPED, &mut call), Some(true));
+            assert_eq!(call[0] as i64, expected);
+            let mut accounting = [0; 32];
+            assert!(MAPPED.read(dst, &mut accounting));
+            assert_eq!(accounting, if address == dst { [0; 32] } else { [0xab; 32] });
+        }
         let mut regs = [0; 15];
         regs[0] = READV;
         regs[4] = vector as u64;
@@ -1536,6 +1554,7 @@ mod tests {
                         7 | 9 | 10 | 11 | 42 | EPOLL_CREATE | 232 | 233 | 281 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
+                        100 => assert!(alive && regs[0] == 100),
                         318 => assert!(alive && regs[0] == 0),
                         60 | 231 => assert!(!alive),
                         _ => assert!(alive && regs[0] as i64 == -38, "syscall {nr}"),
