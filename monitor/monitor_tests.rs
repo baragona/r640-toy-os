@@ -1015,6 +1015,39 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
     assert_eq!(data, [7; 8]);
 }
 
+// Both service images use the same linker layout. Each must receive its own
+// physical backing for every writable private segment, including tmpfs.
+#[cfg(peer_image_test)]
+#[test]
+fn peer_kernel_writable_segments_have_private_backing() {
+    static MAIN: Ram = Ram::new();
+    static PEER: Ram = Ram::new();
+    let role = channel::Role::Kernel;
+    let images = [
+        include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).as_slice(),
+        include_bytes!(concat!(env!("GUEST_DIR"), "/peer-kernel.elf")).as_slice(),
+    ];
+    let mut tables = [Ept::new(), Ept::new()];
+    for ((ram, image), table) in [&MAIN, &PEER].into_iter().zip(images).zip(&mut tables) {
+        table.init(ram, role, image).expect("kernel ELF load");
+        table.check_isolation(ram, role);
+    }
+    let temp = channel::TEMP_BLOCK_BASE;
+    assert_eq!(tables[0].permissions(temp), 3);
+    assert_eq!(tables[1].permissions(temp), 3);
+    for page in (0..STACK_TOP).step_by(PAGE) {
+        if tables[0].permissions(page) == 3 && tables[1].permissions(page) == 3
+            && !(channel::BASE..=channel::TEST_REPORT).contains(&page) {
+            assert_ne!(MAIN.physical(page).unwrap(), PEER.physical(page).unwrap());
+        }
+    }
+    assert!(MAIN.write(temp, b"main"));
+    assert!(PEER.write(temp, b"peer"));
+    let mut value = [0; 4];
+    assert!(MAIN.read(temp, &mut value));
+    assert_eq!(&value, b"main");
+}
+
 // Exercise real independently packaged ELF roots while both address spaces are live.
 #[cfg(peer_image_test)]
 #[test]
