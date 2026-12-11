@@ -128,3 +128,10 @@ exec slot and requires a packaged `LINUX_EXEC_CHILD`.
 With the default startup order, only the primary service signals the
 listener grant. The manager starts the peer after the health command
 succeeds. The peer can listen on its own port without that grant.
+
+The private primary and its exec process each default to a 128 MiB address
+space. Set `PRIMARY_MEMORY_MIB` to an even number from 128 up to the
+configured bank size to raise that ceiling. For example, a primary importing
+many shared libraries can use `PRIMARY_MEMORY_MIB=512` with
+`LINUX_PREFORK_MIB=768`. This changes how much of each process's own bank is
+mapped. It does not allocate additional banks or change the peer's limit.

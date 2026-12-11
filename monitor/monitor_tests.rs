@@ -1164,8 +1164,17 @@ fn both_image_executables_load_their_own_interpreter() {
     }
     if channel::PRIVATE_ETHERNET && !channel::PREFORK && memory::LINUX_END > 128 << 20 {
         let allocation = 131 << 20;
-        assert_eq!(MAIN.map_anonymous(allocation, 3), Err(12));
-        assert!(MAIN.physical(128 << 20).is_none());
+        assert!(MAIN.physical(memory::PRIMARY_END).is_none());
+        assert_eq!(MAIN.map_anonymous(memory::PRIMARY_END, 3), Err(12));
+        if memory::PRIMARY_END == 128 << 20 {
+            assert_eq!(MAIN.map_anonymous(allocation, 3), Err(12));
+        } else {
+            let page = MAIN.map_anonymous(PAGE, 3).unwrap();
+            assert!(page >= 128 << 20 && page < memory::PRIMARY_END);
+            assert!(MAIN.user_range(page, PAGE, true));
+            tables[0].check_isolation(&MAIN, channel::Role::Linux);
+            MAIN.change_anonymous(page, PAGE, None).unwrap();
+        }
         let address = PEER.map_anonymous(allocation, 3).expect("large peer heap grant");
         assert!(PEER.user_range(address, allocation, true));
         if memory::LINUX_END > 512 << 20 {

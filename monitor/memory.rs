@@ -232,6 +232,18 @@ pub const LINUX_END: usize = if shim_syscalls::LARGE_PREFORK {
 } else {
     48 << 20
 };
+// A private primary (including its exec VM) can use a smaller slice of
+// its assigned bank. The guest page directories cover whole 2 MiB regions.
+pub(super) const PRIMARY_END: usize = match option_env!("PRIMARY_MEMORY_MIB") {
+    None => 128 << 20,
+    Some(value) if value.is_empty() => 128 << 20,
+    Some(value) => {
+        let Ok(mib) = usize::from_str_radix(value, 10) else { panic!("invalid PRIMARY_MEMORY_MIB") };
+        assert!(mib >= 128 && mib <= LINUX_END >> 20 && mib % 2 == 0);
+        mib << 20
+    }
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeapBudget(usize);
 impl HeapBudget {
@@ -625,7 +637,7 @@ impl Ram {
         if self.high().is_none() { return STACK_TOP; }
         if super::channel::PRIVATE_ETHERNET && !super::channel::PREFORK
             && !core::ptr::eq(self.mailboxes(), &PEER_MAILBOXES) {
-            return LINUX_END.min(128 << 20);
+            return LINUX_END.min(PRIMARY_END);
         }
         LINUX_END
     }
