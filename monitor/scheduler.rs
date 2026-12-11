@@ -400,8 +400,9 @@ fn affinity(id: usize) -> usize {
 // Each helper runs under its process's queue claim and detaches before
 // that claim can move to another physical core.
 static EXEC_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::EXEC_THREADS - 1] = [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::EXEC_THREADS - 1];
-static PEER_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::PEER_THREAD_SLOTS.saturating_sub(1)] =
-    [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::PEER_THREAD_SLOTS.saturating_sub(1)];
+const DEDICATED_PEER_HELPERS: usize = if channel::PEER_FORK { 0 } else { channel::PEER_THREAD_SLOTS.saturating_sub(1) };
+static PEER_PTHREADS: [super::lock::Lock<vmx::Cpu>; DEDICATED_PEER_HELPERS] =
+    [const { super::lock::Lock::new(vmx::Cpu::new()) }; DEDICATED_PEER_HELPERS];
 static CORE_PTHREAD_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static EXEC_PTHREAD_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
@@ -466,7 +467,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                         if matches!(ROLES[vm_index(id)], Role::Worker(_)) { channel::WORKER_VCPUS } else { 1 },
                         turn.fetch_add(1, Relaxed))?;
                     if slot == 0 { return None; }
-                    if peer {
+                    if peer && !channel::PEER_FORK {
                         Some((slot, PEER_PTHREADS.get(slot - 1)?, None, threads))
                     } else if POOL_SIZE != 0 {
                         let (index, tid) = group.pooled_helper(slot)?;

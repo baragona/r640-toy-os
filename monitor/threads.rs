@@ -594,8 +594,13 @@ impl Threads {
                 // Leaders have dedicated endpoints. Only helper threads compete
                 // for the workload's bounded set of VMCS/mailbox pairs.
                 let leader = self.slots[0].syscall.endpoint_slot();
-                let lease = if super::channel::WORKER_VMS != 0 && i != 0 && (leader == 2 ||
-                    leader == super::channel::core_thread_mailbox(0) || leader >= super::channel::worker_mailbox(0)) {
+                let shares_helpers = if super::channel::PEER_FORK {
+                    core::ptr::eq(ram.mailboxes(), &super::memory::PEER_MAILBOXES)
+                } else {
+                    super::channel::WORKER_VMS != 0 && (leader == 2 ||
+                        leader == super::channel::core_thread_mailbox(0) || leader >= super::channel::worker_mailbox(0))
+                };
+                let lease = if i != 0 && shares_helpers {
                     HELPERS.reclaim(|slot| ram.mailboxes().socket_endpoint(slot).is_some_and(|mail|
                         mail.try_receive(&mut []) != super::channel::Received::Empty));
                     let Some(lease) = HELPERS.acquire() else { return Some(EAGAIN); };

@@ -58,7 +58,7 @@ pub const fn worker_helper_mailbox(worker: usize) -> Option<usize> {
     if worker < WORKER_VMS { Some(worker_mailbox(WORKER_VMS) + offset) } else { None }
 }
 const BASE_ENDPOINTS: usize = worker_mailbox(WORKER_VMS) + if CORE_THREADS > 1 { 3 } else { 0 };
-const BASE_HELPERS: usize = if WORKER_VMS == 0 { 0 } else { EXEC_THREADS + CORE_THREADS + 1 };
+const BASE_HELPERS: usize = if PEER_FORK { PEER_THREAD_SLOTS - 1 } else if WORKER_VMS == 0 { 0 } else { EXEC_THREADS + CORE_THREADS + 1 };
 pub const THREAD_POOL_LIMIT: usize = match option_env!("LINUX_THREAD_POOL") {
     None => BASE_HELPERS,
     Some(s) => match s.as_bytes() {
@@ -87,7 +87,11 @@ pub const fn core_thread_mailbox(slot: usize) -> usize {
 }
 // The prefork workload shares helper contexts. Leader endpoints retain their
 // process identity for fork, exec and descriptor inheritance.
-pub const THREAD_POOL_MASK: u64 = {
+pub const THREAD_POOL_MASK: u64 = if PEER_FORK {
+    // The container's initial process and its fork children lease these slots.
+    // Slot zero and the worker leader slots remain dedicated.
+    ((1u64 << THREAD_POOL_LIMIT) - 1) << 1
+} else {
     let mut mask = 0u64;
     if WORKER_VMS != 0 {
         let mut i = 1;
@@ -208,6 +212,7 @@ impl Role {
     pub fn accepts_reply(self, mailbox: usize, lane: usize, roles: &[Role]) -> bool {
         match self {
             Self::Linux => mailbox < primary_socket_capacity(roles) && mailbox == lane,
+            Self::PeerProcess if PEER_FORK => mailbox == 0,
             Self::PeerProcess => mailbox < PEER_THREAD_SLOTS,
             Self::ExecChild => (0..EXEC_THREADS).any(|i| exec_thread_mailbox(i) == mailbox),
             Self::ForkChild => (0..CORE_THREADS).any(|i| core_thread_mailbox(i) == mailbox),
@@ -652,4 +657,17 @@ fn reply_binding_rejects_another_process_mailbox_in_the_same_bank() {
     assert!(!Role::Linux.accepts_reply(shell, shell, &roles));
     assert!(!Role::Shell.accepts_reply(0, 0, &roles));
     assert!(Role::Shell.accepts_reply(shell, 0, &roles));
+}
+
+#[test]
+fn leased_peer_mailboxes_exclude_all_process_leaders() {
+    if !PEER_FORK { return; }
+    assert_eq!(THREAD_POOL_MASK.count_ones() as usize, THREAD_POOL_LIMIT);
+    for leader in core::iter::once(0).chain((0..WORKER_VMS).map(worker_mailbox)) {
+        assert_eq!(THREAD_POOL_MASK & (1 << leader), 0);
+    }
+    for slot in 1..=THREAD_POOL_LIMIT {
+        assert!(slot < PEER_THREAD_SLOTS);
+        assert!(!Role::PeerProcess.accepts_reply(slot, 0, &[]));
+    }
 }

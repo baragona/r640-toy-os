@@ -175,7 +175,8 @@ pub fn run() -> ! {
         assert!(after_listen && counts[2] > 0);
         reserve_bank(2);
         create_suspended(2, boot::EXEC, false);
-        for slot in 0..crate::link::channel::PEER_THREAD_SLOTS {
+        let dedicated = if crate::link::channel::PEER_FORK { 1 } else { crate::link::channel::PEER_THREAD_SLOTS };
+        for slot in 0..dedicated {
             grant_reply((crate::link::channel::SOCKET_ENDPOINTS + slot) as u32, 2, 0);
         }
     } else if counts[2] != 0 {
