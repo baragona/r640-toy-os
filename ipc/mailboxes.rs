@@ -16,17 +16,26 @@ pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
     Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, b"16" => 16, b"17" => 17, _ => panic!("unsupported Passenger core thread count") },
 };
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD && EXEC_THREADS == 6);
-pub const BASE: usize = if CORE_THREADS == 17 { 0x132000 } else if CORE_THREADS > 1 { 0x130000 } else { 0x160000 };
+pub const BASE: usize = if CORE_THREADS == 17 { 0x132000 } else if CORE_THREADS > 1 { 0x130000 } else if PEER_THREAD_SLOTS == 16 { 0x150000 } else { 0x160000 };
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
 // Initial Nginx process, daemonized master and worker, watchdog, core, helper and two WSGI workers.
 pub const PRIVATE_ETHERNET: bool = matches!(option_env!("WORKLOAD_NETWORK"), Some(mode) if matches!(mode.as_bytes(), b"private"));
-pub const PEER_THREAD_SLOTS: usize = if PRIVATE_ETHERNET { THREAD_SLOTS } else { 0 };
+pub const PEER_THREAD_SLOTS: usize = if PRIVATE_ETHERNET {
+    match option_env!("PEER_THREADS") {
+        None => THREAD_SLOTS,
+        Some(value) => match value.as_bytes() {
+            b"" | b"4" => THREAD_SLOTS,
+            b"16" => 16,
+            _ => panic!("unsupported peer thread budget"),
+        },
+    }
+} else { 0 };
 pub const CONTAINER_PROCESS: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"container"));
 pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else { THREAD_SLOTS + CONTAINER_PROCESS as usize };
 const _: () = assert!(PROCESS_TABLES <= u16::BITS as usize);
-pub const MAX_THREAD_CONTEXTS: usize = if THREAD_POOL_LIMIT >= 32 { 32 } else if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
+pub const MAX_THREAD_CONTEXTS: usize = if THREAD_POOL_LIMIT >= 32 { 32 } else if PEER_THREAD_SLOTS > THREAD_SLOTS { PEER_THREAD_SLOTS } else if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
 const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { THREAD_SLOTS + 1 } else if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { 0 };
 pub const fn worker_mailbox(worker: usize) -> usize { EXEC_ENDPOINTS + CORE_THREADS - 1 + worker }
@@ -54,9 +63,10 @@ pub const WORKER_VCPUS: usize = match option_env!("LINUX_WORKER_VCPUS") {
     Some(n) => match n.as_bytes() { b"" | b"1" => 1, b"2" => 2, _ => panic!("unsupported worker vCPU count") },
 };
 const _: () = assert!(WORKER_VCPUS == 1 || WORKER_VMS != 0);
-pub const SOCKET_ENDPOINTS: usize = BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(BASE_HELPERS);
+pub const PRIMARY_ENDPOINTS: usize = BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(BASE_HELPERS);
+pub const SOCKET_ENDPOINTS: usize = if PRIMARY_ENDPOINTS < PEER_THREAD_SLOTS { PEER_THREAD_SLOTS } else { PRIMARY_ENDPOINTS };
 pub const DMA_BASE: usize = if MAILBOX_END > 0x180000 { MAILBOX_END.next_multiple_of(0x10000) } else { 0x180000 };
-pub const TEMP_BLOCK_BASE: usize = if SOCKET_ENDPOINTS > BASE_ENDPOINTS { 0x1d1000 } else { 0x180000 };
+pub const TEMP_BLOCK_BASE: usize = if DMA_BASE > 0x180000 { TEST_REPORT + 4096 } else { 0x180000 };
 pub const fn core_thread_mailbox(slot: usize) -> usize {
     assert!(slot < CORE_THREADS);
     if slot == 0 { THREAD_SLOTS - 1 } else { EXEC_ENDPOINTS + slot - 1 }
@@ -77,7 +87,7 @@ pub const THREAD_POOL_MASK: u64 = {
         }
     }
     let mut extra = BASE_ENDPOINTS;
-    while extra < SOCKET_ENDPOINTS { mask |= 1 << extra; extra += 1; }
+    while extra < PRIMARY_ENDPOINTS { mask |= 1 << extra; extra += 1; }
     while mask.count_ones() as usize > THREAD_POOL_LIMIT { mask &= mask - 1; }
     mask
 };

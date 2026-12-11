@@ -19,6 +19,10 @@ esac
 if [ "${LINUX_CORE_THREADS:-1}" = 17 ] && [ "${LINUX_THREAD_POOL:-0}" -gt 24 ]; then
     endpoints=$((endpoints + LINUX_THREAD_POOL - 24))
 fi
+if [ "${WORKLOAD_NETWORK:-}" = private ] && [ "${PEER_THREADS:-4}" = 16 ]; then
+    endpoints=16
+    ipc_base=0x150000
+fi
 images="app kernel driver web manager"
 if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-kernel"; fi
 for image in $images; do (

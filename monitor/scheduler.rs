@@ -664,7 +664,7 @@ impl Manager {
             self.authority.install(handle + channel::WORKER_VMS, Right::Namespace(vm))?;
         }
         for bank in 0..memory::MEMORY_BANKS { self.authority.install(MEMORY_BASE + bank, Right::MemoryBank(bank))?; }
-        for mailbox in 0..channel::SOCKET_ENDPOINTS {
+        for mailbox in 0..channel::PRIMARY_ENDPOINTS {
             self.authority.install(MAILBOX_BASE + mailbox, Right::Mailbox(mailbox))?;
         }
         for slot in 0..PEER_ENDPOINTS {
