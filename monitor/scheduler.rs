@@ -90,7 +90,13 @@ static RAM: [Ram; VM_COUNT] = {
         guests[2] = Ram::with_mailboxes(peer_image::FILES, &memory::PEER_MAILBOXES);
         guests[3] = Ram::with_mailboxes(&[], &memory::PEER_MAILBOXES);
     }
-    if channel::PEER_FORK { guests[ORIGINAL_VMS] = Ram::with_mailboxes(peer_image::FILES, &memory::PEER_MAILBOXES); }
+    if channel::PEER_FORK {
+        let mut vm = ORIGINAL_VMS;
+        while vm < VM_COUNT {
+            guests[vm] = Ram::with_mailboxes(peer_image::FILES, &memory::PEER_MAILBOXES);
+            vm += 1;
+        }
+    }
     guests
 };
 pub(crate) fn reserve_guest_memory(mut allocate: impl FnMut(usize) -> Option<&'static mut [core::sync::atomic::AtomicU8]>) -> Option<()> {
@@ -289,7 +295,8 @@ static WORKER_IMAGE: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
 use channel::WORKER_PROGRAMS;
 static PEER_EXEC_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static PEER_EXECUTABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
-static PEER_CHILD_EXECUTABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+static PEER_CHILD_EXECUTABLE: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
+    [const { core::sync::atomic::AtomicUsize::new(usize::MAX) }; channel::WORKER_VMS];
 static WORKER_EXEC_PID: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
 static WORKER_THREADS: [super::lock::Lock<super::threads::Threads>; channel::WORKER_VMS] =
@@ -341,6 +348,8 @@ fn run_core(
             if vm == MANAGER_BANK {
                 if MANAGER.wait(|manager| manager.step(hw, previous != Some(MANAGER_BANK), &mut nic)).is_some() {
                     turn.yield_now();
+                } else if option_env!("MONITOR_SERIAL") == Some("1") {
+                    super::serial_status::record(b"manager-stopped", MANAGER_BANK, vmx::read(vmcs_fields::EXIT_REASON).unwrap_or(u64::MAX) as u32);
                 }
                 previous = Some(MANAGER_BANK);
                 continue;
@@ -980,9 +989,14 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     let image = if role == Role::PeerProcess {
         if argument != memory::boot::EXEC { return None; }
         peer_image::FILES.iter().find(|(name, _)| name.as_bytes() == peer_image::EXECUTABLE_PATH)?.1
-    } else if channel::PEER_FORK && role == Role::Worker(0) {
-        let inherited = PEER_EXECUTABLE.load(Relaxed);
-        PEER_CHILD_EXECUTABLE.store(inherited, Relaxed);
+    } else if channel::PEER_FORK && matches!(role, Role::Worker(_)) {
+        let worker = i.checked_sub(ORIGINAL_VMS)?;
+        let inherited = match worker_parent(worker) {
+            Some(Role::Worker(parent)) => PEER_CHILD_EXECUTABLE[parent].load(Relaxed),
+            Some(Role::PeerProcess) | None => PEER_EXECUTABLE.load(Relaxed),
+            _ => return None,
+        };
+        PEER_CHILD_EXECUTABLE[worker].store(inherited, Relaxed);
         let path = peer_image::EXECUTABLES.get(inherited).map(|s| s.as_bytes()).unwrap_or(peer_image::EXECUTABLE_PATH);
         peer_image::FILES.iter().find(|(name, _)| name.as_bytes() == path)?.1
     } else if kind == 1 { IMAGES[i.min(LINUX_ID)] } else {
@@ -1362,7 +1376,7 @@ fn step(
                 }
                 let peer_exec = match role {
                     Role::PeerProcess => Some((&PEER_EXECUTABLE, &PEER_EXEC_PID, 0)),
-                    Role::Worker(worker) if channel::PEER_FORK => Some((&PEER_CHILD_EXECUTABLE, &WORKER_EXEC_PID[worker], channel::worker_mailbox(worker))),
+                    Role::Worker(worker) if channel::PEER_FORK => Some((&PEER_CHILD_EXECUTABLE[worker], &WORKER_EXEC_PID[worker], channel::worker_mailbox(worker))),
                     _ => None,
                 };
                 if let (Some((executable, _, _)), 89) = (peer_exec, nr) {

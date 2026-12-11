@@ -16,15 +16,14 @@ pub const BASE: u64 = 32;
 // and Unix sockets. The independently running Passenger core needs another
 // event table's worth of objects. Epoll can address the entire table.
 // On the R640, both Passenger spawn helpers hit EMFILE with 64 shared objects.
-const N: usize = if crate::link::channel::WORKER_VMS > 1 { 96 }
-    else if crate::link::channel::CORE_THREADS > 1 { 64 }
+const N: usize = if crate::link::channel::CORE_THREADS > 1 { 96 }
     else if crate::link::channel::EXEC_THREADS > 2 { 32 } else { 16 };
 pub const FD_LIMIT: u64 = BASE + N as u64;
 
 const EDGE: u32 = 1 << 31;
 const WATCHES: usize = 12;
 // The native Passenger configuration with two WSGI workers keeps five named listeners open.
-const UNIX_NAMES: usize = if crate::link::channel::WORKER_VMS > 1 { 5 } else { 4 };
+const UNIX_NAMES: usize = if crate::link::channel::CORE_THREADS > 1 { 5 } else { 4 };
 const NONBLOCK: u64 = 0x800;
 const ASYNC: u64 = 0x2000;
 const CLOEXEC: u64 = 0x80000;

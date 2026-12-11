@@ -1106,7 +1106,7 @@ impl Ept {
         use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
         let reloadable = super::channel::PREFORK && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild)
             || super::channel::CONTAINER_PROCESS && matches!(role, Role::ExecChild | Role::PeerProcess)
-            || super::channel::PEER_FORK && role == Role::Worker(0);
+            || super::channel::PEER_FORK && matches!(role, Role::Worker(_));
         if !reloadable {
             return None;
         }

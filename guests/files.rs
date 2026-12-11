@@ -12,7 +12,7 @@ const O_TMPFILE: u64 = UNNAMED_FILE_BIT | 0o200000; // Linux also requires O_DIR
 const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 2 };
 // A native Passenger launch used 72 temporary regular files and 84 blocks
 // during startup. Reserve room for two overlapping worker handshakes.
-const TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() { 192 } else if crate::link::channel::WORKER_VMS > 1 { 144 } else if crate::link::channel::PREFORK || crate::link::channel::CONTAINER_PROCESS { 24 } else { 0 };
+const TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() { 192 } else if crate::link::channel::CORE_THREADS > 1 { 144 } else if crate::link::channel::PREFORK || crate::link::channel::CONTAINER_PROCESS { 24 } else { 0 };
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
 // The builder passes a mount only to its owning service kernel.
@@ -23,14 +23,14 @@ fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
     [Some(b"/tmp".as_slice()), extra_mount()].into_iter().flatten()
         .find(|root| path.strip_prefix(*root).is_some_and(|tail| tail.starts_with(b"/")))
 }
-const TEMP_DIRS: usize = if TEMP_FILES == 0 { 4 } else if crate::link::channel::WORKER_VMS > 1 { 40 } else { 16 };
+const TEMP_DIRS: usize = if TEMP_FILES == 0 { 4 } else if crate::link::channel::CORE_THREADS > 1 { 40 } else { 16 };
 #[cfg(large_tmpfs)]
 pub(crate) const TEMP_BLOCKS: usize = match usize::from_str_radix(env!("CONTAINER_TMPFS_MIB"), 10) {
     Ok(mib) => mib * 256,
     Err(_) => panic!("invalid tmpfs quota"),
 };
 #[cfg(not(large_tmpfs))]
-pub(crate) const TEMP_BLOCKS: usize = if crate::link::channel::WORKER_VMS > 1 { 192 } else if TEMP_FILES == 0 { 0 } else { 64 };
+pub(crate) const TEMP_BLOCKS: usize = if crate::link::channel::CORE_THREADS > 1 { 192 } else if TEMP_FILES == 0 { 0 } else { 64 };
 const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
     || matches!(option_env!("LINUX_SQLITE_FILE"), Some(flag) if matches!(flag.as_bytes(), b"1"));
 const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
@@ -258,10 +258,10 @@ impl TemporaryDirectory {
 }
 
 use crate::link::channel::PROCESS_TABLES;
-const OPEN_FILES: usize = if crate::link::channel::WORKER_VMS > 1 || option_env!("CONTAINER_TMPFS_PATH").is_some() { 8 } else { 4 };
+const OPEN_FILES: usize = if crate::link::channel::CORE_THREADS > 1 || option_env!("CONTAINER_TMPFS_PATH").is_some() { 8 } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::link::channel::PACKAGE_FD);
 // Passenger keeps the spawn journey directories open across its worker handshake.
-const HIGH_HANDLES: usize = if crate::link::channel::WORKER_VMS > 1 { 32 } else if option_env!("CONTAINER_TMPFS_PATH").is_some() { 16 } else { 0 };
+const HIGH_HANDLES: usize = if crate::link::channel::CORE_THREADS > 1 { 32 } else if option_env!("CONTAINER_TMPFS_PATH").is_some() { 16 } else { 0 };
 pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::events::FD_LIMIT..crate::events::FD_LIMIT + HIGH_HANDLES as u64;
 const HANDLE_SLOTS: usize = OPEN_FILES + HIGH_HANDLES + 3; // Standard streams can be redirected to files.
 

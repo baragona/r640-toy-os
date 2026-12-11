@@ -53,7 +53,11 @@ pub const FREE_MEMORY_BANK: u32 = 0x4000_8c00;
 pub const CANCEL_MEMORY: u32 = 0x4000_8b00;
 
 // Worker schedule handles occupy a separate range from the five original namespaces.
-pub const WORKER_SCHEDULE: u32 = 160;
+// Three children plus 32 peer threads use reply handles through 161.
+pub const WORKER_SCHEDULE: u32 = match option_env!("PEER_FORK") {
+    Some(n) if matches!(n.as_bytes(), b"3") => 162,
+    _ => 160,
+};
 
 // CREATE_CONTAINER takes the initial VM namespace; ATTACH_PROCESS_VM takes
 // the returned container handle and another unstarted VM namespace.

@@ -34,18 +34,26 @@ pub const PEER_THREAD_SLOTS: usize = if PRIVATE_ETHERNET {
     }
 } else { 0 };
 pub const CONTAINER_PROCESS: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"container"));
-pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else { THREAD_SLOTS + CONTAINER_PROCESS as usize };
+pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else if PEER_CHILDREN > 1 { THREAD_SLOTS + PEER_CHILDREN } else { THREAD_SLOTS + CONTAINER_PROCESS as usize };
 const _: () = assert!(PROCESS_TABLES <= u16::BITS as usize);
 pub const MAX_THREAD_CONTEXTS: usize = if THREAD_POOL_LIMIT >= 32 { 32 } else if PEER_THREAD_SLOTS > THREAD_SLOTS { PEER_THREAD_SLOTS } else if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
 const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { THREAD_SLOTS + 1 } else if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
-pub const PEER_FORK: bool = matches!(option_env!("PEER_FORK"), Some(s) if matches!(s.as_bytes(), b"1"));
+pub const PEER_CHILDREN: usize = match option_env!("PEER_FORK") {
+    None => 0,
+    Some(s) => match s.as_bytes() {
+        b"0" | b"" => 0, b"1" => 1, b"2" => 2, b"3" => 3,
+        _ => panic!("unsupported peer child budget"),
+    },
+};
+pub const PEER_FORK: bool = PEER_CHILDREN != 0;
 const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
-pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { PEER_FORK as usize };
+pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { PEER_CHILDREN };
 pub const fn worker_mailbox(worker: usize) -> usize {
     if PEER_FORK { (if PEER_THREAD_SLOTS > EXEC_ENDPOINTS { PEER_THREAD_SLOTS } else { EXEC_ENDPOINTS }) + worker } else { EXEC_ENDPOINTS + CORE_THREADS - 1 + worker }
 }
-pub const fn worker_table(worker: usize) -> usize { if worker == 0 { 1 } else { worker + 3 } }
+pub const fn worker_table(worker: usize) -> usize { if worker == 0 { 1 } else if PEER_FORK { THREAD_SLOTS + worker } else { worker + 3 } }
 pub const fn worker_helper_mailbox(worker: usize) -> Option<usize> {
+    if PEER_FORK { return None; }
     let offset = match worker { 1 => 0, 2 => 1, 4 => 2, _ => return None };
     if worker < WORKER_VMS { Some(worker_mailbox(WORKER_VMS) + offset) } else { None }
 }
@@ -69,7 +77,7 @@ pub const WORKER_VCPUS: usize = match option_env!("LINUX_WORKER_VCPUS") {
 };
 const _: () = assert!(WORKER_VCPUS == 1 || WORKER_VMS != 0);
 pub const PRIMARY_ENDPOINTS: usize = if PEER_FORK { EXEC_ENDPOINTS } else { BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(BASE_HELPERS) };
-pub const PEER_ENDPOINTS: usize = if PEER_FORK { worker_mailbox(0) + 1 } else { PEER_THREAD_SLOTS };
+pub const PEER_ENDPOINTS: usize = if PEER_FORK { worker_mailbox(WORKER_VMS) } else { PEER_THREAD_SLOTS };
 pub const SOCKET_ENDPOINTS: usize = if PRIMARY_ENDPOINTS < PEER_ENDPOINTS { PEER_ENDPOINTS } else { PRIMARY_ENDPOINTS };
 pub const DMA_BASE: usize = if MAILBOX_END > 0x180000 { MAILBOX_END.next_multiple_of(0x10000) } else { 0x180000 };
 pub const TEMP_BLOCK_BASE: usize = if DMA_BASE > 0x180000 { TEST_REPORT + 4096 } else { 0x180000 };

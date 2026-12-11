@@ -155,7 +155,9 @@ pub fn run() -> ! {
         assert!(client != u32::MAX && client != container);
         peer_container = Some(client);
         if crate::link::channel::PEER_FORK {
-            assert_eq!(__cpuid_count(abi::ATTACH_PROCESS_VM + client, namespace(abi::WORKER_SCHEDULE)).eax, 0);
+            for worker in 0..crate::link::channel::WORKER_VMS {
+                assert_eq!(__cpuid_count(abi::ATTACH_PROCESS_VM + client, namespace(abi::WORKER_SCHEDULE + worker as u32)).eax, 0);
+            }
         }
         assert_eq!(__cpuid_count(abi::ATTACH_SERVICE_VM + container, namespace(3)).eax, u32::MAX);
         assert_eq!(__cpuid_count(abi::ATTACH_SERVICE_VM + container, namespace(1)).eax, 0);
@@ -270,7 +272,8 @@ pub fn run() -> ! {
         if let Some(client) = peer_container {
             if health_pid.is_none() && __cpuid_count(abi::REMAINING_COUNT + 2, 0).eax == 0 {
                 let live = __cpuid_count(abi::STOP_CONTAINER + client, 0).eax;
-                assert!(live <= counts[3]);
+                let children = crate::link::channel::PEER_CHILDREN * crate::link::channel::WORKER_VCPUS;
+                assert!(live <= counts[3] + children as u32);
                 if live == 0 {
                     assert_ne!(__cpuid_count(abi::REMAINING_COUNT + 1, 0).eax, 0);
                     assert_ne!(__cpuid_count(abi::REMAINING_COUNT + 4, 0).eax, 0);

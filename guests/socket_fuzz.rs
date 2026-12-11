@@ -780,11 +780,13 @@ fn socket_packets_and_ethernet_frames() {
     }
     if let Some(ip) = crate::net::STREAM_PEER { granted_byte_stream(&mut service, ip); }
     blocking_pipe_read_waits_for_data(&mut service);
-    if link::channel::WORKER_VMS >= 3 {
+    if link::channel::PREFORK && link::channel::WORKER_VMS >= 3 {
         response_file_under_directory_fd(&mut service);
         daemon_parent_exit_releases_its_pipe_writer(&mut service);
         service = sockets::Sockets::new(&buffers);
         daemon_can_redirect_its_standard_streams(&mut service);
+    }
+    if link::channel::WORKER_VMS >= 3 {
         service = sockets::Sockets::new(&buffers);
         worker_processes_share_inherited_pipe(&mut service);
     }
