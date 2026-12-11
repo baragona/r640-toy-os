@@ -138,6 +138,12 @@ pub const UD_VECTOR: usize = 6;
 const TSS: usize = 0x5000;
 const TSS_BYTES: usize = 104;
 const TSS_STRIDE: usize = 128;
+// The IDT ends after the #UD gate. The upper half of its read-only page
+// holds extra task-state segments without consuming a guest leaf-table page.
+const EXTRA_TSS: usize = GDT + PAGE / 2;
+const PRIMARY_TSS_SLOTS: usize = PAGE / TSS_STRIDE;
+const TSS_CAPACITY: usize = PRIMARY_TSS_SLOTS + (TSS - EXTRA_TSS) / TSS_STRIDE;
+const _: () = assert!(SHIM_IDT + (UD_VECTOR + 1) * 16 <= EXTRA_TSS && TSS_BYTES <= TSS_STRIDE);
 const FIRST_TSS_SELECTOR: usize = 5 * 8;
 const TRAP_STACK_BASE: usize = BOOT_LEAF + PAGE;
 pub use super::shim_syscalls::SIGNAL_ACTIONS;
@@ -149,13 +155,28 @@ const PREFIX_STACKS: usize = (SIGNAL_ACTIONS - TRAP_STACK_BASE) / (2 * PAGE);
 const EXTRA_STACK_BASE: usize = if super::channel::PEER_THREAD_SLOTS == 32 { super::channel::TEST_REPORT + PAGE } else { 0x1a0000 };
 const EXTRA_STACK_END: usize = EXTRA_STACK_BASE
     + super::channel::MAX_THREAD_CONTEXTS.saturating_sub(PREFIX_STACKS) * 2 * PAGE;
-const _: () = assert!(super::channel::MAX_THREAD_CONTEXTS * TSS_STRIDE <= PAGE
+const _: () = assert!(super::channel::MAX_THREAD_CONTEXTS <= TSS_CAPACITY
     && FIRST_TSS_SELECTOR + super::channel::MAX_THREAD_CONTEXTS * 16 <= SHIM_IDT - GDT
     && (EXTRA_STACK_END == EXTRA_STACK_BASE || super::channel::MAILBOX_END <= EXTRA_STACK_BASE)
     && EXTRA_STACK_END <= super::resource_manager_calls::PAGE_WINDOW
     && SIGNAL_ACTIONS + PAGE <= LINUX_USER_START
     && size_of::<super::shim_syscalls::SignalAction>() * super::shim_syscalls::SIGNAL_COUNT <= PAGE);
-pub fn tss_address(slot: usize) -> usize { TSS + slot * TSS_STRIDE }
+pub fn tss_address(slot: usize) -> usize {
+    if slot < PRIMARY_TSS_SLOTS { TSS + slot * TSS_STRIDE }
+    else { EXTRA_TSS + (slot - PRIMARY_TSS_SLOTS) * TSS_STRIDE }
+}
+
+#[test]
+fn thread_task_segments_fit_between_descriptor_and_leaf_tables() {
+    let mut segments: Vec<_> = (0..TSS_CAPACITY).map(|slot| {
+        let start = tss_address(slot);
+        start..start + TSS_BYTES
+    }).collect();
+    segments.sort_by_key(|segment| segment.start);
+    assert!(segments.first().unwrap().start >= SHIM_IDT + (UD_VECTOR + 1) * 16);
+    assert!(segments.last().unwrap().end <= shim_paging::FIRST_USER_TABLE);
+    assert!(segments.windows(2).all(|pair| pair[0].end <= pair[1].start));
+}
 pub fn tss_selector(slot: usize) -> usize { FIRST_TSS_SELECTOR + slot * 16 }
 fn trap_stack_top(slot: usize) -> usize {
     if slot < PREFIX_STACKS { TRAP_STACK_BASE + (slot + 1) * 2 * PAGE }
