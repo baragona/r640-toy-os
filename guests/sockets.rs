@@ -85,7 +85,7 @@ pub struct Sockets<'a> {
     native_ready: u32,
     dial_completion_pending: bool,
     slot: usize,
-    waiting: [Option<[u8; HEADER]>; SOCKET_ENDPOINTS],
+    waiting: [Option<([u8; HEADER], usize)>; SOCKET_ENDPOINTS],
     notified: [bool; SOCKET_ENDPOINTS],
     buffers: &'a SocketBuffers,
     call: [u8; HEADER + LIMIT],
@@ -295,7 +295,7 @@ impl<'a> Sockets<'a> {
             request[37] = (owners >> 8) as u8;
             request[35] = (self.listener == Listener::Listening) as u8;
             request[36] = self.streams[..DIAL_SLOT].iter().filter(|s| s.client.is_none() && s.tcp.stream_id().is_some()).count() as u8;
-            if let Some(header) = wait {
+            if let Some((header, _)) = wait {
                 request[..HEADER].copy_from_slice(header);
                 if word(header, 0) == Some(EPOLL_PWAIT) {
                     if let Some(ep) = word(header, 1) { self.events.describe_epoll(process, ep, &mut request[64..]); }
@@ -356,8 +356,10 @@ impl<'a> Sockets<'a> {
             self.reply[..8].copy_from_slice(&(-11i64).to_le_bytes());
             self.reply_len = 8;
         } else {
-            // Poll, accept and read wait here. Their request is entirely scalar.
-            self.waiting[self.slot] = self.call[..HEADER].try_into().ok();
+            // Preserve the exact request length. A native connect retries its
+            // address, while a TCP connect waits for completion with no body.
+            self.buffers.save(self.slot, &self.call[HEADER..self.call_len]);
+            self.waiting[self.slot] = Some((self.call[..HEADER].try_into().ok()?, self.call_len));
             self.notified[self.slot] = false;
         }
         self.call_len = 0;
@@ -576,7 +578,10 @@ impl<'a> Sockets<'a> {
     }
     fn poll_socket(&mut self, out: &mut [u8]) -> Option<usize> {
         if crate::net::STREAM_PEER.is_some() {
-            let ready = native_stream().readiness() | (u32::from(native_stream().accept_pending()) << 31);
+            let stream = native_stream();
+            stream.rearm();
+            let ready = stream.readiness() | (u32::from(stream.accept_pending()) << 31)
+                | (u32::from(stream.closing()) << 30);
             if self.native_ready != ready { self.native_ready = ready; self.notified.fill(true); }
         }
         // Exec and exit release descriptors without an output frame. Send the
@@ -584,8 +589,7 @@ impl<'a> Sockets<'a> {
         for (index, stream) in self.streams.iter_mut().enumerate() {
             if stream.client.is_some() && self.descriptors.iter().all(|d| !d.owns(index)) {
                 if stream.native {
-                    native_stream().shutdown_write();
-                    native_stream().shutdown_read();
+                    native_stream().release();
                     stream.native = false;
                 }
                 let connected = stream.client == stream.tcp.stream_id();
@@ -628,7 +632,7 @@ impl<'a> Sockets<'a> {
         }
         self.slot = (self.slot + 1) % SOCKET_ENDPOINTS;
         if self.slot == 0 || self.waiting[self.slot].is_some() { self.sync_process_descriptors()?; }
-        if let Some(header) = self.waiting[self.slot] {
+        if let Some((header, len)) = self.waiting[self.slot] {
             let expired = matches!(word(&header, 0), Some(POLL | EPOLL_PWAIT | SELECT))
                 && word(&header, 3).is_some_and(|deadline| self.deadline_reached(deadline));
             let endpoint = Link::socket_endpoint(self.slot);
@@ -644,12 +648,8 @@ impl<'a> Sockets<'a> {
             }
             self.waiting[self.slot] = None;
             self.call[..HEADER].copy_from_slice(&header);
-            self.call_len = HEADER;
-            if matches!(word(&header, 0), Some(WRITE | SELECT)) {
-                let n = if word(&header, 0) == Some(SELECT) { 16 } else { (word(&header, 3)? as usize).min(LIMIT) };
-                self.buffers.restore(self.slot, &mut self.call[HEADER..HEADER + n]);
-                self.call_len += n;
-            }
+            self.buffers.restore(self.slot, &mut self.call[HEADER..len]);
+            self.call_len = len;
         } else {
             let Received::Message(n) = Link::socket_endpoint(self.slot).try_receive(&mut self.call)
             else {
@@ -943,7 +943,6 @@ impl<'a> Sockets<'a> {
             {
                 let n = self.shell_io.write(shell, body);
                 if n == -11 && shell {
-                    self.buffers.save(self.slot, body);
                     return self.wait_or_again(false);
                 }
                 self.notified.fill(true);
@@ -1047,7 +1046,6 @@ impl<'a> Sockets<'a> {
                 } else {
                     let n = ready[0].count_ones() + ready[1].count_ones();
                     if n == 0 && !self.deadline_reached(c) {
-                        self.buffers.save(self.slot, high);
                         return self.wait_or_again(false);
                     }
                     self.reply[8..24].copy_from_slice(&ready[0].to_le_bytes());
@@ -1112,8 +1110,16 @@ impl<'a> Sockets<'a> {
                     break 'connect -101;
                 }
                 if direct {
-                    if port != STREAM_PEER_PORT || native_stream().connect().is_err() {
-                        break 'connect -111;
+                    use crate::link::channel::local_stream::ConnectError;
+                    if port != STREAM_PEER_PORT { break 'connect -111; }
+                    match native_stream().connect() {
+                        Ok(()) => {}
+                        Err(ConnectError::Closing) => {
+                            let nonblocking = if fd == LISTENER { self.listener_nonblocking }
+                                else { self.streams[DIAL_SLOT].nonblocking };
+                            return self.wait_or_again(nonblocking);
+                        }
+                        Err(_) => break 'connect -111,
                     }
                     self.streams[DIAL_SLOT].native = true;
                 } else {
@@ -1130,6 +1136,7 @@ impl<'a> Sockets<'a> {
                 else if self.dial_completion_pending {
                     -115
                 } else {
+                    self.call_len = HEADER;
                     return self.wait_or_again(false);
                 }
             }
@@ -1628,7 +1635,6 @@ impl<'a> Sockets<'a> {
                 Ok(n) => { if native_stream().readiness() & 4 == 0 { self.events.drained(fd, 4); } n as i64 }
                 Err(crate::link::channel::local_stream::StreamError::WouldBlock) => {
                     let nonblocking = self.streams[index].nonblocking || b & MSG_DONTWAIT != 0;
-                    if !nonblocking { self.buffers.save(self.slot, body); }
                     return self.wait_or_again(nonblocking);
                 }
                 Err(crate::link::channel::local_stream::StreamError::BrokenPipe) => -32,
@@ -1680,8 +1686,7 @@ impl<'a> Sockets<'a> {
                 if self.descriptors.iter().all(|d| !d.owns(index)) {
                     let s = &mut self.streams[index];
                     if s.native {
-                        native_stream().shutdown_write();
-                        native_stream().shutdown_read();
+                        native_stream().release();
                         s.native = false;
                     } else if (outbound && s.tcp.stream_id().is_some()) || s.client == s.tcp.stream_id() {
                         frame = s.tcp.stream_close(out);
@@ -1720,9 +1725,6 @@ impl<'a> Sockets<'a> {
                 let n = body.len().min(s.tcp.writable());
                 if n == 0 && !body.is_empty() {
                     let nonblocking = s.nonblocking || b == MSG_DONTWAIT;
-                    if !nonblocking {
-                        self.buffers.save(self.slot, body);
-                    }
                     return self.wait_or_again(nonblocking);
                 }
                 if n != 0 {
@@ -1767,14 +1769,12 @@ impl<'a> Sockets<'a> {
             }
         }
         if matches!(nr, READ | WRITE) && self.files.blocking_fifo(fd) && result == -11 {
-            if nr == WRITE { self.buffers.save(self.slot, body); }
             return self.wait_or_again(false);
         }
         if matches!(nr, OPENAT | READ | WRITE) && result >= 0 && self.files.is_fifo(if nr == OPENAT { result as u64 } else { fd }) {
             self.notified.fill(true);
         }
         if nr == WRITE && result == -11 && b & MSG_DONTWAIT == 0 && self.events.waits_for_write(fd) {
-            self.buffers.save(self.slot, body);
             return self.wait_or_again(false);
         }
         if (nr == READ && result > 0 && b & MSG_PEEK == 0 && (self.events.is_unix(fd) || self.events.pipe_inode(fd).is_some()))
@@ -1792,7 +1792,7 @@ impl<'a> Sockets<'a> {
             }
             // A later open may reuse the same number before this waiter runs.
             for (slot, header) in self.waiting.iter_mut().enumerate() {
-                let Some(header) = header else { continue };
+                let Some((header, _)) = header else { continue };
                 let caller = Link::socket_endpoint(slot).socket_control().file_table.load(core::sync::atomic::Ordering::Acquire);
                 if usize::from(caller) == process && self.fifo_open[slot] == Some(fd) {
                     self.fifo_open[slot] = Some(u64::MAX);

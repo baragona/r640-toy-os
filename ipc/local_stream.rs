@@ -12,37 +12,77 @@ const CONNECTING: u8 = 2;
 const READ_CLOSED: u8 = 4;
 const WRITE_CLOSED: u8 = 8;
 const ACCEPTED: u8 = 16;
+const RELEASED: u8 = 32;
+const GENERATION: u8 = 64;
 
 #[derive(Debug, PartialEq)]
 pub enum StreamError { WouldBlock, BrokenPipe, InvalidCursor }
 
 #[derive(Debug, PartialEq)]
-pub enum ConnectError { Refused, AlreadyConnected }
+pub enum ConnectError { Refused, AlreadyConnected, Closing }
 
 pub struct Stream<'a> { pub own: &'a Page, pub peer: &'a Page }
 impl Stream<'_> {
     /// The service holding the listener publishes readiness after bind/listen.
-    /// The manager grants this pair for exactly one destination and connection.
+    /// The manager grants this pair for one destination and one live connection at a time.
     pub fn set_listening(&self, listening: bool) {
         if listening { self.own.stream_flags.fetch_or(LISTENING, Release); }
         else { self.own.stream_flags.fetch_and(!LISTENING, Release); }
     }
 
-    /// A successful call queues a connection. Data written before accept stays
-    /// in the bounded ring. The pair stays dedicated until both VMs release it.
+    // Only the final descriptor close releases an endpoint. A half-close or
+    // shutdown(SHUT_RDWR) still leaves the application holding its descriptor.
+    pub fn release(&self) {
+        self.own.stream_flags.fetch_or(READ_CLOSED | WRITE_CLOSED | RELEASED, Release);
+    }
+
+    // The accepting service changes generation once both sides release. It
+    // cannot advance again until the client echoes that bit on a new connect.
+    // Each side discards unread input before publishing the new generation,
+    // keeping both cursors monotonic and writing only its own page.
+    pub fn rearm(&self) {
+        let own = self.own.stream_flags.load(Relaxed);
+        if own & (ACCEPTED | RELEASED) != (ACCEPTED | RELEASED) { return; }
+        let peer = self.peer_flags();
+        if peer & RELEASED == 0 || (own ^ peer) & GENERATION != 0 { return; }
+        self.restart((own & (LISTENING | GENERATION)) ^ GENERATION);
+    }
+
+    fn restart(&self, flags: u8) {
+        self.own.acknowledged.store(self.peer.published.load(Acquire), Relaxed);
+        self.own.stream_flags.store(flags, Release);
+    }
+
+    pub fn closing(&self) -> bool {
+        let own = self.own.stream_flags.load(Relaxed);
+        let peer = self.peer_flags();
+        own & (CONNECTING | RELEASED) == (CONNECTING | RELEASED)
+            && peer & LISTENING != 0 && (own ^ peer) & GENERATION == 0
+    }
+
     pub fn connect(&self) -> Result<(), ConnectError> {
-        if self.own.stream_flags.load(Relaxed) & CONNECTING != 0 { return Err(ConnectError::AlreadyConnected); }
+        let own = self.own.stream_flags.load(Relaxed);
         let flags = self.peer_flags();
+        // A grant has just one pair of rings. A reverse dial cannot take
+        // them from a queued or accepted connection.
+        if own & ACCEPTED != 0 || flags & CONNECTING != 0 { return Err(ConnectError::AlreadyConnected); }
+        if own & CONNECTING != 0 {
+            if own & RELEASED == 0 { return Err(ConnectError::AlreadyConnected); }
+            if flags & LISTENING == 0 { return Err(ConnectError::Refused); }
+            if (own ^ flags) & GENERATION == 0 { return Err(ConnectError::Closing); }
+        }
         if flags & (LISTENING | READ_CLOSED | ACCEPTED) != LISTENING {
             return Err(ConnectError::Refused);
         }
-        self.own.stream_flags.fetch_or(CONNECTING, Release);
+        self.restart(CONNECTING | (flags & GENERATION) | (own & LISTENING));
         Ok(())
     }
 
     pub fn accept_pending(&self) -> bool {
-        self.own.stream_flags.load(Relaxed) & (LISTENING | ACCEPTED) == LISTENING
-            && self.peer.stream_flags.load(Acquire) & CONNECTING != 0
+        let own = self.own.stream_flags.load(Relaxed);
+        let peer = self.peer_flags();
+        own & (LISTENING | ACCEPTED | CONNECTING) == LISTENING && peer & CONNECTING != 0
+            && (own ^ peer) & GENERATION == 0
     }
 
     pub fn accept(&self) -> bool {
@@ -204,6 +244,60 @@ mod tests {
         let mut request = [0; 4];
         assert_eq!(server.read(&mut request, false), Ok(4));
         assert_eq!(&request, b"PING");
+    }
+
+    #[test]
+    fn reconnect_discards_unread_bytes_only_after_both_last_closes() {
+        let (first, second) = (Page::empty(), Page::empty());
+        let client = Stream { own: &first, peer: &second };
+        let server = Stream { own: &second, peer: &first };
+        server.set_listening(true);
+        for round in 0..8 {
+            client.connect().unwrap();
+            assert_eq!(client.write(&[round; CAPACITY]), Ok(CAPACITY));
+            assert!(server.accept());
+            assert_eq!(server.write(&[round; CAPACITY]), Ok(CAPACITY));
+            let mut byte = [0];
+            assert_eq!(client.read(&mut byte, false), Ok(1));
+            assert_eq!(byte, [round]);
+            assert_eq!(server.read(&mut byte, false), Ok(1));
+            assert_eq!(byte, [round]);
+            client.release();
+            server.shutdown_read();
+            server.shutdown_write();
+            server.rearm();
+            assert_eq!(client.connect(), Err(ConnectError::Closing));
+            server.release();
+            server.rearm();
+            assert!(!server.accept_pending());
+        }
+    }
+
+    #[test]
+    fn reverse_connect_cannot_replace_an_accepted_stream() {
+        let (first, second) = (Page::empty(), Page::empty());
+        let client = Stream { own: &first, peer: &second };
+        let server = Stream { own: &second, peer: &first };
+        client.set_listening(true);
+        server.set_listening(true);
+        client.connect().unwrap();
+        client.write(b"q").unwrap();
+        assert!(server.accept());
+        assert_eq!(server.connect(), Err(ConnectError::AlreadyConnected));
+        assert_eq!(server.read(&mut [0], false), Ok(1));
+        server.release();
+        server.rearm();
+        assert_eq!(client.read(&mut [0], false), Ok(0));
+        client.release();
+        server.rearm();
+        client.connect().unwrap();
+        client.write(b"r").unwrap();
+        client.release();
+        assert!(server.accept());
+        let mut byte = [0];
+        assert_eq!(server.read(&mut byte, false), Ok(1));
+        assert_eq!(&byte, b"r");
+        assert_eq!(server.read(&mut byte, false), Ok(0));
     }
 
     #[test]

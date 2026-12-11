@@ -61,7 +61,10 @@ services select it for a connection to the configured peer IP and port.
 Connect, accept, poll/epoll, reads, writes and half-close operate on those
 pages. This profile has no inter-container Ethernet dispatcher. Loopback
 remains available for the Redis health command. Each pair of pages supports
-one connection over its lifetime.
+one live connection at a time. Once both endpoints close their last
+descriptor, the client can reconnect to the same listener. The services
+discard unread bytes before reusing the rings. A half-close keeps the
+connection allocated.
 
 In QEMU, two pairs of kernel services used identical addresses and port 6379.
 The Python image client wrote different values under the same Redis key.

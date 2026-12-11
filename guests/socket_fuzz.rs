@@ -513,6 +513,27 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).0, 0);
     assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
     assert_eq!(request(service, 0, [CLOSE, ep, 0, 0], &[]).0, 0);
+    // A client may reopen immediately while the server is still processing EOF.
+    let next = request(service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
+    let endpoint = Endpoint { outbound: Direction::SocketCall, own: &link::SOCKET_CALL[0], peer: &link::SOCKET_RETURN[0] };
+    let mut packet = [CONNECT, next, 0, 16].map(u64::to_le_bytes).concat();
+    packet.extend_from_slice(&address);
+    assert!(endpoint.send(&packet));
+    let mut frame = [0; link::channel::FRAME_CAPACITY];
+    let mut reply = [0; 8];
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(endpoint.receive(&mut reply), Received::Empty);
+    peer.release();
+    peer.rearm();
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(endpoint.receive(&mut reply), Received::Message(8));
+    assert_eq!(i64::from_le_bytes(reply), 0);
+    assert!(peer.accept());
+    assert_eq!(peer.write(b"NEXT"), Ok(4));
+    assert_eq!(request(service, 0, [READ, next, 0, 4], &[]), (4, b"NEXT".to_vec()));
+    assert_eq!(request(service, 0, [CLOSE, next, 0, 0], &[]).0, 0);
+    peer.release();
+    peer.set_listening(false);
 }
 
 fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
