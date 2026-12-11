@@ -7,6 +7,8 @@ mod ram_file;
 pub(crate) mod temporary_file;
 #[path = "named_pipe.rs"]
 mod named_pipe;
+const UNNAMED_FILE_BIT: u64 = 0o20000000;
+const O_TMPFILE: u64 = UNNAMED_FILE_BIT | 0o200000; // Linux also requires O_DIRECTORY.
 const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 2 };
 // A native Passenger launch used 72 temporary regular files and 84 blocks
 // during startup. Reserve room for two overlapping worker handshakes.
@@ -522,11 +524,38 @@ impl Files {
             self.fifo_peers(inode)[peer] || self.pipes[pipe].opened[peer] != h.pos as u64
     }
 
+    fn free_inode(&self) -> Option<usize> {
+        self.temporary.iter().enumerate().position(|(i, file)| file.name().is_empty()
+            && !self.handles.iter().flatten().flatten().any(|h| h.node == Node::Temporary(i)))
+    }
+
+    fn open_unnamed(&mut self, path: &[u8], flags: u64, mode: u32) -> i64 {
+        if flags & O_TMPFILE != O_TMPFILE || !matches!(flags & 3, 1 | 2)
+            || flags & !(O_TMPFILE | 3 | 0x80 | 0x8000 | 0x80000) != 0 { return -22; }
+        let directory = path.strip_suffix(b"/").unwrap_or(path);
+        if directory != b"/tmp" && Some(directory) != extra_mount() {
+            if mount_for_child(directory).is_none() { return -95; }
+            if !self.temporary_directories.iter().any(|d| d.matches(directory))
+                && self.package_directory(directory).is_none() { return -2; }
+        }
+        let Some(fd) = self.handles[self.process][..OPEN_FILES].iter().position(Option::is_none) else { return -24; };
+        let Some(description) = self.free_description() else { return -24; };
+        let Some(index) = self.free_inode() else { return -28; };
+        self.temporary[index] = temporary_file::TemporaryFile::empty();
+        self.temporary[index].mode = mode & !self.masks[self.process] & 0o777;
+        self.handles[self.process][fd] = Some(Open {
+            flock: 0, description, node: Node::Temporary(index), pos: 0,
+            status_flags: Open::status_flags(flags) | UNNAMED_FILE_BIT as u32, cloexec: flags & 0x80000 != 0,
+        });
+        (FILE_FD + fd as u64) as i64
+    }
+
     pub fn create_temp(&mut self, dir: u64, path: &[u8], flags: u64, mode: u32) -> Option<i64> {
         if TEMP_FILES == 0 || dir as u32 != AT_FDCWD { return None; }
         // Legacy x86-64 open/openat ignores these unassigned bits. They
         // confer no access rights and must not survive in F_GETFL.
         let flags = flags & !0x28;
+        if flags & UNNAMED_FILE_BIT != 0 { return Some(self.open_unnamed(path, flags, mode)); }
         let key = Self::writable_file_key(path)?;
         let name = key.strip_prefix(b"/tmp/").or_else(|| key.strip_prefix(b"/run/")).unwrap_or(&key[1..]);
         if name.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b"..")) { return None; }
@@ -548,8 +577,7 @@ impl Files {
             if flags & O_TRUNC != 0 { self.temporary[i].clear_contents(&mut self.blocks); }
             i
         } else {
-            let Some(i) = self.temporary.iter().enumerate().position(|(i, file)| file.name().is_empty()
-                && !self.handles.iter().flatten().flatten().any(|h| h.node == Node::Temporary(i))) else { return Some(-28) };
+            let Some(i) = self.free_inode() else { return Some(-28) };
             if let Err(e) = self.temporary[i].create(&mut self.blocks, key, mode & !self.masks[self.process] & 0o777) { return Some(e); }
             i
         };
@@ -1320,6 +1348,7 @@ impl Files {
                 let file = &self.temporary[i];
                 let kind = if file.fifo.is_some() { 0o010000 } else { 0o100000 };
                 let result = Self::owned_stat(out, node.inode(), kind | file.mode, file.len() as u64);
+                if file.name().is_empty() { out[16..24].fill(0); }
                 out[88..96].copy_from_slice(&file.modified[0].to_ne_bytes());
                 out[96..104].copy_from_slice(&file.modified[1].to_ne_bytes());
                 return result;
@@ -1545,6 +1574,31 @@ fn nested_configuration_can_be_created_truncated_and_reopened() {
     assert_eq!(files.read(reader, &mut [0; 4]), Ok(4));
     assert_eq!(files.create_temp(cwd, path, flags, 0o600), Some(fd + 1));
     assert_eq!(files.read(reader, &mut [0]), Ok(0));
+}
+
+#[test]
+fn unnamed_tmpfs_files_are_independent_and_reusable() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    let flags = O_TMPFILE | 2 | 0x80000;
+    let first = u64::try_from(files.create_temp(cwd, b"/tmp/", flags, 0o600).unwrap()).unwrap();
+    let second = u64::try_from(files.create_temp(cwd, b"/tmp", flags, 0o600).unwrap()).unwrap();
+    let mut stat = [0; 144];
+    assert_eq!(files.stat(first, b"", AT_EMPTY_PATH, &mut stat), 0);
+    assert_eq!(&stat[16..24], &[0; 8]);
+    assert_eq!(files.write(first, b"first"), Ok(5));
+    assert_eq!(files.read(second, &mut [0]), Ok(0));
+    assert_eq!(files.seek(first, 0, 0), 0);
+    let mut data = [0; 5];
+    assert_eq!(files.read(first, &mut data), Ok(5));
+    assert_eq!(&data, b"first");
+    assert_eq!(files.close(first), 0);
+    assert_eq!(files.close(second), 0);
+    for _ in 0..=TEMP_FILES {
+        let fd = files.create_temp(cwd, b"/tmp", flags, 0o600).unwrap();
+        assert_eq!(files.close(u64::try_from(fd).unwrap()), 0);
+    }
 }
 
 #[test]
