@@ -1016,6 +1016,20 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
 }
 
 #[test]
+fn configured_exec_program_loads_in_its_own_vm() {
+    if !channel::EXEC_CHILD { return; }
+    static BANK: memory::LinuxPages = memory::LinuxPages::new();
+    static CHILD: Ram = Ram::with_linux_pages(&BANK);
+    let (_, elf) = memory::workload::FILES.iter()
+        .find(|(name, _)| *name == channel::EXEC_CHILD_PATH)
+        .expect("configured exec program must be packaged");
+    let role = channel::Role::ExecChild;
+    let mut ept = Ept::new();
+    ept.init(&CHILD, role, elf).expect("load configured exec program");
+    ept.check_isolation(&CHILD, role);
+}
+
+#[test]
 fn passenger_core_has_a_guarded_trap_stack_for_each_admitted_thread() {
     if channel::CORE_THREADS == 1 { return; }
     static BANK: memory::LinuxPages = memory::LinuxPages::new();
