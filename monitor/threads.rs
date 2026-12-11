@@ -49,6 +49,9 @@ impl SignalStack {
         0
     }
 }
+const SIGTERM: u64 = 15;
+const TERM_MASK: u64 = 1 << (SIGTERM - 1);
+const SIGINFO_BYTES: usize = 128;
 const SIGUSR1: u64 = 10;
 const USR1_MASK: u64 = 1 << (SIGUSR1 - 1);
 struct SignalDelivery {
@@ -64,6 +67,8 @@ struct SignalReturn {
 static HELPERS: thread_pool::ThreadPool = thread_pool::ThreadPool::new(super::channel::THREAD_POOL_MASK);
 
 struct Thread {
+    term_wait: Option<usize>, // Optional siginfo address, zero when the caller discards it.
+    pending_term: Option<u32>, // Sending process ID for SI_TKILL.
     pending_signal: Option<SignalDelivery>,
     signal_return: Option<SignalReturn>,
     signal_stack: SignalStack,
@@ -77,7 +82,7 @@ struct Thread {
 impl Thread {
     const fn empty() -> Self {
         Self {
-            pending_signal: None, signal_return: None,
+            term_wait: None, pending_term: None, pending_signal: None, signal_return: None,
             signal_stack: SignalStack::DISABLED,
             id: 0,
             wait: None, wait_child: None,
@@ -207,7 +212,7 @@ impl Threads {
             ForkTarget::First => &mailbox.own.fork_generation,
         };
         if self.children.start(target.wait_slot(), pid as i32).is_none() { return Some(EAGAIN); }
-        child.slots[0] = Thread { pending_signal: None, signal_return: None, signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
+        child.slots[0] = Thread { term_wait: None, pending_term: None, pending_signal: None, signal_return: None, signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
             syscall };
         if let ForkTarget::Worker(_) = target {
             child.pending_inheritance = Some((endpoint, pid));
@@ -420,6 +425,19 @@ impl Threads {
             *regs = t.regs.clone();
             *generation = t.id;
         }
+        if let Some(dst) = t.term_wait {
+            let Some(pid) = t.pending_term.take() else { return Some(false); };
+            t.term_wait = None;
+            regs.gpr[0] = SIGTERM;
+            if dst != 0 {
+                let mut info = [0u8; SIGINFO_BYTES];
+                info[..4].copy_from_slice(&(SIGTERM as u32).to_le_bytes());
+                info[8..12].copy_from_slice(&(-6i32).to_le_bytes()); // SI_TKILL
+                info[16..20].copy_from_slice(&pid.to_le_bytes());
+                info[20..24].copy_from_slice(&super::shim_syscalls::USER_ID.to_le_bytes());
+                if !ram.user_range(dst, info.len(), true) || !ram.write(dst, &info) { regs.gpr[0] = EFAULT; }
+            }
+        }
         if let Some(w) = t.wait {
             let Some((clock, end)) = w.deadline else {
                 return Some(false);
@@ -490,6 +508,25 @@ impl Threads {
         let g = &regs.gpr;
         let (a, b, c, d, e, f) = (g[5], g[4], g[3], g[9], g[7], g[8]);
         Some(match g[0] {
+            // The database peer waits indefinitely for its own shutdown signal.
+            128 if core::ptr::eq(ram.mailboxes(), &super::memory::PEER_MAILBOXES) => {
+                if d != 8 { return Some(EINVAL); }
+                if !ram.user_range(a as usize, 8, false)
+                    || b != 0 && !ram.user_range(b as usize, SIGINFO_BYTES, true) { return Some(EFAULT); }
+                if c != 0 || read64(ram, a as usize) & TERM_MASK == 0 { return Some((-95i64) as u64); }
+                self.slots[self.active].term_wait = Some(b as usize);
+                0
+            }
+            234 if c == SIGTERM && core::ptr::eq(ram.mailboxes(), &super::memory::PEER_MAILBOXES) => {
+                let pid = read64(ram, super::memory::process_ids_slot(self.active)) as u32;
+                let Some(slot) = self.slots.iter().position(|t| b != 0 && u64::from(t.id) == b && a == u64::from(pid))
+                    else { return Some((-3i64) as u64); };
+                if self.slots[slot].term_wait.is_none() && read64(ram, super::memory::signal_mask_slot(slot)) & TERM_MASK == 0 {
+                    return Some((-95i64) as u64);
+                }
+                self.slots[slot].pending_term = Some(pid);
+                0
+            }
             // Passenger interrupts the two helper threads observing a spawn.
             // Only a same-group, non-restarting, one-argument signal is supported.
             234 if self.slots[0].syscall.endpoint_slot() == super::channel::core_thread_mailbox(0)
@@ -581,7 +618,7 @@ impl Threads {
                 let mask = read64(ram, super::memory::signal_mask_slot(self.active));
                 ram.write(super::memory::signal_mask_slot(i), &mask.to_ne_bytes()).then_some(())?;
                 self.slots[i] = Thread {
-                    pending_signal: None, signal_return: None,
+                    term_wait: None, pending_term: None, pending_signal: None, signal_return: None,
                     signal_stack: SignalStack::DISABLED,
                     id,
                     wait: None, wait_child: None,
@@ -847,4 +884,49 @@ fn leader_exec_retires_sibling_futex_wait_and_preserves_the_leader() {
     assert!(group.retire_exec_siblings());
     assert_eq!(group.live_mask(), 1);
     assert!(group.slots[1].wait.is_none());
+}
+
+#[test]
+fn peer_wait_consumes_only_its_targeted_shutdown_signal() {
+    use super::memory::{Ept, LinuxPages, PEER_MAILBOXES, STACK_TOP};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: Ram = Ram::with_test_bank(&HIGH, super::memory::workload::FILES, &PEER_MAILBOXES);
+    Ept::new().init(&RAM, super::channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    let set = STACK_TOP - 512;
+    let info = set + 16;
+    assert!(RAM.write(set, &TERM_MASK.to_le_bytes()));
+    assert!(RAM.write(super::memory::process_ids_slot(0), &1u64.to_le_bytes()));
+    assert!(RAM.write(super::memory::signal_mask_slot(0), &TERM_MASK.to_le_bytes()));
+    for send_first in [false, true] {
+        let mut group = Threads::with_mailboxes(0, 1, &PEER_MAILBOXES);
+        let mut regs = Registers::new();
+        let mut generation = 1;
+        let send = |group: &mut Threads, tid| {
+            let mut r = Registers::new();
+            r.gpr[0] = 234;
+            r.gpr[5] = 1;
+            r.gpr[4] = tid;
+            r.gpr[3] = SIGTERM;
+            group.call(&RAM, &mut r)
+        };
+        assert_eq!(send(&mut group, 2), Some((-3i64) as u64));
+        if send_first { assert_eq!(send(&mut group, 1), Some(0)); }
+        regs.gpr[0] = 128;
+        regs.gpr[5] = set as u64;
+        regs.gpr[4] = info as u64;
+        regs.gpr[9] = 8;
+        assert_eq!(group.call(&RAM, &mut regs), Some(0));
+        if !send_first {
+            assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(false));
+            assert_eq!(send(&mut group, 1), Some(0));
+        }
+        assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
+        assert_eq!(regs.gpr[0], SIGTERM);
+        let mut bytes = [0; SIGINFO_BYTES];
+        assert!(RAM.read(info, &mut bytes));
+        assert_eq!(&bytes[0..4], &(SIGTERM as u32).to_le_bytes());
+        assert_eq!(&bytes[8..12], &(-6i32).to_le_bytes());
+        assert_eq!(&bytes[16..20], &1u32.to_le_bytes());
+        assert_eq!(&bytes[20..24], &super::shim_syscalls::USER_ID.to_le_bytes());
+    }
 }
