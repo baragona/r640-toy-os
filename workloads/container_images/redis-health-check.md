@@ -61,6 +61,13 @@ pages. This profile has no inter-container Ethernet dispatcher. Loopback
 remains available for the Redis health command. Each pair of pages supports
 one connection over its lifetime.
 
+In QEMU, two pairs of kernel services used identical addresses and port 6379.
+The Python image client wrote different values under the same Redis key.
+After the first pair exited, a fresh client read the second pair's own value
+over its surviving grant. Linux provided the application syscalls for this
+test. The guest-kernel socket ABI test also checks the payload byte counts
+and peer addresses at both ends.
+
 In this profile the manager uses ATTACH_SERVICE_VM with a container handle
 and an unstarted kernel namespace. The monitor checks that both use the same
 mailbox bank. STOP_CONTAINER requests retirement of every vCPU owned by that
