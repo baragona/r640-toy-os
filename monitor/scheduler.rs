@@ -1363,11 +1363,10 @@ fn step(
                                 Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
                                 Ok(()) => {}
                             }
-                            let image = ram.image_files().iter().find(|(name, _)| name == path)?.1;
-                            if !image.starts_with(b"\x7fELF") {
-                                cpu.regs.gpr[0] = (-8i64) as u64;
-                                return Some(true);
-                            }
+                            let (index, image) = match args.executable(peer_image::EXECUTABLES, ram.image_files(), index) {
+                                Ok(target) => target,
+                                Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
+                            };
                             let mut ids = [0; 8];
                             ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
                             let ids = u64::from_le_bytes(ids);

@@ -38,6 +38,42 @@ impl Arguments {
             used: 0, filename_offset: 0, session: [0; 8] }
     }
 
+    /// Resolve immutable script headers entirely within the selected container image.
+    pub fn executable<'a>(&mut self, paths: &[&str], files: &[(&str, &'a [u8])], mut index: usize)
+        -> Result<(usize, &'a [u8]), i32>
+    {
+        for depth in 0..=4 {
+            let path = *paths.get(index).ok_or(2)?;
+            let data = files.iter().find(|(name, _)| *name == path).ok_or(2)?.1;
+            if data.starts_with(b"\x7fELF") { return Ok((index, data)); }
+            let header = data.strip_prefix(b"#!").ok_or(8)?;
+            let line_end = header.iter().take(254).position(|&c| c == b'\n')
+                .or_else(|| (header.len() < 254).then_some(header.len())).ok_or(8)?;
+            if depth == 4 { return Err(40); }
+            let line = core::str::from_utf8(&header[..line_end]).map_err(|_| 8)?.trim_matches([' ', '\t']);
+            if line.as_bytes().contains(&0) { return Err(8); }
+            let (interpreter, option) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+            if !interpreter.starts_with('/') { return Err(8); }
+            index = paths.iter().position(|&p| p == interpreter).ok_or(2)?;
+            let option = option.trim_start_matches([' ', '\t']);
+            let prefix = [interpreter, option, path];
+            let count = if option.is_empty() { 2 } else { 3 };
+            let skip = usize::from(self.counts[0] != 0);
+            let end = self.counts.iter().sum::<usize>();
+            if end - skip + count > self.offsets.len() { return Err(7); }
+            self.offsets.copy_within(skip..end, count);
+            for (i, arg) in prefix.into_iter().filter(|s| !s.is_empty()).enumerate() {
+                let next = self.used.checked_add(arg.len()).ok_or(7)?;
+                self.strings.get_mut(self.used..next).ok_or(7)?.copy_from_slice(arg.as_bytes());
+                *self.strings.get_mut(next).ok_or(7)? = 0;
+                self.offsets[i] = self.used;
+                self.used = next + 1;
+            }
+            self.counts[0] = self.counts[0] - skip + count;
+        }
+        Err(40)
+    }
+
     pub fn capture(&mut self, source: &Ram, allowed: &[u8], path: usize, vectors: [usize; 2]) -> Result<(), i32> {
         for (i, expected) in allowed.iter().copied().chain([0]).enumerate() {
             let mut byte = [0];
@@ -209,4 +245,17 @@ fn manager_launch_copies_empty_arguments_and_rejects_invalid_vectors() {
         assert_eq!(args.capture_launch(source, 0, b"/tool"), Err(7));
     }
     assert_eq!(args.capture_launch(source, usize::MAX, b"/tool"), Err(14));
+}
+
+#[test]
+fn script_exec_preserves_tail_and_environment_through_nested_headers() {
+    let paths = ["/script", "/env", "/tool"];
+    let files: [(&str, &[u8]); 3] = [("/script", b"#!/env bash\n"), ("/env", b"#!/tool a b\n"), ("/tool", b"\x7fELF")];
+    let mut args = Arguments::new();
+    args.capture_image_launch(b"\x03\x01ignored\0\0last\0K=V\0", b"/script").unwrap();
+    assert_eq!(args.executable(&paths, &files, 0).unwrap().0, 2);
+    assert_eq!(args.counts, [7, 1]);
+    for (i, expected) in ["/tool", "a b", "/env", "bash", "/script", "", "last", "K=V"].iter().enumerate() {
+        assert_eq!(args.strings[args.offsets[i]..].split(|&c| c == 0).next(), Some(expected.as_bytes()));
+    }
 }
