@@ -98,11 +98,16 @@ if not cwd.startswith("/") or "\0" in cwd or len(cwd.encode()) >= 256 or ".." in
     raise ValueError("invalid image working directory")
 cwd = "/" + "/".join(part for part in cwd.split("/") if part not in ("", "."))
 tree = [(name, i) for i, (name, _) in enumerate(rows)]
-if cwd != "/":
-    if any(cwd == name or cwd.startswith(name + "/") for name, _ in rows):
-        raise ValueError("image working directory crosses a packaged file")
-    if not any(name.startswith(cwd + "/") for name, _ in rows):
-        tree.append((cwd + "/", 0))
+directory_file = root / "directories.list"
+directories = set(directory_file.read_text().splitlines()) if directory_file.exists() else set()
+directories.add(cwd)
+for directory in sorted(directories - {"/"}):
+    if not directory.startswith("/") or any(part in ("", ".", "..") for part in directory[1:].split("/")):
+        raise ValueError("invalid packaged directory")
+    if any(directory == name or directory.startswith(name + "/") for name, _ in rows):
+        raise ValueError("image directory crosses a packaged file")
+    if not any(name.startswith(directory + "/") for name, _ in rows):
+        tree.append((directory + "/", 0))
 tree.sort()
 output.write_text("pub const LAUNCH_PACKET: &[u8] = &[" + ",".join(map(str, launch_packet)) + "];\n" +
     "pub const EXECUTABLE_PATH: &[u8] = &[" + ",".join(map(str, executable_path)) + "];\n" +

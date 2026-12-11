@@ -53,13 +53,17 @@ def package(bundle, destination, paths, executable=None, argv=None):
                 command = [interpreter, *(field.decode() for field in fields[1:]), executable, *command[1:]]
                 executable = interpreter
             program = Path(executable).name
-            if program in {"files.list", "working-directory", "content.tmp", "service-hosts", "container-exec.argv"} or (
+            if program in {"files.list", "working-directory", "content.tmp", "service-hosts", "container-exec.argv", "directories.list"} or (
                     len(program) == 64 and all(c in "0123456789abcdef" for c in program)):
                 raise ValueError("executable name collides with package metadata")
+        directories = []
         with (out / "files.list").open("w") as manifest:
             for path in sorted(set(paths)):
                 if any(char.isspace() for char in path):
                     raise ValueError(f"files.list cannot encode {path!r}")
+                if fs.resolve(path).isdir():
+                    directories.append(path)
+                    continue
                 with fs.open(path) as source, (out / "content.tmp").open("wb") as target:
                     shutil.copyfileobj(source, target)
                 with (out / "content.tmp").open("rb") as content:
@@ -68,6 +72,8 @@ def package(bundle, destination, paths, executable=None, argv=None):
                 if path == executable:
                     program_digest = digest
                 manifest.write(f"{path} {digest}\n")
+        if directories:
+            write_launch_vector(out / "directories.list", directories)
         if executable is not None:
             (out / program).hardlink_to(out / program_digest)
             (out / (program + ".path")).write_text(executable)

@@ -14,7 +14,7 @@ class ImageFiles:
                 raise ValueError(f"invalid archive member {member.name!r}")
             self.members[name.parts] = member
 
-    def open(self, path):
+    def resolve(self, path):
         path = PurePosixPath(path)
         if not path.is_absolute():
             raise ValueError("guest path must be absolute")
@@ -43,6 +43,12 @@ class ImageFiles:
             elif pending and not member.isdir():
                 raise NotADirectoryError(member.name)
         member = self.members.get(tuple(resolved))
-        if member is None or not member.isfile():
+        if member is None:
+            raise FileNotFoundError(str(path))
+        return member
+
+    def open(self, path):
+        member = self.resolve(path)
+        if not member.isfile():
             raise ValueError(f"expected a regular image file at {path}")
         return self.archive.extractfile(member)
