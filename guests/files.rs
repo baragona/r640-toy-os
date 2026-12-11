@@ -10,7 +10,7 @@ mod named_pipe;
 const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 2 };
 // A native Passenger launch used 72 temporary regular files and 84 blocks
 // during startup. Reserve room for two overlapping worker handshakes.
-const TEMP_FILES: usize = if crate::link::channel::WORKER_VMS != 0 { 144 } else if crate::link::channel::PREFORK || crate::link::channel::CONTAINER_PROCESS { 24 } else { 0 };
+const TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() { 192 } else if crate::link::channel::WORKER_VMS != 0 { 144 } else if crate::link::channel::PREFORK || crate::link::channel::CONTAINER_PROCESS { 24 } else { 0 };
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
 // The builder passes a mount only to its owning service kernel.
@@ -1870,4 +1870,22 @@ fn configured_mount_keeps_its_own_directory_entries() {
     let n = files.entries(fd, &mut entries).unwrap();
     assert!(entries[..n].windows(7).any(|s| s == b"nested\0"));
     assert!(!entries[..n].windows(7).any(|s| s == b"record\0"));
+}
+
+#[test]
+fn mounted_service_can_create_and_reopen_its_startup_files() {
+    let Some(root) = extra_mount() else { return; };
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    let paths: Vec<_> = (0..192).map(|i| [root, format!("/file-{i}").as_bytes()].concat()).collect();
+    for path in &paths {
+        let fd = files.create_temp(cwd, path, 0xc2, 0o600).unwrap();
+        assert!(fd >= 0, "create returned {fd}");
+        assert_eq!(files.close(fd as u64), 0);
+    }
+    for path in paths.iter().rev() {
+        let fd = files.create_temp(cwd, path, 0, 0).unwrap();
+        assert!(fd >= 0);
+        assert_eq!(files.close(fd as u64), 0);
+    }
 }

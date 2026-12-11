@@ -1140,12 +1140,17 @@ impl Ept {
                 ram.write(base + 4, &(context as u64).to_le_bytes()).then_some(())?;
             }
         }
+        let mount_path = if core::ptr::eq(ram.mailboxes(), &PRIMARY_MAILBOXES) {
+            option_env!("WORKLOAD_TMPFS_PATH")
+        } else { option_env!("PEER_TMPFS_PATH") };
         let stack_size = match role {
             role if role.linux_abi() => LINUX_STACK_BYTES,
             // The prefork kernel keeps four temporary file buffers and their
             // initialization space on its private stack.
             // Includes the core and watchdog event descriptors and per-thread pending I/O.
             Role::Kernel if super::channel::WORKER_VMS != 0 => WORKER_KERNEL_STACK_BYTES,
+            // The mounted inode table and its constructor coexist during service startup.
+            Role::Kernel if mount_path.is_some_and(|path| !path.is_empty()) => 224 * 1024,
             Role::Kernel if super::channel::CORE_THREADS > 1 => 232 * 1024,
             Role::Kernel if super::channel::PREFORK || super::channel::CONTAINER_PROCESS => 160 * 1024,
             Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O

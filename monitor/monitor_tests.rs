@@ -1033,6 +1033,12 @@ fn peer_kernel_writable_segments_have_private_backing() {
         table.init(ram, role, image).expect("kernel ELF load");
         table.check_isolation(ram, role);
     }
+    if channel::WORKER_VMS == 0 {
+        let probe = STACK_TOP - 224 * 1024;
+        for (table, mount) in tables.iter().zip([option_env!("WORKLOAD_TMPFS_PATH"), option_env!("PEER_TMPFS_PATH")]) {
+            assert_eq!(table.permissions(probe), if mount.is_some_and(|p| !p.is_empty()) { 3 } else { 0 });
+        }
+    }
     // The same socket slot names separate request, reply and timer state in each service.
     let first = MAIN.mailboxes().socket_endpoint(0).unwrap();
     let second = PEER.mailboxes().socket_endpoint(0).unwrap();
