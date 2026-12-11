@@ -64,12 +64,13 @@ pub struct TemporaryFile {
     pub fifo: Option<usize>,
     pub write_lock_owner: Option<u8>,
     head: usize,
+    last_written: usize,
     length: usize,
     pub modified: [i64; 2],
 }
 impl TemporaryFile {
     pub const fn empty() -> Self {
-        Self { name: [0; 192], name_len: 0, mode: 0, fifo: None, write_lock_owner: None, head: NONE, length: 0, modified: [0; 2] }
+        Self { name: [0; 192], name_len: 0, mode: 0, fifo: None, write_lock_owner: None, head: NONE, last_written: NONE, length: 0, modified: [0; 2] }
     }
     pub fn create<const N: usize>(&mut self, pool: &mut Blocks<N>, name: &[u8], mode: u32) -> Result<(), i64> {
         if name.is_empty() || name.len() > self.name.len() { return Err(-36); }
@@ -94,6 +95,7 @@ impl TemporaryFile {
     }
     // Links are ordered by logical block number, so truncation drops a suffix.
     fn release_from<const N: usize>(&mut self, pool: &mut Blocks<N>, first: usize) {
+        self.last_written = NONE;
         let mut index = self.head;
         let mut previous = NONE;
         while index != NONE && pool.data[index].logical.load(Relaxed) < first {
@@ -165,20 +167,33 @@ impl TemporaryFile {
     fn reserve<const N: usize>(&mut self, pool: &mut Blocks<N>, start: usize, end: usize,
         mut visit: impl FnMut(usize, &Block)) -> Result<(), i64> {
         let range = start / BLOCK..end.div_ceil(BLOCK);
-        let mut needed = range.len();
-        let mut index = self.head;
-        while index != NONE && pool.data[index].logical.load(Relaxed) < range.end {
-            if range.contains(&pool.data[index].logical.load(Relaxed)) { needed -= 1; }
-            index = pool.data[index].next.load(Relaxed);
-        }
-        if needed > pool.available { return Err(-28); }
-
+        // Consecutive small writes often revisit the same block. Only skip
+        // a cached block when it strictly precedes the first requested one.
         let mut previous = NONE;
         let mut current = self.head;
+        if self.last_written != NONE {
+            let cached = &pool.data[self.last_written];
+            let logical = cached.logical.load(Relaxed);
+            if logical < range.start {
+                previous = self.last_written;
+                current = cached.next.load(Relaxed);
+            } else if logical == range.start {
+                // The first iteration reuses this block, so needs no predecessor.
+                current = self.last_written;
+            }
+        }
         while current != NONE && pool.data[current].logical.load(Relaxed) < range.start {
             previous = current;
             current = pool.data[current].next.load(Relaxed);
         }
+        let mut needed = range.len();
+        let mut index = current;
+        while index != NONE && pool.data[index].logical.load(Relaxed) < range.end {
+            needed -= 1;
+            index = pool.data[index].next.load(Relaxed);
+        }
+        if needed > pool.available { return Err(-28); }
+
         for logical in range {
             if current == NONE || pool.data[current].logical.load(Relaxed) != logical {
                 let free = pool.take(logical, current);
@@ -189,6 +204,7 @@ impl TemporaryFile {
             previous = current;
             current = pool.data[current].next.load(Relaxed);
         }
+        self.last_written = previous;
         self.length = self.length.max(end);
         Ok(())
     }
@@ -226,6 +242,12 @@ fn truncate_releases_blocks_and_regrowth_reads_zeroes() {
     assert_eq!(file.read(&pool, 0, &mut bytes), bytes.len());
     assert_eq!(bytes[0], 7);
     assert!(bytes[1..].iter().all(|&b| b == 0));
+    // The old last block now belongs to the other file. A write to the
+    // original logical offset must allocate again, even after sparse regrowth.
+    assert_eq!(file.write(&mut pool, BLOCK, &[3]), Err(-28));
+    let mut preserved = [0];
+    assert_eq!(other.read(&pool, 0, &mut preserved), 1);
+    assert_eq!(preserved, [9]);
     assert_eq!(file.resize(&mut pool, usize::MAX), Err(-27));
     assert_eq!(file.len(), bytes.len());
 }
