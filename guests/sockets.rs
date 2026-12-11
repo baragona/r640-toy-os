@@ -677,6 +677,10 @@ impl<'a> Sockets<'a> {
         }
         let p = &self.call[..self.call_len];
         let (nr, fd, b, c) = (word(p, 0)?, word(p, 1)?, word(p, 2)?, word(p, 3)?);
+        // Use the same descriptor lookup and status flags as F_SETFL.
+        let (nr, b, c) = if nr == IOCTL && b == FIONBIO {
+            (FCNTL, 4, if c != 0 { SOCK_NONBLOCK } else { 0 })
+        } else { (nr, b, c) };
         // The service has no automounts. Linux accepts this lookup flag on fstatat.
         const AT_NO_AUTOMOUNT: u64 = 0x800;
         let c = if nr == NEWFSTATAT { c & !AT_NO_AUTOMOUNT } else { c };

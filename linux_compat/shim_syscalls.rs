@@ -182,25 +182,22 @@ pub fn signal_mask(how: u64, input: u64, output: u64, size: u64, thread: &mut Th
 // x86-64 Linux syscall numbers handled inside the guest shim.
 pub const RT_SIGACTION: u64 = 13;
 pub const RT_SIGPROCMASK: u64 = 14;
-const GETPID: u64 = 39;
-const GETPPID: u64 = 110;
-const GETUID: u64 = 102;
-const GETGID: u64 = 104;
-const GETEUID: u64 = 107;
-const GETEGID: u64 = 108;
-const GETGROUPS: u64 = 115;
-const SETRESUID: u64 = 117;
-const SETRESGID: u64 = 119;
-const GETTID: u64 = 186;
-const SET_TID_ADDRESS: u64 = 218;
+pub(super) const GETPID: u64 = 39;
+pub(super) const GETPPID: u64 = 110;
+pub(super) const GETUID: u64 = 102;
+pub(super) const GETGID: u64 = 104;
+pub(super) const GETEUID: u64 = 107;
+pub(super) const GETEGID: u64 = 108;
+pub(super) const GETGROUPS: u64 = 115;
+pub(super) const SETRESUID: u64 = 117;
+pub(super) const SETRESGID: u64 = 119;
+pub(super) const GETTID: u64 = 186;
+pub(super) const SET_TID_ADDRESS: u64 = 218;
 
 pub const USER_ID: u32 = 65534;
-pub fn handles_syscall(nr: u64) -> bool {
-    matches!(nr,
-        TIME | GETTIMEOFDAY | CLOCK_GETTIME | CLOCK_GETRES | RT_SIGACTION | RT_SIGPROCMASK
-        | GETPID | GETPPID | GETTID | SET_TID_ADDRESS
-        | GETUID | GETGID | GETEUID | GETEGID | GETGROUPS | SETRESUID | SETRESGID
-    )
+#[cfg(test)]
+fn handles_syscall(nr: u64) -> bool {
+    super::linux_syscalls::route(nr) == super::linux_syscalls::Route::Shim
 }
 
 pub fn process_identity(arg: u64, effective: u32, saved: u32, nr: u64, thread: &mut ThreadContext) -> i64 {

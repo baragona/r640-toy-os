@@ -91,20 +91,22 @@ fn marshal_iovecs(ram: &Ram, vectors: usize, count: usize, op: u64,
     Ok((first, used))
 }
 
-// Every argument form of a listed call must preserve guest mappings and JIT
-// state. Copy validation and reply delivery both run under the Linux VM lock.
-pub fn can_run_with_peers(nr: u64) -> bool {
-    matches!(
-        nr,
-        READ | WRITE
-            | WRITEV
-            | SENDTO
-            | RECVFROM
-            | POLL
-            | EPOLL_CTL
-            | EPOLL_PWAIT
-            | EPOLL_CREATE1
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route { Shim, Concurrent, Exclusive }
+
+// Classify the original ABI number before decoding guest arguments. Only
+// calls that preserve mappings and JIT state for every argument may run
+// concurrently. New calls and failed shim reflections require a rendezvous.
+pub fn route(nr: u64) -> Route {
+    use super::shim_syscalls::*;
+    match nr {
+        TIME | GETTIMEOFDAY | CLOCK_GETTIME | CLOCK_GETRES | RT_SIGACTION | RT_SIGPROCMASK
+        | GETPID | GETPPID | GETTID | SET_TID_ADDRESS
+        | GETUID | GETGID | GETEUID | GETEGID | GETGROUPS | SETRESUID | SETRESGID => Route::Shim,
+        READ | WRITE | WRITEV | SENDTO | RECVFROM | POLL | EPOLL_CTL | EPOLL_PWAIT
+        | EPOLL_CREATE1 => Route::Concurrent,
+        _ => Route::Exclusive,
+    }
 }
 
 // x86-64-v2 instructions use general registers or the XMM state saved by FXSAVE.
@@ -567,30 +569,11 @@ impl Process {
                     None
                 }
             }
-            // libuv toggles O_NONBLOCK through Linux FIONBIO.
-            16 if b == 0x5421 && !ram.user_range(c as usize, 4, false) => Some(14),
-            16 if b == 0x5421 => {
-                let mut value = [0; 4];
-                ram.read(c as usize, &mut value);
-                args = [
-                    FCNTL,
-                    a,
-                    4,
-                    if u32::from_ne_bytes(value) != 0 {
-                        SOCK_NONBLOCK
-                    } else {
-                        0
-                    },
-                ];
-                None
-            }
-            IOCTL if b == FIOASYNC => {
-                if !ram.user_range(c as usize, 4, false) { Some(14) } else {
-                    let mut enabled = [0; 4];
-                    ram.read(c as usize, &mut enabled);
-                    args = [IOCTL, a, FIOASYNC, u64::from(u32::from_ne_bytes(enabled) != 0)];
-                    None
-                }
+            IOCTL if matches!(b, FIONBIO | FIOASYNC) => {
+                let mut enabled = [0; 4];
+                copy_in(ram, c as usize, &mut enabled).map(|()| {
+                    args = [IOCTL, a, b, u64::from(u32::from_ne_bytes(enabled) != 0)];
+                }).err()
             }
             IOCTL => Some(25),
             FCNTL if matches!(b, 5 | 6) => {
@@ -1025,11 +1008,19 @@ mod tests {
     }
 
     #[test]
+    fn only_shim_handlers_are_reflected() {
+        let shim = [13, 14, 39, 96, 102, 104, 107, 108, 110, 115, 117, 119, 186, 201, 218, 228, 229];
+        for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
+            assert_eq!(route(nr) == Route::Shim, shim.contains(&nr), "syscall {nr}");
+        }
+    }
+
+    #[test]
     fn only_reviewed_syscalls_can_run_with_peers() {
         let allowed = [0, 1, 7, 20, 44, 45, 233, 281, 291];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
             assert_eq!(
-                can_run_with_peers(nr),
+                route(nr) == Route::Concurrent,
                 allowed.contains(&nr),
                 "syscall {nr}"
             );

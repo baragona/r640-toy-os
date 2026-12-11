@@ -1315,8 +1315,9 @@ fn step(
         && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
     // Reflection updates only this VMCS. Keep the translation permit until
     // instruction validation finishes; mapping changes still rendezvous.
-    let reflect = syscall_exit && ring3 && super::shim_syscalls::handles_syscall(cpu.regs.gpr[0]);
-    if reflect {
+    use super::linux_syscalls::{route, Route};
+    let syscall_route = syscall_exit.then(|| route(cpu.regs.gpr[0]));
+    if ring3 && syscall_route == Some(Route::Shim) {
         let rip = usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?;
         if threads.wait(|_| ram.is_syscall(rip)) { return vmx::reflect_invalid_opcode(); }
     }
@@ -1325,7 +1326,7 @@ fn step(
     // Check the exiting incarnation after the rendezvous, before using its RAM.
     let concurrent_worker = matches!(role, Role::Worker(_)) && channel::WORKER_VCPUS > 1;
     let stop_worker = concurrent_worker && (reason == 0 || reason == 48);
-    let stop_for_syscall = syscall_exit && !super::linux_syscalls::can_run_with_peers(cpu.regs.gpr[0]);
+    let stop_for_syscall = syscall_route.is_some_and(|r| r != Route::Concurrent);
     let mut peers = 0;
     let _exclusive = (role.linux_abi() && (stop_worker || stop_for_syscall || reason == 48)).then(|| {
         translations.stop(|mask| {
@@ -1350,7 +1351,7 @@ fn step(
             &(u32::from_le_bytes(bytes) | peers as u32).to_le_bytes(),
         );
     }
-    if syscall_exit && ring3 && !reflect {
+    if syscall_exit && ring3 && syscall_route != Some(Route::Shim) {
         let rip = usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?;
         if threads.wait(|_| ram.is_syscall(rip)) {
             let next = rip.checked_add(2)? as u64;

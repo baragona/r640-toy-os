@@ -12,6 +12,7 @@ pub const DUP2: u64 = 33;
 pub const CLOSE: u64 = 3;
 pub const FCNTL: u64 = 72;
 pub const IOCTL: u64 = 16;
+pub const FIONBIO: u64 = 0x5421;
 pub const FIOASYNC: u64 = 0x5452;
 pub const F_SETOWN: u64 = 8;
 pub const F_GETOWN: u64 = 9;

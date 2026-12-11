@@ -144,6 +144,12 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(writer.receive(&mut reply), Received::Message(8));
     assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), 1);
     assert_eq!(request(service, 0, [READ, accepted as u64, 0, 1], &[]), (1, vec![7]));
+    for enabled in [1, 0] {
+        assert_eq!(request(service, 2, [IOCTL, client, FIONBIO, enabled], &[]).0, 0);
+        let flags = request(service, 2, [FCNTL, client, 3, 0], &[]).0;
+        assert!(flags >= 0);
+        assert_eq!(flags as u64 & SOCK_NONBLOCK, enabled * SOCK_NONBLOCK);
+    }
     // Nginx uses an edge-triggered, nonblocking upstream. A short write
     // must produce a new writable edge once Passenger consumes some bytes.
     assert_eq!(request(service, 2, [FCNTL, client, 4, SOCK_NONBLOCK], &[]).0, 0);
