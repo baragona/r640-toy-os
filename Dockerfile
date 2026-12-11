@@ -66,6 +66,9 @@ RUN --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target
     for socket_mode in httpd dropbearmulti; do \
         LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
+    if [ "$LINUX_MODE" = container ]; then \
+        rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \
+    fi && \
     TMPDIR=/run/monitor-tests rustc --edition=2021 -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes $peer_test --test monitor/monitor_tests.rs -o /run/monitor-tests/check && RUST_MIN_STACK=16777216 /run/monitor-tests/check && rm /run/monitor-tests/check && \
     cargo clippy --locked --release --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks -D clippy::missing_safety_doc -D clippy::multiple_unsafe_ops_per_block && \
     cargo build --locked --release --target x86_64-unknown-uefi && \

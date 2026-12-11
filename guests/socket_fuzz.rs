@@ -640,6 +640,17 @@ fn socket_packets_and_ethernet_frames() {
         assert!(server >= 0);
         assert_eq!(request(&mut service, 0, [abi::CLOSE, server as u64, 0, 0], &[]).0, 0);
     }
+    if link::channel::CONTAINER_PROCESS {
+        let exec = link::channel::exec_thread_mailbox(0);
+        link::SOCKET_CALL[exec].file_table.store(exec as u8, Relaxed);
+        let socket = [abi::SOCKET, 2, 1, 6];
+        let fd = request(&mut service, exec, socket, &[]).0;
+        assert!(fd >= 0);
+        // This process exits with its socket open. Its successor gets a fresh table.
+        link::SOCKET_CALL[exec].exited_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(&mut service, exec, socket, &[]).0, fd);
+        assert_eq!(request(&mut service, exec, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
+    }
     blocking_pipe_read_waits_for_data(&mut service);
     if link::channel::WORKER_VMS >= 3 {
         response_file_under_directory_fd(&mut service);

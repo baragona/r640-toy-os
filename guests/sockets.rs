@@ -69,6 +69,7 @@ pub struct Sockets<'a> {
     package_cloexec: [u8; PROCESS_TABLES],
     service_generation: u32,
     exited_generation: u32,
+    manager_exec_exits: u32,
     fork_generation: u32,
     worker_generations: [u32; crate::link::channel::WORKER_VMS],
     subprocess_generation: u32,
@@ -162,6 +163,7 @@ impl<'a> Sockets<'a> {
             package_cloexec: [0; PROCESS_TABLES],
             service_generation: 0,
             exited_generation: 0,
+            manager_exec_exits: 0,
             fork_generation: 0,
             worker_generations: [0; crate::link::channel::WORKER_VMS],
             subprocess_generation: 0,
@@ -393,6 +395,26 @@ impl<'a> Sockets<'a> {
         generation & !crate::link::channel::EXEC_GENERATION
     }
     fn sync_process_descriptors(&mut self) -> Option<()> {
+        if crate::link::channel::CONTAINER_PROCESS {
+            let table = crate::link::channel::exec_thread_mailbox(0);
+            let exits = Link::socket_endpoint(table).peer.exited_generation.load(core::sync::atomic::Ordering::Acquire);
+            if exits != self.manager_exec_exits {
+                self.files.reset_process(table)?;
+                self.events.close_all(table)?;
+                for stream in &mut self.streams { stream.cloexec[table] = None; }
+                for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
+                    Link::socket_endpoint(0).own.packages.table(table)?.close(fd);
+                }
+                self.listener_owners &= !(1 << table);
+                if self.listener_owners == 0 { self.listener = Listener::Closed; }
+                self.console_aliases[table].fill(None);
+                self.package_cloexec[table] = 0;
+                self.closed_stdio[table] = 0;
+                self.stdio_flags[table] = [0; 3];
+                self.notified.fill(true);
+                self.manager_exec_exits = exits;
+            }
+        }
         if !crate::link::channel::PREFORK { return Some(()); }
         let exited = Link::socket_endpoint(0).peer.exited_generation.load(core::sync::atomic::Ordering::Acquire);
         let generation = Link::socket_endpoint(0).peer.service_generation.load(core::sync::atomic::Ordering::Acquire);

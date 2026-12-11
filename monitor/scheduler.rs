@@ -542,6 +542,11 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     VFORK_PARENT.store(NO_VFORK_PARENT, core::sync::atomic::Ordering::Release);
                 }
                 if owner == MANAGER_EXEC_OWNER {
+                    if channel::CONTAINER_PROCESS {
+                        let endpoint = channel::exec_thread_mailbox(0);
+                        RAM[0].mailboxes().socket_endpoint(endpoint)?.own.exited_generation
+                            .fetch_add(1, core::sync::atomic::Ordering::Release);
+                    }
                     MANAGER_EXEC_STATUS.store(if clean_exit { status } else { super::resource_manager_calls::EXEC_FAULTED },
                         core::sync::atomic::Ordering::Release);
                     super::serial_status::record(b"health", 0, MANAGER_EXEC_STATUS.load(Relaxed));
