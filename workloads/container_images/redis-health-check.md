@@ -65,3 +65,10 @@ Redis had separate Linux network namespaces. Test adapters forwarded their
 RESP bytes through the two compiled toy kernels using the socket ABI. Linux
 supplied the application syscalls in this run. The private EFI build includes the peer process and its startup arguments.
 SET/GET in that image still needs verification on the R640.
+
+On an R640 the private EFI image created both process VMs and their service
+kernels. The Redis health command exited with status zero. The first boot
+produced no peer Python exit record during the 150-second observation window.
+For boot diagnostics, MONITOR_SERIAL=1 emits bounded COM1 records for manager
+progress, peer VM exits and syscall numbers. The production target requires
+MONITOR_SERIAL=0.

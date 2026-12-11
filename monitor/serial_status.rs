@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Fixed-size progress records for a diagnostic boot with a firmware-initialized COM1.
+use core::arch::asm;
+
+pub fn record(event: &[u8], vm: usize, value: u32) {
+    if option_env!("MONITOR_SERIAL") != Some("1") { return; }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digits = (0..8).rev().map(|shift| HEX[((value >> (4 * shift)) & 15) as usize]);
+    for byte in b"toy ".iter().chain(event).copied().chain([b' ', HEX[vm & 15], b' ']).chain(digits).chain(*b"\r\n") {
+        let mut ready = false;
+        for _ in 0..4096 {
+            let status: u8;
+            // SAFETY: the monitor reads the line status of the selected legacy UART at CPL0.
+            unsafe { asm!("in al,dx", in("dx") 0x3fdu16, out("al") status, options(nostack, nomem)) };
+            if status == 0xff { return; }
+            if status & 0x20 != 0 { ready = true; break; }
+            core::hint::spin_loop();
+        }
+        if !ready { return; }
+        // SAFETY: firmware configured COM1 for serial redirection. CPL0 writes one transmit byte.
+        unsafe { asm!("out dx,al", in("dx") 0x3f8u16, in("al") byte, options(nostack, nomem)) };
+    }
+}

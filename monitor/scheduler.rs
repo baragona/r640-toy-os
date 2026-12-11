@@ -331,6 +331,7 @@ fn run_core(
             match run(id, &mut previous, nic.device.as_mut()) {
                 Some(true) => turn.yield_now(),
                 retired => {
+                    super::serial_status::record(b"retired", vm, u32::from(retired.is_none()));
                     ADMISSION[id].retire();
                     REMAINING[vm].fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                     BELLS.ring(MANAGER_VCPU);
@@ -543,6 +544,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 if owner == MANAGER_EXEC_OWNER {
                     MANAGER_EXEC_STATUS.store(if clean_exit { status } else { super::resource_manager_calls::EXEC_FAULTED },
                         core::sync::atomic::Ordering::Release);
+                    super::serial_status::record(b"health", 0, MANAGER_EXEC_STATUS.load(Relaxed));
                     BELLS.ring(MANAGER_VCPU);
                 }
             }
@@ -730,12 +732,14 @@ impl Manager {
                     if parked { BELLS.wait(id); }
                     ADMISSION[id].provision(false, primary && !matches!(ROLES[vm], Role::Worker(_)))?;
                     self.created[id] = true;
+                    if primary { super::serial_status::record(b"created", vm, id as u32); }
                     let count = REMAINING[vm].fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
                     if DIAGNOSTIC && vm < ORIGINAL_VMS { RAM[1].write(channel::TEST_REPORT + channel::REPORT_VCPUS + vm, &[count as u8]); }
                     0
                 }
             }
             Some(RuntimeRequest::Activate { vm, slot, enabled }) => {
+                if vm == 2 && slot == 0 && enabled { super::serial_status::record(b"resume", vm, 0); }
                 let _closed = TRANSLATIONS.get(vm)?.stop(crate::smp::kick);
                 let changed = ADMISSION.get(QUEUE_BASES[vm].checked_add(slot)?)?.activate(enabled);
                 if changed.is_none() { u32::MAX }
@@ -1005,7 +1009,9 @@ pub fn run() -> ! {
         vmxon: Table::empty(),
         tss: vmx::HostTss::new(),
     };
+    super::serial_status::record(b"start", 0, 0);
     monitor.start();
+    super::serial_status::record(b"stopped", 0, 0);
     platform::command(platform::DeviceAccess::Disabled);
     // Hardware can still hold addresses into this frame after a failed start.
     crate::cpu::halt(&monitor)
@@ -1130,6 +1136,13 @@ fn step(
     }
     let (reason, ring3) = cpu.run(changed_vm)?;
     *previous = Some(current_vm);
+    if option_env!("MONITOR_SERIAL") == Some("1") && role == Role::PeerProcess {
+        static EXITS: AtomicU64 = AtomicU64::new(0);
+        let sample = EXITS.fetch_add(1, Relaxed) + 1;
+        if sample <= 4 || sample.is_power_of_two() {
+            super::serial_status::record(b"vmexit", current_vm, reason as u32);
+        }
+    }
     if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
         // CPU lock covers this vCPU’s mask. Record an actual VM run, after exit.
         let addr = channel::TEST_REPORT + 160 + id * 4;
@@ -1246,6 +1259,13 @@ fn step(
             cpu.regs.gpr[10] = vmx::read(vmcs_fields::GUEST_RFLAGS)?;
             vmx::resume_syscall(next)?;
             let nr = cpu.regs.gpr[0];
+            if option_env!("MONITOR_SERIAL") == Some("1") && role == Role::PeerProcess {
+                static CALLS: AtomicU64 = AtomicU64::new(0);
+                let sample = CALLS.fetch_add(1, Relaxed) + 1;
+                if sample <= 64 || sample.is_power_of_two() {
+                    super::serial_status::record(b"syscall", current_vm, nr as u32);
+                }
+            }
             let arg = cpu.regs.gpr[5];
             if nr == 62 && matches!(cpu.regs.gpr[4], 0 | 9) && matches!(role, Role::ForkChild | Role::Worker(_)) {
                 cpu.regs.gpr[0] = signal_worker(role, arg, cpu.regs.gpr[4]) as u64;
@@ -1526,7 +1546,7 @@ fn step(
                 RAM[1].write(start, &site.to_le_bytes());
                 RAM[1].write(start + 8, &detail.to_le_bytes());
             }
-            if !alive { report_exit(role, false, u32::from(arg as u8), 0); }
+            if !alive { super::serial_status::record(b"exit", vm_index(id), arg as u32); report_exit(role, false, u32::from(arg as u8), 0); }
             if DIAGNOSTIC {
                 if let Role::Worker(worker) = role {
                     static SEQUENCE: [AtomicU64; channel::WORKER_VMS] = [const { AtomicU64::new(0) }; channel::WORKER_VMS];
@@ -1836,6 +1856,7 @@ fn step(
                 }
             }
         }
+        super::serial_status::record(b"fault", vm_index(id), reason as u32);
         // A privilege failure or unsupported exit retires only this guest.
         if option_env!("APP_FAULT_TEST") == Some("1") && role == Role::App && ring3 && reason == 48
         {
