@@ -1134,6 +1134,14 @@ fn both_image_executables_load_their_own_interpreter() {
         (&PEER, channel::Role::PeerProcess, include_bytes!(env!("PEER_PROGRAM")).as_slice()),
     ].into_iter().zip(&mut tables) {
         table.init(ram, role, elf).expect("load ELF with its image interpreter");
+        if role == channel::Role::PeerProcess {
+            for slot in 0..channel::PEER_THREAD_SLOTS {
+                let mut rsp0 = [0; 8];
+                assert!(ram.read(memory::tss_address(slot) + 4, &mut rsp0));
+                assert_eq!(usize::from_le_bytes(rsp0), memory::shim_context(slot));
+                assert_eq!(table.permissions(memory::shim_context(slot) - 8), 3);
+            }
+        }
         let mut base = [0; 8];
         assert!(ram.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, interpreter_bias), &mut base));
         let base = usize::from_le_bytes(base);

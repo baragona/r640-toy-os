@@ -152,7 +152,14 @@ fn trap_stack_top(slot: usize) -> usize {
     else { EXTRA_STACK_BASE + (slot - PREFIX_STACKS + 1) * 2 * PAGE }
 }
 fn context_count(role: Role) -> usize {
-    match role { Role::Linux => super::channel::THREAD_SLOTS, Role::ExecChild => super::channel::EXEC_THREADS, Role::ForkChild => super::channel::CORE_THREADS, Role::Worker(_) => super::channel::MAX_THREAD_CONTEXTS, _ => 1 }
+    match role {
+        Role::Linux => super::channel::THREAD_SLOTS,
+        Role::PeerProcess => super::channel::PEER_THREAD_SLOTS,
+        Role::ExecChild => super::channel::EXEC_THREADS,
+        Role::ForkChild => super::channel::CORE_THREADS,
+        Role::Worker(_) => super::channel::MAX_THREAD_CONTEXTS,
+        _ => 1,
+    }
 }
 
 // The low 2 MiB retain the original layout. Only the Linux task gets private
