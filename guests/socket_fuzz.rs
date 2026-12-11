@@ -667,6 +667,8 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, [abi::FACCESSAT2, cwd, 0, 0], &directory).0, 0);
         assert_eq!(request(&mut service, 0, [abi::FACCESSAT2, cwd, 0, 0], &missing).0, -2);
         assert_eq!(request(&mut service, 0, [abi::CHDIR, 0, 0, 0], root.as_bytes()).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::MKDIR, 0, 0o750, 0], b"./logs/").0, 0);
+        assert_eq!(request(&mut service, 0, [abi::MKDIR, 0, 0o750, 0], b"./logs").0, -17);
         // Keep data files open while syncing their parent directory.
         let held = [(); 4].map(|_| {
             u64::try_from(request(&mut service, 0, [abi::OPENAT, cwd, 0o600, 0o20200002], b"/tmp").0).unwrap()

@@ -885,7 +885,8 @@ impl Files {
         directory.mode = mode & 0o777;
         Some(0)
     }
-    pub fn mkdir(&mut self, path: &[u8], mode: u32) -> i64 {
+    pub fn mkdir(&mut self, mut path: &[u8], mode: u32) -> i64 {
+        while path.len() > 1 && path.ends_with(b"/") { path = &path[..path.len() - 1]; }
         if Node::lookup(path).is_some() || self.packaged_child(path).is_some() { return -17; }
         if Some(path) == extra_mount() { return -17; }
         let Some(root) = mount_for_child(path) else { return -30; };
