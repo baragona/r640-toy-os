@@ -611,9 +611,9 @@ fn same_container(source: usize, destination: usize) -> bool {
     owner != 0 && owner == CONTAINER_OWNER[destination].load(Acquire)
 }
 
-struct Manager { last_exec_pid: Option<u32>, banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MANAGER_HANDLES }> }
+struct Manager { stopping: [bool; VM_COUNT], last_exec_pid: Option<u32>, banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MANAGER_HANDLES }> }
 static MANAGER: super::lock::Lock<Manager> =
-    super::lock::Lock::new(Manager { last_exec_pid: None, banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
+    super::lock::Lock::new(Manager { stopping: [false; VM_COUNT], last_exec_pid: None, banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; ORIGINAL_VMS]) -> Option<()> {
@@ -713,7 +713,10 @@ impl Manager {
                 let eligible = if primary {
                     (!ROLES[vm].linux_abi() || (self.banks[vm].is_some() && CONTAINER_OWNER[vm].load(Relaxed) != 0)) && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
                 } else { self.created[QUEUE_BASES[vm]] };
-                if !eligible || *self.created.get(id)? {
+                let service_unowned = channel::PRIVATE_ETHERNET && ROLES[vm] == Role::Kernel
+                    && CONTAINER_OWNER[vm].load(Relaxed) == 0;
+                let stopped = CONTAINER_OWNER[vm].load(Relaxed).checked_sub(1).is_some_and(|owner| self.stopping[owner]);
+                if stopped || service_unowned || !eligible || *self.created.get(id)? {
                     u32::MAX
                 } else {
                     let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
@@ -795,12 +798,41 @@ impl Manager {
                     _ => u32::MAX,
                 }
             }
+            None if op & !255 == ATTACH_SERVICE_VM && channel::PRIVATE_ETHERNET => {
+                match (self.authority.get(u64::from(op & 255)), self.authority.get(u64::from(value))) {
+                    (Some(Right::Container(owner)), Some(Right::Namespace(vm)))
+                        if !self.stopping[owner] && ROLES[vm] == Role::Kernel && !self.created[QUEUE_BASES[vm]]
+                            && core::ptr::eq(RAM[vm].mailboxes(), RAM[owner].mailboxes()) =>
+                        CONTAINER_OWNER[vm].compare_exchange(0, owner + 1, core::sync::atomic::Ordering::AcqRel,
+                            Relaxed).map_or(u32::MAX, |_| 0),
+                    _ => u32::MAX,
+                }
+            }
             None if op & !255 == ATTACH_PROCESS_VM => {
                 match (self.authority.get(u64::from(op & 255)), self.authority.get(u64::from(value))) {
                     (Some(Right::Container(owner)), Some(Right::Namespace(vm)))
-                        if ROLES[vm].linux_abi() && !self.created[QUEUE_BASES[vm]] && RAM[vm].same_container_resources(&RAM[owner]) =>
+                        if !self.stopping[owner] && ROLES[vm].linux_abi() && !self.created[QUEUE_BASES[vm]] && RAM[vm].same_container_resources(&RAM[owner]) =>
                         CONTAINER_OWNER[vm].compare_exchange(0, owner + 1, core::sync::atomic::Ordering::AcqRel,
                             Relaxed).map_or(u32::MAX, |_| 0),
+                    _ => u32::MAX,
+                }
+            }
+            None if op & !255 == STOP_CONTAINER && value == 0 && channel::PRIVATE_ETHERNET => {
+                match self.authority.get(u64::from(op & 255)) {
+                    Some(Right::Container(owner)) if !(same_container(owner, 0)
+                        && MANAGER_EXEC_STATUS.load(core::sync::atomic::Ordering::Acquire) == EXEC_RUNNING) => {
+                        self.stopping[owner] = true;
+                        let mut live = 0;
+                        for (vm, count) in REMAINING.iter().enumerate() {
+                            if !same_container(vm, owner) { continue; }
+                            for slot in &ADMISSION[QUEUE_BASES[vm]..QUEUE_BASES[vm + 1]] {
+                                slot.request_retirement();
+                            }
+                            live += count.load(core::sync::atomic::Ordering::Acquire);
+                        }
+                        BELLS.tick();
+                        live
+                    }
                     _ => u32::MAX,
                 }
             }
@@ -809,7 +841,7 @@ impl Manager {
                 if MANAGER_EXEC_STATUS.load(core::sync::atomic::Ordering::Acquire) == EXEC_RUNNING
                     || !channel::EXEC_CHILD || !self.created[0]
                     || !matches!(right, Some(Right::Container(owner)) if
-                        CONTAINER_OWNER[0].load(Relaxed) == owner + 1)
+                        !self.stopping[owner] && CONTAINER_OWNER[0].load(Relaxed) == owner + 1)
                     || EXEC_STARTED.load(core::sync::atomic::Ordering::Acquire)
                     || VFORK_PARENT.compare_exchange(NO_VFORK_PARENT, MANAGER_EXEC_OWNER,
                         core::sync::atomic::Ordering::AcqRel, Relaxed).is_err() {

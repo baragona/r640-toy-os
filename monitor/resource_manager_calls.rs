@@ -67,3 +67,9 @@ pub const EXEC_CONTAINER: u32 = 0x4000_9300;
 pub const CONTAINER_EXEC_STATUS: u32 = 0x4000_9400;
 pub const EXEC_RUNNING: u32 = 256;
 pub const EXEC_FAULTED: u32 = 257;
+
+// Bind a dedicated kernel-service namespace before provisioning its first vCPU.
+pub const ATTACH_SERVICE_VM: u32 = 0x4000_9500;
+// Request permanent retirement of the container's vCPUs. Repeat until zero
+// remain. VMCS storage and memory stay reserved for the lifetime of this boot.
+pub const STOP_CONTAINER: u32 = 0x4000_9600;

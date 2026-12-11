@@ -149,6 +149,15 @@ pub fn run() -> ! {
     if counts[0] != 0 {
         create_suspended(0, if exec { boot::EXEC } else if sql_test { boot::SQL_RECOVERY } else { boot::MAIN }, (sql_test && !reader_held) || after_listen);
     }
+    let mut peer_container = None;
+    if crate::link::channel::PRIVATE_ETHERNET {
+        let client = __cpuid_count(abi::CREATE_CONTAINER, namespace(2)).eax;
+        assert!(client != u32::MAX && client != container);
+        peer_container = Some(client);
+        assert_eq!(__cpuid_count(abi::ATTACH_SERVICE_VM + container, namespace(3)).eax, u32::MAX);
+        assert_eq!(__cpuid_count(abi::ATTACH_SERVICE_VM + container, namespace(1)).eax, 0);
+        assert_eq!(__cpuid_count(abi::ATTACH_SERVICE_VM + client, namespace(3)).eax, 0);
+    }
     if counts[3] != 0 {
         let variant = if sql_test { boot::SQL_WRITER } else if shell { boot::SHELL } else { boot::MAIN };
         create_suspended(3, variant, false);
@@ -159,8 +168,6 @@ pub fn run() -> ! {
     if sql_test || shell || fork_child { grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0); }
     if crate::link::channel::PRIVATE_ETHERNET {
         assert!(after_listen && counts[2] > 0);
-        let client_container = __cpuid_count(abi::CREATE_CONTAINER, namespace(2)).eax;
-        assert!(client_container != u32::MAX && client_container != container);
         reserve_bank(2);
         create_suspended(2, boot::EXEC, false);
         grant_reply(crate::link::channel::SOCKET_ENDPOINTS as u32, 2, 0);
@@ -226,13 +233,13 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::RESUME + schedule, 0).eax, 0);
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);
-    let mut health_pid = None;
-    if !request.is_empty() {
+    let launch_health = || {
         let address = u32::try_from(request.as_ptr() as usize).expect("manager address");
         let launch = __cpuid_count(abi::EXEC_CONTAINER + container, address);
         assert_eq!(launch.eax, 0);
-        health_pid = Some(launch.ebx);
-    }
+        launch.ebx
+    };
+    let mut health_pid = (!request.is_empty()).then(launch_health);
     #[cfg(linux_diagnostic)]
     if !sql_test && counts[0] != 0 {
         // Exercise admission on a real provisioned vCPU before the manager parks.
@@ -250,7 +257,19 @@ pub fn run() -> ! {
                 health_pid = None;
                 if crate::link::channel::PRIVATE_ETHERNET {
                     assert_eq!(status, 0);
-                    assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0);
+                    if peer_container.is_some() { assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0); }
+                }
+            }
+        }
+        if let Some(client) = peer_container {
+            if __cpuid_count(abi::REMAINING_COUNT + 2, 0).eax == 0 {
+                let live = __cpuid_count(abi::STOP_CONTAINER + client, 0).eax;
+                assert!(live <= counts[3]);
+                if live == 0 {
+                    assert_ne!(__cpuid_count(abi::REMAINING_COUNT + 1, 0).eax, 0);
+                    assert_ne!(__cpuid_count(abi::REMAINING_COUNT + 4, 0).eax, 0);
+                    peer_container = None;
+                    health_pid = Some(launch_health());
                 }
             }
         }

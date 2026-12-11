@@ -53,6 +53,13 @@ and resumes the process after the first container's health check exits zero. Eac
 kernel writes one Ethernet page and reads the other. The physical NIC has
 separate pages. LAN diagnostics are unavailable on this private path.
 
+In this profile the manager uses ATTACH_SERVICE_VM with a container handle
+and an unstarted kernel namespace. The monitor checks that both use the same
+mailbox bank. STOP_CONTAINER requests retirement of every vCPU owned by that
+container and returns the number still live. Once it returns zero, none of
+those vCPUs can run again. Their VMCS and RAM stay reserved until reboot.
+An outstanding manager exec must finish before stopping its container.
+
 The socket ABI was exercised under QEMU with two simultaneous deployment
 pairs using identical addresses and port 6379. Both exchanged TCP data.
 The second connection remained usable after the first pair exited. This test
