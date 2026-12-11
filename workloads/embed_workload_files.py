@@ -6,6 +6,8 @@ import pathlib
 import sys
 import struct
 
+from container_images.service_hosts import add_service_hosts
+
 root, output = map(pathlib.Path, sys.argv[1:3])
 program = root / sys.argv[3]
 manifest = root / "files.list"
@@ -62,6 +64,7 @@ if request_path:
 
 if len(dict(rows)) != len(rows):
     raise ValueError("duplicate guest path")
+rows = add_service_hosts(rows, root / "service-hosts", output.with_suffix(".hosts"))
 # Keep descendants contiguous so getdents64 can group direct subdirectories.
 rows.sort()
 cwd_file = root / "working-directory"

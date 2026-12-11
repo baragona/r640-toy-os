@@ -34,3 +34,10 @@ reply and its exit record. Build artifacts contain the selected image files.
 This run selects the Redis executable directly. It covers native exec inside
 one container. The two-container Python SET/GET and duplicate-deployment
 tests still need their own native runs.
+
+For a client image, put one IPv4 address and service name per line in a
+`service-hosts` file in its payload directory, for example
+`10.78.0.2 redis`. Use the address assigned on that deployment's network.
+The build adds the records to that image's `/etc/hosts` and rejects duplicate
+names. Each deployment can use the name `redis` independently. The network
+attachment and routing for that address must be configured separately.
