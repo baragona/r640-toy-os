@@ -667,6 +667,10 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, [abi::FACCESSAT2, cwd, 0, 0], &directory).0, 0);
         assert_eq!(request(&mut service, 0, [abi::FACCESSAT2, cwd, 0, 0], &missing).0, -2);
         assert_eq!(request(&mut service, 0, [abi::CHDIR, 0, 0, 0], root.as_bytes()).0, 0);
+        let directory_fd = request(&mut service, 0, [abi::OPENAT, cwd, 0, 0], b".").0;
+        assert!(directory_fd >= 0, "opening current tmpfs directory returned {directory_fd}");
+        assert_eq!(request(&mut service, 0, [abi::FSYNC, directory_fd as u64, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, directory_fd as u64, 0, 0], &[]).0, 0);
         let fd = request(&mut service, 0, [abi::OPENAT, cwd, 0o640, 0xc2], b"./probe").0;
         assert!(fd >= 0, "relative create in tmpfs returned {fd}");
         assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);

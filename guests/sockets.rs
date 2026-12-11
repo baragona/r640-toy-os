@@ -699,8 +699,12 @@ impl<'a> Sockets<'a> {
             }
         }
         let prefix = if base_path == b"/" { 0 } else { base_path.len() };
-        let too_long = relative && prefix + 1 + body.len() > LIMIT;
-        let body = if relative && !too_long {
+        let current_directory = relative && (body.is_empty() || body == b".");
+        let too_long = relative && (if current_directory { base_path.len() } else { prefix + 1 + body.len() }) > LIMIT;
+        let body = if current_directory && !too_long {
+            absolute[..base_path.len()].copy_from_slice(base_path);
+            &absolute[..base_path.len()]
+        } else if relative && !too_long {
             absolute[..prefix].copy_from_slice(&base_path[..prefix]);
             absolute[prefix] = b'/';
             absolute[prefix + 1..prefix + 1 + body.len()].copy_from_slice(body);

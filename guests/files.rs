@@ -974,7 +974,8 @@ impl Files {
     }
     pub fn sync(&mut self, fd: u64) -> i64 {
         match self.handle(fd).map(|h| h.node) {
-            Ok(node) if node == Node::Root || node.db_index().is_some() => 0,
+            Ok(Node::Root | Node::TmpDir | Node::RuntimeDirectory(_)) => 0,
+            Ok(node) if node.db_index().is_some() => 0,
             // Regular tmpfs writes have already reached the mount's backing memory.
             Ok(Node::Temporary(i)) if self.temporary[i].fifo.is_none() => 0,
             Ok(_) => -22,
