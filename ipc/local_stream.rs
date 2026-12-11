@@ -31,14 +31,47 @@ pub enum StreamError { WouldBlock, BrokenPipe, InvalidCursor }
 
 pub struct Stream<'a> { pub own: &'a StreamPage, pub peer: &'a StreamPage }
 impl Stream<'_> {
+    fn available(&self, consumed: u32) -> Result<usize, StreamError> {
+        let n = self.peer.written.load(Acquire).wrapping_sub(consumed) as usize;
+        if n > CAPACITY { return Err(StreamError::InvalidCursor); }
+        Ok(n)
+    }
+
+    fn room(&self, written: u32) -> Result<usize, StreamError> {
+        let used = written.wrapping_sub(self.peer.consumed.load(Acquire)) as usize;
+        CAPACITY.checked_sub(used).ok_or(StreamError::InvalidCursor)
+    }
+
+    /// Linux poll/epoll event bits for a connected stream. A peer's
+    /// half-close wakes readers even after the final bytes have been drained.
+    pub fn readiness(&self) -> u32 {
+        const IN: u32 = 1;
+        const OUT: u32 = 4;
+        const ERR: u32 = 8;
+        const HUP: u32 = 16;
+        const RDHUP: u32 = 0x2000;
+        let eof = self.peer.write_closed.load(Acquire);
+        let read_closed = self.own.read_closed.load(Relaxed);
+        let write_closed = self.own.write_closed.load(Relaxed);
+        let broken = self.peer.read_closed.load(Acquire);
+        let Ok(available) = self.available(self.own.consumed.load(Relaxed)) else { return ERR; };
+        let Ok(room) = self.room(self.own.written.load(Relaxed)) else { return ERR; };
+        let mut events = 0;
+        if available != 0 || eof || read_closed { events |= IN; }
+        if eof { events |= RDHUP; }
+        if !write_closed && !broken && room != 0 { events |= OUT; }
+        if broken && !write_closed { events |= ERR; }
+        if (eof || read_closed) && (write_closed || broken) { events |= HUP; }
+        events
+    }
+
     pub fn write(&self, bytes: &[u8]) -> Result<usize, StreamError> {
         if bytes.is_empty() { return Ok(0); }
         if self.own.write_closed.load(Relaxed) || self.peer.read_closed.load(Acquire) {
             return Err(StreamError::BrokenPipe);
         }
         let start = self.own.written.load(Relaxed);
-        let used = start.wrapping_sub(self.peer.consumed.load(Acquire)) as usize;
-        let room = CAPACITY.checked_sub(used).ok_or(StreamError::InvalidCursor)?;
+        let room = self.room(start)?;
         if room == 0 { return Err(StreamError::WouldBlock); }
         let count = bytes.len().min(room);
         for (i, &byte) in bytes[..count].iter().enumerate() {
@@ -53,8 +86,7 @@ impl Stream<'_> {
         // Observing shutdown must also make the final publication visible.
         let closed = self.peer.write_closed.load(Acquire);
         let start = self.own.consumed.load(Relaxed);
-        let available = self.peer.written.load(Acquire).wrapping_sub(start) as usize;
-        if available > CAPACITY { return Err(StreamError::InvalidCursor); }
+        let available = self.available(start)?;
         if available == 0 && !closed { return Err(StreamError::WouldBlock); }
         let count = available.min(out.len());
         for (i, byte) in out[..count].iter_mut().enumerate() {
@@ -126,6 +158,27 @@ mod tests {
             }
             assert_eq!(received, input);
         });
+    }
+
+    #[test]
+    fn readiness_tracks_credit_data_and_independent_shutdown() {
+        let (first, second) = (StreamPage::new(), StreamPage::new());
+        let a = Stream { own: &first, peer: &second };
+        let b = Stream { own: &second, peer: &first };
+        assert_eq!(a.readiness(), 4);
+        a.write(&[0; CAPACITY]).unwrap();
+        assert_eq!(a.readiness(), 0);
+        assert_eq!(b.readiness(), 1 | 4);
+        b.read(&mut [0], false).unwrap();
+        assert_eq!(a.readiness(), 4);
+        a.shutdown_write();
+        assert_eq!(b.readiness(), 1 | 4 | 0x2000);
+        b.read(&mut [0; CAPACITY], false).unwrap();
+        assert_eq!(b.readiness(), 1 | 4 | 0x2000);
+        a.shutdown_read();
+        assert_eq!(b.readiness(), 1 | 8 | 16 | 0x2000);
+        second.consumed.store(123456, Relaxed);
+        assert_eq!(a.readiness(), 8);
     }
 
     #[test]
