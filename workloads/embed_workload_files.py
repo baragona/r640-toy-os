@@ -109,7 +109,12 @@ for directory in sorted(directories - {"/"}):
     if not any(name.startswith(directory + "/") for name, _ in rows):
         tree.append((directory + "/", 0))
 tree.sort()
+executable_list = root / "executables.list"
+programs = executable_list.read_text().splitlines() if executable_list.exists() else []
+if not set(programs).issubset(dict(rows)) and image_request:
+    raise ValueError("executable absent from image manifest")
 output.write_text("pub const LAUNCH_PACKET: &[u8] = &[" + ",".join(map(str, launch_packet)) + "];\n" +
+    "pub const EXECUTABLES: &[&str] = &[" + ",".join(map(json.dumps, programs)) + "];\n" +
     "pub const EXECUTABLE_PATH: &[u8] = &[" + ",".join(map(str, executable_path)) + "];\n" +
     "pub const WORKING_DIRECTORY: &[u8] = &[" + ",".join(map(str, cwd.encode())) + "];\n" +
     "pub const PACKAGE_TREE: &[(&str, usize)] = &[\n" + "".join(

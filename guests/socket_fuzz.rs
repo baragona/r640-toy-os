@@ -660,6 +660,16 @@ fn socket_packets_and_ethernet_frames() {
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
+    if link::channel::CONTAINER_PROCESS && !link::channel::PREFORK {
+        let open = |service: &mut sockets::Sockets<'_>, flags| {
+            u64::try_from(request(service, 0, [abi::OPENAT, (-100i64) as u64, 0, flags], b"/tmp").0).unwrap()
+        };
+        let inherited = open(&mut service, 0x10000);
+        let cloexec = open(&mut service, 0x10000 | 0x80000);
+        link::SOCKET_CALL[0].fork_generation.fetch_add(1, Relaxed);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, cloexec, 0, 0], &[]).0, -9);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, inherited, 0, 0], &[]).0, 0);
+    }
     if let Some(root) = option_env!("CONTAINER_TMPFS_PATH") {
         let directory = [root.as_bytes(), b"/"].concat();
         let missing = [root.as_bytes(), b"/missing"].concat();

@@ -285,6 +285,8 @@ static WORKER_TURNS: [core::sync::atomic::AtomicUsize; VCPUS] =
 static WORKER_IMAGE: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
 use channel::WORKER_PROGRAMS;
+static PEER_EXEC_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static PEER_EXECUTABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 static WORKER_EXEC_PID: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
 static WORKER_THREADS: [super::lock::Lock<super::threads::Threads>; channel::WORKER_VMS] =
@@ -493,6 +495,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 let vm = vm_index(id);
                 let pid = match ROLES[vm] {
                     Role::ForkChild => NESTED_EXEC_PID.swap(0, core::sync::atomic::Ordering::AcqRel),
+                    Role::PeerProcess if lane == 0 => PEER_EXEC_PID.swap(0, core::sync::atomic::Ordering::AcqRel),
                     Role::Worker(index) if lane == 0 => WORKER_EXEC_PID[index].swap(0, core::sync::atomic::Ordering::AcqRel),
                     _ => 0,
                 };
@@ -1339,11 +1342,46 @@ fn step(
                     return Some(false);
                 }
                 if role == Role::PeerProcess && nr == 89 {
-                    let path = core::str::from_utf8(peer_image::EXECUTABLE_PATH).ok()?;
+                    let path = peer_image::EXECUTABLES.get(PEER_EXECUTABLE.load(Relaxed)).copied()
+                        .or_else(|| core::str::from_utf8(peer_image::EXECUTABLE_PATH).ok())?;
                     if let Some(result) = exec_arguments::read_exe_link(ram, arg as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize, path) {
                         cpu.regs.gpr[0] = result as u64;
                         return Some(true);
                     }
+                }
+                if role == Role::PeerProcess && nr == 59 {
+                    if slot != 0 || group.live_mask() != 1 {
+                        cpu.regs.gpr[0] = (-11i64) as u64;
+                        return Some(true);
+                    }
+                    static CAPTURE: super::lock::Lock<exec_arguments::Arguments> =
+                        super::lock::Lock::new(exec_arguments::Arguments::new());
+                    return CAPTURE.wait(|args| {
+                        for (index, path) in peer_image::EXECUTABLES.iter().enumerate() {
+                            match args.capture(ram, path.as_bytes(), arg as usize, [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize]) {
+                                Err(2) => continue,
+                                Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
+                                Ok(()) => {}
+                            }
+                            let image = ram.image_files().iter().find(|(name, _)| name == path)?.1;
+                            if !image.starts_with(b"\x7fELF") {
+                                cpu.regs.gpr[0] = (-8i64) as u64;
+                                return Some(true);
+                            }
+                            let mut ids = [0; 8];
+                            ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
+                            let ids = u64::from_le_bytes(ids);
+                            initialize_elf(vm_index(id), memory::boot::EXEC, true, image)?;
+                            args.install(ram, ids).ok()?;
+                            group.reset_exec_signal_stack();
+                            ram.mailboxes().socket_endpoint(0)?.own.fork_generation.fetch_add(1, core::sync::atomic::Ordering::Release);
+                            PEER_EXECUTABLE.store(index, Relaxed);
+                            PEER_EXEC_PID.store(ids as u32, core::sync::atomic::Ordering::Release);
+                            return Some(true);
+                        }
+                        cpu.regs.gpr[0] = (-2i64) as u64;
+                        Some(true)
+                    });
                 }
                 if let Role::Worker(worker) = role {
                     if nr == 89 {

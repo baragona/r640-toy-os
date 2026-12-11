@@ -426,6 +426,11 @@ impl<'a> Sockets<'a> {
     }
     fn sync_process_descriptors(&mut self) -> Option<()> {
         if crate::link::channel::CONTAINER_PROCESS {
+            let generation = Link::socket_endpoint(0).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
+            if !crate::link::channel::PREFORK && generation != self.fork_generation {
+                self.close_on_exec(0)?;
+                self.fork_generation = generation;
+            }
             let table = crate::link::channel::exec_thread_mailbox(0);
             let exits = Link::socket_endpoint(table).peer.exited_generation.load(core::sync::atomic::Ordering::Acquire);
             if exits != self.manager_exec_exits {

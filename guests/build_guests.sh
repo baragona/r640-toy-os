@@ -115,6 +115,7 @@ if [ "${WORKLOAD_NETWORK:-}" = private ]; then
 else
     cat > "$out/peer-process.rs" <<'EMPTY_IMAGE'
 pub const FILES: &[(&str, &[u8])] = &[];
+pub const EXECUTABLES: &[&str] = &[];
 pub const EXECUTABLE_PATH: &[u8] = &[];
 pub const LAUNCH_PACKET: &[u8] = &[];
 EMPTY_IMAGE
