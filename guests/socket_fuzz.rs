@@ -737,7 +737,31 @@ fn socket_packets_and_ethernet_frames() {
         let table = &link::SOCKET_CALL[child].file_table;
         table.store(link::channel::SUBPROCESS_TABLE as u8, Relaxed);
         let generation = &link::SOCKET_CALL[0].vfork_generation;
+        let listener = request(&mut service, 0, [abi::SOCKET, 2, 1, 6], &[]).0;
+        assert_eq!(listener, 3);
+        generation.store(65537, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(&mut service, child, [abi::FCNTL, 3, 2, 1], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::FCNTL, 3, 1, 0], &[]).0, 0);
+        let (ret, ends) = request(&mut service, child, [abi::PIPE2, 0, 0, 0], &[]);
+        assert_eq!(ret, 0);
+        let writer = u32::from_le_bytes(ends[4..].try_into().unwrap()) as u64;
+        for flags in [abi::SOCK_CLOEXEC, 0, abi::SOCK_CLOEXEC] {
+            assert_eq!(request(&mut service, child, [abi::DUP2, writer, 1, flags], &[]).0, 1);
+            assert_eq!(request(&mut service, child, [abi::FCNTL, 1, 1, 0], &[]).0, i64::from(flags != 0));
+        }
+        assert_eq!(request(&mut service, child, [abi::DUP2, writer, 1, 1], &[]).0, -22);
+        assert_eq!(request(&mut service, child, [abi::DUP2, u64::MAX, 1, 0], &[]).0, -9);
+        assert_eq!(request(&mut service, child, [abi::FCNTL, 1, 1, 0], &[]).0, 1);
+        for flag in [0, 1] {
+            assert_eq!(request(&mut service, child, [abi::FCNTL, 1, 2, flag], &[]).0, 0);
+            assert_eq!(request(&mut service, child, [abi::FCNTL, 1, 1, 0], &[]).0, flag as i64);
+        }
         generation.store(65537 | link::channel::EXEC_GENERATION, std::sync::atomic::Ordering::Release);
+        for fd in [1, 3] {
+            assert_eq!(request(&mut service, child, [abi::FCNTL, fd, 1, 0], &[]).0, -9);
+            assert_eq!(request(&mut service, 0, [abi::FCNTL, fd, 1, 0], &[]).0, 0);
+        }
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, 3, 0, 0], &[]).0, 0);
         assert_eq!(request(&mut service, child, [abi::CLOSE, cloexec, 0, 0], &[]).0, -9);
         assert_eq!(request(&mut service, child, [abi::CLOSE, inherited, 0, 0], &[]).0, 0);
         generation.store(0, std::sync::atomic::Ordering::Release);

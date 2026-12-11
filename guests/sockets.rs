@@ -68,9 +68,7 @@ pub struct Sockets<'a> {
     last_file: [u8; 128],
     files: crate::files::Files,
     events: crate::events::Events<'a>,
-    console_aliases: [[Option<(u64, bool)>; 8]; PROCESS_TABLES],
-    closed_stdio: [u8; PROCESS_TABLES],
-    package_cloexec: [u8; PROCESS_TABLES],
+    descriptors: [DescriptorTable; PROCESS_TABLES],
     service_generation: u32,
     exited_generation: u32,
     manager_exec_exits: u32,
@@ -78,13 +76,10 @@ pub struct Sockets<'a> {
     worker_generations: [u32; crate::link::channel::WORKER_VMS],
     subprocess_generation: u32,
     subprocess_parent: usize,
-    stdio_flags: [[u64; 3]; PROCESS_TABLES],
     shell_io: crate::shell_io::ShellIo,
     shell_fd: bool,
     local_mac: Option<[u8; 6]>,
     listener: Listener,
-    listener_cloexec: bool,
-    listener_owners: u16,
     listener_nonblocking: bool,
     streams: [Stream; 3],
     native_ready: u32,
@@ -119,20 +114,45 @@ fn native_stream() -> crate::link::channel::local_stream::Stream<'static> {
     crate::link::channel::local_stream::Stream { own: &crate::link::TX_PAGE, peer: &crate::link::RX_PAGE }
 }
 
+// Copied on fork. Connection state stays shared, descriptor flags do not.
+#[derive(Clone, Copy)]
+struct DescriptorTable {
+    console_aliases: [Option<(u64, bool)>; 8],
+    stdio: [Option<u64>; 3],
+    package_cloexec: u8,
+    // None means absent. Some records FD_CLOEXEC for this process.
+    listener: Option<bool>,
+    streams: [Option<bool>; 3],
+}
+
+impl DescriptorTable {
+    const INITIAL: Self = Self {
+        console_aliases: [None; 8],
+        stdio: [Some(0); 3],
+        package_cloexec: 0,
+        listener: None,
+        streams: [None; 3],
+    };
+
+    fn stream<'s>(&self, streams: &'s [Stream], fd: u64) -> Option<&'s Stream> {
+        let index = fd.checked_sub(CLIENT)? as usize;
+        streams.get(index).filter(|s| self.owns(index) && s.client.is_some())
+    }
+
+    fn owns(&self, index: usize) -> bool {
+        self.streams.get(index).is_some_and(Option::is_some)
+    }
+}
+
 struct Stream {
     native: bool,
     client: Option<u64>,
-    // None means this process has no descriptor for the connection.
-    cloexec: [Option<bool>; PROCESS_TABLES],
     nonblocking: bool,
     tcp: Server,
 }
 impl Stream {
     fn readiness(&self) -> u32 {
         if self.native { native_stream().readiness() } else { self.tcp.readiness() }
-    }
-    fn owned(&self, process: usize) -> bool {
-        self.client.is_some() && self.cloexec[process].is_some()
     }
 }
 
@@ -194,9 +214,7 @@ impl<'a> Sockets<'a> {
             last_file: [0; 128],
             files: crate::files::Files::new(),
             events: crate::events::Events::with_buffers(&buffers.pipes),
-            console_aliases: [[None; 8]; PROCESS_TABLES],
-            closed_stdio: [0; PROCESS_TABLES],
-            package_cloexec: [0; PROCESS_TABLES],
+            descriptors: [DescriptorTable::INITIAL; PROCESS_TABLES],
             service_generation: 0,
             exited_generation: 0,
             manager_exec_exits: 0,
@@ -204,7 +222,6 @@ impl<'a> Sockets<'a> {
             worker_generations: [0; crate::link::channel::WORKER_VMS],
             subprocess_generation: 0,
             subprocess_parent: 0,
-            stdio_flags: [[0; 3]; PROCESS_TABLES],
             shell_io: crate::shell_io::ShellIo::new(),
             shell_fd: false,
             local_mac: None,
@@ -213,15 +230,12 @@ impl<'a> Sockets<'a> {
             } else {
                 Listener::Closed
             },
-            listener_cloexec: false,
-            listener_owners: 0,
             listener_nonblocking: false,
             native_ready: 0,
             dial_completion_pending: false,
             streams: core::array::from_fn(|_| Stream {
                 native: false,
                 client: None,
-                cloexec: [None; PROCESS_TABLES],
                 nonblocking: false,
                 tcp: Server::new(LISTEN_PORT),
             }),
@@ -275,8 +289,10 @@ impl<'a> Sockets<'a> {
             request.fill(0);
             request[32] = process as u8;
             request[33] = self.notified[slot] as u8;
-            request[34] = self.listener_owners as u8;
-            request[37] = (self.listener_owners >> 8) as u8;
+            let owners = self.descriptors.iter().enumerate().fold(0u16, |mask, (i, d)|
+                mask | (u16::from(d.listener.is_some()) << i));
+            request[34] = owners as u8;
+            request[37] = (owners >> 8) as u8;
             request[35] = (self.listener == Listener::Listening) as u8;
             request[36] = self.streams[..DIAL_SLOT].iter().filter(|s| s.client.is_none() && s.tcp.stream_id().is_some()).count() as u8;
             if let Some(header) = wait {
@@ -354,16 +370,11 @@ impl<'a> Sockets<'a> {
             self.events.close_all(process)?;
             self.files.reset_process(process)?;
         }
-        self.closed_stdio.fill(0);
-        self.package_cloexec.fill(0);
-        self.console_aliases.fill([None; 8]);
-        self.stdio_flags.fill([0; 3]);
+        self.descriptors.fill(DescriptorTable::INITIAL);
         self.listener = Listener::Closed;
-        self.listener_owners = 0;
         self.listener_nonblocking = false;
-        self.listener_cloexec = false;
         for stream in &mut self.streams {
-            *stream = Stream { native: false, client: None, cloexec: [None; PROCESS_TABLES], nonblocking: false, tcp: Server::new(LISTEN_PORT) };
+            *stream = Stream { native: false, client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) };
         }
         self.waiting.fill(None);
         self.notified.fill(true);
@@ -376,50 +387,62 @@ impl<'a> Sockets<'a> {
 
     fn close_on_exec(&mut self, process: usize) -> Option<()> {
         let pool = &Link::socket_endpoint(0).own.packages;
-        for alias in &mut self.console_aliases[process] {
+        for alias in &mut self.descriptors[process].console_aliases {
             if alias.is_some_and(|(_, cloexec)| cloexec) { *alias = None; }
         }
         self.events.close_on_exec(process)?;
-        for stream in &mut self.streams {
-            if stream.cloexec[process] == Some(true) { stream.cloexec[process] = None; }
+        for flag in &mut self.descriptors[process].streams {
+            if *flag == Some(true) { *flag = None; }
         }
         self.files.select_process(process)?;
         for fd in 0..3 {
-            if self.stdio_flags[process][fd] & SOCK_CLOEXEC != 0 {
+            if self.descriptors[process].stdio[fd].is_some_and(|flags| flags & SOCK_CLOEXEC != 0) {
                 pool.table(process)?.close(fd as u64);
                 self.files.close(fd as u64);
                 self.events.select_process(process)?;
                 self.events.close(fd as u64);
-                self.closed_stdio[process] |= 1 << fd;
-                self.stdio_flags[process][fd] = 0;
+                self.descriptors[process].stdio[fd] = None;
             }
         }
         for fd in (crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).chain(crate::files::HIGH_FILE_FDS) {
             if self.files.cloexec(fd).is_some_and(|flag| *flag) { self.files.close(fd); }
         }
         for bit in 0..8 {
-            if self.package_cloexec[process] & (1 << bit) != 0 {
+            if self.descriptors[process].package_cloexec & (1 << bit) != 0 {
                 pool.table(process)?.close(crate::link::channel::PACKAGE_FD + bit);
             }
         }
-        self.package_cloexec[process] = 0;
-        if self.listener_cloexec {
-            self.listener_owners &= !(1 << process);
-            if self.listener_owners == 0 { self.listener.close(); }
+        self.descriptors[process].package_cloexec = 0;
+        if self.descriptors[process].listener == Some(true) {
+            Self::release_listener(&mut self.descriptors, &mut self.listener, process);
         }
         Some(())
     }
 
     fn inherit_process_descriptors(&mut self, parent: usize, child: usize) -> Option<()> {
-        for stream in &mut self.streams { stream.cloexec[child] = stream.cloexec[parent]; }
+        if parent >= PROCESS_TABLES || parent == child { return None; }
+        Self::release_listener(&mut self.descriptors, &mut self.listener, child);
         self.files.inherit_descriptors(parent, child);
         self.events.inherit(parent, child)?;
-        self.closed_stdio[child] = self.closed_stdio[parent];
-        self.console_aliases[child] = self.console_aliases[parent];
-        self.stdio_flags[child] = self.stdio_flags[parent];
-        self.package_cloexec[child] = self.package_cloexec[parent];
-        self.listener_owners &= !(1 << child);
-        if self.listener_owners & (1 << parent) != 0 { self.listener_owners |= 1 << child; }
+        self.descriptors[child] = self.descriptors[parent];
+        Some(())
+    }
+
+    fn release_listener(tables: &mut [DescriptorTable], listener: &mut Listener, process: usize) {
+        if tables[process].listener.take().is_some()
+            && tables.iter().all(|d| d.listener.is_none()) {
+            listener.close();
+        }
+    }
+
+    // The monitor installs inherited package handles before publishing a fork.
+    // Only close that shared table on exit, never during replacement.
+    fn release_descriptors(&mut self, process: usize) -> Option<()> {
+        self.files.reset_process(process)?;
+        self.events.close_all(process)?;
+        Self::release_listener(&mut self.descriptors, &mut self.listener, process);
+        self.descriptors[process] = DescriptorTable::INITIAL;
+        Link::socket_endpoint(0).own.packages.table(process)?.close_all();
         Some(())
     }
 
@@ -434,7 +457,6 @@ impl<'a> Sockets<'a> {
         generation & !crate::link::channel::EXEC_GENERATION
     }
     fn sync_worker_descriptors(&mut self) -> Option<()> {
-        let pool = &Link::socket_endpoint(0).own.packages;
         for worker in 0..self.worker_generations.len() {
             use crate::link::channel::{worker_mailbox, worker_table, EXEC_GENERATION};
             let current = Link::socket_endpoint(worker_mailbox(worker)).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
@@ -442,20 +464,11 @@ impl<'a> Sockets<'a> {
             if current == previous { continue; }
             let table = worker_table(worker);
             if (current ^ previous) & !EXEC_GENERATION != 0 {
-                self.files.select_process(table)?;
-                self.files.drop_process_files();
-                self.events.close_all(table)?;
-                for stream in &mut self.streams { stream.cloexec[table] = None; }
-                self.listener_owners &= !(1 << table);
-                if current != 0 {
-                    let parent = usize::from(Link::socket_endpoint(worker_mailbox(worker)).socket_control().fork_parent_table.load(Relaxed));
-                    if parent >= crate::link::channel::PROCESS_TABLES || parent == table { return None; }
-                    self.inherit_process_descriptors(parent, table)?;
+                if current == 0 {
+                    self.release_descriptors(table)?;
                 } else {
-                    pool.table(table)?.close_all();
-                    self.console_aliases[table].fill(None);
-                    self.package_cloexec[table] = 0;
-                    if self.listener_owners == 0 { self.listener.close(); }
+                    let parent = usize::from(Link::socket_endpoint(worker_mailbox(worker)).socket_control().fork_parent_table.load(Relaxed));
+                    self.inherit_process_descriptors(parent, table)?;
                 }
             }
             if current & EXEC_GENERATION != 0 { self.close_on_exec(table)?; }
@@ -470,7 +483,6 @@ impl<'a> Sockets<'a> {
     }
 
     fn sync_subprocess_descriptors(&mut self, worker: usize) -> Option<()> {
-        let pool = &Link::socket_endpoint(0).own.packages;
         let child = crate::link::channel::SUBPROCESS_TABLE;
         let main_generation = Link::socket_endpoint(0).socket_control().vfork_generation.load(core::sync::atomic::Ordering::Acquire);
         let (parent, current) = if worker == 0 || main_generation != 0 { (0, main_generation) } else {
@@ -479,17 +491,9 @@ impl<'a> Sockets<'a> {
         let parent_changed = self.subprocess_parent != parent;
         self.subprocess_parent = parent;
         if parent_changed || (current ^ self.subprocess_generation) & !crate::link::channel::EXEC_GENERATION != 0 {
-            self.files.select_process(child)?;
-            self.files.drop_process_files();
-            self.events.close_all(child)?;
-            for stream in &mut self.streams { stream.cloexec[child] = None; }
             if current == 0 {
-                pool.table(child)?.close_all();
-            }
-            self.package_cloexec[child] = 0;
-            self.console_aliases[child].fill(None);
-            self.listener_owners &= !(1 << child);
-            if current != 0 {
+                self.release_descriptors(child)?;
+            } else {
                 self.inherit_process_descriptors(parent, child)?;
             }
         }
@@ -514,16 +518,7 @@ impl<'a> Sockets<'a> {
             let table = crate::link::channel::exec_thread_mailbox(0);
             let exits = Link::socket_endpoint(table).socket_control().exited_generation.load(core::sync::atomic::Ordering::Acquire);
             if exits != self.manager_exec_exits {
-                self.files.reset_process(table)?;
-                self.events.close_all(table)?;
-                for stream in &mut self.streams { stream.cloexec[table] = None; }
-                Link::socket_endpoint(0).own.packages.table(table)?.close_all();
-                self.listener_owners &= !(1 << table);
-                if self.listener_owners == 0 { self.listener.close(); }
-                self.console_aliases[table].fill(None);
-                self.package_cloexec[table] = 0;
-                self.closed_stdio[table] = 0;
-                self.stdio_flags[table] = [0; 3];
+                self.release_descriptors(table)?;
                 self.notified.fill(true);
                 self.manager_exec_exits = exits;
             }
@@ -538,18 +533,10 @@ impl<'a> Sockets<'a> {
         let exited = Link::socket_endpoint(0).socket_control().exited_generation.load(core::sync::atomic::Ordering::Acquire);
         let generation = Link::socket_endpoint(0).socket_control().service_generation.load(core::sync::atomic::Ordering::Acquire);
         if generation != self.service_generation { self.reset_service(generation)?; }
-        let pool = &Link::socket_endpoint(0).own.packages;
         let generation = Link::socket_endpoint(0).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
         if generation == 0 && self.fork_generation != 0 {
             let worker = THREAD_SLOTS - 1;
-            self.files.select_process(worker)?;
-            self.files.drop_process_files();
-            self.events.close_all(worker)?;
-            for stream in &mut self.streams { stream.cloexec[worker] = None; }
-            pool.table(worker)?.close_all();
-            self.console_aliases[worker].fill(None);
-            self.listener_owners &= !(1 << worker);
-            if self.listener_owners == 0 { self.listener.close(); }
+            self.release_descriptors(worker)?;
             self.notified.fill(true);
         } else if (generation ^ self.fork_generation) & !crate::link::channel::EXEC_GENERATION != 0 {
             let worker = THREAD_SLOTS - 1;
@@ -565,16 +552,8 @@ impl<'a> Sockets<'a> {
         // A daemonizing parent may exit immediately after publishing its child.
         // Install every inherited table above before releasing the parent's handles.
         if exited == self.service_generation.max(1) && exited != self.exited_generation {
-            self.files.select_process(0)?;
-            self.files.drop_process_files();
-            self.events.close_all(0)?;
-            for stream in &mut self.streams { stream.cloexec[0] = None; }
-            pool.table(0)?.close_all();
-            self.closed_stdio[0] = 7;
-            self.console_aliases[0].fill(None);
-            self.package_cloexec[0] = 0;
-            self.listener_owners &= !1;
-            if self.listener_owners == 0 { self.listener.close(); }
+            self.release_descriptors(0)?;
+            self.descriptors[0].stdio.fill(None);
             self.exited_generation = exited;
             self.notified.fill(true);
         }
@@ -602,8 +581,8 @@ impl<'a> Sockets<'a> {
         }
         // Exec and exit release descriptors without an output frame. Send the
         // final FIN here, once every process has dropped its reference.
-        for stream in &mut self.streams {
-            if stream.client.is_some() && stream.cloexec.iter().all(Option::is_none) {
+        for (index, stream) in self.streams.iter_mut().enumerate() {
+            if stream.client.is_some() && self.descriptors.iter().all(|d| !d.owns(index)) {
                 if stream.native {
                     native_stream().shutdown_write();
                     native_stream().shutdown_read();
@@ -743,10 +722,10 @@ impl<'a> Sockets<'a> {
                 .and_then(|digits| core::str::from_utf8(digits).ok()?.parse::<u64>().ok())
                 .filter(|&source| self.events.pipe_reader(source))
         } else { None };
-        let standard = (fd < 3).then(|| 1u8 << fd);
-        let closed = standard.is_some_and(|bit| self.closed_stdio[process] & bit != 0);
+        let standard = self.descriptors[process].stdio.get(fd as usize);
+        let closed = standard.is_some_and(Option::is_none);
         let alias_index = fd.wrapping_sub(CONSOLE_ALIAS_BASE) as usize;
-        let alias = self.console_aliases[process].get(alias_index).copied().flatten();
+        let alias = self.descriptors[process].console_aliases.get(alias_index).copied().flatten();
         // Duplicates share stream state. FD_CLOEXEC and close are descriptor-local.
         let fd = if matches!(nr, WRITE | DUP) || (nr == FCNTL && matches!(b, 3 | 4)) {
             alias.map_or(fd, |(stream, _)| stream)
@@ -763,12 +742,12 @@ impl<'a> Sockets<'a> {
         } else {
             fd.wrapping_sub(CLIENT) as usize
         };
-        let native = self.streams.get(index).is_some_and(|s| s.native && s.owned(process));
+        let native = self.streams.get(index).is_some_and(|s| s.native && s.client.is_some() && self.descriptors[process].owns(index));
         // The shell's mailbox is chosen by its own VMCS group. It cannot use
         // the SSH server's sockets, files, handles or control descriptors.
 
         let unix_alias = fd == LISTENER && self.events.is_unix(fd);
-        let owns_listener = self.listener_owners & (1 << process) != 0;
+        let owns_listener = self.descriptors[process].listener.is_some();
         let pipe_copy = match nr {
             OPENAT if c & !0x80000 == 0 => pipe.map(|source| (source, 0, c != 0)),
             FCNTL if matches!(b, 0 | 1030) && self.events.pipe_inode(fd).is_some() =>
@@ -844,64 +823,49 @@ impl<'a> Sockets<'a> {
             CHMOD => self.files.chmod_path(body, b as u32)
                 .unwrap_or_else(|| self.events.unix_chmod(body, b as u32)),
             BIND | LISTEN | ACCEPT | CLOSE | FCNTL | GETSOCKNAME | SETSOCKOPT
-                if crate::link::channel::PREFORK && fd == LISTENER && !owns_listener && !unix_alias && self.events.pipe_inode(fd).is_none() => -9,
+                if fd == LISTENER && !owns_listener && !unix_alias && self.events.pipe_inode(fd).is_none() => -9,
             CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,
             NEWFSTATAT if closed && body.is_empty() && c == 0x1000 => -9,
-            DUP2 if !shell && b == LISTENER && self.events.is_unix(fd) => {
-                let result = self.events.duplicate_stream_on_listener_fd(fd);
-                if result >= 0 && owns_listener {
-                    self.listener_owners &= !(1 << process);
-                    if self.listener_owners == 0 { self.listener.close(); }
-                }
-                result
-            }
+            DUP2 if c & !SOCK_CLOEXEC != 0 || (fd == b && c != 0) => -22,
             DUP2 if !closed && fd == b && fd < 3 => fd as i64,
-            DUP2 if !shell && b == 0 && packages.redirect_stdin(fd).is_some() => {
-                self.files.close(0);
-                self.events.close(0);
-                self.closed_stdio[process] &= !1;
-                self.stdio_flags[process][0] = 0;
-                0
-            }
-            DUP2 if !shell && b < 3 && self.files.status_flags(fd).is_some() => {
-                let result = self.files.redirect_standard(fd, b)?;
-                packages.close(b);
-                self.events.close(b);
-                self.closed_stdio[process] &= !(1 << b);
-                self.stdio_flags[process][b as usize] = u64::from(self.files.status_flags(b)?);
-                result
-            }
-            DUP2 if !shell && self.events.pipe_inode(fd).is_some() && matches!(b, LISTENER | CLIENT)
-                && crate::link::channel::WORKER_VMS != 0 && (0..crate::link::channel::WORKER_VMS).any(|w| crate::link::channel::worker_table(w) == process) => {
-                let result = self.events.redirect_pipe(fd, b);
-                if result >= 0 && b == CLIENT { self.streams[0].cloexec[process] = None; }
-                if result >= 0 && b == LISTENER && owns_listener {
-                    self.listener_owners &= !(1 << process);
-                    if self.listener_owners == 0 { self.listener.close(); }
-                }
-                result
-            }
-            DUP2 if !shell && self.events.pipe_inode(fd).is_some() && b < 3 => {
-                let result = self.events.redirect_pipe(fd, b);
-                if result >= 0 { packages.close(b); self.files.close(b); self.closed_stdio[process] &= !(1 << b); }
-                result
-            }
-            // Restore a saved standard stream after a shell redirection.
-            DUP2 if b < 3 && alias.is_some_and(|(stream, _)| stream == b) => {
-                packages.close(b);
-                self.events.close(b);
-                self.files.close(b);
-                self.closed_stdio[process] &= !(1 << b);
-                self.stdio_flags[process][b as usize] &= !SOCK_CLOEXEC;
+            DUP2 => 'duplicate: {
+                let pipe = !shell && self.events.pipe_inode(fd).is_some();
+                let unix = !shell && b == LISTENER && self.events.is_unix(fd);
+                let worker = (0..crate::link::channel::WORKER_VMS)
+                    .any(|w| crate::link::channel::worker_table(w) == process);
+                let mut flags = c;
+                if unix || (pipe && (b < 3 || (worker && matches!(b, LISTENER | CLIENT)))) {
+                    let result = if unix { self.events.duplicate_stream_on_listener_fd(fd) }
+                        else { self.events.redirect_pipe(fd, b) };
+                    if result < 0 || fd == b { break 'duplicate result; }
+                    if b >= 3 && c != 0 { self.events.fcntl(b, 2, 1); }
+                    if b == LISTENER { Self::release_listener(&mut self.descriptors, &mut self.listener, process); }
+                    if b == CLIENT { self.descriptors[process].streams[0] = None; }
+                    if b >= 3 { break 'duplicate result; }
+                    packages.close(b);
+                    self.files.close(b);
+                } else if !shell && b == 0 && packages.redirect_stdin(fd).is_some() {
+                    self.files.close(0);
+                    self.events.close(0);
+                } else if !shell && b < 3 && self.files.status_flags(fd).is_some() {
+                    self.files.redirect_standard(fd, b)?;
+                    packages.close(b);
+                    self.events.close(b);
+                    flags |= u64::from(self.files.status_flags(b)?) & !SOCK_CLOEXEC;
+                } else if b < 3 && alias.is_some_and(|(stream, _)| stream == b) {
+                    packages.close(b);
+                    self.events.close(b);
+                    self.files.close(b);
+                } else { break 'duplicate -9; }
+                self.descriptors[process].stdio[b as usize] = Some(flags);
                 b as i64
             }
-            DUP2 => -9,
             OPENAT | FCNTL if pipe_copy.is_some() => {
                 let (source, minimum, cloexec) = pipe_copy?;
-                let standard = (minimum..3).find(|&n| self.closed_stdio[process] & (1 << n) != 0);
+                let standard = (minimum..3).find(|&n| self.descriptors[process].stdio[n as usize].is_none());
                 let target = standard.or_else(|| {
                     (minimum.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD).find(|&n| {
-                        self.console_aliases[process][(n - CONSOLE_ALIAS_BASE) as usize].is_none()
+                        self.descriptors[process].console_aliases[(n - CONSOLE_ALIAS_BASE) as usize].is_none()
                             && self.events.pipe_inode(n).is_none()
                     })
                 });
@@ -909,14 +873,18 @@ impl<'a> Sockets<'a> {
                 else if let Some(target) = target {
                     let result = self.events.redirect_pipe(source, target);
                     if result >= 0 {
-                        if target < 3 { self.closed_stdio[process] &= !(1 << target); }
-                        if cloexec { self.events.fcntl(target, 2, 1); }
+                        if target < 3 {
+                            self.descriptors[process].stdio[target as usize] = Some(if cloexec { SOCK_CLOEXEC } else { 0 });
+                        } else if cloexec { self.events.fcntl(target, 2, 1); }
                     }
                     result
                 } else { -24 }
             }
             CLOSE if (matches!(fd, LISTENER | CLIENT) || (CONSOLE_ALIAS_BASE..crate::files::FILE_FD).contains(&fd)) && self.events.pipe_inode(fd).is_some() => self.events.close(fd),
-            READ | WRITE | FCNTL if fd < crate::events::BASE && self.events.pipe_inode(fd).is_some() => {
+            // Standard descriptor flags belong to the process even when a
+            // pipe supplies the data. Leave F_GETFD/F_SETFD to stdio below.
+            READ | WRITE | FCNTL if fd < crate::events::BASE && self.events.pipe_inode(fd).is_some()
+                && !(nr == FCNTL && fd < 3 && matches!(b, 1 | 2)) => {
                 match nr {
                     FCNTL => self.events.fcntl(fd, b, c),
                     WRITE if c == body.len() as u64 => {
@@ -943,7 +911,7 @@ impl<'a> Sockets<'a> {
                 packages.close(fd);
                 self.files.close(fd);
                 self.events.close(fd);
-                self.closed_stdio[process] |= standard.unwrap_or(0);
+                self.descriptors[process].stdio[fd as usize] = None;
                 0
             }
             GETPEERNAME | GETSOCKNAME if inetd_fd && self.streams[0].client.is_none() => {
@@ -1017,7 +985,7 @@ impl<'a> Sockets<'a> {
             GETSOCKOPT => {
                 let socket = self.events.is_unix(fd) || (fd == LISTENER && self.listener != Listener::Closed && owns_listener)
                     || (fd == SHELL_FD && self.shell_fd)
-                    || self.streams.get(index).is_some_and(|stream| stream.owned(process));
+                    || self.streams.get(index).is_some_and(|stream| stream.client.is_some() && self.descriptors[process].owns(index));
                 match (b, c) {
                     (SOL_SOCKET, SO_TYPE | SO_ERROR | SO_ACCEPTCONN) if !socket => -9,
                     (SOL_SOCKET, SO_TYPE | SO_ERROR | SO_ACCEPTCONN) if body.is_empty() => {
@@ -1056,7 +1024,7 @@ impl<'a> Sockets<'a> {
                         u32::from(available.is_some())
                     } else if i == LISTENER && owns_listener && self.listener == Listener::Dialing {
                         self.streams[DIAL_SLOT].readiness()
-                    } else if let Some(stream) = self.streams.get(i.wrapping_sub(CLIENT) as usize).filter(|s| s.owned(process)) {
+                    } else if let Some(stream) = self.descriptors[process].stream(&self.streams, i) {
                         stream.readiness()
                     } else if SSH && i <= 1 {
                         let tcp = &self.streams[0].tcp;
@@ -1112,7 +1080,7 @@ impl<'a> Sockets<'a> {
                         } else {
                             0
                         }
-                    } else if let Some(stream) = self.streams.get((target as u64).wrapping_sub(CLIENT) as usize).filter(|s| s.owned(process)) {
+                    } else if let Some(stream) = self.descriptors[process].stream(&self.streams, target as u64) {
                         stream.readiness()
                     } else {
                         32 // POLLNVAL
@@ -1127,7 +1095,7 @@ impl<'a> Sockets<'a> {
                 copied = 2 * count;
                 hits
             }
-            CONNECT if (fd == LISTENER && !owns_listener) || (fd == DIAL_FD && !self.streams[DIAL_SLOT].owned(process)) => -9,
+            CONNECT if (fd == LISTENER && !owns_listener) || (fd == DIAL_FD && !self.descriptors[process].owns(DIAL_SLOT)) => -9,
             CONNECT if body.len() == 16 && body[..2] == [2, 0]
                 && ((fd == LISTENER && self.listener == Listener::Created)
                     || (fd == DIAL_FD && self.streams[DIAL_SLOT].client == Some(0)))
@@ -1153,7 +1121,7 @@ impl<'a> Sockets<'a> {
                 }
                 self.streams[DIAL_SLOT].client = Some(1);
                 if fd == LISTENER {
-                    self.streams[DIAL_SLOT].cloexec[process] = Some(self.listener_cloexec);
+                    self.descriptors[process].streams[DIAL_SLOT] = self.descriptors[process].listener;
                     self.streams[DIAL_SLOT].nonblocking = self.listener_nonblocking;
                     self.listener = Listener::Dialing;
                 }
@@ -1192,7 +1160,7 @@ impl<'a> Sockets<'a> {
             // Each successful stream write emits a segment immediately.
             SETSOCKOPT if b == IPPROTO_TCP && c == TCP_NODELAY && body.len() == 4
                 && (fd == LISTENER && self.listener != Listener::Closed ||
-                    self.streams.get(index).is_some_and(|s| s.owned(process))) => 0,
+                    self.streams.get(index).is_some_and(|s| s.client.is_some() && self.descriptors[process].owns(index))) => 0,
             SETSOCKOPT if matches!((b, c), (SOL_SOCKET, SO_REUSEADDR) | (IPPROTO_TCP, TCP_NODELAY)) => -9,
             SETSOCKOPT => -92,
             GETDENTS64 => {
@@ -1215,21 +1183,22 @@ impl<'a> Sockets<'a> {
                 && (nr == DUP || matches!(b, 0 | 1030)) => {
                 let minimum = if nr == DUP { 0 } else { c };
                 if minimum >= crate::events::FD_LIMIT { -22 } else if let Some(target) = (minimum.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
-                    .find(|&n| self.console_aliases[process][(n - CONSOLE_ALIAS_BASE) as usize].is_none()
+                    .find(|&n| self.descriptors[process].console_aliases[(n - CONSOLE_ALIAS_BASE) as usize].is_none()
                         && self.events.pipe_inode(n).is_none()) {
-                    self.console_aliases[process][(target - CONSOLE_ALIAS_BASE) as usize] = Some((fd, nr == FCNTL && b == 1030));
+                    self.descriptors[process].console_aliases[(target - CONSOLE_ALIAS_BASE) as usize] = Some((fd, nr == FCNTL && b == 1030));
                     target as i64
                 } else { -24 }
             }
             DUP => -9,
-            CLOSE if alias.is_some() => { self.console_aliases[process][alias_index] = None; 0 }
+            CLOSE if alias.is_some() => { self.descriptors[process].console_aliases[alias_index] = None; 0 }
             FCNTL if alias.is_some() && b == 1 => i64::from(alias?.1),
             FCNTL if alias.is_some() && b == 2 => {
-                self.console_aliases[process][alias_index] = Some((alias?.0, c & 1 != 0));
+                self.descriptors[process].console_aliases[alias_index] = Some((alias?.0, c & 1 != 0));
                 0
             }
+            FCNTL if fd <= 2 && self.descriptors[process].stdio[fd as usize].is_none() => -9,
             FCNTL if fd <= 2 => {
-                let flags = &mut self.stdio_flags[process][fd as usize];
+                let flags = self.descriptors[process].stdio[fd as usize].as_mut()?;
                 match b {
                     1 => i64::from(*flags & SOCK_CLOEXEC != 0),
                     2 => {
@@ -1264,10 +1233,7 @@ impl<'a> Sockets<'a> {
                 c,
                 body,
                 (c == LISTENER && owns_listener && self.listener != Listener::Closed)
-                    || self
-                        .streams
-                        .get(c.wrapping_sub(CLIENT) as usize)
-                        .is_some_and(|s| s.owned(process)),
+                    || self.descriptors[process].stream(&self.streams, c).is_some(),
             ),
             EPOLL_PWAIT => {
                 let count = (b as usize).min(LIMIT / EPOLL_EVENT_BYTES);
@@ -1276,14 +1242,10 @@ impl<'a> Sockets<'a> {
                     &mut self.reply[8..8 + count * EPOLL_EVENT_BYTES],
                     |target| {
                         if target == LISTENER {
+                            if !owns_listener { return 0; }
                             return if self.listener == Listener::Dialing { self.streams[DIAL_SLOT].readiness() } else { u32::from(available.is_some()) };
                         }
-                        self.streams
-                            .get(target.wrapping_sub(CLIENT) as usize)
-                            .filter(|s| s.owned(process))
-                            .map_or(0, |s| {
-                                s.readiness()
-                            })
+                        self.descriptors[process].stream(&self.streams, target).map_or(0, Stream::readiness)
                     },
                 );
                 if n == 0 && !self.deadline_reached(c) {
@@ -1297,9 +1259,9 @@ impl<'a> Sockets<'a> {
             FCNTL if packages.lookup(fd).is_some() => {
                 let bit = 1u8 << (fd - crate::link::channel::PACKAGE_FD);
                 match b {
-                    1 => i64::from(self.package_cloexec[process] & bit != 0),
+                    1 => i64::from(self.descriptors[process].package_cloexec & bit != 0),
                     2 if c <= 1 => {
-                        self.package_cloexec[process] = (self.package_cloexec[process] & !bit) | (c as u8 * bit);
+                        self.descriptors[process].package_cloexec = (self.descriptors[process].package_cloexec & !bit) | (c as u8 * bit);
                         0
                     }
                     3 => 0x8000, // O_RDONLY | O_LARGEFILE on x86-64
@@ -1351,7 +1313,7 @@ impl<'a> Sockets<'a> {
                 } else {
                     self.streams
                         .get_mut(index)
-                        .filter(|s| s.owned(process))
+                        .filter(|s| s.client.is_some() && self.descriptors[process].owns(index))
                         .map(|s| &mut s.nonblocking)
                 };
                 match (mode, b) {
@@ -1386,17 +1348,17 @@ impl<'a> Sockets<'a> {
                 let flag = if fd >= crate::files::FILE_FD {
                     self.files.cloexec(fd)
                 } else if fd == LISTENER && self.listener != Listener::Closed {
-                    Some(&mut self.listener_cloexec)
+                    self.descriptors[process].listener.as_mut()
                 } else {
-                    self.streams
-                        .get_mut(index)
-                        .filter(|s| s.owned(process))
-                        .and_then(|s| s.cloexec[process].as_mut())
+                    self.descriptors[process].streams.get_mut(index).and_then(Option::as_mut)
                 };
                 match (flag, b) {
                     (Some(flag), 1) => i64::from(*flag),
                     (Some(flag), 2) => {
                         *flag = c & 1 != 0;
+                        if fd == LISTENER && self.listener == Listener::Dialing {
+                            self.descriptors[process].streams[DIAL_SLOT] = Some(c & 1 != 0);
+                        }
                         0
                     }
                     (None, _) => -9,
@@ -1495,9 +1457,9 @@ impl<'a> Sockets<'a> {
                 Some(Ok(index)) => packages.open(index).map_or(-24, |fd| {
                     let bit = 1u8 << (fd - crate::link::channel::PACKAGE_FD);
                     if c & 0x80000 != 0 {
-                        self.package_cloexec[process] |= bit;
+                        self.descriptors[process].package_cloexec |= bit;
                     } else {
-                        self.package_cloexec[process] &= !bit;
+                        self.descriptors[process].package_cloexec &= !bit;
                     }
                     fd as i64
                 }),
@@ -1582,16 +1544,15 @@ impl<'a> Sockets<'a> {
                 stream.tcp = Server::new(0);
                 stream.client = Some(0);
                 stream.nonblocking = b & SOCK_NONBLOCK != 0;
-                stream.cloexec[process] = Some(b & SOCK_CLOEXEC != 0);
+                self.descriptors[process].streams[DIAL_SLOT] = Some(b & SOCK_CLOEXEC != 0);
                 DIAL_FD as i64
             }
             SOCKET if self.listener != Listener::Closed || self.events.is_unix(LISTENER) => -24,
             SOCKET => {
                 self.events.forget(LISTENER);
-                self.listener_owners = 1 << process;
                 self.listener = Listener::Created;
                 self.listener_nonblocking = b & SOCK_NONBLOCK != 0;
-                self.listener_cloexec = b & SOCK_CLOEXEC != 0;
+                self.descriptors[process].listener = Some(b & SOCK_CLOEXEC != 0);
                 LISTENER as i64
             }
             BIND | LISTEN | ACCEPT if fd != LISTENER || self.listener == Listener::Closed => -9,
@@ -1628,7 +1589,7 @@ impl<'a> Sockets<'a> {
                     stream.client = Some(1);
                 } else { stream.client = stream.tcp.stream_id(); }
                 stream.nonblocking = c & SOCK_NONBLOCK != 0;
-                stream.cloexec[process] = Some(c & SOCK_CLOEXEC != 0);
+                self.descriptors[process].streams[i] = Some(c & SOCK_CLOEXEC != 0);
 
                 if b == 1 {
                     copied = SOCKADDR_BYTES;
@@ -1678,36 +1639,12 @@ impl<'a> Sockets<'a> {
                 if b != 0 { native_stream().shutdown_write(); }
                 0
             }
-            CLOSE if native => {
-                let s = &mut self.streams[index];
-                s.cloexec[process] = None;
-                if s.cloexec.iter().all(Option::is_none) {
-                    native_stream().shutdown_write();
-                    native_stream().shutdown_read();
-                    s.native = false;
-                    s.client = None;
-                    if fd == LISTENER { self.listener = Listener::Closed; }
-                }
-                0
-            }
-            CLOSE if outbound && self.streams[DIAL_SLOT].cloexec[process].is_none() => -9,
-            CLOSE if outbound => {
-                let s = &mut self.streams[DIAL_SLOT];
-                s.cloexec[process] = None;
-                if s.cloexec.iter().all(Option::is_none) {
-                    if s.tcp.stream_id().is_some() { frame = s.tcp.stream_close(out); }
-                    s.client = None;
-                    if fd == LISTENER { self.listener = Listener::Closed; }
-                }
-                0
-            }
-            CLOSE if fd == LISTENER && self.listener != Listener::Closed => {
-                self.listener_owners &= !(1 << process);
-                if self.listener_owners == 0 { self.listener.close(); }
+            CLOSE if fd == LISTENER && !outbound && owns_listener => {
+                Self::release_listener(&mut self.descriptors, &mut self.listener, process);
                 0
             }
             GETPEERNAME | GETSOCKNAME | CLOSE | READ | WRITE | SHUTDOWN
-                if self.streams.get(index).is_none_or(|s| !s.owned(process)) =>
+                if !self.descriptors[process].owns(index) || self.streams[index].client.is_none() =>
             {
                 -9
             }
@@ -1738,10 +1675,17 @@ impl<'a> Sockets<'a> {
                 }
             }
             CLOSE => {
-                let s = &mut self.streams[index];
-                s.cloexec[process] = None;
-                if s.cloexec.iter().all(Option::is_none) {
-                    if s.client == s.tcp.stream_id() { frame = s.tcp.stream_close(out); }
+                self.descriptors[process].streams[index] = None;
+                if fd == LISTENER { Self::release_listener(&mut self.descriptors, &mut self.listener, process); }
+                if self.descriptors.iter().all(|d| !d.owns(index)) {
+                    let s = &mut self.streams[index];
+                    if s.native {
+                        native_stream().shutdown_write();
+                        native_stream().shutdown_read();
+                        s.native = false;
+                    } else if (outbound && s.tcp.stream_id().is_some()) || s.client == s.tcp.stream_id() {
+                        frame = s.tcp.stream_close(out);
+                    }
                     s.client = None;
                 }
                 0

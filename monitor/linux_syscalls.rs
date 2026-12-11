@@ -94,18 +94,71 @@ fn marshal_iovecs(ram: &Ram, vectors: usize, count: usize, op: u64,
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route { Shim, Concurrent, Exclusive }
 
-// Classify the original ABI number before decoding guest arguments. Only
-// calls that preserve mappings and JIT state for every argument may run
-// concurrently. New calls and failed shim reflections require a rendezvous.
-pub fn route(nr: u64) -> Route {
+enum Arguments {
+    Direct, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathFlags,
+    Pipe, Dup, DupFlags, Owner, PathMode, Path,
+}
+
+// Scheduling applies to the original number, even when two ABI variants
+// share a service operation. Unlisted calls always rendezvous first.
+fn syscall_spec(nr: u64) -> (Route, u64, Arguments) {
     use super::shim_syscalls::*;
+    use Arguments::*;
+    use Route::*;
     match nr {
         TIME | GETTIMEOFDAY | CLOCK_GETTIME | CLOCK_GETRES | RT_SIGACTION | RT_SIGPROCMASK
         | GETPID | GETPPID | GETTID | SET_TID_ADDRESS
-        | GETUID | GETGID | GETEUID | GETEGID | GETGROUPS | SETRESUID | SETRESGID => Route::Shim,
-        READ | WRITE | WRITEV | SENDTO | RECVFROM | POLL | EPOLL_CTL | EPOLL_PWAIT
-        | EPOLL_CREATE1 => Route::Concurrent,
-        _ => Route::Exclusive,
+        | GETUID | GETGID | GETEUID | GETEGID | GETGROUPS | SETRESUID | SETRESGID => (Shim, nr, Direct),
+        READ | WRITE | WRITEV | POLL | EPOLL_CTL | EPOLL_CREATE1 => (Concurrent, nr, Direct),
+        SENDTO => (Concurrent, WRITE, ConnectedIo),
+        RECVFROM => (Concurrent, READ, ConnectedIo),
+        EPOLL_PWAIT => (Concurrent, nr, SignalMask),
+        ACCEPT | GETSOCKNAME | GETPEERNAME => (Exclusive, nr, Three),
+        ACCEPT4 => (Exclusive, ACCEPT, Direct),
+        EPOLL_CREATE => (Exclusive, EPOLL_CREATE1, EpollSize),
+        EPOLL_WAIT => (Exclusive, EPOLL_PWAIT, Three),
+        21 => (Exclusive, FACCESSAT2, AtPath), // access
+        22 => (Exclusive, PIPE2, Pipe),
+        DUP2 => (Exclusive, DUP2, Dup),
+        DUP3 => (Exclusive, DUP2, DupFlags),
+        2 => (Exclusive, OPENAT, AtPathFlags),
+        133 => (Exclusive, MKNODAT, AtPathFlags),
+        CHOWN | LCHOWN => (Exclusive, CHOWN, Owner),
+        MKDIR | CHMOD => (Exclusive, nr, PathMode),
+        READLINK | UNLINK | CHDIR => (Exclusive, nr, Path),
+        4 | 6 => (Exclusive, NEWFSTATAT, AtPath), // stat, lstat
+        _ => (Exclusive, nr, Direct),
+    }
+}
+
+pub fn route(nr: u64) -> Route { syscall_spec(nr).0 }
+
+fn canonical_call(gpr: &[u64; 15]) -> (u64, u64, u64, u64, u64) {
+    use Arguments::*;
+    const AT_FDCWD: u64 = -100i64 as u64;
+    let (nr, a, b, c, d) = (gpr[0], gpr[5], gpr[4], gpr[3], gpr[9]);
+    let (_, op, layout) = syscall_spec(nr);
+    match layout {
+        Direct => (op, a, b, c, d),
+        Three => (op, a, b, c, 0),
+        ConnectedIo => {
+            let flags = MSG_DONTWAIT | if op == WRITE { MSG_NOSIGNAL } else { MSG_PEEK };
+            if gpr[7] == 0 && gpr[8] == 0 && d & !flags == 0 { (op, a, b, c, d) }
+            else { (nr, a, b, c, d) }
+        }
+        EpollSize if a as i32 > 0 => (op, 0, 0, 0, 0),
+        SignalMask => (op, a, b, c, gpr[7]),
+        AtPath => (op, AT_FDCWD, a, b, 0),
+        AtPathFlags => (op, AT_FDCWD, a, b, c),
+        Pipe => (op, a, 0, 0, 0),
+        Dup => (op, a, b, 0, 0),
+        DupFlags if a as u32 != b as u32 && c as u32 & !O_CLOEXEC == 0 =>
+            (op, u64::from(a as u32), u64::from(b as u32), 0, u64::from(c as u32)),
+        // Preserve invalid variants for EINVAL before IPC.
+        EpollSize | DupFlags => (nr, a, b, c, d),
+        Owner => (op, 0, a, c, b),
+        PathMode => (op, 0, a, 0, b),
+        Path => (op, 0, a, 0, 0),
     }
 }
 
@@ -400,7 +453,7 @@ impl Process {
     }
     pub fn call_for_thread(&mut self, ram: &Ram, gpr: &mut [u64; 15], thread: usize) -> Option<bool> {
         if !core::ptr::eq(self.mailboxes, ram.mailboxes()) { return None; }
-        let (nr, a, b, c) = (gpr[0], gpr[5], gpr[4], gpr[3]); // RAX, RDI, RSI, RDX
+        let (nr, a, b, c, option) = canonical_call(gpr);
         if nr == super::shim_syscalls::TIMES {
             let clock = crate::ticks::clock(1).unwrap_or((u64::MAX, 0));
             gpr[0] = super::shim_syscalls::times(a, (clock.0, clock.1 as u32), |dst, buf| {
@@ -408,30 +461,6 @@ impl Process {
             }) as u64;
             return Some(true);
         }
-        // Canonicalize the userspace ABI before package and service dispatch.
-        let (nr, a, b, c, option) = match nr {
-            SENDTO if gpr[7] == 0 && gpr[8] == 0 && gpr[9] & !(MSG_DONTWAIT | MSG_NOSIGNAL) == 0 =>
-                (WRITE, a, b, c, gpr[9]),
-            RECVFROM if gpr[7] == 0 && gpr[8] == 0 && gpr[9] & !(MSG_DONTWAIT | MSG_PEEK) == 0 =>
-                (READ, a, b, c, gpr[9]),
-            ACCEPT | GETSOCKNAME | GETPEERNAME => (nr, a, b, c, 0),
-            ACCEPT4 => (ACCEPT, a, b, c, gpr[9]),
-            EPOLL_CREATE if a as i32 > 0 => (EPOLL_CREATE1, 0, 0, 0, 0),
-            EPOLL_WAIT => (EPOLL_PWAIT, a, b, c, 0),
-            EPOLL_PWAIT => (nr, a, b, c, gpr[7]), // signal mask
-            21 => (FACCESSAT2, -100i64 as u64, a, b, 0), // access(path, mode)
-            22 => (PIPE2, a, 0, 0, 0),
-            // Daemons use dup3(old, new, 0) when redirecting standard streams.
-            DUP3 if a as u32 != b as u32 && c as u32 == 0 =>
-                (DUP2, u64::from(a as u32), u64::from(b as u32), 0, 0),
-            2 => (OPENAT, -100i64 as u64, a, b, c),
-            133 => (MKNODAT, -100i64 as u64, a, b, c), // mknod(path, mode, dev)
-            CHOWN | LCHOWN => (CHOWN, 0, a, c, b), // The writable namespace contains no symlinks.
-            MKDIR | CHMOD => (nr, 0, a, 0, b),
-            READLINK | UNLINK | CHDIR => (nr, 0, a, 0, 0),
-            4 | 6 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
-            _ => (nr, a, b, c, gpr[9]),
-        };
         let packages = &self.mailboxes.socket_endpoint(0)?.peer.packages.table(self.file_table)?;
         if let Some(answer) = super::package::syscall(ram, packages, nr, [a, b, c, option, gpr[7], gpr[8]]) {
             gpr[0] = answer.map_or_else(|e| (-i64::from(e)) as u64, |v| v as u64);
@@ -835,9 +864,8 @@ impl Process {
                     }
                 }
             }
-            DUP3 if a as u32 == b as u32 || c as u32 & !O_CLOEXEC != 0 => Some(22),
-            DUP3 => Some(38), // Atomic duplicate with close-on-exec is unsupported.
-            DUP2 => { args = [nr, a, b, 0]; None }
+            DUP3 => Some(22),
+            DUP2 => { args = [nr, a, b, option]; None }
             EPOLL_CREATE => Some(22), // Nonpositive legacy size hint.
             DUP | EPOLL_CREATE1 | EVENTFD2 => {
                 args = [nr, a, if nr == EVENTFD2 { b } else { 0 }, 0];
@@ -1373,7 +1401,7 @@ mod tests {
             assert_eq!(regs[0] as i64, -errno);
             assert!(process.pending.is_none());
         }
-        for (source, target, flags, errno) in [(3, 3, 0, 22), (3, 2, 1, 22), (3, 2, 0x80000, 38)] {
+        for (source, target, flags, errno) in [(3, 3, 0, 22), (3, 2, 1, 22)] {
             let mut regs = [0; 15];
             regs[0] = 292;
             regs[5] = source;
@@ -1388,7 +1416,7 @@ mod tests {
             let mut process = Process::new(0);
             let mut regs = [0; 15];
             regs[0] = nr;
-            if nr == 292 { regs[5] = 3; regs[4] = 2; }
+            if matches!(nr, 33 | 292) { regs[5] = 3; regs[4] = 2; regs[3] = 0x80000; }
             if nr == 271 {
                 let mask = 0x85807u64.to_ne_bytes();
                 assert!(MAPPED.write(dst + 16, &mask));
@@ -1437,6 +1465,7 @@ mod tests {
                             n => n,
                         })
                     );
+                    if matches!(nr, 33 | 292) { assert_eq!(word(&wire, 3), Some(if nr == 292 { 0x80000 } else { 0 })); }
                     if nr == 53 {
                         assert_eq!(word(&wire, 1), Some(1));
                         assert_eq!(word(&wire, 2), Some(1));
