@@ -53,6 +53,7 @@ pub const COPY_OUT: u32 = 0x4000_a400;
 // nanoseconds from the same sample. All-ones seconds indicates no sample.
 pub const CLOCK_SAMPLE: u32 = 0x4000_a300;
 pub const TIMES: u64 = 100;
+pub const CLOCK_TICKS_PER_SECOND: u64 = 100;
 pub const CLOCK_GETTIME: u64 = 228;
 pub const CLOCK_GETRES: u64 = 229;
 
@@ -115,7 +116,8 @@ pub fn times(dst: u64, sample: (u64, u32), copy: impl FnOnce(u64, &[u8; 32]) -> 
     let (seconds, nanos) = sample;
     if seconds == u64::MAX { return -22; }
     if dst != 0 && !copy(dst, &[0; 32]) { return -14; }
-    seconds.wrapping_mul(100).wrapping_add(u64::from(nanos / 10_000_000)) as i64
+    let partial_ticks = u64::from(nanos) / (1_000_000_000 / CLOCK_TICKS_PER_SECOND);
+    seconds.wrapping_mul(CLOCK_TICKS_PER_SECOND).wrapping_add(partial_ticks) as i64
 }
 
 #[test]

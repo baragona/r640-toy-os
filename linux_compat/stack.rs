@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 
+const AT_CLKTCK: u64 = 17;
+
 // The loader places the image facts, environment count,
 // argument count and argument pointers in the private shim boot page.
 pub const HEADER_WORDS: usize = 7;
 pub const BOOT_WORDS: usize = HEADER_WORDS + super::boot::EXEC_POINTERS;
-pub const STACK_WORDS: usize = super::boot::EXEC_POINTERS + 3 + 26; // argc, terminators and 13 auxiliary pairs
+pub const STACK_WORDS: usize = super::boot::EXEC_POINTERS + 3 + 28; // argc, terminators and 14 auxiliary pairs
 
 pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS], filename: u64) -> Option<()> {
     let [phdr, phnum, interpreter, entry, random, envc, argc] = *boot.first_chunk::<HEADER_WORDS>()?;
@@ -19,7 +21,7 @@ pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS], filena
     let aux = [
         [3, phdr], [4, 56], [5, phnum], [6, 4096], [7, interpreter],
         [9, entry], [25, random], [11, user_id], [12, user_id],
-        [13, user_id], [14, user_id], [31, filename], [0, 0],
+        [13, user_id], [14, user_id], [AT_CLKTCK, super::shim_syscalls::CLOCK_TICKS_PER_SECOND], [31, filename], [0, 0],
     ];
     if vector + aux.len() * 2 > out.len() { return None; }
     out[0] = argc as u64;
@@ -27,10 +29,7 @@ pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS], filena
     *out.get_mut(argc + 1)? = 0;
     for (slot, value) in out.get_mut(argc + 2..vector - 1)?.iter_mut().zip(env) { *slot = *value; }
     *out.get_mut(vector - 1)? = 0;
-    for (slot, pair) in out.get_mut(vector..)?.as_chunks_mut::<2>().0.iter_mut().zip(aux) {
-        slot[0] = pair[0];
-        slot[1] = pair[1];
-    }
+    out.get_mut(vector..vector + aux.len() * 2)?.copy_from_slice(aux.as_flattened());
     Some(())
 }
 
@@ -46,7 +45,7 @@ fn full_stack_keeps_environment_and_auxiliary_vector_within_the_header() {
     assert_eq!(initialize(&mut out, &boot, 0x4567), Some(()));
     assert_eq!(out[0], argc as u64);
     assert_eq!(&out[argc + 1..argc + 4], &[0, 0x1234, 0]);
-    assert_eq!(&out[STACK_WORDS - 4..], &[31, 0x4567, 0, 0]);
+    assert_eq!(&out[STACK_WORDS - 6..], &[17, 100, 31, 0x4567, 0, 0]);
     for count in [argc as u64 + 1, u64::MAX] {
         boot[6] = count;
         let original = out;
