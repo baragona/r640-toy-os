@@ -136,7 +136,7 @@ pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<shim_syscalls::Disp
 const _: () = assert!(SESSION_LEADER + 8 <= SIGNAL_ACTIONS + PAGE);
 // Worker contexts beyond the shim prefix use a separate supervisor-only bank.
 const PREFIX_STACKS: usize = (SIGNAL_ACTIONS - TRAP_STACK_BASE) / (2 * PAGE);
-const EXTRA_STACK_BASE: usize = 0x1a0000;
+const EXTRA_STACK_BASE: usize = if super::channel::PEER_THREAD_SLOTS == 32 { super::channel::TEST_REPORT + PAGE } else { 0x1a0000 };
 const EXTRA_STACK_END: usize = EXTRA_STACK_BASE
     + super::channel::MAX_THREAD_CONTEXTS.saturating_sub(PREFIX_STACKS) * 2 * PAGE;
 const _: () = assert!(super::channel::MAX_THREAD_CONTEXTS * TSS_STRIDE <= PAGE

@@ -22,6 +22,9 @@ fi
 if [ "${WORKLOAD_NETWORK:-}" = private ] && [ "${PEER_THREADS:-4}" = 16 ]; then
     endpoints=16
     ipc_base=0x150000
+elif [ "${WORKLOAD_NETWORK:-}" = private ] && [ "${PEER_THREADS:-4}" = 32 ]; then
+    endpoints=32
+    ipc_base=0x130000
 fi
 images="app kernel driver web manager"
 if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-kernel"; fi

@@ -16,7 +16,7 @@ pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
     Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, b"16" => 16, b"17" => 17, _ => panic!("unsupported Passenger core thread count") },
 };
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD && EXEC_THREADS == 6);
-pub const BASE: usize = if CORE_THREADS == 17 { 0x132000 } else if CORE_THREADS > 1 { 0x130000 } else if PEER_THREAD_SLOTS == 16 { 0x150000 } else { 0x160000 };
+pub const BASE: usize = if CORE_THREADS == 17 { 0x132000 } else if CORE_THREADS > 1 || PEER_THREAD_SLOTS == 32 { 0x130000 } else if PEER_THREAD_SLOTS == 16 { 0x150000 } else { 0x160000 };
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
@@ -28,6 +28,7 @@ pub const PEER_THREAD_SLOTS: usize = if PRIVATE_ETHERNET {
         Some(value) => match value.as_bytes() {
             b"" | b"4" => THREAD_SLOTS,
             b"16" => 16,
+            b"32" => 32,
             _ => panic!("unsupported peer thread budget"),
         },
     }
