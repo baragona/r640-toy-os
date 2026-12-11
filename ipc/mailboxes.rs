@@ -18,10 +18,11 @@ pub const BASE: usize = if CORE_THREADS == 17 { 0x132000 } else if CORE_THREADS 
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
 // Initial Nginx process, daemonized master and worker, watchdog, core, helper and two WSGI workers.
-pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else { THREAD_SLOTS };
+pub const CONTAINER_PROCESS: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"container"));
+pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else { THREAD_SLOTS + CONTAINER_PROCESS as usize };
 const _: () = assert!(PROCESS_TABLES <= u16::BITS as usize);
 pub const MAX_THREAD_CONTEXTS: usize = if THREAD_POOL_LIMIT >= 32 { 32 } else if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
-const EXEC_ENDPOINTS: usize = if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
+const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { THREAD_SLOTS + 1 } else if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { 0 };
 pub const fn worker_mailbox(worker: usize) -> usize { EXEC_ENDPOINTS + CORE_THREADS - 1 + worker }
 pub const fn worker_table(worker: usize) -> usize { if worker == 0 { 1 } else { worker + 3 } }
@@ -78,7 +79,7 @@ pub const THREAD_POOL_MASK: u64 = {
 pub const MAILBOX_COUNT: usize = 6 + 2 * SOCKET_ENDPOINTS;
 pub const fn exec_thread_mailbox(slot: usize) -> usize {
     assert!(slot < EXEC_THREADS);
-    if slot == 0 { 2 } else if EXEC_THREADS == 2 { 1 } else { THREAD_SLOTS + slot - 1 }
+    if slot == 0 { if CONTAINER_PROCESS { THREAD_SLOTS } else { 2 } } else if EXEC_THREADS == 2 { 1 } else { THREAD_SLOTS + slot - 1 }
 }
 pub const REPORT_RUNTIME: usize = 360;
 pub const REPORT_SCHEDULER: usize = REPORT_RUNTIME + size_of::<u64>();
@@ -157,7 +158,8 @@ pub const EXEC_THREADS: usize = match option_env!("LINUX_EXEC_THREADS") {
     },
 };
 const _: () = assert!(EXEC_THREADS == 1 || EXEC_CHILD);
-const _: () = assert!(!EXEC_CHILD || PREFORK);
+const _: () = assert!(!EXEC_CHILD || PREFORK || CONTAINER_PROCESS);
+const _: () = assert!(!CONTAINER_PROCESS || EXEC_CHILD && EXEC_THREADS == 1 && CORE_THREADS == 1);
 pub const SQL_CONTENTION: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-contention"));
 pub const SQL_RECOVERY_TEST: bool = (SQL_CONTENTION || matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-file")))
     && matches!(option_env!("LINUX_EXECUTABLE"), Some(name) if matches!(name.as_bytes(), b"sqlite3"))
@@ -168,7 +170,8 @@ impl Role {
             Self::Worker(worker) => Some(worker_mailbox(worker)),
             Self::Linux => Some(0),
             Self::Shell | Self::SqlWriter | Self::ForkChild => Some(THREAD_SLOTS - 1),
-            Self::SqlRecovery | Self::ExecChild => Some(2),
+            Self::SqlRecovery => Some(2),
+            Self::ExecChild => Some(exec_thread_mailbox(0)),
             _ => None,
         }
     }

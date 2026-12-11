@@ -8,6 +8,7 @@ case "${LINUX_EXEC_THREADS:-1}" in
     3|4|5|6) endpoints=$((3 + LINUX_EXEC_THREADS)) ;;
     *) exit 1 ;;
 esac
+if [ "${LINUX_MODE:-}" = container ]; then endpoints=$((endpoints + 1)); fi
 ipc_base=0x160000
 case "${LINUX_CORE_THREADS:-1}" in
     1) ;;

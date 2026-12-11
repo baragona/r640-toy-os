@@ -73,7 +73,7 @@ static FORK_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::L
     super::threads::Threads::child_group(Role::ForkChild.primary_socket_slot().unwrap()),
 );
 static RECOVERY_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
-    super::threads::Threads::with_endpoint(Role::SqlRecovery.primary_socket_slot().unwrap(), channel::EXEC_THREADS),
+    super::threads::Threads::with_endpoint(channel::exec_thread_mailbox(0), channel::EXEC_THREADS),
 );
 // A workload exit publishes its status before its final vCPU retires.
 static EXIT_CODES: [core::sync::atomic::AtomicU32; ROLES.len()] =

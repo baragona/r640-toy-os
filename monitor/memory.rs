@@ -912,7 +912,9 @@ impl Ept {
     /// reload leaves the process stopped. Device and kernel images are ineligible.
     pub(super) fn reload_process(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
         use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
-        if !super::channel::PREFORK || !matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild) {
+        let reloadable = super::channel::PREFORK && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild)
+            || super::channel::CONTAINER_PROCESS && role == Role::ExecChild;
+        if !reloadable {
             return None;
         }
         let bank = ram.high()?;
