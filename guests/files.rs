@@ -519,6 +519,9 @@ impl Files {
 
     pub fn create_temp(&mut self, dir: u64, path: &[u8], flags: u64, mode: u32) -> Option<i64> {
         if TEMP_FILES == 0 || dir as u32 != AT_FDCWD { return None; }
+        // Legacy x86-64 open/openat ignores these unassigned bits. They
+        // confer no access rights and must not survive in F_GETFL.
+        let flags = flags & !0x28;
         let key = Self::writable_file_key(path)?;
         let name = key.strip_prefix(b"/tmp/").or_else(|| key.strip_prefix(b"/run/")).unwrap_or(&key[1..]);
         if name.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b"..")) { return None; }
@@ -1918,7 +1921,7 @@ fn mounted_directory_supports_startup_writability_probe() {
     let directory = [root, b"/"].concat();
     assert_eq!(files.stat(cwd, &directory, 0, &mut [0; 144]), 0);
     let probe = [root, b"/is_writable"].concat();
-    let fd = files.create_temp(cwd, &probe, 0x40 | 0x80 | 0x100, 0o640).unwrap();
+    let fd = files.create_temp(cwd, &probe, 0x1e8, 0o640).unwrap();
     assert!(fd >= 0);
     assert_eq!(files.close(fd as u64), 0);
     assert_eq!(files.access(cwd, &probe, 4), 0);
