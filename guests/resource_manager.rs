@@ -65,7 +65,9 @@ pub fn run() -> ! {
     let exec = crate::link::channel::EXEC_CHILD;
     let request = include_bytes!(env!("CONTAINER_EXEC_REQUEST"));
     let together = option_env!("CONTAINER_START_TOGETHER") == Some("1");
-    assert!(!together || crate::link::channel::PRIVATE_ETHERNET && request.is_empty());
+    let wait_for_peer = option_env!("CONTAINER_WAIT_FOR_PEER") == Some("1");
+    assert!(!(together && wait_for_peer));
+    assert!(!(together || wait_for_peer) || crate::link::channel::PRIVATE_ETHERNET && request.is_empty());
     let after_listen = crate::link::channel::EXEC_AFTER_LISTEN;
     assert!(!after_listen || exec && !sql_test && !request.is_empty());
     let fork_child = crate::link::channel::PREFORK;
@@ -93,9 +95,11 @@ pub fn run() -> ! {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
     }
-    if after_listen {
-        let signal = control_grant(0, false, crate::link::channel::LISTENER_READY_SIGNAL);
-        assert_eq!(__cpuid_count(abi::GRANT + namespace(1), signal).eax, 0);
+    if after_listen || wait_for_peer {
+        // Wake the primary client on peer listen, or the health process on primary listen.
+        let (service, waiter) = if wait_for_peer { (3, 4) } else { (1, 0) };
+        let signal = control_grant(waiter, false, crate::link::channel::LISTENER_READY_SIGNAL);
+        assert_eq!(__cpuid_count(abi::GRANT + namespace(service), signal).eax, 0);
     }
     let mut writer_held = sql_test;
     let mut reader_held = sql_test && option_env!("LINUX_MODE") == Some("sqlite-file");
@@ -174,7 +178,7 @@ pub fn run() -> ! {
     for slot in 1..crate::link::channel::EXEC_THREADS { grant_reply(crate::link::channel::exec_thread_mailbox(slot) as u32, 0, 0); }
     if sql_test || shell || fork_child { grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0); }
     if crate::link::channel::PRIVATE_ETHERNET {
-        assert!((after_listen || together) && counts[2] > 0);
+        assert!((after_listen || together || wait_for_peer) && counts[2] > 0);
         reserve_bank(2);
         create_suspended(2, boot::EXEC, false);
         let dedicated = if crate::link::channel::PEER_FORK { 1 } else { crate::link::channel::PEER_THREAD_SLOTS };
@@ -204,7 +208,7 @@ pub fn run() -> ! {
         // The packaged awk workload gets 8 MiB for brk, mmap and its shared libraries.
         assert_eq!(__cpuid_count(abi::SET_HEAP_PAGES + namespace(4), 2048).eax, 0);
     }
-    create_suspended(4, boot::MAIN, false);
+    create_suspended(4, boot::MAIN, wait_for_peer);
     #[cfg(linux_diagnostic)]
     assert_eq!(__cpuid_count(abi::CANCEL_MEMORY + namespace(4), _main_bank).eax, u32::MAX);
     #[cfg(linux_diagnostic)]
@@ -244,8 +248,8 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::RESUME + schedule, 0).eax, 0);
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);
-    // Clients can handle readiness in userspace once all grants are installed.
-    if together { assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0); }
+    // Start the peer only after the primary has installed its wait.
+    if together || wait_for_peer { assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0); }
     let launch_health = || {
         let address = u32::try_from(request.as_ptr() as usize).expect("manager address");
         let launch = __cpuid_count(abi::EXEC_CONTAINER + container, address);
@@ -282,7 +286,7 @@ pub fn run() -> ! {
                 if live == 0 {
                     assert_ne!(__cpuid_count(abi::REMAINING_COUNT + 1, 0).eax, 0);
                     peer_container = None;
-                    if !together {
+                    if after_listen {
                         assert_ne!(__cpuid_count(abi::REMAINING_COUNT + 4, 0).eax, 0);
                         health_pid = Some(launch_health());
                     }

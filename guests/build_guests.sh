@@ -2,14 +2,18 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
 out=$1
-if [ "${CONTAINER_START_TOGETHER:-0}" = 1 ]; then
+case "${CONTAINER_START_TOGETHER:-0}:${CONTAINER_WAIT_FOR_PEER:-0}" in
+    0:0|1:0|0:1) ;;
+    *) echo "select at most one private startup mode" >&2; exit 1 ;;
+esac
+if [ "${CONTAINER_START_TOGETHER:-0}" = 1 ] || [ "${CONTAINER_WAIT_FOR_PEER:-0}" = 1 ]; then
     if [ "${WORKLOAD_NETWORK:-}" != private ] || [ "${CONTAINER_EXEC_AFTER_LISTEN:-0}" != 0 ] || [ -s "${CONTAINER_EXEC_REQUEST:-/dev/null}" ]; then
-        echo "concurrent startup requires a private pair without an exec health check" >&2
+        echo "client startup requires a private pair without an exec health check" >&2
         exit 1
     fi
 elif [ "${WORKLOAD_NETWORK:-}" = private ]; then
     if [ "${CONTAINER_EXEC_AFTER_LISTEN:-0}" != 1 ] || [ ! -s "${CONTAINER_EXEC_REQUEST:-/dev/null}" ]; then
-        echo "private deployment requires an exec health check after listen or concurrent startup" >&2
+        echo "private deployment requires a health check, concurrent startup or waiting for the peer" >&2
         exit 1
     fi
 fi
@@ -68,8 +72,8 @@ for image in $images; do (
         export STREAM_PEER_PORT=$primary_port
         export TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null
         unset LINUX_RUNTIME_FILE
-        # Only the primary service receives the manager’s listener signal grant.
-        unset CONTAINER_EXEC_AFTER_LISTEN
+        # Only the service holding the listener signal grant may send it.
+        export CONTAINER_EXEC_AFTER_LISTEN=${CONTAINER_WAIT_FOR_PEER:-0}
         if [ "${WORKLOAD_NETWORK:-}" = private ]; then
             export STREAM_PEER_IPV4=$primary_ipv4
             export TOY_IPV4=${PEER_IPV4:?private peer needs an IPv4 address}

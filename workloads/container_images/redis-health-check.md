@@ -119,7 +119,7 @@ A database image that places its PID file and Unix socket under
 `/var/run/mysqld` can set `PEER_RUNTIME_DIR=/var/run/mysqld`. Its private
 service stores these entries in memory alongside its configured tmpfs.
 
-### Starting a client and a server together
+### Choosing the startup order
 
 When the primary is a client waiting for the peer, set
 `WORKLOAD_NETWORK=private` and `CONTAINER_START_TOGETHER=1`. Omit
@@ -127,6 +127,14 @@ When the primary is a client waiting for the peer, set
 starts both workloads after installing the grants. The client must retry
 connections until the server listens. This mode still reserves the primary
 exec slot and requires a packaged `LINUX_EXEC_CHILD`.
+
+If the primary client needs a listening server on its first connection, use
+`CONTAINER_WAIT_FOR_PEER=1` instead of `CONTAINER_START_TOGETHER=1`, with the
+same private network and empty exec request. The manager parks the client
+before starting the peer. Only the peer service gets the signal grant to
+wake it, on the first successful listen by the peer's main process on
+`PEER_LISTEN_PORT`. A server that never listens leaves the client parked.
+Applications that need a protocol health check must still run one.
 
 With the default startup order, only the primary service signals the
 listener grant. The manager starts the peer after the health command
