@@ -1197,6 +1197,16 @@ fn both_image_executables_load_their_own_interpreter() {
         assert_eq!(value, *expected);
     }
     assert_ne!(MAIN.physical(memory::BOOT_INFO), PEER.physical(memory::BOOT_INFO));
+    if channel::CONTAINER_PROCESS {
+        let address = PEER.map_anonymous(memory::PAGE, 3).unwrap();
+        assert!(PEER.write(address, b"old process"));
+        let replacement = peer::FILES.iter().find(|(path, _)| *path == "/usr/bin/bash")
+            .map_or(include_bytes!(env!("PEER_PROGRAM")).as_slice(), |(_, image)| *image);
+        tables[1].reload_process(&PEER, channel::Role::PeerProcess, replacement).unwrap();
+        assert!(!PEER.user_range(address, memory::PAGE, true));
+        tables[1].check_isolation(&PEER, channel::Role::PeerProcess);
+        tables[0].check_isolation(&MAIN, channel::Role::Linux);
+    }
 }
 
 #[test]
