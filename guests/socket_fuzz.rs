@@ -684,6 +684,16 @@ fn socket_packets_and_ethernet_frames() {
         let (status, stat) = request(&mut service, 0, [abi::NEWFSTATAT, fd as u64, 0, 0x1000], &[]);
         assert_eq!(status, 0);
         assert_eq!(u32::from_le_bytes(stat[24..28].try_into().unwrap()) & 0o777, 0o644);
+        let block = [0x5a; abi::LIMIT];
+        assert_eq!(request(&mut service, 0, [abi::WRITE, fd as u64, abi::ASK_FILE_CONTINUATION,
+            block.len() as u64], &block).0, abi::FULL_FILE_CHUNK);
+        assert_eq!(request(&mut service, 0, [abi::WRITE, fd as u64, abi::CONTINUE_FILE_IO, 3], b"end").0, 3);
+        assert_eq!(request(&mut service, 0, [abi::LSEEK, fd as u64, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::READ, fd as u64, abi::ASK_FILE_CONTINUATION,
+            block.len() as u64], &[]), (abi::FULL_FILE_CHUNK, block.to_vec()));
+        assert_eq!(request(&mut service, 0, [abi::READ, fd as u64, abi::CONTINUE_FILE_IO, 3], &[]),
+            (3, b"end".to_vec()));
+        assert_eq!(request(&mut service, 0, [abi::READ, u64::MAX, abi::CONTINUE_FILE_IO, 1], &[]).0, -9);
         if link::channel::WORKER_VMS == 0 {
             let mut copies = Vec::new();
             loop {

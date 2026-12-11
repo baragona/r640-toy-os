@@ -104,7 +104,7 @@ enum Reply {
         len: usize,
         capacity: usize,
     },
-    PositionedIo { read: bool, fd: u64, base: usize, offset: u64, total: usize, done: usize },
+    FileIo { read: bool, fd: u64, base: usize, offset: Option<u64>, total: usize, done: usize },
     Write {
         capacity: usize,
     },
@@ -165,7 +165,7 @@ impl Process {
     }
 
     pub fn interrupt_read(&self) {
-        if matches!(self.pending, Some(Reply::Read { .. })) {
+        if matches!(self.pending, Some(Reply::Read { .. } | Reply::FileIo { read: true, offset: None, .. })) {
             if let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) { endpoint.interrupt_read(); }
         }
     }
@@ -215,8 +215,10 @@ impl Process {
             return true;
         };
         let data = &bytes[8..];
-        if let Reply::PositionedIo { read, fd, base, offset, total, done } = expected {
+        if let Reply::FileIo { read, fd, base, offset, total, done } = expected {
             let count = (total - done).min(LIMIT);
+            let more = offset.is_some() || ret == FULL_FILE_CHUNK;
+            let ret = if offset.is_none() && ret == FULL_FILE_CHUNK && count == LIMIT { LIMIT as i64 } else { ret };
             if ret < -4095 || ret > count as i64 || data.len() != if read { ret.max(0) as usize } else { 0 } { return true; }
             if read && !data.is_empty() {
                 let Some(dst) = base.checked_add(done) else { return true; };
@@ -229,12 +231,17 @@ impl Process {
             }
             let done = done + ret as usize;
             *result = done as u64;
-            if ret as usize != count || done == total { return true; }
+            if !more || ret as usize != count || done == total { return true; }
             let count = (total - done).min(LIMIT);
             let Some(addr) = base.checked_add(done) else { return true; };
-            let Some(pos) = offset.checked_add(done as u64).filter(|p| *p <= i64::MAX as u64) else { return true; };
+            let (op, pos) = if let Some(start) = offset {
+                let Some(pos) = start.checked_add(done as u64).filter(|p| *p <= i64::MAX as u64) else { return true; };
+                (if read { PREAD } else { PWRITE }, pos)
+            } else {
+                (if read { READ } else { WRITE }, CONTINUE_FILE_IO)
+            };
             let mut packet = [0; HEADER + LIMIT];
-            for (word, value) in packet[..HEADER].chunks_exact_mut(8).zip([if read { PREAD } else { PWRITE }, fd, pos, count as u64]) {
+            for (word, value) in packet[..HEADER].chunks_exact_mut(8).zip([op, fd, pos, count as u64]) {
                 word.copy_from_slice(&value.to_le_bytes());
             }
             if !ram.user_range(addr, count, read) { return true; }
@@ -243,7 +250,7 @@ impl Process {
                 HEADER + count
             };
             if !self.mailboxes.socket_endpoint(self.slot).is_some_and(|ep| ep.send(&packet[..length])) { return true; }
-            self.pending = Some(Reply::PositionedIo { read, fd, base, offset, total, done });
+            self.pending = Some(Reply::FileIo { read, fd, base, offset, total, done });
             return false;
         }
         let valid = if ret < 0 {
@@ -285,7 +292,7 @@ impl Process {
                     }
                     true
                 }
-                Reply::PositionedIo { .. } => false,
+                Reply::FileIo { .. } => false,
                 Reply::Write { capacity } => data.is_empty() && ret as usize <= capacity,
                 Reply::Address { dst, len, capacity } => {
                     let copied = capacity.min(data.len());
@@ -1005,8 +1012,9 @@ impl Process {
                         args[2] = crate::cpu::random_word()?;
                     }
                     args[3] = count as u64; // never forward a guest address
-                    if nr == PREAD && c > LIMIT as u64 {
-                        expected = Reply::PositionedIo { read: true, fd: a, base: b as usize, offset: gpr[9],
+                    if matches!(gpr[0], READ | PREAD) && c > LIMIT as u64 {
+                        if nr == READ { args[2] = ASK_FILE_CONTINUATION; }
+                        expected = Reply::FileIo { read: true, fd: a, base: b as usize, offset: matches!(nr, PREAD | PWRITE).then_some(gpr[9]),
                             total: c.min(0x7ffff000) as usize, done: 0 };
                     } else if matches!(nr, READ | PREAD | GETDENTS64) {
                         expected = Reply::Read {
@@ -1014,8 +1022,9 @@ impl Process {
                             capacity: count,
                         };
                     } else {
-                        if nr == PWRITE && c > LIMIT as u64 {
-                            expected = Reply::PositionedIo { read: false, fd: a, base: b as usize, offset: gpr[9],
+                        if matches!(gpr[0], WRITE | PWRITE) && c > LIMIT as u64 {
+                            if nr == WRITE { args[2] = ASK_FILE_CONTINUATION; }
+                            expected = Reply::FileIo { read: false, fd: a, base: b as usize, offset: matches!(nr, PREAD | PWRITE).then_some(gpr[9]),
                                 total: c.min(0x7ffff000) as usize, done: 0 };
                         } else if matches!(nr, WRITE | PWRITE) {
                             expected = Reply::Write { capacity: count };
@@ -1184,6 +1193,33 @@ mod tests {
                 assert_eq!(process.ready(&MAPPED, &mut result), done != 0);
             }
             assert_eq!(result, expected as u64);
+        }
+        for op in [READ, WRITE] {
+            for regular in [false, true] {
+                let mut process = Process::with_mailboxes(0, &BANK);
+                let mut regs = [0; 15];
+                regs[0] = op;
+                regs[5] = 16;
+                regs[4] = base as u64;
+                regs[3] = (LIMIT + 7) as u64;
+                assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+                let mut result = 0;
+                for (part, count) in [LIMIT, 7].into_iter().enumerate() {
+                    let mut packet = [0; HEADER + LIMIT];
+                    let payload = if op == READ { 0 } else { count };
+                    assert_eq!(service.receive(&mut packet), Received::Message(HEADER + payload));
+                    assert_eq!(word(&packet, 0), Some(op));
+                    assert_eq!(word(&packet, 2), Some(if part == 0 { ASK_FILE_CONTINUATION } else { CONTINUE_FILE_IO }));
+                    let continuing = regular && part == 0;
+                    let ret = if continuing { FULL_FILE_CHUNK } else { count as i64 };
+                    let mut reply = [0x5a; 8 + LIMIT];
+                    reply[..8].copy_from_slice(&ret.to_le_bytes());
+                    assert!(service.send(&reply[..8 + if op == READ { count } else { 0 }]));
+                    assert_eq!(process.ready(&MAPPED, &mut result), !continuing);
+                    if !continuing { break; }
+                }
+                assert_eq!(result as usize, if regular { LIMIT + 7 } else { LIMIT });
+            }
         }
         for (ret, bytes, want) in [(7i64, 7, (LIMIT + 7) as i64), (2, 2, (LIMIT + 2) as i64),
             (0, 0, LIMIT as i64), (-5, 0, LIMIT as i64), (7, 6, -5)] {

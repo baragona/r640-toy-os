@@ -805,6 +805,10 @@ impl Files {
         self.position(h.description, end);
         Ok(bytes.len())
     }
+    pub fn regular_tmpfs_handle(&self, fd: u64) -> bool {
+        self.handles[self.process].get(Self::index(fd)).copied().flatten().is_some_and(|h|
+            matches!(h.node, Node::Temporary(i) if self.temporary[i].fifo.is_none()))
+    }
     pub fn pread(&mut self, fd: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
         if self.fifo_handle(fd).is_some() { return Err(-29); }
         let handle = self.handle(fd)?;

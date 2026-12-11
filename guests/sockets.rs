@@ -664,6 +664,9 @@ impl<'a> Sockets<'a> {
         }
         let p = &self.call[..self.call_len];
         let (nr, fd, b, c) = (word(p, 0)?, word(p, 1)?, word(p, 2)?, word(p, 3)?);
+        let file_chunks = matches!(nr, READ | WRITE) && matches!(b, ASK_FILE_CONTINUATION | CONTINUE_FILE_IO);
+        let continuation = file_chunks && b == CONTINUE_FILE_IO;
+        let b = if file_chunks { 0 } else { b };
         let body = &p[HEADER..];
         let mut frame = None;
         let mut copied = 0;
@@ -731,6 +734,7 @@ impl<'a> Sockets<'a> {
         let unix_alias = fd == LISTENER && self.events.is_unix(fd);
         let owns_listener = self.listener_owners & (1 << process) != 0;
         let result: i64 = match nr {
+            _ if continuation && !self.files.regular_tmpfs_handle(fd) => -9,
             _ if too_long => -36,
             MKNODAT => self.files.make_fifo(fd, body, c as u32),
             OPENAT if self.fifo_open[self.slot].is_some() => {
@@ -1795,6 +1799,9 @@ impl<'a> Sockets<'a> {
             }
             self.notified.fill(true);
         }
+        let result = if file_chunks && result == LIMIT as i64 && self.files.regular_tmpfs_handle(fd) {
+            FULL_FILE_CHUNK
+        } else { result };
         self.reply[..8].copy_from_slice(&result.to_le_bytes());
         self.reply_len = 8 + copied;
         self.call_len = 0;

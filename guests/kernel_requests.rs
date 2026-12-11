@@ -63,6 +63,11 @@ pub const NEWFSTATAT: u64 = 262;
 pub const STAT_BYTES: usize = 144;
 pub const HEADER: usize = 32;
 pub const LIMIT: usize = 1024;
+// Private READ/WRITE request marker. Only a complete regular-file chunk can
+// acknowledge continuation. Other descriptor types keep their short-I/O rules.
+pub const ASK_FILE_CONTINUATION: u64 = u64::MAX;
+pub const CONTINUE_FILE_IO: u64 = u64::MAX - 1;
+pub const FULL_FILE_CHUNK: i64 = LIMIT as i64 + 1;
 pub fn word(bytes: &[u8], index: usize) -> Option<u64> {
     let start = index.checked_mul(8)?;
     Some(u64::from_le_bytes(
