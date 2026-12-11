@@ -397,7 +397,6 @@ impl Process {
     pub fn call_for_thread(&mut self, ram: &Ram, gpr: &mut [u64; 15], thread: usize) -> Option<bool> {
         if !core::ptr::eq(self.mailboxes, ram.mailboxes()) { return None; }
         let (nr, a, b, c) = (gpr[0], gpr[5], gpr[4], gpr[3]); // RAX, RDI, RSI, RDX
-                                                              // The connected forms of sendto/recvfrom have read/write semantics.
         if nr == super::shim_syscalls::TIMES {
             let clock = crate::ticks::clock(1).unwrap_or((u64::MAX, 0));
             gpr[0] = super::shim_syscalls::times(a, (clock.0, clock.1 as u32), |dst, buf| {
@@ -405,24 +404,17 @@ impl Process {
             }) as u64;
             return Some(true);
         }
-        let nr = match nr {
-            SENDTO | RECVFROM
-                if (gpr[9] == 0
-                    || (nr == SENDTO && gpr[9] == 0x4000)
-                    || (nr == RECVFROM && gpr[9] & !(MSG_DONTWAIT | MSG_PEEK) == 0))
-                    && gpr[7] == 0
-                    && gpr[8] == 0 =>
-            {
-                if nr == SENDTO {
-                    WRITE
-                } else {
-                    READ
-                }
-            }
-            other => other,
-        };
-        // Normalize older x86-64 pathname syscalls used by static musl.
-        let (nr, a, b, c, stat_flags) = match nr {
+        // Canonicalize the userspace ABI before package and service dispatch.
+        let (nr, a, b, c, option) = match nr {
+            SENDTO if gpr[7] == 0 && gpr[8] == 0 && matches!(gpr[9], 0 | 0x4000) =>
+                (WRITE, a, b, c, gpr[9]),
+            RECVFROM if gpr[7] == 0 && gpr[8] == 0 && gpr[9] & !(MSG_DONTWAIT | MSG_PEEK) == 0 =>
+                (READ, a, b, c, gpr[9]),
+            ACCEPT | GETSOCKNAME | GETPEERNAME => (nr, a, b, c, 0),
+            ACCEPT4 => (ACCEPT, a, b, c, gpr[9]),
+            EPOLL_CREATE if a as i32 > 0 => (EPOLL_CREATE1, 0, 0, 0, 0),
+            EPOLL_WAIT => (EPOLL_PWAIT, a, b, c, 0),
+            EPOLL_PWAIT => (nr, a, b, c, gpr[7]), // signal mask
             21 => (FACCESSAT2, -100i64 as u64, a, b, 0), // access(path, mode)
             22 => (PIPE2, a, 0, 0, 0),
             // Daemons use dup3(old, new, 0) when redirecting standard streams.
@@ -437,7 +429,7 @@ impl Process {
             _ => (nr, a, b, c, gpr[9]),
         };
         let packages = &self.mailboxes.socket_endpoint(0)?.peer.packages.table(self.file_table)?;
-        if let Some(answer) = super::package::syscall(ram, packages, nr, [a, b, c, stat_flags, gpr[7], gpr[8]]) {
+        if let Some(answer) = super::package::syscall(ram, packages, nr, [a, b, c, option, gpr[7], gpr[8]]) {
             gpr[0] = answer.map_or_else(|e| (-i64::from(e)) as u64, |v| v as u64);
             return Some(true);
         }
@@ -674,7 +666,7 @@ impl Process {
                 };
                 None
             }
-            UTIMENSAT if b == 0 && stat_flags == 0 && c != 0 => {
+            UTIMENSAT if b == 0 && option == 0 && c != 0 => {
                 if ram.user_range(c as usize, 32, false) {
                     ram.read(c as usize, &mut packet[HEADER..HEADER + 32]);
                     size += 32;
@@ -684,7 +676,7 @@ impl Process {
             }
             FALLOCATE if b != 0 => Some(95),
             FALLOCATE => {
-                args = [nr, a, c, stat_flags]; // fd, offset, length for mode zero
+                args = [nr, a, c, option]; // fd, offset, length for mode zero
                 None
             }
             FLOCK | FCHMOD | FCHOWN | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
@@ -696,7 +688,7 @@ impl Process {
                 }).err()
             }
             FACCESSAT2 if c & !7 != 0 => Some(22),
-            FACCESSAT2 if stat_flags & !0x200 != 0 => Some(38),
+            FACCESSAT2 if option & !0x200 != 0 => Some(38),
             OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | READLINK | MKDIR | CHMOD | CHOWN | UNLINK | CHDIR => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)
@@ -705,9 +697,9 @@ impl Process {
                         Err(errno) => Some(errno),
                         Ok(len) => {
                             size = HEADER + len - 1;
-                            args[2] = if nr == CHOWN { stat_flags } else if matches!(nr, OPENAT | MKDIR | CHMOD) { stat_flags & 0o777 } else { 0 };
+                            args[2] = if nr == CHOWN { option } else if matches!(nr, OPENAT | MKDIR | CHMOD) { option & 0o777 } else { 0 };
                             if nr == NEWFSTATAT {
-                                args[3] = stat_flags;
+                                args[3] = option;
                                 expected = Reply::Fixed { dst: c as usize, len: STAT_BYTES };
                             }
                             None
@@ -861,12 +853,7 @@ impl Process {
             DUP3 if a as u32 == b as u32 || c as u32 & !O_CLOEXEC != 0 => Some(22),
             DUP3 => Some(38), // Atomic duplicate with close-on-exec is unsupported.
             DUP2 => { args = [nr, a, b, 0]; None }
-            EPOLL_CREATE if (a as i32) <= 0 => Some(22),
-            EPOLL_CREATE => {
-                // Linux checks a positive historical size hint and creates an unflagged epoll fd.
-                args = [EPOLL_CREATE1, 0, 0, 0];
-                None
-            }
+            EPOLL_CREATE => Some(22), // Nonpositive legacy size hint.
             DUP | EPOLL_CREATE1 | EVENTFD2 => {
                 args = [nr, a, if nr == EVENTFD2 { b } else { 0 }, 0];
                 None
@@ -896,8 +883,8 @@ impl Process {
                 ram.read(gpr[9] as usize, &mut packet[HEADER..size]);
                 None
             }
-            EPOLL_WAIT | EPOLL_PWAIT if c as i32 <= 0 || (nr == EPOLL_PWAIT && gpr[7] != 0) => Some(22),
-            EPOLL_WAIT | EPOLL_PWAIT => {
+            EPOLL_PWAIT if c as i32 <= 0 || option != 0 => Some(22),
+            EPOLL_PWAIT => {
                 let capacity = (c as usize).min(LIMIT / EPOLL_EVENT_BYTES);
                 if !ram.user_range(b as usize, capacity * EPOLL_EVENT_BYTES, true) {
                     Some(14)
@@ -925,12 +912,12 @@ impl Process {
                 args = [nr, a, if nr != CLOSE { b } else { 0 }, 0];
                 None
             }
-            ACCEPT4 if gpr[9] & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 => Some(22),
-            ACCEPT | ACCEPT4 if b == 0 => {
-                args = [ACCEPT, a, 0, if nr == ACCEPT4 { gpr[9] } else { 0 }];
+            ACCEPT if option & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 => Some(22),
+            ACCEPT if b == 0 => {
+                args = [ACCEPT, a, 0, option];
                 None
             }
-            ACCEPT | ACCEPT4 | GETSOCKNAME | GETPEERNAME => {
+            ACCEPT | GETSOCKNAME | GETPEERNAME => {
                 if !ram.user_range(c as usize, 4, true) {
                     Some(14)
                 } else {
@@ -945,12 +932,7 @@ impl Process {
                             len: c as usize,
                             capacity,
                         };
-                        args = [
-                            if nr == ACCEPT4 { ACCEPT } else { nr },
-                            a,
-                            1,
-                            if nr == ACCEPT4 { gpr[9] } else { 0 },
-                        ];
+                        args = [nr, a, 1, option];
                         None
                     }
                 }
