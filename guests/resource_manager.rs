@@ -61,6 +61,9 @@ fn reserve_bank(vm: u32) -> u32 {
 pub fn run() -> ! {
     let sql_test = crate::link::channel::SQL_RECOVERY_TEST;
     let exec = crate::link::channel::EXEC_CHILD;
+    let request = include_bytes!(env!("CONTAINER_EXEC_REQUEST"));
+    let after_listen = crate::link::channel::EXEC_AFTER_LISTEN;
+    assert!(!after_listen || exec && !sql_test && !request.is_empty());
     let fork_child = crate::link::channel::PREFORK;
     let shell = option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti");
     assert!(!(sql_test || exec) || scheduling_policy::VCPUS[0] > 0);
@@ -85,6 +88,10 @@ pub fn run() -> ! {
         for (op, value) in [(abi::SET_AFFINITY, mask), (abi::SET_QUANTUM, quantum)] {
             assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
         }
+    }
+    if after_listen {
+        let signal = control_grant(0, false, crate::link::channel::LISTENER_READY_SIGNAL);
+        assert_eq!(__cpuid_count(abi::GRANT + namespace(1), signal).eax, 0);
     }
     let mut writer_held = sql_test;
     let mut reader_held = sql_test && option_env!("LINUX_MODE") == Some("sqlite-file");
@@ -138,7 +145,7 @@ pub fn run() -> ! {
     let _main_bank = reserve_bank(4);
     // Establish auxiliary VMs and their reply channels before any service runs.
     if counts[0] != 0 {
-        create_suspended(0, if exec { boot::EXEC } else if sql_test { boot::SQL_RECOVERY } else { boot::MAIN }, sql_test && !reader_held);
+        create_suspended(0, if exec { boot::EXEC } else if sql_test { boot::SQL_RECOVERY } else { boot::MAIN }, (sql_test && !reader_held) || after_listen);
     }
     if counts[3] != 0 {
         let variant = if sql_test { boot::SQL_WRITER } else if shell { boot::SHELL } else { boot::MAIN };
@@ -210,7 +217,6 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::RESUME + schedule, 0).eax, 0);
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);
-    let request = include_bytes!(env!("CONTAINER_EXEC_REQUEST"));
     let mut health_pid = None;
     if !request.is_empty() {
         let address = u32::try_from(request.as_ptr() as usize).expect("manager address");

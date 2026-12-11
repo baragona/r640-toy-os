@@ -101,6 +101,10 @@ pub const RANDOM_WORD_LEAF: u32 = 0x4000_8400;
 pub const RETIRE_LEAF: u32 = 0x4000_8300;
 pub const WRITER_RETIRE_HANDLE: u32 = 1;
 pub const CONTENTION_READER_SIGNAL: u32 = 2;
+// This handle is free in the container-launch profile; the SQLite workload
+// uses it independently. Only the manager can install its target.
+pub const LISTENER_READY_SIGNAL: u32 = 2;
+pub const EXEC_AFTER_LISTEN: bool = matches!(option_env!("CONTAINER_EXEC_AFTER_LISTEN"), Some(s) if matches!(s.as_bytes(), b"1"));
 pub const SOCKET_BELL_BASE: u32 = 4;
 pub const DOORBELL_LEAF: u32 = 0x40006402;
 pub const MAILBOX_END: usize = BASE + MAILBOX_COUNT * 4096;

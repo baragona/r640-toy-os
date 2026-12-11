@@ -1458,7 +1458,13 @@ impl<'a> Sockets<'a> {
             }
             LISTEN if !matches!(self.listener, Listener::Bound | Listener::Listening) => -22,
             LISTEN => {
+                #[cfg(not(test))]
+                let first = self.listener == Listener::Bound;
                 self.listener = Listener::Listening;
+                #[cfg(not(test))]
+                if first && process == 0 && crate::link::channel::EXEC_AFTER_LISTEN {
+                    Link::signal(crate::link::channel::LISTENER_READY_SIGNAL);
+                }
                 0
             }
             ACCEPT if self.listener != Listener::Listening => -22,
