@@ -800,6 +800,35 @@ fn socket_packets_and_ethernet_frames() {
         service = sockets::Sockets::new(&buffers);
         worker_processes_share_inherited_pipe(&mut service);
     }
+    if link::channel::CONTAINER_PROCESS {
+        let mut address = vec![1, 0];
+        let root = option_env!("CONTAINER_RUNTIME_DIR").unwrap_or("/tmp");
+        if option_env!("CONTAINER_RUNTIME_DIR").is_some() {
+            let pid_path = format!("{root}/daemon.pid");
+            let pid_fd = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0o600, 0x42], pid_path.as_bytes()).0;
+            assert!(pid_fd >= 0);
+            assert_eq!(request(&mut service, 0, [abi::WRITE, pid_fd as u64, 0, 2], b"42").0, 2);
+            assert_eq!(request(&mut service, 0, [abi::CLOSE, pid_fd as u64, 0, 0], &[]).0, 0);
+            assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], pid_path.as_bytes()).0, 0);
+        }
+        let path = format!("{root}/daemon.sock");
+        address.extend_from_slice(path.as_bytes());
+        address.push(0);
+        let server = request(&mut service, 0, [abi::SOCKET, 1, 1, 0], &[]).0;
+        assert!(server >= 0, "unix server socket: {server}");
+        let server = server as u64;
+        assert_eq!(request(&mut service, 0, [abi::BIND, server, 0, address.len() as u64], &address).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::LISTEN, server, 1, 0], &[]).0, 0);
+        let client = request(&mut service, 2, [abi::SOCKET, 1, 1, 0], &[]).0 as u64;
+        assert_eq!(request(&mut service, 2, [abi::CONNECT, client, 0, address.len() as u64], &address).0, 0);
+        let accepted = request(&mut service, 0, [abi::ACCEPT, server, 0, 0], &[]).0 as u64;
+        assert_eq!(request(&mut service, 2, [abi::WRITE, client, 0, 3], b"sql").0, 3);
+        assert_eq!(request(&mut service, 0, [abi::READ, accepted, 0, 3], &[]), (3, b"sql".to_vec()));
+        for (slot, fd) in [(0, server), (0, accepted), (2, client)] {
+            assert_eq!(request(&mut service, slot, [abi::CLOSE, fd, 0, 0], &[]).0, 0);
+        }
+        assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], path.as_bytes()).0, 0);
+    }
     if link::channel::PREFORK {
         console_duplicates_belong_to_each_process(&mut service);
         pipe_can_replace_closed_stderr(&mut service);

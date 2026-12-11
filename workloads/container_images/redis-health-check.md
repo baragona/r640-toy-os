@@ -112,3 +112,6 @@ two runs establish functionality but leave startup reliability unresolved.
 Each container can listen on its own port. For a Redis primary and a MySQL
 peer, build with `LINUX_LISTEN_PORT=6379` and `PEER_LISTEN_PORT=3306`.
 Leaving `PEER_LISTEN_PORT` unset uses the primary port for both containers.
+A database image that places its PID file and Unix socket under
+`/var/run/mysqld` can set `PEER_RUNTIME_DIR=/var/run/mysqld`. Its private
+service stores these entries in memory alongside its configured tmpfs.

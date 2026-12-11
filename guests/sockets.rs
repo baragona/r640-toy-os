@@ -780,7 +780,7 @@ impl<'a> Sockets<'a> {
             READ if b & MSG_PEEK != 0 && self.streams.get(index).is_none_or(|s| s.client.is_none()) => -88,
             IOCTL if b == FIOASYNC => self.events.set_async(fd, c != 0),
             FCNTL if b == F_SETOWN => self.events.set_async_owner(fd, c, self.process_id(process)),
-            SOCKET if crate::link::channel::PREFORK && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
+            SOCKET if (crate::link::channel::PREFORK || crate::link::channel::CONTAINER_PROCESS) && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
                 self.events.unix_socket(b & !1),
             BIND | CONNECT if self.events.is_unix(fd) => {
                 let path = body.strip_prefix(&[1, 0]).and_then(|p| {

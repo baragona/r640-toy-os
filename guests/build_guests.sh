@@ -41,7 +41,7 @@ for image in $images; do (
         test "${WORKLOAD_NETWORK:-}" = private
         export STREAM_PEER_IPV4=${PEER_IPV4:?missing private stream destination}
     fi
-    unset CONTAINER_TMPFS_PATH CONTAINER_TMPFS_MIB
+    unset CONTAINER_TMPFS_PATH CONTAINER_TMPFS_MIB CONTAINER_RUNTIME_DIR
     mount=
     mib=
     if [ "$image" = kernel ]; then mount=${WORKLOAD_TMPFS_PATH:-}; mib=${WORKLOAD_TMPFS_MIB:-}; fi
@@ -63,6 +63,16 @@ a, b = (int(ip, 16) for ip in sys.argv[1:])
 if a == b or a >> 8 != b >> 8 or any(ip & 255 in (0, 255) for ip in (a, b)):
     sys.exit("private Ethernet requires two distinct host addresses in the same /24")
 PYNET
+        fi
+        if [ -n "${PEER_RUNTIME_DIR:-}" ]; then
+            case "$PEER_RUNTIME_DIR" in
+                /run/*|/var/run/*) ;;
+                *) echo "peer runtime directory must be under /run or /var/run" >&2; exit 1 ;;
+            esac
+            case "$PEER_RUNTIME_DIR/" in
+                *//*|*/./*|*/../*) echo "invalid peer runtime directory" >&2; exit 1 ;;
+            esac
+            export CONTAINER_RUNTIME_DIR=$PEER_RUNTIME_DIR
         fi
         mount=${PEER_TMPFS_PATH:-}
         mib=${PEER_TMPFS_MIB:-}

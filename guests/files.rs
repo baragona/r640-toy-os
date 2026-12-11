@@ -19,8 +19,11 @@ mod package { include!(env!("WORKLOAD_FILES")); }
 fn extra_mount() -> Option<&'static [u8]> {
     option_env!("CONTAINER_TMPFS_PATH").map(str::as_bytes).filter(|p| !p.is_empty())
 }
+fn runtime_directory() -> Option<&'static [u8]> {
+    option_env!("CONTAINER_RUNTIME_DIR").map(str::as_bytes).filter(|path| !path.is_empty())
+}
 fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
-    [Some(b"/tmp".as_slice()), extra_mount()].into_iter().flatten()
+    [Some(b"/tmp".as_slice()), extra_mount(), runtime_directory()].into_iter().flatten()
         .find(|root| path.strip_prefix(*root).is_some_and(|tail| tail.starts_with(b"/")))
 }
 const TEMP_DIRS: usize = if TEMP_FILES == 0 { 4 } else if crate::link::channel::CORE_THREADS > 1 { 40 } else { 16 };
@@ -476,7 +479,7 @@ impl Files {
     fn temporary_parent_exists(&self, path: &[u8]) -> bool {
         let Some(index) = path.iter().rposition(|&b| b == b'/') else { return false; };
         let parent = &path[..index];
-        parent == b"/tmp" || self.temporary_directories.iter().any(|d| d.matches(parent))
+        mount_for_child(path) == Some(parent) || self.temporary_directories.iter().any(|d| d.matches(parent))
             || mount_for_child(parent).is_some() && self.package_directory(parent).is_some()
     }
 
