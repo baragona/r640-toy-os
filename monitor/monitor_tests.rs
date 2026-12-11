@@ -1472,3 +1472,13 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     assert_eq!(ept.permissions(alias), 0);
     assert!(!RAM.seal_callback(page, 4));
 }
+
+#[test]
+fn reply_handles_select_only_their_container_mailboxes() {
+    for mailbox in 0..=channel::SOCKET_ENDPOINTS + channel::PEER_THREAD_SLOTS {
+        assert_eq!(memory::PRIMARY_MAILBOXES.reply_slot(mailbox), (mailbox < channel::PRIMARY_ENDPOINTS).then_some(mailbox));
+        let peer = (channel::SOCKET_ENDPOINTS..channel::SOCKET_ENDPOINTS + channel::PEER_THREAD_SLOTS)
+            .position(|id| id == mailbox);
+        assert_eq!(memory::PEER_MAILBOXES.reply_slot(mailbox), peer);
+    }
+}

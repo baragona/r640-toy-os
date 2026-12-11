@@ -39,6 +39,16 @@ impl MailboxBank {
         Self { ethernet: Some((pair, end)), ..Self::new() }
     }
 
+    /// Translate a manager mailbox number only within the receiving container's grant.
+    pub fn reply_slot(&self, mailbox: usize) -> Option<usize> {
+        if core::ptr::eq(self, &PEER_MAILBOXES) {
+            mailbox.checked_sub(super::channel::SOCKET_ENDPOINTS)
+                .filter(|&slot| slot < super::channel::PEER_THREAD_SLOTS)
+        } else if core::ptr::eq(self, &PRIMARY_MAILBOXES) && mailbox < super::channel::PRIMARY_ENDPOINTS {
+            Some(mailbox)
+        } else { None }
+    }
+
     pub fn close_ethernet(&self) {
         if let Some((pair, end)) = self.ethernet {
             pair.0[matches!(end, EthernetEnd::Second) as usize].writer_closed.store(1, core::sync::atomic::Ordering::Release);

@@ -693,7 +693,8 @@ impl Manager {
         if channel::PRIVATE_ETHERNET {
             let Right::Schedule { vm, .. } = self.authority.get(u64::from(op & 255))? else { return None };
             let Right::Mailbox(mailbox) = self.authority.get(u64::from(value >> 8))? else { return None };
-            if (ROLES[vm] == Role::PeerProcess) != (mailbox >= channel::SOCKET_ENDPOINTS) { return None; }
+            if !ROLES[vm].linux_abi() { return None; }
+            RAM[vm].mailboxes().reply_slot(mailbox)?;
         }
         super::allocation::bind_reply(&mut self.authority, op & 255, value, &QUEUE_BASES, &self.created)?;
         Some(0)
@@ -1828,7 +1829,7 @@ fn step(
                 Some(Right::Signal(target)) => BELLS.ring(target),
                 Some(Right::Reply { mailbox, vcpu }) => {
                     if !core::ptr::eq(ram.mailboxes(), RAM.get(vm_index(vcpu))?.mailboxes()) { return None; }
-                    let slot = if channel::PRIVATE_ETHERNET && mailbox >= channel::SOCKET_ENDPOINTS { mailbox - channel::SOCKET_ENDPOINTS } else { mailbox };
+                    let slot = ram.mailboxes().reply_slot(mailbox)?;
                     let endpoint = ram.mailboxes().socket_endpoint(slot)?;
                     if endpoint.unread() && endpoint.own.waiting_for_reply.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
                         BELLS.wake_socket(vcpu);
