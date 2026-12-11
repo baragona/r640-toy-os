@@ -2067,3 +2067,19 @@ fn mounted_directory_supports_startup_writability_probe() {
     assert_eq!(files.close(fd), 0);
     assert_eq!(files.unlink(&probe), 0);
 }
+
+#[test]
+fn empty_packaged_directory_lists_only_dot_entries() {
+    let mut files = Files::for_image(
+        ImageDirectory { files: &[], tree: &[("/etc/service.d/", 0)], cwd: b"/" },
+        WritableStorage::new(),
+    );
+    let fd = u64::try_from(files.open(u64::from(AT_FDCWD), b"/etc/service.d", 0x10000)).unwrap();
+    let mut entry = [0; 24];
+    for name in [b".\0".as_slice(), b"..\0"] {
+        assert_eq!(files.entries(fd, &mut entry), Ok(entry.len()));
+        assert_eq!(entry[18], 4);
+        assert_eq!(&entry[19..19 + name.len()], name);
+    }
+    assert_eq!(files.entries(fd, &mut entry), Ok(0));
+}
