@@ -35,6 +35,8 @@ images="app kernel driver web manager"
 if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-kernel"; fi
 for image in $images; do (
     primary_ipv4=$TOY_IPV4
+    primary_port=${LINUX_LISTEN_PORT:-8080}
+    export STREAM_PEER_PORT=${PEER_LISTEN_PORT:-$primary_port}
     if [ "${PRIVATE_STREAM:-0}" = 1 ]; then
         test "${WORKLOAD_NETWORK:-}" = private
         export STREAM_PEER_IPV4=${PEER_IPV4:?missing private stream destination}
@@ -48,6 +50,8 @@ for image in $images; do (
     executable=$LINUX_EXECUTABLE
     if [ "$image" = peer-kernel ]; then
         test "$LINUX_MODE" = container
+        export LINUX_LISTEN_PORT=${PEER_LISTEN_PORT:-$primary_port}
+        export STREAM_PEER_PORT=$primary_port
         export TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null
         unset LINUX_RUNTIME_FILE
         if [ "${WORKLOAD_NETWORK:-}" = private ]; then

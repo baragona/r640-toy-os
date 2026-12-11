@@ -9,13 +9,17 @@ use core::sync::atomic::Ordering::Relaxed;
 
 // One listener and a bounded set of independent accepted streams. Descriptors and the bind policy
 // belong to the kernel VM; the Linux binary receives only syscall results.
-pub(super) const LISTEN_PORT: u16 = match option_env!("LINUX_LISTEN_PORT") {
-    Some(text) => match u16::from_str_radix(text, 10) {
-        Ok(port) if port > 0 => port,
-        _ => panic!("LINUX_LISTEN_PORT must be 1..65535"),
-    },
-    None => 8080,
-};
+const fn port(value: Option<&str>, default: u16) -> u16 {
+    match value {
+        Some(text) if !text.is_empty() => match u16::from_str_radix(text, 10) {
+            Ok(port) if port > 0 => port,
+            _ => panic!("service port must be 1..65535"),
+        },
+        _ => default,
+    }
+}
+pub(super) const LISTEN_PORT: u16 = port(option_env!("LINUX_LISTEN_PORT"), 8080);
+pub(super) const STREAM_PEER_PORT: u16 = port(option_env!("STREAM_PEER_PORT"), LISTEN_PORT);
 const TLS_CLIENT: bool = matches!(env!("LINUX_MODE").as_bytes(), b"tls-client" | b"tls-client-wrong");
 const TLS_REQUEST: &[u8] = b"GET /transfer.bin HTTP/1.0\r\n\r\n";
 // The single kernel vCPU appends to this diagnostic buffer. Keep it off
@@ -100,7 +104,11 @@ pub struct Sockets<'a> {
 // ephemeral port for the lifetime of this single connection.
 fn native_address(outbound: bool, peer: bool) -> [u8; SOCKADDR_BYTES] {
     let mut address = [0; SOCKADDR_BYTES];
-    let port = if peer == outbound { LISTEN_PORT } else { 49152 };
+    let port = match (outbound, peer) {
+        (true, true) => STREAM_PEER_PORT,
+        (false, false) => LISTEN_PORT,
+        _ => 49152,
+    };
     address[..2].copy_from_slice(&2u16.to_ne_bytes());
     address[2..4].copy_from_slice(&port.to_be_bytes());
     address[4..8].copy_from_slice(&if peer { crate::net::STREAM_PEER.unwrap_or([0; 4]) } else { crate::net::ADDRESS });
@@ -1104,7 +1112,7 @@ impl<'a> Sockets<'a> {
                     break 'connect -101;
                 }
                 if direct {
-                    if port != LISTEN_PORT || native_stream().connect().is_err() {
+                    if port != STREAM_PEER_PORT || native_stream().connect().is_err() {
                         break 'connect -111;
                     }
                     self.streams[DIAL_SLOT].native = true;

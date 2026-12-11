@@ -437,6 +437,10 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     address[..2].copy_from_slice(&2u16.to_ne_bytes());
     address[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
     address[4..8].copy_from_slice(&ip);
+    if sockets::LISTEN_PORT != sockets::STREAM_PEER_PORT {
+        assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, -111);
+    }
+    address[2..4].copy_from_slice(&sockets::STREAM_PEER_PORT.to_be_bytes());
     assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
     assert!(peer.accept());
     assert_eq!(request(service, 0, [GETPEERNAME, fd, 0, 0], &[]), (0, address.to_vec()));

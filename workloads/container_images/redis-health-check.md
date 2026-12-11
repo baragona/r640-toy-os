@@ -108,3 +108,7 @@ exited zero, and both its process VM and its kernel service retired. A preceding
 boot completed the first health exec but produced no Python exit record within
 150 seconds. The successful image added syscall and parking diagnostics, so the
 two runs establish functionality but leave startup reliability unresolved.
+
+Each container can listen on its own port. For a Redis primary and a MySQL
+peer, build with `LINUX_LISTEN_PORT=6379` and `PEER_LISTEN_PORT=3306`.
+Leaving `PEER_LISTEN_PORT` unset uses the primary port for both containers.
