@@ -1197,7 +1197,8 @@ impl<'a> Sockets<'a> {
                 self.files.duplicate(fd, c, b == 1030),
             DUP if self.files.status_flags(fd).is_some() => self.files.duplicate(fd, 0, false),
             DUP | FCNTL if !SSH && !crate::link::channel::SQL_RECOVERY_TEST
-                && matches!(fd, 1 | 2) && (nr == DUP || matches!(b, 0 | 1030)) => {
+                && (matches!(fd, 1 | 2) || (fd == 0 && !TLS_CLIENT && self.events.pipe_inode(fd).is_none() && self.files.status_flags(fd).is_none()))
+                && (nr == DUP || matches!(b, 0 | 1030)) => {
                 let minimum = if nr == DUP { 0 } else { c };
                 if minimum >= crate::events::FD_LIMIT { -22 } else if let Some(target) = (minimum.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
                     .find(|&n| self.console_aliases[process][(n - CONSOLE_ALIAS_BASE) as usize].is_none()

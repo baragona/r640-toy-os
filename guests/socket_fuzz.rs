@@ -293,6 +293,26 @@ fn console_duplicates_belong_to_each_process(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [CLOSE, fd as u64, 0, 0], &[]).0, 0);
 }
 
+fn save_stdin_for_here_document(service: &mut sockets::Sockets) {
+    use abi::*;
+    let saved = request(service, 0, [FCNTL, 0, 0, 10], &[]).0;
+    assert_eq!(saved, 10);
+    let saved = saved as u64;
+    assert_eq!(request(service, 0, [FCNTL, saved, 2, 1], &[]).0, 0);
+    let (result, pair) = request(service, 0, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(result, 0);
+    let reader = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    assert_eq!(request(service, 0, [WRITE, writer, 0, 3], b"abc").0, 3);
+    assert_eq!(request(service, 0, [CLOSE, writer, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [DUP2, reader, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, reader, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [READ, 0, 0, 3], &[]), (3, b"abc".to_vec()));
+    assert_eq!(request(service, 0, [DUP2, saved, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [FCNTL, 0, 1, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, saved, 0, 0], &[]).0, 0);
+}
+
 fn reopen_inherited_pipe(service: &mut sockets::Sockets) {
     use abi::*;
     let (ret, pair) = request(service, 0, [PIPE2, 0, 0, 0], &[]);
@@ -567,16 +587,20 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
         assert_eq!(request(service, 2, poll, &[]).0, 1);
         // The real WSGI loader waits on its owner pipe and Unix listener. During
         // concurrent Passenger startup the listener can occupy the upper fd word.
+        // Smaller container builds have fewer than 64 descriptors. Exercise
+        // their last event slot and the same 128-bit select round trip.
+        let target = 64.min(events::FD_LIMIT - 1);
         let mut handles = Vec::new();
         loop {
             let fd = request(service, 2, [abi::EVENTFD2, 0, 0, 0], &[]).0;
             assert!(fd >= 0);
             handles.push(fd as u64);
-            if fd >= 64 { break; }
+            if fd >= target as i64 { break; }
         }
         let counter = *handles.last().unwrap();
-        let high_mask = 1u64 << (counter - 64);
-        let select_call = [abi::SELECT, 0, 0, u64::MAX].map(u64::to_le_bytes).concat();
+        let mask = 1u128 << counter;
+        let high_mask = (mask >> 64) as u64;
+        let select_call = [abi::SELECT, mask as u64, 0, u64::MAX].map(u64::to_le_bytes).concat();
         let call = [select_call.as_slice(), &high_mask.to_le_bytes(), &[0; 8]].concat();
         let waiter = Endpoint { outbound: Direction::SocketCall, own: &link::SOCKET_CALL[2], peer: &link::SOCKET_RETURN[2] };
         assert!(waiter.send(&call));
@@ -590,8 +614,7 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
         poll_mailboxes(service, &mut out);
         assert_eq!(waiter.receive(&mut reply), Received::Message(40));
         assert_eq!(reply[..8], 1i64.to_le_bytes());
-        assert_eq!(reply[8..16], [0; 8]);
-        assert_eq!(reply[16..24], high_mask.to_le_bytes());
+        assert_eq!(reply[8..24], mask.to_le_bytes());
         assert_eq!(reply[24..], [0; 16]);
         for fd in handles { assert_eq!(request(service, 2, [abi::CLOSE, fd, 0, 0], &[]).0, 0); }
         for handle in [end, peer, 3] {
@@ -813,6 +836,9 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, exec, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
     }
     if let Some(ip) = crate::net::STREAM_PEER { granted_byte_stream(&mut service, ip); }
+    if link::channel::CONTAINER_PROCESS && !link::channel::SQL_RECOVERY_TEST {
+        save_stdin_for_here_document(&mut service);
+    }
     reopen_inherited_pipe(&mut service);
     blocking_pipe_read_waits_for_data(&mut service);
     if link::channel::PREFORK && link::channel::WORKER_VMS >= 3 {
