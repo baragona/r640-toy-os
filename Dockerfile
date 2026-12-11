@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
+FROM scratch AS peer-payload
 FROM scratch AS linux-payload
 FROM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS build
 RUN rustup component add clippy && rustup target add x86_64-unknown-uefi x86_64-unknown-none x86_64-unknown-linux-musl
@@ -12,6 +13,7 @@ COPY ipc ./ipc
 COPY guests ./guests
 COPY monitor ./monitor
 COPY --from=linux-payload / /tmp/extra-linux/
+ARG TEST_PEER_EXECUTABLE
 ARG LINUX_EXECUTABLE=httpd
 ARG LINUX_MODE=arithmetic
 ARG LINUX_PREFORK_MIB=128
@@ -41,8 +43,14 @@ ARG TOY_GATEWAY=0x0a000202
 ARG TOY_IPV4=0x0a00020f
 ENV SHIM_IMAGE=/tmp/linux/shim.bin
 ENV RUSTFLAGS="-C link-arg=/timestamp:0"
-RUN --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
+RUN --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     export CONTAINER_EXEC_REQUEST=/tmp/container-exec-request WORKLOAD_FILES=/tmp/workload-files.rs && python3 workloads/embed_workload_files.py /tmp/extra-linux "$WORKLOAD_FILES" "$LINUX_EXECUTABLE" && \
+    peer_test= && if [ -n "$TEST_PEER_EXECUTABLE" ]; then \
+        test "$TEST_PEER_EXECUTABLE" = "$(basename -- "$TEST_PEER_EXECUTABLE")" && \
+        test -f "/tmp/peer-payload/$TEST_PEER_EXECUTABLE" && \
+        env -u CONTAINER_EXEC_REQUEST -u LINUX_EXEC_CHILD python3 workloads/embed_workload_files.py /tmp/peer-payload /tmp/peer-files.rs "$TEST_PEER_EXECUTABLE" && \
+        export PEER_IMAGE_FILES=/tmp/peer-files.rs PEER_PROGRAM="/tmp/peer-payload/$TEST_PEER_EXECUTABLE" && peer_test=--cfg=peer_image_test; \
+    fi && \
     export TLS_IDENTITY=/dev/null TLS_CA=/dev/null && \
     case "$LINUX_MODE" in tls-server) export TLS_IDENTITY=/run/secrets/tls_identity && test -s "$TLS_IDENTITY";; tls-client*) export TLS_CA=/run/secrets/tls_ca && test -s "$TLS_CA";; esac && \
     export SHELL_ELF=/tmp/shell.elf AUTHORIZED_KEYS=/tmp/authorized_keys && touch "$SHELL_ELF" "$AUTHORIZED_KEYS" && \
@@ -55,7 +63,7 @@ RUN --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_iden
     for socket_mode in httpd dropbearmulti; do \
         LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
-    TMPDIR=/run/monitor-tests rustc --edition=2021 -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes --test monitor/monitor_tests.rs -o /run/monitor-tests/check && RUST_MIN_STACK=16777216 /run/monitor-tests/check && rm /run/monitor-tests/check && \
+    TMPDIR=/run/monitor-tests rustc --edition=2021 -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes $peer_test --test monitor/monitor_tests.rs -o /run/monitor-tests/check && RUST_MIN_STACK=16777216 /run/monitor-tests/check && rm /run/monitor-tests/check && \
     cargo clippy --locked --release --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks -D clippy::missing_safety_doc -D clippy::multiple_unsafe_ops_per_block && \
     cargo build --locked --release --target x86_64-unknown-uefi && \
     mkdir /tmp/selected-linux && cp "$LINUX_HTTPD" /tmp/selected-linux/

@@ -1015,6 +1015,52 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
     assert_eq!(data, [7; 8]);
 }
 
+// Exercise real independently packaged ELF roots while both address spaces are live.
+#[cfg(peer_image_test)]
+#[test]
+fn both_image_executables_load_their_own_interpreter() {
+    #[allow(dead_code)]
+    mod peer { include!(env!("PEER_IMAGE_FILES")); }
+    fn word(bytes: &[u8], offset: usize) -> usize {
+        usize::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    }
+    fn headers(elf: &[u8]) -> impl Iterator<Item=&[u8]> {
+        let count = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+        elf[word(elf, 32)..].chunks_exact(56).take(count)
+    }
+    static MAIN_BANK: memory::LinuxPages = memory::LinuxPages::new();
+    static PEER_BANK: memory::LinuxPages = memory::LinuxPages::new();
+    static MAIN: Ram = Ram::with_linux_pages(&MAIN_BANK);
+    static PEER: Ram = Ram::with_test_image(&PEER_BANK, peer::FILES);
+    let mut tables = [Ept::new(), Ept::new()];
+    for ((ram, elf), table) in [
+        (&MAIN, include_bytes!(env!("LINUX_HTTPD")).as_slice()),
+        (&PEER, include_bytes!(env!("PEER_PROGRAM")).as_slice()),
+    ].into_iter().zip(&mut tables) {
+        table.init(ram, channel::Role::Linux, elf).expect("load ELF with its image interpreter");
+        let mut base = [0; 8];
+        assert!(ram.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, interpreter_bias), &mut base));
+        let base = usize::from_le_bytes(base);
+        assert_ne!(base, 0, "expected a dynamically linked test workload");
+        let start = ram.start(channel::Role::Linux).0 as usize;
+        let mut code = [0; 16];
+        assert!(ram.read(start, &mut code));
+        let header = headers(elf).find(|h| h[..4] == 3u32.to_le_bytes()).unwrap();
+        let path = elf[word(header, 8)..][..word(header, 32)].strip_suffix(&[0]).unwrap();
+        let loader = ram.image_files().iter().find(|(name, _)| name.as_bytes() == path).unwrap().1;
+        let entry = word(loader, 24);
+        assert_eq!(start, base + entry);
+        let segment = headers(loader).find(|h| {
+            let addr = word(h, 16);
+            h[..4] == 1u32.to_le_bytes() && (addr..addr + word(h, 32)).contains(&entry)
+        }).unwrap();
+        let offset = word(segment, 8) + (entry - word(segment, 16));
+        assert_eq!(code, loader[offset..][..code.len()]);
+        table.check_isolation(ram, channel::Role::Linux);
+    }
+    assert_ne!(MAIN.physical(memory::BOOT_INFO), PEER.physical(memory::BOOT_INFO));
+}
+
 #[test]
 fn dynamic_program_requires_its_interpreter_in_the_selected_image() {
     let program = include_bytes!(env!("LINUX_HTTPD"));

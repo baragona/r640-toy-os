@@ -94,7 +94,7 @@ const _: () = assert!(super::channel::TEST_REPORT < super::resource_manager_call
 const HIGH_BASE: usize = 4 << 20;
 // Passenger can start a fixed ELF whose PT_LOAD crosses the normal shared-mmap
 // window. Its own bank backs those pages exclusively for that executable.
-const BANK_BASE: usize = if super::channel::WORKER_VMS != 0 { STACK_TOP } else { HIGH_BASE };
+const BANK_BASE: usize = if super::channel::WORKER_VMS != 0 || super::channel::CONTAINER_PROCESS { STACK_TOP } else { HIGH_BASE };
 const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
@@ -957,7 +957,9 @@ impl Ept {
     pub fn init(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
         if let Some(bank) = ram.high() {
             let mut low = false;
-            if BANK_BASE == STACK_TOP && matches!(role, Role::Worker(_)) && u16_at(elf, 16)? == 2 {
+            let private_low_image = matches!(role, Role::Worker(_))
+                || super::channel::CONTAINER_PROCESS && matches!(role, Role::Linux | Role::ExecChild);
+            if BANK_BASE == STACK_TOP && private_low_image && u16_at(elf, 16)? == 2 {
                 let ph = usize::try_from(u64_at(elf, 32)?).ok()?;
                 for i in 0..usize::from(u16_at(elf, 56)?) {
                     let h = elf.get(ph.checked_add(i * 56)?..)?.get(..56)?;
