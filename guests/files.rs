@@ -355,7 +355,12 @@ impl Files {
     }
 
     fn directory_named(&self, path: &[u8]) -> Result<&'static [u8], i64> {
-        if let Some(root) = extra_mount().filter(|root| path == *root) { return Ok(root); }
+        if let Some(root) = extra_mount() {
+            // A declared mount also supplies its directory ancestors in a sparse image.
+            if path == root || root.strip_prefix(path).is_some_and(|rest| rest.starts_with(b"/")) {
+                return Ok(&root[..path.len()]);
+            }
+        }
         match Node::lookup(path) {
             Some(Node::Root) => Ok(b"/"),
             Some(Node::TmpDir) => Ok(b"/tmp"),
@@ -1923,6 +1928,9 @@ fn mounted_directory_supports_startup_writability_probe() {
     assert_eq!(files.readlink(root), -22);
     let directory = [root, b"/"].concat();
     assert_eq!(files.stat(cwd, &directory, 0, &mut [0; 144]), 0);
+    assert_eq!(files.change_directory(&directory), 0);
+    assert_eq!(files.directory(), root);
+    assert_eq!(files.change_directory(b"/"), 0);
     let probe = [root, b"/is_writable"].concat();
     let fd = files.create_temp(cwd, &probe, 0x1e8, 0o640).unwrap();
     assert!(fd >= 0);
