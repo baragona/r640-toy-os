@@ -104,6 +104,7 @@ enum Reply {
         len: usize,
         capacity: usize,
     },
+    PositionedWrite { fd: u64, src: usize, offset: u64, total: usize, done: usize },
     Write {
         capacity: usize,
     },
@@ -214,6 +215,28 @@ impl Process {
             return true;
         };
         let data = &bytes[8..];
+        if let Reply::PositionedWrite { fd, src, offset, total, done } = expected {
+            let count = (total - done).min(LIMIT);
+            if !data.is_empty() || ret < -4095 || ret > count as i64 { return true; }
+            if ret < 0 {
+                *result = if done == 0 { ret as u64 } else { done as u64 };
+                return true;
+            }
+            let done = done + ret as usize;
+            *result = done as u64;
+            if ret as usize != count || done == total { return true; }
+            let count = (total - done).min(LIMIT);
+            let Some(addr) = src.checked_add(done) else { return true; };
+            let Some(pos) = offset.checked_add(done as u64).filter(|p| *p <= i64::MAX as u64) else { return true; };
+            let mut packet = [0; HEADER + LIMIT];
+            for (word, value) in packet[..HEADER].chunks_exact_mut(8).zip([PWRITE, fd, pos, count as u64]) {
+                word.copy_from_slice(&value.to_le_bytes());
+            }
+            if !ram.user_range(addr, count, false) || !ram.read(addr, &mut packet[HEADER..HEADER + count]) { return true; }
+            if !self.mailboxes.socket_endpoint(self.slot).is_some_and(|ep| ep.send(&packet[..HEADER + count])) { return true; }
+            self.pending = Some(Reply::PositionedWrite { fd, src, offset, total, done });
+            return false;
+        }
         let valid = if ret < 0 {
             ret >= -4095 && data.is_empty()
         } else {
@@ -253,6 +276,7 @@ impl Process {
                     }
                     true
                 }
+                Reply::PositionedWrite { .. } => false,
                 Reply::Write { capacity } => data.is_empty() && ret as usize <= capacity,
                 Reply::Address { dst, len, capacity } => {
                     let copied = capacity.min(data.len());
@@ -978,7 +1002,10 @@ impl Process {
                             capacity: count,
                         };
                     } else {
-                        if matches!(nr, WRITE | PWRITE) {
+                        if nr == PWRITE && c > LIMIT as u64 {
+                            expected = Reply::PositionedWrite { fd: a, src: b as usize, offset: gpr[9],
+                                total: c.min(0x7ffff000) as usize, done: 0 };
+                        } else if matches!(nr, WRITE | PWRITE) {
                             expected = Reply::Write { capacity: count };
                         }
                         if count != 0 {
@@ -1110,6 +1137,41 @@ mod tests {
             assert!(process.complete(&RAM, &mut result, Received::Message(8 + bytes), &packet));
             assert!(process.pending.is_none());
             assert_eq!(result as i64, want);
+        }
+    }
+
+    #[test]
+    fn positioned_write_advances_offset_only_for_acknowledged_bytes() {
+        use super::super::channel::{Direction, Endpoint, Role};
+        use super::super::memory::{Ept, LinuxPages, STACK_TOP};
+        static BANK: MailboxBank = MailboxBank::new();
+        static HIGH: LinuxPages = LinuxPages::new();
+        static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::memory::workload::FILES, &BANK);
+        Ept::new().init(&MAPPED, Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+        let endpoint = BANK.socket_endpoint(0).unwrap();
+        let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
+        let base = STACK_TOP - 4096;
+        let data = [0x5au8; LIMIT + 7];
+        assert!(MAPPED.write(base, &data));
+        for (second_reply, expected) in [(7i64, LIMIT + 7), (3, LIMIT + 3), (-28, LIMIT)] {
+            let mut process = Process::with_mailboxes(0, &BANK);
+            let mut regs = [0; 15];
+            regs[0] = PWRITE;
+            regs[5] = 16;
+            regs[4] = base as u64;
+            regs[3] = data.len() as u64;
+            regs[9] = 0x12345678;
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut result = 0;
+            for (done, count, response) in [(0, LIMIT, LIMIT as i64), (LIMIT, 7, second_reply)] {
+                let mut packet = [0; HEADER + LIMIT];
+                assert_eq!(service.receive(&mut packet), Received::Message(HEADER + count));
+                assert_eq!(word(&packet, 2), Some(regs[9] + done as u64));
+                assert_eq!(&packet[HEADER..HEADER + count], &data[done..done + count]);
+                assert!(service.send(&response.to_le_bytes()));
+                assert_eq!(process.ready(&MAPPED, &mut result), done != 0);
+            }
+            assert_eq!(result, expected as u64);
         }
     }
 
