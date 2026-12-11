@@ -181,7 +181,7 @@ pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
 pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
 pub const LINUX_END: usize = if shim_syscalls::LARGE_PREFORK {
-    assert!(super::channel::PREFORK);
+    assert!(super::channel::PREFORK || super::channel::PRIVATE_ETHERNET);
     if shim_syscalls::WORKER_POOL_512 { 512 << 20 } else if shim_syscalls::WORKER_POOL_384 { 384 << 20 } else { 448 << 20 }
 } else if NODE || super::channel::PREFORK || super::channel::PRIVATE_ETHERNET
     || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
@@ -255,8 +255,8 @@ impl FileViews {
         true
     }
 }
-// Large Passenger pools exceed the EFI image's 32-bit size field.
-const FIRMWARE_BANKS: bool = shim_syscalls::LARGE_PREFORK && super::channel::WORKER_VMS != 0;
+// Allocate large process banks through UEFI to keep them out of the EFI image.
+const FIRMWARE_BANKS: bool = shim_syscalls::LARGE_PREFORK && (super::channel::WORKER_VMS != 0 || super::channel::PRIVATE_ETHERNET);
 const STATIC_BANK_BYTES: usize = if FIRMWARE_BANKS { 0 } else { LINUX_END - BANK_BASE };
 #[cfg(not(test))]
 pub(crate) fn reserve_worker_banks(mut allocate: impl FnMut(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
@@ -424,7 +424,11 @@ impl Ram {
     }
     #[cfg(test)]
     pub const fn with_test_image(high: &'static LinuxPages, files: ImageFiles) -> Self {
-        let mut ram = Self::with_image_files(files);
+        Self::with_test_bank(high, files, &PRIMARY_MAILBOXES)
+    }
+    #[cfg(test)]
+    pub const fn with_test_bank(high: &'static LinuxPages, files: ImageFiles, mailboxes: &'static MailboxBank) -> Self {
+        let mut ram = Self::with_mailboxes(files, mailboxes);
         ram.11 = Some(high);
         ram
     }
@@ -560,16 +564,18 @@ impl Ram {
         let (backing, start) = if addr < STACK_TOP {
             (&self.0[..], addr)
         } else {
+            if addr.checked_add(len)? > self.limit() { return None; }
             (self.high()?.bytes()?, addr.checked_sub(BANK_BASE)?)
         };
         backing.get(start..start.checked_add(len)?)
     }
     fn limit(&self) -> usize {
-        if self.high().is_some() {
-            LINUX_END
-        } else {
-            STACK_TOP
+        if self.high().is_none() { return STACK_TOP; }
+        if super::channel::PRIVATE_ETHERNET && !super::channel::PREFORK
+            && !core::ptr::eq(self.mailboxes(), &PEER_MAILBOXES) {
+            return LINUX_END.min(128 << 20);
         }
+        LINUX_END
     }
     /// Both tasks must be stopped, with the same ELF and independently initialized EPTs.
     /// On failure the caller must keep the destination inactive.

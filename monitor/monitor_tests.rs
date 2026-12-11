@@ -1127,7 +1127,7 @@ fn both_image_executables_load_their_own_interpreter() {
     static MAIN_BANK: memory::LinuxPages = memory::LinuxPages::new();
     static PEER_BANK: memory::LinuxPages = memory::LinuxPages::new();
     static MAIN: Ram = Ram::with_linux_pages(&MAIN_BANK);
-    static PEER: Ram = Ram::with_test_image(&PEER_BANK, peer::FILES);
+    static PEER: Ram = Ram::with_test_bank(&PEER_BANK, peer::FILES, &memory::PEER_MAILBOXES);
     let mut tables = [Ept::new(), Ept::new()];
     for ((ram, role, elf), table) in [
         (&MAIN, channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD")).as_slice()),
@@ -1161,6 +1161,14 @@ fn both_image_executables_load_their_own_interpreter() {
         let offset = word(segment, 8) + (entry - word(segment, 16));
         assert_eq!(code, loader[offset..][..code.len()]);
         table.check_isolation(ram, role);
+    }
+    if channel::PRIVATE_ETHERNET && !channel::PREFORK && memory::LINUX_END > 128 << 20 {
+        let allocation = 131 << 20;
+        assert_eq!(MAIN.map_anonymous(allocation, 3), Err(12));
+        assert!(MAIN.physical(128 << 20).is_none());
+        let address = PEER.map_anonymous(allocation, 3).expect("large peer heap grant");
+        assert!(PEER.user_range(address, allocation, true));
+        tables[1].check_isolation(&PEER, channel::Role::PeerProcess);
     }
     let request = include_bytes!(env!("PEER_LAUNCH"));
     let mut launch = exec_arguments::Arguments::new();
