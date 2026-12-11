@@ -62,13 +62,14 @@ pub struct TemporaryFile {
     name_len: usize,
     pub mode: u32,
     pub fifo: Option<usize>,
+    pub write_lock_owner: Option<u8>,
     head: usize,
     length: usize,
     pub modified: [i64; 2],
 }
 impl TemporaryFile {
     pub const fn empty() -> Self {
-        Self { name: [0; 192], name_len: 0, mode: 0, fifo: None, head: NONE, length: 0, modified: [0; 2] }
+        Self { name: [0; 192], name_len: 0, mode: 0, fifo: None, write_lock_owner: None, head: NONE, length: 0, modified: [0; 2] }
     }
     pub fn create<const N: usize>(&mut self, pool: &mut Blocks<N>, name: &[u8], mode: u32) -> Result<(), i64> {
         if name.is_empty() || name.len() > self.name.len() { return Err(-36); }

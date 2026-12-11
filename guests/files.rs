@@ -341,7 +341,7 @@ impl Files {
         }
     }
     pub fn inherit_descriptors(&mut self, parent: usize, child: usize) {
-        self.release_database_locks(child);
+        self.release_process_locks(child);
         self.handles[child] = self.handles[parent];
         self.reclaim_unlinked();
         self.masks[child] = self.masks[parent];
@@ -697,7 +697,12 @@ impl Files {
         let Some(handle) = self.handles[self.process].get_mut(Self::index(fd)).and_then(Option::take) else {
             return -9;
         };
-        if matches!(handle.node, Node::Temporary(_)) { self.reclaim_unlinked(); }
+        if let Node::Temporary(index) = handle.node {
+            if self.temporary[index].write_lock_owner == Some(self.process as u8) {
+                self.temporary[index].write_lock_owner = None;
+            }
+            self.reclaim_unlinked();
+        }
         if handle.node == Node::Database {
             // POSIX record locks are released when this process closes any
             // descriptor referring to the inode.
@@ -915,8 +920,7 @@ impl Files {
     // SQLite's Unix VFS uses a pending byte, a reserved byte and 510 shared
     // lock bytes. Validate the complete requested interval before modifying it.
     pub fn record_lock(&mut self, fd: u64, query: bool, lock: &mut [u8; 32]) -> i64 {
-        let Ok(h) = self.handle(fd) else { return -9 };
-        if h.node != Node::Database { return -22; }
+        let Ok(h) = self.handle(fd).copied() else { return -9 };
         let kind = i16::from_ne_bytes([lock[0],lock[1]]);
         let start = i64::from_ne_bytes(lock[8..16].try_into().unwrap());
         let len = i64::from_ne_bytes(lock[16..24].try_into().unwrap());
@@ -925,6 +929,19 @@ impl Files {
         if lock[2..4] != [0, 0] || !(0..=2).contains(&kind) || start < 0 || len < 0 {
             return -22;
         }
+        if let Node::Temporary(index) = h.node {
+            let file = &mut self.temporary[index];
+            if query || start != 0 || len != 0 || file.fifo.is_some() { return -22; }
+            let owner = Some(self.process as u8);
+            return match kind {
+                1 if !h.writable() => -9,
+                1 if file.write_lock_owner.is_some() && file.write_lock_owner != owner => -11,
+                1 => { file.write_lock_owner = owner; 0 }
+                2 => { if file.write_lock_owner == owner { file.write_lock_owner = None; } 0 }
+                _ => -22,
+            };
+        }
+        if h.node != Node::Database { return -22; }
         let end = if len == 0 { i64::MAX } else if let Some(end) = start.checked_add(len) {
             end
         } else { return -22; };
@@ -979,7 +996,7 @@ impl Files {
     pub fn drop_process_files(&mut self) {
         self.handles[self.process].fill(None);
         self.reclaim_unlinked();
-        self.release_database_locks(self.process);
+        self.release_process_locks(self.process);
     }
     pub fn reset_process(&mut self, process: usize) -> Option<()> {
         self.select_process(process)?;
@@ -987,6 +1004,12 @@ impl Files {
         self.masks[process] = 0o022;
         self.directories[process] = self.image.cwd;
         Some(())
+    }
+    fn release_process_locks(&mut self, process: usize) {
+        for file in &mut self.temporary {
+            if file.write_lock_owner == Some(process as u8) { file.write_lock_owner = None; }
+        }
+        self.release_database_locks(process);
     }
     fn release_database_locks(&mut self, process: usize) {
         let keep = !(1u16 << process);
@@ -1575,6 +1598,32 @@ fn nested_configuration_can_be_created_truncated_and_reopened() {
     assert_eq!(files.read(reader, &mut [0; 4]), Ok(4));
     assert_eq!(files.create_temp(cwd, path, flags, 0o600), Some(fd + 1));
     assert_eq!(files.read(reader, &mut [0]), Ok(0));
+}
+
+#[test]
+fn whole_file_write_lock_is_owned_by_the_process() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    let fd = files.create_temp(cwd, b"/tmp/lock-test", 0x42, 0o600).unwrap() as u64;
+    let mut lock = [0; 32];
+    lock[..2].copy_from_slice(&1i16.to_ne_bytes());
+    assert_eq!(files.record_lock(fd, false, &mut lock), 0);
+    files.inherit_descriptors(0, 1);
+    files.select_process(1).unwrap();
+    assert_eq!(files.record_lock(fd, false, &mut lock), -11);
+    let mut unlock = [0; 32];
+    unlock[..2].copy_from_slice(&2i16.to_ne_bytes());
+    assert_eq!(files.record_lock(fd, false, &mut unlock), 0);
+    assert_eq!(files.record_lock(fd, false, &mut lock), -11);
+    files.select_process(0).unwrap();
+    let alias = files.duplicate(fd, 0, false) as u64;
+    assert_eq!(files.close(alias), 0);
+    files.select_process(1).unwrap();
+    assert_eq!(files.record_lock(fd, false, &mut lock), 0);
+    files.drop_process_files();
+    files.select_process(0).unwrap();
+    assert_eq!(files.record_lock(fd, false, &mut lock), 0);
 }
 
 #[test]
