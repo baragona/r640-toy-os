@@ -920,6 +920,15 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!((ret, record.len()), (0, abi::STAT_BYTES));
         assert_eq!(abi::word(&record, 6), Some(data.len() as u64));
         assert_eq!(request(&mut service, 1, stat, b"x").0, -22);
+        if link::channel::CONTAINER_PROCESS {
+            let saved = request(&mut service, 0, [abi::FCNTL, 0, 0, 10], &[]).0;
+            assert!(saved >= 10);
+            assert_eq!(request(&mut service, 0, [abi::DUP2, fd as u64, 0, 0], &[]).0, 0);
+            let stdin_stat = [abi::NEWFSTATAT, 0, 0, 0x1000];
+            assert_eq!(request(&mut service, 0, stdin_stat, &[]), (0, record));
+            assert_eq!(request(&mut service, 0, [abi::DUP2, saved as u64, 0, 0], &[]).0, 0);
+            assert_eq!(request(&mut service, 0, [abi::CLOSE, saved as u64, 0, 0], &[]).0, 0);
+        }
         assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
         assert_eq!(request(&mut service, 1, stat, &[]).0, -9);
     }

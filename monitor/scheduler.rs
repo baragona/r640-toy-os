@@ -600,7 +600,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 let primary = RAM[id].mailboxes().socket_endpoint(0)?;
                 for table in 0..channel::THREAD_SLOTS {
                     let packages = primary.peer.packages.table(table)?;
-                    for fd in channel::PACKAGE_FD..channel::PACKAGE_FD + 8 { packages.close(fd); }
+                    packages.close_all();
                     let request = RAM[id].mailboxes().socket_endpoint(table)?.socket_control();
                     request.fork_generation.store(0, Relaxed);
                     request.vfork_generation.store(0, Relaxed);

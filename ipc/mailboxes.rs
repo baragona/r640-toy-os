@@ -358,21 +358,23 @@ impl Direction {
 pub const PROC_MAPS_INDEX: usize = u32::MAX as usize - 1;
 pub const PACKAGE_FD: u64 = 24;
 const PACKAGE_SLOTS: usize = 8;
+// The final handle is reserved for stdin redirected from an image file.
+const PACKAGE_HANDLES: usize = PACKAGE_SLOTS + 1;
 const PACKAGE_DESCRIPTIONS: usize = PACKAGE_SLOTS * PROCESS_TABLES;
 pub struct PackageSlots {
-    handles: [[AtomicU8; PACKAGE_SLOTS]; PROCESS_TABLES],
+    handles: [[AtomicU8; PACKAGE_HANDLES]; PROCESS_TABLES],
     descriptions: [AtomicU64; PACKAGE_DESCRIPTIONS],
     references: [AtomicU32; PACKAGE_DESCRIPTIONS],
 }
 #[derive(Clone, Copy)]
 pub struct PackageTable<'a> {
     pool: &'a PackageSlots,
-    handles: &'a [AtomicU8; PACKAGE_SLOTS],
+    handles: &'a [AtomicU8; PACKAGE_HANDLES],
 }
 impl PackageSlots {
     pub const fn new() -> Self {
         Self {
-            handles: [const { [const { AtomicU8::new(0) }; PACKAGE_SLOTS] }; PROCESS_TABLES],
+            handles: [const { [const { AtomicU8::new(0) }; PACKAGE_HANDLES] }; PROCESS_TABLES],
             descriptions: [const { AtomicU64::new(0) }; PACKAGE_DESCRIPTIONS],
             references: [const { AtomicU32::new(0) }; PACKAGE_DESCRIPTIONS],
         }
@@ -385,8 +387,8 @@ impl PackageSlots {
         if parent == child { return None; }
         let parent = self.table(parent)?;
         let child = self.table(child)?;
-        for (i, (source, target)) in parent.handles.iter().zip(child.handles).enumerate() {
-            child.close(PACKAGE_FD + i as u64);
+        for (source, target) in parent.handles.iter().zip(child.handles) {
+            child.release(target);
             let id = source.load(Acquire);
             if id != 0 {
                 self.references.get(usize::from(id - 1))?.fetch_add(1, Relaxed);
@@ -397,7 +399,22 @@ impl PackageSlots {
     }
 }
 impl PackageTable<'_> {
-    fn handle(&self, fd: u64) -> Option<&AtomicU8> { self.handles.get(fd.checked_sub(PACKAGE_FD)? as usize) }
+    fn handle(&self, fd: u64) -> Option<&AtomicU8> {
+        if fd == 0 { return self.handles.last(); }
+        self.handles[..PACKAGE_SLOTS].get(fd.checked_sub(PACKAGE_FD)? as usize)
+    }
+    // Only the serial file service installs or replaces a redirection.
+    pub fn redirect_stdin(&self, fd: u64) -> Option<()> {
+        let id = self.handle(fd)?.load(Acquire);
+        let refs = self.pool.references.get(usize::from(id.checked_sub(1)?))?;
+        refs.fetch_add(1, Relaxed);
+        self.close(0);
+        self.handles[PACKAGE_SLOTS].store(id, Release);
+        Some(())
+    }
+    pub fn close_all(&self) {
+        for handle in self.handles { self.release(handle); }
+    }
     fn slot(&self, fd: u64) -> Option<&AtomicU64> {
         self.pool.descriptions.get(self.handle(fd)?.load(Acquire).checked_sub(1)? as usize)
     }
@@ -405,12 +422,15 @@ impl PackageTable<'_> {
         let tag = u64::from(u32::try_from(index.checked_add(1)?).ok()?) << 32;
         let id = self.pool.references.iter().position(|refs| refs.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, Relaxed).is_ok())?;
         self.pool.descriptions[id].store(tag, Release);
-        let fd = self.handles.iter().position(|slot| slot.compare_exchange(0, id as u8 + 1, Release, Relaxed).is_ok());
+        let fd = self.handles[..PACKAGE_SLOTS].iter().position(|slot| slot.compare_exchange(0, id as u8 + 1, Release, Relaxed).is_ok());
         if fd.is_none() { self.pool.references[id].store(0, Release); }
         fd.map(|i| PACKAGE_FD + i as u64)
     }
     pub fn close(&self, fd: u64) -> bool {
         let Some(slot) = self.handle(fd) else { return false; };
+        self.release(slot)
+    }
+    fn release(&self, slot: &AtomicU8) -> bool {
         let Some(id) = slot.swap(0, core::sync::atomic::Ordering::AcqRel).checked_sub(1) else { return false; };
         let Some(refs) = self.pool.references.get(id as usize) else { return false; };
         refs.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);

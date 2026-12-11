@@ -386,6 +386,7 @@ impl<'a> Sockets<'a> {
         self.files.select_process(process)?;
         for fd in 0..3 {
             if self.stdio_flags[process][fd] & SOCK_CLOEXEC != 0 {
+                pool.table(process)?.close(fd as u64);
                 self.files.close(fd as u64);
                 self.events.select_process(process)?;
                 self.events.close(fd as u64);
@@ -451,9 +452,7 @@ impl<'a> Sockets<'a> {
                     if parent >= crate::link::channel::PROCESS_TABLES || parent == table { return None; }
                     self.inherit_process_descriptors(parent, table)?;
                 } else {
-                    for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
-                        pool.table(table)?.close(fd);
-                    }
+                    pool.table(table)?.close_all();
                     self.console_aliases[table].fill(None);
                     self.package_cloexec[table] = 0;
                     if self.listener_owners == 0 { self.listener.close(); }
@@ -483,9 +482,7 @@ impl<'a> Sockets<'a> {
                 self.files.reset_process(table)?;
                 self.events.close_all(table)?;
                 for stream in &mut self.streams { stream.cloexec[table] = None; }
-                for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
-                    Link::socket_endpoint(0).own.packages.table(table)?.close(fd);
-                }
+                Link::socket_endpoint(0).own.packages.table(table)?.close_all();
                 self.listener_owners &= !(1 << table);
                 if self.listener_owners == 0 { self.listener.close(); }
                 self.console_aliases[table].fill(None);
@@ -511,9 +508,7 @@ impl<'a> Sockets<'a> {
             self.files.drop_process_files();
             self.events.close_all(worker)?;
             for stream in &mut self.streams { stream.cloexec[worker] = None; }
-            for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
-                pool.table(worker)?.close(fd);
-            }
+            pool.table(worker)?.close_all();
             self.console_aliases[worker].fill(None);
             self.listener_owners &= !(1 << worker);
             if self.listener_owners == 0 { self.listener.close(); }
@@ -540,9 +535,7 @@ impl<'a> Sockets<'a> {
             self.events.close_all(child)?;
             for stream in &mut self.streams { stream.cloexec[child] = None; }
             if current == 0 {
-                for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
-                    pool.table(child)?.close(fd);
-                }
+                pool.table(child)?.close_all();
             }
             self.package_cloexec[child] = 0;
             self.console_aliases[child].fill(None);
@@ -567,9 +560,7 @@ impl<'a> Sockets<'a> {
             self.files.drop_process_files();
             self.events.close_all(0)?;
             for stream in &mut self.streams { stream.cloexec[0] = None; }
-            for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
-                pool.table(0)?.close(fd);
-            }
+            pool.table(0)?.close_all();
             self.closed_stdio[0] = 7;
             self.console_aliases[0].fill(None);
             self.package_cloexec[0] = 0;
@@ -852,8 +843,16 @@ impl<'a> Sockets<'a> {
                 result
             }
             DUP2 if !closed && fd == b && fd < 3 => fd as i64,
+            DUP2 if !shell && b == 0 && packages.redirect_stdin(fd).is_some() => {
+                self.files.close(0);
+                self.events.close(0);
+                self.closed_stdio[process] &= !1;
+                self.stdio_flags[process][0] = 0;
+                0
+            }
             DUP2 if !shell && b < 3 && self.files.status_flags(fd).is_some() => {
                 let result = self.files.redirect_standard(fd, b)?;
+                packages.close(b);
                 self.events.close(b);
                 self.closed_stdio[process] &= !(1 << b);
                 self.stdio_flags[process][b as usize] = u64::from(self.files.status_flags(b)?);
@@ -871,11 +870,12 @@ impl<'a> Sockets<'a> {
             }
             DUP2 if !shell && self.events.pipe_inode(fd).is_some() && b < 3 => {
                 let result = self.events.redirect_pipe(fd, b);
-                if result >= 0 { self.files.close(b); self.closed_stdio[process] &= !(1 << b); }
+                if result >= 0 { packages.close(b); self.files.close(b); self.closed_stdio[process] &= !(1 << b); }
                 result
             }
             // Restore a saved standard stream after a shell redirection.
             DUP2 if b < 3 && alias.is_some_and(|(stream, _)| stream == b) => {
+                packages.close(b);
                 self.events.close(b);
                 self.files.close(b);
                 self.closed_stdio[process] &= !(1 << b);
@@ -927,6 +927,7 @@ impl<'a> Sockets<'a> {
             WRITE if standard.is_some() && self.files.status_flags(fd).is_some() && c == body.len() as u64 =>
                 self.files.write(fd, body).map_or_else(|e| e, |n| n as i64),
             CLOSE if standard.is_some() => {
+                packages.close(fd);
                 self.files.close(fd);
                 self.events.close(fd);
                 self.closed_stdio[process] |= standard.unwrap_or(0);
@@ -1197,7 +1198,7 @@ impl<'a> Sockets<'a> {
                 self.files.duplicate(fd, c, b == 1030),
             DUP if self.files.status_flags(fd).is_some() => self.files.duplicate(fd, 0, false),
             DUP | FCNTL if !SSH && !crate::link::channel::SQL_RECOVERY_TEST
-                && (matches!(fd, 1 | 2) || (fd == 0 && !TLS_CLIENT && self.events.pipe_inode(fd).is_none() && self.files.status_flags(fd).is_none()))
+                && (matches!(fd, 1 | 2) || (fd == 0 && !TLS_CLIENT && packages.lookup(fd).is_none() && self.events.pipe_inode(fd).is_none() && self.files.status_flags(fd).is_none()))
                 && (nr == DUP || matches!(b, 0 | 1030)) => {
                 let minimum = if nr == DUP { 0 } else { c };
                 if minimum >= crate::events::FD_LIMIT { -22 } else if let Some(target) = (minimum.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)

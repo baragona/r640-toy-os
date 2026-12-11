@@ -92,6 +92,8 @@ fn fork_keeps_a_shared_cursor_until_both_descriptors_close() {
     let parent = pool.table(0).unwrap();
     let child = pool.table(1).unwrap();
     let fd = parent.open(5).unwrap();
+    parent.redirect_stdin(fd).unwrap();
+    assert_eq!(parent.lookup(0), Some((5, 0)));
     pool.inherit(0, 1).unwrap();
     assert_eq!(child.advance(fd, 5, 0, 4), Some(()));
     assert_eq!(parent.lookup(fd), Some((5, 4)));
@@ -100,4 +102,10 @@ fn fork_keeps_a_shared_cursor_until_both_descriptors_close() {
     assert_eq!(child.lookup(fd), Some((5, 4)));
     assert!(child.close(fd));
     assert_eq!(parent.lookup(fd), Some((7, 0)));
+    assert_eq!(child.lookup(0), Some((5, 4)));
+    parent.close_all();
+    assert_eq!(parent.lookup(0), None);
+    assert_eq!(child.advance(0, 5, 4, 2), Some(()));
+    child.close_all();
+    assert_eq!(child.lookup(0), None);
 }
