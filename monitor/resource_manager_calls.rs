@@ -59,3 +59,6 @@ pub const WORKER_SCHEDULE: u32 = 160;
 // the returned container handle and another unstarted VM namespace.
 pub const CREATE_CONTAINER: u32 = 0x4000_9100;
 pub const ATTACH_PROCESS_VM: u32 = 0x4000_9200;
+// Low byte: owning container handle. ECX: address in manager RAM of two
+// counts (argc, envc) followed by that many NUL-terminated byte strings.
+pub const EXEC_CONTAINER: u32 = 0x4000_9300;

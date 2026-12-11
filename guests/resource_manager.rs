@@ -210,6 +210,11 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::RESUME + schedule, 0).eax, 0);
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);
+    let request = include_bytes!(env!("CONTAINER_EXEC_REQUEST"));
+    if !request.is_empty() {
+        let address = u32::try_from(request.as_ptr() as usize).expect("manager address");
+        assert_eq!(__cpuid_count(abi::EXEC_CONTAINER + container, address).eax, 0);
+    }
     #[cfg(linux_diagnostic)]
     if !sql_test && counts[0] != 0 {
         // Exercise admission on a real provisioned vCPU before the manager parks.

@@ -75,6 +75,36 @@ impl Arguments {
         source.read(super::memory::SESSION_LEADER, &mut self.session).then_some(()).ok_or(14)
     }
 
+    /// Decode a manager-owned request: argc and envc bytes followed by
+    /// NUL-terminated argv and envp strings. The container grant chooses the
+    /// child image; argv[0] never participates in executable lookup.
+    pub fn capture_launch(&mut self, source: &Ram, at: usize, executable: &[u8]) -> Result<(), i32> {
+        let mut counts = [0; 2];
+        if !source.read(at, &mut counts) { return Err(14); }
+        let [argc, envc] = counts.map(usize::from);
+        if argc == 0 || argc + envc > self.offsets.len() { return Err(7); }
+        let start = at.checked_add(2).ok_or(14)?;
+        self.used = 0;
+        for offset in &mut self.offsets[..argc + envc] {
+            *offset = self.used;
+            loop {
+                let byte = self.strings.get_mut(self.used).ok_or(7)?;
+                let address = start.checked_add(self.used).ok_or(14)?;
+                if !source.read(address, core::slice::from_mut(byte)) { return Err(14); }
+                self.used += 1;
+                if *byte == 0 { break; }
+            }
+        }
+        self.filename_offset = self.used;
+        let end = self.used.checked_add(executable.len()).ok_or(7)?;
+        self.strings.get_mut(self.used..end).ok_or(7)?.copy_from_slice(executable);
+        *self.strings.get_mut(end).ok_or(7)? = 0;
+        self.used = end + 1;
+        self.counts = [argc, envc];
+        self.session = [0; 8];
+        Ok(())
+    }
+
     pub fn install(&self, dest: &Ram, ids: u64) -> Result<(), i32> {
         let record = |offset, value: u64| dest.write(BOOT_INFO + offset, &value.to_ne_bytes()).then_some(()).ok_or(14);
         for (index, &offset) in self.offsets[..self.counts.iter().sum()].iter().enumerate() {
@@ -148,4 +178,22 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     captured.install(&SOURCE, 27).unwrap();
     assert!(SOURCE.read(strings, &mut contents));
     assert_eq!(&contents, b"/bin/tool\0arg\0KEY=value\0");
+}
+
+#[test]
+fn manager_launch_copies_empty_arguments_and_rejects_invalid_vectors() {
+    static SOURCE: Ram = Ram::new();
+    let source = &SOURCE;
+    let mut args = Arguments::new();
+    let blob = b"\x03\x01tool\0\0ping\0K=V\0";
+    assert!(source.write(0, blob));
+    args.capture_launch(source, 0, b"/tool").unwrap();
+    assert_eq!(args.counts, [3, 1]);
+    assert_eq!(&args.offsets[..4], &[0, 5, 6, 11]);
+    assert_eq!(&args.strings[..args.used], b"tool\0\0ping\0K=V\0/tool\0");
+    for header in [[0, 1], [64, 1]] {
+        assert!(source.write(0, &header));
+        assert_eq!(args.capture_launch(source, 0, b"/tool"), Err(7));
+    }
+    assert_eq!(args.capture_launch(source, usize::MAX, b"/tool"), Err(14));
 }

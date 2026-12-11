@@ -11,6 +11,7 @@ use super::exec_arguments;
 // A forked worker can also replace its image in the dormant exec VM. It keeps
 // the worker's PID and descriptor table while the original vCPU is suspended.
 const FORK_EXEC_OWNER: usize = usize::MAX - 1;
+const MANAGER_EXEC_OWNER: usize = usize::MAX - 2;
 const NO_VFORK_PARENT: usize = usize::MAX;
 static VFORK_PARENT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(NO_VFORK_PARENT);
 static EXEC_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -516,7 +517,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                         Some(())
                     })?;
                     THREADS.wait(|parent| parent.child_exited(child_status));
-                } else {
+                } else if owner != MANAGER_EXEC_OWNER {
                     let parent = match owner {
                         LINUX_ID => &THREADS,
                         3 => &FORK_THREADS,
@@ -529,7 +530,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 }
                 // A faulted exec image stays unavailable. Release the fork
                 // lease so later children can still fork, run and exit.
-                if clean_exit || owner == FORK_EXEC_OWNER {
+                if clean_exit || owner == FORK_EXEC_OWNER || owner == MANAGER_EXEC_OWNER {
                     VFORK_PARENT.store(NO_VFORK_PARENT, core::sync::atomic::Ordering::Release);
                 }
             }
@@ -775,6 +776,33 @@ impl Manager {
                         CONTAINER_OWNER[vm].compare_exchange(0, owner + 1, core::sync::atomic::Ordering::AcqRel,
                             Relaxed).map_or(u32::MAX, |_| 0),
                     _ => u32::MAX,
+                }
+            }
+            None if op & !255 == EXEC_CONTAINER => {
+                let right = self.authority.get(u64::from(op & 255));
+                if !channel::EXEC_CHILD || !self.created[0]
+                    || !matches!(right, Some(Right::Container(owner)) if
+                        CONTAINER_OWNER[0].load(Relaxed) == owner + 1)
+                    || EXEC_STARTED.load(core::sync::atomic::Ordering::Acquire)
+                    || VFORK_PARENT.compare_exchange(NO_VFORK_PARENT, MANAGER_EXEC_OWNER,
+                        core::sync::atomic::Ordering::AcqRel, Relaxed).is_err() {
+                    u32::MAX
+                } else {
+                    static REQUEST: super::lock::Lock<exec_arguments::Arguments> =
+                        super::lock::Lock::new(exec_arguments::Arguments::new());
+                    let result = REQUEST.wait(|args| {
+                        args.capture_launch(&MANAGER_RAM, value as usize, channel::EXEC_CHILD_PATH.as_bytes())?;
+                        let pid = super::threads::allocate_process_id().ok_or(11)?;
+                        args.install(&RAM[0], (1 << 32) | u64::from(pid))
+                    });
+                    if result.is_ok() {
+                        EXEC_STARTED.store(true, core::sync::atomic::Ordering::Release);
+                        BELLS.tick();
+                        0
+                    } else {
+                        VFORK_PARENT.store(NO_VFORK_PARENT, core::sync::atomic::Ordering::Release);
+                        u32::MAX
+                    }
                 }
             }
             None if op == FREE_MEMORY_BANK && value == 0 => self.authority.free_bank().unwrap_or(u32::MAX),

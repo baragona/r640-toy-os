@@ -97,7 +97,7 @@ struct SuspendedParent {
     pid: u32,
 }
 
-fn worker_pid() -> Option<u32> {
+pub(super) fn allocate_process_id() -> Option<u32> {
     static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1 << 24);
     NEXT.fetch_update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed,
         |pid| (pid < 0x3fff_ffff).then_some(pid + 1)).ok()
@@ -161,7 +161,7 @@ impl Threads {
         if parent_pid == 0 { return None; }
         let pid = match target {
             ForkTarget::Worker(_) => {
-                worker_pid()?
+                allocate_process_id()?
             }
             _ => self.next_id.max(parent_pid.checked_add(1)?),
         };
@@ -562,7 +562,7 @@ impl Threads {
                     Some(lease)
                 } else { None };
                 let id = if lease.is_some() || leader >= super::channel::worker_mailbox(0) {
-                    worker_pid()?
+                    allocate_process_id()?
                 } else { self.next_id.max(process_id.checked_add(1)?) };
                 self.next_id = id.checked_add(1)?;
                 let mut state = vmx::user_state()?;
