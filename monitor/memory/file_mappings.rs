@@ -33,7 +33,7 @@ impl Write for Window<'_> {
 
 impl Ram {
     pub fn map_packaged_file(&self, index: usize, offset: usize, addr: usize, len: usize, prot: u8, fixed: bool) -> Result<usize,i32> {
-        let data = FILES.get(index).ok_or(9)?.1;
+        let data = self.image_files().get(index).ok_or(9)?.1;
         let maps = &self.high().ok_or(12)?.5;
         let start = self.map_file(data, offset, addr, len, prot, fixed)?;
         let first = start / PAGE;
@@ -55,7 +55,7 @@ impl Ram {
             while page < PAGES && high.5.get(page) == tag + (page - start) as u64
                 && self.1[page].load(Relaxed) & 7 == perms { page += 1; }
             let inode = tag >> 32;
-            let Some(&(name, _)) = FILES.get(inode as usize - 1) else { continue };
+            let Some(&(name, _)) = self.image_files().get(inode as usize - 1) else { continue };
             let flags = match perms { 1 => "r--p", 3 => "rw-p", 5 => "r-xp", _ => "---p" };
             let file_offset = u64::from(tag as u32) * PAGE as u64;
             if writeln!(window, "{:08x}-{:08x} {flags} {file_offset:08x} 00:02 {inode} {name}",start*PAGE,page*PAGE).is_err() { break; }

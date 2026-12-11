@@ -884,7 +884,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     };
     let image = if kind == 1 { IMAGES[i.min(LINUX_ID)] } else {
         let path = WORKER_PROGRAMS.iter().find(|(_, tag)| *tag == kind)?.0;
-        memory::workload::FILES.iter().find(|(name, _)| *name == path)?.1
+        RAM[i].image_files().iter().find(|(name, _)| *name == path)?.1
     };
     if let Role::Worker(worker) = role { WORKER_IMAGE[worker].store(kind, Relaxed); }
     initialize_elf(i, argument, reload, image)
@@ -1247,7 +1247,7 @@ fn step(
                         return CAPTURE.wait(|args| {
                             // Passenger may re-exec its own helper before replacing it with Python.
                             for (path, image_kind) in WORKER_PROGRAMS {
-                                let Some((_, image)) = memory::workload::FILES.iter().find(|(name, _)| *name == path) else { continue; };
+                                let Some((_, image)) = ram.image_files().iter().find(|(name, _)| *name == path) else { continue; };
                                 match args.capture(ram, path.as_bytes(), arg as usize, [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize]) {
                                     Err(2) => continue,
                                     Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
@@ -1620,7 +1620,7 @@ fn step(
     // ld.so samples RDTSC during startup. Keep the same millisecond precision
     // that this process sees through clock_gettime and withhold host TSC bits.
     const RDTSC_EXIT: u64 = 16;
-    if ring3 && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild) && reason == RDTSC_EXIT && !memory::workload::FILES.is_empty() {
+    if ring3 && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild) && reason == RDTSC_EXIT && !ram.image_files().is_empty() {
         let (seconds, nanos) = crate::ticks::clock(1)?;
         let ticks = seconds.wrapping_mul(1_000_000_000).wrapping_add(nanos);
         cpu.regs.gpr[0] = ticks & u64::from(u32::MAX);

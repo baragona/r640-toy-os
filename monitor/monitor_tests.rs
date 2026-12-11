@@ -1016,6 +1016,50 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
 }
 
 #[test]
+fn dynamic_program_requires_its_interpreter_in_the_selected_image() {
+    let program = include_bytes!(env!("LINUX_HTTPD"));
+    let ph = usize::try_from(u64::from_le_bytes(program[32..40].try_into().unwrap())).unwrap();
+    let count = u16::from_le_bytes(program[56..58].try_into().unwrap()) as usize;
+    if !(0..count).any(|i| program[ph + i * 56..][..4] == 3u32.to_le_bytes()) { return; }
+    static BANK: memory::LinuxPages = memory::LinuxPages::new();
+    static CHILD: Ram = Ram::with_linux_pages(&BANK);
+    let role = channel::Role::Linux;
+    static EMPTY: Ram = {
+        static EMPTY_BANK: memory::LinuxPages = memory::LinuxPages::new();
+        Ram::with_test_image(&EMPTY_BANK, &[])
+    };
+    assert!(Ept::new().init(&EMPTY, role, program).is_none());
+    let mut ept = Ept::new();
+    ept.init(&CHILD, role, program).unwrap();
+    ept.check_isolation(&CHILD, role);
+}
+
+#[test]
+fn same_packaged_file_index_reads_and_maps_only_the_process_image() {
+    if memory::workload::FILES.is_empty() { return; }
+    static BANKS: [memory::LinuxPages; 2] = [const { memory::LinuxPages::new() }; 2];
+    let slots = channel::PackageSlots::new();
+    let table = slots.table(0).unwrap();
+    let fd = table.open(0).unwrap();
+    for (bank, expected) in BANKS.iter().zip([b"first".as_slice(), b"second".as_slice()]) {
+        let mut image = vec![("/fixture", expected)];
+        image.extend_from_slice(memory::workload::FILES);
+        let ram = Ram::with_test_image(bank, image.leak());
+        let mut ept = Ept::new();
+        ept.init(&ram, channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+        let addr = ram.map_packaged_file(0, 0, 0, PAGE, 3, false).unwrap();
+        let mut bytes = [0; 6];
+        assert!(ram.read(addr, &mut bytes[..expected.len()]));
+        assert_eq!(&bytes[..expected.len()], expected);
+        assert!(ram.write(addr, &[0; 6]));
+        assert_eq!(package::syscall(&ram, &table, kernel_requests::PREAD,
+            [fd, addr as u64, 6, 0, 0, 0]), Some(Ok(expected.len())));
+        assert!(ram.read(addr, &mut bytes[..expected.len()]));
+        assert_eq!(&bytes[..expected.len()], expected);
+    }
+}
+
+#[test]
 fn configured_exec_program_loads_in_its_own_vm() {
     if !channel::EXEC_CHILD { return; }
     static BANK: memory::LinuxPages = memory::LinuxPages::new();

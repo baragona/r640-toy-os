@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-use super::memory::{workload::FILES, Ram};
+use super::memory::Ram;
 use super::kernel_requests::{PREAD, READ};
 use super::channel::{PackageTable, PROC_MAPS_INDEX};
 
 pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
-    if FILES.is_empty() || !matches!(nr, READ | PREAD | 9) {
+    let files = ram.image_files();
+    if files.is_empty() || !matches!(nr, READ | PREAD | 9) {
         return None;
     }
     let [a, b, c, d, e, f] = args;
@@ -19,7 +20,7 @@ pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Opti
         let cap = maps.len().min(c as usize);
         let n = ram.read_file_mappings(offset, &mut maps[..cap]);
         &maps[..n]
-    } else { FILES.get(index)?.1 };
+    } else { files.get(index)?.1 };
     Some(match nr {
         READ | PREAD => {
             let bytes = if proc_maps { data } else { data.get(offset..).unwrap_or(&[]) };

@@ -231,6 +231,9 @@ pub const MEMORY_BANKS: usize = super::channel::WORKER_VMS + 1 + (super::channel
 static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
 
+pub type ImageFiles = &'static [(&'static str, &'static [u8])];
+static PRIMARY_FILES: ImageFiles = workload::FILES;
+
 #[repr(C, align(4096))]
 pub struct Ram(
     [AtomicU8; STACK_TOP],
@@ -241,6 +244,7 @@ pub struct Ram(
     AtomicUsize, // current process break
     AtomicU64, // EPT generation for this VM, including native images
     AtomicUsize, // maximum heap bytes above the loaded image
+    ImageFiles, // immutable filesystem assigned to this address space
     #[cfg(test)] Option<&'static LinuxPages>, // independent backing for parallel test fixtures
 );
 const LINUX_SP: usize = boot::INITIAL_SP;
@@ -256,7 +260,8 @@ pub fn socket_endpoint(slot: usize) -> Option<super::channel::Endpoint<'static>>
     })
 }
 impl Ram {
-    pub const fn new() -> Self {
+    pub const fn new() -> Self { Self::with_image_files(PRIMARY_FILES) }
+    pub const fn with_image_files(files: ImageFiles) -> Self {
         Self(
             [const { AtomicU8::new(0) }; STACK_TOP],
             [const { AtomicU8::new(0) }; LINUX_END / PAGE],
@@ -266,12 +271,14 @@ impl Ram {
             AtomicUsize::new(0),
             AtomicU64::new(0),
             AtomicUsize::new(LINUX_END),
+            files,
             #[cfg(test)] None,
         )
     }
+    pub fn image_files(&self) -> ImageFiles { self.8 }
     pub fn high(&self) -> Option<&'static LinuxPages> {
         #[cfg(test)]
-        if self.8.is_some() { return self.8; }
+        if self.9.is_some() { return self.9; }
         BANKS.get(self.3.load(core::sync::atomic::Ordering::Acquire))
     }
     // The manager consumes the bank's unique grant on successful assignment.
@@ -289,8 +296,12 @@ impl Ram {
     }
     #[cfg(test)]
     pub const fn with_linux_pages(high: &'static LinuxPages) -> Self {
-        let mut ram = Self::new();
-        ram.8 = Some(high);
+        Self::with_test_image(high, PRIMARY_FILES)
+    }
+    #[cfg(test)]
+    pub const fn with_test_image(high: &'static LinuxPages, files: ImageFiles) -> Self {
+        let mut ram = Self::with_image_files(files);
+        ram.9 = Some(high);
         ram
     }
     pub fn reserve_code_range(&self, len: usize) -> Result<usize, i32> {
@@ -436,7 +447,7 @@ impl Ram {
     /// On failure the caller must keep the destination inactive.
     pub(super) fn copy_process_image(&self, child: &Self) -> Option<()> {
         let floor = self.4.load(Relaxed);
-        if NODE || self.low_elf() != child.low_elf() || floor < HIGH_BASE || floor != child.4.load(Relaxed)
+        if !core::ptr::eq(self.image_files(), child.image_files()) || NODE || self.low_elf() != child.low_elf() || floor < HIGH_BASE || floor != child.4.load(Relaxed)
             || self.heap_end() != child.heap_end() || core::ptr::eq(self.high()?, child.high()?) {
             return None;
         }
@@ -1103,7 +1114,7 @@ impl Ept {
                     let pos = usize::try_from(u64_at(h, 8)?).ok()?;
                     let len = usize::try_from(u64_at(h, 32)?).ok()?;
                     let path = elf.get(pos..pos.checked_add(len)?)?.strip_suffix(&[0])?;
-                    interpreter = Some(workload::FILES.iter().find(|(name, _)| name.as_bytes() == path)?.1);
+                    interpreter = Some(ram.image_files().iter().find(|(name, _)| name.as_bytes() == path)?.1);
                 }
                 if !role.linux_abi() && !pie && u32_at(h, 0)? == 2 {
                     return None;
