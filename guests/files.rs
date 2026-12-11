@@ -525,13 +525,14 @@ impl Files {
         const O_CREAT: u64 = 0x40;
         const O_EXCL: u64 = 0x80;
         const O_TRUNC: u64 = 0x200;
+        const O_NOCTTY: u64 = 0x100; // A regular file cannot become a controlling terminal.
         const O_NONBLOCK: u64 = 0x800; // Retained by F_GETFL. Memory-backed file I/O is always ready.
         let existing = self.temporary_index(key);
         if flags & O_CREAT == 0 && existing.is_none() { return None; }
         if mount_for_child(key).is_some() && !self.temporary_parent_exists(path) { return Some(-2); }
         if mount_for_child(key).is_some() && self.temporary_directories.iter().any(|d| d.matches(key)) { return Some(-17); }
         if existing.is_some() && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return Some(-17); }
-        if flags & !(O_CREAT | O_EXCL | O_TRUNC | O_NONBLOCK | 0x400 | 0x80000 | 0x20000 | 0x8000 | 3) != 0
+        if flags & !(O_CREAT | O_EXCL | O_TRUNC | O_NOCTTY | O_NONBLOCK | 0x400 | 0x80000 | 0x20000 | 0x8000 | 3) != 0
             || flags & 3 == 3 || flags & O_TRUNC != 0 && flags & 3 == 0 { return Some(-22); }
         let Some(fd) = self.handles[self.process][..OPEN_FILES].iter().position(Option::is_none) else { return Some(-24) };
         let Some(description) = self.free_description() else { return Some(-24); };
@@ -866,7 +867,8 @@ impl Files {
     pub fn readlink(&self, path: &[u8]) -> i64 {
         // A packaged executable is a regular file even when several names
         // refer to the same bytes. CPython checks this while resolving argv[0].
-        if path == b"/python" || Node::lookup(path).is_some()
+        if self.temporary_index(path).is_some() || self.temporary_directories.iter().any(|d| d.matches(path))
+            || path == b"/python" || Node::lookup(path).is_some()
             || self.package_open(u64::from(AT_FDCWD), path, 0).is_some()
             || self.package_directory(path).is_some() {
             -22
@@ -1257,7 +1259,7 @@ impl Files {
         let mut scratch = [0; 256];
         if let Some(path) = (dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100))
             .then(|| self.package_path(path, &mut scratch)).flatten() {
-            if let Some((index, d)) = self.temporary_directories.iter().enumerate().find(|(_, d)| d.matches(path)) {
+            if let Some((index, d)) = self.temporary_directories.iter().enumerate().find(|(_, d)| d.matches(path.strip_suffix(b"/").unwrap_or(path))) {
                 return Self::owned_stat(out, 0x400 + index as u64, 0o040000 | d.mode, 0);
             }
             if let Some(index) = self.image.files.iter().position(|(name, _)| name.as_bytes() == path) {
@@ -1894,4 +1896,19 @@ fn mounted_service_can_create_and_reopen_its_startup_files() {
         assert!(fd >= 0);
         assert_eq!(files.close(fd as u64), 0);
     }
+}
+
+#[test]
+fn mounted_directory_supports_startup_writability_probe() {
+    let Some(root) = extra_mount() else { return; };
+    let cwd = u64::from(AT_FDCWD);
+    let mut files = Files::new();
+    assert_eq!(files.readlink(root), -22);
+    let directory = [root, b"/"].concat();
+    assert_eq!(files.stat(cwd, &directory, 0, &mut [0; 144]), 0);
+    let probe = [root, b"/is_writable"].concat();
+    let fd = files.create_temp(cwd, &probe, 0x40 | 0x80 | 0x100, 0o640).unwrap();
+    assert!(fd >= 0);
+    assert_eq!(files.close(fd as u64), 0);
+    assert_eq!(files.unlink(&probe), 0);
 }

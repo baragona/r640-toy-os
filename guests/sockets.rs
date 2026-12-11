@@ -681,14 +681,14 @@ impl<'a> Sockets<'a> {
         self.events.select_process(process)?;
         // Linux ignores dirfd for an absolute path. For a relative path, resolve
         // the caller's own open directory before looking up the in-memory file.
-        let at_path = matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT) && !body.is_empty();
+        let at_path = matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2) && !body.is_empty();
         let runtime_dir = (at_path && !body.starts_with(b"/")).then(|| self.files.runtime_directory_name(fd)).flatten();
         let fd = if at_path && (body.starts_with(b"/") || runtime_dir.is_some()) { (-100i64) as u64 } else { fd };
         let directory = self.files.directory();
         let base_path = runtime_dir.unwrap_or(directory);
         let mut absolute = [0; LIMIT];
         let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
-            || matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT) && fd as i32 == -100);
+            || matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2) && fd as i32 == -100);
         let prefix = if base_path == b"/" { 0 } else { base_path.len() };
         let too_long = relative && prefix + 1 + body.len() > LIMIT;
         let body = if relative && !too_long {
@@ -1364,6 +1364,7 @@ impl<'a> Sockets<'a> {
             UNLINKAT if c == 0x200 => self.files.remove_directory(body, &self.events),
             UNLINKAT if c != 0 => -22,
             UNLINKAT | UNLINK => self.events.unix_unlink(body).unwrap_or_else(|| self.files.unlink(body)),
+            FACCESSAT2 => self.files.stat(fd, body, 0, &mut [0; 144]),
             CHDIR => self.files.change_directory(body),
             MKDIR => self.files.mkdir(body, b as u32),
             PREAD => match self

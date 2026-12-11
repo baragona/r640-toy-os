@@ -102,6 +102,7 @@ pub const FDATASYNC: u64 = 75;
 pub const FALLOCATE: u64 = 285;
 pub const FTRUNCATE: u64 = 77;
 pub const UNLINKAT: u64 = 263;
+pub const FACCESSAT2: u64 = 439;
 pub const RENAME: u64 = 82;
 pub const UNLINK: u64 = 87;
 pub const FLOCK: u64 = 73;

@@ -660,6 +660,13 @@ fn socket_packets_and_ethernet_frames() {
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
+    if let Some(root) = option_env!("CONTAINER_TMPFS_PATH") {
+        let directory = [root.as_bytes(), b"/"].concat();
+        let missing = [root.as_bytes(), b"/missing"].concat();
+        let cwd = (-100i64) as u64;
+        assert_eq!(request(&mut service, 0, [abi::FACCESSAT2, cwd, 0, 0], &directory).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::FACCESSAT2, cwd, 0, 0], &missing).0, -2);
+    }
     if env!("LINUX_EXECUTABLE") != "dropbearmulti" {
         let fd = request(&mut service, 2, [abi::SOCKET, 2, 1, 6], &[]).0;
         assert!(fd >= 0);
