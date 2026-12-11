@@ -69,6 +69,7 @@ fn find_port(nic: u16, mcfg: &[u8]) -> Option<u64> {
     let offset = super::pcie::acs_offset(|off| page.r32(off))?;
     Some(address + offset as u64)
 }
+pub fn nic_present() -> bool { FUNCTIONS.load(Relaxed) != 0 }
 pub fn isolate_port() -> Option<()> {
     // Firmware discovery verified a dedicated root port and ACS v1 register.
     // After firmware exit the NIC has bus mastering disabled. Program only
@@ -257,9 +258,6 @@ fn scope_matches(mut bytes: &[u8], nic: u16) -> Option<bool> {
 /// The UEFI system table, its configuration entries and the firmware memory map
 /// must remain valid throughout discovery, before ExitBootServices.
 pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -> Option<()> {
-    let nic = (0..8192)
-        .map(|slot| slot << 3)
-        .find(|bdf| pci(*bdf, 0) == 0x15218086)?;
     let count = system.number_of_configuration_table_entries;
     if count == 0
         || system.configuration_table.is_null()
@@ -278,11 +276,17 @@ pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -
         .vendor_table;
     // SAFETY: this boot invocation owns the live map and the RSDP came from its system table.
     let root = unsafe { super::acpi::firmware(rsdp as u64, map, stride) }?;
-    let dmar = root.table(b"DMAR")?;
     if crate::smp::enabled() {
         let madt = root.table(b"APIC")?;
         crate::smp::choose(madt)?;
     }
+    let Some(nic) = (0..8192)
+        .map(|slot| slot << 3)
+        .find(|bdf| pci(*bdf, 0) == 0x15218086) else {
+        // An offline deployment has no NIC guest or device grant.
+        return super::channel::PRIVATE_ETHERNET.then_some(());
+    };
+    let dmar = root.table(b"DMAR")?;
     let mcfg = root.table(b"MCFG")?;
     ACS.store(find_port(nic, mcfg)?, Relaxed);
     let unit = unit_for(dmar, nic)?;

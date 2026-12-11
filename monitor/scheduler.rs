@@ -1070,8 +1070,12 @@ pub fn run() -> ! {
 impl Monitor {
     fn start(&mut self) -> Option<()> {
         platform::command(platform::DeviceAccess::Disabled);
-        platform::isolate_port()?;
-        let bar = platform::aperture()?;
+        let bar = if channel::PRIVATE_ETHERNET && !platform::nic_present() {
+            None
+        } else {
+            platform::isolate_port()?;
+            Some(platform::aperture()?)
+        };
         let hw = vmx::Hardware::enable(&mut self.vmxon, &mut self.tss, &crate::cpu::GDT)?;
         // These images still reserve disjoint legacy socket mailboxes. Limit
         // the initial CPU grants to the backing each image actually owns.
@@ -1082,7 +1086,7 @@ impl Monitor {
                 crate::smp::launch(index)?;
             }
         }
-        serve_core(0, &hw, NicSlot { bar: Some(bar), device: None })
+        serve_core(0, &hw, NicSlot { bar, device: None })
     }
 }
 
