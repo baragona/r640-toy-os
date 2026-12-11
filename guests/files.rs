@@ -258,7 +258,7 @@ impl TemporaryDirectory {
 }
 
 use crate::link::channel::PROCESS_TABLES;
-const OPEN_FILES: usize = if crate::link::channel::WORKER_VMS == 0 { 4 } else { 8 };
+const OPEN_FILES: usize = if crate::link::channel::WORKER_VMS != 0 || option_env!("CONTAINER_TMPFS_PATH").is_some() { 8 } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::link::channel::PACKAGE_FD);
 // Passenger keeps the spawn journey directories open across its worker handshake.
 const DIR_HANDLES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 32 };
