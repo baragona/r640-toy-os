@@ -627,6 +627,19 @@ fn socket_packets_and_ethernet_frames() {
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
+    if env!("LINUX_EXECUTABLE") != "dropbearmulti" {
+        let fd = request(&mut service, 2, [abi::SOCKET, 2, 1, 6], &[]).0;
+        assert!(fd >= 0);
+        let mut address = [0; 16];
+        address[..2].copy_from_slice(&2u16.to_le_bytes());
+        address[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        assert_eq!(request(&mut service, 2, [abi::CONNECT, fd as u64, 0, 16], &address).0, -111);
+        assert_eq!(request(&mut service, 2, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
+        let server = request(&mut service, 0, [abi::SOCKET, 2, 1, 6], &[]).0;
+        assert!(server >= 0);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, server as u64, 0, 0], &[]).0, 0);
+    }
     blocking_pipe_read_waits_for_data(&mut service);
     if link::channel::WORKER_VMS >= 3 {
         response_file_under_directory_fd(&mut service);

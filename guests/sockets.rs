@@ -996,15 +996,21 @@ impl<'a> Sockets<'a> {
                 hits
             }
             CONNECT if (fd == LISTENER && !owns_listener) || (fd == DIAL_FD && !self.streams[DIAL_SLOT].owned(process)) => -9,
+            CONNECT if body.len() == 16 && body[..2] == [2, 0]
+                && ((fd == LISTENER && self.listener == Listener::Created)
+                    || (fd == DIAL_FD && self.streams[DIAL_SLOT].client == Some(0)))
+                && Server::local_address(body[4..8].try_into().ok()?)
+                && (self.listener != Listener::Listening || body[2..4] != LISTEN_PORT.to_be_bytes()) => -111,
             CONNECT
                 if ((fd == LISTENER && self.listener == Listener::Created) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client == Some(0)))
                     && body.len() == 16
                     && body[..2] == [2, 0] =>
             {
-                let ip = body[4..8].try_into().ok()?;
+                let ip: [u8; 4] = body[4..8].try_into().ok()?;
+                let port = u16::from_be_bytes([body[2], body[3]]);
                 self.streams[DIAL_SLOT]
                     .tcp
-                    .dial(ip, u16::from_be_bytes([body[2], body[3]]), b);
+                    .dial(ip, port, b);
                 self.streams[DIAL_SLOT].client = Some(1);
                 if fd == LISTENER {
                     self.streams[DIAL_SLOT].cloexec[process] = Some(self.listener_cloexec);

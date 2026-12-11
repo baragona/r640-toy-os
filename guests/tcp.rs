@@ -88,10 +88,13 @@ impl Server {
             unanswered_retries: 0,
         }
     }
+    pub fn local_address(ip: [u8; 4]) -> bool {
+        ip == [0; 4] || ip[0] == 127 || ip == ADDRESS
+    }
     pub fn dial(&mut self, ip: [u8; 4], port: u16, entropy: u64) {
         *self = Self::new(49152 | ((entropy >> 32) as u16 & 0x3fff));
         self.token = 1;
-        self.peer_ip = if ip == [0; 4] || ip[0] == 127 { ADDRESS } else { ip };
+        self.peer_ip = if Self::local_address(ip) { ADDRESS } else { ip };
         self.port = port;
         self.tx = entropy as u32;
         self.phase = if self.peer_ip == ADDRESS { Phase::Connecting } else { Phase::Resolving };
