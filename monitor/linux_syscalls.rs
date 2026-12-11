@@ -145,7 +145,7 @@ impl Process {
         if table >= super::channel::PROCESS_TABLES { return None; }
         if self.pending.is_some() { return None; }
         self.file_table = table;
-        mailbox.own.file_table.store(table as u8, core::sync::atomic::Ordering::Release);
+        mailbox.socket_control().file_table.store(table as u8, core::sync::atomic::Ordering::Release);
         Some(())
     }
     pub fn publish_file_table(&mut self) -> Option<()> { self.select_file_table(self.file_table) }
@@ -188,7 +188,7 @@ impl Process {
         };
         if self.needs_clock() {
             endpoint
-                .own
+                .socket_control()
                 .monotonic_ms
                 .fetch_max(now_ms(), core::sync::atomic::Ordering::Relaxed);
         }

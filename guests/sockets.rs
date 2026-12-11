@@ -263,7 +263,7 @@ impl<'a> Sockets<'a> {
         if request.starts_with(b"endpoint-wait") {
             let slot = usize::from(request[13]);
             let Some(wait) = self.waiting.get(slot) else { return false; };
-            let process = usize::from(Link::socket_endpoint(slot).peer.file_table.load(Relaxed));
+            let process = usize::from(Link::socket_endpoint(slot).socket_control().file_table.load(Relaxed));
             request.fill(0);
             request[32] = process as u8;
             request[33] = self.notified[slot] as u8;
@@ -322,7 +322,7 @@ impl<'a> Sockets<'a> {
     }
     fn deadline_reached(&self, deadline: u64) -> bool {
         Link::socket_endpoint(self.slot)
-            .peer
+            .socket_control()
             .monotonic_ms
             .load(Relaxed)
             >= deadline
@@ -424,15 +424,53 @@ impl<'a> Sockets<'a> {
         };
         generation & !crate::link::channel::EXEC_GENERATION
     }
+    fn sync_worker_descriptors(&mut self) -> Option<()> {
+        let pool = &Link::socket_endpoint(0).own.packages;
+        for worker in 0..self.worker_generations.len() {
+            use crate::link::channel::{worker_mailbox, worker_table, EXEC_GENERATION};
+            let current = Link::socket_endpoint(worker_mailbox(worker)).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
+            let previous = self.worker_generations[worker];
+            if current == previous { continue; }
+            let table = worker_table(worker);
+            if (current ^ previous) & !EXEC_GENERATION != 0 {
+                self.files.select_process(table)?;
+                self.files.drop_process_files();
+                self.events.close_all(table)?;
+                for stream in &mut self.streams { stream.cloexec[table] = None; }
+                self.listener_owners &= !(1 << table);
+                if current != 0 {
+                    let parent = usize::from(Link::socket_endpoint(worker_mailbox(worker)).socket_control().fork_parent_table.load(Relaxed));
+                    if parent >= crate::link::channel::PROCESS_TABLES || parent == table { return None; }
+                    self.inherit_process_descriptors(parent, table)?;
+                } else {
+                    for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
+                        pool.table(table)?.close(fd);
+                    }
+                    self.console_aliases[table].fill(None);
+                    self.package_cloexec[table] = 0;
+                    if self.listener_owners == 0 { self.listener.close(); }
+                }
+            }
+            if current & EXEC_GENERATION != 0 { self.close_on_exec(table)?; }
+            self.worker_generations[worker] = current;
+            if current != 0 {
+                Link::socket_endpoint(worker_mailbox(worker)).own.inherited_pid.store(
+                    current & !EXEC_GENERATION, core::sync::atomic::Ordering::Release);
+            }
+            self.notified.fill(true);
+        }
+        Some(())
+    }
+
     fn sync_process_descriptors(&mut self) -> Option<()> {
         if crate::link::channel::CONTAINER_PROCESS {
-            let generation = Link::socket_endpoint(0).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
+            let generation = Link::socket_endpoint(0).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
             if !crate::link::channel::PREFORK && generation != self.fork_generation {
                 self.close_on_exec(0)?;
                 self.fork_generation = generation;
             }
             let table = crate::link::channel::exec_thread_mailbox(0);
-            let exits = Link::socket_endpoint(table).peer.exited_generation.load(core::sync::atomic::Ordering::Acquire);
+            let exits = Link::socket_endpoint(table).socket_control().exited_generation.load(core::sync::atomic::Ordering::Acquire);
             if exits != self.manager_exec_exits {
                 self.files.reset_process(table)?;
                 self.events.close_all(table)?;
@@ -450,12 +488,15 @@ impl<'a> Sockets<'a> {
                 self.manager_exec_exits = exits;
             }
         }
-        if !crate::link::channel::PREFORK { return Some(()); }
-        let exited = Link::socket_endpoint(0).peer.exited_generation.load(core::sync::atomic::Ordering::Acquire);
-        let generation = Link::socket_endpoint(0).peer.service_generation.load(core::sync::atomic::Ordering::Acquire);
+        if !crate::link::channel::PREFORK {
+            if crate::link::channel::CONTAINER_PROCESS { self.sync_worker_descriptors()?; }
+            return Some(());
+        }
+        let exited = Link::socket_endpoint(0).socket_control().exited_generation.load(core::sync::atomic::Ordering::Acquire);
+        let generation = Link::socket_endpoint(0).socket_control().service_generation.load(core::sync::atomic::Ordering::Acquire);
         if generation != self.service_generation { self.reset_service(generation)?; }
         let pool = &Link::socket_endpoint(0).own.packages;
-        let generation = Link::socket_endpoint(0).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
+        let generation = Link::socket_endpoint(0).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
         if generation == 0 && self.fork_generation != 0 {
             let worker = THREAD_SLOTS - 1;
             self.files.select_process(worker)?;
@@ -479,9 +520,9 @@ impl<'a> Sockets<'a> {
         self.fork_generation = generation;
         let worker = THREAD_SLOTS - 1;
         let child = crate::link::channel::SUBPROCESS_TABLE;
-        let main_generation = Link::socket_endpoint(0).peer.vfork_generation.load(core::sync::atomic::Ordering::Acquire);
+        let main_generation = Link::socket_endpoint(0).socket_control().vfork_generation.load(core::sync::atomic::Ordering::Acquire);
         let (parent, current) = if main_generation != 0 { (0, main_generation) } else {
-            (worker, Link::socket_endpoint(worker).peer.vfork_generation.load(core::sync::atomic::Ordering::Acquire))
+            (worker, Link::socket_endpoint(worker).socket_control().vfork_generation.load(core::sync::atomic::Ordering::Acquire))
         };
         let parent_changed = self.subprocess_parent != parent;
         self.subprocess_parent = parent;
@@ -510,39 +551,7 @@ impl<'a> Sockets<'a> {
             self.notified.fill(true);
             self.subprocess_generation = current;
         }
-        for worker in 0..self.worker_generations.len() {
-            use crate::link::channel::{worker_mailbox, worker_table, EXEC_GENERATION};
-            let current = Link::socket_endpoint(worker_mailbox(worker)).peer.fork_generation.load(core::sync::atomic::Ordering::Acquire);
-            let previous = self.worker_generations[worker];
-            if current == previous { continue; }
-            let table = worker_table(worker);
-            if (current ^ previous) & !EXEC_GENERATION != 0 {
-                self.files.select_process(table)?;
-                self.files.drop_process_files();
-                self.events.close_all(table)?;
-                for stream in &mut self.streams { stream.cloexec[table] = None; }
-                self.listener_owners &= !(1 << table);
-                if current != 0 {
-                    let parent = usize::from(Link::socket_endpoint(worker_mailbox(worker)).peer.fork_parent_table.load(Relaxed));
-                    if parent >= crate::link::channel::PROCESS_TABLES || parent == table { return None; }
-                    self.inherit_process_descriptors(parent, table)?;
-                } else {
-                    for fd in crate::link::channel::PACKAGE_FD..crate::link::channel::PACKAGE_FD + 8 {
-                        pool.table(table)?.close(fd);
-                    }
-                    self.console_aliases[table].fill(None);
-                    self.package_cloexec[table] = 0;
-                    if self.listener_owners == 0 { self.listener.close(); }
-                }
-            }
-            if current & EXEC_GENERATION != 0 { self.close_on_exec(table)?; }
-            self.worker_generations[worker] = current;
-            if current != 0 {
-                Link::socket_endpoint(worker_mailbox(worker)).own.inherited_pid.store(
-                    current & !EXEC_GENERATION, core::sync::atomic::Ordering::Release);
-            }
-            self.notified.fill(true);
-        }
+        self.sync_worker_descriptors()?;
         // A daemonizing parent may exit immediately after publishing its child.
         // Install every inherited table above before releasing the parent's handles.
         if exited == self.service_generation.max(1) && exited != self.exited_generation {
@@ -602,7 +611,7 @@ impl<'a> Sockets<'a> {
             self.notified.fill(true);
         }
         let now = (0..SOCKET_ENDPOINTS)
-            .map(|i| Link::socket_endpoint(i).peer.monotonic_ms.load(Relaxed))
+            .map(|i| Link::socket_endpoint(i).socket_control().monotonic_ms.load(Relaxed))
             .max()
             .unwrap_or(0);
         if self.streams[DIAL_SLOT].client.is_some() {
@@ -682,7 +691,7 @@ impl<'a> Sockets<'a> {
             .or_else(|| incoming_native.then(|| self.streams[..DIAL_SLOT].iter().position(|s| s.client.is_none() && s.tcp.reusable())).flatten());
         let outbound = (self.listener == Listener::Dialing && fd == LISTENER) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
-        let process = usize::from(Link::socket_endpoint(self.slot).peer.file_table.load(core::sync::atomic::Ordering::Acquire));
+        let process = usize::from(Link::socket_endpoint(self.slot).socket_control().file_table.load(core::sync::atomic::Ordering::Acquire));
         let pool = &Link::socket_endpoint(0).own.packages;
         let packages = pool.table(process)?;
         self.files.select_process(process)?;
@@ -1794,7 +1803,7 @@ impl<'a> Sockets<'a> {
             // A later open may reuse the same number before this waiter runs.
             for (slot, header) in self.waiting.iter_mut().enumerate() {
                 let Some(header) = header else { continue };
-                let caller = Link::socket_endpoint(slot).peer.file_table.load(core::sync::atomic::Ordering::Acquire);
+                let caller = Link::socket_endpoint(slot).socket_control().file_table.load(core::sync::atomic::Ordering::Acquire);
                 if usize::from(caller) == process && self.fifo_open[slot] == Some(fd) {
                     self.fifo_open[slot] = Some(u64::MAX);
                 }

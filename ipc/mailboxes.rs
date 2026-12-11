@@ -38,14 +38,18 @@ pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else { THREAD_SLOTS
 const _: () = assert!(PROCESS_TABLES <= u16::BITS as usize);
 pub const MAX_THREAD_CONTEXTS: usize = if THREAD_POOL_LIMIT >= 32 { 32 } else if PEER_THREAD_SLOTS > THREAD_SLOTS { PEER_THREAD_SLOTS } else if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
 const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { THREAD_SLOTS + 1 } else if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
-pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { 0 };
-pub const fn worker_mailbox(worker: usize) -> usize { EXEC_ENDPOINTS + CORE_THREADS - 1 + worker }
+pub const PEER_FORK: bool = matches!(option_env!("PEER_FORK"), Some(s) if matches!(s.as_bytes(), b"1"));
+const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
+pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { PEER_FORK as usize };
+pub const fn worker_mailbox(worker: usize) -> usize {
+    if PEER_FORK { (if PEER_THREAD_SLOTS > EXEC_ENDPOINTS { PEER_THREAD_SLOTS } else { EXEC_ENDPOINTS }) + worker } else { EXEC_ENDPOINTS + CORE_THREADS - 1 + worker }
+}
 pub const fn worker_table(worker: usize) -> usize { if worker == 0 { 1 } else { worker + 3 } }
 pub const fn worker_helper_mailbox(worker: usize) -> Option<usize> {
     let offset = match worker { 1 => 0, 2 => 1, 4 => 2, _ => return None };
     if worker < WORKER_VMS { Some(worker_mailbox(WORKER_VMS) + offset) } else { None }
 }
-const BASE_ENDPOINTS: usize = worker_mailbox(WORKER_VMS) + if WORKER_VMS == 0 { 0 } else { 3 };
+const BASE_ENDPOINTS: usize = worker_mailbox(WORKER_VMS) + if CORE_THREADS > 1 { 3 } else { 0 };
 const BASE_HELPERS: usize = if WORKER_VMS == 0 { 0 } else { EXEC_THREADS + CORE_THREADS + 1 };
 pub const THREAD_POOL_LIMIT: usize = match option_env!("LINUX_THREAD_POOL") {
     None => BASE_HELPERS,
@@ -64,8 +68,9 @@ pub const WORKER_VCPUS: usize = match option_env!("LINUX_WORKER_VCPUS") {
     Some(n) => match n.as_bytes() { b"" | b"1" => 1, b"2" => 2, _ => panic!("unsupported worker vCPU count") },
 };
 const _: () = assert!(WORKER_VCPUS == 1 || WORKER_VMS != 0);
-pub const PRIMARY_ENDPOINTS: usize = BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(BASE_HELPERS);
-pub const SOCKET_ENDPOINTS: usize = if PRIMARY_ENDPOINTS < PEER_THREAD_SLOTS { PEER_THREAD_SLOTS } else { PRIMARY_ENDPOINTS };
+pub const PRIMARY_ENDPOINTS: usize = if PEER_FORK { EXEC_ENDPOINTS } else { BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(BASE_HELPERS) };
+pub const PEER_ENDPOINTS: usize = if PEER_FORK { worker_mailbox(0) + 1 } else { PEER_THREAD_SLOTS };
+pub const SOCKET_ENDPOINTS: usize = if PRIMARY_ENDPOINTS < PEER_ENDPOINTS { PEER_ENDPOINTS } else { PRIMARY_ENDPOINTS };
 pub const DMA_BASE: usize = if MAILBOX_END > 0x180000 { MAILBOX_END.next_multiple_of(0x10000) } else { 0x180000 };
 pub const TEMP_BLOCK_BASE: usize = if DMA_BASE > 0x180000 { TEST_REPORT + 4096 } else { 0x180000 };
 pub const fn core_thread_mailbox(slot: usize) -> usize {
@@ -190,6 +195,16 @@ impl Role {
             Self::SqlRecovery => Some(2),
             Self::ExecChild => Some(exec_thread_mailbox(0)),
             _ => None,
+        }
+    }
+    pub fn accepts_reply(self, mailbox: usize, lane: usize, roles: &[Role]) -> bool {
+        match self {
+            Self::Linux => mailbox < primary_socket_capacity(roles) && mailbox == lane,
+            Self::PeerProcess => mailbox < PEER_THREAD_SLOTS,
+            Self::ExecChild => (0..EXEC_THREADS).any(|i| exec_thread_mailbox(i) == mailbox),
+            Self::ForkChild => (0..CORE_THREADS).any(|i| core_thread_mailbox(i) == mailbox),
+            Self::Worker(worker) => mailbox == worker_mailbox(worker) || Some(mailbox) == worker_helper_mailbox(worker),
+            other => other.primary_socket_slot() == Some(mailbox),
         }
     }
     pub fn linux_abi(self) -> bool {
@@ -403,12 +418,12 @@ pub struct Page {
     pub canary: AtomicU8,
     pub writer_closed: AtomicU8,
     pub waiting_for_reply: AtomicU8,
-    // Set on the request page before its Linux vCPU runs. Only the monitor writes it.
+    // Only the monitor writes these fields on the socket call page.
     pub file_table: AtomicU8,
     pub inherited_pid: AtomicU32, // reply page: file descriptors installed by the kernel
     pub fork_parent_table: AtomicU8,
-    pub service_generation: AtomicU32, // primary request page: new supervised prefork process
-    pub exited_generation: AtomicU32, // primary request page: release this process's file table after fork inheritance
+    pub service_generation: AtomicU32, // primary call page: new supervised prefork process
+    pub exited_generation: AtomicU32, // primary call page: release this process's file table after fork inheritance
     pub fork_generation: AtomicU32, // published before parent or child returns to userspace
     pub vfork_generation: AtomicU32, // child borrowing this process address space, including its exec phase
     pub packages: PackageSlots,
@@ -452,7 +467,17 @@ pub struct Endpoint<'a> {
     pub own: &'a Page,
     pub peer: &'a Page,
 }
-impl Endpoint<'_> {
+impl<'a> Endpoint<'a> {
+    /// The monitor publishes descriptor identity and lifecycle on the call page.
+    /// Service EPTs grant read access only. Linux EPTs omit both socket pages.
+    pub fn socket_control(&self) -> &'a Page {
+        match self.outbound {
+            Direction::SocketCall => self.own,
+            Direction::SocketReturn => self.peer,
+            _ => unreachable!("socket metadata requires a socket endpoint"),
+        }
+    }
+
     // Store before sampling publication. The sender publishes before checking
     // the flag, so one side observes the other even across physical sockets.
     pub fn arm_for_reply(&self) -> bool {
@@ -597,4 +622,26 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn both_socket_directions_use_the_monitor_published_call_page() {
+    let call = Page::empty();
+    let reply = Page::empty();
+    let client = Endpoint { own: &call, peer: &reply, outbound: Direction::SocketCall };
+    let service = Endpoint { own: &reply, peer: &call, outbound: Direction::SocketReturn };
+    assert!(core::ptr::eq(client.socket_control(), &call));
+    assert!(core::ptr::eq(service.socket_control(), &call));
+}
+
+
+#[test]
+fn reply_binding_rejects_another_process_mailbox_in_the_same_bank() {
+    let roles = [Role::Linux, Role::Shell];
+    assert!(Role::Linux.accepts_reply(0, 0, &roles));
+    assert!(!Role::Linux.accepts_reply(1, 0, &roles));
+    let shell = Role::Shell.primary_socket_slot().unwrap();
+    assert!(!Role::Linux.accepts_reply(shell, shell, &roles));
+    assert!(!Role::Shell.accepts_reply(0, 0, &roles));
+    assert!(Role::Shell.accepts_reply(shell, 0, &roles));
 }

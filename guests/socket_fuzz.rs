@@ -522,7 +522,7 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     frame[47] = 16;
     checksums(&mut frame[..54]);
     service.receive(&frame[..54], mac, &mut out);
-    if link::channel::WORKER_VMS != 0 {
+    if link::channel::WORKER_VMS >= 4 {
         // Passenger's feedback socket is fd 3 in a different process. Connecting
         // to Nginx must never look like the watchdog has written to that socket.
         let (ok, pair) = request(service, 2, [abi::SOCKETPAIR, 1, 1, 0], &[]);
@@ -597,6 +597,7 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
         assert_eq!(request(service, 2, [abi::CLOSE, stream, 0, 0], &[]).0, -9);
         let slot = link::channel::worker_mailbox(0);
         let page = &link::SOCKET_CALL[slot];
+        page.file_table.store(link::channel::worker_table(0) as u8, Relaxed);
         page.fork_generation.store(102, std::sync::atomic::Ordering::Release);
         assert_eq!(request(service, slot, [abi::FCNTL, stream, 2, 1], &[]).0, 0);
         assert_eq!(request(service, 0, [abi::FCNTL, stream, 1, 0], &[]).0, 0);
@@ -669,6 +670,22 @@ fn socket_packets_and_ethernet_frames() {
         link::SOCKET_CALL[0].fork_generation.fetch_add(1, Relaxed);
         assert_eq!(request(&mut service, 0, [abi::CLOSE, cloexec, 0, 0], &[]).0, -9);
         assert_eq!(request(&mut service, 0, [abi::CLOSE, inherited, 0, 0], &[]).0, 0);
+    }
+    if link::channel::PEER_FORK {
+        let slot = link::channel::worker_mailbox(0);
+        let page = &link::SOCKET_CALL[slot];
+        let (result, ends) = request(&mut service, 0, [abi::PIPE2, 0, 0, 0], &[]);
+        assert_eq!(result, 0);
+        let reader = u32::from_le_bytes(ends[..4].try_into().unwrap()) as u64;
+        let writer = u32::from_le_bytes(ends[4..].try_into().unwrap()) as u64;
+        page.file_table.store(link::channel::worker_table(0) as u8, Relaxed);
+        page.fork_parent_table.store(0, Relaxed);
+        page.fork_generation.store(42, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, writer, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, slot, [abi::WRITE, writer, 0, 1], b"x").0, 1);
+        assert_eq!(request(&mut service, 0, [abi::READ, reader, 0, 1], &[]), (1, b"x".to_vec()));
+        page.fork_generation.store(0, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, reader, 0, 0], &[]).0, 0);
     }
     if let Some(root) = option_env!("CONTAINER_TMPFS_PATH") {
         let directory = [root.as_bytes(), b"/"].concat();
@@ -853,7 +870,7 @@ fn socket_packets_and_ethernet_frames() {
                 };
                 kernel.receive(&mut packet);
                 client.receive(&mut reply);
-                client.own.monotonic_ms.store(0, Relaxed);
+                client.socket_control().monotonic_ms.store(0, Relaxed);
             }
             service = sockets::Sockets::new(&buffers);
             seed_stream(&mut service, &mac);
@@ -864,7 +881,7 @@ fn socket_packets_and_ethernet_frames() {
             own: &link::SOCKET_CALL[slot],
             peer: &link::SOCKET_RETURN[slot],
         };
-        endpoint.own.monotonic_ms.store(round as u64, Relaxed);
+        endpoint.socket_control().monotonic_ms.store(round as u64, Relaxed);
         if let Received::Message(n) = endpoint.receive(&mut reply) {
             assert!((8..=reply.len()).contains(&n));
             replies += 1;

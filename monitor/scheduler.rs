@@ -90,6 +90,7 @@ static RAM: [Ram; VM_COUNT] = {
         guests[2] = Ram::with_mailboxes(peer_image::FILES, &memory::PEER_MAILBOXES);
         guests[3] = Ram::with_mailboxes(&[], &memory::PEER_MAILBOXES);
     }
+    if channel::PEER_FORK { guests[ORIGINAL_VMS] = Ram::with_mailboxes(peer_image::FILES, &memory::PEER_MAILBOXES); }
     guests
 };
 pub(crate) fn reserve_guest_memory(mut allocate: impl FnMut(usize) -> Option<&'static mut [core::sync::atomic::AtomicU8]>) -> Option<()> {
@@ -154,7 +155,7 @@ fn signal_worker(caller: Role, pid: u64, signal: u64) -> i64 {
             if parent.worker_pid_at(index) != Some(pid as i32) { continue; }
             if sender.is_none() || sender == Some(index) { return -1; }
             let Some(endpoint) = RAM[ORIGINAL_VMS + index].mailboxes().socket_endpoint(channel::worker_mailbox(index)) else { return -3 };
-            if endpoint.own.fork_generation.load(core::sync::atomic::Ordering::Acquire) != 0 {
+            if endpoint.socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire) != 0 {
                 pending.store(pid as u32, Release);
                 BELLS.ring(QUEUE_BASES[ORIGINAL_VMS + index]);
             }
@@ -176,6 +177,7 @@ fn stop_worker_lanes(worker: usize) {
 // Preserve terminations when Passenger reuses a short-lived helper's VM slot.
 fn publish_worker_termination(worker: usize, status: super::threads::Termination) -> Option<()> {
     let parent = match worker_parent(worker)? {
+        Role::PeerProcess => &PEER_THREADS,
         Role::Linux => &THREADS,
         Role::ExecChild => &RECOVERY_THREADS,
         Role::Worker(index) => &WORKER_THREADS[index],
@@ -183,7 +185,7 @@ fn publish_worker_termination(worker: usize, status: super::threads::Termination
     };
     parent.wait(|group| {
         KILL_PID[worker].store(0, core::sync::atomic::Ordering::Release);
-        let pid = RAM[ORIGINAL_VMS + worker].mailboxes().socket_endpoint(channel::worker_mailbox(worker))?.own.fork_generation
+        let pid = RAM[ORIGINAL_VMS + worker].mailboxes().socket_endpoint(channel::worker_mailbox(worker))?.socket_control().fork_generation
             .swap(0, core::sync::atomic::Ordering::AcqRel) & !channel::EXEC_GENERATION;
         if group.worker_pid_at(worker) == Some(pid as i32) { group.worker_terminated(worker, status)?; }
         PROCESS_PARENTS[worker].store(0, core::sync::atomic::Ordering::Release);
@@ -287,6 +289,7 @@ static WORKER_IMAGE: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
 use channel::WORKER_PROGRAMS;
 static PEER_EXEC_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static PEER_EXECUTABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+static PEER_CHILD_EXECUTABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 static WORKER_EXEC_PID: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
 static WORKER_THREADS: [super::lock::Lock<super::threads::Threads>; channel::WORKER_VMS] =
@@ -544,8 +547,8 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     CPUS[3].wait(|_| {
                         FORK_THREADS.wait(|worker| worker.retire_group());
                         NESTED_CHILD.store(false, core::sync::atomic::Ordering::Release);
-                        RAM[3].mailboxes().socket_endpoint(3)?.own.vfork_generation.store(0, core::sync::atomic::Ordering::Release);
-                        RAM[LINUX_ID].mailboxes().socket_endpoint(0)?.own.fork_generation.store(0, core::sync::atomic::Ordering::Release);
+                        RAM[3].mailboxes().socket_endpoint(3)?.socket_control().vfork_generation.store(0, core::sync::atomic::Ordering::Release);
+                        RAM[LINUX_ID].mailboxes().socket_endpoint(0)?.socket_control().fork_generation.store(0, core::sync::atomic::Ordering::Release);
                         Some(())
                     })?;
                     THREADS.wait(|parent| parent.child_exited(child_status));
@@ -568,7 +571,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 if owner == MANAGER_EXEC_OWNER {
                     if channel::CONTAINER_PROCESS {
                         let endpoint = channel::exec_thread_mailbox(0);
-                        RAM[0].mailboxes().socket_endpoint(endpoint)?.own.exited_generation
+                        RAM[0].mailboxes().socket_endpoint(endpoint)?.socket_control().exited_generation
                             .fetch_add(1, core::sync::atomic::Ordering::Release);
                     }
                     MANAGER_EXEC_STATUS.store(if clean_exit { status } else { super::resource_manager_calls::EXEC_FAULTED },
@@ -588,11 +591,11 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 for table in 0..channel::THREAD_SLOTS {
                     let packages = primary.peer.packages.table(table)?;
                     for fd in channel::PACKAGE_FD..channel::PACKAGE_FD + 8 { packages.close(fd); }
-                    let request = RAM[id].mailboxes().socket_endpoint(table)?.own;
+                    let request = RAM[id].mailboxes().socket_endpoint(table)?.socket_control();
                     request.fork_generation.store(0, Relaxed);
                     request.vfork_generation.store(0, Relaxed);
                 }
-                primary.own.service_generation.store(pid, core::sync::atomic::Ordering::Release);
+                primary.socket_control().service_generation.store(pid, core::sync::atomic::Ordering::Release);
                 cpu.init(hw, pointer, Some(0), vmx::Entry::Supervisor(
                     (memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64)), QUANTA[id].load(Relaxed))?;
                 cpu.regs.gpr[5] = memory::shim_context(0) as u64;
@@ -626,7 +629,7 @@ const DEVICE_SLOT: usize = MAILBOX_BASE + channel::SOCKET_ENDPOINTS;
 const MEMORY_BASE: usize = DEVICE_SLOT + 1;
 const _: () = assert!(MEMORY_BASE + memory::MEMORY_BANKS <= super::allocation::EXTRA_REPLIES);
 const _: () = assert!(channel::WORKER_VMS == 0 || super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS + PEER_ENDPOINTS - 4 <= super::resource_manager_calls::WORKER_SCHEDULE as usize);
-const PEER_ENDPOINTS: usize = channel::PEER_THREAD_SLOTS;
+const PEER_ENDPOINTS: usize = channel::PEER_ENDPOINTS;
 const CONTAINER_BASE: usize = if channel::WORKER_VMS == 0 { super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS + PEER_ENDPOINTS - 4 } else { super::resource_manager_calls::WORKER_SCHEDULE as usize + 2 * channel::WORKER_VMS };
 const PEER_MAILBOX_HANDLE: usize = CONTAINER_BASE + VM_COUNT;
 const MANAGER_HANDLES: usize = PEER_MAILBOX_HANDLE + PEER_ENDPOINTS;
@@ -690,11 +693,11 @@ impl Manager {
                 CAPS.iter().any(|caps| caps.wait(|space| space.contains(right))))?;
             return Some(0);
         }
-        if channel::PRIVATE_ETHERNET {
+        {
             let Right::Schedule { vm, .. } = self.authority.get(u64::from(op & 255))? else { return None };
             let Right::Mailbox(mailbox) = self.authority.get(u64::from(value >> 8))? else { return None };
-            if !ROLES[vm].linux_abi() { return None; }
-            RAM[vm].mailboxes().reply_slot(mailbox)?;
+            let slot = RAM[vm].mailboxes().reply_slot(mailbox)?;
+            if !ROLES[vm].accepts_reply(slot, (value & 255) as usize, &ROLES) { return None; }
         }
         super::allocation::bind_reply(&mut self.authority, op & 255, value, &QUEUE_BASES, &self.created)?;
         Some(0)
@@ -707,6 +710,9 @@ impl Manager {
             caps.wait(|space| t.revoke(space, |index|
                 EPTS[t.vm].wait(|ept| ept.set_grant(&RAM[t.vm], index, None))))?;
         } else {
+            if CONTAINER_OWNER[t.vm].load(Relaxed).checked_sub(1).is_some_and(|owner| self.stopping[owner]) {
+                return None;
+            }
             caps.wait(|space| t.grant(space))?;
         }
         Some(0)
@@ -860,6 +866,13 @@ impl Manager {
                             }
                             live += count.load(core::sync::atomic::Ordering::Acquire);
                         }
+                        if live == 0 {
+                            for (vm, caps) in CAPS.iter().enumerate() {
+                                if same_container(vm, owner) {
+                                    caps.wait(|space| *space = Space::new());
+                                }
+                            }
+                        }
                         BELLS.tick();
                         live
                     }
@@ -967,6 +980,11 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     let image = if role == Role::PeerProcess {
         if argument != memory::boot::EXEC { return None; }
         peer_image::FILES.iter().find(|(name, _)| name.as_bytes() == peer_image::EXECUTABLE_PATH)?.1
+    } else if channel::PEER_FORK && role == Role::Worker(0) {
+        let inherited = PEER_EXECUTABLE.load(Relaxed);
+        PEER_CHILD_EXECUTABLE.store(inherited, Relaxed);
+        let path = peer_image::EXECUTABLES.get(inherited).map(|s| s.as_bytes()).unwrap_or(peer_image::EXECUTABLE_PATH);
+        peer_image::FILES.iter().find(|(name, _)| name.as_bytes() == path)?.1
     } else if kind == 1 { IMAGES[i.min(LINUX_ID)] } else {
         let path = WORKER_PROGRAMS.iter().find(|(_, tag)| *tag == kind)?.0;
         RAM[i].image_files().iter().find(|(name, _)| *name == path)?.1
@@ -1019,7 +1037,7 @@ fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32
         if let Some(primary) = role.primary_socket_slot().filter(|_| !matches!(role, Role::Worker(_)) || id == QUEUE_BASES[i]) {
             let endpoint = RAM[i].mailboxes().socket_endpoint(primary + (id - QUEUE_BASES[i]))?;
             let table = if let Role::Worker(n) = role { channel::worker_table(n) } else { primary };
-            endpoint.own.file_table.store(table as u8, core::sync::atomic::Ordering::Release);
+            endpoint.socket_control().file_table.store(table as u8, core::sync::atomic::Ordering::Release);
         }
         if role.linux_abi() && !matches!(role, Role::ForkChild | Role::Worker(_)) && id == QUEUE_BASES[i] {
             cpu.regs.gpr[5] = memory::shim_context(0) as u64;
@@ -1342,15 +1360,20 @@ fn step(
                 if !group.select_live(slot, cpu.generation) {
                     return Some(false);
                 }
-                if role == Role::PeerProcess && nr == 89 {
-                    let path = peer_image::EXECUTABLES.get(PEER_EXECUTABLE.load(Relaxed)).copied()
+                let peer_exec = match role {
+                    Role::PeerProcess => Some((&PEER_EXECUTABLE, &PEER_EXEC_PID, 0)),
+                    Role::Worker(worker) if channel::PEER_FORK => Some((&PEER_CHILD_EXECUTABLE, &WORKER_EXEC_PID[worker], channel::worker_mailbox(worker))),
+                    _ => None,
+                };
+                if let (Some((executable, _, _)), 89) = (peer_exec, nr) {
+                    let path = peer_image::EXECUTABLES.get(executable.load(Relaxed)).copied()
                         .or_else(|| core::str::from_utf8(peer_image::EXECUTABLE_PATH).ok())?;
                     if let Some(result) = exec_arguments::read_exe_link(ram, arg as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize, path) {
                         cpu.regs.gpr[0] = result as u64;
                         return Some(true);
                     }
                 }
-                if role == Role::PeerProcess && nr == 59 {
+                if let (Some((executable, exec_pid, mailbox)), 59) = (peer_exec, nr) {
                     if slot != 0 || group.live_mask() != 1 {
                         cpu.regs.gpr[0] = (-11i64) as u64;
                         return Some(true);
@@ -1374,9 +1397,14 @@ fn step(
                             initialize_elf(vm_index(id), memory::boot::EXEC, true, image)?;
                             args.install(ram, ids).ok()?;
                             group.reset_exec_signal_stack();
-                            ram.mailboxes().socket_endpoint(0)?.own.fork_generation.fetch_add(1, core::sync::atomic::Ordering::Release);
-                            PEER_EXECUTABLE.store(index, Relaxed);
-                            PEER_EXEC_PID.store(ids as u32, core::sync::atomic::Ordering::Release);
+                            let generation = &ram.mailboxes().socket_endpoint(mailbox)?.socket_control().fork_generation;
+                            if matches!(role, Role::Worker(_)) {
+                                generation.store(ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
+                            } else {
+                                generation.fetch_add(1, core::sync::atomic::Ordering::Release);
+                            }
+                            executable.store(index, Relaxed);
+                            exec_pid.store(ids as u32, core::sync::atomic::Ordering::Release);
                             return Some(true);
                         }
                         cpu.regs.gpr[0] = (-2i64) as u64;
@@ -1420,7 +1448,7 @@ fn step(
                                 args.install(ram, ids).ok()?;
                                 group.reset_exec_signal_stack();
                                 if channel::worker_helper_mailbox(worker).is_some() { group.admit_slot(1)?; }
-                                ram.mailboxes().socket_endpoint(channel::worker_mailbox(worker))?.own.fork_generation.store(
+                                ram.mailboxes().socket_endpoint(channel::worker_mailbox(worker))?.socket_control().fork_generation.store(
                                     ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
                                 if DIAGNOSTIC {
                                     RAM[1].write(worker_report(worker) + 4, &image_kind.to_le_bytes());
@@ -1458,7 +1486,7 @@ fn step(
                                 args.install(ram, ids).ok()?;
                                 group.reset_exec_signal_stack();
                                 for slot in 1..channel::CORE_THREADS { group.admit_slot(slot)?; }
-                                ram.mailboxes().socket_endpoint(3)?.own.vfork_generation.store(ids as u32 | channel::EXEC_GENERATION,
+                                ram.mailboxes().socket_endpoint(3)?.socket_control().vfork_generation.store(ids as u32 | channel::EXEC_GENERATION,
                                     core::sync::atomic::Ordering::Release);
                                 NESTED_EXEC_PID.store(ids as u32, core::sync::atomic::Ordering::Release);
                                 Some(true)
@@ -1481,7 +1509,7 @@ fn step(
                             RECOVERY_THREADS.wait(|exec| exec.syscall().select_file_table(table))?;
                             ram.release_shared();
                             group.retire_group();
-                            ram.mailboxes().socket_endpoint(0)?.own.fork_generation.store(
+                            ram.mailboxes().socket_endpoint(0)?.socket_control().fork_generation.store(
                                 ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
                             EXEC_STARTED.store(true, core::sync::atomic::Ordering::Release);
                             BELLS.tick();
@@ -1526,7 +1554,7 @@ fn step(
                 }
                 let clone_process = nr == 56 && matches!(arg, 17 | 0x0120_0011) && cpu.regs.gpr[4] == 0;
                 if channel::WORKER_VMS != 0 && (nr == 57 || clone_process)
-                    && (role == Role::Linux && (nr == 57 || VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER)
+                    && (channel::PEER_FORK && role == Role::PeerProcess || role == Role::Linux && (nr == 57 || VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER)
                         || role == Role::ExecChild && (nr == 57 || NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire))
                         || role == Role::ForkChild && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) || matches!(role, Role::Worker(_))) {
                     let mut result = (-11i64) as u64;
@@ -1684,14 +1712,14 @@ fn step(
                 }
             }
             if !alive && role == Role::Linux && channel::WORKER_VMS != 0 {
-                let page = ram.mailboxes().socket_endpoint(0)?.own;
+                let page = ram.mailboxes().socket_endpoint(0)?.socket_control();
                 let pid = page.service_generation.load(core::sync::atomic::Ordering::Acquire).max(1);
                 page.exited_generation.store(pid, core::sync::atomic::Ordering::Release);
             }
             if !alive && role == Role::ForkChild {
                 if NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
                     RECOVERY_THREADS.wait(|parent| {
-                        ram.mailboxes().socket_endpoint(3)?.own.vfork_generation.store(0, core::sync::atomic::Ordering::Release);
+                        ram.mailboxes().socket_endpoint(3)?.socket_control().vfork_generation.store(0, core::sync::atomic::Ordering::Release);
                         parent.child_exited(arg as u8);
                         NESTED_CHILD.store(false, core::sync::atomic::Ordering::Release);
                         Some(())
@@ -1817,7 +1845,7 @@ fn step(
     if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == channel::RETIRE_LEAF {
         let accepted = caps.wait(|space| {
             let Right::Retire(target) = space.get(cpu.regs.gpr[2])? else { return None };
-            ADMISSION.get(target)?.request_retirement()
+            ADMISSION.get(*QUEUE_BASES.get(target)?)?.request_retirement()
         }).is_some();
         if accepted { BELLS.tick(); }
         cpu.regs.gpr[0] = if accepted { 0 } else { u64::MAX };
@@ -1826,7 +1854,7 @@ fn step(
     if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == channel::DOORBELL_LEAF {
         let handled = caps.wait(|space| {
             match space.get(cpu.regs.gpr[2]) {
-                Some(Right::Signal(target)) => BELLS.ring(target),
+                Some(Right::Signal(target)) => BELLS.ring(*QUEUE_BASES.get(target)?),
                 Some(Right::Reply { mailbox, vcpu }) => {
                     if !core::ptr::eq(ram.mailboxes(), RAM.get(vm_index(vcpu))?.mailboxes()) { return None; }
                     let slot = ram.mailboxes().reply_slot(mailbox)?;
@@ -1955,6 +1983,9 @@ fn step(
                     }
                 }
             }
+        }
+        if reason == 48 && option_env!("MONITOR_SERIAL") == Some("1") {
+            super::serial_status::record(b"fault-page", vm_index(id), (vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)? >> 12) as u32);
         }
         super::serial_status::record(b"fault", vm_index(id), reason as u32);
         // A privilege failure or unsupported exit retires only this guest.

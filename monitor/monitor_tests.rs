@@ -1053,14 +1053,14 @@ fn peer_kernel_writable_segments_have_private_backing() {
     let second = PEER.mailboxes().socket_endpoint(0).unwrap();
     assert!(!core::ptr::eq(first.own, second.own));
     assert!(!core::ptr::eq(first.peer, second.peer));
-    let before = second.own.monotonic_ms.load(core::sync::atomic::Ordering::Relaxed);
+    let before = second.socket_control().monotonic_ms.load(core::sync::atomic::Ordering::Relaxed);
     PEER.mailboxes().set_clock(0, true);
     MAIN.mailboxes().advance_clocks(100);
-    assert_eq!(second.own.monotonic_ms.load(core::sync::atomic::Ordering::Relaxed), before);
+    assert_eq!(second.socket_control().monotonic_ms.load(core::sync::atomic::Ordering::Relaxed), before);
     PEER.mailboxes().advance_clocks(101);
     PEER.mailboxes().set_clock(0, false);
     PEER.mailboxes().advance_clocks(102);
-    assert_eq!(second.own.monotonic_ms.load(core::sync::atomic::Ordering::Relaxed), 101);
+    assert_eq!(second.socket_control().monotonic_ms.load(core::sync::atomic::Ordering::Relaxed), 101);
     let mut process = linux_syscalls::Process::with_mailboxes(0, PEER.mailboxes());
     let mut registers = [0; 15];
     registers[0] = kernel_requests::SOCKET;
@@ -1475,9 +1475,9 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
 
 #[test]
 fn reply_handles_select_only_their_container_mailboxes() {
-    for mailbox in 0..=channel::SOCKET_ENDPOINTS + channel::PEER_THREAD_SLOTS {
+    for mailbox in 0..=channel::SOCKET_ENDPOINTS + channel::PEER_ENDPOINTS {
         assert_eq!(memory::PRIMARY_MAILBOXES.reply_slot(mailbox), (mailbox < channel::PRIMARY_ENDPOINTS).then_some(mailbox));
-        let peer = (channel::SOCKET_ENDPOINTS..channel::SOCKET_ENDPOINTS + channel::PEER_THREAD_SLOTS)
+        let peer = (channel::SOCKET_ENDPOINTS..channel::SOCKET_ENDPOINTS + channel::PEER_ENDPOINTS)
             .position(|id| id == mailbox);
         assert_eq!(memory::PEER_MAILBOXES.reply_slot(mailbox), peer);
     }

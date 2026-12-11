@@ -26,6 +26,7 @@ elif [ "${WORKLOAD_NETWORK:-}" = private ] && [ "${PEER_THREADS:-4}" = 32 ]; the
     endpoints=32
     ipc_base=0x130000
 fi
+if [ "${PEER_FORK:-0}" = 1 ]; then endpoints=$((endpoints + 1)); fi
 images="app kernel driver web manager"
 if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-kernel"; fi
 for image in $images; do (

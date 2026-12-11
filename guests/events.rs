@@ -16,7 +16,7 @@ pub const BASE: u64 = 32;
 // and Unix sockets. The independently running Passenger core needs another
 // event table's worth of objects. Epoll can address the entire table.
 // On the R640, both Passenger spawn helpers hit EMFILE with 64 shared objects.
-const N: usize = if crate::link::channel::WORKER_VMS > 0 { 96 }
+const N: usize = if crate::link::channel::WORKER_VMS > 1 { 96 }
     else if crate::link::channel::CORE_THREADS > 1 { 64 }
     else if crate::link::channel::EXEC_THREADS > 2 { 32 } else { 16 };
 pub const FD_LIMIT: u64 = BASE + N as u64;
@@ -24,7 +24,7 @@ pub const FD_LIMIT: u64 = BASE + N as u64;
 const EDGE: u32 = 1 << 31;
 const WATCHES: usize = 12;
 // The native Passenger configuration with two WSGI workers keeps five named listeners open.
-const UNIX_NAMES: usize = if crate::link::channel::WORKER_VMS > 0 { 5 } else { 4 };
+const UNIX_NAMES: usize = if crate::link::channel::WORKER_VMS > 1 { 5 } else { 4 };
 const NONBLOCK: u64 = 0x800;
 const ASYNC: u64 = 0x2000;
 const CLOEXEC: u64 = 0x80000;
@@ -956,10 +956,11 @@ fn closing_a_workers_pipe_preserves_its_siblings_inherited_writer() {
 }
 
 #[test]
-fn passenger_can_bind_five_simultaneous_named_listeners() {
+fn configured_named_listeners_can_be_bound_simultaneously() {
     if crate::link::channel::WORKER_VMS == 0 { return; }
     let mut events = Events::new();
-    for i in 0..5 {
+    let listeners = if crate::link::channel::PEER_FORK { 4 } else { 5 };
+    for i in 0..listeners {
         let fd = events.unix_socket(0);
         assert!(fd >= 0);
         assert_eq!(events.unix_bind(fd as u64, &[b'/', b'a' + i], 0o700), 0);
@@ -968,14 +969,15 @@ fn passenger_can_bind_five_simultaneous_named_listeners() {
 }
 
 #[test]
-fn passenger_helpers_can_open_pipes_while_core_holds_sixty_four_objects() {
+fn worker_pipes_can_coexist_with_parent_descriptors() {
     if crate::link::channel::WORKER_VMS == 0 { return; }
     let mut events = Events::new();
-    for _ in 0..32 { events.pipe(0).unwrap(); }
+    let pairs = if crate::link::channel::PEER_FORK { 4 } else { 32 };
+    for _ in 0..pairs { events.pipe(0).unwrap(); }
     for process in [1, 2] {
         events.select_process(process).unwrap();
         let [reader, writer] = events.pipe(CLOEXEC).unwrap();
-        assert!(reader >= 96 && writer > reader);
+        assert!(reader >= BASE as i32 + 2 * pairs && writer > reader);
         assert!(u64::try_from(writer).unwrap() < crate::files::HIGH_FILE_FDS.start);
     }
 }

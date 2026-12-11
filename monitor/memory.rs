@@ -43,7 +43,7 @@ impl MailboxBank {
     pub fn reply_slot(&self, mailbox: usize) -> Option<usize> {
         if core::ptr::eq(self, &PEER_MAILBOXES) {
             mailbox.checked_sub(super::channel::SOCKET_ENDPOINTS)
-                .filter(|&slot| slot < super::channel::PEER_THREAD_SLOTS)
+                .filter(|&slot| slot < super::channel::PEER_ENDPOINTS)
         } else if core::ptr::eq(self, &PRIMARY_MAILBOXES) && mailbox < super::channel::PRIMARY_ENDPOINTS {
             Some(mailbox)
         } else { None }
@@ -86,7 +86,7 @@ impl MailboxBank {
         while slots != 0 {
             let slot = slots.trailing_zeros() as usize;
             slots &= slots - 1;
-            if let Some(endpoint) = self.socket_endpoint(slot) { endpoint.own.monotonic_ms.fetch_max(ms, Relaxed); }
+            if let Some(endpoint) = self.socket_endpoint(slot) { endpoint.socket_control().monotonic_ms.fetch_max(ms, Relaxed); }
         }
     }
 
@@ -105,7 +105,7 @@ pub const STACK_TOP: usize = 0x20_0000;
 // Keep the page below the stack unmapped as a guard (checked by the guest linker).
 const WORKER_KERNEL_STACK_BYTES: usize = 384 * 1024;
 fn stack_top(role: Role) -> usize {
-    if role == Role::Kernel && super::channel::WORKER_VMS != 0 { ENTRY } else { STACK_TOP }
+    if role == Role::Kernel && super::channel::CORE_THREADS > 1 { ENTRY } else { STACK_TOP }
 }
 #[allow(dead_code)]
 #[path = "../linux_compat/paging.rs"]
@@ -182,6 +182,8 @@ const LINUX_STACK_BYTES: usize = 128 * 1024;
 const _: () = assert!(super::channel::TEST_REPORT < super::resource_manager_calls::PAGE_WINDOW ||
     (super::channel::TEST_REPORT >= super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::PAGE_SLOTS * PAGE &&
      super::channel::TEST_REPORT + PAGE <= STACK_TOP - LINUX_STACK_BYTES));
+// The fixed-address ELF exception begins beyond the entire IPC window.
+const _: () = assert!(boot::INITIAL_STACK_END >= super::channel::MAILBOX_END);
 const HIGH_BASE: usize = 4 << 20;
 // Passenger can start a fixed ELF whose PT_LOAD crosses the normal shared-mmap
 // window. Its own bank backs those pages exclusively for that executable.
@@ -1103,7 +1105,8 @@ impl Ept {
     pub(super) fn reload_process(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
         use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
         let reloadable = super::channel::PREFORK && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild)
-            || super::channel::CONTAINER_PROCESS && matches!(role, Role::ExecChild | Role::PeerProcess);
+            || super::channel::CONTAINER_PROCESS && matches!(role, Role::ExecChild | Role::PeerProcess)
+            || super::channel::PEER_FORK && role == Role::Worker(0);
         if !reloadable {
             return None;
         }
@@ -1248,10 +1251,11 @@ impl Ept {
             // The prefork kernel keeps four temporary file buffers and their
             // initialization space on its private stack.
             // Includes the core and watchdog event descriptors and per-thread pending I/O.
-            Role::Kernel if super::channel::WORKER_VMS != 0 => WORKER_KERNEL_STACK_BYTES,
+            Role::Kernel if super::channel::CORE_THREADS > 1 => WORKER_KERNEL_STACK_BYTES,
             // The mounted inode table and its constructor coexist during service startup.
-            Role::Kernel if mount_path.is_some_and(|path| !path.is_empty()) => 224 * 1024,
-            Role::Kernel if super::channel::CORE_THREADS > 1 => 232 * 1024,
+            Role::Kernel if mount_path.is_some_and(|path| !path.is_empty()) => {
+                if super::channel::PEER_FORK { STACK_TOP - (super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::PAGE_SLOTS * PAGE) } else { 224 * 1024 }
+            }
             Role::Kernel if super::channel::PREFORK || super::channel::CONTAINER_PROCESS => 160 * 1024,
             Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O
             _ => 32 * 1024,
@@ -1614,4 +1618,22 @@ fn storage_guest_walk_stops_at_the_exact_grant_boundary() {
     assert_eq!(word(slot + 8), 0);
     assert_eq!(ept.permissions(0x7000), 1);
     assert_eq!(ept.permissions(0x8000), 1);
+}
+
+
+#[test]
+fn linux_clients_have_no_shared_socket_page_in_their_ept() {
+    static CLIENT: Ram = Ram::new();
+    for slot in 0..Direction::SocketCall.pages() {
+        let call = OwnedPage::mailbox(&CLIENT, Role::Kernel, Direction::SocketCall, slot).unwrap();
+        assert_eq!(call.bits() & 7, READ);
+    }
+    for role in [Role::Linux, Role::PeerProcess, Role::Worker(0), Role::ForkChild,
+        Role::ExecChild, Role::SqlWriter, Role::SqlRecovery, Role::Shell] {
+        for direction in [Direction::SocketCall, Direction::SocketReturn] {
+            for slot in 0..direction.pages() {
+                assert!(OwnedPage::mailbox(&CLIENT, role, direction, slot).is_none());
+            }
+        }
+    }
 }

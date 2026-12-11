@@ -130,7 +130,7 @@ pub fn run() -> ! {
     if sql_test || exec { attach(0); }
     if shell || sql_test || fork_child { attach(3); }
     for worker in 0..crate::link::channel::WORKER_VMS {
-        attach(abi::WORKER_SCHEDULE + worker as u32);
+        if !crate::link::channel::PEER_FORK { attach(abi::WORKER_SCHEDULE + worker as u32); }
     }
     // Assign each Linux instance a distinct bank before creating any vCPUs.
     // All banks start unowned. A successful transfer consumes the bank handle.
@@ -154,6 +154,9 @@ pub fn run() -> ! {
         let client = __cpuid_count(abi::CREATE_CONTAINER, namespace(2)).eax;
         assert!(client != u32::MAX && client != container);
         peer_container = Some(client);
+        if crate::link::channel::PEER_FORK {
+            assert_eq!(__cpuid_count(abi::ATTACH_PROCESS_VM + client, namespace(abi::WORKER_SCHEDULE)).eax, 0);
+        }
         assert_eq!(__cpuid_count(abi::ATTACH_SERVICE_VM + container, namespace(3)).eax, u32::MAX);
         assert_eq!(__cpuid_count(abi::ATTACH_SERVICE_VM + container, namespace(1)).eax, 0);
         assert_eq!(__cpuid_count(abi::ATTACH_SERVICE_VM + client, namespace(3)).eax, 0);
@@ -228,7 +231,8 @@ pub fn run() -> ! {
             assert_eq!(__cpuid_count(abi::CREATE_VCPU + schedule, lane).eax, 0);
             assert_eq!(__cpuid_count(abi::RESUME + schedule, lane).eax, 0);
         }
-        grant_reply(crate::link::channel::worker_mailbox(worker) as u32, schedule, 0);
+        let bank = if crate::link::channel::PEER_FORK { crate::link::channel::SOCKET_ENDPOINTS } else { 0 };
+        grant_reply((bank + crate::link::channel::worker_mailbox(worker)) as u32, schedule, 0);
         if let Some(helper) = crate::link::channel::worker_helper_mailbox(worker) {
             grant_reply(helper as u32, schedule, 0);
         }
