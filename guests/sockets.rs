@@ -691,13 +691,7 @@ impl<'a> Sockets<'a> {
             || matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2) && fd as i32 == -100);
         // The selected base is already a directory. Consume leading "./"
         // components without changing which directory owns the lookup.
-        let mut body = body;
-        if relative {
-            while let Some(rest) = body.strip_prefix(b"./") {
-                body = rest;
-                while let Some(rest) = body.strip_prefix(b"/") { body = rest; }
-            }
-        }
+        let body = if relative { crate::files::strip_current_directory(body) } else { body };
         let prefix = if base_path == b"/" { 0 } else { base_path.len() };
         let current_directory = relative && (body.is_empty() || body == b".");
         let too_long = relative && (if current_directory { base_path.len() } else { prefix + 1 + body.len() }) > LIMIT;

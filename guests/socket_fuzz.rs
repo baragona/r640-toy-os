@@ -681,7 +681,8 @@ fn socket_packets_and_ethernet_frames() {
         let fd = request(&mut service, 0, [abi::OPENAT, cwd, 0o640, 0xc2], b"./probe").0;
         assert!(fd >= 0, "relative create in tmpfs returned {fd}");
         assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
-        assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], b"probe").0, 0);
+        assert_eq!(request(&mut service, 0, [abi::RENAME, 0, 0, 0], b"./probe\0./logs/probe\0").0, 0);
+        assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], b"logs/probe").0, 0);
         assert_eq!(request(&mut service, 0, [abi::CHDIR, 0, 0, 0], b"/").0, 0);
     }
     if env!("LINUX_EXECUTABLE") != "dropbearmulti" {

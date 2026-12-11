@@ -272,6 +272,14 @@ pub struct ImageDirectory {
     pub cwd: &'static [u8],
 }
 
+pub fn strip_current_directory(mut path: &[u8]) -> &[u8] {
+    while let Some(rest) = path.strip_prefix(b"./") {
+        path = rest;
+        while let Some(rest) = path.strip_prefix(b"/") { path = rest; }
+    }
+    path
+}
+
 pub struct Files {
     image: ImageDirectory,
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
@@ -1073,6 +1081,7 @@ impl Files {
         fn resolve<'a>(cwd: &[u8], path: &'a [u8], scratch: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
             if path.is_empty() || path.contains(&0) { return Err(-2); }
             if path.starts_with(b"/") { return Ok(path); }
+            let path = strip_current_directory(path);
             let prefix = cwd.strip_suffix(b"/").unwrap_or(cwd);
             let len = prefix.len() + 1 + path.len();
             let out = scratch.get_mut(..len).ok_or(-36)?;
