@@ -666,6 +666,12 @@ fn socket_packets_and_ethernet_frames() {
         let cwd = (-100i64) as u64;
         assert_eq!(request(&mut service, 0, [abi::FACCESSAT2, cwd, 0, 0], &directory).0, 0);
         assert_eq!(request(&mut service, 0, [abi::FACCESSAT2, cwd, 0, 0], &missing).0, -2);
+        assert_eq!(request(&mut service, 0, [abi::CHDIR, 0, 0, 0], root.as_bytes()).0, 0);
+        let fd = request(&mut service, 0, [abi::OPENAT, cwd, 0o640, 0xc2], b"./probe").0;
+        assert!(fd >= 0, "relative create in tmpfs returned {fd}");
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], b"probe").0, 0);
+        assert_eq!(request(&mut service, 0, [abi::CHDIR, 0, 0, 0], b"/").0, 0);
     }
     if env!("LINUX_EXECUTABLE") != "dropbearmulti" {
         let fd = request(&mut service, 2, [abi::SOCKET, 2, 1, 6], &[]).0;

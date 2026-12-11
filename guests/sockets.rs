@@ -689,6 +689,15 @@ impl<'a> Sockets<'a> {
         let mut absolute = [0; LIMIT];
         let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
             || matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2) && fd as i32 == -100);
+        // The selected base is already a directory. Consume leading "./"
+        // components without changing which directory owns the lookup.
+        let mut body = body;
+        if relative {
+            while let Some(rest) = body.strip_prefix(b"./") {
+                body = rest;
+                while let Some(rest) = body.strip_prefix(b"/") { body = rest; }
+            }
+        }
         let prefix = if base_path == b"/" { 0 } else { base_path.len() };
         let too_long = relative && prefix + 1 + body.len() > LIMIT;
         let body = if relative && !too_long {
