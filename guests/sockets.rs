@@ -1364,7 +1364,7 @@ impl<'a> Sockets<'a> {
             UNLINKAT if c == 0x200 => self.files.remove_directory(body, &self.events),
             UNLINKAT if c != 0 => -22,
             UNLINKAT | UNLINK => self.events.unix_unlink(body).unwrap_or_else(|| self.files.unlink(body)),
-            FACCESSAT2 => self.files.stat(fd, body, 0, &mut [0; 144]),
+            FACCESSAT2 => self.files.access(fd, body, c),
             CHDIR => self.files.change_directory(body),
             MKDIR => self.files.mkdir(body, b as u32),
             PREAD => match self

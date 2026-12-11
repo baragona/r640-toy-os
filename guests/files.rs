@@ -1255,6 +1255,17 @@ impl Files {
         Some(&scratch[..end])
     }
 
+    pub fn access(&self, dir: u64, path: &[u8], mode: u64) -> i64 {
+        if !matches!(mode, 0 | 4) { return -38; }
+        let mut record = [0; 144];
+        let result = self.stat(dir, path, 0, &mut record);
+        if result != 0 || mode == 0 { return result; }
+        let permissions = u32::from_ne_bytes(record[24..28].try_into().unwrap());
+        let read_bit = if record[28..32] == TEMP_OWNER.to_ne_bytes() { 0o400 }
+            else if record[32..36] == TEMP_OWNER.to_ne_bytes() { 0o040 } else { 0o004 };
+        if permissions & read_bit != 0 { 0 } else { -13 }
+    }
+
     pub fn stat(&self, dir: u64, path: &[u8], flags: u64, out: &mut [u8]) -> i64 {
         let mut scratch = [0; 256];
         if let Some(path) = (dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100))
@@ -1910,5 +1921,10 @@ fn mounted_directory_supports_startup_writability_probe() {
     let fd = files.create_temp(cwd, &probe, 0x40 | 0x80 | 0x100, 0o640).unwrap();
     assert!(fd >= 0);
     assert_eq!(files.close(fd as u64), 0);
+    assert_eq!(files.access(cwd, &probe, 4), 0);
+    let fd = files.create_temp(cwd, &probe, 0, 0).unwrap() as u64;
+    assert_eq!(files.fchmod(fd, 0o004), 0);
+    assert_eq!(files.access(cwd, &probe, 4), -13);
+    assert_eq!(files.close(fd), 0);
     assert_eq!(files.unlink(&probe), 0);
 }

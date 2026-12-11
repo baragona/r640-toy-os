@@ -337,6 +337,7 @@ impl Process {
         };
         // Normalize older x86-64 pathname syscalls used by static musl.
         let (nr, a, b, c, stat_flags) = match nr {
+            21 => (FACCESSAT2, -100i64 as u64, a, b, 0), // access(path, mode)
             22 => (PIPE2, a, 0, 0, 0),
             2 => (OPENAT, -100i64 as u64, a, b, c),
             133 => (MKNODAT, -100i64 as u64, a, b, c), // mknod(path, mode, dev)
@@ -615,7 +616,7 @@ impl Process {
                 args = [nr, 0, 0, 0];
                 paths.err()
             }
-            FACCESSAT2 if c != 0 || stat_flags & !0x200 != 0 => Some(38),
+            FACCESSAT2 if !matches!(c, 0 | 4) || stat_flags & !0x200 != 0 => Some(38),
             OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | READLINK | MKDIR | CHMOD | CHOWN | UNLINK | CHDIR => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)
