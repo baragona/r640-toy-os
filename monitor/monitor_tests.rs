@@ -1204,6 +1204,23 @@ fn both_image_executables_load_their_own_interpreter() {
             .map_or(include_bytes!(env!("PEER_PROGRAM")).as_slice(), |(_, image)| *image);
         tables[1].reload_process(&PEER, channel::Role::PeerProcess, replacement).unwrap();
         assert!(!PEER.user_range(address, memory::PAGE, true));
+        // A shell which replaced its image forks from that new executable.
+        static CHILD_BANK: memory::LinuxPages = memory::LinuxPages::new();
+        static CHILD: Ram = Ram::with_test_bank(&CHILD_BANK, peer::FILES, &memory::PEER_MAILBOXES);
+        let mut child_ept = Ept::new();
+        child_ept.init(&CHILD, channel::Role::PeerProcess, replacement).unwrap();
+        let page = PEER.map_anonymous(memory::PAGE, 3).unwrap();
+        assert!(PEER.write(page, b"parent"));
+        assert!(PEER.copy_process_image(&MAIN).is_none());
+        PEER.copy_process_image(&CHILD).unwrap();
+        let mut data = [0; 6];
+        assert!(CHILD.read(page, &mut data));
+        assert_eq!(&data, b"parent");
+        assert_ne!(PEER.physical(page), CHILD.physical(page));
+        assert!(CHILD.write(page, b"child!"));
+        assert!(PEER.read(page, &mut data));
+        assert_eq!(&data, b"parent");
+        child_ept.check_isolation(&CHILD, channel::Role::PeerProcess);
         tables[1].check_isolation(&PEER, channel::Role::PeerProcess);
         tables[0].check_isolation(&MAIN, channel::Role::Linux);
     }
