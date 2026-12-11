@@ -28,9 +28,9 @@ fn grant_reply(mailbox: u32, vm: u32, slot: u32) -> (u32, u32) {
     assert_eq!(available.ebx, u32::MAX);
     let binding = available.eax << 8 | slot;
     assert_eq!(__cpuid_count(abi::BIND_REPLY + vm, binding).eax, 0);
-    let peer = crate::link::channel::PRIVATE_ETHERNET && mailbox as usize == crate::link::channel::SOCKET_ENDPOINTS;
+    let peer = crate::link::channel::PRIVATE_ETHERNET && mailbox as usize >= crate::link::channel::SOCKET_ENDPOINTS;
     let service = if peer { 3 } else { 1 };
-    let destination = crate::link::channel::SOCKET_BELL_BASE + if peer { 0 } else { mailbox };
+    let destination = crate::link::channel::SOCKET_BELL_BASE + if peer { mailbox - crate::link::channel::SOCKET_ENDPOINTS as u32 } else { mailbox };
     let reply = __cpuid_count(abi::FIND_MAILBOX, mailbox).ebx;
     assert_ne!(reply, u32::MAX);
     let grant = reply << 8 | destination;
@@ -170,7 +170,9 @@ pub fn run() -> ! {
         assert!(after_listen && counts[2] > 0);
         reserve_bank(2);
         create_suspended(2, boot::EXEC, false);
-        grant_reply(crate::link::channel::SOCKET_ENDPOINTS as u32, 2, 0);
+        for slot in 0..crate::link::channel::PEER_THREAD_SLOTS {
+            grant_reply((crate::link::channel::SOCKET_ENDPOINTS + slot) as u32, 2, 0);
+        }
     } else if counts[2] != 0 {
         let device = __cpuid_count(abi::FIND_DEVICE + namespace(2), 0).eax;
         assert_ne!(device, u32::MAX);

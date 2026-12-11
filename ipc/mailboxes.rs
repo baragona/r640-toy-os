@@ -22,6 +22,7 @@ pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_o
 pub const THREAD_SLOTS: usize = 4;
 // Initial Nginx process, daemonized master and worker, watchdog, core, helper and two WSGI workers.
 pub const PRIVATE_ETHERNET: bool = matches!(option_env!("WORKLOAD_NETWORK"), Some(mode) if matches!(mode.as_bytes(), b"private"));
+pub const PEER_THREAD_SLOTS: usize = if PRIVATE_ETHERNET { THREAD_SLOTS } else { 0 };
 pub const CONTAINER_PROCESS: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"container"));
 pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else { THREAD_SLOTS + CONTAINER_PROCESS as usize };
 const _: () = assert!(PROCESS_TABLES <= u16::BITS as usize);

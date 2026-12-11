@@ -69,7 +69,7 @@ static THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::
     super::threads::Threads::new(),
 );
 static PEER_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
-    super::threads::Threads::with_mailboxes(0, 1, &memory::PEER_MAILBOXES),
+    super::threads::Threads::with_mailboxes(0, channel::PEER_THREAD_SLOTS, &memory::PEER_MAILBOXES),
 );
 static SHELL_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::with_endpoint(Role::Shell.primary_socket_slot().unwrap(), 1),
@@ -386,6 +386,8 @@ fn affinity(id: usize) -> usize {
 // Each helper runs under its process's queue claim and detaches before
 // that claim can move to another physical core.
 static EXEC_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::EXEC_THREADS - 1] = [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::EXEC_THREADS - 1];
+static PEER_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::PEER_THREAD_SLOTS.saturating_sub(1)] =
+    [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::PEER_THREAD_SLOTS.saturating_sub(1)];
 static CORE_PTHREAD_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static EXEC_PTHREAD_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
@@ -433,7 +435,10 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 cpu.needs_attach = false;
             }
             cpu.set_quantum(QUANTA[vm_index(id)].load(core::sync::atomic::Ordering::Acquire));
-            let helpers = if id == 0 && channel::EXEC_THREADS > 1 {
+            let peer = ROLES[vm_index(id)] == Role::PeerProcess;
+            let helpers = if peer {
+                Some((&WORKER_TURNS[id], &PEER_THREADS, channel::PEER_THREAD_SLOTS))
+            } else if id == 0 && channel::EXEC_THREADS > 1 {
                 Some((&EXEC_PTHREAD_TURN, &RECOVERY_THREADS, channel::EXEC_THREADS))
             } else if id == 3 && channel::CORE_THREADS > 1 && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
                 Some((&CORE_PTHREAD_TURN, &FORK_THREADS, channel::CORE_THREADS))
@@ -447,7 +452,9 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                         if matches!(ROLES[vm_index(id)], Role::Worker(_)) { channel::WORKER_VCPUS } else { 1 },
                         turn.fetch_add(1, Relaxed))?;
                     if slot == 0 { return None; }
-                    if POOL_SIZE != 0 {
+                    if peer {
+                        Some((slot, PEER_PTHREADS.get(slot - 1)?, None, threads))
+                    } else if POOL_SIZE != 0 {
                         let (index, tid) = group.pooled_helper(slot)?;
                         Some((slot, &POOLED_PTHREADS[index], Some(tid), threads))
                     } else {
@@ -615,8 +622,8 @@ const MAILBOX_BASE: usize = 45;
 const DEVICE_SLOT: usize = MAILBOX_BASE + channel::SOCKET_ENDPOINTS;
 const MEMORY_BASE: usize = DEVICE_SLOT + 1;
 const _: () = assert!(MEMORY_BASE + memory::MEMORY_BANKS <= super::allocation::EXTRA_REPLIES);
-const _: () = assert!(channel::WORKER_VMS == 0 || super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS - 4 <= super::resource_manager_calls::WORKER_SCHEDULE as usize);
-const PEER_ENDPOINTS: usize = channel::PRIVATE_ETHERNET as usize;
+const _: () = assert!(channel::WORKER_VMS == 0 || super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS + PEER_ENDPOINTS - 4 <= super::resource_manager_calls::WORKER_SCHEDULE as usize);
+const PEER_ENDPOINTS: usize = channel::PEER_THREAD_SLOTS;
 const CONTAINER_BASE: usize = if channel::WORKER_VMS == 0 { super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS + PEER_ENDPOINTS - 4 } else { super::resource_manager_calls::WORKER_SCHEDULE as usize + 2 * channel::WORKER_VMS };
 const PEER_MAILBOX_HANDLE: usize = CONTAINER_BASE + VM_COUNT;
 const MANAGER_HANDLES: usize = PEER_MAILBOX_HANDLE + PEER_ENDPOINTS;
@@ -660,8 +667,8 @@ impl Manager {
         for mailbox in 0..channel::SOCKET_ENDPOINTS {
             self.authority.install(MAILBOX_BASE + mailbox, Right::Mailbox(mailbox))?;
         }
-        if channel::PRIVATE_ETHERNET {
-            self.authority.install(PEER_MAILBOX_HANDLE, Right::Mailbox(channel::SOCKET_ENDPOINTS))?;
+        for slot in 0..PEER_ENDPOINTS {
+            self.authority.install(PEER_MAILBOX_HANDLE + slot, Right::Mailbox(channel::SOCKET_ENDPOINTS + slot))?;
         }
         for id in 0..ORIGINAL_VMS {
             const RETIRE_BASE: usize = 40;
@@ -683,7 +690,7 @@ impl Manager {
         if channel::PRIVATE_ETHERNET {
             let Right::Schedule { vm, .. } = self.authority.get(u64::from(op & 255))? else { return None };
             let Right::Mailbox(mailbox) = self.authority.get(u64::from(value >> 8))? else { return None };
-            if (ROLES[vm] == Role::PeerProcess) != (mailbox == channel::SOCKET_ENDPOINTS) { return None; }
+            if (ROLES[vm] == Role::PeerProcess) != (mailbox >= channel::SOCKET_ENDPOINTS) { return None; }
         }
         super::allocation::bind_reply(&mut self.authority, op & 255, value, &QUEUE_BASES, &self.created)?;
         Some(0)
@@ -1145,7 +1152,7 @@ fn step(
                 cpu.generation = 0;
             }
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
-            if !ready && (matches!(role, Role::Worker(_)) || role == Role::ExecChild && channel::EXEC_THREADS > 1 || role == Role::ForkChild && channel::CORE_THREADS > 1 && NESTED_CHILD.load(Relaxed)) {
+            if !ready && (matches!(role, Role::PeerProcess | Role::Worker(_)) || role == Role::ExecChild && channel::EXEC_THREADS > 1 || role == Role::ForkChild && channel::CORE_THREADS > 1 && NESTED_CHILD.load(Relaxed)) {
                 // Several threads share this vCPU. Parking its queue claim
                 // for one pending call would also park unrelated threads.
                 if g.syscall().needs_clock() {
@@ -1784,7 +1791,7 @@ fn step(
                 Some(Right::Signal(target)) => BELLS.ring(target),
                 Some(Right::Reply { mailbox, vcpu }) => {
                     if !core::ptr::eq(ram.mailboxes(), RAM.get(vm_index(vcpu))?.mailboxes()) { return None; }
-                    let slot = if channel::PRIVATE_ETHERNET && mailbox == channel::SOCKET_ENDPOINTS { 0 } else { mailbox };
+                    let slot = if channel::PRIVATE_ETHERNET && mailbox >= channel::SOCKET_ENDPOINTS { mailbox - channel::SOCKET_ENDPOINTS } else { mailbox };
                     let endpoint = ram.mailboxes().socket_endpoint(slot)?;
                     if endpoint.unread() && endpoint.own.waiting_for_reply.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
                         BELLS.wake_socket(vcpu);
