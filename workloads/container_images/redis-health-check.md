@@ -53,5 +53,12 @@ separate pages. LAN diagnostics are unavailable on this private path.
 The socket ABI was exercised under QEMU with two simultaneous deployment
 pairs using identical addresses and port 6379. Both exchanged TCP data.
 The second connection remained usable after the first pair exited. This test
-drove the compiled kernel services directly. Launching the peer Python
-process and verifying Redis SET/GET are still pending.
+drove the compiled kernel services directly.
+
+A separate QEMU user-mode run exercised the x86-64 application binaries.
+The image's Python Redis client resolved `redis` to `10.78.0.2`, wrote a
+value with SET and read it back with GET from Redis 5.0.14. The client and
+Redis had separate Linux network namespaces. Test adapters forwarded their
+RESP bytes through the two compiled toy kernels using the socket ABI. Linux
+supplied the application syscalls in this run. The EFI test still needs to
+launch Python in a peer process VM and repeat SET/GET there.
