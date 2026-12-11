@@ -678,6 +678,9 @@ impl<'a> Sockets<'a> {
         }
         let p = &self.call[..self.call_len];
         let (nr, fd, b, c) = (word(p, 0)?, word(p, 1)?, word(p, 2)?, word(p, 3)?);
+        // The service has no automounts. Linux accepts this lookup flag on fstatat.
+        const AT_NO_AUTOMOUNT: u64 = 0x800;
+        let c = if nr == NEWFSTATAT { c & !AT_NO_AUTOMOUNT } else { c };
         let file_chunks = matches!(nr, READ | WRITE) && matches!(b, ASK_FILE_CONTINUATION | CONTINUE_FILE_IO);
         let continuation = file_chunks && b == CONTINUE_FILE_IO;
         let b = if file_chunks { 0 } else { b };

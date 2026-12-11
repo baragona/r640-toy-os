@@ -661,6 +661,12 @@ fn socket_packets_and_ethernet_frames() {
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
+    for flags in [0, 0x100] {
+        let stat = |service: &mut sockets::Sockets<'_>, flags| request(service, 0, [abi::NEWFSTATAT, (-100i64) as u64, 0, flags], b"/tmp/");
+        let expected = stat(&mut service, flags);
+        assert_eq!(expected.0, 0);
+        assert_eq!(stat(&mut service, flags | 0x800), expected);
+    }
     if link::channel::CONTAINER_PROCESS && !link::channel::PREFORK {
         let open = |service: &mut sockets::Sockets<'_>, flags| {
             u64::try_from(request(service, 0, [abi::OPENAT, (-100i64) as u64, 0, flags], b"/tmp").0).unwrap()
