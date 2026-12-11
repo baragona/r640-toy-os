@@ -115,3 +115,16 @@ Leaving `PEER_LISTEN_PORT` unset uses the primary port for both containers.
 A database image that places its PID file and Unix socket under
 `/var/run/mysqld` can set `PEER_RUNTIME_DIR=/var/run/mysqld`. Its private
 service stores these entries in memory alongside its configured tmpfs.
+
+### Starting a client and a server together
+
+When the primary is a client waiting for the peer, set
+`WORKLOAD_NETWORK=private` and `CONTAINER_START_TOGETHER=1`. Omit
+`container-exec.argv` and leave `CONTAINER_EXEC_AFTER_LISTEN=0`. The manager
+starts both workloads after installing the grants. The client must retry
+connections until the server listens. This mode still reserves the primary
+exec slot and requires a packaged `LINUX_EXEC_CHILD`.
+
+With the default startup order, only the primary service signals the
+listener grant. The manager starts the peer after the health command
+succeeds. The peer can listen on its own port without that grant.

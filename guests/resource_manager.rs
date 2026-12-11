@@ -64,6 +64,8 @@ pub fn run() -> ! {
     let sql_test = crate::link::channel::SQL_RECOVERY_TEST;
     let exec = crate::link::channel::EXEC_CHILD;
     let request = include_bytes!(env!("CONTAINER_EXEC_REQUEST"));
+    let together = option_env!("CONTAINER_START_TOGETHER") == Some("1");
+    assert!(!together || crate::link::channel::PRIVATE_ETHERNET && request.is_empty());
     let after_listen = crate::link::channel::EXEC_AFTER_LISTEN;
     assert!(!after_listen || exec && !sql_test && !request.is_empty());
     let fork_child = crate::link::channel::PREFORK;
@@ -172,7 +174,7 @@ pub fn run() -> ! {
     for slot in 1..crate::link::channel::EXEC_THREADS { grant_reply(crate::link::channel::exec_thread_mailbox(slot) as u32, 0, 0); }
     if sql_test || shell || fork_child { grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0); }
     if crate::link::channel::PRIVATE_ETHERNET {
-        assert!(after_listen && counts[2] > 0);
+        assert!((after_listen || together) && counts[2] > 0);
         reserve_bank(2);
         create_suspended(2, boot::EXEC, false);
         let dedicated = if crate::link::channel::PEER_FORK { 1 } else { crate::link::channel::PEER_THREAD_SLOTS };
@@ -242,6 +244,8 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::RESUME + schedule, 0).eax, 0);
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);
+    // Clients can handle readiness in userspace once all grants are installed.
+    if together { assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0); }
     let launch_health = || {
         let address = u32::try_from(request.as_ptr() as usize).expect("manager address");
         let launch = __cpuid_count(abi::EXEC_CONTAINER + container, address);
@@ -277,9 +281,11 @@ pub fn run() -> ! {
                 assert!(live <= counts[3] + children as u32);
                 if live == 0 {
                     assert_ne!(__cpuid_count(abi::REMAINING_COUNT + 1, 0).eax, 0);
-                    assert_ne!(__cpuid_count(abi::REMAINING_COUNT + 4, 0).eax, 0);
                     peer_container = None;
-                    health_pid = Some(launch_health());
+                    if !together {
+                        assert_ne!(__cpuid_count(abi::REMAINING_COUNT + 4, 0).eax, 0);
+                        health_pid = Some(launch_health());
+                    }
                 }
             }
         }
