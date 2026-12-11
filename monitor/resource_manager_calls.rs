@@ -62,3 +62,8 @@ pub const ATTACH_PROCESS_VM: u32 = 0x4000_9200;
 // Low byte: owning container handle. ECX: address in manager RAM of two
 // counts (argc, envc) followed by that many NUL-terminated byte strings.
 pub const EXEC_CONTAINER: u32 = 0x4000_9300;
+// Successful EXEC_CONTAINER also returns its PID in EBX. Query the latest
+// accepted launch with its container handle and PID. Normal exit codes fit u8.
+pub const CONTAINER_EXEC_STATUS: u32 = 0x4000_9400;
+pub const EXEC_RUNNING: u32 = 256;
+pub const EXEC_FAULTED: u32 = 257;

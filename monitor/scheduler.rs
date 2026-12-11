@@ -14,6 +14,7 @@ const FORK_EXEC_OWNER: usize = usize::MAX - 1;
 const MANAGER_EXEC_OWNER: usize = usize::MAX - 2;
 const NO_VFORK_PARENT: usize = usize::MAX;
 static VFORK_PARENT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(NO_VFORK_PARENT);
+static MANAGER_EXEC_STATUS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
 static EXEC_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 // After a fork child execs in VM 0 its former VM 3 has no live thread.
 // The exec process retains table 3; its own fork uses table 2 on mailbox 3.
@@ -533,6 +534,11 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 if clean_exit || owner == FORK_EXEC_OWNER || owner == MANAGER_EXEC_OWNER {
                     VFORK_PARENT.store(NO_VFORK_PARENT, core::sync::atomic::Ordering::Release);
                 }
+                if owner == MANAGER_EXEC_OWNER {
+                    MANAGER_EXEC_STATUS.store(if clean_exit { status } else { super::resource_manager_calls::EXEC_FAULTED },
+                        core::sync::atomic::Ordering::Release);
+                    BELLS.ring(MANAGER_VCPU);
+                }
             }
             if id == LINUX_ID && result.is_some() && !cpu.alive &&
                 RESTART_REQUESTED.swap(false, core::sync::atomic::Ordering::AcqRel) {
@@ -595,9 +601,9 @@ fn same_container(source: usize, destination: usize) -> bool {
     owner != 0 && owner == CONTAINER_OWNER[destination].load(Acquire)
 }
 
-struct Manager { banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MANAGER_HANDLES }> }
+struct Manager { last_exec_pid: Option<u32>, banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MANAGER_HANDLES }> }
 static MANAGER: super::lock::Lock<Manager> =
-    super::lock::Lock::new(Manager { banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
+    super::lock::Lock::new(Manager { last_exec_pid: None, banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; ORIGINAL_VMS]) -> Option<()> {
@@ -780,7 +786,8 @@ impl Manager {
             }
             None if op & !255 == EXEC_CONTAINER => {
                 let right = self.authority.get(u64::from(op & 255));
-                if !channel::EXEC_CHILD || !self.created[0]
+                if MANAGER_EXEC_STATUS.load(core::sync::atomic::Ordering::Acquire) == EXEC_RUNNING
+                    || !channel::EXEC_CHILD || !self.created[0]
                     || !matches!(right, Some(Right::Container(owner)) if
                         CONTAINER_OWNER[0].load(Relaxed) == owner + 1)
                     || EXEC_STARTED.load(core::sync::atomic::Ordering::Acquire)
@@ -793,9 +800,12 @@ impl Manager {
                     let result = REQUEST.wait(|args| {
                         args.capture_launch(&MANAGER_RAM, value as usize, channel::EXEC_CHILD_PATH.as_bytes())?;
                         let pid = super::threads::allocate_process_id().ok_or(11)?;
-                        args.install(&RAM[0], (1 << 32) | u64::from(pid))
+                        args.install(&RAM[0], (1 << 32) | u64::from(pid)).map(|()| pid)
                     });
-                    if result.is_ok() {
+                    if let Ok(pid) = result {
+                        self.last_exec_pid = Some(pid);
+                        secondary_result = pid;
+                        MANAGER_EXEC_STATUS.store(EXEC_RUNNING, Relaxed);
                         EXEC_STARTED.store(true, core::sync::atomic::Ordering::Release);
                         BELLS.tick();
                         0
@@ -803,6 +813,13 @@ impl Manager {
                         VFORK_PARENT.store(NO_VFORK_PARENT, core::sync::atomic::Ordering::Release);
                         u32::MAX
                     }
+                }
+            }
+            None if op & !255 == CONTAINER_EXEC_STATUS && self.last_exec_pid == Some(value) => {
+                match self.authority.get(u64::from(op & 255)) {
+                    Some(Right::Container(owner)) if CONTAINER_OWNER[0].load(Relaxed) == owner + 1 =>
+                        MANAGER_EXEC_STATUS.load(core::sync::atomic::Ordering::Acquire),
+                    _ => u32::MAX,
                 }
             }
             None if op == FREE_MEMORY_BANK && value == 0 => self.authority.free_bank().unwrap_or(u32::MAX),

@@ -211,9 +211,12 @@ pub fn run() -> ! {
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);
     let request = include_bytes!(env!("CONTAINER_EXEC_REQUEST"));
+    let mut health_pid = None;
     if !request.is_empty() {
         let address = u32::try_from(request.as_ptr() as usize).expect("manager address");
-        assert_eq!(__cpuid_count(abi::EXEC_CONTAINER + container, address).eax, 0);
+        let launch = __cpuid_count(abi::EXEC_CONTAINER + container, address);
+        assert_eq!(launch.eax, 0);
+        health_pid = Some(launch.ebx);
     }
     #[cfg(linux_diagnostic)]
     if !sql_test && counts[0] != 0 {
@@ -224,6 +227,14 @@ pub fn run() -> ! {
     }
     loop {
         assert_eq!(__cpuid_count(abi::WAIT + abi::WAIT_SLOT, 0).eax, 0);
+        if let Some(pid) = health_pid {
+            let status = __cpuid_count(abi::CONTAINER_EXEC_STATUS + container, pid).eax;
+            if status != abi::EXEC_RUNNING {
+                // Reading completion is independent of the reusable exec VM's exit slot.
+                assert!(status <= abi::EXEC_FAULTED);
+                health_pid = None;
+            }
+        }
         if writer_held && __cpuid_count(abi::REMAINING_COUNT + 4, 0).eax == 0
             && __cpuid_count(abi::EXIT_STATUS + 4, 0).eax == 0 {
             assert_eq!(__cpuid_count(abi::RESUME + 3, 0).eax, 0);
