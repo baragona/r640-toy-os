@@ -99,3 +99,10 @@ only been exercised in the QEMU socket ABI test above.
 For boot diagnostics, MONITOR_SERIAL=1 emits bounded COM1 records for manager
 progress, peer VM exits and syscall numbers. The production target requires
 MONITOR_SERIAL=0.
+
+With PRIVATE_STREAM=1, an R640 diagnostic boot recorded two successful Redis
+health execs. Between them the image's Python client completed SET/GET and
+exited zero, and both its process VM and its kernel service retired. A preceding
+boot completed the first health exec but produced no Python exit record within
+150 seconds. The successful image added syscall and parking diagnostics, so the
+two runs establish functionality but leave startup reliability unresolved.
