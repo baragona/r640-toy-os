@@ -56,7 +56,7 @@ pub const CANCEL_MEMORY: u32 = 0x4000_8b00;
 // Three children plus 32 peer threads use reply handles through 161.
 pub const WORKER_SCHEDULE: u32 = match option_env!("PEER_FORK") {
     Some(n) if matches!(n.as_bytes(), b"3") => 162,
-    Some(n) if matches!(n.as_bytes(), b"4") => 164,
+    Some(n) if matches!(n.as_bytes(), b"4" | b"5" | b"6") => 164,
     _ => 160,
 };
 

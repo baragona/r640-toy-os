@@ -16,7 +16,9 @@ pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
     Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, b"16" => 16, b"17" => 17, _ => panic!("unsupported Passenger core thread count") },
 };
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD && EXEC_THREADS == 6);
-pub const BASE: usize = if CORE_THREADS == 17 { 0x132000 } else if CORE_THREADS > 1 || PEER_THREAD_SLOTS >= 32 { 0x130000 } else if PEER_THREAD_SLOTS == 16 { 0x150000 } else { 0x160000 };
+// Each additional fork worker needs a call and a reply page. Leave the NIC
+// DMA pool below the grant window when all 48 thread slots are available.
+pub const BASE: usize = if PEER_THREAD_SLOTS == 48 && PEER_CHILDREN > 4 { 0x12c000 } else if CORE_THREADS == 17 { 0x132000 } else if CORE_THREADS > 1 || PEER_THREAD_SLOTS >= 32 { 0x130000 } else if PEER_THREAD_SLOTS == 16 { 0x150000 } else { 0x160000 };
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
@@ -42,7 +44,7 @@ const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { THREAD_SLOTS + 1 } else if 
 pub const PEER_CHILDREN: usize = match option_env!("PEER_FORK") {
     None => 0,
     Some(s) => match s.as_bytes() {
-        b"0" | b"" => 0, b"1" => 1, b"2" => 2, b"3" => 3, b"4" => 4,
+        b"" => 0, [n @ b'0'..=b'6'] => (*n - b'0') as usize,
         _ => panic!("unsupported peer child budget"),
     },
 };
@@ -266,7 +268,15 @@ fn exec_thread_mailboxes_fit_the_image_and_do_not_overlap_other_processes() {
         }
     }
     assert!(MAILBOX_END <= DMA_BASE); // DMA region in guest_layout.ld
-    assert!(TEST_REPORT + 4096 <= 0x180000 || TEST_REPORT == 0x1d0000);
+    // Large peer profiles move the DMA pool with the end of the mailboxes.
+    // The 17-core layout places the diagnostic page above the complete pool.
+    assert!(MAILBOX_END <= TEST_REPORT);
+    if CORE_THREADS == 17 {
+        assert_eq!(TEST_REPORT, 0x1d0000);
+        assert!(DMA_BASE + 0x11000 <= TEST_REPORT);
+    } else {
+        assert!(TEST_REPORT + 4096 <= DMA_BASE);
+    }
 }
 
 #[derive(Clone, Copy)]

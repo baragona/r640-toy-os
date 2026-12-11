@@ -28,9 +28,12 @@ elif [ "${WORKLOAD_NETWORK:-}" = private ] && { [ "${PEER_THREADS:-4}" = 32 ] ||
 fi
 case "${PEER_FORK:-0}" in
     0) ;;
-    1|2|3|4) endpoints=$((endpoints + PEER_FORK)) ;;
+    [1-6]) endpoints=$((endpoints + PEER_FORK)) ;;
     *) exit 1 ;;
 esac
+if [ "${PEER_THREADS:-4}" = 48 ] && [ "${PEER_FORK:-0}" -gt 4 ]; then
+    ipc_base=0x12c000
+fi
 images="app kernel driver web manager"
 if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-kernel"; fi
 for image in $images; do (
@@ -105,7 +108,7 @@ PYMOUNT
     # mailboxes. Place its constants in the existing read-only library segment.
     library_limit=0x100000
     if [ "$image" = peer-kernel ] || { [ "$role" = kernel ] && [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; }; then
-        if [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; then library_limit=0x9f000; fi
+        if [ "${LINUX_CORE_THREADS:-1}" -gt 1 ] || [ "${PEER_FORK:-0}" -gt 4 ]; then library_limit=0x9f000; fi
         echo '*(.rodata .rodata.*)' > "$out/early_rodata.ld"
     else
         : > "$out/early_rodata.ld"

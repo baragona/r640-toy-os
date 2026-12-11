@@ -104,8 +104,9 @@ pub const STACK_TOP: usize = 0x20_0000;
 // The larger kernel guest stack ends immediately below its executable image.
 // Keep the page below the stack unmapped as a guard (checked by the guest linker).
 const WORKER_KERNEL_STACK_BYTES: usize = 384 * 1024;
+const LARGE_KERNEL_STACK: bool = super::channel::CORE_THREADS > 1 || super::channel::PEER_CHILDREN > 4;
 fn stack_top(role: Role) -> usize {
-    if role == Role::Kernel && super::channel::CORE_THREADS > 1 { ENTRY } else { STACK_TOP }
+    if role == Role::Kernel && LARGE_KERNEL_STACK { ENTRY } else { STACK_TOP }
 }
 #[allow(dead_code)]
 #[path = "../linux_compat/paging.rs"]
@@ -1300,7 +1301,7 @@ impl Ept {
             // The prefork kernel keeps four temporary file buffers and their
             // initialization space on its private stack.
             // Includes the core and watchdog event descriptors and per-thread pending I/O.
-            Role::Kernel if super::channel::CORE_THREADS > 1 => WORKER_KERNEL_STACK_BYTES,
+            Role::Kernel if LARGE_KERNEL_STACK => WORKER_KERNEL_STACK_BYTES,
             // The mounted inode table and its constructor coexist during service startup.
             Role::Kernel if mount_path.is_some_and(|path| !path.is_empty()) => {
                 if super::channel::PEER_FORK { STACK_TOP - (super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::PAGE_SLOTS * PAGE) } else { 224 * 1024 }
@@ -1402,7 +1403,7 @@ impl Ept {
                     dma_len = mem;
                 } else if role == Role::Kernel
                     && addr == 0x20000
-                    && end <= ENTRY
+                    && end <= if LARGE_KERNEL_STACK { ENTRY - WORKER_KERNEL_STACK_BYTES - PAGE } else { ENTRY }
                     && perms as u64 == READ
                     && size == mem
                 {
