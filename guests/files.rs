@@ -928,8 +928,10 @@ impl Files {
         0
     }
     pub fn sync(&mut self, fd: u64) -> i64 {
-        match self.handle(fd) {
-            Ok(h) if h.node == Node::Root || h.node.db_index().is_some() => 0,
+        match self.handle(fd).map(|h| h.node) {
+            Ok(node) if node == Node::Root || node.db_index().is_some() => 0,
+            // Regular tmpfs writes have already reached the mount's backing memory.
+            Ok(Node::Temporary(i)) if self.temporary[i].fifo.is_none() => 0,
             Ok(_) => -22,
             Err(e) => e,
         }
@@ -1934,6 +1936,7 @@ fn mounted_directory_supports_startup_writability_probe() {
     let probe = [root, b"/is_writable"].concat();
     let fd = files.create_temp(cwd, &probe, 0x1e8, 0o640).unwrap();
     assert!(fd >= 0);
+    assert_eq!(files.sync(fd as u64), 0);
     assert_eq!(files.close(fd as u64), 0);
     assert_eq!(files.access(cwd, &probe, 4), 0);
     let fd = files.create_temp(cwd, &probe, 0, 0).unwrap() as u64;
