@@ -1653,7 +1653,7 @@ fn step(
                     }
                     return Some(true);
                 }
-                let alive = group.syscall().call(ram, &mut cpu.regs.gpr)?;
+                let alive = group.forward_syscall(ram, &mut cpu.regs)?;
                 cpu.spin_reply = group.syscall().waiting_slot();
                 if !alive {
                     if RESTART_ON_TEMPFAIL && id == LINUX_ID && nr == 231 && arg == 75 && group.live_mask() == 1

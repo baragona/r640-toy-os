@@ -357,7 +357,11 @@ impl Process {
         }
         true
     }
+    #[cfg(test)]
     pub fn call(&mut self, ram: &Ram, gpr: &mut [u64; 15]) -> Option<bool> {
+        self.call_for_thread(ram, gpr, 0)
+    }
+    pub fn call_for_thread(&mut self, ram: &Ram, gpr: &mut [u64; 15], thread: usize) -> Option<bool> {
         if !core::ptr::eq(self.mailboxes, ram.mailboxes()) { return None; }
         let (nr, a, b, c) = (gpr[0], gpr[5], gpr[4], gpr[3]); // RAX, RDI, RSI, RDX
                                                               // The connected forms of sendto/recvfrom have read/write semantics.
@@ -748,8 +752,23 @@ impl Process {
                     None
                 }
             }
-            PPOLL if gpr[9] != 0 => Some(22),
+            PPOLL if gpr[9] != 0 && gpr[7] != 8 => Some(22),
             POLL | PPOLL => {
+                if nr == PPOLL && gpr[9] != 0 {
+                    // An unchanged mask needs no switch or restoration around the wait.
+                    let addr = gpr[9] as usize;
+                    let mut requested = [0; 8];
+                    let mut current = [0; 8];
+                    if !ram.user_range(addr, 8, false) || !ram.read(addr, &mut requested) {
+                        gpr[0] = (-14i64) as u64;
+                        return Some(true);
+                    }
+                    if !ram.read(super::memory::signal_mask_slot(thread), &mut current) { return None; }
+                    if requested != current {
+                        gpr[0] = (-95i64) as u64;
+                        return Some(true);
+                    }
+                }
                 if !(1..=2).contains(&b) {
                     Some(22)
                 } else if !ram.user_range(a as usize, b as usize * 8, true) {
@@ -1404,6 +1423,18 @@ mod tests {
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             assert_eq!(regs[0] as i64, -14);
         }
+        let mask_addr = dst + 16;
+        assert!(MAPPED.write(mask_addr, &1u64.to_ne_bytes()));
+        assert!(MAPPED.write(super::super::memory::signal_mask_slot(1), &2u64.to_ne_bytes()));
+        for (addr, size, errno) in [(mask_addr, 7, 22), (usize::MAX, 8, 14), (mask_addr, 8, 95)] {
+            let mut regs = [0; 15];
+            regs[0] = PPOLL;
+            regs[9] = addr as u64;
+            regs[7] = size;
+            assert_eq!(process.call_for_thread(&MAPPED, &mut regs, 1), Some(true));
+            assert_eq!(regs[0] as i64, -errno);
+            assert!(process.pending.is_none());
+        }
         for (source, target, flags, errno) in [(3, 3, 0, 22), (3, 2, 1, 22), (3, 2, 0x80000, 38)] {
             let mut regs = [0; 15];
             regs[0] = 292;
@@ -1420,7 +1451,12 @@ mod tests {
             let mut regs = [0; 15];
             regs[0] = nr;
             if nr == 292 { regs[5] = 3; regs[4] = 2; }
-            if nr == 271 { regs[5] = dst as u64; regs[4] = 1; }
+            if nr == 271 {
+                let mask = 0x85807u64.to_ne_bytes();
+                assert!(MAPPED.write(dst + 16, &mask));
+                assert!(MAPPED.write(super::super::memory::signal_mask_slot(0), &mask));
+                regs[5] = dst as u64; regs[4] = 1; regs[9] = (dst + 16) as u64; regs[7] = 8;
+            }
             if nr == 53 {
                 regs[5] = 1; // AF_UNIX
                 regs[4] = 1; // SOCK_STREAM

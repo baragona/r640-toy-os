@@ -487,6 +487,10 @@ impl Threads {
             w.deadline.is_none_or(|(clock, end)| millis(clock).is_none_or(|now| now < end)))
     }
 
+    pub fn forward_syscall(&mut self, ram: &Ram, regs: &mut Registers) -> Option<bool> {
+        let slot = self.active;
+        self.slots[slot].syscall.call_for_thread(ram, &mut regs.gpr, slot)
+    }
     pub fn syscall(&mut self) -> &mut super::linux_syscalls::Process {
         &mut self.slots[self.active].syscall
     }
