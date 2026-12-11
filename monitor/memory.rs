@@ -104,7 +104,7 @@ pub const STACK_TOP: usize = 0x20_0000;
 // The larger kernel guest stack ends immediately below its executable image.
 // Keep the page below the stack unmapped as a guard (checked by the guest linker).
 const WORKER_KERNEL_STACK_BYTES: usize = 384 * 1024;
-const LARGE_KERNEL_STACK: bool = super::channel::CORE_THREADS > 1 || super::channel::PEER_CHILDREN > 4;
+use super::channel::LARGE_KERNEL_STACK;
 fn stack_top(role: Role) -> usize {
     if role == Role::Kernel && LARGE_KERNEL_STACK { ENTRY } else { STACK_TOP }
 }

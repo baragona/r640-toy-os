@@ -49,6 +49,7 @@ pub const PEER_CHILDREN: usize = match option_env!("PEER_FORK") {
     },
 };
 pub const PEER_FORK: bool = PEER_CHILDREN != 0;
+pub const LARGE_KERNEL_STACK: bool = CORE_THREADS > 1 || PEER_CHILDREN > 4;
 const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { PEER_CHILDREN };
 pub const fn worker_mailbox(worker: usize) -> usize {

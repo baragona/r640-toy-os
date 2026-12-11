@@ -10,9 +10,16 @@ mod named_pipe;
 const UNNAMED_FILE_BIT: u64 = 0o20000000;
 const O_TMPFILE: u64 = UNNAMED_FILE_BIT | 0o200000; // Linux also requires O_DIRECTORY.
 const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 2 };
-// A native Passenger launch used 72 temporary regular files and 84 blocks
-// during startup. Reserve room for two overlapping worker handshakes.
-const TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() { 192 } else if crate::link::channel::CORE_THREADS > 1 { 144 } else if crate::link::channel::PREFORK || crate::link::channel::CONTAINER_PROCESS { 24 } else { 0 };
+// Inode metadata lives on the service stack. A mounted database used 188
+// named files and four anonymous ones before most application tables existed.
+const MOUNTED_FILES: usize = 192;
+const TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
+    if crate::link::channel::LARGE_KERNEL_STACK { 2 * MOUNTED_FILES } else { MOUNTED_FILES }
+} else if crate::link::channel::CORE_THREADS > 1 {
+    // Two overlapping Passenger worker handshakes, each with 72 temporary files.
+    144
+} else if crate::link::channel::PREFORK || crate::link::channel::CONTAINER_PROCESS { 24 }
+else { 0 };
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
 // The builder passes a mount only to its owning service kernel.
@@ -269,13 +276,13 @@ use crate::link::channel::PROCESS_TABLES;
 const OPEN_FILES: usize = if crate::link::channel::CORE_THREADS > 1 || option_env!("CONTAINER_TMPFS_PATH").is_some() { 8 } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::link::channel::PACKAGE_FD);
 // Passenger keeps the spawn journey directories open across its worker handshake.
-const HIGH_HANDLES: usize = if crate::link::channel::CORE_THREADS > 1 { 32 } else if option_env!("CONTAINER_TMPFS_PATH").is_some() { TEMP_FILES } else { 0 };
+const HIGH_HANDLES: usize = if crate::link::channel::CORE_THREADS > 1 { 32 } else if option_env!("CONTAINER_TMPFS_PATH").is_some() { MOUNTED_FILES } else { 0 };
 pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::events::FD_LIMIT..crate::events::FD_LIMIT + HIGH_HANDLES as u64;
 const HANDLE_SLOTS: usize = OPEN_FILES + HIGH_HANDLES + 3; // Standard streams can be redirected to files.
-// A mounted service can keep the whole writable tree open. Share this budget
-// across processes instead of reserving a copy of every open file per child.
+// The mounted service shares one pool across processes. More inodes do not
+// require more simultaneous open descriptions.
 const DESCRIPTIONS: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
-    TEMP_FILES + TEMP_DIRS + OPEN_FILES * PROCESS_TABLES
+    MOUNTED_FILES + TEMP_DIRS + OPEN_FILES * PROCESS_TABLES
 } else { HANDLE_SLOTS * PROCESS_TABLES };
 const _: () = assert!(DESCRIPTIONS <= u16::MAX as usize);
 
@@ -2216,4 +2223,18 @@ fn open_description_pool_recycles_after_a_child_drops_its_table() {
     assert!(files.descriptions.iter().all(Option::is_none));
     for _ in 0..count { assert!(files.open(cwd, b"/dev/null", 2) >= 0); }
     assert_eq!(files.open(cwd, b"/dev/null", 2), -24);
+}
+
+#[test]
+fn large_mount_can_add_schema_files_after_initialization() {
+    let Some(root) = extra_mount() else { return; };
+    if !crate::link::channel::LARGE_KERNEL_STACK { return; }
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    for i in 0..320 {
+        let name = format!("{}/metadata-{i}", core::str::from_utf8(root).unwrap());
+        let fd = files.create_temp(cwd, name.as_bytes(), 0xc2, 0o600).unwrap();
+        assert!(fd >= 0, "file {i} returned {fd}");
+        assert_eq!(files.close(fd as u64), 0);
+    }
 }
