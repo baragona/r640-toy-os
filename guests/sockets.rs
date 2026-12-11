@@ -795,7 +795,7 @@ impl<'a> Sockets<'a> {
                 crate::files::Files::owned_stat(&mut self.reply[8..8+copied], 0x800 + index as u64, 0o140000 | mode, 0)
             }
             CHOWN => self.files.chown_directory(body, b as u32, c as u32),
-            CHMOD => self.files.chmod_directory(body, b as u32)
+            CHMOD => self.files.chmod_path(body, b as u32)
                 .unwrap_or_else(|| self.events.unix_chmod(body, b as u32)),
             BIND | LISTEN | ACCEPT | CLOSE | FCNTL | GETSOCKNAME | SETSOCKOPT
                 if crate::link::channel::PREFORK && fd == LISTENER && !owns_listener && !unix_alias && self.events.pipe_inode(fd).is_none() => -9,

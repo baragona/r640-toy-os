@@ -889,10 +889,13 @@ impl Files {
         if self.temporary_index(path).is_none() && !self.temporary_directories.iter().any(|d| d.matches(path)) { return -2; }
         Self::retain_owner(uid, gid)
     }
-    pub fn chmod_directory(&mut self, path: &[u8], mode: u32) -> Option<i64> {
-        mount_for_child(path)?;
-        let directory = self.temporary_directories.iter_mut().find(|d| d.matches(path))?;
-        directory.mode = mode & 0o777;
+    pub fn chmod_path(&mut self, path: &[u8], mode: u32) -> Option<i64> {
+        let key = Self::writable_file_key(path)?;
+        if let Some(index) = self.temporary_index(key) {
+            self.temporary[index].mode = mode & 0o777;
+        } else {
+            self.temporary_directories.iter_mut().find(|d| d.matches(key))?.mode = mode & 0o777;
+        }
         Some(0)
     }
     pub fn mkdir(&mut self, mut path: &[u8], mode: u32) -> i64 {
@@ -1743,7 +1746,7 @@ fn temporary_working_directory_supports_chmod_and_nested_logs() {
     assert_eq!(Node::TmpDir.mode(), 0o41777);
     assert_eq!(files.mkdir(b"/tmp/service/logs", 0o755), -2);
     assert_eq!(files.mkdir(b"/tmp/service", 0o700), 0);
-    assert_eq!(files.chmod_directory(b"/tmp/service", 0o755), Some(0));
+    assert_eq!(files.chmod_path(b"/tmp/service", 0o755), Some(0));
     assert_eq!(files.chown_directory(b"/tmp/service", 65534, u32::MAX), 0);
     assert_eq!(files.chown_directory(b"/tmp/service", 0, 65534), -1);
     assert_eq!(files.chown_directory(b"/tmp/missing", 65534, 65534), -2);

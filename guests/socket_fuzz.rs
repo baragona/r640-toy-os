@@ -680,6 +680,10 @@ fn socket_packets_and_ethernet_frames() {
         for fd in held { assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0); }
         let fd = request(&mut service, 0, [abi::OPENAT, cwd, 0o640, 0xc2], b"./probe").0;
         assert!(fd >= 0, "relative create in tmpfs returned {fd}");
+        assert_eq!(request(&mut service, 0, [abi::CHMOD, 0, 0o644, 0], b"probe").0, 0);
+        let (status, stat) = request(&mut service, 0, [abi::NEWFSTATAT, fd as u64, 0, 0x1000], &[]);
+        assert_eq!(status, 0);
+        assert_eq!(u32::from_le_bytes(stat[24..28].try_into().unwrap()) & 0o777, 0o644);
         if link::channel::WORKER_VMS == 0 {
             let mut copies = Vec::new();
             loop {
