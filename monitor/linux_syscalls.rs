@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 const DUP3: u64 = 292;
 const O_CLOEXEC: u32 = 0x80000;
+const MSG_NOSIGNAL: u64 = 0x4000;
+const MSG_MORE: u64 = 0x8000;
 const MAP_FIXED: u64 = 0x10;
 // Linux ignores this historical loader flag on both private file and anonymous maps.
 pub(super) const MAP_DENYWRITE: u64 = 0x800;
@@ -406,7 +408,7 @@ impl Process {
         }
         // Canonicalize the userspace ABI before package and service dispatch.
         let (nr, a, b, c, option) = match nr {
-            SENDTO if gpr[7] == 0 && gpr[8] == 0 && matches!(gpr[9], 0 | 0x4000) =>
+            SENDTO if gpr[7] == 0 && gpr[8] == 0 && gpr[9] & !(MSG_DONTWAIT | MSG_NOSIGNAL) == 0 =>
                 (WRITE, a, b, c, gpr[9]),
             RECVFROM if gpr[7] == 0 && gpr[8] == 0 && gpr[9] & !(MSG_DONTWAIT | MSG_PEEK) == 0 =>
                 (READ, a, b, c, gpr[9]),
@@ -825,7 +827,7 @@ impl Process {
                 let receive = matches!(nr, READV | RECVMSG);
                 let vectors = (|| {
                     if !message { return Ok((b as usize, c as usize)); }
-                    let allowed = if receive { MSG_DONTWAIT } else { MSG_DONTWAIT | 0x4000 | 0x8000 };
+                    let allowed = if receive { MSG_DONTWAIT } else { MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE };
                     if c & !allowed != 0 { return Err(95); }
                     let mut header = [0; 56];
                     if !ram.user_range(b as usize, header.len(), receive) || !ram.read(b as usize, &mut header) {
@@ -943,10 +945,10 @@ impl Process {
                 if !ram.user_range(b as usize, count, matches!(nr, READ | PREAD | GETDENTS64)) {
                     Some(14)
                 } else {
-                    args[2] = if matches!(gpr[0], RECVFROM | PREAD | PWRITE) {
-                        gpr[9]
-                    } else {
-                        0
+                    args[2] = match gpr[0] {
+                        SENDTO => gpr[9] & MSG_DONTWAIT,
+                        RECVFROM | PREAD | PWRITE => gpr[9],
+                        _ => 0,
                     };
                     if nr == CONNECT {
                         expected = Reply::Connect;
@@ -1103,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn positioned_io_advances_offset_only_for_acknowledged_bytes() {
+    fn io_preserves_send_flags_and_advances_only_acknowledged_bytes() {
         use super::super::channel::{Direction, Endpoint, Role};
         use super::super::memory::{Ept, LinuxPages, STACK_TOP};
         static BANK: MailboxBank = MailboxBank::new();
@@ -1115,6 +1117,25 @@ mod tests {
         let base = STACK_TOP - 4096;
         let data = [0x5au8; LIMIT + 7];
         assert!(MAPPED.write(base, &data));
+        for flags in [MSG_DONTWAIT, MSG_DONTWAIT | MSG_NOSIGNAL] {
+            let mut process = Process::with_mailboxes(0, &BANK);
+            let mut regs = [0; 15];
+            regs[0] = SENDTO;
+            regs[5] = 32;
+            regs[4] = base as u64;
+            regs[3] = 78;
+            regs[9] = flags;
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut packet = [0; HEADER + 78];
+            assert_eq!(service.receive(&mut packet), Received::Message(packet.len()));
+            assert_eq!(word(&packet, 0), Some(WRITE));
+            assert_eq!(word(&packet, 2), Some(MSG_DONTWAIT));
+            assert_eq!(&packet[HEADER..], &data[..78]);
+            assert!(service.send(&(-11i64).to_le_bytes()));
+            let mut result = 0;
+            assert!(process.ready(&MAPPED, &mut result));
+            assert_eq!(result as i64, -11);
+        }
         for (second_reply, expected) in [(7i64, LIMIT + 7), (3, LIMIT + 3), (-28, LIMIT)] {
             let mut process = Process::with_mailboxes(0, &BANK);
             let mut regs = [0; 15];

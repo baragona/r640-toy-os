@@ -131,6 +131,8 @@ fn unix_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [READ, accepted as u64, 0, 1], &[]), (1, b"p".to_vec()));
     // Fill the receive buffer, then let the reader free space for a blocked writer.
     assert_eq!(request(service, 2, [WRITE, client, 0, 256], &[42; 256]).0, 256);
+    // A one-shot nonblocking send must leave the next ordinary write blocking.
+    assert_eq!(request(service, 2, [WRITE, client, MSG_DONTWAIT, 1], &[7]).0, -11);
     let writer = Endpoint { outbound: Direction::SocketCall, own: &link::SOCKET_CALL[2], peer: &link::SOCKET_RETURN[2] };
     let mut pending = [WRITE, client, 0, 1].map(u64::to_le_bytes).concat();
     pending.push(7);

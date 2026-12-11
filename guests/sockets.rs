@@ -1814,7 +1814,7 @@ impl<'a> Sockets<'a> {
         if matches!(nr, OPENAT | READ | WRITE) && result >= 0 && self.files.is_fifo(if nr == OPENAT { result as u64 } else { fd }) {
             self.notified.fill(true);
         }
-        if nr == WRITE && result == -11 && self.events.waits_for_write(fd) {
+        if nr == WRITE && result == -11 && b & MSG_DONTWAIT == 0 && self.events.waits_for_write(fd) {
             self.buffers.save(self.slot, body);
             return self.wait_or_again(false);
         }
