@@ -936,6 +936,11 @@ impl Files {
     }
     pub fn truncate(&mut self, fd: u64, len: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
+        if let Node::Temporary(index) = h.node {
+            if !h.writable() { return -9; }
+            if self.temporary[index].fifo.is_some() || (len as i64) < 0 { return -22; }
+            return self.temporary[index].resize(&mut self.blocks, len as usize).err().unwrap_or(0);
+        }
         let Some(k) = h.node.db_index() else { return -22 };
         if !h.writable() { return -9; }
         let Some(length) = self.db_lengths[k].as_mut() else { return -2 };
@@ -1705,4 +1710,21 @@ fn two_filesystems_can_write_the_same_path_independently() {
         assert_eq!(&data, b"two");
         assert_eq!(second.close(fd), 0);
     }
+}
+
+#[test]
+fn temporary_descriptor_supports_sparse_database_sized_offsets() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    let fd = files.create_temp(u64::from(AT_FDCWD), b"/tmp/sparse", 0x42, 0o600).unwrap() as u64;
+    let end = 1500 * 1024 * 1024;
+    assert_eq!(files.truncate(fd, end), 0);
+    assert_eq!(files.pwrite(fd, end - 1, &[42]), Ok(1));
+    let mut bytes = [1; 2];
+    assert_eq!(files.pread(fd, end - 2, &mut bytes), Ok(2));
+    assert_eq!(bytes, [0, 42]);
+    assert_eq!(files.truncate(fd, end - 1), 0);
+    assert_eq!(files.truncate(fd, end), 0);
+    assert_eq!(files.pread(fd, end - 2, &mut bytes), Ok(2));
+    assert_eq!(bytes, [0, 0]);
 }

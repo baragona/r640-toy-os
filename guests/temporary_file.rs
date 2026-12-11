@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 
-// Allocate file data from a fixed block pool. A PID or password file costs
-// one block, and each inode can still grow to the original 8 KiB limit.
+// Each allocated block belongs to one inode. Holes consume no blocks.
 pub(crate) const BLOCK: usize = 512;
-const FILE_BLOCKS: usize = 8192 / BLOCK;
-const NONE: u8 = u8::MAX;
+const NONE: usize = usize::MAX;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 pub(crate) type Block = [AtomicU8; BLOCK];
 
@@ -13,12 +11,12 @@ pub(crate) type Block = [AtomicU8; BLOCK];
 // zero-filled RAM, so building the socket service never copies it on the stack.
 pub struct Blocks<const N: usize> {
     data: super::FileBacking<[Block; N]>,
-    used: [bool; N],
+    logical: [usize; N],
+    next: [usize; N],
 }
 impl<const N: usize> Blocks<N> {
     pub fn new(data: super::FileBacking<[Block; N]>) -> Self {
-        assert!(N <= NONE as usize);
-        Self { data, used: [false; N] }
+        Self { data, logical: [NONE; N], next: [NONE; N] }
     }
 }
 pub struct TemporaryFile {
@@ -26,13 +24,13 @@ pub struct TemporaryFile {
     name_len: usize,
     pub mode: u32,
     pub fifo: Option<usize>,
-    blocks: [u8; FILE_BLOCKS],
+    head: usize,
     length: usize,
     pub modified: [i64; 2],
 }
 impl TemporaryFile {
     pub const fn empty() -> Self {
-        Self { name: [0; 192], name_len: 0, mode: 0, fifo: None, blocks: [NONE; FILE_BLOCKS], length: 0, modified: [0; 2] }
+        Self { name: [0; 192], name_len: 0, mode: 0, fifo: None, head: NONE, length: 0, modified: [0; 2] }
     }
     pub fn create<const N: usize>(&mut self, pool: &mut Blocks<N>, name: &[u8], mode: u32) -> Result<(), i64> {
         if name.is_empty() || name.len() > self.name.len() { return Err(-36); }
@@ -46,37 +44,95 @@ impl TemporaryFile {
     pub fn name(&self) -> &[u8] { &self.name[..self.name_len] }
     pub fn unlink(&mut self) { self.name_len = 0; }
     pub fn clear_contents<const N: usize>(&mut self, pool: &mut Blocks<N>) {
-        for index in &mut self.blocks {
-            if *index != NONE {
-                pool.used[*index as usize] = false;
-                *index = NONE;
+        self.release_from(pool, 0);
+        self.length = 0;
+    }
+    // Links are ordered by logical block number, so truncation drops a suffix.
+    fn release_from<const N: usize>(&mut self, pool: &mut Blocks<N>, first: usize) {
+        let mut link = &mut self.head;
+        while *link != NONE && pool.logical[*link] < first {
+            link = &mut pool.next[*link];
+        }
+        let mut index = core::mem::replace(link, NONE);
+        while index != NONE {
+            pool.logical[index] = NONE;
+            index = core::mem::replace(&mut pool.next[index], NONE);
+        }
+    }
+    pub fn resize<const N: usize>(&mut self, pool: &mut Blocks<N>, length: usize) -> Result<(), i64> {
+        if length > i64::MAX as usize { return Err(-27); }
+        if length < self.length {
+            self.release_from(pool, length.div_ceil(BLOCK));
+            let tail = length % BLOCK;
+            if tail != 0 {
+                let mut index = self.head;
+                while index != NONE {
+                    if pool.logical[index] == length / BLOCK {
+                        for byte in &pool.data[index][tail..] { byte.store(0, Relaxed); }
+                        break;
+                    }
+                    index = pool.next[index];
+                }
             }
         }
-        self.length = 0;
+        self.length = length;
+        Ok(())
     }
     pub fn len(&self) -> usize { self.length }
     pub fn read<const N: usize>(&self, pool: &Blocks<N>, offset: usize, out: &mut [u8]) -> usize {
         let count = self.length.saturating_sub(offset).min(out.len());
-        for (pos, dest) in (offset..).zip(&mut out[..count]) {
-            let index = self.blocks[pos / BLOCK];
-            *dest = if index == NONE { 0 } else { pool.data[index as usize][pos % BLOCK].load(Relaxed) };
+        let mut index = self.head;
+        let mut copied = 0;
+        while copied < count {
+            let pos = offset + copied;
+            let logical = pos / BLOCK;
+            while index != NONE && pool.logical[index] < logical { index = pool.next[index]; }
+            let within = pos % BLOCK;
+            let n = (BLOCK - within).min(count - copied);
+            let dest = &mut out[copied..copied+n];
+            if index != NONE && pool.logical[index] == logical {
+                for (dst, src) in dest.iter_mut().zip(&pool.data[index][within..]) { *dst = src.load(Relaxed); }
+            } else { dest.fill(0); }
+            copied += n;
         }
         count
     }
     pub fn write<const N: usize>(&mut self, pool: &mut Blocks<N>, start: usize, data: &[u8]) -> Result<(), i64> {
         if data.is_empty() { return Ok(()); }
-        let end = start.checked_add(data.len()).filter(|&n| n <= FILE_BLOCKS * BLOCK).ok_or(-27)?;
-        let touched = &mut self.blocks[start / BLOCK..end.div_ceil(BLOCK)];
-        let needed = touched.iter().filter(|&&index| index == NONE).count();
-        if needed > pool.used.iter().filter(|&&used| !used).count() { return Err(-28); }
-        for index in touched.iter_mut().filter(|index| **index == NONE) {
-            let free = pool.used.iter().position(|&used| !used).ok_or(-28)?;
-            *index = u8::try_from(free).map_err(|_| -28)?;
-            pool.used[free] = true;
-            for byte in &pool.data[free] { byte.store(0, Relaxed); }
+        let end = start.checked_add(data.len()).filter(|&n| n <= i64::MAX as usize).ok_or(-27)?;
+        let range = start / BLOCK..end.div_ceil(BLOCK);
+        let mut needed = range.len();
+        let mut index = self.head;
+        while index != NONE && pool.logical[index] < range.end {
+            if range.contains(&pool.logical[index]) { needed -= 1; }
+            index = pool.next[index];
         }
-        for (pos, &byte) in (start..end).zip(data) {
-            pool.data[self.blocks[pos / BLOCK] as usize][pos % BLOCK].store(byte, Relaxed);
+        if needed > pool.logical.iter().filter(|&&n| n == NONE).count() { return Err(-28); }
+
+        let mut previous = NONE;
+        let mut current = self.head;
+        while current != NONE && pool.logical[current] < range.start {
+            previous = current;
+            current = pool.next[current];
+        }
+        let mut free = 0;
+        for logical in range {
+            if current == NONE || pool.logical[current] != logical {
+                while pool.logical[free] != NONE { free += 1; }
+                pool.logical[free] = logical;
+                pool.next[free] = current;
+                if previous == NONE { self.head = free; } else { pool.next[previous] = free; }
+                current = free;
+                for byte in &pool.data[current] { byte.store(0, Relaxed); }
+            }
+            let base = logical * BLOCK;
+            let begin = start.max(base);
+            let limit = end.min(base + BLOCK);
+            for (dst, src) in pool.data[current][begin-base..limit-base].iter().zip(&data[begin-start..limit-start]) {
+                dst.store(*src, Relaxed);
+            }
+            previous = current;
+            current = pool.next[current];
         }
         self.length = self.length.max(end);
         Ok(())
@@ -100,4 +156,36 @@ fn pool_exhaustion_is_atomic_and_reused_blocks_hide_old_contents() {
     assert_eq!(result[5], 4);
     assert!(result[6..BLOCK].iter().all(|&n| n == 0));
     assert_eq!(result[BLOCK], 1);
+}
+
+#[test]
+fn truncate_releases_blocks_and_regrowth_reads_zeroes() {
+    let mut pool = Blocks::<2>::new(Box::new([const { [const { AtomicU8::new(0) }; BLOCK] }; 2]));
+    let mut file = TemporaryFile::empty();
+    file.write(&mut pool, 0, &[7; BLOCK * 2]).unwrap();
+    file.resize(&mut pool, 1).unwrap();
+    let mut other = TemporaryFile::empty();
+    other.write(&mut pool, 0, &[9; BLOCK]).unwrap();
+    file.resize(&mut pool, BLOCK * 2).unwrap();
+    let mut bytes = [1; BLOCK * 2];
+    assert_eq!(file.read(&pool, 0, &mut bytes), bytes.len());
+    assert_eq!(bytes[0], 7);
+    assert!(bytes[1..].iter().all(|&b| b == 0));
+    assert_eq!(file.resize(&mut pool, usize::MAX), Err(-27));
+    assert_eq!(file.len(), bytes.len());
+}
+
+#[test]
+fn sparse_writes_in_reverse_order_preserve_holes() {
+    let mut pool = Blocks::<2>::new(Box::new([const { [const { AtomicU8::new(0) }; BLOCK] }; 2]));
+    let mut file = TemporaryFile::empty();
+    let offset = 1500 * 1024 * 1024 - 1;
+    file.write(&mut pool, offset, &[9]).unwrap();
+    file.write(&mut pool, 0, &[7]).unwrap();
+    let mut bytes = [1; 2];
+    assert_eq!(file.read(&pool, offset - 1, &mut bytes), 2);
+    assert_eq!(bytes, [0, 9]);
+    assert_eq!(file.write(&mut pool, BLOCK, &[3]), Err(-28));
+    assert_eq!(file.read(&pool, 0, &mut bytes), 2);
+    assert_eq!(bytes, [7, 0]);
 }
