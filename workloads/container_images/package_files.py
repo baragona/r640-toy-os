@@ -12,13 +12,30 @@ import tempfile
 from image_files import ImageFiles
 
 
-def package(bundle, destination, paths):
+def write_launch_vector(path, items):
+    if any(not isinstance(item, str) or any(c in item for c in "\r\n\0") for item in items):
+        raise ValueError("launch argument or environment entry cannot be encoded as one line")
+    path.write_bytes(b"".join(item.encode() + b"\n" for item in items))
+
+
+def package(bundle, destination, paths, executable=None, argv=None):
     if destination.exists():
         raise FileExistsError(destination)
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp, tarfile.open(bundle / "rootfs.tar") as tar:
         fs = ImageFiles(tar)
         out = Path(tmp) / "payload"
         out.mkdir(mode=0o700)
+        config = json.loads((bundle / "launch.json").read_text())
+        if executable is not None:
+            if executable not in paths or not Path(executable).is_absolute():
+                raise ValueError("executable must be an absolute guest path included in the package")
+            program = Path(executable).name
+            if program in {"files.list", "working-directory", "content.tmp"} or (
+                    len(program) == 64 and all(c in "0123456789abcdef" for c in program)):
+                raise ValueError("executable name collides with package metadata")
+            command = config["argv"] if argv is None else argv
+            if not command or not command[0]:
+                raise ValueError("empty launch command")
         with (out / "files.list").open("w") as manifest:
             for path in sorted(set(paths)):
                 if any(char.isspace() for char in path):
@@ -28,8 +45,14 @@ def package(bundle, destination, paths):
                 with (out / "content.tmp").open("rb") as content:
                     digest = hashlib.file_digest(content, "sha256").hexdigest()
                 (out / "content.tmp").replace(out / digest)
+                if path == executable:
+                    program_digest = digest
                 manifest.write(f"{path} {digest}\n")
-        cwd = json.loads((bundle / "launch.json").read_text())["cwd"]
+        if executable is not None:
+            (out / program).hardlink_to(out / program_digest)
+            write_launch_vector(out / (program + ".argv"), command)
+            write_launch_vector(out / (program + ".env"), config["env"])
+        cwd = config["cwd"]
         (out / "working-directory").write_text(cwd)
         out.rename(destination)
 
@@ -39,5 +62,9 @@ if __name__ == "__main__":
     parser.add_argument("bundle", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("paths", nargs="+")
+    parser.add_argument("--executable", help="absolute guest executable to embed for launch")
+    parser.add_argument("--argv", nargs=argparse.REMAINDER, help="override image argv, including argv[0]")
     args = parser.parse_args()
-    package(args.bundle, args.destination, args.paths)
+    if args.argv is not None and not args.executable:
+        parser.error("--argv requires --executable")
+    package(args.bundle, args.destination, args.paths, args.executable, args.argv)
