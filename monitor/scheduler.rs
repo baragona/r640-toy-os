@@ -582,7 +582,18 @@ const DEVICE_SLOT: usize = MAILBOX_BASE + channel::SOCKET_ENDPOINTS;
 const MEMORY_BASE: usize = DEVICE_SLOT + 1;
 const _: () = assert!(MEMORY_BASE + memory::MEMORY_BANKS <= super::allocation::EXTRA_REPLIES);
 const _: () = assert!(channel::WORKER_VMS == 0 || super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS - 4 <= super::resource_manager_calls::WORKER_SCHEDULE as usize);
-const MANAGER_HANDLES: usize = if channel::WORKER_VMS == 0 { super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS - 4 } else { super::resource_manager_calls::WORKER_SCHEDULE as usize + 2 * channel::WORKER_VMS };
+const CONTAINER_BASE: usize = if channel::WORKER_VMS == 0 { super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS - 4 } else { super::resource_manager_calls::WORKER_SCHEDULE as usize + 2 * channel::WORKER_VMS };
+const MANAGER_HANDLES: usize = CONTAINER_BASE + VM_COUNT;
+const _: () = assert!(MANAGER_HANDLES <= 256);
+// An assigned process VM keeps its owner across fork, exec and VM-slot reuse.
+static CONTAINER_OWNER: [core::sync::atomic::AtomicUsize; VM_COUNT] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; VM_COUNT];
+fn same_container(source: usize, destination: usize) -> bool {
+    use core::sync::atomic::Ordering::Acquire;
+    let owner = CONTAINER_OWNER[source].load(Acquire);
+    owner != 0 && owner == CONTAINER_OWNER[destination].load(Acquire)
+}
+
 struct Manager { banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MANAGER_HANDLES }> }
 static MANAGER: super::lock::Lock<Manager> =
     super::lock::Lock::new(Manager { banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
@@ -675,7 +686,7 @@ impl Manager {
                 // The grant bounds the slot within its VM. Retired VMCS backing stays reserved.
                 let primary = slot == 0;
                 let eligible = if primary {
-                    (!ROLES[vm].linux_abi() || self.banks[vm].is_some()) && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
+                    (!ROLES[vm].linux_abi() || (self.banks[vm].is_some() && CONTAINER_OWNER[vm].load(Relaxed) != 0)) && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
                 } else { self.created[QUEUE_BASES[vm]] };
                 if !eligible || *self.created.get(id)? {
                     u32::MAX
@@ -743,6 +754,28 @@ impl Manager {
                 let (handle, reply) = self.authority.mailbox_handles(value as usize);
                 secondary_result = reply;
                 handle
+            }
+            None if op == CREATE_CONTAINER => {
+                match self.authority.get(u64::from(value)) {
+                    Some(Right::Namespace(vm)) if ROLES[vm].linux_abi() && !self.created[QUEUE_BASES[vm]]
+                        && CONTAINER_OWNER[vm].load(Relaxed) == 0 => {
+                        let handle = CONTAINER_BASE + vm;
+                        self.authority.install(handle, Right::Container(vm)).map_or(u32::MAX, |()| {
+                            CONTAINER_OWNER[vm].store(vm + 1, core::sync::atomic::Ordering::Release);
+                            handle as u32
+                        })
+                    }
+                    _ => u32::MAX,
+                }
+            }
+            None if op & !255 == ATTACH_PROCESS_VM => {
+                match (self.authority.get(u64::from(op & 255)), self.authority.get(u64::from(value))) {
+                    (Some(Right::Container(owner)), Some(Right::Namespace(vm)))
+                        if ROLES[vm].linux_abi() && !self.created[QUEUE_BASES[vm]] =>
+                        CONTAINER_OWNER[vm].compare_exchange(0, owner + 1, core::sync::atomic::Ordering::AcqRel,
+                            Relaxed).map_or(u32::MAX, |_| 0),
+                    _ => u32::MAX,
+                }
             }
             None if op == FREE_MEMORY_BANK && value == 0 => self.authority.free_bank().unwrap_or(u32::MAX),
             None if matches!(op & !255, ASSIGN_MEMORY | CANCEL_MEMORY) => {
@@ -1232,7 +1265,7 @@ fn step(
                                 Some(true)
                             });
                         }
-                        if started || VFORK_PARENT.compare_exchange(NO_VFORK_PARENT, FORK_EXEC_OWNER,
+                        if !same_container(vm_index(id), 0) || started || VFORK_PARENT.compare_exchange(NO_VFORK_PARENT, FORK_EXEC_OWNER,
                             core::sync::atomic::Ordering::AcqRel, Relaxed).is_err() {
                             cpu.regs.gpr[0] = (-11i64) as u64;
                             return Some(true);
@@ -1257,7 +1290,7 @@ fn step(
                         return Some(true);
                     }
                     if nr == 59 && channel::EXEC_CHILD && group.vfork_active() {
-                        let result = if started { Err(11) } else {
+                        let result = if started || !same_container(vm_index(id), 0) { Err(11) } else {
                             let mut ids = [0; 8];
                             ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
                             exec_arguments::prepare(ram, &RAM[0], channel::EXEC_CHILD_PATH.as_bytes(), arg as usize,
@@ -1299,6 +1332,7 @@ fn step(
                         || role == Role::ForkChild && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) || matches!(role, Role::Worker(_))) {
                     let mut result = (-11i64) as u64;
                     for (worker, destination) in WORKER_THREADS.iter().enumerate() {
+                        if !same_container(vm_index(id), ORIGINAL_VMS + worker) { continue; }
                         let owner = &PROCESS_PARENTS[worker];
                         if owner.compare_exchange(0, vm_index(id) + 1, core::sync::atomic::Ordering::AcqRel,
                             core::sync::atomic::Ordering::Relaxed).is_err() { continue; }
@@ -1330,7 +1364,7 @@ fn step(
                 if PREFORK && matches!(role, Role::Linux | Role::ExecChild) && nr == 56 && arg == 0x0120_0011 && cpu.regs.gpr[4] == 0 {
                     let nested = role == Role::ExecChild;
                     let owner = VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire);
-                    let ret = if (nested && owner != FORK_EXEC_OWNER) || (!nested && owner == FORK_EXEC_OWNER)
+                    let ret = if !same_container(vm_index(id), 3) || (nested && owner != FORK_EXEC_OWNER) || (!nested && owner == FORK_EXEC_OWNER)
                         || NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
                         (-11i64) as u64
                     } else {

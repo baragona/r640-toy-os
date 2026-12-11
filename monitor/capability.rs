@@ -8,6 +8,7 @@ pub enum Right {
     Signal(usize),
     Retire(usize),
     Namespace(usize),
+    Container(usize),
     Page { vm: usize, index: usize },
     Mailbox(usize),
     Reply { mailbox: usize, vcpu: usize },

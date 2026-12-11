@@ -107,6 +107,22 @@ pub fn run() -> ! {
         let operand = abi::PAGE_BASE << 8 | 1;
         assert_eq!(__cpuid_count(abi::GRANT + namespace(0), operand).eax, 0);
     }
+    let container = __cpuid_count(abi::CREATE_CONTAINER, namespace(4)).eax;
+    assert_ne!(container, u32::MAX);
+    #[cfg(linux_diagnostic)]
+    {
+        assert_eq!(__cpuid_count(abi::CREATE_CONTAINER, namespace(4)).eax, u32::MAX);
+        assert_eq!(__cpuid_count(abi::ATTACH_PROCESS_VM + container, namespace(4)).eax, u32::MAX);
+        assert_eq!(__cpuid_count(abi::ATTACH_PROCESS_VM + container, namespace(2)).eax, u32::MAX);
+    }
+    let attach = |schedule| {
+        assert_eq!(__cpuid_count(abi::ATTACH_PROCESS_VM + container, namespace(schedule)).eax, 0);
+    };
+    if sql_test || exec { attach(0); }
+    if shell || sql_test || fork_child { attach(3); }
+    for worker in 0..crate::link::channel::WORKER_VMS {
+        attach(abi::WORKER_SCHEDULE + worker as u32);
+    }
     // Assign each Linux instance a distinct bank before creating any vCPUs.
     // All banks start unowned. A successful transfer consumes the bank handle.
     #[cfg(linux_diagnostic)]

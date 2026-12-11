@@ -54,3 +54,8 @@ pub const CANCEL_MEMORY: u32 = 0x4000_8b00;
 
 // Worker schedule handles occupy a separate range from the five original namespaces.
 pub const WORKER_SCHEDULE: u32 = 160;
+
+// CREATE_CONTAINER takes the initial VM namespace; ATTACH_PROCESS_VM takes
+// the returned container handle and another unstarted VM namespace.
+pub const CREATE_CONTAINER: u32 = 0x4000_9100;
+pub const ATTACH_PROCESS_VM: u32 = 0x4000_9200;
