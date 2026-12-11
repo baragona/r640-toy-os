@@ -1319,13 +1319,13 @@ impl<'a> Sockets<'a> {
             WRITE if fd >= crate::files::FILE_FD && c == body.len() as u64 => {
                 self.files.write(fd, body).map_or_else(|e| e, |n| n as i64)
             }
-            READLINK => crate::files::Files::readlink(body),
+            READLINK => self.files.readlink(body),
             UTIMENSAT => self.files.update_file_time(fd, body),
             UMASK => self.files.umask(fd as u32),
             LSEEK => {
                 let slots = &packages;
                 if let Some((index, pos)) = slots.lookup(fd) {
-                    match crate::files::Files::package_seek_position(index, pos, b as i64, c) {
+                    match self.files.package_seek_position(index, pos, b as i64, c) {
                         Ok(end) if slots.reposition(fd, index, pos, end).is_some() => i64::from(end),
                         Ok(_) => -11,
                         Err(err) => err,
@@ -1344,7 +1344,7 @@ impl<'a> Sockets<'a> {
                 return None;
             }
             OPENAT => match process_maps_open(self.process_id(process), fd, body, c)
-                .or_else(|| crate::files::Files::package_open(fd, body, c)) {
+                .or_else(|| self.files.package_open(fd, body, c)) {
                 Some(Ok(index)) => packages.open(index).map_or(-24, |fd| {
                     let bit = 1u8 << (fd - crate::link::channel::PACKAGE_FD);
                     if c & 0x80000 != 0 {
@@ -1362,7 +1362,7 @@ impl<'a> Sockets<'a> {
                 let ret = match packages.lookup(fd) {
                     Some((index, _)) if body.is_empty() && c == 0x1000 => {
                         if index == crate::link::channel::PROC_MAPS_INDEX { crate::files::Files::process_maps_stat(out) }
-                        else { crate::files::Files::package_stat(index as u64, out) }
+                        else { self.files.package_stat(index as u64, out) }
                     }
                     Some(_) => -22,
                     None if body.is_empty() && c == 0x1000 && ((crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) || self.events.pipe_inode(fd).is_some()) =>

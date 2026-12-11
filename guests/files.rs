@@ -228,7 +228,15 @@ const DIR_HANDLES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else {
 pub const DIR_FDS: core::ops::Range<u64> = crate::events::FD_LIMIT..crate::events::FD_LIMIT + DIR_HANDLES as u64;
 const HANDLE_SLOTS: usize = OPEN_FILES + DIR_HANDLES + 3; // Standard streams can be redirected to files.
 
+#[derive(Clone, Copy)]
+pub struct ImageDirectory {
+    pub files: &'static [(&'static str, u64)],
+    pub tree: &'static [(&'static str, usize)],
+    pub cwd: &'static [u8],
+}
+
 pub struct Files {
+    image: ImageDirectory,
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
     handles: [[Option<Open>; HANDLE_SLOTS]; PROCESS_TABLES],
     process: usize,
@@ -262,7 +270,14 @@ fn random_word() -> Option<[u8; 8]> {
 
 impl Files {
     pub fn new() -> Self {
+        Self::for_image(ImageDirectory {
+            files: package::PACKAGE_META, tree: package::PACKAGE_TREE, cwd: package::WORKING_DIRECTORY,
+        })
+    }
+
+    pub fn for_image(image: ImageDirectory) -> Self {
         Self {
+            image,
             temporary_directories: [TemporaryDirectory { name: [0; 108], length: 0, mode: 0 }; TEMP_DIRS],
             handles: [[None; HANDLE_SLOTS]; PROCESS_TABLES],
             process: 0,
@@ -270,7 +285,7 @@ impl Files {
             pipes: [const { named_pipe::NamedPipe::new() }; NAMED_PIPES],
             temporary: [const { temporary_file::TemporaryFile::empty() }; TEMP_FILES],
             masks: [0o022; PROCESS_TABLES],
-            directories: [package::WORKING_DIRECTORY; PROCESS_TABLES],
+            directories: [image.cwd; PROCESS_TABLES],
             pid: [0; 32],
             pid_len: 0,
             db_lengths: [None; 2],
@@ -296,7 +311,7 @@ impl Files {
         self.directories[self.process]
     }
 
-    fn directory_named(path: &[u8]) -> Result<&'static [u8], i64> {
+    fn directory_named(&self, path: &[u8]) -> Result<&'static [u8], i64> {
         match Node::lookup(path) {
             Some(Node::Root) => Ok(b"/"),
             Some(Node::TmpDir) => Ok(b"/tmp"),
@@ -305,9 +320,9 @@ impl Files {
             Some(Node::Lib) => Ok(b"/lib"),
             Some(_) => Err(-20), // ENOTDIR
             None => {
-                if let Some(i) = Self::packaged_child(path) {
-                    Ok(&package::PACKAGE_TREE[i].0.as_bytes()[..path.len()])
-                } else if package::PACKAGE_META.iter().any(|(name, _)| name.as_bytes() == path) {
+                if let Some(i) = self.packaged_child(path) {
+                    Ok(&self.image.tree[i].0.as_bytes()[..path.len()])
+                } else if self.image.files.iter().any(|(name, _)| name.as_bytes() == path) {
                     Err(-20)
                 } else { Err(-2) }
             }
@@ -333,7 +348,7 @@ impl Files {
                     scratch[..prefix].copy_from_slice(&dir[..prefix]);
                     scratch[prefix] = b'/';
                     scratch[prefix + 1..end].copy_from_slice(name);
-                    dir = match Self::directory_named(&scratch[..end]) {
+                    dir = match self.directory_named(&scratch[..end]) {
                         Ok(dir) => dir,
                         Err(e) => return e,
                     };
@@ -395,7 +410,7 @@ impl Files {
         let parent = &path[..index];
         parent == b"/tmp" || parent.strip_prefix(b"/tmp/").is_some_and(|name|
             self.temporary_directories.iter().any(|d| d.matches(name))
-                || Self::package_directory(parent).is_some())
+                || self.package_directory(parent).is_some())
     }
 
     fn fifo_peers(&self, inode: usize) -> [bool; 2] {
@@ -516,10 +531,10 @@ impl Files {
             return -2;
         }
         let mut scratch = [0; 256];
-        let normalized = Self::package_path(path, &mut scratch).unwrap_or(path);
+        let normalized = self.package_path(path, &mut scratch).unwrap_or(path);
         let runtime_dir = normalized.strip_suffix(b"/").unwrap_or(normalized).strip_prefix(b"/tmp/").and_then(|name|
             self.temporary_directories.iter().position(|d| d.matches(name))).map(Node::RuntimeDirectory);
-        let Some(node) = runtime_dir.or_else(|| Node::lookup(path)).or_else(|| Self::package_directory(normalized)) else {
+        let Some(node) = runtime_dir.or_else(|| Node::lookup(path)).or_else(|| self.package_directory(normalized)) else {
             return -2;
         };
         // These virtual files cannot become a controlling terminal, so O_NOCTTY is a no-op.
@@ -787,7 +802,7 @@ impl Files {
         Some(0)
     }
     pub fn mkdir(&mut self, path: &[u8], mode: u32) -> i64 {
-        if Node::lookup(path).is_some() || Self::packaged_child(path).is_some() { return -17; }
+        if Node::lookup(path).is_some() || self.packaged_child(path).is_some() { return -17; }
         let Some(name) = path.strip_prefix(b"/tmp/") else { return -30; };
         if name.is_empty() || matches!(name, b"." | b"..") { return -17; }
         if name.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b".."))
@@ -804,12 +819,12 @@ impl Files {
         d.mode = mode & !self.masks[self.process] & 0o777;
         0
     }
-    pub fn readlink(path: &[u8]) -> i64 {
+    pub fn readlink(&self, path: &[u8]) -> i64 {
         // A packaged executable is a regular file even when several names
         // refer to the same bytes. CPython checks this while resolving argv[0].
         if path == b"/python" || Node::lookup(path).is_some()
-            || Self::package_open(u64::from(AT_FDCWD), path, 0).is_some()
-            || Self::package_directory(path).is_some() {
+            || self.package_open(u64::from(AT_FDCWD), path, 0).is_some()
+            || self.package_directory(path).is_some() {
             -22
         } else {
             -2
@@ -886,7 +901,7 @@ impl Files {
         self.select_process(process)?;
         self.drop_process_files();
         self.masks[process] = 0o022;
-        self.directories[process] = package::WORKING_DIRECTORY;
+        self.directories[process] = self.image.cwd;
         Some(())
     }
     fn release_database_locks(&mut self, process: usize) {
@@ -922,7 +937,7 @@ impl Files {
         if self.temporary_directories.iter().any(|d| below(&d.name[..d.length], name))
             || self.temporary.iter().any(|f| below(f.name(), path))
             || events.named_paths().any(|(_, child)| below(child, path))
-            || Self::packaged_child(path).is_some() { return -39; }
+            || self.packaged_child(path).is_some() { return -39; }
         self.temporary_directories[index].length = 0;
         0
     }
@@ -1048,12 +1063,12 @@ impl Files {
         };
         let mut used = 0;
         let directory: Option<&[u8]> = match h.node {
-            Node::PackageDirectory(i, len) => Some(&package::PACKAGE_TREE[i].0.as_bytes()[..len]),
+            Node::PackageDirectory(i, len) => Some(&self.image.tree[i].0.as_bytes()[..len]),
             Node::Root => Some(b""), Node::Www => Some(b"/www"), Node::Lib => Some(b"/lib"),
             _ => None,
         };
         let mut last_dir = None;
-        let packaged = package::PACKAGE_TREE.iter().enumerate().filter_map(|(i, (path, file_index))| {
+        let packaged = self.image.tree.iter().enumerate().filter_map(|(i, (path, file_index))| {
             let prefix = directory?;
             let rest = path.as_bytes().strip_prefix(prefix)?.strip_prefix(b"/")?;
             if rest.is_empty() { return None; }
@@ -1068,7 +1083,7 @@ impl Files {
         });
         let dots = directory.into_iter().filter(|_| matches!(h.node, Node::PackageDirectory(..)))
             .flat_map(|path| {
-                let parent = path.iter().rposition(|&b| b == b'/').and_then(|end| Self::package_directory(&path[..end])).unwrap_or(Node::Root);
+                let parent = path.iter().rposition(|&b| b == b'/').and_then(|end| self.package_directory(&path[..end])).unwrap_or(Node::Root);
                 [(b".".as_slice(), h.node.inode(), 4), (b"..".as_slice(), parent.inode(), 4)]
             });
         let entries = children.iter().map(|&(node, name)| (name, node.inode(),
@@ -1094,28 +1109,28 @@ impl Files {
         entry[19..19 + name.len()].copy_from_slice(name);
         Some(len)
     }
-    fn package_directory(path: &[u8]) -> Option<Node> {
+    fn package_directory(&self, path: &[u8]) -> Option<Node> {
         let directory = path.strip_suffix(b"/").unwrap_or(path);
         if directory.is_empty() { return None; }
-        Self::packaged_child(directory).map(|i| Node::PackageDirectory(i, directory.len()))
+        self.packaged_child(directory).map(|i| Node::PackageDirectory(i, directory.len()))
     }
 
-    fn packaged_child(directory: &[u8]) -> Option<usize> {
-        package::PACKAGE_TREE.iter().position(|(name, _)| {
+    fn packaged_child(&self, directory: &[u8]) -> Option<usize> {
+        self.image.tree.iter().position(|(name, _)| {
             name.as_bytes().strip_prefix(directory).is_some_and(|suffix| suffix.starts_with(b"/"))
         })
     }
 
     // ELF libraries frequently use $ORIGIN/../lib. Walk only the immutable
     // package namespace; an absent component or regular file cannot be traversed.
-    fn package_path<'a>(path: &'a [u8], scratch: &'a mut [u8; 256]) -> Option<&'a [u8]> {
+    fn package_path<'a>(&self, path: &'a [u8], scratch: &'a mut [u8; 256]) -> Option<&'a [u8]> {
         if !path.starts_with(b"/") || path.len() >= scratch.len() { return None; }
         if !path.windows(2).any(|w| matches!(w, b"/." | b"//")) { return Some(path); }
         let mut end = 0;
         for component in path.split(|&c| c == b'/').filter(|part| !part.is_empty()) {
             match component {
                 b"." | b".." => {
-                    if end != 0 && Self::packaged_child(&scratch[..end]).is_none() { return None; }
+                    if end != 0 && self.packaged_child(&scratch[..end]).is_none() { return None; }
                     if component == b".." {
                         end = scratch[..end].iter().rposition(|&c| c == b'/').unwrap_or(0);
                     }
@@ -1138,17 +1153,17 @@ impl Files {
     pub fn stat(&self, dir: u64, path: &[u8], flags: u64, out: &mut [u8]) -> i64 {
         let mut scratch = [0; 256];
         if let Some(path) = (dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100))
-            .then(|| Self::package_path(path, &mut scratch)).flatten() {
+            .then(|| self.package_path(path, &mut scratch)).flatten() {
             if let Some((index, d)) = path.strip_prefix(b"/tmp/").and_then(|name|
                 self.temporary_directories.iter().enumerate().find(|(_, d)| d.matches(name))) {
                 return Self::owned_stat(out, 0x400 + index as u64, 0o040000 | d.mode, 0);
             }
-            if let Some(index) = package::PACKAGE_META.iter().position(|(name, _)| name.as_bytes() == path) {
-                return Self::package_stat(index as u64, out);
+            if let Some(index) = self.image.files.iter().position(|(name, _)| name.as_bytes() == path) {
+                return self.package_stat(index as u64, out);
             }
             let directory = path.strip_suffix(b"/").unwrap_or(path);
             if !directory.is_empty() && Node::lookup(path).is_none() {
-                if let Some(node) = Self::package_directory(directory) {
+                if let Some(node) = self.package_directory(directory) {
                     return Self::write_stat(out, 4, node.inode(), 0o40555, 0);
                 }
             }
@@ -1201,21 +1216,21 @@ impl Files {
         Self::write_stat(out, 0, inode, mode, len)
     }
 
-    pub fn package_open(dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
+    pub fn package_open(&self, dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
         if dir as u32 != AT_FDCWD { return None; }
         let mut scratch = [0; 256];
-        let path = Self::package_path(path, &mut scratch)?;
-        let index = package::PACKAGE_META.iter().position(|(name, _)| name.as_bytes() == path)?;
+        let path = self.package_path(path, &mut scratch)?;
+        let index = self.image.files.iter().position(|(name, _)| name.as_bytes() == path)?;
         // Every packaged entry is a regular file, so O_NOFOLLOW is satisfied.
         const READ_ONLY_FLAGS: u64 = 0x80000 | 0x20000 | 0x8000 | 0x800; // CLOEXEC | NOFOLLOW | LARGEFILE | NONBLOCK
         Some(if flags & !READ_ONLY_FLAGS == 0 { Ok(index as u64) } else { Err(-13) })
     }
 
-    pub fn package_seek_position(index: usize, pos: u32, offset: i64, whence: u64) -> Result<u32, i64> {
+    pub fn package_seek_position(&self, index: usize, pos: u32, offset: i64, whence: u64) -> Result<u32, i64> {
         let base = match whence {
             0 => 0,
             1 => i64::from(pos),
-            2 => i64::try_from(package::PACKAGE_META.get(index).ok_or(-9)?.1).map_err(|_| -75)?,
+            2 => i64::try_from(self.image.files.get(index).ok_or(-9)?.1).map_err(|_| -75)?,
             _ => return Err(-22),
         };
         let next = base.checked_add(offset).ok_or(-75)?;
@@ -1229,8 +1244,8 @@ impl Files {
 
     pub fn process_maps_stat(out: &mut [u8]) -> i64 { Self::write_stat(out, 5, 1, 0o100444, 0) }
 
-    pub fn package_stat(index: u64, out: &mut [u8]) -> i64 {
-        let Some(&(path, len)) = package::PACKAGE_META.get(index as usize) else { return -9; };
+    pub fn package_stat(&self, index: u64, out: &mut [u8]) -> i64 {
+        let Some(&(path, len)) = self.image.files.get(index as usize) else { return -9; };
         let executable = crate::link::channel::WORKER_VMS != 0
             && crate::link::channel::WORKER_PROGRAMS.iter().any(|&(name, _)| name == path);
         Self::write_stat(out, 2, index + 1, if executable { 0o100555 } else { 0o100444 }, len)
@@ -1257,19 +1272,20 @@ impl Files {
 
 #[test]
 fn packaged_stat_preserves_the_linux_record_layout() {
+    let files = Files::new();
     let mut record = [0xff; 144];
-    assert_eq!(Files::readlink(b""), -2);
+    assert_eq!(files.readlink(b""), -2);
     for (index, (_, data)) in package::FILES.iter().enumerate() {
         let name = package::FILES[index].0.as_bytes();
-        assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 0x80000), Some(Ok(index as u64)));
+        assert_eq!(files.package_open(u64::from(AT_FDCWD), name, 0x80000), Some(Ok(index as u64)));
         // Ruby opens its script with O_RDONLY | O_CLOEXEC | O_NONBLOCK.
-        assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 0xa0000), Some(Ok(index as u64)));
-        assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 0x80800), Some(Ok(index as u64)));
-        assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 0x80802), Some(Err(-13)));
-        assert_eq!(Files::package_open(u64::from(AT_FDCWD), name, 2), Some(Err(-13)));
-        assert_eq!(Files::package_open(3, name, 0), None);
-        assert_eq!(Files::readlink(name), -22);
-        assert_eq!(Files::package_stat(index as u64, &mut record), 0);
+        assert_eq!(files.package_open(u64::from(AT_FDCWD), name, 0xa0000), Some(Ok(index as u64)));
+        assert_eq!(files.package_open(u64::from(AT_FDCWD), name, 0x80800), Some(Ok(index as u64)));
+        assert_eq!(files.package_open(u64::from(AT_FDCWD), name, 0x80802), Some(Err(-13)));
+        assert_eq!(files.package_open(u64::from(AT_FDCWD), name, 2), Some(Err(-13)));
+        assert_eq!(files.package_open(3, name, 0), None);
+        assert_eq!(files.readlink(name), -22);
+        assert_eq!(files.package_stat(index as u64, &mut record), 0);
         let mut expected = [0u8; 144];
         expected[..8].copy_from_slice(&2u64.to_le_bytes());
         expected[8..16].copy_from_slice(&(index as u64 + 1).to_le_bytes());
@@ -1281,16 +1297,17 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         expected[56..64].copy_from_slice(&4096u64.to_le_bytes());
         assert_eq!(record, expected);
         let end = u32::try_from(data.len()).unwrap();
-        assert_eq!(Files::package_seek_position(index, 0, 0, 2), Ok(end));
-        assert_eq!(Files::package_seek_position(index, 4, -3, 1), Ok(1));
-        assert_eq!(Files::package_seek_position(index, 0, -1, 0), Err(-22));
-        assert_eq!(Files::package_seek_position(index, u32::MAX, 1, 1), Err(-75));
+        assert_eq!(files.package_seek_position(index, 0, 0, 2), Ok(end));
+        assert_eq!(files.package_seek_position(index, 4, -3, 1), Ok(1));
+        assert_eq!(files.package_seek_position(index, 0, -1, 0), Err(-22));
+        assert_eq!(files.package_seek_position(index, u32::MAX, 1, 1), Err(-75));
     }
-    assert_eq!(Files::package_stat(package::FILES.len() as u64, &mut record), -9);
+    assert_eq!(files.package_stat(package::FILES.len() as u64, &mut record), -9);
 }
 
 #[test]
 fn stat_reports_implicit_packaged_directories_at_component_boundaries() {
+    let mut files = Files::new();
     let Some((path, _)) = package::PACKAGE_META.iter().find(|(p, _)| {
         p.rsplit_once('/').is_some_and(|(parent, _)| parent.len() > 1 && Node::lookup(parent.as_bytes()).is_none())
     }) else { return };
@@ -1298,11 +1315,10 @@ fn stat_reports_implicit_packaged_directories_at_component_boundaries() {
     let back = parent.rsplit('/').next().unwrap();
     let rpath = format!("{parent}/../{back}/{leaf}");
     let cwd = u64::from(AT_FDCWD);
-    assert_eq!(Files::package_open(cwd, rpath.as_bytes(), 0), Files::package_open(cwd, path.as_bytes(), 0));
+    assert_eq!(files.package_open(cwd, rpath.as_bytes(), 0), files.package_open(cwd, path.as_bytes(), 0));
     for bad in [format!("{path}/../{leaf}"), format!("{parent}/missing-component/../{leaf}")] {
-        assert_eq!(Files::package_open(cwd, bad.as_bytes(), 0), None);
+        assert_eq!(files.package_open(cwd, bad.as_bytes(), 0), None);
     }
-    let mut files = Files::new();
     let fd = files.open(cwd, parent.as_bytes(), 0x10000);
     assert!(fd >= FILE_FD as i64);
     let mut names = std::collections::BTreeSet::new();
@@ -1616,4 +1632,19 @@ fn flock_follows_open_file_descriptions_through_fork_and_last_close() {
     f.select_process(0).unwrap();
     assert_eq!(f.flock(b, 2).0, 0);
     assert_eq!(f.flock(b, 8).0, 0);
+}
+
+#[test]
+fn separate_image_roots_have_their_own_names_lengths_and_working_directory() {
+    let a = Files::for_image(ImageDirectory { files: &[("/first/file", 7)], tree: &[("/first/file", 0)], cwd: b"/first" });
+    let b = Files::for_image(ImageDirectory { files: &[("/second/file", 19)], tree: &[("/second/file", 0)], cwd: b"/second" });
+    for (root, own, other, directory, length) in [
+        (&a, b"/first/file".as_slice(), b"/second/file".as_slice(), b"/first".as_slice(), 7),
+        (&b, b"/second/file".as_slice(), b"/first/file".as_slice(), b"/second".as_slice(), 19),
+    ] {
+        assert_eq!(root.directory(), directory);
+        assert_eq!(root.package_open(u64::from(AT_FDCWD), own, 0), Some(Ok(0)));
+        assert_eq!(root.package_open(u64::from(AT_FDCWD), other, 0), None);
+        assert_eq!(root.package_seek_position(0, 0, 0, 2), Ok(length));
+    }
 }
