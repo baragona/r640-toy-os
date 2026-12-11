@@ -1259,14 +1259,15 @@ impl Files {
     }
 
     pub fn access(&self, dir: u64, path: &[u8], mode: u64) -> i64 {
-        if !matches!(mode, 0 | 4) { return -38; }
+        if mode & !7 != 0 { return -22; }
         let mut record = [0; 144];
         let result = self.stat(dir, path, 0, &mut record);
         if result != 0 || mode == 0 { return result; }
         let permissions = u32::from_ne_bytes(record[24..28].try_into().unwrap());
-        let read_bit = if record[28..32] == TEMP_OWNER.to_ne_bytes() { 0o400 }
-            else if record[32..36] == TEMP_OWNER.to_ne_bytes() { 0o040 } else { 0o004 };
-        if permissions & read_bit != 0 { 0 } else { -13 }
+        let shift = if record[28..32] == TEMP_OWNER.to_ne_bytes() { 6 }
+            else if record[32..36] == TEMP_OWNER.to_ne_bytes() { 3 } else { 0 };
+        let requested = mode as u32;
+        if (permissions >> shift) & requested == requested { 0 } else { -13 }
     }
 
     pub fn stat(&self, dir: u64, path: &[u8], flags: u64, out: &mut [u8]) -> i64 {
@@ -1364,7 +1365,7 @@ impl Files {
 
     pub fn package_stat(&self, index: u64, out: &mut [u8]) -> i64 {
         let Some(&(path, len)) = self.image.files.get(index as usize) else { return -9; };
-        let executable = crate::link::channel::WORKER_VMS != 0
+        let executable = path.as_bytes() == package::EXECUTABLE_PATH || crate::link::channel::WORKER_VMS != 0
             && crate::link::channel::WORKER_PROGRAMS.iter().any(|&(name, _)| name == path);
         Self::write_stat(out, 2, index + 1, if executable { 0o100555 } else { 0o100444 }, len)
     }
@@ -1408,8 +1409,10 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         expected[..8].copy_from_slice(&2u64.to_le_bytes());
         expected[8..16].copy_from_slice(&(index as u64 + 1).to_le_bytes());
         expected[16..24].copy_from_slice(&1u64.to_le_bytes());
-        let mode = if crate::link::channel::WORKER_VMS != 0 && crate::link::channel::WORKER_PROGRAMS.iter()
+        let mode = if name == package::EXECUTABLE_PATH || crate::link::channel::WORKER_VMS != 0 && crate::link::channel::WORKER_PROGRAMS.iter()
             .any(|&(path, _)| path.as_bytes() == name) { 0o100555u32 } else { 0o100444 };
+        assert_eq!(files.access(u64::from(AT_FDCWD), name, 5), if mode == 0o100555 { 0 } else { -13 });
+        assert_eq!(files.access(u64::from(AT_FDCWD), name, 2), -13);
         expected[24..28].copy_from_slice(&mode.to_le_bytes());
         expected[48..56].copy_from_slice(&(data.len() as u64).to_le_bytes());
         expected[56..64].copy_from_slice(&4096u64.to_le_bytes());

@@ -616,7 +616,8 @@ impl Process {
                 args = [nr, 0, 0, 0];
                 paths.err()
             }
-            FACCESSAT2 if !matches!(c, 0 | 4) || stat_flags & !0x200 != 0 => Some(38),
+            FACCESSAT2 if c & !7 != 0 => Some(22),
+            FACCESSAT2 if stat_flags & !0x200 != 0 => Some(38),
             OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | READLINK | MKDIR | CHMOD | CHOWN | UNLINK | CHDIR => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
                     Some(14)
