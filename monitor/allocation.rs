@@ -7,9 +7,19 @@ use super::{
 
 // The four original reply handles precede the page grants. Additional
 // exec-thread replies live above the device and memory-bank handles.
-pub const EXTRA_REPLIES: usize = if super::channel::SOCKET_ENDPOINTS > 36 { 112 } else if super::channel::CORE_THREADS > 1 || super::channel::PEER_THREAD_SLOTS > 4 { 96 } else { 60 };
+pub const EXTRA_REPLIES: usize = if super::channel::PRIMARY_ENDPOINTS > 36 { 112 } else if super::channel::CORE_THREADS > 1 || super::channel::PEER_THREAD_SLOTS > 4 { 96 } else { 60 };
 fn reply_slot(mailbox: usize) -> Option<usize> {
-    if mailbox < 4 { Some(16 + mailbox) } else { EXTRA_REPLIES.checked_add(mailbox - 4) }
+    use super::channel::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
+    // Mailbox identities retain the bank stride, but only live endpoints
+    // need a slot in the manager's eight-bit capability namespace.
+    let index = if mailbox < PRIMARY_ENDPOINTS {
+        mailbox
+    } else {
+        let peer = mailbox.checked_sub(SOCKET_ENDPOINTS)?;
+        if peer >= PEER_ENDPOINTS { return None; }
+        PRIMARY_ENDPOINTS + peer
+    };
+    Some(if index < 4 { 16 + index } else { EXTRA_REPLIES + index - 4 })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -350,4 +360,14 @@ fn only_the_matching_terminal_receipt_releases_the_exec_slot() {
     assert!(!receipt.available());
     assert_eq!(receipt.status(22, 0), Some(0));
     assert!(receipt.available());
+}
+
+#[test]
+fn manager_reply_slots_pack_only_configured_endpoints() {
+    use super::channel::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
+    let expected = (16..20).chain(EXTRA_REPLIES..EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS - 4);
+    let mailboxes = (0..PRIMARY_ENDPOINTS).chain(SOCKET_ENDPOINTS..SOCKET_ENDPOINTS + PEER_ENDPOINTS);
+    assert!(mailboxes.map(reply_slot).eq(expected.map(Some)));
+    for gap in PRIMARY_ENDPOINTS..SOCKET_ENDPOINTS { assert_eq!(reply_slot(gap), None); }
+    assert_eq!(reply_slot(SOCKET_ENDPOINTS + PEER_ENDPOINTS), None);
 }

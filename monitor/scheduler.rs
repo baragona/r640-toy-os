@@ -635,12 +635,12 @@ static QUANTA: [core::sync::atomic::AtomicU32; VM_COUNT] =
     [const { core::sync::atomic::AtomicU32::new(0) }; VM_COUNT];
 const NAMESPACE_BASE: usize = 6;
 const MAILBOX_BASE: usize = 45;
-const DEVICE_SLOT: usize = MAILBOX_BASE + channel::SOCKET_ENDPOINTS;
+const DEVICE_SLOT: usize = MAILBOX_BASE + channel::PRIMARY_ENDPOINTS;
 const MEMORY_BASE: usize = DEVICE_SLOT + 1;
 const _: () = assert!(MEMORY_BASE + memory::MEMORY_BANKS <= super::allocation::EXTRA_REPLIES);
-const _: () = assert!(channel::WORKER_VMS == 0 || super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS + PEER_ENDPOINTS - 4 <= super::resource_manager_calls::WORKER_SCHEDULE as usize);
+const _: () = assert!(channel::WORKER_VMS == 0 || super::allocation::EXTRA_REPLIES + channel::PRIMARY_ENDPOINTS + PEER_ENDPOINTS - 4 <= super::resource_manager_calls::WORKER_SCHEDULE as usize);
 const PEER_ENDPOINTS: usize = channel::PEER_ENDPOINTS;
-const CONTAINER_BASE: usize = if channel::WORKER_VMS == 0 { super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS + PEER_ENDPOINTS - 4 } else { super::resource_manager_calls::WORKER_SCHEDULE as usize + 2 * channel::WORKER_VMS };
+const CONTAINER_BASE: usize = if channel::WORKER_VMS == 0 { super::allocation::EXTRA_REPLIES + channel::PRIMARY_ENDPOINTS + PEER_ENDPOINTS - 4 } else { super::resource_manager_calls::WORKER_SCHEDULE as usize + 2 * channel::WORKER_VMS };
 const PEER_MAILBOX_HANDLE: usize = CONTAINER_BASE + VM_COUNT;
 const MANAGER_HANDLES: usize = PEER_MAILBOX_HANDLE + PEER_ENDPOINTS;
 const _: () = assert!(MANAGER_HANDLES <= 256);
