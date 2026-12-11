@@ -976,6 +976,6 @@ fn passenger_helpers_can_open_pipes_while_core_holds_sixty_four_objects() {
         events.select_process(process).unwrap();
         let [reader, writer] = events.pipe(CLOEXEC).unwrap();
         assert!(reader >= 96 && writer > reader);
-        assert!(u64::try_from(writer).unwrap() < crate::files::DIR_FDS.start);
+        assert!(u64::try_from(writer).unwrap() < crate::files::HIGH_FILE_FDS.start);
     }
 }

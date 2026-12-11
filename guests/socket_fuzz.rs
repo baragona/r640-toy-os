@@ -192,7 +192,7 @@ fn response_file_under_directory_fd(service: &mut sockets::Sockets) {
         let path = format!("/tmp/spawn-step-{step}");
         assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], path.as_bytes()).0, 0);
         let directory = request(service, 0, [OPENAT, cwd, 0, 0x90000], path.as_bytes()).0 as u64;
-        assert!(files::DIR_FDS.contains(&directory));
+        assert!(files::HIGH_FILE_FDS.contains(&directory));
         assert_eq!(request(service, 0, [FCNTL, directory, 1, 0], &[]).0, 1);
         assert_eq!(request(service, 0, [NEWFSTATAT, directory, 0, 0x1000], &[]).0, 0);
         journey.push(directory);
@@ -243,7 +243,7 @@ fn response_file_under_directory_fd(service: &mut sockets::Sockets) {
     // GNU rm holds a duplicate while getdents64 advances the shared cursor,
     // then removes the children relative to that duplicate.
     let duplicate = request(service, 0, [FCNTL, fd, 1030, 3], &[]).0 as u64;
-    assert!(files::DIR_FDS.contains(&duplicate) && duplicate != fd);
+    assert!(files::HIGH_FILE_FDS.contains(&duplicate) && duplicate != fd);
     assert_eq!(request(service, 0, [NEWFSTATAT, cwd, 0, 0x100], b"/").0, 0);
     assert_eq!(request(service, 0, [UNLINKAT, cwd, 0, 0x200], dir).0, -39);
     let (bytes, contents) = request(service, 0, [GETDENTS64, fd, 0, 96], &[]);
@@ -680,6 +680,24 @@ fn socket_packets_and_ethernet_frames() {
         for fd in held { assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0); }
         let fd = request(&mut service, 0, [abi::OPENAT, cwd, 0o640, 0xc2], b"./probe").0;
         assert!(fd >= 0, "relative create in tmpfs returned {fd}");
+        if link::channel::WORKER_VMS == 0 {
+            let mut copies = Vec::new();
+            loop {
+                let copy = request(&mut service, 0, [abi::DUP, fd as u64, 0, 0], &[]).0;
+                if copy == -24 { break; }
+                let copy = u64::try_from(copy).unwrap();
+                assert!(copy < link::channel::PACKAGE_FD || files::HIGH_FILE_FDS.contains(&copy));
+                assert!(!copies.contains(&copy));
+                copies.push(copy);
+            }
+            assert!(copies.contains(&files::HIGH_FILE_FDS.start));
+            let released = copies.pop().unwrap();
+            assert_eq!(request(&mut service, 0, [abi::CLOSE, released, 0, 0], &[]).0, 0);
+            let reopened = request(&mut service, 0, [abi::OPENAT, cwd, 0, 0], b"./probe").0;
+            assert_eq!(reopened, released as i64);
+            copies.push(released);
+            for copy in copies { assert_eq!(request(&mut service, 0, [abi::CLOSE, copy, 0, 0], &[]).0, 0); }
+        }
         assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
         assert_eq!(request(&mut service, 0, [abi::RENAME, 0, 0, 0], b"./probe\0./logs/probe\0").0, 0);
         assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], b"logs/probe").0, 0);

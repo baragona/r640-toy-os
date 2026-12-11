@@ -261,9 +261,9 @@ use crate::link::channel::PROCESS_TABLES;
 const OPEN_FILES: usize = if crate::link::channel::WORKER_VMS != 0 || option_env!("CONTAINER_TMPFS_PATH").is_some() { 8 } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::link::channel::PACKAGE_FD);
 // Passenger keeps the spawn journey directories open across its worker handshake.
-const DIR_HANDLES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 32 };
-pub const DIR_FDS: core::ops::Range<u64> = crate::events::FD_LIMIT..crate::events::FD_LIMIT + DIR_HANDLES as u64;
-const HANDLE_SLOTS: usize = OPEN_FILES + DIR_HANDLES + 3; // Standard streams can be redirected to files.
+const HIGH_HANDLES: usize = if crate::link::channel::WORKER_VMS != 0 { 32 } else if option_env!("CONTAINER_TMPFS_PATH").is_some() { 16 } else { 0 };
+pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::events::FD_LIMIT..crate::events::FD_LIMIT + HIGH_HANDLES as u64;
+const HANDLE_SLOTS: usize = OPEN_FILES + HIGH_HANDLES + 3; // Standard streams can be redirected to files.
 
 #[derive(Clone, Copy)]
 pub struct ImageDirectory {
@@ -419,13 +419,22 @@ impl Files {
     }
 
     fn index(fd: u64) -> usize {
-        if fd < 3 { OPEN_FILES + DIR_HANDLES + fd as usize }
-        else if DIR_FDS.contains(&fd) { OPEN_FILES + (fd - DIR_FDS.start) as usize }
+        if fd < 3 { OPEN_FILES + HIGH_HANDLES + fd as usize }
+        else if HIGH_FILE_FDS.contains(&fd) { OPEN_FILES + (fd - HIGH_FILE_FDS.start) as usize }
         else if (FILE_FD..FILE_FD + OPEN_FILES as u64).contains(&fd) { (fd - FILE_FD) as usize }
         else { usize::MAX }
     }
     pub fn umask(&mut self, value: u32) -> i64 {
         core::mem::replace(&mut self.masks[self.process], value & 0o777) as i64
+    }
+
+    fn available_fd(&self, minimum: u64, directory: bool) -> Option<u64> {
+        // Passenger reserves the upper range for directory handles. A standalone
+        // tmpfs workload can use it for ordinary files once the low range fills.
+        let directory_only = crate::link::channel::WORKER_VMS != 0;
+        (FILE_FD..FILE_FD + OPEN_FILES as u64).filter(|_| !(directory_only && directory))
+            .chain(HIGH_FILE_FDS.filter(|_| !directory_only || directory))
+            .find(|&fd| fd >= minimum && self.handles[self.process][Self::index(fd)].is_none())
     }
 
     fn free_description(&self) -> Option<u16> {
@@ -546,16 +555,16 @@ impl Files {
             if !self.temporary_directories.iter().any(|d| d.matches(directory))
                 && self.package_directory(directory).is_none() { return -2; }
         }
-        let Some(fd) = self.handles[self.process][..OPEN_FILES].iter().position(Option::is_none) else { return -24; };
+        let Some(fd) = self.available_fd(0, false) else { return -24; };
         let Some(description) = self.free_description() else { return -24; };
         let Some(index) = self.free_inode() else { return -28; };
         self.temporary[index] = temporary_file::TemporaryFile::empty();
         self.temporary[index].mode = mode & !self.masks[self.process] & 0o777;
-        self.handles[self.process][fd] = Some(Open {
+        self.handles[self.process][Self::index(fd)] = Some(Open {
             flock: 0, description, node: Node::Temporary(index), pos: 0,
             status_flags: Open::status_flags(flags) | UNNAMED_FILE_BIT as u32, cloexec: flags & 0x80000 != 0,
         });
-        (FILE_FD + fd as u64) as i64
+        fd as i64
     }
 
     pub fn create_temp(&mut self, dir: u64, path: &[u8], flags: u64, mode: u32) -> Option<i64> {
@@ -579,7 +588,7 @@ impl Files {
         if existing.is_some() && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return Some(-17); }
         if flags & !(O_CREAT | O_EXCL | O_TRUNC | O_NOCTTY | O_NONBLOCK | 0x400 | 0x80000 | 0x20000 | 0x8000 | 3) != 0
             || flags & 3 == 3 || flags & O_TRUNC != 0 && flags & 3 == 0 { return Some(-22); }
-        let Some(fd) = self.handles[self.process][..OPEN_FILES].iter().position(Option::is_none) else { return Some(-24) };
+        let Some(fd) = self.available_fd(0, false) else { return Some(-24) };
         let Some(description) = self.free_description() else { return Some(-24); };
         let index = if let Some(i) = existing {
             if flags & O_TRUNC != 0 { self.temporary[i].clear_contents(&mut self.blocks); }
@@ -600,11 +609,11 @@ impl Files {
             if access != 1 { opened[0] = opened[0].wrapping_add(1); }
             if access != 0 { opened[1] = opened[1].wrapping_add(1); }
         }
-        self.handles[self.process][fd] = Some(Open {
+        self.handles[self.process][Self::index(fd)] = Some(Open {
             flock: 0,
             description, node: Node::Temporary(index), pos, status_flags: Open::status_flags(flags), cloexec: flags & 0x80000 != 0,
         });
-        Some((FILE_FD + fd as u64) as i64)
+        Some(fd as i64)
     }
 
     pub fn runtime_directory_name(&self, fd: u64) -> Option<&[u8]> {
@@ -662,14 +671,7 @@ impl Files {
         if flags & 0x10000 != 0 && node.mode() & 0o170000 != 0o040000 {
             return -20;
         }
-        let (slots, fd_base) = if DIR_HANDLES != 0 && matches!(node, Node::RuntimeDirectory(_)) {
-            (OPEN_FILES..OPEN_FILES + DIR_HANDLES, DIR_FDS.start)
-        } else {
-            (0..OPEN_FILES, FILE_FD)
-        };
-        let Some(offset) = self.handles[self.process][slots.clone()].iter().position(Option::is_none) else {
-            return -24;
-        };
+        let Some(fd) = self.available_fd(0, matches!(node, Node::RuntimeDirectory(_))) else { return -24; };
         let Some(description) = self.free_description() else { return -24; };
         if node == Node::Pid && flags & 0x200 != 0 {
             self.pid_len = 0;
@@ -682,14 +684,14 @@ impl Files {
             let len = self.db_lengths[k].get_or_insert(0);
             if flags & 0x200 != 0 { *len = 0; }
         }
-        self.handles[self.process][slots.start + offset] = Some(Open {
+        self.handles[self.process][Self::index(fd)] = Some(Open {
             flock: 0,
             description, node,
             status_flags: Open::status_flags(flags),
             pos: 0,
             cloexec: flags & 0x80000 != 0,
         });
-        (fd_base + offset as u64) as i64
+        fd as i64
     }
     pub fn redirect_standard(&mut self, source: u64, destination: u64) -> Option<i64> {
         if destination >= 3 { return None; }
@@ -1050,10 +1052,8 @@ impl Files {
     }
     pub fn duplicate(&mut self, fd: u64, minimum: u64, cloexec: bool) -> i64 {
         let Ok(mut open) = self.handle(fd).copied() else { return -9; };
-        let range = if DIR_FDS.contains(&fd) { DIR_FDS } else { FILE_FD..FILE_FD + OPEN_FILES as u64 };
-        if minimum >= range.end { return -22; }
-        let Some(dest) = (minimum.max(range.start)..range.end)
-            .find(|&n| self.handles[self.process][Self::index(n)].is_none()) else { return -24; };
+        if minimum >= HIGH_FILE_FDS.end { return -22; }
+        let Some(dest) = self.available_fd(minimum, HIGH_FILE_FDS.contains(&fd)) else { return -24; };
         open.cloexec = cloexec;
         self.handles[self.process][Self::index(dest)] = Some(open);
         dest as i64

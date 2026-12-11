@@ -385,7 +385,7 @@ impl<'a> Sockets<'a> {
                 self.stdio_flags[process][fd] = 0;
             }
         }
-        for fd in (crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).chain(crate::files::DIR_FDS) {
+        for fd in (crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).chain(crate::files::HIGH_FILE_FDS) {
             if self.files.cloexec(fd).is_some_and(|flag| *flag) { self.files.close(fd); }
         }
         for bit in 0..8 {
@@ -1146,7 +1146,7 @@ impl<'a> Sockets<'a> {
                     Err(e) => e,
                 }
             }
-            FCNTL if crate::files::DIR_FDS.contains(&fd) && matches!(b, 0 | 1030) =>
+            FCNTL if crate::files::HIGH_FILE_FDS.contains(&fd) && matches!(b, 0 | 1030) =>
                 self.files.duplicate(fd, c, b == 1030),
             DUP if self.files.status_flags(fd).is_some() => self.files.duplicate(fd, 0, false),
             DUP | FCNTL if !SSH && !crate::link::channel::SQL_RECOVERY_TEST
@@ -1281,7 +1281,7 @@ impl<'a> Sockets<'a> {
                 }
                 n
             }
-            FCNTL if b == 3 && ((crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).contains(&fd) || crate::files::DIR_FDS.contains(&fd)) =>
+            FCNTL if b == 3 && ((crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).contains(&fd) || crate::files::HIGH_FILE_FDS.contains(&fd)) =>
                 self.files.status_flags(fd).map_or(-9, i64::from),
             FCNTL if matches!(b, 3 | 4) => {
                 let mode = if fd == LISTENER && self.listener != Listener::Closed {
@@ -1808,7 +1808,7 @@ fn resource_limit(pid: u64, resource: u64, want_old: u64, new: &[u8]) -> Result<
     if pid != 0 || want_old > 1 { return Err(-38); }
     let limits = match resource {
         STACK => [512 * 1024, u64::MAX],
-        NOFILE => [crate::files::DIR_FDS.end; 2],
+        NOFILE => [crate::files::HIGH_FILE_FDS.end; 2],
         _ => return Err(-38),
     };
     if !new.is_empty() {
