@@ -8,6 +8,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::{Acquire, Re
 const CAPACITY: usize = 2048;
 #[repr(C, align(4096))]
 pub struct StreamPage {
+    listening: AtomicBool,
+    connecting: AtomicBool,
     written: AtomicU32,
     consumed: AtomicU32,
     write_closed: AtomicBool,
@@ -19,6 +21,7 @@ const _: () = assert!(size_of::<StreamPage>() == 4096 && CAPACITY.is_power_of_tw
 impl StreamPage {
     pub const fn new() -> Self {
         Self {
+            listening: AtomicBool::new(false), connecting: AtomicBool::new(false),
             written: AtomicU32::new(0), consumed: AtomicU32::new(0),
             write_closed: AtomicBool::new(false), read_closed: AtomicBool::new(false),
             data: [const { AtomicU8::new(0) }; CAPACITY],
@@ -29,8 +32,32 @@ impl StreamPage {
 #[derive(Debug, PartialEq)]
 pub enum StreamError { WouldBlock, BrokenPipe, InvalidCursor }
 
+#[derive(Debug, PartialEq)]
+pub enum ConnectError { Refused, AlreadyConnected }
+
 pub struct Stream<'a> { pub own: &'a StreamPage, pub peer: &'a StreamPage }
 impl Stream<'_> {
+    /// The service holding the listener publishes readiness after bind/listen.
+    /// The manager grants this pair for exactly one destination and connection.
+    pub fn set_listening(&self, listening: bool) {
+        self.own.listening.store(listening, Release);
+    }
+
+    /// A successful call queues a connection. Data written before accept stays
+    /// in the bounded ring. The pair stays dedicated until both VMs release it.
+    pub fn connect(&self) -> Result<(), ConnectError> {
+        if self.own.connecting.load(Relaxed) { return Err(ConnectError::AlreadyConnected); }
+        if !self.peer.listening.load(Acquire) || self.peer.read_closed.load(Acquire) {
+            return Err(ConnectError::Refused);
+        }
+        self.own.connecting.store(true, Release);
+        Ok(())
+    }
+
+    pub fn accept_pending(&self) -> bool {
+        self.own.listening.load(Relaxed) && self.peer.connecting.load(Acquire)
+    }
+
     fn available(&self, consumed: u32) -> Result<usize, StreamError> {
         let n = self.peer.written.load(Acquire).wrapping_sub(consumed) as usize;
         if n > CAPACITY { return Err(StreamError::InvalidCursor); }
@@ -158,6 +185,25 @@ mod tests {
             }
             assert_eq!(received, input);
         });
+    }
+
+    #[test]
+    fn connection_request_can_queue_data_before_accept() {
+        let (first, second) = (StreamPage::new(), StreamPage::new());
+        let client = Stream { own: &first, peer: &second };
+        let server = Stream { own: &second, peer: &first };
+        assert_eq!(client.connect(), Err(ConnectError::Refused));
+        server.set_listening(true);
+        assert!(!server.accept_pending());
+        client.connect().unwrap();
+        client.write(b"PING").unwrap();
+        assert!(server.accept_pending());
+        server.set_listening(false);
+        assert!(!server.accept_pending());
+        assert_eq!(client.connect(), Err(ConnectError::AlreadyConnected));
+        let mut request = [0; 4];
+        assert_eq!(server.read(&mut request, false), Ok(4));
+        assert_eq!(&request, b"PING");
     }
 
     #[test]
