@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+const DUP3: u64 = 292;
+const O_CLOEXEC: u32 = 0x80000;
 const MAP_FIXED: u64 = 0x10;
 // Linux ignores this historical loader flag on both private file and anonymous maps.
 pub(super) const MAP_DENYWRITE: u64 = 0x800;
@@ -379,6 +381,9 @@ impl Process {
         let (nr, a, b, c, stat_flags) = match nr {
             21 => (FACCESSAT2, -100i64 as u64, a, b, 0), // access(path, mode)
             22 => (PIPE2, a, 0, 0, 0),
+            // Daemons use dup3(old, new, 0) when redirecting standard streams.
+            DUP3 if a as u32 != b as u32 && c as u32 == 0 =>
+                (DUP2, u64::from(a as u32), u64::from(b as u32), 0, 0),
             2 => (OPENAT, -100i64 as u64, a, b, c),
             133 => (MKNODAT, -100i64 as u64, a, b, c), // mknod(path, mode, dev)
             CHOWN | LCHOWN => (CHOWN, 0, a, c, b), // The writable namespace contains no symlinks.
@@ -901,6 +906,8 @@ impl Process {
                     err
                 }
             }
+            DUP3 if a as u32 == b as u32 || c as u32 & !O_CLOEXEC != 0 => Some(22),
+            DUP3 => Some(38), // Atomic duplicate with close-on-exec is unsupported.
             DUP2 => { args = [nr, a, b, 0]; None }
             EPOLL_CREATE if (a as i32) <= 0 => Some(22),
             EPOLL_CREATE => {
@@ -1397,11 +1404,22 @@ mod tests {
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             assert_eq!(regs[0] as i64, -14);
         }
+        for (source, target, flags, errno) in [(3, 3, 0, 22), (3, 2, 1, 22), (3, 2, 0x80000, 38)] {
+            let mut regs = [0; 15];
+            regs[0] = 292;
+            regs[5] = source;
+            regs[4] = target;
+            regs[3] = flags;
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(regs[0] as i64, -errno);
+            assert!(process.pending.is_none());
+        }
         MAPPED.write(dst, &[0; 4]);
         for nr in (0..=1024).chain([0x4000_0000, u64::MAX]) {
             let mut process = Process::new(0);
             let mut regs = [0; 15];
             regs[0] = nr;
+            if nr == 292 { regs[5] = 3; regs[4] = 2; }
             if nr == 271 { regs[5] = dst as u64; regs[4] = 1; }
             if nr == 53 {
                 regs[5] = 1; // AF_UNIX
@@ -1427,7 +1445,7 @@ mod tests {
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
                 0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 72
-                | 73 | 74 | 75 | 77 | 79 | 91 | 93 | 95 | 217 | 280 | 288 | 290 | 291 => {
+                | 73 | 74 | 75 | 77 | 79 | 91 | 93 | 95 | 217 | 280 | 285 | 288 | 290 | 291 | 292 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
@@ -1439,6 +1457,7 @@ mod tests {
                             20 | 44 => 1,
                             19 | 45 => 0,
                             288 => 43,
+                            292 => 33,
                             270 => 23,
                             271 => 7,
                             n => n,
@@ -1473,7 +1492,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 83 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 257 | MKNODAT | 262 | 263 | 293 => {
+                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 257 | MKNODAT | 262 | 263 | 293 | 439 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         16 => assert!(alive && regs[0] as i64 == -25),
