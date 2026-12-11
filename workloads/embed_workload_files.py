@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Embed optional read-only workload files listed as guest-path / payload-filename."""
+from bisect import bisect_left
 import filecmp
 import json
 import os
@@ -97,7 +98,8 @@ cwd = cwd_file.read_text() if cwd_file.is_file() else "/"
 if not cwd.startswith("/") or "\0" in cwd or len(cwd.encode()) >= 256 or ".." in cwd.split("/"):
     raise ValueError("invalid image working directory")
 cwd = "/" + "/".join(part for part in cwd.split("/") if part not in ("", "."))
-tree = [(name, i) for i, (name, _) in enumerate(rows)]
+names = [name for name, _ in rows]
+empty_dirs = []
 directory_file = root / "directories.list"
 directories = set(directory_file.read_text().splitlines()) if directory_file.exists() else set()
 directories.add(cwd)
@@ -107,8 +109,7 @@ for directory in sorted(directories - {"/"}):
     if any(directory == name or directory.startswith(name + "/") for name, _ in rows):
         raise ValueError("image directory crosses a packaged file")
     if not any(name.startswith(directory + "/") for name, _ in rows):
-        tree.append((directory + "/", 0))
-tree.sort()
+        empty_dirs.append(directory + "/")
 executable_list = root / "executables.list"
 programs = executable_list.read_text().splitlines() if executable_list.exists() else []
 if not set(programs).issubset(dict(rows)) and image_request:
@@ -117,8 +118,8 @@ output.write_text("pub const LAUNCH_PACKET: &[u8] = &[" + ",".join(map(str, laun
     "pub const EXECUTABLES: &[&str] = &[" + ",".join(map(json.dumps, programs)) + "];\n" +
     "pub const EXECUTABLE_PATH: &[u8] = &[" + ",".join(map(str, executable_path)) + "];\n" +
     "pub const WORKING_DIRECTORY: &[u8] = &[" + ",".join(map(str, cwd.encode())) + "];\n" +
-    "pub const PACKAGE_TREE: &[(&str, usize)] = &[\n" + "".join(
-        f"    ({json.dumps(name)}, {index}),\n" for name, index in tree) + "];\n" +
+    "pub const EMPTY_DIRECTORIES: &[(usize, &str)] = &[\n" + "".join(
+        f"    ({bisect_left(names, name) + index}, {json.dumps(name)}),\n" for index, name in enumerate(sorted(empty_dirs))) + "];\n" +
     "pub const ENVIRONMENT: &[&[u8]] = &[" + ", ".join(
     "&[" + ",".join(map(str, item)) + "]" for item in environment) + "];\n" +
     "pub const FILES: &[(&str, &[u8])] = &[\n" + "".join(

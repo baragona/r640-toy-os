@@ -271,8 +271,25 @@ const HANDLE_SLOTS: usize = OPEN_FILES + HIGH_HANDLES + 3; // Standard streams c
 #[derive(Clone, Copy)]
 pub struct ImageDirectory {
     pub files: &'static [(&'static str, u64)],
-    pub tree: &'static [(&'static str, usize)],
+    pub empty_dirs: &'static [(usize, &'static str)],
     pub cwd: &'static [u8],
+}
+
+impl ImageDirectory {
+    // Empty directories have no payload. Store only their positions in the
+    // merged listing so file descriptors keep indexing the original image.
+    fn entry(self, index: usize) -> Option<(&'static str, usize)> {
+        let before = self.empty_dirs.partition_point(|&(slot, _)| slot < index);
+        if let Some(&(slot, path)) = self.empty_dirs.get(before) {
+            if slot == index { return Some((path, 0)); }
+        }
+        let file = index.checked_sub(before)?;
+        Some((self.files.get(file)?.0, file))
+    }
+
+    fn entries(self) -> impl Iterator<Item = (&'static str, usize)> {
+        (0..self.files.len() + self.empty_dirs.len()).map_while(move |i| self.entry(i))
+    }
 }
 
 pub fn strip_current_directory(mut path: &[u8]) -> &[u8] {
@@ -320,7 +337,7 @@ fn random_word() -> Option<[u8; 8]> {
 impl Files {
     pub fn new() -> Self {
         Self::for_image(ImageDirectory {
-            files: package::PACKAGE_META, tree: package::PACKAGE_TREE, cwd: package::WORKING_DIRECTORY,
+            files: package::PACKAGE_META, empty_dirs: package::EMPTY_DIRECTORIES, cwd: package::WORKING_DIRECTORY,
         }, WritableStorage::new())
     }
 
@@ -383,7 +400,7 @@ impl Files {
             Some(_) => Err(-20), // ENOTDIR
             None => {
                 if let Some(i) = self.packaged_child(path) {
-                    Ok(&self.image.tree[i].0.as_bytes()[..path.len()])
+                    Ok(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..path.len()])
                 } else if self.image.files.iter().any(|(name, _)| name.as_bytes() == path) {
                     Err(-20)
                 } else { Err(-2) }
@@ -1251,12 +1268,12 @@ impl Files {
         };
         let mut used = 0;
         let directory: Option<&[u8]> = match h.node {
-            Node::PackageDirectory(i, len) => Some(&self.image.tree[i].0.as_bytes()[..len]),
+            Node::PackageDirectory(i, len) => Some(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..len]),
             Node::Root => Some(b""), Node::Www => Some(b"/www"), Node::Lib => Some(b"/lib"),
             _ => None,
         };
         let mut last_dir = None;
-        let packaged = self.image.tree.iter().enumerate().filter_map(|(i, (path, file_index))| {
+        let packaged = self.image.entries().enumerate().filter_map(|(i, (path, file_index))| {
             let prefix = directory?;
             let rest = path.as_bytes().strip_prefix(prefix)?.strip_prefix(b"/")?;
             if rest.is_empty() { return None; }
@@ -1265,7 +1282,7 @@ impl Files {
                 if last_dir == Some(name) { return None; }
                 last_dir = Some(name);
                 (name, Node::PackageDirectory(i, prefix.len() + 1 + end).inode(), 4)
-            } else { (rest, *file_index as u64 + 1, 8) };
+            } else { (rest, file_index as u64 + 1, 8) };
             if children.iter().any(|(_, n)| *n == name) { return None; }
             Some((name, inode, kind))
         });
@@ -1304,7 +1321,7 @@ impl Files {
     }
 
     fn packaged_child(&self, directory: &[u8]) -> Option<usize> {
-        self.image.tree.iter().position(|(name, _)| {
+        self.image.entries().position(|(name, _)| {
             name.as_bytes().strip_prefix(directory).is_some_and(|suffix| suffix.starts_with(b"/"))
         })
     }
@@ -1891,8 +1908,8 @@ fn flock_follows_open_file_descriptions_through_fork_and_last_close() {
 
 #[test]
 fn separate_image_roots_have_their_own_names_lengths_and_working_directory() {
-    let a = Files::for_image(ImageDirectory { files: &[("/first/file", 7)], tree: &[("/first/file", 0)], cwd: b"/first" }, WritableStorage::new());
-    let b = Files::for_image(ImageDirectory { files: &[("/second/file", 19)], tree: &[("/second/file", 0)], cwd: b"/second" }, WritableStorage::new());
+    let a = Files::for_image(ImageDirectory { files: &[("/first/file", 7)], empty_dirs: &[], cwd: b"/first" }, WritableStorage::new());
+    let b = Files::for_image(ImageDirectory { files: &[("/second/file", 19)], empty_dirs: &[], cwd: b"/second" }, WritableStorage::new());
     for (root, own, other, directory, length) in [
         (&a, b"/first/file".as_slice(), b"/second/file".as_slice(), b"/first".as_slice(), 7),
         (&b, b"/second/file".as_slice(), b"/first/file".as_slice(), b"/second".as_slice(), 19),
@@ -2074,9 +2091,20 @@ fn mounted_directory_supports_startup_writability_probe() {
 }
 
 #[test]
+fn merged_directory_order_preserves_file_indexes() {
+    let image = ImageDirectory {
+        files: &[("/b", 7), ("/e", 9)],
+        empty_dirs: &[(0, "/a/"), (2, "/c/"), (3, "/d/"), (5, "/f/")],
+        cwd: b"/",
+    };
+    assert!(image.entries().eq([("/a/", 0), ("/b", 0), ("/c/", 0), ("/d/", 0), ("/e", 1), ("/f/", 0)]));
+    assert_eq!(image.entry(6), None);
+}
+
+#[test]
 fn empty_packaged_directory_lists_only_dot_entries() {
     let mut files = Files::for_image(
-        ImageDirectory { files: &[], tree: &[("/etc/service.d/", 0)], cwd: b"/" },
+        ImageDirectory { files: &[], empty_dirs: &[(0, "/etc/service.d/")], cwd: b"/" },
         WritableStorage::new(),
     );
     let fd = u64::try_from(files.open(u64::from(AT_FDCWD), b"/etc/service.d", 0x10000)).unwrap();
