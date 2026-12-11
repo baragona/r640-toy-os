@@ -1016,6 +1016,37 @@ impl Ept {
         }
         Some(())
     }
+    // The native kernel uses one low page table at 0x6000. The following
+    // two pages are available to the monitor for this kernel's storage view.
+    fn storage_guest_pages(&mut self, ram: &Ram, len: usize) -> Option<()> {
+        const SECOND_DIRECTORY: usize = 0x7000;
+        const TAIL_TABLE: usize = 0x8000;
+        const DIRECTORY_BYTES: usize = 512 * STACK_TOP;
+        const TABLE_FLAGS: u64 = 0x27; // present, writable, user, accessed
+        const LARGE_PAGE: u64 = 1 << 7;
+        let end = HIGH_BASE.checked_add(len)?;
+        if len == 0 || len % PAGE != 0 || end > 2 * DIRECTORY_BYTES || ram.limit() != STACK_TOP {
+            return None;
+        }
+        if end > DIRECTORY_BYTES {
+            self.map(ram, SECOND_DIRECTORY, SECOND_DIRECTORY + PAGE, Perms::Read)?;
+            ram.word(0x2000 + 8, SECOND_DIRECTORY as u64 | TABLE_FLAGS);
+        }
+        for base in (HIGH_BASE..end).step_by(STACK_TOP) {
+            let directory = if base < DIRECTORY_BYTES { 0x3000 } else { SECOND_DIRECTORY };
+            let slot = directory + ((base / STACK_TOP) % 512) * 8;
+            if end - base >= STACK_TOP {
+                ram.word(slot, GuestPage::Write.encode(base) | LARGE_PAGE);
+            } else {
+                self.map(ram, TAIL_TABLE, TAIL_TABLE + PAGE, Perms::Read)?;
+                for page in (base..end).step_by(PAGE) {
+                    ram.word(TAIL_TABLE + (page - base) / PAGE * 8, GuestPage::Write.encode(page));
+                }
+                ram.word(slot, TAIL_TABLE as u64 | TABLE_FLAGS);
+            }
+        }
+        Some(())
+    }
     /// Replace a stopped prefork process image in its permanently assigned bank.
     /// The caller must exclude guest entry through the complete reload. A failed
     /// reload leaves the process stopped. Device and kernel images are ineligible.
@@ -1242,6 +1273,7 @@ impl Ept {
                 }
                 if role == Role::Kernel && addr >= HIGH_BASE {
                     ram.storage_segment(role, addr, mem, size, flags)?;
+                    self.storage_guest_pages(ram, mem)?;
                 }
                 let perms = match flags {
                     4 => Perms::Read,
@@ -1493,4 +1525,31 @@ fn storage_grant_requires_exact_kernel_segment_and_unique_owner() {
     ] {
         assert!(OWNER.storage_segment(role, address, bytes, file, flags).is_none());
     }
+}
+
+#[test]
+fn storage_guest_walk_stops_at_the_exact_grant_boundary() {
+    static RAM: Ram = Ram::new();
+    let mut ept = Ept::new();
+    let len = 1500 * 256 * (PAGE + 16);
+    ept.storage_guest_pages(&RAM, len).unwrap();
+    let word = |addr| {
+        let mut bytes = [0; 8];
+        assert!(RAM.read(addr, &mut bytes));
+        u64::from_le_bytes(bytes)
+    };
+    let end = HIGH_BASE + len;
+    let last = end / STACK_TOP * STACK_TOP;
+    assert_eq!(word(0x3000 + 8), 0); // gap below the mount
+    assert_eq!(word(0x3000 + 16), HIGH_BASE as u64 | 0xe7);
+    assert_eq!(word(0x2000 + 8), 0x7027);
+    assert_eq!(word(0x7000), (1 << 30) | 0xe7);
+    let slot = 0x7000 + ((last / STACK_TOP) % 512) * 8;
+    assert_eq!(word(slot), 0x8027);
+    let tail = 0x8000 + (end - last) / PAGE * 8;
+    assert_eq!(word(tail - 8), (end - PAGE) as u64 | 0x67);
+    assert_eq!(word(tail), 0);
+    assert_eq!(word(slot + 8), 0);
+    assert_eq!(ept.permissions(0x7000), 1);
+    assert_eq!(ept.permissions(0x8000), 1);
 }
