@@ -31,9 +31,11 @@ diagnostics report the console (`stdout`, padded to 256 bytes) and exit
 records (`process-exits`, padded to 128 bytes). Check for both the client's
 reply and its exit record. Build artifacts contain the selected image files.
 
-This run selects the Redis executable directly. It covers native exec inside
-one container. The two-container Python SET/GET and duplicate-deployment
-tests still need their own native runs.
+This recipe selects the Redis executable directly and tests native exec inside
+one container. The R640 also passed Python SET/GET across one pair of native
+containers. Two simultaneous deployments with independent teardown have been
+verified with the kernel-service harness. A full native boot of that case
+remains outstanding.
 
 For a client image, put one IPv4 address and service name per line in a
 `service-hosts` file in its payload directory, for example
