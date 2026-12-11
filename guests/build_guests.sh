@@ -27,6 +27,9 @@ for image in $images; do (
         test "${WORKLOAD_NETWORK:-}" = private
         export STREAM_PEER_IPV4=${PEER_IPV4:?missing private stream destination}
     fi
+    unset CONTAINER_TMPFS_PATH
+    mount=
+    if [ "$image" = kernel ]; then mount=${WORKLOAD_TMPFS_PATH:-}; fi
     role=$image
     files=$WORKLOAD_FILES
     executable=$LINUX_EXECUTABLE
@@ -44,9 +47,22 @@ if a == b or a >> 8 != b >> 8 or any(ip & 255 in (0, 255) for ip in (a, b)):
     sys.exit("private Ethernet requires two distinct host addresses in the same /24")
 PYNET
         fi
+        mount=${PEER_TMPFS_PATH:-}
         role=kernel
         files=$PEER_IMAGE_FILES
         executable=${PEER_PROGRAM##*/}
+    fi
+    if [ -n "$mount" ]; then
+        test "$LINUX_MODE" = container
+        python3 - "$mount" <<'PYMOUNT'
+import sys
+path = sys.argv[1].encode()
+components = path.split(b"/")
+if (len(path) > 112 or components[0] or any(c in (b"", b".", b"..") for c in components[1:])
+        or components[1] in (b"tmp", b"dev", b"proc", b"sys", b"run")):
+    sys.exit("invalid container tmpfs mount path")
+PYMOUNT
+        export CONTAINER_TMPFS_PATH=$mount
     fi
     # The kernel's packaged path index can exceed the space between code and
     # mailboxes. Place its constants in the existing read-only library segment.

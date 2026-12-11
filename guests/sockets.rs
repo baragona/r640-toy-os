@@ -689,12 +689,10 @@ impl<'a> Sockets<'a> {
         let mut absolute = [0; LIMIT];
         let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
             || matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT) && fd as i32 == -100);
-        let lead = if runtime_dir.is_some() { b"/tmp/".as_slice() } else { b"" };
-        let prefix = if base_path == b"/" { 0 } else { lead.len() + base_path.len() };
+        let prefix = if base_path == b"/" { 0 } else { base_path.len() };
         let too_long = relative && prefix + 1 + body.len() > LIMIT;
         let body = if relative && !too_long {
-            absolute[..lead.len()].copy_from_slice(lead);
-            absolute[lead.len()..prefix].copy_from_slice(&base_path[..prefix - lead.len()]);
+            absolute[..prefix].copy_from_slice(&base_path[..prefix]);
             absolute[prefix] = b'/';
             absolute[prefix + 1..prefix + 1 + body.len()].copy_from_slice(body);
             &absolute[..prefix + 1 + body.len()]

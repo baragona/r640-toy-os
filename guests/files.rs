@@ -13,6 +13,14 @@ const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else {
 const TEMP_FILES: usize = if crate::link::channel::WORKER_VMS != 0 { 144 } else if crate::link::channel::PREFORK || crate::link::channel::CONTAINER_PROCESS { 24 } else { 0 };
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
+// The builder passes a mount only to its owning service kernel.
+fn extra_mount() -> Option<&'static [u8]> {
+    option_env!("CONTAINER_TMPFS_PATH").map(str::as_bytes).filter(|p| !p.is_empty())
+}
+fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
+    [Some(b"/tmp".as_slice()), extra_mount()].into_iter().flatten()
+        .find(|root| path.strip_prefix(*root).is_some_and(|tail| tail.starts_with(b"/")))
+}
 const TEMP_DIRS: usize = if TEMP_FILES == 0 { 4 } else if crate::link::channel::WORKER_VMS != 0 { 40 } else { 16 };
 pub(crate) const TEMP_BLOCKS: usize = if crate::link::channel::WORKER_VMS != 0 { 192 } else if TEMP_FILES == 0 { 0 } else { 64 };
 const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
@@ -231,7 +239,7 @@ impl Open {
 
 #[derive(Clone, Copy)]
 struct TemporaryDirectory {
-    name: [u8; 108],
+    name: [u8; 112],
     length: usize,
     mode: u32,
 }
@@ -298,9 +306,15 @@ impl Files {
     }
 
     fn for_image(image: ImageDirectory, storage: WritableStorage) -> Self {
+        let mut directories = [TemporaryDirectory { name: [0; 112], length: 0, mode: 0 }; TEMP_DIRS];
+        if let Some(path) = extra_mount() {
+            directories[0].name[..path.len()].copy_from_slice(path);
+            directories[0].length = path.len();
+            directories[0].mode = 0o777;
+        }
         Self {
             image,
-            temporary_directories: [TemporaryDirectory { name: [0; 108], length: 0, mode: 0 }; TEMP_DIRS],
+            temporary_directories: directories,
             handles: [[None; HANDLE_SLOTS]; PROCESS_TABLES],
             process: 0,
             blocks: temporary_file::Blocks::new(storage.blocks),
@@ -335,6 +349,7 @@ impl Files {
     }
 
     fn directory_named(&self, path: &[u8]) -> Result<&'static [u8], i64> {
+        if let Some(root) = extra_mount().filter(|root| path == *root) { return Ok(root); }
         match Node::lookup(path) {
             Some(Node::Root) => Ok(b"/"),
             Some(Node::TmpDir) => Ok(b"/tmp"),
@@ -402,7 +417,7 @@ impl Files {
     }
     // /var/run aliases /run in the workload image. Keep its files distinct from /tmp.
     fn writable_file_key(path: &[u8]) -> Option<&[u8]> {
-        if path.starts_with(b"/tmp/") { return Some(path); }
+        if mount_for_child(path).is_some() { return Some(path); }
         if path.starts_with(b"/") && option_env!("LINUX_RUNTIME_FILE").is_some_and(|allowed| path == allowed.as_bytes()) {
             return Some(path);
         }
@@ -431,9 +446,8 @@ impl Files {
     fn temporary_parent_exists(&self, path: &[u8]) -> bool {
         let Some(index) = path.iter().rposition(|&b| b == b'/') else { return false; };
         let parent = &path[..index];
-        parent == b"/tmp" || parent.strip_prefix(b"/tmp/").is_some_and(|name|
-            self.temporary_directories.iter().any(|d| d.matches(name))
-                || self.package_directory(parent).is_some())
+        parent == b"/tmp" || self.temporary_directories.iter().any(|d| d.matches(parent))
+            || mount_for_child(parent).is_some() && self.package_directory(parent).is_some()
     }
 
     fn fifo_peers(&self, inode: usize) -> [bool; 2] {
@@ -508,8 +522,8 @@ impl Files {
         const O_NONBLOCK: u64 = 0x800; // Retained by F_GETFL. Memory-backed file I/O is always ready.
         let existing = self.temporary_index(key);
         if flags & O_CREAT == 0 && existing.is_none() { return None; }
-        if key.starts_with(b"/tmp/") && !self.temporary_parent_exists(path) { return Some(-2); }
-        if key.starts_with(b"/tmp/") && self.temporary_directories.iter().any(|d| d.matches(name)) { return Some(-17); }
+        if mount_for_child(key).is_some() && !self.temporary_parent_exists(path) { return Some(-2); }
+        if mount_for_child(key).is_some() && self.temporary_directories.iter().any(|d| d.matches(key)) { return Some(-17); }
         if existing.is_some() && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return Some(-17); }
         if flags & !(O_CREAT | O_EXCL | O_TRUNC | O_NONBLOCK | 0x400 | 0x80000 | 0x20000 | 0x8000 | 3) != 0
             || flags & 3 == 3 || flags & O_TRUNC != 0 && flags & 3 == 0 { return Some(-22); }
@@ -555,8 +569,7 @@ impl Files {
         }
         let mut scratch = [0; 256];
         let normalized = self.package_path(path, &mut scratch).unwrap_or(path);
-        let runtime_dir = normalized.strip_suffix(b"/").unwrap_or(normalized).strip_prefix(b"/tmp/").and_then(|name|
-            self.temporary_directories.iter().position(|d| d.matches(name))).map(Node::RuntimeDirectory);
+        let runtime_dir = self.temporary_directories.iter().position(|d| d.matches(normalized.strip_suffix(b"/").unwrap_or(normalized))).map(Node::RuntimeDirectory);
         let Some(node) = runtime_dir.or_else(|| Node::lookup(path)).or_else(|| self.package_directory(normalized)) else {
             return -2;
         };
@@ -789,9 +802,9 @@ impl Files {
         let name = path.rsplit(|&b| b == b'/').next().ok_or(-2i64)?;
         if matches!(name, b"" | b"." | b"..") { return Err(-22); }
         if !self.temporary_parent_exists(path) { return Err(-2); }
-        let relative = path.strip_prefix(b"/tmp/").ok_or(-2i64)?;
+        mount_for_child(path).ok_or(-2i64)?;
         if Node::lookup(path).is_some() || self.temporary_index(path).is_some()
-            || self.temporary_directories.iter().any(|d| d.matches(relative)) { return Err(-98); }
+            || self.temporary_directories.iter().any(|d| d.matches(path)) { return Err(-98); }
         Ok(0o777 & !self.masks[self.process])
     }
     pub fn fchmod(&mut self, fd: u64, mode: u32) -> i64 {
@@ -814,31 +827,33 @@ impl Files {
         }
     }
     pub fn chown_directory(&self, path: &[u8], uid: u32, gid: u32) -> i64 {
-        let Some(name) = path.strip_prefix(b"/tmp/") else { return -30 };
-        if self.temporary_index(path).is_none() && !self.temporary_directories.iter().any(|d| d.matches(name)) { return -2; }
+        if mount_for_child(path).is_none() { return -30; }
+        if self.temporary_index(path).is_none() && !self.temporary_directories.iter().any(|d| d.matches(path)) { return -2; }
         Self::retain_owner(uid, gid)
     }
     pub fn chmod_directory(&mut self, path: &[u8], mode: u32) -> Option<i64> {
-        let name = path.strip_prefix(b"/tmp/")?;
-        let directory = self.temporary_directories.iter_mut().find(|d| d.matches(name))?;
+        mount_for_child(path)?;
+        let directory = self.temporary_directories.iter_mut().find(|d| d.matches(path))?;
         directory.mode = mode & 0o777;
         Some(0)
     }
     pub fn mkdir(&mut self, path: &[u8], mode: u32) -> i64 {
         if Node::lookup(path).is_some() || self.packaged_child(path).is_some() { return -17; }
-        let Some(name) = path.strip_prefix(b"/tmp/") else { return -30; };
+        if Some(path) == extra_mount() { return -17; }
+        let Some(root) = mount_for_child(path) else { return -30; };
+        let name = &path[root.len()+1..];
         if name.is_empty() || matches!(name, b"." | b"..") { return -17; }
         if name.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b".."))
             || !self.temporary_parent_exists(path) { return -2; }
-        if self.temporary_index(path).is_some() || self.temporary_directories.iter().any(|d| d.matches(name)) {
+        if self.temporary_index(path).is_some() || self.temporary_directories.iter().any(|d| d.matches(path)) {
             return -17;
         }
         let Some(slot) = self.temporary_directories.iter().enumerate().position(|(i, d)| d.length == 0
             && !self.handles.iter().flatten().flatten().any(|h| h.node == Node::RuntimeDirectory(i))) else { return -28; };
         let d = &mut self.temporary_directories[slot];
-        let Some(dst) = d.name.get_mut(..name.len()) else { return -36; };
-        dst.copy_from_slice(name);
-        d.length = name.len();
+        let Some(dst) = d.name.get_mut(..path.len()) else { return -36; };
+        dst.copy_from_slice(path);
+        d.length = path.len();
         d.mode = mode & !self.masks[self.process] & 0o777;
         0
     }
@@ -965,12 +980,13 @@ impl Files {
     }
 
     pub fn remove_directory(&mut self, path: &[u8], events: &crate::events::Events) -> i64 {
-        let Some(name) = path.strip_prefix(b"/tmp/").filter(|n| !n.is_empty()) else { return -30; };
-        let Some(index) = self.temporary_directories.iter().position(|d| d.matches(name)) else {
+        if Some(path) == extra_mount() { return -16; }
+        if mount_for_child(path).is_none() { return -30; }
+        let Some(index) = self.temporary_directories.iter().position(|d| d.matches(path)) else {
             return if self.temporary_index(path).is_some() { -20 } else { -2 };
         };
         let below = |child: &[u8], parent: &[u8]| child.strip_prefix(parent).is_some_and(|rest| rest.starts_with(b"/"));
-        if self.temporary_directories.iter().any(|d| below(&d.name[..d.length], name))
+        if self.temporary_directories.iter().any(|d| below(&d.name[..d.length], path))
             || self.temporary.iter().any(|f| below(f.name(), path))
             || events.named_paths().any(|(_, child)| below(child, path))
             || self.packaged_child(path).is_some() { return -39; }
@@ -998,11 +1014,12 @@ impl Files {
         let source = match resolve(cwd, &paths[..split], &mut source_buf) { Ok(p) => p, Err(e) => return e };
         let dest = match resolve(cwd, &paths[split+1..], &mut dest_buf) { Ok(p) => p, Err(e) => return e };
         let Some(index) = self.temporary_index(source) else { return -2 };
-        if !source.starts_with(b"/tmp/") { return -30; }
-        let Some(name) = dest.strip_prefix(b"/tmp/") else { return -18 };
+        let Some(root) = mount_for_child(source) else { return -30; };
+        if mount_for_child(dest) != Some(root) { return -18; }
+        let name = &dest[root.len()+1..];
         if name.split(|&b| b == b'/').any(|p| matches!(p, b"" | b"." | b"..")) { return -22; }
         if !self.temporary_parent_exists(dest) { return -2; }
-        if self.temporary_directories.iter().any(|d| d.matches(name)) || self.package_directory(dest).is_some() { return -21; }
+        if self.temporary_directories.iter().any(|d| d.matches(dest)) || self.package_directory(dest).is_some() { return -21; }
         if self.image.files.iter().any(|(p, _)| p.as_bytes() == dest) || events.named_paths().any(|(_, p)| p == dest) { return -30; }
         let replaced = self.temporary_index(dest);
         if replaced == Some(index) { return 0; }
@@ -1060,14 +1077,16 @@ impl Files {
     pub fn directory_entries<'a>(&mut self, fd: u64, out: &mut [u8], sockets: impl Iterator<Item=(usize, &'a [u8])>) -> Result<usize, i64> {
         let mut h = *self.handle(fd)?;
         let writable_parent = match h.node {
-            Node::TmpDir => Some((&b""[..], Node::Root)),
+            Node::TmpDir => Some((&b"/tmp"[..], Node::Root)),
             Node::RuntimeDirectory(index) => {
                 let d = &self.temporary_directories[index];
                 if d.length == 0 { return Ok(0); }
                 let parent = &d.name[..d.length];
-                let parent_node = parent.iter().rposition(|&b| b == b'/')
-                    .and_then(|end| self.temporary_directories.iter().position(|d| d.matches(&parent[..end])))
-                    .map_or(Node::TmpDir, Node::RuntimeDirectory);
+                let end = parent.iter().rposition(|&b| b == b'/').unwrap_or(0);
+                let ancestor = &parent[..end];
+                let parent_node = self.temporary_directories.iter().position(|d| d.matches(ancestor))
+                    .map(Node::RuntimeDirectory).or_else(|| Node::lookup(ancestor))
+                    .or_else(|| self.package_directory(ancestor)).unwrap_or(Node::Root);
                 Some((parent, parent_node))
             }
             _ => None,
@@ -1075,14 +1094,14 @@ impl Files {
         if let Some((parent, parent_node)) = writable_parent {
             let dirs = self.temporary_directories.iter().enumerate().map(|(i, d)|
                 (2 + i, &d.name[..d.length], Node::RuntimeDirectory(i).inode(), 4));
-            let files = self.temporary.iter().enumerate().filter_map(|(i, f)|
-                Some((2 + TEMP_DIRS + i, f.name().strip_prefix(b"/tmp/")?, Node::Temporary(i).inode(), if f.fifo.is_some() {1} else {8})));
-            let sockets = sockets.filter_map(|(i, name)|
-                Some((2 + TEMP_DIRS + TEMP_FILES + i, name.strip_prefix(b"/tmp/")?, 0x800 + i as u64, 12)));
+            let files = self.temporary.iter().enumerate().map(|(i, f)|
+                (2 + TEMP_DIRS + i, f.name(), Node::Temporary(i).inode(), if f.fifo.is_some() {1} else {8}));
+            let sockets = sockets.map(|(i, name)|
+                (2 + TEMP_DIRS + TEMP_FILES + i, name, 0x800 + i as u64, 12));
             let dots = [(0, b".".as_slice(), h.node.inode(), 4), (1, b"..".as_slice(), parent_node.inode(), 4)];
             let mut used = 0;
             for (slot, name, inode, kind) in dots.into_iter().chain(dirs.chain(files).chain(sockets).filter_map(|(slot, path, ino, kind)| {
-                let name = if parent.is_empty() { path } else { path.strip_prefix(parent)?.strip_prefix(b"/")? };
+                let name = path.strip_prefix(parent)?.strip_prefix(b"/")?;
                 (!name.is_empty() && !name.contains(&b'/')).then_some((slot, name, ino, kind))
             })) {
                 if slot < h.pos { continue; }
@@ -1232,8 +1251,7 @@ impl Files {
         let mut scratch = [0; 256];
         if let Some(path) = (dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100))
             .then(|| self.package_path(path, &mut scratch)).flatten() {
-            if let Some((index, d)) = path.strip_prefix(b"/tmp/").and_then(|name|
-                self.temporary_directories.iter().enumerate().find(|(_, d)| d.matches(name))) {
+            if let Some((index, d)) = self.temporary_directories.iter().enumerate().find(|(_, d)| d.matches(path)) {
                 return Self::owned_stat(out, 0x400 + index as u64, 0o040000 | d.mode, 0);
             }
             if let Some(index) = self.image.files.iter().position(|(name, _)| name.as_bytes() == path) {
@@ -1821,4 +1839,35 @@ fn replacing_a_file_preserves_both_open_inodes() {
         assert_eq!(files.pread(fd, 0, &mut data), Ok(1));
         assert_eq!(data[0], expected);
     }
+}
+
+#[test]
+fn configured_mount_keeps_its_own_directory_entries() {
+    let Some(root) = extra_mount() else { return; };
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    let nested = [root, b"/nested"].concat();
+    assert_eq!(files.mkdir(&nested, 0o700), 0);
+    for (parent, value) in [(nested.as_slice(), b'A'), (b"/tmp".as_slice(), b'B')] {
+        let path = [parent, b"/record"].concat();
+        let fd = files.create_temp(cwd, &path, 0x42, 0o600).unwrap() as u64;
+        assert_eq!(files.write(fd, &[value]), Ok(1));
+        assert_eq!(files.close(fd), 0);
+    }
+    for (parent, expected) in [(nested.as_slice(), b'A'), (b"/tmp".as_slice(), b'B')] {
+        let path = [parent, b"/record"].concat();
+        let fd = files.create_temp(cwd, &path, 0, 0).unwrap() as u64;
+        let mut value = [0];
+        assert_eq!(files.read(fd, &mut value), Ok(1));
+        assert_eq!(value[0], expected);
+        assert_eq!(files.close(fd), 0);
+    }
+    let events = crate::events::Events::new();
+    let cross = [nested.as_slice(), b"/record\0/tmp/record\0"].concat();
+    assert_eq!(files.rename(&cross, &events), -18);
+    let fd = files.open(cwd, root, 0x10000) as u64;
+    let mut entries = [0; 256];
+    let n = files.entries(fd, &mut entries).unwrap();
+    assert!(entries[..n].windows(7).any(|s| s == b"nested\0"));
+    assert!(!entries[..n].windows(7).any(|s| s == b"record\0"));
 }
