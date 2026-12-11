@@ -10,8 +10,8 @@ mod stack;
 #[no_mangle]
 pub extern "C" fn initial_address_space(root: &mut paging::Directories, shape: &[usize; 4]) -> usize {
     let physical = root.as_ptr() as usize; // The bootstrap page table identity-maps the directories.
-    if shape[0] != paging::FIRST_USER_TABLE { return 0; }
-    paging::initialize(root, physical, shape).unwrap_or(0)
+    if physical != paging::PROCESS_ROOT || shape[0] != paging::FIRST_USER_TABLE { return 0; }
+    paging::initialize(root, paging::PROCESS_ROOT, shape).unwrap_or(0)
 }
 mod launch;
 

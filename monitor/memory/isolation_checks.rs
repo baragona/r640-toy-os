@@ -12,6 +12,8 @@ impl Ept {
             assert!(core::ptr::eq(owner.data, grant.data) && core::ptr::eq(owner.leaves, grant.leaves));
         }
         let crosses_gib = end > 512 * STACK_TOP;
+        let upper_aliases = ram.file_views().is_some() && ram.heap_end() > ram.4.load(Relaxed)
+            && LINUX_END / STACK_TOP + ram.heap_end().div_ceil(STACK_TOP) > 512;
         let directory_word = |base: usize| {
             if base < HIGH_BASE || base >= end { 0 }
             else if end - base < STACK_TOP { 0x8027 }
@@ -19,7 +21,7 @@ impl Ept {
         };
         for slot in 0..512 {
             assert_eq!(self.root.entries().nth(slot), Some(if slot == 0 { self.pointers.addr() | 7 } else { 0 }));
-            let pd = match slot { 0 => self.low_directory.addr() | 7, 1 if crosses_gib => self.storage_directory.addr() | 7, _ => 0 };
+            let pd = match slot { 0 => self.low_directory.addr() | 7, 1 if crosses_gib || upper_aliases => self.upper_directory.addr() | 7, _ => 0 };
             assert_eq!(self.pointers.entries().nth(slot), Some(pd));
             assert_eq!(ram.table_word(0x1000 + slot * 8), if slot == 0 { 0x2027 } else { 0 });
             assert_eq!(ram.table_word(0x2000 + slot * 8), match slot { 0 => 0x3027, 1 if crosses_gib => 0x7027, _ => 0 });
@@ -29,7 +31,7 @@ impl Ept {
                 assert_eq!(ram.table_word(0x8000 + slot * 8), if page < end { page as u64 | 0x67 } else { 0 });
             }
             let directory = if slot < ram.limit() / STACK_TOP {
-                (0x6000 + slot * PAGE) as u64 | 0x27
+                guest_leaf_table(slot) as u64 | 0x27
             } else if NODE && role.linux_abi() && slot == jit::BASE / STACK_TOP {
                 JIT_PT as u64 | 0x27
             } else {
@@ -81,7 +83,7 @@ impl Ept {
             }
         }
         let views = ram.file_views();
-        for (bank, parent) in self.low_directory.entries().chain(self.storage_directory.entries()).enumerate() {
+        for (bank, parent) in self.low_directory.entries().chain(self.upper_directory.entries()).enumerate() {
             let base = bank * STACK_TOP;
             if let Some((grant, table)) = storage.and_then(|g| Some((g, g.table(bank)?))) {
                 assert_eq!(parent, table.as_ptr() as u64 | 7);
@@ -145,7 +147,7 @@ impl Ept {
                 }
                 let page = gpa % LINUX_END;
                 if base < ram.limit() {
-                    let pte = ram.table_word(0x6000 + page / PAGE * 8);
+                    let pte = ram.table_word(guest_pte_address(page));
                     if role.linux_abi() && page < LINUX_USER_START {
                         assert_eq!(pte & 4, 0, "user permission inside supervisor prefix");
                     }
@@ -211,27 +213,33 @@ impl Ept {
                     let rsp0 = ram.table_word(tss_address(slot) + 4) as usize;
                     assert_eq!(rsp0 % 16, 0);
                     assert_eq!(rsp0.checked_add(size_of::<super::super::shim_syscalls::ThreadContext>()), Some(top));
-                    assert_eq!(ram.table_word(0x6000 + gpa / PAGE * 8), gpa as u64 | 0x63);
+                    assert_eq!(ram.table_word(guest_pte_address(gpa)), gpa as u64 | 0x63);
                     let expected = if gpa == top - PAGE { ram.physical(gpa).unwrap() | WB | 3 } else { 0 };
                     assert_eq!(leaf, expected);
+                    continue;
+                }
+                if ram.limit() / STACK_TOP > shim_paging::LOW_LEAF_BANKS
+                    && (shim_paging::UPPER_LEAF_BASE..guest_leaf_table(ram.limit() / STACK_TOP)).contains(&gpa) {
+                    assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | READ);
+                    assert!(!ram.user_range(gpa, PAGE, false));
                     continue;
                 }
                 if role.linux_abi() && page >= ram.heap_end() {
                     assert_eq!(leaf, 0, "ordinary RAM beyond manager heap grant");
                 }
                 if role.linux_abi() && (gpa == SIGNAL_ACTIONS || gpa == SHIM_STACK_TOP - PAGE || (shim_paging::PROCESS_ROOT..shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE).contains(&gpa)) {
-                    assert_eq!(ram.table_word(0x6000 + gpa / PAGE * 8), gpa as u64 | 0x63);
+                    assert_eq!(ram.table_word(guest_pte_address(gpa)), gpa as u64 | 0x63);
                     assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | 3);
                     continue;
                 }
                 if role.linux_abi() && (SHIM_STACK_TOP..SHIM_STACK_TOP + 3 * PAGE).contains(&gpa) {
                     let offset = gpa - SHIM_ENTRY;
                     assert_eq!(leaf, SHIM.0[offset..].as_ptr() as u64 | WB | READ);
-                    assert_eq!(ram.table_word(0x6000 + gpa / PAGE * 8), gpa as u64 | 0x63);
+                    assert_eq!(ram.table_word(guest_pte_address(gpa)), gpa as u64 | 0x63);
                     continue;
                 }
                 if role.linux_abi() && gpa == SHIM_ENTRY {
-                    assert_eq!(ram.table_word(0x6000 + gpa / PAGE * 8), gpa as u64 | 0x63);
+                    assert_eq!(ram.table_word(guest_pte_address(gpa)), gpa as u64 | 0x63);
                     assert_eq!(leaf, SHIM.0.as_ptr() as u64 | WB | READ | EXEC);
                     continue;
                 }
@@ -240,7 +248,7 @@ impl Ept {
                 }
                 assert!(matches!(leaf & 4095, 49 | 51 | 53));
                 assert_eq!(leaf & !4095, ram.physical(page).unwrap());
-                if page < 0x6000 + ram.limit() / STACK_TOP * PAGE {
+                if page < low_leaf_end(ram.limit() / STACK_TOP) {
                     assert_eq!(leaf & 7, READ);
                 }
             }
@@ -272,6 +280,6 @@ fn walker_rejects_foreign_backing_and_ungranted_executable_view() {
     leaf.set(OwnedPage::ram(&OTHER, ENTRY).unwrap().leaf(Perms::Execute));
     assert!(std::panic::catch_unwind(|| ept.check_isolation(&RAM, role)).is_err());
     leaf.set(original);
-    RAM.word(0x6000 + ENTRY / PAGE * 8, GuestPage::FileExec.encode(ENTRY));
+    RAM.word(guest_pte_address(ENTRY), GuestPage::FileExec.encode(ENTRY));
     assert!(std::panic::catch_unwind(|| ept.check_isolation(&RAM, role)).is_err());
 }

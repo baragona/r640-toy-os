@@ -188,7 +188,7 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
         for page in (base..ENTRY).step_by(PAGE) {
             assert_eq!(ept.permissions(page), 3);
             let mut pte = [0; 8];
-            assert!(RAM.read(0x6000 + page / PAGE * 8, &mut pte));
+            assert!(RAM.read(memory::guest_pte_address(page), &mut pte));
             assert_eq!(u64::from_le_bytes(pte) & 7, 7);
         }
         assert_eq!(ept.permissions(base - PAGE), 0);
@@ -305,7 +305,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         }
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_eq!(
-                entry(0x6000 + addr / PAGE * 8) & 4 != 0,
+                entry(memory::guest_pte_address(addr)) & 4 != 0,
                 (addr >= (if role.linux_abi() { memory::LINUX_USER_START } else { ENTRY }) && (!role.linux_abi()
                     || (channel::BASE..STACK_TOP - 128 * 1024).contains(&addr)
                     || ept.permissions(addr) & 1 != 0))
@@ -431,7 +431,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert!(ram.read(addr, &mut first));
                 assert_eq!(first, loader[PAGE..PAGE + 8]);
                 assert!(!ram.user_range(addr, PAGE, true));
-                assert_eq!(entry(0x6000 + addr / PAGE * 8) & !4095, (addr + memory::LINUX_END) as u64);
+                assert_eq!(entry(memory::guest_pte_address(addr)) & !4095, (addr + memory::LINUX_END) as u64);
                 assert!(ram.map_file(loader, 0, addr, PAGE, 7, true).is_err());
                 assert!(ram.map_file(loader, 0, values[9] as usize & !(PAGE - 1), PAGE, 3, true).is_err());
                 let alias = addr + memory::LINUX_END;
@@ -448,7 +448,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 ept.check_isolation(ram, role);
                 ram.change_anonymous(addr, PAGE, Some(1)).unwrap();
                 assert_eq!(ram.ept_generation(), initial + 2);
-                assert_eq!(entry(0x6000 + addr / PAGE * 8) & !4095, addr as u64);
+                assert_eq!(entry(memory::guest_pte_address(addr)) & !4095, addr as u64);
                 assert_eq!(ept.permissions(alias), 0);
                 assert!(!ram.user_range(addr, 1, true));
                 assert_eq!(ram.map_packaged_file(index, PAGE, addr, PAGE, 5, true), Ok(addr));
@@ -468,7 +468,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert!(RAM[i].user_range(floor, 1, true));
             RAM[i].read_only(floor, PAGE).unwrap();
             assert!(!RAM[i].user_range(floor, 1, true));
-            assert_eq!(entry(0x6000 + floor / PAGE * 8) & 7, 5);
+            assert_eq!(entry(memory::guest_pte_address(floor)) & 7, 5);
             assert_eq!(RAM[i].program_break(usize::MAX), floor + PAGE);
             assert_eq!(RAM[i].program_break(floor), floor);
             assert!(!RAM[i].user_range(floor, 1, false));
@@ -1168,6 +1168,16 @@ fn both_image_executables_load_their_own_interpreter() {
         assert!(MAIN.physical(128 << 20).is_none());
         let address = PEER.map_anonymous(allocation, 3).expect("large peer heap grant");
         assert!(PEER.user_range(address, allocation, true));
+        if memory::LINUX_END > 512 << 20 {
+            assert!(address >= 512 << 20);
+            let code = PEER.map_file(&[0xc3], 0, 0, PAGE, 5, false).unwrap();
+            let alias = code + memory::LINUX_END;
+            assert!(alias >= 1 << 30);
+            assert_eq!((tables[1].permissions(code), tables[1].permissions(alias)), (1, 5));
+            tables[1].check_isolation(&PEER, channel::Role::PeerProcess);
+            PEER.change_anonymous(code, PAGE, None).unwrap();
+            assert_eq!(tables[1].permissions(alias), 0);
+        }
         tables[1].check_isolation(&PEER, channel::Role::PeerProcess);
     }
     let request = include_bytes!(env!("PEER_LAUNCH"));

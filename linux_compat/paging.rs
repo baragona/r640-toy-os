@@ -5,6 +5,14 @@
 pub const PROCESS_ROOT: usize = super::shim_syscalls::SHIM_ENTRY + 5 * PAGE;
 
 pub const FIRST_USER_TABLE: usize = 0x6000;
+// The first 256 leaf tables fit below the shim. A 768 MiB bank puts
+// the remaining tables in its last 2 MiB, outside the workload heap.
+pub const LOW_LEAF_BANKS: usize = 256;
+pub const UPPER_LEAF_BASE: usize = 766 << 20;
+pub const fn leaf_table(first: usize, bank: usize) -> usize {
+    if bank < LOW_LEAF_BANKS { first + bank * PAGE }
+    else { UPPER_LEAF_BASE + (bank - LOW_LEAF_BANKS) * PAGE }
+}
 pub type LeafTable = [u64; 512];
 
 // At startup the low directory links this single identity-mapped bank.
@@ -36,11 +44,16 @@ pub fn initialize(process: &mut Directories, root: usize, shape: &[usize; 4]) ->
     }
     let overlaps = |a: &core::ops::Range<usize>, b: &core::ops::Range<usize>| a.start < b.end && b.start < a.end;
     let directories = pages(root, DIRECTORY_PAGES)?;
-    let leaves = pages(first_leaf, banks)?;
+    let leaves = pages(first_leaf, banks.min(LOW_LEAF_BANKS))?;
+    let upper = if banks > LOW_LEAF_BANKS {
+        let range = pages(UPPER_LEAF_BASE, banks - LOW_LEAF_BANKS)?;
+        if overlaps(&directories, &range) || overlaps(&leaves, &range) { return None; }
+        Some(range)
+    } else { None };
     if banks > 512 || overlaps(&directories, &leaves) { return None; }
     if jit_slot != 0 {
         let jit = pages(jit_leaf, 1)?;
-        if !(banks..512).contains(&jit_slot) || overlaps(&directories, &jit) || overlaps(&leaves, &jit) {
+        if !(banks..512).contains(&jit_slot) || overlaps(&directories, &jit) || overlaps(&leaves, &jit) || upper.is_some_and(|r| overlaps(&r, &jit)) {
             return None;
         }
     } else if jit_leaf != 0 { return None; }
@@ -50,7 +63,7 @@ pub fn initialize(process: &mut Directories, root: usize, shape: &[usize; 4]) ->
     pdpt.fill(0);
     directory.fill(0);
     for (i, pde) in directory[..banks].iter_mut().enumerate() {
-        *pde = (first_leaf + i * PAGE) as u64 | FLAGS;
+        *pde = leaf_table(first_leaf, i) as u64 | FLAGS;
     }
     if jit_slot != 0 { directory[jit_slot] = jit_leaf as u64 | FLAGS; }
     pdpt[0] = (root + 2 * PAGE) as u64 | FLAGS;
@@ -96,4 +109,16 @@ fn startup_buffer_requires_every_page_to_be_writable_user_memory() {
         pt[511] = invalid;
         assert!(!writable_identity_range(&pt, addr, 2));
     }
+}
+
+#[test]
+fn large_process_keeps_its_shim_outside_both_leaf_table_ranges() {
+    let mut dirs = [[0; 512]; DIRECTORY_PAGES];
+    let root = 0x10b000;
+    assert_eq!(initialize(&mut dirs, root, &[FIRST_USER_TABLE, 384, 0, 0]), Some(root));
+    assert_eq!(dirs[2][255], 0x105027);
+    assert_eq!(dirs[2][256], UPPER_LEAF_BASE as u64 | 0x27);
+    assert_eq!(dirs[2][383], (UPPER_LEAF_BASE + 127 * PAGE) as u64 | 0x27);
+    assert_eq!(dirs[2][384], 0);
+    assert_eq!(initialize(&mut dirs, UPPER_LEAF_BASE, &[FIRST_USER_TABLE, 384, 0, 0]), None);
 }

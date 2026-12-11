@@ -201,7 +201,7 @@ fn context_count(role: Role) -> usize {
 // backing above 4 MiB for conventional static x86-64 Linux executables.
 // Large process page tables and shim stacks can extend past the native
 // guest entry point. Keep the whole prefix supervisor-only for Linux.
-pub const LINUX_USER_START: usize = if shim_syscalls::WORKER_POOL_512 { SIGNAL_ACTIONS + PAGE } else { ENTRY };
+pub const LINUX_USER_START: usize = if shim_syscalls::WORKER_POOL_512 || shim_syscalls::WORKER_POOL_768 { SIGNAL_ACTIONS + PAGE } else { ENTRY };
 const _: () = assert!(LINUX_USER_START <= super::channel::BASE);
 const LINUX_STACK_BYTES: usize = 128 * 1024;
 const _: () = assert!(super::channel::TEST_REPORT < super::resource_manager_calls::PAGE_WINDOW ||
@@ -219,7 +219,7 @@ pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
 pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
 pub const LINUX_END: usize = if shim_syscalls::LARGE_PREFORK {
     assert!(super::channel::PREFORK || super::channel::PRIVATE_ETHERNET);
-    if shim_syscalls::WORKER_POOL_512 { 512 << 20 } else if shim_syscalls::WORKER_POOL_384 { 384 << 20 } else { 448 << 20 }
+    if shim_syscalls::WORKER_POOL_768 { 768 << 20 } else if shim_syscalls::WORKER_POOL_512 { 512 << 20 } else if shim_syscalls::WORKER_POOL_384 { 384 << 20 } else { 448 << 20 }
 } else if NODE || super::channel::PREFORK || super::channel::PRIVATE_ETHERNET
     || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
     // The second image has its own interpreter and imports, even when the primary is Redis.
@@ -247,16 +247,24 @@ const JIT_PT: usize = 0x50000;
 const USER_PTE: u64 = 0x67; // present, writable, user, accessed, dirty
 const STAGING_PTE: u64 = USER_PTE | (1 << 9); // software-owned marker
 
-fn guest_pte_address(addr: usize) -> usize {
-    shim_paging::FIRST_USER_TABLE + (addr / PAGE) * size_of::<u64>()
+pub(super) fn guest_pte_address(addr: usize) -> usize {
+    guest_leaf_table(addr / STACK_TOP) + (addr % STACK_TOP / PAGE) * size_of::<u64>()
 }
 const fn guest_leaf_table(bank: usize) -> usize {
-    shim_paging::FIRST_USER_TABLE + bank * PAGE
+    shim_paging::leaf_table(shim_paging::FIRST_USER_TABLE, bank)
 }
-const LEAF_TABLE_END: usize = guest_leaf_table(LINUX_END / STACK_TOP);
+const fn low_leaf_end(banks: usize) -> usize {
+    let count = if banks > shim_paging::LOW_LEAF_BANKS { shim_paging::LOW_LEAF_BANKS } else { banks };
+    shim_paging::FIRST_USER_TABLE + count * PAGE
+}
+const LEAF_TABLE_END: usize = low_leaf_end(LINUX_END / STACK_TOP);
+const _: () = if LINUX_END / STACK_TOP > shim_paging::LOW_LEAF_BANKS {
+    let upper_end = guest_leaf_table(LINUX_END / STACK_TOP);
+    assert!(upper_end <= LINUX_END && (!HIGH_TRAP_STACKS || upper_end <= EXTRA_STACK_BASE));
+};
 const _: () = assert!(LEAF_TABLE_END <= SHIM_ENTRY && (!NODE || LEAF_TABLE_END <= JIT_PT));
 const FILE_BANKS: usize = if workload::FILES.is_empty() { 0 } else { LINUX_END / STACK_TOP };
-const _: () = assert!(LINUX_END / STACK_TOP + FILE_BANKS <= 512);
+const _: () = assert!(LINUX_END / STACK_TOP + FILE_BANKS <= 1024);
 const _: () = assert!(!NODE || LINUX_END / STACK_TOP + FILE_BANKS <= jit::BASE / STACK_TOP);
 
 #[repr(C, align(4096))]
@@ -681,7 +689,8 @@ impl Ram {
         self.7.store(budget.0, Relaxed);
     }
     fn user_memory_end(&self) -> usize {
-        if HIGH_TRAP_STACKS { self.limit().min(EXTRA_STACK_BASE) } else { self.limit() }
+        let limit = if HIGH_TRAP_STACKS { self.limit().min(EXTRA_STACK_BASE) } else { self.limit() };
+        if shim_syscalls::WORKER_POOL_768 { limit.min(shim_paging::UPPER_LEAF_BASE) } else { limit }
     }
     fn heap_end(&self) -> usize {
         self.4.load(Relaxed).saturating_add(self.7.load(Relaxed)).min(self.user_memory_end())
@@ -999,7 +1008,7 @@ impl Ram {
             return false;
         };
         addr >= if self.high().is_some() { LINUX_USER_START } else { ENTRY }
-            && end < self.limit()
+            && end < self.user_memory_end()
             && !(self.high().is_some() && EXTRA_STACK_BASE < EXTRA_STACK_END && addr < EXTRA_STACK_END && end >= EXTRA_STACK_BASE)
             && (addr / PAGE..=end / PAGE).all(|p| self.1[p].load(Relaxed) & perm as u8 != 0)
     }
@@ -1032,7 +1041,7 @@ pub struct Ept {
     root: EptDirectory,
     pointers: EptDirectory,
     low_directory: EptDirectory,
-    storage_directory: EptDirectory,
+    upper_directory: EptDirectory,
     storage: Option<StorageGrant>,
     ram: [LeafTable; LINUX_END / STACK_TOP],
     #[cfg(test)]
@@ -1052,7 +1061,7 @@ impl Ept {
             root: EptDirectory::empty(),
             pointers: EptDirectory::empty(),
             low_directory: EptDirectory::empty(),
-            storage_directory: EptDirectory::empty(),
+            upper_directory: EptDirectory::empty(),
             storage: None,
             ram: [const { LeafTable::empty() }; LINUX_END / STACK_TOP],
             #[cfg(test)]
@@ -1167,6 +1176,8 @@ impl Ept {
         }
         bank.3.active.store(false, Relaxed);
         self.low_directory = EptDirectory::empty();
+        self.upper_directory = EptDirectory::empty();
+        self.pointers = EptDirectory::empty();
         ram.mapping_changed();
         self.init(ram, role, elf)
     }
@@ -1225,7 +1236,11 @@ impl Ept {
             };
             ram.word(guest_pte_address(addr), access.encode(addr));
         }
-        self.map(ram, BOOT_ROOT, guest_leaf_table(ram.limit() / STACK_TOP), Perms::Read)?;
+        let banks = ram.limit() / STACK_TOP;
+        self.map(ram, BOOT_ROOT, low_leaf_end(banks), Perms::Read)?;
+        if banks > shim_paging::LOW_LEAF_BANKS {
+            self.map(ram, shim_paging::UPPER_LEAF_BASE, guest_leaf_table(banks), Perms::Read)?;
+        }
         if NODE && role.linux_abi() {
             let high = ram.high()?;
             self.map(ram, JIT_PT, JIT_PT + PAGE, Perms::Read)?;
@@ -1365,10 +1380,10 @@ impl Ept {
                     self.storage_guest_pages(ram, mem)?;
                     for (i, table) in grant.leaves.chunks_exact(PAGE).enumerate() {
                         let bank = HIGH_BASE / STACK_TOP + i;
-                        let directory = if bank < 512 { &mut self.low_directory } else { &mut self.storage_directory };
+                        let directory = if bank < 512 { &mut self.low_directory } else { &mut self.upper_directory };
                         directory.link_storage(bank % 512, table)?;
                     }
-                    if end > 512 * STACK_TOP { self.pointers.link(1, &self.storage_directory); }
+                    if end > 512 * STACK_TOP { self.pointers.link(1, &self.upper_directory); }
                     self.storage = Some(grant);
                     continue;
                 }
@@ -1446,7 +1461,12 @@ impl Ept {
                                 leaf.set(initial.get());
                             }
                             self.low_directory.link_leaves(bank, data);
-                            self.low_directory.link_leaves(LINUX_END / STACK_TOP + bank, exec);
+                            let alias = LINUX_END / STACK_TOP + bank;
+                            if alias < 512 { self.low_directory.link_leaves(alias, exec); }
+                            else {
+                                self.upper_directory.link_leaves(alias - 512, exec);
+                                self.pointers.link(1, &self.upper_directory);
+                            }
                         }
                         views.active.store(true, Relaxed);
                         #[cfg(test)]
@@ -1544,7 +1564,7 @@ impl Ept {
             let tables = if gpa < LINUX_END { &views.data } else { &views.exec };
             let slot = (gpa % LINUX_END) / STACK_TOP;
             if let Some(table) = tables.get(slot) {
-                if self.low_directory.entries().nth(bank) == Some(table.0.as_ptr() as u64 | 7) {
+                if self.low_directory.entries().chain(self.upper_directory.entries()).nth(bank) == Some(table.0.as_ptr() as u64 | 7) {
                     return table.0[gpa % STACK_TOP / PAGE].get().bits() & 7;
                 }
             }
