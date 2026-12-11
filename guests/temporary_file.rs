@@ -13,10 +13,37 @@ pub struct Blocks<const N: usize> {
     data: super::FileBacking<[Block; N]>,
     logical: [usize; N],
     next: [usize; N],
+    // Released blocks reuse their inode link until the next allocation.
+    released: usize,
+    unused: usize,
+    available: usize,
 }
 impl<const N: usize> Blocks<N> {
     pub fn new(data: super::FileBacking<[Block; N]>) -> Self {
-        Self { data, logical: [NONE; N], next: [NONE; N] }
+        Self { data, logical: [NONE; N], next: [NONE; N], released: NONE, unused: 0, available: N }
+    }
+    // reserve checks the entire operation against available before taking blocks.
+    fn take(&mut self, logical: usize, next: usize) -> usize {
+        let index = if self.released != NONE {
+            let index = self.released;
+            self.released = self.next[index];
+            index
+        } else {
+            let index = self.unused;
+            self.unused += 1;
+            index
+        };
+        self.available -= 1;
+        self.logical[index] = logical;
+        self.next[index] = next;
+        for byte in &self.data[index] { byte.store(0, Relaxed); }
+        index
+    }
+    fn release(&mut self, index: usize) -> usize {
+        self.available += 1;
+        let next = core::mem::replace(&mut self.next[index], self.released);
+        self.released = index;
+        next
     }
 }
 pub struct TemporaryFile {
@@ -61,8 +88,7 @@ impl TemporaryFile {
         }
         let mut index = core::mem::replace(link, NONE);
         while index != NONE {
-            pool.logical[index] = NONE;
-            index = core::mem::replace(&mut pool.next[index], NONE);
+            index = pool.release(index);
         }
     }
     pub fn resize<const N: usize>(&mut self, pool: &mut Blocks<N>, length: usize) -> Result<(), i64> {
@@ -131,7 +157,7 @@ impl TemporaryFile {
             if range.contains(&pool.logical[index]) { needed -= 1; }
             index = pool.next[index];
         }
-        if needed > pool.logical.iter().filter(|&&n| n == NONE).count() { return Err(-28); }
+        if needed > pool.available { return Err(-28); }
 
         let mut previous = NONE;
         let mut current = self.head;
@@ -139,15 +165,11 @@ impl TemporaryFile {
             previous = current;
             current = pool.next[current];
         }
-        let mut free = 0;
         for logical in range {
             if current == NONE || pool.logical[current] != logical {
-                while pool.logical[free] != NONE { free += 1; }
-                pool.logical[free] = logical;
-                pool.next[free] = current;
+                let free = pool.take(logical, current);
                 if previous == NONE { self.head = free; } else { pool.next[previous] = free; }
                 current = free;
-                for byte in &pool.data[current] { byte.store(0, Relaxed); }
             }
             visit(logical, &pool.data[current]);
             previous = current;
