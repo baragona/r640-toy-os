@@ -100,6 +100,24 @@ impl TemporaryFile {
     pub fn write<const N: usize>(&mut self, pool: &mut Blocks<N>, start: usize, data: &[u8]) -> Result<(), i64> {
         if data.is_empty() { return Ok(()); }
         let end = start.checked_add(data.len()).filter(|&n| n <= i64::MAX as usize).ok_or(-27)?;
+        self.reserve(pool, start, end, |logical, block| {
+            let base = logical * BLOCK;
+            let begin = start.max(base);
+            let limit = end.min(base + BLOCK);
+            for (dst, src) in block[begin-base..limit-base].iter().zip(&data[begin-start..limit-start]) {
+                dst.store(*src, Relaxed);
+            }
+        })
+    }
+
+    pub fn allocate<const N: usize>(&mut self, pool: &mut Blocks<N>, start: usize, length: usize) -> Result<(), i64> {
+        if length == 0 { return Err(-22); }
+        let end = start.checked_add(length).filter(|&n| n <= i64::MAX as usize).ok_or(-27)?;
+        self.reserve(pool, start, end, |_, _| {})
+    }
+
+    fn reserve<const N: usize>(&mut self, pool: &mut Blocks<N>, start: usize, end: usize,
+        mut visit: impl FnMut(usize, &Block)) -> Result<(), i64> {
         let range = start / BLOCK..end.div_ceil(BLOCK);
         let mut needed = range.len();
         let mut index = self.head;
@@ -125,12 +143,7 @@ impl TemporaryFile {
                 current = free;
                 for byte in &pool.data[current] { byte.store(0, Relaxed); }
             }
-            let base = logical * BLOCK;
-            let begin = start.max(base);
-            let limit = end.min(base + BLOCK);
-            for (dst, src) in pool.data[current][begin-base..limit-base].iter().zip(&data[begin-start..limit-start]) {
-                dst.store(*src, Relaxed);
-            }
+            visit(logical, &pool.data[current]);
             previous = current;
             current = pool.next[current];
         }
@@ -188,4 +201,22 @@ fn sparse_writes_in_reverse_order_preserve_holes() {
     assert_eq!(file.write(&mut pool, BLOCK, &[3]), Err(-28));
     assert_eq!(file.read(&pool, 0, &mut bytes), 2);
     assert_eq!(bytes, [7, 0]);
+}
+
+#[test]
+fn reservations_charge_only_holes_and_fail_atomically() {
+    let mut pool = Blocks::<3>::new(Box::new([const { [const { AtomicU8::new(0) }; BLOCK] }; 3]));
+    let mut file = TemporaryFile::empty();
+    file.write(&mut pool, BLOCK, &[42]).unwrap();
+    assert_eq!(file.allocate(&mut pool, 0, 4 * BLOCK), Err(-28));
+    assert_eq!(file.len(), BLOCK + 1);
+    file.allocate(&mut pool, 0, 3 * BLOCK).unwrap();
+    file.allocate(&mut pool, 1, 2 * BLOCK).unwrap();
+    let mut other = TemporaryFile::empty();
+    assert_eq!(other.allocate(&mut pool, 0, 1), Err(-28));
+    let mut bytes = [1; 3];
+    assert_eq!(file.read(&pool, BLOCK - 1, &mut bytes), 3);
+    assert_eq!(bytes, [0, 42, 0]);
+    file.resize(&mut pool, BLOCK).unwrap();
+    other.allocate(&mut pool, 0, 2 * BLOCK).unwrap();
 }

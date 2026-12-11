@@ -934,6 +934,14 @@ impl Files {
             *writer &= keep;
         }
     }
+    pub fn allocate(&mut self, fd: u64, offset: i64, length: i64) -> i64 {
+        if offset < 0 || length <= 0 { return -22; }
+        let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
+        if !h.writable() { return -9; }
+        let Node::Temporary(i) = h.node else { return -95; };
+        if self.temporary[i].fifo.is_some() { return -29; }
+        self.temporary[i].allocate(&mut self.blocks, offset as usize, length as usize).err().unwrap_or(0)
+    }
     pub fn truncate(&mut self, fd: u64, len: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
         if let Node::Temporary(index) = h.node {

@@ -592,6 +592,11 @@ impl Process {
                     None
                 } else { Some(14) }
             }
+            FALLOCATE if b != 0 => Some(95),
+            FALLOCATE => {
+                args = [nr, a, c, stat_flags]; // fd, offset, length for mode zero
+                None
+            }
             FLOCK | FCHMOD | FCHOWN | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
             OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | READLINK | MKDIR | CHMOD | CHOWN | UNLINK | CHDIR => {
                 if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
