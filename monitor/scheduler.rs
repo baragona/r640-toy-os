@@ -333,6 +333,7 @@ fn run_core(
                 retired => {
                     super::serial_status::record(b"retired", vm, u32::from(retired.is_none()));
                     ADMISSION[id].retire();
+                    if ROLES[vm] == Role::Kernel { RAM[vm].mailboxes().close_ethernet(); }
                     REMAINING[vm].fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                     BELLS.ring(MANAGER_VCPU);
                     let role = ROLES[vm_index(id)];

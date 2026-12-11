@@ -153,6 +153,10 @@ impl Link {
         sent
     }
     #[cfg(role = "kernel")]
+    pub fn ethernet_peer_closed(&self) -> bool {
+        self.endpoint.peer.writer_closed.load(core::sync::atomic::Ordering::Acquire) != 0
+    }
+    #[cfg(role = "kernel")]
     pub fn receive_ethernet_peer(&mut self) -> Option<&[u8]> {
         match self.endpoint.receive_ethernet_peer(&mut self.scratch) {
             channel::Received::Message(n) => Some(&self.scratch[..n]),

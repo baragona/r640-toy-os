@@ -39,6 +39,12 @@ impl MailboxBank {
         Self { ethernet: Some((pair, end)), ..Self::new() }
     }
 
+    pub fn close_ethernet(&self) {
+        if let Some((pair, end)) = self.ethernet {
+            pair.0[matches!(end, EthernetEnd::Second) as usize].writer_closed.store(1, core::sync::atomic::Ordering::Release);
+        }
+    }
+
     fn guest_page(&self, role: Role, direction: Direction, slot: usize) -> Option<&Mailbox> {
         if let Some((pair, end)) = self.ethernet {
             if role == Role::Kernel && matches!(direction, Direction::Tx | Direction::Rx) {
@@ -1430,5 +1436,9 @@ mod private_ethernet_tests {
         assert_eq!(a.receive_ethernet_peer(&mut input), Received::Message(long.len()));
         assert_eq!(input, long);
         assert!(a.send(&short));
+        B.close_ethernet();
+        assert_eq!(a.peer.writer_closed.load(Relaxed), 1);
+        assert_eq!(b.peer.writer_closed.load(Relaxed), 0);
+        assert_eq!(c.peer.writer_closed.load(Relaxed), 0);
     }
 }

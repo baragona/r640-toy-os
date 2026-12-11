@@ -72,7 +72,9 @@ fn run_private(sockets: &mut crate::sockets::Sockets<'_>) -> ! {
                 incoming[..received].copy_from_slice(frame);
             }
         }
-        if pending != 0 && port.send(&out[..pending]) { pending = 0; }
+        // A retired kernel will never acknowledge another Ethernet frame.
+        // Discard output for that link so local sockets keep making progress.
+        if pending != 0 && (port.ethernet_peer_closed() || port.send(&out[..pending])) { pending = 0; }
         if pending == 0 {
             if received != 0 {
                 let frame = &incoming[..received];
