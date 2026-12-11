@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 import shutil
 import tarfile
@@ -29,13 +30,32 @@ def package(bundle, destination, paths, executable=None, argv=None):
         if executable is not None:
             if executable not in paths or not Path(executable).is_absolute():
                 raise ValueError("executable must be an absolute guest path included in the package")
+            command = config["argv"] if argv is None else argv
+            if not command or not command[0]:
+                raise ValueError("empty launch command")
+            # Resolve immutable script headers at packaging time, before the ELF loader runs.
+            seen = set()
+            while True:
+                with fs.open(executable) as source:
+                    header = source.readline(256)
+                if not header.startswith(b"#!"):
+                    break
+                if executable in seen or len(seen) == 4:
+                    raise ValueError("script interpreter nesting limit exceeded")
+                seen.add(executable)
+                if len(header) == 256 and not header.endswith(b"\n"):
+                    raise ValueError("script interpreter line exceeds package limit")
+                line = header[2:].removesuffix(b"\n").strip(b" \t")
+                fields = re.split(rb"[ \t]+", line, maxsplit=1)
+                interpreter = fields[0].decode()
+                if not interpreter.startswith("/") or interpreter not in paths:
+                    raise ValueError("script interpreter must be an absolute packaged path")
+                command = [interpreter, *(field.decode() for field in fields[1:]), executable, *command[1:]]
+                executable = interpreter
             program = Path(executable).name
             if program in {"files.list", "working-directory", "content.tmp", "service-hosts", "container-exec.argv"} or (
                     len(program) == 64 and all(c in "0123456789abcdef" for c in program)):
                 raise ValueError("executable name collides with package metadata")
-            command = config["argv"] if argv is None else argv
-            if not command or not command[0]:
-                raise ValueError("empty launch command")
         with (out / "files.list").open("w") as manifest:
             for path in sorted(set(paths)):
                 if any(char.isspace() for char in path):
