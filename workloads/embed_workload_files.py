@@ -46,7 +46,22 @@ if len(dict(rows)) != len(rows):
     raise ValueError("duplicate guest path")
 # Keep descendants contiguous so getdents64 can group direct subdirectories.
 rows.sort()
-output.write_text("pub const ENVIRONMENT: &[&[u8]] = &[" + ", ".join(
+cwd_file = root / "working-directory"
+cwd = cwd_file.read_text() if cwd_file.is_file() else "/"
+if not cwd.startswith("/") or "\0" in cwd or len(cwd.encode()) >= 256 or ".." in cwd.split("/"):
+    raise ValueError("invalid image working directory")
+cwd = "/" + "/".join(part for part in cwd.split("/") if part not in ("", "."))
+tree = [(name, i) for i, (name, _) in enumerate(rows)]
+if cwd != "/":
+    if any(cwd == name or cwd.startswith(name + "/") for name, _ in rows):
+        raise ValueError("image working directory crosses a packaged file")
+    if not any(name.startswith(cwd + "/") for name, _ in rows):
+        tree.append((cwd + "/", 0))
+tree.sort()
+output.write_text("pub const WORKING_DIRECTORY: &[u8] = &[" + ",".join(map(str, cwd.encode())) + "];\n" +
+    "pub const PACKAGE_TREE: &[(&str, usize)] = &[\n" + "".join(
+        f"    ({json.dumps(name)}, {index}),\n" for name, index in tree) + "];\n" +
+    "pub const ENVIRONMENT: &[&[u8]] = &[" + ", ".join(
     "&[" + ",".join(map(str, item)) + "]" for item in environment) + "];\n" +
     "pub const FILES: &[(&str, &[u8])] = &[\n" + "".join(
     f"    ({json.dumps(name)}, include_bytes!({json.dumps(path)})),\n"

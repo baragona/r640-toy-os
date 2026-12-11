@@ -3,6 +3,7 @@
 """Package selected image files for the toy OS's existing files.list loader."""
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import tarfile
@@ -28,6 +29,8 @@ def package(bundle, destination, paths):
                     digest = hashlib.file_digest(content, "sha256").hexdigest()
                 (out / "content.tmp").replace(out / digest)
                 manifest.write(f"{path} {digest}\n")
+        cwd = json.loads((bundle / "launch.json").read_text())["cwd"]
+        (out / "working-directory").write_text(cwd)
         out.rename(destination)
 
 

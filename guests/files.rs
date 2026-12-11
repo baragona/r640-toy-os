@@ -270,7 +270,7 @@ impl Files {
             pipes: [const { named_pipe::NamedPipe::new() }; NAMED_PIPES],
             temporary: [const { temporary_file::TemporaryFile::empty() }; TEMP_FILES],
             masks: [0o022; PROCESS_TABLES],
-            directories: [b"/"; PROCESS_TABLES],
+            directories: [package::WORKING_DIRECTORY; PROCESS_TABLES],
             pid: [0; 32],
             pid_len: 0,
             db_lengths: [None; 2],
@@ -306,7 +306,7 @@ impl Files {
             Some(_) => Err(-20), // ENOTDIR
             None => {
                 if let Some(i) = Self::packaged_child(path) {
-                    Ok(&package::PACKAGE_META[i].0.as_bytes()[..path.len()])
+                    Ok(&package::PACKAGE_TREE[i].0.as_bytes()[..path.len()])
                 } else if package::PACKAGE_META.iter().any(|(name, _)| name.as_bytes() == path) {
                     Err(-20)
                 } else { Err(-2) }
@@ -886,7 +886,7 @@ impl Files {
         self.select_process(process)?;
         self.drop_process_files();
         self.masks[process] = 0o022;
-        self.directories[process] = b"/";
+        self.directories[process] = package::WORKING_DIRECTORY;
         Some(())
     }
     fn release_database_locks(&mut self, process: usize) {
@@ -1048,20 +1048,21 @@ impl Files {
         };
         let mut used = 0;
         let directory: Option<&[u8]> = match h.node {
-            Node::PackageDirectory(i, len) => Some(&package::PACKAGE_META[i].0.as_bytes()[..len]),
+            Node::PackageDirectory(i, len) => Some(&package::PACKAGE_TREE[i].0.as_bytes()[..len]),
             Node::Root => Some(b""), Node::Www => Some(b"/www"), Node::Lib => Some(b"/lib"),
             _ => None,
         };
         let mut last_dir = None;
-        let packaged = package::PACKAGE_META.iter().enumerate().filter_map(|(i, (path, _))| {
+        let packaged = package::PACKAGE_TREE.iter().enumerate().filter_map(|(i, (path, file_index))| {
             let prefix = directory?;
             let rest = path.as_bytes().strip_prefix(prefix)?.strip_prefix(b"/")?;
+            if rest.is_empty() { return None; }
             let (name, inode, kind) = if let Some(end) = rest.iter().position(|&b| b == b'/') {
                 let name = &rest[..end];
                 if last_dir == Some(name) { return None; }
                 last_dir = Some(name);
                 (name, Node::PackageDirectory(i, prefix.len() + 1 + end).inode(), 4)
-            } else { (rest, i as u64 + 1, 8) };
+            } else { (rest, *file_index as u64 + 1, 8) };
             if children.iter().any(|(_, n)| *n == name) { return None; }
             Some((name, inode, kind))
         });
@@ -1100,7 +1101,7 @@ impl Files {
     }
 
     fn packaged_child(directory: &[u8]) -> Option<usize> {
-        package::PACKAGE_META.iter().position(|(name, _)| {
+        package::PACKAGE_TREE.iter().position(|(name, _)| {
             name.as_bytes().strip_prefix(directory).is_some_and(|suffix| suffix.starts_with(b"/"))
         })
     }
@@ -1436,6 +1437,18 @@ fn unlinked_temporary_inode_and_cursor_survive_fork() {
     assert_eq!(files.stat(fd, b"", AT_EMPTY_PATH, &mut stat), 0);
     assert_eq!(&stat[88..96], &19i64.to_le_bytes());
     assert_eq!(files.close(fd), 0);
+}
+
+#[test]
+fn service_restart_restores_the_image_working_directory() {
+    let mut files = Files::new();
+    let cwd = package::WORKING_DIRECTORY;
+    assert_eq!(files.directory(), cwd);
+    assert_eq!(files.change_directory(b"/"), 0);
+    assert_eq!(files.change_directory(cwd), 0);
+    assert_eq!(files.change_directory(b"/www"), 0);
+    files.reset_process(0).unwrap();
+    assert_eq!(files.directory(), cwd);
 }
 
 #[test]
