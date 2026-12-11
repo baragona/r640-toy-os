@@ -28,11 +28,13 @@ fn grant_reply(mailbox: u32, vm: u32, slot: u32) -> (u32, u32) {
     assert_eq!(available.ebx, u32::MAX);
     let binding = available.eax << 8 | slot;
     assert_eq!(__cpuid_count(abi::BIND_REPLY + vm, binding).eax, 0);
-    let destination = crate::link::channel::SOCKET_BELL_BASE + mailbox;
+    let peer = crate::link::channel::PRIVATE_ETHERNET && mailbox as usize == crate::link::channel::SOCKET_ENDPOINTS;
+    let service = if peer { 3 } else { 1 };
+    let destination = crate::link::channel::SOCKET_BELL_BASE + if peer { 0 } else { mailbox };
     let reply = __cpuid_count(abi::FIND_MAILBOX, mailbox).ebx;
     assert_ne!(reply, u32::MAX);
     let grant = reply << 8 | destination;
-    assert_eq!(__cpuid_count(abi::GRANT + namespace(1), grant).eax, 0);
+    assert_eq!(__cpuid_count(abi::GRANT + namespace(service), grant).eax, 0);
     (available.eax, grant)
 }
 
@@ -155,7 +157,14 @@ pub fn run() -> ! {
     for slot in 1..crate::link::channel::CORE_THREADS { grant_reply(crate::link::channel::core_thread_mailbox(slot) as u32, 3, 0); }
     for slot in 1..crate::link::channel::EXEC_THREADS { grant_reply(crate::link::channel::exec_thread_mailbox(slot) as u32, 0, 0); }
     if sql_test || shell || fork_child { grant_reply(crate::link::channel::THREAD_SLOTS as u32 - 1, 3, 0); }
-    if counts[2] != 0 {
+    if crate::link::channel::PRIVATE_ETHERNET {
+        assert!(after_listen && counts[2] > 0);
+        let client_container = __cpuid_count(abi::CREATE_CONTAINER, namespace(2)).eax;
+        assert!(client_container != u32::MAX && client_container != container);
+        reserve_bank(2);
+        create_suspended(2, boot::EXEC, false);
+        grant_reply(crate::link::channel::SOCKET_ENDPOINTS as u32, 2, 0);
+    } else if counts[2] != 0 {
         let device = __cpuid_count(abi::FIND_DEVICE + namespace(2), 0).eax;
         assert_ne!(device, u32::MAX);
         #[cfg(linux_diagnostic)]
@@ -239,6 +248,10 @@ pub fn run() -> ! {
                 // Reading completion is independent of the reusable exec VM's exit slot.
                 assert!(status <= abi::EXEC_FAULTED);
                 health_pid = None;
+                if crate::link::channel::PRIVATE_ETHERNET {
+                    assert_eq!(status, 0);
+                    assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0);
+                }
             }
         }
         if writer_held && __cpuid_count(abi::REMAINING_COUNT + 4, 0).eax == 0

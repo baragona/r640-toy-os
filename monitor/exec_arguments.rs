@@ -79,22 +79,35 @@ impl Arguments {
     /// NUL-terminated argv and envp strings. The container grant chooses the
     /// child image; argv[0] never participates in executable lookup.
     pub fn capture_launch(&mut self, source: &Ram, at: usize, executable: &[u8]) -> Result<(), i32> {
-        let mut counts = [0; 2];
-        if !source.read(at, &mut counts) { return Err(14); }
+        self.decode_launch(executable, |offset| {
+            let mut byte = [0];
+            source.read(at.checked_add(offset)?, &mut byte).then_some(byte[0])
+        }).map(|_| ())
+    }
+
+    /// A packaged launch has an exact boundary. An image cannot append
+    /// uncounted arguments or consume adjacent data when its packet is short.
+    pub fn capture_image_launch(&mut self, packet: &[u8], executable: &[u8]) -> Result<(), i32> {
+        let consumed = self.decode_launch(executable, |offset| packet.get(offset).copied())?;
+        if consumed != packet.len() { return Err(22); }
+        Ok(())
+    }
+
+    fn decode_launch(&mut self, executable: &[u8], read: impl Fn(usize) -> Option<u8>) -> Result<usize, i32> {
+        let counts = [read(0).ok_or(14)?, read(1).ok_or(14)?];
         let [argc, envc] = counts.map(usize::from);
         if argc == 0 || argc + envc > self.offsets.len() { return Err(7); }
-        let start = at.checked_add(2).ok_or(14)?;
         self.used = 0;
         for offset in &mut self.offsets[..argc + envc] {
             *offset = self.used;
             loop {
                 let byte = self.strings.get_mut(self.used).ok_or(7)?;
-                let address = start.checked_add(self.used).ok_or(14)?;
-                if !source.read(address, core::slice::from_mut(byte)) { return Err(14); }
+                *byte = read(2 + self.used).ok_or(14)?;
                 self.used += 1;
                 if *byte == 0 { break; }
             }
         }
+        let consumed = 2 + self.used;
         self.filename_offset = self.used;
         let end = self.used.checked_add(executable.len()).ok_or(7)?;
         self.strings.get_mut(self.used..end).ok_or(7)?.copy_from_slice(executable);
@@ -102,7 +115,7 @@ impl Arguments {
         self.used = end + 1;
         self.counts = [argc, envc];
         self.session = [0; 8];
-        Ok(())
+        Ok(consumed)
     }
 
     pub fn install(&self, dest: &Ram, ids: u64) -> Result<(), i32> {

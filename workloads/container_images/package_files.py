@@ -30,7 +30,7 @@ def package(bundle, destination, paths, executable=None, argv=None):
             if executable not in paths or not Path(executable).is_absolute():
                 raise ValueError("executable must be an absolute guest path included in the package")
             program = Path(executable).name
-            if program in {"files.list", "working-directory", "content.tmp"} or (
+            if program in {"files.list", "working-directory", "content.tmp", "service-hosts", "container-exec.argv"} or (
                     len(program) == 64 and all(c in "0123456789abcdef" for c in program)):
                 raise ValueError("executable name collides with package metadata")
             command = config["argv"] if argv is None else argv
@@ -50,6 +50,7 @@ def package(bundle, destination, paths, executable=None, argv=None):
                 manifest.write(f"{path} {digest}\n")
         if executable is not None:
             (out / program).hardlink_to(out / program_digest)
+            (out / (program + ".path")).write_text(executable)
             write_launch_vector(out / (program + ".argv"), command)
             write_launch_vector(out / (program + ".env"), config["env"])
         cwd = config["cwd"]

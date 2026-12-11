@@ -137,6 +137,7 @@ pub enum Role {
     ExecChild,
     SqlWriter,
     SqlRecovery,
+    PeerProcess,
 }
 // The worker's vfork child uses a separate process table on the worker's mailbox.
 pub const SUBPROCESS_TABLE: usize = 2;
@@ -169,7 +170,7 @@ impl Role {
     pub const fn primary_socket_slot(self) -> Option<usize> {
         match self {
             Self::Worker(worker) => Some(worker_mailbox(worker)),
-            Self::Linux => Some(0),
+            Self::Linux | Self::PeerProcess => Some(0),
             Self::Shell | Self::SqlWriter | Self::ForkChild => Some(THREAD_SLOTS - 1),
             Self::SqlRecovery => Some(2),
             Self::ExecChild => Some(exec_thread_mailbox(0)),
@@ -177,7 +178,7 @@ impl Role {
         }
     }
     pub fn linux_abi(self) -> bool {
-        matches!(self, Self::Linux | Self::Shell | Self::ForkChild | Self::Worker(_) | Self::ExecChild | Self::SqlWriter | Self::SqlRecovery)
+        matches!(self, Self::Linux | Self::PeerProcess | Self::Shell | Self::ForkChild | Self::Worker(_) | Self::ExecChild | Self::SqlWriter | Self::SqlRecovery)
     }
 }
 // Secondary threads in the primary Linux VM use their local slot as their

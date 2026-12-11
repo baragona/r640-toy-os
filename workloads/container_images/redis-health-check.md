@@ -46,7 +46,10 @@ For the two-kernel private network build, add a `peer-payload` build context
 and set `PEER_EXECUTABLE` to its packaged executable name. Set
 `WORKLOAD_NETWORK=private`, with `TOY_IPV4` and `PEER_IPV4` set to distinct
 IPv4 host addresses in the same /24 (for example `0x0a4e0002` and
-`0x0a4e0003`). The auxiliary VM runs the peer image's kernel service. Each
+`0x0a4e0003`). The auxiliary VM runs the peer image's kernel service. In this profile the
+manager uses the physical NIC's former VM slot for the peer process. It
+creates a second container, binds its reply channel to the peer kernel,
+and resumes the process after the first container's health check exits zero. Each
 kernel writes one Ethernet page and reads the other. The physical NIC has
 separate pages. LAN diagnostics are unavailable on this private path.
 
@@ -60,5 +63,5 @@ The image's Python Redis client resolved `redis` to `10.78.0.2`, wrote a
 value with SET and read it back with GET from Redis 5.0.14. The client and
 Redis had separate Linux network namespaces. Test adapters forwarded their
 RESP bytes through the two compiled toy kernels using the socket ABI. Linux
-supplied the application syscalls in this run. The EFI test still needs to
-launch Python in a peer process VM and repeat SET/GET there.
+supplied the application syscalls in this run. The private EFI build includes the peer process and its startup arguments.
+SET/GET in that image still needs verification on the R640.

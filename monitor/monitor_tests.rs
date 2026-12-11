@@ -1096,16 +1096,16 @@ fn both_image_executables_load_their_own_interpreter() {
     static MAIN: Ram = Ram::with_linux_pages(&MAIN_BANK);
     static PEER: Ram = Ram::with_test_image(&PEER_BANK, peer::FILES);
     let mut tables = [Ept::new(), Ept::new()];
-    for ((ram, elf), table) in [
-        (&MAIN, include_bytes!(env!("LINUX_HTTPD")).as_slice()),
-        (&PEER, include_bytes!(env!("PEER_PROGRAM")).as_slice()),
+    for ((ram, role, elf), table) in [
+        (&MAIN, channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD")).as_slice()),
+        (&PEER, channel::Role::PeerProcess, include_bytes!(env!("PEER_PROGRAM")).as_slice()),
     ].into_iter().zip(&mut tables) {
-        table.init(ram, channel::Role::Linux, elf).expect("load ELF with its image interpreter");
+        table.init(ram, role, elf).expect("load ELF with its image interpreter");
         let mut base = [0; 8];
         assert!(ram.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, interpreter_bias), &mut base));
         let base = usize::from_le_bytes(base);
         assert_ne!(base, 0, "expected a dynamically linked test workload");
-        let start = ram.start(channel::Role::Linux).0 as usize;
+        let start = ram.start(role).0 as usize;
         let mut code = [0; 16];
         assert!(ram.read(start, &mut code));
         let header = headers(elf).find(|h| h[..4] == 3u32.to_le_bytes()).unwrap();
@@ -1119,14 +1119,22 @@ fn both_image_executables_load_their_own_interpreter() {
         }).unwrap();
         let offset = word(segment, 8) + (entry - word(segment, 16));
         assert_eq!(code, loader[offset..][..code.len()]);
-        table.check_isolation(ram, channel::Role::Linux);
+        table.check_isolation(ram, role);
     }
     let request = include_bytes!(env!("PEER_LAUNCH"));
-    let address = memory::STACK_TOP - request.len();
-    assert!(MAIN.write(address, request));
     let mut launch = exec_arguments::Arguments::new();
-    launch.capture_launch(&MAIN, address, peer::ARGS[0]).unwrap();
+    let mut trailing = request.to_vec();
+    trailing.push(0);
+    assert_eq!(launch.capture_image_launch(&trailing, peer::EXECUTABLE_PATH), Err(22));
+    assert_eq!(launch.capture_image_launch(&request[..request.len() - 1], peer::EXECUTABLE_PATH), Err(14));
+    launch.capture_image_launch(request, peer::EXECUTABLE_PATH).unwrap();
     launch.install(&PEER, 1).unwrap();
+    let mut filename = [0; 8];
+    assert!(PEER.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_filename), &mut filename));
+    let mut path = vec![0; peer::EXECUTABLE_PATH.len() + 1];
+    assert!(PEER.read(usize::from_le_bytes(filename), &mut path));
+    assert_eq!(path.pop(), Some(0));
+    assert_eq!(path, peer::EXECUTABLE_PATH);
     let mut counts = [0; 16];
     assert!(PEER.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_counts), &mut counts));
     assert_eq!(word(&counts, 0), peer::ARGS.len());

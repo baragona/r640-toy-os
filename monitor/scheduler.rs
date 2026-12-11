@@ -6,6 +6,8 @@ use channel::{Role, PREFORK, SQL_RECOVERY_TEST};
 use core::sync::atomic::Ordering::Relaxed;
 use memory::{Ept, Ram, Table};
 use super::exec_arguments;
+#[allow(dead_code)]
+mod peer_image { include!(concat!(env!("GUEST_DIR"), "/peer-process.rs")); }
 // Both prefork groups can launch a subprocess, but only one descriptor table and
 // one exec image are reserved. Hold ownership from vfork through child exit.
 // A forked worker can also replace its image in the dormant exec VM. It keeps
@@ -31,7 +33,7 @@ const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti"
 const ORIGINAL_ROLES: [Role; 5] = [
     if channel::EXEC_CHILD { Role::ExecChild } else if SQL_RECOVERY_TEST { Role::SqlRecovery } else { Role::App },
     Role::Kernel,
-    Role::Nic,
+    if channel::PRIVATE_ETHERNET { Role::PeerProcess } else { Role::Nic },
     if channel::PRIVATE_ETHERNET { Role::Kernel } else if PREFORK { Role::ForkChild } else if SSH { Role::Shell } else if SQL_RECOVERY_TEST { Role::SqlWriter } else { Role::Web },
     Role::Linux,
 ];
@@ -66,6 +68,9 @@ fn vm_index(id: usize) -> usize {
 static THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::new(),
 );
+static PEER_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
+    super::threads::Threads::with_mailboxes(0, 1, &memory::PEER_MAILBOXES),
+);
 static SHELL_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::with_endpoint(Role::Shell.primary_socket_slot().unwrap(), 1),
 );
@@ -82,6 +87,7 @@ static TRANSLATIONS: [super::rendezvous::Rendezvous; VM_COUNT] = [const { super:
 static RAM: [Ram; VM_COUNT] = {
     let mut guests = [const { Ram::new() }; VM_COUNT];
     if channel::PRIVATE_ETHERNET {
+        guests[2] = Ram::with_mailboxes(peer_image::FILES, &memory::PEER_MAILBOXES);
         guests[3] = Ram::with_mailboxes(&[], &memory::PEER_MAILBOXES);
     }
     guests
@@ -224,7 +230,7 @@ fn service_timers(ms: u64) {
     }
     for (id, state) in FUTEX_STATE.iter().enumerate() {
         if state.load(core::sync::atomic::Ordering::Acquire) != FUTEX_TIMED { continue; }
-        let group = if id >= WORKER_QUEUE_BASE { &WORKER_THREADS[vm_index(id) - ORIGINAL_VMS] } else if id >= LINUX_ID { &THREADS } else if id == 0 { &RECOVERY_THREADS } else if PREFORK { &FORK_THREADS } else { &SHELL_THREADS };
+        let group = if ROLES[vm_index(id)] == Role::PeerProcess { &PEER_THREADS } else if id >= WORKER_QUEUE_BASE { &WORKER_THREADS[vm_index(id) - ORIGINAL_VMS] } else if id >= LINUX_ID { &THREADS } else if id == 0 { &RECOVERY_THREADS } else if PREFORK { &FORK_THREADS } else { &SHELL_THREADS };
         group.with(|group| wake_finished_futex(group, id));
     }
     // Also release idle pool cores to reconsider affinity and queue transfers.
@@ -589,8 +595,10 @@ const DEVICE_SLOT: usize = MAILBOX_BASE + channel::SOCKET_ENDPOINTS;
 const MEMORY_BASE: usize = DEVICE_SLOT + 1;
 const _: () = assert!(MEMORY_BASE + memory::MEMORY_BANKS <= super::allocation::EXTRA_REPLIES);
 const _: () = assert!(channel::WORKER_VMS == 0 || super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS - 4 <= super::resource_manager_calls::WORKER_SCHEDULE as usize);
-const CONTAINER_BASE: usize = if channel::WORKER_VMS == 0 { super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS - 4 } else { super::resource_manager_calls::WORKER_SCHEDULE as usize + 2 * channel::WORKER_VMS };
-const MANAGER_HANDLES: usize = CONTAINER_BASE + VM_COUNT;
+const PEER_ENDPOINTS: usize = channel::PRIVATE_ETHERNET as usize;
+const CONTAINER_BASE: usize = if channel::WORKER_VMS == 0 { super::allocation::EXTRA_REPLIES + channel::SOCKET_ENDPOINTS + PEER_ENDPOINTS - 4 } else { super::resource_manager_calls::WORKER_SCHEDULE as usize + 2 * channel::WORKER_VMS };
+const PEER_MAILBOX_HANDLE: usize = CONTAINER_BASE + VM_COUNT;
+const MANAGER_HANDLES: usize = PEER_MAILBOX_HANDLE + PEER_ENDPOINTS;
 const _: () = assert!(MANAGER_HANDLES <= 256);
 // An assigned process VM keeps its owner across fork, exec and VM-slot reuse.
 static CONTAINER_OWNER: [core::sync::atomic::AtomicUsize; VM_COUNT] =
@@ -631,6 +639,9 @@ impl Manager {
         for mailbox in 0..channel::SOCKET_ENDPOINTS {
             self.authority.install(MAILBOX_BASE + mailbox, Right::Mailbox(mailbox))?;
         }
+        if channel::PRIVATE_ETHERNET {
+            self.authority.install(PEER_MAILBOX_HANDLE, Right::Mailbox(channel::SOCKET_ENDPOINTS))?;
+        }
         for id in 0..ORIGINAL_VMS {
             const RETIRE_BASE: usize = 40;
             const SIGNAL_BASE: usize = 11;
@@ -647,6 +658,11 @@ impl Manager {
             super::allocation::unbind_reply(&mut self.authority, op & 255, |right|
                 CAPS.iter().any(|caps| caps.wait(|space| space.contains(right))))?;
             return Some(0);
+        }
+        if channel::PRIVATE_ETHERNET {
+            let Right::Schedule { vm, .. } = self.authority.get(u64::from(op & 255))? else { return None };
+            let Right::Mailbox(mailbox) = self.authority.get(u64::from(value >> 8))? else { return None };
+            if (ROLES[vm] == Role::PeerProcess) != (mailbox == channel::SOCKET_ENDPOINTS) { return None; }
         }
         super::allocation::bind_reply(&mut self.authority, op & 255, value, &QUEUE_BASES, &self.created)?;
         Some(0)
@@ -882,12 +898,23 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
         },
         _ => 1,
     };
-    let image = if kind == 1 { IMAGES[i.min(LINUX_ID)] } else {
+    let image = if role == Role::PeerProcess {
+        if argument != memory::boot::EXEC { return None; }
+        peer_image::FILES.iter().find(|(name, _)| name.as_bytes() == peer_image::EXECUTABLE_PATH)?.1
+    } else if kind == 1 { IMAGES[i.min(LINUX_ID)] } else {
         let path = WORKER_PROGRAMS.iter().find(|(_, tag)| *tag == kind)?.0;
         RAM[i].image_files().iter().find(|(name, _)| *name == path)?.1
     };
     if let Role::Worker(worker) = role { WORKER_IMAGE[worker].store(kind, Relaxed); }
-    initialize_elf(i, argument, reload, image)
+    let loaded = initialize_elf(i, argument, reload, image)?;
+    if role == Role::PeerProcess {
+        static LAUNCH: super::lock::Lock<exec_arguments::Arguments> = super::lock::Lock::new(exec_arguments::Arguments::new());
+        LAUNCH.wait(|args| {
+            args.capture_image_launch(peer_image::LAUNCH_PACKET, peer_image::EXECUTABLE_PATH)?;
+            args.install(&RAM[i], 1)
+        }).ok()?;
+    }
+    Some(loaded)
 }
 
 fn initialize_elf(i: usize, argument: u64, reload: bool, image: &[u8]) -> Option<(usize, u64)> {
@@ -1018,7 +1045,7 @@ fn step(
     let (slot, expected_tid) = context;
     let ram = &RAM[vm_index(id)];
     let shell = role.linux_abi() && role != Role::Linux;
-    let threads = if let Role::Worker(n) = role { &WORKER_THREADS[n] } else if role == Role::ForkChild { &FORK_THREADS } else if matches!(role, Role::SqlRecovery | Role::ExecChild) { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
+    let threads = if role == Role::PeerProcess { &PEER_THREADS } else if let Role::Worker(n) = role { &WORKER_THREADS[n] } else if role == Role::ForkChild { &FORK_THREADS } else if matches!(role, Role::SqlRecovery | Role::ExecChild) { &RECOVERY_THREADS } else if shell { &SHELL_THREADS } else { &THREADS };
     let started = channel::EXEC_CHILD && EXEC_STARTED.load(core::sync::atomic::Ordering::Acquire);
     if role == Role::ExecChild && !started { return Some(()); }
     if role == Role::ForkChild && VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER && !NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
@@ -1228,6 +1255,13 @@ fn step(
             let alive = threads.wait(|group| {
                 if !group.select_live(slot, cpu.generation) {
                     return Some(false);
+                }
+                if role == Role::PeerProcess && nr == 89 {
+                    let path = core::str::from_utf8(peer_image::EXECUTABLE_PATH).ok()?;
+                    if let Some(result) = exec_arguments::read_exe_link(ram, arg as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize, path) {
+                        cpu.regs.gpr[0] = result as u64;
+                        return Some(true);
+                    }
                 }
                 if let Role::Worker(worker) = role {
                     if nr == 89 {
@@ -1620,7 +1654,7 @@ fn step(
     // ld.so samples RDTSC during startup. Keep the same millisecond precision
     // that this process sees through clock_gettime and withhold host TSC bits.
     const RDTSC_EXIT: u64 = 16;
-    if ring3 && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild) && reason == RDTSC_EXIT && !ram.image_files().is_empty() {
+    if ring3 && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild | Role::PeerProcess) && reason == RDTSC_EXIT && !ram.image_files().is_empty() {
         let (seconds, nanos) = crate::ticks::clock(1)?;
         let ticks = seconds.wrapping_mul(1_000_000_000).wrapping_add(nanos);
         cpu.regs.gpr[0] = ticks & u64::from(u32::MAX);
@@ -1675,7 +1709,8 @@ fn step(
                 Some(Right::Signal(target)) => BELLS.ring(target),
                 Some(Right::Reply { mailbox, vcpu }) => {
                     if !core::ptr::eq(ram.mailboxes(), RAM.get(vm_index(vcpu))?.mailboxes()) { return None; }
-                    let endpoint = ram.mailboxes().socket_endpoint(mailbox)?;
+                    let slot = if channel::PRIVATE_ETHERNET && mailbox == channel::SOCKET_ENDPOINTS { 0 } else { mailbox };
+                    let endpoint = ram.mailboxes().socket_endpoint(slot)?;
                     if endpoint.unread() && endpoint.own.waiting_for_reply.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
                         BELLS.wake_socket(vcpu);
                     }

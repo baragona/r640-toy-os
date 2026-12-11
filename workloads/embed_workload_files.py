@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Embed optional read-only workload files listed as guest-path / payload-filename."""
+import filecmp
 import json
 import os
 import pathlib
@@ -68,10 +69,23 @@ if request_path:
 # The manager starts a peer from its own image configuration. Keep this
 # independent of the health-check command in the primary container.
 image_request = os.environ.get("IMAGE_LAUNCH_REQUEST")
+executable_path = b""
+launch_packet = b""
 if image_request:
     if not args:
         raise ValueError("container image has no initial command")
-    pathlib.Path(image_request).write_bytes(launch_request(args, environment, args[0].decode()))
+    path_file = root / (program.name + ".path")
+    configured = path_file.read_text() if path_file.exists() else None
+    # Older packages record only the executable basename. Infer the guest path
+    # only if exactly one matching manifest entry contains this executable.
+    candidates = [guest for guest, source in rows
+                  if (guest == configured if configured is not None else pathlib.PurePosixPath(guest).name == program.name)
+                  and filecmp.cmp(program, source, shallow=False)]
+    if len(candidates) != 1:
+        raise ValueError(f"specify the packaged executable's exact guest path in {path_file.name}")
+    executable_path = candidates[0].encode()
+    launch_packet = launch_request(args, environment, candidates[0])
+    pathlib.Path(image_request).write_bytes(launch_packet)
 
 if len(dict(rows)) != len(rows):
     raise ValueError("duplicate guest path")
@@ -90,7 +104,9 @@ if cwd != "/":
     if not any(name.startswith(cwd + "/") for name, _ in rows):
         tree.append((cwd + "/", 0))
 tree.sort()
-output.write_text("pub const WORKING_DIRECTORY: &[u8] = &[" + ",".join(map(str, cwd.encode())) + "];\n" +
+output.write_text("pub const LAUNCH_PACKET: &[u8] = &[" + ",".join(map(str, launch_packet)) + "];\n" +
+    "pub const EXECUTABLE_PATH: &[u8] = &[" + ",".join(map(str, executable_path)) + "];\n" +
+    "pub const WORKING_DIRECTORY: &[u8] = &[" + ",".join(map(str, cwd.encode())) + "];\n" +
     "pub const PACKAGE_TREE: &[(&str, usize)] = &[\n" + "".join(
         f"    ({json.dumps(name)}, {index}),\n" for name, index in tree) + "];\n" +
     "pub const ENVIRONMENT: &[&[u8]] = &[" + ", ".join(

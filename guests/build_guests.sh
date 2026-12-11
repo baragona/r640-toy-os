@@ -66,6 +66,17 @@ PYNET
 auxiliary=web
 if [ "${WORKLOAD_NETWORK:-}" = private ]; then
     test "${LINUX_MODE:-}" = container && test -n "${PEER_IMAGE_FILES:-}" || exit 1
+    if [ "${CONTAINER_EXEC_AFTER_LISTEN:-0}" != 1 ] || [ ! -s "${CONTAINER_EXEC_REQUEST:-/dev/null}" ]; then
+        echo "private deployment requires an exec health check after listen" >&2
+        exit 1
+    fi
     auxiliary=peer-kernel
+    cp "$PEER_IMAGE_FILES" "$out/peer-process.rs"
+else
+    cat > "$out/peer-process.rs" <<'EMPTY_IMAGE'
+pub const FILES: &[(&str, &[u8])] = &[];
+pub const EXECUTABLE_PATH: &[u8] = &[];
+pub const LAUNCH_PACKET: &[u8] = &[];
+EMPTY_IMAGE
 fi
 ln -f "$out/$auxiliary.elf" "$out/auxiliary.elf"

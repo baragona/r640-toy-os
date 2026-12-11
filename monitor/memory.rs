@@ -294,7 +294,7 @@ impl LinuxPages {
     }
 }
 
-pub const MEMORY_BANKS: usize = super::channel::WORKER_VMS + 1 + (super::channel::SQL_RECOVERY_TEST || super::channel::EXEC_CHILD) as usize
+pub const MEMORY_BANKS: usize = super::channel::WORKER_VMS + super::channel::PRIVATE_ETHERNET as usize + 1 + (super::channel::SQL_RECOVERY_TEST || super::channel::EXEC_CHILD) as usize
     + (super::channel::SQL_RECOVERY_TEST || super::channel::PREFORK || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
 static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
@@ -1029,7 +1029,7 @@ impl Ept {
         if let Some(bank) = ram.high() {
             let mut low = false;
             let private_low_image = matches!(role, Role::Worker(_))
-                || super::channel::CONTAINER_PROCESS && matches!(role, Role::Linux | Role::ExecChild);
+                || super::channel::CONTAINER_PROCESS && matches!(role, Role::Linux | Role::PeerProcess | Role::ExecChild);
             if BANK_BASE == STACK_TOP && private_low_image && u16_at(elf, 16)? == 2 {
                 let ph = usize::try_from(u64_at(elf, 32)?).ok()?;
                 for i in 0..usize::from(u16_at(elf, 56)?) {
