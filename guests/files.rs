@@ -1016,13 +1016,20 @@ impl Files {
     }
     pub fn directory_entries<'a>(&mut self, fd: u64, out: &mut [u8], sockets: impl Iterator<Item=(usize, &'a [u8])>) -> Result<usize, i64> {
         let mut h = *self.handle(fd)?;
-        if let Node::RuntimeDirectory(index) = h.node {
-            let d = &self.temporary_directories[index];
-            if d.length == 0 { return Ok(0); }
-            let parent = &d.name[..d.length];
-            let parent_node = parent.iter().rposition(|&b| b == b'/')
-                .and_then(|end| self.temporary_directories.iter().position(|d| d.matches(&parent[..end])))
-                .map_or(Node::TmpDir, Node::RuntimeDirectory);
+        let writable_parent = match h.node {
+            Node::TmpDir => Some((&b""[..], Node::Root)),
+            Node::RuntimeDirectory(index) => {
+                let d = &self.temporary_directories[index];
+                if d.length == 0 { return Ok(0); }
+                let parent = &d.name[..d.length];
+                let parent_node = parent.iter().rposition(|&b| b == b'/')
+                    .and_then(|end| self.temporary_directories.iter().position(|d| d.matches(&parent[..end])))
+                    .map_or(Node::TmpDir, Node::RuntimeDirectory);
+                Some((parent, parent_node))
+            }
+            _ => None,
+        };
+        if let Some((parent, parent_node)) = writable_parent {
             let dirs = self.temporary_directories.iter().enumerate().map(|(i, d)|
                 (2 + i, &d.name[..d.length], Node::RuntimeDirectory(i).inode(), 4));
             let files = self.temporary.iter().enumerate().filter_map(|(i, f)|
@@ -1032,7 +1039,7 @@ impl Files {
             let dots = [(0, b".".as_slice(), h.node.inode(), 4), (1, b"..".as_slice(), parent_node.inode(), 4)];
             let mut used = 0;
             for (slot, name, inode, kind) in dots.into_iter().chain(dirs.chain(files).chain(sockets).filter_map(|(slot, path, ino, kind)| {
-                let name = path.strip_prefix(parent)?.strip_prefix(b"/")?;
+                let name = if parent.is_empty() { path } else { path.strip_prefix(parent)?.strip_prefix(b"/")? };
                 (!name.is_empty() && !name.contains(&b'/')).then_some((slot, name, ino, kind))
             })) {
                 if slot < h.pos { continue; }
@@ -1727,4 +1734,27 @@ fn temporary_descriptor_supports_sparse_database_sized_offsets() {
     assert_eq!(files.truncate(fd, end), 0);
     assert_eq!(files.pread(fd, end - 2, &mut bytes), Ok(2));
     assert_eq!(bytes, [0, 0]);
+}
+
+#[test]
+fn writable_root_lists_immediate_children_and_resumes_from_cookie() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    assert_eq!(files.mkdir(b"/tmp/data", 0o700), 0);
+    for path in [b"/tmp/data/hidden".as_slice(), b"/tmp/visible"] {
+        let fd = files.create_temp(cwd, path, 0x42, 0o600).unwrap();
+        assert!(fd >= 0);
+        assert_eq!(files.close(fd as u64), 0);
+    }
+    let root = u64::try_from(files.open(cwd, b"/tmp", 0x10000)).unwrap();
+    let mut names = Vec::new();
+    let mut buf = [0; 32];
+    loop {
+        let n = files.entries(root, &mut buf).unwrap();
+        if n == 0 { break; }
+        let record = &buf[19..n];
+        names.push(record[..record.iter().position(|&b| b == 0).unwrap()].to_vec());
+    }
+    assert_eq!(names, [b".".as_slice(), b"..", b"data", b"visible"]);
 }
