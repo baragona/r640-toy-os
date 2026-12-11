@@ -640,9 +640,9 @@ fn same_container(source: usize, destination: usize) -> bool {
     owner != 0 && owner == CONTAINER_OWNER[destination].load(Acquire)
 }
 
-struct Manager { stopping: [bool; VM_COUNT], last_exec_pid: Option<u32>, banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MANAGER_HANDLES }> }
+struct Manager { stopping: [bool; VM_COUNT], exec_receipt: super::allocation::ExecReceipt, banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MANAGER_HANDLES }> }
 static MANAGER: super::lock::Lock<Manager> =
-    super::lock::Lock::new(Manager { stopping: [false; VM_COUNT], last_exec_pid: None, banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
+    super::lock::Lock::new(Manager { stopping: [false; VM_COUNT], exec_receipt: super::allocation::ExecReceipt::new(), banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; ORIGINAL_VMS]) -> Option<()> {
@@ -831,19 +831,19 @@ impl Manager {
             None if op & !255 == ATTACH_SERVICE_VM && channel::PRIVATE_ETHERNET => {
                 match (self.authority.get(u64::from(op & 255)), self.authority.get(u64::from(value))) {
                     (Some(Right::Container(owner)), Some(Right::Namespace(vm)))
-                        if !self.stopping[owner] && ROLES[vm] == Role::Kernel && !self.created[QUEUE_BASES[vm]]
+                        if ROLES[vm] == Role::Kernel
                             && core::ptr::eq(RAM[vm].mailboxes(), RAM[owner].mailboxes()) =>
-                        CONTAINER_OWNER[vm].compare_exchange(0, owner + 1, core::sync::atomic::Ordering::AcqRel,
-                            Relaxed).map_or(u32::MAX, |_| 0),
+                        super::capability::claim_container_member(&CONTAINER_OWNER[vm], owner,
+                            self.stopping[owner], self.created[QUEUE_BASES[vm]]).map_or(u32::MAX, |_| 0),
                     _ => u32::MAX,
                 }
             }
             None if op & !255 == ATTACH_PROCESS_VM => {
                 match (self.authority.get(u64::from(op & 255)), self.authority.get(u64::from(value))) {
                     (Some(Right::Container(owner)), Some(Right::Namespace(vm)))
-                        if !self.stopping[owner] && ROLES[vm].linux_abi() && !self.created[QUEUE_BASES[vm]] && RAM[vm].same_container_resources(&RAM[owner]) =>
-                        CONTAINER_OWNER[vm].compare_exchange(0, owner + 1, core::sync::atomic::Ordering::AcqRel,
-                            Relaxed).map_or(u32::MAX, |_| 0),
+                        if ROLES[vm].linux_abi() && RAM[vm].same_container_resources(&RAM[owner]) =>
+                        super::capability::claim_container_member(&CONTAINER_OWNER[vm], owner,
+                            self.stopping[owner], self.created[QUEUE_BASES[vm]]).map_or(u32::MAX, |_| 0),
                     _ => u32::MAX,
                 }
             }
@@ -868,7 +868,7 @@ impl Manager {
             }
             None if op & !255 == EXEC_CONTAINER => {
                 let right = self.authority.get(u64::from(op & 255));
-                if MANAGER_EXEC_STATUS.load(core::sync::atomic::Ordering::Acquire) == EXEC_RUNNING
+                if !self.exec_receipt.available() || MANAGER_EXEC_STATUS.load(core::sync::atomic::Ordering::Acquire) == EXEC_RUNNING
                     || !channel::EXEC_CHILD || !self.created[0]
                     || !matches!(right, Some(Right::Container(owner)) if
                         !self.stopping[owner] && CONTAINER_OWNER[0].load(Relaxed) == owner + 1)
@@ -885,7 +885,7 @@ impl Manager {
                         args.install(&RAM[0], (1 << 32) | u64::from(pid)).map(|()| pid)
                     });
                     if let Ok(pid) = result {
-                        self.last_exec_pid = Some(pid);
+                        self.exec_receipt.started(pid);
                         secondary_result = pid;
                         MANAGER_EXEC_STATUS.store(EXEC_RUNNING, Relaxed);
                         EXEC_STARTED.store(true, core::sync::atomic::Ordering::Release);
@@ -897,10 +897,10 @@ impl Manager {
                     }
                 }
             }
-            None if op & !255 == CONTAINER_EXEC_STATUS && self.last_exec_pid == Some(value) => {
+            None if op & !255 == CONTAINER_EXEC_STATUS => {
                 match self.authority.get(u64::from(op & 255)) {
                     Some(Right::Container(owner)) if CONTAINER_OWNER[0].load(Relaxed) == owner + 1 =>
-                        MANAGER_EXEC_STATUS.load(core::sync::atomic::Ordering::Acquire),
+                        self.exec_receipt.status(value, MANAGER_EXEC_STATUS.load(core::sync::atomic::Ordering::Acquire)).unwrap_or(u32::MAX),
                     _ => u32::MAX,
                 }
             }

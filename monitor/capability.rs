@@ -329,3 +329,24 @@ mod tests {
         }
     }
 }
+
+/// Attachment is permanent for this container lifetime. Zero denotes an unclaimed VM.
+pub(super) fn claim_container_member(slot: &core::sync::atomic::AtomicUsize, owner: usize,
+    stopping: bool, created: bool) -> Option<()> {
+    use core::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if stopping || created { return None; }
+    slot.compare_exchange(0, owner.checked_add(1)?, AcqRel, Relaxed).ok().map(|_| ())
+}
+
+#[test]
+fn container_membership_rejects_duplicate_late_and_stopped_claims() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    let slot = AtomicUsize::new(0);
+    assert_eq!(claim_container_member(&slot, 2, true, false), None);
+    assert_eq!(claim_container_member(&slot, 2, false, true), None);
+    assert_eq!(claim_container_member(&slot, 2, false, false), Some(()));
+    for owner in [2, 3] {
+        assert_eq!(claim_container_member(&slot, owner, false, false), None);
+    }
+    assert_eq!(slot.load(Ordering::Relaxed), 3);
+}

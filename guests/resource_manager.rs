@@ -264,7 +264,7 @@ pub fn run() -> ! {
             }
         }
         if let Some(client) = peer_container {
-            if __cpuid_count(abi::REMAINING_COUNT + 2, 0).eax == 0 {
+            if health_pid.is_none() && __cpuid_count(abi::REMAINING_COUNT + 2, 0).eax == 0 {
                 let live = __cpuid_count(abi::STOP_CONTAINER + client, 0).eax;
                 assert!(live <= counts[3]);
                 if live == 0 {

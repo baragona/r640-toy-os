@@ -315,3 +315,39 @@ mod tests {
         }
     }
 }
+
+/// The manager has one exec VM. Keep its last completion readable until the
+/// owner observes it, then allow that VM to accept a replacement launch.
+pub struct ExecReceipt {
+    pid: Option<u32>,
+    observed: bool,
+}
+
+impl ExecReceipt {
+    pub const fn new() -> Self { Self { pid: None, observed: true } }
+    pub fn available(&self) -> bool { self.observed }
+    pub fn started(&mut self, pid: u32) { self.pid = Some(pid); self.observed = false; }
+    pub fn status(&mut self, pid: u32, status: u32) -> Option<u32> {
+        if self.pid != Some(pid) { return None; }
+        if status != EXEC_RUNNING { self.observed = true; }
+        Some(status)
+    }
+}
+
+#[test]
+fn only_the_matching_terminal_receipt_releases_the_exec_slot() {
+    let mut receipt = ExecReceipt::new();
+    assert!(receipt.available());
+    receipt.started(21);
+    assert_eq!(receipt.status(21, EXEC_RUNNING), Some(EXEC_RUNNING));
+    assert_eq!(receipt.status(22, 0), None);
+    assert!(!receipt.available());
+    assert_eq!(receipt.status(21, EXEC_FAULTED), Some(EXEC_FAULTED));
+    assert!(receipt.available());
+    assert_eq!(receipt.status(21, EXEC_FAULTED), Some(EXEC_FAULTED));
+    receipt.started(22);
+    assert_eq!(receipt.status(21, 0), None);
+    assert!(!receipt.available());
+    assert_eq!(receipt.status(22, 0), Some(0));
+    assert!(receipt.available());
+}
