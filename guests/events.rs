@@ -52,8 +52,7 @@ struct Descriptor {
     flags: u64,
     pipe_inode: Option<u64>,
     async_owner: u32,
-    owners: [u16; PROCESS_TABLES],
-    cloexec: [u16; PROCESS_TABLES],
+    references: usize,
 }
 #[derive(Clone, Copy)]
 struct UnixAddress {
@@ -66,7 +65,17 @@ struct UnixName {
     socket: Option<usize>,
     mode: u32,
 }
+// Each descriptor names a shared object. Fork copies slots, and FD_CLOEXEC
+// belongs to a slot independently of status flags on the shared object.
+#[derive(Clone, Copy)]
+struct Handle {
+    object: u8,
+    close_on_exec: bool,
+}
+const _: () = assert!(N <= u8::MAX as usize);
+
 pub struct Events<'a> {
+    handles: [[Option<Handle>; FD_LIMIT as usize]; PROCESS_TABLES],
     pipes: &'a PipeBuffers,
     objects: [Option<Descriptor>; N],
     names: [Option<UnixName>; UNIX_NAMES],
@@ -77,63 +86,42 @@ impl<'a> Events<'a> {
     #[cfg(test)]
     pub fn new() -> Self { Self::with_buffers(Box::leak(Box::new(PipeBuffers::new()))) }
     pub const fn with_buffers(pipes: &'a PipeBuffers) -> Self {
-        Self { pipes, objects: [None; N], names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
+        Self { handles: [[None; FD_LIMIT as usize]; PROCESS_TABLES], pipes, objects: [None; N], names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         if process >= PROCESS_TABLES { return None; }
         self.process = process;
         Some(())
     }
-    // Each process has its own aliases for this open description.
-    fn bit(&self, fd: u64) -> u16 {
-        1 << match fd {
-            0..=2 => fd + 1,
-            3 => 12, // aliases used by Passenger while redirecting child I/O
-            4 => 13,
-            8..=15 => fd - 8 + 4,
-            _ => 0,
-        }
-    }
     #[cfg(test)]
     pub fn any_alias(&self, fd: u64) -> bool {
-        if !(8..16).contains(&fd) { return false; }
-        let mask = self.bit(fd);
-        self.objects.iter().flatten().any(|d| d.owners.iter().any(|bits| bits & mask != 0))
+        (8..16).contains(&fd) && self.handles.iter().any(|table| table[fd as usize].is_some())
     }
     fn index(&self, fd: u64) -> Option<usize> {
-        let bit = self.bit(fd);
-        if matches!(fd, 0..=4 | 8..=15) {
-            return self.objects.iter().position(|d| d.as_ref().is_some_and(|d| d.owners[self.process] & bit != 0));
-        }
-        let i = usize::try_from(fd.checked_sub(BASE)?).ok()?;
-        self.objects.get(i)?.as_ref().filter(|d| d.owners[self.process] & bit != 0)?;
-        Some(i)
+        self.handles[self.process].get(usize::try_from(fd).ok()?)?.map(|h| usize::from(h.object))
     }
     pub fn inherit(&mut self, parent: usize, child: usize) -> Option<()> {
         if parent == child || parent >= PROCESS_TABLES { return None; }
         self.close_all(child)?;
-        for d in self.objects.iter_mut().flatten() {
-            d.owners[child] = d.owners[parent];
-            d.cloexec[child] = d.cloexec[parent];
+        self.handles[child] = self.handles[parent];
+        for handle in self.handles[child].iter().flatten() {
+            self.objects[usize::from(handle.object)].as_mut()?.references += 1;
         }
         Some(())
     }
-    pub fn close_all(&mut self, process: usize) -> Option<()> {
+    fn close_matching(&mut self, process: usize, on_exec: bool) -> Option<()> {
         let saved = self.process;
         self.select_process(process)?;
-        for fd in (0..5).chain(8..16).chain(BASE..BASE + N as u64) { self.close(fd); }
-        self.process = saved;
-        Some(())
-    }
-    pub fn close_on_exec(&mut self, process: usize) -> Option<()> {
-        let saved = self.process;
-        self.select_process(process)?;
-        for fd in (0..5).chain(8..16).chain(BASE..BASE + N as u64) {
-            if self.fcntl(fd, 1, 0) == 1 { self.close(fd); }
+        for fd in 0..FD_LIMIT as usize {
+            if self.handles[process][fd].is_some_and(|h| !on_exec || h.close_on_exec) {
+                self.close(fd as u64);
+            }
         }
         self.process = saved;
         Some(())
     }
+    pub fn close_all(&mut self, process: usize) -> Option<()> { self.close_matching(process, false) }
+    pub fn close_on_exec(&mut self, process: usize) -> Option<()> { self.close_matching(process, true) }
     fn entry(&self, fd: u64) -> Option<&Descriptor> {
         self.objects[self.index(fd)?].as_ref()
     }
@@ -144,31 +132,27 @@ impl<'a> Events<'a> {
     pub fn duplicate_stream_on_listener_fd(&mut self, source: u64) -> i64 {
         let Some(index) = self.index(source) else { return -9; };
         if !matches!(self.objects[index].as_ref().map(|d| &d.object), Some(Object::UnixStream { .. })) { return -9; }
-        if source != 3 {
-            self.close(3);
-            let bit = self.bit(3);
-            self.objects[index].as_mut().unwrap().owners[self.process] |= bit;
-        }
-        3
+        self.duplicate_at(source, index, 3)
     }
     pub fn redirect_pipe(&mut self, source: u64, target: u64) -> i64 {
         let Some(index) = self.index(source) else { return -9; };
         if !matches!(target, 0..=4 | 8..=15) || self.pipe_inode(source).is_none() { return -9; }
+        self.duplicate_at(source, index, target)
+    }
+    fn duplicate_at(&mut self, source: u64, index: usize, target: u64) -> i64 {
         if source != target {
             self.close(target);
-            let bit = self.bit(target);
-            self.objects[index].as_mut().unwrap().owners[self.process] |= bit;
+            self.handles[self.process][target as usize] = Some(Handle { object: index as u8, close_on_exec: false });
+            self.objects[index].as_mut().unwrap().references += 1;
         }
         target as i64
     }
     fn add(&mut self, object: Object, flags: u64) -> Result<u64, i64> {
         let i = self.objects.iter().position(Option::is_none).ok_or(-24i64)?;
-        self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, async_owner: 0, owners: [0; PROCESS_TABLES],
-            cloexec: [0; PROCESS_TABLES] });
-        let d = self.objects[i].as_mut().unwrap();
-        d.owners[self.process] = 1;
-        d.cloexec[self.process] = u16::from(flags & CLOEXEC != 0);
-        Ok(BASE + i as u64)
+        self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, async_owner: 0, references: 1 });
+        let fd = BASE as usize + i;
+        self.handles[self.process][fd] = Some(Handle { object: i as u8, close_on_exec: flags & CLOEXEC != 0 });
+        Ok(fd as u64)
     }
     pub fn create(&mut self, flags: u64) -> i64 {
         if flags & !CLOEXEC != 0 {
@@ -292,7 +276,8 @@ impl<'a> Events<'a> {
         }
         let stream = |i| Object::UnixStream { peer: Some(i), read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
         let accepted = match self.add(stream(client), 0) { Ok(fd) => (fd - BASE) as usize, Err(e) => return e };
-        self.objects[accepted].as_mut().unwrap().owners[self.process] = 0;
+        // The listener holds the new endpoint until accept transfers its reference.
+        self.handles[self.process][BASE as usize + accepted] = None;
         self.objects[accepted].as_mut().unwrap().address = Some(name.address);
         self.objects[client].as_mut().unwrap().object = stream(accepted);
         self.objects[server].as_mut().unwrap().object = Object::UnixSocket { listening: true, pending: Some(accepted) };
@@ -302,9 +287,8 @@ impl<'a> Events<'a> {
         let Some(Object::UnixSocket { listening: true, pending }) = self.entry_mut(fd).map(|d| &mut d.object) else { return -22; };
         let Some(i) = pending.take() else { return -11; };
         let d = self.objects[i].as_mut().unwrap();
-        d.owners[self.process] = 1;
         d.flags = flags & NONBLOCK;
-        d.cloexec[self.process] = u16::from(flags & CLOEXEC != 0);
+        self.handles[self.process][BASE as usize + i] = Some(Handle { object: i as u8, close_on_exec: flags & CLOEXEC != 0 });
         self.drained(fd, 1);
         (BASE + i as u64) as i64
     }
@@ -345,19 +329,18 @@ impl<'a> Events<'a> {
     }
     pub fn pipe_inode(&self, fd: u64) -> Option<u64> { self.entry(fd)?.pipe_inode }
     pub fn close(&mut self, fd: u64) -> i64 {
-        let owner = self.bit(fd);
         let Some(index) = self.index(fd) else { return -9; };
+        self.handles[self.process][fd as usize] = None;
         let d = self.objects[index].as_mut().unwrap();
-        d.owners[self.process] &= !owner;
-        d.cloexec[self.process] &= !owner;
-        if d.owners.iter().any(|&bits| bits != 0) { return 0; }
+        d.references -= 1;
+        if d.references != 0 { return 0; }
         let object = d.object;
         for n in self.names.iter_mut().flatten() {
             if n.socket == Some(index) { n.socket = None; }
         }
         match object {
             Object::UnixSocket { pending: Some(i), .. } => {
-                self.objects[i].as_mut().unwrap().owners[self.process] = 1;
+                self.handles[self.process][BASE as usize + i] = Some(Handle { object: i as u8, close_on_exec: false });
                 self.close(BASE + i as u64);
             }
             Object::UnixStream { peer: Some(i), .. } => {
@@ -410,15 +393,14 @@ impl<'a> Events<'a> {
         0
     }
     pub fn fcntl(&mut self, fd: u64, op: u64, value: u64) -> i64 {
-        let owner = self.bit(fd);
-        let process = self.process;
-        let Some(d) = self.entry_mut(fd) else { return -9; };
+        let Some(slot) = self.handles[self.process].get_mut(fd as usize).and_then(Option::as_mut) else { return -9; };
         match op {
-            1 => i64::from(d.cloexec[process] & owner != 0),
-            2 => {
-                d.cloexec[process] = (d.cloexec[process] & !owner) | if value & 1 != 0 { owner } else { 0 };
-                0
-            }
+            1 => return i64::from(slot.close_on_exec),
+            2 => { slot.close_on_exec = value & 1 != 0; return 0; }
+            _ => {}
+        }
+        let Some(d) = self.objects[usize::from(slot.object)].as_mut() else { return -9; };
+        match op {
             9 if matches!(d.object, Object::UnixStream { .. }) => i64::from(d.async_owner),
             3 => {
                 (d.flags & (NONBLOCK | ASYNC)) as i64
@@ -620,7 +602,7 @@ impl<'a> Events<'a> {
     pub fn describe_epoll(&self, process: usize, ep: u64, out: &mut [u8]) {
         let Some(i) = ep.checked_sub(BASE).and_then(|fd| usize::try_from(fd).ok()) else { return; };
         let Some(d) = self.objects.get(i).and_then(Option::as_ref) else { return; };
-        if d.owners.get(process).copied().unwrap_or(0) == 0 { return; }
+        if !self.handles.get(process).is_some_and(|slots| slots.iter().flatten().any(|h| usize::from(h.object) == i)) { return; }
         if let Object::Epoll(watches) = &d.object {
             for (record, watch) in out.chunks_exact_mut(16).zip(watches.iter().flatten()) {
                 record[..8].copy_from_slice(&watch.fd.to_le_bytes());
@@ -877,6 +859,25 @@ fn pathname_connection_moves_accepted_descriptor_to_server() {
     assert_eq!(events.close(server), 0);
     assert!(events.unix_mode(path).is_some());
     assert_eq!(events.unix_unlink(path), Some(0));
+}
+
+#[test]
+fn last_listener_close_releases_an_unaccepted_connection() {
+    let mut events = Events::new();
+    let listener = events.unix_socket(CLOEXEC) as u64;
+    let path = b"/tmp/pending";
+    assert_eq!(events.unix_bind(listener, path, 0o600), 0);
+    assert_eq!(events.unix_listen(listener), 0);
+    events.inherit(0, 1).unwrap();
+    events.select_process(2).unwrap();
+    let client = events.unix_socket(0) as u64;
+    assert_eq!(events.unix_connect(client, path), 0);
+    events.close_all(0).unwrap();
+    assert_eq!(events.read(client, &mut [0]), -11);
+    events.close_on_exec(1).unwrap();
+    assert_eq!(events.read(client, &mut [0]), 0);
+    assert_eq!(events.close(client), 0);
+    assert!(events.objects.iter().all(Option::is_none));
 }
 
 #[test]
