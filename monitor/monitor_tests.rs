@@ -1021,7 +1021,8 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
 #[test]
 fn peer_kernel_writable_segments_have_private_backing() {
     static MAIN: Ram = Ram::new();
-    static PEER: Ram = Ram::new();
+    static SECOND_BANK: memory::MailboxBank = memory::MailboxBank::new();
+    static PEER: Ram = Ram::with_mailboxes(&[], &SECOND_BANK);
     let role = channel::Role::Kernel;
     let images = [
         include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).as_slice(),
@@ -1032,6 +1033,35 @@ fn peer_kernel_writable_segments_have_private_backing() {
         table.init(ram, role, image).expect("kernel ELF load");
         table.check_isolation(ram, role);
     }
+    // The same socket slot names separate request, reply and timer state in each service.
+    let first = MAIN.mailboxes().socket_endpoint(0).unwrap();
+    let second = PEER.mailboxes().socket_endpoint(0).unwrap();
+    assert!(!core::ptr::eq(first.own, second.own));
+    assert!(!core::ptr::eq(first.peer, second.peer));
+    let before = second.own.monotonic_ms.load(core::sync::atomic::Ordering::Relaxed);
+    PEER.mailboxes().set_clock(0, true);
+    MAIN.mailboxes().advance_clocks(100);
+    assert_eq!(second.own.monotonic_ms.load(core::sync::atomic::Ordering::Relaxed), before);
+    PEER.mailboxes().advance_clocks(101);
+    PEER.mailboxes().set_clock(0, false);
+    PEER.mailboxes().advance_clocks(102);
+    assert_eq!(second.own.monotonic_ms.load(core::sync::atomic::Ordering::Relaxed), 101);
+    let mut process = linux_syscalls::Process::with_mailboxes(0, PEER.mailboxes());
+    let mut registers = [0; 15];
+    registers[0] = kernel_requests::SOCKET;
+    registers[5] = 2; // AF_INET
+    registers[4] = 1; // SOCK_STREAM
+    assert!(process.call(&MAIN, &mut registers).is_none());
+    assert_eq!(process.call(&PEER, &mut registers), Some(true));
+    let server = channel::Endpoint {
+        outbound: channel::Direction::SocketReturn, own: second.peer, peer: second.own,
+    };
+    let mut request = [0; kernel_requests::HEADER];
+    assert!(matches!(server.receive(&mut request), channel::Received::Message(kernel_requests::HEADER)));
+    assert_eq!(&request[..8], &kernel_requests::SOCKET.to_le_bytes());
+    assert!(server.send(&3u64.to_le_bytes()));
+    assert!(process.ready(&PEER, &mut registers[0]));
+    assert_eq!(registers[0], 3);
     let temp = channel::TEMP_BLOCK_BASE;
     assert_eq!(tables[0].permissions(temp), 3);
     assert_eq!(tables[1].permissions(temp), 3);

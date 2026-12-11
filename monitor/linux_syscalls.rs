@@ -5,7 +5,7 @@ const MAP_FIXED: u64 = 0x10;
 pub(super) const MAP_DENYWRITE: u64 = 0x800;
 use super::{
     channel::Received,
-    memory::{socket_endpoint, Ram},
+    memory::{MailboxBank, Ram, PRIMARY_MAILBOXES},
     kernel_requests::*,
     vmx,
 };
@@ -113,6 +113,7 @@ enum Reply {
     },
 }
 pub struct Process {
+    mailboxes: &'static MailboxBank,
     slot: usize,
     file_table: usize,
     // A blocked syscall yields to the other guests, including on one CPU.
@@ -124,7 +125,11 @@ fn now_ms() -> u64 {
 }
 impl Process {
     pub const fn new(slot: usize) -> Self {
+        Self::with_mailboxes(slot, &PRIMARY_MAILBOXES)
+    }
+    pub const fn with_mailboxes(slot: usize, mailboxes: &'static MailboxBank) -> Self {
         Self {
+            mailboxes,
             slot,
             file_table: slot,
             pending: None,
@@ -132,10 +137,10 @@ impl Process {
         }
     }
     pub fn child(&self, slot: usize) -> Self {
-        Self { file_table: self.file_table, ..Self::new(slot) }
+        Self { file_table: self.file_table, ..Self::with_mailboxes(slot, self.mailboxes) }
     }
     pub fn select_file_table(&mut self, table: usize) -> Option<()> {
-        let mailbox = socket_endpoint(self.slot)?;
+        let mailbox = self.mailboxes.socket_endpoint(self.slot)?;
         if table >= super::channel::PROCESS_TABLES { return None; }
         if self.pending.is_some() { return None; }
         self.file_table = table;
@@ -143,6 +148,7 @@ impl Process {
         Some(())
     }
     pub fn publish_file_table(&mut self) -> Option<()> { self.select_file_table(self.file_table) }
+    pub fn mailboxes(&self) -> &'static MailboxBank { self.mailboxes }
     pub fn endpoint_slot(&self) -> usize { self.slot }
     pub fn file_table(&self) -> usize { self.file_table }
 
@@ -150,7 +156,7 @@ impl Process {
 
     pub fn drain_on_exit(&mut self) -> bool {
         if self.pending.is_none() { return true; }
-        let Some(endpoint) = socket_endpoint(self.slot) else { return false };
+        let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) else { return false };
         endpoint.cancel_call();
         if endpoint.try_receive(&mut []) == Received::Empty { return false; }
         self.pending = None;
@@ -159,7 +165,7 @@ impl Process {
 
     pub fn interrupt_read(&self) {
         if matches!(self.pending, Some(Reply::Read { .. })) {
-            if let Some(endpoint) = socket_endpoint(self.slot) { endpoint.interrupt_read(); }
+            if let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) { endpoint.interrupt_read(); }
         }
     }
 
@@ -174,7 +180,7 @@ impl Process {
         let Some(expected) = self.pending else {
             return true;
         };
-        let Some(endpoint) = socket_endpoint(self.slot) else {
+        let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot).filter(|_| core::ptr::eq(self.mailboxes, ram.mailboxes())) else {
             self.pending = None;
             *result = (-5i64) as u64;
             return true;
@@ -310,6 +316,7 @@ impl Process {
         true
     }
     pub fn call(&mut self, ram: &Ram, gpr: &mut [u64; 15]) -> Option<bool> {
+        if !core::ptr::eq(self.mailboxes, ram.mailboxes()) { return None; }
         let (nr, a, b, c) = (gpr[0], gpr[5], gpr[4], gpr[3]); // RAX, RDI, RSI, RDX
                                                               // The connected forms of sendto/recvfrom have read/write semantics.
         let nr = match nr {
@@ -339,7 +346,7 @@ impl Process {
             4 | 6 => (NEWFSTATAT, -100i64 as u64, a, b, 0),
             _ => (nr, a, b, c, gpr[9]),
         };
-        let packages = &socket_endpoint(0)?.peer.packages.table(self.file_table)?;
+        let packages = &self.mailboxes.socket_endpoint(0)?.peer.packages.table(self.file_table)?;
         if let Some(answer) = super::package::syscall(ram, packages, nr, [a, b, c, stat_flags, gpr[7], gpr[8]]) {
             gpr[0] = answer.map_or_else(|e| (-i64::from(e)) as u64, |v| v as u64);
             return Some(true);
@@ -966,7 +973,7 @@ impl Process {
         for (slot, arg) in packet[..HEADER].chunks_exact_mut(8).zip(args) {
             slot.copy_from_slice(&arg.to_le_bytes());
         }
-        if socket_endpoint(self.slot)?.send(&packet[..size]) {
+        if self.mailboxes.socket_endpoint(self.slot)?.send(&packet[..size]) {
             self.socket_io = matches!(args[0], READ | WRITE) && matches!(args[1], 3..=6);
             self.pending = Some(expected);
         } else {
@@ -1016,6 +1023,7 @@ mod tests {
     #[test]
     fn pending_syscall_waits_only_for_an_empty_mailbox() {
         let mut process = Process {
+            mailboxes: &PRIMARY_MAILBOXES,
             slot: 0,
             file_table: 0,
             pending: Some(Reply::Scalar),
@@ -1065,6 +1073,7 @@ mod tests {
             (Reply::Write { capacity: 2 }, 3, 0, -5),
         ] {
             let mut process = Process {
+                mailboxes: &PRIMARY_MAILBOXES,
                 slot: 0,
                 file_table: 0,
                 pending: Some(expected),
@@ -1107,7 +1116,7 @@ mod tests {
             .init(&MAPPED, Role::Linux, include_bytes!(env!("LINUX_HTTPD")))
             .unwrap();
         let dst = STACK_TOP - 4096;
-        let endpoint = socket_endpoint(0).unwrap();
+        let endpoint = PRIMARY_MAILBOXES.socket_endpoint(0).unwrap();
         let kernel = Endpoint {
             outbound: Direction::SocketReturn,
             own: endpoint.peer,

@@ -125,8 +125,11 @@ impl Threads {
         Self::with_endpoint(0, super::channel::THREAD_SLOTS)
     }
     pub const fn with_endpoint(endpoint: usize, slot_limit: usize) -> Self {
+        Self::with_mailboxes(endpoint, slot_limit, &super::memory::PRIMARY_MAILBOXES)
+    }
+    pub const fn with_mailboxes(endpoint: usize, slot_limit: usize, bank: &'static super::memory::MailboxBank) -> Self {
         let mut slots = [const { Thread::empty() }; MAX_THREADS];
-        slots[0].syscall = super::linux_syscalls::Process::new(endpoint);
+        slots[0].syscall = super::linux_syscalls::Process::with_mailboxes(endpoint, bank);
         slots[0].id = 1;
         let mut admitted = [false; MAX_THREADS];
         let mut i = 0;
@@ -167,7 +170,7 @@ impl Threads {
         };
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
         let parent_table = self.slots[self.active].syscall.file_table();
-        let mailbox = super::memory::socket_endpoint(parent_table)?;
+        let mailbox = source.mailboxes().socket_endpoint(parent_table)?;
         let state = vmx::user_state()?;
         source.copy_process_image(dest)?;
         let context = super::memory::shim_context(0);
@@ -189,14 +192,14 @@ impl Threads {
             ForkTarget::Nested => super::channel::SUBPROCESS_TABLE,
             ForkTarget::First => endpoint,
         };
-        let mut syscall = super::linux_syscalls::Process::new(endpoint);
+        let mut syscall = super::linux_syscalls::Process::with_mailboxes(endpoint, dest.mailboxes());
         syscall.select_file_table(table)?;
-        super::memory::socket_endpoint(0)?.peer.packages.inherit(parent_table, table)?;
+        source.mailboxes().socket_endpoint(0)?.peer.packages.inherit(parent_table, table)?;
         let mut child_regs = regs.clone();
         child_regs.gpr[0] = 0;
         let generation = match target {
             ForkTarget::Worker(_) => {
-                let page = super::memory::socket_endpoint(endpoint)?.own;
+                let page = source.mailboxes().socket_endpoint(endpoint)?.own;
                 page.fork_parent_table.store(parent_table as u8, core::sync::atomic::Ordering::Relaxed);
                 &page.fork_generation
             }
@@ -224,7 +227,7 @@ impl Threads {
         }
         if stack != 0 && !ram.user_range((stack - 1) as usize, 1, true) { return Some(EFAULT); }
         let endpoint = self.slots[0].syscall.endpoint_slot();
-        let mailbox = super::memory::socket_endpoint(endpoint)?;
+        let mailbox = ram.mailboxes().socket_endpoint(endpoint)?;
         let pid = self.next_id.max(65536);
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
         let mut parent = SuspendedParent { signal_stack: self.slots[0].signal_stack, regs: regs.clone(), state: vmx::user_state()?,
@@ -246,7 +249,7 @@ impl Threads {
             child.rsp = stack;
             child.restore()?;
         }
-        super::memory::socket_endpoint(0)?.peer.packages.inherit(endpoint, super::channel::SUBPROCESS_TABLE)?;
+        ram.mailboxes().socket_endpoint(0)?.peer.packages.inherit(endpoint, super::channel::SUBPROCESS_TABLE)?;
         self.slots[0].syscall.select_file_table(super::channel::SUBPROCESS_TABLE)?;
         mailbox.own.vfork_generation.store(pid, core::sync::atomic::Ordering::Release);
         self.next_id = next;
@@ -257,13 +260,13 @@ impl Threads {
     pub fn vfork_active(&self) -> bool { self.parent.is_some() }
     pub fn begin_exec(&mut self, ram: &Ram, regs: &mut Registers) -> Option<()> {
         let pid = self.restore_parent(ram, regs)?;
-        let mailbox = super::memory::socket_endpoint(self.slots[0].syscall.endpoint_slot())?;
+        let mailbox = self.slots[0].syscall.mailboxes().socket_endpoint(self.slots[0].syscall.endpoint_slot())?;
         mailbox.own.vfork_generation.store(pid | super::channel::EXEC_GENERATION,
             core::sync::atomic::Ordering::Release);
         Some(())
     }
     pub fn finish_exec(&mut self, status: u8) -> Option<()> {
-        let mailbox = super::memory::socket_endpoint(self.slots[0].syscall.endpoint_slot())?;
+        let mailbox = self.slots[0].syscall.mailboxes().socket_endpoint(self.slots[0].syscall.endpoint_slot())?;
         mailbox.own.vfork_generation.store(0, core::sync::atomic::Ordering::Release);
         self.children.exited(self.running_subprocess.take()?, status)
     }
@@ -345,7 +348,7 @@ impl Threads {
         let pid = self.next_id;
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
         let admitted = self.admitted;
-        *self = Self::new();
+        *self = Self::with_mailboxes(self.slots[0].syscall.endpoint_slot(), 0, self.slots[0].syscall.mailboxes());
         self.admitted = admitted;
         self.slots[0].id = pid;
         self.next_id = next;
@@ -403,7 +406,7 @@ impl Threads {
         if let Some((endpoint, pid)) = self.pending_inheritance {
             // Freeze both sides of fork until the socket service takes its
             // snapshot. Either process could immediately close fds or fork again.
-            let installed = super::memory::socket_endpoint(endpoint)?.peer.inherited_pid
+            let installed = ram.mailboxes().socket_endpoint(endpoint)?.peer.inherited_pid
                 .load(core::sync::atomic::Ordering::Acquire);
             if installed < pid { return Some(false); }
             self.pending_inheritance = None;
@@ -556,7 +559,7 @@ impl Threads {
                 let leader = self.slots[0].syscall.endpoint_slot();
                 let lease = if super::channel::WORKER_VMS != 0 && i != 0 && (leader == 2 ||
                     leader == super::channel::core_thread_mailbox(0) || leader >= super::channel::worker_mailbox(0)) {
-                    HELPERS.reclaim(|slot| super::memory::socket_endpoint(slot).is_some_and(|mail|
+                    HELPERS.reclaim(|slot| ram.mailboxes().socket_endpoint(slot).is_some_and(|mail|
                         mail.try_receive(&mut []) != super::channel::Received::Empty));
                     let Some(lease) = HELPERS.acquire() else { return Some(EAGAIN); };
                     Some(lease)

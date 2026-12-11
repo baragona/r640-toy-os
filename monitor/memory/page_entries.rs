@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Only these constructors can produce the address part of a leaf.
-use super::{Direction, Ram, Role, MAILBOXES, PAGE, WB};
+use super::{Direction, Ram, Role, PAGE, WB};
 
 #[derive(Clone, Copy)]
 pub(super) enum Perms {
@@ -31,7 +31,7 @@ impl OwnedPage {
         let page = super::SHIM.0.chunks_exact(PAGE).nth(index)?;
         (index >= 2).then(|| Self(page.as_ptr() as u64).leaf(Perms::Read))
     }
-    pub fn mailbox(role: Role, direction: Direction, slot: usize) -> Option<EptLeaf> {
+    pub fn mailbox(ram: &Ram, role: Role, direction: Direction, slot: usize) -> Option<EptLeaf> {
         if role.linux_abi() || slot >= direction.pages() {
             return None;
         }
@@ -42,7 +42,7 @@ impl OwnedPage {
         } else {
             return None;
         };
-        let page = MAILBOXES.get(direction.index() + slot)?;
+        let page = ram.mailboxes().page(direction, slot)?;
         Some(Self(core::ptr::from_ref(page) as u64).leaf(perms))
     }
     pub fn leaf(self, perms: Perms) -> EptLeaf {

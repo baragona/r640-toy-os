@@ -69,7 +69,7 @@ impl Ept {
             }
             for i in 0..dir.pages() {
                 mailbox[dir.address() / PAGE + i] =
-                    Some(core::ptr::from_ref(&MAILBOXES[dir.index() + i]) as u64 | WB | perms);
+                    Some(core::ptr::from_ref(&ram.mailboxes().pages[dir.index() + i]) as u64 | WB | perms);
             }
         }
         let views = ram.file_views();

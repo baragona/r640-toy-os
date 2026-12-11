@@ -13,7 +13,47 @@ pub mod workload { include!(env!("WORKLOAD_FILES")); }
 pub use super::page::{Table, PAGE};
 pub const ENTRY: usize = 0x10_0000;
 use super::channel::{Direction, Page as Mailbox, MAILBOX_COUNT};
-static MAILBOXES: [Mailbox; MAILBOX_COUNT] = [const { Mailbox::empty() }; MAILBOX_COUNT];
+pub struct MailboxBank {
+    pages: [Mailbox; MAILBOX_COUNT],
+    clock_slots: AtomicUsize,
+}
+pub(super) static PRIMARY_MAILBOXES: MailboxBank = MailboxBank::new();
+
+impl MailboxBank {
+    pub const fn new() -> Self { Self { pages: [const { Mailbox::empty() }; MAILBOX_COUNT], clock_slots: AtomicUsize::new(0) } }
+
+    fn page(&self, direction: Direction, slot: usize) -> Option<&Mailbox> {
+        if slot >= direction.pages() { return None; }
+        self.pages.get(direction.index() + slot)
+    }
+
+    pub fn set_clock(&self, slot: usize, enabled: bool) {
+        if slot >= super::channel::SOCKET_ENDPOINTS { return; }
+        let bit = 1usize << slot;
+        if enabled {
+            self.clock_slots.fetch_or(bit, core::sync::atomic::Ordering::Release);
+        } else if self.clock_slots.load(Relaxed) & bit != 0 {
+            self.clock_slots.fetch_and(!bit, Relaxed);
+        }
+    }
+
+    pub fn advance_clocks(&self, ms: u64) {
+        let mut slots = self.clock_slots.load(core::sync::atomic::Ordering::Acquire);
+        while slots != 0 {
+            let slot = slots.trailing_zeros() as usize;
+            slots &= slots - 1;
+            if let Some(endpoint) = self.socket_endpoint(slot) { endpoint.own.monotonic_ms.fetch_max(ms, Relaxed); }
+        }
+    }
+
+    pub fn socket_endpoint(&self, slot: usize) -> Option<super::channel::Endpoint<'_>> {
+        Some(super::channel::Endpoint {
+            outbound: Direction::SocketCall,
+            own: self.page(Direction::SocketCall, slot)?,
+            peer: self.page(Direction::SocketReturn, slot)?,
+        })
+    }
+}
 const KERNEL_FILE_STORAGE: usize = 0x1a_0000;
 pub const DMA: usize = super::channel::DMA_BASE;
 pub const STACK_TOP: usize = 0x20_0000;
@@ -245,23 +285,21 @@ pub struct Ram(
     AtomicU64, // EPT generation for this VM, including native images
     AtomicUsize, // maximum heap bytes above the loaded image
     ImageFiles, // immutable filesystem assigned to this address space
+    &'static MailboxBank, // IPC backing granted to this address space
     #[cfg(test)] Option<&'static LinuxPages>, // independent backing for parallel test fixtures
 );
 const LINUX_SP: usize = boot::INITIAL_SP;
 pub const BOOT_INFO: usize = SHIM_STACK_TOP - PAGE;
+#[cfg(test)]
 pub fn socket_endpoint(slot: usize) -> Option<super::channel::Endpoint<'static>> {
-    if slot >= super::channel::SOCKET_ENDPOINTS {
-        return None;
-    }
-    Some(super::channel::Endpoint {
-        outbound: Direction::SocketCall,
-        own: &MAILBOXES[Direction::SocketCall.index() + slot],
-        peer: &MAILBOXES[Direction::SocketReturn.index() + slot],
-    })
+    PRIMARY_MAILBOXES.socket_endpoint(slot)
 }
 impl Ram {
     pub const fn new() -> Self { Self::with_image_files(PRIMARY_FILES) }
     pub const fn with_image_files(files: ImageFiles) -> Self {
+        Self::with_mailboxes(files, &PRIMARY_MAILBOXES)
+    }
+    pub const fn with_mailboxes(files: ImageFiles, mailboxes: &'static MailboxBank) -> Self {
         Self(
             [const { AtomicU8::new(0) }; STACK_TOP],
             [const { AtomicU8::new(0) }; LINUX_END / PAGE],
@@ -272,13 +310,18 @@ impl Ram {
             AtomicU64::new(0),
             AtomicUsize::new(LINUX_END),
             files,
+            mailboxes,
             #[cfg(test)] None,
         )
     }
+    pub fn mailboxes(&self) -> &'static MailboxBank { self.9 }
     pub fn image_files(&self) -> ImageFiles { self.8 }
+    pub fn same_container_resources(&self, other: &Self) -> bool {
+        core::ptr::eq(self.mailboxes(), other.mailboxes()) && core::ptr::eq(self.image_files(), other.image_files())
+    }
     pub fn high(&self) -> Option<&'static LinuxPages> {
         #[cfg(test)]
-        if self.9.is_some() { return self.9; }
+        if self.10.is_some() { return self.10; }
         BANKS.get(self.3.load(core::sync::atomic::Ordering::Acquire))
     }
     // The manager consumes the bank's unique grant on successful assignment.
@@ -301,7 +344,7 @@ impl Ram {
     #[cfg(test)]
     pub const fn with_test_image(high: &'static LinuxPages, files: ImageFiles) -> Self {
         let mut ram = Self::with_image_files(files);
-        ram.9 = Some(high);
+        ram.10 = Some(high);
         ram
     }
     pub fn reserve_code_range(&self, len: usize) -> Result<usize, i32> {
@@ -447,7 +490,7 @@ impl Ram {
     /// On failure the caller must keep the destination inactive.
     pub(super) fn copy_process_image(&self, child: &Self) -> Option<()> {
         let floor = self.4.load(Relaxed);
-        if !core::ptr::eq(self.image_files(), child.image_files()) || NODE || self.low_elf() != child.low_elf() || floor < HIGH_BASE || floor != child.4.load(Relaxed)
+        if !self.same_container_resources(child) || NODE || self.low_elf() != child.low_elf() || floor < HIGH_BASE || floor != child.4.load(Relaxed)
             || self.heap_end() != child.heap_end() || core::ptr::eq(self.high()?, child.high()?) {
             return None;
         }
@@ -1245,7 +1288,7 @@ impl Ept {
         }
         for direction in Direction::ALL {
             for slot in 0..direction.pages() {
-                if let Some(leaf) = OwnedPage::mailbox(role, direction, slot) {
+                if let Some(leaf) = OwnedPage::mailbox(ram, role, direction, slot) {
                     self.ram[0].0[direction.address() / PAGE + slot].set(leaf);
                 }
             }
