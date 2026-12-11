@@ -92,6 +92,19 @@ static RAM: [Ram; VM_COUNT] = {
     }
     guests
 };
+pub(crate) fn reserve_guest_memory(mut allocate: impl FnMut(usize) -> Option<&'static mut [core::sync::atomic::AtomicU8]>) -> Option<()> {
+    memory::reserve_worker_banks(&mut allocate)?;
+    for (role, ram) in ROLES.iter().zip(&RAM) {
+        if *role != Role::Kernel { continue; }
+        let quota = if core::ptr::eq(ram.mailboxes(), &memory::PEER_MAILBOXES) {
+            option_env!("PEER_TMPFS_MIB")
+        } else { option_env!("WORKLOAD_TMPFS_MIB") };
+        if let Some(mib) = quota.filter(|s| !s.is_empty()) {
+            ram.reserve_storage(mib, &mut allocate)?;
+        }
+    }
+    Some(())
+}
 // VM memory and device ownership are initialized before a core enters this loop.
 use super::runqueue::Doorbells;
 const BELL_BANKS: usize = (VCPUS + 1).div_ceil(super::runqueue::BELL_BANK_SLOTS);

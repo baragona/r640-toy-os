@@ -322,6 +322,7 @@ pub struct Ram(
     AtomicUsize, // maximum heap bytes above the loaded image
     ImageFiles, // immutable filesystem assigned to this address space
     &'static MailboxBank, // IPC backing granted to this address space
+    super::lock::Lock<Option<&'static [AtomicU8]>>, // private service filesystem grant
     #[cfg(test)] Option<&'static LinuxPages>, // independent backing for parallel test fixtures
 );
 const LINUX_SP: usize = boot::INITIAL_SP;
@@ -347,8 +348,26 @@ impl Ram {
             AtomicUsize::new(LINUX_END),
             files,
             mailboxes,
+            super::lock::Lock::new(None),
             #[cfg(test)] None,
         )
+    }
+    pub(super) fn reserve_storage(&self, mib: &str, allocate: impl FnOnce(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
+        let mib = mib.parse::<usize>().ok().filter(|n| (1..=1500).contains(n))?;
+        // Each 4 KiB payload carries two index words. A whole MiB of payload
+        // and its indexes together occupy a whole number of firmware pages.
+        let bytes = mib * 256 * (PAGE + 2 * core::mem::size_of::<usize>());
+        self.10.wait(|slot| {
+            if slot.is_some() { return None; }
+            let pages = allocate(bytes)?;
+            if pages.len() != bytes || pages.as_ptr() as usize % PAGE != 0 { return None; }
+            *slot = Some(pages);
+            Some(())
+        })
+    }
+    fn storage_segment(&self, role: Role, addr: usize, mem: usize, file_size: usize, flags: u32) -> Option<&'static [AtomicU8]> {
+        if role != Role::Kernel || addr != HIGH_BASE || file_size != 0 || flags != 6 { return None; }
+        self.10.wait(|slot| slot.filter(|pages| pages.len() == mem))
     }
     pub fn mailboxes(&self) -> &'static MailboxBank { self.9 }
     pub fn image_files(&self) -> ImageFiles { self.8 }
@@ -357,7 +376,7 @@ impl Ram {
     }
     pub fn high(&self) -> Option<&'static LinuxPages> {
         #[cfg(test)]
-        if self.10.is_some() { return self.10; }
+        if self.11.is_some() { return self.11; }
         BANKS.get(self.3.load(core::sync::atomic::Ordering::Acquire))
     }
     // The manager consumes the bank's unique grant on successful assignment.
@@ -380,7 +399,7 @@ impl Ram {
     #[cfg(test)]
     pub const fn with_test_image(high: &'static LinuxPages, files: ImageFiles) -> Self {
         let mut ram = Self::with_image_files(files);
-        ram.10 = Some(high);
+        ram.11 = Some(high);
         ram
     }
     pub fn reserve_code_range(&self, len: usize) -> Result<usize, i32> {
@@ -1221,6 +1240,9 @@ impl Ept {
                 if size > mem || virtual_addr != u64_at(h, 24)? as usize {
                     return None;
                 }
+                if role == Role::Kernel && addr >= HIGH_BASE {
+                    ram.storage_segment(role, addr, mem, size, flags)?;
+                }
                 let perms = match flags {
                     4 => Perms::Read,
                     5 => Perms::Execute,
@@ -1445,5 +1467,30 @@ mod private_ethernet_tests {
         assert_eq!(a.peer.writer_closed.load(Relaxed), 1);
         assert_eq!(b.peer.writer_closed.load(Relaxed), 0);
         assert_eq!(c.peer.writer_closed.load(Relaxed), 0);
+    }
+}
+
+#[test]
+fn storage_grant_requires_exact_kernel_segment_and_unique_owner() {
+    static OWNER: Ram = Ram::new();
+    static OTHER: Ram = Ram::new();
+    assert!(OWNER.reserve_storage("0", |_| panic!()).is_none());
+    assert!(OWNER.reserve_storage("1501", |_| panic!()).is_none());
+    let len = 256 * (PAGE + 16);
+    OWNER.reserve_storage("1", |size| {
+        assert_eq!(size, len);
+        let bytes = Box::leak((0..size+PAGE).map(|_| AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
+        let start = bytes.as_ptr().align_offset(PAGE);
+        bytes.get_mut(start..start+size)
+    }).unwrap();
+    assert!(OWNER.reserve_storage("1", |_| panic!()).is_none());
+    assert!(OWNER.storage_segment(Role::Kernel, HIGH_BASE, len, 0, 6).is_some());
+    assert!(OTHER.storage_segment(Role::Kernel, HIGH_BASE, len, 0, 6).is_none());
+    for (role, address, bytes, file, flags) in [
+        (Role::Linux, HIGH_BASE, len, 0, 6), (Role::Kernel, HIGH_BASE+PAGE, len, 0, 6),
+        (Role::Kernel, HIGH_BASE, len-PAGE, 0, 6), (Role::Kernel, HIGH_BASE, len, 1, 6),
+        (Role::Kernel, HIGH_BASE, len, 0, 7),
+    ] {
+        assert!(OWNER.storage_segment(role, address, bytes, file, flags).is_none());
     }
 }

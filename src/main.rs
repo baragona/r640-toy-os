@@ -112,7 +112,7 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
             return Status::UNSUPPORTED;
         }
     }
-    if monitor::reserve_worker_banks(|len| {
+    if monitor::reserve_guest_memory(|len| {
         use uefi_raw::table::boot::{AllocateType, MemoryType};
         const PAGE: usize = 4096;
         let mut address = (1u64 << 39) - 1;
