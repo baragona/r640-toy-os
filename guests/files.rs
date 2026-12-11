@@ -22,6 +22,12 @@ fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
         .find(|root| path.strip_prefix(*root).is_some_and(|tail| tail.starts_with(b"/")))
 }
 const TEMP_DIRS: usize = if TEMP_FILES == 0 { 4 } else if crate::link::channel::WORKER_VMS != 0 { 40 } else { 16 };
+#[cfg(large_tmpfs)]
+pub(crate) const TEMP_BLOCKS: usize = match usize::from_str_radix(env!("CONTAINER_TMPFS_MIB"), 10) {
+    Ok(mib) => mib * 256,
+    Err(_) => panic!("invalid tmpfs quota"),
+};
+#[cfg(not(large_tmpfs))]
 pub(crate) const TEMP_BLOCKS: usize = if crate::link::channel::WORKER_VMS != 0 { 192 } else if TEMP_FILES == 0 { 0 } else { 64 };
 const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
     || matches!(option_env!("LINUX_SQLITE_FILE"), Some(flag) if matches!(flag.as_bytes(), b"1"));
@@ -41,7 +47,7 @@ struct WritableStorage {
 impl WritableStorage {
     fn new() -> Self {
         #[cfg(not(test))]
-        { Self { blocks: &crate::link::TEMPORARY_BLOCKS, databases: &crate::link::DB_FILES } }
+        { Self { blocks: crate::link::temporary_blocks(), databases: &crate::link::DB_FILES } }
         #[cfg(test)]
         { Self {
             blocks: Box::new([const { temporary_file::Block::empty() }; TEMP_BLOCKS]),

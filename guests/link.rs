@@ -10,10 +10,25 @@ use channel::{Direction, Endpoint, Page, MAX_FRAME};
 #[cfg_attr(not(test), link_section = ".kernel_files")]
 pub(crate) static DB_FILES: [crate::files::DatabaseFile; 2] = [const { crate::files::DatabaseFile::new() }; 2];
 
-#[cfg(all(role = "kernel", not(test)))]
+#[cfg(all(role = "kernel", not(test), not(large_tmpfs)))]
 #[link_section = ".temporary_blocks"]
 pub(crate) static TEMPORARY_BLOCKS: [crate::files::temporary_file::Block; crate::files::TEMP_BLOCKS] =
     [const { crate::files::temporary_file::Block::empty() }; crate::files::TEMP_BLOCKS];
+
+#[cfg(all(role = "kernel", not(test)))]
+pub(crate) fn temporary_blocks() -> &'static [crate::files::temporary_file::Block; crate::files::TEMP_BLOCKS] {
+    #[cfg(not(large_tmpfs))]
+    { &TEMPORARY_BLOCKS }
+    #[cfg(large_tmpfs)]
+    {
+        unsafe extern "C" {
+            static container_storage: [crate::files::temporary_file::Block; crate::files::TEMP_BLOCKS];
+        }
+        // SAFETY: guest_layout.ld reserves the page-aligned zero-filled segment
+        // for this service kernel. Block contains only zero-valid atomics.
+        unsafe { &container_storage }
+    }
+}
 
 // The linker assigns these atomic objects guest addresses; the VMM supplies
 // their backing pages according to the role's EPT. They occupy no ELF payload.

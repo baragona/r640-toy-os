@@ -8,6 +8,7 @@ PHDRS {
     dma PT_LOAD FLAGS(6);
     blocks PT_LOAD FLAGS(6);
     files PT_LOAD FLAGS(6);
+    storage PT_LOAD FLAGS(6);
 }
 SECTIONS {
     .library 0x20000 : { KEEP(*(.python_library)) INCLUDE early_rodata.ld } :library
@@ -46,5 +47,9 @@ SECTIONS {
     ASSERT(SIZEOF(.kernel_files) <= 0x20000, "kernel files overlap grant window")
     .grant_probe 0x1c0000 (NOLOAD) : { KEEP(*(.grant_probe)) } :NONE
     .report report_base (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
+    .container_storage 0x400000 (NOLOAD) : {
+        container_storage = .;
+        . += storage_bytes;
+    } :storage
     /DISCARD/ : { *(.eh_frame*) *(.comment*) *(.note*) }
 }

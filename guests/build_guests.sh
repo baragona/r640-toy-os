@@ -27,9 +27,10 @@ for image in $images; do (
         test "${WORKLOAD_NETWORK:-}" = private
         export STREAM_PEER_IPV4=${PEER_IPV4:?missing private stream destination}
     fi
-    unset CONTAINER_TMPFS_PATH
+    unset CONTAINER_TMPFS_PATH CONTAINER_TMPFS_MIB
     mount=
-    if [ "$image" = kernel ]; then mount=${WORKLOAD_TMPFS_PATH:-}; fi
+    mib=
+    if [ "$image" = kernel ]; then mount=${WORKLOAD_TMPFS_PATH:-}; mib=${WORKLOAD_TMPFS_MIB:-}; fi
     role=$image
     files=$WORKLOAD_FILES
     executable=$LINUX_EXECUTABLE
@@ -48,9 +49,19 @@ if a == b or a >> 8 != b >> 8 or any(ip & 255 in (0, 255) for ip in (a, b)):
 PYNET
         fi
         mount=${PEER_TMPFS_PATH:-}
+        mib=${PEER_TMPFS_MIB:-}
         role=kernel
         files=$PEER_IMAGE_FILES
         executable=${PEER_PROGRAM##*/}
+    fi
+    storage_bytes=0
+    if [ -n "$mib" ]; then
+        test -n "$mount"
+        case "$mib" in 0*|*[!0-9]*) exit 1 ;; esac
+        test "$mib" -le 1500
+        export CONTAINER_TMPFS_MIB=$mib
+        # One 4 KiB payload and two x86-64 index words per block.
+        storage_bytes=$((mib * 256 * 4112))
     fi
     if [ -n "$mount" ]; then
         test "$LINUX_MODE" = container
@@ -74,12 +85,13 @@ PYMOUNT
         : > "$out/early_rodata.ld"
     fi
     set --
-    if [ "${APP_FAULT_TEST:-0}" = 1 ]; then set -- --cfg app_fault_test; fi
+    if [ "$storage_bytes" -gt 0 ]; then set -- --cfg large_tmpfs; fi
+    if [ "${APP_FAULT_TEST:-0}" = 1 ]; then set -- "$@" --cfg app_fault_test; fi
     if [ "${LINUX_DIAGNOSTIC:-0}" = 1 ]; then set -- "$@" --cfg linux_diagnostic; fi
     # guest_layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.
     WORKLOAD_FILES="$files" LINUX_EXECUTABLE="$executable" rustc guests/guest_main.rs "$@" --edition=2021 --target x86_64-unknown-none \
         --cfg "role=\"$role\"" -C panic=abort -C opt-level=z -C lto -C strip=symbols \
-        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$out" -C link-arg=-Tguests/guest_layout.ld \
+        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$out" -C link-arg=-Tguests/guest_layout.ld \
         -o "$out/$image.elf"
 ); done
 # The scheduler's auxiliary slot normally hosts the demo web guest.

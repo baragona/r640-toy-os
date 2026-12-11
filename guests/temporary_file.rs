@@ -2,9 +2,12 @@
 #![forbid(unsafe_code)]
 
 // Each allocated block belongs to one inode. Holes consume no blocks.
-pub(crate) const BLOCK: usize = 512;
+pub(crate) const BLOCK: usize = if cfg!(large_tmpfs) { 4096 } else { 512 };
+#[cfg(large_tmpfs)]
+const _: () = assert!(core::mem::size_of::<Block>() == 4112);
 const NONE: usize = usize::MAX;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+#[repr(C)]
 pub(crate) struct Block {
     bytes: [AtomicU8; BLOCK],
     // Initialized when the block is first taken from the private pool.
