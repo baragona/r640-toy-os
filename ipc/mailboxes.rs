@@ -42,7 +42,7 @@ const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { THREAD_SLOTS + 1 } else if 
 pub const PEER_CHILDREN: usize = match option_env!("PEER_FORK") {
     None => 0,
     Some(s) => match s.as_bytes() {
-        b"0" | b"" => 0, b"1" => 1, b"2" => 2, b"3" => 3,
+        b"0" | b"" => 0, b"1" => 1, b"2" => 2, b"3" => 3, b"4" => 4,
         _ => panic!("unsupported peer child budget"),
     },
 };

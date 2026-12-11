@@ -28,7 +28,7 @@ elif [ "${WORKLOAD_NETWORK:-}" = private ] && { [ "${PEER_THREADS:-4}" = 32 ] ||
 fi
 case "${PEER_FORK:-0}" in
     0) ;;
-    1|2|3) endpoints=$((endpoints + PEER_FORK)) ;;
+    1|2|3|4) endpoints=$((endpoints + PEER_FORK)) ;;
     *) exit 1 ;;
 esac
 images="app kernel driver web manager"
