@@ -6,6 +6,8 @@
 #[cfg(role = "app")]
 mod udp_ping;
 #[cfg(role = "kernel")]
+mod descriptors;
+#[cfg(role = "kernel")]
 mod files;
 #[cfg(role = "kernel")]
 mod events;

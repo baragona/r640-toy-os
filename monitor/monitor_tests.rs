@@ -673,6 +673,8 @@ mod ticks {
     }
 }
 
+#[path = "../guests/descriptors.rs"]
+mod descriptors;
 #[path = "../guests/files.rs"]
 mod files;
 mod link {

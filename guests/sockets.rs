@@ -3,6 +3,7 @@
 #[path = "kernel_requests.rs"]
 mod abi;
 use super::{link::Link, tcp::Server};
+use crate::descriptors::{Fork, Slot};
 use crate::link::channel::{Received, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
 use abi::*;
 use core::sync::atomic::Ordering::Relaxed;
@@ -117,7 +118,7 @@ fn native_stream() -> crate::link::channel::local_stream::Stream<'static> {
 // Copied on fork. Connection state stays shared, descriptor flags do not.
 #[derive(Clone, Copy)]
 struct DescriptorTable {
-    console_aliases: [Option<(u64, bool)>; 8],
+    console_aliases: [Option<Slot<u64>>; 8],
     stdio: [Option<u64>; 3],
     package_cloexec: u8,
     // None means absent. Some records FD_CLOEXEC for this process.
@@ -390,7 +391,7 @@ impl<'a> Sockets<'a> {
     fn close_on_exec(&mut self, process: usize) -> Option<()> {
         let pool = &Link::socket_endpoint(0).own.packages;
         for alias in &mut self.descriptors[process].console_aliases {
-            if alias.is_some_and(|(_, cloexec)| cloexec) { *alias = None; }
+            if alias.is_some_and(|slot| slot.cloexec) { *alias = None; }
         }
         self.events.close_on_exec(process)?;
         for flag in &mut self.descriptors[process].streams {
@@ -406,9 +407,7 @@ impl<'a> Sockets<'a> {
                 self.descriptors[process].stdio[fd] = None;
             }
         }
-        for fd in (crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).chain(crate::files::HIGH_FILE_FDS) {
-            if self.files.cloexec(fd).is_some_and(|flag| *flag) { self.files.close(fd); }
-        }
+        self.files.close_on_exec();
         for bit in 0..8 {
             if self.descriptors[process].package_cloexec & (1 << bit) != 0 {
                 pool.table(process)?.close(crate::link::channel::PACKAGE_FD + bit);
@@ -422,11 +421,11 @@ impl<'a> Sockets<'a> {
     }
 
     fn inherit_process_descriptors(&mut self, parent: usize, child: usize) -> Option<()> {
-        if parent >= PROCESS_TABLES || parent == child { return None; }
+        let fork = Fork::new(parent, child)?;
         Self::release_listener(&mut self.descriptors, &mut self.listener, child);
-        self.files.inherit_descriptors(parent, child);
-        self.events.inherit(parent, child)?;
-        self.descriptors[child] = self.descriptors[parent];
+        self.files.inherit(fork);
+        self.events.inherit(fork)?;
+        fork.copy(&mut self.descriptors);
         Some(())
     }
 
@@ -728,7 +727,7 @@ impl<'a> Sockets<'a> {
         let alias = self.descriptors[process].console_aliases.get(alias_index).copied().flatten();
         // Duplicates share stream state. FD_CLOEXEC and close are descriptor-local.
         let fd = if matches!(nr, WRITE | DUP) || (nr == FCNTL && matches!(b, 3 | 4)) {
-            alias.map_or(fd, |(stream, _)| stream)
+            alias.map_or(fd, |slot| slot.description)
         } else { fd };
         let inetd_fd = SSH && !shell && matches!(fd, 0 | 1);
         // fd 0 is the bidirectional connected socket in inetd mode.
@@ -852,7 +851,7 @@ impl<'a> Sockets<'a> {
                     packages.close(b);
                     self.events.close(b);
                     flags |= u64::from(self.files.status_flags(b)?) & !SOCK_CLOEXEC;
-                } else if b < 3 && alias.is_some_and(|(stream, _)| stream == b) {
+                } else if b < 3 && alias.is_some_and(|slot| slot.description == b) {
                     packages.close(b);
                     self.events.close(b);
                     self.files.close(b);
@@ -1192,15 +1191,15 @@ impl<'a> Sockets<'a> {
                 if minimum >= crate::events::FD_LIMIT { -22 } else if let Some(target) = (minimum.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
                     .find(|&n| self.descriptors[process].console_aliases[(n - CONSOLE_ALIAS_BASE) as usize].is_none()
                         && self.events.pipe_inode(n).is_none()) {
-                    self.descriptors[process].console_aliases[(target - CONSOLE_ALIAS_BASE) as usize] = Some((fd, nr == FCNTL && b == 1030));
+                    self.descriptors[process].console_aliases[(target - CONSOLE_ALIAS_BASE) as usize] = Some(Slot { description: fd, cloexec: nr == FCNTL && b == 1030 });
                     target as i64
                 } else { -24 }
             }
             DUP => -9,
             CLOSE if alias.is_some() => { self.descriptors[process].console_aliases[alias_index] = None; 0 }
-            FCNTL if alias.is_some() && b == 1 => i64::from(alias?.1),
+            FCNTL if alias.is_some() && b == 1 => i64::from(alias?.cloexec),
             FCNTL if alias.is_some() && b == 2 => {
-                self.descriptors[process].console_aliases[alias_index] = Some((alias?.0, c & 1 != 0));
+                self.descriptors[process].console_aliases[alias_index].as_mut()?.cloexec = c & 1 != 0;
                 0
             }
             FCNTL if fd <= 2 && self.descriptors[process].stdio[fd as usize].is_none() => -9,

@@ -4,6 +4,7 @@
 #[path = "kernel_requests.rs"]
 mod abi;
 mod events;
+mod descriptors;
 mod files;
 mod link;
 mod net;

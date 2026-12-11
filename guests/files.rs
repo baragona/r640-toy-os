@@ -236,11 +236,6 @@ impl Node {
         }
     }
 }
-#[derive(Clone, Copy)]
-struct FileDescriptor {
-    description: u16,
-    cloexec: bool,
-}
 
 #[derive(Clone, Copy)]
 struct Open {
@@ -272,6 +267,7 @@ impl TemporaryDirectory {
     }
 }
 
+use crate::descriptors::{Fork, Slot, Tables};
 use crate::link::channel::PROCESS_TABLES;
 const OPEN_FILES: usize = if crate::link::channel::CORE_THREADS > 1 || option_env!("CONTAINER_TMPFS_PATH").is_some() { 8 } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::link::channel::PACKAGE_FD);
@@ -321,7 +317,7 @@ pub fn strip_current_directory(mut path: &[u8]) -> &[u8] {
 pub struct Files {
     image: ImageDirectory,
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
-    handles: [[Option<FileDescriptor>; HANDLE_SLOTS]; PROCESS_TABLES],
+    handles: Tables<u16, HANDLE_SLOTS>,
     descriptions: [Option<Open>; DESCRIPTIONS],
     process: usize,
     pipes: [named_pipe::NamedPipe; NAMED_PIPES],
@@ -388,13 +384,14 @@ impl Files {
             key_lengths: [None; 2],
         }
     }
-    pub fn inherit_descriptors(&mut self, parent: usize, child: usize) {
+    pub fn inherit(&mut self, fork: Fork) {
+        let child = fork.child();
         self.release_process_locks(child);
-        self.handles[child] = self.handles[parent];
+        fork.copy(&mut self.handles);
         self.release_unused_descriptions();
         self.reclaim_unlinked();
-        self.masks[child] = self.masks[parent];
-        self.directories[child] = self.directories[parent];
+        fork.copy(&mut self.masks);
+        fork.copy(&mut self.directories);
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         self.handles.get(process)?;
@@ -483,7 +480,7 @@ impl Files {
     }
     fn install(&mut self, fd: u64, open: Open, flags: u64) {
         self.descriptions[usize::from(open.description)] = Some(open);
-        self.handles[self.process][Self::index(fd)] = Some(FileDescriptor {
+        self.handles[self.process][Self::index(fd)] = Some(Slot {
             description: open.description, cloexec: flags & 0x80000 != 0,
         });
     }
@@ -778,7 +775,7 @@ impl Files {
         }
         0
     }
-    fn descriptor(&self, fd: u64) -> Option<FileDescriptor> {
+    fn descriptor(&self, fd: u64) -> Option<Slot<u16>> {
         self.handles[self.process].get(Self::index(fd)).copied().flatten()
     }
     fn handle(&self, fd: u64) -> Result<&Open, i64> {
@@ -1070,6 +1067,12 @@ impl Files {
         let mut old = [0u8; 1024];
         let n = self.databases[0].read(len, offset as usize, &mut old[..data.len()]);
         n == data.len() && old[..n] != *data
+    }
+    // Redirected stdio has its own descriptor flags in the service.
+    pub fn close_on_exec(&mut self) {
+        for fd in (FILE_FD..FILE_FD + OPEN_FILES as u64).chain(HIGH_FILE_FDS) {
+            if self.descriptor(fd).is_some_and(|slot| slot.cloexec) { self.close(fd); }
+        }
     }
     pub fn drop_process_files(&mut self) {
         self.handles[self.process].fill(None);
@@ -1687,7 +1690,7 @@ fn whole_file_write_lock_is_owned_by_the_process() {
     let mut lock = [0; 32];
     lock[..2].copy_from_slice(&1i16.to_ne_bytes());
     assert_eq!(files.record_lock(fd, false, &mut lock), 0);
-    files.inherit_descriptors(0, 1);
+    files.inherit(Fork::new(0, 1).unwrap());
     files.select_process(1).unwrap();
     assert_eq!(files.record_lock(fd, false, &mut lock), -11);
     let mut unlock = [0; 32];
@@ -1746,7 +1749,7 @@ fn unlinked_temporary_inode_and_cursor_survive_fork() {
     files.write(fd, b"abc").unwrap();
     assert_eq!(files.unlink(name), 0);
     assert_eq!(files.unlink(name), -2);
-    files.inherit_descriptors(0, 3);
+    files.inherit(Fork::new(0, 3).unwrap());
     files.select_process(3).unwrap();
     assert_eq!(files.seek(fd, 0, 0), 0);
     let mut buf = [0u8; 1];
@@ -1783,7 +1786,7 @@ fn child_inherits_directory_and_can_change_it_independently() {
     assert_eq!(files.change_directory(b"/www"), 0);
     assert_eq!(files.change_directory(b"hello.txt/.."), -20);
     assert_eq!(files.change_directory(b"missing/.."), -2);
-    files.inherit_descriptors(0, 1);
+    files.inherit(Fork::new(0, 1).unwrap());
     files.select_process(1).unwrap();
     assert_eq!(files.directory(), b"/www");
     assert_eq!(files.change_directory(b"./../.."), 0);
@@ -1831,7 +1834,7 @@ fn replacing_a_worker_releases_only_that_workers_database_locks() {
     files.db_readers[2] = (1 << parent) | (1 << worker);
     files.db_writers[3] = 1 << worker;
     files.db_writers[4] = 1 << parent;
-    files.inherit_descriptors(parent, worker);
+    files.inherit(Fork::new(parent, worker).unwrap());
     assert_eq!(files.db_readers[2], 1 << parent);
     assert_eq!(files.db_writers[3], 0);
     assert_eq!(files.db_writers[4], 1 << parent);
@@ -1930,7 +1933,7 @@ fn flock_follows_open_file_descriptions_through_fork_and_last_close() {
     let path = b"/tmp/lock";
     let a = f.create_temp(u64::from(AT_FDCWD), path, 0x42, 0o600).unwrap() as u64;
     assert_eq!(f.flock(a, 2).0, 0);
-    f.inherit_descriptors(0, 1);
+    f.inherit(Fork::new(0, 1).unwrap());
     assert_eq!(f.close(a), 0);
     let b = f.create_temp(u64::from(AT_FDCWD), path, 2, 0).unwrap() as u64;
     assert_eq!(f.flock(b, 1 | 4).0, -11);
@@ -2192,13 +2195,13 @@ fn duplicate_flags_are_private_and_only_last_close_reclaims_the_description() {
     let copy = u64::try_from(files.duplicate(fd, 0, true)).unwrap();
     assert_eq!(files.cloexec(fd).copied(), Some(false));
     assert_eq!(files.cloexec(copy).copied(), Some(true));
-    files.inherit_descriptors(0, 1);
+    files.inherit(Fork::new(0, 1).unwrap());
     files.drop_process_files();
     files.select_process(1).unwrap();
     assert_eq!(files.close(fd), 0);
     assert_eq!(files.descriptions.iter().flatten().count(), 1);
     assert_eq!(files.write(copy, b"ok"), Ok(2));
-    files.inherit_descriptors(0, 1);
+    files.inherit(Fork::new(0, 1).unwrap());
     assert!(files.descriptions.iter().all(Option::is_none));
     assert_eq!(files.close(copy), -9);
 }
@@ -2216,7 +2219,7 @@ fn open_description_pool_recycles_after_a_child_drops_its_table() {
         count += 1;
     }
     assert!(count >= OPEN_FILES);
-    files.inherit_descriptors(0, 1);
+    files.inherit(Fork::new(0, 1).unwrap());
     files.reset_process(0).unwrap();
     assert_eq!(files.descriptions.iter().flatten().count(), count);
     files.reset_process(1).unwrap();
@@ -2237,4 +2240,19 @@ fn large_mount_can_add_schema_files_after_initialization() {
         assert!(fd >= 0, "file {i} returned {fd}");
         assert_eq!(files.close(fd as u64), 0);
     }
+}
+
+#[test]
+fn exec_closes_only_marked_file_slots_in_the_selected_process() {
+    let mut files = Files::new();
+    let fd = u64::try_from(files.open(u64::from(AT_FDCWD), b"/dev/null", 2)).unwrap();
+    let copy = u64::try_from(files.duplicate(fd, 0, true)).unwrap();
+    files.inherit(Fork::new(0, 1).unwrap());
+    files.select_process(1).unwrap();
+    files.close_on_exec();
+    assert_eq!(files.close(copy), -9);
+    assert_eq!(files.write(fd, b"child"), Ok(5));
+    files.select_process(0).unwrap();
+    assert_eq!(files.write(copy, b"parent"), Ok(6));
+    assert_eq!(files.cloexec(copy).copied(), Some(true));
 }

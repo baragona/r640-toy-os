@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Process-local descriptors for the Linux event loop. The bounded tables
 // belong to the kernel sibling, which already owns file and socket state.
+use crate::descriptors::{Fork, Slot, Tables};
 use crate::link::channel::PROCESS_TABLES;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 pub(super) const PIPE_BYTES: usize = 1024;
@@ -65,17 +66,10 @@ struct UnixName {
     socket: Option<usize>,
     mode: u32,
 }
-// Each descriptor names a shared object. Fork copies slots, and FD_CLOEXEC
-// belongs to a slot independently of status flags on the shared object.
-#[derive(Clone, Copy)]
-struct Handle {
-    object: u8,
-    close_on_exec: bool,
-}
 const _: () = assert!(N <= u8::MAX as usize);
 
 pub struct Events<'a> {
-    handles: [[Option<Handle>; FD_LIMIT as usize]; PROCESS_TABLES],
+    handles: Tables<u8, { FD_LIMIT as usize }>,
     pipes: &'a PipeBuffers,
     objects: [Option<Descriptor>; N],
     names: [Option<UnixName>; UNIX_NAMES],
@@ -98,14 +92,14 @@ impl<'a> Events<'a> {
         (8..16).contains(&fd) && self.handles.iter().any(|table| table[fd as usize].is_some())
     }
     fn index(&self, fd: u64) -> Option<usize> {
-        self.handles[self.process].get(usize::try_from(fd).ok()?)?.map(|h| usize::from(h.object))
+        self.handles[self.process].get(usize::try_from(fd).ok()?)?.map(|h| usize::from(h.description))
     }
-    pub fn inherit(&mut self, parent: usize, child: usize) -> Option<()> {
-        if parent == child || parent >= PROCESS_TABLES { return None; }
+    pub fn inherit(&mut self, fork: Fork) -> Option<()> {
+        let child = fork.child();
         self.close_all(child)?;
-        self.handles[child] = self.handles[parent];
+        fork.copy(&mut self.handles);
         for handle in self.handles[child].iter().flatten() {
-            self.objects[usize::from(handle.object)].as_mut()?.references += 1;
+            self.objects[usize::from(handle.description)].as_mut()?.references += 1;
         }
         Some(())
     }
@@ -113,7 +107,7 @@ impl<'a> Events<'a> {
         let saved = self.process;
         self.select_process(process)?;
         for fd in 0..FD_LIMIT as usize {
-            if self.handles[process][fd].is_some_and(|h| !on_exec || h.close_on_exec) {
+            if self.handles[process][fd].is_some_and(|h| !on_exec || h.cloexec) {
                 self.close(fd as u64);
             }
         }
@@ -142,7 +136,7 @@ impl<'a> Events<'a> {
     fn duplicate_at(&mut self, source: u64, index: usize, target: u64) -> i64 {
         if source != target {
             self.close(target);
-            self.handles[self.process][target as usize] = Some(Handle { object: index as u8, close_on_exec: false });
+            self.handles[self.process][target as usize] = Some(Slot { description: index as u8, cloexec: false });
             self.objects[index].as_mut().unwrap().references += 1;
         }
         target as i64
@@ -151,7 +145,7 @@ impl<'a> Events<'a> {
         let i = self.objects.iter().position(Option::is_none).ok_or(-24i64)?;
         self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, async_owner: 0, references: 1 });
         let fd = BASE as usize + i;
-        self.handles[self.process][fd] = Some(Handle { object: i as u8, close_on_exec: flags & CLOEXEC != 0 });
+        self.handles[self.process][fd] = Some(Slot { description: i as u8, cloexec: flags & CLOEXEC != 0 });
         Ok(fd as u64)
     }
     pub fn create(&mut self, flags: u64) -> i64 {
@@ -288,7 +282,7 @@ impl<'a> Events<'a> {
         let Some(i) = pending.take() else { return -11; };
         let d = self.objects[i].as_mut().unwrap();
         d.flags = flags & NONBLOCK;
-        self.handles[self.process][BASE as usize + i] = Some(Handle { object: i as u8, close_on_exec: flags & CLOEXEC != 0 });
+        self.handles[self.process][BASE as usize + i] = Some(Slot { description: i as u8, cloexec: flags & CLOEXEC != 0 });
         self.drained(fd, 1);
         (BASE + i as u64) as i64
     }
@@ -343,7 +337,7 @@ impl<'a> Events<'a> {
         }
         match object {
             Object::UnixSocket { pending: Some(i), .. } => {
-                self.handles[self.process][BASE as usize + i] = Some(Handle { object: i as u8, close_on_exec: false });
+                self.handles[self.process][BASE as usize + i] = Some(Slot { description: i as u8, cloexec: false });
                 self.close(BASE + i as u64);
             }
             Object::UnixStream { peer: Some(i), .. } => {
@@ -398,11 +392,11 @@ impl<'a> Events<'a> {
     pub fn fcntl(&mut self, fd: u64, op: u64, value: u64) -> i64 {
         let Some(slot) = self.handles[self.process].get_mut(fd as usize).and_then(Option::as_mut) else { return -9; };
         match op {
-            1 => return i64::from(slot.close_on_exec),
-            2 => { slot.close_on_exec = value & 1 != 0; return 0; }
+            1 => return i64::from(slot.cloexec),
+            2 => { slot.cloexec = value & 1 != 0; return 0; }
             _ => {}
         }
-        let Some(d) = self.objects[usize::from(slot.object)].as_mut() else { return -9; };
+        let Some(d) = self.objects[usize::from(slot.description)].as_mut() else { return -9; };
         match op {
             9 if matches!(d.object, Object::UnixStream { .. }) => i64::from(d.async_owner),
             3 => {
@@ -605,7 +599,7 @@ impl<'a> Events<'a> {
     pub fn describe_epoll(&self, process: usize, ep: u64, out: &mut [u8]) {
         let Some(i) = ep.checked_sub(BASE).and_then(|fd| usize::try_from(fd).ok()) else { return; };
         let Some(d) = self.objects.get(i).and_then(Option::as_ref) else { return; };
-        if !self.handles.get(process).is_some_and(|slots| slots.iter().flatten().any(|h| usize::from(h.object) == i)) { return; }
+        if !self.handles.get(process).is_some_and(|slots| slots.iter().flatten().any(|h| usize::from(h.description) == i)) { return; }
         if let Object::Epoll(watches) = &d.object {
             for (record, watch) in out.chunks_exact_mut(16).zip(watches.iter().flatten()) {
                 record[..8].copy_from_slice(&watch.fd.to_le_bytes());
@@ -689,7 +683,7 @@ fn capture_pipe_drains_bytes_before_eof_and_reports_hangup() {
 fn captured_output_survives_parent_close_until_child_closes_writer() {
     let mut events = Events::new();
     let [reader, writer] = events.pipe(CLOEXEC).unwrap().map(|v| v as u64);
-    events.inherit(0, 1).unwrap();
+    events.inherit(Fork::new(0, 1).unwrap()).unwrap();
     assert_eq!(events.close(writer), 0);
     assert_eq!(events.write(writer, b"x"), -9);
     assert_eq!(events.read(reader, &mut [0]), -11);
@@ -710,7 +704,7 @@ fn captured_output_survives_parent_close_until_child_closes_writer() {
 fn redirected_stdout_keeps_the_pipe_open_after_close_of_original_fd() {
     let mut events = Events::new();
     let [reader, writer] = events.pipe(CLOEXEC).unwrap().map(|v| v as u64);
-    events.inherit(0, 1).unwrap();
+    events.inherit(Fork::new(0, 1).unwrap()).unwrap();
     events.select_process(1).unwrap();
     assert_eq!(events.redirect_pipe(writer, 1), 1);
     assert_eq!(events.fcntl(1, 1, 0), 0);
@@ -754,7 +748,7 @@ fn shell_can_save_redirect_and_restore_stdout() {
 fn forked_feedback_descriptor_survives_exec_and_parent_keeps_its_endpoint() {
     let mut events = Events::new();
     let [parent, worker] = events.socket_pair(CLOEXEC).unwrap().map(|fd| fd as u64);
-    events.inherit(0, 3).unwrap();
+    events.inherit(Fork::new(0, 3).unwrap()).unwrap();
     events.select_process(3).unwrap();
     assert_eq!(events.close(parent), 0);
     assert_eq!(events.duplicate_stream_on_listener_fd(worker), 3);
@@ -775,7 +769,7 @@ fn async_socket_configuration_is_shared_by_inherited_handles_and_scoped_to_the_c
     assert_eq!(events.set_async(fd, true), 0);
     assert_eq!(events.set_async_owner(fd, 42, 41), -3);
     assert_eq!(events.set_async_owner(fd, 41, 41), 0);
-    events.inherit(0, 1).unwrap();
+    events.inherit(Fork::new(0, 1).unwrap()).unwrap();
     events.select_process(1).unwrap();
     assert_eq!(events.fcntl(fd, 9, 0), 41);
     assert_eq!(events.fcntl(fd, 3, 0) as u64 & ASYNC, ASYNC);
@@ -793,7 +787,7 @@ fn unix_stream_pair_keeps_peer_identity_until_last_close() {
     let mut buf = [0; 8];
     assert_eq!(events.read(a, &mut buf), 5);
     assert_eq!(&buf[..5], b"right");
-    events.inherit(0, 1).unwrap();
+    events.inherit(Fork::new(0, 1).unwrap()).unwrap();
     assert_eq!(events.close(a), 0);
     assert_eq!(events.readiness(b), Some(5));
     events.close_on_exec(1).unwrap();
@@ -871,7 +865,7 @@ fn last_listener_close_releases_an_unaccepted_connection() {
     let path = b"/tmp/pending";
     assert_eq!(events.unix_bind(listener, path, 0o600), 0);
     assert_eq!(events.unix_listen(listener), 0);
-    events.inherit(0, 1).unwrap();
+    events.inherit(Fork::new(0, 1).unwrap()).unwrap();
     events.select_process(2).unwrap();
     let client = events.unix_socket(0) as u64;
     assert_eq!(events.unix_connect(client, path), 0);
@@ -941,8 +935,8 @@ fn closing_a_workers_pipe_preserves_its_siblings_inherited_writer() {
     let second = PROCESS_TABLES - 1;
     events.select_process(parent).unwrap();
     let [r, w] = events.pipe(0).unwrap().map(|fd| fd as u64);
-    events.inherit(parent, first).unwrap();
-    events.inherit(parent, second).unwrap();
+    events.inherit(Fork::new(parent, first).unwrap()).unwrap();
+    events.inherit(Fork::new(parent, second).unwrap()).unwrap();
     events.close(w);
     events.select_process(first).unwrap();
     events.close(w);
