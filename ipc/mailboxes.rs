@@ -16,7 +16,7 @@ pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
     Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, b"16" => 16, b"17" => 17, _ => panic!("unsupported Passenger core thread count") },
 };
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD && EXEC_THREADS == 6);
-pub const BASE: usize = if CORE_THREADS == 17 { 0x132000 } else if CORE_THREADS > 1 || PEER_THREAD_SLOTS == 32 { 0x130000 } else if PEER_THREAD_SLOTS == 16 { 0x150000 } else { 0x160000 };
+pub const BASE: usize = if CORE_THREADS == 17 { 0x132000 } else if CORE_THREADS > 1 || PEER_THREAD_SLOTS >= 32 { 0x130000 } else if PEER_THREAD_SLOTS == 16 { 0x150000 } else { 0x160000 };
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
@@ -29,6 +29,7 @@ pub const PEER_THREAD_SLOTS: usize = if PRIVATE_ETHERNET {
             b"" | b"4" => THREAD_SLOTS,
             b"16" => 16,
             b"32" => 32,
+            b"48" => 48,
             _ => panic!("unsupported peer thread budget"),
         },
     }
@@ -36,7 +37,7 @@ pub const PEER_THREAD_SLOTS: usize = if PRIVATE_ETHERNET {
 pub const CONTAINER_PROCESS: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"container"));
 pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else if PEER_CHILDREN > 1 { THREAD_SLOTS + PEER_CHILDREN } else { THREAD_SLOTS + CONTAINER_PROCESS as usize };
 const _: () = assert!(PROCESS_TABLES <= u16::BITS as usize);
-pub const MAX_THREAD_CONTEXTS: usize = if THREAD_POOL_LIMIT >= 32 { 32 } else if PEER_THREAD_SLOTS > THREAD_SLOTS { PEER_THREAD_SLOTS } else if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
+pub const MAX_THREAD_CONTEXTS: usize = if PEER_THREAD_SLOTS == 48 { 48 } else if THREAD_POOL_LIMIT >= 32 { 32 } else if PEER_THREAD_SLOTS > THREAD_SLOTS { PEER_THREAD_SLOTS } else if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
 const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { THREAD_SLOTS + 1 } else if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
 pub const PEER_CHILDREN: usize = match option_env!("PEER_FORK") {
     None => 0,

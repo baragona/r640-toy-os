@@ -1399,7 +1399,9 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
 fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     if channel::WORKER_VMS == 0 { return; }
     static HIGH: memory::LinuxPages = memory::LinuxPages::new();
-    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    static RAM: Ram = if channel::PEER_FORK {
+        Ram::with_test_bank(&HIGH, memory::workload::FILES, &memory::PEER_MAILBOXES)
+    } else { Ram::with_linux_pages(&HIGH) };
     let mut elf = vec![0; PAGE + 1];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC

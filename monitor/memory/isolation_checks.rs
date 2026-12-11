@@ -188,9 +188,6 @@ impl Ept {
                 } else {
                     self.ram[bank].0[i].get().bits()
                 };
-                if role.linux_abi() && page >= ram.heap_end() {
-                    assert_eq!(leaf, 0, "ordinary RAM beyond manager heap grant");
-                }
                 use super::super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
                 if (PAGE_WINDOW..PAGE_WINDOW + PAGE_SLOTS * PAGE).contains(&gpa) {
                     let rights = ram.1[gpa / PAGE].load(Relaxed);
@@ -218,6 +215,9 @@ impl Ept {
                     let expected = if gpa == top - PAGE { ram.physical(gpa).unwrap() | WB | 3 } else { 0 };
                     assert_eq!(leaf, expected);
                     continue;
+                }
+                if role.linux_abi() && page >= ram.heap_end() {
+                    assert_eq!(leaf, 0, "ordinary RAM beyond manager heap grant");
                 }
                 if role.linux_abi() && (gpa == SIGNAL_ACTIONS || gpa == SHIM_STACK_TOP - PAGE || (shim_paging::PROCESS_ROOT..shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE).contains(&gpa)) {
                     assert_eq!(ram.table_word(0x6000 + gpa / PAGE * 8), gpa as u64 | 0x63);

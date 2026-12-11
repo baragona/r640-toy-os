@@ -152,13 +152,17 @@ pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<shim_syscalls::Disp
 const _: () = assert!(SESSION_LEADER + 8 <= SIGNAL_ACTIONS + PAGE);
 // Worker contexts beyond the shim prefix use a separate supervisor-only bank.
 const PREFIX_STACKS: usize = (SIGNAL_ACTIONS - TRAP_STACK_BASE) / (2 * PAGE);
-const EXTRA_STACK_BASE: usize = if super::channel::PEER_THREAD_SLOTS == 32 { super::channel::TEST_REPORT + PAGE } else { 0x1a0000 };
-const EXTRA_STACK_END: usize = EXTRA_STACK_BASE
-    + super::channel::MAX_THREAD_CONTEXTS.saturating_sub(PREFIX_STACKS) * 2 * PAGE;
+// A large peer uses the top of its private bank for trap stacks. Exclude
+// these supervisor pages from ELF loading, heap grants and fork copies.
+const HIGH_TRAP_STACKS: bool = super::channel::PEER_THREAD_SLOTS == 48;
+const EXTRA_STACK_BYTES: usize = super::channel::MAX_THREAD_CONTEXTS.saturating_sub(PREFIX_STACKS) * 2 * PAGE;
+const EXTRA_STACK_BASE: usize = if HIGH_TRAP_STACKS { LINUX_END - EXTRA_STACK_BYTES }
+    else if super::channel::PEER_THREAD_SLOTS == 32 { super::channel::TEST_REPORT + PAGE } else { 0x1a0000 };
+const EXTRA_STACK_END: usize = EXTRA_STACK_BASE + EXTRA_STACK_BYTES;
 const _: () = assert!(super::channel::MAX_THREAD_CONTEXTS <= TSS_CAPACITY
     && FIRST_TSS_SELECTOR + super::channel::MAX_THREAD_CONTEXTS * 16 <= SHIM_IDT - GDT
     && (EXTRA_STACK_END == EXTRA_STACK_BASE || super::channel::MAILBOX_END <= EXTRA_STACK_BASE)
-    && EXTRA_STACK_END <= super::resource_manager_calls::PAGE_WINDOW
+    && (HIGH_TRAP_STACKS || EXTRA_STACK_END <= super::resource_manager_calls::PAGE_WINDOW)
     && SIGNAL_ACTIONS + PAGE <= LINUX_USER_START
     && size_of::<super::shim_syscalls::SignalAction>() * super::shim_syscalls::SIGNAL_COUNT <= PAGE);
 pub fn tss_address(slot: usize) -> usize {
@@ -631,7 +635,7 @@ impl Ram {
         // each VM's own supervisor structures, resource grants and EPT pointers.
         let pages = (LINUX_USER_START..super::channel::BASE).step_by(PAGE)
             .chain((STACK_TOP - LINUX_STACK_BYTES..STACK_TOP).step_by(PAGE))
-            .chain(((if self.low_elf() { BANK_BASE } else { HIGH_BASE })..self.limit()).step_by(PAGE));
+            .chain(((if self.low_elf() { BANK_BASE } else { HIGH_BASE })..self.user_memory_end()).step_by(PAGE));
         for addr in pages {
             let index = addr / PAGE;
             let flags = self.1[index].load(Relaxed);
@@ -676,8 +680,11 @@ impl Ram {
     pub fn set_heap_budget(&self, budget: HeapBudget) {
         self.7.store(budget.0, Relaxed);
     }
+    fn user_memory_end(&self) -> usize {
+        if HIGH_TRAP_STACKS { self.limit().min(EXTRA_STACK_BASE) } else { self.limit() }
+    }
     fn heap_end(&self) -> usize {
-        self.4.load(Relaxed).saturating_add(self.7.load(Relaxed)).min(self.limit())
+        self.4.load(Relaxed).saturating_add(self.7.load(Relaxed)).min(self.user_memory_end())
     }
     // The heap belongs to this process. EPT grants RW/NX only to its bounded
     // backing. Guest PTEs control presence. VPID and global pages are disabled,
@@ -1390,7 +1397,7 @@ impl Ept {
                     }
                 } else if addr < (if role.linux_abi() { LINUX_USER_START } else { ENTRY })
                     || (end > super::channel::BASE
-                        && !kernel_files && !temp_blocks && !(role.linux_abi() && end <= ram.limit()
+                        && !kernel_files && !temp_blocks && !(role.linux_abi() && end <= ram.user_memory_end()
                             && (addr >= HIGH_BASE || ram.low_elf() && addr >= boot::INITIAL_STACK_END)))
                 {
                     return None;

@@ -22,8 +22,8 @@ fi
 if [ "${WORKLOAD_NETWORK:-}" = private ] && [ "${PEER_THREADS:-4}" = 16 ]; then
     endpoints=16
     ipc_base=0x150000
-elif [ "${WORKLOAD_NETWORK:-}" = private ] && [ "${PEER_THREADS:-4}" = 32 ]; then
-    endpoints=32
+elif [ "${WORKLOAD_NETWORK:-}" = private ] && { [ "${PEER_THREADS:-4}" = 32 ] || [ "${PEER_THREADS:-4}" = 48 ]; }; then
+    endpoints=$PEER_THREADS
     ipc_base=0x130000
 fi
 case "${PEER_FORK:-0}" in
