@@ -310,6 +310,18 @@ static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_
 pub type ImageFiles = &'static [(&'static str, &'static [u8])];
 static PRIMARY_FILES: ImageFiles = workload::FILES;
 
+#[derive(Clone, Copy)]
+struct StorageGrant {
+    data: &'static [AtomicU8],
+    // Hardware leaf tables are built before publication and never guest-mapped.
+    leaves: &'static [AtomicU8],
+}
+impl StorageGrant {
+    fn table(self, bank: usize) -> Option<&'static [AtomicU8]> {
+        self.leaves.chunks_exact(PAGE).nth(bank.checked_sub(HIGH_BASE / STACK_TOP)?)
+    }
+}
+
 #[repr(C, align(4096))]
 pub struct Ram(
     [AtomicU8; STACK_TOP],
@@ -322,7 +334,7 @@ pub struct Ram(
     AtomicUsize, // maximum heap bytes above the loaded image
     ImageFiles, // immutable filesystem assigned to this address space
     &'static MailboxBank, // IPC backing granted to this address space
-    super::lock::Lock<Option<&'static [AtomicU8]>>, // private service filesystem grant
+    super::lock::Lock<Option<StorageGrant>>, // private service filesystem grant
     #[cfg(test)] Option<&'static LinuxPages>, // independent backing for parallel test fixtures
 );
 const LINUX_SP: usize = boot::INITIAL_SP;
@@ -359,15 +371,22 @@ impl Ram {
         let bytes = mib * 256 * (PAGE + 2 * core::mem::size_of::<usize>());
         self.10.wait(|slot| {
             if slot.is_some() { return None; }
-            let pages = allocate(bytes)?;
-            if pages.len() != bytes || pages.as_ptr() as usize % PAGE != 0 { return None; }
-            *slot = Some(pages);
+            let total = bytes + bytes.div_ceil(STACK_TOP) * PAGE;
+            let pages = allocate(total)?;
+            if pages.len() != total || pages.as_ptr() as usize % PAGE != 0 { return None; }
+            let (data, leaves) = pages.split_at_mut(bytes);
+            for (page, entry) in data.chunks_exact(PAGE).zip(leaves.chunks_exact_mut(8)) {
+                let bits = page.as_ptr() as u64 | WB | Perms::Write as u64;
+                for (dst, byte) in entry.iter_mut().zip(bits.to_le_bytes()) { *dst.get_mut() = byte; }
+            }
+            for byte in &mut leaves[data.len() / PAGE * 8..] { *byte.get_mut() = 0; }
+            *slot = Some(StorageGrant { data, leaves });
             Some(())
         })
     }
-    fn storage_segment(&self, role: Role, addr: usize, mem: usize, file_size: usize, flags: u32) -> Option<&'static [AtomicU8]> {
+    fn storage_segment(&self, role: Role, addr: usize, mem: usize, file_size: usize, flags: u32) -> Option<StorageGrant> {
         if role != Role::Kernel || addr != HIGH_BASE || file_size != 0 || flags != 6 { return None; }
-        self.10.wait(|slot| slot.filter(|pages| pages.len() == mem))
+        self.10.wait(|slot| slot.filter(|grant| grant.data.len() == mem))
     }
     pub fn mailboxes(&self) -> &'static MailboxBank { self.9 }
     pub fn image_files(&self) -> ImageFiles { self.8 }
@@ -526,6 +545,10 @@ impl Ram {
         }
     }
     pub(super) fn backing(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
+        if addr >= HIGH_BASE && self.high().is_none() {
+            let start = addr - HIGH_BASE;
+            return self.10.wait(|grant| (*grant)?.data.get(start..start.checked_add(len)?));
+        }
         if (STACK_TOP..HIGH_BASE).contains(&addr) && !self.low_elf() { return self.shared()?.bytes(addr, len); }
         let (backing, start) = if addr < STACK_TOP {
             (&self.0[..], addr)
@@ -950,6 +973,8 @@ pub struct Ept {
     root: EptDirectory,
     pointers: EptDirectory,
     low_directory: EptDirectory,
+    storage_directory: EptDirectory,
+    storage: Option<StorageGrant>,
     ram: [LeafTable; LINUX_END / STACK_TOP],
     #[cfg(test)]
     views: Option<&'static FileViews>,
@@ -968,6 +993,8 @@ impl Ept {
             root: EptDirectory::empty(),
             pointers: EptDirectory::empty(),
             low_directory: EptDirectory::empty(),
+            storage_directory: EptDirectory::empty(),
+            storage: None,
             ram: [const { LeafTable::empty() }; LINUX_END / STACK_TOP],
             #[cfg(test)]
             views: None,
@@ -1272,8 +1299,17 @@ impl Ept {
                     return None;
                 }
                 if role == Role::Kernel && addr >= HIGH_BASE {
-                    ram.storage_segment(role, addr, mem, size, flags)?;
+                    let grant = ram.storage_segment(role, addr, mem, size, flags)?;
+                    if self.storage.is_some() { return None; }
                     self.storage_guest_pages(ram, mem)?;
+                    for (i, table) in grant.leaves.chunks_exact(PAGE).enumerate() {
+                        let bank = HIGH_BASE / STACK_TOP + i;
+                        let directory = if bank < 512 { &mut self.low_directory } else { &mut self.storage_directory };
+                        directory.link_storage(bank % 512, table)?;
+                    }
+                    if end > 512 * STACK_TOP { self.pointers.link(1, &self.storage_directory); }
+                    self.storage = Some(grant);
+                    continue;
                 }
                 let perms = match flags {
                     4 => Perms::Read,
@@ -1436,6 +1472,9 @@ impl Ept {
         Some((leaf & !(PAGE as u64 - 1), leaf & 7))
     }
     pub fn permissions(&self, gpa: usize) -> u64 {
+        if let Some(table) = self.storage.and_then(|grant| grant.table(gpa / STACK_TOP)) {
+            return u64::from(table[gpa % STACK_TOP / PAGE * 8].load(Relaxed) & 7);
+        }
         if let Some(mappings) = self.shared_bank.filter(|_| (STACK_TOP..HIGH_BASE).contains(&gpa)) {
             return mappings.table.0[(gpa - STACK_TOP) / PAGE].get().bits() & 7;
         }
@@ -1510,7 +1549,7 @@ fn storage_grant_requires_exact_kernel_segment_and_unique_owner() {
     assert!(OWNER.reserve_storage("1501", |_| panic!()).is_none());
     let len = 256 * (PAGE + 16);
     OWNER.reserve_storage("1", |size| {
-        assert_eq!(size, len);
+        assert_eq!(size, len + PAGE);
         let bytes = Box::leak((0..size+PAGE).map(|_| AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
         let start = bytes.as_ptr().align_offset(PAGE);
         bytes.get_mut(start..start+size)

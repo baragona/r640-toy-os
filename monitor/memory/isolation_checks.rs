@@ -5,20 +5,28 @@ use super::*;
 
 impl Ept {
     pub(crate) fn check_isolation(&self, ram: &Ram, role: Role) {
-        for (table, child) in [
-            (&self.root, &self.pointers),
-            (&self.pointers, &self.low_directory),
-        ] {
-            let mut entries = table.entries();
-            assert_eq!(entries.next(), Some(child.addr() | 7));
-            assert!(entries.all(|entry| entry == 0));
+        let storage = self.storage;
+        let end = storage.map_or(0, |grant| HIGH_BASE + grant.data.len());
+        if let Some(grant) = storage {
+            let owner = ram.storage_segment(role, HIGH_BASE, grant.data.len(), 0, 6).unwrap();
+            assert!(core::ptr::eq(owner.data, grant.data) && core::ptr::eq(owner.leaves, grant.leaves));
         }
+        let crosses_gib = end > 512 * STACK_TOP;
+        let directory_word = |base: usize| {
+            if base < HIGH_BASE || base >= end { 0 }
+            else if end - base < STACK_TOP { 0x8027 }
+            else { base as u64 | 0xe7 }
+        };
         for slot in 0..512 {
-            for (address, child) in [(0x1000, 0x2000), (0x2000, 0x3000)] {
-                assert_eq!(
-                    ram.table_word(address + slot * 8),
-                    if slot == 0 { child | 0x27 } else { 0 }
-                );
+            assert_eq!(self.root.entries().nth(slot), Some(if slot == 0 { self.pointers.addr() | 7 } else { 0 }));
+            let pd = match slot { 0 => self.low_directory.addr() | 7, 1 if crosses_gib => self.storage_directory.addr() | 7, _ => 0 };
+            assert_eq!(self.pointers.entries().nth(slot), Some(pd));
+            assert_eq!(ram.table_word(0x1000 + slot * 8), if slot == 0 { 0x2027 } else { 0 });
+            assert_eq!(ram.table_word(0x2000 + slot * 8), match slot { 0 => 0x3027, 1 if crosses_gib => 0x7027, _ => 0 });
+            if crosses_gib { assert_eq!(ram.table_word(0x7000 + slot * 8), directory_word((512 + slot) * STACK_TOP)); }
+            if end % STACK_TOP != 0 {
+                let page = end / STACK_TOP * STACK_TOP + slot * PAGE;
+                assert_eq!(ram.table_word(0x8000 + slot * 8), if page < end { page as u64 | 0x67 } else { 0 });
             }
             let directory = if slot < ram.limit() / STACK_TOP {
                 (0x6000 + slot * PAGE) as u64 | 0x27
@@ -29,7 +37,7 @@ impl Ept {
             };
             let boot = if role.linux_abi() {
                 if slot == 0 { BOOT_LEAF as u64 | 0x27 } else { 0 }
-            } else { directory };
+            } else if storage.is_some() && slot >= HIGH_BASE / STACK_TOP { directory_word(slot * STACK_TOP) } else { directory };
             assert_eq!(ram.table_word(0x3000 + slot * 8), boot);
             if role.linux_abi() {
                 let addr = slot * PAGE;
@@ -73,8 +81,17 @@ impl Ept {
             }
         }
         let views = ram.file_views();
-        for (bank, parent) in self.low_directory.entries().enumerate() {
+        for (bank, parent) in self.low_directory.entries().chain(self.storage_directory.entries()).enumerate() {
             let base = bank * STACK_TOP;
+            if let Some((grant, table)) = storage.and_then(|g| Some((g, g.table(bank)?))) {
+                assert_eq!(parent, table.as_ptr() as u64 | 7);
+                for (i, entry) in table.chunks_exact(8).enumerate() {
+                    let offset = base - HIGH_BASE + i * PAGE;
+                    let actual = u64::from_le_bytes(core::array::from_fn(|j| entry[j].load(Relaxed)));
+                    assert_eq!(actual, if offset < grant.data.len() { grant.data[offset..].as_ptr() as u64 | WB | 3 } else { 0 });
+                }
+                continue;
+            }
             let mut expected = 0;
             if base < ram.limit() {
                 expected = self.ram[bank].0.as_ptr() as u64 | 7;

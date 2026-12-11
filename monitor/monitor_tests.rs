@@ -1028,6 +1028,15 @@ fn peer_kernel_writable_segments_have_private_backing() {
         include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).as_slice(),
         include_bytes!(concat!(env!("GUEST_DIR"), "/peer-kernel.elf")).as_slice(),
     ];
+    for (ram, quota) in [(&MAIN, option_env!("WORKLOAD_TMPFS_MIB")), (&PEER, option_env!("PEER_TMPFS_MIB"))] {
+        if let Some(quota) = quota.filter(|q| !q.is_empty()) {
+            ram.reserve_storage(quota, |size| {
+                let bytes = Box::leak((0..size+PAGE).map(|_| core::sync::atomic::AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
+                let start = bytes.as_ptr().align_offset(PAGE);
+                bytes.get_mut(start..start+size)
+            }).unwrap();
+        }
+    }
     let mut tables = [Ept::new(), Ept::new()];
     for ((ram, image), table) in [&MAIN, &PEER].into_iter().zip(images).zip(&mut tables) {
         table.init(ram, role, image).expect("kernel ELF load");
@@ -1069,18 +1078,36 @@ fn peer_kernel_writable_segments_have_private_backing() {
     assert!(process.ready(&PEER, &mut registers[0]));
     assert_eq!(registers[0], 3);
     let temp = channel::TEMP_BLOCK_BASE;
-    assert_eq!(tables[0].permissions(temp), 3);
-    assert_eq!(tables[1].permissions(temp), 3);
+    let mut starts = [temp; 2];
+    for (i, quota) in [option_env!("WORKLOAD_TMPFS_MIB"), option_env!("PEER_TMPFS_MIB")].into_iter().enumerate() {
+        if let Some(mib) = quota.filter(|q| !q.is_empty()) {
+            let len = mib.parse::<usize>().unwrap() * 256 * 4112;
+            starts[i] = 4 << 20;
+            assert_eq!(tables[i].permissions(temp), 0);
+            assert_eq!(tables[i].permissions(starts[i] + len - 1), 3);
+            assert_eq!(tables[i].permissions(starts[i] + len), 0);
+            let owner = [&MAIN, &PEER][i];
+            let last = starts[i] + len - 1;
+            assert!(owner.write(last, &[0x53]));
+            let mut result = [0];
+            assert!(owner.read(last, &mut result));
+            assert_eq!(result, [0x53]);
+            assert!(!owner.write(last + 1, &[0x53]));
+            println!("service {i} storage: {len} bytes, final GPA {last:#x}");
+
+        }
+        assert_eq!(tables[i].permissions(starts[i]), 3);
+    }
     for page in (0..STACK_TOP).step_by(PAGE) {
         if tables[0].permissions(page) == 3 && tables[1].permissions(page) == 3
             && !(channel::BASE..=channel::TEST_REPORT).contains(&page) {
             assert_ne!(MAIN.physical(page).unwrap(), PEER.physical(page).unwrap());
         }
     }
-    assert!(MAIN.write(temp, b"main"));
-    assert!(PEER.write(temp, b"peer"));
+    assert!(MAIN.write(starts[0], b"main"));
+    assert!(PEER.write(starts[1], b"peer"));
     let mut value = [0; 4];
-    assert!(MAIN.read(temp, &mut value));
+    assert!(MAIN.read(starts[0], &mut value));
     assert_eq!(&value, b"main");
 }
 

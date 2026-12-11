@@ -111,6 +111,12 @@ impl EptDirectory {
     pub fn link_leaves(&mut self, slot: usize, child: &super::LeafTable) {
         self.0[slot] = DirectoryEntry(child.0.as_ptr() as u64 | 7);
     }
+    pub(super) fn link_storage(&mut self, slot: usize, table: &[core::sync::atomic::AtomicU8]) -> Option<()> {
+        let address = table.as_ptr() as u64;
+        if table.len() != PAGE || address % PAGE as u64 != 0 || self.0.get(slot)?.0 != 0 { return None; }
+        self.0[slot] = DirectoryEntry(address | 7);
+        Some(())
+    }
     pub fn entries(&self) -> impl Iterator<Item = u64> + '_ {
         self.0.iter().map(|entry| entry.0)
     }
