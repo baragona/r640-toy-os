@@ -11,30 +11,14 @@ pub(crate) type Block = [AtomicU8; BLOCK];
 
 // The kernel guest is single-threaded. Its fixed block pool lives in private
 // zero-filled RAM, so building the socket service never copies it on the stack.
-#[cfg(not(test))]
-use crate::link::TEMPORARY_BLOCKS as DATA;
-
 pub struct Blocks<const N: usize> {
-    #[cfg(test)]
-    data: [Block; N],
+    data: super::FileBacking<[Block; N]>,
     used: [bool; N],
 }
 impl<const N: usize> Blocks<N> {
-    pub const fn new() -> Self {
+    pub fn new(data: super::FileBacking<[Block; N]>) -> Self {
         assert!(N <= NONE as usize);
-        #[cfg(not(test))]
-        assert!(N == DATA.len());
-        Self {
-            #[cfg(test)]
-            data: [const { [const { AtomicU8::new(0) }; BLOCK] }; N],
-            used: [false; N]
-        }
-    }
-    fn data(&self) -> &[Block] {
-        #[cfg(test)]
-        { &self.data }
-        #[cfg(not(test))]
-        { &DATA }
+        Self { data, used: [false; N] }
     }
 }
 pub struct TemporaryFile {
@@ -75,7 +59,7 @@ impl TemporaryFile {
         let count = self.length.saturating_sub(offset).min(out.len());
         for (pos, dest) in (offset..).zip(&mut out[..count]) {
             let index = self.blocks[pos / BLOCK];
-            *dest = if index == NONE { 0 } else { pool.data()[index as usize][pos % BLOCK].load(Relaxed) };
+            *dest = if index == NONE { 0 } else { pool.data[index as usize][pos % BLOCK].load(Relaxed) };
         }
         count
     }
@@ -89,10 +73,10 @@ impl TemporaryFile {
             let free = pool.used.iter().position(|&used| !used).ok_or(-28)?;
             *index = u8::try_from(free).map_err(|_| -28)?;
             pool.used[free] = true;
-            for byte in &pool.data()[free] { byte.store(0, Relaxed); }
+            for byte in &pool.data[free] { byte.store(0, Relaxed); }
         }
         for (pos, &byte) in (start..end).zip(data) {
-            pool.data()[self.blocks[pos / BLOCK] as usize][pos % BLOCK].store(byte, Relaxed);
+            pool.data[self.blocks[pos / BLOCK] as usize][pos % BLOCK].store(byte, Relaxed);
         }
         self.length = self.length.max(end);
         Ok(())
@@ -101,7 +85,7 @@ impl TemporaryFile {
 
 #[test]
 fn pool_exhaustion_is_atomic_and_reused_blocks_hide_old_contents() {
-    let mut blocks = Blocks::<2>::new();
+    let mut blocks = Blocks::<2>::new(Box::new([const { [const { AtomicU8::new(0) }; BLOCK] }; 2]));
     let mut first = TemporaryFile::empty();
     let mut second = TemporaryFile::empty();
     first.write(&mut blocks, 0, &[0xa5; BLOCK]).unwrap();

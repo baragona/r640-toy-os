@@ -1066,7 +1066,7 @@ impl Ept {
             // Includes the core and watchdog event descriptors and per-thread pending I/O.
             Role::Kernel if super::channel::WORKER_VMS != 0 => WORKER_KERNEL_STACK_BYTES,
             Role::Kernel if super::channel::CORE_THREADS > 1 => 232 * 1024,
-            Role::Kernel if super::channel::PREFORK => 160 * 1024,
+            Role::Kernel if super::channel::PREFORK || super::channel::CONTAINER_PROCESS => 160 * 1024,
             Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O
             _ => 32 * 1024,
         };

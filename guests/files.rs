@@ -10,7 +10,7 @@ mod named_pipe;
 const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 2 };
 // A native Passenger launch used 72 temporary regular files and 84 blocks
 // during startup. Reserve room for two overlapping worker handshakes.
-const TEMP_FILES: usize = if crate::link::channel::WORKER_VMS != 0 { 144 } else if matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork")) { 24 } else { 0 };
+const TEMP_FILES: usize = if crate::link::channel::WORKER_VMS != 0 { 144 } else if crate::link::channel::PREFORK || crate::link::channel::CONTAINER_PROCESS { 24 } else { 0 };
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
 const TEMP_DIRS: usize = if TEMP_FILES == 0 { 4 } else if crate::link::channel::WORKER_VMS != 0 { 40 } else { 16 };
@@ -19,7 +19,28 @@ const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlit
     || matches!(option_env!("LINUX_SQLITE_FILE"), Some(flag) if matches!(flag.as_bytes(), b"1"));
 const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
 pub(crate) type DatabaseFile = ram_file::Storage<RAM_FILE_CAPACITY>;
-use crate::link::DB_FILES;
+// Hardware backing is in the owning kernel VM's private zero-filled ELF
+// segments. Host fixtures own allocations with the same layout.
+#[cfg(not(test))]
+pub(crate) type FileBacking<T> = &'static T;
+#[cfg(test)]
+pub(crate) type FileBacking<T> = Box<T>;
+
+struct WritableStorage {
+    blocks: FileBacking<[temporary_file::Block; TEMP_BLOCKS]>,
+    databases: FileBacking<[DatabaseFile; 2]>,
+}
+impl WritableStorage {
+    fn new() -> Self {
+        #[cfg(not(test))]
+        { Self { blocks: &crate::link::TEMPORARY_BLOCKS, databases: &crate::link::DB_FILES } }
+        #[cfg(test)]
+        { Self {
+            blocks: Box::new([const { [const { core::sync::atomic::AtomicU8::new(0) }; temporary_file::BLOCK] }; TEMP_BLOCKS]),
+            databases: Box::new([const { DatabaseFile::new() }; 2]),
+        } }
+    }
+}
 const HELLO: &[u8] = include_bytes!("../workloads/python/www/hello.txt");
 // Independent 4-byte words make skipped, reordered or duplicated chunks detectable.
 const TRANSFER: &[u8] = &{
@@ -247,6 +268,7 @@ pub struct Files {
     directories: [&'static [u8]; PROCESS_TABLES],
     pid: [u8; 32],
     pid_len: usize,
+    databases: FileBacking<[DatabaseFile; 2]>,
     db_lengths: [Option<usize>; 2],
     db_readers: [u16; 512],
     db_writers: [u16; 512],
@@ -272,16 +294,17 @@ impl Files {
     pub fn new() -> Self {
         Self::for_image(ImageDirectory {
             files: package::PACKAGE_META, tree: package::PACKAGE_TREE, cwd: package::WORKING_DIRECTORY,
-        })
+        }, WritableStorage::new())
     }
 
-    pub fn for_image(image: ImageDirectory) -> Self {
+    fn for_image(image: ImageDirectory, storage: WritableStorage) -> Self {
         Self {
             image,
             temporary_directories: [TemporaryDirectory { name: [0; 108], length: 0, mode: 0 }; TEMP_DIRS],
             handles: [[None; HANDLE_SLOTS]; PROCESS_TABLES],
             process: 0,
-            blocks: temporary_file::Blocks::new(),
+            blocks: temporary_file::Blocks::new(storage.blocks),
+            databases: storage.databases,
             pipes: [const { named_pipe::NamedPipe::new() }; NAMED_PIPES],
             temporary: [const { temporary_file::TemporaryFile::empty() }; TEMP_FILES],
             masks: [0o022; PROCESS_TABLES],
@@ -720,7 +743,7 @@ impl Files {
             return Err(-22);
         }
         if let Some(k) = node.db_index() {
-            return Ok(DB_FILES[k].read(self.db_lengths[k].ok_or(-2)?, offset as usize, out));
+            return Ok(self.databases[k].read(self.db_lengths[k].ok_or(-2)?, offset as usize, out));
         }
         if let Node::Temporary(i) = node { return Ok(self.temporary[i].read(&self.blocks, offset as usize, out)); }
         let bytes = if matches!(node, Node::Host | Node::TempHost) {
@@ -742,7 +765,7 @@ impl Files {
         let h = self.handle(fd)?;
         if let Some(k) = h.node.db_index() {
             if !h.writable() { return Err(-9); }
-            return DB_FILES[k].write(self.db_lengths[k].as_mut().ok_or(-2)?, offset as usize, data);
+            return self.databases[k].write(self.db_lengths[k].as_mut().ok_or(-2)?, offset as usize, data);
         }
         if let Node::Temporary(index) = h.node {
             if !h.writable() { return Err(-9); }
@@ -886,10 +909,10 @@ impl Files {
         let Some(len) = self.db_lengths[0] else { return false };
         let Some(journal) = self.db_lengths[1] else { return false };
         let mut magic = [0; 8];
-        DB_FILES[1].read(journal, 0, &mut magic);
+        self.databases[1].read(journal, 0, &mut magic);
         if magic != [0xd9,0xd5,0x05,0xf9,0x20,0xa1,0x63,0xd7] { return false; }
         let mut old = [0u8; 1024];
-        let n = DB_FILES[0].read(len, offset as usize, &mut old[..data.len()]);
+        let n = self.databases[0].read(len, offset as usize, &mut old[..data.len()]);
         n == data.len() && old[..n] != *data
     }
     pub fn drop_process_files(&mut self) {
@@ -916,7 +939,7 @@ impl Files {
         let Some(k) = h.node.db_index() else { return -22 };
         if !h.writable() { return -9; }
         let Some(length) = self.db_lengths[k].as_mut() else { return -2 };
-        DB_FILES[k].resize(length, len as usize).err().unwrap_or(0)
+        self.databases[k].resize(length, len as usize).err().unwrap_or(0)
     }
     pub fn duplicate_directory(&mut self, fd: u64, minimum: u64, cloexec: bool) -> i64 {
         let Ok(mut open) = self.handle(fd).copied() else { return -9; };
@@ -1636,8 +1659,8 @@ fn flock_follows_open_file_descriptions_through_fork_and_last_close() {
 
 #[test]
 fn separate_image_roots_have_their_own_names_lengths_and_working_directory() {
-    let a = Files::for_image(ImageDirectory { files: &[("/first/file", 7)], tree: &[("/first/file", 0)], cwd: b"/first" });
-    let b = Files::for_image(ImageDirectory { files: &[("/second/file", 19)], tree: &[("/second/file", 0)], cwd: b"/second" });
+    let a = Files::for_image(ImageDirectory { files: &[("/first/file", 7)], tree: &[("/first/file", 0)], cwd: b"/first" }, WritableStorage::new());
+    let b = Files::for_image(ImageDirectory { files: &[("/second/file", 19)], tree: &[("/second/file", 0)], cwd: b"/second" }, WritableStorage::new());
     for (root, own, other, directory, length) in [
         (&a, b"/first/file".as_slice(), b"/second/file".as_slice(), b"/first".as_slice(), 7),
         (&b, b"/second/file".as_slice(), b"/first/file".as_slice(), b"/second".as_slice(), 19),
@@ -1646,5 +1669,40 @@ fn separate_image_roots_have_their_own_names_lengths_and_working_directory() {
         assert_eq!(root.package_open(u64::from(AT_FDCWD), own, 0), Some(Ok(0)));
         assert_eq!(root.package_open(u64::from(AT_FDCWD), other, 0), None);
         assert_eq!(root.package_seek_position(0, 0, 0, 2), Ok(length));
+    }
+}
+
+#[test]
+fn two_filesystems_can_write_the_same_path_independently() {
+    let cwd = u64::from(AT_FDCWD);
+    let mut first = Files::new();
+    let mut second = Files::new();
+    let mut surviving = Vec::new();
+    for path in [b"/db".as_slice(), b"/db-journal", b"/tmp/same"] {
+        let temporary = path.starts_with(b"/tmp/");
+        if (temporary && TEMP_FILES == 0) || (!temporary && !SQLITE_FILES) { continue; }
+        let open = |files: &mut Files| -> u64 {
+            let fd = if temporary { files.create_temp(cwd, path, 0x42, 0o600).unwrap() }
+                     else { files.open(cwd, path, 0x42) };
+            u64::try_from(fd).unwrap()
+        };
+        let a = open(&mut first);
+        let b = open(&mut second);
+        assert_eq!(first.pwrite(a, 0, b"one"), Ok(3));
+        assert_eq!(second.pwrite(b, 0, b"two"), Ok(3));
+        let mut data = [0; 3];
+        assert_eq!(first.pread(a, 0, &mut data), Ok(3));
+        assert_eq!(&data, b"one");
+        assert_eq!(first.close(a), 0);
+        assert_eq!(second.pread(b, 0, &mut data), Ok(3));
+        assert_eq!(&data, b"two");
+        surviving.push(b);
+    }
+    drop(first);
+    for fd in surviving {
+        let mut data = [0; 3];
+        assert_eq!(second.pread(fd, 0, &mut data), Ok(3));
+        assert_eq!(&data, b"two");
+        assert_eq!(second.close(fd), 0);
     }
 }
