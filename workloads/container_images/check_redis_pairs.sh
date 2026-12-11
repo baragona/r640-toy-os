@@ -23,16 +23,11 @@ for instance in a b; do
     done
     [[ $(docker exec "$project-$instance-server" redis-cli ping) == PONG ]]
 done
+client_script=$(realpath "$(dirname "$0")/check_redis_client.py")
 client() {
-    docker run --rm -i --pull=never --network "$project-$1" "$client_image" "$python" - "$1" "$2" <<'PY'
-import sys
-from redis import Redis
-instance, action = sys.argv[1:]
-client = Redis(host="redis", port=6379, socket_timeout=5)
-if action == "set":
-    assert client.set("same-key", instance)
-assert client.get("same-key") == instance.encode()
-PY
+    docker run --rm --pull=never --network "$project-$1" \
+        --mount "type=bind,src=$client_script,dst=/redis-check.py,readonly" \
+        --entrypoint "$python" "$client_image" /redis-check.py "$1" "$2"
 }
 client a set
 client b set
