@@ -327,6 +327,9 @@ impl<'a> Events<'a> {
     pub fn waits_for_read(&self, fd: u64) -> bool {
         self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, Object::Reader { .. } | Object::UnixStream { .. }))
     }
+    pub fn pipe_reader(&self, fd: u64) -> bool {
+        matches!(self.entry(fd).map(|d| &d.object), Some(Object::Reader { .. }))
+    }
     pub fn pipe_inode(&self, fd: u64) -> Option<u64> { self.entry(fd)?.pipe_inode }
     pub fn close(&mut self, fd: u64) -> i64 {
         let Some(index) = self.index(fd) else { return -9; };

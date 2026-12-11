@@ -291,6 +291,28 @@ fn console_duplicates_belong_to_each_process(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [CLOSE, fd as u64, 0, 0], &[]).0, 0);
 }
 
+fn reopen_inherited_pipe(service: &mut sockets::Sockets) {
+    use abi::*;
+    let (ret, pair) = request(service, 0, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(ret, 0);
+    let reader = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    let path = format!("/dev/fd/{reader}");
+    let cwd = -100i64 as u64;
+    let stat = request(service, 0, [NEWFSTATAT, cwd, 0, 0], path.as_bytes());
+    assert_eq!(stat.0, 0);
+    assert_eq!(stat, request(service, 0, [NEWFSTATAT, reader, 0, 0x1000], &[]));
+    let copy = request(service, 0, [OPENAT, cwd, 0, 0x80000], path.as_bytes()).0;
+    assert!(copy >= 0);
+    let copy = copy as u64;
+    assert_eq!(request(service, 0, [FCNTL, copy, 1, 0], &[]).0, 1);
+    assert_eq!(request(service, 0, [CLOSE, reader, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [OPENAT, cwd, 0, 0], path.as_bytes()).0, -2);
+    assert_eq!(request(service, 0, [WRITE, writer, 0, 2], b"ok").0, 2);
+    assert_eq!(request(service, 0, [READ, copy, 0, 2], &[]), (2, b"ok".to_vec()));
+    for fd in [copy, writer] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
+}
+
 fn blocking_pipe_read_waits_for_data(service: &mut sockets::Sockets) {
     use abi::*;
     let (result, bytes) = request(service, 0, [PIPE2, 0, 0, 0], &[]);
@@ -789,6 +811,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, exec, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
     }
     if let Some(ip) = crate::net::STREAM_PEER { granted_byte_stream(&mut service, ip); }
+    reopen_inherited_pipe(&mut service);
     blocking_pipe_read_waits_for_data(&mut service);
     if link::channel::PREFORK && link::channel::WORKER_VMS >= 3 {
         response_file_under_directory_fd(&mut service);

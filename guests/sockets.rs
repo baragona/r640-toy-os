@@ -732,6 +732,13 @@ impl<'a> Sockets<'a> {
             absolute[prefix + 1..prefix + 1 + body.len()].copy_from_slice(body);
             &absolute[..prefix + 1 + body.len()]
         } else { body };
+        // Shell process substitution passes an inherited pipe by pathname.
+        let pipe = if matches!(nr, OPENAT | NEWFSTATAT) && !shell {
+            body.strip_prefix(b"/dev/fd/")
+                .filter(|digits| digits.iter().all(u8::is_ascii_digit))
+                .and_then(|digits| core::str::from_utf8(digits).ok()?.parse::<u64>().ok())
+                .filter(|&source| self.events.pipe_reader(source))
+        } else { None };
         let standard = (fd < 3).then(|| 1u8 << fd);
         let closed = standard.is_some_and(|bit| self.closed_stdio[process] & bit != 0);
         let alias_index = fd.wrapping_sub(CONSOLE_ALIAS_BASE) as usize;
@@ -758,6 +765,12 @@ impl<'a> Sockets<'a> {
 
         let unix_alias = fd == LISTENER && self.events.is_unix(fd);
         let owns_listener = self.listener_owners & (1 << process) != 0;
+        let pipe_copy = match nr {
+            OPENAT if c & !0x80000 == 0 => pipe.map(|source| (source, 0, c != 0)),
+            FCNTL if matches!(b, 0 | 1030) && self.events.pipe_inode(fd).is_some() =>
+                Some((fd, c, b == 1030)),
+            _ => None,
+        };
         let result: i64 = match nr {
             _ if continuation && !self.files.regular_tmpfs_handle(fd) => -9,
             _ if too_long => -36,
@@ -870,16 +883,21 @@ impl<'a> Sockets<'a> {
                 b as i64
             }
             DUP2 => -9,
-            FCNTL if matches!(b, 0 | 1030) && self.events.pipe_inode(fd).is_some() => {
-                // F_DUPFD and F_DUPFD_CLOEXEC share the open pipe description.
-                if c >= crate::events::FD_LIMIT { -22 } else if let Some(target) = (c..3).find(|&n| self.closed_stdio[process] & (1 << n) != 0)
-                    .or_else(|| (c.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
-                        .find(|&n| self.console_aliases[process][(n - CONSOLE_ALIAS_BASE) as usize].is_none()
-                            && self.events.pipe_inode(n).is_none())) {
-                    let result = self.events.redirect_pipe(fd, target);
+            OPENAT | FCNTL if pipe_copy.is_some() => {
+                let (source, minimum, cloexec) = pipe_copy?;
+                let standard = (minimum..3).find(|&n| self.closed_stdio[process] & (1 << n) != 0);
+                let target = standard.or_else(|| {
+                    (minimum.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD).find(|&n| {
+                        self.console_aliases[process][(n - CONSOLE_ALIAS_BASE) as usize].is_none()
+                            && self.events.pipe_inode(n).is_none()
+                    })
+                });
+                if minimum >= crate::events::FD_LIMIT { -22 }
+                else if let Some(target) = target {
+                    let result = self.events.redirect_pipe(source, target);
                     if result >= 0 {
                         if target < 3 { self.closed_stdio[process] &= !(1 << target); }
-                        if b == 1030 { self.events.fcntl(target, 2, 1); }
+                        if cloexec { self.events.fcntl(target, 2, 1); }
                     }
                     result
                 } else { -24 }
@@ -1481,6 +1499,8 @@ impl<'a> Sockets<'a> {
                     Some(_) => -22,
                     None if body.is_empty() && c == 0x1000 && ((crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) || self.events.pipe_inode(fd).is_some()) =>
                         self.events.pipe_inode(fd).map_or(-9, |inode| crate::files::Files::pipe_stat(inode, out)),
+                    None if pipe.is_some() && c == 0 =>
+                        crate::files::Files::pipe_stat(self.events.pipe_inode(pipe?)?, out),
                     None => self.files.stat(fd, body, c, out),
                 };
                 if ret == 0 {
