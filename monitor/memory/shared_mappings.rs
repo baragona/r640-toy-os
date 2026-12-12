@@ -1,23 +1,43 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Bounded shared anonymous mappings for fork-capable images. Only fork can copy
-//! a frame reference to another address space. No frame has an executable alias.
+//! Shared anonymous frames and grants into the local service's tmpfs.
+//! Neither backing has an executable alias.
+//!
+//! SHARED_MEMORY_PAGES bounds each process's mapping window. Setting
+//! SHARED_FILE_PAGES also reserves that many payload pages in each sufficiently
+//! large tmpfs. The service tracks open files and pending replies, while the
+//! monitor counts live aliases (including inherited ones) on the control pages.
+//! A page is reusable only after all three kinds of references have gone.
 use super::{AtomicU8, EptLeaf, GuestPage, LeafTable, OwnedPage, Ram, PAGE, STACK_TOP};
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 use super::super::channel;
 use core::sync::atomic::AtomicU16;
 
-pub(super) const ENABLED: bool = channel::PREFORK || channel::PEER_FORK;
+pub(super) const ENABLED: bool = channel::PREFORK || channel::PEER_FORK || channel::FILE_PAGES != 0;
 const SLOTS: usize = channel::budget(option_env!("SHARED_MEMORY_PAGES"), 8, STACK_TOP / PAGE);
 const FRAMES: usize = if ENABLED { SLOTS * super::MEMORY_BANKS } else { 0 };
-const _: () = assert!(FRAMES <= u16::MAX as usize && super::MEMORY_BANKS <= u8::MAX as usize);
+const _: () = assert!(FRAMES + channel::FILE_PAGES <= u16::MAX as usize && super::MEMORY_BANKS <= u8::MAX as usize);
 
 #[repr(C, align(4096))]
 struct Pool([[AtomicU8; PAGE]; FRAMES]);
 static DATA: Pool = Pool([const { [const { AtomicU8::new(0) }; PAGE] }; FRAMES]);
-pub(super) struct Frame(usize);
-impl Frame { pub(super) fn address(&self) -> u64 { DATA.0[self.0].as_ptr() as u64 } }
-static REFERENCES: [AtomicU8; FRAMES] = [const { AtomicU8::new(0) }; FRAMES];
+pub(super) struct Frame(&'static [AtomicU8]);
+impl Frame { pub(super) fn address(&self) -> u64 { self.0.as_ptr() as u64 } }
+static REFERENCES: [AtomicU16; FRAMES] = [const { AtomicU16::new(0) }; FRAMES];
+
+// The stored index selects either an anonymous frame or a page relative
+// to this bank's own grant. A service never supplies a physical address.
+fn backing(ram: &Ram, index: usize) -> Option<(&'static [AtomicU8], usize)> {
+    if index < FRAMES { return Some((DATA.0.as_flattened(), index)); }
+    Some((ram.mailboxes().file_data.wait(|data| *data)?, index - FRAMES))
+}
+fn references(ram: &Ram, index: usize) -> &AtomicU16 {
+    if index < FRAMES { return &REFERENCES[index]; }
+    let page = index - FRAMES;
+    let slot = page % channel::SOCKET_ENDPOINTS;
+    &ram.mailboxes().pages[super::Direction::SocketCall.index() + slot]
+        .mapped_files[page / channel::SOCKET_ENDPOINTS]
+}
 
 pub(super) struct Mappings {
     pub table: LeafTable,
@@ -31,7 +51,7 @@ impl Mappings {
     fn frame(&self, slot: usize) -> Option<usize> {
         usize::from(self.frames.get(slot)?.load(Acquire)).checked_sub(1)
     }
-    pub fn bytes(&self, addr: usize, len: usize) -> Option<&'static [AtomicU8]> {
+    pub fn bytes(&self, ram: &Ram, addr: usize, len: usize) -> Option<&'static [AtomicU8]> {
         let offset = addr.checked_sub(STACK_TOP)?;
         let slot = offset / PAGE;
         let frame = self.frame(slot)?;
@@ -39,14 +59,15 @@ impl Mappings {
         // the corresponding contiguous frame. Partial unmap can punch holes.
         let pages = (offset % PAGE).checked_add(len)?.div_ceil(PAGE);
         if !(1..pages).all(|i| self.frame(slot + i) == Some(frame + i)) { return None; }
-        let start = frame * PAGE + offset % PAGE;
-        DATA.0.as_flattened().get(start..start.checked_add(len)?)
+        let (data, index) = backing(ram, frame)?;
+        let start = index * PAGE + offset % PAGE;
+        data.get(start..start.checked_add(len)?)
     }
     fn protect(&self, ram: &Ram, slot: usize, prot: u8) {
         let page = STACK_TOP + slot * PAGE;
         let pte = match prot { 1 => GuestPage::Read, 3 => GuestPage::Write, _ => GuestPage::Absent };
-        let leaf = match (self.frame(slot), prot) {
-            (Some(frame), 1 | 3) => OwnedPage::shared_data(&Frame(frame), prot == 3),
+        let leaf = match (self.bytes(ram, page, PAGE), prot) {
+            (Some(bytes), 1 | 3) => OwnedPage::shared_data(&Frame(bytes), prot == 3),
             _ => EptLeaf::EMPTY,
         };
         self.table.0[slot].set(leaf);
@@ -62,7 +83,7 @@ impl Mappings {
         if let Some(frame) = self.frame(slot) {
             self.protect(ram, slot, 0);
             self.frames[slot].store(0, Release);
-            REFERENCES[frame].fetch_sub(1, AcqRel);
+            references(ram, frame).fetch_sub(1, AcqRel);
         }
     }
     pub fn clear(&self, ram: &Ram) {
@@ -73,17 +94,33 @@ impl Mappings {
         for slot in 0..SLOTS {
             if let Some(frame) = self.frame(slot) {
                 // Both tasks are stopped, and the source mapping holds a reference.
-                REFERENCES[frame].fetch_add(1, AcqRel);
+                references(ram, frame).fetch_add(1, AcqRel);
                 target.install(child, slot, frame, ram.1[STACK_TOP / PAGE + slot].load(Relaxed));
             }
         }
     }
+    fn vacant(&self, pages: usize) -> Result<usize, i32> {
+        if pages == 0 || pages > SLOTS { return Err(12); }
+        self.frames.windows(pages)
+            .position(|run| run.iter().all(|f| f.load(Acquire) == 0)).ok_or(12)
+    }
+    pub fn map_file(&self, ram: &Ram, first: usize, len: usize) -> Result<usize, i32> {
+        let pages = len.div_ceil(PAGE);
+        let end = first.checked_add(pages).ok_or(22)?;
+        let data = ram.mailboxes().file_data.wait(|data| *data).ok_or(19)?;
+        if len == 0 || end > data.len() / PAGE { return Err(22); }
+        let slot = self.vacant(pages)?;
+        for i in 0..pages {
+            let frame = FRAMES + first + i;
+            references(ram, frame).fetch_add(1, AcqRel);
+            self.install(ram, slot + i, frame, 3);
+        }
+        Ok(STACK_TOP + slot * PAGE)
+    }
     pub fn allocate(&self, ram: &Ram, len: usize, prot: u64) -> Result<usize, i32> {
         if len == 0 || !matches!(prot, 0 | 1 | 3) { return Err(22); }
         let pages = len.div_ceil(PAGE);
-        if pages > SLOTS { return Err(12); }
-        let slot = self.frames.windows(pages)
-            .position(|run| run.iter().all(|f| f.load(Acquire) == 0)).ok_or(12)?;
+        let slot = self.vacant(pages)?;
         // Claim the entire run before publishing any translation. Competing
         // allocators can only see reserved frames, never half a mapping.
         for (base, run) in REFERENCES.windows(pages).enumerate() {

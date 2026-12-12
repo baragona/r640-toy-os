@@ -172,7 +172,7 @@ impl Ept {
                     let rights = ram.1[gpa / PAGE].load(Relaxed);
                     assert!(matches!(rights, 0 | 1 | 3));
                     let expected = if rights == 0 { 0 } else {
-                        mappings.bytes(gpa, PAGE).unwrap().as_ptr() as u64 | WB | u64::from(rights)
+                        mappings.bytes(ram, gpa, PAGE).unwrap().as_ptr() as u64 | WB | u64::from(rights)
                     };
                     assert_eq!(leaf, expected);
                     continue;

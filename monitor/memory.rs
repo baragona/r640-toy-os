@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering:
 
 mod page_entries;
 mod file_mappings;
-mod shared_anonymous;
+mod shared_mappings;
 mod reservations;
 mod sparse_pages;
 use sparse_pages::Sparse;
@@ -25,6 +25,8 @@ impl EthernetPair {
 #[derive(Clone, Copy)]
 pub enum EthernetEnd { First, Second }
 pub struct MailboxBank {
+    // Published once by the owning service before any client starts.
+    file_data: super::lock::Lock<Option<&'static [AtomicU8]>>,
     ethernet: Option<(&'static EthernetPair, EthernetEnd)>,
     loopback: Option<&'static EthernetPair>,
     second_stream: Option<&'static EthernetPair>,
@@ -67,7 +69,7 @@ impl MailboxBank {
         } else { (None, None) }
     }
 
-    pub const fn new() -> Self { Self { ethernet: None, loopback: None, second_stream: None, pages: [const { Mailbox::empty() }; MAILBOX_COUNT], clock_slots: AtomicUsize::new(0) } }
+    pub const fn new() -> Self { Self { file_data: super::lock::Lock::new(None), ethernet: None, loopback: None, second_stream: None, pages: [const { Mailbox::empty() }; MAILBOX_COUNT], clock_slots: AtomicUsize::new(0) } }
 
     pub const fn with_ethernet(pair: &'static EthernetPair, end: EthernetEnd) -> Self {
         Self { ethernet: Some((pair, end)), ..Self::new() }
@@ -410,7 +412,7 @@ pub struct LinuxPages(
     FileViews,
     [LeafTable; if NODE { 2 } else { 0 }],
     file_mappings::FileMappings,
-    [shared_anonymous::Mappings; shared_anonymous::ENABLED as usize],
+    [shared_mappings::Mappings; shared_mappings::ENABLED as usize],
     AtomicBool, // fixed executable owns the normally shared low range
     #[cfg(not(test))] super::lock::Lock<Option<&'static [AtomicU8]>>,
 );
@@ -432,7 +434,7 @@ impl LinuxPages {
             FileViews::new(),
             [const { LeafTable::empty() }; if NODE { 2 } else { 0 }],
             file_mappings::FileMappings::new(),
-            [const { shared_anonymous::Mappings::empty() }; shared_anonymous::ENABLED as usize],
+            [const { shared_mappings::Mappings::empty() }; shared_mappings::ENABLED as usize],
             AtomicBool::new(false),
             #[cfg(not(test))] super::lock::Lock::new(None),
         )
@@ -522,6 +524,20 @@ impl Ram {
             *slot = Some(StorageGrant { data, leaves });
             Some(())
         })
+    }
+    pub(super) fn publish_file_data(&self) -> Option<()> {
+        let count = super::channel::FILE_PAGES;
+        if count == 0 { return Some(()); }
+        let grant = self.10.wait(|owner| *owner)?;
+        if count >= grant.data.len() / (PAGE + 16) { return Some(()); }
+        self.mailboxes().file_data.wait(|data| {
+            if data.is_some() { return None; }
+            *data = Some(grant.data.get(..count * PAGE)?);
+            Some(())
+        })
+    }
+    pub(super) fn map_tmpfs(&self, first: usize, len: usize) -> Result<usize, i32> {
+        self.shared().ok_or(19)?.map_file(self, first, len)
     }
     fn storage_segment(&self, role: Role, addr: usize, mem: usize, file_size: usize, flags: u32) -> Option<StorageGrant> {
         if role != Role::Kernel || addr != HIGH_BASE || file_size != 0 || flags != 6 { return None; }
@@ -695,7 +711,7 @@ impl Ram {
             let start = addr - HIGH_BASE;
             return self.10.wait(|grant| (*grant)?.data.get(start..start.checked_add(len)?));
         }
-        if (STACK_TOP..HIGH_BASE).contains(&addr) && !self.low_elf() { return self.shared()?.bytes(addr, len); }
+        if (STACK_TOP..HIGH_BASE).contains(&addr) && !self.low_elf() { return self.shared()?.bytes(self, addr, len); }
         let (backing, start) = if addr < STACK_TOP {
             (&self.0[..], addr)
         } else {
@@ -868,7 +884,7 @@ impl Ram {
     fn low_elf(&self) -> bool {
         BANK_BASE == STACK_TOP && self.high().is_some_and(|bank| bank.7.load(Relaxed))
     }
-    fn shared(&self) -> Option<&'static shared_anonymous::Mappings> {
+    fn shared(&self) -> Option<&'static shared_mappings::Mappings> {
         if self.low_elf() { None } else { self.high()?.6.first() }
     }
     // Whole-process exit and image replacement both exclude all guest vCPUs.
@@ -1150,7 +1166,7 @@ pub struct Ept {
     #[cfg(test)]
     views: Option<&'static FileViews>,
     #[cfg(test)]
-    shared_bank: Option<&'static shared_anonymous::Mappings>,
+    shared_bank: Option<&'static shared_mappings::Mappings>,
 }
 const IMMUTABLE: u8 = 64; // Only on anonymous-backed package mappings.
 const CALLBACK_STAGING: u8 = 16;

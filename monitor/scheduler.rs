@@ -145,6 +145,7 @@ pub(crate) fn reserve_guest_memory(mut allocate: impl FnMut(usize) -> Option<&'s
         let (_, quota) = ram.mailboxes().storage_budget();
         if let Some(mib) = quota.filter(|s| !s.is_empty()) {
             ram.reserve_storage(mib, &mut allocate)?;
+            ram.publish_file_data()?;
         }
     }
     Some(())
@@ -1256,6 +1257,7 @@ fn step(
     if !ADMISSION[id].runnable() { return Some(()); }
     cpu.select()?;
     if role.linux_abi() {
+        let mut mapping = false;
         if !threads.wait(|g| {
             // A pooled VMCS belongs to the selected thread incarnation. The
             // slot may have been recycled while the scheduler took its lock.
@@ -1267,6 +1269,10 @@ fn step(
                 cpu.generation = 0;
             }
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
+            if !ready && g.syscall().mapping_ready() {
+                mapping = true;
+                return Some(false);
+            }
             if !ready && (matches!(role, Role::SecondProcess | Role::PeerProcess | Role::Worker(_)) || role == Role::ExecChild && channel::EXEC_THREADS > 1 || role == Role::ForkChild && channel::CORE_THREADS > 1 && NESTED_CHILD.load(Relaxed)) {
                 // Several threads share this vCPU. Parking its queue claim
                 // for one pending call would also park unrelated threads.
@@ -1299,6 +1305,15 @@ fn step(
             }
             Some(ready)
         })? {
+            if mapping {
+                drop(permit);
+                let _stopped = translations.stop(crate::smp::kick);
+                threads.wait(|g| {
+                    if g.select_live(slot, cpu.generation) {
+                        g.syscall().finish_mapping(ram);
+                    }
+                });
+            }
             return Some(());
         }
         if option_env!("LINUX_DIAGNOSTIC") == Some("1") && role == Role::Linux && id == LINUX_ID && RUN_START.load(Relaxed) == 0 {

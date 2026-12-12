@@ -21,7 +21,7 @@ impl OwnedPage {
     pub fn jit(ram: &Ram, index: usize) -> Option<Self> {
         Some(Self(ram.high()?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64))
     }
-    pub(super) fn shared_data(frame: &super::shared_anonymous::Frame, writable: bool) -> EptLeaf {
+    pub(super) fn shared_data(frame: &super::shared_mappings::Frame, writable: bool) -> EptLeaf {
         Self(frame.address()).leaf(if writable { Perms::Write } else { Perms::Read })
     }
     pub fn shim_code() -> EptLeaf {

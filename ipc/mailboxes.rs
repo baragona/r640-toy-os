@@ -595,6 +595,10 @@ impl PackageTable<'_> {
     }
 }
 
+// File mappings use the first pages of a mounted tmpfs. Only the monitor
+// updates reference counts. Spread them over the existing control pages.
+pub const FILE_PAGES: usize = budget(option_env!("SHARED_FILE_PAGES"), 0, 512);
+const FILE_REFS: usize = FILE_PAGES.div_ceil(SOCKET_ENDPOINTS);
 #[repr(C, align(4096))]
 pub struct Page {
     published: AtomicU32,
@@ -616,12 +620,14 @@ pub struct Page {
     pub packages: PackageSlots,
     stream_flags: AtomicU8,
     extra_streams: [local_stream::Ring; 2],
+    pub mapped_files: [AtomicU16; FILE_REFS],
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
 const _: () = assert!(core::mem::size_of::<Page>() == 4096);
 impl Page {
     pub const fn empty() -> Self {
         Self {
+            mapped_files: [const { AtomicU16::new(0) }; FILE_REFS],
             published: AtomicU32::new(0),
             acknowledged: AtomicU32::new(0),
             interrupted: AtomicU64::new(0),

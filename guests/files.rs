@@ -1118,6 +1118,13 @@ impl Files {
         if self.temporary[i].fifo.is_some() { return -29; }
         self.temporary[i].allocate(&mut self.blocks, offset as usize, length as usize).err().unwrap_or(0)
     }
+    pub fn next_request(&mut self, slot: usize) { self.blocks.received_next(slot); }
+    pub fn map_file(&mut self, slot: usize, fd: u64, len: usize, prot: u64, pinned: impl Fn(usize) -> bool) -> i64 {
+        let handle = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
+        let Node::Temporary(index) = handle.node else { return -19 };
+        if handle.status_flags & 3 != 2 || prot != 3 { return -13; }
+        self.temporary[index].map(&mut self.blocks, slot, len, pinned).map_or_else(|e| e, |i| i as i64)
+    }
     pub fn truncate(&mut self, fd: u64, len: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
         if let Node::Temporary(index) = h.node {

@@ -221,6 +221,8 @@ pub fn cpuid(leaf: u32, host_ecx: u32) -> [u32; 4] {
 
 #[derive(Clone, Copy)]
 enum Reply {
+    MapFile(usize),
+    Mapped(u64),
     StreamMessage { header: usize, dst: usize, capacity: usize, control: (usize, usize) },
     Scalar,
     Connect,
@@ -298,7 +300,7 @@ impl Process {
     pub fn waiting_slot(&self) -> Option<usize> { self.pending.map(|_| self.slot) }
 
     pub fn drain_on_exit(&mut self) -> bool {
-        if self.pending.is_none() { return true; }
+        if matches!(self.pending, None | Some(Reply::Mapped(_))) { self.pending = None; return true; }
         let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) else { return false };
         endpoint.cancel_call();
         if endpoint.try_receive(&mut []) == Received::Empty { return false; }
@@ -319,10 +321,39 @@ impl Process {
         ))
     }
 
+    pub fn mapping_ready(&self) -> bool {
+        matches!(self.pending, Some(Reply::MapFile(_)))
+            && self.mailboxes.socket_endpoint(self.slot).is_some_and(|endpoint| endpoint.unread())
+    }
+    // Called only after stopping the address space and checking the thread
+    // incarnation. Keep the result with this thread until its next entry.
+    pub fn finish_mapping(&mut self, ram: &Ram) {
+        let Some(Reply::MapFile(len)) = self.pending else { return };
+        if !core::ptr::eq(self.mailboxes, ram.mailboxes()) { return; }
+        let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) else { return };
+        let mut reply = [0; 8];
+        let result = match endpoint.receive(&mut reply) {
+            Received::Empty => return,
+            Received::Message(8) => match i64::from_le_bytes(reply) {
+                errno @ -4095..=-1 => errno as u64,
+                page if page >= 0 => ram.map_tmpfs(page as usize, len)
+                    .map_or_else(|e| (-i64::from(e)) as u64, |addr| addr as u64),
+                _ => (-5i64) as u64,
+            },
+            _ => (-5i64) as u64,
+        };
+        self.pending = Some(Reply::Mapped(result));
+    }
     pub fn ready(&mut self, ram: &Ram, result: &mut u64) -> bool {
         let Some(expected) = self.pending else {
             return true;
         };
+        if matches!(expected, Reply::MapFile(_)) { return false; }
+        if let Reply::Mapped(value) = expected {
+            self.pending = None;
+            *result = value;
+            return true;
+        }
         let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot).filter(|_| core::ptr::eq(self.mailboxes, ram.mailboxes())) else {
             self.pending = None;
             *result = (-5i64) as u64;
@@ -414,7 +445,7 @@ impl Process {
                 Reply::Events { dst, capacity } =>
                     ret as usize <= capacity && (ret as usize).checked_mul(EPOLL_EVENT_BYTES) == Some(data.len())
                         && copy_out(ram, dst, data),
-                Reply::FileIo { .. } => false,
+                Reply::FileIo { .. } | Reply::MapFile(_) | Reply::Mapped(_) => false,
                 Reply::Write { capacity } => data.is_empty() && ret as usize <= capacity,
                 Reply::Address { dst, len, capacity } => {
                     let copied = capacity.min(data.len());
@@ -533,6 +564,13 @@ impl Process {
                 && gpr[7] as i32 == -1 && gpr[8] == 0 => {
                 gpr[0] = ram.stage_callback().map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
                 return Some(true);
+            }
+            MAP_TMPFS if super::channel::FILE_PAGES != 0 && a == 0 && b != 0
+                && b <= (super::channel::FILE_PAGES * super::memory::PAGE) as u64
+                && c == 3 && gpr[9] == 1 && gpr[8] == 0 => {
+                args = [MAP_TMPFS, gpr[7], b, c];
+                expected = Reply::MapFile(b as usize);
+                None
             }
             9 if gpr[9] == 0x21 && gpr[7] as i32 == -1 && gpr[8] == 0 => {
                 gpr[0] = ram.map_shared(b as usize, c).map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);

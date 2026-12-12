@@ -967,6 +967,24 @@ fn socket_packets_and_ethernet_frames() {
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
     assert_eq!(request(&mut service, 0, [abi::IOCTL, 1, u64::MAX, 0], &[]).0, -25);
+    #[cfg(large_tmpfs)]
+    if link::channel::FILE_PAGES > 1 {
+        let path = b"/tmp/shared";
+        let open = |flags| [abi::OPENAT, (-100i64) as u64, 0o600, flags];
+        let rw = u64::try_from(request(&mut service, 0, open(0xc2), path).0).unwrap();
+        let ro = u64::try_from(request(&mut service, 0, open(0), path).0).unwrap();
+        let len = 8192;
+        assert_eq!(request(&mut service, 0, [abi::FTRUNCATE, rw, len, 0], &[]).0, 0);
+        let map = |fd| [abi::MAP_TMPFS, fd, len, 3];
+        assert_eq!(request(&mut service, 0, map(rw), &[]).0, -22);
+        assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], path).0, 0);
+        assert_eq!(request(&mut service, 0, map(ro), &[]).0, -13);
+        assert_eq!(request(&mut service, 0, map(rw), &[]), (0, vec![]));
+        for fd in [ro, rw] {
+            assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0);
+        }
+        assert_eq!(request(&mut service, 0, map(rw), &[]).0, -9);
+    }
     let (rc, pair) = request(&mut service, 0, [abi::SOCKETPAIR, 1, 5 | abi::SOCK_NONBLOCK, 0], &[]);
     assert_eq!(rc, 0);
     let a = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;

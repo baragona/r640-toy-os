@@ -749,6 +749,7 @@ impl<'a> Sockets<'a> {
                 self.reply_len = 8;
                 return None;
             }
+            self.files.next_request(self.slot);
             self.call_len = n;
             self.sync_process_descriptors()?;
         }
@@ -1517,6 +1518,10 @@ impl<'a> Sockets<'a> {
             FCHOWN => self.files.fchown(fd, b as u32, c as u32),
             FCHMOD => self.files.fchmod(fd, b as u32),
             FALLOCATE => self.files.allocate(fd, b as i64, c as i64),
+            MAP_TMPFS if body.is_empty() => self.files.map_file(self.slot, fd, b as usize, c, |page| {
+                Link::socket_endpoint(page % SOCKET_ENDPOINTS).socket_control()
+                    .mapped_files[page / SOCKET_ENDPOINTS].load(core::sync::atomic::Ordering::Acquire) != 0
+            }),
             FTRUNCATE => self.files.truncate(fd, b),
             RENAME => self.files.rename(body, &self.events),
             UNLINKAT if fd as i32 != -100 => -9,

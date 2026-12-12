@@ -5,6 +5,8 @@
 pub(crate) const BLOCK: usize = if cfg!(large_tmpfs) { 4096 } else { 512 };
 #[cfg(large_tmpfs)]
 const _: () = assert!(core::mem::size_of::<Storage<1>>() == 4112);
+use crate::link::channel::{FILE_PAGES, SOCKET_ENDPOINTS};
+const PENDING: usize = if FILE_PAGES == 0 { 0 } else { SOCKET_ENDPOINTS };
 const NONE: usize = usize::MAX;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 #[repr(C)]
@@ -32,6 +34,9 @@ impl<const N: usize> Storage<N> {
 // zero-filled RAM, so building the socket service never copies it on the stack.
 pub struct Blocks<const N: usize> {
     data: super::FileBacking<Storage<N>>,
+    // Pages in an outstanding reply cannot be recycled before
+    // the client receives it. A new request on that endpoint proves receipt.
+    pending: [core::ops::Range<usize>; PENDING],
     // Released blocks reuse their inode link until the next allocation.
     released: usize,
     unused: usize,
@@ -39,7 +44,26 @@ pub struct Blocks<const N: usize> {
 }
 impl<const N: usize> Blocks<N> {
     pub fn new(data: super::FileBacking<Storage<N>>) -> Self {
-        Self { data, released: NONE, unused: 0, available: N }
+        let reserved = Self::RESERVED;
+        Self { data, pending: [const { 0..0 }; PENDING],
+            released: NONE, unused: reserved, available: N - reserved }
+    }
+    const RESERVED: usize = if BLOCK == 4096 && N > FILE_PAGES { FILE_PAGES } else { 0 };
+    pub fn received_next(&mut self, slot: usize) {
+        if let Some(range) = self.pending.get_mut(slot) { *range = 0..0; }
+    }
+    fn free_run(&self, pages: usize, pinned: impl Fn(usize) -> bool) -> Option<usize> {
+        let mut count = 0;
+        for i in 0..Self::RESERVED {
+            if self.data.links[i].next.load(Relaxed) != 0
+                || self.pending.iter().any(|r| r.contains(&i)) || pinned(i) {
+                count = 0;
+            } else {
+                count += 1;
+                if count == pages { return Some(i + 1 - pages); }
+            }
+        }
+        None
     }
     // reserve checks the entire operation against available before taking blocks.
     fn take(&mut self, logical: usize, next: usize) -> usize {
@@ -59,6 +83,9 @@ impl<const N: usize> Blocks<N> {
         index
     }
     fn release(&mut self, index: usize) -> usize {
+        if index < Self::RESERVED {
+            return self.data.links[index].next.swap(0, Relaxed);
+        }
         self.available += 1;
         let next = self.data.links[index].next.swap(self.released, Relaxed);
         self.released = index;
@@ -115,7 +142,38 @@ impl TemporaryFile {
             index = pool.release(index);
         }
     }
+    // Only a whole, unlinked file can be promoted. Once mapped,
+    // the descriptor and the mapping access the same contiguous blocks.
+    pub fn map<const N: usize>(&mut self, pool: &mut Blocks<N>, slot: usize, len: usize,
+        pinned: impl Fn(usize) -> bool) -> Result<usize, i64> {
+        if self.name_len != 0 || self.fifo.is_some() || self.length != len || len == 0
+            || slot >= PENDING { return Err(-22); }
+        let pages = len.div_ceil(BLOCK);
+        if self.head >= Blocks::<N>::RESERVED {
+            let first = pool.free_run(pages, pinned).ok_or(-12)?;
+            for i in first..first + pages {
+                for byte in &pool.data.bytes[i] { byte.store(0, Relaxed); }
+                pool.data.links[i].logical.store(i - first, Relaxed);
+                let next = if i + 1 == first + pages { NONE } else { i + 1 };
+                pool.data.links[i].next.store(next, Relaxed);
+            }
+            // Preserve any preallocated or written blocks and leave holes zero.
+            let mut source = self.head;
+            while source != NONE {
+                let dest = first + pool.data.links[source].logical.load(Relaxed);
+                for (dst, src) in pool.data.bytes[dest].iter().zip(&pool.data.bytes[source]) {
+                    dst.store(src.load(Relaxed), Relaxed);
+                }
+                source = pool.release(source);
+            }
+            self.last_written = NONE;
+            self.head = first;
+        }
+        pool.pending[slot] = self.head..self.head + pages;
+        Ok(self.head)
+    }
     pub fn resize<const N: usize>(&mut self, pool: &mut Blocks<N>, length: usize) -> Result<(), i64> {
+        if self.head < Blocks::<N>::RESERVED && length != self.length { return Err(-16); }
         if length > i64::MAX as usize { return Err(-27); }
         if length < self.length {
             self.release_from(pool, length.div_ceil(BLOCK));
@@ -174,6 +232,7 @@ impl TemporaryFile {
 
     fn reserve<const N: usize>(&mut self, pool: &mut Blocks<N>, start: usize, end: usize,
         mut visit: impl FnMut(usize, &[AtomicU8; BLOCK])) -> Result<(), i64> {
+        if self.head < Blocks::<N>::RESERVED && end > self.length { return Err(-16); }
         let range = start / BLOCK..end.div_ceil(BLOCK);
         // Consecutive small writes often revisit the same block. Only skip
         // a cached block when it strictly precedes the first requested one.
@@ -291,4 +350,36 @@ fn reservations_charge_only_holes_and_fail_atomically() {
     assert_eq!(bytes, [0, 42, 0]);
     file.resize(&mut pool, BLOCK).unwrap();
     other.allocate(&mut pool, 0, 2 * BLOCK).unwrap();
+}
+
+#[test]
+#[cfg(large_tmpfs)]
+fn mapped_file_bytes_are_separate_from_links_and_stay_pinned_after_close() {
+    if FILE_PAGES == 0 { return; }
+    const COUNT: usize = FILE_PAGES + 1;
+    let mut pool = Blocks::<COUNT>::new(Box::new(Storage::empty()));
+    assert_eq!(core::mem::offset_of!(Storage<COUNT>, links), COUNT * BLOCK);
+    let mut file = TemporaryFile::empty();
+    let len = BLOCK * FILE_PAGES;
+    file.create(&mut pool, b"/tmp/shared", 0o600).unwrap();
+    file.resize(&mut pool, len).unwrap();
+    assert_eq!(file.map(&mut pool, 0, len, |_| false), Err(-22));
+    file.write(&mut pool, len - 1, b"z").unwrap();
+    file.unlink();
+    assert_eq!(file.map(&mut pool, 0, len, |_| false), Ok(0));
+    assert_eq!(pool.data.bytes[FILE_PAGES - 1][BLOCK - 1].load(Relaxed), b'z');
+    pool.data.bytes[0][0].store(42, Relaxed);
+    let mut byte = [0];
+    assert_eq!(file.read(&pool, 0, &mut byte), 1);
+    assert_eq!(byte, [42]);
+    file.write(&mut pool, len - 1, b"a").unwrap();
+    assert_eq!(pool.data.bytes[FILE_PAGES - 1][BLOCK - 1].load(Relaxed), b'a');
+    assert_eq!(file.resize(&mut pool, 0), Err(-16));
+    file.clear_contents(&mut pool);
+    file.resize(&mut pool, len).unwrap();
+    assert_eq!(file.map(&mut pool, 1, len, |_| false), Err(-12));
+    pool.received_next(0);
+    assert_eq!(file.map(&mut pool, 1, len, |i| i == 0), Err(-12));
+    assert_eq!(file.map(&mut pool, 1, len, |_| false), Ok(0));
+    assert_eq!(pool.data.bytes[0][0].load(Relaxed), 0);
 }

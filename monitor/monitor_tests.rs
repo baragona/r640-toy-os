@@ -1642,3 +1642,73 @@ fn process_slots_pack_independent_thread_budgets() {
     }
     assert!(channel::process_slots::<0>(0, &[]).is_empty());
 }
+
+#[test]
+#[cfg(peer_image_test)]
+fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap() {
+    use channel::{Direction, Endpoint, Received, Role};
+    use core::sync::atomic::{AtomicU8, Ordering::Acquire};
+    use memory::{LinuxPages, MailboxBank};
+    if channel::FILE_PAGES < 2 { return; }
+    #[allow(dead_code)]
+    mod peer { include!(env!("PEER_IMAGE_FILES")); }
+    static BANK: MailboxBank = MailboxBank::new();
+    static SERVICE: Ram = Ram::with_mailboxes(&[], &BANK);
+    static HIGH: LinuxPages = LinuxPages::new();
+    static CLIENT: Ram = Ram::with_test_bank(&HIGH, peer::FILES, &BANK);
+    static OTHER: MailboxBank = MailboxBank::new();
+    static FOREIGN: Ram = Ram::with_test_bank(&HIGH, peer::FILES, &OTHER);
+    SERVICE.reserve_storage("4", |size| {
+        let data = Box::leak((0..size+PAGE).map(|_| AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
+        let start = data.as_ptr().align_offset(PAGE);
+        data.get_mut(start..start+size)
+    }).unwrap();
+    SERVICE.publish_file_data().unwrap();
+    assert!(SERVICE.publish_file_data().is_none());
+    let mut ept = Ept::new();
+    ept.init(&CLIENT, Role::PeerProcess, include_bytes!(env!("PEER_PROGRAM"))).unwrap();
+    assert_eq!(FOREIGN.map_tmpfs(0, PAGE), Err(19));
+    let endpoint = BANK.socket_endpoint(0).unwrap();
+    let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
+    let mut process = linux_syscalls::Process::with_mailboxes(0, &BANK);
+    let mut map = |first: i64| {
+        let mut regs = [0; 15];
+        regs[0] = 9;
+        regs[4] = 2 * PAGE as u64;
+        regs[3] = 3;
+        regs[9] = 1;
+        regs[7] = 16;
+        assert_eq!(process.call(&CLIENT, &mut regs), Some(true));
+        let mut packet = [0; 32];
+        assert_eq!(service.receive(&mut packet), Received::Message(32));
+        assert_eq!(packet.as_slice(), [9u64, 16, 2 * PAGE as u64, 3].map(u64::to_le_bytes).concat());
+        assert!(service.send(&first.to_le_bytes()));
+        assert!(process.mapping_ready());
+        assert!(!process.ready(&CLIENT, &mut regs[0]));
+        process.finish_mapping(&CLIENT);
+        assert!(process.ready(&CLIENT, &mut regs[0]));
+        regs[0] as i64
+    };
+    assert_eq!(map(-9), -9);
+    assert_eq!(map(i64::MAX), -22);
+    assert_eq!(map(channel::FILE_PAGES as i64 - 1), -22);
+    let addr = usize::try_from(map(0)).unwrap();
+    let alias = usize::try_from(map(0)).unwrap();
+    assert_ne!(addr, alias);
+    let refs = endpoint.socket_control().mapped_files.first().unwrap();
+    assert_eq!(refs.load(Acquire), 2);
+    assert_eq!(ept.permissions(addr), 3);
+    assert!(CLIENT.write(addr + PAGE - 1, b"ab"));
+    let mut data = [0; 2];
+    assert!(SERVICE.read((4 << 20) + PAGE - 1, &mut data));
+    assert_eq!(&data, b"ab");
+    assert!(CLIENT.read(alias + PAGE - 1, &mut data));
+    assert_eq!(&data, b"ab");
+    assert_eq!(CLIENT.change_anonymous(addr, PAGE, Some(5)), Err(22));
+    ept.check_isolation(&CLIENT, Role::PeerProcess);
+    CLIENT.change_anonymous(addr, 2 * PAGE, None).unwrap();
+    assert_eq!(refs.load(Acquire), 1);
+    CLIENT.release_shared();
+    assert_eq!(refs.load(Acquire), 0);
+    assert_eq!(ept.permissions(alias), 0);
+}
