@@ -36,20 +36,44 @@ fn copy_in(ram: &Ram, addr: usize, out: &mut [u8]) -> Result<(), i32> {
     (ram.user_range(addr, out.len(), false) && ram.read(addr, out)).then_some(()).ok_or(14)
 }
 
-// Wrap the service-provided struct ucred in a Linux x86-64 cmsghdr.
+// Linux x86-64 cmsghdr. Only one SCM_RIGHTS descriptor is supported.
+fn send_right(ram: &Ram, src: usize, len: u64) -> Result<u32, i32> {
+    if !(20..=24).contains(&len) { return Err(95); }
+    let mut message = [0; 20];
+    copy_in(ram, src, &mut message)?;
+    if message[..8] != 20u64.to_ne_bytes() || message[8..12] != 1u32.to_ne_bytes()
+        || message[12..16] != 1u32.to_ne_bytes() { return Err(95); }
+    Ok(u32::from_ne_bytes(message[16..].try_into().unwrap()))
+}
+
+// Service trailers contain optional ucred (12 bytes), then an optional fd
+// (4 bytes). A discarded descriptor is reported as -1 and sets MSG_CTRUNC.
 fn receive_control(ram: &Ram, (dst, capacity): (usize, usize), trailer: &[u8]) -> Option<(u64, u32)> {
     const MSG_CTRUNC: u32 = 8;
-    if trailer.is_empty() { return Some((0, 0)); }
-    let credentials: &[u8; 12] = trailer.try_into().ok()?;
-    if i32::from_le_bytes(credentials[..4].try_into().ok()?) <= 0 { return None; }
-    if capacity < 28 { return Some((0, MSG_CTRUNC)); }
-    let mut message = [0; 32];
-    message[..8].copy_from_slice(&28u64.to_ne_bytes());
-    message[8..12].copy_from_slice(&1u32.to_ne_bytes()); // SOL_SOCKET
-    message[12..16].copy_from_slice(&2u32.to_ne_bytes()); // SCM_CREDENTIALS
-    message[16..28].copy_from_slice(credentials);
-    let used = capacity.min(message.len());
-    copy_out(ram, dst, &message[..used]).then_some((used as u64, 0))
+    let (cred, right) = match trailer.len() {
+        0 => return Some((0, 0)),
+        4 => trailer.split_at(0),
+        12 | 16 => trailer.split_at(12),
+        _ => return None,
+    };
+    let mut message = [0; 56];
+    let mut used = 0;
+    let mut flags = 0;
+    for (kind, payload) in [(2u32, cred), (1u32, right)] {
+        if payload.is_empty() { continue; }
+        let value = i32::from_le_bytes(payload[..4].try_into().ok()?);
+        if kind == 1 && value == -1 { flags = MSG_CTRUNC; continue; }
+        if value <= 0 { return None; }
+        let len = 16 + payload.len();
+        if used + len > capacity { flags = MSG_CTRUNC; break; }
+        let header = &mut message[used..used + len];
+        header[..8].copy_from_slice(&(len as u64).to_ne_bytes());
+        header[8..12].copy_from_slice(&1u32.to_ne_bytes()); // SOL_SOCKET
+        header[12..16].copy_from_slice(&kind.to_ne_bytes());
+        header[16..].copy_from_slice(payload);
+        used = capacity.min(used + len.next_multiple_of(8));
+    }
+    copy_out(ram, dst, &message[..used]).then_some((used as u64, flags))
 }
 
 fn copy_out(ram: &Ram, dst: usize, data: &[u8]) -> bool {
@@ -907,25 +931,36 @@ impl Process {
                 let message = matches!(nr, SENDMSG | RECVMSG);
                 let receive = matches!(nr, READV | RECVMSG);
                 let mut control = (0, 0);
+                let mut right = None;
                 let vectors = (|| {
                     if !message { return Ok((b as usize, c as usize)); }
-                    let allowed = if receive { MSG_DONTWAIT } else { MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE };
+                    let allowed = if receive { MSG_DONTWAIT | MSG_CMSG_CLOEXEC } else { MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE };
                     if c & !allowed != 0 { return Err(95); }
                     let mut header = [0; 56];
                     if !ram.user_range(b as usize, header.len(), receive) || !ram.read(b as usize, &mut header) {
                         return Err(14);
                     }
                     let field = |i: usize| u64::from_ne_bytes(header.as_chunks::<8>().0[i]);
-                    if !receive && (field(1) as u32 != 0 || field(5) != 0) {
-                        return Err(95);
+                    if receive {
+                        control = (field(4) as usize, (field(5) as usize).min(56));
+                        if control.1 != 0 && !ram.user_range(control.0, control.1, true) { return Err(14); }
+                    } else {
+                        if field(1) as u32 != 0 { return Err(95); }
+                        if field(5) != 0 { right = Some(send_right(ram, field(4) as usize, field(5))?); }
                     }
-                    if receive { control = (field(4) as usize, field(5) as usize); }
                     Ok((field(2) as usize, field(3) as usize))
                 })();
                 match vectors.and_then(|(ptr, count)| marshal_iovecs(ram, ptr, count, nr, &mut packet[HEADER..])) {
                     Err(errno) => Some(errno),
                     Ok((dst, capacity)) => {
-                        args = [if nr == RECVMSG { RECVMSG } else if receive { READ } else { WRITE }, a, if message { c & MSG_DONTWAIT } else { 0 }, capacity as u64];
+                        let (op, flags) = match nr {
+                            RECVMSG => (RECVMSG, c | ((control.1 as u64) << 32)),
+                            SENDMSG => right.map_or((WRITE, c & MSG_DONTWAIT), |fd|
+                                (SENDMSG, (c & MSG_DONTWAIT) | (u64::from(fd) << 32))),
+                            READV => (READ, 0),
+                            _ => (WRITE, 0),
+                        };
+                        args = [op, a, flags, capacity as u64];
                         expected = match nr {
                             RECVMSG => Reply::StreamMessage { header: b as usize, dst, capacity, control },
                             READV => Reply::Read { dst, capacity },
@@ -1214,6 +1249,14 @@ mod tests {
         assert!(MAPPED.read(base, &mut control));
         assert_eq!(&control[16..28], sender.as_slice());
         assert_eq!(&control[28..], &[0; 4]);
+        let mut both = sender.clone();
+        both.extend_from_slice(&42i32.to_ne_bytes());
+        assert_eq!(receive_control(&MAPPED, (base, 52), &both), Some((52, 0)));
+        assert_eq!(send_right(&MAPPED, base + 32, 20), Ok(42));
+        assert_eq!(send_right(&MAPPED, base, 20), Err(95));
+        assert_eq!(send_right(&MAPPED, usize::MAX, 20), Err(14));
+        assert_eq!(receive_control(&MAPPED, (base, 32), &both), Some((32, 8)));
+        assert_eq!(receive_control(&MAPPED, (0, 0), &(-1i32).to_ne_bytes()), Some((0, 8)));
         let data = [0x5au8; LIMIT + 7];
         assert!(MAPPED.write(base, &data));
         for flags in [MSG_DONTWAIT, MSG_DONTWAIT | MSG_NOSIGNAL] {

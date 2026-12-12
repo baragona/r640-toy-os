@@ -69,6 +69,7 @@ struct Descriptor {
     pipe_inode: Option<u64>,
     async_owner: u32,
     references: usize,
+    queued_right: Option<u8>,
 }
 #[derive(Clone, Copy)]
 enum LocalAddress { Path(UnixAddress), Loopback(u16) }
@@ -165,7 +166,7 @@ impl<'a> Events<'a> {
     }
     fn add(&mut self, object: Object, flags: u64) -> Result<u64, i64> {
         let i = self.objects.iter().position(Option::is_none).ok_or(-24i64)?;
-        self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, async_owner: 0, references: 1 });
+        self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, async_owner: 0, references: 1, queued_right: None });
         let fd = BASE as usize + i;
         self.handles[self.process][fd] = Some(Slot { description: i as u8, cloexec: flags & CLOEXEC != 0 });
         Ok(fd as u64)
@@ -410,9 +411,14 @@ impl<'a> Events<'a> {
     pub fn close(&mut self, fd: u64) -> i64 {
         let Some(index) = self.index(fd) else { return -9; };
         self.handles[self.process][fd as usize] = None;
+        self.release(index);
+        0
+    }
+    fn release(&mut self, index: usize) {
         let d = self.objects[index].as_mut().unwrap();
         d.references -= 1;
-        if d.references != 0 { return 0; }
+        if d.references != 0 { return; }
+        let right = d.queued_right.take();
         let object = d.object;
         for n in self.names.iter_mut().flatten() {
             if n.socket == Some(index) { n.socket = None; }
@@ -445,7 +451,7 @@ impl<'a> Events<'a> {
             }
         }
         self.forget(fd);
-        0
+        if let Some(right) = right { self.release(right as usize); }
     }
     pub fn forget(&mut self, fd: u64) {
         for d in self.objects.iter_mut().flatten() {
@@ -525,7 +531,43 @@ impl<'a> Events<'a> {
             _ => -88,
         }
     }
+    // SCM_RIGHTS holds a reference to the description, never a sender fd.
+    // Limit the graph to one edge in depth so a queue cannot retain itself.
+    pub fn send_right(&mut self, fd: u64, input: &[u8], sender: u32, source: u64) -> i64 {
+        let Some(index) = self.index(source) else { return -9; };
+        let Some(Object::LocalStream { peer: Some(to), delivery, .. }) =
+            self.entry(fd).map(|d| &d.object) else { return -95; };
+        let to = *to;
+        if *delivery == Delivery::Stream || !matches!(self.objects[index].as_ref(),
+            Some(Descriptor { object: Object::LocalStream { .. }, queued_right: None, .. }))
+            || to == index || self.objects.iter().flatten().any(|d| d.queued_right == Some(to as u8)) {
+            return -95;
+        }
+        let n = self.write_from(fd, input, sender);
+        if n >= 0 {
+            self.objects[index].as_mut().unwrap().references += 1;
+            self.objects[to].as_mut().unwrap().queued_right = Some(index as u8);
+        }
+        n
+    }
+
+    // Transfer the queue's reference into the current process, or report
+    // truncation and release it. Never replace a live receiver descriptor.
+    pub fn take_right(&mut self, fd: u64, install: bool, cloexec: bool) -> Option<i32> {
+        let index = self.entry_mut(fd)?.queued_right.take()?;
+        let target = BASE as usize + index as usize;
+        let slot = &mut self.handles[self.process][target];
+        if install && slot.is_none() {
+            *slot = Some(Slot { description: index, cloexec });
+            Some(target as i32)
+        } else {
+            self.release(index as usize);
+            Some(-1)
+        }
+    }
+
     pub fn read(&mut self, fd: u64, out: &mut [u8]) -> i64 {
+        self.take_right(fd, false, false); // plain read discards ancillary data
         let pipes = self.pipes;
         match self.entry_mut(fd).map(|d| &mut d.object) {
             Some(Object::Counter(n)) if out.len() >= 8 => {
@@ -1155,4 +1197,42 @@ fn sequenced_pair_shares_credentials_and_queue_across_fork_and_exec() {
     assert_eq!(events.close(3), 0);
     events.select_process(0).unwrap();
     assert_eq!(events.read(tx, &mut bytes), 0);
+}
+
+#[test]
+fn queued_socket_survives_sender_close_until_receiver_exec() {
+    let mut e = Events::new();
+    let [tx, rx] = e.socket_pair(5).unwrap().map(|fd| fd as u64);
+    e.inherit(Fork::new(0, 1).unwrap()).unwrap();
+    let [a, b] = e.socket_pair(1).unwrap().map(|fd| fd as u64);
+    assert_eq!(e.send_right(tx, b"x", 12, rx), -95);
+    assert_eq!(e.send_right(tx, b"x", 12, a), 1);
+    assert_eq!(e.send_right(tx, b"x", 12, b), -11);
+    assert_eq!(e.close(a), 0);
+    e.select_process(1).unwrap();
+    let got = e.take_right(rx, true, true).unwrap();
+    assert!(got >= 0);
+    assert_eq!(e.read(rx, &mut [0]), 1);
+    assert_eq!(e.write(got as u64, b"y"), 1);
+    e.close_on_exec(1).unwrap();
+    e.select_process(0).unwrap();
+    assert_eq!(e.read(b, &mut [0]), 1);
+    assert_eq!(e.read(b, &mut [0]), 0);
+}
+
+#[test]
+fn undelivered_rights_release_the_socket() {
+    for discard in 0..3 {
+        let mut e = Events::new();
+        let [tx, rx] = e.socket_pair(5).unwrap().map(|fd| fd as u64);
+        let [a, b] = e.socket_pair(1).unwrap().map(|fd| fd as u64);
+        assert_eq!(e.send_right(tx, b"x", 12, a), 1);
+        assert_eq!(e.close(a), 0);
+        match discard {
+            0 => assert_eq!(e.read(rx, &mut [0]), 1),
+            1 => assert_eq!(e.close(rx), 0),
+            _ => assert_eq!(e.take_right(rx, false, false), Some(-1)),
+        }
+        assert_eq!(e.read(b, &mut [0]), 0);
+    }
 }

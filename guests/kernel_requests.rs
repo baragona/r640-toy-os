@@ -31,6 +31,9 @@ pub const GETCWD: u64 = 79;
 pub const RLIMIT_BYTES: usize = 2 * size_of::<u64>();
 pub const PRLIMIT64: u64 = 302;
 pub const MSG_PEEK: u64 = 2;
+// SENDMSG with one right and RECVMSG carry the fd or control capacity
+// respectively in the upper half of the flags word.
+pub const MSG_CMSG_CLOEXEC: u64 = 1 << 30;
 pub const MSG_DONTWAIT: u64 = 0x40;
 pub const SOCK_NONBLOCK: u64 = 0x800;
 pub const SOCK_CLOEXEC: u64 = 0x80000;

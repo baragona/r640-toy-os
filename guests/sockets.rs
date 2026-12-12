@@ -756,6 +756,9 @@ impl<'a> Sockets<'a> {
         let p = &self.call[..self.call_len];
         let (nr, fd, b, c) = (word(p, 0)?, word(p, 1)?, word(p, 2)?, word(p, 3)?);
         let receive_message = nr == RECVMSG;
+        let ancillary = b >> 32;
+        let receive_cloexec = b & MSG_CMSG_CLOEXEC != 0;
+        let b = if matches!(nr, SENDMSG | RECVMSG) { b & MSG_DONTWAIT } else { b };
         let nr = if receive_message { READ } else { nr };
         // Use the same descriptor lookup and status flags as F_SETFL.
         let (nr, b, c) = if nr == IOCTL && b == FIONBIO {
@@ -989,6 +992,8 @@ impl<'a> Sockets<'a> {
                 self.events.fcntl(fd, b, c),
             READ if event_fd || redirected_pipe => {
                 let credentials = receive_message.then(|| self.events.packet_options(fd)).flatten();
+                let overhead = if matches!(credentials, Some((true, Some(_)))) { 32 } else { 0 };
+                let right = self.events.take_right(fd, receive_message && ancillary >= overhead + 20, receive_cloexec);
                 let n = self.events.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
                 copied = n.max(0) as usize;
                 // Only local packets (at most 256 bytes) carry this trailer.
@@ -997,6 +1002,15 @@ impl<'a> Sockets<'a> {
                     self.reply[8 + copied..8 + copied + data.len()].copy_from_slice(&data);
                     copied += data.len();
                 }
+                if let Some(number) = right {
+                    self.reply[8 + copied..12 + copied].copy_from_slice(&number.to_le_bytes());
+                    copied += 4;
+                }
+                n
+            }
+            SENDMSG if is_local && c == body.len() as u64 => {
+                let n = self.events.send_right(fd, body, self.process_id(process), ancillary);
+                if n >= 0 { self.notified.fill(true); }
                 n
             }
             WRITE if event_fd || redirected_pipe => {
@@ -1924,7 +1938,7 @@ impl<'a> Sockets<'a> {
         if matches!(nr, OPENAT | READ | WRITE) && result >= 0 && self.files.is_fifo(if nr == OPENAT { result as u64 } else { fd }) {
             self.notified.fill(true);
         }
-        if nr == WRITE && result == -11 && b & MSG_DONTWAIT == 0 && self.events.waits_for_write(fd) {
+        if matches!(nr, WRITE | SENDMSG) && result == -11 && b & MSG_DONTWAIT == 0 && self.events.waits_for_write(fd) {
             return self.wait_or_again(false);
         }
         if (nr == READ && result > 0 && b & MSG_PEEK == 0 && (is_local || pipe_inode.is_some()))
