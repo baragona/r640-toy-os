@@ -1360,7 +1360,7 @@ impl<'a> Sockets<'a> {
             FCNTL if b == 3 && ((crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).contains(&fd) || crate::files::HIGH_FILE_FDS.contains(&fd)) =>
                 self.files.status_flags(fd).map_or(-9, i64::from),
             FCNTL if matches!(b, 3 | 4) => {
-                let mode = if fd == listener_fd && self.listener != Listener::Closed {
+                let mode = if fd == listener_fd && !outbound && self.listener != Listener::Closed {
                     Some(&mut self.listener_nonblocking)
                 } else {
                     self.streams

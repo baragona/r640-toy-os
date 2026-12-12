@@ -528,6 +528,23 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
     assert_eq!(request(service, 0, [WRITE, accepted, 0, 2], b"ok").0, 2);
     assert_eq!(request(service, 0, [READ, client, 0, 2], &[]), (2, b"ok".to_vec()));
     for fd in [client, accepted] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
+    // A client may briefly probe for unread bytes before publishing its own listener.
+    if let Some(ip) = net::SECOND_STREAM_PEER {
+        let peer = link::channel::local_stream::Stream { own: &link::WEB_RESPONSE, peer: &link::WEB_REQUEST };
+        peer.set_listening(true);
+        let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+        any[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
+        any[4..8].copy_from_slice(&ip);
+        assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &any).0, 0);
+        assert!(peer.accept());
+        assert_eq!(request(service, 0, [IOCTL, fd, FIONBIO, 1], &[]).0, 0);
+        assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).0, -11);
+        assert_eq!(request(service, 0, [FCNTL, fd, 4, 0], &[]).0, 0);
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        peer.release();
+        peer.rearm();
+        peer.set_listening(false);
+    }
     listeners
 }
 
