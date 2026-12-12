@@ -192,6 +192,15 @@ struct Stream {
     tcp: Server,
 }
 impl Stream {
+    fn vacant(slot: usize) -> Self {
+        Self { fd: STREAM_FDS[slot], native: Native::Inactive, outgoing: false,
+            client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) }
+    }
+
+    fn index(streams: &[Self], fd: u64) -> Option<usize> {
+        streams.iter().position(|s| s.fd == fd && s.client.is_some())
+    }
+
     fn readiness(&self) -> u32 {
         match self.native {
             Native::Connected(grant) => grant.stream().readiness(),
@@ -286,13 +295,7 @@ impl<'a> Sockets<'a> {
             bound_loopback: false,
             native_ready: [[0; 3]; 3],
             dial_completion_pending: false,
-            streams: core::array::from_fn(|i| Stream {
-                fd: STREAM_FDS[i],
-                native: Native::Inactive, outgoing: false,
-                client: None,
-                nonblocking: false,
-                tcp: Server::new(LISTEN_PORT),
-            }),
+            streams: core::array::from_fn(Stream::vacant),
             slot: 0,
             waiting: [None; SOCKET_ENDPOINTS],
             notified: [false; SOCKET_ENDPOINTS],
@@ -460,9 +463,7 @@ impl<'a> Sockets<'a> {
         self.descriptors.fill(DescriptorTable::INITIAL);
         self.listener = Listener::Closed;
         self.listener_nonblocking = false;
-        for (i, stream) in self.streams.iter_mut().enumerate() {
-            *stream = Stream { fd: STREAM_FDS[i], native: Native::Inactive, outgoing: false, client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) };
-        }
+        for (slot, stream) in self.streams.iter_mut().enumerate() { *stream = Stream::vacant(slot); }
         self.waiting.fill(None);
         self.notified.fill(true);
         self.fork_generation = 0;
@@ -799,11 +800,10 @@ impl<'a> Sockets<'a> {
                 .and_then(|digits| core::str::from_utf8(digits).ok()?.parse::<u64>().ok())
                 .filter(|&source| self.events.pipe_reader(source))
         } else { None };
+        let alias = self.descriptors[process].alias_slot(fd).copied().flatten();
         let standard = self.descriptors[process].stdio.get(fd as usize);
         let closed = standard.is_some_and(Option::is_none);
         let standard_file = matches!(standard, Some(Some(Standard { backing: Backing::File, .. })));
-        let alias_index = fd.wrapping_sub(CONSOLE_ALIAS_BASE) as usize;
-        let alias = self.descriptors[process].console_aliases.get(alias_index).copied().flatten();
         // Duplicates share stream state. FD_CLOEXEC and close are descriptor-local.
         let fd = if matches!(nr, WRITE | DUP) || (nr == FCNTL && matches!(b, 3 | 4)) {
             alias.map_or(fd, |slot| slot.description)
@@ -818,7 +818,7 @@ impl<'a> Sockets<'a> {
         let index = if outbound {
             DIAL_SLOT
         } else {
-            self.streams.iter().position(|s| s.fd == fd && s.client.is_some()).unwrap_or(usize::MAX)
+            Stream::index(&self.streams, fd).unwrap_or(usize::MAX)
         };
         let state = self.streams.get(index)
             .filter(|s| s.client.is_some() && self.descriptors[process].owns(index))
@@ -865,6 +865,7 @@ impl<'a> Sockets<'a> {
             }
             READ if b & MSG_PEEK != 0 && self.streams.get(index).is_none_or(|s| s.client.is_none()) => -88,
             IOCTL if b == FIOASYNC => self.events.set_async(fd, c != 0),
+            IOCTL => -25,
             FCNTL if b == F_SETOWN => self.events.set_async_owner(fd, c, self.process_id(process)),
             SOCKET if (crate::link::channel::PREFORK || crate::link::channel::CONTAINER_PROCESS) && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
                 self.events.unix_socket(b & !1),
@@ -947,12 +948,7 @@ impl<'a> Sockets<'a> {
             OPENAT | FCNTL if pipe_copy.is_some() => {
                 let (source, minimum, cloexec) = pipe_copy?;
                 let standard = (minimum..3).find(|&n| self.descriptors[process].stdio[n as usize].is_none());
-                let target = standard.or_else(|| {
-                    (minimum.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD).find(|&n| {
-                        self.descriptors[process].console_aliases[(n - CONSOLE_ALIAS_BASE) as usize].is_none()
-                            && self.events.pipe_inode(n).is_none()
-                    })
-                });
+                let target = standard.or_else(|| self.descriptors[process].free_alias(minimum, &self.events));
                 if minimum >= crate::events::FD_LIMIT { -22 }
                 else if let Some(target) = target {
                     let result = self.events.duplicate_at(source, target, cloexec);
@@ -1303,18 +1299,17 @@ impl<'a> Sockets<'a> {
                 && (matches!(fd, 1 | 2) || (fd == 0 && !TLS_CLIENT && packages.lookup(fd).is_none() && pipe_inode.is_none() && self.files.status_flags(fd).is_none()))
                 && (nr == DUP || matches!(b, 0 | 1030)) => {
                 let minimum = if nr == DUP { 0 } else { c };
-                if minimum >= crate::events::FD_LIMIT { -22 } else if let Some(target) = (minimum.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
-                    .find(|&n| self.descriptors[process].console_aliases[(n - CONSOLE_ALIAS_BASE) as usize].is_none()
-                        && self.events.pipe_inode(n).is_none()) {
-                    self.descriptors[process].console_aliases[(target - CONSOLE_ALIAS_BASE) as usize] = Some(Slot { description: fd, cloexec: nr == FCNTL && b == 1030 });
+                if minimum >= crate::events::FD_LIMIT { -22 }
+                else if let Some(target) = self.descriptors[process].free_alias(minimum, &self.events) {
+                    *self.descriptors[process].alias_slot(target)? = Some(Slot { description: fd, cloexec: nr == FCNTL && b == 1030 });
                     target as i64
                 } else { -24 }
             }
             DUP => -9,
-            CLOSE if alias.is_some() => { self.descriptors[process].console_aliases[alias_index] = None; 0 }
+            CLOSE if alias.is_some() => { *self.descriptors[process].alias_slot(fd)? = None; 0 }
             FCNTL if alias.is_some() && b == 1 => i64::from(alias?.cloexec),
             FCNTL if alias.is_some() && b == 2 => {
-                self.descriptors[process].console_aliases[alias_index].as_mut()?.cloexec = c & 1 != 0;
+                self.descriptors[process].alias_slot(fd)?.as_mut()?.cloexec = c & 1 != 0;
                 0
             }
             FCNTL if fd <= 2 && self.descriptors[process].stdio[fd as usize].is_none() => -9,
@@ -1632,32 +1627,28 @@ impl<'a> Sockets<'a> {
             {
                 -97
             }
-            SOCKET if crate::net::SECOND_STREAM_PEER.is_some()
-                && (self.listener == Listener::Dialing || self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_some())
-                => 'open: {
-                let Some(slot) = self.spare_dial() else { break 'open -24; };
-                let number = STREAM_FDS[slot];
-                self.events.forget(number);
-                let stream = &mut self.streams[slot];
-                stream.fd = number;
-                stream.outgoing = true;
-                stream.client = Some(0);
-                stream.nonblocking = b & SOCK_NONBLOCK != 0;
-                self.descriptors[process].streams[slot] = Some(b & SOCK_CLOEXEC != 0);
-                number as i64
-            }
-            SOCKET if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() && self.events.private_port(DIAL_FD).is_none() => {
-                let stream = &mut self.streams[DIAL_SLOT];
-                stream.fd = DIAL_FD;
-                stream.tcp = Server::new(0);
-                stream.client = Some(0);
-                stream.nonblocking = b & SOCK_NONBLOCK != 0;
-                self.descriptors[process].streams[DIAL_SLOT] = Some(b & SOCK_CLOEXEC != 0);
-                DIAL_FD as i64
+            SOCKET if matches!(self.listener, Listener::Listening | Listener::Dialing) => {
+                let slot = if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() {
+                    self.events.private_port(DIAL_FD).is_none().then_some(DIAL_SLOT)
+                } else if crate::net::SECOND_STREAM_PEER.is_some() {
+                    self.spare_dial()
+                } else { None };
+                if let Some(slot) = slot {
+                    let number = STREAM_FDS[slot];
+                    if slot != DIAL_SLOT { self.events.forget(number); }
+                    let stream = &mut self.streams[slot];
+                    stream.fd = number;
+                    stream.outgoing = slot != DIAL_SLOT;
+                    if slot == DIAL_SLOT { stream.tcp = Server::new(0); }
+                    stream.client = Some(0);
+                    stream.nonblocking = b & SOCK_NONBLOCK != 0;
+                    self.descriptors[process].streams[slot] = Some(b & SOCK_CLOEXEC != 0);
+                    number as i64
+                } else { -24 }
             }
             SOCKET if self.listener != Listener::Closed => -24,
             SOCKET => 'open: {
-                let occupied = |fd| self.streams.iter().any(|s| s.client.is_some() && s.fd == fd);
+                let occupied = |fd| Stream::index(&self.streams, fd).is_some();
                 let listener_fd = if self.events.private_port(LISTENER).is_some() || occupied(LISTENER) {
                     let Some(fd) = self.events.free_socket_number(occupied) else { break 'open -24; };
                     fd

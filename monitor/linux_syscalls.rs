@@ -55,10 +55,18 @@ fn wait_deadline(ram: &Ram, ptr: usize, units_per_second: u64) -> Result<u64, i3
 // Return the length including the terminator so two pathnames can be packed
 // back to back. Stop at NUL before inspecting the next guest address.
 fn copy_cstr(ram: &Ram, start: usize, out: &mut [u8]) -> Result<usize, i32> {
-    for (offset, byte) in out.iter_mut().enumerate() {
-        let addr = start.checked_add(offset).ok_or(14)?;
-        copy_in(ram, addr, core::slice::from_mut(byte))?;
-        if *byte == 0 { return Ok(offset + 1); }
+    use super::memory::PAGE;
+    let mut copied = 0;
+    while copied < out.len() {
+        let addr = start.checked_add(copied).ok_or(14)?;
+        let n = (PAGE - addr % PAGE).min(out.len() - copied);
+        if !ram.user_range(addr, n, false) { return Err(14); }
+        for byte in ram.backing(addr, n).ok_or(14)? {
+            let value = byte.load(core::sync::atomic::Ordering::Relaxed);
+            out[copied] = value;
+            copied += 1;
+            if value == 0 { return Ok(copied); }
+        }
     }
     Err(36)
 }
@@ -598,13 +606,15 @@ impl Process {
                     None
                 }
             }
-            IOCTL if matches!(b, FIONBIO | FIOASYNC) => {
-                let mut enabled = [0; 4];
-                copy_in(ram, c as usize, &mut enabled).map(|()| {
-                    args = [IOCTL, a, b, u64::from(u32::from_ne_bytes(enabled) != 0)];
-                }).err()
+            IOCTL => {
+                args[3] = 0;
+                if ioctl_reads_int(b) {
+                    let mut input = [0; size_of::<u32>()];
+                    copy_in(ram, c as usize, &mut input).map(|()| {
+                        args[3] = u64::from(u32::from_ne_bytes(input));
+                    }).err()
+                } else { None }
             }
-            IOCTL => Some(25),
             FCNTL if matches!(b, 5 | 6) => {
                 let query = b == 5;
                 if !ram.user_range(c as usize, FLOCK_BYTES, query) {
@@ -1249,6 +1259,27 @@ mod tests {
     }
 
     #[test]
+    fn path_copy_checks_each_page_and_stops_at_nul() {
+        use super::super::{channel::Role, memory::{Ept, LinuxPages, PAGE}};
+        static HIGH: LinuxPages = LinuxPages::new();
+        static RAM: Ram = Ram::with_linux_pages(&HIGH);
+        let mut ept = Ept::new();
+        ept.init(&RAM, Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+        let base = RAM.map_anonymous(2 * PAGE, 3).unwrap();
+        let start = base + PAGE - 2;
+        let mut out = [0xaa; 5];
+        assert!(RAM.write(start, b"abc\0"));
+        assert_eq!(copy_cstr(&RAM, start, &mut out), Ok(4));
+        assert_eq!(&out, b"abc\0\xaa");
+        assert_eq!(copy_cstr(&RAM, start, &mut out[..3]), Err(36));
+        RAM.change_anonymous(base + PAGE, PAGE, None).unwrap();
+        assert_eq!(copy_cstr(&RAM, start, &mut out), Err(14));
+        assert!(RAM.write(start, b"a\0"));
+        assert_eq!(copy_cstr(&RAM, start, &mut out), Ok(2));
+        assert_eq!(copy_cstr(&RAM, usize::MAX, &mut out), Err(14));
+    }
+
+    #[test]
     fn only_allowlisted_syscall_numbers_reach_ipc_or_local_handlers() {
         use super::super::channel::{Direction, Endpoint};
         use super::super::{
@@ -1267,6 +1298,30 @@ mod tests {
             own: endpoint.peer,
             peer: endpoint.own,
         };
+        // An unknown ioctl must not dereference or expose the third argument.
+        for command in [FIONBIO, FIOASYNC, u64::MAX] {
+            let mut process = Process::new(0);
+            let mut regs = [0; 15];
+            regs[0] = IOCTL;
+            regs[4] = command;
+            regs[3] = u64::MAX;
+            if command != u64::MAX {
+                assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+                assert_eq!(regs[0] as i64, -14);
+                assert!(process.pending.is_none());
+                assert!(MAPPED.write(dst, &42u32.to_ne_bytes()));
+                regs[0] = IOCTL;
+                regs[3] = dst as u64;
+            }
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut msg = [0; HEADER];
+            assert_eq!(kernel.receive(&mut msg), Received::Message(HEADER));
+            assert_eq!(word(&msg, 2), Some(command));
+            assert_eq!(word(&msg, 3), Some(if command == u64::MAX { 0 } else { 42 }));
+            assert!(kernel.send(&(-25i64).to_ne_bytes()));
+            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert_eq!(regs[0] as i64, -25);
+        }
         // musl fread supplies a direct buffer followed by its stdio buffer.
         // A short first vector is a valid stream read. A zero-length leading
         // vector must be skipped without dereferencing its address.
@@ -1446,7 +1501,7 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 8 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 72
+                0 | 1 | 3 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 72
                 | 73 | 74 | 75 | 77 | 79 | 91 | 93 | 95 | 217 | 280 | 285 | 288 | 290 | 291 | 292 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
@@ -1498,7 +1553,6 @@ mod tests {
                         2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 257 | MKNODAT | 262 | 263 | 293 | 439 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
-                        16 => assert!(alive && regs[0] as i64 == -25),
                         54 => assert!(alive && regs[0] as i64 == -92),
                         7 | 9 | 10 | 11 | 42 | EPOLL_CREATE | 232 | 233 | 281 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),

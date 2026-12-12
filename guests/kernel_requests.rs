@@ -14,6 +14,9 @@ pub const FCNTL: u64 = 72;
 pub const IOCTL: u64 = 16;
 pub const FIONBIO: u64 = 0x5421;
 pub const FIOASYNC: u64 = 0x5452;
+// Only these requests have a known input pointer. No guest address is
+// forwarded for other commands, including ioctls without a third argument.
+pub fn ioctl_reads_int(command: u64) -> bool { matches!(command, FIONBIO | FIOASYNC) }
 pub const F_SETOWN: u64 = 8;
 pub const F_GETOWN: u64 = 9;
 pub const POLL: u64 = 7;

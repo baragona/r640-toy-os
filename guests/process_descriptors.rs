@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 
-use super::{Stream, SOCK_CLOEXEC};
 use crate::link::channel::PackageTable;
 use crate::{events::Events, files::Files};
+use super::{Stream, SOCK_CLOEXEC, CONSOLE_ALIAS_BASE};
 use crate::descriptors::{Close, DescriptorPool, Slot};
+const ALIASES: usize = (crate::files::FILE_FD - CONSOLE_ALIAS_BASE) as usize;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Backing { Console, Event, Package, File }
@@ -17,7 +18,7 @@ pub(super) struct Standard {
 
 #[derive(Clone, Copy)]
 pub(super) struct DescriptorTable {
-    pub(super) console_aliases: [Option<Slot<u64>>; 8],
+    console_aliases: [Option<Slot<u64>>; ALIASES],
     pub(super) stdio: [Option<Standard>; 3],
     // None means absent. Some records FD_CLOEXEC for this process.
     pub(super) listener: Option<bool>,
@@ -26,11 +27,23 @@ pub(super) struct DescriptorTable {
 
 impl DescriptorTable {
     pub(super) const INITIAL: Self = Self {
-        console_aliases: [None; 8],
+        console_aliases: [None; ALIASES],
         stdio: [Some(Standard { backing: Backing::Console, flags: 0 }); 3],
         listener: None,
         streams: [None; super::STREAM_COUNT],
     };
+
+    pub(super) fn alias_slot(&mut self, fd: u64) -> Option<&mut Option<Slot<u64>>> {
+        self.console_aliases.get_mut(fd.checked_sub(CONSOLE_ALIAS_BASE)? as usize)
+    }
+
+    // Redirected pipes and console duplicates share the same low fd range.
+    pub(super) fn free_alias(&self, minimum: u64, events: &Events<'_>) -> Option<u64> {
+        self.console_aliases.iter().enumerate().find_map(|(i, slot)| {
+            let fd = CONSOLE_ALIAS_BASE + i as u64;
+            (fd >= minimum && slot.is_none() && events.pipe_inode(fd).is_none()).then_some(fd)
+        })
+    }
 
     pub(super) fn close_on_exec(&mut self, mut packages: PackageTable<'_>, files: &mut Files,
         events: &mut Events<'_>) {
@@ -63,8 +76,8 @@ impl DescriptorTable {
     }
 
     pub(super) fn stream<'s>(&self, streams: &'s [Stream], fd: u64) -> Option<&'s Stream> {
-        let index = streams.iter().position(|s| s.fd == fd && s.client.is_some())?;
-        streams.get(index).filter(|s| self.owns(index) && s.client.is_some())
+        let index = Stream::index(streams, fd)?;
+        streams.get(index).filter(|_| self.owns(index))
     }
 
     pub(super) fn owns(&self, index: usize) -> bool {

@@ -291,6 +291,12 @@ fn pipe_can_replace_closed_stderr(service: &mut sockets::Sockets) {
 
 fn console_duplicates_belong_to_each_process(service: &mut sockets::Sockets) {
     use abi::*;
+    let last = crate::files::FILE_FD - 1;
+    assert_eq!(request(service, 0, [FCNTL, 2, 0, last], &[]).0, last as i64);
+    assert_eq!(request(service, 0, [FCNTL, 2, 0, last], &[]).0, -24);
+    assert_eq!(request(service, 0, [CLOSE, last, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [FCNTL, 2, 0, last], &[]).0, last as i64);
+    assert_eq!(request(service, 0, [CLOSE, last, 0, 0], &[]).0, 0);
     let fd = request(service, 0, [FCNTL, 2, 1030, 10], &[]).0;
     assert_eq!(fd, 10);
     assert_eq!(request(service, 0, [FCNTL, fd as u64, 1, 0], &[]).0, 1);
@@ -960,6 +966,7 @@ fn socket_packets_and_ethernet_frames() {
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
+    assert_eq!(request(&mut service, 0, [abi::IOCTL, 1, u64::MAX, 0], &[]).0, -25);
     for flags in [0, 0x100] {
         let stat = |service: &mut sockets::Sockets<'_>, flags| request(service, 0, [abi::NEWFSTATAT, (-100i64) as u64, 0, flags], b"/tmp/");
         let expected = stat(&mut service, flags);
