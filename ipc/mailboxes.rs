@@ -40,7 +40,22 @@ pub const CONTAINER_PROCESS: bool = matches!(option_env!("LINUX_MODE"), Some(mod
 pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else if PEER_CHILDREN > 1 { THREAD_SLOTS + PEER_CHILDREN } else { THREAD_SLOTS + CONTAINER_PROCESS as usize };
 const _: () = assert!(PROCESS_TABLES <= u16::BITS as usize);
 pub const MAX_THREAD_CONTEXTS: usize = if PEER_THREAD_SLOTS == 48 { 48 } else if THREAD_POOL_LIMIT >= 32 { 32 } else if PEER_THREAD_SLOTS > THREAD_SLOTS { PEER_THREAD_SLOTS } else if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
-const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { THREAD_SLOTS + 1 } else if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
+// Larger private images already reserve at least 16 endpoints per bank.
+// Keep the exec child at its original index, independent of the thread budget.
+pub const PRIMARY_THREADS: usize = match option_env!("PRIMARY_THREADS") {
+    None => THREAD_SLOTS,
+    Some(n) => match n.as_bytes() {
+        b"" | b"4" => THREAD_SLOTS,
+        b"15" => 15,
+        _ => panic!("unsupported primary thread count"),
+    },
+};
+const _: () = assert!(PRIMARY_THREADS == THREAD_SLOTS || (CONTAINER_PROCESS
+    && CORE_THREADS == 1 && EXEC_THREADS == 1 && PEER_THREAD_SLOTS > PRIMARY_THREADS));
+pub const fn primary_thread_mailbox(slot: usize) -> usize {
+    if CONTAINER_PROCESS && slot >= THREAD_SLOTS { slot + 1 } else { slot }
+}
+const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { PRIMARY_THREADS + 1 } else if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
 pub const PEER_CHILDREN: usize = match option_env!("PEER_FORK") {
     None => 0,
     Some(s) => match s.as_bytes() {
@@ -243,7 +258,7 @@ impl Role {
     }
     pub fn accepts_reply(self, mailbox: usize, lane: usize, roles: &[Role]) -> bool {
         match self {
-            Self::Linux => mailbox < primary_socket_capacity(roles) && mailbox == lane,
+            Self::Linux => lane < primary_socket_capacity(roles) && mailbox == primary_thread_mailbox(lane),
             Self::SecondProcess => mailbox < SECOND_ENDPOINTS.max(FOURTH_ENDPOINTS) && lane == 0,
             Self::PeerProcess if PEER_FORK => mailbox == 0,
             Self::PeerProcess => mailbox < PEER_THREAD_SLOTS,
@@ -257,10 +272,13 @@ impl Role {
         matches!(self, Self::Linux | Self::SecondProcess | Self::PeerProcess | Self::Shell | Self::ForkChild | Self::Worker(_) | Self::ExecChild | Self::SqlWriter | Self::SqlRecovery)
     }
 }
-// Secondary threads in the primary Linux VM use their local slot as their
-// socket endpoint. Its contiguous grant must end before any sibling's slot.
+// Only the dedicated exec mailbox can be skipped in a primary grant.
 pub fn primary_socket_capacity(roles: &[Role]) -> usize {
     if EXEC_THREADS == 2 && roles.contains(&Role::ExecChild) { return 1; }
+    if PRIMARY_THREADS > THREAD_SLOTS && roles.contains(&Role::ExecChild)
+        && roles.iter().filter_map(|role| role.primary_socket_slot()).all(|i| i == 0 || i >= THREAD_SLOTS) {
+        return PRIMARY_THREADS;
+    }
     roles.iter().filter_map(|role| role.primary_socket_slot())
         .filter(|slot| *slot != 0).min().unwrap_or(THREAD_SLOTS)
 }
@@ -751,5 +769,20 @@ fn leased_peer_mailboxes_exclude_all_process_leaders() {
     for slot in 1..=THREAD_POOL_LIMIT {
         assert!(slot < PEER_THREAD_SLOTS);
         assert!(!Role::PeerProcess.accepts_reply(slot, 0, &[]));
+    }
+}
+
+#[test]
+fn primary_threads_never_receive_exec_replies() {
+    if !CONTAINER_PROCESS { return; }
+    let roles = [Role::Linux, Role::ExecChild];
+    let mut used = [false; PRIMARY_ENDPOINTS];
+    used[exec_thread_mailbox(0)] = true;
+    for lane in 0..primary_socket_capacity(&roles) {
+        let mailbox = primary_thread_mailbox(lane);
+        assert!(!used[mailbox]);
+        used[mailbox] = true;
+        assert!(Role::Linux.accepts_reply(mailbox, lane, &roles));
+        assert!(!Role::Linux.accepts_reply(exec_thread_mailbox(0), lane, &roles));
     }
 }

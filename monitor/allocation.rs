@@ -7,7 +7,16 @@ use super::{
 
 // The four original reply handles precede the page grants. Additional
 // exec-thread replies live above the device and memory-bank handles.
-pub const EXTRA_REPLIES: usize = if super::channel::PRIMARY_ENDPOINTS > 36 { 112 } else if super::channel::CORE_THREADS > 1 || super::channel::PEER_THREAD_SLOTS > 4 { 96 } else { 60 };
+pub const EXTRA_REPLIES: usize = {
+    use super::channel::{PRIMARY_THREADS, THREAD_SLOTS, PRIMARY_ENDPOINTS, CORE_THREADS, PEER_THREAD_SLOTS};
+    if PRIMARY_THREADS > THREAD_SLOTS {
+        // Leave room below worker schedules for the largest private layout
+        // (16 primary, 54 peer and 12 additional replies, four already placed).
+        90
+    } else if PRIMARY_ENDPOINTS > 36 { 112 }
+    else if CORE_THREADS > 1 || PEER_THREAD_SLOTS > 4 { 96 }
+    else { 60 }
+};
 fn reply_slot(mailbox: usize) -> Option<usize> {
     use super::channel::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
     // Mailbox identities retain the bank stride, but only live endpoints

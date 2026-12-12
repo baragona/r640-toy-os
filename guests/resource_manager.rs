@@ -268,7 +268,7 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::CREATE_VCPU + 4, slot).eax, 0);
         #[cfg(linux_diagnostic)]
         assert_eq!(__cpuid_count(abi::CREATE_VCPU + 4, slot).eax, u32::MAX);
-        grant_reply(slot, 4, slot);
+        grant_reply(crate::link::channel::primary_thread_mailbox(slot as usize) as u32, 4, slot);
         assert_eq!(__cpuid_count(abi::RESUME + 4, slot).eax, 0);
     }
     for worker in 0..crate::link::channel::WORKER_VMS {

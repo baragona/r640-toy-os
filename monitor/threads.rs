@@ -127,7 +127,7 @@ pub struct Threads {
 }
 impl Threads {
     pub const fn new() -> Self {
-        Self::with_endpoint(0, super::channel::THREAD_SLOTS)
+        Self::with_endpoint(0, super::channel::PRIMARY_THREADS)
     }
     pub const fn with_endpoint(endpoint: usize, slot_limit: usize) -> Self {
         Self::with_mailboxes(endpoint, slot_limit, &super::memory::PRIMARY_MAILBOXES)
@@ -642,6 +642,9 @@ impl Threads {
                             super::channel::worker_mailbox(n) == self.slots[0].syscall.endpoint_slot()) {
                             if i != 1 { return Some(EINVAL); }
                             super::channel::worker_helper_mailbox(worker)?
+                        } else if self.slots[0].syscall.endpoint_slot() == 0 && core::ptr::eq(
+                            self.slots[0].syscall.mailboxes(), &super::memory::PRIMARY_MAILBOXES) {
+                            super::channel::primary_thread_mailbox(i)
                         } else { i }),
                 };
                 self.leases[i] = lease;

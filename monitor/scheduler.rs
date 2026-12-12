@@ -74,7 +74,7 @@ const IMAGES: [&[u8]; 5] = [
     include_bytes!(env!("LINUX_HTTPD")),
 ];
 const LINUX_ID: usize = 4;
-const WORKER_QUEUE_BASE: usize = LINUX_ID + channel::THREAD_SLOTS;
+const WORKER_QUEUE_BASE: usize = LINUX_ID + channel::PRIMARY_THREADS;
 const VCPUS: usize = WORKER_QUEUE_BASE + EXTRA_VMS + channel::WORKER_VMS * channel::WORKER_VCPUS;
 fn vm_index(id: usize) -> usize {
     if id >= WORKER_QUEUE_BASE { ORIGINAL_VMS + (id - WORKER_QUEUE_BASE) / channel::WORKER_VCPUS } else { id.min(LINUX_ID) }
@@ -313,7 +313,7 @@ const QUEUE_SLOTS: [usize; VM_COUNT + 1] = {
     let mut slots = [1; VM_COUNT + 1];
     let mut vm = ORIGINAL_VMS;
     while vm < VM_COUNT { slots[vm] = (1 << channel::WORKER_VCPUS) - 1; vm += 1; }
-    slots[LINUX_ID] = (1 << channel::THREAD_SLOTS) - 1;
+    slots[LINUX_ID] = (1 << channel::PRIMARY_THREADS) - 1;
     slots
 };
 static RUN_QUEUE: super::runqueue::RunQueue<{ VM_COUNT + 1 }> = super::runqueue::RunQueue::new(QUEUE_SLOTS);

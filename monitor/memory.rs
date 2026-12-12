@@ -243,7 +243,7 @@ fn trap_stack_top(slot: usize) -> usize {
 }
 fn context_count(role: Role, ram: &Ram) -> usize {
     match role {
-        Role::Linux => super::channel::THREAD_SLOTS,
+        Role::Linux => super::channel::PRIMARY_THREADS,
         Role::PeerProcess => super::channel::PEER_THREAD_SLOTS,
         Role::SecondProcess if core::ptr::eq(ram.mailboxes(), &FOURTH_MAILBOXES) => super::channel::FOURTH_ENDPOINTS,
         Role::SecondProcess => super::channel::SECOND_ENDPOINTS,
