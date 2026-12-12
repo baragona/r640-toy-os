@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Pending SCM_RIGHTS references are local to this service. No descriptor
 //! number from the sender is used as a receiver slot.
-use super::{Events, Object, Delivery, Slot, BASE, N};
+use super::{Events, Object, Delivery, OBJECTS};
 use crate::{files::Files, link::channel::{PackageTable, RIGHTS_LIMIT}};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -14,11 +14,11 @@ impl Batch {
 }
 
 pub(super) struct Queues {
-    packets: [Batch; N],
+    packets: [Batch; OBJECTS],
     discarded: u128,
 }
 impl Queues {
-    pub(super) const EMPTY: Self = Self { packets: [Batch::EMPTY; N], discarded: 0 };
+    pub(super) const EMPTY: Self = Self { packets: [Batch::EMPTY; OBJECTS], discarded: 0 };
 
     pub(super) fn discard(&mut self, index: usize) {
         if self.packets[index].0[0].is_some() { self.discarded |= 1 << index; }
@@ -88,14 +88,7 @@ impl Events<'_> {
         let mut truncated = false;
         for right in batch.0.into_iter().flatten() {
             let number = if truncated || used == output.len() { None } else { match right {
-                Right::Socket(index) => {
-                    let target = BASE as usize + index as usize;
-                    let slot = &mut self.handles[self.process][target];
-                    if slot.is_some() { None } else {
-                        *slot = Some(Slot { description: index, cloexec });
-                        Some(target as u64)
-                    }
-                }
+                Right::Socket(index) => self.install(index as usize, cloexec),
                 Right::Package(id) => packages.install_package(id, cloexec),
                 Right::File(id) => files.install_file(id, cloexec),
             }};
