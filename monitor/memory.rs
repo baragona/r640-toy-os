@@ -1295,7 +1295,9 @@ impl Ept {
         // remain supervisor-only, including in the kernel and driver guests.
         for addr in (0..ram.limit()).step_by(PAGE) {
             let user_start = if role.linux_abi() { LINUX_USER_START } else { ENTRY };
-            let access = if addr < user_start || matches!(role, Role::Worker(_) | Role::PeerProcess | Role::SecondProcess) && (EXTRA_STACK_BASE..EXTRA_STACK_END).contains(&addr) {
+            // Every Linux ABI role can have contexts beyond the low prefix.
+            // The EPT below backs only the active stacks, leaving guards unmapped.
+            let access = if addr < user_start || role.linux_abi() && (EXTRA_STACK_BASE..EXTRA_STACK_END).contains(&addr) {
                 GuestPage::Supervisor
             } else if role.linux_abi() && (addr < super::channel::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
                 // ELF, stack and heap acquire user access only when backed.

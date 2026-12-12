@@ -1141,13 +1141,20 @@ fn both_image_executables_load_their_own_interpreter() {
         (&PEER, channel::Role::PeerProcess, include_bytes!(env!("PEER_PROGRAM")).as_slice()),
     ].into_iter().zip(&mut tables) {
         table.init(ram, role, elf).expect("load ELF with its image interpreter");
-        if role == channel::Role::PeerProcess {
-            for slot in 0..channel::PEER_THREAD_SLOTS {
-                let mut rsp0 = [0; 8];
-                assert!(ram.read(memory::tss_address(slot) + 4, &mut rsp0));
-                assert_eq!(usize::from_le_bytes(rsp0), memory::shim_context(slot));
-                assert_eq!(table.permissions(memory::shim_context(slot) - 8), 3);
-            }
+        let contexts = if role == channel::Role::PeerProcess {
+            channel::PEER_THREAD_SLOTS
+        } else { channel::PRIMARY_THREADS };
+        for slot in 0..contexts {
+            let mut rsp0 = [0; 8];
+            assert!(ram.read(memory::tss_address(slot) + 4, &mut rsp0));
+            let stack = memory::shim_context(slot);
+            assert_eq!(usize::from_le_bytes(rsp0), stack);
+            assert_eq!(table.permissions(stack - 8), 3);
+            assert_eq!(table.permissions(stack - PAGE), 0);
+            let mut pte = [0; 8];
+            assert!(ram.read(memory::guest_pte_address(stack), &mut pte));
+            // Present and writable in the shim, inaccessible to user mode.
+            assert_eq!(u64::from_le_bytes(pte) & 7, 3, "trap stack {slot} of {contexts}");
         }
         let mut base = [0; 8];
         assert!(ram.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, interpreter_bias), &mut base));
