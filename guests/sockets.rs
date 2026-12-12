@@ -1003,7 +1003,7 @@ impl<'a> Sockets<'a> {
                     receive_cloexec, &mut rights[..count]);
                 let n = self.events.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
                 copied = n.max(0) as usize;
-                // Only local packets (at most 256 bytes) carry this trailer.
+                // The local queue reserves space for this trailer.
                 if let (0.., Some((true, Some(pid)))) = (n, credentials) {
                     let data = sender_credentials(pid);
                     self.reply[8 + copied..8 + copied + data.len()].copy_from_slice(&data);

@@ -7,6 +7,10 @@ mod descriptor_transfer;
 use crate::descriptors::{Close, DescriptorPool, Fork, Slot, Tables};
 use crate::link::channel::PROCESS_TABLES;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+// The reply can include ucred, descriptor words and the count byte.
+const CONTROL_RESERVE: usize = 12 + 4 * crate::link::channel::RIGHTS_LIMIT + 1;
+const LOCAL_BYTES: usize = crate::link::channel::budget(option_env!("LOCAL_SOCKET_BYTES"),
+    256, crate::link::channel::WEB_LIMIT - CONTROL_RESERVE);
 pub(super) const PIPE_BYTES: usize = 1024;
 pub struct PipeBuffers([[AtomicU8; PIPE_BYTES]; N / 2]);
 impl PipeBuffers {
@@ -61,7 +65,7 @@ enum Object {
     Reader { buffer: usize, head: usize, len: usize, eof: bool },
     Writer(u64),
     LocalSocket { listening: bool, pending: Option<usize> },
-    LocalStream { delivery: Delivery, passcred: bool, peer: Option<usize>, read_closed: bool, write_closed: bool, buf: [u8; 256], len: usize },
+    LocalStream { delivery: Delivery, passcred: bool, peer: Option<usize>, read_closed: bool, write_closed: bool, buf: [u8; LOCAL_BYTES], len: usize },
 }
 #[derive(Clone, Copy)]
 struct Descriptor {
@@ -348,7 +352,7 @@ impl<'a> Events<'a> {
             Some(Object::LocalSocket { listening: true, .. }) => return -11,
             _ => return -111,
         }
-        let stream = |i| Object::LocalStream { delivery: Delivery::Stream, passcred: false, peer: Some(i), read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
+        let stream = |i| Object::LocalStream { delivery: Delivery::Stream, passcred: false, peer: Some(i), read_closed: false, write_closed: false, buf: [0; LOCAL_BYTES], len: 0 };
         let accepted = match self.add(stream(client), 0) { Ok(fd) => (fd - BASE) as usize, Err(e) => return e };
         // The listener holds the new endpoint until accept transfers its reference.
         self.handles[self.process][BASE as usize + accepted] = None;
@@ -373,7 +377,7 @@ impl<'a> Events<'a> {
             _ => return Err(-94),
         };
         let flags = flags & (CLOEXEC | NONBLOCK);
-        let endpoint = |peer| Object::LocalStream { delivery, passcred: false, peer, read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
+        let endpoint = |peer| Object::LocalStream { delivery, passcred: false, peer, read_closed: false, write_closed: false, buf: [0; LOCAL_BYTES], len: 0 };
         let left = self.add(endpoint(None), flags)?;
         let li = (left - BASE) as usize;
         let right = match self.add(endpoint(Some(li)), flags) {
@@ -1120,7 +1124,11 @@ fn sequenced_pairs_preserve_records_and_backpressure() {
     assert_eq!(events.socket_pair(2), Err(-94));
     let [a,b] = events.socket_pair(5 | NONBLOCK | CLOEXEC).unwrap().map(|fd| fd as u64);
     let mut buf = [0; 2];
-    assert_eq!(events.write(a, &[0;257]), -90);
+    assert_eq!(events.write(a, &[0; LOCAL_BYTES + 1]), -90);
+    let mut full = [0; LOCAL_BYTES];
+    assert_eq!(events.write(a, &[7; LOCAL_BYTES]), LOCAL_BYTES as i64);
+    assert_eq!(events.read(b, &mut full), LOCAL_BYTES as i64);
+    assert_eq!(full, [7; LOCAL_BYTES]);
     assert_eq!(events.write(a, b"abc"), 3);
     assert_eq!(events.write(a, b"next"), -11);
     assert_eq!(events.readiness(a), Some(0));
