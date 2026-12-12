@@ -153,10 +153,17 @@ over its surviving grant. Linux provided the application syscalls for this
 test. The guest-kernel socket ABI test also checks the payload byte counts
 and peer addresses at both ends.
 
+CREATE_CONTAINER returns an opaque 24-bit token in EAX. Only the resource
+manager can use these tokens. Container operations combine their opcode
+with the token in the low 24 bits of the CPUID leaf. Tokens never wrap or
+repeat within a boot. Scheduling and memory grants still use eight-bit
+handles, and the boot image still limits the number of provisioned VMs.
+
 In this profile the manager uses ATTACH_SERVICE_VM with a container handle
 and an unstarted kernel namespace. The monitor checks that both use the same
 mailbox bank. STOP_CONTAINER requests retirement of every vCPU owned by that
-container and returns the number still live. Once it returns zero, none of
+container and returns the number still live. A stopping container rejects
+new attachments and execs. Once stop returns zero the token expires and none of
 those vCPUs can run again. Their VMCS and RAM stay reserved until reboot.
 An outstanding manager exec must finish before stopping its container.
 

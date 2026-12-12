@@ -71,18 +71,21 @@ pub const fn second_process(workers: usize) -> u32 { WORKER_SCHEDULE + 2 * worke
 // CREATE_CONTAINER takes the initial VM namespace; ATTACH_PROCESS_VM takes
 // the returned container handle and another unstarted VM namespace.
 pub const CREATE_CONTAINER: u32 = 0x4000_9100;
-pub const ATTACH_PROCESS_VM: u32 = 0x4000_9200;
-// Low byte: owning container handle. ECX: address in manager RAM of two
+// Container operations use the high byte for the operation and the low
+// 24 bits for a manager-local token. ECX remains available for the operand.
+pub const CONTAINER_TOKEN: u32 = 0x00ff_ffff;
+pub const ATTACH_PROCESS_VM: u32 = 0x4100_0000;
+// ECX: address in manager RAM of two
 // counts (argc, envc) followed by that many NUL-terminated byte strings.
-pub const EXEC_CONTAINER: u32 = 0x4000_9300;
+pub const EXEC_CONTAINER: u32 = 0x4200_0000;
 // Successful EXEC_CONTAINER also returns its PID in EBX. Query the latest
 // accepted launch with its container handle and PID. Normal exit codes fit u8.
-pub const CONTAINER_EXEC_STATUS: u32 = 0x4000_9400;
+pub const CONTAINER_EXEC_STATUS: u32 = 0x4300_0000;
 pub const EXEC_RUNNING: u32 = 256;
 pub const EXEC_FAULTED: u32 = 257;
 
 // Bind a dedicated kernel-service namespace before provisioning its first vCPU.
-pub const ATTACH_SERVICE_VM: u32 = 0x4000_9500;
+pub const ATTACH_SERVICE_VM: u32 = 0x4400_0000;
 // Request permanent retirement of the container's vCPUs. Repeat until zero
-// remain. VMCS storage and memory stay reserved for the lifetime of this boot.
-pub const STOP_CONTAINER: u32 = 0x4000_9600;
+// remain. Zero revokes the token. VMCS storage and memory stay reserved for the lifetime of this boot.
+pub const STOP_CONTAINER: u32 = 0x4500_0000;

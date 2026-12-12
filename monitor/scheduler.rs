@@ -704,13 +704,7 @@ const SCHEDULE_END: usize = if channel::WORKER_VMS == 0 && !channel::SECOND_SERV
     assert!(REPLY_END <= super::resource_manager_calls::WORKER_SCHEDULE as usize);
     super::resource_manager_calls::second_process(channel::WORKER_VMS) as usize + 2 * EXTRA_VMS
 };
-// Container handles are returned by CREATE_CONTAINER. Pack them into the
-// gap before the extra reply slots whenever the whole range fits.
-const BANK_END: usize = MEMORY_BASE + memory::MEMORY_BANKS;
-const CONTAINER_BASE: usize = if BANK_END + VM_COUNT <= super::allocation::EXTRA_REPLIES {
-    BANK_END
-} else { SCHEDULE_END };
-const PEER_MAILBOX_HANDLE: usize = if CONTAINER_BASE == BANK_END { SCHEDULE_END } else { CONTAINER_BASE + VM_COUNT };
+const PEER_MAILBOX_HANDLE: usize = SCHEDULE_END;
 const MANAGER_HANDLES: usize = PEER_MAILBOX_HANDLE + PEER_ENDPOINTS + channel::ADDITIONAL_ENDPOINTS + channel::FOURTH_SERVICE as usize;
 const _: () = assert!(MANAGER_HANDLES <= 256);
 // An assigned process VM keeps its owner across fork, exec and VM-slot reuse.
@@ -722,9 +716,9 @@ fn same_container(source: usize, destination: usize) -> bool {
     owner != 0 && owner == CONTAINER_OWNER[destination].load(Acquire)
 }
 
-struct Manager { stopping: [bool; VM_COUNT], exec_receipt: super::allocation::ExecReceipt, banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MANAGER_HANDLES }> }
+struct Manager { containers: super::capability::Containers<VM_COUNT>, exec_receipt: super::allocation::ExecReceipt, banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MANAGER_HANDLES }> }
 static MANAGER: super::lock::Lock<Manager> =
-    super::lock::Lock::new(Manager { stopping: [false; VM_COUNT], exec_receipt: super::allocation::ExecReceipt::new(), banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
+    super::lock::Lock::new(Manager { containers: super::capability::Containers::new(), exec_receipt: super::allocation::ExecReceipt::new(), banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; ORIGINAL_VMS]) -> Option<()> {
@@ -803,7 +797,7 @@ impl Manager {
             caps.wait(|space| t.revoke(space, |index|
                 EPTS[t.vm].wait(|ept| ept.set_grant(&RAM[t.vm], index, None))))?;
         } else {
-            if CONTAINER_OWNER[t.vm].load(Relaxed).checked_sub(1).is_some_and(|owner| self.stopping[owner]) {
+            if CONTAINER_OWNER[t.vm].load(Relaxed).checked_sub(1).is_some_and(|owner| self.containers.sealed(owner)) {
                 return None;
             }
             caps.wait(|space| t.grant(space))?;
@@ -844,7 +838,7 @@ impl Manager {
                 } else { self.created[QUEUE_BASES[vm]] };
                 let service_unowned = channel::PRIVATE_ETHERNET && ROLES[vm] == Role::Kernel
                     && CONTAINER_OWNER[vm].load(Relaxed) == 0;
-                let stopped = CONTAINER_OWNER[vm].load(Relaxed).checked_sub(1).is_some_and(|owner| self.stopping[owner]);
+                let stopped = CONTAINER_OWNER[vm].load(Relaxed).checked_sub(1).is_some_and(|owner| self.containers.sealed(owner));
                 if stopped || service_unowned || !eligible || *self.created.get(id)? {
                     u32::MAX
                 } else {
@@ -918,39 +912,36 @@ impl Manager {
                 match self.authority.get(u64::from(value)) {
                     Some(Right::Namespace(vm)) if ROLES[vm].linux_abi() && !self.created[QUEUE_BASES[vm]]
                         && CONTAINER_OWNER[vm].load(Relaxed) == 0 => {
-                        let handle = CONTAINER_BASE + vm;
-                        self.authority.install(handle, Right::Container(vm)).map_or(u32::MAX, |()| {
+                        self.containers.create(vm).map_or(u32::MAX, |token| {
                             CONTAINER_OWNER[vm].store(vm + 1, core::sync::atomic::Ordering::Release);
-                            handle as u32
+                            token
                         })
                     }
                     _ => u32::MAX,
                 }
             }
-            None if op & !255 == ATTACH_SERVICE_VM && channel::PRIVATE_ETHERNET => {
-                match (self.authority.get(u64::from(op & 255)), self.authority.get(u64::from(value))) {
-                    (Some(Right::Container(owner)), Some(Right::Namespace(vm)))
-                        if ROLES[vm] == Role::Kernel
-                            && core::ptr::eq(RAM[vm].mailboxes(), RAM[owner].mailboxes()) =>
-                        super::capability::claim_container_member(&CONTAINER_OWNER[vm], owner,
-                            self.stopping[owner], self.created[QUEUE_BASES[vm]]).map_or(u32::MAX, |_| 0),
+            None if matches!(op & !CONTAINER_TOKEN, ATTACH_SERVICE_VM | ATTACH_PROCESS_VM) => {
+                let token = op & CONTAINER_TOKEN;
+                match (self.containers.active(token), self.authority.get(u64::from(value))) {
+                    (Some(owner), Some(Right::Namespace(vm))) => {
+                        let allowed = if op & !CONTAINER_TOKEN == ATTACH_SERVICE_VM {
+                            channel::PRIVATE_ETHERNET && ROLES[vm] == Role::Kernel
+                                && core::ptr::eq(RAM[vm].mailboxes(), RAM[owner].mailboxes())
+                        } else {
+                            ROLES[vm].linux_abi() && RAM[vm].same_container_resources(&RAM[owner])
+                        };
+                        if allowed {
+                            super::capability::claim_container_member(&CONTAINER_OWNER[vm], owner,
+                                self.containers.sealed(owner), self.created[QUEUE_BASES[vm]]).map_or(u32::MAX, |_| 0)
+                        } else { u32::MAX }
+                    }
                     _ => u32::MAX,
                 }
             }
-            None if op & !255 == ATTACH_PROCESS_VM => {
-                match (self.authority.get(u64::from(op & 255)), self.authority.get(u64::from(value))) {
-                    (Some(Right::Container(owner)), Some(Right::Namespace(vm)))
-                        if ROLES[vm].linux_abi() && RAM[vm].same_container_resources(&RAM[owner]) =>
-                        super::capability::claim_container_member(&CONTAINER_OWNER[vm], owner,
-                            self.stopping[owner], self.created[QUEUE_BASES[vm]]).map_or(u32::MAX, |_| 0),
-                    _ => u32::MAX,
-                }
-            }
-            None if op & !255 == STOP_CONTAINER && value == 0 && channel::PRIVATE_ETHERNET => {
-                match self.authority.get(u64::from(op & 255)) {
-                    Some(Right::Container(owner)) if !(same_container(owner, 0)
-                        && MANAGER_EXEC_STATUS.load(core::sync::atomic::Ordering::Acquire) == EXEC_RUNNING) => {
-                        self.stopping[owner] = true;
+            None if op & !CONTAINER_TOKEN == STOP_CONTAINER && value == 0 && channel::PRIVATE_ETHERNET => {
+                match self.containers.stop(op & CONTAINER_TOKEN, |owner| same_container(owner, 0)
+                    && MANAGER_EXEC_STATUS.load(core::sync::atomic::Ordering::Acquire) == EXEC_RUNNING) {
+                    Some(owner) => {
                         let mut live = 0;
                         for (vm, count) in REMAINING.iter().enumerate() {
                             if !same_container(vm, owner) { continue; }
@@ -965,6 +956,7 @@ impl Manager {
                                     caps.wait(|space| *space = Space::new());
                                 }
                             }
+                            self.containers.retire(owner);
                         }
                         BELLS.tick();
                         live
@@ -972,12 +964,12 @@ impl Manager {
                     _ => u32::MAX,
                 }
             }
-            None if op & !255 == EXEC_CONTAINER => {
-                let right = self.authority.get(u64::from(op & 255));
+            None if op & !CONTAINER_TOKEN == EXEC_CONTAINER => {
+                let right = self.containers.active(op & CONTAINER_TOKEN);
                 if !self.exec_receipt.available() || MANAGER_EXEC_STATUS.load(core::sync::atomic::Ordering::Acquire) == EXEC_RUNNING
                     || !channel::EXEC_CHILD || !self.created[0]
-                    || !matches!(right, Some(Right::Container(owner)) if
-                        !self.stopping[owner] && CONTAINER_OWNER[0].load(Relaxed) == owner + 1)
+                    || !matches!(right, Some(owner) if
+                        CONTAINER_OWNER[0].load(Relaxed) == owner + 1)
                     || EXEC_STARTED.load(core::sync::atomic::Ordering::Acquire)
                     || VFORK_PARENT.compare_exchange(NO_VFORK_PARENT, MANAGER_EXEC_OWNER,
                         core::sync::atomic::Ordering::AcqRel, Relaxed).is_err() {
@@ -1003,9 +995,9 @@ impl Manager {
                     }
                 }
             }
-            None if op & !255 == CONTAINER_EXEC_STATUS => {
-                match self.authority.get(u64::from(op & 255)) {
-                    Some(Right::Container(owner)) if CONTAINER_OWNER[0].load(Relaxed) == owner + 1 =>
+            None if op & !CONTAINER_TOKEN == CONTAINER_EXEC_STATUS => {
+                match self.containers.active(op & CONTAINER_TOKEN) {
+                    Some(owner) if CONTAINER_OWNER[0].load(Relaxed) == owner + 1 =>
                         self.exec_receipt.status(value, MANAGER_EXEC_STATUS.load(core::sync::atomic::Ordering::Acquire)).unwrap_or(u32::MAX),
                     _ => u32::MAX,
                 }

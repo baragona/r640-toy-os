@@ -8,7 +8,6 @@ pub enum Right {
     Signal(usize),
     Retire(usize),
     Namespace(usize),
-    Container(usize),
     Page { vm: usize, index: usize },
     Mailbox(usize),
     Reply { mailbox: usize, vcpu: usize },
@@ -349,4 +348,92 @@ fn container_membership_rejects_duplicate_late_and_stopped_claims() {
         assert_eq!(claim_container_member(&slot, owner, false, false), None);
     }
     assert_eq!(slot.load(Ordering::Relaxed), 3);
+}
+
+// Container tokens never enter guest capability spaces. Only the manager
+// can issue these calls. A retired VM remains sealed until its resources
+// have been scrubbed, even though its public token is already invalid.
+pub(super) struct Containers<const N: usize> {
+    leaders: [ContainerState; N],
+    next: u32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ContainerState {
+    Free,
+    Active(u32),
+    Stopping(u32),
+    Retired,
+}
+
+impl<const N: usize> Containers<N> {
+    pub const fn new() -> Self {
+        Self { leaders: [ContainerState::Free; N], next: 1 }
+    }
+
+    pub fn create(&mut self, leader: usize) -> Option<u32> {
+        let slot = self.leaders.get_mut(leader)?;
+        if *slot != ContainerState::Free || self.next > super::resource_manager_calls::CONTAINER_TOKEN {
+            return None;
+        }
+        let token = self.next;
+        self.next += 1;
+        *slot = ContainerState::Active(token);
+        Some(token)
+    }
+
+    pub fn active(&self, token: u32) -> Option<usize> {
+        self.leaders.iter().position(|s| *s == ContainerState::Active(token))
+    }
+
+    pub fn sealed(&self, leader: usize) -> bool {
+        !matches!(self.leaders.get(leader), Some(ContainerState::Active(_)))
+    }
+
+    pub fn stop(&mut self, token: u32, busy: impl FnOnce(usize) -> bool) -> Option<usize> {
+        let i = self.leaders.iter().position(|s| matches!(*s,
+            ContainerState::Active(t) | ContainerState::Stopping(t) if token == t))?;
+        if busy(i) { return None; }
+        self.leaders[i] = ContainerState::Stopping(token);
+        Some(i)
+    }
+
+    pub fn retire(&mut self, leader: usize) {
+        if let Some(slot @ ContainerState::Stopping(_)) = self.leaders.get_mut(leader) {
+            *slot = ContainerState::Retired;
+        }
+    }
+}
+
+#[test]
+fn container_tokens_are_independent_of_vm_numbers_and_grant_slots() {
+    let mut table = Containers::<300>::new();
+    assert_eq!(table.create(300), None);
+    let tokens: [u32; 300] = core::array::from_fn(|i| table.create(299 - i).unwrap());
+    for (index, token) in tokens.into_iter().enumerate() {
+        let i = 299 - index;
+        assert_eq!(table.active(token), Some(i));
+        assert_eq!(table.create(i), None);
+        assert_eq!(table.stop(token, |_| true), None);
+        assert!(!table.sealed(i));
+        assert_eq!(table.stop(token, |_| false), Some(i));
+        assert_eq!(table.active(token), None);
+        assert!(table.sealed(i));
+        assert_eq!(table.stop(token, |_| false), Some(i));
+        table.retire(i);
+        assert_eq!(table.stop(token, |_| false), None);
+        assert_eq!(table.create(i), None);
+        assert_eq!(table.active(1), None);
+    }
+    assert!(table.next > 256);
+    assert_eq!(table.active(0), None);
+}
+
+#[test]
+fn exhausted_container_tokens_never_wrap() {
+    let mut table = Containers::<2>::new();
+    table.next = super::resource_manager_calls::CONTAINER_TOKEN;
+    let last = table.create(0).unwrap();
+    assert_eq!(table.create(1), None);
+    assert_eq!(table.active(last), Some(0));
 }
