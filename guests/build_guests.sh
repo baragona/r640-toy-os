@@ -97,6 +97,20 @@ if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
 else
     empty_service_image loopback
 fi
+# Emit the deployment's image list. The monitor allocates one thread group
+# and one service VM for each entry, in the manager's grant order.
+{
+    echo '['
+    if [ -n "${SECOND_STREAM_IMAGE_FILES:-}" ]; then
+        echo 'ProcessImage::new(0, second_image::FILES, Some((second_image::LAUNCH_PACKET, second_image::EXECUTABLE_PATH)), include_bytes!(concat!(env!("GUEST_DIR"), "/second-kernel.elf"))),'
+    fi
+    if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
+        echo 'ProcessImage::new(1, loopback_image::FILES, Some((loopback_image::LAUNCH_PACKET, loopback_image::EXECUTABLE_PATH)), include_bytes!(concat!(env!("GUEST_DIR"), "/loopback-kernel.elf"))),'
+    elif [ "${PRIVATE_PAIR_COPY:-0}" = 1 ]; then
+        echo 'ProcessImage::new(1, memory::workload::FILES, None, IMAGES[1]),'
+    fi
+    echo ']'
+} > "$out/process-images.rs"
 for image in $images; do (
     primary_ipv4=$TOY_IPV4
     primary_port=${LINUX_LISTEN_PORT:-8080}

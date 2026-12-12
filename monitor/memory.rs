@@ -36,6 +36,11 @@ static LOOPBACK_LINK: EthernetPair = EthernetPair::new();
 pub(super) static FOURTH_MAILBOXES: MailboxBank = if super::channel::LOOPBACK_SERVICE {
     MailboxBank::with_ethernet(&LOOPBACK_LINK, EthernetEnd::Second)
 } else { MailboxBank::with_ethernet(&SECOND_LINK, EthernetEnd::First) };
+pub(super) const PROCESS_BANKS: &[&MailboxBank] = if super::channel::FOURTH_SERVICE {
+    &[&SECOND_MAILBOXES, &FOURTH_MAILBOXES]
+} else if super::channel::SECOND_SERVICE { &[&SECOND_MAILBOXES] } else { &[] };
+const _: () = assert!(PROCESS_BANKS.len() == super::channel::PROCESS_SLOTS.len());
+
 pub(super) static PRIMARY_MAILBOXES: MailboxBank = if super::channel::SECOND_SERVICE && !super::channel::PAIR_COPY {
     MailboxBank {
         loopback: if super::channel::LOOPBACK_SERVICE { Some(&LOOPBACK_LINK) } else { None },
@@ -71,14 +76,15 @@ impl MailboxBank {
         Self { second_stream: Some(second), ..Self::with_ethernet(first, EthernetEnd::First) }
     }
 
+    fn process_slots(&self) -> Option<&'static super::channel::ProcessSlots> {
+        let index = PROCESS_BANKS.iter().position(|&bank| core::ptr::eq(self, bank))?;
+        super::channel::PROCESS_SLOTS.get(index)
+    }
+
     /// Translate a manager mailbox number only within the receiving container's grant.
     pub fn reply_slot(&self, mailbox: usize) -> Option<usize> {
-        if super::channel::FOURTH_SERVICE && core::ptr::eq(self, &FOURTH_MAILBOXES) {
-            mailbox.checked_sub(super::channel::FOURTH_MAILBOX_BASE)
-                .filter(|&slot| slot < super::channel::FOURTH_ENDPOINTS)
-        } else if core::ptr::eq(self, &SECOND_MAILBOXES) {
-            mailbox.checked_sub(super::channel::SECOND_MAILBOX_BASE)
-                .filter(|&slot| slot < super::channel::SECOND_ENDPOINTS)
+        if let Some(slots) = self.process_slots() {
+            slots.local(mailbox)
         } else if core::ptr::eq(self, &PEER_MAILBOXES) {
             mailbox.checked_sub(super::channel::SOCKET_ENDPOINTS)
                 .filter(|&slot| slot < super::channel::PEER_ENDPOINTS)
@@ -245,8 +251,7 @@ fn context_count(role: Role, ram: &Ram) -> usize {
     match role {
         Role::Linux => super::channel::PRIMARY_THREADS,
         Role::PeerProcess => super::channel::PEER_THREAD_SLOTS,
-        Role::SecondProcess if core::ptr::eq(ram.mailboxes(), &FOURTH_MAILBOXES) => super::channel::FOURTH_ENDPOINTS,
-        Role::SecondProcess => super::channel::SECOND_ENDPOINTS,
+        Role::SecondProcess => ram.mailboxes().process_slots().map_or(0, |slots| slots.threads),
         Role::ExecChild => super::channel::EXEC_THREADS,
         Role::ForkChild => super::channel::CORE_THREADS,
         Role::Worker(_) => super::channel::MAX_THREAD_CONTEXTS,

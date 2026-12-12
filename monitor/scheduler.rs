@@ -43,9 +43,7 @@ const ORIGINAL_ROLES: [Role; 5] = [
 ];
 const ORIGINAL_VMS: usize = ORIGINAL_ROLES.len();
 const SECOND_PROCESS: usize = ORIGINAL_VMS + channel::WORKER_VMS;
-const SECOND_KERNEL: usize = SECOND_PROCESS + 1;
 const FOURTH_PROCESS: usize = SECOND_PROCESS + 2;
-const FOURTH_KERNEL: usize = FOURTH_PROCESS + 1;
 const EXTRA_VMS: usize = 2 * channel::ADDITIONAL_PROCESSES;
 const VM_COUNT: usize = SECOND_PROCESS + EXTRA_VMS;
 const ROLES: [Role; VM_COUNT] = {
@@ -53,8 +51,8 @@ const ROLES: [Role; VM_COUNT] = {
     let mut i = 0;
     while i < VM_COUNT {
         roles[i] = match i {
-            SECOND_PROCESS | FOURTH_PROCESS => Role::SecondProcess,
-            SECOND_KERNEL | FOURTH_KERNEL => Role::Kernel,
+            _ if i >= SECOND_PROCESS && (i - SECOND_PROCESS) % 2 == 0 => Role::SecondProcess,
+            _ if i >= SECOND_PROCESS => Role::Kernel,
             _ if i < ORIGINAL_VMS => ORIGINAL_ROLES[i],
             _ => Role::Worker(i - ORIGINAL_VMS),
         };
@@ -85,17 +83,25 @@ static THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::
 static PEER_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::with_mailboxes(0, channel::PEER_THREAD_SLOTS, &memory::PEER_MAILBOXES),
 );
-static FOURTH_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
-    super::threads::Threads::with_mailboxes(0, channel::FOURTH_ENDPOINTS, &memory::FOURTH_MAILBOXES),
-);
-const FOURTH_HELPER_COUNT: usize = channel::FOURTH_ENDPOINTS.saturating_sub(1);
-static FOURTH_HELPERS: [super::lock::Lock<vmx::Cpu>; FOURTH_HELPER_COUNT] =
-    [const { super::lock::Lock::new(vmx::Cpu::new()) }; FOURTH_HELPER_COUNT];
-static SECOND_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
-    super::threads::Threads::with_mailboxes(0, channel::SECOND_ENDPOINTS, &memory::SECOND_MAILBOXES),
-);
-static SECOND_HELPERS: [super::lock::Lock<vmx::Cpu>; channel::SECOND_ENDPOINTS.saturating_sub(1)] =
-    [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::SECOND_ENDPOINTS.saturating_sub(1)];
+const HELPER_COUNT: usize = channel::ADDITIONAL_ENDPOINTS - channel::ADDITIONAL_PROCESSES;
+static PROCESS_HELPERS: [super::lock::Lock<vmx::Cpu>; HELPER_COUNT] =
+    [const { super::lock::Lock::new(vmx::Cpu::new()) }; HELPER_COUNT];
+struct ProcessImage {
+    files: memory::ImageFiles,
+    launch: Option<(&'static [u8], &'static [u8])>,
+    kernel: &'static [u8],
+    threads: super::lock::Lock<super::threads::Threads>,
+}
+impl ProcessImage {
+    const fn new(index: usize, files: memory::ImageFiles, launch: Option<(&'static [u8], &'static [u8])>, kernel: &'static [u8]) -> Self {
+        let threads = super::threads::Threads::with_mailboxes(
+            0, channel::PROCESS_SLOTS[index].threads, memory::PROCESS_BANKS[index]);
+        Self { files, launch, kernel, threads: super::lock::Lock::new(threads) }
+    }
+}
+static PROCESS_IMAGES: [ProcessImage; channel::ADDITIONAL_PROCESSES] =
+    include!(concat!(env!("GUEST_DIR"), "/process-images.rs"));
+fn process_index(vm: usize) -> usize { (vm - SECOND_PROCESS) / 2 }
 static SHELL_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::with_endpoint(Role::Shell.primary_socket_slot().unwrap(), 1),
 );
@@ -122,14 +128,13 @@ static RAM: [Ram; VM_COUNT] = {
             vm += 1;
         }
     }
-    if channel::FOURTH_SERVICE {
-        let files = if channel::LOOPBACK_SERVICE { loopback_image::FILES } else { memory::workload::FILES };
-        guests[FOURTH_PROCESS] = Ram::with_mailboxes(files, &memory::FOURTH_MAILBOXES);
-        guests[FOURTH_KERNEL] = Ram::with_mailboxes(&[], &memory::FOURTH_MAILBOXES);
-    }
-    if channel::SECOND_SERVICE {
-        guests[SECOND_PROCESS] = Ram::with_mailboxes(second_image::FILES, &memory::SECOND_MAILBOXES);
-        guests[SECOND_KERNEL] = Ram::with_mailboxes(&[], &memory::SECOND_MAILBOXES);
+    let mut index = 0;
+    while index < PROCESS_IMAGES.len() {
+        let vm = SECOND_PROCESS + 2 * index;
+        let bank = memory::PROCESS_BANKS[index];
+        guests[vm] = Ram::with_mailboxes(PROCESS_IMAGES[index].files, bank);
+        guests[vm + 1] = Ram::with_mailboxes(&[], bank);
+        index += 1;
     }
     guests
 };
@@ -271,8 +276,7 @@ fn wake_finished_futex(group: &super::threads::Threads, id: usize) {
 
 fn thread_group(vm: usize) -> &'static super::lock::Lock<super::threads::Threads> {
     match ROLES[vm] {
-        Role::SecondProcess if vm == FOURTH_PROCESS => &FOURTH_THREADS,
-        Role::SecondProcess => &SECOND_THREADS,
+        Role::SecondProcess => &PROCESS_IMAGES[process_index(vm)].threads,
         Role::PeerProcess => &PEER_THREADS,
         Role::Worker(index) => &WORKER_THREADS[index],
         Role::Linux => &THREADS,
@@ -498,7 +502,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             let peer = ROLES[vm_index(id)] == Role::PeerProcess;
             let second = ROLES[vm_index(id)] == Role::SecondProcess;
             let helpers = if second {
-                let count = if vm_index(id) == FOURTH_PROCESS { channel::FOURTH_ENDPOINTS } else { channel::SECOND_ENDPOINTS };
+                let count = channel::PROCESS_SLOTS[process_index(vm_index(id))].threads;
                 Some((&WORKER_TURNS[id], thread_group(vm_index(id)), count))
             } else if peer {
                 Some((&WORKER_TURNS[id], &PEER_THREADS, channel::PEER_THREAD_SLOTS))
@@ -517,7 +521,8 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                         turn.fetch_add(1, Relaxed))?;
                     if slot == 0 { return None; }
                     if second {
-                        let helpers = if vm_index(id) == FOURTH_PROCESS { &FOURTH_HELPERS[..] } else { &SECOND_HELPERS[..] };
+                        let layout = channel::PROCESS_SLOTS[process_index(vm_index(id))];
+                        let helpers = PROCESS_HELPERS.get(layout.helpers..layout.helpers + layout.threads - 1)?;
                         Some((slot, helpers.get(slot - 1)?, None, threads))
                     } else if peer && !channel::PEER_FORK {
                         Some((slot, PEER_PTHREADS.get(slot - 1)?, None, threads))
@@ -1067,24 +1072,17 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     };
     let launch = match role {
         Role::PeerProcess => Some((peer_image::LAUNCH_PACKET, peer_image::EXECUTABLE_PATH)),
-        Role::SecondProcess if i == SECOND_PROCESS =>
-            Some((second_image::LAUNCH_PACKET, second_image::EXECUTABLE_PATH)),
-        Role::SecondProcess if channel::LOOPBACK_SERVICE =>
-            Some((loopback_image::LAUNCH_PACKET, loopback_image::EXECUTABLE_PATH)),
+        Role::SecondProcess => PROCESS_IMAGES.get(process_index(i))?.launch,
         _ => None,
     };
     let image = if let Some((_, path)) = launch {
         if argument != memory::boot::EXEC { return None; }
         RAM[i].image_files().iter().find(|(name, _)| name.as_bytes() == path)?.1
-    } else if channel::LOOPBACK_SERVICE && i == FOURTH_KERNEL {
-        include_bytes!(concat!(env!("GUEST_DIR"), "/loopback-kernel.elf")).as_slice()
-    } else if i == FOURTH_PROCESS {
+    } else if i >= SECOND_PROCESS && role == Role::Kernel {
+        PROCESS_IMAGES.get(process_index(i))?.kernel
+    } else if role == Role::SecondProcess {
         if argument != memory::boot::MAIN { return None; }
         IMAGES[LINUX_ID]
-    } else if i == FOURTH_KERNEL {
-        IMAGES[1]
-    } else if i == SECOND_KERNEL {
-        include_bytes!(concat!(env!("GUEST_DIR"), "/second-kernel.elf")).as_slice()
     } else if channel::PEER_FORK && matches!(role, Role::Worker(_)) {
         let worker = i.checked_sub(ORIGINAL_VMS)?;
         let inherited = match worker_parent(worker) {

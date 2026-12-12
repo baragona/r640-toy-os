@@ -131,29 +131,72 @@ pub const THREAD_POOL_MASK: u64 = if PEER_FORK {
 // Each additional destination owns a distinct bank, even when it uses
 // the same local thread slots as another process.
 pub const SECOND_SERVICE: bool = matches!(option_env!("SECOND_STREAM_IMAGE_FILES"), Some(path) if !path.is_empty());
-pub const SECOND_ENDPOINTS: usize = if SECOND_SERVICE { THREAD_SLOTS } else { 0 };
+const fn thread_budget(value: Option<&str>) -> usize {
+    let Some(value) = value else { return THREAD_SLOTS; };
+    if value.is_empty() { return THREAD_SLOTS; }
+    let mut count = 0;
+    let mut i = 0;
+    while i < value.len() {
+        let byte = value.as_bytes()[i];
+        assert!(byte.is_ascii_digit());
+        count = count * 10 + (byte - b'0') as usize;
+        assert!(count <= MAX_THREAD_CONTEXTS);
+        i += 1;
+    }
+    assert!(count > 0);
+    count
+}
+pub const SECOND_ENDPOINTS: usize = if SECOND_SERVICE {
+    thread_budget(option_env!("SECOND_STREAM_THREADS"))
+} else { 0 };
 pub const PAIR_COPY: bool = matches!(option_env!("PRIVATE_PAIR_COPY"), Some(mode) if matches!(mode.as_bytes(), b"1"));
 const _: () = assert!(!PAIR_COPY || SECOND_SERVICE && WORKER_VMS == 0);
 pub const LOOPBACK_SERVICE: bool = matches!(option_env!("LOOPBACK_IMAGE_FILES"), Some(path) if !path.is_empty());
 const _: () = assert!(!LOOPBACK_SERVICE || SECOND_SERVICE && !PAIR_COPY);
 pub const FOURTH_SERVICE: bool = PAIR_COPY || LOOPBACK_SERVICE;
 pub const ADDITIONAL_PROCESSES: usize = SECOND_SERVICE as usize + FOURTH_SERVICE as usize;
-// Additional services have distinct local slot ranges. Only the loopback
-// client needs the larger thread group, still sharing one scheduled vCPU.
 pub const FOURTH_ENDPOINTS: usize = if LOOPBACK_SERVICE {
-    match option_env!("LOOPBACK_THREADS") {
-        None => THREAD_SLOTS,
-        Some(s) => match s.as_bytes() {
-            b"" | b"4" => THREAD_SLOTS,
-            b"8" => 8,
-            _ => panic!("unsupported loopback thread budget"),
-        },
-    }
+    thread_budget(option_env!("LOOPBACK_THREADS"))
 } else if PAIR_COPY { THREAD_SLOTS } else { 0 };
-const _: () = assert!(FOURTH_ENDPOINTS <= MAX_THREAD_CONTEXTS && FOURTH_ENDPOINTS <= SOCKET_ENDPOINTS);
-pub const ADDITIONAL_ENDPOINTS: usize = SECOND_ENDPOINTS + FOURTH_ENDPOINTS;
+// Each process has a leader on its scheduled vCPU. Additional contexts and
+// reply slots are packed independently, with no gaps between allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessSlots {
+    pub mailbox: usize,
+    pub threads: usize,
+    pub helpers: usize,
+}
+
+impl ProcessSlots {
+    pub fn local(&self, mailbox: usize) -> Option<usize> {
+        mailbox.checked_sub(self.mailbox).filter(|&slot| slot < self.threads)
+    }
+}
+
+pub const fn process_slots<const N: usize>(base: usize, budgets: &[usize]) -> [ProcessSlots; N] {
+    assert!(budgets.len() == N);
+    let mut slots = [ProcessSlots { mailbox: base, threads: 0, helpers: 0 }; N];
+    let mut next = base;
+    let mut i = 0;
+    while i < N {
+        let threads = budgets[i];
+        assert!(threads != 0 && threads <= MAX_THREAD_CONTEXTS && threads <= SOCKET_ENDPOINTS);
+        slots[i] = ProcessSlots { mailbox: next, threads, helpers: next - base - i };
+        next = match next.checked_add(threads) { Some(n) => n, None => panic!("mailbox overflow") };
+        i += 1;
+    }
+    slots
+}
+
 pub const SECOND_MAILBOX_BASE: usize = 2 * SOCKET_ENDPOINTS;
-pub const FOURTH_MAILBOX_BASE: usize = SECOND_MAILBOX_BASE + SECOND_ENDPOINTS;
+const BUDGETS: &[usize] = if FOURTH_SERVICE { &[SECOND_ENDPOINTS, FOURTH_ENDPOINTS] }
+    else if SECOND_SERVICE { &[SECOND_ENDPOINTS] } else { &[] };
+pub const PROCESS_SLOTS: [ProcessSlots; ADDITIONAL_PROCESSES] =
+    process_slots(SECOND_MAILBOX_BASE, BUDGETS);
+pub const ADDITIONAL_ENDPOINTS: usize = match PROCESS_SLOTS.last() {
+    Some(last) => last.mailbox - SECOND_MAILBOX_BASE + last.threads,
+    None => 0,
+};
 const _: () = assert!(!SECOND_SERVICE || PRIVATE_ETHERNET && CONTAINER_PROCESS && WORKER_VCPUS == 1);
 pub const MAILBOX_COUNT: usize = 6 + 2 * SOCKET_ENDPOINTS;
 pub const fn exec_thread_mailbox(slot: usize) -> usize {
@@ -259,7 +302,7 @@ impl Role {
     pub fn accepts_reply(self, mailbox: usize, lane: usize, roles: &[Role]) -> bool {
         match self {
             Self::Linux => lane < primary_socket_capacity(roles) && mailbox == primary_thread_mailbox(lane),
-            Self::SecondProcess => mailbox < SECOND_ENDPOINTS.max(FOURTH_ENDPOINTS) && lane == 0,
+            Self::SecondProcess => lane == 0 && PROCESS_SLOTS.iter().any(|slots| mailbox < slots.threads),
             Self::PeerProcess if PEER_FORK => mailbox == 0,
             Self::PeerProcess => mailbox < PEER_THREAD_SLOTS,
             Self::ExecChild => (0..EXEC_THREADS).any(|i| exec_thread_mailbox(i) == mailbox),

@@ -100,10 +100,13 @@ packaged executable basename and `SHARED_LOOPBACK=1`. Use
 `CONTAINER_WAIT_FOR_PEER=1` or `CONTAINER_START_TOGETHER=1`, with no exec
 request. Leave `PRIVATE_PAIR_COPY` and `CONTAINER_EXEC_AFTER_LISTEN` off.
 
-The client defaults to four thread contexts on one vCPU. Set
-`LOOPBACK_THREADS=8` when the image needs more threads. This requires
-a build with at least eight socket slots and thread contexts, such as
-`PEER_THREADS=16`. The second upstream keeps its four contexts.
+Set the additional processes’ thread budgets with `SECOND_STREAM_THREADS`
+and `LOOPBACK_THREADS`. Each defaults to four contexts on one vCPU.
+The allocator packs their reply slots and helper contexts in launch order.
+For example, `SECOND_STREAM_THREADS=3 LOOPBACK_THREADS=9` uses twelve reply
+slots and ten helpers. Each budget must fit the image’s per-process thread
+and socket capacity. The combined grants must fit the manager’s handle space.
+The build rejects configurations that exceed those limits.
 
 For a client with a writable cache, set `LOOPBACK_TMPFS_PATH=/cache`
 and `LOOPBACK_TMPFS_MIB=16` to reserve 16 MiB of private file data.

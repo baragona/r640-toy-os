@@ -30,9 +30,10 @@ fn grant_reply(mailbox: u32, vm: u32, slot: u32) -> (u32, u32) {
     assert_eq!(__cpuid_count(abi::BIND_REPLY + vm, binding).eax, 0);
     use crate::link::channel;
     let (service, base) = if channel::SECOND_SERVICE && mailbox >= channel::SECOND_MAILBOX_BASE as u32 {
-        let bank = usize::from(mailbox as usize >= channel::FOURTH_MAILBOX_BASE);
+        let (bank, layout) = channel::PROCESS_SLOTS.iter().enumerate()
+            .find(|(_, layout)| layout.local(mailbox as usize).is_some()).expect("unallocated reply");
         (abi::second_process(channel::WORKER_VMS) + 2 * bank as u32 + 1,
-            channel::SECOND_MAILBOX_BASE + bank * channel::SECOND_ENDPOINTS)
+            layout.mailbox)
     } else if channel::PRIVATE_ETHERNET && mailbox >= channel::SOCKET_ENDPOINTS as u32 {
         (3, channel::SOCKET_ENDPOINTS)
     } else { (1, 0) };
@@ -207,7 +208,7 @@ pub fn run() -> ! {
     let mut second_container = None;
     let mut fourth_container = None;
     let mut stop_primary = false;
-    for bank in 0..crate::link::channel::ADDITIONAL_PROCESSES {
+    for (bank, layout) in crate::link::channel::PROCESS_SLOTS.iter().enumerate() {
         use crate::link::channel;
         let process = abi::second_process(channel::WORKER_VMS) + 2 * bank as u32;
         let kernel = process + 1;
@@ -231,10 +232,8 @@ pub fn run() -> ! {
         let replica = bank == 1 && channel::PAIR_COPY;
         let parked = if bank == 0 { channel::PAIR_COPY } else { channel::LOOPBACK_SERVICE };
         create_suspended(process as u8, if replica { boot::MAIN } else { boot::EXEC }, parked);
-        let (base, count) = if bank == 0 { (channel::SECOND_MAILBOX_BASE, channel::SECOND_ENDPOINTS) }
-            else { (channel::FOURTH_MAILBOX_BASE, channel::FOURTH_ENDPOINTS) };
-        for slot in 0..count {
-            grant_reply((base + slot) as u32, process, 0);
+        for slot in 0..layout.threads {
+            grant_reply((layout.mailbox + slot) as u32, process, 0);
         }
         assert_eq!(__cpuid_count(abi::RESUME + kernel, 0).eax, 0);
         assert_eq!(__cpuid_count(abi::RESUME + process, 0).eax, 0);

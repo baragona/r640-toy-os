@@ -1565,3 +1565,24 @@ fn check_private_service_grants(primary_and_peer: &[Ept; 2]) {
         check(&ept);
     }
 }
+
+#[test]
+fn process_slots_pack_independent_thread_budgets() {
+    let budgets = [1, 3, 2, 4, 1, 2, 1];
+    let layout = channel::process_slots::<7>(37, &budgets);
+    let mut mailbox = 37;
+    let mut helpers = 0;
+    for (i, slots) in layout.iter().enumerate() {
+        assert_eq!(slots.helpers, helpers);
+        assert_eq!(slots.threads, budgets[i]);
+        for local in 0..slots.threads {
+            assert_eq!(slots.local(mailbox), Some(local));
+            assert_eq!(layout.iter().filter(|s| s.local(mailbox).is_some()).count(), 1);
+            mailbox += 1;
+        }
+        helpers += slots.threads - 1;
+        assert_eq!(slots.local(mailbox), None);
+        assert_eq!(slots.local(usize::MAX), None);
+    }
+    assert!(channel::process_slots::<0>(0, &[]).is_empty());
+}
