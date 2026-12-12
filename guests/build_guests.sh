@@ -28,37 +28,12 @@ elif [ "${WORKLOAD_NETWORK:-}" = private ]; then
     fi
 fi
 mkdir -p "$out"
-case "${LINUX_EXEC_THREADS:-1}" in
-    1|2) endpoints=4 ;;
-    3|4|5|6) endpoints=$((3 + LINUX_EXEC_THREADS)) ;;
-    *) exit 1 ;;
-esac
-if [ "${LINUX_MODE:-}" = container ]; then endpoints=$((endpoints + 1)); fi
-ipc_base=0x160000
-case "${LINUX_CORE_THREADS:-1}" in
-    1) ;;
-    17) endpoints=$((endpoints + 16 + 8 + 3)); ipc_base=0x132000 ;;
-    15|16) endpoints=$((endpoints + LINUX_CORE_THREADS - 1 + 8 + 3)); ipc_base=0x130000 ;;
-    *) exit 1 ;;
-esac
-if [ "${LINUX_CORE_THREADS:-1}" = 17 ] && [ "${LINUX_THREAD_POOL:-0}" -gt 24 ]; then
-    endpoints=$((endpoints + LINUX_THREAD_POOL - 24))
-fi
-if [ "${WORKLOAD_NETWORK:-}" = private ] && [ "${PEER_THREADS:-4}" = 16 ]; then
-    endpoints=16
-    ipc_base=0x150000
-elif [ "${WORKLOAD_NETWORK:-}" = private ] && { [ "${PEER_THREADS:-4}" = 32 ] || [ "${PEER_THREADS:-4}" = 48 ]; }; then
-    endpoints=$PEER_THREADS
-    ipc_base=0x130000
-fi
-case "${PEER_FORK:-0}" in
-    0) ;;
-    [1-6]) endpoints=$((endpoints + PEER_FORK)) ;;
-    *) exit 1 ;;
-esac
-if [ "${PEER_THREADS:-4}" = 48 ] && [ "${PEER_FORK:-0}" -gt 4 ]; then
-    ipc_base=0x12c000
-fi
+rustc --edition=2021 guests/mailbox_layout.rs -o "$out/mailbox-layout"
+layout=$("$out/mailbox-layout")
+read -r ipc_base endpoints report_base large_stack <<EOF
+$layout
+EOF
+rm "$out/mailbox-layout"
 empty_service_image() {
     : > "$out/$1-kernel.elf"
     cat > "$out/$1-process.rs" <<'EMPTY_IMAGE'
@@ -207,7 +182,7 @@ PYMOUNT
     # mailboxes. Place its constants in the existing read-only library segment.
     library_limit=0x100000
     if [ "$role" = kernel ] && { [ -n "${PEER_IMAGE_FILES:-}" ] || [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; }; then
-        if [ "${LINUX_CORE_THREADS:-1}" -gt 1 ] || [ "${PEER_FORK:-0}" -gt 4 ]; then library_limit=0x9f000; fi
+        if [ "$large_stack" = 1 ]; then library_limit=0x9f000; fi
         echo '*(.rodata .rodata.*)' > "$out/early_rodata.ld"
     else
         : > "$out/early_rodata.ld"
@@ -219,7 +194,7 @@ PYMOUNT
     # guest_layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.
     WORKLOAD_FILES="$files" LINUX_EXECUTABLE="$executable" rustc guests/guest_main.rs "$@" --edition=2021 --target x86_64-unknown-none \
         --cfg "role=\"$role\"" -C panic=abort -C opt-level=z -C lto -C strip=symbols \
-        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$out" -C link-arg=-Tguests/guest_layout.ld \
+        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=report_base="$report_base" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$out" -C link-arg=-Tguests/guest_layout.ld \
         -o "$out/$image.elf"
 ); done
 # The scheduler's auxiliary slot normally hosts the demo web guest.

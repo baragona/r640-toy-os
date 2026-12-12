@@ -218,10 +218,12 @@ const _: () = assert!(SESSION_LEADER + 8 <= SIGNAL_ACTIONS + PAGE);
 const PREFIX_STACKS: usize = (SIGNAL_ACTIONS - TRAP_STACK_BASE) / (2 * PAGE);
 // A large peer uses the top of its private bank for trap stacks. Exclude
 // these supervisor pages from ELF loading, heap grants and fork copies.
-const HIGH_TRAP_STACKS: bool = super::channel::PEER_THREAD_SLOTS == 48;
+const LOW_STACK_BASE: usize = super::channel::TEST_REPORT + PAGE;
+const HIGH_TRAP_STACKS: bool = LOW_STACK_BASE + EXTRA_STACK_BYTES > super::resource_manager_calls::PAGE_WINDOW
+    && super::channel::CORE_THREADS == 1;
 const EXTRA_STACK_BYTES: usize = super::channel::MAX_THREAD_CONTEXTS.saturating_sub(PREFIX_STACKS) * 2 * PAGE;
 const EXTRA_STACK_BASE: usize = if HIGH_TRAP_STACKS { LINUX_END - EXTRA_STACK_BYTES }
-    else if super::channel::PEER_THREAD_SLOTS == 32 { super::channel::TEST_REPORT + PAGE } else { 0x1a0000 };
+    else if LOW_STACK_BASE + EXTRA_STACK_BYTES <= super::resource_manager_calls::PAGE_WINDOW { LOW_STACK_BASE } else { 0x1a0000 };
 const EXTRA_STACK_END: usize = EXTRA_STACK_BASE + EXTRA_STACK_BYTES;
 const _: () = assert!(super::channel::MAX_THREAD_CONTEXTS <= TSS_CAPACITY
     && FIRST_TSS_SELECTOR + super::channel::MAX_THREAD_CONTEXTS * 16 <= SHIM_IDT - GDT

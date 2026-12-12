@@ -13,12 +13,11 @@ impl PipeBuffers {
     }
 }
 pub const BASE: u64 = 32;
-// The Passenger watchdog keeps six pipe pairs alongside epoll, eventfd
-// and Unix sockets. The independently running Passenger core needs another
-// event table's worth of objects. Epoll can address the entire table.
-// On the R640, both Passenger spawn helpers hit EMFILE with 64 shared objects.
-const N: usize = if crate::link::channel::CORE_THREADS > 1 { 96 }
-    else if crate::link::channel::EXEC_THREADS > 2 { 32 } else { 16 };
+// Two descriptors per pipe. Keep the event range below the reserved socket numbers.
+const N: usize = crate::link::channel::budget(option_env!("EVENT_DESCRIPTORS"),
+    if crate::link::channel::CORE_THREADS > 1 { 96 }
+    else if crate::link::channel::EXEC_THREADS > 2 { 32 } else { 16 }, 96);
+const _: () = assert!(N >= 16 && N % 2 == 0);
 pub const FD_LIMIT: u64 = BASE + N as u64;
 // Reserve numbers for sockets that may become local listeners at bind.
 // Their descriptions still come from the same bounded object pool.

@@ -691,19 +691,12 @@ static REMAINING: [core::sync::atomic::AtomicU32; VM_COUNT] =
 static QUANTA: [core::sync::atomic::AtomicU32; VM_COUNT] =
     [const { core::sync::atomic::AtomicU32::new(0) }; VM_COUNT];
 const NAMESPACE_BASE: usize = 6;
-const MAILBOX_BASE: usize = 45;
+use super::channel::MAILBOX_BASE;
 const DEVICE_SLOT: usize = MAILBOX_BASE + channel::PRIMARY_ENDPOINTS;
 const MEMORY_BASE: usize = DEVICE_SLOT + 1;
-const _: () = assert!(MEMORY_BASE + memory::MEMORY_BANKS <= super::allocation::EXTRA_REPLIES);
+const _: () = assert!(MEMORY_BASE + memory::MEMORY_BANKS <= channel::EXTRA_REPLIES);
 const PEER_ENDPOINTS: usize = channel::PEER_ENDPOINTS;
-const REPLY_END: usize = super::allocation::EXTRA_REPLIES
-    + channel::PRIMARY_ENDPOINTS + PEER_ENDPOINTS + channel::ADDITIONAL_ENDPOINTS - 4;
-const SCHEDULE_END: usize = if channel::WORKER_VMS == 0 && !channel::SECOND_SERVICE {
-    REPLY_END
-} else {
-    assert!(REPLY_END <= super::resource_manager_calls::WORKER_SCHEDULE as usize);
-    super::resource_manager_calls::second_process(channel::WORKER_VMS) as usize + 2 * EXTRA_VMS
-};
+const SCHEDULE_END: usize = channel::ADDITIONAL_SCHEDULE + 2 * EXTRA_VMS;
 const PEER_MAILBOX_HANDLE: usize = SCHEDULE_END;
 const MANAGER_HANDLES: usize = PEER_MAILBOX_HANDLE + PEER_ENDPOINTS + channel::ADDITIONAL_ENDPOINTS + channel::FOURTH_SERVICE as usize;
 const _: () = assert!(MANAGER_HANDLES <= 256);
@@ -738,13 +731,13 @@ impl Manager {
         }
         for worker in 0..channel::WORKER_VMS {
             let vm = ORIGINAL_VMS + worker;
-            let handle = WORKER_SCHEDULE as usize + worker;
+            let handle = channel::WORKER_SCHEDULE + worker;
             self.authority.install(handle, Right::Schedule { vm, vcpus: channel::WORKER_VCPUS, cores: (1 << super::CORES) - 1 })?;
             self.authority.install(handle + channel::WORKER_VMS, Right::Namespace(vm))?;
         }
         for n in 0..EXTRA_VMS {
             let vm = SECOND_PROCESS + n;
-            let handle = second_process(channel::WORKER_VMS) as usize + n;
+            let handle = channel::ADDITIONAL_SCHEDULE + n;
             self.authority.install(handle, Right::Schedule { vm, vcpus: 1, cores: (1 << super::CORES) - 1 })?;
             self.authority.install(handle + EXTRA_VMS, Right::Namespace(vm))?;
         }

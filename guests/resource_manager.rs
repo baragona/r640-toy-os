@@ -32,7 +32,7 @@ fn grant_reply(mailbox: u32, vm: u32, slot: u32) -> (u32, u32) {
     let (service, base) = if channel::SECOND_SERVICE && mailbox >= channel::SECOND_MAILBOX_BASE as u32 {
         let (bank, layout) = channel::PROCESS_SLOTS.iter().enumerate()
             .find(|(_, layout)| layout.local(mailbox as usize).is_some()).expect("unallocated reply");
-        (abi::second_process(channel::WORKER_VMS) + 2 * bank as u32 + 1,
+        (channel::ADDITIONAL_SCHEDULE as u32 + 2 * bank as u32 + 1,
             layout.mailbox)
     } else if channel::PRIVATE_ETHERNET && mailbox >= channel::SOCKET_ENDPOINTS as u32 {
         (3, channel::SOCKET_ENDPOINTS)
@@ -143,7 +143,7 @@ pub fn run() -> ! {
     if sql_test || exec { attach(0); }
     if shell || sql_test || fork_child { attach(3); }
     for worker in 0..crate::link::channel::WORKER_VMS {
-        if !crate::link::channel::PEER_FORK { attach(abi::WORKER_SCHEDULE + worker as u32); }
+        if !crate::link::channel::PEER_FORK { attach(crate::link::channel::WORKER_SCHEDULE as u32 + worker as u32); }
     }
     // Assign each Linux instance a distinct bank before creating any vCPUs.
     // All banks start unowned. A successful transfer consumes the bank handle.
@@ -169,7 +169,7 @@ pub fn run() -> ! {
         peer_container = Some(client);
         if crate::link::channel::PEER_FORK {
             for worker in 0..crate::link::channel::WORKER_VMS {
-                assert_eq!(__cpuid_count(abi::ATTACH_PROCESS_VM + client, namespace(abi::WORKER_SCHEDULE + worker as u32)).eax, 0);
+                assert_eq!(__cpuid_count(abi::ATTACH_PROCESS_VM + client, namespace(crate::link::channel::WORKER_SCHEDULE as u32 + worker as u32)).eax, 0);
             }
         }
         assert_eq!(__cpuid_count(abi::ATTACH_SERVICE_VM + container, namespace(3)).eax, u32::MAX);
@@ -210,7 +210,7 @@ pub fn run() -> ! {
     let mut stop_primary = false;
     for (bank, layout) in crate::link::channel::PROCESS_SLOTS.iter().enumerate() {
         use crate::link::channel;
-        let process = abi::second_process(channel::WORKER_VMS) + 2 * bank as u32;
+        let process = channel::ADDITIONAL_SCHEDULE as u32 + 2 * bank as u32;
         let kernel = process + 1;
         for (schedule, quantum) in [(process, scheduling_policy::QUANTA[4]), (kernel, scheduling_policy::QUANTA[1])] {
             assert_eq!(__cpuid_count(abi::SET_AFFINITY + schedule, linux_mask).eax, 0);
@@ -271,7 +271,7 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::RESUME + 4, slot).eax, 0);
     }
     for worker in 0..crate::link::channel::WORKER_VMS {
-        let schedule = abi::WORKER_SCHEDULE + worker as u32;
+        let schedule = crate::link::channel::WORKER_SCHEDULE as u32 + worker as u32;
         assert_eq!(__cpuid_count(abi::SET_AFFINITY + schedule, linux_mask).eax, 0);
         assert_eq!(__cpuid_count(abi::SET_QUANTUM + schedule, scheduling_policy::QUANTA[4]).eax, 0);
         reserve_bank(schedule);

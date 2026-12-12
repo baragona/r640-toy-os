@@ -52,22 +52,6 @@ pub const ASSIGN_MEMORY: u32 = 0x4000_8a00;
 pub const FREE_MEMORY_BANK: u32 = 0x4000_8c00;
 pub const CANCEL_MEMORY: u32 = 0x4000_8b00;
 
-// Worker schedule handles occupy a separate range from the five original namespaces.
-// Three children plus 32 peer threads use reply handles through 161.
-// The extra loopback process needs four more mailbox reply handles.
-pub const WORKER_SCHEDULE: u32 = if matches!(option_env!("LOOPBACK_IMAGE_FILES"), Some(path) if !path.is_empty()) {
-    168
-} else {
-    match option_env!("PEER_FORK") {
-        Some(n) if matches!(n.as_bytes(), b"3") => 162,
-        Some(n) if matches!(n.as_bytes(), b"4" | b"5" | b"6") => 164,
-        _ => 160,
-    }
-};
-
-// The extra pair follows the worker scheduling handles and namespaces.
-pub const fn second_process(workers: usize) -> u32 { WORKER_SCHEDULE + 2 * workers as u32 }
-
 // CREATE_CONTAINER takes the initial VM namespace; ATTACH_PROCESS_VM takes
 // the returned container handle and another unstarted VM namespace.
 pub const CREATE_CONTAINER: u32 = 0x4000_9100;

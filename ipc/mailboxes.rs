@@ -16,42 +16,48 @@ pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
     Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, b"16" => 16, b"17" => 17, _ => panic!("unsupported Passenger core thread count") },
 };
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD && EXEC_THREADS == 6);
-// Each additional fork worker needs a call and a reply page. Leave the NIC
-// DMA pool below the grant window when all 48 thread slots are available.
-pub const BASE: usize = if PEER_THREAD_SLOTS == 48 && PEER_CHILDREN > 4 { 0x12c000 } else if CORE_THREADS == 17 { 0x132000 } else if CORE_THREADS > 1 || PEER_THREAD_SLOTS >= 32 { 0x130000 } else if PEER_THREAD_SLOTS == 16 { 0x150000 } else { 0x160000 };
+// Fit the report before the first DMA page when possible. Large private
+// images can move DMA up to 0x1a0000, leaving room for its 17 pages.
+const fn mailbox_base(bytes: usize) -> usize {
+    if CORE_THREADS > 1 { return if CORE_THREADS == 17 { 0x132000 } else { 0x130000 }; }
+    let before_dma = 0x180000 - 4096 - bytes;
+    if before_dma >= 0x160000 { return 0x160000; }
+    if before_dma >= 0x130000 { return before_dma; }
+    let base = 0x19f000 - bytes;
+    assert!(base >= 0x12c000);
+    let start = if base > 0x130000 { 0x130000 } else { base };
+    // An aligned end would place the report on the first DMA page.
+    if (start + bytes) % 0x10000 == 0 { start - 4096 } else { start }
+}
+pub const BASE: usize = mailbox_base(MAILBOX_COUNT * 4096);
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
-// Initial Nginx process, daemonized master and worker, watchdog, core, helper and two WSGI workers.
 pub const PRIVATE_ETHERNET: bool = matches!(option_env!("WORKLOAD_NETWORK"), Some(mode) if matches!(mode.as_bytes(), b"private"));
 pub const PEER_THREAD_SLOTS: usize = if PRIVATE_ETHERNET {
-    match option_env!("PEER_THREADS") {
-        None => THREAD_SLOTS,
-        Some(value) => match value.as_bytes() {
-            b"" | b"4" => THREAD_SLOTS,
-            b"16" => 16,
-            b"32" => 32,
-            b"48" => 48,
-            _ => panic!("unsupported peer thread budget"),
-        },
-    }
+    thread_budget(option_env!("PEER_THREADS"))
 } else { 0 };
 pub const CONTAINER_PROCESS: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"container"));
 pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else if PEER_CHILDREN > 1 { THREAD_SLOTS + PEER_CHILDREN } else { THREAD_SLOTS + CONTAINER_PROCESS as usize };
 const _: () = assert!(PROCESS_TABLES <= u16::BITS as usize);
-pub const MAX_THREAD_CONTEXTS: usize = if PEER_THREAD_SLOTS == 48 { 48 } else if THREAD_POOL_LIMIT >= 32 { 32 } else if PEER_THREAD_SLOTS > THREAD_SLOTS { PEER_THREAD_SLOTS } else if CORE_THREADS > EXEC_THREADS && CORE_THREADS > THREAD_SLOTS { CORE_THREADS } else if EXEC_THREADS > THREAD_SLOTS { EXEC_THREADS } else { THREAD_SLOTS };
-// Larger private images already reserve at least 16 endpoints per bank.
-// Keep the exec child at its original index, independent of the thread budget.
-pub const PRIMARY_THREADS: usize = match option_env!("PRIMARY_THREADS") {
-    None => THREAD_SLOTS,
-    Some(n) => match n.as_bytes() {
-        b"" | b"4" => THREAD_SLOTS,
-        b"15" => 15,
-        _ => panic!("unsupported primary thread count"),
-    },
-};
+const fn maximum(values: &[usize]) -> usize {
+    let mut largest = 0;
+    let mut i = 0;
+    while i < values.len() {
+        if values[i] > largest { largest = values[i]; }
+        i += 1;
+    }
+    largest
+}
+pub const MAX_THREAD_CONTEXTS: usize = maximum(&[
+    THREAD_SLOTS, PRIMARY_THREADS, PEER_THREAD_SLOTS, SECOND_ENDPOINTS, FOURTH_ENDPOINTS,
+    CORE_THREADS, EXEC_THREADS,
+    // Preserve the existing per-process cap for the shared prefork pool.
+    if THREAD_POOL_LIMIT >= 32 { 32 } else { 0 },
+]);
+pub const PRIMARY_THREADS: usize = thread_budget(option_env!("PRIMARY_THREADS"));
 const _: () = assert!(PRIMARY_THREADS == THREAD_SLOTS || (CONTAINER_PROCESS
-    && CORE_THREADS == 1 && EXEC_THREADS == 1 && PEER_THREAD_SLOTS > PRIMARY_THREADS));
+    && PRIMARY_THREADS >= THREAD_SLOTS && CORE_THREADS == 1 && EXEC_THREADS == 1));
 pub const fn primary_thread_mailbox(slot: usize) -> usize {
     if CONTAINER_PROCESS && slot >= THREAD_SLOTS { slot + 1 } else { slot }
 }
@@ -64,7 +70,7 @@ pub const PEER_CHILDREN: usize = match option_env!("PEER_FORK") {
     },
 };
 pub const PEER_FORK: bool = PEER_CHILDREN != 0;
-pub const LARGE_KERNEL_STACK: bool = CORE_THREADS > 1 || PEER_CHILDREN > 4;
+pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0;
 const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { PEER_CHILDREN };
 pub const fn worker_mailbox(worker: usize) -> usize {
@@ -97,7 +103,16 @@ pub const WORKER_VCPUS: usize = match option_env!("LINUX_WORKER_VCPUS") {
 const _: () = assert!(WORKER_VCPUS == 1 || WORKER_VMS != 0);
 pub const PRIMARY_ENDPOINTS: usize = if PEER_FORK { EXEC_ENDPOINTS } else { BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(BASE_HELPERS) };
 pub const PEER_ENDPOINTS: usize = if PEER_FORK { worker_mailbox(WORKER_VMS) } else { PEER_THREAD_SLOTS };
-pub const SOCKET_ENDPOINTS: usize = if PRIMARY_ENDPOINTS < PEER_ENDPOINTS { PEER_ENDPOINTS } else { PRIMARY_ENDPOINTS };
+// Manager and monitor must assign identical handles for any launch plan.
+// The original namespaces end at 44. Reserve a device and up to three
+// system banks (initial process, exec and fork), then the requested banks.
+pub const MAILBOX_BASE: usize = 45;
+const BANK_CAPACITY: usize = 3 + ADDITIONAL_PROCESSES + WORKER_VMS + PRIVATE_ETHERNET as usize;
+pub const EXTRA_REPLIES: usize = MAILBOX_BASE + PRIMARY_ENDPOINTS + 1 + BANK_CAPACITY;
+// The first four replies already have handles 16..20.
+pub const WORKER_SCHEDULE: usize = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
+pub const ADDITIONAL_SCHEDULE: usize = WORKER_SCHEDULE + 2 * WORKER_VMS;
+pub const SOCKET_ENDPOINTS: usize = maximum(&[PRIMARY_ENDPOINTS, PEER_ENDPOINTS, SECOND_ENDPOINTS, FOURTH_ENDPOINTS]);
 pub const DMA_BASE: usize = if MAILBOX_END > 0x180000 { MAILBOX_END.next_multiple_of(0x10000) } else { 0x180000 };
 pub const TEMP_BLOCK_BASE: usize = if DMA_BASE > 0x180000 { TEST_REPORT + 4096 } else { 0x180000 };
 pub const fn core_thread_mailbox(slot: usize) -> usize {
@@ -132,15 +147,18 @@ pub const THREAD_POOL_MASK: u64 = if PEER_FORK {
 // the same local thread slots as another process.
 pub const SECOND_SERVICE: bool = matches!(option_env!("SECOND_STREAM_IMAGE_FILES"), Some(path) if !path.is_empty());
 const fn thread_budget(value: Option<&str>) -> usize {
-    let Some(value) = value else { return THREAD_SLOTS; };
-    if value.is_empty() { return THREAD_SLOTS; }
+    budget(value, THREAD_SLOTS, 48)
+}
+pub const fn budget(value: Option<&str>, default: usize, capacity: usize) -> usize {
+    let Some(value) = value else { return default; };
+    if value.is_empty() { return default; }
     let mut count = 0;
     let mut i = 0;
     while i < value.len() {
         let byte = value.as_bytes()[i];
         assert!(byte.is_ascii_digit());
         count = count * 10 + (byte - b'0') as usize;
-        assert!(count <= MAX_THREAD_CONTEXTS);
+        assert!(count <= capacity, "requested resource exceeds capacity");
         i += 1;
     }
     assert!(count > 0);
@@ -324,6 +342,19 @@ pub fn primary_socket_capacity(roles: &[Role]) -> usize {
     }
     roles.iter().filter_map(|role| role.primary_socket_slot())
         .filter(|slot| *slot != 0).min().unwrap_or(THREAD_SLOTS)
+}
+
+#[test]
+fn private_mailboxes_leave_space_for_report_and_dma() {
+    if CORE_THREADS > 1 { return; }
+    for endpoints in THREAD_SLOTS..=54 {
+        let bytes = (6 + 2 * endpoints) * 4096;
+        let base = mailbox_base(bytes);
+        let end = base + bytes;
+        let dma = end.next_multiple_of(0x10000).max(0x180000);
+        assert!(base >= 0x12c000 && end + 4096 <= dma);
+        assert!(dma + 0x11000 <= 0x1c0000);
+    }
 }
 
 #[test]
