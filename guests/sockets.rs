@@ -241,6 +241,7 @@ const SOL_SOCKET: u64 = 1;
 const IPPROTO_TCP: u64 = 6;
 const SO_REUSEADDR: u64 = 2;
 const SO_TYPE: u64 = 3;
+const SO_PASSCRED: u64 = 16;
 const SO_ERROR: u64 = 4;
 const SO_ACCEPTCONN: u64 = 30;
 const TCP_NODELAY: u64 = 1;
@@ -741,6 +742,8 @@ impl<'a> Sockets<'a> {
         }
         let p = &self.call[..self.call_len];
         let (nr, fd, b, c) = (word(p, 0)?, word(p, 1)?, word(p, 2)?, word(p, 3)?);
+        let receive_message = nr == RECVMSG;
+        let nr = if receive_message { READ } else { nr };
         // Use the same descriptor lookup and status flags as F_SETFL.
         let (nr, b, c) = if nr == IOCTL && b == FIONBIO {
             (FCNTL, 4, if c != 0 { SOCK_NONBLOCK } else { 0 })
@@ -966,13 +969,20 @@ impl<'a> Sockets<'a> {
             FCNTL if redirected_pipe && !(fd < 3 && matches!(b, 1 | 2)) =>
                 self.events.fcntl(fd, b, c),
             READ if event_fd || redirected_pipe => {
+                let credentials = receive_message.then(|| self.events.packet_options(fd)).flatten();
                 let n = self.events.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
                 copied = n.max(0) as usize;
+                // Append the PID from the sending process's control page, never
+                // from caller-supplied ancillary bytes. The return count excludes it.
+                if let (0.., Some((true, Some(pid)))) = (n, credentials) {
+                    self.reply[8+copied..12+copied].copy_from_slice(&pid.to_le_bytes());
+                    copied += 4;
+                }
                 n
             }
             WRITE if event_fd || redirected_pipe => {
                 if c != body.len() as u64 { -22 } else {
-                    let n = self.events.write(fd, body);
+                    let n = self.events.write_from(fd, body, self.process_id(process));
                     if n >= 0 { self.notified.fill(true); }
                     n
                 }
@@ -1055,6 +1065,15 @@ impl<'a> Sockets<'a> {
                 3 => (2 | SOCK_NONBLOCK) as i64,
                 _ => -22,
             },
+            SETSOCKOPT if b == SOL_SOCKET && c == SO_PASSCRED && body.len() == 4 =>
+                self.events.set_passcred(fd, body != [0;4]),
+            GETSOCKOPT if b == SOL_SOCKET && c == SO_PASSCRED && body.is_empty() => {
+                if let Some((enabled, _)) = self.events.packet_options(fd) {
+                    self.reply[8..12].copy_from_slice(&i32::from(enabled).to_le_bytes());
+                    copied = 4;
+                    0
+                } else { -92 }
+            }
             GETSOCKOPT => {
                 let socket = is_local || (fd == listener_fd && self.listener != Listener::Closed && owns_listener)
                     || (fd == SHELL_FD && self.shell_fd)
@@ -1062,7 +1081,7 @@ impl<'a> Sockets<'a> {
                 match (b, c) {
                     (SOL_SOCKET, SO_TYPE | SO_ERROR | SO_ACCEPTCONN) if !socket => -9,
                     (SOL_SOCKET, SO_TYPE | SO_ERROR | SO_ACCEPTCONN) if body.is_empty() => {
-                        let value: i32 = if c == SO_TYPE { 1 } // SOCK_STREAM
+                        let value: i32 = if c == SO_TYPE { if self.events.packet_options(fd).is_some() { 5 } else { 1 } }
                             else if c == SO_ACCEPTCONN { i32::from(self.events.local_listening(fd) || (fd == listener_fd && self.listener == Listener::Listening)) }
                             else if matches!(state, Native::Connecting(_)) { 115 }
                             else if matches!(state, Native::Refused) { 111 }

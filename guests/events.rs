@@ -48,7 +48,10 @@ struct Watch {
 // A sequenced pair uses the existing receive buffer as a one-record queue.
 // Occupancy is separate from length so empty records survive a round trip.
 #[derive(Clone, Copy, PartialEq)]
-enum Delivery { Stream, Empty, Queued }
+enum Delivery { Stream, Empty, Queued(u32) }
+impl Delivery {
+    fn queued(self) -> bool { matches!(self, Self::Queued(_)) }
+}
 
 #[derive(Clone, Copy)]
 enum Object {
@@ -57,7 +60,7 @@ enum Object {
     Reader { buffer: usize, head: usize, len: usize, eof: bool },
     Writer(u64),
     LocalSocket { listening: bool, pending: Option<usize> },
-    LocalStream { delivery: Delivery, peer: Option<usize>, read_closed: bool, write_closed: bool, buf: [u8; 256], len: usize },
+    LocalStream { delivery: Delivery, passcred: bool, peer: Option<usize>, read_closed: bool, write_closed: bool, buf: [u8; 256], len: usize },
 }
 #[derive(Clone, Copy)]
 struct Descriptor {
@@ -343,7 +346,7 @@ impl<'a> Events<'a> {
             Some(Object::LocalSocket { listening: true, .. }) => return -11,
             _ => return -111,
         }
-        let stream = |i| Object::LocalStream { delivery: Delivery::Stream, peer: Some(i), read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
+        let stream = |i| Object::LocalStream { delivery: Delivery::Stream, passcred: false, peer: Some(i), read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
         let accepted = match self.add(stream(client), 0) { Ok(fd) => (fd - BASE) as usize, Err(e) => return e };
         // The listener holds the new endpoint until accept transfers its reference.
         self.handles[self.process][BASE as usize + accepted] = None;
@@ -368,7 +371,7 @@ impl<'a> Events<'a> {
             _ => return Err(-94),
         };
         let flags = flags & (CLOEXEC | NONBLOCK);
-        let endpoint = |peer| Object::LocalStream { delivery, peer, read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
+        let endpoint = |peer| Object::LocalStream { delivery, passcred: false, peer, read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
         let left = self.add(endpoint(None), flags)?;
         let li = (left - BASE) as usize;
         let right = match self.add(endpoint(Some(li)), flags) {
@@ -456,6 +459,23 @@ impl<'a> Events<'a> {
             }
         }
     }
+    pub fn packet_options(&self, fd: u64) -> Option<(bool, Option<u32>)> {
+        match self.entry(fd)?.object {
+            Object::LocalStream { delivery: Delivery::Queued(pid), passcred, .. } => Some((passcred, Some(pid))),
+            Object::LocalStream { delivery: Delivery::Empty, passcred, .. } => Some((passcred, None)),
+            _ => None,
+        }
+    }
+    pub fn set_passcred(&mut self, fd: u64, enabled: bool) -> i64 {
+        let Some(d) = self.entry_mut(fd) else { return -9; };
+        match &mut d.object {
+            Object::LocalStream { delivery, passcred, .. } if *delivery != Delivery::Stream => {
+                *passcred = enabled;
+                0
+            }
+            _ => -92,
+        }
+    }
     pub fn set_async(&mut self, fd: u64, enabled: bool) -> i64 {
         let Some(d) = self.entry_mut(fd) else { return -9; };
         if !matches!(d.object, Object::LocalStream { .. }) { return -25; }
@@ -497,7 +517,7 @@ impl<'a> Events<'a> {
     pub fn peek(&self, fd: u64, out: &mut [u8]) -> i64 {
         match self.entry(fd).map(|d| &d.object) {
             Some(Object::LocalStream { buf, len, peer, read_closed, delivery, .. }) => {
-                if *len == 0 && *delivery != Delivery::Queued && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
+                if *len == 0 && !delivery.queued() && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
                 let n = out.len().min(*len);
                 out[..n].copy_from_slice(&buf[..n]);
                 n as i64
@@ -519,10 +539,10 @@ impl<'a> Events<'a> {
                 8
             }
             Some(Object::LocalStream { buf, len, peer, read_closed, delivery, .. }) => {
-                if *len == 0 && *delivery != Delivery::Queued && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
+                if *len == 0 && !delivery.queued() && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
                 let n = (*len).min(out.len());
                 out[..n].copy_from_slice(&buf[..n]);
-                let consumed = *delivery == Delivery::Queued;
+                let consumed = delivery.queued();
                 if consumed {
                     *delivery = Delivery::Empty;
                     *len = 0;
@@ -556,7 +576,9 @@ impl<'a> Events<'a> {
             None => -9,
         }
     }
-    pub fn write(&mut self, fd: u64, input: &[u8]) -> i64 {
+    #[cfg(test)]
+    pub fn write(&mut self, fd: u64, input: &[u8]) -> i64 { self.write_from(fd, input, 1) }
+    pub fn write_from(&mut self, fd: u64, input: &[u8], sender: u32) -> i64 {
         let pipes = self.pipes;
         let Some(d) = self.entry_mut(fd) else {
             return -9;
@@ -582,8 +604,8 @@ impl<'a> Events<'a> {
                 let Some(Object::LocalStream { buf, len, delivery, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) else { return -32; };
                 if *delivery != Delivery::Stream {
                     if input.len() > buf.len() { return -90; } // EMSGSIZE
-                    if *delivery == Delivery::Queued { return -11; }
-                    *delivery = Delivery::Queued;
+                    if delivery.queued() { return -11; }
+                    *delivery = Delivery::Queued(sender);
                 }
                 let n = (buf.len() - *len).min(input.len());
                 if n == 0 && !input.is_empty() { return -11; }
@@ -623,8 +645,8 @@ impl<'a> Events<'a> {
             Object::LocalStream { peer, len, read_closed, write_closed, delivery, .. } => {
                 let writable = peer.is_some_and(|i| matches!(
                     self.objects[i].as_ref().map(|d| &d.object),
-                    Some(Object::LocalStream { buf, len, delivery, .. }) if *delivery != Delivery::Queued && *len < buf.len()));
-                u32::from(*len != 0 || *delivery == Delivery::Queued || *read_closed || peer.is_none()) | (u32::from(writable || *write_closed) << 2) | (u32::from(peer.is_none() || (*read_closed && *write_closed)) << 4) | (u32::from(*read_closed || peer.is_none()) << 13)
+                    Some(Object::LocalStream { buf, len, delivery, .. }) if !delivery.queued() && *len < buf.len()));
+                u32::from(*len != 0 || delivery.queued() || *read_closed || peer.is_none()) | (u32::from(writable || *write_closed) << 2) | (u32::from(peer.is_none() || (*read_closed && *write_closed)) << 4) | (u32::from(*read_closed || peer.is_none()) << 13)
             }
             Object::Writer(_) => 4,
             Object::Epoll(_) => 0,

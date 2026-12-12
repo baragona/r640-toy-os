@@ -36,6 +36,25 @@ fn copy_in(ram: &Ram, addr: usize, out: &mut [u8]) -> Result<(), i32> {
     (ram.user_range(addr, out.len(), false) && ram.read(addr, out)).then_some(()).ok_or(14)
 }
 
+// Linux x86-64 cmsghdr followed by struct ucred. The service supplies
+// only the PID. All processes have the same uid/gid as the syscall shim.
+fn receive_control(ram: &Ram, (dst, capacity): (usize, usize), trailer: &[u8]) -> Option<(u64, u32)> {
+    const MSG_CTRUNC: u32 = 8;
+    if trailer.is_empty() { return Some((0, 0)); }
+    let pid = i32::from_le_bytes(trailer.try_into().ok()?);
+    if pid <= 0 { return None; }
+    if capacity < 28 { return Some((0, MSG_CTRUNC)); }
+    let mut message = [0; 32];
+    message[..8].copy_from_slice(&28u64.to_ne_bytes());
+    message[8..12].copy_from_slice(&1u32.to_ne_bytes()); // SOL_SOCKET
+    message[12..16].copy_from_slice(&2u32.to_ne_bytes()); // SCM_CREDENTIALS
+    message[16..20].copy_from_slice(&pid.to_ne_bytes());
+    message[20..24].copy_from_slice(&super::shim_syscalls::USER_ID.to_ne_bytes());
+    message[24..28].copy_from_slice(&super::shim_syscalls::USER_ID.to_ne_bytes());
+    let used = capacity.min(message.len());
+    copy_out(ram, dst, &message[..used]).then_some((used as u64, 0))
+}
+
 fn copy_out(ram: &Ram, dst: usize, data: &[u8]) -> bool {
     data.is_empty() || (ram.user_range(dst, data.len(), true) && ram.write(dst, data))
 }
@@ -205,7 +224,7 @@ pub fn cpuid(leaf: u32, host_ecx: u32) -> [u32; 4] {
 
 #[derive(Clone, Copy)]
 enum Reply {
-    StreamMessage { header: usize, dst: usize, capacity: usize },
+    StreamMessage { header: usize, dst: usize, capacity: usize, control: (usize, usize) },
     Scalar,
     Connect,
     Select {
@@ -382,15 +401,15 @@ impl Process {
             ret >= -4095 && data.is_empty()
         } else {
             match expected {
-                Reply::StreamMessage { header, dst, capacity } => {
-                    if data.len() != ret as usize || data.len() > capacity
-                        || !ram.user_range(header, 56, true) || !ram.user_range(dst, data.len(), true) {
-                        return true;
-                    }
-                    ram.write(dst, data);
+                Reply::StreamMessage { header, dst, capacity, control } => {
+                    let n = ret as usize;
+                    if n > capacity || n > data.len() || !ram.user_range(header, 56, true)
+                        || !ram.user_range(dst, n, true) { return true; }
+                    let Some((used, flags)) = receive_control(ram, control, &data[n..]) else { return true; };
+                    ram.write(dst, &data[..n]);
                     ram.write(header + 8, &0u32.to_ne_bytes()); // msg_namelen
-                    ram.write(header + 40, &0u64.to_ne_bytes()); // msg_controllen
-                    ram.write(header + 48, &0u32.to_ne_bytes()); // msg_flags
+                    ram.write(header + 40, &used.to_ne_bytes());
+                    ram.write(header + 48, &flags.to_ne_bytes());
                     true
                 }
                 Reply::Read { dst, capacity } =>
@@ -852,6 +871,7 @@ impl Process {
             READV | WRITEV | SENDMSG | RECVMSG => {
                 let message = matches!(nr, SENDMSG | RECVMSG);
                 let receive = matches!(nr, READV | RECVMSG);
+                let mut control = (0, 0);
                 let vectors = (|| {
                     if !message { return Ok((b as usize, c as usize)); }
                     let allowed = if receive { MSG_DONTWAIT } else { MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE };
@@ -864,14 +884,15 @@ impl Process {
                     if !receive && (field(1) as u32 != 0 || field(5) != 0) {
                         return Err(95);
                     }
+                    if receive { control = (field(4) as usize, field(5) as usize); }
                     Ok((field(2) as usize, field(3) as usize))
                 })();
                 match vectors.and_then(|(ptr, count)| marshal_iovecs(ram, ptr, count, nr, &mut packet[HEADER..])) {
                     Err(errno) => Some(errno),
                     Ok((dst, capacity)) => {
-                        args = [if receive { READ } else { WRITE }, a, if message { c & MSG_DONTWAIT } else { 0 }, capacity as u64];
+                        args = [if nr == RECVMSG { RECVMSG } else if receive { READ } else { WRITE }, a, if message { c & MSG_DONTWAIT } else { 0 }, capacity as u64];
                         expected = match nr {
-                            RECVMSG => Reply::StreamMessage { header: b as usize, dst, capacity },
+                            RECVMSG => Reply::StreamMessage { header: b as usize, dst, capacity, control },
                             READV => Reply::Read { dst, capacity },
                             _ => { size += capacity; Reply::Write { capacity } }
                         };
@@ -1147,6 +1168,17 @@ mod tests {
         let endpoint = BANK.socket_endpoint(0).unwrap();
         let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
+        let sender = 17i32.to_ne_bytes();
+        assert_eq!(receive_control(&MAPPED, (base, 27), &sender), Some((0, 8)));
+        assert_eq!(receive_control(&MAPPED, (base, 32), &[0; 4]), None);
+        assert_eq!(receive_control(&MAPPED, (base, 32), &[1; 5]), None);
+        assert_eq!(receive_control(&MAPPED, (usize::MAX, 32), &sender), None);
+        assert_eq!(receive_control(&MAPPED, (base, 32), &sender), Some((32, 0)));
+        let mut control = [0; 32];
+        assert!(MAPPED.read(base, &mut control));
+        assert_eq!(&control[16..20], &sender);
+        assert_eq!(&control[20..24], &super::super::shim_syscalls::USER_ID.to_ne_bytes());
+        assert_eq!(&control[24..28], &control[20..24]);
         let data = [0x5au8; LIMIT + 7];
         assert!(MAPPED.write(base, &data));
         for flags in [MSG_DONTWAIT, MSG_DONTWAIT | MSG_NOSIGNAL] {
