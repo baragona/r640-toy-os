@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 
 use super::{Stream, CLIENT, SOCK_CLOEXEC};
-use crate::link::channel::{PackageTable, PACKAGE_FD, PACKAGE_SLOTS};
+use crate::link::channel::PackageTable;
 use crate::{events::Events, files::Files};
-use crate::descriptors::Slot;
+use crate::descriptors::{Close, DescriptorPool, Slot};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Backing { Console, Event, Package, File }
@@ -32,11 +32,9 @@ impl DescriptorTable {
         streams: [None; 3],
     };
 
-    pub(super) fn close_on_exec(&mut self, packages: PackageTable<'_>, files: &mut Files,
+    pub(super) fn close_on_exec(&mut self, mut packages: PackageTable<'_>, files: &mut Files,
         events: &mut Events<'_>) {
-        for alias in &mut self.console_aliases {
-            if alias.is_some_and(|slot| slot.cloexec) { *alias = None; }
-        }
+        self.console_aliases.close_descriptors(Close::OnExec);
         for flag in &mut self.streams {
             if *flag == Some(true) { *flag = None; }
         }
@@ -45,9 +43,7 @@ impl DescriptorTable {
                 self.replace_standard(fd as u64, None, packages, files, events);
             }
         }
-        for fd in PACKAGE_FD..PACKAGE_FD + PACKAGE_SLOTS as u64 {
-            if packages.cloexec(fd) == Some(true) { packages.close(fd); }
-        }
+        packages.close_descriptors(Close::OnExec);
     }
 
     // Each pool installs its replacement first, releasing any previous

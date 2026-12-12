@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 
-use crate::link::channel::PROCESS_TABLES;
+use crate::link::channel::{PackageTable, PACKAGE_FD, PACKAGE_SLOTS, PROCESS_TABLES};
 
 // Fork copies slots, not the open descriptions they refer to. Each object
 // pool keeps its own compact index width and last-close cleanup.
@@ -12,6 +12,38 @@ pub struct Slot<Index> {
 }
 
 pub type Tables<Index, const N: usize> = [[Option<Slot<Index>>; N]; PROCESS_TABLES];
+
+// Handle ownership is process-local. Each pool releases its own description
+// (including last-close side effects), but all use the same selection rule.
+pub enum Close { All, OnExec }
+
+pub trait DescriptorPool {
+    fn descriptors() -> impl Iterator<Item = u64>;
+    fn descriptor_flag(&self, fd: u64) -> Option<bool>;
+    fn release_descriptor(&mut self, fd: u64);
+
+    fn close_descriptors(&mut self, mode: Close) {
+        for fd in Self::descriptors() {
+            if self.descriptor_flag(fd).is_some_and(|cloexec| matches!(mode, Close::All) || cloexec) {
+                self.release_descriptor(fd);
+            }
+        }
+    }
+}
+
+impl DescriptorPool for PackageTable<'_> {
+    fn descriptors() -> impl Iterator<Item = u64> { PACKAGE_FD..PACKAGE_FD + PACKAGE_SLOTS as u64 }
+    fn descriptor_flag(&self, fd: u64) -> Option<bool> { self.cloexec(fd) }
+    fn release_descriptor(&mut self, fd: u64) { self.close(fd); }
+}
+
+impl<T, const N: usize> DescriptorPool for [Option<Slot<T>>; N] {
+    fn descriptors() -> impl Iterator<Item = u64> { 0..N as u64 }
+    fn descriptor_flag(&self, fd: u64) -> Option<bool> {
+        self.get(fd as usize)?.as_ref().map(|slot| slot.cloexec)
+    }
+    fn release_descriptor(&mut self, fd: u64) { if let Some(slot) = self.get_mut(fd as usize) { *slot = None; } }
+}
 
 // Validate both ends before releasing anything from the destination.
 #[derive(Clone, Copy)]
@@ -38,4 +70,33 @@ fn invalid_fork_cannot_replace_a_live_table() {
     assert!(Fork::new(0, 0).is_none());
     assert!(Fork::new(PROCESS_TABLES, 0).is_none());
     assert!(Fork::new(0, PROCESS_TABLES).is_none());
+}
+
+#[test]
+fn exec_releases_only_marked_child_handles() {
+    use crate::link::channel::PackageSlots;
+    if PROCESS_TABLES < 2 { return; }
+    let pool = PackageSlots::new();
+    let parent = pool.table(0).unwrap();
+    let mut child = pool.table(1).unwrap();
+    let kept = parent.open(2, false).unwrap();
+    let dropped = parent.open(3, true).unwrap();
+    pool.inherit(0, 1).unwrap();
+    let mut aliases: Tables<u8, 2> = [[None; 2]; PROCESS_TABLES];
+    aliases[0] = [
+        Some(Slot { description: 1, cloexec: false }),
+        Some(Slot { description: 2, cloexec: true }),
+    ];
+    Fork::new(0, 1).unwrap().copy(&mut aliases);
+
+    child.close_descriptors(Close::OnExec);
+    aliases[1].close_descriptors(Close::OnExec);
+    assert_eq!(child.lookup(kept), Some((2, 0)));
+    assert_eq!(child.lookup(dropped), None);
+    assert_eq!(parent.lookup(dropped), Some((3, 0)));
+    assert_eq!(child.open(4, false), Some(dropped));
+    assert_eq!(child.cloexec(dropped), Some(false));
+    assert_eq!(aliases[1][0].unwrap().description, 1);
+    assert!(aliases[1][1].is_none());
+    assert!(aliases[0][1].is_some());
 }

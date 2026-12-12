@@ -269,7 +269,7 @@ impl TemporaryDirectory {
     }
 }
 
-use crate::descriptors::{Fork, Slot, Tables};
+use crate::descriptors::{Close, DescriptorPool, Fork, Slot, Tables};
 use crate::link::channel::PROCESS_TABLES;
 const OPEN_FILES: usize = if crate::link::channel::CORE_THREADS > 1 || option_env!("CONTAINER_TMPFS_PATH").is_some() { 8 } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::link::channel::PACKAGE_FD);
@@ -349,6 +349,16 @@ fn random_word() -> Option<[u8; 8]> {
     let mut word = [0; 8];
     std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut word).ok()?;
     Some(word)
+}
+
+impl DescriptorPool for Files {
+    fn descriptors() -> impl Iterator<Item = u64> {
+        (FILE_FD..FILE_FD + OPEN_FILES as u64).chain(HIGH_FILE_FDS)
+    }
+    fn descriptor_flag(&self, fd: u64) -> Option<bool> {
+        self.descriptor(fd).map(|slot| slot.cloexec)
+    }
+    fn release_descriptor(&mut self, fd: u64) { self.close(fd); }
 }
 
 impl Files {
@@ -1072,9 +1082,7 @@ impl Files {
     }
     // Redirected stdio has its own descriptor flags in the service.
     pub fn close_on_exec(&mut self) {
-        for fd in (FILE_FD..FILE_FD + OPEN_FILES as u64).chain(HIGH_FILE_FDS) {
-            if self.descriptor(fd).is_some_and(|slot| slot.cloexec) { self.close(fd); }
-        }
+        self.close_descriptors(Close::OnExec);
     }
     pub fn drop_process_files(&mut self) {
         self.handles[self.process].fill(None);

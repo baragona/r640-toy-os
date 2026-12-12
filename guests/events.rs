@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Process-local descriptors for the Linux event loop. The bounded tables
 // belong to the kernel sibling, which already owns file and socket state.
-use crate::descriptors::{Fork, Slot, Tables};
+use crate::descriptors::{Close, DescriptorPool, Fork, Slot, Tables};
 use crate::link::channel::PROCESS_TABLES;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 pub(super) const PIPE_BYTES: usize = 1024;
@@ -79,6 +79,14 @@ pub struct Events<'a> {
     next_inode: u64,
     process: usize,
 }
+impl DescriptorPool for Events<'_> {
+    fn descriptors() -> impl Iterator<Item = u64> { 0..FD_LIMIT }
+    fn descriptor_flag(&self, fd: u64) -> Option<bool> {
+        self.handles[self.process].descriptor_flag(fd)
+    }
+    fn release_descriptor(&mut self, fd: u64) { self.close(fd); }
+}
+
 impl<'a> Events<'a> {
     #[cfg(test)]
     pub fn new() -> Self { Self::with_buffers(Box::leak(Box::new(PipeBuffers::new()))) }
@@ -106,19 +114,15 @@ impl<'a> Events<'a> {
         }
         Some(())
     }
-    fn close_matching(&mut self, process: usize, on_exec: bool) -> Option<()> {
+    fn close_matching(&mut self, process: usize, mode: Close) -> Option<()> {
         let saved = self.process;
         self.select_process(process)?;
-        for fd in 0..FD_LIMIT as usize {
-            if self.handles[process][fd].is_some_and(|h| !on_exec || h.cloexec) {
-                self.close(fd as u64);
-            }
-        }
+        self.close_descriptors(mode);
         self.process = saved;
         Some(())
     }
-    pub fn close_all(&mut self, process: usize) -> Option<()> { self.close_matching(process, false) }
-    pub fn close_on_exec(&mut self, process: usize) -> Option<()> { self.close_matching(process, true) }
+    pub fn close_all(&mut self, process: usize) -> Option<()> { self.close_matching(process, Close::All) }
+    pub fn close_on_exec(&mut self, process: usize) -> Option<()> { self.close_matching(process, Close::OnExec) }
     fn entry(&self, fd: u64) -> Option<&Descriptor> {
         self.objects[self.index(fd)?].as_ref()
     }
