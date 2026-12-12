@@ -1036,8 +1036,13 @@ fn socket_packets_and_ethernet_frames() {
     }
     let null = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0, 2], b"/dev/null").0;
     assert!(null >= 0);
-    for target in [4, 5, 6] {
+    let last = crate::files::FILE_FD - 1;
+    assert_eq!(request(&mut service, 0, [abi::FCNTL, 2, 0, last], &[]).0, last as i64);
+    for target in [4, 5, 6, 10, last] {
         assert_eq!(request(&mut service, 0, [abi::DUP2, null as u64, target, abi::SOCK_CLOEXEC], &[]).0, target as i64);
+        if target == last {
+            assert_eq!(request(&mut service, 0, [abi::FCNTL, 2, 0, last], &[]).0, -24);
+        }
         assert_eq!(request(&mut service, 0, [abi::FCNTL, target, 1, 0], &[]).0, 1);
         assert_eq!(request(&mut service, 0, [abi::WRITE, target, 0, 1], b"z").0, 1);
         assert_eq!(request(&mut service, 0, [abi::CLOSE, target, 0, 0], &[]).0, 0);

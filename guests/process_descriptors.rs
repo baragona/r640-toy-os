@@ -45,10 +45,10 @@ impl DescriptorTable {
     }
 
     // Redirected pipes and console duplicates share the same low fd range.
-    pub(super) fn free_alias(&self, minimum: u64, events: &Events<'_>) -> Option<u64> {
+    pub(super) fn free_alias(&self, minimum: u64, events: &Events<'_>, files: &Files) -> Option<u64> {
         self.console_aliases.iter().enumerate().find_map(|(i, slot)| {
             let fd = CONSOLE_ALIAS_BASE + i as u64;
-            (fd >= minimum && slot.is_none() && events.pipe_inode(fd).is_none()).then_some(fd)
+            (fd >= minimum && slot.is_none() && events.pipe_inode(fd).is_none() && files.status_flags(fd).is_none()).then_some(fd)
         })
     }
 

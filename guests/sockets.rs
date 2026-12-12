@@ -954,9 +954,14 @@ impl<'a> Sockets<'a> {
                     result
                 }
             }
-            DUP2 if !shell && STREAM_FDS.contains(&b) && Stream::index(&self.streams, b).is_none()
+            DUP2 if !shell && (STREAM_FDS.contains(&b) || (CONSOLE_ALIAS_BASE..crate::files::FILE_FD).contains(&b))
+                && Stream::index(&self.streams, b).is_none()
                 && self.events.kind(b) == EventKind::Other && self.files.status_flags(fd).is_some() =>
-                self.files.redirect_low(fd, b, c != 0)?,
+            {
+                let result = self.files.redirect_low(fd, b, c != 0)?;
+                if let Some(slot) = self.descriptors[process].alias_slot(b) { *slot = None; }
+                result
+            }
             DUP2 => 'duplicate: {
                 let pipe = !shell && pipe_inode.is_some();
                 // A child may redirect local IPC into a free network descriptor.
@@ -994,7 +999,7 @@ impl<'a> Sockets<'a> {
             OPENAT | FCNTL if pipe_copy.is_some() => {
                 let (source, minimum, cloexec) = pipe_copy?;
                 let standard = (minimum..3).find(|&n| self.descriptors[process].stdio[n as usize].is_none());
-                let target = standard.or_else(|| self.descriptors[process].free_alias(minimum, &self.events));
+                let target = standard.or_else(|| self.descriptors[process].free_alias(minimum, &self.events, &self.files));
                 if minimum >= crate::events::FD_LIMIT { -22 }
                 else if let Some(target) = target {
                     let result = self.events.duplicate_at(source, target, cloexec);
@@ -1390,7 +1395,7 @@ impl<'a> Sockets<'a> {
                 && (nr == DUP || matches!(b, 0 | 1030)) => {
                 let minimum = if nr == DUP { 0 } else { c };
                 if minimum >= crate::events::FD_LIMIT { -22 }
-                else if let Some(target) = self.descriptors[process].free_alias(minimum, &self.events) {
+                else if let Some(target) = self.descriptors[process].free_alias(minimum, &self.events, &self.files) {
                     *self.descriptors[process].alias_slot(target)? = Some(Slot { description: fd, cloexec: nr == FCNTL && b == 1030 });
                     target as i64
                 } else { -24 }
