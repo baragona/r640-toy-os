@@ -2050,10 +2050,13 @@ impl<'a> Sockets<'a> {
 }
 
 fn resource_limit(pid: u64, resource: u64, want_old: u64, new: &[u8]) -> Result<Option<[u64; 2]>, i64> {
+    const DATA: u64 = 2;
     const STACK: u64 = 3;
     const NOFILE: u64 = 7;
     if pid != 0 || want_old > 1 { return Err(-38); }
     let limits = match resource {
+        // No separate RLIMIT_DATA ceiling. The monitor enforces the memory grant.
+        DATA => [u64::MAX; 2],
         STACK => [512 * 1024, u64::MAX],
         NOFILE => [crate::files::HIGH_FILE_FDS.end; 2],
         _ => return Err(-38),

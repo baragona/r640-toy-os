@@ -1029,6 +1029,10 @@ fn socket_packets_and_ethernet_frames() {
     assert_eq!(count, 1);
     assert_eq!(&received[..1], b"x");
     assert_eq!(received[1..], [1u32, 65534, 65534].map(u32::to_le_bytes).concat());
+    let limit = [abi::PRLIMIT64, 0, 2, 1];
+    let unlimited = [0xff; 16];
+    assert_eq!(request(&mut service, 0, limit, &[]), (0, unlimited.to_vec()));
+    assert_eq!(request(&mut service, 0, limit, &unlimited).0, -38);
     for threads in [1, 3, 17] {
         let (rc, stat) = request(&mut service, 0, [abi::NEWFSTATAT, (-100i64) as u64, threads, 0], b"/proc/self/task/");
         assert_eq!(rc, 0);
