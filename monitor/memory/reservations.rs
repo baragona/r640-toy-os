@@ -3,7 +3,7 @@
 //! IPC, and code views. Nothing here installs a guest PTE or an EPT grant.
 use super::PAGE;
 
-const START: usize = 1 << 32;
+use super::sparse_pages::START;
 const END: usize = 1 << 47; // lower canonical half with four-level paging
 const ENOMEM: i32 = 12;
 const EINVAL: i32 = 22;
@@ -59,7 +59,7 @@ impl Reservations {
 fn sparse_ranges_do_not_overlap_or_wrap() {
     let mut ranges = Reservations::EMPTY;
     let size = 32usize << 30;
-    let hint = 11 * size;
+    let hint = START + 11 * size;
     assert_eq!(ranges.reserve(hint, size), Ok(hint));
     assert_eq!(ranges.reserve(hint, size), Ok(hint + size));
     assert_eq!(ranges.change(hint, PAGE, Some(3)), Err(ENOMEM));

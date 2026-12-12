@@ -8,7 +8,8 @@ mod page_entries;
 mod file_mappings;
 mod shared_anonymous;
 mod reservations;
-use reservations::Reservations;
+mod sparse_pages;
+use sparse_pages::Sparse;
 use page_entries::{AtomicLeaf, EptDirectory, EptLeaf, GuestPage, OwnedPage, Perms};
 
 pub mod workload { include!(env!("WORKLOAD_FILES")); }
@@ -469,7 +470,7 @@ pub struct Ram(
     ImageFiles, // immutable filesystem assigned to this address space
     &'static MailboxBank, // IPC backing granted to this address space
     super::lock::Lock<Option<StorageGrant>>, // private service filesystem grant
-    super::lock::Lock<Reservations>,
+    super::lock::Lock<Sparse>,
     #[cfg(test)] Option<&'static LinuxPages>, // independent backing for parallel test fixtures
 );
 const LINUX_SP: usize = boot::INITIAL_SP;
@@ -496,7 +497,7 @@ impl Ram {
             files,
             mailboxes,
             super::lock::Lock::new(None),
-            super::lock::Lock::new(Reservations::EMPTY),
+            super::lock::Lock::new(Sparse::EMPTY),
             #[cfg(test)] None,
         )
     }
@@ -685,6 +686,9 @@ impl Ram {
         }
     }
     pub(super) fn backing(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
+        let addr = if addr >= sparse_pages::START {
+            self.11.wait(|s| s.translate(self, addr, len, 0))?
+        } else { addr };
         if addr >= HIGH_BASE && self.high().is_none() {
             let start = addr - HIGH_BASE;
             return self.10.wait(|grant| (*grant)?.data.get(start..start.checked_add(len)?));
@@ -725,7 +729,7 @@ impl Ram {
         for addr in pages {
             let index = addr / PAGE;
             let flags = self.1[index].load(Relaxed);
-            let perms = flags & !(ANONYMOUS | CALLBACK_STAGING);
+            let perms = if flags & sparse_pages::HIDDEN != 0 { 0 } else { flags & !(ANONYMOUS | CALLBACK_STAGING) };
             let file_exec = flags == (ANONYMOUS | EXEC as u8 | READ as u8);
             let pte = match perms {
                 0 => GuestPage::Absent,
@@ -789,7 +793,7 @@ impl Ram {
         if after > before
             && (before..after)
                 .step_by(PAGE)
-                .any(|p| self.1[p / PAGE].load(Relaxed) & ANONYMOUS != 0)
+                .any(|p| self.1[p / PAGE].load(Relaxed) & (ANONYMOUS | sparse_pages::HIDDEN) != 0)
         {
             return old;
         }
@@ -891,7 +895,7 @@ impl Ram {
         true
     }
     pub fn reserve_address_space(&self, hint: usize, len: usize) -> Result<usize, i32> {
-        self.11.wait(|ranges| ranges.reserve(hint, len))
+        self.11.wait(|s| s.ranges.reserve(hint, len))
     }
 
     pub fn map_anonymous(&self, len: usize, prot: u8) -> Result<usize, i32> {
@@ -982,7 +986,7 @@ impl Ram {
     }
     pub fn change_anonymous(&self, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
         if (STACK_TOP..HIGH_BASE).contains(&addr) { return self.shared().ok_or(12)?.change(self, addr, len, prot); }
-        if addr >= 1 << 32 { return self.11.wait(|ranges| ranges.change(addr, len, prot)); }
+        if addr >= sparse_pages::START { return self.11.wait(|s| s.change(self, addr, len, prot)); }
         self.update_anonymous(addr, len, prot, false)
     }
     // MAP_FIXED can replace only data pages already reserved by this process.
@@ -1032,6 +1036,7 @@ impl Ram {
     // Only permission removal is supported. Validate every page before
     // changing any PTE. The read-only paging structures are monitor-owned.
     pub fn read_only(&self, addr: usize, len: usize) -> Result<(), i32> {
+        if addr >= sparse_pages::START { return self.change_anonymous(addr, len, Some(1)); }
         if addr % PAGE != 0 {
             return Err(22);
         }
@@ -1092,6 +1097,9 @@ impl Ram {
         let Some(end) = addr.checked_add(len - 1) else {
             return false;
         };
+        if addr >= sparse_pages::START {
+            return self.11.wait(|s| s.translate(self, addr, len, perm as u8).is_some());
+        }
         addr >= if self.high().is_some() { LINUX_USER_START } else { ENTRY }
             && end < self.user_memory_end()
             && !(self.high().is_some() && EXTRA_STACK_BASE < EXTRA_STACK_END && addr < EXTRA_STACK_END && end >= EXTRA_STACK_BASE)
@@ -1267,7 +1275,7 @@ impl Ept {
         self.init(ram, role, elf)
     }
     pub fn init(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
-        ram.11.wait(|ranges| *ranges = Reservations::EMPTY);
+        ram.11.wait(|ranges| *ranges = Sparse::EMPTY);
         if let Some(bank) = ram.high() {
             let mut low = false;
             let private_low_image = matches!(role, Role::Worker(_))

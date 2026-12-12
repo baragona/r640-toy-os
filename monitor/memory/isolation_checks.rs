@@ -55,11 +55,13 @@ impl Ept {
             // The initial walk precedes shim entry. Later walks verify all
             // three installed directories and the inherited leaf-table links.
             let root = shim_paging::PROCESS_ROOT;
+            ram.11.wait(|s| s.check_tables(ram));
             if ram.table_word(root) != 0 {
                 for slot in 0..512 {
                     for level in 0..2 {
                         let child = root + (level + 1) * PAGE;
-                        let expected = if slot == 0 { child as u64 | 0x27 } else { 0 };
+                        let expected = if slot == 0 { child as u64 | 0x27 }
+                            else if level == 0 { ram.11.wait(|s| s.root_link(slot)) } else { 0 };
                         assert_eq!(ram.table_word(root + level * PAGE + slot * 8), expected);
                     }
                 }
@@ -256,7 +258,7 @@ impl Ept {
     }
 }
 impl Ram {
-    fn table_word(&self, address: usize) -> u64 {
+    pub(super) fn table_word(&self, address: usize) -> u64 {
         let mut value = [0; 8];
         assert!(self.read(address, &mut value));
         u64::from_le_bytes(value)
