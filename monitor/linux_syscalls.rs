@@ -528,9 +528,9 @@ impl Process {
     }
     #[cfg(test)]
     pub fn call(&mut self, ram: &Ram, gpr: &mut [u64; 15]) -> Option<bool> {
-        self.call_for_thread(ram, gpr, 0)
+        self.call_for_thread(ram, gpr, 0, 1)
     }
-    pub fn call_for_thread(&mut self, ram: &Ram, gpr: &mut [u64; 15], thread: usize) -> Option<bool> {
+    pub fn call_for_thread(&mut self, ram: &Ram, gpr: &mut [u64; 15], thread: usize, threads: u32) -> Option<bool> {
         if !core::ptr::eq(self.mailboxes, ram.mailboxes()) { return None; }
         let (nr, a, b, c, option) = canonical_call(gpr);
         if nr == super::shim_syscalls::TIMES {
@@ -806,6 +806,7 @@ impl Process {
                             size = HEADER + len - 1;
                             args[2] = if nr == CHOWN { option } else if matches!(nr, OPENAT | MKDIR | CHMOD) { option & 0o777 } else { 0 };
                             if nr == NEWFSTATAT {
+                                args[2] = u64::from(threads);
                                 args[3] = option;
                                 expected = Reply::Fixed { dst: c as usize, len: STAT_BYTES };
                             }
@@ -1588,7 +1589,7 @@ mod tests {
             regs[0] = PPOLL;
             regs[9] = addr as u64;
             regs[7] = size;
-            assert_eq!(process.call_for_thread(&MAPPED, &mut regs, 1), Some(true));
+            assert_eq!(process.call_for_thread(&MAPPED, &mut regs, 1, 2), Some(true));
             assert_eq!(regs[0] as i64, -errno);
             assert!(process.pending.is_none());
         }

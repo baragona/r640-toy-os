@@ -494,7 +494,8 @@ impl Threads {
 
     pub fn forward_syscall(&mut self, ram: &Ram, regs: &mut Registers) -> Option<bool> {
         let slot = self.active;
-        self.slots[slot].syscall.call_for_thread(ram, &mut regs.gpr, slot)
+        let threads = self.live_mask().count_ones();
+        self.slots[slot].syscall.call_for_thread(ram, &mut regs.gpr, slot, threads)
     }
     pub fn syscall(&mut self) -> &mut super::linux_syscalls::Process {
         &mut self.slots[self.active].syscall

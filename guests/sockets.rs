@@ -791,10 +791,10 @@ impl<'a> Sockets<'a> {
         // Linux ignores dirfd for an absolute path. For a relative path, resolve
         // the caller's own open directory before looking up the in-memory file.
         let at_path = matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2) && !body.is_empty();
-        let runtime_dir = (at_path && !body.starts_with(b"/")).then(|| self.files.runtime_directory_name(fd)).flatten();
-        let fd = if at_path && (body.starts_with(b"/") || runtime_dir.is_some()) { (-100i64) as u64 } else { fd };
+        let open_dir = (at_path && !body.starts_with(b"/")).then(|| self.files.directory_name(fd)).flatten();
+        let fd = if at_path && (body.starts_with(b"/") || open_dir.is_some()) { (-100i64) as u64 } else { fd };
         let directory = self.files.directory();
-        let base_path = runtime_dir.unwrap_or(directory);
+        let base_path = open_dir.unwrap_or(directory);
         let mut absolute = [0; LIMIT];
         let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
             || matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2) && fd as i32 == -100);
@@ -1611,8 +1611,15 @@ impl<'a> Sockets<'a> {
                 None => self.files.create_temp(fd, body, c, b as u32).unwrap_or_else(|| self.files.open(fd, body, c)),
             },
             NEWFSTATAT => {
+                let pid = self.process_id(process);
                 let out = &mut self.reply[8..8 + STAT_BYTES];
                 let ret = match packages.lookup(fd) {
+                    // A task directory has one subdirectory per live thread.
+                    _ if matches!(body, b"/proc/self/task" | b"/proc/self/task/") && matches!(c, 0 | 0x100) => {
+                        let status = crate::files::Files::write_stat(out, 5, pid as u64, 0o40555, 0);
+                        out[16..24].copy_from_slice(&(2 + u64::from(b as u32)).to_ne_bytes());
+                        status
+                    }
                     Some((index, _)) if body.is_empty() && c == 0x1000 => {
                         if index == crate::link::channel::PROC_MAPS_INDEX { crate::files::Files::process_maps_stat(out) }
                         else { self.files.package_stat(index as u64, out) }

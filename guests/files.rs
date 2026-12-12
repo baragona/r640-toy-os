@@ -679,8 +679,11 @@ impl Files {
         Some(fd as i64)
     }
 
-    pub fn runtime_directory_name(&self, fd: u64) -> Option<&[u8]> {
+    pub fn directory_name(&self, fd: u64) -> Option<&[u8]> {
         let h = self.handle(fd).ok()?;
+        if let Node::PackageDirectory(i, len) = h.node {
+            return self.image.entry(i)?.0.as_bytes().get(..len);
+        }
         let Node::RuntimeDirectory(i) = h.node else { return None; };
         let d = self.temporary_directories.get(i)?;
         (d.length != 0).then_some(&d.name[..d.length])
@@ -2182,6 +2185,7 @@ fn empty_packaged_directory_lists_only_dot_entries() {
         WritableStorage::new(),
     );
     let fd = u64::try_from(files.open(u64::from(AT_FDCWD), b"/etc/service.d", 0x10000)).unwrap();
+    assert_eq!(files.directory_name(fd), Some(b"/etc/service.d".as_slice()));
     let mut entry = [0; 24];
     for name in [b".\0".as_slice(), b"..\0"] {
         assert_eq!(files.entries(fd, &mut entry), Ok(entry.len()));

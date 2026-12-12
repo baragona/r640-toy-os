@@ -999,6 +999,11 @@ fn socket_packets_and_ethernet_frames() {
     assert_eq!(count, 1);
     assert_eq!(&received[..1], b"x");
     assert_eq!(received[1..], [1u32, 65534, 65534].map(u32::to_le_bytes).concat());
+    for threads in [1, 3, 17] {
+        let (rc, stat) = request(&mut service, 0, [abi::NEWFSTATAT, (-100i64) as u64, threads, 0], b"/proc/self/task/");
+        assert_eq!(rc, 0);
+        assert_eq!(u64::from_ne_bytes(stat[16..24].try_into().unwrap()), threads + 2);
+    }
     // Queue a socket with credentials, then drop the sender's only copy.
     let (rc, pair) = request(&mut service, 0, [abi::SOCKETPAIR, 1, 1, 0], &[]);
     assert_eq!(rc, 0);
