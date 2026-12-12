@@ -260,6 +260,7 @@ enum Reply {
         capacity: usize,
     },
     Poll {
+        mask: Option<u64>,
         dst: usize,
         count: usize,
     },
@@ -332,7 +333,16 @@ impl Process {
         true
     }
 
-    pub fn interrupt_read(&self) {
+    // The overlay exists exactly while this thread owns its pending poll.
+    // Completion, cancellation and invalid replies all drop it with the request.
+    pub fn poll_mask(&self) -> Option<u64> {
+        match self.pending { Some(Reply::Poll { mask, .. }) => mask, _ => None }
+    }
+
+    pub fn interrupt_wait(&self) {
+        if matches!(self.pending, Some(Reply::Poll { .. })) {
+            if let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) { endpoint.cancel_call(); }
+        }
         if matches!(self.pending, Some(Reply::Read { .. } | Reply::FileIo { read: true, offset: None, .. })) {
             if let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) { endpoint.interrupt_read(); }
         }
@@ -500,7 +510,7 @@ impl Process {
                     }
                     true
                 }
-                Reply::Poll { dst, count } => {
+                Reply::Poll { dst, count, .. } => {
                     if data.len() != count * 2 || !ram.user_range(dst, count * 8, true) {
                         return true;
                     }
@@ -528,9 +538,9 @@ impl Process {
     }
     #[cfg(test)]
     pub fn call(&mut self, ram: &Ram, gpr: &mut [u64; 15]) -> Option<bool> {
-        self.call_for_thread(ram, gpr, 0, 1)
+        self.call_for_thread(ram, gpr, 1)
     }
-    pub fn call_for_thread(&mut self, ram: &Ram, gpr: &mut [u64; 15], thread: usize, threads: u32) -> Option<bool> {
+    pub fn call_for_thread(&mut self, ram: &Ram, gpr: &mut [u64; 15], threads: u32) -> Option<bool> {
         if !core::ptr::eq(self.mailboxes, ram.mailboxes()) { return None; }
         let (nr, a, b, c, option) = canonical_call(gpr);
         if nr == super::shim_syscalls::TIMES {
@@ -854,21 +864,14 @@ impl Process {
             }
             PPOLL if gpr[9] != 0 && gpr[7] != 8 => Some(22),
             POLL | PPOLL => {
-                if nr == PPOLL && gpr[9] != 0 {
-                    // An unchanged mask needs no switch or restoration around the wait.
-                    let addr = gpr[9] as usize;
-                    let mut requested = [0; 8];
-                    let mut current = [0; 8];
-                    if !ram.user_range(addr, 8, false) || !ram.read(addr, &mut requested) {
+                let mask = if nr == PPOLL && gpr[9] != 0 {
+                    let mut bytes = [0; 8];
+                    if copy_in(ram, gpr[9] as usize, &mut bytes).is_err() {
                         gpr[0] = (-14i64) as u64;
                         return Some(true);
                     }
-                    if !ram.read(super::memory::signal_mask_slot(thread), &mut current) { return None; }
-                    if requested != current {
-                        gpr[0] = (-95i64) as u64;
-                        return Some(true);
-                    }
-                }
+                    Some(u64::from_ne_bytes(bytes))
+                } else { None };
                 if !(1..=2).contains(&b) {
                     Some(22)
                 } else if !ram.user_range(a as usize, b as usize * 8, true) {
@@ -895,6 +898,7 @@ impl Process {
                         args[index + 1] = u64::from_ne_bytes(bytes);
                     }
                     expected = Reply::Poll {
+                        mask,
                         dst: a as usize,
                         count: b as usize,
                     };
@@ -1584,14 +1588,39 @@ mod tests {
         let mask_addr = dst + 16;
         assert!(MAPPED.write(mask_addr, &1u64.to_ne_bytes()));
         assert!(MAPPED.write(super::super::memory::signal_mask_slot(1), &2u64.to_ne_bytes()));
-        for (addr, size, errno) in [(mask_addr, 7, 22), (usize::MAX, 8, 14), (mask_addr, 8, 95)] {
+        for (addr, size, errno) in [(mask_addr, 7, 22), (usize::MAX, 8, 14), (mask_addr, 8, 22)] {
             let mut regs = [0; 15];
             regs[0] = PPOLL;
             regs[9] = addr as u64;
             regs[7] = size;
-            assert_eq!(process.call_for_thread(&MAPPED, &mut regs, 1, 2), Some(true));
+            assert_eq!(process.call_for_thread(&MAPPED, &mut regs, 2), Some(true));
             assert_eq!(regs[0] as i64, -errno);
             assert!(process.pending.is_none());
+        }
+        // A different mask is snapshotted, never installed in the shim.
+        for interrupted in [false, true] {
+            let mut regs = [0; 15];
+            regs[0] = PPOLL;
+            regs[5] = dst as u64;
+            regs[4] = 1;
+            regs[9] = mask_addr as u64;
+            regs[7] = 8;
+            assert!(MAPPED.write(mask_addr, &1u64.to_ne_bytes()));
+            assert_eq!(process.call_for_thread(&MAPPED, &mut regs, 2), Some(true));
+            assert!(MAPPED.write(mask_addr, &7u64.to_ne_bytes()));
+            assert_eq!(process.poll_mask(), Some(1));
+            assert_eq!(kernel.receive(&mut [0; HEADER]), Received::Message(HEADER));
+            if interrupted {
+                process.interrupt_wait();
+                assert!(kernel.call_cancelled());
+                assert!(kernel.send(&(-4i64).to_ne_bytes()));
+            } else {
+                assert!(!kernel.call_cancelled());
+                assert!(kernel.send(&[0; 10]));
+            }
+            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert_eq!(regs[0] as i64, if interrupted { -4 } else { 0 });
+            assert_eq!(process.poll_mask(), None);
         }
         for (source, target, flags, errno) in [(3, 3, 0, 22), (3, 2, 1, 22)] {
             let mut regs = [0; 15];

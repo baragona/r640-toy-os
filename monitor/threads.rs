@@ -459,11 +459,16 @@ impl Threads {
             regs.gpr[0] = result as u64;
             t.wait_child = None;
         }
+        let poll_mask = t.syscall.poll_mask();
+        if t.pending_signal.is_some() && poll_mask.is_some_and(|mask| mask & USR1_MASK == 0) {
+            t.syscall.interrupt_wait();
+        }
         if !t.syscall.ready(ram, &mut regs.gpr[0]) { return Some(false); }
         if let Some(signal) = &t.pending_signal {
             let mask_addr = super::memory::signal_mask_slot(slot);
             let old_mask = read64(ram, mask_addr);
-            if t.signal_return.is_some() || old_mask & USR1_MASK != 0 || !UserState::in_user_mode()? { return Some(true); }
+            let delivery_mask = if regs.gpr[0] as i64 == -4 { poll_mask.unwrap_or(old_mask) } else { old_mask };
+            if t.signal_return.is_some() || delivery_mask & USR1_MASK != 0 || !UserState::in_user_mode()? { return Some(true); }
             let state = vmx::user_state()?;
             // Honor the x86-64 red zone and the SysV entry alignment. Only the
             // return address is user-controlled. Restoration uses the saved VM state.
@@ -475,7 +480,7 @@ impl Threads {
                 return Some(false);
             };
             ram.write(stack as usize, &signal.restorer.to_le_bytes()).then_some(())?;
-            ram.write(mask_addr, &(old_mask | USR1_MASK | signal.mask).to_le_bytes()).then_some(())?;
+            ram.write(mask_addr, &(delivery_mask | USR1_MASK | signal.mask).to_le_bytes()).then_some(())?;
             t.signal_return = Some(SignalReturn { registers: regs.clone(), state, mask: old_mask });
             regs.gpr[5] = SIGUSR1;
             state.enter_signal(signal.handler, stack)?;
@@ -495,7 +500,7 @@ impl Threads {
     pub fn forward_syscall(&mut self, ram: &Ram, regs: &mut Registers) -> Option<bool> {
         let slot = self.active;
         let threads = self.live_mask().count_ones();
-        self.slots[slot].syscall.call_for_thread(ram, &mut regs.gpr, slot, threads)
+        self.slots[slot].syscall.call_for_thread(ram, &mut regs.gpr, threads)
     }
     pub fn syscall(&mut self) -> &mut super::linux_syscalls::Process {
         &mut self.slots[self.active].syscall
@@ -542,7 +547,7 @@ impl Threads {
                 let pid = read64(ram, super::memory::process_ids_slot(self.active)) as u32;
                 let Some(slot) = self.slots.iter().position(|t| b != 0 && u64::from(t.id) == b && a == u64::from(pid))
                     else { return Some((-3i64) as u64); };
-                if self.slots[slot].term_wait.is_none() && read64(ram, super::memory::signal_mask_slot(slot)) & TERM_MASK == 0 {
+                if self.slots[slot].term_wait.is_none() && self.slots[slot].syscall.poll_mask().unwrap_or_else(|| read64(ram, super::memory::signal_mask_slot(slot))) & TERM_MASK == 0 {
                     return Some((-95i64) as u64);
                 }
                 self.slots[slot].pending_term = Some(pid);
@@ -564,8 +569,8 @@ impl Threads {
                 }
                 let t = &mut self.slots[slot];
                 t.pending_signal = Some(SignalDelivery { handler, restorer, mask: read64(ram, base + 24) });
-                if read64(ram, super::memory::signal_mask_slot(slot)) & USR1_MASK == 0 {
-                    t.syscall.interrupt_read();
+                if t.syscall.poll_mask().unwrap_or_else(|| read64(ram, super::memory::signal_mask_slot(slot))) & USR1_MASK == 0 {
+                    t.syscall.interrupt_wait();
                     if t.wait_child.take().is_some() || t.wait.is_some() {
                         t.wait = Some(Wait { addr: 0, bits: 0, deadline: Some((1, 0)), timeout_result: -4 });
                     }
