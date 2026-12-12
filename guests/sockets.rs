@@ -416,7 +416,7 @@ impl<'a> Sockets<'a> {
     }
     fn spare_dial(&self) -> Option<usize> {
         (1..DIAL_SLOT).rev().find(|&i| self.streams[i].client.is_none()
-            && self.streams[i].tcp.reusable() && self.events.private_port(STREAM_FDS[i]).is_none())
+            && self.streams[i].tcp.reusable() && self.events.kind(STREAM_FDS[i]) == crate::events::EventKind::Other)
     }
 
     fn loopback_socket(&mut self, process: usize, fd: u64, destination: Option<u16>) -> i64 {
@@ -772,10 +772,11 @@ impl<'a> Sockets<'a> {
         let mut copied = 0;
         let incoming_native = crate::net::STREAM_PEER.and_then(|_| INBOUND.connections()
             .into_iter().find(|link| link.stream().accept_pending()));
-        let available = self.streams[..DIAL_SLOT]
-            .iter()
-            .position(|s| s.client.is_none() && s.tcp.stream_id().is_some())
-            .or_else(|| incoming_native.is_some().then(|| self.streams[..DIAL_SLOT].iter().position(|s| s.client.is_none() && s.tcp.reusable())).flatten());
+        let available_slot = |pending: bool| self.streams[..DIAL_SLOT].iter().enumerate()
+            .position(|(i, s)| s.client.is_none()
+                && (if pending { s.tcp.stream_id().is_some() } else { s.tcp.reusable() })
+                && self.events.kind(STREAM_FDS[i]) == crate::events::EventKind::Other);
+        let available = available_slot(true).or_else(|| incoming_native.and_then(|_| available_slot(false)));
         let listener_fd = self.listener_fd;
         let outbound = (self.listener == Listener::Dialing && fd == listener_fd) || (fd == self.streams[DIAL_SLOT].fd && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
@@ -937,7 +938,12 @@ impl<'a> Sockets<'a> {
             DUP2 if !closed && fd == b && fd < 3 => fd as i64,
             DUP2 => 'duplicate: {
                 let pipe = !shell && pipe_inode.is_some();
-                let unix = !shell && b == LISTENER && is_local && self.events.private_port(fd).is_none();
+                // A child may redirect local IPC into a free network descriptor.
+                // Never shadow an active connection or a private listener.
+                let unix = !shell && is_local && self.events.private_port(fd).is_none()
+                    && (b == LISTENER || STREAM_FDS.contains(&b))
+                    && self.events.private_port(b).is_none()
+                    && Stream::index(&self.streams, b).is_none();
                 let worker = (0..crate::link::channel::WORKER_VMS)
                     .any(|w| crate::link::channel::worker_table(w) == process);
                 let mut flags = c;
@@ -1665,7 +1671,7 @@ impl<'a> Sockets<'a> {
             }
             SOCKET if matches!(self.listener, Listener::Listening | Listener::Dialing) => {
                 let slot = if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() {
-                    self.events.private_port(DIAL_FD).is_none().then_some(DIAL_SLOT)
+                    (self.events.kind(DIAL_FD) == EventKind::Other).then_some(DIAL_SLOT)
                 } else if crate::net::SECOND_STREAM_PEER.is_some() {
                     self.spare_dial()
                 } else { None };
