@@ -191,6 +191,40 @@ pub(super) const GETEGID: u64 = 108;
 pub(super) const GETGROUPS: u64 = 115;
 pub(super) const SETRESUID: u64 = 117;
 pub(super) const SETRESGID: u64 = 119;
+pub(super) const CAPSET: u64 = 126;
+
+// The sole guest identity has no effective, permitted or inheritable
+// capabilities. Only a request to clear all three sets can succeed.
+pub fn capset(header: u64, data: u64, tid: u64, read: impl Fn(u64) -> Option<u64>) -> i64 {
+    const VERSION_3: u32 = 0x2008_0522;
+    if header == 0 || data == 0 { return -14; }
+    let Some(h) = read(header) else { return -14; };
+    if h as u32 != VERSION_3 { return -22; }
+    if h >> 32 != 0 && h >> 32 != tid { return -1; }
+    // Two sets of three u32 fields in the v3 ABI.
+    for offset in [0, 8, 16] {
+        match data.checked_add(offset).and_then(&read) {
+            Some(0) => {}
+            Some(_) => return -1,
+            None => return -14,
+        }
+    }
+    0
+}
+
+#[test]
+fn capset_only_clears_the_callers_empty_sets() {
+    let clear = |addr| match addr { 8 => Some(0x2008_0522), 16 | 24 | 32 => Some(0), _ => None };
+    assert!(handles_syscall(126));
+    assert_eq!(capset(8, 16, 7, clear), 0);
+    assert_eq!(capset(8, 24, 7, clear), -14);
+    assert_eq!(capset(16, 24, 7, clear), -22);
+    assert_eq!(capset(8, 16, 7, |_| Some((8 << 32) | 0x2008_0522)), -1);
+    for offset in [16, 24, 32] {
+        assert_eq!(capset(8, 16, 7, |a| if a == offset { Some(1) } else { clear(a) }), -1);
+    }
+}
+
 pub(super) const PRCTL: u64 = 157;
 const PR_SET_NO_NEW_PRIVS: u64 = 38;
 const PR_GET_NO_NEW_PRIVS: u64 = 39;

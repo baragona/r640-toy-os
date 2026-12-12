@@ -31,6 +31,9 @@ pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boo
 
 #[no_mangle]
 pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u64, thread: &mut shim_syscalls::ThreadContext, fourth: u64, fifth: u64) -> i64 {
+    if nr == shim_syscalls::CAPSET {
+        return shim_syscalls::capset(arg, second, thread.tid, |src| exchange_user_word(src, 0, 0));
+    }
     if nr == shim_syscalls::PRCTL {
         return shim_syscalls::prctl(arg, second, third, fourth, fifth);
     }
