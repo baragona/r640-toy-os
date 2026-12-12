@@ -29,7 +29,11 @@ pub struct MailboxBank {
 }
 static DEPLOYMENT_ETHERNET: EthernetPair = EthernetPair::new();
 pub(super) static PEER_MAILBOXES: MailboxBank = MailboxBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::Second);
-pub(super) static PRIMARY_MAILBOXES: MailboxBank = if super::channel::PRIVATE_ETHERNET {
+static SECOND_LINK: EthernetPair = EthernetPair::new();
+pub(super) static SECOND_MAILBOXES: MailboxBank = MailboxBank::with_ethernet(&SECOND_LINK, EthernetEnd::Second);
+pub(super) static PRIMARY_MAILBOXES: MailboxBank = if super::channel::SECOND_SERVICE {
+    MailboxBank::with_streams(&DEPLOYMENT_ETHERNET, &SECOND_LINK)
+} else if super::channel::PRIVATE_ETHERNET {
     MailboxBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::First)
 } else { MailboxBank::new() };
 
@@ -48,7 +52,10 @@ impl MailboxBank {
 
     /// Translate a manager mailbox number only within the receiving container's grant.
     pub fn reply_slot(&self, mailbox: usize) -> Option<usize> {
-        if core::ptr::eq(self, &PEER_MAILBOXES) {
+        if core::ptr::eq(self, &SECOND_MAILBOXES) {
+            mailbox.checked_sub(super::channel::SECOND_MAILBOX_BASE)
+                .filter(|&slot| slot < super::channel::SECOND_ENDPOINTS)
+        } else if core::ptr::eq(self, &PEER_MAILBOXES) {
             mailbox.checked_sub(super::channel::SOCKET_ENDPOINTS)
                 .filter(|&slot| slot < super::channel::PEER_ENDPOINTS)
         } else if core::ptr::eq(self, &PRIMARY_MAILBOXES) && mailbox < super::channel::PRIMARY_ENDPOINTS {
@@ -207,6 +214,7 @@ fn context_count(role: Role) -> usize {
     match role {
         Role::Linux => super::channel::THREAD_SLOTS,
         Role::PeerProcess => super::channel::PEER_THREAD_SLOTS,
+        Role::SecondProcess => super::channel::SECOND_ENDPOINTS,
         Role::ExecChild => super::channel::EXEC_THREADS,
         Role::ForkChild => super::channel::CORE_THREADS,
         Role::Worker(_) => super::channel::MAX_THREAD_CONTEXTS,
@@ -389,7 +397,7 @@ impl LinuxPages {
     }
 }
 
-pub const MEMORY_BANKS: usize = super::channel::WORKER_VMS + super::channel::PRIVATE_ETHERNET as usize + 1 + (super::channel::SQL_RECOVERY_TEST || super::channel::EXEC_CHILD) as usize
+pub const MEMORY_BANKS: usize = super::channel::SECOND_SERVICE as usize + super::channel::WORKER_VMS + super::channel::PRIVATE_ETHERNET as usize + 1 + (super::channel::SQL_RECOVERY_TEST || super::channel::EXEC_CHILD) as usize
     + (super::channel::SQL_RECOVERY_TEST || super::channel::PREFORK || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
 static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
@@ -1214,7 +1222,7 @@ impl Ept {
         if let Some(bank) = ram.high() {
             let mut low = false;
             let private_low_image = matches!(role, Role::Worker(_))
-                || super::channel::CONTAINER_PROCESS && matches!(role, Role::Linux | Role::PeerProcess | Role::ExecChild);
+                || super::channel::CONTAINER_PROCESS && matches!(role, Role::Linux | Role::PeerProcess | Role::SecondProcess | Role::ExecChild);
             if BANK_BASE == STACK_TOP && private_low_image && u16_at(elf, 16)? == 2 {
                 let ph = usize::try_from(u64_at(elf, 32)?).ok()?;
                 for i in 0..usize::from(u16_at(elf, 56)?) {
@@ -1255,7 +1263,7 @@ impl Ept {
         // remain supervisor-only, including in the kernel and driver guests.
         for addr in (0..ram.limit()).step_by(PAGE) {
             let user_start = if role.linux_abi() { LINUX_USER_START } else { ENTRY };
-            let access = if addr < user_start || matches!(role, Role::Worker(_) | Role::PeerProcess) && (EXTRA_STACK_BASE..EXTRA_STACK_END).contains(&addr) {
+            let access = if addr < user_start || matches!(role, Role::Worker(_) | Role::PeerProcess | Role::SecondProcess) && (EXTRA_STACK_BASE..EXTRA_STACK_END).contains(&addr) {
                 GuestPage::Supervisor
             } else if role.linux_abi() && (addr < super::channel::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
                 // ELF, stack and heap acquire user access only when backed.

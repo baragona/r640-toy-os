@@ -1498,11 +1498,14 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
 
 #[test]
 fn reply_handles_select_only_their_container_mailboxes() {
-    for mailbox in 0..=channel::SOCKET_ENDPOINTS + channel::PEER_ENDPOINTS {
+    for mailbox in 0..=channel::SECOND_MAILBOX_BASE + channel::SECOND_ENDPOINTS {
         assert_eq!(memory::PRIMARY_MAILBOXES.reply_slot(mailbox), (mailbox < channel::PRIMARY_ENDPOINTS).then_some(mailbox));
         let peer = (channel::SOCKET_ENDPOINTS..channel::SOCKET_ENDPOINTS + channel::PEER_ENDPOINTS)
             .position(|id| id == mailbox);
         assert_eq!(memory::PEER_MAILBOXES.reply_slot(mailbox), peer);
+        let second = (channel::SECOND_MAILBOX_BASE..channel::SECOND_MAILBOX_BASE + channel::SECOND_ENDPOINTS)
+            .position(|id| id == mailbox);
+        assert_eq!(memory::SECOND_MAILBOXES.reply_slot(mailbox), second);
     }
 }
 
@@ -1510,16 +1513,11 @@ fn reply_handles_select_only_their_container_mailboxes() {
 #[test]
 fn three_private_service_kernels_map_only_the_granted_stream_pages() {
     use channel::{Direction::*, Role};
-    use memory::{EthernetEnd, EthernetPair, MailboxBank};
-    static FIRST: EthernetPair = EthernetPair::new();
-    static SECOND: EthernetPair = EthernetPair::new();
-    static CLIENT: MailboxBank = MailboxBank::with_streams(&FIRST, &SECOND);
-    static A: MailboxBank = MailboxBank::with_ethernet(&FIRST, EthernetEnd::Second);
-    static B: MailboxBank = MailboxBank::with_ethernet(&SECOND, EthernetEnd::Second);
+    assert!(channel::SECOND_SERVICE);
     static KERNELS: [Ram; 3] = [
-        Ram::with_mailboxes(&[], &CLIENT),
-        Ram::with_mailboxes(&[], &A),
-        Ram::with_mailboxes(&[], &B),
+        Ram::with_mailboxes(&[], &memory::PRIMARY_MAILBOXES),
+        Ram::with_mailboxes(&[], &memory::PEER_MAILBOXES),
+        Ram::with_mailboxes(&[], &memory::SECOND_MAILBOXES),
     ];
     let images = [
         include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).as_slice(),

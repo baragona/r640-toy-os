@@ -14,6 +14,10 @@ fn reply_slot(mailbox: usize) -> Option<usize> {
     // need a slot in the manager's eight-bit capability namespace.
     let index = if mailbox < PRIMARY_ENDPOINTS {
         mailbox
+    } else if mailbox >= super::channel::SECOND_MAILBOX_BASE {
+        let slot = mailbox - super::channel::SECOND_MAILBOX_BASE;
+        if slot >= super::channel::SECOND_ENDPOINTS { return None; }
+        PRIMARY_ENDPOINTS + PEER_ENDPOINTS + slot
     } else {
         let peer = mailbox.checked_sub(SOCKET_ENDPOINTS)?;
         if peer >= PEER_ENDPOINTS { return None; }
@@ -365,9 +369,14 @@ fn only_the_matching_terminal_receipt_releases_the_exec_slot() {
 #[test]
 fn manager_reply_slots_pack_only_configured_endpoints() {
     use super::channel::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
-    let expected = (16..20).chain(EXTRA_REPLIES..EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS - 4);
-    let mailboxes = (0..PRIMARY_ENDPOINTS).chain(SOCKET_ENDPOINTS..SOCKET_ENDPOINTS + PEER_ENDPOINTS);
+    use super::channel::{SECOND_MAILBOX_BASE, SECOND_ENDPOINTS};
+    let end = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + SECOND_ENDPOINTS - 4;
+    let expected = (16..20).chain(EXTRA_REPLIES..end);
+    let mailboxes = (0..PRIMARY_ENDPOINTS).chain(SOCKET_ENDPOINTS..SOCKET_ENDPOINTS + PEER_ENDPOINTS)
+        .chain(SECOND_MAILBOX_BASE..SECOND_MAILBOX_BASE + SECOND_ENDPOINTS);
     assert!(mailboxes.map(reply_slot).eq(expected.map(Some)));
     for gap in PRIMARY_ENDPOINTS..SOCKET_ENDPOINTS { assert_eq!(reply_slot(gap), None); }
-    assert_eq!(reply_slot(SOCKET_ENDPOINTS + PEER_ENDPOINTS), None);
+    for gap in SOCKET_ENDPOINTS + PEER_ENDPOINTS..SECOND_MAILBOX_BASE { assert_eq!(reply_slot(gap), None); }
+    assert_eq!(reply_slot(SECOND_MAILBOX_BASE + SECOND_ENDPOINTS), None);
+    assert_eq!(reply_slot(usize::MAX), None);
 }

@@ -60,6 +60,9 @@ pub const WORKER_SCHEDULE: u32 = match option_env!("PEER_FORK") {
     _ => 160,
 };
 
+// The extra pair follows the worker scheduling handles and namespaces.
+pub const fn second_process(workers: usize) -> u32 { WORKER_SCHEDULE + 2 * workers as u32 }
+
 // CREATE_CONTAINER takes the initial VM namespace; ATTACH_PROCESS_VM takes
 // the returned container handle and another unstarted VM namespace.
 pub const CREATE_CONTAINER: u32 = 0x4000_9100;

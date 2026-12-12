@@ -28,9 +28,13 @@ fn grant_reply(mailbox: u32, vm: u32, slot: u32) -> (u32, u32) {
     assert_eq!(available.ebx, u32::MAX);
     let binding = available.eax << 8 | slot;
     assert_eq!(__cpuid_count(abi::BIND_REPLY + vm, binding).eax, 0);
-    let peer = crate::link::channel::PRIVATE_ETHERNET && mailbox as usize >= crate::link::channel::SOCKET_ENDPOINTS;
-    let service = if peer { 3 } else { 1 };
-    let destination = crate::link::channel::SOCKET_BELL_BASE + if peer { mailbox - crate::link::channel::SOCKET_ENDPOINTS as u32 } else { mailbox };
+    use crate::link::channel;
+    let (service, base) = if channel::SECOND_SERVICE && mailbox >= channel::SECOND_MAILBOX_BASE as u32 {
+        (abi::second_process(channel::WORKER_VMS) + 1, channel::SECOND_MAILBOX_BASE)
+    } else if channel::PRIVATE_ETHERNET && mailbox >= channel::SOCKET_ENDPOINTS as u32 {
+        (3, channel::SOCKET_ENDPOINTS)
+    } else { (1, 0) };
+    let destination = channel::SOCKET_BELL_BASE + mailbox - base as u32;
     let reply = __cpuid_count(abi::FIND_MAILBOX, mailbox).ebx;
     assert_ne!(reply, u32::MAX);
     let grant = reply << 8 | destination;
@@ -198,6 +202,28 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::ASSIGN_DEVICE + namespace(2), device).eax, 0);
         assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0);
     }
+    let mut second_container = None;
+    if crate::link::channel::SECOND_SERVICE {
+        use crate::link::channel;
+        let process = abi::second_process(channel::WORKER_VMS);
+        let kernel = process + 1;
+        for (schedule, quantum) in [(process, scheduling_policy::QUANTA[4]), (kernel, scheduling_policy::QUANTA[1])] {
+            assert_eq!(__cpuid_count(abi::SET_AFFINITY + schedule, linux_mask).eax, 0);
+            assert_eq!(__cpuid_count(abi::SET_QUANTUM + schedule, quantum).eax, 0);
+        }
+        let owner = __cpuid_count(abi::CREATE_CONTAINER, namespace(process)).eax;
+        assert_ne!(owner, u32::MAX);
+        second_container = Some((owner, process));
+        assert_eq!(__cpuid_count(abi::ATTACH_SERVICE_VM + owner, namespace(kernel)).eax, 0);
+        reserve_bank(process);
+        create_suspended(kernel as u8, boot::MAIN, false);
+        create_suspended(process as u8, boot::EXEC, false);
+        for slot in 0..channel::SECOND_ENDPOINTS {
+            grant_reply((channel::SECOND_MAILBOX_BASE + slot) as u32, process, 0);
+        }
+        assert_eq!(__cpuid_count(abi::RESUME + kernel, 0).eax, 0);
+        assert_eq!(__cpuid_count(abi::RESUME + process, 0).eax, 0);
+    }
     create_suspended(1, boot::MAIN, false);
     assert_eq!(__cpuid_count(abi::RESUME + 1, 0).eax, 0);
     if counts[3] != 0 && !writer_held { assert_eq!(__cpuid_count(abi::RESUME + 3, 0).eax, 0); }
@@ -276,6 +302,13 @@ pub fn run() -> ! {
                     assert_eq!(status, 0);
                     if peer_container.is_some() { assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0); }
                 }
+            }
+        }
+        if let Some((owner, process)) = second_container {
+            if __cpuid_count(abi::REMAINING_COUNT + process, 0).eax == 0 {
+                let live = __cpuid_count(abi::STOP_CONTAINER + owner, 0).eax;
+                assert!(live <= 1);
+                if live == 0 { second_container = None; }
             }
         }
         if let Some(client) = peer_container {

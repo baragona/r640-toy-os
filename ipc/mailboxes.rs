@@ -113,6 +113,12 @@ pub const THREAD_POOL_MASK: u64 = if PEER_FORK {
     while mask.count_ones() as usize > THREAD_POOL_LIMIT { mask &= mask - 1; }
     mask
 };
+// Each additional destination owns a distinct bank, even when it uses
+// the same local thread slots as another process.
+pub const SECOND_SERVICE: bool = matches!(option_env!("SECOND_STREAM_IMAGE_FILES"), Some(path) if !path.is_empty());
+pub const SECOND_ENDPOINTS: usize = if SECOND_SERVICE { THREAD_SLOTS } else { 0 };
+pub const SECOND_MAILBOX_BASE: usize = 2 * SOCKET_ENDPOINTS;
+const _: () = assert!(!SECOND_SERVICE || PRIVATE_ETHERNET && CONTAINER_PROCESS && WORKER_VCPUS == 1);
 pub const MAILBOX_COUNT: usize = 6 + 2 * SOCKET_ENDPOINTS;
 pub const fn exec_thread_mailbox(slot: usize) -> usize {
     assert!(slot < EXEC_THREADS);
@@ -174,6 +180,7 @@ pub enum Role {
     SqlWriter,
     SqlRecovery,
     PeerProcess,
+    SecondProcess,
 }
 // The worker's vfork child uses a separate process table on the worker's mailbox.
 pub const SUBPROCESS_TABLE: usize = 2;
@@ -206,7 +213,7 @@ impl Role {
     pub const fn primary_socket_slot(self) -> Option<usize> {
         match self {
             Self::Worker(worker) => Some(worker_mailbox(worker)),
-            Self::Linux | Self::PeerProcess => Some(0),
+            Self::Linux | Self::SecondProcess | Self::PeerProcess => Some(0),
             Self::Shell | Self::SqlWriter | Self::ForkChild => Some(THREAD_SLOTS - 1),
             Self::SqlRecovery => Some(2),
             Self::ExecChild => Some(exec_thread_mailbox(0)),
@@ -216,6 +223,7 @@ impl Role {
     pub fn accepts_reply(self, mailbox: usize, lane: usize, roles: &[Role]) -> bool {
         match self {
             Self::Linux => mailbox < primary_socket_capacity(roles) && mailbox == lane,
+            Self::SecondProcess => mailbox < SECOND_ENDPOINTS && lane == 0,
             Self::PeerProcess if PEER_FORK => mailbox == 0,
             Self::PeerProcess => mailbox < PEER_THREAD_SLOTS,
             Self::ExecChild => (0..EXEC_THREADS).any(|i| exec_thread_mailbox(i) == mailbox),
@@ -225,7 +233,7 @@ impl Role {
         }
     }
     pub fn linux_abi(self) -> bool {
-        matches!(self, Self::Linux | Self::PeerProcess | Self::Shell | Self::ForkChild | Self::Worker(_) | Self::ExecChild | Self::SqlWriter | Self::SqlRecovery)
+        matches!(self, Self::Linux | Self::SecondProcess | Self::PeerProcess | Self::Shell | Self::ForkChild | Self::Worker(_) | Self::ExecChild | Self::SqlWriter | Self::SqlRecovery)
     }
 }
 // Secondary threads in the primary Linux VM use their local slot as their

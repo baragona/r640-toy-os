@@ -66,6 +66,23 @@ descriptor, the client can reconnect to the same listener. The services
 discard unread bytes before reusing the rings. A half-close keeps the
 connection allocated.
 
+To connect the primary process to two services at once, supply a
+`second-payload` build context in addition to `peer-payload`. Set
+`SECOND_STREAM_EXECUTABLE` to the packaged executable basename,
+`SECOND_STREAM_IPV4` to a third address in the same /24, and
+`SECOND_STREAM_PORT` to its listening port. Use `LINUX_WORKER_VCPUS=1`.
+Add both destinations to the primary image’s `service-hosts` file if it
+uses names. For example, a second service at `0x0a4e0004` can be named
+with the line `10.78.0.4 cache`.
+
+The extra container gets its own service kernel, image, writable storage,
+one process vCPU with four thread contexts, and a separate reply bank.
+Its service kernel has one vCPU. The two servers cannot use each other's
+stream pages. The second service starts independently. The startup wait
+still tracks only the first peer, so clients must tolerate the second
+listener taking longer. Process exit retires the associated service.
+This does not return the memory bank or VMCS slots for reuse.
+
 In QEMU, two pairs of kernel services used identical addresses and port 6379.
 The Python image client wrote different values under the same Redis key.
 After the first pair exited, a fresh client read the second pair's own value

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
+FROM scratch AS second-payload
 FROM scratch AS peer-payload
 FROM scratch AS linux-payload
 FROM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS build
@@ -37,6 +38,9 @@ ARG PEER_TMPFS_MIB
 ARG PEER_TMPFS_PATH
 ARG PEER_RUNTIME_DIR
 ARG LINUX_RUNTIME_FILE
+ARG SECOND_STREAM_EXECUTABLE
+ARG SECOND_STREAM_IPV4
+ARG SECOND_STREAM_PORT
 ARG PEER_IPV4
 ARG WORKLOAD_NETWORK=lan
 ARG PRIVATE_STREAM=0
@@ -58,13 +62,19 @@ ARG TOY_GATEWAY=0x0a000202
 ARG TOY_IPV4=0x0a00020f
 ENV SHIM_IMAGE=/tmp/linux/shim.bin
 ENV RUSTFLAGS="-C link-arg=/timestamp:0"
-RUN --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
+RUN --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     export CONTAINER_EXEC_REQUEST=/tmp/container-exec-request WORKLOAD_FILES=/tmp/workload-files.rs && python3 workloads/embed_workload_files.py /tmp/extra-linux "$WORKLOAD_FILES" "$LINUX_EXECUTABLE" && \
     peer_test= && if [ -n "$PEER_EXECUTABLE" ]; then \
         test "$PEER_EXECUTABLE" = "$(basename -- "$PEER_EXECUTABLE")" && \
         test -f "/tmp/peer-payload/$PEER_EXECUTABLE" && \
         env -u CONTAINER_EXEC_REQUEST -u LINUX_EXEC_CHILD IMAGE_LAUNCH_REQUEST=/tmp/peer-launch python3 workloads/embed_workload_files.py /tmp/peer-payload /tmp/peer-files.rs "$PEER_EXECUTABLE" && \
         export PEER_LAUNCH=/tmp/peer-launch PEER_IMAGE_FILES=/tmp/peer-files.rs PEER_PROGRAM="/tmp/peer-payload/$PEER_EXECUTABLE" && peer_test=--cfg=peer_image_test; \
+    fi && \
+    if [ -n "$SECOND_STREAM_EXECUTABLE" ]; then \
+        test "$SECOND_STREAM_EXECUTABLE" = "$(basename -- "$SECOND_STREAM_EXECUTABLE")" && \
+        test -f "/tmp/second-payload/$SECOND_STREAM_EXECUTABLE" && \
+        env -u CONTAINER_EXEC_REQUEST -u LINUX_EXEC_CHILD IMAGE_LAUNCH_REQUEST=/tmp/second-launch python3 workloads/embed_workload_files.py /tmp/second-payload /tmp/second-files.rs "$SECOND_STREAM_EXECUTABLE" && \
+        export SECOND_STREAM_IMAGE_FILES=/tmp/second-files.rs SECOND_STREAM_PROGRAM="/tmp/second-payload/$SECOND_STREAM_EXECUTABLE" && peer_test="$peer_test --cfg=second_stream_test"; \
     fi && \
     export TLS_IDENTITY=/dev/null TLS_CA=/dev/null && \
     case "$LINUX_MODE" in tls-server) export TLS_IDENTITY=/run/secrets/tls_identity && test -s "$TLS_IDENTITY";; tls-client*) export TLS_CA=/run/secrets/tls_ca && test -s "$TLS_CA";; esac && \
@@ -76,7 +86,7 @@ RUN --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target
     linux_compat/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guests/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     for socket_mode in httpd dropbearmulti; do \
-        LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
+        env -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
     if [ "$LINUX_MODE" = container ]; then \
         STREAM_PEER_IPV4="$PEER_IPV4" STREAM_PEER_PORT="$PEER_LISTEN_PORT" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \

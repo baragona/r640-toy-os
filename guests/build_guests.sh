@@ -62,6 +62,13 @@ if len(hosts) != 3 or len({ip >> 8 for ip in hosts}) != 1 or any(ip & 255 in (0,
 PYNET
     images="$images second-kernel"
     cp "$SECOND_STREAM_IMAGE_FILES" "$out/second-process.rs"
+else
+    : > "$out/second-kernel.elf"
+    cat > "$out/second-process.rs" <<'EMPTY_SECOND'
+pub const FILES: &[(&str, &[u8])] = &[];
+pub const EXECUTABLE_PATH: &[u8] = &[];
+pub const LAUNCH_PACKET: &[u8] = &[];
+EMPTY_SECOND
 fi
 for image in $images; do (
     primary_ipv4=$TOY_IPV4
