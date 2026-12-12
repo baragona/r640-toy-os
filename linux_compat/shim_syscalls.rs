@@ -194,7 +194,9 @@ pub(super) const SETRESGID: u64 = 119;
 pub(super) const GETTID: u64 = 186;
 pub(super) const SET_TID_ADDRESS: u64 = 218;
 
-pub const USER_ID: u32 = 65534;
+#[path = "../ipc/identity.rs"]
+mod identity;
+pub use identity::USER_ID;
 #[cfg(test)]
 fn handles_syscall(nr: u64) -> bool {
     super::linux_syscalls::route(nr) == super::linux_syscalls::Route::Shim

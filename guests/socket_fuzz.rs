@@ -977,7 +977,10 @@ fn socket_packets_and_ethernet_frames() {
     assert_eq!(request(&mut service, 0, [abi::SETSOCKOPT, b, 1, 16], &1i32.to_le_bytes()).0, 0);
     assert_eq!(request(&mut service, 0, [abi::GETSOCKOPT, b, 1, 3], &[]).1, 5i32.to_le_bytes());
     assert_eq!(request(&mut service, 0, [abi::WRITE, a, 0, 1], b"x").0, 1);
-    assert_eq!(request(&mut service, 0, [abi::RECVMSG, b, 0, 1], &[]), (1, vec![b'x',1,0,0,0]));
+    let (count, received) = request(&mut service, 0, [abi::RECVMSG, b, 0, 1], &[]);
+    assert_eq!(count, 1);
+    assert_eq!(&received[..1], b"x");
+    assert_eq!(received[1..], [1u32, 65534, 65534].map(u32::to_le_bytes).concat());
     for fd in [a,b] { assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0); }
     for flags in [0, 0x100] {
         let stat = |service: &mut sockets::Sockets<'_>, flags| request(service, 0, [abi::NEWFSTATAT, (-100i64) as u64, 0, flags], b"/tmp/");

@@ -36,21 +36,18 @@ fn copy_in(ram: &Ram, addr: usize, out: &mut [u8]) -> Result<(), i32> {
     (ram.user_range(addr, out.len(), false) && ram.read(addr, out)).then_some(()).ok_or(14)
 }
 
-// Linux x86-64 cmsghdr followed by struct ucred. The service supplies
-// only the PID. All processes have the same uid/gid as the syscall shim.
+// Wrap the service-provided struct ucred in a Linux x86-64 cmsghdr.
 fn receive_control(ram: &Ram, (dst, capacity): (usize, usize), trailer: &[u8]) -> Option<(u64, u32)> {
     const MSG_CTRUNC: u32 = 8;
     if trailer.is_empty() { return Some((0, 0)); }
-    let pid = i32::from_le_bytes(trailer.try_into().ok()?);
-    if pid <= 0 { return None; }
+    let credentials: &[u8; 12] = trailer.try_into().ok()?;
+    if i32::from_le_bytes(credentials[..4].try_into().ok()?) <= 0 { return None; }
     if capacity < 28 { return Some((0, MSG_CTRUNC)); }
     let mut message = [0; 32];
     message[..8].copy_from_slice(&28u64.to_ne_bytes());
     message[8..12].copy_from_slice(&1u32.to_ne_bytes()); // SOL_SOCKET
     message[12..16].copy_from_slice(&2u32.to_ne_bytes()); // SCM_CREDENTIALS
-    message[16..20].copy_from_slice(&pid.to_ne_bytes());
-    message[20..24].copy_from_slice(&super::shim_syscalls::USER_ID.to_ne_bytes());
-    message[24..28].copy_from_slice(&super::shim_syscalls::USER_ID.to_ne_bytes());
+    message[16..28].copy_from_slice(credentials);
     let used = capacity.min(message.len());
     copy_out(ram, dst, &message[..used]).then_some((used as u64, 0))
 }
@@ -1168,7 +1165,8 @@ mod tests {
         let endpoint = BANK.socket_endpoint(0).unwrap();
         let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
-        let sender = 17i32.to_ne_bytes();
+        let sender = [17u32, 123, 456].map(u32::to_ne_bytes).concat();
+        assert_eq!(receive_control(&MAPPED, (base, 32), &[0; 12]), None);
         assert_eq!(receive_control(&MAPPED, (base, 27), &sender), Some((0, 8)));
         assert_eq!(receive_control(&MAPPED, (base, 32), &[0; 4]), None);
         assert_eq!(receive_control(&MAPPED, (base, 32), &[1; 5]), None);
@@ -1176,9 +1174,8 @@ mod tests {
         assert_eq!(receive_control(&MAPPED, (base, 32), &sender), Some((32, 0)));
         let mut control = [0; 32];
         assert!(MAPPED.read(base, &mut control));
-        assert_eq!(&control[16..20], &sender);
-        assert_eq!(&control[20..24], &super::super::shim_syscalls::USER_ID.to_ne_bytes());
-        assert_eq!(&control[24..28], &control[20..24]);
+        assert_eq!(&control[16..28], sender.as_slice());
+        assert_eq!(&control[28..], &[0; 4]);
         let data = [0x5au8; LIMIT + 7];
         assert!(MAPPED.write(base, &data));
         for flags in [MSG_DONTWAIT, MSG_DONTWAIT | MSG_NOSIGNAL] {

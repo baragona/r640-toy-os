@@ -242,6 +242,18 @@ const IPPROTO_TCP: u64 = 6;
 const SO_REUSEADDR: u64 = 2;
 const SO_TYPE: u64 = 3;
 const SO_PASSCRED: u64 = 16;
+#[path = "../ipc/identity.rs"]
+mod identity;
+
+// SCM_CREDENTIALS carries Linux struct ucred. The sender PID comes from
+// the service's record of the process that queued this packet.
+fn sender_credentials(pid: u32) -> [u8; 12] {
+    let mut data = [0; 12];
+    for (field, value) in data.chunks_exact_mut(4).zip([pid, identity::USER_ID, identity::USER_ID]) {
+        field.copy_from_slice(&value.to_le_bytes());
+    }
+    data
+}
 const SO_ERROR: u64 = 4;
 const SO_ACCEPTCONN: u64 = 30;
 const TCP_NODELAY: u64 = 1;
@@ -972,11 +984,11 @@ impl<'a> Sockets<'a> {
                 let credentials = receive_message.then(|| self.events.packet_options(fd)).flatten();
                 let n = self.events.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
                 copied = n.max(0) as usize;
-                // Append the PID from the sending process's control page, never
-                // from caller-supplied ancillary bytes. The return count excludes it.
+                // Only local packets (at most 256 bytes) carry this trailer.
                 if let (0.., Some((true, Some(pid)))) = (n, credentials) {
-                    self.reply[8+copied..12+copied].copy_from_slice(&pid.to_le_bytes());
-                    copied += 4;
+                    let data = sender_credentials(pid);
+                    self.reply[8 + copied..8 + copied + data.len()].copy_from_slice(&data);
+                    copied += data.len();
                 }
                 n
             }
