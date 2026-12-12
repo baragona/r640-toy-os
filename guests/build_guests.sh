@@ -51,6 +51,18 @@ if [ "${PEER_THREADS:-4}" = 48 ] && [ "${PEER_FORK:-0}" -gt 4 ]; then
 fi
 images="app kernel driver web manager"
 if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-kernel"; fi
+if [ -n "${SECOND_STREAM_IMAGE_FILES:-}${SECOND_STREAM_IPV4:-}${SECOND_STREAM_PORT:-}" ]; then
+    test "${PRIVATE_STREAM:-0}" = 1 && test -n "${PEER_IMAGE_FILES:-}" && test -s "${SECOND_STREAM_IMAGE_FILES:-}" || exit 1
+    test -s "${SECOND_STREAM_PROGRAM:-}" && test -n "${SECOND_STREAM_PORT:-}" || exit 1
+    python3 - "$TOY_IPV4" "$PEER_IPV4" "$SECOND_STREAM_IPV4" <<'PYNET'
+import sys
+hosts = {int(ip, 16) for ip in sys.argv[1:]}
+if len(hosts) != 3 or len({ip >> 8 for ip in hosts}) != 1 or any(ip & 255 in (0, 255) for ip in hosts):
+    sys.exit("private streams need three distinct host addresses in the same /24")
+PYNET
+    images="$images second-kernel"
+    cp "$SECOND_STREAM_IMAGE_FILES" "$out/second-process.rs"
+fi
 for image in $images; do (
     primary_ipv4=$TOY_IPV4
     primary_port=${LINUX_LISTEN_PORT:-8080}
@@ -66,7 +78,14 @@ for image in $images; do (
     role=$image
     files=$WORKLOAD_FILES
     executable=$LINUX_EXECUTABLE
-    if [ "$image" = peer-kernel ]; then
+    if [ "$image" = second-kernel ]; then
+        PEER_IMAGE_FILES=$SECOND_STREAM_IMAGE_FILES
+        PEER_PROGRAM=$SECOND_STREAM_PROGRAM
+        PEER_IPV4=$SECOND_STREAM_IPV4
+        PEER_LISTEN_PORT=$SECOND_STREAM_PORT
+        unset PEER_RUNTIME_DIR PEER_TMPFS_PATH PEER_TMPFS_MIB CONTAINER_WAIT_FOR_PEER
+    fi
+    if [ "$image" = peer-kernel ] || [ "$image" = second-kernel ]; then
         test "$LINUX_MODE" = container
         export LINUX_LISTEN_PORT=${PEER_LISTEN_PORT:-$primary_port}
         unset SECOND_STREAM_IPV4 SECOND_STREAM_PORT

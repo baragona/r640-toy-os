@@ -1505,3 +1505,34 @@ fn reply_handles_select_only_their_container_mailboxes() {
         assert_eq!(memory::PEER_MAILBOXES.reply_slot(mailbox), peer);
     }
 }
+
+#[cfg(second_stream_test)]
+#[test]
+fn three_private_service_kernels_map_only_the_granted_stream_pages() {
+    use channel::{Direction::*, Role};
+    use memory::{EthernetEnd, EthernetPair, MailboxBank};
+    static FIRST: EthernetPair = EthernetPair::new();
+    static SECOND: EthernetPair = EthernetPair::new();
+    static CLIENT: MailboxBank = MailboxBank::with_streams(&FIRST, &SECOND);
+    static A: MailboxBank = MailboxBank::with_ethernet(&FIRST, EthernetEnd::Second);
+    static B: MailboxBank = MailboxBank::with_ethernet(&SECOND, EthernetEnd::Second);
+    static KERNELS: [Ram; 3] = [
+        Ram::with_mailboxes(&[], &CLIENT),
+        Ram::with_mailboxes(&[], &A),
+        Ram::with_mailboxes(&[], &B),
+    ];
+    let images = [
+        include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).as_slice(),
+        include_bytes!(concat!(env!("GUEST_DIR"), "/peer-kernel.elf")).as_slice(),
+        include_bytes!(concat!(env!("GUEST_DIR"), "/second-kernel.elf")).as_slice(),
+    ];
+    for (ram, image) in KERNELS.iter().zip(images) {
+        let mut ept = Ept::new();
+        ept.init(ram, Role::Kernel, image).unwrap();
+        ept.check_isolation(ram, Role::Kernel);
+        for dir in [Tx, WebRequest] {
+            assert_eq!(ept.permissions(dir.address()), 3);
+            assert_eq!(ept.permissions(dir.reverse().address()), 1);
+        }
+    }
+}
