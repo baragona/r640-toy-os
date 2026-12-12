@@ -100,6 +100,11 @@ packaged executable basename and `SHARED_LOOPBACK=1`. Use
 `CONTAINER_WAIT_FOR_PEER=1` or `CONTAINER_START_TOGETHER=1`, with no exec
 request. Leave `PRIVATE_PAIR_COPY` and `CONTAINER_EXEC_AFTER_LISTEN` off.
 
+The client defaults to four thread contexts on one vCPU. Set
+`LOOPBACK_THREADS=8` when the image needs more threads. This requires
+a build with at least eight socket slots and thread contexts, such as
+`PEER_THREADS=16`. The second upstream keeps its four contexts.
+
 For a client with a writable cache, set `LOOPBACK_TMPFS_PATH=/cache`
 and `LOOPBACK_TMPFS_MIB=16` to reserve 16 MiB of private file data.
 The mount and `/tmp` use the same pool inside that client. Its pages

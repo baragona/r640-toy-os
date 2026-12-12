@@ -74,8 +74,8 @@ impl MailboxBank {
     /// Translate a manager mailbox number only within the receiving container's grant.
     pub fn reply_slot(&self, mailbox: usize) -> Option<usize> {
         if super::channel::FOURTH_SERVICE && core::ptr::eq(self, &FOURTH_MAILBOXES) {
-            mailbox.checked_sub(super::channel::SECOND_MAILBOX_BASE + super::channel::THREAD_SLOTS)
-                .filter(|&slot| slot < super::channel::THREAD_SLOTS)
+            mailbox.checked_sub(super::channel::FOURTH_MAILBOX_BASE)
+                .filter(|&slot| slot < super::channel::FOURTH_ENDPOINTS)
         } else if core::ptr::eq(self, &SECOND_MAILBOXES) {
             mailbox.checked_sub(super::channel::SECOND_MAILBOX_BASE)
                 .filter(|&slot| slot < super::channel::SECOND_ENDPOINTS)
@@ -241,10 +241,11 @@ fn trap_stack_top(slot: usize) -> usize {
     if slot < PREFIX_STACKS { TRAP_STACK_BASE + (slot + 1) * 2 * PAGE }
     else { EXTRA_STACK_BASE + (slot - PREFIX_STACKS + 1) * 2 * PAGE }
 }
-fn context_count(role: Role) -> usize {
+fn context_count(role: Role, ram: &Ram) -> usize {
     match role {
         Role::Linux => super::channel::THREAD_SLOTS,
         Role::PeerProcess => super::channel::PEER_THREAD_SLOTS,
+        Role::SecondProcess if core::ptr::eq(ram.mailboxes(), &FOURTH_MAILBOXES) => super::channel::FOURTH_ENDPOINTS,
         Role::SecondProcess => super::channel::SECOND_ENDPOINTS,
         Role::ExecChild => super::channel::EXEC_THREADS,
         Role::ForkChild => super::channel::CORE_THREADS,
@@ -1346,7 +1347,7 @@ impl Ept {
             ram.word(SHIM_IDT + UD_VECTOR * 16, gate);
             ram.word(SHIM_IDT + UD_VECTOR * 16 + 8, 0);
         }
-        for slot in 0..context_count(role) {
+        for slot in 0..context_count(role, ram) {
             let base = tss_address(slot);
             let descriptor = ((base as u64) << 16) | (0x8b << 40) | (TSS_BYTES - 1) as u64;
             ram.word(GDT + tss_selector(slot), descriptor);

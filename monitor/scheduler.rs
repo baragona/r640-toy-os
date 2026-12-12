@@ -86,9 +86,9 @@ static PEER_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::L
     super::threads::Threads::with_mailboxes(0, channel::PEER_THREAD_SLOTS, &memory::PEER_MAILBOXES),
 );
 static FOURTH_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
-    super::threads::Threads::with_mailboxes(0, channel::SECOND_ENDPOINTS, &memory::FOURTH_MAILBOXES),
+    super::threads::Threads::with_mailboxes(0, channel::FOURTH_ENDPOINTS, &memory::FOURTH_MAILBOXES),
 );
-const FOURTH_HELPER_COUNT: usize = channel::FOURTH_SERVICE as usize * (channel::THREAD_SLOTS - 1);
+const FOURTH_HELPER_COUNT: usize = channel::FOURTH_ENDPOINTS.saturating_sub(1);
 static FOURTH_HELPERS: [super::lock::Lock<vmx::Cpu>; FOURTH_HELPER_COUNT] =
     [const { super::lock::Lock::new(vmx::Cpu::new()) }; FOURTH_HELPER_COUNT];
 static SECOND_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
@@ -498,7 +498,8 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             let peer = ROLES[vm_index(id)] == Role::PeerProcess;
             let second = ROLES[vm_index(id)] == Role::SecondProcess;
             let helpers = if second {
-                Some((&WORKER_TURNS[id], thread_group(vm_index(id)), channel::SECOND_ENDPOINTS))
+                let count = if vm_index(id) == FOURTH_PROCESS { channel::FOURTH_ENDPOINTS } else { channel::SECOND_ENDPOINTS };
+                Some((&WORKER_TURNS[id], thread_group(vm_index(id)), count))
             } else if peer {
                 Some((&WORKER_TURNS[id], &PEER_THREADS, channel::PEER_THREAD_SLOTS))
             } else if id == 0 && channel::EXEC_THREADS > 1 {

@@ -123,8 +123,22 @@ pub const LOOPBACK_SERVICE: bool = matches!(option_env!("LOOPBACK_IMAGE_FILES"),
 const _: () = assert!(!LOOPBACK_SERVICE || SECOND_SERVICE && !PAIR_COPY);
 pub const FOURTH_SERVICE: bool = PAIR_COPY || LOOPBACK_SERVICE;
 pub const ADDITIONAL_PROCESSES: usize = SECOND_SERVICE as usize + FOURTH_SERVICE as usize;
-pub const ADDITIONAL_ENDPOINTS: usize = ADDITIONAL_PROCESSES * THREAD_SLOTS;
+// Additional services have distinct local slot ranges. Only the loopback
+// client needs the larger thread group, still sharing one scheduled vCPU.
+pub const FOURTH_ENDPOINTS: usize = if LOOPBACK_SERVICE {
+    match option_env!("LOOPBACK_THREADS") {
+        None => THREAD_SLOTS,
+        Some(s) => match s.as_bytes() {
+            b"" | b"4" => THREAD_SLOTS,
+            b"8" => 8,
+            _ => panic!("unsupported loopback thread budget"),
+        },
+    }
+} else if PAIR_COPY { THREAD_SLOTS } else { 0 };
+const _: () = assert!(FOURTH_ENDPOINTS <= MAX_THREAD_CONTEXTS && FOURTH_ENDPOINTS <= SOCKET_ENDPOINTS);
+pub const ADDITIONAL_ENDPOINTS: usize = SECOND_ENDPOINTS + FOURTH_ENDPOINTS;
 pub const SECOND_MAILBOX_BASE: usize = 2 * SOCKET_ENDPOINTS;
+pub const FOURTH_MAILBOX_BASE: usize = SECOND_MAILBOX_BASE + SECOND_ENDPOINTS;
 const _: () = assert!(!SECOND_SERVICE || PRIVATE_ETHERNET && CONTAINER_PROCESS && WORKER_VCPUS == 1);
 pub const MAILBOX_COUNT: usize = 6 + 2 * SOCKET_ENDPOINTS;
 pub const fn exec_thread_mailbox(slot: usize) -> usize {
@@ -230,7 +244,7 @@ impl Role {
     pub fn accepts_reply(self, mailbox: usize, lane: usize, roles: &[Role]) -> bool {
         match self {
             Self::Linux => mailbox < primary_socket_capacity(roles) && mailbox == lane,
-            Self::SecondProcess => mailbox < SECOND_ENDPOINTS && lane == 0,
+            Self::SecondProcess => mailbox < SECOND_ENDPOINTS.max(FOURTH_ENDPOINTS) && lane == 0,
             Self::PeerProcess if PEER_FORK => mailbox == 0,
             Self::PeerProcess => mailbox < PEER_THREAD_SLOTS,
             Self::ExecChild => (0..EXEC_THREADS).any(|i| exec_thread_mailbox(i) == mailbox),
