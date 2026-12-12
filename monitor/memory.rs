@@ -272,7 +272,14 @@ fn context_count(role: Role, ram: &Ram) -> usize {
 // guest entry point. Keep the whole prefix supervisor-only for Linux.
 pub const LINUX_USER_START: usize = if shim_syscalls::WORKER_POOL_512 || shim_syscalls::WORKER_POOL_768 { SIGNAL_ACTIONS + PAGE } else { ENTRY };
 const _: () = assert!(LINUX_USER_START <= super::channel::BASE);
-const LINUX_STACK_BYTES: usize = 128 * 1024;
+// The initial stack grows down within the private low bank. Keep the
+// grant window and a guard page below even the largest requested stack.
+pub(super) const LINUX_STACK_BYTES: usize = super::channel::budget(
+    option_env!("INITIAL_STACK_PAGES"), 32, STACK_TOP / PAGE,
+) * PAGE;
+const _: () = assert!(LINUX_STACK_BYTES >= 128 * 1024 &&
+    STACK_TOP - LINUX_STACK_BYTES >= super::resource_manager_calls::PAGE_WINDOW
+        + (super::resource_manager_calls::PAGE_SLOTS + 1) * PAGE);
 const _: () = assert!(super::channel::TEST_REPORT < super::resource_manager_calls::PAGE_WINDOW ||
     (super::channel::TEST_REPORT >= super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::PAGE_SLOTS * PAGE &&
      super::channel::TEST_REPORT + PAGE <= STACK_TOP - LINUX_STACK_BYTES));

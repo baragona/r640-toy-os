@@ -298,6 +298,12 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_eq!(boot.first_pc(), Some(RAM[i].start(role).0));
             let mut words = [0; stack::STACK_WORDS];
             let sp = RAM[i].start(role).1 as usize;
+            let stack_base = STACK_TOP - memory::LINUX_STACK_BYTES;
+            assert_eq!(ept.permissions(stack_base - PAGE), 0);
+            for page in (stack_base..sp).step_by(PAGE) {
+                assert_eq!(ept.permissions(page), 3);
+                assert_eq!(entry(memory::guest_pte_address(page)) & 7, 7);
+            }
             let low_table = std::array::from_fn(|n| entry(memory::shim_paging::FIRST_USER_TABLE + n * 8));
             assert!(memory::shim_paging::writable_identity_range(
                 &low_table, sp, core::mem::size_of::<launch::InitialStack>()
@@ -320,7 +326,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 entry(memory::guest_pte_address(addr)) & 4 != 0,
                 (addr >= (if role.linux_abi() { memory::LINUX_USER_START } else { ENTRY }) && (!role.linux_abi()
                     || !(memory::EXTRA_STACK_BASE..memory::EXTRA_STACK_END).contains(&addr)
-                        && ((channel::BASE..STACK_TOP - 128 * 1024).contains(&addr)
+                        && ((channel::BASE..STACK_TOP - memory::LINUX_STACK_BYTES).contains(&addr)
                             || ept.permissions(addr) & 1 != 0)))
                     || (role == channel::Role::Kernel
                         && addr >= channel::KERNEL_LIBRARY_BASE
