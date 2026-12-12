@@ -34,6 +34,10 @@ pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Opti
                 Ok(n)
             }
         }
+        // Immutable image bytes can be shared by value. Never grant a writable
+        // alias or turn a shared mapping into a private writable one.
+        9 if d == 1 && c == 1 => ram.map_shared_package(index, f as usize, b as usize),
+        9 if d == 1 => Err(13),
         9 if d & !(0x10 | super::linux_syscalls::MAP_DENYWRITE) == 2 && matches!(c, 1 | 3 | 5) => ram.map_packaged_file(
             index,
             f as usize,

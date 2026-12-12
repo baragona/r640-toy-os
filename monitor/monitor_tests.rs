@@ -1291,6 +1291,18 @@ fn same_packaged_file_index_reads_and_maps_only_the_process_image() {
         let ram = Ram::with_test_image(bank, image.leak());
         let mut ept = Ept::new();
         ept.init(&ram, channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+        let shared = |prot| package::syscall(&ram, &table, 9, [0, PAGE as u64, prot, 1, fd, 0]).unwrap();
+        assert_eq!(shared(3), Err(13));
+        let view = shared(1).unwrap();
+        let mut contents = [0; 6];
+        assert!(ram.read(view, &mut contents[..expected.len()]));
+        assert_eq!(&contents[..expected.len()], expected);
+        assert!(!ram.user_range(view, PAGE, true));
+        assert!(ram.discard(view, PAGE).is_err());
+        ram.change_anonymous(view, PAGE, Some(0)).unwrap();
+        assert_eq!(ram.change_anonymous(view, PAGE, Some(3)), Err(13));
+        ram.change_anonymous(view, PAGE, Some(1)).unwrap();
+        ram.change_anonymous(view, PAGE, None).unwrap();
         let addr = ram.map_packaged_file(0, 0, 0, PAGE, 3, false).unwrap();
         let mut bytes = [0; 6];
         assert!(ram.read(addr, &mut bytes[..expected.len()]));

@@ -32,6 +32,14 @@ impl Write for Window<'_> {
 }
 
 impl Ram {
+    pub fn map_shared_package(&self, index: usize, offset: usize, len: usize) -> Result<usize, i32> {
+        let start = self.map_packaged_file(index, offset, 0, len, 1, false)?;
+        for page in start / PAGE..start / PAGE + len.div_ceil(PAGE) {
+            self.1[page].fetch_or(super::IMMUTABLE, Relaxed);
+        }
+        Ok(start)
+    }
+
     pub fn map_packaged_file(&self, index: usize, offset: usize, addr: usize, len: usize, prot: u8, fixed: bool) -> Result<usize,i32> {
         let data = self.image_files().get(index).ok_or(9)?.1;
         let maps = &self.high().ok_or(12)?.5;

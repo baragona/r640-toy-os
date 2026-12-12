@@ -729,7 +729,7 @@ impl Ram {
         for addr in pages {
             let index = addr / PAGE;
             let flags = self.1[index].load(Relaxed);
-            let perms = if flags & sparse_pages::HIDDEN != 0 { 0 } else { flags & !(ANONYMOUS | CALLBACK_STAGING) };
+            let perms = if flags & sparse_pages::HIDDEN != 0 { 0 } else { flags & !(ANONYMOUS | CALLBACK_STAGING | IMMUTABLE) };
             let file_exec = flags == (ANONYMOUS | EXEC as u8 | READ as u8);
             let pte = match perms {
                 0 => GuestPage::Absent,
@@ -975,7 +975,7 @@ impl Ram {
             || end > self.heap_end()
             || !(addr..end)
                 .step_by(PAGE)
-                .all(|p| self.1[p / PAGE].load(Relaxed) & (ANONYMOUS | EXEC as u8) == ANONYMOUS)
+                .all(|p| self.1[p / PAGE].load(Relaxed) & (ANONYMOUS | EXEC as u8 | IMMUTABLE) == ANONYMOUS)
         {
             return Err(12);
         }
@@ -1016,6 +1016,9 @@ impl Ram {
         {
             return Err(12);
         }
+        if !zero && prot == Some(3) && pages.clone().any(|p| self.1[p / PAGE].load(Relaxed) & IMMUTABLE != 0) {
+            return Err(13);
+        }
         for page in pages.clone() { self.revoke_file_exec(page); }
         if zero {
             for byte in self.backing(addr, end - addr).ok_or(12)? {
@@ -1026,7 +1029,9 @@ impl Ram {
             if zero || prot.is_none() {
                 if let Some(high) = self.high() { high.5.set(page / PAGE, 0); }
             }
+            let immutable = !zero && self.1[page / PAGE].load(Relaxed) & IMMUTABLE != 0;
             self.anon_protection(page, prot.unwrap_or(0));
+            if immutable { self.1[page / PAGE].fetch_or(IMMUTABLE, Relaxed); }
             if prot.is_none() {
                 self.1[page / PAGE].store(0, Relaxed);
             }
@@ -1142,6 +1147,7 @@ pub struct Ept {
     #[cfg(test)]
     shared_bank: Option<&'static shared_anonymous::Mappings>,
 }
+const IMMUTABLE: u8 = 64; // Only on anonymous-backed package mappings.
 const CALLBACK_STAGING: u8 = 16;
 const ANONYMOUS: u8 = 8; // Software ownership bit, never copied into an EPT entry.
 const READ: u64 = 1;
