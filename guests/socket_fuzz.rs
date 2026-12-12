@@ -81,7 +81,7 @@ fn checksums(frame: &mut [u8]) {
 }
 
 // Exercise separate server and client file tables over the actual kernel ABI.
-fn unix_listener_round_trip(service: &mut sockets::Sockets) {
+fn local_listener_round_trip(service: &mut sockets::Sockets) {
     use abi::*;
     let mut address = vec![1, 0];
     address.extend_from_slice(b"/tmp/local-service");
@@ -492,6 +492,43 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     link::SOCKET_CALL[worker_mailbox(2)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]).0, 0);
     assert_eq!(request(service, parent, [CLOSE, reader, 0, 0], &[]).0, 0);
+}
+
+// Private listeners must neither claim the published web port nor alias
+// each other. Exercise addresses and data through the actual socket ABI.
+fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
+    use abi::*;
+    let mut listeners = Vec::new();
+    let mut addresses = Vec::new();
+    let mut any = [0; 16];
+    any[0] = 2;
+    any[4..8].copy_from_slice(&net::LOOPBACK);
+    for _ in 0..12 {
+        let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 0], &[]).0).unwrap();
+        assert_eq!(request(service, 0, [BIND, fd, 0, 16], &any).0, 0);
+        let (rc, addr) = request(service, 0, [GETSOCKNAME, fd, 0, 0], &[]);
+        assert_eq!(rc, 0);
+        assert_eq!(addr.len(), 16);
+        assert_eq!(&addr[4..], &any[4..]);
+        let port = u16::from_be_bytes([addr[2], addr[3]]);
+        assert!(port != 0 && port != sockets::LISTEN_PORT && !addresses.contains(&addr));
+        assert_eq!(request(service, 0, [LISTEN, fd, 1, 0], &[]).0, 0);
+        addresses.push(addr);
+        listeners.push(fd);
+    }
+    let client = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+    assert_eq!(request(service, 0, [CONNECT, client, 0, 16], &addresses[5]).0, 0);
+    assert_eq!(request(service, 0, [SETSOCKOPT, client, 6, 1], &1u32.to_ne_bytes()).0, 0);
+    assert_eq!(request(service, 0, [GETPEERNAME, client, 0, 0], &[]), (0, addresses[5].clone()));
+    let (accepted, peer) = request(service, 0, [ACCEPT, listeners[5], 1, 0], &[]);
+    let accepted = u64::try_from(accepted).unwrap();
+    assert_eq!(request(service, 0, [GETSOCKNAME, client, 0, 0], &[]), (0, peer));
+    assert_eq!(request(service, 0, [WRITE, client, 0, 2], b"hi").0, 2);
+    assert_eq!(request(service, 0, [READ, accepted, 0, 2], &[]), (2, b"hi".to_vec()));
+    assert_eq!(request(service, 0, [WRITE, accepted, 0, 2], b"ok").0, 2);
+    assert_eq!(request(service, 0, [READ, client, 0, 2], &[]), (2, b"ok".to_vec()));
+    for fd in [client, accepted] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
+    listeners
 }
 
 // Keep the accepted request open while dialing both upstreams. The three
@@ -1021,6 +1058,7 @@ fn socket_packets_and_ethernet_frames() {
     }
     if net::LOOPBACK_SERVER {
         use abi::*;
+        let private = private_loopback_listeners(&mut service);
         let fd = request(&mut service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
         let mut address = [0; 16];
         address[..2].copy_from_slice(&2u16.to_ne_bytes());
@@ -1031,6 +1069,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, [BIND, fd, 0, 16], &address).0, 0);
         assert_eq!(request(&mut service, 0, [GETSOCKNAME, fd, 0, 0], &[]), (0, address.to_vec()));
         if link::channel::LOOPBACK_SERVICE { loopback_with_upstreams(&mut service, fd); }
+        for local in private { assert_eq!(request(&mut service, 0, [CLOSE, local, 0, 0], &[]).0, 0); }
         assert_eq!(request(&mut service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
     } else if let Some(ip) = net::STREAM_PEER { granted_byte_stream(&mut service, ip); }
     if link::channel::CONTAINER_PROCESS && !link::channel::SQL_RECOVERY_TEST {
@@ -1080,7 +1119,7 @@ fn socket_packets_and_ethernet_frames() {
     if link::channel::PREFORK {
         console_duplicates_belong_to_each_process(&mut service);
         pipe_can_replace_closed_stderr(&mut service);
-        unix_listener_round_trip(&mut service);
+        local_listener_round_trip(&mut service);
         subprocess_exit_wakes_pipe_poll(&mut service, 0);
         subprocess_exit_wakes_pipe_poll(&mut service, THREAD_SLOTS - 1);
     }

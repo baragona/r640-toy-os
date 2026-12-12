@@ -275,7 +275,7 @@ const OPEN_FILES: usize = if crate::link::channel::CORE_THREADS > 1 || option_en
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::link::channel::PACKAGE_FD);
 // Passenger keeps the spawn journey directories open across its worker handshake.
 const HIGH_HANDLES: usize = if crate::link::channel::CORE_THREADS > 1 { 32 } else if option_env!("CONTAINER_TMPFS_PATH").is_some() { MOUNTED_FILES } else { 0 };
-pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::events::FD_LIMIT..crate::events::FD_LIMIT + HIGH_HANDLES as u64;
+pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::events::SOCKET_END..crate::events::SOCKET_END + HIGH_HANDLES as u64;
 const HANDLE_SLOTS: usize = OPEN_FILES + HIGH_HANDLES + 3; // Standard streams can be redirected to files.
 // The mounted service shares one pool across processes. More inodes do not
 // require more simultaneous open descriptions.
