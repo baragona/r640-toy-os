@@ -1273,7 +1273,7 @@ fn same_packaged_file_index_reads_and_maps_only_the_process_image() {
     static BANKS: [memory::LinuxPages; 2] = [const { memory::LinuxPages::new() }; 2];
     let slots = channel::PackageSlots::new();
     let table = slots.table(0).unwrap();
-    let fd = table.open(0).unwrap();
+    let fd = table.open(0, false).unwrap();
     for (bank, expected) in BANKS.iter().zip([b"first".as_slice(), b"second".as_slice()]) {
         let mut image = vec![("/fixture", expected)];
         image.extend_from_slice(memory::workload::FILES);

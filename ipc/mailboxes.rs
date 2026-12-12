@@ -4,7 +4,7 @@
 // publication counter and acknowledgment for the reverse direction.
 use core::mem::size_of;
 use core::sync::atomic::{
-    AtomicU32, AtomicU64, AtomicU8,
+    AtomicU16, AtomicU32, AtomicU64, AtomicU8,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -377,20 +377,29 @@ pub(crate) const PACKAGE_SLOTS: usize = 8;
 // The final handle is reserved for stdin redirected from an image file.
 const PACKAGE_HANDLES: usize = PACKAGE_SLOTS + 1;
 const PACKAGE_DESCRIPTIONS: usize = PACKAGE_SLOTS * PROCESS_TABLES;
+// One atomic slot publishes the one-based description and descriptor flag
+// together. Zero is vacant. Only the service mutates flags, the monitor
+// copies the whole slot at fork and reads the description for mmap.
+const CLOSE_ON_EXEC: u16 = 1 << 15;
+const _: () = assert!(PACKAGE_DESCRIPTIONS < CLOSE_ON_EXEC as usize);
+fn description(handle: u16) -> Option<usize> {
+    (handle & !CLOSE_ON_EXEC).checked_sub(1).map(usize::from)
+}
+
 pub struct PackageSlots {
-    handles: [[AtomicU8; PACKAGE_HANDLES]; PROCESS_TABLES],
+    handles: [[AtomicU16; PACKAGE_HANDLES]; PROCESS_TABLES],
     descriptions: [AtomicU64; PACKAGE_DESCRIPTIONS],
     references: [AtomicU32; PACKAGE_DESCRIPTIONS],
 }
 #[derive(Clone, Copy)]
 pub struct PackageTable<'a> {
     pool: &'a PackageSlots,
-    handles: &'a [AtomicU8; PACKAGE_HANDLES],
+    handles: &'a [AtomicU16; PACKAGE_HANDLES],
 }
 impl PackageSlots {
     pub const fn new() -> Self {
         Self {
-            handles: [const { [const { AtomicU8::new(0) }; PACKAGE_HANDLES] }; PROCESS_TABLES],
+            handles: [const { [const { AtomicU16::new(0) }; PACKAGE_HANDLES] }; PROCESS_TABLES],
             descriptions: [const { AtomicU64::new(0) }; PACKAGE_DESCRIPTIONS],
             references: [const { AtomicU32::new(0) }; PACKAGE_DESCRIPTIONS],
         }
@@ -406,8 +415,8 @@ impl PackageSlots {
         for (source, target) in parent.handles.iter().zip(child.handles) {
             child.release(target);
             let id = source.load(Acquire);
-            if id != 0 {
-                self.references.get(usize::from(id - 1))?.fetch_add(1, Relaxed);
+            if let Some(index) = description(id) {
+                self.references.get(index)?.fetch_add(1, Relaxed);
                 target.store(id, Release);
             }
         }
@@ -415,14 +424,14 @@ impl PackageSlots {
     }
 }
 impl PackageTable<'_> {
-    fn handle(&self, fd: u64) -> Option<&AtomicU8> {
+    fn handle(&self, fd: u64) -> Option<&AtomicU16> {
         if fd == 0 { return self.handles.last(); }
         self.handles[..PACKAGE_SLOTS].get(fd.checked_sub(PACKAGE_FD)? as usize)
     }
     // Only the serial file service installs or replaces a redirection.
     pub fn redirect_stdin(&self, fd: u64) -> Option<()> {
-        let id = self.handle(fd)?.load(Acquire);
-        let refs = self.pool.references.get(usize::from(id.checked_sub(1)?))?;
+        let id = self.handle(fd)?.load(Acquire) & !CLOSE_ON_EXEC;
+        let refs = self.pool.references.get(description(id)?)?;
         refs.fetch_add(1, Relaxed);
         self.close(0);
         self.handles[PACKAGE_SLOTS].store(id, Release);
@@ -432,13 +441,25 @@ impl PackageTable<'_> {
         for handle in self.handles { self.release(handle); }
     }
     fn slot(&self, fd: u64) -> Option<&AtomicU64> {
-        self.pool.descriptions.get(self.handle(fd)?.load(Acquire).checked_sub(1)? as usize)
+        self.pool.descriptions.get(description(self.handle(fd)?.load(Acquire))?)
     }
-    pub fn open(&self, index: u64) -> Option<u64> {
+    pub fn cloexec(&self, fd: u64) -> Option<bool> {
+        let handle = self.handle(fd)?.load(Acquire);
+        description(handle).map(|_| handle & CLOSE_ON_EXEC != 0)
+    }
+    pub fn set_cloexec(&self, fd: u64, enabled: bool) -> Option<()> {
+        let slot = self.handle(fd)?;
+        let old = slot.load(Acquire);
+        description(old)?;
+        let new = (old & !CLOSE_ON_EXEC) | if enabled { CLOSE_ON_EXEC } else { 0 };
+        slot.compare_exchange(old, new, Release, Relaxed).ok().map(|_| ())
+    }
+    pub fn open(&self, index: u64, cloexec: bool) -> Option<u64> {
         let tag = u64::from(u32::try_from(index.checked_add(1)?).ok()?) << 32;
         let id = self.pool.references.iter().position(|refs| refs.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, Relaxed).is_ok())?;
         self.pool.descriptions[id].store(tag, Release);
-        let fd = self.handles[..PACKAGE_SLOTS].iter().position(|slot| slot.compare_exchange(0, id as u8 + 1, Release, Relaxed).is_ok());
+        let handle = (id as u16 + 1) | if cloexec { CLOSE_ON_EXEC } else { 0 };
+        let fd = self.handles[..PACKAGE_SLOTS].iter().position(|slot| slot.compare_exchange(0, handle, Release, Relaxed).is_ok());
         if fd.is_none() { self.pool.references[id].store(0, Release); }
         fd.map(|i| PACKAGE_FD + i as u64)
     }
@@ -446,9 +467,9 @@ impl PackageTable<'_> {
         let Some(slot) = self.handle(fd) else { return false; };
         self.release(slot)
     }
-    fn release(&self, slot: &AtomicU8) -> bool {
-        let Some(id) = slot.swap(0, core::sync::atomic::Ordering::AcqRel).checked_sub(1) else { return false; };
-        let Some(refs) = self.pool.references.get(id as usize) else { return false; };
+    fn release(&self, slot: &AtomicU16) -> bool {
+        let Some(id) = description(slot.swap(0, core::sync::atomic::Ordering::AcqRel)) else { return false; };
+        let Some(refs) = self.pool.references.get(id) else { return false; };
         refs.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
         true
     }

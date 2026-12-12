@@ -1300,10 +1300,10 @@ impl<'a> Sockets<'a> {
                 n
             }
             FCNTL if packages.lookup(fd).is_some() => {
-                let cloexec = self.descriptors[process].package_flag(fd)?;
+                let cloexec = packages.cloexec(fd)?;
                 match b {
-                    1 => i64::from(*cloexec),
-                    2 if c <= 1 => { *cloexec = c != 0; 0 }
+                    1 => i64::from(cloexec),
+                    2 if c <= 1 => { packages.set_cloexec(fd, c != 0)?; 0 }
                     3 => 0x8000, // O_RDONLY | O_LARGEFILE on x86-64
                     4 if c == 0 => 0, // F_SETFL(O_RDONLY) clears mutable status flags.
                     _ => -22,
@@ -1477,13 +1477,7 @@ impl<'a> Sockets<'a> {
             }
             OPENAT => match process_maps_open(self.process_id(process), fd, body, c)
                 .or_else(|| self.files.package_open(fd, body, c)) {
-                Some(Ok(index)) => match packages.open(index) {
-                    Some(fd) => {
-                        *self.descriptors[process].package_flag(fd)? = c & SOCK_CLOEXEC != 0;
-                        fd as i64
-                    }
-                    None => -24,
-                },
+                Some(Ok(index)) => packages.open(index, c & SOCK_CLOEXEC != 0).map_or(-24, |fd| fd as i64),
                 Some(Err(errno)) => errno,
                 None => self.files.create_temp(fd, body, c, b as u32).unwrap_or_else(|| self.files.open(fd, body, c)),
             },

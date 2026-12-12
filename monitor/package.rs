@@ -55,12 +55,12 @@ mod tests {
     fn close_and_reuse_reset_the_cursor_and_reject_stale_updates() {
         let pool = PackageSlots::new();
         let slots = pool.table(0).unwrap();
-        let fd = slots.open(2).unwrap();
+        let fd = slots.open(2, false).unwrap();
         assert_eq!(slots.advance(fd, 2, 0, 19), Some(()));
         assert_eq!(slots.lookup(fd), Some((2, 19)));
         assert!(slots.close(fd));
         assert!(!slots.close(fd));
-        assert_eq!(slots.open(3), Some(fd));
+        assert_eq!(slots.open(3, false), Some(fd));
         assert_eq!(slots.advance(fd, 2, 19, 1), None);
         assert_eq!(slots.lookup(fd), Some((3, 0)));
     }
@@ -72,7 +72,7 @@ mod tests {
         std::thread::scope(|scope| {
             let shared = &table;
             let workers: Vec<_> = (0..8)
-                .map(|index| scope.spawn(move || shared.open(index as u64).unwrap()))
+                .map(|index| scope.spawn(move || shared.open(index as u64, false).unwrap()))
                 .collect();
             let mut used = [false; 8];
             for (index, worker) in workers.into_iter().enumerate() {
@@ -81,7 +81,7 @@ mod tests {
                 used[slot] = true;
                 assert_eq!(table.lookup(super::super::channel::PACKAGE_FD + slot as u64), Some((index, 0)));
             }
-            assert_eq!(table.open(0), None);
+            assert_eq!(table.open(0, false), None);
         });
     }
 }
@@ -91,14 +91,19 @@ fn fork_keeps_a_shared_cursor_until_both_descriptors_close() {
     let pool = super::channel::PackageSlots::new();
     let parent = pool.table(0).unwrap();
     let child = pool.table(1).unwrap();
-    let fd = parent.open(5).unwrap();
+    let fd = parent.open(5, true).unwrap();
     parent.redirect_stdin(fd).unwrap();
     assert_eq!(parent.lookup(0), Some((5, 0)));
     pool.inherit(0, 1).unwrap();
+    assert_eq!(child.cloexec(fd), Some(true));
+    assert_eq!(child.cloexec(0), Some(false));
+    child.set_cloexec(fd, false).unwrap();
+    assert_eq!(parent.cloexec(fd), Some(true));
+    assert_eq!(child.cloexec(fd), Some(false));
     assert_eq!(child.advance(fd, 5, 0, 4), Some(()));
     assert_eq!(parent.lookup(fd), Some((5, 4)));
     assert!(parent.close(fd));
-    assert_eq!(parent.open(7), Some(fd));
+    assert_eq!(parent.open(7, false), Some(fd));
     assert_eq!(child.lookup(fd), Some((5, 4)));
     assert!(child.close(fd));
     assert_eq!(parent.lookup(fd), Some((7, 0)));

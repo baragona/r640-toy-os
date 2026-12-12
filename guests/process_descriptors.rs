@@ -19,7 +19,6 @@ pub(super) struct Standard {
 pub(super) struct DescriptorTable {
     pub(super) console_aliases: [Option<Slot<u64>>; 8],
     pub(super) stdio: [Option<Standard>; 3],
-    package_cloexec: [bool; PACKAGE_SLOTS],
     // None means absent. Some records FD_CLOEXEC for this process.
     pub(super) listener: Option<bool>,
     pub(super) streams: [Option<bool>; 3],
@@ -29,14 +28,9 @@ impl DescriptorTable {
     pub(super) const INITIAL: Self = Self {
         console_aliases: [None; 8],
         stdio: [Some(Standard { backing: Backing::Console, flags: 0 }); 3],
-        package_cloexec: [false; PACKAGE_SLOTS],
         listener: None,
         streams: [None; 3],
     };
-
-    pub(super) fn package_flag(&mut self, fd: u64) -> Option<&mut bool> {
-        self.package_cloexec.get_mut(fd.checked_sub(PACKAGE_FD)? as usize)
-    }
 
     pub(super) fn close_on_exec(&mut self, packages: PackageTable<'_>, files: &mut Files,
         events: &mut Events<'_>) {
@@ -51,8 +45,8 @@ impl DescriptorTable {
                 self.replace_standard(fd as u64, None, packages, files, events);
             }
         }
-        for (index, flag) in self.package_cloexec.iter_mut().enumerate() {
-            if core::mem::take(flag) { packages.close(PACKAGE_FD + index as u64); }
+        for fd in PACKAGE_FD..PACKAGE_FD + PACKAGE_SLOTS as u64 {
+            if packages.cloexec(fd) == Some(true) { packages.close(fd); }
         }
     }
 
