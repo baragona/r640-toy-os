@@ -191,6 +191,33 @@ pub(super) const GETEGID: u64 = 108;
 pub(super) const GETGROUPS: u64 = 115;
 pub(super) const SETRESUID: u64 = 117;
 pub(super) const SETRESGID: u64 = 119;
+pub(super) const PRCTL: u64 = 157;
+const PR_SET_NO_NEW_PRIVS: u64 = 38;
+const PR_GET_NO_NEW_PRIVS: u64 = 39;
+
+// All images start with the same unprivileged identity. The loader never
+// applies set-ID bits or file capabilities, including across fork and exec.
+pub fn prctl(option: u64, value: u64, third: u64, fourth: u64, fifth: u64) -> i64 {
+    match (option, value, third, fourth, fifth) {
+        (PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) => 0,
+        (PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) => 1,
+        (PR_SET_NO_NEW_PRIVS | PR_GET_NO_NEW_PRIVS, ..) => -22,
+        _ => -38,
+    }
+}
+
+#[test]
+fn no_new_privileges_is_permanent() {
+    assert!(handles_syscall(PRCTL));
+    assert_eq!(prctl(39, 0, 0, 0, 0), 1);
+    assert_eq!(prctl(38, 1, 0, 0, 0), 0);
+    assert_eq!(prctl(38, 0, 0, 0, 0), -22);
+    assert_eq!(prctl(38, 1, 0, 0, 1), -22);
+    assert_eq!(prctl(39, 0, 1, 0, 0), -22);
+    assert_eq!(prctl(39, 0, 0, 0, 0), 1);
+    assert_eq!(prctl(u64::MAX, 0, 0, 0, 0), -38);
+}
+
 pub(super) const GETTID: u64 = 186;
 pub(super) const SET_TID_ADDRESS: u64 = 218;
 

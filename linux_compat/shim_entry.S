@@ -56,9 +56,9 @@ shim_syscall_entry:
     push %r8
     push %r9
     push %r10
-    sub $8, %rsp
+    push %r8  /* Fifth syscall argument occupies the SysV alignment slot. */
     cld
-    /* 5 frame words, 6 saved arguments and the alignment word below RSP0. */
+    /* 5 frame words, 6 saved arguments and the stack argument below RSP0. */
     lea 12*8(%rsp), %r8
     mov %r10, %r9
     mov %rax, %rcx

@@ -132,7 +132,7 @@ fn syscall_spec(nr: u64) -> (Route, u64, Arguments) {
     match nr {
         TIME | GETTIMEOFDAY | CLOCK_GETTIME | CLOCK_GETRES | RT_SIGACTION | RT_SIGPROCMASK
         | GETPID | GETPPID | GETTID | SET_TID_ADDRESS
-        | GETUID | GETGID | GETEUID | GETEGID | GETGROUPS | SETRESUID | SETRESGID => (Shim, nr, Direct),
+        | GETUID | GETGID | GETEUID | GETEGID | GETGROUPS | SETRESUID | SETRESGID | PRCTL => (Shim, nr, Direct),
         READ | WRITE | WRITEV | POLL | EPOLL_CTL | EPOLL_CREATE1 => (Concurrent, nr, Direct),
         SENDTO => (Concurrent, WRITE, ConnectedIo),
         RECVFROM => (Concurrent, READ, ConnectedIo),
@@ -1106,7 +1106,7 @@ mod tests {
 
     #[test]
     fn only_shim_handlers_are_reflected() {
-        let shim = [13, 14, 39, 96, 102, 104, 107, 108, 110, 115, 117, 119, 186, 201, 218, 228, 229];
+        let shim = [13, 14, 39, 96, 102, 104, 107, 108, 110, 115, 117, 119, 157, 186, 201, 218, 228, 229];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
             assert_eq!(route(nr) == Route::Shim, shim.contains(&nr), "syscall {nr}");
         }
