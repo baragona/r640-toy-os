@@ -540,6 +540,18 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
         assert_eq!(request(service, 0, [IOCTL, fd, FIONBIO, 1], &[]).0, 0);
         assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).0, -11);
         assert_eq!(request(service, 0, [FCNTL, fd, 4, 0], &[]).0, 0);
+        if link::channel::LOOPBACK_SERVICE {
+            let web = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+            assert_ne!(fd, web);
+            assert_eq!(request(service, 0, [SETSOCKOPT, web, 1, 2], &1u32.to_ne_bytes()).0, 0);
+            any[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+            any[4..8].fill(0);
+            assert_eq!(request(service, 0, [BIND, web, 0, 16], &any).0, 0);
+            assert_eq!(request(service, 0, [LISTEN, web, 1, 0], &[]).0, 0);
+            assert_eq!(peer.write(b"R"), Ok(1));
+            assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]), (1, vec![b'R']));
+            assert_eq!(request(service, 0, [CLOSE, web, 0, 0], &[]).0, 0);
+        }
         assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
         peer.release();
         peer.rearm();

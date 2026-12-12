@@ -168,6 +168,8 @@ impl Native {
 }
 
 struct Stream {
+    // A socket opened before listen keeps its original number across connect.
+    fd: u64,
     native: Native,
     outgoing: bool,
     client: Option<u64>,
@@ -267,7 +269,8 @@ impl<'a> Sockets<'a> {
             bound_loopback: false,
             native_ready: [0; 3],
             dial_completion_pending: false,
-            streams: core::array::from_fn(|_| Stream {
+            streams: core::array::from_fn(|i| Stream {
+                fd: CLIENT + i as u64,
                 native: Native::Inactive, outgoing: false,
                 client: None,
                 nonblocking: false,
@@ -433,8 +436,8 @@ impl<'a> Sockets<'a> {
         self.descriptors.fill(DescriptorTable::INITIAL);
         self.listener = Listener::Closed;
         self.listener_nonblocking = false;
-        for stream in &mut self.streams {
-            *stream = Stream { native: Native::Inactive, outgoing: false, client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) };
+        for (i, stream) in self.streams.iter_mut().enumerate() {
+            *stream = Stream { fd: CLIENT + i as u64, native: Native::Inactive, outgoing: false, client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) };
         }
         self.waiting.fill(None);
         self.notified.fill(true);
@@ -730,7 +733,7 @@ impl<'a> Sockets<'a> {
             .position(|s| s.client.is_none() && s.tcp.stream_id().is_some())
             .or_else(|| incoming_native.then(|| self.streams[..DIAL_SLOT].iter().position(|s| s.client.is_none() && s.tcp.reusable())).flatten());
         let listener_fd = self.listener_fd;
-        let outbound = (self.listener == Listener::Dialing && fd == listener_fd) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client.is_some());
+        let outbound = (self.listener == Listener::Dialing && fd == listener_fd) || (fd == self.streams[DIAL_SLOT].fd && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
         let process = usize::from(Link::socket_endpoint(self.slot).socket_control().file_table.load(core::sync::atomic::Ordering::Acquire));
         let pool = &Link::socket_endpoint(0).own.packages;
@@ -788,16 +791,19 @@ impl<'a> Sockets<'a> {
         let index = if outbound {
             DIAL_SLOT
         } else {
-            fd.wrapping_sub(CLIENT) as usize
+            self.streams.iter().position(|s| s.fd == fd && s.client.is_some()).unwrap_or(usize::MAX)
         };
         let state = self.streams.get(index)
             .filter(|s| s.client.is_some() && self.descriptors[process].owns(index))
             .map_or(Native::Inactive, |s| s.native);
         let grant = match state { Native::Connected(g) => Some(g), _ => None };
         let native = grant.is_some();
-        let extra = fd == EXTRA_FD && crate::net::SECOND_STREAM_PEER.is_some()
+        let extra = fd == self.streams[EXTRA_SLOT].fd && crate::net::SECOND_STREAM_PEER.is_some()
             && self.streams[EXTRA_SLOT].outgoing;
-        let dial = if extra { EXTRA_SLOT } else { DIAL_SLOT };
+        let file_fd = fd >= crate::files::FILE_FD && fd != listener_fd && !outbound && !extra;
+        let dial = if extra || (SEPARATE_LISTENER && fd == listener_fd && self.streams[DIAL_SLOT].client.is_some()) {
+            EXTRA_SLOT
+        } else { DIAL_SLOT };
         // The shell's mailbox is chosen by its own VMCS group. It cannot use
         // the SSH server's sockets, files, handles or control descriptors.
 
@@ -883,7 +889,7 @@ impl<'a> Sockets<'a> {
             CHMOD => self.files.chmod_path(body, b as u32)
                 .unwrap_or_else(|| self.events.unix_chmod(body, b as u32)),
             BIND | LISTEN | ACCEPT | CLOSE | FCNTL | GETSOCKNAME | SETSOCKOPT
-                if fd == listener_fd && !owns_listener && !is_local && pipe_inode.is_none() => -9,
+                if fd == listener_fd && !outbound && !extra && !owns_listener && !is_local && pipe_inode.is_none() => -9,
             CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,
             NEWFSTATAT if closed && body.is_empty() && c == 0x1000 => -9,
             DUP2 if c & !SOCK_CLOEXEC != 0 || (fd == b && c != 0) => -22,
@@ -1170,6 +1176,7 @@ impl<'a> Sockets<'a> {
                         break 'connect -101;
                     }
                 }
+                if fd == listener_fd && self.streams[dial].client.is_some() { break 'connect -24; }
                 if let Some(route) = route {
                     use crate::link::channel::local_stream::ConnectError;
                     self.streams[dial].native = match route.stream().connect() {
@@ -1190,7 +1197,16 @@ impl<'a> Sockets<'a> {
                 if fd == listener_fd {
                     self.descriptors[process].streams[dial] = self.descriptors[process].listener;
                     self.streams[dial].nonblocking = self.listener_nonblocking;
-                    self.listener = Listener::Dialing;
+                    if SEPARATE_LISTENER && direct {
+                        // Transfer the provisional descriptor to its stream. The
+                        // published port remains available for a later bind.
+                        self.streams[dial].fd = fd;
+                        self.streams[dial].outgoing = true;
+                        Self::release_listener(&mut self.descriptors, &mut self.listener, process);
+                        self.listener_fd = LISTENER;
+                    } else {
+                        self.listener = Listener::Dialing;
+                    }
                 }
                 if direct {
                     break 'connect if matches!(self.streams[dial].native, Native::Connecting(_)) { -115 } else { 0 };
@@ -1397,7 +1413,7 @@ impl<'a> Sockets<'a> {
                 Err(errno) => errno,
             },
             FCNTL => {
-                let flag = if fd >= crate::files::FILE_FD && fd != listener_fd {
+                let flag = if file_fd {
                     self.files.cloexec(fd)
                 } else if fd == listener_fd && self.listener != Listener::Closed {
                     self.descriptors[process].listener.as_mut()
@@ -1477,7 +1493,7 @@ impl<'a> Sockets<'a> {
                 }
                 result.map_or_else(|e| e, |n| n as i64)
             }
-            WRITE if fd >= crate::files::FILE_FD && fd != listener_fd && c == body.len() as u64 => {
+            WRITE if file_fd && c == body.len() as u64 => {
                 self.files.write(fd, body).map_or_else(|e| e, |n| n as i64)
             }
             READLINK => self.files.readlink(body),
@@ -1531,8 +1547,8 @@ impl<'a> Sockets<'a> {
             }
             CLOSE if (crate::link::channel::PACKAGE_FD..crate::events::BASE).contains(&fd) =>
                 if packages.close(fd) { 0 } else { -9 },
-            CLOSE if fd >= crate::files::FILE_FD && fd != listener_fd => self.files.close(fd),
-            READ if fd >= crate::files::FILE_FD && fd != listener_fd => {
+            CLOSE if file_fd => self.files.close(fd),
+            READ if file_fd => {
                 match self
                     .files
                     .read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)])
@@ -1588,6 +1604,7 @@ impl<'a> Sockets<'a> {
                 && self.streams[EXTRA_SLOT].client.is_none() && self.events.private_port(EXTRA_FD).is_none() && self.streams[EXTRA_SLOT].tcp.reusable() => {
                 self.events.forget(EXTRA_FD);
                 let stream = &mut self.streams[EXTRA_SLOT];
+                stream.fd = EXTRA_FD;
                 stream.outgoing = true;
                 stream.client = Some(0);
                 stream.nonblocking = b & SOCK_NONBLOCK != 0;
@@ -1596,6 +1613,7 @@ impl<'a> Sockets<'a> {
             }
             SOCKET if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() && self.events.private_port(DIAL_FD).is_none() => {
                 let stream = &mut self.streams[DIAL_SLOT];
+                stream.fd = DIAL_FD;
                 stream.tcp = Server::new(0);
                 stream.client = Some(0);
                 stream.nonblocking = b & SOCK_NONBLOCK != 0;
@@ -1604,8 +1622,9 @@ impl<'a> Sockets<'a> {
             }
             SOCKET if self.listener != Listener::Closed => -24,
             SOCKET => 'open: {
-                let listener_fd = if self.events.private_port(LISTENER).is_some() {
-                    let Some(fd) = self.events.free_socket_number() else { break 'open -24; };
+                let occupied = |fd| self.streams.iter().any(|s| s.client.is_some() && s.fd == fd);
+                let listener_fd = if self.events.private_port(LISTENER).is_some() || occupied(LISTENER) {
+                    let Some(fd) = self.events.free_socket_number(occupied) else { break 'open -24; };
                     fd
                 } else if self.events.kind(LISTENER) == EventKind::Local { break 'open -24; }
                 else { LISTENER };
@@ -1650,6 +1669,7 @@ impl<'a> Sockets<'a> {
                     return self.wait_or_again(self.listener_nonblocking);
                 };
                 let stream = &mut self.streams[i];
+                stream.fd = CLIENT + i as u64;
                 if incoming_native && stream.tcp.stream_id().is_none() && INBOUND.stream().accept() {
                     stream.native = Native::Connected(INBOUND);
                     stream.client = Some(1);

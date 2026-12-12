@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 
-use super::{Stream, CLIENT, SOCK_CLOEXEC};
+use super::{Stream, SOCK_CLOEXEC};
 use crate::link::channel::PackageTable;
 use crate::{events::Events, files::Files};
 use crate::descriptors::{Close, DescriptorPool, Slot};
@@ -63,7 +63,7 @@ impl DescriptorTable {
     }
 
     pub(super) fn stream<'s>(&self, streams: &'s [Stream], fd: u64) -> Option<&'s Stream> {
-        let index = fd.checked_sub(CLIENT)? as usize;
+        let index = streams.iter().position(|s| s.fd == fd && s.client.is_some())?;
         streams.get(index).filter(|s| self.owns(index) && s.client.is_some())
     }
 

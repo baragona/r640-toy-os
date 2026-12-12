@@ -301,8 +301,8 @@ impl<'a> Events<'a> {
             LocalAddress::Path(_) => None,
         }
     }
-    pub fn free_socket_number(&self) -> Option<u64> {
-        (FD_LIMIT..SOCKET_END).find(|&fd| self.index(fd).is_none())
+    pub fn free_socket_number(&self, occupied: impl Fn(u64) -> bool) -> Option<u64> {
+        (FD_LIMIT..SOCKET_END).find(|&fd| !occupied(fd) && self.index(fd).is_none())
     }
     // A local port is scoped to this service VM. No network grant or path
     // entry is involved. Reserve the published port even if it is ephemeral.
