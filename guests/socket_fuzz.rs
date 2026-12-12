@@ -436,6 +436,21 @@ fn daemon_can_redirect_its_standard_streams(service: &mut sockets::Sockets) {
     for target in [0, 1] {
         assert_eq!(request(service, slot, [DUP2, null as u64, target, 0], &[]).0, target as i64);
     }
+    // Replace a file with a pipe and back. Failed replacement must leave
+    // the writer usable. Successful replacement drops its final reference.
+    let (result, pair) = request(service, slot, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(result, 0);
+    let reader = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    assert_eq!(request(service, slot, [DUP2, writer, 1, SOCK_CLOEXEC], &[]).0, 1);
+    assert_eq!(request(service, slot, [CLOSE, writer, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, slot, [DUP2, u64::MAX, 1, 0], &[]).0, -9);
+    assert_eq!(request(service, slot, [WRITE, 1, 0, 2], b"ok").0, 2);
+    assert_eq!(request(service, slot, [READ, reader, 0, 2], &[]), (2, b"ok".to_vec()));
+    assert_eq!(request(service, slot, [DUP2, null as u64, 1, 0], &[]).0, 1);
+    assert_eq!(request(service, slot, [FCNTL, 1, 1, 0], &[]).0, 0);
+    assert_eq!(request(service, slot, [READ, reader, 0, 2], &[]).0, 0);
+    assert_eq!(request(service, slot, [CLOSE, reader, 0, 0], &[]).0, 0);
     assert_eq!(request(service, slot, [CLOSE, null as u64, 0, 0], &[]).0, 0);
     assert_eq!(request(service, slot, [READ, 0, 0, 4], &[]).0, 0);
     assert_eq!(request(service, slot, [WRITE, 1, 0, 4], b"test").0, 4);

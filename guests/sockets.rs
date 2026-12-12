@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #[path = "kernel_requests.rs"]
 mod abi;
+#[path = "process_descriptors.rs"]
+mod process_descriptors;
+use process_descriptors::{Backing, DescriptorTable, Standard};
 use super::{link::Link, tcp::Server};
 use crate::descriptors::{Fork, Slot};
 use crate::link::channel::{Received, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
@@ -146,35 +149,6 @@ impl Grant {
 }
 
 // Copied on fork. Connection state stays shared, descriptor flags do not.
-#[derive(Clone, Copy)]
-struct DescriptorTable {
-    console_aliases: [Option<Slot<u64>>; 8],
-    stdio: [Option<u64>; 3],
-    package_cloexec: u8,
-    // None means absent. Some records FD_CLOEXEC for this process.
-    listener: Option<bool>,
-    streams: [Option<bool>; 3],
-}
-
-impl DescriptorTable {
-    const INITIAL: Self = Self {
-        console_aliases: [None; 8],
-        stdio: [Some(0); 3],
-        package_cloexec: 0,
-        listener: None,
-        streams: [None; 3],
-    };
-
-    fn stream<'s>(&self, streams: &'s [Stream], fd: u64) -> Option<&'s Stream> {
-        let index = fd.checked_sub(CLIENT)? as usize;
-        streams.get(index).filter(|s| self.owns(index) && s.client.is_some())
-    }
-
-    fn owns(&self, index: usize) -> bool {
-        self.streams.get(index).is_some_and(Option::is_some)
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 enum Native {
     #[default]
@@ -446,31 +420,12 @@ impl<'a> Sockets<'a> {
     }
 
     fn close_on_exec(&mut self, process: usize) -> Option<()> {
-        let pool = &Link::socket_endpoint(0).own.packages;
-        for alias in &mut self.descriptors[process].console_aliases {
-            if alias.is_some_and(|slot| slot.cloexec) { *alias = None; }
-        }
+        let packages = Link::socket_endpoint(0).own.packages.table(process)?;
         self.events.close_on_exec(process)?;
-        for flag in &mut self.descriptors[process].streams {
-            if *flag == Some(true) { *flag = None; }
-        }
         self.files.select_process(process)?;
-        for fd in 0..3 {
-            if self.descriptors[process].stdio[fd].is_some_and(|flags| flags & SOCK_CLOEXEC != 0) {
-                pool.table(process)?.close(fd as u64);
-                self.files.close(fd as u64);
-                self.events.select_process(process)?;
-                self.events.close(fd as u64);
-                self.descriptors[process].stdio[fd] = None;
-            }
-        }
+        self.events.select_process(process)?;
         self.files.close_on_exec();
-        for bit in 0..8 {
-            if self.descriptors[process].package_cloexec & (1 << bit) != 0 {
-                pool.table(process)?.close(crate::link::channel::PACKAGE_FD + bit);
-            }
-        }
-        self.descriptors[process].package_cloexec = 0;
+        self.descriptors[process].close_on_exec(packages, &mut self.files, &mut self.events);
         if self.descriptors[process].listener == Some(true) {
             Self::release_listener(&mut self.descriptors, &mut self.listener, process);
         }
@@ -789,6 +744,7 @@ impl<'a> Sockets<'a> {
         } else { None };
         let standard = self.descriptors[process].stdio.get(fd as usize);
         let closed = standard.is_some_and(Option::is_none);
+        let standard_file = matches!(standard, Some(Some(Standard { backing: Backing::File, .. })));
         let alias_index = fd.wrapping_sub(CONSOLE_ALIAS_BASE) as usize;
         let alias = self.descriptors[process].console_aliases.get(alias_index).copied().flatten();
         // Duplicates share stream state. FD_CLOEXEC and close are descriptor-local.
@@ -912,28 +868,24 @@ impl<'a> Sockets<'a> {
                 let worker = (0..crate::link::channel::WORKER_VMS)
                     .any(|w| crate::link::channel::worker_table(w) == process);
                 let mut flags = c;
-                if unix || (pipe && (b < 3 || (worker && matches!(b, LISTENER | CLIENT)))) {
+                let backing = if unix || (pipe && (b < 3 || (worker && matches!(b, LISTENER | CLIENT)))) {
                     let result = self.events.duplicate_at(fd, b, c != 0);
                     if result < 0 || fd == b { break 'duplicate result; }
                     if b == LISTENER { Self::release_listener(&mut self.descriptors, &mut self.listener, process); }
                     if b == CLIENT { self.descriptors[process].streams[0] = None; }
                     if b >= 3 { break 'duplicate result; }
-                    packages.close(b);
-                    self.files.close(b);
+                    Backing::Event
                 } else if !shell && b == 0 && packages.redirect_stdin(fd).is_some() {
-                    self.files.close(0);
-                    self.events.close(0);
+                    Backing::Package
                 } else if !shell && b < 3 && self.files.status_flags(fd).is_some() {
                     self.files.redirect_standard(fd, b)?;
-                    packages.close(b);
-                    self.events.close(b);
                     flags |= u64::from(self.files.status_flags(b)?) & !SOCK_CLOEXEC;
+                    Backing::File
                 } else if b < 3 && alias.is_some_and(|slot| slot.description == b) {
-                    packages.close(b);
-                    self.events.close(b);
-                    self.files.close(b);
-                } else { break 'duplicate -9; }
-                self.descriptors[process].stdio[b as usize] = Some(flags);
+                    Backing::Console
+                } else { break 'duplicate -9; };
+                self.descriptors[process].replace_standard(b, Some(Standard { backing, flags }),
+                    packages, &mut self.files, &mut self.events);
                 b as i64
             }
             OPENAT | FCNTL if pipe_copy.is_some() => {
@@ -949,7 +901,10 @@ impl<'a> Sockets<'a> {
                 else if let Some(target) = target {
                     let result = self.events.duplicate_at(source, target, cloexec);
                     if result >= 0 && target < 3 {
-                        self.descriptors[process].stdio[target as usize] = Some(if cloexec { SOCK_CLOEXEC } else { 0 });
+                        let flags = if cloexec { SOCK_CLOEXEC } else { 0 };
+                        self.descriptors[process].replace_standard(target,
+                            Some(Standard { backing: Backing::Event, flags }), packages,
+                            &mut self.files, &mut self.events);
                     }
                     result
                 } else { -24 }
@@ -970,18 +925,15 @@ impl<'a> Sockets<'a> {
                     n
                 }
             }
-            READ if standard.is_some() && self.files.status_flags(fd).is_some() =>
+            READ if standard_file =>
                 match self.files.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]) {
                     Ok(n) => { copied = n; n as i64 }
                     Err(errno) => errno,
                 },
-            WRITE if standard.is_some() && self.files.status_flags(fd).is_some() && c == body.len() as u64 =>
+            WRITE if standard_file && c == body.len() as u64 =>
                 self.files.write(fd, body).map_or_else(|e| e, |n| n as i64),
             CLOSE if standard.is_some() => {
-                packages.close(fd);
-                self.files.close(fd);
-                self.events.close(fd);
-                self.descriptors[process].stdio[fd as usize] = None;
+                self.descriptors[process].replace_standard(fd, None, packages, &mut self.files, &mut self.events);
                 0
             }
             GETPEERNAME | GETSOCKNAME if inetd_fd && self.streams[0].client.is_none() => {
@@ -1289,7 +1241,7 @@ impl<'a> Sockets<'a> {
             }
             FCNTL if fd <= 2 && self.descriptors[process].stdio[fd as usize].is_none() => -9,
             FCNTL if fd <= 2 => {
-                let flags = self.descriptors[process].stdio[fd as usize].as_mut()?;
+                let flags = &mut self.descriptors[process].stdio[fd as usize].as_mut()?.flags;
                 match b {
                     1 => i64::from(*flags & SOCK_CLOEXEC != 0),
                     2 => {
@@ -1348,13 +1300,10 @@ impl<'a> Sockets<'a> {
                 n
             }
             FCNTL if packages.lookup(fd).is_some() => {
-                let bit = 1u8 << (fd - crate::link::channel::PACKAGE_FD);
+                let cloexec = self.descriptors[process].package_flag(fd)?;
                 match b {
-                    1 => i64::from(self.descriptors[process].package_cloexec & bit != 0),
-                    2 if c <= 1 => {
-                        self.descriptors[process].package_cloexec = (self.descriptors[process].package_cloexec & !bit) | (c as u8 * bit);
-                        0
-                    }
+                    1 => i64::from(*cloexec),
+                    2 if c <= 1 => { *cloexec = c != 0; 0 }
                     3 => 0x8000, // O_RDONLY | O_LARGEFILE on x86-64
                     4 if c == 0 => 0, // F_SETFL(O_RDONLY) clears mutable status flags.
                     _ => -22,
@@ -1528,15 +1477,13 @@ impl<'a> Sockets<'a> {
             }
             OPENAT => match process_maps_open(self.process_id(process), fd, body, c)
                 .or_else(|| self.files.package_open(fd, body, c)) {
-                Some(Ok(index)) => packages.open(index).map_or(-24, |fd| {
-                    let bit = 1u8 << (fd - crate::link::channel::PACKAGE_FD);
-                    if c & 0x80000 != 0 {
-                        self.descriptors[process].package_cloexec |= bit;
-                    } else {
-                        self.descriptors[process].package_cloexec &= !bit;
+                Some(Ok(index)) => match packages.open(index) {
+                    Some(fd) => {
+                        *self.descriptors[process].package_flag(fd)? = c & SOCK_CLOEXEC != 0;
+                        fd as i64
                     }
-                    fd as i64
-                }),
+                    None => -24,
+                },
                 Some(Err(errno)) => errno,
                 None => self.files.create_temp(fd, body, c, b as u32).unwrap_or_else(|| self.files.open(fd, body, c)),
             },

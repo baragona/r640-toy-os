@@ -373,7 +373,7 @@ impl Direction {
 // descriptor also resets its offset. The monitor checks the manifest on use.
 pub const PROC_MAPS_INDEX: usize = u32::MAX as usize - 1;
 pub const PACKAGE_FD: u64 = 24;
-const PACKAGE_SLOTS: usize = 8;
+pub(crate) const PACKAGE_SLOTS: usize = 8;
 // The final handle is reserved for stdin redirected from an image file.
 const PACKAGE_HANDLES: usize = PACKAGE_SLOTS + 1;
 const PACKAGE_DESCRIPTIONS: usize = PACKAGE_SLOTS * PROCESS_TABLES;
