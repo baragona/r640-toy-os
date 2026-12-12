@@ -205,7 +205,7 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(abi::RESUME + 2, 0).eax, 0);
     }
     let mut second_container = None;
-    let mut copy_container = None;
+    let mut fourth_container = None;
     let mut stop_primary = false;
     for bank in 0..crate::link::channel::ADDITIONAL_PROCESSES {
         use crate::link::channel;
@@ -220,15 +220,17 @@ pub fn run() -> ! {
         if bank == 0 {
             second_container = Some((owner, process));
         } else {
-            copy_container = Some(owner);
-            let signal = control_grant(process - 2, false, channel::LISTENER_READY_SIGNAL);
-            assert_eq!(__cpuid_count(abi::GRANT + namespace(kernel), signal).eax, 0);
+            fourth_container = Some((owner, process));
+            let (service, client) = if channel::PAIR_COPY { (kernel, process - 2) } else { (1, process) };
+            let signal = control_grant(client, false, channel::LISTENER_READY_SIGNAL);
+            assert_eq!(__cpuid_count(abi::GRANT + namespace(service), signal).eax, 0);
         }
         assert_eq!(__cpuid_count(abi::ATTACH_SERVICE_VM + owner, namespace(kernel)).eax, 0);
         reserve_bank(process);
         create_suspended(kernel as u8, boot::MAIN, false);
-        create_suspended(process as u8, if bank == 0 { boot::EXEC } else { boot::MAIN },
-            bank == 0 && channel::PAIR_COPY);
+        let replica = bank == 1 && channel::PAIR_COPY;
+        let parked = if bank == 0 { channel::PAIR_COPY } else { channel::LOOPBACK_SERVICE };
+        create_suspended(process as u8, if replica { boot::MAIN } else { boot::EXEC }, parked);
         for slot in 0..channel::SECOND_ENDPOINTS {
             grant_reply((channel::SECOND_MAILBOX_BASE + bank * channel::THREAD_SLOTS + slot) as u32, process, 0);
         }
@@ -342,9 +344,11 @@ pub fn run() -> ! {
         if stop_primary {
             stop_primary = __cpuid_count(abi::STOP_CONTAINER + container, 0).eax != 0;
         }
-        if let Some(owner) = copy_container {
-            if second_container.is_none() && __cpuid_count(abi::STOP_CONTAINER + owner, 0).eax == 0 {
-                copy_container = None;
+        if let Some((owner, process)) = fourth_container {
+            let finished = if crate::link::channel::PAIR_COPY { second_container.is_none() }
+                else { __cpuid_count(abi::REMAINING_COUNT + process, 0).eax == 0 };
+            if finished && __cpuid_count(abi::STOP_CONTAINER + owner, 0).eax == 0 {
+                fourth_container = None;
             }
         }
         if writer_held && __cpuid_count(abi::REMAINING_COUNT + 4, 0).eax == 0

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
+FROM scratch AS loopback-payload
 FROM scratch AS second-payload
 FROM scratch AS peer-payload
 FROM scratch AS linux-payload
@@ -46,6 +47,7 @@ ARG PEER_IPV4
 ARG WORKLOAD_NETWORK=lan
 ARG PRIVATE_STREAM=0
 ARG SHARED_LOOPBACK=0
+ARG LOOPBACK_EXECUTABLE
 ARG LINUX_LISTEN_PORT=8080
 ARG PEER_LISTEN_PORT
 ARG LINUX_BIND=10.0.2.15
@@ -64,7 +66,7 @@ ARG TOY_GATEWAY=0x0a000202
 ARG TOY_IPV4=0x0a00020f
 ENV SHIM_IMAGE=/tmp/linux/shim.bin
 ENV RUSTFLAGS="-C link-arg=/timestamp:0"
-RUN --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
+RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     export CONTAINER_EXEC_REQUEST=/tmp/container-exec-request WORKLOAD_FILES=/tmp/workload-files.rs && python3 workloads/embed_workload_files.py /tmp/extra-linux "$WORKLOAD_FILES" "$LINUX_EXECUTABLE" && \
     peer_test= && if [ -n "$PEER_EXECUTABLE" ]; then \
         test "$PEER_EXECUTABLE" = "$(basename -- "$PEER_EXECUTABLE")" && \
@@ -78,6 +80,12 @@ RUN --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-pay
         env -u CONTAINER_EXEC_REQUEST -u LINUX_EXEC_CHILD IMAGE_LAUNCH_REQUEST=/tmp/second-launch python3 workloads/embed_workload_files.py /tmp/second-payload /tmp/second-files.rs "$SECOND_STREAM_EXECUTABLE" && \
         export SECOND_STREAM_IMAGE_FILES=/tmp/second-files.rs SECOND_STREAM_PROGRAM="/tmp/second-payload/$SECOND_STREAM_EXECUTABLE" && peer_test="$peer_test --cfg=second_stream_test"; \
     fi && \
+    if [ -n "$LOOPBACK_EXECUTABLE" ]; then \
+        test "$LOOPBACK_EXECUTABLE" = "$(basename -- "$LOOPBACK_EXECUTABLE")" && \
+        test -f "/tmp/loopback-payload/$LOOPBACK_EXECUTABLE" && \
+        env -u CONTAINER_EXEC_REQUEST -u LINUX_EXEC_CHILD IMAGE_LAUNCH_REQUEST=/tmp/loopback-launch python3 workloads/embed_workload_files.py /tmp/loopback-payload /tmp/loopback-files.rs "$LOOPBACK_EXECUTABLE" && \
+        export LOOPBACK_IMAGE_FILES=/tmp/loopback-files.rs LOOPBACK_PROGRAM="/tmp/loopback-payload/$LOOPBACK_EXECUTABLE"; \
+    fi && \
     export TLS_IDENTITY=/dev/null TLS_CA=/dev/null && \
     case "$LINUX_MODE" in tls-server) export TLS_IDENTITY=/run/secrets/tls_identity && test -s "$TLS_IDENTITY";; tls-client*) export TLS_CA=/run/secrets/tls_ca && test -s "$TLS_CA";; esac && \
     export SHELL_ELF=/tmp/shell.elf AUTHORIZED_KEYS=/tmp/authorized_keys && touch "$SHELL_ELF" "$AUTHORIZED_KEYS" && \
@@ -88,7 +96,7 @@ RUN --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-pay
     linux_compat/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guests/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     for socket_mode in httpd dropbearmulti; do \
-        env -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
+        env -u LOOPBACK_IMAGE_FILES -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
     if [ "$LINUX_MODE" = container ]; then \
         for client in 0 $(if [ "$SHARED_LOOPBACK" = 1 ]; then echo 1; fi); do \

@@ -23,6 +23,7 @@ impl EthernetPair {
 pub enum EthernetEnd { First, Second }
 pub struct MailboxBank {
     ethernet: Option<(&'static EthernetPair, EthernetEnd)>,
+    loopback: Option<&'static EthernetPair>,
     second_stream: Option<&'static EthernetPair>,
     pages: [Mailbox; MAILBOX_COUNT],
     clock_slots: AtomicUsize,
@@ -31,15 +32,21 @@ static DEPLOYMENT_ETHERNET: EthernetPair = EthernetPair::new();
 pub(super) static PEER_MAILBOXES: MailboxBank = MailboxBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::Second);
 static SECOND_LINK: EthernetPair = EthernetPair::new();
 pub(super) static SECOND_MAILBOXES: MailboxBank = MailboxBank::with_ethernet(&SECOND_LINK, EthernetEnd::Second);
-pub(super) static COPY_MAILBOXES: MailboxBank = MailboxBank::with_ethernet(&SECOND_LINK, EthernetEnd::First);
+static LOOPBACK_LINK: EthernetPair = EthernetPair::new();
+pub(super) static FOURTH_MAILBOXES: MailboxBank = if super::channel::LOOPBACK_SERVICE {
+    MailboxBank::with_ethernet(&LOOPBACK_LINK, EthernetEnd::Second)
+} else { MailboxBank::with_ethernet(&SECOND_LINK, EthernetEnd::First) };
 pub(super) static PRIMARY_MAILBOXES: MailboxBank = if super::channel::SECOND_SERVICE && !super::channel::PAIR_COPY {
-    MailboxBank::with_streams(&DEPLOYMENT_ETHERNET, &SECOND_LINK)
+    MailboxBank {
+        loopback: if super::channel::LOOPBACK_SERVICE { Some(&LOOPBACK_LINK) } else { None },
+        ..MailboxBank::with_streams(&DEPLOYMENT_ETHERNET, &SECOND_LINK)
+    }
 } else if super::channel::PRIVATE_ETHERNET {
     MailboxBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::First)
 } else { MailboxBank::new() };
 
 impl MailboxBank {
-    pub const fn new() -> Self { Self { ethernet: None, second_stream: None, pages: [const { Mailbox::empty() }; MAILBOX_COUNT], clock_slots: AtomicUsize::new(0) } }
+    pub const fn new() -> Self { Self { ethernet: None, loopback: None, second_stream: None, pages: [const { Mailbox::empty() }; MAILBOX_COUNT], clock_slots: AtomicUsize::new(0) } }
 
     pub const fn with_ethernet(pair: &'static EthernetPair, end: EthernetEnd) -> Self {
         Self { ethernet: Some((pair, end)), ..Self::new() }
@@ -53,7 +60,7 @@ impl MailboxBank {
 
     /// Translate a manager mailbox number only within the receiving container's grant.
     pub fn reply_slot(&self, mailbox: usize) -> Option<usize> {
-        if super::channel::PAIR_COPY && core::ptr::eq(self, &COPY_MAILBOXES) {
+        if super::channel::FOURTH_SERVICE && core::ptr::eq(self, &FOURTH_MAILBOXES) {
             mailbox.checked_sub(super::channel::SECOND_MAILBOX_BASE + super::channel::THREAD_SLOTS)
                 .filter(|&slot| slot < super::channel::THREAD_SLOTS)
         } else if core::ptr::eq(self, &SECOND_MAILBOXES) {
@@ -68,7 +75,7 @@ impl MailboxBank {
     }
 
     pub fn close_ethernet(&self) {
-        if let Some(pair) = self.second_stream {
+        for pair in [self.second_stream, self.loopback].into_iter().flatten() {
             pair.0[0].writer_closed.store(1, core::sync::atomic::Ordering::Release);
         }
         if let Some((pair, end)) = self.ethernet {
@@ -77,10 +84,17 @@ impl MailboxBank {
     }
 
     fn guest_page(&self, role: Role, direction: Direction, slot: usize) -> Option<&Mailbox> {
-        if let Some(pair) = self.second_stream {
-            if role == Role::Kernel && matches!(direction, Direction::WebRequest | Direction::WebResponse) {
+        // Private kernels never use the demo app/web protocol. Only the primary
+        // kernel can substitute granted streams at these virtual addresses.
+        if role == Role::Kernel {
+            let grant = match direction {
+                Direction::Request | Direction::Response => self.loopback,
+                Direction::WebRequest | Direction::WebResponse => self.second_stream,
+                _ => None,
+            };
+            if let Some(pair) = grant {
                 if slot != 0 { return None; }
-                return pair.0.get(matches!(direction, Direction::WebResponse) as usize);
+                return pair.0.get(matches!(direction, Direction::Response | Direction::WebResponse) as usize);
             }
         }
         if let Some((pair, end)) = self.ethernet {
@@ -1673,15 +1687,32 @@ mod private_ethernet_tests {
     }
 
     #[test]
+    fn loopback_and_upstreams_have_disjoint_page_pairs() {
+        if !super::super::channel::LOOPBACK_SERVICE { return; }
+        use Direction::*;
+        let mut pages = Vec::new();
+        for (dir, remote) in [(Tx, &PEER_MAILBOXES), (WebRequest, &SECOND_MAILBOXES), (Request, &FOURTH_MAILBOXES)] {
+            for (local, peer) in [(dir, Rx), (dir.reverse(), Tx)] {
+                let page = PRIMARY_MAILBOXES.guest_page(Role::Kernel, local, 0).unwrap();
+                assert!(core::ptr::eq(page, remote.guest_page(Role::Kernel, peer, 0).unwrap()));
+                assert!(!pages.contains(&core::ptr::from_ref(page)));
+                pages.push(core::ptr::from_ref(page));
+                assert!(PRIMARY_MAILBOXES.guest_page(Role::Kernel, local, 1).is_none());
+                assert!(!core::ptr::eq(page, PRIMARY_MAILBOXES.guest_page(Role::Linux, local, 0).unwrap()));
+            }
+        }
+    }
+
+    #[test]
     fn replicated_services_only_share_pages_with_their_own_partner() {
         if !super::super::channel::PAIR_COPY { return; }
         let page = |bank: &'static MailboxBank, dir| bank.guest_page(Role::Kernel, dir, 0).unwrap();
         for dir in [Direction::Tx, Direction::Rx] {
             let a = page(&PRIMARY_MAILBOXES, dir);
-            let b = page(&COPY_MAILBOXES, dir);
+            let b = page(&FOURTH_MAILBOXES, dir);
             assert!(core::ptr::eq(a, page(&PEER_MAILBOXES, dir.reverse())));
             assert!(core::ptr::eq(b, page(&SECOND_MAILBOXES, dir.reverse())));
-            for bank in [&COPY_MAILBOXES, &SECOND_MAILBOXES] {
+            for bank in [&FOURTH_MAILBOXES, &SECOND_MAILBOXES] {
                 for other in [Direction::Tx, Direction::Rx, Direction::WebRequest, Direction::WebResponse] {
                     assert!(!core::ptr::eq(a, page(bank, other)));
                     assert!(!core::ptr::eq(b, page(&PRIMARY_MAILBOXES, other)));

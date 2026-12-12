@@ -71,8 +71,7 @@ With a private stream pair, set `SHARED_LOOPBACK=1` and
 `127.0.0.1:80`. The primary can bind loopback or the wildcard address.
 The peer sees a loopback source address. Other loopback ports stay local
 to each container. Each still has its own filesystem and service kernel.
-This grant supports one live connection at a time. It currently occupies
-the first stream, so it cannot yet be combined with two upstream services.
+Each grant supports one live connection at a time.
 
 ### Two upstream services
 
@@ -92,6 +91,22 @@ stream pages. The second service starts independently. The startup wait
 still tracks only the first peer, so clients must tolerate the second
 listener taking longer. Process exit retires the associated service.
 This does not return the memory bank or VMCS slots for reuse.
+
+### Serve loopback while using two upstreams
+
+Start with the two upstreams above. Supply a fourth image as the
+`loopback-payload` build context. Set `LOOPBACK_EXECUTABLE` to its
+packaged executable basename and `SHARED_LOOPBACK=1`. Use
+`CONTAINER_WAIT_FOR_PEER=1` or `CONTAINER_START_TOGETHER=1`, with no exec
+request. Leave `PRIVATE_PAIR_COPY` and `CONTAINER_EXEC_AFTER_LISTEN` off.
+
+The manager parks the fourth process until the primary listens. Its
+service kernel sees only the primary's loopback listener. The primary
+can accept a request and keep one outgoing connection to each upstream
+open. Each connection uses two pages, one writer per page. The primary
+kernel uses the unused demo app pages for loopback, leaving the two
+upstream links independent. When the loopback client exits, its service
+retires and the upstream services stay available.
 
 ### Two independent deployments
 

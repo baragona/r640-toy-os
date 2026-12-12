@@ -119,7 +119,10 @@ pub const SECOND_SERVICE: bool = matches!(option_env!("SECOND_STREAM_IMAGE_FILES
 pub const SECOND_ENDPOINTS: usize = if SECOND_SERVICE { THREAD_SLOTS } else { 0 };
 pub const PAIR_COPY: bool = matches!(option_env!("PRIVATE_PAIR_COPY"), Some(mode) if matches!(mode.as_bytes(), b"1"));
 const _: () = assert!(!PAIR_COPY || SECOND_SERVICE && WORKER_VMS == 0);
-pub const ADDITIONAL_PROCESSES: usize = SECOND_SERVICE as usize + PAIR_COPY as usize;
+pub const LOOPBACK_SERVICE: bool = matches!(option_env!("LOOPBACK_IMAGE_FILES"), Some(path) if !path.is_empty());
+const _: () = assert!(!LOOPBACK_SERVICE || SECOND_SERVICE && !PAIR_COPY);
+pub const FOURTH_SERVICE: bool = PAIR_COPY || LOOPBACK_SERVICE;
+pub const ADDITIONAL_PROCESSES: usize = SECOND_SERVICE as usize + FOURTH_SERVICE as usize;
 pub const ADDITIONAL_ENDPOINTS: usize = ADDITIONAL_PROCESSES * THREAD_SLOTS;
 pub const SECOND_MAILBOX_BASE: usize = 2 * SOCKET_ENDPOINTS;
 const _: () = assert!(!SECOND_SERVICE || PRIVATE_ETHERNET && CONTAINER_PROCESS && WORKER_VCPUS == 1);

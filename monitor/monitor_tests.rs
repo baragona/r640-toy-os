@@ -1023,8 +1023,7 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
 #[test]
 fn peer_kernel_writable_segments_have_private_backing() {
     static MAIN: Ram = Ram::new();
-    static SECOND_BANK: memory::MailboxBank = memory::MailboxBank::new();
-    static PEER: Ram = Ram::with_mailboxes(&[], &SECOND_BANK);
+    static PEER: Ram = Ram::with_mailboxes(&[], &memory::PEER_MAILBOXES);
     let role = channel::Role::Kernel;
     let images = [
         include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).as_slice(),
@@ -1044,6 +1043,8 @@ fn peer_kernel_writable_segments_have_private_backing() {
         table.init(ram, role, image).expect("kernel ELF load");
         table.check_isolation(ram, role);
     }
+    #[cfg(second_stream_test)]
+    check_private_service_grants(&tables);
     if channel::WORKER_VMS == 0 {
         let probe = STACK_TOP - 224 * 1024;
         for (table, mount) in tables.iter().zip([option_env!("WORKLOAD_TMPFS_PATH"), option_env!("PEER_TMPFS_PATH")]) {
@@ -1508,34 +1509,36 @@ fn reply_handles_select_only_their_container_mailboxes() {
         assert_eq!(memory::SECOND_MAILBOXES.reply_slot(mailbox), second);
         let copy = (channel::SECOND_MAILBOX_BASE + channel::SECOND_ENDPOINTS
             ..channel::SECOND_MAILBOX_BASE + channel::ADDITIONAL_ENDPOINTS).position(|id| id == mailbox);
-        assert_eq!(memory::COPY_MAILBOXES.reply_slot(mailbox), copy);
+        assert_eq!(memory::FOURTH_MAILBOXES.reply_slot(mailbox), copy);
     }
 }
 
+// Reuse the first two EPTs, including any configured tmpfs backing.
 #[cfg(second_stream_test)]
-#[test]
-fn three_private_service_kernels_map_only_the_granted_stream_pages() {
+fn check_private_service_grants(primary_and_peer: &[Ept; 2]) {
     use channel::{Direction::*, Role};
     assert!(channel::SECOND_SERVICE);
-    static KERNELS: [Ram; 4] = [
-        Ram::with_mailboxes(&[], &memory::PRIMARY_MAILBOXES),
-        Ram::with_mailboxes(&[], &memory::PEER_MAILBOXES),
-        Ram::with_mailboxes(&[], &memory::SECOND_MAILBOXES),
-        Ram::with_mailboxes(&[], &memory::COPY_MAILBOXES),
-    ];
-    let images = [
-        include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).as_slice(),
-        include_bytes!(concat!(env!("GUEST_DIR"), "/peer-kernel.elf")).as_slice(),
-        include_bytes!(concat!(env!("GUEST_DIR"), "/second-kernel.elf")).as_slice(),
-    ];
-    let copy = channel::PAIR_COPY.then_some(images[0]);
-    for (ram, image) in KERNELS.iter().zip(images.into_iter().chain(copy)) {
-        let mut ept = Ept::new();
-        ept.init(ram, Role::Kernel, image).unwrap();
-        ept.check_isolation(ram, Role::Kernel);
-        for dir in [Tx, WebRequest] {
+    let check = |ept: &Ept| {
+        for dir in [Tx, WebRequest, Request] {
             assert_eq!(ept.permissions(dir.address()), 3);
             assert_eq!(ept.permissions(dir.reverse().address()), 1);
         }
+    };
+    for table in primary_and_peer { check(table); }
+    static KERNELS: [Ram; 2] = [
+        Ram::with_mailboxes(&[], &memory::SECOND_MAILBOXES),
+        Ram::with_mailboxes(&[], &memory::FOURTH_MAILBOXES),
+    ];
+    let additional = include_bytes!(concat!(env!("GUEST_DIR"), "/second-kernel.elf")).as_slice();
+    let fourth = if channel::LOOPBACK_SERVICE {
+        Some(include_bytes!(concat!(env!("GUEST_DIR"), "/loopback-kernel.elf")).as_slice())
+    } else if channel::PAIR_COPY {
+        Some(include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).as_slice())
+    } else { None };
+    for (ram, image) in KERNELS.iter().zip([additional].into_iter().chain(fourth)) {
+        let mut ept = Ept::new();
+        ept.init(ram, Role::Kernel, image).expect("additional service ELF load");
+        ept.check_isolation(ram, Role::Kernel);
+        check(&ept);
     }
 }

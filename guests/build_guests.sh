@@ -5,8 +5,9 @@ out=$1
 unset LOOPBACK_CLIENT
 if [ "${SHARED_LOOPBACK:-0}" = 1 ]; then
     test "${PRIVATE_STREAM:-0}" = 1 && test -n "${PEER_IMAGE_FILES:-}" || exit 1
-    # The second destination in a three-service deployment is an independent IP peer.
-    test -z "${SECOND_STREAM_IMAGE_FILES:-}" || test "${PRIVATE_PAIR_COPY:-0}" = 1 || exit 1
+    if [ -n "${SECOND_STREAM_IMAGE_FILES:-}" ] && [ "${PRIVATE_PAIR_COPY:-0}" != 1 ]; then
+        test -s "${LOOPBACK_IMAGE_FILES:-}" || exit 1
+    fi
 fi
 case "${CONTAINER_START_TOGETHER:-0}:${CONTAINER_WAIT_FOR_PEER:-0}" in
     0:0|1:0|0:1) ;;
@@ -55,6 +56,14 @@ esac
 if [ "${PEER_THREADS:-4}" = 48 ] && [ "${PEER_FORK:-0}" -gt 4 ]; then
     ipc_base=0x12c000
 fi
+empty_service_image() {
+    : > "$out/$1-kernel.elf"
+    cat > "$out/$1-process.rs" <<'EMPTY_IMAGE'
+pub const FILES: &[(&str, &[u8])] = &[];
+pub const EXECUTABLE_PATH: &[u8] = &[];
+pub const LAUNCH_PACKET: &[u8] = &[];
+EMPTY_IMAGE
+}
 images="app kernel driver web manager"
 if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-kernel"; fi
 if [ -n "${SECOND_STREAM_IMAGE_FILES:-}${SECOND_STREAM_IPV4:-}${SECOND_STREAM_PORT:-}" ]; then
@@ -74,12 +83,16 @@ PYNET
     images="$images second-kernel"
     cp "$SECOND_STREAM_IMAGE_FILES" "$out/second-process.rs"
 else
-    : > "$out/second-kernel.elf"
-    cat > "$out/second-process.rs" <<'EMPTY_SECOND'
-pub const FILES: &[(&str, &[u8])] = &[];
-pub const EXECUTABLE_PATH: &[u8] = &[];
-pub const LAUNCH_PACKET: &[u8] = &[];
-EMPTY_SECOND
+    empty_service_image second
+fi
+if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
+    test "${SHARED_LOOPBACK:-0}" = 1 && test -s "${SECOND_STREAM_IMAGE_FILES:-}" &&
+        test "${PRIVATE_PAIR_COPY:-0}" = 0 && test "${CONTAINER_EXEC_AFTER_LISTEN:-0}" = 0 &&
+        test -s "${LOOPBACK_PROGRAM:-}" || exit 1
+    images="$images loopback-kernel"
+    cp "$LOOPBACK_IMAGE_FILES" "$out/loopback-process.rs"
+else
+    empty_service_image loopback
 fi
 for image in $images; do (
     primary_ipv4=$TOY_IPV4
@@ -96,6 +109,17 @@ for image in $images; do (
     role=$image
     files=$WORKLOAD_FILES
     executable=$LINUX_EXECUTABLE
+    if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
+        case "$image" in
+            kernel) export CONTAINER_EXEC_AFTER_LISTEN=1 ;;
+            peer-kernel|second-kernel) unset SHARED_LOOPBACK ;;
+            loopback-kernel)
+                PEER_IMAGE_FILES=$LOOPBACK_IMAGE_FILES
+                PEER_PROGRAM=$LOOPBACK_PROGRAM
+                PEER_LISTEN_PORT=$primary_port
+                unset PEER_RUNTIME_DIR PEER_TMPFS_PATH PEER_TMPFS_MIB CONTAINER_WAIT_FOR_PEER ;;
+        esac
+    fi
     if [ "$image" = second-kernel ]; then
         PEER_IMAGE_FILES=$SECOND_STREAM_IMAGE_FILES
         PEER_PROGRAM=$SECOND_STREAM_PROGRAM
@@ -103,7 +127,7 @@ for image in $images; do (
         PEER_LISTEN_PORT=$SECOND_STREAM_PORT
         unset PEER_RUNTIME_DIR PEER_TMPFS_PATH PEER_TMPFS_MIB CONTAINER_WAIT_FOR_PEER
     fi
-    if [ "$image" = peer-kernel ] || [ "$image" = second-kernel ]; then
+    if [ "$image" = peer-kernel ] || [ "$image" = second-kernel ] || [ "$image" = loopback-kernel ]; then
         test "$LINUX_MODE" = container
         export LINUX_LISTEN_PORT=${PEER_LISTEN_PORT:-$primary_port}
         unset SECOND_STREAM_IPV4 SECOND_STREAM_PORT

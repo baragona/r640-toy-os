@@ -479,6 +479,47 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     assert_eq!(request(service, parent, [CLOSE, reader, 0, 0], &[]).0, 0);
 }
 
+// Keep the accepted request open while dialing both upstreams. The three
+// streams must remain distinct even when reads are serviced out of order.
+fn loopback_with_upstreams(service: &mut sockets::Sockets, listener: u64) {
+    use abi::*;
+    use link::channel::local_stream::Stream;
+    let browser = Stream { own: &link::RESPONSE_PAGE, peer: &link::REQUEST_PAGE };
+    let db = Stream { own: &link::RX_PAGE, peer: &link::TX_PAGE };
+    let cache = Stream { own: &link::WEB_RESPONSE, peer: &link::WEB_REQUEST };
+    assert_eq!(request(service, 0, [LISTEN, listener, 1, 0], &[]).0, 0);
+    browser.connect().unwrap();
+    let (accepted, addr) = request(service, 0, [ACCEPT, listener, 1, 0], &[]);
+    let client = u64::try_from(accepted).unwrap();
+    assert_eq!(&addr[4..8], &net::LOOPBACK);
+    let mut dial = |peer: &Stream, ip: [u8; 4], port: u16| {
+        peer.set_listening(true);
+        let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+        let mut address = [0; 16];
+        address[..2].copy_from_slice(&2u16.to_ne_bytes());
+        address[2..4].copy_from_slice(&port.to_be_bytes());
+        address[4..8].copy_from_slice(&ip);
+        assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
+        assert!(peer.accept());
+        fd
+    };
+    let first = dial(&db, net::STREAM_PEER.unwrap(), sockets::STREAM_PEER_PORT);
+    let second = dial(&cache, net::SECOND_STREAM_PEER.unwrap(), sockets::SECOND_STREAM_PORT);
+    assert_eq!(browser.write(b"H"), Ok(1));
+    assert_eq!(db.write(b"D"), Ok(1));
+    assert_eq!(cache.write(b"C"), Ok(1));
+    for (fd, byte, peer) in [(second, b'C', cache), (first, b'D', db), (client, b'H', browser)] {
+        assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]), (1, vec![byte]));
+        assert_eq!(request(service, 0, [WRITE, fd, 0, 1], &[byte]).0, 1);
+        let mut data = [0];
+        assert_eq!(peer.read(&mut data, false), Ok(1));
+        assert_eq!(data, [byte]);
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        peer.release();
+        peer.set_listening(false);
+    }
+}
+
 fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     use abi::*;
     let peer = link::channel::local_stream::Stream { own: &link::RX_PAGE, peer: &link::TX_PAGE };
@@ -974,6 +1015,7 @@ fn socket_packets_and_ethernet_frames() {
         address[4..8].copy_from_slice(&net::LOOPBACK);
         assert_eq!(request(&mut service, 0, [BIND, fd, 0, 16], &address).0, 0);
         assert_eq!(request(&mut service, 0, [GETSOCKNAME, fd, 0, 0], &[]), (0, address.to_vec()));
+        if link::channel::LOOPBACK_SERVICE { loopback_with_upstreams(&mut service, fd); }
         assert_eq!(request(&mut service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
     } else if let Some(ip) = net::STREAM_PEER { granted_byte_stream(&mut service, ip); }
     if link::channel::CONTAINER_PROCESS && !link::channel::SQL_RECOVERY_TEST {

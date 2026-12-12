@@ -54,10 +54,15 @@ pub const CANCEL_MEMORY: u32 = 0x4000_8b00;
 
 // Worker schedule handles occupy a separate range from the five original namespaces.
 // Three children plus 32 peer threads use reply handles through 161.
-pub const WORKER_SCHEDULE: u32 = match option_env!("PEER_FORK") {
-    Some(n) if matches!(n.as_bytes(), b"3") => 162,
-    Some(n) if matches!(n.as_bytes(), b"4" | b"5" | b"6") => 164,
-    _ => 160,
+// The extra loopback process needs four more mailbox reply handles.
+pub const WORKER_SCHEDULE: u32 = if matches!(option_env!("LOOPBACK_IMAGE_FILES"), Some(path) if !path.is_empty()) {
+    168
+} else {
+    match option_env!("PEER_FORK") {
+        Some(n) if matches!(n.as_bytes(), b"3") => 162,
+        Some(n) if matches!(n.as_bytes(), b"4" | b"5" | b"6") => 164,
+        _ => 160,
+    }
 };
 
 // The extra pair follows the worker scheduling handles and namespaces.
