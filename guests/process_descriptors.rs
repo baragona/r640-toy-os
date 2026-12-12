@@ -33,6 +33,13 @@ impl DescriptorTable {
         streams: [None; super::STREAM_COUNT],
     };
 
+    pub(super) fn contains(&self, fd: u64, listener: u64, streams: &[Stream]) -> bool {
+        self.stdio.get(fd as usize).is_some_and(Option::is_some)
+            || fd == listener && self.listener.is_some()
+            || self.stream(streams, fd).is_some()
+            || fd.checked_sub(CONSOLE_ALIAS_BASE).is_some_and(|i| self.console_aliases.get(i as usize).is_some_and(Option::is_some))
+    }
+
     pub(super) fn alias_slot(&mut self, fd: u64) -> Option<&mut Option<Slot<u64>>> {
         self.console_aliases.get_mut(fd.checked_sub(CONSOLE_ALIAS_BASE)? as usize)
     }

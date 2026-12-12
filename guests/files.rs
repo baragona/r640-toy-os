@@ -103,6 +103,8 @@ enum Node {
     Temporary(usize),
     TmpDir,
     Root,
+    Proc,
+    ProcFds,
     Database,
     Journal,
     ContentionScript,
@@ -156,6 +158,8 @@ impl Node {
             b"/dev/urandom" => Some(Self::Urandom),
             b"/dev/null" => Some(Self::Null),
             b"/" => Some(Self::Root),
+            b"/proc" | b"/proc/" => Some(Self::Proc),
+            b"/proc/self/fd" | b"/proc/self/fd/" => Some(Self::ProcFds),
             b"/www" | b"/www/" => Some(Self::Www),
             b"/lib" | b"/lib/" if !LIBRARY.is_empty() => Some(Self::Lib),
             b"/lib/python312.zip" if !LIBRARY.is_empty() => Some(Self::Library),
@@ -192,6 +196,8 @@ impl Node {
             Self::Host => 17,
             Self::TempHost => 18,
             Self::Root => 1,
+            Self::Proc => 28,
+            Self::ProcFds => 29,
             Self::Null => 19,
             Self::Urandom => 27,
             Self::Www => 2,
@@ -693,6 +699,8 @@ impl Files {
 
     pub fn directory_name(&self, fd: u64) -> Option<&[u8]> {
         let h = self.handle(fd).ok()?;
+        if h.node == Node::Proc { return Some(b"/proc"); }
+        if h.node == Node::ProcFds { return Some(b"/proc/self/fd"); }
         if let Node::PackageDirectory(i, len) = h.node {
             return self.image.entry(i)?.0.as_bytes().get(..len);
         }
@@ -1273,10 +1281,46 @@ impl Files {
         pos
     }
     pub fn entries(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
-        self.directory_entries(fd, out, core::iter::empty())
+        self.directory_entries(fd, out, core::iter::empty(), core::iter::empty())
     }
-    pub fn directory_entries<'a>(&mut self, fd: u64, out: &mut [u8], sockets: impl Iterator<Item=(usize, &'a [u8])>) -> Result<usize, i64> {
+    pub fn directory_entries<'a>(&mut self, fd: u64, out: &mut [u8], sockets: impl Iterator<Item=(usize, &'a [u8])>,
+        descriptors: impl Iterator<Item=(u64, bool)>) -> Result<usize, i64> {
         let mut h = *self.handle(fd)?;
+        if h.node == Node::ProcFds {
+            let mut used = 0;
+            // Use the descriptor number as the cursor so closing a lower fd
+            // between calls cannot cause a later entry to be skipped.
+            let live = descriptors.filter_map(|(fd, external)| {
+                (external || self.descriptor_flag(fd).is_some()).then_some(fd as usize + 2)
+            });
+            for slot in (0..2).chain(live) {
+                if slot < h.pos { continue; }
+                let mut digits = [0; 20];
+                let (name, inode, kind) = match slot {
+                    0 => (b".".as_slice(), h.node.inode(), 4),
+                    1 => (b"..".as_slice(), Node::Proc.inode(), 4),
+                    _ => {
+                        let mut value = slot - 2;
+                        let mut start = digits.len();
+                        loop {
+                            start -= 1;
+                            digits[start] = b'0' + (value % 10) as u8;
+                            value /= 10;
+                            if value == 0 { break; }
+                        }
+                        (&digits[start..], 0x10000 + slot as u64 - 2, 10)
+                    }
+                };
+                let Some(n) = Self::dirent(&mut out[used..], slot + 1, name, inode, kind) else {
+                    if used == 0 { return Err(-22); }
+                    break;
+                };
+                h.pos = slot + 1;
+                used += n;
+            }
+            self.position(h.description, h.pos);
+            return Ok(used);
+        }
         let writable_parent = match h.node {
             Node::TmpDir => Some((&b"/tmp"[..], Node::Root)),
             Node::RuntimeDirectory(index) => {
@@ -1339,7 +1383,7 @@ impl Files {
                 (Node::Root, b".."),
                 (Node::Hello, b"hello.txt"),
             ],
-            Node::PackageDirectory(..) => &[],
+            Node::PackageDirectory(..) | Node::Proc | Node::ProcFds => &[],
             Node::TmpDir | Node::RuntimeDirectory(_) => return Err(-95),
             Node::Temporary(_) | Node::Null | Node::Urandom
             | Node::TlsIdentity | Node::TlsCa | Node::ContentionScript
@@ -1362,7 +1406,7 @@ impl Files {
         let mut used = 0;
         let directory: Option<&[u8]> = match h.node {
             Node::PackageDirectory(i, len) => Some(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..len]),
-            Node::Root => Some(b""), Node::Www => Some(b"/www"), Node::Lib => Some(b"/lib"),
+            Node::Proc => Some(b"/proc"), Node::Root => Some(b""), Node::Www => Some(b"/www"), Node::Lib => Some(b"/lib"),
             _ => None,
         };
         let mut last_dir = None;

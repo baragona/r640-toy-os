@@ -1364,9 +1364,16 @@ impl<'a> Sockets<'a> {
             SETSOCKOPT if matches!((b, c), (SOL_SOCKET, SO_REUSEADDR) | (IPPROTO_TCP, TCP_NODELAY)) => -9,
             SETSOCKOPT => -92,
             GETDENTS64 => {
+                use crate::descriptors::DescriptorPool;
+                let mut aliases = packages.descriptor_numbers();
+                aliases.sort_unstable();
+                let end = crate::files::HIGH_FILE_FDS.end;
+                let descriptors = (0..end).chain(aliases.into_iter().filter(|&n| n >= end))
+                    .map(|n| (n, self.descriptors[process].contains(n, listener_fd, &self.streams)
+                        || self.events.descriptor_flag(n).is_some() || packages.cloexec(n).is_some()));
                 match self
                     .files
-                    .directory_entries(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)], self.events.named_paths())
+                    .directory_entries(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)], self.events.named_paths(), descriptors)
                 {
                     Ok(n) => {
                         copied = n;
@@ -1644,7 +1651,20 @@ impl<'a> Sockets<'a> {
             NEWFSTATAT => {
                 let pid = self.process_id(process);
                 let out = &mut self.reply[8..8 + STAT_BYTES];
+                use crate::descriptors::DescriptorPool;
+                // Follow numeric proc links through the caller's live fd table.
+                let target = body.strip_prefix(b"/proc/self/fd/")
+                    .filter(|s| matches!(c, 0 | 0x100) && s.iter().all(u8::is_ascii_digit))
+                    .and_then(|s| core::str::from_utf8(s).ok()?.parse::<u16>().ok()).map(u64::from);
+                let nofollow = c == 0x100;
+                let (fd, body, c) = target.map_or((fd, body, c), |n| (n, &[][..], 0x1000));
+                let table = &self.descriptors[process];
+                let native = table.contains(fd, listener_fd, &self.streams);
+                let event = self.events.descriptor_flag(fd).is_some();
                 let ret = match packages.lookup(fd) {
+                    None if target.is_some() && !native && !event && self.files.descriptor_flag(fd).is_none() => -2,
+                    _ if target.is_some() && nofollow =>
+                        crate::files::Files::write_stat(out, 5, 0x10000 + fd, 0o120700, 0),
                     // A task directory has one subdirectory per live thread.
                     _ if matches!(body, b"/proc/self/task" | b"/proc/self/task/") && matches!(c, 0 | 0x100) => {
                         let status = crate::files::Files::write_stat(out, 5, pid as u64, 0o40555, 0);
@@ -1656,6 +1676,15 @@ impl<'a> Sockets<'a> {
                         else { self.files.package_stat(index as u64, out) }
                     }
                     Some(_) => -22,
+                    None if target.is_some() && event => match self.events.kind(fd) {
+                        EventKind::Pipe(inode) => crate::files::Files::pipe_stat(inode, out),
+                        EventKind::Local => crate::files::Files::write_stat(out, 5, fd, 0o140600, 0),
+                        EventKind::Other => crate::files::Files::write_stat(out, 5, fd, 0o600, 0),
+                    },
+                    None if target.is_some() && native && fd >= 3 => {
+                        let socket = fd == listener_fd || table.stream(&self.streams, fd).is_some();
+                        crate::files::Files::write_stat(out, 5, fd, if socket { 0o140600 } else { 0o10600 }, 0)
+                    }
                     None if body.is_empty() && c == 0x1000 && ((crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) || pipe_inode.is_some()) =>
                         pipe_inode.map_or(-9, |inode| crate::files::Files::pipe_stat(inode, out)),
                     None if pipe.is_some() && c == 0 =>

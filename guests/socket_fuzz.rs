@@ -187,6 +187,35 @@ fn local_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [CLOSE, fresh, 0, 0], &[]).0, 0);
 }
 
+fn list_open_descriptors(service: &mut sockets::Sockets) {
+    use abi::*;
+    let open = |base| [OPENAT, base, 0, 0x90000];
+    let root = u64::try_from(request(service, 0, open((-100i64) as u64), b"/proc").0).unwrap();
+    let listing = u64::try_from(request(service, 0, open(root), b"self/fd/").0).unwrap();
+    let closed = u64::try_from(request(service, 0, open(root), b"self/fd/").0).unwrap();
+    assert_eq!(request(service, 0, [CLOSE, closed, 0, 0], &[]).0, 0);
+    let mut found = Vec::new();
+    loop {
+        let (count, entry) = request(service, 0, [GETDENTS64, listing, 0, 32], &[]);
+        if count == 0 { break; }
+        assert_eq!(count as usize, entry.len());
+        let name = entry[19..].split(|b| *b == 0).next().unwrap();
+        if name.starts_with(b".") { continue; }
+        assert_eq!(entry[18], 10);
+        let fd = std::str::from_utf8(name).unwrap().parse::<u64>().unwrap();
+        let (rc, stat) = request(service, 0, [NEWFSTATAT, listing, 0, 0], name);
+        assert_eq!(rc, 0, "stat proc link {fd}");
+        if fd == root || fd == listing {
+            assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()) & 0o170000, 0o040000);
+        }
+        assert!(!found.contains(&fd));
+        found.push(fd);
+    }
+    assert_eq!(request(service, 0, [NEWFSTATAT, listing, 0, 0], closed.to_string().as_bytes()).0, -2);
+    assert!(found.contains(&root) && found.contains(&listing) && !found.contains(&closed));
+    for fd in [root, listing] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
+}
+
 // Passenger keeps a directory handle and opens its worker's response relative to it.
 fn response_file_under_directory_fd(service: &mut sockets::Sockets) {
     use abi::*;
@@ -1218,6 +1247,7 @@ fn socket_packets_and_ethernet_frames() {
     if link::channel::CONTAINER_PROCESS && !link::channel::SQL_RECOVERY_TEST {
         save_stdin_for_here_document(&mut service);
     }
+    list_open_descriptors(&mut service);
     reopen_inherited_pipe(&mut service);
     blocking_pipe_read_waits_for_data(&mut service);
     if link::channel::PREFORK && link::channel::WORKER_VMS >= 3 {
