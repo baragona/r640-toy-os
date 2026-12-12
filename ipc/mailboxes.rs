@@ -541,6 +541,7 @@ pub struct Page {
     pub vfork_generation: AtomicU32, // child borrowing this process address space, including its exec phase
     pub packages: PackageSlots,
     stream_flags: AtomicU8,
+    second_stream: local_stream::Ring,
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
 const _: () = assert!(core::mem::size_of::<Page>() == 4096);
@@ -564,6 +565,7 @@ impl Page {
             vfork_generation: AtomicU32::new(0),
             packages: PackageSlots::new(),
             stream_flags: AtomicU8::new(0),
+            second_stream: local_stream::Ring::new(),
             monotonic_ms: AtomicU64::new(0),
         }
     }

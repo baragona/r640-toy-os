@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 use super::Page;
+use core::sync::atomic::{AtomicU8, AtomicU32};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
-// The manager grants two ordinary IPC pages exclusively to this connection.
+// The manager grants two ordinary IPC pages exclusively to this service pair.
 // Both kernel services use the stream format for their full lifetime.
 const CAPACITY: usize = super::FRAME_CAPACITY;
 const _: () = assert!(CAPACITY.is_power_of_two() && CAPACITY <= super::MAX_FRAME);
@@ -21,10 +22,50 @@ pub enum StreamError { WouldBlock, BrokenPipe, InvalidCursor }
 #[derive(Debug, PartialEq)]
 pub enum ConnectError { Refused, AlreadyConnected, Closing }
 
-pub struct Stream<'a> { pub own: &'a Page, pub peer: &'a Page }
-impl Stream<'_> {
-    /// The service holding the listener publishes readiness after bind/listen.
-    /// The manager grants this pair for one destination and one live connection at a time.
+// The second connection fits in the unused tail of the same 4 KiB page.
+// Each connection owns separate data, cursors, shutdown and generation bits.
+const SECOND_CAPACITY: usize = 512;
+const _: () = assert!(SECOND_CAPACITY.is_power_of_two());
+#[repr(C)]
+pub(super) struct Ring {
+    published: AtomicU32,
+    acknowledged: AtomicU32,
+    flags: AtomicU8,
+    bytes: [AtomicU8; SECOND_CAPACITY],
+}
+impl Ring {
+    pub(super) const fn new() -> Self {
+        Self {
+            published: AtomicU32::new(0), acknowledged: AtomicU32::new(0),
+            flags: AtomicU8::new(0), bytes: [const { AtomicU8::new(0) }; SECOND_CAPACITY],
+        }
+    }
+}
+
+struct End<'a> {
+    published: &'a AtomicU32,
+    acknowledged: &'a AtomicU32,
+    stream_flags: &'a AtomicU8,
+    payload: &'a [AtomicU8],
+}
+pub struct Stream<'a> { own: End<'a>, peer: End<'a>, peer_closed: &'a AtomicU8 }
+impl<'a> Stream<'a> {
+    pub fn new(own: &'a Page, peer: &'a Page) -> Self {
+        fn end(p: &Page) -> End<'_> {
+            End { published: &p.published, acknowledged: &p.acknowledged,
+                stream_flags: &p.stream_flags, payload: &p.payload[..CAPACITY] }
+        }
+        Self { own: end(own), peer: end(peer), peer_closed: &peer.writer_closed }
+    }
+
+    pub fn second(own: &'a Page, peer: &'a Page) -> Self {
+        fn end(r: &Ring) -> End<'_> {
+            End { published: &r.published, acknowledged: &r.acknowledged,
+                stream_flags: &r.flags, payload: &r.bytes }
+        }
+        Self { own: end(&own.second_stream), peer: end(&peer.second_stream), peer_closed: &peer.writer_closed }
+    }
+
     pub fn set_listening(&self, listening: bool) {
         if listening { self.own.stream_flags.fetch_or(LISTENING, Release); }
         else { self.own.stream_flags.fetch_and(!LISTENING, Release); }
@@ -90,19 +131,19 @@ impl Stream<'_> {
     }
 
     fn peer_flags(&self) -> u8 {
-        if self.peer.writer_closed.load(Acquire) != 0 { READ_CLOSED | WRITE_CLOSED }
+        if self.peer_closed.load(Acquire) != 0 { READ_CLOSED | WRITE_CLOSED }
         else { self.peer.stream_flags.load(Acquire) }
     }
 
     fn available(&self, consumed: u32) -> Result<usize, StreamError> {
         let n = self.peer.published.load(Acquire).wrapping_sub(consumed) as usize;
-        if n > CAPACITY { return Err(StreamError::InvalidCursor); }
+        if n > self.peer.payload.len() { return Err(StreamError::InvalidCursor); }
         Ok(n)
     }
 
     fn room(&self, written: u32) -> Result<usize, StreamError> {
         let used = written.wrapping_sub(self.peer.acknowledged.load(Acquire)) as usize;
-        CAPACITY.checked_sub(used).ok_or(StreamError::InvalidCursor)
+        self.own.payload.len().checked_sub(used).ok_or(StreamError::InvalidCursor)
     }
 
     /// Linux poll/epoll event bits for a connected stream. A peer's
@@ -139,7 +180,7 @@ impl Stream<'_> {
         if room == 0 { return Err(StreamError::WouldBlock); }
         let count = bytes.len().min(room);
         for (i, &byte) in bytes[..count].iter().enumerate() {
-            self.own.payload[(start as usize + i) % CAPACITY].store(byte, Relaxed);
+            self.own.payload[(start as usize + i) % self.own.payload.len()].store(byte, Relaxed);
         }
         self.own.published.store(start.wrapping_add(count as u32), Release);
         Ok(count)
@@ -154,7 +195,7 @@ impl Stream<'_> {
         if available == 0 && !closed { return Err(StreamError::WouldBlock); }
         let count = available.min(out.len());
         for (i, byte) in out[..count].iter_mut().enumerate() {
-            *byte = self.peer.payload[(start as usize + i) % CAPACITY].load(Relaxed);
+            *byte = self.peer.payload[(start as usize + i) % self.peer.payload.len()].load(Relaxed);
         }
         if !peek { self.own.acknowledged.store(start.wrapping_add(count as u32), Release); }
         Ok(count)
@@ -168,10 +209,41 @@ impl Stream<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn two_connections_share_only_the_service_lifetime() {
+        let (a, b) = (Page::empty(), Page::empty());
+        let (client, server) = (Stream::new(&a, &b), Stream::new(&b, &a));
+        let (other, accepted) = (Stream::second(&a, &b), Stream::second(&b, &a));
+        server.set_listening(true);
+        accepted.set_listening(true);
+        client.connect().unwrap();
+        other.connect().unwrap();
+        assert!(server.accept() && accepted.accept());
+        assert_eq!(other.write(&[7; SECOND_CAPACITY + 1]), Ok(SECOND_CAPACITY));
+        assert_eq!(other.write(b"x"), Err(StreamError::WouldBlock));
+        assert_eq!(server.read(&mut [0], false), Err(StreamError::WouldBlock));
+        assert_eq!(client.write(b"A"), Ok(1));
+        other.release();
+        accepted.release();
+        accepted.rearm();
+        other.connect().unwrap();
+        assert!(accepted.accept());
+        assert_eq!(accepted.read(&mut [0], false), Err(StreamError::WouldBlock));
+        assert_eq!(accepted.write(b"B"), Ok(1));
+        let mut byte = [0];
+        assert_eq!(server.read(&mut byte, false), Ok(1));
+        assert_eq!(byte, *b"A");
+        assert_eq!(other.read(&mut byte, false), Ok(1));
+        assert_eq!(byte, *b"B");
+        b.writer_closed.store(1, Release);
+        assert_eq!(client.read(&mut byte, false), Ok(0));
+        assert_eq!(other.read(&mut byte, false), Ok(0));
+    }
+
+    #[test]
     fn partial_io_wraparound_peek_and_half_close() {
         let (first, second) = (Page::empty(), Page::empty());
-        let a = Stream { own: &first, peer: &second };
-        let b = Stream { own: &second, peer: &first };
+        let a = Stream::new(&first, &second);
+        let b = Stream::new(&second, &first);
         first.published.store(u32::MAX - 1, Relaxed);
         second.acknowledged.store(u32::MAX - 1, Relaxed);
         assert_eq!(a.write(&[9; CAPACITY + 1]), Ok(CAPACITY));
@@ -198,7 +270,7 @@ mod tests {
         let input: Vec<_> = (0..65_537usize).map(|i| (i % 251) as u8).collect();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let tx = Stream { own: &first, peer: &second };
+                let tx = Stream::new(&first, &second);
                 let mut remaining = input.as_slice();
                 while !remaining.is_empty() {
                     match tx.write(&remaining[..remaining.len().min(317)]) {
@@ -209,7 +281,7 @@ mod tests {
                 }
                 tx.shutdown_write();
             });
-            let rx = Stream { own: &second, peer: &first };
+            let rx = Stream::new(&second, &first);
             let mut received = Vec::new();
             let mut chunk = [0; 173];
             loop {
@@ -227,8 +299,8 @@ mod tests {
     #[test]
     fn connection_request_can_queue_data_before_accept() {
         let (first, second) = (Page::empty(), Page::empty());
-        let client = Stream { own: &first, peer: &second };
-        let server = Stream { own: &second, peer: &first };
+        let client = Stream::new(&first, &second);
+        let server = Stream::new(&second, &first);
         assert_eq!(client.connect(), Err(ConnectError::Refused));
         server.set_listening(true);
         assert!(!server.accept_pending());
@@ -249,8 +321,8 @@ mod tests {
     #[test]
     fn reconnect_discards_unread_bytes_only_after_both_last_closes() {
         let (first, second) = (Page::empty(), Page::empty());
-        let client = Stream { own: &first, peer: &second };
-        let server = Stream { own: &second, peer: &first };
+        let client = Stream::new(&first, &second);
+        let server = Stream::new(&second, &first);
         server.set_listening(true);
         for round in 0..8 {
             client.connect().unwrap();
@@ -276,8 +348,8 @@ mod tests {
     #[test]
     fn reverse_connect_cannot_replace_an_accepted_stream() {
         let (first, second) = (Page::empty(), Page::empty());
-        let client = Stream { own: &first, peer: &second };
-        let server = Stream { own: &second, peer: &first };
+        let client = Stream::new(&first, &second);
+        let server = Stream::new(&second, &first);
         client.set_listening(true);
         server.set_listening(true);
         client.connect().unwrap();
@@ -303,8 +375,8 @@ mod tests {
     #[test]
     fn readiness_tracks_credit_data_and_independent_shutdown() {
         let (first, second) = (Page::empty(), Page::empty());
-        let a = Stream { own: &first, peer: &second };
-        let b = Stream { own: &second, peer: &first };
+        let a = Stream::new(&first, &second);
+        let b = Stream::new(&second, &first);
         assert_eq!(a.readiness(), 4);
         a.write(&[0; CAPACITY]).unwrap();
         assert_eq!(a.readiness(), 0);
@@ -324,7 +396,7 @@ mod tests {
     #[test]
     fn rejects_out_of_range_peer_cursors() {
         let (own, peer) = (Page::empty(), Page::empty());
-        let stream = Stream { own: &own, peer: &peer };
+        let stream = Stream::new(&own, &peer);
         peer.published.store(CAPACITY as u32 + 1, Relaxed);
         peer.acknowledged.store(1, Relaxed);
         assert_eq!(stream.read(&mut [0], false), Err(StreamError::InvalidCursor));

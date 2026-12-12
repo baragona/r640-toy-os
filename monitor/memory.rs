@@ -1663,10 +1663,10 @@ mod private_ethernet_tests {
         static CLIENT: MailboxBank = MailboxBank::with_streams(&FIRST, &SECOND);
         static A: MailboxBank = MailboxBank::with_ethernet(&FIRST, EthernetEnd::Second);
         static B: MailboxBank = MailboxBank::with_ethernet(&SECOND, EthernetEnd::Second);
-        let link = |bank: &'static MailboxBank, tx: Direction| Stream {
-            own: bank.guest_page(Role::Kernel, tx, 0).unwrap(),
-            peer: bank.guest_page(Role::Kernel, tx.reverse(), 0).unwrap(),
-        };
+        let link = |bank: &'static MailboxBank, tx: Direction| Stream::new(
+            bank.guest_page(Role::Kernel, tx, 0).unwrap(),
+            bank.guest_page(Role::Kernel, tx.reverse(), 0).unwrap(),
+        );
         let a = link(&A, Direction::Tx);
         let b = link(&B, Direction::Tx);
         let first = link(&CLIENT, Direction::Tx);

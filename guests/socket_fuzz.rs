@@ -530,7 +530,7 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
     for fd in [client, accepted] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
     // A client may briefly probe for unread bytes before publishing its own listener.
     if let Some(ip) = net::SECOND_STREAM_PEER {
-        let peer = link::channel::local_stream::Stream { own: &link::WEB_RESPONSE, peer: &link::WEB_REQUEST };
+        let peer = link::channel::local_stream::Stream::new(&link::WEB_RESPONSE, &link::WEB_REQUEST);
         peer.set_listening(true);
         let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
         any[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
@@ -541,6 +541,17 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
         assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).0, -11);
         assert_eq!(request(service, 0, [FCNTL, fd, 4, 0], &[]).0, 0);
         if link::channel::LOOPBACK_SERVICE {
+            let second = link::channel::local_stream::Stream::second(&link::WEB_RESPONSE, &link::WEB_REQUEST);
+            second.set_listening(true);
+            let other = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+            assert_ne!(fd, other);
+            assert_eq!(request(service, 0, [CONNECT, other, 0, 16], &any).0, 0);
+            assert!(second.accept());
+            assert_eq!(second.write(b"2"), Ok(1));
+            assert_eq!(request(service, 0, [READ, other, 0, 1], &[]), (1, vec![b'2']));
+            second.release();
+            second.set_listening(false);
+            assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
             let web = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
             assert_ne!(fd, web);
             assert_eq!(request(service, 0, [SETSOCKOPT, web, 1, 2], &1u32.to_ne_bytes()).0, 0);
@@ -565,14 +576,24 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
 fn loopback_with_upstreams(service: &mut sockets::Sockets, listener: u64) {
     use abi::*;
     use link::channel::local_stream::Stream;
-    let browser = Stream { own: &link::RESPONSE_PAGE, peer: &link::REQUEST_PAGE };
-    let db = Stream { own: &link::RX_PAGE, peer: &link::TX_PAGE };
-    let cache = Stream { own: &link::WEB_RESPONSE, peer: &link::WEB_REQUEST };
+    let browser = Stream::new(&link::RESPONSE_PAGE, &link::REQUEST_PAGE);
+    let db = Stream::new(&link::RX_PAGE, &link::TX_PAGE);
+    let cache = Stream::new(&link::WEB_RESPONSE, &link::WEB_REQUEST);
     assert_eq!(request(service, 0, [LISTEN, listener, 1, 0], &[]).0, 0);
     browser.connect().unwrap();
+    let parallel = Stream::second(&link::RESPONSE_PAGE, &link::REQUEST_PAGE);
+    parallel.connect().unwrap();
     let (accepted, addr) = request(service, 0, [ACCEPT, listener, 1, 0], &[]);
     let client = u64::try_from(accepted).unwrap();
     assert_eq!(&addr[4..8], &net::LOOPBACK);
+    let (other, other_addr) = request(service, 0, [ACCEPT, listener, 1, 0], &[]);
+    let other = u64::try_from(other).unwrap();
+    assert_ne!(client, other);
+    assert_ne!(addr, other_addr);
+    assert_eq!(parallel.write(b"P"), Ok(1));
+    assert_eq!(request(service, 0, [READ, other, 0, 1], &[]), (1, vec![b'P']));
+    assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
+    parallel.release();
     let mut dial = |peer: &Stream, ip: [u8; 4], port: u16| {
         peer.set_listening(true);
         let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
@@ -603,7 +624,7 @@ fn loopback_with_upstreams(service: &mut sockets::Sockets, listener: u64) {
 
 fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     use abi::*;
-    let peer = link::channel::local_stream::Stream { own: &link::RX_PAGE, peer: &link::TX_PAGE };
+    let peer = link::channel::local_stream::Stream::new(&link::RX_PAGE, &link::TX_PAGE);
     peer.set_listening(true);
     let fd = request(service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
     let mut address = [0; 16];
@@ -635,7 +656,7 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     let wait = [EPOLL_PWAIT, ep, 1, 0];
     assert_eq!(request(service, 0, wait, &[]).0, 0);
     if let Some(other_ip) = crate::net::SECOND_STREAM_PEER {
-        let second = link::channel::local_stream::Stream { own: &link::WEB_RESPONSE, peer: &link::WEB_REQUEST };
+        let second = link::channel::local_stream::Stream::new(&link::WEB_RESPONSE, &link::WEB_REQUEST);
         second.set_listening(true);
         let other = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
         assert_ne!(fd, other);
