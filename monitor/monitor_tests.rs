@@ -1498,7 +1498,7 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
 
 #[test]
 fn reply_handles_select_only_their_container_mailboxes() {
-    for mailbox in 0..=channel::SECOND_MAILBOX_BASE + channel::SECOND_ENDPOINTS {
+    for mailbox in 0..=channel::SECOND_MAILBOX_BASE + channel::ADDITIONAL_ENDPOINTS {
         assert_eq!(memory::PRIMARY_MAILBOXES.reply_slot(mailbox), (mailbox < channel::PRIMARY_ENDPOINTS).then_some(mailbox));
         let peer = (channel::SOCKET_ENDPOINTS..channel::SOCKET_ENDPOINTS + channel::PEER_ENDPOINTS)
             .position(|id| id == mailbox);
@@ -1506,6 +1506,9 @@ fn reply_handles_select_only_their_container_mailboxes() {
         let second = (channel::SECOND_MAILBOX_BASE..channel::SECOND_MAILBOX_BASE + channel::SECOND_ENDPOINTS)
             .position(|id| id == mailbox);
         assert_eq!(memory::SECOND_MAILBOXES.reply_slot(mailbox), second);
+        let copy = (channel::SECOND_MAILBOX_BASE + channel::SECOND_ENDPOINTS
+            ..channel::SECOND_MAILBOX_BASE + channel::ADDITIONAL_ENDPOINTS).position(|id| id == mailbox);
+        assert_eq!(memory::COPY_MAILBOXES.reply_slot(mailbox), copy);
     }
 }
 
@@ -1514,17 +1517,19 @@ fn reply_handles_select_only_their_container_mailboxes() {
 fn three_private_service_kernels_map_only_the_granted_stream_pages() {
     use channel::{Direction::*, Role};
     assert!(channel::SECOND_SERVICE);
-    static KERNELS: [Ram; 3] = [
+    static KERNELS: [Ram; 4] = [
         Ram::with_mailboxes(&[], &memory::PRIMARY_MAILBOXES),
         Ram::with_mailboxes(&[], &memory::PEER_MAILBOXES),
         Ram::with_mailboxes(&[], &memory::SECOND_MAILBOXES),
+        Ram::with_mailboxes(&[], &memory::COPY_MAILBOXES),
     ];
     let images = [
         include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).as_slice(),
         include_bytes!(concat!(env!("GUEST_DIR"), "/peer-kernel.elf")).as_slice(),
         include_bytes!(concat!(env!("GUEST_DIR"), "/second-kernel.elf")).as_slice(),
     ];
-    for (ram, image) in KERNELS.iter().zip(images) {
+    let copy = channel::PAIR_COPY.then_some(images[0]);
+    for (ram, image) in KERNELS.iter().zip(images.into_iter().chain(copy)) {
         let mut ept = Ept::new();
         ept.init(ram, Role::Kernel, image).unwrap();
         ept.check_isolation(ram, Role::Kernel);

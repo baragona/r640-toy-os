@@ -25,7 +25,7 @@ pub(crate) const STREAM_PEER: Option<[u8; 4]> = match (option_env!("PRIVATE_STRE
     _ => None,
 };
 pub(crate) const SECOND_STREAM_PEER: Option<[u8; 4]> = match (STREAM_PEER, option_env!("SECOND_STREAM_IPV4")) {
-    (Some(_), Some(ip)) if !ip.is_empty() => Some(ipv4(ip)),
+    (Some(_), Some(ip)) if !crate::link::channel::PAIR_COPY && !ip.is_empty() => Some(ipv4(ip)),
     _ => None,
 };
 pub(crate) const GATEWAY: [u8; 4] = ipv4(env!("TOY_GATEWAY"));

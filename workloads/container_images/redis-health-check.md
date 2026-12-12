@@ -33,9 +33,7 @@ reply and its exit record. Build artifacts contain the selected image files.
 
 This recipe selects the Redis executable directly and tests native exec inside
 one container. The R640 also passed Python SET/GET across one pair of native
-containers. Two simultaneous deployments with independent teardown have been
-verified with the kernel-service harness. A full native boot of that case
-remains outstanding.
+containers. The paired deployment below runs both copies inside one toy monitor.
 
 For a client image, put one IPv4 address and service name per line in a
 `service-hosts` file in its payload directory, for example
@@ -83,6 +81,31 @@ still tracks only the first peer, so clients must tolerate the second
 listener taking longer. Process exit retires the associated service.
 This does not return the memory bank or VMCS slots for reuse.
 
+### Two independent deployments
+
+Set `PRIVATE_PAIR_COPY=1` with private networking, `PRIVATE_STREAM=1`,
+`CONTAINER_EXEC_AFTER_LISTEN=1`, one worker vCPU and no fork workers.
+Use the Redis payload as primary and package two Python clients as
+`peer-payload` and `second-payload`. Set both client addresses to
+`0x0a4e0003`, both peer ports to `6379` and both service-hosts files to
+`10.78.0.2 redis`. Set the primary address to `0x0a4e0002`.
+The manager launches a second instance from the same Redis image.
+Each client has one private link to its own server. The first starts
+after redis-cli succeeds, the second on its own server's listen signal.
+Each client exit stops its own deployment. Banks remain reserved until reboot.
+
+In an R640 QEMU boot, the toy monitor ran all four application VMs and
+their four service kernels. The clients wrote `a` and `b` to `same-key`
+and checked 201 and 12,001 GETs respectively. Both exited zero. Once the
+first deployment had zero live vCPUs, the second server's consumed byte
+count advanced from 175,809 to 324,174. All workload vCPUs retired.
+To repeat, run `check_redis_client.py a set --reads 201` and
+`check_redis_client.py b set --reads 12001` in the respective images.
+Check live counts and link counters during the run since iteration counts
+alone cannot guarantee teardown order.
+
+### Earlier socket harness checks
+
 In QEMU, two pairs of kernel services used identical addresses and port 6379.
 The Python image client wrote different values under the same Redis key.
 After the first pair exited, a fresh client read the second pair's own value
@@ -114,9 +137,7 @@ native containers. The resource manager observed the redis-cli health command
 exit zero and resumed the Python VM. With 64 MiB banks, Python raised
 MemoryError while importing the Redis client. With 128 MiB banks, the same
 client resolved the service name, checked the SET acknowledgement, compared
-the GET result with its expected value and exited zero. This hardware run
-covered one deployment. Concurrent duplicate deployments and teardown have
-only been exercised in the QEMU socket ABI test above.
+the GET result with its expected value and exited zero. This bare-metal run covered one deployment.
 
 For boot diagnostics, MONITOR_SERIAL=1 emits bounded COM1 records for manager
 progress, peer VM exits and syscall numbers. The production target requires

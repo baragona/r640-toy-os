@@ -31,7 +31,8 @@ static DEPLOYMENT_ETHERNET: EthernetPair = EthernetPair::new();
 pub(super) static PEER_MAILBOXES: MailboxBank = MailboxBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::Second);
 static SECOND_LINK: EthernetPair = EthernetPair::new();
 pub(super) static SECOND_MAILBOXES: MailboxBank = MailboxBank::with_ethernet(&SECOND_LINK, EthernetEnd::Second);
-pub(super) static PRIMARY_MAILBOXES: MailboxBank = if super::channel::SECOND_SERVICE {
+pub(super) static COPY_MAILBOXES: MailboxBank = MailboxBank::with_ethernet(&SECOND_LINK, EthernetEnd::First);
+pub(super) static PRIMARY_MAILBOXES: MailboxBank = if super::channel::SECOND_SERVICE && !super::channel::PAIR_COPY {
     MailboxBank::with_streams(&DEPLOYMENT_ETHERNET, &SECOND_LINK)
 } else if super::channel::PRIVATE_ETHERNET {
     MailboxBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::First)
@@ -52,7 +53,10 @@ impl MailboxBank {
 
     /// Translate a manager mailbox number only within the receiving container's grant.
     pub fn reply_slot(&self, mailbox: usize) -> Option<usize> {
-        if core::ptr::eq(self, &SECOND_MAILBOXES) {
+        if super::channel::PAIR_COPY && core::ptr::eq(self, &COPY_MAILBOXES) {
+            mailbox.checked_sub(super::channel::SECOND_MAILBOX_BASE + super::channel::THREAD_SLOTS)
+                .filter(|&slot| slot < super::channel::THREAD_SLOTS)
+        } else if core::ptr::eq(self, &SECOND_MAILBOXES) {
             mailbox.checked_sub(super::channel::SECOND_MAILBOX_BASE)
                 .filter(|&slot| slot < super::channel::SECOND_ENDPOINTS)
         } else if core::ptr::eq(self, &PEER_MAILBOXES) {
@@ -397,7 +401,7 @@ impl LinuxPages {
     }
 }
 
-pub const MEMORY_BANKS: usize = super::channel::SECOND_SERVICE as usize + super::channel::WORKER_VMS + super::channel::PRIVATE_ETHERNET as usize + 1 + (super::channel::SQL_RECOVERY_TEST || super::channel::EXEC_CHILD) as usize
+pub const MEMORY_BANKS: usize = super::channel::ADDITIONAL_PROCESSES + super::channel::WORKER_VMS + super::channel::PRIVATE_ETHERNET as usize + 1 + (super::channel::SQL_RECOVERY_TEST || super::channel::EXEC_CHILD) as usize
     + (super::channel::SQL_RECOVERY_TEST || super::channel::PREFORK || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
 static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
@@ -1666,6 +1670,24 @@ mod private_ethernet_tests {
         assert_eq!(&byte, b"C");
         CLIENT.close_ethernet();
         assert_eq!(b.read(&mut byte, false), Ok(0));
+    }
+
+    #[test]
+    fn replicated_services_only_share_pages_with_their_own_partner() {
+        if !super::super::channel::PAIR_COPY { return; }
+        let page = |bank: &'static MailboxBank, dir| bank.guest_page(Role::Kernel, dir, 0).unwrap();
+        for dir in [Direction::Tx, Direction::Rx] {
+            let a = page(&PRIMARY_MAILBOXES, dir);
+            let b = page(&COPY_MAILBOXES, dir);
+            assert!(core::ptr::eq(a, page(&PEER_MAILBOXES, dir.reverse())));
+            assert!(core::ptr::eq(b, page(&SECOND_MAILBOXES, dir.reverse())));
+            for bank in [&COPY_MAILBOXES, &SECOND_MAILBOXES] {
+                for other in [Direction::Tx, Direction::Rx, Direction::WebRequest, Direction::WebResponse] {
+                    assert!(!core::ptr::eq(a, page(bank, other)));
+                    assert!(!core::ptr::eq(b, page(&PRIMARY_MAILBOXES, other)));
+                }
+            }
+        }
     }
 
     #[test]

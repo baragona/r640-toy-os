@@ -38,6 +38,7 @@ ARG PEER_TMPFS_MIB
 ARG PEER_TMPFS_PATH
 ARG PEER_RUNTIME_DIR
 ARG LINUX_RUNTIME_FILE
+ARG PRIVATE_PAIR_COPY=0
 ARG SECOND_STREAM_EXECUTABLE
 ARG SECOND_STREAM_IPV4
 ARG SECOND_STREAM_PORT
@@ -86,7 +87,7 @@ RUN --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-pay
     linux_compat/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guests/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     for socket_mode in httpd dropbearmulti; do \
-        env -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
+        env -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
     if [ "$LINUX_MODE" = container ]; then \
         STREAM_PEER_IPV4="$PEER_IPV4" STREAM_PEER_PORT="$PEER_LISTEN_PORT" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \

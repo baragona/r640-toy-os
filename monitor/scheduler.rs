@@ -42,15 +42,17 @@ const ORIGINAL_ROLES: [Role; 5] = [
 const ORIGINAL_VMS: usize = ORIGINAL_ROLES.len();
 const SECOND_PROCESS: usize = ORIGINAL_VMS + channel::WORKER_VMS;
 const SECOND_KERNEL: usize = SECOND_PROCESS + 1;
-const EXTRA_VMS: usize = 2 * channel::SECOND_SERVICE as usize;
+const COPY_PROCESS: usize = SECOND_PROCESS + 2;
+const COPY_KERNEL: usize = COPY_PROCESS + 1;
+const EXTRA_VMS: usize = 2 * channel::ADDITIONAL_PROCESSES;
 const VM_COUNT: usize = SECOND_PROCESS + EXTRA_VMS;
 const ROLES: [Role; VM_COUNT] = {
     let mut roles = [Role::Linux; VM_COUNT];
     let mut i = 0;
     while i < VM_COUNT {
         roles[i] = match i {
-            SECOND_PROCESS => Role::SecondProcess,
-            SECOND_KERNEL => Role::Kernel,
+            SECOND_PROCESS | COPY_PROCESS => Role::SecondProcess,
+            SECOND_KERNEL | COPY_KERNEL => Role::Kernel,
             _ if i < ORIGINAL_VMS => ORIGINAL_ROLES[i],
             _ => Role::Worker(i - ORIGINAL_VMS),
         };
@@ -81,6 +83,12 @@ static THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::
 static PEER_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::with_mailboxes(0, channel::PEER_THREAD_SLOTS, &memory::PEER_MAILBOXES),
 );
+static COPY_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
+    super::threads::Threads::with_mailboxes(0, channel::SECOND_ENDPOINTS, &memory::COPY_MAILBOXES),
+);
+const COPY_HELPER_COUNT: usize = channel::PAIR_COPY as usize * (channel::THREAD_SLOTS - 1);
+static COPY_HELPERS: [super::lock::Lock<vmx::Cpu>; COPY_HELPER_COUNT] =
+    [const { super::lock::Lock::new(vmx::Cpu::new()) }; COPY_HELPER_COUNT];
 static SECOND_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::with_mailboxes(0, channel::SECOND_ENDPOINTS, &memory::SECOND_MAILBOXES),
 );
@@ -111,6 +119,10 @@ static RAM: [Ram; VM_COUNT] = {
             guests[vm] = Ram::with_mailboxes(peer_image::FILES, &memory::PEER_MAILBOXES);
             vm += 1;
         }
+    }
+    if channel::PAIR_COPY {
+        guests[COPY_PROCESS] = Ram::with_mailboxes(memory::workload::FILES, &memory::COPY_MAILBOXES);
+        guests[COPY_KERNEL] = Ram::with_mailboxes(&[], &memory::COPY_MAILBOXES);
     }
     if channel::SECOND_SERVICE {
         guests[SECOND_PROCESS] = Ram::with_mailboxes(second_image::FILES, &memory::SECOND_MAILBOXES);
@@ -257,8 +269,9 @@ fn wake_finished_futex(group: &super::threads::Threads, id: usize) {
     }
 }
 
-fn thread_group(role: Role) -> &'static super::lock::Lock<super::threads::Threads> {
-    match role {
+fn thread_group(vm: usize) -> &'static super::lock::Lock<super::threads::Threads> {
+    match ROLES[vm] {
+        Role::SecondProcess if vm == COPY_PROCESS => &COPY_THREADS,
         Role::SecondProcess => &SECOND_THREADS,
         Role::PeerProcess => &PEER_THREADS,
         Role::Worker(index) => &WORKER_THREADS[index],
@@ -283,7 +296,7 @@ fn service_timers(ms: u64) {
     }
     for (id, state) in FUTEX_STATE.iter().enumerate() {
         if state.load(core::sync::atomic::Ordering::Acquire) != FUTEX_TIMED { continue; }
-        let group = thread_group(ROLES[vm_index(id)]);
+        let group = thread_group(vm_index(id));
         group.with(|group| wake_finished_futex(group, id));
     }
     // Also release idle pool cores to reconsider affinity and queue transfers.
@@ -485,7 +498,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             let peer = ROLES[vm_index(id)] == Role::PeerProcess;
             let second = ROLES[vm_index(id)] == Role::SecondProcess;
             let helpers = if second {
-                Some((&WORKER_TURNS[id], &SECOND_THREADS, channel::SECOND_ENDPOINTS))
+                Some((&WORKER_TURNS[id], thread_group(vm_index(id)), channel::SECOND_ENDPOINTS))
             } else if peer {
                 Some((&WORKER_TURNS[id], &PEER_THREADS, channel::PEER_THREAD_SLOTS))
             } else if id == 0 && channel::EXEC_THREADS > 1 {
@@ -503,7 +516,8 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                         turn.fetch_add(1, Relaxed))?;
                     if slot == 0 { return None; }
                     if second {
-                        Some((slot, SECOND_HELPERS.get(slot - 1)?, None, threads))
+                        let helpers = if vm_index(id) == COPY_PROCESS { &COPY_HELPERS[..] } else { &SECOND_HELPERS[..] };
+                        Some((slot, helpers.get(slot - 1)?, None, threads))
                     } else if peer && !channel::PEER_FORK {
                         Some((slot, PEER_PTHREADS.get(slot - 1)?, None, threads))
                     } else if POOL_SIZE != 0 {
@@ -677,7 +691,7 @@ const MEMORY_BASE: usize = DEVICE_SLOT + 1;
 const _: () = assert!(MEMORY_BASE + memory::MEMORY_BANKS <= super::allocation::EXTRA_REPLIES);
 const PEER_ENDPOINTS: usize = channel::PEER_ENDPOINTS;
 const REPLY_END: usize = super::allocation::EXTRA_REPLIES
-    + channel::PRIMARY_ENDPOINTS + PEER_ENDPOINTS + channel::SECOND_ENDPOINTS - 4;
+    + channel::PRIMARY_ENDPOINTS + PEER_ENDPOINTS + channel::ADDITIONAL_ENDPOINTS - 4;
 const CONTAINER_BASE: usize = if channel::WORKER_VMS == 0 && !channel::SECOND_SERVICE {
     REPLY_END
 } else {
@@ -685,7 +699,7 @@ const CONTAINER_BASE: usize = if channel::WORKER_VMS == 0 && !channel::SECOND_SE
     super::resource_manager_calls::second_process(channel::WORKER_VMS) as usize + 2 * EXTRA_VMS
 };
 const PEER_MAILBOX_HANDLE: usize = CONTAINER_BASE + VM_COUNT;
-const MANAGER_HANDLES: usize = PEER_MAILBOX_HANDLE + PEER_ENDPOINTS + channel::SECOND_ENDPOINTS;
+const MANAGER_HANDLES: usize = PEER_MAILBOX_HANDLE + PEER_ENDPOINTS + channel::ADDITIONAL_ENDPOINTS + channel::PAIR_COPY as usize;
 const _: () = assert!(MANAGER_HANDLES <= 256);
 // An assigned process VM keeps its owner across fork, exec and VM-slot reuse.
 static CONTAINER_OWNER: [core::sync::atomic::AtomicUsize; VM_COUNT] =
@@ -728,7 +742,10 @@ impl Manager {
             self.authority.install(handle, Right::Schedule { vm, vcpus: 1, cores: (1 << super::CORES) - 1 })?;
             self.authority.install(handle + EXTRA_VMS, Right::Namespace(vm))?;
         }
-        for slot in 0..channel::SECOND_ENDPOINTS {
+        if channel::PAIR_COPY {
+            self.authority.install(MANAGER_HANDLES - 1, Right::Signal(SECOND_PROCESS))?;
+        }
+        for slot in 0..channel::ADDITIONAL_ENDPOINTS {
             self.authority.install(PEER_MAILBOX_HANDLE + PEER_ENDPOINTS + slot,
                 Right::Mailbox(channel::SECOND_MAILBOX_BASE + slot))?;
         }
@@ -1040,7 +1057,12 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
         },
         _ => 1,
     };
-    let image = if i == SECOND_KERNEL {
+    let image = if i == COPY_PROCESS {
+        if argument != memory::boot::MAIN { return None; }
+        IMAGES[LINUX_ID]
+    } else if i == COPY_KERNEL {
+        IMAGES[1]
+    } else if i == SECOND_KERNEL {
         include_bytes!(concat!(env!("GUEST_DIR"), "/second-kernel.elf")).as_slice()
     } else if role == Role::SecondProcess {
         if argument != memory::boot::EXEC { return None; }
@@ -1064,7 +1086,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     };
     if let Role::Worker(worker) = role { WORKER_IMAGE[worker].store(kind, Relaxed); }
     let loaded = initialize_elf(i, argument, reload, image)?;
-    if matches!(role, Role::PeerProcess | Role::SecondProcess) {
+    if i != COPY_PROCESS && matches!(role, Role::PeerProcess | Role::SecondProcess) {
         let (packet, path) = if role == Role::SecondProcess {
             (second_image::LAUNCH_PACKET, second_image::EXECUTABLE_PATH)
         } else { (peer_image::LAUNCH_PACKET, peer_image::EXECUTABLE_PATH) };
@@ -1211,7 +1233,7 @@ fn step(
     let (slot, expected_tid) = context;
     let ram = &RAM[vm_index(id)];
     let shell = role.linux_abi() && role != Role::Linux;
-    let threads = thread_group(role);
+    let threads = thread_group(vm_index(id));
     let started = channel::EXEC_CHILD && EXEC_STARTED.load(core::sync::atomic::Ordering::Acquire);
     if role == Role::ExecChild && !started { return Some(()); }
     if role == Role::ForkChild && VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER && !NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {

@@ -54,12 +54,17 @@ if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-kernel"; fi
 if [ -n "${SECOND_STREAM_IMAGE_FILES:-}${SECOND_STREAM_IPV4:-}${SECOND_STREAM_PORT:-}" ]; then
     test "${PRIVATE_STREAM:-0}" = 1 && test -n "${PEER_IMAGE_FILES:-}" && test -s "${SECOND_STREAM_IMAGE_FILES:-}" || exit 1
     test -s "${SECOND_STREAM_PROGRAM:-}" && test -n "${SECOND_STREAM_PORT:-}" || exit 1
-    python3 - "$TOY_IPV4" "$PEER_IPV4" "$SECOND_STREAM_IPV4" <<'PYNET'
+    if [ "${PRIVATE_PAIR_COPY:-0}" = 1 ]; then
+        test "$PEER_IPV4" = "$SECOND_STREAM_IPV4" && test "$PEER_LISTEN_PORT" = "$SECOND_STREAM_PORT" &&
+            test "${CONTAINER_EXEC_AFTER_LISTEN:-0}" = 1 || exit 1
+    else
+        python3 - "$TOY_IPV4" "$PEER_IPV4" "$SECOND_STREAM_IPV4" <<'PYNET'
 import sys
 hosts = {int(ip, 16) for ip in sys.argv[1:]}
 if len(hosts) != 3 or len({ip >> 8 for ip in hosts}) != 1 or any(ip & 255 in (0, 255) for ip in hosts):
     sys.exit("private streams need three distinct host addresses in the same /24")
 PYNET
+    fi
     images="$images second-kernel"
     cp "$SECOND_STREAM_IMAGE_FILES" "$out/second-process.rs"
 else
