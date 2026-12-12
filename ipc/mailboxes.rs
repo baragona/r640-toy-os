@@ -80,13 +80,12 @@ pub const fn worker_mailbox(worker: usize) -> usize {
     if PEER_FORK { (if PEER_THREAD_SLOTS > EXEC_ENDPOINTS { PEER_THREAD_SLOTS } else { EXEC_ENDPOINTS }) + worker } else { EXEC_ENDPOINTS + CORE_THREADS - 1 + worker }
 }
 pub const fn worker_table(worker: usize) -> usize { if worker == 0 { 1 } else if PEER_FORK { THREAD_SLOTS + worker } else { worker + 3 } }
-pub const fn worker_helper_mailbox(worker: usize) -> Option<usize> {
-    if PEER_FORK { return None; }
-    let offset = match worker { 1 => 0, 2 => 1, 4 => 2, _ => return None };
-    if worker < WORKER_VMS { Some(worker_mailbox(WORKER_VMS) + offset) } else { None }
-}
-const BASE_ENDPOINTS: usize = worker_mailbox(WORKER_VMS) + if CORE_THREADS > 1 { 3 } else { 0 };
-const BASE_HELPERS: usize = if PEER_FORK { PEER_THREAD_SLOTS - 1 } else if WORKER_VMS == 0 { 0 } else { EXEC_THREADS + CORE_THREADS + 1 };
+// Workers lease helpers from the same pool as the other prefork
+// processes. No helper endpoint is tied to a worker's ordinal.
+const BASE_ENDPOINTS: usize = worker_mailbox(WORKER_VMS);
+const RESERVED_HELPERS: usize = if PEER_FORK { PEER_THREAD_SLOTS - 1 }
+    else if WORKER_VMS == 0 { 0 } else { EXEC_THREADS - 1 + CORE_THREADS - 1 };
+const BASE_HELPERS: usize = RESERVED_HELPERS + if CORE_THREADS > 1 { THREAD_SLOTS - 1 } else { 0 };
 pub const THREAD_POOL_LIMIT: usize = match option_env!("LINUX_THREAD_POOL") {
     None => BASE_HELPERS,
     Some(s) => match s.as_bytes() {
@@ -104,7 +103,7 @@ pub const WORKER_VCPUS: usize = match option_env!("LINUX_WORKER_VCPUS") {
     Some(n) => match n.as_bytes() { b"" | b"1" => 1, b"2" => 2, _ => panic!("unsupported worker vCPU count") },
 };
 const _: () = assert!(WORKER_VCPUS == 1 || WORKER_VMS != 0);
-pub const PRIMARY_ENDPOINTS: usize = if PEER_FORK { EXEC_ENDPOINTS } else { BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(BASE_HELPERS) };
+pub const PRIMARY_ENDPOINTS: usize = if PEER_FORK { EXEC_ENDPOINTS } else { BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(RESERVED_HELPERS) };
 pub const PEER_ENDPOINTS: usize = if PEER_FORK { worker_mailbox(WORKER_VMS) } else { PEER_THREAD_SLOTS };
 // Manager and monitor must assign identical handles for any launch plan.
 // The original namespaces end at 44. Reserve a device and up to three
@@ -135,11 +134,6 @@ pub const THREAD_POOL_MASK: u64 = if PEER_FORK {
         while i < EXEC_THREADS { mask |= 1 << exec_thread_mailbox(i); i += 1; }
         i = 1;
         while i < CORE_THREADS { mask |= 1 << core_thread_mailbox(i); i += 1; }
-        i = 0;
-        while i < WORKER_VMS {
-            if let Some(endpoint) = worker_helper_mailbox(i) { mask |= 1 << endpoint; }
-            i += 1;
-        }
     }
     let mut extra = BASE_ENDPOINTS;
     while extra < PRIMARY_ENDPOINTS { mask |= 1 << extra; extra += 1; }
@@ -328,7 +322,7 @@ impl Role {
             Self::PeerProcess => mailbox < PEER_THREAD_SLOTS,
             Self::ExecChild => (0..EXEC_THREADS).any(|i| exec_thread_mailbox(i) == mailbox),
             Self::ForkChild => (0..CORE_THREADS).any(|i| core_thread_mailbox(i) == mailbox),
-            Self::Worker(worker) => mailbox == worker_mailbox(worker) || Some(mailbox) == worker_helper_mailbox(worker),
+            Self::Worker(worker) => mailbox == worker_mailbox(worker),
             other => other.primary_socket_slot() == Some(mailbox),
         }
     }
@@ -388,10 +382,13 @@ fn exec_thread_mailboxes_fit_the_image_and_do_not_overlap_other_processes() {
     for worker in 0..WORKER_VMS {
         assert!(!core::mem::replace(&mut used[worker_mailbox(worker)], true));
         assert!(!core::mem::replace(&mut tables[worker_table(worker)], true));
-        if let Some(helper) = worker_helper_mailbox(worker) {
-            assert!(!core::mem::replace(&mut used[helper], true));
+        assert_eq!(THREAD_POOL_MASK & (1 << worker_mailbox(worker)), 0);
+        for mailbox in 0..SOCKET_ENDPOINTS {
+            assert_eq!(Role::Worker(worker).accepts_reply(mailbox, 0, &[]), mailbox == worker_mailbox(worker));
         }
     }
+    assert_eq!(THREAD_POOL_MASK.count_ones() as usize, THREAD_POOL_LIMIT);
+    assert_eq!(THREAD_POOL_MASK >> SOCKET_ENDPOINTS, 0);
     assert!(MAILBOX_END <= DMA_BASE); // DMA region in guest_layout.ld
     // Large peer profiles move the DMA pool with the end of the mailboxes.
     // The 17-core layout places the diagnostic page above the complete pool.

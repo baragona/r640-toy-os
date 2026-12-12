@@ -654,10 +654,6 @@ impl Threads {
                             super::channel::exec_thread_mailbox(i)
                         } else if super::channel::CORE_THREADS > 1 && self.slots[0].syscall.endpoint_slot() == super::channel::THREAD_SLOTS - 1 {
                             super::channel::core_thread_mailbox(i)
-                        } else if let Some(worker) = (0..super::channel::WORKER_VMS).find(|&n|
-                            super::channel::worker_mailbox(n) == self.slots[0].syscall.endpoint_slot()) {
-                            if i != 1 { return Some(EINVAL); }
-                            super::channel::worker_helper_mailbox(worker)?
                         } else if self.slots[0].syscall.endpoint_slot() == 0 && core::ptr::eq(
                             self.slots[0].syscall.mailboxes(), &super::memory::PRIMARY_MAILBOXES) {
                             super::channel::primary_thread_mailbox(i)

@@ -1541,7 +1541,6 @@ fn step(
                                 initialize_elf(vm_index(id), memory::boot::EXEC, true, image)?;
                                 args.install(ram, ids).ok()?;
                                 group.reset_exec_signal_stack();
-                                if channel::worker_helper_mailbox(worker).is_some() { group.admit_slot(1)?; }
                                 ram.mailboxes().socket_endpoint(channel::worker_mailbox(worker))?.socket_control().fork_generation.store(
                                     ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
                                 if DIAGNOSTIC {

@@ -282,9 +282,6 @@ pub fn run() -> ! {
         }
         let bank = if crate::link::channel::PEER_FORK { crate::link::channel::SOCKET_ENDPOINTS } else { 0 };
         grant_reply((bank + crate::link::channel::worker_mailbox(worker)) as u32, schedule, 0);
-        if let Some(helper) = crate::link::channel::worker_helper_mailbox(worker) {
-            grant_reply(helper as u32, schedule, 0);
-        }
         assert_eq!(__cpuid_count(abi::RESUME + schedule, 0).eax, 0);
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);
