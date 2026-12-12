@@ -1684,21 +1684,21 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     assert!(SERVICE.publish_file_data().is_none());
     let mut ept = Ept::new();
     ept.init(&CLIENT, Role::PeerProcess, include_bytes!(env!("PEER_PROGRAM"))).unwrap();
-    assert_eq!(FOREIGN.map_tmpfs(0, PAGE), Err(19));
+    assert_eq!(FOREIGN.map_tmpfs(0, PAGE, 3), Err(19));
     let endpoint = BANK.socket_endpoint(0).unwrap();
     let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
     let mut process = linux_syscalls::Process::with_mailboxes(0, &BANK);
-    let mut map = |first: i64| {
+    let mut map = |first: i64, len: u64, prot: u64| {
         let mut regs = [0; 15];
         regs[0] = 9;
-        regs[4] = 2 * PAGE as u64;
-        regs[3] = 3;
+        regs[4] = len;
+        regs[3] = prot;
         regs[9] = 1;
         regs[7] = 16;
         assert_eq!(process.call(&CLIENT, &mut regs), Some(true));
         let mut packet = [0; 32];
         assert_eq!(service.receive(&mut packet), Received::Message(32));
-        assert_eq!(packet.as_slice(), [9u64, 16, 2 * PAGE as u64, 3].map(u64::to_le_bytes).concat());
+        assert_eq!(packet.as_slice(), [9u64, 16, len, prot].map(u64::to_le_bytes).concat());
         assert!(service.send(&first.to_le_bytes()));
         assert!(process.mapping_ready());
         assert!(!process.ready(&CLIENT, &mut regs[0]));
@@ -1706,11 +1706,12 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
         assert!(process.ready(&CLIENT, &mut regs[0]));
         regs[0] as i64
     };
-    assert_eq!(map(-9), -9);
-    assert_eq!(map(i64::MAX), -22);
-    assert_eq!(map(channel::FILE_PAGES as i64 - 1), -22);
-    let addr = usize::try_from(map(0)).unwrap();
-    let alias = usize::try_from(map(0)).unwrap();
+    let mut rw = |first| map(first, 2 * PAGE as u64, 3);
+    assert_eq!(rw(-9), -9);
+    assert_eq!(rw(i64::MAX), -22);
+    assert_eq!(rw(channel::FILE_PAGES as i64 - 1), -22);
+    let addr = usize::try_from(rw(0)).unwrap();
+    let alias = usize::try_from(rw(0)).unwrap();
     assert_ne!(addr, alias);
     let refs = endpoint.socket_control().mapped_files.first().unwrap();
     assert_eq!(refs.load(Acquire), 2);
@@ -1728,4 +1729,27 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     CLIENT.release_shared();
     assert_eq!(refs.load(Acquire), 0);
     assert_eq!(ept.permissions(alias), 0);
+    let ro = usize::try_from(map(0, 4, 1)).unwrap();
+    assert_eq!(ept.permissions(ro), 1);
+    assert!(!CLIENT.user_range(ro, 4, true));
+    CLIENT.change_anonymous(ro, PAGE, Some(0)).unwrap();
+    if channel::PEER_FORK {
+        static CHILD_HIGH: LinuxPages = LinuxPages::new();
+        static CHILD: Ram = Ram::with_test_bank(&CHILD_HIGH, peer::FILES, &BANK);
+        let mut child = Ept::new();
+        child.init(&CHILD, Role::Worker(0), include_bytes!(env!("PEER_PROGRAM"))).unwrap();
+        CLIENT.copy_process_image(&CHILD).unwrap();
+        assert_eq!(refs.load(Acquire), 2);
+        assert_eq!(CHILD.change_anonymous(ro, PAGE, Some(3)), Err(13));
+        CHILD.change_anonymous(ro, PAGE, Some(1)).unwrap();
+        assert_eq!(child.permissions(ro), 1);
+        CHILD.release_shared();
+    }
+    assert_eq!(CLIENT.change_anonymous(ro, PAGE, Some(3)), Err(13));
+    assert_eq!(ept.permissions(ro), 0);
+    CLIENT.change_anonymous(ro, PAGE, Some(1)).unwrap();
+    assert_eq!(ept.permissions(ro), 1);
+    ept.check_isolation(&CLIENT, Role::PeerProcess);
+    CLIENT.release_shared();
+    assert_eq!(refs.load(Acquire), 0);
 }

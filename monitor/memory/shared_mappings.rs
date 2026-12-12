@@ -11,7 +11,7 @@ use super::{AtomicU8, EptLeaf, GuestPage, LeafTable, OwnedPage, Ram, PAGE, STACK
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 use super::super::channel;
-use core::sync::atomic::AtomicU16;
+use core::sync::atomic::{AtomicBool, AtomicU16};
 
 pub(super) const ENABLED: bool = channel::PREFORK || channel::PEER_FORK || channel::FILE_PAGES != 0;
 const SLOTS: usize = channel::budget(option_env!("SHARED_MEMORY_PAGES"), 8, STACK_TOP / PAGE);
@@ -43,10 +43,16 @@ pub(super) struct Mappings {
     pub table: LeafTable,
     // Zero means absent. Live values are one-based frame indexes.
     frames: [AtomicU16; SLOTS],
+    // A read-only file grant stays read-only through PROT_NONE and fork.
+    read_only: [AtomicBool; SLOTS],
 }
 impl Mappings {
     pub const fn empty() -> Self {
-        Self { table: LeafTable::empty(), frames: [const { AtomicU16::new(0) }; SLOTS] }
+        Self {
+            table: LeafTable::empty(),
+            frames: [const { AtomicU16::new(0) }; SLOTS],
+            read_only: [const { AtomicBool::new(false) }; SLOTS],
+        }
     }
     fn frame(&self, slot: usize) -> Option<usize> {
         usize::from(self.frames.get(slot)?.load(Acquire)).checked_sub(1)
@@ -75,7 +81,8 @@ impl Mappings {
         ram.1[page / PAGE].store(prot, Relaxed);
         ram.mapping_changed();
     }
-    fn install(&self, ram: &Ram, slot: usize, frame: usize, prot: u8) {
+    fn install(&self, ram: &Ram, slot: usize, frame: usize, prot: u8, read_only: bool) {
+        self.read_only[slot].store(read_only, Relaxed);
         self.frames[slot].store((frame + 1) as u16, Release);
         self.protect(ram, slot, prot);
     }
@@ -95,7 +102,7 @@ impl Mappings {
             if let Some(frame) = self.frame(slot) {
                 // Both tasks are stopped, and the source mapping holds a reference.
                 references(ram, frame).fetch_add(1, AcqRel);
-                target.install(child, slot, frame, ram.1[STACK_TOP / PAGE + slot].load(Relaxed));
+                target.install(child, slot, frame, ram.1[STACK_TOP / PAGE + slot].load(Relaxed), self.read_only[slot].load(Relaxed));
             }
         }
     }
@@ -104,7 +111,8 @@ impl Mappings {
         self.frames.windows(pages)
             .position(|run| run.iter().all(|f| f.load(Acquire) == 0)).ok_or(12)
     }
-    pub fn map_file(&self, ram: &Ram, first: usize, len: usize) -> Result<usize, i32> {
+    pub fn map_file(&self, ram: &Ram, first: usize, len: usize, prot: u8) -> Result<usize, i32> {
+        if !matches!(prot, 1 | 3) { return Err(22); }
         let pages = len.div_ceil(PAGE);
         let end = first.checked_add(pages).ok_or(22)?;
         let data = ram.mailboxes().file_data.wait(|data| *data).ok_or(19)?;
@@ -113,7 +121,7 @@ impl Mappings {
         for i in 0..pages {
             let frame = FRAMES + first + i;
             references(ram, frame).fetch_add(1, AcqRel);
-            self.install(ram, slot + i, frame, 3);
+            self.install(ram, slot + i, frame, prot, prot == 1);
         }
         Ok(STACK_TOP + slot * PAGE)
     }
@@ -131,7 +139,7 @@ impl Mappings {
             }
             for i in 0..pages {
                 for byte in &DATA.0[base + i] { byte.store(0, Relaxed); }
-                self.install(ram, slot + i, base + i, prot as u8);
+                self.install(ram, slot + i, base + i, prot as u8, false);
             }
             return Ok(STACK_TOP + slot * PAGE);
         }
@@ -142,6 +150,7 @@ impl Mappings {
         let slot = (addr - STACK_TOP) / PAGE;
         let range = slot..slot + len.div_ceil(PAGE);
         if range.end > SLOTS || range.clone().any(|i| self.frame(i).is_none()) { return Err(12); }
+        if prot == Some(3) && range.clone().any(|i| self.read_only[i].load(Relaxed)) { return Err(13); }
         for i in range {
             match prot { None => self.remove(ram, i), Some(p) => self.protect(ram, i, p) }
         }

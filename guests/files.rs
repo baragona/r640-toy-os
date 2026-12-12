@@ -1155,7 +1155,7 @@ impl Files {
     pub fn map_file(&mut self, slot: usize, fd: u64, len: usize, prot: u64, pinned: impl Fn(usize) -> bool) -> i64 {
         let handle = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
         let Node::Temporary(index) = handle.node else { return -19 };
-        if handle.status_flags & 3 != 2 || prot != 3 { return -13; }
+        if !matches!((handle.status_flags & 3, prot), (0, 1) | (2, 1 | 3)) { return -13; }
         self.temporary[index].map(&mut self.blocks, slot, len, pinned).map_or_else(|e| e, |i| i as i64)
     }
     pub fn truncate(&mut self, fd: u64, len: u64) -> i64 {

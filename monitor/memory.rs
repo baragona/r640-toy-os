@@ -543,8 +543,8 @@ impl Ram {
             Some(())
         })
     }
-    pub(super) fn map_tmpfs(&self, first: usize, len: usize) -> Result<usize, i32> {
-        self.shared().ok_or(19)?.map_file(self, first, len)
+    pub(super) fn map_tmpfs(&self, first: usize, len: usize, prot: u8) -> Result<usize, i32> {
+        self.shared().ok_or(19)?.map_file(self, first, len, prot)
     }
     fn storage_segment(&self, role: Role, addr: usize, mem: usize, file_size: usize, flags: u32) -> Option<StorageGrant> {
         if role != Role::Kernel || addr != HIGH_BASE || file_size != 0 || flags != 6 { return None; }

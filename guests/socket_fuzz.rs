@@ -981,6 +981,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, map(ro), &[]).0, -13);
         assert_eq!(request(&mut service, 0, map(rw), &[]), (0, vec![]));
         for fd in [ro, rw] {
+            assert_eq!(request(&mut service, 0, [abi::MAP_TMPFS, fd, len, 1], &[]), (0, vec![]));
             assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0);
         }
         assert_eq!(request(&mut service, 0, map(rw), &[]).0, -9);
