@@ -33,7 +33,9 @@ fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
     [Some(b"/tmp".as_slice()), extra_mount(), runtime_directory()].into_iter().flatten()
         .find(|root| path.strip_prefix(*root).is_some_and(|tail| tail.starts_with(b"/")))
 }
-const TEMP_DIRS: usize = if TEMP_FILES == 0 { 4 } else if crate::link::channel::CORE_THREADS > 1 { 40 } else { 16 };
+// A mounted tree can shard its files across many small cache directories.
+const TEMP_DIRS: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() { MOUNTED_FILES / 2 }
+    else if TEMP_FILES == 0 { 4 } else if crate::link::channel::CORE_THREADS > 1 { 40 } else { 16 };
 #[cfg(large_tmpfs)]
 pub(crate) const TEMP_BLOCKS: usize = match usize::from_str_radix(env!("CONTAINER_TMPFS_MIB"), 10) {
     Ok(mib) => mib * 256,
@@ -2058,6 +2060,20 @@ fn replacing_a_file_preserves_both_open_inodes() {
         assert_eq!(files.pread(fd, 0, &mut data), Ok(1));
         assert_eq!(data[0], expected);
     }
+}
+
+#[test]
+fn mounted_cache_directories_are_bounded_and_reusable() {
+    if extra_mount().is_none() { return; }
+    let mut files = Files::new();
+    let events = crate::events::Events::new();
+    // The mount point itself occupies the first directory slot.
+    for index in 1..MOUNTED_FILES / 2 {
+        assert_eq!(files.mkdir(format!("/tmp/{index:02x}").as_bytes(), 0o700), 0);
+    }
+    assert_eq!(files.mkdir(b"/tmp/overflow", 0o700), -28);
+    assert_eq!(files.remove_directory(b"/tmp/01", &events), 0);
+    assert_eq!(files.mkdir(b"/tmp/reused", 0o700), 0);
 }
 
 #[test]
