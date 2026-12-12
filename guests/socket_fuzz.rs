@@ -491,9 +491,19 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     if sockets::LISTEN_PORT != sockets::STREAM_PEER_PORT {
         assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, -111);
     }
+    if net::LOOPBACK_CLIENT {
+        assert_eq!(ip, net::LOOPBACK);
+        address[2..4].copy_from_slice(&(sockets::STREAM_PEER_PORT ^ 1).to_be_bytes());
+        assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, -111);
+    }
     address[2..4].copy_from_slice(&sockets::STREAM_PEER_PORT.to_be_bytes());
     assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
     assert!(peer.accept());
+    if net::LOOPBACK_CLIENT {
+        let (ret, local) = request(service, 0, [GETSOCKNAME, fd, 0, 0], &[]);
+        assert_eq!(ret, 0);
+        assert_eq!(&local[4..8], &ip);
+    }
     assert_eq!(request(service, 0, [GETPEERNAME, fd, 0, 0], &[]), (0, address.to_vec()));
     let ep = request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
     let mut interest = [0; EPOLL_EVENT_BYTES];
@@ -953,7 +963,19 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, exec, socket, &[]).0, fd);
         assert_eq!(request(&mut service, exec, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
     }
-    if let Some(ip) = crate::net::STREAM_PEER { granted_byte_stream(&mut service, ip); }
+    if net::LOOPBACK_SERVER {
+        use abi::*;
+        let fd = request(&mut service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
+        let mut address = [0; 16];
+        address[..2].copy_from_slice(&2u16.to_ne_bytes());
+        address[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+        address[4..8].copy_from_slice(&net::ADDRESS);
+        assert_eq!(request(&mut service, 0, [BIND, fd, 0, 16], &address).0, -99);
+        address[4..8].copy_from_slice(&net::LOOPBACK);
+        assert_eq!(request(&mut service, 0, [BIND, fd, 0, 16], &address).0, 0);
+        assert_eq!(request(&mut service, 0, [GETSOCKNAME, fd, 0, 0], &[]), (0, address.to_vec()));
+        assert_eq!(request(&mut service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    } else if let Some(ip) = net::STREAM_PEER { granted_byte_stream(&mut service, ip); }
     if link::channel::CONTAINER_PROCESS && !link::channel::SQL_RECOVERY_TEST {
         save_stdin_for_here_document(&mut service);
     }

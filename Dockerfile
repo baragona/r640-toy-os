@@ -45,6 +45,7 @@ ARG SECOND_STREAM_PORT
 ARG PEER_IPV4
 ARG WORKLOAD_NETWORK=lan
 ARG PRIVATE_STREAM=0
+ARG SHARED_LOOPBACK=0
 ARG LINUX_LISTEN_PORT=8080
 ARG PEER_LISTEN_PORT
 ARG LINUX_BIND=10.0.2.15
@@ -87,10 +88,13 @@ RUN --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-pay
     linux_compat/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guests/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     for socket_mode in httpd dropbearmulti; do \
-        env -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
+        env -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
     if [ "$LINUX_MODE" = container ]; then \
-        STREAM_PEER_IPV4="$PEER_IPV4" STREAM_PEER_PORT="$PEER_LISTEN_PORT" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \
+        for client in 0 $(if [ "$SHARED_LOOPBACK" = 1 ]; then echo 1; fi); do \
+            port=$PEER_LISTEN_PORT; if [ "$client" = 1 ]; then port=$LINUX_LISTEN_PORT; fi; \
+            LOOPBACK_CLIENT="$client" STREAM_PEER_IPV4="$PEER_IPV4" STREAM_PEER_PORT="$port" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \
+        done; \
     fi && \
     TMPDIR=/run/monitor-tests rustc --edition=2021 -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes $peer_test --test monitor/monitor_tests.rs -o /run/monitor-tests/check && RUST_MIN_STACK=16777216 /run/monitor-tests/check && rm /run/monitor-tests/check && \
     cargo clippy --locked --release --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks -D clippy::missing_safety_doc -D clippy::multiple_unsafe_ops_per_block && \

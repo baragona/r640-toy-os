@@ -64,6 +64,18 @@ descriptor, the client can reconnect to the same listener. The services
 discard unread bytes before reusing the rings. A half-close keeps the
 connection allocated.
 
+### Share one loopback port
+
+With a private stream pair, set `SHARED_LOOPBACK=1` and
+`LINUX_LISTEN_PORT=80` to let the peer connect to the primary at
+`127.0.0.1:80`. The primary can bind loopback or the wildcard address.
+The peer sees a loopback source address. Other loopback ports stay local
+to each container. Each still has its own filesystem and service kernel.
+This grant supports one live connection at a time. It currently occupies
+the first stream, so it cannot yet be combined with two upstream services.
+
+### Two upstream services
+
 To connect the primary process to two services at once, supply a
 `second-payload` build context in addition to `peer-payload`. Set
 `SECOND_STREAM_EXECUTABLE` to the packaged executable basename,

@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
 out=$1
+unset LOOPBACK_CLIENT
+if [ "${SHARED_LOOPBACK:-0}" = 1 ]; then
+    test "${PRIVATE_STREAM:-0}" = 1 && test -n "${PEER_IMAGE_FILES:-}" || exit 1
+    # The second destination in a three-service deployment is an independent IP peer.
+    test -z "${SECOND_STREAM_IMAGE_FILES:-}" || test "${PRIVATE_PAIR_COPY:-0}" = 1 || exit 1
+fi
 case "${CONTAINER_START_TOGETHER:-0}:${CONTAINER_WAIT_FOR_PEER:-0}" in
     0:0|1:0|0:1) ;;
     *) echo "select at most one private startup mode" >&2; exit 1 ;;
@@ -102,6 +108,7 @@ for image in $images; do (
         export LINUX_LISTEN_PORT=${PEER_LISTEN_PORT:-$primary_port}
         unset SECOND_STREAM_IPV4 SECOND_STREAM_PORT
         export STREAM_PEER_PORT=$primary_port
+        export LOOPBACK_CLIENT=${SHARED_LOOPBACK:-0}
         export TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null
         unset LINUX_RUNTIME_FILE
         # Only the service holding the listener signal grant may send it.

@@ -20,8 +20,12 @@ const fn ipv4(hex: &str) -> [u8; 4] {
     value.to_be_bytes()
 }
 pub(crate) const ADDRESS: [u8; 4] = ipv4(env!("TOY_IPV4"));
+pub(crate) const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+pub(crate) const SHARED_LOOPBACK: bool = matches!(option_env!("SHARED_LOOPBACK"), Some(v) if matches!(v.as_bytes(), b"1"));
+pub(crate) const LOOPBACK_CLIENT: bool = SHARED_LOOPBACK && matches!(option_env!("LOOPBACK_CLIENT"), Some(v) if matches!(v.as_bytes(), b"1"));
+pub(crate) const LOOPBACK_SERVER: bool = SHARED_LOOPBACK && !LOOPBACK_CLIENT;
 pub(crate) const STREAM_PEER: Option<[u8; 4]> = match (option_env!("PRIVATE_STREAM"), option_env!("STREAM_PEER_IPV4")) {
-    (Some(mode), Some(ip)) if matches!(mode.as_bytes(), b"1") => Some(ipv4(ip)),
+    (Some(mode), Some(ip)) if matches!(mode.as_bytes(), b"1") => Some(if LOOPBACK_CLIENT { LOOPBACK } else { ipv4(ip) }),
     _ => None,
 };
 pub(crate) const SECOND_STREAM_PEER: Option<[u8; 4]> = match (STREAM_PEER, option_env!("SECOND_STREAM_IPV4")) {

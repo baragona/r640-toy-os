@@ -82,6 +82,7 @@ pub struct Sockets<'a> {
     local_mac: Option<[u8; 6]>,
     listener: Listener,
     listener_nonblocking: bool,
+    bound_loopback: bool,
     streams: [Stream; 3],
     native_ready: [u32; 2],
     dial_completion_pending: bool,
@@ -130,7 +131,9 @@ impl Grant {
         };
         address[..2].copy_from_slice(&2u16.to_ne_bytes());
         address[2..4].copy_from_slice(&port.to_be_bytes());
-        address[4..8].copy_from_slice(&if peer { ip } else { crate::net::ADDRESS });
+        let loopback = crate::net::SHARED_LOOPBACK && matches!(self, Self::First);
+        let host = if loopback { crate::net::LOOPBACK } else if peer { ip } else { crate::net::ADDRESS };
+        address[4..8].copy_from_slice(&host);
         Some(address)
     }
 }
@@ -278,6 +281,7 @@ impl<'a> Sockets<'a> {
                 Listener::Closed
             },
             listener_nonblocking: false,
+            bound_loopback: false,
             native_ready: [0; 2],
             dial_completion_pending: false,
             streams: core::array::from_fn(|_| Stream {
@@ -1155,11 +1159,6 @@ impl<'a> Sockets<'a> {
                 hits
             }
             CONNECT if (fd == LISTENER && !owns_listener) || ((fd == DIAL_FD || extra) && !self.descriptors[process].owns(dial)) => -9,
-            CONNECT if body.len() == 16 && body[..2] == [2, 0]
-                && ((fd == LISTENER && self.listener == Listener::Created)
-                    || ((fd == DIAL_FD || extra) && self.streams[dial].client == Some(0)))
-                && Server::local_address(body[4..8].try_into().ok()?)
-                && (self.listener != Listener::Listening || body[2..4] != LISTEN_PORT.to_be_bytes()) => -111,
             CONNECT
                 if ((fd == LISTENER && self.listener == Listener::Created) || ((fd == DIAL_FD || extra) && self.streams[dial].client == Some(0)))
                     && body.len() == 16
@@ -1167,13 +1166,21 @@ impl<'a> Sockets<'a> {
                 let ip: [u8; 4] = body[4..8].try_into().ok()?;
                 let port = u16::from_be_bytes([body[2], body[3]]);
                 let route = [Grant::First, Grant::Second].into_iter()
-                    .find(|g| g.endpoint() == Some((ip, port)));
-                if route.is_none() && [crate::net::STREAM_PEER, crate::net::SECOND_STREAM_PEER].contains(&Some(ip)) {
-                    break 'connect -111;
-                }
+                    .find(|g| !(crate::net::LOOPBACK_SERVER && matches!(g, Grant::First))
+                        && g.endpoint() == Some((ip, port)));
+                // Only the exact granted loopback port crosses the container boundary.
+                // Other local connections still need a listener in this service.
                 let direct = route.is_some();
-                if crate::net::STREAM_PEER.is_some() && !direct && !Server::local_address(ip) {
-                    break 'connect -101;
+                if !direct {
+                    if Server::local_address(ip) {
+                        if self.listener != Listener::Listening || port != LISTEN_PORT {
+                            break 'connect -111;
+                        }
+                    } else if [crate::net::STREAM_PEER, crate::net::SECOND_STREAM_PEER].contains(&Some(ip)) {
+                        break 'connect -111;
+                    } else if crate::net::STREAM_PEER.is_some() {
+                        break 'connect -101;
+                    }
                 }
                 if let Some(route) = route {
                     use crate::link::channel::local_stream::ConnectError;
@@ -1621,6 +1628,7 @@ impl<'a> Sockets<'a> {
             SOCKET => {
                 self.events.forget(LISTENER);
                 self.listener = Listener::Created;
+                self.bound_loopback = false;
                 self.listener_nonblocking = b & SOCK_NONBLOCK != 0;
                 self.descriptors[process].listener = Some(b & SOCK_CLOEXEC != 0);
                 LISTENER as i64
@@ -1628,11 +1636,13 @@ impl<'a> Sockets<'a> {
             BIND | LISTEN | ACCEPT if fd != LISTENER || self.listener == Listener::Closed => -9,
             BIND if self.listener != Listener::Created || c != 16 || body.len() != 16 => -22,
             BIND if body[..2] != [2, 0] || body[2..4] != LISTEN_PORT.to_be_bytes()
-                || !(body[4..8] == [0; 4] || body[4..8] == crate::net::ADDRESS) =>
+                || !(body[4..8] == [0; 4] || !crate::net::LOOPBACK_SERVER && body[4..8] == crate::net::ADDRESS
+                    || crate::net::SHARED_LOOPBACK && body[4..8] == crate::net::LOOPBACK) =>
             {
                 -99
             }
             BIND => {
+                self.bound_loopback = body[4..8] == crate::net::LOOPBACK;
                 self.listener = Listener::Bound;
                 0
             }
@@ -1641,7 +1651,7 @@ impl<'a> Sockets<'a> {
                 #[cfg(not(test))]
                 let first = self.listener == Listener::Bound;
                 self.listener = Listener::Listening;
-                if crate::net::STREAM_PEER.is_some() { Grant::First.stream().set_listening(true); }
+                if crate::net::STREAM_PEER.is_some() && !crate::net::LOOPBACK_CLIENT { Grant::First.stream().set_listening(true); }
                 #[cfg(not(test))]
                 if first && process == 0 && crate::link::channel::EXEC_AFTER_LISTEN {
                     Link::signal(crate::link::channel::LISTENER_READY_SIGNAL);
@@ -1683,6 +1693,7 @@ impl<'a> Sockets<'a> {
             GETSOCKNAME if fd == LISTENER && self.listener != Listener::Closed => {
                 copied = SOCKADDR_BYTES;
                 self.reply[8..8 + copied].copy_from_slice(&self.streams[0].tcp.address(false));
+                if self.bound_loopback { self.reply[12..16].copy_from_slice(&crate::net::LOOPBACK); }
                 0
             }
             READ | WRITE if matches!(state, Native::Connecting(_)) => -11,
