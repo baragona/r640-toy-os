@@ -558,8 +558,36 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     assert_eq!(peer.write(b"NEXT"), Ok(4));
     assert_eq!(request(service, 0, [READ, next, 0, 4], &[]), (4, b"NEXT".to_vec()));
     assert_eq!(request(service, 0, [CLOSE, next, 0, 0], &[]).0, 0);
+    // An asynchronous reconnect must wait for the old server descriptor
+    // without returning EAGAIN or exposing the previous stream's EOF.
+    let pending = request(service, 0, [SOCKET, 2, 0x801, 6], &[]).0 as u64;
+    let connect = [CONNECT, pending, 0, 16];
+    let writable = [POLL, pending | (4 << 32), u64::MAX, 0];
+    assert_eq!(request(service, 0, connect, &address).0, -115);
+    assert_eq!(request(service, 0, connect, &address).0, -114);
+    assert_eq!(request(service, 0, writable, &[]).0, 0);
+    assert_eq!(request(service, 0, [WRITE, pending, 0, 1], b"x").0, -11);
     peer.release();
-    peer.set_listening(false);
+    peer.rearm();
+    assert_eq!(request(service, 0, writable, &[]), (1, 4u16.to_le_bytes().to_vec()));
+    assert_eq!(request(service, 0, [GETSOCKOPT, pending, 1, 4], &[]), (0, vec![0; 4]));
+    assert!(peer.accept());
+    assert_eq!(request(service, 0, [WRITE, pending, 0, 1], b"y").0, 1);
+    assert_eq!(peer.read(&mut response, false), Ok(1));
+    assert_eq!(response[0], b'y');
+    assert_eq!(request(service, 0, [CLOSE, pending, 0, 0], &[]).0, 0);
+    // Cancelling a pending dial must leave the grant available for retry.
+    for cancel in [true, false] {
+        assert_eq!(request(service, 0, [SOCKET, 2, 0x801, 6], &[]).0, pending as i64);
+        assert_eq!(request(service, 0, connect, &address).0, -115);
+        if !cancel {
+            peer.set_listening(false);
+            assert_eq!(request(service, 0, writable, &[]), (1, 24u16.to_le_bytes().to_vec()));
+            assert_eq!(request(service, 0, [GETSOCKOPT, pending, 1, 4], &[]), (0, 111i32.to_le_bytes().to_vec()));
+        }
+        assert_eq!(request(service, 0, [CLOSE, pending, 0, 0], &[]).0, 0);
+    }
+    peer.release();
 }
 
 fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {

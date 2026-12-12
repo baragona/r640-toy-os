@@ -165,8 +165,25 @@ impl DescriptorTable {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum Native {
+    #[default]
+    Inactive,
+    Connecting(Grant),
+    Connected(Grant),
+    Refused,
+}
+
+impl Native {
+    fn release(&mut self) {
+        if let Self::Connected(grant) = core::mem::take(self) {
+            grant.stream().release();
+        }
+    }
+}
+
 struct Stream {
-    native: Option<Grant>,
+    native: Native,
     outgoing: bool,
     client: Option<u64>,
     nonblocking: bool,
@@ -174,7 +191,12 @@ struct Stream {
 }
 impl Stream {
     fn readiness(&self) -> u32 {
-        if let Some(grant) = self.native { grant.stream().readiness() } else { self.tcp.readiness() }
+        match self.native {
+            Native::Connected(grant) => grant.stream().readiness(),
+            Native::Connecting(_) => 0,
+            Native::Refused => 8 | 16,
+            Native::Inactive => self.tcp.readiness(),
+        }
     }
 }
 
@@ -259,7 +281,7 @@ impl<'a> Sockets<'a> {
             native_ready: [0; 2],
             dial_completion_pending: false,
             streams: core::array::from_fn(|_| Stream {
-                native: None, outgoing: false,
+                native: Native::Inactive, outgoing: false,
                 client: None,
                 nonblocking: false,
                 tcp: Server::new(LISTEN_PORT),
@@ -401,7 +423,7 @@ impl<'a> Sockets<'a> {
         self.listener = Listener::Closed;
         self.listener_nonblocking = false;
         for stream in &mut self.streams {
-            *stream = Stream { native: None, outgoing: false, client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) };
+            *stream = Stream { native: Native::Inactive, outgoing: false, client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) };
         }
         self.waiting.fill(None);
         self.notified.fill(true);
@@ -613,13 +635,20 @@ impl<'a> Sockets<'a> {
         // final FIN here, once every process has dropped its reference.
         for (index, stream) in self.streams.iter_mut().enumerate() {
             if stream.client.is_some() && self.descriptors.iter().all(|d| !d.owns(index)) {
-                if let Some(grant) = stream.native.take() {
-                    grant.stream().release();
-                }
+                stream.native.release();
                 let connected = stream.client == stream.tcp.stream_id();
                 stream.outgoing = false;
                 stream.client = None;
                 if connected { if let Some(n) = stream.tcp.stream_close(out) { return Some(n); } }
+            } else if let Native::Connecting(grant) = stream.native {
+                // Only the accepting end can publish the new generation.
+                // A pending descriptor never owns the old ring.
+                stream.native = match grant.stream().connect() {
+                    Ok(()) => Native::Connected(grant),
+                    Err(crate::link::channel::local_stream::ConnectError::Closing) => continue,
+                    Err(_) => Native::Refused,
+                };
+                self.notified.fill(true);
             }
         }
         if SSH && !self.shell_io.output_closed() && Link::socket_endpoint(THREAD_SLOTS - 1).peer.writer_closed.load(core::sync::atomic::Ordering::Acquire) != 0 {
@@ -767,9 +796,10 @@ impl<'a> Sockets<'a> {
         } else {
             fd.wrapping_sub(CLIENT) as usize
         };
-        let grant = self.streams.get(index)
+        let state = self.streams.get(index)
             .filter(|s| s.client.is_some() && self.descriptors[process].owns(index))
-            .and_then(|s| s.native);
+            .map_or(Native::Inactive, |s| s.native);
+        let grant = match state { Native::Connected(g) => Some(g), _ => None };
         let native = grant.is_some();
         let extra = fd == EXTRA_FD && crate::net::SECOND_STREAM_PEER.is_some()
             && self.streams[EXTRA_SLOT].outgoing;
@@ -1021,6 +1051,8 @@ impl<'a> Sockets<'a> {
                     (SOL_SOCKET, SO_TYPE | SO_ERROR | SO_ACCEPTCONN) if body.is_empty() => {
                         let value: i32 = if c == SO_TYPE { 1 } // SOCK_STREAM
                             else if c == SO_ACCEPTCONN { i32::from(self.events.unix_listening(fd) || (fd == LISTENER && self.listener == Listener::Listening)) }
+                            else if matches!(state, Native::Connecting(_)) { 115 }
+                            else if matches!(state, Native::Refused) { 111 }
                             else if native { 0 }
                             else if outbound && self.streams[DIAL_SLOT].tcp.reusable() { 111 }
                             else { 0 }; // SO_ERROR
@@ -1101,7 +1133,7 @@ impl<'a> Sockets<'a> {
                         u32::from(available.is_some())
                     } else if target as u64 == LISTENER && owns_listener && self.listener == Listener::Dialing {
                         let tcp = &self.streams[DIAL_SLOT].tcp;
-                        if let Some(grant) = self.streams[DIAL_SLOT].native { grant.stream().readiness() }
+                        if !matches!(self.streams[DIAL_SLOT].native, Native::Inactive) { self.streams[DIAL_SLOT].readiness() }
                         else if tcp.stream_id().is_some() {
                             u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
                         } else if tcp.reusable() {
@@ -1147,16 +1179,16 @@ impl<'a> Sockets<'a> {
                 }
                 if let Some(route) = route {
                     use crate::link::channel::local_stream::ConnectError;
-                    match route.stream().connect() {
-                        Ok(()) => {}
+                    self.streams[dial].native = match route.stream().connect() {
+                        Ok(()) => Native::Connected(route),
                         Err(ConnectError::Closing) => {
                             let nonblocking = if fd == LISTENER { self.listener_nonblocking }
                                 else { self.streams[dial].nonblocking };
-                            return self.wait_or_again(nonblocking);
+                            if !nonblocking { return self.wait_or_again(false); }
+                            Native::Connecting(route)
                         }
                         Err(_) => break 'connect -111,
-                    }
-                    self.streams[dial].native = Some(route);
+                    };
                 } else {
                     if extra { break 'connect -101; }
                     self.streams[dial].tcp.dial(ip, port, b);
@@ -1167,15 +1199,19 @@ impl<'a> Sockets<'a> {
                     self.streams[dial].nonblocking = self.listener_nonblocking;
                     self.listener = Listener::Dialing;
                 }
+                if direct {
+                    break 'connect if matches!(self.streams[dial].native, Native::Connecting(_)) { -115 } else { 0 };
+                }
                 self.dial_completion_pending = self.streams[dial].nonblocking;
-                if direct { self.dial_completion_pending = false; 0 }
-                else if self.dial_completion_pending {
+                if self.dial_completion_pending {
                     -115
                 } else {
                     self.call_len = HEADER;
                     return self.wait_or_again(false);
                 }
             }
+            CONNECT if matches!(state, Native::Connecting(_)) => -114,
+            CONNECT if matches!(state, Native::Refused) => -111,
             CONNECT if native => -106,
             CONNECT if outbound && !self.streams[DIAL_SLOT].nonblocking && body.is_empty() => {
                 let tcp = &self.streams[DIAL_SLOT].tcp;
@@ -1638,7 +1674,7 @@ impl<'a> Sockets<'a> {
                 };
                 let stream = &mut self.streams[i];
                 if incoming_native && stream.tcp.stream_id().is_none() && Grant::First.stream().accept() {
-                    stream.native = Some(Grant::First);
+                    stream.native = Native::Connected(Grant::First);
                     stream.client = Some(1);
                 } else { stream.client = stream.tcp.stream_id(); }
                 stream.nonblocking = c & SOCK_NONBLOCK != 0;
@@ -1646,7 +1682,7 @@ impl<'a> Sockets<'a> {
 
                 if b == 1 {
                     copied = SOCKADDR_BYTES;
-                    let address = if let Some(grant) = stream.native { grant.address(false, true)? } else { stream.tcp.address(true) };
+                    let address = if let Native::Connected(grant) = stream.native { grant.address(false, true)? } else { stream.tcp.address(true) };
                     self.reply[8..8 + copied].copy_from_slice(&address);
                 }
                 if self
@@ -1668,6 +1704,8 @@ impl<'a> Sockets<'a> {
                 self.reply[8..8 + copied].copy_from_slice(&self.streams[0].tcp.address(false));
                 0
             }
+            READ | WRITE if matches!(state, Native::Connecting(_)) => -11,
+            READ | WRITE if matches!(state, Native::Refused) => -111,
             READ if native => {
                 let max = (c as usize).min(LIMIT);
                 match grant?.stream().read(&mut self.reply[8..8+max], b & MSG_PEEK != 0) {
@@ -1731,8 +1769,8 @@ impl<'a> Sockets<'a> {
                 if fd == LISTENER { Self::release_listener(&mut self.descriptors, &mut self.listener, process); }
                 if self.descriptors.iter().all(|d| !d.owns(index)) {
                     let s = &mut self.streams[index];
-                    if let Some(grant) = s.native.take() {
-                        grant.stream().release();
+                    if !matches!(s.native, Native::Inactive) {
+                        s.native.release();
                     } else if (outbound && s.tcp.stream_id().is_some()) || s.client == s.tcp.stream_id() {
                         frame = s.tcp.stream_close(out);
                     }
