@@ -530,7 +530,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         assert_eq!(dma != 0, role == channel::Role::Nic);
         let (base, bytes) = if role == channel::Role::Kernel {
             if channel::TEMP_BLOCK_BASE != DMA { assert_eq!(ept.permissions(DMA), 0); }
-            (channel::TEMP_BLOCK_BASE, core::mem::size_of::<[files::temporary_file::Block; files::TEMP_BLOCKS]>())
+            (channel::TEMP_BLOCK_BASE, core::mem::size_of::<files::temporary_file::Storage<{ files::TEMP_BLOCKS }>>())
         } else { (DMA, dma) };
         for offset in (0..bytes).step_by(PAGE) {
             assert_eq!(ept.permissions(base + offset), 3);

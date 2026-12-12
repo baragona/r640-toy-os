@@ -55,7 +55,7 @@ pub(crate) type FileBacking<T> = &'static T;
 pub(crate) type FileBacking<T> = Box<T>;
 
 struct WritableStorage {
-    blocks: FileBacking<[temporary_file::Block; TEMP_BLOCKS]>,
+    blocks: FileBacking<temporary_file::Storage<TEMP_BLOCKS>>,
     databases: FileBacking<[DatabaseFile; 2]>,
 }
 impl WritableStorage {
@@ -64,7 +64,7 @@ impl WritableStorage {
         { Self { blocks: crate::link::temporary_blocks(), databases: &crate::link::DB_FILES } }
         #[cfg(test)]
         { Self {
-            blocks: Box::new([const { temporary_file::Block::empty() }; TEMP_BLOCKS]),
+            blocks: Box::new(temporary_file::Storage::empty()),
             databases: Box::new([const { DatabaseFile::new() }; 2]),
         } }
     }

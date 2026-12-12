@@ -12,17 +12,17 @@ pub(crate) static DB_FILES: [crate::files::DatabaseFile; 2] = [const { crate::fi
 
 #[cfg(all(role = "kernel", not(test), not(large_tmpfs)))]
 #[link_section = ".temporary_blocks"]
-pub(crate) static TEMPORARY_BLOCKS: [crate::files::temporary_file::Block; crate::files::TEMP_BLOCKS] =
-    [const { crate::files::temporary_file::Block::empty() }; crate::files::TEMP_BLOCKS];
+pub(crate) static TEMPORARY_BLOCKS: crate::files::temporary_file::Storage<{ crate::files::TEMP_BLOCKS }> =
+    crate::files::temporary_file::Storage::empty();
 
 #[cfg(all(role = "kernel", not(test)))]
-pub(crate) fn temporary_blocks() -> &'static [crate::files::temporary_file::Block; crate::files::TEMP_BLOCKS] {
+pub(crate) fn temporary_blocks() -> &'static crate::files::temporary_file::Storage<{ crate::files::TEMP_BLOCKS }> {
     #[cfg(not(large_tmpfs))]
     { &TEMPORARY_BLOCKS }
     #[cfg(large_tmpfs)]
     {
         unsafe extern "C" {
-            static container_storage: [crate::files::temporary_file::Block; crate::files::TEMP_BLOCKS];
+            static container_storage: crate::files::temporary_file::Storage<{ crate::files::TEMP_BLOCKS }>;
         }
         // SAFETY: guest_layout.ld reserves the page-aligned zero-filled segment
         // for this service kernel. Block contains only zero-valid atomics.
