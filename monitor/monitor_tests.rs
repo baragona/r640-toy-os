@@ -1017,6 +1017,18 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
     assert_eq!(data, [7; 8]);
 }
 
+#[cfg(peer_image_test)]
+fn reserve_service_storage(ram: &Ram) {
+    let (_, quota) = ram.mailboxes().storage_budget();
+    if let Some(quota) = quota.filter(|q| !q.is_empty()) {
+        ram.reserve_storage(quota, |size| {
+            let bytes = Box::leak((0..size+PAGE).map(|_| core::sync::atomic::AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
+            let start = bytes.as_ptr().align_offset(PAGE);
+            bytes.get_mut(start..start+size)
+        }).unwrap();
+    }
+}
+
 // Both service images use the same linker layout. Each must receive its own
 // physical backing for every writable private segment, including tmpfs.
 #[cfg(peer_image_test)]
@@ -1029,15 +1041,7 @@ fn peer_kernel_writable_segments_have_private_backing() {
         include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).as_slice(),
         include_bytes!(concat!(env!("GUEST_DIR"), "/peer-kernel.elf")).as_slice(),
     ];
-    for (ram, quota) in [(&MAIN, option_env!("WORKLOAD_TMPFS_MIB")), (&PEER, option_env!("PEER_TMPFS_MIB"))] {
-        if let Some(quota) = quota.filter(|q| !q.is_empty()) {
-            ram.reserve_storage(quota, |size| {
-                let bytes = Box::leak((0..size+PAGE).map(|_| core::sync::atomic::AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
-                let start = bytes.as_ptr().align_offset(PAGE);
-                bytes.get_mut(start..start+size)
-            }).unwrap();
-        }
-    }
+    for ram in [&MAIN, &PEER] { reserve_service_storage(ram); }
     let mut tables = [Ept::new(), Ept::new()];
     for ((ram, image), table) in [&MAIN, &PEER].into_iter().zip(images).zip(&mut tables) {
         table.init(ram, role, image).expect("kernel ELF load");
@@ -1537,7 +1541,19 @@ fn check_private_service_grants(primary_and_peer: &[Ept; 2]) {
     } else { None };
     for (ram, image) in KERNELS.iter().zip([additional].into_iter().chain(fourth)) {
         let mut ept = Ept::new();
+        reserve_service_storage(ram);
         ept.init(ram, Role::Kernel, image).expect("additional service ELF load");
+        if core::ptr::eq(ram, &KERNELS[0]) {
+            assert_eq!(ept.permissions(4 << 20), 0);
+        } else if channel::LOOPBACK_SERVICE {
+            if let Some(mib) = option_env!("LOOPBACK_TMPFS_MIB").filter(|v| !v.is_empty()) {
+                let end = (4 << 20) + mib.parse::<usize>().unwrap() * 256 * 4112;
+                assert_eq!(ept.permissions(end - 1), 3);
+                assert_eq!(ept.permissions(end), 0);
+                assert!(ram.write(end - 1, &[1]));
+                assert!(!ram.write(end, &[1]));
+            }
+        }
         ept.check_isolation(ram, Role::Kernel);
         check(&ept);
     }

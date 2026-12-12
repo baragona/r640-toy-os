@@ -46,6 +46,19 @@ pub(super) static PRIMARY_MAILBOXES: MailboxBank = if super::channel::SECOND_SER
 } else { MailboxBank::new() };
 
 impl MailboxBank {
+    // Select stack and storage budgets from the same service identity.
+    // A replica runs the primary image with fresh backing of its own.
+    pub(super) fn storage_budget(&self) -> (Option<&'static str>, Option<&'static str>) {
+        if core::ptr::eq(self, &PEER_MAILBOXES) {
+            (option_env!("PEER_TMPFS_PATH"), option_env!("PEER_TMPFS_MIB"))
+        } else if core::ptr::eq(self, &PRIMARY_MAILBOXES)
+            || super::channel::PAIR_COPY && core::ptr::eq(self, &FOURTH_MAILBOXES) {
+            (option_env!("WORKLOAD_TMPFS_PATH"), option_env!("WORKLOAD_TMPFS_MIB"))
+        } else if super::channel::LOOPBACK_SERVICE && core::ptr::eq(self, &FOURTH_MAILBOXES) {
+            (option_env!("LOOPBACK_TMPFS_PATH"), option_env!("LOOPBACK_TMPFS_MIB"))
+        } else { (None, None) }
+    }
+
     pub const fn new() -> Self { Self { ethernet: None, loopback: None, second_stream: None, pages: [const { Mailbox::empty() }; MAILBOX_COUNT], clock_slots: AtomicUsize::new(0) } }
 
     pub const fn with_ethernet(pair: &'static EthernetPair, end: EthernetEnd) -> Self {
@@ -1347,9 +1360,7 @@ impl Ept {
                 ram.write(base + 4, &(context as u64).to_le_bytes()).then_some(())?;
             }
         }
-        let mount_path = if core::ptr::eq(ram.mailboxes(), &PRIMARY_MAILBOXES) {
-            option_env!("WORKLOAD_TMPFS_PATH")
-        } else { option_env!("PEER_TMPFS_PATH") };
+        let (mount_path, _) = ram.mailboxes().storage_budget();
         let stack_size = match role {
             role if role.linux_abi() => LINUX_STACK_BYTES,
             // The prefork kernel keeps four temporary file buffers and their

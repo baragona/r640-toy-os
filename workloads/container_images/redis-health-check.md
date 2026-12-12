@@ -100,6 +100,11 @@ packaged executable basename and `SHARED_LOOPBACK=1`. Use
 `CONTAINER_WAIT_FOR_PEER=1` or `CONTAINER_START_TOGETHER=1`, with no exec
 request. Leave `PRIVATE_PAIR_COPY` and `CONTAINER_EXEC_AFTER_LISTEN` off.
 
+For a client with a writable cache, set `LOOPBACK_TMPFS_PATH=/cache`
+and `LOOPBACK_TMPFS_MIB=16` to reserve 16 MiB of private file data.
+The mount and `/tmp` use the same pool inside that client. Its pages
+and quota are independent of the primary and both upstreams.
+
 The manager parks the fourth process until the primary listens. Its
 service kernel sees only the primary's loopback listener. The primary
 can accept a request and keep one outgoing connection to each upstream

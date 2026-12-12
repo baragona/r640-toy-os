@@ -3,6 +3,9 @@
 set -eu
 out=$1
 unset LOOPBACK_CLIENT
+if [ -n "${LOOPBACK_TMPFS_PATH:-}${LOOPBACK_TMPFS_MIB:-}" ]; then
+    test -n "${LOOPBACK_IMAGE_FILES:-}" || { echo "loopback storage needs a loopback image" >&2; exit 1; }
+fi
 if [ "${SHARED_LOOPBACK:-0}" = 1 ]; then
     test "${PRIVATE_STREAM:-0}" = 1 && test -n "${PEER_IMAGE_FILES:-}" || exit 1
     if [ -n "${SECOND_STREAM_IMAGE_FILES:-}" ] && [ "${PRIVATE_PAIR_COPY:-0}" != 1 ]; then
@@ -117,7 +120,9 @@ for image in $images; do (
                 PEER_IMAGE_FILES=$LOOPBACK_IMAGE_FILES
                 PEER_PROGRAM=$LOOPBACK_PROGRAM
                 PEER_LISTEN_PORT=$primary_port
-                unset PEER_RUNTIME_DIR PEER_TMPFS_PATH PEER_TMPFS_MIB CONTAINER_WAIT_FOR_PEER ;;
+                PEER_TMPFS_PATH=${LOOPBACK_TMPFS_PATH:-}
+                PEER_TMPFS_MIB=${LOOPBACK_TMPFS_MIB:-}
+                unset PEER_RUNTIME_DIR CONTAINER_WAIT_FOR_PEER ;;
         esac
     fi
     if [ "$image" = second-kernel ]; then

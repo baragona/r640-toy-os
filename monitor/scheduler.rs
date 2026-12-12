@@ -137,11 +137,7 @@ pub(crate) fn reserve_guest_memory(mut allocate: impl FnMut(usize) -> Option<&'s
     memory::reserve_worker_banks(&mut allocate)?;
     for (role, ram) in ROLES.iter().zip(&RAM) {
         if *role != Role::Kernel { continue; }
-        if core::ptr::eq(ram.mailboxes(), &memory::SECOND_MAILBOXES)
-            || channel::LOOPBACK_SERVICE && core::ptr::eq(ram.mailboxes(), &memory::FOURTH_MAILBOXES) { continue; }
-        let quota = if core::ptr::eq(ram.mailboxes(), &memory::PEER_MAILBOXES) {
-            option_env!("PEER_TMPFS_MIB")
-        } else { option_env!("WORKLOAD_TMPFS_MIB") };
+        let (_, quota) = ram.mailboxes().storage_budget();
         if let Some(mib) = quota.filter(|s| !s.is_empty()) {
             ram.reserve_storage(mib, &mut allocate)?;
         }
