@@ -168,7 +168,7 @@ pub const DMA: usize = super::channel::DMA_BASE;
 pub const STACK_TOP: usize = 0x20_0000;
 // The larger kernel guest stack ends immediately below its executable image.
 // Keep the page below the stack unmapped as a guard (checked by the guest linker).
-const WORKER_KERNEL_STACK_BYTES: usize = 384 * 1024;
+const MIN_KERNEL_STACK_BYTES: usize = 384 * 1024;
 use super::channel::LARGE_KERNEL_STACK;
 fn stack_top(role: Role) -> usize {
     if role == Role::Kernel && LARGE_KERNEL_STACK { ENTRY } else { STACK_TOP }
@@ -1416,29 +1416,7 @@ impl Ept {
                 ram.write(base + 4, &(context as u64).to_le_bytes()).then_some(())?;
             }
         }
-        let (mount_path, _) = ram.mailboxes().storage_budget();
-        let stack_size = match role {
-            role if role.linux_abi() => LINUX_STACK_BYTES,
-            // The prefork kernel keeps four temporary file buffers and their
-            // initialization space on its private stack.
-            // Includes the core and watchdog event descriptors and per-thread pending I/O.
-            Role::Kernel if LARGE_KERNEL_STACK => WORKER_KERNEL_STACK_BYTES,
-            // The mounted inode table and its constructor coexist during service startup.
-            Role::Kernel if mount_path.is_some_and(|path| !path.is_empty()) => {
-                if super::channel::PEER_FORK { STACK_TOP - (super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::PAGE_SLOTS * PAGE) } else { 224 * 1024 }
-            }
-            Role::Kernel if super::channel::PREFORK || super::channel::CONTAINER_PROCESS => 160 * 1024,
-            Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O
-            _ => 32 * 1024,
-        };
-        let top = stack_top(role);
-        let stack_end = if ram.low_elf() { boot::INITIAL_STACK_END } else { top };
-        self.map(ram, top - stack_size, stack_end, Perms::Write)?;
-        if role.linux_abi() || top == ENTRY {
-            for page in (top - stack_size..stack_end).step_by(PAGE) {
-                ram.word(guest_pte_address(page), GuestPage::Write.encode(page));
-            }
-        }
+        let mut library_end = super::channel::KERNEL_LIBRARY_BASE;
         let mut interpreter = None;
         let mut interpreter_base = 0;
         let mut dma_len = 0;
@@ -1525,10 +1503,11 @@ impl Ept {
                 } else if role == Role::Kernel
                     && addr == super::channel::KERNEL_LIBRARY_BASE
                     && addr >= low_leaf_end(banks)
-                    && end <= if LARGE_KERNEL_STACK { ENTRY - WORKER_KERNEL_STACK_BYTES - PAGE } else { ENTRY }
+                    && end <= if LARGE_KERNEL_STACK { ENTRY - MIN_KERNEL_STACK_BYTES - PAGE } else { ENTRY }
                     && perms as u64 == READ
                     && size == mem
                 {
+                    library_end = library_end.max(end);
                     // Read-only library segment inside the kernel sibling's own low memory.
                     for p in (addr..end).step_by(PAGE) {
                         ram.word(guest_pte_address(p), GuestPage::Read.encode(p));
@@ -1566,6 +1545,28 @@ impl Ept {
             if !executable_entry { return None; }
             entry = image_entry;
             if !is_interpreter { program_bias = bias; }
+        }
+        let (mount_path, _) = ram.mailboxes().storage_budget();
+        let stack_size = match role {
+            role if role.linux_abi() => LINUX_STACK_BYTES,
+            // Use the free space above this image's read-only library.
+            // The ELF bounds check reserves a guard and the minimum stack.
+            Role::Kernel if LARGE_KERNEL_STACK => ENTRY - library_end.next_multiple_of(PAGE) - PAGE,
+            // The mounted inode table and its constructor coexist during service startup.
+            Role::Kernel if mount_path.is_some_and(|path| !path.is_empty()) => {
+                if super::channel::PEER_FORK { STACK_TOP - (super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::PAGE_SLOTS * PAGE) } else { 224 * 1024 }
+            }
+            Role::Kernel if super::channel::PREFORK || super::channel::CONTAINER_PROCESS => 160 * 1024,
+            Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O
+            _ => 32 * 1024,
+        };
+        let top = stack_top(role);
+        let stack_end = if ram.low_elf() { boot::INITIAL_STACK_END } else { top };
+        self.map(ram, top - stack_size, stack_end, Perms::Write)?;
+        if role.linux_abi() || top == ENTRY {
+            for page in (top - stack_size..stack_end).step_by(PAGE) {
+                ram.word(guest_pte_address(page), GuestPage::Write.encode(page));
+            }
         }
         if role.linux_abi() {
             if ram.high().is_some() {

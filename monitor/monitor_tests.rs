@@ -172,6 +172,14 @@ fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
     }
 }
 
+fn service_stack_base(ept: &Ept) -> usize {
+    let mut guard = channel::KERNEL_LIBRARY_BASE;
+    while guard < ENTRY && ept.permissions(guard) == 1 { guard += PAGE; }
+    assert_eq!(ept.permissions(guard), 0);
+    assert!(guard + PAGE <= ENTRY - 384 * 1024);
+    guard + PAGE
+}
+
 #[test]
 fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
     static RAM: Ram = Ram::new();
@@ -185,7 +193,7 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
     assert_eq!(ept.permissions(channel::KERNEL_LIBRARY_BASE - PAGE), 0);
     if channel::WORKER_VMS != 0 {
         assert_eq!(sp + 8, ENTRY);
-        let base = ENTRY - 384 * 1024;
+        let base = service_stack_base(&ept);
         for page in (base..ENTRY).step_by(PAGE) {
             assert_eq!(ept.permissions(page), 3);
             let mut pte = [0; 8];
@@ -304,6 +312,9 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         for pointer in [0x1000, 0x2000, 0x3000] {
             assert_eq!(entry(pointer) & 5, 5);
         }
+        let stack_base = if role == channel::Role::Kernel && channel::LARGE_KERNEL_STACK {
+            service_stack_base(&ept)
+        } else { ENTRY };
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_eq!(
                 entry(memory::guest_pte_address(addr)) & 4 != 0,
@@ -313,7 +324,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                             || ept.permissions(addr) & 1 != 0)))
                     || (role == channel::Role::Kernel
                         && addr >= channel::KERNEL_LIBRARY_BASE
-                        && (ept.permissions(addr) == 1 || channel::WORKER_VMS != 0 && (ENTRY - 384 * 1024..ENTRY).contains(&addr))),
+                        && (ept.permissions(addr) == 1 || (stack_base..ENTRY).contains(&addr))),
                 "user PTE for image {i} at {addr:#x}"
             );
         }
