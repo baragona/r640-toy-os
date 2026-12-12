@@ -1220,6 +1220,7 @@ impl Ept {
     fn storage_guest_pages(&mut self, ram: &Ram, len: usize) -> Option<()> {
         const SECOND_DIRECTORY: usize = 0x7000;
         const TAIL_TABLE: usize = 0x8000;
+        const _: () = assert!(TAIL_TABLE + PAGE <= super::channel::KERNEL_LIBRARY_BASE);
         const DIRECTORY_BYTES: usize = 512 * STACK_TOP;
         const TABLE_FLAGS: u64 = 0x27; // present, writable, user, accessed
         const LARGE_PAGE: u64 = 1 << 7;
@@ -1506,7 +1507,8 @@ impl Ept {
                 if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms as u64 == 3 {
                     dma_len = mem;
                 } else if role == Role::Kernel
-                    && addr == 0x20000
+                    && addr == super::channel::KERNEL_LIBRARY_BASE
+                    && addr >= low_leaf_end(banks)
                     && end <= if LARGE_KERNEL_STACK { ENTRY - WORKER_KERNEL_STACK_BYTES - PAGE } else { ENTRY }
                     && perms as u64 == READ
                     && size == mem
@@ -1634,9 +1636,6 @@ fn u64_at(b: &[u8], i: usize) -> Option<u64> {
 
 #[cfg(test)]
 impl Ept {
-    pub fn root_pointer_present(&self, index: usize) -> bool {
-        self.pointers.entries().nth(index).is_some_and(|e| e & 7 != 0)
-    }
     pub fn jit_translation(&self, ram: &Ram, virtual_addr: usize) -> Option<(u64, u64)> {
         let read_word = |address| {
             let mut bytes = [0; 8];

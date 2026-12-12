@@ -70,6 +70,9 @@ pub const PEER_CHILDREN: usize = match option_env!("PEER_FORK") {
     },
 };
 pub const PEER_FORK: bool = PEER_CHILDREN != 0;
+// Native kernel page tables end below this page, including the mounted
+// storage directory and tail table. Only the library segment maps it.
+pub const KERNEL_LIBRARY_BASE: usize = 0x10000;
 pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0;
 const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { PEER_CHILDREN };

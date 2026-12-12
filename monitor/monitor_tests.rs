@@ -182,6 +182,7 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
     assert_eq!(sp % 16, 8);
     assert_eq!(ept.permissions(sp), 3);
     assert_eq!(ept.permissions(resource_manager_calls::PAGE_WINDOW), 0);
+    assert_eq!(ept.permissions(channel::KERNEL_LIBRARY_BASE - PAGE), 0);
     if channel::WORKER_VMS != 0 {
         assert_eq!(sp + 8, ENTRY);
         let base = ENTRY - 384 * 1024;
@@ -241,7 +242,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         }
         if role == channel::Role::Kernel {
             for i in (0..include_bytes!(env!("PYTHON_ZIP")).len()).step_by(PAGE) {
-                assert_eq!(ept.permissions(0x20000 + i), 1);
+                assert_eq!(ept.permissions(channel::KERNEL_LIBRARY_BASE + i), 1);
             }
         }
         let entry = |address| {
@@ -310,14 +311,13 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                     || (channel::BASE..STACK_TOP - 128 * 1024).contains(&addr)
                     || ept.permissions(addr) & 1 != 0))
                     || (role == channel::Role::Kernel
-                        && addr >= 0x20000
+                        && addr >= channel::KERNEL_LIBRARY_BASE
                         && (ept.permissions(addr) == 1 || channel::WORKER_VMS != 0 && (ENTRY - 384 * 1024..ENTRY).contains(&addr)))
             );
         }
         assert_eq!(entry(0x2010), 0);
-        for index in 1..512 {
-            assert!(!ept.root_pointer_present(index));
-        }
+        // Ept::init runs check_isolation on all 512 directory pointers.
+        // Large dynamic images need the second directory for RX aliases.
         assert_eq!(
             ept.permissions(channel::TEST_REPORT),
             u64::from(

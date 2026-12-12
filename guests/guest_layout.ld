@@ -11,7 +11,7 @@ PHDRS {
     storage PT_LOAD FLAGS(6);
 }
 SECTIONS {
-    .library 0x20000 : { KEEP(*(.python_library)) INCLUDE early_rodata.ld } :library
+    .library library_base : { KEEP(*(.python_library)) INCLUDE early_rodata.ld } :library
     ASSERT(. <= library_limit, "read-only library overlaps reserved guest memory")
     . = 0x100000;
     .text : { KEEP(*(.entry)) *(.text .text.*)
