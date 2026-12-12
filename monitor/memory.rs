@@ -23,6 +23,7 @@ impl EthernetPair {
 pub enum EthernetEnd { First, Second }
 pub struct MailboxBank {
     ethernet: Option<(&'static EthernetPair, EthernetEnd)>,
+    second_stream: Option<&'static EthernetPair>,
     pages: [Mailbox; MAILBOX_COUNT],
     clock_slots: AtomicUsize,
 }
@@ -33,10 +34,16 @@ pub(super) static PRIMARY_MAILBOXES: MailboxBank = if super::channel::PRIVATE_ET
 } else { MailboxBank::new() };
 
 impl MailboxBank {
-    pub const fn new() -> Self { Self { ethernet: None, pages: [const { Mailbox::empty() }; MAILBOX_COUNT], clock_slots: AtomicUsize::new(0) } }
+    pub const fn new() -> Self { Self { ethernet: None, second_stream: None, pages: [const { Mailbox::empty() }; MAILBOX_COUNT], clock_slots: AtomicUsize::new(0) } }
 
     pub const fn with_ethernet(pair: &'static EthernetPair, end: EthernetEnd) -> Self {
         Self { ethernet: Some((pair, end)), ..Self::new() }
+    }
+
+    // Only the client receives two grants. Both servers use their ordinary
+    // Tx/Rx pages, and neither can map the other server's connection.
+    pub const fn with_streams(first: &'static EthernetPair, second: &'static EthernetPair) -> Self {
+        Self { second_stream: Some(second), ..Self::with_ethernet(first, EthernetEnd::First) }
     }
 
     /// Translate a manager mailbox number only within the receiving container's grant.
@@ -50,12 +57,21 @@ impl MailboxBank {
     }
 
     pub fn close_ethernet(&self) {
+        if let Some(pair) = self.second_stream {
+            pair.0[0].writer_closed.store(1, core::sync::atomic::Ordering::Release);
+        }
         if let Some((pair, end)) = self.ethernet {
             pair.0[matches!(end, EthernetEnd::Second) as usize].writer_closed.store(1, core::sync::atomic::Ordering::Release);
         }
     }
 
     fn guest_page(&self, role: Role, direction: Direction, slot: usize) -> Option<&Mailbox> {
+        if let Some(pair) = self.second_stream {
+            if role == Role::Kernel && matches!(direction, Direction::WebRequest | Direction::WebResponse) {
+                if slot != 0 { return None; }
+                return pair.0.get(matches!(direction, Direction::WebResponse) as usize);
+            }
+        }
         if let Some((pair, end)) = self.ethernet {
             if role == Role::Kernel && matches!(direction, Direction::Tx | Direction::Rx) {
                 if slot != 0 { return None; }
@@ -1598,6 +1614,51 @@ mod invariants;
 mod private_ethernet_tests {
     use super::*;
     use super::super::channel::{Endpoint, Received, FRAME_CAPACITY};
+
+    #[test]
+    fn separate_server_grants_have_independent_data_and_lifetimes() {
+        use super::super::channel::local_stream::Stream;
+        static FIRST: EthernetPair = EthernetPair::new();
+        static SECOND: EthernetPair = EthernetPair::new();
+        static CLIENT: MailboxBank = MailboxBank::with_streams(&FIRST, &SECOND);
+        static A: MailboxBank = MailboxBank::with_ethernet(&FIRST, EthernetEnd::Second);
+        static B: MailboxBank = MailboxBank::with_ethernet(&SECOND, EthernetEnd::Second);
+        let link = |bank: &'static MailboxBank, tx: Direction| Stream {
+            own: bank.guest_page(Role::Kernel, tx, 0).unwrap(),
+            peer: bank.guest_page(Role::Kernel, tx.reverse(), 0).unwrap(),
+        };
+        let a = link(&A, Direction::Tx);
+        let b = link(&B, Direction::Tx);
+        let first = link(&CLIENT, Direction::Tx);
+        let second = link(&CLIENT, Direction::WebRequest);
+        for dir in [Direction::WebRequest, Direction::WebResponse] {
+            let granted = CLIENT.guest_page(Role::Kernel, dir, 0).unwrap();
+            assert!(CLIENT.guest_page(Role::Kernel, dir, 1).is_none());
+            assert!(!core::ptr::eq(granted, CLIENT.guest_page(Role::Web, dir, 0).unwrap()));
+            assert!(!core::ptr::eq(granted, A.guest_page(Role::Kernel, dir, 0).unwrap()));
+        }
+        a.set_listening(true);
+        b.set_listening(true);
+        first.connect().unwrap();
+        assert!(a.accept());
+        assert!(!b.accept_pending());
+        second.connect().unwrap();
+        assert!(b.accept());
+        first.write(b"A").unwrap();
+        second.write(b"B").unwrap();
+        let mut byte = [0];
+        assert_eq!(a.read(&mut byte, false), Ok(1));
+        assert_eq!(&byte, b"A");
+        A.close_ethernet();
+        assert_eq!(first.read(&mut byte, false), Ok(0));
+        assert_eq!(b.read(&mut byte, false), Ok(1));
+        assert_eq!(&byte, b"B");
+        assert_eq!(b.write(b"C"), Ok(1));
+        assert_eq!(second.read(&mut byte, false), Ok(1));
+        assert_eq!(&byte, b"C");
+        CLIENT.close_ethernet();
+        assert_eq!(b.read(&mut byte, false), Ok(0));
+    }
 
     #[test]
     fn ethernet_grants_connect_only_the_selected_kernels() {

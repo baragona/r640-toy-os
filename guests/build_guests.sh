@@ -69,6 +69,7 @@ for image in $images; do (
     if [ "$image" = peer-kernel ]; then
         test "$LINUX_MODE" = container
         export LINUX_LISTEN_PORT=${PEER_LISTEN_PORT:-$primary_port}
+        unset SECOND_STREAM_IPV4 SECOND_STREAM_PORT
         export STREAM_PEER_PORT=$primary_port
         export TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null
         unset LINUX_RUNTIME_FILE

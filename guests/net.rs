@@ -24,6 +24,10 @@ pub(crate) const STREAM_PEER: Option<[u8; 4]> = match (option_env!("PRIVATE_STRE
     (Some(mode), Some(ip)) if matches!(mode.as_bytes(), b"1") => Some(ipv4(ip)),
     _ => None,
 };
+pub(crate) const SECOND_STREAM_PEER: Option<[u8; 4]> = match (STREAM_PEER, option_env!("SECOND_STREAM_IPV4")) {
+    (Some(_), Some(ip)) if !ip.is_empty() => Some(ipv4(ip)),
+    _ => None,
+};
 pub(crate) const GATEWAY: [u8; 4] = ipv4(env!("TOY_GATEWAY"));
 fn word(p: &[u8], i: usize) -> u16 {
     u16::from_be_bytes([p[i], p[i + 1]])

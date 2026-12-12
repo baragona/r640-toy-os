@@ -83,7 +83,7 @@ pub struct Sockets<'a> {
     listener: Listener,
     listener_nonblocking: bool,
     streams: [Stream; 3],
-    native_ready: u32,
+    native_ready: [u32; 2],
     dial_completion_pending: bool,
     slot: usize,
     waiting: [Option<([u8; HEADER], usize)>; SOCKET_ENDPOINTS],
@@ -96,23 +96,43 @@ pub struct Sockets<'a> {
     reply: [u8; 8 + LIMIT],
     reply_len: usize,
 }
-// A private grant names one server port and one client endpoint. Use a stable
-// ephemeral port for the lifetime of this single connection.
-fn native_address(outbound: bool, peer: bool) -> [u8; SOCKADDR_BYTES] {
-    let mut address = [0; SOCKADDR_BYTES];
-    let port = match (outbound, peer) {
-        (true, true) => STREAM_PEER_PORT,
-        (false, false) => LISTEN_PORT,
-        _ => 49152,
-    };
-    address[..2].copy_from_slice(&2u16.to_ne_bytes());
-    address[2..4].copy_from_slice(&port.to_be_bytes());
-    address[4..8].copy_from_slice(&if peer { crate::net::STREAM_PEER.unwrap_or([0; 4]) } else { crate::net::ADDRESS });
-    address
-}
+// Private kernels do not run the web guest protocol. The second grant uses
+// those two mailbox addresses with the same one-writer permissions.
+#[derive(Clone, Copy)]
+enum Grant { First, Second }
 
-fn native_stream() -> crate::link::channel::local_stream::Stream<'static> {
-    crate::link::channel::local_stream::Stream { own: &crate::link::TX_PAGE, peer: &crate::link::RX_PAGE }
+pub(super) const SECOND_STREAM_PORT: u16 = port(option_env!("SECOND_STREAM_PORT"), STREAM_PEER_PORT);
+
+impl Grant {
+    fn endpoint(self) -> Option<([u8; 4], u16)> {
+        match self {
+            Self::First => Some((crate::net::STREAM_PEER?, STREAM_PEER_PORT)),
+            Self::Second => Some((crate::net::SECOND_STREAM_PEER?, SECOND_STREAM_PORT)),
+        }
+    }
+
+    fn stream(self) -> crate::link::channel::local_stream::Stream<'static> {
+        use crate::link::{TX_PAGE, RX_PAGE, WEB_REQUEST, WEB_RESPONSE};
+        let (own, peer) = match self {
+            Self::First => (&TX_PAGE, &RX_PAGE),
+            Self::Second => (&WEB_REQUEST, &WEB_RESPONSE),
+        };
+        crate::link::channel::local_stream::Stream { own, peer }
+    }
+
+    fn address(self, outbound: bool, peer: bool) -> Option<[u8; SOCKADDR_BYTES]> {
+        let (ip, port) = self.endpoint()?;
+        let mut address = [0; SOCKADDR_BYTES];
+        let port = match (outbound, peer) {
+            (true, true) => port,
+            (false, false) => LISTEN_PORT,
+            _ => 49152 + self as u16,
+        };
+        address[..2].copy_from_slice(&2u16.to_ne_bytes());
+        address[2..4].copy_from_slice(&port.to_be_bytes());
+        address[4..8].copy_from_slice(&if peer { ip } else { crate::net::ADDRESS });
+        Some(address)
+    }
 }
 
 // Copied on fork. Connection state stays shared, descriptor flags do not.
@@ -146,14 +166,15 @@ impl DescriptorTable {
 }
 
 struct Stream {
-    native: bool,
+    native: Option<Grant>,
+    outgoing: bool,
     client: Option<u64>,
     nonblocking: bool,
     tcp: Server,
 }
 impl Stream {
     fn readiness(&self) -> u32 {
-        if self.native { native_stream().readiness() } else { self.tcp.readiness() }
+        if let Some(grant) = self.native { grant.stream().readiness() } else { self.tcp.readiness() }
     }
 }
 
@@ -168,7 +189,7 @@ enum Listener {
 impl Listener {
     fn close(&mut self) {
         if *self == Self::Listening && crate::net::STREAM_PEER.is_some() {
-            native_stream().set_listening(false);
+            Grant::First.stream().set_listening(false);
         }
         *self = Self::Closed;
     }
@@ -185,6 +206,9 @@ const SO_TYPE: u64 = 3;
 const SO_ERROR: u64 = 4;
 const SO_ACCEPTCONN: u64 = 30;
 const TCP_NODELAY: u64 = 1;
+// A client with two grants borrows the last accept slot for a second dial.
+const EXTRA_SLOT: usize = DIAL_SLOT - 1;
+const EXTRA_FD: u64 = CLIENT + EXTRA_SLOT as u64;
 const DIAL_FD: u64 = CLIENT + DIAL_SLOT as u64;
 const SHELL_FD: u64 = 7;
 const CONSOLE_ALIAS_BASE: u64 = SHELL_FD + 1;
@@ -232,10 +256,10 @@ impl<'a> Sockets<'a> {
                 Listener::Closed
             },
             listener_nonblocking: false,
-            native_ready: 0,
+            native_ready: [0; 2],
             dial_completion_pending: false,
             streams: core::array::from_fn(|_| Stream {
-                native: false,
+                native: None, outgoing: false,
                 client: None,
                 nonblocking: false,
                 tcp: Server::new(LISTEN_PORT),
@@ -377,7 +401,7 @@ impl<'a> Sockets<'a> {
         self.listener = Listener::Closed;
         self.listener_nonblocking = false;
         for stream in &mut self.streams {
-            *stream = Stream { native: false, client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) };
+            *stream = Stream { native: None, outgoing: false, client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) };
         }
         self.waiting.fill(None);
         self.notified.fill(true);
@@ -576,22 +600,24 @@ impl<'a> Sockets<'a> {
         None
     }
     fn poll_socket(&mut self, out: &mut [u8]) -> Option<usize> {
-        if crate::net::STREAM_PEER.is_some() {
-            let stream = native_stream();
+        for grant in [Grant::First, Grant::Second] {
+            if grant.endpoint().is_none() { continue; }
+            let stream = grant.stream();
             stream.rearm();
             let ready = stream.readiness() | (u32::from(stream.accept_pending()) << 31)
                 | (u32::from(stream.closing()) << 30);
-            if self.native_ready != ready { self.native_ready = ready; self.notified.fill(true); }
+            let previous = &mut self.native_ready[grant as usize];
+            if *previous != ready { *previous = ready; self.notified.fill(true); }
         }
         // Exec and exit release descriptors without an output frame. Send the
         // final FIN here, once every process has dropped its reference.
         for (index, stream) in self.streams.iter_mut().enumerate() {
             if stream.client.is_some() && self.descriptors.iter().all(|d| !d.owns(index)) {
-                if stream.native {
-                    native_stream().release();
-                    stream.native = false;
+                if let Some(grant) = stream.native.take() {
+                    grant.stream().release();
                 }
                 let connected = stream.client == stream.tcp.stream_id();
+                stream.outgoing = false;
                 stream.client = None;
                 if connected { if let Some(n) = stream.tcp.stream_close(out) { return Some(n); } }
             }
@@ -677,7 +703,7 @@ impl<'a> Sockets<'a> {
         let body = &p[HEADER..];
         let mut frame = None;
         let mut copied = 0;
-        let incoming_native = crate::net::STREAM_PEER.is_some() && native_stream().accept_pending();
+        let incoming_native = crate::net::STREAM_PEER.is_some() && Grant::First.stream().accept_pending();
         let available = self.streams[..DIAL_SLOT]
             .iter()
             .position(|s| s.client.is_none() && s.tcp.stream_id().is_some())
@@ -741,7 +767,13 @@ impl<'a> Sockets<'a> {
         } else {
             fd.wrapping_sub(CLIENT) as usize
         };
-        let native = self.streams.get(index).is_some_and(|s| s.native && s.client.is_some() && self.descriptors[process].owns(index));
+        let grant = self.streams.get(index)
+            .filter(|s| s.client.is_some() && self.descriptors[process].owns(index))
+            .and_then(|s| s.native);
+        let native = grant.is_some();
+        let extra = fd == EXTRA_FD && crate::net::SECOND_STREAM_PEER.is_some()
+            && self.streams[EXTRA_SLOT].outgoing;
+        let dial = if extra { EXTRA_SLOT } else { DIAL_SLOT };
         // The shell's mailbox is chosen by its own VMCS group. It cannot use
         // the SSH server's sockets, files, handles or control descriptors.
 
@@ -1069,7 +1101,7 @@ impl<'a> Sockets<'a> {
                         u32::from(available.is_some())
                     } else if target as u64 == LISTENER && owns_listener && self.listener == Listener::Dialing {
                         let tcp = &self.streams[DIAL_SLOT].tcp;
-                        if self.streams[DIAL_SLOT].native { native_stream().readiness() }
+                        if let Some(grant) = self.streams[DIAL_SLOT].native { grant.stream().readiness() }
                         else if tcp.stream_id().is_some() {
                             u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
                         } else if tcp.reusable() {
@@ -1092,45 +1124,50 @@ impl<'a> Sockets<'a> {
                 copied = 2 * count;
                 hits
             }
-            CONNECT if (fd == LISTENER && !owns_listener) || (fd == DIAL_FD && !self.descriptors[process].owns(DIAL_SLOT)) => -9,
+            CONNECT if (fd == LISTENER && !owns_listener) || ((fd == DIAL_FD || extra) && !self.descriptors[process].owns(dial)) => -9,
             CONNECT if body.len() == 16 && body[..2] == [2, 0]
                 && ((fd == LISTENER && self.listener == Listener::Created)
-                    || (fd == DIAL_FD && self.streams[DIAL_SLOT].client == Some(0)))
+                    || ((fd == DIAL_FD || extra) && self.streams[dial].client == Some(0)))
                 && Server::local_address(body[4..8].try_into().ok()?)
                 && (self.listener != Listener::Listening || body[2..4] != LISTEN_PORT.to_be_bytes()) => -111,
             CONNECT
-                if ((fd == LISTENER && self.listener == Listener::Created) || (fd == DIAL_FD && self.streams[DIAL_SLOT].client == Some(0)))
+                if ((fd == LISTENER && self.listener == Listener::Created) || ((fd == DIAL_FD || extra) && self.streams[dial].client == Some(0)))
                     && body.len() == 16
                     && body[..2] == [2, 0] => 'connect: {
                 let ip: [u8; 4] = body[4..8].try_into().ok()?;
                 let port = u16::from_be_bytes([body[2], body[3]]);
-                let direct = crate::net::STREAM_PEER == Some(ip);
+                let route = [Grant::First, Grant::Second].into_iter()
+                    .find(|g| g.endpoint() == Some((ip, port)));
+                if route.is_none() && [crate::net::STREAM_PEER, crate::net::SECOND_STREAM_PEER].contains(&Some(ip)) {
+                    break 'connect -111;
+                }
+                let direct = route.is_some();
                 if crate::net::STREAM_PEER.is_some() && !direct && !Server::local_address(ip) {
                     break 'connect -101;
                 }
-                if direct {
+                if let Some(route) = route {
                     use crate::link::channel::local_stream::ConnectError;
-                    if port != STREAM_PEER_PORT { break 'connect -111; }
-                    match native_stream().connect() {
+                    match route.stream().connect() {
                         Ok(()) => {}
                         Err(ConnectError::Closing) => {
                             let nonblocking = if fd == LISTENER { self.listener_nonblocking }
-                                else { self.streams[DIAL_SLOT].nonblocking };
+                                else { self.streams[dial].nonblocking };
                             return self.wait_or_again(nonblocking);
                         }
                         Err(_) => break 'connect -111,
                     }
-                    self.streams[DIAL_SLOT].native = true;
+                    self.streams[dial].native = Some(route);
                 } else {
-                    self.streams[DIAL_SLOT].tcp.dial(ip, port, b);
+                    if extra { break 'connect -101; }
+                    self.streams[dial].tcp.dial(ip, port, b);
                 }
-                self.streams[DIAL_SLOT].client = Some(1);
+                self.streams[dial].client = Some(1);
                 if fd == LISTENER {
-                    self.descriptors[process].streams[DIAL_SLOT] = self.descriptors[process].listener;
-                    self.streams[DIAL_SLOT].nonblocking = self.listener_nonblocking;
+                    self.descriptors[process].streams[dial] = self.descriptors[process].listener;
+                    self.streams[dial].nonblocking = self.listener_nonblocking;
                     self.listener = Listener::Dialing;
                 }
-                self.dial_completion_pending = self.streams[DIAL_SLOT].nonblocking;
+                self.dial_completion_pending = self.streams[dial].nonblocking;
                 if direct { self.dial_completion_pending = false; 0 }
                 else if self.dial_completion_pending {
                     -115
@@ -1545,6 +1582,16 @@ impl<'a> Sockets<'a> {
             {
                 -97
             }
+            SOCKET if crate::net::SECOND_STREAM_PEER.is_some() && self.listener == Listener::Dialing
+                && self.streams[EXTRA_SLOT].client.is_none() && self.streams[EXTRA_SLOT].tcp.reusable() => {
+                self.events.forget(EXTRA_FD);
+                let stream = &mut self.streams[EXTRA_SLOT];
+                stream.outgoing = true;
+                stream.client = Some(0);
+                stream.nonblocking = b & SOCK_NONBLOCK != 0;
+                self.descriptors[process].streams[EXTRA_SLOT] = Some(b & SOCK_CLOEXEC != 0);
+                EXTRA_FD as i64
+            }
             SOCKET if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() => {
                 let stream = &mut self.streams[DIAL_SLOT];
                 stream.tcp = Server::new(0);
@@ -1577,7 +1624,7 @@ impl<'a> Sockets<'a> {
                 #[cfg(not(test))]
                 let first = self.listener == Listener::Bound;
                 self.listener = Listener::Listening;
-                if crate::net::STREAM_PEER.is_some() { native_stream().set_listening(true); }
+                if crate::net::STREAM_PEER.is_some() { Grant::First.stream().set_listening(true); }
                 #[cfg(not(test))]
                 if first && process == 0 && crate::link::channel::EXEC_AFTER_LISTEN {
                     Link::signal(crate::link::channel::LISTENER_READY_SIGNAL);
@@ -1590,8 +1637,8 @@ impl<'a> Sockets<'a> {
                     return self.wait_or_again(self.listener_nonblocking);
                 };
                 let stream = &mut self.streams[i];
-                if incoming_native && stream.tcp.stream_id().is_none() && native_stream().accept() {
-                    stream.native = true;
+                if incoming_native && stream.tcp.stream_id().is_none() && Grant::First.stream().accept() {
+                    stream.native = Some(Grant::First);
                     stream.client = Some(1);
                 } else { stream.client = stream.tcp.stream_id(); }
                 stream.nonblocking = c & SOCK_NONBLOCK != 0;
@@ -1599,7 +1646,7 @@ impl<'a> Sockets<'a> {
 
                 if b == 1 {
                     copied = SOCKADDR_BYTES;
-                    let address = if stream.native { native_address(false, true) } else { stream.tcp.address(true) };
+                    let address = if let Some(grant) = stream.native { grant.address(false, true)? } else { stream.tcp.address(true) };
                     self.reply[8..8 + copied].copy_from_slice(&address);
                 }
                 if self
@@ -1613,7 +1660,7 @@ impl<'a> Sockets<'a> {
             }
             GETSOCKNAME | GETPEERNAME if native => {
                 copied = SOCKADDR_BYTES;
-                self.reply[8..8 + copied].copy_from_slice(&native_address(outbound, nr == GETPEERNAME));
+                self.reply[8..8 + copied].copy_from_slice(&grant?.address(outbound || extra, nr == GETPEERNAME)?);
                 0
             }
             GETSOCKNAME if fd == LISTENER && self.listener != Listener::Closed => {
@@ -1623,15 +1670,15 @@ impl<'a> Sockets<'a> {
             }
             READ if native => {
                 let max = (c as usize).min(LIMIT);
-                match native_stream().read(&mut self.reply[8..8+max], b & MSG_PEEK != 0) {
-                    Ok(n) => { copied = n; if native_stream().readiness() & 1 == 0 { self.events.drained(fd, 1); } n as i64 }
+                match grant?.stream().read(&mut self.reply[8..8+max], b & MSG_PEEK != 0) {
+                    Ok(n) => { copied = n; if grant?.stream().readiness() & 1 == 0 { self.events.drained(fd, 1); } n as i64 }
                     Err(crate::link::channel::local_stream::StreamError::WouldBlock) =>
                         return self.wait_or_again(self.streams[index].nonblocking || b & MSG_DONTWAIT != 0),
                     Err(_) => -5,
                 }
             }
-            WRITE if native && c == body.len() as u64 => match native_stream().write(body) {
-                Ok(n) => { if native_stream().readiness() & 4 == 0 { self.events.drained(fd, 4); } n as i64 }
+            WRITE if native && c == body.len() as u64 => match grant?.stream().write(body) {
+                Ok(n) => { if grant?.stream().readiness() & 4 == 0 { self.events.drained(fd, 4); } n as i64 }
                 Err(crate::link::channel::local_stream::StreamError::WouldBlock) => {
                     let nonblocking = self.streams[index].nonblocking || b & MSG_DONTWAIT != 0;
                     return self.wait_or_again(nonblocking);
@@ -1640,8 +1687,8 @@ impl<'a> Sockets<'a> {
                 Err(_) => -5,
             },
             SHUTDOWN if native && b <= 2 => {
-                if b != 1 { native_stream().shutdown_read(); }
-                if b != 0 { native_stream().shutdown_write(); }
+                if b != 1 { grant?.stream().shutdown_read(); }
+                if b != 0 { grant?.stream().shutdown_write(); }
                 0
             }
             CLOSE if fd == LISTENER && !outbound && owns_listener => {
@@ -1684,12 +1731,12 @@ impl<'a> Sockets<'a> {
                 if fd == LISTENER { Self::release_listener(&mut self.descriptors, &mut self.listener, process); }
                 if self.descriptors.iter().all(|d| !d.owns(index)) {
                     let s = &mut self.streams[index];
-                    if s.native {
-                        native_stream().release();
-                        s.native = false;
+                    if let Some(grant) = s.native.take() {
+                        grant.stream().release();
                     } else if (outbound && s.tcp.stream_id().is_some()) || s.client == s.tcp.stream_id() {
                         frame = s.tcp.stream_close(out);
                     }
+                    s.outgoing = false;
                     s.client = None;
                 }
                 0

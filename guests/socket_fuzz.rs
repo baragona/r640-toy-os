@@ -502,6 +502,31 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     assert_eq!(request(service, 0, [EPOLL_CTL, ep, 1, fd], &interest).0, 0);
     let wait = [EPOLL_PWAIT, ep, 1, 0];
     assert_eq!(request(service, 0, wait, &[]).0, 0);
+    if let Some(other_ip) = crate::net::SECOND_STREAM_PEER {
+        let second = link::channel::local_stream::Stream { own: &link::WEB_RESPONSE, peer: &link::WEB_REQUEST };
+        second.set_listening(true);
+        let other = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+        assert_ne!(fd, other);
+        let mut target = address;
+        target[4..8].copy_from_slice(&other_ip);
+        target[2..4].copy_from_slice(&0u16.to_be_bytes());
+        let connect = [CONNECT, other, 0, 16];
+        assert_eq!(request(service, 0, connect, &target).0, -111);
+        target[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
+        assert_eq!(request(service, 0, connect, &target).0, 0);
+        assert!(second.accept());
+        assert_eq!(request(service, 0, [GETPEERNAME, other, 0, 0], &[]), (0, target.to_vec()));
+        assert_eq!(second.write(b"B"), Ok(1));
+        assert_eq!(request(service, 0, wait, &[]).0, 0);
+        assert_eq!(request(service, 0, [READ, other, 0, 1], &[]), (1, b"B".to_vec()));
+        assert_eq!(request(service, 0, [WRITE, other, 0, 1], b"C").0, 1);
+        let mut response = [0];
+        assert_eq!(second.read(&mut response, false), Ok(1));
+        assert_eq!(&response, b"C");
+        assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
+        second.release();
+        second.set_listening(false);
+    }
     assert_eq!(peer.write(b"PING"), Ok(4));
     assert_eq!(request(service, 0, wait, &[]), (1, interest.to_vec()));
     assert_eq!(request(service, 0, [READ, fd, MSG_PEEK, 2], &[]), (2, b"PI".to_vec()));
