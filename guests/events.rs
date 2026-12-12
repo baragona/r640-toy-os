@@ -1131,3 +1131,28 @@ fn sequenced_pairs_preserve_records_and_backpressure() {
     assert_eq!(&buf, b"ok");
     assert_eq!(events.read(a, &mut buf), 0);
 }
+
+#[test]
+fn sequenced_pair_shares_credentials_and_queue_across_fork_and_exec() {
+    let mut events = Events::new();
+    let [tx, rx] = events.socket_pair(5 | CLOEXEC).unwrap().map(|fd| fd as u64);
+    events.inherit(Fork::new(0, 1).unwrap()).unwrap();
+    events.select_process(1).unwrap();
+    assert_eq!(events.duplicate_at(rx, 3, false), 3);
+    assert_eq!(events.set_passcred(3, true), 0);
+    events.close_on_exec(1).unwrap();
+    assert_eq!(events.packet_options(rx), None);
+    events.select_process(0).unwrap();
+    assert_eq!(events.write_from(tx, b"hello", 17), 5);
+    assert_eq!(events.packet_options(rx), Some((true, Some(17))));
+    assert_eq!(events.close(rx), 0);
+    events.select_process(1).unwrap();
+    assert_eq!(events.packet_options(3), Some((true, Some(17))));
+    let mut bytes = [0; 5];
+    assert_eq!(events.read(3, &mut bytes), 5);
+    assert_eq!(&bytes, b"hello");
+    assert_eq!(events.packet_options(3), Some((true, None)));
+    assert_eq!(events.close(3), 0);
+    events.select_process(0).unwrap();
+    assert_eq!(events.read(tx, &mut bytes), 0);
+}
