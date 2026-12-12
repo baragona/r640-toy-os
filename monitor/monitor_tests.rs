@@ -259,7 +259,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             u64::from_le_bytes(bytes)
         };
         if role.linux_abi() {
-            let source = memory::shim_context(0) - 16;
+            let source = RAM[i].shim_context(0) - 16;
             let dst = RAM[i].start(role).1 as usize - 64;
             assert!(RAM[i].write(source, &[0x5a; 16]));
             for (slot, ptr, len) in [(1, source, 16), (0, source + 1, 16),
@@ -325,7 +325,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_eq!(
                 entry(memory::guest_pte_address(addr)) & 4 != 0,
                 (addr >= (if role.linux_abi() { memory::LINUX_USER_START } else { ENTRY }) && (!role.linux_abi()
-                    || !(memory::EXTRA_STACK_BASE..memory::EXTRA_STACK_END).contains(&addr)
+                    || !RAM[i].extra_stacks().contains(&addr)
                         && ((channel::BASE..STACK_TOP - memory::LINUX_STACK_BYTES).contains(&addr)
                             || ept.permissions(addr) & 1 != 0)))
                     || (role == channel::Role::Kernel
@@ -859,7 +859,7 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
         Some(true)
     );
     let mut tid = [0; 4];
-    assert!(RAM.read(memory::shim_context(2), &mut tid));
+    assert!(RAM.read(RAM.shim_context(2), &mut tid));
     assert_eq!(u32::from_le_bytes(tid), child_generation);
     regs.gpr[0] = 202;
     regs.gpr[5] = sp - 16;
@@ -1166,7 +1166,7 @@ fn both_image_executables_load_their_own_interpreter() {
         for slot in 0..contexts {
             let mut rsp0 = [0; 8];
             assert!(ram.read(memory::tss_address(slot) + 4, &mut rsp0));
-            let stack = memory::shim_context(slot);
+            let stack = ram.shim_context(slot);
             assert_eq!(usize::from_le_bytes(rsp0), stack);
             assert_eq!(table.permissions(stack - 8), 3);
             assert_eq!(table.permissions(stack - PAGE), 0);
@@ -1357,7 +1357,7 @@ fn passenger_core_has_a_guarded_trap_stack_for_each_admitted_thread() {
     let elf = memory::workload::FILES.iter().find(|(name, _)| *name == channel::EXEC_CHILD_PATH).unwrap().1;
     ept.init(&CHILD, channel::Role::ForkChild, elf).unwrap();
     for slot in 0..channel::CORE_THREADS {
-        let context = memory::shim_context(slot);
+        let context = CHILD.shim_context(slot);
         assert_eq!(ept.permissions(context), 3);
         assert_eq!(ept.permissions(context - PAGE), 0);
         assert!(!CHILD.user_range(context, 8, true));
@@ -1531,7 +1531,7 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     let role = channel::Role::Worker(2);
     ept.init(&RAM, role, &elf).unwrap();
     for slot in 0..channel::MAX_THREAD_CONTEXTS {
-        let header = memory::shim_context(slot);
+        let header = RAM.shim_context(slot);
         assert_eq!(ept.permissions(header), 3);
         assert_eq!(ept.permissions(header - PAGE), 0);
         assert!(!RAM.user_range(header, 8, false));
@@ -1545,7 +1545,7 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     assert_eq!(u32::from_le_bytes(out), 1);
     assert!(RAM.read(node_out, &mut out));
     assert_eq!(u32::from_le_bytes(out), 0);
-    assert_eq!(linux_syscalls::getcpu(&RAM, cpu_out, memory::shim_context(0), 0) as i64, -14);
+    assert_eq!(linux_syscalls::getcpu(&RAM, cpu_out, RAM.shim_context(0), 0) as i64, -14);
     assert!(RAM.read(cpu_out, &mut out));
     assert_eq!(u32::from_le_bytes(out), 1);
     assert_eq!(linux_syscalls::getcpu(&RAM, 0, 0, 1), 0);

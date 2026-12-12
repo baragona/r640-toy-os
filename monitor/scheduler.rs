@@ -577,7 +577,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     let pointer = EPTS[vm].wait(|table| table.pointer());
                     cpu.init(hw, pointer, Some(0), vmx::Entry::Supervisor((
                         memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64)), QUANTA[vm].load(Relaxed))?;
-                    cpu.regs.gpr[5] = memory::shim_context(0) as u64;
+                    cpu.regs.gpr[5] = RAM[vm].shim_context(0) as u64;
                     cpu.generation = pid;
                     cpu.needs_attach = true;
                 }
@@ -599,7 +599,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     let quantum = QUANTA[id].load(Relaxed);
                     cpu.init(hw, pointer, Some(0),
                         vmx::Entry::Supervisor((memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64)), quantum)?;
-                    cpu.regs.gpr[5] = memory::shim_context(0) as u64;
+                    cpu.regs.gpr[5] = RAM[id].shim_context(0) as u64;
                     cpu.generation = 1;
                     cpu.needs_attach = true;
                     let endpoint = Role::ExecChild.primary_socket_slot()?;
@@ -666,7 +666,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 primary.socket_control().service_generation.store(pid, core::sync::atomic::Ordering::Release);
                 cpu.init(hw, pointer, Some(0), vmx::Entry::Supervisor(
                     (memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64)), QUANTA[id].load(Relaxed))?;
-                cpu.regs.gpr[5] = memory::shim_context(0) as u64;
+                cpu.regs.gpr[5] = RAM[id].shim_context(0) as u64;
                 cpu.generation = pid;
                 cpu.needs_attach = true;
                 EXIT_CODES[id].store(u32::MAX, Relaxed);
@@ -1134,7 +1134,7 @@ fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32
             endpoint.socket_control().file_table.store(table as u8, core::sync::atomic::Ordering::Release);
         }
         if role.linux_abi() && !matches!(role, Role::ForkChild | Role::Worker(_)) && id == QUEUE_BASES[i] {
-            cpu.regs.gpr[5] = memory::shim_context(0) as u64;
+            cpu.regs.gpr[5] = RAM[i].shim_context(0) as u64;
         }
         cpu.generation = if role == Role::SecondProcess || id == LINUX_ID || role.linux_abi() && !matches!(role, Role::ForkChild | Role::Worker(_)) && id < LINUX_ID {
             1
@@ -1503,7 +1503,7 @@ fn step(
                             Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
                         };
                         let mut ids = [0; 8];
-                        ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
+                        ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
                         let ids = u64::from_le_bytes(ids);
                         initialize_elf(vm_index(id), memory::boot::EXEC, true, image)?;
                         args.install(ram, ids).ok()?;
@@ -1544,7 +1544,7 @@ fn step(
                                     Ok(()) => {}
                                 }
                                 let mut ids = [0; 8];
-                                ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
+                                ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
                                 let ids = u64::from_le_bytes(ids);
                                 // Validate the path and arguments before ending any siblings.
                                 if !group.retire_exec_siblings() {
@@ -1591,7 +1591,7 @@ fn step(
                                     return Some(true);
                                 }
                                 let mut ids = [0; 8];
-                                ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
+                                ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
                                 let ids = u64::from_ne_bytes(ids);
                                 initialize_image(3, memory::boot::EXEC, true)?;
                                 args.install(ram, ids).ok()?;
@@ -1609,7 +1609,7 @@ fn step(
                             return Some(true);
                         }
                         let mut ids = [0; 8];
-                        ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
+                        ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
                         let ids = u64::from_le_bytes(ids);
                         if let Err(errno) = exec_arguments::prepare(ram, &RAM[0], channel::EXEC_CHILD_PATH.as_bytes(),
                             arg as usize, [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize], ids) {
@@ -1630,7 +1630,7 @@ fn step(
                     if nr == 59 && channel::EXEC_CHILD && group.vfork_active() {
                         let result = if started || !same_container(vm_index(id), 0) { Err(11) } else {
                             let mut ids = [0; 8];
-                            ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
+                            ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
                             exec_arguments::prepare(ram, &RAM[0], channel::EXEC_CHILD_PATH.as_bytes(), arg as usize,
                                 [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize], u64::from_ne_bytes(ids))
                         };

@@ -180,17 +180,6 @@ pub mod shim_paging;
 pub mod boot;
 pub const BOOT_ROOT: usize = PAGE;
 const BOOT_LEAF: usize = shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE;
-// Reserve a 16-byte aligned header above the hardware interrupt frame.
-pub fn shim_context(slot: usize) -> usize { trap_stack_top(slot) - core::mem::size_of::<super::shim_syscalls::ThreadContext>() }
-pub fn process_ids_slot(slot: usize) -> usize {
-    shim_context(slot) + core::mem::offset_of!(super::shim_syscalls::ThreadContext, pid)
-}
-pub fn clear_tid_slot(slot: usize) -> usize {
-    shim_context(slot) + core::mem::offset_of!(super::shim_syscalls::ThreadContext, clear_tid)
-}
-pub fn signal_mask_slot(slot: usize) -> usize {
-    shim_context(slot) + core::mem::offset_of!(super::shim_syscalls::ThreadContext, signal_mask)
-}
 use super::shim_syscalls;
 pub use shim_syscalls::SHIM_ENTRY;
 pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
@@ -224,13 +213,18 @@ const LOW_STACK_BASE: usize = super::channel::TEST_REPORT + PAGE;
 const HIGH_TRAP_STACKS: bool = LOW_STACK_BASE + EXTRA_STACK_BYTES > super::resource_manager_calls::PAGE_WINDOW
     && super::channel::CORE_THREADS == 1;
 const EXTRA_STACK_BYTES: usize = super::channel::MAX_THREAD_CONTEXTS.saturating_sub(PREFIX_STACKS) * 2 * PAGE;
-pub(super) const EXTRA_STACK_BASE: usize = if HIGH_TRAP_STACKS { LINUX_END - EXTRA_STACK_BYTES }
-    else if LOW_STACK_BASE + EXTRA_STACK_BYTES <= super::resource_manager_calls::PAGE_WINDOW { LOW_STACK_BASE } else { 0x1a0000 };
-pub(super) const EXTRA_STACK_END: usize = EXTRA_STACK_BASE + EXTRA_STACK_BYTES;
+// High stacks must end at the current bank's limit. A sibling with a
+// larger address space cannot determine a smaller process's supervisor addresses.
+const fn extra_stacks(limit: usize) -> core::ops::Range<usize> {
+    let base = if HIGH_TRAP_STACKS { limit - EXTRA_STACK_BYTES }
+        else if LOW_STACK_BASE + EXTRA_STACK_BYTES <= super::resource_manager_calls::PAGE_WINDOW { LOW_STACK_BASE }
+        else { 0x1a0000 };
+    base..base + EXTRA_STACK_BYTES
+}
 const _: () = assert!(super::channel::MAX_THREAD_CONTEXTS <= TSS_CAPACITY
     && FIRST_TSS_SELECTOR + super::channel::MAX_THREAD_CONTEXTS * 16 <= SHIM_IDT - GDT
-    && (EXTRA_STACK_END == EXTRA_STACK_BASE || super::channel::MAILBOX_END <= EXTRA_STACK_BASE)
-    && (HIGH_TRAP_STACKS || EXTRA_STACK_END <= super::resource_manager_calls::PAGE_WINDOW)
+    && (EXTRA_STACK_BYTES == 0 || super::channel::MAILBOX_END <= extra_stacks(LINUX_END).start)
+    && (HIGH_TRAP_STACKS || extra_stacks(LINUX_END).end <= super::resource_manager_calls::PAGE_WINDOW)
     && SIGNAL_ACTIONS + PAGE <= LINUX_USER_START
     && size_of::<super::shim_syscalls::SignalAction>() * super::shim_syscalls::SIGNAL_COUNT <= PAGE);
 pub fn tss_address(slot: usize) -> usize {
@@ -250,9 +244,25 @@ fn thread_task_segments_fit_between_descriptor_and_leaf_tables() {
     assert!(segments.windows(2).all(|pair| pair[0].end <= pair[1].start));
 }
 pub fn tss_selector(slot: usize) -> usize { FIRST_TSS_SELECTOR + slot * 16 }
-fn trap_stack_top(slot: usize) -> usize {
-    if slot < PREFIX_STACKS { TRAP_STACK_BASE + (slot + 1) * 2 * PAGE }
-    else { EXTRA_STACK_BASE + (slot - PREFIX_STACKS + 1) * 2 * PAGE }
+impl Ram {
+    pub(super) fn extra_stacks(&self) -> core::ops::Range<usize> {
+        extra_stacks(self.limit())
+    }
+    // Reserve a 16-byte aligned header above the hardware interrupt frame.
+    pub fn shim_context(&self, slot: usize) -> usize { self.trap_stack_top(slot) - core::mem::size_of::<super::shim_syscalls::ThreadContext>() }
+    pub fn process_ids_slot(&self, slot: usize) -> usize {
+        self.shim_context(slot) + core::mem::offset_of!(super::shim_syscalls::ThreadContext, pid)
+    }
+    pub fn clear_tid_slot(&self, slot: usize) -> usize {
+        self.shim_context(slot) + core::mem::offset_of!(super::shim_syscalls::ThreadContext, clear_tid)
+    }
+    pub fn signal_mask_slot(&self, slot: usize) -> usize {
+        self.shim_context(slot) + core::mem::offset_of!(super::shim_syscalls::ThreadContext, signal_mask)
+    }
+    fn trap_stack_top(&self, slot: usize) -> usize {
+        if slot < PREFIX_STACKS { TRAP_STACK_BASE + (slot + 1) * 2 * PAGE }
+        else { self.extra_stacks().start + (slot - PREFIX_STACKS + 1) * 2 * PAGE }
+    }
 }
 fn context_count(role: Role, ram: &Ram) -> usize {
     match role {
@@ -348,7 +358,7 @@ const fn low_leaf_end(banks: usize) -> usize {
 const LEAF_TABLE_END: usize = low_leaf_end(LINUX_END / STACK_TOP);
 const _: () = if LINUX_END / STACK_TOP > shim_paging::LOW_LEAF_BANKS {
     let upper_end = guest_leaf_table(LINUX_END / STACK_TOP);
-    assert!(upper_end <= LINUX_END && (!HIGH_TRAP_STACKS || upper_end <= EXTRA_STACK_BASE));
+    assert!(upper_end <= LINUX_END && (!HIGH_TRAP_STACKS || upper_end <= extra_stacks(LINUX_END).start));
 };
 const _: () = assert!(LEAF_TABLE_END <= SHIM_ENTRY && (!NODE || LEAF_TABLE_END <= JIT_PT));
 const FILE_BANKS: usize = if workload::FILES.is_empty() { 0 } else { LINUX_END / STACK_TOP };
@@ -798,7 +808,7 @@ impl Ram {
         self.7.store(budget.0, Relaxed);
     }
     fn user_memory_end(&self) -> usize {
-        let limit = if HIGH_TRAP_STACKS { self.limit().min(EXTRA_STACK_BASE) } else { self.limit() };
+        let limit = if HIGH_TRAP_STACKS { self.extra_stacks().start } else { self.limit() };
         if shim_syscalls::WORKER_POOL_768 { limit.min(shim_paging::UPPER_LEAF_BASE) } else { limit }
     }
     fn heap_end(&self) -> usize {
@@ -1116,8 +1126,8 @@ impl Ram {
     pub fn copy_shim_output(&self, slot: usize, dst: usize, source: usize, len: usize) -> bool {
         let mut scratch = [0; 256];
         let Some(bytes) = scratch.get_mut(..len) else { return false };
-        slot < super::channel::MAX_THREAD_CONTEXTS && source >= trap_stack_top(slot) - PAGE
-            && source.checked_add(len).is_some_and(|end| end <= shim_context(slot))
+        slot < super::channel::MAX_THREAD_CONTEXTS && source >= self.trap_stack_top(slot) - PAGE
+            && source.checked_add(len).is_some_and(|end| end <= self.shim_context(slot))
             && self.user_range(dst, len, true) && self.read(source, bytes) && self.write(dst, bytes)
     }
     pub fn user_range(&self, addr: usize, size: usize, write: bool) -> bool {
@@ -1135,7 +1145,7 @@ impl Ram {
         }
         addr >= if self.high().is_some() { LINUX_USER_START } else { ENTRY }
             && end < self.user_memory_end()
-            && !(self.high().is_some() && EXTRA_STACK_BASE < EXTRA_STACK_END && addr < EXTRA_STACK_END && end >= EXTRA_STACK_BASE)
+            && !(self.high().is_some() && EXTRA_STACK_BYTES != 0 && addr < self.extra_stacks().end && end >= self.extra_stacks().start)
             && (addr / PAGE..=end / PAGE).all(|p| self.1[p].load(Relaxed) & perm as u8 != 0)
     }
     pub fn executable_address(&self, addr: u64) -> bool { self.permitted(addr as usize, 1, EXEC) }
@@ -1353,11 +1363,12 @@ impl Ept {
         }
         // Only payload pages are user-accessible. Paging and descriptor tables
         // remain supervisor-only, including in the kernel and driver guests.
+        let stacks = ram.extra_stacks();
         for addr in (0..ram.limit()).step_by(PAGE) {
             let user_start = if role.linux_abi() { LINUX_USER_START } else { ENTRY };
             // Every Linux ABI role can have contexts beyond the low prefix.
             // The EPT below backs only the active stacks, leaving guards unmapped.
-            let access = if addr < user_start || role.linux_abi() && (EXTRA_STACK_BASE..EXTRA_STACK_END).contains(&addr) {
+            let access = if addr < user_start || role.linux_abi() && stacks.contains(&addr) {
                 GuestPage::Supervisor
             } else if role.linux_abi() && (addr < super::channel::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
                 // ELF, stack and heap acquire user access only when backed.
@@ -1416,10 +1427,10 @@ impl Ept {
             ram.word(GDT + tss_selector(slot) + 8, 0);
             ram.write(base + 102, &(TSS_BYTES as u16).to_le_bytes()).then_some(())?;
             if role.linux_abi() {
-                let top = trap_stack_top(slot);
+                let top = ram.trap_stack_top(slot);
                 self.map(ram, top - PAGE, top, Perms::Write)?;
                 // RSP0 follows the reserved first four bytes of a 64-bit TSS.
-                let context = shim_context(slot);
+                let context = ram.shim_context(slot);
                 ram.write(base + 4, &(context as u64).to_le_bytes()).then_some(())?;
             }
         }

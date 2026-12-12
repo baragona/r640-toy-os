@@ -207,11 +207,11 @@ impl Ept {
                 }
                 let trap_slot = if (TRAP_STACK_BASE..SIGNAL_ACTIONS).contains(&gpa) {
                     Some((gpa - TRAP_STACK_BASE) / (2 * PAGE))
-                } else if (EXTRA_STACK_BASE..EXTRA_STACK_END).contains(&gpa) {
-                    Some(PREFIX_STACKS + (gpa - EXTRA_STACK_BASE) / (2 * PAGE))
+                } else if ram.extra_stacks().contains(&gpa) {
+                    Some(PREFIX_STACKS + (gpa - ram.extra_stacks().start) / (2 * PAGE))
                 } else { None };
                 if let Some(slot) = trap_slot.filter(|&s| role.linux_abi() && s < context_count(role, ram)) {
-                    let top = trap_stack_top(slot);
+                    let top = ram.trap_stack_top(slot);
                     let rsp0 = ram.table_word(tss_address(slot) + 4) as usize;
                     assert_eq!(rsp0 % 16, 0);
                     assert_eq!(rsp0.checked_add(size_of::<super::super::shim_syscalls::ThreadContext>()), Some(top));

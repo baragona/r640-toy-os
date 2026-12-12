@@ -170,7 +170,7 @@ impl Threads {
         // inherits the calling thread alone, even when another thread owns slot 0.
         if self.slots[self.active].id == 0 || child.live_mask() != 0 { return Some(EAGAIN); }
         if child_tid.is_some_and(|addr| !source.user_range(addr, 4, true)) { return Some(EFAULT); }
-        let parent_pid = read64(source, super::memory::process_ids_slot(self.active)) as u32;
+        let parent_pid = read64(source, source.process_ids_slot(self.active)) as u32;
         if parent_pid == 0 { return None; }
         let pid = match target {
             ForkTarget::Worker(_) => {
@@ -183,11 +183,11 @@ impl Threads {
         let mailbox = source.mailboxes().socket_endpoint(parent_table)?;
         let state = vmx::user_state()?;
         source.copy_process_image(dest)?;
-        let context = super::memory::shim_context(0);
+        let context = dest.shim_context(0);
         let ids = u64::from(pid) | (u64::from(parent_pid) << 32);
-        let mask = read64(source, super::memory::signal_mask_slot(self.active));
-        for (addr, value) in [(context, u64::from(pid)), (super::memory::process_ids_slot(0), ids),
-            (super::memory::clear_tid_slot(0), child_tid.unwrap_or(0) as u64), (super::memory::signal_mask_slot(0), mask)] {
+        let mask = read64(source, source.signal_mask_slot(self.active));
+        for (addr, value) in [(context, u64::from(pid)), (dest.process_ids_slot(0), ids),
+            (dest.clear_tid_slot(0), child_tid.unwrap_or(0) as u64), (dest.signal_mask_slot(0), mask)] {
             dest.write(addr, &value.to_le_bytes()).then_some(())?;
         }
         if let Some(addr) = child_tid { dest.write(addr, &pid.to_le_bytes()).then_some(())?; }
@@ -244,14 +244,14 @@ impl Threads {
             context: [0; size_of::<super::shim_syscalls::ThreadContext>()],
             actions: [0; size_of::<super::shim_syscalls::Dispositions>()],
             session_leader: read64(ram, super::memory::SESSION_LEADER), pid };
-        ram.read(super::memory::shim_context(0), &mut parent.context).then_some(())?;
+        ram.read(ram.shim_context(0), &mut parent.context).then_some(())?;
         ram.read(super::memory::SIGNAL_ACTIONS, &mut parent.actions).then_some(())?;
         let Some(slot) = self.children.start_available(pid as i32) else { return Some(EAGAIN); };
         self.running_subprocess = Some(slot);
-        let parent_pid = read64(ram, super::memory::process_ids_slot(0)) as u32;
-        for (addr, value) in [(super::memory::shim_context(0), u64::from(pid)),
-            (super::memory::process_ids_slot(0), u64::from(pid) | (u64::from(parent_pid) << 32)),
-            (super::memory::clear_tid_slot(0), 0)] {
+        let parent_pid = read64(ram, ram.process_ids_slot(0)) as u32;
+        for (addr, value) in [(ram.shim_context(0), u64::from(pid)),
+            (ram.process_ids_slot(0), u64::from(pid) | (u64::from(parent_pid) << 32)),
+            (ram.clear_tid_slot(0), 0)] {
             ram.write(addr, &value.to_ne_bytes()).then_some(())?;
         }
         if stack != 0 {
@@ -290,7 +290,7 @@ impl Threads {
         let parent = self.parent.take()?;
         let endpoint = self.slots[0].syscall.endpoint_slot();
         self.slots[0].syscall.select_file_table(endpoint)?;
-        ram.write(super::memory::shim_context(0), &parent.context).then_some(())?;
+        ram.write(ram.shim_context(0), &parent.context).then_some(())?;
         ram.write(super::memory::SIGNAL_ACTIONS, &parent.actions).then_some(())?;
         ram.write(super::memory::SESSION_LEADER, &parent.session_leader.to_le_bytes()).then_some(())?;
         self.slots[0].signal_stack = parent.signal_stack;
@@ -465,7 +465,7 @@ impl Threads {
         }
         if !t.syscall.ready(ram, &mut regs.gpr[0]) { return Some(false); }
         if let Some(signal) = &t.pending_signal {
-            let mask_addr = super::memory::signal_mask_slot(slot);
+            let mask_addr = ram.signal_mask_slot(slot);
             let old_mask = read64(ram, mask_addr);
             let delivery_mask = if regs.gpr[0] as i64 == -4 { poll_mask.unwrap_or(old_mask) } else { old_mask };
             if t.signal_return.is_some() || delivery_mask & USR1_MASK != 0 || !UserState::in_user_mode()? { return Some(true); }
@@ -544,10 +544,10 @@ impl Threads {
                 0
             }
             234 if c == SIGTERM && core::ptr::eq(ram.mailboxes(), &super::memory::PEER_MAILBOXES) => {
-                let pid = read64(ram, super::memory::process_ids_slot(self.active)) as u32;
+                let pid = read64(ram, ram.process_ids_slot(self.active)) as u32;
                 let Some(slot) = self.slots.iter().position(|t| b != 0 && u64::from(t.id) == b && a == u64::from(pid))
                     else { return Some((-3i64) as u64); };
-                if self.slots[slot].term_wait.is_none() && self.slots[slot].syscall.poll_mask().unwrap_or_else(|| read64(ram, super::memory::signal_mask_slot(slot))) & TERM_MASK == 0 {
+                if self.slots[slot].term_wait.is_none() && self.slots[slot].syscall.poll_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & TERM_MASK == 0 {
                     return Some((-95i64) as u64);
                 }
                 self.slots[slot].pending_term = Some(pid);
@@ -557,7 +557,7 @@ impl Threads {
             // Only a same-group, non-restarting, one-argument signal is supported.
             234 if self.slots[0].syscall.endpoint_slot() == super::channel::core_thread_mailbox(0)
                 && super::channel::CORE_THREADS > 1 && c == SIGUSR1 => {
-                let pid = read64(ram, super::memory::process_ids_slot(self.active)) as u32;
+                let pid = read64(ram, ram.process_ids_slot(self.active)) as u32;
                 if a != u64::from(pid) || b == 0 { return Some((-3i64) as u64); }
                 let Some(slot) = self.slots.iter().position(|t| u64::from(t.id) == b) else { return Some((-3i64) as u64) };
                 let base = super::memory::SIGNAL_ACTIONS + (SIGUSR1 as usize - 1) * 32;
@@ -569,7 +569,7 @@ impl Threads {
                 }
                 let t = &mut self.slots[slot];
                 t.pending_signal = Some(SignalDelivery { handler, restorer, mask: read64(ram, base + 24) });
-                if t.syscall.poll_mask().unwrap_or_else(|| read64(ram, super::memory::signal_mask_slot(slot))) & USR1_MASK == 0 {
+                if t.syscall.poll_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & USR1_MASK == 0 {
                     t.syscall.interrupt_wait();
                     if t.wait_child.take().is_some() || t.wait.is_some() {
                         t.wait = Some(Wait { addr: 0, bits: 0, deadline: Some((1, 0)), timeout_result: -4 });
@@ -580,7 +580,7 @@ impl Threads {
             15 => {
                 let Some(saved) = self.slots[self.active].signal_return.take() else { return Some(EINVAL); };
                 saved.state.restore()?;
-                ram.write(super::memory::signal_mask_slot(self.active), &saved.mask.to_le_bytes()).then_some(())?;
+                ram.write(ram.signal_mask_slot(self.active), &saved.mask.to_le_bytes()).then_some(())?;
                 *regs = saved.registers;
                 regs.gpr[0]
             }
@@ -588,7 +588,7 @@ impl Threads {
             // There is no controlling terminal. Without setpgid, the session
             // leader is also the process group leader.
             112 => {
-                let pid = read64(ram, super::memory::process_ids_slot(self.active)) as u32 as u64;
+                let pid = read64(ram, ram.process_ids_slot(self.active)) as u32 as u64;
                 if pid == 0 || pid == read64(ram, super::memory::SESSION_LEADER) { return Some((-1i64) as u64); }
                 ram.write(super::memory::SESSION_LEADER, &pid.to_le_bytes()).then_some(())?;
                 pid
@@ -616,7 +616,7 @@ impl Threads {
                 let Some(i) = self.slots.iter().zip(self.admitted).position(|(t, admitted)| admitted && t.id == 0) else {
                     return Some(EAGAIN);
                 };
-                let process_id = read64(ram, super::memory::process_ids_slot(self.active)) as u32;
+                let process_id = read64(ram, ram.process_ids_slot(self.active)) as u32;
                 // Leaders have dedicated endpoints. Only helper threads compete
                 // for the workload's bounded set of VMCS/mailbox pairs.
                 let leader = self.slots[0].syscall.endpoint_slot();
@@ -641,13 +641,13 @@ impl Threads {
                 state.fs = e;
                 let mut child = regs.clone();
                 child.gpr[0] = 0;
-                ram.write(super::memory::shim_context(i), &u64::from(id).to_le_bytes()).then_some(())?;
-                ram.write(super::memory::clear_tid_slot(i), &d.to_le_bytes()).then_some(())?;
+                ram.write(ram.shim_context(i), &u64::from(id).to_le_bytes()).then_some(())?;
+                ram.write(ram.clear_tid_slot(i), &d.to_le_bytes()).then_some(())?;
                 let mut ids = [0; 8];
-                ram.read(super::memory::process_ids_slot(self.active), &mut ids).then_some(())?;
-                ram.write(super::memory::process_ids_slot(i), &ids).then_some(())?;
-                let mask = read64(ram, super::memory::signal_mask_slot(self.active));
-                ram.write(super::memory::signal_mask_slot(i), &mask.to_ne_bytes()).then_some(())?;
+                ram.read(ram.process_ids_slot(self.active), &mut ids).then_some(())?;
+                ram.write(ram.process_ids_slot(i), &ids).then_some(())?;
+                let mask = read64(ram, ram.signal_mask_slot(self.active));
+                ram.write(ram.signal_mask_slot(i), &mask.to_ne_bytes()).then_some(())?;
                 self.slots[i] = Thread {
                     term_wait: None, pending_term: None, pending_signal: None, signal_return: None,
                     signal_stack: SignalStack::DISABLED,
@@ -735,7 +735,7 @@ impl Threads {
                 }
             }
             60 if self.slots.iter().filter(|t| t.id != 0).count() > 1 => {
-                let clear = read64(ram, super::memory::clear_tid_slot(self.active)) as usize;
+                let clear = read64(ram, ram.clear_tid_slot(self.active)) as usize;
                 if clear != 0 && ram.user_range(clear, 4, true) {
                     ram.write(clear, &0u32.to_ne_bytes());
                     self.wake(clear, 1, u32::MAX);
@@ -770,7 +770,7 @@ fn usr1_requires_a_live_thread_in_the_callers_group_and_a_valid_disposition() {
     if super::channel::CORE_THREADS < 2 { return; }
     static RAM: Ram = Ram::new();
     let mut group = Threads::with_endpoint(super::channel::core_thread_mailbox(0), 2);
-    assert!(RAM.write(super::memory::process_ids_slot(0), &5u64.to_le_bytes()));
+    assert!(RAM.write(RAM.process_ids_slot(0), &5u64.to_le_bytes()));
     group.slots[1].id = 99;
     let mut regs = Registers::new();
     regs.gpr[0] = 234;
@@ -814,9 +814,9 @@ fn vfork_child_shares_bytes_but_exit_restores_parent_state() {
     let mut worker = Threads::with_endpoint(3, 1);
     let mut regs = Registers::new();
     regs.gpr[4] = 123;
-    RAM.write(super::memory::process_ids_slot(0), &2u64.to_le_bytes());
+    RAM.write(RAM.process_ids_slot(0), &2u64.to_le_bytes());
     assert_eq!(worker.vfork(&RAM, &mut regs, 0), Some(0));
-    let child = read64(&RAM, super::memory::process_ids_slot(0));
+    let child = read64(&RAM, RAM.process_ids_slot(0));
     assert_eq!(child >> 32, 2);
     assert_eq!(worker.vfork(&RAM, &mut regs, 0), Some(EAGAIN));
     regs.gpr[0] = 112;
@@ -824,14 +824,14 @@ fn vfork_child_shares_bytes_but_exit_restores_parent_state() {
     assert_eq!(worker.call(&RAM, &mut regs), Some((-1i64) as u64));
     regs.gpr[4] = 0;
     RAM.write(super::memory::SIGNAL_ACTIONS, &[9]);
-    RAM.write(super::memory::clear_tid_slot(0), &12u64.to_le_bytes());
+    RAM.write(RAM.clear_tid_slot(0), &12u64.to_le_bytes());
     let shared = super::memory::STACK_TOP - 8;
     RAM.write(shared, &7u64.to_le_bytes());
     assert_eq!(worker.exit_vfork(&RAM, &mut regs, 7), Some(true));
     assert_eq!(regs.gpr[4], 123);
     assert_eq!(regs.gpr[0], child as u32 as u64);
-    assert_eq!(read64(&RAM, super::memory::process_ids_slot(0)), 2);
-    assert_eq!(read64(&RAM, super::memory::clear_tid_slot(0)), 0);
+    assert_eq!(read64(&RAM, RAM.process_ids_slot(0)), 2);
+    assert_eq!(read64(&RAM, RAM.clear_tid_slot(0)), 0);
     assert_eq!(read64(&RAM, super::memory::SIGNAL_ACTIONS), 0);
     assert_eq!(read64(&RAM, super::memory::SESSION_LEADER), 0);
     assert_eq!(read64(&RAM, shared), 7);
@@ -920,8 +920,8 @@ fn peer_wait_consumes_only_its_targeted_shutdown_signal() {
     let set = STACK_TOP - 512;
     let info = set + 16;
     assert!(RAM.write(set, &TERM_MASK.to_le_bytes()));
-    assert!(RAM.write(super::memory::process_ids_slot(0), &1u64.to_le_bytes()));
-    assert!(RAM.write(super::memory::signal_mask_slot(0), &TERM_MASK.to_le_bytes()));
+    assert!(RAM.write(RAM.process_ids_slot(0), &1u64.to_le_bytes()));
+    assert!(RAM.write(RAM.signal_mask_slot(0), &TERM_MASK.to_le_bytes()));
     for send_first in [false, true] {
         let mut group = Threads::with_mailboxes(0, 1, &PEER_MAILBOXES);
         let mut regs = Registers::new();

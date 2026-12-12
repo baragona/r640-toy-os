@@ -1613,7 +1613,7 @@ mod tests {
         }
         let mask_addr = dst + 16;
         assert!(MAPPED.write(mask_addr, &1u64.to_ne_bytes()));
-        assert!(MAPPED.write(super::super::memory::signal_mask_slot(1), &2u64.to_ne_bytes()));
+        assert!(MAPPED.write(MAPPED.signal_mask_slot(1), &2u64.to_ne_bytes()));
         for (addr, size, errno) in [(mask_addr, 7, 22), (usize::MAX, 8, 14), (mask_addr, 8, 22)] {
             let mut regs = [0; 15];
             regs[0] = PPOLL;
@@ -1667,7 +1667,7 @@ mod tests {
             if nr == 271 {
                 let mask = 0x85807u64.to_ne_bytes();
                 assert!(MAPPED.write(dst + 16, &mask));
-                assert!(MAPPED.write(super::super::memory::signal_mask_slot(0), &mask));
+                assert!(MAPPED.write(MAPPED.signal_mask_slot(0), &mask));
                 regs[5] = dst as u64; regs[4] = 1; regs[9] = (dst + 16) as u64; regs[7] = 8;
             }
             if nr == 53 {
