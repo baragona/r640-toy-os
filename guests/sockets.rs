@@ -1332,8 +1332,8 @@ impl<'a> Sockets<'a> {
             }
             EPOLL_CREATE1 => self.events.create(fd),
             EVENTFD2 => self.events.counter(fd, b),
-            SOCKETPAIR if fd != 1 || c != 0 || b & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 1 => -22,
-            PIPE2 | SOCKETPAIR => match if nr == PIPE2 { self.events.pipe(b) } else { self.events.socket_pair(b & !1) } {
+            SOCKETPAIR if fd != 1 || c != 0 => -97,
+            PIPE2 | SOCKETPAIR => match if nr == PIPE2 { self.events.pipe(b) } else { self.events.socket_pair(b) } {
                 Ok(fds) => {
                     for (dst, fd) in self.reply[8..16].chunks_exact_mut(4).zip(fds) {
                         dst.copy_from_slice(&fd.to_le_bytes())

@@ -967,6 +967,14 @@ fn socket_packets_and_ethernet_frames() {
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
     assert_eq!(request(&mut service, 0, [abi::IOCTL, 1, u64::MAX, 0], &[]).0, -25);
+    let (rc, pair) = request(&mut service, 0, [abi::SOCKETPAIR, 1, 5 | abi::SOCK_NONBLOCK, 0], &[]);
+    assert_eq!(rc, 0);
+    let a = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let b = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    assert_eq!(request(&mut service, 0, [abi::WRITE, a, 0, 3], b"abc").0, 3);
+    assert_eq!(request(&mut service, 0, [abi::READ, b, 0, 2], &[]).1, b"ab");
+    assert_eq!(request(&mut service, 0, [abi::READ, b, 0, 2], &[]).0, -11);
+    for fd in [a,b] { assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0); }
     for flags in [0, 0x100] {
         let stat = |service: &mut sockets::Sockets<'_>, flags| request(service, 0, [abi::NEWFSTATAT, (-100i64) as u64, 0, flags], b"/tmp/");
         let expected = stat(&mut service, flags);

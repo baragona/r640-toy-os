@@ -45,6 +45,11 @@ struct Watch {
     delivered: u32,
     data: [u8; 8],
 }
+// A sequenced pair uses the existing receive buffer as a one-record queue.
+// Occupancy is separate from length so empty records survive a round trip.
+#[derive(Clone, Copy, PartialEq)]
+enum Delivery { Stream, Empty, Queued }
+
 #[derive(Clone, Copy)]
 enum Object {
     Epoll([Option<Watch>; WATCHES]),
@@ -52,7 +57,7 @@ enum Object {
     Reader { buffer: usize, head: usize, len: usize, eof: bool },
     Writer(u64),
     LocalSocket { listening: bool, pending: Option<usize> },
-    LocalStream { peer: Option<usize>, read_closed: bool, write_closed: bool, buf: [u8; 256], len: usize },
+    LocalStream { delivery: Delivery, peer: Option<usize>, read_closed: bool, write_closed: bool, buf: [u8; 256], len: usize },
 }
 #[derive(Clone, Copy)]
 struct Descriptor {
@@ -338,7 +343,7 @@ impl<'a> Events<'a> {
             Some(Object::LocalSocket { listening: true, .. }) => return -11,
             _ => return -111,
         }
-        let stream = |i| Object::LocalStream { peer: Some(i), read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
+        let stream = |i| Object::LocalStream { delivery: Delivery::Stream, peer: Some(i), read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
         let accepted = match self.add(stream(client), 0) { Ok(fd) => (fd - BASE) as usize, Err(e) => return e };
         // The listener holds the new endpoint until accept transfers its reference.
         self.handles[self.process][BASE as usize + accepted] = None;
@@ -357,8 +362,13 @@ impl<'a> Events<'a> {
         (BASE + i as u64) as i64
     }
     pub fn socket_pair(&mut self, flags: u64) -> Result<[i32; 2], i64> {
-        if flags & !(CLOEXEC | NONBLOCK) != 0 { return Err(-22); }
-        let endpoint = |peer| Object::LocalStream { peer, read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
+        let delivery = match flags & !(CLOEXEC | NONBLOCK) {
+            1 => Delivery::Stream,
+            5 => Delivery::Empty, // SOCK_SEQPACKET
+            _ => return Err(-94),
+        };
+        let flags = flags & (CLOEXEC | NONBLOCK);
+        let endpoint = |peer| Object::LocalStream { delivery, peer, read_closed: false, write_closed: false, buf: [0; 256], len: 0 };
         let left = self.add(endpoint(None), flags)?;
         let li = (left - BASE) as usize;
         let right = match self.add(endpoint(Some(li)), flags) {
@@ -486,8 +496,8 @@ impl<'a> Events<'a> {
     }
     pub fn peek(&self, fd: u64, out: &mut [u8]) -> i64 {
         match self.entry(fd).map(|d| &d.object) {
-            Some(Object::LocalStream { buf, len, peer, read_closed, .. }) => {
-                if *len == 0 && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
+            Some(Object::LocalStream { buf, len, peer, read_closed, delivery, .. }) => {
+                if *len == 0 && *delivery != Delivery::Queued && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
                 let n = out.len().min(*len);
                 out[..n].copy_from_slice(&buf[..n]);
                 n as i64
@@ -508,15 +518,21 @@ impl<'a> Events<'a> {
                 self.drained(fd, 1);
                 8
             }
-            Some(Object::LocalStream { buf, len, peer, read_closed, .. }) => {
-                if *len == 0 && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
+            Some(Object::LocalStream { buf, len, peer, read_closed, delivery, .. }) => {
+                if *len == 0 && *delivery != Delivery::Queued && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
                 let n = (*len).min(out.len());
                 out[..n].copy_from_slice(&buf[..n]);
-                buf.copy_within(n..*len, 0);
-                *len -= n;
+                let consumed = *delivery == Delivery::Queued;
+                if consumed {
+                    *delivery = Delivery::Empty;
+                    *len = 0;
+                } else {
+                    buf.copy_within(n..*len, 0);
+                    *len -= n;
+                }
                 let other = *peer;
                 if *len == 0 { self.drained(fd, 1); }
-                if n != 0 {
+                if consumed || n != 0 {
                     if let Some(i) = other { self.drained(BASE + i as u64, 4); }
                 }
                 n as i64
@@ -563,7 +579,12 @@ impl<'a> Events<'a> {
             Object::LocalStream { peer, write_closed, .. } => {
                 if *write_closed { return -32; }
                 let Some(i) = *peer else { return -32; };
-                let Some(Object::LocalStream { buf, len, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) else { return -32; };
+                let Some(Object::LocalStream { buf, len, delivery, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) else { return -32; };
+                if *delivery != Delivery::Stream {
+                    if input.len() > buf.len() { return -90; } // EMSGSIZE
+                    if *delivery == Delivery::Queued { return -11; }
+                    *delivery = Delivery::Queued;
+                }
                 let n = (buf.len() - *len).min(input.len());
                 if n == 0 && !input.is_empty() { return -11; }
                 buf[*len..*len+n].copy_from_slice(&input[..n]);
@@ -599,11 +620,11 @@ impl<'a> Events<'a> {
             Object::LocalSocket { pending, .. } => u32::from(pending.is_some()),
             Object::Counter(v) => u32::from(*v != 0) | 4,
             Object::Reader { len, eof, .. } => u32::from(*len != 0) | (u32::from(*eof) << 4),
-            Object::LocalStream { peer, len, read_closed, write_closed, .. } => {
+            Object::LocalStream { peer, len, read_closed, write_closed, delivery, .. } => {
                 let writable = peer.is_some_and(|i| matches!(
                     self.objects[i].as_ref().map(|d| &d.object),
-                    Some(Object::LocalStream { buf, len, .. }) if *len < buf.len()));
-                u32::from(*len != 0 || *read_closed || peer.is_none()) | (u32::from(writable || *write_closed) << 2) | (u32::from(peer.is_none() || (*read_closed && *write_closed)) << 4) | (u32::from(*read_closed || peer.is_none()) << 13)
+                    Some(Object::LocalStream { buf, len, delivery, .. }) if *delivery != Delivery::Queued && *len < buf.len()));
+                u32::from(*len != 0 || *delivery == Delivery::Queued || *read_closed || peer.is_none()) | (u32::from(writable || *write_closed) << 2) | (u32::from(peer.is_none() || (*read_closed && *write_closed)) << 4) | (u32::from(*read_closed || peer.is_none()) << 13)
             }
             Object::Writer(_) => 4,
             Object::Epoll(_) => 0,
@@ -817,7 +838,7 @@ fn shell_can_save_redirect_and_restore_stdout() {
 #[test]
 fn forked_feedback_descriptor_survives_exec_and_parent_keeps_its_endpoint() {
     let mut events = Events::new();
-    let [parent, worker] = events.socket_pair(CLOEXEC).unwrap().map(|fd| fd as u64);
+    let [parent, worker] = events.socket_pair(1 | CLOEXEC).unwrap().map(|fd| fd as u64);
     events.inherit(Fork::new(0, 3).unwrap()).unwrap();
     events.select_process(3).unwrap();
     assert_eq!(events.close(parent), 0);
@@ -835,7 +856,7 @@ fn forked_feedback_descriptor_survives_exec_and_parent_keeps_its_endpoint() {
 #[test]
 fn async_socket_configuration_is_shared_by_inherited_handles_and_scoped_to_the_caller() {
     let mut events = Events::new();
-    let [fd, _] = events.socket_pair(0).unwrap().map(|value| value as u64);
+    let [fd, _] = events.socket_pair(1).unwrap().map(|value| value as u64);
     assert_eq!(events.set_async(fd, true), 0);
     assert_eq!(events.set_async_owner(fd, 42, 41), -3);
     assert_eq!(events.set_async_owner(fd, 41, 41), 0);
@@ -851,7 +872,7 @@ fn async_socket_configuration_is_shared_by_inherited_handles_and_scoped_to_the_c
 #[test]
 fn unix_stream_pair_keeps_peer_identity_until_last_close() {
     let mut events = Events::new();
-    let [a, b] = events.socket_pair(CLOEXEC | NONBLOCK).unwrap().map(|fd| fd as u64);
+    let [a, b] = events.socket_pair(1 | CLOEXEC | NONBLOCK).unwrap().map(|fd| fd as u64);
     assert_eq!(events.write(a, b"left"), 4);
     assert_eq!(events.write(b, b"right"), 5);
     let mut buf = [0; 8];
@@ -861,7 +882,7 @@ fn unix_stream_pair_keeps_peer_identity_until_last_close() {
     assert_eq!(events.close(a), 0);
     assert_eq!(events.readiness(b), Some(5));
     events.close_on_exec(1).unwrap();
-    let _replacement = events.socket_pair(0).unwrap();
+    let _replacement = events.socket_pair(1).unwrap();
     assert_eq!(events.read(b, &mut buf), 4);
     assert_eq!(&buf[..4], b"left");
     assert_eq!(events.read(b, &mut buf), 0);
@@ -885,7 +906,7 @@ fn pipe_accepts_a_full_syscall_payload_after_the_reader_drains_it() {
 #[test]
 fn unix_half_close_delivers_queued_data_then_eof_without_closing_reverse_path() {
     let mut events = Events::new();
-    let [a, b] = events.socket_pair(0).unwrap().map(|fd| fd as u64);
+    let [a, b] = events.socket_pair(1).unwrap().map(|fd| fd as u64);
     assert_eq!(events.write(a, b"end"), 3);
     assert_eq!(events.local_shutdown(a, 1), 0);
     assert_eq!(events.write(a, b"x"), -32);
@@ -1062,4 +1083,30 @@ fn replacing_an_event_slot_installs_flags_only_on_the_duplicate() {
     assert_eq!(events.fcntl(8, 1, 0), -9);
     assert_eq!(events.write(writer, b"x"), 1);
     assert_eq!(events.read(reader, &mut [0]), 1);
+}
+
+#[test]
+fn sequenced_pairs_preserve_records_and_backpressure() {
+    let mut events = Events::new();
+    assert_eq!(events.socket_pair(2), Err(-94));
+    let [a,b] = events.socket_pair(5 | NONBLOCK | CLOEXEC).unwrap().map(|fd| fd as u64);
+    let mut buf = [0; 2];
+    assert_eq!(events.write(a, &[0;257]), -90);
+    assert_eq!(events.write(a, b"abc"), 3);
+    assert_eq!(events.write(a, b"next"), -11);
+    assert_eq!(events.readiness(a), Some(0));
+    assert_eq!(events.peek(b, &mut buf), 2);
+    assert_eq!(events.read(b, &mut buf), 2);
+    assert_eq!(&buf, b"ab");
+    assert_eq!(events.read(b, &mut buf), -11);
+    assert_eq!(events.readiness(a), Some(4));
+    assert_eq!(events.write(a, &[]), 0);
+    assert_eq!(events.readiness(b), Some(5));
+    assert_eq!(events.read(b, &mut buf), 0);
+    assert_eq!(events.readiness(b), Some(4));
+    assert_eq!(events.write(b, b"ok"), 2);
+    assert_eq!(events.close(b), 0);
+    assert_eq!(events.read(a, &mut buf), 2);
+    assert_eq!(&buf, b"ok");
+    assert_eq!(events.read(a, &mut buf), 0);
 }
