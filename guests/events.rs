@@ -21,6 +21,9 @@ const N: usize = if crate::link::channel::CORE_THREADS > 1 { 96 }
     else if crate::link::channel::EXEC_THREADS > 2 { 32 } else { 16 };
 pub const FD_LIMIT: u64 = BASE + N as u64;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum EventKind { Pipe(u64), Unix, Other }
+
 const EDGE: u32 = 1 << 31;
 const WATCHES: usize = 12;
 // The native Passenger configuration with two WSGI workers keeps five named listeners open.
@@ -123,20 +126,21 @@ impl<'a> Events<'a> {
         let i = self.index(fd)?;
         self.objects[i].as_mut()
     }
-    pub fn duplicate_stream_on_listener_fd(&mut self, source: u64) -> i64 {
+    // Validate the source and destination before dropping the old slot.
+    // Standard descriptors keep their flags in the service's stdio table.
+    pub fn duplicate_at(&mut self, source: u64, target: u64, cloexec: bool) -> i64 {
         let Some(index) = self.index(source) else { return -9; };
-        if !matches!(self.objects[index].as_ref().map(|d| &d.object), Some(Object::UnixStream { .. })) { return -9; }
-        self.duplicate_at(source, index, 3)
-    }
-    pub fn redirect_pipe(&mut self, source: u64, target: u64) -> i64 {
-        let Some(index) = self.index(source) else { return -9; };
-        if !matches!(target, 0..=4 | 8..=15) || self.pipe_inode(source).is_none() { return -9; }
-        self.duplicate_at(source, index, target)
-    }
-    fn duplicate_at(&mut self, source: u64, index: usize, target: u64) -> i64 {
+        let Some(object) = &self.objects[index] else { return -9; };
+        match object.object {
+            Object::UnixStream { .. } if target == 3 => {}
+            _ if object.pipe_inode.is_some() && matches!(target, 0..=4 | 8..=15) => {}
+            _ => return -9,
+        }
         if source != target {
             self.close(target);
-            self.handles[self.process][target as usize] = Some(Slot { description: index as u8, cloexec: false });
+            self.handles[self.process][target as usize] = Some(Slot {
+                description: index as u8, cloexec: target >= 3 && cloexec,
+            });
             self.objects[index].as_mut().unwrap().references += 1;
         }
         target as i64
@@ -197,8 +201,12 @@ impl<'a> Events<'a> {
     pub fn unix_listening(&self, fd: u64) -> bool {
         matches!(self.entry(fd).map(|d| &d.object), Some(Object::UnixSocket { listening: true, .. }))
     }
-    pub fn is_unix(&self, fd: u64) -> bool {
-        matches!(self.entry(fd).map(|d| &d.object), Some(Object::UnixSocket { .. } | Object::UnixStream { .. }))
+    pub fn kind(&self, fd: u64) -> EventKind {
+        let Some(entry) = self.entry(fd) else { return EventKind::Other; };
+        match entry.object {
+            Object::UnixSocket { .. } | Object::UnixStream { .. } => EventKind::Unix,
+            _ => entry.pipe_inode.map_or(EventKind::Other, EventKind::Pipe),
+        }
     }
     fn name_index(&self, path: &[u8]) -> Option<usize> {
         self.names.iter().position(|entry| entry.is_some_and(|name| &name.address.path[..name.address.len] == path))
@@ -706,7 +714,7 @@ fn redirected_stdout_keeps_the_pipe_open_after_close_of_original_fd() {
     let [reader, writer] = events.pipe(CLOEXEC).unwrap().map(|v| v as u64);
     events.inherit(Fork::new(0, 1).unwrap()).unwrap();
     events.select_process(1).unwrap();
-    assert_eq!(events.redirect_pipe(writer, 1), 1);
+    assert_eq!(events.duplicate_at(writer, 1, false), 1);
     assert_eq!(events.fcntl(1, 1, 0), 0);
     assert_eq!(events.close(writer), 0);
     assert_eq!(events.write(1, b"child"), 5);
@@ -726,14 +734,14 @@ fn shell_can_save_redirect_and_restore_stdout() {
     let mut events = Events::new();
     let [out, w] = events.pipe(0).unwrap().map(|v| v as u64);
     let [err, e] = events.pipe(0).unwrap().map(|v| v as u64);
-    assert_eq!(events.redirect_pipe(w, 1), 1);
-    assert_eq!(events.redirect_pipe(e, 2), 2);
-    assert_eq!(events.redirect_pipe(1, 10), 10);
+    assert_eq!(events.duplicate_at(w, 1, false), 1);
+    assert_eq!(events.duplicate_at(e, 2, false), 2);
+    assert_eq!(events.duplicate_at(1, 10, false), 10);
     assert_eq!(events.close(1), 0);
     assert_eq!(events.fcntl(10, 2, 1), 0);
-    assert_eq!(events.redirect_pipe(2, 1), 1);
+    assert_eq!(events.duplicate_at(2, 1, false), 1);
     assert_eq!(events.write(1, b"e"), 1);
-    assert_eq!(events.redirect_pipe(10, 1), 1);
+    assert_eq!(events.duplicate_at(10, 1, false), 1);
     events.close_on_exec(0).unwrap();
     assert!(!events.any_alias(10));
     assert_eq!(events.write(1, b"o"), 1);
@@ -751,7 +759,7 @@ fn forked_feedback_descriptor_survives_exec_and_parent_keeps_its_endpoint() {
     events.inherit(Fork::new(0, 3).unwrap()).unwrap();
     events.select_process(3).unwrap();
     assert_eq!(events.close(parent), 0);
-    assert_eq!(events.duplicate_stream_on_listener_fd(worker), 3);
+    assert_eq!(events.duplicate_at(worker, 3, false), 3);
     events.close_on_exec(3).unwrap();
     assert_eq!(events.fcntl(worker, 1, 0), -9);
     assert_eq!(events.write(3, b"ok"), 2);
@@ -977,4 +985,19 @@ fn worker_pipes_can_coexist_with_parent_descriptors() {
         assert!(reader >= BASE as i32 + 2 * pairs && writer > reader);
         assert!(u64::try_from(writer).unwrap() < crate::files::HIGH_FILE_FDS.start);
     }
+}
+
+#[test]
+fn replacing_an_event_slot_installs_flags_only_on_the_duplicate() {
+    let mut events = Events::new();
+    let [reader, writer] = events.pipe(0).unwrap().map(|fd| fd as u64);
+    assert_eq!(events.duplicate_at(writer, 8, true), 8);
+    assert_eq!(events.duplicate_at(reader, 7, false), -9);
+    assert_eq!(events.duplicate_at(u64::MAX, 8, false), -9);
+    assert_eq!(events.fcntl(8, 1, 0), 1);
+    assert_eq!(events.fcntl(writer, 1, 0), 0);
+    events.close_on_exec(0).unwrap();
+    assert_eq!(events.fcntl(8, 1, 0), -9);
+    assert_eq!(events.write(writer, b"x"), 1);
+    assert_eq!(events.read(reader, &mut [0]), 1);
 }

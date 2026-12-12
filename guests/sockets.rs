@@ -807,11 +807,17 @@ impl<'a> Sockets<'a> {
         // The shell's mailbox is chosen by its own VMCS group. It cannot use
         // the SSH server's sockets, files, handles or control descriptors.
 
-        let unix_alias = fd == LISTENER && self.events.is_unix(fd);
+        use crate::events::EventKind;
+        let kind = self.events.kind(fd);
+        let is_unix = kind == EventKind::Unix;
+        let pipe_inode = match kind { EventKind::Pipe(inode) => Some(inode), _ => None };
+        let unix_alias = fd == LISTENER && is_unix;
+        let event_fd = unix_alias || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd);
+        let redirected_pipe = fd < crate::events::BASE && pipe_inode.is_some();
         let owns_listener = self.descriptors[process].listener.is_some();
         let pipe_copy = match nr {
             OPENAT if c & !0x80000 == 0 => pipe.map(|source| (source, 0, c != 0)),
-            FCNTL if matches!(b, 0 | 1030) && self.events.pipe_inode(fd).is_some() =>
+            FCNTL if matches!(b, 0 | 1030) && pipe_inode.is_some() =>
                 Some((fd, c, b == 1030)),
             _ => None,
         };
@@ -829,7 +835,7 @@ impl<'a> Sockets<'a> {
                     handle as i64
                 } else { return self.wait_or_again(false); }
             }
-            READ if b & MSG_PEEK != 0 && self.events.is_unix(fd) => {
+            READ if b & MSG_PEEK != 0 && is_unix => {
                 let n = self.events.peek(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
                 copied = n.max(0) as usize;
                 n
@@ -839,7 +845,7 @@ impl<'a> Sockets<'a> {
             FCNTL if b == F_SETOWN => self.events.set_async_owner(fd, c, self.process_id(process)),
             SOCKET if (crate::link::channel::PREFORK || crate::link::channel::CONTAINER_PROCESS) && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
                 self.events.unix_socket(b & !1),
-            BIND | CONNECT if self.events.is_unix(fd) => {
+            BIND | CONNECT if is_unix => {
                 let path = body.strip_prefix(&[1, 0]).and_then(|p| {
                     // Pathname sockets use the first NUL as terminator. Callers
                     // may pass sizeof(sockaddr_un), including trailing padding.
@@ -860,14 +866,14 @@ impl<'a> Sockets<'a> {
                     },
                 }
             }
-            GETSOCKNAME | GETPEERNAME if self.events.is_unix(fd) =>
+            GETSOCKNAME | GETPEERNAME if is_unix =>
                 match self.events.unix_address(fd, nr == GETPEERNAME, &mut self.reply[8..]) {
                     Ok(n) => { copied = n; 0 }
                     Err(e) => e,
                 },
-            SHUTDOWN if self.events.is_unix(fd) => self.events.unix_shutdown(fd, b),
-            LISTEN if self.events.is_unix(fd) => self.events.unix_listen(fd),
-            ACCEPT if self.events.is_unix(fd) => {
+            SHUTDOWN if is_unix => self.events.unix_shutdown(fd, b),
+            LISTEN if is_unix => self.events.unix_listen(fd),
+            ACCEPT if is_unix => {
                 let accepted = self.events.unix_accept(fd, c);
                 if accepted >= 0 && b != 0 {
                     self.reply[8..10].copy_from_slice(&[1, 0]);
@@ -884,22 +890,20 @@ impl<'a> Sockets<'a> {
             CHMOD => self.files.chmod_path(body, b as u32)
                 .unwrap_or_else(|| self.events.unix_chmod(body, b as u32)),
             BIND | LISTEN | ACCEPT | CLOSE | FCNTL | GETSOCKNAME | SETSOCKOPT
-                if fd == LISTENER && !owns_listener && !unix_alias && self.events.pipe_inode(fd).is_none() => -9,
+                if fd == LISTENER && !owns_listener && !unix_alias && pipe_inode.is_none() => -9,
             CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,
             NEWFSTATAT if closed && body.is_empty() && c == 0x1000 => -9,
             DUP2 if c & !SOCK_CLOEXEC != 0 || (fd == b && c != 0) => -22,
             DUP2 if !closed && fd == b && fd < 3 => fd as i64,
             DUP2 => 'duplicate: {
-                let pipe = !shell && self.events.pipe_inode(fd).is_some();
-                let unix = !shell && b == LISTENER && self.events.is_unix(fd);
+                let pipe = !shell && pipe_inode.is_some();
+                let unix = !shell && b == LISTENER && is_unix;
                 let worker = (0..crate::link::channel::WORKER_VMS)
                     .any(|w| crate::link::channel::worker_table(w) == process);
                 let mut flags = c;
                 if unix || (pipe && (b < 3 || (worker && matches!(b, LISTENER | CLIENT)))) {
-                    let result = if unix { self.events.duplicate_stream_on_listener_fd(fd) }
-                        else { self.events.redirect_pipe(fd, b) };
+                    let result = self.events.duplicate_at(fd, b, c != 0);
                     if result < 0 || fd == b { break 'duplicate result; }
-                    if b >= 3 && c != 0 { self.events.fcntl(b, 2, 1); }
                     if b == LISTENER { Self::release_listener(&mut self.descriptors, &mut self.listener, process); }
                     if b == CLIENT { self.descriptors[process].streams[0] = None; }
                     if b >= 3 { break 'duplicate result; }
@@ -932,33 +936,27 @@ impl<'a> Sockets<'a> {
                 });
                 if minimum >= crate::events::FD_LIMIT { -22 }
                 else if let Some(target) = target {
-                    let result = self.events.redirect_pipe(source, target);
-                    if result >= 0 {
-                        if target < 3 {
-                            self.descriptors[process].stdio[target as usize] = Some(if cloexec { SOCK_CLOEXEC } else { 0 });
-                        } else if cloexec { self.events.fcntl(target, 2, 1); }
+                    let result = self.events.duplicate_at(source, target, cloexec);
+                    if result >= 0 && target < 3 {
+                        self.descriptors[process].stdio[target as usize] = Some(if cloexec { SOCK_CLOEXEC } else { 0 });
                     }
                     result
                 } else { -24 }
             }
-            CLOSE if (matches!(fd, LISTENER | CLIENT) || (CONSOLE_ALIAS_BASE..crate::files::FILE_FD).contains(&fd)) && self.events.pipe_inode(fd).is_some() => self.events.close(fd),
-            // Standard descriptor flags belong to the process even when a
-            // pipe supplies the data. Leave F_GETFD/F_SETFD to stdio below.
-            READ | WRITE | FCNTL if fd < crate::events::BASE && self.events.pipe_inode(fd).is_some()
-                && !(nr == FCNTL && fd < 3 && matches!(b, 1 | 2)) => {
-                match nr {
-                    FCNTL => self.events.fcntl(fd, b, c),
-                    WRITE if c == body.len() as u64 => {
-                        let ret = self.events.write(fd, body);
-                        if ret >= 0 { self.notified.fill(true); }
-                        ret
-                    }
-                    READ => {
-                        let ret = self.events.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
-                        copied = ret.max(0) as usize;
-                        ret
-                    }
-                    _ => -22,
+            // Stdio owns descriptor flags and closes every backing handle.
+            CLOSE if event_fd || (redirected_pipe && fd >= 3) => self.events.close(fd),
+            FCNTL if redirected_pipe && !(fd < 3 && matches!(b, 1 | 2)) =>
+                self.events.fcntl(fd, b, c),
+            READ if event_fd || redirected_pipe => {
+                let n = self.events.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
+                copied = n.max(0) as usize;
+                n
+            }
+            WRITE if event_fd || redirected_pipe => {
+                if c != body.len() as u64 { -22 } else {
+                    let n = self.events.write(fd, body);
+                    if n >= 0 { self.notified.fill(true); }
+                    n
                 }
             }
             READ if standard.is_some() && self.files.status_flags(fd).is_some() =>
@@ -1043,7 +1041,7 @@ impl<'a> Sockets<'a> {
                 _ => -22,
             },
             GETSOCKOPT => {
-                let socket = self.events.is_unix(fd) || (fd == LISTENER && self.listener != Listener::Closed && owns_listener)
+                let socket = is_unix || (fd == LISTENER && self.listener != Listener::Closed && owns_listener)
                     || (fd == SHELL_FD && self.shell_fd)
                     || self.streams.get(index).is_some_and(|stream| stream.client.is_some() && self.descriptors[process].owns(index));
                 match (b, c) {
@@ -1258,7 +1256,7 @@ impl<'a> Sockets<'a> {
                 self.files.duplicate(fd, c, b == 1030),
             DUP if self.files.status_flags(fd).is_some() => self.files.duplicate(fd, 0, false),
             DUP | FCNTL if !SSH && !crate::link::channel::SQL_RECOVERY_TEST
-                && (matches!(fd, 1 | 2) || (fd == 0 && !TLS_CLIENT && packages.lookup(fd).is_none() && self.events.pipe_inode(fd).is_none() && self.files.status_flags(fd).is_none()))
+                && (matches!(fd, 1 | 2) || (fd == 0 && !TLS_CLIENT && packages.lookup(fd).is_none() && pipe_inode.is_none() && self.files.status_flags(fd).is_none()))
                 && (nr == DUP || matches!(b, 0 | 1030)) => {
                 let minimum = if nr == DUP { 0 } else { c };
                 if minimum >= crate::events::FD_LIMIT { -22 } else if let Some(target) = (minimum.max(CONSOLE_ALIAS_BASE)..crate::files::FILE_FD)
@@ -1366,24 +1364,7 @@ impl<'a> Sockets<'a> {
                 }
                 ret
             }
-            FCNTL if unix_alias || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) => self.events.fcntl(fd, b, c),
-            CLOSE if unix_alias || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) => self.events.close(fd),
-            READ if unix_alias || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) => {
-                let n = self
-                    .events
-                    .read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
-                if n > 0 {
-                    copied = n as usize
-                }
-                n
-            }
-            WRITE if (unix_alias || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd)) && c == body.len() as u64 => {
-                let n = self.events.write(fd, body);
-                if n >= 0 {
-                    self.notified.fill(true)
-                }
-                n
-            }
+            FCNTL if event_fd => self.events.fcntl(fd, b, c),
             FCNTL if b == 3 && ((crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).contains(&fd) || crate::files::HIGH_FILE_FDS.contains(&fd)) =>
                 self.files.status_flags(fd).map_or(-9, i64::from),
             FCNTL if matches!(b, 3 | 4) => {
@@ -1553,8 +1534,8 @@ impl<'a> Sockets<'a> {
                         else { self.files.package_stat(index as u64, out) }
                     }
                     Some(_) => -22,
-                    None if body.is_empty() && c == 0x1000 && ((crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) || self.events.pipe_inode(fd).is_some()) =>
-                        self.events.pipe_inode(fd).map_or(-9, |inode| crate::files::Files::pipe_stat(inode, out)),
+                    None if body.is_empty() && c == 0x1000 && ((crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) || pipe_inode.is_some()) =>
+                        pipe_inode.map_or(-9, |inode| crate::files::Files::pipe_stat(inode, out)),
                     None if pipe.is_some() && c == 0 =>
                         crate::files::Files::pipe_stat(self.events.pipe_inode(pipe?)?, out),
                     None => self.files.stat(fd, body, c, out),
@@ -1636,7 +1617,7 @@ impl<'a> Sockets<'a> {
                 self.descriptors[process].streams[DIAL_SLOT] = Some(b & SOCK_CLOEXEC != 0);
                 DIAL_FD as i64
             }
-            SOCKET if self.listener != Listener::Closed || self.events.is_unix(LISTENER) => -24,
+            SOCKET if self.listener != Listener::Closed || self.events.kind(LISTENER) == EventKind::Unix => -24,
             SOCKET => {
                 self.events.forget(LISTENER);
                 self.listener = Listener::Created;
@@ -1861,8 +1842,8 @@ impl<'a> Sockets<'a> {
         if nr == WRITE && result == -11 && b & MSG_DONTWAIT == 0 && self.events.waits_for_write(fd) {
             return self.wait_or_again(false);
         }
-        if (nr == READ && result > 0 && b & MSG_PEEK == 0 && (self.events.is_unix(fd) || self.events.pipe_inode(fd).is_some()))
-            || (nr == SHUTDOWN && result == 0 && self.events.is_unix(fd)) {
+        if (nr == READ && result > 0 && b & MSG_PEEK == 0 && (is_unix || pipe_inode.is_some()))
+            || (nr == SHUTDOWN && result == 0 && is_unix) {
             self.notified.fill(true);
         }
         if nr == READ && result == -11 && b & MSG_DONTWAIT == 0 && self.events.waits_for_read(fd) {
