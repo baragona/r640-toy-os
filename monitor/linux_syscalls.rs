@@ -36,34 +36,37 @@ fn copy_in(ram: &Ram, addr: usize, out: &mut [u8]) -> Result<(), i32> {
     (ram.user_range(addr, out.len(), false) && ram.read(addr, out)).then_some(()).ok_or(14)
 }
 
-// Linux x86-64 cmsghdr. Only one SCM_RIGHTS descriptor is supported.
-fn send_right(ram: &Ram, src: usize, len: u64) -> Result<u32, i32> {
-    if !(20..=24).contains(&len) { return Err(95); }
-    let mut message = [0; 20];
-    copy_in(ram, src, &mut message)?;
-    if message[..8] != 20u64.to_ne_bytes() || message[8..12] != 1u32.to_ne_bytes()
-        || message[12..16] != 1u32.to_ne_bytes() { return Err(95); }
-    Ok(u32::from_ne_bytes(message[16..].try_into().unwrap()))
+const RIGHTS_BYTES: usize = 4 * super::channel::RIGHTS_LIMIT;
+const CONTROL_BYTES: usize = 32 + 16 + RIGHTS_BYTES; // ucred and SCM_RIGHTS
+fn send_rights(ram: &Ram, src: usize, len: u64, rights: &mut [u8; RIGHTS_BYTES]) -> Result<usize, i32> {
+    if !(20..=16 + RIGHTS_BYTES as u64).contains(&len) { return Err(95); }
+    let mut message = [0; 16 + RIGHTS_BYTES];
+    copy_in(ram, src, &mut message[..len as usize])?;
+    let used = u64::from_ne_bytes(message[..8].try_into().unwrap()) as usize;
+    if !(20..=len as usize).contains(&used) || used % 4 != 0 || len as usize > used.next_multiple_of(8)
+        || message[8..12] != 1u32.to_ne_bytes() || message[12..16] != 1u32.to_ne_bytes() { return Err(95); }
+    rights[..used - 16].copy_from_slice(&message[16..used]);
+    Ok(used - 16)
 }
 
-// Service trailers contain optional ucred (12 bytes), then an optional fd
-// (4 bytes). A discarded descriptor is reported as -1 and sets MSG_CTRUNC.
+// Service trailer is an optional ucred, then installed fds and a count byte.
+// Check the whole record before writing either control message to userspace.
 fn receive_control(ram: &Ram, (dst, capacity): (usize, usize), trailer: &[u8]) -> Option<(u64, u32)> {
     const MSG_CTRUNC: u32 = 8;
-    let (cred, right) = match trailer.len() {
-        0 => return Some((0, 0)),
-        4 => trailer.split_at(0),
-        12 | 16 => trailer.split_at(12),
-        _ => return None,
-    };
-    let mut message = [0; 56];
-    let mut used = 0;
     let mut flags = 0;
-    for (kind, payload) in [(2u32, cred), (1u32, right)] {
+    let (cred, rights) = if trailer.len() % 4 == 1 {
+        let (&tag, bytes) = trailer.split_last()?;
+        let count = usize::from(tag & !RIGHTS_TRUNCATED);
+        if tag & RIGHTS_TRUNCATED != 0 { flags = MSG_CTRUNC; }
+        if tag == 0 || count > super::channel::RIGHTS_LIMIT { return None; }
+        bytes.split_at(bytes.len().checked_sub(count * 4)?)
+    } else { (trailer, &[][..]) };
+    if !cred.is_empty() && (cred.len() != 12 || i32::from_le_bytes(cred[..4].try_into().ok()?) <= 0) { return None; }
+    if rights.as_chunks::<4>().0.iter().any(|fd| !(1..=u16::MAX as u32).contains(&u32::from_le_bytes(*fd))) { return None; }
+    let mut message = [0; CONTROL_BYTES];
+    let mut used = 0;
+    for (kind, payload) in [(2u32, cred), (1u32, rights)] {
         if payload.is_empty() { continue; }
-        let value = i32::from_le_bytes(payload[..4].try_into().ok()?);
-        if kind == 1 && value == -1 { flags = MSG_CTRUNC; continue; }
-        if value <= 0 { return None; }
         let len = 16 + payload.len();
         if used + len > capacity { flags = MSG_CTRUNC; break; }
         let header = &mut message[used..used + len];
@@ -936,7 +939,8 @@ impl Process {
                 let message = matches!(nr, SENDMSG | RECVMSG);
                 let receive = matches!(nr, READV | RECVMSG);
                 let mut control = (0, 0);
-                let mut right = None;
+                let mut rights = [0; RIGHTS_BYTES];
+                let mut rights_len = 0;
                 let vectors = (|| {
                     if !message { return Ok((b as usize, c as usize)); }
                     let allowed = if receive { MSG_DONTWAIT | MSG_CMSG_CLOEXEC } else { MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE };
@@ -947,11 +951,11 @@ impl Process {
                     }
                     let field = |i: usize| u64::from_ne_bytes(header.as_chunks::<8>().0[i]);
                     if receive {
-                        control = (field(4) as usize, (field(5) as usize).min(56));
+                        control = (field(4) as usize, (field(5) as usize).min(CONTROL_BYTES));
                         if control.1 != 0 && !ram.user_range(control.0, control.1, true) { return Err(14); }
                     } else {
                         if field(1) as u32 != 0 { return Err(95); }
-                        if field(5) != 0 { right = Some(send_right(ram, field(4) as usize, field(5))?); }
+                        if field(5) != 0 { rights_len = send_rights(ram, field(4) as usize, field(5), &mut rights)?; }
                     }
                     Ok((field(2) as usize, field(3) as usize))
                 })();
@@ -960,8 +964,17 @@ impl Process {
                     Ok((dst, capacity)) => {
                         let (op, flags) = match nr {
                             RECVMSG => (RECVMSG, c | ((control.1 as u64) << 32)),
-                            SENDMSG => right.map_or((WRITE, c & MSG_DONTWAIT), |fd|
-                                (SENDMSG, (c & MSG_DONTWAIT) | (u64::from(fd) << 32))),
+                            SENDMSG if rights_len != 0 => {
+                                let start = HEADER + capacity;
+                                let Some(dest) = packet.get_mut(start..start + rights_len) else {
+                                    gpr[0] = (-90i64) as u64;
+                                    return Some(true);
+                                };
+                                dest.copy_from_slice(&rights[..rights_len]);
+                                size += rights_len;
+                                (SENDMSG, c & MSG_DONTWAIT)
+                            }
+                            SENDMSG => (WRITE, c & MSG_DONTWAIT),
                             READV => (READ, 0),
                             _ => (WRITE, 0),
                         };
@@ -1256,12 +1269,25 @@ mod tests {
         assert_eq!(&control[28..], &[0; 4]);
         let mut both = sender.clone();
         both.extend_from_slice(&42i32.to_ne_bytes());
+        both.push(1);
+        let mut rights = [0; RIGHTS_BYTES];
         assert_eq!(receive_control(&MAPPED, (base, 52), &both), Some((52, 0)));
-        assert_eq!(send_right(&MAPPED, base + 32, 20), Ok(42));
-        assert_eq!(send_right(&MAPPED, base, 20), Err(95));
-        assert_eq!(send_right(&MAPPED, usize::MAX, 20), Err(14));
+        assert_eq!(send_rights(&MAPPED, base + 32, 20, &mut rights), Ok(4));
+        assert_eq!(rights[..4], 42i32.to_ne_bytes());
+        assert_eq!(send_rights(&MAPPED, base, 20, &mut rights), Err(95));
+        assert_eq!(send_rights(&MAPPED, usize::MAX, 20, &mut rights), Err(14));
         assert_eq!(receive_control(&MAPPED, (base, 32), &both), Some((32, 8)));
-        assert_eq!(receive_control(&MAPPED, (0, 0), &(-1i32).to_ne_bytes()), Some((0, 8)));
+        assert_eq!(receive_control(&MAPPED, (0, 0), &[RIGHTS_TRUNCATED]), Some((0, 8)));
+        let fds = [33u32, 16, 24, 17, 34].map(u32::to_ne_bytes).concat();
+        let mut batch = fds.clone();
+        batch.push(5);
+        assert_eq!(receive_control(&MAPPED, (base, 40), &batch), Some((40, 0)));
+        assert_eq!(send_rights(&MAPPED, base, 40, &mut rights), Ok(20));
+        assert_eq!(&rights[..20], fds.as_slice());
+        batch[20] = 5 | RIGHTS_TRUNCATED;
+        assert_eq!(receive_control(&MAPPED, (base, 36), &batch), Some((36, 8)));
+        batch[20] = 6;
+        assert_eq!(receive_control(&MAPPED, (base, 40), &batch), None);
         let data = [0x5au8; LIMIT + 7];
         assert!(MAPPED.write(base, &data));
         for flags in [MSG_DONTWAIT, MSG_DONTWAIT | MSG_NOSIGNAL] {

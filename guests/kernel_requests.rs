@@ -31,8 +31,10 @@ pub const GETCWD: u64 = 79;
 pub const RLIMIT_BYTES: usize = 2 * size_of::<u64>();
 pub const PRLIMIT64: u64 = 302;
 pub const MSG_PEEK: u64 = 2;
-// SENDMSG with one right and RECVMSG carry the fd or control capacity
-// respectively in the upper half of the flags word.
+// SENDMSG appends little-endian fd words after its counted payload.
+// RECVMSG carries control capacity in the upper half of the flags word.
+// A rights reply ends with a count byte, with the high bit marking truncation.
+pub const RIGHTS_TRUNCATED: u8 = 0x80;
 pub const MSG_CMSG_CLOEXEC: u64 = 1 << 30;
 pub const MSG_DONTWAIT: u64 = 0x40;
 pub const SOCK_NONBLOCK: u64 = 0x800;

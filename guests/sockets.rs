@@ -641,7 +641,10 @@ impl<'a> Sockets<'a> {
     }
 
     pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
-        let mut n = self.poll_socket(out)?;
+        let frame = self.poll_socket(out);
+        let pool = &Link::socket_endpoint(0).own.packages;
+        self.events.discard_rights(&mut self.files, pool.table(0)?);
+        let mut n = frame?;
         if n < 34 || out[12..14] != [8, 0] || out[30..34] != crate::net::ADDRESS { return Some(n); }
         // Deliver local TCP through the same receive path, without touching the NIC.
         let mac: [u8; 6] = out[..6].try_into().ok()?;
@@ -993,7 +996,11 @@ impl<'a> Sockets<'a> {
             READ if event_fd || redirected_pipe => {
                 let credentials = receive_message.then(|| self.events.packet_options(fd)).flatten();
                 let overhead = if matches!(credentials, Some((true, Some(_)))) { 32 } else { 0 };
-                let right = self.events.take_right(fd, receive_message && ancillary >= overhead + 20, receive_cloexec);
+                let mut rights = [0; crate::link::channel::RIGHTS_LIMIT];
+                let room = if receive_message { ancillary.saturating_sub(overhead + 16) as usize / 4 } else { 0 };
+                let count = room.min(rights.len());
+                let (used, truncated) = self.events.take_rights(&mut self.files, packages, fd,
+                    receive_cloexec, &mut rights[..count]);
                 let n = self.events.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
                 copied = n.max(0) as usize;
                 // Only local packets (at most 256 bytes) carry this trailer.
@@ -1002,14 +1009,20 @@ impl<'a> Sockets<'a> {
                     self.reply[8 + copied..8 + copied + data.len()].copy_from_slice(&data);
                     copied += data.len();
                 }
-                if let Some(number) = right {
+                for number in &rights[..used] {
                     self.reply[8 + copied..12 + copied].copy_from_slice(&number.to_le_bytes());
                     copied += 4;
                 }
+                if used != 0 || truncated {
+                    self.reply[8 + copied] = used as u8 | if truncated { RIGHTS_TRUNCATED } else { 0 };
+                    copied += 1;
+                }
                 n
             }
-            SENDMSG if is_local && c == body.len() as u64 => {
-                let n = self.events.send_right(fd, body, self.process_id(process), ancillary);
+            SENDMSG if is_local && c < body.len() as u64 => {
+                let (payload, rights) = body.split_at(c as usize);
+                let pid = self.process_id(process);
+                let n = self.events.send_rights(&mut self.files, packages, fd, payload, pid, rights);
                 if n >= 0 { self.notified.fill(true); }
                 n
             }

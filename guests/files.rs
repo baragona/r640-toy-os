@@ -321,6 +321,7 @@ pub struct Files {
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
     handles: Tables<u16, HANDLE_SLOTS>,
     descriptions: [Option<Open>; DESCRIPTIONS],
+    queued: [u16; DESCRIPTIONS],
     process: usize,
     pipes: [named_pipe::NamedPipe; NAMED_PIPES],
     temporary: [temporary_file::TemporaryFile; TEMP_FILES],
@@ -380,6 +381,7 @@ impl Files {
             temporary_directories: directories,
             handles: [[None; HANDLE_SLOTS]; PROCESS_TABLES],
             descriptions: [None; DESCRIPTIONS],
+            queued: [0; DESCRIPTIONS],
             process: 0,
             blocks: temporary_file::Blocks::new(storage.blocks),
             databases: storage.databases,
@@ -500,7 +502,7 @@ impl Files {
         if let Some(h) = &mut self.descriptions[usize::from(description)] { h.pos = pos; }
     }
     fn release_unused_descriptions(&mut self) {
-        let mut live = [false; DESCRIPTIONS];
+        let mut live = self.queued.map(|count| count != 0);
         for fd in self.handles.iter().flatten().flatten() {
             live[usize::from(fd.description)] = true;
         }
@@ -758,6 +760,24 @@ impl Files {
         }, flags);
         fd as i64
     }
+    pub fn hold_file(&mut self, fd: u64) -> Option<u16> {
+        let id = self.descriptor(fd)?.description;
+        let count = &mut self.queued[usize::from(id)];
+        *count = count.checked_add(1)?;
+        Some(id)
+    }
+    pub fn install_file(&mut self, id: u16, cloexec: bool) -> Option<u64> {
+        let fd = self.available_fd(FILE_FD, false)?;
+        self.handles[self.process][Self::index(fd)] = Some(Slot { description: id, cloexec });
+        self.queued[usize::from(id)] -= 1;
+        Some(fd)
+    }
+    pub fn drop_file(&mut self, id: u16) {
+        self.queued[usize::from(id)] -= 1;
+        self.release_unused_descriptions();
+        self.reclaim_unlinked();
+    }
+
     pub fn redirect_standard(&mut self, source: u64, destination: u64) -> Option<i64> {
         if destination >= 3 { return None; }
         let mut open = self.descriptor(source)?;
@@ -774,7 +794,7 @@ impl Files {
         };
         let index = usize::from(entry.description);
         let Some(handle) = self.descriptions[index] else { return -9; };
-        if !self.handles.iter().flatten().flatten().any(|h| h.description == entry.description) {
+        if self.queued[index] == 0 && !self.handles.iter().flatten().flatten().any(|h| h.description == entry.description) {
             self.descriptions[index] = None;
         }
         if let Node::Temporary(index) = handle.node {

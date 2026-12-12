@@ -478,6 +478,7 @@ impl Direction {
 // one-based manifest index and 32-bit read cursor together, so recycling a
 // descriptor also resets its offset. The monitor checks the manifest on use.
 pub const PROC_MAPS_INDEX: usize = u32::MAX as usize - 1;
+pub const RIGHTS_LIMIT: usize = 8;
 pub const PACKAGE_FD: u64 = 24;
 pub(crate) const PACKAGE_SLOTS: usize = 8;
 // The final handle is reserved for stdin redirected from an image file.
@@ -534,11 +535,27 @@ impl PackageTable<'_> {
         if fd == 0 { return self.handles.last(); }
         self.handles[..PACKAGE_SLOTS].get(fd.checked_sub(PACKAGE_FD)? as usize)
     }
+    // The service holds the same description and cursor while SCM_RIGHTS
+    // is queued. A receiver gets a fresh descriptor in its own table.
+    pub fn hold_package(&self, fd: u64) -> Option<u16> {
+        let id = self.handle(fd)?.load(Acquire) & !CLOSE_ON_EXEC;
+        self.pool.references.get(description(id)?)?.fetch_add(1, Relaxed);
+        Some(id)
+    }
+    pub fn install_package(&self, id: u16, cloexec: bool) -> Option<u64> {
+        let handle = id | if cloexec { CLOSE_ON_EXEC } else { 0 };
+        let slot = self.handles[..PACKAGE_SLOTS].iter().position(|s|
+            s.compare_exchange(0, handle, Release, Relaxed).is_ok())?;
+        Some(PACKAGE_FD + slot as u64)
+    }
+    pub fn drop_package(&self, id: u16) {
+        if let Some(index) = description(id) {
+            self.pool.references[index].fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+        }
+    }
     // Only the serial file service installs or replaces a redirection.
     pub fn redirect_stdin(&self, fd: u64) -> Option<()> {
-        let id = self.handle(fd)?.load(Acquire) & !CLOSE_ON_EXEC;
-        let refs = self.pool.references.get(description(id)?)?;
-        refs.fetch_add(1, Relaxed);
+        let id = self.hold_package(fd)?;
         self.close(0);
         self.handles[PACKAGE_SLOTS].store(id, Release);
         Some(())
@@ -564,10 +581,9 @@ impl PackageTable<'_> {
         let tag = u64::from(u32::try_from(index.checked_add(1)?).ok()?) << 32;
         let id = self.pool.references.iter().position(|refs| refs.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, Relaxed).is_ok())?;
         self.pool.descriptions[id].store(tag, Release);
-        let handle = (id as u16 + 1) | if cloexec { CLOSE_ON_EXEC } else { 0 };
-        let fd = self.handles[..PACKAGE_SLOTS].iter().position(|slot| slot.compare_exchange(0, handle, Release, Relaxed).is_ok());
+        let fd = self.install_package(id as u16 + 1, cloexec);
         if fd.is_none() { self.pool.references[id].store(0, Release); }
-        fd.map(|i| PACKAGE_FD + i as u64)
+        fd
     }
     pub fn close(&self, fd: u64) -> bool {
         let Some(slot) = self.handle(fd) else { return false; };

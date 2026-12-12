@@ -1009,14 +1009,15 @@ fn socket_packets_and_ethernet_frames() {
     assert_eq!(rc, 0);
     let passed = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
     let peer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
-    assert_eq!(request(&mut service, 0, [abi::SENDMSG, a, passed << 32, 1], b"f").0, 1);
+    assert_eq!(request(&mut service, 0, [abi::SENDMSG, a, 0, 1], &[b"f".as_slice(), &(passed as u32).to_le_bytes()].concat()).0, 1);
     assert_eq!(request(&mut service, 0, [abi::CLOSE, passed, 0, 0], &[]).0, 0);
     let flags = (52 << 32) | abi::MSG_CMSG_CLOEXEC;
     let (n, data) = request(&mut service, 0, [abi::RECVMSG, b, flags, 1], &[]);
     assert_eq!(n, 1);
     assert_eq!(&data[..1], b"f");
     assert_eq!(&data[1..13], &received[1..]);
-    let got = u32::from_le_bytes(data[13..].try_into().unwrap()) as u64;
+    assert_eq!(&data[17..], &[1]);
+    let got = u32::from_le_bytes(data[13..17].try_into().unwrap()) as u64;
     assert_eq!(request(&mut service, 0, [abi::FCNTL, got, 1, 0], &[]).0, 1);
     assert_eq!(request(&mut service, 0, [abi::WRITE, got, 0, 1], b"r").0, 1);
     assert_eq!(request(&mut service, 0, [abi::READ, peer, 0, 1], &[]).1, b"r");
