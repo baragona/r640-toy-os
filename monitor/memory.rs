@@ -954,6 +954,9 @@ impl Ram {
         if len == 0 {
             return Ok(());
         }
+        if addr >= sparse_pages::START {
+            return self.11.wait(|s| s.discard(self, addr, end));
+        }
         if let Some(high) = self.high().filter(|_| NODE && addr >= jit::BASE) {
             let pages = jit::backed_pages(addr, len).ok_or(12)?;
             if pages.end * PAGE > high.2.load(Relaxed) {

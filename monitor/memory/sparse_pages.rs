@@ -124,6 +124,23 @@ impl Sparse {
         Ok(())
     }
 
+    // DONTNEED preserves protections. Untouched holes already read as zero
+    // on first commitment, so work is bounded by resident data.
+    pub fn discard(&self, ram: &Ram, start: usize, end: usize) -> Result<(), i32> {
+        let mut ranges = self.ranges;
+        ranges.change(start, end - start, Some(0))?;
+        for run in &self.runs {
+            let first = start.max(run.start);
+            let last = end.min(run.end);
+            if first >= last { continue; }
+            let frame = run.frame + (first - run.start);
+            for byte in ram.backing(frame, last - first).ok_or(ENOMEM)? {
+                byte.store(0, Relaxed);
+            }
+        }
+        Ok(())
+    }
+
     // Validate every link against monitor records before inspecting its target.
     // This also covers a process whose shim has not populated its low root yet.
     pub fn check_tables(&self, ram: &Ram) {
@@ -212,6 +229,14 @@ fn sparse_commit_uses_only_the_private_heap() {
     let mut data = [0;4];
     assert!(RAM.read(addr, &mut data));
     assert_eq!(&data, b"data");
+    assert!(RAM.discard(base, (32 << 30) + PAGE).is_err());
+    assert!(RAM.read(addr, &mut data));
+    assert_eq!(&data, b"data");
+    RAM.discard(base, 32 << 30).unwrap();
+    assert!(RAM.read(addr, &mut data));
+    assert_eq!(data, [0; 4]);
+    assert!(!RAM.user_range(addr, 1, true));
+    assert!(!RAM.user_range(base, 1, false));
     RAM.change_anonymous(addr, PAGE, None).unwrap();
     assert!(RAM.backing(addr, 1).is_none());
     assert!(RAM.map_anonymous(PAGE, 3).is_ok());
