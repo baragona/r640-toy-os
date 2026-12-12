@@ -414,9 +414,13 @@ impl<'a> Sockets<'a> {
         self.notified.fill(true);
         result
     }
+    fn stream_number_free(&self, index: usize) -> bool {
+        let fd = STREAM_FDS[index];
+        self.files.status_flags(fd).is_none() && self.events.kind(fd) == crate::events::EventKind::Other
+    }
     fn spare_dial(&self) -> Option<usize> {
         (1..DIAL_SLOT).rev().find(|&i| self.streams[i].client.is_none()
-            && self.streams[i].tcp.reusable() && self.events.kind(STREAM_FDS[i]) == crate::events::EventKind::Other)
+            && self.streams[i].tcp.reusable() && self.stream_number_free(i))
     }
 
     fn loopback_socket(&mut self, process: usize, fd: u64, destination: Option<u16>) -> i64 {
@@ -778,11 +782,6 @@ impl<'a> Sockets<'a> {
         let mut copied = 0;
         let incoming_native = crate::net::STREAM_PEER.and_then(|_| INBOUND.connections()
             .into_iter().find(|link| link.stream().accept_pending()));
-        let available_slot = |pending: bool| self.streams[..DIAL_SLOT].iter().enumerate()
-            .position(|(i, s)| s.client.is_none()
-                && (if pending { s.tcp.stream_id().is_some() } else { s.tcp.reusable() })
-                && self.events.kind(STREAM_FDS[i]) == crate::events::EventKind::Other);
-        let available = available_slot(true).or_else(|| incoming_native.and_then(|_| available_slot(false)));
         let listener_fd = self.listener_fd;
         let outbound = (self.listener == Listener::Dialing && fd == listener_fd) || (fd == self.streams[DIAL_SLOT].fd && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
@@ -791,6 +790,11 @@ impl<'a> Sockets<'a> {
         let packages = pool.table(process)?;
         self.files.select_process(process)?;
         self.events.select_process(process)?;
+        let available_slot = |pending: bool| self.streams[..DIAL_SLOT].iter().enumerate()
+            .position(|(i, s)| s.client.is_none()
+                && (if pending { s.tcp.stream_id().is_some() } else { s.tcp.reusable() })
+                && self.stream_number_free(i));
+        let available = available_slot(true).or_else(|| incoming_native.and_then(|_| available_slot(false)));
         // Linux ignores dirfd for an absolute path. For a relative path, resolve
         // the caller's own open directory before looking up the in-memory file.
         let at_path = matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2) && !body.is_empty();
@@ -849,7 +853,8 @@ impl<'a> Sockets<'a> {
         let grant = match state { Native::Connected(g) => Some(g), _ => None };
         let native = grant.is_some();
         let extra = index < DIAL_SLOT && self.streams[index].outgoing;
-        let file_fd = fd >= crate::files::FILE_FD && fd != listener_fd && !outbound && !extra;
+        let redirected_file = (3..crate::files::FILE_FD).contains(&fd) && self.files.status_flags(fd).is_some();
+        let file_fd = redirected_file || fd >= crate::files::FILE_FD && fd != listener_fd && !outbound && !extra;
         let dial = if extra { index } else { DIAL_SLOT };
         // The shell's mailbox is chosen by its own VMCS group. It cannot use
         // the SSH server's sockets, files, handles or control descriptors.
@@ -949,6 +954,9 @@ impl<'a> Sockets<'a> {
                     result
                 }
             }
+            DUP2 if !shell && STREAM_FDS.contains(&b) && Stream::index(&self.streams, b).is_none()
+                && self.events.kind(b) == EventKind::Other && self.files.status_flags(fd).is_some() =>
+                self.files.redirect_low(fd, b, c != 0)?,
             DUP2 => 'duplicate: {
                 let pipe = !shell && pipe_inode.is_some();
                 // A child may redirect local IPC into a free network descriptor.
@@ -965,12 +973,15 @@ impl<'a> Sockets<'a> {
                     if result < 0 || fd == b { break 'duplicate result; }
                     if b == listener_fd { Self::release_listener(&mut self.descriptors, &mut self.listener, process); }
                     if b == CLIENT { self.descriptors[process].streams[0] = None; }
-                    if b >= 3 { break 'duplicate result; }
+                    if b >= 3 {
+                        self.files.close(b);
+                        break 'duplicate result;
+                    }
                     Backing::Event
                 } else if !shell && b == 0 && packages.redirect_stdin(fd).is_some() {
                     Backing::Package
                 } else if !shell && b < 3 && self.files.status_flags(fd).is_some() {
-                    self.files.redirect_standard(fd, b)?;
+                    self.files.redirect_low(fd, b, false)?;
                     flags |= u64::from(self.files.status_flags(b)?) & !SOCK_CLOEXEC;
                     Backing::File
                 } else if b < 3 && alias.is_some_and(|slot| slot.description == b) {
@@ -1473,7 +1484,7 @@ impl<'a> Sockets<'a> {
                 ret
             }
             FCNTL if event_fd => self.events.fcntl(fd, b, c),
-            FCNTL if b == 3 && ((crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).contains(&fd) || crate::files::HIGH_FILE_FDS.contains(&fd)) =>
+            FCNTL if b == 3 && (redirected_file || (crate::files::FILE_FD..crate::link::channel::PACKAGE_FD).contains(&fd) || crate::files::HIGH_FILE_FDS.contains(&fd)) =>
                 self.files.status_flags(fd).map_or(-9, i64::from),
             FCNTL if matches!(b, 3 | 4) => {
                 let mode = if fd == listener_fd && !outbound && self.listener != Listener::Closed {
@@ -1712,7 +1723,7 @@ impl<'a> Sockets<'a> {
             }
             SOCKET if matches!(self.listener, Listener::Listening | Listener::Dialing) => {
                 let slot = if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() {
-                    (self.events.kind(DIAL_FD) == EventKind::Other).then_some(DIAL_SLOT)
+                    self.stream_number_free(DIAL_SLOT).then_some(DIAL_SLOT)
                 } else if crate::net::SECOND_STREAM_PEER.is_some() {
                     self.spare_dial()
                 } else { None };

@@ -1004,6 +1004,15 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(rc, 0);
         assert_eq!(u64::from_ne_bytes(stat[16..24].try_into().unwrap()), threads + 2);
     }
+    let null = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0, 2], b"/dev/null").0;
+    assert!(null >= 0);
+    for target in [4, 5, 6] {
+        assert_eq!(request(&mut service, 0, [abi::DUP2, null as u64, target, abi::SOCK_CLOEXEC], &[]).0, target as i64);
+        assert_eq!(request(&mut service, 0, [abi::FCNTL, target, 1, 0], &[]).0, 1);
+        assert_eq!(request(&mut service, 0, [abi::WRITE, target, 0, 1], b"z").0, 1);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, target, 0, 0], &[]).0, 0);
+    }
+    assert_eq!(request(&mut service, 0, [abi::CLOSE, null as u64, 0, 0], &[]).0, 0);
     // Queue a socket with credentials, then drop the sender's only copy.
     let (rc, pair) = request(&mut service, 0, [abi::SOCKETPAIR, 1, 1, 0], &[]);
     assert_eq!(rc, 0);

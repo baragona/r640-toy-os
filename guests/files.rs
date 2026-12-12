@@ -276,12 +276,12 @@ const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::link::channel::PACKA
 // Passenger keeps the spawn journey directories open across its worker handshake.
 const HIGH_HANDLES: usize = if crate::link::channel::CORE_THREADS > 1 { 32 } else if option_env!("CONTAINER_TMPFS_PATH").is_some() { MOUNTED_FILES } else { 0 };
 pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::events::SOCKET_END..crate::events::SOCKET_END + HIGH_HANDLES as u64;
-const HANDLE_SLOTS: usize = OPEN_FILES + HIGH_HANDLES + 3; // Standard streams can be redirected to files.
+const HANDLE_SLOTS: usize = OPEN_FILES + HIGH_HANDLES + FILE_FD as usize; // Low slots are explicit dup targets.
 // The mounted service shares one pool across processes. More inodes do not
 // require more simultaneous open descriptions.
 const DESCRIPTIONS: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
     MOUNTED_FILES + TEMP_DIRS + OPEN_FILES * PROCESS_TABLES
-} else { HANDLE_SLOTS * PROCESS_TABLES };
+} else { (OPEN_FILES + HIGH_HANDLES + 3) * PROCESS_TABLES };
 const _: () = assert!(DESCRIPTIONS <= u16::MAX as usize);
 
 #[derive(Clone, Copy)]
@@ -355,7 +355,7 @@ fn random_word() -> Option<[u8; 8]> {
 
 impl DescriptorPool for Files {
     fn descriptors(&self) -> impl Iterator<Item = u64> + 'static {
-        (FILE_FD..FILE_FD + OPEN_FILES as u64).chain(HIGH_FILE_FDS)
+        (3..FILE_FD + OPEN_FILES as u64).chain(HIGH_FILE_FDS)
     }
     fn descriptor_flag(&self, fd: u64) -> Option<bool> {
         self.descriptor(fd).map(|slot| slot.cloexec)
@@ -479,7 +479,7 @@ impl Files {
     }
 
     fn index(fd: u64) -> usize {
-        if fd < 3 { OPEN_FILES + HIGH_HANDLES + fd as usize }
+        if fd < FILE_FD { OPEN_FILES + HIGH_HANDLES + fd as usize }
         else if HIGH_FILE_FDS.contains(&fd) { OPEN_FILES + (fd - HIGH_FILE_FDS.start) as usize }
         else if (FILE_FD..FILE_FD + OPEN_FILES as u64).contains(&fd) { (fd - FILE_FD) as usize }
         else { usize::MAX }
@@ -788,12 +788,12 @@ impl Files {
         self.reclaim_unlinked();
     }
 
-    pub fn redirect_standard(&mut self, source: u64, destination: u64) -> Option<i64> {
-        if destination >= 3 { return None; }
+    pub fn redirect_low(&mut self, source: u64, destination: u64, cloexec: bool) -> Option<i64> {
+        if destination >= FILE_FD { return None; }
         let mut open = self.descriptor(source)?;
         if source != destination {
             self.close(destination);
-            open.cloexec = false;
+            open.cloexec = cloexec;
             self.handles[self.process][Self::index(destination)] = Some(open);
         }
         Some(destination as i64)
@@ -843,7 +843,7 @@ impl Files {
         }
         (if conflict { -11 } else { 0 }, handle.flock != 0)
     }
-    pub fn status_flags(&mut self, fd: u64) -> Option<u32> {
+    pub fn status_flags(&self, fd: u64) -> Option<u32> {
         Some(self.handle(fd).ok()?.status_flags)
     }
     pub fn cloexec(&mut self, fd: u64) -> Option<&mut bool> {
