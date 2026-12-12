@@ -308,11 +308,13 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_eq!(
                 entry(memory::guest_pte_address(addr)) & 4 != 0,
                 (addr >= (if role.linux_abi() { memory::LINUX_USER_START } else { ENTRY }) && (!role.linux_abi()
-                    || (channel::BASE..STACK_TOP - 128 * 1024).contains(&addr)
-                    || ept.permissions(addr) & 1 != 0))
+                    || !(memory::EXTRA_STACK_BASE..memory::EXTRA_STACK_END).contains(&addr)
+                        && ((channel::BASE..STACK_TOP - 128 * 1024).contains(&addr)
+                            || ept.permissions(addr) & 1 != 0)))
                     || (role == channel::Role::Kernel
                         && addr >= channel::KERNEL_LIBRARY_BASE
-                        && (ept.permissions(addr) == 1 || channel::WORKER_VMS != 0 && (ENTRY - 384 * 1024..ENTRY).contains(&addr)))
+                        && (ept.permissions(addr) == 1 || channel::WORKER_VMS != 0 && (ENTRY - 384 * 1024..ENTRY).contains(&addr))),
+                "user PTE for image {i} at {addr:#x}"
             );
         }
         assert_eq!(entry(0x2010), 0);
@@ -1351,16 +1353,58 @@ fn passenger_core_has_a_guarded_trap_stack_for_each_admitted_thread() {
 
 #[test]
 fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
-    if !channel::PREFORK { return; }
+    if !channel::PEER_FORK && !channel::PREFORK { return; }
     static SOURCE_BANK: memory::LinuxPages = memory::LinuxPages::new();
     static CHILD_BANK: memory::LinuxPages = memory::LinuxPages::new();
-    static SOURCE: Ram = Ram::with_linux_pages(&SOURCE_BANK);
-    static CHILD: Ram = Ram::with_linux_pages(&CHILD_BANK);
-    let elf = include_bytes!(env!("LINUX_HTTPD"));
+    #[cfg(peer_image_test)]
+    #[allow(dead_code)]
+    mod peer { include!(env!("PEER_IMAGE_FILES")); }
+    #[cfg(peer_image_test)]
+    const fn bank(high: &'static memory::LinuxPages) -> Ram {
+        Ram::with_test_bank(high, peer::FILES, &memory::PEER_MAILBOXES)
+    }
+    #[cfg(not(peer_image_test))]
+    const fn bank(high: &'static memory::LinuxPages) -> Ram { Ram::with_linux_pages(high) }
+    static SOURCE: Ram = bank(&SOURCE_BANK);
+    static CHILD: Ram = bank(&CHILD_BANK);
+    #[cfg(peer_image_test)]
+    let (elf, source_role, child_role) = (include_bytes!(env!("PEER_PROGRAM")), channel::Role::PeerProcess, channel::Role::Worker(0));
+    #[cfg(not(peer_image_test))]
+    let (elf, source_role, child_role) = (include_bytes!(env!("LINUX_HTTPD")), channel::Role::Linux, channel::Role::ForkChild);
     let mut parent = Ept::new();
     let mut child = Ept::new();
-    parent.init(&SOURCE, channel::Role::Linux, elf).unwrap();
-    child.init(&CHILD, channel::Role::ForkChild, elf).unwrap();
+    parent.init(&SOURCE, source_role, elf).unwrap();
+    child.init(&CHILD, child_role, elf).unwrap();
+    let pages = channel::budget(option_env!("SHARED_MEMORY_PAGES"), 8, STACK_TOP / PAGE);
+    assert_eq!(SOURCE.map_shared(usize::MAX, 3), Err(12));
+    assert_eq!(SOURCE.map_shared(PAGE, 7), Err(22));
+    if pages >= 3 {
+        let start = SOURCE.map_shared(pages * PAGE - 1, 3).unwrap();
+        assert_eq!(SOURCE.map_shared(1, 3), Err(12));
+        assert!(SOURCE.write(start + PAGE - 1, b"ab"));
+        SOURCE.copy_process_image(&CHILD).unwrap();
+        let mut bytes = [0; 2];
+        assert!(CHILD.read(start + PAGE - 1, &mut bytes));
+        assert_eq!(&bytes, b"ab");
+        assert!(CHILD.write(start + pages * PAGE - 1, b"z"));
+        assert!(SOURCE.read(start + pages * PAGE - 1, &mut bytes[..1]));
+        assert_eq!(bytes[0], b'z');
+        CHILD.change_anonymous(start, pages * PAGE, Some(1)).unwrap();
+        assert!(!CHILD.user_range(start, pages * PAGE, true));
+        CHILD.change_anonymous(start + PAGE, PAGE, None).unwrap();
+        assert!(!CHILD.read(start + PAGE - 1, &mut bytes));
+        assert_eq!(CHILD.change_anonymous(start, pages * PAGE, Some(3)), Err(12));
+        assert_eq!(child.permissions(start), 1);
+        assert_eq!(child.permissions(start + PAGE), 0);
+        assert_eq!(child.permissions(start + 2 * PAGE), 1);
+        child.check_isolation(&CHILD, child_role);
+        CHILD.release_shared();
+        SOURCE.change_anonymous(start, pages * PAGE, None).unwrap();
+        let cleared = SOURCE.map_shared(pages * PAGE, 3).unwrap();
+        assert!(SOURCE.read(cleared + PAGE - 1, &mut bytes));
+        assert_eq!(bytes, [0; 2]);
+        SOURCE.release_shared();
+    }
     let page = SOURCE.map_shared(1280, 3).unwrap();
     assert!(SOURCE.write(page, &[7]));
     assert!(CHILD.physical(page).is_none());
@@ -1375,8 +1419,8 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
     assert_eq!(child.permissions(page), 1);
     assert_eq!(parent.permissions(page), 3);
     assert!(SOURCE.user_range(page, 1, true));
-    parent.check_isolation(&SOURCE, channel::Role::Linux);
-    child.check_isolation(&CHILD, channel::Role::ForkChild);
+    parent.check_isolation(&SOURCE, source_role);
+    child.check_isolation(&CHILD, child_role);
     SOURCE.change_anonymous(page, PAGE, None).unwrap();
     assert!(SOURCE.physical(page).is_none());
     let fresh = SOURCE.map_shared(1, 3).unwrap();

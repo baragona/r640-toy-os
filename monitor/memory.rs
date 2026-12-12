@@ -222,9 +222,9 @@ const LOW_STACK_BASE: usize = super::channel::TEST_REPORT + PAGE;
 const HIGH_TRAP_STACKS: bool = LOW_STACK_BASE + EXTRA_STACK_BYTES > super::resource_manager_calls::PAGE_WINDOW
     && super::channel::CORE_THREADS == 1;
 const EXTRA_STACK_BYTES: usize = super::channel::MAX_THREAD_CONTEXTS.saturating_sub(PREFIX_STACKS) * 2 * PAGE;
-const EXTRA_STACK_BASE: usize = if HIGH_TRAP_STACKS { LINUX_END - EXTRA_STACK_BYTES }
+pub(super) const EXTRA_STACK_BASE: usize = if HIGH_TRAP_STACKS { LINUX_END - EXTRA_STACK_BYTES }
     else if LOW_STACK_BASE + EXTRA_STACK_BYTES <= super::resource_manager_calls::PAGE_WINDOW { LOW_STACK_BASE } else { 0x1a0000 };
-const EXTRA_STACK_END: usize = EXTRA_STACK_BASE + EXTRA_STACK_BYTES;
+pub(super) const EXTRA_STACK_END: usize = EXTRA_STACK_BASE + EXTRA_STACK_BYTES;
 const _: () = assert!(super::channel::MAX_THREAD_CONTEXTS <= TSS_CAPACITY
     && FIRST_TSS_SELECTOR + super::channel::MAX_THREAD_CONTEXTS * 16 <= SHIM_IDT - GDT
     && (EXTRA_STACK_END == EXTRA_STACK_BASE || super::channel::MAILBOX_END <= EXTRA_STACK_BASE)
@@ -410,7 +410,7 @@ pub struct LinuxPages(
     FileViews,
     [LeafTable; if NODE { 2 } else { 0 }],
     file_mappings::FileMappings,
-    [shared_anonymous::Mappings; super::channel::PREFORK as usize],
+    [shared_anonymous::Mappings; shared_anonymous::ENABLED as usize],
     AtomicBool, // fixed executable owns the normally shared low range
     #[cfg(not(test))] super::lock::Lock<Option<&'static [AtomicU8]>>,
 );
@@ -432,7 +432,7 @@ impl LinuxPages {
             FileViews::new(),
             [const { LeafTable::empty() }; if NODE { 2 } else { 0 }],
             file_mappings::FileMappings::new(),
-            [const { shared_anonymous::Mappings::empty() }; super::channel::PREFORK as usize],
+            [const { shared_anonymous::Mappings::empty() }; shared_anonymous::ENABLED as usize],
             AtomicBool::new(false),
             #[cfg(not(test))] super::lock::Lock::new(None),
         )
