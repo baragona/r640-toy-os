@@ -5,6 +5,9 @@ use super::{GuestPage, PAGE, Ram, Relaxed, reservations::Reservations, shim_pagi
 
 pub(super) const START: usize = 1 << 39;
 pub(super) const HIDDEN: u8 = 32;
+// Each independent commitment needs one run, regardless of byte size.
+// This metadata budget never increases the process's physical heap grant.
+const RUNS: usize = super::super::channel::budget(option_env!("SPARSE_RUNS"), 128, 512);
 const ENOMEM: i32 = 12;
 const LINK: u64 = 0x27;
 const LEVELS: [usize; 3] = [39, 30, 21];
@@ -27,14 +30,14 @@ struct Table { shift: usize, prefix: usize, frame: usize }
 pub(super) struct Sparse {
     pub ranges: Reservations,
     tables: [Table; 64],
-    runs: [Run; 128],
+    runs: [Run; RUNS],
 }
 
 impl Sparse {
     pub const EMPTY: Self = Self {
         ranges: Reservations::EMPTY,
         tables: [Table { shift: 0, prefix: 0, frame: 0 }; 64],
-        runs: [Run::EMPTY; 128],
+        runs: [Run::EMPTY; RUNS],
     };
 
     fn table(&self, addr: usize, shift: usize) -> Option<usize> {
@@ -240,4 +243,33 @@ fn sparse_commit_uses_only_the_private_heap() {
     RAM.change_anonymous(addr, PAGE, None).unwrap();
     assert!(RAM.backing(addr, 1).is_none());
     assert!(RAM.map_anonymous(PAGE, 3).is_ok());
+
+}
+
+#[test]
+fn sparse_commit_budget_is_reusable() {
+    use super::{Ept, HeapBudget, LinuxPages, Role};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    let mut ept = Ept::new();
+    let mut data = [0; 4];
+    // Leave spare heap pages so only the run budget limits these commitments.
+    RAM.set_heap_budget(HeapBudget::pages((RUNS + 16) as u32).unwrap());
+    ept.init(&RAM, Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    let region = RAM.reserve_address_space(START, (RUNS + 1) * PAGE).unwrap();
+    for i in 0..RUNS {
+        RAM.change_anonymous(region + i * PAGE, PAGE, Some(3)).unwrap();
+    }
+    let next = region + RUNS * PAGE;
+    assert!(RAM.write(region, b"keep"));
+    assert_eq!(RAM.change_anonymous(next, PAGE, Some(3)), Err(ENOMEM));
+    assert!(!RAM.user_range(next, PAGE, false));
+    assert!(RAM.read(region, &mut data));
+    assert_eq!(data, *b"keep");
+    RAM.change_anonymous(region, PAGE, None).unwrap();
+    RAM.change_anonymous(next, PAGE, Some(3)).unwrap();
+    assert!(!RAM.user_range(region, PAGE, false));
+    assert!(RAM.read(next, &mut data));
+    assert_eq!(data, [0; 4]);
+    ept.check_isolation(&RAM, Role::Linux);
 }
