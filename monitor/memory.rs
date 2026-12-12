@@ -7,6 +7,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering:
 mod page_entries;
 mod file_mappings;
 mod shared_anonymous;
+mod reservations;
+use reservations::Reservations;
 use page_entries::{AtomicLeaf, EptDirectory, EptLeaf, GuestPage, OwnedPage, Perms};
 
 pub mod workload { include!(env!("WORKLOAD_FILES")); }
@@ -467,6 +469,7 @@ pub struct Ram(
     ImageFiles, // immutable filesystem assigned to this address space
     &'static MailboxBank, // IPC backing granted to this address space
     super::lock::Lock<Option<StorageGrant>>, // private service filesystem grant
+    super::lock::Lock<Reservations>,
     #[cfg(test)] Option<&'static LinuxPages>, // independent backing for parallel test fixtures
 );
 const LINUX_SP: usize = boot::INITIAL_SP;
@@ -493,6 +496,7 @@ impl Ram {
             files,
             mailboxes,
             super::lock::Lock::new(None),
+            super::lock::Lock::new(Reservations::EMPTY),
             #[cfg(test)] None,
         )
     }
@@ -527,7 +531,7 @@ impl Ram {
     }
     pub fn high(&self) -> Option<&'static LinuxPages> {
         #[cfg(test)]
-        if self.11.is_some() { return self.11; }
+        if self.12.is_some() { return self.12; }
         BANKS.get(self.3.load(core::sync::atomic::Ordering::Acquire))
     }
     // The manager consumes the bank's unique grant on successful assignment.
@@ -554,7 +558,7 @@ impl Ram {
     #[cfg(test)]
     pub const fn with_test_bank(high: &'static LinuxPages, files: ImageFiles, mailboxes: &'static MailboxBank) -> Self {
         let mut ram = Self::with_mailboxes(files, mailboxes);
-        ram.11 = Some(high);
+        ram.12 = Some(high);
         ram
     }
     pub fn reserve_code_range(&self, len: usize) -> Result<usize, i32> {
@@ -747,6 +751,8 @@ impl Ram {
             self.copy_private_page(child, shim_paging::PROCESS_ROOT + n * PAGE)?;
         }
         self.copy_private_page(child, SIGNAL_ACTIONS)?;
+        let reservations = self.11.wait(|ranges| *ranges);
+        child.11.wait(|ranges| *ranges = reservations);
         child.5.store(self.5.load(Relaxed), Relaxed);
         child.mapping_changed();
         Some(())
@@ -884,6 +890,10 @@ impl Ram {
         self.mapping_changed();
         true
     }
+    pub fn reserve_address_space(&self, hint: usize, len: usize) -> Result<usize, i32> {
+        self.11.wait(|ranges| ranges.reserve(hint, len))
+    }
+
     pub fn map_anonymous(&self, len: usize, prot: u8) -> Result<usize, i32> {
         if !matches!(prot, 0 | 1 | 3) { return Err(22); }
         let floor = self.5.load(Relaxed).next_multiple_of(PAGE);
@@ -972,6 +982,7 @@ impl Ram {
     }
     pub fn change_anonymous(&self, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
         if (STACK_TOP..HIGH_BASE).contains(&addr) { return self.shared().ok_or(12)?.change(self, addr, len, prot); }
+        if addr >= 1 << 32 { return self.11.wait(|ranges| ranges.change(addr, len, prot)); }
         self.update_anonymous(addr, len, prot, false)
     }
     // MAP_FIXED can replace only data pages already reserved by this process.
@@ -1256,6 +1267,7 @@ impl Ept {
         self.init(ram, role, elf)
     }
     pub fn init(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
+        ram.11.wait(|ranges| *ranges = Reservations::EMPTY);
         if let Some(bank) = ram.high() {
             let mut low = false;
             let private_low_image = matches!(role, Role::Worker(_))

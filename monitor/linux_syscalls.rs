@@ -534,6 +534,11 @@ impl Process {
                     .map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
                 return Some(true);
             }
+            9 if c == 0 && b > super::memory::LINUX_END as u64 => {
+                gpr[0] = ram.reserve_address_space(a as usize, b as usize)
+                    .map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
+                return Some(true);
+            }
             9 => match ram.map_anonymous(b as usize, c as u8) {
                 Ok(ptr) => {
                     gpr[0] = ptr as u64;
@@ -1256,6 +1261,29 @@ mod tests {
             assert!(process.complete(&RAM, &mut result, Received::Message(packet.len()), &packet));
             assert_eq!(result as i64, want);
         }
+    }
+
+    #[test]
+    fn sparse_reservation_grants_no_guest_memory() {
+        static RAM: Ram = Ram::new();
+        let mut process = Process::new(0);
+        let mut regs = [0; 15];
+        let hint = 1u64 << 42;
+        regs[0] = 9;
+        regs[5] = hint;
+        regs[4] = 32 << 30;
+        regs[9] = 0x22;
+        regs[7] = u64::MAX;
+        assert_eq!(process.call(&RAM, &mut regs), Some(true));
+        assert_eq!(regs[0], hint);
+        assert!(!RAM.user_range(hint as usize, 1, false));
+        assert!(!RAM.user_range(hint as usize, 1, true));
+        assert!(!RAM.executable_address(hint));
+        assert!(RAM.backing(hint as usize, 1).is_none());
+        regs[0] = 11;
+        assert_eq!(process.call(&RAM, &mut regs), Some(true));
+        assert_eq!(regs[0], 0);
+        assert!(RAM.change_anonymous(hint as usize, 4096, Some(0)).is_err());
     }
 
     #[test]
