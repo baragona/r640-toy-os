@@ -6,13 +6,24 @@ fn read(ram: &Ram, at: usize, out: &mut [u8]) -> Result<(), i32> {
     (ram.user_range(at, out.len(), false) && ram.read(at, out)).then_some(()).ok_or(14)
 }
 
+const SELF_EXE: &[u8] = b"/proc/self/exe";
+
+fn matches_path(ram: &Ram, path: usize, expected: &[u8]) -> Result<bool, i32> {
+    for (i, expected) in expected.iter().copied().chain([0]).enumerate() {
+        let mut byte = [0];
+        read(ram, path.checked_add(i).ok_or(14)?, &mut byte)?;
+        if byte[0] != expected { return Ok(false); }
+    }
+    Ok(true)
+}
+
 /// Read the immutable exec path recorded by the monitor. Ordinary filesystem
 /// symlinks continue through the kernel guest's pathname handling.
 pub fn read_exe_link(ram: &Ram, path: usize, dst: usize, capacity: usize, executable: &str) -> Option<i64> {
-    for (i, &expected) in b"/proc/self/exe\0".iter().enumerate() {
-        let mut byte = [0];
-        if path.checked_add(i).is_none_or(|at| read(ram, at, &mut byte).is_err()) { return Some(-14); }
-        if byte[0] != expected { return None; }
+    match matches_path(ram, path, SELF_EXE) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(errno) => return Some(-i64::from(errno)),
     }
     if capacity == 0 { return Some(-22); }
     let n = capacity.min(executable.len());
@@ -75,11 +86,27 @@ impl Arguments {
     }
 
     pub fn capture(&mut self, source: &Ram, allowed: &[u8], path: usize, vectors: [usize; 2]) -> Result<(), i32> {
-        for (i, expected) in allowed.iter().copied().chain([0]).enumerate() {
-            let mut byte = [0];
-            read(source, path.checked_add(i).ok_or(14)?, &mut byte)?;
-            if byte[0] != expected { return Err(2); }
+        if !matches_path(source, path, allowed)? { return Err(2); }
+        self.capture_vectors(source, allowed, vectors)
+    }
+
+    /// A proc link can select only the current executable, and only when that
+    /// executable is also in this image's explicit exec grants.
+    pub fn capture_program(&mut self, source: &Ram, grants: &[&str], current: &[u8],
+        path: usize, vectors: [usize; 2]) -> Result<usize, i32> {
+        let reexec = matches_path(source, path, SELF_EXE)?;
+        for (index, program) in grants.iter().enumerate() {
+            let allowed = program.as_bytes();
+            let selected = if reexec { allowed == current } else { matches_path(source, path, allowed)? };
+            if selected {
+                self.capture_vectors(source, allowed, vectors)?;
+                return Ok(index);
+            }
         }
+        Err(2)
+    }
+
+    fn capture_vectors(&mut self, source: &Ram, allowed: &[u8], vectors: [usize; 2]) -> Result<(), i32> {
         self.used = 0;
         let mut count = 0;
         for (group, vector) in vectors.into_iter().enumerate() {
@@ -184,7 +211,9 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     static SOURCE: Ram = Ram::with_linux_pages(&HIGH);
     static CHILD: Ram = Ram::new();
     Ept::new().init(&SOURCE, super::channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
-    let base = super::memory::STACK_TOP - 256;
+    let base = boot::INITIAL_STACK_END - 256;
+    assert!(SOURCE.user_range(base, 256, true));
+    assert!(SOURCE.write(base, &[0; 256]));
     assert!(SOURCE.write(base, b"/proc/self/exe\0"));
     assert!(SOURCE.write(base + 32, b"......"));
     assert_eq!(read_exe_link(&SOURCE, base, base + 32, 4, "/bin/tool"), Some(4));
@@ -199,6 +228,14 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     SOURCE.write(base + 56, &(base as u64 + 10).to_le_bytes());
     SOURCE.write(base + 80, &(base as u64 + 14).to_le_bytes());
     let vecs = [base + 48, base + 80];
+    let mut args = Arguments::new();
+    let grants = ["/bin/other", "/bin/tool"];
+    assert!(SOURCE.write(base + 112, b"/proc/self/exe\0"));
+    assert_eq!(args.capture_program(&SOURCE, &grants, b"/bin/tool", base + 112, vecs), Ok(1));
+    assert_eq!(&args.strings[args.filename_offset..args.used], b"/bin/tool\0");
+    assert_eq!(args.capture_program(&SOURCE, &grants[..1], b"/bin/tool", base + 112, vecs), Err(2));
+    assert_eq!(args.capture_program(&SOURCE, &grants, b"/bin/other", base, vecs), Ok(1));
+    assert_eq!(args.capture_program(&SOURCE, &grants, b"/bin/tool", usize::MAX, vecs), Err(14));
     assert_eq!(prepare(&SOURCE, &CHILD, b"/bin/other", base, vecs, 27), Err(2));
     assert_eq!(prepare(&SOURCE, &CHILD, b"/bin/tool", base, [usize::MAX, 0], 27), Err(14));
     prepare(&SOURCE, &CHILD, b"/bin/tool", base, vecs, 27).unwrap();

@@ -1490,33 +1490,32 @@ fn step(
                     static CAPTURE: super::lock::Lock<exec_arguments::Arguments> =
                         super::lock::Lock::new(exec_arguments::Arguments::new());
                     return CAPTURE.wait(|args| {
-                        for (index, path) in peer_image::EXECUTABLES.iter().enumerate() {
-                            match args.capture(ram, path.as_bytes(), arg as usize, [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize]) {
-                                Err(2) => continue,
-                                Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
-                                Ok(()) => {}
-                            }
-                            let (index, image) = match args.executable(peer_image::EXECUTABLES, ram.image_files(), index) {
-                                Ok(target) => target,
-                                Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
-                            };
-                            let mut ids = [0; 8];
-                            ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
-                            let ids = u64::from_le_bytes(ids);
-                            initialize_elf(vm_index(id), memory::boot::EXEC, true, image)?;
-                            args.install(ram, ids).ok()?;
-                            group.reset_exec_signal_stack();
-                            let generation = &ram.mailboxes().socket_endpoint(mailbox)?.socket_control().fork_generation;
-                            if matches!(role, Role::Worker(_)) {
-                                generation.store(ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
-                            } else {
-                                generation.fetch_add(1, core::sync::atomic::Ordering::Release);
-                            }
-                            executable.store(index, Relaxed);
-                            exec_pid.store(ids as u32, core::sync::atomic::Ordering::Release);
-                            return Some(true);
+                        let grants = peer_image::EXECUTABLES;
+                        let current = grants.get(executable.load(Relaxed)).map(|s| s.as_bytes())
+                            .unwrap_or(peer_image::EXECUTABLE_PATH);
+                        let index = match args.capture_program(ram, grants, current, arg as usize,
+                            [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize]) {
+                            Ok(index) => index,
+                            Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
+                        };
+                        let (index, image) = match args.executable(peer_image::EXECUTABLES, ram.image_files(), index) {
+                            Ok(target) => target,
+                            Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
+                        };
+                        let mut ids = [0; 8];
+                        ram.read(memory::process_ids_slot(0), &mut ids).then_some(())?;
+                        let ids = u64::from_le_bytes(ids);
+                        initialize_elf(vm_index(id), memory::boot::EXEC, true, image)?;
+                        args.install(ram, ids).ok()?;
+                        group.reset_exec_signal_stack();
+                        let generation = &ram.mailboxes().socket_endpoint(mailbox)?.socket_control().fork_generation;
+                        if matches!(role, Role::Worker(_)) {
+                            generation.store(ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
+                        } else {
+                            generation.fetch_add(1, core::sync::atomic::Ordering::Release);
                         }
-                        cpu.regs.gpr[0] = (-2i64) as u64;
+                        executable.store(index, Relaxed);
+                        exec_pid.store(ids as u32, core::sync::atomic::Ordering::Release);
                         Some(true)
                     });
                 }
