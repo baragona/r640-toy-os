@@ -11,6 +11,7 @@ mod thread_pool;
 mod child_processes;
 pub(super) use child_processes::{FatalSignal, Termination};
 use super::channel::MAX_THREAD_CONTEXTS as MAX_THREADS;
+const _: () = assert!(MAX_THREADS <= u8::MAX as usize);
 const EFAULT: u64 = (-14i64) as u64;
 const EINVAL: u64 = (-22i64) as u64;
 const EAGAIN: u64 = (-11i64) as u64;
@@ -124,6 +125,7 @@ pub struct Threads {
     next_id: u32,
     children: child_processes::Children<MAX_THREADS>,
     admitted: [bool; MAX_THREADS],
+    futex_order: [u8; MAX_THREADS],
 }
 impl Threads {
     pub const fn new() -> Self {
@@ -139,6 +141,9 @@ impl Threads {
         let mut admitted = [false; MAX_THREADS];
         let mut i = 0;
         while i < slot_limit { admitted[i] = true; i += 1; }
+        let mut futex_order = [0; MAX_THREADS];
+        i = 0;
+        while i < MAX_THREADS { futex_order[i] = i as u8; i += 1; }
         Self {
             parent: None,
             running_subprocess: None,
@@ -148,7 +153,7 @@ impl Threads {
             active: 0,
             next_id: 2,
             children: child_processes::Children::new(),
-            admitted,
+            admitted, futex_order,
         }
     }
     pub const fn child_group(endpoint: usize) -> Self {
@@ -494,9 +499,20 @@ impl Threads {
     pub fn syscall(&mut self) -> &mut super::linux_syscalls::Process {
         &mut self.slots[self.active].syscall
     }
+    // Keep a permutation of slots. Only live waits participate, so a
+    // timeout, signal or thread exit needs no separate dequeue operation.
+    fn wait_on_futex(&mut self, addr: usize, bits: u32, deadline: Option<(u64, u64)>) {
+        let slot = self.active;
+        if let Some(i) = self.futex_order.iter().position(|&n| usize::from(n) == slot) {
+            self.futex_order[i..].rotate_left(1);
+        }
+        self.slots[slot].wait = Some(Wait { addr, bits, deadline, timeout_result: -110 });
+    }
+
     fn wake(&mut self, addr: usize, max: u32, bits: u32) -> u64 {
         let mut woke = 0;
-        for t in &mut self.slots {
+        for &slot in &self.futex_order {
+            let t = &mut self.slots[usize::from(slot)];
             if woke == max {
                 break;
             }
@@ -710,12 +726,7 @@ impl Threads {
                             }
                             Some((clock, end))
                         };
-                        self.slots[self.active].wait = Some(Wait {
-                            addr: a as usize,
-                            bits,
-                            deadline,
-                            timeout_result: -110,
-                        });
+                        self.wait_on_futex(a as usize, bits, deadline);
                         0
                     }
                     _ => (-38i64) as u64,
@@ -941,4 +952,23 @@ fn peer_wait_consumes_only_its_targeted_shutdown_signal() {
         assert_eq!(&bytes[16..20], &1u32.to_le_bytes());
         assert_eq!(&bytes[20..24], &super::shim_syscalls::USER_ID.to_le_bytes());
     }
+}
+
+#[test]
+fn futex_wakes_follow_arrival_order_even_when_a_low_slot_requeues() {
+    let mut group = Threads::new();
+    for (slot, bits) in [(0, 1), (2, 2), (3, 1), (1, 1)] {
+        group.active = slot;
+        group.wait_on_futex(4096, bits, None);
+    }
+    assert_eq!(group.wake(4096, 1, 1), 1);
+    assert!(!group.futex_waiting(0));
+    group.active = 0;
+    group.wait_on_futex(4096, 1, None);
+    assert_eq!(group.wake(4096, 1, 1), 1);
+    assert!(!group.futex_waiting(3));
+    assert!(group.futex_waiting(0) && group.futex_waiting(1) && group.futex_waiting(2));
+    assert_eq!(group.wake(4096, 2, u32::MAX), 2);
+    assert!(group.futex_waiting(0));
+    assert!(!group.futex_waiting(1) && !group.futex_waiting(2));
 }
