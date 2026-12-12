@@ -21,7 +21,7 @@ pub(super) struct DescriptorTable {
     pub(super) stdio: [Option<Standard>; 3],
     // None means absent. Some records FD_CLOEXEC for this process.
     pub(super) listener: Option<bool>,
-    pub(super) streams: [Option<bool>; 3],
+    pub(super) streams: [Option<bool>; super::STREAM_COUNT],
 }
 
 impl DescriptorTable {
@@ -29,7 +29,7 @@ impl DescriptorTable {
         console_aliases: [None; 8],
         stdio: [Some(Standard { backing: Backing::Console, flags: 0 }); 3],
         listener: None,
-        streams: [None; 3],
+        streams: [None; super::STREAM_COUNT],
     };
 
     pub(super) fn close_on_exec(&mut self, mut packages: PackageTable<'_>, files: &mut Files,

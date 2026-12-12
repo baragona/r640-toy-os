@@ -7,6 +7,7 @@ mod process_descriptors;
 use process_descriptors::{Backing, DescriptorTable, Standard};
 use super::{link::Link, tcp::Server};
 use crate::descriptors::{Fork, Slot};
+use crate::link::channel::local_stream::Lane;
 use crate::link::channel::{Received, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
 use abi::*;
 use core::sync::atomic::Ordering::Relaxed;
@@ -87,8 +88,8 @@ pub struct Sockets<'a> {
     listener_fd: u64,
     listener_nonblocking: bool,
     bound_loopback: bool,
-    streams: [Stream; 3],
-    native_ready: [[u32; 2]; 3],
+    streams: [Stream; STREAM_COUNT],
+    native_ready: [[u32; 3]; 3],
     dial_completion_pending: bool,
     slot: usize,
     waiting: [Option<([u8; HEADER], usize)>; SOCKET_ENDPOINTS],
@@ -122,8 +123,8 @@ impl Grant {
         }
     }
 
-    fn connections(self) -> [Connection; 2] {
-        [false, true].map(|second| Connection { grant: self, second })
+    fn connections(self) -> [Connection; 3] {
+        [Lane::Main, Lane::Second, Lane::Third].map(|lane| Connection { grant: self, lane })
     }
 
     fn set_listening(self, listening: bool) {
@@ -132,7 +133,7 @@ impl Grant {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Connection { grant: Grant, second: bool }
+struct Connection { grant: Grant, lane: Lane }
 
 impl Connection {
     fn stream(self) -> crate::link::channel::local_stream::Stream<'static> {
@@ -143,7 +144,7 @@ impl Connection {
             Grant::Second => (&WEB_REQUEST, &WEB_RESPONSE),
         };
         use crate::link::channel::local_stream::Stream;
-        if self.second { Stream::second(own, peer) } else { Stream::new(own, peer) }
+        Stream::on(own, peer, self.lane)
     }
 
     fn address(self, outbound: bool, peer: bool) -> Option<[u8; SOCKADDR_BYTES]> {
@@ -152,7 +153,7 @@ impl Connection {
         let port = match (outbound, peer) {
             (true, true) => port,
             (false, false) => LISTEN_PORT,
-            _ => 49152 + u16::from(self.second),
+            _ => 49152 + self.lane as u16,
         };
         address[..2].copy_from_slice(&2u16.to_ne_bytes());
         address[2..4].copy_from_slice(&port.to_be_bytes());
@@ -220,7 +221,12 @@ impl Listener {
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const LISTENER: u64 = 3;
 const CLIENT: u64 = 4;
-const DIAL_SLOT: usize = 2; // The first two slots accept inbound connections.
+// Reserve one accept slot even when the web service has three live
+// connections to a single upstream and a fourth to its other upstream.
+// Keep the original accepted descriptors (4, 5) and outbound socket (6).
+const STREAM_FDS: &[u64] = if crate::link::channel::LOOPBACK_SERVICE { &[4, 5, 7, 8, 6] } else { &[4, 5, 6] };
+const STREAM_COUNT: usize = STREAM_FDS.len();
+const DIAL_SLOT: usize = STREAM_COUNT - 1;
 // Linux integer socket options supported by this service.
 const SOL_SOCKET: u64 = 1;
 const IPPROTO_TCP: u64 = 6;
@@ -229,11 +235,8 @@ const SO_TYPE: u64 = 3;
 const SO_ERROR: u64 = 4;
 const SO_ACCEPTCONN: u64 = 30;
 const TCP_NODELAY: u64 = 1;
-// A client with two grants borrows the last accept slot for a second dial.
-const EXTRA_SLOT: usize = DIAL_SLOT - 1;
-const EXTRA_FD: u64 = CLIENT + EXTRA_SLOT as u64;
-const DIAL_FD: u64 = CLIENT + DIAL_SLOT as u64;
-const SHELL_FD: u64 = 7;
+const DIAL_FD: u64 = STREAM_FDS[DIAL_SLOT];
+const SHELL_FD: u64 = CLIENT + STREAM_COUNT as u64;
 const CONSOLE_ALIAS_BASE: u64 = SHELL_FD + 1;
 impl<'a> Sockets<'a> {
     #[cfg(linux_diagnostic)]
@@ -281,10 +284,10 @@ impl<'a> Sockets<'a> {
             },
             listener_nonblocking: false,
             bound_loopback: false,
-            native_ready: [[0; 2]; 3],
+            native_ready: [[0; 3]; 3],
             dial_completion_pending: false,
             streams: core::array::from_fn(|i| Stream {
-                fd: CLIENT + i as u64,
+                fd: STREAM_FDS[i],
                 native: Native::Inactive, outgoing: false,
                 client: None,
                 nonblocking: false,
@@ -395,12 +398,19 @@ impl<'a> Sockets<'a> {
         self.notified.fill(true);
         result
     }
+    fn spare_dial(&self) -> Option<usize> {
+        (1..DIAL_SLOT).rev().find(|&i| self.streams[i].client.is_none()
+            && self.streams[i].tcp.reusable() && self.events.private_port(STREAM_FDS[i]).is_none())
+    }
+
     fn loopback_socket(&mut self, process: usize, fd: u64, destination: Option<u16>) -> i64 {
         // Only retire the provisional network slot once the local endpoint
         // has been installed. A failed connect leaves the descriptor open.
-        let dial = if fd == DIAL_FD { DIAL_SLOT } else { EXTRA_SLOT };
         let listener = fd == self.listener_fd;
-        if !listener && !matches!(fd, DIAL_FD | EXTRA_FD) { return -9; }
+        let dial = if listener { DIAL_SLOT } else {
+            let Some(i) = self.streams.iter().position(|s| s.fd == fd && s.client == Some(0)) else { return -9; };
+            i
+        };
         let owned = |d: &DescriptorTable| if listener { d.listener } else { d.streams[dial] };
         let Some(cloexec) = owned(&self.descriptors[process]) else { return -9; };
         if self.descriptors.iter().filter(|d| owned(d).is_some()).count() > 1 { return -16; }
@@ -451,7 +461,7 @@ impl<'a> Sockets<'a> {
         self.listener = Listener::Closed;
         self.listener_nonblocking = false;
         for (i, stream) in self.streams.iter_mut().enumerate() {
-            *stream = Stream { fd: CLIENT + i as u64, native: Native::Inactive, outgoing: false, client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) };
+            *stream = Stream { fd: STREAM_FDS[i], native: Native::Inactive, outgoing: false, client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) };
         }
         self.waiting.fill(None);
         self.notified.fill(true);
@@ -638,7 +648,7 @@ impl<'a> Sockets<'a> {
                 stream.rearm();
                 let ready = stream.readiness() | (u32::from(stream.accept_pending()) << 31)
                     | (u32::from(stream.closing()) << 30);
-                let previous = &mut self.native_ready[grant as usize][usize::from(link.second)];
+                let previous = &mut self.native_ready[grant as usize][link.lane as usize];
                 if *previous != ready { *previous = ready; self.notified.fill(true); }
             }
         }
@@ -815,12 +825,9 @@ impl<'a> Sockets<'a> {
             .map_or(Native::Inactive, |s| s.native);
         let grant = match state { Native::Connected(g) => Some(g), _ => None };
         let native = grant.is_some();
-        let extra = fd == self.streams[EXTRA_SLOT].fd && crate::net::SECOND_STREAM_PEER.is_some()
-            && self.streams[EXTRA_SLOT].outgoing;
+        let extra = index < DIAL_SLOT && self.streams[index].outgoing;
         let file_fd = fd >= crate::files::FILE_FD && fd != listener_fd && !outbound && !extra;
-        let dial = if extra || (SEPARATE_LISTENER && fd == listener_fd && self.streams[DIAL_SLOT].client.is_some()) {
-            EXTRA_SLOT
-        } else { DIAL_SLOT };
+        let dial = if extra { index } else { DIAL_SLOT };
         // The shell's mailbox is chosen by its own VMCS group. It cannot use
         // the SSH server's sockets, files, handles or control descriptors.
 
@@ -1193,7 +1200,10 @@ impl<'a> Sockets<'a> {
                         break 'connect -101;
                     }
                 }
-                if fd == listener_fd && self.streams[dial].client.is_some() { break 'connect -24; }
+                let dial = if SEPARATE_LISTENER && fd == listener_fd && self.streams[dial].client.is_some() {
+                    let Some(i) = self.spare_dial() else { break 'connect -24; };
+                    i
+                } else { dial };
                 if let Some(grant) = route {
                     use crate::link::channel::local_stream::ConnectError;
                     // Pending dials reserve a ring too, even before the previous
@@ -1624,15 +1634,17 @@ impl<'a> Sockets<'a> {
             }
             SOCKET if crate::net::SECOND_STREAM_PEER.is_some()
                 && (self.listener == Listener::Dialing || self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_some())
-                && self.streams[EXTRA_SLOT].client.is_none() && self.events.private_port(EXTRA_FD).is_none() && self.streams[EXTRA_SLOT].tcp.reusable() => {
-                self.events.forget(EXTRA_FD);
-                let stream = &mut self.streams[EXTRA_SLOT];
-                stream.fd = EXTRA_FD;
+                => 'open: {
+                let Some(slot) = self.spare_dial() else { break 'open -24; };
+                let number = STREAM_FDS[slot];
+                self.events.forget(number);
+                let stream = &mut self.streams[slot];
+                stream.fd = number;
                 stream.outgoing = true;
                 stream.client = Some(0);
                 stream.nonblocking = b & SOCK_NONBLOCK != 0;
-                self.descriptors[process].streams[EXTRA_SLOT] = Some(b & SOCK_CLOEXEC != 0);
-                EXTRA_FD as i64
+                self.descriptors[process].streams[slot] = Some(b & SOCK_CLOEXEC != 0);
+                number as i64
             }
             SOCKET if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() && self.events.private_port(DIAL_FD).is_none() => {
                 let stream = &mut self.streams[DIAL_SLOT];
@@ -1692,7 +1704,7 @@ impl<'a> Sockets<'a> {
                     return self.wait_or_again(self.listener_nonblocking);
                 };
                 let stream = &mut self.streams[i];
-                stream.fd = CLIENT + i as u64;
+                stream.fd = STREAM_FDS[i];
                 if let Some(link) = incoming_native.filter(|link| stream.tcp.stream_id().is_none() && link.stream().accept()) {
                     stream.native = Native::Connected(link);
                     stream.client = Some(1);
@@ -1712,7 +1724,7 @@ impl<'a> Sockets<'a> {
                 {
                     self.events.drained(listener_fd, 1);
                 }
-                (CLIENT + i as u64) as i64
+                STREAM_FDS[i] as i64
             }
             GETSOCKNAME | GETPEERNAME if native => {
                 copied = SOCKADDR_BYTES;

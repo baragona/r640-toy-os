@@ -541,7 +541,7 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
         assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).0, -11);
         assert_eq!(request(service, 0, [FCNTL, fd, 4, 0], &[]).0, 0);
         if link::channel::LOOPBACK_SERVICE {
-            let second = link::channel::local_stream::Stream::second(&link::WEB_RESPONSE, &link::WEB_REQUEST);
+            let second = link::channel::local_stream::Stream::on(&link::WEB_RESPONSE, &link::WEB_REQUEST, link::channel::local_stream::Lane::Second);
             second.set_listening(true);
             let other = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
             assert_ne!(fd, other);
@@ -549,9 +549,6 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
             assert!(second.accept());
             assert_eq!(second.write(b"2"), Ok(1));
             assert_eq!(request(service, 0, [READ, other, 0, 1], &[]), (1, vec![b'2']));
-            second.release();
-            second.set_listening(false);
-            assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
             let web = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
             assert_ne!(fd, web);
             assert_eq!(request(service, 0, [SETSOCKOPT, web, 1, 2], &1u32.to_ne_bytes()).0, 0);
@@ -559,6 +556,23 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
             any[4..8].fill(0);
             assert_eq!(request(service, 0, [BIND, web, 0, 16], &any).0, 0);
             assert_eq!(request(service, 0, [LISTEN, web, 1, 0], &[]).0, 0);
+            let last = link::channel::local_stream::Stream::on(&link::WEB_RESPONSE, &link::WEB_REQUEST, link::channel::local_stream::Lane::Third);
+            last.set_listening(true);
+            let third = request(service, 0, [SOCKET, 2, 1, 6], &[]).0;
+            assert!(third >= 0, "third outbound socket: {third}");
+            let third = third as u64;
+            any[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
+            any[4..8].copy_from_slice(&ip);
+            assert_eq!(request(service, 0, [CONNECT, third, 0, 16], &any).0, 0);
+            assert!(last.accept());
+            assert_eq!(last.write(b"3"), Ok(1));
+            assert_eq!(request(service, 0, [READ, third, 0, 1], &[]), (1, vec![b'3']));
+            last.release();
+            last.set_listening(false);
+            assert_eq!(request(service, 0, [CLOSE, third, 0, 0], &[]).0, 0);
+            second.release();
+            second.set_listening(false);
+            assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
             assert_eq!(peer.write(b"R"), Ok(1));
             assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]), (1, vec![b'R']));
             assert_eq!(request(service, 0, [CLOSE, web, 0, 0], &[]).0, 0);
@@ -581,7 +595,7 @@ fn loopback_with_upstreams(service: &mut sockets::Sockets, listener: u64) {
     let cache = Stream::new(&link::WEB_RESPONSE, &link::WEB_REQUEST);
     assert_eq!(request(service, 0, [LISTEN, listener, 1, 0], &[]).0, 0);
     browser.connect().unwrap();
-    let parallel = Stream::second(&link::RESPONSE_PAGE, &link::REQUEST_PAGE);
+    let parallel = Stream::on(&link::RESPONSE_PAGE, &link::REQUEST_PAGE, link::channel::local_stream::Lane::Second);
     parallel.connect().unwrap();
     let (accepted, addr) = request(service, 0, [ACCEPT, listener, 1, 0], &[]);
     let client = u64::try_from(accepted).unwrap();
