@@ -625,18 +625,16 @@ impl Process {
                     .map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
                 return Some(true);
             }
-            9 if c == 0 && b > super::memory::LINUX_END as u64 => {
-                gpr[0] = ram.reserve_address_space(a as usize, b as usize)
-                    .map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
+            9 => {
+                // A PROT_NONE reservation needs no physical pages. A fragmented
+                // or smaller heap can still satisfy it in sparse address space.
+                let mapping = match ram.map_anonymous(b as usize, c as u8) {
+                    Err(12) if c == 0 => ram.reserve_address_space(a as usize, b as usize),
+                    result => result,
+                };
+                gpr[0] = mapping.map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
                 return Some(true);
             }
-            9 => match ram.map_anonymous(b as usize, c as u8) {
-                Ok(ptr) => {
-                    gpr[0] = ptr as u64;
-                    return Some(true);
-                }
-                Err(e) => Some(e),
-            },
             10 if matches!(c, 0 | 3) => {
                 match ram.change_anonymous(a as usize, b as usize, Some(c as u8)) {
                     Ok(()) => {
@@ -1400,6 +1398,26 @@ mod tests {
             assert!(process.complete(&RAM, &mut result, Received::Message(packet.len()), &packet));
             assert_eq!(result as i64, want);
         }
+    }
+
+    #[test]
+    fn sparse_reservation_falls_back_when_the_heap_cannot_fit_a_small_mapping() {
+        static RAM: Ram = Ram::new();
+        let mut process = Process::new(0);
+        let mut regs = [0; 15];
+        let hint = 1u64 << 42;
+        regs[5] = hint;
+        regs[4] = super::super::memory::PAGE as u64;
+        regs[9] = 0x22;
+        regs[7] = u64::MAX;
+        for (prot, result) in [(3, (-12i64) as u64), (0, hint)] {
+            regs[0] = 9;
+            regs[3] = prot;
+            assert_eq!(process.call(&RAM, &mut regs), Some(true));
+            assert_eq!(regs[0], result);
+        }
+        assert!(RAM.backing(hint as usize, 1).is_none());
+        assert_eq!(RAM.change_anonymous(hint as usize, 4096, None), Ok(()));
     }
 
     #[test]
