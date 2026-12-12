@@ -101,7 +101,7 @@ pub struct Events<'a> {
     process: usize,
 }
 impl DescriptorPool for Events<'_> {
-    fn descriptors() -> impl Iterator<Item = u64> { 0..SOCKET_END }
+    fn descriptors(&self) -> impl Iterator<Item = u64> + 'static { 0..SOCKET_END }
     fn descriptor_flag(&self, fd: u64) -> Option<bool> {
         self.handles[self.process].descriptor_flag(fd)
     }

@@ -285,7 +285,7 @@ impl<'a> Sockets<'a> {
             fifo_open: [None; SOCKET_ENDPOINTS],
             #[cfg(linux_diagnostic)]
             last_file: [0; 128],
-            files: crate::files::Files::new(),
+            files: crate::files::Files::with_packages(&Link::socket_endpoint(0).own.packages),
             events: crate::events::Events::with_buffers(&buffers.pipes),
             descriptors: [DescriptorTable::INITIAL; PROCESS_TABLES],
             service_generation: 0,
@@ -942,6 +942,13 @@ impl<'a> Sockets<'a> {
             NEWFSTATAT if closed && body.is_empty() && c == 0x1000 => -9,
             DUP2 if c & !SOCK_CLOEXEC != 0 || (fd == b && c != 0) => -22,
             DUP2 if !closed && fd == b && fd < 3 => fd as i64,
+            DUP2 if !shell && b >= crate::events::SOCKET_END && packages.lookup(fd).is_some() => {
+                if fd == b { fd as i64 } else {
+                    let result = packages.duplicate_high(fd, b, c != 0).unwrap_or(-9);
+                    if result >= 0 { self.files.close(b); }
+                    result
+                }
+            }
             DUP2 => 'duplicate: {
                 let pipe = !shell && pipe_inode.is_some();
                 // A child may redirect local IPC into a free network descriptor.
@@ -1649,7 +1656,7 @@ impl<'a> Sockets<'a> {
                 }
                 ret
             }
-            CLOSE if (crate::link::channel::PACKAGE_FD..crate::events::BASE).contains(&fd) =>
+            CLOSE if packages.lookup(fd).is_some() =>
                 if packages.close(fd) { 0 } else { -9 },
             CLOSE if file_fd => self.files.close(fd),
             READ if file_fd => {

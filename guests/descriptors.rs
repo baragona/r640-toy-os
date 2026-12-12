@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 
-use crate::link::channel::{PackageTable, PACKAGE_FD, PACKAGE_SLOTS, PROCESS_TABLES};
+use crate::link::channel::{PackageTable, PROCESS_TABLES};
 
 // Fork copies slots, not the open descriptions they refer to. Each object
 // pool keeps its own compact index width and last-close cleanup.
@@ -18,12 +18,12 @@ pub type Tables<Index, const N: usize> = [[Option<Slot<Index>>; N]; PROCESS_TABL
 pub enum Close { All, OnExec }
 
 pub trait DescriptorPool {
-    fn descriptors() -> impl Iterator<Item = u64>;
+    fn descriptors(&self) -> impl Iterator<Item = u64> + 'static;
     fn descriptor_flag(&self, fd: u64) -> Option<bool>;
     fn release_descriptor(&mut self, fd: u64);
 
     fn close_descriptors(&mut self, mode: Close) {
-        for fd in Self::descriptors() {
+        for fd in self.descriptors() {
             if self.descriptor_flag(fd).is_some_and(|cloexec| matches!(mode, Close::All) || cloexec) {
                 self.release_descriptor(fd);
             }
@@ -32,13 +32,13 @@ pub trait DescriptorPool {
 }
 
 impl DescriptorPool for PackageTable<'_> {
-    fn descriptors() -> impl Iterator<Item = u64> { PACKAGE_FD..PACKAGE_FD + PACKAGE_SLOTS as u64 }
+    fn descriptors(&self) -> impl Iterator<Item = u64> + 'static { self.descriptor_numbers().into_iter() }
     fn descriptor_flag(&self, fd: u64) -> Option<bool> { self.cloexec(fd) }
     fn release_descriptor(&mut self, fd: u64) { self.close(fd); }
 }
 
 impl<T, const N: usize> DescriptorPool for [Option<Slot<T>>; N] {
-    fn descriptors() -> impl Iterator<Item = u64> { 0..N as u64 }
+    fn descriptors(&self) -> impl Iterator<Item = u64> + 'static { 0..N as u64 }
     fn descriptor_flag(&self, fd: u64) -> Option<bool> {
         self.get(fd as usize)?.as_ref().map(|slot| slot.cloexec)
     }
@@ -99,4 +99,23 @@ fn exec_releases_only_marked_child_handles() {
     assert_eq!(aliases[1][0].unwrap().description, 1);
     assert!(aliases[1][1].is_none());
     assert!(aliases[0][1].is_some());
+}
+
+#[test]
+fn high_image_alias_is_inherited_and_closed_by_number() {
+    let pool = crate::link::channel::PackageSlots::new();
+    let parent = pool.table(0).unwrap();
+    let mut child = pool.table(1).unwrap();
+    let source = parent.open(3, false).unwrap();
+    let high = crate::events::SOCKET_END + 25;
+    assert_eq!(parent.duplicate_high(source, high, true), Some(high as i64));
+    assert_eq!(parent.duplicate_high(source, u64::MAX, true), None);
+    pool.inherit(0, 1).unwrap();
+    assert!(parent.close(source));
+    assert_eq!(child.lookup(high), Some((3, 0)));
+    child.advance(high, 3, 0, 12).unwrap();
+    child.close_descriptors(Close::OnExec);
+    assert_eq!(child.lookup(high), None);
+    assert_eq!(child.lookup(source), Some((3, 12)));
+    assert_eq!(parent.lookup(high), Some((3, 12)));
 }

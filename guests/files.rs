@@ -317,6 +317,7 @@ pub fn strip_current_directory(mut path: &[u8]) -> &[u8] {
 }
 
 pub struct Files {
+    packages: Option<&'static crate::link::channel::PackageSlots>,
     image: ImageDirectory,
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
     handles: Tables<u16, HANDLE_SLOTS>,
@@ -353,7 +354,7 @@ fn random_word() -> Option<[u8; 8]> {
 }
 
 impl DescriptorPool for Files {
-    fn descriptors() -> impl Iterator<Item = u64> {
+    fn descriptors(&self) -> impl Iterator<Item = u64> + 'static {
         (FILE_FD..FILE_FD + OPEN_FILES as u64).chain(HIGH_FILE_FDS)
     }
     fn descriptor_flag(&self, fd: u64) -> Option<bool> {
@@ -369,6 +370,12 @@ impl Files {
         }, WritableStorage::new())
     }
 
+    pub fn with_packages(packages: &'static crate::link::channel::PackageSlots) -> Self {
+        let mut files = Self::new();
+        files.packages = Some(packages);
+        files
+    }
+
     fn for_image(image: ImageDirectory, storage: WritableStorage) -> Self {
         let mut directories = [TemporaryDirectory { name: [0; 112], length: 0, mode: 0 }; TEMP_DIRS];
         if let Some(path) = extra_mount() {
@@ -377,6 +384,7 @@ impl Files {
             directories[0].mode = 0o777;
         }
         Self {
+            packages: None,
             image,
             temporary_directories: directories,
             handles: [[None; HANDLE_SLOTS]; PROCESS_TABLES],
@@ -486,7 +494,9 @@ impl Files {
         let directory_only = crate::link::channel::CORE_THREADS > 1;
         (FILE_FD..FILE_FD + OPEN_FILES as u64).filter(|_| !(directory_only && directory))
             .chain(HIGH_FILE_FDS.filter(|_| !directory_only || directory))
-            .find(|&fd| fd >= minimum && self.handles[self.process][Self::index(fd)].is_none())
+            .find(|&fd| fd >= minimum && self.handles[self.process][Self::index(fd)].is_none()
+                && (!HIGH_FILE_FDS.contains(&fd) || self.packages.and_then(|pool| pool.table(self.process))
+                    .is_none_or(|table| table.lookup(fd).is_none())))
     }
 
     fn free_description(&self) -> Option<u16> {
@@ -2310,4 +2320,22 @@ fn exec_closes_only_marked_file_slots_in_the_selected_process() {
     files.select_process(0).unwrap();
     assert_eq!(files.write(copy, b"parent"), Ok(6));
     assert_eq!(files.cloexec(copy).copied(), Some(true));
+}
+
+#[test]
+fn file_allocation_respects_image_aliases_in_the_same_process() {
+    if HIGH_FILE_FDS.is_empty() { return; }
+    let pool = Box::leak(Box::new(crate::link::channel::PackageSlots::new()));
+    let mut files = Files::with_packages(pool);
+    let table = pool.table(0).unwrap();
+    let source = table.open(1, false).unwrap();
+    let fd = HIGH_FILE_FDS.start;
+    assert_eq!(files.available_fd(fd, true), Some(fd));
+    assert_eq!(table.duplicate_high(source, fd, false), Some(fd as i64));
+    assert_ne!(files.available_fd(fd, true), Some(fd));
+    files.select_process(1).unwrap();
+    assert_eq!(files.available_fd(fd, true), Some(fd));
+    files.select_process(0).unwrap();
+    assert!(table.close(fd));
+    assert_eq!(files.available_fd(fd, true), Some(fd));
 }
