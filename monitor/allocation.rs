@@ -396,3 +396,49 @@ fn reply_grants_keep_handle_bits_above_the_low_byte() {
     transfer.revoke(&mut service, |_| unreachable!()).unwrap();
     assert_eq!(service.get(7), None);
 }
+
+// One manager allocates and returns slots. A queue id stays stable even when
+// a different vCPU later receives the same physical VMCS page.
+pub struct VcpuSlots<const N: usize>([usize; N]);
+
+impl<const N: usize> VcpuSlots<N> {
+    pub const fn new() -> Self {
+        Self([N; N])
+    }
+
+    pub fn lookup(&self, id: usize) -> Option<usize> {
+        let slot = *self.0.get(id)?;
+        (slot < N).then_some(slot)
+    }
+
+    pub fn allocate(&mut self, id: usize) -> Option<usize> {
+        if self.lookup(id).is_some() { return None; }
+        let mut used = [false; N];
+        for i in 0..N {
+            if let Some(slot) = self.lookup(i) { used[slot] = true; }
+        }
+        let slot = used.iter().position(|busy| !busy)?;
+        *self.0.get_mut(id)? = slot;
+        Some(slot)
+    }
+
+    pub fn release(&mut self, id: usize) -> Option<()> {
+        self.lookup(id)?;
+        *self.0.get_mut(id)? = N;
+        Some(())
+    }
+}
+
+#[test]
+fn cleared_vmcs_storage_can_move_to_a_different_queue() {
+    let mut slots = VcpuSlots::<3>::new();
+    let a = slots.allocate(2).unwrap();
+    let b = slots.allocate(0).unwrap();
+    assert_ne!(a, b);
+    assert!(slots.allocate(2).is_none());
+    slots.release(2).unwrap();
+    assert_eq!(slots.allocate(1), Some(a));
+    assert_eq!(slots.lookup(0), Some(b));
+    assert!(slots.release(2).is_none());
+    assert!(slots.lookup(2).is_none());
+}

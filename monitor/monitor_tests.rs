@@ -779,6 +779,20 @@ fn physical_bank_assignment_has_one_owner() {
     assert!(FIRST.assign_bank(0).is_none());
     assert!(SECOND.assign_bank(0).is_none());
     assert!(SECOND.high().is_none());
+    let mut ept = Ept::new();
+    ept.init(&FIRST, channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let address = FIRST.program_break(0) - 1;
+    assert!(FIRST.write(address, &[77]));
+    assert!(ept.reclaim(&FIRST, Some(1)).is_none());
+    assert!(SECOND.assign_bank(0).is_none());
+    ept.reclaim(&FIRST, Some(0)).unwrap();
+    assert!(FIRST.high().is_none());
+    SECOND.assign_bank(0).unwrap();
+    let mut byte = [1];
+    assert!(SECOND.read(address, &mut byte));
+    assert_eq!(byte, [0]);
+    assert!(ept.reclaim(&FIRST, Some(0)).is_none());
+    ept.reclaim(&SECOND, Some(0)).unwrap();
 }
 
 #[test]

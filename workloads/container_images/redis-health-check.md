@@ -151,7 +151,7 @@ Use the Redis payload as primary and package two Python clients as
 The manager launches a second instance from the same Redis image.
 Each client has one private link to its own server. The first starts
 after redis-cli succeeds, the second on its own server's listen signal.
-Each client exit stops its own deployment. Banks remain reserved until reboot.
+Each client exit stops its own deployment.
 
 In an R640 QEMU boot, the toy monitor ran all four application VMs and
 their four service kernels. The clients wrote `a` and `b` to `same-key`
@@ -183,7 +183,9 @@ and an unstarted kernel namespace. The monitor checks that both use the same
 mailbox bank. STOP_CONTAINER requests retirement of every vCPU owned by that
 container and returns the number still live. A stopping container rejects
 new attachments and execs. Once stop returns zero the token expires and none of
-those vCPUs can run again. Their VMCS and RAM stay reserved until reboot.
+those vCPUs can run again. The monitor returns cleared VMCS slots and scrubbed
+high-memory banks to their pools. Queue IDs, low-memory storage and IPC
+endpoints remain dedicated to the retired namespace until reboot.
 An outstanding manager exec must finish before stopping its container.
 
 The socket ABI was exercised under QEMU with two simultaneous deployment

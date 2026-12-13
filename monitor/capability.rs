@@ -96,8 +96,8 @@ pub fn assign_device<const S: usize, const D: usize>(
     issuer.remove(source, grant)
 }
 
-// While a bank is reserved, its capability lives here and the physical pages
-// remain unbound. Taking the reservation at image creation makes it permanent.
+// Preserve the original handle through launch so stop can return the bank
+// after the scheduler clears every VMCS and scrubs the backing.
 #[derive(Clone, Copy)]
 pub struct BankReservation { pub bank: usize, handle: usize, pub heap: super::memory::HeapBudget }
 impl BankReservation {
@@ -416,7 +416,7 @@ impl<const N: usize> Containers<N> {
             }
         }
         if launched {
-            // VMCS and EPT state survive retirement. Keep the entire group sealed.
+            // Queue ids and IPC endpoints stay sealed even after backing is returned.
             *slot = ContainerState::Retired;
         } else {
             for member in owners {

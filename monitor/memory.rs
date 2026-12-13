@@ -489,7 +489,7 @@ pub struct Ram(
     [AtomicU8; STACK_TOP],
     [AtomicU8; LINUX_END / PAGE],
     AtomicUsize,
-    AtomicUsize, // index of the permanently assigned high-memory bank
+    AtomicUsize, // leased high-memory bank or usize::MAX
     AtomicUsize, // initial process break
     AtomicUsize, // current process break
     AtomicU64, // EPT generation for this VM, including native images
@@ -1341,9 +1341,30 @@ impl Ept {
         if !reloadable {
             return None;
         }
-        let bank = ram.high()?;
+        ram.high()?;
+        self.scrub(ram, PAGE_WINDOW / PAGE..PAGE_WINDOW / PAGE + PAGE_SLOTS)?;
+        self.init(ram, role, elf)
+    }
+
+    // The scheduler holds the translation gate after all vCPUs have detached.
+    // Revoke every leaf before publishing the bank to another address space.
+    pub(super) fn reclaim(&mut self, ram: &Ram, expected: Option<usize>) -> Option<()> {
+        use core::sync::atomic::Ordering::{Acquire, Release};
+        if ram.3.load(Acquire) != expected.unwrap_or(usize::MAX) { return None; }
+        self.scrub(ram, 0..0)?;
+        self.root = EptDirectory::empty();
+        self.storage = None;
+        ram.11.wait(|ranges| *ranges = Sparse::EMPTY);
+        if let Some(bank) = expected {
+            let claimed = BANK_CLAIMED.get(bank)?;
+            ram.3.store(usize::MAX, Release);
+            claimed.store(false, Release);
+        }
+        Some(())
+    }
+
+    fn scrub(&mut self, ram: &Ram, grants: core::ops::Range<usize>) -> Option<()> {
         ram.release_shared();
-        let grants = PAGE_WINDOW / PAGE..PAGE_WINDOW / PAGE + PAGE_SLOTS;
         // The capability manager owns the optional grant window across exec.
         // Mailbox frames live outside Ram and keep their own lifetime.
         for (index, page) in ram.0.chunks_exact(PAGE).enumerate() {
@@ -1351,23 +1372,30 @@ impl Ept {
                 for byte in page { byte.store(0, Relaxed); }
             }
         }
-        for byte in bank.bytes()?.iter() { byte.store(0, Relaxed); }
+        let bank = ram.high();
+        if let Some(bank) = bank {
+            for byte in bank.bytes()?.iter().chain(&bank.1) { byte.store(0, Relaxed); }
+            bank.2.store(0, Relaxed);
+            bank.7.store(false, Relaxed);
+        }
         for (index, slot) in self.ram.iter().flat_map(|table| &table.0).enumerate() {
             if !grants.contains(&index) {
                 slot.set(EptLeaf::EMPTY);
                 ram.1[index].store(0, Relaxed);
             }
-            bank.5.set(index, 0);
+            if let Some(bank) = bank { bank.5.set(index, 0); }
         }
-        for table in bank.3.data.iter().chain(&bank.3.exec) {
-            for slot in &table.0 { slot.set(EptLeaf::EMPTY); }
+        if let Some(bank) = bank {
+            for table in bank.3.data.iter().chain(&bank.3.exec).chain(&bank.4) {
+                for slot in &table.0 { slot.set(EptLeaf::EMPTY); }
+            }
+            bank.3.active.store(false, Relaxed);
         }
-        bank.3.active.store(false, Relaxed);
         self.low_directory = EptDirectory::empty();
         self.upper_directory = EptDirectory::empty();
         self.pointers = EptDirectory::empty();
         ram.mapping_changed();
-        self.init(ram, role, elf)
+        Some(())
     }
     pub fn init(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
         ram.11.wait(|ranges| *ranges = Sparse::EMPTY);

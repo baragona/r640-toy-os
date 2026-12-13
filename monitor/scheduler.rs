@@ -451,10 +451,13 @@ fn run_core(
                 Some(true) => turn.yield_now(),
                 retired => {
                     super::serial_status::record(b"retired", vm, u32::from(retired.is_none()));
+                    // The last queue claimant is the only possible hardware
+                    // owner. A failed clear must never publish completion.
+                    if channel::PRIVATE_ETHERNET {
+                        cpu_storage(id)?.wait(|cpu| cpu.detach())?;
+                    }
                     ADMISSION[id].retire();
                     if ROLES[vm] == Role::Kernel { RAM[vm].mailboxes().close_ethernet(); }
-                    REMAINING[vm].fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
-                    BELLS.ring(MANAGER_VCPU);
                     let role = ROLES[vm_index(id)];
                     if role == Role::Shell {
                         // The single shell vCPU owns the stream writer. Dropping
@@ -462,8 +465,10 @@ fn run_core(
                         RAM[vm].mailboxes().socket_endpoint(channel::THREAD_SLOTS - 1)?
                             .own.writer_closed.store(1, core::sync::atomic::Ordering::Release);
                     }
+                    REMAINING[vm].fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                    BELLS.ring(MANAGER_VCPU);
                     if retired.is_none() {
-                        // Keep failed VMCS storage pinned and re-establish the domain.
+                        // Re-establish the domain after a failed run.
                         previous = None;
                         if role == Role::Nic {
                             platform::command(platform::DeviceAccess::Disabled);
@@ -482,6 +487,13 @@ fn run_core(
 }
 static ADMISSION: [super::allocation::Admission; VCPUS] =
     [const { super::allocation::Admission::new() }; VCPUS];
+// The manager publishes a backing slot before admission. A retiring queue
+// cannot be claimed again, and the slot is withdrawn only after VMCLEAR.
+static CPU_SLOT: [core::sync::atomic::AtomicUsize; VCPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(VCPUS) }; VCPUS];
+fn cpu_storage(id: usize) -> Option<&'static super::lock::Lock<vmx::Cpu>> {
+    CPUS.get(CPU_SLOT.get(id)?.load(core::sync::atomic::Ordering::Acquire))
+}
 static CPUS: [super::lock::Lock<vmx::Cpu>; VCPUS] =
     [const { super::lock::Lock::new(vmx::Cpu::new()) }; VCPUS];
 // Bit N permits execution on logical monitor core N. The NIC is served
@@ -502,7 +514,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
     // on the core when a pooled VMCS moves to another processor.
     let mut ept_seen = [u64::MAX; ROLES.len()];
     run_core(hw, core, nic, |id, previous, device| {
-        CPUS[id].with(|cpu| {
+        cpu_storage(id)?.with(|cpu| {
             // A queue claim grants execution time. The storage lock independently
             // protects the VMCS and its registers from concurrent mutable access.
             if ADMISSION[id].retiring() { cpu.alive = false; return None; }
@@ -672,7 +684,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 let owner = VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire);
                 let child_status = if status == u32::MAX { 128 } else { status as u8 };
                 if owner == FORK_EXEC_OWNER {
-                    CPUS[3].wait(|_| {
+                    cpu_storage(3)?.wait(|_| {
                         FORK_THREADS.wait(|worker| worker.retire_group());
                         NESTED_CHILD.store(false, core::sync::atomic::Ordering::Release);
                         RAM[3].mailboxes().socket_endpoint(3)?.socket_control().vfork_generation.store(0, core::sync::atomic::Ordering::Release);
@@ -769,9 +781,9 @@ fn same_container(source: usize, destination: usize) -> bool {
     owner != 0 && owner == CONTAINER_OWNER[destination].load(Acquire)
 }
 
-struct Manager { containers: super::capability::Containers<VM_COUNT>, exec_receipt: super::allocation::ExecReceipt, banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MANAGER_HANDLES }> }
+struct Manager { slots: super::allocation::VcpuSlots<VCPUS>, containers: super::capability::Containers<VM_COUNT>, exec_receipt: super::allocation::ExecReceipt, banks: [Option<BankReservation>; ROLES.len()], dma_size: usize, created: [bool; VCPUS], cpu: vmx::Cpu, ept: Ept, authority: Space<{ MANAGER_HANDLES }> }
 static MANAGER: super::lock::Lock<Manager> =
-    super::lock::Lock::new(Manager { containers: super::capability::Containers::new(), exec_receipt: super::allocation::ExecReceipt::new(), banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
+    super::lock::Lock::new(Manager { slots: super::allocation::VcpuSlots::new(), containers: super::capability::Containers::new(), exec_receipt: super::allocation::ExecReceipt::new(), banks: [None; ROLES.len()], dma_size: 0, created: [false; VCPUS], cpu: vmx::Cpu::new(), ept: Ept::new(), authority: Space::new() });
 static MANAGER_RAM: Ram = Ram::new();
 impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; ORIGINAL_VMS]) -> Option<()> {
@@ -884,7 +896,7 @@ impl Manager {
                 change_grant(vm, index, writable).map_or(u32::MAX, |()| 0),
             Some(RuntimeRequest::Create { vm, slot, argument, parked }) => {
                 let id = QUEUE_BASES.get(vm)?.checked_add(slot)?;
-                // The grant bounds the slot within its VM. Retired VMCS backing stays reserved.
+                // The grant bounds the slot within its VM. Retired queue ids stay sealed.
                 let primary = slot == 0;
                 let eligible = if primary {
                     (!ROLES[vm].linux_abi() || (self.banks[vm].is_some() && CONTAINER_OWNER[vm].load(Relaxed) != 0)) && affinity(id) != 0 && QUANTA[vm].load(Relaxed) != 0
@@ -897,7 +909,7 @@ impl Manager {
                 } else {
                     let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
                     let pointer = if primary {
-                        if let Some(reservation) = self.banks[vm].take() {
+                        if let Some(reservation) = self.banks[vm] {
                             RAM[vm].assign_bank(reservation.bank)?;
                             RAM[vm].set_heap_budget(reservation.heap);
                         }
@@ -906,6 +918,7 @@ impl Manager {
                         if vm == LINUX_ID { THREADS.wait(|threads| threads.limit_before_start(1))?; }
                         pointer
                     } else { EPTS[vm].wait(|ept| ept.pointer()) };
+                    CPU_SLOT[id].store(self.slots.allocate(id)?, core::sync::atomic::Ordering::Release);
                     init_vcpu(hw, vm, id, pointer, QUANTA[vm].load(Relaxed))?;
                     self.cpu.select()?; // VMCS initialization selected the new vCPU.
                     if parked { BELLS.wait(id); }
@@ -931,7 +944,7 @@ impl Manager {
             Some(RuntimeRequest::Count(vm)) =>
                 REMAINING.get(vm)?.load(core::sync::atomic::Ordering::Acquire),
             Some(RuntimeRequest::HeapPages { vm, pages }) => match (self.banks[vm].as_mut(), memory::HeapBudget::pages(pages)) {
-                (Some(reservation), Some(budget)) => { reservation.heap = budget; 0 }
+                (Some(reservation), Some(budget)) if !self.created[QUEUE_BASES[vm]] => { reservation.heap = budget; 0 }
                 _ => u32::MAX,
             },
             Some(RuntimeRequest::Capacity { vcpus, cores }) => {
@@ -1006,7 +1019,17 @@ impl Manager {
                         if live == 0 {
                             for (vm, caps) in CAPS.iter().enumerate() {
                                 if same_container(vm, owner) {
+                                    let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
                                     caps.wait(|space| *space = Space::new());
+                                    if !self.created[QUEUE_BASES[vm]] { continue; }
+                                    let bank = self.banks[vm].map(|lease| lease.bank);
+                                    EPTS[vm].wait(|ept| ept.reclaim(&RAM[vm], bank))?;
+                                    for id in QUEUE_BASES[vm]..QUEUE_BASES[vm + 1] {
+                                        if !self.created[id] { continue; }
+                                        cpu_storage(id)?.wait(|cpu| *cpu = vmx::Cpu::new());
+                                        CPU_SLOT[id].store(VCPUS, core::sync::atomic::Ordering::Release);
+                                        self.slots.release(id)?;
+                                    }
                                 }
                             }
                             self.containers.finish_stop(owner, &CONTAINER_OWNER, &mut self.banks,
@@ -1199,7 +1222,7 @@ fn initialize_elf(i: usize, argument: u64, reload: bool, image: &[u8]) -> Option
 
 fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32) -> Option<()> {
     let role = ROLES[i];
-    CPUS[id].with(|cpu| {
+    cpu_storage(id)?.with(|cpu| {
         cpu.init(
             hw,
             pointer,
