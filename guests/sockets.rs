@@ -876,7 +876,8 @@ impl<'a> Sockets<'a> {
         let fd = if matches!(nr, WRITE | DUP) || (nr == FCNTL && matches!(b, 3 | 4)) {
             alias.map_or(fd, |slot| slot.description)
         } else { fd };
-        let inetd_fd = SSH && !shell && matches!(fd, 0 | 1);
+        let inetd_fd = SSH && !shell && matches!(fd, 0 | 1)
+            && matches!(self.descriptors[process].stdio[fd as usize], Some(Standard { backing: Backing::Console, .. }));
         // fd 0 is the bidirectional connected socket in inetd mode.
         let fd = if inetd_fd && matches!(nr, READ | WRITE | FCNTL | GETSOCKNAME | GETPEERNAME) {
             CLIENT
@@ -1435,7 +1436,7 @@ impl<'a> Sockets<'a> {
             FCNTL if matches!(b, 0 | 1030) && self.files.status_flags(fd).is_some() =>
                 self.files.duplicate(fd, c, b == 1030),
             DUP if self.files.status_flags(fd).is_some() => self.files.duplicate(fd, 0, false),
-            DUP | FCNTL if !SSH && !crate::link::channel::SQL_RECOVERY_TEST
+            DUP | FCNTL if (!SSH || fd == 2) && !crate::link::channel::SQL_RECOVERY_TEST
                 && (matches!(fd, 1 | 2) || (fd == 0 && !TLS_CLIENT && packages.lookup(fd).is_none() && pipe_inode.is_none() && self.files.status_flags(fd).is_none()))
                 && (nr == DUP || matches!(b, 0 | 1030)) => {
                 let minimum = if nr == DUP { 0 } else { c };
