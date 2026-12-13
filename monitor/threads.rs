@@ -607,6 +607,14 @@ impl Threads {
             .is_some_and(|mail| mail.unread())
     }
 
+    // A helper that cannot yet complete its wait needs no VMCS load. This
+    // is only a scheduling hint. prepare() still validates the incarnation
+    // and consumes the wake or timeout after selection.
+    pub fn helper_blocked(&self, slot: usize) -> bool {
+        let t = &self.slots[slot];
+        (t.term_wait.is_some() && t.pending_term.is_none()) || self.futex_waiting(slot)
+    }
+
     pub fn timed_futex(&self, slot: usize) -> bool {
         self.slots[slot].wait.is_some_and(|w| w.deadline.is_some())
     }
@@ -1130,6 +1138,30 @@ fn peer_wait_consumes_only_its_targeted_shutdown_signal() {
         assert_eq!(&bytes[16..20], &1u32.to_le_bytes());
         assert_eq!(&bytes[20..24], &super::shim_syscalls::USER_ID.to_le_bytes());
     }
+}
+
+#[test]
+fn sleeping_helper_becomes_eligible_on_wake_timeout_or_signal() {
+    let mut group = Threads::with_endpoint(0, 2);
+    group.active = 1;
+    group.slots[1].id = 2;
+    group.wait_on_futex(4096, 1, None);
+    assert!(group.helper_blocked(1));
+    assert_eq!(group.wake(4096, 1, 2), 0);
+    assert!(group.helper_blocked(1));
+    assert_eq!(group.wake(4096, 1, 1), 1);
+    assert!(!group.helper_blocked(1));
+    // Test clock is fixed at 1,000 ms.
+    group.wait_on_futex(4096, 1, Some((1, 1001)));
+    assert!(group.helper_blocked(1));
+    group.wait_on_futex(4096, 1, Some((1, 1000)));
+    assert!(!group.helper_blocked(1));
+    assert!(group.slots[1].wait.is_some());
+    group.slots[1].wait = None;
+    group.slots[1].term_wait = Some(0);
+    assert!(group.helper_blocked(1));
+    group.slots[1].pending_term = Some(1);
+    assert!(!group.helper_blocked(1));
 }
 
 #[test]

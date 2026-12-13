@@ -578,7 +578,9 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     let slot = super::runqueue::thread_for_turn(live, lane,
                         if matches!(ROLES[vm_index(id)], Role::Worker(_)) { channel::WORKER_VCPUS } else { 1 },
                         turn.fetch_add(1, Relaxed))?;
-                    if slot == 0 { return None; }
+                    // Keep the turn cursor moving. A blocked helper yields
+                    // this turn to its lane without loading a second VMCS.
+                    if slot == 0 || group.helper_blocked(slot) { return None; }
                     let bank = match ROLES[vm_index(id)] {
                         Role::SecondProcess => Some(process_index(vm_index(id))),
                         Role::Worker(worker) => channel::worker_bank(worker),
