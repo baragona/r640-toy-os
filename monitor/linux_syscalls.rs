@@ -246,6 +246,51 @@ pub fn cpuid(leaf: u32, host_ecx: u32) -> [u32; 4] {
     }
 }
 
+// Fixed records share the same request and reply checks. None omits a
+// buffer, while Some(0) is a required pointer and must pass validation.
+struct Record {
+    args: [u64; 4],
+    input: Option<u64>,
+    output: Option<u64>,
+    bytes: usize,
+}
+
+fn record_layout(nr: u64, a: u64, b: u64, c: u64, d: u64) -> Option<Record> {
+    let (args, input, output, bytes) = match nr {
+        PRLIMIT64 if c != 0 || d != 0 =>
+            ([nr, a, b, u64::from(d != 0)], (c != 0).then_some(c), (d != 0).then_some(d), RLIMIT_BYTES),
+        FCNTL if matches!(b, 5 | 6) => ([nr, a, b, 0], Some(c), (b == 5).then_some(c), FLOCK_BYTES),
+        5 => ([NEWFSTATAT, a, 0, 0x1000], None, Some(b), STAT_BYTES),
+        UNAME => ([nr, 0, 0, 0], None, Some(a), UTS_BYTES),
+        SOCKETPAIR => ([nr, a, b, c], None, Some(d), 8),
+        PIPE2 => ([nr, 0, b, 0], None, Some(a), 8),
+        _ => return None,
+    };
+    Some(Record { args, input, output, bytes })
+}
+
+// Record the output contract before publishing a service request. The
+// service can supply bytes and a return value, never a destination.
+#[derive(Clone, Copy)]
+enum Output {
+    Bytes,
+    Events,
+    Fixed,
+    WriteCount,
+}
+
+impl Output {
+    fn size(self, ret: usize, capacity: usize) -> Option<usize> {
+        match self {
+            Self::Fixed => (ret == 0).then_some(capacity),
+            _ if ret > capacity => None,
+            Self::Bytes => Some(ret),
+            Self::Events => ret.checked_mul(EPOLL_EVENT_BYTES),
+            Self::WriteCount => Some(0),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Reply {
     MapFile { len: usize, prot: u8 },
@@ -258,18 +303,10 @@ enum Reply {
         requested: [u128; 2],
         bytes: usize,
     },
-    Events {
-        dst: usize,
-        capacity: usize,
-    },
     Poll {
         mask: Option<u64>,
         dst: usize,
         count: usize,
-    },
-    Fixed {
-        dst: usize,
-        len: usize,
     },
     Address {
         dst: usize,
@@ -277,13 +314,7 @@ enum Reply {
         capacity: usize,
     },
     FileIo { read: bool, fd: u64, base: usize, offset: Option<u64>, total: usize, done: usize },
-    Write {
-        capacity: usize,
-    },
-    Read {
-        dst: usize,
-        capacity: usize,
-    },
+    Buffer { layout: Output, dst: usize, capacity: usize },
 }
 pub struct Process {
     mailboxes: &'static MailboxBank,
@@ -346,7 +377,7 @@ impl Process {
         if matches!(self.pending, Some(Reply::Poll { .. })) {
             if let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) { endpoint.cancel_call(); }
         }
-        if matches!(self.pending, Some(Reply::Read { .. } | Reply::FileIo { read: true, offset: None, .. })) {
+        if matches!(self.pending, Some(Reply::Buffer { layout: Output::Bytes, .. } | Reply::FileIo { read: true, offset: None, .. })) {
             if let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) { endpoint.interrupt_read(); }
         }
     }
@@ -354,7 +385,7 @@ impl Process {
     pub fn needs_clock(&self) -> bool {
         self.pending.is_some_and(|expected| self.socket_io || matches!(
             expected,
-            Reply::Connect | Reply::Poll { .. } | Reply::Events { .. } | Reply::Select { .. }
+            Reply::Connect | Reply::Poll { .. } | Reply::Buffer { layout: Output::Events, .. } | Reply::Select { .. }
         ))
     }
 
@@ -477,13 +508,9 @@ impl Process {
                     ram.write(header + 48, &flags.to_ne_bytes());
                     true
                 }
-                Reply::Read { dst, capacity } =>
-                    ret as usize <= capacity && data.len() == ret as usize && copy_out(ram, dst, data),
-                Reply::Events { dst, capacity } =>
-                    ret as usize <= capacity && (ret as usize).checked_mul(EPOLL_EVENT_BYTES) == Some(data.len())
-                        && copy_out(ram, dst, data),
+                Reply::Buffer { layout, dst, capacity } =>
+                    layout.size(ret as usize, capacity) == Some(data.len()) && copy_out(ram, dst, data),
                 Reply::FileIo { .. } | Reply::MapFile { .. } | Reply::Mapped(_) => false,
-                Reply::Write { capacity } => data.is_empty() && ret as usize <= capacity,
                 Reply::Address { dst, len, capacity } => {
                     let copied = capacity.min(data.len());
                     if !valid_socket_address(data)
@@ -498,7 +525,6 @@ impl Process {
                     ram.write(len, &(data.len() as u32).to_ne_bytes());
                     true
                 }
-                Reply::Fixed { dst, len } => ret == 0 && data.len() == len && copy_out(ram, dst, data),
                 Reply::Select { ptr, requested, bytes } => {
                     let Ok(masks) = <&[u8; 32]>::try_from(data) else { return true; };
                     let (read, write) = masks.split_at(16);
@@ -562,7 +588,21 @@ impl Process {
         let mut packet = [0; HEADER + LIMIT];
         let mut size = HEADER;
         let mut expected = Reply::Scalar;
-        let error = match nr {
+        let error = if let Some(record) = record_layout(nr, a, b, c, option) {
+            args = record.args;
+            let len = record.bytes;
+            if len > LIMIT || record.output.is_some_and(|p| !ram.user_range(p as usize, len, true))
+                || record.input.is_some_and(|p| copy_in(ram, p as usize, &mut packet[HEADER..HEADER + len]).is_err())
+            {
+                Some(14)
+            } else {
+                if record.input.is_some() { size += len; }
+                if let Some(dst) = record.output {
+                    expected = Reply::Buffer { layout: Output::Fixed, dst: dst as usize, capacity: len };
+                }
+                None
+            }
+        } else { match nr {
             28 if c == 4 => {
                 gpr[0] = ram
                     .discard(a as usize, b as usize)
@@ -666,10 +706,7 @@ impl Process {
                     Some(14)
                 } else {
                     args = [nr, 0, 0, capacity as u64];
-                    expected = Reply::Read {
-                        dst: a as usize,
-                        capacity,
-                    };
+                    expected = Reply::Buffer { layout: Output::Bytes, dst: a as usize, capacity };
                     None
                 }
             }
@@ -684,22 +721,6 @@ impl Process {
                 gpr[0] = 0;
                 return Some(true);
             }
-            PRLIMIT64 if c != 0 || gpr[9] != 0 => {
-                let dst = gpr[9] as usize;
-                if (c != 0 && !ram.user_range(c as usize, RLIMIT_BYTES, false))
-                    || (dst != 0 && !ram.user_range(dst, RLIMIT_BYTES, true)) {
-                    Some(14)
-                } else {
-                    if c != 0 {
-                        size += RLIMIT_BYTES;
-                        ram.read(c as usize, &mut packet[HEADER..size]);
-                    }
-                    if dst != 0 { expected = Reply::Fixed { dst, len: RLIMIT_BYTES }; }
-                    // Only the kernel guest interprets the resource and limit values.
-                    args = [nr, a, b, u64::from(dst != 0)];
-                    None
-                }
-            }
             IOCTL => {
                 args[3] = 0;
                 if ioctl_reads_int(b) {
@@ -708,18 +729,6 @@ impl Process {
                         args[3] = u64::from(u32::from_ne_bytes(input));
                     }).err()
                 } else { None }
-            }
-            FCNTL if matches!(b, 5 | 6) => {
-                let query = b == 5;
-                if !ram.user_range(c as usize, FLOCK_BYTES, query) {
-                    Some(14)
-                } else {
-                    size += FLOCK_BYTES;
-                    ram.read(c as usize, &mut packet[HEADER..size]);
-                    args[3] = 0;
-                    if query { expected = Reply::Fixed { dst: c as usize, len: FLOCK_BYTES }; }
-                    None
-                }
             }
             FCNTL => {
                 // Getter and unsupported commands have no argument buffer.
@@ -766,24 +775,6 @@ impl Process {
             }
             158 => Some(22),
             60 | 231 => return Some(false),
-            5 if !ram.user_range(b as usize, STAT_BYTES, true) => Some(14),
-            5 => {
-                args = [NEWFSTATAT, a, 0, 0x1000];
-                expected = Reply::Fixed {
-                    dst: b as usize,
-                    len: STAT_BYTES,
-                };
-                None
-            }
-            UNAME if !ram.user_range(a as usize, UTS_BYTES, true) => Some(14),
-            UNAME => {
-                args = [nr, 0, 0, 0];
-                expected = Reply::Fixed {
-                    dst: a as usize,
-                    len: UTS_BYTES,
-                };
-                None
-            }
             UTIMENSAT if b == 0 && option == 0 && c != 0 => {
                 if ram.user_range(c as usize, 32, false) {
                     ram.read(c as usize, &mut packet[HEADER..HEADER + 32]);
@@ -819,7 +810,7 @@ impl Process {
                             if nr == NEWFSTATAT {
                                 args[2] = u64::from(threads);
                                 args[3] = option;
-                                expected = Reply::Fixed { dst: c as usize, len: STAT_BYTES };
+                                expected = Reply::Buffer { layout: Output::Fixed, dst: c as usize, capacity: STAT_BYTES };
                             }
                             None
                         }
@@ -918,7 +909,7 @@ impl Process {
                     Some(22)
                 } else {
                     args = [GETSOCKOPT, a, b, c];
-                    expected = Reply::Fixed { dst: ptr, len: 4 };
+                    expected = Reply::Buffer { layout: Output::Fixed, dst: ptr, capacity: 4 };
                     None
                 }
             }
@@ -979,8 +970,8 @@ impl Process {
                         args = [op, a, flags, capacity as u64];
                         expected = match nr {
                             RECVMSG => Reply::StreamMessage { header: b as usize, dst, capacity, control },
-                            READV => Reply::Read { dst, capacity },
-                            _ => { size += capacity; Reply::Write { capacity } }
+                            READV => Reply::Buffer { layout: Output::Bytes, dst, capacity },
+                            _ => { size += capacity; Reply::Buffer { layout: Output::WriteCount, dst: 0, capacity } }
                         };
                         None
                     }
@@ -991,21 +982,6 @@ impl Process {
             EPOLL_CREATE => Some(22), // Nonpositive legacy size hint.
             DUP | EPOLL_CREATE1 | EVENTFD2 => {
                 args = [nr, a, if nr == EVENTFD2 { b } else { 0 }, 0];
-                None
-            }
-            SOCKETPAIR if !ram.user_range(gpr[9] as usize, 8, true) => Some(14),
-            SOCKETPAIR => {
-                args = [nr, a, b, c];
-                expected = Reply::Fixed { dst: gpr[9] as usize, len: 8 };
-                None
-            }
-            PIPE2 if !ram.user_range(a as usize, 8, true) => Some(14),
-            PIPE2 => {
-                args = [nr, 0, b, 0];
-                expected = Reply::Fixed {
-                    dst: a as usize,
-                    len: 8,
-                };
                 None
             }
             EPOLL_CTL if !matches!(b, 1..=3) => Some(22),
@@ -1033,10 +1009,7 @@ impl Process {
                             now_ms().saturating_add(timeout as u64)
                         },
                     ];
-                    expected = Reply::Events {
-                        dst: b as usize,
-                        capacity,
-                    };
+                    expected = Reply::Buffer { layout: Output::Events, dst: b as usize, capacity };
                     None
                 }
             }
@@ -1091,17 +1064,14 @@ impl Process {
                         expected = Reply::FileIo { read: true, fd: a, base: b as usize, offset: matches!(nr, PREAD | PWRITE).then_some(gpr[9]),
                             total: c.min(0x7ffff000) as usize, done: 0 };
                     } else if matches!(nr, READ | PREAD | GETDENTS64) {
-                        expected = Reply::Read {
-                            dst: b as usize,
-                            capacity: count,
-                        };
+                        expected = Reply::Buffer { layout: Output::Bytes, dst: b as usize, capacity: count };
                     } else {
                         if matches!(gpr[0], WRITE | PWRITE) && c > LIMIT as u64 {
                             if nr == WRITE { args[2] = ASK_FILE_CONTINUATION; }
                             expected = Reply::FileIo { read: false, fd: a, base: b as usize, offset: matches!(nr, PREAD | PWRITE).then_some(gpr[9]),
                                 total: c.min(0x7ffff000) as usize, done: 0 };
                         } else if matches!(nr, WRITE | PWRITE) {
-                            expected = Reply::Write { capacity: count };
+                            expected = Reply::Buffer { layout: Output::WriteCount, dst: 0, capacity: count };
                         }
                         if count != 0 {
                             ram.read(b as usize, &mut packet[HEADER..HEADER + count]);
@@ -1112,7 +1082,7 @@ impl Process {
                 }
             }
             _ => Some(38), // ENOSYS
-        };
+        }};
         if let Some(errno) = error {
             gpr[0] = (-i64::from(errno)) as u64;
             return Some(true);
@@ -1196,11 +1166,12 @@ mod tests {
 
     #[test]
     fn syscall_reply_must_match_the_pending_operation() {
-        let read = Reply::Read {
-            dst: 0,
-            capacity: 4,
-        };
+        let read = Reply::Buffer { layout: Output::Bytes, dst: 0, capacity: 4 };
         for (expected, ret, bytes, want) in [
+            (Reply::Buffer { layout: Output::Fixed, dst: 0, capacity: 4 }, 1, 4, -5),
+            (Reply::Buffer { layout: Output::Fixed, dst: 0, capacity: 4 }, 0, 3, -5),
+            (Reply::Buffer { layout: Output::Events, dst: 0, capacity: 2 }, 1, 1, -5),
+            (Reply::Buffer { layout: Output::WriteCount, dst: 0, capacity: 2 }, 1, 1, -5),
             (read, 500i64, 0, -5),
             (read, 1, 0, -5),
             (read, 1, 2, -5),
@@ -1210,10 +1181,7 @@ mod tests {
             (read, -9, 1, -5),
             (read, -4096, 0, -5),
             (
-                Reply::Read {
-                    dst: usize::MAX,
-                    capacity: 0,
-                },
+                Reply::Buffer { layout: Output::Bytes, dst: usize::MAX, capacity: 0 },
                 1,
                 0,
                 -5,
@@ -1224,8 +1192,8 @@ mod tests {
             (Reply::Scalar, 0, 8, -5), // an open returns only a scalar fd
             (Reply::Scalar, 3, 0, 3),
             (Reply::Scalar, 1, 1, -5),
-            (Reply::Write { capacity: 2 }, 2, 0, 2),
-            (Reply::Write { capacity: 2 }, 3, 0, -5),
+            (Reply::Buffer { layout: Output::WriteCount, dst: 0, capacity: 2 }, 2, 0, 2),
+            (Reply::Buffer { layout: Output::WriteCount, dst: 0, capacity: 2 }, 3, 0, -5),
         ] {
             let mut process = Process {
                 mailboxes: &PRIMARY_MAILBOXES,
