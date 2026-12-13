@@ -72,7 +72,7 @@ pub fn prepare(
                     if option_env!("LINUX_MODE") == Some("memcached-two") { b"2" } else { b"1" },
                 ],
                 Some("haproxy") => &[b"/haproxy", b"-db", b"-f", b"/haproxy.cfg"],
-                Some("nginx") => &[b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf"],
+                Some("nginx") => &[b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf", b"-g", b"pid /nginx.pid;"],
                 Some("redis-server") => &[
                     b"/redis-server", b"--port", b"8080", b"--bind", env!("LINUX_BIND").as_bytes(),
                     b"--save", b"", b"--appendonly", b"no", b"--maxclients", b"2",

@@ -94,12 +94,14 @@ run. Each Linux thread slot now has its own IPC endpoint, so each can have one o
 
 To rebuild the stock CLI image for this server from the repository root:
 
+    stage=$(mktemp -d)
     docker buildx build -f workloads/python/Dockerfile --target http-python \
-      -o type=local,dest=/tmp/toy-http-python workloads/python
-    docker buildx build --build-context linux-payload=/tmp/toy-http-python \
-      --build-arg LINUX_EXECUTABLE=python --build-arg LINUX_MODE=threaded \
-      --build-arg LINUX_BIND=192.168.1.253 --build-arg TOY_IPV4=0xc0a801fd \
-      -o type=local,dest=/tmp/toy-stock-server .
+      --platform linux/amd64 --load -t toy-python:http-python workloads/python
+    skopeo copy docker-daemon:toy-python:http-python "oci:$stage/image:latest"
+    python3 workloads/container_images/package_oci.py "$stage/image" "$stage/payload" --tag latest
+    docker buildx build --build-context linux-payload="$stage/payload" \
+      --build-arg LINUX_EXECUTABLE=image-init --build-arg LINUX_MODE=threaded \
+      --build-arg TOY_IPV4=0xc0a801fd -o type=local,dest=/tmp/toy-stock-server .
     python3 workloads/python/check-files.py 192.168.1.253 --overlap
 
 The shared-core probe on DV768M2 exited zero after checking a poll timeout,
@@ -119,20 +121,21 @@ Python sources and encodings needed by this demo. The kernel sibling serves it
 read-only at `/lib/python312.zip`. The archive is packaged with the x86-64
 interpreter, so cross-platform Docker builders need amd64 emulation.
 
+    stage=$(mktemp -d)
     docker buildx build -f workloads/python/upstream.Dockerfile \
-      -o type=local,dest=/tmp/toy-upstream-python workloads/python
-    docker buildx build --build-context linux-payload=/tmp/toy-upstream-python \
-      --build-arg LINUX_EXECUTABLE=python --build-arg LINUX_MODE=threaded \
-      --build-arg LINUX_BIND=192.168.1.253 --build-arg TOY_IPV4=0xc0a801fd \
-      -o type=local,dest=/tmp/toy-upstream-efi .
+      --platform linux/amd64 --load -t toy-python:upstream workloads/python
+    skopeo copy docker-daemon:toy-python:upstream "oci:$stage/image:latest"
+    python3 workloads/container_images/package_oci.py "$stage/image" "$stage/payload" --tag latest
+    docker buildx build --build-context linux-payload="$stage/payload" \
+      --build-arg LINUX_EXECUTABLE=image-init --build-arg LINUX_MODE=threaded \
+      --build-arg TOY_IPV4=0xc0a801fd -o type=local,dest=/tmp/toy-upstream-efi .
     python3 workloads/python/check-files.py 192.168.1.253 --overlap
 
 The lab address and port belong to DV768M2. Both build commands run from
 the repository root. Run the last command after booting the EFI image.
 The check compares the file body and HTTP status, tests a missing path and
 completes one client’s request while a second client still has unfinished
-headers. The stock command is `/python -m http.server 8080 --bind
-192.168.1.253 --directory /www`.
+headers. The OCI command binds to `0.0.0.0` on port 8080 and serves `/www`.
 
 On 2026-12-08, DV768M2 booted the production EFI image with SHA-256
 `a77f3068718190783d506ccd1a197bc5420b69d873138dffa97f502bb8f4a181`.

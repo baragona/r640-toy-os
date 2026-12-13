@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-FROM debian:bookworm-slim AS build
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential gcc-x86-64-linux-gnu libc6-dev-amd64-cross \
     ca-certificates curl xz-utils python3 && rm -rf /var/lib/apt/lists/*
@@ -44,6 +44,9 @@ RUN awk '$1 ~ /^(array|math|_datetime|_struct|binascii|_random|_sha2|_bisect|_he
     make -j6 LINKFORSHARED=-static python && x86_64-linux-gnu-strip python
 FROM scratch AS http-python
 COPY --from=server-build /target/python /python
+ENV GLIBC_TUNABLES=glibc.malloc.arena_max=1
+ENTRYPOINT ["/python", "-m", "http.server"]
+CMD ["8080", "--bind", "0.0.0.0", "--directory", "/www"]
 FROM scratch AS arithmetic-python
 COPY --from=build /target/python /python
 COPY --from=build /target/probe-brk /probe-brk

@@ -4,7 +4,16 @@ OCI is the preferred distribution format for containers and application VMs.
 Keep the application filesystem, Entrypoint, Cmd, Env and WorkingDir in the
 image. Keep network bindings, resource grants and startup order in deployment
 configuration. The generated `files.list` and `image-init` are build artifacts.
-Older selected-file recipes remain available for constrained builds.
+Keep raw binaries for the built-in HTTP demo and probes that depend on
+special VM roles, injected test material or instrumentation.
+
+| Recipe | Deployment setting |
+| --- | --- |
+| [Ubuntu grep, sed and mawk](../ubuntu_binaries/README.md) | Default application profile |
+| [CPython HTTP](../python/README.md) | `LINUX_MODE=threaded` |
+| [Node HTTP](../node/README.md) | `LINUX_MODE=jit` for V8 code pages |
+| [nginx, HAProxy, Redis and memcached](../server_binaries/README.md) | `LINUX_MODE=container` |
+| [Redis with an exec health check](redis-health-check.md) | Separate health-check command in the same image |
 
 Use Python 3.11+, Skopeo and umoci in a disposable build environment. Start
 with a trusted Linux/amd64 OCI layout directory or OCI archive. Keep the

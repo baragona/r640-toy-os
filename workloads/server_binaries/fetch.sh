@@ -36,3 +36,12 @@ upx -d "$tmp/sqlite3.upx" -o "$tmp/sqlite3"
 for name in openssl memcached haproxy nginx redis-server sqlite3 bash dropbearmulti curl; do
     install -m 755 "$tmp/$name" "$out/$name"
 done
+# Same deterministic body as the transfer verifier and the TLS fixture.
+python3 - "$out/transfer.bin" <<'PY'
+import struct
+import sys
+
+with open(sys.argv[1], "wb") as output:
+    for index in range(32768):
+        output.write(struct.pack("<I", index * 0x9e3779b1 & 0xffffffff))
+PY

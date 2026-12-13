@@ -36,7 +36,7 @@ fn generated_linux_syscalls_preserve_private_memory_and_bound_ipc() {
     static HIGH: memory::LinuxPages = memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
     let mut ept = Ept::new();
-    ept.init(&RAM, Role::Linux, include_bytes!(env!("LINUX_HTTPD")))
+    ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM)
         .unwrap();
     let mut protected = [0; 32];
     assert!(RAM.read(memory::GDT, &mut protected));

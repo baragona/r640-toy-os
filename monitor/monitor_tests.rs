@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Share large OCI executables across all host tests.
+static TEST_PROGRAM: &[u8] = include_bytes!(env!("LINUX_HTTPD"));
 #[allow(dead_code)] // The host tests supply safe byte slices in place of firmware.
 mod acpi;
 #[path = "../linux_compat/stack.rs"]
@@ -150,7 +152,7 @@ fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
         .init(
             &SSH_RAM,
             channel::Role::Linux,
-            include_bytes!(env!("LINUX_HTTPD")),
+            crate::TEST_PROGRAM,
         )
         .unwrap();
     shell
@@ -204,6 +206,14 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
     }
 }
 
+fn elf_word(bytes: &[u8], offset: usize) -> usize {
+    usize::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+fn elf_headers(elf: &[u8]) -> impl Iterator<Item=&[u8]> {
+    let count = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+    elf[elf_word(elf, 32)..].chunks_exact(56).take(count)
+}
+
 #[test]
 fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
     static HIGH: memory::LinuxPages = memory::LinuxPages::new();
@@ -219,7 +229,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")),
         include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
         include_bytes!(concat!(env!("GUEST_DIR"), "/web.elf")),
-        include_bytes!(env!("LINUX_HTTPD")),
+        crate::TEST_PROGRAM,
     ];
     for (i, role) in [
         channel::Role::App,
@@ -385,10 +395,12 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             } else {
                 ENTRY
             };
-            // These published binaries place their ELF headers in the RX text segment.
-            let header_permissions = match env!("LINUX_EXECUTABLE") {
-                "node" | "bash" | "dropbearmulti" | "curl" => 5,
-                _ => 1,
+            // The first load segment determines whether the ELF headers share code.
+            let first = elf_headers(images[i]).find(|h| h[..4] == 1u32.to_le_bytes() && elf_word(h, 8) == 0).unwrap();
+            let header_permissions = match u32::from_le_bytes(first[4..8].try_into().unwrap()) {
+                4 => 1, // PF_R
+                5 => 5, // PF_R | PF_X
+                flags => panic!("unexpected ELF header flags {flags}"),
             };
             assert_eq!(ept.permissions(base), header_permissions);
             assert!(!RAM[i].user_range(base, 1, true));
@@ -750,7 +762,7 @@ fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
     assert!(memory::HeapBudget::pages(u32::MAX).is_none());
     RAM.set_heap_budget(memory::HeapBudget::pages(3).unwrap());
     let mut ept = Ept::new();
-    ept.init(&RAM, channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    ept.init(&RAM, channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
     let start = RAM.program_break(0);
     let end = start + 3 * memory::PAGE;
     assert_eq!(RAM.program_break(end + 1), start);
@@ -766,7 +778,7 @@ fn alternate_stack_registration_preserves_previous_state_on_error() {
     static HIGH: memory::LinuxPages = memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
     let mut ept = Ept::new();
-    ept.init(&RAM, channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    ept.init(&RAM, channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
     let mut threads = threads::Threads::new();
     let input = STACK_TOP - 256;
     let output = input + 24;
@@ -808,7 +820,7 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     ept.init(
         &RAM,
         channel::Role::Linux,
-        include_bytes!(env!("LINUX_HTTPD")),
+        crate::TEST_PROGRAM,
     )
     .unwrap();
     let mut pool = threads::Threads::new();
@@ -1167,20 +1179,13 @@ fn peer_kernel_writable_segments_have_private_backing() {
 fn both_image_executables_load_their_own_interpreter() {
     #[allow(dead_code)]
     mod peer { include!(env!("PEER_IMAGE_FILES")); }
-    fn word(bytes: &[u8], offset: usize) -> usize {
-        usize::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
-    }
-    fn headers(elf: &[u8]) -> impl Iterator<Item=&[u8]> {
-        let count = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
-        elf[word(elf, 32)..].chunks_exact(56).take(count)
-    }
     static MAIN_BANK: memory::LinuxPages = memory::LinuxPages::new();
     static PEER_BANK: memory::LinuxPages = memory::LinuxPages::new();
     static MAIN: Ram = Ram::with_linux_pages(&MAIN_BANK);
     static PEER: Ram = Ram::with_test_bank(&PEER_BANK, peer::FILES, &memory::PEER_MAILBOXES);
     let mut tables = [Ept::new(), Ept::new()];
     for ((ram, role, elf), table) in [
-        (&MAIN, channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD")).as_slice()),
+        (&MAIN, channel::Role::Linux, crate::TEST_PROGRAM),
         (&PEER, channel::Role::PeerProcess, include_bytes!(env!("PEER_PROGRAM")).as_slice()),
     ].into_iter().zip(&mut tables) {
         table.init(ram, role, elf).expect("load ELF with its image interpreter");
@@ -1206,16 +1211,16 @@ fn both_image_executables_load_their_own_interpreter() {
         let start = ram.start(role).0 as usize;
         let mut code = [0; 16];
         assert!(ram.read(start, &mut code));
-        let header = headers(elf).find(|h| h[..4] == 3u32.to_le_bytes()).unwrap();
-        let path = elf[word(header, 8)..][..word(header, 32)].strip_suffix(&[0]).unwrap();
+        let header = elf_headers(elf).find(|h| h[..4] == 3u32.to_le_bytes()).unwrap();
+        let path = elf[elf_word(header, 8)..][..elf_word(header, 32)].strip_suffix(&[0]).unwrap();
         let loader = ram.image_files().iter().find(|(name, _)| name.as_bytes() == path).unwrap().1;
-        let entry = word(loader, 24);
+        let entry = elf_word(loader, 24);
         assert_eq!(start, base + entry);
-        let segment = headers(loader).find(|h| {
-            let addr = word(h, 16);
-            h[..4] == 1u32.to_le_bytes() && (addr..addr + word(h, 32)).contains(&entry)
+        let segment = elf_headers(loader).find(|h| {
+            let addr = elf_word(h, 16);
+            h[..4] == 1u32.to_le_bytes() && (addr..addr + elf_word(h, 32)).contains(&entry)
         }).unwrap();
-        let offset = word(segment, 8) + (entry - word(segment, 16));
+        let offset = elf_word(segment, 8) + (entry - elf_word(segment, 16));
         assert_eq!(code, loader[offset..][..code.len()]);
         table.check_isolation(ram, role);
     }
@@ -1262,8 +1267,8 @@ fn both_image_executables_load_their_own_interpreter() {
     assert_eq!(path, peer::EXECUTABLE_PATH);
     let mut counts = [0; 16];
     assert!(PEER.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_counts), &mut counts));
-    assert_eq!(word(&counts, 0), peer::ARGS.len());
-    assert_eq!(word(&counts, 8), peer::ENVIRONMENT.len());
+    assert_eq!(elf_word(&counts, 0), peer::ARGS.len());
+    assert_eq!(elf_word(&counts, 8), peer::ENVIRONMENT.len());
     for (index, expected) in peer::ARGS.iter().chain(peer::ENVIRONMENT).enumerate() {
         let mut pointer = [0; 8];
         assert!(PEER.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_pointers) + index * 8, &mut pointer));
@@ -1304,7 +1309,7 @@ fn both_image_executables_load_their_own_interpreter() {
 
 #[test]
 fn dynamic_program_requires_its_interpreter_in_the_selected_image() {
-    let program = include_bytes!(env!("LINUX_HTTPD"));
+    let program = crate::TEST_PROGRAM;
     let ph = usize::try_from(u64::from_le_bytes(program[32..40].try_into().unwrap())).unwrap();
     let count = u16::from_le_bytes(program[56..58].try_into().unwrap()) as usize;
     if !(0..count).any(|i| program[ph + i * 56..][..4] == 3u32.to_le_bytes()) { return; }
@@ -1333,7 +1338,7 @@ fn same_packaged_file_index_reads_and_maps_only_the_process_image() {
         image.extend_from_slice(memory::workload::FILES);
         let ram = Ram::with_test_image(bank, image.leak());
         let mut ept = Ept::new();
-        ept.init(&ram, channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+        ept.init(&ram, channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
         let shared = |prot| package::syscall(&ram, &table, 9, [0, PAGE as u64, prot, 1, fd, 0]).unwrap();
         assert_eq!(shared(3), Err(13));
         let view = shared(1).unwrap();
@@ -1411,7 +1416,7 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
     #[cfg(peer_image_test)]
     let (elf, source_role, child_role) = (include_bytes!(env!("PEER_PROGRAM")), channel::Role::PeerProcess, channel::Role::Worker(0));
     #[cfg(not(peer_image_test))]
-    let (elf, source_role, child_role) = (include_bytes!(env!("LINUX_HTTPD")), channel::Role::Linux, channel::Role::ForkChild);
+    let (elf, source_role, child_role) = (crate::TEST_PROGRAM, channel::Role::Linux, channel::Role::ForkChild);
     let mut parent = Ept::new();
     let mut child = Ept::new();
     parent.init(&SOURCE, source_role, elf).unwrap();
@@ -1484,7 +1489,7 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     static TARGET_BANK: memory::LinuxPages = memory::LinuxPages::new();
     static SOURCE: Ram = Ram::with_linux_pages(&SOURCE_BANK);
     static TARGET: Ram = Ram::with_linux_pages(&TARGET_BANK);
-    let elf = include_bytes!(env!("LINUX_HTTPD"));
+    let elf = crate::TEST_PROGRAM;
     let mut parent = Ept::new();
     let mut child = Ept::new();
     parent.init(&SOURCE, channel::Role::Linux, elf).unwrap();

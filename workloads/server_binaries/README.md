@@ -1,11 +1,42 @@
 # Static Linux workloads
 
-Run `workloads/server_binaries/fetch.sh /tmp/toy-payloads` with curl, sha256sum and UPX on
+Run `workloads/server_binaries/fetch.sh /tmp/toy-payloads` with Python 3, curl, sha256sum and UPX on
 the build host. The script verifies the published x86-64 ELF payloads before
 installing them. SQLite is distributed UPX-packed and unpacked before boot
 so its startup needs no executable anonymous mappings.
 
-For the SQLite transaction test, build from the repository root:
+### OCI servers
+
+Use the [OCI importer](../container_images/oci.md) for nginx, HAProxy,
+Redis and memcached. After fetching the verified binaries, run from the
+repository root. Change the target and address for each server. The nginx
+image includes the transfer fixture and writes its PID in the container's
+temporary directory.
+
+```sh
+stage=$(mktemp -d)
+target=nginx
+address=192.168.1.9
+ip=$(python3 -c 'import ipaddress,sys; print(hex(int(ipaddress.IPv4Address(sys.argv[1]))))' "$address")
+docker buildx build --platform linux/amd64 --target "$target" --load \
+  --build-context binaries=/tmp/toy-payloads -t "toy-server:$target" workloads/server_binaries
+skopeo copy "docker-daemon:toy-server:$target" "oci:$stage/image:latest"
+case "$target" in
+  redis) set -- --cmd --bind "$address" ;;
+  memcached) set -- --cmd -l "$address" -t 1 ;;
+  *) set -- ;;
+esac
+python3 workloads/container_images/package_oci.py "$stage/image" "$stage/payload" --tag latest "$@"
+docker buildx build --build-context linux-payload="$stage/payload" \
+  --build-arg LINUX_EXECUTABLE=image-init --build-arg LINUX_MODE=container \
+  --build-arg TOY_IPV4="$ip" --build-arg LINUX_BIND="$address" -o "type=local,dest=$stage/efi" .
+```
+
+### Raw test fixtures
+
+SQLite recovery, SSH stream bridging and TLS probes use test-specific VM
+roles, injected keys or scripted startup. Keep those fixtures in their
+raw build contexts. For the SQLite transaction test, build from the repository root:
 
     docker buildx build --target test-image \
       --build-context linux-payload=/tmp/toy-payloads \
@@ -63,8 +94,7 @@ Docker target for tenant images; it requires diagnostics to be disabled.
 
 ### Redis
 
-Build with `LINUX_EXECUTABLE=redis-server` and set `LINUX_BIND` to the
-guest's LAN address. The startup arguments select port 8080, an 8 MiB Redis
+Use `target=redis` with the guest’s LAN address. The startup arguments select port 8080, an 8 MiB Redis
 data limit, and in-memory operation with snapshots and AOF disabled.
 
     python3 workloads/server_binaries/check-server.py redis "$R640"
@@ -84,9 +114,7 @@ the replacement pages. A range containing an unmapped page returns ENOMEM.
 
 The pinned HAProxy 3.3.6 ELF has no interpreter or shared-library dependency.
 The test configuration listens on port 8080 and uses the nginx upstream at
-192.168.1.9:8080. Build the upstream with `LINUX_EXECUTABLE=nginx` and its
-own `TOY_IPV4`. Build the proxy with `LINUX_EXECUTABLE=haproxy` and its
-own address. Both machines must be able to reach each other over IPv4.
+192.168.1.9:8080. Use `target=nginx` for the upstream and `target=haproxy` for the proxy, each with its own address. Both machines must be able to reach each other over IPv4.
 
     python3 workloads/server_binaries/check-transfer.py 192.168.1.9
     python3 workloads/server_binaries/check-transfer.py 192.168.1.253
@@ -132,7 +160,7 @@ can be collected from a diagnostic image built with `LINUX_DIAGNOSTIC=1`.
 
 | Executable | Mode | How to check the workload |
 |---|---|---|
-| `memcached` | Default, then `memcached-two` | Run `python3 workloads/server_binaries/check-memcached.py HOST` for each image. Client B must finish while A's receive queue is stalled, then A must receive all sixteen 32 KiB values. |
+| `memcached` | OCI target with `-t 1`, then `-t 2` | Run `python3 workloads/server_binaries/check-memcached.py HOST` for each image. Client B must finish while A's receive queue is stalled, then A must receive all sixteen 32 KiB values. |
 | `sqlite3` | `sqlite-contention` | Read `diagnostics/guest_status.py HOST --files --threads`. The reader must print `before=17`, report a locked database (SQLite code 5), then print `committed=42` and `ok` from the same process. |
 | `openssl` | `tls-server` | Boot on 192.168.1.9. The published OpenSSL CLI serves the 128 KiB fixture on port 8080 using `s_server -WWW`. |
 | `openssl` | `tls-client`, then `tls-client-wrong` | Boot on the other R640. Run `python3 workloads/server_binaries/check-tls.py HOST` for the first image and repeat with `--wrong-hostname` for the second. |

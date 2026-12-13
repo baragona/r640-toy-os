@@ -1024,7 +1024,7 @@ fn peer_wait_consumes_only_its_targeted_shutdown_signal() {
     use super::memory::{Ept, LinuxPages, PEER_MAILBOXES, STACK_TOP};
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: Ram = Ram::with_test_bank(&HIGH, super::memory::workload::FILES, &PEER_MAILBOXES);
-    Ept::new().init(&RAM, super::channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    Ept::new().init(&RAM, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
     let set = STACK_TOP - 512;
     let info = set + 16;
     assert!(RAM.write(set, &TERM_MASK.to_le_bytes()));
@@ -1163,7 +1163,7 @@ fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
     use super::memory::{Ept, LinuxPages, STACK_TOP};
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    Ept::new().init(&RAM, super::channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    Ept::new().init(&RAM, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
     let dst = STACK_TOP - 512;
     let mut group = Threads::new();
     let mut regs = Registers::new();

@@ -11,11 +11,15 @@ Build from the repository root. Use an output directory outside the build
 context. Set TOY_IPV4 to the guest IPv4 address in network byte order.
 
 ```sh
-docker buildx build -o type=local,dest=/tmp/r640-node workloads/node
-docker buildx build --build-context linux-payload=/tmp/r640-node \
-  --build-arg LINUX_EXECUTABLE=node --build-arg TOY_IPV4=0xc0a801fd \
-  -o type=local,dest=/tmp/r640-node-efi .
-cmp /tmp/r640-node/node /tmp/r640-node-efi/node
+stage=$(mktemp -d)
+docker buildx build --platform linux/amd64 --load -t toy-node:http workloads/node
+skopeo copy docker-daemon:toy-node:http "oci:$stage/image:latest"
+python3 workloads/container_images/package_oci.py "$stage/image" "$stage/payload" --tag latest
+docker buildx build --build-context linux-payload="$stage/payload" \
+  --build-arg LINUX_EXECUTABLE=image-init --build-arg LINUX_MODE=jit \
+  --build-arg TOY_IPV4=0xc0a801fd -o "type=local,dest=$stage/efi" .
+cmp "$stage/payload/image-init" "$stage/efi/image-init"
+
 ```
 
 After booting the EFI image, check the runtime version in the response headers,
@@ -33,10 +37,10 @@ worker and caps V8 old space at 12 MiB. This demo exercises the HTTP server
 and its startup path. General Node packages, asynchronous signal delivery,
 and native addons require separate compatibility work.
 
-The file server exposes the executable name and size for the runtime’s self-open during bootstrap. Reading the ELF through that descriptor returns EOPNOTSUPP.
+The [OCI image](../container_images/oci.md) supplies the executable, script, arguments and environment. The deployment opts into JIT memory with `LINUX_MODE=jit`.
 
 For a quick payload test on the arm64 development VM, run
-`sudo workloads/node/check-qemu.sh /tmp/r640-node/node`. It starts QEMU user
+`sudo workloads/node/check-qemu.sh "$stage/payload/image-init"`. It starts QEMU user
 mode as UID 65534 in a temporary filesystem and a private loopback network,
 forces V8 to optimize a function, verifies its result and optimization status,
 then checks the file, 404, runtime version and overlapping clients.
@@ -62,7 +66,7 @@ waits for peer vCPUs to exit before switching mappings. VPID is disabled and
 the PTEs are non-global, so re-entry discards stale guest translations. The monitor keeps
 ordinary heap, anonymous data, stacks and other guests outside this path.
 
-Diagnostic Node images run `jit-check.js` before starting the HTTP server.
+The dedicated diagnostic fixtures use the raw executable with built-in probe scripts. Export it with `docker buildx build --platform linux/amd64 -o type=local,dest=/tmp/r640-node workloads/node` and use `LINUX_EXECUTABLE=node` with that directory as the payload. These images run `jit-check.js` before starting the HTTP server.
 The optimization intrinsics are enabled only for that check. The diagnostic
 image on R640 DV768M2 reported `V8 optimized result: 42`; the HTTP checks
 then passed over WireGuard and the LAN.
@@ -81,7 +85,7 @@ The original PXE configuration was restored after the transfer.
 
 ### Measuring JIT page flips
 
-Build a `test-image` with the Node payload, `LINUX_DIAGNOSTIC=1` and
+Build a `test-image` with the raw diagnostic payload described above, `LINUX_DIAGNOSTIC=1` and
 `LINUX_MODE=jit-bench`. Once booted, run
 `python3 workloads/node/measure-jit.py ADDRESS`. Each of three HTTP requests
 forces V8 to optimize, execute and deoptimize a function 512 times. Every

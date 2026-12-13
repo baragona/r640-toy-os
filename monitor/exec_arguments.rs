@@ -210,7 +210,7 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     static HIGH: LinuxPages = LinuxPages::new();
     static SOURCE: Ram = Ram::with_linux_pages(&HIGH);
     static CHILD: Ram = Ram::new();
-    Ept::new().init(&SOURCE, super::channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    Ept::new().init(&SOURCE, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
     let base = boot::INITIAL_STACK_END - 256;
     assert!(SOURCE.user_range(base, 256, true));
     assert!(SOURCE.write(base, &[0; 256]));

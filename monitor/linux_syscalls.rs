@@ -1307,7 +1307,7 @@ mod tests {
         static BANK: MailboxBank = MailboxBank::new();
         static HIGH: LinuxPages = LinuxPages::new();
         static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::memory::workload::FILES, &BANK);
-        Ept::new().init(&MAPPED, Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+        Ept::new().init(&MAPPED, Role::Linux, crate::TEST_PROGRAM).unwrap();
         let endpoint = BANK.socket_endpoint(0).unwrap();
         let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
@@ -1506,7 +1506,7 @@ mod tests {
         static HIGH: LinuxPages = LinuxPages::new();
         static RAM: Ram = Ram::with_linux_pages(&HIGH);
         let mut ept = Ept::new();
-        ept.init(&RAM, Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+        ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
         let base = RAM.map_anonymous(2 * PAGE, 3).unwrap();
         let start = base + PAGE - 2;
         let mut out = [0xaa; 5];
@@ -1531,7 +1531,7 @@ mod tests {
         static HIGH: super::super::memory::LinuxPages = super::super::memory::LinuxPages::new();
         static MAPPED: Ram = Ram::with_linux_pages(&HIGH);
         Ept::new()
-            .init(&MAPPED, Role::Linux, include_bytes!(env!("LINUX_HTTPD")))
+            .init(&MAPPED, Role::Linux, crate::TEST_PROGRAM)
             .unwrap();
         let dst = STACK_TOP - 4096;
         let endpoint = PRIMARY_MAILBOXES.socket_endpoint(0).unwrap();

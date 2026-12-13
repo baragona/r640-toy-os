@@ -303,7 +303,8 @@ const BANK_BASE: usize = if super::channel::WORKER_VMS != 0 || super::channel::C
 const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
-pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node");
+pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node")
+    || matches!(env!("LINUX_MODE").as_bytes(), b"jit");
 pub const LINUX_END: usize = if shim_syscalls::LARGE_PREFORK {
     assert!(super::channel::PREFORK || super::channel::PRIVATE_ETHERNET);
     if shim_syscalls::WORKER_POOL_768 { 768 << 20 } else if shim_syscalls::WORKER_POOL_512 { 512 << 20 } else if shim_syscalls::WORKER_POOL_384 { 384 << 20 } else { 448 << 20 }
@@ -311,7 +312,7 @@ pub const LINUX_END: usize = if shim_syscalls::LARGE_PREFORK {
     || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
     // The second image has its own interpreter and imports, even when the primary is Redis.
     128 << 20
-} else if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
+} else if super::channel::CONTAINER_PROCESS || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
     64 << 20
 } else if LIBRARY_BYTES == 0 {
     32 << 20
@@ -1644,7 +1645,7 @@ impl Ept {
                 let end = ram.heap_end();
                 if heap < end {
                     self.map(ram, heap, end, Perms::Write)?;
-                    if interpreter.is_some() {
+                    if interpreter.is_some() || (FILE_BANKS != 0 && !ram.image_files().is_empty()) {
                         let views = &ram.high()?.3;
                         for bank in heap / STACK_TOP..end.div_ceil(STACK_TOP) {
                             let data = views.data.get(bank)?;

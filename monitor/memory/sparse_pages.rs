@@ -351,7 +351,7 @@ fn sparse_commit_uses_only_the_private_heap() {
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
     RAM.set_heap_budget(HeapBudget::pages(4).unwrap());
     let mut ept = Ept::new();
-    ept.init(&RAM, Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
     let base = RAM.reserve_address_space(START, 32 << 30).unwrap();
     let addr = base + PAGE;
     let floor = RAM.program_break(0);
@@ -427,7 +427,7 @@ fn sparse_commit_budget_is_reusable() {
     let mut data = [0; 4];
     // Leave spare heap pages so only the run budget limits these commitments.
     RAM.set_heap_budget(HeapBudget::pages((RUNS + 16) as u32).unwrap());
-    ept.init(&RAM, Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
     let region = RAM.reserve_address_space(START, (RUNS + 1) * PAGE).unwrap();
     for i in 0..RUNS {
         RAM.change_anonymous(region + i * PAGE, PAGE, Some(3)).unwrap();
@@ -453,7 +453,7 @@ fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
     RAM.set_heap_budget(HeapBudget::pages(5).unwrap());
     let mut ept = Ept::new();
-    ept.init(&RAM, Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
     if !RAM.has_file_views() { return; }
     let size = 512 << 20;
     let base = RAM.reserve_address_space(START, size).unwrap();
@@ -526,7 +526,7 @@ fn sparse_unmap_returns_table_frames_to_the_private_heap() {
     // still owns its path even when its leaf entry looks empty.
     RAM.set_heap_budget(HeapBudget::pages(5).unwrap());
     let mut ept = Ept::new();
-    ept.init(&RAM, Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
     for i in 0..3 {
         let a = RAM.reserve_address_space(START + (i << 30), 2 * PAGE).unwrap();
         let b = a + PAGE;

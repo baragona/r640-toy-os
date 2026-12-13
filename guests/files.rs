@@ -13,13 +13,16 @@ const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else {
 // Inode metadata lives on the service stack. A mounted database used 188
 // named files and four anonymous ones before most application tables existed.
 const MOUNTED_FILES: usize = 192;
-const TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
+const IMAGE_TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
     if crate::link::channel::LARGE_KERNEL_STACK { 2 * MOUNTED_FILES } else { MOUNTED_FILES }
 } else if crate::link::channel::CORE_THREADS > 1 {
     // Two overlapping Passenger worker handshakes, each with 72 temporary files.
     144
 } else if crate::link::channel::PREFORK || crate::link::channel::CONTAINER_PROCESS { 24 }
 else { 0 };
+// File-operation tests need temporary files even for a read-only guest.
+// Keep the image quotas unchanged for ELF layout and mapping checks.
+const TEMP_FILES: usize = if cfg!(test) && IMAGE_TEMP_FILES == 0 { 24 } else { IMAGE_TEMP_FILES };
 #[allow(dead_code)]
 mod package { include!(env!("WORKLOAD_FILES")); }
 // The builder passes a mount only to its owning service kernel.
@@ -42,7 +45,8 @@ pub(crate) const TEMP_BLOCKS: usize = match usize::from_str_radix(env!("CONTAINE
     Err(_) => panic!("invalid tmpfs quota"),
 };
 #[cfg(not(large_tmpfs))]
-pub(crate) const TEMP_BLOCKS: usize = if crate::link::channel::CORE_THREADS > 1 { 192 } else if TEMP_FILES == 0 { 0 } else { 64 };
+pub(crate) const TEMP_BLOCKS: usize = if crate::link::channel::CORE_THREADS > 1 { 192 } else if IMAGE_TEMP_FILES == 0 { 0 } else { 64 };
+const BACKING_BLOCKS: usize = if cfg!(test) && TEMP_BLOCKS == 0 { 64 } else { TEMP_BLOCKS };
 const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
     || matches!(option_env!("LINUX_SQLITE_FILE"), Some(flag) if matches!(flag.as_bytes(), b"1"));
 const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
@@ -55,7 +59,7 @@ pub(crate) type FileBacking<T> = &'static T;
 pub(crate) type FileBacking<T> = Box<T>;
 
 struct WritableStorage {
-    blocks: FileBacking<temporary_file::Storage<TEMP_BLOCKS>>,
+    blocks: FileBacking<temporary_file::Storage<BACKING_BLOCKS>>,
     databases: FileBacking<[DatabaseFile; 2]>,
 }
 impl WritableStorage {
@@ -332,7 +336,7 @@ pub struct Files {
     process: usize,
     pipes: [named_pipe::NamedPipe; NAMED_PIPES],
     temporary: [temporary_file::TemporaryFile; TEMP_FILES],
-    blocks: temporary_file::Blocks<TEMP_BLOCKS>,
+    blocks: temporary_file::Blocks<BACKING_BLOCKS>,
     // umask affects the mode returned by stat. It never authorizes file access.
     masks: [u32; PROCESS_TABLES],
     directories: [&'static [u8]; PROCESS_TABLES],
