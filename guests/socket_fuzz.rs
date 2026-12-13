@@ -1011,6 +1011,18 @@ fn socket_packets_and_ethernet_frames() {
     let mut reply = [0; 8 + abi::LIMIT];
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
+    // One active endpoint should not wait one service poll per idle slot.
+    let caller = Endpoint {
+        outbound: Direction::SocketCall,
+        own: &link::SOCKET_CALL[0],
+        peer: &link::SOCKET_RETURN[0],
+    };
+    let ioctl = [abi::IOCTL, 1, u64::MAX, 0].into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+    assert!(caller.send(&ioctl));
+    service.poll(&mut output);
+    service.poll(&mut output);
+    assert_eq!(caller.receive(&mut reply), Received::Message(8));
+    assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -25);
     spawn_can_redirect_a_stream_socket_to_standard_output();
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
     assert_eq!(request(&mut service, 0, [abi::IOCTL, 1, u64::MAX, 0], &[]).0, -25);

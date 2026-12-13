@@ -734,8 +734,16 @@ impl<'a> Sockets<'a> {
             }
             return None;
         }
-        self.slot = (self.slot + 1) % SOCKET_ENDPOINTS;
-        if self.slot == 0 || self.waiting[self.slot].is_some() { self.sync_process_descriptors()?; }
+        // Charge network housekeeping once per scan, not once per empty
+        // mailbox. Visit parked requests in order for cancellation and expiry.
+        let start = self.slot;
+        loop {
+            self.slot = (self.slot + 1) % SOCKET_ENDPOINTS;
+            let parked = self.waiting[self.slot].is_some();
+            if self.slot == 0 || parked { self.sync_process_descriptors()?; }
+            if parked || Link::socket_endpoint(self.slot).unread() { break; }
+            if self.slot == start { return None; }
+        }
         if let Some((header, len)) = self.waiting[self.slot] {
             let expired = matches!(word(&header, 0), Some(POLL | EPOLL_PWAIT | SELECT))
                 && word(&header, 3).is_some_and(|deadline| self.deadline_reached(deadline));
