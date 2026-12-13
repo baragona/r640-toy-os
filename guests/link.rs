@@ -5,16 +5,46 @@
 pub(crate) mod channel;
 use channel::{Direction, Endpoint, Page, MAX_FRAME};
 
-// Store the entries themselves in the upper region. Path bytes stay in
-// the ordinary read-only segment. No runtime allocation or relocation.
+// Use spare index space for path bytes at link time, leaving more room
+// below the kernel entry point for the service stack and its guard page.
 #[cfg(kernel_index)]
-#[link_section = ".image_index"]
-pub(crate) static IMAGE_INDEX: [(&str, u64); crate::files::package::PACKAGE_META.len()] = {
-    const FILES: &[(&str, u64)] = crate::files::package::PACKAGE_META;
-    let mut entries = [("", 0); FILES.len()];
-    entries.copy_from_slice(FILES);
-    entries
-};
+mod index {
+    use crate::files::package::PACKAGE_META as FILES;
+    const BYTES: usize = super::channel::index_path_bytes(FILES);
+
+    #[link_section = ".image_index"]
+    static PATHS: [u8; BYTES] = {
+        let mut bytes = [0; BYTES];
+        let mut rest = bytes.as_mut_slice();
+        let mut i = 0;
+        while !rest.is_empty() {
+            let path = FILES[i].0.as_bytes();
+            let (dest, tail) = rest.split_at_mut(path.len());
+            dest.copy_from_slice(path);
+            rest = tail;
+            i += 1;
+        }
+        bytes
+    };
+
+    #[link_section = ".image_index"]
+    pub(crate) static IMAGE_INDEX: [(&str, u64); FILES.len()] = {
+        let mut entries = [("", 0); FILES.len()];
+        entries.copy_from_slice(FILES);
+        let mut rest = PATHS.as_slice();
+        let mut i = 0;
+        while !rest.is_empty() {
+            let (path, tail) = rest.split_at(entries[i].0.len());
+            let Ok(name) = core::str::from_utf8(path) else { panic!("invalid packaged path") };
+            entries[i].0 = name;
+            rest = tail;
+            i += 1;
+        }
+        entries
+    };
+}
+#[cfg(kernel_index)]
+pub(crate) use index::IMAGE_INDEX;
 
 // Private zero-filled database and rollback journal in the kernel guest.
 #[cfg(role = "kernel")]

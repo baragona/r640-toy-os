@@ -99,10 +99,24 @@ pub const fn primary_worker(worker: usize) -> bool {
 // storage directory and tail table. Only the library segment maps it.
 pub const KERNEL_LIBRARY_BASE: usize = 0xa000;
 // Leave room for the service startup frame, nested calls and a guard below the stack.
-pub const MIN_KERNEL_STACK_BYTES: usize = 408 * 1024;
+pub const MIN_KERNEL_STACK_BYTES: usize = 440 * 1024;
 // With the stack below the entry point, the pages above the grant window
 // are free for the service's read-only array of file names and lengths.
 pub const KERNEL_INDEX_BASE: usize = 0x1c4000;
+
+// Pack whole paths into the space left after the fixed-size index entries.
+// The guest linker independently checks the end of this read-only segment.
+pub const fn index_path_bytes(files: &[(&str, u64)]) -> usize {
+    let capacity = ((2usize << 20) - KERNEL_INDEX_BASE).saturating_sub(core::mem::size_of_val(files));
+    let mut used = 0;
+    let mut i = 0;
+    while i < files.len() && used + files[i].0.len() <= capacity {
+        used += files[i].0.len();
+        i += 1;
+    }
+    used
+}
+
 pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0;
 const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { SERVICE_WORKERS + PRIMARY_CHILDREN };
