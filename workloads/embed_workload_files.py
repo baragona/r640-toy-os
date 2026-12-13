@@ -35,13 +35,11 @@ if image_request or needs_interpreter(program) or os.environ.get("LINUX_EXEC_CHI
     arguments = root / (program.name + ".argv")
     if arguments.exists():
         args = arguments.read_bytes().splitlines()
-        if (not image_request and len(args) > 16) or any(b"\0" in arg for arg in args):
-            raise ValueError("invalid workload arguments")
     envfile = root / (program.name + ".env")
     if envfile.exists():
         environment = envfile.read_bytes().splitlines()
         names = [item.partition(b"=")[0] for item in environment]
-        if ((not image_request and len(environment) + len(args) > 21) or len(names) != len(set(names))
+        if (len(names) != len(set(names))
                 or any(not key or b"=" not in item or b"\0" in item
                        for key, item in zip(names, environment))):
             raise ValueError("invalid workload environment")
@@ -50,14 +48,27 @@ if image_request or needs_interpreter(program) or os.environ.get("LINUX_EXEC_CHI
         if not guest.startswith("/") or pathlib.Path(source).name != source:
             raise ValueError(line)
         rows.append((guest, str(root / source)))
-def launch_request(command, environment, executable):
-    items = command + environment
-    if not command or not command[0] or len(items) > EXEC_POINTERS or any(b"\0" in item for item in items):
+
+
+def stack_strings(items, extra_bytes=0):
+    if len(items) > EXEC_POINTERS or any(b"\0" in item for item in items):
         raise ValueError("invalid container launch arguments")
     strings = b"".join(item + b"\0" for item in items)
-    if len(strings) + len(executable.encode()) + 1 > 8192 - 1024:
+    if len(strings) + extra_bytes > 8192 - 1024:
         raise ValueError("container launch arguments exceed the initial stack")
+    return strings
+
+
+def launch_request(command, environment, executable):
+    if not command or not command[0]:
+        raise ValueError("invalid container launch arguments")
+    strings = stack_strings(command + environment, len(executable.encode()) + 1)
     return bytes([len(command), len(environment)]) + strings
+
+
+if not image_request:
+    # Primary startup uses argv[0] for AT_EXECFN instead of another copy.
+    stack_strings(args + environment)
 
 
 request_path = os.environ.get("CONTAINER_EXEC_REQUEST")

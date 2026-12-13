@@ -9,7 +9,7 @@ import unittest
 
 
 class LaunchPacket(unittest.TestCase):
-    def package(self, args, env):
+    def package(self, args, env, primary=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "files.list").write_text("/bin/tool tool\n")
@@ -17,12 +17,21 @@ class LaunchPacket(unittest.TestCase):
             (root / "tool.argv").write_text("\n".join(args))
             (root / "tool.env").write_text("\n".join(env))
             packet = root / "launch"
+            settings = {"LINUX_EXEC_CHILD": "/bin/sh"} if primary else {"IMAGE_LAUNCH_REQUEST": str(packet)}
             subprocess.run(
                 [sys.executable, Path(__file__).with_name("embed_workload_files.py"),
                  root, root / "image.rs", "tool"],
-                env={"IMAGE_LAUNCH_REQUEST": str(packet), "PATH": os.environ["PATH"]},
+                env={**settings, "PATH": os.environ["PATH"]},
                 check=True, capture_output=True)
-            return packet.read_bytes()
+            return (root / "image.rs" if primary else packet).read_bytes()
+
+    def test_primary_uses_the_same_pointer_and_string_storage(self):
+        args = ["tool"] + ["arg"] * 44
+        env = [f"K{i}=x" for i in range(19)]
+        self.assertIn(b"pub const ARGS", self.package(args, env, primary=True))
+        for invalid in (args + ["extra"], ["tool", "x" * 7168]):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.package(invalid, env, primary=True)
 
     def test_arguments_and_environment_share_the_stack_pointer_budget(self):
         args = ["tool"] + [f"file{i}" for i in range(54)]
