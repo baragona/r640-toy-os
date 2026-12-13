@@ -3,7 +3,7 @@ FROM scratch AS loopback-payload
 FROM scratch AS second-payload
 FROM scratch AS peer-payload
 FROM scratch AS linux-payload
-FROM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS build
+FROM --platform=$BUILDPLATFORM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS http-build
 RUN rustup component add clippy && rustup target add x86_64-unknown-uefi x86_64-unknown-none x86_64-unknown-linux-musl
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -11,6 +11,12 @@ COPY src ./src
 COPY workloads ./workloads
 COPY linux_compat ./linux_compat
 RUN workloads/musl_http_server/build_musl_http_server.sh /tmp/linux
+
+FROM scratch AS musl-http
+COPY --from=http-build /tmp/linux/httpd /httpd
+ENTRYPOINT ["/httpd"]
+
+FROM http-build AS build
 COPY ipc ./ipc
 COPY guests ./guests
 COPY monitor ./monitor

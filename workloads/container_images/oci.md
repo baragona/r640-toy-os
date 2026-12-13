@@ -4,11 +4,13 @@ OCI is the preferred distribution format for containers and application VMs.
 Keep the application filesystem, Entrypoint, Cmd, Env and WorkingDir in the
 image. Keep network bindings, resource grants and startup order in deployment
 configuration. The generated `files.list` and `image-init` are build artifacts.
-Keep raw binaries for the built-in HTTP demo and probes that depend on
+The default EFI embeds the HTTP binary directly so it can build without
+an importer. Keep raw binaries for probes that depend on
 special VM roles, injected test material or instrumentation.
 
 | Recipe | Deployment setting |
 | --- | --- |
+| [Static HTTP demo](../musl_http_server/) | Build the root Dockerfile target `musl-http` for port 8080 |
 | [Ubuntu grep, sed and mawk](../ubuntu_binaries/README.md) | Default application profile |
 | [CPython HTTP](../python/README.md) | `LINUX_MODE=threaded` |
 | [Node HTTP](../node/README.md) | `LINUX_MODE=jit` for V8 code pages |
@@ -50,6 +52,19 @@ docker buildx build --build-context linux-payload="$stage/payload" \
 The primary's reserved exec slot defaults to the packaged executable.
 Set LINUX_EXEC_CHILD explicitly for a different helper. Service addresses
 and resource grants remain deployment settings.
+
+To package the static HTTP demo as a standalone application VM, run from
+the repository root with a fresh staging directory.
+
+```sh
+stage=$(mktemp -d)
+docker buildx build --platform linux/amd64 --target musl-http --load -t toy-http:local .
+skopeo copy docker-daemon:toy-http:local "oci:$stage/image:latest"
+python3 workloads/container_images/package_oci.py "$stage/image" "$stage/payload" --tag latest
+docker buildx build --build-context linux-payload="$stage/payload" \
+  --build-arg LINUX_MODE=container --build-arg LINUX_EXECUTABLE=image-init \
+  --target production -o type=local,dest="$stage/efi" .
+```
 
 For a writable directory in the primary container, set
 `WORKLOAD_TMPFS_PATH=/data`. Its metadata shares the service stack.
