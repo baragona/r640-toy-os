@@ -100,8 +100,10 @@ impl Ept {
             if base < ram.limit() {
                 expected = self.ram[bank].0.as_ptr() as u64 | 7;
             }
-            let shared = ram.shared().filter(|_| base == STACK_TOP && role.linux_abi());
-            if let Some(mappings) = shared { expected = mappings.table.0.as_ptr() as u64 | 7; }
+            let window = ram.shared_range();
+            let shared = ram.shared().filter(|_| window.contains(&base) && role.linux_abi());
+            let shared_table = || (base - window.start) / STACK_TOP;
+            if let Some(mappings) = shared { expected = mappings.tables[shared_table()].0.as_ptr() as u64 | 7; }
             let heap = ram.4.load(Relaxed);
             let file_bank = views.is_some()
                 && base % LINUX_END >= heap / STACK_TOP * STACK_TOP
@@ -168,7 +170,7 @@ impl Ept {
                     }
                 }
                 if let Some(mappings) = shared {
-                    let leaf = mappings.table.0[i].get().bits();
+                    let leaf = mappings.tables[shared_table()].0[i].get().bits();
                     let rights = ram.1[gpa / PAGE].load(Relaxed);
                     assert!(matches!(rights, 0 | 1 | 3));
                     let expected = if rights == 0 { 0 } else {

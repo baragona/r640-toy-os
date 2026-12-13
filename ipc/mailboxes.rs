@@ -647,7 +647,8 @@ impl PackageTable<'_> {
 
 // File mappings use the first pages of a mounted tmpfs. Only the monitor
 // updates reference counts. Spread them over the existing control pages.
-pub const FILE_PAGES: usize = budget(option_env!("SHARED_FILE_PAGES"), 0, 512);
+pub const SHARED_PAGES: usize = budget(option_env!("SHARED_MEMORY_PAGES"), 8, 4096);
+pub const FILE_PAGES: usize = budget(option_env!("SHARED_FILE_PAGES"), 0, 4096);
 const FILE_REFS: usize = FILE_PAGES.div_ceil(SOCKET_ENDPOINTS);
 #[repr(C, align(4096))]
 pub struct Page {

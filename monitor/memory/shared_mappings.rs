@@ -14,7 +14,9 @@ use super::super::channel;
 use core::sync::atomic::{AtomicBool, AtomicU16};
 
 pub(super) const ENABLED: bool = channel::PREFORK || channel::PEER_FORK || channel::FILE_PAGES != 0;
-const SLOTS: usize = channel::budget(option_env!("SHARED_MEMORY_PAGES"), 8, STACK_TOP / PAGE);
+const SLOTS: usize = channel::SHARED_PAGES;
+const PAGES_PER_TABLE: usize = STACK_TOP / PAGE;
+pub(super) const TABLES: usize = SLOTS.div_ceil(PAGES_PER_TABLE);
 const FRAMES: usize = if ENABLED { SLOTS * super::MEMORY_BANKS } else { 0 };
 const _: () = assert!(FRAMES + channel::FILE_PAGES <= u16::MAX as usize && super::MEMORY_BANKS <= u8::MAX as usize);
 
@@ -40,7 +42,7 @@ fn references(ram: &Ram, index: usize) -> &AtomicU16 {
 }
 
 pub(super) struct Mappings {
-    pub table: LeafTable,
+    pub tables: [LeafTable; TABLES],
     // Zero means absent. Live values are one-based frame indexes.
     frames: [AtomicU16; SLOTS],
     // A read-only file grant stays read-only through PROT_NONE and fork.
@@ -49,7 +51,7 @@ pub(super) struct Mappings {
 impl Mappings {
     pub const fn empty() -> Self {
         Self {
-            table: LeafTable::empty(),
+            tables: [const { LeafTable::empty() }; TABLES],
             frames: [const { AtomicU16::new(0) }; SLOTS],
             read_only: [const { AtomicBool::new(false) }; SLOTS],
         }
@@ -58,7 +60,7 @@ impl Mappings {
         usize::from(self.frames.get(slot)?.load(Acquire)).checked_sub(1)
     }
     pub fn bytes(&self, ram: &Ram, addr: usize, len: usize) -> Option<&'static [AtomicU8]> {
-        let offset = addr.checked_sub(STACK_TOP)?;
+        let offset = addr.checked_sub(ram.shared_range().start)?;
         let slot = offset / PAGE;
         let frame = self.frame(slot)?;
         // A slice may span pages only when every page is still mapped to
@@ -70,13 +72,13 @@ impl Mappings {
         data.get(start..start.checked_add(len)?)
     }
     fn protect(&self, ram: &Ram, slot: usize, prot: u8) {
-        let page = STACK_TOP + slot * PAGE;
+        let page = ram.shared_range().start + slot * PAGE;
         let pte = match prot { 1 => GuestPage::Read, 3 => GuestPage::Write, _ => GuestPage::Absent };
         let leaf = match (self.bytes(ram, page, PAGE), prot) {
             (Some(bytes), 1 | 3) => OwnedPage::shared_data(&Frame(bytes), prot == 3),
             _ => EptLeaf::EMPTY,
         };
-        self.table.0[slot].set(leaf);
+        self.tables[slot / PAGES_PER_TABLE].0[slot % PAGES_PER_TABLE].set(leaf);
         ram.word(super::guest_pte_address(page), pte.encode(page));
         ram.1[page / PAGE].store(prot, Relaxed);
         ram.mapping_changed();
@@ -102,7 +104,7 @@ impl Mappings {
             if let Some(frame) = self.frame(slot) {
                 // Both tasks are stopped, and the source mapping holds a reference.
                 references(ram, frame).fetch_add(1, AcqRel);
-                target.install(child, slot, frame, ram.1[STACK_TOP / PAGE + slot].load(Relaxed), self.read_only[slot].load(Relaxed));
+                target.install(child, slot, frame, ram.1[ram.shared_range().start / PAGE + slot].load(Relaxed), self.read_only[slot].load(Relaxed));
             }
         }
     }
@@ -123,7 +125,7 @@ impl Mappings {
             references(ram, frame).fetch_add(1, AcqRel);
             self.install(ram, slot + i, frame, prot, prot == 1);
         }
-        Ok(STACK_TOP + slot * PAGE)
+        Ok(ram.shared_range().start + slot * PAGE)
     }
     pub fn allocate(&self, ram: &Ram, len: usize, prot: u64) -> Result<usize, i32> {
         if len == 0 || !matches!(prot, 0 | 1 | 3) { return Err(22); }
@@ -141,13 +143,13 @@ impl Mappings {
                 for byte in &DATA.0[base + i] { byte.store(0, Relaxed); }
                 self.install(ram, slot + i, base + i, prot as u8, false);
             }
-            return Ok(STACK_TOP + slot * PAGE);
+            return Ok(ram.shared_range().start + slot * PAGE);
         }
         Err(12)
     }
     pub fn change(&self, ram: &Ram, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
         if addr % PAGE != 0 || len == 0 || !matches!(prot, None | Some(0 | 1 | 3)) { return Err(22); }
-        let slot = (addr - STACK_TOP) / PAGE;
+        let slot = (addr - ram.shared_range().start) / PAGE;
         let range = slot..slot + len.div_ceil(PAGE);
         if range.end > SLOTS || range.clone().any(|i| self.frame(i).is_none()) { return Err(12); }
         if prot == Some(3) && range.clone().any(|i| self.read_only[i].load(Relaxed)) { return Err(13); }

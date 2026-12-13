@@ -728,7 +728,10 @@ impl Ram {
             let start = addr - HIGH_BASE;
             return self.10.wait(|grant| (*grant)?.data.get(start..start.checked_add(len)?));
         }
-        if (STACK_TOP..HIGH_BASE).contains(&addr) && !self.low_elf() { return self.shared()?.bytes(self, addr, len); }
+        let window = self.shared_range();
+        if window.contains(&addr) { return self.shared()?.bytes(self, addr, len); }
+        if addr < window.start && addr.checked_add(len)? > window.start { return None; }
+        if (STACK_TOP..HIGH_BASE).contains(&addr) && !self.low_elf() { return None; }
         let (backing, start) = if addr < STACK_TOP {
             (&self.0[..], addr)
         } else {
@@ -760,7 +763,7 @@ impl Ram {
         // each VM's own supervisor structures, resource grants and EPT pointers.
         let pages = (LINUX_USER_START..super::channel::BASE).step_by(PAGE)
             .chain((STACK_TOP - LINUX_STACK_BYTES..STACK_TOP).step_by(PAGE))
-            .chain(((if self.low_elf() { BANK_BASE } else { HIGH_BASE })..self.user_memory_end()).step_by(PAGE));
+            .chain(((if self.low_elf() { BANK_BASE } else { HIGH_BASE })..self.private_end()).step_by(PAGE));
         for addr in pages {
             let index = addr / PAGE;
             let flags = self.1[index].load(Relaxed);
@@ -811,8 +814,20 @@ impl Ram {
         let limit = if HIGH_TRAP_STACKS { self.extra_stacks().start } else { self.limit() };
         if shim_syscalls::WORKER_POOL_768 { limit.min(shim_paging::UPPER_LEAF_BASE) } else { limit }
     }
+    // One table fits in the gap below fixed-address executables. Larger
+    // windows occupy whole banks below the supervisor reservations instead.
+    fn shared_range(&self) -> core::ops::Range<usize> {
+        if self.shared().is_none() { return 0..0; }
+        if shared_mappings::TABLES == 1 { return STACK_TOP..HIGH_BASE; }
+        let end = self.user_memory_end() / STACK_TOP * STACK_TOP;
+        end.saturating_sub(shared_mappings::TABLES * STACK_TOP)..end
+    }
+    fn private_end(&self) -> usize {
+        let window = self.shared_range();
+        if window.end > HIGH_BASE { window.start } else { self.user_memory_end() }
+    }
     fn heap_end(&self) -> usize {
-        self.4.load(Relaxed).saturating_add(self.7.load(Relaxed)).min(self.user_memory_end())
+        self.4.load(Relaxed).saturating_add(self.7.load(Relaxed)).min(self.private_end())
     }
     // The heap belongs to this process. EPT grants RW/NX only to its bounded
     // backing. Guest PTEs control presence. VPID and global pages are disabled,
@@ -1027,7 +1042,7 @@ impl Ram {
         Ok(())
     }
     pub fn change_anonymous(&self, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
-        if (STACK_TOP..HIGH_BASE).contains(&addr) { return self.shared().ok_or(12)?.change(self, addr, len, prot); }
+        if self.shared_range().contains(&addr) { return self.shared().ok_or(12)?.change(self, addr, len, prot); }
         if addr >= sparse_pages::START { return self.11.wait(|s| s.change(self, addr, len, prot)); }
         self.update_anonymous(addr, len, prot, false)
     }
@@ -1210,7 +1225,7 @@ pub struct Ept {
     #[cfg(test)]
     views: Option<&'static FileViews>,
     #[cfg(test)]
-    shared_bank: Option<&'static shared_mappings::Mappings>,
+    shared_bank: Option<(usize, &'static shared_mappings::Mappings)>,
 }
 const RESTORABLE: u8 = 128; // Private writable data temporarily made read-only.
 const IMMUTABLE: u8 = 64; // Only on anonymous-backed package mappings.
@@ -1370,9 +1385,13 @@ impl Ept {
             self.low_directory.link_leaves(n, &self.ram[n]);
         }
         if let Some(mappings) = ram.shared().filter(|_| role.linux_abi()) {
-            self.low_directory.link_leaves(1, &mappings.table);
+            let window = ram.shared_range();
+            if window.start < STACK_TOP || window.len() != mappings.tables.len() * STACK_TOP { return None; }
+            for (i, table) in mappings.tables.iter().enumerate() {
+                self.low_directory.link_leaves(window.start / STACK_TOP + i, table);
+            }
             #[cfg(test)]
-            { self.shared_bank = Some(mappings); }
+            { self.shared_bank = Some((window.start, mappings)); }
         }
         // Guest CR3, PDPT and PD. Pre-set accessed/dirty bits so the processor
         // need not write the read-only stage-one tables. EPT sets final rights.
@@ -1560,7 +1579,7 @@ impl Ept {
                     }
                 } else if addr < (if role.linux_abi() { LINUX_USER_START } else { ENTRY })
                     || (end > super::channel::BASE
-                        && !kernel_files && !temp_blocks && !(role.linux_abi() && end <= ram.user_memory_end()
+                        && !kernel_files && !temp_blocks && !(role.linux_abi() && end <= ram.private_end()
                             && (addr >= HIGH_BASE || ram.low_elf() && addr >= boot::INITIAL_STACK_END)))
                 {
                     return None;
@@ -1617,6 +1636,7 @@ impl Ept {
         if role.linux_abi() {
             if ram.high().is_some() {
                 let heap = image_end.max(HIGH_BASE).next_multiple_of(PAGE);
+                if heap > ram.private_end() { return None; }
                 ram.4.store(heap, Relaxed);
                 ram.5.store(heap, Relaxed);
                 let end = ram.heap_end();
@@ -1723,8 +1743,10 @@ impl Ept {
         if let Some(table) = self.storage.and_then(|grant| grant.table(gpa / STACK_TOP)) {
             return u64::from(table[gpa % STACK_TOP / PAGE * 8].load(Relaxed) & 7);
         }
-        if let Some(mappings) = self.shared_bank.filter(|_| (STACK_TOP..HIGH_BASE).contains(&gpa)) {
-            return mappings.table.0[(gpa - STACK_TOP) / PAGE].get().bits() & 7;
+        if let Some((start, mappings)) = self.shared_bank {
+            if let Some(table) = gpa.checked_sub(start).and_then(|off| mappings.tables.get(off / STACK_TOP)) {
+                return table.0[gpa % STACK_TOP / PAGE].get().bits() & 7;
+            }
         }
         if let Some(views) = self.views {
             let bank = gpa / STACK_TOP;

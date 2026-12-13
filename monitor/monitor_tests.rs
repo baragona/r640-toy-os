@@ -1398,7 +1398,7 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
     let mut child = Ept::new();
     parent.init(&SOURCE, source_role, elf).unwrap();
     child.init(&CHILD, child_role, elf).unwrap();
-    let pages = channel::budget(option_env!("SHARED_MEMORY_PAGES"), 8, STACK_TOP / PAGE);
+    let pages = channel::SHARED_PAGES;
     assert_eq!(SOURCE.map_shared(usize::MAX, 3), Err(12));
     assert_eq!(SOURCE.map_shared(PAGE, 7), Err(22));
     if pages >= 3 {
@@ -1681,7 +1681,8 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     static CLIENT: Ram = Ram::with_test_bank(&HIGH, peer::FILES, &BANK);
     static OTHER: MailboxBank = MailboxBank::new();
     static FOREIGN: Ram = Ram::with_test_bank(&HIGH, peer::FILES, &OTHER);
-    SERVICE.reserve_storage("4", |size| {
+    let storage_mib = (channel::FILE_PAGES / 256 + 1).max(4);
+    SERVICE.reserve_storage(&storage_mib.to_string(), |size| {
         let data = Box::leak((0..size+PAGE).map(|_| AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
         let start = data.as_ptr().align_offset(PAGE);
         data.get_mut(start..start+size)
@@ -1758,4 +1759,23 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     ept.check_isolation(&CLIENT, Role::PeerProcess);
     CLIENT.release_shared();
     assert_eq!(refs.load(Acquire), 0);
+    // Keep a small mapping live so the file crosses a leaf-table boundary.
+    if channel::SHARED_PAGES > 2 * STACK_TOP / PAGE && channel::FILE_PAGES >= STACK_TOP / PAGE {
+        let small = CLIENT.map_shared(PAGE, 3).unwrap();
+        let first = usize::try_from(map(0, STACK_TOP as u64, 3)).unwrap();
+        let second = usize::try_from(map(0, STACK_TOP as u64, 1)).unwrap();
+        assert_eq!(first, small + PAGE);
+        assert_eq!(second, first + STACK_TOP);
+        let offset = STACK_TOP - PAGE - 1;
+        assert!(CLIENT.write(first + offset, b"xy"));
+        assert!(CLIENT.read(second + offset, &mut data));
+        assert_eq!(&data, b"xy");
+        assert!(!CLIENT.user_range(second + offset, 2, true));
+        CLIENT.change_anonymous(first, STACK_TOP, None).unwrap();
+        assert_eq!(ept.permissions(first + offset + 1), 0);
+        assert_eq!(ept.permissions(second + offset + 1), 1);
+        ept.check_isolation(&CLIENT, Role::PeerProcess);
+        CLIENT.release_shared();
+        assert_eq!(refs.load(Acquire), 0);
+    }
 }
