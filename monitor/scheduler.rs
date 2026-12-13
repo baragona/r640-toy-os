@@ -396,10 +396,18 @@ fn run_core(
                 if ms != last_tick { last_tick = ms; service_timers(ms); }
             }
         }
-        let ready = super::runqueue::eligible(&QUEUE_BASES, QUEUE_SLOTS, |vm, id| {
-            if vm == MANAGER_BANK { return core == 0 && !BELLS.is_sleeping(id); }
-            affinity(id) & (1 << core) != 0 && (ADMISSION[id].retiring() || (ADMISSION[id].runnable() && !BELLS.is_sleeping(id)))
-        });
+        let ready = super::runqueue::eligible(
+            &QUEUE_BASES,
+            QUEUE_SLOTS,
+            |vm| {
+                if vm == MANAGER_BANK { return core == 0; }
+                PLACEMENT[vm].load(core::sync::atomic::Ordering::Acquire) as usize & (1 << core) != 0
+            },
+            |vm, id| {
+                if vm == MANAGER_BANK { return !BELLS.is_sleeping(id); }
+                ADMISSION[id].retiring() || (ADMISSION[id].runnable() && !BELLS.is_sleeping(id))
+            },
+        );
         if let Some(turn) = RUN_QUEUE.claim(ready, cursor) {
             let banked = turn.id();
             cursor = banked + 1;

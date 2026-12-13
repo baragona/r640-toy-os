@@ -66,9 +66,18 @@ impl<const WORDS: usize> RunQueue<WORDS> {
 /// Filter VM-local queue words using the corresponding global vCPU IDs.
 /// A bank may begin at any ID, including one beyond the first machine word.
 pub fn eligible<const N: usize>(
-    bases: &[usize; N], mut candidates: [usize; N], mut runnable: impl FnMut(usize, usize) -> bool,
+    bases: &[usize; N],
+    mut candidates: [usize; N],
+    mut placed: impl FnMut(usize) -> bool,
+    mut runnable: impl FnMut(usize, usize) -> bool,
 ) -> [usize; N] {
     for (bank, word) in candidates.iter_mut().enumerate() {
+        // Placement is shared by all vCPUs of a VM. Skip the entire bank
+        // before touching any of its admission or sleep state.
+        if !placed(bank) {
+            *word = 0;
+            continue;
+        }
         let mut pending = *word;
         while pending != 0 {
             let slot = pending.trailing_zeros() as usize;
@@ -111,6 +120,27 @@ impl Turn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn placement_is_checked_once_per_bank_before_inspecting_vcpus() {
+        let mut checked = [0; 3];
+        let mut visited = Vec::new();
+        let ready = eligible(
+            &[0, 8, 72],
+            [0xff, usize::MAX, 0b101],
+            |bank| {
+                checked[bank] += 1;
+                bank != 1
+            },
+            |_, id| {
+                visited.push(id);
+                id != 72
+            },
+        );
+        assert_eq!(checked, [1; 3]);
+        assert_eq!(visited, [0, 1, 2, 3, 4, 5, 6, 7, 72, 74]);
+        assert_eq!(ready, [0xff, 0, 0b100]);
+    }
+
     #[test]
     fn twenty_threads_rotate_on_two_disjoint_lanes() {
         let live = (1 << 20) - 1;
@@ -258,7 +288,7 @@ fn wake_selects_the_correct_vcpu_above_the_first_word() {
     let candidates = [2, 2];
     let queue = RunQueue::new(candidates);
     let bells = Doorbells::<3>::new();
-    let claim = || queue.claim(eligible(&bases, candidates, |_, id| !bells.is_sleeping(id)), 0);
+    let claim = || queue.claim(eligible(&bases, candidates, |_| true, |_, id| !bells.is_sleeping(id)), 0);
     bells.wait(1);
     bells.wait(65);
     assert!(claim().is_none());
