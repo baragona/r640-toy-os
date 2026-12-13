@@ -6,6 +6,7 @@ RUN mkdir /out && tar -xzf /upstream.tar.gz && cp /python/bin/python3.12 /out/py
 COPY upstream-stdlib.py /tmp/
 RUN /python/bin/python3.12 -I -S /tmp/upstream-stdlib.py
 FROM scratch
+COPY www/hello.txt /www/
 COPY --from=package /out/python /out/PYTHON-LICENSE.txt /
 COPY --from=package /out/python312.zip /lib/python312.zip
 ENV PYTHONHOME=/

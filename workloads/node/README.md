@@ -12,7 +12,7 @@ context. Set TOY_IPV4 to the guest IPv4 address in network byte order.
 
 ```sh
 stage=$(mktemp -d)
-docker buildx build --platform linux/amd64 --load -t toy-node:http workloads/node
+docker buildx build --platform linux/amd64 --load -t toy-node:http -f workloads/node/Dockerfile workloads
 skopeo copy docker-daemon:toy-node:http "oci:$stage/image:latest"
 python3 workloads/container_images/package_oci.py "$stage/image" "$stage/payload" --tag latest
 docker buildx build --build-context linux-payload="$stage/payload" \
@@ -37,7 +37,7 @@ worker and caps V8 old space at 12 MiB. This demo exercises the HTTP server
 and its startup path. General Node packages, asynchronous signal delivery,
 and native addons require separate compatibility work.
 
-The [OCI image](../container_images/oci.md) supplies the executable, script, arguments and environment. The deployment opts into JIT memory with `LINUX_MODE=jit`.
+The [OCI image](../container_images/oci.md) supplies the executable, script, sample file, arguments and environment. The deployment opts into JIT memory with `LINUX_MODE=jit`.
 
 For a quick payload test on the arm64 development VM, run
 `sudo workloads/node/check-qemu.sh "$stage/payload/image-init"`. It starts QEMU user
@@ -66,7 +66,7 @@ waits for peer vCPUs to exit before switching mappings. VPID is disabled and
 the PTEs are non-global, so re-entry discards stale guest translations. The monitor keeps
 ordinary heap, anonymous data, stacks and other guests outside this path.
 
-The dedicated diagnostic fixtures use the raw executable with built-in probe scripts. Export it with `docker buildx build --platform linux/amd64 -o type=local,dest=/tmp/r640-node workloads/node` and use `LINUX_EXECUTABLE=node` with that directory as the payload. These images run `jit-check.js` before starting the HTTP server.
+The dedicated diagnostic fixtures use the raw executable with built-in probe scripts. Export it with `docker buildx build --platform linux/amd64 -o type=local,dest=/tmp/r640-node -f workloads/node/Dockerfile workloads` and use `LINUX_EXECUTABLE=node` with that directory as the payload. These images run `jit-check.js` before starting the HTTP server.
 The optimization intrinsics are enabled only for that check. The diagnostic
 image on R640 DV768M2 reported `V8 optimized result: 42`; the HTTP checks
 then passed over WireGuard and the LAN.

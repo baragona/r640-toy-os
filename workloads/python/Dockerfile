@@ -43,6 +43,7 @@ WORKDIR /target
 RUN awk '$1 ~ /^(array|math|_datetime|_struct|binascii|_random|_sha2|_bisect|_heapq|fcntl|_opcode|unicodedata)$/ {print}' Modules/Setup.stdlib >> Modules/Setup.local && \
     make -j6 LINKFORSHARED=-static python && x86_64-linux-gnu-strip python
 FROM scratch AS http-python
+COPY www/hello.txt /www/
 COPY --from=server-build /target/python /python
 ENV GLIBC_TUNABLES=glibc.malloc.arena_max=1
 ENTRYPOINT ["/python", "-m", "http.server"]

@@ -4,6 +4,7 @@ RUN mkdir /payload && cp -L /usr/bin/grep /usr/bin/sed /lib64/ld-linux-x86-64.so
 FROM ubuntu AS bench
 RUN mkdir /benchmark && cp -L /usr/bin/mawk /lib64/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/libc.so.6 /lib/x86_64-linux-gnu/libm.so.6 /benchmark/
 FROM scratch AS runtime
+COPY python/www/hello.txt /www/
 COPY --from=ubuntu /payload/ld-linux-x86-64.so.2 /lib64/
 COPY --from=ubuntu /payload/libc.so.6 /lib/x86_64-linux-gnu/
 FROM runtime AS syscall-benchmark

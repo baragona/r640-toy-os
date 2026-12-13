@@ -8,7 +8,7 @@ Ubuntu image. Build from the repository root:
 stage=$(mktemp -d)
 target=grep
 docker buildx build --platform linux/amd64 --target "$target" --load \
-  -t "toy-ubuntu:$target" workloads/ubuntu_binaries
+  -t "toy-ubuntu:$target" -f workloads/ubuntu_binaries/Dockerfile workloads
 skopeo copy "docker-daemon:toy-ubuntu:$target" "oci:$stage/image:latest"
 python3 workloads/container_images/package_oci.py "$stage/image" "$stage/payload" --tag latest
 docker buildx build --build-context linux-payload="$stage/payload" \
@@ -20,7 +20,7 @@ Repeat with `target=sed` for sed. See the [OCI prerequisites](../container_image
 Set the usual network build arguments for a physical R640.
 Read the process output and exit status with `diagnostics/guest_status.py HOST`.
 
-The OCI image contains the command and libraries at their guest paths.
+The OCI image contains the command, sample file and libraries at their guest paths.
 The executable supplies its interpreter path in
 `PT_INTERP`. The monitor maps both ELFs into the process and enters the
 interpreter, passing the main program's headers and entry point and the
