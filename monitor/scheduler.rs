@@ -1430,8 +1430,12 @@ fn step(
     let concurrent_worker = matches!(role, Role::Worker(_)) && channel::WORKER_VCPUS > 1;
     let stop_worker = concurrent_worker && (reason == 0 || reason == 48);
     let stop_for_syscall = syscall_route.is_some_and(|r| r != Route::Concurrent);
+    // VMX reports the faulting linear address in EXIT_QUALIFICATION for #PF.
+    const USER_PAGE_FAULT: u64 = 0x8000_0b0e;
+    let page_fault = role.linux_abi() && ring3 && reason == 0
+        && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == USER_PAGE_FAULT;
     let mut peers = 0;
-    let _exclusive = (role.linux_abi() && (stop_worker || stop_for_syscall || reason == 48)).then(|| {
+    let _exclusive = (role.linux_abi() && (stop_worker || stop_for_syscall || page_fault || reason == 48)).then(|| {
         translations.stop(|mask| {
             peers = mask;
             crate::smp::kick(mask);
@@ -1913,11 +1917,23 @@ fn step(
             return Some(());
         }
     }
-    if ring3 && matches!(role, Role::Linux | Role::Worker(_)) && reason == 48 && {
+    if page_fault {
+        let addr = vmx::read(vmcs_fields::EXIT_QUALIFICATION)? as usize;
+        let error = vmx::read(vmcs_fields::EXIT_INTERRUPTION_ERROR)? as u32;
+        if threads.wait(|_| ram.sparse_page_fault(addr, error)) {
+            check_tables(vm_index(id));
+            return Some(());
+        }
+    }
+    if ring3 && role.linux_abi() && reason == 48 && {
         let address = vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)? as usize;
         let access = vmx::read(vmcs_fields::EXIT_QUALIFICATION)?;
         threads.wait(|_| {
-            let handled = if role == Role::Linux { ram.code_fault(address, access) } else { ram.seal_callback(address, access) };
+            let handled = (access & 7 == 4 && ram.sparse_fetch(address)) || match role {
+                Role::Linux => ram.code_fault(address, access),
+                Role::Worker(_) => ram.seal_callback(address, access),
+                _ => false,
+            };
             if handled { check_tables(vm_index(id)); }
             handled
         })

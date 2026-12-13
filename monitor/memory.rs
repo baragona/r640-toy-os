@@ -765,7 +765,7 @@ impl Ram {
             let index = addr / PAGE;
             let flags = self.1[index].load(Relaxed);
             let perms = if flags & sparse_pages::HIDDEN != 0 { 0 } else { flags & !(ANONYMOUS | CALLBACK_STAGING | IMMUTABLE) };
-            let file_exec = flags == (ANONYMOUS | EXEC as u8 | READ as u8);
+            let file_exec = flags == (ANONYMOUS | EXEC as u8 | READ as u8) || flags == sparse_pages::PUBLISHED;
             let pte = match perms {
                 0 => GuestPage::Absent,
                 1 => GuestPage::Read,
@@ -1106,6 +1106,7 @@ impl Ram {
         Some(self.backing(guest, 1)?.as_ptr() as u64)
     }
     pub fn write(&self, addr: usize, bytes: &[u8]) -> bool {
+        if addr >= sparse_pages::START && !self.user_range(addr, bytes.len(), true) { return false; }
         let Some(range) = self.backing(addr, bytes.len()) else {
             return false;
         };

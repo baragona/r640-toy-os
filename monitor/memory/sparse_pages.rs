@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Sparse private data above the first PML4 slot. Only the monitor's records
 //! determine the backing used for syscall copies, never a guest page walk.
-use super::{GuestPage, PAGE, Ram, Relaxed, reservations::Reservations, shim_paging};
+use super::{GuestPage, OwnedPage, PAGE, Ram, Relaxed, reservations::Reservations, shim_paging};
 
 pub(super) const START: usize = 1 << 39;
 pub(super) const HIDDEN: u8 = 32;
@@ -9,6 +9,9 @@ pub(super) const HIDDEN: u8 = 32;
 // This metadata budget never increases the process's physical heap grant.
 const RUNS: usize = super::super::channel::budget(option_env!("SPARSE_RUNS"), 128, 512);
 const ENOMEM: i32 = 12;
+// The low permission bits stay clear so the backing frame is never a user alias.
+const STAGING: u8 = HIDDEN | (3 << 6);
+pub(super) const PUBLISHED: u8 = HIDDEN | (1 << 6) | 16;
 const LINK: u64 = 0x27;
 const LEVELS: [usize; 3] = [39, 30, 21];
 
@@ -29,6 +32,9 @@ struct Table { shift: usize, prefix: usize, frame: usize }
 #[derive(Clone, Copy)]
 pub(super) struct Sparse {
     pub ranges: Reservations,
+    // One lazy code reservation per address space, bounded by the same
+    // physical frame and mapping budgets as ordinary sparse commitments.
+    code: Option<(usize, usize)>,
     tables: [Table; 64],
     runs: [Run; RUNS],
 }
@@ -36,6 +42,7 @@ pub(super) struct Sparse {
 impl Sparse {
     pub const EMPTY: Self = Self {
         ranges: Reservations::EMPTY,
+        code: None,
         tables: [Table { shift: 0, prefix: 0, frame: 0 }; 64],
         runs: [Run::EMPTY; RUNS],
     };
@@ -56,7 +63,8 @@ impl Sparse {
         let last = (frame + len.saturating_sub(1)) / PAGE;
         (frame / PAGE..=last).all(|i| {
             let flags = ram.1[i].load(Relaxed);
-            flags & HIDDEN != 0 && (flags >> 6) & access == access
+            let permissions = if flags == PUBLISHED { 5 } else { flags >> 6 };
+            flags & HIDDEN != 0 && permissions & access == access
         }).then_some(frame)
     }
 
@@ -92,17 +100,70 @@ impl Sparse {
         Ok(())
     }
 
+    fn in_code(&self, addr: usize) -> bool {
+        self.code.is_some_and(|(start, end)| (start..end).contains(&addr))
+    }
+
+    // These transitions run with every vCPU of the process stopped. Change
+    // both EPT views before exposing the new translation to the guest.
+    fn flip(&self, ram: &Ram, addr: usize, frame: usize, publish: bool) -> Option<()> {
+        let entry = self.entry(addr, 12)?;
+        let page = OwnedPage::ram(ram, frame)?;
+        if ram.file_views()?.protect(frame, page, publish) { ram.mapping_changed(); }
+        let (pte, state) = if publish { (GuestPage::FileExec, PUBLISHED) }
+            else { (GuestPage::Write, STAGING) };
+        ram.word(entry, pte.encode(frame));
+        ram.1[frame / PAGE].store(state, Relaxed);
+        Some(())
+    }
+
+    fn publish(&self, ram: &Ram, physical: usize) -> Option<()> {
+        let frame = physical & !(PAGE - 1);
+        if ram.1.get(frame / PAGE)?.load(Relaxed) != STAGING { return None; }
+        let run = self.runs.iter().find(|r| frame >= r.frame && frame - r.frame < r.end - r.start)?;
+        let addr = run.start + (frame - run.frame);
+        self.in_code(addr).then_some(())?;
+        self.flip(ram, addr, frame, true)
+    }
+
+    fn fault(&mut self, ram: &Ram, address: usize, error: u32) -> Option<()> {
+        let addr = address & !(PAGE - 1);
+        if !self.in_code(addr) { return None; }
+        const USER_WRITE_PROTECTION: u32 = 7;
+        if error == USER_WRITE_PROTECTION {
+            let frame = self.translate(ram, addr, PAGE, 4)?;
+            return self.flip(ram, addr, frame, false);
+        }
+        // Non-present user read, write or instruction fetch. A first fetch
+        // still has to pass through the ordinary EPT publication transition.
+        if !matches!(error, 4 | 6 | 20) || self.runs.iter().any(|r| r.contains(addr)) { return None; }
+        self.allocate(ram, addr, addr + PAGE).ok()?;
+        let frame = self.translate(ram, addr, PAGE, 0)?;
+        self.flip(ram, addr, frame, false)
+    }
+
     pub fn change(&mut self, ram: &Ram, start: usize, size: usize, prot: Option<u8>) -> Result<(), i32> {
         let page = match prot {
             None | Some(0) => GuestPage::Absent,
             Some(1) => GuestPage::Read,
-            Some(3) => GuestPage::Write,
+            Some(3 | 7) => GuestPage::Write,
             _ => return Err(22),
         };
         let mut ranges = self.ranges;
         ranges.change(start, size, prot.map(|_| 0))?;
         let end = (start + size).next_multiple_of(PAGE);
         let overlaps = |r: &Run| r.start < end && start < r.end;
+        if prot == Some(7) {
+            if !ram.has_file_views() { return Err(22); }
+            if self.code == Some((start, end)) { return Ok(()); }
+            if self.code.is_some() || self.runs.iter().any(overlaps) { return Err(ENOMEM); }
+            self.code = Some((start, end));
+            return Ok(());
+        }
+        let revoke = self.code.is_some_and(|(a, b)| a < end && start < b);
+        if revoke && (self.code != Some((start, end)) || !matches!(prot, None | Some(0))) {
+            return Err(22);
+        }
         if prot.is_none() && self.runs.iter().filter(|r| overlaps(r)).any(|r| r.start < start || r.end > end) {
             return Err(ENOMEM);
         }
@@ -116,6 +177,7 @@ impl Sparse {
         for run in self.runs.iter().copied().filter(overlaps) {
             for addr in (start.max(run.start)..end.min(run.end)).step_by(PAGE) {
                 let frame = run.frame + (addr - run.start);
+                if revoke { ram.revoke_file_exec(frame); }
                 ram.word(self.entry(addr, 12).ok_or(ENOMEM)?, page.encode(frame));
                 ram.1[frame / PAGE].store(prot.map_or(0, |p| HIDDEN | (p << 6)), Relaxed);
             }
@@ -123,6 +185,7 @@ impl Sparse {
         if prot.is_none() {
             for run in &mut self.runs { if overlaps(run) { *run = Run::EMPTY; } }
         }
+        if revoke { self.code = None; }
         self.ranges = ranges;
         Ok(())
     }
@@ -132,6 +195,17 @@ impl Sparse {
     pub fn discard(&self, ram: &Ram, start: usize, end: usize) -> Result<(), i32> {
         let mut ranges = self.ranges;
         ranges.change(start, end - start, Some(0))?;
+        // V8 discards the entire reservation before its first write. Check
+        // resident pages first so a published page rejects the whole request
+        // before any staging data is cleared.
+        if self.code.is_some_and(|(a, b)| a < end && start < b) {
+            for run in &self.runs {
+                for addr in (start.max(run.start)..end.min(run.end)).step_by(PAGE) {
+                    let frame = run.frame + (addr - run.start);
+                    if ram.1[frame / PAGE].load(Relaxed) == PUBLISHED { return Err(13); }
+                }
+            }
+        }
         for run in &self.runs {
             let first = start.max(run.start);
             let last = end.min(run.end);
@@ -164,12 +238,24 @@ impl Sparse {
                     assert!(frame < ram.heap_end());
                     assert_eq!(ram.table_word(super::guest_pte_address(frame)), 0);
                     let flags = ram.1[frame / PAGE].load(Relaxed);
-                    assert_eq!(flags & 0x3f, HIDDEN);
-                    match flags >> 6 {
-                        0 => 0,
-                        1 => GuestPage::Read.encode(frame),
-                        3 => GuestPage::Write.encode(frame),
-                        _ => panic!("invalid sparse page permissions"),
+                    if let Some(views) = ram.file_views() {
+                        let leaf = (frame / PAGE) % 512;
+                        let bank = frame / super::STACK_TOP;
+                        let exec = if flags == PUBLISHED { ram.physical(frame).unwrap() | super::WB | 5 }
+                            else { 0 };
+                        assert_eq!(views.exec[bank].0[leaf].get().bits(), exec);
+                    }
+                    if flags == PUBLISHED {
+                        assert!(self.in_code(address) && ram.has_file_views());
+                        GuestPage::FileExec.encode(frame)
+                    } else {
+                        assert_eq!(flags & 0x3f, HIDDEN);
+                        match flags >> 6 {
+                            0 => 0,
+                            1 => GuestPage::Read.encode(frame),
+                            3 => GuestPage::Write.encode(frame),
+                            _ => panic!("invalid sparse page permissions"),
+                        }
                     }
                 } else { 0 };
                 assert_eq!(ram.table_word(table.frame + slot * 8), expected);
@@ -179,6 +265,16 @@ impl Sparse {
 
     pub fn root_link(&self, slot: usize) -> u64 {
         self.table(slot << 39, 39).map_or(0, |frame| frame as u64 | LINK)
+    }
+}
+
+impl Ram {
+    pub(crate) fn sparse_page_fault(&self, addr: usize, error: u32) -> bool {
+        addr >= START && self.11.wait(|s| s.fault(self, addr, error).is_some())
+    }
+
+    pub(crate) fn sparse_fetch(&self, frame: usize) -> bool {
+        self.11.wait(|s| s.publish(self, frame).is_some())
     }
 }
 
@@ -271,5 +367,59 @@ fn sparse_commit_budget_is_reusable() {
     assert!(!RAM.user_range(region, PAGE, false));
     assert!(RAM.read(next, &mut data));
     assert_eq!(data, [0; 4]);
+    ept.check_isolation(&RAM, Role::Linux);
+}
+
+#[test]
+fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
+    use super::{Ept, HeapBudget, LinuxPages, Role, LINUX_END};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    RAM.set_heap_budget(HeapBudget::pages(5).unwrap());
+    let mut ept = Ept::new();
+    ept.init(&RAM, Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    if !RAM.has_file_views() { return; }
+    let size = 512 << 20;
+    let base = RAM.reserve_address_space(START, size).unwrap();
+    assert!(!RAM.sparse_page_fault(base, 6));
+    RAM.change_anonymous(base, size, Some(7)).unwrap();
+    RAM.discard(base, size).unwrap();
+    assert!(!RAM.sparse_page_fault(base + size, 6));
+    assert!(!RAM.sparse_page_fault(base, 7));
+    assert!(RAM.sparse_page_fault(base + 1, 6));
+    let frame = RAM.11.wait(|s| s.translate(&RAM, base, PAGE, 2)).unwrap();
+    assert!(!RAM.user_range(frame, 1, false));
+    assert!(RAM.user_range(base, 1, true));
+    assert!(!RAM.executable_address(base as u64));
+    assert!(RAM.write(base, b"code"));
+    assert!(RAM.sparse_page_fault(base + PAGE, 4));
+    assert!(!RAM.sparse_page_fault(base + 2 * PAGE, 6));
+    let before = RAM.ept_generation();
+    assert!(RAM.sparse_fetch(frame + 2));
+    assert!(RAM.ept_generation() > before);
+    assert_eq!(ept.permissions(frame), 1);
+    assert_eq!(ept.permissions(frame + LINUX_END), 5);
+    assert!(RAM.executable_address(base as u64));
+    assert!(!RAM.write(base, b"patch"));
+    assert!(RAM.write(base + PAGE, b"data"));
+    assert_eq!(RAM.discard(base, size), Err(13));
+    let mut bytes = [0; 4];
+    assert!(RAM.read(base + PAGE, &mut bytes));
+    assert_eq!(&bytes, b"data");
+    RAM.discard(base + PAGE, PAGE).unwrap();
+    assert!(RAM.read(base + PAGE, &mut bytes));
+    assert_eq!(bytes, [0; 4]);
+    assert!(!RAM.user_range(base, 1, true));
+    assert!(RAM.user_range(base + PAGE, 1, true));
+    ept.check_isolation(&RAM, Role::Linux);
+    assert!(RAM.sparse_page_fault(base, 7));
+    assert_eq!(ept.permissions(frame + LINUX_END), 0);
+    assert_eq!(ept.permissions(frame), 3);
+    assert!(RAM.user_range(base, 1, true));
+    assert!(RAM.sparse_fetch(frame));
+    RAM.change_anonymous(base, size, None).unwrap();
+    assert_eq!(ept.permissions(frame + LINUX_END), 0);
+    assert!(!RAM.sparse_page_fault(base, 6));
+    assert!(!RAM.sparse_fetch(frame));
     ept.check_isolation(&RAM, Role::Linux);
 }
