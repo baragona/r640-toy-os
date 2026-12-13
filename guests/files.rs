@@ -333,6 +333,7 @@ pub struct Files {
     pipes: [named_pipe::NamedPipe; NAMED_PIPES],
     temporary: [temporary_file::TemporaryFile; TEMP_FILES],
     blocks: temporary_file::Blocks<TEMP_BLOCKS>,
+    // umask affects the mode returned by stat. It never authorizes file access.
     masks: [u32; PROCESS_TABLES],
     directories: [&'static [u8]; PROCESS_TABLES],
     pid: [u8; 32],
