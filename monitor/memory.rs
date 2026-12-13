@@ -1950,9 +1950,12 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
     static CLIENT: Ram = Ram::new();
     for slot in 0..Direction::SocketCall.pages() {
         let call = OwnedPage::mailbox(&CLIENT, Role::Kernel, Direction::SocketCall, slot).unwrap();
+        let client = CLIENT.mailboxes().socket_endpoint(slot).unwrap();
+        let control = core::ptr::from_ref(client.socket_control()) as u64;
+        assert_eq!(call.bits() & !(PAGE as u64 - 1), control);
         assert_eq!(call.bits() & 7, READ);
     }
-    for role in [Role::Linux, Role::PeerProcess, Role::Worker(0), Role::ForkChild,
+    for role in [Role::Linux, Role::PeerProcess, Role::SecondProcess, Role::Worker(0), Role::ForkChild,
         Role::ExecChild, Role::SqlWriter, Role::SqlRecovery, Role::Shell] {
         for direction in [Direction::SocketCall, Direction::SocketReturn] {
             for slot in 0..direction.pages() {

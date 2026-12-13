@@ -291,6 +291,15 @@ impl Output {
     }
 }
 
+// Only multi-packet file transfers need state beyond the current buffer.
+#[derive(Clone, Copy)]
+struct Continuation {
+    fd: u64,
+    offset: Option<u64>,
+    total: usize,
+    done: usize,
+}
+
 #[derive(Clone, Copy)]
 enum Reply {
     MapFile { len: usize, prot: u8 },
@@ -313,8 +322,12 @@ enum Reply {
         len: usize,
         capacity: usize,
     },
-    FileIo { read: bool, fd: u64, base: usize, offset: Option<u64>, total: usize, done: usize },
-    Buffer { layout: Output, dst: usize, capacity: usize },
+    Buffer { layout: Output, addr: usize, capacity: usize, next: Option<Continuation> },
+}
+impl Reply {
+    fn buffer(layout: Output, addr: usize, capacity: usize) -> Self {
+        Self::Buffer { layout, addr, capacity, next: None }
+    }
 }
 pub struct Process {
     mailboxes: &'static MailboxBank,
@@ -377,7 +390,7 @@ impl Process {
         if matches!(self.pending, Some(Reply::Poll { .. })) {
             if let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) { endpoint.cancel_call(); }
         }
-        if matches!(self.pending, Some(Reply::Buffer { layout: Output::Bytes, .. } | Reply::FileIo { read: true, offset: None, .. })) {
+        if matches!(self.pending, Some(Reply::Buffer { layout: Output::Bytes, next: None | Some(Continuation { offset: None, .. }), .. })) {
             if let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) { endpoint.interrupt_read(); }
         }
     }
@@ -438,6 +451,16 @@ impl Process {
         self.complete(ram, result, received, &response)
     }
 
+    fn publish(&mut self, args: [u64; 4], packet: &mut [u8], expected: Reply) -> Option<bool> {
+        for (slot, arg) in packet.get_mut(..HEADER)?.chunks_exact_mut(8).zip(args) {
+            slot.copy_from_slice(&arg.to_le_bytes());
+        }
+        if !self.mailboxes.socket_endpoint(self.slot)?.send(packet) { return Some(false); }
+        self.socket_io = matches!(args[0], READ | WRITE) && matches!(args[1], 3..=6);
+        self.pending = Some(expected);
+        Some(true)
+    }
+
     fn complete(&mut self, ram: &Ram, result: &mut u64, received: Received, buffer: &[u8]) -> bool {
         if received == Received::Empty {
             return false;
@@ -456,24 +479,27 @@ impl Process {
             return true;
         };
         let data = &bytes[8..];
-        if let Reply::FileIo { read, fd, base, offset, total, done } = expected {
-            let count = (total - done).min(LIMIT);
-            let more = offset.is_some() || ret == FULL_FILE_CHUNK;
-            let ret = if offset.is_none() && ret == FULL_FILE_CHUNK && count == LIMIT { LIMIT as i64 } else { ret };
-            if ret < -4095 || ret > count as i64 || data.len() != if read { ret.max(0) as usize } else { 0 } { return true; }
-            if read && !data.is_empty() {
-                let Some(dst) = base.checked_add(done) else { return true; };
-                if !copy_out(ram, dst, data) { return true; }
-            }
+        if let Reply::Buffer { layout, addr: dst, capacity, next } = expected {
+            let marker = ret == FULL_FILE_CHUNK && capacity == LIMIT
+                && matches!(next, Some(Continuation { offset: None, .. }));
+            let ret = if marker { LIMIT as i64 } else { ret };
             if ret < 0 {
-                *result = if done == 0 { ret as u64 } else { done as u64 };
+                if ret >= -4095 && data.is_empty() {
+                    *result = next.filter(|c| c.done != 0).map_or(ret as u64, |c| c.done as u64);
+                }
                 return true;
             }
+            if layout.size(ret as usize, capacity) != Some(data.len()) || !copy_out(ram, dst, data) {
+                return true;
+            }
+            *result = ret as u64;
+            let Some(Continuation { fd, offset, total, done }) = next else { return true; };
             let done = done + ret as usize;
             *result = done as u64;
-            if !more || ret as usize != count || done == total { return true; }
+            if (!marker && offset.is_none()) || ret as usize != capacity || done == total { return true; }
             let count = (total - done).min(LIMIT);
-            let Some(addr) = base.checked_add(done) else { return true; };
+            let Some(addr) = dst.checked_add(capacity) else { return true; };
+            let read = matches!(layout, Output::Bytes);
             let (op, pos) = if let Some(start) = offset {
                 let Some(pos) = start.checked_add(done as u64).filter(|p| *p <= i64::MAX as u64) else { return true; };
                 (if read { PREAD } else { PWRITE }, pos)
@@ -481,17 +507,14 @@ impl Process {
                 (if read { READ } else { WRITE }, CONTINUE_FILE_IO)
             };
             let mut packet = [0; HEADER + LIMIT];
-            for (word, value) in packet[..HEADER].chunks_exact_mut(8).zip([op, fd, pos, count as u64]) {
-                word.copy_from_slice(&value.to_le_bytes());
-            }
             if !ram.user_range(addr, count, read) { return true; }
             let length = if read { HEADER } else {
                 if !ram.read(addr, &mut packet[HEADER..HEADER + count]) { return true; }
                 HEADER + count
             };
-            if !self.mailboxes.socket_endpoint(self.slot).is_some_and(|ep| ep.send(&packet[..length])) { return true; }
-            self.pending = Some(Reply::FileIo { read, fd, base, offset, total, done });
-            return false;
+            let reply = Reply::Buffer { layout, addr, capacity: count,
+                next: Some(Continuation { fd, offset, total, done }) };
+            return self.publish([op, fd, pos, count as u64], &mut packet[..length], reply) != Some(true);
         }
         let valid = if ret < 0 {
             ret >= -4095 && data.is_empty()
@@ -508,9 +531,7 @@ impl Process {
                     ram.write(header + 48, &flags.to_ne_bytes());
                     true
                 }
-                Reply::Buffer { layout, dst, capacity } =>
-                    layout.size(ret as usize, capacity) == Some(data.len()) && copy_out(ram, dst, data),
-                Reply::FileIo { .. } | Reply::MapFile { .. } | Reply::Mapped(_) => false,
+                Reply::Buffer { .. } | Reply::MapFile { .. } | Reply::Mapped(_) => false,
                 Reply::Address { dst, len, capacity } => {
                     let copied = capacity.min(data.len());
                     if !valid_socket_address(data)
@@ -598,7 +619,7 @@ impl Process {
             } else {
                 if record.input.is_some() { size += len; }
                 if let Some(dst) = record.output {
-                    expected = Reply::Buffer { layout: Output::Fixed, dst: dst as usize, capacity: len };
+                    expected = Reply::buffer(Output::Fixed, dst as usize, len);
                 }
                 None
             }
@@ -706,7 +727,7 @@ impl Process {
                     Some(14)
                 } else {
                     args = [nr, 0, 0, capacity as u64];
-                    expected = Reply::Buffer { layout: Output::Bytes, dst: a as usize, capacity };
+                    expected = Reply::buffer(Output::Bytes, a as usize, capacity);
                     None
                 }
             }
@@ -810,7 +831,7 @@ impl Process {
                             if nr == NEWFSTATAT {
                                 args[2] = u64::from(threads);
                                 args[3] = option;
-                                expected = Reply::Buffer { layout: Output::Fixed, dst: c as usize, capacity: STAT_BYTES };
+                                expected = Reply::buffer(Output::Fixed, c as usize, STAT_BYTES);
                             }
                             None
                         }
@@ -909,7 +930,7 @@ impl Process {
                     Some(22)
                 } else {
                     args = [GETSOCKOPT, a, b, c];
-                    expected = Reply::Buffer { layout: Output::Fixed, dst: ptr, capacity: 4 };
+                    expected = Reply::buffer(Output::Fixed, ptr, 4);
                     None
                 }
             }
@@ -969,8 +990,8 @@ impl Process {
                         args = [op, a, flags, capacity as u64];
                         expected = match nr {
                             RECVMSG => Reply::StreamMessage { header: b as usize, dst, capacity, control },
-                            READV => Reply::Buffer { layout: Output::Bytes, dst, capacity },
-                            _ => { size += capacity; Reply::Buffer { layout: Output::WriteCount, dst: 0, capacity } }
+                            READV => Reply::buffer(Output::Bytes, dst, capacity),
+                            _ => { size += capacity; Reply::buffer(Output::WriteCount, 0, capacity) }
                         };
                         None
                     }
@@ -1008,7 +1029,7 @@ impl Process {
                             now_ms().saturating_add(timeout as u64)
                         },
                     ];
-                    expected = Reply::Buffer { layout: Output::Events, dst: b as usize, capacity };
+                    expected = Reply::buffer(Output::Events, b as usize, capacity);
                     None
                 }
             }
@@ -1058,24 +1079,19 @@ impl Process {
                         args[2] = crate::cpu::random_word()?;
                     }
                     args[3] = count as u64; // never forward a guest address
-                    if matches!(gpr[0], READ | PREAD) && c > LIMIT as u64 {
-                        if nr == READ { args[2] = ASK_FILE_CONTINUATION; }
-                        expected = Reply::FileIo { read: true, fd: a, base: b as usize, offset: matches!(nr, PREAD | PWRITE).then_some(gpr[9]),
-                            total: c.min(0x7ffff000) as usize, done: 0 };
-                    } else if matches!(nr, READ | PREAD | GETDENTS64) {
-                        expected = Reply::Buffer { layout: Output::Bytes, dst: b as usize, capacity: count };
-                    } else {
-                        if matches!(gpr[0], WRITE | PWRITE) && c > LIMIT as u64 {
-                            if nr == WRITE { args[2] = ASK_FILE_CONTINUATION; }
-                            expected = Reply::FileIo { read: false, fd: a, base: b as usize, offset: matches!(nr, PREAD | PWRITE).then_some(gpr[9]),
-                                total: c.min(0x7ffff000) as usize, done: 0 };
-                        } else if matches!(nr, WRITE | PWRITE) {
-                            expected = Reply::Buffer { layout: Output::WriteCount, dst: 0, capacity: count };
-                        }
-                        if count != 0 {
-                            ram.read(b as usize, &mut packet[HEADER..HEADER + count]);
-                            size += count;
-                        }
+                    let read = matches!(nr, READ | PREAD | GETDENTS64);
+                    if read || matches!(nr, WRITE | PWRITE) {
+                        let layout = if read { Output::Bytes } else { Output::WriteCount };
+                        let next = if c > LIMIT as u64 && matches!(gpr[0], READ | WRITE | PREAD | PWRITE) {
+                            let offset = matches!(nr, PREAD | PWRITE).then_some(gpr[9]);
+                            if offset.is_none() { args[2] = ASK_FILE_CONTINUATION; }
+                            Some(Continuation { fd: a, offset, total: c.min(0x7ffff000) as usize, done: 0 })
+                        } else { None };
+                        expected = Reply::Buffer { layout, addr: b as usize, capacity: count, next };
+                    }
+                    if !read && count != 0 {
+                        ram.read(b as usize, &mut packet[HEADER..HEADER + count]);
+                        size += count;
                     }
                     None
                 }
@@ -1086,13 +1102,7 @@ impl Process {
             gpr[0] = (-i64::from(errno)) as u64;
             return Some(true);
         }
-        for (slot, arg) in packet[..HEADER].chunks_exact_mut(8).zip(args) {
-            slot.copy_from_slice(&arg.to_le_bytes());
-        }
-        if self.mailboxes.socket_endpoint(self.slot)?.send(&packet[..size]) {
-            self.socket_io = matches!(args[0], READ | WRITE) && matches!(args[1], 3..=6);
-            self.pending = Some(expected);
-        } else {
+        if !self.publish(args, &mut packet[..size], expected)? {
             gpr[0] = (-11i64) as u64;
         }
         Some(true)
@@ -1165,12 +1175,21 @@ mod tests {
 
     #[test]
     fn syscall_reply_must_match_the_pending_operation() {
-        let read = Reply::Buffer { layout: Output::Bytes, dst: 0, capacity: 4 };
+        let read = Reply::buffer(Output::Bytes, 0, 4);
+        let chunk = |offset| Reply::Buffer {
+            layout: Output::WriteCount, addr: 0, capacity: LIMIT,
+            next: Some(Continuation { fd: 16, offset, total: LIMIT * 2, done: LIMIT }),
+        };
         for (expected, ret, bytes, want) in [
-            (Reply::Buffer { layout: Output::Fixed, dst: 0, capacity: 4 }, 1, 4, -5),
-            (Reply::Buffer { layout: Output::Fixed, dst: 0, capacity: 4 }, 0, 3, -5),
-            (Reply::Buffer { layout: Output::Events, dst: 0, capacity: 2 }, 1, 1, -5),
-            (Reply::Buffer { layout: Output::WriteCount, dst: 0, capacity: 2 }, 1, 1, -5),
+            (Reply::buffer(Output::Fixed, 0, 4), 1, 4, -5),
+            (Reply::buffer(Output::Fixed, 0, 4), 0, 3, -5),
+            (Reply::buffer(Output::Events, 0, 2), 1, 1, -5),
+            (Reply::buffer(Output::WriteCount, 0, 2), 1, 1, -5),
+            (chunk(None), -9, 0, LIMIT as i64),
+            (chunk(None), -9, 1, -5),
+            (chunk(None), FULL_FILE_CHUNK, 0, (2 * LIMIT) as i64),
+            (chunk(Some(0)), FULL_FILE_CHUNK, 0, -5),
+            (Reply::buffer(Output::WriteCount, 0, LIMIT), FULL_FILE_CHUNK, 0, -5),
             (read, 500i64, 0, -5),
             (read, 1, 0, -5),
             (read, 1, 2, -5),
@@ -1180,7 +1199,7 @@ mod tests {
             (read, -9, 1, -5),
             (read, -4096, 0, -5),
             (
-                Reply::Buffer { layout: Output::Bytes, dst: usize::MAX, capacity: 0 },
+                Reply::buffer(Output::Bytes, usize::MAX, 0),
                 1,
                 0,
                 -5,
@@ -1191,8 +1210,8 @@ mod tests {
             (Reply::Scalar, 0, 8, -5), // an open returns only a scalar fd
             (Reply::Scalar, 3, 0, 3),
             (Reply::Scalar, 1, 1, -5),
-            (Reply::Buffer { layout: Output::WriteCount, dst: 0, capacity: 2 }, 2, 0, 2),
-            (Reply::Buffer { layout: Output::WriteCount, dst: 0, capacity: 2 }, 3, 0, -5),
+            (Reply::buffer(Output::WriteCount, 0, 2), 2, 0, 2),
+            (Reply::buffer(Output::WriteCount, 0, 2), 3, 0, -5),
         ] {
             let mut process = Process {
                 mailboxes: &PRIMARY_MAILBOXES,
