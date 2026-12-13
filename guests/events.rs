@@ -12,10 +12,11 @@ const CONTROL_RESERVE: usize = 12 + 4 * crate::link::channel::RIGHTS_LIMIT + 1;
 const LOCAL_BYTES: usize = crate::link::channel::budget(option_env!("LOCAL_SOCKET_BYTES"),
     256, crate::link::channel::WEB_LIMIT - CONTROL_RESERVE);
 pub(super) const PIPE_BYTES: usize = 1024;
-pub struct PipeBuffers([[AtomicU8; PIPE_BYTES]; N / 2]);
+const PIPE_BUFFERS: usize = crate::link::channel::budget(option_env!("PIPE_BUFFERS"), N / 2, N / 2);
+pub struct PipeBuffers([[AtomicU8; PIPE_BYTES]; PIPE_BUFFERS]);
 impl PipeBuffers {
     pub const fn new() -> Self {
-        Self([const { [const { AtomicU8::new(0) }; PIPE_BYTES] }; N / 2])
+        Self([const { [const { AtomicU8::new(0) }; PIPE_BYTES] }; PIPE_BUFFERS])
     }
 }
 pub const BASE: u64 = 32;
@@ -1268,4 +1269,15 @@ fn undelivered_rights_release_the_socket() {
         e.discard_rights(&mut files, packages);
         assert_eq!(e.read(b, &mut [0]), 0);
     }
+}
+
+#[test]
+fn pipe_storage_budget_is_reusable_and_independent_of_socket_slots() {
+    let mut events = Events::new();
+    let mut last = [0; 2];
+    for _ in 0..PIPE_BUFFERS { last = events.pipe(0).unwrap(); }
+    assert_eq!(events.pipe(0), Err(-23));
+    if 2 * PIPE_BUFFERS < N { assert!(events.socket_pair(1).is_ok()); }
+    for fd in last { assert_eq!(events.close(fd as u64), 0); }
+    assert!(events.pipe(0).is_ok());
 }

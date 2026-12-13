@@ -24,7 +24,7 @@ const fn mailbox_base(bytes: usize) -> usize {
     if before_dma >= 0x160000 { return 0x160000; }
     if before_dma >= 0x130000 { return before_dma; }
     let base = 0x19f000 - bytes;
-    assert!(base >= 0x12c000);
+    assert!(base >= 0x128000);
     let start = if base > 0x130000 { 0x130000 } else { base };
     // An aligned end would place the report on the first DMA page.
     if (start + bytes) % 0x10000 == 0 { start - 4096 } else { start }
@@ -347,12 +347,12 @@ pub fn primary_socket_capacity(roles: &[Role]) -> usize {
 #[test]
 fn private_mailboxes_leave_space_for_report_and_dma() {
     if CORE_THREADS > 1 { return; }
-    for endpoints in THREAD_SLOTS..=54 {
+    for endpoints in THREAD_SLOTS..=56 {
         let bytes = (6 + 2 * endpoints) * 4096;
         let base = mailbox_base(bytes);
         let end = base + bytes;
         let dma = end.next_multiple_of(0x10000).max(0x180000);
-        assert!(base >= 0x12c000 && end + 4096 <= dma);
+        assert!(base >= 0x128000 && end + 4096 <= dma);
         assert!(dma + 0x11000 <= 0x1c0000);
     }
 }
