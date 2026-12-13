@@ -1071,6 +1071,33 @@ fn sqlite_file_locks_conflict_and_close_releases_the_owner() {
 }
 
 #[test]
+fn parked_socket_recovers_an_unread_reply_without_a_doorbell() {
+    use channel::{Direction, Endpoint, Received};
+    static BANK: memory::MailboxBank = memory::MailboxBank::new();
+    static CLIENT: Ram = Ram::with_mailboxes(&[], &BANK);
+    let mut group = threads::Threads::with_mailboxes(0, 1, &BANK);
+    let mut regs = vmx::Registers::new();
+    regs.gpr[0] = 41; // socket(AF_INET, SOCK_STREAM, 0)
+    regs.gpr[5] = 2;
+    regs.gpr[4] = 1;
+    assert_eq!(group.forward_syscall(&CLIENT, &mut regs), Some(true));
+    let client = BANK.socket_endpoint(0).unwrap();
+    let service = Endpoint { outbound: Direction::SocketReturn, own: client.peer, peer: client.own };
+    let bells = runqueue::Doorbells::<1>::new();
+    bells.park_socket(0);
+    assert!(!group.has_socket_reply(0));
+    assert_eq!(service.receive(&mut [0; 32]), Received::Message(32));
+    assert!(service.send(&42u64.to_le_bytes()));
+    assert!(!service.peer_armed());
+    assert!(!group.has_socket_reply(1));
+    assert!(group.has_socket_reply(0));
+    assert!(bells.wake_socket(0));
+    assert!(group.syscall().ready(&CLIENT, &mut regs.gpr[0]));
+    assert_eq!(regs.gpr[0], 42);
+    assert!(!group.has_socket_reply(0));
+}
+
+#[test]
 fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
     use channel::{Direction, Endpoint, Page, Received};
     use core::sync::atomic::Ordering::Relaxed;

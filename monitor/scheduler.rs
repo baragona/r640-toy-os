@@ -311,6 +311,18 @@ fn service_timers(ms: u64) {
         if role == Role::Kernel { ram.mailboxes().advance_clocks(ms); }
     }
     for (id, state) in FUTEX_STATE.iter().enumerate() {
+        // A published reply must eventually run its client even when the
+        // notification was missed. Never consume the reply on the timer core.
+        if BELLS.is_sleeping(id) {
+            let vm = vm_index(id);
+            if ROLES[vm].linux_abi() {
+                thread_group(vm).with(|group| {
+                    if group.has_socket_reply(id - QUEUE_BASES[vm]) {
+                        BELLS.wake_socket(id);
+                    }
+                });
+            }
+        }
         if state.load(core::sync::atomic::Ordering::Acquire) != FUTEX_TIMED { continue; }
         let group = thread_group(vm_index(id));
         group.with(|group| wake_finished_futex(group, id));

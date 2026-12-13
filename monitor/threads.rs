@@ -589,6 +589,16 @@ impl Threads {
         }
         Some(true)
     }
+    // The thread group lock keeps this slot bound to the same request
+    // until the scheduler finishes waking it. A doorbell is only a hint.
+    pub fn has_socket_reply(&self, slot: usize) -> bool {
+        let Some(thread) = self.slots.get(slot).filter(|t| t.id != 0) else { return false; };
+        let call = &thread.syscall;
+        call.waiting_slot()
+            .and_then(|endpoint| call.mailboxes().socket_endpoint(endpoint))
+            .is_some_and(|mail| mail.unread())
+    }
+
     pub fn timed_futex(&self, slot: usize) -> bool {
         self.slots[slot].wait.is_some_and(|w| w.deadline.is_some())
     }
