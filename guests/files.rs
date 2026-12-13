@@ -490,6 +490,11 @@ impl Files {
         else if (FILE_FD..FILE_FD + OPEN_FILES as u64).contains(&fd) { (fd - FILE_FD) as usize }
         else { usize::MAX }
     }
+    // Metadata for stat only. A process cannot change its peers' creation modes.
+    fn creation_mode(&self, mode: u32) -> u32 {
+        mode & !self.masks[self.process] & 0o777
+    }
+
     pub fn umask(&mut self, value: u32) -> i64 {
         core::mem::replace(&mut self.masks[self.process], value & 0o777) as i64
     }
@@ -640,7 +645,7 @@ impl Files {
         let Some(description) = self.free_description() else { return -24; };
         let Some(index) = self.free_inode() else { return -28; };
         self.temporary[index] = temporary_file::TemporaryFile::empty();
-        self.temporary[index].mode = mode & !self.masks[self.process] & 0o777;
+        self.temporary[index].mode = self.creation_mode(mode);
         self.install(fd, Open {
             flock: 0, description, node: Node::Temporary(index), pos: 0,
             status_flags: Open::status_flags(flags) | UNNAMED_FILE_BIT as u32,
@@ -676,7 +681,8 @@ impl Files {
             i
         } else {
             let Some(i) = self.free_inode() else { return Some(-28) };
-            if let Err(e) = self.temporary[i].create(&mut self.blocks, key, mode & !self.masks[self.process] & 0o777) { return Some(e); }
+            let mode = self.creation_mode(mode);
+            if let Err(e) = self.temporary[i].create(&mut self.blocks, key, mode) { return Some(e); }
             i
         };
         let mut pos = 0;
@@ -976,7 +982,7 @@ impl Files {
         mount_for_child(path).ok_or(-2i64)?;
         if Node::lookup(path).is_some() || self.temporary_index(path).is_some()
             || self.temporary_directories.iter().any(|d| d.matches(path)) { return Err(-98); }
-        Ok(0o777 & !self.masks[self.process])
+        Ok(self.creation_mode(0o777))
     }
     pub fn fchmod(&mut self, fd: u64, mode: u32) -> i64 {
         match self.handle(fd).map(|h| h.node) {
@@ -1025,11 +1031,12 @@ impl Files {
         }
         let Some(slot) = self.temporary_directories.iter().enumerate().position(|(i, d)| d.length == 0
             && !self.descriptions.iter().flatten().any(|h| h.node == Node::RuntimeDirectory(i))) else { return -28; };
+        let mode = self.creation_mode(mode);
         let d = &mut self.temporary_directories[slot];
         let Some(dst) = d.name.get_mut(..path.len()) else { return -36; };
         dst.copy_from_slice(path);
         d.length = path.len();
-        d.mode = mode & !self.masks[self.process] & 0o777;
+        d.mode = mode;
         0
     }
     pub fn readlink(&self, path: &[u8]) -> i64 {
@@ -1496,12 +1503,12 @@ impl Files {
         if mode & !7 != 0 { return -22; }
         let mut record = [0; 144];
         let result = self.stat(dir, path, 0, &mut record);
-        if result != 0 || mode == 0 { return result; }
-        let permissions = u32::from_ne_bytes(record[24..28].try_into().unwrap());
-        let shift = if record[28..32] == TEMP_OWNER.to_ne_bytes() { 6 }
-            else if record[32..36] == TEMP_OWNER.to_ne_bytes() { 3 } else { 0 };
-        let requested = mode as u32;
-        if (permissions >> shift) & requested == requested { 0 } else { -13 }
+        // Single identity. Only executable discovery needs mode bits.
+        // Actual opens still enforce read-only images and mount boundaries.
+        const X_OK: u64 = 1;
+        if result != 0 || mode & X_OK == 0 { return result; }
+        let bits = u32::from_ne_bytes(record[24..28].try_into().unwrap());
+        if bits & 0o111 != 0 { 0 } else { -13 }
     }
 
     pub fn stat(&self, dir: u64, path: &[u8], flags: u64, out: &mut [u8]) -> i64 {
@@ -1647,7 +1654,7 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         let mode = if name == package::EXECUTABLE_PATH || crate::link::channel::WORKER_VMS != 0 && crate::link::channel::WORKER_PROGRAMS.iter()
             .any(|&(path, _)| path.as_bytes() == name) { 0o100555u32 } else { 0o100444 };
         assert_eq!(files.access(u64::from(AT_FDCWD), name, 5), if mode == 0o100555 { 0 } else { -13 });
-        assert_eq!(files.access(u64::from(AT_FDCWD), name, 2), -13);
+        assert_eq!(files.access(u64::from(AT_FDCWD), name, 2), 0);
         expected[24..28].copy_from_slice(&mode.to_le_bytes());
         expected[48..56].copy_from_slice(&(data.len() as u64).to_le_bytes());
         expected[56..64].copy_from_slice(&4096u64.to_le_bytes());
@@ -1887,6 +1894,26 @@ fn child_inherits_directory_and_can_change_it_independently() {
     assert_eq!(files.directory(), b"/");
     files.select_process(0).unwrap();
     assert_eq!(files.directory(), b"/www");
+}
+
+#[test]
+fn access_checks_existence_and_executable_discovery() {
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    let path = b"/tmp/tool";
+    assert_eq!(files.access(cwd, path, 0), -2);
+    let fd = files.create_temp(cwd, path, 0x42, 0).unwrap();
+    assert!(fd >= 0);
+    assert_eq!(files.access(cwd, path, 6), 0);
+    assert_eq!(files.access(cwd, path, 1), -13);
+    assert_eq!(files.access(cwd, path, 8), -22);
+    for mode in [0o001, 0o010, 0o100] {
+        assert_eq!(files.fchmod(fd as u64, mode), 0);
+        assert_eq!(files.access(cwd, path, 7), 0);
+    }
+    assert_eq!(files.close(fd as u64), 0);
+    assert_eq!(files.unlink(path), 0);
+    assert_eq!(files.access(cwd, path, 6), -2);
 }
 
 #[test]
@@ -2236,7 +2263,7 @@ fn mounted_directory_supports_startup_writability_probe() {
     assert_eq!(files.access(cwd, &probe, 4), 0);
     let fd = files.create_temp(cwd, &probe, 0, 0).unwrap() as u64;
     assert_eq!(files.fchmod(fd, 0o004), 0);
-    assert_eq!(files.access(cwd, &probe, 4), -13);
+    assert_eq!(files.access(cwd, &probe, 4), 0);
     assert_eq!(files.close(fd), 0);
     assert_eq!(files.unlink(&probe), 0);
 }
