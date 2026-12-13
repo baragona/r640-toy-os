@@ -181,7 +181,7 @@ PYMOUNT
     # The kernel's packaged path index can exceed the space between code and
     # mailboxes. Place its constants in the existing read-only library segment.
     library_limit=0x100000
-    if [ "$role" = kernel ] && { [ -n "${PEER_IMAGE_FILES:-}" ] || [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; }; then
+    if [ "$role" = kernel ] && { [ "${LINUX_MODE:-}" = container ] || [ -n "${PEER_IMAGE_FILES:-}" ] || [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; }; then
         if [ "$large_stack" = 1 ]; then library_limit=$((0x100000 - min_stack - 4096)); fi
         echo '*(.rodata .rodata.*)' > "$out/early_rodata.ld"
     else
