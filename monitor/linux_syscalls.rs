@@ -206,7 +206,9 @@ pub(super) fn task_call(ram: &Ram, g: &[u64; 15]) -> Result<(u64, [u64; 6]), i32
                 return Err(38);
             }
             let top = word(5).checked_add(word(6)).ok_or(22)?;
-            if word(6) == 0 || !ram.user_range(word(5) as usize, word(6) as usize, true) { return Err(22); }
+            // The low end may contain an inaccessible pthread guard page.
+            // The common clone path validates the initial SP and TID/TLS pointers.
+            if word(5) == 0 || word(6) == 0 { return Err(22); }
             Ok((op, [word(0), top, word(3), word(2), word(7), 0]))
         }
         61 => {

@@ -1194,4 +1194,17 @@ fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
     assert!(RAM.write(dst, &0u64.to_le_bytes()));
     assert_eq!(group.call(&RAM, &mut regs), Some((-38i64) as u64));
     assert_eq!(regs.gpr, before);
+
+    use super::memory::PAGE;
+    let stack = RAM.map_anonymous(PAGE * 2, 3).unwrap();
+    RAM.change_anonymous(stack, PAGE, Some(0)).unwrap();
+    assert!(!RAM.user_range(stack, PAGE * 2, true));
+    assert!(RAM.write(dst, &args[0].to_le_bytes()));
+    assert!(RAM.write(dst + 40, &(stack as u64).to_le_bytes()));
+    // A stack ending inside the guard must still fail.
+    assert_eq!(group.call(&RAM, &mut regs), Some(EINVAL));
+    assert!(RAM.write(dst + 48, &(2 * PAGE as u64).to_le_bytes()));
+    assert_eq!(group.call(&RAM, &mut regs), Some(2));
+    assert_eq!(regs.gpr, before);
+    assert!(!RAM.user_range(stack, PAGE, true));
 }
