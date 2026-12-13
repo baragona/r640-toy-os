@@ -863,7 +863,7 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     peer.release();
     peer.rearm();
     assert_eq!(request(service, 0, writable, &[]), (1, 4u16.to_le_bytes().to_vec()));
-    assert_eq!(request(service, 0, [GETSOCKOPT, pending, 1, 4], &[]), (0, vec![0; 4]));
+    assert_eq!(request(service, 0, [GETSOCKOPT, pending, 1, 4], &4u32.to_le_bytes()), (0, vec![0; 4]));
     assert!(peer.accept());
     assert_eq!(request(service, 0, [WRITE, pending, 0, 1], b"y").0, 1);
     assert_eq!(peer.read(&mut response, false), Ok(1));
@@ -876,7 +876,7 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
         if !cancel {
             peer.set_listening(false);
             assert_eq!(request(service, 0, writable, &[]), (1, 24u16.to_le_bytes().to_vec()));
-            assert_eq!(request(service, 0, [GETSOCKOPT, pending, 1, 4], &[]), (0, 111i32.to_le_bytes().to_vec()));
+            assert_eq!(request(service, 0, [GETSOCKOPT, pending, 1, 4], &4u32.to_le_bytes()), (0, 111i32.to_le_bytes().to_vec()));
         }
         assert_eq!(request(service, 0, [CLOSE, pending, 0, 0], &[]).0, 0);
     }
@@ -916,11 +916,14 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
         return;
     }
     assert_eq!(fd, 3);
+    for len in [0u32, 3, 5, u32::MAX] {
+        assert_eq!(request(service, 0, [abi::GETSOCKOPT, fd, 1, 3], &len.to_le_bytes()), (-22, vec![]));
+    }
     for (option, value) in [(3, 1i32), (4, 0i32)] {
-        assert_eq!(request(service, 0, [abi::GETSOCKOPT, fd, 1, option], &[]),
+        assert_eq!(request(service, 0, [abi::GETSOCKOPT, fd, 1, option], &4u32.to_le_bytes()),
             (0, value.to_le_bytes().to_vec()));
     }
-    assert_eq!(request(service, 0, [abi::GETSOCKOPT, fd, 6, 3], &[]).0, -92);
+    assert_eq!(request(service, 0, [abi::GETSOCKOPT, fd, 6, 3], &4u32.to_le_bytes()).0, -92);
     assert_eq!(request(service, 0, [abi::SETSOCKOPT, fd, 1, 99], &[0; 4]).0, -92);
     let mut other_port = address;
     other_port[3] ^= 1;
@@ -1130,7 +1133,7 @@ fn socket_packets_and_ethernet_frames() {
     assert_eq!(request(&mut service, 0, [abi::READ, b, 0, 2], &[]).1, b"ab");
     assert_eq!(request(&mut service, 0, [abi::READ, b, 0, 2], &[]).0, -11);
     assert_eq!(request(&mut service, 0, [abi::SETSOCKOPT, b, 1, 16], &1i32.to_le_bytes()).0, 0);
-    assert_eq!(request(&mut service, 0, [abi::GETSOCKOPT, b, 1, 3], &[]).1, 5i32.to_le_bytes());
+    assert_eq!(request(&mut service, 0, [abi::GETSOCKOPT, b, 1, 3], &4u32.to_le_bytes()).1, 5i32.to_le_bytes());
     assert_eq!(request(&mut service, 0, [abi::WRITE, a, 0, 1], b"x").0, 1);
     let (count, received) = request(&mut service, 0, [abi::RECVMSG, b, 0, 1], &[]);
     assert_eq!(count, 1);

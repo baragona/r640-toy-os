@@ -927,6 +927,7 @@ impl<'a> Sockets<'a> {
             FALLOCATE if body != [0; 4] => -95,
             ACCEPT if c & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 => -22,
             EPOLL_CTL if !matches!(b, 1..=3) => -22,
+            GETSOCKOPT if body != 4u32.to_le_bytes() => -22,
             SETSOCKOPT if body.len() != 4 => -92,
             FACCESSAT2 if c & !7 != 0 => -22,
             FACCESSAT2 if b & !0x200 != 0 => -38,
@@ -1194,7 +1195,7 @@ impl<'a> Sockets<'a> {
             },
             SETSOCKOPT if b == SOL_SOCKET && c == SO_PASSCRED =>
                 self.events.set_passcred(fd, body != [0;4]),
-            GETSOCKOPT if b == SOL_SOCKET && c == SO_PASSCRED && body.is_empty() => {
+            GETSOCKOPT if b == SOL_SOCKET && c == SO_PASSCRED => {
                 if let Some((enabled, _)) = self.events.packet_options(fd) {
                     self.reply[8..12].copy_from_slice(&i32::from(enabled).to_le_bytes());
                     copied = 4;
@@ -1207,7 +1208,7 @@ impl<'a> Sockets<'a> {
                     || self.streams.get(index).is_some_and(|stream| stream.client.is_some() && self.descriptors[process].owns(index));
                 match (b, c) {
                     (SOL_SOCKET, SO_TYPE | SO_ERROR | SO_ACCEPTCONN) if !socket => -9,
-                    (SOL_SOCKET, SO_TYPE | SO_ERROR | SO_ACCEPTCONN) if body.is_empty() => {
+                    (SOL_SOCKET, SO_TYPE | SO_ERROR | SO_ACCEPTCONN) => {
                         let value: i32 = if c == SO_TYPE { if self.events.packet_options(fd).is_some() { 5 } else { 1 } }
                             else if c == SO_ACCEPTCONN { i32::from(self.events.local_listening(fd) || (fd == listener_fd && self.listener == Listener::Listening)) }
                             else if matches!(state, Native::Connecting(_)) { 115 }
@@ -1219,7 +1220,6 @@ impl<'a> Sockets<'a> {
                         copied = 4;
                         0
                     }
-                    (SOL_SOCKET, SO_TYPE | SO_ERROR | SO_ACCEPTCONN) => -22,
                     _ => -92,
                 }
             }

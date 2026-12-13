@@ -937,16 +937,15 @@ impl Process {
             GETSOCKOPT => {
                 let (ptr, len) = (gpr[9] as usize, gpr[7] as usize);
                 let mut n = [0; 4];
-                if !ram.user_range(len, 4, true)
-                    || !ram.read(len, &mut n)
+                if !ram.user_range(len, 4, true) || !ram.read(len, &mut n)
                     || !ram.user_range(ptr, 4, true)
                 {
                     Some(14)
-                } else if u32::from_ne_bytes(n) != 4 {
-                    Some(22)
                 } else {
-                    args = [GETSOCKOPT, a, b, c];
-                    expected = Reply::buffer(Output::Fixed, ptr, 4);
+                    packet[HEADER..HEADER + 4].copy_from_slice(&n);
+                    size += 4;
+                    let capacity = (u32::from_ne_bytes(n) as usize).min(4);
+                    expected = Reply::buffer(Output::Fixed, ptr, capacity);
                     None
                 }
             }
@@ -1531,6 +1530,27 @@ mod tests {
             }
             assert!(kernel.send(&0u64.to_le_bytes()));
             assert!(process.ready(&MAPPED, &mut regs[0]));
+        }
+        // The service decides which lengths it supports. A misbehaving
+        // service still cannot return more than the caller offered.
+        for len in [2u32, 4, 8] {
+            let mut process = Process::new(0);
+            let mut regs = [0; 15];
+            regs[0] = GETSOCKOPT;
+            regs[9] = dst as u64;
+            regs[7] = (dst + 8) as u64;
+            assert!(MAPPED.write(dst, &[99; 4]));
+            assert!(MAPPED.write(dst + 8, &len.to_ne_bytes()));
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut msg = [0; HEADER + 4];
+            assert_eq!(kernel.receive(&mut msg), Received::Message(msg.len()));
+            assert_eq!(&msg[HEADER..], &len.to_ne_bytes());
+            assert!(kernel.send(&[0; 12]));
+            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert_eq!(regs[0] as i64, if len < 4 { -5 } else { 0 });
+            let mut value = [0; 4];
+            assert!(MAPPED.read(dst, &mut value));
+            assert_eq!(value, if len < 4 { [99; 4] } else { [0; 4] });
         }
         // An unknown ioctl must not dereference or expose the third argument.
         for command in [FIONBIO, FIOASYNC, u64::MAX] {
