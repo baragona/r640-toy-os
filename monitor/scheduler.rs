@@ -1692,6 +1692,12 @@ fn step(
                         });
                     }
                 }
+                // A single-threaded vfork can use a private worker copy and
+                // exec any program granted by the caller's own image.
+                let worker_vfork = nr == 58 && channel::PEER_FORK
+                    && (matches!(role, Role::ExecChild | Role::Worker(_))
+                        || role == Role::Linux && channel::PRIMARY_CHILDREN != 0)
+                    && slot == 0 && group.live_mask() == 1 && !group.vfork_active();
                 // An independently started primary has an idle exec VM. The
                 // manager owns that slot in health-gated deployments.
                 let primary_exec = channel::CONTAINER_PROCESS && !channel::EXEC_AFTER_LISTEN
@@ -1773,7 +1779,7 @@ fn step(
                         cpu.regs.gpr[0] = (-11i64) as u64;
                         return Some(true);
                     }
-                    if nr == 58 || (nr == 56 && arg == 0x4111) {
+                    if (nr == 58 && !worker_vfork) || (nr == 56 && arg == 0x4111) {
                         let stack = if nr == 58 { 0 } else { cpu.regs.gpr[4] };
                         if VFORK_PARENT.compare_exchange(NO_VFORK_PARENT, id, core::sync::atomic::Ordering::AcqRel, Relaxed).is_err() {
                             cpu.regs.gpr[0] = (-11i64) as u64;
@@ -1791,11 +1797,6 @@ fn step(
                     }
                 }
                 let clone_process = nr == 56 && matches!(arg, 17 | 0x0120_0011) && cpu.regs.gpr[4] == 0;
-                // A nested vfork gets a private process copy. Support the
-                // single-threaded exec/exit pattern without lending VM memory.
-                let worker_vfork = nr == 58 && channel::PEER_FORK
-                    && matches!(role, Role::ExecChild | Role::Worker(_))
-                    && slot == 0 && group.live_mask() == 1;
                 if channel::WORKER_VMS != 0 && (nr == 57 || clone_process || worker_vfork)
                     && (channel::PEER_FORK && matches!(role, Role::PeerProcess | Role::SecondProcess) || role == Role::Linux && (channel::PRIMARY_CHILDREN != 0 || nr == 57 || VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER)
                         || role == Role::ExecChild && (channel::PRIMARY_CHILDREN != 0 || nr == 57 || NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire))

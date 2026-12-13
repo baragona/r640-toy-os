@@ -224,8 +224,11 @@ the database and its rollback journal. The database survives closing and
 reopening a connection and is discarded on reboot.
 
 [The fork probe](probes/fork.py) checks identities, exit status, parent memory
-and slot reuse.
-
+and slot reuse. [The subprocess timeout probe](probes/subprocess_timeout.py)
+checks that the primary process can launch its packaged interpreter, terminate
+a timed-out child and start another one. Run it with a private container pair
+and at least one primary worker (`PRIMARY_FORK=1`). Include the interpreter
+path in the OCI image's executable list.
 
 In the Passenger prefork profile, `LINUX_THREAD_POOL` sets the workload's
 shared helper-thread budget. With `LINUX_CORE_THREADS=17` and
