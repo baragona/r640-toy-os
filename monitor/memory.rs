@@ -548,6 +548,18 @@ impl Ram {
             Some(())
         })
     }
+    // Called after the service and its clients have all detached. The
+    // published tmpfs view is a prefix of this service's storage grant.
+    fn revoke_storage(&self) {
+        let Some(grant) = self.10.wait(|slot| slot.take()) else { return; };
+        self.mailboxes().file_data.wait(|data| {
+            if data.is_some_and(|view| view.as_ptr() == grant.data.as_ptr()) {
+                *data = None;
+            }
+        });
+        for byte in grant.leaves.iter().chain(grant.data) { byte.store(0, Relaxed); }
+    }
+
     pub(super) fn publish_file_data(&self) -> Option<()> {
         let count = super::channel::FILE_PAGES;
         if count == 0 { return Some(()); }
@@ -1329,7 +1341,7 @@ impl Ept {
         }
         Some(())
     }
-    /// Replace a stopped prefork process image in its permanently assigned bank.
+    /// Replace a stopped prefork process image in its current bank.
     /// The caller must exclude guest entry through the complete reload. A failed
     /// reload leaves the process stopped. Device and kernel images are ineligible.
     pub(super) fn reload_process(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
@@ -1354,6 +1366,7 @@ impl Ept {
         self.scrub(ram, 0..0)?;
         self.root = EptDirectory::empty();
         self.storage = None;
+        ram.revoke_storage();
         ram.11.wait(|ranges| *ranges = Sparse::EMPTY);
         if let Some(bank) = expected {
             let claimed = BANK_CLAIMED.get(bank)?;
@@ -1936,7 +1949,8 @@ mod private_ethernet_tests {
 
 #[test]
 fn storage_grant_requires_exact_kernel_segment_and_unique_owner() {
-    static OWNER: Ram = Ram::new();
+    static BANK: MailboxBank = MailboxBank::new();
+    static OWNER: Ram = Ram::with_mailboxes(&[], &BANK);
     static OTHER: Ram = Ram::new();
     assert!(OWNER.reserve_storage("0", |_| panic!()).is_none());
     assert!(OWNER.reserve_storage("1501", |_| panic!()).is_none());
@@ -1957,6 +1971,13 @@ fn storage_grant_requires_exact_kernel_segment_and_unique_owner() {
     ] {
         assert!(OWNER.storage_segment(role, address, bytes, file, flags).is_none());
     }
+    let grant = OWNER.storage_segment(Role::Kernel, HIGH_BASE, len, 0, 6).unwrap();
+    grant.data[0].store(77, Relaxed);
+    BANK.file_data.wait(|data| *data = Some(&grant.data[..PAGE]));
+    Ept::new().reclaim(&OWNER, None).unwrap();
+    assert!(OWNER.storage_segment(Role::Kernel, HIGH_BASE, len, 0, 6).is_none());
+    assert!(BANK.file_data.wait(|view| view.is_none()));
+    assert!(grant.data.iter().chain(grant.leaves).all(|byte| byte.load(Relaxed) == 0));
 }
 
 #[test]

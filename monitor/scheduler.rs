@@ -1022,10 +1022,14 @@ impl Manager {
                                     let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
                                     caps.wait(|space| *space = Space::new());
                                     if !self.created[QUEUE_BASES[vm]] { continue; }
+                                    if ROLES[vm].linux_abi() {
+                                        thread_group(vm).wait(|group| group.retire_group());
+                                    }
                                     let bank = self.banks[vm].map(|lease| lease.bank);
                                     EPTS[vm].wait(|ept| ept.reclaim(&RAM[vm], bank))?;
                                     for id in QUEUE_BASES[vm]..QUEUE_BASES[vm + 1] {
                                         if !self.created[id] { continue; }
+                                        FUTEX_STATE[id].store(FUTEX_IDLE, Relaxed);
                                         cpu_storage(id)?.wait(|cpu| *cpu = vmx::Cpu::new());
                                         CPU_SLOT[id].store(VCPUS, core::sync::atomic::Ordering::Release);
                                         self.slots.release(id)?;
@@ -1034,6 +1038,7 @@ impl Manager {
                             }
                             self.containers.finish_stop(owner, &CONTAINER_OWNER, &mut self.banks,
                                 &mut self.authority, |vm| self.created[QUEUE_BASES[vm]])?;
+                            super::serial_status::record(b"reclaimed", owner, op & CONTAINER_TOKEN);
                         }
                         BELLS.tick();
                         live
