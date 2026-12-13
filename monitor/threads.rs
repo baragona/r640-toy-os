@@ -53,9 +53,11 @@ impl SignalStack {
 const SIGTERM: u64 = 15;
 const TERM_MASK: u64 = 1 << (SIGTERM - 1);
 const SIGINFO_BYTES: usize = 128;
+const SIGCHLD: u64 = 17;
 const SIGUSR1: u64 = 10;
 const USR1_MASK: u64 = 1 << (SIGUSR1 - 1);
 struct SignalDelivery {
+    number: u64,
     handler: u64,
     restorer: u64,
     mask: u64,
@@ -126,6 +128,7 @@ pub struct Threads {
     active: usize,
     next_id: u32,
     children: child_processes::Children<MAX_THREADS>,
+    child_notice: bool,
     admitted: [bool; MAX_THREADS],
     futex_order: [u8; MAX_THREADS],
 }
@@ -155,6 +158,7 @@ impl Threads {
             active: 0,
             next_id: 2,
             children: child_processes::Children::new(),
+            child_notice: false,
             admitted, futex_order,
         }
     }
@@ -194,6 +198,7 @@ impl Threads {
         }
         if let Some(addr) = child_tid { dest.write(addr, &pid.to_le_bytes()).then_some(())?; }
         child.children = child_processes::Children::new();
+        child.child_notice = false;
         child.admitted[1..].fill(matches!(target, ForkTarget::Worker(_)));
         let endpoint = match target {
             ForkTarget::Worker(index) => super::channel::worker_mailbox(index),
@@ -311,7 +316,10 @@ impl Threads {
     }
 
     pub fn worker_terminated(&mut self, index: usize, status: Termination) -> Option<()> {
-        self.children.terminated(ForkTarget::Worker(index).wait_slot(), status)
+        self.children.terminated(ForkTarget::Worker(index).wait_slot(), status)?;
+        // Coalesce notifications. The exit statuses remain available to wait4.
+        self.child_notice = true;
+        Some(())
     }
 
     pub fn child_exited(&mut self, status: u8) {
@@ -383,6 +391,7 @@ impl Threads {
     }
 
     pub fn reset_exec_signal_stack(&mut self) {
+        self.child_notice = false;
         let thread = &mut self.slots[self.active];
         thread.signal_stack = SignalStack::DISABLED;
         thread.pending_signal = None;
@@ -477,11 +486,28 @@ impl Threads {
             t.syscall.interrupt_wait();
         }
         if !t.syscall.ready(ram, &mut regs.gpr[0]) { return Some(false); }
+        // Deliver only to a runnable user context. No restart of a blocked
+        // syscall or nested signal frame is needed for this notification.
+        if self.child_notice && t.pending_signal.is_none() && t.signal_return.is_none()
+            && read64(ram, ram.signal_mask_slot(slot)) & (1 << (SIGCHLD - 1)) == 0
+            && UserState::in_user_mode()? {
+            self.child_notice = false;
+            let base = super::memory::SIGNAL_ACTIONS + (SIGCHLD as usize - 1) * 32;
+            let handler = read64(ram, base);
+            let restorer = read64(ram, base + 16);
+            const RESTORER: u64 = 0x04000000;
+            const RESTART: u64 = 0x10000000;
+            if read64(ram, base + 8) & !RESTART == RESTORER && ram.executable_address(handler)
+                && ram.executable_address(restorer) {
+                t.pending_signal = Some(SignalDelivery { number: SIGCHLD, handler, restorer, mask: read64(ram, base + 24) });
+            }
+        }
         if let Some(signal) = &t.pending_signal {
+            let bit = 1u64 << (signal.number - 1);
             let mask_addr = ram.signal_mask_slot(slot);
             let old_mask = read64(ram, mask_addr);
             let delivery_mask = if regs.gpr[0] as i64 == -4 { poll_mask.unwrap_or(old_mask) } else { old_mask };
-            if t.signal_return.is_some() || delivery_mask & USR1_MASK != 0 || !UserState::in_user_mode()? { return Some(true); }
+            if t.signal_return.is_some() || delivery_mask & bit != 0 || !UserState::in_user_mode()? { return Some(true); }
             let state = vmx::user_state()?;
             // Honor the x86-64 red zone and the SysV entry alignment. Only the
             // return address is user-controlled. Restoration uses the saved VM state.
@@ -493,9 +519,9 @@ impl Threads {
                 return Some(false);
             };
             ram.write(stack as usize, &signal.restorer.to_le_bytes()).then_some(())?;
-            ram.write(mask_addr, &(delivery_mask | USR1_MASK | signal.mask).to_le_bytes()).then_some(())?;
+            ram.write(mask_addr, &(delivery_mask | bit | signal.mask).to_le_bytes()).then_some(())?;
             t.signal_return = Some(SignalReturn { registers: regs.clone(), state, mask: old_mask });
-            regs.gpr[5] = SIGUSR1;
+            regs.gpr[5] = signal.number;
             state.enter_signal(signal.handler, stack)?;
             t.pending_signal = None;
         }
@@ -581,7 +607,7 @@ impl Threads {
                     return Some((-95i64) as u64);
                 }
                 let t = &mut self.slots[slot];
-                t.pending_signal = Some(SignalDelivery { handler, restorer, mask: read64(ram, base + 24) });
+                t.pending_signal = Some(SignalDelivery { number: SIGUSR1, handler, restorer, mask: read64(ram, base + 24) });
                 if t.syscall.poll_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & USR1_MASK == 0 {
                     t.syscall.interrupt_wait();
                     if t.wait_child.take().is_some() || t.wait.is_some() {
@@ -1001,4 +1027,29 @@ fn futex_wakes_follow_arrival_order_even_when_a_low_slot_requeues() {
     assert_eq!(group.wake(4096, 2, u32::MAX), 2);
     assert!(group.futex_waiting(0));
     assert!(!group.futex_waiting(1) && !group.futex_waiting(2));
+}
+
+#[test]
+fn child_notifications_coalesce_while_masked_without_consuming_wait_status() {
+    static RAM: Ram = Ram::new();
+    let mut group = Threads::new();
+    let mut regs = Registers::new();
+    let mut generation = 1;
+    let mask = RAM.signal_mask_slot(0);
+    assert!(RAM.write(mask, &(1u64 << (SIGCHLD - 1)).to_ne_bytes()));
+    for index in 0..2 {
+        let slot = ForkTarget::Worker(index).wait_slot();
+        group.children.start(slot, 20 + index as i32).unwrap();
+        group.worker_terminated(index, Termination::Exit(0)).unwrap();
+    }
+    assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
+    assert!(group.child_notice);
+    assert!(RAM.write(mask, &0u64.to_ne_bytes()));
+    // The default disposition ignores the notification, preserving both exits.
+    assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
+    assert!(!group.child_notice);
+    assert!(group.slots[0].pending_signal.is_none());
+    for pid in [20, 21] {
+        assert_eq!(group.children.try_wait(pid, |_| true), i64::from(pid));
+    }
 }
