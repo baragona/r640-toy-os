@@ -948,18 +948,17 @@ impl Process {
                     }
                     Ok((field(2) as usize, field(3) as usize))
                 })();
-                match vectors.and_then(|(ptr, count)| marshal_iovecs(ram, ptr, count, nr, &mut packet[HEADER..])) {
+                // Reserve the descriptor trailer before choosing a short
+                // stream write. Only payload bytes count toward the result.
+                let payload = &mut packet[HEADER..HEADER + LIMIT - rights_len];
+                match vectors.and_then(|(ptr, count)| marshal_iovecs(ram, ptr, count, nr, payload)) {
                     Err(errno) => Some(errno),
                     Ok((dst, capacity)) => {
                         let (op, flags) = match nr {
                             RECVMSG => (RECVMSG, c | ((control.1 as u64) << 32)),
                             SENDMSG if rights_len != 0 => {
                                 let start = HEADER + capacity;
-                                let Some(dest) = packet.get_mut(start..start + rights_len) else {
-                                    gpr[0] = (-90i64) as u64;
-                                    return Some(true);
-                                };
-                                dest.copy_from_slice(&rights[..rights_len]);
+                                packet[start..start + rights_len].copy_from_slice(&rights[..rights_len]);
                                 size += rights_len;
                                 (SENDMSG, c & MSG_DONTWAIT)
                             }
@@ -1559,6 +1558,28 @@ mod tests {
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
         assert_eq!(regs[0] as i64, -90);
         assert_eq!(kernel.receive(&mut send), Received::Empty);
+        // A full-size stream write still carries its descriptor exactly once.
+        let control = dst + 640;
+        let body = dst + 1024;
+        assert!(MAPPED.write(body, &[0x5a; LIMIT]));
+        assert!(MAPPED.write(vector, &(body as u64).to_ne_bytes()));
+        assert!(MAPPED.write(vector + 8, &(LIMIT as u64).to_ne_bytes()));
+        assert!(MAPPED.write(header + 24, &1u64.to_ne_bytes()));
+        assert!(MAPPED.write(header + 32, &(control as u64).to_ne_bytes()));
+        assert!(MAPPED.write(header + 40, &20u64.to_ne_bytes()));
+        assert!(MAPPED.write(control, &20u64.to_ne_bytes()));
+        assert!(MAPPED.write(control + 8, &[1u32, 1, 42].map(u32::to_ne_bytes).concat()));
+        regs[0] = SENDMSG;
+        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        let mut batch = [0; HEADER + LIMIT];
+        assert_eq!(kernel.receive(&mut batch), Received::Message(batch.len()));
+        assert_eq!(word(&batch, 0), Some(SENDMSG));
+        assert_eq!(word(&batch, 3), Some((LIMIT - 4) as u64));
+        assert_eq!(&batch[HEADER..HEADER + LIMIT - 4], &[0x5a; LIMIT - 4]);
+        assert_eq!(&batch[HEADER + LIMIT - 4..], &42u32.to_ne_bytes());
+        assert!(kernel.send(&960u64.to_ne_bytes()));
+        assert!(process.ready(&MAPPED, &mut regs[0]));
+        assert_eq!(regs[0], 960);
         // The source and destination can alias. Snapshot the request before
         // sending, and retain the output pointer only in the monitor.
         let limits = [48u8; RLIMIT_BYTES];
