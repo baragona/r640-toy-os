@@ -5,43 +5,41 @@ the build host. The script verifies the published x86-64 ELF payloads before
 installing them. SQLite is distributed UPX-packed and unpacked before boot
 so its startup needs no executable anonymous mappings.
 
-### OCI servers
+### OCI workloads
 
 Use the [OCI importer](../container_images/oci.md) for nginx, HAProxy,
-Redis and memcached. After fetching the verified binaries, run from the
-repository root. Change the target and address for each server. The nginx
+Redis, memcached, Bash and SQLite. After fetching the verified binaries, run from the
+repository root. Change the target and address for each workload. The nginx
 image includes the transfer fixture and writes its PID in the container's
 temporary directory.
 
 ```sh
 stage=$(mktemp -d)
 target=nginx
+diagnostic=0
+output=production
 address=192.168.1.9
 ip=$(python3 -c 'import ipaddress,sys; print(hex(int(ipaddress.IPv4Address(sys.argv[1]))))' "$address")
 docker buildx build --platform linux/amd64 --target "$target" --load \
   --build-context binaries=/tmp/toy-payloads -t "toy-server:$target" workloads/server_binaries
 skopeo copy "docker-daemon:toy-server:$target" "oci:$stage/image:latest"
 case "$target" in
+  bash|sqlite3) diagnostic=1; output=test-image; set -- ;;
   redis) set -- --cmd --bind "$address" ;;
   memcached) set -- --cmd -l "$address" -t 1 ;;
   *) set -- ;;
 esac
 python3 workloads/container_images/package_oci.py "$stage/image" "$stage/payload" --tag latest "$@"
-docker buildx build --build-context linux-payload="$stage/payload" \
+docker buildx build --target "$output" --build-context linux-payload="$stage/payload" \
   --build-arg LINUX_EXECUTABLE=image-init --build-arg LINUX_MODE=container \
-  --build-arg TOY_IPV4="$ip" --build-arg LINUX_BIND="$address" -o "type=local,dest=$stage/efi" .
+  --build-arg LINUX_DIAGNOSTIC="$diagnostic" --build-arg TOY_IPV4="$ip" --build-arg LINUX_BIND="$address" -o "type=local,dest=$stage/efi" .
 ```
 
-### Raw test fixtures
+### Standalone command checks
 
-SQLite recovery, SSH stream bridging and TLS probes use test-specific VM
-roles, injected keys or scripted startup. Keep those fixtures in their
-raw build contexts. For the SQLite transaction test, build from the repository root:
-
-    docker buildx build --target test-image \
-      --build-context linux-payload=/tmp/toy-payloads \
-      --build-arg LINUX_EXECUTABLE=sqlite3 --build-arg LINUX_DIAGNOSTIC=1 \
-      --build-arg TOY_IPV4=0xc0a801fd -o type=local,dest=out/sqlite .
+Use `target=sqlite3` or `target=bash` above. Both images carry their own
+command and print the result to diagnostic stdout. The hardware results
+below predate the OCI conversion.
 
 On DV768M2, the published SQLite CLI created a table, inserted 6 and 7,
 rolled back an insertion of 100, and selected the product of the minimum
@@ -49,7 +47,7 @@ and maximum. The toy OS diagnostic report showed stdout `42\n` and exit
 status 0. SQLite also reported that the optional per-user startup file
 could not be located. The database is in memory.
 
-    python3 diagnostics/guest_status.py 192.168.1.253
+    python3 diagnostics/guest_status.py "$address"
 
 On the same R640, the pinned nginx 1.31.6 binary served an HTTP 200 with
 the body `nginx on toy OS` over the LAN address on port 8080. The Bash image
@@ -114,7 +112,8 @@ the replacement pages. A range containing an unmapped page returns ENOMEM.
 
 The pinned HAProxy 3.3.6 ELF has no interpreter or shared-library dependency.
 The test configuration listens on port 8080 and uses the nginx upstream at
-192.168.1.9:8080. Use `target=nginx` for the upstream and `target=haproxy` for the proxy, each with its own address. Both machines must be able to reach each other over IPv4.
+192.168.1.9:8080. Use `target=nginx
+diagnostic=0` for the upstream and `target=haproxy` for the proxy, each with its own address. Both machines must be able to reach each other over IPv4.
 
     python3 workloads/server_binaries/check-transfer.py 192.168.1.9
     python3 workloads/server_binaries/check-transfer.py 192.168.1.253
