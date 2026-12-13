@@ -216,6 +216,30 @@ fn list_open_descriptors(service: &mut sockets::Sockets) {
     for fd in [root, listing] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
 }
 
+// scandir(fd) duplicates its input and rewinds the shared cursor on close.
+fn scan_directory_by_descriptor(service: &mut sockets::Sockets) {
+    use abi::*;
+    let cwd = (-100i64) as u64;
+    let dir = b"/tmp/scan";
+    assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], dir).0, 0);
+    let fd = request(service, 0, [OPENAT, cwd, 0, 0x90000], dir).0;
+    assert!(fd >= 0);
+    let fd = fd as u64;
+    let copy = request(service, 0, [FCNTL, fd, 1030, 0], &[]).0;
+    assert!(copy >= 0, "F_DUPFD_CLOEXEC returned {copy}");
+    let copy = copy as u64;
+    assert_ne!(fd, copy);
+    assert_eq!(request(service, 0, [FCNTL, copy, 1, 0], &[]).0, 1);
+    let first = request(service, 0, [GETDENTS64, copy, 0, 128], &[]);
+    assert!(first.0 > 0);
+    assert_eq!(request(service, 0, [GETDENTS64, fd, 0, 128], &[]).0, 0);
+    assert_eq!(request(service, 0, [LSEEK, copy, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, copy, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [GETDENTS64, fd, 0, 128], &[]), first);
+    assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [UNLINKAT, cwd, 0, 0x200], dir).0, 0);
+}
+
 // Passenger keeps a directory handle and opens its worker's response relative to it.
 fn response_file_under_directory_fd(service: &mut sockets::Sockets) {
     use abi::*;
@@ -1311,6 +1335,7 @@ fn socket_packets_and_ethernet_frames() {
     } else if let Some(ip) = net::STREAM_PEER { granted_byte_stream(&mut service, ip); }
     if link::channel::CONTAINER_PROCESS && !link::channel::SQL_RECOVERY_TEST {
         save_stdin_for_here_document(&mut service);
+        scan_directory_by_descriptor(&mut service);
     }
     list_open_descriptors(&mut service);
     reopen_inherited_pipe(&mut service);

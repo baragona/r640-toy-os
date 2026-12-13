@@ -1283,6 +1283,11 @@ impl Files {
     pub fn seek(&mut self, fd: u64, offset: i64, whence: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
         if self.fifo_handle(fd).is_some() { return -29; }
+        // rewinddir resets the position shared by every duplicate.
+        if whence == 0 && offset == 0 && matches!(h.node, Node::TmpDir | Node::RuntimeDirectory(_)) {
+            self.position(h.description, 0);
+            return 0;
+        }
         let length = match h.node {
             Node::Temporary(i) => self.temporary[i].len(),
             other => match other.contents() { Some(bytes) => bytes.len(), None => return -22 },

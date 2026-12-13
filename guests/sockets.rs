@@ -1429,7 +1429,7 @@ impl<'a> Sockets<'a> {
                     Err(e) => e,
                 }
             }
-            FCNTL if crate::files::HIGH_FILE_FDS.contains(&fd) && matches!(b, 0 | 1030) =>
+            FCNTL if matches!(b, 0 | 1030) && self.files.status_flags(fd).is_some() =>
                 self.files.duplicate(fd, c, b == 1030),
             DUP if self.files.status_flags(fd).is_some() => self.files.duplicate(fd, 0, false),
             DUP | FCNTL if !SSH && !crate::link::channel::SQL_RECOVERY_TEST
