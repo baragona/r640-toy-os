@@ -490,7 +490,7 @@ impl Threads {
         // syscall or nested signal frame is needed for this notification.
         if self.child_notice && t.pending_signal.is_none() && t.signal_return.is_none()
             && read64(ram, ram.signal_mask_slot(slot)) & (1 << (SIGCHLD - 1)) == 0
-            && UserState::in_user_mode()? {
+            && UserState::can_deliver_signal()? {
             self.child_notice = false;
             let base = super::memory::SIGNAL_ACTIONS + (SIGCHLD as usize - 1) * 32;
             let handler = read64(ram, base);
@@ -507,7 +507,7 @@ impl Threads {
             let mask_addr = ram.signal_mask_slot(slot);
             let old_mask = read64(ram, mask_addr);
             let delivery_mask = if regs.gpr[0] as i64 == -4 { poll_mask.unwrap_or(old_mask) } else { old_mask };
-            if t.signal_return.is_some() || delivery_mask & bit != 0 || !UserState::in_user_mode()? { return Some(true); }
+            if t.signal_return.is_some() || delivery_mask & bit != 0 || !UserState::can_deliver_signal()? { return Some(true); }
             let state = vmx::user_state()?;
             // Honor the x86-64 red zone and the SysV entry alignment. Only the
             // return address is user-controlled. Restoration uses the saved VM state.
@@ -1045,6 +1045,11 @@ fn child_notifications_coalesce_while_masked_without_consuming_wait_status() {
     assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
     assert!(group.child_notice);
     assert!(RAM.write(mask, &0u64.to_ne_bytes()));
+    // Unmasking cannot redirect a pending exception into the signal handler.
+    vmx::ENTRY_PENDING.set(true);
+    assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
+    assert!(group.child_notice);
+    vmx::ENTRY_PENDING.set(false);
     // The default disposition ignores the notification, preserving both exits.
     assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
     assert!(!group.child_notice);

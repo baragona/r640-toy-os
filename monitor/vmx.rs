@@ -439,9 +439,14 @@ mod vmcs {
                 interruptibility: 0,
             }
         }
-        pub fn in_user_mode() -> Option<bool> { Some(read(GUEST_CS_SELECTOR)? & 3 == 3) }
+        // A reflected SYSCALL still needs its #UD delivered at the original
+        // RIP. Redirecting entry now would inject it into the handler instead.
+        pub fn can_deliver_signal() -> Option<bool> {
+            const VALID: u64 = 1 << 31;
+            Some(read(GUEST_CS_SELECTOR)? & 3 == 3 && read(ENTRY_INTERRUPTION_INFO)? & VALID == 0)
+        }
         pub fn enter_signal(mut self, handler: u64, stack: u64) -> Option<()> {
-            if read(GUEST_CS_SELECTOR)? & 3 != 3 { return None; }
+            if !Self::can_deliver_signal()? { return None; }
             self.rip = handler;
             self.rsp = stack;
             self.flags &= !((1 << 8) | (1 << 10) | (1 << 16));
