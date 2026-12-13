@@ -59,14 +59,14 @@ pub const CLOCK_GETRES: u64 = 229;
 
 // The monitor quantizes all guest clock samples to whole milliseconds.
 pub fn clock_getres(id: u64, dst: u64, write: impl FnOnce(u64, u64, u64) -> bool) -> i64 {
-    if !matches!(id, 0 | 1 | 6) { return -22; }
+    if !matches!(id, 0 | 1 | 3 | 6) { return -22; }
     if dst == 0 || write(dst, 0, 1_000_000) { 0 } else { -14 }
 }
 
 #[test]
 fn clock_resolution_uses_guest_precision_and_allows_a_null_result() {
     assert!(handles_syscall(CLOCK_GETRES));
-    for id in [0, 1, 6] {
+    for id in [0, 1, 3, 6] {
         assert_eq!(clock_getres(id, 42, |d, s, ns| (d,s,ns) == (42,0,1_000_000)), 0);
         assert_eq!(clock_getres(id, 0, |_,_,_| panic!()), 0);
     }
@@ -130,7 +130,7 @@ fn times_returns_elapsed_ticks_and_checks_optional_tms() {
 
 pub fn clock_gettime(id: u64, dst: u64, sample: impl FnOnce(u32) -> (u64, u32),
     write: impl FnOnce(u64, u64, u64) -> bool) -> i64 {
-    let source = match id { 0 => 0, 1 | 6 => 1, _ => return -22 };
+    let source = match id { 0 | 3 => id as u32, 1 | 6 => 1, _ => return -22 };
     let (seconds, nanos) = sample(source);
     if seconds == u64::MAX { return -22; }
     if write(dst, seconds, u64::from(nanos)) { 0 } else { -14 }
@@ -139,7 +139,7 @@ pub fn clock_gettime(id: u64, dst: u64, sample: impl FnOnce(u32) -> (u64, u32),
 #[test]
 fn clock_ids_select_a_single_sample_and_propagate_copy_failures() {
     assert!(handles_syscall(CLOCK_GETTIME));
-    for (id, source) in [(0, 0), (1, 1), (6, 1)] {
+    for (id, source) in [(0, 0), (1, 1), (3, 3), (6, 1)] {
         assert_eq!(clock_gettime(id, 42, |s| { assert_eq!(s, source); (9, 17) },
             |dst, s, ns| (dst, s, ns) == (42, 9, 17)), 0);
     }

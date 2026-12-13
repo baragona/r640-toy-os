@@ -68,6 +68,7 @@ struct SignalReturn {
 static HELPERS: thread_pool::ThreadPool = thread_pool::ThreadPool::new(super::channel::THREAD_POOL_MASK);
 
 struct Thread {
+    guest_ticks: u64,
     term_wait: Option<usize>, // Optional siginfo address, zero when the caller discards it.
     pending_term: Option<u32>, // Sending process ID for SI_TKILL.
     pending_signal: Option<SignalDelivery>,
@@ -85,7 +86,7 @@ impl Thread {
         Self {
             term_wait: None, pending_term: None, pending_signal: None, signal_return: None,
             signal_stack: SignalStack::DISABLED,
-            id: 0,
+            id: 0, guest_ticks: 0,
             wait: None, wait_child: None,
             regs: Registers::new(),
             state: UserState::new(),
@@ -94,6 +95,7 @@ impl Thread {
     }
 }
 struct SuspendedParent {
+    guest_ticks: u64,
     signal_stack: SignalStack,
     regs: Registers,
     state: UserState,
@@ -217,7 +219,7 @@ impl Threads {
             ForkTarget::First => &mailbox.socket_control().fork_generation,
         };
         if self.children.start(target.wait_slot(), pid as i32).is_none() { return Some(EAGAIN); }
-        child.slots[0] = Thread { term_wait: None, pending_term: None, pending_signal: None, signal_return: None, signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
+        child.slots[0] = Thread { guest_ticks: 0, term_wait: None, pending_term: None, pending_signal: None, signal_return: None, signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
             syscall };
         if let ForkTarget::Worker(_) = target {
             child.pending_inheritance = Some((endpoint, pid));
@@ -240,7 +242,7 @@ impl Threads {
         let mailbox = ram.mailboxes().socket_endpoint(endpoint)?;
         let pid = self.next_id.max(65536);
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
-        let mut parent = SuspendedParent { signal_stack: self.slots[0].signal_stack, regs: regs.clone(), state: vmx::user_state()?,
+        let mut parent = SuspendedParent { guest_ticks: self.slots[0].guest_ticks, signal_stack: self.slots[0].signal_stack, regs: regs.clone(), state: vmx::user_state()?,
             context: [0; size_of::<super::shim_syscalls::ThreadContext>()],
             actions: [0; size_of::<super::shim_syscalls::Dispositions>()],
             session_leader: read64(ram, super::memory::SESSION_LEADER), pid };
@@ -263,6 +265,7 @@ impl Threads {
         self.slots[0].syscall.select_file_table(super::channel::SUBPROCESS_TABLE)?;
         mailbox.socket_control().vfork_generation.store(pid, core::sync::atomic::Ordering::Release);
         self.next_id = next;
+        self.slots[0].guest_ticks = 0;
         self.parent = Some(parent);
         Some(0)
     }
@@ -295,6 +298,7 @@ impl Threads {
         ram.write(super::memory::SESSION_LEADER, &parent.session_leader.to_le_bytes()).then_some(())?;
         self.slots[0].signal_stack = parent.signal_stack;
         parent.state.restore()?;
+        self.slots[0].guest_ticks = parent.guest_ticks;
         *regs = parent.regs;
         regs.gpr[0] = u64::from(parent.pid);
         Some(parent.pid)
@@ -401,6 +405,15 @@ impl Threads {
             t.id = 0;
         }
     }
+    // Charge only the thread incarnation that entered the guest. A sibling
+    // may have retired the slot while this vCPU was returning to the monitor.
+    pub fn charge_guest(&mut self, slot: usize, generation: u32, ticks: u64) -> Option<u64> {
+        let t = self.slots.get_mut(slot)?;
+        if generation == 0 || t.id != generation { return None; }
+        t.guest_ticks = t.guest_ticks.saturating_add(ticks);
+        Some(t.guest_ticks)
+    }
+
     pub fn select_live(&mut self, slot: usize, generation: u32) -> bool {
         self.active = slot;
         generation != 0 && self.slots[slot].id == generation
@@ -649,6 +662,7 @@ impl Threads {
                 let mask = read64(ram, ram.signal_mask_slot(self.active));
                 ram.write(ram.signal_mask_slot(i), &mask.to_ne_bytes()).then_some(())?;
                 self.slots[i] = Thread {
+                    guest_ticks: 0,
                     term_wait: None, pending_term: None, pending_signal: None, signal_return: None,
                     signal_stack: SignalStack::DISABLED,
                     id,
@@ -880,6 +894,20 @@ fn exited_children_keep_their_status_without_occupying_the_execution_slot() {
     for (i, &pid) in pids.iter().enumerate().rev() {
         assert_eq!(worker.children.try_wait(pid, |s| s == (i as i32) << 8), i64::from(pid));
     }
+}
+
+#[test]
+fn guest_clock_follows_thread_incarnation() {
+    let mut group = Threads::with_endpoint(0, 2);
+    group.slots[1].id = 2;
+    assert_eq!(group.charge_guest(0, 1, 7), Some(7));
+    assert_eq!(group.charge_guest(1, 2, 3), Some(3));
+    assert_eq!(group.charge_guest(0, 1, 5), Some(12));
+    group.retire_group();
+    group.next_id = 3;
+    assert_eq!(group.relaunch(), Some(3));
+    assert_eq!(group.charge_guest(0, 1, 100), None);
+    assert_eq!(group.charge_guest(0, 3, 1), Some(1));
 }
 
 #[test]

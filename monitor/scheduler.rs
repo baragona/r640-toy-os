@@ -1326,7 +1326,12 @@ fn step(
         if DIAGNOSTIC { INVALIDATIONS.fetch_add(1, Relaxed); }
         *ept_seen = current;
     }
+    let guest_start = role.linux_abi().then(crate::ticks::read);
     let (reason, ring3) = cpu.run(changed_vm)?;
+    let guest_ticks = guest_start.and_then(|start| {
+        let elapsed = crate::ticks::read().saturating_sub(start);
+        threads.wait(|group| group.charge_guest(slot, cpu.generation, elapsed))
+    });
     *previous = Some(current_vm);
     if option_env!("MONITOR_SERIAL") == Some("1") && role == Role::PeerProcess {
         static EXITS: AtomicU64 = AtomicU64::new(0);
@@ -1352,7 +1357,12 @@ fn step(
     };
     if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::shim_syscalls::CLOCK_SAMPLE) {
         let (seconds, nanos) = match cpu.regs.gpr[2] {
-            source @ 0..=1 => crate::ticks::clock(source), _ => None,
+            source @ 0..=1 => crate::ticks::clock(source),
+            3 => guest_ticks.and_then(|ticks| {
+                let ms = ticks.checked_div(crate::ticks::ticks_for_us(1000))?;
+                Some((ms / 1000, ms % 1000 * 1_000_000))
+            }),
+            _ => None,
         }.unwrap_or((u64::MAX, 0));
         cpu.regs.gpr[1] = nanos;
         cpu.regs.gpr[0] = u64::from(seconds as u32);
