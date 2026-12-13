@@ -35,9 +35,9 @@ impl OwnedPage {
         if role.linux_abi() || slot >= direction.pages() {
             return None;
         }
-        let perms = if role == direction.owner() {
+        let perms = if Some(role) == direction.guest_writer() {
             Perms::Write
-        } else if role == direction.reverse().owner() {
+        } else if Some(role) == direction.reverse().guest_writer() {
             Perms::Read
         } else {
             return None;

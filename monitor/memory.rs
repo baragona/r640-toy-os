@@ -1949,6 +1949,7 @@ fn storage_guest_walk_stops_at_the_exact_grant_boundary() {
 #[test]
 fn linux_clients_have_no_shared_socket_page_in_their_ept() {
     static CLIENT: Ram = Ram::new();
+    assert!(Direction::SocketCall.guest_writer().is_none());
     for slot in 0..Direction::SocketCall.pages() {
         let call = OwnedPage::mailbox(&CLIENT, Role::Kernel, Direction::SocketCall, slot).unwrap();
         let client = CLIENT.mailboxes().socket_endpoint(slot).unwrap();
@@ -1956,7 +1957,7 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
         assert_eq!(call.bits() & !(PAGE as u64 - 1), control);
         assert_eq!(call.bits() & 7, READ);
     }
-    for role in [Role::Linux, Role::PeerProcess, Role::SecondProcess, Role::Worker(0), Role::ForkChild,
+    for role in [Role::Manager, Role::App, Role::Web, Role::Nic, Role::Linux, Role::PeerProcess, Role::SecondProcess, Role::Worker(0), Role::ForkChild,
         Role::ExecChild, Role::SqlWriter, Role::SqlRecovery, Role::Shell] {
         for direction in [Direction::SocketCall, Direction::SocketReturn] {
             for slot in 0..direction.pages() {

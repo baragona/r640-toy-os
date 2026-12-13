@@ -69,9 +69,9 @@ impl Ept {
         }
         let mut mailbox = [None; STACK_TOP / PAGE];
         for dir in Direction::ALL {
-            let perms = if role == dir.owner() {
+            let perms = if Some(role) == dir.guest_writer() {
                 3
-            } else if role == dir.reverse().owner() {
+            } else if Some(role) == dir.reverse().guest_writer() {
                 1
             } else {
                 continue;

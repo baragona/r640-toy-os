@@ -510,15 +510,16 @@ impl Direction {
             _ => 1,
         }
     }
-    pub const fn owner(self) -> Role {
-        match self {
+    // Socket requests are copied by the monitor. No guest owns the call page.
+    pub const fn guest_writer(self) -> Option<Role> {
+        Some(match self {
             Self::Rx => Role::Nic,
             Self::Tx | Self::Request | Self::WebRequest => Role::Kernel,
             Self::Response => Role::App,
             Self::WebResponse => Role::Web,
-            Self::SocketCall => Role::Linux,
+            Self::SocketCall => return None,
             Self::SocketReturn => Role::Kernel,
-        }
+        })
     }
     pub const fn reverse(self) -> Self {
         match self {
@@ -718,6 +719,33 @@ impl PackageTable<'_> {
     }
 }
 
+// Guests may observe process state but cannot publish it. EPT enforces
+// this even for raw guest stores. Host tests also simulate the monitor.
+mod process_state {
+    #[cfg(target_os = "none")]
+    use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+    #[repr(transparent)]
+    pub struct Published<T>(T);
+    impl<T> Published<T> {
+        pub(super) const fn new(value: T) -> Self { Self(value) }
+    }
+    #[cfg(not(target_os = "none"))]
+    impl<T> core::ops::Deref for Published<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &self.0 }
+    }
+    #[cfg(target_os = "none")]
+    impl Published<AtomicU8> {
+        pub fn load(&self, order: Ordering) -> u8 { self.0.load(order) }
+    }
+    #[cfg(target_os = "none")]
+    impl Published<AtomicU32> {
+        pub fn load(&self, order: Ordering) -> u32 { self.0.load(order) }
+    }
+}
+use process_state::Published;
+
 // File mappings use the first pages of a mounted tmpfs. Only the monitor
 // updates reference counts. Spread them over the existing control pages.
 pub const SHARED_PAGES: usize = budget(option_env!("SHARED_MEMORY_PAGES"), 8, 4096);
@@ -734,13 +762,13 @@ pub struct Page {
     pub writer_closed: AtomicU8,
     pub waiting_for_reply: AtomicU8,
     // Only the monitor writes these fields on the socket call page.
-    pub file_table: AtomicU8,
+    pub file_table: Published<AtomicU8>,
     pub inherited_pid: AtomicU32, // reply page: file descriptors installed by the kernel
-    pub fork_parent_table: AtomicU8,
-    pub service_generation: AtomicU32, // primary call page: new supervised prefork process
-    pub exited_generation: AtomicU32, // primary call page: release this process's file table after fork inheritance
-    pub fork_generation: AtomicU32, // published before parent or child returns to userspace
-    pub vfork_generation: AtomicU32, // child borrowing this process address space, including its exec phase
+    pub fork_parent_table: Published<AtomicU8>,
+    pub service_generation: Published<AtomicU32>, // primary call page: new supervised prefork process
+    pub exited_generation: Published<AtomicU32>, // primary call page: release this process's file table after fork inheritance
+    pub fork_generation: Published<AtomicU32>, // published before parent or child returns to userspace
+    pub vfork_generation: Published<AtomicU32>, // child borrowing this process address space, including its exec phase
     pub packages: PackageSlots,
     stream_flags: AtomicU8,
     extra_streams: [local_stream::Ring; local_stream::EXTRA_LANES],
@@ -760,13 +788,13 @@ impl Page {
             canary: AtomicU8::new(0),
             writer_closed: AtomicU8::new(0),
             waiting_for_reply: AtomicU8::new(0),
-            file_table: AtomicU8::new(u8::MAX),
+            file_table: Published::new(AtomicU8::new(u8::MAX)),
             inherited_pid: AtomicU32::new(0),
-            fork_parent_table: AtomicU8::new(0),
-            service_generation: AtomicU32::new(0),
-            exited_generation: AtomicU32::new(0),
-            fork_generation: AtomicU32::new(0),
-            vfork_generation: AtomicU32::new(0),
+            fork_parent_table: Published::new(AtomicU8::new(0)),
+            service_generation: Published::new(AtomicU32::new(0)),
+            exited_generation: Published::new(AtomicU32::new(0)),
+            fork_generation: Published::new(AtomicU32::new(0)),
+            vfork_generation: Published::new(AtomicU32::new(0)),
             packages: PackageSlots::new(),
             stream_flags: AtomicU8::new(0),
             extra_streams: [const { local_stream::Ring::new() }; local_stream::EXTRA_LANES],
