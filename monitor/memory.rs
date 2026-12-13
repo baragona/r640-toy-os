@@ -964,7 +964,11 @@ impl Ram {
     }
     pub fn map_file(&self, data: &[u8], offset: usize, addr: usize, len: usize, prot: u8, fixed: bool) -> Result<usize, i32> {
         if !self.has_file_views() || !matches!(prot, 1 | 3 | 5) || offset % PAGE != 0 || offset >= data.len() { return Err(22); }
-        let dest = if fixed { self.replace_anonymous(addr, len, 0)? } else { self.map_anonymous(len, 0)? };
+        let dest = if fixed {
+            // File mappings require a contiguous low view for anon_protection.
+            self.update_anonymous(addr, len, Some(0), true)?;
+            addr
+        } else { self.map_anonymous(len, 0)? };
         let size = len.checked_next_multiple_of(PAGE).ok_or(22)?;
         let source = &data[offset..];
         self.write(dest, &source[..source.len().min(size)]);
@@ -1032,7 +1036,16 @@ impl Ram {
         if !matches!(prot, 0 | 1 | 3) {
             return Err(22);
         }
-        self.update_anonymous(addr, len, Some(prot), true)?;
+        if addr >= sparse_pages::START && prot == 0 {
+            // MAP_FIXED replaces the contents as well as the permissions.
+            // Holes in an existing reservation need no physical backing.
+            self.11.wait(|s| {
+                s.change(self, addr, len, Some(0))?;
+                s.discard(self, addr, (addr + len).next_multiple_of(PAGE))
+            })?;
+        } else {
+            self.update_anonymous(addr, len, Some(prot), true)?;
+        }
         Ok(addr)
     }
     fn update_anonymous(&self, addr: usize, len: usize, prot: Option<u8>, zero: bool) -> Result<(), i32> {

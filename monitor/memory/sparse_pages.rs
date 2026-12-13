@@ -350,6 +350,16 @@ fn sparse_commit_uses_only_the_private_heap() {
     assert!(RAM.discard(base, (32 << 30) + PAGE).is_err());
     assert!(RAM.read(addr, &mut data));
     assert_eq!(&data, b"data");
+    assert!(RAM.replace_anonymous(base, (32 << 30) + PAGE, 0).is_err());
+    assert!(RAM.read(addr, &mut data));
+    assert_eq!(&data, b"data");
+    assert_eq!(RAM.replace_anonymous(addr, PAGE, 0), Ok(addr));
+    assert!(!RAM.user_range(addr, 1, false));
+    RAM.change_anonymous(addr, PAGE, Some(3)).unwrap();
+    assert!(RAM.read(addr, &mut data));
+    assert_eq!(data, [0; 4]);
+    assert!(RAM.write(addr, b"data"));
+    RAM.read_only(addr, PAGE).unwrap();
     RAM.discard(base, 32 << 30).unwrap();
     assert!(RAM.read(addr, &mut data));
     assert_eq!(data, [0; 4]);
