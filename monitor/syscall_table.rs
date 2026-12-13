@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route { Shim, Concurrent, Exclusive }
+
+#[derive(Clone, Copy)]
+pub(super) enum Arguments {
+    Direct, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathFlags, RemoveDirectory,
+    Pipe, Dup, DupFlags, Owner, PathMode, Path, Statx, Task,
+}
+
+// Scheduling applies to the original number, even when two ABI variants
+// share a service operation. Unlisted calls always rendezvous first.
+#[derive(Clone, Copy)]
+struct Spec { route: Route, op: u16, layout: Arguments }
+
+const COUNT: usize = FACCESSAT2 as usize + 1;
+static CALLS: [Option<Spec>; COUNT] = {
+    use super::super::shim_syscalls::*;
+    use Arguments::*;
+    use Route::*;
+    let mut calls = [None; COUNT];
+    macro_rules! register {
+        ($route:ident, $layout:ident, $($number:expr $(=> $op:expr)?),+ $(,)?) => {$({
+            let nr: u64 = $number;
+            let op: u64 = register!(@target nr $(, $op)?);
+            assert!(op < COUNT as u64 && calls[nr as usize].is_none());
+            calls[nr as usize] = Some(Spec { route: $route, op: op as u16, layout: $layout });
+        })+};
+        (@target $nr:ident) => { $nr };
+        (@target $nr:ident, $op:expr) => { $op };
+    }
+
+    register!(Shim, Direct, TIME, GETTIMEOFDAY, CLOCK_GETTIME, CLOCK_GETRES, RT_SIGACTION,
+        RT_SIGPROCMASK, GETPID, GETPPID, GETTID, SET_TID_ADDRESS, GETUID, GETGID,
+        GETEUID, GETEGID, GETGROUPS, SETRESUID, SETRESGID, CAPSET, PRCTL);
+    register!(Concurrent, Direct, READ, WRITE, WRITEV, POLL, EPOLL_CTL, EPOLL_CREATE1);
+    register!(Concurrent, ConnectedIo, SENDTO => WRITE, RECVFROM => READ);
+    register!(Concurrent, SignalMask, EPOLL_PWAIT);
+
+    // Address space, process, thread, clock and signal operations.
+    register!(Exclusive, Direct, 9, 10, 11, 12, 28, 158, 318, TIMES, GETRESUID, GETRESGID,
+        15, 56, 57, 58, 59, 60, 61, 62, 112, 128, 131, 143, 145, 202, 230, 231, 234,
+        GETCPU, SCHED_GETAFFINITY);
+    register!(Exclusive, Task, 247 => 61, 435 => 56); // waitid, clone3
+
+    register!(Exclusive, Direct, CLOSE, LSEEK, IOCTL, FCNTL, DUP, PREAD, PWRITE, READV,
+        SELECT, 270, PPOLL, SOCKET, CONNECT, SENDMSG, RECVMSG, SHUTDOWN, BIND, LISTEN,
+        SOCKETPAIR, SETSOCKOPT, GETSOCKOPT, UNAME, FLOCK, FSYNC, FDATASYNC, FTRUNCATE,
+        GETCWD, RENAME, FCHMOD, FCHOWN, UMASK, GETDENTS64, OPENAT, MKNODAT, NEWFSTATAT,
+        UNLINKAT, UTIMENSAT, FALLOCATE, EVENTFD2, PIPE2, PRLIMIT64, FACCESSAT2, 5,
+        ACCEPT4 => ACCEPT, 327 => READV, 328 => WRITEV);
+    register!(Exclusive, Three, ACCEPT, GETSOCKNAME, GETPEERNAME, EPOLL_WAIT => EPOLL_PWAIT);
+    register!(Exclusive, EpollSize, EPOLL_CREATE => EPOLL_CREATE1);
+    register!(Exclusive, Dup, DUP2);
+    register!(Exclusive, DupFlags, DUP3 => DUP2);
+    register!(Exclusive, Pipe, 22 => PIPE2);
+    register!(Exclusive, Owner, CHOWN, LCHOWN => CHOWN);
+    register!(Exclusive, PathMode, MKDIR, CHMOD);
+    register!(Exclusive, Path, READLINK, UNLINK, CHDIR);
+    register!(Exclusive, AtPath, 21 => FACCESSAT2, 4 => NEWFSTATAT, 6 => NEWFSTATAT);
+    register!(Exclusive, AtPathFlags, 2 => OPENAT, 133 => MKNODAT);
+    register!(Exclusive, RemoveDirectory, 84 => UNLINKAT);
+    register!(Exclusive, Statx, 332 => NEWFSTATAT);
+    calls
+};
+
+pub(super) fn syscall_spec(nr: u64) -> Option<(Route, u64, Arguments)> {
+    let spec = CALLS.get(usize::try_from(nr).ok()?)?.as_ref()?;
+    Some((spec.route, u64::from(spec.op), spec.layout))
+}
+
+pub fn route(nr: u64) -> Route {
+    syscall_spec(nr).map_or(Route::Exclusive, |spec| spec.0)
+}
+
+#[test]
+fn every_rewrite_has_a_registered_target() {
+    for spec in CALLS.iter().flatten() {
+        assert!(CALLS[spec.op as usize].is_some());
+    }
+    for nr in [400, COUNT as u64, 1 << 32, u64::MAX] {
+        assert!(syscall_spec(nr).is_none());
+        assert_eq!(route(nr), Route::Exclusive);
+    }
+}

@@ -142,59 +142,16 @@ fn marshal_iovecs(ram: &Ram, vectors: usize, count: usize, op: u64,
     Ok((first, used))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Route { Shim, Concurrent, Exclusive }
-
-enum Arguments {
-    Direct, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathFlags, RemoveDirectory,
-    Pipe, Dup, DupFlags, Owner, PathMode, Path, Statx, Task,
-}
-
-// Scheduling applies to the original number, even when two ABI variants
-// share a service operation. Unlisted calls always rendezvous first.
-fn syscall_spec(nr: u64) -> (Route, u64, Arguments) {
-    use super::shim_syscalls::*;
-    use Arguments::*;
-    use Route::*;
-    match nr {
-        TIME | GETTIMEOFDAY | CLOCK_GETTIME | CLOCK_GETRES | RT_SIGACTION | RT_SIGPROCMASK
-        | GETPID | GETPPID | GETTID | SET_TID_ADDRESS
-        | GETUID | GETGID | GETEUID | GETEGID | GETGROUPS | SETRESUID | SETRESGID | CAPSET | PRCTL => (Shim, nr, Direct),
-        READ | WRITE | WRITEV | POLL | EPOLL_CTL | EPOLL_CREATE1 => (Concurrent, nr, Direct),
-        SENDTO => (Concurrent, WRITE, ConnectedIo),
-        RECVFROM => (Concurrent, READ, ConnectedIo),
-        EPOLL_PWAIT => (Concurrent, nr, SignalMask),
-        ACCEPT | GETSOCKNAME | GETPEERNAME => (Exclusive, nr, Three),
-        ACCEPT4 => (Exclusive, ACCEPT, Direct),
-        EPOLL_CREATE => (Exclusive, EPOLL_CREATE1, EpollSize),
-        EPOLL_WAIT => (Exclusive, EPOLL_PWAIT, Three),
-        21 => (Exclusive, FACCESSAT2, AtPath), // access
-        22 => (Exclusive, PIPE2, Pipe),
-        DUP2 => (Exclusive, DUP2, Dup),
-        DUP3 => (Exclusive, DUP2, DupFlags),
-        2 => (Exclusive, OPENAT, AtPathFlags),
-        84 => (Exclusive, UNLINKAT, RemoveDirectory), // rmdir
-        133 => (Exclusive, MKNODAT, AtPathFlags),
-        CHOWN | LCHOWN => (Exclusive, CHOWN, Owner),
-        MKDIR | CHMOD => (Exclusive, nr, PathMode),
-        READLINK | UNLINK | CHDIR => (Exclusive, nr, Path),
-        247 => (Exclusive, 61, Task), // waitid -> wait4
-        435 => (Exclusive, 56, Task), // clone3 -> clone
-        327 => (Exclusive, READV, Direct), // preadv2
-        328 => (Exclusive, WRITEV, Direct), // pwritev2
-        332 => (Exclusive, NEWFSTATAT, Statx),
-        4 | 6 => (Exclusive, NEWFSTATAT, AtPath), // stat, lstat
-        _ => (Exclusive, nr, Direct),
-    }
-}
-
-pub fn route(nr: u64) -> Route { syscall_spec(nr).0 }
+#[path = "syscall_table.rs"]
+mod syscall_table;
+pub use syscall_table::{route, Route};
+use syscall_table::{syscall_spec, Arguments};
 
 // Keep the guest registers intact for both sides of clone. Unsupported
 // process creation features retain ENOSYS for libc's legacy fallback.
 pub(super) fn task_call(ram: &Ram, g: &[u64; 15]) -> Result<(u64, [u64; 6]), i32> {
     let args = [g[5], g[4], g[3], g[9], g[7], g[8]];
-    let (_, op, Arguments::Task) = syscall_spec(g[0]) else { return Ok((g[0], args)); };
+    let Some((_, op, Arguments::Task)) = syscall_spec(g[0]) else { return Ok((g[0], args)); };
     match op {
         56 => {
             let [ptr, size, ..] = args;
@@ -222,11 +179,10 @@ pub(super) fn task_call(ram: &Ram, g: &[u64; 15]) -> Result<(u64, [u64; 6]), i32
     }
 }
 
-fn canonical_call(gpr: &[u64; 15]) -> (u64, u64, u64, u64, u64) {
+fn canonical_call(gpr: &[u64; 15], op: u64, layout: Arguments) -> (u64, u64, u64, u64, u64) {
     use Arguments::*;
     const AT_FDCWD: u64 = -100i64 as u64;
     let (nr, a, b, c, d) = (gpr[0], gpr[5], gpr[4], gpr[3], gpr[9]);
-    let (_, op, layout) = syscall_spec(nr);
     match layout {
         Task => (nr, a, b, c, d), // unsupported task variants fall through to ENOSYS
         Direct => (op, a, b, c, d),
@@ -658,7 +614,11 @@ impl Process {
     }
     pub fn call_for_thread(&mut self, ram: &Ram, gpr: &mut [u64; 15], threads: u32) -> Option<bool> {
         if !core::ptr::eq(self.mailboxes, ram.mailboxes()) { return None; }
-        let (nr, a, b, c, option) = canonical_call(gpr);
+        let Some((_, op, layout)) = syscall_spec(gpr[0]) else {
+            gpr[0] = (-38i64) as u64;
+            return Some(true);
+        };
+        let (nr, a, b, c, option) = canonical_call(gpr, op, layout);
         if nr == super::shim_syscalls::TIMES {
             let clock = crate::ticks::clock(1).unwrap_or((u64::MAX, 0));
             gpr[0] = super::shim_syscalls::times(a, (clock.0, clock.1 as u32), |dst, buf| {
