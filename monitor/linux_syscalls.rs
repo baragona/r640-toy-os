@@ -146,7 +146,7 @@ fn marshal_iovecs(ram: &Ram, vectors: usize, count: usize, op: u64,
 pub enum Route { Shim, Concurrent, Exclusive }
 
 enum Arguments {
-    Direct, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathFlags,
+    Direct, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathFlags, RemoveDirectory,
     Pipe, Dup, DupFlags, Owner, PathMode, Path, Statx, Task,
 }
 
@@ -173,6 +173,7 @@ fn syscall_spec(nr: u64) -> (Route, u64, Arguments) {
         DUP2 => (Exclusive, DUP2, Dup),
         DUP3 => (Exclusive, DUP2, DupFlags),
         2 => (Exclusive, OPENAT, AtPathFlags),
+        84 => (Exclusive, UNLINKAT, RemoveDirectory), // rmdir
         133 => (Exclusive, MKNODAT, AtPathFlags),
         CHOWN | LCHOWN => (Exclusive, CHOWN, Owner),
         MKDIR | CHMOD => (Exclusive, nr, PathMode),
@@ -239,6 +240,7 @@ fn canonical_call(gpr: &[u64; 15]) -> (u64, u64, u64, u64, u64) {
         SignalMask => (op, a, b, c, gpr[7]),
         Statx => (op, a, b, gpr[7], c & 0x1100),
         AtPath => (op, AT_FDCWD, a, b, 0),
+        RemoveDirectory => (op, AT_FDCWD, a, 0x200, 0),
         AtPathFlags => (op, AT_FDCWD, a, b, c),
         Pipe => (op, a, 0, 0, 0),
         Dup => (op, a, b, 0, 0),
@@ -860,13 +862,14 @@ impl Process {
             }
             158 => Some(22),
             60 | 231 => return Some(false),
-            UTIMENSAT if b == 0 && option == 0 && c != 0 => {
-                if ram.user_range(c as usize, 32, false) {
-                    ram.read(c as usize, &mut packet[HEADER..HEADER + 32]);
-                    size += 32;
-                    args = [nr, a, 0, 0];
-                    None
-                } else { Some(14) }
+            UTIMENSAT if option == 0 && c != 0 => {
+                let (times, path) = packet[HEADER..].split_at_mut(32);
+                args = [nr, a, u64::from(b != 0), 0];
+                size += times.len();
+                copy_in(ram, c as usize, times).and_then(|()| {
+                    if b != 0 { size += copy_cstr(ram, b as usize, path)? - 1; }
+                    Ok(())
+                }).err()
             }
             FALLOCATE if b != 0 => Some(95),
             FALLOCATE => {
@@ -1562,6 +1565,30 @@ mod tests {
             assert_eq!(word(&record, 5), Some(123));
             assert_eq!(record[255], 0);
         }
+        for nr in [UTIMENSAT, 84] {
+            let mut process = Process::new(0);
+            let mut regs = [0; 15];
+            let path = b"/tmp/copy";
+            assert!(MAPPED.write(dst, b"/tmp/copy\0"));
+            assert!(MAPPED.write(dst + 32, &[7; 32]));
+            regs[0] = nr;
+            regs[5] = if nr == 84 { dst as u64 } else { -100i64 as u64 };
+            regs[4] = dst as u64;
+            regs[3] = (dst + 32) as u64;
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut msg = [0; HEADER + 64];
+            let start = HEADER + if nr == UTIMENSAT { 32 } else { 0 };
+            assert_eq!(kernel.receive(&mut msg), Received::Message(start + path.len()));
+            assert_eq!(&msg[start..start + path.len()], path);
+            if nr == UTIMENSAT {
+                assert_eq!(word(&msg, 2), Some(1));
+                assert_eq!(&msg[HEADER..start], &[7; 32]);
+            } else {
+                assert_eq!((word(&msg, 0), word(&msg, 3)), (Some(UNLINKAT), Some(0x200)));
+            }
+            assert!(kernel.send(&0u64.to_le_bytes()));
+            assert!(process.ready(&MAPPED, &mut regs[0]));
+        }
         // An unknown ioctl must not dereference or expose the third argument.
         for command in [FIONBIO, FIOASYNC, u64::MAX] {
             let mut process = Process::new(0);
@@ -1879,7 +1906,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
+                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 84 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         54 => assert!(alive && regs[0] as i64 == -92),

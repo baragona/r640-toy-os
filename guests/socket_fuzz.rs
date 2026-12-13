@@ -220,6 +220,19 @@ fn list_open_descriptors(service: &mut sockets::Sockets) {
 fn scan_directory_by_descriptor(service: &mut sockets::Sockets) {
     use abi::*;
     let cwd = (-100i64) as u64;
+    let path = b"/tmp/copy";
+    let file = request(service, 0, [OPENAT, cwd, 0o600, 0xc2], path).0;
+    assert!(file >= 0);
+    assert_eq!(request(service, 0, [CLOSE, file as u64, 0, 0], &[]).0, 0);
+    let mut packet = vec![0; 32];
+    packet[16..24].copy_from_slice(&123i64.to_ne_bytes());
+    packet.extend_from_slice(path);
+    assert_eq!(request(service, 0, [UTIMENSAT, cwd, 1, 0], &packet).0, 0);
+    let (ret, stat) = request(service, 0, [NEWFSTATAT, cwd, 0, 0], path);
+    assert_eq!(ret, 0);
+    assert_eq!(&stat[88..96], &123i64.to_ne_bytes());
+    assert_eq!(request(service, 0, [UNLINK, 0, 0, 0], path).0, 0);
+    assert_eq!(request(service, 0, [UTIMENSAT, cwd, 1, 0], &packet).0, -2);
     let dir = b"/tmp/scan";
     assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], dir).0, 0);
     let fd = request(service, 0, [OPENAT, cwd, 0, 0x90000], dir).0;

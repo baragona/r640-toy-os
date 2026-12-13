@@ -1269,10 +1269,16 @@ impl Files {
         if self.descriptions.iter().flatten().any(|h| h.node == node) { return -16; }
         if self.db_lengths[k].take().is_some() { 0 } else { -2 }
     }
-    pub fn update_file_time(&mut self, fd: u64, times: &[u8]) -> i64 {
+    pub fn update_file_time(&mut self, fd: u64, path: Option<&[u8]>, times: &[u8]) -> i64 {
         let Ok(times) = <&[u8; 32]>::try_from(times) else { return -22 };
-        let Ok(handle) = self.handle(fd) else { return -9 };
-        let Node::Temporary(index) = handle.node else { return -95 };
+        let index = if let Some(path) = path {
+            let Some(i) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)) else { return -2 };
+            i
+        } else {
+            let Ok(handle) = self.handle(fd) else { return -9 };
+            let Node::Temporary(i) = handle.node else { return -95 };
+            i
+        };
         let seconds = i64::from_ne_bytes(times[16..24].try_into().unwrap());
         let nanos = i64::from_ne_bytes(times[24..32].try_into().unwrap());
         if !(0..1_000_000_000).contains(&nanos) { return -22; }
@@ -1875,7 +1881,7 @@ fn unlinked_temporary_inode_and_cursor_survive_fork() {
     assert_eq!(&buf, b"a");
     let mut times = [0; 32];
     times[16..24].copy_from_slice(&19i64.to_le_bytes());
-    assert_eq!(files.update_file_time(fd, &times), 0);
+    assert_eq!(files.update_file_time(fd, None, &times), 0);
     assert_eq!(files.close(fd), 0);
     files.select_process(0).unwrap();
     assert_eq!(files.read(fd, &mut buf), Ok(1));

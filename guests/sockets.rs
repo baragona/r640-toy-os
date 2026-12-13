@@ -833,16 +833,19 @@ impl<'a> Sockets<'a> {
                 && (if pending { s.tcp.stream_id().is_some() } else { s.tcp.reusable() })
                 && self.stream_number_free(i));
         let available = available_slot(true).or_else(|| incoming_native.and_then(|_| available_slot(false)));
+        // utimensat carries two timespecs followed by an optional pathname.
+        let timed_path = nr == UTIMENSAT && b == 1;
+        let (times, body) = if timed_path && body.len() >= 32 { body.split_at(32) } else { (&[][..], body) };
         // Linux ignores dirfd for an absolute path. For a relative path, resolve
         // the caller's own open directory before looking up the in-memory file.
-        let at_path = matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2) && !body.is_empty();
+        let at_path = (timed_path || matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2)) && !body.is_empty();
         let open_dir = (at_path && !body.starts_with(b"/")).then(|| self.files.directory_name(fd)).flatten();
         let fd = if at_path && (body.starts_with(b"/") || open_dir.is_some()) { (-100i64) as u64 } else { fd };
         let directory = self.files.directory();
         let base_path = open_dir.unwrap_or(directory);
         let mut absolute = [0; LIMIT];
         let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
-            || matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2) && fd as i32 == -100);
+            || at_path && fd as i32 == -100);
         // The selected base is already a directory. Consume leading "./"
         // components without changing which directory owns the lookup.
         let body = if relative { crate::files::strip_current_directory(body) } else { body };
@@ -1665,7 +1668,11 @@ impl<'a> Sockets<'a> {
                 self.files.write(fd, body).map_or_else(|e| e, |n| n as i64)
             }
             READLINK => self.files.readlink(body),
-            UTIMENSAT => self.files.update_file_time(fd, body),
+            UTIMENSAT if timed_path && times.is_empty() => -22,
+            UTIMENSAT if timed_path && fd as i32 != -100 => -9,
+            UTIMENSAT if timed_path => self.files.update_file_time(fd, Some(body), times),
+            UTIMENSAT if b == 0 => self.files.update_file_time(fd, None, body),
+            UTIMENSAT => -22,
             UMASK => self.files.umask(fd as u32),
             LSEEK => {
                 let slots = &packages;
