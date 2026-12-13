@@ -91,7 +91,9 @@ const _: () = assert!(FOURTH_CHILDREN == 0 || LOOPBACK_SERVICE);
 pub const PEER_FORK: bool = PEER_CHILDREN + SECOND_CHILDREN + FOURTH_CHILDREN != 0;
 // Native kernel page tables end below this page, including the mounted
 // storage directory and tail table. Only the library segment maps it.
-pub const KERNEL_LIBRARY_BASE: usize = 0x10000;
+pub const KERNEL_LIBRARY_BASE: usize = 0xa000;
+// Leave room for the service startup frame, nested calls and a guard below the stack.
+pub const MIN_KERNEL_STACK_BYTES: usize = 408 * 1024;
 pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0;
 const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { PEER_CHILDREN + SECOND_CHILDREN + FOURTH_CHILDREN };

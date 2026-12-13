@@ -168,7 +168,7 @@ pub const DMA: usize = super::channel::DMA_BASE;
 pub const STACK_TOP: usize = 0x20_0000;
 // The larger kernel guest stack ends immediately below its executable image.
 // Keep the page below the stack unmapped as a guard (checked by the guest linker).
-const MIN_KERNEL_STACK_BYTES: usize = 384 * 1024;
+use super::channel::MIN_KERNEL_STACK_BYTES;
 use super::channel::LARGE_KERNEL_STACK;
 fn stack_top(role: Role) -> usize {
     if role == Role::Kernel && LARGE_KERNEL_STACK { ENTRY } else { STACK_TOP }

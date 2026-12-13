@@ -30,7 +30,7 @@ fi
 mkdir -p "$out"
 rustc --edition=2021 guests/mailbox_layout.rs -o "$out/mailbox-layout"
 layout=$("$out/mailbox-layout")
-read -r ipc_base endpoints report_base large_stack library_base dma_base <<EOF
+read -r ipc_base endpoints report_base large_stack library_base dma_base min_stack <<EOF
 $layout
 EOF
 rm "$out/mailbox-layout"
@@ -182,7 +182,7 @@ PYMOUNT
     # mailboxes. Place its constants in the existing read-only library segment.
     library_limit=0x100000
     if [ "$role" = kernel ] && { [ -n "${PEER_IMAGE_FILES:-}" ] || [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; }; then
-        if [ "$large_stack" = 1 ]; then library_limit=0x9f000; fi
+        if [ "$large_stack" = 1 ]; then library_limit=$((0x100000 - min_stack - 4096)); fi
         echo '*(.rodata .rodata.*)' > "$out/early_rodata.ld"
     else
         : > "$out/early_rodata.ld"

@@ -176,7 +176,7 @@ fn service_stack_base(ept: &Ept) -> usize {
     let mut guard = channel::KERNEL_LIBRARY_BASE;
     while guard < ENTRY && ept.permissions(guard) == 1 { guard += PAGE; }
     assert_eq!(ept.permissions(guard), 0);
-    assert!(guard + PAGE <= ENTRY - 384 * 1024);
+    assert!(guard + PAGE <= ENTRY - channel::MIN_KERNEL_STACK_BYTES);
     guard + PAGE
 }
 
