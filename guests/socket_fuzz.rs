@@ -868,7 +868,10 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     let address = [2, 0, high, low, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let fd = request(service, 0, [abi::SOCKET, 2, 0x801, 6], &[]).0 as u64;
     if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
-        assert_eq!(fd, 7);
+        // The shell descriptor follows the connection slots starting at fd 4.
+        let streams = link::channel::local_stream::Lane::COUNT
+            + if link::channel::LOOPBACK_SERVICE { 2 } else { 0 };
+        assert_eq!(fd, 4 + streams as u64);
         assert_eq!(
             request(
                 service,

@@ -6,7 +6,14 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 // The manager grants two ordinary IPC pages exclusively to this service pair.
 // Both kernel services use the stream format for their full lifetime.
-const CAPACITY: usize = super::FRAME_CAPACITY;
+// Keep one ring in the page tail and split the frame among the rest.
+// Power-of-two lengths preserve the index when a u32 cursor wraps.
+pub(super) const EXTRA_LANES: usize = super::budget(option_env!("EXTRA_STREAM_LANES"), 2, 4);
+const _: () = assert!(EXTRA_LANES >= 2);
+pub(super) const EXTRA_CAPACITY: usize = 512;
+const _: () = assert!(EXTRA_CAPACITY.is_power_of_two());
+const CAPACITY: usize = if EXTRA_LANES == 4 { EXTRA_CAPACITY } else { 2 * EXTRA_CAPACITY };
+const _: () = assert!(CAPACITY + (EXTRA_LANES - 1) * EXTRA_CAPACITY <= super::FRAME_CAPACITY);
 const _: () = assert!(CAPACITY.is_power_of_two() && CAPACITY <= super::MAX_FRAME);
 const LISTENING: u8 = 1;
 const CONNECTING: u8 = 2;
@@ -22,24 +29,18 @@ pub enum StreamError { WouldBlock, BrokenPipe, InvalidCursor }
 #[derive(Debug, PartialEq)]
 pub enum ConnectError { Refused, AlreadyConnected, Closing }
 
-// Divide the mailbox tail among independent power-of-two rings.
-pub(super) const EXTRA_LANES: usize = super::budget(option_env!("EXTRA_STREAM_LANES"), 2, 4);
-const _: () = assert!(EXTRA_LANES >= 2);
 // Each connection owns separate data, cursors, shutdown and generation bits.
-const EXTRA_CAPACITY: usize = if EXTRA_LANES == 2 { 256 } else { 128 };
-const _: () = assert!(EXTRA_CAPACITY.is_power_of_two());
 #[repr(C)]
-pub(super) struct Ring {
+pub(super) struct RingCursors {
     published: AtomicU32,
     acknowledged: AtomicU32,
     flags: AtomicU8,
-    bytes: [AtomicU8; EXTRA_CAPACITY],
 }
-impl Ring {
+impl RingCursors {
     pub(super) const fn new() -> Self {
         Self {
             published: AtomicU32::new(0), acknowledged: AtomicU32::new(0),
-            flags: AtomicU8::new(0), bytes: [const { AtomicU8::new(0) }; EXTRA_CAPACITY],
+            flags: AtomicU8::new(0),
         }
     }
 }
@@ -69,12 +70,19 @@ impl<'a> Stream<'a> {
     }
 
     pub fn on(own: &'a Page, peer: &'a Page, lane: Lane) -> Self {
-        fn end(r: &Ring) -> End<'_> {
-            End { published: &r.published, acknowledged: &r.acknowledged,
-                stream_flags: &r.flags, payload: &r.bytes }
-        }
         let Some(index) = lane.index().checked_sub(1) else { return Self::new(own, peer); };
-        Self { own: end(&own.extra_streams[index]), peer: end(&peer.extra_streams[index]), peer_closed: &peer.writer_closed }
+        fn end(p: &Page, index: usize) -> End<'_> {
+            let r = &p.extra_streams[index];
+            let payload = if index == EXTRA_LANES - 1 {
+                &p.stream_tail[..]
+            } else {
+                let start = CAPACITY + index * EXTRA_CAPACITY;
+                &p.payload[start..start + EXTRA_CAPACITY]
+            };
+            End { published: &r.published, acknowledged: &r.acknowledged,
+                stream_flags: &r.flags, payload }
+        }
+        Self { own: end(own, index), peer: end(peer, index), peer_closed: &peer.writer_closed }
     }
 
     pub fn set_listening(&self, listening: bool) {
@@ -219,6 +227,29 @@ impl<'a> Stream<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_connection_can_exchange_a_burst_before_either_side_reads() {
+        let (a, b) = (Page::empty(), Page::empty());
+        for lane in Lane::all() {
+            let byte = lane.index() as u8 + 1;
+            let client = Stream::on(&a, &b, lane);
+            let server = Stream::on(&b, &a, lane);
+            server.set_listening(true);
+            client.connect().unwrap();
+            assert!(server.accept());
+            assert_eq!(client.write(&[byte; 512]), Ok(512));
+            assert_eq!(server.write(&[!byte; 512]), Ok(512));
+        }
+        for lane in Lane::all() {
+            let byte = lane.index() as u8 + 1;
+            let mut buf = [0; 512];
+            assert_eq!(Stream::on(&b, &a, lane).read(&mut buf, false), Ok(512));
+            assert_eq!(buf, [byte; 512]);
+            assert_eq!(Stream::on(&a, &b, lane).read(&mut buf, false), Ok(512));
+            assert_eq!(buf, [!byte; 512]);
+        }
+    }
+
     #[test]
     fn two_connections_share_only_the_service_lifetime() {
         let (a, b) = (Page::empty(), Page::empty());

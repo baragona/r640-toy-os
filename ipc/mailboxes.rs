@@ -807,7 +807,8 @@ pub struct Page {
     pub vfork_generation: Published<AtomicU32>, // child borrowing this process address space, including its exec phase
     pub packages: PackageSlots,
     stream_flags: AtomicU8,
-    extra_streams: [local_stream::Ring; local_stream::EXTRA_LANES],
+    extra_streams: [local_stream::RingCursors; local_stream::EXTRA_LANES],
+    stream_tail: [AtomicU8; local_stream::EXTRA_CAPACITY],
     pub mapped_files: [AtomicU16; FILE_REFS],
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
@@ -815,6 +816,7 @@ const _: () = assert!(core::mem::size_of::<Page>() == 4096);
 impl Page {
     pub const fn empty() -> Self {
         Self {
+            stream_tail: [const { AtomicU8::new(0) }; local_stream::EXTRA_CAPACITY],
             mapped_files: [const { AtomicU16::new(0) }; FILE_REFS],
             published: AtomicU32::new(0),
             acknowledged: AtomicU32::new(0),
@@ -833,7 +835,7 @@ impl Page {
             vfork_generation: Published::new(AtomicU32::new(0)),
             packages: PackageSlots::new(),
             stream_flags: AtomicU8::new(0),
-            extra_streams: [const { local_stream::Ring::new() }; local_stream::EXTRA_LANES],
+            extra_streams: [const { local_stream::RingCursors::new() }; local_stream::EXTRA_LANES],
             monotonic_ms: AtomicU64::new(0),
         }
     }
