@@ -433,7 +433,10 @@ impl<'a> Sockets<'a> {
         self.files.status_flags(fd).is_none() && self.events.kind(fd) == crate::events::EventKind::Other
     }
     fn spare_dial(&self) -> Option<usize> {
-        (1..DIAL_SLOT).rev().find(|&i| self.streams[i].client.is_none()
+        // Reserve an accept slot while listening. A provisional socket
+        // becoming an outbound stream needs no such reservation.
+        let first = usize::from(self.listener != Listener::Created);
+        (first..DIAL_SLOT).rev().find(|&i| self.streams[i].client.is_none()
             && self.streams[i].tcp.reusable() && self.stream_number_free(i))
     }
 

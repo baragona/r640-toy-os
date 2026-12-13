@@ -764,6 +764,26 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     // A live connection to a sibling must not consume the ability to
     // create process-local listeners. Subsequent traffic still uses the peer.
     if channel::CONTAINER_PROCESS && !net::LOOPBACK_CLIENT {
+        // A client without a listener can dial every granted lane at once.
+        use link::channel::local_stream::{Lane, Stream};
+        let mut live = Vec::new();
+        for lane in Lane::all().into_iter().skip(1) {
+            let remote = Stream::on(&link::RX_PAGE, &link::TX_PAGE, lane);
+            remote.set_listening(true);
+            let socket = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+            assert_eq!(request(service, 0, [CONNECT, socket, 0, 16], &address).0, 0);
+            assert!(remote.accept());
+            let tag = lane.index() as u8;
+            assert_eq!(remote.write(&[tag]), Ok(1));
+            live.push((socket, remote, tag));
+        }
+        for (socket, remote, tag) in live {
+            assert_eq!(request(service, 0, [READ, socket, 0, 1], &[]), (1, vec![tag]));
+            assert_eq!(request(service, 0, [CLOSE, socket, 0, 0], &[]).0, 0);
+            remote.release();
+            remote.rearm();
+            remote.set_listening(false);
+        }
         for local in exercise_private_listeners(service) {
             assert_eq!(request(service, 0, [CLOSE, local, 0, 0], &[]).0, 0);
         }
