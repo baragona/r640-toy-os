@@ -694,12 +694,11 @@ const NAMESPACE_BASE: usize = 6;
 use super::channel::MAILBOX_BASE;
 const DEVICE_SLOT: usize = MAILBOX_BASE + channel::PRIMARY_ENDPOINTS;
 const MEMORY_BASE: usize = DEVICE_SLOT + 1;
-const _: () = assert!(MEMORY_BASE + memory::MEMORY_BANKS <= channel::EXTRA_REPLIES);
+const _: () = assert!(MEMORY_BASE + memory::MEMORY_BANKS <= channel::WORKER_SCHEDULE);
 const PEER_ENDPOINTS: usize = channel::PEER_ENDPOINTS;
-const SCHEDULE_END: usize = channel::ADDITIONAL_SCHEDULE + 2 * EXTRA_VMS;
-const PEER_MAILBOX_HANDLE: usize = SCHEDULE_END;
-const MANAGER_HANDLES: usize = PEER_MAILBOX_HANDLE + PEER_ENDPOINTS + channel::ADDITIONAL_ENDPOINTS + channel::FOURTH_SERVICE as usize;
-const _: () = assert!(MANAGER_HANDLES <= 256);
+use super::channel::PEER_MAILBOX_HANDLE;
+const MANAGER_HANDLES: usize = channel::REPLY_END + channel::FOURTH_SERVICE as usize;
+const _: () = assert!(MANAGER_HANDLES <= 1 << 24);
 // An assigned process VM keeps its owner across fork, exec and VM-slot reuse.
 static CONTAINER_OWNER: [core::sync::atomic::AtomicUsize; VM_COUNT] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; VM_COUNT];

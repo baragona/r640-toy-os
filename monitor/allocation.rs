@@ -9,7 +9,7 @@ use super::channel::EXTRA_REPLIES;
 fn reply_slot(mailbox: usize) -> Option<usize> {
     use super::channel::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
     // Mailbox identities retain the bank stride, but only live endpoints
-    // need a slot in the manager's eight-bit capability namespace.
+    // need a slot in the manager's capability namespace.
     let index = if mailbox < PRIMARY_ENDPOINTS {
         mailbox
     } else if mailbox >= super::channel::SECOND_MAILBOX_BASE {
@@ -369,6 +369,7 @@ fn manager_reply_slots_pack_only_configured_endpoints() {
     use super::channel::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
     use super::channel::{SECOND_MAILBOX_BASE, ADDITIONAL_ENDPOINTS};
     let end = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
+    assert_eq!(end, super::channel::REPLY_END);
     let expected = (16..20).chain(EXTRA_REPLIES..end);
     let mailboxes = (0..PRIMARY_ENDPOINTS).chain(SOCKET_ENDPOINTS..SOCKET_ENDPOINTS + PEER_ENDPOINTS)
         .chain(SECOND_MAILBOX_BASE..SECOND_MAILBOX_BASE + ADDITIONAL_ENDPOINTS);
@@ -377,4 +378,21 @@ fn manager_reply_slots_pack_only_configured_endpoints() {
     for gap in SOCKET_ENDPOINTS + PEER_ENDPOINTS..SECOND_MAILBOX_BASE { assert_eq!(reply_slot(gap), None); }
     assert_eq!(reply_slot(SECOND_MAILBOX_BASE + ADDITIONAL_ENDPOINTS), None);
     assert_eq!(reply_slot(usize::MAX), None);
+}
+
+#[test]
+fn reply_grants_keep_handle_bits_above_the_low_byte() {
+    use super::capability::Transfer;
+    let mut issuer = Space::<257>::new();
+    let mut service = Space::<8>::new();
+    issuer.install(0, Right::Namespace(3)).unwrap();
+    let right = Right::Reply { mailbox: 42, vcpu: 5 };
+    issuer.install(256, right).unwrap();
+    let (_, reply) = issuer.mailbox_handles(42);
+    assert_eq!(reply, 256);
+    let transfer = Transfer::resolve(&issuer, 0, reply << 8 | 7).unwrap();
+    transfer.grant(&mut service).unwrap();
+    assert_eq!(service.get(7), Some(right));
+    transfer.revoke(&mut service, |_| unreachable!()).unwrap();
+    assert_eq!(service.get(7), None);
 }

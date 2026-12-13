@@ -112,10 +112,16 @@ pub const PEER_ENDPOINTS: usize = if PEER_FORK { worker_mailbox(WORKER_VMS) } el
 // system banks (initial process, exec and fork), then the requested banks.
 pub const MAILBOX_BASE: usize = 45;
 const BANK_CAPACITY: usize = 3 + ADDITIONAL_PROCESSES + WORKER_VMS + PRIVATE_ETHERNET as usize;
-pub const EXTRA_REPLIES: usize = MAILBOX_BASE + PRIMARY_ENDPOINTS + 1 + BANK_CAPACITY;
-// The first four replies already have handles 16..20.
-pub const WORKER_SCHEDULE: usize = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
+// Scheduling, namespace and unbind operations use the low byte of the
+// CPUID leaf. Put those handles first. Reply grants use a 24-bit operand.
+pub const WORKER_SCHEDULE: usize = MAILBOX_BASE + PRIMARY_ENDPOINTS + 1 + BANK_CAPACITY;
 pub const ADDITIONAL_SCHEDULE: usize = WORKER_SCHEDULE + 2 * WORKER_VMS;
+// Each additional process has a service, each with a schedule and namespace.
+pub const PEER_MAILBOX_HANDLE: usize = ADDITIONAL_SCHEDULE + 4 * ADDITIONAL_PROCESSES;
+pub const EXTRA_REPLIES: usize = PEER_MAILBOX_HANDLE + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS;
+const _: () = assert!(EXTRA_REPLIES <= 256);
+// The first four replies already have handles 16..20.
+pub const REPLY_END: usize = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
 pub const SOCKET_ENDPOINTS: usize = maximum(&[PRIMARY_ENDPOINTS, PEER_ENDPOINTS, SECOND_ENDPOINTS, FOURTH_ENDPOINTS]);
 pub const DMA_BASE: usize = if MAILBOX_END > 0x180000 { MAILBOX_END.next_multiple_of(0x10000) } else { 0x180000 };
 pub const TEMP_BLOCK_BASE: usize = if DMA_BASE > 0x180000 { TEST_REPORT + 4096 } else { 0x180000 };
