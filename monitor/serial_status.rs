@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Fixed-size progress records for a diagnostic boot with a firmware-initialized COM1.
+// Progress records for a diagnostic boot with a firmware-initialized COM1.
 use core::arch::asm;
 
 pub fn record(event: &[u8], vm: usize, value: u32) {
     if option_env!("MONITOR_SERIAL") != Some("1") { return; }
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digits = (0..8).rev().map(|shift| HEX[((value >> (4 * shift)) & 15) as usize]);
-    for byte in b"toy ".iter().chain(event).copied().chain([b' ', HEX[vm & 15], b' ']).chain(digits).chain(*b"\r\n") {
+    let width = (usize::BITS - vm.leading_zeros()).div_ceil(4).max(1);
+    let id = (0..width).rev().map(|shift| HEX[(vm >> (4 * shift)) & 15]);
+    for byte in b"toy ".iter().chain(event).copied().chain([b' ']).chain(id).chain([b' ']).chain(digits).chain(*b"\r\n") {
         let mut ready = false;
         for _ in 0..4096 {
             let status: u8;

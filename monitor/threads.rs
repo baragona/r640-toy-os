@@ -75,6 +75,30 @@ struct SignalReturn {
     mask: u64,
 }
 static HELPERS: thread_pool::ThreadPool = thread_pool::ThreadPool::new(super::channel::THREAD_POOL_MASK);
+static PROCESS_POOLS: [thread_pool::ThreadPool; super::channel::ADDITIONAL_PROCESSES] = {
+    let mut pools = [const { thread_pool::ThreadPool::new(0) }; super::channel::ADDITIONAL_PROCESSES];
+    let mut i = 0;
+    while i < pools.len() {
+        let layout = super::channel::PROCESS_SLOTS[i];
+        if layout.workers != 0 {
+            pools[i] = thread_pool::ThreadPool::new((1u64 << layout.threads) - 2);
+        }
+        i += 1;
+    }
+    pools
+};
+
+fn helper_pool(ram: &Ram, leader: usize) -> Option<&'static thread_pool::ThreadPool> {
+    use super::channel;
+    if channel::PEER_FORK {
+        if core::ptr::eq(ram.mailboxes(), &super::memory::PEER_MAILBOXES) { return Some(&HELPERS); }
+        let bank = super::memory::PROCESS_BANKS.iter().position(|&b| core::ptr::eq(b, ram.mailboxes()))?;
+        return (channel::PROCESS_SLOTS[bank].workers != 0).then_some(&PROCESS_POOLS[bank]);
+    }
+    (channel::WORKER_VMS != 0 && (leader == 2 || leader == channel::core_thread_mailbox(0)
+        || leader >= channel::worker_mailbox(0))).then_some(&HELPERS)
+}
+
 
 struct Thread {
     guest_ticks: u64,
@@ -208,11 +232,11 @@ impl Threads {
         child.child_notice = false;
         child.admitted[1..].fill(matches!(target, ForkTarget::Worker(_)));
         let endpoint = match target {
-            ForkTarget::Worker(index) => super::channel::worker_mailbox(index),
+            ForkTarget::Worker(index) => super::channel::worker_mailbox(super::channel::local_worker(index)),
             _ => child.slots[0].syscall.endpoint_slot(),
         };
         let table = match target {
-            ForkTarget::Worker(index) => super::channel::worker_table(index),
+            ForkTarget::Worker(index) => super::channel::worker_table(super::channel::local_worker(index)),
             ForkTarget::Nested => super::channel::SUBPROCESS_TABLE,
             ForkTarget::First => endpoint,
         };
@@ -362,6 +386,7 @@ impl Threads {
     pub fn pooled_helper(&self, slot: usize) -> Option<(usize, u32)> {
         let lease = self.leases.get(slot)?.as_ref()?;
         let tid = self.slots[slot].id;
+        if super::channel::PEER_FORK { return (tid != 0).then_some((lease.index() - 1, tid)); }
         let below = (1u64 << lease.index()) - 1;
         (tid != 0).then_some(((super::channel::THREAD_POOL_MASK & below).count_ones() as usize, tid))
     }
@@ -666,16 +691,10 @@ impl Threads {
                 // Leaders have dedicated endpoints. Only helper threads compete
                 // for the workload's bounded set of VMCS/mailbox pairs.
                 let leader = self.slots[0].syscall.endpoint_slot();
-                let shares_helpers = if super::channel::PEER_FORK {
-                    core::ptr::eq(ram.mailboxes(), &super::memory::PEER_MAILBOXES)
-                } else {
-                    super::channel::WORKER_VMS != 0 && (leader == 2 ||
-                        leader == super::channel::core_thread_mailbox(0) || leader >= super::channel::worker_mailbox(0))
-                };
-                let lease = if i != 0 && shares_helpers {
-                    HELPERS.reclaim(|slot| ram.mailboxes().socket_endpoint(slot).is_some_and(|mail|
+                let lease = if let Some(pool) = helper_pool(ram, leader).filter(|_| i != 0) {
+                    pool.reclaim(|slot| ram.mailboxes().socket_endpoint(slot).is_some_and(|mail|
                         mail.try_receive(&mut []) != super::channel::Received::Empty));
-                    let Some(lease) = HELPERS.acquire() else { return Some(EAGAIN); };
+                    let Some(lease) = pool.acquire() else { return Some(EAGAIN); };
                     Some(lease)
                 } else { None };
                 let id = if lease.is_some() || leader >= super::channel::worker_mailbox(0) {
@@ -1072,5 +1091,41 @@ fn every_worker_has_a_wait_slot_even_with_a_small_thread_budget() {
     children.start(0, 1).unwrap();
     for worker in 0..super::channel::WORKER_VMS {
         children.start(ForkTarget::Worker(worker).wait_slot(), 2 + worker as i32).unwrap();
+    }
+}
+
+#[test]
+fn worker_banks_lease_the_same_local_slots_independently() {
+    use super::{channel, memory};
+    let mut held = Vec::new();
+    for (i, layout) in channel::PROCESS_SLOTS.iter().enumerate() {
+        let ram = Ram::with_mailboxes(&[], memory::PROCESS_BANKS[i]);
+        if layout.workers == 0 {
+            assert!(helper_pool(&ram, 0).is_none());
+            continue;
+        }
+        let pool = helper_pool(&ram, 0).unwrap();
+        for worker in layout.first_worker..layout.first_worker + layout.workers {
+            assert_eq!(channel::worker_bank(worker), Some(i));
+            let local = channel::local_worker(worker);
+            assert_eq!(local, worker - layout.first_worker);
+            let slot = channel::worker_mailbox(local);
+            assert!(core::ptr::eq(pool, helper_pool(&ram, slot).unwrap()));
+            let handle = layout.mailbox + slot;
+            assert_eq!(ram.mailboxes().reply_slot(handle), Some(slot));
+            assert_eq!(memory::PEER_MAILBOXES.reply_slot(handle), None);
+            assert_eq!(memory::PRIMARY_MAILBOXES.reply_slot(handle), None);
+        }
+        for index in 1..layout.threads {
+            let lease = pool.acquire().unwrap();
+            assert_eq!(lease.index(), index);
+            held.push(lease);
+        }
+        assert!(pool.acquire().is_none());
+    }
+    if channel::PEER_CHILDREN > 0 && channel::THREAD_POOL_LIMIT != 0 {
+        let ram = Ram::with_mailboxes(&[], &memory::PEER_MAILBOXES);
+        let pool = helper_pool(&ram, 0).unwrap();
+        assert_eq!(pool.acquire().unwrap().index(), 1);
     }
 }

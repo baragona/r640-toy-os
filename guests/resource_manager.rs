@@ -168,7 +168,7 @@ pub fn run() -> ! {
         assert!(client != u32::MAX && client != container);
         peer_container = Some(client);
         if crate::link::channel::PEER_FORK {
-            for worker in 0..crate::link::channel::WORKER_VMS {
+            for worker in 0..crate::link::channel::PEER_CHILDREN {
                 assert_eq!(__cpuid_count(abi::ATTACH_PROCESS_VM + client, namespace(crate::link::channel::WORKER_SCHEDULE as u32 + worker as u32)).eax, 0);
             }
         }
@@ -218,6 +218,10 @@ pub fn run() -> ! {
         }
         let owner = __cpuid_count(abi::CREATE_CONTAINER, namespace(process)).eax;
         assert_ne!(owner, u32::MAX);
+        for worker in layout.first_worker..layout.first_worker + layout.workers {
+            let schedule = (channel::WORKER_SCHEDULE + worker) as u32;
+            assert_eq!(__cpuid_count(abi::ATTACH_PROCESS_VM + owner, namespace(schedule)).eax, 0);
+        }
         if bank == 0 {
             second_container = Some((owner, process));
         } else {
@@ -232,7 +236,7 @@ pub fn run() -> ! {
         let replica = bank == 1 && channel::PAIR_COPY;
         let parked = if bank == 0 { channel::PAIR_COPY } else { channel::LOOPBACK_SERVICE };
         create_suspended(process as u8, if replica { boot::MAIN } else { boot::EXEC }, parked);
-        for slot in 0..layout.threads {
+        for slot in 0..if layout.workers == 0 { layout.threads } else { 1 } {
             grant_reply((layout.mailbox + slot) as u32, process, 0);
         }
         assert_eq!(__cpuid_count(abi::RESUME + kernel, 0).eax, 0);
@@ -280,8 +284,13 @@ pub fn run() -> ! {
             assert_eq!(__cpuid_count(abi::CREATE_VCPU + schedule, lane).eax, 0);
             assert_eq!(__cpuid_count(abi::RESUME + schedule, lane).eax, 0);
         }
-        let bank = if crate::link::channel::PEER_FORK { crate::link::channel::SOCKET_ENDPOINTS } else { 0 };
-        grant_reply((bank + crate::link::channel::worker_mailbox(worker)) as u32, schedule, 0);
+        use crate::link::channel;
+        let bank = match channel::worker_bank(worker) {
+            Some(index) => channel::PROCESS_SLOTS[index].mailbox,
+            None if channel::PEER_FORK => channel::SOCKET_ENDPOINTS,
+            None => 0,
+        };
+        grant_reply((bank + channel::worker_mailbox(channel::local_worker(worker))) as u32, schedule, 0);
         assert_eq!(__cpuid_count(abi::RESUME + schedule, 0).eax, 0);
     }
     assert_eq!(__cpuid_count(abi::RESUME + 4, 0).eax, 0);

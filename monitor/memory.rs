@@ -1330,7 +1330,8 @@ impl Ept {
         use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
         let reloadable = super::channel::PREFORK && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild)
             || super::channel::CONTAINER_PROCESS && matches!(role, Role::ExecChild | Role::PeerProcess)
-            || super::channel::PEER_FORK && matches!(role, Role::Worker(_));
+            || super::channel::PEER_FORK && matches!(role, Role::Worker(_))
+            || role == Role::SecondProcess && ram.mailboxes().process_slots().is_some_and(|s| s.workers != 0);
         if !reloadable {
             return None;
         }

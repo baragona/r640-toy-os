@@ -83,20 +83,27 @@ static THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::
 static PEER_THREADS: super::lock::Lock<super::threads::Threads> = super::lock::Lock::new(
     super::threads::Threads::with_mailboxes(0, channel::PEER_THREAD_SLOTS, &memory::PEER_MAILBOXES),
 );
-const HELPER_COUNT: usize = channel::ADDITIONAL_ENDPOINTS - channel::ADDITIONAL_PROCESSES;
+const HELPER_COUNT: usize = match channel::PROCESS_SLOTS.last() {
+    Some(last) => last.helpers + last.threads - 1,
+    None => 0,
+};
 static PROCESS_HELPERS: [super::lock::Lock<vmx::Cpu>; HELPER_COUNT] =
     [const { super::lock::Lock::new(vmx::Cpu::new()) }; HELPER_COUNT];
 struct ProcessImage {
     files: memory::ImageFiles,
+    programs: &'static [&'static str],
+    executable: core::sync::atomic::AtomicUsize,
+    exec_pid: core::sync::atomic::AtomicU32,
     launch: Option<(&'static [u8], &'static [u8])>,
     kernel: &'static [u8],
     threads: super::lock::Lock<super::threads::Threads>,
 }
 impl ProcessImage {
-    const fn new(index: usize, files: memory::ImageFiles, launch: Option<(&'static [u8], &'static [u8])>, kernel: &'static [u8]) -> Self {
+    const fn new(index: usize, files: memory::ImageFiles, programs: &'static [&'static str], launch: Option<(&'static [u8], &'static [u8])>, kernel: &'static [u8]) -> Self {
         let threads = super::threads::Threads::with_mailboxes(
             0, channel::PROCESS_SLOTS[index].threads, memory::PROCESS_BANKS[index]);
-        Self { files, launch, kernel, threads: super::lock::Lock::new(threads) }
+        Self { files, programs, executable: core::sync::atomic::AtomicUsize::new(usize::MAX),
+            exec_pid: core::sync::atomic::AtomicU32::new(0), launch, kernel, threads: super::lock::Lock::new(threads) }
     }
 }
 static PROCESS_IMAGES: [ProcessImage; channel::ADDITIONAL_PROCESSES] =
@@ -124,7 +131,10 @@ static RAM: [Ram; VM_COUNT] = {
     if channel::PEER_FORK {
         let mut vm = ORIGINAL_VMS;
         while vm < SECOND_PROCESS {
-            guests[vm] = Ram::with_mailboxes(peer_image::FILES, &memory::PEER_MAILBOXES);
+            guests[vm] = match channel::worker_bank(vm - ORIGINAL_VMS) {
+                Some(bank) => Ram::with_mailboxes(PROCESS_IMAGES[bank].files, memory::PROCESS_BANKS[bank]),
+                None => Ram::with_mailboxes(peer_image::FILES, &memory::PEER_MAILBOXES),
+            };
             vm += 1;
         }
     }
@@ -202,7 +212,7 @@ fn signal_worker(caller: Role, pid: u64, signal: u64) -> i64 {
         for (index, pending) in KILL_PID.iter().enumerate() {
             if parent.worker_pid_at(index) != Some(pid as i32) { continue; }
             if sender.is_none() || sender == Some(index) { return -1; }
-            let Some(endpoint) = RAM[ORIGINAL_VMS + index].mailboxes().socket_endpoint(channel::worker_mailbox(index)) else { return -3 };
+            let Some(endpoint) = RAM[ORIGINAL_VMS + index].mailboxes().socket_endpoint(channel::worker_mailbox(channel::local_worker(index))) else { return -3 };
             if endpoint.socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire) != 0 {
                 pending.store(pid as u32, Release);
                 BELLS.ring(QUEUE_BASES[ORIGINAL_VMS + index]);
@@ -228,7 +238,7 @@ fn publish_worker_termination(worker: usize, status: super::threads::Termination
     let parent = thread_group(worker_parent_vm(worker)?);
     parent.wait(|group| {
         KILL_PID[worker].store(0, core::sync::atomic::Ordering::Release);
-        let pid = RAM[ORIGINAL_VMS + worker].mailboxes().socket_endpoint(channel::worker_mailbox(worker))?.socket_control().fork_generation
+        let pid = RAM[ORIGINAL_VMS + worker].mailboxes().socket_endpoint(channel::worker_mailbox(channel::local_worker(worker)))?.socket_control().fork_generation
             .swap(0, core::sync::atomic::Ordering::AcqRel) & !channel::EXEC_GENERATION;
         if group.worker_pid_at(worker) == Some(pid as i32) { group.worker_terminated(worker, status)?; }
         PROCESS_PARENTS[worker].store(0, core::sync::atomic::Ordering::Release);
@@ -520,10 +530,18 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                         if matches!(ROLES[vm_index(id)], Role::Worker(_)) { channel::WORKER_VCPUS } else { 1 },
                         turn.fetch_add(1, Relaxed))?;
                     if slot == 0 { return None; }
-                    if second {
-                        let layout = channel::PROCESS_SLOTS[process_index(vm_index(id))];
+                    let bank = match ROLES[vm_index(id)] {
+                        Role::SecondProcess => Some(process_index(vm_index(id))),
+                        Role::Worker(worker) => channel::worker_bank(worker),
+                        _ => None,
+                    };
+                    if let Some(bank) = bank {
+                        let layout = channel::PROCESS_SLOTS[bank];
                         let helpers = PROCESS_HELPERS.get(layout.helpers..layout.helpers + layout.threads - 1)?;
-                        Some((slot, helpers.get(slot - 1)?, None, threads))
+                        if layout.workers != 0 {
+                            let (index, tid) = group.pooled_helper(slot)?;
+                            Some((slot, helpers.get(index)?, Some(tid), threads))
+                        } else { Some((slot, helpers.get(slot - 1)?, None, threads)) }
                     } else if peer && !channel::PEER_FORK {
                         Some((slot, PEER_PTHREADS.get(slot - 1)?, None, threads))
                     } else if POOL_SIZE != 0 {
@@ -565,6 +583,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 let vm = vm_index(id);
                 let pid = match ROLES[vm] {
                     Role::ForkChild => NESTED_EXEC_PID.swap(0, core::sync::atomic::Ordering::AcqRel),
+                    Role::SecondProcess if lane == 0 => PROCESS_IMAGES[process_index(vm)].exec_pid.swap(0, core::sync::atomic::Ordering::AcqRel),
                     Role::PeerProcess if lane == 0 => PEER_EXEC_PID.swap(0, core::sync::atomic::Ordering::AcqRel),
                     Role::Worker(index) if lane == 0 => WORKER_EXEC_PID[index].swap(0, core::sync::atomic::Ordering::AcqRel),
                     _ => 0,
@@ -1069,14 +1088,21 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
         IMAGES[LINUX_ID]
     } else if channel::PEER_FORK && matches!(role, Role::Worker(_)) {
         let worker = i.checked_sub(ORIGINAL_VMS)?;
+        let (programs, initial, leader) = match channel::worker_bank(worker) {
+            Some(index) => {
+                let image = PROCESS_IMAGES.get(index)?;
+                (image.programs, image.launch?.1, &image.executable)
+            }
+            None => (peer_image::EXECUTABLES, peer_image::EXECUTABLE_PATH, &PEER_EXECUTABLE),
+        };
         let inherited = match worker_parent(worker) {
             Some(Role::Worker(parent)) => PEER_CHILD_EXECUTABLE[parent].load(Relaxed),
-            Some(Role::PeerProcess) | None => PEER_EXECUTABLE.load(Relaxed),
+            Some(Role::PeerProcess | Role::SecondProcess) | None => leader.load(Relaxed),
             _ => return None,
         };
         PEER_CHILD_EXECUTABLE[worker].store(inherited, Relaxed);
-        let path = peer_image::EXECUTABLES.get(inherited).map(|s| s.as_bytes()).unwrap_or(peer_image::EXECUTABLE_PATH);
-        peer_image::FILES.iter().find(|(name, _)| name.as_bytes() == path)?.1
+        let path = programs.get(inherited).map(|s| s.as_bytes()).unwrap_or(initial);
+        RAM[i].image_files().iter().find(|(name, _)| name.as_bytes() == path)?.1
     } else if kind == 1 { IMAGES[i.min(LINUX_ID)] } else {
         let path = WORKER_PROGRAMS.iter().find(|(_, tag)| *tag == kind)?.0;
         RAM[i].image_files().iter().find(|(name, _)| *name == path)?.1
@@ -1128,7 +1154,7 @@ fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32
         )?;
         if let Some(primary) = role.primary_socket_slot().filter(|_| !matches!(role, Role::Worker(_)) || id == QUEUE_BASES[i]) {
             let endpoint = RAM[i].mailboxes().socket_endpoint(primary + (id - QUEUE_BASES[i]))?;
-            let table = if let Role::Worker(n) = role { channel::worker_table(n) } else { primary };
+            let table = if let Role::Worker(n) = role { channel::worker_table(channel::local_worker(n)) } else { primary };
             endpoint.socket_control().file_table.store(table as u8, core::sync::atomic::Ordering::Release);
         }
         if role.linux_abi() && !matches!(role, Role::ForkChild | Role::Worker(_)) && id == QUEUE_BASES[i] {
@@ -1485,14 +1511,28 @@ fn step(
                 if !group.select_live(slot, cpu.generation) {
                     return Some(false);
                 }
-                let peer_exec = match role {
-                    Role::PeerProcess => Some((&PEER_EXECUTABLE, &PEER_EXEC_PID, 0)),
-                    Role::Worker(worker) if channel::PEER_FORK => Some((&PEER_CHILD_EXECUTABLE[worker], &WORKER_EXEC_PID[worker], channel::worker_mailbox(worker))),
+                let bank = match role {
+                    Role::SecondProcess => Some(process_index(vm_index(id))),
+                    Role::Worker(worker) => channel::worker_bank(worker),
                     _ => None,
                 };
+                let image = bank.and_then(|index| PROCESS_IMAGES.get(index));
+                let peer_exec = match role {
+                    Role::PeerProcess => Some((&PEER_EXECUTABLE, &PEER_EXEC_PID, 0)),
+                    Role::SecondProcess if channel::PROCESS_SLOTS[bank?].workers != 0 => {
+                        let image = image?;
+                        Some((&image.executable, &image.exec_pid, 0))
+                    }
+                    Role::Worker(worker) if channel::PEER_FORK => Some((&PEER_CHILD_EXECUTABLE[worker], &WORKER_EXEC_PID[worker], channel::worker_mailbox(channel::local_worker(worker)))),
+                    _ => None,
+                };
+                let (grants, initial) = match image {
+                    Some(image) => (image.programs, image.launch.map_or(&[][..], |entry| entry.1)),
+                    None => (peer_image::EXECUTABLES, peer_image::EXECUTABLE_PATH),
+                };
                 if let (Some((executable, _, _)), 89) = (peer_exec, nr) {
-                    let path = peer_image::EXECUTABLES.get(executable.load(Relaxed)).copied()
-                        .or_else(|| core::str::from_utf8(peer_image::EXECUTABLE_PATH).ok())?;
+                    let path = grants.get(executable.load(Relaxed)).copied()
+                        .or_else(|| core::str::from_utf8(initial).ok())?;
                     if let Some(result) = exec_arguments::read_exe_link(ram, arg as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize, path) {
                         cpu.regs.gpr[0] = result as u64;
                         return Some(true);
@@ -1506,15 +1546,14 @@ fn step(
                     static CAPTURE: super::lock::Lock<exec_arguments::Arguments> =
                         super::lock::Lock::new(exec_arguments::Arguments::new());
                     return CAPTURE.wait(|args| {
-                        let grants = peer_image::EXECUTABLES;
                         let current = grants.get(executable.load(Relaxed)).map(|s| s.as_bytes())
-                            .unwrap_or(peer_image::EXECUTABLE_PATH);
+                            .unwrap_or(initial);
                         let index = match args.capture_program(ram, grants, current, arg as usize,
                             [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize]) {
                             Ok(index) => index,
                             Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
                         };
-                        let (index, image) = match args.executable(peer_image::EXECUTABLES, ram.image_files(), index) {
+                        let (index, image) = match args.executable(grants, ram.image_files(), index) {
                             Ok(target) => target,
                             Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
                         };
@@ -1571,7 +1610,7 @@ fn step(
                                 initialize_elf(vm_index(id), memory::boot::EXEC, true, image)?;
                                 args.install(ram, ids).ok()?;
                                 group.reset_exec_signal_stack();
-                                ram.mailboxes().socket_endpoint(channel::worker_mailbox(worker))?.socket_control().fork_generation.store(
+                                ram.mailboxes().socket_endpoint(channel::worker_mailbox(channel::local_worker(worker)))?.socket_control().fork_generation.store(
                                     ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
                                 if DIAGNOSTIC {
                                     RAM[1].write(worker_report(worker) + 4, &image_kind.to_le_bytes());
@@ -1685,7 +1724,7 @@ fn step(
                 }
                 let clone_process = nr == 56 && matches!(arg, 17 | 0x0120_0011) && cpu.regs.gpr[4] == 0;
                 if channel::WORKER_VMS != 0 && (nr == 57 || clone_process)
-                    && (channel::PEER_FORK && role == Role::PeerProcess || role == Role::Linux && (nr == 57 || VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER)
+                    && (channel::PEER_FORK && matches!(role, Role::PeerProcess | Role::SecondProcess) || role == Role::Linux && (nr == 57 || VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER)
                         || role == Role::ExecChild && (nr == 57 || NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire))
                         || role == Role::ForkChild && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) || matches!(role, Role::Worker(_))) {
                     let mut result = (-11i64) as u64;

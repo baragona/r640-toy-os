@@ -78,7 +78,7 @@ pub struct Sockets<'a> {
     exited_generation: u32,
     manager_exec_exits: u32,
     fork_generation: u32,
-    worker_generations: [u32; crate::link::channel::WORKER_VMS],
+    worker_generations: [u32; crate::link::channel::BANK_WORKERS],
     subprocess_generation: u32,
     subprocess_parent: usize,
     shell_io: crate::shell_io::ShellIo,
@@ -300,7 +300,7 @@ impl<'a> Sockets<'a> {
             exited_generation: 0,
             manager_exec_exits: 0,
             fork_generation: 0,
-            worker_generations: [0; crate::link::channel::WORKER_VMS],
+            worker_generations: [0; crate::link::channel::BANK_WORKERS],
             subprocess_generation: 0,
             subprocess_parent: 0,
             shell_io: crate::shell_io::ShellIo::new(),
@@ -978,7 +978,7 @@ impl<'a> Sockets<'a> {
                     && (b < 3 || b == LISTENER || STREAM_FDS.contains(&b))
                     && self.events.private_port(b).is_none()
                     && Stream::index(&self.streams, b).is_none();
-                let worker = (0..crate::link::channel::WORKER_VMS)
+                let worker = (0..crate::link::channel::BANK_WORKERS)
                     .any(|w| crate::link::channel::worker_table(w) == process);
                 let mut flags = c;
                 let backing = if unix || (pipe && (b < 3 || (worker && matches!(b, LISTENER | CLIENT)))) {

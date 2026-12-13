@@ -870,7 +870,7 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     frame[47] = 16;
     checksums(&mut frame[..54]);
     service.receive(&frame[..54], mac, &mut out);
-    if link::channel::WORKER_VMS >= 4 {
+    if link::channel::BANK_WORKERS >= 4 {
         // Passenger's feedback socket is fd 3 in a different process. Connecting
         // to Nginx must never look like the watchdog has written to that socket.
         let (ok, pair) = request(service, 2, [abi::SOCKETPAIR, 1, 1, 0], &[]);
@@ -943,7 +943,7 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     }
     let stream = request(service, 0, [abi::ACCEPT, fd, 0, 0x800], &[]).0 as u64;
     assert_eq!(stream, 4);
-    if link::channel::WORKER_VMS != 0 {
+    if link::channel::BANK_WORKERS != 0 {
         // A spawn helper closes fd 4 during redirection while Nginx owns this connection.
         assert_eq!(request(service, 2, [abi::CLOSE, stream, 0, 0], &[]).0, -9);
         let slot = link::channel::worker_mailbox(0);
@@ -1198,7 +1198,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, [abi::READ, fd as u64, abi::CONTINUE_FILE_IO, 3], &[]),
             (3, b"end".to_vec()));
         assert_eq!(request(&mut service, 0, [abi::READ, u64::MAX, abi::CONTINUE_FILE_IO, 1], &[]).0, -9);
-        if link::channel::WORKER_VMS == 0 {
+        if link::channel::BANK_WORKERS == 0 {
             let mut copies = Vec::new();
             loop {
                 let copy = request(&mut service, 0, [abi::DUP, fd as u64, 0, 0], &[]).0;
@@ -1277,13 +1277,13 @@ fn socket_packets_and_ethernet_frames() {
     list_open_descriptors(&mut service);
     reopen_inherited_pipe(&mut service);
     blocking_pipe_read_waits_for_data(&mut service);
-    if link::channel::PREFORK && link::channel::WORKER_VMS >= 3 {
+    if link::channel::PREFORK && link::channel::BANK_WORKERS >= 3 {
         response_file_under_directory_fd(&mut service);
         daemon_parent_exit_releases_its_pipe_writer(&mut service);
         service = sockets::Sockets::new(&buffers);
         daemon_can_redirect_its_standard_streams(&mut service);
     }
-    if link::channel::WORKER_VMS >= 3 {
+    if link::channel::BANK_WORKERS >= 3 {
         service = sockets::Sockets::new(&buffers);
         worker_processes_share_inherited_pipe(&mut service);
     }

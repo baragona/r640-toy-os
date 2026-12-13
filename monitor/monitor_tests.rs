@@ -1595,10 +1595,10 @@ fn reply_handles_select_only_their_container_mailboxes() {
         let peer = (channel::SOCKET_ENDPOINTS..channel::SOCKET_ENDPOINTS + channel::PEER_ENDPOINTS)
             .position(|id| id == mailbox);
         assert_eq!(memory::PEER_MAILBOXES.reply_slot(mailbox), peer);
-        let second = (channel::SECOND_MAILBOX_BASE..channel::SECOND_MAILBOX_BASE + channel::SECOND_ENDPOINTS)
+        let second = (channel::SECOND_MAILBOX_BASE..channel::SECOND_MAILBOX_BASE + channel::PROCESS_SLOTS.first().map_or(0, |s| s.endpoints()))
             .position(|id| id == mailbox);
         assert_eq!(memory::SECOND_MAILBOXES.reply_slot(mailbox), second);
-        let copy = (channel::SECOND_MAILBOX_BASE + channel::SECOND_ENDPOINTS
+        let copy = (channel::SECOND_MAILBOX_BASE + channel::PROCESS_SLOTS.first().map_or(0, |s| s.endpoints())
             ..channel::SECOND_MAILBOX_BASE + channel::ADDITIONAL_ENDPOINTS).position(|id| id == mailbox);
         assert_eq!(memory::FOURTH_MAILBOXES.reply_slot(mailbox), copy);
     }
@@ -1649,7 +1649,7 @@ fn check_private_service_grants(primary_and_peer: &[Ept; 2]) {
 #[test]
 fn process_slots_pack_independent_thread_budgets() {
     let budgets = [1, 3, 2, 4, 1, 2, 1];
-    let layout = channel::process_slots::<7>(37, &budgets);
+    let layout = channel::process_slots::<7>(37, &budgets.map(|n| (n, 0)));
     let mut mailbox = 37;
     let mut helpers = 0;
     for (i, slots) in layout.iter().enumerate() {
