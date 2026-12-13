@@ -30,7 +30,7 @@ SECTIONS {
     ASSERT(RX_PAGE == ipc_base && TX_PAGE == ipc_base + 1 * 4096 &&
            REQUEST_PAGE == ipc_base + 2 * 4096 && RESPONSE_PAGE == ipc_base + 3 * 4096 &&
            WEB_REQUEST == ipc_base + 4 * 4096 && WEB_RESPONSE == ipc_base + 5 * 4096 && SOCKET_CALL == ipc_base + 6 * 4096 && SOCKET_RETURN == SOCKET_CALL + socket_endpoints * 4096 && SIZEOF(.ipc) == (6 + 2 * socket_endpoints) * 4096, "IPC page layout mismatch")
-    dma_base = MAX(0x180000, ALIGN(ipc_base + SIZEOF(.ipc), 0x10000));
+    ASSERT(dma_base % 4096 == 0 && dma_base + 0x11000 <= 0x1c0000, "invalid DMA window")
     blocks_base = dma_base > 0x180000 ? report_base + 4096 : 0x180000;
     ASSERT(ipc_base + SIZEOF(.ipc) <= dma_base, "IPC overlaps DMA")
     . = dma_base;
@@ -42,7 +42,9 @@ SECTIONS {
     ASSERT(. <= 0x1c0000, "DMA pool overlaps guest stack")
     .temporary_blocks blocks_base (NOLOAD) : { *(.temporary_blocks) } :blocks
     ASSERT(SIZEOF(.temporary_blocks) <= 0x20000, "temporary storage overlaps database storage")
+    ASSERT(SIZEOF(.temporary_blocks) == 0 || blocks_base + SIZEOF(.temporary_blocks) <= 0x1c0000, "temporary blocks overlap grant window")
     .kernel_files 0x1a0000 (NOLOAD) : { *(.kernel_files) } :files
+    ASSERT(SIZEOF(.kernel_files) == 0 || report_base + 4096 <= 0x1a0000 || report_base >= 0x1c0000, "kernel files overlap IPC")
     ASSERT(SIZEOF(.kernel_files) <= 0x20000, "kernel files overlap grant window")
     .grant_probe 0x1c0000 (NOLOAD) : { KEEP(*(.grant_probe)) } :NONE
     .report report_base (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE

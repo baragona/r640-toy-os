@@ -192,7 +192,8 @@ pub const SHIM_IDT: usize = GDT + 1024;
 pub const UD_VECTOR: usize = 6;
 const TSS: usize = 0x5000;
 const TSS_BYTES: usize = 104;
-const TSS_STRIDE: usize = 128;
+// Keep each hardware task-state segment 16-byte aligned.
+const TSS_STRIDE: usize = TSS_BYTES.next_multiple_of(16);
 // The IDT ends after the #UD gate. The upper half of its read-only page
 // holds extra task-state segments without consuming a guest leaf-table page.
 const EXTRA_TSS: usize = GDT + PAGE / 2;

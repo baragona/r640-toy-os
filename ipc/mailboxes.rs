@@ -16,16 +16,28 @@ pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
     Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, b"16" => 16, b"17" => 17, _ => panic!("unsupported Passenger core thread count") },
 };
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD && EXEC_THREADS == 6);
-// Fit the report before the first DMA page when possible. Large private
-// images can move DMA up to 0x1a0000, leaving room for its 17 pages.
+// The NIC needs 17 contiguous pages below the manager grant window.
+// Keep the original alignment where it fits, otherwise use the last
+// page-aligned position. The linker consumes this same address.
+const LAST_DMA_BASE: usize = 0x1c0000 - 17 * 4096;
+const fn dma_base(end: usize) -> usize {
+    if end <= 0x180000 { return 0x180000; }
+    if end < 0x1a0000 || CORE_THREADS > 1 { return end.next_multiple_of(0x10000); }
+    assert!(end + 4096 <= LAST_DMA_BASE);
+    LAST_DMA_BASE
+}
 const fn mailbox_base(bytes: usize) -> usize {
     if CORE_THREADS > 1 { return if CORE_THREADS == 17 { 0x132000 } else { 0x130000 }; }
     let before_dma = 0x180000 - 4096 - bytes;
     if before_dma >= 0x160000 { return 0x160000; }
     if before_dma >= 0x130000 { return before_dma; }
-    let base = 0x19f000 - bytes;
-    assert!(base >= 0x128000);
-    let start = if base > 0x130000 { 0x130000 } else { base };
+    // Expanded private images leave the usual database area to IPC.
+    if bytes > 0x19f000 - 0x130000 {
+        let start = LAST_DMA_BASE - 4096 - bytes;
+        assert!(start >= 0x128000);
+        return if start > 0x130000 { 0x130000 } else { start };
+    }
+    let start = 0x130000;
     // An aligned end would place the report on the first DMA page.
     if (start + bytes) % 0x10000 == 0 { start - 4096 } else { start }
 }
@@ -156,7 +168,7 @@ const _: () = assert!(EXTRA_REPLIES <= 256);
 // The first four replies already have handles 16..20.
 pub const REPLY_END: usize = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
 pub const SOCKET_ENDPOINTS: usize = maximum(&[PRIMARY_ENDPOINTS, PEER_ENDPOINTS, endpoints(SECOND_ENDPOINTS, SECOND_CHILDREN), endpoints(FOURTH_ENDPOINTS, FOURTH_CHILDREN)]);
-pub const DMA_BASE: usize = if MAILBOX_END > 0x180000 { MAILBOX_END.next_multiple_of(0x10000) } else { 0x180000 };
+pub const DMA_BASE: usize = dma_base(MAILBOX_END);
 pub const TEMP_BLOCK_BASE: usize = if DMA_BASE > 0x180000 { TEST_REPORT + 4096 } else { 0x180000 };
 pub const fn core_thread_mailbox(slot: usize) -> usize {
     assert!(slot < CORE_THREADS);
@@ -185,7 +197,7 @@ pub const THREAD_POOL_MASK: u64 = if PEER_FORK {
 // the same local thread slots as another process.
 pub const SECOND_SERVICE: bool = matches!(option_env!("SECOND_STREAM_IMAGE_FILES"), Some(path) if !path.is_empty());
 const fn thread_budget(value: Option<&str>) -> usize {
-    budget(value, THREAD_SLOTS, 48)
+    budget(value, THREAD_SLOTS, 54)
 }
 pub const fn budget(value: Option<&str>, default: usize, capacity: usize) -> usize {
     let Some(value) = value else { return default; };
@@ -401,11 +413,11 @@ pub fn primary_socket_capacity(roles: &[Role]) -> usize {
 #[test]
 fn private_mailboxes_leave_space_for_report_and_dma() {
     if CORE_THREADS > 1 { return; }
-    for endpoints in THREAD_SLOTS..=56 {
+    for endpoints in THREAD_SLOTS..=63 {
         let bytes = (6 + 2 * endpoints) * 4096;
         let base = mailbox_base(bytes);
         let end = base + bytes;
-        let dma = end.next_multiple_of(0x10000).max(0x180000);
+        let dma = dma_base(end);
         assert!(base >= 0x128000 && end + 4096 <= dma);
         assert!(dma + 0x11000 <= 0x1c0000);
     }
