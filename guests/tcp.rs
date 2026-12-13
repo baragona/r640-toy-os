@@ -395,10 +395,12 @@ impl Server {
         self.retry_at = now.saturating_add(250);
         Some(packet)
     }
-    pub fn retransmit(&mut self, now: u64, out: &mut [u8]) -> Option<usize> {
-        if self.phase != Phase::Reading || now < self.retry_at || (self.in_flight == 0 && self.peer_window != 0) {
+    pub fn retransmit(&mut self, clock: impl FnOnce() -> u64, out: &mut [u8]) -> Option<usize> {
+        if self.phase != Phase::Reading || (self.in_flight == 0 && self.peer_window != 0) {
             return None;
         }
+        let now = clock();
+        if now < self.retry_at { return None; }
         // At a 250 ms retry interval, give a silent peer 30 seconds. Replies
         // that continue to advertise a closed window keep the connection alive.
         if self.unanswered_retries == 120 {
@@ -436,4 +438,24 @@ impl Server {
         self.phase = Phase::Closing;
         self.response(out)
     }
+}
+
+#[test]
+fn only_pending_tcp_retries_read_the_clock() {
+    let mut tcp = Server::new(80);
+    let mut out = [0; DATA + 1];
+    assert_eq!(tcp.retransmit(|| panic!("idle"), &mut out), None);
+    tcp.phase = Phase::Reading;
+    tcp.peer_window = 1;
+    assert_eq!(tcp.retransmit(|| panic!("nothing in flight"), &mut out), None);
+
+    assert_eq!(tcp.stream_write(b"x", 10, &mut out), Some(DATA + 1));
+    assert_eq!(tcp.retransmit(|| 259, &mut out), None);
+    assert_eq!(tcp.retransmit(|| 260, &mut out), Some(DATA + 1));
+    assert_eq!(out[DATA], b'x');
+
+    tcp.in_flight = 0;
+    tcp.peer_window = 0;
+    assert_eq!(tcp.retransmit(|| 509, &mut out), None);
+    assert_eq!(tcp.retransmit(|| 510, &mut out), Some(DATA));
 }

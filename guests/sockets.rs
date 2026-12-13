@@ -718,14 +718,19 @@ impl<'a> Sockets<'a> {
             self.shell_io.half_close(true);
             self.notified.fill(true);
         }
-        let now = (0..SOCKET_ENDPOINTS)
-            .map(|i| Link::socket_endpoint(i).socket_control().monotonic_ms.load(Relaxed))
-            .max()
-            .unwrap_or(0);
+        // Private streams need no TCP timer. Sample the mailbox clocks at
+        // most once per poll, only for TCP dials, writes and retries.
+        let mut timestamp = None;
+        let mut now = || *timestamp.get_or_insert_with(|| {
+            (0..SOCKET_ENDPOINTS)
+                .map(|i| Link::socket_endpoint(i).socket_control().monotonic_ms.load(Relaxed))
+                .max()
+                .unwrap_or(0)
+        });
         if self.streams[DIAL_SLOT].client.is_some() {
             if let Some(n) = self
                 .local_mac.or_else(|| self.streams[DIAL_SLOT].tcp.local_dial().then_some([2, 0, 0, 0, 0, 1]))
-                .and_then(|mac| self.streams[DIAL_SLOT].tcp.dial_packet(mac, now, out))
+                .and_then(|mac| self.streams[DIAL_SLOT].tcp.dial_packet(mac, now(), out))
             {
                 return Some(n);
             }
@@ -733,7 +738,7 @@ impl<'a> Sockets<'a> {
         if let Some(n) = self
             .streams
             .iter_mut()
-            .find_map(|s| s.tcp.retransmit(now, out))
+            .find_map(|s| s.tcp.retransmit(&mut now, out))
         {
             if n == 0 {
                 self.notified.fill(true);
@@ -1997,7 +2002,7 @@ impl<'a> Sockets<'a> {
                     return self.wait_or_again(nonblocking);
                 }
                 if n != 0 {
-                    frame = s.tcp.stream_write(&body[..n], now, out);
+                    frame = s.tcp.stream_write(&body[..n], now(), out);
                     if s.tcp.writable() == 0 {
                         self.events.drained(fd, 4);
                     }
