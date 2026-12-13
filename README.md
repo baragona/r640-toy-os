@@ -4,7 +4,9 @@ A diskless Dell PowerEdge R640 boots this Rust microhypervisor over UEFI PXE. On
 
 The [resource manager](guests/resource_manager.rs) assigns resources. The [monitor](monitor/) checks those grants, schedules vCPUs, isolates guest memory with EPT, and confines Intel I350 DMA with VT-d. The [NIC driver](guests/i350_driver.rs) and [network and file service](guests/kernel_service.rs) run in sibling VMs and communicate through [shared mailboxes](ipc/mailboxes.rs).
 
-Each workload VM has a [Linux compatibility shim](linux_compat/). The monitor still handles some [Linux syscalls](monitor/linux_syscalls.rs). The default workload is a [static HTTP server](workloads/musl_http_server/) on port 8080. Other [workloads](workloads/) include build recipes and hardware results.
+Each workload VM has a [Linux compatibility shim](linux_compat/). The monitor still handles some [Linux syscalls](monitor/linux_syscalls.rs). The shim supports the calls these workloads need. Programs see one identity. File modes and umask preserve metadata for tools such as shells, while VM grants and mount boundaries control access.
+
+The default workload is a [static HTTP server](workloads/musl_http_server/) on port 8080. Other [workloads](workloads/) include build recipes and hardware results.
 
 ## Build and boot
 
