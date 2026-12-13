@@ -967,7 +967,7 @@ impl<'a> Sockets<'a> {
                 // A child may redirect local IPC into a free network descriptor.
                 // Never shadow an active connection or a private listener.
                 let unix = !shell && is_local && self.events.private_port(fd).is_none()
-                    && (b == LISTENER || STREAM_FDS.contains(&b))
+                    && (b < 3 || b == LISTENER || STREAM_FDS.contains(&b))
                     && self.events.private_port(b).is_none()
                     && Stream::index(&self.streams, b).is_none();
                 let worker = (0..crate::link::channel::WORKER_VMS)
@@ -1013,8 +1013,8 @@ impl<'a> Sockets<'a> {
                 } else { -24 }
             }
             // Stdio owns descriptor flags and closes every backing handle.
-            CLOSE if event_fd || (redirected_pipe && fd >= 3) => self.events.close(fd),
-            FCNTL if redirected_pipe && !(fd < 3 && matches!(b, 1 | 2)) =>
+            CLOSE if (event_fd || redirected_pipe) && fd >= 3 => self.events.close(fd),
+            FCNTL if (redirected_pipe || (fd < 3 && is_local)) && !(fd < 3 && matches!(b, 1 | 2)) =>
                 self.events.fcntl(fd, b, c),
             READ if event_fd || redirected_pipe => {
                 let credentials = receive_message.then(|| self.events.packet_options(fd)).flatten();

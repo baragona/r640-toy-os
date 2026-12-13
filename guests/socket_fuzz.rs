@@ -994,6 +994,7 @@ fn socket_packets_and_ethernet_frames() {
     let mut reply = [0; 8 + abi::LIMIT];
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
+    spawn_can_redirect_a_stream_socket_to_standard_output();
     link::SOCKET_CALL[2].file_table.store(2, Relaxed);
     assert_eq!(request(&mut service, 0, [abi::IOCTL, 1, u64::MAX, 0], &[]).0, -25);
     #[cfg(large_tmpfs)]
@@ -1476,4 +1477,20 @@ fn socket_packets_and_ethernet_frames() {
         }
     }
     assert!(replies > rounds / 16, "only {replies} completed replies");
+}
+
+fn spawn_can_redirect_a_stream_socket_to_standard_output() {
+    let buffers = sockets::SocketBuffers::new();
+    let mut service = sockets::Sockets::new(&buffers);
+    let (rc, pair) = request(&mut service, 0, [abi::SOCKETPAIR, 1, 1, 0], &[]);
+    assert_eq!(rc, 0);
+    let source = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let peer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    assert_eq!(request(&mut service, 0, [abi::DUP2, source, 1, 0], &[]).0, 1);
+    assert_eq!(request(&mut service, 0, [abi::CLOSE, source, 0, 0], &[]).0, 0);
+    assert_eq!(request(&mut service, 0, [abi::WRITE, 1, 0, 2], b"ok").0, 2);
+    assert_eq!(request(&mut service, 0, [abi::READ, peer, 0, 2], &[]).1, b"ok");
+    assert_eq!(request(&mut service, 0, [abi::CLOSE, 1, 0, 0], &[]).0, 0);
+    assert_eq!(request(&mut service, 0, [abi::FCNTL, 1, 1, 0], &[]).0, -9);
+    assert_eq!(request(&mut service, 0, [abi::READ, peer, 0, 1], &[]).0, 0);
 }

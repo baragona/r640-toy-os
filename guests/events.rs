@@ -163,7 +163,7 @@ impl<'a> Events<'a> {
         let Some(index) = self.index(source) else { return -9; };
         let Some(object) = &self.objects[index] else { return -9; };
         match object.object {
-            Object::LocalStream { .. } if (3..BASE).contains(&target) => {}
+            Object::LocalStream { .. } if target < BASE => {}
             _ if object.pipe_inode.is_some() && matches!(target, 0..=4 | 8..=15) => {}
             _ => return -9,
         }
