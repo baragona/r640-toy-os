@@ -161,7 +161,7 @@ const FUTEX_WAITING: u8 = 1;
 const FUTEX_TIMED: u8 = 2;
 static FUTEX_STATE: [core::sync::atomic::AtomicU8; VCPUS] =
     [const { core::sync::atomic::AtomicU8::new(FUTEX_IDLE) }; VCPUS];
-const DIAGNOSTIC: bool = matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
+use super::channel::DIAGNOSTIC;
 use core::sync::atomic::AtomicU64;
 const CHECK_TABLES: bool = matches!(option_env!("CHECK_GUEST_TABLES"), Some(v) if matches!(v.as_bytes(), b"1"));
 const _: () = assert!(!CHECK_TABLES || DIAGNOSTIC);
@@ -1318,7 +1318,7 @@ fn step(
             }
             return Some(());
         }
-        if option_env!("LINUX_DIAGNOSTIC") == Some("1") && role == Role::Linux && id == LINUX_ID && RUN_START.load(Relaxed) == 0 {
+        if DIAGNOSTIC && role == Role::Linux && id == LINUX_ID && RUN_START.load(Relaxed) == 0 {
             RUN_START.store(elapsed_ms()?.saturating_add(1), Relaxed);
         }
     }
@@ -1342,7 +1342,7 @@ fn step(
             super::serial_status::record(b"vmexit", current_vm, reason as u32);
         }
     }
-    if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
+    if DIAGNOSTIC {
         // CPU lock covers this vCPU’s mask. Record an actual VM run, after exit.
         let addr = channel::TEST_REPORT + 160 + id * 4;
         let mut bytes = [0; 4];
@@ -1446,7 +1446,7 @@ fn step(
     if stop_worker && (!ADMISSION[id].runnable() || !threads.wait(|group| group.select_live(slot, cpu.generation))) {
         return Some(());
     }
-    if option_env!("LINUX_DIAGNOSTIC") == Some("1") && peers != 0 {
+    if DIAGNOSTIC && peers != 0 {
         let addr = channel::TEST_REPORT + 192;
         let mut bytes = [0; 4];
         RAM[1].read(addr, &mut bytes);
@@ -1863,7 +1863,7 @@ fn step(
             if !alive {
                 cpu.alive = false;
             }
-            if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
+            if DIAGNOSTIC {
                 let report = channel::TEST_REPORT;
                 let result = cpu.regs.gpr[0];
                 if let Role::Worker(worker) = role {
@@ -2069,7 +2069,7 @@ fn step(
                 RAM[1].write(worker_report(worker) + 24, &(1 + reason).to_le_bytes());
             }
         }
-        if option_env!("LINUX_DIAGNOSTIC") == Some("1") && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild) {
+        if DIAGNOSTIC && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild) {
             report_exit(role, true, reason as u32, vmx::read(vmcs_fields::GUEST_RIP)?);
             let rsp = vmx::read(vmcs_fields::GUEST_RSP)?;
             for (i, value) in [

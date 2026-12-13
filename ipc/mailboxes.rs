@@ -62,11 +62,9 @@ pub const fn primary_thread_mailbox(slot: usize) -> usize {
     if CONTAINER_PROCESS && slot >= THREAD_SLOTS { slot + 1 } else { slot }
 }
 const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { PRIMARY_THREADS + 1 } else if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
-// Every child needs a worker record, syscall counters and allocation
-// counters in the shared diagnostic page. Keep the fixed sections intact.
-const REPORT_CAPACITY: usize = 4096;
-const WORKER_CAPACITY: usize = (REPORT_CAPACITY - REPORT_WORKERS - EXIT_BYTES - CORE_CALL_BYTES)
-    / (WORKER_REPORT_SIZE + WORKER_CALL_BYTES + ALLOCATION_FAILURE_BYTES);
+// Descriptor ownership uses one bit per process table. Diagnostic storage
+// is a separate constraint only for images that actually publish reports.
+const WORKER_CAPACITY: usize = u16::BITS as usize - THREAD_SLOTS;
 pub const PEER_CHILDREN: usize = match option_env!("PEER_FORK") {
     Some(s) if matches!(s.as_bytes(), b"0") => 0,
     value => budget(value, 0, WORKER_CAPACITY),
@@ -243,7 +241,8 @@ pub const ALLOCATION_FAILURE_BYTES: usize = 64;
 pub const REPORT_CORE_CALLS: usize = REPORT_ALLOCATION_FAILURES + WORKER_VMS * ALLOCATION_FAILURE_BYTES;
 pub const CORE_CALL_BYTES: usize = CORE_THREADS * 16;
 pub const REPORT_BYTES: usize = REPORT_CORE_CALLS + CORE_CALL_BYTES;
-const _: () = assert!(REPORT_BYTES <= REPORT_CAPACITY);
+pub const DIAGNOSTIC: bool = matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
+const _: () = assert!(!DIAGNOSTIC || REPORT_BYTES <= 4096, "worker diagnostics exceed the report page");
 pub const RANDOM_WORD_LEAF: u32 = 0x4000_8400;
 pub const RETIRE_LEAF: u32 = 0x4000_8300;
 pub const WRITER_RETIRE_HANDLE: u32 = 1;
@@ -499,7 +498,11 @@ pub const PACKAGE_FD: u64 = 24;
 pub(crate) const PACKAGE_SLOTS: usize = 8;
 // The final handle is reserved for stdin redirected from an image file.
 const PACKAGE_HANDLES: usize = PACKAGE_SLOTS + 1;
-const PACKAGE_DESCRIPTIONS: usize = PACKAGE_SLOTS * PROCESS_TABLES;
+// Fork copies handles and shares descriptions. Allow a smaller shared
+// description pool when the full per-process maximum exceeds a control page.
+const PACKAGE_DESCRIPTIONS: usize = budget(option_env!("PACKAGE_DESCRIPTIONS"),
+    PACKAGE_SLOTS * PROCESS_TABLES, PACKAGE_SLOTS * PROCESS_TABLES);
+const _: () = assert!(PACKAGE_DESCRIPTIONS >= PACKAGE_SLOTS);
 // One atomic slot publishes the one-based description and descriptor flag
 // together. Zero is vacant. Only the service mutates flags, the monitor
 // copies the whole slot at fork and reads the description for mmap.
@@ -933,4 +936,20 @@ fn primary_threads_never_receive_exec_replies() {
         assert!(Role::Linux.accepts_reply(mailbox, lane, &roles));
         assert!(!Role::Linux.accepts_reply(exec_thread_mailbox(0), lane, &roles));
     }
+}
+
+#[test]
+fn shared_package_budget_reuses_only_released_descriptions() {
+    let pool = PackageSlots::new();
+    for n in 0..PACKAGE_DESCRIPTIONS {
+        let table = pool.table(n / PACKAGE_SLOTS).unwrap();
+        assert_eq!(table.open(n as u64, false), Some(PACKAGE_FD + (n % PACKAGE_SLOTS) as u64));
+    }
+    let last = pool.table(PROCESS_TABLES - 1).unwrap();
+    assert_eq!(last.open(0, false), None);
+    let first = pool.table(0).unwrap();
+    assert!(first.close(PACKAGE_FD));
+    assert_eq!(first.open(99, false), Some(PACKAGE_FD));
+    assert_eq!(first.lookup(PACKAGE_FD), Some((99, 0)));
+    assert_eq!(first.lookup(PACKAGE_FD + 1), Some((1, 0)));
 }

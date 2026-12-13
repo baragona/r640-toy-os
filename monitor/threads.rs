@@ -12,6 +12,13 @@ mod child_processes;
 pub(super) use child_processes::{FatalSignal, Termination};
 use super::channel::MAX_THREAD_CONTEXTS as MAX_THREADS;
 const _: () = assert!(MAX_THREADS <= u8::MAX as usize);
+// Keep room for every worker wait slot and the separate exec child,
+// even when a workload has more processes than threads per process.
+const CHILD_SLOTS: usize = if MAX_THREADS > super::channel::WORKER_VMS {
+    MAX_THREADS
+} else {
+    super::channel::WORKER_VMS + 1
+};
 const EFAULT: u64 = (-14i64) as u64;
 const EINVAL: u64 = (-22i64) as u64;
 const EAGAIN: u64 = (-11i64) as u64;
@@ -127,7 +134,7 @@ pub struct Threads {
     leases: [Option<thread_pool::ThreadLease<'static>>; MAX_THREADS],
     active: usize,
     next_id: u32,
-    children: child_processes::Children<MAX_THREADS>,
+    children: child_processes::Children<CHILD_SLOTS>,
     child_notice: bool,
     admitted: [bool; MAX_THREADS],
     futex_order: [u8; MAX_THREADS],
@@ -791,7 +798,7 @@ impl Threads {
         })
     }
 }
-fn reap(children: &mut child_processes::Children<MAX_THREADS>, ram: &Ram, pid: i32, dst: usize) -> i64 {
+fn reap(children: &mut child_processes::Children<CHILD_SLOTS>, ram: &Ram, pid: i32, dst: usize) -> i64 {
     children.try_wait(pid, |status| dst == 0 ||
         (ram.user_range(dst, 4, true) && ram.write(dst, &status.to_le_bytes())))
 }
@@ -1056,5 +1063,14 @@ fn child_notifications_coalesce_while_masked_without_consuming_wait_status() {
     assert!(group.slots[0].pending_signal.is_none());
     for pid in [20, 21] {
         assert_eq!(group.children.try_wait(pid, |_| true), i64::from(pid));
+    }
+}
+
+#[test]
+fn every_worker_has_a_wait_slot_even_with_a_small_thread_budget() {
+    let mut children = child_processes::Children::<CHILD_SLOTS>::new();
+    children.start(0, 1).unwrap();
+    for worker in 0..super::channel::WORKER_VMS {
+        children.start(ForkTarget::Worker(worker).wait_slot(), 2 + worker as i32).unwrap();
     }
 }
