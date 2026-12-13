@@ -6,7 +6,7 @@ mod channel;
 
 fn main() {
     println!(
-        "{} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {}",
         channel::BASE,
         channel::SOCKET_ENDPOINTS,
         channel::TEST_REPORT,
@@ -14,5 +14,6 @@ fn main() {
         channel::KERNEL_LIBRARY_BASE,
         channel::DMA_BASE,
         channel::MIN_KERNEL_STACK_BYTES,
+        channel::KERNEL_INDEX_BASE,
     );
 }

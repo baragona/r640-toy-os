@@ -164,6 +164,10 @@ impl MailboxBank {
     }
 }
 const KERNEL_FILE_STORAGE: usize = 0x1a_0000;
+const _: () = {
+    use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
+    assert!(super::channel::KERNEL_INDEX_BASE == PAGE_WINDOW + PAGE_SLOTS * PAGE);
+};
 pub const DMA: usize = super::channel::DMA_BASE;
 pub const STACK_TOP: usize = 0x20_0000;
 // The larger kernel guest stack ends immediately below its executable image.
@@ -1568,6 +1572,14 @@ impl Ept {
                     && end <= super::resource_manager_calls::PAGE_WINDOW && matches!(perms, Perms::Write);
                 if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms as u64 == 3 {
                     dma_len = mem;
+                } else if role == Role::Kernel && LARGE_KERNEL_STACK
+                    && addr == super::channel::KERNEL_INDEX_BASE && end <= STACK_TOP
+                    && perms as u64 == READ && size == mem
+                {
+                    // map() also excludes grant slots and previously occupied pages.
+                    for p in (addr..end).step_by(PAGE) {
+                        ram.word(guest_pte_address(p), GuestPage::Read.encode(p));
+                    }
                 } else if role == Role::Kernel
                     && addr == super::channel::KERNEL_LIBRARY_BASE
                     && addr >= low_leaf_end(banks)

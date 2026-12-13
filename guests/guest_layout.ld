@@ -8,6 +8,7 @@ PHDRS {
     dma PT_LOAD FLAGS(6);
     blocks PT_LOAD FLAGS(6);
     files PT_LOAD FLAGS(6);
+    index PT_LOAD FLAGS(4);
     storage PT_LOAD FLAGS(6);
 }
 SECTIONS {
@@ -48,6 +49,8 @@ SECTIONS {
     ASSERT(SIZEOF(.kernel_files) <= 0x20000, "kernel files overlap grant window")
     .grant_probe 0x1c0000 (NOLOAD) : { KEEP(*(.grant_probe)) } :NONE
     .report report_base (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
+    .image_index index_base : { *(.image_index) } :index
+    ASSERT(. <= 0x200000, "package index exceeds private kernel RAM")
     .container_storage 0x400000 (NOLOAD) : {
         container_storage = .;
         . += storage_bytes;

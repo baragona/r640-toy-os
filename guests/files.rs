@@ -24,7 +24,7 @@ else { 0 };
 // Keep the image quotas unchanged for ELF layout and mapping checks.
 const TEMP_FILES: usize = if cfg!(test) && IMAGE_TEMP_FILES == 0 { 24 } else { IMAGE_TEMP_FILES };
 #[allow(dead_code)]
-mod package { include!(env!("WORKLOAD_FILES")); }
+pub(crate) mod package { include!(env!("WORKLOAD_FILES")); }
 // The builder passes a mount only to its owning service kernel.
 fn extra_mount() -> Option<&'static [u8]> {
     option_env!("CONTAINER_TMPFS_PATH").map(str::as_bytes).filter(|p| !p.is_empty())
@@ -377,7 +377,11 @@ impl DescriptorPool for Files {
 impl Files {
     pub fn new() -> Self {
         Self::for_image(ImageDirectory {
-            files: package::PACKAGE_META, empty_dirs: package::EMPTY_DIRECTORIES, cwd: package::WORKING_DIRECTORY,
+            #[cfg(kernel_index)]
+            files: &crate::link::IMAGE_INDEX,
+            #[cfg(not(kernel_index))]
+            files: package::PACKAGE_META,
+            empty_dirs: package::EMPTY_DIRECTORIES, cwd: package::WORKING_DIRECTORY,
         }, WritableStorage::new())
     }
 

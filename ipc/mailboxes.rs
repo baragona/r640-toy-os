@@ -94,6 +94,9 @@ pub const PEER_FORK: bool = PEER_CHILDREN + SECOND_CHILDREN + FOURTH_CHILDREN !=
 pub const KERNEL_LIBRARY_BASE: usize = 0xa000;
 // Leave room for the service startup frame, nested calls and a guard below the stack.
 pub const MIN_KERNEL_STACK_BYTES: usize = 408 * 1024;
+// With the stack below the entry point, the pages above the grant window
+// are free for the service's read-only array of file names and lengths.
+pub const KERNEL_INDEX_BASE: usize = 0x1c4000;
 pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0;
 const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { PEER_CHILDREN + SECOND_CHILDREN + FOURTH_CHILDREN };

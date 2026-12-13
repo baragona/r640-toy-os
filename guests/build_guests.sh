@@ -30,7 +30,7 @@ fi
 mkdir -p "$out"
 rustc --edition=2021 guests/mailbox_layout.rs -o "$out/mailbox-layout"
 layout=$("$out/mailbox-layout")
-read -r ipc_base endpoints report_base large_stack library_base dma_base min_stack <<EOF
+read -r ipc_base endpoints report_base large_stack library_base dma_base min_stack index_base <<EOF
 $layout
 EOF
 rm "$out/mailbox-layout"
@@ -188,13 +188,14 @@ PYMOUNT
         : > "$out/early_rodata.ld"
     fi
     set --
+    if [ "$large_stack" = 1 ] && [ "$role" = kernel ]; then set -- "$@" --cfg kernel_index; fi
     if [ "$storage_bytes" -gt 0 ]; then set -- --cfg large_tmpfs; fi
     if [ "${APP_FAULT_TEST:-0}" = 1 ]; then set -- "$@" --cfg app_fault_test; fi
     if [ "${LINUX_DIAGNOSTIC:-0}" = 1 ]; then set -- "$@" --cfg linux_diagnostic; fi
     # guest_layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.
     WORKLOAD_FILES="$files" LINUX_EXECUTABLE="$executable" rustc guests/guest_main.rs "$@" --edition=2021 --target x86_64-unknown-none \
         --cfg "role=\"$role\"" -C panic=abort -C opt-level=z -C lto -C strip=symbols \
-        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_base="$library_base" -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=report_base="$report_base" -C link-arg=--defsym=dma_base="$dma_base" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$out" -C link-arg=-Tguests/guest_layout.ld \
+        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_base="$library_base" -C link-arg=--defsym=index_base="$index_base" -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=report_base="$report_base" -C link-arg=--defsym=dma_base="$dma_base" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$out" -C link-arg=-Tguests/guest_layout.ld \
         -o "$out/$image.elf"
 ); done
 # The scheduler's auxiliary slot normally hosts the demo web guest.

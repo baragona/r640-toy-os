@@ -5,6 +5,17 @@
 pub(crate) mod channel;
 use channel::{Direction, Endpoint, Page, MAX_FRAME};
 
+// Store the entries themselves in the upper region. Path bytes stay in
+// the ordinary read-only segment. No runtime allocation or relocation.
+#[cfg(kernel_index)]
+#[link_section = ".image_index"]
+pub(crate) static IMAGE_INDEX: [(&str, u64); crate::files::package::PACKAGE_META.len()] = {
+    const FILES: &[(&str, u64)] = crate::files::package::PACKAGE_META;
+    let mut entries = [("", 0); FILES.len()];
+    entries.copy_from_slice(FILES);
+    entries
+};
+
 // Private zero-filled database and rollback journal in the kernel guest.
 #[cfg(role = "kernel")]
 #[cfg_attr(not(test), link_section = ".kernel_files")]
