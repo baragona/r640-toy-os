@@ -25,12 +25,63 @@ impl Queues {
     }
 }
 
+// A queued reference is consumed exactly once, including failed sends,
+// short control buffers and receivers with no free descriptors.
+trait TransferPool {
+    type Id: Copy;
+    fn hold(&mut self, fd: u64, receiver: usize) -> Result<Option<Right>, i64>;
+    fn install_held(&mut self, id: Self::Id, cloexec: bool) -> Option<u64>;
+    fn release_held(&mut self, id: Self::Id);
+
+    fn finish(&mut self, id: Self::Id, install: Option<bool>) -> Option<u64> {
+        let fd = install.and_then(|cloexec| self.install_held(id, cloexec));
+        if fd.is_none() { self.release_held(id); }
+        fd
+    }
+}
+
+impl TransferPool for Events<'_> {
+    type Id = u8;
+    fn hold(&mut self, fd: u64, receiver: usize) -> Result<Option<Right>, i64> {
+        let Some(i) = self.index(fd) else { return Ok(None); };
+        // Keep the socket graph one edge deep, including aliases.
+        if i == receiver || self.rights.packets[i].0[0].is_some()
+            || self.rights.packets.iter().any(|q| q.0.contains(&Some(Right::Socket(receiver as u8))))
+            || !matches!(self.entry(fd).map(|d| &d.object), Some(Object::LocalStream { .. }))
+        { return Err(-95); }
+        let refs = &mut self.objects[i].as_mut().unwrap().references;
+        *refs = refs.checked_add(1).ok_or(-24i64)?;
+        Ok(Some(Right::Socket(i as u8)))
+    }
+    fn install_held(&mut self, id: u8, cloexec: bool) -> Option<u64> { self.install(id.into(), cloexec) }
+    fn release_held(&mut self, id: u8) { self.release(id.into()); }
+}
+
+impl TransferPool for Files {
+    type Id = u16;
+    fn hold(&mut self, fd: u64, _: usize) -> Result<Option<Right>, i64> {
+        Ok(self.hold_file(fd).map(Right::File))
+    }
+    fn install_held(&mut self, id: u16, cloexec: bool) -> Option<u64> { self.install_file(id, cloexec) }
+    fn release_held(&mut self, id: u16) { self.drop_file(id); }
+}
+
+impl TransferPool for PackageTable<'_> {
+    type Id = u16;
+    fn hold(&mut self, fd: u64, _: usize) -> Result<Option<Right>, i64> {
+        Ok(self.hold_package(fd).map(Right::Package))
+    }
+    fn install_held(&mut self, id: u16, cloexec: bool) -> Option<u64> { self.install_package(id, cloexec) }
+    fn release_held(&mut self, id: u16) { self.drop_package(id); }
+}
+
 impl Events<'_> {
-    fn drop_right(&mut self, files: &mut Files, packages: PackageTable<'_>, right: Right) {
+    fn finish_right(&mut self, files: &mut Files, mut packages: PackageTable<'_>,
+        right: Right, install: Option<bool>) -> Option<u64> {
         match right {
-            Right::Socket(i) => self.release(i as usize),
-            Right::File(id) => files.drop_file(id),
-            Right::Package(id) => packages.drop_package(id),
+            Right::Socket(id) => self.finish(id, install),
+            Right::File(id) => files.finish(id, install),
+            Right::Package(id) => packages.finish(id, install),
         }
     }
 
@@ -41,11 +92,11 @@ impl Events<'_> {
             let i = self.rights.discarded.trailing_zeros() as usize;
             self.rights.discarded &= self.rights.discarded - 1;
             let batch = core::mem::replace(&mut self.rights.packets[i], Batch::EMPTY);
-            for right in batch.0.into_iter().flatten() { self.drop_right(files, packages, right); }
+            for right in batch.0.into_iter().flatten() { self.finish_right(files, packages, right, None); }
         }
     }
 
-    pub fn send_rights(&mut self, files: &mut Files, packages: PackageTable<'_>, fd: u64,
+    pub fn send_rights(&mut self, files: &mut Files, mut packages: PackageTable<'_>, fd: u64,
         input: &[u8], sender: u32, rights: &[u8]) -> i64 {
         if rights.is_empty() || rights.len() % 4 != 0 || rights.len() > RIGHTS_LIMIT * 4 { return -22; }
         let Some(Object::LocalStream { peer: Some(to), delivery, .. }) =
@@ -54,28 +105,17 @@ impl Events<'_> {
         if *delivery == Delivery::Stream { return -95; }
         if self.rights.packets[to].0[0].is_some() { return -11; }
         let mut batch = Batch::EMPTY;
-        let result = 'hold: {
-            for (slot, bytes) in batch.0.iter_mut().zip(rights.as_chunks::<4>().0) {
-                let source = u64::from(u32::from_le_bytes(*bytes));
-                *slot = Some(if let Some(i) = self.index(source) {
-                    // Keep the socket graph one edge deep, including aliases.
-                    if i == to || self.rights.packets[i].0[0].is_some()
-                        || self.rights.packets.iter().any(|q| q.0.contains(&Some(Right::Socket(to as u8))))
-                        || !matches!(self.entry(source).map(|d| &d.object), Some(Object::LocalStream { .. }))
-                    { break 'hold -95; }
-                    self.objects[i].as_mut().unwrap().references += 1;
-                    Right::Socket(i as u8)
-                } else if let Some(id) = packages.hold_package(source) {
-                    Right::Package(id)
-                } else if let Some(id) = files.hold_file(source) {
-                    Right::File(id)
-                } else { break 'hold -9; });
-            }
-            self.write_from(fd, input, sender)
-        };
+        let held = batch.0.iter_mut().zip(rights.as_chunks::<4>().0).try_for_each(|(slot, bytes)| {
+            let source = u64::from(u32::from_le_bytes(*bytes));
+            *slot = self.hold(source, to)?;
+            if slot.is_none() { *slot = packages.hold(source, to)?; }
+            if slot.is_none() { *slot = files.hold(source, to)?; }
+            slot.ok_or(-9i64).map(|_| ())
+        });
+        let result = held.map_or_else(|errno| errno, |()| self.write_from(fd, input, sender));
         if result >= 0 { self.rights.packets[to] = batch; }
         else {
-            for right in batch.0.into_iter().flatten() { self.drop_right(files, packages, right); }
+            for right in batch.0.into_iter().flatten() { self.finish_right(files, packages, right, None); }
         }
         result
     }
@@ -87,16 +127,12 @@ impl Events<'_> {
         let mut used = 0;
         let mut truncated = false;
         for right in batch.0.into_iter().flatten() {
-            let number = if truncated || used == output.len() { None } else { match right {
-                Right::Socket(index) => self.install(index as usize, cloexec),
-                Right::Package(id) => packages.install_package(id, cloexec),
-                Right::File(id) => files.install_file(id, cloexec),
-            }};
+            let install = (!truncated && used < output.len()).then_some(cloexec);
+            let number = self.finish_right(files, packages, right, install);
             if let Some(number) = number {
                 output[used] = number as i32;
                 used += 1;
             } else {
-                self.drop_right(files, packages, right);
                 truncated = true;
             }
         }
