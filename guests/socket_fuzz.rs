@@ -540,6 +540,8 @@ fn exercise_private_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
     any[4..8].copy_from_slice(&net::LOOPBACK);
     for _ in 0..12 {
         let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 0], &[]).0).unwrap();
+        // Python's socketserver requests SO_REUSEADDR before bind.
+        assert_eq!(request(service, 0, [SETSOCKOPT, fd, 1, 2], &1u32.to_ne_bytes()).0, 0);
         assert_eq!(request(service, 0, [BIND, fd, 0, 16], &any).0, 0);
         let (rc, addr) = request(service, 0, [GETSOCKNAME, fd, 0, 0], &[]);
         assert_eq!(rc, 0);
