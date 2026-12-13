@@ -874,10 +874,11 @@ impl<'a> Sockets<'a> {
         let event_fd = is_local || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd);
         let redirected_pipe = fd < crate::events::BASE && pipe_inode.is_some();
         let owns_listener = self.descriptors[process].listener.is_some();
-        let pipe_copy = match nr {
+        let duplicable = pipe_inode.is_some() || (is_local && self.events.private_port(fd).is_none());
+        let event_copy = match nr {
             OPENAT if c & !0x80000 == 0 => pipe.map(|source| (source, 0, c != 0)),
-            FCNTL if matches!(b, 0 | 1030) && pipe_inode.is_some() =>
-                Some((fd, c, b == 1030)),
+            DUP if duplicable => Some((fd, 0, false)),
+            FCNTL if duplicable && matches!(b, 0 | 1030) => Some((fd, c, b == 1030)),
             _ => None,
         };
         let result: i64 = match nr {
@@ -1004,8 +1005,8 @@ impl<'a> Sockets<'a> {
                     packages, &mut self.files, &mut self.events);
                 b as i64
             }
-            OPENAT | FCNTL if pipe_copy.is_some() => {
-                let (source, minimum, cloexec) = pipe_copy?;
+            OPENAT | DUP | FCNTL if event_copy.is_some() => {
+                let (source, minimum, cloexec) = event_copy?;
                 let standard = (minimum..3).find(|&n| self.descriptors[process].stdio[n as usize].is_none());
                 let target = standard.or_else(|| self.descriptors[process].free_alias(minimum, &self.events, &self.files));
                 if minimum >= crate::events::FD_LIMIT { -22 }

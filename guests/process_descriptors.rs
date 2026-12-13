@@ -44,11 +44,11 @@ impl DescriptorTable {
         self.console_aliases.get_mut(fd.checked_sub(CONSOLE_ALIAS_BASE)? as usize)
     }
 
-    // Redirected pipes and console duplicates share the same low fd range.
+    // Redirected files, pipes, local sockets and console duplicates share the same low fd range.
     pub(super) fn free_alias(&self, minimum: u64, events: &Events<'_>, files: &Files) -> Option<u64> {
         self.console_aliases.iter().enumerate().find_map(|(i, slot)| {
             let fd = CONSOLE_ALIAS_BASE + i as u64;
-            (fd >= minimum && slot.is_none() && events.pipe_inode(fd).is_none() && files.status_flags(fd).is_none()).then_some(fd)
+            (fd >= minimum && slot.is_none() && events.kind(fd) == crate::events::EventKind::Other && files.status_flags(fd).is_none()).then_some(fd)
         })
     }
 
@@ -89,5 +89,27 @@ impl DescriptorTable {
 
     pub(super) fn owns(&self, index: usize) -> bool {
         self.streams.get(index).is_some_and(Option::is_some)
+    }
+}
+
+#[test]
+fn duplicated_stdin_keeps_its_stream_and_reserves_the_alias() {
+    let table = DescriptorTable::INITIAL;
+    let files = Files::new();
+    let mut events = Events::new();
+    for pair in [events.socket_pair(1).unwrap(), events.pipe(0).unwrap()] {
+        let [src, peer] = pair.map(|fd| fd as u64);
+        assert_eq!(events.duplicate_at(src, 0, false), 0);
+        assert_eq!(events.close(src), 0);
+        let fd = table.free_alias(0, &events, &files).unwrap();
+        assert_eq!(events.duplicate_at(0, fd, false), fd as i64);
+        assert_ne!(table.free_alias(0, &events, &files), Some(fd));
+        assert_eq!(events.close(0), 0);
+        assert_eq!(events.write(peer, b"data"), 4);
+        let mut data = [0; 4];
+        assert_eq!(events.read(fd, &mut data), 4);
+        assert_eq!(&data, b"data");
+        assert_eq!(events.close(fd), 0);
+        assert_eq!(events.close(peer), 0);
     }
 }
