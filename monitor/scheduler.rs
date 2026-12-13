@@ -1175,9 +1175,13 @@ struct Monitor {
     vmxon: Table,
     tss: vmx::HostTss,
 }
-// Leave room in the former EFI map for page alignment and nested monitor calls.
-pub const BOOT_STACK_BYTES: usize = 2 * core::mem::size_of::<Monitor>() + 64 * 1024;
-const _: () = assert!(BOOT_STACK_BYTES <= core::mem::size_of::<crate::MemoryMap>());
+// Any core can run the deepest syscall and thread-group paths. The BSP
+// also keeps Monitor alive while reusing the retired EFI map as its stack.
+// Budget for thread-group temporaries as the image's thread limit grows.
+pub const CORE_STACK_BYTES: usize = (2 * core::mem::size_of::<Monitor>()
+    + 2 * core::mem::size_of::<super::threads::Threads>()
+    + 128 * 1024).next_power_of_two();
+const _: () = assert!(CORE_STACK_BYTES <= core::mem::size_of::<crate::MemoryMap>());
 pub fn run() -> ! {
     let mut monitor = Monitor {
         vmxon: Table::empty(),

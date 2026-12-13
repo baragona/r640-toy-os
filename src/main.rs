@@ -54,7 +54,7 @@ impl Tables {
     }
 }
 
-const MAP_WORDS: usize = monitor::BOOT_STACK_BYTES.next_power_of_two() / size_of::<AtomicU32>();
+const MAP_WORDS: usize = monitor::CORE_STACK_BYTES / size_of::<AtomicU32>();
 #[repr(align(16))]
 struct MemoryMap {
     words: [AtomicU32; MAP_WORDS],

@@ -40,9 +40,9 @@ use crate::monitor::CORES;
 static IDS: [AtomicU32; CORES] = [const { AtomicU32::new(u32::MAX) }; CORES];
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
 #[repr(align(4096))]
-struct Stack([AtomicU8; 256 * 1024]);
+struct Stack([AtomicU8; crate::monitor::CORE_STACK_BYTES]);
 static STACKS: [Stack; CORES - 1] =
-    [const { Stack([const { AtomicU8::new(0) }; 256 * 1024]) }; CORES - 1];
+    [const { Stack([const { AtomicU8::new(0) }; crate::monitor::CORE_STACK_BYTES]) }; CORES - 1];
 
 pub fn current_index() -> Option<usize> {
     if !enabled() { return Some(0); }

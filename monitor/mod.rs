@@ -34,6 +34,6 @@ mod vmx;
 mod vtd;
 
 mod scheduler;
-pub use scheduler::{ap, run, BOOT_STACK_BYTES};
+pub use scheduler::{ap, run, CORE_STACK_BYTES};
 
 mod serial_status;
