@@ -62,12 +62,14 @@ pub const fn primary_thread_mailbox(slot: usize) -> usize {
     if CONTAINER_PROCESS && slot >= THREAD_SLOTS { slot + 1 } else { slot }
 }
 const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { PRIMARY_THREADS + 1 } else if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
+// Every child needs a worker record, syscall counters and allocation
+// counters in the shared diagnostic page. Keep the fixed sections intact.
+const REPORT_CAPACITY: usize = 4096;
+const WORKER_CAPACITY: usize = (REPORT_CAPACITY - REPORT_WORKERS - EXIT_BYTES - CORE_CALL_BYTES)
+    / (WORKER_REPORT_SIZE + WORKER_CALL_BYTES + ALLOCATION_FAILURE_BYTES);
 pub const PEER_CHILDREN: usize = match option_env!("PEER_FORK") {
-    None => 0,
-    Some(s) => match s.as_bytes() {
-        b"" => 0, [n @ b'0'..=b'6'] => (*n - b'0') as usize,
-        _ => panic!("unsupported peer child budget"),
-    },
+    Some(s) if matches!(s.as_bytes(), b"0") => 0,
+    value => budget(value, 0, WORKER_CAPACITY),
 };
 pub const PEER_FORK: bool = PEER_CHILDREN != 0;
 // Native kernel page tables end below this page, including the mounted
@@ -227,14 +229,15 @@ pub const REPORT_UNSUPPORTED: usize = REPORT_PROCESS + 256;
 pub const REPORT_WORKERS: usize = REPORT_UNSUPPORTED + 128;
 pub const WORKER_REPORT_SIZE: usize = 32;
 pub const REPORT_EXITS: usize = REPORT_WORKERS + WORKER_VMS * WORKER_REPORT_SIZE;
-pub const REPORT_WORKER_CALLS: usize = REPORT_EXITS + 128;
+const EXIT_BYTES: usize = 128;
+pub const REPORT_WORKER_CALLS: usize = REPORT_EXITS + EXIT_BYTES;
 pub const WORKER_CALL_BYTES: usize = 256;
 pub const REPORT_ALLOCATION_FAILURES: usize = REPORT_WORKER_CALLS + WORKER_VMS * WORKER_CALL_BYTES;
 pub const ALLOCATION_FAILURE_BYTES: usize = 64;
 pub const REPORT_CORE_CALLS: usize = REPORT_ALLOCATION_FAILURES + WORKER_VMS * ALLOCATION_FAILURE_BYTES;
 pub const CORE_CALL_BYTES: usize = CORE_THREADS * 16;
 pub const REPORT_BYTES: usize = REPORT_CORE_CALLS + CORE_CALL_BYTES;
-const _: () = assert!(REPORT_BYTES <= 4096);
+const _: () = assert!(REPORT_BYTES <= REPORT_CAPACITY);
 pub const RANDOM_WORD_LEAF: u32 = 0x4000_8400;
 pub const RETIRE_LEAF: u32 = 0x4000_8300;
 pub const WRITER_RETIRE_HANDLE: u32 = 1;
@@ -493,10 +496,13 @@ fn description(handle: u16) -> Option<usize> {
     (handle & !CLOSE_ON_EXEC).checked_sub(1).map(usize::from)
 }
 
+// Each live handle or queued descriptor owns one reference. A service
+// queues at most one batch per event object, indexed by its u128 mask.
+const _: () = assert!(PACKAGE_HANDLES * PROCESS_TABLES + (u128::BITS as usize + 1) * RIGHTS_LIMIT < u16::MAX as usize);
 pub struct PackageSlots {
     handles: [[AtomicU32; PACKAGE_HANDLES]; PROCESS_TABLES],
     descriptions: [AtomicU64; PACKAGE_DESCRIPTIONS],
-    references: [AtomicU32; PACKAGE_DESCRIPTIONS],
+    references: [AtomicU16; PACKAGE_DESCRIPTIONS],
 }
 #[derive(Clone, Copy)]
 pub struct PackageTable<'a> {
@@ -508,7 +514,7 @@ impl PackageSlots {
         Self {
             handles: [const { [const { AtomicU32::new(0) }; PACKAGE_HANDLES] }; PROCESS_TABLES],
             descriptions: [const { AtomicU64::new(0) }; PACKAGE_DESCRIPTIONS],
-            references: [const { AtomicU32::new(0) }; PACKAGE_DESCRIPTIONS],
+            references: [const { AtomicU16::new(0) }; PACKAGE_DESCRIPTIONS],
         }
     }
     pub fn table(&self, process: usize) -> Option<PackageTable<'_>> {
