@@ -81,6 +81,17 @@ pub fn run() -> ! {
     let shell = option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti");
     assert!(!(sql_test || exec) || scheduling_policy::VCPUS[0] > 0);
     assert!(!(sql_test || shell || fork_child || crate::link::channel::PRIVATE_ETHERNET) || scheduling_policy::VCPUS[3] > 0);
+    // Cancel before installing capabilities or starting any member. The
+    // normal boot below must be able to reclaim the same namespace and bank.
+    #[cfg(linux_diagnostic)]
+    if crate::link::channel::PRIVATE_ETHERNET {
+        let token = __cpuid_count(abi::CREATE_CONTAINER, namespace(4)).eax;
+        assert_ne!(token, u32::MAX);
+        let bank = reserve_bank(4);
+        assert_eq!(__cpuid_count(abi::STOP_CONTAINER + token, 0).eax, 0);
+        assert_eq!(__cpuid_count(abi::FREE_MEMORY_BANK, 0).eax, bank);
+        assert_eq!(__cpuid_count(abi::STOP_CONTAINER + token, 0).eax, u32::MAX);
+    }
     let mut counts = [0; scheduling_policy::QUANTA.len()];
     let mut linux_mask = 0;
     for (slot, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {

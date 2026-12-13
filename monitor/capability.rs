@@ -398,11 +398,63 @@ impl<const N: usize> Containers<N> {
         Some(i)
     }
 
-    pub fn retire(&mut self, leader: usize) {
-        if let Some(slot @ ContainerState::Stopping(_)) = self.leaders.get_mut(leader) {
-            *slot = ContainerState::Retired;
+    // Called under the manager lock after every member has quiesced and
+    // its capability space was cleared. Only unbound banks are refundable.
+    pub fn finish_stop<const H: usize>(&mut self, leader: usize,
+        owners: &[core::sync::atomic::AtomicUsize; N], banks: &mut [Option<BankReservation>; N],
+        issuer: &mut Space<H>, created: impl Fn(usize) -> bool) -> Option<()> {
+        use core::sync::atomic::Ordering::{Acquire, Release};
+        let slot @ ContainerState::Stopping(_) = self.leaders.get_mut(leader)? else { return None; };
+        let owner = leader + 1;
+        if owners[leader].load(Acquire) != owner { return None; }
+        let mut launched = false;
+        for (vm, bank) in banks.iter_mut().enumerate() {
+            if owners[vm].load(Acquire) != owner { continue; }
+            launched |= created(vm);
+            if let Some(reservation) = *bank {
+                BankReservation::cancel(bank, issuer, reservation.handle)?;
+            }
         }
+        if launched {
+            // VMCS and EPT state survive retirement. Keep the entire group sealed.
+            *slot = ContainerState::Retired;
+        } else {
+            for member in owners {
+                if member.load(Acquire) == owner { member.store(0, Release); }
+            }
+            *slot = ContainerState::Free;
+        }
+        Some(())
     }
+}
+
+#[test]
+fn cancelling_before_launch_returns_only_the_groups_reservations() {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let mut containers = Containers::<3>::new();
+    let owners = [AtomicUsize::new(2), AtomicUsize::new(2), AtomicUsize::new(3)];
+    let mut banks = [None; 3];
+    let mut issuer = Space::<3>::new();
+    for (i, bank) in banks.iter_mut().enumerate() {
+        issuer.install(i, Right::MemoryBank(i)).unwrap();
+        BankReservation::reserve(bank, &mut issuer, i).unwrap();
+    }
+    let token = containers.create(1).unwrap();
+    assert!(containers.finish_stop(1, &owners, &mut banks, &mut issuer, |_| false).is_none());
+    assert_eq!(containers.stop(token, |_| false), Some(1));
+    containers.finish_stop(1, &owners, &mut banks, &mut issuer, |_| false).unwrap();
+    for i in 0..2 {
+        assert_eq!(owners[i].load(Relaxed), 0);
+        assert_eq!(issuer.get(i as u64), Some(Right::MemoryBank(i)));
+        assert!(banks[i].is_none());
+    }
+    assert_eq!(owners[2].load(Relaxed), 3);
+    assert!(banks[2].is_some());
+    assert_eq!(issuer.get(2), None);
+    let fresh = containers.create(1).unwrap();
+    assert_ne!(fresh, token);
+    assert_eq!(containers.stop(token, |_| false), None);
+    assert_eq!(containers.active(fresh), Some(1));
 }
 
 #[test]
@@ -420,7 +472,8 @@ fn container_tokens_are_independent_of_vm_numbers_and_grant_slots() {
         assert_eq!(table.active(token), None);
         assert!(table.sealed(i));
         assert_eq!(table.stop(token, |_| false), Some(i));
-        table.retire(i);
+        let owners = core::array::from_fn(|vm| core::sync::atomic::AtomicUsize::new(vm + 1));
+        table.finish_stop(i, &owners, &mut [None; 300], &mut Space::<1>::new(), |_| true).unwrap();
         assert_eq!(table.stop(token, |_| false), None);
         assert_eq!(table.create(i), None);
         assert_eq!(table.active(1), None);

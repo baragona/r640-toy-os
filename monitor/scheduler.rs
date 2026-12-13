@@ -967,7 +967,8 @@ impl Manager {
                                     caps.wait(|space| *space = Space::new());
                                 }
                             }
-                            self.containers.retire(owner);
+                            self.containers.finish_stop(owner, &CONTAINER_OWNER, &mut self.banks,
+                                &mut self.authority, |vm| self.created[QUEUE_BASES[vm]])?;
                         }
                         BELLS.tick();
                         live

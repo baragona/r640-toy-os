@@ -70,6 +70,8 @@ pub const EXEC_FAULTED: u32 = 257;
 
 // Bind a dedicated kernel-service namespace before provisioning its first vCPU.
 pub const ATTACH_SERVICE_VM: u32 = 0x4400_0000;
-// Request permanent retirement of the container's vCPUs. Repeat until zero
-// remain. Zero revokes the token. VMCS storage and memory stay reserved for the lifetime of this boot.
+// Repeat until no vCPUs remain. Zero revokes the token, clears member
+// capabilities and returns unbound memory grants. If no member ever ran
+// CREATE_VM successfully, the manager can create the group again with a
+// fresh token. Otherwise its namespaces, VMCS and bound memory stay pinned.
 pub const STOP_CONTAINER: u32 = 0x4500_0000;
