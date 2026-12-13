@@ -73,7 +73,12 @@ impl<const N: usize> Children<N> {
 
     // WNOHANG. Copy the exit status before releasing the PID, so a bad user
     // pointer leaves the child available for a subsequent wait.
+    #[cfg(test)]
     pub fn try_wait(&mut self, pid: i32, mut copy_status: impl FnMut(i32) -> bool) -> i64 {
+        self.collect(pid, |_, status| copy_status(status))
+    }
+
+    pub fn collect(&mut self, pid: i32, mut copy_status: impl FnMut(i32, i32) -> bool) -> i64 {
         let mut running = false;
         for slot in &mut self.slots {
             let Some(child) = *slot else { continue };
@@ -81,7 +86,7 @@ impl<const N: usize> Children<N> {
             match child.state {
                 State::Running => running = true,
                 State::Exited(status) => {
-                    if !copy_status(status) { return -14; }
+                    if !copy_status(child.pid, status) { return -14; }
                     *slot = None;
                     return i64::from(child.pid);
                 }

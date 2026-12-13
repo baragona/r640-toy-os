@@ -109,7 +109,7 @@ struct Thread {
     signal_stack: SignalStack,
     id: u32,
     wait: Option<Wait>,
-    wait_child: Option<(i32, usize)>,
+    wait_child: Option<(i32, usize, bool)>,
     regs: Registers,
     state: UserState,
     syscall: super::linux_syscalls::Process,
@@ -510,10 +510,10 @@ impl Threads {
             t.wait = None;
             regs.gpr[0] = w.timeout_result as u64;
         }
-        if let Some((pid, dst)) = t.wait_child {
-            let result = reap(&mut self.children, ram, pid, dst);
+        if let Some((pid, dst, info)) = t.wait_child {
+            let result = reap(&mut self.children, ram, pid, dst, info);
             if result == 0 { return Some(false); }
-            regs.gpr[0] = result as u64;
+            regs.gpr[0] = if info && result > 0 { 0 } else { result as u64 };
             t.wait_child = None;
         }
         let poll_mask = t.syscall.poll_mask();
@@ -608,8 +608,11 @@ impl Threads {
         const SCHED_GETPARAM: u64 = 143;
         const SCHED_GETSCHEDULER: u64 = 145;
         let g = &regs.gpr;
-        let (a, b, c, d, e, f) = (g[5], g[4], g[3], g[9], g[7], g[8]);
-        Some(match g[0] {
+        let (nr, [a, b, c, d, e, f]) = match super::linux_syscalls::task_call(ram, g) {
+            Ok(args) => args,
+            Err(errno) => return Some((-i64::from(errno)) as u64),
+        };
+        Some(match nr {
             // pthread_getschedparam sees SCHED_OTHER with priority zero.
             SCHED_GETPARAM | SCHED_GETSCHEDULER => {
                 if !self.known_tid(a as i32) { return Some((-3i64) as u64); }
@@ -677,11 +680,15 @@ impl Threads {
                 pid
             }
             61 if c <= 1 && d == 0 && (a as i32 == -1 || a as i32 > 0) => {
-                let result = reap(&mut self.children, ram, a as i32, b as usize);
+                let info = g[0] == 247;
+                let result = reap(&mut self.children, ram, a as i32, b as usize, info);
                 if result == 0 && c == 0 {
-                    self.slots[self.active].wait_child = Some((a as i32, b as usize));
+                    self.slots[self.active].wait_child = Some((a as i32, b as usize, info));
+                } else if result == 0 && info && b != 0 &&
+                    (!ram.user_range(b as usize, 128, true) || !ram.write(b as usize, &[0; 128])) {
+                    return Some(EFAULT);
                 }
-                result as u64
+                if info && result > 0 { 0 } else { result as u64 }
             }
             56 => {
                 // Linux pthread clone shares address space and descriptors; TLS and both
@@ -829,9 +836,18 @@ impl Threads {
         })
     }
 }
-fn reap(children: &mut child_processes::Children<CHILD_SLOTS>, ram: &Ram, pid: i32, dst: usize) -> i64 {
-    children.try_wait(pid, |status| dst == 0 ||
-        (ram.user_range(dst, 4, true) && ram.write(dst, &status.to_le_bytes())))
+fn reap(children: &mut child_processes::Children<CHILD_SLOTS>, ram: &Ram, pid: i32, dst: usize, info: bool) -> i64 {
+    children.collect(pid, |child, status| {
+        if dst == 0 { return true; }
+        if !info { return ram.user_range(dst, 4, true) && ram.write(dst, &status.to_le_bytes()); }
+        let mut record = [0; 128];
+        let signal = status & 127;
+        let (code, value) = if signal == 0 { (1i32, status >> 8) } else { (2, signal) };
+        for (offset, word) in [(0, 17), (8, code), (16, child), (24, value)] {
+            record[offset..offset+4].copy_from_slice(&word.to_le_bytes());
+        }
+        ram.user_range(dst, record.len(), true) && ram.write(dst, &record)
+    })
 }
 fn read64(ram: &Ram, addr: usize) -> u64 {
     let mut v = [0; 8];
@@ -923,10 +939,10 @@ fn primary_vfork_requires_its_other_threads_to_be_waiting() {
     let mut regs = Registers::new();
     group.slots[1].id = 2;
     assert_eq!(group.vfork(&RAM, &mut regs, 0), Some(EAGAIN));
-    group.slots[1].wait_child = Some((3, 0));
+    group.slots[1].wait_child = Some((3, 0, false));
     assert_eq!(group.vfork(&RAM, &mut regs, 0), Some(0));
     assert_eq!(group.exit_vfork(&RAM, &mut regs, 0), Some(true));
-    assert_eq!(group.slots[1].wait_child, Some((3, 0)));
+    assert_eq!(group.slots[1].wait_child, Some((3, 0, false)));
 }
 
 #[test]
@@ -1140,4 +1156,42 @@ fn worker_banks_lease_the_same_local_slots_independently() {
         let pool = helper_pool(&ram, 0).unwrap();
         assert_eq!(pool.acquire().unwrap().index(), 1);
     }
+}
+
+#[test]
+fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
+    use super::memory::{Ept, LinuxPages, STACK_TOP};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    Ept::new().init(&RAM, super::channel::Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    let dst = STACK_TOP - 512;
+    let mut group = Threads::new();
+    let mut regs = Registers::new();
+    regs.gpr[0] = 247;
+    regs.gpr[3] = dst as u64;
+    regs.gpr[9] = 5;
+    group.children.start(0, 42).unwrap();
+    assert!(RAM.write(dst, &[0xaa; 128]));
+    assert_eq!(group.call(&RAM, &mut regs), Some(0));
+    assert_eq!(read64(&RAM, dst + 16), 0);
+    group.children.exited(0, 13).unwrap();
+    regs.gpr[3] = u64::MAX;
+    assert_eq!(group.call(&RAM, &mut regs), Some(EFAULT));
+    regs.gpr[3] = dst as u64;
+    assert_eq!(group.call(&RAM, &mut regs), Some(0));
+    assert_eq!(read64(&RAM, dst + 16), 42);
+    assert_eq!(read64(&RAM, dst + 24), 13);
+    assert_eq!(group.call(&RAM, &mut regs), Some((-10i64) as u64));
+    let base = STACK_TOP as u64 - 8192;
+    let args = [0x003d0f00, 0, base, base+4, 0, base, 4096, base+8];
+    for (i, arg) in args.iter().enumerate() { assert!(RAM.write(dst + i*8, &arg.to_le_bytes())); }
+    regs.gpr[0] = 435;
+    regs.gpr[5] = dst as u64;
+    regs.gpr[4] = 64;
+    let before = regs.gpr;
+    assert_eq!(super::linux_syscalls::task_call(&RAM, &regs.gpr),
+        Ok((56, [args[0], base+4096, base+4, base, base+8, 0])));
+    assert!(RAM.write(dst, &0u64.to_le_bytes()));
+    assert_eq!(group.call(&RAM, &mut regs), Some((-38i64) as u64));
+    assert_eq!(regs.gpr, before);
 }

@@ -147,7 +147,7 @@ pub enum Route { Shim, Concurrent, Exclusive }
 
 enum Arguments {
     Direct, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathFlags,
-    Pipe, Dup, DupFlags, Owner, PathMode, Path,
+    Pipe, Dup, DupFlags, Owner, PathMode, Path, Statx, Task,
 }
 
 // Scheduling applies to the original number, even when two ABI variants
@@ -177,6 +177,11 @@ fn syscall_spec(nr: u64) -> (Route, u64, Arguments) {
         CHOWN | LCHOWN => (Exclusive, CHOWN, Owner),
         MKDIR | CHMOD => (Exclusive, nr, PathMode),
         READLINK | UNLINK | CHDIR => (Exclusive, nr, Path),
+        247 => (Exclusive, 61, Task), // waitid -> wait4
+        435 => (Exclusive, 56, Task), // clone3 -> clone
+        327 => (Exclusive, READV, Direct), // preadv2
+        328 => (Exclusive, WRITEV, Direct), // pwritev2
+        332 => (Exclusive, NEWFSTATAT, Statx),
         4 | 6 => (Exclusive, NEWFSTATAT, AtPath), // stat, lstat
         _ => (Exclusive, nr, Direct),
     }
@@ -184,12 +189,43 @@ fn syscall_spec(nr: u64) -> (Route, u64, Arguments) {
 
 pub fn route(nr: u64) -> Route { syscall_spec(nr).0 }
 
+// Keep the guest registers intact for both sides of clone. Unsupported
+// process creation features retain ENOSYS for libc's legacy fallback.
+pub(super) fn task_call(ram: &Ram, g: &[u64; 15]) -> Result<(u64, [u64; 6]), i32> {
+    let args = [g[5], g[4], g[3], g[9], g[7], g[8]];
+    let (_, op, Arguments::Task) = syscall_spec(g[0]) else { return Ok((g[0], args)); };
+    match op {
+        56 => {
+            let [ptr, size, ..] = args;
+            if size < 64 { return Err(22); }
+            if size > 88 { return Err(38); }
+            let mut data = [0; 88];
+            copy_in(ram, ptr as usize, &mut data[..size as usize])?;
+            let word = |i: usize| u64::from_le_bytes(data.as_chunks::<8>().0[i]);
+            if word(0) != 0x003d0f00 || word(4) != 0 || data[64..].iter().any(|&x| x != 0) {
+                return Err(38);
+            }
+            let top = word(5).checked_add(word(6)).ok_or(22)?;
+            if word(6) == 0 || !ram.user_range(word(5) as usize, word(6) as usize, true) { return Err(22); }
+            Ok((op, [word(0), top, word(3), word(2), word(7), 0]))
+        }
+        61 => {
+            let [kind, id, info, options, usage, _] = args;
+            let pid = match kind { 0 => u64::MAX, 1 if id > 0 && id <= i32::MAX as u64 => id, _ => return Err(22) };
+            if !matches!(options, 4 | 5) || usage != 0 { return Err(22); }
+            Ok((op, [pid, info, options & 1, 0, 0, 0]))
+        }
+        _ => Err(38),
+    }
+}
+
 fn canonical_call(gpr: &[u64; 15]) -> (u64, u64, u64, u64, u64) {
     use Arguments::*;
     const AT_FDCWD: u64 = -100i64 as u64;
     let (nr, a, b, c, d) = (gpr[0], gpr[5], gpr[4], gpr[3], gpr[9]);
     let (_, op, layout) = syscall_spec(nr);
     match layout {
+        Task => (nr, a, b, c, d), // unsupported task variants fall through to ENOSYS
         Direct => (op, a, b, c, d),
         Three => (op, a, b, c, 0),
         ConnectedIo => {
@@ -199,6 +235,7 @@ fn canonical_call(gpr: &[u64; 15]) -> (u64, u64, u64, u64, u64) {
         }
         EpollSize if a as i32 > 0 => (op, 0, 0, 0, 0),
         SignalMask => (op, a, b, c, gpr[7]),
+        Statx => (op, a, b, gpr[7], c & 0x1100),
         AtPath => (op, AT_FDCWD, a, b, 0),
         AtPathFlags => (op, AT_FDCWD, a, b, c),
         Pipe => (op, a, 0, 0, 0),
@@ -276,13 +313,31 @@ enum Output {
     Bytes,
     Events,
     Fixed,
+    Statx,
     WriteCount,
+}
+
+// Translate the service's x86-64 stat record. Report only populated
+// fields (type, mode, links, uid, gid, inode and size), leaving times unset.
+fn statx(stat: &[u8; STAT_BYTES]) -> [u8; 256] {
+    let mut out = [0; 256];
+    out[..4].copy_from_slice(&0x31fu32.to_le_bytes());
+    for (dst, src, n) in [(4, 56, 4), (16, 16, 4), (20, 28, 8), (28, 24, 2), (32, 8, 8), (40, 48, 8)] {
+        out[dst..dst+n].copy_from_slice(&stat[src..src+n]);
+    }
+    for (dst, src) in [(128, 40), (136, 0)] {
+        let dev = u64::from_le_bytes(stat[src..src+8].try_into().unwrap());
+        let major = (dev >> 8 & 0xfff) | (dev >> 32 & 0xfffff000);
+        let minor = (dev & 255) | (dev >> 12 & 0xffffff00);
+        out[dst..dst+8].copy_from_slice(&(major | minor << 32).to_le_bytes());
+    }
+    out
 }
 
 impl Output {
     fn size(self, ret: usize, capacity: usize) -> Option<usize> {
         match self {
-            Self::Fixed => (ret == 0).then_some(capacity),
+            Self::Fixed | Self::Statx => (ret == 0).then_some(capacity),
             _ if ret > capacity => None,
             Self::Bytes => Some(ret),
             Self::Events => ret.checked_mul(EPOLL_EVENT_BYTES),
@@ -489,7 +544,14 @@ impl Process {
                 }
                 return true;
             }
-            if layout.size(ret as usize, capacity) != Some(data.len()) || !copy_out(ram, dst, data) {
+            if layout.size(ret as usize, capacity) != Some(data.len()) { return true; }
+            let converted;
+            let data = if matches!(layout, Output::Statx) {
+                let Ok(record) = data.try_into() else { return true; };
+                converted = statx(record);
+                &converted[..]
+            } else { data };
+            if !copy_out(ram, dst, data) {
                 return true;
             }
             *result = ret as u64;
@@ -820,7 +882,10 @@ impl Process {
             FACCESSAT2 if c & !7 != 0 => Some(22),
             FACCESSAT2 if option & !0x200 != 0 => Some(38),
             OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | READLINK | MKDIR | CHMOD | CHOWN | UNLINK | CHDIR => {
-                if nr == NEWFSTATAT && !ram.user_range(c as usize, STAT_BYTES, true) {
+                let extended = gpr[0] == 332;
+                if extended && (gpr[3] & !0x1900 != 0 || gpr[9] & 0x80000000 != 0) {
+                    Some(22)
+                } else if nr == NEWFSTATAT && !ram.user_range(c as usize, if extended { 256 } else { STAT_BYTES }, true) {
                     Some(14)
                 } else {
                     match copy_cstr(ram, b as usize, &mut packet[HEADER..]) {
@@ -831,7 +896,7 @@ impl Process {
                             if nr == NEWFSTATAT {
                                 args[2] = u64::from(threads);
                                 args[3] = option;
-                                expected = Reply::buffer(Output::Fixed, c as usize, STAT_BYTES);
+                                expected = Reply::buffer(if extended { Output::Statx } else { Output::Fixed }, c as usize, STAT_BYTES);
                             }
                             None
                         }
@@ -945,6 +1010,8 @@ impl Process {
                 }
             }
             SETSOCKOPT => Some(92),
+            READV | WRITEV if matches!(gpr[0], 327 | 328) && gpr[8] != 0 => Some(95),
+            READV | WRITEV if matches!(gpr[0], 327 | 328) && (option as i64) < -1 => Some(22),
             READV | WRITEV | SENDMSG | RECVMSG => {
                 let message = matches!(nr, SENDMSG | RECVMSG);
                 let receive = matches!(nr, READV | RECVMSG);
@@ -984,6 +1051,8 @@ impl Process {
                                 (SENDMSG, c & MSG_DONTWAIT)
                             }
                             SENDMSG => (WRITE, c & MSG_DONTWAIT),
+                            READV if gpr[0] == 327 && option != u64::MAX => (PREAD, option),
+                            WRITEV if gpr[0] == 328 && option != u64::MAX => (PWRITE, option),
                             READV => (READ, 0),
                             _ => (WRITE, 0),
                         };
@@ -1469,6 +1538,28 @@ mod tests {
             own: endpoint.peer,
             peer: endpoint.own,
         };
+        {
+            let mut process = Process::new(0);
+            let mut regs = [0; 15];
+            regs[0] = 332;
+            regs[4] = dst as u64;
+            regs[3] = 0x1000;
+            regs[7] = dst as u64;
+            assert!(MAPPED.write(dst, &[0]));
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut msg = [0; HEADER];
+            assert_eq!(kernel.receive(&mut msg), Received::Message(HEADER));
+            assert_eq!((word(&msg, 0), word(&msg, 3)), (Some(NEWFSTATAT), Some(0x1000)));
+            let mut reply = [0; 8 + STAT_BYTES];
+            reply[56..64].copy_from_slice(&123u64.to_le_bytes());
+            assert!(kernel.send(&reply));
+            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert_eq!(regs[0], 0);
+            let mut record = [0; 256];
+            assert!(MAPPED.read(dst, &mut record));
+            assert_eq!(word(&record, 5), Some(123));
+            assert_eq!(record[255], 0);
+        }
         // An unknown ioctl must not dereference or expose the third argument.
         for command in [FIONBIO, FIOASYNC, u64::MAX] {
             let mut process = Process::new(0);
@@ -1529,6 +1620,22 @@ mod tests {
         let mut out = [0; 4];
         MAPPED.read(dst, &mut out);
         assert_eq!(&out, b"test");
+        for (nr, offset, op) in [(327, 71, PREAD), (328, 72, PWRITE), (327, u64::MAX, READ), (328, u64::MAX, WRITE)] {
+            regs[0] = nr;
+            regs[9] = offset;
+            let mut process = Process::new(0);
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut msg = [0; HEADER + 4];
+            let write = nr == 328;
+            assert_eq!(kernel.receive(&mut msg), Received::Message(HEADER + if write { 4 } else { 0 }));
+            assert_eq!(word(&msg, 0), Some(op));
+            assert_eq!(word(&msg, 2), Some(if offset == u64::MAX { 0 } else { offset }));
+            if write { assert_eq!(&msg[HEADER..], b"test"); }
+            assert!(kernel.send(if write { &reply[..8] } else { &reply }));
+            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert_eq!(regs[0], 4);
+        }
+        regs[9] = 0;
         // Passenger uses one iovec per response header before the body.
         let many = dst + 512;
         for i in 0..32 {
@@ -1720,7 +1827,7 @@ mod tests {
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
                 0 | 1 | 3 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 72
-                | 73 | 74 | 75 | 77 | 79 | 91 | 93 | 95 | 217 | 280 | 285 | 288 | 290 | 291 | 292 => {
+                | 73 | 74 | 75 | 77 | 79 | 91 | 93 | 95 | 217 | 280 | 285 | 288 | 290 | 291 | 292 | 327 | 328 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
@@ -1731,6 +1838,8 @@ mod tests {
                         Some(match nr {
                             20 | 44 => 1,
                             19 | 45 => 0,
+                            327 => 17,
+                            328 => 18,
                             288 => 43,
                             292 => 33,
                             270 => 23,
@@ -1768,7 +1877,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 257 | MKNODAT | 262 | 263 | 293 | 439 => {
+                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         54 => assert!(alive && regs[0] as i64 == -92),

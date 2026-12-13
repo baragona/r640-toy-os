@@ -1803,7 +1803,7 @@ fn step(
                             for peer in LINUX_ID..WORKER_QUEUE_BASE { wake_finished_futex(group, peer); }
                         }
                     }
-                    if matches!(nr, 56 | 60) {
+                    if matches!(nr, 56 | 60 | 435) {
                         if matches!(role, Role::Worker(_)) { publish_worker_helpers(vm_index(id), group); }
                         else if !shell { publish_thread_contexts(group); }
                     }
