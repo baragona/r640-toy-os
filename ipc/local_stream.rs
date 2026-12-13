@@ -22,9 +22,11 @@ pub enum StreamError { WouldBlock, BrokenPipe, InvalidCursor }
 #[derive(Debug, PartialEq)]
 pub enum ConnectError { Refused, AlreadyConnected, Closing }
 
-// Two extra connections fit in the unused tail of the same 4 KiB page.
+// Divide the mailbox tail among independent power-of-two rings.
+pub(super) const EXTRA_LANES: usize = super::budget(option_env!("EXTRA_STREAM_LANES"), 2, 4);
+const _: () = assert!(EXTRA_LANES >= 2);
 // Each connection owns separate data, cursors, shutdown and generation bits.
-const EXTRA_CAPACITY: usize = 256;
+const EXTRA_CAPACITY: usize = if EXTRA_LANES == 2 { 256 } else { 128 };
 const _: () = assert!(EXTRA_CAPACITY.is_power_of_two());
 #[repr(C)]
 pub(super) struct Ring {
@@ -49,7 +51,12 @@ struct End<'a> {
     payload: &'a [AtomicU8],
 }
 #[derive(Clone, Copy, PartialEq)]
-pub enum Lane { Main, Second, Third }
+pub struct Lane(usize);
+impl Lane {
+    pub const COUNT: usize = 1 + EXTRA_LANES;
+    pub fn all() -> [Self; Self::COUNT] { core::array::from_fn(Self) }
+    pub fn index(self) -> usize { self.0 }
+}
 
 pub struct Stream<'a> { own: End<'a>, peer: End<'a>, peer_closed: &'a AtomicU8 }
 impl<'a> Stream<'a> {
@@ -66,7 +73,7 @@ impl<'a> Stream<'a> {
             End { published: &r.published, acknowledged: &r.acknowledged,
                 stream_flags: &r.flags, payload: &r.bytes }
         }
-        let index = match lane { Lane::Main => return Self::new(own, peer), Lane::Second => 0, Lane::Third => 1 };
+        let Some(index) = lane.index().checked_sub(1) else { return Self::new(own, peer); };
         Self { own: end(&own.extra_streams[index]), peer: end(&peer.extra_streams[index]), peer_closed: &peer.writer_closed }
     }
 
@@ -216,7 +223,7 @@ mod tests {
     fn two_connections_share_only_the_service_lifetime() {
         let (a, b) = (Page::empty(), Page::empty());
         let (client, server) = (Stream::new(&a, &b), Stream::new(&b, &a));
-        let (other, accepted) = (Stream::on(&a, &b, Lane::Second), Stream::on(&b, &a, Lane::Second));
+        let (other, accepted) = (Stream::on(&a, &b, Lane::all()[1]), Stream::on(&b, &a, Lane::all()[1]));
         server.set_listening(true);
         accepted.set_listening(true);
         client.connect().unwrap();

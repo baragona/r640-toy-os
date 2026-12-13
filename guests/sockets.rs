@@ -89,7 +89,7 @@ pub struct Sockets<'a> {
     listener_nonblocking: bool,
     bound_loopback: bool,
     streams: [Stream; STREAM_COUNT],
-    native_ready: [[u32; 3]; 3],
+    native_ready: [[u32; Lane::COUNT]; 3],
     dial_completion_pending: bool,
     slot: usize,
     waiting: [Option<([u8; HEADER], usize)>; SOCKET_ENDPOINTS],
@@ -123,8 +123,8 @@ impl Grant {
         }
     }
 
-    fn connections(self) -> [Connection; 3] {
-        [Lane::Main, Lane::Second, Lane::Third].map(|lane| Connection { grant: self, lane })
+    fn connections(self) -> [Connection; Lane::COUNT] {
+        Lane::all().map(|lane| Connection { grant: self, lane })
     }
 
     fn set_listening(self, listening: bool) {
@@ -153,7 +153,7 @@ impl Connection {
         let port = match (outbound, peer) {
             (true, true) => port,
             (false, false) => LISTEN_PORT,
-            _ => 49152 + self.lane as u16,
+            _ => 49152 + self.lane.index() as u16,
         };
         address[..2].copy_from_slice(&2u16.to_ne_bytes());
         address[2..4].copy_from_slice(&port.to_be_bytes());
@@ -230,11 +230,19 @@ impl Listener {
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const LISTENER: u64 = 3;
 const CLIENT: u64 = 4;
-// Reserve one accept slot even when the web service has three live
-// connections to a single upstream and a fourth to its other upstream.
-// Keep the original accepted descriptors (4, 5) and outbound socket (6).
-const STREAM_FDS: &[u64] = if crate::link::channel::LOOPBACK_SERVICE { &[4, 5, 7, 8, 6] } else { &[4, 5, 6] };
-const STREAM_COUNT: usize = STREAM_FDS.len();
+// A loopback service also needs an accept slot and a second upstream.
+const STREAM_COUNT: usize = Lane::COUNT + if crate::link::channel::LOOPBACK_SERVICE { 2 } else { 0 };
+const _: () = assert!(CONSOLE_ALIAS_BASE < crate::files::FILE_FD);
+// Keep fd 6 in the dedicated outbound slot.
+const STREAM_FDS: [u64; STREAM_COUNT] = {
+    let mut fds = [6; STREAM_COUNT];
+    let mut i = 0;
+    while i < DIAL_SLOT {
+        fds[i] = CLIENT + i as u64 + (i >= 2) as u64;
+        i += 1;
+    }
+    fds
+};
 const DIAL_SLOT: usize = STREAM_COUNT - 1;
 // Linux integer socket options supported by this service.
 const SOL_SOCKET: u64 = 1;
@@ -259,7 +267,7 @@ const SO_ACCEPTCONN: u64 = 30;
 const TCP_NODELAY: u64 = 1;
 const DIAL_FD: u64 = STREAM_FDS[DIAL_SLOT];
 const SHELL_FD: u64 = CLIENT + STREAM_COUNT as u64;
-const CONSOLE_ALIAS_BASE: u64 = SHELL_FD + 1;
+pub(crate) const CONSOLE_ALIAS_BASE: u64 = SHELL_FD + 1;
 impl<'a> Sockets<'a> {
     #[cfg(linux_diagnostic)]
     fn retire_writer() {
@@ -306,7 +314,7 @@ impl<'a> Sockets<'a> {
             },
             listener_nonblocking: false,
             bound_loopback: false,
-            native_ready: [[0; 3]; 3],
+            native_ready: [[0; Lane::COUNT]; 3],
             dial_completion_pending: false,
             streams: core::array::from_fn(Stream::vacant),
             slot: 0,
@@ -669,7 +677,7 @@ impl<'a> Sockets<'a> {
                 stream.rearm();
                 let ready = stream.readiness() | (u32::from(stream.accept_pending()) << 31)
                     | (u32::from(stream.closing()) << 30);
-                let previous = &mut self.native_ready[grant as usize][link.lane as usize];
+                let previous = &mut self.native_ready[grant as usize][link.lane.index()];
                 if *previous != ready { *previous = ready; self.notified.fill(true); }
             }
         }
