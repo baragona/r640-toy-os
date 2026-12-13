@@ -5,16 +5,16 @@ mod workload {
     include!(env!("WORKLOAD_FILES"));
 }
 
-const STRING_BYTES: usize = 8192 - super::boot::STRING_OFFSET;
+const STRING_BYTES: usize = super::boot::LAUNCH_BYTES - super::boot::STRING_OFFSET;
 
-/// The initial two userspace stack pages, laid out before entering CPL3.
+/// The initial userspace stack pages, laid out before entering CPL3.
 #[repr(C)]
 pub struct InitialStack {
     header: [u64; super::stack::STACK_WORDS],
     seed: [u64; super::boot::SEED_WORDS],
     strings: [u8; STRING_BYTES],
 }
-const _: () = assert!(core::mem::size_of::<InitialStack>() == 8192);
+const _: () = assert!(core::mem::size_of::<InitialStack>() == super::boot::LAUNCH_BYTES);
 const _: () = assert!(core::mem::offset_of!(InitialStack, strings) == super::boot::STRING_OFFSET);
 
 impl InitialStack {

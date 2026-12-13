@@ -338,7 +338,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert!(memory::shim_paging::writable_identity_range(
                 &low_table, sp, core::mem::size_of::<launch::InitialStack>()
             ));
-            let mut strings = [0; 8192 - boot::STRING_OFFSET];
+            let mut strings = [0; boot::LAUNCH_BYTES - boot::STRING_OFFSET];
             launch::prepare(&boot, sp + boot::STRING_OFFSET, (sp + stack::STACK_WORDS * 8) as u64, &mut strings, &mut words).expect("guest initial stack");
             assert!(RAM[i].write(sp + boot::STRING_OFFSET, &strings));
             for (n, value) in words.into_iter().enumerate() {

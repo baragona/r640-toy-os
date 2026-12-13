@@ -25,11 +25,20 @@ class LaunchPacket(unittest.TestCase):
                 check=True, capture_output=True)
             return (root / "image.rs" if primary else packet).read_bytes()
 
+    def test_launch_strings_include_terminators_and_separate_exec_filename(self):
+        for primary in (True, False):
+            overhead = len(b"tool\0K=\0") + (0 if primary else len(b"/bin/tool\0"))
+            value = "K=" + "x" * (11 * 1024 - overhead)
+            self.package(["tool"], [value], primary=primary)
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.package(["tool"], [value + "x"], primary=primary)
+            self.assertIn(b"exceed the initial stack", error.exception.stderr)
+
     def test_primary_uses_the_same_pointer_and_string_storage(self):
         args = ["tool"] + ["arg"] * 75
         env = [f"K{i}=x" for i in range(19)]
         self.assertIn(b"pub const ARGS", self.package(args, env, primary=True))
-        for invalid in (args + ["extra"], ["tool", "x" * 7168]):
+        for invalid in (args + ["extra"], ["tool", "x" * (11 * 1024)]):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.package(invalid, env, primary=True)
 

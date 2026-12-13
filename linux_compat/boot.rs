@@ -42,7 +42,9 @@ impl Default for Boot {
 
 // Leave the final low-memory page available for a fixed ELF program header.
 pub const INITIAL_STACK_END: usize = 0x1f_f000;
-pub const INITIAL_SP: usize = INITIAL_STACK_END - 8192;
+// Three pages leave 11 KiB for inherited environment and argument strings.
+pub const LAUNCH_BYTES: usize = 3 * 4096;
+pub const INITIAL_SP: usize = INITIAL_STACK_END - LAUNCH_BYTES;
 
 #[repr(transparent)]
 pub struct Header(pub [u8; 64]);

@@ -267,6 +267,24 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
 }
 
 #[test]
+fn launch_strings_end_before_the_fixed_elf_page() {
+    static DEST: Ram = Ram::new();
+    let mut args = Arguments::new();
+    let mut packet = b"\x01\x01tool\0K=".to_vec();
+    packet.resize(2 + 11 * 1024 - b"\0/tool\0".len(), b'x');
+    packet.push(0);
+    args.capture_image_launch(&packet, b"/tool").unwrap();
+    assert_eq!(args.used, args.strings.len());
+    assert!(DEST.write(boot::INITIAL_STACK_END, &[42]));
+    args.install(&DEST, 1).unwrap();
+    let mut tail = [0; 7];
+    assert!(DEST.read(boot::INITIAL_STACK_END - 6, &mut tail));
+    assert_eq!(&tail, b"/tool\0*");
+    packet.insert(2, b'x');
+    assert_eq!(args.capture_image_launch(&packet, b"/tool"), Err(7));
+}
+
+#[test]
 fn manager_launch_copies_empty_arguments_and_rejects_invalid_vectors() {
     static SOURCE: Ram = Ram::new();
     let source = &SOURCE;
