@@ -1981,12 +1981,13 @@ fn step(
     } {
         return Some(());
     }
-    // ld.so samples RDTSC during startup. Keep the same millisecond precision
-    // that this process sees through clock_gettime and withhold host TSC bits.
+    // A migrating vCPU must continue the same virtual clock.
     const RDTSC_EXIT: u64 = 16;
     if ring3 && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild | Role::PeerProcess | Role::SecondProcess) && reason == RDTSC_EXIT && !ram.image_files().is_empty() {
         let (seconds, nanos) = crate::ticks::clock(1)?;
-        let ticks = seconds.wrapping_mul(1_000_000_000).wrapping_add(nanos);
+        static LAST: [AtomicU64; ROLES.len()] = [const { AtomicU64::new(0) }; ROLES.len()];
+        let coarse_ns = seconds.saturating_mul(1_000_000_000).saturating_add(nanos);
+        let ticks = super::virtual_tsc::sample(&LAST[vm_index(id)], coarse_ns);
         cpu.regs.gpr[0] = ticks & u64::from(u32::MAX);
         cpu.regs.gpr[3] = ticks >> 32;
         return vmx::advance();

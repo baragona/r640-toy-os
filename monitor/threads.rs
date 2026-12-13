@@ -366,10 +366,13 @@ impl Threads {
         *self.admitted.get_mut(slot)? = true;
         Some(())
     }
+    fn known_tid(&self, tid: i32) -> bool {
+        tid == 0 || tid > 0 && self.slots.iter().any(|thread| thread.id == tid as u32)
+    }
     /// Linux CPU numbers are local to this workload. Each admitted vCPU may
     /// run on any core in its group's placement mask.
     pub fn get_affinity(&self, ram: &Ram, tid: i32, size: usize, dst: usize, cores: usize) -> u64 {
-        if tid < 0 || (tid != 0 && !self.slots.iter().any(|thread| thread.id == tid as u32)) {
+        if !self.known_tid(tid) {
             return (-3i64) as u64; // ESRCH
         }
         let word = size_of::<u64>();
@@ -602,9 +605,18 @@ impl Threads {
     }
     // None means the ordinary Linux dispatcher owns this syscall.
     pub fn call(&mut self, ram: &Ram, regs: &mut Registers) -> Option<u64> {
+        const SCHED_GETPARAM: u64 = 143;
+        const SCHED_GETSCHEDULER: u64 = 145;
         let g = &regs.gpr;
         let (a, b, c, d, e, f) = (g[5], g[4], g[3], g[9], g[7], g[8]);
         Some(match g[0] {
+            // pthread_getschedparam sees SCHED_OTHER with priority zero.
+            SCHED_GETPARAM | SCHED_GETSCHEDULER => {
+                if !self.known_tid(a as i32) { return Some((-3i64) as u64); }
+                if g[0] == SCHED_GETPARAM && (!ram.user_range(b as usize, size_of::<i32>(), true)
+                    || !ram.write(b as usize, &0i32.to_ne_bytes())) { return Some(EFAULT); }
+                0
+            }
             // The database peer waits indefinitely for its own shutdown signal.
             128 if core::ptr::eq(ram.mailboxes(), &super::memory::PEER_MAILBOXES) => {
                 if d != 8 { return Some(EINVAL); }

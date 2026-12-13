@@ -649,6 +649,7 @@ mod linux_syscalls;
 mod kernel_requests;
 // Host tests run the production syscall dispatcher without entering VMX.
 mod threads;
+mod virtual_tsc;
 mod vmx {
     #[derive(Clone)]
     pub struct Registers {
@@ -827,6 +828,22 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     assert_eq!(pool.get_affinity(&RAM, 0, 9, dst, 1) as i64, -22);
     assert_eq!(pool.get_affinity(&RAM, 99, 8, dst, 1) as i64, -3);
     assert_eq!(pool.get_affinity(&RAM, 0, 8, usize::MAX, 1) as i64, -14);
+
+    let mut query = vmx::Registers::new();
+    query.gpr[4] = (dst + 8) as u64;
+    for nr in [145, 143] {
+        query.gpr[0] = nr;
+        for (tid, expected) in [(0, 0), (1, 0), (99, -3)] {
+            query.gpr[5] = tid;
+            assert_eq!(pool.call(&RAM, &mut query).unwrap() as i64, expected);
+        }
+    }
+    assert!(RAM.read(dst, &mut output));
+    assert_eq!(&output[8..12], &[0; 4]);
+    assert_eq!(&output[12..], &[0xff; 4]);
+    query.gpr[5] = 0;
+    query.gpr[4] = u64::MAX;
+    assert_eq!(pool.call(&RAM, &mut query).unwrap() as i64, -14);
 
     let mut regs = vmx::Registers::new();
     let sp = STACK_TOP as u64 - 4096;

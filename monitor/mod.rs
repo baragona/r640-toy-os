@@ -30,6 +30,7 @@ mod runqueue;
 #[path = "../guests/kernel_requests.rs"]
 mod kernel_requests;
 mod threads;
+mod virtual_tsc;
 mod vmx;
 mod vtd;
 
