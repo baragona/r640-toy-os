@@ -260,6 +260,13 @@ pub const TOKEN_BYTES: usize = size_of::<u64>();
 pub const PREFIX_START: usize = TOKEN_BYTES + size_of::<u16>();
 pub const PREFIX_BYTES: usize = 4;
 pub const WEB_LIMIT: usize = 1024;
+// A local packet and its credentials, descriptor words and count must fit
+// in one reply. The request header is larger and sets the frame ceiling.
+const CONTROL_RESERVE: usize = 12 + 4 * RIGHTS_LIMIT + 1;
+const MAX_SOCKET_PAYLOAD: usize = FRAME_CAPACITY - 32;
+pub const LOCAL_SOCKET_BYTES: usize = budget(option_env!("LOCAL_SOCKET_BYTES"),
+    256, MAX_SOCKET_PAYLOAD - CONTROL_RESERVE);
+pub const SOCKET_PAYLOAD: usize = maximum(&[1024, (LOCAL_SOCKET_BYTES + CONTROL_RESERVE).next_multiple_of(8)]);
 pub const REQUEST_BYTES: usize = PREFIX_START + PREFIX_BYTES;
 pub const RESPONSE_BYTES: usize = TOKEN_BYTES + PREFIX_BYTES;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -467,8 +474,8 @@ impl Direction {
         match self {
             Self::Rx => ((MAC_BYTES + ETHERNET_HEADER)..=MAX_FRAME).contains(&size),
             Self::Tx => (ETHERNET_HEADER..=FRAME_CAPACITY).contains(&size),
-            Self::SocketCall => (32..=32 + WEB_LIMIT).contains(&size),
-            Self::SocketReturn => (8..=8 + WEB_LIMIT).contains(&size),
+            Self::SocketCall => (32..=32 + SOCKET_PAYLOAD).contains(&size),
+            Self::SocketReturn => (8..=8 + SOCKET_PAYLOAD).contains(&size),
             Self::Request => size == REQUEST_BYTES,
             Self::Response => size == RESPONSE_BYTES,
             Self::WebRequest | Self::WebResponse => {
@@ -862,6 +869,8 @@ mod tests {
             (Direction::Response, 12, 12),
             (Direction::Tx, 14, 2048),
             (Direction::Rx, 20, 2054),
+            (Direction::SocketCall, 32, 32 + super::SOCKET_PAYLOAD),
+            (Direction::SocketReturn, 8, 8 + super::SOCKET_PAYLOAD),
         ] {
             for size in 0..=2055 {
                 assert_eq!(dir.permits(size), (lo..=hi).contains(&size));

@@ -14,7 +14,7 @@ mod sockets;
 mod tcp;
 
 use core::sync::atomic::Ordering::Relaxed;
-use link::channel::{Direction, Endpoint, Received, THREAD_SLOTS};
+use link::channel::{self, Direction, Endpoint, Received, THREAD_SLOTS};
 
 struct Random(u64);
 impl Random {

@@ -8,7 +8,7 @@ use process_descriptors::{Backing, DescriptorTable, Standard};
 use super::{link::Link, tcp::Server};
 use crate::descriptors::{Fork, Slot};
 use crate::link::channel::local_stream::Lane;
-use crate::link::channel::{Received, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
+use crate::link::channel::{self, Received, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
 use abi::*;
 use core::sync::atomic::Ordering::Relaxed;
 

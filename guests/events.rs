@@ -7,11 +7,8 @@ mod descriptor_transfer;
 use crate::descriptors::{Close, DescriptorPool, Fork, Slot, Tables};
 use crate::link::channel::PROCESS_TABLES;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
-// The reply can include ucred, descriptor words and the count byte.
-const CONTROL_RESERVE: usize = 12 + 4 * crate::link::channel::RIGHTS_LIMIT + 1;
-const LOCAL_BYTES: usize = crate::link::channel::budget(option_env!("LOCAL_SOCKET_BYTES"),
-    256, crate::link::channel::WEB_LIMIT - CONTROL_RESERVE);
-pub(super) const PIPE_BYTES: usize = 1024;
+use crate::link::channel::LOCAL_SOCKET_BYTES as LOCAL_BYTES;
+pub(super) const PIPE_BYTES: usize = crate::link::channel::SOCKET_PAYLOAD;
 const PIPE_BUFFERS: usize = crate::link::channel::budget(option_env!("PIPE_BUFFERS"), N / 2, N / 2);
 pub struct PipeBuffers([[AtomicU8; PIPE_BYTES]; PIPE_BUFFERS]);
 impl PipeBuffers {
