@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Read files using guest path semantics without extracting an image on the host."""
-from collections import deque
+from collections import defaultdict, deque
 from pathlib import PurePosixPath
+import posixpath
 
 
 class ImageFiles:
@@ -52,3 +53,40 @@ class ImageFiles:
         if not member.isfile():
             raise ValueError(f"expected a regular image file at {path}")
         return self.archive.extractfile(member)
+
+    def paths(self):
+        """Expose directory aliases such as /bin -> usr/bin in the flat image."""
+        children = defaultdict(list)
+        for key in self.members:
+            if key:
+                children[key[:-1]].append(key[-1])
+        pending = [("/", (), frozenset())]
+        while pending:
+            prefix, parent, ancestors = pending.pop()
+            for name in children[parent]:
+                path = prefix + name
+                try:
+                    member = self.resolve(path)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue  # A dangling link has no readable payload.
+                if member.isfile():
+                    yield path
+                elif member.isdir():
+                    target = PurePosixPath(member.name).parts
+                    if target not in ancestors and target != parent:
+                        yield path
+                        pending.append((path + "/", target, ancestors | {parent}))
+
+    def entrypoint(self, config):
+        name = config["argv"][0]
+        env = dict(item.split("=", 1) for item in config["env"])
+        search = [""] if "/" in name else env.get("PATH", "/usr/local/bin:/usr/bin:/bin").split(":")
+        for directory in search:
+            path = posixpath.normpath(posixpath.join(config["cwd"], directory, name))
+            try:
+                member = self.resolve(path)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if member.isfile() and member.mode & 0o111:
+                return path
+        raise ValueError("image command does not resolve to an executable")

@@ -85,6 +85,7 @@ ARG TOY_IPV4=0x0a00020f
 ENV SHIM_IMAGE=/tmp/linux/shim.bin
 ENV RUSTFLAGS="-C link-arg=/timestamp:0"
 RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
+    if [ "$LINUX_MODE" = container ] && [ -z "$LINUX_EXEC_CHILD" ] && [ -s "/tmp/extra-linux/$LINUX_EXECUTABLE.path" ]; then export LINUX_EXEC_CHILD="$(cat "/tmp/extra-linux/$LINUX_EXECUTABLE.path")"; fi && \
     export CONTAINER_EXEC_REQUEST=/tmp/container-exec-request WORKLOAD_FILES=/tmp/workload-files.rs && python3 workloads/embed_workload_files.py /tmp/extra-linux "$WORKLOAD_FILES" "$LINUX_EXECUTABLE" && \
     peer_test= && if [ -n "$PEER_EXECUTABLE" ]; then \
         test "$PEER_EXECUTABLE" = "$(basename -- "$PEER_EXECUTABLE")" && \

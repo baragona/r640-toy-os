@@ -6,12 +6,14 @@ import subprocess
 
 
 def launch_config(image, command):
-    config = image["Config"]
+    return {"image_id": image["Id"], **image_defaults(image["Config"], command)}
+
+
+def image_defaults(config, command):
     argv = (config.get("Entrypoint") or []) + (command or config.get("Cmd") or [])
     if not argv:
         raise ValueError("image and caller supplied no executable")
     return {
-        "image_id": image["Id"],
         "argv": argv,
         "env": config.get("Env") or [],
         "cwd": config.get("WorkingDir") or "/",

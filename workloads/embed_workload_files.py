@@ -31,7 +31,7 @@ def needs_interpreter(path):
     return any(struct.unpack_from("<I", elf, offset + i * stride)[0] == 3 for i in range(count))
 
 
-if image_request or needs_interpreter(program) or os.environ.get("LINUX_EXEC_CHILD"):
+if image_request or (root / (program.name + ".path")).exists() or needs_interpreter(program) or os.environ.get("LINUX_EXEC_CHILD"):
     arguments = root / (program.name + ".argv")
     if arguments.exists():
         args = arguments.read_bytes().splitlines()
@@ -44,7 +44,7 @@ if image_request or needs_interpreter(program) or os.environ.get("LINUX_EXEC_CHI
                        for key, item in zip(names, environment))):
             raise ValueError("invalid workload environment")
     for line in manifest.read_text().splitlines():
-        guest, source = line.split()
+        guest, source = line.rsplit(None, 1)
         if not guest.startswith("/") or pathlib.Path(source).name != source:
             raise ValueError(line)
         rows.append((guest, str(root / source)))
@@ -113,6 +113,7 @@ if not cwd.startswith("/") or "\0" in cwd or len(cwd.encode()) >= 256 or ".." in
     raise ValueError("invalid image working directory")
 cwd = "/" + "/".join(part for part in cwd.split("/") if part not in ("", "."))
 names = [name for name, _ in rows]
+file_names = set(names)
 empty_dirs = []
 directory_file = root / "directories.list"
 directories = set(directory_file.read_text().splitlines()) if directory_file.exists() else set()
@@ -120,26 +121,38 @@ directories.add(cwd)
 for directory in sorted(directories - {"/"}):
     if not directory.startswith("/") or any(part in ("", ".", "..") for part in directory[1:].split("/")):
         raise ValueError("invalid packaged directory")
-    if any(directory == name or directory.startswith(name + "/") for name, _ in rows):
+    path = pathlib.PurePosixPath(directory)
+    if directory in file_names or any(str(parent) in file_names for parent in path.parents):
         raise ValueError("image directory crosses a packaged file")
-    if not any(name.startswith(directory + "/") for name, _ in rows):
+    index = bisect_left(names, directory + "/")
+    if index == len(names) or not names[index].startswith(directory + "/"):
         empty_dirs.append(directory + "/")
 executable_list = root / "executables.list"
 programs = executable_list.read_text().splitlines() if executable_list.exists() else []
-if not set(programs).issubset(dict(rows)) and image_request:
+if image_request and not file_names.issuperset(programs):
     raise ValueError("executable absent from image manifest")
-output.write_text("pub const LAUNCH_PACKET: &[u8] = &[" + ",".join(map(str, launch_packet)) + "];\n" +
-    "pub const EXECUTABLES: &[&str] = &[" + ",".join(map(json.dumps, programs)) + "];\n" +
+# Emit one byte array per payload, including hard-linked applets.
+blobs = {path: i for i, path in enumerate(dict.fromkeys(path for _, path in rows))}
+
+
+def literal(text):
+    return json.dumps(text, ensure_ascii=False)
+
+
+output.write_text("".join(
+    f"static CONTENT_{i}: &[u8] = include_bytes!({literal(path)});\n" for path, i in blobs.items()) +
+    "pub const LAUNCH_PACKET: &[u8] = &[" + ",".join(map(str, launch_packet)) + "];\n" +
+    "pub const EXECUTABLES: &[&str] = &[" + ",".join(map(literal, programs)) + "];\n" +
     "pub const EXECUTABLE_PATH: &[u8] = &[" + ",".join(map(str, executable_path)) + "];\n" +
     "pub const WORKING_DIRECTORY: &[u8] = &[" + ",".join(map(str, cwd.encode())) + "];\n" +
     "pub const EMPTY_DIRECTORIES: &[(usize, &str)] = &[\n" + "".join(
-        f"    ({bisect_left(names, name) + index}, {json.dumps(name)}),\n" for index, name in enumerate(sorted(empty_dirs))) + "];\n" +
+        f"    ({bisect_left(names, name) + index}, {literal(name)}),\n" for index, name in enumerate(sorted(empty_dirs))) + "];\n" +
     "pub const ENVIRONMENT: &[&[u8]] = &[" + ", ".join(
     "&[" + ",".join(map(str, item)) + "]" for item in environment) + "];\n" +
     "pub const FILES: &[(&str, &[u8])] = &[\n" + "".join(
-    f"    ({json.dumps(name)}, include_bytes!({json.dumps(path)})),\n"
+    f"    ({literal(name)}, CONTENT_{blobs[path]}),\n"
     for name, path in rows) + "];\n" +
     "pub const PACKAGE_META: &[(&str, u64)] = &[" + ", ".join(
-        f"({json.dumps(name)}, {pathlib.Path(path).stat().st_size})" for name, path in rows) + "];\n" +
+        f"({literal(name)}, {pathlib.Path(path).stat().st_size})" for name, path in rows) + "];\n" +
     "pub const ARGS: &[&[u8]] = &[" + ", ".join(
         "&[" + ",".join(map(str, arg)) + "]" for arg in args) + "];\n")

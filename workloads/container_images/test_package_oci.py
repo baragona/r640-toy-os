@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Offline integration tests. Requires skopeo and umoci."""
+import hashlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+from package_oci import import_image
+
+
+def layer(entries):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, value in entries.items():
+            info = tarfile.TarInfo(name)
+            info.mode = 0o755
+            if isinstance(value, bytes):
+                info.size = len(value)
+                tar.addfile(info, io.BytesIO(value))
+            else:
+                info.type, info.linkname = value
+                tar.addfile(info)
+    return buf.getvalue()
+
+
+def layout(root, arch="amd64", command="start"):
+    blobs = root / "blobs/sha256"
+    blobs.mkdir(parents=True)
+
+    def blob(kind, value):
+        data = value if isinstance(value, bytes) else json.dumps(value).encode()
+        digest = hashlib.sha256(data).hexdigest()
+        (blobs / digest).write_bytes(data)
+        return dict(mediaType="application/vnd.oci.image." + kind,
+                    digest="sha256:" + digest, size=len(data))
+
+    elf = b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00"
+    layers = [blob("layer.v1.tar", layer(entries)) for entries in [
+        {"app/old": b"old", "app/start": b"old"},
+        {"app/.wh.old": b"", "app/start": b"#!/bin/run -q\n",
+         "usr/bin/run": elf, "usr/bin/tool": (tarfile.LNKTYPE, "usr/bin/run"),
+         "bin": (tarfile.SYMTYPE, "usr/bin"), "app/café file": b"data",
+         "empty": (tarfile.DIRTYPE, "")},
+    ]]
+    config = blob("config.v1+json", dict(
+        os="linux", architecture=arch,
+        rootfs=dict(type="layers", diff_ids=[item["digest"] for item in layers]),
+        config=dict(Entrypoint=[command], Cmd=["default"], WorkingDir="/app", Env=["PATH=.:/bin"])))
+    manifest = blob("manifest.v1+json", dict(schemaVersion=2, config=config, layers=layers))
+    manifest["annotations"] = {"org.opencontainers.image.ref.name": "test"}
+    (root / "index.json").write_text(json.dumps(dict(schemaVersion=2, manifests=[manifest])))
+    (root / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}')
+
+
+class ImageImport(unittest.TestCase):
+    def test_layers_and_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layout(root / "image")
+            out = root / "payload"
+            import_image(root / "image", out, "test", ["override"])
+            files = dict(line.rsplit(" ", 1) for line in (out / "files.list").read_text().splitlines())
+            self.assertNotIn("/app/old", files)
+            self.assertEqual(files["/bin/run"], files["/usr/bin/tool"])
+            self.assertEqual((out / "image-init.argv").read_text().splitlines(),
+                             ["/bin/run", "-q", "/app/start", "override"])
+            self.assertEqual((out / "image-init.env").read_text(), "PATH=.:/bin\n")
+            self.assertEqual((out / "working-directory").read_text(), "/app")
+            embed = Path(__file__).resolve().parents[1] / "embed_workload_files.py"
+            subprocess.run([sys.executable, "-B", embed, out, root / "files.rs", "image-init"], check=True)
+            contents = (root / "files.rs").read_text()
+            self.assertIn("/app/café file", contents)
+            self.assertIn("/empty/", contents)
+            self.assertEqual(contents.count("include_bytes!"), 3)
+
+    def test_archive_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layout(root / "image")
+            with tarfile.open(root / "image.tar", "w") as tar:
+                tar.add(root / "image", arcname=".")
+            import_image(root / "image.tar", root / "out", "test")
+            self.assertEqual((root / "out/image-init.argv").read_text().splitlines()[-1], "default")
+
+    def test_missing_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layout(root / "image", command="missing")
+            with self.assertRaisesRegex(ValueError, "executable"):
+                import_image(root / "image", root / "out", "test")
+            self.assertFalse((root / "out").exists())
+
+    def test_wrong_platform(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layout(root / "image", "arm64")
+            with self.assertRaisesRegex(ValueError, "linux/amd64"):
+                import_image(root / "image", root / "payload", "test")
+            self.assertFalse((root / "payload").exists())

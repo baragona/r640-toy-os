@@ -27,6 +27,10 @@ def package(bundle, destination, paths, executable=None, argv=None):
         out = Path(tmp) / "payload"
         out.mkdir(mode=0o700)
         config = json.loads((bundle / "launch.json").read_text())
+        whole_image = paths is None
+        if whole_image:
+            executable = fs.entrypoint(config)
+            paths = set(fs.paths())
         if executable is not None:
             if executable not in paths or not Path(executable).is_absolute():
                 raise ValueError("executable must be an absolute guest path included in the package")
@@ -37,30 +41,36 @@ def package(bundle, destination, paths, executable=None, argv=None):
             seen = set()
             while True:
                 with fs.open(executable) as source:
-                    header = source.readline(256)
+                    header = source.read(256)
                 if not header.startswith(b"#!"):
                     break
+                header = header.split(b"\n", 1)[0]
                 if executable in seen or len(seen) == 4:
                     raise ValueError("script interpreter nesting limit exceeded")
                 seen.add(executable)
-                if len(header) == 256 and not header.endswith(b"\n"):
+                if len(header) == 256:
                     raise ValueError("script interpreter line exceeds package limit")
-                line = header[2:].removesuffix(b"\n").strip(b" \t")
+                line = header[2:].strip(b" \t")
                 fields = re.split(rb"[ \t]+", line, maxsplit=1)
                 interpreter = fields[0].decode()
                 if not interpreter.startswith("/") or interpreter not in paths:
                     raise ValueError("script interpreter must be an absolute packaged path")
                 command = [interpreter, *(field.decode() for field in fields[1:]), executable, *command[1:]]
                 executable = interpreter
-            program = Path(executable).name
+            program = "image-init" if whole_image else Path(executable).name
+            # ELF64, little endian, EM_X86_64. The loader checks the segments.
+            if whole_image and (header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00"
+                                or not fs.resolve(executable).mode & 0o111):
+                raise ValueError("expected an executable Linux/amd64 ELF or script interpreter")
             if program in {"files.list", "working-directory", "content.tmp", "service-hosts", "container-exec.argv", "directories.list", "executables.list"} or (
                     len(program) == 64 and all(c in "0123456789abcdef" for c in program)):
                 raise ValueError("executable name collides with package metadata")
+        digests = {}
         executables = []
         directories = []
         with (out / "files.list").open("w") as manifest:
             for path in sorted(set(paths)):
-                if any(char.isspace() for char in path):
+                if path[-1:].isspace() or any(ord(c) < 32 or c in "\x85\u2028\u2029" for c in path):
                     raise ValueError(f"files.list cannot encode {path!r}")
                 member = fs.resolve(path)
                 if member.isdir():
@@ -68,11 +78,14 @@ def package(bundle, destination, paths, executable=None, argv=None):
                     continue
                 if member.mode & 0o111:
                     executables.append(path)
-                with fs.open(path) as source, (out / "content.tmp").open("wb") as target:
-                    shutil.copyfileobj(source, target)
-                with (out / "content.tmp").open("rb") as content:
-                    digest = hashlib.file_digest(content, "sha256").hexdigest()
-                (out / "content.tmp").replace(out / digest)
+                if member.name not in digests:
+                    with fs.open(path) as source, (out / "content.tmp").open("wb") as target:
+                        shutil.copyfileobj(source, target)
+                    with (out / "content.tmp").open("rb") as content:
+                        digest = hashlib.file_digest(content, "sha256").hexdigest()
+                    (out / "content.tmp").replace(out / digest)
+                    digests[member.name] = digest
+                digest = digests[member.name]
                 if path == executable:
                     program_digest = digest
                 manifest.write(f"{path} {digest}\n")

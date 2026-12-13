@@ -1,0 +1,48 @@
+# Package an OCI image
+
+OCI is the preferred distribution format for containers and application VMs.
+Keep the application filesystem, Entrypoint, Cmd, Env and WorkingDir in the
+image. Keep network bindings, resource grants and startup order in deployment
+configuration. The generated `files.list` and `image-init` are build artifacts.
+Older selected-file recipes remain available for constrained builds.
+
+Use Python 3.11+, Skopeo and umoci in a disposable build environment. Start
+with a trusted Linux/amd64 OCI layout directory or OCI archive. Keep the
+output outside Git. Both image files and environment values end up in the EFI.
+
+```sh
+stage=$(mktemp -d)
+tool=workloads/container_images/package_oci.py
+python3 "$tool" /path/to/layout "$stage/payload" --tag latest
+python3 "$tool" /path/to/peer.tar "$stage/peer" --tag latest
+```
+
+Omit the tag for an unambiguous image. Append `--cmd sh -c 'exit 42'` to
+replace Cmd while keeping Entrypoint. The importer applies layers and
+whiteouts, resolves the command using WorkingDir and PATH, and packages
+regular files, directory names and readable aliases. Hard links share data.
+It never runs the image during import. Allow scratch space for the selected
+image, expanded filesystem, temporary tar and payload.
+
+Pass the result as a Docker build context. The same payload format works
+for primary and peer containers. For a private two-container smoke test,
+use the following flags with two packaged images.
+
+```sh
+docker buildx build --build-context linux-payload="$stage/payload" \
+  --build-context peer-payload="$stage/peer" \
+  --build-arg LINUX_MODE=container --build-arg LINUX_EXECUTABLE=image-init \
+  --build-arg PEER_EXECUTABLE=image-init --build-arg WORKLOAD_NETWORK=private \
+  --build-arg PEER_IPV4=0x0a000210 --build-arg CONTAINER_START_TOGETHER=1 \
+  --target test-image -o type=local,dest="$stage/efi" .
+```
+
+The primary's reserved exec slot defaults to the packaged executable.
+Set LINUX_EXEC_CHILD explicitly for a different helper. Service addresses
+and resource grants remain deployment settings.
+
+This is build-time import. The guest sees a read-only package with flattened
+links and one identity. OCI User, device nodes, volumes and runtime hooks
+are unsupported. Commands must resolve to an x86-64 ELF or a script with
+an absolute interpreter. The shim's syscall coverage, launch argument limits
+and available memory still determine whether a packaged program runs.
