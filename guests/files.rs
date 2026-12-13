@@ -12,7 +12,10 @@ const O_TMPFILE: u64 = UNNAMED_FILE_BIT | 0o200000; // Linux also requires O_DIR
 const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 2 };
 // Inode metadata lives on the service stack. A mounted database used 188
 // named files and four anonymous ones before most application tables existed.
-const MOUNTED_FILES: usize = 192;
+// A small writable directory can use a smaller metadata budget without
+// changing the byte quota or reserving database-sized tables on the stack.
+const MOUNTED_FILES: usize = crate::link::channel::budget(option_env!("CONTAINER_TMPFS_SLOTS"), 192, 192);
+const _: () = assert!(MOUNTED_FILES >= 32);
 const IMAGE_TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
     if crate::link::channel::LARGE_KERNEL_STACK { 2 * MOUNTED_FILES } else { MOUNTED_FILES }
 } else if crate::link::channel::CORE_THREADS > 1 {
@@ -2240,12 +2243,14 @@ fn mounted_service_can_create_and_reopen_its_startup_files() {
     let Some(root) = extra_mount() else { return; };
     let mut files = Files::new();
     let cwd = u64::from(AT_FDCWD);
-    let paths: Vec<_> = (0..192).map(|i| [root, format!("/file-{i}").as_bytes()].concat()).collect();
+    let paths: Vec<_> = (0..TEMP_FILES).map(|i| [root, format!("/file-{i}").as_bytes()].concat()).collect();
     for path in &paths {
         let fd = files.create_temp(cwd, path, 0xc2, 0o600).unwrap();
         assert!(fd >= 0, "create returned {fd}");
         assert_eq!(files.close(fd as u64), 0);
     }
+    let overflow = [root, b"/overflow"].concat();
+    assert_eq!(files.create_temp(cwd, &overflow, 0xc2, 0o600), Some(-28));
     for path in paths.iter().rev() {
         let fd = files.create_temp(cwd, path, 0, 0).unwrap();
         assert!(fd >= 0);

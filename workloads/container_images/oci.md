@@ -50,6 +50,12 @@ The primary's reserved exec slot defaults to the packaged executable.
 Set LINUX_EXEC_CHILD explicitly for a different helper. Service addresses
 and resource grants remain deployment settings.
 
+For a writable directory in the primary container, set
+`WORKLOAD_TMPFS_PATH=/data`. Its metadata shares the service stack.
+`WORKLOAD_TMPFS_SLOTS` sets the base file count from 32 to 192 (default 192).
+Large-stack builds double that count. The directory limit is half the base
+count. Set the separate data quota with `WORKLOAD_TMPFS_MIB`.
+
 This is build-time import. The guest sees a read-only package with flattened
 links and one identity. OCI User, device nodes, volumes and runtime hooks
 are unsupported. Commands must resolve to an x86-64 ELF or a script with
