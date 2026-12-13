@@ -71,7 +71,7 @@ impl Sparse {
 
     // Allocate every missing level and the data in a single transaction.
     // The ordinary allocator zeroes the frames and leaves the low PTEs absent.
-    fn allocate(&mut self, ram: &Ram, start: usize, end: usize, auto_flip: bool) -> Result<(), i32> {
+    fn allocate(&mut self, ram: &Ram, start: usize, end: usize, auto_flip: bool) -> Result<usize, i32> {
         let index = self.runs.iter().position(|r| r.frame == 0).ok_or(ENOMEM)?;
         let mut missing = 0;
         let free = self.tables.iter().filter(|t| t.frame == 0).count();
@@ -98,7 +98,7 @@ impl Sparse {
             }
         }
         self.runs[index] = Run { start, end, frame, auto_flip };
-        Ok(())
+        Ok(index)
     }
 
     fn in_code(&self, addr: usize) -> bool {
@@ -187,11 +187,7 @@ impl Sparse {
             return Err(ENOMEM);
         }
         if prot.is_some_and(|p| p != 0) {
-            if !self.runs.iter().any(overlaps) {
-                self.allocate(ram, start, end, false)?;
-            } else if !self.runs.iter().any(|r| r.contains(start) && end <= r.end) {
-                return Err(ENOMEM);
-            }
+            self.commit_gaps(ram, start, end)?;
         }
         for run in self.runs.iter().copied().filter(overlaps) {
             for addr in (start.max(run.start)..end.min(run.end)).step_by(PAGE) {
@@ -203,10 +199,61 @@ impl Sparse {
         }
         if prot.is_none() {
             for run in &mut self.runs { if overlaps(run) { *run = Run::EMPTY; } }
+            self.release_empty_tables(ram, start, end);
         }
         if revoke { self.code = None; }
         self.ranges = ranges;
         Ok(())
+    }
+
+    // Ordinary mprotect may span existing runs and untouched holes.
+    // Publish permissions only after every hole has backing.
+    fn commit_gaps(&mut self, ram: &Ram, start: usize, end: usize) -> Result<(), i32> {
+        let mut added = [false; RUNS];
+        let mut cursor = start;
+        while cursor < end {
+            if let Some(run) = self.runs.iter().find(|r| r.contains(cursor)) {
+                cursor = run.end;
+                continue;
+            }
+            let next = self.runs.iter().filter(|r| r.start > cursor)
+                .map(|r| r.start).min().unwrap_or(end).min(end);
+            match self.allocate(ram, cursor, next, false) {
+                Ok(index) => added[index] = true,
+                Err(error) => {
+                    for (run, new) in self.runs.iter_mut().zip(added) {
+                        if !new { continue; }
+                        for offset in (0..run.end - run.start).step_by(PAGE) {
+                            ram.1[(run.frame + offset) / PAGE].store(0, Relaxed);
+                        }
+                        *run = Run::EMPTY;
+                    }
+                    self.release_empty_tables(ram, start, end);
+                    return Err(error);
+                }
+            }
+            cursor = next;
+        }
+        Ok(())
+    }
+
+    // The address space is stopped. Unlink children before freeing parents.
+    // Check committed runs, since PROT_NONE leaves have no present PTE.
+    fn release_empty_tables(&mut self, ram: &Ram, start: usize, end: usize) {
+        for shift in LEVELS.into_iter().rev() {
+            for i in 0..self.tables.len() {
+                let table = self.tables[i];
+                if table.shift != shift { continue; }
+                let base = table.prefix << shift;
+                let limit = base + (1 << shift);
+                if base >= end || start >= limit { continue; }
+                if self.runs.iter().any(|r| r.start < limit && r.end > base) { continue; }
+                let Some(parent) = self.entry(base, shift) else { continue; };
+                ram.word(parent, 0);
+                self.tables[i] = Table { shift: 0, prefix: 0, frame: 0 };
+                ram.1[table.frame / PAGE].store(0, Relaxed);
+            }
+        }
     }
 
     // DONTNEED preserves protections. Untouched holes already read as zero
@@ -467,5 +514,52 @@ fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
     assert!(!RAM.executable_address(builtins as u64));
     assert!(RAM.write(builtins, b"patch"));
     RAM.change_anonymous(base, size, None).unwrap();
+    ept.check_isolation(&RAM, Role::Linux);
+}
+
+#[test]
+fn sparse_unmap_returns_table_frames_to_the_private_heap() {
+    use super::{Ept, HeapBudget, LinuxPages, Role};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    // Two data frames share three paging structures. A protected page
+    // still owns its path even when its leaf entry looks empty.
+    RAM.set_heap_budget(HeapBudget::pages(5).unwrap());
+    let mut ept = Ept::new();
+    ept.init(&RAM, Role::Linux, include_bytes!(env!("LINUX_HTTPD"))).unwrap();
+    for i in 0..3 {
+        let a = RAM.reserve_address_space(START + (i << 30), 2 * PAGE).unwrap();
+        let b = a + PAGE;
+        RAM.change_anonymous(a, PAGE, Some(3)).unwrap();
+        RAM.change_anonymous(b, PAGE, Some(3)).unwrap();
+        assert!(RAM.write(b, b"x"));
+        RAM.change_anonymous(b, PAGE, Some(0)).unwrap();
+        RAM.change_anonymous(a, PAGE, None).unwrap();
+        RAM.change_anonymous(b, PAGE, Some(3)).unwrap();
+        let mut data = [0];
+        assert!(RAM.read(b, &mut data));
+        assert_eq!(data, *b"x");
+        RAM.change_anonymous(b, PAGE, None).unwrap();
+        assert_eq!(RAM.11.wait(|s| s.root_link(a >> 39)), 0);
+    }
+    // A three-page change has two holes but only one free frame. A failed
+    // commitment must restore the budget and preserve the middle page.
+    let a = RAM.reserve_address_space(START, 3 * PAGE).unwrap();
+    let b = a + PAGE;
+    RAM.change_anonymous(b, PAGE, Some(3)).unwrap();
+    assert!(RAM.write(b, b"y"));
+    RAM.change_anonymous(b, PAGE, Some(1)).unwrap();
+    assert_eq!(RAM.change_anonymous(a, 3 * PAGE, Some(3)), Err(ENOMEM));
+    assert!(!RAM.user_range(a, 1, false));
+    assert!(!RAM.user_range(b, 1, true));
+    RAM.change_anonymous(a, 2 * PAGE, Some(3)).unwrap();
+    RAM.change_anonymous(a, 2 * PAGE, Some(1)).unwrap();
+    let mut data = [1];
+    assert!(RAM.read(a, &mut data));
+    assert_eq!(data, [0]);
+    assert!(RAM.read(b, &mut data));
+    assert_eq!(data, *b"y");
+    assert!(!RAM.user_range(a, 1, true));
+    assert!(!RAM.user_range(b, 1, true));
     ept.check_isolation(&RAM, Role::Linux);
 }
