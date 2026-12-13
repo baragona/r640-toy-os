@@ -5,10 +5,13 @@ use super::{Events, Object, Delivery, OBJECTS};
 use crate::{files::Files, link::channel::{PackageTable, RIGHTS_LIMIT}};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Right { Socket(u8), File(u16), Package(u16) }
+enum Pool { Socket, File, Package }
+
+#[derive(Clone, Copy, PartialEq)]
+struct Held { pool: Pool, id: u16 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Batch([Option<Right>; RIGHTS_LIMIT]);
+pub(super) struct Batch([Option<Held>; RIGHTS_LIMIT]);
 impl Batch {
     const EMPTY: Self = Self([None; RIGHTS_LIMIT]);
 }
@@ -40,12 +43,12 @@ impl Queues {
 // A queued reference is consumed exactly once, including failed sends,
 // short control buffers and receivers with no free descriptors.
 trait TransferPool {
-    type Id: Copy;
-    fn hold(&mut self, fd: u64, receiver: usize) -> Result<Option<Right>, i64>;
-    fn install_held(&mut self, id: Self::Id, cloexec: bool) -> Option<u64>;
-    fn release_held(&mut self, id: Self::Id);
+    fn pool(&self) -> Pool;
+    fn hold(&mut self, fd: u64, receiver: usize) -> Result<Option<u16>, i64>;
+    fn install_held(&mut self, id: u16, cloexec: bool) -> Option<u64>;
+    fn release_held(&mut self, id: u16);
 
-    fn finish(&mut self, id: Self::Id, install: Option<bool>) -> Option<u64> {
+    fn finish(&mut self, id: u16, install: Option<bool>) -> Option<u64> {
         let fd = install.and_then(|cloexec| self.install_held(id, cloexec));
         if fd.is_none() { self.release_held(id); }
         fd
@@ -53,48 +56,52 @@ trait TransferPool {
 }
 
 impl TransferPool for Events<'_> {
-    type Id = u8;
-    fn hold(&mut self, fd: u64, receiver: usize) -> Result<Option<Right>, i64> {
+    fn pool(&self) -> Pool { Pool::Socket }
+    fn hold(&mut self, fd: u64, receiver: usize) -> Result<Option<u16>, i64> {
         let Some(i) = self.index(fd) else { return Ok(None); };
         // Keep the socket graph one edge deep, including aliases.
         if i == receiver || self.rights.packets[i].0[0].is_some()
-            || self.rights.packets.iter().any(|q| q.0.contains(&Some(Right::Socket(receiver as u8))))
+            || self.rights.packets.iter().any(|q| q.0.contains(&Some(Held { pool: self.pool(), id: receiver as u16 })))
             || !matches!(self.entry(fd).map(|d| &d.object), Some(Object::LocalStream { .. }))
         { return Err(-95); }
         let refs = &mut self.objects[i].as_mut().unwrap().references;
         *refs = refs.checked_add(1).ok_or(-24i64)?;
-        Ok(Some(Right::Socket(i as u8)))
+        Ok(Some(i as u16))
     }
-    fn install_held(&mut self, id: u8, cloexec: bool) -> Option<u64> { self.install(id.into(), cloexec) }
-    fn release_held(&mut self, id: u8) { self.release(id.into()); }
+    fn install_held(&mut self, id: u16, cloexec: bool) -> Option<u64> { self.install(id.into(), cloexec) }
+    fn release_held(&mut self, id: u16) { self.release(id.into()); }
 }
 
 impl TransferPool for Files {
-    type Id = u16;
-    fn hold(&mut self, fd: u64, _: usize) -> Result<Option<Right>, i64> {
-        Ok(self.hold_file(fd).map(Right::File))
+    fn pool(&self) -> Pool { Pool::File }
+    fn hold(&mut self, fd: u64, _: usize) -> Result<Option<u16>, i64> {
+        Ok(self.hold_file(fd))
     }
     fn install_held(&mut self, id: u16, cloexec: bool) -> Option<u64> { self.install_file(id, cloexec) }
     fn release_held(&mut self, id: u16) { self.drop_file(id); }
 }
 
 impl TransferPool for PackageTable<'_> {
-    type Id = u16;
-    fn hold(&mut self, fd: u64, _: usize) -> Result<Option<Right>, i64> {
-        Ok(self.hold_package(fd).map(Right::Package))
+    fn pool(&self) -> Pool { Pool::Package }
+    fn hold(&mut self, fd: u64, _: usize) -> Result<Option<u16>, i64> {
+        Ok(self.hold_package(fd))
     }
     fn install_held(&mut self, id: u16, cloexec: bool) -> Option<u64> { self.install_package(id, cloexec) }
     fn release_held(&mut self, id: u16) { self.drop_package(id); }
 }
 
 impl Events<'_> {
+    // One registry determines both lookup order and the recipient of
+    // install/release. Only the service constructs these handles.
+    fn transfer_pools<'a>(&'a mut self, files: &'a mut Files, packages: &'a mut PackageTable<'_>)
+        -> [&'a mut dyn TransferPool; 3] {
+        [self, packages, files]
+    }
+
     fn finish_right(&mut self, files: &mut Files, mut packages: PackageTable<'_>,
-        right: Right, install: Option<bool>) -> Option<u64> {
-        match right {
-            Right::Socket(id) => self.finish(id, install),
-            Right::File(id) => files.finish(id, install),
-            Right::Package(id) => packages.finish(id, install),
-        }
+        right: Held, install: Option<bool>) -> Option<u64> {
+        self.transfer_pools(files, &mut packages).into_iter()
+            .find(|pool| pool.pool() == right.pool)?.finish(right.id, install)
     }
 
     // Closing the last alias (including at exec) can discard a packet.
@@ -122,10 +129,13 @@ impl Events<'_> {
         let mut batch = Batch::EMPTY;
         let held = batch.0.iter_mut().zip(rights.as_chunks::<4>().0).try_for_each(|(slot, bytes)| {
             let source = u64::from(u32::from_le_bytes(*bytes));
-            *slot = self.hold(source, to)?;
-            if slot.is_none() { *slot = packages.hold(source, to)?; }
-            if slot.is_none() { *slot = files.hold(source, to)?; }
-            slot.ok_or(-9i64).map(|_| ())
+            for pool in self.transfer_pools(files, &mut packages) {
+                if let Some(id) = pool.hold(source, to)? {
+                    *slot = Some(Held { pool: pool.pool(), id });
+                    return Ok(());
+                }
+            }
+            Err(-9i64)
         });
         let result = held.map_or_else(|errno| errno, |()| self.write_from(fd, input, sender));
         if result >= 0 { self.rights.packets[to] = batch; }
@@ -228,12 +238,12 @@ fn stream_rights_belong_to_the_first_byte_of_the_send() {
 fn discard_releases_every_queued_batch_once_across_the_object_pool() {
     let mut queues = Queues::EMPTY;
     for i in (0..OBJECTS).rev() {
-        queues.packets[i].0[0] = Some(Right::Socket(i as u8));
+        queues.packets[i].0[0] = Some(Held { pool: Pool::Socket, id: i as u16 });
         queues.discard(i);
         queues.discard(i);
     }
     for i in 0..OBJECTS {
-        assert!(queues.pop_discarded().unwrap().0[0] == Some(Right::Socket(i as u8)));
+        assert!(queues.pop_discarded().unwrap().0[0] == Some(Held { pool: Pool::Socket, id: i as u16 }));
         assert!(queues.packets[i].0[0].is_none());
     }
     assert!(queues.pop_discarded().is_none());
