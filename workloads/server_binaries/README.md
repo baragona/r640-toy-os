@@ -8,7 +8,7 @@ so its startup needs no executable anonymous mappings.
 ### OCI workloads
 
 Use the [OCI importer](../container_images/oci.md) for nginx, HAProxy,
-Redis, memcached, Bash and SQLite. After fetching the verified binaries, run from the
+Redis, memcached, curl, Bash and SQLite. After fetching the verified binaries, run from the
 repository root. Change the target and address for each workload. The nginx
 image includes the transfer fixture and writes its PID in the container's
 temporary directory.
@@ -24,7 +24,7 @@ docker buildx build --platform linux/amd64 --target "$target" --load \
   --build-context binaries=/tmp/toy-payloads -t "toy-server:$target" workloads/server_binaries
 skopeo copy "docker-daemon:toy-server:$target" "oci:$stage/image:latest"
 case "$target" in
-  bash|sqlite3) diagnostic=1; output=test-image; set -- ;;
+  bash|sqlite3|curl) diagnostic=1; output=test-image; set -- ;;
   redis) set -- --cmd --bind "$address" ;;
   memcached) set -- --cmd -l "$address" -t 1 ;;
   *) set -- ;;
@@ -37,7 +37,7 @@ docker buildx build --target "$output" --build-context linux-payload="$stage/pay
 
 ### Standalone command checks
 
-Use `target=sqlite3` or `target=bash` above. Both images carry their own
+Use `target=sqlite3`, `target=bash` or `target=curl` above. These images carry their own
 command and print the result to diagnostic stdout. The hardware results
 below predate the OCI conversion.
 

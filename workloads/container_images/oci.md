@@ -12,7 +12,7 @@ special VM roles, injected test material or instrumentation.
 | [Ubuntu grep, sed and mawk](../ubuntu_binaries/README.md) | Default application profile |
 | [CPython HTTP](../python/README.md) | `LINUX_MODE=threaded` |
 | [Node HTTP](../node/README.md) | `LINUX_MODE=jit` for V8 code pages |
-| [Standalone Bash and in-memory SQLite](../server_binaries/README.md) | `LINUX_MODE=container` with diagnostic stdout |
+| [Standalone Bash, curl and in-memory SQLite](../server_binaries/README.md) | `LINUX_MODE=container` with diagnostic stdout |
 | [nginx, HAProxy, Redis and memcached](../server_binaries/README.md) | `LINUX_MODE=container` |
 | [Redis with an exec health check](redis-health-check.md) | Separate health-check command in the same image |
 

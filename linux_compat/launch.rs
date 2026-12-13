@@ -52,9 +52,6 @@ pub fn prepare(
         match option_env!("LINUX_EXECUTABLE") {
                 Some("dropbearmulti") if role == SHELL => &[b"/bin/bash", b"--noprofile", b"--norc", b"-s"],
                 Some("dropbearmulti") => &[b"dropbear", b"-i", b"-E", b"-m", b"-s", b"-w", b"-k", b"-z", b"-R", b"-D", b"/auth"],
-                Some("curl") => &[b"/curl", b"-q", b"-4", b"--noproxy", b"*", b"--max-time", b"15",
-                    b"--http1.0", b"--fail-early", b"-sSI", b"-w", b"%{remote_ip} %{http_code}\n",
-                    b"-o", b"/dev/null", b"http://1.1.1.1/", b"-o", b"/dev/null", b"http://1.0.0.1/"],
                 Some("openssl") if option_env!("LINUX_MODE") == Some("tls-server") => &[
                     b"/openssl", b"s_server", b"-4", b"-accept", b"8080", b"-cert", b"/identity.pem",
                     b"-key", b"/identity.pem", b"-WWW",

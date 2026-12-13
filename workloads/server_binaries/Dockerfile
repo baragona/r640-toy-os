@@ -30,3 +30,8 @@ FROM scratch AS sqlite3
 COPY --from=binaries /sqlite3 /
 ENTRYPOINT ["/sqlite3", "-batch", ":memory:"]
 CMD ["CREATE TABLE t(x); INSERT INTO t VALUES(6),(7); BEGIN; INSERT INTO t VALUES(100); ROLLBACK; SELECT min(x)*max(x) FROM t;"]
+
+FROM scratch AS curl
+COPY --from=binaries /curl /
+ENTRYPOINT ["/curl"]
+CMD ["-q", "-4", "--noproxy", "*", "--max-time", "15", "--http1.0", "--fail-early", "-sSI", "-w", "%{remote_ip} %{http_code}\\n", "-o", "/dev/null", "http://1.1.1.1/", "-o", "/dev/null", "http://1.0.0.1/"]
