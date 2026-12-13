@@ -155,10 +155,17 @@ impl ForkTarget {
     fn wait_slot(self) -> usize { match self { Self::Worker(index) => 1 + index, _ => 0 } }
 }
 
+#[derive(Clone, Copy)]
+struct PendingFork {
+    endpoint: usize,
+    pid: u32,
+    wait_for_exec: bool,
+}
+
 pub struct Threads {
     parent: Option<SuspendedParent>,
     running_subprocess: Option<usize>,
-    pending_inheritance: Option<(usize, u32)>,
+    pending_inheritance: Option<PendingFork>,
     slots: [Thread; MAX_THREADS],
     leases: [Option<thread_pool::ThreadLease<'static>>; MAX_THREADS],
     active: usize,
@@ -263,12 +270,17 @@ impl Threads {
         child.slots[0] = Thread { guest_ticks: 0, term_wait: None, pending_term: None, pending_signal: None, signal_return: None, signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
             syscall };
         if let ForkTarget::Worker(_) = target {
-            child.pending_inheritance = Some((endpoint, pid));
+            child.pending_inheritance = Some(PendingFork { endpoint, pid, wait_for_exec: false });
             self.pending_inheritance = child.pending_inheritance;
         }
         generation.store(pid, core::sync::atomic::Ordering::Release);
         if !matches!(target, ForkTarget::Worker(_)) { self.next_id = next; }
         Some(u64::from(pid))
+    }
+
+    pub fn wait_for_worker_exec(&mut self) -> Option<()> {
+        self.pending_inheritance.as_mut()?.wait_for_exec = true;
+        Some(())
     }
 
     /// The calling thread lends its address space and vCPU to the child
@@ -480,12 +492,17 @@ impl Threads {
         regs: &mut Registers,
     ) -> Option<bool> {
         self.active = slot;
-        if let Some((endpoint, pid)) = self.pending_inheritance {
+        if let Some(PendingFork { endpoint, pid, wait_for_exec }) = self.pending_inheritance {
             // Freeze both sides of fork until the socket service takes its
             // snapshot. Either process could immediately close fds or fork again.
-            let installed = ram.mailboxes().socket_endpoint(endpoint)?.peer.inherited_pid
-                .load(core::sync::atomic::Ordering::Acquire);
-            if installed < pid { return Some(false); }
+            let mailbox = ram.mailboxes().socket_endpoint(endpoint)?;
+            let acquire = core::sync::atomic::Ordering::Acquire;
+            if mailbox.peer.inherited_pid.load(acquire) < pid { return Some(false); }
+            // The worker sets the exec bit on replacement and clears the PID
+            // on exit. A reused slot also releases the previous parent.
+            if wait_for_exec && mailbox.socket_control().fork_generation.load(acquire) == pid {
+                return Some(false);
+            }
             self.pending_inheritance = None;
         }
         let t = &mut self.slots[slot];
@@ -910,6 +927,29 @@ fn blocking_wait_resumes_only_when_a_matching_child_is_reapable() {
     assert_eq!(regs.gpr[0], 2);
     regs.gpr[0] = 61;
     assert_eq!(threads.call(&RAM, &mut regs), Some((-10i64) as u64));
+}
+
+#[test]
+fn worker_vfork_waits_for_inheritance_then_exec_or_exit() {
+    use core::sync::atomic::Ordering::Release;
+    static BANK: super::memory::MailboxBank = super::memory::MailboxBank::new();
+    static RAM: Ram = Ram::with_mailboxes(&[], &BANK);
+    let mailbox = BANK.socket_endpoint(0).unwrap();
+    let mut regs = Registers::new();
+    let mut generation = 1;
+    let pid = 42;
+    for released in [pid | super::channel::EXEC_GENERATION, 0, pid + 1] {
+        let mut parent = Threads::with_mailboxes(0, 1, &BANK);
+        parent.pending_inheritance = Some(PendingFork { endpoint: 0, pid, wait_for_exec: false });
+        parent.wait_for_worker_exec().unwrap();
+        mailbox.peer.inherited_pid.store(0, Release);
+        mailbox.socket_control().fork_generation.store(pid, Release);
+        assert_eq!(parent.prepare(0, &mut generation, &RAM, &mut regs), Some(false));
+        mailbox.peer.inherited_pid.store(pid, Release);
+        assert_eq!(parent.prepare(0, &mut generation, &RAM, &mut regs), Some(false));
+        mailbox.socket_control().fork_generation.store(released, Release);
+        assert_eq!(parent.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
+    }
 }
 
 #[test]

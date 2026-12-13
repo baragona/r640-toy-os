@@ -1768,7 +1768,12 @@ fn step(
                     }
                 }
                 let clone_process = nr == 56 && matches!(arg, 17 | 0x0120_0011) && cpu.regs.gpr[4] == 0;
-                if channel::WORKER_VMS != 0 && (nr == 57 || clone_process)
+                // A nested vfork gets a private process copy. Support the
+                // single-threaded exec/exit pattern without lending VM memory.
+                let worker_vfork = nr == 58 && channel::PEER_FORK
+                    && matches!(role, Role::ExecChild | Role::Worker(_))
+                    && slot == 0 && group.live_mask() == 1;
+                if channel::WORKER_VMS != 0 && (nr == 57 || clone_process || worker_vfork)
                     && (channel::PEER_FORK && matches!(role, Role::PeerProcess | Role::SecondProcess) || role == Role::Linux && (channel::PRIMARY_CHILDREN != 0 || nr == 57 || VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER)
                         || role == Role::ExecChild && (channel::PRIMARY_CHILDREN != 0 || nr == 57 || NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire))
                         || role == Role::ForkChild && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) || matches!(role, Role::Worker(_))) {
@@ -1787,6 +1792,7 @@ fn step(
                                 super::threads::ForkTarget::Worker(worker))
                         }).unwrap_or((-12i64) as u64);
                         if result as i64 > 0 {
+                            if worker_vfork { group.wait_for_worker_exec()?; }
                             if DIAGNOSTIC {
                                 let image_kind = WORKER_IMAGE[worker].load(Relaxed);
                                 RAM[1].write(worker_report(worker), &[0; channel::WORKER_REPORT_SIZE]);

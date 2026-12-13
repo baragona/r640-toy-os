@@ -116,6 +116,11 @@ share `PRIMARY_FORK_THREADS` additional thread contexts (default zero).
 The other containers share their thread budgets between each leader and
 its children. A container cannot borrow workers or threads from another.
 
+A single-threaded subprocess can use `vfork` to launch another program
+in a free worker VM. The parent waits for descriptor inheritance and
+then for exec or exit. The child receives a private copy of the address
+space, so writes before exec are invisible to the parent.
+
 For example, `PEER_FORK=4 LOOPBACK_FORK=7` reserves eleven child VMs.
 Each service needs descriptor tables for its own workers, so the largest
 bank sets the table size. The diagnostic build also needs room for all
