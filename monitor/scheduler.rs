@@ -199,30 +199,36 @@ fn worker_parent(index: usize) -> Option<Role> {
     worker_parent_vm(index).map(|vm| ROLES[vm])
 }
 
-fn signal_worker(caller: Role, pid: u64, signal: u64) -> i64 {
-    use core::sync::atomic::Ordering::Release;
+fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
+    use core::sync::atomic::Ordering::{Acquire, Release};
     if pid == 0 || pid > i32::MAX as u64 { return -22; }
-    let sender = match caller {
-        Role::ForkChild => None,
-        Role::Worker(index) if worker_parent(index) == Some(Role::ForkChild) => Some(index),
-        _ => return -1,
-    };
-    // The parent owns this PID table through exit and wait4. A signal-zero
-    // probe can still find a zombie until its wait status is collected.
-    FORK_THREADS.wait(|parent| {
-        if signal == 0 { return if parent.has_child(pid as i32) { 0 } else { -3 }; }
-        for (index, pending) in KILL_PID.iter().enumerate() {
-            if parent.worker_pid_at(index) != Some(pid as i32) { continue; }
-            if sender.is_none() || sender == Some(index) { return -1; }
-            let Some(endpoint) = RAM[ORIGINAL_VMS + index].mailboxes().socket_endpoint(channel::worker_mailbox(channel::local_worker(index))) else { return -3 };
-            if endpoint.socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire) != 0 {
-                pending.store(pid as u32, Release);
-                BELLS.ring(QUEUE_BASES[ORIGINAL_VMS + index]);
+    let deliver = |parent_vm: usize| thread_group(parent_vm).wait(|parent| {
+        let index = match parent.signal_target(pid as i32, signal == 0) {
+            Ok(None) => return 0,
+            Ok(Some(index)) => index,
+            Err(errno) => return errno,
+        };
+        let target = ORIGINAL_VMS + index;
+        if caller == target || worker_parent_vm(index) != Some(parent_vm)
+            || !same_container(caller, target) { return -1; }
+        let slot = channel::worker_mailbox(channel::local_worker(index));
+        let Some(endpoint) = RAM[target].mailboxes().socket_endpoint(slot) else { return -3 };
+        let generation = endpoint.socket_control().fork_generation.load(Acquire);
+        if generation & !channel::EXEC_GENERATION != pid as u32 { return -3; }
+        KILL_PID[index].store(pid as u32, Release);
+        BELLS.ring(QUEUE_BASES[target]);
+        0
+    });
+    // Preserve the existing prefork sibling route without nesting locks.
+    let direct = deliver(caller);
+    if direct == -3 {
+        if let Role::Worker(index) = ROLES[caller] {
+            if let Some(parent) = worker_parent_vm(index) {
+                if ROLES[parent] == Role::ForkChild { return deliver(parent); }
             }
-            return 0;
         }
-        -3
-    })
+    }
+    direct
 }
 
 // Close both lanes before releasing the translation stop or reporting the
@@ -505,10 +511,14 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             }
             let lane = id - QUEUE_BASES[vm_index(id)];
             if let Role::Worker(index) = ROLES[vm_index(id)] {
-                if KILL_PID[index].load(core::sync::atomic::Ordering::Acquire) != 0 {
+                let kill = KILL_PID[index].load(core::sync::atomic::Ordering::Acquire);
+                if kill != 0 {
                     if lane != 0 { return Some(true); }
                     let _stop = TRANSLATIONS[vm_index(id)].stop(crate::smp::kick);
-                    if !ADMISSION[id].runnable() { return Some(true); }
+                    // The prior occupant may have exited while we waited for its peers.
+                    if !ADMISSION[id].runnable() || KILL_PID[index].load(core::sync::atomic::Ordering::Acquire) != kill {
+                        return Some(true);
+                    }
                     let drained = WORKER_THREADS[index].wait(|group| {
                         if !group.drain_on_exit() { return false; }
                         for (_, endpoint) in group.live_endpoints() {
@@ -1549,8 +1559,9 @@ fn step(
                 }
             }
             let arg = cpu.regs.gpr[5];
-            if nr == 62 && matches!(cpu.regs.gpr[4], 0 | 9) && matches!(role, Role::ForkChild | Role::Worker(_)) {
-                cpu.regs.gpr[0] = signal_worker(role, arg, cpu.regs.gpr[4]) as u64;
+            if nr == 62 && channel::WORKER_VMS != 0 && matches!(cpu.regs.gpr[4], 0 | 9)
+                && matches!(role, Role::Linux | Role::ExecChild | Role::ForkChild | Role::Worker(_) | Role::PeerProcess | Role::SecondProcess) {
+                cpu.regs.gpr[0] = signal_worker(vm_index(id), arg, cpu.regs.gpr[4]) as u64;
                 return Some(());
             }
             let diagnostic_args = [arg, cpu.regs.gpr[4], cpu.regs.gpr[3]];

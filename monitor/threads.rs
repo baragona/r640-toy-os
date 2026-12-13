@@ -357,7 +357,15 @@ impl Threads {
         Some(parent.pid)
     }
 
-    pub fn has_child(&self, pid: i32) -> bool { self.children.contains(pid) }
+    // Resolve under the parent's lock. An unreaped exit can still be
+    // probed, but must never target a new occupant of the same VM slot.
+    pub fn signal_target(&self, pid: i32, probe: bool) -> Result<Option<usize>, i64> {
+        if !self.children.contains(pid) { return Err(-3); }
+        if probe { return Ok(None); }
+        (0..super::channel::WORKER_VMS)
+            .find(|&index| self.worker_pid_at(index) == Some(pid))
+            .map(Some).ok_or(-3)
+    }
 
     pub fn worker_pid_at(&self, index: usize) -> Option<i32> {
         self.children.running_pid(ForkTarget::Worker(index).wait_slot())
@@ -1285,4 +1293,21 @@ fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
     assert_eq!(group.call(&RAM, &mut regs), Some(2));
     assert_eq!(regs.gpr, before);
     assert!(!RAM.user_range(stack, PAGE, true));
+}
+
+#[test]
+fn signal_target_is_local_to_live_children_and_survives_slot_reuse() {
+    let mut parent = Threads::new();
+    let slot = ForkTarget::Worker(0).wait_slot();
+    parent.children.start(slot, 42).unwrap();
+    assert_eq!(Threads::new().signal_target(42, false), Err(-3));
+    if super::channel::WORKER_VMS > 0 {
+        assert_eq!(parent.signal_target(42, false), Ok(Some(0)));
+    }
+    parent.worker_terminated(0, Termination::Exit(1)).unwrap();
+    parent.children.start(slot, 43).unwrap();
+    assert_eq!(parent.signal_target(42, true), Ok(None));
+    assert_eq!(parent.signal_target(42, false), Err(-3));
+    assert_eq!(parent.children.try_wait(42, |_| true), 42);
+    assert_eq!(parent.signal_target(42, true), Err(-3));
 }
