@@ -77,6 +77,7 @@ pub struct Sockets<'a> {
     service_generation: u32,
     exited_generation: u32,
     manager_exec_exits: u32,
+    subprocess_execs: u32,
     fork_generation: u32,
     worker_generations: [u32; crate::link::channel::BANK_WORKERS],
     subprocess_generation: u32,
@@ -299,6 +300,7 @@ impl<'a> Sockets<'a> {
             service_generation: 0,
             exited_generation: 0,
             manager_exec_exits: 0,
+            subprocess_execs: 0,
             fork_generation: 0,
             worker_generations: [0; crate::link::channel::BANK_WORKERS],
             subprocess_generation: 0,
@@ -618,6 +620,17 @@ impl<'a> Sockets<'a> {
         if !crate::link::channel::PREFORK {
             if crate::link::channel::CONTAINER_PROCESS {
                 self.sync_subprocess_descriptors(0)?;
+                // After the first vfork/exec, the child can exec again without
+                // changing PID. Never copy the parent table on a replacement.
+                let replacements = Link::socket_endpoint(crate::link::channel::exec_thread_mailbox(0))
+                    .socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
+                if self.subprocess_execs != replacements {
+                    if self.subprocess_generation & crate::link::channel::EXEC_GENERATION != 0 {
+                        self.close_on_exec(crate::link::channel::SUBPROCESS_TABLE)?;
+                        self.notified.fill(true);
+                    }
+                    self.subprocess_execs = replacements;
+                }
                 self.sync_worker_descriptors()?;
             }
             return Some(());

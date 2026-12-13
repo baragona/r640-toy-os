@@ -1152,6 +1152,15 @@ fn socket_packets_and_ethernet_frames() {
         }
         assert_eq!(request(&mut service, 0, [abi::CLOSE, 3, 0, 0], &[]).0, 0);
         assert_eq!(request(&mut service, child, [abi::CLOSE, cloexec, 0, 0], &[]).0, -9);
+        // A shell may replace itself again after opening new descriptors.
+        // Repeated execs close only the marked child descriptor, without
+        // re-inheriting the parent's table or dropping the pipe writer.
+        for _ in 0..2 {
+            assert_eq!(request(&mut service, child, [abi::DUP2, writer, 1, abi::SOCK_CLOEXEC], &[]).0, 1);
+            link::SOCKET_CALL[child].fork_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+            assert_eq!(request(&mut service, child, [abi::FCNTL, 1, 1, 0], &[]).0, -9);
+            assert_eq!(request(&mut service, 0, [abi::FCNTL, 1, 1, 0], &[]).0, 0);
+        }
         assert_eq!(request(&mut service, child, [abi::CLOSE, inherited, 0, 0], &[]).0, 0);
         generation.store(0, std::sync::atomic::Ordering::Release);
         table.store(child as u8, Relaxed);

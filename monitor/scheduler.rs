@@ -352,6 +352,9 @@ static WORKER_TURNS: [core::sync::atomic::AtomicUsize; VCPUS] =
 static WORKER_IMAGE: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
 use channel::WORKER_PROGRAMS;
+// The primary's subprocess can replace itself while holding its single vCPU.
+static SUBPROCESS_EXEC_GENERATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static SUBPROCESS_EXECUTABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 static PEER_EXEC_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static PEER_EXECUTABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 static PEER_CHILD_EXECUTABLE: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
@@ -590,6 +593,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             if result.is_some() {
                 let vm = vm_index(id);
                 let pid = match ROLES[vm] {
+                    Role::ExecChild => SUBPROCESS_EXEC_GENERATION.swap(0, core::sync::atomic::Ordering::AcqRel),
                     Role::ForkChild => NESTED_EXEC_PID.swap(0, core::sync::atomic::Ordering::AcqRel),
                     Role::SecondProcess if lane == 0 => PROCESS_IMAGES[process_index(vm)].exec_pid.swap(0, core::sync::atomic::Ordering::AcqRel),
                     Role::PeerProcess if lane == 0 => PEER_EXEC_PID.swap(0, core::sync::atomic::Ordering::AcqRel),
@@ -628,6 +632,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     cpu.regs.gpr[5] = RAM[id].shim_context(0) as u64;
                     cpu.generation = 1;
                     cpu.needs_attach = true;
+                    SUBPROCESS_EXECUTABLE.store(usize::MAX, Relaxed);
                     let endpoint = Role::ExecChild.primary_socket_slot()?;
                     RECOVERY_THREADS.wait(|g| {
                         *g = super::threads::Threads::with_mailboxes(endpoint, channel::EXEC_THREADS, RAM[vm_index(id)].mailboxes());
@@ -1526,7 +1531,12 @@ fn step(
                     _ => None,
                 };
                 let image = bank.and_then(|index| PROCESS_IMAGES.get(index));
-                let peer_exec = match role {
+                let image_exec = match role {
+                    // A manager-launched health check retains its fixed command.
+                    Role::ExecChild if channel::CONTAINER_PROCESS && !PREFORK && channel::EXEC_THREADS == 1
+                        && !channel::EXEC_AFTER_LISTEN && group.syscall().file_table() == channel::SUBPROCESS_TABLE => {
+                        Some((&SUBPROCESS_EXECUTABLE, &SUBPROCESS_EXEC_GENERATION, channel::exec_thread_mailbox(0)))
+                    }
                     Role::PeerProcess => Some((&PEER_EXECUTABLE, &PEER_EXEC_PID, 0)),
                     Role::SecondProcess if channel::PROCESS_SLOTS[bank?].workers != 0 => {
                         let image = image?;
@@ -1537,9 +1547,10 @@ fn step(
                 };
                 let (grants, initial) = match image {
                     Some(image) => (image.programs, image.launch.map_or(&[][..], |entry| entry.1)),
+                    None if role == Role::ExecChild => (memory::workload::EXECUTABLES, channel::EXEC_CHILD_PATH.as_bytes()),
                     None => (peer_image::EXECUTABLES, peer_image::EXECUTABLE_PATH),
                 };
-                if let (Some((executable, _, _)), 89) = (peer_exec, nr) {
+                if let (Some((executable, _, _)), 89) = (image_exec, nr) {
                     let path = grants.get(executable.load(Relaxed)).copied()
                         .or_else(|| core::str::from_utf8(initial).ok())?;
                     if let Some(result) = exec_arguments::read_exe_link(ram, arg as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize, path) {
@@ -1547,7 +1558,7 @@ fn step(
                         return Some(true);
                     }
                 }
-                if let (Some((executable, exec_pid, mailbox)), 59) = (peer_exec, nr) {
+                if let (Some((executable, exec_pid, mailbox)), 59) = (image_exec, nr) {
                     if slot != 0 || group.live_mask() != 1 {
                         cpu.regs.gpr[0] = (-11i64) as u64;
                         return Some(true);
@@ -1579,7 +1590,9 @@ fn step(
                             generation.fetch_add(1, core::sync::atomic::Ordering::Release);
                         }
                         executable.store(index, Relaxed);
-                        exec_pid.store(ids as u32, core::sync::atomic::Ordering::Release);
+                        // Keep the live thread slot across exec. A vfork child has
+                        // its own Linux PID but uses the reserved slot's generation.
+                        exec_pid.store(cpu.generation, core::sync::atomic::Ordering::Release);
                         Some(true)
                     });
                 }
