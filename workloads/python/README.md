@@ -142,11 +142,11 @@ The one-boot PXE configuration on wagmi was restored after image transfer.
 
 ### Pre-fork Python workloads
 
-Build with `LINUX_EXECUTABLE=python` and `LINUX_MODE=python-prefork` to
-reserve a 128 MiB address space for the master and a separate one for a worker.
-Provide the amd64 interpreter, its original shared libraries, and the workload
-through the existing `linux-payload` build context. Put one argument per line in
-`python.argv` and one `NAME=value` entry per line in the optional `python.env`.
+Package the amd64 interpreter, shared libraries and application as an
+[OCI image](../container_images/oci.md). Set Entrypoint, Cmd and Env in the
+image. Pass the imported payload as `linux-payload` with
+`LINUX_EXECUTABLE=image-init` and `LINUX_MODE=python-prefork` to reserve a
+128 MiB address space for the master and a separate one for a worker.
 
 The single-threaded master can fork one worker using the glibc child-TID form.
 The worker gets a private memory copy and inherits the working directory, signal

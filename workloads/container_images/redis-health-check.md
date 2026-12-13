@@ -6,20 +6,20 @@ same container. The client printed `PONG` and exited with status 0. Both
 binaries used the kernel guest's loopback path. Redis used four available
 thread slots and the client had a separate socket mailbox.
 
-To reproduce the payload, run the following from the repository root with
-a local Linux/amd64 Redis 5.0.14 image and a new staging directory.
+The [OCI recipe](oci.md) packages the pinned Redis binaries and their
+libraries. The image launches Redis directly and the deployment specifies
+the independent health check. Run from the repository root.
 
 ```bash
 stage=$(mktemp -d)
 tools=workloads/container_images
-python3 "$tools/export_image.py" redis:5.0 "$stage/bundle" redis-server --save '' --appendonly no
-python3 "$tools/package_files.py" "$stage/bundle" "$stage/payload" \
-  /usr/local/bin/redis-server /usr/local/bin/redis-cli /usr/local/bin/docker-entrypoint.sh \
-  /bin/sh /lib64/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/{libc.so.6,libdl.so.2,libm.so.6,libpthread.so.0} \
-  --executable /usr/local/bin/redis-server --argv redis-server --save '' --appendonly no
+docker buildx build --platform linux/amd64 --load -t toy-redis:5.0 \
+  -f "$tools/redis.Dockerfile" "$tools"
+skopeo copy docker-daemon:toy-redis:5.0 "oci:$stage/image:latest"
+python3 "$tools/package_oci.py" "$stage/image" "$stage/payload" --tag latest
 printf '%s\n' redis-cli ping > "$stage/payload/container-exec.argv"
 docker buildx build --build-context linux-payload="$stage/payload" \
-  --build-arg LINUX_MODE=container --build-arg LINUX_EXECUTABLE=redis-server \
+  --build-arg LINUX_MODE=container --build-arg LINUX_EXECUTABLE=image-init \
   --build-arg LINUX_EXEC_CHILD=/usr/local/bin/redis-cli --build-arg LINUX_LISTEN_PORT=6379 \
   --build-arg CONTAINER_EXEC_AFTER_LISTEN=1 --build-arg WORKLOAD_NETWORK=loopback \
   --build-arg LINUX_DIAGNOSTIC=1 --target test-image -o type=local,dest="$stage/efi" .

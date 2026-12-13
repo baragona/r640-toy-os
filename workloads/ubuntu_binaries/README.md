@@ -4,17 +4,24 @@ The fixture extracts Ubuntu 24.04's amd64 grep and sed, their ELF interpreter
 and their shared objects. The binaries are copied directly from the pinned
 Ubuntu image. Build from the repository root:
 
-    docker buildx build --platform linux/amd64 --output type=local,dest=/tmp/ubuntu-payload workloads/ubuntu_binaries
-    docker buildx build --build-context linux-payload=/tmp/ubuntu-payload \
-      --build-arg LINUX_EXECUTABLE=grep --build-arg LINUX_DIAGNOSTIC=1 \
-      --target test-image --output type=local,dest=/tmp/ubuntu-grep .
+```sh
+stage=$(mktemp -d)
+target=grep
+docker buildx build --platform linux/amd64 --target "$target" --load \
+  -t "toy-ubuntu:$target" workloads/ubuntu_binaries
+skopeo copy "docker-daemon:toy-ubuntu:$target" "oci:$stage/image:latest"
+python3 workloads/container_images/package_oci.py "$stage/image" "$stage/payload" --tag latest
+docker buildx build --build-context linux-payload="$stage/payload" \
+  --build-arg LINUX_EXECUTABLE=image-init --build-arg LINUX_DIAGNOSTIC=1 \
+  --target test-image --output "type=local,dest=$stage/efi" .
+```
 
-Use the same second command with `LINUX_EXECUTABLE=sed` and a separate output
-directory for sed. Set the usual network build arguments for a physical R640.
+Repeat with `target=sed` for sed. See the [OCI prerequisites](../container_images/oci.md).
+Set the usual network build arguments for a physical R640.
 Read the process output and exit status with `diagnostics/guest_status.py HOST`.
 
-Each row of `files.list` gives an absolute guest path and the source filename
-in the payload directory. The executable supplies its interpreter path in
+The OCI image contains the command and libraries at their guest paths.
+The executable supplies its interpreter path in
 `PT_INTERP`. The monitor maps both ELFs into the process and enters the
 interpreter, passing the main program's headers and entry point and the
 interpreter's base in the Linux auxiliary vector. Ubuntu's loader opens the
@@ -41,9 +48,7 @@ changes run with peer vCPUs stopped. The monitor increments the EPT generation w
 actually changes. Each vCPU remembers the generation seen on each physical
 core. Its first entry there and each subsequent generation require INVEPT.
 
-For the syscall benchmark, pass `--target syscall-benchmark` to the Ubuntu
-payload build above, then build the test image with `LINUX_EXECUTABLE=mawk`
-and that payload directory. Ubuntu's mawk opens, reads, validates and closes
+For the syscall benchmark, use `target=syscall-benchmark` in the same recipe. Ubuntu's mawk opens, reads, validates and closes
 the same short file 20,000 times. Check stdout for 20000 and exit status 0.
 `diagnostics/guest_status.py HOST --scheduler --sockets` reports first Linux entry
 to process exit in milliseconds, plus kernel call counts. This excludes PXE

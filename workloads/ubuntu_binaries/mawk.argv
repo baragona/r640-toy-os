@@ -1,2 +1,0 @@
-/usr/bin/mawk
-BEGIN { p="/www/hello.txt"; for(i=0;i<20000;i++){ if ((getline row <p)!=1 || row!="Hello from the R640 Python server.") exit 3; close(p) } print i }

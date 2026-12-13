@@ -1,4 +1,0 @@
-/usr/bin/grep
--oP
-(?<=the )R[0-9]+
-/www/hello.txt
