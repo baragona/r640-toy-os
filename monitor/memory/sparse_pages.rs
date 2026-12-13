@@ -20,9 +20,10 @@ struct Run {
     start: usize,
     end: usize,
     frame: usize,
+    auto_flip: bool,
 }
 impl Run {
-    const EMPTY: Self = Self { start: 0, end: 0, frame: 0 };
+    const EMPTY: Self = Self { start: 0, end: 0, frame: 0, auto_flip: false };
     fn contains(self, address: usize) -> bool { self.start <= address && address < self.end }
 }
 
@@ -70,7 +71,7 @@ impl Sparse {
 
     // Allocate every missing level and the data in a single transaction.
     // The ordinary allocator zeroes the frames and leaves the low PTEs absent.
-    fn allocate(&mut self, ram: &Ram, start: usize, end: usize) -> Result<(), i32> {
+    fn allocate(&mut self, ram: &Ram, start: usize, end: usize, auto_flip: bool) -> Result<(), i32> {
         let index = self.runs.iter().position(|r| r.frame == 0).ok_or(ENOMEM)?;
         let mut missing = 0;
         let free = self.tables.iter().filter(|t| t.frame == 0).count();
@@ -96,7 +97,7 @@ impl Sparse {
                 frame += PAGE;
             }
         }
-        self.runs[index] = Run { start, end, frame };
+        self.runs[index] = Run { start, end, frame, auto_flip };
         Ok(())
     }
 
@@ -122,7 +123,7 @@ impl Sparse {
         if ram.1.get(frame / PAGE)?.load(Relaxed) != STAGING { return None; }
         let run = self.runs.iter().find(|r| frame >= r.frame && frame - r.frame < r.end - r.start)?;
         let addr = run.start + (frame - run.frame);
-        self.in_code(addr).then_some(())?;
+        (run.auto_flip && self.in_code(addr)).then_some(())?;
         self.flip(ram, addr, frame, true)
     }
 
@@ -131,13 +132,14 @@ impl Sparse {
         if !self.in_code(addr) { return None; }
         const USER_WRITE_PROTECTION: u32 = 7;
         if error == USER_WRITE_PROTECTION {
+            self.runs.iter().find(|r| r.auto_flip && r.contains(addr))?;
             let frame = self.translate(ram, addr, PAGE, 4)?;
             return self.flip(ram, addr, frame, false);
         }
         // Non-present user read, write or instruction fetch. A first fetch
         // still has to pass through the ordinary EPT publication transition.
         if !matches!(error, 4 | 6 | 20) || self.runs.iter().any(|r| r.contains(addr)) { return None; }
-        self.allocate(ram, addr, addr + PAGE).ok()?;
+        self.allocate(ram, addr, addr + PAGE, true).ok()?;
         let frame = self.translate(ram, addr, PAGE, 0)?;
         self.flip(ram, addr, frame, false)
     }
@@ -147,6 +149,7 @@ impl Sparse {
             None | Some(0) => GuestPage::Absent,
             Some(1) => GuestPage::Read,
             Some(3 | 7) => GuestPage::Write,
+            Some(5) => GuestPage::FileExec,
             _ => return Err(22),
         };
         let mut ranges = self.ranges;
@@ -161,6 +164,22 @@ impl Sparse {
             return Ok(());
         }
         let revoke = self.code.is_some_and(|(a, b)| a < end && start < b);
+        // An explicitly protected subrange uses mprotect for both
+        // transitions. A fault must never silently override RW or RX.
+        if revoke && matches!(prot, Some(3 | 5)) {
+            if !self.in_code(start) || !self.in_code(end - 1) { return Err(22); }
+            if !self.runs.iter().any(overlaps) {
+                if prot != Some(3) { return Err(ENOMEM); }
+                self.allocate(ram, start, end, false)?;
+            }
+            let run = self.runs.iter().find(|r| !r.auto_flip && r.contains(start) && end <= r.end)
+                .ok_or(ENOMEM)?;
+            for addr in (start..end).step_by(PAGE) {
+                self.flip(ram, addr, run.frame + (addr - run.start), prot == Some(5)).ok_or(ENOMEM)?;
+            }
+            return Ok(());
+        }
+        if prot == Some(5) { return Err(22); }
         if revoke && (self.code != Some((start, end)) || !matches!(prot, None | Some(0))) {
             return Err(22);
         }
@@ -169,7 +188,7 @@ impl Sparse {
         }
         if prot.is_some_and(|p| p != 0) {
             if !self.runs.iter().any(overlaps) {
-                self.allocate(ram, start, end)?;
+                self.allocate(ram, start, end, false)?;
             } else if !self.runs.iter().any(|r| r.contains(start) && end <= r.end) {
                 return Err(ENOMEM);
             }
@@ -421,5 +440,22 @@ fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
     assert_eq!(ept.permissions(frame + LINUX_END), 0);
     assert!(!RAM.sparse_page_fault(base, 6));
     assert!(!RAM.sparse_fetch(frame));
+    let base = RAM.reserve_address_space(START, size).unwrap();
+    let builtins = base + PAGE;
+    assert_eq!(RAM.change_anonymous(builtins, PAGE, Some(5)), Err(22));
+    RAM.change_anonymous(base, size, Some(7)).unwrap();
+    RAM.change_anonymous(builtins, PAGE, Some(3)).unwrap();
+    let code = RAM.11.wait(|s| s.translate(&RAM, builtins, PAGE, 2)).unwrap();
+    assert!(RAM.write(builtins, b"code"));
+    assert!(!RAM.sparse_fetch(code));
+    RAM.change_anonymous(builtins, PAGE, Some(5)).unwrap();
+    assert!(!RAM.sparse_page_fault(builtins, 7));
+    assert!(!RAM.write(builtins, b"patch"));
+    assert!(RAM.executable_address(builtins as u64));
+    ept.check_isolation(&RAM, Role::Linux);
+    RAM.change_anonymous(builtins, PAGE, Some(3)).unwrap();
+    assert!(!RAM.executable_address(builtins as u64));
+    assert!(RAM.write(builtins, b"patch"));
+    RAM.change_anonymous(base, size, None).unwrap();
     ept.check_isolation(&RAM, Role::Linux);
 }

@@ -675,7 +675,7 @@ impl Process {
                 gpr[0] = mapping.map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
                 return Some(true);
             }
-            10 if matches!(c, 0 | 3 | 7) => {
+            10 if matches!(c, 0 | 3 | 5 | 7) => {
                 match ram.change_anonymous(a as usize, b as usize, Some(c as u8)) {
                     Ok(()) => {
                         gpr[0] = 0;
