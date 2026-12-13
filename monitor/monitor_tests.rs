@@ -187,6 +187,7 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
     static RAM: Ram = Ram::new();
     let role = channel::Role::Kernel;
     let mut ept = Ept::new();
+    reserve_service_storage(&RAM);
     ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf"))).unwrap();
     let sp = RAM.start(role).1 as usize;
     assert_eq!(sp % 16, 8);
@@ -261,6 +262,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
     {
         let mut ept = Ept::new();
         assert_eq!(RAM[i].physical(0).unwrap() % PAGE as u64, 0);
+        if role == channel::Role::Kernel { reserve_service_storage(&RAM[i]); }
         let dma = ept.init(&RAM[i], role, images[i]).unwrap();
         for (dir, perms) in channel::Direction::ALL.into_iter().zip([
             [0, 1, 3, 0, 0],
@@ -583,7 +585,12 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         assert_eq!(dma != 0, role == channel::Role::Nic);
         let (base, bytes) = if role == channel::Role::Kernel {
             if channel::TEMP_BLOCK_BASE != DMA { assert_eq!(ept.permissions(DMA), 0); }
-            (channel::TEMP_BLOCK_BASE, core::mem::size_of::<files::temporary_file::Storage<{ files::TEMP_BLOCKS }>>())
+            if let Some(region) = provisioned_storage(option_env!("WORKLOAD_TMPFS_MIB")) {
+                assert_eq!(ept.permissions(channel::TEMP_BLOCK_BASE), 0);
+                region
+            } else {
+                (channel::TEMP_BLOCK_BASE, core::mem::size_of::<files::temporary_file::Storage<{ files::TEMP_BLOCKS }>>())
+            }
         } else { (DMA, dma) };
         for offset in (0..bytes).step_by(PAGE) {
             assert_eq!(ept.permissions(base + offset), 3);
@@ -1117,7 +1124,13 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
     assert_eq!(data, [7; 8]);
 }
 
-#[cfg(peer_image_test)]
+// The guest linker places explicit quotas above low memory. Each 4 KiB
+// data block also carries 16 bytes of allocation metadata.
+fn provisioned_storage(quota: Option<&str>) -> Option<(usize, usize)> {
+    let mib = quota.filter(|q| !q.is_empty())?.parse::<usize>().unwrap();
+    Some((4 << 20, mib * 256 * 4112))
+}
+
 fn reserve_service_storage(ram: &Ram) {
     let (_, quota) = ram.mailboxes().storage_budget();
     if let Some(quota) = quota.filter(|q| !q.is_empty()) {
@@ -1187,9 +1200,8 @@ fn peer_kernel_writable_segments_have_private_backing() {
     let temp = channel::TEMP_BLOCK_BASE;
     let mut starts = [temp; 2];
     for (i, quota) in [option_env!("WORKLOAD_TMPFS_MIB"), option_env!("PEER_TMPFS_MIB")].into_iter().enumerate() {
-        if let Some(mib) = quota.filter(|q| !q.is_empty()) {
-            let len = mib.parse::<usize>().unwrap() * 256 * 4112;
-            starts[i] = 4 << 20;
+        if let Some((base, len)) = provisioned_storage(quota) {
+            starts[i] = base;
             assert_eq!(tables[i].permissions(temp), 0);
             assert_eq!(tables[i].permissions(starts[i] + len - 1), 3);
             assert_eq!(tables[i].permissions(starts[i] + len), 0);

@@ -193,7 +193,7 @@ PYMOUNT
     fi
     set --
     if [ "$large_stack" = 1 ] && [ "$role" = kernel ]; then set -- "$@" --cfg kernel_index; fi
-    if [ "$storage_bytes" -gt 0 ]; then set -- --cfg large_tmpfs; fi
+    if [ "$storage_bytes" -gt 0 ]; then set -- "$@" --cfg large_tmpfs; fi
     if [ "${APP_FAULT_TEST:-0}" = 1 ]; then set -- "$@" --cfg app_fault_test; fi
     if [ "${LINUX_DIAGNOSTIC:-0}" = 1 ]; then set -- "$@" --cfg linux_diagnostic; fi
     # guest_layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.
