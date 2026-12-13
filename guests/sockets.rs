@@ -1022,8 +1022,11 @@ impl<'a> Sockets<'a> {
                 let mut rights = [0; crate::link::channel::RIGHTS_LIMIT];
                 let room = if receive_message { ancillary.saturating_sub(overhead + 16) as usize / 4 } else { 0 };
                 let count = room.min(rights.len());
-                let (used, truncated) = self.events.take_rights(&mut self.files, packages, fd,
-                    receive_cloexec, &mut rights[..count]);
+                let (used, truncated) = if c == 0 && self.events.packet_options(fd).is_none() {
+                    (0, false)
+                } else {
+                    self.events.take_rights(&mut self.files, packages, fd, receive_cloexec, &mut rights[..count])
+                };
                 let n = self.events.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
                 copied = n.max(0) as usize;
                 // The local queue reserves space for this trailer.

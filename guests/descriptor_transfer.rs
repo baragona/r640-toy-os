@@ -102,7 +102,13 @@ impl Events<'_> {
         let Some(Object::LocalStream { peer: Some(to), delivery, .. }) =
             self.entry(fd).map(|d| &d.object) else { return -95; };
         let to = *to;
-        if *delivery == Delivery::Stream { return -95; }
+        if *delivery == Delivery::Stream {
+            // Keep one batch at the head of the byte queue. Backpressure
+            // avoids attaching it to bytes from an earlier plain write.
+            if input.is_empty() { return 0; }
+            if !matches!(self.objects[to].as_ref().map(|d| &d.object),
+                Some(Object::LocalStream { len: 0, .. })) { return -11; }
+        }
         if self.rights.packets[to].0[0].is_some() { return -11; }
         let mut batch = Batch::EMPTY;
         let held = batch.0.iter_mut().zip(rights.as_chunks::<4>().0).try_for_each(|(slot, bytes)| {
@@ -179,4 +185,32 @@ fn mixed_rights_preserve_order_offsets_and_unlinked_data() {
     assert_eq!(e.close(socket), 0);
     e.select_process(0).unwrap();
     assert_eq!(e.read(b, &mut buf), 0);
+}
+
+#[test]
+fn stream_rights_belong_to_the_first_byte_of_the_send() {
+    let mut e = Events::new();
+    let pool = crate::link::channel::PackageSlots::new();
+    let packages = pool.table(0).unwrap();
+    let mut files = Files::new();
+    let [tx, rx] = e.socket_pair(1).unwrap().map(|fd| fd as u64);
+    let [a, b] = e.socket_pair(1).unwrap();
+    let rights = a.to_le_bytes();
+    assert_eq!(e.write_from(tx, b"a", 1), 1);
+    assert_eq!(e.send_rights(&mut files, packages, tx, b"bc", 1, &rights), -11);
+    let mut received = [-1];
+    assert_eq!(e.take_rights(&mut files, packages, rx, false, &mut received), (0, false));
+    assert_eq!(e.read(rx, &mut [0]), 1);
+    assert_eq!(e.send_rights(&mut files, packages, tx, b"bc", 1, &rights), 2);
+    assert_eq!(e.close(a as u64), 0);
+    assert_eq!(e.take_rights(&mut files, packages, rx, true, &mut received), (1, false));
+    let mut byte = [0];
+    assert_eq!(e.read(rx, &mut byte), 1);
+    assert_eq!(byte, *b"b");
+    assert_eq!(e.take_rights(&mut files, packages, rx, true, &mut received), (0, false));
+    assert_eq!(e.read(rx, &mut byte), 1);
+    assert_eq!(byte, *b"c");
+    assert_eq!(e.write_from(received[0] as u64, b"z", 1), 1);
+    assert_eq!(e.read(b as u64, &mut byte), 1);
+    assert_eq!(byte, *b"z");
 }
