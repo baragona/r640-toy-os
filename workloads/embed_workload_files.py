@@ -17,7 +17,8 @@ rows = []
 args = []
 environment = []
 # linux_compat/boot.rs EXEC_POINTERS is shared by argv and envp.
-EXEC_POINTERS = 64
+STRING_OFFSET = 1024
+EXEC_POINTERS = STRING_OFFSET // 8 - (3 + 14 * 2) - 2
 image_request = os.environ.get("IMAGE_LAUNCH_REQUEST")
 
 def needs_interpreter(path):
@@ -54,7 +55,7 @@ def stack_strings(items, extra_bytes=0):
     if len(items) > EXEC_POINTERS or any(b"\0" in item for item in items):
         raise ValueError("invalid container launch arguments")
     strings = b"".join(item + b"\0" for item in items)
-    if len(strings) + extra_bytes > 8192 - 1024:
+    if len(strings) + extra_bytes > 8192 - STRING_OFFSET:
         raise ValueError("container launch arguments exceed the initial stack")
     return strings
 

@@ -6,8 +6,12 @@ pub const SHELL: u64 = 1;
 pub const SQL_WRITER: u64 = 2;
 pub const SQL_RECOVERY: u64 = 3;
 pub const EXEC: u64 = 4;
-pub const EXEC_POINTERS: usize = 64;
 pub const STRING_OFFSET: usize = 1024;
+// argc, two terminators and fourteen auxiliary pairs precede the random seed.
+pub const STACK_FIXED_WORDS: usize = 3 + 14 * 2;
+pub const SEED_WORDS: usize = 2;
+pub const EXEC_POINTERS: usize =
+    STRING_OFFSET / size_of::<u64>() - STACK_FIXED_WORDS - SEED_WORDS;
 
 /// Read-only inputs consumed by the shim before it starts userspace.
 #[repr(C)]

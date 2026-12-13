@@ -277,7 +277,7 @@ fn manager_launch_copies_empty_arguments_and_rejects_invalid_vectors() {
     assert_eq!(args.counts, [3, 1]);
     assert_eq!(&args.offsets[..4], &[0, 5, 6, 11]);
     assert_eq!(&args.strings[..args.used], b"tool\0\0ping\0K=V\0/tool\0");
-    for header in [[0, 1], [64, 1]] {
+    for header in [[0, 1], [boot::EXEC_POINTERS as u8, 1]] {
         assert!(source.write(0, &header));
         assert_eq!(args.capture_launch(source, 0, b"/tool"), Err(7));
     }
@@ -294,6 +294,25 @@ fn script_exec_preserves_tail_and_environment_through_nested_headers() {
     assert_eq!(args.counts, [7, 1]);
     for (i, expected) in ["/tool", "a b", "/env", "bash", "/script", "", "last", "K=V"].iter().enumerate() {
         assert_eq!(args.strings[args.offsets[i]..].split(|&c| c == 0).next(), Some(expected.as_bytes()));
+    }
+}
+
+#[test]
+fn interpreter_prefix_shares_the_pointer_budget_with_the_environment() {
+    let files: [(&str, &[u8]); 2] = [("/script", b"#!/tool option\n"), ("/tool", b"\x7fELF")];
+    for envc in [79, 80] {
+        let mut packet = vec![14, envc];
+        for _ in 0..14 { packet.extend_from_slice(b"arg\0"); }
+        for _ in 0..envc { packet.extend_from_slice(b"K=V\0"); }
+        let mut args = Arguments::new();
+        args.capture_image_launch(&packet, b"/script").unwrap();
+        let result = args.executable(&["/script", "/tool"], &files, 0);
+        if envc == 79 {
+            assert_eq!(result.unwrap().0, 1);
+            assert_eq!(args.counts, [16, 79]);
+        } else {
+            assert_eq!(result, Err(7));
+        }
     }
 }
 

@@ -5,15 +5,13 @@ mod workload {
     include!(env!("WORKLOAD_FILES"));
 }
 
-const PADDING: usize = super::boot::STRING_OFFSET - (super::stack::STACK_WORDS + 2) * 8;
 const STRING_BYTES: usize = 8192 - super::boot::STRING_OFFSET;
 
 /// The initial two userspace stack pages, laid out before entering CPL3.
 #[repr(C)]
 pub struct InitialStack {
     header: [u64; super::stack::STACK_WORDS],
-    seed: [u64; 2],
-    reserved: [u8; PADDING],
+    seed: [u64; super::boot::SEED_WORDS],
     strings: [u8; STRING_BYTES],
 }
 const _: () = assert!(core::mem::size_of::<InitialStack>() == 8192);
@@ -200,7 +198,7 @@ pub fn prepare(
 #[test]
 fn auxiliary_vector_points_to_this_process_entropy() {
     let mut stack = InitialStack { header: [0; super::stack::STACK_WORDS], seed: [0; 2],
-        reserved: [0; PADDING], strings: [0; STRING_BYTES] };
+        strings: [0; STRING_BYTES] };
     let mut boot = super::boot::Boot { entropy: [0x1234, 0x5678], ..Default::default() };
     boot.header.0.copy_from_slice(&include_bytes!(env!("LINUX_HTTPD"))[..64]);
     stack.initialize(&boot).unwrap();

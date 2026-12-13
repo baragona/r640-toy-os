@@ -7,7 +7,7 @@ const AT_CLKTCK: u64 = 17;
 // argument count and argument pointers in the private shim boot page.
 pub const HEADER_WORDS: usize = 7;
 pub const BOOT_WORDS: usize = HEADER_WORDS + super::boot::EXEC_POINTERS;
-pub const STACK_WORDS: usize = super::boot::EXEC_POINTERS + 3 + 28; // argc, terminators and 14 auxiliary pairs
+pub const STACK_WORDS: usize = super::boot::EXEC_POINTERS + super::boot::STACK_FIXED_WORDS;
 
 pub fn initialize(out: &mut [u64; STACK_WORDS], boot: &[u64; BOOT_WORDS], filename: u64) -> Option<()> {
     let [phdr, phnum, interpreter, entry, random, envc, argc] = *boot.first_chunk::<HEADER_WORDS>()?;
