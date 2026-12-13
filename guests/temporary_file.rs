@@ -99,13 +99,13 @@ pub struct TemporaryFile {
     pub fifo: Option<usize>,
     pub write_lock_owner: Option<u8>,
     head: usize,
-    last_written: usize,
+    cursor: usize,
     length: usize,
     pub modified: [i64; 2],
 }
 impl TemporaryFile {
     pub const fn empty() -> Self {
-        Self { name: [0; 192], name_len: 0, mode: 0, fifo: None, write_lock_owner: None, head: NONE, last_written: NONE, length: 0, modified: [0; 2] }
+        Self { name: [0; 192], name_len: 0, mode: 0, fifo: None, write_lock_owner: None, head: NONE, cursor: NONE, length: 0, modified: [0; 2] }
     }
     pub fn create<const N: usize>(&mut self, pool: &mut Blocks<N>, name: &[u8], mode: u32) -> Result<(), i64> {
         if name.is_empty() || name.len() > self.name.len() { return Err(-36); }
@@ -130,7 +130,7 @@ impl TemporaryFile {
     }
     // Links are ordered by logical block number, so truncation drops a suffix.
     fn release_from<const N: usize>(&mut self, pool: &mut Blocks<N>, first: usize) {
-        self.last_written = NONE;
+        self.cursor = NONE;
         let mut index = self.head;
         let mut previous = NONE;
         while index != NONE && pool.data.links[index].logical.load(Relaxed) < first {
@@ -166,7 +166,7 @@ impl TemporaryFile {
                 }
                 source = pool.release(source);
             }
-            self.last_written = NONE;
+            self.cursor = NONE;
             self.head = first;
         }
         pool.pending[slot] = self.head..self.head + pages;
@@ -193,9 +193,25 @@ impl TemporaryFile {
         Ok(())
     }
     pub fn len(&self) -> usize { self.length }
-    pub fn read<const N: usize>(&self, pool: &Blocks<N>, offset: usize, out: &mut [u8]) -> usize {
+    // Return the first block at or after target, and its predecessor
+    // when insertion is needed. Truncation and remapping clear the cursor.
+    fn seek<const N: usize>(&self, pool: &Blocks<N>, target: usize) -> (usize, usize) {
+        let mut previous = NONE;
+        let mut current = if self.cursor != NONE && pool.data.links[self.cursor].logical.load(Relaxed) <= target {
+            self.cursor
+        } else {
+            self.head
+        };
+        while current != NONE && pool.data.links[current].logical.load(Relaxed) < target {
+            previous = current;
+            current = pool.data.links[current].next.load(Relaxed);
+        }
+        (previous, current)
+    }
+    pub fn read<const N: usize>(&mut self, pool: &Blocks<N>, offset: usize, out: &mut [u8]) -> usize {
         let count = self.length.saturating_sub(offset).min(out.len());
-        let mut index = self.head;
+        if count == 0 { return 0; }
+        let (_, mut index) = self.seek(pool, offset / BLOCK);
         let mut copied = 0;
         while copied < count {
             let pos = offset + copied;
@@ -205,6 +221,7 @@ impl TemporaryFile {
             let n = (BLOCK - within).min(count - copied);
             let dest = &mut out[copied..copied+n];
             if index != NONE && pool.data.links[index].logical.load(Relaxed) == logical {
+                self.cursor = index;
                 for (dst, src) in dest.iter_mut().zip(&pool.data.bytes[index][within..]) { *dst = src.load(Relaxed); }
             } else { dest.fill(0); }
             copied += n;
@@ -234,25 +251,7 @@ impl TemporaryFile {
         mut visit: impl FnMut(usize, &[AtomicU8; BLOCK])) -> Result<(), i64> {
         if self.head < Blocks::<N>::RESERVED && end > self.length { return Err(-16); }
         let range = start / BLOCK..end.div_ceil(BLOCK);
-        // Consecutive small writes often revisit the same block. Only skip
-        // a cached block when it strictly precedes the first requested one.
-        let mut previous = NONE;
-        let mut current = self.head;
-        if self.last_written != NONE {
-            let cached = &pool.data.links[self.last_written];
-            let logical = cached.logical.load(Relaxed);
-            if logical < range.start {
-                previous = self.last_written;
-                current = cached.next.load(Relaxed);
-            } else if logical == range.start {
-                // The first iteration reuses this block, so needs no predecessor.
-                current = self.last_written;
-            }
-        }
-        while current != NONE && pool.data.links[current].logical.load(Relaxed) < range.start {
-            previous = current;
-            current = pool.data.links[current].next.load(Relaxed);
-        }
+        let (mut previous, mut current) = self.seek(pool, range.start);
         let mut needed = range.len();
         let mut index = current;
         while index != NONE && pool.data.links[index].logical.load(Relaxed) < range.end {
@@ -271,7 +270,7 @@ impl TemporaryFile {
             previous = current;
             current = pool.data.links[current].next.load(Relaxed);
         }
-        self.last_written = previous;
+        self.cursor = previous;
         self.length = self.length.max(end);
         Ok(())
     }
@@ -382,4 +381,24 @@ fn mapped_file_bytes_are_separate_from_links_and_stay_pinned_after_close() {
     assert_eq!(file.map(&mut pool, 1, len, |i| i == 0), Err(-12));
     assert_eq!(file.map(&mut pool, 1, len, |_| false), Ok(0));
     assert_eq!(pool.data.bytes[0][0].load(Relaxed), 0);
+}
+
+#[test]
+fn read_cursor_handles_backward_seeks_and_sparse_insertion() {
+    let mut pool = Blocks::<4>::new(Box::new(Storage::empty()));
+    let mut file = TemporaryFile::empty();
+    for i in [0, 2, 3] {
+        file.write(&mut pool, i * BLOCK, &[i as u8 + 1]).unwrap();
+    }
+    let mut byte = [0];
+    for i in [0, 2, 3, 1, 0] {
+        assert_eq!(file.read(&pool, i * BLOCK, &mut byte), 1);
+        assert_eq!(byte, [if i == 1 { 0 } else { i as u8 + 1 }]);
+    }
+    file.write(&mut pool, BLOCK, &[2]).unwrap();
+    for i in 0..4 {
+        assert_eq!(file.read(&pool, i * BLOCK, &mut byte), 1);
+        assert_eq!(byte, [i as u8 + 1]);
+        assert_eq!(pool.data.links[file.cursor].logical.load(Relaxed), i);
+    }
 }
