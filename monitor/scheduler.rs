@@ -178,9 +178,13 @@ static KILL_PID: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
 static PROCESS_PARENTS: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; channel::WORKER_VMS];
 
-fn worker_parent(index: usize) -> Option<Role> {
+fn worker_parent_vm(index: usize) -> Option<usize> {
     let encoded = PROCESS_PARENTS[index].load(core::sync::atomic::Ordering::Acquire);
-    ROLES.get(encoded.checked_sub(1)?).copied()
+    encoded.checked_sub(1).filter(|&vm| vm < ROLES.len())
+}
+
+fn worker_parent(index: usize) -> Option<Role> {
+    worker_parent_vm(index).map(|vm| ROLES[vm])
 }
 
 fn signal_worker(caller: Role, pid: u64, signal: u64) -> i64 {
@@ -220,13 +224,8 @@ fn stop_worker_lanes(worker: usize) {
 
 // Preserve terminations when Passenger reuses a short-lived helper's VM slot.
 fn publish_worker_termination(worker: usize, status: super::threads::Termination) -> Option<()> {
-    let parent = match worker_parent(worker)? {
-        Role::PeerProcess => &PEER_THREADS,
-        Role::Linux => &THREADS,
-        Role::ExecChild => &RECOVERY_THREADS,
-        Role::Worker(index) => &WORKER_THREADS[index],
-        _ => &FORK_THREADS,
-    };
+    // Several process VMs can have the same role but distinct wait queues.
+    let parent = thread_group(worker_parent_vm(worker)?);
     parent.wait(|group| {
         KILL_PID[worker].store(0, core::sync::atomic::Ordering::Release);
         let pid = RAM[ORIGINAL_VMS + worker].mailboxes().socket_endpoint(channel::worker_mailbox(worker))?.socket_control().fork_generation
