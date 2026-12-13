@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 const DUP3: u64 = 292;
-const O_CLOEXEC: u32 = 0x80000;
 const MSG_NOSIGNAL: u64 = 0x4000;
 const MSG_MORE: u64 = 0x8000;
 const MAP_FIXED: u64 = 0x10;
@@ -192,18 +191,15 @@ fn canonical_call(gpr: &[u64; 15], op: u64, layout: Arguments) -> (u64, u64, u64
             if gpr[7] == 0 && gpr[8] == 0 && d & !flags == 0 { (op, a, b, c, d) }
             else { (nr, a, b, c, d) }
         }
-        EpollSize if a as i32 > 0 => (op, 0, 0, 0, 0),
+        EpollSize => (op, 0, a, 1, 0), // legacy size hint present
         SignalMask => (op, a, b, c, gpr[7]),
         Statx => (op, a, b, gpr[7], c & 0x1100),
         AtPath => (op, AT_FDCWD, a, b, 0),
         RemoveDirectory => (op, AT_FDCWD, a, 0x200, 0),
         AtPathFlags => (op, AT_FDCWD, a, b, c),
-        Pipe => (op, a, 0, 0, 0),
-        Dup => (op, a, b, 0, 0),
-        DupFlags if a as u32 != b as u32 && c as u32 & !O_CLOEXEC == 0 =>
-            (op, u64::from(a as u32), u64::from(b as u32), 0, u64::from(c as u32)),
-        // Preserve invalid variants for EINVAL before IPC.
-        EpollSize | DupFlags => (nr, a, b, c, d),
+        One => (op, a, 0, 0, 0),
+        Two => (op, a, b, 0, 0),
+        DupFlags => (op, u64::from(a as u32), u64::from(b as u32), 0, DUP_DISTINCT | u64::from(c as u32)),
         Owner => (op, 0, a, c, b),
         PathMode => (op, 0, a, 0, b),
         Path => (op, 0, a, 0, 0),
@@ -350,7 +346,6 @@ pub struct Process {
     file_table: usize,
     // A blocked syscall yields to the other guests, including on one CPU.
     pending: Option<Reply>,
-    socket_io: bool,
 }
 fn now_ms() -> u64 {
     crate::ticks::clock(1).map_or(0, |(s, n)| s * 1000 + n / 1_000_000)
@@ -365,7 +360,6 @@ impl Process {
             slot,
             file_table: slot,
             pending: None,
-            socket_io: false,
         }
     }
     pub fn child(&self, slot: usize) -> Self {
@@ -411,9 +405,11 @@ impl Process {
     }
 
     pub fn needs_clock(&self) -> bool {
-        self.pending.is_some_and(|expected| self.socket_io || matches!(
-            expected,
-            Reply::Connect | Reply::Poll { .. } | Reply::Buffer { layout: Output::Events, .. } | Reply::Select { .. }
+        // Any descriptor can alias a stream. Let the service decide whether
+        // the operation actually needs a timer, including after dup or fork.
+        matches!(self.pending, Some(
+            Reply::Connect | Reply::Poll { .. } | Reply::Select { .. } | Reply::StreamMessage { .. }
+            | Reply::Buffer { layout: Output::Events | Output::Bytes | Output::WriteCount, .. }
         ))
     }
 
@@ -471,7 +467,6 @@ impl Process {
             slot.copy_from_slice(&arg.to_le_bytes());
         }
         if !self.mailboxes.socket_endpoint(self.slot)?.send(packet) { return Some(false); }
-        self.socket_io = matches!(args[0], READ | WRITE) && matches!(args[1], 3..=6);
         self.pending = Some(expected);
         Some(true)
     }
@@ -823,9 +818,10 @@ impl Process {
                     Ok(())
                 }).err()
             }
-            FALLOCATE if b != 0 => Some(95),
             FALLOCATE => {
-                args = [nr, a, c, option]; // fd, offset, length for mode zero
+                args = [nr, a, c, option]; // fd, offset, length
+                size += 4;
+                packet[HEADER..size].copy_from_slice(&(b as u32).to_le_bytes());
                 None
             }
             FLOCK | FCHMOD | FCHOWN | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
@@ -1019,13 +1015,7 @@ impl Process {
                     }
                 }
             }
-            DUP3 => Some(22),
             DUP2 => { args = [nr, a, b, option]; None }
-            EPOLL_CREATE => Some(22), // Nonpositive legacy size hint.
-            DUP | EPOLL_CREATE1 | EVENTFD2 => {
-                args = [nr, a, if nr == EVENTFD2 { b } else { 0 }, 0];
-                None
-            }
             EPOLL_CTL if !matches!(b, 1 | 3) => None,
             EPOLL_CTL if !ram.user_range(gpr[9] as usize, EPOLL_EVENT_BYTES, false) => Some(14),
             EPOLL_CTL => {
@@ -1054,11 +1044,7 @@ impl Process {
                     None
                 }
             }
-            SOCKET => None,
-            LISTEN | CLOSE | SHUTDOWN => {
-                args = [nr, a, if nr != CLOSE { b } else { 0 }, 0];
-                None
-            }
+            SOCKET | LISTEN | CLOSE | SHUTDOWN | DUP | EVENTFD2 | EPOLL_CREATE1 => None,
             ACCEPT if b == 0 => {
                 args = [ACCEPT, a, 0, option];
                 None
@@ -1175,13 +1161,25 @@ mod tests {
     }
 
     #[test]
+    fn stream_clock_follows_the_request_even_after_dup() {
+        static BANK: MailboxBank = MailboxBank::new();
+        let mut process = Process::with_mailboxes(0, &BANK);
+        assert!(!process.needs_clock());
+        let reply = Reply::buffer(Output::Bytes, 0, 1);
+        assert_eq!(process.publish([READ, 97, 0, 1], &mut [0; HEADER], reply), Some(true));
+        assert!(process.needs_clock());
+        let mut result = 0;
+        assert!(process.complete(&RAM, &mut result, Received::Invalid, &[]));
+        assert!(!process.needs_clock());
+    }
+
+    #[test]
     fn pending_syscall_waits_only_for_an_empty_mailbox() {
         let mut process = Process {
             mailboxes: &PRIMARY_MAILBOXES,
             slot: 0,
             file_table: 0,
             pending: Some(Reply::Scalar),
-            socket_io: false,
         };
         let mut result = 17;
         assert!(!process.complete(&RAM, &mut result, Received::Empty, &[]));
@@ -1238,7 +1236,6 @@ mod tests {
                 slot: 0,
                 file_table: 0,
                 pending: Some(expected),
-                socket_io: false,
             };
             let mut packet = [0xff; 16];
             packet[..8].copy_from_slice(&ret.to_le_bytes());
@@ -1763,7 +1760,13 @@ mod tests {
             regs[4] = target;
             regs[3] = flags;
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
-            assert_eq!(regs[0] as i64, -errno);
+            let mut call = [0; HEADER];
+            assert_eq!(kernel.receive(&mut call), Received::Message(HEADER));
+            assert_eq!(word(&call, 0), Some(DUP2));
+            assert_eq!(word(&call, 3), Some(DUP_DISTINCT | flags));
+            assert!(kernel.send(&(-i64::from(errno)).to_ne_bytes()));
+            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert_eq!(regs[0] as i64, -i64::from(errno));
             assert!(process.pending.is_none());
         }
         MAPPED.write(dst, &[0; 4]);
@@ -1802,11 +1805,11 @@ mod tests {
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
                 0 | 1 | 3 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 54 | 233 | 72
-                | 73 | 74 | 75 | 77 | 79 | 91 | 93 | 95 | 217 | 280 | 285 | 288 | 290 | 291 | 292 | 327 | 328 => {
+                | 73 | 74 | 75 | 77 | 79 | 91 | 93 | 95 | EPOLL_CREATE | 217 | 280 | 285 | 288 | 290 | 291 | 292 | 327 | 328 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
-                        Received::Message(HEADER + match nr { 49 => 16, 280 => 32, _ => 0 })
+                        Received::Message(HEADER + match nr { 49 => 16, 280 => 32, 285 => 4, _ => 0 })
                     );
                     assert_eq!(
                         word(&wire, 0),
@@ -1816,13 +1819,14 @@ mod tests {
                             327 => 17,
                             328 => 18,
                             288 => 43,
+                            EPOLL_CREATE => EPOLL_CREATE1,
                             292 => 33,
                             270 => 23,
                             271 => 7,
                             n => n,
                         })
                     );
-                    if matches!(nr, 33 | 292) { assert_eq!(word(&wire, 3), Some(if nr == 292 { 0x80000 } else { 0 })); }
+                    if matches!(nr, 33 | 292) { assert_eq!(word(&wire, 3), Some(if nr == 292 { DUP_DISTINCT | 0x80000 } else { 0 })); }
                     if nr == 53 {
                         assert_eq!(word(&wire, 1), Some(1));
                         assert_eq!(word(&wire, 2), Some(1));
@@ -1855,7 +1859,7 @@ mod tests {
                         2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 84 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
-                        7 | 9 | 10 | 11 | 42 | EPOLL_CREATE | 232 | 281 => assert!(alive && regs[0] as i64 == -22),
+                        7 | 9 | 10 | 11 | 42 | 232 | 281 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
                         100 => assert!(alive && regs[0] == 100),

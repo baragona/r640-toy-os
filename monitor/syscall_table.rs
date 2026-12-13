@@ -6,8 +6,8 @@ pub enum Route { Shim, Concurrent, Exclusive }
 
 #[derive(Clone, Copy)]
 pub(super) enum Arguments {
-    Direct, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathFlags, RemoveDirectory,
-    Pipe, Dup, DupFlags, Owner, PathMode, Path, Statx, Task,
+    Direct, One, Two, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathFlags, RemoveDirectory,
+    DupFlags, Owner, PathMode, Path, Statx, Task,
 }
 
 // Scheduling applies to the original number, even when two ABI variants
@@ -35,7 +35,8 @@ static CALLS: [Option<Spec>; COUNT] = {
     register!(Shim, Direct, TIME, GETTIMEOFDAY, CLOCK_GETTIME, CLOCK_GETRES, RT_SIGACTION,
         RT_SIGPROCMASK, GETPID, GETPPID, GETTID, SET_TID_ADDRESS, GETUID, GETGID,
         GETEUID, GETEGID, GETGROUPS, SETRESUID, SETRESGID, CAPSET, PRCTL);
-    register!(Concurrent, Direct, READ, WRITE, WRITEV, POLL, EPOLL_CTL, EPOLL_CREATE1);
+    register!(Concurrent, Direct, READ, WRITE, WRITEV, POLL, EPOLL_CTL);
+    register!(Concurrent, One, EPOLL_CREATE1);
     register!(Concurrent, ConnectedIo, SENDTO => WRITE, RECVFROM => READ);
     register!(Concurrent, SignalMask, EPOLL_PWAIT);
 
@@ -45,17 +46,17 @@ static CALLS: [Option<Spec>; COUNT] = {
         GETCPU, SCHED_GETAFFINITY);
     register!(Exclusive, Task, 247 => 61, 435 => 56); // waitid, clone3
 
-    register!(Exclusive, Direct, CLOSE, LSEEK, IOCTL, FCNTL, DUP, PREAD, PWRITE, READV,
-        SELECT, 270, PPOLL, SOCKET, CONNECT, SENDMSG, RECVMSG, SHUTDOWN, BIND, LISTEN,
-        SOCKETPAIR, SETSOCKOPT, GETSOCKOPT, UNAME, FLOCK, FSYNC, FDATASYNC, FTRUNCATE,
-        GETCWD, RENAME, FCHMOD, FCHOWN, UMASK, GETDENTS64, OPENAT, MKNODAT, NEWFSTATAT,
-        UNLINKAT, UTIMENSAT, FALLOCATE, EVENTFD2, PIPE2, PRLIMIT64, FACCESSAT2, 5,
+    register!(Exclusive, Direct, IOCTL, FCNTL, PREAD, PWRITE, READV,
+        SELECT, 270, PPOLL, CONNECT, SENDMSG, RECVMSG, BIND,
+        SOCKETPAIR, SETSOCKOPT, GETSOCKOPT, UNAME,
+        GETCWD, RENAME, GETDENTS64, OPENAT, MKNODAT, NEWFSTATAT,
+        UNLINKAT, UTIMENSAT, FALLOCATE, PIPE2, PRLIMIT64, FACCESSAT2, 5,
         ACCEPT4 => ACCEPT, 327 => READV, 328 => WRITEV);
-    register!(Exclusive, Three, ACCEPT, GETSOCKNAME, GETPEERNAME, EPOLL_WAIT => EPOLL_PWAIT);
+    register!(Exclusive, Three, SOCKET, LSEEK, FCHOWN, ACCEPT, GETSOCKNAME, GETPEERNAME, EPOLL_WAIT => EPOLL_PWAIT);
     register!(Exclusive, EpollSize, EPOLL_CREATE => EPOLL_CREATE1);
-    register!(Exclusive, Dup, DUP2);
+    register!(Exclusive, Two, DUP2, EVENTFD2, LISTEN, SHUTDOWN, FLOCK, FCHMOD, FTRUNCATE);
     register!(Exclusive, DupFlags, DUP3 => DUP2);
-    register!(Exclusive, Pipe, 22 => PIPE2);
+    register!(Exclusive, One, CLOSE, DUP, FSYNC, FDATASYNC, UMASK, 22 => PIPE2);
     register!(Exclusive, Owner, CHOWN, LCHOWN => CHOWN);
     register!(Exclusive, PathMode, MKDIR, CHMOD);
     register!(Exclusive, Path, READLINK, UNLINK, CHDIR);

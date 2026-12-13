@@ -803,6 +803,8 @@ impl<'a> Sockets<'a> {
         }
         let p = &self.call[..self.call_len];
         let (nr, fd, b, c) = (word(p, 0)?, word(p, 1)?, word(p, 2)?, word(p, 3)?);
+        let distinct = nr == DUP2 && c & DUP_DISTINCT != 0;
+        let c = if distinct { c & !DUP_DISTINCT } else { c };
         let receive_message = nr == RECVMSG;
         let ancillary = b >> 32;
         let receive_cloexec = b & MSG_CMSG_CLOEXEC != 0;
@@ -920,6 +922,9 @@ impl<'a> Sockets<'a> {
         };
         let result: i64 = match nr {
             _ if continuation && !self.files.regular_tmpfs_handle(fd) => -9,
+            DUP2 if c & !SOCK_CLOEXEC != 0 || (fd == b && (distinct || c != 0)) => -22,
+            EPOLL_CREATE1 if c != 0 && b as i32 <= 0 => -22,
+            FALLOCATE if body != [0; 4] => -95,
             ACCEPT if c & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 => -22,
             EPOLL_CTL if !matches!(b, 1..=3) => -22,
             SETSOCKOPT if body.len() != 4 => -92,
@@ -996,7 +1001,6 @@ impl<'a> Sockets<'a> {
                 if fd == listener_fd && !outbound && !extra && !owns_listener && !is_local && pipe_inode.is_none() => -9,
             CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,
             NEWFSTATAT if closed && body.is_empty() && c == 0x1000 => -9,
-            DUP2 if c & !SOCK_CLOEXEC != 0 || (fd == b && c != 0) => -22,
             DUP2 if !closed && fd == b && fd < 3 => fd as i64,
             DUP2 if !shell && b >= crate::events::SOCKET_END && packages.lookup(fd).is_some() => {
                 if fd == b { fd as i64 } else {

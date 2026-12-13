@@ -9,6 +9,9 @@ pub const READLINK: u64 = 89;
 pub const LSEEK: u64 = 8;
 pub const DUP: u64 = 32;
 pub const DUP2: u64 = 33;
+// The low 32 bits carry Linux flags. dup3 requires distinct descriptors
+// even when those flags are zero.
+pub const DUP_DISTINCT: u64 = 1 << 32;
 pub const CLOSE: u64 = 3;
 pub const FCNTL: u64 = 72;
 pub const IOCTL: u64 = 16;

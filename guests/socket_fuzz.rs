@@ -1417,6 +1417,9 @@ fn socket_packets_and_ethernet_frames() {
     }
     if link::channel::PREFORK {
         for (call, errno) in [
+            ([abi::DUP2, 3, 3, abi::DUP_DISTINCT], -22),
+            ([abi::DUP2, 3, 2, abi::DUP_DISTINCT | 1], -22),
+            ([abi::EPOLL_CREATE1, 0, 0, 1], -22),
             ([abi::ACCEPT, 0, 0, 1], -22),
             ([abi::EPOLL_CTL, 0, 4, 0], -22),
             ([abi::SETSOCKOPT, 0, 1, 2], -92),
@@ -1425,6 +1428,7 @@ fn socket_packets_and_ethernet_frames() {
         ] {
             assert_eq!(request(&mut service, 0, call, &[]).0, errno);
         }
+        assert_eq!(request(&mut service, 0, [abi::FALLOCATE, 0, 0, 10], &1u32.to_le_bytes()).0, -95);
         console_duplicates_belong_to_each_process(&mut service);
         pipe_can_replace_closed_stderr(&mut service);
         local_listener_round_trip(&mut service);
