@@ -488,6 +488,12 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             RAM[i].read_only(floor, PAGE).unwrap();
             assert!(!RAM[i].user_range(floor, 1, true));
             assert_eq!(entry(memory::guest_pte_address(floor)) & 7, 5);
+            assert!(RAM[i].change_anonymous(floor, 2 * PAGE, Some(3)).is_err());
+            assert!(!RAM[i].user_range(floor, PAGE, true));
+            RAM[i].change_anonymous(floor, 8, Some(3)).unwrap();
+            RAM[i].change_anonymous(floor, 12, Some(3)).unwrap();
+            assert!(RAM[i].user_range(floor, PAGE, true));
+            assert_eq!(entry(memory::guest_pte_address(floor)) & 7, 7);
             assert_eq!(RAM[i].program_break(usize::MAX), floor + PAGE);
             assert_eq!(RAM[i].program_break(floor), floor);
             assert!(!RAM[i].user_range(floor, 1, false));

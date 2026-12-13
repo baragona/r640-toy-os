@@ -764,7 +764,7 @@ impl Ram {
         for addr in pages {
             let index = addr / PAGE;
             let flags = self.1[index].load(Relaxed);
-            let perms = if flags & sparse_pages::HIDDEN != 0 { 0 } else { flags & !(ANONYMOUS | CALLBACK_STAGING | IMMUTABLE) };
+            let perms = if flags & sparse_pages::HIDDEN != 0 { 0 } else { flags & !(ANONYMOUS | CALLBACK_STAGING | IMMUTABLE | RESTORABLE) };
             let file_exec = flags == (ANONYMOUS | EXEC as u8 | READ as u8) || flags == sparse_pages::PUBLISHED;
             let pte = match perms {
                 0 => GuestPage::Absent,
@@ -1061,6 +1061,15 @@ impl Ram {
             return Err(12);
         }
         let pages = (addr..end).step_by(PAGE);
+        if !zero && prot == Some(3) && pages.clone().all(|p|
+            self.1[p / PAGE].load(Relaxed) & !(WRITE as u8) == (RESTORABLE | READ as u8))
+        {
+            for page in pages {
+                self.word(guest_pte_address(page), GuestPage::Write.encode(page));
+                self.1[page / PAGE].fetch_or(WRITE as u8, Relaxed);
+            }
+            return Ok(());
+        }
         if !pages
             .clone()
             .all(|p| self.1[p / PAGE].load(Relaxed) & ANONYMOUS != 0)
@@ -1089,7 +1098,7 @@ impl Ram {
         }
         Ok(())
     }
-    // Only permission removal is supported. Validate every page before
+    // Remember the original write grant on private data only. Validate before
     // changing any PTE. The read-only paging structures are monitor-owned.
     pub fn read_only(&self, addr: usize, len: usize) -> Result<(), i32> {
         if addr >= sparse_pages::START { return self.change_anonymous(addr, len, Some(1)); }
@@ -1111,7 +1120,11 @@ impl Ram {
         }
         for page in pages {
             self.word(guest_pte_address(page), GuestPage::Read.encode(page));
-            self.1[page / PAGE].fetch_and(!(WRITE as u8), Relaxed);
+            let flags = &self.1[page / PAGE];
+            let old = flags.fetch_and(!(WRITE as u8), Relaxed);
+            if page >= HIGH_BASE && old == (READ | WRITE) as u8 {
+                flags.fetch_or(RESTORABLE, Relaxed);
+            }
         }
         Ok(())
     }
@@ -1199,6 +1212,7 @@ pub struct Ept {
     #[cfg(test)]
     shared_bank: Option<&'static shared_mappings::Mappings>,
 }
+const RESTORABLE: u8 = 128; // Private writable data temporarily made read-only.
 const IMMUTABLE: u8 = 64; // Only on anonymous-backed package mappings.
 const CALLBACK_STAGING: u8 = 16;
 const ANONYMOUS: u8 = 8; // Software ownership bit, never copied into an EPT entry.
