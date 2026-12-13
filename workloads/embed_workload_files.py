@@ -16,6 +16,10 @@ manifest = root / "files.list"
 rows = []
 args = []
 environment = []
+# linux_compat/boot.rs EXEC_POINTERS is shared by argv and envp.
+EXEC_POINTERS = 64
+image_request = os.environ.get("IMAGE_LAUNCH_REQUEST")
+
 def needs_interpreter(path):
     if not path.is_file():
         return False
@@ -27,17 +31,17 @@ def needs_interpreter(path):
     return any(struct.unpack_from("<I", elf, offset + i * stride)[0] == 3 for i in range(count))
 
 
-if os.environ.get("IMAGE_LAUNCH_REQUEST") or needs_interpreter(program) or os.environ.get("LINUX_EXEC_CHILD"):
+if image_request or needs_interpreter(program) or os.environ.get("LINUX_EXEC_CHILD"):
     arguments = root / (program.name + ".argv")
     if arguments.exists():
         args = arguments.read_bytes().splitlines()
-        if len(args) > 16 or any(b"\0" in arg for arg in args):
+        if (not image_request and len(args) > 16) or any(b"\0" in arg for arg in args):
             raise ValueError("invalid workload arguments")
     envfile = root / (program.name + ".env")
     if envfile.exists():
         environment = envfile.read_bytes().splitlines()
         names = [item.partition(b"=")[0] for item in environment]
-        if (len(environment) + len(args) > 21 or len(names) != len(set(names))
+        if ((not image_request and len(environment) + len(args) > 21) or len(names) != len(set(names))
                 or any(not key or b"=" not in item or b"\0" in item
                        for key, item in zip(names, environment))):
             raise ValueError("invalid workload environment")
@@ -48,7 +52,7 @@ if os.environ.get("IMAGE_LAUNCH_REQUEST") or needs_interpreter(program) or os.en
         rows.append((guest, str(root / source)))
 def launch_request(command, environment, executable):
     items = command + environment
-    if not command or not command[0] or len(items) > 64 or any(b"\0" in item for item in items):
+    if not command or not command[0] or len(items) > EXEC_POINTERS or any(b"\0" in item for item in items):
         raise ValueError("invalid container launch arguments")
     strings = b"".join(item + b"\0" for item in items)
     if len(strings) + len(executable.encode()) + 1 > 8192 - 1024:
@@ -69,7 +73,6 @@ if request_path:
 
 # The manager starts a peer from its own image configuration. Keep this
 # independent of the health-check command in the primary container.
-image_request = os.environ.get("IMAGE_LAUNCH_REQUEST")
 executable_path = b""
 launch_packet = b""
 if image_request:
