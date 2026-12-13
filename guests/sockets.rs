@@ -920,6 +920,11 @@ impl<'a> Sockets<'a> {
         };
         let result: i64 = match nr {
             _ if continuation && !self.files.regular_tmpfs_handle(fd) => -9,
+            ACCEPT if c & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 => -22,
+            EPOLL_CTL if !matches!(b, 1..=3) => -22,
+            SETSOCKOPT if body.len() != 4 => -92,
+            FACCESSAT2 if c & !7 != 0 => -22,
+            FACCESSAT2 if b & !0x200 != 0 => -38,
             _ if too_long => -36,
             MKNODAT => self.files.make_fifo(fd, body, c as u32),
             OPENAT if self.fifo_open[self.slot].is_some() => {
@@ -1183,7 +1188,7 @@ impl<'a> Sockets<'a> {
                 3 => (2 | SOCK_NONBLOCK) as i64,
                 _ => -22,
             },
-            SETSOCKOPT if b == SOL_SOCKET && c == SO_PASSCRED && body.len() == 4 =>
+            SETSOCKOPT if b == SOL_SOCKET && c == SO_PASSCRED =>
                 self.events.set_passcred(fd, body != [0;4]),
             GETSOCKOPT if b == SOL_SOCKET && c == SO_PASSCRED && body.is_empty() => {
                 if let Some((enabled, _)) = self.events.packet_options(fd) {
@@ -1406,13 +1411,12 @@ impl<'a> Sockets<'a> {
                 if fd == listener_fd
                     && self.listener != Listener::Closed
                     && b == SOL_SOCKET
-                    && c == SO_REUSEADDR
-                    && body.len() == 4 =>
+                    && c == SO_REUSEADDR =>
             {
                 0
             } // SO_REUSEADDR on the sole listener
             // Each successful stream write emits a segment immediately.
-            SETSOCKOPT if b == IPPROTO_TCP && c == TCP_NODELAY && body.len() == 4
+            SETSOCKOPT if b == IPPROTO_TCP && c == TCP_NODELAY
                 && (self.events.private_port(fd).is_some() || fd == listener_fd && self.listener != Listener::Closed ||
                     self.streams.get(index).is_some_and(|s| s.client.is_some() && self.descriptors[process].owns(index))) => 0,
             SETSOCKOPT if matches!((b, c), (SOL_SOCKET, SO_REUSEADDR) | (IPPROTO_TCP, TCP_NODELAY)) => -9,

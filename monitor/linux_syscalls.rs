@@ -817,15 +817,7 @@ impl Process {
                     }).err()
                 } else { None }
             }
-            FCNTL => {
-                // Getter and unsupported commands have no argument buffer.
-                args[3] = if matches!(b, 0 | 2 | 4 | F_SETOWN | 1030) {
-                    c as u32 as u64
-                } else {
-                    0
-                };
-                None
-            }
+            FCNTL => { args[3] = u64::from(c as u32); None }
             12 => {
                 gpr[0] = ram.program_break(a as usize) as u64;
                 return Some(true);
@@ -884,8 +876,6 @@ impl Process {
                     Ok(())
                 }).err()
             }
-            FACCESSAT2 if c & !7 != 0 => Some(22),
-            FACCESSAT2 if option & !0x200 != 0 => Some(38),
             OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | READLINK | MKDIR | CHMOD | CHOWN | UNLINK | CHDIR => {
                 let extended = gpr[0] == 332;
                 if extended && (gpr[3] & !0x1900 != 0 || gpr[9] & 0x80000000 != 0) {
@@ -897,7 +887,7 @@ impl Process {
                         Err(errno) => Some(errno),
                         Ok(len) => {
                             size = HEADER + len - 1;
-                            args[2] = if nr == CHOWN { option } else if matches!(nr, OPENAT | MKDIR | CHMOD) { option & 0o777 } else { 0 };
+                            args[2] = if matches!(nr, CHOWN | FACCESSAT2) { option } else if matches!(nr, OPENAT | MKDIR | CHMOD) { option & 0o777 } else { 0 };
                             if nr == NEWFSTATAT {
                                 args[2] = u64::from(threads);
                                 args[3] = option;
@@ -1004,17 +994,15 @@ impl Process {
                     None
                 }
             }
-            SETSOCKOPT if gpr[7] == 4 => {
-                let ptr = gpr[9] as usize;
-                if !ram.user_range(ptr, 4, false) {
-                    Some(14)
-                } else {
-                    ram.read(ptr, &mut packet[HEADER..HEADER + 4]);
-                    size += 4;
-                    None
+            SETSOCKOPT => {
+                // Oversized options carry no payload. The service rejects
+                // truncated input before interpreting an option.
+                let len = gpr[7] as u32 as usize;
+                if len == 0 || len > LIMIT { None } else {
+                    size += len;
+                    copy_in(ram, gpr[9] as usize, &mut packet[HEADER..size]).err()
                 }
             }
-            SETSOCKOPT => Some(92),
             READV | WRITEV if matches!(gpr[0], 327 | 328) && gpr[8] != 0 => Some(95),
             READV | WRITEV if matches!(gpr[0], 327 | 328) && (option as i64) < -1 => Some(22),
             READV | WRITEV | SENDMSG | RECVMSG => {
@@ -1078,8 +1066,7 @@ impl Process {
                 args = [nr, a, if nr == EVENTFD2 { b } else { 0 }, 0];
                 None
             }
-            EPOLL_CTL if !matches!(b, 1..=3) => Some(22),
-            EPOLL_CTL if b == 2 => None,
+            EPOLL_CTL if !matches!(b, 1 | 3) => None,
             EPOLL_CTL if !ram.user_range(gpr[9] as usize, EPOLL_EVENT_BYTES, false) => Some(14),
             EPOLL_CTL => {
                 size += EPOLL_EVENT_BYTES;
@@ -1112,7 +1099,6 @@ impl Process {
                 args = [nr, a, if nr != CLOSE { b } else { 0 }, 0];
                 None
             }
-            ACCEPT if option & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 => Some(22),
             ACCEPT if b == 0 => {
                 args = [ACCEPT, a, 0, option];
                 None
@@ -1855,7 +1841,7 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 72
+                0 | 1 | 3 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 54 | 233 | 72
                 | 73 | 74 | 75 | 77 | 79 | 91 | 93 | 95 | 217 | 280 | 285 | 288 | 290 | 291 | 292 | 327 | 328 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
@@ -1909,8 +1895,7 @@ mod tests {
                         2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 84 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
-                        54 => assert!(alive && regs[0] as i64 == -92),
-                        7 | 9 | 10 | 11 | 42 | EPOLL_CREATE | 232 | 233 | 281 => assert!(alive && regs[0] as i64 == -22),
+                        7 | 9 | 10 | 11 | 42 | EPOLL_CREATE | 232 | 281 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
                         100 => assert!(alive && regs[0] == 100),

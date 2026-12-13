@@ -1416,6 +1416,15 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], path.as_bytes()).0, 0);
     }
     if link::channel::PREFORK {
+        for (call, errno) in [
+            ([abi::ACCEPT, 0, 0, 1], -22),
+            ([abi::EPOLL_CTL, 0, 4, 0], -22),
+            ([abi::SETSOCKOPT, 0, 1, 2], -92),
+            ([abi::FACCESSAT2, 0, 0, 8], -22),
+            ([abi::FACCESSAT2, 0, 1, 0], -38),
+        ] {
+            assert_eq!(request(&mut service, 0, call, &[]).0, errno);
+        }
         console_duplicates_belong_to_each_process(&mut service);
         pipe_can_replace_closed_stderr(&mut service);
         local_listener_round_trip(&mut service);
