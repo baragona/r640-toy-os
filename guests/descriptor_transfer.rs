@@ -13,15 +13,27 @@ impl Batch {
     const EMPTY: Self = Self([None; RIGHTS_LIMIT]);
 }
 
+const WORD_BITS: usize = usize::BITS as usize;
+const WORDS: usize = OBJECTS.div_ceil(WORD_BITS);
+
 pub(super) struct Queues {
     packets: [Batch; OBJECTS],
-    discarded: u128,
+    discarded: [usize; WORDS],
 }
 impl Queues {
-    pub(super) const EMPTY: Self = Self { packets: [Batch::EMPTY; OBJECTS], discarded: 0 };
+    pub(super) const EMPTY: Self = Self { packets: [Batch::EMPTY; OBJECTS], discarded: [0; WORDS] };
 
     pub(super) fn discard(&mut self, index: usize) {
-        if self.packets[index].0[0].is_some() { self.discarded |= 1 << index; }
+        if self.packets[index].0[0].is_some() {
+            self.discarded[index / WORD_BITS] |= 1 << (index % WORD_BITS);
+        }
+    }
+
+    fn pop_discarded(&mut self) -> Option<Batch> {
+        let (bank, bits) = self.discarded.iter_mut().enumerate().find(|(_, bits)| **bits != 0)?;
+        let index = bank * WORD_BITS + bits.trailing_zeros() as usize;
+        *bits &= *bits - 1;
+        Some(core::mem::replace(&mut self.packets[index], Batch::EMPTY))
     }
 }
 
@@ -88,10 +100,7 @@ impl Events<'_> {
     // Closing the last alias (including at exec) can discard a packet.
     // Drain before the next service request, while all three pools are available.
     pub fn discard_rights(&mut self, files: &mut Files, packages: PackageTable<'_>) {
-        while self.rights.discarded != 0 {
-            let i = self.rights.discarded.trailing_zeros() as usize;
-            self.rights.discarded &= self.rights.discarded - 1;
-            let batch = core::mem::replace(&mut self.rights.packets[i], Batch::EMPTY);
+        while let Some(batch) = self.rights.pop_discarded() {
             for right in batch.0.into_iter().flatten() { self.finish_right(files, packages, right, None); }
         }
     }
@@ -213,4 +222,19 @@ fn stream_rights_belong_to_the_first_byte_of_the_send() {
     assert_eq!(e.write_from(received[0] as u64, b"z", 1), 1);
     assert_eq!(e.read(b as u64, &mut byte), 1);
     assert_eq!(byte, *b"z");
+}
+
+#[test]
+fn discard_releases_every_queued_batch_once_across_the_object_pool() {
+    let mut queues = Queues::EMPTY;
+    for i in (0..OBJECTS).rev() {
+        queues.packets[i].0[0] = Some(Right::Socket(i as u8));
+        queues.discard(i);
+        queues.discard(i);
+    }
+    for i in 0..OBJECTS {
+        assert!(queues.pop_discarded().unwrap().0[0] == Some(Right::Socket(i as u8)));
+        assert!(queues.packets[i].0[0].is_none());
+    }
+    assert!(queues.pop_discarded().is_none());
 }

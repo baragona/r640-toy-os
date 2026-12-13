@@ -91,7 +91,7 @@ struct UnixName {
 }
 // Open descriptions are shared across processes. Descriptor numbers are local.
 // Pending descriptor transfers use one discard bit per description.
-const OBJECTS: usize = crate::link::channel::budget(option_env!("EVENT_OBJECTS"), N, u128::BITS as usize);
+const OBJECTS: usize = crate::link::channel::budget(option_env!("EVENT_OBJECTS"), N, u8::MAX as usize);
 const _: () = assert!(OBJECTS >= N && OBJECTS <= u8::MAX as usize);
 
 pub struct Events<'a> {
