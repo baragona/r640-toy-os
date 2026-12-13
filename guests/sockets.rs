@@ -111,6 +111,10 @@ enum Grant { First, Second, Loopback }
 // A standalone pair shares the first stream. With two upstreams the
 // primary listener instead uses the private kernel's unused app pages.
 const SEPARATE_LISTENER: bool = crate::net::LOOPBACK_SERVER && crate::link::channel::LOOPBACK_SERVICE;
+// An upstream connection keeps its descriptor while a new socket can
+// independently bind an ephemeral port inside the same service.
+const INDEPENDENT_DIALS: bool = SEPARATE_LISTENER
+    || (crate::events::PRIVATE_INET && !crate::net::SHARED_LOOPBACK);
 const INBOUND: Grant = if SEPARATE_LISTENER { Grant::Loopback } else { Grant::First };
 
 pub(super) const SECOND_STREAM_PORT: u16 = port(option_env!("SECOND_STREAM_PORT"), STREAM_PEER_PORT);
@@ -1295,14 +1299,14 @@ impl<'a> Sockets<'a> {
                 copied = 2 * count;
                 hits
             }
-            CONNECT if (fd == listener_fd && !owns_listener) || ((fd == DIAL_FD || extra) && !self.descriptors[process].owns(dial)) => -9,
+            CONNECT if (fd == listener_fd && !outbound && !extra && !owns_listener) || ((fd == DIAL_FD || extra) && !self.descriptors[process].owns(dial)) => -9,
             CONNECT
                 if ((fd == listener_fd && self.listener == Listener::Created) || ((fd == DIAL_FD || extra) && self.streams[dial].client == Some(0)))
                     && body.len() == 16
                     && body[..2] == [2, 0] => 'connect: {
                 let ip: [u8; 4] = body[4..8].try_into().ok()?;
                 let port = u16::from_be_bytes([body[2], body[3]]);
-                if crate::net::LOOPBACK_SERVER && ip == crate::net::LOOPBACK && port != LISTEN_PORT {
+                if crate::events::PRIVATE_INET && ip == crate::net::LOOPBACK && port != LISTEN_PORT {
                     break 'connect self.loopback_socket(process, fd, Some(port));
                 }
                 let route = [Grant::First, Grant::Second].into_iter()
@@ -1322,7 +1326,7 @@ impl<'a> Sockets<'a> {
                         break 'connect -101;
                     }
                 }
-                let dial = if SEPARATE_LISTENER && fd == listener_fd && self.streams[dial].client.is_some() {
+                let dial = if INDEPENDENT_DIALS && fd == listener_fd && self.streams[dial].client.is_some() {
                     let Some(i) = self.spare_dial() else { break 'connect -24; };
                     i
                 } else { dial };
@@ -1352,7 +1356,7 @@ impl<'a> Sockets<'a> {
                 if fd == listener_fd {
                     self.descriptors[process].streams[dial] = self.descriptors[process].listener;
                     self.streams[dial].nonblocking = self.listener_nonblocking;
-                    if SEPARATE_LISTENER && direct {
+                    if INDEPENDENT_DIALS && direct {
                         // Transfer the provisional descriptor to its stream. The
                         // published port remains available for a later bind.
                         self.streams[dial].fd = fd;
@@ -1490,8 +1494,7 @@ impl<'a> Sockets<'a> {
                     fd,
                     &mut self.reply[8..8 + count * EPOLL_EVENT_BYTES],
                     |target| {
-                        if target == listener_fd {
-                            if !owns_listener { return 0; }
+                        if target == listener_fd && owns_listener {
                             return if self.listener == Listener::Dialing { self.streams[DIAL_SLOT].readiness() } else { u32::from(available.is_some()) };
                         }
                         self.descriptors[process].stream(&self.streams, target).map_or(0, Stream::readiness)
@@ -1830,7 +1833,7 @@ impl<'a> Sockets<'a> {
             }
             BIND | LISTEN | ACCEPT if fd != listener_fd || self.listener == Listener::Closed => -9,
             BIND if self.listener != Listener::Created || c != 16 || body.len() != 16 => -22,
-            BIND if crate::net::LOOPBACK_SERVER && body[..8] == [2, 0, 0, 0, 127, 0, 0, 1] =>
+            BIND if crate::events::PRIVATE_INET && body[..8] == [2, 0, 0, 0, 127, 0, 0, 1] =>
                 self.loopback_socket(process, fd, None),
             BIND if body[..2] != [2, 0] || body[2..4] != LISTEN_PORT.to_be_bytes()
                 || !(body[4..8] == [0; 4] || !crate::net::LOOPBACK_SERVER && body[4..8] == crate::net::ADDRESS

@@ -25,7 +25,8 @@ const _: () = assert!(N >= 16 && N % 2 == 0);
 pub const FD_LIMIT: u64 = BASE + N as u64;
 // Reserve numbers for sockets that may become local listeners at bind.
 // Their descriptions still come from the same bounded object pool.
-const PRIVATE_INET: bool = matches!(option_env!("SHARED_LOOPBACK"), Some(s) if matches!(s.as_bytes(), b"1"))
+pub const PRIVATE_INET: bool = (crate::link::channel::CONTAINER_PROCESS
+    || matches!(option_env!("SHARED_LOOPBACK"), Some(s) if matches!(s.as_bytes(), b"1")))
     && !matches!(option_env!("LOOPBACK_CLIENT"), Some(s) if matches!(s.as_bytes(), b"1"));
 pub const SOCKET_END: u64 = FD_LIMIT + if PRIVATE_INET { 16 } else { 0 };
 

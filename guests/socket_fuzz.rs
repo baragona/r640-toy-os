@@ -531,7 +531,7 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
 
 // Private listeners must neither claim the published web port nor alias
 // each other. Exercise addresses and data through the actual socket ABI.
-fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
+fn exercise_private_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
     use abi::*;
     let mut listeners = Vec::new();
     let mut addresses = Vec::new();
@@ -563,6 +563,14 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
     assert_eq!(request(service, 0, [WRITE, accepted, 0, 2], b"ok").0, 2);
     assert_eq!(request(service, 0, [READ, client, 0, 2], &[]), (2, b"ok".to_vec()));
     for fd in [client, accepted] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
+    listeners
+}
+
+fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
+    use abi::*;
+    let listeners = exercise_private_listeners(service);
+    let mut any = [0; 16];
+    any[0] = 2;
     // A client may briefly probe for unread bytes before publishing its own listener.
     if let Some(ip) = net::SECOND_STREAM_PEER {
         let peer = link::channel::local_stream::Stream::new(&link::WEB_RESPONSE, &link::WEB_REQUEST);
@@ -714,6 +722,13 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
         assert_eq!(&local[4..8], &ip);
     }
     assert_eq!(request(service, 0, [GETPEERNAME, fd, 0, 0], &[]), (0, address.to_vec()));
+    // A live connection to a sibling must not consume the ability to
+    // create process-local listeners. Subsequent traffic still uses the peer.
+    if channel::CONTAINER_PROCESS && !net::LOOPBACK_CLIENT {
+        for local in exercise_private_listeners(service) {
+            assert_eq!(request(service, 0, [CLOSE, local, 0, 0], &[]).0, 0);
+        }
+    }
     let ep = request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
     let mut interest = [0; EPOLL_EVENT_BYTES];
     interest[..4].copy_from_slice(&1u32.to_ne_bytes());
