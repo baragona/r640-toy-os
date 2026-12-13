@@ -131,7 +131,9 @@ static RAM: [Ram; VM_COUNT] = {
     if channel::PEER_FORK {
         let mut vm = ORIGINAL_VMS;
         while vm < SECOND_PROCESS {
-            guests[vm] = match channel::worker_bank(vm - ORIGINAL_VMS) {
+            let worker = vm - ORIGINAL_VMS;
+            guests[vm] = match channel::worker_bank(worker) {
+                None if channel::primary_worker(worker) => Ram::new(),
                 Some(bank) => Ram::with_mailboxes(PROCESS_IMAGES[bank].files, memory::PROCESS_BANKS[bank]),
                 None => Ram::with_mailboxes(peer_image::FILES, &memory::PEER_MAILBOXES),
             };
@@ -343,6 +345,8 @@ const QUEUE_BASES: [usize; VM_COUNT + 1] = {
     bases
 };
 const POOL_SIZE: usize = channel::THREAD_POOL_MASK.count_ones() as usize;
+static PRIMARY_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::PRIMARY_HELPERS] =
+    [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::PRIMARY_HELPERS];
 static POOLED_PTHREADS: [super::lock::Lock<vmx::Cpu>; POOL_SIZE] =
     [const { super::lock::Lock::new(vmx::Cpu::new()) }; POOL_SIZE];
 static WORKER_TURNS: [core::sync::atomic::AtomicUsize; VCPUS] =
@@ -357,7 +361,7 @@ static SUBPROCESS_EXEC_GENERATION: core::sync::atomic::AtomicU32 = core::sync::a
 static SUBPROCESS_EXECUTABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 static PEER_EXEC_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static PEER_EXECUTABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
-static PEER_CHILD_EXECUTABLE: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
+static WORKER_EXECUTABLE: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicUsize::new(usize::MAX) }; channel::WORKER_VMS];
 static WORKER_EXEC_PID: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
@@ -553,6 +557,9 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                             let (index, tid) = group.pooled_helper(slot)?;
                             Some((slot, helpers.get(index)?, Some(tid), threads))
                         } else { Some((slot, helpers.get(slot - 1)?, None, threads)) }
+                    } else if matches!(ROLES[vm_index(id)], Role::Worker(w) if channel::primary_worker(w)) {
+                        let (index, tid) = group.pooled_helper(slot)?;
+                        Some((slot, PRIMARY_PTHREADS.get(index)?, Some(tid), threads))
                     } else if peer && !channel::PEER_FORK {
                         Some((slot, PEER_PTHREADS.get(slot - 1)?, None, threads))
                     } else if POOL_SIZE != 0 {
@@ -1100,6 +1107,20 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     } else if role == Role::SecondProcess {
         if argument != memory::boot::MAIN { return None; }
         IMAGES[LINUX_ID]
+    } else if matches!(role, Role::Worker(w) if channel::primary_worker(w)) {
+        let worker = i.checked_sub(ORIGINAL_VMS)?;
+        let inherited = match worker_parent(worker) {
+            Some(Role::Worker(parent)) => WORKER_EXECUTABLE[parent].load(Relaxed),
+            Some(Role::ExecChild) => SUBPROCESS_EXECUTABLE.load(Relaxed),
+            Some(Role::Linux) | None => usize::MAX,
+            _ => return None,
+        };
+        WORKER_EXECUTABLE[worker].store(inherited, Relaxed);
+        if let Some(path) = memory::workload::EXECUTABLES.get(inherited) {
+            RAM[i].image_files().iter().find(|(name, _)| name == path)?.1
+        } else if kind == 2 {
+            RAM[i].image_files().iter().find(|(name, _)| *name == channel::EXEC_CHILD_PATH)?.1
+        } else { IMAGES[LINUX_ID] }
     } else if channel::PEER_FORK && matches!(role, Role::Worker(_)) {
         let worker = i.checked_sub(ORIGINAL_VMS)?;
         let (programs, initial, leader) = match channel::worker_bank(worker) {
@@ -1110,11 +1131,11 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
             None => (peer_image::EXECUTABLES, peer_image::EXECUTABLE_PATH, &PEER_EXECUTABLE),
         };
         let inherited = match worker_parent(worker) {
-            Some(Role::Worker(parent)) => PEER_CHILD_EXECUTABLE[parent].load(Relaxed),
+            Some(Role::Worker(parent)) => WORKER_EXECUTABLE[parent].load(Relaxed),
             Some(Role::PeerProcess | Role::SecondProcess) | None => leader.load(Relaxed),
             _ => return None,
         };
-        PEER_CHILD_EXECUTABLE[worker].store(inherited, Relaxed);
+        WORKER_EXECUTABLE[worker].store(inherited, Relaxed);
         let path = programs.get(inherited).map(|s| s.as_bytes()).unwrap_or(initial);
         RAM[i].image_files().iter().find(|(name, _)| name.as_bytes() == path)?.1
     } else if kind == 1 { IMAGES[i.min(LINUX_ID)] } else {
@@ -1542,12 +1563,14 @@ fn step(
                         let image = image?;
                         Some((&image.executable, &image.exec_pid, 0))
                     }
-                    Role::Worker(worker) if channel::PEER_FORK => Some((&PEER_CHILD_EXECUTABLE[worker], &WORKER_EXEC_PID[worker], channel::worker_mailbox(channel::local_worker(worker)))),
+                    Role::Worker(worker) if channel::PEER_FORK => Some((&WORKER_EXECUTABLE[worker], &WORKER_EXEC_PID[worker], channel::worker_mailbox(channel::local_worker(worker)))),
                     _ => None,
                 };
                 let (grants, initial) = match image {
                     Some(image) => (image.programs, image.launch.map_or(&[][..], |entry| entry.1)),
                     None if role == Role::ExecChild => (memory::workload::EXECUTABLES, channel::EXEC_CHILD_PATH.as_bytes()),
+                    None if matches!(role, Role::Worker(w) if channel::primary_worker(w)) =>
+                        (memory::workload::EXECUTABLES, memory::workload::EXECUTABLE_PATH),
                     None => (peer_image::EXECUTABLES, peer_image::EXECUTABLE_PATH),
                 };
                 if let (Some((executable, _, _)), 89) = (image_exec, nr) {
@@ -1746,8 +1769,8 @@ fn step(
                 }
                 let clone_process = nr == 56 && matches!(arg, 17 | 0x0120_0011) && cpu.regs.gpr[4] == 0;
                 if channel::WORKER_VMS != 0 && (nr == 57 || clone_process)
-                    && (channel::PEER_FORK && matches!(role, Role::PeerProcess | Role::SecondProcess) || role == Role::Linux && (nr == 57 || VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER)
-                        || role == Role::ExecChild && (nr == 57 || NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire))
+                    && (channel::PEER_FORK && matches!(role, Role::PeerProcess | Role::SecondProcess) || role == Role::Linux && (channel::PRIMARY_CHILDREN != 0 || nr == 57 || VFORK_PARENT.load(core::sync::atomic::Ordering::Acquire) == FORK_EXEC_OWNER)
+                        || role == Role::ExecChild && (channel::PRIMARY_CHILDREN != 0 || nr == 57 || NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire))
                         || role == Role::ForkChild && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) || matches!(role, Role::Worker(_))) {
                     let mut result = (-11i64) as u64;
                     for (worker, destination) in WORKER_THREADS.iter().enumerate() {

@@ -154,7 +154,7 @@ pub fn run() -> ! {
     if sql_test || exec { attach(0); }
     if shell || sql_test || fork_child { attach(3); }
     for worker in 0..crate::link::channel::WORKER_VMS {
-        if !crate::link::channel::PEER_FORK { attach(crate::link::channel::WORKER_SCHEDULE as u32 + worker as u32); }
+        if !crate::link::channel::PEER_FORK || crate::link::channel::primary_worker(worker) { attach(crate::link::channel::WORKER_SCHEDULE as u32 + worker as u32); }
     }
     // Assign each Linux instance a distinct bank before creating any vCPUs.
     // All banks start unowned. A successful transfer consumes the bank handle.
@@ -298,7 +298,7 @@ pub fn run() -> ! {
         use crate::link::channel;
         let bank = match channel::worker_bank(worker) {
             Some(index) => channel::PROCESS_SLOTS[index].mailbox,
-            None if channel::PEER_FORK => channel::SOCKET_ENDPOINTS,
+            None if channel::PEER_FORK && !channel::primary_worker(worker) => channel::SOCKET_ENDPOINTS,
             None => 0,
         };
         grant_reply((bank + channel::worker_mailbox(channel::local_worker(worker))) as u32, schedule, 0);

@@ -74,6 +74,7 @@ struct SignalReturn {
     state: UserState,
     mask: u64,
 }
+static PRIMARY_HELPERS: thread_pool::ThreadPool = thread_pool::ThreadPool::new(super::channel::PRIMARY_HELPER_MASK);
 static HELPERS: thread_pool::ThreadPool = thread_pool::ThreadPool::new(super::channel::THREAD_POOL_MASK);
 static PROCESS_POOLS: [thread_pool::ThreadPool; super::channel::ADDITIONAL_PROCESSES] = {
     let mut pools = [const { thread_pool::ThreadPool::new(0) }; super::channel::ADDITIONAL_PROCESSES];
@@ -91,6 +92,10 @@ static PROCESS_POOLS: [thread_pool::ThreadPool; super::channel::ADDITIONAL_PROCE
 fn helper_pool(ram: &Ram, leader: usize) -> Option<&'static thread_pool::ThreadPool> {
     use super::channel;
     if channel::PEER_FORK {
+        if channel::PRIMARY_CHILDREN != 0 && leader >= channel::worker_mailbox(0)
+            && core::ptr::eq(ram.mailboxes(), &super::memory::PRIMARY_MAILBOXES) {
+            return Some(&PRIMARY_HELPERS);
+        }
         if core::ptr::eq(ram.mailboxes(), &super::memory::PEER_MAILBOXES) { return Some(&HELPERS); }
         let bank = super::memory::PROCESS_BANKS.iter().position(|&b| core::ptr::eq(b, ram.mailboxes()))?;
         return (channel::PROCESS_SLOTS[bank].workers != 0).then_some(&PROCESS_POOLS[bank]);
@@ -389,7 +394,12 @@ impl Threads {
     pub fn pooled_helper(&self, slot: usize) -> Option<(usize, u32)> {
         let lease = self.leases.get(slot)?.as_ref()?;
         let tid = self.slots[slot].id;
-        if super::channel::PEER_FORK { return (tid != 0).then_some((lease.index() - 1, tid)); }
+        if super::channel::PEER_FORK {
+            let first = if core::ptr::eq(self.slots[0].syscall.mailboxes(), &super::memory::PRIMARY_MAILBOXES) {
+                super::channel::PRIMARY_HELPER_MASK.trailing_zeros() as usize
+            } else { 1 };
+            return (tid != 0).then_some((lease.index().checked_sub(first)?, tid));
+        }
         let below = (1u64 << lease.index()) - 1;
         (tid != 0).then_some(((super::channel::THREAD_POOL_MASK & below).count_ones() as usize, tid))
     }
@@ -1147,6 +1157,24 @@ fn worker_banks_lease_the_same_local_slots_independently() {
         for index in 1..layout.threads {
             let lease = pool.acquire().unwrap();
             assert_eq!(lease.index(), index);
+            held.push(lease);
+        }
+        assert!(pool.acquire().is_none());
+    }
+    if channel::PRIMARY_CHILDREN != 0 {
+        let ram = Ram::with_mailboxes(&[], &memory::PRIMARY_MAILBOXES);
+        assert!(helper_pool(&ram, 0).is_none());
+        let pool = helper_pool(&ram, channel::worker_mailbox(0)).unwrap();
+        for (local, worker) in (0..channel::WORKER_VMS).filter(|&w| channel::primary_worker(w)).enumerate() {
+            assert_eq!(channel::local_worker(worker), local);
+            let slot = channel::worker_mailbox(local);
+            assert_eq!(memory::PRIMARY_MAILBOXES.reply_slot(slot), Some(slot));
+            assert_eq!(memory::PEER_MAILBOXES.reply_slot(slot), None);
+            assert_eq!(channel::PRIMARY_HELPER_MASK & (1 << slot), 0);
+        }
+        for i in 0..channel::PRIMARY_HELPERS {
+            let lease = pool.acquire().unwrap();
+            assert_eq!(lease.index(), channel::PRIMARY_THREADS + 1 + i);
             held.push(lease);
         }
         assert!(pool.acquire().is_none());

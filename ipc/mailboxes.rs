@@ -63,7 +63,7 @@ const fn maximum(values: &[usize]) -> usize {
 }
 pub const MAX_THREAD_CONTEXTS: usize = maximum(&[
     THREAD_SLOTS, PRIMARY_THREADS, PEER_THREAD_SLOTS, SECOND_ENDPOINTS, FOURTH_ENDPOINTS,
-    CORE_THREADS, EXEC_THREADS,
+    CORE_THREADS, EXEC_THREADS, PRIMARY_HELPERS + 1,
     // Preserve the existing per-process cap for the shared prefork pool.
     if THREAD_POOL_LIMIT >= 32 { 32 } else { 0 },
 ]);
@@ -83,12 +83,18 @@ const fn child_budget(value: Option<&str>) -> usize {
         value => budget(value, 0, WORKER_CAPACITY),
     }
 }
+pub const PRIMARY_CHILDREN: usize = child_budget(option_env!("PRIMARY_FORK"));
 pub const PEER_CHILDREN: usize = child_budget(option_env!("PEER_FORK"));
 const SECOND_CHILDREN: usize = child_budget(option_env!("SECOND_STREAM_FORK"));
 const FOURTH_CHILDREN: usize = child_budget(option_env!("LOOPBACK_FORK"));
 const _: () = assert!(SECOND_CHILDREN == 0 || SECOND_SERVICE && !PAIR_COPY);
 const _: () = assert!(FOURTH_CHILDREN == 0 || LOOPBACK_SERVICE);
-pub const PEER_FORK: bool = PEER_CHILDREN + SECOND_CHILDREN + FOURTH_CHILDREN != 0;
+// Append primary workers so adding them leaves the other banks' VM indices stable.
+const SERVICE_WORKERS: usize = PEER_CHILDREN + SECOND_CHILDREN + FOURTH_CHILDREN;
+pub const PEER_FORK: bool = SERVICE_WORKERS + PRIMARY_CHILDREN != 0;
+pub const fn primary_worker(worker: usize) -> bool {
+    PRIMARY_CHILDREN != 0 && worker >= SERVICE_WORKERS && worker < WORKER_VMS
+}
 // Native kernel page tables end below this page, including the mounted
 // storage directory and tail table. Only the library segment maps it.
 pub const KERNEL_LIBRARY_BASE: usize = 0xa000;
@@ -99,19 +105,28 @@ pub const MIN_KERNEL_STACK_BYTES: usize = 408 * 1024;
 pub const KERNEL_INDEX_BASE: usize = 0x1c4000;
 pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0;
 const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
-pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { PEER_CHILDREN + SECOND_CHILDREN + FOURTH_CHILDREN };
+pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { SERVICE_WORKERS + PRIMARY_CHILDREN };
 // The monitor schedules global VM indices. A service sees only the local
 // indices in its own bank and can reuse the same layout as another service.
 pub const BANK_WORKERS: usize = if PEER_FORK {
-    maximum(&[PEER_CHILDREN, SECOND_CHILDREN, FOURTH_CHILDREN])
+    maximum(&[PRIMARY_CHILDREN, PEER_CHILDREN, SECOND_CHILDREN, FOURTH_CHILDREN])
 } else { WORKER_VMS };
+// Extra thread contexts for forked primary processes follow the dedicated
+// primary and exec endpoints. Worker leaders come after every bank's helpers.
+pub const PRIMARY_HELPERS: usize = if PRIMARY_CHILDREN == 0 { 0 } else {
+    match option_env!("PRIMARY_FORK_THREADS") {
+        Some(value) if matches!(value.as_bytes(), b"0") => 0,
+        value => budget(value, 0, 54usize.saturating_sub(EXEC_ENDPOINTS)),
+    }
+};
+pub const PRIMARY_HELPER_MASK: u64 = ((1u64 << PRIMARY_HELPERS) - 1) << EXEC_ENDPOINTS;
 const WORKER_BASE: usize = if PEER_FORK {
-    maximum(&[EXEC_ENDPOINTS, PEER_THREAD_SLOTS,
+    maximum(&[EXEC_ENDPOINTS + PRIMARY_HELPERS, PEER_THREAD_SLOTS,
         if SECOND_CHILDREN > 0 { SECOND_ENDPOINTS } else { 0 },
         if FOURTH_CHILDREN > 0 { FOURTH_ENDPOINTS } else { 0 }])
 } else { EXEC_ENDPOINTS + CORE_THREADS - 1 };
 pub const fn worker_bank(worker: usize) -> Option<usize> {
-    if !PEER_FORK || worker < PEER_CHILDREN { return None; }
+    if !PEER_FORK || primary_worker(worker) || worker < PEER_CHILDREN { return None; }
     let mut i = 0;
     let mut end = PEER_CHILDREN;
     while i < BUDGETS.len() {
@@ -122,6 +137,7 @@ pub const fn worker_bank(worker: usize) -> Option<usize> {
     panic!("unassigned worker")
 }
 pub const fn local_worker(worker: usize) -> usize {
+    if primary_worker(worker) { return worker - SERVICE_WORKERS; }
     match worker_bank(worker) {
         Some(i) => worker - PROCESS_SLOTS[i].first_worker,
         None => worker,
@@ -155,7 +171,7 @@ pub const WORKER_VCPUS: usize = match option_env!("LINUX_WORKER_VCPUS") {
     Some(n) => match n.as_bytes() { b"" | b"1" => 1, b"2" => 2, _ => panic!("unsupported worker vCPU count") },
 };
 const _: () = assert!(WORKER_VCPUS == 1 || WORKER_VMS != 0);
-pub const PRIMARY_ENDPOINTS: usize = if PEER_FORK { EXEC_ENDPOINTS } else { BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(RESERVED_HELPERS) };
+pub const PRIMARY_ENDPOINTS: usize = if PEER_FORK { endpoints(EXEC_ENDPOINTS, PRIMARY_CHILDREN) } else { BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(RESERVED_HELPERS) };
 pub const PEER_ENDPOINTS: usize = endpoints(PEER_THREAD_SLOTS, PEER_CHILDREN);
 // Manager and monitor must assign identical handles for any launch plan.
 // The original namespaces end at 44. Reserve a device and up to three
@@ -169,7 +185,8 @@ pub const ADDITIONAL_SCHEDULE: usize = WORKER_SCHEDULE + 2 * WORKER_VMS;
 // Each additional process has a service, each with a schedule and namespace.
 pub const PEER_MAILBOX_HANDLE: usize = ADDITIONAL_SCHEDULE + 4 * ADDITIONAL_PROCESSES;
 pub const EXTRA_REPLIES: usize = PEER_MAILBOX_HANDLE + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS;
-const _: () = assert!(EXTRA_REPLIES <= 256);
+// FIND_MAILBOX returns a 24-bit binding handle. Only schedules and namespaces use the low byte.
+const _: () = assert!(PEER_MAILBOX_HANDLE <= 256 && REPLY_END <= 1 << 24);
 // The first four replies already have handles 16..20.
 pub const REPLY_END: usize = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
 pub const SOCKET_ENDPOINTS: usize = maximum(&[PRIMARY_ENDPOINTS, PEER_ENDPOINTS, endpoints(SECOND_ENDPOINTS, SECOND_CHILDREN), endpoints(FOURTH_ENDPOINTS, FOURTH_CHILDREN)]);

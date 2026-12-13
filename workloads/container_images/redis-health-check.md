@@ -108,11 +108,13 @@ slots and ten helpers. Each budget must fit the image’s per-process thread
 and socket capacity. The combined grants must fit the manager’s handle space.
 The build rejects configurations that exceed those limits.
 
-Use `PEER_FORK`, `SECOND_STREAM_FORK` and `LOOPBACK_FORK` to reserve child
+Use `PRIMARY_FORK`, `PEER_FORK`, `SECOND_STREAM_FORK` and `LOOPBACK_FORK` to reserve child
 VMs for the corresponding images. They default to zero. Each child uses
-its own memory bank and inherits its container’s image and service. A
-container’s leader and children share its helper thread budget. One
-container cannot borrow idle workers or helper threads from another.
+its own memory bank and inherits its container’s image and service. The
+primary keeps its dedicated threads and exec slot. Its forked processes
+share `PRIMARY_FORK_THREADS` additional thread contexts (default zero).
+The other containers share their thread budgets between each leader and
+its children. A container cannot borrow workers or threads from another.
 
 For example, `PEER_FORK=4 LOOPBACK_FORK=7` reserves eleven child VMs.
 Each service needs descriptor tables for its own workers, so the largest
