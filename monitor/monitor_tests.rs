@@ -13,6 +13,7 @@ mod launch;
 mod capability;
 mod resource_manager_calls;
 mod allocation;
+mod syscall_exits;
 #[allow(dead_code)]
 #[path = "../ipc/mailboxes.rs"]
 mod channel;

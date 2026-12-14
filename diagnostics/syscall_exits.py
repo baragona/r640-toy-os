@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Read monitor-owned syscall counters from a trusted local QEMU diagnostic boot."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import socket
+import time
+
+
+def layout(log):
+    with log.open("rb") as stream:
+        for line in stream:
+            match = re.search(rb"toy syscall-pages ([0-9a-f]{1,16}) ([0-9a-f]{8})$", line.rstrip())
+            if match:
+                base, count = (int(word, 16) for word in match.groups())
+                if base and not base % 4096 and 0 < count <= 65536:
+                    return base, count
+                break
+    raise ValueError("missing or invalid syscall-pages record")
+
+
+def request(wire, command, **args):
+    wire.write(json.dumps(dict(execute=command, arguments=args)).encode() + b"\n")
+    wire.flush()
+    for line in wire:
+        reply = json.loads(line)
+        if "return" in reply:
+            return reply["return"]
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+    raise EOFError("QMP disconnected")
+
+
+def read_page(wire, address):
+    words = []
+    for offset in (0, 2048):
+        cmd = f"xp /256gx 0x{address + offset:x}"
+        output = request(wire, "human-monitor-command", **{"command-line": cmd})
+        for line in output.splitlines():
+            _, _, values = line.partition(":")
+            words.extend(int(v, 16) for v in re.findall(r"0x[0-9a-fA-F]+", values))
+    if len(words) != 512:
+        raise ValueError("incomplete counter page")
+    return words
+
+
+def snapshot(wire, base, count, vm):
+    result = Counter()
+    for index in range(count):
+        page = read_page(wire, base + 4096 * index)
+        if vm is not None and page[0] != vm:
+            continue
+        for label, value in zip(("other-nr", "clock", "copy-out", "exchange-record",
+                                 "exchange-word", "other-helper"), page[1:7]):
+            result[label] += value
+        for nr, value in enumerate(page[8:]):
+            if value:
+                result[nr] += value
+    if not result:
+        raise ValueError("no vCPU assigned to this VM")
+    return +result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--log", type=Path, default=Path("serial.log"))
+    parser.add_argument("--qmp", default="qmp.sock")
+    parser.add_argument("--vm", type=int, help="decimal VM index, default all VMs")
+    parser.add_argument("--seconds", type=float, help="sample interval, default since boot")
+    args = parser.parse_args()
+    base, count = layout(args.log)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(10)
+        sock.connect(args.qmp)
+        with sock.makefile("rwb") as wire:
+            if "QMP" not in json.loads(wire.readline()):
+                raise ValueError("expected QMP greeting")
+            request(wire, "qmp_capabilities")
+            counts = snapshot(wire, base, count, args.vm)
+            if args.seconds is not None:
+                time.sleep(args.seconds)
+                later = snapshot(wire, base, count, args.vm)
+                later.subtract(counts)
+                if any(n < 0 for n in later.values()):
+                    raise ValueError("counter reset during measurement")
+                counts = later
+    for key, value in counts.most_common():
+        if value:
+            kind = "syscall" if isinstance(key, int) or key == "other-nr" else "shim"
+            print(value, kind, key)
+
+
+if __name__ == "__main__":
+    main()

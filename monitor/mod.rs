@@ -3,6 +3,7 @@ mod acpi;
 mod capability;
 mod resource_manager_calls;
 mod allocation;
+mod syscall_exits;
 #[allow(dead_code)] // The monitor uses the page layout; guests use the accessors.
 #[path = "../ipc/mailboxes.rs"]
 mod channel;

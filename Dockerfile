@@ -80,6 +80,7 @@ ARG PEER_LISTEN_PORT
 ARG LINUX_BIND=10.0.2.15
 ARG MONITOR_SERIAL=0
 ARG LINUX_DIAGNOSTIC=0
+ARG SYSCALL_EXITS=0
 ARG CHECK_GUEST_TABLES=0
 ARG SOCKET_FUZZ_SEED=a911c63526b3da1f
 ARG SOCKET_FUZZ_ROUNDS=16000
@@ -143,7 +144,7 @@ COPY --from=build /src/target/x86_64-unknown-uefi/release/toy.efi /
 COPY --from=build /tmp/selected-linux/ /
 
 FROM build AS production-check
-RUN test "$MONITOR_SERIAL" = 0 && test "$CHECK_GUEST_TABLES" = 0 && test "$LINUX_DIAGNOSTIC" = 0 && test "$APP_FAULT_TEST" = 0
+RUN test "$SYSCALL_EXITS" = 0 && test "$MONITOR_SERIAL" = 0 && test "$CHECK_GUEST_TABLES" = 0 && test "$LINUX_DIAGNOSTIC" = 0 && test "$APP_FAULT_TEST" = 0
 
 FROM scratch AS production
 COPY --from=production-check /src/target/x86_64-unknown-uefi/release/toy.efi /

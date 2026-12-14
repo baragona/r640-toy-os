@@ -74,6 +74,11 @@ const IMAGES: [&[u8]; 5] = [
 const LINUX_ID: usize = 4;
 const WORKER_QUEUE_BASE: usize = LINUX_ID + channel::PRIMARY_THREADS;
 const VCPUS: usize = WORKER_QUEUE_BASE + EXTRA_VMS + channel::WORKER_VMS * channel::WORKER_VCPUS;
+const PROFILE: bool = matches!(option_env!("SYSCALL_EXITS"), Some(s) if matches!(s.as_bytes(), b"1"));
+const _: () = assert!(!PROFILE || matches!(option_env!("MONITOR_SERIAL"), Some(s) if matches!(s.as_bytes(), b"1")));
+static EXIT_PAGES: [super::syscall_exits::Page; VCPUS * PROFILE as usize] =
+    [const { super::syscall_exits::Page::new() }; VCPUS * PROFILE as usize];
+
 fn vm_index(id: usize) -> usize {
     if id >= WORKER_QUEUE_BASE { ORIGINAL_VMS + (id - WORKER_QUEUE_BASE) / channel::WORKER_VCPUS } else { id.min(LINUX_ID) }
 }
@@ -1320,6 +1325,10 @@ pub fn run() -> ! {
 }
 impl Monitor {
     fn start(&mut self) -> Option<()> {
+        if PROFILE {
+            for (id, page) in EXIT_PAGES.iter().enumerate() { page.bind(vm_index(id)); }
+            super::serial_status::record(b"syscall-pages", EXIT_PAGES.as_ptr() as usize, VCPUS as u32);
+        }
         platform::command(platform::DeviceAccess::Disabled);
         let bar = if channel::PRIVATE_ETHERNET && !platform::nic_present() {
             None
@@ -1484,6 +1493,9 @@ fn step(
         let rip = usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?;
         (memory::SHIM_ENTRY..memory::SHIM_ENTRY + memory::PAGE).contains(&rip)
     };
+    if PROFILE && in_shim && reason == CPUID_EXIT {
+        EXIT_PAGES[id].helper(cpu.regs.gpr[0]);
+    }
     if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::shim_syscalls::CLOCK_SAMPLE) {
         let (seconds, nanos) = match cpu.regs.gpr[2] {
             source @ 0..=1 => crate::ticks::clock(source),
@@ -1551,7 +1563,10 @@ fn step(
     let syscall_route = syscall_exit.then(|| route(cpu.regs.gpr[0]));
     if ring3 && syscall_route == Some(Route::Shim) {
         let rip = usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?;
-        if threads.wait(|_| ram.is_syscall(rip)) { return vmx::reflect_invalid_opcode(); }
+        if threads.wait(|_| ram.is_syscall(rip)) {
+            if PROFILE { EXIT_PAGES[id].syscall(cpu.regs.gpr[0]); }
+            return vmx::reflect_invalid_opcode();
+        }
     }
     drop(permit);
     // Worker exits can retire all threads or publish a replacement process.
@@ -1590,6 +1605,7 @@ fn step(
     if syscall_exit && ring3 && syscall_route != Some(Route::Shim) {
         let rip = usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?;
         if threads.wait(|_| ram.is_syscall(rip)) {
+            if PROFILE { EXIT_PAGES[id].syscall(cpu.regs.gpr[0]); }
             let next = rip.checked_add(2)? as u64;
             cpu.regs.gpr[2] = next; // RCX and R11 are clobbered by Linux SYSCALL.
             cpu.regs.gpr[10] = vmx::read(vmcs_fields::GUEST_RFLAGS)?;
