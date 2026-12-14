@@ -90,3 +90,55 @@ with a 128 MiB pool, including one with JIT enabled. Those runs are
 excluded. Make used its built-in file function without a shell or compiler.
 All four profiles include runtime initialization. Measure steady-state
 deltas separately before prioritizing signal setup over file operations.
+
+## Process boundary
+
+The target isolation boundary is the container application VM. Its ring-0
+shim will own process page tables and switch CR3 locally. Treat all processes
+inside that VM as sharing the fate of its shim. Keep service and driver VMs
+separate. The monitor retains EPT, physical grants, revocation and vCPU
+lifecycle. Guest page tables cannot grant access beyond EPT.
+
+Today the monitor installs one process root and traps CR3. Fork still uses
+another VM. A VMCS load of guest CR3 during scheduling is distinct from a
+guest MOV to CR3. The syscall counters do not measure either operation.
+Clearing the two CR3 controls alone would leave the current syscall path intact.
+
+Migrate one application VM as a unit. Before allowing it to choose roots,
+remove dependencies on fixed guest translations in monitor copies, signal
+delivery and thread restoration. Use bounded grant offsets for shared buffers.
+Keep the bootstrap and other VM roles on their existing policy. Verify that
+two processes see different data at the same virtual address, share only
+intentional mappings and switch without CR3 exits. Recheck grant revocation
+on every core before reusing backing pages.
+
+For rt_sigaction the shim already checks the signal and mask size. Today
+the monitor intercepts #UD on SYSCALL and reflects it to the shim, then
+EXCHANGE_RECORD exits again for the user copy. A local path needs guest
+syscall entry, fault-aware user copies and synchronization with signal
+delivery. Preserve the old action when input and output overlap. Measure
+both counters across a warmed loop and verify the returned actions.
+
+### Marginal signal-action cost
+
+Two QEMU boots ran the same CPython 3.14.9 program with `-S` and different
+iteration counts. Both exited zero. Use a fresh process with the default
+SIGUSR1 disposition.
+
+```python
+import signal
+sig = signal.SIGUSR1
+for _ in range(iterations):
+    assert signal.signal(sig, signal.SIG_IGN) == signal.SIG_DFL
+    assert signal.signal(sig, signal.SIG_DFL) == signal.SIG_IGN
+```
+
+| Iterations | rt_sigaction exits | Exchange-record exits |
+| ---: | ---: | ---: |
+| 10 | 86 | 86 |
+| 1,010 | 2,086 | 2,086 |
+| Difference | 2,000 | 2,000 |
+
+All other profiled counts matched. The additional 2,000 changes cost
+4,000 profiled exits. This measures cost per operation. It does not
+establish how often an application changes handlers after startup.
