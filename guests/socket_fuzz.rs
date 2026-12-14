@@ -781,6 +781,24 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
             assert_eq!(remote.write(&[tag]), Ok(1));
             live.push((socket, remote, tag));
         }
+        // Every granted peer must remain usable while the first grant is full.
+        if let Some(ip) = net::SECOND_STREAM_PEER {
+            let mut target = address;
+            target[4..8].copy_from_slice(&ip);
+            target[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
+            for lane in Lane::all() {
+                let remote = Stream::on(&link::WEB_RESPONSE, &link::WEB_REQUEST, lane);
+                remote.set_listening(true);
+                let socket = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+                assert_ne!(socket, fd);
+                assert!(live.iter().all(|(open, _, _)| *open != socket));
+                assert_eq!(request(service, 0, [CONNECT, socket, 0, 16], &target).0, 0);
+                assert!(remote.accept());
+                let tag = (Lane::COUNT + lane.index()) as u8;
+                assert_eq!(remote.write(&[tag]), Ok(1));
+                live.push((socket, remote, tag));
+            }
+        }
         for (socket, remote, tag) in live {
             assert_eq!(request(service, 0, [READ, socket, 0, 1], &[]), (1, vec![tag]));
             assert_eq!(request(service, 0, [CLOSE, socket, 0, 0], &[]).0, 0);

@@ -235,8 +235,15 @@ impl Listener {
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const LISTENER: u64 = 3;
 const CLIENT: u64 = 4;
-// A loopback service also needs an accept slot and a second upstream.
-const STREAM_COUNT: usize = Lane::COUNT + if crate::link::channel::LOOPBACK_SERVICE { 2 } else { 0 };
+// Independent outbound grants each advertise a full set of lanes. A shared
+// loopback listener instead reserves an accept slot and a second upstream.
+const STREAM_COUNT: usize = if crate::link::channel::LOOPBACK_SERVICE {
+    Lane::COUNT + 2
+} else if INDEPENDENT_DIALS && crate::net::SECOND_STREAM_PEER.is_some() {
+    2 * Lane::COUNT
+} else {
+    Lane::COUNT
+};
 const _: () = assert!(CONSOLE_ALIAS_BASE < crate::files::FILE_FD);
 // Keep fd 6 in the dedicated outbound slot.
 const STREAM_FDS: [u64; STREAM_COUNT] = {
