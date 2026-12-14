@@ -28,6 +28,8 @@ pub const WORKER_POOL_384: bool = matches!(option_env!("LINUX_PREFORK_MIB"), Som
 pub const WORKER_POOL_512: bool = matches!(option_env!("LINUX_PREFORK_MIB"), Some(s) if matches!(s.as_bytes(), b"512"));
 pub const WORKER_POOL_768: bool = matches!(option_env!("LINUX_PREFORK_MIB"), Some(s) if matches!(s.as_bytes(), b"768"));
 pub const SHIM_ENTRY: usize = if WORKER_POOL_512 || WORKER_POOL_768 { 0x106000 } else if WORKER_POOL_384 { 0xc8000 } else if LARGE_PREFORK { 0xe8000 } else { 0x80000 };
+// The vDSO follows the monitor clock page after the five shim pages.
+pub const VDSO: usize = SHIM_ENTRY + 6 * 4096;
 // Move the signal page past the extra pairs of trap-stack and guard pages.
 const EXTRA_TRAP_PAGES: usize = match option_env!("LINUX_CORE_THREADS") {
     Some(s) if matches!(s.as_bytes(), b"17") => 26,

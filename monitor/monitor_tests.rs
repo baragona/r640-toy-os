@@ -333,6 +333,13 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             u64::from_le_bytes(bytes)
         };
         if role.linux_abi() {
+            let vdso = shim_syscalls::VDSO;
+            assert_eq!(ept.permissions(vdso), 5);
+            assert_eq!(ept.permissions(vdso - PAGE), 1);
+            for addr in [vdso, vdso - PAGE] {
+                assert_eq!(entry(memory::guest_pte_address(addr)), addr as u64 | 0x65);
+                assert!(!RAM[i].user_range(addr, 8, true));
+            }
             let source = RAM[i].shim_context(0) - 16;
             let dst = RAM[i].start(role).1 as usize - 64;
             assert!(RAM[i].write(source, &[0x5a; 16]));
@@ -391,7 +398,8 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_eq!(
                 entry(memory::guest_pte_address(addr)) & 4 != 0,
-                (addr >= (if role.linux_abi() { memory::LINUX_USER_START } else { ENTRY }) && (!role.linux_abi()
+                (role.linux_abi() && [shim_syscalls::VDSO - PAGE, shim_syscalls::VDSO].contains(&addr))
+                    || (addr >= (if role.linux_abi() { memory::LINUX_USER_START } else { ENTRY }) && (!role.linux_abi()
                     || !RAM[i].extra_stacks().contains(&addr)
                         && ((channel::BASE..STACK_TOP - memory::LINUX_STACK_BYTES).contains(&addr)
                             || ept.permissions(addr) & 1 != 0)))

@@ -315,6 +315,7 @@ fn thread_group(vm: usize) -> &'static super::lock::Lock<super::threads::Threads
 }
 
 fn service_timers(ms: u64) {
+    memory::publish_clock(ms);
     if DIAGNOSTIC {
         for (i, count) in [&memory::JIT_PUBLISH, &memory::JIT_REOPEN, &TABLE_CHECKS].into_iter().enumerate() {
             RAM[1].write(channel::TEST_REPORT + channel::REPORT_JIT + 8 * i, &count.load(Relaxed).to_le_bytes());
@@ -1498,7 +1499,7 @@ fn step(
     }
     if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::shim_syscalls::CLOCK_SAMPLE) {
         let (seconds, nanos) = match cpu.regs.gpr[2] {
-            source @ 0..=1 => crate::ticks::clock(source),
+            source @ 0..=1 => memory::published_clock(source),
             3 => guest_ticks.and_then(|ticks| {
                 let ms = ticks.checked_div(crate::ticks::ticks_for_us(1000))?;
                 Some((ms / 1000, ms % 1000 * 1_000_000))

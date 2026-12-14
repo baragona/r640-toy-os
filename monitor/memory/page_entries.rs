@@ -24,6 +24,12 @@ impl OwnedPage {
     pub(super) fn shared_data(frame: &super::shared_mappings::Frame, writable: bool) -> EptLeaf {
         Self(frame.address()).leaf(if writable { Perms::Write } else { Perms::Read })
     }
+    pub fn clock() -> EptLeaf {
+        Self(core::ptr::from_ref(&super::CLOCK) as u64).leaf(Perms::Read)
+    }
+    pub fn vdso() -> EptLeaf {
+        Self(super::VDSO_CODE.0.as_ptr() as u64).leaf(Perms::Execute)
+    }
     pub fn shim_code() -> EptLeaf {
         Self(super::SHIM.0.as_ptr() as u64).leaf(Perms::Execute)
     }

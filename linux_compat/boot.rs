@@ -6,9 +6,10 @@ pub const SHELL: u64 = 1;
 pub const SQL_WRITER: u64 = 2;
 pub const SQL_RECOVERY: u64 = 3;
 pub const EXEC: u64 = 4;
-pub const STRING_OFFSET: usize = 4096;
-// argc, two terminators and fourteen auxiliary pairs precede the random seed.
-pub const STACK_FIXED_WORDS: usize = 3 + 14 * 2;
+// Keep the existing argument capacity and string addresses as auxv grows.
+pub const STRING_OFFSET: usize = 4096 + 2 * size_of::<u64>();
+// argc, two terminators and fifteen auxiliary pairs precede the random seed.
+pub const STACK_FIXED_WORDS: usize = 3 + 15 * 2;
 pub const SEED_WORDS: usize = 2;
 pub const EXEC_POINTERS: usize =
     STRING_OFFSET / size_of::<u64>() - STACK_FIXED_WORDS - SEED_WORDS;
@@ -40,8 +41,8 @@ impl Default for Boot {
 
 // Leave the final low-memory page available for a fixed ELF program header.
 pub const INITIAL_STACK_END: usize = 0x1f_f000;
-// One page holds pointers, auxiliary entries and seed. Six hold strings.
-pub const LAUNCH_BYTES: usize = 7 * 4096;
+// The header precedes six pages of argument and environment strings.
+pub const LAUNCH_BYTES: usize = STRING_OFFSET + 6 * 4096;
 pub const INITIAL_SP: usize = INITIAL_STACK_END - LAUNCH_BYTES;
 
 #[repr(transparent)]

@@ -232,7 +232,36 @@ const PRIMARY_TSS_SLOTS: usize = PAGE / TSS_STRIDE;
 const TSS_CAPACITY: usize = PRIMARY_TSS_SLOTS + (TSS - EXTRA_TSS) / TSS_STRIDE;
 const _: () = assert!(SHIM_IDT + (UD_VECTOR + 1) * 16 <= EXTRA_TSS && TSS_BYTES <= TSS_STRIDE);
 const FIRST_TSS_SELECTOR: usize = 5 * 8;
-const TRAP_STACK_BASE: usize = SHIM_ENTRY + size_of::<SharedCode>();
+use shim_syscalls::VDSO;
+const CLOCK_PAGE: usize = VDSO - PAGE;
+const _: () = assert!(CLOCK_PAGE == SHIM_ENTRY + size_of::<SharedCode>());
+const TRAP_STACK_BASE: usize = VDSO + PAGE;
+
+#[repr(C, align(4096))]
+struct ClockPage { monotonic_ms: AtomicU64, realtime_ms: AtomicU64 }
+static CLOCK: ClockPage = ClockPage { monotonic_ms: AtomicU64::new(0), realtime_ms: AtomicU64::new(0) };
+#[repr(C, align(4096))]
+struct Vdso([u8; PAGE]);
+static VDSO_CODE: Vdso = Vdso(*include_bytes!(concat!(env!("SHIM_IMAGE"), ".vdso")));
+
+// Only core zero publishes. Each clock is a complete aligned snapshot.
+pub(super) fn publish_clock(ms: u64) {
+    CLOCK.monotonic_ms.store(ms, Relaxed);
+    if let Some((seconds, ns)) = crate::ticks::clock(0) {
+        CLOCK.realtime_ms.store(seconds * 1000 + ns / 1_000_000, Relaxed);
+    }
+}
+// Direct syscalls and vDSO calls must agree even between timer updates.
+pub(super) fn published_clock(source: u64) -> Option<(u64, u64)> {
+    let ms = match source {
+        0 => CLOCK.realtime_ms.load(Relaxed),
+        1 => CLOCK.monotonic_ms.load(Relaxed),
+        _ => return None,
+    };
+    if source == 0 && ms == 0 { return None; }
+    Some((ms / 1000, ms % 1000 * 1_000_000))
+}
+
 pub use super::shim_syscalls::SIGNAL_ACTIONS;
 // Process-wide supervisor state, copied along with signal dispositions on fork.
 pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<shim_syscalls::Dispositions>();
@@ -1274,6 +1303,9 @@ impl Ram {
     }
     pub fn executable_address(&self, addr: u64) -> bool { self.permitted(addr as usize, 1, EXEC) }
     pub fn is_syscall(&self, rip: usize) -> bool {
+        if (VDSO..VDSO + PAGE - 1).contains(&rip) {
+            return VDSO_CODE.0[rip - VDSO..][..2] == [0x0f, 0x05];
+        }
         self.code_pair(rip, [0x0f, 0x05])
     }
     pub fn code_pair(&self, rip: usize, bytes: [u8; 2]) -> bool {
@@ -1547,6 +1579,11 @@ impl Ept {
             }
         }
         if role.linux_abi() {
+            self.ram[0].0[CLOCK_PAGE / PAGE].set(OwnedPage::clock());
+            self.ram[0].0[VDSO / PAGE].set(OwnedPage::vdso());
+            for addr in [CLOCK_PAGE, VDSO] {
+                ram.word(guest_pte_address(addr), GuestPage::Read.encode(addr));
+            }
             self.ram[0].0[SHIM_ENTRY / PAGE].set(OwnedPage::shim_code());
             for index in 2..5 {
                 self.ram[0].0[SHIM_ENTRY / PAGE + index].set(OwnedPage::shim_data(index)?);

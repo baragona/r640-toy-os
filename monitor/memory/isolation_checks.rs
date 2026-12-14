@@ -138,6 +138,16 @@ impl Ept {
                 let page = gpa % LINUX_END;
                 if base < ram.limit() {
                     let pte = ram.table_word(guest_pte_address(page));
+                    if role.linux_abi() && matches!(gpa, CLOCK_PAGE | VDSO) {
+                        let expected = if gpa == CLOCK_PAGE {
+                            core::ptr::from_ref(&CLOCK) as u64 | WB | READ
+                        } else {
+                            VDSO_CODE.0.as_ptr() as u64 | WB | READ | EXEC
+                        };
+                        assert_eq!(self.ram[bank].0[i].get().bits(), expected);
+                        assert_eq!(pte, gpa as u64 | 0x65);
+                        continue;
+                    }
                     if role.linux_abi() && page < LINUX_USER_START {
                         assert_eq!(pte & 4, 0, "user permission inside supervisor prefix");
                     }

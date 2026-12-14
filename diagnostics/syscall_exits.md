@@ -27,3 +27,18 @@ QMP without changing guest mappings. Guests have no access. Counts follow
 a VM slot across process reuse. Sample a single deployment when comparing
 workloads. Pages are read in sequence while execution continues, so the
 sample boundaries can differ slightly across vCPUs.
+
+## Reading time without an exit
+
+The loader advertises a Linux 2.6 vDSO through `AT_SYSINFO_EHDR`. Its
+`clock_gettime` and `gettimeofday` functions read one aligned timestamp
+from the preceding read-only page. Core zero publishes milliseconds on
+scheduler ticks. A delayed tick can leave a sample stale. Direct clock
+syscalls consult the same published values for consistency. Thread CPU
+time and unsupported requests still use the syscall path.
+
+To check symbol versions and timing conversions independently of the
+monitor, run `python3 linux_compat/tests/vdso.py /tmp/linux/shim.bin.vdso`
+on x86-64 glibc with the built artifact. For a workload measurement, compare
+syscalls 228 and 96 and the shim clock row over equivalent intervals.
+Applications that issue raw syscalls bypass the vDSO.
