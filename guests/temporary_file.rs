@@ -41,11 +41,12 @@ pub struct Blocks<const N: usize> {
     released: usize,
     unused: usize,
     available: usize,
+    modification_clock: i64,
 }
 impl<const N: usize> Blocks<N> {
     pub fn new(data: super::FileBacking<Storage<N>>) -> Self {
         let reserved = Self::RESERVED;
-        Self { data, pending: [const { 0..0 }; PENDING],
+        Self { data, modification_clock: 0, pending: [const { 0..0 }; PENDING],
             released: NONE, unused: reserved, available: N - reserved }
     }
     const RESERVED: usize = if BLOCK == 4096 && N > FILE_PAGES { FILE_PAGES } else { 0 };
@@ -124,8 +125,18 @@ impl TemporaryFile {
         Ok(())
     }
     pub fn unlink(&mut self) { self.name_len = 0; }
+    // The service has no wall clock. Use distinct logical seconds so even
+    // clients that compare only whole seconds notice same-size edits.
+    fn touch<const N: usize>(&mut self, pool: &mut Blocks<N>) {
+        pool.modification_clock = pool.modification_clock.wrapping_add(1);
+        if self.modified == [pool.modification_clock, 0] {
+            pool.modification_clock = pool.modification_clock.wrapping_add(1);
+        }
+        self.modified = [pool.modification_clock, 0];
+    }
     pub fn clear_contents<const N: usize>(&mut self, pool: &mut Blocks<N>) {
         self.release_from(pool, 0);
+        if self.length != 0 { self.touch(pool); }
         self.length = 0;
     }
     // Links are ordered by logical block number, so truncation drops a suffix.
@@ -189,6 +200,7 @@ impl TemporaryFile {
                 }
             }
         }
+        if self.length != length { self.touch(pool); }
         self.length = length;
         Ok(())
     }
@@ -238,7 +250,9 @@ impl TemporaryFile {
             for (dst, src) in block[begin-base..limit-base].iter().zip(&data[begin-start..limit-start]) {
                 dst.store(*src, Relaxed);
             }
-        })
+        })?;
+        self.touch(pool);
+        Ok(())
     }
 
     pub fn allocate<const N: usize>(&mut self, pool: &mut Blocks<N>, start: usize, length: usize) -> Result<(), i64> {
@@ -401,4 +415,23 @@ fn read_cursor_handles_backward_seeks_and_sparse_insertion() {
         assert_eq!(byte, [i as u8 + 1]);
         assert_eq!(pool.data.links[file.cursor].logical.load(Relaxed), i);
     }
+}
+
+#[test]
+fn same_size_writes_change_mtime_but_failed_and_empty_writes_preserve_it() {
+    let mut blocks = Blocks::<1>::new(Box::new(Storage::empty()));
+    let mut file = TemporaryFile::empty();
+    file.write(&mut blocks, 0, b"one").unwrap();
+    let first = file.modified;
+    file.write(&mut blocks, 0, b"two").unwrap();
+    assert_ne!(file.modified, first);
+    file.modified = [42, 123];
+    file.write(&mut blocks, 0, b"").unwrap();
+    assert_eq!(file.write(&mut blocks, BLOCK, b"x"), Err(-28));
+    assert_eq!(file.modified, [42, 123]);
+    file.resize(&mut blocks, 2).unwrap();
+    assert_ne!(file.modified, [42, 123]);
+    let resized = file.modified;
+    file.clear_contents(&mut blocks);
+    assert_ne!(file.modified, resized);
 }
