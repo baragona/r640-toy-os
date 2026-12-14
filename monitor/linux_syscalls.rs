@@ -336,8 +336,14 @@ struct Continuation {
 }
 
 #[derive(Clone, Copy)]
+enum FileMapping {
+    Shared(u8),
+    Snapshot,
+}
+
+#[derive(Clone, Copy)]
 enum Reply {
-    MapFile { len: usize, prot: u8 },
+    MapFile { len: usize, mapping: FileMapping },
     Mapped(u64),
     StreamMessage { header: usize, dst: usize, capacity: usize, control: (usize, usize) },
     Scalar,
@@ -444,18 +450,30 @@ impl Process {
     // Called only after stopping the address space and checking the thread
     // incarnation. Keep the result with this thread until its next entry.
     pub fn finish_mapping(&mut self, ram: &Ram) {
-        let Some(Reply::MapFile { len, prot }) = self.pending else { return };
+        let Some(Reply::MapFile { len, mapping }) = self.pending else { return };
         if !core::ptr::eq(self.mailboxes, ram.mailboxes()) { return; }
         let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) else { return };
-        let mut reply = [0; 8];
+        let mut reply = [0; 8 + LIMIT];
         let result = match endpoint.receive(&mut reply) {
             Received::Empty => return,
-            Received::Message(8) => match i64::from_le_bytes(reply) {
-                errno @ -4095..=-1 => errno as u64,
-                page if page >= 0 => ram.map_tmpfs(page as usize, len, prot)
-                    .map_or_else(|e| (-i64::from(e)) as u64, |addr| addr as u64),
-                _ => (-5i64) as u64,
-            },
+            Received::Message(n) if n >= 8 => {
+                let ret = word(&reply, 0).unwrap_or_default() as i64;
+                let data = &reply[8..n];
+                let mapped = match (mapping, ret) {
+                    (_, -4095..=-1) if data.is_empty() => Err(-ret as i32),
+                    (FileMapping::Shared(prot), 0..) if data.is_empty() =>
+                        ram.map_tmpfs(ret as usize, len, prot),
+                    (FileMapping::Snapshot, 1..) if data.len() == len && ret as usize == len =>
+                        ram.map_anonymous(len, 1).and_then(|addr| {
+                            if ram.write(addr, data) { Ok(addr) } else {
+                                let _ = ram.change_anonymous(addr, len, None);
+                                Err(12)
+                            }
+                        }),
+                    _ => Err(5),
+                };
+                mapped.map_or_else(|e| (-i64::from(e)) as u64, |addr| addr as u64)
+            }
             _ => (-5i64) as u64,
         };
         self.pending = Some(Reply::Mapped(result));
@@ -680,7 +698,15 @@ impl Process {
                 && b <= (super::channel::FILE_PAGES * super::memory::PAGE) as u64
                 && matches!(c, 1 | 3) && gpr[9] == 1 && gpr[8] == 0 => {
                 args = [MAP_TMPFS, gpr[7], b, c];
-                expected = Reply::MapFile { len: b as usize, prot: c as u8 };
+                expected = Reply::MapFile { len: b as usize, mapping: FileMapping::Shared(c as u8) };
+                None
+            }
+            // A small PROT_READ | MAP_PRIVATE file fits in one positional read.
+            // Publish the snapshot only after stopping peers in finish_mapping.
+            MAP_TMPFS if a == 0 && (1..=LIMIT as u64).contains(&b) && c == 1
+                && gpr[9] == 2 && gpr[8] == 0 && gpr[7] as i32 >= 0 => {
+                args = [PREAD, gpr[7], 0, b];
+                expected = Reply::MapFile { len: b as usize, mapping: FileMapping::Snapshot };
                 None
             }
             9 if gpr[7] as i32 != -1 || gpr[8] != 0 => Some(22),
@@ -1696,6 +1722,35 @@ mod tests {
             regs[4] = u64::MAX;
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             assert_eq!(regs[0] as i64, -14);
+        }
+        for result in [-9i64, 2, 3] {
+            let mut regs = [0; 15];
+            regs[0] = MAP_TMPFS;
+            regs[4] = 3;
+            regs[3] = 1;
+            regs[9] = 2;
+            regs[7] = 16;
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut msg = [0; HEADER];
+            assert_eq!(kernel.receive(&mut msg), Received::Message(HEADER));
+            assert_eq!(msg.as_slice(), [PREAD, 16, 0, 3].map(u64::to_le_bytes).concat());
+            let mut reply = result.to_le_bytes().to_vec();
+            if result >= 0 { reply.extend_from_slice(b"abc"); }
+            assert!(kernel.send(&reply));
+            assert!(process.mapping_ready());
+            process.finish_mapping(&MAPPED);
+            assert!(process.ready(&MAPPED, &mut regs[0]));
+            if result != 3 {
+                assert_eq!(regs[0] as i64, if result < 0 { result } else { -5 });
+                continue;
+            }
+            let addr = regs[0] as usize;
+            assert!(MAPPED.user_range(addr, 3, false));
+            assert!(!MAPPED.user_range(addr, 3, true));
+            let mut data = [0; 3];
+            assert!(MAPPED.read(addr, &mut data));
+            assert_eq!(&data, b"abc");
+            MAPPED.change_anonymous(addr, 3, None).unwrap();
         }
         // A subprocess may poll all three standard streams in one call.
         for count in [3, LIMIT / POLLFD_BYTES, LIMIT / POLLFD_BYTES + 1] {
