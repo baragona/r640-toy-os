@@ -124,7 +124,15 @@ pub struct Turn<'a> {
     bit: usize,
     id: usize,
 }
-impl Turn<'_> {
+impl<'a> Turn<'a> {
+    // The acquire on claim sees the previous owner's release on yield.
+    // An earlier eligibility scan can predate that owner's decision to park.
+    pub fn recheck(self, runnable: impl FnOnce(usize) -> bool) -> Option<Self> {
+        if runnable(self.id) { return Some(self); }
+        self.yield_now();
+        None
+    }
+
     pub fn id(&self) -> usize {
         self.id
     }
@@ -171,6 +179,20 @@ mod tests {
         cursor = usize::MAX;
         assert_eq!(next_runnable(0b101, &mut cursor, |s| s == 2), Some(0));
         assert_eq!(cursor, 1);
+    }
+
+    #[test]
+    fn a_stale_ready_mask_cannot_claim_a_newly_parked_thread() {
+        let queue = RunQueue::new([1]);
+        let bells = Doorbells::<1>::new();
+        let owner = queue.claim([1], 0).unwrap();
+        let stale = [usize::from(!bells.is_sleeping(0))];
+        bells.park_socket(0);
+        owner.yield_now();
+        let claim = || queue.claim(stale, 0)?.recheck(|id| !bells.is_sleeping(id));
+        assert!(claim().is_none());
+        assert!(bells.wake_socket(0));
+        assert_eq!(claim().unwrap().id(), 0);
     }
 
     #[test]

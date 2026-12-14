@@ -421,22 +421,21 @@ fn run_core(
                 if ms != last_tick { last_tick = ms; service_timers(ms); }
             }
         }
-        let ready = super::runqueue::eligible(
-            &QUEUE_BASES,
-            QUEUE_SLOTS,
-            |vm| {
-                if vm == MANAGER_BANK { return core == 0; }
-                PLACEMENT[vm].load(core::sync::atomic::Ordering::Acquire) as usize & (1 << core) != 0
-            },
-            |vm, id| {
-                if vm == MANAGER_BANK { return !BELLS.is_sleeping(id); }
-                ADMISSION[id].retiring() || (ADMISSION[id].runnable() && !BELLS.is_sleeping(id))
-            },
-        );
+        let placed = |vm: usize| {
+            if vm == MANAGER_BANK { return core == 0; }
+            PLACEMENT[vm].load(core::sync::atomic::Ordering::Acquire) as usize & (1 << core) != 0
+        };
+        let runnable = |vm, id: usize| {
+            if vm == MANAGER_BANK { return !BELLS.is_sleeping(id); }
+            ADMISSION[id].retiring() || (ADMISSION[id].runnable() && !BELLS.is_sleeping(id))
+        };
+        let ready = super::runqueue::eligible(&QUEUE_BASES, QUEUE_SLOTS, placed, runnable);
         if let Some(turn) = RUN_QUEUE.claim(ready, cursor) {
             let banked = turn.id();
             cursor = banked + 1;
             let vm = banked / usize::BITS as usize;
+            let id = QUEUE_BASES[vm] + banked % usize::BITS as usize;
+            let Some(turn) = turn.recheck(|_| placed(vm) && runnable(vm, id)) else { continue; };
             if vm == MANAGER_BANK {
                 if MANAGER.wait(|manager| manager.step(hw, previous != Some(MANAGER_BANK), &mut nic)).is_some() {
                     turn.yield_now();
@@ -446,7 +445,6 @@ fn run_core(
                 previous = Some(MANAGER_BANK);
                 continue;
             }
-            let id = QUEUE_BASES[vm] + banked % usize::BITS as usize;
             match run(id, &mut previous, nic.device.as_mut()) {
                 Some(true) => turn.yield_now(),
                 retired => {
