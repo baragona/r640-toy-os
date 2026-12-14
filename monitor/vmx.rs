@@ -306,7 +306,7 @@ mod vmcs {
             const MOV_DR: u32 = 1 << 23;
             const IO: u32 = 1 << 24;
             // Intel SDM vol. 3C: secondary PLE is ignored above CPL0.
-            // Our guests run at CPL3 and signal an idle poll with PAUSE.
+            // Service guests signal idle polls with PAUSE at CPL3.
             const PAUSE_EXITING: u32 = 1 << 30;
             const SECONDARY: u32 = 1 << 31;
 
@@ -314,7 +314,9 @@ mod vmcs {
                 MsrRead::TruePrimaryControls,
                 HLT | RDPMC | RDTSC | CR8 | MOV_DR | IO | PAUSE_EXITING | SECONDARY,
             )?;
-            // Guest CR3 contains guest physical addresses translated through EPT.
+            // The CPL0 shim installs its own CR3. Each fork worker has its own EPT
+            // today. Sharing an EPT would require enforcing the active root
+            // and protecting every directory as well as the leaf tables.
             if primary & CR3_EXITS != 0 { return None; }
             write(CPU_CONTROLS, primary)?;
             let secondary = control(MsrRead::SecondaryControls, (1 << 1) | (1 << 6))?;
