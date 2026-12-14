@@ -677,6 +677,47 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     assert_eq!(request(service, parent, [CLOSE, reader, 0, 0], &[]).0, 0);
 }
 
+// A client waits briefly for a response before streaming a body. The server
+// may shut down and close before the client reads any of the reply.
+fn loopback_upload(service: &mut sockets::Sockets) {
+    use abi::*;
+    let socket = [SOCKET, 2, 1, 6];
+    let listener = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
+    let mut addr = [0; 16];
+    addr[0] = 2;
+    addr[4..8].copy_from_slice(&net::LOOPBACK);
+    assert_eq!(request(service, 0, [BIND, listener, 0, 16], &addr).0, 0);
+    let (status, addr) = request(service, 0, [GETSOCKNAME, listener, 0, 0], &[]);
+    assert_eq!(status, 0);
+    assert_eq!(request(service, 0, [LISTEN, listener, 1, 0], &[]).0, 0);
+    for tag in 1..=3 {
+        let client = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
+        assert_eq!(request(service, 0, [CONNECT, client, 0, 16], &addr).0, 0);
+        assert_eq!(request(service, 0, [WRITE, client, 0, 1], &[tag]).0, 1);
+        let server = u64::try_from(request(service, 0, [ACCEPT, listener, 1, 0], &[]).0).unwrap();
+        assert_eq!(request(service, 0, [READ, server, 0, 1], &[]), (1, vec![tag]));
+        assert_eq!(poll_one(service, 0, client, 1).0, 0);
+        let body: Vec<_> = (0..2 * channel::LOCAL_SOCKET_BYTES + 1).map(|i| i as u8).collect();
+        let mut remaining = body.as_slice();
+        while !remaining.is_empty() {
+            let chunk = &remaining[..remaining.len().min(LIMIT)];
+            let n = request(service, 0, [WRITE, client, 0, chunk.len() as u64], chunk).0;
+            assert!(n > 0 && n as usize <= chunk.len());
+            assert_eq!(request(service, 0, [READ, server, 0, LIMIT as u64], &[]),
+                       (n, chunk[..n as usize].to_vec()));
+            remaining = &remaining[n as usize..];
+        }
+        assert_eq!(request(service, 0, [WRITE, server, 0, 1], &[tag]).0, 1);
+        assert_eq!(request(service, 0, [SHUTDOWN, server, 1, 0], &[]).0, 0);
+        assert_eq!(request(service, 0, [CLOSE, server, 0, 0], &[]).0, 0);
+        assert_eq!(poll_one(service, 0, client, 1).0, 1);
+        assert_eq!(request(service, 0, [READ, client, 0, 1], &[]), (1, vec![tag]));
+        assert_eq!(request(service, 0, [READ, client, 0, 1], &[]).0, 0);
+        assert_eq!(request(service, 0, [CLOSE, client, 0, 0], &[]).0, 0);
+    }
+    assert_eq!(request(service, 0, [CLOSE, listener, 0, 0], &[]).0, 0);
+}
+
 // Private listeners must neither claim the published web port nor alias
 // each other. Exercise addresses and data through the actual socket ABI.
 fn exercise_private_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
@@ -1595,6 +1636,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, exec, socket, &[]).0, fd);
         assert_eq!(request(&mut service, exec, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
     }
+    if events::PRIVATE_INET { loopback_upload(&mut service); }
     if net::LOOPBACK_SERVER {
         use abi::*;
         let private = private_loopback_listeners(&mut service);
