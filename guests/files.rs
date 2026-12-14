@@ -1368,7 +1368,7 @@ impl Files {
         let h = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
         if self.fifo_handle(fd).is_some() { return -29; }
         // rewinddir resets the position shared by every duplicate.
-        if whence == 0 && offset == 0 && matches!(h.node, Node::TmpDir | Node::RuntimeDirectory(_)) {
+        if whence == 0 && offset == 0 && matches!(h.node, Node::TmpDir | Node::RuntimeDirectory(_) | Node::PackageDirectory(..)) {
             self.position(h.description, 0);
             return 0;
         }
@@ -1517,19 +1517,30 @@ impl Files {
             Node::Proc => Some(b"/proc"), Node::Root => Some(b""), Node::Www => Some(b"/www"), Node::Lib => Some(b"/lib"),
             _ => None,
         };
-        let mut last_dir = None;
-        let packaged = self.image.entries().enumerate().filter_map(|(i, (path, file_index))| {
-            let prefix = directory?;
-            let rest = path.as_bytes().strip_prefix(prefix)?.strip_prefix(b"/")?;
+        // After built-ins and dot entries, d_off indexes the sorted image.
+        // Resume at the next raw entry even when a directory spans many files.
+        let base = children.len() + if matches!(h.node, Node::PackageDirectory(..)) { 2 } else { 0 };
+        let first = match h.node {
+            Node::PackageDirectory(i, _) => i,
+            _ => directory.and_then(|path| self.image.first_child(path)).unwrap_or(self.image.files.len() + self.image.empty_dirs.len()),
+        };
+        let start = first.max(h.pos.saturating_sub(base));
+        let relative = |i| {
+            let (path, file) = self.image.entry(i)?;
+            let rest = path.as_bytes().strip_prefix(directory?)?.strip_prefix(b"/")?;
+            Some((i, rest, file))
+        };
+        let subdir = |rest: &'static [u8]| rest.iter().position(|&b| b == b'/').map(|end| &rest[..end]);
+        let mut last_dir = start.checked_sub(1).and_then(relative).and_then(|(_, rest, _)| subdir(rest));
+        let packaged = (start..).map_while(relative).filter_map(|(i, rest, file_index)| {
             if rest.is_empty() { return None; }
-            let (name, inode, kind) = if let Some(end) = rest.iter().position(|&b| b == b'/') {
-                let name = &rest[..end];
+            let (name, inode, kind) = if let Some(name) = subdir(rest) {
                 if last_dir == Some(name) { return None; }
                 last_dir = Some(name);
-                (name, Node::PackageDirectory(i, prefix.len() + 1 + end).inode(), 4)
+                (name, Node::PackageDirectory(i, directory?.len() + 1 + name.len()).inode(), 4)
             } else { (rest, file_index as u64 + 1, 8) };
             if children.iter().any(|(_, n)| *n == name) { return None; }
-            Some((name, inode, kind))
+            Some((base + i + 1, name, inode, kind))
         });
         let dots = directory.into_iter().filter(|_| matches!(h.node, Node::PackageDirectory(..)))
             .flat_map(|path| {
@@ -1538,12 +1549,14 @@ impl Files {
             });
         let entries = children.iter().map(|&(node, name)| (name, node.inode(),
             if node.mode() & 0o170000 == 0o040000 { 4 } else { 8 }));
-        for (name, inode, kind) in entries.chain(dots).chain(packaged).skip(h.pos) {
-            let Some(n) = Self::dirent(&mut out[used..], h.pos + 1, name, inode, kind) else {
+        let fixed = entries.chain(dots).enumerate().skip(h.pos)
+            .map(|(i, (name, inode, kind))| (i + 1, name, inode, kind));
+        for (next, name, inode, kind) in fixed.chain(packaged) {
+            let Some(n) = Self::dirent(&mut out[used..], next, name, inode, kind) else {
                 if used == 0 { return Err(-22); } break;
             };
             used += n;
-            h.pos += 1;
+            h.pos = next;
         }
         self.position(h.description, h.pos);
         Ok(used)
@@ -2566,4 +2579,29 @@ fn sorted_image_lookup_matches_merged_directory_order() {
         assert_eq!(image.first_child(path), image.entries().position(|(p, _)|
             p.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('/'))));
     }
+}
+
+#[test]
+fn packaged_directory_cursor_skips_subtrees_across_duplicate_handles() {
+    let mut files = Files::for_image(ImageDirectory {
+        executables: &[],
+        files: &[("/a", 1), ("/dir-old", 1), ("/dir/a/1", 1), ("/dir/a/2", 1),
+            ("/dir/a/3", 1), ("/dir/b", 1), ("/dir/d", 1), ("/dir2/e", 1)],
+        empty_dirs: &[(6, "/dir/c/")],
+        cwd: b"/",
+    }, WritableStorage::new());
+    let fd = u64::try_from(files.open(u64::from(AT_FDCWD), b"/dir", 0x10000)).unwrap();
+    let copy = u64::try_from(files.duplicate(fd, 0, false)).unwrap();
+    let mut entry = [0; 24];
+    for (index, name) in [".", "..", "a", "b", "c", "d"].iter().enumerate() {
+        let handle = [fd, copy][index % 2];
+        assert_eq!(files.entries(handle, &mut entry[..16]), Err(-22));
+        assert_eq!(files.entries(handle, &mut entry), Ok(24));
+        assert_eq!(&entry[19..19+name.len()], name.as_bytes());
+        assert_eq!(entry[19+name.len()], 0);
+    }
+    assert_eq!(files.entries(copy, &mut entry), Ok(0));
+    assert_eq!(files.seek(fd, 0, 0), 0);
+    assert_eq!(files.entries(copy, &mut entry), Ok(24));
+    assert_eq!(&entry[19..21], b".\0");
 }
