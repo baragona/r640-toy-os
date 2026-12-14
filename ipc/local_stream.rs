@@ -8,11 +8,12 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 // Both kernel services use the stream format for their full lifetime.
 // Keep one ring in the page tail and split the frame among the rest.
 // Power-of-two lengths preserve the index when a u32 cursor wraps.
-pub(super) const EXTRA_LANES: usize = super::budget(option_env!("EXTRA_STREAM_LANES"), 2, 4);
+pub(super) const EXTRA_LANES: usize = super::budget(option_env!("EXTRA_STREAM_LANES"), 2, 8);
 const _: () = assert!(EXTRA_LANES >= 2);
-pub(super) const EXTRA_CAPACITY: usize = 512;
+// Keep the page grant fixed. More concurrent clients trade burst size for lanes.
+pub(super) const EXTRA_CAPACITY: usize = if EXTRA_LANES > 4 { 256 } else { 512 };
 const _: () = assert!(EXTRA_CAPACITY.is_power_of_two());
-const CAPACITY: usize = if EXTRA_LANES == 4 { EXTRA_CAPACITY } else { 2 * EXTRA_CAPACITY };
+const CAPACITY: usize = if EXTRA_LANES >= 4 { EXTRA_CAPACITY } else { 2 * EXTRA_CAPACITY };
 const _: () = assert!(CAPACITY + (EXTRA_LANES - 1) * EXTRA_CAPACITY <= super::FRAME_CAPACITY);
 const _: () = assert!(CAPACITY.is_power_of_two() && CAPACITY <= super::MAX_FRAME);
 const LISTENING: u8 = 1;
@@ -220,16 +221,16 @@ mod tests {
             server.set_listening(true);
             client.connect().unwrap();
             assert!(server.accept());
-            assert_eq!(client.write(&[byte; 512]), Ok(512));
-            assert_eq!(server.write(&[!byte; 512]), Ok(512));
+            assert_eq!(client.write(&[byte; EXTRA_CAPACITY]), Ok(EXTRA_CAPACITY));
+            assert_eq!(server.write(&[!byte; EXTRA_CAPACITY]), Ok(EXTRA_CAPACITY));
         }
         for lane in Lane::all() {
             let byte = lane.index() as u8 + 1;
-            let mut buf = [0; 512];
-            assert_eq!(Stream::on(&b, &a, lane).read(&mut buf, false), Ok(512));
-            assert_eq!(buf, [byte; 512]);
-            assert_eq!(Stream::on(&a, &b, lane).read(&mut buf, false), Ok(512));
-            assert_eq!(buf, [!byte; 512]);
+            let mut buf = [0; EXTRA_CAPACITY];
+            assert_eq!(Stream::on(&b, &a, lane).read(&mut buf, false), Ok(EXTRA_CAPACITY));
+            assert_eq!(buf, [byte; EXTRA_CAPACITY]);
+            assert_eq!(Stream::on(&a, &b, lane).read(&mut buf, false), Ok(EXTRA_CAPACITY));
+            assert_eq!(buf, [!byte; EXTRA_CAPACITY]);
         }
     }
 

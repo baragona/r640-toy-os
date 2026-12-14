@@ -28,7 +28,16 @@ pub const FD_LIMIT: u64 = BASE + N as u64;
 pub const PRIVATE_INET: bool = (crate::link::channel::CONTAINER_PROCESS
     || matches!(option_env!("SHARED_LOOPBACK"), Some(s) if matches!(s.as_bytes(), b"1")))
     && !matches!(option_env!("LOOPBACK_CLIENT"), Some(s) if matches!(s.as_bytes(), b"1"));
-pub const SOCKET_END: u64 = FD_LIMIT + if PRIVATE_INET { 16 } else { 0 };
+// Keep the descriptor ranges stable across clients and services regardless
+// of which grants are attached. Only the service assigns these numbers.
+const MAX_STREAMS: u64 = 2 * crate::link::channel::local_stream::Lane::COUNT as u64;
+pub const FIRST_STREAM: u64 = 4;
+pub const LOW_STREAMS: usize = (crate::files::FILE_FD - FIRST_STREAM - 2) as usize;
+pub const PROVISIONAL_END: u64 = FD_LIMIT + if PRIVATE_INET {
+    // Keep one provisional socket number available per independent lane.
+    if MAX_STREAMS > 16 { MAX_STREAMS } else { 16 }
+} else { 0 };
+pub const SOCKET_END: u64 = PROVISIONAL_END + MAX_STREAMS.saturating_sub(LOW_STREAMS as u64);
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum EventKind { Pipe(u64), Local, Other }
@@ -337,12 +346,12 @@ impl<'a> Events<'a> {
         }
     }
     pub fn free_socket_number(&self, occupied: impl Fn(u64) -> bool) -> Option<u64> {
-        (FD_LIMIT..SOCKET_END).find(|&fd| !occupied(fd) && self.index(fd).is_none())
+        (FD_LIMIT..PROVISIONAL_END).find(|&fd| !occupied(fd) && self.index(fd).is_none())
     }
     // A local port is scoped to this service VM. No network grant or path
     // entry is involved. Reserve the published port even if it is ephemeral.
     pub fn loopback_socket(&mut self, fd: u64, flags: u64, published: u16, destination: Option<u16>) -> i64 {
-        if !PRIVATE_INET || fd >= SOCKET_END || (BASE..FD_LIMIT).contains(&fd) || self.index(fd).is_some() {
+        if !PRIVATE_INET || fd >= PROVISIONAL_END || (BASE..FD_LIMIT).contains(&fd) || self.index(fd).is_some() {
             return -22;
         }
         let server = if let Some(port) = destination {

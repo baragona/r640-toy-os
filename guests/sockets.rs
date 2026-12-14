@@ -234,23 +234,34 @@ impl Listener {
 }
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const LISTENER: u64 = 3;
-const CLIENT: u64 = 4;
+use crate::events::{FIRST_STREAM as CLIENT, LOW_STREAMS};
 // Independent outbound grants each advertise a full set of lanes. A shared
 // loopback listener instead reserves an accept slot and a second upstream.
 const STREAM_COUNT: usize = if crate::link::channel::LOOPBACK_SERVICE {
     Lane::COUNT + 2
 } else if INDEPENDENT_DIALS && crate::net::SECOND_STREAM_PEER.is_some() {
     2 * Lane::COUNT
+} else if INDEPENDENT_DIALS && crate::net::STREAM_PEER.is_some() {
+    // Accept uses all but the reserved outbound slot.
+    Lane::COUNT + 1
 } else {
     Lane::COUNT
 };
+// Leave one low descriptor each for the shell and console redirection.
+// Larger configurations reserve the remaining numbers above the event range.
+const HIGH_STREAMS: usize = STREAM_COUNT.saturating_sub(LOW_STREAMS);
+const _: () = assert!(crate::events::PROVISIONAL_END + HIGH_STREAMS as u64 <= crate::events::SOCKET_END);
 const _: () = assert!(CONSOLE_ALIAS_BASE < crate::files::FILE_FD);
 // Keep fd 6 in the dedicated outbound slot.
 const STREAM_FDS: [u64; STREAM_COUNT] = {
     let mut fds = [6; STREAM_COUNT];
     let mut i = 0;
     while i < DIAL_SLOT {
-        fds[i] = CLIENT + i as u64 + (i >= 2) as u64;
+        fds[i] = if i < LOW_STREAMS - 1 {
+            CLIENT + i as u64 + (i >= 2) as u64
+        } else {
+            crate::events::PROVISIONAL_END + (i + 1 - LOW_STREAMS) as u64
+        };
         i += 1;
     }
     fds
@@ -278,7 +289,7 @@ const SO_ERROR: u64 = 4;
 const SO_ACCEPTCONN: u64 = 30;
 const TCP_NODELAY: u64 = 1;
 const DIAL_FD: u64 = STREAM_FDS[DIAL_SLOT];
-const SHELL_FD: u64 = CLIENT + STREAM_COUNT as u64;
+const SHELL_FD: u64 = CLIENT + (STREAM_COUNT - HIGH_STREAMS) as u64;
 pub(crate) const CONSOLE_ALIAS_BASE: u64 = SHELL_FD + 1;
 impl<'a> Sockets<'a> {
     #[cfg(linux_diagnostic)]
@@ -918,7 +929,7 @@ impl<'a> Sockets<'a> {
         let native = grant.is_some();
         let extra = index < DIAL_SLOT && self.streams[index].outgoing;
         let redirected_file = (3..crate::files::FILE_FD).contains(&fd) && self.files.status_flags(fd).is_some();
-        let file_fd = redirected_file || fd >= crate::files::FILE_FD && fd != listener_fd && !outbound && !extra;
+        let file_fd = redirected_file || fd >= crate::files::FILE_FD && fd != listener_fd && index == usize::MAX;
         let dial = if extra { index } else { DIAL_SLOT };
         // The shell's mailbox is chosen by its own VMCS group. It cannot use
         // the SSH server's sockets, files, handles or control descriptors.
