@@ -1287,60 +1287,69 @@ impl<'a> Sockets<'a> {
                     _ => -92,
                 }
             }
-            SELECT if !body.is_empty() && body.len() != 16 => -22,
+            SELECT if body.len() % 16 != 0 || body.len() > 2 * (FD_SET_BYTES - 8) => -22,
             SELECT => {
-                let high = if body.is_empty() { &[0u8; 16][..] } else { body };
-                let read = u128::from(fd) | (u128::from(word(high, 0)?) << 64);
-                let write = u128::from(b) | (u128::from(word(high, 1)?) << 64);
-                let mut ready = [0u128; 2];
-                let mut watched = read | write;
+                let tail = body.len() / 2;
+                let width = (8 + tail).max(SELECT_MIN_BYTES);
+                let mut requested: SelectSets = [[0; FD_SET_BYTES]; 2];
+                for (index, low) in [fd, b].into_iter().enumerate() {
+                    requested[index][..8].copy_from_slice(&low.to_le_bytes());
+                    requested[index][8..8 + tail].copy_from_slice(&body[index * tail..][..tail]);
+                }
                 let mut invalid = false;
-                while watched != 0 {
-                    let i = watched.trailing_zeros() as u64;
-                    let bit = 1u128 << i;
-                    watched &= !bit;
-                    let state = if let Some(state) = self.files.fifo_readiness(i).or_else(|| self.events.readiness(i)) {
-                        state
-                    } else if !SSH && matches!(i, 1 | 2) {
-                        4 // Console output is always writable.
-                    } else if TLS_CLIENT && i == 0 {
-                        1
-                    } else if i == listener_fd && owns_listener && matches!(self.listener, Listener::Created | Listener::Bound) {
-                        // A full loopback backlog leaves the socket open for a retry.
-                        0
-                    } else if i == listener_fd && owns_listener && self.listener == Listener::Listening {
-                        u32::from(available.is_some())
-                    } else if i == listener_fd && owns_listener && self.listener == Listener::Dialing {
-                        self.streams[DIAL_SLOT].readiness()
-                    } else if let Some(stream) = self.descriptors[process].stream(&self.streams, i) {
-                        stream.readiness()
-                    } else if SSH && i <= 1 {
-                        let tcp = &self.streams[0].tcp;
-                        u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
-                    } else if self.shell_fd && i == SHELL_FD {
-                        self.shell_io.ready()
-                    } else {
-                        invalid = true;
-                        break;
-                    };
-                    if state & (1 | 8 | 16) != 0 {
-                        ready[0] |= read & bit;
-                    }
-                    if state & 4 != 0 {
-                        ready[1] |= write & bit;
+                let mut n = 0;
+                self.reply[8..8 + 2 * width].fill(0);
+                'sets: for byte in 0..width {
+                    let read = requested[0][byte];
+                    let write = requested[1][byte];
+                    let mut watched = read | write;
+                    while watched != 0 {
+                        let shift = watched.trailing_zeros();
+                        let i = (byte * 8) as u64 + u64::from(shift);
+                        let bit = 1u8 << shift;
+                        watched &= !bit;
+                        let state = if let Some(state) = self.files.fifo_readiness(i).or_else(|| self.events.readiness(i)) {
+                            state
+                        } else if !SSH && matches!(i, 1 | 2) {
+                            4 // Console output is always writable.
+                        } else if TLS_CLIENT && i == 0 {
+                            1
+                        } else if i == listener_fd && owns_listener && matches!(self.listener, Listener::Created | Listener::Bound) {
+                            // A full loopback backlog leaves the socket open for a retry.
+                            0
+                        } else if i == listener_fd && owns_listener && self.listener == Listener::Listening {
+                            u32::from(available.is_some())
+                        } else if i == listener_fd && owns_listener && self.listener == Listener::Dialing {
+                            self.streams[DIAL_SLOT].readiness()
+                        } else if let Some(stream) = self.descriptors[process].stream(&self.streams, i) {
+                            stream.readiness()
+                        } else if SSH && i <= 1 {
+                            let tcp = &self.streams[0].tcp;
+                            u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
+                        } else if self.shell_fd && i == SHELL_FD {
+                            self.shell_io.ready()
+                        } else {
+                            invalid = true;
+                            break 'sets;
+                        };
+                        if state & (1 | 8 | 16) != 0 && read & bit != 0 {
+                            self.reply[8 + byte] |= bit;
+                            n += 1;
+                        }
+                        if state & 4 != 0 && write & bit != 0 {
+                            self.reply[8 + width + byte] |= bit;
+                            n += 1;
+                        }
                     }
                 }
                 if invalid {
                     -9
                 } else {
-                    let n = ready[0].count_ones() + ready[1].count_ones();
                     if n == 0 && !self.deadline_reached(c) {
                         return self.wait_or_again(false);
                     }
-                    self.reply[8..24].copy_from_slice(&ready[0].to_le_bytes());
-                    self.reply[24..40].copy_from_slice(&ready[1].to_le_bytes());
-                    copied = 32;
-                    n as i64
+                    copied = 2 * width;
+                    n
                 }
             }
             POLL if body.is_empty() || body.len() % POLLFD_BYTES != 0 => -22,

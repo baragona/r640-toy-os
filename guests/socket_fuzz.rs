@@ -905,6 +905,19 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
                 live.push((socket, remote, tag));
             }
         }
+        // Watch all readable streams together, including descriptors
+        // allocated above the process's event descriptor table.
+        let mut read = [0u8; FD_SET_BYTES];
+        for &(socket, _, _) in &live {
+            read[socket as usize / 8] |= 1 << (socket % 8);
+        }
+        let first = u64::from_le_bytes(read[..8].try_into().unwrap());
+        let mut tail = [0; 2 * (FD_SET_BYTES - 8)];
+        tail[..FD_SET_BYTES - 8].copy_from_slice(&read[8..]);
+        let (n, ready) = request(service, 0, [SELECT, first, 0, 0], &tail);
+        assert_eq!(n, live.len() as i64);
+        assert_eq!(ready[..FD_SET_BYTES], read);
+        assert_eq!(ready[FD_SET_BYTES..], [0; FD_SET_BYTES]);
         // One event loop can monitor every granted connection at once.
         let poller = request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
         for socket in core::iter::once(fd).chain(live.iter().map(|entry| entry.0)) {
@@ -1131,6 +1144,18 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
         assert_eq!(request(service, 2, [abi::WRITE, peer, 0, 1], b"x").0, 1);
         assert_eq!(request(service, 2, select, &[]).0, 1);
         assert_eq!(poll_one(service, 2, 3, 1).0, 1);
+        // Linux fd_sets have 1024 bits. A high nfds must not hide a
+        // ready low descriptor, or silently ignore a closed high one.
+        let mut tail = [0u8; 240];
+        let (count, ready) = request(service, 2, select, &tail);
+        assert_eq!(count, 1);
+        assert_eq!(ready.len(), 256);
+        assert_eq!(ready[0], 1 << 3);
+        assert!(ready[1..].iter().all(|&b| b == 0));
+        tail[239] = 0x80;
+        assert_eq!(request(service, 2, select, &tail).0, -9);
+        assert_eq!(request(service, 2, select, &[0; 256]).0, -22);
+        assert_eq!(request(service, 2, select, &[0; 17]).0, -22);
         // The real WSGI loader waits on its owner pipe and Unix listener. During
         // concurrent Passenger startup the listener can occupy the upper fd word.
         // Smaller container builds have fewer than 64 descriptors. Exercise

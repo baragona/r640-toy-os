@@ -117,6 +117,12 @@ pub const CONNECT: u64 = 42;
 pub const GETSOCKOPT: u64 = 55;
 pub const GETPEERNAME: u64 = 52;
 pub const SELECT: u64 = 23;
+// x86-64 fd_set. The first word of each set travels in the header.
+// The body carries the rest of read, then the rest of write. Replies
+// contain both complete sets, padded to the original two-word minimum.
+pub const FD_SET_BYTES: usize = 1024 / 8;
+pub const SELECT_MIN_BYTES: usize = 16;
+pub type SelectSets = [[u8; FD_SET_BYTES]; 2];
 
 pub const FSYNC: u64 = 74;
 pub const FDATASYNC: u64 = 75;

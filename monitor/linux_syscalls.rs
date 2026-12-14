@@ -359,7 +359,7 @@ enum Reply {
     Connect,
     Select {
         ptr: [usize; 3],
-        requested: [u128; 2],
+        requested: SelectSets,
         bytes: usize,
     },
     Poll {
@@ -625,16 +625,21 @@ impl Process {
                     true
                 }
                 Reply::Select { ptr, requested, bytes } => {
-                    let Ok(masks) = <&[u8; 32]>::try_from(data) else { return true; };
-                    let (read, write) = masks.split_at(16);
-                    let ready = [u128::from_le_bytes(read.try_into().unwrap()),
-                        u128::from_le_bytes(write.try_into().unwrap()), 0];
-                    if ready[0] & !requested[0] != 0 || ready[1] & !requested[1] != 0
-                        || u64::from(ready[0].count_ones() + ready[1].count_ones()) != ret as u64
-                        || ptr.iter().any(|&p| p != 0 && bytes != 0 && !ram.user_range(p, bytes, true))
-                    { return true; }
-                    for (p, mask) in ptr.into_iter().zip(ready) {
-                        if p != 0 && bytes != 0 { ram.write(p, &mask.to_le_bytes()[..bytes]); }
+                    let width = bytes.max(SELECT_MIN_BYTES);
+                    if data.len() != width * 2 || bytes > FD_SET_BYTES { return true; }
+                    let (read, write) = data.split_at(width);
+                    let mut count = 0;
+                    for (ready, allowed) in [read, write].into_iter().zip(&requested) {
+                        for (&bits, &mask) in ready.iter().zip(allowed) {
+                            if bits & !mask != 0 { return true; }
+                            count += i64::from(bits.count_ones());
+                        }
+                    }
+                    if count != ret || ptr.iter().any(|&p| p != 0 && bytes != 0 && !ram.user_range(p, bytes, true)) {
+                        return true;
+                    }
+                    for (p, set) in ptr.into_iter().zip([read, write, &[0; FD_SET_BYTES]]) {
+                        if p != 0 && bytes != 0 { ram.write(p, &set[..bytes]); }
                     }
                     true
                 }
@@ -880,7 +885,7 @@ impl Process {
                     }
                 }
             }
-            SELECT | 270 if a > 128 || (nr == 270 && gpr[8] != 0) => Some(22),
+            SELECT | 270 if a > (FD_SET_BYTES * 8) as u64 || (nr == 270 && gpr[8] != 0) => Some(22),
             SELECT | 270 => {
                 let ptr = [b as usize, c as usize, gpr[9] as usize];
                 let timeout = gpr[7] as usize;
@@ -889,25 +894,25 @@ impl Process {
                 {
                     Some(14)
                 } else {
-                    let mut sets = [0; 2];
-                    let include = u128::MAX.checked_shr(128 - a as u32).unwrap_or(0);
+                    let mut sets: SelectSets = [[0; FD_SET_BYTES]; 2];
+                    let used = a.div_ceil(8) as usize;
                     for (set, p) in sets.iter_mut().zip(ptr) {
-                        let mut data = [0; 16];
-                        if p != 0 && bytes != 0 {
-                            ram.read(p, &mut data[..bytes]);
+                        if p != 0 && used != 0 && !ram.read(p, &mut set[..used]) {
+                            gpr[0] = (-14i64) as u64;
+                            return Some(true);
                         }
-                        *set = u128::from_le_bytes(data) & include;
+                        if a % 8 != 0 { set[used - 1] &= (1 << (a % 8)) - 1; }
                     }
                     let units = if nr == SELECT { 1_000_000 } else { 1_000_000_000 };
                     let deadline = match wait_deadline(ram, timeout, units) {
                         Ok(value) => value,
                         Err(errno) => { gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
                     };
-                    args = [SELECT, sets[0] as u64, sets[1] as u64, deadline];
+                    args = [SELECT, word(&sets[0], 0)?, word(&sets[1], 0)?, deadline];
                     if bytes > 8 {
-                        for mask in sets {
-                            packet[size..size + 8].copy_from_slice(&((mask >> 64) as u64).to_le_bytes());
-                            size += 8;
+                        for set in &sets {
+                            packet[size..size + bytes - 8].copy_from_slice(&set[8..bytes]);
+                            size += bytes - 8;
                         }
                     }
                     expected = Reply::Select {
@@ -1269,6 +1274,53 @@ mod tests {
     }
 
     #[test]
+    fn select_copies_high_words_and_masks_padding_before_publish() {
+        use super::super::channel::{Direction, Endpoint, Role};
+        use super::super::memory::{Ept, LinuxPages, STACK_TOP};
+        static BANK: MailboxBank = MailboxBank::new();
+        static HIGH: LinuxPages = LinuxPages::new();
+        static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::memory::workload::FILES, &BANK);
+        Ept::new().init(&MAPPED, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        let endpoint = BANK.socket_endpoint(0).unwrap();
+        let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
+        let base = STACK_TOP - 4096;
+        let mut process = Process::with_mailboxes(0, &BANK);
+        let mut regs = [0; 15];
+        regs[0] = SELECT;
+        regs[5] = 1025;
+        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        assert_eq!(regs[0] as i64, -22);
+        for (returned, expected) in [(1, 2), (2, -5)] {
+            let mut input = [0; 256];
+            input[16] = 2; // read fd 129
+            input[255] = 0xff; // only write fd 1016 is below nfds
+            assert!(MAPPED.write(base, &input));
+            regs[0] = 270; // pselect6
+            regs[5] = 1017;
+            regs[4] = base as u64;
+            regs[3] = (base + 128) as u64;
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut request = [0; HEADER + 240];
+            assert_eq!(service.receive(&mut request), Received::Message(request.len()));
+            assert_eq!(word(&request, 0), Some(SELECT));
+            assert_eq!(request[HEADER + 8], 2);
+            assert_eq!(request[HEADER + 239], 1);
+            let mut reply = [0; 8 + 256];
+            reply[0] = 2;
+            reply[8 + 16] = 2;
+            reply[8 + 255] = returned;
+            assert!(service.send(&reply));
+            let mut result = 0;
+            assert!(process.ready(&MAPPED, &mut result));
+            assert_eq!(result as i64, expected);
+            let mut output = [0; 256];
+            assert!(MAPPED.read(base, &mut output));
+            if expected == 2 { input[255] = 1; }
+            assert_eq!(output, input);
+        }
+    }
+
+    #[test]
     fn readlink_keeps_the_destination_private_and_bounds_the_reply() {
         use super::super::channel::{Direction, Endpoint, Role};
         use super::super::memory::{Ept, LinuxPages, STACK_TOP};
@@ -1456,7 +1508,9 @@ mod tests {
         let wanted = 1u128 << 97;
         for (returned, count, want) in [(wanted, 1i64, 1i64), (wanted << 1, 1, -5), (wanted, 0, -5)] {
             let mut process = Process::new(0);
-            process.pending = Some(Reply::Select { ptr: [0; 3], requested: [wanted, 0], bytes: 16 });
+            let mut requested = [[0; FD_SET_BYTES]; 2];
+            requested[0][..16].copy_from_slice(&wanted.to_le_bytes());
+            process.pending = Some(Reply::Select { ptr: [0; 3], requested, bytes: 16 });
             let mut packet = [0u8; 40];
             packet[..8].copy_from_slice(&count.to_le_bytes());
             packet[8..24].copy_from_slice(&returned.to_le_bytes());
@@ -1592,6 +1646,22 @@ mod tests {
             assert_eq!(word(&record, 5), Some(123));
             assert_eq!(record[255], 0);
         }
+        // symlink(2) uses two NUL-terminated strings, like rename(2).
+        let mut process = Process::new(0);
+        let paths = b"target\0/tmp/link\0";
+        assert!(MAPPED.write(dst, paths));
+        let mut regs = [0; 15];
+        regs[0] = 88;
+        regs[5] = dst as u64;
+        regs[4] = (dst + 7) as u64;
+        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        let mut msg = [0; HEADER + 17];
+        assert_eq!(kernel.receive(&mut msg), Received::Message(msg.len()));
+        assert_eq!(word(&msg, 0), Some(SYMLINK));
+        assert_eq!(&msg[HEADER..], paths);
+        assert!(kernel.send(&0i64.to_le_bytes()));
+        assert!(process.ready(&MAPPED, &mut regs[0]));
+        assert_eq!(regs[0], 0);
         for (nr, now) in [(UTIMENSAT, false), (UTIMENSAT, true), (84, false)] {
             let mut process = Process::new(0);
             let mut regs = [0; 15];
@@ -2035,7 +2105,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 84 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
+                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         7 | 9 | 10 | 11 | 42 => assert!(alive && regs[0] as i64 == -22),
