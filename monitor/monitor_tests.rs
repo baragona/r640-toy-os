@@ -1394,7 +1394,7 @@ fn both_image_executables_load_their_own_interpreter() {
     assert_eq!(elf_word(&counts, 8), peer::ENVIRONMENT.len());
     for (index, expected) in peer::ARGS.iter().chain(peer::ENVIRONMENT).enumerate() {
         let mut pointer = [0; 8];
-        assert!(PEER.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_pointers) + index * 8, &mut pointer));
+        assert!(PEER.read(boot::INITIAL_SP + index * 8, &mut pointer));
         let mut value = vec![0; expected.len() + 1];
         assert!(PEER.read(usize::from_le_bytes(pointer), &mut value));
         assert_eq!(value.pop(), Some(0));

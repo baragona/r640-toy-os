@@ -28,25 +28,25 @@ class LaunchPacket(unittest.TestCase):
     def test_launch_strings_include_terminators_and_separate_exec_filename(self):
         for primary in (True, False):
             overhead = len(b"tool\0K=\0") + (0 if primary else len(b"/bin/tool\0"))
-            value = "K=" + "x" * (11 * 1024 - overhead)
+            value = "K=" + "x" * (24 * 1024 - overhead)
             self.package(["tool"], [value], primary=primary)
             with self.assertRaises(subprocess.CalledProcessError) as error:
                 self.package(["tool"], [value + "x"], primary=primary)
             self.assertIn(b"exceed the initial stack", error.exception.stderr)
 
     def test_primary_uses_the_same_pointer_and_string_storage(self):
-        args = ["tool"] + ["arg"] * 75
+        args = ["tool"] + ["arg"] * 459
         env = [f"K{i}=x" for i in range(19)]
         self.assertIn(b"pub const ARGS", self.package(args, env, primary=True))
-        for invalid in (args + ["extra"], ["tool", "x" * (11 * 1024)]):
+        for invalid in (args + ["extra"], ["tool", "x" * (24 * 1024)]):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.package(invalid, env, primary=True)
 
     def test_arguments_and_environment_share_the_stack_pointer_budget(self):
-        args = ["tool"] + [f"file{i}" for i in range(85)]
-        env = [f"K{i}=x" for i in range(9)]
+        args = ["tool"] + [f"file{i}" for i in range(239)]
+        env = [f"K{i}=x" for i in range(239)]
         self.assertEqual(self.package(args, env),
-                         bytes([86, 9]) + ("\0".join(args + env) + "\0").encode())
+                         bytes([240, 239]) + ("\0".join(args + env) + "\0").encode())
         with self.assertRaises(subprocess.CalledProcessError) as error:
             self.package(args + ["extra"], env)
         self.assertIn(b"invalid container launch arguments", error.exception.stderr)

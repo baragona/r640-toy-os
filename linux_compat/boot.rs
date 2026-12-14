@@ -6,7 +6,7 @@ pub const SHELL: u64 = 1;
 pub const SQL_WRITER: u64 = 2;
 pub const SQL_RECOVERY: u64 = 3;
 pub const EXEC: u64 = 4;
-pub const STRING_OFFSET: usize = 1024;
+pub const STRING_OFFSET: usize = 4096;
 // argc, two terminators and fourteen auxiliary pairs precede the random seed.
 pub const STACK_FIXED_WORDS: usize = 3 + 14 * 2;
 pub const SEED_WORDS: usize = 2;
@@ -28,7 +28,6 @@ pub struct Boot {
     pub exec_pid: u64, // low word pid, high word parent pid
     pub exec_counts: [u64; 2], // argc, envc
     pub exec_filename: u64,
-    pub exec_pointers: [u64; EXEC_POINTERS],
 }
 
 impl Default for Boot {
@@ -36,14 +35,14 @@ impl Default for Boot {
         Self { header: Header::default(), header_segment: 0, segment_offset: 0,
             program_bias: 0, interpreter_bias: 0, interpreter_entry: 0, variant: MAIN,
             entropy: [0; 2], paging: [0; 4], exec_pid: 0, exec_counts: [0; 2],
-            exec_filename: 0, exec_pointers: [0; EXEC_POINTERS] }
+            exec_filename: 0 }
     }
 }
 
 // Leave the final low-memory page available for a fixed ELF program header.
 pub const INITIAL_STACK_END: usize = 0x1f_f000;
-// Three pages leave 11 KiB for inherited environment and argument strings.
-pub const LAUNCH_BYTES: usize = 3 * 4096;
+// One page holds pointers, auxiliary entries and seed. Six hold strings.
+pub const LAUNCH_BYTES: usize = 7 * 4096;
 pub const INITIAL_SP: usize = INITIAL_STACK_END - LAUNCH_BYTES;
 
 #[repr(transparent)]

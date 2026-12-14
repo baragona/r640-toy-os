@@ -184,7 +184,7 @@ impl Arguments {
     pub fn install(&self, dest: &Ram, ids: u64) -> Result<(), i32> {
         let record = |offset, value: u64| dest.write(BOOT_INFO + offset, &value.to_ne_bytes()).then_some(()).ok_or(14);
         for (index, &offset) in self.offsets[..self.counts.iter().sum()].iter().enumerate() {
-            record(core::mem::offset_of!(boot::Boot, exec_pointers) + index * 8, (STRINGS + offset) as u64)?;
+            dest.write(boot::INITIAL_SP + index * 8, &(STRINGS + offset).to_ne_bytes()).then_some(()).ok_or(14)?;
         }
         for (group, count) in self.counts.into_iter().enumerate() {
             record(core::mem::offset_of!(boot::Boot, exec_counts) + group * 8, count as u64)?;
@@ -246,7 +246,7 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     let strings = boot::INITIAL_SP + boot::STRING_OFFSET;
     for (index, offset) in [0, 10, 14].into_iter().enumerate() {
         let mut address = [0; 8];
-        CHILD.read(BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_pointers) + 8 * index, &mut address);
+        CHILD.read(boot::INITIAL_SP + 8 * index, &mut address);
         assert_eq!(usize::from_ne_bytes(address), strings + offset);
     }
     let mut contents = [0; 24];
@@ -267,11 +267,49 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
 }
 
 #[test]
+fn exec_installs_long_vectors_on_the_child_stack_without_packet_count_limits() {
+    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static SOURCE: Ram = Ram::with_linux_pages(&HIGH);
+    static CHILD: Ram = Ram::new();
+    super::memory::Ept::new().init(&SOURCE, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let argc = 320;
+    let base = boot::INITIAL_SP;
+    let arg = base + 4096;
+    let env = base + (argc + 1) * 8;
+    assert!(SOURCE.write(arg, b"/tool\0K=value\0"));
+    for i in 0..argc {
+        assert!(SOURCE.write(base + i * 8, &arg.to_ne_bytes()));
+    }
+    assert!(SOURCE.write(base + argc * 8, &[0; 8]));
+    assert!(SOURCE.write(env, &(arg + 6).to_ne_bytes()));
+    assert!(SOURCE.write(env + 8, &[0; 8]));
+    prepare(&SOURCE, &CHILD, b"/tool", arg, [base, env], 1).unwrap();
+    let word = |addr| {
+        let mut bytes = [0; 8];
+        assert!(CHILD.read(addr, &mut bytes));
+        u64::from_ne_bytes(bytes)
+    };
+    let counts = BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_counts);
+    let mut info = boot::Boot {
+        variant: boot::EXEC,
+        exec_counts: [word(counts), word(counts + 8)],
+        exec_filename: word(BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_filename)),
+        ..Default::default()
+    };
+    info.header.0.copy_from_slice(&crate::TEST_PROGRAM[..64]);
+    let mut words = core::array::from_fn(|i| word(base + i * 8));
+    crate::launch::prepare(&info, STRINGS, 0, &mut [], &mut words).unwrap();
+    assert_eq!(words[0], argc as u64);
+    for i in 0..argc { assert_eq!(words[i + 1], (STRINGS + 6 * i) as u64); }
+    assert_eq!(&words[argc + 1..argc + 4], &[0, (STRINGS + 6 * argc) as u64, 0]);
+}
+
+#[test]
 fn launch_strings_end_before_the_fixed_elf_page() {
     static DEST: Ram = Ram::new();
     let mut args = Arguments::new();
     let mut packet = b"\x01\x01tool\0K=".to_vec();
-    packet.resize(2 + 11 * 1024 - b"\0/tool\0".len(), b'x');
+    packet.resize(2 + args.strings.len() - b"\0/tool\0".len(), b'x');
     packet.push(0);
     args.capture_image_launch(&packet, b"/tool").unwrap();
     assert_eq!(args.used, args.strings.len());
@@ -295,7 +333,7 @@ fn manager_launch_copies_empty_arguments_and_rejects_invalid_vectors() {
     assert_eq!(args.counts, [3, 1]);
     assert_eq!(&args.offsets[..4], &[0, 5, 6, 11]);
     assert_eq!(&args.strings[..args.used], b"tool\0\0ping\0K=V\0/tool\0");
-    for header in [[0, 1], [boot::EXEC_POINTERS as u8, 1]] {
+    for header in [[0, 1], [255, 255]] {
         assert!(source.write(0, &header));
         assert_eq!(args.capture_launch(source, 0, b"/tool"), Err(7));
     }
@@ -318,16 +356,16 @@ fn script_exec_preserves_tail_and_environment_through_nested_headers() {
 #[test]
 fn interpreter_prefix_shares_the_pointer_budget_with_the_environment() {
     let files: [(&str, &[u8]); 2] = [("/script", b"#!/tool option\n"), ("/tool", b"\x7fELF")];
-    for envc in [79, 80] {
-        let mut packet = vec![14, envc];
-        for _ in 0..14 { packet.extend_from_slice(b"arg\0"); }
+    for envc in [237, 238] {
+        let mut packet = vec![240, envc];
+        for _ in 0..240 { packet.extend_from_slice(b"arg\0"); }
         for _ in 0..envc { packet.extend_from_slice(b"K=V\0"); }
         let mut args = Arguments::new();
         args.capture_image_launch(&packet, b"/script").unwrap();
         let result = args.executable(&["/script", "/tool"], &files, 0);
-        if envc == 79 {
+        if envc == 237 {
             assert_eq!(result.unwrap().0, 1);
-            assert_eq!(args.counts, [16, 79]);
+            assert_eq!(args.counts, [242, 237]);
         } else {
             assert_eq!(result, Err(7));
         }

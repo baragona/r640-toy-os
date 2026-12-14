@@ -17,8 +17,8 @@ rows = []
 args = []
 environment = []
 # linux_compat/boot.rs EXEC_POINTERS is shared by argv and envp.
-STRING_OFFSET = 1024
-LAUNCH_BYTES = 3 * 4096  # linux_compat/boot.rs
+STRING_OFFSET = 4096
+LAUNCH_BYTES = 7 * 4096  # linux_compat/boot.rs
 EXEC_POINTERS = STRING_OFFSET // 8 - (3 + 14 * 2) - 2
 image_request = os.environ.get("IMAGE_LAUNCH_REQUEST")
 
@@ -62,7 +62,7 @@ def stack_strings(items, extra_bytes=0):
 
 
 def launch_request(command, environment, executable):
-    if not command or not command[0]:
+    if not command or not command[0] or max(len(command), len(environment)) > 255:
         raise ValueError("invalid container launch arguments")
     strings = stack_strings(command + environment, len(executable.encode()) + 1)
     return bytes([len(command), len(environment)]) + strings

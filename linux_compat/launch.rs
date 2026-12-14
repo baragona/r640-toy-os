@@ -38,13 +38,7 @@ pub fn prepare(
     use super::boot::{MAIN, SHELL, SQL_RECOVERY, SQL_WRITER};
     let role = boot.variant;
     if role == super::boot::EXEC {
-        let mut layout = [0; super::stack::BOOT_WORDS];
-        layout[..4].copy_from_slice(&boot.aux_image()?);
-        layout[4] = random;
-        layout[5] = boot.exec_counts[1];
-        layout[6] = boot.exec_counts[0];
-        for (slot, pointer) in layout[7..].iter_mut().zip(boot.exec_pointers) { *slot = pointer; }
-        return super::stack::initialize(header, &layout, boot.exec_filename);
+        return super::stack::initialize(header, boot.aux_image()?, random, boot.exec_counts, boot.exec_filename);
     }
     let args: &[&[u8]] = if role == MAIN && !workload::ARGS.is_empty() {
         workload::ARGS
@@ -174,21 +168,20 @@ pub fn prepare(
             .checked_add(start)
             .map(|p| p as u64)
     };
-    let mut layout = [0; super::stack::BOOT_WORDS];
-    layout[..4].copy_from_slice(&boot.aux_image()?);
-    layout[4] = random;
-    layout[6] = args.len() as u64;
+    let pointers = &mut header[..super::boot::EXEC_POINTERS];
+    let mut envc = 0;
     for (i, arg) in args.iter().enumerate() {
-        *layout.get_mut(7 + i)? = copy(arg)?;
+        *pointers.get_mut(i)? = copy(arg)?;
     }
     let default = env.into_iter();
     let custom = workload::ENVIRONMENT.iter().copied().filter(|_| role == MAIN);
     let environment = custom.chain(default.filter(|_| role != MAIN || workload::ENVIRONMENT.is_empty()));
     for (index, value) in environment.enumerate() {
-        *layout.get_mut(7 + args.len() + index)? = copy(value)?;
-        layout[5] += 1;
+        *pointers.get_mut(args.len() + index)? = copy(value)?;
+        envc += 1;
     }
-    super::stack::initialize(header, &layout, layout[7])
+    let filename = pointers[0];
+    super::stack::initialize(header, boot.aux_image()?, random, [args.len() as u64, envc], filename)
 }
 
 #[cfg(test)]
