@@ -837,7 +837,7 @@ pub struct Page {
     pub packages: PackageSlots,
     stream_flags: AtomicU8,
     extra_streams: [local_stream::RingCursors; local_stream::EXTRA_LANES],
-    stream_tail: [AtomicU8; local_stream::EXTRA_CAPACITY],
+    stream_tail: [AtomicU8; local_stream::TAIL_BYTES],
     pub mapped_files: [AtomicU16; FILE_REFS],
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
@@ -845,7 +845,7 @@ const _: () = assert!(core::mem::size_of::<Page>() == 4096);
 impl Page {
     pub const fn empty() -> Self {
         Self {
-            stream_tail: [const { AtomicU8::new(0) }; local_stream::EXTRA_CAPACITY],
+            stream_tail: [const { AtomicU8::new(0) }; local_stream::TAIL_BYTES],
             mapped_files: [const { AtomicU16::new(0) }; FILE_REFS],
             published: AtomicU32::new(0),
             acknowledged: AtomicU32::new(0),

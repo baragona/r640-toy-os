@@ -6,15 +6,18 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 // The manager grants two ordinary IPC pages exclusively to this service pair.
 // Both kernel services use the stream format for their full lifetime.
-// Keep one ring in the page tail and split the frame among the rest.
+// Pack whole rings into the frame, then use the page tail for the overflow.
 // Power-of-two lengths preserve the index when a u32 cursor wraps.
 pub(super) const EXTRA_LANES: usize = super::budget(option_env!("EXTRA_STREAM_LANES"), 2, 16);
 const _: () = assert!(EXTRA_LANES >= 2);
 // Keep the page grant fixed. More concurrent clients trade burst size for lanes.
 pub(super) const EXTRA_CAPACITY: usize = match EXTRA_LANES { 2..=4 => 512, 5..=8 => 256, _ => 128 };
 const _: () = assert!(EXTRA_CAPACITY.is_power_of_two());
-const CAPACITY: usize = if EXTRA_LANES >= 4 { EXTRA_CAPACITY } else { 2 * EXTRA_CAPACITY };
-const _: () = assert!(CAPACITY + (EXTRA_LANES - 1) * EXTRA_CAPACITY <= super::FRAME_CAPACITY);
+// Keep room for two 128-byte records on the primary connection. Otherwise
+// two peers writing before reading can fill both directions during setup.
+const CAPACITY: usize = match EXTRA_LANES { 2..=3 => 1024, 4 => 512, _ => 256 };
+const FRAME_LANES: usize = (super::FRAME_CAPACITY - CAPACITY) / EXTRA_CAPACITY;
+pub(super) const TAIL_BYTES: usize = EXTRA_LANES.saturating_sub(FRAME_LANES) * EXTRA_CAPACITY;
 const _: () = assert!(CAPACITY.is_power_of_two() && CAPACITY <= super::MAX_FRAME);
 const LISTENING: u8 = 1;
 const CONNECTING: u8 = 2;
@@ -74,12 +77,12 @@ impl<'a> Stream<'a> {
         let Some(index) = lane.index().checked_sub(1) else { return Self::new(own, peer); };
         fn end(p: &Page, index: usize) -> End<'_> {
             let r = &p.extra_streams[index];
-            let payload = if index == EXTRA_LANES - 1 {
-                &p.stream_tail[..]
+            let (storage, start) = if index < FRAME_LANES {
+                (&p.payload[..], CAPACITY + index * EXTRA_CAPACITY)
             } else {
-                let start = CAPACITY + index * EXTRA_CAPACITY;
-                &p.payload[start..start + EXTRA_CAPACITY]
+                (&p.stream_tail[..], (index - FRAME_LANES) * EXTRA_CAPACITY)
             };
+            let payload = &storage[start..start + EXTRA_CAPACITY];
             End { published: &r.published, acknowledged: &r.acknowledged,
                 stream_flags: &r.flags, payload }
         }
@@ -220,6 +223,26 @@ impl<'a> Stream<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn primary_stream_accepts_crossed_bursts_with_all_lanes_configured() {
+        let (a, b) = (Page::empty(), Page::empty());
+        let client = Stream::new(&a, &b);
+        let server = Stream::new(&b, &a);
+        server.set_listening(true);
+        client.connect().unwrap();
+        assert!(server.accept());
+        // Both peers can send a second small record before either starts reading.
+        for _ in 0..2 {
+            assert_eq!(client.write(&[1; 128]), Ok(128));
+            assert_eq!(server.write(&[2; 128]), Ok(128));
+        }
+        for (receiver, byte) in [(client, 2), (server, 1)] {
+            let mut data = [0; 256];
+            assert_eq!(receiver.read(&mut data, false), Ok(data.len()));
+            assert_eq!(data, [byte; 256]);
+        }
+    }
+
     #[test]
     fn every_connection_can_exchange_a_burst_before_either_side_reads() {
         let (a, b) = (Page::empty(), Page::empty());
