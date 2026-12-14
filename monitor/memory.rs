@@ -1537,6 +1537,11 @@ impl Ept {
                 ram.write(base + 4, &(context as u64).to_le_bytes()).then_some(())?;
             }
         }
+        // Only a low stack needs space below the entry guard. Mounted services
+        // use their storage segment, checked before the stack is installed.
+        let library_limit = if !LARGE_KERNEL_STACK { ENTRY }
+            else if ram.has_service_stack(role) { ENTRY - PAGE }
+            else { ENTRY - PAGE - MIN_KERNEL_STACK_BYTES };
         let mut library_end = super::channel::KERNEL_LIBRARY_BASE;
         let mut interpreter = None;
         let mut interpreter_base = 0;
@@ -1632,7 +1637,7 @@ impl Ept {
                 } else if role == Role::Kernel
                     && addr == super::channel::KERNEL_LIBRARY_BASE
                     && addr >= low_leaf_end(banks)
-                    && end <= if LARGE_KERNEL_STACK { ENTRY - MIN_KERNEL_STACK_BYTES - PAGE } else { ENTRY }
+                    && end <= library_limit
                     && perms as u64 == READ
                     && size == mem
                 {

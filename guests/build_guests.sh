@@ -188,7 +188,11 @@ PYMOUNT
     # mailboxes. Place its constants in the existing read-only library segment.
     library_limit=0x100000
     if [ "$role" = kernel ] && { [ "${LINUX_MODE:-}" = container ] || [ -n "${PEER_IMAGE_FILES:-}" ] || [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; }; then
-        if [ "$large_stack" = 1 ]; then library_limit=$((0x100000 - min_stack - 4096)); fi
+        if [ "$large_stack" = 1 ]; then
+            # A mounted service already has a high stack. Keep the guard in both layouts.
+            library_limit=$((0x100000 - 4096))
+            if [ "$stack_bytes" = 0 ]; then library_limit=$((library_limit - min_stack)); fi
+        fi
         echo '*(.rodata .rodata.*)' > "$out/early_rodata.ld"
     else
         : > "$out/early_rodata.ld"

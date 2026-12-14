@@ -244,6 +244,39 @@ fn elf_headers(elf: &[u8]) -> impl Iterator<Item=&[u8]> {
 }
 
 #[test]
+fn kernel_library_stops_at_the_guard_for_its_stack_layout() {
+    if !channel::LARGE_KERNEL_STACK { return; }
+    static RAM: Ram = Ram::new();
+    reserve_service_storage(&RAM);
+    let role = channel::Role::Kernel;
+    let high_stack = RAM.start(role).1 >= (4 << 20);
+    let guard = ENTRY - PAGE - if high_stack { 0 } else { channel::MIN_KERNEL_STACK_BYTES };
+    let mut elf = include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).to_vec();
+    let base = channel::KERNEL_LIBRARY_BASE;
+    let index = elf_headers(&elf).position(|h| elf_word(h, 16) == base).unwrap();
+    let header = elf_word(&elf, 32) + index * 56;
+    // Point the library header at a padded copy, leaving all other segments intact.
+    let offset = elf.len().next_multiple_of(PAGE);
+    let start = elf_word(&elf, header + 8);
+    let len = elf_word(&elf, header + 32);
+    elf.resize(offset, 0);
+    elf.extend_from_within(start..start + len);
+    elf.resize(offset + guard - base + 1, 0);
+    elf[header + 8..header + 16].copy_from_slice(&offset.to_le_bytes());
+    for extra in [0, 1] {
+        let size = (guard - base + extra).to_le_bytes();
+        elf[header + 32..header + 40].copy_from_slice(&size);
+        elf[header + 40..header + 48].copy_from_slice(&size);
+        let mut ept = Ept::new();
+        assert_eq!(ept.init(&RAM, role, &elf).is_some(), extra == 0);
+        if extra == 0 {
+            assert_eq!(ept.permissions(guard - PAGE), 1);
+            assert_eq!(ept.permissions(guard), 0);
+        }
+    }
+}
+
+#[test]
 fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
     static HIGH: memory::LinuxPages = memory::LinuxPages::new();
     static RAM: [Ram; 5] = [
