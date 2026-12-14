@@ -47,7 +47,7 @@ def read_page(wire, address):
     return words
 
 
-def snapshot(wire, base, count, vm):
+def snapshot(wire, base, count, vm, *, by_vm=False):
     result = Counter()
     for index in range(count):
         page = read_page(wire, base + 4096 * index)
@@ -55,10 +55,10 @@ def snapshot(wire, base, count, vm):
             continue
         for label, value in zip(("other-nr", "clock", "copy-out", "exchange-record",
                                  "exchange-word", "other-helper"), page[1:7]):
-            result[label] += value
+            result[(page[0], label) if by_vm else label] += value
         for nr, value in enumerate(page[8:]):
             if value:
-                result[nr] += value
+                result[(page[0], nr) if by_vm else nr] += value
     if not result:
         raise ValueError("no vCPU assigned to this VM")
     return +result
@@ -68,7 +68,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", type=Path, default=Path("serial.log"))
     parser.add_argument("--qmp", default="qmp.sock")
-    parser.add_argument("--vm", type=int, help="decimal VM index, default all VMs")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--by-vm", action="store_true", help="prefix each count with its decimal VM index")
+    scope.add_argument("--vm", type=int, help="decimal VM index, default all VMs")
     parser.add_argument("--seconds", type=float, help="sample interval, default since boot")
     args = parser.parse_args()
     base, count = layout(args.log)
@@ -79,16 +81,19 @@ def main():
             if "QMP" not in json.loads(wire.readline()):
                 raise ValueError("expected QMP greeting")
             request(wire, "qmp_capabilities")
-            counts = snapshot(wire, base, count, args.vm)
+            counts = snapshot(wire, base, count, args.vm, by_vm=args.by_vm)
             if args.seconds is not None:
                 time.sleep(args.seconds)
-                later = snapshot(wire, base, count, args.vm)
+                later = snapshot(wire, base, count, args.vm, by_vm=args.by_vm)
                 later.subtract(counts)
                 if any(n < 0 for n in later.values()):
                     raise ValueError("counter reset during measurement")
                 counts = later
     for key, value in counts.most_common():
         if value:
+            if args.by_vm:
+                vm, key = key
+                print(vm, end=" ")
             kind = "syscall" if isinstance(key, int) or key == "other-nr" else "shim"
             print(value, kind, key)
 

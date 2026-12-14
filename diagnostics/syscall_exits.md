@@ -11,11 +11,15 @@ Run from the QEMU directory with paths adjusted to the checkout.
 ```sh
 python3 diagnostics/syscall_exits.py
 python3 diagnostics/syscall_exits.py --vm 4 --seconds 10
+python3 diagnostics/syscall_exits.py --by-vm --seconds 10
 ```
 
 The first command ranks all vCPUs since boot. The second samples one VM
 during a workload. Each row shows a count, the exit type and the original
 x86-64 syscall number or shim helper. Numbers above 503 share `other-nr`.
+The third samples all VMs in one pass per snapshot. Each output row starts
+with the decimal VM index. Reused worker slots accumulate counts across
+executables, so correlate the interval with worker start and exit events.
 A validated SYSCALL reflected to the shim still counts as one exit.
 Additional shim CPUID exits are separate rows. Timer exits, page faults,
 invalid instructions and calls completed without exits are outside this

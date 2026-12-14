@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
+import io
 import unittest
 from unittest.mock import patch
 
@@ -23,6 +24,31 @@ class Profiles(unittest.TestCase):
             self.assertEqual(profile.snapshot(None, 4096, 3, None)[0], 6)
             with self.assertRaises(ValueError):
                 profile.snapshot(None, 4096, 3, 7)
+
+    def test_grouped_snapshot_reads_each_page_once(self):
+        pages = [[vm, 0, 2] + [0] * 5 + [value] + [0] * 503
+                 for vm, value in [(4, 3), (7, 10), (4, 5)]]
+        with patch.object(profile, "read_page", side_effect=pages) as read:
+            counts = profile.snapshot(None, 4096, 3, None, by_vm=True)
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual(counts, {(4, 0): 8, (7, 0): 10,
+                                  (4, "clock"): 4, (7, "clock"): 2})
+
+    def test_grouped_interval_reports_per_vm_deltas(self):
+        def page(vm, count):
+            return [vm] + [0] * 7 + [count] + [0] * 503
+
+        samples = [page(4, 9), page(7, 20), page(4, 13), page(7, 23)]
+        with (patch("sys.argv", ["profile", "--by-vm", "--seconds", "0"]),
+              patch.object(profile, "layout", return_value=(4096, 2)),
+              patch.object(profile.socket, "socket") as sock,
+              patch.object(profile, "request"),
+              patch.object(profile, "read_page", side_effect=samples),
+              patch("sys.stdout", new_callable=io.StringIO) as output):
+            wire = sock.return_value.__enter__.return_value.makefile.return_value
+            wire.__enter__.return_value.readline.return_value = b'{"QMP": {}}'
+            profile.main()
+        self.assertEqual(output.getvalue().splitlines(), ["4 4 syscall 0", "7 3 syscall 0"])
 
     def test_short_qmp_read_is_an_error(self):
         with patch.object(profile, "request", return_value="00001000: 0x0000000000000001"):
