@@ -1272,6 +1272,9 @@ impl<'a> Sockets<'a> {
                         4 // Console output is always writable.
                     } else if TLS_CLIENT && i == 0 {
                         1
+                    } else if i == listener_fd && owns_listener && matches!(self.listener, Listener::Created | Listener::Bound) {
+                        // A full loopback backlog leaves the socket open for a retry.
+                        0
                     } else if i == listener_fd && owns_listener && self.listener == Listener::Listening {
                         u32::from(available.is_some())
                     } else if i == listener_fd && owns_listener && self.listener == Listener::Dialing {

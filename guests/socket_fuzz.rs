@@ -1690,6 +1690,12 @@ fn spawn_can_redirect_a_stream_socket_to_standard_output() {
         assert_eq!(request(&mut service, 0, [abi::WRITE, listener, 0, 1], b"x").0, 1);
         assert_eq!(request(&mut service, 0, [abi::READ, peer, 0, 1], &[]).1, b"x");
         assert_eq!(request(&mut service, 0, [abi::CLOSE, listener, 0, 0], &[]).0, 0);
+        let socket = request(&mut service, 0, [abi::SOCKET, 2, 1, 0], &[]).0 as u64;
+        assert_eq!(socket, 3);
+        let writable = [abi::SELECT, 0, 1 << socket, 0];
+        assert_eq!(request(&mut service, 0, writable, &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, socket, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, writable, &[]).0, -9);
     }
     assert_eq!(request(&mut service, 0, [abi::DUP2, source, 1, 0], &[]).0, 1);
     assert_eq!(request(&mut service, 0, [abi::CLOSE, source, 0, 0], &[]).0, 0);
