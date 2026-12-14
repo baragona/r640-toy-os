@@ -10,7 +10,7 @@ Two VMs may share a page for reading. They cannot each own writable fields
 on that page. Explicit application data shared writable by several processes
 (e.g. MAP_SHARED) carries no trusted IPC metadata.
 
-Local streams currently use two pages per pair of services. Each page holds
+Local streams currently use two data pages per pair of services. Each page holds
 outgoing bytes, the publication cursor, the acknowledgment for incoming bytes
 and connection flags for that endpoint. A connection generation bit is a
 reuse handshake within a grant. It cannot authorize a new grant.
@@ -29,7 +29,10 @@ and each acknowledgment once and uses the least remaining room. A slow or
 dishonest reader can stall that lane. An independent lane per producer
 keeps other senders independent. Request and reply use opposite lanes.
 
-Use wrapping u32 byte positions and a power-of-two capacity below 2^31.
+Stream positions wrap at 2^32. Pipes use the same lanes inside the service,
+where descriptor operations serialize access. For a non-power-of-two pipe
+capacity, positions wrap at twice the capacity and larger positions are invalid.
+Pipe writes publish the entire request or leave the ring untouched.
 Reject a wrapping distance greater than capacity before indexing. A producer
 writes atomic bytes relaxed, then publishes its head with release ordering.
 A consumer acquires that head, copies bytes into private storage, then
@@ -44,7 +47,19 @@ closure, after a wake. A cursor wrapping to an earlier value cannot hide a
 full lap from a conforming paused reader because its acknowledgment bounds
 the producer.
 
-## Region lifecycle and parking (target contract)
+## Static region lifetime
+
+Each private pair also shares one monitor-owned control page. Only the
+participating kernel services map it, read-only through EPT. The low 32 bits
+of one atomic word hold membership, the high 32 bits the epoch. Both members
+start live at epoch one. A kernel retirement clears its bit and increments
+the epoch in one operation. Duplicate exits do nothing. Membership can only
+shrink, so the epoch cannot wrap. Local streams check for the original pair
+before and after copying. Departure ends every lane, even with unread data.
+An ordinary stream shutdown still allows draining. These pages stay reserved
+for the boot. Closing a pair does not withdraw its translations.
+
+## Dynamic membership and parking (target contract)
 
 The monitor owns a separate read-only-to-members control page with membership,
 a nonrepeating epoch and terminal state. Bind rights to region, epoch, member
@@ -71,4 +86,4 @@ or a monitor-owned aggregate. The existing socket wake path remains separate.
 
 The lane implementation supports multiple readers. Local streams use one
 reader per direction. Dynamic region membership, shared parking, device
-grants and migration of pipes and service RPC are future work.
+grants and migration of service RPC and NIC queues are future work.

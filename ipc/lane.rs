@@ -4,7 +4,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 
 #[derive(Debug, PartialEq)]
-pub(super) struct InvalidCursor;
+pub(crate) struct InvalidCursor;
 
 // The cursor is the event word. Keep the writer separate from peer observers.
 #[derive(Clone, Copy)]
@@ -14,24 +14,36 @@ impl Event<'_> {
     fn publish(self, value: u32) { self.0.store(value, Release); }
 }
 
-pub(super) struct Producer<'a, const N: usize> {
+pub(crate) struct Producer<'a, const N: usize> {
     pub bytes: &'a [AtomicU8],
     pub head: &'a AtomicU32,
     pub readers: [&'a AtomicU32; N],
 }
 
-pub(super) struct Consumer<'a> {
+pub(crate) struct Consumer<'a> {
     pub bytes: &'a [AtomicU8],
     pub head: &'a AtomicU32,
     pub cursor: &'a AtomicU32,
 }
 
 fn distance(head: u32, cursor: u32, capacity: usize) -> Result<usize, InvalidCursor> {
-    let used = head.wrapping_sub(cursor) as usize;
-    if !capacity.is_power_of_two() || capacity >= 1 << 31 || used > capacity {
-        return Err(InvalidCursor);
-    }
+    if capacity == 0 || capacity >= 1 << 31 { return Err(InvalidCursor); }
+    let used = if capacity.is_power_of_two() {
+        head.wrapping_sub(cursor) as usize
+    } else {
+        // Pipe sizes follow the syscall payload. Wrap on two complete laps
+        // so the byte index stays continuous even when capacity doesn't divide 2^32.
+        let limit = 2 * capacity as u64;
+        if head as u64 >= limit || cursor as u64 >= limit { return Err(InvalidCursor); }
+        ((head as u64 + limit - cursor as u64) % limit) as usize
+    };
+    if used > capacity { return Err(InvalidCursor); }
     Ok(used)
+}
+
+fn advance(pos: u32, n: usize, capacity: usize) -> u32 {
+    if capacity.is_power_of_two() { pos.wrapping_add(n as u32) }
+    else { ((pos as u64 + n as u64) % (2 * capacity as u64)) as u32 }
 }
 
 impl<const N: usize> Producer<'_, N> {
@@ -51,12 +63,21 @@ impl<const N: usize> Producer<'_, N> {
     }
 
     pub fn write(&self, src: &[u8]) -> Result<usize, InvalidCursor> {
+        self.push(src, false)
+    }
+
+    pub fn write_all(&self, src: &[u8]) -> Result<bool, InvalidCursor> {
+        Ok(self.push(src, true)? == src.len())
+    }
+
+    fn push(&self, src: &[u8], whole: bool) -> Result<usize, InvalidCursor> {
         let head = self.head.load(Relaxed);
         let n = src.len().min(self.space(head)?);
+        if whole && n < src.len() { return Ok(0); }
         for (i, &byte) in src[..n].iter().enumerate() {
             self.bytes[(head as usize + i) % self.bytes.len()].store(byte, Relaxed);
         }
-        if n > 0 { Event(self.head).publish(head.wrapping_add(n as u32)); }
+        if n > 0 { Event(self.head).publish(advance(head, n, self.bytes.len())); }
         Ok(n)
     }
 }
@@ -76,7 +97,7 @@ impl Consumer<'_> {
         for (i, byte) in dst[..n].iter_mut().enumerate() {
             *byte = self.bytes[(cursor as usize + i) % self.bytes.len()].load(Relaxed);
         }
-        if n > 0 && !peek { Event(self.cursor).publish(cursor.wrapping_add(n as u32)); }
+        if n > 0 && !peek { Event(self.cursor).publish(advance(cursor, n, self.bytes.len())); }
         Ok(n)
     }
 }
@@ -142,3 +163,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "lane_fuzz.rs"]
+mod fuzz;

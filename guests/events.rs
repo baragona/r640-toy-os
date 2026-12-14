@@ -6,14 +6,32 @@
 mod descriptor_transfer;
 use crate::descriptors::{Close, DescriptorPool, Fork, Slot, Tables};
 use crate::link::channel::PROCESS_TABLES;
-use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use crate::link::channel::lane::{Consumer, Producer};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 use crate::link::channel::LOCAL_SOCKET_BYTES as LOCAL_BYTES;
 pub(super) const PIPE_BYTES: usize = crate::link::channel::SOCKET_PAYLOAD;
 const PIPE_BUFFERS: usize = crate::link::channel::budget(option_env!("PIPE_BUFFERS"), N / 2, N / 2);
-pub struct PipeBuffers([[AtomicU8; PIPE_BYTES]; PIPE_BUFFERS]);
+struct Pipe {
+    bytes: [AtomicU8; PIPE_BYTES],
+    head: AtomicU32,
+    cursor: AtomicU32,
+}
+impl Pipe {
+    fn reader(&self) -> Consumer<'_> {
+        Consumer { bytes: &self.bytes, head: &self.head, cursor: &self.cursor }
+    }
+    fn writer(&self) -> Producer<'_, 1> {
+        Producer { bytes: &self.bytes, head: &self.head, readers: [&self.cursor] }
+    }
+}
+
+pub struct PipeBuffers([Pipe; PIPE_BUFFERS]);
 impl PipeBuffers {
     pub const fn new() -> Self {
-        Self([const { [const { AtomicU8::new(0) }; PIPE_BYTES] }; PIPE_BUFFERS])
+        Self([const { Pipe {
+            bytes: [const { AtomicU8::new(0) }; PIPE_BYTES],
+            head: AtomicU32::new(0), cursor: AtomicU32::new(0),
+        } }; PIPE_BUFFERS])
     }
 }
 pub const BASE: u64 = 32;
@@ -72,7 +90,7 @@ impl Delivery {
 enum Object {
     Epoll([Option<Watch>; WATCHES]),
     Counter(u64),
-    Reader { buffer: usize, head: usize, len: usize, eof: bool },
+    Reader { buffer: usize, eof: bool },
     Writer(Option<usize>),
     LocalSocket { listening: bool, pending: Option<usize> },
     LocalStream { delivery: Delivery, passcred: bool, peer: Option<usize>, read_closed: bool, write_closed: bool, buffer: usize, len: usize },
@@ -229,14 +247,10 @@ impl<'a> Events<'a> {
             matches!(d.object, Object::Reader { buffer, .. } if buffer == *i))).ok_or(-23i64)?;
         let inode = self.next_inode;
         let next = inode.checked_add(1).ok_or(-75i64)?;
-        let r = self.add(
-            Object::Reader {
-                buffer, head: 0,
-                len: 0,
-                eof: false,
-            },
-            flags,
-        )?;
+        // No reader owns this buffer. Discard any unread bytes before reuse.
+        let pipe = &self.pipes.0[buffer];
+        pipe.cursor.store(pipe.head.load(Relaxed), Relaxed);
+        let r = self.add(Object::Reader { buffer, eof: false }, flags)?;
         let reader = self.index(r).unwrap();
         let w = match self.add(Object::Writer(Some(reader)), flags) {
             Ok(fd) => fd,
@@ -629,19 +643,11 @@ impl<'a> Events<'a> {
                 }
                 n as i64
             }
-            Some(Object::Reader { buffer, head, len, eof }) => {
-                if *len == 0 && !*eof && !out.is_empty() {
-                    return -11;
-                };
-                let n = (*len).min(out.len());
-                for (offset, dst) in out[..n].iter_mut().enumerate() {
-                    *dst = pipes.0[*buffer][(*head + offset) % PIPE_BYTES].load(Relaxed);
-                }
-                *head = (*head + n) % PIPE_BYTES;
-                *len -= n;
-                if *len == 0 {
-                    self.drained(fd, 1);
-                }
+            Some(Object::Reader { buffer, eof }) => {
+                let reader = pipes.0[*buffer].reader();
+                let Ok(n) = reader.read(out, false) else { return -5 };
+                if n == 0 && !*eof && !out.is_empty() { return -11; }
+                if reader.available() == Ok(0) { self.drained(fd, 1); }
                 n as i64
             }
             Some(_) => -22,
@@ -689,20 +695,17 @@ impl<'a> Events<'a> {
             Object::Writer(r) => {
                 let Some(r) = *r else { return -32; };
                 let Some(Descriptor {
-                    object: Object::Reader { buffer, head, len, .. },
+                    object: Object::Reader { buffer, .. },
                     ..
                 }) = self.objects.get_mut(r).and_then(Option::as_mut)
                 else {
                     return -32;
                 };
-                if input.len() > PIPE_BYTES - *len {
-                    return -11;
-                };
-                for (offset, &byte) in input.iter().enumerate() {
-                    pipes.0[*buffer][(*head + *len + offset) % PIPE_BYTES].store(byte, Relaxed);
+                match pipes.0[*buffer].writer().write_all(input) {
+                    Ok(true) => input.len() as i64,
+                    Ok(false) => -11,
+                    Err(_) => -5,
                 }
-                *len += input.len();
-                input.len() as i64
             }
             _ => -22,
         }
@@ -714,7 +717,10 @@ impl<'a> Events<'a> {
         Some(match &self.objects.get(index)?.as_ref()?.object {
             Object::LocalSocket { pending, .. } => u32::from(pending.is_some()),
             Object::Counter(v) => u32::from(*v != 0) | 4,
-            Object::Reader { len, eof, .. } => u32::from(*len != 0) | (u32::from(*eof) << 4),
+            Object::Reader { buffer, eof } => {
+                let pending = self.pipes.0[*buffer].reader().available().ok()?;
+                u32::from(pending != 0) | (u32::from(*eof) << 4)
+            }
             Object::LocalStream { peer, len, read_closed, write_closed, delivery, .. } => {
                 let writable = peer.is_some_and(|i| matches!(
                     self.objects[i].as_ref().map(|d| &d.object),
@@ -985,6 +991,25 @@ fn unix_stream_pair_keeps_peer_identity_until_last_close() {
     assert_eq!(&buf[..4], b"left");
     assert_eq!(events.read(b, &mut buf), 0);
     assert_eq!(events.write(b, b"x"), -32);
+}
+
+#[test]
+fn pipe_wraps_without_partial_writes_or_stale_bytes_on_reuse() {
+    let mut events = Events::new();
+    let [r, w] = events.pipe(0).unwrap().map(|fd| fd as u64);
+    let mut out = [0; PIPE_BYTES];
+    for byte in 1..=5 {
+        let payload = [byte; PIPE_BYTES - 1];
+        assert_eq!(events.write(w, &payload), payload.len() as i64);
+        assert_eq!(events.write(w, b"ab"), -11);
+        assert_eq!(events.read(r, &mut out), payload.len() as i64);
+        assert_eq!(out[..payload.len()], payload);
+    }
+    assert_eq!(events.write(w, b"discard"), 7);
+    assert_eq!(events.close(r), 0);
+    let [new, _] = events.pipe(0).unwrap().map(|fd| fd as u64);
+    assert_eq!(events.read(new, &mut out), -11);
+    assert_eq!(events.write(w, b"x"), -32);
 }
 
 #[test]
