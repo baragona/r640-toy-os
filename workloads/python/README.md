@@ -180,6 +180,11 @@ exit status. After a normal process exit, the same VM can run a fresh copy of
 the packaged executable. An ordinary fork child can also replace its image
 and keep its PID and inherited descriptors.
 
+When a container grants private worker VMs, a multithreaded process can
+also use `vfork` to launch a program. The child gets a private memory copy
+and only the calling thread. All parent threads wait until exec or exit.
+Writes by the child before exec are invisible to the parent.
+
 Set `LINUX_EXEC_THREADS` to reserve one through six pthread contexts for
 the exec child. They take turns on its scheduling grant. Each has its own
 VMCS, trap stack and socket request mailbox. The two-thread build lends mailbox 1 to the

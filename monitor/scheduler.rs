@@ -1722,12 +1722,12 @@ fn step(
                         });
                     }
                 }
-                // A single-threaded vfork can use a private worker copy and
-                // exec any program granted by the caller's own image.
+                // A private worker snapshots only the caller's thread context.
+                // Other threads stay in the parent during the exec handoff.
                 let worker_vfork = nr == 58 && channel::PEER_FORK
                     && (matches!(role, Role::ExecChild | Role::Worker(_))
                         || role == Role::Linux && channel::PRIMARY_CHILDREN != 0)
-                    && slot == 0 && group.live_mask() == 1 && !group.vfork_active();
+                    && !group.vfork_active();
                 // An independently started primary has an idle exec VM. The
                 // manager owns that slot in health-gated deployments.
                 let primary_exec = channel::CONTAINER_PROCESS && !channel::EXEC_AFTER_LISTEN

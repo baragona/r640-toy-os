@@ -965,7 +965,9 @@ fn worker_vfork_waits_for_inheritance_then_exec_or_exit() {
     let mut generation = 1;
     let pid = 42;
     for released in [pid | super::channel::EXEC_GENERATION, 0, pid + 1] {
-        let mut parent = Threads::with_mailboxes(0, 1, &BANK);
+        let mut parent = Threads::with_mailboxes(0, 2, &BANK);
+        parent.slots[1].id = 2;
+        let mut helper = 2;
         parent.pending_inheritance = Some(PendingFork { endpoint: 0, pid, wait_for_exec: false });
         parent.wait_for_worker_exec().unwrap();
         mailbox.peer.inherited_pid.store(0, Release);
@@ -973,7 +975,10 @@ fn worker_vfork_waits_for_inheritance_then_exec_or_exit() {
         assert_eq!(parent.prepare(0, &mut generation, &RAM, &mut regs), Some(false));
         mailbox.peer.inherited_pid.store(pid, Release);
         assert_eq!(parent.prepare(0, &mut generation, &RAM, &mut regs), Some(false));
+        // A sibling cannot race the child's exec or reuse its descriptors.
+        assert_eq!(parent.prepare(1, &mut helper, &RAM, &mut regs), Some(false));
         mailbox.socket_control().fork_generation.store(released, Release);
+        assert_eq!(parent.prepare(1, &mut helper, &RAM, &mut regs), Some(true));
         assert_eq!(parent.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
     }
 }
