@@ -351,3 +351,33 @@ fn wake_selects_the_correct_vcpu_above_the_first_word() {
     assert_eq!(bases[turn.id() / usize::BITS as usize] + turn.id() % usize::BITS as usize, 65);
     assert!(bells.is_sleeping(1));
 }
+
+// Only the vCPU holding the queue claim publishes its endpoint. A timer
+// may observe a previous lease, so this can only filter expensive checks.
+// The thread group still validates the current request before a wake.
+#[repr(align(64))]
+pub struct ReplyHint(AtomicUsize);
+
+impl ReplyHint {
+    pub const fn new() -> Self { Self(AtomicUsize::new(usize::MAX)) }
+
+    pub fn publish(&self, endpoint: usize) {
+        self.0.store(endpoint, Ordering::Release);
+    }
+
+    pub fn ready(&self, unread: impl FnOnce(usize) -> bool) -> bool {
+        let endpoint = self.0.load(Ordering::Acquire);
+        endpoint != usize::MAX && unread(endpoint)
+    }
+}
+
+#[test]
+fn reply_hint_tracks_the_last_parked_mailbox() {
+    let hint = ReplyHint::new();
+    assert!(!hint.ready(|_| panic!("unpublished mailbox")));
+    hint.publish(0);
+    assert!(hint.ready(|slot| slot == 0));
+    hint.publish(67);
+    assert!(!hint.ready(|slot| slot == 0));
+    assert!(hint.ready(|slot| slot == 67));
+}

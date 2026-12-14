@@ -163,7 +163,8 @@ pub(crate) fn reserve_guest_memory(mut allocate: impl FnMut(usize) -> Option<&'s
     Some(())
 }
 // VM memory and device ownership are initialized before a core enters this loop.
-use super::runqueue::Doorbells;
+use super::runqueue::{Doorbells, ReplyHint};
+static REPLY_HINTS: [ReplyHint; VCPUS] = [const { ReplyHint::new() }; VCPUS];
 const BELL_BANKS: usize = (VCPUS + 1).div_ceil(super::runqueue::BELL_BANK_SLOTS);
 static BELLS: Doorbells<BELL_BANKS> = Doorbells::new();
 // The thread-group lock serializes parking and waking. The timer only
@@ -325,7 +326,9 @@ fn service_timers(ms: u64) {
         // notification was missed. Never consume the reply on the timer core.
         if BELLS.is_sleeping(id) {
             let vm = vm_index(id);
-            if ROLES[vm].linux_abi() {
+            if ROLES[vm].linux_abi() && REPLY_HINTS[id].ready(|endpoint| {
+                RAM[vm].mailboxes().socket_endpoint(endpoint).is_some_and(|m| m.unread())
+            }) {
                 thread_group(vm).with(|group| {
                     if group.has_socket_reply(id - QUEUE_BASES[vm]) {
                         BELLS.wake_socket(id);
@@ -1408,6 +1411,7 @@ fn step(
                 if let Some(endpoint) = g.syscall().waiting_slot() {
                     if g.syscall().needs_clock() { ram.mailboxes().set_clock(endpoint, true); }
                     let mailbox = ram.mailboxes().socket_endpoint(endpoint)?;
+                    REPLY_HINTS[id].publish(endpoint);
                     BELLS.park_socket(id);
                     if mailbox.arm_for_reply() {
                         if DIAGNOSTIC { PARKS.fetch_add(1, Relaxed); }

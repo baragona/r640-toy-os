@@ -1067,6 +1067,12 @@ fn readonly_file_supports_zip_style_end_relative_seeks() {
     assert_eq!(files.read(fd, &mut buf), Ok(0));
 }
 
+// These descriptor tests instantiate Events without an Internet service.
+// The full service tests exercise the configured stream pool.
+mod sockets {
+    pub const STREAM_COUNT: usize = 0;
+}
+
 #[path = "../guests/events.rs"]
 #[allow(dead_code)]
 mod events;
@@ -1150,17 +1156,23 @@ fn parked_socket_recovers_an_unread_reply_without_a_doorbell() {
     let client = BANK.socket_endpoint(0).unwrap();
     let service = Endpoint { outbound: Direction::SocketReturn, own: client.peer, peer: client.own };
     let bells = runqueue::Doorbells::<1>::new();
+    let hint = runqueue::ReplyHint::new();
+    hint.publish(group.syscall().waiting_slot().unwrap());
+    let ready = || hint.ready(|slot| BANK.socket_endpoint(slot).is_some_and(|m| m.unread()));
     bells.park_socket(0);
+    assert!(!ready());
     assert!(!group.has_socket_reply(0));
     assert_eq!(service.receive(&mut [0; 32]), Received::Message(32));
     assert!(service.send(&42u64.to_le_bytes()));
     assert!(!service.peer_armed());
+    assert!(ready());
     assert!(!group.has_socket_reply(1));
     assert!(group.has_socket_reply(0));
     assert!(bells.wake_socket(0));
     assert!(group.syscall().ready(&CLIENT, &mut regs.gpr[0]));
     assert_eq!(regs.gpr[0], 42);
     assert!(!group.has_socket_reply(0));
+    assert!(!ready());
 }
 
 #[test]

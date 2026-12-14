@@ -48,6 +48,14 @@ closure, after a wake. A cursor wrapping to an earlier value cannot hide a
 full lap from a conforming paused reader because its acknowledgment bounds
 the producer.
 
+## Socket reply recovery
+
+Before parking, the vCPU owner publishes its endpoint in a dedicated cache
+line. The timer checks the reply cursor without locking the thread group.
+Only an unread reply warrants taking the lock to confirm the thread still
+owns the pending request. A stale hint cannot authorize delivery. The timer
+never consumes a reply, and the next tick retries a missed notification.
+
 ## Static region lifetime
 
 Each private pair also shares one monitor-owned control page. Only the
