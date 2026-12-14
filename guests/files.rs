@@ -307,6 +307,27 @@ pub struct ImageDirectory {
 }
 
 impl ImageDirectory {
+    // embed_workload_files.py sorts both lists by their UTF-8 paths.
+    fn file_index(self, path: &[u8]) -> Option<usize> {
+        self.files.binary_search_by(|(name, _)| name.as_bytes().cmp(path)).ok()
+    }
+
+    fn first_child(self, directory: &[u8]) -> Option<usize> {
+        // Lower bound for "directory/" in the merged listing. A sibling
+        // such as "lib-old" sorts before the slash and must be skipped.
+        let before = |name: &str| {
+            let bytes = name.as_bytes();
+            match bytes.strip_prefix(directory) {
+                Some(rest) => rest < b"/".as_slice(),
+                None => bytes < directory,
+            }
+        };
+        let index = self.files.partition_point(|(name, _)| before(name))
+            + self.empty_dirs.partition_point(|(_, name)| before(name));
+        let suffix = self.entry(index)?.0.as_bytes().strip_prefix(directory)?;
+        suffix.starts_with(b"/").then_some(index)
+    }
+
     // Empty directories have no payload. Store only their positions in the
     // merged listing so file descriptors keep indexing the original image.
     fn entry(self, index: usize) -> Option<(&'static str, usize)> {
@@ -483,9 +504,9 @@ impl Files {
             Some(Node::Lib) => Ok(b"/lib"),
             Some(_) => Err(-20), // ENOTDIR
             None => {
-                if let Some(i) = self.packaged_child(path) {
+                if let Some(i) = self.image.first_child(path) {
                     Ok(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..path.len()])
-                } else if self.image.files.iter().any(|(name, _)| name.as_bytes() == path) {
+                } else if self.image.file_index(path).is_some() {
                     Err(-20)
                 } else { Err(-2) }
             }
@@ -1079,7 +1100,7 @@ impl Files {
     }
     pub fn mkdir(&mut self, mut path: &[u8], mode: u32) -> i64 {
         while path.len() > 1 && path.ends_with(b"/") { path = &path[..path.len() - 1]; }
-        if Node::lookup(path).is_some() || self.packaged_child(path).is_some() { return -17; }
+        if Node::lookup(path).is_some() || self.image.first_child(path).is_some() { return -17; }
         if Some(path) == extra_mount() { return -17; }
         let Some(root) = mount_for_child(path) else { return -30; };
         let name = &path[root.len()+1..];
@@ -1265,7 +1286,7 @@ impl Files {
         if self.temporary_directories.iter().any(|d| below(&d.name[..d.length], path))
             || self.temporary.iter().any(|f| below(f.name(), path))
             || events.named_paths().any(|(_, child)| below(child, path))
-            || self.packaged_child(path).is_some() { return -39; }
+            || self.image.first_child(path).is_some() { return -39; }
         // A cwd pins its slot so reuse cannot redirect a process to a new directory.
         if self.directories.contains(&WorkingDirectory::Temporary(index)) { return -16; }
         self.temporary_directories[index].length = 0;
@@ -1299,7 +1320,7 @@ impl Files {
         if name.split(|&b| b == b'/').any(|p| matches!(p, b"" | b"." | b"..")) { return -22; }
         if !self.temporary_parent_exists(dest) { return -2; }
         if self.temporary_directories.iter().any(|d| d.matches(dest)) || self.package_directory(dest).is_some() { return -21; }
-        if self.image.files.iter().any(|(p, _)| p.as_bytes() == dest) || events.named_paths().any(|(_, p)| p == dest) { return -30; }
+        if self.image.file_index(dest).is_some() || events.named_paths().any(|(_, p)| p == dest) { return -30; }
         let replaced = self.temporary_index(dest);
         if replaced == Some(index) { return 0; }
         if let Err(e) = self.temporary[index].rename(dest) { return e; }
@@ -1541,13 +1562,7 @@ impl Files {
     fn package_directory(&self, path: &[u8]) -> Option<Node> {
         let directory = path.strip_suffix(b"/").unwrap_or(path);
         if directory.is_empty() { return None; }
-        self.packaged_child(directory).map(|i| Node::PackageDirectory(i, directory.len()))
-    }
-
-    fn packaged_child(&self, directory: &[u8]) -> Option<usize> {
-        self.image.entries().position(|(name, _)| {
-            name.as_bytes().strip_prefix(directory).is_some_and(|suffix| suffix.starts_with(b"/"))
-        })
+        self.image.first_child(directory).map(|i| Node::PackageDirectory(i, directory.len()))
     }
 
     // ELF libraries frequently use $ORIGIN/../lib. Walk only the immutable
@@ -1559,7 +1574,7 @@ impl Files {
         for component in path.split(|&c| c == b'/').filter(|part| !part.is_empty()) {
             match component {
                 b"." | b".." => {
-                    if end != 0 && self.packaged_child(&scratch[..end]).is_none() { return None; }
+                    if end != 0 && self.image.first_child(&scratch[..end]).is_none() { return None; }
                     if component == b".." {
                         end = scratch[..end].iter().rposition(|&c| c == b'/').unwrap_or(0);
                     }
@@ -1606,7 +1621,7 @@ impl Files {
             if let Some(index) = self.temporary_directories.iter().position(|d| d.matches(path.strip_suffix(b"/").unwrap_or(path))) {
                 return self.directory_stat(index, out);
             }
-            if let Some(index) = self.image.files.iter().position(|(name, _)| name.as_bytes() == path) {
+            if let Some(index) = self.image.file_index(path) {
                 return self.package_stat(index as u64, out);
             }
             let directory = path.strip_suffix(b"/").unwrap_or(path);
@@ -1669,7 +1684,7 @@ impl Files {
         if dir as u32 != AT_FDCWD { return None; }
         let mut scratch = [0; 256];
         let path = self.package_path(path, &mut scratch)?;
-        let index = self.image.files.iter().position(|(name, _)| name.as_bytes() == path)?;
+        let index = self.image.file_index(path)?;
         // Every packaged entry is a regular file, so O_NOFOLLOW is satisfied.
         const READ_ONLY_FLAGS: u64 = 0x80000 | 0x20000 | 0x8000 | 0x800; // CLOEXEC | NOFOLLOW | LARGEFILE | NONBLOCK
         Some(if flags & !READ_ONLY_FLAGS == 0 { Ok(index as u64) } else { Err(-13) })
@@ -2535,4 +2550,20 @@ fn executable_discovery_uses_the_image_manifest() {
     }, WritableStorage::new());
     assert_eq!(files.access(u64::from(AT_FDCWD), b"/bin/helper", 1), 0);
     assert_eq!(files.access(u64::from(AT_FDCWD), b"/bin/input", 1), -13);
+}
+
+#[test]
+fn sorted_image_lookup_matches_merged_directory_order() {
+    let image = ImageDirectory {
+        files: &[("/lib-old", 0), ("/lib/a", 1), ("/lib/b", 2), ("/lib2/c", 3)],
+        executables: &[],
+        empty_dirs: &[(0, "/empty/"), (2, "/lib/0/"), (6, "/z/")],
+        cwd: b"/",
+    };
+    for name in ["/", "/empty", "/lib", "/lib/0", "/lib-old", "/lib/a", "/lib2", "/z", "/zz"] {
+        let path = name.as_bytes();
+        assert_eq!(image.file_index(path), image.files.iter().position(|(p, _)| *p == name));
+        assert_eq!(image.first_child(path), image.entries().position(|(p, _)|
+            p.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('/'))));
+    }
 }
