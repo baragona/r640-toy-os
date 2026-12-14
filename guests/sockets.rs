@@ -1054,7 +1054,9 @@ impl<'a> Sockets<'a> {
                     result
                 }
             }
-            DUP2 if !shell && (STREAM_FDS.contains(&b) || (CONSOLE_ALIAS_BASE..crate::files::FILE_FD).contains(&b))
+            // Only the SSH service can allocate the reserved shell socket.
+            DUP2 if !shell && (STREAM_FDS.contains(&b) || (!SSH && b == SHELL_FD)
+                || (CONSOLE_ALIAS_BASE..crate::files::FILE_FD).contains(&b))
                 && Stream::index(&self.streams, b).is_none()
                 && self.events.kind(b) == EventKind::Other && self.files.status_flags(fd).is_some() =>
             {
