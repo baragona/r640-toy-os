@@ -829,6 +829,18 @@ impl Files {
         Some(fd as i64)
     }
 
+    // Resolve a redirected descriptor in its owner's table without switching
+    // the current process or granting access to the open description.
+    pub fn descriptor_path(&self, table: usize, fd: u64) -> Option<&[u8]> {
+        let slot = self.handles.get(table)?.get(Self::index(fd))?.as_ref()?;
+        let open = self.descriptions.get(usize::from(slot.description))?.as_ref()?;
+        match open.node {
+            Node::Temporary(i) => Some(self.temporary.get(i)?.name()).filter(|path| !path.is_empty()),
+            Node::Null => Some(b"/dev/null"),
+            _ => None,
+        }
+    }
+
     pub fn directory_name(&self, fd: u64) -> Option<&[u8]> {
         let h = self.handle(fd).ok()?;
         if h.node == Node::Proc { return Some(b"/proc"); }

@@ -274,7 +274,14 @@ fn scan_directory_by_descriptor(service: &mut sockets::Sockets) {
     let path = b"/tmp/copy";
     let file = request(service, 0, [OPENAT, cwd, 0o600, 0xc2], path).0;
     assert!(file >= 0);
+    let link = format!("/proc/1/fd/{file}");
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 256], link.as_bytes()), (path.len() as i64, path.to_vec()));
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 4], link.as_bytes()), (4, b"/tmp".to_vec()));
+    for bad in ["/proc/0/fd/1", "/proc/self/fd/+1", "/proc/self/fd/4294967296"] {
+        assert_eq!(request(service, 0, [READLINK, 0, 0, 256], bad.as_bytes()).0, -2);
+    }
     assert_eq!(request(service, 0, [CLOSE, file as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 256], link.as_bytes()).0, -2);
     let mut packet = vec![0; 32];
     packet[16..24].copy_from_slice(&123i64.to_ne_bytes());
     packet.extend_from_slice(path);
@@ -615,6 +622,18 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     assert_eq!(request(service, parent, [CLOSE, writer, 0, 0], &[]).0, 0);
     link::SOCKET_CALL[worker_mailbox(1)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
     let child = worker_mailbox(2);
+    let path = b"/tmp/worker.log";
+    let file = request(service, child, [OPENAT, (-100i64) as u64, 0o600, 0x41], path).0;
+    assert!(file >= 3);
+    for fd in [1, 2] {
+        assert_eq!(request(service, child, [DUP2, file as u64, fd, 0], &[]).0, fd as i64);
+        let link = format!("/proc/102/fd/{fd}");
+        assert_eq!(request(service, parent, [READLINK, 0, 0, 256], link.as_bytes()), (path.len() as i64, path.to_vec()));
+        assert_eq!(request(service, child, [CLOSE, fd, 0, 0], &[]).0, 0);
+        assert_eq!(request(service, parent, [READLINK, 0, 0, 256], link.as_bytes()).0, -2);
+    }
+    assert_eq!(request(service, child, [CLOSE, file as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, child, [UNLINK, 0, 0, 0], path).0, 0);
     for (source, target) in [(reader,3), (writer,4), (3,0), (4,1), (4,2)] {
         assert_eq!(request(service, child, [DUP2, source, target, 0], &[]).0, target as i64);
     }

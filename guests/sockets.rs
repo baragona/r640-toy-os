@@ -592,7 +592,7 @@ impl<'a> Sockets<'a> {
     }
     fn proc_table(&self, caller: usize, name: &[u8]) -> Option<usize> {
         if name == b"self" { return Some(caller); }
-        let pid = numeric_pid(name)?;
+        let pid = positive_decimal(name)?;
         (0..PROCESS_TABLES).find(|&table| self.process_id(table) == pid)
     }
 
@@ -1746,9 +1746,16 @@ impl<'a> Sockets<'a> {
             }
             READLINK if c == 0 => -22,
             READLINK => {
-                let target = body.strip_prefix(b"/proc/").and_then(|p| p.strip_suffix(b"/cwd"))
-                    .and_then(|name| self.proc_table(process, name))
-                    .and_then(|table| self.files.process_directory(table));
+                let target = body.strip_prefix(b"/proc/").and_then(|rest| {
+                    let slash = rest.iter().position(|&b| b == b'/')?;
+                    let table = self.proc_table(process, &rest[..slash])?;
+                    Some((table, &rest[slash + 1..]))
+                }).and_then(|(table, suffix)| {
+                    if suffix == b"cwd" { return self.files.process_directory(table); }
+                    let number = suffix.strip_prefix(b"fd/")?;
+                    let fd = if number == b"0" { 0 } else { positive_decimal(number)? };
+                    self.files.descriptor_path(table, u64::from(fd))
+                });
                 if let Some(path) = target {
                     copied = path.len().min(c as usize).min(LIMIT);
                     self.reply[8..8 + copied].copy_from_slice(&path[..copied]);
@@ -2247,7 +2254,7 @@ fn fixed_descriptor_limit_is_identical_for_read_and_write() {
     assert_eq!(resource_limit(1, 7, 1, &[]), Err(-38));
 }
 
-fn numeric_pid(name: &[u8]) -> Option<u32> {
+fn positive_decimal(name: &[u8]) -> Option<u32> {
     if !matches!(name.first(), Some(b'1'..=b'9')) { return None; }
     core::str::from_utf8(name).ok()?.parse().ok()
 }
@@ -2257,7 +2264,7 @@ fn process_maps_open(pid: u32, dir: u64, path: &[u8], flags: u64) -> Option<Resu
     if !PREFORK || pid == 0 || dir as i32 != -100 { return None; }
     if path != b"/proc/self/maps" {
         let name = path.strip_prefix(b"/proc/")?.strip_suffix(b"/maps")?;
-        if numeric_pid(name)? != pid {
+        if positive_decimal(name)? != pid {
             return None;
         }
     }
