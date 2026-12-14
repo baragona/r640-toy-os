@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#![forbid(unsafe_code)]
+//! Borrowed views over single-writer pages. The grant fixes the participants.
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
+
+#[derive(Debug, PartialEq)]
+pub(super) struct InvalidCursor;
+
+// The cursor is the event word. Keep the writer separate from peer observers.
+#[derive(Clone, Copy)]
+struct Event<'a>(&'a AtomicU32);
+impl Event<'_> {
+    fn observe(self) -> u32 { self.0.load(Acquire) }
+    fn publish(self, value: u32) { self.0.store(value, Release); }
+}
+
+pub(super) struct Producer<'a, const N: usize> {
+    pub bytes: &'a [AtomicU8],
+    pub head: &'a AtomicU32,
+    pub readers: [&'a AtomicU32; N],
+}
+
+pub(super) struct Consumer<'a> {
+    pub bytes: &'a [AtomicU8],
+    pub head: &'a AtomicU32,
+    pub cursor: &'a AtomicU32,
+}
+
+fn distance(head: u32, cursor: u32, capacity: usize) -> Result<usize, InvalidCursor> {
+    let used = head.wrapping_sub(cursor) as usize;
+    if !capacity.is_power_of_two() || capacity >= 1 << 31 || used > capacity {
+        return Err(InvalidCursor);
+    }
+    Ok(used)
+}
+
+impl<const N: usize> Producer<'_, N> {
+    fn space(&self, head: u32) -> Result<usize, InvalidCursor> {
+        if N == 0 { return Err(InvalidCursor); }
+        let capacity = self.bytes.len();
+        let mut room = capacity;
+        for cursor in self.readers {
+            let used = distance(head, Event(cursor).observe(), capacity)?;
+            room = room.min(capacity - used);
+        }
+        Ok(room)
+    }
+
+    pub fn room(&self) -> Result<usize, InvalidCursor> {
+        self.space(self.head.load(Relaxed))
+    }
+
+    pub fn write(&self, src: &[u8]) -> Result<usize, InvalidCursor> {
+        let head = self.head.load(Relaxed);
+        let n = src.len().min(self.space(head)?);
+        for (i, &byte) in src[..n].iter().enumerate() {
+            self.bytes[(head as usize + i) % self.bytes.len()].store(byte, Relaxed);
+        }
+        if n > 0 { Event(self.head).publish(head.wrapping_add(n as u32)); }
+        Ok(n)
+    }
+}
+
+impl Consumer<'_> {
+    fn pending(&self, cursor: u32) -> Result<usize, InvalidCursor> {
+        distance(Event(self.head).observe(), cursor, self.bytes.len())
+    }
+
+    pub fn available(&self) -> Result<usize, InvalidCursor> {
+        self.pending(self.cursor.load(Relaxed))
+    }
+
+    pub fn read(&self, dst: &mut [u8], peek: bool) -> Result<usize, InvalidCursor> {
+        let cursor = self.cursor.load(Relaxed);
+        let n = dst.len().min(self.pending(cursor)?);
+        for (i, byte) in dst[..n].iter_mut().enumerate() {
+            *byte = self.bytes[(cursor as usize + i) % self.bytes.len()].load(Relaxed);
+        }
+        if n > 0 && !peek { Event(self.cursor).publish(cursor.wrapping_add(n as u32)); }
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broadcast_matches_independent_readers_across_wrap() {
+        let bytes = [const { AtomicU8::new(0) }; 16];
+        let head = AtomicU32::new(u32::MAX - 7);
+        let cursors = [const { AtomicU32::new(u32::MAX - 7) }; 3];
+        let tx = Producer { bytes: &bytes, head: &head, readers: cursors.each_ref() };
+        let mut sent = 0usize;
+        let mut received = [0usize; 3];
+        let mut seed = 0x3154_ef29u32;
+        for _ in 0..20_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let len = (seed >> 8) as usize % 24;
+            let room = bytes.len() - (sent - received.iter().min().unwrap());
+            assert_eq!(tx.room(), Ok(room));
+            let i = seed as usize % 4;
+            if i == 3 {
+                let src: [u8; 24] = core::array::from_fn(|j| (sent + j) as u8);
+                assert_eq!(tx.write(&src[..len]), Ok(room.min(len)));
+                sent += room.min(len);
+            } else {
+                let rx = Consumer { bytes: &bytes, head: &head, cursor: &cursors[i] };
+                let peek = seed & 4 != 0;
+                let mut dst = [0xaa; 24];
+                let n = (sent - received[i]).min(len);
+                assert_eq!(rx.available(), Ok(sent - received[i]));
+                assert_eq!(rx.read(&mut dst[..len], peek), Ok(n));
+                for (j, byte) in dst.into_iter().enumerate() {
+                    assert_eq!(byte, if j < n { (received[i] + j) as u8 } else { 0xaa });
+                }
+                if !peek { received[i] += n; }
+            }
+        }
+        assert!(sent > 10_000);
+    }
+
+    #[test]
+    fn invalid_peer_cursor_cannot_publish_or_change_output() {
+        let bytes = [const { AtomicU8::new(8) }; 8];
+        let head = AtomicU32::new(0);
+        let good = AtomicU32::new(0);
+        let bad = AtomicU32::new(0);
+        let tx = Producer { bytes: &bytes, head: &head, readers: [&good, &bad] };
+        let rx = Consumer { bytes: &bytes, head: &bad, cursor: &good };
+        for value in [9, 257, 1 << 31, u32::MAX - 8] {
+            bad.store(value, Relaxed);
+            let mut out = [3; 8];
+            assert_eq!(tx.write(b"x"), Err(InvalidCursor));
+            assert_eq!(rx.read(&mut out, false), Err(InvalidCursor));
+            assert_eq!(out, [3; 8]);
+            assert_eq!(head.load(Relaxed), 0);
+            assert_eq!(good.load(Relaxed), 0);
+            assert!(bytes.iter().all(|v| v.load(Relaxed) == 8));
+        }
+    }
+}

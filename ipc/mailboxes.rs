@@ -8,6 +8,8 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
+#[path = "lane.rs"]
+mod lane;
 #[path = "local_stream.rs"]
 pub mod local_stream;
 

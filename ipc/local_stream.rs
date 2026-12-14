@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-use super::Page;
+use super::{Page, lane::{Producer, Consumer}};
 use core::sync::atomic::{AtomicU8, AtomicU32};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
@@ -154,15 +154,12 @@ impl<'a> Stream<'a> {
         else { self.peer.stream_flags.load(Acquire) }
     }
 
-    fn available(&self, consumed: u32) -> Result<usize, StreamError> {
-        let n = self.peer.published.load(Acquire).wrapping_sub(consumed) as usize;
-        if n > self.peer.payload.len() { return Err(StreamError::InvalidCursor); }
-        Ok(n)
+    fn outgoing(&self) -> Producer<'_, 1> {
+        Producer { bytes: self.own.payload, head: self.own.published, readers: [self.peer.acknowledged] }
     }
 
-    fn room(&self, written: u32) -> Result<usize, StreamError> {
-        let used = written.wrapping_sub(self.peer.acknowledged.load(Acquire)) as usize;
-        self.own.payload.len().checked_sub(used).ok_or(StreamError::InvalidCursor)
+    fn incoming(&self) -> Consumer<'_> {
+        Consumer { bytes: self.peer.payload, head: self.peer.published, cursor: self.own.acknowledged }
     }
 
     /// Linux poll/epoll event bits for a connected stream. A peer's
@@ -178,8 +175,8 @@ impl<'a> Stream<'a> {
         let read_closed = self.own.stream_flags.load(Relaxed) & READ_CLOSED != 0;
         let write_closed = self.own.stream_flags.load(Relaxed) & WRITE_CLOSED != 0;
         let broken = peer & READ_CLOSED != 0;
-        let Ok(available) = self.available(self.own.acknowledged.load(Relaxed)) else { return ERR; };
-        let Ok(room) = self.room(self.own.published.load(Relaxed)) else { return ERR; };
+        let Ok(available) = self.incoming().available() else { return ERR; };
+        let Ok(room) = self.outgoing().room() else { return ERR; };
         let mut events = 0;
         if available != 0 || eof || read_closed { events |= IN; }
         if eof { events |= RDHUP; }
@@ -194,30 +191,16 @@ impl<'a> Stream<'a> {
         if self.own.stream_flags.load(Relaxed) & WRITE_CLOSED != 0 || self.peer_flags() & READ_CLOSED != 0 {
             return Err(StreamError::BrokenPipe);
         }
-        let start = self.own.published.load(Relaxed);
-        let room = self.room(start)?;
-        if room == 0 { return Err(StreamError::WouldBlock); }
-        let count = bytes.len().min(room);
-        for (i, &byte) in bytes[..count].iter().enumerate() {
-            self.own.payload[(start as usize + i) % self.own.payload.len()].store(byte, Relaxed);
-        }
-        self.own.published.store(start.wrapping_add(count as u32), Release);
-        Ok(count)
+        let n = self.outgoing().write(bytes).map_err(|_| StreamError::InvalidCursor)?;
+        if n == 0 { Err(StreamError::WouldBlock) } else { Ok(n) }
     }
 
     pub fn read(&self, out: &mut [u8], peek: bool) -> Result<usize, StreamError> {
         if out.is_empty() || self.own.stream_flags.load(Relaxed) & READ_CLOSED != 0 { return Ok(0); }
         // Observing shutdown must also make the final publication visible.
         let closed = self.peer_flags() & WRITE_CLOSED != 0;
-        let start = self.own.acknowledged.load(Relaxed);
-        let available = self.available(start)?;
-        if available == 0 && !closed { return Err(StreamError::WouldBlock); }
-        let count = available.min(out.len());
-        for (i, byte) in out[..count].iter_mut().enumerate() {
-            *byte = self.peer.payload[(start as usize + i) % self.peer.payload.len()].load(Relaxed);
-        }
-        if !peek { self.own.acknowledged.store(start.wrapping_add(count as u32), Release); }
-        Ok(count)
+        let n = self.incoming().read(out, peek).map_err(|_| StreamError::InvalidCursor)?;
+        if n == 0 && !closed { Err(StreamError::WouldBlock) } else { Ok(n) }
     }
 
     pub fn shutdown_write(&self) { self.own.stream_flags.fetch_or(WRITE_CLOSED, Release); }
