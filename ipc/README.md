@@ -15,9 +15,10 @@ outgoing bytes, the publication cursor, the acknowledgment for incoming bytes
 and connection flags for that endpoint. A connection generation bit is a
 reuse handshake within a grant. It cannot authorize a new grant.
 
-`EXTRA_STREAM_LANES` selects two through eight extra lanes per page pair.
+`EXTRA_STREAM_LANES` selects two through sixteen extra lanes per page pair.
 With two through four extras each lane holds at least 512 bytes. With five
-through eight each holds 256 bytes. Both endpoints must use the same layout.
+through eight each holds 256 bytes, and with nine through sixteen each holds
+128 bytes. Both endpoints must use the same layout.
 Writes can return partial progress. A private client with two upstreams
 can use every lane on both grants concurrently.
 

@@ -8,10 +8,10 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 // Both kernel services use the stream format for their full lifetime.
 // Keep one ring in the page tail and split the frame among the rest.
 // Power-of-two lengths preserve the index when a u32 cursor wraps.
-pub(super) const EXTRA_LANES: usize = super::budget(option_env!("EXTRA_STREAM_LANES"), 2, 8);
+pub(super) const EXTRA_LANES: usize = super::budget(option_env!("EXTRA_STREAM_LANES"), 2, 16);
 const _: () = assert!(EXTRA_LANES >= 2);
 // Keep the page grant fixed. More concurrent clients trade burst size for lanes.
-pub(super) const EXTRA_CAPACITY: usize = if EXTRA_LANES > 4 { 256 } else { 512 };
+pub(super) const EXTRA_CAPACITY: usize = match EXTRA_LANES { 2..=4 => 512, 5..=8 => 256, _ => 128 };
 const _: () = assert!(EXTRA_CAPACITY.is_power_of_two());
 const CAPACITY: usize = if EXTRA_LANES >= 4 { EXTRA_CAPACITY } else { 2 * EXTRA_CAPACITY };
 const _: () = assert!(CAPACITY + (EXTRA_LANES - 1) * EXTRA_CAPACITY <= super::FRAME_CAPACITY);
