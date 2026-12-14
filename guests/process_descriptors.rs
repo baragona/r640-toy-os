@@ -18,6 +18,7 @@ pub(super) struct Standard {
 
 #[derive(Clone, Copy)]
 pub(super) struct DescriptorTable {
+    pub(super) parent_pid: u32,
     console_aliases: [Option<Slot<u64>>; ALIASES],
     pub(super) stdio: [Option<Standard>; 3],
     // None means absent. Some records FD_CLOEXEC for this process.
@@ -27,6 +28,7 @@ pub(super) struct DescriptorTable {
 
 impl DescriptorTable {
     pub(super) const INITIAL: Self = Self {
+        parent_pid: 0,
         console_aliases: [None; ALIASES],
         stdio: [Some(Standard { backing: Backing::Console, flags: 0 }); 3],
         listener: None,

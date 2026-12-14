@@ -112,6 +112,7 @@ enum Node {
     Root,
     Proc,
     ProcFds,
+    ProcessStat(u32, u32),
     Database,
     Journal,
     ContentionScript,
@@ -135,6 +136,26 @@ enum Node {
     TempHost,
     Lib,
 }
+fn decimal(mut value: usize, digits: &mut [u8; 20]) -> &[u8] {
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 { return &digits[start..]; }
+    }
+}
+
+// Only the first four fields are modeled. Two u32 IDs need at most 20 digits.
+fn process_stat(pid: u32, parent: u32, out: &mut [u8; 32]) -> &[u8] {
+    let mut used = 0;
+    for part in [decimal(pid as usize, &mut [0; 20]), b" (app) R ", decimal(parent as usize, &mut [0; 20]), b"\n"] {
+        out[used..used + part.len()].copy_from_slice(part);
+        used += part.len();
+    }
+    &out[..used]
+}
+
 impl Node {
     fn lookup(path: &[u8]) -> Option<Self> {
         if path == b"/etc/passwd" { return Some(Self::Passwd); }
@@ -205,6 +226,7 @@ impl Node {
             Self::Root => 1,
             Self::Proc => 28,
             Self::ProcFds => 29,
+            Self::ProcessStat(pid, _) => (1 << 32) + u64::from(pid),
             Self::Null => 19,
             Self::Urandom => 27,
             Self::Www => 2,
@@ -244,7 +266,7 @@ impl Node {
             0o100600
         } else if self == Self::Executable {
             0o100555
-        } else if self.contents().is_some() {
+        } else if matches!(self, Self::ProcessStat(..)) || self.contents().is_some() {
             0o100444
         } else {
             0o40555
@@ -829,6 +851,12 @@ impl Files {
         let Some(node) = runtime_dir.or_else(|| Node::lookup(path)).or_else(|| self.package_directory(normalized)) else {
             return -2;
         };
+        self.open_node(node, flags)
+    }
+    pub fn open_process_stat(&mut self, pid: u32, parent: u32, flags: u64) -> i64 {
+        self.open_node(Node::ProcessStat(pid, parent), flags)
+    }
+    fn open_node(&mut self, node: Node, flags: u64) -> i64 {
         // These virtual files cannot become a controlling terminal, so O_NOCTTY is a no-op.
         const O_NOCTTY: u64 = 0x100;
         let key = match node {
@@ -1040,7 +1068,10 @@ impl Files {
             return Ok(self.databases[k].read(self.db_lengths[k].ok_or(-2)?, offset as usize, out));
         }
         if let Node::Temporary(i) = node { return Ok(self.temporary[i].read(&self.blocks, offset as usize, out)); }
-        let bytes = if matches!(node, Node::Host | Node::TempHost) {
+        let mut status = [0; 32];
+        let bytes = if let Node::ProcessStat(pid, parent) = node {
+            process_stat(pid, parent, &mut status)
+        } else if matches!(node, Node::Host | Node::TempHost) {
             let k = usize::from(node == Node::TempHost);
             &self.keys[k][..self.key_lengths[k].ok_or(-2)?]
         } else if node == Node::Executable {
@@ -1397,6 +1428,7 @@ impl Files {
         }
         let length = match h.node {
             Node::Temporary(i) => self.temporary[i].len(),
+            Node::ProcessStat(pid, parent) => process_stat(pid, parent, &mut [0; 32]).len(),
             other => match other.contents() { Some(bytes) => bytes.len(), None => return -22 },
         };
         let base = match whence {
@@ -1428,23 +1460,16 @@ impl Files {
             // Table slots give stable offsets even when a child exits between reads.
             let processes = pids.iter().enumerate().filter_map(|(i, &pid)|
                 (proc && pid != 0 && !pids[..i].contains(&pid)).then_some((i + 2, pid as usize)));
-            for (slot, mut value) in [(0, 0), (1, 0)].into_iter().chain(live).chain(processes) {
+            for (slot, value) in [(0, 0), (1, 0)].into_iter().chain(live).chain(processes) {
                 if slot < h.pos { continue; }
                 let mut digits = [0; 20];
                 let (name, inode, kind) = match slot {
                     0 => (b".".as_slice(), h.node.inode(), 4),
                     1 => (b"..".as_slice(), if proc { Node::Root } else { Node::Proc }.inode(), 4),
                     _ => {
-                        let number = value as u64;
-                        let mut start = digits.len();
-                        loop {
-                            start -= 1;
-                            digits[start] = b'0' + (value % 10) as u8;
-                            value /= 10;
-                            if value == 0 { break; }
-                        }
-                        if proc { (&digits[start..], 0x20000 + number, 4) }
-                        else { (&digits[start..], 0x10000 + number, 10) }
+                        let name = decimal(value, &mut digits);
+                        if proc { (name, 0x20000 + value as u64, 4) }
+                        else { (name, 0x10000 + value as u64, 10) }
                     }
                 };
                 let Some(n) = Self::dirent(&mut out[used..], slot + 1, name, inode, kind) else {
@@ -1531,6 +1556,7 @@ impl Files {
             | Node::TempHost
             | Node::NginxConfig
             | Node::Pid
+            | Node::ProcessStat(..)
             | Node::Database
             | Node::Journal
             | Node::Transfer

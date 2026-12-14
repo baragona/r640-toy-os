@@ -550,6 +550,7 @@ impl<'a> Sockets<'a> {
         self.files.inherit(fork);
         self.events.inherit(fork)?;
         fork.copy(&mut self.descriptors);
+        self.descriptors[child].parent_pid = self.process_id(parent);
         Some(())
     }
 
@@ -1772,6 +1773,14 @@ impl<'a> Sockets<'a> {
                 Link::signal(crate::link::channel::CONTENTION_READER_SIGNAL);
                 self.call_len = 0;
                 return None;
+            }
+            OPENAT if body.starts_with(b"/proc/") && body.ends_with(b"/stat") => {
+                let table = body.strip_prefix(b"/proc/").and_then(|p| p.strip_suffix(b"/stat"))
+                    .and_then(|name| self.proc_table(process, name));
+                match table {
+                    Some(i) => self.files.open_process_stat(self.process_id(i), self.descriptors[i].parent_pid, c),
+                    None => -2,
+                }
             }
             OPENAT => match process_maps_open(self.process_id(process), fd, body, c)
                 .or_else(|| self.files.package_open(fd, body, c)) {

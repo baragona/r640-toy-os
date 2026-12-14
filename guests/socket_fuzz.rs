@@ -191,6 +191,22 @@ fn local_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [CLOSE, fresh, 0, 0], &[]).0, 0);
 }
 
+fn check_process_stat(service: &mut sockets::Sockets, path: &[u8], expected: &[u8]) {
+    use abi::*;
+    let open = [OPENAT, (-100i64) as u64, 0, 0x80000];
+    let fd = u64::try_from(request(service, 0, open, path).0).unwrap();
+    let mut data = Vec::new();
+    loop {
+        let (n, bytes) = request(service, 0, [READ, fd, 0, 5], &[]);
+        assert_eq!(n, bytes.len() as i64);
+        if n == 0 { break; }
+        data.extend(bytes);
+        assert!(data.len() <= expected.len());
+    }
+    assert_eq!(data, expected);
+    assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+}
+
 fn list_open_descriptors(service: &mut sockets::Sockets) {
     use abi::*;
     let open = |base| [OPENAT, base, 0, 0x90000];
@@ -209,6 +225,9 @@ fn list_open_descriptors(service: &mut sockets::Sockets) {
         }
     }
     assert!(pids.contains(&1));
+    check_process_stat(service, b"/proc/self/stat", b"1 (app) R 0\n");
+    check_process_stat(service, b"/proc/1/stat", b"1 (app) R 0\n");
+    assert_eq!(request(service, 0, [OPENAT, (-100i64) as u64, 0, 0], b"/proc/0/stat").0, -2);
     let cwd = request(service, 0, [GETCWD, 0, 0, 256], &[]).1;
     let target = cwd.strip_suffix(&[0]).unwrap();
     for path in [b"/proc/self/cwd".as_slice(), b"/proc/1/cwd"] {
@@ -609,9 +628,14 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     link::SOCKET_CALL[utility].file_table.store(worker_table(1) as u8, Relaxed);
     link::SOCKET_CALL[utility].fork_generation.store(206, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, utility, [WRITE, 2, 0, 1], b"u").0, 1);
+    check_process_stat(service, b"/proc/206/stat", b"206 (app) R 102\n");
+    let open = [OPENAT, (-100i64) as u64, 0, 0];
+    assert_eq!(request(service, 0, open, b"/proc/101/stat").0, -2);
+    assert_eq!(request(service, 0, [OPENAT, open[1], 0, 1], b"/proc/206/stat").0, -30);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]), (1, b"u".to_vec()));
     link::SOCKET_CALL[utility].fork_generation.store(0, std::sync::atomic::Ordering::Release);
     link::SOCKET_CALL[worker_mailbox(2)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, 0, open, b"/proc/206/stat").0, -2);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]).0, 0);
     assert_eq!(request(service, parent, [CLOSE, reader, 0, 0], &[]).0, 0);
 }
