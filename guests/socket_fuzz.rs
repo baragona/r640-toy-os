@@ -438,6 +438,16 @@ fn blocking_pipe_read_waits_for_data(service: &mut sockets::Sockets) {
     let mut reply = [0; 9];
     poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    // Two calls from the same peer force the cursor past the blocked
+    // reader on wraparound. One scan and one reply suffice for each.
+    let peer = Endpoint { outbound: Direction::SocketCall, own: &link::SOCKET_CALL[1], peer: &link::SOCKET_RETURN[1] };
+    for _ in 0..2 {
+        assert!(peer.send(&[IOCTL, 1, u64::MAX, 0].map(u64::to_le_bytes).concat()));
+        service.poll(&mut frame);
+        service.poll(&mut frame);
+        assert_eq!(peer.receive(&mut reply), Received::Message(8));
+        assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -25);
+    }
     waiter.interrupt_read();
     poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Message(8));

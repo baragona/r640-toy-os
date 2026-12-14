@@ -783,29 +783,34 @@ impl<'a> Sockets<'a> {
             }
             return None;
         }
-        // Charge network housekeeping once per scan, not once per empty
-        // mailbox. Visit parked requests in order for cancellation and expiry.
+        // Visit each endpoint at most once. A sleeping reader must not
+        // force a new network and descriptor sweep before every later call.
         let start = self.slot;
+        let mut synced = false;
         loop {
             self.slot = (self.slot + 1) % SOCKET_ENDPOINTS;
-            let parked = self.waiting[self.slot].is_some();
-            if self.slot == 0 || parked { self.sync_process_descriptors()?; }
-            if parked || Link::socket_endpoint(self.slot).unread() { break; }
+            let parked = self.waiting[self.slot];
+            if !synced && (self.slot == 0 || parked.is_some()) {
+                self.sync_process_descriptors()?;
+                synced = true;
+            }
+            let endpoint = Link::socket_endpoint(self.slot);
+            if let Some((header, _)) = parked {
+                let op = word(&header, 0);
+                if endpoint.call_cancelled() || (op == Some(READ) && endpoint.read_interrupted()) {
+                    self.fifo_open[self.slot] = None;
+                    self.waiting[self.slot] = None;
+                    return self.reject(4);
+                }
+                let expired = matches!(op, Some(POLL | EPOLL_PWAIT | SELECT))
+                    && word(&header, 3).is_some_and(|deadline| self.deadline_reached(deadline));
+                if self.notified[self.slot] || expired { break; }
+            } else if endpoint.unread() {
+                break;
+            }
             if self.slot == start { return None; }
         }
-        if let Some((header, len)) = self.waiting[self.slot] {
-            let expired = matches!(word(&header, 0), Some(POLL | EPOLL_PWAIT | SELECT))
-                && word(&header, 3).is_some_and(|deadline| self.deadline_reached(deadline));
-            let endpoint = Link::socket_endpoint(self.slot);
-            if endpoint.call_cancelled() || (word(&header, 0) == Some(READ) && endpoint.read_interrupted()) {
-                self.fifo_open[self.slot] = None;
-                self.waiting[self.slot] = None;
-                return self.reject(4);
-            }
-            if !self.notified[self.slot] && !expired {
-                return None;
-            }
-            self.waiting[self.slot] = None;
+        if let Some((header, len)) = self.waiting[self.slot].take() {
             self.call[..HEADER].copy_from_slice(&header);
             self.buffers.restore(self.slot, &mut self.call[HEADER..len]);
             self.call_len = len;
