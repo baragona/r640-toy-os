@@ -6,13 +6,15 @@ pub const SHELL: u64 = 1;
 pub const SQL_WRITER: u64 = 2;
 pub const SQL_RECOVERY: u64 = 3;
 pub const EXEC: u64 = 4;
-// Keep the existing argument capacity and string addresses as auxv grows.
-pub const STRING_OFFSET: usize = 4096 + 2 * size_of::<u64>();
-// argc, two terminators and fifteen auxiliary pairs precede the random seed.
+// Launch packet limits shared with workloads/embed_workload_files.py.
+// argv and envp share 479 slots. Adding auxiliary entries grows the
+// header downwards without reducing the pointer or string budgets.
+pub const EXEC_POINTERS: usize = 479;
+const STRING_BYTES: usize = 24 * 1024;
 pub const STACK_FIXED_WORDS: usize = 3 + 15 * 2;
 pub const SEED_WORDS: usize = 2;
-pub const EXEC_POINTERS: usize =
-    STRING_OFFSET / size_of::<u64>() - STACK_FIXED_WORDS - SEED_WORDS;
+pub const STRING_OFFSET: usize =
+    (EXEC_POINTERS + STACK_FIXED_WORDS + SEED_WORDS) * size_of::<u64>();
 
 /// Read-only inputs consumed by the shim before it starts userspace.
 #[repr(C)]
@@ -42,8 +44,9 @@ impl Default for Boot {
 // Leave the final low-memory page available for a fixed ELF program header.
 pub const INITIAL_STACK_END: usize = 0x1f_f000;
 // The header precedes six pages of argument and environment strings.
-pub const LAUNCH_BYTES: usize = STRING_OFFSET + 6 * 4096;
+pub const LAUNCH_BYTES: usize = STRING_OFFSET + STRING_BYTES;
 pub const INITIAL_SP: usize = INITIAL_STACK_END - LAUNCH_BYTES;
+const _: () = assert!(INITIAL_SP % 16 == 0);
 
 #[repr(transparent)]
 pub struct Header(pub [u8; 64]);
