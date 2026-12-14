@@ -195,7 +195,15 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
     assert_eq!(ept.permissions(resource_manager_calls::PAGE_WINDOW), 0);
     assert_eq!(ept.permissions(channel::KERNEL_LIBRARY_BASE - PAGE), 0);
     if channel::WORKER_VMS != 0 {
-        assert_eq!(sp + 8, ENTRY);
+        let mounted = provisioned_storage(option_env!("WORKLOAD_TMPFS_MIB")).is_some();
+        let high = 4 << 20;
+        if mounted {
+            assert_eq!(sp + 8, high + channel::SERVICE_STACK_BYTES);
+            assert_eq!(ept.permissions(high - PAGE), 0);
+            for page in (high..sp).step_by(PAGE) { assert_eq!(ept.permissions(page), 3); }
+        } else {
+            assert_eq!(sp + 8, ENTRY);
+        }
         let index = channel::KERNEL_INDEX_BASE;
         for slot in 0..resource_manager_calls::PAGE_SLOTS {
             assert_eq!(ept.permissions(resource_manager_calls::PAGE_WINDOW + slot * PAGE), 0);
@@ -215,6 +223,7 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
         for page in (end..STACK_TOP).step_by(PAGE) {
             assert_eq!(ept.permissions(page), 0);
         }
+        if mounted { assert_eq!(ept.permissions(ENTRY - PAGE), 0); return; }
         let base = service_stack_base(&ept);
         for page in (base..ENTRY).step_by(PAGE) {
             assert_eq!(ept.permissions(page), 3);
@@ -350,7 +359,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_eq!(entry(pointer) & 5, 5);
         }
         let stack_base = if role == channel::Role::Kernel && channel::LARGE_KERNEL_STACK {
-            service_stack_base(&ept)
+            if RAM[i].start(role).1 >= (4 << 20) { ENTRY } else { service_stack_base(&ept) }
         } else { ENTRY };
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_eq!(
@@ -1143,7 +1152,7 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
 // data block also carries 16 bytes of allocation metadata.
 fn provisioned_storage(quota: Option<&str>) -> Option<(usize, usize)> {
     let mib = quota.filter(|q| !q.is_empty())?.parse::<usize>().unwrap();
-    Some((4 << 20, mib * 256 * 4112))
+    Some(((4 << 20) + channel::SERVICE_STACK_BYTES, mib * 256 * 4112))
 }
 
 fn reserve_service_storage(ram: &Ram) {
@@ -1728,7 +1737,7 @@ fn check_private_service_grants(primary_and_peer: &[Ept; 2]) {
             assert_eq!(ept.permissions(4 << 20), 0);
         } else if channel::LOOPBACK_SERVICE {
             if let Some(mib) = option_env!("LOOPBACK_TMPFS_MIB").filter(|v| !v.is_empty()) {
-                let end = (4 << 20) + mib.parse::<usize>().unwrap() * 256 * 4112;
+                let end = (4 << 20) + channel::SERVICE_STACK_BYTES + mib.parse::<usize>().unwrap() * 256 * 4112;
                 assert_eq!(ept.permissions(end - 1), 3);
                 assert_eq!(ept.permissions(end), 0);
                 assert!(ram.write(end - 1, &[1]));
@@ -1818,9 +1827,16 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     let refs = endpoint.socket_control().mapped_files.first().unwrap();
     assert_eq!(refs.load(Acquire), 2);
     assert_eq!(ept.permissions(addr), 3);
+    if channel::SERVICE_STACK_BYTES != 0 {
+        assert!(SERVICE.write((4 << 20) + PAGE - 1, b"xy"));
+    }
     assert!(CLIENT.write(addr + PAGE - 1, b"ab"));
     let mut data = [0; 2];
-    assert!(SERVICE.read((4 << 20) + PAGE - 1, &mut data));
+    if channel::SERVICE_STACK_BYTES != 0 {
+        assert!(SERVICE.read((4 << 20) + PAGE - 1, &mut data));
+        assert_eq!(&data, b"xy");
+    }
+    assert!(SERVICE.read((4 << 20) + channel::SERVICE_STACK_BYTES + PAGE - 1, &mut data));
     assert_eq!(&data, b"ab");
     assert!(CLIENT.read(alias + PAGE - 1, &mut data));
     assert_eq!(&data, b"ab");

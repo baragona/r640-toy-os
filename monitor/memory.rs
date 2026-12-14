@@ -173,7 +173,7 @@ pub const STACK_TOP: usize = 0x20_0000;
 // The larger kernel guest stack ends immediately below its executable image.
 // Keep the page below the stack unmapped as a guard (checked by the guest linker).
 use super::channel::MIN_KERNEL_STACK_BYTES;
-use super::channel::LARGE_KERNEL_STACK;
+use super::channel::{LARGE_KERNEL_STACK, SERVICE_STACK_BYTES};
 fn stack_top(role: Role) -> usize {
     if role == Role::Kernel && LARGE_KERNEL_STACK { ENTRY } else { STACK_TOP }
 }
@@ -479,6 +479,9 @@ struct StorageGrant {
     leaves: &'static [AtomicU8],
 }
 impl StorageGrant {
+    fn filesystem(self) -> &'static [AtomicU8] {
+        &self.data[SERVICE_STACK_BYTES..]
+    }
     fn table(self, bank: usize) -> Option<&'static [AtomicU8]> {
         self.leaves.chunks_exact(PAGE).nth(bank.checked_sub(HIGH_BASE / STACK_TOP)?)
     }
@@ -532,7 +535,7 @@ impl Ram {
         let mib = mib.parse::<usize>().ok().filter(|n| (1..=1500).contains(n))?;
         // Each 4 KiB payload carries two index words. A whole MiB of payload
         // and its indexes together occupy a whole number of firmware pages.
-        let bytes = mib * 256 * (PAGE + 2 * core::mem::size_of::<usize>());
+        let bytes = SERVICE_STACK_BYTES + mib * 256 * (PAGE + 2 * core::mem::size_of::<usize>());
         self.10.wait(|slot| {
             if slot.is_some() { return None; }
             let total = bytes + bytes.div_ceil(STACK_TOP) * PAGE;
@@ -549,11 +552,11 @@ impl Ram {
         })
     }
     // Called after the service and its clients have all detached. The
-    // published tmpfs view is a prefix of this service's storage grant.
+    // published tmpfs view excludes the private service stack.
     fn revoke_storage(&self) {
         let Some(grant) = self.10.wait(|slot| slot.take()) else { return; };
         self.mailboxes().file_data.wait(|data| {
-            if data.is_some_and(|view| view.as_ptr() == grant.data.as_ptr()) {
+            if data.is_some_and(|view| view.as_ptr() == grant.filesystem().as_ptr()) {
                 *data = None;
             }
         });
@@ -564,10 +567,10 @@ impl Ram {
         let count = super::channel::FILE_PAGES;
         if count == 0 { return Some(()); }
         let grant = self.10.wait(|owner| *owner)?;
-        if count >= grant.data.len() / (PAGE + 16) { return Some(()); }
+        if count >= grant.filesystem().len() / (PAGE + 16) { return Some(()); }
         self.mailboxes().file_data.wait(|data| {
             if data.is_some() { return None; }
-            *data = Some(grant.data.get(..count * PAGE)?);
+            *data = Some(grant.filesystem().get(..count * PAGE)?);
             Some(())
         })
     }
@@ -1174,9 +1177,14 @@ impl Ram {
         }
         true
     }
+    fn has_service_stack(&self, role: Role) -> bool {
+        role == Role::Kernel && LARGE_KERNEL_STACK && self.10.wait(|slot| slot.is_some())
+    }
     pub fn start(&self, role: Role) -> (u64, u64) {
         if role.linux_abi() {
             (self.2.load(Relaxed) as u64, LINUX_SP as u64)
+        } else if self.has_service_stack(role) {
+            (ENTRY as u64, (HIGH_BASE + SERVICE_STACK_BYTES - 8) as u64)
         } else {
             (ENTRY as u64, (stack_top(role) - 8) as u64)
         }
@@ -1667,9 +1675,13 @@ impl Ept {
             entry = image_entry;
             if !is_interpreter { program_bias = bias; }
         }
+        // Do not start a service with its stack in an absent ELF segment.
+        if ram.has_service_stack(role) && self.storage.is_none() { return None; }
         let (mount_path, _) = ram.mailboxes().storage_budget();
         let stack_size = match role {
             role if role.linux_abi() => LINUX_STACK_BYTES,
+            // The storage segment already maps the stack and its guard gap.
+            Role::Kernel if LARGE_KERNEL_STACK && self.storage.is_some() => 0,
             // Use the free space above this image's read-only library.
             // The ELF bounds check reserves a guard and the minimum stack.
             Role::Kernel if LARGE_KERNEL_STACK => ENTRY - library_end.next_multiple_of(PAGE) - PAGE,
@@ -1683,7 +1695,9 @@ impl Ept {
         };
         let top = stack_top(role);
         let stack_end = if ram.low_elf() { boot::INITIAL_STACK_END } else { top };
-        self.map(ram, top - stack_size, stack_end, Perms::Write)?;
+        if stack_size != 0 {
+            self.map(ram, top - stack_size, stack_end, Perms::Write)?;
+        }
         if role.linux_abi() || top == ENTRY {
             for page in (top - stack_size..stack_end).step_by(PAGE) {
                 ram.word(guest_pte_address(page), GuestPage::Write.encode(page));
@@ -1954,9 +1968,9 @@ fn storage_grant_requires_exact_kernel_segment_and_unique_owner() {
     static OTHER: Ram = Ram::new();
     assert!(OWNER.reserve_storage("0", |_| panic!()).is_none());
     assert!(OWNER.reserve_storage("1501", |_| panic!()).is_none());
-    let len = 256 * (PAGE + 16);
+    let len = SERVICE_STACK_BYTES + 256 * (PAGE + 16);
     OWNER.reserve_storage("1", |size| {
-        assert_eq!(size, len + PAGE);
+        assert_eq!(size, len + len.div_ceil(STACK_TOP) * PAGE);
         let bytes = Box::leak((0..size+PAGE).map(|_| AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
         let start = bytes.as_ptr().align_offset(PAGE);
         bytes.get_mut(start..start+size)
@@ -1973,7 +1987,7 @@ fn storage_grant_requires_exact_kernel_segment_and_unique_owner() {
     }
     let grant = OWNER.storage_segment(Role::Kernel, HIGH_BASE, len, 0, 6).unwrap();
     grant.data[0].store(77, Relaxed);
-    BANK.file_data.wait(|data| *data = Some(&grant.data[..PAGE]));
+    BANK.file_data.wait(|data| *data = Some(&grant.filesystem()[..PAGE]));
     Ept::new().reclaim(&OWNER, None).unwrap();
     assert!(OWNER.storage_segment(Role::Kernel, HIGH_BASE, len, 0, 6).is_none());
     assert!(BANK.file_data.wait(|view| view.is_none()));

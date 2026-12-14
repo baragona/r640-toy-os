@@ -118,6 +118,9 @@ pub const fn index_path_bytes(files: &[(&str, u64)]) -> usize {
 }
 
 pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0;
+// With a mounted tmpfs, reserve a service-only stack before its file blocks.
+// The unmapped gap below the grant guards against downward stack growth.
+pub const SERVICE_STACK_BYTES: usize = if LARGE_KERNEL_STACK { 1 << 20 } else { 0 };
 const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { SERVICE_WORKERS + PRIMARY_CHILDREN };
 // The monitor schedules global VM indices. A service sees only the local

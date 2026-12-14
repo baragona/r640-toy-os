@@ -52,6 +52,7 @@ SECTIONS {
     .image_index index_base : { *(.image_index) } :index
     ASSERT(. <= 0x200000, "package index exceeds private kernel RAM")
     .container_storage 0x400000 (NOLOAD) : {
+        . += stack_bytes;
         container_storage = .;
         . += storage_bytes;
     } :storage
