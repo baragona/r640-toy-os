@@ -408,6 +408,16 @@ impl Process {
     pub fn endpoint_slot(&self) -> usize { self.slot }
     pub fn file_table(&self) -> usize { self.file_table }
 
+    // A helper can yield before loading its VMCS. Keep its timeout running
+    // even if it never enters ready() before the service sends its reply.
+    pub fn waiting_for_service(&self) -> bool {
+        if matches!(self.pending, None | Some(Reply::Mapped(_))) { return false; }
+        let Some(mail) = self.mailboxes.socket_endpoint(self.slot) else { return false; };
+        if mail.unread() { return false; }
+        if self.needs_clock() { self.mailboxes.set_clock(self.slot, true); }
+        true
+    }
+
     pub fn waiting_slot(&self) -> Option<usize> { self.pending.map(|_| self.slot) }
 
     pub fn drain_on_exit(&mut self) -> bool {
@@ -1347,13 +1357,18 @@ mod tests {
                     let ret = if continuing { FULL_FILE_CHUNK } else { count as i64 };
                     let mut reply = [0x5a; 8 + LIMIT];
                     reply[..8].copy_from_slice(&ret.to_le_bytes());
+                    assert!(process.waiting_for_service());
                     assert!(service.send(&reply[..8 + if op == READ { count } else { 0 }]));
+                    assert!(!process.waiting_for_service());
                     assert_eq!(process.ready(&MAPPED, &mut result), !continuing);
                     if !continuing { break; }
                 }
                 assert_eq!(result as usize, if regular { LIMIT + 7 } else { LIMIT });
             }
         }
+        let mut mapped = Process::with_mailboxes(0, &BANK);
+        mapped.pending = Some(Reply::Mapped(0));
+        assert!(!mapped.waiting_for_service());
         for (ret, bytes, want) in [(7i64, 7, (LIMIT + 7) as i64), (2, 2, (LIMIT + 2) as i64),
             (0, 0, LIMIT as i64), (-5, 0, LIMIT as i64), (7, 6, -5)] {
             let mut process = Process::with_mailboxes(0, &BANK);

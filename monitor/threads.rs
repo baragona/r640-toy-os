@@ -617,6 +617,8 @@ impl Threads {
     pub fn helper_blocked(&self, slot: usize) -> bool {
         let t = &self.slots[slot];
         (t.term_wait.is_some() && t.pending_term.is_none()) || self.futex_waiting(slot)
+            // Signal delivery can interrupt a pending read or poll.
+            || (t.pending_signal.is_none() && t.pending_term.is_none() && t.syscall.waiting_for_service())
     }
 
     pub fn timed_futex(&self, slot: usize) -> bool {
