@@ -24,7 +24,6 @@ pub struct Boot {
     pub interpreter_entry: u64, // unrelocated e_entry
     pub variant: u64,
     pub entropy: [u64; 2],
-    pub paging: [usize; 4],
     pub exec_pid: u64, // low word pid, high word parent pid
     pub exec_counts: [u64; 2], // argc, envc
     pub exec_filename: u64,
@@ -34,7 +33,7 @@ impl Default for Boot {
     fn default() -> Self {
         Self { header: Header::default(), header_segment: 0, segment_offset: 0,
             program_bias: 0, interpreter_bias: 0, interpreter_entry: 0, variant: MAIN,
-            entropy: [0; 2], paging: [0; 4], exec_pid: 0, exec_counts: [0; 2],
+            entropy: [0; 2], exec_pid: 0, exec_counts: [0; 2],
             exec_filename: 0 }
     }
 }

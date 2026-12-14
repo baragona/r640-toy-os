@@ -345,22 +345,15 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert!(RAM[i].read(dst, &mut copied));
             assert_eq!(copied, [0x5a; 16]);
             let handoff = memory::SHIM_STACK_TOP - PAGE;
-            let mut dirs = [[0; 512]; memory::shim_paging::DIRECTORY_PAGES];
+            // The monitor installs all three directory levels before first entry.
             let root = memory::shim_paging::PROCESS_ROOT;
-            let shape = std::array::from_fn(|i| entry(handoff + core::mem::offset_of!(boot::Boot, paging) + i * 8) as usize);
-            assert_eq!(memory::shim_paging::initialize(&mut dirs, root, &shape), Some(root));
-            for (level, dir) in dirs.iter().enumerate() {
+            for level in 0..memory::shim_paging::DIRECTORY_PAGES {
                 let addr = root + level * PAGE;
-                assert_eq!(ept.permissions(addr), 3);
+                assert_eq!(ept.permissions(addr), 1);
                 assert!(!RAM[i].user_range(addr, PAGE, true));
-                for (n, value) in dir.iter().enumerate() {
-                    assert!(RAM[i].write(addr + 8 * n, &value.to_le_bytes()));
-                }
+                let child = if level == 2 { memory::shim_paging::FIRST_USER_TABLE } else { addr + PAGE };
+                assert_eq!(entry(addr), child as u64 | 0x27);
             }
-            assert_eq!(entry(root) & !4095, (root + PAGE) as u64);
-            assert_eq!(entry(root + PAGE) & !4095, (root + 2 * PAGE) as u64);
-            assert_ne!(entry(0x3000), dirs[2][0]);
-            assert_eq!(dirs[2][0], 0x6000 | 0x27);
             ept.check_isolation(&RAM[i], role);
             let mut boot = boot::Boot::default();
             assert!(RAM[i].read(handoff + core::mem::offset_of!(boot::Boot, header), &mut boot.header.0));

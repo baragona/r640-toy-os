@@ -4,7 +4,7 @@ A diskless Dell PowerEdge R640 boots this Rust microhypervisor over UEFI PXE. On
 
 The [resource manager](guests/resource_manager.rs) assigns resources. The [monitor](monitor/) checks those grants, schedules vCPUs, isolates guest memory with EPT, and confines Intel I350 DMA with VT-d. The [NIC driver](guests/i350_driver.rs) and [network and file service](guests/kernel_service.rs) run in sibling VMs and communicate through [shared mailboxes](ipc/mailboxes.rs).
 
-Applications run at guest ring 3. The [Linux compatibility shim](linux_compat/shim_entry.S) runs at guest ring 0 during startup and selected [syscalls](monitor/linux_syscalls.rs). Each ordinary fork uses a separate worker VM with its own EPT. Programs see one identity. File modes and umask preserve metadata for tools such as shells, while VM grants and mount boundaries control access.
+Applications run at guest ring 3. The [Linux compatibility shim](linux_compat/shim_entry.S) runs at guest ring 0 during startup and selected [syscalls](monitor/linux_syscalls.rs). The monitor installs read-only process page tables and traps guest CR3 changes. Each ordinary fork still uses a separate worker VM with its own EPT. Programs see one identity. File modes and umask preserve metadata for tools such as shells, while VM grants and mount boundaries control access.
 
 Use [Linux/amd64 OCI images](workloads/container_images/oci.md) for new containers and application VMs. The build packages their files and launch settings into the EFI. The default demo is a [static HTTP server](workloads/musl_http_server/) on port 8080.
 

@@ -2,17 +2,11 @@
 #![no_std]
 mod boot;
 mod shim_syscalls;
-core::arch::global_asm!(include_str!("shim_entry.S"), load_base = const shim_syscalls::SHIM_ENTRY, signal_actions = const shim_syscalls::SIGNAL_ACTIONS, exchange_record = const shim_syscalls::EXCHANGE_RECORD, copy_out = const shim_syscalls::COPY_OUT, exchange_word = const shim_syscalls::EXCHANGE_WORD, process_root = const paging::PROCESS_ROOT, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, shape = const core::mem::offset_of!(boot::Boot, paging), options(att_syntax));
+core::arch::global_asm!(include_str!("shim_entry.S"), load_base = const shim_syscalls::SHIM_ENTRY, signal_actions = const shim_syscalls::SIGNAL_ACTIONS, exchange_record = const shim_syscalls::EXCHANGE_RECORD, copy_out = const shim_syscalls::COPY_OUT, exchange_word = const shim_syscalls::EXCHANGE_WORD, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, options(att_syntax));
 
 mod paging;
 mod stack;
 
-#[no_mangle]
-pub extern "C" fn initial_address_space(root: &mut paging::Directories, shape: &[usize; 4]) -> usize {
-    let physical = root.as_ptr() as usize; // The bootstrap page table identity-maps the directories.
-    if physical != paging::PROCESS_ROOT || shape[0] != paging::FIRST_USER_TABLE { return 0; }
-    paging::initialize(root, paging::PROCESS_ROOT, shape).unwrap_or(0)
-}
 mod launch;
 
 #[no_mangle]

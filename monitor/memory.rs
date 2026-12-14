@@ -210,8 +210,7 @@ fn stack_top(role: Role) -> usize {
 pub mod shim_paging;
 #[path = "../linux_compat/boot.rs"]
 pub mod boot;
-pub const BOOT_ROOT: usize = PAGE;
-const BOOT_LEAF: usize = shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE;
+pub const BOOT_ROOT: usize = shim_paging::PROCESS_ROOT;
 use super::shim_syscalls;
 pub use shim_syscalls::SHIM_ENTRY;
 pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
@@ -233,7 +232,7 @@ const PRIMARY_TSS_SLOTS: usize = PAGE / TSS_STRIDE;
 const TSS_CAPACITY: usize = PRIMARY_TSS_SLOTS + (TSS - EXTRA_TSS) / TSS_STRIDE;
 const _: () = assert!(SHIM_IDT + (UD_VECTOR + 1) * 16 <= EXTRA_TSS && TSS_BYTES <= TSS_STRIDE);
 const FIRST_TSS_SELECTOR: usize = 5 * 8;
-const TRAP_STACK_BASE: usize = BOOT_LEAF + PAGE;
+const TRAP_STACK_BASE: usize = SHIM_ENTRY + size_of::<SharedCode>();
 pub use super::shim_syscalls::SIGNAL_ACTIONS;
 // Process-wide supervisor state, copied along with signal dispositions on fork.
 pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<shim_syscalls::Dispositions>();
@@ -1505,15 +1504,15 @@ impl Ept {
         }
         // Guest CR3, PDPT and PD. Pre-set accessed/dirty bits so the processor
         // need not write the read-only stage-one tables. EPT sets final rights.
-        ram.word(BOOT_ROOT, 0x2000 | 0x27);
-        ram.word(0x2000, 0x3000 | 0x27);
         if role.linux_abi() {
-            ram.word(0x3000, BOOT_LEAF as u64 | 0x27);
-            self.map(ram, BOOT_LEAF, BOOT_LEAF + PAGE, Perms::Read)?;
-            for addr in (SHIM_ENTRY..BOOT_LEAF).step_by(PAGE) {
-                ram.word(BOOT_LEAF + addr / PAGE * 8, GuestPage::Supervisor.encode(addr));
-            }
+            let shape = [shim_paging::FIRST_USER_TABLE, ram.limit() / STACK_TOP,
+                if NODE { JIT_PT } else { 0 }, if NODE { jit::BASE / STACK_TOP } else { 0 }];
+            shim_paging::install(BOOT_ROOT, &shape, |addr, word| {
+                ram.write(addr, &word.to_le_bytes()).then_some(())
+            })?;
         } else {
+            ram.word(BOOT_ROOT, 0x2000 | 0x27);
+            ram.word(0x2000, 0x3000 | 0x27);
             for n in 0..ram.limit() / STACK_TOP {
                 ram.word(0x3000 + n * 8, guest_leaf_table(n) as u64 | 0x27);
             }
@@ -1555,8 +1554,6 @@ impl Ept {
             self.map(ram, SHIM_ENTRY + PAGE, SHIM_STACK_TOP, Perms::Write)?;
             self.map(ram, SIGNAL_ACTIONS, SIGNAL_ACTIONS + PAGE, Perms::Write)?;
             ram.word(SESSION_LEADER, 1);
-            let root = shim_paging::PROCESS_ROOT;
-            self.map(ram, root, root + shim_paging::DIRECTORY_PAGES * PAGE, Perms::Write)?;
         }
         for (i, desc) in [
             0,
@@ -1808,10 +1805,6 @@ impl Ept {
             if let Some(loader) = interpreter {
                 ram.word(BOOT_INFO + core::mem::offset_of!(boot::Boot, interpreter_entry), u64_at(loader, 24)?);
             }
-            let shape = BOOT_INFO + core::mem::offset_of!(boot::Boot, paging);
-            let layout = [shim_paging::FIRST_USER_TABLE, ram.limit() / STACK_TOP, if NODE { JIT_PT } else { 0 },
-                if NODE { jit::BASE / STACK_TOP } else { 0 }];
-            for (index, value) in layout.into_iter().enumerate() { ram.word(shape + index * 8, value as u64); }
             ram.2.store(entry, Relaxed);
         }
         if !ram.permitted(entry, 1, EXEC) || (role == Role::Nic) != (dma_len > 0) {

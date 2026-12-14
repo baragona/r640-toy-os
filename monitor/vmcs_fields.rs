@@ -4,6 +4,7 @@
 // advance by two in ES, CS, SS, DS, FS, GS, LDTR, TR order.
 pub const PIN_CONTROLS: u64 = 0x4000;
 pub const CPU_CONTROLS: u64 = 0x4002;
+pub const CR3_TARGET_COUNT: u64 = 0x400a;
 pub const SECONDARY_CONTROLS: u64 = 0x401e;
 pub const EXIT_CONTROLS: u64 = 0x400c;
 pub const ENTRY_CONTROLS: u64 = 0x4012;

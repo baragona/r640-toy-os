@@ -23,7 +23,7 @@ impl Ept {
             assert_eq!(self.root.entries().nth(slot), Some(if slot == 0 { self.pointers.addr() | 7 } else { 0 }));
             let pd = match slot { 0 => self.low_directory.addr() | 7, 1 if crosses_gib || upper_aliases => self.upper_directory.addr() | 7, _ => 0 };
             assert_eq!(self.pointers.entries().nth(slot), Some(pd));
-            assert_eq!(ram.table_word(0x1000 + slot * 8), if slot == 0 { 0x2027 } else { 0 });
+            assert_eq!(ram.table_word(0x1000 + slot * 8), if slot == 0 { 0x2027 } else if role.linux_abi() { ram.11.wait(|s| s.root_link(slot)) } else { 0 });
             assert_eq!(ram.table_word(0x2000 + slot * 8), match slot { 0 => 0x3027, 1 if crosses_gib => 0x7027, _ => 0 });
             if crosses_gib { assert_eq!(ram.table_word(0x7000 + slot * 8), directory_word((512 + slot) * STACK_TOP)); }
             if end % STACK_TOP != 0 {
@@ -37,35 +37,13 @@ impl Ept {
             } else {
                 0
             };
-            let boot = if role.linux_abi() {
-                if slot == 0 { BOOT_LEAF as u64 | 0x27 } else { 0 }
-            } else if storage.is_some() && slot >= HIGH_BASE / STACK_TOP { directory_word(slot * STACK_TOP) } else { directory };
-            assert_eq!(ram.table_word(0x3000 + slot * 8), boot);
-            if role.linux_abi() {
-                let addr = slot * PAGE;
-                let pte = if (SHIM_ENTRY..BOOT_LEAF).contains(&addr) { addr as u64 | 0x63 } else { 0 };
-                assert_eq!(ram.table_word(BOOT_LEAF + slot * 8), pte);
-                let root = shim_paging::PROCESS_ROOT;
-                if ram.table_word(root) != 0 {
-                    assert_eq!(ram.table_word(root + 2 * PAGE + slot * 8), directory);
-                }
-            }
+            let expected = if storage.is_some() && slot >= HIGH_BASE / STACK_TOP {
+                directory_word(slot * STACK_TOP)
+            } else { directory };
+            assert_eq!(ram.table_word(0x3000 + slot * 8), expected);
         }
         if role.linux_abi() {
-            // The initial walk precedes shim entry. Later walks verify all
-            // three installed directories and the inherited leaf-table links.
-            let root = shim_paging::PROCESS_ROOT;
             ram.11.wait(|s| s.check_tables(ram));
-            if ram.table_word(root) != 0 {
-                for slot in 0..512 {
-                    for level in 0..2 {
-                        let child = root + (level + 1) * PAGE;
-                        let expected = if slot == 0 { child as u64 | 0x27 }
-                            else if level == 0 { ram.11.wait(|s| s.root_link(slot)) } else { 0 };
-                        assert_eq!(ram.table_word(root + level * PAGE + slot * 8), expected);
-                    }
-                }
-            }
         }
         let mut mailbox = [None; STACK_TOP / PAGE];
         for dir in Direction::ALL {
@@ -239,7 +217,7 @@ impl Ept {
                 if role.linux_abi() && page >= ram.heap_end() {
                     assert_eq!(leaf, 0, "ordinary RAM beyond manager heap grant");
                 }
-                if role.linux_abi() && (gpa == SIGNAL_ACTIONS || gpa == SHIM_STACK_TOP - PAGE || (shim_paging::PROCESS_ROOT..shim_paging::PROCESS_ROOT + shim_paging::DIRECTORY_PAGES * PAGE).contains(&gpa)) {
+                if role.linux_abi() && (gpa == SIGNAL_ACTIONS || gpa == SHIM_STACK_TOP - PAGE) {
                     assert_eq!(ram.table_word(guest_pte_address(gpa)), gpa as u64 | 0x63);
                     assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | 3);
                     continue;

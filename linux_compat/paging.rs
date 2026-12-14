@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 // Guest physical address. Each workload EPT backs this page with its own RAM.
-pub const PROCESS_ROOT: usize = super::shim_syscalls::SHIM_ENTRY + 5 * PAGE;
+pub const PROCESS_ROOT: usize = PAGE;
 
 pub const FIRST_USER_TABLE: usize = 0x6000;
 // The first 256 leaf tables fit below the shim. A 768 MiB bank puts
@@ -31,11 +31,12 @@ pub fn writable_identity_range(table: &LeafTable, addr: usize, len: usize) -> bo
 
 pub const DIRECTORY_PAGES: usize = 3;
 const PAGE: usize = 4096;
+#[cfg(test)]
 pub type Directories = [[u64; 512]; DIRECTORY_PAGES];
 
-// The shim installs these tables while their CR3 is inactive. The caller
-// supplies guest-physical backing owned by this address space.
-pub fn initialize(process: &mut Directories, root: usize, shape: &[usize; 4]) -> Option<usize> {
+// Initialize an inactive address space without placing three pages on the
+// monitor stack. Validate every link before writing, then publish the root last.
+pub fn install(root: usize, shape: &[usize; 4], mut store: impl FnMut(usize, u64) -> Option<()>) -> Option<usize> {
     const FLAGS: u64 = 0x27;
     let [first_leaf, banks, jit_leaf, jit_slot] = *shape;
     fn pages(base: usize, count: usize) -> Option<core::ops::Range<usize>> {
@@ -58,17 +59,24 @@ pub fn initialize(process: &mut Directories, root: usize, shape: &[usize; 4]) ->
         }
     } else if jit_leaf != 0 { return None; }
 
-    let [pml4, pdpt, directory] = process;
-    pml4.fill(0);
-    pdpt.fill(0);
-    directory.fill(0);
-    for (i, pde) in directory[..banks].iter_mut().enumerate() {
-        *pde = leaf_table(first_leaf, i) as u64 | FLAGS;
+    for addr in directories.step_by(8) { store(addr, 0)?; }
+    let directory = root + 2 * PAGE;
+    for i in 0..banks {
+        store(directory + i * 8, leaf_table(first_leaf, i) as u64 | FLAGS)?;
     }
-    if jit_slot != 0 { directory[jit_slot] = jit_leaf as u64 | FLAGS; }
-    pdpt[0] = (root + 2 * PAGE) as u64 | FLAGS;
-    pml4[0] = (root + PAGE) as u64 | FLAGS;
+    if jit_slot != 0 { store(directory + jit_slot * 8, jit_leaf as u64 | FLAGS)?; }
+    store(root + PAGE, directory as u64 | FLAGS)?;
+    store(root, (root + PAGE) as u64 | FLAGS)?;
     Some(root)
+}
+
+#[cfg(test)]
+fn initialize(process: &mut Directories, root: usize, shape: &[usize; 4]) -> Option<usize> {
+    install(root, shape, |addr, word| {
+        let offset = addr.checked_sub(root)?;
+        *process.get_mut(offset / PAGE)?.get_mut(offset % PAGE / 8)? = word;
+        Some(())
+    })
 }
 
 #[test]

@@ -7,12 +7,6 @@
 .global shim_start
 shim_start:
     mov %rdi, %r12 /* private first-thread context supplied at VM creation */
-    leaq -4096+{shape}(%rsp), %rsi
-    mov ${process_root}, %edi
-    call initial_address_space
-    test %rax, %rax
-    jz .Linvalid
-    mov %rax, %cr3
     mov ${first_table}, %edi
     call startup_stack_writable
     test %al, %al

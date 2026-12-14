@@ -301,7 +301,7 @@ mod vmcs {
             const HLT: u32 = 1 << 7;
             const RDPMC: u32 = 1 << 11;
             const RDTSC: u32 = 1 << 12;
-            const CR3_EXITS: u64 = (1 << 15) | (1 << 16);
+            const CR3_EXITS: u32 = (1 << 15) | (1 << 16);
             const CR8: u32 = (1 << 19) | (1 << 20);
             const MOV_DR: u32 = 1 << 23;
             const IO: u32 = 1 << 24;
@@ -312,12 +312,10 @@ mod vmcs {
 
             let primary = control(
                 MsrRead::TruePrimaryControls,
-                HLT | RDPMC | RDTSC | CR8 | MOV_DR | IO | PAUSE_EXITING | SECONDARY,
+                HLT | RDPMC | RDTSC | CR3_EXITS | CR8 | MOV_DR | IO | PAUSE_EXITING | SECONDARY,
             )?;
-            // The CPL0 shim installs its own CR3. Each fork worker has its own EPT
-            // today. Sharing an EPT would require enforcing the active root
-            // and protecting every directory as well as the leaf tables.
-            if primary & CR3_EXITS != 0 { return None; }
+            // Only the monitor selects a process root. Guest CR3 accesses exit.
+            write(CR3_TARGET_COUNT, 0)?;
             write(CPU_CONTROLS, primary)?;
             let secondary = control(MsrRead::SecondaryControls, (1 << 1) | (1 << 6))?;
             const ENABLE_VPID: u64 = 1 << 5;
