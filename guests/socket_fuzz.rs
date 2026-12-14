@@ -1580,6 +1580,7 @@ fn socket_packets_and_ethernet_frames() {
         save_stdin_for_here_document(&mut service);
         scan_directory_by_descriptor(&mut service);
     }
+    temporary_link_lifecycle(&mut service);
     list_open_descriptors(&mut service);
     reopen_inherited_pipe(&mut service);
     blocking_pipe_read_waits_for_data(&mut service);
@@ -1849,4 +1850,35 @@ fn spawn_can_redirect_a_stream_socket_to_standard_output() {
     assert_eq!(request(&mut service, 0, [abi::CLOSE, 1, 0, 0], &[]).0, 0);
     assert_eq!(request(&mut service, 0, [abi::FCNTL, 1, 1, 0], &[]).0, -9);
     assert_eq!(request(&mut service, 0, [abi::READ, peer, 0, 1], &[]).0, 0);
+}
+
+fn temporary_link_lifecycle(service: &mut sockets::Sockets) {
+    use abi::*;
+    let cwd = (-100i64) as u64;
+    let mut call = |args, path: &[u8]| request(service, 0, args, path);
+    let link = b"/tmp/link";
+    let pair = b"target\0/tmp/link\0";
+    assert_eq!(call([SYMLINK, 0, 0, 0], pair).0, 0);
+    assert_eq!(call([SYMLINK, 0, 0, 0], pair).0, -17);
+    assert_eq!(call([READLINK, 0, 0, 3], link), (3, b"tar".to_vec()));
+    let (rc, stat) = call([NEWFSTATAT, cwd, 0, 0x100], link);
+    assert_eq!(rc, 0);
+    assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()), 0o120777);
+    assert_eq!(call([NEWFSTATAT, cwd, 0, 0], link).0, -2);
+    assert_eq!(call([OPENAT, cwd, 0, 0x20000], link).0, -40);
+    let fd = call([OPENAT, cwd, 0o600, 0x42], b"/tmp/target").0;
+    assert!(fd >= 0);
+    assert_eq!(call([CLOSE, fd as u64, 0, 0], b"").0, 0);
+    assert_eq!(call([NEWFSTATAT, cwd, 0, 0], link).0, 0);
+    assert_eq!(call([UNLINKAT, cwd, 0, 0], link).0, 0);
+    assert_eq!(call([READLINK, 0, 0, 64], link).0, -2);
+    assert_eq!(call([NEWFSTATAT, cwd, 0, 0], b"/tmp/target").0, 0);
+    assert_eq!(call([UNLINKAT, cwd, 0, 0], b"/tmp/target").0, 0);
+    assert_eq!(call([SYMLINK, 0, 0, 0], b"/outside\0/tmp/link\0").0, 0);
+    assert_eq!(call([READLINK, 0, 0, 256], link), (8, b"/outside".to_vec()));
+    assert_eq!(call([OPENAT, cwd, 0, 0], link).0, -2);
+    assert_eq!(call([UNLINKAT, cwd, 0, 0], link).0, 0);
+    assert_eq!(call([SYMLINK, 0, 0, 0], b"link\0/tmp/link\0").0, 0);
+    assert_eq!(call([OPENAT, cwd, 0, 0], link).0, -40);
+    assert_eq!(call([UNLINKAT, cwd, 0, 0], link).0, 0);
 }

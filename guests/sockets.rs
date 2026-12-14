@@ -919,6 +919,16 @@ impl<'a> Sockets<'a> {
             absolute[prefix + 1..prefix + 1 + body.len()].copy_from_slice(body);
             &absolute[..prefix + 1 + body.len()]
         } else { body };
+        // Follow one final link inside the writable mount. Never redirect a
+        // pathname into a device, proc descriptor or another mount.
+        let mut target = [0; 256];
+        let follow = nr == OPENAT || nr == NEWFSTATAT && c == 0 || nr == FACCESSAT2;
+        let body = if follow && !too_long && fd as i32 == -100 {
+            match self.files.follow_link(body, nr == OPENAT, c, &mut target) {
+                Ok(path) => path,
+                Err(errno) => return self.reject(errno),
+            }
+        } else { body };
         // Shell process substitution passes an inherited pipe by pathname.
         let pipe = if matches!(nr, OPENAT | NEWFSTATAT) && !shell {
             body.strip_prefix(b"/dev/fd/")
@@ -1639,8 +1649,9 @@ impl<'a> Sockets<'a> {
                 }
             }
             FCNTL if !matches!(b, 1 | 2) => -22,
-            GETCWD if c <= directory.len() as u64 => -34,
+            GETCWD if c <= self.files.directory().len() as u64 => -34,
             GETCWD => {
+                let directory = self.files.directory();
                 copied = directory.len() + 1;
                 self.reply[8..8 + directory.len()].copy_from_slice(directory);
                 self.reply[8 + directory.len()] = 0;
@@ -1707,6 +1718,7 @@ impl<'a> Sockets<'a> {
                     .mapped_files[page / SOCKET_ENDPOINTS].load(core::sync::atomic::Ordering::Acquire) != 0
             }),
             FTRUNCATE => self.files.truncate(fd, b),
+            SYMLINK => self.files.symlink(body, &self.events),
             RENAME => self.files.rename(body, &self.events),
             UNLINKAT if fd as i32 != -100 => -9,
             UNLINKAT if c == 0x200 => self.files.remove_directory(body, &self.events),
@@ -1762,7 +1774,10 @@ impl<'a> Sockets<'a> {
                     self.reply[8..8 + copied].copy_from_slice(&path[..copied]);
                     copied as i64
                 } else {
-                    self.files.readlink(body)
+                    match self.files.link_target(body, &mut self.reply[8..8 + (c as usize).min(LIMIT)]) {
+                        Some(n) => { copied = n; n as i64 }
+                        None => self.files.readlink(body),
+                    }
                 }
             }
             UTIMENSAT if timed_path && times.is_empty() => -22,

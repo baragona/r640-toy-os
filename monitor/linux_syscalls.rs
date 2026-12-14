@@ -225,7 +225,7 @@ fn canonical_call(gpr: &[u64; 15], op: u64, layout: Arguments) -> (u64, u64, u64
         EpollSize => (op, 0, a, 1, 0), // legacy size hint present
         SignalMask => (op, a, b, c, gpr[7]),
         Statx => (op, a, b, gpr[7], c & 0x1100),
-        AtPath => (op, AT_FDCWD, a, b, 0),
+        AtPath => (op, AT_FDCWD, a, b, if nr == 6 { 0x100 } else { 0 }), // lstat
         AtPathOnly => (op, AT_FDCWD, a, 0, 0),
         RemoveDirectory => (op, AT_FDCWD, a, 0x200, 0),
         AtPathFlags => (op, AT_FDCWD, a, b, c),
@@ -845,7 +845,7 @@ impl Process {
                 None
             }
             FCHDIR | FLOCK | FCHMOD | FCHOWN | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
-            RENAME => {
+            RENAME | SYMLINK => {
                 args = [nr, 0, 0, 0];
                 [a, b].into_iter().try_for_each(|ptr| {
                     size += copy_cstr(ram, ptr as usize, &mut packet[size..])?;

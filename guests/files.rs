@@ -798,6 +798,7 @@ impl Files {
         const O_NOCTTY: u64 = 0x100; // A regular file cannot become a controlling terminal.
         const O_NONBLOCK: u64 = 0x800; // Retained by F_GETFL. Memory-backed file I/O is always ready.
         let existing = self.temporary_index(key);
+        if existing.is_some_and(|i| self.temporary[i].symlink) { return Some(-40); }
         if flags & O_CREAT == 0 && existing.is_none() { return None; }
         if mount_for_child(key).is_some() && !self.temporary_parent_exists(path) { return Some(-2); }
         if mount_for_child(key).is_some() && self.temporary_directories.iter().any(|d| d.matches(key)) { return Some(-17); }
@@ -1191,6 +1192,33 @@ impl Files {
         d.modified = [0; 2];
         0
     }
+    pub fn follow_link<'a>(&mut self, path: &'a [u8], opening: bool, flags: u64, out: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
+        let Some(root) = mount_for_child(path) else { return Ok(path); };
+        let Some(n) = self.link_target(path, out) else { return Ok(path); };
+        if opening && flags & 0xc0 == 0xc0 { return Err(17); } // O_CREAT | O_EXCL
+        if opening && flags & 0x20000 != 0 { return Err(40); } // O_NOFOLLOW
+        let mut len = n;
+        if !out.starts_with(b"/") {
+            let prefix = path.iter().rposition(|&b| b == b'/').ok_or(2)? + 1;
+            len += prefix;
+            if len > out.len() { return Err(36); }
+            out.copy_within(..n, prefix);
+            out[..prefix].copy_from_slice(&path[..prefix]);
+        }
+        let next = &out[..len];
+        if mount_for_child(next) != Some(root) || next.split(|&b| b == b'/').any(|p| p == b"..") {
+            return Err(2);
+        }
+        if self.temporary_index(next).is_some_and(|i| self.temporary[i].symlink) { return Err(40); }
+        Ok(next)
+    }
+
+    pub fn link_target(&mut self, path: &[u8], out: &mut [u8]) -> Option<usize> {
+        let i = self.temporary_index(Self::writable_file_key(path)?)?;
+        let file = &mut self.temporary[i];
+        file.symlink.then(|| file.read(&self.blocks, 0, out))
+    }
+
     pub fn readlink(&self, path: &[u8]) -> i64 {
         // A packaged executable is a regular file even when several names
         // refer to the same bytes. CPython checks this while resolving argv[0].
@@ -1365,6 +1393,14 @@ impl Files {
     }
 
     pub fn rename(&mut self, packet: &[u8], events: &crate::events::Events) -> i64 {
+        self.two_paths(packet, events, false)
+    }
+
+    pub fn symlink(&mut self, packet: &[u8], events: &crate::events::Events) -> i64 {
+        self.two_paths(packet, events, true)
+    }
+
+    fn two_paths(&mut self, packet: &[u8], events: &crate::events::Events, link: bool) -> i64 {
         let Some(paths) = packet.strip_suffix(&[0]) else { return -22 };
         let Some(split) = paths.iter().position(|&b| b == 0) else { return -22 };
         let cwd = self.directory();
@@ -1382,17 +1418,33 @@ impl Files {
         }
         let mut source_buf = [0; 256];
         let mut dest_buf = [0; 256];
-        let source = match resolve(cwd, &paths[..split], &mut source_buf) { Ok(p) => p, Err(e) => return e };
         let dest = match resolve(cwd, &paths[split+1..], &mut dest_buf) { Ok(p) => p, Err(e) => return e };
-        let Some(index) = self.temporary_index(source) else { return -2 };
-        let Some(root) = mount_for_child(source) else { return -30; };
-        if mount_for_child(dest) != Some(root) { return -18; }
+        let Some(root) = mount_for_child(dest) else { return -30; };
         let name = &dest[root.len()+1..];
         if name.split(|&b| b == b'/').any(|p| matches!(p, b"" | b"." | b"..")) { return -22; }
         if !self.temporary_parent_exists(dest) { return -2; }
         if self.temporary_directories.iter().any(|d| d.matches(dest)) || self.package_directory(dest).is_some() { return -21; }
         if self.image.file_index(dest).is_some() || events.named_paths().any(|(_, p)| p == dest) { return -30; }
         let replaced = self.temporary_index(dest);
+        if link {
+            let target = &paths[..split];
+            if target.is_empty() { return -2; }
+            if target.len() > 256 { return -36; }
+            if replaced.is_some() { return -17; }
+            let Some(i) = self.free_inode() else { return -28; };
+            let file = &mut self.temporary[i];
+            if let Err(e) = file.create(&mut self.blocks, dest, 0o777) { return e; }
+            if let Err(e) = file.write(&mut self.blocks, 0, target) {
+                file.unlink();
+                file.clear_contents(&mut self.blocks);
+                return e;
+            }
+            file.symlink = true;
+            return 0;
+        }
+        let source = match resolve(cwd, &paths[..split], &mut source_buf) { Ok(p) => p, Err(e) => return e };
+        let Some(index) = self.temporary_index(source) else { return -2 };
+        if mount_for_child(source) != Some(root) { return -18; }
         if replaced == Some(index) { return 0; }
         if let Err(e) = self.temporary[index].rename(dest) { return e; }
         if let Some(i) = replaced {
@@ -1518,7 +1570,7 @@ impl Files {
             let dirs = self.temporary_directories.iter().enumerate().map(|(i, d)|
                 (2 + i, &d.name[..d.length], Node::RuntimeDirectory(i).inode(), 4));
             let files = self.temporary.iter().enumerate().map(|(i, f)|
-                (2 + TEMP_DIRS + i, f.name(), Node::Temporary(i).inode(), if f.fifo.is_some() {1} else {8}));
+                (2 + TEMP_DIRS + i, f.name(), Node::Temporary(i).inode(), if f.symlink {10} else if f.fifo.is_some() {1} else {8}));
             let sockets = sockets.map(|(i, name)|
                 (2 + TEMP_DIRS + TEMP_FILES + i, name, 0x800 + i as u64, 12));
             let dots = [(0, b".".as_slice(), h.node.inode(), 4), (1, b"..".as_slice(), parent_node.inode(), 4)];
@@ -1738,7 +1790,7 @@ impl Files {
             }
             if let Node::Temporary(i) = node {
                 let file = &self.temporary[i];
-                let kind = if file.fifo.is_some() { 0o010000 } else { 0o100000 };
+                let kind = if file.symlink { 0o120000 } else if file.fifo.is_some() { 0o010000 } else { 0o100000 };
                 let result = Self::owned_stat(out, node.inode(), kind | file.mode, file.len() as u64);
                 if file.name().is_empty() { out[16..24].fill(0); }
                 out[88..96].copy_from_slice(&file.modified[0].to_ne_bytes());
