@@ -627,7 +627,6 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         }
         assert_eq!(dma != 0, role == channel::Role::Nic);
         let (base, bytes) = if role == channel::Role::Kernel {
-            if channel::TEMP_BLOCK_BASE != DMA { assert_eq!(ept.permissions(DMA), 0); }
             if let Some(region) = provisioned_storage(option_env!("WORKLOAD_TMPFS_MIB")) {
                 assert_eq!(ept.permissions(channel::TEMP_BLOCK_BASE), 0);
                 region
@@ -635,6 +634,16 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 (channel::TEMP_BLOCK_BASE, core::mem::size_of::<files::temporary_file::Storage<{ files::TEMP_BLOCKS }>>())
             }
         } else { (DMA, dma) };
+        if role == channel::Role::Kernel {
+            // A large mailbox layout can place private temporary blocks at
+            // the same guest addresses as the NIC ring in a different EPT.
+            if (base..base + bytes).contains(&DMA) {
+                assert_eq!(ept.permissions(DMA), 3);
+                assert_ne!(RAM[i].physical(DMA).unwrap(), RAM[2].physical(DMA).unwrap());
+            } else {
+                assert_eq!(ept.permissions(DMA), 0);
+            }
+        }
         for offset in (0..bytes).step_by(PAGE) {
             assert_eq!(ept.permissions(base + offset), 3);
             if role == channel::Role::Kernel {
