@@ -198,6 +198,11 @@ fn anonymous_mapping(ram: &Ram, addr: usize, len: usize, prot: u64, flags: u64) 
     }
     if !matches!(prot, 0 | 1 | 3) { return Err(22); }
     if flags & MAP_FIXED != 0 { return ram.replace_anonymous(addr, len, prot as u8); }
+    // Keep inaccessible reservations out of the heap until mprotect.
+    // Fall back to ordinary backing if the sparse range table is full.
+    if prot == 0 && flags & MAP_NORESERVE != 0 {
+        if let Ok(base) = ram.reserve_address_space(addr, len) { return Ok(base); }
+    }
     match ram.map_anonymous(len, prot as u8) {
         // A PROT_NONE reservation needs no physical pages.
         Err(12) if prot == 0 => ram.reserve_address_space(addr, len),
@@ -1436,6 +1441,27 @@ mod tests {
         }
         assert!(RAM.physical(hint as usize).is_none());
         assert_eq!(RAM.change_anonymous(hint as usize, 4096, None), Ok(()));
+    }
+
+    #[test]
+    fn noreserve_defers_backing_even_when_the_range_fits() {
+        use super::super::{channel::Role, memory::{Ept, LinuxPages, PAGE}};
+        static HIGH: LinuxPages = LinuxPages::new();
+        static RAM: Ram = Ram::with_linux_pages(&HIGH);
+        let mut ept = Ept::new();
+        ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        let before = RAM.allocation_stats();
+        let len = 8 << 20;
+        assert!(before[3] >= len);
+        let base = super::anonymous_mapping(&RAM, 0, len, 0, 0x4022).unwrap();
+        assert_eq!(RAM.allocation_stats(), before);
+        assert!(!RAM.user_range(base, PAGE, false));
+        RAM.change_anonymous(base + PAGE, PAGE, Some(3)).unwrap();
+        assert!(RAM.write(base + PAGE, b"data"));
+        assert!(!RAM.user_range(base, PAGE, false));
+        assert!(RAM.allocation_stats()[2] < before[2]);
+        RAM.change_anonymous(base, len, None).unwrap();
+        assert_eq!(RAM.allocation_stats(), before);
     }
 
     #[test]
