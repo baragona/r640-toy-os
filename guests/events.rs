@@ -93,7 +93,7 @@ enum Object {
     Reader { buffer: usize, eof: bool },
     Writer(Option<usize>),
     LocalSocket { backlog: usize, pending: Option<usize> },
-    LocalStream { delivery: Delivery, passcred: bool, peer: Option<usize>, read_closed: bool, write_closed: bool, buffer: usize, len: usize },
+    LocalStream { delivery: Delivery, passcred: bool, peer: Option<usize>, peer_address: Option<LocalAddress>, read_closed: bool, write_closed: bool, buffer: usize, len: usize },
 }
 #[derive(Clone, Copy)]
 struct Descriptor {
@@ -286,8 +286,9 @@ impl<'a> Events<'a> {
     pub fn local_address(&self, fd: u64, peer_name: bool, out: &mut [u8]) -> Result<usize, i64> {
         let descriptor = self.entry(fd).ok_or(-9i64)?;
         let address = if peer_name {
-            let Object::LocalStream { peer: Some(i), .. } = descriptor.object else { return Err(-107); };
-            self.objects[i].as_ref().ok_or(-107i64)?.address
+            // A peer can close before accept. Its object slot may already be reused.
+            let Object::LocalStream { peer_address, .. } = descriptor.object else { return Err(-107); };
+            peer_address
         } else { descriptor.address };
         out.get_mut(..2).ok_or(-22i64)?.copy_from_slice(&[1, 0]);
         let address = match address {
@@ -414,9 +415,9 @@ impl<'a> Events<'a> {
         let mut free = (0..STREAM_BUFFERS).filter(|&i| !used[i]);
         Ok([free.next().ok_or(-105i64)?, free.next().ok_or(-105i64)?]) // ENOBUFS
     }
-    fn stream(buffer: usize, peer: Option<usize>, delivery: Delivery) -> Object {
+    fn stream(buffer: usize, peer: Option<usize>, peer_address: Option<LocalAddress>, delivery: Delivery) -> Object {
         Object::LocalStream {
-            delivery, passcred: false, peer, read_closed: false, write_closed: false, buffer, len: 0,
+            delivery, passcred: false, peer, peer_address, read_closed: false, write_closed: false, buffer, len: 0,
         }
     }
     fn connect_stream(&mut self, client: usize, server: usize) -> i64 {
@@ -432,12 +433,14 @@ impl<'a> Events<'a> {
         }
         if cursor.is_some() { return -11; }
         let [left, right] = match self.stream_buffers() { Ok(pair) => pair, Err(e) => return e };
-        let accepted = match self.allocate(Self::stream(right, Some(client), Delivery::Stream), 0) {
+        let client_address = self.objects[client].as_ref().unwrap().address;
+        let server_address = self.objects[server].as_ref().unwrap().address;
+        let accepted = match self.allocate(Self::stream(right, Some(client), client_address, Delivery::Stream), 0) {
             Ok(index) => index, Err(e) => return e,
         };
         // The listener holds the new endpoint until accept transfers its reference.
-        self.objects[accepted].as_mut().unwrap().address = self.objects[server].as_ref().unwrap().address;
-        self.objects[client].as_mut().unwrap().object = Self::stream(left, Some(accepted), Delivery::Stream);
+        self.objects[accepted].as_mut().unwrap().address = server_address;
+        self.objects[client].as_mut().unwrap().object = Self::stream(left, Some(accepted), server_address, Delivery::Stream);
         if let Some(i) = tail {
             self.objects[i].as_mut().unwrap().next_pending = Some(accepted);
         } else {
@@ -464,9 +467,9 @@ impl<'a> Events<'a> {
         };
         let flags = flags & (CLOEXEC | NONBLOCK);
         let [first, second] = self.stream_buffers()?;
-        let left = self.add(Self::stream(first, None, delivery), flags)?;
+        let left = self.add(Self::stream(first, None, None, delivery), flags)?;
         let li = self.index(left).unwrap();
-        let right = match self.add(Self::stream(second, Some(li), delivery), flags) {
+        let right = match self.add(Self::stream(second, Some(li), None, delivery), flags) {
             Ok(fd) => fd,
             Err(error) => { self.close(left); return Err(error); }
         };
@@ -1373,7 +1376,7 @@ fn stream_buffers_follow_the_last_alias_and_reuse_starts_empty() {
     assert_eq!(events.duplicate_at(b, 8, false), 8);
     // Fill the remaining buffers without depending on the per-process fd limit.
     for buffer in 2..STREAM_BUFFERS {
-        events.allocate(Events::stream(buffer, None, Delivery::Stream), 0).unwrap();
+        events.allocate(Events::stream(buffer, None, None, Delivery::Stream), 0).unwrap();
     }
     events.close(a);
     events.close(b);
@@ -1431,4 +1434,22 @@ fn listener_queues_clients_in_order_and_releases_the_rest() {
         assert_eq!(e.close(fd), 0);
     }
     assert!(e.objects.iter().all(Option::is_none));
+}
+
+#[test]
+fn accept_keeps_peer_address_after_a_short_lived_probe() {
+    if !PRIVATE_INET { return; }
+    let mut e = Events::new();
+    assert_eq!(e.loopback_socket(3, 0, 80, Loopback::Bind(0)), 0);
+    assert_eq!(e.local_listen(3, 1), 0);
+    let port = e.private_port(3).unwrap();
+    assert_eq!(e.loopback_socket(4, 0, 80, Loopback::Connect(port)), 0);
+    let mut expected = [0; 16];
+    assert_eq!(e.local_address(4, false, &mut expected), Ok(16));
+    assert_eq!(e.close(4), 0);
+    let accepted = u64::try_from(e.local_accept(3, 0)).unwrap();
+    let mut actual = [0; 16];
+    assert_eq!(e.local_address(accepted, true, &mut actual), Ok(16));
+    assert_eq!(actual, expected);
+    assert_eq!(e.read(accepted, &mut [0]), 0);
 }
