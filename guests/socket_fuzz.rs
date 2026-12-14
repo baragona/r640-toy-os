@@ -1158,6 +1158,7 @@ fn socket_packets_and_ethernet_frames() {
         let outbound = u64::try_from(request(&mut service, 0, open, &[]).0).unwrap();
         let local = u64::try_from(request(&mut service, 0, open, &[]).0).unwrap();
         assert_ne!(local, outbound);
+        assert_eq!(request(&mut service, 0, [SETSOCKOPT, local, 1, 2], &1u32.to_ne_bytes()).0, 0);
         addr[2..4].fill(0);
         addr[4..8].copy_from_slice(&net::LOOPBACK);
         assert_eq!(request(&mut service, 0, [BIND, local, 0, 16], &addr).0, 0);

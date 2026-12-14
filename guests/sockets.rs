@@ -1456,19 +1456,13 @@ impl<'a> Sockets<'a> {
                 } else { -111 }
             }
             CONNECT => -22,
-            SETSOCKOPT
-                if fd == listener_fd
-                    && self.listener != Listener::Closed
-                    && b == SOL_SOCKET
-                    && c == SO_REUSEADDR =>
-            {
-                0
-            } // SO_REUSEADDR on the sole listener
-            // Each successful stream write emits a segment immediately.
-            SETSOCKOPT if b == IPPROTO_TCP && c == TCP_NODELAY
-                && (self.events.private_port(fd).is_some() || fd == listener_fd && self.listener != Listener::Closed ||
-                    self.streams.get(index).is_some_and(|s| s.client.is_some() && self.descriptors[process].owns(index))) => 0,
-            SETSOCKOPT if matches!((b, c), (SOL_SOCKET, SO_REUSEADDR) | (IPPROTO_TCP, TCP_NODELAY)) => -9,
+            // Closed ports are immediately reusable and writes are sent immediately.
+            SETSOCKOPT if matches!((b, c), (SOL_SOCKET, SO_REUSEADDR) | (IPPROTO_TCP, TCP_NODELAY)) => {
+                if self.events.private_port(fd).is_some()
+                    || fd == listener_fd && owns_listener && self.listener != Listener::Closed
+                    || self.streams.get(index).is_some_and(|s| s.client.is_some() && self.descriptors[process].owns(index))
+                { 0 } else { -9 }
+            }
             SETSOCKOPT => -92,
             GETDENTS64 => {
                 use crate::descriptors::DescriptorPool;
