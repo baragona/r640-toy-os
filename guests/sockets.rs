@@ -458,7 +458,7 @@ impl<'a> Sockets<'a> {
             && self.streams[i].tcp.reusable() && self.stream_number_free(i))
     }
 
-    fn loopback_socket(&mut self, process: usize, fd: u64, destination: Option<u16>) -> i64 {
+    fn loopback_socket(&mut self, process: usize, fd: u64, operation: crate::events::Loopback) -> i64 {
         // Only retire the provisional network slot once the local endpoint
         // has been installed. A failed connect leaves the descriptor open.
         let listener = fd == self.listener_fd;
@@ -471,7 +471,7 @@ impl<'a> Sockets<'a> {
         if self.descriptors.iter().filter(|d| owned(d).is_some()).count() > 1 { return -16; }
         let nonblock = if listener { self.listener_nonblocking } else { self.streams[dial].nonblocking };
         let flags = u64::from(cloexec) * SOCK_CLOEXEC | u64::from(nonblock) * SOCK_NONBLOCK;
-        let rc = self.events.loopback_socket(fd, flags, LISTEN_PORT, destination);
+        let rc = self.events.loopback_socket(fd, flags, LISTEN_PORT, operation);
         if rc == 0 {
             if listener {
                 Self::release_listener(&mut self.descriptors, &mut self.listener, process);
@@ -1353,7 +1353,7 @@ impl<'a> Sockets<'a> {
                 let ip: [u8; 4] = body[4..8].try_into().ok()?;
                 let port = u16::from_be_bytes([body[2], body[3]]);
                 if crate::events::PRIVATE_INET && ip == crate::net::LOOPBACK && port != LISTEN_PORT {
-                    break 'connect self.loopback_socket(process, fd, Some(port));
+                    break 'connect self.loopback_socket(process, fd, crate::events::Loopback::Connect(port));
                 }
                 let route = [Grant::First, Grant::Second].into_iter()
                     .find(|g| !(crate::net::LOOPBACK_SERVER && !SEPARATE_LISTENER && matches!(g, Grant::First))
@@ -1892,8 +1892,11 @@ impl<'a> Sockets<'a> {
             }
             BIND | LISTEN | ACCEPT if fd != listener_fd || self.listener == Listener::Closed => -9,
             BIND if self.listener != Listener::Created || c != 16 || body.len() != 16 => -22,
-            BIND if crate::events::PRIVATE_INET && body[..8] == [2, 0, 0, 0, 127, 0, 0, 1] =>
-                self.loopback_socket(process, fd, None),
+            BIND if crate::events::PRIVATE_INET && body[..2] == [2, 0] && body[4..8] == crate::net::LOOPBACK
+                && body[2..4] != LISTEN_PORT.to_be_bytes() => {
+                let port = u16::from_be_bytes([body[2], body[3]]);
+                self.loopback_socket(process, fd, crate::events::Loopback::Bind(port))
+            }
             BIND if body[..2] != [2, 0] || body[2..4] != LISTEN_PORT.to_be_bytes()
                 || !(body[4..8] == [0; 4] || !crate::net::LOOPBACK_SERVER && body[4..8] == crate::net::ADDRESS
                     || crate::net::SHARED_LOOPBACK && body[4..8] == crate::net::LOOPBACK) =>

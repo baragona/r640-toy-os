@@ -594,6 +594,15 @@ fn exercise_private_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
         addresses.push(addr);
         listeners.push(fd);
     }
+    // A launcher probes a free port, closes the probe, then passes the
+    // number to its worker. A busy port must leave the worker socket usable.
+    assert_eq!(request(service, 0, [CLOSE, listeners[5], 0, 0], &[]).0, 0);
+    let worker = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+    assert_eq!(request(service, 0, [BIND, worker, 0, 16], &addresses[4]).0, -98);
+    assert_eq!(request(service, 0, [BIND, worker, 0, 16], &addresses[5]).0, 0);
+    assert_eq!(request(service, 0, [GETSOCKNAME, worker, 0, 0], &[]), (0, addresses[5].clone()));
+    assert_eq!(request(service, 0, [LISTEN, worker, 1, 0], &[]).0, 0);
+    listeners[5] = worker;
     let client = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
     assert_eq!(request(service, 0, [CONNECT, client, 0, 16], &addresses[5]).0, 0);
     assert_eq!(request(service, 0, [SETSOCKOPT, client, 6, 1], &1u32.to_ne_bytes()).0, 0);

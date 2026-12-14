@@ -86,6 +86,8 @@ struct Descriptor {
     async_owner: u32,
     references: usize,
 }
+pub enum Loopback { Bind(u16), Connect(u16) }
+
 #[derive(Clone, Copy)]
 enum LocalAddress { Path(UnixAddress), Loopback(u16) }
 #[derive(Clone, Copy)]
@@ -350,11 +352,24 @@ impl<'a> Events<'a> {
     }
     // A local port is scoped to this service VM. No network grant or path
     // entry is involved. Reserve the published port even if it is ephemeral.
-    pub fn loopback_socket(&mut self, fd: u64, flags: u64, published: u16, destination: Option<u16>) -> i64 {
+    pub fn loopback_socket(&mut self, fd: u64, flags: u64, published: u16, operation: Loopback) -> i64 {
         if !PRIVATE_INET || fd >= PROVISIONAL_END || (BASE..FD_LIMIT).contains(&fd) || self.index(fd).is_some() {
             return -22;
         }
-        let server = if let Some(port) = destination {
+        let available = |port: u16| port != published && !self.objects.iter().flatten().any(|d|
+            matches!(d.address, Some(LocalAddress::Loopback(p)) if p == port));
+        let port = match operation {
+            Loopback::Bind(0) | Loopback::Connect(_) => {
+                // Each object can hold at most one port. Skip the published
+                // port and any explicit binds in the ephemeral range.
+                let Some(port) = (49152..=49152 + OBJECTS as u16 + 1).find(|&p| available(p))
+                    else { return -98; };
+                port
+            }
+            Loopback::Bind(port) if available(port) => port,
+            Loopback::Bind(_) => return -98,
+        };
+        let server = if let Loopback::Connect(port) = operation {
             let Some(index) = self.objects.iter().position(|o| matches!(o,
                 Some(Descriptor { address: Some(LocalAddress::Loopback(p)),
                     object: Object::LocalSocket { listening: true, .. }, .. }) if *p == port))
@@ -365,8 +380,6 @@ impl<'a> Events<'a> {
             Ok(i) => i, Err(e) => return e,
         };
         let index = self.index(slot).unwrap();
-        let port = 49152 + index as u16;
-        let port = port + u16::from(port >= published);
         self.objects[index].as_mut().unwrap().address = Some(LocalAddress::Loopback(port));
         if let Some(server) = server {
             let rc = self.connect_stream(index, server);
