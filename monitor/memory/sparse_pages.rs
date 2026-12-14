@@ -8,6 +8,10 @@ pub(super) const HIDDEN: u8 = 32;
 // Each independent commitment needs one run, regardless of byte size.
 // This metadata budget never increases the process's physical heap grant.
 const RUNS: usize = super::super::channel::budget(option_env!("SPARSE_RUNS"), 128, 512);
+// Allow one leaf table per independent commitment in a single 1 GiB
+// window, plus its two ancestors. Keep the previous floor for small
+// profiles. Table frames still come out of the process heap grant.
+const TABLES: usize = if RUNS + 2 > 64 { RUNS + 2 } else { 64 };
 const ENOMEM: i32 = 12;
 // The low permission bits stay clear so the backing frame is never a user alias.
 const STAGING: u8 = HIDDEN | (3 << 6);
@@ -36,7 +40,7 @@ pub(super) struct Sparse {
     // One lazy code reservation per address space, bounded by the same
     // physical frame and mapping budgets as ordinary sparse commitments.
     code: Option<(usize, usize)>,
-    tables: [Table; 64],
+    tables: [Table; TABLES],
     runs: [Run; RUNS],
 }
 
@@ -44,7 +48,7 @@ impl Sparse {
     pub const EMPTY: Self = Self {
         ranges: Reservations::EMPTY,
         code: None,
-        tables: [Table { shift: 0, prefix: 0, frame: 0 }; 64],
+        tables: [Table { shift: 0, prefix: 0, frame: 0 }; TABLES],
         runs: [Run::EMPTY; RUNS],
     };
 
@@ -414,6 +418,36 @@ fn sparse_commit_uses_only_the_private_heap() {
     assert!(RAM.physical(addr).is_none());
     assert!(RAM.map_anonymous(PAGE, 3).is_ok());
 
+}
+
+#[test]
+fn sparse_commit_spans_more_than_64_leaf_tables() {
+    use super::{Ept, HeapBudget, LinuxPages, Role};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    let mut ept = Ept::new();
+    const STRIDE: usize = 1 << 21;
+    const COUNT: usize = if RUNS < 65 { RUNS } else { 65 };
+    RAM.set_heap_budget(HeapBudget::pages(160).unwrap());
+    ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let base = RAM.reserve_address_space(START, COUNT * STRIDE).unwrap();
+    for i in 0..COUNT {
+        let addr = base + i * STRIDE;
+        assert_eq!(RAM.change_anonymous(addr, PAGE, Some(3)), Ok(()), "leaf {i}");
+        assert!(RAM.write(addr, &[i as u8]));
+        assert!(!RAM.user_range(addr + PAGE, PAGE, false));
+    }
+    ept.check_isolation(&RAM, Role::Linux);
+    for i in 0..COUNT {
+        let addr = base + i * STRIDE;
+        let mut byte = [0];
+        assert!(RAM.read(addr, &mut byte));
+        assert_eq!(byte[0], i as u8);
+        RAM.change_anonymous(addr, PAGE, None).unwrap();
+        // Release the untouched gap too, keeping the reservation contiguous.
+        RAM.change_anonymous(addr + PAGE, STRIDE - PAGE, None).unwrap();
+    }
+    ept.check_isolation(&RAM, Role::Linux);
 }
 
 #[test]
