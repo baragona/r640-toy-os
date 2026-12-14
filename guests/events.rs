@@ -61,7 +61,12 @@ pub const SOCKET_END: u64 = PROVISIONAL_END + MAX_STREAMS.saturating_sub(LOW_STR
 pub enum EventKind { Pipe(u64), Local, Other }
 
 const EDGE: u32 = 1 << 31;
-const WATCHES: usize = 12;
+// Keep room for the listener and a wakeup descriptor even when every
+// stream is live. Small images retain their existing event budget.
+const WATCHES: usize = {
+    let streams = crate::sockets::STREAM_COUNT + 2;
+    if streams > 12 { streams } else { 12 }
+};
 // The native Passenger configuration with two WSGI workers keeps five named listeners open.
 const UNIX_NAMES: usize = if crate::link::channel::CORE_THREADS > 1 { 5 } else { 4 };
 const NONBLOCK: u64 = 0x800;
@@ -72,12 +77,23 @@ enum Target { Event(usize), Socket(u64) }
 
 #[derive(Clone, Copy)]
 struct Watch {
-    fd: u64,
-    target: Target,
+    // Socket watches need only the descriptor number. Aliased events
+    // also retain the object index from their descriptor slot.
+    fd: u16,
+    object: Option<u8>,
     mask: u32,
     delivered: u32,
     data: [u8; 8],
 }
+impl Watch {
+    fn target(&self) -> Target {
+        self.object.map_or(Target::Socket(u64::from(self.fd)), |i| Target::Event(usize::from(i)))
+    }
+}
+// The largest watch array sets the size of every event object on the service stack.
+const _: () = assert!(core::mem::size_of::<Option<Watch>>() <= 20);
+const _: () = assert!(SOCKET_END <= u16::MAX as u64);
+
 // A sequenced pair uses the existing receive buffer as a one-record queue.
 // Occupancy is separate from length so empty records survive a round trip.
 #[derive(Clone, Copy, PartialEq)]
@@ -161,8 +177,11 @@ impl<'a> Events<'a> {
     pub fn any_alias(&self, fd: u64) -> bool {
         (8..16).contains(&fd) && self.handles.iter().any(|table| table[fd as usize].is_some())
     }
+    fn description(&self, fd: u64) -> Option<u8> {
+        self.handles[self.process].get(usize::try_from(fd).ok()?)?.map(|h| h.description)
+    }
     fn index(&self, fd: u64) -> Option<usize> {
-        self.handles[self.process].get(usize::try_from(fd).ok()?)?.map(|h| usize::from(h.description))
+        self.description(fd).map(usize::from)
     }
     pub fn inherit(&mut self, fork: Fork) -> Option<()> {
         let child = fork.child();
@@ -555,7 +574,7 @@ impl<'a> Events<'a> {
         for d in self.objects.iter_mut().flatten() {
             if let Object::Epoll(w) = &mut d.object {
                 for slot in w {
-                    if slot.is_some_and(|v| v.target == target) {
+                    if slot.is_some_and(|v| v.target() == target) {
                         *slot = None
                     }
                 }
@@ -751,7 +770,7 @@ impl<'a> Events<'a> {
         })
     }
     pub fn ctl(&mut self, ep: u64, op: u64, fd: u64, event: &[u8], socket: bool) -> i64 {
-        let target = self.index(fd).map_or(Target::Socket(fd), Target::Event);
+        let object = self.description(fd);
         if !socket && self.entry(fd).is_none() {
             return -9;
         }
@@ -765,7 +784,8 @@ impl<'a> Events<'a> {
         else {
             return -9;
         };
-        let old = w.iter().position(|s| s.is_some_and(|v| v.fd == fd && v.target == target));
+        let Ok(fd) = u16::try_from(fd) else { return -9; };
+        let old = w.iter().position(|s| s.is_some_and(|v| v.fd == fd && v.object == object));
         let slot = match (op, old) {
             (1, None) => match w.iter().position(Option::is_none) {
                 Some(n) => n,
@@ -788,7 +808,7 @@ impl<'a> Events<'a> {
             return -22;
         }
         w[slot] = Some(Watch {
-            fd, target,
+            fd, object,
             mask,
             delivered: 0,
             data: bytes[4..].try_into().unwrap(),
@@ -803,7 +823,7 @@ impl<'a> Events<'a> {
     fn drain_target(&mut self, target: Target, bits: u32) {
         for descriptor in self.objects.iter_mut().flatten() {
             if let Object::Epoll(watches) = &mut descriptor.object {
-                for watch in watches.iter_mut().flatten().filter(|w| w.target == target) {
+                for watch in watches.iter_mut().flatten().filter(|w| w.target() == target) {
                     watch.delivered &= !bits;
                 }
             }
@@ -815,7 +835,7 @@ impl<'a> Events<'a> {
         let Some(d) = self.objects[slot.description as usize].as_ref() else { return; };
         if let Object::Epoll(watches) = &d.object {
             for (record, watch) in out.chunks_exact_mut(16).zip(watches.iter().flatten()) {
-                record[..8].copy_from_slice(&watch.fd.to_le_bytes());
+                record[..8].copy_from_slice(&u64::from(watch.fd).to_le_bytes());
                 record[8..12].copy_from_slice(&watch.mask.to_le_bytes());
                 record[12..].copy_from_slice(&watch.delivered.to_le_bytes());
             }
@@ -833,7 +853,7 @@ impl<'a> Events<'a> {
         let mut n = 0;
         let mut watches = *w;
         for watch in watches.iter_mut().flatten() {
-            let state = match watch.target {
+            let state = match watch.target() {
                 Target::Event(index) => self.object_readiness(index).unwrap_or(0),
                 Target::Socket(fd) => socket(fd),
             };

@@ -905,6 +905,14 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
                 live.push((socket, remote, tag));
             }
         }
+        // One event loop can monitor every granted connection at once.
+        let poller = request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
+        for socket in core::iter::once(fd).chain(live.iter().map(|entry| entry.0)) {
+            let mut event = [0; EPOLL_EVENT_BYTES];
+            event[..4].copy_from_slice(&1u32.to_ne_bytes());
+            event[4..].copy_from_slice(&socket.to_ne_bytes());
+            assert_eq!(request(service, 0, [EPOLL_CTL, poller, 1, socket], &event).0, 0);
+        }
         for (socket, remote, tag) in live {
             assert_eq!(request(service, 0, [READ, socket, 0, 1], &[]), (1, vec![tag]));
             assert_eq!(request(service, 0, [CLOSE, socket, 0, 0], &[]).0, 0);
@@ -912,6 +920,22 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
             remote.rearm();
             remote.set_listening(false);
         }
+        // Closed sockets must leave space for fresh watches, including
+        // sockets whose numbers are above the event descriptor range.
+        if events::FD_LIMIT - events::BASE > sockets::STREAM_COUNT as u64 {
+            let mut counters = Vec::new();
+            for _ in 0..sockets::STREAM_COUNT {
+                let counter = u64::try_from(request(service, 0, [EVENTFD2, 0, 0, 0], &[]).0).unwrap();
+                let mut event = [0; EPOLL_EVENT_BYTES];
+                event[..4].copy_from_slice(&1u32.to_ne_bytes());
+                assert_eq!(request(service, 0, [EPOLL_CTL, poller, 1, counter], &event).0, 0);
+                counters.push(counter);
+            }
+            for counter in counters {
+                assert_eq!(request(service, 0, [CLOSE, counter, 0, 0], &[]).0, 0);
+            }
+        }
+        assert_eq!(request(service, 0, [CLOSE, poller, 0, 0], &[]).0, 0);
         for local in exercise_private_listeners(service) {
             assert_eq!(request(service, 0, [CLOSE, local, 0, 0], &[]).0, 0);
         }

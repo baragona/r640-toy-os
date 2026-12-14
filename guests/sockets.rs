@@ -249,7 +249,7 @@ const LISTENER: u64 = 3;
 use crate::events::{FIRST_STREAM as CLIENT, LOW_STREAMS};
 // Independent outbound grants each advertise a full set of lanes. A shared
 // loopback listener instead reserves an accept slot and a second upstream.
-const STREAM_COUNT: usize = if crate::link::channel::LOOPBACK_SERVICE {
+pub(crate) const STREAM_COUNT: usize = if crate::link::channel::LOOPBACK_SERVICE {
     Lane::COUNT + 2
 } else if INDEPENDENT_DIALS && crate::net::SECOND_STREAM_PEER.is_some() {
     2 * Lane::COUNT
@@ -744,6 +744,7 @@ impl<'a> Sockets<'a> {
         // final FIN here, once every process has dropped its reference.
         for (index, stream) in self.streams.iter_mut().enumerate() {
             if stream.client.is_some() && self.descriptors.iter().all(|d| !d.owns(index)) {
+                self.events.forget(stream.fd);
                 stream.release_native();
                 let connected = stream.client == stream.tcp.stream_id();
                 stream.outgoing = false;
@@ -2091,6 +2092,7 @@ impl<'a> Sockets<'a> {
                 self.descriptors[process].streams[index] = None;
                 if fd == listener_fd { Self::release_listener(&mut self.descriptors, &mut self.listener, process); }
                 if self.descriptors.iter().all(|d| !d.owns(index)) {
+                    self.events.forget(fd);
                     let s = &mut self.streams[index];
                     if !matches!(s.native, Native::Inactive) {
                         s.release_native();
@@ -2194,7 +2196,7 @@ impl<'a> Sockets<'a> {
         if nr == CLOSE && result == 0 {
             // A Unix alias can have the same number as a different process's
             // listener. Keep the TCP watch until the last listener reference closes.
-            if (fd < crate::events::BASE && fd != listener_fd) || (fd == listener_fd && self.listener == Listener::Closed) {
+            if fd == listener_fd && self.listener == Listener::Closed {
                 self.events.forget(fd);
             }
             // A later open may reuse the same number before this waiter runs.
