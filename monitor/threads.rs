@@ -445,13 +445,12 @@ impl Threads {
     // Called by the leader under the worker queue claim and translation stop.
     // An outstanding kernel RPC still owns its reply mailbox until consumption.
     pub fn retire_exec_siblings(&mut self) -> bool {
-        if self.active != 0 || self.slots[1..].iter().any(|t| t.syscall.waiting_slot().is_some()) {
+        if self.active != 0 || self.slots[1..].iter().zip(&self.leases[1..]).any(|(t, lease)|
+            lease.is_none() && t.syscall.waiting_slot().is_some()) {
             return false;
         }
-        for lease in &mut self.leases[1..] { *lease = None; }
-        for thread in &mut self.slots[1..] {
-            if thread.id != 0 { *thread = Thread::empty(); }
-        }
+        self.retire_from(1);
+        for thread in &mut self.slots[1..] { *thread = Thread::empty(); }
         true
     }
 
@@ -472,7 +471,12 @@ impl Threads {
     }
 
     pub fn retire_group(&mut self) {
-        for (t, lease) in self.slots.iter_mut().zip(&mut self.leases) {
+        self.retire_from(0);
+    }
+
+    // A cancelled call keeps its pooled endpoint until the service acknowledges it.
+    fn retire_from(&mut self, first: usize) {
+        for (t, lease) in self.slots[first..].iter_mut().zip(&mut self.leases[first..]) {
             if let Some(lease) = lease.take() {
                 if !t.syscall.drain_on_exit() { lease.defer(); }
             }
@@ -1347,4 +1351,32 @@ fn signal_target_is_local_to_live_children_and_survives_slot_reuse() {
     assert_eq!(parent.signal_target(42, false), Err(-3));
     assert_eq!(parent.children.try_wait(42, |_| true), 42);
     assert_eq!(parent.signal_target(42, true), Err(-3));
+}
+
+#[test]
+fn leader_exec_defers_a_busy_helper_mailbox_until_reply() {
+    use super::channel::{Direction, Endpoint, Received};
+    static BANK: super::memory::MailboxBank = super::memory::MailboxBank::new();
+    static RAM: Ram = Ram::with_mailboxes(&[], &BANK);
+    static POOL: thread_pool::ThreadPool = thread_pool::ThreadPool::new(1 << 1);
+    let mut group = Threads::with_mailboxes(0, 2, &BANK);
+    group.slots[1].id = 7;
+    group.slots[1].syscall = group.slots[0].syscall.child(1);
+    let mut regs = [0; 15];
+    regs[0] = 3; // close
+    assert_eq!(group.slots[1].syscall.call(&RAM, &mut regs), Some(true));
+    let endpoint = BANK.socket_endpoint(1).unwrap();
+    let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
+    assert!(matches!(service.receive(&mut [0; 64]), Received::Message(_)));
+    assert!(!group.retire_exec_siblings());
+    group.leases[1] = POOL.acquire();
+    assert!(group.retire_exec_siblings());
+    assert_eq!(group.live_mask(), 1);
+    let drain = |slot| BANK.socket_endpoint(slot).unwrap().try_receive(&mut []) != Received::Empty;
+    POOL.reclaim(drain);
+    assert!(POOL.acquire().is_none());
+    assert!(service.send(&0u64.to_le_bytes()));
+    POOL.reclaim(drain);
+    assert_eq!(POOL.acquire().unwrap().index(), 1);
+    assert_eq!(endpoint.try_receive(&mut []), Received::Empty);
 }

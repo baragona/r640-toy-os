@@ -1635,7 +1635,8 @@ fn step(
                     }
                 }
                 if let (Some((executable, exec_pid, mailbox)), 59) = (image_exec, nr) {
-                    if slot != 0 || group.live_mask() != 1 {
+                    let worker = matches!(role, Role::Worker(_)) && channel::WORKER_VCPUS == 1;
+                    if slot != 0 || (!worker && group.live_mask() != 1) {
                         cpu.regs.gpr[0] = (-11i64) as u64;
                         return Some(true);
                     }
@@ -1656,6 +1657,12 @@ fn step(
                         let mut ids = [0; 8];
                         ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
                         let ids = u64::from_le_bytes(ids);
+                        // Only a single-vCPU worker is guaranteed quiescent here.
+                        // Keep siblings intact until the image and arguments validate.
+                        if worker && !group.retire_exec_siblings() {
+                            cpu.regs.gpr[0] = (-11i64) as u64;
+                            return Some(true);
+                        }
                         initialize_elf(vm_index(id), memory::boot::EXEC, true, image)?;
                         args.install(ram, ids).ok()?;
                         group.reset_exec_signal_stack();
