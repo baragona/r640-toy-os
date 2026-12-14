@@ -36,7 +36,7 @@ class Profiles(unittest.TestCase):
 
     def test_grouped_interval_reports_per_vm_deltas(self):
         def page(vm, count):
-            return [vm] + [0] * 7 + [count] + [0] * 503
+            return [vm] + [0] * 6 + [count // 4, count] + [0] * 503
 
         samples = [page(4, 9), page(7, 20), page(4, 13), page(7, 23)]
         with (patch("sys.argv", ["profile", "--by-vm", "--seconds", "0"]),
@@ -48,7 +48,7 @@ class Profiles(unittest.TestCase):
             wire = sock.return_value.__enter__.return_value.makefile.return_value
             wire.__enter__.return_value.readline.return_value = b'{"QMP": {}}'
             profile.main()
-        self.assertEqual(output.getvalue().splitlines(), ["4 4 syscall 0", "7 3 syscall 0"])
+        self.assertEqual(output.getvalue().splitlines(), ["4 4 syscall 0", "7 3 syscall 0", "4 1 vmexit cr3"])
 
     def test_short_qmp_read_is_an_error(self):
         with patch.object(profile, "request", return_value="00001000: 0x0000000000000001"):

@@ -1472,6 +1472,10 @@ fn step(
         threads.wait(|group| group.charge_guest(slot, cpu.generation, elapsed))
     });
     *previous = Some(current_vm);
+    const CONTROL_REGISTER_EXIT: u64 = 28;
+    if PROFILE && reason == CONTROL_REGISTER_EXIT {
+        EXIT_PAGES[id].control_register(vmx::read(vmcs_fields::EXIT_QUALIFICATION)?);
+    }
     if option_env!("MONITOR_SERIAL") == Some("1") && role == Role::PeerProcess {
         static EXITS: AtomicU64 = AtomicU64::new(0);
         let sample = EXITS.fetch_add(1, Relaxed) + 1;

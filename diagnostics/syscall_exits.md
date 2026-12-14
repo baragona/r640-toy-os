@@ -101,7 +101,10 @@ lifecycle. Guest page tables cannot grant access beyond EPT.
 
 Today the monitor installs one process root and traps CR3. Fork still uses
 another VM. A VMCS load of guest CR3 during scheduling is distinct from a
-guest MOV to CR3. The syscall counters do not measure either operation.
+guest MOV to CR3. The diagnostic row
+`vmexit cr3` counts trapped MOV instructions to or from CR3, including
+rejected attempts. It excludes VMCS loads. Older builds leave this word
+zero. A missing row alone cannot establish that local switching works.
 Clearing the two CR3 controls alone would leave the current syscall path intact.
 
 Migrate one application VM as a unit. Before allowing it to choose roots,

@@ -54,7 +54,7 @@ def snapshot(wire, base, count, vm, *, by_vm=False):
         if vm is not None and page[0] != vm:
             continue
         for label, value in zip(("other-nr", "clock", "copy-out", "exchange-record",
-                                 "exchange-word", "other-helper"), page[1:7]):
+                                 "exchange-word", "other-helper", "cr3"), page[1:8]):
             result[(page[0], label) if by_vm else label] += value
         for nr, value in enumerate(page[8:]):
             if value:
@@ -95,7 +95,7 @@ def main():
                 vm, key = key
                 print(vm, end=" ")
             kind = "syscall" if isinstance(key, int) or key == "other-nr" else "shim"
-            print(value, kind, key)
+            print(value, "vmexit" if key == "cr3" else kind, key)
 
 
 if __name__ == "__main__":

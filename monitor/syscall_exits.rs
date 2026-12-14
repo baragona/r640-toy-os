@@ -9,7 +9,8 @@ const NUMBERS: usize = 504;
 pub struct Page {
     vm: AtomicU64,
     other: AtomicU64,
-    helpers: [AtomicU64; 6],
+    helpers: [AtomicU64; 5],
+    cr3: AtomicU64,
     calls: [AtomicU64; NUMBERS],
 }
 const _: () = assert!(core::mem::size_of::<Page>() == 4096);
@@ -19,7 +20,8 @@ impl Page {
         Self {
             vm: AtomicU64::new(0),
             other: AtomicU64::new(0),
-            helpers: [const { AtomicU64::new(0) }; 6],
+            helpers: [const { AtomicU64::new(0) }; 5],
+            cr3: AtomicU64::new(0),
             calls: [const { AtomicU64::new(0) }; NUMBERS],
         }
     }
@@ -29,6 +31,13 @@ impl Page {
     pub fn syscall(&self, nr: u64) {
         let counter = self.calls.get(nr as usize).unwrap_or(&self.other);
         Self::increment(counter);
+    }
+
+    pub fn control_register(&self, qualification: u64) {
+        // Bits 3:0 identify the CR. Bits 5:4 distinguish MOV to/from CR from CLTS/LMSW.
+        if qualification & 0xf == 3 && qualification & 0x30 <= 0x10 {
+            Self::increment(&self.cr3);
+        }
     }
 
     pub fn helper(&self, leaf: u64) {
@@ -54,6 +63,9 @@ fn independent_vcpus_count_original_numbers_and_helper_exits_separately() {
     let pages = [Page::new(), Page::new()];
     let p = &pages[0];
     p.bind(4);
+    for q in [3, 0x713, 0, 4, 8, 0x23, 0x33] { p.control_register(q); }
+    assert_eq!(p.cr3.load(Relaxed), 2);
+    assert_eq!(core::mem::offset_of!(Page, cr3), 56);
     for nr in [0, 0, 503, 504, u64::MAX] { p.syscall(nr); }
     p.helper(u64::from(super::shim_syscalls::CLOCK_SAMPLE));
     p.helper(u64::MAX);
