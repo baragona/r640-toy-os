@@ -35,6 +35,10 @@ fn extra_mount() -> Option<&'static [u8]> {
 fn runtime_directory() -> Option<&'static [u8]> {
     option_env!("CONTAINER_RUNTIME_DIR").map(str::as_bytes).filter(|path| !path.is_empty())
 }
+fn directory_key(mut path: &[u8]) -> &[u8] {
+    while path.len() > 1 && path.ends_with(b"/") { path = &path[..path.len() - 1]; }
+    path
+}
 fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
     [Some(b"/tmp".as_slice()), extra_mount(), runtime_directory()].into_iter().flatten()
         .find(|root| path.strip_prefix(*root).is_some_and(|tail| tail.starts_with(b"/")))
@@ -859,7 +863,7 @@ impl Files {
         }
         let mut scratch = [0; 256];
         let normalized = self.package_path(path, &mut scratch).unwrap_or(path);
-        let runtime_dir = self.temporary_directories.iter().position(|d| d.matches(normalized.strip_suffix(b"/").unwrap_or(normalized))).map(Node::RuntimeDirectory);
+        let runtime_dir = self.temporary_directories.iter().position(|d| d.matches(directory_key(normalized))).map(Node::RuntimeDirectory);
         let Some(node) = runtime_dir.or_else(|| Node::lookup(path)).or_else(|| self.package_directory(normalized)) else {
             return -2;
         };
@@ -1164,8 +1168,8 @@ impl Files {
         }
         Some(0)
     }
-    pub fn mkdir(&mut self, mut path: &[u8], mode: u32) -> i64 {
-        while path.len() > 1 && path.ends_with(b"/") { path = &path[..path.len() - 1]; }
+    pub fn mkdir(&mut self, path: &[u8], mode: u32) -> i64 {
+        let path = directory_key(path);
         if Node::lookup(path).is_some() || self.image.first_child(path).is_some() { return -17; }
         if Some(path) == extra_mount() { return -17; }
         let Some(root) = mount_for_child(path) else { return -30; };
@@ -1343,6 +1347,7 @@ impl Files {
     }
 
     pub fn remove_directory(&mut self, path: &[u8], events: &crate::events::Events) -> i64 {
+        let path = directory_key(path);
         if Some(path) == extra_mount() { return -16; }
         if mount_for_child(path).is_none() { return -30; }
         let Some(index) = self.temporary_directories.iter().position(|d| d.matches(path)) else {
@@ -1696,7 +1701,7 @@ impl Files {
         let mut scratch = [0; 256];
         if let Some(path) = (dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100))
             .then(|| self.package_path(path, &mut scratch)).flatten() {
-            if let Some(index) = self.temporary_directories.iter().position(|d| d.matches(path.strip_suffix(b"/").unwrap_or(path))) {
+            if let Some(index) = self.temporary_directories.iter().position(|d| d.matches(directory_key(path))) {
                 return self.directory_stat(index, out);
             }
             if let Some(index) = self.image.file_index(path) {
@@ -2400,6 +2405,20 @@ fn replacing_a_file_preserves_both_open_inodes() {
         let mut data = [0];
         assert_eq!(files.pread(fd, 0, &mut data), Ok(1));
         assert_eq!(data[0], expected);
+    }
+}
+
+#[test]
+fn trailing_slashes_do_not_leak_directory_slots() {
+    let mut files = Files::new();
+    let events = crate::events::Events::new();
+    for _ in 0..=TEMP_DIRS {
+        assert_eq!(files.mkdir(b"/tmp/.cache", 0o700), 0);
+        assert_eq!(files.mkdir(b"/tmp/.cache/sub", 0o700), 0);
+        assert_eq!(files.remove_directory(b"/tmp/.cache/", &events), -39);
+        assert_eq!(files.remove_directory(b"/tmp/.cache/sub//", &events), 0);
+        assert_eq!(files.remove_directory(b"/tmp/.cache/", &events), 0);
+        assert_eq!(files.remove_directory(b"/tmp/.cache", &events), -2);
     }
 }
 
