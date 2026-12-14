@@ -390,6 +390,7 @@ mod vmcs {
                 (GUEST_IDTR_BASE, if shim_slot.is_some() { super::super::memory::SHIM_IDT as u64 } else { 0 }),
                 (GUEST_GDTR_LIMIT, (tss_selector(slot) + 15) as u64),
                 (GUEST_IDTR_LIMIT, if shim_slot.is_some() { (16 * (super::super::memory::UD_VECTOR + 1) - 1) as u64 } else { 0 }),
+                (ENTRY_INTERRUPTION_INFO, 0),
                 (GUEST_INTERRUPTIBILITY, 0),
                 (GUEST_ACTIVITY, 0),
                 (GUEST_SYSENTER_CS, 0),
@@ -397,22 +398,28 @@ mod vmcs {
             ] {
                 write(f, v)?;
             }
-            for idx in 0..8 {
-                let (sel, attr, base, limit) = match idx {
-                    1 if supervisor => (8, 0xa09b, 0, 0xffffffff),
-                    1 => (35, 0xa0fb, 0, 0xffffffff),
-                    6 => (0, 1 << 16, 0, 0),
-                    7 => (tss_selector(slot) as u64, 0x8b, tss_address(slot) as u64, 103),
-                    _ if supervisor => (16, 0xc093, 0, 0xffffffff),
-                    _ => (27, 0xc0f3, 0, 0xffffffff),
-                };
-                write(GUEST_ES_SELECTOR + 2 * idx, sel)?;
-                write(GUEST_ES_LIMIT + 2 * idx, limit)?;
-                write(GUEST_ES_ACCESS + 2 * idx, attr)?;
-                write(GUEST_ES_BASE + 2 * idx, base)?;
-            }
-            Some(())
+            load_segments(supervisor, Some(slot))
         }
+    }
+
+    // A reused thread keeps its own TSS and LDT. Reset all other segment
+    // caches before installing a user context, including CS and SS privilege.
+    fn load_segments(supervisor: bool, new_slot: Option<usize>) -> Option<()> {
+        for idx in 0..if new_slot.is_some() { 8 } else { 6 } {
+            let (sel, attr, base, limit) = match idx {
+                1 if supervisor => (8, 0xa09b, 0, 0xffffffff),
+                1 => (35, 0xa0fb, 0, 0xffffffff),
+                6 => (0, 1 << 16, 0, 0),
+                7 => (tss_selector(new_slot?) as u64, 0x8b, tss_address(new_slot?) as u64, 103),
+                _ if supervisor => (16, 0xc093, 0, 0xffffffff),
+                _ => (27, 0xc0f3, 0, 0xffffffff),
+            };
+            write(GUEST_ES_SELECTOR + 2 * idx, sel)?;
+            write(GUEST_ES_LIMIT + 2 * idx, limit)?;
+            write(GUEST_ES_ACCESS + 2 * idx, attr)?;
+            write(GUEST_ES_BASE + 2 * idx, base)?;
+        }
+        Some(())
     }
     pub(super) fn reload_timer(quantum: u32) -> Option<()> {
         write(PREEMPTION_TIMER, u64::from(quantum))
@@ -453,6 +460,10 @@ mod vmcs {
             self.restore()
         }
         pub fn restore(&self) -> Option<()> {
+            // A killed worker can leave its VMCS inside the syscall shim or
+            // queued to enter it. Neither state belongs to the new user RIP.
+            load_segments(false, None)?;
+            write(ENTRY_INTERRUPTION_INFO, 0)?;
             for (field, value) in [
                 (GUEST_CR3, self.cr3),
                 (GUEST_RIP, self.rip),

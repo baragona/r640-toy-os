@@ -226,7 +226,8 @@ reopening a connection and is discarded on reboot.
 [The fork probe](probes/fork.py) checks identities, exit status, parent memory
 and slot reuse. [The subprocess timeout probe](probes/subprocess_timeout.py)
 checks that the primary process can launch its packaged interpreter, terminate
-a timed-out child and start another one. Run it with a private container pair
+a timed-out child and reuse the slot. It also kills a child repeatedly calling
+`getpid` and checks the next interpreter launch. Run it with a private container pair
 and at least one primary worker (`PRIMARY_FORK=1`). Include the interpreter
 path in the OCI image's executable list.
 

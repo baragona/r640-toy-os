@@ -17,3 +17,16 @@ for attempt in range(3):
     assert status == -9, status
     subprocess.run([sys.executable, "-c", "pass"], check=True)
     print(f"timeout and restart {attempt + 1} passed", flush=True)
+
+# A worker may be preempted inside the syscall shim when killed. Make sure
+# it has reached user code before terminating it and reusing its VMCS.
+busy = "import os\nos.write(1, b'!')\nwhile True: os.getpid()"
+for attempt in range(3):
+    with subprocess.Popen([sys.executable, "-c", busy], stdout=subprocess.PIPE) as child:
+        try:
+            assert child.stdout.read(1) == b"!"
+        finally:
+            child.kill()
+        assert child.wait(timeout=10) == -9
+    subprocess.run([sys.executable, "-c", "import os; assert os.getpid() > 0"], check=True)
+    print(f"busy worker restart {attempt + 1} passed", flush=True)
