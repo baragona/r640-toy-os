@@ -1368,3 +1368,24 @@ fn stream_buffers_follow_the_last_alias_and_reuse_starts_empty() {
     let [_, fresh] = events.socket_pair(1).unwrap();
     assert_eq!(events.read(fresh as u64, &mut [0]), -11);
 }
+
+#[test]
+fn replacing_an_inherited_listener_keeps_the_parent_listening() {
+    if !PRIVATE_INET { return; }
+    let mut events = Events::new();
+    assert_eq!(events.loopback_socket(3, 0, 80, Loopback::Bind(0)), 0);
+    assert_eq!(events.local_listen(3), 0);
+    let port = events.private_port(3).unwrap();
+    let [parent, worker] = events.socket_pair(1 | CLOEXEC).unwrap().map(|fd| fd as u64);
+    events.inherit(Fork::new(0, 1).unwrap()).unwrap();
+    events.select_process(1).unwrap();
+    assert_eq!(events.duplicate_at(worker, 3, false), 3);
+    events.close_on_exec(1).unwrap();
+    assert_eq!(events.write(3, b"x"), 1);
+    events.select_process(0).unwrap();
+    assert!(events.local_listening(3));
+    assert_eq!(events.private_port(3), Some(port));
+    let mut byte = [0];
+    assert_eq!(events.read(parent, &mut byte), 1);
+    assert_eq!(byte, *b"x");
+}

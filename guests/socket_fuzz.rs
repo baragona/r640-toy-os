@@ -1677,6 +1677,20 @@ fn spawn_can_redirect_a_stream_socket_to_standard_output() {
     assert_eq!(rc, 0);
     let source = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
     let peer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    if events::PRIVATE_INET {
+        // A launcher can inherit a listener in the slot needed for its control socket.
+        let listener = request(&mut service, 0, [abi::SOCKET, 2, 1, 0], &[]).0 as u64;
+        assert_eq!(listener, 3);
+        let mut addr = [0; 16];
+        addr[0] = 2;
+        addr[4..8].copy_from_slice(&net::LOOPBACK);
+        assert_eq!(request(&mut service, 0, [abi::BIND, listener, 0, 16], &addr).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::LISTEN, listener, 1, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::DUP2, source, listener, 0], &[]).0, 3);
+        assert_eq!(request(&mut service, 0, [abi::WRITE, listener, 0, 1], b"x").0, 1);
+        assert_eq!(request(&mut service, 0, [abi::READ, peer, 0, 1], &[]).1, b"x");
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, listener, 0, 0], &[]).0, 0);
+    }
     assert_eq!(request(&mut service, 0, [abi::DUP2, source, 1, 0], &[]).0, 1);
     assert_eq!(request(&mut service, 0, [abi::CLOSE, source, 0, 0], &[]).0, 0);
     assert_eq!(request(&mut service, 0, [abi::WRITE, 1, 0, 2], b"ok").0, 2);

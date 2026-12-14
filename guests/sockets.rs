@@ -1052,11 +1052,10 @@ impl<'a> Sockets<'a> {
             }
             DUP2 => 'duplicate: {
                 let pipe = !shell && pipe_inode.is_some();
-                // A child may redirect local IPC into a free network descriptor.
-                // Never shadow an active connection or a private listener.
+                // duplicate_at releases only the caller's old loopback handle.
+                // Native connections still occupy their stream slots.
                 let unix = !shell && is_local && self.events.private_port(fd).is_none()
                     && (b < 3 || b == LISTENER || STREAM_FDS.contains(&b))
-                    && self.events.private_port(b).is_none()
                     && Stream::index(&self.streams, b).is_none();
                 let worker = (0..crate::link::channel::BANK_WORKERS)
                     .any(|w| crate::link::channel::worker_table(w) == process);
