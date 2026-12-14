@@ -195,6 +195,20 @@ fn list_open_descriptors(service: &mut sockets::Sockets) {
     use abi::*;
     let open = |base| [OPENAT, base, 0, 0x90000];
     let root = u64::try_from(request(service, 0, open((-100i64) as u64), b"/proc").0).unwrap();
+    let mut pids = Vec::new();
+    loop {
+        let (count, entry) = request(service, 0, [GETDENTS64, root, 0, 32], &[]);
+        if count == 0 { break; }
+        assert_eq!(count as usize, entry.len());
+        let name = entry[19..].split(|b| *b == 0).next().unwrap();
+        if let Ok(pid) = std::str::from_utf8(name).unwrap().parse::<u32>() {
+            assert_eq!(entry[18], 4);
+            assert_ne!(pid, 0);
+            assert!(!pids.contains(&pid));
+            pids.push(pid);
+        }
+    }
+    assert!(pids.contains(&1));
     let listing = u64::try_from(request(service, 0, open(root), b"self/fd/").0).unwrap();
     let closed = u64::try_from(request(service, 0, open(root), b"self/fd/").0).unwrap();
     assert_eq!(request(service, 0, [CLOSE, closed, 0, 0], &[]).0, 0);

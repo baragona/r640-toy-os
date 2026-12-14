@@ -1471,6 +1471,8 @@ impl<'a> Sockets<'a> {
             SETSOCKOPT => -92,
             GETDENTS64 => {
                 use crate::descriptors::DescriptorPool;
+                let pids: Option<[u32; PROCESS_TABLES]> = (self.files.directory_name(fd) == Some(b"/proc"))
+                    .then(|| core::array::from_fn(|table| self.process_id(table)));
                 let mut aliases = packages.descriptor_numbers();
                 aliases.sort_unstable();
                 let end = crate::files::HIGH_FILE_FDS.end;
@@ -1479,7 +1481,7 @@ impl<'a> Sockets<'a> {
                         || self.events.descriptor_flag(n).is_some() || packages.cloexec(n).is_some()));
                 match self
                     .files
-                    .directory_entries(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)], self.events.named_paths(), descriptors)
+                    .directory_entries(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)], self.events.named_paths(), descriptors, pids.as_ref().map_or(&[], |ids| ids.as_slice()))
                 {
                     Ok(n) => {
                         copied = n;

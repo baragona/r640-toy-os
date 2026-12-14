@@ -1408,26 +1408,30 @@ impl Files {
         pos
     }
     pub fn entries(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
-        self.directory_entries(fd, out, core::iter::empty(), core::iter::empty())
+        self.directory_entries(fd, out, core::iter::empty(), core::iter::empty(), &[])
     }
     pub fn directory_entries<'a>(&mut self, fd: u64, out: &mut [u8], sockets: impl Iterator<Item=(usize, &'a [u8])>,
-        descriptors: impl Iterator<Item=(u64, bool)>) -> Result<usize, i64> {
+        descriptors: impl Iterator<Item=(u64, bool)>, pids: &[u32]) -> Result<usize, i64> {
         let mut h = *self.handle(fd)?;
-        if h.node == Node::ProcFds {
-            let mut used = 0;
+        let mut used = 0;
+        let proc = h.node == Node::Proc;
+        if proc || h.node == Node::ProcFds {
             // Use the descriptor number as the cursor so closing a lower fd
             // between calls cannot cause a later entry to be skipped.
-            let live = descriptors.filter_map(|(fd, external)| {
-                (external || self.descriptor_flag(fd).is_some()).then_some(fd as usize + 2)
+            let live = descriptors.take(if proc { 0 } else { usize::MAX }).filter_map(|(fd, external)| {
+                (external || self.descriptor_flag(fd).is_some()).then_some((fd as usize + 2, fd as usize))
             });
-            for slot in (0..2).chain(live) {
+            // Table slots give stable offsets even when a child exits between reads.
+            let processes = pids.iter().enumerate().filter_map(|(i, &pid)|
+                (proc && pid != 0 && !pids[..i].contains(&pid)).then_some((i + 2, pid as usize)));
+            for (slot, mut value) in [(0, 0), (1, 0)].into_iter().chain(live).chain(processes) {
                 if slot < h.pos { continue; }
                 let mut digits = [0; 20];
                 let (name, inode, kind) = match slot {
                     0 => (b".".as_slice(), h.node.inode(), 4),
-                    1 => (b"..".as_slice(), Node::Proc.inode(), 4),
+                    1 => (b"..".as_slice(), if proc { Node::Root } else { Node::Proc }.inode(), 4),
                     _ => {
-                        let mut value = slot - 2;
+                        let number = value as u64;
                         let mut start = digits.len();
                         loop {
                             start -= 1;
@@ -1435,18 +1439,19 @@ impl Files {
                             value /= 10;
                             if value == 0 { break; }
                         }
-                        (&digits[start..], 0x10000 + slot as u64 - 2, 10)
+                        if proc { (&digits[start..], 0x20000 + number, 4) }
+                        else { (&digits[start..], 0x10000 + number, 10) }
                     }
                 };
                 let Some(n) = Self::dirent(&mut out[used..], slot + 1, name, inode, kind) else {
                     if used == 0 { return Err(-22); }
-                    break;
+                    self.position(h.description, h.pos);
+                    return Ok(used);
                 };
                 h.pos = slot + 1;
                 used += n;
             }
-            self.position(h.description, h.pos);
-            return Ok(used);
+            if !proc { self.position(h.description, h.pos); return Ok(used); }
         }
         let writable_parent = match h.node {
             Node::TmpDir => Some((&b"/tmp"[..], Node::Root)),
@@ -1530,7 +1535,6 @@ impl Files {
             | Node::Library
             | Node::Executable => return Err(-20),
         };
-        let mut used = 0;
         let directory: Option<&[u8]> = match h.node {
             Node::PackageDirectory(i, len) => Some(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..len]),
             Node::Proc => Some(b"/proc"), Node::Root => Some(b""), Node::Www => Some(b"/www"), Node::Lib => Some(b"/lib"),
@@ -1538,7 +1542,7 @@ impl Files {
         };
         // After built-ins and dot entries, d_off indexes the sorted image.
         // Resume at the next raw entry even when a directory spans many files.
-        let base = children.len() + if matches!(h.node, Node::PackageDirectory(..)) { 2 } else { 0 };
+        let base = children.len() + if proc { 2 + pids.len() } else if matches!(h.node, Node::PackageDirectory(..)) { 2 } else { 0 };
         let first = match h.node {
             Node::PackageDirectory(i, _) => i,
             _ => directory.and_then(|path| self.image.first_child(path)).unwrap_or(self.image.file_count() + self.image.empty_dirs.len()),
@@ -2006,6 +2010,24 @@ fn unlinked_temporary_inode_and_cursor_survive_fork() {
     assert_eq!(files.stat(fd, b"", AT_EMPTY_PATH, &mut stat), 0);
     assert_eq!(&stat[88..96], &19i64.to_le_bytes());
     assert_eq!(files.close(fd), 0);
+}
+
+#[test]
+fn proc_listing_resumes_after_an_earlier_process_exits() {
+    let mut files = Files::new();
+    let fd = u64::try_from(files.open(u64::from(AT_FDCWD), b"/proc", 0x10000)).unwrap();
+    let mut read = |pids: &[u32], out: &mut [u8]| {
+        files.directory_entries(fd, out, core::iter::empty(), core::iter::empty(), pids)
+    };
+    let mut buf = [0; 32];
+    let live = [1, 78, 0, 78, 12345];
+    assert_eq!(read(&live, &mut buf[..8]), Err(-22));
+    for expected in [b".".as_slice(), b"..", b"1", b"78"] {
+        assert_eq!(read(&live, &mut buf), Ok(24));
+        assert_eq!(buf[19..].split(|&b| b == 0).next().unwrap(), expected);
+    }
+    assert_eq!(read(&[1, 0, 0, 0, 12345], &mut buf), Ok(32));
+    assert_eq!(&buf[19..25], b"12345\0");
 }
 
 #[test]
