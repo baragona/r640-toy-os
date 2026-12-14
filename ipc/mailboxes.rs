@@ -851,6 +851,7 @@ use process_state::Published;
 // updates reference counts. Spread them over the existing control pages.
 pub const SHARED_PAGES: usize = budget(option_env!("SHARED_MEMORY_PAGES"), 8, 4096);
 pub const FILE_PAGES: usize = budget(option_env!("SHARED_FILE_PAGES"), 0, 4096);
+const TAIL_BYTES: usize = if local_stream::TAIL_BYTES < 256 { 256 } else { local_stream::TAIL_BYTES };
 const FILE_REFS: usize = FILE_PAGES.div_ceil(SOCKET_ENDPOINTS);
 #[repr(C, align(4096))]
 pub struct Page {
@@ -873,15 +874,35 @@ pub struct Page {
     pub packages: PackageSlots,
     stream_flags: AtomicU8,
     extra_streams: [local_stream::RingCursors; local_stream::EXTRA_LANES],
-    stream_tail: [AtomicU8; local_stream::TAIL_BYTES],
+    // Stream pages use the tail for ring overflow. Disjoint worker reply
+    // pages use the same storage for a length-prefixed working directory.
+    stream_tail: [AtomicU8; TAIL_BYTES],
     pub mapped_files: [AtomicU16; FILE_REFS],
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
 const _: () = assert!(core::mem::size_of::<Page>() == 4096);
 impl Page {
+    // The service publishes the worker cwd before acknowledging inheritance
+    // or a directory change. Workers run a single thread during exec.
+    pub fn publish_exec_cwd(&self, path: &[u8]) {
+        let len = u8::try_from(path.len()).unwrap_or(0);
+        for (dst, &byte) in self.stream_tail[1..].iter().zip(path) {
+            dst.store(byte, Relaxed);
+        }
+        self.stream_tail[0].store(len, Release);
+    }
+
+    pub fn exec_cwd<'a>(&self, out: &'a mut [u8; 255]) -> &'a [u8] {
+        let len = usize::from(self.stream_tail[0].load(Acquire));
+        for (dst, src) in out[..len].iter_mut().zip(&self.stream_tail[1..]) {
+            *dst = src.load(Relaxed);
+        }
+        &out[..len]
+    }
+
     pub const fn empty() -> Self {
         Self {
-            stream_tail: [const { AtomicU8::new(0) }; local_stream::TAIL_BYTES],
+            stream_tail: [const { AtomicU8::new(0) }; TAIL_BYTES],
             mapped_files: [const { AtomicU16::new(0) }; FILE_REFS],
             published: AtomicU32::new(0),
             acknowledged: AtomicU32::new(0),
@@ -905,6 +926,18 @@ impl Page {
         }
     }
 }
+#[test]
+fn worker_reply_replaces_the_entire_working_directory() {
+    let page = Page::empty();
+    let mut out = [0; 255];
+    for path in [b"/first/child".as_slice(), b"/", &[b'x'; 255]] {
+        page.publish_exec_cwd(path);
+        assert_eq!(page.exec_cwd(&mut out), path);
+    }
+    page.publish_exec_cwd(&[b'x'; 256]);
+    assert!(page.exec_cwd(&mut out).is_empty());
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Received {
     Empty,

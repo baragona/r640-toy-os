@@ -125,12 +125,32 @@ impl Arguments {
 
     /// A proc link can select only the current executable, and only when that
     /// executable is also in this image's explicit exec grants.
-    pub fn capture_program(&mut self, source: &Ram, grants: &[&str], current: &[u8],
+    pub fn capture_program(&mut self, source: &Ram, grants: &[&str], current: &[u8], cwd: &[u8],
         path: usize, vectors: [usize; 2]) -> Result<usize, i32> {
-        let reexec = matches_path(source, path, SELF_EXE)?;
+        let mut first = [0];
+        read(source, path, &mut first)?;
+        let relative = first[0] != b'/';
+        let mut start = path;
+        if relative {
+            if first[0] == 0 || !cwd.starts_with(b"/") { return Err(2); }
+            while first[0] == b'.' {
+                if start - path >= 255 { return Err(36); }
+                read(source, start.checked_add(1).ok_or(14)?, &mut first)?;
+                if first[0] != b'/' { break; }
+                start = start.checked_add(2).ok_or(14)?;
+                read(source, start, &mut first)?;
+            }
+        }
+        let reexec = !relative && matches_path(source, path, SELF_EXE)?;
         for (index, program) in grants.iter().enumerate() {
             let allowed = program.as_bytes();
-            let selected = if reexec { allowed == current } else { matches_path(source, path, allowed)? };
+            // The service can only narrow the search to a directory. Always
+            // launch the immutable grant, never a path supplied by the peer.
+            let selected = if relative {
+                let parent = if cwd == b"/" { &[][..] } else { cwd };
+                let Some(name) = allowed.strip_prefix(parent).and_then(|s| s.strip_prefix(b"/")) else { continue };
+                !name.is_empty() && matches_path(source, start, name)?
+            } else if reexec { allowed == current } else { matches_path(source, path, allowed)? };
             if selected {
                 self.capture_vectors(source, allowed, vectors)?;
                 return Ok(index);
@@ -264,11 +284,18 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     let mut args = Arguments::new();
     let grants = ["/bin/other", "/bin/tool"];
     assert!(SOURCE.write(base + 112, b"/proc/self/exe\0"));
-    assert_eq!(args.capture_program(&SOURCE, &grants, b"/bin/tool", base + 112, vecs), Ok(1));
+    assert_eq!(args.capture_program(&SOURCE, &grants, b"/bin/tool", b"", base + 112, vecs), Ok(1));
     assert_eq!(&args.strings[args.filename_offset..args.used], b"/bin/tool\0");
-    assert_eq!(args.capture_program(&SOURCE, &grants[..1], b"/bin/tool", base + 112, vecs), Err(2));
-    assert_eq!(args.capture_program(&SOURCE, &grants, b"/bin/other", base, vecs), Ok(1));
-    assert_eq!(args.capture_program(&SOURCE, &grants, b"/bin/tool", usize::MAX, vecs), Err(14));
+    assert_eq!(args.capture_program(&SOURCE, &grants[..1], b"/bin/tool", b"", base + 112, vecs), Err(2));
+    assert_eq!(args.capture_program(&SOURCE, &grants, b"/bin/other", b"", base, vecs), Ok(1));
+    assert_eq!(args.capture_program(&SOURCE, &grants, b"/bin/tool", b"", usize::MAX, vecs), Err(14));
+    assert!(SOURCE.write(base + 112, b"./tool\0"));
+    assert_eq!(args.capture_program(&SOURCE, &grants, b"", b"/bin", base + 112, vecs), Ok(1));
+    for cwd in [b"/bi".as_slice(), b"/other", b"", b"bin"] {
+        assert_eq!(args.capture_program(&SOURCE, &grants, b"", cwd, base + 112, vecs), Err(2));
+    }
+    assert!(SOURCE.write(base + 112, b"./bin/tool\0"));
+    assert_eq!(args.capture_program(&SOURCE, &grants, b"", b"/", base + 112, vecs), Ok(1));
     assert_eq!(prepare(&SOURCE, &CHILD, b"/bin/other", base, vecs, 27), Err(2));
     assert_eq!(prepare(&SOURCE, &CHILD, b"/bin/tool", base, [usize::MAX, 0], 27), Err(14));
     prepare(&SOURCE, &CHILD, b"/bin/tool", base, vecs, 27).unwrap();

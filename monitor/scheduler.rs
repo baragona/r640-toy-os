@@ -1680,7 +1680,11 @@ fn step(
                     return CAPTURE.wait(|args| {
                         let current = grants.get(executable.load(Relaxed)).map(|s| s.as_bytes())
                             .unwrap_or(initial);
-                        let index = match args.capture_program(ram, grants, current, arg as usize,
+                        let mut directory = [0; 255];
+                        let cwd = if worker {
+                            ram.mailboxes().socket_endpoint(mailbox)?.peer.exec_cwd(&mut directory)
+                        } else { &[] };
+                        let index = match args.capture_program(ram, grants, current, cwd, arg as usize,
                             [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize]) {
                             Ok(index) => index,
                             Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }

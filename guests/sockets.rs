@@ -614,7 +614,9 @@ impl<'a> Sockets<'a> {
             if current & EXEC_GENERATION != 0 { self.close_on_exec(table)?; }
             self.worker_generations[worker] = current;
             if current != 0 {
-                Link::socket_endpoint(worker_mailbox(worker)).own.inherited_pid.store(
+                let reply = Link::socket_endpoint(worker_mailbox(worker)).own;
+                reply.publish_exec_cwd(self.files.process_directory(table)?);
+                reply.inherited_pid.store(
                     current & !EXEC_GENERATION, core::sync::atomic::Ordering::Release);
             }
             self.notified.fill(true);
@@ -1734,8 +1736,17 @@ impl<'a> Sockets<'a> {
             UNLINKAT if c != 0 => -22,
             UNLINKAT | UNLINK => self.events.unix_unlink(body).unwrap_or_else(|| self.files.unlink(body)),
             FACCESSAT2 => self.files.access(fd, body, c),
-            CHDIR => self.files.change_directory(body),
-            FCHDIR => self.files.change_directory_fd(fd),
+            CHDIR | FCHDIR => {
+                let result = if nr == CHDIR { self.files.change_directory(body) }
+                    else { self.files.change_directory_fd(fd) };
+                if result == 0 {
+                    use crate::link::channel::{worker_mailbox, worker_table};
+                    if let Some(worker) = (0..self.worker_generations.len()).find(|&w| worker_table(w) == process) {
+                        Link::socket_endpoint(worker_mailbox(worker)).own.publish_exec_cwd(self.files.directory());
+                    }
+                }
+                result
+            }
             MKDIR => self.files.mkdir(body, b as u32),
             PREAD => match self
                 .files
