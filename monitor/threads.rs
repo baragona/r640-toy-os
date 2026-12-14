@@ -493,8 +493,11 @@ impl Threads {
     }
 
     pub fn select_live(&mut self, slot: usize, generation: u32) -> bool {
+        if generation == 0 || self.slots.get(slot).map(|s| s.id) != Some(generation) {
+            return false;
+        }
         self.active = slot;
-        generation != 0 && self.slots[slot].id == generation
+        true
     }
     pub fn prepare(
         &mut self,
@@ -1075,6 +1078,18 @@ fn guest_clock_follows_thread_incarnation() {
     assert_eq!(group.relaunch(), Some(3));
     assert_eq!(group.charge_guest(0, 1, 100), None);
     assert_eq!(group.charge_guest(0, 3, 1), Some(1));
+}
+
+#[test]
+fn stale_syscall_cannot_select_a_recycled_thread() {
+    let mut group = Threads::with_endpoint(0, 2);
+    group.slots[1].id = 7;
+    assert!(group.select_live(0, 1));
+    assert!(!group.select_live(1, 2));
+    assert_eq!(group.active, 0);
+    assert!(group.select_live(1, 7));
+    group.retire_group();
+    assert!(!group.select_live(1, 7));
 }
 
 #[test]

@@ -1605,8 +1605,12 @@ fn step(
                 return Some(());
             }
             let diagnostic_args = [arg, cpu.regs.gpr[4], cpu.regs.gpr[3]];
+            // A sibling may have retired the group while this exit waited for
+            // the lock. Its syscall argument is not another process exit code.
+            let mut stale = false;
             let alive = threads.wait(|group| {
                 if !group.select_live(slot, cpu.generation) {
+                    stale = true;
                     return Some(false);
                 }
                 let bank = match role {
@@ -1955,6 +1959,7 @@ fn step(
                 }
                 Some(alive)
             })?;
+            if stale { return Some(()); }
             if DIAGNOSTIC && role == Role::ForkChild {
                 let start = channel::TEST_REPORT + channel::REPORT_CORE_CALLS + slot * 16;
                 let result = cpu.regs.gpr[0] as i64;
