@@ -832,6 +832,22 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).0, 0);
     assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
     assert_eq!(request(service, 0, [CLOSE, ep, 0, 0], &[]).0, 0);
+    // The first lane is still closing. A different listening lane can
+    // complete a new dial without waiting for the first server to close.
+    {
+        use link::channel::local_stream::{Lane, Stream};
+        let spare = Stream::on(&link::RX_PAGE, &link::TX_PAGE, Lane::all()[1]);
+        spare.set_listening(true);
+        let fd = u64::try_from(request(service, 0, [SOCKET, 2, 0x801, 6], &[]).0).unwrap();
+        assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
+        assert!(spare.accept());
+        assert_eq!(spare.write(b"S"), Ok(1));
+        assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]), (1, b"S".to_vec()));
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        spare.release();
+        spare.rearm();
+        spare.set_listening(false);
+    }
     // A client may reopen immediately while the server is still processing EOF.
     let next = request(service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
     let endpoint = Endpoint { outbound: Direction::SocketCall, own: &link::SOCKET_CALL[0], peer: &link::SOCKET_RETURN[0] };

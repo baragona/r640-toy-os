@@ -1348,22 +1348,31 @@ impl<'a> Sockets<'a> {
                 } else { dial };
                 if let Some(grant) = route {
                     use crate::link::channel::local_stream::ConnectError;
-                    // Pending dials reserve a ring too, even before the previous
-                    // generation has been released by the accepting service.
-                    let Some(route) = grant.connections().into_iter().find(|link|
-                        !self.streams.iter().any(|s| matches!(s.native,
-                            Native::Connected(active) | Native::Connecting(active) if active == *link)))
-                    else { break 'connect -111; };
-                    self.streams[dial].native = match route.stream().connect() {
-                        Ok(()) => Native::Connected(route),
-                        Err(ConnectError::Closing) => {
-                            let nonblocking = if fd == listener_fd { self.listener_nonblocking }
-                                else { self.streams[dial].nonblocking };
-                            if !nonblocking { return self.wait_or_again(false); }
-                            Native::Connecting(route)
+                    // A closing lane may stay busy until its server consumes EOF.
+                    // Try every unreserved lane before waiting for that handoff.
+                    let mut closing = None;
+                    let connected = grant.connections().into_iter().find(|link| {
+                        if self.streams.iter().any(|s| matches!(s.native,
+                            Native::Connected(active) | Native::Connecting(active) if active == *link)) {
+                            return false;
                         }
-                        Err(_) => break 'connect -111,
-                    };
+                        match link.stream().connect() {
+                            Ok(()) => true,
+                            Err(ConnectError::Closing) => {
+                                closing.get_or_insert(*link);
+                                false
+                            }
+                            Err(_) => false,
+                        }
+                    });
+                    self.streams[dial].native = if let Some(route) = connected {
+                        Native::Connected(route)
+                    } else if let Some(route) = closing {
+                        let nonblocking = if fd == listener_fd { self.listener_nonblocking }
+                            else { self.streams[dial].nonblocking };
+                        if !nonblocking { return self.wait_or_again(false); }
+                        Native::Connecting(route)
+                    } else { break 'connect -111; };
                 } else {
                     if extra { break 'connect -101; }
                     self.streams[dial].tcp.dial(ip, port, b);
