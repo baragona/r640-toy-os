@@ -299,6 +299,7 @@ const _: () = assert!(DESCRIPTIONS <= u16::MAX as usize);
 
 #[derive(Clone, Copy)]
 pub struct ImageDirectory {
+    pub executables: &'static [&'static str],
     pub files: &'static [(&'static str, u64)],
     pub empty_dirs: &'static [(usize, &'static str)],
     pub cwd: &'static [u8],
@@ -386,6 +387,7 @@ impl DescriptorPool for Files {
 impl Files {
     pub fn new() -> Self {
         Self::for_image(ImageDirectory {
+            executables: package::EXECUTABLES,
             #[cfg(kernel_index)]
             files: &crate::link::IMAGE_INDEX,
             #[cfg(not(kernel_index))]
@@ -1659,8 +1661,10 @@ impl Files {
 
     pub fn package_stat(&self, index: u64, out: &mut [u8]) -> i64 {
         let Some(&(path, len)) = self.image.files.get(index as usize) else { return -9; };
-        let executable = path.as_bytes() == package::EXECUTABLE_PATH || crate::link::channel::WORKER_VMS != 0
-            && crate::link::channel::WORKER_PROGRAMS.iter().any(|&(name, _)| name == path);
+        let executable = path.as_bytes() == package::EXECUTABLE_PATH
+            || self.image.executables.contains(&path)
+            || !crate::link::channel::PEER_FORK && crate::link::channel::WORKER_VMS != 0
+                && crate::link::channel::WORKER_PROGRAMS.iter().any(|&(name, _)| name == path);
         Self::write_stat(out, 2, index + 1, if executable { 0o100555 } else { 0o100444 }, len)
     }
 
@@ -1703,7 +1707,9 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         expected[..8].copy_from_slice(&2u64.to_le_bytes());
         expected[8..16].copy_from_slice(&(index as u64 + 1).to_le_bytes());
         expected[16..24].copy_from_slice(&1u64.to_le_bytes());
-        let mode = if name == package::EXECUTABLE_PATH || crate::link::channel::WORKER_VMS != 0 && crate::link::channel::WORKER_PROGRAMS.iter()
+        let mode = if name == package::EXECUTABLE_PATH
+            || package::EXECUTABLES.iter().any(|path| path.as_bytes() == name)
+            || !crate::link::channel::PEER_FORK && crate::link::channel::WORKER_VMS != 0 && crate::link::channel::WORKER_PROGRAMS.iter()
             .any(|&(path, _)| path.as_bytes() == name) { 0o100555u32 } else { 0o100444 };
         assert_eq!(files.access(u64::from(AT_FDCWD), name, 5), if mode == 0o100555 { 0 } else { -13 });
         assert_eq!(files.access(u64::from(AT_FDCWD), name, 2), 0);
@@ -2143,8 +2149,8 @@ fn flock_follows_open_file_descriptions_through_fork_and_last_close() {
 
 #[test]
 fn separate_image_roots_have_their_own_names_lengths_and_working_directory() {
-    let a = Files::for_image(ImageDirectory { files: &[("/first/file", 7)], empty_dirs: &[], cwd: b"/first" }, WritableStorage::new());
-    let b = Files::for_image(ImageDirectory { files: &[("/second/file", 19)], empty_dirs: &[], cwd: b"/second" }, WritableStorage::new());
+    let a = Files::for_image(ImageDirectory { executables: &[], files: &[("/first/file", 7)], empty_dirs: &[], cwd: b"/first" }, WritableStorage::new());
+    let b = Files::for_image(ImageDirectory { executables: &[], files: &[("/second/file", 19)], empty_dirs: &[], cwd: b"/second" }, WritableStorage::new());
     for (root, own, other, directory, length) in [
         (&a, b"/first/file".as_slice(), b"/second/file".as_slice(), b"/first".as_slice(), 7),
         (&b, b"/second/file".as_slice(), b"/first/file".as_slice(), b"/second".as_slice(), 19),
@@ -2344,6 +2350,7 @@ fn mounted_directory_supports_startup_writability_probe() {
 #[test]
 fn merged_directory_order_preserves_file_indexes() {
     let image = ImageDirectory {
+        executables: &[],
         files: &[("/b", 7), ("/e", 9)],
         empty_dirs: &[(0, "/a/"), (2, "/c/"), (3, "/d/"), (5, "/f/")],
         cwd: b"/",
@@ -2355,7 +2362,7 @@ fn merged_directory_order_preserves_file_indexes() {
 #[test]
 fn empty_packaged_directory_lists_only_dot_entries() {
     let mut files = Files::for_image(
-        ImageDirectory { files: &[], empty_dirs: &[(0, "/etc/service.d/")], cwd: b"/" },
+        ImageDirectory { executables: &[], files: &[], empty_dirs: &[(0, "/etc/service.d/")], cwd: b"/" },
         WritableStorage::new(),
     );
     let fd = u64::try_from(files.open(u64::from(AT_FDCWD), b"/etc/service.d", 0x10000)).unwrap();
@@ -2482,4 +2489,16 @@ fn file_allocation_respects_image_aliases_in_the_same_process() {
     files.select_process(0).unwrap();
     assert!(table.close(fd));
     assert_eq!(files.available_fd(fd, true), Some(fd));
+}
+
+#[test]
+fn executable_discovery_uses_the_image_manifest() {
+    let files = Files::for_image(ImageDirectory {
+        files: &[("/bin/helper", 7), ("/bin/input", 7)],
+        executables: &["/bin/helper"],
+        empty_dirs: &[],
+        cwd: b"/",
+    }, WritableStorage::new());
+    assert_eq!(files.access(u64::from(AT_FDCWD), b"/bin/helper", 1), 0);
+    assert_eq!(files.access(u64::from(AT_FDCWD), b"/bin/input", 1), -13);
 }
