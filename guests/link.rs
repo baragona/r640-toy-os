@@ -5,6 +5,11 @@
 pub(crate) mod channel;
 use channel::{Direction, Endpoint, Page, MAX_FRAME};
 
+#[cfg_attr(not(test), link_section = ".regions")]
+#[used]
+pub static REGIONS: [channel::region::Control; channel::REGION_PAGES] =
+    [const { channel::region::Control::pair() }; channel::REGION_PAGES];
+
 // Use spare index space for path bytes at link time, leaving more room
 // below the kernel entry point for the service stack and its guard page.
 #[cfg(kernel_index)]
@@ -210,12 +215,13 @@ impl Link {
     }
     #[cfg(role = "kernel")]
     pub fn ethernet_peer_closed(&self) -> bool {
-        self.endpoint.peer.writer_closed.load(core::sync::atomic::Ordering::Acquire) != 0
+        REGIONS.first().is_some_and(|page| !page.pair_live())
     }
     #[cfg(role = "kernel")]
     pub fn receive_ethernet_peer(&mut self) -> Option<&[u8]> {
+        if self.ethernet_peer_closed() { return None; }
         match self.endpoint.receive_ethernet_peer(&mut self.scratch) {
-            channel::Received::Message(n) => Some(&self.scratch[..n]),
+            channel::Received::Message(n) if !self.ethernet_peer_closed() => Some(&self.scratch[..n]),
             _ => None,
         }
     }

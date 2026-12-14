@@ -149,7 +149,11 @@ impl Connection {
             Grant::Second => (&WEB_REQUEST, &WEB_RESPONSE),
         };
         use crate::link::channel::local_stream::Stream;
-        Stream::on(own, peer, self.lane)
+        let stream = Stream::on(own, peer, self.lane);
+        match crate::link::REGIONS.get(self.grant as usize) {
+            Some(control) => stream.with_control(control),
+            None => stream,
+        }
     }
 
     fn address(self, outbound: bool, peer: bool) -> Option<[u8; SOCKADDR_BYTES]> {

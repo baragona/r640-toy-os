@@ -9,7 +9,9 @@ use core::sync::atomic::{
 };
 
 #[path = "lane.rs"]
-mod lane;
+pub(crate) mod lane;
+#[path = "region.rs"]
+pub mod region;
 #[path = "local_stream.rs"]
 pub mod local_stream;
 
@@ -36,14 +38,16 @@ const fn mailbox_base(bytes: usize) -> usize {
     // Expanded private images leave the usual database area to IPC.
     if bytes > 0x19f000 - 0x130000 {
         let start = LAST_DMA_BASE - 4096 - bytes;
-        assert!(start >= 0x128000);
+        // At 63 endpoints, three controls take one more page below IPC.
+        // The linker checks the actual private image against this base.
+        assert!(start >= 0x127000);
         return if start > 0x130000 { 0x130000 } else { start };
     }
     let start = 0x130000;
     // An aligned end would place the report on the first DMA page.
     if (start + bytes) % 0x10000 == 0 { start - 4096 } else { start }
 }
-pub const BASE: usize = mailbox_base(MAILBOX_COUNT * 4096);
+pub const BASE: usize = mailbox_base((MAILBOX_COUNT + REGION_PAGES) * 4096);
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
@@ -348,7 +352,10 @@ pub const LISTENER_READY_SIGNAL: u32 = 2;
 pub const EXEC_AFTER_LISTEN: bool = matches!(option_env!("CONTAINER_EXEC_AFTER_LISTEN"), Some(s) if matches!(s.as_bytes(), b"1"));
 pub const SOCKET_BELL_BASE: u32 = 4;
 pub const DOORBELL_LEAF: u32 = 0x40006402;
-pub const MAILBOX_END: usize = BASE + MAILBOX_COUNT * 4096;
+pub const REGION_PAGES: usize = PRIVATE_ETHERNET as usize
+    + (SECOND_SERVICE && !PAIR_COPY) as usize + LOOPBACK_SERVICE as usize;
+pub const REGION_BASE: usize = BASE + MAILBOX_COUNT * 4096;
+pub const MAILBOX_END: usize = REGION_BASE + REGION_PAGES * 4096;
 pub const TEST_REPORT: usize = if CORE_THREADS == 17 { 0x1d0000 } else { MAILBOX_END };
 pub const MAC_BYTES: usize = 6;
 const ETHERNET_HEADER: usize = 2 * MAC_BYTES + 2;
@@ -455,12 +462,15 @@ pub fn primary_socket_capacity(roles: &[Role]) -> usize {
 fn private_mailboxes_leave_space_for_report_and_dma() {
     if CORE_THREADS > 1 { return; }
     for endpoints in THREAD_SLOTS..=63 {
-        let bytes = (6 + 2 * endpoints) * 4096;
-        let base = mailbox_base(bytes);
-        let end = base + bytes;
-        let dma = dma_base(end);
-        assert!(base >= 0x128000 && end + 4096 <= dma);
-        assert!(dma + 0x11000 <= 0x1c0000);
+        for controls in 0..=3 {
+            let bytes = (6 + 2 * endpoints + controls) * 4096;
+            let base = mailbox_base(bytes);
+            let end = base + bytes;
+            let dma = dma_base(end);
+            let floor = if controls < 3 { 0x128000 } else { 0x127000 };
+            assert!(base >= floor && end + 4096 <= dma);
+            assert!(dma + 0x11000 <= 0x1c0000);
+        }
     }
 }
 

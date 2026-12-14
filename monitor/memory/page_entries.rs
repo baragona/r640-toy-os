@@ -45,6 +45,11 @@ impl OwnedPage {
         let page = ram.mailboxes().guest_page(role, direction, slot)?;
         Some(Self(core::ptr::from_ref(page) as u64).leaf(perms))
     }
+    pub fn control(ram: &Ram, role: Role, slot: usize) -> Option<EptLeaf> {
+        if role != Role::Kernel { return None; }
+        let (pair, _) = ram.mailboxes().grant(slot)?;
+        Some(Self(core::ptr::from_ref(&pair.1) as u64).leaf(Perms::Read))
+    }
     pub fn leaf(self, perms: Perms) -> EptLeaf {
         EptLeaf(self.0 | WB | perms as u64)
     }

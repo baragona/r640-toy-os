@@ -84,6 +84,14 @@ impl Ept {
                     ram.mailboxes().guest_page(role, dir, i).map(|p| core::ptr::from_ref(p) as u64 | WB | perms);
             }
         }
+        if role == Role::Kernel {
+            for slot in 0..super::super::channel::REGION_PAGES {
+                if let Some((pair, _)) = ram.mailboxes().grant(slot) {
+                    mailbox[super::super::channel::REGION_BASE / PAGE + slot] =
+                        Some(core::ptr::from_ref(&pair.1) as u64 | WB | 1);
+                }
+            }
+        }
         let views = ram.file_views();
         for (bank, parent) in self.low_directory.entries().chain(self.upper_directory.entries()).enumerate() {
             let base = bank * STACK_TOP;

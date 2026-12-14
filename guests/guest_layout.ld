@@ -31,6 +31,8 @@ SECTIONS {
     ASSERT(RX_PAGE == ipc_base && TX_PAGE == ipc_base + 1 * 4096 &&
            REQUEST_PAGE == ipc_base + 2 * 4096 && RESPONSE_PAGE == ipc_base + 3 * 4096 &&
            WEB_REQUEST == ipc_base + 4 * 4096 && WEB_RESPONSE == ipc_base + 5 * 4096 && SOCKET_CALL == ipc_base + 6 * 4096 && SOCKET_RETURN == SOCKET_CALL + socket_endpoints * 4096 && SIZEOF(.ipc) == (6 + 2 * socket_endpoints) * 4096, "IPC page layout mismatch")
+    .regions (NOLOAD) : { KEEP(*(.regions)) } :NONE
+    ASSERT(. <= report_base && . <= dma_base, "region controls overlap report or DMA")
     ASSERT(dma_base % 4096 == 0 && dma_base + 0x11000 <= 0x1c0000, "invalid DMA window")
     blocks_base = dma_base > 0x180000 ? report_base + 4096 : 0x180000;
     ASSERT(ipc_base + SIZEOF(.ipc) <= dma_base, "IPC overlaps DMA")

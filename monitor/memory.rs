@@ -18,9 +18,9 @@ pub const ENTRY: usize = 0x10_0000;
 use super::channel::{Direction, Page as Mailbox, MAILBOX_COUNT};
 /// A point-to-point Ethernet grant. Each kernel writes its transmit page and
 /// reads the other end's transmit page. Neither end receives a physical NIC.
-pub struct EthernetPair([Mailbox; 2]);
+pub struct EthernetPair([Mailbox; 2], super::channel::region::Control);
 impl EthernetPair {
-    pub const fn new() -> Self { Self([const { Mailbox::empty() }; 2]) }
+    pub const fn new() -> Self { Self([const { Mailbox::empty() }; 2], super::channel::region::Control::pair()) }
 }
 #[derive(Clone, Copy)]
 pub enum EthernetEnd { First, Second }
@@ -98,12 +98,20 @@ impl MailboxBank {
         } else { None }
     }
 
-    pub fn close_ethernet(&self) {
-        for pair in [self.second_stream, self.loopback].into_iter().flatten() {
-            pair.0[0].writer_closed.store(1, core::sync::atomic::Ordering::Release);
+    fn grant(&self, slot: usize) -> Option<(&'static EthernetPair, EthernetEnd)> {
+        match slot {
+            0 => self.ethernet,
+            1 => Some((self.second_stream?, EthernetEnd::First)),
+            2 => Some((self.loopback?, EthernetEnd::First)),
+            _ => None,
         }
-        if let Some((pair, end)) = self.ethernet {
-            pair.0[matches!(end, EthernetEnd::Second) as usize].writer_closed.store(1, core::sync::atomic::Ordering::Release);
+    }
+
+    pub fn close_ethernet(&self) {
+        for slot in 0..3 {
+            if let Some((pair, end)) = self.grant(slot) {
+                pair.1.depart(end as u32);
+            }
         }
     }
 
@@ -1763,6 +1771,11 @@ impl Ept {
         if !ram.permitted(entry, 1, EXEC) || (role == Role::Nic) != (dma_len > 0) {
             return None;
         }
+        for slot in 0..super::channel::REGION_PAGES {
+            if let Some(leaf) = OwnedPage::control(ram, role, slot) {
+                self.ram[0].0[super::channel::REGION_BASE / PAGE + slot].set(leaf);
+            }
+        }
         for direction in Direction::ALL {
             for slot in 0..direction.pages() {
                 if let Some(leaf) = OwnedPage::mailbox(ram, role, direction, slot) {
@@ -1861,7 +1874,7 @@ mod private_ethernet_tests {
         let link = |bank: &'static MailboxBank, tx: Direction| Stream::new(
             bank.guest_page(Role::Kernel, tx, 0).unwrap(),
             bank.guest_page(Role::Kernel, tx.reverse(), 0).unwrap(),
-        );
+        ).with_control(&bank.grant(matches!(tx, Direction::WebRequest) as usize).unwrap().0.1);
         let a = link(&A, Direction::Tx);
         let b = link(&B, Direction::Tx);
         let first = link(&CLIENT, Direction::Tx);
@@ -1884,6 +1897,7 @@ mod private_ethernet_tests {
         let mut byte = [0];
         assert_eq!(a.read(&mut byte, false), Ok(1));
         assert_eq!(&byte, b"A");
+        a.write(b"discard").unwrap();
         A.close_ethernet();
         assert_eq!(first.read(&mut byte, false), Ok(0));
         assert_eq!(b.read(&mut byte, false), Ok(1));
@@ -1960,9 +1974,9 @@ mod private_ethernet_tests {
         assert_eq!(input, long);
         assert!(a.send(&short));
         B.close_ethernet();
-        assert_eq!(a.peer.writer_closed.load(Relaxed), 1);
-        assert_eq!(b.peer.writer_closed.load(Relaxed), 0);
-        assert_eq!(c.peer.writer_closed.load(Relaxed), 0);
+        assert!(!FIRST.1.pair_live());
+        assert!(SECOND.1.pair_live());
+        assert_eq!(a.peer.writer_closed.load(Relaxed), 0);
     }
 }
 
