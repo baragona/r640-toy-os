@@ -329,6 +329,12 @@ pub fn strip_current_directory(mut path: &[u8]) -> &[u8] {
     path
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum WorkingDirectory {
+    Image(&'static [u8]),
+    Temporary(usize),
+}
+
 pub struct Files {
     packages: Option<&'static crate::link::channel::PackageSlots>,
     image: ImageDirectory,
@@ -342,7 +348,7 @@ pub struct Files {
     blocks: temporary_file::Blocks<BACKING_BLOCKS>,
     // umask affects the mode returned by stat. It never authorizes file access.
     masks: [u32; PROCESS_TABLES],
-    directories: [&'static [u8]; PROCESS_TABLES],
+    directories: [WorkingDirectory; PROCESS_TABLES],
     pid: [u8; 32],
     pid_len: usize,
     databases: FileBacking<[DatabaseFile; 2]>,
@@ -414,7 +420,7 @@ impl Files {
             pipes: [const { named_pipe::NamedPipe::new() }; NAMED_PIPES],
             temporary: [const { temporary_file::TemporaryFile::empty() }; TEMP_FILES],
             masks: [0o022; PROCESS_TABLES],
-            directories: [image.cwd; PROCESS_TABLES],
+            directories: [WorkingDirectory::Image(image.cwd); PROCESS_TABLES],
             pid: [0; 32],
             pid_len: 0,
             db_lengths: [None; 2],
@@ -438,11 +444,28 @@ impl Files {
         self.process = process;
         Some(())
     }
-    pub fn directory(&self) -> &'static [u8] {
-        self.directories[self.process]
+    fn directory_path(&self, dir: WorkingDirectory) -> &[u8] {
+        match dir {
+            WorkingDirectory::Image(path) => path,
+            WorkingDirectory::Temporary(i) => {
+                let d = &self.temporary_directories[i];
+                &d.name[..d.length]
+            }
+        }
     }
 
-    fn directory_named(&self, path: &[u8]) -> Result<&'static [u8], i64> {
+    pub fn directory(&self) -> &[u8] {
+        self.directory_path(self.directories[self.process])
+    }
+
+    fn directory_named(&self, path: &[u8]) -> Result<WorkingDirectory, i64> {
+        if let Some(i) = self.temporary_directories.iter().position(|d| d.matches(path)) {
+            return Ok(WorkingDirectory::Temporary(i));
+        }
+        self.image_directory(path).map(WorkingDirectory::Image)
+    }
+
+    fn image_directory(&self, path: &[u8]) -> Result<&'static [u8], i64> {
         if let Some(root) = extra_mount() {
             // A declared mount also supplies its directory ancestors in a sparse image.
             if path == root || root.strip_prefix(path).is_some_and(|rest| rest.starts_with(b"/")) {
@@ -469,14 +492,18 @@ impl Files {
     // Resolve components in order so missing/.. cannot bypass directory lookup.
     pub fn change_directory(&mut self, path: &[u8]) -> i64 {
         if path.is_empty() { return -2; }
-        let mut dir = if path.starts_with(b"/") { b"/".as_slice() } else { self.directory() };
+        let mut cwd = if path.starts_with(b"/") { WorkingDirectory::Image(b"/") } else { self.directories[self.process] };
         let mut scratch = [0; 256];
         for name in path.split(|&byte| byte == b'/') {
+            let dir = self.directory_path(cwd);
             match name {
                 b"" | b"." => (),
                 b".." => {
                     let slash = dir.iter().rposition(|&b| b == b'/').unwrap_or(0);
-                    dir = &dir[..slash.max(1)];
+                    cwd = match self.directory_named(&dir[..slash.max(1)]) {
+                        Ok(parent) => parent,
+                        Err(e) => return e,
+                    };
                 }
                 _ => {
                     let prefix = if dir == b"/" { 0 } else { dir.len() };
@@ -485,14 +512,14 @@ impl Files {
                     scratch[..prefix].copy_from_slice(&dir[..prefix]);
                     scratch[prefix] = b'/';
                     scratch[prefix + 1..end].copy_from_slice(name);
-                    dir = match self.directory_named(&scratch[..end]) {
+                    cwd = match self.directory_named(&scratch[..end]) {
                         Ok(dir) => dir,
                         Err(e) => return e,
                     };
                 }
             }
         }
-        self.directories[self.process] = dir;
+        self.directories[self.process] = cwd;
         0
     }
 
@@ -1154,7 +1181,7 @@ impl Files {
         self.select_process(process)?;
         self.drop_process_files();
         self.masks[process] = 0o022;
-        self.directories[process] = self.image.cwd;
+        self.directories[process] = WorkingDirectory::Image(self.image.cwd);
         Some(())
     }
     fn release_process_locks(&mut self, process: usize) {
@@ -1217,6 +1244,8 @@ impl Files {
             || self.temporary.iter().any(|f| below(f.name(), path))
             || events.named_paths().any(|(_, child)| below(child, path))
             || self.packaged_child(path).is_some() { return -39; }
+        // A cwd pins its slot so reuse cannot redirect a process to a new directory.
+        if self.directories.contains(&WorkingDirectory::Temporary(index)) { return -16; }
         self.temporary_directories[index].length = 0;
         0
     }
@@ -1902,6 +1931,25 @@ fn service_restart_restores_the_image_working_directory() {
     assert_eq!(files.change_directory(b"/www"), 0);
     files.reset_process(0).unwrap();
     assert_eq!(files.directory(), cwd);
+}
+
+#[test]
+fn child_inherits_temporary_directory_and_pins_its_slot() {
+    let mut files = Files::new();
+    let events = crate::events::Events::new();
+    let path = b"/tmp/project";
+    assert_eq!(files.mkdir(path, 0o700), 0);
+    assert_eq!(files.change_directory(path), 0);
+    files.inherit(Fork::new(0, 1).unwrap());
+    assert_eq!(files.change_directory(b".."), 0);
+    assert_eq!(files.directory(), b"/tmp");
+    assert_eq!(files.remove_directory(path, &events), -16);
+    files.select_process(1).unwrap();
+    assert_eq!(files.directory(), path);
+    assert_eq!(files.change_directory(b"missing/.."), -2);
+    assert_eq!(files.directory(), path);
+    files.reset_process(1).unwrap();
+    assert_eq!(files.remove_directory(path, &events), 0);
 }
 
 #[test]
