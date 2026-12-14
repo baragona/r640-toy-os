@@ -542,6 +542,34 @@ pub enum Direction {
     SocketCall,
     SocketReturn,
 }
+// Each physical mailbox in a bank occupies one aligned EPT page. A
+// monitor-written request is the only direction without a guest writer.
+const _: () = {
+    assert!(BASE % 4096 == 0 && REGION_BASE == BASE + MAILBOX_COUNT * 4096);
+    assert!(core::mem::align_of::<Page>() == 4096);
+    let mut assigned = [false; MAILBOX_COUNT];
+    let mut i = 0;
+    while i < Direction::ALL.len() {
+        let d = Direction::ALL[i];
+        assert!(d.guest_writer().is_none() == matches!(d, Direction::SocketCall));
+        assert!(d.reverse().reverse() as usize == d as usize);
+        assert!(d.reverse().pages() == d.pages());
+        let mut slot = 0;
+        while slot < d.pages() {
+            let index = d.index() + slot;
+            assert!(!assigned[index]);
+            assigned[index] = true;
+            slot += 1;
+        }
+        i += 1;
+    }
+    let mut page = 0;
+    while page < MAILBOX_COUNT {
+        assert!(assigned[page]);
+        page += 1;
+    }
+};
+
 impl Direction {
     pub const ALL: [Self; 8] = [
         Self::Rx,

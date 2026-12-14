@@ -1819,13 +1819,19 @@ impl Ept {
         }
         for slot in 0..super::channel::REGION_PAGES {
             if let Some(leaf) = OwnedPage::control(ram, role, slot) {
-                self.ram[0].0[super::channel::REGION_BASE / PAGE + slot].set(leaf);
+                let entry = &self.ram[0].0[super::channel::REGION_BASE / PAGE + slot];
+                entry.set(leaf);
+                debug_assert_eq!(entry.get().bits() & 7, Perms::Read as u64);
             }
         }
         for direction in Direction::ALL {
             for slot in 0..direction.pages() {
                 if let Some(leaf) = OwnedPage::mailbox(ram, role, direction, slot) {
-                    self.ram[0].0[direction.address() / PAGE + slot].set(leaf);
+                    let entry = &self.ram[0].0[direction.address() / PAGE + slot];
+                    entry.set(leaf);
+                    let writer = direction.guest_writer() == Some(role);
+                    debug_assert_eq!(entry.get().bits() & 7,
+                        if writer { Perms::Write } else { Perms::Read } as u64);
                 }
             }
         }
