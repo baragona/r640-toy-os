@@ -1598,7 +1598,7 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
 
 #[test]
 fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
-    if !matches!(env!("LINUX_MODE"), "python-web" | "python-prefork") { return; }
+    if !matches!(env!("LINUX_MODE"), "python-web" | "python-prefork" | "container") { return; }
     static SOURCE_BANK: memory::LinuxPages = memory::LinuxPages::new();
     static TARGET_BANK: memory::LinuxPages = memory::LinuxPages::new();
     static SOURCE: Ram = Ram::with_linux_pages(&SOURCE_BANK);
@@ -1611,8 +1611,15 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     let code = SOURCE.map_file(&[0xc3], 0, 0, PAGE, 5, false).unwrap();
     let data = SOURCE.map_anonymous(PAGE, 3).unwrap();
     assert!(SOURCE.write(data, b"parent"));
+    // A reused child may still have an executable alias where the parent has data.
+    assert_eq!(TARGET.map_anonymous(PAGE, 3).unwrap(), code);
+    let stale = TARGET.map_file(&[0xc3], 0, 0, PAGE, 5, false).unwrap();
+    assert_eq!(stale, data);
+    assert_eq!(child.permissions(data + memory::LINUX_END), 5);
     assert!(SOURCE.copy_process_image(&SOURCE).is_none());
     SOURCE.copy_process_image(&TARGET).unwrap();
+    assert_eq!(child.permissions(data + memory::LINUX_END), 0);
+    assert_eq!(child.permissions(data), 3);
     let mut bytes = [0; 6];
     assert!(TARGET.read(data, &mut bytes));
     assert_eq!(&bytes, b"parent");

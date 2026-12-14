@@ -400,6 +400,16 @@ impl FileViews {
         }
     }
 
+    fn inherit(&self, child: &Ram, page: usize, execute: bool) -> Option<()> {
+        // Most of the heap has no executable alias in either process. Avoid
+        // resolving (and locking) its backing bank just to store EMPTY again.
+        if !execute && self.exec[page / STACK_TOP].0[page % STACK_TOP / PAGE].get() == EptLeaf::EMPTY {
+            return Some(());
+        }
+        self.protect(page, OwnedPage::ram(child, page)?, execute);
+        Some(())
+    }
+
     fn protect(&self, page: usize, physical: OwnedPage, execute: bool) -> bool {
         let bank = page / STACK_TOP;
         let slot = page % STACK_TOP / PAGE;
@@ -814,8 +824,11 @@ impl Ram {
     /// On failure the caller must keep the destination inactive.
     pub(super) fn copy_process_image(&self, child: &Self) -> Option<()> {
         let floor = self.4.load(Relaxed);
+        let end = self.heap_end();
+        let source_bank = self.high()?;
+        let child_bank = child.high()?;
         if !self.same_container_resources(child) || NODE || self.low_elf() != child.low_elf() || floor < HIGH_BASE || floor != child.4.load(Relaxed)
-            || self.heap_end() != child.heap_end() || core::ptr::eq(self.high()?, child.high()?) {
+            || end != child.heap_end() || core::ptr::eq(source_bank, child_bank) {
             return None;
         }
         let child_views = child.file_views();
@@ -839,8 +852,8 @@ impl Ram {
                 5 => GuestPage::Read,
                 _ => return None,
             };
-            if addr >= floor && addr < self.heap_end() {
-                if let Some(views) = child_views { views.protect(addr, OwnedPage::ram(child, addr)?, file_exec); }
+            if addr >= floor && addr < end {
+                if let Some(views) = child_views { views.inherit(child, addr, file_exec)?; }
             }
             // PROT_NONE mappings still contain data visible after mprotect.
             if flags != 0 {
@@ -848,7 +861,7 @@ impl Ram {
             }
             child.word(guest_pte_address(addr), pte.encode(addr));
             child.1[index].store(flags, Relaxed);
-            child.high()?.5.set(index, self.high()?.5.get(index));
+            child_bank.5.set(index, source_bank.5.get(index));
         }
         // Both private CR3s use the same guest-physical directory layout.
         for n in 0..shim_paging::DIRECTORY_PAGES {
