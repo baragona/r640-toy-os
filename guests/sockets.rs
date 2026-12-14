@@ -1286,10 +1286,12 @@ impl<'a> Sockets<'a> {
                     n as i64
                 }
             }
+            POLL if body.is_empty() || body.len() % POLLFD_BYTES != 0 => -22,
             POLL => {
-                let count = if b == u64::MAX { 1 } else { 2 };
+                let count = body.len() / POLLFD_BYTES;
                 let mut hits = 0;
-                for (i, spec) in [fd, b].into_iter().take(count).enumerate() {
+                for (i, entry) in body.as_chunks::<POLLFD_BYTES>().0.iter().enumerate() {
+                    let spec = u64::from_le_bytes(*entry);
                     let target = spec as i32;
                     let requested = (spec >> 32) as u16;
                     let state = if target < 0 {

@@ -34,6 +34,10 @@ impl Random {
     }
 }
 
+fn poll_one(service: &mut sockets::Sockets, slot: usize, fd: u64, events: u64) -> (i64, Vec<u8>) {
+    request(service, slot, [abi::POLL, u64::MAX, u64::MAX, 0], &(fd | (events << 32)).to_le_bytes())
+}
+
 fn request(
     service: &mut sockets::Sockets,
     slot: usize,
@@ -469,7 +473,7 @@ fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets, slot: usize) 
     worker.vfork_generation.store(65536, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, slot, [CLOSE, writer, 0, 0], &[]).0, 0);
     let waiter = Endpoint { outbound: Direction::SocketCall, own: worker, peer: &link::SOCKET_RETURN[slot] };
-    assert!(waiter.send(&[POLL, reader | (1 << 32), u64::MAX, u64::MAX].map(u64::to_le_bytes).concat()));
+    assert!(waiter.send(&[POLL, u64::MAX, u64::MAX, u64::MAX, reader | (1 << 32)].map(u64::to_le_bytes).concat()));
     let mut frame = [0; link::channel::FRAME_CAPACITY];
     let mut reply = [0; 10];
     poll_mailboxes(service, &mut frame);
@@ -871,14 +875,13 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     // without returning EAGAIN or exposing the previous stream's EOF.
     let pending = request(service, 0, [SOCKET, 2, 0x801, 6], &[]).0 as u64;
     let connect = [CONNECT, pending, 0, 16];
-    let writable = [POLL, pending | (4 << 32), u64::MAX, 0];
     assert_eq!(request(service, 0, connect, &address).0, -115);
     assert_eq!(request(service, 0, connect, &address).0, -114);
-    assert_eq!(request(service, 0, writable, &[]).0, 0);
+    assert_eq!(poll_one(service, 0, pending, 4).0, 0);
     assert_eq!(request(service, 0, [WRITE, pending, 0, 1], b"x").0, -11);
     peer.release();
     peer.rearm();
-    assert_eq!(request(service, 0, writable, &[]), (1, 4u16.to_le_bytes().to_vec()));
+    assert_eq!(poll_one(service, 0, pending, 4), (1, 4u16.to_le_bytes().to_vec()));
     assert_eq!(request(service, 0, [GETSOCKOPT, pending, 1, 4], &4u32.to_le_bytes()), (0, vec![0; 4]));
     assert!(peer.accept());
     assert_eq!(request(service, 0, [WRITE, pending, 0, 1], b"y").0, 1);
@@ -891,7 +894,7 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
         assert_eq!(request(service, 0, connect, &address).0, -115);
         if !cancel {
             peer.set_listening(false);
-            assert_eq!(request(service, 0, writable, &[]), (1, 24u16.to_le_bytes().to_vec()));
+            assert_eq!(poll_one(service, 0, pending, 4), (1, 24u16.to_le_bytes().to_vec()));
             assert_eq!(request(service, 0, [GETSOCKOPT, pending, 1, 4], &4u32.to_le_bytes()), (0, 111i32.to_le_bytes().to_vec()));
         }
         assert_eq!(request(service, 0, [CLOSE, pending, 0, 0], &[]).0, 0);
@@ -975,12 +978,11 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
         let peer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
         assert_eq!(request(service, 2, [abi::DUP2, end, 3, 0], &[]).0, 3);
         let select = [abi::SELECT, 1 << 3, 0, 0];
-        let poll = [abi::POLL, (1 << 32) | 3, u64::MAX, 0];
         assert_eq!(request(service, 2, select, &[]).0, 0);
-        assert_eq!(request(service, 2, poll, &[]).0, 0);
+        assert_eq!(poll_one(service, 2, 3, 1).0, 0);
         assert_eq!(request(service, 2, [abi::WRITE, peer, 0, 1], b"x").0, 1);
         assert_eq!(request(service, 2, select, &[]).0, 1);
-        assert_eq!(request(service, 2, poll, &[]).0, 1);
+        assert_eq!(poll_one(service, 2, 3, 1).0, 1);
         // The real WSGI loader waits on its owner pipe and Unix listener. During
         // concurrent Passenger startup the listener can occupy the upper fd word.
         // Smaller container builds have fewer than 64 descriptors. Exercise
@@ -1069,13 +1071,12 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     assert_eq!(&out[54..57], b"xyz");
     let dial = request(service, 0, [abi::SOCKET, 2, 0x801, 6], &[]).0 as u64;
     assert_eq!(dial, 6);
-    let poll = |fd: u64, events: u64| [abi::POLL, fd | (events << 32), u64::MAX, 0];
-    assert_eq!(request(service, 0, poll(stream, 1), &[]), (0, 0u16.to_le_bytes().to_vec()));
+    assert_eq!(poll_one(service, 0, stream, 1), (0, 0u16.to_le_bytes().to_vec()));
     assert_eq!(
         request(service, 0, [abi::CONNECT, dial, 0, 0], &address).0,
         -115
     );
-    assert_eq!(request(service, 0, poll(dial, 4), &[]), (1, 4u16.to_le_bytes().to_vec()));
+    assert_eq!(poll_one(service, 0, dial, 4), (1, 4u16.to_le_bytes().to_vec()));
     assert_eq!(request(service, 0, [abi::CONNECT, dial, 0, 0], &address).0, 0);
     assert_eq!(request(service, 0, [abi::CONNECT, dial, 0, 0], &address).0, -106);
     let local = request(service, 0, [abi::ACCEPT, fd, 0, 0x800], &[]).0;
@@ -1148,6 +1149,10 @@ fn socket_packets_and_ethernet_frames() {
     for count in [0, u32::MAX as u64] {
         assert_eq!(request(&mut service, 0, [abi::EPOLL_PWAIT, a, count, 0], &[]).0, -22);
     }
+    let poll = [abi::POLL, u64::MAX, u64::MAX, 0];
+    let records = [u64::MAX, 0x7fff_ffff, a | (4 << 32)].map(u64::to_le_bytes).concat();
+    assert_eq!(request(&mut service, 0, poll, &records[..23]).0, -22);
+    assert_eq!(request(&mut service, 0, poll, &records), (2, vec![0, 0, 32, 0, 4, 0]));
     // Rejected flags must neither enqueue data nor consume a queued packet.
     assert_eq!(request(&mut service, 0, [abi::SENDMSG, a, abi::MSG_PEEK, 1], b"x").0, -95);
     assert_eq!(request(&mut service, 0, [abi::WRITE, a, abi::MSG_MORE, 1], b"x").0, -38);

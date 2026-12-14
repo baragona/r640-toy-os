@@ -602,7 +602,7 @@ impl Process {
                     true
                 }
                 Reply::Poll { dst, count, .. } => {
-                    if data.len() != count * 2 || !ram.user_range(dst, count * 8, true) {
+                    if data.len() != count * 2 || !ram.user_range(dst, count * POLLFD_BYTES, true) {
                         return true;
                     }
                     let ready = data
@@ -614,7 +614,7 @@ impl Process {
                         return true;
                     }
                     for (index, mask) in data.chunks_exact(2).enumerate() {
-                        ram.write(dst + index * 8 + 6, mask);
+                        ram.write(dst + index * POLLFD_BYTES + 6, mask);
                     }
                     true
                 }
@@ -865,9 +865,9 @@ impl Process {
                     }
                     Some(u64::from_ne_bytes(bytes))
                 } else { None };
-                if !(1..=2).contains(&b) {
+                if b == 0 || b > (LIMIT / POLLFD_BYTES) as u64 {
                     Some(22)
-                } else if !ram.user_range(a as usize, b as usize * 8, true) {
+                } else if !ram.user_range(a as usize, b as usize * POLLFD_BYTES, true) {
                     Some(14)
                 } else {
                     args = [
@@ -885,10 +885,10 @@ impl Process {
                             now_ms().saturating_add(c as u32 as u64)
                         },
                     ];
-                    for index in 0..b as usize {
-                        let mut bytes = [0; 8];
-                        ram.read(a as usize + 8 * index, &mut bytes[..6]);
-                        args[index + 1] = u64::from_ne_bytes(bytes);
+                    size += b as usize * POLLFD_BYTES;
+                    for (i, entry) in packet[HEADER..size].chunks_exact_mut(POLLFD_BYTES).enumerate() {
+                        // revents is output-only. Never forward its previous contents.
+                        ram.read(a as usize + i * POLLFD_BYTES, &mut entry[..6]);
                     }
                     expected = Reply::Poll {
                         mask,
@@ -1697,6 +1697,36 @@ mod tests {
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             assert_eq!(regs[0] as i64, -14);
         }
+        // A subprocess may poll all three standard streams in one call.
+        for count in [3, LIMIT / POLLFD_BYTES, LIMIT / POLLFD_BYTES + 1] {
+            let mut regs = [0; 15];
+            regs[0] = POLL;
+            regs[5] = dst as u64;
+            regs[4] = count as u64;
+            let bytes = count * POLLFD_BYTES;
+            assert!(MAPPED.write(dst, &vec![0xaa; bytes]));
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            if bytes > LIMIT {
+                assert_eq!(regs[0] as i64, -22);
+                assert!(process.pending.is_none());
+                continue;
+            }
+            let mut wire = vec![0; HEADER + bytes];
+            assert_eq!(kernel.receive(&mut wire), Received::Message(wire.len()));
+            assert!(wire[HEADER..].chunks_exact(8).all(|v| v[..6] == [0xaa; 6] && v[6..] == [0; 2]));
+            let mut reply = vec![0; 8 + 2 * count];
+            reply[0] = 1;
+            reply[8 + 2 * (count - 1)] = 4;
+            assert!(kernel.send(&reply));
+            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert_eq!(regs[0], 1);
+            let mut result = vec![0; bytes];
+            assert!(MAPPED.read(dst, &mut result));
+            for (index, record) in result.chunks_exact(8).enumerate() {
+                assert_eq!(record[..6], [0xaa; 6]);
+                assert_eq!(record[6..], [if index + 1 == count { 4 } else { 0 }, 0]);
+            }
+        }
         let mask_addr = dst + 16;
         assert!(MAPPED.write(mask_addr, &1u64.to_ne_bytes()));
         assert!(MAPPED.write(MAPPED.signal_mask_slot(1), &2u64.to_ne_bytes()));
@@ -1721,7 +1751,8 @@ mod tests {
             assert_eq!(process.call_for_thread(&MAPPED, &mut regs, 2), Some(true));
             assert!(MAPPED.write(mask_addr, &7u64.to_ne_bytes()));
             assert_eq!(process.poll_mask(), Some(1));
-            assert_eq!(kernel.receive(&mut [0; HEADER]), Received::Message(HEADER));
+            let mut poll = [0; HEADER + POLLFD_BYTES];
+            assert_eq!(kernel.receive(&mut poll), Received::Message(poll.len()));
             if interrupted {
                 process.interrupt_wait();
                 assert!(kernel.call_cancelled());
@@ -1790,7 +1821,7 @@ mod tests {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
-                        Received::Message(HEADER + match nr { 49 => 16, 280 => 32, 285 => 4, _ => 0 })
+                        Received::Message(HEADER + match nr { 49 => 16, 271 => POLLFD_BYTES, 280 => 32, 285 => 4, _ => 0 })
                     );
                     assert_eq!(
                         word(&wire, 0),

@@ -22,6 +22,8 @@ pub const FIOASYNC: u64 = 0x5452;
 pub fn ioctl_reads_int(command: u64) -> bool { matches!(command, FIONBIO | FIOASYNC) }
 pub const F_SETOWN: u64 = 8;
 pub const F_GETOWN: u64 = 9;
+// pollfd records occupy the request body. Only revents returns, in order.
+pub const POLLFD_BYTES: usize = 8;
 pub const POLL: u64 = 7;
 pub const SETSOCKOPT: u64 = 54;
 pub const SOCKET: u64 = 41;
