@@ -24,7 +24,9 @@ impl EthernetPair {
 }
 #[derive(Clone, Copy)]
 pub enum EthernetEnd { First, Second }
+const COMMAND_SLOTS: usize = if super::channel::PEER_FORK { super::channel::BANK_WORKERS } else { 0 };
 pub struct MailboxBank {
+    pub(super) worker_commands: [super::lock::Lock<super::exec_arguments::CommandLine>; COMMAND_SLOTS],
     // Published once by the owning service before any client starts.
     file_data: super::lock::Lock<Option<&'static [AtomicU8]>>,
     ethernet: Option<(&'static EthernetPair, EthernetEnd)>,
@@ -69,7 +71,15 @@ impl MailboxBank {
         } else { (None, None) }
     }
 
-    pub const fn new() -> Self { Self { file_data: super::lock::Lock::new(None), ethernet: None, loopback: None, second_stream: None, pages: [const { Mailbox::empty() }; MAILBOX_COUNT], clock_slots: AtomicUsize::new(0) } }
+    pub const fn new() -> Self {
+        Self {
+            worker_commands: [const { super::lock::Lock::new(super::exec_arguments::CommandLine::new()) }; COMMAND_SLOTS],
+            file_data: super::lock::Lock::new(None),
+            ethernet: None, loopback: None, second_stream: None,
+            pages: [const { Mailbox::empty() }; MAILBOX_COUNT],
+            clock_slots: AtomicUsize::new(0),
+        }
+    }
 
     pub const fn with_ethernet(pair: &'static EthernetPair, end: EthernetEnd) -> Self {
         Self { ethernet: Some((pair, end)), ..Self::new() }
@@ -161,6 +171,16 @@ impl MailboxBank {
             slots &= slots - 1;
             if let Some(endpoint) = self.socket_endpoint(slot) { endpoint.socket_control().monotonic_ms.fetch_max(ms, Relaxed); }
         }
+    }
+
+    pub fn read_command(&self, pid: u32, offset: usize, out: &mut [u8]) -> Option<usize> {
+        use super::channel::{EXEC_GENERATION, worker_mailbox};
+        super::channel::command_index(pid)?;
+        self.worker_commands.iter().enumerate().find_map(|(worker, slot)| {
+            let generation = &self.socket_endpoint(worker_mailbox(worker))?.socket_control().fork_generation;
+            if generation.load(core::sync::atomic::Ordering::Acquire) != (pid | EXEC_GENERATION) { return None; }
+            slot.wait(|cmd| cmd.read(pid, offset, out))
+        })
     }
 
     pub fn socket_endpoint(&self, slot: usize) -> Option<super::channel::Endpoint<'_>> {

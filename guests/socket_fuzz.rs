@@ -631,6 +631,14 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     check_process_stat(service, b"/proc/206/stat", b"206 (app) R 102\n");
     let open = [OPENAT, (-100i64) as u64, 0, 0];
     assert_eq!(request(service, 0, open, b"/proc/101/stat").0, -2);
+    if link::channel::PEER_FORK {
+        let cmd = b"/proc/206/cmdline";
+        assert_eq!(request(service, 0, open, cmd).0, -2);
+        link::SOCKET_CALL[utility].fork_generation.store(206 | link::channel::EXEC_GENERATION, std::sync::atomic::Ordering::Release);
+        let fd = u64::try_from(request(service, 0, open, cmd).0).unwrap();
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        assert_eq!(request(service, 0, [OPENAT, open[1], 0, 1], cmd).0, -13);
+    }
     assert_eq!(request(service, 0, [OPENAT, open[1], 0, 1], b"/proc/206/stat").0, -30);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]), (1, b"u".to_vec()));
     link::SOCKET_CALL[utility].fork_generation.store(0, std::sync::atomic::Ordering::Release);

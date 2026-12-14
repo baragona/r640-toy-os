@@ -13,17 +13,23 @@ pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Opti
     let fd = if nr == 9 { e } else { a };
     let (index, pos) = slots.lookup(fd)?;
     let mut maps = [0u8; 1024];
-    let proc_maps = index == PROC_MAPS_INDEX;
+    let proc_file = index >= super::channel::CMDLINE_BASE;
     let offset = if nr == READ { pos as usize } else { d as usize };
-    let data = if proc_maps {
+    let data = if proc_file {
         if nr == 9 { return Some(Err(19)); }
         let cap = maps.len().min(c as usize);
-        let n = ram.read_file_mappings(offset, &mut maps[..cap]);
+        let n = if index == PROC_MAPS_INDEX {
+            ram.read_file_mappings(offset, &mut maps[..cap])
+        } else {
+            let pid = (index - super::channel::CMDLINE_BASE) as u32;
+            let Some(n) = ram.mailboxes().read_command(pid, offset, &mut maps[..cap]) else { return Some(Err(3)); };
+            n
+        };
         &maps[..n]
     } else { files.get(index)?.1 };
     Some(match nr {
         READ | PREAD => {
-            let bytes = if proc_maps { data } else { data.get(offset..).unwrap_or(&[]) };
+            let bytes = if proc_file { data } else { data.get(offset..).unwrap_or(&[]) };
             let n = bytes.len().min(c as usize);
             if !ram.user_range(b as usize, n, true) {
                 Err(14)

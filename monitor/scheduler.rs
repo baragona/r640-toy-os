@@ -248,6 +248,10 @@ fn publish_worker_termination(worker: usize, status: super::threads::Termination
         KILL_PID[worker].store(0, core::sync::atomic::Ordering::Release);
         let pid = RAM[ORIGINAL_VMS + worker].mailboxes().socket_endpoint(channel::worker_mailbox(channel::local_worker(worker)))?.socket_control().fork_generation
             .swap(0, core::sync::atomic::Ordering::AcqRel) & !channel::EXEC_GENERATION;
+        if channel::PEER_FORK {
+            RAM[ORIGINAL_VMS + worker].mailboxes().worker_commands.get(channel::local_worker(worker))?
+                .wait(|cmd| *cmd = exec_arguments::CommandLine::new());
+        }
         if group.worker_pid_at(worker) == Some(pid as i32) { group.worker_terminated(worker, status)?; }
         PROCESS_PARENTS[worker].store(0, core::sync::atomic::Ordering::Release);
         Some(())
@@ -1673,7 +1677,9 @@ fn step(
                         args.install(ram, ids).ok()?;
                         group.reset_exec_signal_stack();
                         let generation = &ram.mailboxes().socket_endpoint(mailbox)?.socket_control().fork_generation;
-                        if matches!(role, Role::Worker(_)) {
+                        if let Role::Worker(worker) = role {
+                            ram.mailboxes().worker_commands.get(channel::local_worker(worker))?
+                                .wait(|cmd| cmd.replace(ids as u32, args));
                             generation.store(ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
                         } else {
                             generation.fetch_add(1, core::sync::atomic::Ordering::Release);

@@ -609,6 +609,13 @@ impl Direction {
 // one-based manifest index and 32-bit read cursor together, so recycling a
 // descriptor also resets its offset. The monitor checks the manifest on use.
 pub const PROC_MAPS_INDEX: usize = u32::MAX as usize - 1;
+// Worker command lines reuse the package descriptor cursor. The monitor
+// resolves these synthetic indices only within the caller's mailbox bank.
+pub const CMDLINE_BASE: usize = 1 << 31;
+pub fn command_index(pid: u32) -> Option<usize> {
+    let index = CMDLINE_BASE + pid as usize;
+    (pid != 0 && index < PROC_MAPS_INDEX).then_some(index)
+}
 pub const RIGHTS_LIMIT: usize = 8;
 pub const PACKAGE_FD: u64 = 24;
 pub(crate) const PACKAGE_SLOTS: usize = 8;

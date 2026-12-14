@@ -1782,6 +1782,19 @@ impl<'a> Sockets<'a> {
                     None => -2,
                 }
             }
+            OPENAT if channel::PEER_FORK && body.starts_with(b"/proc/") && body.ends_with(b"/cmdline") => {
+                let index = body.strip_prefix(b"/proc/").and_then(|p| p.strip_suffix(b"/cmdline"))
+                    .and_then(|name| self.proc_table(process, name))
+                    .and_then(|table| self.worker_generations.iter().enumerate().find_map(|(worker, &generation)| {
+                        (channel::worker_table(worker) == table && generation & channel::EXEC_GENERATION != 0)
+                            .then_some(generation & !channel::EXEC_GENERATION)
+                    })).and_then(channel::command_index);
+                match index {
+                    None => -2,
+                    Some(_) if c & !(SOCK_CLOEXEC | 0x8000) != 0 => -13,
+                    Some(index) => packages.open(index as u64, c & SOCK_CLOEXEC != 0).map_or(-24, |fd| fd as i64),
+                }
+            }
             OPENAT => match process_maps_open(self.process_id(process), fd, body, c)
                 .or_else(|| self.files.package_open(fd, body, c)) {
                 Some(Ok(index)) => packages.open(index, c & SOCK_CLOEXEC != 0).map_or(-24, |fd| fd as i64),
@@ -1812,7 +1825,7 @@ impl<'a> Sockets<'a> {
                         status
                     }
                     Some((index, _)) if body.is_empty() && c == 0x1000 => {
-                        if index == crate::link::channel::PROC_MAPS_INDEX { crate::files::Files::process_maps_stat(out) }
+                        if index >= channel::CMDLINE_BASE { crate::files::Files::process_maps_stat(out) }
                         else { self.files.package_stat(index as u64, out) }
                     }
                     Some(_) => -22,

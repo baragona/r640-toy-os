@@ -33,6 +33,39 @@ pub fn read_exe_link(ram: &Ram, path: usize, dst: usize, capacity: usize, execut
 
 const STRINGS: usize = boot::INITIAL_SP + boot::STRING_OFFSET;
 
+// Keep at most one page of argv per worker, private to its service bank.
+// Follow the argument offsets: script interpreters can append arguments
+// physically after the environment, so the string arena is not an argv slice.
+pub(super) struct CommandLine {
+    bytes: [u8; super::memory::PAGE],
+    len: usize,
+    pid: u32,
+}
+impl CommandLine {
+    pub const fn new() -> Self { Self { bytes: [0; super::memory::PAGE], len: 0, pid: 0 } }
+
+    pub fn replace(&mut self, pid: u32, args: &Arguments) {
+        self.pid = pid;
+        self.len = 0;
+        for &offset in &args.offsets[..args.counts[0]] {
+            let tail = &args.strings[offset..args.used];
+            let Some(end) = tail.iter().position(|&b| b == 0) else { break; };
+            let n = (end + 1).min(self.bytes.len() - self.len);
+            self.bytes[self.len..self.len+n].copy_from_slice(&tail[..n]);
+            self.len += n;
+            if self.len == self.bytes.len() { break; }
+        }
+    }
+
+    pub fn read(&self, pid: u32, offset: usize, out: &mut [u8]) -> Option<usize> {
+        if pid != self.pid { return None; }
+        let rest = self.bytes[..self.len].get(offset..).unwrap_or_default();
+        let n = rest.len().min(out.len());
+        out[..n].copy_from_slice(&rest[..n]);
+        Some(n)
+    }
+}
+
 /// Copy every user pointer before replacing the old address space.
 pub struct Arguments {
     counts: [usize; 2],
@@ -380,4 +413,50 @@ fn script_exec_rejects_an_ungranted_interpreter_and_cycles() {
     assert_eq!(args.executable(&["/script"], &files, 0), Err(2));
     let cycle: [(&str, &[u8]); 1] = [("/script", b"#!/script\n")];
     assert_eq!(args.executable(&["/script"], &cycle, 0), Err(40));
+}
+
+#[test]
+fn worker_cmdline_uses_only_argv_and_follows_script_rewrites() {
+    use super::channel::{BANK_WORKERS, EXEC_GENERATION, worker_mailbox};
+    use super::memory::MailboxBank;
+    use core::sync::atomic::Ordering::Release;
+    if !super::channel::PEER_FORK || BANK_WORKERS == 0 { return; }
+    static BANK: MailboxBank = MailboxBank::new();
+    static OTHER: MailboxBank = MailboxBank::new();
+    let mut args = Arguments::new();
+    args.capture_image_launch(b"\x03\x01old\0\0last\0PRIVATE=value\0", b"/script").unwrap();
+    args.executable(&["/script", "/sh"], &[("/script", b"#!/sh -e\n"), ("/sh", b"\x7fELF")], 0).unwrap();
+    let generation = &BANK.socket_endpoint(worker_mailbox(0)).unwrap().socket_control().fork_generation;
+    BANK.worker_commands[0].wait(|cmd| cmd.replace(42, &args));
+    let mut out = [0xaa; 64];
+    assert_eq!(BANK.read_command(42, 0, &mut out), None);
+    generation.store(42 | EXEC_GENERATION, Release);
+    assert_eq!(OTHER.read_command(42, 0, &mut out), None);
+    let expected = b"/sh\0-e\0/script\0\0last\0";
+    assert_eq!(BANK.read_command(42, 0, &mut out), Some(expected.len()));
+    assert_eq!(&out[..expected.len()], expected);
+    assert_eq!(out[expected.len()], 0xaa);
+    assert_eq!(BANK.read_command(42, 4, &mut out[..2]), Some(2));
+    assert_eq!(&out[..2], b"-e");
+    assert_eq!(BANK.read_command(42, usize::MAX, &mut out), Some(0));
+    use super::memory::{Ept, LinuxPages, STACK_TOP, workload::FILES};
+    use super::channel::{Role, command_index};
+    use super::kernel_requests::READ;
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: Ram = Ram::with_test_bank(&HIGH, FILES, &BANK);
+    Ept::new().init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let slots = BANK.socket_endpoint(0).unwrap().peer.packages.table(0).unwrap();
+    let fd = slots.open(command_index(42).unwrap() as u64, false).unwrap();
+    let dst = STACK_TOP - 64;
+    let read = |n| super::package::syscall(&RAM, &slots, READ, [fd, dst as u64, n, 0, 0, 0]);
+    assert_eq!(read(4), Some(Ok(4)));
+    assert_eq!(read(64), Some(Ok(expected.len() - 4)));
+    assert!(RAM.read(dst, &mut out[..expected.len()-4]));
+    assert_eq!(&out[..expected.len()-4], &expected[4..]);
+    assert_eq!(read(64), Some(Ok(0)));
+    generation.store(0, Release);
+    assert_eq!(read(64), Some(Err(3)));
+    assert_eq!(BANK.read_command(42, 0, &mut out), None);
+    generation.store(43 | EXEC_GENERATION, Release);
+    assert_eq!(BANK.read_command(43, 0, &mut out), None);
 }
