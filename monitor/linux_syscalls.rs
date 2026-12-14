@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 const DUP3: u64 = 292;
-const MSG_NOSIGNAL: u64 = 0x4000;
-const MSG_MORE: u64 = 0x8000;
 const MAP_FIXED: u64 = 0x10;
 // Linux ignores this historical loader flag on both private file and anonymous maps.
 pub(super) const MAP_DENYWRITE: u64 = 0x800;
@@ -178,6 +176,32 @@ pub(super) fn task_call(ram: &Ram, g: &[u64; 15]) -> Result<(u64, [u64; 6]), i32
     }
 }
 
+// File-backed mappings have already gone through package::syscall.
+fn anonymous_mapping(ram: &Ram, addr: usize, len: usize, prot: u64, flags: u64) -> Result<usize, i32> {
+    const PRIVATE_ANON: u64 = 0x22;
+    const SHARED_ANON: u64 = 0x21;
+    const MAP_NORESERVE: u64 = 0x4000;
+    const MAP_STACK: u64 = 0x20000;
+    if flags == SHARED_ANON { return ram.map_shared(len, prot); }
+    if flags & !(MAP_NORESERVE | MAP_STACK | MAP_FIXED | MAP_DENYWRITE) != PRIVATE_ANON {
+        return Err(22);
+    }
+    // V8 reserves its sparse code range separately from the heap.
+    if super::memory::NODE && prot == 0 && flags == (PRIVATE_ANON | MAP_NORESERVE) && len >= 512 << 20 {
+        return ram.reserve_code_range(len);
+    }
+    if addr == 0 && len == super::memory::PAGE && prot == 7 && flags == PRIVATE_ANON {
+        return ram.stage_callback();
+    }
+    if !matches!(prot, 0 | 1 | 3) { return Err(22); }
+    if flags & MAP_FIXED != 0 { return ram.replace_anonymous(addr, len, prot as u8); }
+    match ram.map_anonymous(len, prot as u8) {
+        // A PROT_NONE reservation needs no physical pages.
+        Err(12) if prot == 0 => ram.reserve_address_space(addr, len),
+        result => result,
+    }
+}
+
 fn canonical_call(gpr: &[u64; 15], op: u64, layout: Arguments) -> (u64, u64, u64, u64, u64) {
     use Arguments::*;
     const AT_FDCWD: u64 = -100i64 as u64;
@@ -187,8 +211,7 @@ fn canonical_call(gpr: &[u64; 15], op: u64, layout: Arguments) -> (u64, u64, u64
         Direct => (op, a, b, c, d),
         Three => (op, a, b, c, 0),
         ConnectedIo => {
-            let flags = MSG_DONTWAIT | if op == WRITE { MSG_NOSIGNAL } else { MSG_PEEK };
-            if gpr[7] == 0 && gpr[8] == 0 && d & !flags == 0 { (op, a, b, c, d) }
+            if gpr[7] == 0 && gpr[8] == 0 { (op, a, b, c, d) }
             else { (nr, a, b, c, d) }
         }
         EpollSize => (op, 0, a, 1, 0), // legacy size hint present
@@ -653,38 +676,6 @@ impl Process {
                     .map_or(0, |e| (-i64::from(e)) as u64);
                 return Some(true);
             }
-            // V8 reserves a sparse virtual code range separately from its heap.
-            9 if super::memory::NODE
-                && c == 0
-                && gpr[9] == 0x4022
-                && gpr[7] as i32 == -1
-                && gpr[8] == 0
-                && b >= 512 << 20 =>
-            {
-                gpr[0] = ram
-                    .reserve_code_range(b as usize)
-                    .map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
-                return Some(true);
-            }
-            10 | 11
-                if super::memory::NODE
-                    && (super::jit::BASE..super::jit::BASE + super::jit::MAX_RESERVATION)
-                        .contains(&(a as usize)) =>
-            {
-                // A request with PROT_EXEC only stages code. No syscall can publish it.
-                let result = if nr == 11 {
-                    ram.release_code_range(a as usize, b as usize)
-                } else {
-                    ram.prepare_code(a as usize, b as usize, c)
-                };
-                gpr[0] = result.err().map_or(0, |e| (-i64::from(e)) as u64);
-                return Some(true);
-            }
-            9 if a == 0 && b == super::memory::PAGE as u64 && c == 7 && gpr[9] == 0x22
-                && gpr[7] as i32 == -1 && gpr[8] == 0 => {
-                gpr[0] = ram.stage_callback().map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
-                return Some(true);
-            }
             MAP_TMPFS if super::channel::FILE_PAGES != 0 && a == 0 && b != 0
                 && b <= (super::channel::FILE_PAGES * super::memory::PAGE) as u64
                 && matches!(c, 1 | 3) && gpr[9] == 1 && gpr[8] == 0 => {
@@ -692,55 +683,27 @@ impl Process {
                 expected = Reply::MapFile { len: b as usize, prot: c as u8 };
                 None
             }
-            9 if gpr[9] == 0x21 && gpr[7] as i32 == -1 && gpr[8] == 0 => {
-                gpr[0] = ram.map_shared(b as usize, c).map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
-                return Some(true);
-            }
-            9 if !matches!(c, 0 | 1 | 3)
-                || gpr[9] & !(0x24000 | MAP_FIXED | MAP_DENYWRITE) != 0x22
-                || gpr[7] as i32 != -1
-                || gpr[8] != 0 =>
-            {
-                Some(22)
-            }
-            9 if gpr[9] & MAP_FIXED != 0 => {
-                gpr[0] = ram.replace_anonymous(a as usize, b as usize, c as u8)
+            9 if gpr[7] as i32 != -1 || gpr[8] != 0 => Some(22),
+            9 => {
+                gpr[0] = anonymous_mapping(ram, a as usize, b as usize, c, gpr[9])
                     .map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
                 return Some(true);
             }
-            9 => {
-                // A PROT_NONE reservation needs no physical pages. A fragmented
-                // or smaller heap can still satisfy it in sparse address space.
-                let mapping = match ram.map_anonymous(b as usize, c as u8) {
-                    Err(12) if c == 0 => ram.reserve_address_space(a as usize, b as usize),
-                    result => result,
+            10 | 11 => {
+                let (addr, len) = (a as usize, b as usize);
+                let code = super::memory::NODE
+                    && (super::jit::BASE..super::jit::BASE + super::jit::MAX_RESERVATION).contains(&addr);
+                let result = match (nr, code, c) {
+                    (11, true, _) => ram.release_code_range(addr, len),
+                    // Staging code cannot publish an executable mapping.
+                    (_, true, _) => ram.prepare_code(addr, len, c),
+                    (11, false, _) => ram.change_anonymous(addr, len, None),
+                    (_, false, 1) => ram.change_anonymous(addr, len, Some(1))
+                        .or_else(|_| ram.read_only(addr, len)),
+                    (_, false, 0 | 3 | 5 | 7) => ram.change_anonymous(addr, len, Some(c as u8)),
+                    _ => Err(22),
                 };
-                gpr[0] = mapping.map_or_else(|e| (-i64::from(e)) as u64, |p| p as u64);
-                return Some(true);
-            }
-            10 if matches!(c, 0 | 3 | 5 | 7) => {
-                match ram.change_anonymous(a as usize, b as usize, Some(c as u8)) {
-                    Ok(()) => {
-                        gpr[0] = 0;
-                        return Some(true);
-                    }
-                    Err(e) => Some(e),
-                }
-            }
-            10 if c != 1 => Some(22),
-            11 => match ram.change_anonymous(a as usize, b as usize, None) {
-                Ok(()) => {
-                    gpr[0] = 0;
-                    return Some(true);
-                }
-                Err(e) => Some(e),
-            },
-            10 => {
-                gpr[0] = ram
-                    .change_anonymous(a as usize, b as usize, Some(1))
-                    .or_else(|_| ram.read_only(a as usize, b as usize))
-                    .err()
-                    .map_or(0, |errno| (-i64::from(errno)) as u64);
+                gpr[0] = result.err().map_or(0, |e| (-i64::from(e)) as u64);
                 return Some(true);
             }
             GETCWD => {
@@ -969,8 +932,6 @@ impl Process {
                 let mut rights_len = 0;
                 let vectors = (|| {
                     if !message { return Ok((b as usize, c as usize)); }
-                    let allowed = if receive { MSG_DONTWAIT | MSG_CMSG_CLOEXEC } else { MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE };
-                    if c & !allowed != 0 { return Err(95); }
                     let mut header = [0; 56];
                     if !ram.user_range(b as usize, header.len(), receive) || !ram.read(b as usize, &mut header) {
                         return Err(14);
@@ -992,14 +953,13 @@ impl Process {
                     Err(errno) => Some(errno),
                     Ok((dst, capacity)) => {
                         let (op, flags) = match nr {
-                            RECVMSG => (RECVMSG, c | ((control.1 as u64) << 32)),
-                            SENDMSG if rights_len != 0 => {
+                            RECVMSG => (RECVMSG, u64::from(c as u32) | ((control.1 as u64) << 32)),
+                            SENDMSG => {
                                 let start = HEADER + capacity;
                                 packet[start..start + rights_len].copy_from_slice(&rights[..rights_len]);
                                 size += rights_len;
-                                (SENDMSG, c & MSG_DONTWAIT)
+                                (SENDMSG, u64::from(c as u32))
                             }
-                            SENDMSG => (WRITE, c & MSG_DONTWAIT),
                             READV if gpr[0] == 327 && option != u64::MAX => (PREAD, option),
                             WRITEV if gpr[0] == 328 && option != u64::MAX => (PWRITE, option),
                             READV => (READ, 0),
@@ -1023,9 +983,9 @@ impl Process {
                 ram.read(gpr[9] as usize, &mut packet[HEADER..size]);
                 None
             }
-            EPOLL_PWAIT if c as i32 <= 0 || option != 0 => Some(22),
+            EPOLL_PWAIT if option != 0 => Some(22), // no temporary signal mask
             EPOLL_PWAIT => {
-                let capacity = (c as usize).min(LIMIT / EPOLL_EVENT_BYTES);
+                let capacity = (c as i32).clamp(0, (LIMIT / EPOLL_EVENT_BYTES) as i32) as usize;
                 if !ram.user_range(b as usize, capacity * EPOLL_EVENT_BYTES, true) {
                     Some(14)
                 } else {
@@ -1033,7 +993,7 @@ impl Process {
                     args = [
                         EPOLL_PWAIT,
                         a,
-                        capacity as u64,
+                        u64::from(c as u32),
                         if timeout < 0 {
                             u64::MAX
                         } else {
@@ -1076,8 +1036,8 @@ impl Process {
                     Some(14)
                 } else {
                     args[2] = match gpr[0] {
-                        SENDTO => gpr[9] & MSG_DONTWAIT,
-                        RECVFROM | PREAD | PWRITE => gpr[9],
+                        SENDTO | RECVFROM => u64::from(gpr[9] as u32),
+                        PREAD | PWRITE => gpr[9],
                         _ => 0,
                     };
                     if nr == CONNECT {
@@ -1303,7 +1263,7 @@ mod tests {
             let mut packet = [0; HEADER + 78];
             assert_eq!(service.receive(&mut packet), Received::Message(packet.len()));
             assert_eq!(word(&packet, 0), Some(WRITE));
-            assert_eq!(word(&packet, 2), Some(MSG_DONTWAIT));
+            assert_eq!(word(&packet, 2), Some(flags));
             assert_eq!(&packet[HEADER..], &data[..78]);
             assert!(service.send(&(-11i64).to_le_bytes()));
             let mut result = 0;
@@ -1667,7 +1627,7 @@ mod tests {
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
         let mut send = [0; HEADER + 4];
         assert_eq!(kernel.receive(&mut send), Received::Message(send.len()));
-        assert_eq!(word(&send, 0), Some(WRITE));
+        assert_eq!(word(&send, 0), Some(SENDMSG));
         assert_eq!(&send[HEADER..], b"test");
         assert!(kernel.send(&4u64.to_ne_bytes()));
         assert!(process.ready(&MAPPED, &mut regs[0]));
@@ -1825,7 +1785,7 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 54 | 233 | 72
+                0 | 1 | 3 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 54 | 232 | 233 | 281 | 72
                 | 73 | 74 | 75 | 77 | 79 | 91 | 93 | 95 | EPOLL_CREATE | 217 | 280 | 285 | 288 | 290 | 291 | 292 | 327 | 328 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
@@ -1839,6 +1799,7 @@ mod tests {
                             19 | 45 => 0,
                             327 => 17,
                             328 => 18,
+                            232 => 281,
                             288 => 43,
                             EPOLL_CREATE => EPOLL_CREATE1,
                             292 => 33,
@@ -1848,6 +1809,12 @@ mod tests {
                         })
                     );
                     if matches!(nr, 33 | 292) { assert_eq!(word(&wire, 3), Some(if nr == 292 { DUP_DISTINCT | 0x80000 } else { 0 })); }
+                    if matches!(nr, 232 | 281) {
+                        assert_eq!(word(&wire, 2), Some(0));
+                        assert!(kernel.send(&(-22i64).to_ne_bytes()));
+                        assert!(process.ready(&MAPPED, &mut regs[0]));
+                        assert_eq!(regs[0] as i64, -22);
+                    }
                     if nr == 53 {
                         assert_eq!(word(&wire, 1), Some(1));
                         assert_eq!(word(&wire, 2), Some(1));
@@ -1880,7 +1847,7 @@ mod tests {
                         2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 84 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
-                        7 | 9 | 10 | 11 | 42 | 232 | 281 => assert!(alive && regs[0] as i64 == -22),
+                        7 | 9 | 10 | 11 | 42 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
                         100 => assert!(alive && regs[0] == 100),

@@ -1145,6 +1145,17 @@ fn socket_packets_and_ethernet_frames() {
     assert_eq!(rc, 0);
     let a = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
     let b = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    for count in [0, u32::MAX as u64] {
+        assert_eq!(request(&mut service, 0, [abi::EPOLL_PWAIT, a, count, 0], &[]).0, -22);
+    }
+    // Rejected flags must neither enqueue data nor consume a queued packet.
+    assert_eq!(request(&mut service, 0, [abi::SENDMSG, a, abi::MSG_PEEK, 1], b"x").0, -95);
+    assert_eq!(request(&mut service, 0, [abi::WRITE, a, abi::MSG_MORE, 1], b"x").0, -38);
+    let flags = abi::MSG_MORE | abi::MSG_NOSIGNAL | abi::MSG_DONTWAIT;
+    assert_eq!(request(&mut service, 0, [abi::SENDMSG, a, flags, 1], b"y").0, 1);
+    assert_eq!(request(&mut service, 0, [abi::RECVMSG, b, abi::MSG_MORE, 1], &[]).0, -95);
+    assert_eq!(request(&mut service, 0, [abi::READ, b, abi::MSG_NOSIGNAL, 1], &[]).0, -38);
+    assert_eq!(request(&mut service, 0, [abi::READ, b, 0, 1], &[]), (1, b"y".to_vec()));
     assert_eq!(request(&mut service, 0, [abi::WRITE, a, 0, 3], b"abc").0, 3);
     assert_eq!(request(&mut service, 0, [abi::READ, b, 0, 2], &[]).1, b"ab");
     assert_eq!(request(&mut service, 0, [abi::READ, b, 0, 2], &[]).0, -11);

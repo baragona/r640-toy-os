@@ -473,17 +473,19 @@ impl<'a> Sockets<'a> {
             .load(Relaxed)
             >= deadline
     }
+    fn reject(&mut self, errno: i64) -> Option<usize> {
+        self.reply[..8].copy_from_slice(&(-errno).to_le_bytes());
+        self.reply_len = 8;
+        self.call_len = 0;
+        None
+    }
     fn wait_or_again(&mut self, nonblocking: bool) -> Option<usize> {
-        if nonblocking {
-            self.reply[..8].copy_from_slice(&(-11i64).to_le_bytes());
-            self.reply_len = 8;
-        } else {
-            // Preserve the exact request length. A native connect retries its
-            // address, while a TCP connect waits for completion with no body.
-            self.buffers.save(self.slot, &self.call[HEADER..self.call_len]);
-            self.waiting[self.slot] = Some((self.call[..HEADER].try_into().ok()?, self.call_len));
-            self.notified[self.slot] = false;
-        }
+        if nonblocking { return self.reject(11); }
+        // Preserve the exact request length. A native connect retries its
+        // address, while a TCP connect waits for completion with no body.
+        self.buffers.save(self.slot, &self.call[HEADER..self.call_len]);
+        self.waiting[self.slot] = Some((self.call[..HEADER].try_into().ok()?, self.call_len));
+        self.notified[self.slot] = false;
         self.call_len = 0;
         None
     }
@@ -776,9 +778,7 @@ impl<'a> Sockets<'a> {
             if endpoint.call_cancelled() || (word(&header, 0) == Some(READ) && endpoint.read_interrupted()) {
                 self.fifo_open[self.slot] = None;
                 self.waiting[self.slot] = None;
-                self.reply[..8].copy_from_slice(&(-4i64).to_le_bytes());
-                self.reply_len = 8;
-                return None;
+                return self.reject(4);
             }
             if !self.notified[self.slot] && !expired {
                 return None;
@@ -793,9 +793,7 @@ impl<'a> Sockets<'a> {
                 return None;
             };
             if Link::socket_endpoint(self.slot).call_cancelled() {
-                self.reply[..8].copy_from_slice(&(-4i64).to_le_bytes());
-                self.reply_len = 8;
-                return None;
+                return self.reject(4);
             }
             self.files.next_request(self.slot);
             self.call_len = n;
@@ -808,8 +806,23 @@ impl<'a> Sockets<'a> {
         let receive_message = nr == RECVMSG;
         let ancillary = b >> 32;
         let receive_cloexec = b & MSG_CMSG_CLOEXEC != 0;
-        let b = if matches!(nr, SENDMSG | RECVMSG) { b & MSG_DONTWAIT } else { b };
-        let nr = if receive_message { READ } else { nr };
+        let file_chunks = matches!(nr, READ | WRITE) && matches!(b, ASK_FILE_CONTINUATION | CONTINUE_FILE_IO);
+        let continuation = file_chunks && b == CONTINUE_FILE_IO;
+        let b = if file_chunks { 0 } else { b };
+        // Validate before folding messages into ordinary stream I/O. The
+        // upper half of RECVMSG carries the caller's control buffer capacity.
+        let flags = u64::from(b as u32);
+        let (nr, b) = match nr {
+            SENDMSG if b & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE) != 0 => return self.reject(95),
+            RECVMSG if flags & !(MSG_DONTWAIT | MSG_CMSG_CLOEXEC) != 0 => return self.reject(95),
+            RECVMSG => (READ, flags & MSG_DONTWAIT),
+            SENDMSG if c == (p.len() - HEADER) as u64 => (WRITE, flags & MSG_DONTWAIT),
+            SENDMSG => (SENDMSG, flags & MSG_DONTWAIT),
+            READ if b & !(MSG_DONTWAIT | MSG_PEEK) != 0 => return self.reject(38),
+            WRITE if b & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 => return self.reject(38),
+            WRITE => (WRITE, b & MSG_DONTWAIT),
+            _ => (nr, b),
+        };
         // Use the same descriptor lookup and status flags as F_SETFL.
         let (nr, b, c) = if nr == IOCTL && b == FIONBIO {
             (FCNTL, 4, if c != 0 { SOCK_NONBLOCK } else { 0 })
@@ -817,9 +830,6 @@ impl<'a> Sockets<'a> {
         // The service has no automounts. Linux accepts this lookup flag on fstatat.
         const AT_NO_AUTOMOUNT: u64 = 0x800;
         let c = if nr == NEWFSTATAT { c & !AT_NO_AUTOMOUNT } else { c };
-        let file_chunks = matches!(nr, READ | WRITE) && matches!(b, ASK_FILE_CONTINUATION | CONTINUE_FILE_IO);
-        let continuation = file_chunks && b == CONTINUE_FILE_IO;
-        let b = if file_chunks { 0 } else { b };
         let body = &p[HEADER..];
         let mut frame = None;
         let mut copied = 0;
@@ -1512,6 +1522,7 @@ impl<'a> Sockets<'a> {
                 (c == listener_fd && owns_listener && self.listener != Listener::Closed)
                     || self.descriptors[process].stream(&self.streams, c).is_some(),
             ),
+            EPOLL_PWAIT if !(1..=i32::MAX as u64).contains(&b) => -22,
             EPOLL_PWAIT => {
                 let count = (b as usize).min(LIMIT / EPOLL_EVENT_BYTES);
                 let n = self.events.wait(

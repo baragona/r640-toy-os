@@ -33,6 +33,8 @@ pub const ACCEPT4: u64 = 288;
 pub const GETCWD: u64 = 79;
 pub const RLIMIT_BYTES: usize = 2 * size_of::<u64>();
 pub const PRLIMIT64: u64 = 302;
+pub const MSG_NOSIGNAL: u64 = 0x4000;
+pub const MSG_MORE: u64 = 0x8000;
 pub const MSG_PEEK: u64 = 2;
 // SENDMSG appends little-endian fd words after its counted payload.
 // RECVMSG carries control capacity in the upper half of the flags word.
