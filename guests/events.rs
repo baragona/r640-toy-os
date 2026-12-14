@@ -392,17 +392,18 @@ impl<'a> Events<'a> {
                 else { return -111; };
             Some(index)
         } else { None };
-        let slot = match self.add(Object::LocalSocket { backlog: 0, pending: None }, flags) {
+        let index = match self.allocate(Object::LocalSocket { backlog: 0, pending: None }, flags) {
             Ok(i) => i, Err(e) => return e,
         };
-        let index = self.index(slot).unwrap();
+        // Bind and connect already own this provisional descriptor.
+        self.handles[self.process][fd as usize] = Some(Slot {
+            description: index as u8, cloexec: flags & CLOEXEC != 0,
+        });
         self.objects[index].as_mut().unwrap().address = Some(LocalAddress::Loopback(port));
         if let Some(server) = server {
             let rc = self.connect_stream(index, server);
-            if rc != 0 { self.close(slot); return rc; }
+            if rc != 0 { self.close(fd); return rc; }
         }
-        let table = &mut self.handles[self.process];
-        table[fd as usize] = table[slot as usize].take();
         0
     }
     fn stream_buffers(&self) -> Result<[usize; 2], i64> {
@@ -1452,4 +1453,16 @@ fn accept_keeps_peer_address_after_a_short_lived_probe() {
     assert_eq!(e.local_address(accepted, true, &mut actual), Ok(16));
     assert_eq!(actual, expected);
     assert_eq!(e.read(accepted, &mut [0]), 0);
+}
+
+#[test]
+fn binding_an_existing_socket_needs_no_extra_descriptor() {
+    if !PRIVATE_INET || OBJECTS <= N { return; }
+    let mut events = Events::new();
+    for _ in 0..N { assert!(events.counter(0, 0) >= 0); }
+    assert_eq!(events.counter(0, 0), -24);
+    assert_eq!(events.loopback_socket(FD_LIMIT, CLOEXEC, 80, Loopback::Bind(0)), 0);
+    assert!(events.private_port(FD_LIMIT).is_some());
+    events.close_on_exec(0).unwrap();
+    assert!(events.private_port(FD_LIMIT).is_none());
 }
