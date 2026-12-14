@@ -101,12 +101,15 @@ fn copy_cstr(ram: &Ram, start: usize, out: &mut [u8]) -> Result<usize, i32> {
         let addr = start.checked_add(copied).ok_or(14)?;
         let n = (PAGE - addr % PAGE).min(out.len() - copied);
         if !ram.user_range(addr, n, false) { return Err(14); }
-        for byte in ram.backing(addr, n).ok_or(14)? {
-            let value = byte.load(core::sync::atomic::Ordering::Relaxed);
-            out[copied] = value;
-            copied += 1;
-            if value == 0 { return Ok(copied); }
-        }
+        if ram.with_backing(addr, n, |bytes| {
+            for byte in bytes {
+                let value = byte.load(core::sync::atomic::Ordering::Relaxed);
+                out[copied] = value;
+                copied += 1;
+                if value == 0 { return true; }
+            }
+            false
+        }).ok_or(14)? { return Ok(copied); }
     }
     Err(36)
 }
@@ -1431,7 +1434,7 @@ mod tests {
             assert_eq!(process.call(&RAM, &mut regs), Some(true));
             assert_eq!(regs[0], result);
         }
-        assert!(RAM.backing(hint as usize, 1).is_none());
+        assert!(RAM.physical(hint as usize).is_none());
         assert_eq!(RAM.change_anonymous(hint as usize, 4096, None), Ok(()));
     }
 
@@ -1451,7 +1454,7 @@ mod tests {
         assert!(!RAM.user_range(hint as usize, 1, false));
         assert!(!RAM.user_range(hint as usize, 1, true));
         assert!(!RAM.executable_address(hint));
-        assert!(RAM.backing(hint as usize, 1).is_none());
+        assert!(RAM.physical(hint as usize).is_none());
         regs[0] = 11;
         assert_eq!(process.call(&RAM, &mut regs), Some(true));
         assert_eq!(regs[0], 0);

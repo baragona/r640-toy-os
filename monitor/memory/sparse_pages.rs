@@ -277,9 +277,7 @@ impl Sparse {
             let last = end.min(run.end);
             if first >= last { continue; }
             let frame = run.frame + (first - run.start);
-            for byte in ram.backing(frame, last - first).ok_or(ENOMEM)? {
-                byte.store(0, Relaxed);
-            }
+            ram.zero(frame, last - first).ok_or(ENOMEM)?;
         }
         Ok(())
     }
@@ -413,7 +411,7 @@ fn sparse_commit_uses_only_the_private_heap() {
     assert!(!RAM.user_range(addr, 1, true));
     assert!(!RAM.user_range(base, 1, false));
     RAM.change_anonymous(addr, PAGE, None).unwrap();
-    assert!(RAM.backing(addr, 1).is_none());
+    assert!(RAM.physical(addr).is_none());
     assert!(RAM.map_anonymous(PAGE, 3).is_ok());
 
 }

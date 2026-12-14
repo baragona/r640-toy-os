@@ -445,15 +445,43 @@ pub struct LinuxPages(
     file_mappings::FileMappings,
     [shared_mappings::Mappings; shared_mappings::ENABLED as usize],
     AtomicBool, // fixed executable owns the normally shared low range
-    #[cfg(not(test))] super::lock::Lock<Option<&'static [AtomicU8]>>,
+    #[cfg(not(test))] super::lock::Lock<Option<&'static mut [AtomicU8]>>,
 );
 const _: () = assert!(core::mem::offset_of!(LinuxPages, 1) % PAGE == 0);
+fn clear_exclusive(bytes: &mut [AtomicU8]) {
+    for byte in bytes { *byte.get_mut() = 0; }
+}
+
+#[test]
+fn exclusive_clear_covers_full_pages_and_preserves_neighbors() {
+    let mut bytes = [const { AtomicU8::new(0xa5) }; 2 * PAGE + 2];
+    clear_exclusive(&mut bytes[1..=2 * PAGE]);
+    assert_eq!(bytes[0].load(Relaxed), 0xa5);
+    assert_eq!(bytes[2 * PAGE + 1].load(Relaxed), 0xa5);
+    assert!(bytes[1..=2 * PAGE].iter().all(|b| b.load(Relaxed) == 0));
+}
+
 impl LinuxPages {
-    fn bytes(&self) -> Option<&[AtomicU8]> {
+    // Keep shared views scoped to the bank lock. Only the stopped-image
+    // scrub takes an exclusive slice, so Rust can lower it to a bulk clear.
+    fn with_bytes<T>(&self, f: impl FnOnce(&[AtomicU8]) -> Option<T>) -> Option<T> {
         #[cfg(not(test))]
-        if FIRMWARE_BANKS { return self.8.wait(|slot| *slot); }
-        Some(&self.0[..])
+        if FIRMWARE_BANKS { return self.8.wait(|slot| f(slot.as_deref()?)); }
+        f(&self.0[..])
     }
+
+    fn clear_bytes(&self) -> Option<()> {
+        #[cfg(not(test))]
+        if FIRMWARE_BANKS {
+            return self.8.wait(|slot| {
+                clear_exclusive(slot.as_deref_mut()?);
+                Some(())
+            });
+        }
+        for byte in self.0.iter() { byte.store(0, Relaxed); }
+        Some(())
+    }
+
     pub const fn new() -> Self {
         Self(
             #[cfg(not(test))]
@@ -749,25 +777,30 @@ impl Ram {
             false
         }
     }
-    pub(super) fn backing(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
+    pub(super) fn with_backing<T>(&self, addr: usize, len: usize, f: impl FnOnce(&[AtomicU8]) -> T) -> Option<T> {
         let addr = if addr >= sparse_pages::START {
             self.11.wait(|s| s.translate(self, addr, len, 0))?
         } else { addr };
         if addr >= HIGH_BASE && self.high().is_none() {
             let start = addr - HIGH_BASE;
-            return self.10.wait(|grant| (*grant)?.data.get(start..start.checked_add(len)?));
+            return self.10.wait(|grant| (*grant)?.data.get(start..start.checked_add(len)?)).map(f);
         }
         let window = self.shared_range();
-        if window.contains(&addr) { return self.shared()?.bytes(self, addr, len); }
+        if window.contains(&addr) { return self.shared()?.bytes(self, addr, len).map(f); }
         if addr < window.start && addr.checked_add(len)? > window.start { return None; }
         if (STACK_TOP..HIGH_BASE).contains(&addr) && !self.low_elf() { return None; }
-        let (backing, start) = if addr < STACK_TOP {
-            (&self.0[..], addr)
-        } else {
-            if addr.checked_add(len)? > self.limit() { return None; }
-            (self.high()?.bytes()?, addr.checked_sub(BANK_BASE)?)
-        };
-        backing.get(start..start.checked_add(len)?)
+        if addr < STACK_TOP { return self.low_bytes(addr, len).map(f); }
+        if addr.checked_add(len)? > self.limit() { return None; }
+        let start = addr.checked_sub(BANK_BASE)?;
+        self.high()?.with_bytes(|bytes| bytes.get(start..start.checked_add(len)?).map(f))
+    }
+    pub(super) fn low_bytes(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
+        self.0.get(addr..addr.checked_add(len)?)
+    }
+    fn zero(&self, addr: usize, len: usize) -> Option<()> {
+        self.with_backing(addr, len, |bytes| {
+            for byte in bytes { byte.store(0, Relaxed); }
+        })
     }
     fn limit(&self) -> usize {
         if self.high().is_none() { return STACK_TOP; }
@@ -830,11 +863,9 @@ impl Ram {
     }
 
     fn copy_private_page(&self, child: &Self, addr: usize) -> Option<()> {
-        let source = self.backing(addr, PAGE)?;
-        for (target, value) in child.backing(addr, PAGE)?.iter().zip(source) {
-            target.store(value.load(Relaxed), Relaxed);
-        }
-        Some(())
+        // Never nest the source and destination bank locks.
+        let mut page = [0; PAGE];
+        (self.read(addr, &mut page) && child.write(addr, &page)).then_some(())
     }
     pub fn set_heap_budget(&self, budget: HeapBudget) {
         self.7.store(budget.0, Relaxed);
@@ -878,12 +909,7 @@ impl Ram {
         }
         for page in (before.min(after)..before.max(after)).step_by(PAGE) {
             if after > before {
-                let Some(bytes) = self.backing(page, PAGE) else {
-                    return old;
-                };
-                for byte in bytes {
-                    byte.store(0, Relaxed);
-                }
+                if self.zero(page, PAGE).is_none() { return old; }
                 self.word(guest_pte_address(page), GuestPage::Write.encode(page));
                 self.1[page / PAGE].store((READ | WRITE) as u8, Relaxed);
             } else {
@@ -996,9 +1022,7 @@ impl Ram {
             available += PAGE;
             if available == size {
                 for p in (page..page + size).step_by(PAGE) {
-                    for byte in self.backing(p, PAGE).ok_or(12)? {
-                        byte.store(0, Relaxed);
-                    }
+                    self.zero(p, PAGE).ok_or(12)?;
                     self.anon_protection(p, prot);
                 }
                 return Ok(page);
@@ -1065,9 +1089,7 @@ impl Ram {
         {
             return Err(12);
         }
-        for byte in self.backing(addr, end - addr).ok_or(12)? {
-            byte.store(0, Relaxed);
-        }
+        self.zero(addr, end - addr).ok_or(12)?;
         Ok(())
     }
     pub fn change_anonymous(&self, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
@@ -1125,9 +1147,7 @@ impl Ram {
         }
         for page in pages.clone() { self.revoke_file_exec(page); }
         if zero {
-            for byte in self.backing(addr, end - addr).ok_or(12)? {
-                byte.store(0, Relaxed);
-            }
+            self.zero(addr, end - addr).ok_or(12)?;
         }
         for page in pages {
             if zero || prot.is_none() {
@@ -1173,17 +1193,13 @@ impl Ram {
         Ok(())
     }
     pub fn physical(&self, guest: usize) -> Option<u64> {
-        Some(self.backing(guest, 1)?.as_ptr() as u64)
+        self.with_backing(guest, 1, |bytes| bytes.as_ptr() as u64)
     }
     pub fn write(&self, addr: usize, bytes: &[u8]) -> bool {
         if addr >= sparse_pages::START && !self.user_range(addr, bytes.len(), true) { return false; }
-        let Some(range) = self.backing(addr, bytes.len()) else {
-            return false;
-        };
-        for (slot, b) in range.iter().zip(bytes) {
-            slot.store(*b, Relaxed);
-        }
-        true
+        self.with_backing(addr, bytes.len(), |range| {
+            for (slot, b) in range.iter().zip(bytes) { slot.store(*b, Relaxed); }
+        }).is_some()
     }
     fn has_service_stack(&self, role: Role) -> bool {
         role == Role::Kernel && LARGE_KERNEL_STACK && self.10.wait(|slot| slot.is_some())
@@ -1230,18 +1246,14 @@ impl Ram {
     }
     pub fn code_pair(&self, rip: usize, bytes: [u8; 2]) -> bool {
         self.permitted(rip, 2, EXEC)
-            && self
-                .backing(rip, 2)
-                .is_some_and(|v| v[0].load(Relaxed) == bytes[0] && v[1].load(Relaxed) == bytes[1])
+            && self.with_backing(rip, 2, |v| {
+                v[0].load(Relaxed) == bytes[0] && v[1].load(Relaxed) == bytes[1]
+            }).unwrap_or(false)
     }
     pub fn read(&self, addr: usize, dst: &mut [u8]) -> bool {
-        let Some(range) = self.backing(addr, dst.len()) else {
-            return false;
-        };
-        for (b, slot) in dst.iter_mut().zip(range) {
-            *b = slot.load(Relaxed);
-        }
-        true
+        self.with_backing(addr, dst.len(), |range| {
+            for (b, slot) in dst.iter_mut().zip(range) { *b = slot.load(Relaxed); }
+        }).is_some()
     }
     fn word(&self, addr: usize, value: u64) {
         self.write(addr, &value.to_le_bytes());
@@ -1403,7 +1415,8 @@ impl Ept {
         }
         let bank = ram.high();
         if let Some(bank) = bank {
-            for byte in bank.bytes()?.iter().chain(&bank.1) { byte.store(0, Relaxed); }
+            bank.clear_bytes()?;
+            for byte in &bank.1 { byte.store(0, Relaxed); }
             bank.2.store(0, Relaxed);
             bank.7.store(false, Relaxed);
         }

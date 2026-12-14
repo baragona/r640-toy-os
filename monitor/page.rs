@@ -22,7 +22,7 @@ impl super::memory::Ram {
         if len == 0 || len % PAGE != 0 || guest % PAGE != 0 {
             return None;
         }
-        let bytes = self.backing(guest, len)?;
+        let bytes = self.low_bytes(guest, len)?;
         (bytes.as_ptr() as usize % PAGE == 0).then_some(DmaPages { bytes })
     }
 }
