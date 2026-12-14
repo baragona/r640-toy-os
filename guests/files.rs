@@ -846,6 +846,10 @@ impl Files {
         }
     }
 
+    pub fn program_path(&self, program: u32) -> Option<&'static [u8]> {
+        Some(self.image.executables.get(program.checked_sub(1)? as usize)?.as_bytes())
+    }
+
     pub fn directory_name(&self, fd: u64) -> Option<&[u8]> {
         let h = self.handle(fd).ok()?;
         if h.node == Node::Proc { return Some(b"/proc"); }
@@ -2717,6 +2721,8 @@ fn executable_discovery_uses_the_image_manifest() {
         empty_dirs: &[],
         cwd: b"/",
     }, WritableStorage::new());
+    assert_eq!(files.program_path(1), Some(b"/bin/helper".as_slice()));
+    for invalid in [0, 2, u32::MAX] { assert_eq!(files.program_path(invalid), None); }
     assert_eq!(files.access(u64::from(AT_FDCWD), b"/bin/helper", 1), 0);
     assert_eq!(files.access(u64::from(AT_FDCWD), b"/bin/input", 1), -13);
 }

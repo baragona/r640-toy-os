@@ -260,6 +260,7 @@ impl Threads {
         let generation = match target {
             ForkTarget::Worker(_) => {
                 let page = source.mailboxes().socket_endpoint(endpoint)?.socket_control();
+                page.worker_program.store(0, core::sync::atomic::Ordering::Relaxed);
                 page.fork_parent_table.store(parent_table as u8, core::sync::atomic::Ordering::Relaxed);
                 &page.fork_generation
             }

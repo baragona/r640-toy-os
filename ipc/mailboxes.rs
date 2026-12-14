@@ -866,12 +866,13 @@ pub struct Page {
     // Only the monitor writes these fields on the socket call page.
     pub file_table: Published<AtomicU8>,
     pub inherited_pid: AtomicU32, // reply page: file descriptors installed by the kernel
-    pub fork_parent_table: Published<AtomicU8>,
+    pub worker_program: Published<AtomicU32>, // one-based executable grant, zero before exec
     pub service_generation: Published<AtomicU32>, // primary call page: new supervised prefork process
     pub exited_generation: Published<AtomicU32>, // primary call page: release this process's file table after fork inheritance
     pub fork_generation: Published<AtomicU32>, // published before parent or child returns to userspace
     pub vfork_generation: Published<AtomicU32>, // child borrowing this process address space, including its exec phase
     pub packages: PackageSlots,
+    pub fork_parent_table: Published<AtomicU8>,
     stream_flags: AtomicU8,
     extra_streams: [local_stream::RingCursors; local_stream::EXTRA_LANES],
     // Stream pages use the tail for ring overflow. Disjoint worker reply
@@ -914,6 +915,7 @@ impl Page {
             waiting_for_reply: AtomicU8::new(0),
             file_table: Published::new(AtomicU8::new(u8::MAX)),
             inherited_pid: AtomicU32::new(0),
+            worker_program: Published::new(AtomicU32::new(0)),
             fork_parent_table: Published::new(AtomicU8::new(0)),
             service_generation: Published::new(AtomicU32::new(0)),
             exited_generation: Published::new(AtomicU32::new(0)),

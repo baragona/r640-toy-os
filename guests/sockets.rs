@@ -596,6 +596,12 @@ impl<'a> Sockets<'a> {
         (0..PROCESS_TABLES).find(|&table| self.process_id(table) == pid)
     }
 
+    fn exec_worker(generations: &[u32], table: usize) -> Option<usize> {
+        use crate::link::channel::{worker_table, EXEC_GENERATION};
+        generations.iter().enumerate().position(|(worker, &generation)|
+            worker_table(worker) == table && generation & EXEC_GENERATION != 0)
+    }
+
     fn sync_worker_descriptors(&mut self) -> Option<()> {
         for worker in 0..self.worker_generations.len() {
             use crate::link::channel::{worker_mailbox, worker_table, EXEC_GENERATION};
@@ -1784,6 +1790,14 @@ impl<'a> Sockets<'a> {
                     let table = self.proc_table(process, &rest[..slash])?;
                     Some((table, &rest[slash + 1..]))
                 }).and_then(|(table, suffix)| {
+                    if suffix == b"exe" {
+                        use core::sync::atomic::Ordering::Acquire;
+                        let worker = Self::exec_worker(&self.worker_generations, table)?;
+                        let page = Link::socket_endpoint(channel::worker_mailbox(worker)).socket_control();
+                        let program = page.worker_program.load(Acquire);
+                        if page.fork_generation.load(Acquire) != self.worker_generations[worker] { return None; }
+                        return self.files.program_path(program);
+                    }
                     if suffix == b"cwd" { return self.files.process_directory(table); }
                     let number = suffix.strip_prefix(b"fd/")?;
                     let fd = if number == b"0" { 0 } else { positive_decimal(number)? };
@@ -1838,10 +1852,8 @@ impl<'a> Sockets<'a> {
             OPENAT if channel::PEER_FORK && body.starts_with(b"/proc/") && body.ends_with(b"/cmdline") => {
                 let index = body.strip_prefix(b"/proc/").and_then(|p| p.strip_suffix(b"/cmdline"))
                     .and_then(|name| self.proc_table(process, name))
-                    .and_then(|table| self.worker_generations.iter().enumerate().find_map(|(worker, &generation)| {
-                        (channel::worker_table(worker) == table && generation & channel::EXEC_GENERATION != 0)
-                            .then_some(generation & !channel::EXEC_GENERATION)
-                    })).and_then(channel::command_index);
+                    .and_then(|table| Self::exec_worker(&self.worker_generations, table).map(|_| self.process_id(table)))
+                    .and_then(channel::command_index);
                 match index {
                     None => -2,
                     Some(_) if c & !(SOCK_CLOEXEC | 0x8000) != 0 => -13,

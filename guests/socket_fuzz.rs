@@ -651,9 +651,18 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     let open = [OPENAT, (-100i64) as u64, 0, 0];
     assert_eq!(request(service, 0, open, b"/proc/101/stat").0, -2);
     if link::channel::PEER_FORK {
+        let exe = b"/proc/206/exe";
+        let link = [READLINK, 0, 0, 256];
+        assert_eq!(request(service, 0, link, exe).0, -2);
+        link::SOCKET_CALL[utility].worker_program.store(1, Relaxed);
         let cmd = b"/proc/206/cmdline";
         assert_eq!(request(service, 0, open, cmd).0, -2);
         link::SOCKET_CALL[utility].fork_generation.store(206 | link::channel::EXEC_GENERATION, std::sync::atomic::Ordering::Release);
+        if let Some(path) = files::package::EXECUTABLES.first() {
+            let expected = path.as_bytes();
+            assert_eq!(request(service, 0, link, exe), (expected.len() as i64, expected.to_vec()));
+            assert_eq!(request(service, 0, [READLINK, 0, 0, 1], exe).1, &expected[..1]);
+        }
         let fd = u64::try_from(request(service, 0, open, cmd).0).unwrap();
         assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
         assert_eq!(request(service, 0, [OPENAT, open[1], 0, 1], cmd).0, -13);
@@ -663,6 +672,7 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     link::SOCKET_CALL[utility].fork_generation.store(0, std::sync::atomic::Ordering::Release);
     link::SOCKET_CALL[worker_mailbox(2)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, 0, open, b"/proc/206/stat").0, -2);
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 256], b"/proc/206/exe").0, -2);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]).0, 0);
     assert_eq!(request(service, parent, [CLOSE, reader, 0, 0], &[]).0, 0);
 }

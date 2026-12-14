@@ -1713,6 +1713,10 @@ fn step(
                         if let Role::Worker(worker) = role {
                             ram.mailboxes().worker_commands.get(channel::local_worker(worker))?
                                 .wait(|cmd| cmd.replace(ids as u32, args));
+                            // Publish the resolved interpreter, independent of argv[0].
+                            let program = u32::try_from(index).ok()?.checked_add(1)?;
+                            ram.mailboxes().socket_endpoint(mailbox)?.socket_control().worker_program
+                                .store(program, core::sync::atomic::Ordering::Release);
                             generation.store(ids as u32 | channel::EXEC_GENERATION, core::sync::atomic::Ordering::Release);
                         } else {
                             generation.fetch_add(1, core::sync::atomic::Ordering::Release);
