@@ -351,8 +351,8 @@ fn container_membership_rejects_duplicate_late_and_stopped_claims() {
 }
 
 // Container tokens never enter guest capability spaces. Only the manager
-// can issue these calls. A retired VM remains sealed until its resources
-// have been scrubbed, even though its public token is already invalid.
+// can issue these calls. Stopping invalidates the token for new work.
+// Retired identities stay sealed even after their backing has been returned.
 pub(super) struct Containers<const N: usize> {
     leaders: [ContainerState; N],
     next: u32,

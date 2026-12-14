@@ -70,8 +70,9 @@ pub const EXEC_FAULTED: u32 = 257;
 
 // Bind a dedicated kernel-service namespace before provisioning its first vCPU.
 pub const ATTACH_SERVICE_VM: u32 = 0x4400_0000;
-// Repeat until no vCPUs remain. Zero revokes the token, clears member
-// capabilities and returns unbound memory grants. If no member ever ran
-// CREATE_VM successfully, the manager can create the group again with a
-// fresh token. Otherwise its namespaces, VMCS and bound memory stay pinned.
+// Repeat while the return value counts live vCPUs. Zero completes teardown:
+// revoke capabilities and storage, release threads, scrub RAM and return
+// memory banks and VMCS slots. A group that never created a VM can be
+// created again with a fresh token. Launched groups keep their VM identities,
+// queue IDs and IPC endpoints sealed until reboot.
 pub const STOP_CONTAINER: u32 = 0x4500_0000;
