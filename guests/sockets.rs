@@ -1695,6 +1695,7 @@ impl<'a> Sockets<'a> {
             UNLINKAT | UNLINK => self.events.unix_unlink(body).unwrap_or_else(|| self.files.unlink(body)),
             FACCESSAT2 => self.files.access(fd, body, c),
             CHDIR => self.files.change_directory(body),
+            FCHDIR => self.files.change_directory_fd(fd),
             MKDIR => self.files.mkdir(body, b as u32),
             PREAD => match self
                 .files

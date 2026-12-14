@@ -799,11 +799,22 @@ impl Process {
             }
             158 => Some(22),
             60 | 231 => return Some(false),
-            UTIMENSAT if option == 0 && c != 0 => {
+            UTIMENSAT if option == 0 => {
                 let (times, path) = packet[HEADER..].split_at_mut(32);
                 args = [nr, a, u64::from(b != 0), 0];
                 size += times.len();
-                copy_in(ram, c as usize, times).and_then(|()| {
+                let sample = if c != 0 {
+                    copy_in(ram, c as usize, times)
+                } else if let Some((seconds, nanos)) = crate::ticks::clock(0) {
+                    for ts in times.chunks_exact_mut(16) {
+                        ts[..8].copy_from_slice(&seconds.to_ne_bytes());
+                        ts[8..].copy_from_slice(&nanos.to_ne_bytes());
+                    }
+                    Ok(())
+                } else {
+                    Err(38)
+                };
+                sample.and_then(|()| {
                     if b != 0 { size += copy_cstr(ram, b as usize, path)? - 1; }
                     Ok(())
                 }).err()
@@ -814,7 +825,7 @@ impl Process {
                 packet[HEADER..size].copy_from_slice(&(b as u32).to_le_bytes());
                 None
             }
-            FLOCK | FCHMOD | FCHOWN | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
+            FCHDIR | FLOCK | FCHMOD | FCHOWN | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
             RENAME => {
                 args = [nr, 0, 0, 0];
                 [a, b].into_iter().try_for_each(|ptr| {
@@ -1494,7 +1505,7 @@ mod tests {
             assert_eq!(word(&record, 5), Some(123));
             assert_eq!(record[255], 0);
         }
-        for nr in [UTIMENSAT, 84] {
+        for (nr, now) in [(UTIMENSAT, false), (UTIMENSAT, true), (84, false)] {
             let mut process = Process::new(0);
             let mut regs = [0; 15];
             let path = b"/tmp/copy";
@@ -1503,7 +1514,7 @@ mod tests {
             regs[0] = nr;
             regs[5] = if nr == 84 { dst as u64 } else { -100i64 as u64 };
             regs[4] = dst as u64;
-            regs[3] = (dst + 32) as u64;
+            regs[3] = if now { 0 } else { (dst + 32) as u64 };
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut msg = [0; HEADER + 64];
             let start = HEADER + if nr == UTIMENSAT { 32 } else { 0 };
@@ -1511,7 +1522,14 @@ mod tests {
             assert_eq!(&msg[start..start + path.len()], path);
             if nr == UTIMENSAT {
                 assert_eq!(word(&msg, 2), Some(1));
-                assert_eq!(&msg[HEADER..start], &[7; 32]);
+                if now {
+                    let mut expected = [0; 32];
+                    expected[0] = 1;
+                    expected[16] = 1;
+                    assert_eq!(&msg[HEADER..start], &expected);
+                } else {
+                    assert_eq!(&msg[HEADER..start], &[7; 32]);
+                }
             } else {
                 assert_eq!((word(&msg, 0), word(&msg, 3)), (Some(UNLINKAT), Some(0x200)));
             }
@@ -1872,7 +1890,7 @@ mod tests {
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
                 0 | 1 | 3 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 54 | 232 | 233 | 281 | 72
-                | 73 | 74 | 75 | 77 | 79 | 91 | 93 | 95 | EPOLL_CREATE | 217 | 280 | 285 | 288 | 290 | 291 | 292 | 327 | 328 => {
+                | 73 | 74 | 75 | 77 | 79 | 81 | 91 | 93 | 95 | EPOLL_CREATE | 217 | 280 | 285 | 288 | 290 | 291 | 292 | 327 | 328 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,

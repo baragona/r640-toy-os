@@ -245,6 +245,14 @@ fn scan_directory_by_descriptor(service: &mut sockets::Sockets) {
     let copy = request(service, 0, [FCNTL, fd, 1030, 0], &[]).0;
     assert!(copy >= 0, "F_DUPFD_CLOEXEC returned {copy}");
     let copy = copy as u64;
+    let before = request(service, 0, [GETCWD, 0, 0, 256], &[]).1;
+    assert_eq!(request(service, 0, [FCHDIR, copy, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [GETCWD, 0, 0, 256], &[]).1, b"/tmp/scan\0");
+    assert_eq!(request(service, 0, [UTIMENSAT, copy, 0, 0], &packet[..32]).0, 0);
+    let (rc, stat) = request(service, 0, [NEWFSTATAT, cwd, 0, 0], dir);
+    assert_eq!(rc, 0);
+    assert_eq!(&stat[88..96], &123i64.to_ne_bytes());
+    assert_eq!(request(service, 0, [CHDIR, 0, 0, 0], &before[..before.len()-1]).0, 0);
     assert_ne!(fd, copy);
     assert_eq!(request(service, 0, [FCNTL, copy, 1, 0], &[]).0, 1);
     let first = request(service, 0, [GETDENTS64, copy, 0, 128], &[]);

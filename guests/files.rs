@@ -272,6 +272,7 @@ impl Open {
 
 #[derive(Clone, Copy)]
 struct TemporaryDirectory {
+    modified: [i64; 2],
     name: [u8; 112],
     length: usize,
     mode: u32,
@@ -403,7 +404,7 @@ impl Files {
     }
 
     fn for_image(image: ImageDirectory, storage: WritableStorage) -> Self {
-        let mut directories = [TemporaryDirectory { name: [0; 112], length: 0, mode: 0 }; TEMP_DIRS];
+        let mut directories = [TemporaryDirectory { modified: [0; 2], name: [0; 112], length: 0, mode: 0 }; TEMP_DIRS];
         if let Some(path) = extra_mount() {
             directories[0].name[..path.len()].copy_from_slice(path);
             directories[0].length = path.len();
@@ -492,6 +493,24 @@ impl Files {
     }
 
     // Resolve components in order so missing/.. cannot bypass directory lookup.
+    pub fn change_directory_fd(&mut self, fd: u64) -> i64 {
+        let node = match self.handle(fd) { Ok(h) => h.node, Err(e) => return e };
+        self.directories[self.process] = match node {
+            Node::RuntimeDirectory(i) => WorkingDirectory::Temporary(i),
+            Node::PackageDirectory(i, len) => {
+                let Some(path) = self.image.entry(i).and_then(|(p, _)| p.as_bytes().get(..len)) else { return -2; };
+                WorkingDirectory::Image(path)
+            }
+            Node::Root => WorkingDirectory::Image(b"/"),
+            Node::TmpDir => WorkingDirectory::Image(b"/tmp"),
+            Node::Www => WorkingDirectory::Image(b"/www"),
+            Node::Lib => WorkingDirectory::Image(b"/lib"),
+            Node::AuthDir => WorkingDirectory::Image(b"/auth"),
+            _ => return -20,
+        };
+        0
+    }
+
     pub fn change_directory(&mut self, path: &[u8]) -> i64 {
         if path.is_empty() { return -2; }
         let mut cwd = if path.starts_with(b"/") { WorkingDirectory::Image(b"/") } else { self.directories[self.process] };
@@ -1078,6 +1097,7 @@ impl Files {
         dst.copy_from_slice(path);
         d.length = path.len();
         d.mode = mode;
+        d.modified = [0; 2];
         0
     }
     pub fn readlink(&self, path: &[u8]) -> i64 {
@@ -1302,18 +1322,24 @@ impl Files {
     }
     pub fn update_file_time(&mut self, fd: u64, path: Option<&[u8]>, times: &[u8]) -> i64 {
         let Ok(times) = <&[u8; 32]>::try_from(times) else { return -22 };
-        let index = if let Some(path) = path {
-            let Some(i) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)) else { return -2 };
-            i
+        let node = if let Some(path) = path {
+            if let Some(i) = self.temporary_directories.iter().position(|d| d.matches(path)) {
+                Node::RuntimeDirectory(i)
+            } else if let Some(i) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)) {
+                Node::Temporary(i)
+            } else { return -2; }
         } else {
             let Ok(handle) = self.handle(fd) else { return -9 };
-            let Node::Temporary(i) = handle.node else { return -95 };
-            i
+            handle.node
         };
         let seconds = i64::from_ne_bytes(times[16..24].try_into().unwrap());
         let nanos = i64::from_ne_bytes(times[24..32].try_into().unwrap());
         if !(0..1_000_000_000).contains(&nanos) { return -22; }
-        self.temporary[index].modified = [seconds, nanos];
+        match node {
+            Node::Temporary(i) => self.temporary[i].modified = [seconds, nanos],
+            Node::RuntimeDirectory(i) => self.temporary_directories[i].modified = [seconds, nanos],
+            _ => return -95,
+        }
         0
     }
 
@@ -1565,12 +1591,20 @@ impl Files {
         if bits & 0o111 != 0 { 0 } else { -13 }
     }
 
+    fn directory_stat(&self, i: usize, out: &mut [u8]) -> i64 {
+        let dir = &self.temporary_directories[i];
+        let result = Self::owned_stat(out, Node::RuntimeDirectory(i).inode(), 0o040000 | dir.mode, 0);
+        out[88..96].copy_from_slice(&dir.modified[0].to_ne_bytes());
+        out[96..104].copy_from_slice(&dir.modified[1].to_ne_bytes());
+        result
+    }
+
     pub fn stat(&self, dir: u64, path: &[u8], flags: u64, out: &mut [u8]) -> i64 {
         let mut scratch = [0; 256];
         if let Some(path) = (dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100))
             .then(|| self.package_path(path, &mut scratch)).flatten() {
-            if let Some((index, d)) = self.temporary_directories.iter().enumerate().find(|(_, d)| d.matches(path.strip_suffix(b"/").unwrap_or(path))) {
-                return Self::owned_stat(out, 0x400 + index as u64, 0o040000 | d.mode, 0);
+            if let Some(index) = self.temporary_directories.iter().position(|d| d.matches(path.strip_suffix(b"/").unwrap_or(path))) {
+                return self.directory_stat(index, out);
             }
             if let Some(index) = self.image.files.iter().position(|(name, _)| name.as_bytes() == path) {
                 return self.package_stat(index as u64, out);
@@ -1599,7 +1633,7 @@ impl Files {
                 return -2;
             };
             if let Node::RuntimeDirectory(i) = node {
-                return Self::owned_stat(out, node.inode(), 0o040000 | self.temporary_directories[i].mode, 0);
+                return self.directory_stat(i, out);
             }
             if let Node::PackageDirectory(..) = node {
                 return Self::write_stat(out, 4, node.inode(), node.mode(), 0);
