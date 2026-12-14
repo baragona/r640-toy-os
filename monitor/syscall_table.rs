@@ -6,7 +6,7 @@ pub enum Route { Shim, Concurrent, Exclusive }
 
 #[derive(Clone, Copy)]
 pub(super) enum Arguments {
-    Direct, One, Two, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathFlags, RemoveDirectory,
+    Direct, One, Two, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathOnly, AtPathFlags, RemoveDirectory,
     DupFlags, Owner, PathMode, Path, Statx, Task,
 }
 
@@ -61,6 +61,9 @@ static CALLS: [Option<Spec>; COUNT] = {
     register!(Exclusive, PathMode, MKDIR, CHMOD);
     register!(Exclusive, Path, READLINK, UNLINK, CHDIR);
     register!(Exclusive, AtPath, 21 => FACCESSAT2, 4 => NEWFSTATAT, 6 => NEWFSTATAT);
+    // No extended attributes are stored. listxattr and llistxattr return
+    // an empty list for existing paths and preserve the service's lookup errors.
+    register!(Exclusive, AtPathOnly, 194 => FACCESSAT2, 195 => FACCESSAT2);
     register!(Exclusive, AtPathFlags, 2 => OPENAT, 133 => MKNODAT);
     register!(Exclusive, RemoveDirectory, 84 => UNLINKAT);
     register!(Exclusive, Statx, 332 => NEWFSTATAT);
@@ -84,5 +87,17 @@ fn every_rewrite_has_a_registered_target() {
     for nr in [400, COUNT as u64, 1 << 32, u64::MAX] {
         assert!(syscall_spec(nr).is_none());
         assert_eq!(route(nr), Route::Exclusive);
+    }
+}
+
+#[test]
+fn empty_attribute_lists_only_check_the_path() {
+    for nr in [194, 195] {
+        let mut regs = [u64::MAX; 15];
+        regs[0] = nr;
+        regs[5] = 0x1234;
+        let (route, op, layout) = syscall_spec(nr).unwrap();
+        assert_eq!(route, Route::Exclusive);
+        assert_eq!(canonical_call(&regs, op, layout), (FACCESSAT2, -100i64 as u64, 0x1234, 0, 0));
     }
 }

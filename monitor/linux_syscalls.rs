@@ -195,6 +195,7 @@ fn canonical_call(gpr: &[u64; 15], op: u64, layout: Arguments) -> (u64, u64, u64
         SignalMask => (op, a, b, c, gpr[7]),
         Statx => (op, a, b, gpr[7], c & 0x1100),
         AtPath => (op, AT_FDCWD, a, b, 0),
+        AtPathOnly => (op, AT_FDCWD, a, 0, 0),
         RemoveDirectory => (op, AT_FDCWD, a, 0x200, 0),
         AtPathFlags => (op, AT_FDCWD, a, b, c),
         One => (op, a, 0, 0, 0),
@@ -1876,7 +1877,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 84 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
+                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 84 | 87 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         7 | 9 | 10 | 11 | 42 | 232 | 281 => assert!(alive && regs[0] as i64 == -22),
