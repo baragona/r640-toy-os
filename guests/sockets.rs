@@ -1014,7 +1014,7 @@ impl<'a> Sockets<'a> {
                     Err(e) => e,
                 },
             SHUTDOWN if is_local => self.events.local_shutdown(fd, b),
-            LISTEN if is_local => self.events.local_listen(fd),
+            LISTEN if is_local => self.events.local_listen(fd, b),
             ACCEPT if is_local => {
                 let accepted = self.events.local_accept(fd, c);
                 if accepted >= 0 && b != 0 {

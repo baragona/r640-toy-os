@@ -92,7 +92,7 @@ enum Object {
     Counter(u64),
     Reader { buffer: usize, eof: bool },
     Writer(Option<usize>),
-    LocalSocket { listening: bool, pending: Option<usize> },
+    LocalSocket { backlog: usize, pending: Option<usize> },
     LocalStream { delivery: Delivery, passcred: bool, peer: Option<usize>, read_closed: bool, write_closed: bool, buffer: usize, len: usize },
 }
 #[derive(Clone, Copy)]
@@ -101,6 +101,7 @@ struct Descriptor {
     object: Object,
     flags: u64,
     pipe_inode: Option<u64>,
+    next_pending: Option<usize>,
     async_owner: u32,
     references: usize,
 }
@@ -217,7 +218,7 @@ impl<'a> Events<'a> {
     }
     fn allocate(&mut self, object: Object, flags: u64) -> Result<usize, i64> {
         let i = self.objects.iter().position(Option::is_none).ok_or(-23i64)?;
-        self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, async_owner: 0, references: 1 });
+        self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, next_pending: None, async_owner: 0, references: 1 });
         Ok(i)
     }
     fn add(&mut self, object: Object, flags: u64) -> Result<u64, i64> {
@@ -266,11 +267,11 @@ impl<'a> Events<'a> {
         Ok([r as i32, w as i32])
     }
     pub fn unix_socket(&mut self, flags: u64) -> i64 {
-        self.add(Object::LocalSocket { listening: false, pending: None }, flags)
+        self.add(Object::LocalSocket { backlog: 0, pending: None }, flags)
             .map_or_else(|e| e, |fd| fd as i64)
     }
     pub fn local_listening(&self, fd: u64) -> bool {
-        matches!(self.entry(fd).map(|d| &d.object), Some(Object::LocalSocket { listening: true, .. }))
+        matches!(self.entry(fd).map(|d| &d.object), Some(Object::LocalSocket { backlog: 1.., .. }))
     }
     pub fn kind(&self, fd: u64) -> EventKind {
         let Some(entry) = self.entry(fd) else { return EventKind::Other; };
@@ -339,17 +340,17 @@ impl<'a> Events<'a> {
         self.names[i].as_mut().unwrap().mode = mode & 0o777;
         0
     }
-    pub fn local_listen(&mut self, fd: u64) -> i64 {
+    pub fn local_listen(&mut self, fd: u64, limit: u64) -> i64 {
         let Some(i) = self.index(fd) else { return -9; };
         if self.entry(fd).and_then(|d| d.address).is_none() { return -22; }
         match &mut self.objects[i].as_mut().unwrap().object {
-            Object::LocalSocket { listening, .. } => { *listening = true; 0 }
+            Object::LocalSocket { backlog, .. } => { *backlog = (limit as u32 as usize).clamp(1, OBJECTS); 0 }
             _ => -22,
         }
     }
     pub fn unix_connect(&mut self, fd: u64, path: &[u8]) -> i64 {
         let Some(client) = self.index(fd) else { return -9; };
-        if !matches!(self.objects[client].as_ref().map(|d| &d.object), Some(Object::LocalSocket { listening: false, .. })) { return -106; }
+        if !matches!(self.objects[client].as_ref().map(|d| &d.object), Some(Object::LocalSocket { backlog: 0, .. })) { return -106; }
         let Some(name) = self.name_index(path).and_then(|i| self.names[i]) else { return -2; };
         if name.mode & 0o200 == 0 { return -13; }
         let Some(server) = name.socket else { return -111; };
@@ -386,11 +387,11 @@ impl<'a> Events<'a> {
         let server = if let Loopback::Connect(port) = operation {
             let Some(index) = self.objects.iter().position(|o| matches!(o,
                 Some(Descriptor { address: Some(LocalAddress::Loopback(p)),
-                    object: Object::LocalSocket { listening: true, .. }, .. }) if *p == port))
+                    object: Object::LocalSocket { backlog: 1.., .. }, .. }) if *p == port))
                 else { return -111; };
             Some(index)
         } else { None };
-        let slot = match self.add(Object::LocalSocket { listening: false, pending: None }, flags) {
+        let slot = match self.add(Object::LocalSocket { backlog: 0, pending: None }, flags) {
             Ok(i) => i, Err(e) => return e,
         };
         let index = self.index(slot).unwrap();
@@ -419,11 +420,17 @@ impl<'a> Events<'a> {
         }
     }
     fn connect_stream(&mut self, client: usize, server: usize) -> i64 {
-        match self.objects[server].as_ref().map(|d| &d.object) {
-            Some(Object::LocalSocket { listening: true, pending: None }) => (),
-            Some(Object::LocalSocket { listening: true, .. }) => return -11,
-            _ => return -111,
+        let Object::LocalSocket { backlog, pending } = self.objects[server].as_ref().unwrap().object else { return -111; };
+        if backlog == 0 { return -111; }
+        // Link endpoints in the existing pool instead of reserving a queue per socket.
+        let mut tail = None;
+        let mut cursor = pending;
+        for _ in 1..backlog {
+            let Some(i) = cursor else { break; };
+            tail = Some(i);
+            cursor = self.objects[i].as_ref().unwrap().next_pending;
         }
+        if cursor.is_some() { return -11; }
         let [left, right] = match self.stream_buffers() { Ok(pair) => pair, Err(e) => return e };
         let accepted = match self.allocate(Self::stream(right, Some(client), Delivery::Stream), 0) {
             Ok(index) => index, Err(e) => return e,
@@ -431,17 +438,22 @@ impl<'a> Events<'a> {
         // The listener holds the new endpoint until accept transfers its reference.
         self.objects[accepted].as_mut().unwrap().address = self.objects[server].as_ref().unwrap().address;
         self.objects[client].as_mut().unwrap().object = Self::stream(left, Some(accepted), Delivery::Stream);
-        self.objects[server].as_mut().unwrap().object = Object::LocalSocket { listening: true, pending: Some(accepted) };
+        if let Some(i) = tail {
+            self.objects[i].as_mut().unwrap().next_pending = Some(accepted);
+        } else {
+            self.objects[server].as_mut().unwrap().object = Object::LocalSocket { backlog, pending: Some(accepted) };
+        }
         0
     }
     pub fn local_accept(&mut self, fd: u64, flags: u64) -> i64 {
         let Some(listener) = self.index(fd) else { return -22; };
-        let Object::LocalSocket { listening: true, pending } = self.objects[listener].as_ref().unwrap().object else { return -22; };
+        let Object::LocalSocket { backlog: backlog @ 1.., pending } = self.objects[listener].as_ref().unwrap().object else { return -22; };
         let Some(i) = pending else { return -11; };
         let Some(number) = self.install(i, flags & CLOEXEC != 0) else { return -24; };
-        self.objects[listener].as_mut().unwrap().object = Object::LocalSocket { listening: true, pending: None };
+        let pending = self.objects[i].as_mut().unwrap().next_pending.take();
+        self.objects[listener].as_mut().unwrap().object = Object::LocalSocket { backlog, pending };
         self.objects[i].as_mut().unwrap().flags = flags & NONBLOCK;
-        self.drained(fd, 1);
+        if pending.is_none() { self.drained(fd, 1); }
         number as i64
     }
     pub fn socket_pair(&mut self, flags: u64) -> Result<[i32; 2], i64> {
@@ -505,8 +517,11 @@ impl<'a> Events<'a> {
             if n.socket == Some(index) { n.socket = None; }
         }
         match object {
-            Object::LocalSocket { pending: Some(i), .. } => {
-                self.release(i);
+            Object::LocalSocket { mut pending, .. } => {
+                while let Some(i) = pending {
+                    pending = self.objects[i].as_mut().unwrap().next_pending.take();
+                    self.release(i);
+                }
             }
             Object::LocalStream { peer: Some(i), .. } => {
                 if let Some(Object::LocalStream { peer, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) {
@@ -1050,7 +1065,7 @@ fn pathname_connection_moves_accepted_descriptor_to_server() {
     let server = events.unix_socket(0) as u64;
     assert_eq!(events.unix_bind(server, path, 0o600), 0);
     assert!(!events.local_listening(server));
-    assert_eq!(events.local_listen(server), 0);
+    assert_eq!(events.local_listen(server, 1), 0);
     assert!(events.local_listening(server));
     events.select_process(1).unwrap();
     assert!(!events.local_listening(server));
@@ -1078,7 +1093,7 @@ fn last_listener_close_releases_an_unaccepted_connection() {
     let listener = events.unix_socket(CLOEXEC) as u64;
     let path = b"/tmp/pending";
     assert_eq!(events.unix_bind(listener, path, 0o600), 0);
-    assert_eq!(events.local_listen(listener), 0);
+    assert_eq!(events.local_listen(listener, 1), 0);
     events.inherit(Fork::new(0, 1).unwrap()).unwrap();
     events.select_process(2).unwrap();
     let client = events.unix_socket(0) as u64;
@@ -1101,7 +1116,7 @@ fn replacement_listener_keeps_its_name_when_the_old_listener_closes() {
     assert_eq!(events.unix_bind(old, path, 0o600), -22);
     let replacement = events.unix_socket(0) as u64;
     assert_eq!(events.unix_bind(replacement, path, 0o600), 0);
-    assert_eq!(events.local_listen(replacement), 0);
+    assert_eq!(events.local_listen(replacement, 1), 0);
     assert_eq!(events.close(old), 0);
     let client = events.unix_socket(0) as u64;
     assert_eq!(events.unix_connect(client, path), 0);
@@ -1175,7 +1190,7 @@ fn configured_named_listeners_can_be_bound_simultaneously() {
         let fd = events.unix_socket(0);
         assert!(fd >= 0);
         assert_eq!(events.unix_bind(fd as u64, &[b'/', b'a' + i], 0o700), 0);
-        assert_eq!(events.local_listen(fd as u64), 0);
+        assert_eq!(events.local_listen(fd as u64, 1), 0);
     }
 }
 
@@ -1374,7 +1389,7 @@ fn replacing_an_inherited_listener_keeps_the_parent_listening() {
     if !PRIVATE_INET { return; }
     let mut events = Events::new();
     assert_eq!(events.loopback_socket(3, 0, 80, Loopback::Bind(0)), 0);
-    assert_eq!(events.local_listen(3), 0);
+    assert_eq!(events.local_listen(3, 1), 0);
     let port = events.private_port(3).unwrap();
     let [parent, worker] = events.socket_pair(1 | CLOEXEC).unwrap().map(|fd| fd as u64);
     events.inherit(Fork::new(0, 1).unwrap()).unwrap();
@@ -1388,4 +1403,32 @@ fn replacing_an_inherited_listener_keeps_the_parent_listening() {
     let mut byte = [0];
     assert_eq!(events.read(parent, &mut byte), 1);
     assert_eq!(byte, *b"x");
+}
+
+#[test]
+fn listener_queues_clients_in_order_and_releases_the_rest() {
+    if STREAM_BUFFERS < 4 { return; }
+    let mut e = Events::new();
+    let path = b"/tmp/queue";
+    let server = e.unix_socket(0) as u64;
+    assert_eq!(e.unix_bind(server, path, 0o600), 0);
+    assert_eq!(e.local_listen(server, 2), 0);
+    let [a,b,c] = [(); 3].map(|_| e.unix_socket(0) as u64);
+    assert_eq!(e.unix_connect(a, path), 0);
+    assert_eq!(e.write(a, b"a"), 1);
+    assert_eq!(e.unix_connect(b, path), 0);
+    assert_eq!(e.unix_connect(c, path), -11);
+    let first = e.local_accept(server, 0) as u64;
+    let mut byte = [0];
+    assert_eq!(e.read(first, &mut byte), 1);
+    assert_eq!(byte, *b"a");
+    assert_eq!(e.close(first), 0);
+    assert_eq!(e.close(a), 0);
+    assert_eq!(e.unix_connect(c, path), 0);
+    assert_eq!(e.close(server), 0);
+    for fd in [b,c] {
+        assert_eq!(e.read(fd, &mut byte), 0);
+        assert_eq!(e.close(fd), 0);
+    }
+    assert!(e.objects.iter().all(Option::is_none));
 }
