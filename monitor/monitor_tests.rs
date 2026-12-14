@@ -208,7 +208,7 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
         for slot in 0..resource_manager_calls::PAGE_SLOTS {
             assert_eq!(ept.permissions(resource_manager_calls::PAGE_WINDOW + slot * PAGE), 0);
         }
-        let bytes = core::mem::size_of_val(memory::workload::PACKAGE_META)
+        let bytes = channel::index_entries(memory::workload::PACKAGE_META) * size_of::<(&str, u64)>()
             + channel::index_path_bytes(memory::workload::PACKAGE_META);
         let end = index + bytes.next_multiple_of(PAGE);
         assert!(end <= STACK_TOP);

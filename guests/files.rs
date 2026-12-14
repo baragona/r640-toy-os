@@ -302,14 +302,29 @@ const _: () = assert!(DESCRIPTIONS <= u16::MAX as usize);
 pub struct ImageDirectory {
     pub executables: &'static [&'static str],
     pub files: &'static [(&'static str, u64)],
+    pub tail: &'static [(&'static str, u64)],
     pub empty_dirs: &'static [(usize, &'static str)],
     pub cwd: &'static [u8],
 }
 
 impl ImageDirectory {
+    fn file_count(self) -> usize { self.files.len() + self.tail.len() }
+
+    fn file(self, index: usize) -> Option<&'static (&'static str, u64)> {
+        if index < self.files.len() { self.files.get(index) }
+        else { self.tail.get(index - self.files.len()) }
+    }
+
+    fn lower_bound(self, before: impl Fn(&str) -> bool) -> usize {
+        let first = self.files.partition_point(|(name, _)| before(name));
+        if first < self.files.len() { first }
+        else { first + self.tail.partition_point(|(name, _)| before(name)) }
+    }
+
     // embed_workload_files.py sorts both lists by their UTF-8 paths.
     fn file_index(self, path: &[u8]) -> Option<usize> {
-        self.files.binary_search_by(|(name, _)| name.as_bytes().cmp(path)).ok()
+        let index = self.lower_bound(|name| name.as_bytes() < path);
+        (self.file(index)?.0.as_bytes() == path).then_some(index)
     }
 
     fn first_child(self, directory: &[u8]) -> Option<usize> {
@@ -322,7 +337,7 @@ impl ImageDirectory {
                 None => bytes < directory,
             }
         };
-        let index = self.files.partition_point(|(name, _)| before(name))
+        let index = self.lower_bound(before)
             + self.empty_dirs.partition_point(|(_, name)| before(name));
         let suffix = self.entry(index)?.0.as_bytes().strip_prefix(directory)?;
         suffix.starts_with(b"/").then_some(index)
@@ -336,11 +351,11 @@ impl ImageDirectory {
             if slot == index { return Some((path, 0)); }
         }
         let file = index.checked_sub(before)?;
-        Some((self.files.get(file)?.0, file))
+        Some((self.file(file)?.0, file))
     }
 
     fn entries(self) -> impl Iterator<Item = (&'static str, usize)> {
-        (0..self.files.len() + self.empty_dirs.len()).map_while(move |i| self.entry(i))
+        (0..self.file_count() + self.empty_dirs.len()).map_while(move |i| self.entry(i))
     }
 }
 
@@ -412,6 +427,10 @@ impl Files {
             executables: package::EXECUTABLES,
             #[cfg(kernel_index)]
             files: &crate::link::IMAGE_INDEX,
+            #[cfg(kernel_index)]
+            tail: &crate::link::INDEX_TAIL,
+            #[cfg(not(kernel_index))]
+            tail: &[],
             #[cfg(not(kernel_index))]
             files: package::PACKAGE_META,
             empty_dirs: package::EMPTY_DIRECTORIES, cwd: package::WORKING_DIRECTORY,
@@ -1522,7 +1541,7 @@ impl Files {
         let base = children.len() + if matches!(h.node, Node::PackageDirectory(..)) { 2 } else { 0 };
         let first = match h.node {
             Node::PackageDirectory(i, _) => i,
-            _ => directory.and_then(|path| self.image.first_child(path)).unwrap_or(self.image.files.len() + self.image.empty_dirs.len()),
+            _ => directory.and_then(|path| self.image.first_child(path)).unwrap_or(self.image.file_count() + self.image.empty_dirs.len()),
         };
         let start = first.max(h.pos.saturating_sub(base));
         let relative = |i| {
@@ -1707,7 +1726,7 @@ impl Files {
         let base = match whence {
             0 => 0,
             1 => i64::from(pos),
-            2 => i64::try_from(self.image.files.get(index).ok_or(-9)?.1).map_err(|_| -75)?,
+            2 => i64::try_from(self.image.file(index).ok_or(-9)?.1).map_err(|_| -75)?,
             _ => return Err(-22),
         };
         let next = base.checked_add(offset).ok_or(-75)?;
@@ -1722,7 +1741,7 @@ impl Files {
     pub fn process_maps_stat(out: &mut [u8]) -> i64 { Self::write_stat(out, 5, 1, 0o100444, 0) }
 
     pub fn package_stat(&self, index: u64, out: &mut [u8]) -> i64 {
-        let Some(&(path, len)) = self.image.files.get(index as usize) else { return -9; };
+        let Some(&(path, len)) = self.image.file(index as usize) else { return -9; };
         let executable = path.as_bytes() == package::EXECUTABLE_PATH
             || self.image.executables.contains(&path)
             || !crate::link::channel::PEER_FORK && crate::link::channel::WORKER_VMS != 0
@@ -2211,8 +2230,8 @@ fn flock_follows_open_file_descriptions_through_fork_and_last_close() {
 
 #[test]
 fn separate_image_roots_have_their_own_names_lengths_and_working_directory() {
-    let a = Files::for_image(ImageDirectory { executables: &[], files: &[("/first/file", 7)], empty_dirs: &[], cwd: b"/first" }, WritableStorage::new());
-    let b = Files::for_image(ImageDirectory { executables: &[], files: &[("/second/file", 19)], empty_dirs: &[], cwd: b"/second" }, WritableStorage::new());
+    let a = Files::for_image(ImageDirectory { tail: &[], executables: &[], files: &[("/first/file", 7)], empty_dirs: &[], cwd: b"/first" }, WritableStorage::new());
+    let b = Files::for_image(ImageDirectory { tail: &[], executables: &[], files: &[("/second/file", 19)], empty_dirs: &[], cwd: b"/second" }, WritableStorage::new());
     for (root, own, other, directory, length) in [
         (&a, b"/first/file".as_slice(), b"/second/file".as_slice(), b"/first".as_slice(), 7),
         (&b, b"/second/file".as_slice(), b"/first/file".as_slice(), b"/second".as_slice(), 19),
@@ -2412,6 +2431,7 @@ fn mounted_directory_supports_startup_writability_probe() {
 #[test]
 fn merged_directory_order_preserves_file_indexes() {
     let image = ImageDirectory {
+        tail: &[],
         executables: &[],
         files: &[("/b", 7), ("/e", 9)],
         empty_dirs: &[(0, "/a/"), (2, "/c/"), (3, "/d/"), (5, "/f/")],
@@ -2424,7 +2444,7 @@ fn merged_directory_order_preserves_file_indexes() {
 #[test]
 fn empty_packaged_directory_lists_only_dot_entries() {
     let mut files = Files::for_image(
-        ImageDirectory { executables: &[], files: &[], empty_dirs: &[(0, "/etc/service.d/")], cwd: b"/" },
+        ImageDirectory { tail: &[], executables: &[], files: &[], empty_dirs: &[(0, "/etc/service.d/")], cwd: b"/" },
         WritableStorage::new(),
     );
     let fd = u64::try_from(files.open(u64::from(AT_FDCWD), b"/etc/service.d", 0x10000)).unwrap();
@@ -2556,6 +2576,7 @@ fn file_allocation_respects_image_aliases_in_the_same_process() {
 #[test]
 fn executable_discovery_uses_the_image_manifest() {
     let files = Files::for_image(ImageDirectory {
+        tail: &[],
         files: &[("/bin/helper", 7), ("/bin/input", 7)],
         executables: &["/bin/helper"],
         empty_dirs: &[],
@@ -2568,14 +2589,15 @@ fn executable_discovery_uses_the_image_manifest() {
 #[test]
 fn sorted_image_lookup_matches_merged_directory_order() {
     let image = ImageDirectory {
-        files: &[("/lib-old", 0), ("/lib/a", 1), ("/lib/b", 2), ("/lib2/c", 3)],
+        files: &[("/lib-old", 0), ("/lib/a", 1)],
+        tail: &[("/lib/b", 2), ("/lib2/c", 3)],
         executables: &[],
         empty_dirs: &[(0, "/empty/"), (2, "/lib/0/"), (6, "/z/")],
         cwd: b"/",
     };
-    for name in ["/", "/empty", "/lib", "/lib/0", "/lib-old", "/lib/a", "/lib2", "/z", "/zz"] {
+    for name in ["/", "/empty", "/lib", "/lib/0", "/lib-old", "/lib/a", "/lib/b", "/lib2/c", "/lib2", "/z", "/zz"] {
         let path = name.as_bytes();
-        assert_eq!(image.file_index(path), image.files.iter().position(|(p, _)| *p == name));
+        assert_eq!(image.file_index(path), image.files.iter().chain(image.tail).position(|(p, _)| *p == name));
         assert_eq!(image.first_child(path), image.entries().position(|(p, _)|
             p.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('/'))));
     }
@@ -2584,6 +2606,7 @@ fn sorted_image_lookup_matches_merged_directory_order() {
 #[test]
 fn packaged_directory_cursor_skips_subtrees_across_duplicate_handles() {
     let mut files = Files::for_image(ImageDirectory {
+        tail: &[],
         executables: &[],
         files: &[("/a", 1), ("/dir-old", 1), ("/dir/a/1", 1), ("/dir/a/2", 1),
             ("/dir/a/3", 1), ("/dir/b", 1), ("/dir/d", 1), ("/dir2/e", 1)],

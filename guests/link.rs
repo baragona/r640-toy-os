@@ -15,7 +15,14 @@ pub static REGIONS: [channel::region::Control; channel::REGION_PAGES] =
 #[cfg(kernel_index)]
 mod index {
     use crate::files::package::PACKAGE_META as FILES;
+    const COUNT: usize = super::channel::index_entries(FILES);
     const BYTES: usize = super::channel::index_path_bytes(FILES);
+    // Copy just the suffix so the linker need not retain the whole source table.
+    pub(crate) static INDEX_TAIL: [(&str, u64); FILES.len() - COUNT] = {
+        let mut tail = [("", 0); FILES.len() - COUNT];
+        tail.copy_from_slice(FILES.split_at(COUNT).1);
+        tail
+    };
 
     #[link_section = ".image_index"]
     static PATHS: [u8; BYTES] = {
@@ -33,9 +40,9 @@ mod index {
     };
 
     #[link_section = ".image_index"]
-    pub(crate) static IMAGE_INDEX: [(&str, u64); FILES.len()] = {
-        let mut entries = [("", 0); FILES.len()];
-        entries.copy_from_slice(FILES);
+    pub(crate) static IMAGE_INDEX: [(&str, u64); COUNT] = {
+        let mut entries = [("", 0); COUNT];
+        entries.copy_from_slice(FILES.split_at(COUNT).0);
         let mut rest = PATHS.as_slice();
         let mut i = 0;
         while !rest.is_empty() {
@@ -49,7 +56,7 @@ mod index {
     };
 }
 #[cfg(kernel_index)]
-pub(crate) use index::IMAGE_INDEX;
+pub(crate) use index::{IMAGE_INDEX, INDEX_TAIL};
 
 // Private zero-filled database and rollback journal in the kernel guest.
 #[cfg(role = "kernel")]

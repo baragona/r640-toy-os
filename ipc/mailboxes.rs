@@ -110,6 +110,13 @@ pub const MIN_KERNEL_STACK_BYTES: usize = 440 * 1024;
 // are free for the service's read-only array of file names and lengths.
 pub const KERNEL_INDEX_BASE: usize = 0x1c4000;
 
+// Keep the sorted suffix in the service's read-only library when entries
+// alone exceed the high index window. Both ranges retain their ELF guards.
+pub const fn index_entries(files: &[(&str, u64)]) -> usize {
+    let capacity = ((2usize << 20) - KERNEL_INDEX_BASE) / core::mem::size_of::<(&str, u64)>();
+    if files.len() > capacity { capacity } else { files.len() }
+}
+
 // Pack whole paths into the space left after the fixed-size index entries.
 // The guest linker independently checks the end of this read-only segment.
 pub const fn index_path_bytes(files: &[(&str, u64)]) -> usize {
