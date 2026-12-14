@@ -195,8 +195,9 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
     assert_eq!(ept.permissions(sp), 3);
     assert_eq!(ept.permissions(resource_manager_calls::PAGE_WINDOW), 0);
     assert_eq!(ept.permissions(channel::KERNEL_LIBRARY_BASE - PAGE), 0);
-    if channel::WORKER_VMS != 0 {
-        let mounted = provisioned_storage(option_env!("WORKLOAD_TMPFS_MIB")).is_some();
+    let mounted = provisioned_storage(option_env!("WORKLOAD_TMPFS_MIB")).is_some();
+    if mounted || channel::LARGE_KERNEL_STACK {
+        assert!(channel::SERVICE_STACK_BYTES >= channel::MIN_KERNEL_STACK_BYTES);
         let high = 4 << 20;
         if mounted {
             assert_eq!(sp + 8, high + channel::SERVICE_STACK_BYTES);

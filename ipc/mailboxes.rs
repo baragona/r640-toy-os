@@ -130,7 +130,15 @@ pub const fn index_path_bytes(files: &[(&str, u64)]) -> usize {
     used
 }
 
-pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0;
+// Mounted services keep inode and descriptor metadata on the stack even
+// without fork workers. Decide the layout before per-service mount selection.
+const fn mounted(size: Option<&str>) -> bool {
+    matches!(size, Some(value) if !value.is_empty())
+}
+pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0
+    || mounted(option_env!("WORKLOAD_TMPFS_MIB"))
+    || mounted(option_env!("PEER_TMPFS_MIB"))
+    || mounted(option_env!("LOOPBACK_TMPFS_MIB"));
 // With a mounted tmpfs, reserve a service-only stack before its file blocks.
 // The unmapped gap below the grant guards against downward stack growth.
 pub const SERVICE_STACK_BYTES: usize = if LARGE_KERNEL_STACK { 1 << 20 } else { 0 };
