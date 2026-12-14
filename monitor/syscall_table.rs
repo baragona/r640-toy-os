@@ -7,7 +7,7 @@ pub enum Route { Shim, Concurrent, Exclusive }
 #[derive(Clone, Copy)]
 pub(super) enum Arguments {
     Direct, One, Two, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathOnly, AtPathFlags, RemoveDirectory,
-    DupFlags, Owner, PathMode, Path, Statx, Task,
+    DupFlags, Owner, PathMode, Path, PathOutput, Statx, Task,
 }
 
 // Scheduling applies to the original number, even when two ABI variants
@@ -59,7 +59,8 @@ static CALLS: [Option<Spec>; COUNT] = {
     register!(Exclusive, One, CLOSE, DUP, FSYNC, FDATASYNC, UMASK, 22 => PIPE2);
     register!(Exclusive, Owner, CHOWN, LCHOWN => CHOWN);
     register!(Exclusive, PathMode, MKDIR, CHMOD);
-    register!(Exclusive, Path, READLINK, UNLINK, CHDIR);
+    register!(Exclusive, Path, UNLINK, CHDIR);
+    register!(Exclusive, PathOutput, READLINK);
     register!(Exclusive, AtPath, 21 => FACCESSAT2, 4 => NEWFSTATAT, 6 => NEWFSTATAT);
     // No extended attributes are stored. listxattr and llistxattr return
     // an empty list for existing paths and preserve the service's lookup errors.

@@ -581,6 +581,12 @@ impl<'a> Sockets<'a> {
         };
         generation & !crate::link::channel::EXEC_GENERATION
     }
+    fn proc_table(&self, caller: usize, name: &[u8]) -> Option<usize> {
+        if name == b"self" { return Some(caller); }
+        let pid = numeric_pid(name)?;
+        (0..PROCESS_TABLES).find(|&table| self.process_id(table) == pid)
+    }
+
     fn sync_worker_descriptors(&mut self) -> Option<()> {
         for worker in 0..self.worker_generations.len() {
             use crate::link::channel::{worker_mailbox, worker_table, EXEC_GENERATION};
@@ -1727,7 +1733,19 @@ impl<'a> Sockets<'a> {
             WRITE if file_fd && c == body.len() as u64 => {
                 self.files.write(fd, body).map_or_else(|e| e, |n| n as i64)
             }
-            READLINK => self.files.readlink(body),
+            READLINK if c == 0 => -22,
+            READLINK => {
+                let target = body.strip_prefix(b"/proc/").and_then(|p| p.strip_suffix(b"/cwd"))
+                    .and_then(|name| self.proc_table(process, name))
+                    .and_then(|table| self.files.process_directory(table));
+                if let Some(path) = target {
+                    copied = path.len().min(c as usize).min(LIMIT);
+                    self.reply[8..8 + copied].copy_from_slice(&path[..copied]);
+                    copied as i64
+                } else {
+                    self.files.readlink(body)
+                }
+            }
             UTIMENSAT if timed_path && times.is_empty() => -22,
             UTIMENSAT if timed_path && fd as i32 != -100 => -9,
             UTIMENSAT if timed_path => self.files.update_file_time(fd, Some(body), times),
@@ -2197,12 +2215,17 @@ fn fixed_descriptor_limit_is_identical_for_read_and_write() {
     assert_eq!(resource_limit(1, 7, 1, &[]), Err(-38));
 }
 
+fn numeric_pid(name: &[u8]) -> Option<u32> {
+    if !matches!(name.first(), Some(b'1'..=b'9')) { return None; }
+    core::str::from_utf8(name).ok()?.parse().ok()
+}
+
 fn process_maps_open(pid: u32, dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
     use crate::link::channel::{PREFORK, PROC_MAPS_INDEX};
     if !PREFORK || pid == 0 || dir as i32 != -100 { return None; }
     if path != b"/proc/self/maps" {
         let name = path.strip_prefix(b"/proc/")?.strip_suffix(b"/maps")?;
-        if !matches!(name.first(), Some(b'1'..=b'9')) || core::str::from_utf8(name).ok()?.parse::<u32>().ok()? != pid {
+        if numeric_pid(name)? != pid {
             return None;
         }
     }

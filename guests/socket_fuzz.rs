@@ -209,6 +209,20 @@ fn list_open_descriptors(service: &mut sockets::Sockets) {
         }
     }
     assert!(pids.contains(&1));
+    let cwd = request(service, 0, [GETCWD, 0, 0, 256], &[]).1;
+    let target = cwd.strip_suffix(&[0]).unwrap();
+    for path in [b"/proc/self/cwd".as_slice(), b"/proc/1/cwd"] {
+        for limit in [1, 256] {
+            let (rc, link) = request(service, 0, [READLINK, 0, 0, limit], path);
+            let len = target.len().min(limit as usize);
+            assert_eq!(rc, len as i64);
+            assert_eq!(link, &target[..len]);
+        }
+        assert_eq!(request(service, 0, [READLINK, 0, 0, 0], path).0, -22);
+    }
+    for path in [b"/proc/0/cwd".as_slice(), b"/proc/01/cwd", b"/proc/4294967296/cwd"] {
+        assert_eq!(request(service, 0, [READLINK, 0, 0, 256], path).0, -2);
+    }
     let listing = u64::try_from(request(service, 0, open(root), b"self/fd/").0).unwrap();
     let closed = u64::try_from(request(service, 0, open(root), b"self/fd/").0).unwrap();
     assert_eq!(request(service, 0, [CLOSE, closed, 0, 0], &[]).0, 0);

@@ -497,6 +497,10 @@ impl Files {
         }
     }
 
+    pub fn process_directory(&self, table: usize) -> Option<&[u8]> {
+        Some(self.directory_path(*self.directories.get(table)?))
+    }
+
     pub fn directory(&self) -> &[u8] {
         self.directory_path(self.directories[self.process])
     }

@@ -235,6 +235,7 @@ fn canonical_call(gpr: &[u64; 15], op: u64, layout: Arguments) -> (u64, u64, u64
         Owner => (op, 0, a, c, b),
         PathMode => (op, 0, a, 0, b),
         Path => (op, 0, a, 0, 0),
+        PathOutput => (op, 0, a, b, c),
     }
 }
 
@@ -855,6 +856,8 @@ impl Process {
                 let extended = gpr[0] == 332;
                 if extended && (gpr[3] & !0x1900 != 0 || gpr[9] & 0x80000000 != 0) {
                     Some(22)
+                } else if nr == READLINK && option != 0 && !ram.user_range(c as usize, option.min(LIMIT as u64) as usize, true) {
+                    Some(14)
                 } else if nr == NEWFSTATAT && !ram.user_range(c as usize, if extended { 256 } else { STAT_BYTES }, true) {
                     Some(14)
                 } else {
@@ -863,7 +866,11 @@ impl Process {
                         Ok(len) => {
                             size = HEADER + len - 1;
                             args[2] = if matches!(nr, CHOWN | FACCESSAT2) { option } else if matches!(nr, OPENAT | MKDIR | CHMOD) { option & 0o777 } else { 0 };
-                            if nr == NEWFSTATAT {
+                            if nr == READLINK {
+                                let capacity = option.min(LIMIT as u64) as usize;
+                                args[3] = capacity as u64;
+                                expected = Reply::buffer(Output::Bytes, c as usize, capacity);
+                            } else if nr == NEWFSTATAT {
                                 args[2] = u64::from(threads);
                                 args[3] = option;
                                 expected = Reply::buffer(if extended { Output::Statx } else { Output::Fixed }, c as usize, STAT_BYTES);
@@ -1259,6 +1266,42 @@ mod tests {
             assert!(process.pending.is_none());
             assert_eq!(result as i64, want);
         }
+    }
+
+    #[test]
+    fn readlink_keeps_the_destination_private_and_bounds_the_reply() {
+        use super::super::channel::{Direction, Endpoint, Role};
+        use super::super::memory::{Ept, LinuxPages, STACK_TOP};
+        static BANK: MailboxBank = MailboxBank::new();
+        static HIGH: LinuxPages = LinuxPages::new();
+        static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::memory::workload::FILES, &BANK);
+        Ept::new().init(&MAPPED, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        let endpoint = BANK.socket_endpoint(0).unwrap();
+        let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
+        let base = STACK_TOP - 4096;
+        let mut process = Process::with_mailboxes(0, &BANK);
+        let path = b"/proc/self/cwd";
+        assert!(MAPPED.write(base, b"/proc/self/cwd\0"));
+        let dst = base + 128;
+        assert!(MAPPED.write(dst, b"xxxx"));
+        let mut regs = [0; 15];
+        regs[0] = READLINK;
+        regs[5] = base as u64;
+        regs[4] = dst as u64;
+        regs[3] = 3;
+        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        let mut packet = [0; HEADER + 14];
+        assert_eq!(service.receive(&mut packet), Received::Message(packet.len()));
+        assert_eq!(word(&packet, 2), Some(0));
+        assert_eq!(word(&packet, 3), Some(3));
+        assert_eq!(&packet[HEADER..], path);
+        assert!(service.send(&[3, 0, 0, 0, 0, 0, 0, 0, b'/', b't', b'm']));
+        let mut result = 0;
+        assert!(process.ready(&MAPPED, &mut result));
+        assert_eq!(result, 3);
+        let mut data = [0; 4];
+        assert!(MAPPED.read(dst, &mut data));
+        assert_eq!(&data, b"/tmx");
     }
 
     #[test]
