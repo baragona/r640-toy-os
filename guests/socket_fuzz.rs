@@ -1143,6 +1143,29 @@ fn socket_packets_and_ethernet_frames() {
     let mut reply = [0; 8 + abi::LIMIT];
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
+    if events::PRIVATE_INET && net::STREAM_PEER.is_some() && !net::SHARED_LOOPBACK
+        && link::channel::local_stream::Lane::COUNT >= 3 {
+        use abi::*;
+        // A published listener and an outbound socket can coexist with a
+        // private listener even when there is only one upstream grant.
+        let open = [SOCKET, 2, 1, 0];
+        let web = request(&mut service, 0, open, &[]).0 as u64;
+        let mut addr = [0; 16];
+        addr[0] = 2;
+        addr[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+        assert_eq!(request(&mut service, 0, [BIND, web, 0, 16], &addr).0, 0);
+        assert_eq!(request(&mut service, 0, [LISTEN, web, 1, 0], &[]).0, 0);
+        let outbound = u64::try_from(request(&mut service, 0, open, &[]).0).unwrap();
+        let local = u64::try_from(request(&mut service, 0, open, &[]).0).unwrap();
+        assert_ne!(local, outbound);
+        addr[2..4].fill(0);
+        addr[4..8].copy_from_slice(&net::LOOPBACK);
+        assert_eq!(request(&mut service, 0, [BIND, local, 0, 16], &addr).0, 0);
+        assert_eq!(request(&mut service, 0, [LISTEN, local, 1, 0], &[]).0, 0);
+        for fd in [local, outbound, web] {
+            assert_eq!(request(&mut service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        }
+    }
     // One active endpoint should not wait one service poll per idle slot.
     let caller = Endpoint {
         outbound: Direction::SocketCall,

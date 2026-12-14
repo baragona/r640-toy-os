@@ -369,7 +369,7 @@ impl<'a> Events<'a> {
     // A local port is scoped to this service VM. No network grant or path
     // entry is involved. Reserve the published port even if it is ephemeral.
     pub fn loopback_socket(&mut self, fd: u64, flags: u64, published: u16, operation: Loopback) -> i64 {
-        if !PRIVATE_INET || fd >= PROVISIONAL_END || (BASE..FD_LIMIT).contains(&fd) || self.index(fd).is_some() {
+        if !PRIVATE_INET || fd >= SOCKET_END || (BASE..FD_LIMIT).contains(&fd) || self.index(fd).is_some() {
             return -22;
         }
         let available = |port: u16| port != published && !self.objects.iter().flatten().any(|d|

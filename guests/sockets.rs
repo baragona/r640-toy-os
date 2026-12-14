@@ -1865,7 +1865,7 @@ impl<'a> Sockets<'a> {
             SOCKET if matches!(self.listener, Listener::Listening | Listener::Dialing) => {
                 let slot = if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() {
                     self.stream_number_free(DIAL_SLOT).then_some(DIAL_SLOT)
-                } else if crate::net::SECOND_STREAM_PEER.is_some() {
+                } else if crate::events::PRIVATE_INET || crate::net::SECOND_STREAM_PEER.is_some() {
                     self.spare_dial()
                 } else { None };
                 if let Some(slot) = slot {
@@ -1897,13 +1897,16 @@ impl<'a> Sockets<'a> {
                 self.descriptors[process].listener = Some(b & SOCK_CLOEXEC != 0);
                 listener_fd as i64
             }
-            BIND | LISTEN | ACCEPT if fd != listener_fd || self.listener == Listener::Closed => -9,
-            BIND if self.listener != Listener::Created || c != 16 || body.len() != 16 => -22,
-            BIND if crate::events::PRIVATE_INET && body[..2] == [2, 0] && body[4..8] == crate::net::LOOPBACK
+            BIND if crate::events::PRIVATE_INET && c == 16 && body.len() == 16
+                && ((fd == listener_fd && self.listener == Listener::Created)
+                    || ((fd == DIAL_FD || extra) && self.streams[dial].client == Some(0)))
+                && body[..2] == [2, 0] && body[4..8] == crate::net::LOOPBACK
                 && body[2..4] != LISTEN_PORT.to_be_bytes() => {
                 let port = u16::from_be_bytes([body[2], body[3]]);
                 self.loopback_socket(process, fd, crate::events::Loopback::Bind(port))
             }
+            BIND | LISTEN | ACCEPT if fd != listener_fd || self.listener == Listener::Closed => -9,
+            BIND if self.listener != Listener::Created || c != 16 || body.len() != 16 => -22,
             BIND if body[..2] != [2, 0] || body[2..4] != LISTEN_PORT.to_be_bytes()
                 || !(body[4..8] == [0; 4] || !crate::net::LOOPBACK_SERVER && body[4..8] == crate::net::ADDRESS
                     || crate::net::SHARED_LOOPBACK && body[4..8] == crate::net::LOOPBACK) =>
