@@ -94,7 +94,7 @@ impl<'a> Stream<'a> {
         self
     }
 
-    fn revoked(&self) -> bool { self.control.is_some_and(|page| !page.pair_live()) }
+    pub fn revoked(&self) -> bool { self.control.is_some_and(|page| !page.pair_live()) }
 
     pub fn set_listening(&self, listening: bool) {
         if listening { self.own.stream_flags.fetch_or(LISTENING, Release); }

@@ -4,6 +4,8 @@
 mod abi;
 #[path = "process_descriptors.rs"]
 mod process_descriptors;
+#[path = "stream_read_ahead.rs"]
+mod stream_read_ahead;
 use process_descriptors::{Backing, DescriptorTable, Standard};
 use super::{link::Link, tcp::Server};
 use crate::descriptors::{Fork, Slot};
@@ -195,6 +197,7 @@ struct Stream {
     // A socket opened before listen keeps its original number across connect.
     fd: u64,
     native: Native,
+    incoming: stream_read_ahead::ReadAhead,
     outgoing: bool,
     client: Option<u64>,
     nonblocking: bool,
@@ -202,8 +205,13 @@ struct Stream {
 }
 impl Stream {
     fn vacant(slot: usize) -> Self {
-        Self { fd: STREAM_FDS[slot], native: Native::Inactive, outgoing: false,
+        Self { fd: STREAM_FDS[slot], native: Native::Inactive, incoming: stream_read_ahead::ReadAhead::new(), outgoing: false,
             client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) }
+    }
+
+    fn release_native(&mut self) {
+        self.incoming.clear();
+        self.native.release();
     }
 
     fn index(streams: &[Self], fd: u64) -> Option<usize> {
@@ -212,7 +220,7 @@ impl Stream {
 
     fn readiness(&self) -> u32 {
         match self.native {
-            Native::Connected(grant) => grant.stream().readiness(),
+            Native::Connected(grant) => self.incoming.readiness(&grant.stream()),
             Native::Connecting(_) => 0,
             Native::Refused => 8 | 16,
             Native::Inactive => self.tcp.readiness(),
@@ -736,7 +744,7 @@ impl<'a> Sockets<'a> {
         // final FIN here, once every process has dropped its reference.
         for (index, stream) in self.streams.iter_mut().enumerate() {
             if stream.client.is_some() && self.descriptors.iter().all(|d| !d.owns(index)) {
-                stream.native.release();
+                stream.release_native();
                 let connected = stream.client == stream.tcp.stream_id();
                 stream.outgoing = false;
                 stream.client = None;
@@ -2016,14 +2024,14 @@ impl<'a> Sockets<'a> {
             READ | WRITE if matches!(state, Native::Refused) => -111,
             READ if native => {
                 let max = (c as usize).min(LIMIT);
-                match grant?.stream().read(&mut self.reply[8..8+max], b & MSG_PEEK != 0) {
-                    Ok(n) => { copied = n; if grant?.stream().readiness() & 1 == 0 { self.events.drained(fd, 1); } n as i64 }
+                match self.streams[index].incoming.read(&grant?.stream(), &mut self.reply[8..8+max], b & MSG_PEEK != 0) {
+                    Ok(n) => { copied = n; if self.streams[index].readiness() & 1 == 0 { self.events.drained(fd, 1); } n as i64 }
                     Err(crate::link::channel::local_stream::StreamError::WouldBlock) =>
                         return self.wait_or_again(self.streams[index].nonblocking || b & MSG_DONTWAIT != 0),
                     Err(_) => -5,
                 }
             }
-            WRITE if native && c == body.len() as u64 => match grant?.stream().write(body) {
+            WRITE if native && c == body.len() as u64 => match self.streams[index].incoming.write(&grant?.stream(), body) {
                 Ok(n) => { if grant?.stream().readiness() & 4 == 0 { self.events.drained(fd, 4); } n as i64 }
                 Err(crate::link::channel::local_stream::StreamError::WouldBlock) => {
                     let nonblocking = self.streams[index].nonblocking || b & MSG_DONTWAIT != 0;
@@ -2033,7 +2041,7 @@ impl<'a> Sockets<'a> {
                 Err(_) => -5,
             },
             SHUTDOWN if native && b <= 2 => {
-                if b != 1 { grant?.stream().shutdown_read(); }
+                if b != 1 { self.streams[index].incoming.clear(); grant?.stream().shutdown_read(); }
                 if b != 0 { grant?.stream().shutdown_write(); }
                 0
             }
@@ -2078,7 +2086,7 @@ impl<'a> Sockets<'a> {
                 if self.descriptors.iter().all(|d| !d.owns(index)) {
                     let s = &mut self.streams[index];
                     if !matches!(s.native, Native::Inactive) {
-                        s.native.release();
+                        s.release_native();
                     } else if (outbound && s.tcp.stream_id().is_some()) || s.client == s.tcp.stream_id() {
                         frame = s.tcp.stream_close(out);
                     }
