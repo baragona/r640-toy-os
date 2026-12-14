@@ -575,12 +575,20 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             let helper = helpers.and_then(|(turn, threads, limit)| {
                 threads.wait(|group| {
                     let live = group.live_mask() & ((1usize << limit) - 1);
-                    let slot = super::runqueue::thread_for_turn(live, lane,
-                        if matches!(ROLES[vm_index(id)], Role::Worker(_)) { channel::WORKER_VCPUS } else { 1 },
-                        turn.fetch_add(1, Relaxed))?;
-                    // Keep the turn cursor moving. A blocked helper yields
-                    // this turn to its lane without loading a second VMCS.
-                    if slot == 0 || group.helper_blocked(slot) { return None; }
+                    let worker = matches!(ROLES[vm_index(id)], Role::Worker(_));
+                    let lanes = if worker { channel::WORKER_VCPUS } else { 1 };
+                    let slot = if worker && lanes == 1 {
+                        // The worker queue claim owns this cursor until yield.
+                        let mut cursor = turn.load(Relaxed);
+                        let next = super::runqueue::next_runnable(live, &mut cursor, |s| group.helper_blocked(s));
+                        turn.store(cursor, Relaxed);
+                        next?
+                    } else {
+                        let slot = super::runqueue::thread_for_turn(live, lane, lanes, turn.fetch_add(1, Relaxed))?;
+                        if slot != 0 && group.helper_blocked(slot) { return None; }
+                        slot
+                    };
+                    if slot == 0 { return None; }
                     let bank = match ROLES[vm_index(id)] {
                         Role::SecondProcess => Some(process_index(vm_index(id))),
                         Role::Worker(worker) => channel::worker_bank(worker),

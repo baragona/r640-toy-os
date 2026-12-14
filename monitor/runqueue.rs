@@ -103,6 +103,22 @@ pub fn thread_for_turn(live: usize, lane: usize, lanes: usize, turn: usize) -> O
     Some(eligible.trailing_zeros() as usize)
 }
 
+// A syscall can exit several times before the thread returns to user code.
+// Keep a short run of turns on one thread, giving up the rest on a wait.
+// The outer run queue still arbitrates between VMs on every exit.
+const THREAD_TURNS: usize = 16;
+pub fn next_runnable(live: usize, cursor: &mut usize, blocked: impl Fn(usize) -> bool) -> Option<usize> {
+    for _ in 0..live.count_ones() {
+        let slot = thread_for_turn(live, 0, 1, *cursor / THREAD_TURNS)?;
+        if !blocked(slot) {
+            *cursor = cursor.wrapping_add(1);
+            return Some(slot);
+        }
+        *cursor = cursor.wrapping_add(THREAD_TURNS - *cursor % THREAD_TURNS);
+    }
+    None
+}
+
 pub struct Turn<'a> {
     ready: &'a AtomicUsize,
     bit: usize,
@@ -139,6 +155,22 @@ mod tests {
         assert_eq!(checked, [1; 3]);
         assert_eq!(visited, [0, 1, 2, 3, 4, 5, 6, 7, 72, 74]);
         assert_eq!(ready, [0xff, 0, 0b100]);
+    }
+
+    #[test]
+    fn thread_turns_are_bounded_and_waits_yield_immediately() {
+        let mut cursor = 0;
+        let live = 0b10101;
+        for _ in 0..THREAD_TURNS {
+            assert_eq!(next_runnable(live, &mut cursor, |_| false), Some(0));
+        }
+        assert_eq!(next_runnable(live, &mut cursor, |_| false), Some(2));
+        assert_eq!(next_runnable(live, &mut cursor, |s| s == 2), Some(4));
+        assert_eq!(next_runnable(live, &mut cursor, |_| true), None);
+        assert_eq!(next_runnable(0, &mut cursor, |_| unreachable!()), None);
+        cursor = usize::MAX;
+        assert_eq!(next_runnable(0b101, &mut cursor, |s| s == 2), Some(0));
+        assert_eq!(cursor, 1);
     }
 
     #[test]
