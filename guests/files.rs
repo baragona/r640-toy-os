@@ -1733,6 +1733,13 @@ impl Files {
         Some(&scratch[..end])
     }
 
+    pub fn script_header(&mut self, path: &[u8], out: &mut [u8]) -> Result<usize, i64> {
+        let i = self.temporary_index(path).ok_or(-2)?;
+        let file = &mut self.temporary[i];
+        if file.fifo.is_some() || file.symlink || file.mode & 0o111 == 0 { return Err(-13); }
+        Ok(file.read(&self.blocks, 0, out))
+    }
+
     pub fn access(&self, dir: u64, path: &[u8], mode: u64) -> i64 {
         if mode & !7 != 0 { return -22; }
         let mut record = [0; 144];
@@ -2768,4 +2775,22 @@ fn packaged_directory_cursor_skips_subtrees_across_duplicate_handles() {
     assert_eq!(files.seek(fd, 0, 0), 0);
     assert_eq!(files.entries(copy, &mut entry), Ok(24));
     assert_eq!(&entry[19..21], b".\0");
+}
+
+
+#[test]
+fn script_header_requires_executable_storage_and_preserves_offset() {
+    let mut files = Files::new();
+    let path = b"/tmp/runner";
+    let mut bytes = [0; 16];
+    assert_eq!(files.script_header(path, &mut bytes), Err(-2));
+    let fd = files.create_temp(u64::from(AT_FDCWD), path, 0x42, 0o600).unwrap();
+    assert!(fd >= 0);
+    let fd = fd as u64;
+    assert_eq!(files.write(fd, b"#!/bin/sh\necho hi\n"), Ok(18));
+    assert_eq!(files.script_header(path, &mut bytes), Err(-13));
+    assert_eq!(files.fchmod(fd, 0o700), 0);
+    assert_eq!(files.script_header(path, &mut bytes), Ok(16));
+    assert_eq!(&bytes, b"#!/bin/sh\necho h");
+    assert_eq!(files.read(fd, &mut bytes), Ok(0));
 }

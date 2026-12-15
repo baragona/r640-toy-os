@@ -352,6 +352,8 @@ enum FileMapping {
 
 #[derive(Clone, Copy)]
 enum Reply {
+    Script { rip: u64, path: [u8; SCRIPT_BYTES], len: usize },
+    ScriptReady { rip: u64, path: [u8; SCRIPT_BYTES], len: usize, header: [u8; SCRIPT_BYTES], size: usize },
     MapFile { len: usize, mapping: FileMapping },
     Mapped(u64),
     StreamMessage { header: usize, dst: usize, capacity: usize, control: (usize, usize) },
@@ -420,17 +422,41 @@ impl Process {
     // A helper can yield before loading its VMCS. Keep its timeout running
     // even if it never enters ready() before the service sends its reply.
     pub fn waiting_for_service(&self) -> bool {
-        if matches!(self.pending, None | Some(Reply::Mapped(_))) { return false; }
+        if matches!(self.pending, None | Some(Reply::Mapped(_) | Reply::ScriptReady { .. })) { return false; }
         let Some(mail) = self.mailboxes.socket_endpoint(self.slot) else { return false; };
         if mail.unread() { return false; }
         if self.needs_clock() { self.mailboxes.set_clock(self.slot, true); }
         true
     }
 
-    pub fn waiting_slot(&self) -> Option<usize> { self.pending.map(|_| self.slot) }
+    pub fn waiting_slot(&self) -> Option<usize> {
+        self.pending.filter(|r| !matches!(r, Reply::ScriptReady { .. })).map(|_| self.slot)
+    }
+
+    pub fn request_script(&mut self, ram: &Ram, address: usize, rip: u64) -> Result<(), i32> {
+        let mut path = [0; SCRIPT_BYTES];
+        let len = copy_cstr(ram, address, &mut path)? - 1;
+        if len == 0 { return Err(2); }
+        let mut packet = [0; HEADER + SCRIPT_BYTES];
+        packet[HEADER..HEADER + len].copy_from_slice(&path[..len]);
+        match self.publish([SCRIPT_HEADER, 0, 0, 0], &mut packet[..HEADER + len], Reply::Script { rip, path, len }) {
+            Some(true) => Ok(()),
+            _ => Err(11),
+        }
+    }
+
+    pub fn script_retry(&self) -> Option<u64> {
+        match self.pending { Some(Reply::ScriptReady { rip, .. }) => Some(rip), _ => None }
+    }
+
+    pub fn take_script(&mut self, f: impl FnOnce(&[u8], &[u8]) -> Result<usize, i32>) -> Option<Result<usize, i32>> {
+        let Some(Reply::ScriptReady { path, len, header, size, .. }) = self.pending else { return None };
+        self.pending = None;
+        Some(f(&path[..len], &header[..size]))
+    }
 
     pub fn drain_on_exit(&mut self) -> bool {
-        if matches!(self.pending, None | Some(Reply::Mapped(_))) { self.pending = None; return true; }
+        if matches!(self.pending, None | Some(Reply::Mapped(_) | Reply::ScriptReady { .. })) { self.pending = None; return true; }
         let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) else { return false };
         endpoint.cancel_call();
         if endpoint.try_receive(&mut []) == Received::Empty { return false; }
@@ -501,6 +527,7 @@ impl Process {
         let Some(expected) = self.pending else {
             return true;
         };
+        if self.script_retry().is_some() { return true; }
         if matches!(expected, Reply::MapFile { .. }) { return false; }
         if let Reply::Mapped(value) = expected {
             self.pending = None;
@@ -550,6 +577,17 @@ impl Process {
             return true;
         };
         let data = &bytes[8..];
+        if let Reply::Script { rip, path, len } = expected {
+            if (-4095..0).contains(&ret) && data.is_empty() {
+                *result = ret as u64;
+            } else if ret == data.len() as i64 && data.len() <= SCRIPT_BYTES {
+                let mut header = [0; SCRIPT_BYTES];
+                header[..data.len()].copy_from_slice(data);
+                self.pending = Some(Reply::ScriptReady { rip, path, len, header, size: data.len() });
+                *result = SCRIPT_HEADER;
+            }
+            return true;
+        }
         if let Reply::Buffer { layout, addr: dst, capacity, next } = expected {
             let marker = ret == FULL_FILE_CHUNK && capacity == LIMIT
                 && matches!(next, Some(Continuation { offset: None, .. }));
@@ -609,7 +647,7 @@ impl Process {
                     ram.write(header + 48, &flags.to_ne_bytes());
                     true
                 }
-                Reply::Buffer { .. } | Reply::MapFile { .. } | Reply::Mapped(_) => false,
+                Reply::Buffer { .. } | Reply::MapFile { .. } | Reply::Mapped(_) | Reply::Script { .. } | Reply::ScriptReady { .. } => false,
                 Reply::Address { dst, len, capacity } => {
                     let copied = capacity.min(data.len());
                     if !valid_socket_address(data)
@@ -1146,6 +1184,30 @@ impl Process {
 mod tests {
     use super::*;
     static RAM: Ram = Ram::new();
+
+    #[test]
+    fn script_reply_is_bounded_and_consumed_once() {
+        let mut process = Process::new(0);
+        let mut path = [0; SCRIPT_BYTES];
+        path[..4].copy_from_slice(b"tool");
+        let mut packet = [0; 8 + SCRIPT_BYTES + 1];
+        packet[8..13].copy_from_slice(b"#!/sh");
+        for (ret, size, expected) in [(5i64, 4, -5i64), (257, 257, -5), (-2, 0, -2), (-2, 1, -5), (5, 5, 59)] {
+            process.pending = Some(Reply::Script { rip: 123, path, len: 4 });
+            packet[..8].copy_from_slice(&ret.to_le_bytes());
+            let mut result = 0;
+            assert!(process.complete(&RAM, &mut result, Received::Message(8 + size), &packet));
+            assert_eq!(result as i64, expected);
+            assert_eq!(process.waiting_slot(), None);
+            assert_eq!(process.script_retry(), (expected == 59).then_some(123));
+        }
+        assert_eq!(process.take_script(|p, h| {
+            assert_eq!(p, b"tool");
+            assert_eq!(h, b"#!/sh");
+            Ok(3)
+        }), Some(Ok(3)));
+        assert_eq!(process.script_retry(), None);
+    }
 
     #[test]
     fn guest_cpu_only_advertises_available_v2_instructions() {

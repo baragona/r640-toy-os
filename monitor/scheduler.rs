@@ -1407,6 +1407,9 @@ fn step(
                 cpu.generation = 0;
             }
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
+            if ready {
+                if let Some(rip) = g.syscall().script_retry() { vmx::resume_syscall(rip)?; }
+            }
             if !ready && g.syscall().mapping_ready() {
                 mapping = true;
                 return Some(false);
@@ -1688,9 +1691,21 @@ fn step(
                         let cwd = if worker {
                             ram.mailboxes().socket_endpoint(mailbox)?.peer.exec_cwd(&mut directory)
                         } else { &[] };
-                        let index = match args.capture_program(ram, grants, current, cwd, arg as usize,
-                            [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize]) {
+                        let vectors = [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize];
+                        let script = group.syscall().take_script(|path, header|
+                            args.capture_script(ram, grants, path, header, vectors));
+                        let target = script.unwrap_or_else(|| args.capture_program(ram, grants, current, cwd, arg as usize, vectors));
+                        let index = match target {
                             Ok(index) => index,
+                            // Only an idle single-threaded worker can retry without
+                            // a sibling changing the address space during lookup.
+                            Err(2) if script.is_none() && worker && group.live_mask() == 1 => {
+                                match group.syscall().request_script(ram, arg as usize, rip as u64) {
+                                    Ok(()) => cpu.spin_reply = group.syscall().waiting_slot(),
+                                    Err(errno) => cpu.regs.gpr[0] = (-i64::from(errno)) as u64,
+                                }
+                                return Some(true);
+                            }
                             Err(errno) => { cpu.regs.gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
                         };
                         let (index, image) = match args.executable(grants, ram.image_files(), index) {

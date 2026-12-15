@@ -910,7 +910,7 @@ impl<'a> Sockets<'a> {
         let directory = self.files.directory();
         let base_path = open_dir.unwrap_or(directory);
         let mut absolute = [0; LIMIT];
-        let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
+        let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, SCRIPT_HEADER | READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
             || at_path && fd as i32 == -100);
         // The selected base is already a directory. Consume leading "./"
         // components without changing which directory owns the lookup.
@@ -1741,6 +1741,10 @@ impl<'a> Sockets<'a> {
             UNLINKAT if c == 0x200 => self.files.remove_directory(body, &self.events),
             UNLINKAT if c != 0 => -22,
             UNLINKAT | UNLINK => self.events.unix_unlink(body).unwrap_or_else(|| self.files.unlink(body)),
+            SCRIPT_HEADER => match self.files.script_header(body, &mut self.reply[8..8 + SCRIPT_BYTES.min(LIMIT)]) {
+                Ok(n) => { copied = n; n as i64 }
+                Err(errno) => errno,
+            },
             FACCESSAT2 => self.files.access(fd, body, c),
             CHDIR | FCHDIR => {
                 let result = if nr == CHDIR { self.files.change_directory(body) }

@@ -53,6 +53,13 @@ The primary's reserved exec slot defaults to the packaged executable.
 Set LINUX_EXEC_CHILD explicitly for a different helper. Service addresses
 and resource grants remain deployment settings.
 
+A single-threaded worker on one vCPU can also run an executable script
+created in writable storage. The service reads up to 256 bytes for the
+`#!` line. Its absolute interpreter path must name an executable granted
+to that image. The interpreter opens the script by path, so a concurrent
+edit can change the body it reads. Writable ELF files cannot be launched
+through this lookup.
+
 To package the static HTTP demo as a standalone application VM, run from
 the repository root with a fresh staging directory.
 

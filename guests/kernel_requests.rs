@@ -5,6 +5,9 @@
 // is a signed word followed by read data. Each thread slot can have one call in flight.
 pub const READ: u64 = 0;
 pub const WRITE: u64 = 1;
+// Internal lookup only. The service returns bytes, never an executable grant.
+pub const SCRIPT_HEADER: u64 = 59;
+pub const SCRIPT_BYTES: usize = 256;
 pub const READLINK: u64 = 89;
 pub const LSEEK: u64 = 8;
 pub const DUP: u64 = 32;

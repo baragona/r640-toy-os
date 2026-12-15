@@ -90,32 +90,45 @@ impl Arguments {
             let path = *paths.get(index).ok_or(2)?;
             let data = files.iter().find(|(name, _)| *name == path).ok_or(2)?.1;
             if data.starts_with(b"\x7fELF") { return Ok((index, data)); }
-            let header = data.strip_prefix(b"#!").ok_or(8)?;
-            let line_end = header.iter().take(254).position(|&c| c == b'\n')
-                .or_else(|| (header.len() < 254).then_some(header.len())).ok_or(8)?;
             if depth == 4 { return Err(40); }
-            let line = core::str::from_utf8(&header[..line_end]).map_err(|_| 8)?.trim_matches([' ', '\t']);
-            if line.as_bytes().contains(&0) { return Err(8); }
-            let (interpreter, option) = line.split_once([' ', '\t']).unwrap_or((line, ""));
-            if !interpreter.starts_with('/') { return Err(8); }
-            index = paths.iter().position(|&p| p == interpreter).ok_or(2)?;
-            let option = option.trim_start_matches([' ', '\t']);
-            let prefix = [interpreter, option, path];
-            let count = if option.is_empty() { 2 } else { 3 };
-            let skip = usize::from(self.counts[0] != 0);
-            let end = self.counts.iter().sum::<usize>();
-            if end - skip + count > self.offsets.len() { return Err(7); }
-            self.offsets.copy_within(skip..end, count);
-            for (i, arg) in prefix.into_iter().filter(|s| !s.is_empty()).enumerate() {
-                let next = self.used.checked_add(arg.len()).ok_or(7)?;
-                self.strings.get_mut(self.used..next).ok_or(7)?.copy_from_slice(arg.as_bytes());
-                *self.strings.get_mut(next).ok_or(7)? = 0;
-                self.offsets[i] = self.used;
-                self.used = next + 1;
-            }
-            self.counts[0] = self.counts[0] - skip + count;
+            index = self.interpreter(paths, path, data)?;
         }
         Err(40)
+    }
+
+    pub fn capture_script(&mut self, source: &Ram, grants: &[&str], path: &[u8],
+        header: &[u8], vectors: [usize; 2]) -> Result<usize, i32> {
+        self.capture_vectors(source, path, vectors)?;
+        self.interpreter(grants, core::str::from_utf8(path).map_err(|_| 8)?, header)
+    }
+
+    // A writable file can supply an interpreter line only. Its contents are
+    // never passed to the ELF loader, even if the service returns ELF magic.
+    fn interpreter(&mut self, paths: &[&str], path: &str, data: &[u8]) -> Result<usize, i32> {
+        let header = data.strip_prefix(b"#!").ok_or(8)?;
+        let line_end = header.iter().take(254).position(|&c| c == b'\n')
+            .or_else(|| (header.len() < 254).then_some(header.len())).ok_or(8)?;
+        let line = core::str::from_utf8(&header[..line_end]).map_err(|_| 8)?.trim_matches([' ', '\t']);
+        if line.as_bytes().contains(&0) { return Err(8); }
+        let (interpreter, option) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+        if !interpreter.starts_with('/') { return Err(8); }
+        let index = paths.iter().position(|&p| p == interpreter).ok_or(2)?;
+        let option = option.trim_start_matches([' ', '\t']);
+        let prefix = [interpreter, option, path];
+        let count = if option.is_empty() { 2 } else { 3 };
+        let skip = usize::from(self.counts[0] != 0);
+        let end = self.counts.iter().sum::<usize>();
+        if end - skip + count > self.offsets.len() { return Err(7); }
+        self.offsets.copy_within(skip..end, count);
+        for (i, arg) in prefix.into_iter().filter(|s| !s.is_empty()).enumerate() {
+            let next = self.used.checked_add(arg.len()).ok_or(7)?;
+            self.strings.get_mut(self.used..next).ok_or(7)?.copy_from_slice(arg.as_bytes());
+            *self.strings.get_mut(next).ok_or(7)? = 0;
+            self.offsets[i] = self.used;
+            self.used = next + 1;
+        }
+        self.counts[0] = self.counts[0] - skip + count;
+        Ok(index)
     }
 
     pub fn capture(&mut self, source: &Ram, allowed: &[u8], path: usize, vectors: [usize; 2]) -> Result<(), i32> {
@@ -486,4 +499,20 @@ fn worker_cmdline_uses_only_argv_and_follows_script_rewrites() {
     assert_eq!(BANK.read_command(42, 0, &mut out), None);
     generation.store(43 | EXEC_GENERATION, Release);
     assert_eq!(BANK.read_command(43, 0, &mut out), None);
+}
+
+#[test]
+fn script_header_selects_only_a_granted_interpreter() {
+    let mut args = Arguments::new();
+    let grants = ["/bin/sh"];
+    for data in [b"\x7fELF".as_slice(), b"#!relative", b"#!/bin/sh\0", &[b'x'; 256]] {
+        assert_eq!(args.interpreter(&grants, "./tool", data), Err(8));
+    }
+    assert_eq!(args.interpreter(&grants, "./tool", b"#!/other"), Err(2));
+    args.capture_image_launch(b"\x02\x01old\0last\0K=V\0", b"./tool").unwrap();
+    assert_eq!(args.interpreter(&grants, "./tool", b"#!/bin/sh -e\nbody"), Ok(0));
+    assert_eq!(args.counts, [4, 1]);
+    for (i, expected) in ["/bin/sh", "-e", "./tool", "last", "K=V"].iter().enumerate() {
+        assert_eq!(args.strings[args.offsets[i]..].split(|&c| c == 0).next(), Some(expected.as_bytes()));
+    }
 }

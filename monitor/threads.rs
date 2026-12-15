@@ -564,6 +564,9 @@ impl Threads {
             t.syscall.interrupt_wait();
         }
         if !t.syscall.ready(ram, &mut regs.gpr[0]) { return Some(false); }
+        // A worker with a validated script reply re-enters the same SYSCALL.
+        // Defer signals until the retry consumes its saved pathname and header.
+        if t.syscall.script_retry().is_some() { return Some(true); }
         // Deliver only to a runnable user context. No restart of a blocked
         // syscall or nested signal frame is needed for this notification.
         if self.child_notice && t.pending_signal.is_none() && t.signal_return.is_none()
