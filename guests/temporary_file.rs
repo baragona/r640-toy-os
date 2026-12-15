@@ -125,6 +125,9 @@ impl TemporaryFile {
     pub fn proc_link(&self) -> Option<(&[u8], bool)> {
         (self.name_len != 0).then_some((&self.name[..self.name_len], self.deleted))
     }
+    pub(super) fn rebase(&mut self, source: &[u8], dest: &[u8], apply: bool) -> bool {
+        self.deleted || super::directory_rename::rebase(&mut self.name, &mut self.name_len, source, dest, apply)
+    }
     pub fn rename(&mut self, name: &[u8]) -> Result<(), i64> {
         let dest = self.name.get_mut(..name.len()).ok_or(-36)?;
         dest.copy_from_slice(name);

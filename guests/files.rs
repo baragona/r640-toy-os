@@ -7,6 +7,8 @@ mod ram_file;
 pub(crate) mod temporary_file;
 #[path = "named_pipe.rs"]
 mod named_pipe;
+#[path = "directory_rename.rs"]
+mod directory_rename;
 const UNNAMED_FILE_BIT: u64 = 0o20000000;
 const O_TMPFILE: u64 = UNNAMED_FILE_BIT | 0o200000; // Linux also requires O_DIRECTORY.
 const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else { 2 };
@@ -1495,6 +1497,9 @@ impl Files {
             return 0;
         }
         let source = match resolve(cwd, &paths[..split], &mut source_buf) { Ok(p) => p, Err(e) => return e };
+        if self.temporary_directories.iter().any(|d| d.matches(source)) {
+            return self.rename_tree(source, dest, events);
+        }
         let Some(index) = self.temporary_index(source) else { return -2 };
         if mount_for_child(source) != Some(root) { return -18; }
         if replaced == Some(index) { return 0; }
