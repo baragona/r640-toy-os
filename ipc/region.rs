@@ -136,3 +136,16 @@ fn a_departure_invalidates_the_snapshot_without_closing_surviving_peers() {
     page.depart(1);
     assert_eq!(page.snapshot(), Snapshot { members: 0, epoch: 4 });
 }
+
+// Membership only shrinks. A different reader leaving cannot invalidate
+// this copy. The grant supplies the reader number and its private cursor.
+impl super::lane::Consumer<'_> {
+    #[allow(dead_code)]
+    pub(crate) fn receive_broadcast(&self, control: &Control, member: u32, dst: &mut [u8])
+        -> Result<Option<usize>, super::lane::InvalidCursor>
+    {
+        if !(1..32).contains(&member) { return Err(super::lane::InvalidCursor); }
+        let required = 1 | (1 << member);
+        self.read_checked(dst, false, || control.snapshot().members & required == required)
+    }
+}

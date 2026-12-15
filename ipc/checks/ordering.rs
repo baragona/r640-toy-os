@@ -181,3 +181,32 @@ fn closing_a_pair_during_publication_never_commits_a_discarded_write() {
         }
     });
 }
+
+#[test]
+fn broadcast_checks_both_endpoints_even_when_the_region_stays_open() {
+    for departing in [0, 1, 2] {
+        loom::model(move || {
+            let control = Arc::new(region::Control::new(0b111));
+            let peer = control.clone();
+            let exit = thread::spawn(move || peer.depart(departing));
+            let bytes = [AtomicU8::new(42)];
+            let head = AtomicU32::new(1);
+            let cursor = AtomicU32::new(0);
+            let rx = lane::Consumer { bytes: &bytes, head: &head, cursor: &cursor };
+            let mut out = [0];
+            for invalid in [0, 32, u32::MAX] {
+                assert_eq!(rx.receive_broadcast(&control, invalid, &mut out), Err(lane::InvalidCursor));
+            }
+            let result = rx.receive_broadcast(&control, 1, &mut out).unwrap();
+            exit.join().unwrap();
+            assert!(!control.snapshot().closed());
+            match result {
+                Some(1) => assert_eq!((out, rx.available()), ([42], Ok(0))),
+                None if departing != 2 => assert_eq!((out, rx.available()), ([0], Ok(1))),
+                _ => panic!("unexpected broadcast result"),
+            }
+            assert_eq!(rx.receive_broadcast(&control, 1, &mut out),
+                Ok((departing == 2).then_some(0)));
+        });
+    }
+}
