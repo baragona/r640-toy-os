@@ -381,3 +381,23 @@ fn signal_mask_updates_are_local_to_the_calling_thread() {
     assert_eq!(thread.signal_mask, 6);
     assert_eq!(signal_mask(99, 0, 2, 8, &mut thread, |_, _, old| Some(old)), 0);
 }
+
+// Linux timespec/timeval fields are signed. Round partial ticks upward so
+// the service and the thread scheduler cannot expire a request early.
+pub fn timeout_ms(seconds: u64, fraction: u64, units: u64) -> Option<u64> {
+    if !matches!(units, 1_000_000 | 1_000_000_000)
+        || seconds > i64::MAX as u64 || fraction >= units { return None; }
+    Some(seconds.saturating_mul(1000).saturating_add(fraction.div_ceil(units / 1000)))
+}
+
+#[test]
+fn signed_timeouts_round_up_and_saturate() {
+    for units in [1_000_000, 1_000_000_000] {
+        assert_eq!(timeout_ms(0, 0, units), Some(0));
+        assert_eq!(timeout_ms(1, 1, units), Some(1001));
+        assert_eq!(timeout_ms(1, units - 1, units), Some(2000));
+        assert_eq!(timeout_ms(0, units, units), None);
+        assert_eq!(timeout_ms(u64::MAX, 0, units), None);
+        assert_eq!(timeout_ms(i64::MAX as u64, 0, units), Some(u64::MAX));
+    }
+}

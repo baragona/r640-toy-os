@@ -905,9 +905,9 @@ impl Threads {
                 if !ram.user_range(c as usize, 16, false) { return Some(EFAULT); }
                 let sec = read64(ram, c as usize);
                 let ns = read64(ram, c as usize + 8);
-                if sec > i64::MAX as u64 || ns >= 1_000_000_000 { return Some(EINVAL); }
+                let Some(duration) = super::shim_syscalls::timeout_ms(sec, ns, 1_000_000_000)
+                    else { return Some(EINVAL) };
                 let now = millis(a)?;
-                let duration = sec.saturating_mul(1000).saturating_add(ns.div_ceil(1_000_000));
                 let end = if b == 0 { now.saturating_add(duration) } else { duration };
                 if end > now {
                     self.slots[self.active].wait = Some(Wait {
@@ -945,13 +945,9 @@ impl Threads {
                             }
                             let sec = read64(ram, d as usize);
                             let ns = read64(ram, d as usize + 8);
-                            if ns >= 1_000_000_000 {
-                                return Some(EINVAL);
-                            }
+                            let Some(mut end) = super::shim_syscalls::timeout_ms(sec, ns, 1_000_000_000)
+                                else { return Some(EINVAL) };
                             let clock = if b & 256 != 0 { 0 } else { 1 };
-                            let mut end = sec
-                                .saturating_mul(1000)
-                                .saturating_add(ns.div_ceil(1_000_000));
                             if op == 0 {
                                 end = end.saturating_add(millis(clock)?);
                             }

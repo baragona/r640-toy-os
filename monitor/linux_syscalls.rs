@@ -91,9 +91,8 @@ fn wait_deadline(ram: &Ram, ptr: usize, units_per_second: u64) -> Result<u64, i3
     let words = time.as_chunks::<8>().0;
     let seconds = u64::from_ne_bytes(words[0]);
     let fraction = u64::from_ne_bytes(words[1]);
-    if seconds > i64::MAX as u64 || fraction >= units_per_second { return Err(22); }
-    Ok(now_ms().saturating_add(seconds.saturating_mul(1000))
-        .saturating_add(fraction.div_ceil(units_per_second / 1000)))
+    let duration = super::shim_syscalls::timeout_ms(seconds, fraction, units_per_second).ok_or(22)?;
+    Ok(now_ms().saturating_add(duration))
 }
 
 // Return the length including the terminator so two pathnames can be packed
