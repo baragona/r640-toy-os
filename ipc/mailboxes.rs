@@ -8,6 +8,8 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
+#[path = "reply_wait.rs"]
+mod reply_wait;
 #[path = "lane.rs"]
 pub(crate) mod lane;
 #[path = "region.rs"]
@@ -998,12 +1000,10 @@ impl<'a> Endpoint<'a> {
     // Store before sampling publication. The sender publishes before checking
     // the flag, so one side observes the other even across physical sockets.
     pub fn arm_for_reply(&self) -> bool {
-        self.own.waiting_for_reply.store(1, core::sync::atomic::Ordering::SeqCst);
-        !self.unread()
+        reply_wait::arm(&self.own.waiting_for_reply, || self.unread())
     }
     pub fn peer_armed(&self) -> bool {
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        self.peer.waiting_for_reply.load(Acquire) != 0
+        reply_wait::needs_wake(&self.peer.waiting_for_reply)
     }
     pub fn unread(&self) -> bool {
         self.peer.published.load(Acquire) != self.own.acknowledged.load(Relaxed)

@@ -286,3 +286,27 @@ fn a_retired_writer_cannot_turn_closure_into_a_cursor_error() {
         assert_eq!(rx.receive_broadcast(&pair.0, 1, &mut out), Ok(None));
     });
 }
+
+#[path = "../reply_wait.rs"]
+mod reply_wait;
+
+#[test]
+fn racing_reply_cannot_leave_a_socket_parked() {
+    use loom::sync::atomic::Ordering::{Acquire, Release};
+    loom::model(|| {
+        let shared = Arc::new((doorbells::Doorbells::<1>::new(), AtomicU8::new(0), AtomicU32::new(0)));
+        let server = shared.clone();
+        let sender = thread::spawn(move || {
+            server.2.store(1, Release);
+            if reply_wait::needs_wake(&server.1) {
+                server.0.wake_socket(0);
+            }
+        });
+        shared.0.park_socket(0);
+        if !reply_wait::arm(&shared.1, || shared.2.load(Acquire) != 0) {
+            shared.0.wake_socket(0);
+        }
+        sender.join().unwrap();
+        assert!(!shared.0.is_sleeping(0));
+    });
+}
