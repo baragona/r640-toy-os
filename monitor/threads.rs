@@ -723,7 +723,7 @@ impl Threads {
     pub fn syscall(&mut self) -> &mut super::linux_syscalls::Process {
         &mut self.slots[self.active].syscall
     }
-    // Keep a permutation of slots. Only live waits participate, so a
+    // Only queued slots participate. Lazy removal means a
     // timeout, signal or thread exit needs no separate dequeue operation.
     fn wait_on_futex(&mut self, addr: usize, bits: u32, deadline: Option<(u64, u64)>) {
         let slot = self.active;

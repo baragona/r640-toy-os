@@ -22,6 +22,7 @@ impl Wait {
 // for bypassing synchronization between a guest and the monitor.
 pub struct FutexQueue<const N: usize> {
     order: [u8; N],
+    len: usize,
     buckets: u64,
 }
 
@@ -32,36 +33,41 @@ fn bucket(addr: usize) -> u64 {
 impl<const N: usize> FutexQueue<N> {
     pub const fn new() -> Self {
         assert!(N <= 256);
-        let mut order = [0; N];
-        let mut i = 0;
-        while i < N { order[i] = i as u8; i += 1; }
-        Self { order, buckets: 0 }
+        Self { order: [0; N], len: 0, buckets: 0 }
     }
 
     pub fn enqueue(&mut self, slot: usize, addr: usize) {
-        if let Some(i) = self.order.iter().position(|&n| usize::from(n) == slot) {
-            self.order[i..].rotate_left(1);
-            self.buckets |= bucket(addr);
+        if slot >= N { return; }
+        // A timed-out or interrupted slot may still be in the queue.
+        if let Some(i) = self.order[..self.len].iter().position(|&n| usize::from(n) == slot) {
+            self.order[i..self.len].rotate_left(1);
+        } else {
+            self.order[self.len] = slot as u8;
+            self.len += 1;
         }
+        self.buckets |= bucket(addr);
     }
 
-    // The caller supplies storage only. A partial scan must retain unseen buckets.
     pub fn wake<T>(&mut self, addr: usize, max: u32, bits: u32, slots: &mut [T; N],
         mut wait: impl FnMut(&mut T) -> &mut Option<Wait>) -> u64 {
-        if self.buckets & bucket(addr) == 0 { return 0; }
+        if max == 0 || self.buckets & bucket(addr) == 0 { return 0; }
         let mut remaining = 0;
         let mut woke = 0;
-        for &slot in &self.order {
-            if woke == max { return u64::from(woke); }
+        let mut kept = 0;
+        for i in 0..self.len {
+            let slot = self.order[i];
             let entry = wait(&mut slots[usize::from(slot)]);
             let Some(w) = *entry else { continue };
-            if w.addr == addr && w.bits & bits != 0 {
+            if woke < max && w.addr == addr && w.bits & bits != 0 {
                 *entry = None;
                 woke += 1;
             } else if w.bits != 0 {
+                self.order[kept] = slot;
+                kept += 1;
                 remaining |= bucket(w.addr);
             }
         }
+        self.len = kept;
         self.buckets = remaining;
         u64::from(woke)
     }
@@ -93,4 +99,21 @@ fn wait_deadline_uses_selected_clock_and_preserves_errors() {
     assert_eq!(wait.expired(|_| None), None);
     assert_eq!(wait.expired(|_| Some(41)), Some(None));
     assert_eq!(wait.expired(|clock| Some(clock + 41)), Some(Some(-110)));
+}
+
+#[test]
+fn partial_wake_only_visits_queued_slots_and_preserves_requeue_order() {
+    let mut queue = FutexQueue::<64>::new();
+    let mut slots = [None; 64];
+    for slot in [7, 42, 3, 63, 7] {
+        slots[slot] = Some(Wait { addr: 4, bits: 1, deadline: None, timeout_result: -110 });
+        queue.enqueue(slot, 4);
+    }
+    slots[3] = None; // timeout
+    for (expected, visits) in [(42, 4), (63, 2), (7, 1)] {
+        let mut scanned = 0;
+        assert_eq!(queue.wake(4, 1, 1, &mut slots, |s| { scanned += 1; s }), 1);
+        assert_eq!(scanned, visits);
+        assert!(slots[expected].is_none());
+    }
 }
