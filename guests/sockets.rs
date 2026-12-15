@@ -1372,7 +1372,7 @@ impl<'a> Sockets<'a> {
                     n
                 }
             }
-            POLL if body.is_empty() || body.len() % POLLFD_BYTES != 0 => -22,
+            POLL if body.len() % POLLFD_BYTES != 0 => -22,
             POLL => {
                 let count = body.len() / POLLFD_BYTES;
                 let mut hits = 0;

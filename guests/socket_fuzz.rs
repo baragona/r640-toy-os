@@ -690,6 +690,9 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
 // may shut down and close before the client reads any of the reply.
 fn loopback_upload(service: &mut sockets::Sockets) {
     use abi::*;
+    let probe = [POLL, u64::MAX, u64::MAX, 0];
+    assert_eq!(request(service, 0, probe, &[]), (0, vec![]));
+    assert_eq!(request(service, 0, probe, &[0]).0, -22);
     let socket = [SOCKET, 2, 1, 6];
     let listener = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
     let mut addr = [0; 16];

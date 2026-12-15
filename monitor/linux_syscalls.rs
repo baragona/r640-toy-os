@@ -977,7 +977,7 @@ impl Process {
                     }
                     Some(u64::from_ne_bytes(bytes))
                 } else { None };
-                if b == 0 || b > (LIMIT / POLLFD_BYTES) as u64 {
+                if b > (LIMIT / POLLFD_BYTES) as u64 {
                     Some(22)
                 } else if !ram.user_range(a as usize, b as usize * POLLFD_BYTES, true) {
                     Some(14)
@@ -1996,6 +1996,20 @@ mod tests {
             assert_eq!(&data, b"abc");
             MAPPED.change_anonymous(addr, 3, None).unwrap();
         }
+        // A zero-descriptor poll probes support or waits only for its deadline.
+        for nr in [POLL, PPOLL] {
+            let mut regs = [0; 15];
+            regs[0] = nr;
+            regs[5] = u64::MAX; // ignored even when unmapped
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut wire = [0; HEADER];
+            assert_eq!(kernel.receive(&mut wire), Received::Message(HEADER));
+            assert_eq!(word(&wire, 0), Some(POLL));
+            assert_eq!(word(&wire, 3), Some(if nr == PPOLL { u64::MAX } else { now_ms() }));
+            assert!(kernel.send(&0i64.to_le_bytes()));
+            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert_eq!(regs[0], 0);
+        }
         // A subprocess may poll all three standard streams in one call.
         for count in [3, LIMIT / POLLFD_BYTES, LIMIT / POLLFD_BYTES + 1] {
             let mut regs = [0; 15];
@@ -2034,6 +2048,7 @@ mod tests {
             regs[0] = PPOLL;
             regs[9] = addr as u64;
             regs[7] = size;
+            regs[4] = (LIMIT / POLLFD_BYTES + 1) as u64;
             assert_eq!(process.call_for_thread(&MAPPED, &mut regs, 2), Some(true));
             assert_eq!(regs[0] as i64, -errno);
             assert!(process.pending.is_none());
@@ -2115,7 +2130,7 @@ mod tests {
             let received = kernel.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
-                0 | 1 | 3 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 54 | 232 | 233 | 281 | 72
+                0 | 1 | 3 | 7 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 54 | 232 | 233 | 281 | 72
                 | 73 | 74 | 75 | 77 | 79 | 81 | 91 | 93 | 95 | EPOLL_CREATE | 217 | 280 | 285 | 288 | 290 | 291 | 292 | 327 | 328 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
@@ -2177,7 +2192,7 @@ mod tests {
                         2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
-                        7 | 9 | 10 | 11 | 42 => assert!(alive && regs[0] as i64 == -22),
+                        9 | 10 | 11 | 42 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
                         100 => assert!(alive && regs[0] == 100),
