@@ -29,6 +29,11 @@ They have no direct mapping of the other container’s stream pages.
 
 ## Progress under backpressure
 
+* Watch publication and acknowledgment counters when deciding whether to
+  retry blocked stream operations. A reader can drain a lane and a peer
+  can refill it between sweeps. Both samples say “readable” even though a
+  second reader needs another turn. The same holds for writers and space.
+
 * A service owns its state and never waits synchronously for a caller.
   Its round-robin sweep visits each endpoint at most once. A full reply
   lane leaves the next request queued. If credit disappears after a call

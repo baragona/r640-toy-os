@@ -963,6 +963,7 @@ fn loopback_with_upstreams(service: &mut sockets::Sockets, listener: u64) {
     assert_eq!(request(service, 0, [READ, other, 0, 1], &[]), (1, vec![b'P']));
     assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
     parallel.release();
+    refill_between_sweeps(service, client, &browser);
     let mut dial = |peer: &Stream, ip: [u8; 4], port: u16| {
         peer.set_listening(true);
         let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
@@ -1004,6 +1005,33 @@ fn check_keepalive(service: &mut sockets::Sockets, fd: u64) {
     assert_eq!(request(service, 0, [SETSOCKOPT, u64::MAX, 1, 9], &1i32.to_ne_bytes()).0, -92);
 }
 
+// Two readers compete for a byte during one sweep. The peer refills
+// before the next sweep, so POLLIN is set at both sample points.
+fn refill_between_sweeps(service: &mut sockets::Sockets, fd: u64, peer: &channel::local_stream::Stream) {
+    if channel::SOCKET_ENDPOINTS < 2 { return; }
+    let clients = [0, 1].map(|slot| Endpoint {
+        outbound: Direction::SocketCall,
+        own: &link::SOCKET_CALL[slot],
+        peer: &link::SOCKET_RETURN[slot],
+    });
+    let table = clients[1].own.file_table.swap(0, Relaxed);
+    let read = [abi::READ, fd, 0, 1].map(u64::to_le_bytes);
+    let mut frame = [0; channel::FRAME_CAPACITY];
+    let mut reply = [0; 9];
+    assert_eq!(peer.write(b"a"), Ok(1));
+    for client in &clients { assert!(client.send(read.as_flattened())); }
+    service.poll(&mut frame);
+    assert_ne!(clients[0].unread(), clients[1].unread());
+    let first = usize::from(clients[1].unread());
+    assert_eq!(clients[first].receive(&mut reply), Received::Message(9));
+    assert_eq!(reply[8], b'a');
+    assert_eq!(peer.write(b"b"), Ok(1));
+    service.poll(&mut frame);
+    assert_eq!(clients[1 - first].receive(&mut reply), Received::Message(9));
+    assert_eq!(reply[8], b'b');
+    clients[1].own.file_table.store(table, Relaxed);
+}
+
 fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     use abi::*;
     let peer = remote_stream(0, 0);
@@ -1025,6 +1053,7 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
     assert!(peer.accept());
     check_keepalive(service, fd);
+    refill_between_sweeps(service, fd, &peer);
     if net::LOOPBACK_CLIENT {
         let (ret, local) = request(service, 0, [GETSOCKNAME, fd, 0, 0], &[]);
         assert_eq!(ret, 0);

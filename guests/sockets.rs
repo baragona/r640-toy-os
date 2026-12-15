@@ -8,7 +8,7 @@ use crate::link::channel::stream_read_ahead;
 use process_descriptors::{Backing, DescriptorTable, Standard};
 use super::{link::Link, tcp::Server};
 use crate::descriptors::{Fork, Slot};
-use crate::link::channel::local_stream::Lane;
+use crate::link::channel::local_stream::{Lane, Progress};
 use crate::link::channel::{self, Received, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
 use abi::*;
 use core::sync::atomic::Ordering::Relaxed;
@@ -101,7 +101,7 @@ pub struct Sockets<'a> {
     listener_nonblocking: bool,
     bound_loopback: bool,
     streams: [Stream; STREAM_COUNT],
-    native_ready: [[u32; Lane::COUNT]; 3],
+    native_progress: [[Option<Progress>; Lane::COUNT]; 3],
     dial_completion_pending: bool,
     slot: usize,
     waiting: [Option<Pending>; SOCKET_ENDPOINTS],
@@ -359,7 +359,7 @@ impl<'a> Sockets<'a> {
             },
             listener_nonblocking: false,
             bound_loopback: false,
-            native_ready: [[0; Lane::COUNT]; 3],
+            native_progress: [[None; Lane::COUNT]; 3],
             dial_completion_pending: false,
             streams: core::array::from_fn(Stream::vacant),
             slot: 0,
@@ -788,10 +788,12 @@ impl<'a> Sockets<'a> {
             for link in grant.connections() {
                 let stream = link.stream();
                 stream.rearm();
-                let ready = stream.readiness() | (u32::from(stream.accept_pending()) << 31)
-                    | (u32::from(stream.closing()) << 30);
-                let previous = &mut self.native_ready[grant as usize][link.lane.index()];
-                if *previous != ready { *previous = ready; self.notified.fill(true); }
+                let current = stream.progress();
+                let previous = &mut self.native_progress[grant as usize][link.lane.index()];
+                if *previous != current {
+                    *previous = current;
+                    self.notified.fill(true);
+                }
             }
         }
         // Exec and exit release descriptors without an output frame. Send the

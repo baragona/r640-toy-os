@@ -69,6 +69,18 @@ impl Lane {
     pub fn index(self) -> usize { self.0 }
 }
 
+// A readiness bit can be identical before and after a drain/refill.
+// Track the peer's actual publications and returned credit instead. A
+// single bounded lane cannot wrap a cursor between service sweeps without
+// the local endpoint also moving. This snapshot is only a wakeup hint.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Progress {
+    published: u32,
+    acknowledged: u32,
+    local: u8,
+    remote: u8,
+}
+
 pub struct Stream<'a> {
     own: &'a StreamPage,
     peer: &'a StreamPage,
@@ -97,6 +109,16 @@ impl<'a> Stream<'a> {
 
     pub fn revoked(&self) -> bool { self.control.is_some_and(|page| !page.pair_live()) }
 
+    pub fn progress(&self) -> Option<Progress> {
+        if self.revoked() { return None; }
+        Some(Progress {
+            published: self.peer.published.load(Acquire),
+            acknowledged: self.peer.acknowledged.load(Acquire),
+            local: self.local_state.load(Relaxed),
+            remote: self.remote_state.load(Acquire),
+        })
+    }
+
     pub fn set_listening(&self, listening: bool) {
         if listening { self.local_state.fetch_or(LISTENING, Release); }
         else { self.local_state.fetch_and(!LISTENING, Release); }
@@ -123,13 +145,6 @@ impl<'a> Stream<'a> {
     fn restart(&self, flags: u8) {
         self.own.acknowledged.store(self.peer.published.load(Acquire), Relaxed);
         self.local_state.store(flags, Release);
-    }
-
-    pub fn closing(&self) -> bool {
-        let own = self.local_state.load(Relaxed);
-        let peer = self.peer_flags();
-        own & (CONNECTING | RELEASED) == (CONNECTING | RELEASED)
-            && peer & LISTENING != 0 && (own ^ peer) & GENERATION == 0
     }
 
     pub fn connect(&self) -> Result<(), ConnectError> {
