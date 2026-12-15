@@ -67,8 +67,9 @@ const WATCHES: usize = {
     let streams = crate::sockets::STREAM_COUNT + 2;
     if streams > 12 { streams } else { 12 }
 };
-// The native Passenger configuration with two WSGI workers keeps five named listeners open.
-const UNIX_NAMES: usize = if crate::link::channel::CORE_THREADS > 1 { 5 } else { 4 };
+// Closing a socket leaves its pathname behind until unlink. Budget these
+// directory entries independently of live descriptors and stream buffers.
+const UNIX_NAMES: usize = crate::link::channel::budget(option_env!("UNIX_SOCKET_NAMES"), 5, 255);
 const NONBLOCK: u64 = 0x800;
 const ASYNC: u64 = 0x2000;
 const CLOEXEC: u64 = 0x80000;
@@ -1209,14 +1210,32 @@ fn closing_a_workers_pipe_preserves_its_siblings_inherited_writer() {
 }
 
 #[test]
-fn configured_named_listeners_can_be_bound_simultaneously() {
-    if crate::link::channel::WORKER_VMS == 0 { return; }
+fn unix_names_outlive_descriptors_and_unlink_releases_capacity() {
     let mut events = Events::new();
-    let listeners = if crate::link::channel::PEER_FORK { 4 } else { 5 };
+    let names = crate::link::channel::budget(option_env!("UNIX_SOCKET_NAMES"), UNIX_NAMES, 255);
+    for i in 0..names {
+        let fd = events.unix_socket(0);
+        assert!(fd >= 0);
+        let path = [b'/', b'a' + (i / 16) as u8, b'a' + (i % 16) as u8];
+        assert_eq!(events.unix_bind(fd as u64, &path, 0o600), 0);
+        assert_eq!(events.close(fd as u64), 0);
+    }
+    assert_eq!(events.named_paths().count(), names);
+    let fd = events.unix_socket(0);
+    assert!(fd >= 0);
+    assert_eq!(events.unix_bind(fd as u64, b"/next", 0o600), -28);
+    assert_eq!(events.unix_unlink(b"/aa"), Some(0));
+    assert_eq!(events.unix_bind(fd as u64, b"/next", 0o600), 0);
+}
+
+#[test]
+fn configured_named_listeners_can_be_bound_simultaneously() {
+    let mut events = Events::new();
+    let listeners = UNIX_NAMES.min(N).min(OBJECTS);
     for i in 0..listeners {
         let fd = events.unix_socket(0);
         assert!(fd >= 0);
-        assert_eq!(events.unix_bind(fd as u64, &[b'/', b'a' + i], 0o700), 0);
+        assert_eq!(events.unix_bind(fd as u64, &[b'/', b'a' + i as u8], 0o700), 0);
         assert_eq!(events.local_listen(fd as u64, 1), 0);
     }
 }
