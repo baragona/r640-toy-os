@@ -108,3 +108,31 @@ fn simultaneous_departures_advance_epoch_once_per_member() {
         assert_eq!(control.snapshot(), region::Snapshot { members: 4, epoch: 3 });
     });
 }
+
+#[test]
+fn detaching_a_stalled_reader_never_releases_a_live_readers_slot() {
+    loom::model(|| {
+        let shared = Arc::new(([AtomicU8::new(1)], AtomicU32::new(0),
+            AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX), region::Control::new(0b111)));
+        let peer = shared.clone();
+        let reader = thread::spawn(move || {
+            let (bytes, head, cursor, _, _) = &*peer;
+            let rx = lane::Consumer { bytes, head, cursor };
+            let mut out = [0];
+            assert_eq!(rx.read(&mut out, false), Ok(1));
+            assert_eq!(out, [1]);
+        });
+        let peer = shared.clone();
+        let exit = thread::spawn(move || peer.4.depart(2));
+        let (bytes, head, live, stalled, control) = &*shared;
+        let tx = lane::Producer { bytes, head, readers: [live, stalled] };
+        let first = tx.broadcast(control, &[2]).unwrap().unwrap();
+        reader.join().unwrap();
+        exit.join().unwrap();
+        assert_eq!(tx.broadcast(control, &[2]), Ok(Some(1 - first)));
+        let mut out = [0];
+        let rx = lane::Consumer { bytes, head, cursor: live };
+        assert_eq!(rx.read(&mut out, false), Ok(1));
+        assert_eq!(out, [2]);
+    });
+}
