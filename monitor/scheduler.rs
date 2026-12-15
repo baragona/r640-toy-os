@@ -1618,21 +1618,14 @@ fn step(
         return vmx::advance();
     }
     if in_shim && reason == CPUID_EXIT {
-        use super::shim_syscalls::{exchange_user, SignalAction, EXCHANGE_RECORD, EXCHANGE_WORD, SIGNAL_COUNT};
+        use super::shim_syscalls::{exchange_action, exchange_user, EXCHANGE_RECORD, EXCHANGE_WORD};
         let (input, output, arg) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3]);
         let read = |src, dst: &mut [u8]| ram.user_range(src, dst.len(), false) && ram.read(src, dst);
         let write = |dst, src: &[u8]| ram.user_range(dst, src.len(), true) && ram.write(dst, src);
         match u32::try_from(cpu.regs.gpr[0]) {
             Ok(EXCHANGE_RECORD) => {
-                let copied = threads.wait(|_| {
-                    let offset = arg as usize;
-                    let mut old = SignalAction::default();
-                    if offset % old.len() != 0 || offset / old.len() >= SIGNAL_COUNT { return None; }
-                    let slot = memory::SIGNAL_ACTIONS + offset;
-                    if output != 0 && !ram.read(slot, &mut old) { return None; }
-                    let new = exchange_user(input, output, old, read, write)?;
-                    (input == 0 || ram.write(slot, &new)).then_some(())
-                });
+                let copied = threads.wait(|_| exchange_action(input, output, arg as usize, read, write,
+                    |slot, old| ram.read(slot, old), |slot, new| ram.write(slot, new)));
                 cpu.regs.gpr[0] = u64::from(copied.is_none());
                 return vmx::advance();
             }

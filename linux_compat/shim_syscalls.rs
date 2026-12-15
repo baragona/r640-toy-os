@@ -402,6 +402,34 @@ fn signed_timeouts_round_up_and_saturate() {
     }
 }
 
+// The caller serializes the disposition table. Snapshot the input before
+// overwriting an aliased output, and commit only after both copies succeed.
+pub fn exchange_action(input: usize, output: usize, offset: usize,
+    read: impl FnOnce(usize, &mut [u8]) -> bool,
+    write: impl FnOnce(usize, &[u8]) -> bool,
+    load: impl FnOnce(usize, &mut SignalAction) -> bool,
+    store: impl FnOnce(usize, &SignalAction) -> bool,
+) -> Option<()> {
+    let mut old = SignalAction::default();
+    if offset % old.len() != 0 || offset >= size_of::<Dispositions>() { return None; }
+    let slot = SIGNAL_ACTIONS + offset;
+    if output != 0 && !load(slot, &mut old) { return None; }
+    let new = exchange_user(input, output, old, read, write)?;
+    (input == 0 || store(slot, &new)).then_some(())
+}
+
+#[test]
+fn signal_exchange_rejects_invalid_slots_and_never_commits_on_copy_fault() {
+    for offset in (0..=size_of::<Dispositions>()).chain([usize::MAX]) {
+        let valid = offset < size_of::<Dispositions>() && offset % size_of::<SignalAction>() == 0;
+        let mut loaded = false;
+        assert_eq!(exchange_action(1, 2, offset, |_, _| true, |_, _| false,
+            |slot, _| { assert_eq!(slot, SIGNAL_ACTIONS + offset); loaded = true; true },
+            |_, _| panic!()), None);
+        assert_eq!(loaded, valid);
+    }
+}
+
 // Copy input before returning the previous value, including overlapping buffers.
 // The caller stabilizes translations and serializes updates to the private record.
 pub fn exchange_user<const N: usize>(
