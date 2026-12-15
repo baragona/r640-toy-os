@@ -758,3 +758,5 @@ fn expired_waits_never_join_the_wake_queue() {
 
 #[path = "syscall_table.rs"]
 pub mod syscall_table;
+#[path = "iovecs.rs"]
+pub mod iovecs;

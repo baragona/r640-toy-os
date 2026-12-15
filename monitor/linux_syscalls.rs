@@ -20,7 +20,6 @@ pub fn getcpu(ram: &Ram, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64 {
     }
     0
 }
-const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV. IPC still carries at most LIMIT bytes.
 
 const RIGHTS_BYTES: usize = 4 * super::channel::RIGHTS_LIMIT;
 const CONTROL_BYTES: usize = 32 + 16 + RIGHTS_BYTES; // ucred and SCM_RIGHTS
@@ -96,37 +95,6 @@ fn copy_cstr(ram: &Ram, start: usize, out: &mut [u8]) -> Result<usize, i32> {
         }).ok_or(14)? { return Ok(copied); }
     }
     Err(36)
-}
-
-// Reads use the first nonempty vector. Gather writes into one request and
-// tell the service when a message has more bytes than the request holds.
-fn marshal_iovecs(ram: &Ram, vectors: usize, count: usize, op: u64,
-    payload: &mut [u8]) -> Result<(usize, usize, bool), i32> {
-    if count > IOV_MAX {
-        return Err(if matches!(op, SENDMSG | RECVMSG) { 90 } else { 22 });
-    }
-    const VECTOR_BYTES: usize = 2 * size_of::<u64>();
-    if !ram.user_range(vectors, count * VECTOR_BYTES, false) { return Err(14); }
-    let receive = matches!(op, READV | RECVMSG);
-    let mut first = 0;
-    let mut used = 0;
-    for index in 0..count {
-        let mut fields = [0; VECTOR_BYTES];
-        if !ram.read(vectors + index * VECTOR_BYTES, &mut fields) { return Err(14); }
-        let ptr = u64::from_ne_bytes(fields.as_chunks::<8>().0[0]) as usize;
-        let len = u64::from_ne_bytes(fields.as_chunks::<8>().0[1]) as usize;
-        let take = len.min(payload.len() - used);
-        if len == 0 { continue; }
-        if take == 0 { return Ok((first, used, true)); }
-        if !ram.user_range(ptr, take, receive) { return Err(14); }
-        if used == 0 { first = ptr; }
-        if !receive && !ram.read(ptr, &mut payload[used..used + take]) { return Err(14); }
-        used += take;
-        if receive { break; }
-        if take < len { return Ok((first, used, true)); }
-        if op == WRITEV && used == payload.len() { break; }
-    }
-    Ok((first, used, false))
 }
 
 use super::shim_syscalls::syscall_table;
@@ -981,7 +949,8 @@ impl Process {
                 // Reserve the descriptor trailer before choosing a short
                 // stream write. Only payload bytes count toward the result.
                 let payload = &mut packet[HEADER..HEADER + LIMIT - rights_len];
-                match vectors.and_then(|(ptr, count)| marshal_iovecs(ram, ptr, count, nr, payload)) {
+                match vectors.and_then(|(ptr, count)| super::shim_syscalls::iovecs::marshal_iovecs(
+                    ptr, count, nr, payload, |p, n, w| ram.user_range(p, n, w), |p, dst| ram.read(p, dst))) {
                     Err(errno) => Some(errno),
                     Ok((dst, capacity, truncated)) => {
                         let (op, flags) = match nr {
