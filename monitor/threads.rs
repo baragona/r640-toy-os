@@ -47,13 +47,7 @@ const EFAULT: u64 = (-14i64) as u64;
 const EINVAL: u64 = (-22i64) as u64;
 const EAGAIN: u64 = (-11i64) as u64;
 
-#[derive(Clone, Copy)]
-struct Wait {
-    addr: usize,
-    bits: u32,
-    deadline: Option<(u64, u64)>,
-    timeout_result: i64,
-}
+use futex_queue::Wait;
 // x86-64 stack_t: sp, flags plus padding, size. The guest owns the storage.
 #[derive(Clone, Copy)]
 struct SignalStack([u8; 24]);
@@ -627,15 +621,10 @@ impl Threads {
                 if !ram.user_range(dst, info.len(), true) || !ram.write(dst, &info) { regs.gpr[0] = EFAULT; }
             }
         }
-        if let Some(w) = t.wait {
-            let Some((clock, end)) = w.deadline else {
-                return Some(false);
-            };
-            if millis(clock)? < end {
-                return Some(false);
-            }
+        if let Some(wait) = t.wait {
+            let Some(result) = wait.expired(millis)? else { return Some(false) };
             t.wait = None;
-            regs.gpr[0] = w.timeout_result as u64;
+            regs.gpr[0] = result as u64;
         }
         if let Some((pid, dst, info)) = t.wait_child {
             let result = reap(&mut self.children, ram, pid, dst, info);
@@ -743,12 +732,7 @@ impl Threads {
     }
 
     fn wake(&mut self, addr: usize, max: u32, bits: u32) -> u64 {
-        self.futexes.wake(addr, max, |slot| {
-            let wait = &mut self.slots[slot].wait;
-            let hit = wait.is_some_and(|w| w.addr == addr && w.bits & bits != 0);
-            if hit { *wait = None; }
-            (hit, wait.filter(|w| w.bits != 0).map(|w| w.addr))
-        })
+        self.futexes.wake(addr, max, bits, &mut self.slots, |slot| &mut slot.wait)
     }
     // None means the ordinary Linux dispatcher owns this syscall.
     pub fn call(&mut self, ram: &Ram, regs: &mut Registers) -> Option<u64> {
