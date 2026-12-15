@@ -5,6 +5,8 @@ use super::{
     vmx::{self, Registers, UserState},
 };
 
+#[path = "../linux_compat/futex_queue.rs"]
+mod futex_queue;
 #[path = "thread_pool.rs"]
 mod thread_pool;
 #[path = "child_processes.rs"]
@@ -223,7 +225,7 @@ pub struct Threads {
     children: child_processes::Children<CHILD_SLOTS>,
     child_notice: bool,
     admitted: [bool; MAX_THREADS],
-    futex_order: [u8; MAX_THREADS],
+    futexes: futex_queue::FutexQueue<MAX_THREADS>,
 }
 impl Threads {
     pub const fn new() -> Self {
@@ -239,9 +241,6 @@ impl Threads {
         let mut admitted = [false; MAX_THREADS];
         let mut i = 0;
         while i < slot_limit { admitted[i] = true; i += 1; }
-        let mut futex_order = [0; MAX_THREADS];
-        i = 0;
-        while i < MAX_THREADS { futex_order[i] = i as u8; i += 1; }
         Self {
             parent: None,
             running_subprocess: None,
@@ -252,7 +251,7 @@ impl Threads {
             next_id: 2,
             children: child_processes::Children::new(),
             child_notice: false,
-            admitted, futex_order,
+            admitted, futexes: futex_queue::FutexQueue::new(),
         }
     }
     pub const fn child_group(endpoint: usize) -> Self {
@@ -739,25 +738,17 @@ impl Threads {
     // timeout, signal or thread exit needs no separate dequeue operation.
     fn wait_on_futex(&mut self, addr: usize, bits: u32, deadline: Option<(u64, u64)>) {
         let slot = self.active;
-        if let Some(i) = self.futex_order.iter().position(|&n| usize::from(n) == slot) {
-            self.futex_order[i..].rotate_left(1);
-        }
+        self.futexes.enqueue(slot, addr);
         self.slots[slot].wait = Some(Wait { addr, bits, deadline, timeout_result: -110 });
     }
 
     fn wake(&mut self, addr: usize, max: u32, bits: u32) -> u64 {
-        let mut woke = 0;
-        for &slot in &self.futex_order {
-            let t = &mut self.slots[usize::from(slot)];
-            if woke == max {
-                break;
-            }
-            if t.wait.is_some_and(|w| w.addr == addr && w.bits & bits != 0) {
-                t.wait = None;
-                woke += 1;
-            }
-        }
-        u64::from(woke)
+        self.futexes.wake(addr, max, |slot| {
+            let wait = &mut self.slots[slot].wait;
+            let hit = wait.is_some_and(|w| w.addr == addr && w.bits & bits != 0);
+            if hit { *wait = None; }
+            (hit, wait.filter(|w| w.bits != 0).map(|w| w.addr))
+        })
     }
     // None means the ordinary Linux dispatcher owns this syscall.
     pub fn call(&mut self, ram: &Ram, regs: &mut Registers) -> Option<u64> {
