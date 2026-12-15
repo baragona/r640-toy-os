@@ -108,8 +108,13 @@ pub fn thread_for_turn(live: usize, lane: usize, lanes: usize, turn: usize) -> O
 // The outer run queue still arbitrates between VMs on every exit.
 const THREAD_TURNS: usize = 16;
 pub fn next_runnable(live: usize, cursor: &mut usize, blocked: impl Fn(usize) -> bool) -> Option<usize> {
-    for _ in 0..live.count_ones() {
-        let slot = thread_for_turn(live, 0, 1, *cursor / THREAD_TURNS)?;
+    // Resolve the starting rank once. Walk the remaining bits in circular
+    // order so a bank of sleeping helpers takes one linear scan under lock.
+    let first = thread_for_turn(live, 0, 1, *cursor / THREAD_TURNS)?;
+    let mut pending = live.rotate_right(first as u32);
+    while pending != 0 {
+        let slot = (first + pending.trailing_zeros() as usize) % usize::BITS as usize;
+        pending &= pending - 1;
         if !blocked(slot) {
             *cursor = cursor.wrapping_add(1);
             return Some(slot);
@@ -163,6 +168,22 @@ mod tests {
         assert_eq!(checked, [1; 3]);
         assert_eq!(visited, [0, 1, 2, 3, 4, 5, 6, 7, 72, 74]);
         assert_eq!(ready, [0xff, 0, 0b100]);
+    }
+
+    #[test]
+    fn sleeping_helpers_are_checked_once_even_across_counter_wrap() {
+        let live = usize::MAX ^ 0b1010;
+        for start in [0, 17, 123, usize::MAX - 16, usize::MAX] {
+            let visited = core::cell::Cell::new(0usize);
+            let mut cursor = start;
+            assert_eq!(next_runnable(live, &mut cursor, |slot| {
+                let bit = 1usize << slot;
+                assert_eq!(visited.get() & bit, 0);
+                visited.set(visited.get() | bit);
+                true
+            }), None);
+            assert_eq!(visited.get(), live);
+        }
     }
 
     #[test]
