@@ -310,3 +310,28 @@ fn racing_reply_cannot_leave_a_socket_parked() {
         assert!(!shared.0.is_sleeping(0));
     });
 }
+
+#[test]
+fn departing_reader_never_consumes_the_next_lap() {
+    use loom::sync::atomic::Ordering::Relaxed;
+    loom::model(|| {
+        let shared = Arc::new((region::Control::new(0b111), [AtomicU8::new(1)],
+            AtomicU32::new(1), AtomicU32::new(0), AtomicU32::new(1)));
+        let writer = shared.clone();
+        let reuse = thread::spawn(move || {
+            let (control, bytes, head, slow, fast) = &*writer;
+            control.depart(1);
+            let tx = lane::Producer { bytes, head, readers: [slow, fast] };
+            assert_eq!(tx.broadcast(control, &[2]), Ok(Some(1)));
+        });
+        let (control, bytes, head, cursor, _) = &*shared;
+        let rx = lane::Consumer { bytes, head, cursor };
+        let mut out = [0];
+        match rx.receive_broadcast(control, 1, &mut out).unwrap() {
+            Some(1) => assert_eq!((out, cursor.load(Relaxed)), ([1], 1)),
+            None => assert_eq!((out, cursor.load(Relaxed)), ([0], 0)),
+            other => panic!("unexpected read {other:?}"),
+        }
+        reuse.join().unwrap();
+    });
+}

@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 //! Borrowed views over single-writer pages. The grant fixes the participants.
 #[cfg(loom)]
-use loom::sync::atomic::{AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
+use loom::sync::atomic::{fence, AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 #[cfg(not(loom))]
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
+use core::sync::atomic::{fence, AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct InvalidCursor;
@@ -95,6 +95,10 @@ impl<const N: usize> Producer<'_, N> {
         let head = self.head.load(Relaxed);
         let n = src.len().min(self.space(head)?);
         if whole && n < src.len() { return Ok(Some(0)); }
+        // A detached reader can still be copying the previous lap. If it
+        // sees any replacement byte it must also observe the departure,
+        // even before this writer publishes the new head.
+        if n != 0 { fence(Release); }
         for (cell, &byte) in ring_bytes(self.bytes, head).zip(&src[..n]) {
             cell.store(byte, Relaxed);
         }
@@ -134,6 +138,8 @@ impl Consumer<'_> {
         for (cell, byte) in ring_bytes(self.bytes, cursor).zip(&mut dst[..n]) {
             *byte = cell.load(Relaxed);
         }
+        // Pair with the staging fence through any reused cell we read.
+        if n != 0 { fence(Acquire); }
         if !live() { dst[..n].fill(0); return Ok(None); }
         if n > 0 && !peek { Event(self.cursor).publish(advance(cursor, n, self.bytes.len())); }
         Ok(Some(n))
