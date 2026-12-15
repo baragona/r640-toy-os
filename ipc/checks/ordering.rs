@@ -264,3 +264,25 @@ fn a_retired_cursor_cannot_poison_a_surviving_broadcast() {
         assert_eq!(out, [42]);
     });
 }
+
+#[test]
+fn a_retired_writer_cannot_turn_closure_into_a_cursor_error() {
+    use loom::sync::atomic::Ordering::Release;
+    loom::model(|| {
+        let pair = Arc::new((region::Control::new(0b111), AtomicU32::new(0)));
+        let writer = pair.clone();
+        let exit = thread::spawn(move || {
+            writer.0.depart(0);
+            writer.1.store(u32::MAX - 1, Release);
+        });
+        let bytes = [AtomicU8::new(42)];
+        let cursor = AtomicU32::new(0);
+        let rx = lane::Consumer { bytes: &bytes, head: &pair.1, cursor: &cursor };
+        let mut out = [0];
+        let result = rx.receive_broadcast(&pair.0, 1, &mut out);
+        exit.join().unwrap();
+        assert!(matches!(result, Ok(None | Some(0))), "{result:?}");
+        assert_eq!(out, [0]);
+        assert_eq!(rx.receive_broadcast(&pair.0, 1, &mut out), Ok(None));
+    });
+}

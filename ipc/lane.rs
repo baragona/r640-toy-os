@@ -124,7 +124,13 @@ impl Consumer<'_> {
     {
         if !live() { return Ok(None); }
         let cursor = self.cursor.load(Relaxed);
-        let n = dst.len().min(self.pending(cursor)?);
+        // An acquire load of a retired producer's head can reveal a
+        // departure that raced the first membership check.
+        let n = match self.pending(cursor) {
+            Ok(pending) => dst.len().min(pending),
+            Err(_) if !live() => return Ok(None),
+            Err(error) => return Err(error),
+        };
         for (cell, byte) in ring_bytes(self.bytes, cursor).zip(&mut dst[..n]) {
             *byte = cell.load(Relaxed);
         }
