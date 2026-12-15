@@ -1125,6 +1125,7 @@ mod tests {
                 assert!(kernel.send(&[0;8]));
                 assert!(!kernel.peer_armed());
                 assert!(!client.arm_for_reply());
+                assert!(!kernel.peer_armed());
             } else {
                 assert!(client.arm_for_reply());
                 assert!(kernel.send(&[0;8]));

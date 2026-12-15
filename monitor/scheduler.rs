@@ -1515,7 +1515,6 @@ fn step(
                     if mailbox.arm_for_reply() {
                         if DIAGNOSTIC { PARKS.fetch_add(1, Relaxed); }
                     } else {
-                        mailbox.own.waiting_for_reply.store(0, Relaxed);
                         BELLS.wake_socket(id);
                     }
                 } else if g.futex_waiting(slot) {

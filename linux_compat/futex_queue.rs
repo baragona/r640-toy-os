@@ -97,10 +97,10 @@ impl<const N: usize> FutexQueue<N> {
             // Avoid touching unrelated thread contexts. Their stale entries
             // can wait for a matching wake or the next enqueue of that slot.
             let (slot, tag) = self.order[i];
-            if tag == key {
+            if woke < max && tag == key {
                 let entry = wait(&mut slots[usize::from(slot)]);
                 let Some(Wait::Futex { addr: target, bits: mask, .. }) = *entry else { continue };
-                if woke < max && target == addr && mask & bits != 0 {
+                if target == addr && mask & bits != 0 {
                     *entry = None;
                     self.last_wake |= 1usize << slot;
                     woke += 1;
@@ -154,10 +154,12 @@ fn partial_wake_only_visits_queued_slots_and_preserves_requeue_order() {
         queue.enqueue(slot, 4);
     }
     slots[3] = None; // timeout
-    for (expected, visits) in [(42, 4), (63, 2), (7, 1)] {
+    // Stop at the wake quota. The second scan skips the expired slot first.
+    for (expected, visits) in [(42, 1), (63, 2), (7, 1)] {
         let mut scanned = 0;
         assert_eq!(queue.wake(4, 1, 1, &mut slots, |s| { scanned += 1; s }), 1);
         assert_eq!(scanned, visits);
+        assert_eq!(queue.last_wake(), 1usize << expected);
         assert!(slots[expected].is_none());
     }
 }

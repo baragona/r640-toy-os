@@ -1235,7 +1235,7 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
     assert!(kernel.send(&[7; 8]));
     assert!(!kernel.peer_armed());
     assert!(!client.arm_for_reply());
-    call.waiting_for_reply.store(0, Relaxed);
+    assert_eq!(call.waiting_for_reply.load(Relaxed), 0);
     assert!(state.wake_socket(4));
     assert_eq!(state.sleeping(0), 0);
     let mut data = [0; 8];

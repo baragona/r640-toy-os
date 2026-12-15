@@ -11,7 +11,10 @@ use atomic::{AtomicU8, Ordering::{Acquire, Release, SeqCst}};
 pub fn arm(flag: &AtomicU8, unread: impl FnOnce() -> bool) -> bool {
     flag.store(1, Release);
     atomic::fence(SeqCst);
-    !unread()
+    if !unread() { return true; }
+    // The reply arrived before parking. Withdraw the hint before slot reuse.
+    flag.store(0, Release);
+    false
 }
 
 // Called after publishing the reply with release ordering.
