@@ -168,17 +168,13 @@ pub(crate) fn reserve_guest_memory(mut allocate: impl FnMut(usize) -> Option<&'s
     Some(())
 }
 // VM memory and device ownership are initialized before a core enters this loop.
-use super::runqueue::{Doorbells, ReplyHint};
+use super::runqueue::{Doorbells, ReplyHint, WaitHint};
 static REPLY_HINTS: [ReplyHint; VCPUS] = [const { ReplyHint::new() }; VCPUS];
 const BELL_BANKS: usize = (VCPUS + 1).div_ceil(super::runqueue::BELL_BANK_SLOTS);
 static BELLS: Doorbells<BELL_BANKS> = Doorbells::new();
 // The thread-group lock serializes parking and waking. The timer only
 // uses this published hint to decide which groups to visit.
-const FUTEX_IDLE: u8 = 0;
-const FUTEX_WAITING: u8 = 1;
-const FUTEX_TIMED: u8 = 2;
-static FUTEX_STATE: [core::sync::atomic::AtomicU8; VCPUS] =
-    [const { core::sync::atomic::AtomicU8::new(FUTEX_IDLE) }; VCPUS];
+static FUTEX_STATE: [WaitHint; VCPUS] = [const { WaitHint::new() }; VCPUS];
 use super::channel::DIAGNOSTIC;
 use core::sync::atomic::AtomicU64;
 const CHECK_TABLES: bool = matches!(option_env!("CHECK_GUEST_TABLES"), Some(v) if matches!(v.as_bytes(), b"1"));
@@ -362,8 +358,8 @@ static IDLE_RETURNS: AtomicU64 = AtomicU64::new(0);
 static INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
 
 fn wake_finished_futex(group: &super::threads::Threads, id: usize) {
-    if FUTEX_STATE[id].load(Relaxed) != FUTEX_IDLE && !group.futex_waiting(id - QUEUE_BASES[vm_index(id)]) {
-        FUTEX_STATE[id].store(FUTEX_IDLE, Relaxed);
+    if FUTEX_STATE[id].parked() && !group.futex_waiting(id - QUEUE_BASES[vm_index(id)]) {
+        FUTEX_STATE[id].clear();
         BELLS.ring(id);
     }
 }
@@ -408,7 +404,7 @@ fn service_timers(ms: u64) {
                 });
             }
         }
-        if state.load(core::sync::atomic::Ordering::Acquire) != FUTEX_TIMED { continue; }
+        if !state.due(ms) { continue; }
         let group = thread_group(vm_index(id));
         group.with(|group| wake_finished_futex(group, id));
     }
@@ -1137,7 +1133,7 @@ impl Manager {
                                     EPTS[vm].wait(|ept| ept.reclaim(&RAM[vm], bank))?;
                                     for id in QUEUE_BASES[vm]..QUEUE_BASES[vm + 1] {
                                         if !self.created[id] { continue; }
-                                        FUTEX_STATE[id].store(FUTEX_IDLE, Relaxed);
+                                        FUTEX_STATE[id].clear();
                                         cpu_storage(id)?.wait(|cpu| *cpu = vmx::Cpu::new());
                                         CPU_SLOT[id].store(VCPUS, core::sync::atomic::Ordering::Release);
                                         self.slots.release(id)?;
@@ -1526,8 +1522,7 @@ fn step(
                         BELLS.wake_socket(id);
                     }
                 } else if g.futex_waiting(slot) {
-                    let state = if g.timed_futex(slot) { FUTEX_TIMED } else { FUTEX_WAITING };
-                    FUTEX_STATE[id].store(state, core::sync::atomic::Ordering::Release);
+                    FUTEX_STATE[id].publish(g.wait_deadline(slot));
                     BELLS.wait(id);
                 }
             } else {
@@ -2063,7 +2058,9 @@ fn step(
                     cpu.regs.gpr[0] = ret;
                     // WAIT returns zero when queued. Only a positive WAKE
                     // result changed another slot. Exit may clear a child TID.
-                    if nr == 60 || (nr == 202 && (ret as i64) > 0) {
+                    // A successful tgkill may replace even an indefinite
+                    // wait with EINTR. Recheck before releasing the group.
+                    if nr == 60 || (nr == 234 && ret == 0) || (nr == 202 && (ret as i64) > 0) {
                         if shell { wake_finished_futex(group, id); }
                         else {
                             for peer in LINUX_ID..WORKER_QUEUE_BASE { wake_finished_futex(group, peer); }
@@ -2087,7 +2084,7 @@ fn step(
                         let vcpu = if shell { id } else { LINUX_ID + peer };
                         ram.mailboxes().socket_endpoint(endpoint)?.own.waiting_for_reply.store(0, Relaxed);
                         ram.mailboxes().set_clock(endpoint, false);
-                        FUTEX_STATE[vcpu].store(FUTEX_IDLE, Relaxed);
+                        FUTEX_STATE[vcpu].clear();
                     }
                     EXIT_CODES[vm_index(id)].store(u32::from(arg as u8), core::sync::atomic::Ordering::Release);
                     ram.release_shared();

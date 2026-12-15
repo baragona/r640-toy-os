@@ -706,8 +706,8 @@ impl Threads {
         self.slots[slot].wait.is_some_and(|w| w.deadline.is_some() && w.timeout_result == -110)
     }
 
-    pub fn timed_futex(&self, slot: usize) -> bool {
-        self.slots[slot].wait.is_some_and(|w| w.deadline.is_some())
+    pub fn wait_deadline(&self, slot: usize) -> Option<(u64, u64)> {
+        self.slots[slot].wait?.deadline
     }
 
     pub fn futex_waiting(&self, slot: usize) -> bool {
@@ -1517,4 +1517,21 @@ fn worker_interrupt_requires_a_live_singleton_group_and_uses_its_own_mask() {
     group.children.start(0, 42).unwrap();
     group.children.terminated(0, Termination::Signal(FatalSignal::Interrupt)).unwrap();
     assert_eq!(group.children.try_wait(42, |status| status == 2), 42);
+}
+
+#[test]
+fn futex_signal_interrupt_supersedes_the_published_deadline() {
+    let mut group = Threads::new();
+    let hint = super::runqueue::WaitHint::new();
+    for deadline in [None, Some((1, 5000))] {
+        group.wait_on_futex(4096, 1, deadline);
+        hint.publish(group.wait_deadline(0));
+        assert!(!hint.due(1000));
+        group.slots[0].interrupt_for_signal();
+        // The signal path must recheck the actual wait even when the
+        // timer would skip this group. The interrupted wait reports EINTR.
+        assert!(hint.parked() && !group.futex_waiting(0));
+        assert_eq!(group.slots[0].wait.unwrap().expired(millis), Some(Some(-4)));
+        hint.clear();
+    }
 }

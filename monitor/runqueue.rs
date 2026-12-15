@@ -381,3 +381,54 @@ fn reply_hint_tracks_the_last_parked_mailbox() {
     assert!(!hint.ready(|slot| slot == 0));
     assert!(hint.ready(|slot| slot == 67));
 }
+
+
+// One published word per vCPU. Only the thread group decides whether a
+// wait actually expired. Other clocks cannot be compared with the timer's
+// monotonic sample, so visit them on every tick.
+pub struct WaitHint(AtomicU64);
+
+impl WaitHint {
+    const IDLE: u64 = 0;
+    const UNTIL_WAKE: u64 = u64::MAX;
+
+    pub const fn new() -> Self { Self(AtomicU64::new(Self::IDLE)) }
+
+    pub fn publish(&self, deadline: Option<(u64, u64)>) {
+        let tick = match deadline {
+            None => Self::UNTIL_WAKE,
+            Some((1 | 6, end)) => end.clamp(1, Self::UNTIL_WAKE - 1),
+            Some(_) => 1,
+        };
+        self.0.store(tick, Ordering::Release);
+    }
+
+    pub fn due(&self, ms: u64) -> bool {
+        let tick = self.0.load(Ordering::Acquire);
+        tick != Self::IDLE && tick != Self::UNTIL_WAKE && ms >= tick
+    }
+
+    pub fn parked(&self) -> bool { self.0.load(Ordering::Relaxed) != Self::IDLE }
+    pub fn clear(&self) { self.0.store(Self::IDLE, Ordering::Relaxed); }
+}
+
+#[test]
+fn futex_timer_skips_future_waits_and_handles_slot_reuse() {
+    let hint = WaitHint::new();
+    assert!(!hint.parked() && !hint.due(u64::MAX));
+    hint.publish(None);
+    assert!(hint.parked() && !hint.due(u64::MAX));
+    for clock in [1, 6] {
+        hint.publish(Some((clock, 100)));
+        assert!(!hint.due(99));
+        assert!(hint.due(100));
+        hint.publish(Some((clock, u64::MAX)));
+        assert!(hint.due(u64::MAX));
+        hint.publish(Some((clock, 0)));
+        assert!(hint.due(1));
+    }
+    hint.publish(Some((0, u64::MAX)));
+    assert!(hint.due(1));
+    hint.clear();
+    assert!(!hint.due(100));
+}
