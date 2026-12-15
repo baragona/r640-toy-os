@@ -1019,9 +1019,8 @@ impl Files {
             self.descriptions[index] = None;
         }
         if let Node::Temporary(index) = handle.node {
-            if self.temporary[index].write_lock_owner == Some(self.process as u8) {
-                self.temporary[index].write_lock_owner = None;
-            }
+            let file = &mut self.temporary[index];
+            Self::release_locks(self.process, &mut file.readers, &mut file.writers);
             self.reclaim_unlinked();
         }
         if handle.node == Node::Database {
@@ -1291,46 +1290,50 @@ impl Files {
         if lock[2..4] != [0, 0] || !(0..=2).contains(&kind) || start < 0 || len < 0 {
             return -22;
         }
-        if let Node::Temporary(index) = h.node {
-            let file = &mut self.temporary[index];
-            if query || start != 0 || len != 0 || file.fifo.is_some() { return -22; }
-            let owner = Some(self.process as u8);
-            return match kind {
-                1 if !h.writable() => -9,
-                1 if file.write_lock_owner.is_some() && file.write_lock_owner != owner => -11,
-                1 => { file.write_lock_owner = owner; 0 }
-                2 => { if file.write_lock_owner == owner { file.write_lock_owner = None; } 0 }
-                _ => -22,
-            };
-        }
-        if h.node != Node::Database { return -22; }
+        let whole = start == 0 && len == 0 && matches!(h.node, Node::Temporary(_));
         let end = if len == 0 { i64::MAX } else if let Some(end) = start.checked_add(len) {
             end
         } else { return -22; };
         // F_UNLCK with zero length releases all locks from start through EOF.
         // Intersect it with the only byte range on which this VFS grants locks.
-        if kind != 2 && (start < LOCK_BASE || end > LOCK_END) { return -22; }
+        if !whole && kind != 2 && (start < LOCK_BASE || end > LOCK_END) { return -22; }
         let start = (start.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
         let end = (end.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
+        let (read, write, end): (&mut [ProcessMask], &mut [ProcessMask], _) = match h.node {
+            Node::Database => (&mut self.db_readers, &mut self.db_writers, end),
+            Node::Temporary(index) => {
+                let file = &mut self.temporary[index];
+                if file.fifo.is_some() { return -22; }
+                if !query && kind == 1 && !h.writable() { return -9; }
+                // SQLite locks the pending byte, reserved byte and 510-byte
+                // shared range. Store one mask per range on ordinary files.
+                // Reject partial shared ranges instead of widening a lock.
+                if start > 2 || (end > 2 && end != 512) { return -22; }
+                (&mut file.readers, &mut file.writers, end.min(3))
+            }
+            _ => return -22,
+        };
         let Some(bit) = (1 as ProcessMask).checked_shl(self.process as u32) else { return -22 };
         for i in start..end {
-            let writers = self.db_writers[i] & !bit;
-            let readers = self.db_readers[i] & !bit;
+            let writers = write[i] & !bit;
+            let readers = read[i] & !bit;
             if kind < 2 && (writers != 0 || kind == 1 && readers != 0) {
                 if !query { return -11; }
                 lock[..2].copy_from_slice(&i16::from(writers != 0).to_ne_bytes());
-                lock[8..16].copy_from_slice(&(0x40000000i64 + i as i64).to_ne_bytes());
-                lock[16..24].copy_from_slice(&1i64.to_ne_bytes());
-                lock[24..28].copy_from_slice(&((writers | readers).trailing_zeros()+1).to_ne_bytes());
+                lock[8..16].copy_from_slice(&(LOCK_BASE + i as i64).to_ne_bytes());
+                let length: i64 = if read.len() == 3 && i == 2 { 510 } else { 1 };
+                lock[16..24].copy_from_slice(&length.to_ne_bytes());
+                let owners = if writers != 0 { writers } else { readers };
+                lock[24..28].copy_from_slice(&(owners.trailing_zeros() + 1).to_ne_bytes());
                 return 0;
             }
         }
         if query { lock[..2].copy_from_slice(&2i16.to_ne_bytes()); return 0; }
         for i in start..end {
-            self.db_readers[i] &= !bit;
-            self.db_writers[i] &= !bit;
-            if kind == 0 { self.db_readers[i] |= bit; }
-            if kind == 1 { self.db_writers[i] |= bit; }
+            read[i] &= !bit;
+            write[i] &= !bit;
+            if kind == 0 { read[i] |= bit; }
+            if kind == 1 { write[i] |= bit; }
         }
         0
     }
@@ -1375,13 +1378,16 @@ impl Files {
     }
     fn release_process_locks(&mut self, process: usize) {
         for file in &mut self.temporary {
-            if file.write_lock_owner == Some(process as u8) { file.write_lock_owner = None; }
+            Self::release_locks(process, &mut file.readers, &mut file.writers);
         }
         self.release_database_locks(process);
     }
     fn release_database_locks(&mut self, process: usize) {
+        Self::release_locks(process, &mut self.db_readers, &mut self.db_writers);
+    }
+    fn release_locks(process: usize, read: &mut [ProcessMask], write: &mut [ProcessMask]) {
         let keep = !((1 as ProcessMask) << process);
-        for (reader, writer) in self.db_readers.iter_mut().zip(&mut self.db_writers) {
+        for (reader, writer) in read.iter_mut().zip(write) {
             *reader &= keep;
             *writer &= keep;
         }
@@ -2877,4 +2883,38 @@ fn mounted_tree_uses_configured_path_and_inode_budgets() {
         assert_eq!(files.close(fd as u64), 0);
     }
     assert_eq!(files.create_temp(cwd, b"/tmp/overflow", 0x42, 0o600), Some(-28));
+}
+
+#[test]
+fn tmpfs_sqlite_shared_and_reserved_locks_are_independent() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    let fd = files.create_temp(u64::from(AT_FDCWD), b"/tmp/cache.db", 0x42, 0o600).unwrap() as u64;
+    let lock = |kind: i16, offset: i64, len: i64| {
+        let mut bytes = [0; 32];
+        bytes[..2].copy_from_slice(&kind.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&(0x40000000 + offset).to_ne_bytes());
+        bytes[16..24].copy_from_slice(&len.to_ne_bytes());
+        bytes
+    };
+    assert_eq!(files.record_lock(fd, false, &mut lock(0, 0, 1)), 0);
+    assert_eq!(files.record_lock(fd, false, &mut lock(0, 2, 510)), 0);
+    assert_eq!(files.record_lock(fd, false, &mut lock(2, 0, 1)), 0);
+    files.inherit(Fork::new(0, 1).unwrap());
+    files.select_process(1).unwrap();
+    assert_eq!(files.record_lock(fd, false, &mut lock(1, -0x40000000, 0)), -11);
+    assert_eq!(files.record_lock(fd, false, &mut lock(1, 2, 1)), -22);
+    let mut shared = lock(1, 2, 510);
+    assert_eq!(files.record_lock(fd, true, &mut shared), 0);
+    assert_eq!(shared[0], 0);
+    assert_eq!(shared[16..24], 510i64.to_ne_bytes());
+    assert_eq!(files.record_lock(fd, false, &mut lock(1, 1, 1)), 0);
+    assert_eq!(files.record_lock(fd, false, &mut lock(1, 2, 510)), -11);
+    files.select_process(0).unwrap();
+    let mut query = lock(1, 1, 1);
+    assert_eq!(files.record_lock(fd, true, &mut query), 0);
+    assert_eq!(query[0], 1);
+    assert_eq!(files.close(fd), 0);
+    files.select_process(1).unwrap();
+    assert_eq!(files.record_lock(fd, false, &mut lock(1, 2, 510)), 0);
 }

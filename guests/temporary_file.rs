@@ -100,7 +100,8 @@ pub struct TemporaryFile {
     pub mode: u32,
     pub symlink: bool,
     pub fifo: Option<usize>,
-    pub write_lock_owner: Option<u8>,
+    pub readers: [super::ProcessMask; 3],
+    pub writers: [super::ProcessMask; 3],
     head: usize,
     cursor: usize,
     length: usize,
@@ -108,7 +109,7 @@ pub struct TemporaryFile {
 }
 impl TemporaryFile {
     pub const fn empty() -> Self {
-        Self { name: [0; super::FILE_PATH_BYTES], name_len: 0, deleted: false, mode: 0, symlink: false, fifo: None, write_lock_owner: None, head: NONE, cursor: NONE, length: 0, modified: [0; 2] }
+        Self { name: [0; super::FILE_PATH_BYTES], name_len: 0, deleted: false, mode: 0, symlink: false, fifo: None, readers: [0; 3], writers: [0; 3], head: NONE, cursor: NONE, length: 0, modified: [0; 2] }
     }
     pub fn create<const N: usize>(&mut self, pool: &mut Blocks<N>, name: &[u8], mode: u32) -> Result<(), i64> {
         if name.is_empty() || name.len() > self.name.len() { return Err(-36); }
