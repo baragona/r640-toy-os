@@ -355,8 +355,8 @@ The receiver's read-ahead buffer is private to the connection owner.
 The applications still issue forwarded syscalls on both ends. Moving those
 bytes directly between shims requires granting each endpoint its own
 writable pages, binding the grant to the open description across dup and
-fork, and withdrawing access before reusing a lane. Existing service pages
-pack multiple connections together and cannot be handed to a single client.
+fork, and withdrawing access before reusing a lane. Each connection has
+dedicated data pages. The services keep handshake flags on separate pages.
 
 Measure connected reads and writes separately from socket setup and close.
 Count syscall and copy-helper exits at both ends after connect and accept,

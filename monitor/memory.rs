@@ -17,11 +17,12 @@ pub mod workload { include!(env!("WORKLOAD_FILES")); }
 pub use super::page::{Table, PAGE};
 pub const ENTRY: usize = 0x10_0000;
 use super::channel::{Direction, Page as Mailbox, MAILBOX_COUNT};
+use super::channel::local_stream::Endpoints;
 /// A point-to-point Ethernet grant. Each kernel writes its transmit page and
 /// reads the other end's transmit page. Neither end receives a physical NIC.
-pub struct EthernetPair([Mailbox; 2], super::channel::region::Control);
+pub struct EthernetPair([Mailbox; 2], super::channel::region::Control, [Endpoints; 2]);
 impl EthernetPair {
-    pub const fn new() -> Self { Self([const { Mailbox::empty() }; 2], super::channel::region::Control::pair()) }
+    pub const fn new() -> Self { Self([const { Mailbox::empty() }; 2], super::channel::region::Control::pair(), [const { Endpoints::empty() }; 2]) }
 }
 #[derive(Clone, Copy)]
 pub enum EthernetEnd { First, Second }
@@ -116,6 +117,11 @@ impl MailboxBank {
             2 => Some((self.loopback?, EthernetEnd::First)),
             _ => None,
         }
+    }
+
+    fn stream_endpoints(&self, grant: usize, peer: bool) -> Option<&'static Endpoints> {
+        let (pair, end) = self.grant(grant)?;
+        Some(&pair.2[end as usize ^ peer as usize])
     }
 
     pub fn close_ethernet(&self) {
@@ -1974,6 +1980,19 @@ impl Ept {
                     else { GuestPage::Absent };
                 ram.word(SOCKET_TABLE + i * 8, access.encode(STACK_TOP + i * PAGE));
             }
+            for grant in 0..super::channel::REGION_PAGES {
+                for peer in [false, true] {
+                    for index in 0..Endpoints::PAGES {
+                        let Some(leaf) = OwnedPage::stream(ram, role, grant, index, peer) else { continue };
+                        let page = (grant * 2 + peer as usize) * Endpoints::PAGES + index;
+                        let address = super::channel::STREAM_BASE + page * PAGE;
+                        let slot = (address - STACK_TOP) / PAGE;
+                        let access = if peer { GuestPage::Read } else { GuestPage::Write };
+                        self.ram[1].0[slot].set(leaf);
+                        ram.word(SOCKET_TABLE + slot * 8, access.encode(address));
+                    }
+                }
+            }
         }
         for direction in Direction::ALL {
             for slot in 0..direction.pages() {
@@ -2069,16 +2088,30 @@ mod private_ethernet_tests {
 
     #[test]
     fn separate_server_grants_have_independent_data_and_lifetimes() {
-        use super::super::channel::local_stream::Stream;
+        use super::super::channel::local_stream::{Lane, Stream};
         static FIRST: EthernetPair = EthernetPair::new();
         static SECOND: EthernetPair = EthernetPair::new();
         static CLIENT: MailboxBank = MailboxBank::with_streams(&FIRST, &SECOND);
         static A: MailboxBank = MailboxBank::with_ethernet(&FIRST, EthernetEnd::Second);
         static B: MailboxBank = MailboxBank::with_ethernet(&SECOND, EthernetEnd::Second);
-        let link = |bank: &'static MailboxBank, tx: Direction| Stream::new(
-            bank.guest_page(Role::Kernel, tx, 0).unwrap(),
-            bank.guest_page(Role::Kernel, tx.reverse(), 0).unwrap(),
-        ).with_control(&bank.grant(matches!(tx, Direction::WebRequest) as usize).unwrap().0.1);
+        // No endpoint overlaps another lane, direction or upstream.
+        let mut pages = std::collections::BTreeSet::new();
+        for (grant, server) in [&A, &B].into_iter().enumerate() {
+            for lane in Lane::all() {
+                for peer in [false, true] {
+                    let page = &CLIENT.stream_endpoints(grant, peer).unwrap().data[lane.index()];
+                    let addr = core::ptr::from_ref(page) as usize;
+                    assert_eq!(addr % PAGE, 0);
+                    assert!(pages.insert(addr));
+                    assert!(core::ptr::eq(page, &server.stream_endpoints(0, !peer).unwrap().data[lane.index()]));
+                }
+            }
+        }
+        let link = |bank: &'static MailboxBank, tx: Direction| {
+            let grant = matches!(tx, Direction::WebRequest) as usize;
+            Stream::new(bank.stream_endpoints(grant, false).unwrap(),
+                bank.stream_endpoints(grant, true).unwrap()).with_control(&bank.grant(grant).unwrap().0.1)
+        };
         let a = link(&A, Direction::Tx);
         let b = link(&B, Direction::Tx);
         let first = link(&CLIENT, Direction::Tx);

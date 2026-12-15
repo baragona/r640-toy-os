@@ -360,6 +360,9 @@ pub const SOCKET_BELL_BASE: u32 = 4;
 pub const DOORBELL_LEAF: u32 = 0x40006402;
 pub const REGION_PAGES: usize = PRIVATE_ETHERNET as usize
     + (SECOND_SERVICE && !PAIR_COPY) as usize + LOOPBACK_SERVICE as usize;
+pub const STREAM_BASE: usize = SOCKET_BASE + 2 * SOCKET_ENDPOINTS * 4096;
+pub const STREAM_PAGES: usize = REGION_PAGES * 2 * local_stream::Endpoints::PAGES;
+const _: () = assert!(STREAM_BASE + STREAM_PAGES * 4096 <= 0x400000);
 pub const REGION_BASE: usize = BASE + Direction::SocketCall.index() * 4096;
 pub const MAILBOX_END: usize = REGION_BASE + REGION_PAGES * 4096;
 pub const TEST_REPORT: usize = MAILBOX_END;
@@ -870,7 +873,7 @@ pub const SHARED_PAGES: usize = budget(option_env!("SHARED_MEMORY_PAGES"), 8, MA
 pub const FILE_PAGES: usize = budget(option_env!("SHARED_FILE_PAGES"), 0, u16::MAX as usize);
 // Internal MAP_TMPFS mode, distinct from shared permission bits.
 pub const PRIVATE_SNAPSHOT: u64 = 1 << 32;
-const TAIL_BYTES: usize = if local_stream::TAIL_BYTES < 256 { 256 } else { local_stream::TAIL_BYTES };
+const PATH_BYTES: usize = 256;
 const FILE_REFS: usize = FILE_PAGES.div_ceil(SOCKET_ENDPOINTS);
 #[repr(C, align(4096))]
 pub struct Page {
@@ -892,11 +895,8 @@ pub struct Page {
     pub vfork_generation: Published<AtomicU32>, // child borrowing this process address space, including its exec phase
     packages: PackageShard,
     pub fork_parent_table: Published<AtomicU8>,
-    stream_flags: AtomicU8,
-    extra_streams: [local_stream::RingCursors; local_stream::EXTRA_LANES],
-    // Stream pages use the tail for ring overflow. Disjoint worker reply
-    // pages use the same storage for a length-prefixed working directory.
-    stream_tail: [AtomicU8; TAIL_BYTES],
+    // Length-prefixed working directory on worker replies.
+    working_directory: [AtomicU8; PATH_BYTES],
     pub mapped_files: [AtomicU16; FILE_REFS],
     pub realtime_ms: AtomicU64, // Service wall clock, published on endpoint zero.
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
@@ -907,15 +907,15 @@ impl Page {
     // or a directory change. Workers run a single thread during exec.
     pub fn publish_exec_cwd(&self, path: &[u8]) {
         let len = u8::try_from(path.len()).unwrap_or(0);
-        for (dst, &byte) in self.stream_tail[1..].iter().zip(path) {
+        for (dst, &byte) in self.working_directory[1..].iter().zip(path) {
             dst.store(byte, Relaxed);
         }
-        self.stream_tail[0].store(len, Release);
+        self.working_directory[0].store(len, Release);
     }
 
     pub fn exec_cwd<'a>(&self, out: &'a mut [u8; 255]) -> &'a [u8] {
-        let len = usize::from(self.stream_tail[0].load(Acquire));
-        for (dst, src) in out[..len].iter_mut().zip(&self.stream_tail[1..]) {
+        let len = usize::from(self.working_directory[0].load(Acquire));
+        for (dst, src) in out[..len].iter_mut().zip(&self.working_directory[1..]) {
             *dst = src.load(Relaxed);
         }
         &out[..len]
@@ -923,7 +923,7 @@ impl Page {
 
     pub const fn empty() -> Self {
         Self {
-            stream_tail: [const { AtomicU8::new(0) }; TAIL_BYTES],
+            working_directory: [const { AtomicU8::new(0) }; PATH_BYTES],
             mapped_files: [const { AtomicU16::new(0) }; FILE_REFS],
             published: AtomicU32::new(0),
             acknowledged: AtomicU32::new(0),
@@ -942,8 +942,6 @@ impl Page {
             fork_generation: Published::new(AtomicU32::new(0)),
             vfork_generation: Published::new(AtomicU32::new(0)),
             packages: PackageShard::new(),
-            stream_flags: AtomicU8::new(0),
-            extra_streams: [const { local_stream::RingCursors::new() }; local_stream::EXTRA_LANES],
             realtime_ms: AtomicU64::new(0),
             monotonic_ms: AtomicU64::new(0),
         }

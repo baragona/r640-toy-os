@@ -10,6 +10,13 @@ use channel::{Direction, Endpoint, Page, MAX_FRAME};
 pub static REGIONS: [channel::region::Control; channel::REGION_PAGES] =
     [const { channel::region::Control::pair() }; channel::REGION_PAGES];
 
+// The monitor maps the first array writable and the second read-only.
+// Absent grants leave the corresponding addresses unmapped.
+#[cfg_attr(not(test), link_section = ".stream_ipc")]
+#[used]
+pub static STREAMS: [[channel::local_stream::Endpoints; 2]; channel::REGION_PAGES] =
+    [const { [const { channel::local_stream::Endpoints::empty() }; 2] }; channel::REGION_PAGES];
+
 // Use spare index space for path bytes at link time, leaving more room
 // below the kernel entry point for the service stack and its guard page.
 #[cfg(kernel_index)]

@@ -106,13 +106,12 @@ pub struct Sockets<'a> {
     reply: [u8; 8 + LIMIT],
     reply_len: usize,
 }
-// Private kernels do not run the web guest protocol. The second grant uses
-// those two mailbox addresses with the same one-writer permissions.
+// Grant order matches the region control and endpoint page arrays.
 #[derive(Clone, Copy, PartialEq)]
 enum Grant { First, Second, Loopback }
 
 // A standalone pair shares the first stream. With two upstreams the
-// primary listener instead uses the private kernel's unused app pages.
+// primary listener uses its own loopback grant.
 const SEPARATE_LISTENER: bool = crate::net::LOOPBACK_SERVER && crate::link::channel::LOOPBACK_SERVICE;
 // An upstream connection keeps its descriptor while a new socket can
 // independently bind an ephemeral port inside the same service.
@@ -145,18 +144,10 @@ struct Connection { grant: Grant, lane: Lane }
 
 impl Connection {
     fn stream(self) -> crate::link::channel::local_stream::Stream<'static> {
-        use crate::link::{TX_PAGE, RX_PAGE, WEB_REQUEST, WEB_RESPONSE};
-        let (own, peer) = match self.grant {
-            Grant::Loopback => (&crate::link::REQUEST_PAGE, &crate::link::RESPONSE_PAGE),
-            Grant::First => (&TX_PAGE, &RX_PAGE),
-            Grant::Second => (&WEB_REQUEST, &WEB_RESPONSE),
-        };
-        use crate::link::channel::local_stream::Stream;
-        let stream = Stream::on(own, peer, self.lane);
-        match crate::link::REGIONS.get(self.grant as usize) {
-            Some(control) => stream.with_control(control),
-            None => stream,
-        }
+        use crate::link::{channel::local_stream::Stream, REGIONS, STREAMS};
+        let grant = self.grant as usize;
+        let [own, peer] = &STREAMS[grant];
+        Stream::on(own, peer, self.lane).with_control(&REGIONS[grant])
     }
 
     fn address(self, outbound: bool, peer: bool) -> Option<[u8; SOCKADDR_BYTES]> {
@@ -210,9 +201,16 @@ impl Stream {
             client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) }
     }
 
-    fn release_native(&mut self) {
+    // Close and deferred cleanup after exec, exit or dup2 must release
+    // the same open description only after the final owner disappears.
+    fn release(&mut self, out: &mut [u8], outbound: bool) -> Option<usize> {
+        let tcp = matches!(self.native, Native::Inactive)
+            && (self.client == self.tcp.stream_id() || outbound && self.tcp.stream_id().is_some());
         self.incoming.clear();
         self.native.release();
+        self.outgoing = false;
+        self.client = None;
+        if tcp { self.tcp.stream_close(out) } else { None }
     }
 
     fn index(streams: &[Self], fd: u64) -> Option<usize> {
@@ -793,11 +791,7 @@ impl<'a> Sockets<'a> {
         for (index, stream) in self.streams.iter_mut().enumerate() {
             if stream.client.is_some() && self.descriptors.iter().all(|d| !d.owns(index)) {
                 self.events.forget(stream.fd);
-                stream.release_native();
-                let connected = stream.client == stream.tcp.stream_id();
-                stream.outgoing = false;
-                stream.client = None;
-                if connected { if let Some(n) = stream.tcp.stream_close(out) { return Some(n); } }
+                if let Some(n) = stream.release(out, false) { return Some(n); }
             } else if let Native::Connected(link) = stream.native {
                 if stream.incoming.refill(&link.stream()) {
                     self.notified.fill(true);
@@ -2211,14 +2205,7 @@ impl<'a> Sockets<'a> {
                 if fd == listener_fd { Self::release_listener(&mut self.descriptors, &mut self.listener, process); }
                 if self.descriptors.iter().all(|d| !d.owns(index)) {
                     self.events.forget(fd);
-                    let s = &mut self.streams[index];
-                    if !matches!(s.native, Native::Inactive) {
-                        s.release_native();
-                    } else if (outbound && s.tcp.stream_id().is_some()) || s.client == s.tcp.stream_id() {
-                        frame = s.tcp.stream_close(out);
-                    }
-                    s.outgoing = false;
-                    s.client = None;
+                    frame = self.streams[index].release(out, outbound);
                 }
                 0
             }

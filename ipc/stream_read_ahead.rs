@@ -46,7 +46,7 @@ impl ReadAhead {
 
 #[test]
 fn concurrent_writers_can_finish_records_on_every_lane() {
-    use super::{Page, local_stream::Lane};
+    use super::local_stream::{Endpoints as Page, Lane};
     for lane in Lane::all() {
         let (a, b) = (Page::empty(), Page::empty());
         let (x, y) = (Stream::on(&a,&b,lane), Stream::on(&b,&a,lane));
@@ -74,7 +74,7 @@ fn concurrent_writers_can_finish_records_on_every_lane() {
 
 #[test]
 fn region_close_discards_pending_bytes_before_reuse() {
-    use super::{Page, region::Control};
+    use super::{local_stream::Endpoints as Page, region::Control};
     let (a, b) = (Page::empty(), Page::empty());
     let control = Control::pair();
     let x = Stream::new(&a, &b).with_control(&control);
@@ -97,7 +97,7 @@ fn region_close_discards_pending_bytes_before_reuse() {
 
 #[test]
 fn simultaneous_full_rpc_writes_finish_before_either_application_reads() {
-    use super::{Page, local_stream::Lane};
+    use super::local_stream::{Endpoints as Page, Lane};
     for lane in Lane::all() {
         let (a, b) = (Page::empty(), Page::empty());
         let x = Stream::on(&a, &b, lane);

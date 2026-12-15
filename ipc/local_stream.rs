@@ -1,24 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-use super::{Page, lane::{Producer, Consumer}};
+use super::lane::{Producer, Consumer};
 use core::sync::atomic::{AtomicU8, AtomicU32};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
-// The manager grants two ordinary IPC pages exclusively to this service pair.
-// Both kernel services use the stream format for their full lifetime.
-// Pack whole rings into the frame, then use the page tail for the overflow.
-// Power-of-two lengths preserve the index when a u32 cursor wraps.
-pub(super) const EXTRA_LANES: usize = super::budget(option_env!("EXTRA_STREAM_LANES"), 2, 16);
+// A connection never shares a writable page with another connection.
+// Each side publishes its own bytes and acknowledges the reverse lane.
+const EXTRA_LANES: usize = super::budget(option_env!("EXTRA_STREAM_LANES"), 2, 16);
 const _: () = assert!(EXTRA_LANES >= 2);
-// Keep the page grant fixed. More concurrent clients trade burst size for lanes.
-pub(super) const EXTRA_CAPACITY: usize = match EXTRA_LANES { 2..=4 => 512, 5..=8 => 256, _ => 128 };
-const _: () = assert!(EXTRA_CAPACITY.is_power_of_two());
-// Keep room for two 128-byte records on the primary connection. Otherwise
-// two peers writing before reading can fill both directions during setup.
-const CAPACITY: usize = match EXTRA_LANES { 2..=3 => 1024, 4 => 512, _ => 256 };
-const FRAME_LANES: usize = (super::FRAME_CAPACITY - CAPACITY) / EXTRA_CAPACITY;
-pub(super) const TAIL_BYTES: usize = EXTRA_LANES.saturating_sub(FRAME_LANES) * EXTRA_CAPACITY;
-const _: () = assert!(CAPACITY.is_power_of_two() && CAPACITY <= super::MAX_FRAME);
+const CAPACITY: usize = 2048;
 const LISTENING: u8 = 1;
 const CONNECTING: u8 = 2;
 const READ_CLOSED: u8 = 4;
@@ -33,28 +23,44 @@ pub enum StreamError { WouldBlock, BrokenPipe, InvalidCursor }
 #[derive(Debug, PartialEq)]
 pub enum ConnectError { Refused, AlreadyConnected, Closing }
 
-// Each connection owns separate data, cursors, shutdown and generation bits.
-#[repr(C)]
-pub(super) struct RingCursors {
+#[repr(C, align(4096))]
+pub struct StreamPage {
     published: AtomicU32,
     acknowledged: AtomicU32,
-    flags: AtomicU8,
+    payload: [AtomicU8; CAPACITY],
 }
-impl RingCursors {
-    pub(super) const fn new() -> Self {
+const _: () = assert!(size_of::<StreamPage>() == 4096 && CAPACITY.is_power_of_two());
+
+impl StreamPage {
+    pub const fn empty() -> Self {
         Self {
             published: AtomicU32::new(0), acknowledged: AtomicU32::new(0),
-            flags: AtomicU8::new(0),
+            payload: [const { AtomicU8::new(0) }; CAPACITY],
         }
     }
 }
 
-struct End<'a> {
-    published: &'a AtomicU32,
-    acknowledged: &'a AtomicU32,
-    stream_flags: &'a AtomicU8,
-    payload: &'a [AtomicU8],
+// Only services negotiate reuse. Keep their control words off the
+// individually mappable pages containing data and lane cursors.
+#[repr(C, align(4096))]
+pub struct StreamFlags([AtomicU8; Lane::COUNT]);
+
+#[repr(C)]
+pub struct Endpoints {
+    pub data: [StreamPage; Lane::COUNT],
+    pub flags: StreamFlags,
 }
+impl Endpoints {
+    pub const PAGES: usize = Lane::COUNT + 1;
+    pub const fn empty() -> Self {
+        Self {
+            data: [const { StreamPage::empty() }; Lane::COUNT],
+            flags: StreamFlags([const { AtomicU8::new(0) }; Lane::COUNT]),
+        }
+    }
+}
+const _: () = assert!(size_of::<Endpoints>() == Endpoints::PAGES * 4096);
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Lane(usize);
 impl Lane {
@@ -63,30 +69,25 @@ impl Lane {
     pub fn index(self) -> usize { self.0 }
 }
 
-pub struct Stream<'a> { own: End<'a>, peer: End<'a>, control: Option<&'a super::region::Control> }
+pub struct Stream<'a> {
+    own: &'a StreamPage,
+    peer: &'a StreamPage,
+    local_state: &'a AtomicU8,
+    remote_state: &'a AtomicU8,
+    control: Option<&'a super::region::Control>,
+}
 impl<'a> Stream<'a> {
-    pub fn new(own: &'a Page, peer: &'a Page) -> Self {
-        fn end(p: &Page) -> End<'_> {
-            End { published: &p.published, acknowledged: &p.acknowledged,
-                stream_flags: &p.stream_flags, payload: &p.payload[..CAPACITY] }
-        }
-        Self { own: end(own), peer: end(peer), control: None }
+    #[cfg(test)]
+    pub fn new(own: &'a Endpoints, peer: &'a Endpoints) -> Self {
+        Self::on(own, peer, Lane(0))
     }
-
-    pub fn on(own: &'a Page, peer: &'a Page, lane: Lane) -> Self {
-        let Some(index) = lane.index().checked_sub(1) else { return Self::new(own, peer); };
-        fn end(p: &Page, index: usize) -> End<'_> {
-            let r = &p.extra_streams[index];
-            let (storage, start) = if index < FRAME_LANES {
-                (&p.payload[..], CAPACITY + index * EXTRA_CAPACITY)
-            } else {
-                (&p.stream_tail[..], (index - FRAME_LANES) * EXTRA_CAPACITY)
-            };
-            let payload = &storage[start..start + EXTRA_CAPACITY];
-            End { published: &r.published, acknowledged: &r.acknowledged,
-                stream_flags: &r.flags, payload }
+    pub fn on(own: &'a Endpoints, peer: &'a Endpoints, lane: Lane) -> Self {
+        let i = lane.index();
+        Self {
+            own: &own.data[i], peer: &peer.data[i],
+            local_state: &own.flags.0[i], remote_state: &peer.flags.0[i],
+            control: None,
         }
-        Self { own: end(own, index), peer: end(peer, index), control: None }
     }
 
     pub fn with_control(mut self, control: &'a super::region::Control) -> Self {
@@ -97,14 +98,14 @@ impl<'a> Stream<'a> {
     pub fn revoked(&self) -> bool { self.control.is_some_and(|page| !page.pair_live()) }
 
     pub fn set_listening(&self, listening: bool) {
-        if listening { self.own.stream_flags.fetch_or(LISTENING, Release); }
-        else { self.own.stream_flags.fetch_and(!LISTENING, Release); }
+        if listening { self.local_state.fetch_or(LISTENING, Release); }
+        else { self.local_state.fetch_and(!LISTENING, Release); }
     }
 
     // Only the final descriptor close releases an endpoint. A half-close or
     // shutdown(SHUT_RDWR) still leaves the application holding its descriptor.
     pub fn release(&self) {
-        self.own.stream_flags.fetch_or(READ_CLOSED | WRITE_CLOSED | RELEASED, Release);
+        self.local_state.fetch_or(READ_CLOSED | WRITE_CLOSED | RELEASED, Release);
     }
 
     // The accepting service changes generation once both sides release. It
@@ -112,7 +113,7 @@ impl<'a> Stream<'a> {
     // Each side discards unread input before publishing the new generation,
     // keeping both cursors monotonic and writing only its own page.
     pub fn rearm(&self) {
-        let own = self.own.stream_flags.load(Relaxed);
+        let own = self.local_state.load(Relaxed);
         if own & (ACCEPTED | RELEASED) != (ACCEPTED | RELEASED) { return; }
         let peer = self.peer_flags();
         if peer & RELEASED == 0 || (own ^ peer) & GENERATION != 0 { return; }
@@ -121,18 +122,18 @@ impl<'a> Stream<'a> {
 
     fn restart(&self, flags: u8) {
         self.own.acknowledged.store(self.peer.published.load(Acquire), Relaxed);
-        self.own.stream_flags.store(flags, Release);
+        self.local_state.store(flags, Release);
     }
 
     pub fn closing(&self) -> bool {
-        let own = self.own.stream_flags.load(Relaxed);
+        let own = self.local_state.load(Relaxed);
         let peer = self.peer_flags();
         own & (CONNECTING | RELEASED) == (CONNECTING | RELEASED)
             && peer & LISTENING != 0 && (own ^ peer) & GENERATION == 0
     }
 
     pub fn connect(&self) -> Result<(), ConnectError> {
-        let own = self.own.stream_flags.load(Relaxed);
+        let own = self.local_state.load(Relaxed);
         let flags = self.peer_flags();
         // A grant has just one pair of rings. A reverse dial cannot take
         // them from a queued or accepted connection.
@@ -150,27 +151,27 @@ impl<'a> Stream<'a> {
     }
 
     pub fn accept_pending(&self) -> bool {
-        let own = self.own.stream_flags.load(Relaxed);
+        let own = self.local_state.load(Relaxed);
         let peer = self.peer_flags();
         own & (LISTENING | ACCEPTED | CONNECTING) == LISTENING && peer & CONNECTING != 0
             && (own ^ peer) & GENERATION == 0
     }
 
     pub fn accept(&self) -> bool {
-        self.accept_pending() && self.own.stream_flags.fetch_or(ACCEPTED, Release) & ACCEPTED == 0
+        self.accept_pending() && self.local_state.fetch_or(ACCEPTED, Release) & ACCEPTED == 0
     }
 
     fn peer_flags(&self) -> u8 {
         if self.revoked() { READ_CLOSED | WRITE_CLOSED }
-        else { self.peer.stream_flags.load(Acquire) }
+        else { self.remote_state.load(Acquire) }
     }
 
     fn outgoing(&self) -> Producer<'_, 1> {
-        Producer { bytes: self.own.payload, head: self.own.published, readers: [self.peer.acknowledged] }
+        Producer { bytes: &self.own.payload, head: &self.own.published, readers: [&self.peer.acknowledged] }
     }
 
     fn incoming(&self) -> Consumer<'_> {
-        Consumer { bytes: self.peer.payload, head: self.peer.published, cursor: self.own.acknowledged }
+        Consumer { bytes: &self.peer.payload, head: &self.peer.published, cursor: &self.own.acknowledged }
     }
 
     pub(super) fn incoming_full(&self) -> bool {
@@ -188,8 +189,8 @@ impl<'a> Stream<'a> {
         if self.revoked() { return IN | ERR | HUP | RDHUP; }
         let peer = self.peer_flags();
         let eof = peer & WRITE_CLOSED != 0;
-        let read_closed = self.own.stream_flags.load(Relaxed) & READ_CLOSED != 0;
-        let write_closed = self.own.stream_flags.load(Relaxed) & WRITE_CLOSED != 0;
+        let read_closed = self.local_state.load(Relaxed) & READ_CLOSED != 0;
+        let write_closed = self.local_state.load(Relaxed) & WRITE_CLOSED != 0;
         let broken = peer & READ_CLOSED != 0;
         let Ok(available) = self.incoming().available() else { return ERR; };
         let Ok(room) = self.outgoing().room() else { return ERR; };
@@ -206,7 +207,7 @@ impl<'a> Stream<'a> {
 
     pub fn write(&self, bytes: &[u8]) -> Result<usize, StreamError> {
         if bytes.is_empty() { return Ok(0); }
-        if self.own.stream_flags.load(Relaxed) & WRITE_CLOSED != 0 || self.peer_flags() & READ_CLOSED != 0 {
+        if self.local_state.load(Relaxed) & WRITE_CLOSED != 0 || self.peer_flags() & READ_CLOSED != 0 {
             return Err(StreamError::BrokenPipe);
         }
         let n = self.outgoing().write_checked(bytes, || !self.revoked())
@@ -215,7 +216,7 @@ impl<'a> Stream<'a> {
     }
 
     pub fn read(&self, out: &mut [u8], peek: bool) -> Result<usize, StreamError> {
-        if self.revoked() || out.is_empty() || self.own.stream_flags.load(Relaxed) & READ_CLOSED != 0 { return Ok(0); }
+        if self.revoked() || out.is_empty() || self.local_state.load(Relaxed) & READ_CLOSED != 0 { return Ok(0); }
         // Observing shutdown must also make the final publication visible.
         let closed = self.peer_flags() & WRITE_CLOSED != 0;
         let Some(n) = self.incoming().read_checked(out, peek, || !self.revoked())
@@ -223,8 +224,8 @@ impl<'a> Stream<'a> {
         if n == 0 && !closed { Err(StreamError::WouldBlock) } else { Ok(n) }
     }
 
-    pub fn shutdown_write(&self) { self.own.stream_flags.fetch_or(WRITE_CLOSED, Release); }
-    pub fn shutdown_read(&self) { self.own.stream_flags.fetch_or(READ_CLOSED, Release); }
+    pub fn shutdown_write(&self) { self.local_state.fetch_or(WRITE_CLOSED, Release); }
+    pub fn shutdown_read(&self) { self.local_state.fetch_or(READ_CLOSED, Release); }
 }
 
 #[cfg(test)]
@@ -232,7 +233,7 @@ mod tests {
     use super::*;
     #[test]
     fn primary_stream_accepts_crossed_bursts_with_all_lanes_configured() {
-        let (a, b) = (Page::empty(), Page::empty());
+        let (a, b) = (Endpoints::empty(), Endpoints::empty());
         let client = Stream::new(&a, &b);
         let server = Stream::new(&b, &a);
         server.set_listening(true);
@@ -252,7 +253,7 @@ mod tests {
 
     #[test]
     fn every_connection_can_exchange_a_burst_before_either_side_reads() {
-        let (a, b) = (Page::empty(), Page::empty());
+        let (a, b) = (Endpoints::empty(), Endpoints::empty());
         for lane in Lane::all() {
             let byte = lane.index() as u8 + 1;
             let client = Stream::on(&a, &b, lane);
@@ -260,22 +261,22 @@ mod tests {
             server.set_listening(true);
             client.connect().unwrap();
             assert!(server.accept());
-            assert_eq!(client.write(&[byte; EXTRA_CAPACITY]), Ok(EXTRA_CAPACITY));
-            assert_eq!(server.write(&[!byte; EXTRA_CAPACITY]), Ok(EXTRA_CAPACITY));
+            assert_eq!(client.write(&[byte; CAPACITY]), Ok(CAPACITY));
+            assert_eq!(server.write(&[!byte; CAPACITY]), Ok(CAPACITY));
         }
         for lane in Lane::all() {
             let byte = lane.index() as u8 + 1;
-            let mut buf = [0; EXTRA_CAPACITY];
-            assert_eq!(Stream::on(&b, &a, lane).read(&mut buf, false), Ok(EXTRA_CAPACITY));
-            assert_eq!(buf, [byte; EXTRA_CAPACITY]);
-            assert_eq!(Stream::on(&a, &b, lane).read(&mut buf, false), Ok(EXTRA_CAPACITY));
-            assert_eq!(buf, [!byte; EXTRA_CAPACITY]);
+            let mut buf = [0; CAPACITY];
+            assert_eq!(Stream::on(&b, &a, lane).read(&mut buf, false), Ok(CAPACITY));
+            assert_eq!(buf, [byte; CAPACITY]);
+            assert_eq!(Stream::on(&a, &b, lane).read(&mut buf, false), Ok(CAPACITY));
+            assert_eq!(buf, [!byte; CAPACITY]);
         }
     }
 
     #[test]
     fn two_connections_share_only_the_service_lifetime() {
-        let (a, b) = (Page::empty(), Page::empty());
+        let (a, b) = (Endpoints::empty(), Endpoints::empty());
         let (client, server) = (Stream::new(&a, &b), Stream::new(&b, &a));
         let (other, accepted) = (Stream::on(&a, &b, Lane::all()[1]), Stream::on(&b, &a, Lane::all()[1]));
         let control = super::super::region::Control::pair();
@@ -286,7 +287,7 @@ mod tests {
         client.connect().unwrap();
         other.connect().unwrap();
         assert!(server.accept() && accepted.accept());
-        assert_eq!(other.write(&[7; EXTRA_CAPACITY + 1]), Ok(EXTRA_CAPACITY));
+        assert_eq!(other.write(&[7; CAPACITY + 1]), Ok(CAPACITY));
         assert_eq!(other.write(b"x"), Err(StreamError::WouldBlock));
         assert_eq!(server.read(&mut [0], false), Err(StreamError::WouldBlock));
         assert_eq!(client.write(b"A"), Ok(1));
@@ -302,7 +303,7 @@ mod tests {
         assert_eq!(byte, *b"A");
         assert_eq!(other.read(&mut byte, false), Ok(1));
         assert_eq!(byte, *b"B");
-        b.writer_closed.store(1, Release);
+        b.flags.0[1].fetch_or(WRITE_CLOSED, Release);
         assert_eq!(client.read(&mut byte, false), Err(StreamError::WouldBlock));
         assert_eq!(server.write(b"discard"), Ok(7));
         control.depart(1);
@@ -314,11 +315,11 @@ mod tests {
 
     #[test]
     fn partial_io_wraparound_peek_and_half_close() {
-        let (first, second) = (Page::empty(), Page::empty());
+        let (first, second) = (Endpoints::empty(), Endpoints::empty());
         let a = Stream::new(&first, &second);
         let b = Stream::new(&second, &first);
-        first.published.store(u32::MAX - 1, Relaxed);
-        second.acknowledged.store(u32::MAX - 1, Relaxed);
+        first.data[0].published.store(u32::MAX - 1, Relaxed);
+        second.data[0].acknowledged.store(u32::MAX - 1, Relaxed);
         assert_eq!(a.write(&[9; CAPACITY + 1]), Ok(CAPACITY));
         assert_eq!(a.write(b"!"), Err(StreamError::WouldBlock));
         let mut prefix = [0; 3];
@@ -339,7 +340,7 @@ mod tests {
 
     #[test]
     fn concurrent_reader_drains_the_last_write_before_eof() {
-        let (first, second) = (Page::empty(), Page::empty());
+        let (first, second) = (Endpoints::empty(), Endpoints::empty());
         let input: Vec<_> = (0..65_537usize).map(|i| (i % 251) as u8).collect();
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -371,7 +372,7 @@ mod tests {
 
     #[test]
     fn connection_request_can_queue_data_before_accept() {
-        let (first, second) = (Page::empty(), Page::empty());
+        let (first, second) = (Endpoints::empty(), Endpoints::empty());
         let client = Stream::new(&first, &second);
         let server = Stream::new(&second, &first);
         assert_eq!(client.connect(), Err(ConnectError::Refused));
@@ -393,7 +394,7 @@ mod tests {
 
     #[test]
     fn reconnect_discards_unread_bytes_only_after_both_last_closes() {
-        let (first, second) = (Page::empty(), Page::empty());
+        let (first, second) = (Endpoints::empty(), Endpoints::empty());
         let client = Stream::new(&first, &second);
         let server = Stream::new(&second, &first);
         server.set_listening(true);
@@ -420,7 +421,7 @@ mod tests {
 
     #[test]
     fn reverse_connect_cannot_replace_an_accepted_stream() {
-        let (first, second) = (Page::empty(), Page::empty());
+        let (first, second) = (Endpoints::empty(), Endpoints::empty());
         let client = Stream::new(&first, &second);
         let server = Stream::new(&second, &first);
         client.set_listening(true);
@@ -447,7 +448,7 @@ mod tests {
 
     #[test]
     fn readiness_tracks_credit_data_and_independent_shutdown() {
-        let (first, second) = (Page::empty(), Page::empty());
+        let (first, second) = (Endpoints::empty(), Endpoints::empty());
         let a = Stream::new(&first, &second);
         let b = Stream::new(&second, &first);
         assert_eq!(a.readiness(), 4);
@@ -462,13 +463,13 @@ mod tests {
         assert_eq!(b.readiness(), 1 | 4 | 0x2000);
         a.shutdown_read();
         assert_eq!(b.readiness(), 1 | 8 | 16 | 0x2000);
-        second.acknowledged.store(123456, Relaxed);
+        second.data[0].acknowledged.store(123456, Relaxed);
         assert_eq!(a.readiness(), 8);
     }
 
     #[test]
     fn final_close_reports_eof_without_a_spurious_socket_error() {
-        let (first, second) = (Page::empty(), Page::empty());
+        let (first, second) = (Endpoints::empty(), Endpoints::empty());
         let server = Stream::new(&first, &second);
         let client = Stream::new(&second, &first);
         assert_eq!(server.write(b"ok"), Ok(2));
@@ -484,10 +485,10 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range_peer_cursors() {
-        let (own, peer) = (Page::empty(), Page::empty());
+        let (own, peer) = (Endpoints::empty(), Endpoints::empty());
         let stream = Stream::new(&own, &peer);
-        peer.published.store(CAPACITY as u32 + 1, Relaxed);
-        peer.acknowledged.store(1, Relaxed);
+        peer.data[0].published.store(CAPACITY as u32 + 1, Relaxed);
+        peer.data[0].acknowledged.store(1, Relaxed);
         assert_eq!(stream.read(&mut [0], false), Err(StreamError::InvalidCursor));
         assert_eq!(stream.write(b"x"), Err(StreamError::InvalidCursor));
     }

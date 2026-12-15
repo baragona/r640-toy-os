@@ -80,7 +80,18 @@ impl Ept {
         }
         if role == Role::Kernel {
             for slot in 0..super::super::channel::REGION_PAGES {
-                if let Some((pair, _)) = ram.mailboxes().grant(slot) {
+                if let Some((pair, end)) = ram.mailboxes().grant(slot) {
+                    let start = super::super::channel::STREAM_BASE / PAGE + slot * 2 * Endpoints::PAGES;
+                    for (side, pages) in pair.2.iter().enumerate() {
+                        let peer = side != end as usize;
+                        let addresses = pages.data.iter().map(|p| core::ptr::from_ref(p) as u64)
+                            .chain([core::ptr::from_ref(&pages.flags) as u64]);
+                        for (index, page) in addresses.enumerate() {
+                            let address = start + peer as usize * Endpoints::PAGES + index;
+                            assert!(mailbox[address].is_none());
+                            mailbox[address] = Some(page | WB | if peer { 1 } else { 3 });
+                        }
+                    }
                     mailbox[super::super::channel::REGION_BASE / PAGE + slot] =
                         Some(core::ptr::from_ref(&pair.1) as u64 | WB | 1);
                 }

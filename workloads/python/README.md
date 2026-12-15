@@ -252,8 +252,10 @@ Private container images allocate `PRIMARY_FORK_THREADS` helpers separately
 from the primary process and its exec slot. The shared pool can span
 multiple 64-bit words across workers. Each helper needs a mailbox
 and a saved CPU context. The service maps request pages read-only and
-reply pages read-write in its own 2–4 MiB window. The window fits 255
-endpoint pairs with the current byte-sized IDs. The application uses its
+reply pages read-write in its own 2–4 MiB window. Each private stream
+connection reserves two of the window’s 512 pages and each service pair
+reserves two more for control. The remaining page
+pairs accommodate up to 255 RPC endpoints with byte-sized IDs. The application uses its
 own address space at the same addresses. File lock ownership scales with the number of
 process tables. Packaged file descriptors share the service's reply pages.
 Process slots still require worker VMs. UEFI reserves their RAM at boot

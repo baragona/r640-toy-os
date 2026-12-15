@@ -57,6 +57,8 @@ SECTIONS {
     } :NONE
     ASSERT(SOCKET_CALL == 0x200000 && SOCKET_RETURN == SOCKET_CALL + socket_endpoints * 4096 &&
            SIZEOF(.socket_ipc) == 2 * socket_endpoints * 4096 && . <= 0x400000, "socket window layout mismatch")
+    .stream_ipc (NOLOAD) : { KEEP(*(.stream_ipc)) } :NONE
+    ASSERT(ADDR(.stream_ipc) == SOCKET_RETURN + socket_endpoints * 4096 && . <= 0x400000, "stream page layout mismatch")
     .container_storage 0x400000 (NOLOAD) : {
         . += stack_bytes;
         container_storage = .;

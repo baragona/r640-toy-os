@@ -64,6 +64,16 @@ impl OwnedPage {
         let page = ram.mailboxes().guest_page(role, direction, slot)?;
         Some(Self(core::ptr::from_ref(page) as u64).leaf(perms))
     }
+    pub fn stream(ram: &Ram, role: Role, grant: usize, index: usize, peer: bool) -> Option<EptLeaf> {
+        if role != Role::Kernel { return None; }
+        let pages = ram.mailboxes().stream_endpoints(grant, peer)?;
+        let address = if index == pages.data.len() {
+            core::ptr::from_ref(&pages.flags) as u64
+        } else {
+            core::ptr::from_ref(pages.data.get(index)?) as u64
+        };
+        Some(Self(address).leaf(if peer { Perms::Read } else { Perms::Write }))
+    }
     pub fn control(ram: &Ram, role: Role, slot: usize) -> Option<EptLeaf> {
         if role != Role::Kernel { return None; }
         let (pair, _) = ram.mailboxes().grant(slot)?;

@@ -10,15 +10,14 @@ Two VMs may share a page for reading. They cannot each own writable fields
 on that page. Explicit application data shared writable by several processes
 (e.g. MAP_SHARED) carries no trusted IPC metadata.
 
-Local streams currently use two data pages per pair of services. Each page holds
-outgoing bytes, the publication cursor, the acknowledgment for incoming bytes
-and connection flags for that endpoint. A connection generation bit is a
-reuse handshake within a grant. It cannot authorize a new grant.
+Each local stream connection has two dedicated 4 KiB pages. Each service
+writes one page and reads the other. Its page holds 2 KiB of outgoing
+bytes, the publication cursor and the acknowledgment for incoming bytes.
+Each service has a separate control page for its connection flags.
+A generation bit coordinates reuse within the service grant. It cannot authorize a new grant.
 
-`EXTRA_STREAM_LANES` selects two through sixteen extra lanes per page pair.
-With two through four extras each lane holds at least 512 bytes. With five
-through eight each holds 256 bytes, and with nine through sixteen each holds
-128 bytes. Both endpoints must use the same layout.
+`EXTRA_STREAM_LANES` selects two through sixteen extra connections per
+service pair. Both endpoints must use the same layout.
 Writes can return partial progress. A private client with two upstreams
 can use every lane on both grants concurrently.
 

@@ -868,7 +868,7 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
     any[0] = 2;
     // A client may briefly probe for unread bytes before publishing its own listener.
     if let Some(ip) = net::SECOND_STREAM_PEER {
-        let peer = link::channel::local_stream::Stream::new(&link::WEB_RESPONSE, &link::WEB_REQUEST);
+        let peer = remote_stream(1, 0);
         peer.set_listening(true);
         let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
         any[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
@@ -879,7 +879,7 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
         assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).0, -11);
         assert_eq!(request(service, 0, [FCNTL, fd, 4, 0], &[]).0, 0);
         if link::channel::LOOPBACK_SERVICE {
-            let second = link::channel::local_stream::Stream::on(&link::WEB_RESPONSE, &link::WEB_REQUEST, link::channel::local_stream::Lane::all()[1]);
+            let second = remote_stream(1, 1);
             second.set_listening(true);
             let other = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
             assert_ne!(fd, other);
@@ -894,7 +894,7 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
             any[4..8].fill(0);
             assert_eq!(request(service, 0, [BIND, web, 0, 16], &any).0, 0);
             assert_eq!(request(service, 0, [LISTEN, web, 1, 0], &[]).0, 0);
-            let last = link::channel::local_stream::Stream::on(&link::WEB_RESPONSE, &link::WEB_REQUEST, link::channel::local_stream::Lane::all()[2]);
+            let last = remote_stream(1, 2);
             last.set_listening(true);
             let third = request(service, 0, [SOCKET, 2, 1, 6], &[]).0;
             assert!(third >= 0, "third outbound socket: {third}");
@@ -907,7 +907,7 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
             assert_eq!(request(service, 0, [READ, third, 0, 1], &[]), (1, vec![b'3']));
             let mut extra = Vec::new();
             for lane in link::channel::local_stream::Lane::all().into_iter().skip(3) {
-                let remote = link::channel::local_stream::Stream::on(&link::WEB_RESPONSE, &link::WEB_REQUEST, lane);
+                let remote = remote_stream(1, lane.index());
                 remote.set_listening(true);
                 let socket = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
                 assert_eq!(request(service, 0, [CONNECT, socket, 0, 16], &any).0, 0);
@@ -945,12 +945,12 @@ fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
 fn loopback_with_upstreams(service: &mut sockets::Sockets, listener: u64) {
     use abi::*;
     use link::channel::local_stream::Stream;
-    let browser = Stream::new(&link::RESPONSE_PAGE, &link::REQUEST_PAGE);
-    let db = Stream::new(&link::RX_PAGE, &link::TX_PAGE);
-    let cache = Stream::new(&link::WEB_RESPONSE, &link::WEB_REQUEST);
+    let browser = remote_stream(2, 0);
+    let db = remote_stream(0, 0);
+    let cache = remote_stream(1, 0);
     assert_eq!(request(service, 0, [LISTEN, listener, 1, 0], &[]).0, 0);
     browser.connect().unwrap();
-    let parallel = Stream::on(&link::RESPONSE_PAGE, &link::REQUEST_PAGE, link::channel::local_stream::Lane::all()[1]);
+    let parallel = remote_stream(2, 1);
     parallel.connect().unwrap();
     let (accepted, addr) = request(service, 0, [ACCEPT, listener, 1, 0], &[]);
     let client = u64::try_from(accepted).unwrap();
@@ -1006,7 +1006,7 @@ fn check_keepalive(service: &mut sockets::Sockets, fd: u64) {
 
 fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     use abi::*;
-    let peer = link::channel::local_stream::Stream::new(&link::RX_PAGE, &link::TX_PAGE);
+    let peer = remote_stream(0, 0);
     peer.set_listening(true);
     let fd = request(service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
     let mut address = [0; 16];
@@ -1059,10 +1059,10 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     // create process-local listeners. Subsequent traffic still uses the peer.
     if channel::CONTAINER_PROCESS && !net::LOOPBACK_CLIENT {
         // A client without a listener can dial every granted lane at once.
-        use link::channel::local_stream::{Lane, Stream};
+        use link::channel::local_stream::Lane;
         let mut live = Vec::new();
         for lane in Lane::all().into_iter().skip(1) {
-            let remote = Stream::on(&link::RX_PAGE, &link::TX_PAGE, lane);
+            let remote = remote_stream(0, lane.index());
             remote.set_listening(true);
             let socket = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
             assert_eq!(request(service, 0, [CONNECT, socket, 0, 16], &address).0, 0);
@@ -1077,7 +1077,7 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
             target[4..8].copy_from_slice(&ip);
             target[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
             for lane in Lane::all() {
-                let remote = Stream::on(&link::WEB_RESPONSE, &link::WEB_REQUEST, lane);
+                let remote = remote_stream(1, lane.index());
                 remote.set_listening(true);
                 let socket = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
                 assert_ne!(socket, fd);
@@ -1145,7 +1145,7 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     let wait = [EPOLL_PWAIT, ep, 1, 0];
     assert_eq!(request(service, 0, wait, &[]).0, 0);
     if let Some(other_ip) = crate::net::SECOND_STREAM_PEER {
-        let second = link::channel::local_stream::Stream::new(&link::WEB_RESPONSE, &link::WEB_REQUEST);
+        let second = remote_stream(1, 0);
         second.set_listening(true);
         let other = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
         assert_ne!(fd, other);
@@ -1184,8 +1184,7 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     // The first lane is still closing. A different listening lane can
     // complete a new dial without waiting for the first server to close.
     {
-        use link::channel::local_stream::{Lane, Stream};
-        let spare = Stream::on(&link::RX_PAGE, &link::TX_PAGE, Lane::all()[1]);
+        let spare = remote_stream(0, 1);
         spare.set_listening(true);
         let fd = u64::try_from(request(service, 0, [SOCKET, 2, 0x801, 6], &[]).0).unwrap();
         assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
@@ -2143,4 +2142,10 @@ fn temporary_link_lifecycle(service: &mut sockets::Sockets) {
     assert_eq!(call([SYMLINK, 0, 0, 0], b"link\0/tmp/link\0").0, 0);
     assert_eq!(call([OPENAT, cwd, 0, 0], link).0, -40);
     assert_eq!(call([UNLINKAT, cwd, 0, 0], link).0, 0);
+}
+
+fn remote_stream(grant: usize, lane: usize) -> link::channel::local_stream::Stream<'static> {
+    let [local, remote] = &link::STREAMS[grant];
+    use link::channel::local_stream::{Lane, Stream};
+    Stream::on(remote, local, Lane::all()[lane])
 }

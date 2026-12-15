@@ -142,9 +142,8 @@ and quota are independent of the primary and both upstreams.
 The manager parks the fourth process until the primary listens. Its
 service kernel sees only the primary's loopback listener. The primary
 can accept a request and keep one outgoing connection to each upstream
-open. Each connection uses two pages, one writer per page. The primary
-kernel uses the unused demo app pages for loopback, leaving the two
-upstream links independent. When the loopback client exits, its service
+open. Each connection uses two pages, one writer per page. The loopback
+connection has its own pages independent of the two upstream links. When the loopback client exits, its service
 retires and the upstream services stay available.
 
 ### Two independent deployments
