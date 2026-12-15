@@ -289,6 +289,9 @@ impl<'a> Events<'a> {
         self.add(Object::LocalSocket { backlog: 0, pending: None }, flags)
             .map_or_else(|e| e, |fd| fd as i64)
     }
+    pub fn nonblocking(&self, fd: u64) -> bool {
+        self.entry(fd).is_some_and(|d| d.flags & NONBLOCK != 0)
+    }
     pub fn local_listening(&self, fd: u64) -> bool {
         matches!(self.entry(fd).map(|d| &d.object), Some(Object::LocalSocket { backlog: 1.., .. }))
     }

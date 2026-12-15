@@ -1056,6 +1056,7 @@ impl<'a> Sockets<'a> {
             LISTEN if is_local => self.events.local_listen(fd, b),
             ACCEPT if is_local => {
                 let accepted = self.events.local_accept(fd, c);
+                if accepted == -11 { return self.wait_or_again(self.events.nonblocking(fd)); }
                 if accepted >= 0 && b != 0 {
                     copied = self.events.local_address(accepted as u64, true, &mut self.reply[8..]).ok()?;
                 }

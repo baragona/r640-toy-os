@@ -690,6 +690,28 @@ fn loopback_upload(service: &mut sockets::Sockets) {
     let (status, addr) = request(service, 0, [GETSOCKNAME, listener, 0, 0], &[]);
     assert_eq!(status, 0);
     assert_eq!(request(service, 0, [LISTEN, listener, 1, 0], &[]).0, 0);
+    // Only the listener's status flags decide whether accept waits.
+    // SOCK_NONBLOCK passed to accept4 applies to the new stream.
+    assert_eq!(request(service, 0, [FCNTL, listener, 4, SOCK_NONBLOCK], &[]).0, 0);
+    assert_eq!(request(service, 0, [ACCEPT, listener, 0, 0], &[]).0, -11);
+    assert_eq!(request(service, 0, [FCNTL, listener, 4, 0], &[]).0, 0);
+    let waiter = Endpoint { outbound: Direction::SocketCall, own: &link::SOCKET_CALL[1], peer: &link::SOCKET_RETURN[1] };
+    let accept = [ACCEPT, listener, 1, SOCK_NONBLOCK].map(u64::to_le_bytes).concat();
+    assert!(waiter.send(&accept));
+    let mut frame = [0; channel::FRAME_CAPACITY];
+    let mut reply = [0; 24];
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    let client = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
+    assert_eq!(request(service, 0, [CONNECT, client, 0, 16], &addr).0, 0);
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Message(24));
+    let accepted = u64::from_le_bytes(reply[..8].try_into().unwrap());
+    assert_eq!(&reply[12..16], &net::LOOPBACK);
+    assert_eq!(request(service, 0, [READ, accepted, 0, 1], &[]).0, -11);
+    for fd in [client, accepted] {
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    }
     for tag in 1..=3 {
         let client = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
         assert_eq!(request(service, 0, [CONNECT, client, 0, 16], &addr).0, 0);
