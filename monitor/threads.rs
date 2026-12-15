@@ -57,6 +57,21 @@ impl SignalStack {
         Self(bytes)
     };
 
+    // A disabled altstack falls back to the interrupted stack. Never
+    // restart at the top if execution is already on the alternate stack.
+    fn frame(&self, rsp: u64, alternate: bool, bytes: u64) -> Option<u64> {
+        let mut floor = 0;
+        let mut top = rsp.checked_sub(128);
+        if alternate && self.0[8] == 0 {
+            let base = u64::from_le_bytes(self.0[..8].try_into().ok()?);
+            let size = u64::from_le_bytes(self.0[16..].try_into().ok()?);
+            let end = base.checked_add(size)?;
+            floor = base;
+            if !(base..=end).contains(&rsp) { top = Some(end); }
+        }
+        (top? & !15).checked_sub(bytes).filter(|&sp| sp >= floor)
+    }
+
     fn configure(&mut self, ram: &Ram, input: usize, output: usize) -> u64 {
         let mut next = *self;
         if input != 0 {
@@ -122,6 +137,7 @@ impl SignalInfo {
     }
 }
 struct SignalDelivery {
+    alternate: bool,
     info: Option<SignalInfo>,
     number: u64,
     handler: u64,
@@ -140,7 +156,7 @@ impl Disposition {
         let mut record = super::shim_syscalls::SignalAction::default();
         ram.read(base, &mut record).then_some(())?;
         let [handler, flags, restorer, mask] = record.as_chunks::<8>().0 else { return None };
-        let signal = SignalDelivery { info: None, number, handler: u64::from_le_bytes(*handler),
+        let signal = SignalDelivery { alternate: false, info: None, number, handler: u64::from_le_bytes(*handler),
             restorer: u64::from_le_bytes(*restorer), mask: u64::from_le_bytes(*mask) };
         Some(Self { signal, flags: u64::from_le_bytes(*flags) })
     }
@@ -151,6 +167,9 @@ impl Disposition {
             self.signal.info = Some(info?);
             self.flags &= !SIGINFO;
         }
+        const ONSTACK: u64 = 0x08000000;
+        self.signal.alternate = self.flags & ONSTACK != 0;
+        self.flags &= !ONSTACK;
         const RESTORER: u64 = 0x04000000;
         const RESTART: u64 = 0x10000000;
         let flags = if allow_restart { self.flags & !RESTART } else { self.flags };
@@ -729,7 +748,7 @@ impl Threads {
             // red zone. The 128-byte record preserves SysV stack alignment.
             // sigreturn restores only the monitor's private saved context.
             let frame = 8 + if signal.info.is_some() { SIGINFO_BYTES } else { 0 };
-            let stack = state.rsp.checked_sub(128).and_then(|sp| (sp & !15).checked_sub(frame as u64));
+            let stack = t.signal_stack.frame(state.rsp, signal.alternate, frame as u64);
             let Some(stack) = stack.filter(|sp| ram.user_range(*sp as usize, frame, true)
                 && ram.executable_address(signal.handler) && ram.executable_address(signal.restorer)) else {
                 t.id = 0;
@@ -1780,4 +1799,38 @@ fn worker_child_siginfo_wakes_sigsuspend_without_reaping() {
         assert_eq!(group.call(&RAM, &mut regs), Some((-4i64) as u64));
         assert_eq!(group.children.try_wait(42, |s| s == status), 42);
     }
+}
+
+#[test]
+fn worker_onstack_selects_registered_stack_and_checks_frame_bounds() {
+    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    let role = super::channel::Role::Linux;
+    super::memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let action = super::memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
+    let entry = RAM.start(role).0.to_le_bytes();
+    assert!(RAM.write(action, &entry));
+    assert!(RAM.write(action + 8, &0x0c000000u64.to_le_bytes()));
+    assert!(RAM.write(action + 16, &entry));
+    let sp = super::memory::boot::INITIAL_SP & !15;
+    let end = sp - 512;
+    let mut group = Threads::new();
+    let stack = &mut group.slots[0].signal_stack;
+    assert_eq!(stack.frame(sp as u64, true, 8), Some((sp - 136) as u64));
+    let descriptor = sp - 64;
+    assert!(RAM.write(descriptor, &(end - 2048).to_le_bytes()));
+    assert!(RAM.write(descriptor + 8, &0u64.to_le_bytes()));
+    assert!(RAM.write(descriptor + 16, &2048u64.to_le_bytes()));
+    assert_eq!(stack.configure(&RAM, descriptor, 0), 0);
+    assert_eq!(stack.frame(sp as u64, false, 8), Some((sp - 136) as u64));
+    assert_eq!(stack.frame((end - 16) as u64, true, 8), Some((end - 152) as u64));
+    assert_eq!(stack.frame((end - 2040) as u64, true, 8), None);
+    let mut generation = group.slots[0].id;
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Consumed);
+    vmx::USER_RSP.set(sp as u64);
+    assert_eq!(group.prepare(0, &mut generation, &RAM, &mut Registers::new()), Some(true));
+    vmx::USER_RSP.set(0);
+    let mut restored = [0; 8];
+    assert!(RAM.read(end - 8, &mut restored));
+    assert_eq!(restored, entry);
 }
