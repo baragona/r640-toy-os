@@ -73,7 +73,14 @@ impl<const N: usize> super::lane::Producer<'_, N> {
         let active = core::array::from_fn(|i| {
             if readers & (1 << i) == 0 { self.head } else { self.readers[i] }
         });
-        Self { bytes: self.bytes, head: self.head, readers: active }.write(src).map(Some)
+        let lane = Self { bytes: self.bytes, head: self.head, readers: active };
+        // Membership only shrinks. Retry with fresh cursors if a reader
+        // departed during staging, unless the writer or last reader left.
+        if let Some(n) = lane.write_checked(src, || control.snapshot() == state)? {
+            return Ok(Some(n));
+        }
+        let current = control.snapshot();
+        Ok((!current.closed() && current.members & 1 != 0).then_some(0))
     }
 }
 

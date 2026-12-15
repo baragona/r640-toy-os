@@ -158,3 +158,26 @@ fn closing_a_pair_during_read_never_acknowledges_discarded_bytes() {
         assert_eq!(rx.read_checked(&mut out, false, || control.pair_live()), Ok(None));
     });
 }
+
+#[test]
+fn closing_a_pair_during_publication_never_commits_a_discarded_write() {
+    loom::model(|| {
+        let control = Arc::new(region::Control::new(0b11));
+        let bytes = [AtomicU8::new(0)];
+        let head = AtomicU32::new(0);
+        let cursor = AtomicU32::new(0);
+        let tx = lane::Producer { bytes: &bytes, head: &head, readers: [&cursor] };
+        let peer = control.clone();
+        let exit = thread::spawn(move || peer.depart(1));
+        let result = tx.broadcast(&control, &[42]).unwrap();
+        exit.join().unwrap();
+        assert_eq!(tx.broadcast(&control, &[99]), Ok(None));
+        let rx = lane::Consumer { bytes: &bytes, head: &head, cursor: &cursor };
+        let mut out = [0];
+        match result {
+            Some(1) => assert_eq!((rx.read(&mut out, false), out), (Ok(1), [42])),
+            None => assert_eq!(rx.available(), Ok(0)),
+            _ => panic!("unexpected partial write"),
+        }
+    });
+}
