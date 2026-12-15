@@ -627,12 +627,24 @@ impl Threads {
         self.active = slot;
         true
     }
+    #[cfg(test)]
     pub fn prepare(
         &mut self,
         slot: usize,
         generation: &mut u32,
         ram: &Ram,
         regs: &mut Registers,
+    ) -> Option<bool> {
+        self.prepare_for_entry(slot, generation, ram, regs, || Some(()))
+    }
+
+    pub fn prepare_for_entry(
+        &mut self,
+        slot: usize,
+        generation: &mut u32,
+        ram: &Ram,
+        regs: &mut Registers,
+        select: impl Fn() -> Option<()>,
     ) -> Option<bool> {
         self.active = slot;
         if let Some(PendingFork { endpoint, pid, wait_for_exec }) = self.pending_inheritance {
@@ -652,7 +664,9 @@ impl Threads {
         if t.id == 0 {
             return Some(false);
         }
-        if *generation != t.id {
+        let restoring = *generation != t.id;
+        if restoring {
+            select()?;
             t.state.restore()?;
             *regs = t.regs.clone();
             *generation = t.id;
@@ -683,6 +697,9 @@ impl Threads {
             t.syscall.interrupt_wait();
         }
         if !t.syscall.ready(ram, &mut regs.gpr[0]) { return Some(false); }
+        // From here on signal delivery, script retry and EPT invalidation
+        // all require this vCPU's current VMCS, even on an ordinary return.
+        if !restoring { select()?; }
         // A worker with a validated script reply re-enters the same SYSCALL.
         // Defer signals until the retry consumes its saved pathname and header.
         if t.syscall.script_retry().is_some() { return Some(true); }
@@ -1032,9 +1049,15 @@ fn blocking_wait_resumes_only_when_a_matching_child_is_reapable() {
     regs.gpr[0] = 61;
     regs.gpr[5] = 2;
     assert_eq!(threads.call(&RAM, &mut regs), Some(0));
-    assert_eq!(threads.prepare(0, &mut generation, &RAM, &mut regs), Some(false));
+    assert_eq!(threads.prepare_for_entry(0, &mut generation, &RAM, &mut regs,
+        || panic!("blocked child wait selected a VMCS")), Some(false));
     threads.child_exited(7);
-    assert_eq!(threads.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
+    let selections = core::cell::Cell::new(0);
+    assert_eq!(threads.prepare_for_entry(0, &mut generation, &RAM, &mut regs, || {
+        selections.set(selections.get() + 1);
+        Some(())
+    }), Some(true));
+    assert_eq!(selections.get(), 1);
     assert_eq!(regs.gpr[0], 2);
     regs.gpr[0] = 61;
     assert_eq!(threads.call(&RAM, &mut regs), Some((-10i64) as u64));
@@ -1435,7 +1458,10 @@ fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
     assert_eq!(group.call(&RAM, &mut regs), Some(EFAULT));
     regs.gpr[3] = dst as u64;
     assert_eq!(group.call(&RAM, &mut regs), Some(0));
-    assert_eq!(read64(&RAM, dst + 16), 42);
+    // si_pid and si_uid are adjacent 32-bit fields in siginfo_t.
+    let sender = read64(&RAM, dst + 16);
+    assert_eq!(sender as u32, 42);
+    assert_eq!(sender >> 32, u64::from(super::shim_syscalls::USER_ID));
     assert_eq!(read64(&RAM, dst + 24), 13);
     assert_eq!(group.call(&RAM, &mut regs), Some((-10i64) as u64));
     let base = STACK_TOP as u64 - 8192;

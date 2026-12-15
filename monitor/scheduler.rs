@@ -1473,7 +1473,6 @@ fn step(
     // A core can claim a turn just before the manager suspends this slot.
     // Recheck under the same gate that serializes suspension with guest entry.
     if !ADMISSION[id].runnable() { return Some(()); }
-    cpu.select()?;
     if role.linux_abi() {
         let mut mapping = false;
         if !threads.wait(|g| {
@@ -1489,7 +1488,8 @@ fn step(
             // Under the group lock only prepare can consume a pending timeout.
             // An earlier wake or signal already removed or replaced the wait.
             let timed = PROFILE && g.pending_futex_timeout(slot);
-            let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
+            let (generation, regs, select) = cpu.preparation();
+            let ready = g.prepare_for_entry(slot, generation, ram, regs, select)?;
             if timed && !g.pending_futex_timeout(slot) {
                 EXIT_PAGES[id].futex_timeout();
             }
@@ -1546,6 +1546,8 @@ fn step(
         if DIAGNOSTIC && role == Role::Linux && id == LINUX_ID && RUN_START.load(Relaxed) == 0 {
             RUN_START.store(elapsed_ms()?.saturating_add(1), Relaxed);
         }
+    } else {
+        cpu.select()?;
     }
     let current = ram.ept_generation();
     if current != *ept_seen || current == u64::MAX {

@@ -213,8 +213,15 @@ impl Cpu {
         self.launched = false;
         Some(())
     }
-    pub fn select(&self) -> Option<()> {
-        let addr = self.vmcs.addr();
+    // The scheduler can inspect waits using software state alone. Keep the
+    // selection operation borrowed from the same CPU as the saved registers.
+    pub fn preparation(&mut self) -> (&mut u32, &mut Registers, impl Fn() -> Option<()> + '_) {
+        let table = &self.vmcs;
+        (&mut self.generation, &mut self.regs, move || Self::select_table(table))
+    }
+    pub fn select(&self) -> Option<()> { Self::select_table(&self.vmcs) }
+    fn select_table(table: &Table) -> Option<()> {
+        let addr = table.addr();
         // The queue claim excludes another CPU loading this VMCS.
         checked_vmx!("vmptrld [{p}]", p = in(reg) &addr,)
 
