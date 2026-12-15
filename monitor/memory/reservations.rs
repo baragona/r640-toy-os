@@ -33,6 +33,22 @@ impl Reservations {
         Err(ENOMEM)
     }
 
+    pub fn overlaps(&self, start: usize, end: usize) -> bool {
+        self.0.iter().any(|&(a, b)| a < end && start < b)
+    }
+
+    // Remove demand permissions from every affected fragment. Work on a
+    // copy so running out of split slots leaves the original grant intact.
+    pub fn excluding(self, start: usize, end: usize) -> Result<Self, i32> {
+        let mut next = self;
+        for (a, b) in self.0 {
+            let lo = start.max(a);
+            let hi = end.min(b);
+            if lo < hi { next.change(lo, hi - lo, None)?; }
+        }
+        Ok(next)
+    }
+
     pub fn change(&mut self, start: usize, size: usize, prot: Option<u8>) -> Result<(), i32> {
         if start % PAGE != 0 || size == 0 { return Err(EINVAL); }
         let end = start.checked_add(size).and_then(|n| n.checked_next_multiple_of(PAGE))

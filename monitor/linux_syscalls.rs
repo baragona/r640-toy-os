@@ -189,6 +189,8 @@ fn anonymous_mapping(ram: &Ram, addr: usize, len: usize, prot: u64, flags: u64) 
     const SHARED_ANON: u64 = 0x21;
     const MAP_NORESERVE: u64 = 0x4000;
     const MAP_STACK: u64 = 0x20000;
+    // One page-table leaf bank. Smaller failed calls keep synchronous ENOMEM.
+    const LARGE_BUFFER: usize = super::memory::PAGE * 512;
     if flags == SHARED_ANON { return ram.map_shared(len, prot); }
     if flags & !(MAP_NORESERVE | MAP_STACK | MAP_FIXED | MAP_DENYWRITE) != PRIVATE_ANON {
         return Err(22);
@@ -210,6 +212,10 @@ fn anonymous_mapping(ram: &Ram, addr: usize, len: usize, prot: u64, flags: u64) 
     match ram.map_anonymous(len, prot as u8) {
         // A PROT_NONE reservation needs no physical pages.
         Err(12) if prot == 0 => ram.reserve_address_space(addr, len),
+        // Large scratch buffers may touch only a small prefix. Keep small
+        // allocations, stacks and fixed mappings on the ordinary path.
+        Err(12) if prot == 3 && flags == PRIVATE_ANON && addr == 0 && len >= LARGE_BUFFER =>
+            ram.demand_buffer(len),
         result => result,
     }
 }
@@ -1613,6 +1619,65 @@ mod tests {
         }
         assert!(RAM.physical(hint as usize).is_none());
         assert_eq!(RAM.change_anonymous(hint as usize, 4096, None), Ok(()));
+    }
+
+    #[test]
+    fn oversized_private_buffer_uses_the_existing_heap_on_demand() {
+        use super::super::{channel::Role, memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        static HIGH: LinuxPages = LinuxPages::new();
+        static RAM: Ram = Ram::with_linux_pages(&HIGH);
+        RAM.set_heap_budget(HeapBudget::pages(12).unwrap());
+        let mut ept = Ept::new();
+        ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        let before = RAM.allocation_stats();
+        let len = 300 << 20;
+        let base = super::anonymous_mapping(&RAM, 0, len, 3, 0x22).unwrap();
+        assert!(RAM.write(base, b"header"));
+        let tail = base + len - PAGE;
+        assert!(!RAM.sparse_page_fault(tail, 20));
+        assert!(!RAM.sparse_page_fault(base + len, 6));
+        assert!(RAM.sparse_page_fault(tail, 6));
+        let mut data = [1; 4];
+        assert!(RAM.read(tail, &mut data));
+        assert_eq!(data, [0; 4]);
+        assert!(RAM.write(tail, b"tail"));
+        RAM.change_anonymous(tail, PAGE, Some(1)).unwrap();
+        assert!(!RAM.sparse_page_fault(tail, 7));
+        assert!(!RAM.write(tail, b"x"));
+        RAM.change_anonymous(base + PAGE, PAGE, Some(0)).unwrap();
+        assert!(!RAM.sparse_page_fault(base + PAGE, 6));
+        assert!(RAM.sparse_page_fault(base + 2 * PAGE, 4));
+        ept.check_isolation(&RAM, Role::Linux);
+        RAM.change_anonymous(base, len, None).unwrap();
+        assert!(!RAM.sparse_page_fault(tail, 6));
+        assert_eq!(RAM.allocation_stats(), before);
+        assert_eq!(RAM.reserve_address_space(base, len), Ok(base));
+        assert!(!RAM.sparse_page_fault(base, 6));
+        ept.check_isolation(&RAM, Role::Linux);
+    }
+
+    #[test]
+    fn demand_pages_stop_at_the_grant_and_release_on_unmap() {
+        use super::super::{channel::Role, memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        static HIGH: LinuxPages = LinuxPages::new();
+        static RAM: Ram = Ram::with_linux_pages(&HIGH);
+        // Three table pages and one data page leave no room for another fault.
+        RAM.set_heap_budget(HeapBudget::pages(4).unwrap());
+        let mut ept = Ept::new();
+        ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        let before = RAM.allocation_stats();
+        let len = 8 << 20;
+        let base = super::anonymous_mapping(&RAM, 0, len, 3, 0x22).unwrap();
+        assert!(!RAM.sparse_page_fault(base + PAGE, 6));
+        assert!(!RAM.sparse_page_fault(usize::MAX, 4));
+        for _ in 0..32 {
+            assert_eq!(super::anonymous_mapping(&RAM, 0, len, 3, 0x22), Err(12));
+        }
+        assert_eq!(RAM.reserve_address_space(base + len, len), Ok(base + len));
+        RAM.change_anonymous(base, len, None).unwrap();
+        assert_eq!(RAM.allocation_stats(), before);
+        assert!(!RAM.sparse_page_fault(base + PAGE, 6));
+        ept.check_isolation(&RAM, Role::Linux);
     }
 
     #[test]

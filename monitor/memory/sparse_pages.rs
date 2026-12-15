@@ -37,6 +37,8 @@ struct Table { shift: usize, prefix: usize, frame: usize }
 #[derive(Clone, Copy)]
 pub(super) struct Sparse {
     pub ranges: Reservations,
+    // Only these private data ranges can acquire new RW pages on user faults.
+    demand: Reservations,
     // One lazy code reservation per address space, bounded by the same
     // physical frame and mapping budgets as ordinary sparse commitments.
     code: Option<(usize, usize)>,
@@ -47,6 +49,7 @@ pub(super) struct Sparse {
 impl Sparse {
     pub const EMPTY: Self = Self {
         ranges: Reservations::EMPTY,
+        demand: Reservations::EMPTY,
         code: None,
         tables: [Table { shift: 0, prefix: 0, frame: 0 }; TABLES],
         runs: [Run::EMPTY; RUNS],
@@ -133,7 +136,13 @@ impl Sparse {
 
     fn fault(&mut self, ram: &Ram, address: usize, error: u32) -> Option<()> {
         let addr = address & !(PAGE - 1);
-        if !self.in_code(addr) { return None; }
+        if !self.in_code(addr) {
+            // Never convert a protection fault, an instruction fetch or an
+            // explicitly protected resident page into a writable mapping.
+            if !matches!(error, 4 | 6) || !self.demand.overlaps(addr, addr.checked_add(PAGE)?)
+                || self.runs.iter().any(|r| r.contains(addr)) { return None; }
+            return self.change(ram, addr, PAGE, Some(3)).ok();
+        }
         const USER_WRITE_PROTECTION: u32 = 7;
         if error == USER_WRITE_PROTECTION {
             self.runs.iter().find(|r| r.auto_flip && r.contains(addr))?;
@@ -160,7 +169,13 @@ impl Sparse {
         ranges.change(start, size, prot.map(|_| 0))?;
         let end = (start + size).next_multiple_of(PAGE);
         let overlaps = |r: &Run| r.start < end && start < r.end;
+        let demand = if matches!(prot, None | Some(0)) {
+            self.demand.excluding(start, end)?
+        } else {
+            self.demand
+        };
         if prot == Some(7) {
+            if demand.overlaps(start, end) { return Err(22); }
             if !ram.has_file_views() { return Err(22); }
             if self.code == Some((start, end)) { return Ok(()); }
             if self.code.is_some() || self.runs.iter().any(overlaps) { return Err(ENOMEM); }
@@ -206,6 +221,7 @@ impl Sparse {
             self.release_empty_tables(ram, start, end);
         }
         if revoke { self.code = None; }
+        self.demand = demand;
         self.ranges = ranges;
         Ok(())
     }
@@ -337,6 +353,25 @@ impl Sparse {
 }
 
 impl Ram {
+    // Commit the allocator header up front. A failed reservation or first
+    // commitment must leave both address space and physical budget unchanged.
+    pub(crate) fn demand_buffer(&self, len: usize) -> Result<usize, i32> {
+        self.11.wait(|s| {
+            let mut ranges = s.ranges;
+            let mut demand = s.demand;
+            let base = ranges.reserve(START, len)?;
+            if demand.reserve(base, len)? != base { return Err(ENOMEM); }
+            let previous = s.ranges;
+            s.ranges = ranges;
+            if let Err(err) = s.change(self, base, PAGE, Some(3)) {
+                s.ranges = previous;
+                return Err(err);
+            }
+            s.demand = demand;
+            Ok(base)
+        })
+    }
+
     pub(crate) fn sparse_page_fault(&self, addr: usize, error: u32) -> bool {
         addr >= START && self.11.wait(|s| s.fault(self, addr, error).is_some())
     }
