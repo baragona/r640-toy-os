@@ -120,6 +120,20 @@ zero with no events. Of 1,091 adjacent request pairs, 1,090 advanced their
 absolute deadline by 10 ms and one by 16 ms. These are sampled intervals,
 not a complete trace. The VM slot aggregates all threads.
 
+A second run sampled each thread slot in a burst of 100 QMP reads.
+Across eleven distinct listeners, all 399 matched replies returned zero
+with no events (1 to 50 matches per listener). Of 396 adjacent request
+pairs, 395 advanced the deadline by 10 ms and one by 1,703 ms. A gap
+between deadlines includes time before the next call. It does not measure
+the timeout argument directly. Recheck both generation words after
+reading the payloads and join on (slot, generation), since the reply
+page often still contains the previous result.
+
+The parent's share of all syscall exits was 57.6% in A and 56.7% in B.
+Eleven listeners waking every 10 ms could account for 1,100 calls per
+second, consistent with the measured rate. This is workload-specific.
+A readiness cache alone would still have to wait on every empty result.
+
 The service already retains an empty poll until readiness, interruption
 or its deadline. These are fresh timed waits. Waiting indefinitely for
 a child or an incoming connection would break the server shutdown check.
