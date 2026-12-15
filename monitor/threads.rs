@@ -171,6 +171,7 @@ fn helper_pool(ram: &Ram, leader: usize) -> Option<&'static thread_pool::ThreadP
 
 struct Thread {
     guest_ticks: u64,
+    suspend_mask: Option<u64>,
     term_wait: Option<usize>, // Optional siginfo address, zero when the caller discards it.
     pending_term: Option<u32>, // Sending process ID for SI_TKILL.
     pending_signal: Option<SignalDelivery>,
@@ -184,6 +185,10 @@ struct Thread {
     syscall: super::linux_syscalls::Process,
 }
 impl Thread {
+    fn temporary_mask(&self) -> Option<u64> {
+        self.suspend_mask.or_else(|| self.syscall.poll_mask())
+    }
+
     fn interrupt_for_signal(&mut self) {
         self.syscall.interrupt_wait();
         if self.wait_child.take().is_some() || self.wait.is_some() {
@@ -193,7 +198,7 @@ impl Thread {
 
     const fn empty() -> Self {
         Self {
-            term_wait: None, pending_term: None, pending_signal: None, signal_return: None,
+            suspend_mask: None, term_wait: None, pending_term: None, pending_signal: None, signal_return: None,
             signal_stack: SignalStack::DISABLED,
             id: 0, guest_ticks: 0,
             wait: None, wait_child: None,
@@ -336,7 +341,7 @@ impl Threads {
             ForkTarget::First => &mailbox.socket_control().fork_generation,
         };
         if self.children.start(target.wait_slot(), pid as i32).is_none() { return Some(EAGAIN); }
-        child.slots[0] = Thread { guest_ticks: 0, term_wait: None, pending_term: None, pending_signal: None, signal_return: None, signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
+        child.slots[0] = Thread { guest_ticks: 0, suspend_mask: None, term_wait: None, pending_term: None, pending_signal: None, signal_return: None, signal_stack: self.slots[self.active].signal_stack, id: pid, wait: None, wait_child: None, regs: child_regs, state,
             syscall };
         if let ForkTarget::Worker(_) = target {
             child.pending_inheritance = Some(PendingFork { endpoint, pid, wait_for_exec: false });
@@ -540,6 +545,7 @@ impl Threads {
         thread.signal_stack = SignalStack::DISABLED;
         thread.pending_signal = None;
         thread.signal_return = None;
+        thread.suspend_mask = None;
     }
 
     // Called under the worker translation stop. Keep a masked request pending
@@ -549,7 +555,7 @@ impl Threads {
         let Some(action) = Disposition::read(ram, number) else { return TermAction::Terminate };
         if action.signal.handler == 1 { return TermAction::Consumed; }
         let Some((_, t)) = self.slots.iter_mut().enumerate().find(|(slot, t)| {
-            t.id != 0 && t.syscall.poll_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(*slot))) & (1 << (number - 1)) == 0
+            t.id != 0 && t.temporary_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(*slot))) & (1 << (number - 1)) == 0
         }) else { return TermAction::Deferred; };
         if action.signal.handler == 0 { return TermAction::Terminate; }
         if t.pending_signal.is_some() || t.signal_return.is_some() { return TermAction::Deferred; }
@@ -650,7 +656,7 @@ impl Threads {
             regs.gpr[0] = if info && result > 0 { 0 } else { result as u64 };
             t.wait_child = None;
         }
-        let poll_mask = t.syscall.poll_mask();
+        let poll_mask = t.temporary_mask();
         if t.pending_signal.as_ref().is_some_and(|signal|
             poll_mask.is_some_and(|mask| mask & (1 << (signal.number - 1)) == 0)) {
             t.syscall.interrupt_wait();
@@ -662,10 +668,18 @@ impl Threads {
         // Deliver only to a runnable user context. No restart of a blocked
         // syscall or nested signal frame is needed for this notification.
         if self.child_notice && t.pending_signal.is_none() && t.signal_return.is_none()
-            && read64(ram, ram.signal_mask_slot(slot)) & (1 << (SIGCHLD - 1)) == 0
+            && poll_mask.unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & (1 << (SIGCHLD - 1)) == 0
             && UserState::can_deliver_signal()? {
             self.child_notice = false;
             t.pending_signal = Disposition::read(ram, SIGCHLD)?.delivery(ram, true);
+        }
+        if let Some(mask) = t.suspend_mask {
+            let Some(signal) = &t.pending_signal else { return Some(false) };
+            if mask & (1 << (signal.number - 1)) != 0 || !UserState::can_deliver_signal()? {
+                return Some(false);
+            }
+            regs.gpr[0] = (-4i64) as u64; // EINTR after sigreturn
+            t.suspend_mask = None;
         }
         if let Some(signal) = &t.pending_signal {
             let bit = 1u64 << (signal.number - 1);
@@ -761,6 +775,16 @@ impl Threads {
                     || !ram.write(b as usize, &0i32.to_ne_bytes())) { return Some(EFAULT); }
                 0
             }
+            130 => { // rt_sigsuspend
+                if b != 8 { return Some(EINVAL); }
+                let mut mask = [0; 8];
+                if ram.copy_in(a as usize, &mut mask).is_err() { return Some(EFAULT); }
+                let thread = &mut self.slots[self.active];
+                // Nested handler frames are unsupported. Never strand a handler.
+                if thread.signal_return.is_some() { return Some((-4i64) as u64); }
+                thread.suspend_mask = Some(u64::from_ne_bytes(mask));
+                0
+            }
             // The database peer waits indefinitely for its own shutdown signal.
             128 if core::ptr::eq(ram.mailboxes(), &super::memory::PEER_MAILBOXES) => {
                 if d != 8 { return Some(EINVAL); }
@@ -774,7 +798,7 @@ impl Threads {
                 let pid = read64(ram, ram.process_ids_slot(self.active)) as u32;
                 let Some(slot) = self.slots.iter().position(|t| b != 0 && u64::from(t.id) == b && a == u64::from(pid))
                     else { return Some((-3i64) as u64); };
-                if self.slots[slot].term_wait.is_none() && self.slots[slot].syscall.poll_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & TERM_MASK == 0 {
+                if self.slots[slot].term_wait.is_none() && self.slots[slot].temporary_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & TERM_MASK == 0 {
                     return Some((-95i64) as u64);
                 }
                 self.slots[slot].pending_term = Some(pid);
@@ -791,7 +815,7 @@ impl Threads {
                 let Some(signal) = action.delivery(ram, false) else { return Some((-95i64) as u64) };
                 let t = &mut self.slots[slot];
                 t.pending_signal = Some(signal);
-                if t.syscall.poll_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & USR1_MASK == 0 {
+                if t.temporary_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & USR1_MASK == 0 {
                     t.interrupt_for_signal();
                 }
                 0
@@ -867,7 +891,7 @@ impl Threads {
                 ram.write(ram.signal_mask_slot(i), &mask.to_ne_bytes()).then_some(())?;
                 self.slots[i] = Thread {
                     guest_ticks: 0,
-                    term_wait: None, pending_term: None, pending_signal: None, signal_return: None,
+                    suspend_mask: None, term_wait: None, pending_term: None, pending_signal: None, signal_return: None,
                     signal_stack: SignalStack::DISABLED,
                     id,
                     wait: None, wait_child: None,
@@ -1560,4 +1584,48 @@ fn worker_usr1_interrupts_only_the_addressed_live_thread() {
     assert_eq!(group.slots[1].pending_signal.as_ref().unwrap().number, SIGUSR1);
     assert!(!group.futex_waiting(1));
     assert_eq!(group.slots[1].wait.unwrap().timeout_result, -4);
+}
+
+#[test]
+fn worker_term_sigsuspend_uses_a_temporary_mask() {
+    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    let role = super::channel::Role::Linux;
+    super::memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let mut group = Threads::new();
+    let mut regs = Registers::new();
+    regs.gpr[0] = 130;
+    assert_eq!(group.call(&RAM, &mut regs), Some(EINVAL));
+    regs.gpr[4] = 8;
+    assert_eq!(group.call(&RAM, &mut regs), Some(EFAULT));
+    let mask = RAM.signal_mask_slot(0);
+    assert!(RAM.write(mask, &TERM_MASK.to_ne_bytes()));
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Deferred);
+    let ptr = super::memory::boot::INITIAL_SP;
+    assert!(RAM.write(ptr, &[0; 8]));
+    regs.gpr[5] = ptr as u64;
+    assert_eq!(group.call(&RAM, &mut regs), Some(0));
+    assert!(RAM.write(ptr, &TERM_MASK.to_ne_bytes()));
+    let mut generation = group.slots[0].id;
+    assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(false));
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Terminate);
+    assert_eq!(read64(&RAM, mask), TERM_MASK);
+
+    let base = super::memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
+    let entry = RAM.start(role).0.to_le_bytes();
+    assert!(RAM.write(base, &entry));
+    assert!(RAM.write(base + 8, &0x04000000u64.to_le_bytes()));
+    assert!(RAM.write(base + 16, &entry));
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Consumed);
+    vmx::ENTRY_PENDING.set(true);
+    assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(false));
+    vmx::ENTRY_PENDING.set(false);
+    vmx::USER_RSP.set(ptr as u64);
+    assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
+    vmx::USER_RSP.set(0);
+    assert_eq!(regs.gpr[5], SIGTERM);
+    assert!(group.slots[0].suspend_mask.is_none());
+    regs.gpr[0] = 15;
+    assert_eq!(group.call(&RAM, &mut regs), Some((-4i64) as u64));
+    assert_eq!(read64(&RAM, mask), TERM_MASK);
 }

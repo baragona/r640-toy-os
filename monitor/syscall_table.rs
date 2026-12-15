@@ -44,7 +44,7 @@ static CALLS: [Option<Spec>; COUNT] = {
 
     // Address space, process, thread, clock and signal operations.
     register!(Exclusive, Direct, 9, 10, 11, 12, 28, 158, 318, GETRESUID, GETRESGID,
-        15, 56, 57, 58, 59, 60, 61, 62, 112, 128, 131, 143, 145, 202, 230, 231, 234,
+        15, 56, 57, 58, 59, 60, 61, 62, 112, 128, 130, 131, 143, 145, 202, 230, 231, 234,
         GETCPU, SCHED_GETAFFINITY);
     register!(Exclusive, Task, 247 => 61, 435 => 56); // waitid, clone3
 

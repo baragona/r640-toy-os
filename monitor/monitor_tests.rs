@@ -784,8 +784,9 @@ mod vmx {
     }
     std::thread_local!(pub static ENTRY_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
     std::thread_local!(pub static CURRENT_CR3: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+    std::thread_local!(pub static USER_RSP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
     pub fn user_state() -> Option<UserState> {
-        Some(UserState { cr3: CURRENT_CR3.get(), ..UserState::new() })
+        Some(UserState { cr3: CURRENT_CR3.get(), rsp: USER_RSP.get(), ..UserState::new() })
     }
 
     pub fn linux_fs(_: u64) -> Option<()> {
