@@ -353,7 +353,8 @@ impl Process {
     }
 
     pub fn interrupt_wait(&self) {
-        if matches!(self.pending, Some(Reply::Poll { .. })) {
+        if matches!(self.pending, Some(Reply::Poll { .. } | Reply::Select { .. }
+            | Reply::Buffer { layout: Output::Events, .. })) {
             if let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) { endpoint.cancel_call(); }
         }
         if matches!(self.pending, Some(Reply::Buffer { layout: Output::Bytes, next: None | Some(Continuation { offset: None, .. }), .. })) {
@@ -2018,6 +2019,27 @@ mod tests {
             assert!(kernel.send(&0i64.to_le_bytes()));
             assert!(process.ready(&MAPPED, &mut regs[0]));
             assert_eq!(regs[0], 0);
+        }
+        // Signals cancel each readiness wait through the same mailbox
+        // sequence. Never let cancellation leak into a subsequent request.
+        for nr in [SELECT, 270, EPOLL_WAIT, EPOLL_PWAIT] {
+            let mut regs = [0; 15];
+            regs[0] = nr;
+            if matches!(nr, EPOLL_WAIT | EPOLL_PWAIT) {
+                regs[5] = 7;
+                regs[4] = dst as u64;
+                regs[3] = 1;
+                regs[9] = u64::MAX;
+            }
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut wire = [0; HEADER];
+            assert_eq!(kernel.receive(&mut wire), Received::Message(HEADER));
+            assert!(!kernel.call_cancelled());
+            process.interrupt_wait();
+            assert!(kernel.call_cancelled());
+            assert!(kernel.send(&(-4i64).to_ne_bytes()));
+            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert_eq!(regs[0] as i64, -4);
         }
         // A subprocess may poll all three standard streams in one call.
         for count in [3, LIMIT / POLLFD_BYTES, LIMIT / POLLFD_BYTES + 1] {
