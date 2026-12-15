@@ -183,12 +183,15 @@ static EPTS: [super::lock::Lock<Ept>; VM_COUNT] = [const { super::lock::Lock::ne
 fn worker_report(worker: usize) -> usize {
     channel::TEST_REPORT + channel::REPORT_WORKERS + worker * channel::WORKER_REPORT_SIZE
 }
-// Keep the PID in the low word to revalidate the incarnation after a stop.
+// Keep the target PID in the low 31 bits and recheck the request after a stop.
 // An untagged PID means SIGKILL. A default SIGINT or SIGTERM becomes irreversible
 // before draining IPC, even if a second vCPU was about to change its mask.
 const SIGNAL_REQUEST: u64 = 1 << 32;
 const SIGNAL_DRAIN: u64 = 1 << 33;
-const INTERRUPT_REQUEST: u64 = 1 << 34;
+// Target PIDs are positive i32 values. The upper 30 bits carry
+// the sender, bounded by allocate_process_id().
+const INTERRUPT_REQUEST: u64 = 1 << 31;
+const SENDER_SHIFT: u32 = 34;
 static WORKER_SIGNAL: [AtomicU64; channel::WORKER_VMS] =
     [const { AtomicU64::new(0) }; channel::WORKER_VMS];
 
@@ -268,10 +271,14 @@ fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
             WORKER_SIGNAL[index].store(pid, Release);
         } else {
             let tag = if signal == super::threads::SIGINT { INTERRUPT_REQUEST } else { 0 };
-            let request = pid | SIGNAL_REQUEST | tag;
+            let mut sender = [0; 4];
+            if !RAM[caller].read(RAM[caller].process_ids_slot(0), &mut sender) { return -3; }
+            let sender = u64::from(u32::from_le_bytes(sender));
+            if sender >= 1 << (64 - SENDER_SHIFT) { return -22; }
+            let request = pid | SIGNAL_REQUEST | tag | (sender << SENDER_SHIFT);
             // Coalesce duplicates. Never replace SIGKILL or a committed exit.
             if let Err(old) = WORKER_SIGNAL[index].compare_exchange(0, request, Release, Relaxed) {
-                if old & SIGNAL_REQUEST != 0 && old != request { return -11; }
+                if old & SIGNAL_REQUEST != 0 && (old ^ request) & INTERRUPT_REQUEST != 0 { return -11; }
             }
         }
         BELLS.ring(QUEUE_BASES[target]);
@@ -614,7 +621,8 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     } else if request & SIGNAL_REQUEST == 0 {
                         FatalSignal::Killed
                     } else {
-                        match WORKER_THREADS[index].wait(|group| group.request_signal(&RAM[vm_index(id)], requested)) {
+                        let sender = (request >> SENDER_SHIFT) as u32;
+                        match WORKER_THREADS[index].wait(|group| group.request_signal(&RAM[vm_index(id)], requested, sender)) {
                             TermAction::Deferred => break 'signal,
                             TermAction::Consumed => {
                                 // A concurrently posted SIGKILL must survive this acknowledgement.

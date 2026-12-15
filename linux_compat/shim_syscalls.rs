@@ -11,6 +11,19 @@ pub struct ThreadContext {
     pub parent_pid: u32,
 }
 
+// x86-64 siginfo_t for kill and tgkill. Keep all union padding zero.
+pub const SIGINFO_BYTES: usize = 128;
+pub const SI_USER: i32 = 0;
+pub const SI_TKILL: i32 = -6;
+pub fn sender_info(number: u64, code: i32, pid: u32) -> [u8; SIGINFO_BYTES] {
+    let mut info = [0; SIGINFO_BYTES];
+    info[..4].copy_from_slice(&(number as u32).to_le_bytes());
+    info[8..12].copy_from_slice(&code.to_le_bytes());
+    info[16..20].copy_from_slice(&pid.to_le_bytes());
+    info[20..24].copy_from_slice(&USER_ID.to_le_bytes());
+    info
+}
+
 // x86-64 kernel_sigaction: handler, flags, restorer, and one signal-mask word.
 pub type SignalAction = [u8; 32];
 pub const SIGNAL_COUNT: usize = 64;

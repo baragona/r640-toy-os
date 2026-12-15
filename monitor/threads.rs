@@ -97,11 +97,12 @@ pub(super) const SIGTERM: u64 = FatalSignal::Terminated as u64;
 #[derive(Debug, PartialEq)]
 pub(super) enum TermAction { Deferred, Consumed, Terminate }
 const TERM_MASK: u64 = 1 << (SIGTERM - 1);
-const SIGINFO_BYTES: usize = 128;
+use super::shim_syscalls::{sender_info, SIGINFO_BYTES, SI_USER, SI_TKILL};
 const SIGCHLD: u64 = 17;
 const SIGUSR1: u64 = 10;
 const USR1_MASK: u64 = 1 << (SIGUSR1 - 1);
 struct SignalDelivery {
+    info_sender: Option<u32>,
     number: u64,
     handler: u64,
     restorer: u64,
@@ -119,12 +120,17 @@ impl Disposition {
         let mut record = super::shim_syscalls::SignalAction::default();
         ram.read(base, &mut record).then_some(())?;
         let [handler, flags, restorer, mask] = record.as_chunks::<8>().0 else { return None };
-        let signal = SignalDelivery { number, handler: u64::from_le_bytes(*handler),
+        let signal = SignalDelivery { info_sender: None, number, handler: u64::from_le_bytes(*handler),
             restorer: u64::from_le_bytes(*restorer), mask: u64::from_le_bytes(*mask) };
         Some(Self { signal, flags: u64::from_le_bytes(*flags) })
     }
 
-    fn delivery(self, ram: &Ram, allow_restart: bool) -> Option<SignalDelivery> {
+    fn delivery(mut self, ram: &Ram, allow_restart: bool, sender: Option<u32>) -> Option<SignalDelivery> {
+        const SIGINFO: u64 = 4;
+        if self.flags & SIGINFO != 0 {
+            self.signal.info_sender = Some(sender?);
+            self.flags &= !SIGINFO;
+        }
         const RESTORER: u64 = 0x04000000;
         const RESTART: u64 = 0x10000000;
         let flags = if allow_restart { self.flags & !RESTART } else { self.flags };
@@ -549,7 +555,7 @@ impl Threads {
 
     // Called under the worker translation stop. Keep a masked request pending
     // until a thread can take it, without overwriting another delivery.
-    pub fn request_signal(&mut self, ram: &Ram, signal: FatalSignal) -> TermAction {
+    pub fn request_signal(&mut self, ram: &Ram, signal: FatalSignal, sender: u32) -> TermAction {
         let number = signal as u64;
         let Some(action) = Disposition::read(ram, number) else { return TermAction::Terminate };
         if action.signal.handler == 1 { return TermAction::Consumed; }
@@ -558,7 +564,7 @@ impl Threads {
         }) else { return TermAction::Deferred; };
         if action.signal.handler == 0 { return TermAction::Terminate; }
         if t.pending_signal.is_some() || t.signal_return.is_some() { return TermAction::Deferred; }
-        let Some(signal) = action.delivery(ram, true) else { return TermAction::Terminate };
+        let Some(signal) = action.delivery(ram, true, Some(sender)) else { return TermAction::Terminate };
         t.pending_signal = Some(signal);
         t.interrupt_for_signal();
         TermAction::Consumed
@@ -636,11 +642,7 @@ impl Threads {
             t.term_wait = None;
             regs.gpr[0] = SIGTERM;
             if dst != 0 {
-                let mut info = [0u8; SIGINFO_BYTES];
-                info[..4].copy_from_slice(&(SIGTERM as u32).to_le_bytes());
-                info[8..12].copy_from_slice(&(-6i32).to_le_bytes()); // SI_TKILL
-                info[16..20].copy_from_slice(&pid.to_le_bytes());
-                info[20..24].copy_from_slice(&super::shim_syscalls::USER_ID.to_le_bytes());
+                let info = sender_info(SIGTERM, SI_TKILL, pid);
                 if !ram.user_range(dst, info.len(), true) || !ram.write(dst, &info) { regs.gpr[0] = EFAULT; }
             }
         }
@@ -670,7 +672,7 @@ impl Threads {
             && poll_mask.unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & (1 << (SIGCHLD - 1)) == 0
             && UserState::can_deliver_signal()? {
             self.child_notice = false;
-            t.pending_signal = Disposition::read(ram, SIGCHLD)?.delivery(ram, true);
+            t.pending_signal = Disposition::read(ram, SIGCHLD)?.delivery(ram, true, None);
         }
         if let Some(mask) = t.suspend_mask {
             let Some(signal) = &t.pending_signal else { return Some(false) };
@@ -687,10 +689,12 @@ impl Threads {
             let delivery_mask = if regs.gpr[0] as i64 == -4 { poll_mask.unwrap_or(old_mask) } else { old_mask };
             if t.signal_return.is_some() || delivery_mask & bit != 0 || !UserState::can_deliver_signal()? { return Some(true); }
             let state = vmx::user_state()?;
-            // Honor the x86-64 red zone and the SysV entry alignment. Only the
-            // return address is user-controlled. Restoration uses the saved VM state.
-            let stack = state.rsp.checked_sub(128).and_then(|sp| (sp & !15).checked_sub(8));
-            let Some(stack) = stack.filter(|sp| ram.user_range(*sp as usize, 8, true)
+            // Keep siginfo above the return address and below the interrupted
+            // red zone. The 128-byte record preserves SysV stack alignment.
+            // sigreturn restores only the monitor's private saved context.
+            let frame = 8 + if signal.info_sender.is_some() { SIGINFO_BYTES } else { 0 };
+            let stack = state.rsp.checked_sub(128).and_then(|sp| (sp & !15).checked_sub(frame as u64));
+            let Some(stack) = stack.filter(|sp| ram.user_range(*sp as usize, frame, true)
                 && ram.executable_address(signal.handler) && ram.executable_address(signal.restorer)) else {
                 t.id = 0;
                 self.leases[slot] = None;
@@ -699,6 +703,12 @@ impl Threads {
             ram.write(stack as usize, &signal.restorer.to_le_bytes()).then_some(())?;
             ram.write(mask_addr, &(delivery_mask | bit | signal.mask).to_le_bytes()).then_some(())?;
             t.signal_return = Some(SignalReturn { registers: regs.clone(), state, mask: old_mask });
+            if let Some(pid) = signal.info_sender {
+                let info = sender_info(signal.number, SI_USER, pid);
+                ram.write(stack as usize + 8, &info).then_some(())?;
+                regs.gpr[4] = stack + 8;
+                regs.gpr[3] = 0; // no editable ucontext
+            }
             regs.gpr[5] = signal.number;
             state.enter_signal(signal.handler, stack)?;
             t.pending_signal = None;
@@ -814,7 +824,7 @@ impl Threads {
                 let Some(slot) = self.slots.iter().position(|t| u64::from(t.id) == b) else { return Some((-3i64) as u64) };
                 let action = Disposition::read(ram, SIGUSR1)?;
                 if action.signal.handler == 1 { return Some(0); }
-                let Some(signal) = action.delivery(ram, false) else { return Some((-95i64) as u64) };
+                let Some(signal) = action.delivery(ram, false, None) else { return Some((-95i64) as u64) };
                 let t = &mut self.slots[slot];
                 t.pending_signal = Some(signal);
                 if t.temporary_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & USR1_MASK == 0 {
@@ -954,7 +964,7 @@ fn reap(children: &mut child_processes::Children<CHILD_SLOTS>, ram: &Ram, pid: i
     children.collect(pid, |child, status| {
         if dst == 0 { return true; }
         if !info { return ram.copy_out(dst, &status.to_le_bytes()); }
-        let mut record = [0; 128];
+        let mut record = [0; SIGINFO_BYTES];
         let signal = status & 127;
         let (code, value) = if signal == 0 { (1i32, status >> 8) } else { (2, signal) };
         for (offset, word) in [(0, 17), (8, code), (16, child), (24, value)] {
@@ -1511,13 +1521,13 @@ fn worker_term_respects_masks_dispositions_and_wait_status() {
     let base = super::memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
     let mask = RAM.signal_mask_slot(0);
     assert!(RAM.write(mask, &TERM_MASK.to_le_bytes()));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Deferred);
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Deferred);
     assert!(RAM.write(base, &1u64.to_le_bytes()));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Consumed);
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Consumed);
     assert!(group.slots[0].pending_signal.is_none());
     assert!(RAM.write(mask, &[0; 8]));
     assert!(RAM.write(base, &[0; 8]));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Terminate);
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Terminate);
     group.children.start(0, 42).unwrap();
     group.children.terminated(0, Termination::Signal(FatalSignal::Terminated)).unwrap();
     assert_eq!(group.children.try_wait(42, |status| status == 15), 42);
@@ -1527,11 +1537,11 @@ fn worker_term_respects_masks_dispositions_and_wait_status() {
     assert!(RAM.write(base + 8, &0x04000000u64.to_le_bytes()));
     assert!(RAM.write(base + 16, &entry.to_le_bytes()));
     group.slots[0].wait_child = Some((123, 0, false));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Consumed);
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Consumed);
     assert_eq!(group.slots[0].pending_signal.as_ref().unwrap().number, SIGTERM);
     assert!(group.slots[0].wait_child.is_none());
     assert_eq!(group.slots[0].wait.unwrap().expired(millis), Some(Some(-4)));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Deferred);
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Deferred);
 }
 
 
@@ -1552,11 +1562,11 @@ fn worker_interrupt_requires_a_live_singleton_group_and_uses_its_own_mask() {
     let mut group = Threads::new();
     let mask = RAM.signal_mask_slot(0);
     assert!(RAM.write(mask, &2u64.to_ne_bytes()));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt), TermAction::Deferred);
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt, 77), TermAction::Deferred);
     assert!(RAM.write(mask, &TERM_MASK.to_ne_bytes()));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt), TermAction::Terminate);
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt, 77), TermAction::Terminate);
     assert!(RAM.write(super::memory::SIGNAL_ACTIONS + 32, &1u64.to_ne_bytes()));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt), TermAction::Consumed);
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt, 77), TermAction::Consumed);
     group.children.start(0, 42).unwrap();
     group.children.terminated(0, Termination::Signal(FatalSignal::Interrupt)).unwrap();
     assert_eq!(group.children.try_wait(42, |status| status == 2), 42);
@@ -1625,7 +1635,7 @@ fn worker_term_sigsuspend_uses_a_temporary_mask() {
     assert_eq!(group.call(&RAM, &mut regs), Some(EFAULT));
     let mask = RAM.signal_mask_slot(0);
     assert!(RAM.write(mask, &TERM_MASK.to_ne_bytes()));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Deferred);
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Deferred);
     let ptr = super::memory::boot::INITIAL_SP;
     assert!(RAM.write(ptr, &[0; 8]));
     regs.gpr[5] = ptr as u64;
@@ -1633,7 +1643,7 @@ fn worker_term_sigsuspend_uses_a_temporary_mask() {
     assert!(RAM.write(ptr, &TERM_MASK.to_ne_bytes()));
     let mut generation = group.slots[0].id;
     assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(false));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Terminate);
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Terminate);
     assert_eq!(read64(&RAM, mask), TERM_MASK);
 
     let base = super::memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
@@ -1641,7 +1651,7 @@ fn worker_term_sigsuspend_uses_a_temporary_mask() {
     assert!(RAM.write(base, &entry));
     assert!(RAM.write(base + 8, &0x04000000u64.to_le_bytes()));
     assert!(RAM.write(base + 16, &entry));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Consumed);
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Consumed);
     vmx::ENTRY_PENDING.set(true);
     assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(false));
     vmx::ENTRY_PENDING.set(false);
@@ -1653,4 +1663,41 @@ fn worker_term_sigsuspend_uses_a_temporary_mask() {
     regs.gpr[0] = 15;
     assert_eq!(group.call(&RAM, &mut regs), Some((-4i64) as u64));
     assert_eq!(read64(&RAM, mask), TERM_MASK);
+}
+
+#[test]
+fn worker_term_siginfo_preserves_red_zone_and_restores_argument_registers() {
+    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    let role = super::channel::Role::Linux;
+    super::memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let base = super::memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
+    let entry = RAM.start(role).0.to_le_bytes();
+    assert!(RAM.write(base, &entry));
+    assert!(RAM.write(base + 8, &0x14000004u64.to_le_bytes()));
+    assert!(RAM.write(base + 16, &entry));
+    let sp = super::memory::boot::INITIAL_SP;
+    assert!(RAM.write(sp - 128, &[0xab; 128]));
+    let mut group = Threads::new();
+    let mut generation = group.slots[0].id;
+    let mut regs = Registers::new();
+    regs.gpr[4] = 123;
+    regs.gpr[3] = 456;
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Consumed);
+    vmx::USER_RSP.set(sp as u64);
+    assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
+    vmx::USER_RSP.set(0);
+    assert_eq!(regs.gpr[5], SIGTERM);
+    let mut info = [0; SIGINFO_BYTES];
+    assert!(RAM.read(regs.gpr[4] as usize, &mut info));
+    assert_eq!(&info[..4], &(SIGTERM as u32).to_le_bytes());
+    assert_eq!(&info[8..12], &[0; 4]); // SI_USER
+    assert_eq!(&info[20..24], &super::shim_syscalls::USER_ID.to_le_bytes());
+    assert_eq!(&info[16..20], &77u32.to_ne_bytes());
+    let mut red_zone = [0; 128];
+    assert!(RAM.read(sp - 128, &mut red_zone));
+    assert_eq!(red_zone, [0xab; 128]);
+    regs.gpr[0] = 15;
+    group.call(&RAM, &mut regs).unwrap();
+    assert_eq!((regs.gpr[4], regs.gpr[3]), (123, 456));
 }
