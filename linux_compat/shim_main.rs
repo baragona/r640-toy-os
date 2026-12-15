@@ -25,6 +25,9 @@ pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boo
 
 #[no_mangle]
 pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u64, thread: &mut shim_syscalls::ThreadContext, fourth: u64, fifth: u64) -> i64 {
+    // No descriptor pair supports direct sendfile transfers. EINVAL lets
+    // callers such as libuv retry with ordinary reads and writes.
+    if nr == shim_syscalls::SENDFILE { return -22; }
     if nr == shim_syscalls::CAPSET {
         return shim_syscalls::capset(arg, second, thread.tid, |src| exchange_user_word(src, 0, 0));
     }

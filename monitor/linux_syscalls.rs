@@ -1252,7 +1252,7 @@ mod tests {
 
     #[test]
     fn only_shim_handlers_are_reflected() {
-        let shim = [13, 14, 39, 96, 102, 104, 107, 108, 110, 115, 117, 119, 126, 157, 186, 201, 218, 228, 229];
+        let shim = [13, 14, 39, 40, 96, 102, 104, 107, 108, 110, 115, 117, 119, 126, 157, 186, 201, 218, 228, 229];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
             assert_eq!(route(nr) == Route::Shim, shim.contains(&nr), "syscall {nr}");
         }

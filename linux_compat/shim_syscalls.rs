@@ -196,6 +196,7 @@ pub(super) const GETEGID: u64 = 108;
 pub(super) const GETGROUPS: u64 = 115;
 pub(super) const SETRESUID: u64 = 117;
 pub(super) const SETRESGID: u64 = 119;
+pub(super) const SENDFILE: u64 = 40;
 pub(super) const CAPSET: u64 = 126;
 
 // The sole guest identity has no effective, permitted or inheritable
