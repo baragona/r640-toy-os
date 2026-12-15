@@ -456,20 +456,23 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 ept.check_isolation(ram, role);
                 assert!(!ram.code_fault(addr, 4));
             }
-            let base = if RAM[i].start(role).0 >= 4 << 20 {
-                4 << 20
-            } else {
-                ENTRY
-            };
-            // The first load segment determines whether the ELF headers share code.
-            let first = elf_headers(images[i]).find(|h| h[..4] == 1u32.to_le_bytes() && elf_word(h, 8) == 0).unwrap();
+            // Fixed-address images can put their headers below the main
+            // text segment. Only ET_DYN receives the loader's high bias.
+            let elf = images[i];
+            let bias = if elf[16..18] == 3u16.to_le_bytes() { 4 << 20 } else { 0 };
+            let first = elf_headers(elf).find(|h| h[..4] == 1u32.to_le_bytes() && elf_word(h, 8) == 0).unwrap();
+            let base = bias + elf_word(first, 16);
             let header_permissions = match u32::from_le_bytes(first[4..8].try_into().unwrap()) {
                 4 => 1, // PF_R
                 5 => 5, // PF_R | PF_X
+                6 => 3, // PF_R | PF_W
                 flags => panic!("unexpected ELF header flags {flags}"),
             };
             assert_eq!(ept.permissions(base), header_permissions);
-            assert!(!RAM[i].user_range(base, 1, true));
+            assert_eq!(RAM[i].user_range(base, 1, true), header_permissions == 3);
+            let mut magic = [0; 4];
+            assert!(RAM[i].read(base, &mut magic));
+            assert_eq!(&magic, b"\x7fELF");
             assert!(!RAM[i].user_range(0x1000, 1, false));
             assert!(!RAM[i].user_range(usize::MAX, 2, false));
             assert!(!RAM[i].user_range(STACK_TOP - 1, 2, true));
