@@ -16,7 +16,12 @@ python3 diagnostics/syscall_exits.py --by-vm --seconds 10
 
 The first command ranks all vCPUs since boot. The second samples one VM
 during a workload. Each row shows a count, the exit type and the original
-x86-64 syscall number or shim helper. Numbers above 503 share `other-nr`.
+x86-64 syscall number or shim helper. Numbers above 497 share `other-nr` (503 on older boots).
+On v2 boots, rows marked `futex` break down syscall 202. Exclude them from
+exit totals. Queued waits may later expire or be interrupted. A wait
+returning EAGAIN observed a changed word. Wake hits count calls that woke
+at least one waiter. The error bucket includes unsupported operations.
+QMP reads a running VM, so a snapshot may split an exit and its result.
 The third samples all VMs in one pass per snapshot. Each output row starts
 with the decimal VM index. Reused worker slots accumulate counts across
 executables, so correlate the interval with worker start and exit events.

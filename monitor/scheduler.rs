@@ -1414,7 +1414,7 @@ impl Monitor {
     fn start(&mut self) -> Option<()> {
         if PROFILE {
             for (id, page) in EXIT_PAGES.iter().enumerate() { page.bind(vm_index(id)); }
-            super::serial_status::record(b"syscall-pages", EXIT_PAGES.as_ptr() as usize, VCPUS as u32);
+            super::serial_status::record(b"syscall-pages-v2", EXIT_PAGES.as_ptr() as usize, VCPUS as u32);
         }
         platform::command(platform::DeviceAccess::Disabled);
         let bar = if channel::PRIVATE_ETHERNET && !platform::nic_present() {
@@ -2059,6 +2059,9 @@ fn step(
                     return Some(true);
                 }
                 if let Some(ret) = group.call(ram, &mut cpu.regs) {
+                    if PROFILE && nr == 202 {
+                        EXIT_PAGES[id].futex_result(cpu.regs.gpr[4], cpu.regs.gpr[9] != 0, ret);
+                    }
                     cpu.regs.gpr[0] = ret;
                     // WAIT returns zero when queued. Only a positive WAKE
                     // result changed another slot. Exit may clear a child TID.

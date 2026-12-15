@@ -40,7 +40,7 @@ class Profiles(unittest.TestCase):
 
         samples = [page(4, 9), page(7, 20), page(4, 13), page(7, 23)]
         with (patch("sys.argv", ["profile", "--by-vm", "--seconds", "0"]),
-              patch.object(profile, "layout", return_value=(4096, 2)),
+              patch.object(profile, "layout", return_value=(4096, 2, False)),
               patch.object(profile.socket, "socket") as sock,
               patch.object(profile, "request"),
               patch.object(profile, "read_page", side_effect=samples),
@@ -49,6 +49,20 @@ class Profiles(unittest.TestCase):
             wire.__enter__.return_value.readline.return_value = b'{"QMP": {}}'
             profile.main()
         self.assertEqual(output.getvalue().splitlines(), ["4 4 syscall 0", "7 3 syscall 0", "4 1 vmexit cr3"])
+
+    def test_futex_buckets_are_versioned_and_separate_from_syscalls(self):
+        page = [4] + [0] * 511
+        page[8 + 202] = 21
+        page[-6:] = range(1, 7)
+        for suffix, v2 in [("", False), ("-v2", True)]:
+            log = unittest.mock.Mock()
+            log.open.return_value = io.BytesIO(f"toy syscall-pages{suffix} 1000 00000001\n".encode())
+            self.assertEqual(profile.layout(log), (4096, 1, v2))
+            with patch.object(profile, "read_page", return_value=page):
+                counts = profile.snapshot(None, 4096, 1, None, by_vm=True, v2=v2)
+            self.assertEqual(counts[4, 202], 21)
+            self.assertEqual(counts[4, 503], 0 if v2 else 6)
+            self.assertEqual(counts[4, "wake-hit"], 5 if v2 else 0)
 
     def test_short_qmp_read_is_an_error(self):
         with patch.object(profile, "request", return_value="00001000: 0x0000000000000001"):
