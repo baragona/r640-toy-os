@@ -1617,37 +1617,33 @@ fn step(
         cpu.regs.gpr[0] = u64::from(!copied);
         return vmx::advance();
     }
-    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::shim_syscalls::EXCHANGE_RECORD) {
-        let (input, output, offset) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize);
-        let copied = threads.wait(|_| {
-            let mut new = super::shim_syscalls::SignalAction::default();
-            let mut old = new;
-            let len = new.len();
-            if offset % len != 0 || offset / len >= super::shim_syscalls::SIGNAL_COUNT
-                || (input != 0 && !ram.user_range(input, len, false))
-                || (output != 0 && !ram.user_range(output, len, true)) { return false; }
-            let slot = memory::SIGNAL_ACTIONS + offset;
-            // Snapshot both sources before either write, including aliased user buffers.
-            (input == 0 || ram.read(input, &mut new)) && (output == 0 || ram.read(slot, &mut old))
-                && (input == 0 || ram.write(slot, &new)) && (output == 0 || ram.write(output, &old))
-        });
-        cpu.regs.gpr[0] = u64::from(!copied);
-        return vmx::advance();
-    }
-    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::shim_syscalls::EXCHANGE_WORD) {
-        let (input, output, old) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3]);
-        let value = threads.wait(|_| {
-            if (input != 0 && !ram.user_range(input, 8, false)) || (output != 0 && !ram.user_range(output, 8, true)) {
-                return None;
+    if in_shim && reason == CPUID_EXIT {
+        use super::shim_syscalls::{exchange_user, SignalAction, EXCHANGE_RECORD, EXCHANGE_WORD, SIGNAL_COUNT};
+        let (input, output, arg) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3]);
+        let read = |src, dst: &mut [u8]| ram.user_range(src, dst.len(), false) && ram.read(src, dst);
+        let write = |dst, src: &[u8]| ram.user_range(dst, src.len(), true) && ram.write(dst, src);
+        match u32::try_from(cpu.regs.gpr[0]) {
+            Ok(EXCHANGE_RECORD) => {
+                let copied = threads.wait(|_| {
+                    let offset = arg as usize;
+                    let mut old = SignalAction::default();
+                    if offset % old.len() != 0 || offset / old.len() >= SIGNAL_COUNT { return None; }
+                    let slot = memory::SIGNAL_ACTIONS + offset;
+                    if output != 0 && !ram.read(slot, &mut old) { return None; }
+                    let new = exchange_user(input, output, old, read, write)?;
+                    (input == 0 || ram.write(slot, &new)).then_some(())
+                });
+                cpu.regs.gpr[0] = u64::from(copied.is_none());
+                return vmx::advance();
             }
-            let mut word = [0; 8];
-            if input != 0 { ram.read(input, &mut word).then_some(())?; }
-            if output != 0 { ram.write(output, &old.to_le_bytes()).then_some(())?; }
-            Some(u64::from_le_bytes(word))
-        });
-        cpu.regs.gpr[0] = u64::from(value.is_none());
-        cpu.regs.gpr[3] = value.unwrap_or(0);
-        return vmx::advance();
+            Ok(EXCHANGE_WORD) => {
+                let value = threads.wait(|_| exchange_user(input, output, arg.to_le_bytes(), read, write));
+                cpu.regs.gpr[0] = u64::from(value.is_none());
+                cpu.regs.gpr[3] = value.map(u64::from_le_bytes).unwrap_or(0);
+                return vmx::advance();
+            }
+            _ => {}
+        }
     }
     if CHECK_TABLES && ring3 && role.linux_abi() {
         assert_eq!(vmx::read(vmcs_fields::GUEST_CR3)?, memory::shim_paging::PROCESS_ROOT as u64);

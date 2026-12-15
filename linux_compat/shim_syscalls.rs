@@ -401,3 +401,28 @@ fn signed_timeouts_round_up_and_saturate() {
         assert_eq!(timeout_ms(i64::MAX as u64, 0, units), Some(u64::MAX));
     }
 }
+
+// Copy input before returning the previous value, including overlapping buffers.
+// The caller stabilizes translations and serializes updates to the private record.
+pub fn exchange_user<const N: usize>(
+    input: usize, output: usize, old: [u8; N],
+    read: impl FnOnce(usize, &mut [u8]) -> bool,
+    write: impl FnOnce(usize, &[u8]) -> bool,
+) -> Option<[u8; N]> {
+    let mut new = [0; N];
+    if input != 0 && !read(input, &mut new) { return None; }
+    if output != 0 && !write(output, &old) { return None; }
+    Some(new)
+}
+
+#[test]
+fn exchange_snapshots_alias_and_skips_output_on_fault() {
+    let buf = core::cell::Cell::new([7; 32]);
+    let result = exchange_user(1, 1, [9; 32],
+        |_, dst| { dst.copy_from_slice(&buf.get()); true },
+        |_, src| { buf.set(src.try_into().unwrap()); true });
+    assert_eq!(result, Some([7; 32]));
+    assert_eq!(buf.get(), [9; 32]);
+    assert_eq!(exchange_user(1, 2, [0; 8], |_, _| false, |_, _| panic!()), None);
+    assert_eq!(exchange_user(0, 2, [0; 8], |_, _| panic!(), |_, _| false), None);
+}
