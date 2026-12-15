@@ -148,6 +148,11 @@ impl Ept {
                 let page = gpa % LINUX_END;
                 if base < ram.limit() {
                     let pte = ram.table_word(guest_pte_address(page));
+                    // Direct shim copies rely on these pages remaining private and RW.
+                    if role.linux_abi() && boot::stack_buffer(gpa as u64, PAGE) {
+                        assert_eq!(pte, GuestPage::Write.encode(gpa));
+                        assert_eq!(self.ram[bank].0[i].get().bits(), ram.physical(gpa).unwrap() | WB | READ | WRITE);
+                    }
                     if role.linux_abi() && matches!(gpa, CLOCK_PAGE | VDSO) {
                         let expected = if gpa == CLOCK_PAGE {
                             core::ptr::from_ref(&CLOCK) as u64 | WB | READ

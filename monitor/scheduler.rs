@@ -1563,9 +1563,23 @@ fn step(
     }
     let guest_start = role.linux_abi().then(crate::ticks::read);
     let (reason, ring3) = cpu.run(hw, changed_vm)?;
-    let guest_ticks = guest_start.and_then(|start| {
-        let elapsed = crate::ticks::read().saturating_sub(start);
-        threads.wait(|group| group.charge_guest(slot, cpu.generation, elapsed))
+    let elapsed = guest_start.map(|start| crate::ticks::read().saturating_sub(start));
+    let syscall_exit = role.linux_abi()
+        && reason == 0
+        && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
+    use super::linux_syscalls::{route, Route};
+    let syscall_route = syscall_exit.then(|| route(cpu.regs.gpr[0]));
+    // Validate reflected instructions under the accounting lock while
+    // the translation permit still pins this image. Other routes recheck
+    // after the rendezvous because a worker may have been replaced.
+    let shim_rip = if ring3 && syscall_route == Some(Route::Shim) {
+        Some(usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?)
+    } else { None };
+    let (guest_ticks, reflect) = elapsed.map_or((None, false), |ticks| {
+        threads.wait(|group| {
+            let charged = group.charge_guest(slot, cpu.generation, ticks);
+            (charged, shim_rip.is_some_and(|rip| ram.is_syscall(rip)))
+        })
     });
     *previous = Some(current_vm);
     const CONTROL_REGISTER_EXIT: u64 = 28;
@@ -1643,19 +1657,9 @@ fn step(
     if in_shim && reason == TIMER_EXIT {
         return Some(());
     }
-    let syscall_exit = role.linux_abi()
-        && reason == 0
-        && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
-    // Reflection updates only this VMCS. Keep the translation permit until
-    // instruction validation finishes; mapping changes still rendezvous.
-    use super::linux_syscalls::{route, Route};
-    let syscall_route = syscall_exit.then(|| route(cpu.regs.gpr[0]));
-    if ring3 && syscall_route == Some(Route::Shim) {
-        let rip = usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?;
-        if threads.wait(|_| ram.is_syscall(rip)) {
-            if PROFILE { EXIT_PAGES[id].syscall(cpu.regs.gpr[0]); }
-            return vmx::reflect_invalid_opcode();
-        }
+    if reflect {
+        if PROFILE { EXIT_PAGES[id].syscall(cpu.regs.gpr[0]); }
+        return vmx::reflect_invalid_opcode();
     }
     drop(permit);
     // Worker exits can retire all threads or publish a replacement process.
