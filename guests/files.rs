@@ -853,7 +853,9 @@ impl Files {
         let Some(fd) = self.available_fd(0, false) else { return Some(-24) };
         let Some(description) = self.free_description() else { return Some(-24); };
         let index = if let Some(i) = existing {
-            if flags & O_TRUNC != 0 { self.temporary[i].clear_contents(&mut self.blocks); }
+            if flags & O_TRUNC != 0 {
+                if let Err(e) = self.temporary[i].resize(&mut self.blocks, 0) { return Some(e); }
+            }
             i
         } else {
             let Some(i) = self.free_inode() else { return Some(-28) };

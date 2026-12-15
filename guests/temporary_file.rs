@@ -182,11 +182,12 @@ impl TemporaryFile {
         pool.pending[slot] = first..first + pages;
         Ok(first)
     }
-    // Only a whole, unlinked file can be promoted. Once mapped,
+    // Promote whole files only. A name may remain visible so another
+    // process can open and map the same inode. Once mapped,
     // the descriptor and the mapping access the same contiguous blocks.
     pub fn map<const N: usize>(&mut self, pool: &mut Blocks<N>, slot: usize, len: usize,
         pinned: impl Fn(usize) -> bool) -> Result<usize, i64> {
-        if !self.name().is_empty() || self.fifo.is_some() || self.length != len || len == 0
+        if self.fifo.is_some() || self.length != len || len == 0
             || slot >= PENDING { return Err(-22); }
         let pages = len.div_ceil(BLOCK);
         if self.head >= Blocks::<N>::RESERVED {
@@ -405,7 +406,7 @@ fn mapped_file_bytes_are_separate_from_links_and_stay_pinned_after_close() {
     let len = BLOCK * FILE_PAGES;
     file.create(&mut pool, b"/tmp/shared", 0o600).unwrap();
     file.resize(&mut pool, len).unwrap();
-    assert_eq!(file.map(&mut pool, 0, len, |_| false), Err(-22));
+    assert_eq!(file.map(&mut pool, 0, len - 1, |_| false), Err(-22));
     file.write(&mut pool, len - 1, b"z").unwrap();
     assert_eq!(file.snapshot(&mut pool, 0, len, |_| false), Ok(0));
     assert_eq!(file.snapshot(&mut pool, 1, len, |_| false), Err(-12));
@@ -473,4 +474,25 @@ fn same_size_writes_change_mtime_but_failed_and_empty_writes_preserve_it() {
     let resized = file.modified;
     file.clear_contents(&mut blocks);
     assert_ne!(file.modified, resized);
+}
+
+#[test]
+#[cfg(large_tmpfs)]
+fn named_file_maps_share_bytes_across_open_and_unlink() {
+    if FILE_PAGES == 0 { return; }
+    let mut pool = Blocks::<{ FILE_PAGES + 1 }>::new(Box::new(Storage::empty()));
+    let mut file = TemporaryFile::empty();
+    file.create(&mut pool, b"/tmp/index", 0o600).unwrap();
+    file.write(&mut pool, BLOCK - 1, b"x").unwrap();
+    assert_eq!(file.map(&mut pool, 0, BLOCK, |_| false), Ok(0));
+    pool.received_next(0);
+    assert_eq!(file.name(), b"/tmp/index");
+    assert_eq!(pool.data.bytes[0][BLOCK - 1].load(Relaxed), b'x');
+    pool.data.bytes[0][0].store(7, Relaxed);
+    // Another descriptor gets the live frames even when already pinned.
+    assert_eq!(file.map(&mut pool, 1, BLOCK, |_| true), Ok(0));
+    assert_eq!(pool.data.bytes[0][0].load(Relaxed), 7);
+    assert_eq!(file.resize(&mut pool, 2 * BLOCK), Err(-16));
+    file.unlink();
+    assert_eq!(file.map(&mut pool, 0, BLOCK, |_| true), Ok(0));
 }
