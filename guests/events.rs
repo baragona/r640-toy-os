@@ -13,12 +13,17 @@ pub(super) const PIPE_BYTES: usize = crate::link::channel::SOCKET_PAYLOAD;
 // Each process has N descriptor slots. All processes draw pipe pairs from
 // the service's shared object pool, even when they reuse the same fd numbers.
 const PIPE_BUFFERS: usize = crate::link::channel::budget(option_env!("PIPE_BUFFERS"), N / 2, OBJECTS / 2);
-struct Pipe {
-    bytes: [AtomicU8; PIPE_BYTES],
+struct Queue<const BYTES: usize> {
+    bytes: [AtomicU8; BYTES],
     head: AtomicU32,
     cursor: AtomicU32,
 }
-impl Pipe {
+impl<const BYTES: usize> Queue<BYTES> {
+    const EMPTY: Self = Self {
+        bytes: [const { AtomicU8::new(0) }; BYTES],
+        head: AtomicU32::new(0), cursor: AtomicU32::new(0),
+    };
+    fn discard(&self) { self.cursor.store(self.head.load(Relaxed), Relaxed); }
     fn reader(&self) -> Consumer<'_> {
         Consumer { bytes: &self.bytes, head: &self.head, cursor: &self.cursor }
     }
@@ -27,14 +32,9 @@ impl Pipe {
     }
 }
 
-pub struct PipeBuffers([Pipe; PIPE_BUFFERS]);
+pub struct PipeBuffers([Queue<PIPE_BYTES>; PIPE_BUFFERS]);
 impl PipeBuffers {
-    pub const fn new() -> Self {
-        Self([const { Pipe {
-            bytes: [const { AtomicU8::new(0) }; PIPE_BYTES],
-            head: AtomicU32::new(0), cursor: AtomicU32::new(0),
-        } }; PIPE_BUFFERS])
-    }
+    pub const fn new() -> Self { Self([const { Queue::EMPTY }; PIPE_BUFFERS]) }
 }
 pub const BASE: u64 = 32;
 // Two descriptors per pipe. Keep the event range below the reserved socket numbers.
@@ -112,7 +112,7 @@ enum Object {
     Reader { buffer: usize, eof: bool },
     Writer(Option<usize>),
     LocalSocket { backlog: usize, pending: Option<usize> },
-    LocalStream { delivery: Delivery, passcred: bool, peer: Option<usize>, peer_address: Option<LocalAddress>, read_closed: bool, write_closed: bool, buffer: usize, len: usize },
+    LocalStream { delivery: Delivery, passcred: bool, peer: Option<usize>, peer_address: Option<LocalAddress>, read_closed: bool, write_closed: bool, buffer: Option<usize> },
 }
 #[derive(Clone, Copy)]
 struct Descriptor {
@@ -151,7 +151,7 @@ pub struct Events<'a> {
     handles: Tables<u8, { SOCKET_END as usize }>,
     pipes: &'a PipeBuffers,
     objects: [Option<Descriptor>; OBJECTS],
-    streams: [[u8; LOCAL_BYTES]; STREAM_BUFFERS],
+    streams: [Queue<LOCAL_BYTES>; STREAM_BUFFERS],
     rights: descriptor_transfer::Queues,
     names: [Option<UnixName>; UNIX_NAMES],
     next_inode: u64,
@@ -169,7 +169,7 @@ impl<'a> Events<'a> {
     #[cfg(test)]
     pub fn new() -> Self { Self::with_buffers(Box::leak(Box::new(PipeBuffers::new()))) }
     pub const fn with_buffers(pipes: &'a PipeBuffers) -> Self {
-        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, objects: [None; OBJECTS], streams: [[0; LOCAL_BYTES]; STREAM_BUFFERS], rights: descriptor_transfer::Queues::EMPTY, names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
+        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, objects: [None; OBJECTS], streams: [const { Queue::EMPTY }; STREAM_BUFFERS], rights: descriptor_transfer::Queues::EMPTY, names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         if process >= PROCESS_TABLES { return None; }
@@ -272,7 +272,7 @@ impl<'a> Events<'a> {
         let next = inode.checked_add(1).ok_or(-75i64)?;
         // No reader owns this buffer. Discard any unread bytes before reuse.
         let pipe = &self.pipes.0[buffer];
-        pipe.cursor.store(pipe.head.load(Relaxed), Relaxed);
+        pipe.discard();
         let r = self.add(Object::Reader { buffer, eof: false }, flags)?;
         let reader = self.index(r).unwrap();
         let w = match self.add(Object::Writer(Some(reader)), flags) {
@@ -436,16 +436,16 @@ impl<'a> Events<'a> {
         // Keep its receive buffer only until the final data or record drains.
         let mut used = [false; STREAM_BUFFERS];
         for d in self.objects.iter().flatten() {
-            if let Object::LocalStream { buffer, peer, len, delivery, .. } = &d.object {
-                if peer.is_some() || *len != 0 || delivery.queued() { used[*buffer] = true; }
-            }
+            if let Object::LocalStream { buffer: Some(i), .. } = d.object { used[i] = true; }
         }
         let mut free = (0..STREAM_BUFFERS).filter(|&i| !used[i]);
-        Ok([free.next().ok_or(-105i64)?, free.next().ok_or(-105i64)?]) // ENOBUFS
+        let pair = [free.next().ok_or(-105i64)?, free.next().ok_or(-105i64)?]; // ENOBUFS
+        for i in pair { self.streams[i].discard(); }
+        Ok(pair)
     }
     fn stream(buffer: usize, peer: Option<usize>, peer_address: Option<LocalAddress>, delivery: Delivery) -> Object {
         Object::LocalStream {
-            delivery, passcred: false, peer, peer_address, read_closed: false, write_closed: false, buffer, len: 0,
+            delivery, passcred: false, peer, peer_address, read_closed: false, write_closed: false, buffer: Some(buffer),
         }
     }
     fn connect_stream(&mut self, client: usize, server: usize) -> i64 {
@@ -555,8 +555,11 @@ impl<'a> Events<'a> {
                 }
             }
             Object::LocalStream { peer: Some(i), .. } => {
-                if let Some(Object::LocalStream { peer, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) {
+                if let Some(Object::LocalStream { peer, buffer, delivery, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) {
                     *peer = None;
+                    if !delivery.queued() && buffer.is_some_and(|b| self.streams[b].reader().available() == Ok(0)) {
+                        *buffer = None;
+                    }
                 }
             }
             Object::Writer(Some(reader)) => {
@@ -646,10 +649,10 @@ impl<'a> Events<'a> {
     }
     pub fn peek(&self, fd: u64, out: &mut [u8]) -> i64 {
         match self.entry(fd).map(|d| &d.object) {
-            Some(Object::LocalStream { buffer, len, peer, read_closed, delivery, .. }) => {
-                if *len == 0 && !delivery.queued() && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
-                let n = out.len().min(*len);
-                out[..n].copy_from_slice(&self.streams[*buffer][..n]);
+            Some(Object::LocalStream { buffer, peer, read_closed, delivery, .. }) => {
+                let Some(i) = *buffer else { return 0; };
+                let Ok(n) = self.streams[i].reader().read(out, true) else { return -5; };
+                if n == 0 && !delivery.queued() && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
                 n as i64
             }
             Some(Object::LocalSocket { .. }) => -107,
@@ -670,20 +673,21 @@ impl<'a> Events<'a> {
                 self.drained(fd, 1);
                 8
             }
-            Some(Object::LocalStream { buffer, len, peer, read_closed, delivery, .. }) => {
-                if *len == 0 && !delivery.queued() && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
-                let n = (*len).min(out.len());
-                out[..n].copy_from_slice(&self.streams[*buffer][..n]);
+            Some(Object::LocalStream { buffer, peer, read_closed, delivery, .. }) => {
+                let Some(i) = *buffer else { return 0; };
+                let queue = &self.streams[i];
+                let Ok(n) = queue.reader().read(out, false) else { return -5; };
                 let consumed = delivery.queued();
+                if n == 0 && !consumed && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
                 if consumed {
                     *delivery = Delivery::Empty;
-                    *len = 0;
-                } else {
-                    self.streams[*buffer].copy_within(n..*len, 0);
-                    *len -= n;
+                    queue.discard(); // A short packet read drops its tail.
                 }
                 let other = *peer;
-                if *len == 0 { self.drained(fd, 1); }
+                if queue.reader().available() == Ok(0) {
+                    if other.is_none() { *buffer = None; }
+                    self.drained(fd, 1);
+                }
                 if consumed || n != 0 {
                     if let Some(i) = other { self.drain_target(Target::Event(i), 4); }
                 }
@@ -725,17 +729,17 @@ impl<'a> Events<'a> {
             Object::LocalStream { peer, write_closed, .. } => {
                 if *write_closed { return -32; }
                 let Some(i) = *peer else { return -32; };
-                let Some(Object::LocalStream { buffer, len, delivery, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) else { return -32; };
-                let buf = &mut self.streams[*buffer];
+                let Some(Object::LocalStream { buffer: Some(buffer), delivery, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) else { return -32; };
+                let writer = self.streams[*buffer].writer();
                 if *delivery != Delivery::Stream {
-                    if input.len() > buf.len() { return -90; } // EMSGSIZE
+                    if input.len() > LOCAL_BYTES { return -90; }
                     if delivery.queued() { return -11; }
+                    if writer.write_all(input) != Ok(true) { return -5; }
                     *delivery = Delivery::Queued(sender);
+                    return input.len() as i64;
                 }
-                let n = (buf.len() - *len).min(input.len());
+                let Ok(n) = writer.write(input) else { return -5; };
                 if n == 0 && !input.is_empty() { return -11; }
-                buf[*len..*len+n].copy_from_slice(&input[..n]);
-                *len += n;
                 n as i64
             }
             Object::Writer(r) => {
@@ -773,11 +777,12 @@ impl<'a> Events<'a> {
                 let pending = self.pipes.0[*buffer].reader().available().ok()?;
                 u32::from(pending != 0) | (u32::from(*eof) << 4)
             }
-            Object::LocalStream { peer, len, read_closed, write_closed, delivery, .. } => {
+            Object::LocalStream { peer, buffer, read_closed, write_closed, delivery, .. } => {
+                let pending = buffer.is_some_and(|i| self.streams[i].reader().available() != Ok(0));
                 let writable = peer.is_some_and(|i| matches!(
                     self.objects[i].as_ref().map(|d| &d.object),
-                    Some(Object::LocalStream { len, delivery, .. }) if !delivery.queued() && *len < LOCAL_BYTES));
-                u32::from(*len != 0 || delivery.queued() || *read_closed || peer.is_none()) | (u32::from(writable || *write_closed) << 2) | (u32::from(peer.is_none() || (*read_closed && *write_closed)) << 4) | (u32::from(*read_closed || peer.is_none()) << 13)
+                    Some(Object::LocalStream { buffer: Some(i), delivery, .. }) if !delivery.queued() && self.streams[*i].writer().room().is_ok_and(|n| n != 0)));
+                u32::from(pending || delivery.queued() || *read_closed || peer.is_none()) | (u32::from(writable || *write_closed) << 2) | (u32::from(peer.is_none() || (*read_closed && *write_closed)) << 4) | (u32::from(*read_closed || peer.is_none()) << 13)
             }
             Object::Writer(None) => 4 | 8, // POLLOUT | POLLERR, write returns EPIPE
             Object::Writer(Some(reader)) => {
@@ -1454,8 +1459,8 @@ fn stream_buffers_follow_the_last_alias_and_reuse_starts_empty() {
     assert_eq!(events.duplicate_at(b, 8, false), 8);
     // Fill the remaining buffers without depending on the per-process fd limit.
     for buffer in 2..STREAM_BUFFERS {
-        let mut occupied = Events::stream(buffer, None, None, Delivery::Stream);
-        if let Object::LocalStream { len, .. } = &mut occupied { *len = 1; }
+        let occupied = Events::stream(buffer, None, None, Delivery::Stream);
+        assert_eq!(events.streams[buffer].writer().write(b"x"), Ok(1));
         events.allocate(occupied, 0).unwrap();
     }
     events.close(a);
@@ -1624,4 +1629,38 @@ fn local_writer_regains_one_edge_when_peer_reads_between_waits() {
         assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
         assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
     }
+}
+
+#[test]
+fn local_stream_peek_and_final_read_span_a_wrapped_lane() {
+    let mut events = Events::new();
+    let [tx, rx] = events.socket_pair(1).unwrap().map(|fd| fd as u64);
+    let mut data = [0; LOCAL_BYTES];
+    let split = LOCAL_BYTES / 2;
+    assert_eq!(events.write(tx, &[1; LOCAL_BYTES]), LOCAL_BYTES as i64);
+    assert_eq!(events.read(rx, &mut data[..split]), split as i64);
+    assert_eq!(events.write(tx, &[2; LOCAL_BYTES]), split as i64);
+    assert_eq!(events.close(tx), 0);
+    assert_eq!(events.peek(rx, &mut data), LOCAL_BYTES as i64);
+    assert!(data[..LOCAL_BYTES - split].iter().all(|&x| x == 1));
+    assert!(data[LOCAL_BYTES - split..].iter().all(|&x| x == 2));
+    let mut drained = [0; LOCAL_BYTES];
+    assert_eq!(events.read(rx, &mut drained), LOCAL_BYTES as i64);
+    assert_eq!(drained, data);
+    assert_eq!(events.read(rx, &mut drained), 0);
+}
+
+#[test]
+fn truncated_packet_drops_tail_and_empty_record_survives_disconnect() {
+    let mut events = Events::new();
+    let [tx, rx] = events.socket_pair(5).unwrap().map(|fd| fd as u64);
+    assert_eq!(events.write(tx, &[7; LOCAL_BYTES]), LOCAL_BYTES as i64);
+    assert_eq!(events.read(rx, &mut [0]), 1);
+    assert_eq!(events.read(rx, &mut [0]), -11);
+    assert_eq!(events.write_from(tx, &[], 77), 0);
+    assert_eq!(events.close(tx), 0);
+    assert_eq!(events.packet_options(rx), Some((false, Some(77))));
+    assert_eq!(events.read(rx, &mut [0]), 0);
+    assert_eq!(events.packet_options(rx), Some((false, None)));
+    assert_eq!(events.stream_buffers(), Ok([0, 1]));
 }

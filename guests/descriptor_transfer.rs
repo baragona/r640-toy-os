@@ -123,7 +123,7 @@ impl Events<'_> {
             // avoids attaching it to bytes from an earlier plain write.
             if input.is_empty() { return 0; }
             if !matches!(self.objects[to].as_ref().map(|d| &d.object),
-                Some(Object::LocalStream { len: 0, .. })) { return -11; }
+                Some(Object::LocalStream { buffer: Some(i), .. }) if self.streams[*i].reader().available() == Ok(0)) { return -11; }
         }
         if self.rights.packets[to].0[0].is_some() { return -11; }
         let mut batch = Batch::EMPTY;
