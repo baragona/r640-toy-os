@@ -2,7 +2,9 @@
 //! Shared anonymous frames and grants into the local service's tmpfs.
 //! Neither backing has an executable alias.
 //!
-//! SHARED_MEMORY_PAGES bounds each process's mapping window. Setting
+//! SHARED_MEMORY_PAGES bounds each process's mapping window.
+//! SHARED_ANON_FRAMES is the system-wide pool for anonymous mappings.
+//! File aliases consume window slots without reserving anonymous RAM. Setting
 //! SHARED_FILE_PAGES also reserves that many payload pages in each sufficiently
 //! large tmpfs. The service tracks open files and pending replies, while the
 //! monitor counts live aliases (including inherited ones) on the control pages.
@@ -17,7 +19,27 @@ pub(super) const ENABLED: bool = channel::PREFORK || channel::PEER_FORK || chann
 const SLOTS: usize = channel::SHARED_PAGES;
 const PAGES_PER_TABLE: usize = STACK_TOP / PAGE;
 pub(super) const TABLES: usize = SLOTS.div_ceil(PAGES_PER_TABLE);
-const FRAMES: usize = if ENABLED { SLOTS * super::MEMORY_BANKS } else { 0 };
+// Preserve the original full-backing default. A smaller explicit pool
+// still admits a single full-window request when the pool is empty.
+const fn anonymous_frames(slots: usize, banks: usize, budget: Option<&str>) -> usize {
+    let full = slots * banks;
+    let frames = channel::budget(budget, full, full);
+    assert!(frames >= slots);
+    frames
+}
+const FRAMES: usize = if ENABLED {
+    anonymous_frames(SLOTS, super::MEMORY_BANKS, option_env!("SHARED_ANON_FRAMES"))
+} else { 0 };
+
+#[test]
+fn shared_frame_budget_is_independent_of_file_alias_slots() {
+    assert_eq!(anonymous_frames(8, 3, None), 24);
+    assert_eq!(anonymous_frames(8, 3, Some("")), 24);
+    let frames = anonymous_frames(4096, 20, Some("51200"));
+    assert_eq!(frames, 51200);
+    assert!(frames + 4096 <= u16::MAX as usize);
+}
+
 const _: () = assert!(FRAMES + channel::FILE_PAGES <= u16::MAX as usize && super::MEMORY_BANKS <= u8::MAX as usize);
 
 #[repr(C, align(4096))]
