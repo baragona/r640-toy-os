@@ -1414,7 +1414,7 @@ impl Monitor {
     fn start(&mut self) -> Option<()> {
         if PROFILE {
             for (id, page) in EXIT_PAGES.iter().enumerate() { page.bind(vm_index(id)); }
-            super::serial_status::record(b"syscall-pages-v2", EXIT_PAGES.as_ptr() as usize, VCPUS as u32);
+            super::serial_status::record(b"syscall-pages-v3", EXIT_PAGES.as_ptr() as usize, VCPUS as u32);
         }
         platform::command(platform::DeviceAccess::Disabled);
         let bar = if channel::PRIVATE_ETHERNET && !platform::nic_present() {
@@ -1493,7 +1493,13 @@ fn step(
             if role == Role::ForkChild && FORK_FIRST_ENTRY.swap(false, core::sync::atomic::Ordering::AcqRel) {
                 cpu.generation = 0;
             }
+            // Under the group lock only prepare can consume a pending timeout.
+            // An earlier wake or signal already removed or replaced the wait.
+            let timed = PROFILE && g.pending_futex_timeout(slot);
             let ready = g.prepare(slot, &mut cpu.generation, ram, &mut cpu.regs)?;
+            if timed && !g.pending_futex_timeout(slot) {
+                EXIT_PAGES[id].futex_timeout();
+            }
             if ready {
                 if let Some(rip) = g.syscall().script_retry() { vmx::resume_syscall(rip)?; }
             }

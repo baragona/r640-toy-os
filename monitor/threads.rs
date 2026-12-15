@@ -714,6 +714,10 @@ impl Threads {
             || (t.pending_signal.is_none() && t.pending_term.is_none() && t.syscall.waiting_for_service())
     }
 
+    pub fn pending_futex_timeout(&self, slot: usize) -> bool {
+        self.slots[slot].wait.is_some_and(|w| w.deadline.is_some() && w.timeout_result == -110)
+    }
+
     pub fn timed_futex(&self, slot: usize) -> bool {
         self.slots[slot].wait.is_some_and(|w| w.deadline.is_some())
     }
@@ -1270,6 +1274,9 @@ fn sleeping_helper_becomes_eligible_on_wake_timeout_or_signal() {
     group.wait_on_futex(4096, 1, Some((1, 1000)));
     assert!(!group.helper_blocked(1));
     assert!(group.slots[1].wait.is_some());
+    assert!(group.pending_futex_timeout(1));
+    group.wake(4096, 1, 1);
+    assert!(!group.pending_futex_timeout(1));
     group.slots[1].wait = None;
     group.slots[1].term_wait = Some(0);
     assert!(group.helper_blocked(1));

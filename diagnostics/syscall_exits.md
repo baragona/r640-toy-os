@@ -16,8 +16,8 @@ python3 diagnostics/syscall_exits.py --by-vm --seconds 10
 
 The first command ranks all vCPUs since boot. The second samples one VM
 during a workload. Each row shows a count, the exit type and the original
-x86-64 syscall number or shim helper. Numbers above 497 share `other-nr` (503 on older boots).
-On v2 boots, rows marked `futex` break down syscall 202. Exclude them from
+x86-64 syscall number or shim helper. Numbers above 496 share `other-nr` (497 on v2, 503 on v1).
+On v2 and v3 boots, rows marked `futex` break down syscall 202. Exclude them from
 exit totals. Queued waits may later expire or be interrupted. A wait
 returning EAGAIN observed a changed word. Wake hits count calls that woke
 at least one waiter. The error bucket includes unsupported operations.
@@ -224,3 +224,10 @@ call. Empty wakes and queued timed waits account for about 96% of calls.
 A shim could skip an empty wake only if it can rule out waiters across
 all participating vCPUs without racing registration. The counters alone
 cannot tell whether the timed waits expired or were woken.
+
+On v3 boots, `timed-wait-expired` counts a queued futex wait when the
+scheduler consumes its timeout. A wake that clears the wait before then
+does not count, even if the deadline has passed. Sleep and interrupted
+waits are excluded. This is a completion counter, so exclude it from both
+exit totals and the six entry buckets. Compare deltas over the same VM
+and interval, allowing for waits outstanding at either boundary.

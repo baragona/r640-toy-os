@@ -54,15 +54,18 @@ class Profiles(unittest.TestCase):
         page = [4] + [0] * 511
         page[8 + 202] = 21
         page[-6:] = range(1, 7)
-        for suffix, v2 in [("", False), ("-v2", True)]:
+        page[-7] = 8
+        for suffix, buckets in [("", 0), ("-v2", 6), ("-v3", 7)]:
             log = unittest.mock.Mock()
             log.open.return_value = io.BytesIO(f"toy syscall-pages{suffix} 1000 00000001\n".encode())
-            self.assertEqual(profile.layout(log), (4096, 1, v2))
+            self.assertEqual(profile.layout(log), (4096, 1, buckets))
             with patch.object(profile, "read_page", return_value=page):
-                counts = profile.snapshot(None, 4096, 1, None, by_vm=True, v2=v2)
+                counts = profile.snapshot(None, 4096, 1, None, by_vm=True, buckets=buckets)
             self.assertEqual(counts[4, 202], 21)
-            self.assertEqual(counts[4, 503], 0 if v2 else 6)
-            self.assertEqual(counts[4, "wake-hit"], 5 if v2 else 0)
+            self.assertEqual(counts[4, 503], 0 if buckets else 6)
+            self.assertEqual(counts[4, "wake-hit"], 5 if buckets else 0)
+            self.assertEqual(counts[4, "timed-wait-expired"], 8 if buckets == 7 else 0)
+            self.assertEqual(counts[4, 497], 0 if buckets == 7 else 8)
 
     def test_short_qmp_read_is_an_error(self):
         with patch.object(profile, "request", return_value="00001000: 0x0000000000000001"):

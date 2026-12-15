@@ -10,17 +10,17 @@ import socket
 import time
 
 
-FUTEX = ("wait-queued", "timed-wait-queued", "wait-eagain", "wake-empty", "wake-hit", "error")
+FUTEX = ("timed-wait-expired", "wait-queued", "timed-wait-queued", "wait-eagain", "wake-empty", "wake-hit", "error")
 
 
 def layout(log):
     with log.open("rb") as stream:
         for line in stream:
-            match = re.search(rb"toy syscall-pages(-v2)? ([0-9a-f]{1,16}) ([0-9a-f]{8})$", line.rstrip())
+            match = re.search(rb"toy syscall-pages(-v[23])? ([0-9a-f]{1,16}) ([0-9a-f]{8})$", line.rstrip())
             if match:
                 base, count = (int(word, 16) for word in match.groups()[1:])
                 if base and not base % 4096 and 0 < count <= 65536:
-                    return base, count, bool(match[1])
+                    return base, count, {None: 0, b"-v2": 6, b"-v3": 7}[match[1]]
                 break
     raise ValueError("missing or invalid syscall-pages record")
 
@@ -50,7 +50,7 @@ def read_page(wire, address):
     return words
 
 
-def snapshot(wire, base, count, vm, *, by_vm=False, v2=False):
+def snapshot(wire, base, count, vm, *, by_vm=False, buckets=0):
     result = Counter()
     for index in range(count):
         page = read_page(wire, base + 4096 * index)
@@ -59,10 +59,10 @@ def snapshot(wire, base, count, vm, *, by_vm=False, v2=False):
         for label, value in zip(("other-nr", "clock", "copy-out", "exchange-record",
                                  "exchange-word", "other-helper", "cr3"), page[1:8]):
             result[(page[0], label) if by_vm else label] += value
-        if v2:
-            for label, value in zip(FUTEX, page[-len(FUTEX):]):
+        if buckets:
+            for label, value in zip(FUTEX[-buckets:], page[-buckets:]):
                 result[(page[0], label) if by_vm else label] += value
-            page = page[:-len(FUTEX)]
+            page = page[:-buckets]
         for nr, value in enumerate(page[8:]):
             if value:
                 result[(page[0], nr) if by_vm else nr] += value
@@ -80,7 +80,7 @@ def main():
     scope.add_argument("--vm", type=int, help="decimal VM index, default all VMs")
     parser.add_argument("--seconds", type=float, help="sample interval, default since boot")
     args = parser.parse_args()
-    base, count, v2 = layout(args.log)
+    base, count, buckets = layout(args.log)
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(10)
         sock.connect(args.qmp)
@@ -88,10 +88,10 @@ def main():
             if "QMP" not in json.loads(wire.readline()):
                 raise ValueError("expected QMP greeting")
             request(wire, "qmp_capabilities")
-            counts = snapshot(wire, base, count, args.vm, by_vm=args.by_vm, v2=v2)
+            counts = snapshot(wire, base, count, args.vm, by_vm=args.by_vm, buckets=buckets)
             if args.seconds is not None:
                 time.sleep(args.seconds)
-                later = snapshot(wire, base, count, args.vm, by_vm=args.by_vm, v2=v2)
+                later = snapshot(wire, base, count, args.vm, by_vm=args.by_vm, buckets=buckets)
                 later.subtract(counts)
                 if any(n < 0 for n in later.values()):
                     raise ValueError("counter reset during measurement")

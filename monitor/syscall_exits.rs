@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 // Diagnostic ABI consumed by diagnostics/syscall_exits.py. Monitor memory
 // only. Each vCPU owns one page for the boot, even if its process changes.
-const NUMBERS: usize = 498;
+const NUMBERS: usize = 497;
 #[repr(C, align(4096))]
 pub struct Page {
     vm: AtomicU64,
@@ -12,6 +12,7 @@ pub struct Page {
     helpers: [AtomicU64; 5],
     cr3: AtomicU64,
     calls: [AtomicU64; NUMBERS],
+    expired: AtomicU64,
     futex: [AtomicU64; 6],
 }
 const _: () = assert!(core::mem::size_of::<Page>() == 4096);
@@ -23,6 +24,7 @@ impl Page {
             other: AtomicU64::new(0),
             helpers: [const { AtomicU64::new(0) }; 5],
             cr3: AtomicU64::new(0),
+            expired: AtomicU64::new(0),
             futex: [const { AtomicU64::new(0) }; 6],
             calls: [const { AtomicU64::new(0) }; NUMBERS],
         }
@@ -46,6 +48,8 @@ impl Page {
         };
         Self::increment(&self.futex[bucket]);
     }
+
+    pub fn futex_timeout(&self) { Self::increment(&self.expired); }
 
     pub fn control_register(&self, qualification: u64) {
         // Bits 3:0 identify the CR. Bits 5:4 distinguish MOV to/from CR from CLTS/LMSW.
@@ -80,12 +84,12 @@ fn independent_vcpus_count_original_numbers_and_helper_exits_separately() {
     for q in [3, 0x713, 0, 4, 8, 0x23, 0x33] { p.control_register(q); }
     assert_eq!(p.cr3.load(Relaxed), 2);
     assert_eq!(core::mem::offset_of!(Page, cr3), 56);
-    for nr in [0, 0, 497, 498, u64::MAX] { p.syscall(nr); }
+    for nr in [0, 0, 496, 497, u64::MAX] { p.syscall(nr); }
     p.helper(u64::from(super::shim_syscalls::CLOCK_SAMPLE));
     p.helper(u64::MAX);
     assert_eq!(p.vm.load(Relaxed), 4);
     assert_eq!(p.calls[0].load(Relaxed), 2);
-    assert_eq!(p.calls[497].load(Relaxed), 1);
+    assert_eq!(p.calls[496].load(Relaxed), 1);
     assert_eq!(p.other.load(Relaxed), 2);
     assert_eq!(p.helpers[0].load(Relaxed), 1);
     assert_eq!(p.helpers[4].load(Relaxed), 1);
@@ -100,6 +104,9 @@ fn futex_subcounts_do_not_increment_exit_totals() {
         (0, false, -11i64 as u64), (129, false, 0), (10, false, 3), (2, false, 0)] {
         page.futex_result(op, timed, result);
     }
+    page.futex_timeout();
+    assert_eq!(page.expired.load(Relaxed), 1);
+    assert_eq!(core::mem::offset_of!(Page, expired), 505 * 8);
     assert_eq!(page.futex.each_ref().map(|v| v.load(Relaxed)), [1; 6]);
     assert_eq!(page.calls[202].load(Relaxed), 0);
     assert_eq!(core::mem::offset_of!(Page, futex), 506 * 8);
