@@ -575,6 +575,26 @@ fn blocking_pipe_read_waits_for_data(service: &mut sockets::Sockets) {
     poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Message(9));
     assert_eq!(reply, [1, 0, 0, 0, 0, 0, 0, 0, b'x']);
+    // A blocking write larger than one IPC message must wait for the reader
+    // and deliver the tail. A read returns the available prefix immediately.
+    let block = [42; LIMIT];
+    let write = [WRITE, writer, ASK_FILE_CONTINUATION, LIMIT as u64];
+    let read = [READ, reader, ASK_FILE_CONTINUATION, LIMIT as u64];
+    assert_eq!(request(service, 0, write, &block).0, FULL_FILE_CHUNK);
+    let mut tail = [WRITE, writer, CONTINUE_FILE_IO, 3].map(u64::to_le_bytes).concat();
+    tail.extend_from_slice(b"end");
+    assert!(waiter.send(&tail));
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    assert_eq!(request(service, 1, read, &[]), (LIMIT as i64, block.to_vec()));
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Message(8));
+    assert_eq!(&reply[..8], &3i64.to_le_bytes());
+    assert_eq!(request(service, 1, read, &[]), (3, b"end".to_vec()));
+    assert_eq!(request(service, 0, [FCNTL, writer, 4, 0x800], &[]).0, 0);
+    assert_eq!(request(service, 0, write, &block).0, LIMIT as i64);
+    assert_eq!(request(service, 0, [WRITE, writer, 0, 1], b"x").0, -11);
+    assert_eq!(request(service, 1, read, &[]), (LIMIT as i64, block.to_vec()));
     assert_eq!(request(service, 0, [FCNTL, reader, 4, 0x800], &[]).0, 0);
     assert_eq!(request(service, 0, [READ, reader, 0, 1], &[]).0, -11);
     assert_eq!(request(service, 0, [CLOSE, writer, 0, 0], &[]).0, 0);

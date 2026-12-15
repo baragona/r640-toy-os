@@ -999,6 +999,10 @@ impl<'a> Sockets<'a> {
         let pipe_inode = match kind { EventKind::Pipe(inode) => Some(inode), _ => None };
         let event_fd = is_local || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd);
         let redirected_pipe = fd < crate::events::BASE && pipe_inode.is_some();
+        // Only a blocking pipe writer can wait for space across RPCs.
+        // Readers and nonblocking writers return their immediate byte count.
+        let can_continue = file_chunks && (self.files.regular_tmpfs_handle(fd)
+            || (nr == WRITE && pipe_inode.is_some() && self.events.waits_for_write(fd)));
         let owns_listener = self.descriptors[process].listener.is_some();
         let duplicable = pipe_inode.is_some() || (is_local && self.events.private_port(fd).is_none());
         let event_copy = match nr {
@@ -1008,7 +1012,7 @@ impl<'a> Sockets<'a> {
             _ => None,
         };
         let result: i64 = match nr {
-            _ if continuation && !self.files.regular_tmpfs_handle(fd) => -9,
+            _ if continuation && !can_continue => -9,
             DUP2 if c & !SOCK_CLOEXEC != 0 || (fd == b && (distinct || c != 0)) => -22,
             EPOLL_CREATE1 if c != 0 && b as i32 <= 0 => -22,
             FALLOCATE if body != [0; 4] => -95,
@@ -2298,7 +2302,7 @@ impl<'a> Sockets<'a> {
             }
             self.notified.fill(true);
         }
-        let result = if file_chunks && result == LIMIT as i64 && self.files.regular_tmpfs_handle(fd) {
+        let result = if can_continue && result == LIMIT as i64 {
             FULL_FILE_CHUNK
         } else { result };
         self.reply[..8].copy_from_slice(&result.to_le_bytes());

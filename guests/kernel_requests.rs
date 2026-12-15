@@ -86,8 +86,8 @@ pub const NEWFSTATAT: u64 = 262;
 pub const STAT_BYTES: usize = 144;
 pub const HEADER: usize = 32;
 pub const LIMIT: usize = super::channel::SOCKET_PAYLOAD;
-// Private READ/WRITE request marker. Only a complete regular-file chunk can
-// acknowledge continuation. Other descriptor types keep their short-I/O rules.
+// Private READ/WRITE request marker. Regular files and blocking pipe writes can
+// acknowledge a full chunk and request another. Other I/O may return short.
 pub const ASK_FILE_CONTINUATION: u64 = u64::MAX;
 pub const CONTINUE_FILE_IO: u64 = u64::MAX - 1;
 pub const FULL_FILE_CHUNK: i64 = LIMIT as i64 + 1;
