@@ -403,10 +403,12 @@ impl<'a> Sockets<'a> {
             request.fill(0);
             request[32] = process as u8;
             request[33] = self.notified[slot] as u8;
-            let owners = self.descriptors.iter().enumerate().fold(0u16, |mask, (i, d)|
-                mask | (u16::from(d.listener.is_some()) << i));
+            use crate::link::channel::ProcessMask;
+            let owners = self.descriptors.iter().enumerate().fold(ProcessMask::default(), |mask, (i, d)|
+                mask | (ProcessMask::from(d.listener.is_some()) << i));
             request[34] = owners as u8;
             request[37] = (owners >> 8) as u8;
+            request[38..40].copy_from_slice(&owners.to_le_bytes()[2..]);
             request[35] = (self.listener == Listener::Listening) as u8;
             request[36] = self.streams[..DIAL_SLOT].iter().filter(|s| s.client.is_none() && s.tcp.stream_id().is_some()).count() as u8;
             if let Some((header, _)) = wait {

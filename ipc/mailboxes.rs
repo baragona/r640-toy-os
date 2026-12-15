@@ -57,7 +57,8 @@ pub const PEER_THREAD_SLOTS: usize = if PRIVATE_ETHERNET {
 } else { 0 };
 pub const CONTAINER_PROCESS: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"container"));
 pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else if BANK_WORKERS > 1 { THREAD_SLOTS + BANK_WORKERS } else { THREAD_SLOTS + CONTAINER_PROCESS as usize };
-const _: () = assert!(PROCESS_TABLES <= u16::BITS as usize);
+pub type ProcessMask = u32;
+const _: () = assert!(PROCESS_TABLES <= ProcessMask::BITS as usize);
 const fn maximum(values: &[usize]) -> usize {
     let mut largest = 0;
     let mut i = 0;
@@ -82,7 +83,7 @@ pub const fn primary_thread_mailbox(slot: usize) -> usize {
 const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { PRIMARY_THREADS + 1 } else if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
 // Descriptor ownership uses one bit per process table. Diagnostic storage
 // is a separate constraint only for images that actually publish reports.
-const WORKER_CAPACITY: usize = u16::BITS as usize - THREAD_SLOTS;
+const WORKER_CAPACITY: usize = ProcessMask::BITS as usize - THREAD_SLOTS;
 const fn child_budget(value: Option<&str>) -> usize {
     match value {
         Some(s) if matches!(s.as_bytes(), b"0") => 0,

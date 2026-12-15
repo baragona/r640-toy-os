@@ -313,7 +313,7 @@ impl TemporaryDirectory {
 }
 
 use crate::descriptors::{Close, DescriptorPool, Fork, Slot, Tables};
-use crate::link::channel::PROCESS_TABLES;
+use crate::link::channel::{ProcessMask, PROCESS_TABLES};
 const OPEN_FILES: usize = if crate::link::channel::CORE_THREADS > 1 || option_env!("CONTAINER_TMPFS_PATH").is_some() { 8 } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::link::channel::PACKAGE_FD);
 // Passenger keeps the spawn journey directories open across its worker handshake.
@@ -421,8 +421,8 @@ pub struct Files {
     pid_len: usize,
     databases: FileBacking<[DatabaseFile; 2]>,
     db_lengths: [Option<usize>; 2],
-    db_readers: [u16; 512],
-    db_writers: [u16; 512],
+    db_readers: [ProcessMask; 512],
+    db_writers: [ProcessMask; 512],
     keys: [[u8; 256]; 2],
     key_lengths: [Option<usize>; 2],
 }
@@ -1296,7 +1296,7 @@ impl Files {
         if kind != 2 && (start < LOCK_BASE || end > LOCK_END) { return -22; }
         let start = (start.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
         let end = (end.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
-        let Some(bit) = 1u16.checked_shl(self.process as u32) else { return -22 };
+        let Some(bit) = (1 as ProcessMask).checked_shl(self.process as u32) else { return -22 };
         for i in start..end {
             let writers = self.db_writers[i] & !bit;
             let readers = self.db_readers[i] & !bit;
@@ -1364,7 +1364,7 @@ impl Files {
         self.release_database_locks(process);
     }
     fn release_database_locks(&mut self, process: usize) {
-        let keep = !(1u16 << process);
+        let keep = !((1 as ProcessMask) << process);
         for (reader, writer) in self.db_readers.iter_mut().zip(&mut self.db_writers) {
             *reader &= keep;
             *writer &= keep;
@@ -2278,7 +2278,7 @@ fn temporary_working_directory_supports_chmod_and_nested_logs() {
 fn replacing_a_worker_releases_only_that_workers_database_locks() {
     let mut files = Files::new();
     let parent = 0;
-    let worker = 3;
+    let worker = PROCESS_TABLES - 1;
     files.db_readers[2] = (1 << parent) | (1 << worker);
     files.db_writers[3] = 1 << worker;
     files.db_writers[4] = 1 << parent;
