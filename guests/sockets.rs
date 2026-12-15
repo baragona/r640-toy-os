@@ -4,8 +4,7 @@
 mod abi;
 #[path = "process_descriptors.rs"]
 mod process_descriptors;
-#[path = "stream_read_ahead.rs"]
-mod stream_read_ahead;
+use crate::link::channel::stream_read_ahead;
 use process_descriptors::{Backing, DescriptorTable, Standard};
 use super::{link::Link, tcp::Server};
 use crate::descriptors::{Fork, Slot};
@@ -2140,24 +2139,30 @@ impl<'a> Sockets<'a> {
             }
             READ | WRITE if matches!(state, Native::Connecting(_)) => -11,
             READ | WRITE if matches!(state, Native::Refused) => -111,
-            READ if native => {
-                let max = (c as usize).min(LIMIT);
-                match self.streams[index].incoming.read(&grant?.stream(), &mut self.reply[8..8+max], b & MSG_PEEK != 0) {
-                    Ok(n) => { copied = n; if self.streams[index].readiness() & 1 == 0 { self.events.drained(fd, 1); } n as i64 }
-                    Err(crate::link::channel::local_stream::StreamError::WouldBlock) =>
-                        return self.wait_or_again(self.streams[index].nonblocking || b & MSG_DONTWAIT != 0),
-                    Err(_) => -5,
+            READ | WRITE if native && (nr == READ || c == body.len() as u64) => {
+                use crate::link::channel::local_stream::StreamError;
+                let stream = grant?.stream();
+                let socket = &mut self.streams[index];
+                let result = if nr == READ {
+                    let max = (c as usize).min(LIMIT);
+                    socket.incoming.read(&stream, &mut self.reply[8..8+max], b & MSG_PEEK != 0)
+                } else {
+                    socket.incoming.write(&stream, body)
+                };
+                match result {
+                    Ok(n) => {
+                        let event = if nr == READ { copied = n; 1 } else { 4 };
+                        if socket.incoming.readiness(&stream) & event == 0 { self.events.drained(fd, event); }
+                        n as i64
+                    }
+                    Err(StreamError::WouldBlock) => {
+                        let nonblocking = socket.nonblocking || b & MSG_DONTWAIT != 0;
+                        return self.wait_or_again(nonblocking);
+                    }
+                    Err(StreamError::BrokenPipe) => -32,
+                    Err(StreamError::InvalidCursor) => -5,
                 }
             }
-            WRITE if native && c == body.len() as u64 => match self.streams[index].incoming.write(&grant?.stream(), body) {
-                Ok(n) => { if grant?.stream().readiness() & 4 == 0 { self.events.drained(fd, 4); } n as i64 }
-                Err(crate::link::channel::local_stream::StreamError::WouldBlock) => {
-                    let nonblocking = self.streams[index].nonblocking || b & MSG_DONTWAIT != 0;
-                    return self.wait_or_again(nonblocking);
-                }
-                Err(crate::link::channel::local_stream::StreamError::BrokenPipe) => -32,
-                Err(_) => -5,
-            },
             SHUTDOWN if native && b <= 2 => {
                 if b != 1 { self.streams[index].incoming.clear(); grant?.stream().shutdown_read(); }
                 if b != 0 { grant?.stream().shutdown_write(); }

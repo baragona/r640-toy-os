@@ -16,6 +16,8 @@ pub(crate) mod lane;
 pub mod region;
 #[path = "local_stream.rs"]
 pub mod local_stream;
+#[path = "stream_read_ahead.rs"]
+pub mod stream_read_ahead;
 
 pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
     None => 1,

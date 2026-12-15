@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-use crate::link::channel::local_stream::{Stream, StreamError};
+use super::local_stream::{Stream, StreamError};
 
 // Each socket owns this storage privately. A blocked writer can make room
 // for a peer's last record without discarding bytes the application expects.
-pub(super) struct ReadAhead {
+pub struct ReadAhead {
     bytes: [u8; 128],
     len: usize,
 }
@@ -48,7 +48,7 @@ impl ReadAhead {
 
 #[test]
 fn concurrent_writers_can_finish_records_on_every_lane() {
-    use crate::link::channel::{Page, local_stream::Lane};
+    use super::{Page, local_stream::Lane};
     for lane in Lane::all() {
         let (a, b) = (Page::empty(), Page::empty());
         let (x, y) = (Stream::on(&a,&b,lane), Stream::on(&b,&a,lane));
@@ -75,7 +75,7 @@ fn concurrent_writers_can_finish_records_on_every_lane() {
 
 #[test]
 fn region_close_discards_pending_bytes_before_reuse() {
-    use crate::link::channel::{Page, region::Control};
+    use super::{Page, region::Control};
     let (a, b) = (Page::empty(), Page::empty());
     let control = Control::pair();
     let x = Stream::new(&a, &b).with_control(&control);
