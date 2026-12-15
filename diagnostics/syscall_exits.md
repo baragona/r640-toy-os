@@ -103,10 +103,23 @@ syscall rows across VM slots. Individual workers can start during a sample.
 | B | 21,396 | 12,126 | 4,496 | 552 | 418 | 256 |
 
 One parent accounted for 11,668 and 12,124 poll exits respectively.
-Measure its requested timeouts and ready versus timed-out returns before
-choosing between local waits and service notifications. Counts alone
-cannot distinguish useful readiness from repeated empty polls or tell us
-which operation consumes the most CPU time.
+A later stack sample found eleven Python server threads in
+`BaseServer.serve_forever` and one main thread waiting on a subprocess.
+The packaged workload sets the server shutdown polling interval to 10 ms.
+
+Read-only QMP sampling showed eleven separate single-fd POLLIN waits.
+For a denser sample of one listener, match request and reply by slot and
+generation, discard requests whose generation changed during inspection,
+and count each matched generation once. All 1,091 matched replies returned
+zero with no events. Of 1,091 adjacent request pairs, 1,090 advanced their
+absolute deadline by 10 ms and one by 16 ms. These are sampled intervals,
+not a complete trace. The VM slot aggregates all threads.
+
+The service already retains an empty poll until readiness, interruption
+or its deadline. These are fresh timed waits. Waiting indefinitely for
+a child or an incoming connection would break the server shutdown check.
+Keep the requested deadline. Reducing these exits requires local syscall
+entry and a guest timer with readiness notification, even for an idle fd.
 
 ## Process boundary
 
