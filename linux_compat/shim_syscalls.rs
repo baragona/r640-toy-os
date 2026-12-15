@@ -760,3 +760,21 @@ fn expired_waits_never_join_the_wake_queue() {
 pub mod syscall_table;
 #[path = "iovecs.rs"]
 pub mod iovecs;
+
+#[path = "ancillary.rs"]
+pub mod ancillary;
+
+// Both poll and epoll_wait take a signed millisecond timeout.
+pub fn poll_deadline(timeout: i32, now: impl FnOnce() -> u64) -> u64 {
+    if timeout < 0 { u64::MAX } else { now().saturating_add(timeout as u64) }
+}
+
+#[test]
+fn poll_deadlines_preserve_infinite_immediate_and_saturated_waits() {
+    for timeout in [-1, i32::MIN] {
+        assert_eq!(poll_deadline(timeout, || unreachable!()), u64::MAX);
+    }
+    assert_eq!(poll_deadline(0, || 9), 9);
+    assert_eq!(poll_deadline(15, || 9), 24);
+    assert_eq!(poll_deadline(15, || u64::MAX - 1), u64::MAX);
+}

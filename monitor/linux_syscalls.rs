@@ -21,47 +21,15 @@ pub fn getcpu(ram: &Ram, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64 {
     0
 }
 
-const RIGHTS_BYTES: usize = 4 * super::channel::RIGHTS_LIMIT;
-const CONTROL_BYTES: usize = 32 + 16 + RIGHTS_BYTES; // ucred and SCM_RIGHTS
+use super::shim_syscalls::ancillary::{self, CONTROL_BYTES, RIGHTS_BYTES};
+const _: () = assert!(ancillary::RIGHTS_LIMIT == super::channel::RIGHTS_LIMIT);
+
 fn send_rights(ram: &Ram, src: usize, len: u64, rights: &mut [u8; RIGHTS_BYTES]) -> Result<usize, i32> {
-    if !(20..=16 + RIGHTS_BYTES as u64).contains(&len) { return Err(95); }
-    let mut message = [0; 16 + RIGHTS_BYTES];
-    ram.copy_in(src, &mut message[..len as usize])?;
-    let used = u64::from_ne_bytes(message[..8].try_into().unwrap()) as usize;
-    if !(20..=len as usize).contains(&used) || used % 4 != 0 || len as usize > used.next_multiple_of(8)
-        || message[8..12] != 1u32.to_ne_bytes() || message[12..16] != 1u32.to_ne_bytes() { return Err(95); }
-    rights[..used - 16].copy_from_slice(&message[16..used]);
-    Ok(used - 16)
+    ancillary::send_rights(|addr, bytes| ram.copy_in(addr, bytes), src, len, rights)
 }
 
-// Service trailer is an optional ucred, then installed fds and a count byte.
-// Check the whole record before writing either control message to userspace.
-fn receive_control(ram: &Ram, (dst, capacity): (usize, usize), trailer: &[u8]) -> Option<(u64, u32)> {
-    const MSG_CTRUNC: u32 = 8;
-    let mut flags = 0;
-    let (cred, rights) = if trailer.len() % 4 == 1 {
-        let (&tag, bytes) = trailer.split_last()?;
-        let count = usize::from(tag & !RIGHTS_TRUNCATED);
-        if tag & RIGHTS_TRUNCATED != 0 { flags = MSG_CTRUNC; }
-        if tag == 0 || count > super::channel::RIGHTS_LIMIT { return None; }
-        bytes.split_at(bytes.len().checked_sub(count * 4)?)
-    } else { (trailer, &[][..]) };
-    if !cred.is_empty() && (cred.len() != 12 || i32::from_le_bytes(cred[..4].try_into().ok()?) <= 0) { return None; }
-    if rights.as_chunks::<4>().0.iter().any(|fd| !(1..=u16::MAX as u32).contains(&u32::from_le_bytes(*fd))) { return None; }
-    let mut message = [0; CONTROL_BYTES];
-    let mut used = 0;
-    for (kind, payload) in [(2u32, cred), (1u32, rights)] {
-        if payload.is_empty() { continue; }
-        let len = 16 + payload.len();
-        if used + len > capacity { flags = MSG_CTRUNC; break; }
-        let header = &mut message[used..used + len];
-        header[..8].copy_from_slice(&(len as u64).to_ne_bytes());
-        header[8..12].copy_from_slice(&1u32.to_ne_bytes()); // SOL_SOCKET
-        header[12..16].copy_from_slice(&kind.to_ne_bytes());
-        header[16..].copy_from_slice(payload);
-        used = capacity.min(used + len.next_multiple_of(8));
-    }
-    ram.copy_out(dst, &message[..used]).then_some((used as u64, flags))
+fn receive_control(ram: &Ram, control: (usize, usize), trailer: &[u8]) -> Option<(u64, u32)> {
+    ancillary::receive_control(|addr, bytes| ram.copy_out(addr, bytes), control, trailer)
 }
 
 pub(super) fn read_time_pair(ram: &Ram, ptr: usize) -> Result<(u64, u64), i32> {
@@ -887,10 +855,8 @@ impl Process {
                                 Ok(value) => value,
                                 Err(errno) => { gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
                             }
-                        } else if (c as i32) < 0 {
-                            u64::MAX
                         } else {
-                            now_ms().saturating_add(c as u32 as u64)
+                            super::shim_syscalls::poll_deadline(c as i32, now_ms)
                         },
                     ];
                     size += b as usize * POLLFD_BYTES;
@@ -1005,11 +971,7 @@ impl Process {
                         EPOLL_PWAIT,
                         a,
                         u64::from(c as u32),
-                        if timeout < 0 {
-                            u64::MAX
-                        } else {
-                            now_ms().saturating_add(timeout as u64)
-                        },
+                        super::shim_syscalls::poll_deadline(timeout, now_ms),
                     ];
                     expected = Reply::buffer(Output::Events, b as usize, capacity);
                     None

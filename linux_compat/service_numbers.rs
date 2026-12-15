@@ -66,3 +66,8 @@ pub const READV: u64 = 19;
 // The low 32 bits carry Linux flags. dup3 requires distinct descriptors
 // even when those flags are zero.
 pub const DUP_DISTINCT: u64 = 1 << 32;
+
+// SENDMSG appends little-endian fd words after its counted payload.
+// RECVMSG carries control capacity in the upper half of the flags word.
+// A rights reply ends with a count byte, with the high bit marking truncation.
+pub const RIGHTS_TRUNCATED: u8 = 0x80;
