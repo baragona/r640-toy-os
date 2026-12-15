@@ -105,6 +105,8 @@ pub struct Sockets<'a> {
     dial_completion_pending: bool,
     slot: usize,
     waiting: [Option<Pending>; SOCKET_ENDPOINTS],
+    #[cfg(test)]
+    pub retries: [usize; SOCKET_ENDPOINTS],
     notified: [bool; SOCKET_ENDPOINTS],
     buffers: &'a SocketBuffers,
     call: [u8; HEADER + LIMIT],
@@ -364,6 +366,8 @@ impl<'a> Sockets<'a> {
             streams: core::array::from_fn(Stream::vacant),
             slot: 0,
             waiting: [None; SOCKET_ENDPOINTS],
+            #[cfg(test)]
+            retries: [0; SOCKET_ENDPOINTS],
             notified: [false; SOCKET_ENDPOINTS],
             buffers,
             call: [0; HEADER + LIMIT],
@@ -885,6 +889,8 @@ impl<'a> Sockets<'a> {
             }
         }
         if let Some(Pending::Call(header, len)) = self.waiting[self.slot].take() {
+            #[cfg(test)]
+            { self.retries[self.slot] += 1; }
             self.call[..HEADER].copy_from_slice(&header);
             self.buffers.restore(self.slot, &mut self.call[HEADER..len]);
             self.call_len = len;
@@ -1049,6 +1055,7 @@ impl<'a> Sockets<'a> {
             FCNTL if duplicable && matches!(b, 0 | 1030) => Some((fd, c, b == 1030)),
             _ => None,
         };
+        let mut local_close = false;
         let result: i64 = match nr {
             _ if continuation && !can_continue => -9,
             DUP2 if c & !SOCK_CLOEXEC != 0 || (fd == b && (distinct || c != 0)) => -22,
@@ -1990,9 +1997,14 @@ impl<'a> Sockets<'a> {
                 }
                 ret
             }
-            CLOSE if packages.lookup(fd).is_some() =>
-                if packages.close(fd) { 0 } else { -9 },
-            CLOSE if file_fd => self.files.close(fd),
+            CLOSE if packages.lookup(fd).is_some() => {
+                local_close = true;
+                if packages.close(fd) { 0 } else { -9 }
+            }
+            CLOSE if file_fd => {
+                local_close = self.files.directory_name(fd).is_some();
+                self.files.close(fd)
+            }
             READ if file_fd => {
                 match self
                     .files
@@ -2330,14 +2342,20 @@ impl<'a> Sockets<'a> {
             for (slot, header) in self.waiting.iter_mut().enumerate() {
                 let Some(Pending::Call(header, _)) = header else { continue };
                 let caller = Link::socket_endpoint(slot).socket_control().file_table.load(core::sync::atomic::Ordering::Acquire);
-                if usize::from(caller) == process && self.fifo_open[slot] == Some(fd) {
+                // Image files and directories have no shared readiness or locks.
+                // A pipe, stream or lock release can unblock a different table.
+                if usize::from(caller) != process {
+                    if !local_close { self.notified[slot] = true; }
+                    continue;
+                }
+                self.notified[slot] = true;
+                if self.fifo_open[slot] == Some(fd) {
                     self.fifo_open[slot] = Some(u64::MAX);
                 }
-                if usize::from(caller) == process && word(header, 1) == Some(fd) {
+                if word(header, 1) == Some(fd) {
                     header[8..16].copy_from_slice(&u64::from(i32::MAX as u32).to_le_bytes());
                 }
             }
-            self.notified.fill(true);
         }
         let result = if can_continue && result == LIMIT as i64 {
             FULL_FILE_CHUNK

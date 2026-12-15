@@ -619,6 +619,15 @@ fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets, slot: usize) 
     let mut reply = [0; 10];
     poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    if slot != 0 {
+        // Imports in another process must leave this pipe waiter parked.
+        let before = service.retries[slot];
+        let dir = request(service, 0, [OPENAT, (-100i64) as u64, 0, 0], b"/proc").0;
+        assert!(dir >= 3);
+        assert_eq!(request(service, 0, [CLOSE, dir as u64, 0, 0], &[]).0, 0);
+        poll_mailboxes(service, &mut frame);
+        assert_eq!(service.retries[slot], before);
+    }
     worker.vfork_generation.store(0, std::sync::atomic::Ordering::Release);
     poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Message(10));
