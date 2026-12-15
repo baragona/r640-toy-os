@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
+#[cfg(not(loom))]
 use core::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
 
 // One atomic snapshot prevents mixing an old membership with a new epoch.
 // Static grants only lose members, so at most 32 increments are possible.
-#[repr(C, align(4096))]
+// Loom models ordering only. Its coroutine stack cannot hold page-aligned values.
+#[cfg_attr(not(loom), repr(C, align(4096)))]
 pub struct Control(AtomicU64);
 const EPOCH: u64 = 1 << 32;
 const PAIR: u32 = 0b11;
+#[cfg(not(loom))]
 const _: () = assert!(core::mem::size_of::<Control>() == 4096
     && core::mem::align_of::<Control>() == 4096);
 
@@ -23,11 +28,16 @@ impl Snapshot {
 }
 
 impl Control {
+    #[cfg(not(loom))]
     pub const fn new(members: u32) -> Self {
         assert!(members.count_ones() >= 2);
         Self(AtomicU64::new(EPOCH | members as u64))
     }
 
+    #[cfg(loom)]
+    pub fn new(members: u32) -> Self { Self(AtomicU64::new(EPOCH | members as u64)) }
+
+    #[cfg(not(loom))]
     pub const fn pair() -> Self { Self::new(PAIR) }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -67,6 +77,7 @@ impl<const N: usize> super::lane::Producer<'_, N> {
     }
 }
 
+#[cfg(not(loom))]
 #[test]
 fn broadcast_detaches_only_departed_readers() {
     use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
@@ -89,6 +100,7 @@ fn broadcast_detaches_only_departed_readers() {
     assert_eq!(head.load(Relaxed), 4);
 }
 
+#[cfg(not(loom))]
 #[test]
 fn concurrent_departures_change_epoch_once_per_member() {
     let page = Control::new(0b111);
@@ -100,6 +112,7 @@ fn concurrent_departures_change_epoch_once_per_member() {
     assert!(!page.pair_live());
 }
 
+#[cfg(not(loom))]
 #[test]
 fn a_departure_invalidates_the_snapshot_without_closing_surviving_peers() {
     let page = Control::new(0b111);

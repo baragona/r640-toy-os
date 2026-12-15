@@ -66,3 +66,29 @@ fn fast_reader_cannot_release_a_slow_readers_slot() {
         }
     });
 }
+
+#[allow(dead_code)]
+#[path = "../region.rs"]
+mod region;
+
+#[test]
+fn departing_reader_can_delay_only_the_racing_publication() {
+    loom::model(|| {
+        let control = Arc::new(region::Control::new(0b111));
+        let bytes = [AtomicU8::new(1)];
+        let head = AtomicU32::new(1);
+        let live = AtomicU32::new(1);
+        let stalled = AtomicU32::new(0);
+        let tx = lane::Producer { bytes: &bytes, head: &head, readers: [&live, &stalled] };
+        let peer = control.clone();
+        let exit = thread::spawn(move || peer.depart(2));
+        let first = tx.broadcast(&control, &[2]).unwrap().unwrap();
+        exit.join().unwrap();
+        assert_eq!(control.snapshot(), region::Snapshot { members: 3, epoch: 2 });
+        assert_eq!(tx.broadcast(&control, &[2]), Ok(Some(1 - first)));
+        let rx = lane::Consumer { bytes: &bytes, head: &head, cursor: &live };
+        let mut out = [0];
+        assert_eq!(rx.read(&mut out, false), Ok(1));
+        assert_eq!(out, [2]);
+    });
+}
