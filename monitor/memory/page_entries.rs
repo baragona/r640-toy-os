@@ -18,6 +18,19 @@ impl OwnedPage {
         }
         ram.with_backing(page, PAGE, |bytes| Self(bytes.as_ptr() as u64))
     }
+    // The private heap is one contiguous bank. Keep the bank pinned while
+    // installing its leaves, and derive every frame from the checked slice.
+    pub fn visit_heap(ram: &Ram, start: usize, end: usize,
+        mut install: impl FnMut(usize, Self) -> Option<()>) -> Option<()> {
+        if start < super::HIGH_BASE || start % PAGE != 0 || end % PAGE != 0
+            || start >= end || end > ram.heap_end() { return None; }
+        ram.with_backing(start, end - start, |bytes| {
+            for (index, frame) in bytes.chunks_exact(PAGE).enumerate() {
+                install(start + index * PAGE, Self(frame.as_ptr() as u64))?;
+            }
+            Some(())
+        })?
+    }
     pub fn jit(ram: &Ram, index: usize) -> Option<Self> {
         Some(Self(ram.high()?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64))
     }

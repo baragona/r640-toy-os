@@ -1906,7 +1906,16 @@ impl Ept {
                 ram.5.store(heap, Relaxed);
                 let end = ram.heap_end();
                 if heap < end {
-                    self.map(ram, heap, end, Perms::Write)?;
+                    // The initial user PTEs above are absent throughout this
+                    // range. Install only RW/NX backing until brk or mmap
+                    // publishes a page. Do not reenter the bank lock here.
+                    OwnedPage::visit_heap(ram, heap, end, |page, frame| {
+                        let slot = &self.ram[page / STACK_TOP].0[(page % STACK_TOP) / PAGE];
+                        if slot.get() != EptLeaf::EMPTY { return None; }
+                        slot.set(frame.leaf(Perms::Write));
+                        ram.1[page / PAGE].store(0, Relaxed);
+                        Some(())
+                    })?;
                     if interpreter.is_some() || (FILE_BANKS != 0 && !ram.image_files().is_empty()) {
                         let views = &ram.high()?.3;
                         for bank in heap / STACK_TOP..end.div_ceil(STACK_TOP) {
@@ -1924,10 +1933,6 @@ impl Ept {
                         views.active.store(true, Relaxed);
                         #[cfg(test)]
                         { self.views = Some(views); }
-                    }
-                    for page in (heap..end).step_by(PAGE) {
-                        ram.word(guest_pte_address(page), 0);
-                        ram.1[page / PAGE].store(0, Relaxed);
                     }
                 }
             }

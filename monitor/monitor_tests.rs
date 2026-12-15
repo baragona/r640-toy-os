@@ -873,6 +873,13 @@ fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
     ept.init(&RAM, channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
     let start = RAM.program_break(0);
     let end = start + 3 * memory::PAGE;
+    for addr in (start..end).step_by(memory::PAGE) {
+        let mut entry = [0xff; 8];
+        assert!(RAM.read(memory::guest_pte_address(addr), &mut entry));
+        assert_eq!(entry, [0; 8]);
+        assert!(!RAM.user_range(addr, 1, false));
+        assert_eq!(ept.permissions(addr), 3);
+    }
     assert_eq!(RAM.program_break(end + 1), start);
     assert_eq!(RAM.map_anonymous(4 * memory::PAGE, 3), Err(12));
     assert_eq!(RAM.map_anonymous(3 * memory::PAGE, 3), Ok(start));
