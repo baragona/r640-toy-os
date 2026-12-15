@@ -182,7 +182,7 @@ in `linux_compat/shim_syscalls.rs`. Each number selects one shim handler.
 The monitor rejects conflicting registrations at compile time. A local
 handler still pays for entry and any explicit copy hypercalls.
 
-The shim copies clock results, the 390-byte `uname` record and signal-mask
+The shim copies clock results, the 390-byte `uname` record, and signal-mask
 words directly within the permanently mapped initial stack. The loader
 guarantees the full interval for every Linux role. Other buffers still use
 checked monitor copies through a single assembly stub. A stack-backed
@@ -191,6 +191,9 @@ Run `linux_compat/tests/stack_copy.py` with the shim build directory to
 exercise the compiled handler without a monitor. This includes `times(2)`,
 which truncates published monotonic milliseconds to 100 Hz ticks and
 returns zero for the four untracked process and child CPU counters.
+The test also checks `getresuid` and `getresgid` against the scalar calls.
+The shim stores each ID in order. Each destination outside the permanent
+stack still costs a copy hypercall. A fault ends the sequence immediately.
 The test enters the Rust dispatcher directly, so it cannot measure VM exits.
 
 The monitor now completes rt_sigaction on the original SYSCALL exit under

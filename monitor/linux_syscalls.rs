@@ -29,8 +29,6 @@ const PWRITEV: u64 = 296;
 const PREADV2: u64 = 327;
 const PWRITEV2: u64 = 328;
 const PPOLL: u64 = 271;
-const GETRESUID: u64 = 118;
-const GETRESGID: u64 = 120;
 const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV. IPC still carries at most LIMIT bytes.
 
 const RIGHTS_BYTES: usize = 4 * super::channel::RIGHTS_LIMIT;
@@ -809,17 +807,6 @@ impl Process {
                     None
                 }
             }
-            GETRESUID | GETRESGID => {
-                let identity = super::shim_syscalls::USER_ID.to_ne_bytes();
-                for dst in [a, b, c] {
-                    if !ram.user_range(dst as usize, identity.len(), true) || !ram.write(dst as usize, &identity) {
-                        gpr[0] = (-14i64) as u64;
-                        return Some(true);
-                    }
-                }
-                gpr[0] = 0;
-                return Some(true);
-            }
             IOCTL => {
                 args[3] = 0;
                 if ioctl_reads_int(b) {
@@ -1238,7 +1225,7 @@ mod tests {
 
     #[test]
     fn only_shim_handlers_are_reflected() {
-        let shim = [14, 39, 40, 63, 96, 100, 102, 104, 107, 108, 110, 115, 117, 119, 126, 157, 186, 201, 218, 228, 229];
+        let shim = [14, 39, 40, 63, 96, 100, 102, 104, 107, 108, 110, 115, 117, 118, 119, 120, 126, 157, 186, 201, 218, 228, 229];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
             assert_eq!(route(nr) == Route::Shim, shim.contains(&nr), "syscall {nr}");
         }
@@ -2091,20 +2078,23 @@ mod tests {
         assert!(MAPPED.read(dst, &mut old));
         assert_eq!(old, [13; RLIMIT_BYTES]);
         for nr in [118, 120] {
-            let mut regs = [0; 15];
-            regs[0] = nr;
-            for (offset, reg) in [5, 4, 3].into_iter().enumerate() {
-                regs[reg] = (dst + offset * 4) as u64;
-            }
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
-            assert_eq!(regs[0], 0);
+            use super::super::shim_syscalls::{local_call, LocalCall, copy_identity};
+            assert_eq!(route(nr), Route::Shim);
+            assert_eq!(local_call(nr), Some(LocalCall::SavedIdentity));
+            let copy = |p: u64, bytes: &[u8]| MAPPED.user_range(p as usize, bytes.len(), true)
+                && MAPPED.write(p as usize, bytes);
+            let base = dst as u64;
+            assert_eq!(copy_identity([base, base + 4, base + 8], copy), 0);
             let mut ids = [0; 12];
             assert!(MAPPED.read(dst, &mut ids));
             assert_eq!(ids.as_slice(), super::super::shim_syscalls::USER_ID.to_ne_bytes().repeat(3));
-            regs[0] = nr;
-            regs[4] = u64::MAX;
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
-            assert_eq!(regs[0] as i64, -14);
+            for bad in 0..3 {
+                let mut out = [base; 3];
+                out[bad] = u64::MAX;
+                let mut calls = 0;
+                assert_eq!(copy_identity(out, |p, bytes| { calls += 1; copy(p, bytes) }), -14);
+                assert_eq!(calls, bad + 1);
+            }
         }
         for result in [-9i64, 2, 3] {
             let mut regs = [0; 15];
@@ -2328,13 +2318,13 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
+                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         9 | 10 | 11 | 42 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
-                        100 => {
+                        100 | 118 | 120 => {
                             assert_eq!(route(nr), Route::Shim);
                             assert!(alive && regs[0] as i64 == -38);
                         }

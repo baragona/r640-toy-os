@@ -370,7 +370,21 @@ pub const UTS: [u8; UTS_BYTES] = {
     bytes
 };
 
+const GETRESUID: u64 = 118;
+const GETRESGID: u64 = 120;
+
+// Real, effective and saved IDs are identical. Preserve Linux's ordered
+// stores, including partial results if a later pointer faults.
+pub fn copy_identity(outputs: [u64; 3], mut copy: impl FnMut(u64, &[u8]) -> bool) -> i64 {
+    let id = core::hint::black_box(USER_ID.to_ne_bytes());
+    for dst in outputs {
+        if !copy(dst, &id) { return -14; }
+    }
+    0
+}
+
 local_calls! {
+    SavedIdentity => [GETRESUID, GETRESGID],
     Uname => [UNAME],
     Identity => [GETPID, GETPPID, GETTID, SET_TID_ADDRESS, GETUID, GETGID,
         GETEUID, GETEGID, GETGROUPS, SETRESUID, SETRESGID],

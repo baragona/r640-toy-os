@@ -52,6 +52,17 @@ for dst in [start, start + 4093, end - 16]:
     assert dispatch(0, dst, 0, 228, context, 0, 0) == 0
     assert struct.unpack("<QQ", c.string_at(dst, 16)) == (1, 234000000)
 
+# Compare real, effective and saved IDs with their scalar syscalls.
+for nr, scalar in [(118, 102), (120, 104)]:
+    identity = dispatch(0, 0, 0, scalar, context, 0, 0)
+    assert identity == 65534
+    for dst in (start, start + 4093, end - 12):
+        c.memset(dst, 0xff, 12)
+        assert dispatch(dst, dst + 4, dst + 8, nr, context, 0, 0) == 0
+        assert c.string_at(dst, 12) == struct.pack("<III", *([identity] * 3))
+    assert dispatch(start, start, start, nr, context, 0, 0) == 0
+    assert c.c_uint32.from_address(start).value == identity
+
 # uname must finish with no service or monitor, including across a page.
 uts = b"".join(field.ljust(65, b"\0") for field in
                (b"Linux", b"toy", b"5.10.0", b"toy ABI", b"x86_64", b""))
