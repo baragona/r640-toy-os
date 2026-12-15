@@ -57,7 +57,10 @@ impl SignalStack {
         0
     }
 }
-const SIGTERM: u64 = 15;
+pub(super) const SIGTERM: u64 = FatalSignal::Terminated as u64;
+
+#[derive(Debug, PartialEq)]
+pub(super) enum TermAction { Deferred, Consumed, Terminate }
 const TERM_MASK: u64 = 1 << (SIGTERM - 1);
 const SIGINFO_BYTES: usize = 128;
 const SIGCHLD: u64 = 17;
@@ -120,6 +123,13 @@ struct Thread {
     syscall: super::linux_syscalls::Process,
 }
 impl Thread {
+    fn interrupt_for_signal(&mut self) {
+        self.syscall.interrupt_wait();
+        if self.wait_child.take().is_some() || self.wait.is_some() {
+            self.wait = Some(Wait { addr: 0, bits: 0, deadline: Some((1, 0)), timeout_result: -4 });
+        }
+    }
+
     const fn empty() -> Self {
         Self {
             term_wait: None, pending_term: None, pending_signal: None, signal_return: None,
@@ -474,6 +484,29 @@ impl Threads {
         thread.signal_return = None;
     }
 
+    // Called under the worker translation stop. Keep a masked request pending
+    // until a thread can take it, without overwriting another delivery.
+    pub fn request_term(&mut self, ram: &Ram) -> TermAction {
+        let base = super::memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
+        let handler = read64(ram, base);
+        if handler == 1 { return TermAction::Consumed; }
+        let Some((_, t)) = self.slots.iter_mut().enumerate().find(|(slot, t)| {
+            t.id != 0 && t.syscall.poll_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(*slot))) & TERM_MASK == 0
+        }) else { return TermAction::Deferred; };
+        if handler == 0 { return TermAction::Terminate; }
+        if t.pending_signal.is_some() || t.signal_return.is_some() { return TermAction::Deferred; }
+        let restorer = read64(ram, base + 16);
+        const RESTORER: u64 = 0x04000000;
+        const RESTART: u64 = 0x10000000;
+        if read64(ram, base + 8) & !RESTART != RESTORER
+            || !ram.executable_address(handler) || !ram.executable_address(restorer) {
+            return TermAction::Terminate;
+        }
+        t.pending_signal = Some(SignalDelivery { number: SIGTERM, handler, restorer, mask: read64(ram, base + 24) });
+        t.interrupt_for_signal();
+        TermAction::Consumed
+    }
+
     pub fn drain_on_exit(&mut self) -> bool {
         let mut drained = true;
         for thread in self.slots.iter_mut().filter(|t| t.id != 0) {
@@ -571,7 +604,8 @@ impl Threads {
             t.wait_child = None;
         }
         let poll_mask = t.syscall.poll_mask();
-        if t.pending_signal.is_some() && poll_mask.is_some_and(|mask| mask & USR1_MASK == 0) {
+        if t.pending_signal.as_ref().is_some_and(|signal|
+            poll_mask.is_some_and(|mask| mask & (1 << (signal.number - 1)) == 0)) {
             t.syscall.interrupt_wait();
         }
         if !t.syscall.ready(ram, &mut regs.gpr[0]) { return Some(false); }
@@ -733,10 +767,7 @@ impl Threads {
                 let t = &mut self.slots[slot];
                 t.pending_signal = Some(SignalDelivery { number: SIGUSR1, handler, restorer, mask: read64(ram, base + 24) });
                 if t.syscall.poll_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & USR1_MASK == 0 {
-                    t.syscall.interrupt_wait();
-                    if t.wait_child.take().is_some() || t.wait.is_some() {
-                        t.wait = Some(Wait { addr: 0, bits: 0, deadline: Some((1, 0)), timeout_result: -4 });
-                    }
+                    t.interrupt_for_signal();
                 }
                 0
             }
@@ -1430,4 +1461,37 @@ fn sibling_target_requires_two_live_children_of_one_parent() {
     assert_eq!(parent.sibling_target(0, 42, 43), Err(-3));
     assert_eq!(parent.sibling_target(1, 43, 42), Err(-3));
     assert_eq!(parent.sibling_target(1, 44, 42), Ok(0));
+}
+
+#[test]
+fn worker_term_respects_masks_dispositions_and_wait_status() {
+    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    let role = super::channel::Role::Linux;
+    super::memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let mut group = Threads::new();
+    let base = super::memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
+    let mask = RAM.signal_mask_slot(0);
+    assert!(RAM.write(mask, &TERM_MASK.to_le_bytes()));
+    assert_eq!(group.request_term(&RAM), TermAction::Deferred);
+    assert!(RAM.write(base, &1u64.to_le_bytes()));
+    assert_eq!(group.request_term(&RAM), TermAction::Consumed);
+    assert!(group.slots[0].pending_signal.is_none());
+    assert!(RAM.write(mask, &[0; 8]));
+    assert!(RAM.write(base, &[0; 8]));
+    assert_eq!(group.request_term(&RAM), TermAction::Terminate);
+    group.children.start(0, 42).unwrap();
+    group.children.terminated(0, Termination::Signal(FatalSignal::Terminated)).unwrap();
+    assert_eq!(group.children.try_wait(42, |status| status == 15), 42);
+
+    let entry = RAM.start(role).0;
+    assert!(RAM.write(base, &entry.to_le_bytes()));
+    assert!(RAM.write(base + 8, &0x04000000u64.to_le_bytes()));
+    assert!(RAM.write(base + 16, &entry.to_le_bytes()));
+    group.slots[0].wait_child = Some((123, 0, false));
+    assert_eq!(group.request_term(&RAM), TermAction::Consumed);
+    assert_eq!(group.slots[0].pending_signal.as_ref().unwrap().number, SIGTERM);
+    assert!(group.slots[0].wait_child.is_none());
+    assert_eq!(group.slots[0].wait.as_ref().unwrap().timeout_result, -4);
+    assert_eq!(group.request_term(&RAM), TermAction::Deferred);
 }

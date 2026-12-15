@@ -187,9 +187,13 @@ static EPTS: [super::lock::Lock<Ept>; VM_COUNT] = [const { super::lock::Lock::ne
 fn worker_report(worker: usize) -> usize {
     channel::TEST_REPORT + channel::REPORT_WORKERS + worker * channel::WORKER_REPORT_SIZE
 }
-// Each worker has one scheduling claim shared by its Linux threads.
-static KILL_PID: [core::sync::atomic::AtomicU32; channel::WORKER_VMS] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; channel::WORKER_VMS];
+// Keep the PID in the low word to revalidate the incarnation after a stop.
+// An untagged PID means SIGKILL. A default SIGTERM becomes irreversible
+// before draining IPC, even if a second vCPU was about to change its mask.
+const TERM_REQUEST: u64 = 1 << 32;
+const TERM_DRAIN: u64 = 1 << 33;
+static WORKER_SIGNAL: [AtomicU64; channel::WORKER_VMS] =
+    [const { AtomicU64::new(0) }; channel::WORKER_VMS];
 
 // A VM slot is initialized under an exclusive claim. The VM number stored here
 // identifies the caller; its child PID is validated again when publishing exit.
@@ -232,7 +236,12 @@ fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
         let generation = endpoint.socket_control().fork_generation.load(Acquire);
         if generation & !channel::EXEC_GENERATION != pid as u32 { return -3; }
         if signal == 0 { return 0; }
-        KILL_PID[index].store(pid as u32, Release);
+        if signal == super::threads::SIGTERM {
+            // Coalesce duplicates. A pending SIGKILL always takes priority.
+            let _ = WORKER_SIGNAL[index].compare_exchange(0, pid | TERM_REQUEST, Release, Relaxed);
+        } else {
+            WORKER_SIGNAL[index].store(pid, Release);
+        }
         BELLS.ring(QUEUE_BASES[target]);
         0
     });
@@ -262,7 +271,7 @@ fn publish_worker_termination(worker: usize, status: super::threads::Termination
     // Several process VMs can have the same role but distinct wait queues.
     let parent = thread_group(worker_parent_vm(worker)?);
     parent.wait(|group| {
-        KILL_PID[worker].store(0, core::sync::atomic::Ordering::Release);
+        WORKER_SIGNAL[worker].store(0, core::sync::atomic::Ordering::Release);
         let pid = RAM[ORIGINAL_VMS + worker].mailboxes().socket_endpoint(channel::worker_mailbox(channel::local_worker(worker)))?.socket_control().fork_generation
             .swap(0, core::sync::atomic::Ordering::AcqRel) & !channel::EXEC_GENERATION;
         if channel::PEER_FORK {
@@ -545,14 +554,40 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             }
             let lane = id - QUEUE_BASES[vm_index(id)];
             if let Role::Worker(index) = ROLES[vm_index(id)] {
-                let kill = KILL_PID[index].load(core::sync::atomic::Ordering::Acquire);
-                if kill != 0 {
-                    if lane != 0 { return Some(true); }
-                    let _stop = TRANSLATIONS[vm_index(id)].stop(crate::smp::kick);
-                    // The prior occupant may have exited while we waited for its peers.
-                    if !ADMISSION[id].runnable() || KILL_PID[index].load(core::sync::atomic::Ordering::Acquire) != kill {
+                let request = WORKER_SIGNAL[index].load(core::sync::atomic::Ordering::Acquire);
+                'signal: {
+                    if request == 0 { break 'signal; }
+                    if lane != 0 {
+                        if request & TERM_REQUEST != 0 { break 'signal; }
                         return Some(true);
                     }
+                    let _stop = TRANSLATIONS[vm_index(id)].stop(crate::smp::kick);
+                    // The prior occupant may have exited while we waited for its peers.
+                    if !ADMISSION[id].runnable() || WORKER_SIGNAL[index].load(core::sync::atomic::Ordering::Acquire) != request {
+                        return Some(true);
+                    }
+                    use super::threads::{FatalSignal, TermAction};
+                    let fatal = if request & TERM_DRAIN != 0 {
+                        FatalSignal::Terminated
+                    } else if request & TERM_REQUEST == 0 {
+                        FatalSignal::Killed
+                    } else {
+                        match WORKER_THREADS[index].wait(|group| group.request_term(&RAM[vm_index(id)])) {
+                            TermAction::Deferred => break 'signal,
+                            TermAction::Consumed => {
+                                // A concurrently posted SIGKILL must survive this acknowledgement.
+                                let _ = WORKER_SIGNAL[index].compare_exchange(request, 0, Relaxed, Relaxed);
+                                break 'signal;
+                            }
+                            TermAction::Terminate => {
+                                let drain = (request & !TERM_REQUEST) | TERM_DRAIN;
+                                if WORKER_SIGNAL[index].compare_exchange(request, drain, Relaxed, Relaxed).is_err() {
+                                    return Some(true);
+                                }
+                                FatalSignal::Terminated
+                            }
+                        }
+                    };
                     let drained = WORKER_THREADS[index].wait(|group| {
                         if !group.drain_on_exit() { return false; }
                         for (_, endpoint) in group.live_endpoints() {
@@ -569,7 +604,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                         RAM[vm_index(id)].release_shared();
                         stop_worker_lanes(index);
                         drop(_stop);
-                        publish_worker_termination(index, super::threads::Termination::Signal(super::threads::FatalSignal::Killed))?;
+                        publish_worker_termination(index, super::threads::Termination::Signal(fatal))?;
                     }
                     return Some(true);
                 }
@@ -1638,7 +1673,7 @@ fn step(
                 }
             }
             let arg = cpu.regs.gpr[5];
-            if nr == 62 && channel::WORKER_VMS != 0 && matches!(cpu.regs.gpr[4], 0 | 9)
+            if nr == 62 && channel::WORKER_VMS != 0 && matches!(cpu.regs.gpr[4], 0 | 9 | super::threads::SIGTERM)
                 && matches!(role, Role::Linux | Role::ExecChild | Role::ForkChild | Role::Worker(_) | Role::PeerProcess | Role::SecondProcess) {
                 cpu.regs.gpr[0] = signal_worker(vm_index(id), arg, cpu.regs.gpr[4]) as u64;
                 return Some(());
