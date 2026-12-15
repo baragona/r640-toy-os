@@ -267,6 +267,43 @@ fn list_open_descriptors(service: &mut sockets::Sockets) {
     for fd in [root, listing] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
 }
 
+// Recursive removal keeps the ancestor descriptors open and scans a duplicate
+// at the leaf. Cross the low descriptor range and reuse the slots on each pass.
+fn recursive_directory_cleanup(service: &mut sockets::Sockets) {
+    use abi::*;
+    let cwd = (-100i64) as u64;
+    let components = ["tree", "workspace", "project", ".git", "objects", "01", "a", "b", "c"];
+    for _ in 0..32 {
+        let mut path = String::from("/tmp");
+        let mut parent = cwd;
+        let mut stack = Vec::new();
+        for name in components {
+            path.push('/');
+            path.push_str(name);
+            assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], path.as_bytes()).0, 0);
+            let relative = if parent == cwd { path.as_str() } else { name };
+            let fd = request(service, 0, [OPENAT, parent, 0, 0x90000], relative.as_bytes()).0;
+            assert!(fd >= 0, "open {path}: {fd}");
+            stack.push((parent, relative.to_owned()));
+            parent = fd as u64;
+        }
+        let file = request(service, 0, [OPENAT, parent, 0o600, 0xc2], b"leaf").0;
+        assert!(file >= 0);
+        assert_eq!(request(service, 0, [CLOSE, file as u64, 0, 0], &[]).0, 0);
+        let copy = request(service, 0, [FCNTL, parent, 1030, 0], &[]).0;
+        assert!(copy >= 0, "duplicate directory: {copy}");
+        let (_, entries) = request(service, 0, [GETDENTS64, copy as u64, 0, 256], &[]);
+        assert!(entries.windows(5).any(|name| name == b"leaf\0"));
+        assert_eq!(request(service, 0, [CLOSE, copy as u64, 0, 0], &[]).0, 0);
+        assert_eq!(request(service, 0, [UNLINKAT, parent, 0, 0], b"leaf").0, 0);
+        while let Some((dir, name)) = stack.pop() {
+            assert_eq!(request(service, 0, [CLOSE, parent, 0, 0], &[]).0, 0);
+            assert_eq!(request(service, 0, [UNLINKAT, dir, 0, 0x200], name.as_bytes()).0, 0);
+            parent = dir;
+        }
+    }
+}
+
 // scandir(fd) duplicates its input and rewinds the shared cursor on close.
 fn scan_directory_by_descriptor(service: &mut sockets::Sockets) {
     use abi::*;
@@ -1709,6 +1746,9 @@ fn socket_packets_and_ethernet_frames() {
     if link::channel::CONTAINER_PROCESS && !link::channel::SQL_RECOVERY_TEST {
         save_stdin_for_here_document(&mut service);
         scan_directory_by_descriptor(&mut service);
+        if option_env!("CONTAINER_TMPFS_PATH").is_some() {
+            recursive_directory_cleanup(&mut service);
+        }
     }
     temporary_link_lifecycle(&mut service);
     list_open_descriptors(&mut service);
