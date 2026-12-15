@@ -740,15 +740,29 @@ impl<'a> Sockets<'a> {
     }
 
     pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
-        let frame = self.poll_socket(out);
+        // Private streams need no TCP timer. Sample the mailbox clocks at
+        // most once per poll, only for TCP dials, writes and retries.
+        let mut timestamp = None;
+        let mut now = || *timestamp.get_or_insert_with(|| {
+            (0..SOCKET_ENDPOINTS)
+                .map(|i| Link::socket_endpoint(i).socket_control().monotonic_ms.load(Relaxed))
+                .max()
+                .unwrap_or(0)
+        });
+        // Each endpoint gets at most one turn per network sweep. A slow
+        // reader retains its reply, and a packet ends the batch immediately.
+        let mut remaining = SOCKET_ENDPOINTS;
+        let mut frame = self.poll_socket(out, &mut remaining, &mut now);
         let pool = &Link::socket_endpoint(0).own.packages;
-        self.events.discard_rights(&mut self.files, pool.table(0)?);
-        // A local RPC can publish immediately after descriptor cleanup.
-        // Preserve packet ordering and retry an occupied reply lane on the
-        // next pass without consuming another request into the same buffer.
-        if frame.is_none() && self.reply_len != 0
-            && Link::socket_reply(self.slot, &self.reply[..self.reply_len]) {
+        loop {
+            self.events.discard_rights(&mut self.files, pool.table(0)?);
+            if frame.is_some() { break; }
+            if self.reply_len == 0 || !Link::socket_reply(self.slot, &self.reply[..self.reply_len]) {
+                return None;
+            }
             self.reply_len = 0;
+            if remaining == 0 { return None; }
+            frame = self.poll_calls(out, &mut remaining, &mut now);
         }
         let mut n = frame?;
         if n < 34 || out[12..14] != [8, 0] || out[30..34] != crate::net::ADDRESS { return Some(n); }
@@ -763,7 +777,7 @@ impl<'a> Sockets<'a> {
         self.local_mac = physical_mac;
         None
     }
-    fn poll_socket(&mut self, out: &mut [u8]) -> Option<usize> {
+    fn poll_socket(&mut self, out: &mut [u8], remaining: &mut usize, now: &mut impl FnMut() -> u64) -> Option<usize> {
         for grant in [Grant::First, Grant::Second, Grant::Loopback] {
             if grant.endpoint().is_none() { continue; }
             for link in grant.connections() {
@@ -800,15 +814,6 @@ impl<'a> Sockets<'a> {
             self.shell_io.half_close(true);
             self.notified.fill(true);
         }
-        // Private streams need no TCP timer. Sample the mailbox clocks at
-        // most once per poll, only for TCP dials, writes and retries.
-        let mut timestamp = None;
-        let mut now = || *timestamp.get_or_insert_with(|| {
-            (0..SOCKET_ENDPOINTS)
-                .map(|i| Link::socket_endpoint(i).socket_control().monotonic_ms.load(Relaxed))
-                .max()
-                .unwrap_or(0)
-        });
         if self.streams[DIAL_SLOT].client.is_some() {
             if let Some(n) = self
                 .local_mac.or_else(|| self.streams[DIAL_SLOT].tcp.local_dial().then_some([2, 0, 0, 0, 0, 1]))
@@ -820,7 +825,7 @@ impl<'a> Sockets<'a> {
         if let Some(n) = self
             .streams
             .iter_mut()
-            .find_map(|s| s.tcp.retransmit(&mut now, out))
+            .find_map(|s| s.tcp.retransmit(&mut *now, out))
         {
             if n == 0 {
                 self.notified.fill(true);
@@ -829,11 +834,14 @@ impl<'a> Sockets<'a> {
             return Some(n);
         }
         if self.reply_len != 0 { return None; }
-        // Visit each endpoint at most once. A sleeping reader must not
-        // force a new network and descriptor sweep before every later call.
-        let start = self.slot;
+        self.poll_calls(out, remaining, now)
+    }
+
+    fn poll_calls(&mut self, out: &mut [u8], remaining: &mut usize, now: &mut impl FnMut() -> u64) -> Option<usize> {
         let mut synced = false;
         loop {
+            if *remaining == 0 { return None; }
+            *remaining -= 1;
             self.slot = (self.slot + 1) % SOCKET_ENDPOINTS;
             let parked = self.waiting[self.slot];
             if !synced && (self.slot == 0 || parked.is_some()) {
@@ -854,7 +862,6 @@ impl<'a> Sockets<'a> {
             } else if endpoint.unread() {
                 break;
             }
-            if self.slot == start { return None; }
         }
         if let Some((header, len)) = self.waiting[self.slot].take() {
             self.call[..HEADER].copy_from_slice(&header);

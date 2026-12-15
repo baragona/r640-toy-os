@@ -1496,6 +1496,20 @@ fn socket_packets_and_ethernet_frames() {
         peer: &link::SOCKET_RETURN[0],
     };
     let ioctl = [abi::IOCTL, 1, u64::MAX, 0].into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+    // One sweep should answer all ready clients even when their slots
+    // straddle the end of the mailbox array.
+    let other = Endpoint {
+        outbound: Direction::SocketCall,
+        own: &link::SOCKET_CALL[1],
+        peer: &link::SOCKET_RETURN[1],
+    };
+    assert!(other.send(&ioctl));
+    assert!(caller.send(&ioctl));
+    service.poll(&mut output);
+    for client in [&caller, &other] {
+        assert_eq!(client.receive(&mut reply), Received::Message(8));
+        assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -25);
+    }
     // Complete a local call in one visit. Leave the first reply unread
     // while issuing a second call to exercise reply-lane backpressure.
     assert!(caller.send(&ioctl));
