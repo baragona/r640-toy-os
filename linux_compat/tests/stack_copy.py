@@ -3,6 +3,7 @@
 import ctypes as c
 from pathlib import Path
 import platform
+import random
 import struct
 import sys
 
@@ -65,3 +66,20 @@ for dst in (start, start + 4093, end - 32):
     c.memset(dst, 0xff, 32)
     assert dispatch(dst, 0, 0, 100, context, 0, 0) == 876
     assert c.string_at(dst, 32) == bytes(32)
+
+# The input mask must be captured before copying out the previous mask,
+# including when the two unaligned spans overlap across a page boundary.
+rng = random.Random(0x51A1)
+for i in range(4096):
+    page = rng.randrange(start + 4096, end, 4096)
+    src = page - rng.randrange(1, 9)
+    dst = src + rng.randrange(-7, 8)
+    before = rng.randbytes(24)
+    c.memmove(src - 8, before, len(before))
+    old = thread[2] = rng.getrandbits(64)
+    expected = bytearray(before)
+    offset = dst - src + 8
+    expected[offset:offset + 8] = struct.pack("<Q", old)
+    assert dispatch(2, src, dst, 14, context, 8, 0) == 0
+    assert thread[2] == struct.unpack_from("<Q", before, 8)[0]
+    assert c.string_at(src - 8, len(before)) == expected
