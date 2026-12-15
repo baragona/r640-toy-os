@@ -411,14 +411,23 @@ impl ImageDirectory {
     }
 
     fn lower_bound(self, before: impl Fn(&str) -> bool) -> usize {
-        let mut lo = 0;
-        let mut hi = self.file_count();
+        Self::partition(0, self.file_count(), |i| self.file(i).is_some_and(|(path, _)| before(path)))
+    }
+
+    fn partition(mut lo: usize, mut hi: usize, before: impl Fn(usize) -> bool) -> usize {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.file(mid).is_some_and(|(path, _)| before(path)) { lo = mid + 1; }
-            else { hi = mid; }
+            if before(mid) { lo = mid + 1; } else { hi = mid; }
         }
         lo
+    }
+
+    // Descendants are contiguous in the merged listing. Include the slash
+    // so similarly named siblings remain visible. Avoid a search for singletons.
+    fn after_subtree(self, next: usize, prefix: &[u8]) -> usize {
+        let child = |j| self.entry(j).is_some_and(|(p, _)| p.as_bytes().starts_with(prefix));
+        if !child(next) { return next; }
+        Self::partition(next + 1, self.file_count() + self.empty_dirs.len(), child)
     }
 
     // embed_workload_files.py sorts both lists by their UTF-8 paths.
@@ -1821,18 +1830,21 @@ impl Files {
             _ => directory.and_then(|path| self.image.first_child(path)).unwrap_or(self.image.file_count() + self.image.empty_dirs.len()),
         };
         let start = first.max(h.pos.saturating_sub(base));
-        let relative = |i| {
+        let mut next = start;
+        let packaged = core::iter::from_fn(|| {
+            let i = next;
             let (path, file) = self.image.entry(i)?;
-            let rest = path.as_bytes().strip_prefix(directory?)?.strip_prefix(b"/")?;
-            Some((i, rest, file))
-        };
-        let subdir = |rest: &'static [u8]| rest.iter().position(|&b| b == b'/').map(|end| &rest[..end]);
-        let mut last_dir = start.checked_sub(1).and_then(relative).and_then(|(_, rest, _)| subdir(rest));
-        let packaged = (start..).map_while(relative).filter_map(|(i, rest, file_index)| {
+            let parent = directory?;
+            let rest = path.as_bytes().strip_prefix(parent)?.strip_prefix(b"/")?;
+            let name = rest.iter().position(|&b| b == b'/').map(|end| &rest[..end]);
+            next = match name {
+                Some(dir) => self.image.after_subtree(i + 1, &path.as_bytes()[..parent.len() + dir.len() + 2]),
+                None => i + 1,
+            };
+            Some((i, next, rest, file, name))
+        }).filter_map(|(i, next, rest, file_index, subdir)| {
             if rest.is_empty() { return None; }
-            let (name, inode, kind) = if let Some(name) = subdir(rest) {
-                if last_dir == Some(name) { return None; }
-                last_dir = Some(name);
+            let (name, inode, kind) = if let Some(name) = subdir {
                 (name, Node::PackageDirectory(i, directory?.len() + 1 + name.len()).inode(), 4)
             } else if self.whiteouts[..self.hidden].contains(&file_index) {
                 // A recreated name keeps its directory position but has a new inode.
@@ -1841,7 +1853,7 @@ impl Files {
                 (rest, Node::Temporary(index).inode(), if file.symlink { 10 } else if file.fifo.is_some() { 1 } else { 8 })
             } else { (rest, file_index as u64 + 1, 8) };
             if children.iter().any(|(_, n)| *n == name) { return None; }
-            Some((base + i + 1, name, inode, kind))
+            Some((base + next, name, inode, kind))
         });
         let dots = directory.into_iter().filter(|_| matches!(h.node, Node::PackageDirectory(..)))
             .flat_map(|path| {
@@ -2943,6 +2955,9 @@ fn sorted_image_lookup_matches_merged_directory_order() {
         empty_dirs: &[(0, "/empty/"), (2, "/lib/0/"), (6, "/z/")],
         cwd: b"/",
     };
+    // The merged range spans empty directories, plain and packed files.
+    assert_eq!(image.after_subtree(3, b"/lib/"), 5);
+    assert_eq!(image.entry(5).unwrap().0, "/lib2/c");
     for name in ["/", "/empty", "/lib", "/lib/0", "/lib-old", "/lib/a", "/lib/b", "/lib2/c", "/lib2", "/z", "/zz"] {
         let path = name.as_bytes();
         assert_eq!(image.file_index(path), image.files.iter().chain(&[("/lib/b", 2), ("/lib2/c", 3)]).position(|(p, _)| *p == name));
@@ -2969,6 +2984,10 @@ fn packaged_directory_cursor_skips_subtrees_across_duplicate_handles() {
         assert_eq!(files.entries(handle, &mut entry[..16]), Err(-22));
         assert_eq!(files.entries(handle, &mut entry), Ok(24));
         assert_eq!(&entry[19..19+name.len()], name.as_bytes());
+        if *name == "a" {
+            // Two dot entries plus the five raw entries before /dir/b.
+            assert_eq!(i64::from_ne_bytes(entry[8..16].try_into().unwrap()), 7);
+        }
         assert_eq!(entry[19+name.len()], 0);
     }
     assert_eq!(files.entries(copy, &mut entry), Ok(0));
