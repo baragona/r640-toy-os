@@ -251,7 +251,10 @@ of those threads can run simultaneously (one or two).
 Private container images allocate `PRIMARY_FORK_THREADS` helpers separately
 from the primary process and its exec slot. The shared pool can span
 multiple 64-bit words across workers. Each helper needs a mailbox
-and a saved CPU context. File lock ownership scales with the number of
+and a saved CPU context. The service maps request pages read-only and
+reply pages read-write in its own 2–4 MiB window. The window fits 255
+endpoint pairs with the current byte-sized IDs. The application uses its
+own address space at the same addresses. File lock ownership scales with the number of
 process tables. Packaged file descriptors share the service's reply pages.
 Process slots still require worker VMs. UEFI reserves their RAM at boot
 so the image no longer embeds each worker’s memory bank.

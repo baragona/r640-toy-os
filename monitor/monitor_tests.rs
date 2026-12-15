@@ -224,10 +224,7 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
             assert_eq!(entry & !(PAGE - 1), page);
         }
         for page in (end..STACK_TOP).step_by(PAGE) {
-            let blocks = channel::TEMP_BLOCK_BASE;
-            let size = size_of::<files::temporary_file::Storage<{ files::TEMP_BLOCKS }>>();
-            let private = !mounted && (blocks..blocks + size).contains(&page);
-            assert_eq!(ept.permissions(page), if private { 3 } else { 0 });
+            assert_eq!(ept.permissions(page), 0);
         }
         if mounted { assert_eq!(ept.permissions(ENTRY - PAGE), 0); return; }
         let base = service_stack_base(&ept);
@@ -654,13 +651,10 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             }
         } else { (DMA, dma) };
         if role == channel::Role::Kernel {
-            // A large mailbox layout can place private temporary blocks at
-            // the same guest addresses as the NIC ring in a different EPT.
+            // Private temporary blocks can share the NIC ring's guest
+            // address, but must have distinct physical backing.
             if (base..base + bytes).contains(&DMA) {
                 assert_eq!(ept.permissions(DMA), 3);
-                assert_ne!(RAM[i].physical(DMA).unwrap(), RAM[2].physical(DMA).unwrap());
-            } else if DMA == channel::KERNEL_INDEX_BASE && channel::index_entries(memory::workload::PACKAGE_META) > 0 {
-                assert_eq!(ept.permissions(DMA), 1);
                 assert_ne!(RAM[i].physical(DMA).unwrap(), RAM[2].physical(DMA).unwrap());
             } else {
                 assert_eq!(ept.permissions(DMA), 0);

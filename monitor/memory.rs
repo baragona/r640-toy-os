@@ -199,6 +199,10 @@ const _: () = {
 };
 pub const DMA: usize = super::channel::DMA_BASE;
 pub const STACK_TOP: usize = 0x20_0000;
+const SOCKET_TABLE: usize = 0x9000;
+const _: () = assert!(super::channel::SOCKET_BASE == STACK_TOP
+    && STACK_TOP + 2 * super::channel::SOCKET_ENDPOINTS * PAGE <= HIGH_BASE
+    && SOCKET_TABLE + PAGE < super::channel::KERNEL_LIBRARY_BASE);
 // The larger kernel guest stack ends immediately below its executable image.
 // Keep the page below the stack unmapped as a guard (checked by the guest linker).
 use super::channel::MIN_KERNEL_STACK_BYTES;
@@ -1511,7 +1515,7 @@ impl Ept {
     fn storage_guest_pages(&mut self, ram: &Ram, len: usize) -> Option<()> {
         const SECOND_DIRECTORY: usize = 0x7000;
         const TAIL_TABLE: usize = 0x8000;
-        const _: () = assert!(TAIL_TABLE + PAGE <= super::channel::KERNEL_LIBRARY_BASE);
+        const _: () = assert!(TAIL_TABLE + PAGE <= SOCKET_TABLE);
         const DIRECTORY_BYTES: usize = 512 * STACK_TOP;
         const TABLE_FLAGS: u64 = 0x27; // present, writable, user, accessed
         const LARGE_PAGE: u64 = 1 << 7;
@@ -1959,10 +1963,23 @@ impl Ept {
                 debug_assert_eq!(entry.get().bits() & 7, Perms::Read as u64);
             }
         }
+        if role == Role::Kernel {
+            if ram.limit() != STACK_TOP { return None; }
+            self.map(ram, SOCKET_TABLE, SOCKET_TABLE + PAGE, Perms::Read)?;
+            self.directories[0].link_leaves(1, &self.ram[1]);
+            ram.word(0x3000 + 8, SOCKET_TABLE as u64 | 0x27);
+            for i in 0..512 {
+                let access = if i < super::channel::SOCKET_ENDPOINTS { GuestPage::Read }
+                    else if i < 2 * super::channel::SOCKET_ENDPOINTS { GuestPage::Write }
+                    else { GuestPage::Absent };
+                ram.word(SOCKET_TABLE + i * 8, access.encode(STACK_TOP + i * PAGE));
+            }
+        }
         for direction in Direction::ALL {
             for slot in 0..direction.pages() {
                 if let Some(leaf) = OwnedPage::mailbox(ram, role, direction, slot) {
-                    let entry = &self.ram[0].0[direction.address() / PAGE + slot];
+                    let address = direction.address() + slot * PAGE;
+                    let entry = &self.ram[address / STACK_TOP].0[address % STACK_TOP / PAGE];
                     entry.set(leaf);
                     let writer = direction.guest_writer() == Some(role);
                     debug_assert_eq!(entry.get().bits() & 7,

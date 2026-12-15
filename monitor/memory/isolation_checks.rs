@@ -5,6 +5,10 @@ use super::*;
 
 impl Ept {
     pub(crate) fn check_isolation(&self, ram: &Ram, role: Role) {
+        if role == Role::Kernel {
+            assert_eq!(self.permissions(SOCKET_TABLE), READ);
+            assert_eq!(ram.table_word(guest_pte_address(SOCKET_TABLE)), SOCKET_TABLE as u64 | 0x63);
+        }
         let storage = self.storage;
         let end = storage.map_or(0, |grant| HIGH_BASE + grant.data.len());
         if let Some(grant) = storage {
@@ -40,7 +44,9 @@ impl Ept {
                 let page = end / STACK_TOP * STACK_TOP + slot * PAGE;
                 assert_eq!(ram.table_word(0x8000 + slot * 8), if page < end { page as u64 | 0x67 } else { 0 });
             }
-            let directory = if slot < ram.limit() / STACK_TOP {
+            let directory = if role == Role::Kernel && slot == 1 {
+                SOCKET_TABLE as u64 | 0x27
+            } else if slot < ram.limit() / STACK_TOP {
                 guest_leaf_table(slot) as u64 | 0x27
             } else if NODE && role.linux_abi() && slot == jit::BASE / STACK_TOP {
                 JIT_PT as u64 | 0x27
@@ -55,7 +61,7 @@ impl Ept {
         if role.linux_abi() {
             ram.11.wait(|s| s.check_tables(ram));
         }
-        let mut mailbox = [None; STACK_TOP / PAGE];
+        let mut mailbox = [None; 2 * STACK_TOP / PAGE];
         for dir in Direction::ALL {
             let perms = if Some(role) == dir.guest_writer() {
                 3
@@ -93,7 +99,7 @@ impl Ept {
                 continue;
             }
             let mut expected = 0;
-            if base < ram.limit() {
+            if base < ram.limit() || role == Role::Kernel && bank == 1 {
                 expected = self.ram[bank].0.as_ptr() as u64 | 7;
             }
             let window = ram.shared_range();
@@ -210,6 +216,13 @@ impl Ept {
                     let rights = ram.1[gpa / PAGE].load(Relaxed);
                     assert!(matches!(rights, 0 | 1 | 3));
                     assert_eq!(leaf, if rights == 0 { 0 } else { ram.physical(gpa).unwrap() | WB | u64::from(rights) });
+                    continue;
+                }
+                if role == Role::Kernel && bank == 1 {
+                    let expected = mailbox[gpa / PAGE].unwrap_or(0);
+                    assert_eq!(leaf, expected);
+                    let flags = match expected & 7 { 0 => 0, 1 => 0x65, 3 => 0x67, _ => unreachable!() };
+                    assert_eq!(ram.table_word(SOCKET_TABLE + i * 8), if flags == 0 { 0 } else { gpa as u64 | flags });
                     continue;
                 }
                 if base == 0 {

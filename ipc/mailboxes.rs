@@ -21,51 +21,14 @@ pub mod stream_read_ahead;
 
 pub const CORE_THREADS: usize = budget(option_env!("LINUX_CORE_THREADS"), 1, THREAD_CONTEXT_LIMIT);
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD);
-// Prefer space below the grant window. In large images the NIC uses
-// its own private pages above the grants, where the service maps its
-// separate package index. Neither VM maps the other's backing.
-const GRANT_START: usize = 0x1c0000;
+// Only the service maps socket RPC pages. Its second 2 MiB directory
+// slot is free between private low memory and the mounted storage grant.
+pub const BASE: usize = 0x160000;
+pub const SOCKET_BASE: usize = 0x200000;
+pub const DMA_BASE: usize = 0x180000;
 pub const DMA_BYTES: usize = 17 * 4096;
-const LAST_DMA_BASE: usize = GRANT_START - DMA_BYTES;
-// Keep the old private image allowance when DMA fits below grants.
-// Larger mailbox banks use the separate driver window and may consume
-// eight more pages. The linker checks the actual service image size.
-const IMAGE_RESERVE: usize = 0x125000;
-const MAILBOX_FLOOR: usize = 0x11d000;
-const fn dma_base(end: usize) -> usize {
-    if end <= 0x180000 { return 0x180000; }
-    if end < 0x1a0000 || CORE_THREADS > 1 { return end.next_multiple_of(0x10000); }
-    if end + 4096 > LAST_DMA_BASE {
-        assert!(end + 4096 <= GRANT_START);
-        return KERNEL_INDEX_BASE;
-    }
-    LAST_DMA_BASE
-}
-const fn mailbox_base(bytes: usize) -> usize {
-    if CORE_THREADS > 1 {
-        // Prefork services reserve the database at 0x1a0000. Grow
-        // mailboxes downward from it as the thread budget increases.
-        let latest = 0x1a0000 - bytes;
-        assert!(latest >= MAILBOX_FLOOR);
-        return if latest < 0x160000 { latest } else { 0x160000 };
-    }
-    let before_dma = 0x180000 - 4096 - bytes;
-    if before_dma >= 0x160000 { return 0x160000; }
-    if before_dma >= 0x130000 { return before_dma; }
-    // Expanded private images leave the usual database area to IPC.
-    if bytes > 0x19f000 - 0x130000 {
-        let limit = if IMAGE_RESERVE + bytes + 4096 <= LAST_DMA_BASE {
-            LAST_DMA_BASE
-        } else { GRANT_START };
-        let start = limit - 4096 - bytes;
-        assert!(start >= MAILBOX_FLOOR);
-        return start;
-    }
-    let start = 0x130000;
-    // An aligned end would place the report on the first DMA page.
-    if (start + bytes) % 0x10000 == 0 { start - 4096 } else { start }
-}
-pub const BASE: usize = mailbox_base((MAILBOX_COUNT + REGION_PAGES) * 4096);
+// The service and driver use separate private memory at this address.
+pub const TEMP_BLOCK_BASE: usize = DMA_BASE;
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
 pub const THREAD_SLOTS: usize = 4;
@@ -125,7 +88,7 @@ pub const fn primary_worker(worker: usize) -> bool {
 }
 // Native kernel page tables end below this page, including the mounted
 // storage directory and tail table. Only the library segment maps it.
-pub const KERNEL_LIBRARY_BASE: usize = 0xa000;
+pub const KERNEL_LIBRARY_BASE: usize = 0xb000;
 // Leave room for the service startup frame, nested calls and a guard below the stack.
 // Services without a mount share the same image and use the low stack.
 pub const SOCKET_STACK_RESERVE: usize = if STACK_SOCKET_BUFFERS { 256 * 1024 } else { 0 };
@@ -138,12 +101,7 @@ pub const KERNEL_INDEX_BASE: usize = 0x1c4000;
 // between files so both read-only ELF segments can be searched directly.
 pub type IndexRecord = (u32, u32);
 pub const fn index_entries(files: &[(&str, u64)]) -> usize {
-    // Large IPC banks displace the temporary block pool or the report
-    // above the grant window. Spill index records into the library first.
-    let end = if TEST_REPORT >= GRANT_START { TEST_REPORT }
-        else if TEMP_BLOCK_BASE >= GRANT_START { TEMP_BLOCK_BASE }
-        else { 2usize << 20 };
-    let mut remaining = end - KERNEL_INDEX_BASE;
+    let mut remaining = (2usize << 20) - KERNEL_INDEX_BASE;
     let mut i = 0;
     while i < files.len() {
         let bytes = core::mem::size_of::<IndexRecord>() + files[i].0.len();
@@ -265,8 +223,6 @@ const _: () = assert!(PEER_MAILBOX_HANDLE <= 256 && REPLY_END <= 1 << 24);
 pub const REPLY_END: usize = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
 pub const SOCKET_ENDPOINTS: usize = maximum(&[PRIMARY_ENDPOINTS, PEER_ENDPOINTS, endpoints(SECOND_ENDPOINTS, SECOND_CHILDREN), endpoints(FOURTH_ENDPOINTS, FOURTH_CHILDREN)]);
 const _: () = assert!(SOCKET_ENDPOINTS <= u8::MAX as usize);
-pub const DMA_BASE: usize = dma_base(MAILBOX_END);
-pub const TEMP_BLOCK_BASE: usize = if DMA_BASE == KERNEL_INDEX_BASE || TEST_REPORT >= GRANT_START { 0x1e0000 } else if DMA_BASE > 0x180000 { TEST_REPORT + 4096 } else { 0x180000 };
 pub const fn core_thread_mailbox(slot: usize) -> usize {
     assert!(slot < CORE_THREADS);
     if slot == 0 { THREAD_SLOTS - 1 } else { EXEC_ENDPOINTS + slot - 1 }
@@ -404,9 +360,9 @@ pub const SOCKET_BELL_BASE: u32 = 4;
 pub const DOORBELL_LEAF: u32 = 0x40006402;
 pub const REGION_PAGES: usize = PRIVATE_ETHERNET as usize
     + (SECOND_SERVICE && !PAIR_COPY) as usize + LOOPBACK_SERVICE as usize;
-pub const REGION_BASE: usize = BASE + MAILBOX_COUNT * 4096;
+pub const REGION_BASE: usize = BASE + Direction::SocketCall.index() * 4096;
 pub const MAILBOX_END: usize = REGION_BASE + REGION_PAGES * 4096;
-pub const TEST_REPORT: usize = if CORE_THREADS > 1 { 0x1d0000 } else { MAILBOX_END };
+pub const TEST_REPORT: usize = MAILBOX_END;
 pub const MAC_BYTES: usize = 6;
 const ETHERNET_HEADER: usize = 2 * MAC_BYTES + 2;
 pub const FRAME_CAPACITY: usize = 2048;
@@ -504,45 +460,18 @@ pub fn primary_socket_capacity(roles: &[Role]) -> usize {
 
 #[test]
 fn private_mailboxes_leave_space_for_report_and_dma() {
-    if CORE_THREADS > 1 { return; }
-    for endpoints in THREAD_SLOTS..=u64::BITS as usize {
-        for controls in 0..=3 {
-            let bytes = (6 + 2 * endpoints + controls) * 4096;
-            let base = mailbox_base(bytes);
-            let end = base + bytes;
-            let dma = dma_base(end);
-            let floor = 0x128000 - controls.saturating_sub(2) * 4096 - endpoints.saturating_sub(63) * 8192;
-            assert!(base >= floor && end + 4096 <= dma);
-            assert!(dma + 0x11000 <= 0x1c0000);
-            if dma == LAST_DMA_BASE {
-                // Once DMA is at its limit, leave every unused page below
-                // the mailboxes available for the service image.
-                assert_eq!(end + 4096, dma);
-            }
-        }
-    }
+    assert_eq!(REGION_BASE, Direction::WebResponse.address() + 4096);
+    assert!(TEST_REPORT + 4096 <= DMA_BASE);
+    assert!(DMA_BASE + DMA_BYTES <= 0x1c0000);
 }
 
 #[test]
 fn expanded_mailboxes_never_cover_grants_or_the_driver_stack() {
-    if CORE_THREADS > 1 { return; }
-    for controls in 0..=3 {
-        let pages = (GRANT_START - MAILBOX_FLOOR) / 4096;
-        for endpoints in 65..=(pages - controls - 7) / 2 {
-            let bytes = (6 + 2 * endpoints + controls) * 4096;
-            let base = mailbox_base(bytes);
-            let report = base + bytes;
-            assert!(base >= MAILBOX_FLOOR && report + 4096 <= GRANT_START);
-            let dma = dma_base(report);
-            if IMAGE_RESERVE + bytes + 4096 <= LAST_DMA_BASE {
-                assert_eq!(dma, LAST_DMA_BASE);
-                assert_eq!(report + 4096, dma);
-            } else {
-                assert_eq!(dma, KERNEL_INDEX_BASE);
-            }
-            assert!(dma + DMA_BYTES <= (2 << 20) - 32 * 1024);
-        }
-    }
+    assert_eq!(Direction::SocketCall.address(), SOCKET_BASE);
+    let bytes = SOCKET_ENDPOINTS * 4096;
+    assert_eq!(Direction::SocketReturn.address(), SOCKET_BASE + bytes);
+    assert!(SOCKET_BASE + 2 * bytes <= 0x400000);
+    assert!(SOCKET_BASE >= KERNEL_INDEX_BASE && SOCKET_BASE >= DMA_BASE + DMA_BYTES);
 }
 
 #[test]
@@ -586,15 +515,7 @@ fn exec_thread_mailboxes_fit_the_image_and_do_not_overlap_other_processes() {
         assert!(!THREAD_POOL_ENDPOINTS[..i].contains(&endpoint));
     }
     assert!(MAILBOX_END <= DMA_BASE); // DMA region in guest_layout.ld
-    // Large peer profiles move the DMA pool with the end of the mailboxes.
-    // The prefork layout places the diagnostic page above the complete pool.
-    assert!(MAILBOX_END <= TEST_REPORT);
-    if CORE_THREADS > 1 {
-        assert_eq!(TEST_REPORT, 0x1d0000);
-        assert!(DMA_BASE + 0x11000 <= TEST_REPORT);
-    } else {
-        assert!(TEST_REPORT + 4096 <= DMA_BASE);
-    }
+    assert!(MAILBOX_END <= TEST_REPORT && TEST_REPORT + 4096 <= DMA_BASE);
 }
 
 #[derive(Clone, Copy)]
@@ -611,7 +532,7 @@ pub enum Direction {
 // Each physical mailbox in a bank occupies one aligned EPT page. A
 // monitor-written request is the only direction without a guest writer.
 const _: () = {
-    assert!(BASE % 4096 == 0 && REGION_BASE == BASE + MAILBOX_COUNT * 4096);
+    assert!(BASE % 4096 == 0 && REGION_BASE == BASE + Direction::SocketCall.index() * 4096);
     assert!(core::mem::align_of::<Page>() == 4096);
     let mut assigned = [false; MAILBOX_COUNT];
     let mut i = 0;
@@ -648,7 +569,11 @@ impl Direction {
         Self::SocketReturn,
     ];
     pub const fn address(self) -> usize {
-        BASE + self.index() * 4096
+        match self {
+            Self::SocketCall => SOCKET_BASE,
+            Self::SocketReturn => SOCKET_BASE + SOCKET_ENDPOINTS * 4096,
+            _ => BASE + self.index() * 4096,
+        }
     }
     pub const fn index(self) -> usize {
         match self {
