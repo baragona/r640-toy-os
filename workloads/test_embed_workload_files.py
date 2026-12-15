@@ -28,7 +28,7 @@ class LaunchPacket(unittest.TestCase):
     def test_launch_strings_include_terminators_and_separate_exec_filename(self):
         for primary in (True, False):
             overhead = len(b"tool\0K=\0") + (0 if primary else len(b"/bin/tool\0"))
-            value = "K=" + "x" * (24 * 1024 - overhead)
+            value = "K=" + "x" * (64 * 1024 - overhead)
             self.package(["tool"], [value], primary=primary)
             with self.assertRaises(subprocess.CalledProcessError) as error:
                 self.package(["tool"], [value + "x"], primary=primary)
@@ -38,7 +38,7 @@ class LaunchPacket(unittest.TestCase):
         args = ["tool"] + ["arg"] * 459
         env = [f"K{i}=x" for i in range(19)]
         self.assertIn(b"pub const ARGS", self.package(args, env, primary=True))
-        for invalid in (args + ["extra"], ["tool", "x" * (24 * 1024)]):
+        for invalid in (args + ["extra"], ["tool", "x" * (64 * 1024)]):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.package(invalid, env, primary=True)
 

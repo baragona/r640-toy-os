@@ -345,8 +345,10 @@ pub const LINUX_USER_START: usize = if shim_syscalls::WORKER_POOL_512 || shim_sy
 const _: () = assert!(LINUX_USER_START <= super::channel::BASE);
 // The initial stack grows down within the private low bank. Keep the
 // grant window and a guard page below even the largest requested stack.
+// The default reserves 16 pages for strings plus the original 26 pages for
+// the launch header, fixed ELF page and downward-growing runtime stack.
 pub(super) const LINUX_STACK_BYTES: usize = super::channel::budget(
-    option_env!("INITIAL_STACK_PAGES"), 32, STACK_TOP / PAGE,
+    option_env!("INITIAL_STACK_PAGES"), 42, STACK_TOP / PAGE,
 ) * PAGE;
 const _: () = assert!(LINUX_STACK_BYTES >= 128 * 1024 &&
     STACK_TOP - LINUX_STACK_BYTES >= super::resource_manager_calls::PAGE_WINDOW

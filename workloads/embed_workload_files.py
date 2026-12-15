@@ -19,7 +19,7 @@ environment = []
 # Launch packet limits shared with linux_compat/boot.rs. The monitor
 # owns the auxiliary vector and reserves space for it separately.
 EXEC_POINTERS = 479
-STRING_BYTES = 24 * 1024
+STRING_BYTES = 64 * 1024
 image_request = os.environ.get("IMAGE_LAUNCH_REQUEST")
 
 def needs_interpreter(path):

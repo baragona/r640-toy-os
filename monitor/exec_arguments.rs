@@ -378,6 +378,26 @@ fn exec_installs_long_vectors_on_the_child_stack_without_packet_count_limits() {
 }
 
 #[test]
+fn exec_copies_a_large_single_argument_across_pages() {
+    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static SOURCE: Ram = Ram::with_linux_pages(&HIGH);
+    static CHILD: Ram = Ram::new();
+    super::memory::Ept::new().init(&SOURCE, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let base = boot::INITIAL_SP;
+    let arg = base + 4096;
+    assert!(SOURCE.write(base + 16, b"/tool\0"));
+    let mut script = vec![b'x'; 56 * 1024];
+    script.push(0);
+    assert!(SOURCE.write(base, &arg.to_ne_bytes()));
+    assert!(SOURCE.write(base + 8, &[0; 8]));
+    assert!(SOURCE.write(arg, &script));
+    prepare(&SOURCE, &CHILD, b"/tool", base + 16, [base, 0], 1).unwrap();
+    let mut copied = vec![0; script.len()];
+    assert!(CHILD.read(STRINGS, &mut copied));
+    assert_eq!(copied, script);
+}
+
+#[test]
 fn launch_strings_end_before_the_fixed_elf_page() {
     static DEST: Ram = Ram::new();
     let mut args = Arguments::new();

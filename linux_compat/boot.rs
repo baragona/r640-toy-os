@@ -10,7 +10,7 @@ pub const EXEC: u64 = 4;
 // argv and envp share 479 slots. Adding auxiliary entries grows the
 // header downwards without reducing the pointer or string budgets.
 pub const EXEC_POINTERS: usize = 479;
-const STRING_BYTES: usize = 24 * 1024;
+const STRING_BYTES: usize = 64 * 1024;
 pub const STACK_FIXED_WORDS: usize = 3 + 15 * 2;
 pub const SEED_WORDS: usize = 2;
 pub const STRING_OFFSET: usize =
@@ -43,7 +43,7 @@ impl Default for Boot {
 
 // Leave the final low-memory page available for a fixed ELF program header.
 pub const INITIAL_STACK_END: usize = 0x1f_f000;
-// The header precedes six pages of argument and environment strings.
+// The header precedes sixteen pages of argument and environment strings.
 pub const LAUNCH_BYTES: usize = STRING_OFFSET + STRING_BYTES;
 pub const INITIAL_SP: usize = INITIAL_STACK_END - LAUNCH_BYTES;
 const _: () = assert!(INITIAL_SP % 16 == 0);
