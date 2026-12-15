@@ -1491,7 +1491,10 @@ impl Files {
         if self.temporary[i].fifo.is_some() { return -29; }
         self.temporary[i].allocate(&mut self.blocks, offset as usize, length as usize).err().unwrap_or(0)
     }
-    pub fn next_request(&mut self, slot: usize) { self.blocks.received_next(slot); }
+    pub fn next_request(&mut self, slot: usize, wall_ms: u64) {
+        self.blocks.received_next(slot);
+        self.blocks.sample_clock(wall_ms);
+    }
     pub fn map_file(&mut self, slot: usize, fd: u64, len: usize, prot: u64, pinned: impl Fn(usize) -> bool) -> i64 {
         let handle = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
         let Node::Temporary(index) = handle.node else { return -19 };

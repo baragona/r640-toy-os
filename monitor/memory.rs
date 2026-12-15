@@ -165,6 +165,10 @@ impl MailboxBank {
     }
 
     pub fn advance_clocks(&self, ms: u64) {
+        // Reuse the vDSO sample. No timestamp work on the syscall path.
+        if let Some(endpoint) = self.socket_endpoint(0) {
+            endpoint.socket_control().realtime_ms.store(CLOCK.realtime_ms.load(Relaxed), Relaxed);
+        }
         let mut slots = self.clock_slots.load(core::sync::atomic::Ordering::Acquire);
         while slots != 0 {
             let slot = slots.trailing_zeros() as usize;

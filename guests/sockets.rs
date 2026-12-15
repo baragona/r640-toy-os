@@ -850,7 +850,8 @@ impl<'a> Sockets<'a> {
             if Link::socket_endpoint(self.slot).call_cancelled() {
                 return self.reject(4);
             }
-            self.files.next_request(self.slot);
+            let wall_ms = Link::socket_endpoint(0).socket_control().realtime_ms.load(Relaxed);
+            self.files.next_request(self.slot, wall_ms);
             self.call_len = n;
             self.sync_process_descriptors()?;
         }

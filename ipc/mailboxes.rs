@@ -906,6 +906,7 @@ pub struct Page {
     // pages use the same storage for a length-prefixed working directory.
     stream_tail: [AtomicU8; TAIL_BYTES],
     pub mapped_files: [AtomicU16; FILE_REFS],
+    pub realtime_ms: AtomicU64, // Service wall clock, published on endpoint zero.
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
 const _: () = assert!(core::mem::size_of::<Page>() == 4096);
@@ -951,6 +952,7 @@ impl Page {
             packages: PackageSlots::new(),
             stream_flags: AtomicU8::new(0),
             extra_streams: [const { local_stream::RingCursors::new() }; local_stream::EXTRA_LANES],
+            realtime_ms: AtomicU64::new(0),
             monotonic_ms: AtomicU64::new(0),
         }
     }

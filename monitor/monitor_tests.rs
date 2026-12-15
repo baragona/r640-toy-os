@@ -1294,11 +1294,17 @@ fn peer_kernel_writable_segments_have_private_backing() {
     assert!(!core::ptr::eq(first.peer, second.peer));
     let before = second.socket_control().monotonic_ms.load(core::sync::atomic::Ordering::Relaxed);
     PEER.mailboxes().set_clock(0, true);
+    let wall = &second.socket_control().realtime_ms;
+    wall.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     MAIN.mailboxes().advance_clocks(100);
+    assert_eq!(wall.load(core::sync::atomic::Ordering::Relaxed), u64::MAX);
     assert_eq!(second.socket_control().monotonic_ms.load(core::sync::atomic::Ordering::Relaxed), before);
     PEER.mailboxes().advance_clocks(101);
     PEER.mailboxes().set_clock(0, false);
+    wall.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     PEER.mailboxes().advance_clocks(102);
+    // File timestamps update even when nobody waits on a socket timer.
+    assert_ne!(wall.load(core::sync::atomic::Ordering::Relaxed), u64::MAX);
     assert_eq!(second.socket_control().monotonic_ms.load(core::sync::atomic::Ordering::Relaxed), 101);
     let mut process = linux_syscalls::Process::with_mailboxes(0, PEER.mailboxes());
     let mut registers = [0; 15];

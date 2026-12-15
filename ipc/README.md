@@ -104,6 +104,15 @@ The lane implementation supports multiple readers. Local streams use one
 reader per direction. Dynamic region membership, shared parking, device
 grants and migration of service RPC and NIC queues are future work.
 
+### File timestamps
+
+The monitor copies the vDSO wall clock into endpoint zero of each service
+bank when it advances timers. Services see millisecond wall time even
+without a pending poll. A service samples it on request receipt and uses
+a local nanosecond counter to distinguish edits in the same tick. This
+metadata is advisory. A missing wall clock leaves only the local counter.
+Timeouts continue to use the separate monotonic clock.
+
 ### Host checks
 
 From `ipc/checks` inside the build container, run

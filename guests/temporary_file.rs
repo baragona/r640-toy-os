@@ -41,15 +41,20 @@ pub struct Blocks<const N: usize> {
     released: usize,
     unused: usize,
     available: usize,
-    modification_clock: i64,
+    modification_ns: u64,
 }
 impl<const N: usize> Blocks<N> {
     pub fn new(data: super::FileBacking<Storage<N>>) -> Self {
         let reserved = Self::RESERVED;
-        Self { data, modification_clock: 0, pending: [const { 0..0 }; PENDING],
+        Self { data, modification_ns: 0, pending: [const { 0..0 }; PENDING],
             released: NONE, unused: reserved, available: N - reserved }
     }
     const RESERVED: usize = if BLOCK == 4096 && N > FILE_PAGES { FILE_PAGES } else { 0 };
+    pub fn sample_clock(&mut self, wall_ms: u64) {
+        if let Some(ns) = wall_ms.checked_mul(1_000_000) {
+            self.modification_ns = self.modification_ns.max(ns);
+        }
+    }
     pub fn received_next(&mut self, slot: usize) {
         if let Some(range) = self.pending.get_mut(slot) { *range = 0..0; }
     }
@@ -136,14 +141,15 @@ impl TemporaryFile {
         Ok(())
     }
     pub fn unlink(&mut self) { self.deleted = true; }
-    // The service has no wall clock. Use distinct logical seconds so even
-    // clients that compare only whole seconds notice same-size edits.
+    // Keep successive edits distinct within one coarse clock tick. An
+    // explicit utimensat on this file must not advance other files' clocks.
     fn touch<const N: usize>(&mut self, pool: &mut Blocks<N>) {
-        pool.modification_clock = pool.modification_clock.wrapping_add(1);
-        if self.modified == [pool.modification_clock, 0] {
-            pool.modification_clock = pool.modification_clock.wrapping_add(1);
+        let stamp = |ns: u64| [(ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64];
+        if self.modified == stamp(pool.modification_ns) {
+            pool.modification_ns = pool.modification_ns.saturating_add(1);
         }
-        self.modified = [pool.modification_clock, 0];
+        self.modified = stamp(pool.modification_ns);
+        pool.modification_ns = pool.modification_ns.saturating_add(1);
     }
     pub fn clear_contents<const N: usize>(&mut self, pool: &mut Blocks<N>) {
         self.release_from(pool, 0);
@@ -455,6 +461,22 @@ fn read_cursor_handles_backward_seeks_and_sparse_insertion() {
         assert_eq!(byte, [i as u8 + 1]);
         assert_eq!(pool.data.links[file.cursor].logical.load(Relaxed), i);
     }
+}
+
+#[test]
+fn mtime_tracks_wall_clock_without_losing_same_tick_edits() {
+    let mut blocks = Blocks::<1>::new(Box::new(Storage::empty()));
+    let mut file = TemporaryFile::empty();
+    blocks.sample_clock(1_800_000_000_123);
+    file.write(&mut blocks, 0, b"a").unwrap();
+    assert_eq!(file.modified, [1_800_000_000, 123_000_000]);
+    blocks.sample_clock(1_800_000_000_123);
+    file.write(&mut blocks, 0, b"b").unwrap();
+    assert_eq!(file.modified, [1_800_000_000, 123_000_001]);
+    blocks.sample_clock(u64::MAX);
+    blocks.sample_clock(1_800_000_001_000);
+    file.write(&mut blocks, 0, b"c").unwrap();
+    assert_eq!(file.modified, [1_800_000_001, 0]);
 }
 
 #[test]
