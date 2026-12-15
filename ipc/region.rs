@@ -76,10 +76,12 @@ impl<const N: usize> super::lane::Producer<'_, N> {
         let lane = Self { bytes: self.bytes, head: self.head, readers: active };
         // Membership only shrinks. Retry with fresh cursors if a reader
         // departed during staging, unless the writer or last reader left.
-        if let Some(n) = lane.write_checked(src, || control.snapshot() == state)? {
-            return Ok(Some(n));
-        }
+        let result = lane.write_checked(src, || control.snapshot() == state);
+        if let Ok(Some(_)) = result { return result; }
+        // A cursor may already be retired by the time space() samples it.
+        // Only report a malformed cursor against the same membership.
         let current = control.snapshot();
+        if current == state { return result; }
         Ok((!current.closed() && current.members & 1 != 0).then_some(0))
     }
 }
@@ -97,8 +99,9 @@ fn broadcast_detaches_only_departed_readers() {
     cursors[0].store(3, Relaxed);
     cursors[2].store(1, Relaxed);
     assert_eq!(tx.broadcast(&control, b"x"), Ok(Some(0)));
-    control.depart(2);
     cursors[1].store(u32::MAX, Relaxed);
+    assert_eq!(tx.broadcast(&control, b"x"), Err(super::lane::InvalidCursor));
+    control.depart(2);
     assert_eq!(tx.broadcast(&control, b"xy"), Ok(Some(1)));
     assert_eq!(bytes.each_ref().map(|b| b.load(Relaxed)), *b"xbc");
     control.depart(0);

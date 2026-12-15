@@ -235,3 +235,32 @@ fn notification_racing_park_publishes_data_without_disturbing_neighbors() {
         assert_eq!(state.0.sleeping(1), 1);
     });
 }
+
+#[test]
+fn a_retired_cursor_cannot_poison_a_surviving_broadcast() {
+    use loom::sync::atomic::Ordering::Release;
+    loom::model(|| {
+        let pair = Arc::new((region::Control::new(0b111), AtomicU32::new(0)));
+        let retired = pair.clone();
+        let exit = thread::spawn(move || {
+            retired.0.depart(1);
+            // Observing this cursor also makes the departure visible.
+            retired.1.store(u32::MAX - 1, Release);
+        });
+        let bytes = [AtomicU8::new(0)];
+        let head = AtomicU32::new(0);
+        let survivor = AtomicU32::new(0);
+        let tx = lane::Producer { bytes: &bytes, head: &head, readers: [&pair.1, &survivor] };
+        let sent = tx.broadcast(&pair.0, &[42]).unwrap();
+        exit.join().unwrap();
+        if sent == Some(0) {
+            assert_eq!(tx.broadcast(&pair.0, &[42]), Ok(Some(1)));
+        } else {
+            assert_eq!(sent, Some(1));
+        }
+        let rx = lane::Consumer { bytes: &bytes, head: &head, cursor: &survivor };
+        let mut out = [0];
+        assert_eq!(rx.receive_broadcast(&pair.0, 2, &mut out), Ok(Some(1)));
+        assert_eq!(out, [42]);
+    });
+}
