@@ -787,7 +787,7 @@ pub const LOCAL_ENTRY: bool = matches!(option_env!("LOCAL_SYSCALL_ENTRY"), Some(
 // This low ELF window never includes supervisor stacks, IPC or MMIO.
 // Absent and read-only pages fault under CR0.WP during copy-out.
 pub const COPY_START: usize = if PREFORK_MIB >= 512 { SIGNAL_ACTIONS + 4096 } else { 0x100000 };
-pub const COPY_END: usize = 0x125000;
+pub const COPY_END: usize = 0x11d000;
 pub fn low_output(addr: usize, len: usize) -> bool {
     addr >= COPY_START && addr.checked_add(len).is_some_and(|end| end <= COPY_END)
 }
@@ -804,6 +804,10 @@ pub fn copy_fixup(rip: usize, fault: usize, dst: usize) -> Option<usize> {
 #[test]
 fn copy_fault_requires_exact_instruction_and_destination() {
     let pc = SHIM_ENTRY + 448;
+    if COPY_START >= COPY_END {
+        assert_eq!(copy_fixup(pc, COPY_START, COPY_START), None);
+        return;
+    }
     assert_eq!(copy_fixup(pc, COPY_START, COPY_START), Some(pc + 8));
     for addr in [0, COPY_START - 1, COPY_END, usize::MAX] {
         assert_eq!(copy_fixup(pc, addr, addr), None);

@@ -28,7 +28,11 @@ const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD && EXEC_THREADS == 6);
 const GRANT_START: usize = 0x1c0000;
 pub const DMA_BYTES: usize = 17 * 4096;
 const LAST_DMA_BASE: usize = GRANT_START - DMA_BYTES;
-const MAILBOX_FLOOR: usize = 0x125000;
+// Keep the old private image allowance when DMA fits below grants.
+// Larger mailbox banks use the separate driver window and may consume
+// eight more pages. The linker checks the actual service image size.
+const IMAGE_RESERVE: usize = 0x125000;
+const MAILBOX_FLOOR: usize = 0x11d000;
 const fn dma_base(end: usize) -> usize {
     if end <= 0x180000 { return 0x180000; }
     if end < 0x1a0000 || CORE_THREADS > 1 { return end.next_multiple_of(0x10000); }
@@ -45,7 +49,7 @@ const fn mailbox_base(bytes: usize) -> usize {
     if before_dma >= 0x130000 { return before_dma; }
     // Expanded private images leave the usual database area to IPC.
     if bytes > 0x19f000 - 0x130000 {
-        let limit = if MAILBOX_FLOOR + bytes + 4096 <= LAST_DMA_BASE {
+        let limit = if IMAGE_RESERVE + bytes + 4096 <= LAST_DMA_BASE {
             LAST_DMA_BASE
         } else { GRANT_START };
         let start = limit - 4096 - bytes;
@@ -536,7 +540,7 @@ fn expanded_mailboxes_never_cover_grants_or_the_driver_stack() {
             let report = base + bytes;
             assert!(base >= MAILBOX_FLOOR && report + 4096 <= GRANT_START);
             let dma = dma_base(report);
-            if MAILBOX_FLOOR + bytes + 4096 <= LAST_DMA_BASE {
+            if IMAGE_RESERVE + bytes + 4096 <= LAST_DMA_BASE {
                 assert_eq!(dma, LAST_DMA_BASE);
                 assert_eq!(report + 4096, dma);
             } else {

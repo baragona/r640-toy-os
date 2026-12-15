@@ -22,7 +22,7 @@ _start:
  jne bad
  dec %ebp
  jne 1b
- mov $0x120000,%edi
+ mov $0x118000,%edi
  mov $63,%eax
  syscall
  cmp $-14,%rax

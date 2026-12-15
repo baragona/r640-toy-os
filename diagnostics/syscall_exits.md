@@ -312,7 +312,7 @@ a waiter and waker from both missing each other. A collision or stale nonzero
 hint sends the wake through the normal syscall path.
 
 Use [local_entry.S](local_entry.S) as a static x86-64 ELF at 0x100000 with
-separate code pages and no mapping at 0x120000. Run the same binary in both
+separate code pages and no mapping at 0x118000. Run the same binary in both
 builds. Each process checks 1,000 getpid, private wake and uname results,
 then expects EFAULT for an unmapped uname buffer. Require a serial exit
 status of zero before interpreting the counters. Status 77 means a check failed.
