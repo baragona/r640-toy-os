@@ -7,11 +7,10 @@ pub(super) const START: usize = 1 << 39;
 pub(super) const HIDDEN: u8 = 32;
 // Each independent commitment needs one run, regardless of byte size.
 // This metadata budget never increases the process's physical heap grant.
-const RUNS: usize = super::super::channel::budget(option_env!("SPARSE_RUNS"), 128, 512);
-// Allow one leaf table per independent commitment in a single 1 GiB
-// window, plus its two ancestors. Keep the previous floor for small
-// profiles. Table frames still come out of the process heap grant.
-const TABLES: usize = if RUNS + 2 > 64 { RUNS + 2 } else { 64 };
+const RUNS: usize = super::super::channel::budget(option_env!("SPARSE_RUNS"), 128, 2048);
+// A 1 GiB window needs at most 512 leaf tables and two ancestors.
+// Keep the existing frame budget even when tracking more runs within it.
+const TABLES: usize = match RUNS + 2 { 0..64 => 64, 515.. => 514, n => n };
 const ENOMEM: i32 = 12;
 // The low permission bits stay clear so the backing frame is never a user alias.
 const STAGING: u8 = HIDDEN | (3 << 6);
