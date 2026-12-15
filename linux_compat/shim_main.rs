@@ -2,7 +2,22 @@
 #![no_std]
 mod boot;
 mod shim_syscalls;
-core::arch::global_asm!(include_str!("shim_entry.S"), load_base = const shim_syscalls::SHIM_ENTRY, signal_actions = const shim_syscalls::SIGNAL_ACTIONS, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, options(att_syntax));
+use shim_syscalls::futex_queue;
+core::arch::global_asm!(
+    include_str!("shim_entry.S"),
+    local = const shim_syscalls::LOCAL_ENTRY as usize,
+    stack_start = const boot::STACK_COPY_START,
+    stack_end = const boot::INITIAL_STACK_END,
+    hints = const shim_syscalls::FUTEX_HINTS,
+    word_shift = const futex_queue::WORD_SHIFT,
+    page_delta = const futex_queue::PAGE_SHIFT - futex_queue::WORD_SHIFT,
+    bucket_mask = const futex_queue::BUCKETS - 1,
+    load_base = const shim_syscalls::SHIM_ENTRY,
+    signal_actions = const shim_syscalls::SIGNAL_ACTIONS,
+    user_sp = const boot::INITIAL_SP,
+    first_table = const paging::FIRST_USER_TABLE,
+    options(att_syntax)
+);
 
 mod paging;
 mod stack;
@@ -64,14 +79,14 @@ fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
         let mut result = 0u64;
         // SAFETY: both non-null spans are private user stack memory for
         // the life of this image. Snapshot before writing an aliased output.
-        unsafe {
+        user_access(|| unsafe {
             if input != 0 {
                 core::arch::asm!("mov {}, [{}]", out(reg) result, in(reg) input, options(nostack, preserves_flags));
             }
             if output != 0 {
                 core::arch::asm!("mov [{}], {}", in(reg) output, in(reg) old, options(nostack, preserves_flags));
             }
-        }
+        });
         return Some(result);
     }
     monitor_copy_request(input, output, old, shim_syscalls::CopyOp::ExchangeWord)
@@ -94,14 +109,32 @@ fn clock_sample(source: u32) -> (u64, u32) {
         // The monitor publishes each field atomically and never unmaps it
         // while the shim runs. No address comes from the caller.
         let page = unsafe { &*(shim_syscalls::CLOCK_PAGE as *const shim_syscalls::ClockPage) };
-        return page.sample(source);
+        return user_access(|| page.sample(source));
     }
     // Only thread CPU time needs the scheduler's accounting.
     let tick = core::arch::x86_64::__cpuid_count(shim_syscalls::CLOCK_SAMPLE, source);
     (u64::from(tick.edx) << 32 | u64::from(tick.eax), tick.ebx)
 }
 
+// Only infallible accesses to pinned mappings use this window.
+fn user_access<T>(access: impl FnOnce() -> T) -> T {
+    if !shim_syscalls::LOCAL_ENTRY { return access(); }
+    // SAFETY: the local entry contract requires SMAP and CPL0.
+    unsafe { core::arch::asm!("stac", options(nostack)); }
+    let value = access();
+    // SAFETY: close the same AC window before returning to the dispatcher.
+    unsafe { core::arch::asm!("clac", options(nostack)); }
+    value
+}
+
 fn copy_to_user(dst: u64, bytes: &[u8]) -> bool {
+    if shim_syscalls::LOCAL_ENTRY && (shim_syscalls::low_output(dst as usize, bytes.len())
+        || boot::stack_buffer(dst, bytes.len())) {
+        unsafe extern "C" { fn copy_output(dst: u64, src: *const u8, len: usize) -> bool; }
+        // SAFETY: bounded user-only destination, pinned source for this call.
+        // The monitor redirects faults at copy_store to copy_failed.
+        return unsafe { copy_output(dst, bytes.as_ptr(), bytes.len()) };
+    }
     if boot::stack_buffer(dst, bytes.len()) {
         // SAFETY: the entire destination is permanently writable, disjoint
         // from the shim stack. Entry clears DF. Form no user references.
@@ -114,3 +147,15 @@ fn copy_to_user(dst: u64, bytes: &[u8]) -> bool {
     }
     monitor_copy_request(dst, bytes.as_ptr() as u64, bytes.len() as u64, shim_syscalls::CopyOp::Output).is_some()
 }
+
+#[no_mangle]
+static shim_local_bitmap: [u64; 8] = {
+    let mut map = [0; 8];
+    let mut i = 0;
+    while i < shim_syscalls::LOCAL_NUMBERS.len() {
+        let n = shim_syscalls::LOCAL_NUMBERS[i] as usize;
+        map[n / 64] |= 1 << (n % 64);
+        i += 1;
+    }
+    map
+};

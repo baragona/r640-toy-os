@@ -29,9 +29,8 @@ impl Wait {
     }
 }
 
-// Registration and wake run under the same thread-group lock. The bitmap
-// can prove absence only inside that critical section. It is never a hint
-// for bypassing synchronization between a guest and the monitor.
+// The bitmap is private to the group lock. Threads::call publishes a
+// conservative byte per bucket before sampling the user word.
 pub struct FutexQueue<const N: usize> {
     order: [(u8, u8); N],
     len: usize,
@@ -39,8 +38,11 @@ pub struct FutexQueue<const N: usize> {
     last_wake: usize,
 }
 
-fn bucket(addr: usize) -> u8 {
-    (((addr >> 2) ^ (addr >> 12)) & 63) as u8
+pub const WORD_SHIFT: usize = 2;
+pub const PAGE_SHIFT: usize = 12;
+pub const BUCKETS: usize = u64::BITS as usize;
+pub fn bucket(addr: usize) -> u8 {
+    (((addr >> WORD_SHIFT) ^ (addr >> PAGE_SHIFT)) & (BUCKETS - 1)) as u8
 }
 
 impl<const N: usize> FutexQueue<N> {
@@ -80,6 +82,8 @@ impl<const N: usize> FutexQueue<N> {
         self.order[self.len - 1] = (slot as u8, key);
         self.buckets |= 1 << key;
     }
+
+    pub fn occupied(&self, key: u8) -> bool { self.buckets & (1 << key) != 0 }
 
     // Valid until the next wake under the same group lock. Logical slots
     // map directly to queue entries only for dedicated thread contexts.

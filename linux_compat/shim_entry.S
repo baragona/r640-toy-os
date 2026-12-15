@@ -16,7 +16,13 @@ shim_start:
     mov ${signal_actions}, %edx
     mov %r12, %rcx
     xor %r12d, %r12d
+    .if {local}
+    stac /* initial_stack writes the validated user launch buffer */
+    .endif
     call initial_stack
+    .if {local}
+    clac
+    .endif
     test %rax, %rax
     jz .Linvalid
     mov %rax, %rdi
@@ -42,6 +48,68 @@ shim_start:
 .org 128
 .global shim_syscall_entry
 shim_syscall_entry:
+    jmp .Lsave
+.org 144
+.global shim_forward
+shim_forward:
+    cpuid
+    ud2
+.org 160
+.global shim_lstar
+shim_lstar:
+    cmp $202, %rax
+    je .Lwake
+    cmp $512, %rax
+    jae shim_forward
+    btq %rax, shim_local_bitmap(%rip)
+    jnc shim_forward
+.Lframe:
+    /* No use of the user stack or user GS. TR indexes the fixed GDT.
+     * TSS bases fit in 16 bits. CR2 is saved across VM exits and is
+     * scratch until we have a stack (all these reads are pinned). */
+    mov %rax, %cr2
+    xor %eax, %eax
+    str %ax
+    movzwq 0x4002(%rax), %rax
+    mov 4(%rax), %rax
+    xchg %rsp, %rax
+    pushq $27
+    push %rax
+    push %r11
+    pushq $35
+    sub $2, %rcx
+    push %rcx
+    mov %cr2, %rax
+    cmp $202, %rax
+    jne .Lsave
+    xor %eax, %eax
+    jmp .Lreturn
+
+.Lwake:
+    /* Only FUTEX_WAKE_PRIVATE on permanently readable stack words.
+     * Pair with the registration fence before the expected-value read. */
+    cmp $129, %rsi
+    jne shim_forward
+    test $3, %dil
+    jne shim_forward
+    cmp ${stack_start}, %rdi
+    jb shim_forward
+    cmp ${stack_end}, %rdi
+    jae shim_forward
+    mov %rcx, %cr2
+    mov %rdi, %rax
+    shr ${word_shift}, %rax
+    mov %rax, %rcx
+    shr ${page_delta}, %rcx
+    xor %ecx, %eax
+    and ${bucket_mask}, %eax
+    mfence
+    cmpb $0, {hints}(%rax)
+    mov %cr2, %rcx
+    mov $202, %eax
+    jne shim_forward
+    jmp .Lframe
+.Lsave:
     /* Preserve syscall arguments across the SysV Rust call. Hardware pushed
      * five words on the aligned RSP0 stack, so one more word aligns CALL. */
     push %rdi
@@ -64,6 +132,7 @@ shim_syscall_entry:
     pop %rdx
     pop %rsi
     pop %rdi
+.Lreturn:
     mov (%rsp), %rcx
     add $2, %rcx
     mov %rcx, (%rsp)
@@ -79,4 +148,24 @@ monitor_copy:
     mov %ecx, %eax
     cpuid
     pop %rbx
+    ret
+
+/* SysV (dst, src, len). Both exits clear AC before returning to Rust. */
+.org 440
+.global copy_output
+copy_output:
+    mov %rdx, %rcx
+    stac
+.org 448, 0x90
+.global copy_store
+copy_store:
+    rep movsb
+    mov $1, %al
+    clac
+    ret
+.org 456
+.global copy_failed
+copy_failed:
+    clac
+    xor %eax, %eax
     ret

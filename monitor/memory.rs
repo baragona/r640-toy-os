@@ -328,7 +328,9 @@ fn context_count(role: Role, ram: &Ram) -> usize {
 // Large process page tables and shim stacks can extend past the native
 // guest entry point. Keep the whole prefix supervisor-only for Linux.
 pub const LINUX_USER_START: usize = if shim_syscalls::PREFORK_MIB >= 512 { SIGNAL_ACTIONS + PAGE } else { ENTRY };
-const _: () = assert!(LINUX_USER_START <= super::channel::BASE);
+const _: () = assert!(LINUX_USER_START == shim_syscalls::COPY_START
+    && LINUX_USER_START < shim_syscalls::COPY_END && shim_syscalls::COPY_END <= super::channel::BASE
+    && GDT == 0x4000 && TSS + PAGE <= 1 << 16);
 // The initial stack grows down within the private low bank. Keep the
 // grant window and a guard page below even the largest requested stack.
 // The default reserves 16 pages for strings plus the original 26 pages for

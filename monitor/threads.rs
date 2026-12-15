@@ -991,12 +991,23 @@ impl Threads {
                 0
             }
             202 => {
+                let key = futex_queue::bucket(a as usize);
+                let hint = super::shim_syscalls::FUTEX_HINTS + usize::from(key);
+                // Group lock serializes writers. A stale one only forces an exit.
+                if super::shim_syscalls::LOCAL_ENTRY {
+                    ram.write(hint, &[1]).then_some(())?;
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                }
                 let request = super::shim_syscalls::futex_request([a, b, c, d, 0, f],
                     |ptr, len| ram.user_range(ptr, len, false), |ptr, bytes| ram.copy_in(ptr, bytes), millis)?;
-                match request {
+                let result = match request {
                     Err(errno) => errno as u64,
                     Ok(op) => self.futexes.apply(self.active, a as usize, op, &mut self.slots, |t| &mut t.wait)?,
+                };
+                if super::shim_syscalls::LOCAL_ENTRY && !self.futexes.occupied(key) {
+                    ram.write(hint, &[0]).then_some(())?;
                 }
+                result
             }
             60 if self.slots.iter().filter(|t| t.id != 0).count() > 1 => {
                 let clear = read64(ram, ram.clear_tid_slot(self.active)) as usize;
@@ -1833,4 +1844,38 @@ fn worker_onstack_selects_registered_stack_and_checks_frame_bounds() {
     let mut restored = [0; 8];
     assert!(RAM.read(end - 8, &mut restored));
     assert_eq!(restored, entry);
+}
+
+#[test]
+fn private_futex_hint_survives_a_colliding_wake() {
+    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    super::memory::Ept::new().init(&RAM, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let mut group = Threads::new();
+    let addr = super::memory::boot::STACK_COPY_START;
+    let collision = addr + 256;
+    assert_eq!(futex_queue::bucket(addr), futex_queue::bucket(collision));
+    let hint = super::shim_syscalls::FUTEX_HINTS + usize::from(futex_queue::bucket(addr));
+    let published = || {
+        let mut byte = [0];
+        assert!(RAM.read(hint, &mut byte));
+        byte[0]
+    };
+    assert!(RAM.write(addr, &0u32.to_ne_bytes()));
+    let mut regs = Registers::new();
+    regs.gpr[0] = 202;
+    regs.gpr[5] = addr as u64;
+    regs.gpr[4] = 128;
+    assert_eq!(group.call(&RAM, &mut regs), Some(0));
+    assert!(group.futex_waiting(0));
+    let expected = u8::from(super::shim_syscalls::LOCAL_ENTRY);
+    assert_eq!(published(), expected);
+    regs.gpr[4] = 129;
+    regs.gpr[3] = 1;
+    regs.gpr[5] = collision as u64;
+    assert_eq!(group.call(&RAM, &mut regs), Some(0));
+    assert_eq!(published(), expected);
+    regs.gpr[5] = addr as u64;
+    assert_eq!(group.call(&RAM, &mut regs), Some(1));
+    assert_eq!(published(), 0);
 }

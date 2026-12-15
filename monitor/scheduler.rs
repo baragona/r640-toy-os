@@ -1557,7 +1557,11 @@ fn step(
     let guest_start = role.linux_abi().then(crate::ticks::read);
     let (reason, ring3) = cpu.run(hw, changed_vm)?;
     let elapsed = guest_start.map(|start| crate::ticks::read().saturating_sub(start));
-    let syscall_exit = role.linux_abi()
+    let forwarded = super::shim_syscalls::LOCAL_ENTRY && role.linux_abi() && !ring3 && reason == CPUID_EXIT
+        && vmx::read(vmcs_fields::GUEST_RIP)? == memory::SHIM_ENTRY as u64 + 144;
+    if forwarded { vmx::forward_syscall(cpu.regs.gpr[2], cpu.regs.gpr[10])?; }
+    let ring3 = ring3 || forwarded;
+    let syscall_exit = forwarded || role.linux_abi()
         && reason == 0
         && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
     use super::linux_syscalls::{exit_route, Route};
@@ -1635,6 +1639,14 @@ fn step(
     if CHECK_TABLES && ring3 && role.linux_abi() {
         assert_eq!(vmx::read(vmcs_fields::GUEST_CR3)?, memory::shim_paging::PROCESS_ROOT as u64);
     }
+    if super::shim_syscalls::LOCAL_ENTRY && in_shim && reason == 0
+        && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == USER_PAGE_FAULT {
+        if let Some(fix) = super::shim_syscalls::copy_fixup(
+            vmx::read(vmcs_fields::GUEST_RIP)? as usize,
+            vmx::read(vmcs_fields::EXIT_QUALIFICATION)? as usize, cpu.regs.gpr[5] as usize) {
+            return vmx::resume_syscall(fix as u64);
+        }
+    }
     if in_shim && reason == TIMER_EXIT {
         return Some(());
     }
@@ -1646,7 +1658,7 @@ fn step(
     // Worker exits can retire all threads or publish a replacement process.
     // Check the exiting incarnation after the rendezvous, before using its RAM.
     let concurrent_worker = matches!(role, Role::Worker(_)) && channel::WORKER_VCPUS > 1;
-    let stop_worker = concurrent_worker && (reason == 0 || reason == 48);
+    let stop_worker = concurrent_worker && (forwarded || reason == 0 || reason == 48);
     let stop_for_syscall = syscall_route.is_some_and(|r| r != Route::Concurrent);
     // VMX reports the faulting linear address in EXIT_QUALIFICATION for #PF.
     const USER_PAGE_FAULT: u64 = 0x8000_0b0e;

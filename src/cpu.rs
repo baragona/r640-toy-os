@@ -155,6 +155,9 @@ pub(crate) enum MsrRead {
     X2Isr6,
     X2Isr7,
     Efer = 0xc0000080,
+    Star = 0xc0000081,
+    Lstar = 0xc0000082,
+    Fmask = 0xc0000084,
 }
 pub(crate) fn msr(register: MsrRead) -> u64 {
     let index = register as u32;

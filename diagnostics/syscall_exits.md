@@ -289,3 +289,46 @@ Futex outcomes describe exits already counted under syscall 202.
 Use the same operation count or idle interval for both runs. Verify the
 workload completed independently, since a stalled workload can emit zero
 exits. Timer and other unprofiled exits remain outside this budget.
+
+## Local entry
+
+Build both the shim and firmware with `LOCAL_SYSCALL_ENTRY=1` for this
+experiment. Leave it unset for the reflected baseline. VMX switches STAR,
+LSTAR and FMASK for Linux guests. Local entry requires SMEP and SMAP.
+The shim finds its supervisor stack via TR and the pinned GDT, then builds
+the same IRET frame used by the reflected path. For nonlocal calls the forwarding stub
+exits via CPUID with the original syscall arguments. The monitor restores
+user state and reuses its existing dispatcher.
+
+The shim copies output directly to the permanent user stack and the low
+ELF window. CR0.WP enforces read-only mappings. An exact RIP and destination
+match redirects a low-window copy fault to the EFAULT return. Other pointers
+still use the monitor. Page faults are separate from syscall exit counters.
+
+A private wake on an aligned stack word can return zero locally. The monitor
+marks the address bucket before comparing the word and clears it only under
+the group lock when the queue proves absence. Fences on both sides prevent
+a waiter and waker from both missing each other. A collision or stale nonzero
+hint sends the wake through the normal syscall path.
+
+Use [local_entry.S](local_entry.S) as a static x86-64 ELF at 0x100000 with
+separate code pages and no mapping at 0x120000. Run the same binary in both
+builds. Each process checks 1,000 getpid, private wake and uname results,
+then expects EFAULT for an unmapped uname buffer. Require a serial exit
+status of zero before interpreting the counters. Status 77 means a check failed.
+
+Nested QEMU/KVM on an R640, two simultaneous private containers, same
+probe in each. Both exited with status zero in both builds. Counts below
+are QMP totals across both processes.
+
+| Counted exit | Reflected | LSTAR |
+| --- | ---: | ---: |
+| getpid | 2,000 | 0 |
+| FUTEX_WAKE_PRIVATE | 2,000 | 0 |
+| uname including the bad pointer | 2,002 | 0 |
+| copy-out helper | 2 | 0 |
+| exit | 2 | 2 |
+
+This measures syscall and helper exits. The two deliberate page faults
+still enter the monitor. This probe does not measure elapsed speed, blocked
+waits, heap futexes, or a server workload.

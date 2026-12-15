@@ -335,3 +335,23 @@ fn departing_reader_never_consumes_the_next_lap() {
         reuse.join().unwrap();
     });
 }
+
+#[test]
+fn empty_futex_wake_cannot_miss_registration() {
+    use loom::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
+    loom::model(|| {
+        let pair = Arc::new((AtomicU32::new(0), AtomicU8::new(0)));
+        let waiter = pair.clone();
+        let registered = thread::spawn(move || {
+            // Threads::call publishes under the group lock before comparing.
+            waiter.1.store(1, Relaxed);
+            fence(SeqCst);
+            waiter.0.load(Relaxed) == 0
+        });
+        // User store followed by the shim's MFENCE and bucket load.
+        pair.0.store(1, Relaxed);
+        fence(SeqCst);
+        let skipped = pair.1.load(Relaxed) == 0;
+        assert!(!(registered.join().unwrap() && skipped));
+    });
+}

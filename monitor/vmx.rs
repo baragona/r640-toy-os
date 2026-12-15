@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+use super::shim_syscalls::LOCAL_ENTRY;
 use super::vmcs_fields::*;
 use crate::cpu::{cr0, cr3, cr4, fixed, msr, write_msr, MsrRead, MsrWrite};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
@@ -83,7 +84,22 @@ impl HostTss {
     }
 }
 
+
+// VMX MSR load lists use identity-mapped, 16-byte aligned physical records.
+// Host values belong to the current physical CPU, never to a migrating vCPU.
+#[repr(C, align(16))]
+struct MsrEntry { index: u32, reserved: u32, value: u64 }
+const fn entry(index: MsrRead, value: u64) -> MsrEntry {
+    MsrEntry { index: index as u32, reserved: 0, value }
+}
+static SHIM_MSRS: [MsrEntry; 3] = [
+    entry(MsrRead::Star, (8 << 32) | (19 << 48)),
+    entry(MsrRead::Lstar, super::memory::SHIM_ENTRY as u64 + 160),
+    entry(MsrRead::Fmask, u32::MAX as u64),
+];
+
 pub struct Hardware {
+    host_msrs: [MsrEntry; 3],
     revision: u32,
     efer: u64,
     gdt: u64,
@@ -171,6 +187,8 @@ impl Hardware {
         write_msr(MsrWrite::ClearGs);
         Some(Self {
             revision,
+            host_msrs: [MsrRead::Star, MsrRead::Lstar, MsrRead::Fmask]
+                .map(|reg| entry(reg, if LOCAL_ENTRY { msr(reg) } else { 0 })),
             efer: msr(MsrRead::Efer),
             gdt: gdt.as_ptr() as u64,
             idt: idt.base,
@@ -252,7 +270,7 @@ impl Cpu {
     }
 }
 
-pub use vmcs::{advance, reflect_invalid_opcode, linux_fs, resume_syscall, user_state, UserState};
+pub use vmcs::{forward_syscall, advance, reflect_invalid_opcode, linux_fs, resume_syscall, user_state, UserState};
 mod vmcs {
     use super::*;
     fn write(field: u64, val: u64) -> Option<()> {
@@ -271,6 +289,7 @@ mod vmcs {
                 (HOST_IDTR_BASE, hw.idt),
                 (HOST_PAT, msr(MsrRead::Pat)),
                 (HOST_EFER, hw.efer),
+                (EXIT_MSR_LOAD_ADDR, hw.host_msrs.as_ptr() as u64),
             ] {
                 write(field, value)?;
             }
@@ -285,6 +304,8 @@ mod vmcs {
             quantum: u32,
         ) -> Option<()> {
             let slot = shim_slot.unwrap_or(0);
+            let local = LOCAL_ENTRY && shim_slot.is_some();
+            let count = if local { SHIM_MSRS.len() as u64 } else { 0 };
             let supervisor = matches!(entry, Entry::Supervisor(_));
             let start = match entry {
                 Entry::User(pc_sp) | Entry::Supervisor(pc_sp) => pc_sp,
@@ -354,7 +375,10 @@ mod vmcs {
                 (GUEST_PERF_GLOBAL_CTRL, 0),
                 (GUEST_PAT, 0x0007_0406_0007_0406), // architectural reset PAT
                 (HOST_PERF_GLOBAL_CTRL, 0), // monitor uses no performance counters
-                (GUEST_EFER, hw.efer & !1),
+                (GUEST_EFER, (hw.efer & !1) | u64::from(local)),
+                (ENTRY_MSR_LOAD_ADDR, SHIM_MSRS.as_ptr() as u64),
+                (ENTRY_MSR_LOAD_COUNT, count),
+                (EXIT_MSR_LOAD_COUNT, count),
                 (CR0_MASK, u64::MAX),
                 (CR4_MASK, u64::MAX),
                 (HOST_FS_BASE, 0),
@@ -370,8 +394,12 @@ mod vmcs {
                 write(field, val)?;
             }
             let guest_cr0 = fixed(0x80010033, MsrRead::Cr0Fixed0, MsrRead::Cr0Fixed1);
+            const SMEP_SMAP: u64 = (1 << 20) | (1 << 21);
+            if local && core::arch::x86_64::__cpuid_count(7, 0).ebx & 0x100080 != 0x100080 {
+                return None;
+            }
             let guest_cr4 = fixed(
-                (1 << 5) | (1 << 9) | (1 << 10),
+                (1 << 5) | (1 << 9) | (1 << 10) | if local { SMEP_SMAP } else { 0 },
                 MsrRead::Cr4Fixed0,
                 MsrRead::Cr4Fixed1,
             );
@@ -419,6 +447,15 @@ mod vmcs {
             write(GUEST_ES_BASE + 2 * idx, base)?;
         }
         Some(())
+    }
+    // The forward stub has touched neither RSP nor the syscall arguments.
+    // Restore the same user state as a trapped SYSCALL before dispatch.
+    pub fn forward_syscall(next: u64, flags: u64) -> Option<()> {
+        let mut state = user_state()?;
+        state.rip = next.checked_sub(2)?;
+        state.flags = (flags & 0x24_0fd5) | 2;
+        state.interruptibility = 0;
+        state.restore()
     }
     pub(super) fn reload_timer(quantum: u32) -> Option<()> {
         write(PREEMPTION_TIMER, u64::from(quantum))
