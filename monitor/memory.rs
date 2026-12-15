@@ -225,12 +225,12 @@ const TSS: usize = 0x5000;
 const TSS_BYTES: usize = 104;
 // Keep each hardware task-state segment 16-byte aligned.
 const TSS_STRIDE: usize = TSS_BYTES.next_multiple_of(16);
-// The IDT ends after the #UD gate. The upper half of its read-only page
-// holds extra task-state segments without consuming a guest leaf-table page.
-const EXTRA_TSS: usize = GDT + PAGE / 2;
+// Use the space immediately after the final interrupt gate. Both the
+// table and its first spare byte are 16-byte aligned.
+const EXTRA_TSS: usize = SHIM_IDT + (UD_VECTOR + 1) * 16;
 const PRIMARY_TSS_SLOTS: usize = PAGE / TSS_STRIDE;
 const TSS_CAPACITY: usize = PRIMARY_TSS_SLOTS + (TSS - EXTRA_TSS) / TSS_STRIDE;
-const _: () = assert!(SHIM_IDT + (UD_VECTOR + 1) * 16 <= EXTRA_TSS && TSS_BYTES <= TSS_STRIDE);
+const _: () = assert!(EXTRA_TSS % 16 == 0 && super::channel::THREAD_CONTEXT_LIMIT <= TSS_CAPACITY);
 const FIRST_TSS_SELECTOR: usize = 5 * 8;
 use shim_syscalls::VDSO;
 use super::shim_syscalls::{ClockPage, CLOCK_PAGE};
@@ -288,6 +288,7 @@ fn thread_task_segments_fit_between_descriptor_and_leaf_tables() {
         start..start + TSS_BYTES
     }).collect();
     segments.sort_by_key(|segment| segment.start);
+    assert!(segments.iter().all(|s| s.start % 16 == 0));
     assert!(segments.first().unwrap().start >= SHIM_IDT + (UD_VECTOR + 1) * 16);
     assert!(segments.last().unwrap().end <= shim_paging::FIRST_USER_TABLE);
     assert!(segments.windows(2).all(|pair| pair[0].end <= pair[1].start));
@@ -504,16 +505,24 @@ pub struct LinuxPages(
 );
 const _: () = assert!(core::mem::offset_of!(LinuxPages, 1) % PAGE == 0);
 fn clear_exclusive(bytes: &mut [AtomicU8]) {
-    for byte in bytes { *byte.get_mut() = 0; }
+    // Fixed-size assignments let the size-optimized UEFI build emit a
+    // bulk clear even when the bank length is only known at runtime.
+    let (pages, tail) = bytes.as_chunks_mut::<PAGE>();
+    for page in pages {
+        *page = const { [const { AtomicU8::new(0) }; PAGE] };
+    }
+    for byte in tail { *byte.get_mut() = 0; }
 }
 
 #[test]
 fn exclusive_clear_covers_full_pages_and_preserves_neighbors() {
     let mut bytes = [const { AtomicU8::new(0xa5) }; 2 * PAGE + 2];
-    clear_exclusive(&mut bytes[1..=2 * PAGE]);
-    assert_eq!(bytes[0].load(Relaxed), 0xa5);
-    assert_eq!(bytes[2 * PAGE + 1].load(Relaxed), 0xa5);
-    assert!(bytes[1..=2 * PAGE].iter().all(|b| b.load(Relaxed) == 0));
+    for len in [0, 1, PAGE - 1, PAGE, PAGE + 1, 2 * PAGE] {
+        clear_exclusive(&mut bytes[1..1 + len]);
+        assert_eq!(bytes[0].load(Relaxed), 0xa5);
+        assert_eq!(bytes[1 + len].load(Relaxed), 0xa5);
+        assert!(bytes[1..1 + len].iter().all(|b| b.load(Relaxed) == 0));
+    }
 }
 
 // Only a stopped image's private UEFI bank provides exclusive access.

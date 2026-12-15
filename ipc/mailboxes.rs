@@ -68,6 +68,9 @@ const fn maximum(values: &[usize]) -> usize {
     }
     largest
 }
+// The monitor checks this ceiling against the TSS and selector layout.
+// An image must also fit all its leader and helper endpoints in one mask.
+pub const THREAD_CONTEXT_LIMIT: usize = 61;
 pub const MAX_THREAD_CONTEXTS: usize = maximum(&[
     THREAD_SLOTS, PRIMARY_THREADS, PEER_THREAD_SLOTS, SECOND_ENDPOINTS, FOURTH_ENDPOINTS,
     CORE_THREADS, EXEC_THREADS, PRIMARY_HELPERS + 1,
@@ -171,7 +174,7 @@ pub const BANK_WORKERS: usize = if PEER_FORK {
 pub const PRIMARY_HELPERS: usize = if PRIMARY_CHILDREN == 0 { 0 } else {
     match option_env!("PRIMARY_FORK_THREADS") {
         Some(value) if matches!(value.as_bytes(), b"0") => 0,
-        value => budget(value, 0, 54usize.saturating_sub(EXEC_ENDPOINTS)),
+        value => budget(value, 0, THREAD_CONTEXT_LIMIT.saturating_sub(EXEC_ENDPOINTS)),
     }
 };
 pub const PRIMARY_HELPER_MASK: u64 = ((1u64 << PRIMARY_HELPERS) - 1) << EXEC_ENDPOINTS;
@@ -274,7 +277,7 @@ pub const THREAD_POOL_MASK: u64 = if PEER_FORK {
 // the same local thread slots as another process.
 pub const SECOND_SERVICE: bool = matches!(option_env!("SECOND_STREAM_IMAGE_FILES"), Some(path) if !path.is_empty());
 const fn thread_budget(value: Option<&str>) -> usize {
-    budget(value, THREAD_SLOTS, 54)
+    budget(value, THREAD_SLOTS, THREAD_CONTEXT_LIMIT)
 }
 pub const fn budget(value: Option<&str>, default: usize, capacity: usize) -> usize {
     let Some(value) = value else { return default; };
