@@ -69,6 +69,14 @@ fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
 }
 
 fn clock_sample(source: u32) -> (u64, u32) {
+    if source != 3 {
+        // SAFETY: EPT pins the aligned clock page read-only for this VM.
+        // The monitor publishes each field atomically and never unmaps it
+        // while the shim runs. No address comes from the caller.
+        let page = unsafe { &*(shim_syscalls::CLOCK_PAGE as *const shim_syscalls::ClockPage) };
+        return page.sample(source);
+    }
+    // Only thread CPU time needs the scheduler's accounting.
     let tick = core::arch::x86_64::__cpuid_count(shim_syscalls::CLOCK_SAMPLE, source);
     (u64::from(tick.edx) << 32 | u64::from(tick.eax), tick.ebx)
 }

@@ -53,8 +53,46 @@ pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {
 // Shim-only hypercall: copy in one optional user word, then copy out another.
 pub const EXCHANGE_RECORD: u32 = 0x4000_a200;
 pub const COPY_OUT: u32 = 0x4000_a400;
-// ECX selects realtime (0) or elapsed (1). EDX:EAX returns seconds and EBX
-// nanoseconds from the same sample. All-ones seconds indicates no sample.
+// Same read-only page used by the vDSO. Each timestamp is independent.
+pub const CLOCK_PAGE: usize = VDSO - 4096;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+#[repr(C, align(4096))]
+pub struct ClockPage {
+    pub monotonic_ms: AtomicU64,
+    pub realtime_ms: AtomicU64,
+}
+const _: () = assert!(size_of::<ClockPage>() == 4096
+    && core::mem::offset_of!(ClockPage, realtime_ms) == 8);
+
+impl ClockPage {
+    pub const fn new() -> Self {
+        Self { monotonic_ms: AtomicU64::new(0), realtime_ms: AtomicU64::new(0) }
+    }
+
+    pub fn sample(&self, source: u32) -> (u64, u32) {
+        let ms = match source {
+            0 => self.realtime_ms.load(Relaxed),
+            1 => self.monotonic_ms.load(Relaxed),
+            _ => return (u64::MAX, 0),
+        };
+        if source == 0 && ms == 0 { return (u64::MAX, 0); }
+        (ms / 1000, (ms % 1000) as u32 * 1_000_000)
+    }
+}
+
+#[test]
+fn published_clock_distinguishes_unset_wall_time_from_boot() {
+    let clock = ClockPage::new();
+    assert_eq!(clock.sample(0), (u64::MAX, 0));
+    assert_eq!(clock.sample(1), (0, 0));
+    clock.monotonic_ms.store(1001, Relaxed);
+    clock.realtime_ms.store(4_500_000_000_999, Relaxed);
+    assert_eq!(clock.sample(1), (1, 1_000_000));
+    assert_eq!(clock.sample(0), (4_500_000_000, 999_000_000));
+    assert_eq!(clock.sample(3), (u64::MAX, 0));
+}
+
+// Thread CPU time (ECX = 3). EDX:EAX returns seconds, EBX nanoseconds.
 pub const CLOCK_SAMPLE: u32 = 0x4000_a300;
 pub const TIMES: u64 = 100;
 pub const CLOCK_TICKS_PER_SECOND: u64 = 100;
@@ -388,6 +426,34 @@ pub fn timeout_ms(seconds: u64, fraction: u64, units: u64) -> Option<u64> {
     if !matches!(units, 1_000_000 | 1_000_000_000)
         || seconds > i64::MAX as u64 || fraction >= units { return None; }
     Some(seconds.saturating_mul(1000).saturating_add(fraction.div_ceil(units / 1000)))
+}
+
+// CLOCK_REALTIME and CLOCK_MONOTONIC support relative and absolute sleeps.
+// A missing clock sample is distinct from an already expired deadline.
+pub fn sleep_deadline(clock: u64, flags: u64, time: impl FnOnce() -> Result<(u64, u64), i32>,
+    millis: impl FnOnce(u64) -> Option<u64>) -> Option<Result<Option<u64>, i64>> {
+    if clock > 1 || flags > 1 { return Some(Err(-22)); }
+    let (sec, ns) = match time() {
+        Ok(pair) => pair,
+        Err(errno) => return Some(Err(-i64::from(errno))),
+    };
+    let Some(duration) = timeout_ms(sec, ns, 1_000_000_000) else { return Some(Err(-22)) };
+    let now = millis(clock)?;
+    let end = if flags == 0 { now.saturating_add(duration) } else { duration };
+    Some(Ok((end > now).then_some(end)))
+}
+
+#[test]
+fn sleep_deadlines_sample_once_after_validating_inputs() {
+    assert_eq!(sleep_deadline(2, 0, || panic!(), |_| panic!()), Some(Err(-22)));
+    assert_eq!(sleep_deadline(1, 2, || panic!(), |_| panic!()), Some(Err(-22)));
+    assert_eq!(sleep_deadline(1, 0, || Err(14), |_| panic!()), Some(Err(-14)));
+    assert_eq!(sleep_deadline(0, 0, || Ok((0, 1_000_000_000)), |_| panic!()), Some(Err(-22)));
+    let time = || Ok((0, 1));
+    assert_eq!(sleep_deadline(1, 0, time, |_| None), None);
+    assert_eq!(sleep_deadline(1, 0, time, |id| Some(10 + id)), Some(Ok(Some(12))));
+    assert_eq!(sleep_deadline(0, 1, time, |_| Some(1)), Some(Ok(None)));
+    assert_eq!(sleep_deadline(0, 1, time, |_| Some(0)), Some(Ok(Some(1))));
 }
 
 #[test]

@@ -33,16 +33,12 @@ const GETRESUID: u64 = 118;
 const GETRESGID: u64 = 120;
 const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV. IPC still carries at most LIMIT bytes.
 
-fn copy_in(ram: &Ram, addr: usize, out: &mut [u8]) -> Result<(), i32> {
-    (ram.user_range(addr, out.len(), false) && ram.read(addr, out)).then_some(()).ok_or(14)
-}
-
 const RIGHTS_BYTES: usize = 4 * super::channel::RIGHTS_LIMIT;
 const CONTROL_BYTES: usize = 32 + 16 + RIGHTS_BYTES; // ucred and SCM_RIGHTS
 fn send_rights(ram: &Ram, src: usize, len: u64, rights: &mut [u8; RIGHTS_BYTES]) -> Result<usize, i32> {
     if !(20..=16 + RIGHTS_BYTES as u64).contains(&len) { return Err(95); }
     let mut message = [0; 16 + RIGHTS_BYTES];
-    copy_in(ram, src, &mut message[..len as usize])?;
+    ram.copy_in(src, &mut message[..len as usize])?;
     let used = u64::from_ne_bytes(message[..8].try_into().unwrap()) as usize;
     if !(20..=len as usize).contains(&used) || used % 4 != 0 || len as usize > used.next_multiple_of(8)
         || message[8..12] != 1u32.to_ne_bytes() || message[12..16] != 1u32.to_ne_bytes() { return Err(95); }
@@ -77,20 +73,21 @@ fn receive_control(ram: &Ram, (dst, capacity): (usize, usize), trailer: &[u8]) -
         header[16..].copy_from_slice(payload);
         used = capacity.min(used + len.next_multiple_of(8));
     }
-    copy_out(ram, dst, &message[..used]).then_some((used as u64, flags))
+    ram.copy_out(dst, &message[..used]).then_some((used as u64, flags))
 }
 
-fn copy_out(ram: &Ram, dst: usize, data: &[u8]) -> bool {
-    data.is_empty() || (ram.user_range(dst, data.len(), true) && ram.write(dst, data))
+pub(super) fn read_time_pair(ram: &Ram, ptr: usize) -> Result<(u64, u64), i32> {
+    let mut time = [0; 16];
+    ram.copy_in(ptr, &mut time)?;
+    let words = time.as_chunks::<8>().0;
+    let seconds = u64::from_ne_bytes(words[0]);
+    let fraction = u64::from_ne_bytes(words[1]);
+    Ok((seconds, fraction))
 }
 
 fn wait_deadline(ram: &Ram, ptr: usize, units_per_second: u64) -> Result<u64, i32> {
     if ptr == 0 { return Ok(u64::MAX); }
-    let mut time = [0; 16];
-    copy_in(ram, ptr, &mut time)?;
-    let words = time.as_chunks::<8>().0;
-    let seconds = u64::from_ne_bytes(words[0]);
-    let fraction = u64::from_ne_bytes(words[1]);
+    let (seconds, fraction) = read_time_pair(ram, ptr)?;
     let duration = super::shim_syscalls::timeout_ms(seconds, fraction, units_per_second).ok_or(22)?;
     Ok(now_ms().saturating_add(duration))
 }
@@ -164,7 +161,7 @@ pub(super) fn task_call(ram: &Ram, g: &[u64; 15]) -> Result<(u64, [u64; 6]), i32
             if size < 64 { return Err(22); }
             if size > 88 { return Err(38); }
             let mut data = [0; 88];
-            copy_in(ram, ptr as usize, &mut data[..size as usize])?;
+            ram.copy_in(ptr as usize, &mut data[..size as usize])?;
             let word = |i: usize| u64::from_le_bytes(data.as_chunks::<8>().0[i]);
             if word(0) != 0x003d0f00 || word(4) != 0 || data[64..].iter().any(|&x| x != 0) {
                 return Err(38);
@@ -619,7 +616,7 @@ impl Process {
                 converted = statx(record);
                 &converted[..]
             } else { data };
-            if !copy_out(ram, dst, data) {
+            if !ram.copy_out(dst, data) {
                 return true;
             }
             *result = ret as u64;
@@ -735,7 +732,7 @@ impl Process {
         if nr == super::shim_syscalls::TIMES {
             let clock = crate::ticks::clock(1).unwrap_or((u64::MAX, 0));
             gpr[0] = super::shim_syscalls::times(a, (clock.0, clock.1 as u32), |dst, buf| {
-                ram.user_range(dst as usize, buf.len(), true) && ram.write(dst as usize, buf)
+                ram.copy_out(dst as usize, buf)
             }) as u64;
             return Some(true);
         }
@@ -752,7 +749,7 @@ impl Process {
             args = record.args;
             let len = record.bytes;
             if len > LIMIT || record.output.is_some_and(|p| !ram.user_range(p as usize, len, true))
-                || record.input.is_some_and(|p| copy_in(ram, p as usize, &mut packet[HEADER..HEADER + len]).is_err())
+                || record.input.is_some_and(|p| ram.copy_in(p as usize, &mut packet[HEADER..HEADER + len]).is_err())
             {
                 Some(14)
             } else {
@@ -840,7 +837,7 @@ impl Process {
                 args[3] = 0;
                 if ioctl_reads_int(b) {
                     let mut input = [0; size_of::<u32>()];
-                    copy_in(ram, c as usize, &mut input).map(|()| {
+                    ram.copy_in(c as usize, &mut input).map(|()| {
                         args[3] = u64::from(u32::from_ne_bytes(input));
                     }).err()
                 } else { None }
@@ -887,7 +884,7 @@ impl Process {
                 args = [nr, a, u64::from(b != 0), 0];
                 size += times.len();
                 let sample = if c != 0 {
-                    copy_in(ram, c as usize, times)
+                    ram.copy_in(c as usize, times)
                 } else if let Some((seconds, nanos)) = crate::ticks::clock(0) {
                     for ts in times.chunks_exact_mut(16) {
                         ts[..8].copy_from_slice(&seconds.to_ne_bytes());
@@ -985,7 +982,7 @@ impl Process {
             POLL | PPOLL => {
                 let mask = if nr == PPOLL && gpr[9] != 0 {
                     let mut bytes = [0; 8];
-                    if copy_in(ram, gpr[9] as usize, &mut bytes).is_err() {
+                    if ram.copy_in(gpr[9] as usize, &mut bytes).is_err() {
                         gpr[0] = (-14i64) as u64;
                         return Some(true);
                     }
@@ -1045,7 +1042,7 @@ impl Process {
                 let len = gpr[7] as u32 as usize;
                 if len == 0 || len > LIMIT { None } else {
                     size += len;
-                    copy_in(ram, gpr[9] as usize, &mut packet[HEADER..size]).err()
+                    ram.copy_in(gpr[9] as usize, &mut packet[HEADER..size]).err()
                 }
             }
             READV | WRITEV if matches!(gpr[0], PREADV2 | PWRITEV2) && gpr[8] != 0 => Some(95),

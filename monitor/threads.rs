@@ -884,19 +884,15 @@ impl Threads {
                 u64::from(id)
             }
             230 => {
-                // CLOCK_REALTIME or CLOCK_MONOTONIC, relative or TIMER_ABSTIME.
-                if a > 1 || b > 1 { return Some(EINVAL); }
-                if !ram.user_range(c as usize, 16, false) { return Some(EFAULT); }
-                let sec = read64(ram, c as usize);
-                let ns = read64(ram, c as usize + 8);
-                let Some(duration) = super::shim_syscalls::timeout_ms(sec, ns, 1_000_000_000)
-                    else { return Some(EINVAL) };
-                let now = millis(a)?;
-                let end = if b == 0 { now.saturating_add(duration) } else { duration };
-                if end > now {
-                    self.slots[self.active].wait = Some(Wait {
-                        addr: 0, bits: 0, deadline: Some((a, end)), timeout_result: 0,
-                    });
+                let time = || super::linux_syscalls::read_time_pair(ram, c as usize);
+                match super::shim_syscalls::sleep_deadline(a, b, time, millis)? {
+                    Err(errno) => return Some(errno as u64),
+                    Ok(None) => return Some(0),
+                    Ok(Some(end)) => {
+                        self.slots[self.active].wait = Some(Wait {
+                            addr: 0, bits: 0, deadline: Some((a, end)), timeout_result: 0,
+                        });
+                    }
                 }
                 0
             }
@@ -912,8 +908,7 @@ impl Threads {
                 };
                 let timeout = || {
                     if d == 0 { return Ok(None); }
-                    if !ram.user_range(d as usize, 16, false) { return Err(-14); }
-                    Ok(Some((read64(ram, d as usize), read64(ram, d as usize + 8))))
+                    super::linux_syscalls::read_time_pair(ram, d as usize).map(Some).map_err(|e| -i64::from(e))
                 };
                 match futex(b, c as u32, f as u32, word, timeout, millis)? {
                     Err(errno) => errno as u64,
@@ -944,14 +939,14 @@ impl Threads {
 fn reap(children: &mut child_processes::Children<CHILD_SLOTS>, ram: &Ram, pid: i32, dst: usize, info: bool) -> i64 {
     children.collect(pid, |child, status| {
         if dst == 0 { return true; }
-        if !info { return ram.user_range(dst, 4, true) && ram.write(dst, &status.to_le_bytes()); }
+        if !info { return ram.copy_out(dst, &status.to_le_bytes()); }
         let mut record = [0; 128];
         let signal = status & 127;
         let (code, value) = if signal == 0 { (1i32, status >> 8) } else { (2, signal) };
         for (offset, word) in [(0, 17), (8, code), (16, child), (24, value)] {
             record[offset..offset+4].copy_from_slice(&word.to_le_bytes());
         }
-        ram.user_range(dst, record.len(), true) && ram.write(dst, &record)
+        ram.copy_out(dst, &record)
     })
 }
 fn read64(ram: &Ram, addr: usize) -> u64 {

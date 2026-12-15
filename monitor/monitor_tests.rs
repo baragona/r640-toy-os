@@ -1693,9 +1693,12 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
 fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     if channel::WORKER_VMS == 0 { return; }
     static HIGH: memory::LinuxPages = memory::LinuxPages::new();
-    static RAM: Ram = if channel::PEER_FORK {
-        Ram::with_test_bank(&HIGH, memory::workload::FILES, &memory::PEER_MAILBOXES)
-    } else { Ram::with_linux_pages(&HIGH) };
+    const fn worker(high: &'static memory::LinuxPages) -> Ram {
+        if channel::PEER_FORK {
+            Ram::with_test_bank(high, memory::workload::FILES, &memory::PEER_MAILBOXES)
+        } else { Ram::with_linux_pages(high) }
+    }
+    static RAM: Ram = worker(&HIGH);
     let mut elf = vec![0; PAGE + 1];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
@@ -1740,7 +1743,37 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
     assert_eq!(ept.permissions(STACK_TOP), 5);
     assert!(!RAM.user_range(STACK_TOP, 1, true));
-    assert_eq!(RAM.map_shared(PAGE, 3), Err(22));
+    // A copy crossing from the stack into text must leave both pages intact.
+    let mut before = [0; 2];
+    RAM.copy_in(STACK_TOP - 1, &mut before).unwrap();
+    assert!(!RAM.copy_out(STACK_TOP - 1, &[0xff; 2]));
+    let mut after = [0; 2];
+    RAM.copy_in(STACK_TOP - 1, &mut after).unwrap();
+    assert_eq!(before, after);
+    assert_eq!(RAM.copy_in(usize::MAX, &mut after), Err(14));
+    assert!(!RAM.copy_out(usize::MAX, &before));
+    if channel::SHARED_PAGES * PAGE > STACK_TOP {
+        let shared = RAM.map_shared(PAGE, 3).unwrap();
+        assert!(shared >= 2 * STACK_TOP);
+        assert!(RAM.write(shared, b"shared"));
+        assert_eq!(ept.permissions(shared), 3);
+        assert_eq!(ept.permissions(STACK_TOP), 5);
+        ept.check_isolation(&RAM, role);
+        static CHILD_BANK: memory::LinuxPages = memory::LinuxPages::new();
+        static CHILD: Ram = worker(&CHILD_BANK);
+        let mut child = Ept::new();
+        child.init(&CHILD, role, &elf).unwrap();
+        RAM.copy_process_image(&CHILD).unwrap();
+        RAM.release_shared();
+        assert_eq!(ept.permissions(shared), 0);
+        let mut bytes = [0; 6];
+        CHILD.copy_in(shared, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"shared");
+        child.check_isolation(&CHILD, role);
+        CHILD.release_shared();
+    } else {
+        assert_eq!(RAM.map_shared(PAGE, 3), Err(22));
+    }
     ept.check_isolation(&RAM, role);
     let loader = b"/lib64/ld-linux-x86-64.so.2";
     if !memory::workload::FILES.iter().any(|(name, _)| name.as_bytes() == loader) { return; }

@@ -233,13 +233,11 @@ const TSS_CAPACITY: usize = PRIMARY_TSS_SLOTS + (TSS - EXTRA_TSS) / TSS_STRIDE;
 const _: () = assert!(SHIM_IDT + (UD_VECTOR + 1) * 16 <= EXTRA_TSS && TSS_BYTES <= TSS_STRIDE);
 const FIRST_TSS_SELECTOR: usize = 5 * 8;
 use shim_syscalls::VDSO;
-const CLOCK_PAGE: usize = VDSO - PAGE;
+use super::shim_syscalls::{ClockPage, CLOCK_PAGE};
 const _: () = assert!(CLOCK_PAGE == SHIM_ENTRY + size_of::<SharedCode>());
 const TRAP_STACK_BASE: usize = VDSO + PAGE;
 
-#[repr(C, align(4096))]
-struct ClockPage { monotonic_ms: AtomicU64, realtime_ms: AtomicU64 }
-static CLOCK: ClockPage = ClockPage { monotonic_ms: AtomicU64::new(0), realtime_ms: AtomicU64::new(0) };
+static CLOCK: ClockPage = ClockPage::new();
 #[repr(C, align(4096))]
 struct Vdso([u8; PAGE]);
 static VDSO_CODE: Vdso = Vdso(*include_bytes!(concat!(env!("SHIM_IMAGE"), ".vdso")));
@@ -250,16 +248,6 @@ pub(super) fn publish_clock(ms: u64) {
     if let Some((seconds, ns)) = crate::ticks::clock(0) {
         CLOCK.realtime_ms.store(seconds * 1000 + ns / 1_000_000, Relaxed);
     }
-}
-// Direct syscalls and vDSO calls must agree even between timer updates.
-pub(super) fn published_clock(source: u64) -> Option<(u64, u64)> {
-    let ms = match source {
-        0 => CLOCK.realtime_ms.load(Relaxed),
-        1 => CLOCK.monotonic_ms.load(Relaxed),
-        _ => return None,
-    };
-    if source == 0 && ms == 0 { return None; }
-    Some((ms / 1000, ms % 1000 * 1_000_000))
 }
 
 pub use super::shim_syscalls::SIGNAL_ACTIONS;
@@ -1056,7 +1044,9 @@ impl Ram {
         BANK_BASE == STACK_TOP && self.high().is_some_and(|bank| bank.7.load(Relaxed))
     }
     fn shared(&self) -> Option<&'static shared_mappings::Mappings> {
-        if self.low_elf() { None } else { self.high()?.6.first() }
+        // Only the single-table window competes with a low ET_EXEC segment.
+        // Larger windows sit above private_end(), outside the image and heap.
+        if self.low_elf() && shared_mappings::TABLES == 1 { None } else { self.high()?.6.first() }
     }
     // Whole-process exit and image replacement both exclude all guest vCPUs.
     pub(super) fn release_shared(&self) {
@@ -1281,6 +1271,16 @@ impl Ram {
     }
     fn copy_chunks(&self, addr: usize, len: usize, write: bool, mut copy: impl FnMut(usize, &[AtomicU8])) -> bool {
         if addr < sparse_pages::START {
+            // A low ET_EXEC can straddle the two separately allocated banks.
+            // Resolve both slices before committing any part of the copy.
+            if addr < STACK_TOP && len > STACK_TOP - addr && self.low_elf() {
+                let split = STACK_TOP - addr;
+                let Some(low) = self.low_bytes(addr, split) else { return false };
+                return self.with_backing(STACK_TOP, len - split, |high| {
+                    copy(0, low);
+                    copy(split, high);
+                }).is_some();
+            }
             return self.with_backing(addr, len, |range| copy(0, range)).is_some();
         }
         self.11.wait(|s| {
@@ -1321,6 +1321,14 @@ impl Ram {
         slot < super::channel::MAX_THREAD_CONTEXTS && source >= self.trap_stack_top(slot) - PAGE
             && source.checked_add(len).is_some_and(|end| end <= self.shim_context(slot))
             && self.user_range(dst, len, true) && self.read(source, bytes) && self.write(dst, bytes)
+    }
+    // Callers hold the address space stable for the duration of the copy.
+    // Check the entire range before touching either side of a page boundary.
+    pub(super) fn copy_in(&self, addr: usize, out: &mut [u8]) -> Result<(), i32> {
+        (self.user_range(addr, out.len(), false) && self.read(addr, out)).then_some(()).ok_or(14)
+    }
+    pub(super) fn copy_out(&self, dst: usize, data: &[u8]) -> bool {
+        data.is_empty() || (self.user_range(dst, data.len(), true) && self.write(dst, data))
     }
     pub fn user_range(&self, addr: usize, size: usize, write: bool) -> bool {
         self.permitted(addr, size, if write { WRITE } else { READ })

@@ -2,16 +2,12 @@
 #![forbid(unsafe_code)]
 use super::memory::{boot, Ram, BOOT_INFO};
 
-fn read(ram: &Ram, at: usize, out: &mut [u8]) -> Result<(), i32> {
-    (ram.user_range(at, out.len(), false) && ram.read(at, out)).then_some(()).ok_or(14)
-}
-
 const SELF_EXE: &[u8] = b"/proc/self/exe";
 
 fn matches_path(ram: &Ram, path: usize, expected: &[u8]) -> Result<bool, i32> {
     for (i, expected) in expected.iter().copied().chain([0]).enumerate() {
         let mut byte = [0];
-        read(ram, path.checked_add(i).ok_or(14)?, &mut byte)?;
+        ram.copy_in(path.checked_add(i).ok_or(14)?, &mut byte)?;
         if byte[0] != expected { return Ok(false); }
     }
     Ok(true)
@@ -141,17 +137,17 @@ impl Arguments {
     pub fn capture_program(&mut self, source: &Ram, grants: &[&str], current: &[u8], cwd: &[u8],
         path: usize, vectors: [usize; 2]) -> Result<usize, i32> {
         let mut first = [0];
-        read(source, path, &mut first)?;
+        source.copy_in(path, &mut first)?;
         let relative = first[0] != b'/';
         let mut start = path;
         if relative {
             if first[0] == 0 || !cwd.starts_with(b"/") { return Err(2); }
             while first[0] == b'.' {
                 if start - path >= 255 { return Err(36); }
-                read(source, start.checked_add(1).ok_or(14)?, &mut first)?;
+                source.copy_in(start.checked_add(1).ok_or(14)?, &mut first)?;
                 if first[0] != b'/' { break; }
                 start = start.checked_add(2).ok_or(14)?;
-                read(source, start, &mut first)?;
+                source.copy_in(start, &mut first)?;
             }
         }
         let reexec = !relative && matches_path(source, path, SELF_EXE)?;
@@ -180,13 +176,13 @@ impl Arguments {
             if vector != 0 {
                 loop {
                     let mut pointer = [0; 8];
-                    read(source, vector.checked_add((count - start) * 8).ok_or(14)?, &mut pointer)?;
+                    source.copy_in(vector.checked_add((count - start) * 8).ok_or(14)?, &mut pointer)?;
                     let mut addr = usize::from_ne_bytes(pointer);
                     if addr == 0 { break; }
                     *self.offsets.get_mut(count).ok_or(7)? = self.used;
                     loop {
                         let byte = self.strings.get_mut(self.used).ok_or(7)?;
-                        read(source, addr, core::slice::from_mut(byte))?;
+                        source.copy_in(addr, core::slice::from_mut(byte))?;
                         self.used += 1;
                         if *byte == 0 { break; }
                         addr = addr.checked_add(1).ok_or(14)?;

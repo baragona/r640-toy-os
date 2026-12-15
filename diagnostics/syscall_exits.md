@@ -42,9 +42,10 @@ sample boundaries can differ slightly across vCPUs.
 The loader advertises a Linux 2.6 vDSO through `AT_SYSINFO_EHDR`. Its
 `clock_gettime` and `gettimeofday` functions read one aligned timestamp
 from the preceding read-only page. Core zero publishes milliseconds on
-scheduler ticks. A delayed tick can leave a sample stale. Direct clock
-syscalls consult the same published values for consistency. Thread CPU
-time and unsupported requests still use the syscall path.
+scheduler ticks. A delayed tick can leave a sample stale. On direct syscalls the shim reads the same page. Only thread CPU time
+uses the scheduler's clock helper. Direct calls still exit for syscall
+entry and for copying a result to user memory. A future SMAP-enabled shim
+will need a supervisor alias or guarded access to this user-readable page.
 
 To check symbol versions and timing conversions independently of the
 monitor, run `python3 linux_compat/tests/vdso.py /tmp/linux/shim.bin.vdso`
@@ -52,7 +53,7 @@ on x86-64 glibc with the built artifact. For a workload measurement, compare
 syscalls 228 and 96 and the shim clock row over equivalent intervals.
 Applications that issue raw syscalls bypass the vDSO.
 
-## A clock-heavy Python comparison
+## A clock-heavy Python comparison before direct shim clock reads
 
 On nested x86-64 QEMU/KVM, use the same CPython 3.14.9 image and
 arguments on both builds. Collect VM 4 from boot through a zero process
