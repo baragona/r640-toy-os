@@ -32,9 +32,11 @@ static CALLS: [Option<Spec>; COUNT] = {
         (@target $nr:ident, $op:expr) => { $op };
     }
 
-    register!(Shim, Direct, TIME, GETTIMEOFDAY, CLOCK_GETTIME, CLOCK_GETRES, RT_SIGACTION,
-        RT_SIGPROCMASK, GETPID, GETPPID, GETTID, SET_TID_ADDRESS, GETUID, GETGID,
-        GETEUID, GETEGID, GETGROUPS, SETRESUID, SETRESGID, CAPSET, PRCTL, SENDFILE);
+    let mut i = 0;
+    while i < LOCAL_NUMBERS.len() {
+        register!(Shim, Direct, LOCAL_NUMBERS[i]);
+        i += 1;
+    }
     register!(Concurrent, Direct, READ, WRITE, WRITEV, POLL, EPOLL_CTL);
     register!(Concurrent, One, EPOLL_CREATE1);
     register!(Concurrent, ConnectedIo, SENDTO => WRITE, RECVFROM => READ);

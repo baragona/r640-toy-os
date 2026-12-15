@@ -172,9 +172,14 @@ two processes see different data at the same virtual address, share only
 intentional mappings and switch without CR3 exits. Recheck grant revocation
 on every core before reusing backing pages.
 
-For rt_sigaction the shim already checks the signal and mask size. Today
+The monitor and the freestanding shim compile the same local syscall list
+in `linux_compat/shim_syscalls.rs`. Each number selects one shim handler.
+The monitor rejects conflicting registrations at compile time. A local
+handler still pays for entry and any explicit copy hypercalls.
+
+For rt_sigaction the shim checks the signal and mask size. Today
 the monitor intercepts #UD on SYSCALL and reflects it to the shim, then
-EXCHANGE_RECORD exits again for the user copy. A local path needs guest
+EXCHANGE_RECORD exits again if either user buffer is present. A local path needs guest
 syscall entry, fault-aware user copies and synchronization with signal
 delivery. Preserve the old action when input and output overlap. Measure
 both counters across a warmed loop and verify the returned actions.

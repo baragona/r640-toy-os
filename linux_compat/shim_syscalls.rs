@@ -261,6 +261,45 @@ fn no_new_privileges_is_permanent() {
 pub(super) const GETTID: u64 = 186;
 pub(super) const SET_TID_ADDRESS: u64 = 218;
 
+// Both the freestanding shim and monitor compile this inventory. The monitor
+// checks each number against the rest of the ABI during const evaluation.
+macro_rules! local_calls {
+    ($($handler:ident => [$($nr:ident),+]),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum LocalCall { $($handler),+ }
+
+        pub const LOCAL_NUMBERS: &[u64] = &[$($($nr,)+)+];
+
+        #[deny(unreachable_patterns)]
+        pub fn local_call(nr: u64) -> Option<LocalCall> {
+            match nr {
+                $($($nr)|+ => Some(LocalCall::$handler),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+local_calls! {
+    Identity => [GETPID, GETPPID, GETTID, SET_TID_ADDRESS, GETUID, GETGID,
+        GETEUID, GETEGID, GETGROUPS, SETRESUID, SETRESGID],
+    Sendfile => [SENDFILE],
+    Capset => [CAPSET],
+    Prctl => [PRCTL],
+    SignalAction => [RT_SIGACTION],
+    SignalMask => [RT_SIGPROCMASK],
+    TimeOfDay => [GETTIMEOFDAY],
+    Time => [TIME],
+    Clock => [CLOCK_GETTIME, CLOCK_GETRES],
+}
+
+#[test]
+fn local_dispatch_matches_monitor_routing() {
+    for nr in (0..=512).chain([1 << 32, u64::MAX]) {
+        assert_eq!(local_call(nr).is_some(), handles_syscall(nr), "syscall {nr}");
+    }
+}
+
 #[path = "../ipc/identity.rs"]
 mod identity;
 pub use identity::USER_ID;

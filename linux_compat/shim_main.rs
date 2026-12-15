@@ -25,44 +25,39 @@ pub extern "C" fn initial_stack(out: &mut launch::InitialStack, boot: &boot::Boo
 
 #[no_mangle]
 pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u64, thread: &mut shim_syscalls::ThreadContext, fourth: u64, fifth: u64) -> i64 {
-    // No descriptor pair supports direct sendfile transfers. EINVAL lets
-    // callers such as libuv retry with ordinary reads and writes.
-    if nr == shim_syscalls::SENDFILE { return -22; }
-    if nr == shim_syscalls::CAPSET {
-        return shim_syscalls::capset(arg, second, thread.tid, |src| exchange_user_word(src, 0, 0));
+    use shim_syscalls::LocalCall::*;
+    let Some(call) = shim_syscalls::local_call(nr) else { return -38 };
+    match call {
+        // EINVAL lets libuv fall back to ordinary reads and writes.
+        Sendfile => -22,
+        Capset => shim_syscalls::capset(arg, second, thread.tid, |src| exchange_user_word(src, 0, 0)),
+        Prctl => shim_syscalls::prctl(arg, second, third, fourth, fifth),
+        Identity => shim_syscalls::process_identity(arg, second as u32, third as u32, nr, thread),
+        SignalMask => shim_syscalls::signal_mask(arg, second, third, fourth, thread, exchange_user_word),
+        SignalAction => {
+            if fourth != 8 { return -22; }
+            let Some(offset) = shim_syscalls::action_offset(arg, second != 0) else { return -22 };
+            if second == 0 && third == 0 { return 0; }
+            unsafe extern "C" { fn exchange_record(input: u64, output: u64, offset: usize) -> u64; }
+            // SAFETY: the monitor checks both buffers and the private record offset.
+            if unsafe { exchange_record(second, third, offset) } == 0 { 0 } else { -14 }
+        }
+        TimeOfDay => shim_syscalls::gettimeofday(arg, second, clock_sample, copy_to_user),
+        Time => {
+            let (seconds, _) = clock_sample(0);
+            shim_syscalls::time(arg, seconds, |dst, value| copy_to_user(dst, &value.to_le_bytes()))
+        }
+        Clock => {
+            let write = |dst, first: u64, second: u64| {
+                let mut bytes = [0; 16];
+                bytes[..8].copy_from_slice(&first.to_le_bytes());
+                bytes[8..].copy_from_slice(&second.to_le_bytes());
+                copy_to_user(dst, &bytes)
+            };
+            if nr == shim_syscalls::CLOCK_GETRES { shim_syscalls::clock_getres(arg, second, write) }
+            else { shim_syscalls::clock_gettime(arg, second, clock_sample, write) }
+        }
     }
-    if nr == shim_syscalls::PRCTL {
-        return shim_syscalls::prctl(arg, second, third, fourth, fifth);
-    }
-    if nr == shim_syscalls::RT_SIGACTION {
-        if fourth != 8 { return -22; }
-        let Some(offset) = shim_syscalls::action_offset(arg, second != 0) else { return -22 };
-        unsafe extern "C" { fn exchange_record(input: u64, output: u64, offset: usize) -> u64; }
-        // SAFETY: the assembly follows SysV and passes integer operands to the
-        // monitor, which checks both user buffers and the private record offset.
-        return if unsafe { exchange_record(second, third, offset) } == 0 { 0 } else { -14 };
-    }
-    if nr == shim_syscalls::RT_SIGPROCMASK {
-        return shim_syscalls::signal_mask(arg, second, third, fourth, thread, exchange_user_word);
-    }
-    if nr == shim_syscalls::GETTIMEOFDAY {
-        return shim_syscalls::gettimeofday(arg, second, clock_sample, copy_to_user);
-    }
-    if nr == shim_syscalls::TIME {
-        let (seconds, _) = clock_sample(0);
-        return shim_syscalls::time(arg, seconds, |dst, value| copy_to_user(dst, &value.to_le_bytes()));
-    }
-    if matches!(nr, shim_syscalls::CLOCK_GETTIME | shim_syscalls::CLOCK_GETRES) {
-        let write = |dst, first: u64, second: u64| {
-            let mut bytes = [0; 16];
-            bytes[..8].copy_from_slice(&first.to_le_bytes());
-            bytes[8..].copy_from_slice(&second.to_le_bytes());
-            copy_to_user(dst, &bytes)
-        };
-        return if nr == shim_syscalls::CLOCK_GETRES { shim_syscalls::clock_getres(arg, second, write) }
-            else { shim_syscalls::clock_gettime(arg, second, clock_sample, write) };
-    }
-    shim_syscalls::process_identity(arg, second as u32, third as u32, nr, thread)
 }
 
 fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
