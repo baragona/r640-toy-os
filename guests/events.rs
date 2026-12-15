@@ -10,7 +10,9 @@ use crate::link::channel::lane::{Consumer, Producer};
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 use crate::link::channel::LOCAL_SOCKET_BYTES as LOCAL_BYTES;
 pub(super) const PIPE_BYTES: usize = crate::link::channel::SOCKET_PAYLOAD;
-const PIPE_BUFFERS: usize = crate::link::channel::budget(option_env!("PIPE_BUFFERS"), N / 2, N / 2);
+// Each process has N descriptor slots. All processes draw pipe pairs from
+// the service's shared object pool, even when they reuse the same fd numbers.
+const PIPE_BUFFERS: usize = crate::link::channel::budget(option_env!("PIPE_BUFFERS"), N / 2, OBJECTS / 2);
 struct Pipe {
     bytes: [AtomicU8; PIPE_BYTES],
     head: AtomicU32,
@@ -1413,10 +1415,23 @@ fn undelivered_rights_release_the_socket() {
 #[test]
 fn pipe_storage_budget_is_reusable_and_independent_of_socket_slots() {
     let mut events = Events::new();
-    let mut last = [0; 2];
-    for _ in 0..PIPE_BUFFERS { last = events.pipe(0).unwrap(); }
+    let mut pipes = Vec::new();
+    for i in 0..PIPE_BUFFERS {
+        events.select_process(i / (N / 2)).unwrap();
+        let pair = events.pipe(0).unwrap();
+        assert_eq!(events.write(pair[1] as u64, &[i as u8]), 1);
+        pipes.push((events.process, pair));
+    }
     assert_eq!(events.pipe(0), Err(-23));
     if 2 * PIPE_BUFFERS < N { assert!(events.socket_pair(1).is_ok()); }
+    for (i, (process, [reader, _])) in pipes.iter().copied().enumerate() {
+        events.select_process(process).unwrap();
+        let mut byte = [0];
+        assert_eq!(events.read(reader as u64, &mut byte), 1);
+        assert_eq!(byte, [i as u8]);
+    }
+    let (process, last) = pipes.pop().unwrap();
+    events.select_process(process).unwrap();
     for fd in last { assert_eq!(events.close(fd as u64), 0); }
     assert!(events.pipe(0).is_ok());
 }
