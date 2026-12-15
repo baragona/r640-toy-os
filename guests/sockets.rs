@@ -1824,16 +1824,19 @@ impl<'a> Sockets<'a> {
                         let page = Link::socket_endpoint(channel::worker_mailbox(worker)).socket_control();
                         let program = page.worker_program.load(Acquire);
                         if page.fork_generation.load(Acquire) != self.worker_generations[worker] { return None; }
-                        return self.files.program_path(program);
+                        return Some((self.files.program_path(program)?, false));
                     }
-                    if suffix == b"cwd" { return self.files.process_directory(table); }
+                    if suffix == b"cwd" { return self.files.cwd_link(table); }
                     let number = suffix.strip_prefix(b"fd/")?;
                     let fd = if number == b"0" { 0 } else { positive_decimal(number)? };
                     self.files.descriptor_path(table, u64::from(fd))
                 });
-                if let Some(path) = target {
-                    copied = path.len().min(c as usize).min(LIMIT);
-                    self.reply[8..8 + copied].copy_from_slice(&path[..copied]);
+                if let Some((path, deleted)) = target {
+                    let suffix: &[u8] = if deleted { b" (deleted)" } else { b"" };
+                    copied = (path.len() + suffix.len()).min(c as usize).min(LIMIT);
+                    let n = path.len().min(copied);
+                    self.reply[8..8 + n].copy_from_slice(&path[..n]);
+                    self.reply[8 + n..8 + copied].copy_from_slice(&suffix[..copied - n]);
                     copied as i64
                 } else {
                     match self.files.link_target(body, &mut self.reply[8..8 + (c as usize).min(LIMIT)]) {

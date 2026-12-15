@@ -96,6 +96,7 @@ impl<const N: usize> Blocks<N> {
 pub struct TemporaryFile {
     name: [u8; 192],
     name_len: usize,
+    deleted: bool,
     pub mode: u32,
     pub symlink: bool,
     pub fifo: Option<usize>,
@@ -107,7 +108,7 @@ pub struct TemporaryFile {
 }
 impl TemporaryFile {
     pub const fn empty() -> Self {
-        Self { name: [0; 192], name_len: 0, mode: 0, symlink: false, fifo: None, write_lock_owner: None, head: NONE, cursor: NONE, length: 0, modified: [0; 2] }
+        Self { name: [0; 192], name_len: 0, deleted: false, mode: 0, symlink: false, fifo: None, write_lock_owner: None, head: NONE, cursor: NONE, length: 0, modified: [0; 2] }
     }
     pub fn create<const N: usize>(&mut self, pool: &mut Blocks<N>, name: &[u8], mode: u32) -> Result<(), i64> {
         if name.is_empty() || name.len() > self.name.len() { return Err(-36); }
@@ -118,14 +119,19 @@ impl TemporaryFile {
         self.mode = mode;
         Ok(())
     }
-    pub fn name(&self) -> &[u8] { &self.name[..self.name_len] }
+    pub fn name(&self) -> &[u8] {
+        if self.deleted { b"" } else { &self.name[..self.name_len] }
+    }
+    pub fn proc_link(&self) -> Option<(&[u8], bool)> {
+        (self.name_len != 0).then_some((&self.name[..self.name_len], self.deleted))
+    }
     pub fn rename(&mut self, name: &[u8]) -> Result<(), i64> {
         let dest = self.name.get_mut(..name.len()).ok_or(-36)?;
         dest.copy_from_slice(name);
         self.name_len = name.len();
         Ok(())
     }
-    pub fn unlink(&mut self) { self.name_len = 0; }
+    pub fn unlink(&mut self) { self.deleted = true; }
     // The service has no wall clock. Use distinct logical seconds so even
     // clients that compare only whole seconds notice same-size edits.
     fn touch<const N: usize>(&mut self, pool: &mut Blocks<N>) {
@@ -176,7 +182,7 @@ impl TemporaryFile {
     // the descriptor and the mapping access the same contiguous blocks.
     pub fn map<const N: usize>(&mut self, pool: &mut Blocks<N>, slot: usize, len: usize,
         pinned: impl Fn(usize) -> bool) -> Result<usize, i64> {
-        if self.name_len != 0 || self.fifo.is_some() || self.length != len || len == 0
+        if !self.name().is_empty() || self.fifo.is_some() || self.length != len || len == 0
             || slot >= PENDING { return Err(-22); }
         let pages = len.div_ceil(BLOCK);
         if self.head >= Blocks::<N>::RESERVED {

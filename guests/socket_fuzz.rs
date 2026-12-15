@@ -289,8 +289,12 @@ fn scan_directory_by_descriptor(service: &mut sockets::Sockets) {
     let (ret, stat) = request(service, 0, [NEWFSTATAT, cwd, 0, 0], path);
     assert_eq!(ret, 0);
     assert_eq!(&stat[88..96], &123i64.to_ne_bytes());
+    let held = u64::try_from(request(service, 0, [OPENAT, cwd, 0, 0], path).0).unwrap();
     assert_eq!(request(service, 0, [UNLINK, 0, 0, 0], path).0, 0);
     assert_eq!(request(service, 0, [UTIMENSAT, cwd, 1, 0], &packet).0, -2);
+    let deleted = format!("/proc/self/fd/{held}");
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 256], deleted.as_bytes()).1, b"/tmp/copy (deleted)");
+    assert_eq!(request(service, 0, [CLOSE, held, 0, 0], &[]).0, 0);
     let dir = b"/tmp/scan";
     assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], dir).0, 0);
     let fd = request(service, 0, [OPENAT, cwd, 0, 0x90000], dir).0;
@@ -316,7 +320,12 @@ fn scan_directory_by_descriptor(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [CLOSE, copy, 0, 0], &[]).0, 0);
     assert_eq!(request(service, 0, [GETDENTS64, fd, 0, 128], &[]), first);
     assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CHDIR, 0, 0, 0], dir).0, 0);
     assert_eq!(request(service, 0, [UNLINKAT, cwd, 0, 0x200], dir).0, 0);
+    assert_eq!(request(service, 0, [GETCWD, 0, 0, 256], &[]).0, -2);
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 256], b"/proc/self/cwd").1, b"/tmp/scan (deleted)");
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 12], b"/proc/self/cwd").1, b"/tmp/scan (d");
+    assert_eq!(request(service, 0, [CHDIR, 0, 0, 0], &before[..before.len()-1]).0, 0);
 }
 
 // Passenger keeps a directory handle and opens its worker's response relative to it.

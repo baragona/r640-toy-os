@@ -299,10 +299,12 @@ impl Open {
     fn writable(self) -> bool { matches!(self.status_flags & 3, 1 | 2) }
 }
 
+const DIRECTORY_BYTES: usize = 112;
+
 #[derive(Clone, Copy)]
 struct TemporaryDirectory {
     modified: [i64; 2],
-    name: [u8; 112],
+    name: [u8; DIRECTORY_BYTES],
     length: usize,
     mode: u32,
 }
@@ -400,7 +402,7 @@ pub fn strip_current_directory(mut path: &[u8]) -> &[u8] {
 enum WorkingDirectory {
     Image(&'static [u8]),
     Temporary(usize),
-    Detached,
+    Detached { name: [u8; DIRECTORY_BYTES], length: usize },
 }
 
 pub struct Files {
@@ -474,7 +476,7 @@ impl Files {
     }
 
     fn for_image(image: ImageDirectory, storage: WritableStorage) -> Self {
-        let mut directories = [TemporaryDirectory { modified: [0; 2], name: [0; 112], length: 0, mode: 0 }; TEMP_DIRS];
+        let mut directories = [TemporaryDirectory { modified: [0; 2], name: [0; DIRECTORY_BYTES], length: 0, mode: 0 }; TEMP_DIRS];
         if let Some(path) = extra_mount() {
             directories[0].name[..path.len()].copy_from_slice(path);
             directories[0].length = path.len();
@@ -520,11 +522,18 @@ impl Files {
     fn directory_path(&self, dir: WorkingDirectory) -> &[u8] {
         match dir {
             WorkingDirectory::Image(path) => path,
-            WorkingDirectory::Detached => b"",
+            WorkingDirectory::Detached { .. } => b"",
             WorkingDirectory::Temporary(i) => {
                 let d = &self.temporary_directories[i];
                 &d.name[..d.length]
             }
+        }
+    }
+
+    pub fn cwd_link(&self, table: usize) -> Option<(&[u8], bool)> {
+        match self.directories.get(table)? {
+            WorkingDirectory::Detached { name, length } => Some((&name[..*length], true)),
+            dir => Some((self.directory_path(*dir), false)),
         }
     }
 
@@ -599,7 +608,7 @@ impl Files {
     fn walk_directory(&self, path: &[u8], boundary: Option<&[u8]>) -> Result<WorkingDirectory, i64> {
         if path.is_empty() { return Err(-2); }
         let mut cwd = if path.starts_with(b"/") { WorkingDirectory::Image(b"/") } else { self.directories[self.process] };
-        if cwd == WorkingDirectory::Detached { return Err(-2); }
+        if matches!(cwd, WorkingDirectory::Detached { .. }) { return Err(-2); }
         let mut scratch = [0; 256];
         for name in path.split(|&byte| byte == b'/') {
             let dir = self.directory_path(cwd);
@@ -864,12 +873,12 @@ impl Files {
 
     // Resolve a redirected descriptor in its owner's table without switching
     // the current process or granting access to the open description.
-    pub fn descriptor_path(&self, table: usize, fd: u64) -> Option<&[u8]> {
+    pub fn descriptor_path(&self, table: usize, fd: u64) -> Option<(&[u8], bool)> {
         let slot = self.handles.get(table)?.get(Self::index(fd))?.as_ref()?;
         let open = self.descriptions.get(usize::from(slot.description))?.as_ref()?;
         match open.node {
-            Node::Temporary(i) => Some(self.temporary.get(i)?.name()).filter(|path| !path.is_empty()),
-            Node::Null => Some(b"/dev/null"),
+            Node::Temporary(i) => self.temporary.get(i)?.proc_link(),
+            Node::Null => Some((b"/dev/null", false)),
             _ => None,
         }
     }
@@ -1425,7 +1434,10 @@ impl Files {
         // Unlink the name even when another process still holds the cwd.
         // Reusing either the name or the slot must never reattach that process.
         for cwd in &mut self.directories {
-            if *cwd == WorkingDirectory::Temporary(index) { *cwd = WorkingDirectory::Detached; }
+            if *cwd == WorkingDirectory::Temporary(index) {
+                let d = &self.temporary_directories[index];
+                *cwd = WorkingDirectory::Detached { name: d.name, length: d.length };
+            }
         }
         self.temporary_directories[index].length = 0;
         0
