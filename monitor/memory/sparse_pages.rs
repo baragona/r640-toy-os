@@ -76,6 +76,20 @@ impl Sparse {
         }).then_some(frame)
     }
 
+    // Validate the entire interval before copying. A short final run or a
+    // read-only page must never leave a partially written syscall result.
+    pub fn permits(&self, ram: &Ram, start: usize, len: usize, access: u8) -> bool {
+        let Some(end) = start.checked_add(len) else { return false };
+        let mut addr = start;
+        while addr < end {
+            let Some(run) = self.runs.iter().find(|r| r.contains(addr)) else { return false };
+            let next = end.min(run.end);
+            if self.translate(ram, addr, next - addr, access).is_none() { return false; }
+            addr = next;
+        }
+        true
+    }
+
     // Allocate every missing level and the data in a single transaction.
     // The ordinary allocator zeroes the frames and leaves the low PTEs absent.
     fn allocate(&mut self, ram: &Ram, start: usize, end: usize, auto_flip: bool) -> Result<usize, i32> {
@@ -238,7 +252,22 @@ impl Sparse {
             }
             let next = self.runs.iter().filter(|r| r.start > cursor)
                 .map(|r| r.start).min().unwrap_or(end).min(end);
-            match self.allocate(ram, cursor, next, false) {
+            // Ordinary data can span physical holes. Keep code allocations
+            // contiguous and preserve the same rollback for every new run.
+            let mut next = next;
+            let allocation = self.allocate(ram, cursor, next, false).or_else(|error| {
+                if next - cursor > super::STACK_TOP || self.in_code(cursor) { return Err(error); }
+                // Retry once with the largest available block, reserving
+                // room for the missing levels on this first page's path.
+                let missing = LEVELS.into_iter().filter(|&shift| self.table(cursor, shift).is_none()).count();
+                let available = ram.allocation_stats()[3].saturating_sub(missing * PAGE);
+                let boundary = (cursor | (super::STACK_TOP - 1)) + 1;
+                let bytes = available.min(boundary - cursor);
+                if bytes == 0 || bytes >= next - cursor { return Err(error); }
+                next = cursor + bytes;
+                self.allocate(ram, cursor, next, false)
+            });
+            match allocation {
                 Ok(index) => added[index] = true,
                 Err(error) => {
                     for (run, new) in self.runs.iter_mut().zip(added) {
@@ -353,6 +382,21 @@ impl Sparse {
 }
 
 impl Ram {
+    // Only retry if there are enough free frames for the full mapping.
+    // Page tables count against the same grant and may still cause ENOMEM.
+    pub(crate) fn fragmented_buffer(&self, len: usize) -> Result<usize, i32> {
+        if self.allocation_stats()[2] < len { return Err(ENOMEM); }
+        self.11.wait(|s| {
+            let previous = s.ranges;
+            let base = s.ranges.reserve(START, len)?;
+            if let Err(error) = s.change(self, base, len, Some(3)) {
+                s.ranges = previous;
+                return Err(error);
+            }
+            Ok(base)
+        })
+    }
+
     // Commit the allocator header up front. A failed reservation or first
     // commitment must leave both address space and physical budget unchanged.
     pub(crate) fn demand_buffer(&self, len: usize) -> Result<usize, i32> {

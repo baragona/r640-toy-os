@@ -1258,11 +1258,27 @@ impl Ram {
     pub fn physical(&self, guest: usize) -> Option<u64> {
         self.with_backing(guest, 1, |bytes| bytes.as_ptr() as u64)
     }
+    fn copy_chunks(&self, addr: usize, len: usize, write: bool, mut copy: impl FnMut(usize, &[AtomicU8])) -> bool {
+        if addr < sparse_pages::START {
+            return self.with_backing(addr, len, |range| copy(0, range)).is_some();
+        }
+        self.11.wait(|s| {
+            if !s.permits(self, addr, len, if write { 2 } else { 1 }) { return false; }
+            let mut offset = 0;
+            while offset < len {
+                let at = addr + offset;
+                let n = (len - offset).min(PAGE - at % PAGE);
+                let Some(frame) = s.translate(self, at, n, 0) else { return false };
+                if self.with_backing(frame, n, |range| copy(offset, range)).is_none() { return false; }
+                offset += n;
+            }
+            true
+        })
+    }
     pub fn write(&self, addr: usize, bytes: &[u8]) -> bool {
-        if addr >= sparse_pages::START && !self.user_range(addr, bytes.len(), true) { return false; }
-        self.with_backing(addr, bytes.len(), |range| {
-            for (slot, b) in range.iter().zip(bytes) { slot.store(*b, Relaxed); }
-        }).is_some()
+        self.copy_chunks(addr, bytes.len(), true, |offset, range| {
+            for (slot, b) in range.iter().zip(&bytes[offset..]) { slot.store(*b, Relaxed); }
+        })
     }
     fn has_service_stack(&self, role: Role) -> bool {
         role == Role::Kernel && LARGE_KERNEL_STACK && self.10.wait(|slot| slot.is_some())
@@ -1296,7 +1312,7 @@ impl Ram {
             return false;
         };
         if addr >= sparse_pages::START {
-            return self.11.wait(|s| s.translate(self, addr, len, perm as u8).is_some());
+            return self.11.wait(|s| s.permits(self, addr, len, perm as u8));
         }
         addr >= if self.high().is_some() { LINUX_USER_START } else { ENTRY }
             && end < self.user_memory_end()
@@ -1317,9 +1333,9 @@ impl Ram {
             }).unwrap_or(false)
     }
     pub fn read(&self, addr: usize, dst: &mut [u8]) -> bool {
-        self.with_backing(addr, dst.len(), |range| {
-            for (b, slot) in dst.iter_mut().zip(range) { *b = slot.load(Relaxed); }
-        }).is_some()
+        self.copy_chunks(addr, dst.len(), false, |offset, range| {
+            for (b, slot) in dst[offset..].iter_mut().zip(range) { *b = slot.load(Relaxed); }
+        })
     }
     fn word(&self, addr: usize, value: u64) {
         self.write(addr, &value.to_le_bytes());
