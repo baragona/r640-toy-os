@@ -996,6 +996,30 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
         assert_eq!(&local[4..8], &ip);
     }
     assert_eq!(request(service, 0, [GETPEERNAME, fd, 0, 0], &[]), (0, address.to_vec()));
+    // A child can replace an inherited connection without taking the parent's lane.
+    if fd == 3 && channel::BANK_WORKERS > 0 && channel::CONTAINER_PROCESS && !net::LOOPBACK_CLIENT {
+        let slot = channel::worker_mailbox(0);
+        let child = &link::SOCKET_CALL[slot];
+        let old = child.file_table.swap(channel::worker_table(0) as u8, Relaxed);
+        child.fork_parent_table.store(0, Relaxed);
+        child.fork_generation.store(305, std::sync::atomic::Ordering::Release);
+        let (rc, pair) = request(service, slot, [SOCKETPAIR, 1, 1, 0], &[]);
+        assert_eq!(rc, 0);
+        let src = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+        let dst = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+        assert_eq!(request(service, slot, [DUP2, src, fd, 0], &[]).0, 3);
+        assert_eq!(request(service, slot, [WRITE, fd, 0, 1], b"x").0, 1);
+        assert_eq!(request(service, slot, [READ, dst, 0, 1], &[]).1, b"x");
+        for handle in [src, dst, fd] {
+            assert_eq!(request(service, slot, [CLOSE, handle, 0, 0], &[]).0, 0);
+        }
+        assert_eq!(peer.write(b"p"), Ok(1));
+        assert_eq!(request(service, slot, [READ, fd, 0, 1], &[]).0, -9);
+        assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).1, b"p");
+        child.fork_generation.store(0, std::sync::atomic::Ordering::Release);
+        child.file_table.store(old, Relaxed);
+        assert_eq!(request(service, 0, [GETPEERNAME, fd, 0, 0], &[]), (0, address.to_vec()));
+    }
     // A live connection to a sibling must not consume the ability to
     // create process-local listeners. Subsequent traffic still uses the peer.
     if channel::CONTAINER_PROCESS && !net::LOOPBACK_CLIENT {

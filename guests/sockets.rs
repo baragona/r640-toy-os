@@ -1110,11 +1110,10 @@ impl<'a> Sockets<'a> {
             }
             DUP2 => 'duplicate: {
                 let pipe = !shell && pipe_inode.is_some();
-                // duplicate_at releases only the caller's old loopback handle.
-                // Native connections still occupy their stream slots.
+                // The stream pool is shared, but replacement affects only the
+                // caller's descriptor. Poll releases the lane after its last owner.
                 let unix = !shell && is_local && self.events.private_port(fd).is_none()
-                    && (b < 3 || b == LISTENER || STREAM_FDS.contains(&b))
-                    && Stream::index(&self.streams, b).is_none();
+                    && (b < 3 || b == LISTENER || STREAM_FDS.contains(&b));
                 let worker = (0..crate::link::channel::BANK_WORKERS)
                     .any(|w| crate::link::channel::worker_table(w) == process);
                 let mut flags = c;
@@ -1124,7 +1123,9 @@ impl<'a> Sockets<'a> {
                     let result = self.events.duplicate_at(fd, b, c != 0);
                     if result < 0 || fd == b { break 'duplicate result; }
                     if b == listener_fd { Self::release_listener(&mut self.descriptors, &mut self.listener, process); }
-                    if b == CLIENT { self.descriptors[process].streams[0] = None; }
+                    if let Some(index) = Stream::index(&self.streams, b) {
+                        self.descriptors[process].streams[index] = None;
+                    }
                     if b >= 3 {
                         self.files.close(b);
                         break 'duplicate result;
