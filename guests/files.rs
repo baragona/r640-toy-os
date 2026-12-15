@@ -538,6 +538,7 @@ impl Files {
         if let Some(i) = self.temporary_directories.iter().position(|d| d.matches(path)) {
             return Ok(WorkingDirectory::Temporary(i));
         }
+        if self.temporary_index(path).is_some() { return Err(-20); }
         self.image_directory(path).map(WorkingDirectory::Image)
     }
 
@@ -585,7 +586,14 @@ impl Files {
     }
 
     pub fn change_directory(&mut self, path: &[u8]) -> i64 {
-        if path.is_empty() { return -2; }
+        match self.walk_directory(path, None) {
+            Ok(dir) => { self.directories[self.process] = dir; 0 }
+            Err(errno) => errno,
+        }
+    }
+
+    fn walk_directory(&self, path: &[u8], boundary: Option<&[u8]>) -> Result<WorkingDirectory, i64> {
+        if path.is_empty() { return Err(-2); }
         let mut cwd = if path.starts_with(b"/") { WorkingDirectory::Image(b"/") } else { self.directories[self.process] };
         let mut scratch = [0; 256];
         for name in path.split(|&byte| byte == b'/') {
@@ -593,28 +601,40 @@ impl Files {
             match name {
                 b"" | b"." => (),
                 b".." => {
+                    if Some(dir) == boundary { return Err(-2); }
                     let slash = dir.iter().rposition(|&b| b == b'/').unwrap_or(0);
-                    cwd = match self.directory_named(&dir[..slash.max(1)]) {
-                        Ok(parent) => parent,
-                        Err(e) => return e,
-                    };
+                    cwd = self.directory_named(&dir[..slash.max(1)])?;
                 }
                 _ => {
                     let prefix = if dir == b"/" { 0 } else { dir.len() };
                     let end = prefix + 1 + name.len();
-                    if end > scratch.len() { return -36; }
+                    if end > scratch.len() { return Err(-36); }
                     scratch[..prefix].copy_from_slice(&dir[..prefix]);
                     scratch[prefix] = b'/';
                     scratch[prefix + 1..end].copy_from_slice(name);
-                    cwd = match self.directory_named(&scratch[..end]) {
-                        Ok(dir) => dir,
-                        Err(e) => return e,
-                    };
+                    cwd = self.directory_named(&scratch[..end])?;
                 }
             }
         }
-        self.directories[self.process] = cwd;
-        0
+        Ok(cwd)
+    }
+
+    // Resolve dot components before looking up a writable file. Check each
+    // directory on the way so a missing prefix cannot be erased by "..".
+    pub fn mounted_path<'a>(&self, path: &'a [u8], out: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
+        let Some(root) = mount_for_child(path) else { return Ok(path); };
+        if !path.split(|&c| c == b'/').any(|part| matches!(part, b".." | b".")) { return Ok(path); }
+        let slash = path.iter().rposition(|&c| c == b'/').ok_or(-2)?;
+        let (parent, name) = match &path[slash + 1..] {
+            b"." | b".." => (path, &[][..]),
+            _ => (&path[..slash], &path[slash..]),
+        };
+        let dir = self.directory_path(self.walk_directory(parent, Some(root))?);
+        let len = dir.len() + name.len();
+        if len > out.len() { return Err(-36); }
+        out[..dir.len()].copy_from_slice(dir);
+        out[dir.len()..len].copy_from_slice(name);
+        Ok(&out[..len])
     }
 
     fn index(fd: u64) -> usize {

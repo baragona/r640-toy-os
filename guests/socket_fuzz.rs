@@ -1587,6 +1587,16 @@ fn socket_packets_and_ethernet_frames() {
         for fd in held { assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0); }
         let fd = request(&mut service, 0, [abi::OPENAT, cwd, 0o640, 0xc2], b"./probe").0;
         assert!(fd >= 0, "relative create in tmpfs returned {fd}");
+        let via_parent = b"logs/../probe";
+        assert_eq!(request(&mut service, 0, [abi::FACCESSAT2, cwd, 0, 0], via_parent).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::SCRIPT_HEADER, 0, 0, 0], via_parent).0, -13);
+        let open = [abi::OPENAT, cwd, 0, 0];
+        let alias = request(&mut service, 0, open, via_parent).0;
+        assert!(alias >= 0);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, alias as u64, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, open, b"missing/../probe").0, -2);
+        assert_eq!(request(&mut service, 0, open, b"probe/../probe").0, -20);
+        assert_eq!(request(&mut service, 0, open, b"/tmp/../www").0, -2);
         assert_eq!(request(&mut service, 0, [abi::CHMOD, 0, 0o644, 0], b"probe").0, 0);
         let (status, stat) = request(&mut service, 0, [abi::NEWFSTATAT, fd as u64, 0, 0x1000], &[]);
         assert_eq!(status, 0);

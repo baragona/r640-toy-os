@@ -927,6 +927,14 @@ impl<'a> Sockets<'a> {
             absolute[prefix + 1..prefix + 1 + body.len()].copy_from_slice(body);
             &absolute[..prefix + 1 + body.len()]
         } else { body };
+        let mut resolved = [0; 256];
+        let body = if !too_long && (matches!(nr, SCRIPT_HEADER | READLINK | CHMOD | CHOWN)
+            || matches!(nr, OPENAT | NEWFSTATAT | FACCESSAT2) && fd as i32 == -100) {
+            match self.files.mounted_path(body, &mut resolved) {
+                Ok(path) => path,
+                Err(errno) => return self.reject(-errno),
+            }
+        } else { body };
         // Follow one final link inside the writable mount. Never redirect a
         // pathname into a device, proc descriptor or another mount.
         let mut target = [0; 256];
