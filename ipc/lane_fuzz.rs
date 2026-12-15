@@ -94,3 +94,40 @@ fn concurrent_peer_mutates_payload_head_and_acknowledgment() {
         }
     });
 }
+
+#[test]
+fn frame_slot_bounds_and_recovers_from_untrusted_headers() {
+    let mut seed = 0xfa73_2194;
+    for i in 0..8192 {
+        let bytes = [const { AtomicU8::new(7) }; 16];
+        let seen = if i % 8 == 0 { u32::MAX } else { next(&mut seed) };
+        let delta = [0, 1, 1, next(&mut seed)][i % 4];
+        let published = seen.wrapping_add(delta);
+        let head = AtomicU32::new(published);
+        let cursor = AtomicU32::new(seen);
+        let n = [0, 1, 8, 12, 16, 17, u32::MAX, next(&mut seed)][next(&mut seed) as usize % 8];
+        let length = AtomicU32::new(n);
+        let tx = Producer { bytes: &bytes, head: &head, readers: [&cursor] };
+        let rx = Consumer { bytes: &bytes, head: &head, cursor: &cursor };
+        if delta != 0 {
+            assert!(!tx.write_frame(&[2], &length, || panic!()));
+            assert_eq!(length.load(Relaxed), n);
+        }
+        let mut out = [9; 20];
+        let limit = if i % 3 == 0 { 10 } else { 20 };
+        let result = rx.read_frame(&mut out[..limit], &length, |size| size >= 8);
+        let mut expected = [9; 20];
+        if delta == 0 { assert_eq!(result, Ok(None)); }
+        else if delta == 1 && (8..=16).contains(&n) && n as usize <= limit {
+            expected[..n as usize].fill(7);
+            assert_eq!(result, Ok(Some(n as usize)));
+        } else { assert_eq!(result, Err(InvalidCursor)); }
+        assert_eq!(out, expected);
+        assert_eq!(cursor.load(Relaxed), published);
+        assert!(!rx.frame_pending());
+        assert!(!tx.write_frame(&[1; 17], &length, || panic!()));
+        assert!(tx.write_frame(&[3], &length, || {}));
+        assert_eq!(rx.read_frame(&mut out, &length, |_| true), Ok(Some(1)));
+        assert_eq!(out[0], 3);
+    }
+}

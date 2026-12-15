@@ -22,6 +22,11 @@ through eight each holds 256 bytes, and with nine through sixteen each holds
 Writes can return partial progress. A private client with two upstreams
 can use every lane on both grants concurrently.
 
+Exact address and port grants on private streams connect the two service
+VMs directly. The local TCP fallback in `sockets.rs` handles packets addressed
+to the service itself. Applications still enter the monitor for socket I/O.
+They have no direct mapping of the other container’s stream pages.
+
 ## Lane and event
 
 One producer publishes bytes to a fixed, nonempty set of consumers. Each
@@ -29,6 +34,13 @@ consumer publishes its own acknowledgment. The producer snapshots its head
 and each acknowledgment once and uses the least remaining room. A slow or
 dishonest reader can stall that lane. An independent lane per producer
 keeps other senders independent. Request and reply use opposite lanes.
+
+Mailbox endpoints use a one-frame lane in each direction for service calls,
+replies and Ethernet packets. The counter counts frames. One publication
+covers the payload, length and reset of the cancellation marker. The reader
+checks the counter and length before copying, then acknowledges the sampled
+counter even on a malformed frame. A sender cannot reuse the slot before
+that acknowledgment. Direction-specific size checks stay in the endpoint.
 
 Stream positions wrap at 2^32. Pipes use the same lanes inside the service,
 where descriptor operations serialize access. For a non-power-of-two pipe
@@ -102,7 +114,7 @@ or a monitor-owned aggregate. The existing socket wake path remains separate.
 
 The lane implementation supports multiple readers. Local streams use one
 reader per direction. Dynamic region membership, shared parking, device
-grants and migration of service RPC and NIC queues are future work.
+grants, pipelined RPC and direct application lanes are future work.
 
 ### File timestamps
 
@@ -117,7 +129,7 @@ Timeouts continue to use the separate monotonic clock.
 
 From `ipc/checks` inside the build container, run
 `RUSTFLAGS="--cfg loom" cargo test --locked --test ordering` to model
-publication, cursor wrap, slot reuse and doorbell races with parking. Mount
+byte and frame publication, cursor wrap, slot reuse and parking races. Mount
 `monitor` alongside `ipc` for the doorbell model. Only the models use Loom
 atomics. The OS has no dependency on the checks crate.
 

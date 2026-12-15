@@ -355,3 +355,34 @@ fn empty_futex_wake_cannot_miss_registration() {
         assert!(!(registered.join().unwrap() && skipped));
     });
 }
+
+#[test]
+fn frame_length_and_payload_stay_together_until_acknowledged() {
+    loom::model(|| {
+        let shared = Arc::new(([AtomicU8::new(0), AtomicU8::new(0)],
+            AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX), AtomicU32::new(0)));
+        let peer = shared.clone();
+        let reader = thread::spawn(move || {
+            let (bytes, head, cursor, length) = &*peer;
+            let rx = lane::Consumer { bytes, head, cursor };
+            let mut out = [0; 2];
+            let got = rx.read_frame(&mut out, length, |_| true).unwrap();
+            if got.is_some() {
+                assert_eq!(got, Some(2));
+                assert_eq!(out, [1, 2]);
+            }
+            got.is_some()
+        });
+        let (bytes, head, cursor, length) = &*shared;
+        let tx = lane::Producer { bytes, head, readers: [cursor] };
+        assert!(tx.write_frame(&[1, 2], length, || {}));
+        let reused = tx.write_frame(&[3], length, || {});
+        let consumed = reader.join().unwrap();
+        assert!(!reused || consumed);
+        let rx = lane::Consumer { bytes, head, cursor };
+        let mut out = [0; 2];
+        let got = rx.read_frame(&mut out, length, |_| true).unwrap();
+        assert_eq!((got, out), if reused { (Some(1), [3, 0]) }
+            else if consumed { (None, [0, 0]) } else { (Some(2), [1, 2]) });
+    });
+}

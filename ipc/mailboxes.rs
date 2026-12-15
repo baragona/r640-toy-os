@@ -1040,9 +1040,10 @@ impl<'a> Endpoint<'a> {
     pub fn peer_armed(&self) -> bool {
         reply_wait::needs_wake(&self.peer.waiting_for_reply)
     }
-    pub fn unread(&self) -> bool {
-        self.peer.published.load(Acquire) != self.own.acknowledged.load(Relaxed)
+    fn incoming(&self) -> lane::Consumer<'_> {
+        lane::Consumer { bytes: &self.peer.payload, head: &self.peer.published, cursor: &self.own.acknowledged }
     }
+    pub fn unread(&self) -> bool { self.incoming().frame_pending() }
 
     pub fn interrupt_read(&self) {
         self.own.interrupted.store((1u64 << 32) | u64::from(self.own.published.load(Acquire)), Release);
@@ -1060,18 +1061,12 @@ impl<'a> Endpoint<'a> {
         if !self.outbound.permits(bytes.len()) {
             return false;
         }
-        let previous = self.own.published.load(Relaxed);
-        if self.peer.acknowledged.load(Acquire) != previous {
-            core::hint::spin_loop();
-            return false;
-        }
-        for (slot, b) in self.own.payload.iter().zip(bytes) {
-            slot.store(*b, Relaxed);
-        }
-        self.own.interrupted.store(0, Relaxed);
-        self.own.length.store(bytes.len() as u32, Relaxed);
-        self.own.published.store(previous.wrapping_add(1), Release);
-        true
+        let tx = lane::Producer {
+            bytes: &self.own.payload, head: &self.own.published, readers: [&self.peer.acknowledged],
+        };
+        let sent = tx.write_frame(bytes, &self.own.length, || self.own.interrupted.store(0, Relaxed));
+        if !sent { core::hint::spin_loop(); }
+        sent
     }
     pub fn receive(&self, dst: &mut [u8]) -> Received {
         let result = self.try_receive(dst);
@@ -1094,27 +1089,10 @@ impl<'a> Endpoint<'a> {
     }
 
     fn receive_from(&self, dst: &mut [u8], source: Direction) -> Received {
-        let seen = self.own.acknowledged.load(Relaxed);
-        let next = self.peer.published.load(Acquire);
-        if next == seen {
-            return Received::Empty;
-        }
-        let len = self.peer.length.load(Relaxed) as usize;
-        // The peer controls all its page bytes. Validate once before indexing,
-        // and give the parser a private snapshot, even if the peer misbehaves.
-        let valid = next == seen.wrapping_add(1)
-            && source.permits(len)
-            && len <= dst.len();
-        if valid {
-            for (out, slot) in dst[..len].iter_mut().zip(&self.peer.payload) {
-                *out = slot.load(Relaxed);
-            }
-        }
-        self.own.acknowledged.store(next, Release);
-        if valid {
-            Received::Message(len)
-        } else {
-            Received::Invalid
+        match self.incoming().read_frame(dst, &self.peer.length, |len| source.permits(len)) {
+            Ok(None) => Received::Empty,
+            Ok(Some(n)) => Received::Message(n),
+            Err(_) => Received::Invalid,
         }
     }
 }

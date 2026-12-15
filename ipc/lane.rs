@@ -57,9 +57,8 @@ fn ring_bytes(bytes: &[AtomicU8], position: u32) -> impl Iterator<Item = &Atomic
 }
 
 impl<const N: usize> Producer<'_, N> {
-    fn space(&self, head: u32) -> Result<usize, InvalidCursor> {
+    fn space(&self, head: u32, capacity: usize) -> Result<usize, InvalidCursor> {
         if N == 0 { return Err(InvalidCursor); }
-        let capacity = self.bytes.len();
         let mut room = capacity;
         for cursor in self.readers {
             let used = distance(head, Event(cursor).observe(), capacity)?;
@@ -69,7 +68,7 @@ impl<const N: usize> Producer<'_, N> {
     }
 
     pub fn room(&self) -> Result<usize, InvalidCursor> {
-        self.space(self.head.load(Relaxed))
+        self.space(self.head.load(Relaxed), self.bytes.len())
     }
 
     pub fn write(&self, src: &[u8]) -> Result<usize, InvalidCursor> {
@@ -93,7 +92,7 @@ impl<const N: usize> Producer<'_, N> {
     {
         if !live() { return Ok(None); }
         let head = self.head.load(Relaxed);
-        let n = src.len().min(self.space(head)?);
+        let n = src.len().min(self.space(head, self.bytes.len())?);
         if whole && n < src.len() { return Ok(Some(0)); }
         // A detached reader can still be copying the previous lap. If it
         // sees any replacement byte it must also observe the departure,
@@ -108,7 +107,43 @@ impl<const N: usize> Producer<'_, N> {
     }
 }
 
+// A mailbox counts complete frames instead of bytes. A frame occupies
+// the entire slot until acknowledged, even for a short payload.
+impl Producer<'_, 1> {
+    pub fn write_frame(&self, src: &[u8], length: &AtomicU32, prepare: impl FnOnce()) -> bool {
+        let head = self.head.load(Relaxed);
+        if src.len() > self.bytes.len() || self.space(head, 1) != Ok(1) { return false; }
+        for (cell, &byte) in self.bytes.iter().zip(src) { cell.store(byte, Relaxed); }
+        prepare();
+        length.store(src.len() as u32, Relaxed);
+        Event(self.head).publish(advance(head, 1, 1));
+        true
+    }
+}
+
 impl Consumer<'_> {
+    pub fn frame_pending(&self) -> bool {
+        Event(self.head).observe() != self.cursor.load(Relaxed)
+    }
+
+    // Consume invalid frames once so a bad peer cannot wedge the next
+    // exchange. Never reread a peer-controlled counter or length.
+    pub fn read_frame(&self, dst: &mut [u8], length: &AtomicU32, permits: impl FnOnce(usize) -> bool)
+        -> Result<Option<usize>, InvalidCursor>
+    {
+        let cursor = self.cursor.load(Relaxed);
+        let head = Event(self.head).observe();
+        if head == cursor { return Ok(None); }
+        let n = length.load(Relaxed) as usize;
+        let valid = distance(head, cursor, 1) == Ok(1)
+            && n <= self.bytes.len() && n <= dst.len() && permits(n);
+        if valid {
+            for (out, cell) in dst[..n].iter_mut().zip(self.bytes) { *out = cell.load(Relaxed); }
+        }
+        Event(self.cursor).publish(head);
+        if valid { Ok(Some(n)) } else { Err(InvalidCursor) }
+    }
+
     fn pending(&self, cursor: u32) -> Result<usize, InvalidCursor> {
         distance(Event(self.head).observe(), cursor, self.bytes.len())
     }

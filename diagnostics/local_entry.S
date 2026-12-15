@@ -53,6 +53,23 @@ _start:
  jne bad
  cmpq $512,(%rsp)
  jne bad
+ # Reuse the service request and reply slots for socket(AF_INET, SOCK_STREAM) and close.
+ mov $128,%ebp
+2:
+ mov $2,%edi
+ mov $1,%esi
+ xor %edx,%edx
+ mov $41,%eax
+ syscall
+ test %rax,%rax
+ js bad
+ mov %rax,%rdi
+ mov $3,%eax
+ syscall
+ test %rax,%rax
+ jne bad
+ dec %ebp
+ jne 2b
  xor %edi,%edi
  jmp done
 bad:

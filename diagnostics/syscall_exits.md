@@ -334,3 +334,10 @@ Both processes exited with status zero in each run.
 This measures syscall and helper exits. The deliberate low-window page faults
 still enter the monitor. This probe does not measure elapsed speed, blocked
 waits, heap futexes, or a server workload.
+
+The current probe also opens and closes 128 stream sockets per container
+after the local checks. This phase was added after the historical comparison
+above. With the one-frame lanes, nested QEMU recorded 256 socket and 256
+close exits in addition to the two final exits. Both containers returned
+zero. This checks service RPC slot reuse. It does not measure data transfer
+between connected applications.
