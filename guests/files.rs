@@ -400,6 +400,7 @@ pub fn strip_current_directory(mut path: &[u8]) -> &[u8] {
 enum WorkingDirectory {
     Image(&'static [u8]),
     Temporary(usize),
+    Detached,
 }
 
 pub struct Files {
@@ -519,6 +520,7 @@ impl Files {
     fn directory_path(&self, dir: WorkingDirectory) -> &[u8] {
         match dir {
             WorkingDirectory::Image(path) => path,
+            WorkingDirectory::Detached => b"",
             WorkingDirectory::Temporary(i) => {
                 let d = &self.temporary_directories[i];
                 &d.name[..d.length]
@@ -527,7 +529,8 @@ impl Files {
     }
 
     pub fn process_directory(&self, table: usize) -> Option<&[u8]> {
-        Some(self.directory_path(*self.directories.get(table)?))
+        let path = self.directory_path(*self.directories.get(table)?);
+        (!path.is_empty()).then_some(path)
     }
 
     pub fn directory(&self) -> &[u8] {
@@ -570,6 +573,7 @@ impl Files {
     pub fn change_directory_fd(&mut self, fd: u64) -> i64 {
         let node = match self.handle(fd) { Ok(h) => h.node, Err(e) => return e };
         self.directories[self.process] = match node {
+            Node::RuntimeDirectory(i) if self.temporary_directories[i].length == 0 => return -2,
             Node::RuntimeDirectory(i) => WorkingDirectory::Temporary(i),
             Node::PackageDirectory(i, len) => {
                 let Some(path) = self.image.entry(i).and_then(|(p, _)| p.as_bytes().get(..len)) else { return -2; };
@@ -595,6 +599,7 @@ impl Files {
     fn walk_directory(&self, path: &[u8], boundary: Option<&[u8]>) -> Result<WorkingDirectory, i64> {
         if path.is_empty() { return Err(-2); }
         let mut cwd = if path.starts_with(b"/") { WorkingDirectory::Image(b"/") } else { self.directories[self.process] };
+        if cwd == WorkingDirectory::Detached { return Err(-2); }
         let mut scratch = [0; 256];
         for name in path.split(|&byte| byte == b'/') {
             let dir = self.directory_path(cwd);
@@ -1413,8 +1418,11 @@ impl Files {
             || self.temporary.iter().any(|f| below(f.name(), path))
             || events.named_paths().any(|(_, child)| below(child, path))
             || self.image.first_child(path).is_some() { return -39; }
-        // A cwd pins its slot so reuse cannot redirect a process to a new directory.
-        if self.directories.contains(&WorkingDirectory::Temporary(index)) { return -16; }
+        // Unlink the name even when another process still holds the cwd.
+        // Reusing either the name or the slot must never reattach that process.
+        for cwd in &mut self.directories {
+            if *cwd == WorkingDirectory::Temporary(index) { *cwd = WorkingDirectory::Detached; }
+        }
         self.temporary_directories[index].length = 0;
         0
     }
@@ -1434,6 +1442,7 @@ impl Files {
         fn resolve<'a>(cwd: &[u8], path: &'a [u8], scratch: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
             if path.is_empty() || path.contains(&0) { return Err(-2); }
             if path.starts_with(b"/") { return Ok(path); }
+            if cwd.is_empty() { return Err(-2); }
             let path = strip_current_directory(path);
             let prefix = cwd.strip_suffix(b"/").unwrap_or(cwd);
             let len = prefix.len() + 1 + path.len();
@@ -2176,7 +2185,7 @@ fn service_restart_restores_the_image_working_directory() {
 }
 
 #[test]
-fn child_inherits_temporary_directory_and_pins_its_slot() {
+fn removed_child_cwd_cannot_follow_reused_directory_slot() {
     let mut files = Files::new();
     let events = crate::events::Events::new();
     let path = b"/tmp/project";
@@ -2185,10 +2194,15 @@ fn child_inherits_temporary_directory_and_pins_its_slot() {
     files.inherit(Fork::new(0, 1).unwrap());
     assert_eq!(files.change_directory(b".."), 0);
     assert_eq!(files.directory(), b"/tmp");
-    assert_eq!(files.remove_directory(path, &events), -16);
+    assert_eq!(files.process_directory(1), Some(path.as_slice()));
+    assert_eq!(files.remove_directory(path, &events), 0);
+    assert_eq!(files.mkdir(path, 0o700), 0);
     files.select_process(1).unwrap();
-    assert_eq!(files.directory(), path);
+    assert_eq!(files.process_directory(1), None);
+    assert_eq!(files.change_directory(b".."), -2);
     assert_eq!(files.change_directory(b"missing/.."), -2);
+    assert!(files.directory().is_empty());
+    assert_eq!(files.change_directory(path), 0);
     assert_eq!(files.directory(), path);
     files.reset_process(1).unwrap();
     assert_eq!(files.remove_directory(path, &events), 0);

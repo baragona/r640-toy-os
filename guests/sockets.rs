@@ -912,6 +912,7 @@ impl<'a> Sockets<'a> {
         let mut absolute = [0; LIMIT];
         let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, SCRIPT_HEADER | READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
             || at_path && fd as i32 == -100);
+        if relative && base_path.is_empty() { return self.reject(2); }
         // The selected base is already a directory. Consume leading "./"
         // components without changing which directory owns the lookup.
         let body = if relative { crate::files::strip_current_directory(body) } else { body };
@@ -1675,6 +1676,7 @@ impl<'a> Sockets<'a> {
                 }
             }
             FCNTL if !matches!(b, 1 | 2) => -22,
+            GETCWD if self.files.directory().is_empty() => -2,
             GETCWD if c <= self.files.directory().len() as u64 => -34,
             GETCWD => {
                 let directory = self.files.directory();
@@ -1747,7 +1749,18 @@ impl<'a> Sockets<'a> {
             SYMLINK => self.files.symlink(body, &self.events),
             RENAME => self.files.rename(body, &self.events),
             UNLINKAT if fd as i32 != -100 => -9,
-            UNLINKAT if c == 0x200 => self.files.remove_directory(body, &self.events),
+            UNLINKAT if c == 0x200 => {
+                let result = self.files.remove_directory(body, &self.events);
+                if result == 0 {
+                    use crate::link::channel::{worker_mailbox, worker_table};
+                    for worker in 0..self.worker_generations.len() {
+                        if self.files.process_directory(worker_table(worker)).is_none() {
+                            Link::socket_endpoint(worker_mailbox(worker)).own.publish_exec_cwd(b"");
+                        }
+                    }
+                }
+                result
+            }
             UNLINKAT if c != 0 => -22,
             UNLINKAT | UNLINK => self.events.unix_unlink(body).unwrap_or_else(|| self.files.unlink(body)),
             SCRIPT_HEADER => match self.files.script_header(body, &mut self.reply[8..8 + SCRIPT_BYTES.min(LIMIT)]) {
