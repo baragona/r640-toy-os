@@ -259,3 +259,9 @@ configured bank size to raise that ceiling. For example, a primary importing
 many shared libraries can use `PRIMARY_MEMORY_MIB=512` with
 `LINUX_PREFORK_MIB=768`. This changes how much of each process's own bank is
 mapped. It does not allocate additional banks or change the peer's limit.
+
+For a process that needs more than 768 MiB, set both values to 1024.
+This fills the guest's 512 directory entries and leaves no spare slot
+for the Node JIT alias. Use it only for workloads without that alias.
+The bank size includes the image, stacks and page tables. Increasing
+it costs memory for each reserved worker bank, even for small children.

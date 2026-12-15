@@ -341,7 +341,7 @@ fn context_count(role: Role, ram: &Ram) -> usize {
 // backing above 4 MiB for conventional static x86-64 Linux executables.
 // Large process page tables and shim stacks can extend past the native
 // guest entry point. Keep the whole prefix supervisor-only for Linux.
-pub const LINUX_USER_START: usize = if shim_syscalls::WORKER_POOL_512 || shim_syscalls::WORKER_POOL_768 { SIGNAL_ACTIONS + PAGE } else { ENTRY };
+pub const LINUX_USER_START: usize = if shim_syscalls::PREFORK_MIB >= 512 { SIGNAL_ACTIONS + PAGE } else { ENTRY };
 const _: () = assert!(LINUX_USER_START <= super::channel::BASE);
 // The initial stack grows down within the private low bank. Keep the
 // grant window and a guard page below even the largest requested stack.
@@ -369,7 +369,7 @@ pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node")
     || matches!(env!("LINUX_MODE").as_bytes(), b"jit");
 pub const LINUX_END: usize = if shim_syscalls::LARGE_PREFORK {
     assert!(super::channel::PREFORK || super::channel::PRIVATE_ETHERNET);
-    if shim_syscalls::WORKER_POOL_768 { 768 << 20 } else if shim_syscalls::WORKER_POOL_512 { 512 << 20 } else if shim_syscalls::WORKER_POOL_384 { 384 << 20 } else { 448 << 20 }
+    shim_syscalls::PREFORK_MIB << 20
 } else if NODE || super::channel::PREFORK || super::channel::PRIVATE_ETHERNET
     || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
     // The second image has its own interpreter and imports, even when the primary is Redis.
@@ -935,7 +935,7 @@ impl Ram {
     }
     fn user_memory_end(&self) -> usize {
         let limit = if HIGH_TRAP_STACKS { self.extra_stacks().start } else { self.limit() };
-        if shim_syscalls::WORKER_POOL_768 { limit.min(shim_paging::UPPER_LEAF_BASE) } else { limit }
+        if shim_syscalls::PREFORK_MIB > 512 { limit.min(shim_paging::UPPER_LEAF_BASE) } else { limit }
     }
     // One table fits in the gap below fixed-address executables. Larger
     // windows occupy whole banks below the supervisor reservations instead.
