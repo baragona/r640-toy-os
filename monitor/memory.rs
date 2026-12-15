@@ -338,7 +338,8 @@ const _: () = assert!(LINUX_USER_START <= super::channel::BASE);
 pub(super) const LINUX_STACK_BYTES: usize = super::channel::budget(
     option_env!("INITIAL_STACK_PAGES"), 42, STACK_TOP / PAGE,
 ) * PAGE;
-const _: () = assert!(LINUX_STACK_BYTES >= 128 * 1024 &&
+const _: () = assert!(STACK_TOP - LINUX_STACK_BYTES <= boot::STACK_COPY_START
+    && boot::STACK_COPY_START < boot::INITIAL_STACK_END && boot::INITIAL_STACK_END <= STACK_TOP &&
     STACK_TOP - LINUX_STACK_BYTES >= super::resource_manager_calls::PAGE_WINDOW
         + (super::resource_manager_calls::PAGE_SLOTS + 1) * PAGE);
 const _: () = assert!(super::channel::TEST_REPORT < super::resource_manager_calls::PAGE_WINDOW ||

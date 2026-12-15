@@ -178,6 +178,12 @@ in `linux_compat/shim_syscalls.rs`. Each number selects one shim handler.
 The monitor rejects conflicting registrations at compile time. A local
 handler still pays for entry and any explicit copy hypercalls.
 
+Clock output and signal-mask word exchanges within the permanently mapped
+initial stack use direct copies. The loader guarantees the full interval
+for every Linux role. Other buffers still use checked monitor copies.
+Run `linux_compat/tests/stack_copy.py` with the shim build directory to
+exercise the compiled handler without a monitor.
+
 For rt_sigaction the shim checks the signal and mask size. Today
 the monitor intercepts #UD on SYSCALL and reflects it to the shim, then
 EXCHANGE_RECORD exits again if either user buffer is present. A local path needs guest

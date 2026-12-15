@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run with x86-64 Python and the output directory of build_shim.sh."""
+import ctypes as c
+from pathlib import Path
+import platform
+import struct
+import sys
+
+assert platform.machine() == "x86_64"
+build = Path(sys.argv[1])
+symbols = (build / "shim.map").read_text().splitlines()
+
+
+def address(name):
+    return int(next(line.split()[0] for line in symbols if line.split()[-1:] == [name]), 16)
+
+
+libc = c.CDLL(None)
+libc.mmap.restype = c.c_void_p
+
+
+def reserve(base, size):
+    # Private anonymous, MAP_FIXED_NOREPLACE. Never replace existing mappings.
+    assert libc.mmap(base, size, 3, 0x100022, -1, 0) == base
+
+
+image = (build / "shim.bin").read_bytes()
+base = address("shim_start")
+reserve(base, len(image) + 4096)
+c.memmove(base, image, len(image))
+assert libc.mprotect(base, len(image), 5) == 0
+clock = base + len(image)
+c.memmove(clock, struct.pack("<QQ", 8765, 1234), 16)
+assert libc.mprotect(clock, 4096, 1) == 0
+
+word = c.c_uint64
+thread = (word * 4)()
+dispatch = c.CFUNCTYPE(c.c_int64, *([word] * 7))(address("dispatch_shim_syscall"))
+context = c.addressof(thread)
+start, end = 0x1e0000, 0x1ff000
+reserve(start, end - start)
+# No monitor is present to satisfy CPUID copy calls.
+for dst in [start, start + 4093, end - 8]:
+    word.from_address(dst).value = 0xabcde
+    thread[2] = 0x12345
+    assert dispatch(2, dst, dst, 14, context, 8, 0) == 0
+    assert thread[2] == 0xabcde and word.from_address(dst).value == 0x12345
+    assert dispatch(dst, 0, 0, 201, context, 0, 0) == 1
+    assert word.from_address(dst).value == 1
+for dst in [start, start + 4093, end - 16]:
+    assert dispatch(0, dst, 0, 228, context, 0, 0) == 0
+    assert struct.unpack("<QQ", c.string_at(dst, 16)) == (1, 234000000)

@@ -61,8 +61,22 @@ pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u
 }
 
 fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
+    if (input == 0 || boot::stack_buffer(input, 8)) && (output == 0 || boot::stack_buffer(output, 8)) {
+        let mut result = 0u64;
+        // SAFETY: both non-null spans are private user stack memory for
+        // the life of this image. Snapshot before writing an aliased output.
+        unsafe {
+            if input != 0 {
+                core::arch::asm!("mov {}, [{}]", out(reg) result, in(reg) input, options(nostack, preserves_flags));
+            }
+            if output != 0 {
+                core::arch::asm!("mov [{}], {}", in(reg) output, in(reg) old, options(nostack, preserves_flags));
+            }
+        }
+        return Some(result);
+    }
     unsafe extern "C" { fn exchange_word(input: u64, output: u64, old: u64, result: &mut u64) -> u64; }
-    let mut result = 0;
+    let mut result = 0u64;
     // SAFETY: the assembly follows SysV, writing one word to result. Only the
     // monitor interprets input/output as addresses, after checking guest access.
     (unsafe { exchange_word(input, output, old, &mut result) } == 0).then_some(result)
@@ -82,6 +96,16 @@ fn clock_sample(source: u32) -> (u64, u32) {
 }
 
 fn copy_to_user(dst: u64, bytes: &[u8]) -> bool {
+    if boot::stack_buffer(dst, bytes.len()) {
+        // SAFETY: the entire destination is permanently writable, disjoint
+        // from the shim stack. Entry clears DF. Form no user references.
+        unsafe {
+            core::arch::asm!("rep movsb", inout("rdi") dst => _,
+                inout("rsi") bytes.as_ptr() => _, inout("rcx") bytes.len() => _,
+                options(nostack, preserves_flags));
+        }
+        return true;
+    }
     unsafe extern "C" { fn copy_out(dst: u64, source: *const u8, len: usize) -> u64; }
     // SAFETY: the buffer stays live for the synchronous call. The monitor
     // accepts only bytes in this vCPU's shim stack and checks the destination.

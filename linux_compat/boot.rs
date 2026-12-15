@@ -41,7 +41,9 @@ impl Default for Boot {
     }
 }
 
-// Leave the final low-memory page available for a fixed ELF program header.
+// All Linux roles permanently map this part of the initial stack RW.
+// Exclude the last page, which a fixed-address ELF may reserve.
+pub const STACK_COPY_START: usize = 0x20_0000 - 128 * 1024;
 pub const INITIAL_STACK_END: usize = 0x1f_f000;
 // The header precedes sixteen pages of argument and environment strings.
 pub const LAUNCH_BYTES: usize = STRING_OFFSET + STRING_BYTES;
@@ -99,4 +101,23 @@ fn relocated_entry_and_headers_use_their_own_bases() {
     boot.segment_offset = 0x40;
     boot.interpreter_entry = u64::MAX;
     assert_eq!(boot.first_pc(), None);
+}
+
+pub fn stack_buffer(addr: u64, len: usize) -> bool {
+    addr >= STACK_COPY_START as u64
+        && addr.checked_add(len as u64).is_some_and(|end| end <= INITIAL_STACK_END as u64)
+}
+
+#[test]
+fn stack_copy_requires_the_whole_buffer_in_permanent_pages() {
+    for len in [8, 16, 32] {
+        for edge in [STACK_COPY_START, INITIAL_STACK_END] {
+            for addr in edge - 64..=edge + 64 {
+                assert_eq!(stack_buffer(addr as u64, len),
+                    (addr..addr + len).all(|n| (STACK_COPY_START..INITIAL_STACK_END).contains(&n)));
+            }
+        }
+        assert!(!stack_buffer(u64::MAX - 1, len));
+        assert!(!stack_buffer(0, len));
+    }
 }
