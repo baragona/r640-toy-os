@@ -11,6 +11,8 @@ use super::{
     vmx,
 };
 
+pub const SCHED_GETPARAM: u64 = 143;
+pub const SCHED_GETSCHEDULER: u64 = 145;
 pub const SCHED_GETAFFINITY: u64 = 204;
 pub const GETCPU: u64 = 309;
 
@@ -1233,7 +1235,7 @@ mod tests {
 
     #[test]
     fn only_reviewed_syscalls_can_run_with_peers() {
-        let allowed = [0, 1, 7, 13, 20, 44, 45, 233, 281, 291];
+        let allowed = [0, 1, 7, 13, 20, 44, 45, 143, 145, 204, 233, 281, 291, 309];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
             assert_eq!(
                 route(nr) == Route::Concurrent,

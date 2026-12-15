@@ -38,14 +38,16 @@ static CALLS: [Option<Spec>; COUNT] = {
         i += 1;
     }
     register!(Concurrent, Direct, READ, WRITE, WRITEV, POLL, EPOLL_CTL, RT_SIGACTION);
+    // These queries read group state under its lock and only copy to existing
+    // writable mappings. Multi-vCPU worker retirement still synchronizes separately.
+    register!(Concurrent, Direct, SCHED_GETPARAM, SCHED_GETSCHEDULER, SCHED_GETAFFINITY, GETCPU);
     register!(Concurrent, One, EPOLL_CREATE1);
     register!(Concurrent, ConnectedIo, SENDTO => WRITE, RECVFROM => READ);
     register!(Concurrent, SignalMask, EPOLL_PWAIT);
 
     // Address space, process, thread, clock and signal operations.
     register!(Exclusive, Direct, 9, 10, 11, 12, 28, 158, 318,
-        15, 56, 57, 58, 59, 60, 61, 62, 112, 128, 130, 131, 143, 145, 202, 230, 231, 234,
-        GETCPU, SCHED_GETAFFINITY);
+        15, 56, 57, 58, 59, 60, 61, 62, 112, 128, 130, 131, 202, 230, 231, 234);
     register!(Exclusive, Task, 247 => 61, 435 => 56); // waitid, clone3
 
     register!(Exclusive, Direct, IOCTL, FCNTL, PREAD, PWRITE, READV,
