@@ -123,6 +123,7 @@ impl TemporaryFile {
         self.name[..name.len()].copy_from_slice(name);
         self.name_len = name.len();
         self.mode = mode;
+        self.touch(pool);
         Ok(())
     }
     pub fn name(&self) -> &[u8] {
@@ -517,4 +518,17 @@ fn named_file_maps_share_bytes_across_open_and_unlink() {
     assert_eq!(file.resize(&mut pool, 2 * BLOCK), Err(-16));
     file.unlink();
     assert_eq!(file.map(&mut pool, 0, BLOCK, |_| true), Ok(0));
+}
+
+#[test]
+fn empty_file_creation_and_reuse_start_with_current_mtime() {
+    let mut blocks = Blocks::<1>::new(Box::new(Storage::empty()));
+    let mut file = TemporaryFile::empty();
+    for second in [1_800_000_000i64, 1_800_000_005] {
+        blocks.sample_clock(second as u64 * 1000);
+        file.create(&mut blocks, b"/tmp/empty", 0o600).unwrap();
+        assert_eq!(file.modified, [second, 0]);
+        assert_eq!(file.length, 0);
+        file.unlink();
+    }
 }
