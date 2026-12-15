@@ -120,5 +120,7 @@ cargo rustc --locked --features libfuzzer-sys --bin records -- \
 target/debug/records -runs=100000 -max_len=512
 ```
 
-The input drives whole writes and independent reads against two reference
-queues. The framing belongs to the test driver. The lane carries bytes.
+The input drives whole writes, partial broadcasts, independent reads and
+reader departure against two reference queues. A departed reader can leave
+unread bytes behind. Only surviving readers limit the next broadcast.
+The framing belongs to the test driver. The lane carries bytes.
