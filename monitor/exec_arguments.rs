@@ -177,16 +177,13 @@ impl Arguments {
                 loop {
                     let mut pointer = [0; 8];
                     source.copy_in(vector.checked_add((count - start) * 8).ok_or(14)?, &mut pointer)?;
-                    let mut addr = usize::from_ne_bytes(pointer);
+                    let addr = usize::from_ne_bytes(pointer);
                     if addr == 0 { break; }
                     *self.offsets.get_mut(count).ok_or(7)? = self.used;
-                    loop {
-                        let byte = self.strings.get_mut(self.used).ok_or(7)?;
-                        source.copy_in(addr, core::slice::from_mut(byte))?;
-                        self.used += 1;
-                        if *byte == 0 { break; }
-                        addr = addr.checked_add(1).ok_or(14)?;
-                    }
+                    // Vector storage exhaustion is E2BIG, not a pathname length error.
+                    let remaining = self.strings.get_mut(self.used..).ok_or(7)?;
+                    self.used += super::linux_syscalls::copy_cstr(source, addr, remaining)
+                        .map_err(|errno| if errno == 36 { 7 } else { errno })?;
                     count += 1;
                 }
             }
@@ -391,6 +388,25 @@ fn exec_copies_a_large_single_argument_across_pages() {
     let mut copied = vec![0; script.len()];
     assert!(CHILD.read(STRINGS, &mut copied));
     assert_eq!(copied, script);
+}
+
+#[test]
+fn exec_string_stops_before_an_unmapped_page() {
+    use super::memory::{Ept, LinuxPages, PAGE};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    Ept::new().init(&RAM, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let base = RAM.map_anonymous(2 * PAGE, 3).unwrap();
+    RAM.change_anonymous(base + PAGE, PAGE, None).unwrap();
+    let arg = base + PAGE - 2;
+    assert!(RAM.write(base, &arg.to_ne_bytes()));
+    assert!(RAM.write(base + 8, &[0; 8]));
+    let mut args = Arguments::new();
+    assert!(RAM.write(arg, b"ab"));
+    assert_eq!(args.capture_vectors(&RAM, b"/tool", [base, 0]), Err(14));
+    assert!(RAM.write(arg, b"a\0"));
+    args.capture_vectors(&RAM, b"/tool", [base, 0]).unwrap();
+    assert_eq!(&args.strings[..2], b"a\0");
 }
 
 #[test]

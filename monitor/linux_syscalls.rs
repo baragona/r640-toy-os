@@ -45,7 +45,7 @@ fn wait_deadline(ram: &Ram, ptr: usize, units_per_second: u64) -> Result<u64, i3
 
 // Return the length including the terminator so two pathnames can be packed
 // back to back. Stop at NUL before inspecting the next guest address.
-fn copy_cstr(ram: &Ram, start: usize, out: &mut [u8]) -> Result<usize, i32> {
+pub(super) fn copy_cstr(ram: &Ram, start: usize, out: &mut [u8]) -> Result<usize, i32> {
     use super::memory::PAGE;
     let mut copied = 0;
     while copied < out.len() {
