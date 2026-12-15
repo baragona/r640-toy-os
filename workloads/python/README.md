@@ -216,6 +216,11 @@ the 17-thread R640 release image both passed four consecutive cycles. Both
 returned HTTP 502 to the client whose worker was killed. Passenger uses
 `kill(pid, 0)` to check child existence during cleanup.
 
+Workers in the same container can probe or send SIGKILL to a live sibling
+with the same parent. The parent checks both PIDs against its live child
+slots. A parent can still probe an exited child until it collects the
+status. A sibling loses access when either process exits.
+
 Set `LINUX_RESTART_ON_TEMPFAIL=1` to supervise the prefork service. When the
 master is down to its main thread, its worker and subprocess have exited, and
 it calls `exit_group(75)`, the supervisor launches the original command with

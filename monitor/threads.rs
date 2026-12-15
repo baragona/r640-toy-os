@@ -368,6 +368,17 @@ impl Threads {
             .map(Some).ok_or(-3)
     }
 
+    // A supervisor worker can address a sibling only while the same
+    // parent still has both live children. Reaping or reusing either slot
+    // invalidates the old PID pair, including for signal-zero probes.
+    pub fn sibling_target(&self, caller: usize, generation: u32, pid: i32) -> Result<usize, i64> {
+        let source = generation & !super::channel::EXEC_GENERATION;
+        if source == 0 || source == pid as u32 || self.worker_pid_at(caller) != Some(source as i32) {
+            return Err(-3);
+        }
+        self.signal_target(pid, false)?.ok_or(-3)
+    }
+
     pub fn worker_pid_at(&self, index: usize) -> Option<i32> {
         self.children.running_pid(ForkTarget::Worker(index).wait_slot())
     }
@@ -1400,4 +1411,23 @@ fn leader_exec_defers_a_busy_helper_mailbox_until_reply() {
     POOL.reclaim(drain);
     assert_eq!(POOL.acquire().unwrap().index(), 1);
     assert_eq!(endpoint.try_receive(&mut []), Received::Empty);
+}
+
+#[test]
+fn sibling_target_requires_two_live_children_of_one_parent() {
+    if super::channel::WORKER_VMS < 2 { return; }
+    let mut parent = Threads::new();
+    let a = ForkTarget::Worker(0).wait_slot();
+    let b = ForkTarget::Worker(1).wait_slot();
+    parent.children.start(a, 42).unwrap();
+    assert_eq!(parent.sibling_target(0, 42, 43), Err(-3));
+    parent.children.start(b, 43).unwrap();
+    assert_eq!(parent.sibling_target(0, 42 | super::channel::EXEC_GENERATION, 43), Ok(1));
+    assert_eq!(parent.sibling_target(0, 42, 42), Err(-3));
+    assert_eq!(parent.sibling_target(1, 42, 43), Err(-3));
+    parent.worker_terminated(1, Termination::Exit(0)).unwrap();
+    parent.children.start(b, 44).unwrap();
+    assert_eq!(parent.sibling_target(0, 42, 43), Err(-3));
+    assert_eq!(parent.sibling_target(1, 43, 42), Err(-3));
+    assert_eq!(parent.sibling_target(1, 44, 42), Ok(0));
 }

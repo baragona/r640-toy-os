@@ -209,7 +209,17 @@ fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
     use core::sync::atomic::Ordering::{Acquire, Release};
     if pid == 0 || pid > i32::MAX as u64 { return -22; }
     let deliver = |parent_vm: usize| thread_group(parent_vm).wait(|parent| {
-        let index = match parent.signal_target(pid as i32, signal == 0) {
+        let lookup = if caller == parent_vm {
+            parent.signal_target(pid as i32, signal == 0)
+        } else {
+            let Role::Worker(source) = ROLES[caller] else { return -3; };
+            if worker_parent_vm(source) != Some(parent_vm) || !same_container(caller, parent_vm) { return -3; }
+            let slot = channel::worker_mailbox(channel::local_worker(source));
+            let Some(mail) = RAM[caller].mailboxes().socket_endpoint(slot) else { return -3; };
+            let generation = mail.socket_control().fork_generation.load(Acquire);
+            parent.sibling_target(source, generation, pid as i32).map(Some)
+        };
+        let index = match lookup {
             Ok(None) => return 0,
             Ok(Some(index)) => index,
             Err(errno) => return errno,
@@ -221,16 +231,17 @@ fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
         let Some(endpoint) = RAM[target].mailboxes().socket_endpoint(slot) else { return -3 };
         let generation = endpoint.socket_control().fork_generation.load(Acquire);
         if generation & !channel::EXEC_GENERATION != pid as u32 { return -3; }
+        if signal == 0 { return 0; }
         KILL_PID[index].store(pid as u32, Release);
         BELLS.ring(QUEUE_BASES[target]);
         0
     });
-    // Preserve the existing prefork sibling route without nesting locks.
+    // Consult the common parent without nesting thread-group locks.
     let direct = deliver(caller);
     if direct == -3 {
         if let Role::Worker(index) = ROLES[caller] {
             if let Some(parent) = worker_parent_vm(index) {
-                if ROLES[parent] == Role::ForkChild { return deliver(parent); }
+                return deliver(parent);
             }
         }
     }
