@@ -46,6 +46,49 @@ impl Control {
     }
 }
 
+// Static broadcast grants number the writer 0 and readers 1..=N.
+// Storage stays pinned for the lifetime of the borrowed lane. A departure
+// racing publication can delay this attempt, never the next one.
+impl<const N: usize> super::lane::Producer<'_, N> {
+    #[allow(dead_code)]
+    pub(crate) fn broadcast(&self, control: &Control, src: &[u8])
+        -> Result<Option<usize>, super::lane::InvalidCursor>
+    {
+        let state = control.snapshot();
+        if state.closed() || state.members & 1 == 0 { return Ok(None); }
+        let readers = state.members >> 1;
+        if N > 31 || readers >> N != 0 { return Err(super::lane::InvalidCursor); }
+        // A detached reader contributes zero backlog. Only this producer
+        // advances head, so it stays fixed throughout the space calculation.
+        let active = core::array::from_fn(|i| {
+            if readers & (1 << i) == 0 { self.head } else { self.readers[i] }
+        });
+        Self { bytes: self.bytes, head: self.head, readers: active }.write(src).map(Some)
+    }
+}
+
+#[test]
+fn broadcast_detaches_only_departed_readers() {
+    use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+    let control = Control::new(0b1111);
+    let bytes = [const { AtomicU8::new(0) }; 3];
+    let head = AtomicU32::new(0);
+    let cursors = [const { AtomicU32::new(0) }; 3];
+    let tx = super::lane::Producer { bytes: &bytes, head: &head, readers: cursors.each_ref() };
+    assert_eq!(tx.broadcast(&control, b"abc"), Ok(Some(3)));
+    cursors[0].store(3, Relaxed);
+    cursors[2].store(1, Relaxed);
+    assert_eq!(tx.broadcast(&control, b"x"), Ok(Some(0)));
+    control.depart(2);
+    cursors[1].store(u32::MAX, Relaxed);
+    assert_eq!(tx.broadcast(&control, b"xy"), Ok(Some(1)));
+    assert_eq!(bytes.each_ref().map(|b| b.load(Relaxed)), *b"xbc");
+    control.depart(0);
+    assert!(!control.snapshot().closed());
+    assert_eq!(tx.broadcast(&control, b"y"), Ok(None));
+    assert_eq!(head.load(Relaxed), 4);
+}
+
 #[test]
 fn concurrent_departures_change_epoch_once_per_member() {
     let page = Control::new(0b111);

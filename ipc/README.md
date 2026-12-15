@@ -68,6 +68,12 @@ before and after copying. Departure ends every lane, even with unread data.
 An ordinary stream shutdown still allows draining. These pages stay reserved
 for the boot. Closing a pair does not withdraw its translations.
 
+For static broadcasts, member zero writes and member i+1 owns reader
+cursor i. Each publish snapshots membership once and computes free space
+from surviving readers. Departure can delay a racing write by one attempt.
+A missing producer or last reader closes publication. This helper assumes
+pinned pages and does not provide dynamic revocation.
+
 ## Dynamic membership and parking (target contract)
 
 The monitor owns a separate read-only-to-members control page with membership,
