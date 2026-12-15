@@ -69,13 +69,17 @@ impl<const N: usize> Children<N> {
     }
 
     pub fn exited(&mut self, slot: usize, status: u8) -> Option<()> {
-        self.terminated(slot, Termination::Exit(status))
+        self.terminated(slot, Termination::Exit(status)).map(|_| ())
     }
 
-    pub fn terminated(&mut self, slot: usize, termination: Termination) -> Option<()> {
+    pub fn terminated(&mut self, slot: usize, termination: Termination) -> Option<(i32, i32)> {
         let child = self.slots.iter_mut().flatten().find(|c| c.execution_slot == slot && c.state == State::Running)?;
-        child.state = State::Exited(match termination { Termination::Exit(code) => i32::from(code) << 8, Termination::Signal(sig) => sig as i32 });
-        Some(())
+        let status = match termination {
+            Termination::Exit(code) => i32::from(code) << 8,
+            Termination::Signal(sig) => sig as i32,
+        };
+        child.state = State::Exited(status);
+        Some((child.pid, status))
     }
 
     // WNOHANG. Copy the exit status before releasing the PID, so a bad user

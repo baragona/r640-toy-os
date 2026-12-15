@@ -101,8 +101,28 @@ use super::shim_syscalls::{sender_info, SIGINFO_BYTES, SI_USER, SI_TKILL};
 const SIGCHLD: u64 = 17;
 const SIGUSR1: u64 = 10;
 const USR1_MASK: u64 = 1 << (SIGUSR1 - 1);
+#[derive(Clone, Copy)]
+enum SignalInfo {
+    User(u32),
+    Child { pid: i32, status: i32 },
+}
+impl SignalInfo {
+    fn record(self, number: u64) -> [u8; SIGINFO_BYTES] {
+        match self {
+            Self::User(pid) => sender_info(number, SI_USER, pid),
+            Self::Child { pid, status } => {
+                let signal = status & 127;
+                // CLD_EXITED carries an exit code, CLD_KILLED a signal number.
+                let (code, value) = if signal == 0 { (1, status >> 8) } else { (2, signal) };
+                let mut info = sender_info(SIGCHLD, code, pid as u32);
+                info[24..28].copy_from_slice(&value.to_le_bytes());
+                info
+            }
+        }
+    }
+}
 struct SignalDelivery {
-    info_sender: Option<u32>,
+    info: Option<SignalInfo>,
     number: u64,
     handler: u64,
     restorer: u64,
@@ -120,15 +140,15 @@ impl Disposition {
         let mut record = super::shim_syscalls::SignalAction::default();
         ram.read(base, &mut record).then_some(())?;
         let [handler, flags, restorer, mask] = record.as_chunks::<8>().0 else { return None };
-        let signal = SignalDelivery { info_sender: None, number, handler: u64::from_le_bytes(*handler),
+        let signal = SignalDelivery { info: None, number, handler: u64::from_le_bytes(*handler),
             restorer: u64::from_le_bytes(*restorer), mask: u64::from_le_bytes(*mask) };
         Some(Self { signal, flags: u64::from_le_bytes(*flags) })
     }
 
-    fn delivery(mut self, ram: &Ram, allow_restart: bool, sender: Option<u32>) -> Option<SignalDelivery> {
+    fn delivery(mut self, ram: &Ram, allow_restart: bool, info: Option<SignalInfo>) -> Option<SignalDelivery> {
         const SIGINFO: u64 = 4;
         if self.flags & SIGINFO != 0 {
-            self.signal.info_sender = Some(sender?);
+            self.signal.info = Some(info?);
             self.flags &= !SIGINFO;
         }
         const RESTORER: u64 = 0x04000000;
@@ -252,7 +272,7 @@ pub struct Threads {
     active: usize,
     next_id: u32,
     children: child_processes::Children<CHILD_SLOTS>,
-    child_notice: bool,
+    child_notice: Option<SignalInfo>,
     admitted: [bool; MAX_THREADS],
     futexes: futex_queue::FutexQueue<MAX_THREADS>,
 }
@@ -279,7 +299,7 @@ impl Threads {
             active: 0,
             next_id: 2,
             children: child_processes::Children::new(),
-            child_notice: false,
+            child_notice: None,
             admitted, futexes: futex_queue::FutexQueue::new(),
         }
     }
@@ -319,7 +339,7 @@ impl Threads {
         }
         if let Some(addr) = child_tid { dest.write(addr, &pid.to_le_bytes()).then_some(())?; }
         child.children = child_processes::Children::new();
-        child.child_notice = false;
+        child.child_notice = None;
         child.admitted[1..].fill(matches!(target, ForkTarget::Worker(_)));
         let endpoint = match target {
             ForkTarget::Worker(index) => super::channel::worker_mailbox(super::channel::local_worker(index)),
@@ -462,9 +482,9 @@ impl Threads {
     }
 
     pub fn worker_terminated(&mut self, index: usize, status: Termination) -> Option<()> {
-        self.children.terminated(ForkTarget::Worker(index).wait_slot(), status)?;
+        let (pid, status) = self.children.terminated(ForkTarget::Worker(index).wait_slot(), status)?;
         // Coalesce notifications. The exit statuses remain available to wait4.
-        self.child_notice = true;
+        self.child_notice.get_or_insert(SignalInfo::Child { pid, status });
         Some(())
     }
 
@@ -545,7 +565,7 @@ impl Threads {
     }
 
     pub fn reset_exec_signal_stack(&mut self) {
-        self.child_notice = false;
+        self.child_notice = None;
         let thread = &mut self.slots[self.active];
         thread.signal_stack = SignalStack::DISABLED;
         thread.pending_signal = None;
@@ -564,7 +584,7 @@ impl Threads {
         }) else { return TermAction::Deferred; };
         if action.signal.handler == 0 { return TermAction::Terminate; }
         if t.pending_signal.is_some() || t.signal_return.is_some() { return TermAction::Deferred; }
-        let Some(signal) = action.delivery(ram, true, Some(sender)) else { return TermAction::Terminate };
+        let Some(signal) = action.delivery(ram, true, Some(SignalInfo::User(sender))) else { return TermAction::Terminate };
         t.pending_signal = Some(signal);
         t.interrupt_for_signal();
         TermAction::Consumed
@@ -668,11 +688,10 @@ impl Threads {
         if t.syscall.script_retry().is_some() { return Some(true); }
         // Deliver only to a runnable user context. No restart of a blocked
         // syscall or nested signal frame is needed for this notification.
-        if self.child_notice && t.pending_signal.is_none() && t.signal_return.is_none()
+        if self.child_notice.is_some() && t.pending_signal.is_none() && t.signal_return.is_none()
             && poll_mask.unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & (1 << (SIGCHLD - 1)) == 0
             && UserState::can_deliver_signal()? {
-            self.child_notice = false;
-            t.pending_signal = Disposition::read(ram, SIGCHLD)?.delivery(ram, true, None);
+            t.pending_signal = Disposition::read(ram, SIGCHLD)?.delivery(ram, true, self.child_notice.take());
         }
         if let Some(mask) = t.suspend_mask {
             let Some(signal) = &t.pending_signal else { return Some(false) };
@@ -692,7 +711,7 @@ impl Threads {
             // Keep siginfo above the return address and below the interrupted
             // red zone. The 128-byte record preserves SysV stack alignment.
             // sigreturn restores only the monitor's private saved context.
-            let frame = 8 + if signal.info_sender.is_some() { SIGINFO_BYTES } else { 0 };
+            let frame = 8 + if signal.info.is_some() { SIGINFO_BYTES } else { 0 };
             let stack = state.rsp.checked_sub(128).and_then(|sp| (sp & !15).checked_sub(frame as u64));
             let Some(stack) = stack.filter(|sp| ram.user_range(*sp as usize, frame, true)
                 && ram.executable_address(signal.handler) && ram.executable_address(signal.restorer)) else {
@@ -703,8 +722,8 @@ impl Threads {
             ram.write(stack as usize, &signal.restorer.to_le_bytes()).then_some(())?;
             ram.write(mask_addr, &(delivery_mask | bit | signal.mask).to_le_bytes()).then_some(())?;
             t.signal_return = Some(SignalReturn { registers: regs.clone(), state, mask: old_mask });
-            if let Some(pid) = signal.info_sender {
-                let info = sender_info(signal.number, SI_USER, pid);
+            if let Some(info) = signal.info {
+                let info = info.record(signal.number);
                 ram.write(stack as usize + 8, &info).then_some(())?;
                 regs.gpr[4] = stack + 8;
                 regs.gpr[3] = 0; // no editable ucontext
@@ -964,12 +983,7 @@ fn reap(children: &mut child_processes::Children<CHILD_SLOTS>, ram: &Ram, pid: i
     children.collect(pid, |child, status| {
         if dst == 0 { return true; }
         if !info { return ram.copy_out(dst, &status.to_le_bytes()); }
-        let mut record = [0; SIGINFO_BYTES];
-        let signal = status & 127;
-        let (code, value) = if signal == 0 { (1i32, status >> 8) } else { (2, signal) };
-        for (offset, word) in [(0, 17), (8, code), (16, child), (24, value)] {
-            record[offset..offset+4].copy_from_slice(&word.to_le_bytes());
-        }
+        let record = SignalInfo::Child { pid: child, status }.record(SIGCHLD);
         ram.copy_out(dst, &record)
     })
 }
@@ -1317,16 +1331,16 @@ fn child_notifications_coalesce_while_masked_without_consuming_wait_status() {
         group.worker_terminated(index, Termination::Exit(0)).unwrap();
     }
     assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
-    assert!(group.child_notice);
+    assert!(group.child_notice.is_some());
     assert!(RAM.write(mask, &0u64.to_ne_bytes()));
     // Unmasking cannot redirect a pending exception into the signal handler.
     vmx::ENTRY_PENDING.set(true);
     assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
-    assert!(group.child_notice);
+    assert!(group.child_notice.is_some());
     vmx::ENTRY_PENDING.set(false);
     // The default disposition ignores the notification, preserving both exits.
     assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
-    assert!(!group.child_notice);
+    assert!(group.child_notice.is_none());
     assert!(group.slots[0].pending_signal.is_none());
     for pid in [20, 21] {
         assert_eq!(group.children.try_wait(pid, |_| true), i64::from(pid));
@@ -1700,4 +1714,40 @@ fn worker_term_siginfo_preserves_red_zone_and_restores_argument_registers() {
     regs.gpr[0] = 15;
     group.call(&RAM, &mut regs).unwrap();
     assert_eq!((regs.gpr[4], regs.gpr[3]), (123, 456));
+}
+
+#[test]
+fn worker_child_siginfo_wakes_sigsuspend_without_reaping() {
+    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    let role = super::channel::Role::Linux;
+    super::memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let entry = RAM.start(role).0.to_le_bytes();
+    let base = super::memory::SIGNAL_ACTIONS + (SIGCHLD as usize - 1) * 32;
+    assert!(RAM.write(base, &entry));
+    assert!(RAM.write(base + 8, &0x04000004u64.to_le_bytes()));
+    assert!(RAM.write(base + 16, &entry));
+    let mut group = Threads::new();
+    let mut generation = group.slots[0].id;
+    for (termination, code, value, status) in [
+        (Termination::Exit(7), 1i32, 7i32, 7 << 8),
+        (Termination::Signal(FatalSignal::Terminated), 2, 15, 15),
+    ] {
+        group.children.start(ForkTarget::Worker(0).wait_slot(), 42).unwrap();
+        group.slots[0].suspend_mask = Some(0);
+        group.worker_terminated(0, termination).unwrap();
+        let mut regs = Registers::new();
+        vmx::USER_RSP.set(super::memory::boot::INITIAL_SP as u64);
+        assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
+        vmx::USER_RSP.set(0);
+        assert_eq!(regs.gpr[5], SIGCHLD);
+        let mut info = [0; SIGINFO_BYTES];
+        assert!(RAM.read(regs.gpr[4] as usize, &mut info));
+        assert_eq!(&info[8..12], &code.to_ne_bytes());
+        assert_eq!(&info[16..20], &42u32.to_ne_bytes());
+        assert_eq!(&info[24..28], &value.to_ne_bytes());
+        regs.gpr[0] = 15;
+        assert_eq!(group.call(&RAM, &mut regs), Some((-4i64) as u64));
+        assert_eq!(group.children.try_wait(42, |s| s == status), 42);
+    }
 }
