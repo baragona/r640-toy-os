@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-const DUP3: u64 = 292;
 const MAP_FIXED: u64 = 0x10;
 // Linux ignores this historical loader flag on both private file and anonymous maps.
 pub(super) const MAP_DENYWRITE: u64 = 0x800;
@@ -11,10 +10,6 @@ use super::{
     vmx,
 };
 
-pub const SCHED_GETPARAM: u64 = 143;
-pub const SCHED_GETSCHEDULER: u64 = 145;
-pub const SCHED_GETAFFINITY: u64 = 204;
-pub const GETCPU: u64 = 309;
 
 pub fn getcpu(ram: &Ram, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64 {
     for ptr in [cpu_ptr, node_ptr] {
@@ -25,12 +20,6 @@ pub fn getcpu(ram: &Ram, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64 {
     }
     0
 }
-const WRITEV: u64 = 20;
-const PREADV: u64 = 295;
-const PWRITEV: u64 = 296;
-const PREADV2: u64 = 327;
-const PWRITEV2: u64 = 328;
-const PPOLL: u64 = 271;
 const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV. IPC still carries at most LIMIT bytes.
 
 const RIGHTS_BYTES: usize = 4 * super::channel::RIGHTS_LIMIT;
@@ -140,41 +129,12 @@ fn marshal_iovecs(ram: &Ram, vectors: usize, count: usize, op: u64,
     Ok((first, used, false))
 }
 
-#[path = "syscall_table.rs"]
-mod syscall_table;
-pub use syscall_table::{exit_route, route, Route};
-use syscall_table::{syscall_spec, Arguments};
+use super::shim_syscalls::syscall_table;
+pub use syscall_table::{exit_route, route, Route, SCHED_GETPARAM, SCHED_GETSCHEDULER, SCHED_GETAFFINITY, GETCPU};
+use syscall_table::{syscall_spec, canonical_call, WRITEV, PREADV, PWRITEV, PREADV2, PWRITEV2, PPOLL};
 
-// Keep the guest registers intact for both sides of clone. Unsupported
-// process creation features retain ENOSYS for libc's legacy fallback.
 pub(super) fn task_call(ram: &Ram, g: &[u64; 15]) -> Result<(u64, [u64; 6]), i32> {
-    let args = [g[5], g[4], g[3], g[9], g[7], g[8]];
-    let Some((_, op, Arguments::Task)) = syscall_spec(g[0]) else { return Ok((g[0], args)); };
-    match op {
-        56 => {
-            let [ptr, size, ..] = args;
-            if size < 64 { return Err(22); }
-            if size > 88 { return Err(38); }
-            let mut data = [0; 88];
-            ram.copy_in(ptr as usize, &mut data[..size as usize])?;
-            let word = |i: usize| u64::from_le_bytes(data.as_chunks::<8>().0[i]);
-            if word(0) != 0x003d0f00 || word(4) != 0 || data[64..].iter().any(|&x| x != 0) {
-                return Err(38);
-            }
-            let top = word(5).checked_add(word(6)).ok_or(22)?;
-            // The low end may contain an inaccessible pthread guard page.
-            // The common clone path validates the initial SP and TID/TLS pointers.
-            if word(5) == 0 || word(6) == 0 { return Err(22); }
-            Ok((op, [word(0), top, word(3), word(2), word(7), 0]))
-        }
-        61 => {
-            let [kind, id, info, options, usage, _] = args;
-            let pid = match kind { 0 => u64::MAX, 1 if id > 0 && id <= i32::MAX as u64 => id, _ => return Err(22) };
-            if !matches!(options, 4 | 5) || usage != 0 { return Err(22); }
-            Ok((op, [pid, info, options & 1, 0, 0, 0]))
-        }
-        _ => Err(38),
-    }
+    syscall_table::task_call(g, |addr, dst| ram.copy_in(addr, dst))
 }
 
 // File-backed mappings have already gone through package::syscall.
@@ -213,35 +173,6 @@ fn anonymous_mapping(ram: &Ram, addr: usize, len: usize, prot: u64, flags: u64) 
             else { ram.fragmented_buffer(len) }
         }
         result => result,
-    }
-}
-
-fn canonical_call(gpr: &[u64; 15], op: u64, layout: Arguments) -> (u64, u64, u64, u64, u64) {
-    use Arguments::*;
-    const AT_FDCWD: u64 = -100i64 as u64;
-    let (nr, a, b, c, d) = (gpr[0], gpr[5], gpr[4], gpr[3], gpr[9]);
-    match layout {
-        Task => (nr, a, b, c, d), // unsupported task variants fall through to ENOSYS
-        Direct => (op, a, b, c, d),
-        Three => (op, a, b, c, 0),
-        ConnectedIo => {
-            if gpr[7] == 0 && gpr[8] == 0 { (op, a, b, c, d) }
-            else { (nr, a, b, c, d) }
-        }
-        EpollSize => (op, 0, a, 1, 0), // legacy size hint present
-        SignalMask => (op, a, b, c, gpr[7]),
-        Statx => (op, a, b, gpr[7], c & 0x1100),
-        AtPath => (op, AT_FDCWD, a, b, if nr == 6 { 0x100 } else { 0 }), // lstat
-        AtPathOnly => (op, AT_FDCWD, a, 0, 0),
-        RemoveDirectory => (op, AT_FDCWD, a, 0x200, 0),
-        AtPathFlags => (op, AT_FDCWD, a, b, c),
-        One => (op, a, 0, 0, 0),
-        Two => (op, a, b, 0, 0),
-        DupFlags => (op, u64::from(a as u32), u64::from(b as u32), 0, DUP_DISTINCT | u64::from(c as u32)),
-        Owner => (op, 0, a, c, b),
-        PathMode => (op, 0, a, 0, b),
-        Path => (op, 0, a, 0, 0),
-        PathOutput => (op, 0, a, b, c),
     }
 }
 

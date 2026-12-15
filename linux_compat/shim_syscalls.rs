@@ -449,7 +449,7 @@ mod identity;
 pub use identity::USER_ID;
 #[cfg(test)]
 fn handles_syscall(nr: u64) -> bool {
-    super::linux_syscalls::route(nr) == super::linux_syscalls::Route::Shim
+    syscall_table::route(nr) == syscall_table::Route::Shim
 }
 
 pub fn process_identity(arg: u64, effective: u32, saved: u32, nr: u64, thread: &mut ThreadContext) -> i64 {
@@ -755,3 +755,6 @@ fn expired_waits_never_join_the_wake_queue() {
         }), Some(Err(-110)));
     }
 }
+
+#[path = "syscall_table.rs"]
+pub mod syscall_table;
