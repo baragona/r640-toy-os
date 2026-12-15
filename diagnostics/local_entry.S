@@ -27,6 +27,32 @@ _start:
  syscall
  cmp $-14,%rax
  jne bad
+ # Install from read-only ELF data, then verify a failed replacement
+ # neither writes the old-mask buffer nor changes the thread mask.
+ mov $2,%edi
+ lea mask(%rip),%rsi
+ mov %rsp,%rdx
+ mov $8,%r10d
+ mov $14,%eax
+ syscall
+ test %rax,%rax
+ jne bad
+ cmpq $0,(%rsp)
+ jne bad
+ mov $0x118000,%esi
+ mov $14,%eax
+ syscall
+ cmp $-14,%rax
+ jne bad
+ cmpq $0,(%rsp)
+ jne bad
+ xor %esi,%esi
+ mov $14,%eax
+ syscall
+ test %rax,%rax
+ jne bad
+ cmpq $512,(%rsp)
+ jne bad
  xor %edi,%edi
  jmp done
 bad:
@@ -35,3 +61,5 @@ done:
  mov $60,%eax
  syscall
  ud2
+ .balign 8
+mask: .quad 512

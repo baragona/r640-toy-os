@@ -788,31 +788,34 @@ pub const LOCAL_ENTRY: bool = matches!(option_env!("LOCAL_SYSCALL_ENTRY"), Some(
 // Absent and read-only pages fault under CR0.WP during copy-out.
 pub const COPY_START: usize = if PREFORK_MIB >= 512 { SIGNAL_ACTIONS + 4096 } else { 0x100000 };
 pub const COPY_END: usize = 0x11d000;
-pub fn low_output(addr: usize, len: usize) -> bool {
+pub fn low_buffer(addr: usize, len: usize) -> bool {
     addr >= COPY_START && addr.checked_add(len).is_some_and(|end| end <= COPY_END)
 }
 
-// Offsets are checked by shim_layout.ld. Only the destination of REP
-// MOVSB can fault here. Source bytes belong to the pinned shim.
-pub const COPY_FIXUPS: &[(usize, usize)] = &[(448, 456)];
-pub fn copy_fixup(rip: usize, fault: usize, dst: usize) -> Option<usize> {
-    if fault != dst || !low_output(dst, 1) { return None; }
-    let offset = rip.checked_sub(SHIM_ENTRY)?;
-    COPY_FIXUPS.iter().find(|&&(site, _)| site == offset).map(|&(_, fix)| SHIM_ENTRY + fix)
+// The linker checks both REP sites. Only the user operand may fault.
+pub fn copy_fixup(rip: usize, fault: usize, dst: usize, src: usize) -> Option<usize> {
+    let user = match rip.checked_sub(SHIM_ENTRY)? {
+        448 => dst,
+        472 => src,
+        _ => return None,
+    };
+    (fault == user && low_buffer(user, 1)).then_some(SHIM_ENTRY + 456)
 }
 
 #[test]
-fn copy_fault_requires_exact_instruction_and_destination() {
-    let pc = SHIM_ENTRY + 448;
-    if COPY_START >= COPY_END {
-        assert_eq!(copy_fixup(pc, COPY_START, COPY_START), None);
-        return;
+fn copy_fault_requires_exact_instruction_and_user_operand() {
+    for (site, input) in [(448, false), (472, true)] {
+        let fix = |off, fault, user| {
+            let (dst, src) = if input { (COPY_START + 1, user) } else { (user, COPY_START + 1) };
+            copy_fixup(SHIM_ENTRY + off, fault, dst, src)
+        };
+        for addr in [0, COPY_START - 1, COPY_END, usize::MAX] {
+            assert_eq!(fix(site, addr, addr), None);
+        }
+        assert_eq!(fix(site + 1, COPY_START, COPY_START), None);
+        assert_eq!(fix(site, COPY_START + 1, COPY_START), None);
+        assert_eq!(fix(site, COPY_START, COPY_START),
+            (COPY_START < COPY_END).then_some(SHIM_ENTRY + 456));
     }
-    assert_eq!(copy_fixup(pc, COPY_START, COPY_START), Some(pc + 8));
-    for addr in [0, COPY_START - 1, COPY_END, usize::MAX] {
-        assert_eq!(copy_fixup(pc, addr, addr), None);
-    }
-    assert_eq!(copy_fixup(pc + 1, COPY_START, COPY_START), None);
-    assert_eq!(copy_fixup(pc, COPY_START, COPY_START + 1), None);
-    assert!(!low_output(COPY_END - 1, 2));
+    assert!(!low_buffer(COPY_END - 1, 2));
 }

@@ -169,3 +169,17 @@ copy_failed:
     clac
     xor %eax, %eax
     ret
+
+/* SysV (private destination, user source, length). */
+.org 464
+.global copy_input
+copy_input:
+    mov %rdx, %rcx
+    stac
+.org 472, 0x90
+.global copy_load
+copy_load:
+    rep movsb
+    mov $1, %al
+    clac
+    ret

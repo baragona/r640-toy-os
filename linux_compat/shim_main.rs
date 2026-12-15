@@ -89,6 +89,16 @@ fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
         });
         return Some(result);
     }
+    if shim_syscalls::LOCAL_ENTRY && (input == 0 || local_buffer(input, 8))
+        && (output == 0 || local_buffer(output, 8)) {
+        return shim_syscalls::exchange_user(input as usize, output as usize, old.to_le_bytes(),
+            |src, dst| {
+                unsafe extern "C" { fn copy_input(dst: *mut u8, src: usize, len: usize) -> bool; }
+                // SAFETY: the destination is private shim storage. The checked user
+                // source is pinned or covered by the copy_load fault fixup.
+                unsafe { copy_input(dst.as_mut_ptr(), src, dst.len()) }
+            }, |dst, bytes| copy_to_user(dst as u64, bytes)).map(u64::from_le_bytes);
+    }
     monitor_copy_request(input, output, old, shim_syscalls::CopyOp::ExchangeWord)
 }
 
@@ -127,9 +137,12 @@ fn user_access<T>(access: impl FnOnce() -> T) -> T {
     value
 }
 
+fn local_buffer(addr: u64, len: usize) -> bool {
+    shim_syscalls::low_buffer(addr as usize, len) || boot::stack_buffer(addr, len)
+}
+
 fn copy_to_user(dst: u64, bytes: &[u8]) -> bool {
-    if shim_syscalls::LOCAL_ENTRY && (shim_syscalls::low_output(dst as usize, bytes.len())
-        || boot::stack_buffer(dst, bytes.len())) {
+    if shim_syscalls::LOCAL_ENTRY && local_buffer(dst, bytes.len()) {
         unsafe extern "C" { fn copy_output(dst: u64, src: *const u8, len: usize) -> bool; }
         // SAFETY: bounded user-only destination, pinned source for this call.
         // The monitor redirects faults at copy_store to copy_failed.

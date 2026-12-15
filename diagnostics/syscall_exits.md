@@ -300,9 +300,11 @@ the same IRET frame used by the reflected path. For nonlocal calls the forwardin
 exits via CPUID with the original syscall arguments. The monitor restores
 user state and reuses its existing dispatcher.
 
-The shim copies output directly to the permanent user stack and the low
-ELF window. CR0.WP enforces read-only mappings. An exact RIP and destination
-match redirects a low-window copy fault to the EFAULT return. Other pointers
+The shim copies output and exchanges signal-mask words directly in the
+permanent user stack and low ELF window. CR0.WP enforces read-only mappings.
+The fault fixup checks both the instruction address and the current user
+operand (RSI on input, RDI on output). An input fault returns EFAULT before
+writing the old mask. The thread mask changes only on success. Other pointers
 still use the monitor. Page faults are separate from syscall exit counters.
 
 A private wake on an aligned stack word can return zero locally. The monitor
@@ -314,7 +316,9 @@ hint sends the wake through the normal syscall path.
 Use [local_entry.S](local_entry.S) as a static x86-64 ELF at 0x100000 with
 separate code pages and no mapping at 0x118000. Run the same binary in both
 builds. Each process checks 1,000 getpid, private wake and uname results,
-then expects EFAULT for an unmapped uname buffer. Require a serial exit
+then expects EFAULT for an unmapped uname buffer. It also installs a signal
+mask from the ELF, attempts an invalid replacement and reads the mask back.
+Require a serial exit
 status of zero before interpreting the counters. Status 77 means a check failed.
 
 Nested QEMU/KVM on an R640, two simultaneous private containers, same
@@ -326,9 +330,11 @@ are QMP totals across both processes.
 | getpid | 2,000 | 0 |
 | FUTEX_WAKE_PRIVATE | 2,000 | 0 |
 | uname including the bad pointer | 2,002 | 0 |
+| rt_sigprocmask | 6 | 0 |
+| word-exchange helper | 4 | 0 |
 | copy-out helper | 2 | 0 |
 | exit | 2 | 2 |
 
-This measures syscall and helper exits. The two deliberate page faults
+This measures syscall and helper exits. The deliberate low-window page faults
 still enter the monitor. This probe does not measure elapsed speed, blocked
 waits, heap futexes, or a server workload.

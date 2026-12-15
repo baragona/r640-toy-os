@@ -1643,7 +1643,8 @@ fn step(
         && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == USER_PAGE_FAULT {
         if let Some(fix) = super::shim_syscalls::copy_fixup(
             vmx::read(vmcs_fields::GUEST_RIP)? as usize,
-            vmx::read(vmcs_fields::EXIT_QUALIFICATION)? as usize, cpu.regs.gpr[5] as usize) {
+            vmx::read(vmcs_fields::EXIT_QUALIFICATION)? as usize,
+            cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize) {
             return vmx::resume_syscall(fix as u64);
         }
     }
