@@ -431,10 +431,6 @@ impl ImageDirectory {
         }
     }
 
-    fn lower_bound(self, before: impl Fn(&str) -> bool) -> usize {
-        Self::partition(0, self.file_count(), |i| self.file(i).is_some_and(|(path, _)| before(path)))
-    }
-
     fn partition(mut lo: usize, mut hi: usize, before: impl Fn(usize) -> bool) -> usize {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -452,12 +448,21 @@ impl ImageDirectory {
     }
 
     // embed_workload_files.py sorts both lists by their UTF-8 paths.
-    fn file_index(self, path: &[u8]) -> Option<usize> {
-        let index = self.lower_bound(|name| name.as_bytes() < path);
-        (self.file(index)?.0.as_bytes() == path).then_some(index)
+    // A miss still locates the first possible descendant for stat.
+    fn search_file(self, path: &[u8]) -> Result<usize, usize> {
+        let index = Self::partition(0, self.file_count(), |i| self.file(i).is_some_and(|(name, _)| name.as_bytes() < path));
+        if self.file(index).is_some_and(|(name, _)| name.as_bytes() == path) {
+            Ok(index)
+        } else {
+            Err(index)
+        }
     }
 
     fn first_child(self, directory: &[u8]) -> Option<usize> {
+        self.first_child_from(directory, 0)
+    }
+
+    fn first_child_from(self, directory: &[u8], start: usize) -> Option<usize> {
         // Lower bound for "directory/" in the merged listing. A sibling
         // such as "lib-old" sorts before the slash and must be skipped.
         let before = |name: &str| {
@@ -467,8 +472,11 @@ impl ImageDirectory {
                 None => bytes < directory,
             }
         };
-        let index = self.lower_bound(before)
-            + self.empty_dirs.partition_point(|(_, name)| before(name));
+        let earlier = |i| self.file(i).is_some_and(|(name, _)| before(name));
+        let files = if earlier(start) {
+            Self::partition(start + 1, self.file_count(), earlier)
+        } else { start };
+        let index = files + self.empty_dirs.partition_point(|(_, name)| before(name));
         let suffix = self.entry(index)?.0.as_bytes().strip_prefix(directory)?;
         suffix.starts_with(b"/").then_some(index)
     }
@@ -1642,7 +1650,12 @@ impl Files {
         0
     }
     fn visible_file_index(&self, path: &[u8]) -> Option<usize> {
-        self.image.file_index(path).filter(|i| !self.whiteouts[..self.hidden].contains(i))
+        self.search_visible_file(path).ok()
+    }
+
+    fn search_visible_file(&self, path: &[u8]) -> Result<usize, usize> {
+        let i = self.image.search_file(path)?;
+        if self.whiteouts[..self.hidden].contains(&i) { Err(i) } else { Ok(i) }
     }
 
     pub fn unlink(&mut self, path: &[u8]) -> i64 {
@@ -1971,12 +1984,14 @@ impl Files {
             if let Some(index) = self.temporary_directory_index(directory_key(path)) {
                 return self.directory_stat(index, out);
             }
-            if let Some(index) = self.visible_file_index(path) {
-                return self.package_stat(index as u64, out);
-            }
+            let start = match self.search_visible_file(path) {
+                Ok(i) => return self.package_stat(i as u64, out),
+                Err(i) => i,
+            };
             let directory = path.strip_suffix(b"/").unwrap_or(path);
             if !directory.is_empty() && Node::lookup(path).is_none() {
-                if let Some(node) = self.package_directory(directory) {
+                if let Some(i) = self.image.first_child_from(directory, start) {
+                    let node = Node::PackageDirectory(i, directory.len());
                     return Self::write_stat(out, 4, node.inode(), 0o40555, 0);
                 }
             }
@@ -2983,7 +2998,11 @@ fn sorted_image_lookup_matches_merged_directory_order() {
     assert_eq!(image.entry(5).unwrap().0, "/lib2/c");
     for name in ["/", "/empty", "/lib", "/lib/0", "/lib-old", "/lib/a", "/lib/b", "/lib2/c", "/lib2", "/z", "/zz"] {
         let path = name.as_bytes();
-        assert_eq!(image.file_index(path), image.files.iter().chain(&[("/lib/b", 2), ("/lib2/c", 3)]).position(|(p, _)| *p == name));
+        assert_eq!(image.search_file(path).ok(), image.files.iter().chain(&[("/lib/b", 2), ("/lib2/c", 3)]).position(|(p, _)| *p == name));
+        for query in [name.to_string(), format!("{name}/")] {
+            let start = image.search_file(query.as_bytes()).unwrap_or_else(|i| i);
+            assert_eq!(image.first_child_from(path, start), image.first_child(path), "{query}");
+        }
         assert_eq!(image.first_child(path), image.entries().position(|(p, _)|
             p.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('/'))));
     }
