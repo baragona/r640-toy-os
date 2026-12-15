@@ -117,7 +117,8 @@ Timeouts continue to use the separate monotonic clock.
 
 From `ipc/checks` inside the build container, run
 `RUSTFLAGS="--cfg loom" cargo test --locked --test ordering` to model
-publication, cursor wrap and slot reuse. Only this model substitutes Loom
+publication, cursor wrap, slot reuse and doorbell races with parking. Mount
+`monitor` alongside `ipc` for the doorbell model. Only the models use Loom
 atomics. The OS has no dependency on the checks crate.
 
 The cargo-fuzz target can also run directly with stable Rust and libFuzzer.

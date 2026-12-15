@@ -210,3 +210,28 @@ fn broadcast_checks_both_endpoints_even_when_the_region_stays_open() {
         });
     }
 }
+
+#[allow(dead_code)]
+#[path = "../../monitor/doorbells.rs"]
+mod doorbells;
+
+#[test]
+fn notification_racing_park_publishes_data_without_disturbing_neighbors() {
+    use loom::sync::atomic::Ordering::Relaxed;
+    loom::model(|| {
+        let state = Arc::new((doorbells::Doorbells::<2>::new(), AtomicU32::new(0)));
+        state.0.wait(32);
+        let sender = state.clone();
+        let send = thread::spawn(move || {
+            sender.1.store(42, Relaxed);
+            sender.0.ring(63);
+        });
+        state.0.wait(63);
+        // Check before joining. The doorbell itself must order the payload.
+        if !state.0.is_sleeping(63) {
+            assert_eq!(state.1.load(Relaxed), 42);
+        }
+        send.join().unwrap();
+        assert_eq!(state.0.sleeping(1), 1);
+    });
+}

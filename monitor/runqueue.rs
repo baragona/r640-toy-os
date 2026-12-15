@@ -288,57 +288,9 @@ mod tests {
     }
 }
 
-// Both bits for a vCPU live in one atomic word so a signal racing with
-// wait is either consumed immediately or leaves a wakeup pending.
-pub const BELL_BANK_SLOTS: usize = u32::BITS as usize;
-#[repr(align(128))]
-pub struct Doorbells<const BANKS: usize> {
-    pub epoch: AtomicU64,
-    states: [AtomicU64; BANKS],
-}
-impl<const BANKS: usize> Doorbells<BANKS> {
-    pub const fn new() -> Self {
-        Self { epoch: AtomicU64::new(0), states: [const { AtomicU64::new(0) }; BANKS] }
-    }
-    fn slot(&self, id: usize) -> (&AtomicU64, u64) {
-        (&self.states[id / BELL_BANK_SLOTS], 1u64 << (id % BELL_BANK_SLOTS))
-    }
-    pub fn sleeping(&self, bank: usize) -> u32 {
-        self.states[bank].load(Ordering::Acquire) as u32
-    }
-    pub fn is_sleeping(&self, id: usize) -> bool {
-        self.sleeping(id / BELL_BANK_SLOTS) & (1 << (id % BELL_BANK_SLOTS)) != 0
-    }
-    // Idle cores sample epoch before scanning all banks. A waker publishes
-    // its state first and then changes the line observed by MONITOR/MWAIT.
-    pub fn tick(&self) {
-        self.epoch.fetch_add(1, Ordering::Release);
-    }
-    pub fn ring(&self, id: usize) {
-        let (state, bit) = self.slot(id);
-        let _ = state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            Some((v & !bit) | (bit << BELL_BANK_SLOTS))
-        });
-        self.tick();
-    }
-    pub fn wait(&self, id: usize) {
-        let (state, bit) = self.slot(id);
-        let notified = bit << BELL_BANK_SLOTS;
-        let _ = state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            Some(if v & notified != 0 { v & !notified } else { v | bit })
-        });
-    }
-    pub fn park_socket(&self, id: usize) {
-        let (state, bit) = self.slot(id);
-        state.fetch_or(bit, Ordering::AcqRel);
-    }
-    pub fn wake_socket(&self, id: usize) -> bool {
-        let (state, bit) = self.slot(id);
-        let parked = state.fetch_and(!bit, Ordering::AcqRel) & bit != 0;
-        if parked { self.tick(); }
-        parked
-    }
-}
+#[path = "doorbells.rs"]
+mod doorbells;
+pub use doorbells::{Doorbells, BELL_BANK_SLOTS};
 
 #[cfg(test)]
 #[test]
