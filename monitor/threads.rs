@@ -11,7 +11,7 @@ mod futex_queue;
 mod thread_pool;
 #[path = "child_processes.rs"]
 mod child_processes;
-pub(super) use child_processes::{FatalSignal, Termination};
+pub(super) use child_processes::{FatalSignal, ParentSlot, Termination};
 
 // Only positive PIDs can address a worker outside the caller's direct
 // children and siblings. The original process tree survives intermediate

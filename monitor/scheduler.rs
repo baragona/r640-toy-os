@@ -192,10 +192,9 @@ const INTERRUPT_REQUEST: u64 = 1 << 34;
 static WORKER_SIGNAL: [AtomicU64; channel::WORKER_VMS] =
     [const { AtomicU64::new(0) }; channel::WORKER_VMS];
 
-// A VM slot is initialized under an exclusive claim. The VM number stored here
-// identifies the caller; its child PID is validated again when publishing exit.
-static PROCESS_PARENTS: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; channel::WORKER_VMS];
+use super::threads::ParentSlot;
+static PROCESS_PARENTS: [ParentSlot; channel::WORKER_VMS] =
+    [const { ParentSlot::new() }; channel::WORKER_VMS];
 
 // Root VM plus one, inherited at fork rather than following a parent
 // slot that could have been released or recycled since the fork.
@@ -210,29 +209,29 @@ fn process_tree(vm: usize) -> usize {
 }
 
 fn worker_parent_vm(index: usize) -> Option<usize> {
-    let encoded = PROCESS_PARENTS[index].load(core::sync::atomic::Ordering::Acquire);
-    encoded.checked_sub(1).filter(|&vm| vm < ROLES.len())
+    PROCESS_PARENTS[index].vm().filter(|&vm| vm < ROLES.len())
 }
 
 fn worker_parent(index: usize) -> Option<Role> {
     worker_parent_vm(index).map(|vm| ROLES[vm])
 }
 
+fn worker_generation(index: usize) -> Option<u32> {
+    let slot = channel::worker_mailbox(channel::local_worker(index));
+    let mail = RAM[ORIGINAL_VMS + index].mailboxes().socket_endpoint(slot)?;
+    Some(mail.socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire))
+}
+
 fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
-    use core::sync::atomic::Ordering::{Acquire, Release};
+    use core::sync::atomic::Ordering::Release;
     let (pid, group) = match super::threads::worker_target(pid) {
         Ok(target) => target, Err(errno) => return errno,
-    };
-    let generation_of = |index: usize| {
-        let slot = channel::worker_mailbox(channel::local_worker(index));
-        let mail = RAM[ORIGINAL_VMS + index].mailboxes().socket_endpoint(slot)?;
-        Some(mail.socket_control().fork_generation.load(Acquire))
     };
     let in_tree = |index: usize| {
         let target = ORIGINAL_VMS + index;
         caller != target && same_container(caller, target)
             && super::threads::tree_signal_target(process_tree(caller), process_tree(target),
-                group, pid as u32, generation_of(index).unwrap_or(0))
+                group, pid as u32, worker_generation(index).unwrap_or(0))
     };
     let deliver = |parent_vm: usize, nested: Option<usize>| thread_group(parent_vm).wait(|parent| {
         let lookup = if let Some(index) = nested {
@@ -245,9 +244,7 @@ fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
         } else {
             let Role::Worker(source) = ROLES[caller] else { return -3; };
             if worker_parent_vm(source) != Some(parent_vm) || !same_container(caller, parent_vm) { return -3; }
-            let slot = channel::worker_mailbox(channel::local_worker(source));
-            let Some(mail) = RAM[caller].mailboxes().socket_endpoint(slot) else { return -3; };
-            let generation = mail.socket_control().fork_generation.load(Acquire);
+            let Some(generation) = worker_generation(source) else { return -3; };
             parent.sibling_target(source, generation, pid as i32).map(Some)
         };
         let index = match lookup {
@@ -258,10 +255,10 @@ fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
         let target = ORIGINAL_VMS + index;
         if caller == target || worker_parent_vm(index) != Some(parent_vm)
             || !same_container(caller, target) { return -1; }
-        let Some(generation) = generation_of(index) else { return -3; };
+        let Some(generation) = worker_generation(index) else { return -3; };
         if generation & !channel::EXEC_GENERATION != pid as u32 { return -3; }
         if group {
-            let has_children = (0..channel::WORKER_VMS).any(|i| worker_parent_vm(i) == Some(target));
+            let has_children = PROCESS_PARENTS.iter().any(|p| p.belongs_to(target, pid as u32));
             if let Err(errno) = super::threads::check_worker_group(&RAM[target], pid, has_children) {
                 return errno;
             }
@@ -321,7 +318,7 @@ fn publish_worker_termination(worker: usize, status: super::threads::Termination
         }
         if group.worker_pid_at(worker) == Some(pid as i32) { group.worker_terminated(worker, status)?; }
         WORKER_TREE[worker].store(0, core::sync::atomic::Ordering::Release);
-        PROCESS_PARENTS[worker].store(0, core::sync::atomic::Ordering::Release);
+        PROCESS_PARENTS[worker].release();
         Some(())
     })
 }
@@ -1983,11 +1980,15 @@ fn step(
                         || role == Role::ExecChild && (channel::PRIMARY_CHILDREN != 0 || nr == 57 || NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire))
                         || role == Role::ForkChild && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) || matches!(role, Role::Worker(_))) {
                     let mut result = (-11i64) as u64;
+                    // Exec changes the generation flag but preserves the process.
+                    let parent_pid = match role {
+                        Role::Worker(index) => worker_generation(index)? & !channel::EXEC_GENERATION,
+                        _ => 0,
+                    };
                     for (worker, destination) in WORKER_THREADS.iter().enumerate() {
                         if !same_container(vm_index(id), ORIGINAL_VMS + worker) { continue; }
                         let owner = &PROCESS_PARENTS[worker];
-                        if owner.compare_exchange(0, vm_index(id) + 1, core::sync::atomic::Ordering::AcqRel,
-                            core::sync::atomic::Ordering::Relaxed).is_err() { continue; }
+                        if !owner.claim(vm_index(id), parent_pid) { continue; }
                         let vm = ORIGINAL_VMS + worker;
                         let _closed = TRANSLATIONS[vm].stop(crate::smp::kick);
                         result = destination.wait(|child| {
@@ -2010,7 +2011,7 @@ fn step(
                             BELLS.ring(queue);
                             break;
                         }
-                        owner.store(0, core::sync::atomic::Ordering::Release);
+                        owner.release();
                     }
                     cpu.regs.gpr[0] = result;
                     return Some(true);

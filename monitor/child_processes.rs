@@ -167,3 +167,48 @@ fn breakpoint_terminates_the_worker_and_delivers_sigtrap_once() {
         assert!(FatalSignal::from_exception(other).is_none());
     }
 }
+
+// A child can outlive its parent's execution slot. Keep the VM index for
+// routing exit reports, but compare both fields for process membership.
+pub(crate) struct ParentSlot(core::sync::atomic::AtomicU64);
+
+impl ParentSlot {
+    pub const fn new() -> Self { Self(core::sync::atomic::AtomicU64::new(0)) }
+
+    fn encode(vm: usize, pid: u32) -> u64 {
+        (u64::from(pid) << 32) | (vm as u64 + 1)
+    }
+
+    pub fn claim(&self, vm: usize, pid: u32) -> bool {
+        use core::sync::atomic::Ordering::{AcqRel, Relaxed};
+        vm < u32::MAX as usize && self.0.compare_exchange(0, Self::encode(vm, pid), AcqRel, Relaxed).is_ok()
+    }
+
+    pub fn vm(&self) -> Option<usize> {
+        let word = self.0.load(core::sync::atomic::Ordering::Acquire);
+        (word as u32).checked_sub(1).map(|vm| vm as usize)
+    }
+
+    pub fn belongs_to(&self, vm: usize, pid: u32) -> bool {
+        vm < u32::MAX as usize && self.0.load(core::sync::atomic::Ordering::Acquire) == Self::encode(vm, pid)
+    }
+
+    pub fn release(&self) { self.0.store(0, core::sync::atomic::Ordering::Release); }
+}
+
+#[test]
+fn worker_parent_identity_survives_vm_reuse() {
+    let slot = ParentSlot::new();
+    assert_eq!(slot.vm(), None);
+    assert!(!slot.claim(usize::MAX, 1));
+    assert!(slot.claim(7, 42));
+    assert!(!slot.claim(7, 43));
+    assert_eq!(slot.vm(), Some(7));
+    assert!(slot.belongs_to(7, 42));
+    assert!(!slot.belongs_to(7, 43));
+    assert!(!slot.belongs_to(8, 42));
+    slot.release();
+    assert!(!slot.belongs_to(7, 42));
+    assert!(slot.claim(0, 0));
+    assert_eq!(slot.vm(), Some(0));
+}
