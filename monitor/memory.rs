@@ -557,24 +557,25 @@ fn stopped_page_transfer_checks_the_entire_bank_span() {
 }
 
 impl LinuxPages {
-    // Keep shared views scoped to the bank lock. Only the stopped-image
-    // scrub takes an exclusive slice, so Rust can lower it to a bulk clear.
+    // Keep shared views scoped to the bank lock.
     fn with_bytes<T>(&self, f: impl FnOnce(&[AtomicU8]) -> Option<T>) -> Option<T> {
         #[cfg(not(test))]
         if FIRMWARE_BANKS { return self.8.wait(|slot| f(slot.as_deref()?)); }
         f(&self.0[..])
     }
 
-    fn clear_bytes(&self, end: usize) -> Option<()> {
-        let len = end.checked_sub(BANK_BASE)?;
+    // Only for stopped images or unmapped private pages. Validate the
+    // entire span before clearing, then publish the PTEs after releasing it.
+    fn clear_bytes(&self, start: usize, end: usize) -> Option<()> {
+        let range = start.checked_sub(BANK_BASE)?..end.checked_sub(BANK_BASE)?;
         #[cfg(not(test))]
         if FIRMWARE_BANKS {
             return self.8.wait(|slot| {
-                clear_exclusive(slot.as_deref_mut()?.get_mut(..len)?);
+                clear_exclusive(slot.as_deref_mut()?.get_mut(range)?);
                 Some(())
             });
         }
-        for byte in self.0.get(..len)? { byte.store(0, Relaxed); }
+        for byte in self.0.get(range)? { byte.store(0, Relaxed); }
         Some(())
     }
 
@@ -898,6 +899,10 @@ impl Ram {
             for byte in bytes { byte.store(0, Relaxed); }
         })
     }
+    fn clear_new_heap_pages(&self, start: usize, end: usize) -> Option<()> {
+        if start < HIGH_BASE || end > self.heap_end() || end > self.limit() { return None; }
+        self.high()?.clear_bytes(start, end)
+    }
     fn limit(&self) -> usize {
         if self.high().is_none() { return STACK_TOP; }
         if super::channel::PRIVATE_ETHERNET && !super::channel::PREFORK
@@ -1025,9 +1030,9 @@ impl Ram {
         {
             return old;
         }
+        if after > before && self.clear_new_heap_pages(before, after).is_none() { return old; }
         for page in (before.min(after)..before.max(after)).step_by(PAGE) {
             if after > before {
-                if self.zero(page, PAGE).is_none() { return old; }
                 self.word(guest_pte_address(page), GuestPage::Write.encode(page));
                 self.1[page / PAGE].store((READ | WRITE) as u8, Relaxed);
             } else {
@@ -1141,8 +1146,8 @@ impl Ram {
             }
             available += PAGE;
             if available == size {
+                self.clear_new_heap_pages(page, page + size).ok_or(12)?;
                 for p in (page..page + size).step_by(PAGE) {
-                    self.zero(p, PAGE).ok_or(12)?;
                     self.anon_protection(p, prot);
                 }
                 return Ok(page);
@@ -1578,7 +1583,7 @@ impl Ept {
         }
         let bank = ram.high();
         if let Some(bank) = bank {
-            bank.clear_bytes(end)?;
+            bank.clear_bytes(BANK_BASE, end)?;
             for byte in &bank.1 { byte.store(0, Relaxed); }
             bank.2.store(0, Relaxed);
             bank.7.store(false, Relaxed);

@@ -876,6 +876,23 @@ fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
     assert_eq!(RAM.program_break(end + 1), start);
     assert_eq!(RAM.map_anonymous(4 * memory::PAGE, 3), Err(12));
     assert_eq!(RAM.map_anonymous(3 * memory::PAGE, 3), Ok(start));
+    // Recycle the same two pages through both allocators. The live top
+    // page immediately after the range must survive both clears.
+    let len = 2 * memory::PAGE;
+    let mut bytes = [0x55; 2 * memory::PAGE + 1];
+    assert!(RAM.write(start, &bytes));
+    RAM.change_anonymous(start, len, None).unwrap();
+    assert_eq!(RAM.program_break(start + len), start + len);
+    assert!(RAM.read(start, &mut bytes));
+    assert_eq!(bytes[len], 0x55);
+    assert!(bytes[..len].iter().all(|&b| b == 0));
+    bytes[..len].fill(0xa5);
+    assert!(RAM.write(start, &bytes));
+    assert_eq!(RAM.program_break(start), start);
+    assert_eq!(RAM.map_anonymous(len, 3), Ok(start));
+    assert!(RAM.read(start, &mut bytes));
+    assert_eq!(bytes[len], 0x55);
+    assert!(bytes[..len].iter().all(|&b| b == 0));
     assert_eq!(ept.permissions(end - memory::PAGE), 3);
     assert_eq!(ept.permissions(end), 0);
     ept.check_isolation(&RAM, channel::Role::Linux);
