@@ -285,9 +285,12 @@ pub fn run() -> ! {
         grant_reply(crate::link::channel::primary_thread_mailbox(slot as usize) as u32, 4, slot);
         assert_eq!(__cpuid_count(abi::RESUME + 4, slot).eax, 0);
     }
-    for worker in 0..crate::link::channel::WORKER_VMS {
+    const WORKERS: usize = crate::link::channel::WORKER_VMS;
+    const OVERRIDES: Option<[u32; WORKERS]> = scheduling_policy::worker_masks();
+    let masks = OVERRIDES.unwrap_or([linux_mask; WORKERS]);
+    for (worker, mask) in masks.into_iter().enumerate() {
         let schedule = crate::link::channel::WORKER_SCHEDULE as u32 + worker as u32;
-        assert_eq!(__cpuid_count(abi::SET_AFFINITY + schedule, linux_mask).eax, 0);
+        assert_eq!(__cpuid_count(abi::SET_AFFINITY + schedule, mask).eax, 0);
         assert_eq!(__cpuid_count(abi::SET_QUANTUM + schedule, scheduling_policy::QUANTA[4]).eax, 0);
         reserve_bank(schedule);
         create_suspended(schedule as u8, boot::MAIN, false);

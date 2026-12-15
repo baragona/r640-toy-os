@@ -18,3 +18,16 @@ const _: () = {
     assert!(VCPUS[1] > 0 && VCPUS[2] > 0 && VCPUS[4] > 0);
     assert!(MASKS[2] == 1); // NIC MMIO handle belongs to the boot core.
 };
+
+// A missing override inherits the grant actually selected by the manager.
+pub const fn worker_masks<const N: usize>() -> Option<[u32; N]> {
+    let Some(text) = option_env!("WORKER_CPU_MASKS") else { return None; };
+    if text.is_empty() { return None; }
+    let masks = settings(Some(text), [0; N]);
+    let mut i = 0;
+    while i < N {
+        assert!(masks[i] != 0 && masks[i] <= ALL);
+        i += 1;
+    }
+    Some(masks)
+}
