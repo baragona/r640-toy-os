@@ -625,7 +625,12 @@ impl Threads {
     fn retire_from(&mut self, first: usize) {
         for (t, lease) in self.slots[first..].iter_mut().zip(&mut self.leases[first..]) {
             if let Some(lease) = lease.take() {
-                if !t.syscall.drain_on_exit() { lease.defer(); }
+                if !t.syscall.drain_on_exit() {
+                    // The pool now owns the outstanding reply. A later fork
+                    // reuses this thread slot before the endpoint can be leased.
+                    lease.defer();
+                    *t = Thread::empty();
+                }
             }
             t.id = 0;
         }
@@ -1537,30 +1542,50 @@ fn signal_target_is_local_to_live_children_and_survives_slot_reuse() {
 }
 
 #[test]
-fn leader_exec_defers_a_busy_helper_mailbox_until_reply() {
-    use super::channel::{Direction, Endpoint, Received};
+fn worker_reuse_does_not_inherit_a_retired_helpers_pending_call() {
     static BANK: super::memory::MailboxBank = super::memory::MailboxBank::new();
-    static RAM: Ram = Ram::with_mailboxes(&[], &BANK);
     static POOL: thread_pool::ThreadPool = thread_pool::ThreadPool::new(1 << 1);
-    let mut group = Threads::with_mailboxes(0, 2, &BANK);
+    static RAM: Ram = Ram::with_mailboxes(&[], &BANK);
+    check_busy_helper(&RAM, &POOL, true);
+}
+
+#[test]
+fn leader_exec_defers_a_busy_helper_mailbox_until_reply() {
+    static BANK: super::memory::MailboxBank = super::memory::MailboxBank::new();
+    static POOL: thread_pool::ThreadPool = thread_pool::ThreadPool::new(1 << 1);
+    static RAM: Ram = Ram::with_mailboxes(&[], &BANK);
+    check_busy_helper(&RAM, &POOL, false);
+}
+
+#[cfg(test)]
+fn check_busy_helper(ram: &'static Ram,
+                     pool: &'static thread_pool::ThreadPool, reuse_worker: bool) {
+    use super::channel::{Direction, Endpoint, Received};
+    let bank = ram.mailboxes();
+    let mut group = Threads::with_mailboxes(0, 2, bank);
     group.slots[1].id = 7;
     group.slots[1].syscall = group.slots[0].syscall.child(1);
     let mut regs = [0; 15];
     regs[0] = 3; // close
-    assert_eq!(group.slots[1].syscall.call(&RAM, &mut regs), Some(true));
-    let endpoint = BANK.socket_endpoint(1).unwrap();
+    assert_eq!(group.slots[1].syscall.call(ram, &mut regs), Some(true));
+    let endpoint = bank.socket_endpoint(1).unwrap();
     let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
     assert!(matches!(service.receive(&mut [0; 64]), Received::Message(_)));
     assert!(!group.retire_exec_siblings());
-    group.leases[1] = POOL.acquire();
+    group.leases[1] = pool.acquire();
+    if reuse_worker {
+        group.retire_group();
+        // fork_into installs a new leader while the old RPC is draining.
+        group.slots[0].id = 8;
+    }
     assert!(group.retire_exec_siblings());
     assert_eq!(group.live_mask(), 1);
-    let drain = |slot| BANK.socket_endpoint(slot).unwrap().try_receive(&mut []) != Received::Empty;
-    POOL.reclaim(drain);
-    assert!(POOL.acquire().is_none());
+    let drain = |slot| bank.socket_endpoint(slot).unwrap().try_receive(&mut []) != Received::Empty;
+    pool.reclaim(drain);
+    assert!(pool.acquire().is_none());
     assert!(service.send(&0u64.to_le_bytes()));
-    POOL.reclaim(drain);
-    assert_eq!(POOL.acquire().unwrap().index(), 1);
+    pool.reclaim(drain);
+    assert_eq!(pool.acquire().unwrap().index(), 1);
     assert_eq!(endpoint.try_receive(&mut []), Received::Empty);
 }
 
