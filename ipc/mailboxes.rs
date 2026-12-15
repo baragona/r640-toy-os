@@ -38,9 +38,10 @@ const fn mailbox_base(bytes: usize) -> usize {
     // Expanded private images leave the usual database area to IPC.
     if bytes > 0x19f000 - 0x130000 {
         let start = LAST_DMA_BASE - 4096 - bytes;
-        // At 63 endpoints, three controls take one more page below IPC.
+        // Each endpoint adds two pages. Reserve up to one full mask of
+        // endpoints plus the fixed protocol pages and three region controls.
         // The linker checks the actual private image against this base.
-        assert!(start >= 0x127000);
+        assert!(start >= 0x125000);
         return start;
     }
     let start = 0x130000;
@@ -159,7 +160,8 @@ const EXPANDED_METADATA: bool = budget(option_env!("WORKLOAD_TMPFS_SLOTS"), 192,
     || budget(option_env!("WORKLOAD_TMPFS_PATH_BYTES"), 112, 256) > 112;
 // Wide records scale with endpoint count. Keep their backing storage out
 // of the fixed low image when the service has a guarded stack grant.
-pub const STACK_SOCKET_BUFFERS: bool = LARGE_KERNEL_STACK && SOCKET_PAYLOAD > 1024;
+pub const STACK_SOCKET_BUFFERS: bool = LARGE_KERNEL_STACK
+    && (SOCKET_PAYLOAD > 1024 || SOCKET_PAYLOAD * SOCKET_ENDPOINTS >= 64 * 1024);
 pub const SERVICE_STACK_BYTES: usize = if !LARGE_KERNEL_STACK { 0 }
     else if EXPANDED_METADATA || STACK_SOCKET_BUFFERS { 2 << 20 } else { 1 << 20 };
 const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
@@ -248,6 +250,7 @@ const _: () = assert!(PEER_MAILBOX_HANDLE <= 256 && REPLY_END <= 1 << 24);
 // The first four replies already have handles 16..20.
 pub const REPLY_END: usize = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
 pub const SOCKET_ENDPOINTS: usize = maximum(&[PRIMARY_ENDPOINTS, PEER_ENDPOINTS, endpoints(SECOND_ENDPOINTS, SECOND_CHILDREN), endpoints(FOURTH_ENDPOINTS, FOURTH_CHILDREN)]);
+const _: () = assert!(SOCKET_ENDPOINTS <= u64::BITS as usize);
 pub const DMA_BASE: usize = dma_base(MAILBOX_END);
 pub const TEMP_BLOCK_BASE: usize = if DMA_BASE > 0x180000 { TEST_REPORT + 4096 } else { 0x180000 };
 pub const fn core_thread_mailbox(slot: usize) -> usize {
@@ -496,13 +499,13 @@ pub fn primary_socket_capacity(roles: &[Role]) -> usize {
 #[test]
 fn private_mailboxes_leave_space_for_report_and_dma() {
     if CORE_THREADS > 1 { return; }
-    for endpoints in THREAD_SLOTS..=63 {
+    for endpoints in THREAD_SLOTS..=u64::BITS as usize {
         for controls in 0..=3 {
             let bytes = (6 + 2 * endpoints + controls) * 4096;
             let base = mailbox_base(bytes);
             let end = base + bytes;
             let dma = dma_base(end);
-            let floor = if controls < 3 { 0x128000 } else { 0x127000 };
+            let floor = 0x128000 - controls.saturating_sub(2) * 4096 - endpoints.saturating_sub(63) * 8192;
             assert!(base >= floor && end + 4096 <= dma);
             assert!(dma + 0x11000 <= 0x1c0000);
             if dma == LAST_DMA_BASE {
@@ -551,7 +554,7 @@ fn exec_thread_mailboxes_fit_the_image_and_do_not_overlap_other_processes() {
         }
     }
     assert_eq!(THREAD_POOL_MASK.count_ones() as usize, THREAD_POOL_LIMIT);
-    assert_eq!(THREAD_POOL_MASK >> SOCKET_ENDPOINTS, 0);
+    assert_eq!(THREAD_POOL_MASK.checked_shr(SOCKET_ENDPOINTS as u32).unwrap_or(0), 0);
     assert!(MAILBOX_END <= DMA_BASE); // DMA region in guest_layout.ld
     // Large peer profiles move the DMA pool with the end of the mailboxes.
     // The 17-core layout places the diagnostic page above the complete pool.
