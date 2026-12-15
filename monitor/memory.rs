@@ -1574,19 +1574,13 @@ impl Ept {
         }
         // Guest CR3, PDPT and PD. Pre-set accessed/dirty bits so the processor
         // need not write the read-only stage-one tables. EPT sets final rights.
-        if role.linux_abi() {
-            let shape = [shim_paging::FIRST_USER_TABLE, ram.limit() / STACK_TOP,
-                if NODE { JIT_PT } else { 0 }, if NODE { jit::BASE / STACK_TOP } else { 0 }];
-            shim_paging::install(BOOT_ROOT, &shape, |addr, word| {
-                ram.write(addr, &word.to_le_bytes()).then_some(())
-            })?;
-        } else {
-            ram.word(BOOT_ROOT, 0x2000 | 0x27);
-            ram.word(0x2000, 0x3000 | 0x27);
-            for n in 0..ram.limit() / STACK_TOP {
-                ram.word(0x3000 + n * 8, guest_leaf_table(n) as u64 | 0x27);
-            }
-        }
+        let banks = ram.limit() / STACK_TOP;
+        let jit = NODE && role.linux_abi();
+        let shape = [shim_paging::FIRST_USER_TABLE, banks,
+            if jit { JIT_PT } else { 0 }, if jit { jit::BASE / STACK_TOP } else { 0 }];
+        shim_paging::install(BOOT_ROOT, &shape, |addr, word| {
+            ram.write(addr, &word.to_le_bytes()).then_some(())
+        })?;
         // Only payload pages are user-accessible. Paging and descriptor tables
         // remain supervisor-only, including in the kernel and driver guests.
         let stacks = ram.extra_stacks();
@@ -1604,7 +1598,6 @@ impl Ept {
             };
             ram.word(guest_pte_address(addr), access.encode(addr));
         }
-        let banks = ram.limit() / STACK_TOP;
         self.map(ram, BOOT_ROOT, low_leaf_end(banks), Perms::Read)?;
         if banks > shim_paging::LOW_LEAF_BANKS {
             self.map(ram, shim_paging::UPPER_LEAF_BASE, guest_leaf_table(banks), Perms::Read)?;
