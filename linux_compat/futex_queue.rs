@@ -36,6 +36,7 @@ pub struct FutexQueue<const N: usize> {
     order: [(u8, u8); N],
     len: usize,
     buckets: u64,
+    last_wake: usize,
 }
 
 fn bucket(addr: usize) -> u8 {
@@ -44,8 +45,8 @@ fn bucket(addr: usize) -> u8 {
 
 impl<const N: usize> FutexQueue<N> {
     pub const fn new() -> Self {
-        assert!(N <= 256);
-        Self { order: [(0, 0); N], len: 0, buckets: 0 }
+        assert!(N <= usize::BITS as usize);
+        Self { order: [(0, 0); N], len: 0, buckets: 0, last_wake: 0 }
     }
 
     // Caller holds the same lock from the futex word comparison through
@@ -80,9 +81,14 @@ impl<const N: usize> FutexQueue<N> {
         self.buckets |= 1 << key;
     }
 
+    // Valid until the next wake under the same group lock. Logical slots
+    // map directly to queue entries only for dedicated thread contexts.
+    pub fn last_wake(&self) -> usize { self.last_wake }
+
     pub fn wake<T>(&mut self, addr: usize, max: u32, bits: u32, slots: &mut [T; N],
         mut wait: impl FnMut(&mut T) -> &mut Option<Wait>) -> u64 {
         let key = bucket(addr);
+        self.last_wake = 0;
         if max == 0 || self.buckets & (1 << key) == 0 { return 0; }
         let mut remaining = 0;
         let mut woke = 0;
@@ -96,6 +102,7 @@ impl<const N: usize> FutexQueue<N> {
                 let Some(Wait::Futex { addr: target, bits: mask, .. }) = *entry else { continue };
                 if woke < max && target == addr && mask & bits != 0 {
                     *entry = None;
+                    self.last_wake |= 1usize << slot;
                     woke += 1;
                     continue;
                 }

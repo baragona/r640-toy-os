@@ -2059,7 +2059,14 @@ fn step(
                     // wait with EINTR. Recheck before releasing the group.
                     if nr == 60 || (nr == 234 && ret == 0) || (nr == 202 && (ret as i64) > 0) {
                         if shell { wake_finished_futex(group, id); }
-                        else {
+                        else if nr == 202 {
+                            let mut slots = group.last_futex_wake();
+                            while slots != 0 {
+                                let peer = LINUX_ID + slots.trailing_zeros() as usize;
+                                if peer < WORKER_QUEUE_BASE { wake_finished_futex(group, peer); }
+                                slots &= slots - 1;
+                            }
+                        } else {
                             for peer in LINUX_ID..WORKER_QUEUE_BASE { wake_finished_futex(group, peer); }
                         }
                     }

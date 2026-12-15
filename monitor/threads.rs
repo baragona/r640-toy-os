@@ -780,6 +780,8 @@ impl Threads {
         assert_eq!(self.futexes.apply(self.active, addr, request, &mut self.slots, |t| &mut t.wait), Some(0));
     }
 
+    pub fn last_futex_wake(&self) -> usize { self.futexes.last_wake() }
+
     fn wake(&mut self, addr: usize, max: u32, bits: u32) -> u64 {
         self.futexes.wake(addr, max, bits, &mut self.slots, |slot| &mut slot.wait)
     }
@@ -1308,11 +1310,15 @@ fn futex_wakes_follow_arrival_order_even_when_a_low_slot_requeues() {
     group.active = 0;
     group.wait_on_futex(4096, 1, None);
     assert_eq!(group.wake(4096, 1, 1), 1);
+    assert_eq!(group.last_futex_wake(), 1 << 3);
     assert!(!group.futex_waiting(3));
     assert!(group.futex_waiting(0) && group.futex_waiting(1) && group.futex_waiting(2));
     assert_eq!(group.wake(4096, 2, u32::MAX), 2);
     assert!(group.futex_waiting(0));
     assert!(!group.futex_waiting(1) && !group.futex_waiting(2));
+    assert_eq!(group.last_futex_wake(), (1 << 1) | (1 << 2));
+    assert_eq!(group.wake(4100, 1, 1), 0);
+    assert_eq!(group.last_futex_wake(), 0);
 }
 
 #[test]
