@@ -106,7 +106,9 @@ pub const fn primary_worker(worker: usize) -> bool {
 // storage directory and tail table. Only the library segment maps it.
 pub const KERNEL_LIBRARY_BASE: usize = 0xa000;
 // Leave room for the service startup frame, nested calls and a guard below the stack.
-pub const MIN_KERNEL_STACK_BYTES: usize = 440 * 1024;
+// Services without a mount share the same image and use the low stack.
+pub const SOCKET_STACK_RESERVE: usize = if STACK_SOCKET_BUFFERS { 256 * 1024 } else { 0 };
+pub const MIN_KERNEL_STACK_BYTES: usize = 440 * 1024 + SOCKET_STACK_RESERVE;
 // With the stack below the entry point, the pages above the grant window
 // are free for the service's read-only array of file names and lengths.
 pub const KERNEL_INDEX_BASE: usize = 0x1c4000;
@@ -147,8 +149,11 @@ pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0
 // Use the same workload options in the linker layout and the monitor.
 const EXPANDED_METADATA: bool = budget(option_env!("WORKLOAD_TMPFS_SLOTS"), 192, 256) > 192
     || budget(option_env!("WORKLOAD_TMPFS_PATH_BYTES"), 112, 256) > 112;
+// Wide records scale with endpoint count. Keep their backing storage out
+// of the fixed low image when the service has a guarded stack grant.
+pub const STACK_SOCKET_BUFFERS: bool = LARGE_KERNEL_STACK && SOCKET_PAYLOAD > 1024;
 pub const SERVICE_STACK_BYTES: usize = if !LARGE_KERNEL_STACK { 0 }
-    else if EXPANDED_METADATA { 2 << 20 } else { 1 << 20 };
+    else if EXPANDED_METADATA || STACK_SOCKET_BUFFERS { 2 << 20 } else { 1 << 20 };
 const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { SERVICE_WORKERS + PRIMARY_CHILDREN };
 // The monitor schedules global VM indices. A service sees only the local

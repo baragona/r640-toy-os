@@ -35,12 +35,14 @@ const TLS_REQUEST: &[u8] = b"GET /transfer.bin HTTP/1.0\r\n\r\n";
 static STARTUP_STDERR: [core::sync::atomic::AtomicU8; 4096] =
     [const { core::sync::atomic::AtomicU8::new(0) }; 4096];
 // A blocked write retains its bytes until the pipe or stream becomes writable.
-// The kernel owns one instance in private static storage outside its fixed stack.
+// Each service owns one pool for its entire lifetime.
 const _: () = assert!(crate::events::PIPE_BYTES >= LIMIT);
 pub struct SocketBuffers {
     pending: [[core::sync::atomic::AtomicU8; LIMIT]; SOCKET_ENDPOINTS],
     pipes: crate::events::PipeBuffers,
 }
+const _: () = assert!(!channel::STACK_SOCKET_BUFFERS
+    || size_of::<SocketBuffers>() <= channel::SOCKET_STACK_RESERVE);
 impl SocketBuffers {
     pub const fn new() -> Self {
         Self { pending: [const { [const { core::sync::atomic::AtomicU8::new(0) }; LIMIT] }; SOCKET_ENDPOINTS], pipes: crate::events::PipeBuffers::new() }

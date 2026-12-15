@@ -102,9 +102,18 @@ fn run_private(sockets: &mut crate::sockets::Sockets<'_>) -> ! {
 }
 
 pub fn run() -> ! {
+    use crate::sockets::SocketBuffers;
+    if crate::link::channel::STACK_SOCKET_BUFFERS {
+        serve(&SocketBuffers::new())
+    } else {
+        static BUFFERS: SocketBuffers = SocketBuffers::new();
+        serve(&BUFFERS)
+    }
+}
+
+fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
     let mut tcp = crate::tcp::Server::new(80);
-    static SOCKET_BUFFERS: crate::sockets::SocketBuffers = crate::sockets::SocketBuffers::new();
-    let mut sockets = crate::sockets::Sockets::new(&SOCKET_BUFFERS);
+    let mut sockets = crate::sockets::Sockets::new(buffers);
     if crate::net::STREAM_PEER.is_some() {
         let mut frame = [0; FRAME_CAPACITY];
         loop { sockets.poll(&mut frame); core::hint::spin_loop(); }
