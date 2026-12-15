@@ -64,7 +64,8 @@ of one atomic word hold membership, the high 32 bits the epoch. Both members
 start live at epoch one. A kernel retirement clears its bit and increments
 the epoch in one operation. Duplicate exits do nothing. Membership can only
 shrink, so the epoch cannot wrap. Local streams check for the original pair
-before and after copying. Departure ends every lane, even with unread data.
+before and after copying. A reader that observes closure discards the copy
+without advancing its cursor. Departure ends every lane, even with unread data.
 An ordinary stream shutdown still allows draining. These pages stay reserved
 for the boot. Closing a pair does not withdraw its translations.
 

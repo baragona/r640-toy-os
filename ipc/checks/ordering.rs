@@ -136,3 +136,25 @@ fn detaching_a_stalled_reader_never_releases_a_live_readers_slot() {
         assert_eq!(out, [2]);
     });
 }
+
+#[test]
+fn closing_a_pair_during_read_never_acknowledges_discarded_bytes() {
+    loom::model(|| {
+        let control = Arc::new(region::Control::new(0b11));
+        let peer = control.clone();
+        let exit = thread::spawn(move || peer.depart(0));
+        let bytes = [AtomicU8::new(42)];
+        let head = AtomicU32::new(1);
+        let cursor = AtomicU32::new(0);
+        let rx = lane::Consumer { bytes: &bytes, head: &head, cursor: &cursor };
+        let mut out = [0];
+        let result = rx.read_checked(&mut out, false, || control.pair_live()).unwrap();
+        exit.join().unwrap();
+        match result {
+            Some(1) => assert_eq!((out, rx.available()), ([42], Ok(0))),
+            None => assert_eq!((out, rx.available()), ([0], Ok(1))),
+            _ => panic!("unexpected partial read"),
+        }
+        assert_eq!(rx.read_checked(&mut out, false, || control.pair_live()), Ok(None));
+    });
+}

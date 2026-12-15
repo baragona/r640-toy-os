@@ -213,8 +213,8 @@ impl<'a> Stream<'a> {
         if self.revoked() || out.is_empty() || self.own.stream_flags.load(Relaxed) & READ_CLOSED != 0 { return Ok(0); }
         // Observing shutdown must also make the final publication visible.
         let closed = self.peer_flags() & WRITE_CLOSED != 0;
-        let n = self.incoming().read(out, peek).map_err(|_| StreamError::InvalidCursor)?;
-        if self.revoked() { out[..n].fill(0); return Ok(0); }
+        let Some(n) = self.incoming().read_checked(out, peek, || !self.revoked())
+            .map_err(|_| StreamError::InvalidCursor)? else { return Ok(0) };
         if n == 0 && !closed { Err(StreamError::WouldBlock) } else { Ok(n) }
     }
 

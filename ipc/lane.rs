@@ -95,19 +95,44 @@ impl Consumer<'_> {
     }
 
     pub fn read(&self, dst: &mut [u8], peek: bool) -> Result<usize, InvalidCursor> {
+        self.read_checked(dst, peek, || true).map(Option::unwrap_or_default)
+    }
+
+    // Pages remain pinned for the copy. Check membership again before
+    // acknowledging bytes so a discarded read cannot release any space.
+    pub fn read_checked(&self, dst: &mut [u8], peek: bool, live: impl Fn() -> bool)
+        -> Result<Option<usize>, InvalidCursor>
+    {
+        if !live() { return Ok(None); }
         let cursor = self.cursor.load(Relaxed);
         let n = dst.len().min(self.pending(cursor)?);
         for (i, byte) in dst[..n].iter_mut().enumerate() {
             *byte = self.bytes[(cursor as usize + i) % self.bytes.len()].load(Relaxed);
         }
+        if !live() { dst[..n].fill(0); return Ok(None); }
         if n > 0 && !peek { Event(self.cursor).publish(advance(cursor, n, self.bytes.len())); }
-        Ok(n)
+        Ok(Some(n))
     }
 }
 
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closure_during_copy_discards_bytes_without_acknowledging() {
+        let bytes = [AtomicU8::new(42)];
+        let head = AtomicU32::new(1);
+        let cursor = AtomicU32::new(0);
+        let rx = Consumer { bytes: &bytes, head: &head, cursor: &cursor };
+        let live = core::cell::Cell::new(true);
+        let mut out = [7, 8];
+        assert_eq!(rx.read_checked(&mut out, false, || live.replace(false)), Ok(None));
+        assert_eq!(out, [0, 8]);
+        assert_eq!(cursor.load(Relaxed), 0);
+        head.store(99, Relaxed);
+        assert_eq!(rx.read_checked(&mut out, false, || false), Ok(None));
+    }
 
     #[test]
     fn broadcast_matches_independent_readers_across_wrap() {
