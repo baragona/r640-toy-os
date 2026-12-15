@@ -852,6 +852,8 @@ use process_state::Published;
 // updates reference counts. Spread them over the existing control pages.
 pub const SHARED_PAGES: usize = budget(option_env!("SHARED_MEMORY_PAGES"), 8, 4096);
 pub const FILE_PAGES: usize = budget(option_env!("SHARED_FILE_PAGES"), 0, 4096);
+// Internal MAP_TMPFS mode, distinct from shared permission bits.
+pub const PRIVATE_SNAPSHOT: u64 = 1 << 32;
 const TAIL_BYTES: usize = if local_stream::TAIL_BYTES < 256 { 256 } else { local_stream::TAIL_BYTES };
 const FILE_REFS: usize = FILE_PAGES.div_ceil(SOCKET_ENDPOINTS);
 #[repr(C, align(4096))]

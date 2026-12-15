@@ -1403,6 +1403,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, [abi::FTRUNCATE, rw, len, 0], &[]).0, 0);
         let map = |fd| [abi::MAP_TMPFS, fd, len, 3];
         assert_eq!(request(&mut service, 0, map(rw), &[]).0, -22);
+        assert_eq!(request(&mut service, 0, [abi::MAP_TMPFS, ro, len, abi::PRIVATE_SNAPSHOT], &[]), (0, vec![]));
         assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], path).0, 0);
         assert_eq!(request(&mut service, 0, map(ro), &[]).0, -13);
         assert_eq!(request(&mut service, 0, map(rw), &[]), (0, vec![]));

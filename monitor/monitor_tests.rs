@@ -1863,17 +1863,18 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     let endpoint = BANK.socket_endpoint(0).unwrap();
     let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
     let mut process = linux_syscalls::Process::with_mailboxes(0, &BANK);
-    let mut map = |first: i64, len: u64, prot: u64| {
+    let mut file_map = |first: i64, len: u64, prot: u64, flags: u64| {
         let mut regs = [0; 15];
         regs[0] = 9;
         regs[4] = len;
         regs[3] = prot;
-        regs[9] = 1;
+        regs[9] = flags;
         regs[7] = 16;
         assert_eq!(process.call(&CLIENT, &mut regs), Some(true));
         let mut packet = [0; 32];
         assert_eq!(service.receive(&mut packet), Received::Message(32));
-        assert_eq!(packet.as_slice(), [9u64, 16, len, prot].map(u64::to_le_bytes).concat());
+        let mode = if flags == 2 { kernel_requests::PRIVATE_SNAPSHOT } else { prot };
+        assert_eq!(packet.as_slice(), [9u64, 16, len, mode].map(u64::to_le_bytes).concat());
         assert!(service.send(&first.to_le_bytes()));
         assert!(process.mapping_ready());
         assert!(!process.ready(&CLIENT, &mut regs[0]));
@@ -1881,6 +1882,11 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
         assert!(process.ready(&CLIENT, &mut regs[0]));
         regs[0] as i64
     };
+    let snapshot = usize::try_from(file_map(0, PAGE as u64, 1, 2)).unwrap();
+    assert_eq!(ept.permissions(snapshot), 1);
+    assert_eq!(CLIENT.change_anonymous(snapshot, PAGE, Some(3)), Err(13));
+    CLIENT.change_anonymous(snapshot, PAGE, None).unwrap();
+    let mut map = |first, len, prot| file_map(first, len, prot, 1);
     let mut rw = |first| map(first, 2 * PAGE as u64, 3);
     assert_eq!(rw(-9), -9);
     assert_eq!(rw(i64::MAX), -22);

@@ -771,6 +771,13 @@ impl Process {
                 expected = Reply::MapFile { len: b as usize, mapping: FileMapping::Snapshot };
                 None
             }
+            // Larger private reads use a frozen copy in the service page pool.
+            MAP_TMPFS if a == 0 && b > LIMIT as u64 && b <= (super::channel::FILE_PAGES * super::memory::PAGE) as u64
+                && c == 1 && gpr[9] == 2 && gpr[8] == 0 && gpr[7] as i32 >= 0 => {
+                args = [MAP_TMPFS, gpr[7], b, PRIVATE_SNAPSHOT];
+                expected = Reply::MapFile { len: b as usize, mapping: FileMapping::Shared(1) };
+                None
+            }
             9 if gpr[7] as i32 != -1 || gpr[8] != 0 => Some(22),
             9 => {
                 gpr[0] = anonymous_mapping(ram, a as usize, b as usize, c, gpr[9])

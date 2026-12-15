@@ -154,6 +154,24 @@ impl TemporaryFile {
             index = pool.release(index);
         }
     }
+    // A pending reply reserves the copy until the monitor pins it. The
+    // source stays on its original blocks and can still grow or shrink.
+    pub fn snapshot<const N: usize>(&mut self, pool: &mut Blocks<N>, slot: usize, len: usize,
+        pinned: impl Fn(usize) -> bool) -> Result<usize, i64> {
+        if self.fifo.is_some() || len == 0 || len > self.length || slot >= PENDING { return Err(-22); }
+        let pages = len.div_ceil(BLOCK);
+        let first = pool.free_run(pages, pinned).ok_or(-12)?;
+        for page in 0..pages {
+            let mut bytes = [0; BLOCK];
+            let count = (len - page * BLOCK).min(BLOCK);
+            if self.read(pool, page * BLOCK, &mut bytes[..count]) != count { return Err(-5); }
+            for (dst, byte) in pool.data.bytes[first + page].iter().zip(bytes) {
+                dst.store(byte, Relaxed);
+            }
+        }
+        pool.pending[slot] = first..first + pages;
+        Ok(first)
+    }
     // Only a whole, unlinked file can be promoted. Once mapped,
     // the descriptor and the mapping access the same contiguous blocks.
     pub fn map<const N: usize>(&mut self, pool: &mut Blocks<N>, slot: usize, len: usize,
@@ -378,6 +396,16 @@ fn mapped_file_bytes_are_separate_from_links_and_stay_pinned_after_close() {
     file.create(&mut pool, b"/tmp/shared", 0o600).unwrap();
     file.resize(&mut pool, len).unwrap();
     assert_eq!(file.map(&mut pool, 0, len, |_| false), Err(-22));
+    file.write(&mut pool, len - 1, b"z").unwrap();
+    assert_eq!(file.snapshot(&mut pool, 0, len, |_| false), Ok(0));
+    assert_eq!(file.snapshot(&mut pool, 1, len, |_| false), Err(-12));
+    file.write(&mut pool, len - 1, b"x").unwrap();
+    assert_eq!(pool.data.bytes[FILE_PAGES - 1][BLOCK - 1].load(Relaxed), b'z');
+    pool.received_next(0);
+    assert_eq!(file.snapshot(&mut pool, 1, len, |i| i == 0), Err(-12));
+    assert_eq!(file.snapshot(&mut pool, 0, len - 1, |_| false), Ok(0));
+    assert_eq!(pool.data.bytes[FILE_PAGES - 1][BLOCK - 1].load(Relaxed), 0);
+    pool.received_next(0);
     file.write(&mut pool, len - 1, b"z").unwrap();
     file.unlink();
     assert_eq!(file.map(&mut pool, 0, len, |_| false), Ok(0));
