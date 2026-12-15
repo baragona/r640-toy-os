@@ -870,7 +870,8 @@ impl<'a> Events<'a> {
         let mut dest = out.chunks_exact_mut(12);
         let mut n = 0;
         let mut watches = *w;
-        for watch in watches.iter_mut().flatten() {
+        for (index, slot) in watches.iter_mut().enumerate() {
+            let Some(watch) = slot else { continue };
             let state = match watch.target() {
                 Target::Event(index) => self.object_readiness(index).unwrap_or(0),
                 Target::Socket(fd) => socket(fd),
@@ -883,7 +884,12 @@ impl<'a> Events<'a> {
                 ready
             };
             if pending != 0 {
-                let Some(entry) = dest.next() else { break };
+                let Some(entry) = dest.next() else {
+                    // Resume at the first undelivered event. Keep edge history
+                    // with each watch as level-triggered sockets take turns.
+                    watches.rotate_left(index);
+                    break;
+                };
                 entry[..4].copy_from_slice(&pending.to_le_bytes());
                 watch.delivered |= pending;
                 entry[4..].copy_from_slice(&watch.data);
@@ -1560,6 +1566,23 @@ fn binding_an_existing_socket_needs_no_extra_descriptor() {
     assert!(events.private_port(FD_LIMIT).is_some());
     events.close_on_exec(0).unwrap();
     assert!(events.private_port(FD_LIMIT).is_none());
+}
+
+#[test]
+fn small_epoll_batches_do_not_starve_later_ready_sockets() {
+    let mut events = Events::new();
+    let ep = events.create(0) as u64;
+    let mut event = [0; 12];
+    for (fd, mask) in [(101, 1), (102, EDGE | 1), (103, 1)] {
+        event[..4].copy_from_slice(&mask.to_ne_bytes());
+        event[4] = fd;
+        assert_eq!(events.ctl(ep, 1, u64::from(fd), &event, true), 0);
+    }
+    // All three remain readable. The edge is delivered only once.
+    for expected in [101, 102, 103, 101, 103] {
+        assert_eq!(events.wait(ep, &mut event, |_| 1), 1);
+        assert_eq!(event[4], expected);
+    }
 }
 
 #[test]
