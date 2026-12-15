@@ -37,7 +37,7 @@ static CALLS: [Option<Spec>; COUNT] = {
         register!(Shim, Direct, LOCAL_NUMBERS[i]);
         i += 1;
     }
-    register!(Concurrent, Direct, READ, WRITE, WRITEV, POLL, EPOLL_CTL);
+    register!(Concurrent, Direct, READ, WRITE, WRITEV, POLL, EPOLL_CTL, RT_SIGACTION);
     register!(Concurrent, One, EPOLL_CREATE1);
     register!(Concurrent, ConnectedIo, SENDTO => WRITE, RECVFROM => READ);
     register!(Concurrent, SignalMask, EPOLL_PWAIT);

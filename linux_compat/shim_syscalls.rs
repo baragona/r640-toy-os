@@ -79,8 +79,6 @@ fn signal_action_dispatch_checks_before_requesting_a_copy() {
     }
 }
 
-// Shim-only hypercall for the 32-byte disposition record.
-pub const EXCHANGE_RECORD: u32 = 0x4000_a200;
 pub const COPY_OUT: u32 = 0x4000_a400;
 // Same read-only page used by the vDSO. Each timestamp is independent.
 pub const CLOCK_PAGE: usize = VDSO - 4096;
@@ -379,7 +377,6 @@ local_calls! {
     Sendfile => [SENDFILE],
     Capset => [CAPSET],
     Prctl => [PRCTL],
-    SignalAction => [RT_SIGACTION],
     SignalMask => [RT_SIGPROCMASK],
     TimeOfDay => [GETTIMEOFDAY],
     Time => [TIME],

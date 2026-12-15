@@ -1622,26 +1622,13 @@ fn step(
         cpu.regs.gpr[0] = u64::from(!copied);
         return vmx::advance();
     }
-    if in_shim && reason == CPUID_EXIT {
-        use super::shim_syscalls::{exchange_action, exchange_user, EXCHANGE_RECORD, EXCHANGE_WORD};
+    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::shim_syscalls::EXCHANGE_WORD) {
         let (input, output, arg) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3]);
-        let read = |src, dst: &mut [u8]| ram.copy_in(src, dst).is_ok();
-        let write = |dst, src: &[u8]| ram.copy_out(dst, src);
-        match u32::try_from(cpu.regs.gpr[0]) {
-            Ok(EXCHANGE_RECORD) => {
-                let copied = threads.wait(|_| exchange_action(input, output, arg as usize, read, write,
-                    |slot, old| ram.read(slot, old), |slot, new| ram.write(slot, new)));
-                cpu.regs.gpr[0] = u64::from(copied.is_none());
-                return vmx::advance();
-            }
-            Ok(EXCHANGE_WORD) => {
-                let value = threads.wait(|_| exchange_user(input, output, arg.to_le_bytes(), read, write));
-                cpu.regs.gpr[0] = u64::from(value.is_none());
-                cpu.regs.gpr[3] = value.map(u64::from_le_bytes).unwrap_or(0);
-                return vmx::advance();
-            }
-            _ => {}
-        }
+        let value = threads.wait(|_| super::shim_syscalls::exchange_user(input, output, arg.to_le_bytes(),
+            |src, dst| ram.copy_in(src, dst).is_ok(), |dst, src| ram.copy_out(dst, src)));
+        cpu.regs.gpr[0] = u64::from(value.is_none());
+        cpu.regs.gpr[3] = value.map(u64::from_le_bytes).unwrap_or(0);
+        return vmx::advance();
     }
     if CHECK_TABLES && ring3 && role.linux_abi() {
         assert_eq!(vmx::read(vmcs_fields::GUEST_CR3)?, memory::shim_paging::PROCESS_ROOT as u64);

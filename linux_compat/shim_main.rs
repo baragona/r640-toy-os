@@ -39,8 +39,6 @@ pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u
         Prctl => shim_syscalls::prctl(arg, second, third, fourth, fifth),
         Identity => shim_syscalls::process_identity(arg, second as u32, third as u32, nr, thread),
         SignalMask => shim_syscalls::signal_mask(arg, second, third, fourth, thread, exchange_user_word),
-        SignalAction => shim_syscalls::signal_action(arg, second, third, fourth, |offset|
-            monitor_copy_request(second, third, offset as u64, shim_syscalls::EXCHANGE_RECORD).is_some()),
         TimeOfDay => shim_syscalls::gettimeofday(arg, second, clock_sample, copy_to_user),
         Times => shim_syscalls::times(arg, clock_sample(1), |dst, record| copy_to_user(dst, record)),
         Time => {

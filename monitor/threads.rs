@@ -774,6 +774,12 @@ impl Threads {
                     || !ram.write(b as usize, &0i32.to_ne_bytes())) { return Some(EFAULT); }
                 0
             }
+            // Disposition reads and updates share the group lock. No translation changes.
+            super::shim_syscalls::RT_SIGACTION => super::shim_syscalls::signal_action(a, b, c, d, |offset| {
+                super::shim_syscalls::exchange_action(b as usize, c as usize, offset,
+                    |src, dst| ram.copy_in(src, dst).is_ok(), |dst, src| ram.copy_out(dst, src),
+                    |slot, old| ram.read(slot, old), |slot, new| ram.write(slot, new)).is_some()
+            }) as u64,
             130 => { // rt_sigsuspend
                 if b != 8 { return Some(EINVAL); }
                 let mut mask = [0; 8];
@@ -1174,6 +1180,35 @@ fn leader_exec_retires_sibling_futex_wait_and_preserves_the_leader() {
     assert!(group.retire_exec_siblings());
     assert_eq!(group.live_mask(), 1);
     assert!(group.slots[1].wait.is_none());
+}
+
+#[test]
+fn signal_action_preserves_overlapping_input_and_rejects_bad_output() {
+    use super::memory::{Ept, LinuxPages, STACK_TOP};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: Ram = Ram::with_test_bank(&HIGH, super::memory::workload::FILES, &super::memory::PEER_MAILBOXES);
+    Ept::new().init(&RAM, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let mut group = Threads::with_mailboxes(0, 1, &super::memory::PEER_MAILBOXES);
+    let mut call = |input, output| {
+        let mut regs = Registers::new();
+        regs.gpr[0] = super::shim_syscalls::RT_SIGACTION;
+        regs.gpr[5] = 10;
+        regs.gpr[4] = input;
+        regs.gpr[3] = output;
+        regs.gpr[9] = 8;
+        group.call(&RAM, &mut regs)
+    };
+    let addr = STACK_TOP - 1024;
+    let ptr = addr as u64;
+    let mut result = [0; 32];
+    assert!(RAM.write(addr, &[42; 32]));
+    assert_eq!(call(ptr, ptr), Some(0));
+    assert!(RAM.read(addr, &mut result));
+    assert_eq!(result, [0; 32]);
+    assert_eq!(call(ptr, u64::MAX), Some(EFAULT));
+    assert_eq!(call(0, ptr), Some(0));
+    assert!(RAM.read(addr, &mut result));
+    assert_eq!(result, [42; 32]);
 }
 
 #[test]

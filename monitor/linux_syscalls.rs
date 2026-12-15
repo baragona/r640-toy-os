@@ -1238,7 +1238,7 @@ mod tests {
 
     #[test]
     fn only_shim_handlers_are_reflected() {
-        let shim = [13, 14, 39, 40, 63, 96, 100, 102, 104, 107, 108, 110, 115, 117, 119, 126, 157, 186, 201, 218, 228, 229];
+        let shim = [14, 39, 40, 63, 96, 100, 102, 104, 107, 108, 110, 115, 117, 119, 126, 157, 186, 201, 218, 228, 229];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
             assert_eq!(route(nr) == Route::Shim, shim.contains(&nr), "syscall {nr}");
         }
@@ -1246,7 +1246,7 @@ mod tests {
 
     #[test]
     fn only_reviewed_syscalls_can_run_with_peers() {
-        let allowed = [0, 1, 7, 20, 44, 45, 233, 281, 291];
+        let allowed = [0, 1, 7, 13, 20, 44, 45, 233, 281, 291];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
             assert_eq!(
                 route(nr) == Route::Concurrent,

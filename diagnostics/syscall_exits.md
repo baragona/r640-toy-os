@@ -193,12 +193,14 @@ which truncates published monotonic milliseconds to 100 Hz ticks and
 returns zero for the four untracked process and child CPU counters.
 The test enters the Rust dispatcher directly, so it cannot measure VM exits.
 
-For rt_sigaction the shim checks the signal and mask size. Today
-the monitor intercepts #UD on SYSCALL and reflects it to the shim, then
-EXCHANGE_RECORD exits again if either user buffer is present. A local path needs guest
-syscall entry, fault-aware user copies and synchronization with signal
-delivery. Preserve the old action when input and output overlap. Measure
-both counters across a warmed loop and verify the returned actions.
+The monitor now completes rt_sigaction on the original SYSCALL exit under
+the same thread-group lock used for delivery. It uses the shared shim
+validator and snapshots overlapping input before copying out. No helper
+exit is needed. Profile slot 2 stays reserved for historical samples.
+Zero exits still require local entry, fault-aware copies and synchronized
+delivery inside the guest.
+
+The following measurements predate that change.
 
 ### Marginal signal-action cost
 
