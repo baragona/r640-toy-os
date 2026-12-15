@@ -776,6 +776,15 @@ fn loopback_upload(service: &mut sockets::Sockets) {
     assert_eq!(waiter.receive(&mut reply), Received::Empty);
     let client = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
     assert_eq!(request(service, 0, [CONNECT, client, 0, 16], &addr).0, 0);
+    for (level, name, value) in [(1, 9, 1i32), (6, 4, 45), (6, 5, 15), (1, 9, 0)] {
+        let option = [SETSOCKOPT, client, level, name];
+        assert_eq!(request(service, 0, option, &value.to_ne_bytes()).0, 0);
+        assert_eq!(request(service, 0, option, &[1]).0, -92);
+    }
+    for seconds in [-1i32, 0, 32768] {
+        assert_eq!(request(service, 0, [SETSOCKOPT, client, 6, 4], &seconds.to_ne_bytes()).0, -22);
+    }
+    assert_eq!(request(service, 0, [SETSOCKOPT, u64::MAX, 1, 9], &1i32.to_ne_bytes()).0, -92);
     poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Message(24));
     let accepted = u64::from_le_bytes(reply[..8].try_into().unwrap());

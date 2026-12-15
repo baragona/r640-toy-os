@@ -285,6 +285,9 @@ const DIAL_SLOT: usize = STREAM_COUNT - 1;
 const SOL_SOCKET: u64 = 1;
 const IPPROTO_TCP: u64 = 6;
 const SO_REUSEADDR: u64 = 2;
+const SO_KEEPALIVE: u64 = 9;
+const TCP_KEEPIDLE: u64 = 4;
+const TCP_KEEPINTVL: u64 = 5;
 const SO_TYPE: u64 = 3;
 const SO_PASSCRED: u64 = 16;
 #[path = "../ipc/identity.rs"]
@@ -1531,6 +1534,14 @@ impl<'a> Sockets<'a> {
                 } else { -111 }
             }
             CONNECT => -22,
+            // In-memory loopback has no network path to probe. Its peer's
+            // descriptor lifetime determines EOF. Leave wire TCP unchanged.
+            SETSOCKOPT if b == SOL_SOCKET && c == SO_KEEPALIVE && self.events.private_port(fd).is_some() => 0,
+            SETSOCKOPT if b == IPPROTO_TCP && matches!(c, TCP_KEEPIDLE | TCP_KEEPINTVL)
+                && self.events.private_port(fd).is_some() => {
+                let seconds = i32::from_ne_bytes(body.try_into().ok()?);
+                if (1..=32767).contains(&seconds) { 0 } else { -22 }
+            }
             // Closed ports are immediately reusable and writes are sent immediately.
             SETSOCKOPT if matches!((b, c), (SOL_SOCKET, SO_REUSEADDR) | (IPPROTO_TCP, TCP_NODELAY)) => {
                 if self.events.private_port(fd).is_some()
