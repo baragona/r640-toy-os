@@ -1262,7 +1262,7 @@ impl<'a> Sockets<'a> {
                 0
             }
             LSEEK if pipe_inode.is_some() || is_local || (shell && fd < 3) => -29, // ESPIPE
-            _ if shell && !(matches!(nr, UNAME | GETCWD | PRLIMIT64)
+            _ if shell && !(matches!(nr, GETCWD | PRLIMIT64)
                 || fd < 3 && (nr == FCNTL || nr == NEWFSTATAT && body.is_empty() && c == 0x1000)) => -9,
             SOCKET
                 if SSH
@@ -1729,21 +1729,6 @@ impl<'a> Sockets<'a> {
                     (None, _) => -9,
                     _ => -22,
                 }
-            }
-            UNAME => {
-                self.reply[8..8 + UTS_BYTES].fill(0);
-                for (slot, value) in self.reply[8..8 + UTS_BYTES].chunks_exact_mut(65).zip([
-                    b"Linux".as_slice(),
-                    b"toy",
-                    b"5.10.0",
-                    b"toy ABI",
-                    b"x86_64",
-                    b"",
-                ]) {
-                    slot[..value.len()].copy_from_slice(value);
-                }
-                copied = UTS_BYTES;
-                0
             }
             FLOCK => {
                 let (result, released) = self.files.flock(fd, b);

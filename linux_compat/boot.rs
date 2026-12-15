@@ -110,9 +110,9 @@ pub fn stack_buffer(addr: u64, len: usize) -> bool {
 
 #[test]
 fn stack_copy_requires_the_whole_buffer_in_permanent_pages() {
-    for len in [8, 16, 32] {
+    for len in [8, 16, 32, 390] {
         for edge in [STACK_COPY_START, INITIAL_STACK_END] {
-            for addr in edge - 64..=edge + 64 {
+            for addr in edge - len - 1..=edge + 64 {
                 assert_eq!(stack_buffer(addr as u64, len),
                     (addr..addr + len).all(|n| (STACK_COPY_START..INITIAL_STACK_END).contains(&n)));
             }

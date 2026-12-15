@@ -353,6 +353,15 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             let mut copied = [0; 16];
             assert!(RAM[i].read(dst, &mut copied));
             assert_eq!(copied, [0x5a; 16]);
+            let len = shim_syscalls::UTS_BYTES;
+            let source = RAM[i].shim_context(0) - len;
+            let dst = dst - len;
+            assert!(RAM[i].write(source, &shim_syscalls::UTS));
+            assert!(!RAM[i].copy_shim_output(0, dst, source - 1, len + 1));
+            assert!(RAM[i].copy_shim_output(0, dst, source, len));
+            let mut uts = [0; shim_syscalls::UTS_BYTES];
+            assert!(RAM[i].read(dst, &mut uts));
+            assert_eq!(uts, shim_syscalls::UTS);
             let handoff = memory::SHIM_STACK_TOP - PAGE;
             // The monitor installs all three directory levels before first entry.
             let root = memory::shim_paging::PROCESS_ROOT;

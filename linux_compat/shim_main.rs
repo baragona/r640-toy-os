@@ -2,7 +2,7 @@
 #![no_std]
 mod boot;
 mod shim_syscalls;
-core::arch::global_asm!(include_str!("shim_entry.S"), load_base = const shim_syscalls::SHIM_ENTRY, signal_actions = const shim_syscalls::SIGNAL_ACTIONS, exchange_record = const shim_syscalls::EXCHANGE_RECORD, copy_out = const shim_syscalls::COPY_OUT, exchange_word = const shim_syscalls::EXCHANGE_WORD, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, options(att_syntax));
+core::arch::global_asm!(include_str!("shim_entry.S"), load_base = const shim_syscalls::SHIM_ENTRY, signal_actions = const shim_syscalls::SIGNAL_ACTIONS, user_sp = const boot::INITIAL_SP, first_table = const paging::FIRST_USER_TABLE, options(att_syntax));
 
 mod paging;
 mod stack;
@@ -30,6 +30,11 @@ pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u
     match call {
         // EINVAL lets libuv fall back to ordinary reads and writes.
         Sendfile => -22,
+        Uname => {
+            // COPY_OUT accepts sources on this trap stack only.
+            let record = shim_syscalls::UTS;
+            if copy_to_user(arg, core::hint::black_box(&record)) { 0 } else { -14 }
+        }
         Capset => shim_syscalls::capset(arg, second, thread.tid, |src| exchange_user_word(src, 0, 0)),
         Prctl => shim_syscalls::prctl(arg, second, third, fourth, fifth),
         Identity => shim_syscalls::process_identity(arg, second as u32, third as u32, nr, thread),
@@ -38,9 +43,8 @@ pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u
             if fourth != 8 { return -22; }
             let Some(offset) = shim_syscalls::action_offset(arg, second != 0) else { return -22 };
             if second == 0 && third == 0 { return 0; }
-            unsafe extern "C" { fn exchange_record(input: u64, output: u64, offset: usize) -> u64; }
-            // SAFETY: the monitor checks both buffers and the private record offset.
-            if unsafe { exchange_record(second, third, offset) } == 0 { 0 } else { -14 }
+            if monitor_copy_request(second, third, offset as u64, shim_syscalls::EXCHANGE_RECORD)
+                .is_some() { 0 } else { -14 }
         }
         TimeOfDay => shim_syscalls::gettimeofday(arg, second, clock_sample, copy_to_user),
         Time => {
@@ -75,11 +79,18 @@ fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
         }
         return Some(result);
     }
-    unsafe extern "C" { fn exchange_word(input: u64, output: u64, old: u64, result: &mut u64) -> u64; }
-    let mut result = 0u64;
-    // SAFETY: the assembly follows SysV, writing one word to result. Only the
-    // monitor interprets input/output as addresses, after checking guest access.
-    (unsafe { exchange_word(input, output, old, &mut result) } == 0).then_some(result)
+    monitor_copy_request(input, output, old, shim_syscalls::EXCHANGE_WORD)
+}
+
+#[repr(C)]
+struct CopyReply { status: u64, value: u64 }
+
+fn monitor_copy_request(a: u64, b: u64, c: u64, operation: u32) -> Option<u64> {
+    unsafe extern "C" { fn monitor_copy(a: u64, b: u64, c: u64, operation: u32) -> CopyReply; }
+    // SAFETY: the SysV stub preserves RBX and returns the two integer words
+    // in RAX/RDX. The monitor checks all spans and offsets synchronously.
+    let reply = unsafe { monitor_copy(a, b, c, operation) };
+    (reply.status == 0).then_some(reply.value)
 }
 
 fn clock_sample(source: u32) -> (u64, u32) {
@@ -106,8 +117,5 @@ fn copy_to_user(dst: u64, bytes: &[u8]) -> bool {
         }
         return true;
     }
-    unsafe extern "C" { fn copy_out(dst: u64, source: *const u8, len: usize) -> u64; }
-    // SAFETY: the buffer stays live for the synchronous call. The monitor
-    // accepts only bytes in this vCPU's shim stack and checks the destination.
-    unsafe { copy_out(dst, bytes.as_ptr(), bytes.len()) == 0 }
+    monitor_copy_request(dst, bytes.as_ptr() as u64, bytes.len() as u64, shim_syscalls::COPY_OUT).is_some()
 }

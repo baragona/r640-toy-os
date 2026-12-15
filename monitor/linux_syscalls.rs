@@ -298,7 +298,6 @@ fn record_layout(nr: u64, a: u64, b: u64, c: u64, d: u64) -> Option<Record> {
             ([nr, a, b, u64::from(d != 0)], (c != 0).then_some(c), (d != 0).then_some(d), RLIMIT_BYTES),
         FCNTL if matches!(b, 5 | 6) => ([nr, a, b, 0], Some(c), (b == 5).then_some(c), FLOCK_BYTES),
         5 => ([NEWFSTATAT, a, 0, 0x1000], None, Some(b), STAT_BYTES),
-        UNAME => ([nr, 0, 0, 0], None, Some(a), UTS_BYTES),
         SOCKETPAIR => ([nr, a, b, c], None, Some(d), 8),
         PIPE2 => ([nr, 0, b, 0], None, Some(a), 8),
         _ => return None,
@@ -1251,7 +1250,7 @@ mod tests {
 
     #[test]
     fn only_shim_handlers_are_reflected() {
-        let shim = [13, 14, 39, 40, 96, 102, 104, 107, 108, 110, 115, 117, 119, 126, 157, 186, 201, 218, 228, 229];
+        let shim = [13, 14, 39, 40, 63, 96, 102, 104, 107, 108, 110, 115, 117, 119, 126, 157, 186, 201, 218, 228, 229];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
             assert_eq!(route(nr) == Route::Shim, shim.contains(&nr), "syscall {nr}");
         }
@@ -2342,7 +2341,7 @@ mod tests {
                     assert_eq!(received, Received::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 63 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
+                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 118 | 120 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         9 | 10 | 11 | 42 => assert!(alive && regs[0] as i64 == -22),

@@ -50,3 +50,11 @@ for dst in [start, start + 4093, end - 8]:
 for dst in [start, start + 4093, end - 16]:
     assert dispatch(0, dst, 0, 228, context, 0, 0) == 0
     assert struct.unpack("<QQ", c.string_at(dst, 16)) == (1, 234000000)
+
+# uname must finish with no service or monitor, including across a page.
+uts = b"".join(field.ljust(65, b"\0") for field in
+               (b"Linux", b"toy", b"5.10.0", b"toy ABI", b"x86_64", b""))
+for dst in (start, start + 4093, end - len(uts)):
+    c.memset(dst, 0xff, len(uts))
+    assert dispatch(dst, 0, 0, 63, context, 0, 0) == 0
+    assert c.string_at(dst, len(uts)) == uts

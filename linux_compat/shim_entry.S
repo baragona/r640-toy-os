@@ -71,30 +71,12 @@ shim_syscall_entry:
     mov 16(%rsp), %r11
     iretq
 
-/* The monitor returns status in RAX and the original input word in RDX.
- * RBX is callee-saved even across the intercepted CPUID. */
-.global exchange_word
-exchange_word:
+/* SysV passes the operation in ECX after three arguments. The monitor
+ * returns status in RAX and the exchanged word (when requested) in RDX. */
+.global monitor_copy
+monitor_copy:
     push %rbx
-    mov %rcx, %r8
-    mov ${exchange_word}, %eax
-    cpuid
-    mov %rdx, (%r8)
-    pop %rbx
-    ret
-
-.global exchange_record
-exchange_record:
-    push %rbx
-    mov ${exchange_record}, %eax
-    cpuid
-    pop %rbx
-    ret
-
-.global copy_out
-copy_out:
-    push %rbx
-    mov ${copy_out}, %eax
+    mov %ecx, %eax
     cpuid
     pop %rbx
     ret

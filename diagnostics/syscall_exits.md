@@ -178,9 +178,11 @@ in `linux_compat/shim_syscalls.rs`. Each number selects one shim handler.
 The monitor rejects conflicting registrations at compile time. A local
 handler still pays for entry and any explicit copy hypercalls.
 
-Clock output and signal-mask word exchanges within the permanently mapped
-initial stack use direct copies. The loader guarantees the full interval
-for every Linux role. Other buffers still use checked monitor copies.
+The shim copies clock results, the 390-byte `uname` record and signal-mask
+words directly within the permanently mapped initial stack. The loader
+guarantees the full interval for every Linux role. Other buffers still use
+checked monitor copies through a single assembly stub. A stack-backed
+`uname` avoids service IPC and the copy exit. Syscall entry still exits.
 Run `linux_compat/tests/stack_copy.py` with the shim build directory to
 exercise the compiled handler without a monitor.
 
@@ -240,7 +242,9 @@ cannot tell whether the timed waits expired or were woken.
 On v3 boots, `timed-wait-expired` counts a queued futex wait when the
 scheduler consumes its timeout. A wake that clears the wait before then
 does not count, even if the deadline has passed. Sleep and interrupted
-waits are excluded. This is a completion counter, so exclude it from both
+waits are excluded. A zero timeout or an absolute deadline already reached
+returns ETIMEDOUT before queueing and counts in the error bucket.
+This is a completion counter, so exclude it from both
 exit totals and the six entry buckets. Compare deltas over the same VM
 and interval, allowing for waits outstanding at either boundary.
 

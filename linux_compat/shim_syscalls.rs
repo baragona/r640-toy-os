@@ -318,7 +318,28 @@ macro_rules! local_calls {
     };
 }
 
+const UNAME: u64 = 63;
+pub const UTS_BYTES: usize = 6 * 65;
+
+// Linux new_utsname has six NUL-padded fields. Build once at compile time.
+pub const UTS: [u8; UTS_BYTES] = {
+    let fields: [&[u8]; 6] = [b"Linux", b"toy", b"5.10.0", b"toy ABI", b"x86_64", b""];
+    let mut bytes = [0; UTS_BYTES];
+    let mut i = 0;
+    while i < fields.len() {
+        assert!(fields[i].len() < 65);
+        let mut j = 0;
+        while j < fields[i].len() {
+            bytes[i * 65 + j] = fields[i][j];
+            j += 1;
+        }
+        i += 1;
+    }
+    bytes
+};
+
 local_calls! {
+    Uname => [UNAME],
     Identity => [GETPID, GETPPID, GETTID, SET_TID_ADDRESS, GETUID, GETGID,
         GETEUID, GETEGID, GETGROUPS, SETRESUID, SETRESGID],
     Sendfile => [SENDFILE],
@@ -548,7 +569,11 @@ pub fn futex(flags: u64, value: u32, mask: u32, word: impl FnOnce() -> u32,
                     let Some(end) = timeout_ms(sec, ns, 1_000_000_000) else { return Some(Err(-22)) };
                     let clock = u64::from(flags & REALTIME == 0);
                     // WAIT is relative, WAIT_BITSET is absolute.
-                    Some((clock, if op == 0 { end.saturating_add(millis(clock)?) } else { end }))
+                    if end == 0 { return Some(Err(-110)); }
+                    let now = millis(clock)?;
+                    let deadline = if op == 0 { end.saturating_add(now) } else { end };
+                    if deadline <= now { return Some(Err(-110)); }
+                    Some((clock, deadline))
                 }
             };
             Some(Ok(Futex::Wait { bits, deadline }))
@@ -564,9 +589,24 @@ fn futex_reads_only_required_arguments_and_samples_relative_time_once() {
     assert_eq!(futex(9, 0, 0, || panic!(), || panic!(), |_| panic!()), Some(Err(-22)));
     assert_eq!(futex(0, 1, 0, || 2, || panic!(), |_| panic!()), Some(Err(-11)));
     let time = || Ok(Some((1, 0)));
-    assert_eq!(futex(9 | 256, 1, 7, || 1, time, |_| panic!()),
+    assert_eq!(futex(9 | 256, 1, 7, || 1, time, |clock| { assert_eq!(clock, 0); Some(999) }),
         Some(Ok(Futex::Wait { bits: 7, deadline: Some((0, 1000)) })));
     assert_eq!(futex(128, 1, 0, || 1, time, |_| Some(50)),
         Some(Ok(Futex::Wait { bits: u32::MAX, deadline: Some((1, 1050)) })));
     assert_eq!(futex(0, 1, 0, || 1, time, |_| None), None);
+}
+
+
+#[test]
+fn expired_waits_never_join_the_wake_queue() {
+    for op in [0, 128, 9, 9 | 256] {
+        assert_eq!(futex(op, 1, 1, || 1, || Ok(Some((0, 0))), |_| panic!()), Some(Err(-110)));
+        assert_eq!(futex(op, 1, 1, || 2, || panic!(), |_| panic!()), Some(Err(-11)));
+    }
+    for now in [1000, 1001] {
+        assert_eq!(futex(9, 1, 1, || 1, || Ok(Some((1, 0))), |clock| {
+            assert_eq!(clock, 1);
+            Some(now)
+        }), Some(Err(-110)));
+    }
 }

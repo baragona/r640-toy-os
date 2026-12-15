@@ -1317,7 +1317,7 @@ impl Ram {
     // Called under the VM's mapping lock. The interrupt stack has a guard
     // page below it and private thread state above RSP0.
     pub fn copy_shim_output(&self, slot: usize, dst: usize, source: usize, len: usize) -> bool {
-        let mut scratch = [0; 256];
+        let mut scratch = [0; shim_syscalls::UTS_BYTES];
         let Some(bytes) = scratch.get_mut(..len) else { return false };
         slot < super::channel::MAX_THREAD_CONTEXTS && source >= self.trap_stack_top(slot) - PAGE
             && source.checked_add(len).is_some_and(|end| end <= self.shim_context(slot))
