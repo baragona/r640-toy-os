@@ -516,6 +516,46 @@ fn exclusive_clear_covers_full_pages_and_preserves_neighbors() {
     assert!(bytes[1..=2 * PAGE].iter().all(|b| b.load(Relaxed) == 0));
 }
 
+// Only a stopped image's private UEFI bank provides exclusive access.
+// Keep the temporary page between locks, never a borrow of either bank.
+enum PageTransfer<'a> {
+    Read(&'a mut [u8; PAGE]),
+    Write(&'a [u8; PAGE]),
+}
+
+impl PageTransfer<'_> {
+    fn apply(self, bank: &mut [AtomicU8], addr: usize) -> Option<()> {
+        if addr % PAGE != 0 { return None; }
+        let offset = addr.checked_sub(BANK_BASE)?;
+        let bytes = bank.get_mut(offset..offset.checked_add(PAGE)?)?;
+        match self {
+            Self::Read(out) => {
+                for (dst, src) in out.iter_mut().zip(bytes) { *dst = *src.get_mut(); }
+            }
+            Self::Write(input) => {
+                for (dst, src) in bytes.iter_mut().zip(input) { *dst.get_mut() = *src; }
+            }
+        }
+        Some(())
+    }
+}
+
+#[test]
+fn stopped_page_transfer_checks_the_entire_bank_span() {
+    let mut bank = [const { AtomicU8::new(0x55) }; 3 * PAGE - 1];
+    let mut page = [0; PAGE];
+    for (i, b) in page.iter_mut().enumerate() { *b = i as u8; }
+    for bad in [BANK_BASE - PAGE, BANK_BASE + 1, BANK_BASE + 2 * PAGE, usize::MAX & !(PAGE - 1)] {
+        assert!(PageTransfer::Write(&page).apply(&mut bank, bad).is_none());
+    }
+    assert!(bank.iter().all(|b| b.load(Relaxed) == 0x55));
+    PageTransfer::Write(&page).apply(&mut bank, BANK_BASE + PAGE).unwrap();
+    let mut copy = [0; PAGE];
+    PageTransfer::Read(&mut copy).apply(&mut bank, BANK_BASE + PAGE).unwrap();
+    assert_eq!(copy, page);
+    assert!(bank[..PAGE].iter().chain(&bank[2 * PAGE..]).all(|b| b.load(Relaxed) == 0x55));
+}
+
 impl LinuxPages {
     // Keep shared views scoped to the bank lock. Only the stopped-image
     // scrub takes an exclusive slice, so Rust can lower it to a bulk clear.
@@ -938,6 +978,11 @@ impl Ram {
     fn copy_private_page(&self, child: &Self, addr: usize) -> Option<()> {
         // Never nest the source and destination bank locks.
         let mut page = [0; PAGE];
+        #[cfg(not(test))]
+        if FIRMWARE_BANKS && addr >= HIGH_BASE && addr < self.private_end() && addr < child.private_end() {
+            self.high()?.8.wait(|bank| PageTransfer::Read(&mut page).apply(bank.as_deref_mut()?, addr))?;
+            return child.high()?.8.wait(|bank| PageTransfer::Write(&page).apply(bank.as_deref_mut()?, addr));
+        }
         (self.read(addr, &mut page) && child.write(addr, &page)).then_some(())
     }
     pub fn set_heap_budget(&self, budget: HeapBudget) {
