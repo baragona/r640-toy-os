@@ -591,7 +591,7 @@ impl Process {
             return Some(true);
         };
         let (nr, a, b, c, option) = canonical_call(gpr, op, layout);
-        let packages = &self.mailboxes.socket_endpoint(0)?.peer.packages.table(self.file_table)?;
+        let packages = &self.mailboxes.packages().table(self.file_table)?;
         if let Some(answer) = super::package::syscall(ram, packages, nr, [a, b, c, option, gpr[7], gpr[8]]) {
             gpr[0] = answer.map_or_else(|e| (-i64::from(e)) as u64, |v| v as u64);
             return Some(true);

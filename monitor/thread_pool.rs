@@ -3,56 +3,88 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-// Each bit represents a backing context that can belong to only one live
-// thread. The workload fixes the eligible set when it creates the pool.
-pub(super) struct ThreadPool {
+const BITS: usize = u64::BITS as usize;
+// A pool can span processes. Each helper has one distinct RPC endpoint.
+const WORDS: usize = super::super::channel::SOCKET_ENDPOINTS.div_ceil(BITS);
+
+struct Word {
     available: AtomicU64,
     draining: AtomicU64,
 }
 
+pub(super) struct ThreadPool {
+    first: usize,
+    endpoints: &'static [usize],
+    words: [Word; WORDS],
+}
+
 pub(super) struct ThreadLease<'a> {
     pool: &'a ThreadPool,
-    index: u32,
+    index: usize,
 }
 
 impl ThreadPool {
-    pub(super) const fn new(mask: u64) -> Self {
-        Self { available: AtomicU64::new(mask), draining: AtomicU64::new(0) }
+    pub(super) const fn range(first: usize, count: usize) -> Self {
+        assert!(count <= WORDS * BITS && first.checked_add(count).is_some());
+        let mut words = [const { Word { available: AtomicU64::new(0), draining: AtomicU64::new(0) } }; WORDS];
+        let mut i = 0;
+        while i * BITS < count {
+            let remaining = count - i * BITS;
+            let mask = u64::MAX >> BITS.saturating_sub(remaining);
+            words[i].available = AtomicU64::new(mask);
+            i += 1;
+        }
+        Self { first, endpoints: &[], words }
+    }
+
+    pub(super) const fn mapped(endpoints: &'static [usize]) -> Self {
+        Self { endpoints, ..Self::range(0, endpoints.len()) }
+    }
+
+    fn endpoint(&self, ordinal: usize) -> usize {
+        if self.endpoints.is_empty() { self.first + ordinal } else { self.endpoints[ordinal] }
     }
 
     pub(super) fn reclaim(&self, mut drained: impl FnMut(usize) -> bool) {
-        let mut pending = self.draining.swap(0, Ordering::AcqRel);
-        let mut retry = 0;
-        while pending != 0 {
-            let index = pending.trailing_zeros();
-            let bit = 1 << index;
-            pending &= !bit;
-            if drained(index as usize) { self.available.fetch_or(bit, Ordering::Release); }
-            else { retry |= bit; }
+        for (i, word) in self.words.iter().enumerate() {
+            let mut pending = word.draining.swap(0, Ordering::AcqRel);
+            let mut retry = 0;
+            while pending != 0 {
+                let index = pending.trailing_zeros() as usize;
+                let bit = 1 << index;
+                pending &= !bit;
+                if drained(self.endpoint(i * BITS + index)) { word.available.fetch_or(bit, Ordering::Release); }
+                else { retry |= bit; }
+            }
+            if retry != 0 { word.draining.fetch_or(retry, Ordering::Release); }
         }
-        if retry != 0 { self.draining.fetch_or(retry, Ordering::Release); }
     }
 
     pub(super) fn acquire(&self) -> Option<ThreadLease<'_>> {
-        let previous = self.available.fetch_update(Ordering::Acquire, Ordering::Relaxed, |bits| {
-            bits.checked_sub(1).map(|remaining| bits & remaining)
-        }).ok()?;
-        Some(ThreadLease { pool: self, index: previous.trailing_zeros() })
+        self.words.iter().enumerate().find_map(|(i, word)| {
+            let previous = word.available.fetch_update(Ordering::Acquire, Ordering::Relaxed, |bits| {
+                bits.checked_sub(1).map(|remaining| bits & remaining)
+            }).ok()?;
+            Some(ThreadLease { pool: self, index: i * BITS + previous.trailing_zeros() as usize })
+        })
     }
 }
 
 impl ThreadLease<'_> {
+    fn word(&self) -> &Word { &self.pool.words[self.index / BITS] }
+    fn bit(&self) -> u64 { 1 << (self.index % BITS) }
     pub(super) fn defer(self) {
-        self.pool.draining.fetch_or(1u64 << self.index, Ordering::Release);
+        self.word().draining.fetch_or(self.bit(), Ordering::Release);
         core::mem::forget(self);
     }
 
-    pub(super) fn index(&self) -> usize { self.index as usize }
+    pub(super) fn ordinal(&self) -> usize { self.index }
+    pub(super) fn index(&self) -> usize { self.pool.endpoint(self.index) }
 }
 
 impl Drop for ThreadLease<'_> {
     fn drop(&mut self) {
-        self.pool.available.fetch_or(1u64 << self.index, Ordering::Release);
+        self.word().available.fetch_or(self.bit(), Ordering::Release);
     }
 }
 
@@ -61,8 +93,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sparse_mailboxes_keep_dense_context_indices() {
+        let pool = ThreadPool::mapped(&[2, 75, 190]);
+        let leases: Vec<_> = (0..3).map(|_| pool.acquire().unwrap()).collect();
+        assert_eq!((leases[1].ordinal(), leases[1].index()), (1, 75));
+        for lease in leases { lease.defer(); }
+        pool.reclaim(|slot| slot == 190);
+        assert_eq!(pool.acquire().unwrap().ordinal(), 2);
+    }
+
+    #[test]
+    fn mailbox_numbers_are_independent_of_pool_bits() {
+        let pool = ThreadPool::range(100, WORDS * BITS);
+        let mut leases: Vec<_> = (0..WORDS * BITS).map(|_| pool.acquire().unwrap()).collect();
+        assert_eq!(leases[0].index(), 100);
+        assert_eq!(leases[63].index(), 163);
+        leases.swap_remove(63).defer();
+        if WORDS > 1 { leases.swap_remove(63).defer(); }
+        assert!(pool.acquire().is_none());
+        pool.reclaim(|slot| slot == 163);
+        let recovered = pool.acquire().unwrap();
+        assert_eq!(recovered.index(), 163);
+        assert!(pool.acquire().is_none());
+        if WORDS > 1 {
+            pool.reclaim(|_| true);
+            assert_eq!(pool.acquire().unwrap().index(), 100 + WORDS * BITS - 1);
+        }
+    }
+
+    #[test]
     fn retiring_context_is_unavailable_until_its_reply_is_drained() {
-        let pool = ThreadPool::new(1 << 7);
+        let pool = ThreadPool::range(7, 1);
         pool.acquire().unwrap().defer();
         pool.reclaim(|_| false);
         assert!(pool.acquire().is_none());
@@ -75,7 +136,7 @@ mod tests {
     #[test]
     fn exhaust_and_reuse_during_concurrent_allocation() {
         let mask = 0x1ff << 4;
-        let pool = ThreadPool::new(mask);
+        let pool = ThreadPool::range(4, 9);
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..12).map(|_| scope.spawn(|| pool.acquire())).collect();
             let mut live: Vec<_> = handles.into_iter().filter_map(|h| h.join().unwrap()).collect();
@@ -89,6 +150,6 @@ mod tests {
             assert_eq!(replacement.index(), index);
             assert!(pool.acquire().is_none());
         });
-        assert_eq!(pool.available.load(Ordering::Acquire), mask);
+        assert_eq!(pool.words[0].available.load(Ordering::Acquire) << 4, mask);
     }
 }

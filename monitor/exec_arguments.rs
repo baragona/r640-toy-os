@@ -517,7 +517,7 @@ fn worker_cmdline_uses_only_argv_and_follows_script_rewrites() {
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: Ram = Ram::with_test_bank(&HIGH, FILES, &BANK);
     Ept::new().init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
-    let slots = BANK.socket_endpoint(0).unwrap().peer.packages.table(0).unwrap();
+    let slots = BANK.packages().table(0).unwrap();
     let fd = slots.open(command_index(42).unwrap() as u64, false).unwrap();
     let dst = STACK_TOP - 64;
     let read = |n| super::package::syscall(&RAM, &slots, READ, [fd, dst as u64, n, 0, 0, 0]);

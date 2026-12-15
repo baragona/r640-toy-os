@@ -182,15 +182,16 @@ struct SignalReturn {
     state: UserState,
     mask: u64,
 }
-static PRIMARY_HELPERS: thread_pool::ThreadPool = thread_pool::ThreadPool::new(super::channel::PRIMARY_HELPER_MASK);
-static HELPERS: thread_pool::ThreadPool = thread_pool::ThreadPool::new(super::channel::THREAD_POOL_MASK);
+static PRIMARY_HELPERS: thread_pool::ThreadPool = thread_pool::ThreadPool::range(
+    super::channel::PRIMARY_HELPER_BASE, super::channel::PRIMARY_HELPERS);
+static HELPERS: thread_pool::ThreadPool = thread_pool::ThreadPool::mapped(&super::channel::THREAD_POOL_ENDPOINTS);
 static PROCESS_POOLS: [thread_pool::ThreadPool; super::channel::ADDITIONAL_PROCESSES] = {
-    let mut pools = [const { thread_pool::ThreadPool::new(0) }; super::channel::ADDITIONAL_PROCESSES];
+    let mut pools = [const { thread_pool::ThreadPool::range(0, 0) }; super::channel::ADDITIONAL_PROCESSES];
     let mut i = 0;
     while i < pools.len() {
         let layout = super::channel::PROCESS_SLOTS[i];
         if layout.workers != 0 {
-            pools[i] = thread_pool::ThreadPool::new((1u64 << layout.threads) - 2);
+            pools[i] = thread_pool::ThreadPool::range(1, layout.threads - 1);
         }
         i += 1;
     }
@@ -371,7 +372,7 @@ impl Threads {
         };
         let mut syscall = super::linux_syscalls::Process::with_mailboxes(endpoint, dest.mailboxes());
         syscall.select_file_table(table)?;
-        source.mailboxes().socket_endpoint(0)?.peer.packages.inherit(parent_table, table)?;
+        source.mailboxes().packages().inherit(parent_table, table)?;
         let mut child_regs = regs.clone();
         child_regs.gpr[0] = 0;
         let generation = match target {
@@ -432,7 +433,7 @@ impl Threads {
             child.rsp = stack;
             child.restore()?;
         }
-        ram.mailboxes().socket_endpoint(0)?.peer.packages.inherit(endpoint, super::channel::SUBPROCESS_TABLE)?;
+        ram.mailboxes().packages().inherit(endpoint, super::channel::SUBPROCESS_TABLE)?;
         self.slots[0].syscall.select_file_table(super::channel::SUBPROCESS_TABLE)?;
         mailbox.socket_control().vfork_generation.store(pid, core::sync::atomic::Ordering::Release);
         self.next_id = next;
@@ -543,14 +544,7 @@ impl Threads {
     pub fn pooled_helper(&self, slot: usize) -> Option<(usize, u32)> {
         let lease = self.leases.get(slot)?.as_ref()?;
         let tid = self.slots[slot].id;
-        if super::channel::PEER_FORK {
-            let first = if core::ptr::eq(self.slots[0].syscall.mailboxes(), &super::memory::PRIMARY_MAILBOXES) {
-                super::channel::PRIMARY_HELPER_MASK.trailing_zeros() as usize
-            } else { 1 };
-            return (tid != 0).then_some((lease.index().checked_sub(first)?, tid));
-        }
-        let below = (1u64 << lease.index()) - 1;
-        (tid != 0).then_some(((super::channel::THREAD_POOL_MASK & below).count_ones() as usize, tid))
+        (tid != 0).then_some((lease.ordinal(), tid))
     }
 
     pub fn live_mask(&self) -> usize {
@@ -1454,7 +1448,7 @@ fn worker_banks_lease_the_same_local_slots_independently() {
             let slot = channel::worker_mailbox(local);
             assert_eq!(memory::PRIMARY_MAILBOXES.reply_slot(slot), Some(slot));
             assert_eq!(memory::PEER_MAILBOXES.reply_slot(slot), None);
-            assert_eq!(channel::PRIMARY_HELPER_MASK.checked_shr(slot as u32).unwrap_or(0) & 1, 0);
+            assert!(slot >= channel::PRIMARY_HELPER_BASE + channel::PRIMARY_HELPERS);
         }
         for i in 0..channel::PRIMARY_HELPERS {
             let lease = pool.acquire().unwrap();
@@ -1544,7 +1538,7 @@ fn signal_target_is_local_to_live_children_and_survives_slot_reuse() {
 #[test]
 fn worker_reuse_does_not_inherit_a_retired_helpers_pending_call() {
     static BANK: super::memory::MailboxBank = super::memory::MailboxBank::new();
-    static POOL: thread_pool::ThreadPool = thread_pool::ThreadPool::new(1 << 1);
+    static POOL: thread_pool::ThreadPool = thread_pool::ThreadPool::range(1, 1);
     static RAM: Ram = Ram::with_mailboxes(&[], &BANK);
     check_busy_helper(&RAM, &POOL, true);
 }
@@ -1552,7 +1546,7 @@ fn worker_reuse_does_not_inherit_a_retired_helpers_pending_call() {
 #[test]
 fn leader_exec_defers_a_busy_helper_mailbox_until_reply() {
     static BANK: super::memory::MailboxBank = super::memory::MailboxBank::new();
-    static POOL: thread_pool::ThreadPool = thread_pool::ThreadPool::new(1 << 1);
+    static POOL: thread_pool::ThreadPool = thread_pool::ThreadPool::range(1, 1);
     static RAM: Ram = Ram::with_mailboxes(&[], &BANK);
     check_busy_helper(&RAM, &POOL, false);
 }

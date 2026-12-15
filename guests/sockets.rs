@@ -332,7 +332,7 @@ impl<'a> Sockets<'a> {
             fifo_open: [None; SOCKET_ENDPOINTS],
             #[cfg(linux_diagnostic)]
             last_file: [0; 128],
-            files: crate::files::Files::with_packages(&Link::socket_endpoint(0).own.packages),
+            files: crate::files::Files::with_packages(Link::packages()),
             events: crate::events::Events::with_buffers(&buffers.pipes),
             descriptors: [DescriptorTable::INITIAL; PROCESS_TABLES],
             service_generation: 0,
@@ -407,12 +407,12 @@ impl<'a> Sockets<'a> {
             request.fill(0);
             request[32] = process as u8;
             request[33] = self.notified[slot] as u8;
-            use crate::link::channel::ProcessMask;
-            let owners = self.descriptors.iter().enumerate().fold(ProcessMask::default(), |mask, (i, d)|
-                mask | (ProcessMask::from(d.listener.is_some()) << i));
-            request[34] = owners as u8;
-            request[37] = (owners >> 8) as u8;
-            request[38..40].copy_from_slice(&owners.to_le_bytes()[2..]);
+            // Preserve the first four owner bytes at 34, 37, 38 and 39.
+            // The remainder fits before the epoll data at offset 64.
+            for (i, d) in self.descriptors.iter().enumerate() {
+                let byte = if i < 8 { 34 } else { 36 + i / 8 };
+                if d.listener.is_some() && byte < 64 { request[byte] |= 1 << (i % 8); }
+            }
             request[35] = (self.listener == Listener::Listening) as u8;
             request[36] = self.streams[..DIAL_SLOT].iter().filter(|s| s.client.is_none() && s.tcp.stream_id().is_some()).count() as u8;
             if let Some((header, _)) = wait {
@@ -559,7 +559,7 @@ impl<'a> Sockets<'a> {
     }
 
     fn close_on_exec(&mut self, process: usize) -> Option<()> {
-        let packages = Link::socket_endpoint(0).own.packages.table(process)?;
+        let packages = Link::packages().table(process)?;
         self.events.close_on_exec(process)?;
         self.files.select_process(process)?;
         self.events.select_process(process)?;
@@ -595,7 +595,7 @@ impl<'a> Sockets<'a> {
         self.events.close_all(process)?;
         Self::release_listener(&mut self.descriptors, &mut self.listener, process);
         self.descriptors[process] = DescriptorTable::INITIAL;
-        Link::socket_endpoint(0).own.packages.table(process)?.close_all();
+        Link::packages().table(process)?.close_all();
         Some(())
     }
 
@@ -752,7 +752,7 @@ impl<'a> Sockets<'a> {
         // reader retains its reply, and a packet ends the batch immediately.
         let mut remaining = SOCKET_ENDPOINTS;
         let mut frame = self.poll_socket(out, &mut remaining, &mut now);
-        let pool = &Link::socket_endpoint(0).own.packages;
+        let pool = Link::packages();
         loop {
             self.events.discard_rights(&mut self.files, pool.table(0)?);
             if frame.is_some() { break; }
@@ -922,7 +922,7 @@ impl<'a> Sockets<'a> {
         let outbound = (self.listener == Listener::Dialing && fd == listener_fd) || (fd == self.streams[DIAL_SLOT].fd && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
         let process = usize::from(Link::socket_endpoint(self.slot).socket_control().file_table.load(core::sync::atomic::Ordering::Acquire));
-        let pool = &Link::socket_endpoint(0).own.packages;
+        let pool = Link::packages();
         let packages = pool.table(process)?;
         self.files.select_process(process)?;
         self.events.select_process(process)?;

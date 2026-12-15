@@ -185,8 +185,8 @@ also use `vfork` to launch a program. The child gets a private memory copy
 and only the calling thread. All parent threads wait until exec or exit.
 Writes by the child before exec are invisible to the parent.
 
-Set `LINUX_EXEC_THREADS` to reserve one through six pthread contexts for
-the exec child. They take turns on its scheduling grant. Each has its own
+Set `LINUX_EXEC_THREADS` to reserve pthread contexts for the prefork exec
+child. They take turns on its scheduling grant. Each has its own
 VMCS, trap stack and socket request mailbox. The two-thread build lends mailbox 1 to the
 second pthread, leaving one for the original Linux process. Builds with three
 or more contexts allocate additional mailboxes. The default exec child has
@@ -241,11 +241,20 @@ a timed-out child and reuse the slot. It also kills a child repeatedly calling
 and at least one primary worker (`PRIMARY_FORK=1`). Include the interpreter
 path in the OCI image's executable list.
 
-In the Passenger prefork profile, `LINUX_THREAD_POOL` sets the workload's
-shared helper-thread budget. With `LINUX_CORE_THREADS=17` and
-`LINUX_EXEC_THREADS=6`, it can be raised to 40. Each worker can then
-hold up to 32 contexts including its leader. Set `LINUX_WORKER_VCPUS=2`
-to schedule those threads on two vCPUs per worker. The default is one.
+In the prefork profile, `LINUX_THREAD_POOL` sets the shared helper budget.
+The core and exec thread counts accept integer budgets instead of presets.
+A worker may lease available helpers up to its process limit. The current
+per-process ceiling is 61 contexts including the leader, subject to the
+image's mailbox and stack layout. `LINUX_WORKER_VCPUS` controls how many
+of those threads can run simultaneously (one or two).
+
+Private container images allocate `PRIMARY_FORK_THREADS` helpers separately
+from the primary process and its exec slot. The shared pool can span
+multiple 64-bit words across workers. Each helper needs a mailbox
+and a saved CPU context. File lock ownership scales with the number of
+process tables. Packaged file descriptors share the service's reply pages.
+Process slots still require worker VMs. UEFI reserves their RAM at boot
+so the image no longer embeds each worker’s memory bank.
 
 On an R640 with the 40-helper, two-vCPU configuration, one Django worker
 started and joined eight event-blocked threads twice while a second worker

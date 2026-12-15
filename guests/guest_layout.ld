@@ -34,7 +34,7 @@ SECTIONS {
     .regions (NOLOAD) : { KEEP(*(.regions)) } :NONE
     ASSERT(. <= report_base && . <= dma_base, "region controls overlap report or DMA")
     ASSERT(dma_base % 4096 == 0 && (dma_base + 0x11000 <= 0x1c0000 || dma_base == 0x1c4000), "invalid DMA window")
-    blocks_base = dma_base == 0x1c4000 ? 0x1e0000 : (dma_base > 0x180000 ? report_base + 4096 : 0x180000);
+    blocks_base = (dma_base == 0x1c4000 || report_base >= 0x1c0000) ? 0x1e0000 : (dma_base > 0x180000 ? report_base + 4096 : 0x180000);
     ASSERT(ipc_base + SIZEOF(.ipc) <= dma_base, "IPC overlaps DMA")
     . = dma_base;
     .dma (NOLOAD) : { *(.dma.rx_ring) rx_ring_end = .; *(.dma.tx_ring) tx_ring_end = .;

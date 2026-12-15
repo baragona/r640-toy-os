@@ -168,7 +168,8 @@ impl Events<'_> {
 #[test]
 fn mixed_rights_preserve_order_offsets_and_unlinked_data() {
     let mut e = Events::new();
-    let pool = crate::link::channel::PackageSlots::new();
+    let pages = crate::link::channel::PackageSlots::test_pages();
+    let pool = crate::link::channel::PackageSlots::replies(&pages);
     let sender = pool.table(0).unwrap();
     let receiver = pool.table(1).unwrap();
     let mut files = Files::new();
@@ -209,7 +210,8 @@ fn mixed_rights_preserve_order_offsets_and_unlinked_data() {
 #[test]
 fn stream_rights_belong_to_the_first_byte_of_the_send() {
     let mut e = Events::new();
-    let pool = crate::link::channel::PackageSlots::new();
+    let pages = crate::link::channel::PackageSlots::test_pages();
+    let pool = crate::link::channel::PackageSlots::replies(&pages);
     let packages = pool.table(0).unwrap();
     let mut files = Files::new();
     let [tx, rx] = e.socket_pair(1).unwrap().map(|fd| fd as u64);

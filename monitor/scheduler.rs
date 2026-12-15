@@ -441,7 +441,7 @@ const QUEUE_BASES: [usize; VM_COUNT + 1] = {
     }
     bases
 };
-const POOL_SIZE: usize = channel::THREAD_POOL_MASK.count_ones() as usize;
+const POOL_SIZE: usize = channel::THREAD_POOL_LIMIT;
 static PRIMARY_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::PRIMARY_HELPERS] =
     [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::PRIMARY_HELPERS];
 static POOLED_PTHREADS: [super::lock::Lock<vmx::Cpu>; POOL_SIZE] =
@@ -829,15 +829,15 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 let (_, pointer) = initialize_image(id, memory::boot::MAIN, true)?;
                 RAM[id].write(memory::BOOT_INFO + core::mem::offset_of!(memory::boot::Boot, exec_pid),
                     &u64::from(pid).to_le_bytes()).then_some(())?;
-                let primary = RAM[id].mailboxes().socket_endpoint(0)?;
+                let primary = RAM[id].mailboxes();
                 for table in 0..channel::THREAD_SLOTS {
-                    let packages = primary.peer.packages.table(table)?;
+                    let packages = primary.packages().table(table)?;
                     packages.close_all();
-                    let request = RAM[id].mailboxes().socket_endpoint(table)?.socket_control();
+                    let request = primary.socket_endpoint(table)?.socket_control();
                     request.fork_generation.store(0, Relaxed);
                     request.vfork_generation.store(0, Relaxed);
                 }
-                primary.socket_control().service_generation.store(pid, core::sync::atomic::Ordering::Release);
+                primary.socket_endpoint(0)?.socket_control().service_generation.store(pid, core::sync::atomic::Ordering::Release);
                 cpu.init(hw, pointer, Some(0), vmx::Entry::Supervisor(
                     (memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64)), QUANTA[id].load(Relaxed))?;
                 cpu.regs.gpr[5] = RAM[id].shim_context(0) as u64;

@@ -144,6 +144,10 @@ impl Link {
         Self::open(dir)
     }
     #[cfg(role = "kernel")]
+    pub fn packages() -> channel::PackageSlots<'static> {
+        channel::PackageSlots::replies(&SOCKET_RETURN)
+    }
+    #[cfg(role = "kernel")]
     pub fn socket_endpoint(slot: usize) -> Endpoint<'static> {
         Endpoint {
             outbound: Direction::SocketReturn,

@@ -1370,7 +1370,8 @@ fn sequenced_pair_shares_credentials_and_queue_across_fork_and_exec() {
 #[test]
 fn queued_socket_survives_sender_close_until_receiver_exec() {
     let mut e = Events::new();
-    let pool = crate::link::channel::PackageSlots::new();
+    let pages = crate::link::channel::PackageSlots::test_pages();
+    let pool = crate::link::channel::PackageSlots::replies(&pages);
     let packages = pool.table(0).unwrap();
     let mut files = crate::files::Files::new();
     let [tx, rx] = e.socket_pair(5).unwrap().map(|fd| fd as u64);
@@ -1397,7 +1398,8 @@ fn queued_socket_survives_sender_close_until_receiver_exec() {
 fn undelivered_rights_release_the_socket() {
     for discard in 0..3 {
         let mut e = Events::new();
-        let pool = crate::link::channel::PackageSlots::new();
+        let pages = crate::link::channel::PackageSlots::test_pages();
+        let pool = crate::link::channel::PackageSlots::replies(&pages);
         let packages = pool.table(0).unwrap();
         let mut files = crate::files::Files::new();
         let [tx, rx] = e.socket_pair(5).unwrap().map(|fd| fd as u64);

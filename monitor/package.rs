@@ -63,7 +63,8 @@ mod tests {
 
     #[test]
     fn close_and_reuse_reset_the_cursor_and_reject_stale_updates() {
-        let pool = PackageSlots::new();
+        let pages = PackageSlots::test_pages();
+        let pool = PackageSlots::replies(&pages);
         let slots = pool.table(0).unwrap();
         let fd = slots.open(2, false).unwrap();
         assert_eq!(slots.advance(fd, 2, 0, 19), Some(()));
@@ -77,7 +78,8 @@ mod tests {
 
     #[test]
     fn simultaneous_opens_get_distinct_descriptors() {
-        let pool = PackageSlots::new();
+        let pages = PackageSlots::test_pages();
+        let pool = PackageSlots::replies(&pages);
         let table = pool.table(0).unwrap();
         std::thread::scope(|scope| {
             let shared = &table;
@@ -98,7 +100,8 @@ mod tests {
 
 #[test]
 fn fork_keeps_a_shared_cursor_until_both_descriptors_close() {
-    let pool = super::channel::PackageSlots::new();
+    let pages = super::channel::PackageSlots::test_pages();
+    let pool = super::channel::PackageSlots::replies(&pages);
     let parent = pool.table(0).unwrap();
     let child = pool.table(1).unwrap();
     let fd = parent.open(5, true).unwrap();

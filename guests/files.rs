@@ -322,7 +322,28 @@ impl TemporaryDirectory {
 }
 
 use crate::descriptors::{Close, DescriptorPool, Fork, Slot, Tables};
-use crate::link::channel::{ProcessMask, PROCESS_TABLES};
+use crate::link::channel::PROCESS_TABLES;
+
+// Record locks are per process. Size the bitmap to the descriptor tables
+// instead of making a machine word the limit on concurrent children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LockOwners([u8; PROCESS_TABLES.div_ceil(8)]);
+
+impl LockOwners {
+    const EMPTY: Self = Self([0; PROCESS_TABLES.div_ceil(8)]);
+
+    fn set(&mut self, process: usize, held: bool) {
+        let bit = 1 << (process % 8);
+        let byte = &mut self.0[process / 8];
+        if held { *byte |= bit; } else { *byte &= !bit; }
+    }
+
+    fn other(mut self, process: usize) -> Option<u32> {
+        self.set(process, false);
+        let i = self.0.iter().position(|&b| b != 0)?;
+        Some(i as u32 * 8 + self.0[i].trailing_zeros())
+    }
+}
 const WAL_LOCKS: usize = 9;
 const OPEN_FILES: usize = if crate::link::channel::CORE_THREADS > 1 || option_env!("CONTAINER_TMPFS_PATH").is_some() { 8 } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::link::channel::PACKAGE_FD);
@@ -484,7 +505,7 @@ enum WorkingDirectory {
 }
 
 pub struct Files {
-    packages: Option<&'static crate::link::channel::PackageSlots>,
+    packages: Option<crate::link::channel::PackageSlots<'static>>,
     image: ImageDirectory,
     // Unlink hides a lower-layer name for this mount's lifetime. Existing
     // descriptors still refer to the original, immutable image index.
@@ -505,8 +526,8 @@ pub struct Files {
     pid_len: usize,
     databases: FileBacking<[DatabaseFile; 2]>,
     db_lengths: [Option<usize>; 2],
-    db_readers: [ProcessMask; 512],
-    db_writers: [ProcessMask; 512],
+    db_readers: [LockOwners; 512],
+    db_writers: [LockOwners; 512],
     keys: [[u8; 256]; 2],
     key_lengths: [Option<usize>; 2],
 }
@@ -551,7 +572,7 @@ impl Files {
         }, WritableStorage::new())
     }
 
-    pub fn with_packages(packages: &'static crate::link::channel::PackageSlots) -> Self {
+    pub fn with_packages(packages: crate::link::channel::PackageSlots<'static>) -> Self {
         let mut files = Self::new();
         files.packages = Some(packages);
         files
@@ -583,8 +604,8 @@ impl Files {
             pid: [0; 32],
             pid_len: 0,
             db_lengths: [None; 2],
-            db_readers: [0; 512],
-            db_writers: [0; 512],
+            db_readers: [LockOwners::EMPTY; 512],
+            db_writers: [LockOwners::EMPTY; 512],
             keys: [[0; 256]; 2],
             key_lengths: [None; 2],
         }
@@ -1385,7 +1406,7 @@ impl Files {
         } else { return -22; };
         let db_range = start >= LOCK_BASE && end <= LOCK_END;
         let db_byte = |pos: i64| (pos.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
-        let (read, write, range): (&mut [ProcessMask], &mut [ProcessMask], _) = match h.node {
+        let (read, write, range): (&mut [LockOwners], &mut [LockOwners], _) = match h.node {
             Node::Database if db_range || kind == 2 =>
                 (&mut self.db_readers, &mut self.db_writers, db_byte(start)..db_byte(end)),
             Node::Temporary(index) => {
@@ -1409,13 +1430,13 @@ impl Files {
             }
             _ => return -22,
         };
-        let Some(bit) = (1 as ProcessMask).checked_shl(self.process as u32) else { return -22 };
         for i in range.clone() {
-            let writers = write[i] & !bit;
-            let readers = read[i] & !bit;
-            if kind < 2 && (writers != 0 || kind == 1 && readers != 0) {
+            if kind == 2 { break; }
+            let writer = write[i].other(self.process);
+            let conflict = writer.or_else(|| if kind == 1 { read[i].other(self.process) } else { None });
+            if let Some(owner) = conflict {
                 if !query { return -11; }
-                lock[..2].copy_from_slice(&i16::from(writers != 0).to_ne_bytes());
+                lock[..2].copy_from_slice(&i16::from(writer.is_some()).to_ne_bytes());
                 let (offset, length): (i64, i64) = match h.node {
                     Node::Temporary(_) if i < WAL_LOCKS => (WAL + i as i64, 1),
                     Node::Temporary(_) => (LOCK_BASE + (i - WAL_LOCKS) as i64, if i == WAL_LOCKS + 2 { 510 } else { 1 }),
@@ -1423,17 +1444,14 @@ impl Files {
                 };
                 lock[8..16].copy_from_slice(&offset.to_ne_bytes());
                 lock[16..24].copy_from_slice(&length.to_ne_bytes());
-                let owners = if writers != 0 { writers } else { readers };
-                lock[24..28].copy_from_slice(&(owners.trailing_zeros() + 1).to_ne_bytes());
+                lock[24..28].copy_from_slice(&(owner + 1).to_ne_bytes());
                 return 0;
             }
         }
         if query { lock[..2].copy_from_slice(&2i16.to_ne_bytes()); return 0; }
         for i in range {
-            read[i] &= !bit;
-            write[i] &= !bit;
-            if kind == 0 { read[i] |= bit; }
-            if kind == 1 { write[i] |= bit; }
+            read[i].set(self.process, kind == 0);
+            write[i].set(self.process, kind == 1);
         }
         0
     }
@@ -1485,11 +1503,10 @@ impl Files {
     fn release_database_locks(&mut self, process: usize) {
         Self::release_locks(process, &mut self.db_readers, &mut self.db_writers);
     }
-    fn release_locks(process: usize, read: &mut [ProcessMask], write: &mut [ProcessMask]) {
-        let keep = !((1 as ProcessMask) << process);
+    fn release_locks(process: usize, read: &mut [LockOwners], write: &mut [LockOwners]) {
         for (reader, writer) in read.iter_mut().zip(write) {
-            *reader &= keep;
-            *writer &= keep;
+            reader.set(process, false);
+            writer.set(process, false);
         }
     }
     pub fn allocate(&mut self, fd: u64, offset: i64, length: i64) -> i64 {
@@ -2434,13 +2451,18 @@ fn replacing_a_worker_releases_only_that_workers_database_locks() {
     let mut files = Files::new();
     let parent = 0;
     let worker = PROCESS_TABLES - 1;
-    files.db_readers[2] = (1 << parent) | (1 << worker);
-    files.db_writers[3] = 1 << worker;
-    files.db_writers[4] = 1 << parent;
+    let mut parent_only = LockOwners::EMPTY;
+    parent_only.set(parent, true);
+    files.db_readers[2] = parent_only;
+    files.db_readers[2].set(worker, true);
+    files.db_writers[3].set(worker, true);
+    files.db_writers[4] = parent_only;
+    assert_eq!(files.db_readers[2].other(parent), Some(worker as u32));
+    assert_eq!(files.db_readers[2].other(worker), Some(parent as u32));
     files.inherit(Fork::new(parent, worker).unwrap());
-    assert_eq!(files.db_readers[2], 1 << parent);
-    assert_eq!(files.db_writers[3], 0);
-    assert_eq!(files.db_writers[4], 1 << parent);
+    assert_eq!(files.db_readers[2], parent_only);
+    assert_eq!(files.db_writers[3], LockOwners::EMPTY);
+    assert_eq!(files.db_writers[4], parent_only);
 }
 
 #[test]
@@ -2914,7 +2936,8 @@ fn exec_closes_only_marked_file_slots_in_the_selected_process() {
 #[test]
 fn file_allocation_respects_image_aliases_in_the_same_process() {
     if HIGH_FILE_FDS.is_empty() { return; }
-    let pool = Box::leak(Box::new(crate::link::channel::PackageSlots::new()));
+    let pages = crate::link::channel::PackageSlots::test_pages();
+    let pool = crate::link::channel::PackageSlots::replies(pages.leak());
     let mut files = Files::with_packages(pool);
     let table = pool.table(0).unwrap();
     let source = table.open(1, false).unwrap();

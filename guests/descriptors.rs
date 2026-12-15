@@ -76,7 +76,8 @@ fn invalid_fork_cannot_replace_a_live_table() {
 fn exec_releases_only_marked_child_handles() {
     use crate::link::channel::PackageSlots;
     if PROCESS_TABLES < 2 { return; }
-    let pool = PackageSlots::new();
+    let pages = PackageSlots::test_pages();
+    let pool = PackageSlots::replies(&pages);
     let parent = pool.table(0).unwrap();
     let mut child = pool.table(1).unwrap();
     let kept = parent.open(2, false).unwrap();
@@ -103,7 +104,8 @@ fn exec_releases_only_marked_child_handles() {
 
 #[test]
 fn high_image_alias_is_inherited_and_closed_by_number() {
-    let pool = crate::link::channel::PackageSlots::new();
+    let pages = crate::link::channel::PackageSlots::test_pages();
+    let pool = crate::link::channel::PackageSlots::replies(&pages);
     let parent = pool.table(0).unwrap();
     let mut child = pool.table(1).unwrap();
     let source = parent.open(3, false).unwrap();

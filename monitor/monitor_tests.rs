@@ -224,7 +224,10 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
             assert_eq!(entry & !(PAGE - 1), page);
         }
         for page in (end..STACK_TOP).step_by(PAGE) {
-            assert_eq!(ept.permissions(page), 0);
+            let blocks = channel::TEMP_BLOCK_BASE;
+            let size = size_of::<files::temporary_file::Storage<{ files::TEMP_BLOCKS }>>();
+            let private = !mounted && (blocks..blocks + size).contains(&page);
+            assert_eq!(ept.permissions(page), if private { 3 } else { 0 });
         }
         if mounted { assert_eq!(ept.permissions(ENTRY - PAGE), 0); return; }
         let base = service_stack_base(&ept);
@@ -655,6 +658,9 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             // the same guest addresses as the NIC ring in a different EPT.
             if (base..base + bytes).contains(&DMA) {
                 assert_eq!(ept.permissions(DMA), 3);
+                assert_ne!(RAM[i].physical(DMA).unwrap(), RAM[2].physical(DMA).unwrap());
+            } else if DMA == channel::KERNEL_INDEX_BASE && channel::index_entries(memory::workload::PACKAGE_META) > 0 {
+                assert_eq!(ept.permissions(DMA), 1);
                 assert_ne!(RAM[i].physical(DMA).unwrap(), RAM[2].physical(DMA).unwrap());
             } else {
                 assert_eq!(ept.permissions(DMA), 0);
@@ -1515,7 +1521,8 @@ fn dynamic_program_requires_its_interpreter_in_the_selected_image() {
 fn same_packaged_file_index_reads_and_maps_only_the_process_image() {
     if memory::workload::FILES.is_empty() { return; }
     static BANKS: [memory::LinuxPages; 2] = [const { memory::LinuxPages::new() }; 2];
-    let slots = channel::PackageSlots::new();
+    let pages = channel::PackageSlots::test_pages();
+    let slots = channel::PackageSlots::replies(&pages);
     let table = slots.table(0).unwrap();
     let fd = table.open(0, false).unwrap();
     for (bank, expected) in BANKS.iter().zip([b"first".as_slice(), b"second".as_slice()]) {

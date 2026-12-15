@@ -180,6 +180,10 @@ impl MailboxBank {
         })
     }
 
+    pub fn packages(&self) -> super::channel::PackageSlots<'_> {
+        super::channel::PackageSlots::replies(&self.pages[Direction::SocketReturn.index()..])
+    }
+
     pub fn socket_endpoint(&self, slot: usize) -> Option<super::channel::Endpoint<'_>> {
         Some(super::channel::Endpoint {
             outbound: Direction::SocketCall,
@@ -253,15 +257,12 @@ const PREFIX_STACKS: usize = (SIGNAL_ACTIONS - TRAP_STACK_BASE) / (2 * PAGE);
 // A large peer uses the top of its private bank for trap stacks. Exclude
 // these supervisor pages from ELF loading, heap grants and fork copies.
 const LOW_STACK_BASE: usize = super::channel::TEST_REPORT + PAGE;
-const HIGH_TRAP_STACKS: bool = LOW_STACK_BASE + EXTRA_STACK_BYTES > super::resource_manager_calls::PAGE_WINDOW
-    && super::channel::CORE_THREADS == 1;
+const HIGH_TRAP_STACKS: bool = LOW_STACK_BASE + EXTRA_STACK_BYTES > super::resource_manager_calls::PAGE_WINDOW;
 const EXTRA_STACK_BYTES: usize = super::channel::MAX_THREAD_CONTEXTS.saturating_sub(PREFIX_STACKS) * 2 * PAGE;
 // High stacks must end at the current bank's limit. A sibling with a
 // larger address space cannot determine a smaller process's supervisor addresses.
 const fn extra_stacks(limit: usize) -> core::ops::Range<usize> {
-    let base = if HIGH_TRAP_STACKS { limit - EXTRA_STACK_BYTES }
-        else if LOW_STACK_BASE + EXTRA_STACK_BYTES <= super::resource_manager_calls::PAGE_WINDOW { LOW_STACK_BASE }
-        else { 0x1a0000 };
+    let base = if HIGH_TRAP_STACKS { limit - EXTRA_STACK_BYTES } else { LOW_STACK_BASE };
     base..base + EXTRA_STACK_BYTES
 }
 const _: () = assert!(super::channel::MAX_THREAD_CONTEXTS <= TSS_CAPACITY
@@ -470,8 +471,9 @@ impl FileViews {
         true
     }
 }
-// Allocate large process banks through UEFI to keep them out of the EFI image.
-const FIRMWARE_BANKS: bool = shim_syscalls::LARGE_PREFORK && (super::channel::WORKER_VMS != 0 || super::channel::PRIVATE_ETHERNET);
+// Reserve multi-process banks through UEFI. Even small banks exceed the
+// EFI image size limit when multiplied by enough workers.
+const FIRMWARE_BANKS: bool = super::channel::WORKER_VMS != 0 || super::channel::PRIVATE_ETHERNET;
 const STATIC_BANK_BYTES: usize = if FIRMWARE_BANKS { 0 } else { LINUX_END - BANK_BASE };
 #[cfg(not(test))]
 pub(crate) fn reserve_worker_banks(mut allocate: impl FnMut(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
@@ -999,7 +1001,7 @@ impl Ram {
         self.7.store(budget.0, Relaxed);
     }
     fn user_memory_end(&self) -> usize {
-        let limit = if HIGH_TRAP_STACKS { self.extra_stacks().start } else { self.limit() };
+        let limit = if HIGH_TRAP_STACKS && self.high().is_some() { self.extra_stacks().start } else { self.limit() };
         if shim_syscalls::PREFORK_MIB > 512 { limit.min(shim_paging::UPPER_LEAF_BASE) } else { limit }
     }
     // One table fits in the gap below fixed-address executables. Larger
