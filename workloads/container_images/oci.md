@@ -81,7 +81,9 @@ the base count. Set `WORKLOAD_TMPFS_DIRS` to reserve 16 to 512 directory
 slots, including the mount point. `WORKLOAD_TMPFS_PATH_BYTES` reserves 112 to
 256 bytes per full directory path (default 112). File paths reserve the larger
 of that setting and 192 bytes. Longer paths increase metadata storage even for
-unused slots. Set the separate data quota with `WORKLOAD_TMPFS_MIB`.
+unused slots. Requesting more than 192 base slots or more than 112 path bytes
+raises the shared service stack size setting from 1 MiB to 2 MiB per service VM.
+Set the separate data quota with `WORKLOAD_TMPFS_MIB`.
 
 This is build-time import. The guest sees a read-only package with flattened
 links and one identity. OCI User, device nodes, volumes and runtime hooks

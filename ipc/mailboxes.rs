@@ -142,7 +142,13 @@ pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0
     || mounted(option_env!("LOOPBACK_TMPFS_MIB"));
 // With a mounted tmpfs, reserve a service-only stack before its file blocks.
 // The unmapped gap below the grant guards against downward stack growth.
-pub const SERVICE_STACK_BYTES: usize = if LARGE_KERNEL_STACK { 1 << 20 } else { 0 };
+// Large metadata arrays also have temporary copies during service startup.
+// The expanded file/path budgets can put the initial frame above 1 MiB.
+// Use the same workload options in the linker layout and the monitor.
+const EXPANDED_METADATA: bool = budget(option_env!("WORKLOAD_TMPFS_SLOTS"), 192, 256) > 192
+    || budget(option_env!("WORKLOAD_TMPFS_PATH_BYTES"), 112, 256) > 112;
+pub const SERVICE_STACK_BYTES: usize = if !LARGE_KERNEL_STACK { 0 }
+    else if EXPANDED_METADATA { 2 << 20 } else { 1 << 20 };
 const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
 pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { SERVICE_WORKERS + PRIMARY_CHILDREN };
 // The monitor schedules global VM indices. A service sees only the local
