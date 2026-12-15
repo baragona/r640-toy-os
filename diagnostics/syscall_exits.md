@@ -236,3 +236,12 @@ does not count, even if the deadline has passed. Sleep and interrupted
 waits are excluded. This is a completion counter, so exclude it from both
 exit totals and the six entry buckets. Compare deltas over the same VM
 and interval, allowing for waits outstanding at either boundary.
+
+### Checking an exit budget
+
+Add `--max-exits N` to a QMP sample to fail above N profiled exits.
+This sums syscall, shim helper and CR3 exits across the selected VMs.
+Futex outcomes describe exits already counted under syscall 202.
+Use the same operation count or idle interval for both runs. Verify the
+workload completed independently, since a stalled workload can emit zero
+exits. Timer and other unprofiled exits remain outside this budget.

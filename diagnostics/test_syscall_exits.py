@@ -67,6 +67,14 @@ class Profiles(unittest.TestCase):
             self.assertEqual(counts[4, "timed-wait-expired"], 8 if buckets == 7 else 0)
             self.assertEqual(counts[4, 497], 0 if buckets == 7 else 8)
 
+    def test_budget_counts_each_exit_once_across_vms(self):
+        profile.check_budget({}, 0)
+        profile.check_budget({202: 3, "wake-empty": 3}, 3)
+        counts = {(1, 202): 3, (1, "wake-empty"): 3, (2, "clock"): 2, (2, "cr3"): 1}
+        profile.check_budget(counts, 6)
+        with self.assertRaisesRegex(SystemExit, "6 profiled exits exceed budget 5"):
+            profile.check_budget(counts, 5)
+
     def test_short_qmp_read_is_an_error(self):
         with patch.object(profile, "request", return_value="00001000: 0x0000000000000001"):
             with self.assertRaises(ValueError):

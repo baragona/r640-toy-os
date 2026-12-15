@@ -71,6 +71,14 @@ def snapshot(wire, base, count, vm, *, by_vm=False, buckets=0):
     return +result
 
 
+def check_budget(counts, limit):
+    # Futex outcomes classify syscall exits already counted under nr 202.
+    total = sum(value for key, value in counts.items()
+                if (key[1] if isinstance(key, tuple) else key) not in FUTEX)
+    if total > limit:
+        raise SystemExit(f"{total} profiled exits exceed budget {limit}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", type=Path, default=Path("serial.log"))
@@ -79,7 +87,11 @@ def main():
     scope.add_argument("--by-vm", action="store_true", help="prefix each count with its decimal VM index")
     scope.add_argument("--vm", type=int, help="decimal VM index, default all VMs")
     parser.add_argument("--seconds", type=float, help="sample interval, default since boot")
+    parser.add_argument("--max-exits", type=int,
+                        help="fail above this total of syscall, shim and CR3 exits in the sample")
     args = parser.parse_args()
+    if args.max_exits is not None and args.max_exits < 0:
+        parser.error("--max-exits must be nonnegative")
     base, count, buckets = layout(args.log)
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(10)
@@ -105,6 +117,8 @@ def main():
             if key in FUTEX:
                 kind = "futex"
             print(value, "vmexit" if key == "cr3" else kind, key)
+    if args.max_exits is not None:
+        check_budget(counts, args.max_exits)
 
 
 if __name__ == "__main__":
