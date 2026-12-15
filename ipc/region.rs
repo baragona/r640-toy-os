@@ -152,3 +152,28 @@ impl super::lane::Consumer<'_> {
         self.read_checked(dst, false, || control.snapshot().members & required == required)
     }
 }
+
+#[cfg(not(loom))]
+#[test]
+fn retired_endpoints_cannot_drain_a_queued_record() {
+    use core::sync::atomic::{AtomicU8, AtomicU32};
+    use super::lane::{Consumer, Producer};
+    for member in [0, 1] {
+        let control = Control::new(0b111);
+        let bytes = [AtomicU8::new(0)];
+        let head = AtomicU32::new(u32::MAX);
+        let cursors = [AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)];
+        let tx = Producer { bytes: &bytes, head: &head, readers: cursors.each_ref() };
+        assert_eq!(tx.broadcast(&control, &[42]), Ok(Some(1)));
+        control.depart(member);
+        let mut out = [99];
+        let rx = Consumer { bytes: &bytes, head: &head, cursor: &cursors[0] };
+        assert_eq!(rx.receive_broadcast(&control, 1, &mut out), Ok(None));
+        assert_eq!(out, [99]);
+        assert_eq!(cursors[0].load(Acquire), u32::MAX);
+        let other = Consumer { cursor: &cursors[1], ..rx };
+        let live = member != 0;
+        assert_eq!(other.receive_broadcast(&control, 2, &mut out), Ok(live.then_some(1)));
+        assert_eq!(out, [if live { 42 } else { 99 }]);
+    }
+}

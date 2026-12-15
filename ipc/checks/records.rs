@@ -58,13 +58,21 @@ fuzz_target!(|input: &[u8]| {
             }
         } else {
             let i = usize::from(op >> 6) & 1;
-            if !live[i] { continue; }
             let rx = lane::Consumer { bytes, head: &head, cursor: &cursors[i] };
             let q = &mut queues[i];
             let mut out = [0; 64];
             let n = len.min(q.len());
-            assert_eq!(rx.read(&mut out[..len], false), Ok(n));
-            assert!(out[..n].iter().copied().eq(q.drain(..n)));
+            let before = cursors[i].load(std::sync::atomic::Ordering::Relaxed);
+            let result = rx.receive_broadcast(&control, 1 + i as u32, &mut out[..len]);
+            if !writer || !live[i] {
+                // Revoked endpoints cannot drain queued bytes or release space.
+                assert_eq!(result, Ok(None));
+                assert_eq!(out, [0; 64]);
+                assert_eq!(cursors[i].load(std::sync::atomic::Ordering::Relaxed), before);
+            } else {
+                assert_eq!(result, Ok(Some(n)));
+                assert!(out[..n].iter().copied().eq(q.drain(..n)));
+            }
         }
         let members = u32::from(writer) | (u32::from(live[0]) << 1) | (u32::from(live[1]) << 2);
         assert_eq!(control.snapshot(), region::Snapshot { members, epoch: 4 - members.count_ones() });
