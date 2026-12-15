@@ -16,7 +16,7 @@ const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else {
 // named files and four anonymous ones before most application tables existed.
 // A small writable directory can use a smaller metadata budget without
 // changing the byte quota or reserving database-sized tables on the stack.
-const MOUNTED_FILES: usize = crate::link::channel::budget(option_env!("CONTAINER_TMPFS_SLOTS"), 192, 192);
+const MOUNTED_FILES: usize = crate::link::channel::budget(option_env!("CONTAINER_TMPFS_SLOTS"), 192, 256);
 const _: () = assert!(MOUNTED_FILES >= 32);
 const IMAGE_TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
     if crate::link::channel::LARGE_KERNEL_STACK { 2 * MOUNTED_FILES } else { MOUNTED_FILES }
@@ -301,7 +301,12 @@ impl Open {
     fn writable(self) -> bool { matches!(self.status_flags & 3, 1 | 2) }
 }
 
-const DIRECTORY_BYTES: usize = 112;
+// Store full paths up to the syscall copy limit. Smaller images keep their
+// original per-entry allocations unless the workload requests longer paths.
+const DIRECTORY_BYTES: usize = crate::link::channel::budget(
+    option_env!("CONTAINER_TMPFS_PATH_BYTES"), 112, 256);
+const _: () = assert!(DIRECTORY_BYTES >= 112);
+const FILE_PATH_BYTES: usize = if DIRECTORY_BYTES > 192 { DIRECTORY_BYTES } else { 192 };
 
 #[derive(Clone, Copy)]
 struct TemporaryDirectory {
@@ -2853,4 +2858,23 @@ fn script_header_requires_executable_storage_and_preserves_offset() {
     assert_eq!(files.script_header(path, &mut bytes), Ok(16));
     assert_eq!(&bytes, b"#!/bin/sh\necho h");
     assert_eq!(files.read(fd, &mut bytes), Ok(0));
+}
+
+#[test]
+fn mounted_tree_uses_configured_path_and_inode_budgets() {
+    if extra_mount().is_none() { return; }
+    let mut files = Files::new();
+    let cwd = u64::from(AT_FDCWD);
+    let limit = option_env!("CONTAINER_TMPFS_PATH_BYTES").filter(|s| !s.is_empty())
+        .map_or(112, |s| s.parse::<usize>().unwrap());
+    let mut parent = b"/tmp/".to_vec();
+    parent.resize(limit - 8, b'd');
+    assert_eq!(files.mkdir(&parent, 0o700), 0);
+    for i in 0..TEMP_FILES {
+        let path = [parent.as_slice(), format!("/{i:07}").as_bytes()].concat();
+        let fd = files.create_temp(cwd, &path, 0x42, 0o600).unwrap();
+        assert!(fd >= 0, "file {i}: {fd}");
+        assert_eq!(files.close(fd as u64), 0);
+    }
+    assert_eq!(files.create_temp(cwd, b"/tmp/overflow", 0x42, 0o600), Some(-28));
 }

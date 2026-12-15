@@ -94,7 +94,7 @@ for image in $images; do (
         test "${WORKLOAD_NETWORK:-}" = private
         export STREAM_PEER_IPV4=${PEER_IPV4:?missing private stream destination}
     fi
-    unset CONTAINER_TMPFS_PATH CONTAINER_TMPFS_MIB CONTAINER_RUNTIME_DIR CONTAINER_TMPFS_SLOTS CONTAINER_TMPFS_DIRS
+    unset CONTAINER_TMPFS_PATH CONTAINER_TMPFS_MIB CONTAINER_RUNTIME_DIR CONTAINER_TMPFS_SLOTS CONTAINER_TMPFS_DIRS CONTAINER_TMPFS_PATH_BYTES
     mount=
     mib=
     if [ "$image" = kernel ]; then
@@ -103,6 +103,7 @@ for image in $images; do (
         if [ -n "$mount" ]; then
             export CONTAINER_TMPFS_SLOTS=${WORKLOAD_TMPFS_SLOTS:-}
             export CONTAINER_TMPFS_DIRS=${WORKLOAD_TMPFS_DIRS:-}
+            export CONTAINER_TMPFS_PATH_BYTES=${WORKLOAD_TMPFS_PATH_BYTES:-}
         fi
     fi
     role=$image
