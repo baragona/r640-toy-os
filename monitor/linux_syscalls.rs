@@ -107,6 +107,16 @@ pub(super) fn task_call(ram: &Ram, g: &[u64; 15]) -> Result<(u64, [u64; 6]), i32
 
 // File-backed mappings have already gone through package::syscall.
 fn anonymous_mapping(ram: &Ram, addr: usize, len: usize, prot: u64, flags: u64) -> Result<usize, i32> {
+    const OVERCOMMIT: bool = match option_env!("LINUX_OVERCOMMIT") {
+        None => true,
+        Some(value) => match value.as_bytes() {
+            b"0" => false, b"1" => true, _ => panic!("LINUX_OVERCOMMIT must be 0 or 1"),
+        },
+    };
+    map_with_policy(ram, addr, len, prot, flags, OVERCOMMIT)
+}
+
+fn map_with_policy(ram: &Ram, addr: usize, len: usize, prot: u64, flags: u64, overcommit: bool) -> Result<usize, i32> {
     const PRIVATE_ANON: u64 = 0x22;
     const SHARED_ANON: u64 = 0x21;
     const MAP_NORESERVE: u64 = 0x4000;
@@ -137,7 +147,7 @@ fn anonymous_mapping(ram: &Ram, addr: usize, len: usize, prot: u64, flags: u64) 
         // Small private buffers must fit in the grant up front. Large
         // scratch buffers can instead commit their pages on first touch.
         Err(12) if prot == 3 && flags == PRIVATE_ANON && addr == 0 => {
-            if len >= LARGE_BUFFER { ram.demand_buffer(len) }
+            if overcommit && len >= LARGE_BUFFER { ram.demand_buffer(len) }
             else { ram.fragmented_buffer(len) }
         }
         result => result,
@@ -1576,7 +1586,7 @@ mod tests {
         ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
         let before = RAM.allocation_stats();
         let len = 300 << 20;
-        let base = super::anonymous_mapping(&RAM, 0, len, 3, 0x22).unwrap();
+        let base = super::map_with_policy(&RAM, 0, len, 3, 0x22, true).unwrap();
         assert!(RAM.write(base, b"header"));
         let tail = base + len - PAGE;
         assert!(!RAM.sparse_page_fault(tail, 20));
@@ -1612,11 +1622,17 @@ mod tests {
         ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
         let before = RAM.allocation_stats();
         let len = 8 << 20;
-        let base = super::anonymous_mapping(&RAM, 0, len, 3, 0x22).unwrap();
+        assert_eq!(super::map_with_policy(&RAM, 0, len, 3, 0x22, false), Err(12));
+        if option_env!("LINUX_OVERCOMMIT") == Some("0") {
+            assert_eq!(super::anonymous_mapping(&RAM, 0, len, 3, 0x22), Err(12));
+        }
+        assert_eq!(RAM.allocation_stats(), before);
+        ept.check_isolation(&RAM, Role::Linux);
+        let base = super::map_with_policy(&RAM, 0, len, 3, 0x22, true).unwrap();
         assert!(!RAM.sparse_page_fault(base + PAGE, 6));
         assert!(!RAM.sparse_page_fault(usize::MAX, 4));
         for _ in 0..32 {
-            assert_eq!(super::anonymous_mapping(&RAM, 0, len, 3, 0x22), Err(12));
+            assert_eq!(super::map_with_policy(&RAM, 0, len, 3, 0x22, true), Err(12));
         }
         assert_eq!(RAM.reserve_address_space(base + len, len), Ok(base + len));
         RAM.change_anonymous(base, len, None).unwrap();
