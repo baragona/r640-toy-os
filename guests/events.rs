@@ -689,7 +689,7 @@ impl<'a> Events<'a> {
                     self.drained(fd, 1);
                 }
                 if consumed || n != 0 {
-                    if let Some(i) = other { self.drain_target(Target::Event(i), 4); }
+                    if let Some(i) = other { self.rearm_target(Target::Event(i), 4); }
                 }
                 n as i64
             }
@@ -740,6 +740,11 @@ impl<'a> Events<'a> {
                 }
                 let Ok(n) = writer.write(input) else { return -5; };
                 if n == 0 && !input.is_empty() { return -11; }
+                // Linux signals new arrivals even when the previous read left
+                // bytes queued. Empty queues already rearmed on the last read.
+                if n != 0 && writer.room().is_ok_and(|room| room < LOCAL_BYTES - n) {
+                    self.rearm_target(Target::Event(i), 1);
+                }
                 n as i64
             }
             Object::Writer(r) => {
@@ -841,9 +846,9 @@ impl<'a> Events<'a> {
     // An edge becomes eligible again when the underlying queue drains.
     pub fn drained(&mut self, fd: u64, bits: u32) {
         let target = self.index(fd).map_or(Target::Socket(fd), Target::Event);
-        self.drain_target(target, bits);
+        self.rearm_target(target, bits);
     }
-    fn drain_target(&mut self, target: Target, bits: u32) {
+    fn rearm_target(&mut self, target: Target, bits: u32) {
         for descriptor in self.objects.iter_mut().flatten() {
             if let Object::Epoll(watches) = &mut descriptor.object {
                 for watch in watches.iter_mut().flatten().filter(|w| w.target() == target) {
@@ -1663,4 +1668,25 @@ fn truncated_packet_drops_tail_and_empty_record_survives_disconnect() {
     assert_eq!(events.read(rx, &mut [0]), 0);
     assert_eq!(events.packet_options(rx), Some((false, None)));
     assert_eq!(events.stream_buffers(), Ok([0, 1]));
+}
+
+#[test]
+fn new_stream_bytes_signal_an_edge_with_unread_data() {
+    let mut events = Events::new();
+    let [tx, rx] = events.socket_pair(1).unwrap().map(|fd| fd as u64);
+    let ep = events.create(0) as u64;
+    let mut event = [0; 12];
+    event[..4].copy_from_slice(&(EDGE | 1).to_ne_bytes());
+    assert_eq!(events.ctl(ep, 1, rx, &event, false), 0);
+    assert_eq!(events.write(tx, b"abc"), 3);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
+    assert_eq!(events.read(rx, &mut [0]), 1);
+    assert_eq!(events.write(tx, b""), 0);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
+    assert_eq!(events.write(tx, b"d"), 1);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
+    let mut data = [0; 3];
+    assert_eq!(events.read(rx, &mut data), 3);
+    assert_eq!(&data, b"bcd");
 }
