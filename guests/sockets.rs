@@ -57,6 +57,14 @@ impl SocketBuffers {
 #[cfg(linux_diagnostic)]
 static SOCKET_HISTORY: [[core::sync::atomic::AtomicU64; 32]; SOCKET_ENDPOINTS] =
     [const { [const { core::sync::atomic::AtomicU64::new(0) }; 32] }; SOCKET_ENDPOINTS];
+// Only one operation can occupy an endpoint. Reuse its payload storage
+// for the result once the operation has committed. Never execute it twice.
+#[derive(Clone, Copy)]
+enum Pending {
+    Call([u8; HEADER], usize),
+    Reply([u8; 8], usize),
+}
+
 pub struct Sockets<'a> {
     stdin_position: usize,
     #[cfg(linux_diagnostic)]
@@ -96,7 +104,7 @@ pub struct Sockets<'a> {
     native_ready: [[u32; Lane::COUNT]; 3],
     dial_completion_pending: bool,
     slot: usize,
-    waiting: [Option<([u8; HEADER], usize)>; SOCKET_ENDPOINTS],
+    waiting: [Option<Pending>; SOCKET_ENDPOINTS],
     notified: [bool; SOCKET_ENDPOINTS],
     buffers: &'a SocketBuffers,
     call: [u8; HEADER + LIMIT],
@@ -104,7 +112,6 @@ pub struct Sockets<'a> {
     writer_holds_lock: bool,
     call_len: usize,
     reply: [u8; 8 + LIMIT],
-    reply_len: usize,
 }
 // Grant order matches the region control and endpoint page arrays.
 #[derive(Clone, Copy, PartialEq)]
@@ -364,7 +371,6 @@ impl<'a> Sockets<'a> {
             writer_holds_lock: false,
             call_len: 0,
             reply: [0; 8 + LIMIT],
-            reply_len: 0,
         }
     }
     #[cfg(linux_diagnostic)]
@@ -413,7 +419,7 @@ impl<'a> Sockets<'a> {
             }
             request[35] = (self.listener == Listener::Listening) as u8;
             request[36] = self.streams[..DIAL_SLOT].iter().filter(|s| s.client.is_none() && s.tcp.stream_id().is_some()).count() as u8;
-            if let Some((header, _)) = wait {
+            if let Some(Pending::Call(header, _)) = wait {
                 request[..HEADER].copy_from_slice(header);
                 if word(header, 0) == Some(EPOLL_PWAIT) {
                     if let Some(ep) = word(header, 1) { self.events.describe_epoll(process, ep, &mut request[64..]); }
@@ -520,10 +526,18 @@ impl<'a> Sockets<'a> {
             .load(Relaxed)
             >= deadline
     }
-    fn reject(&mut self, errno: i64) -> Option<usize> {
-        self.reply[..8].copy_from_slice(&(-errno).to_le_bytes());
-        self.reply_len = 8;
+    fn complete(&mut self, result: i64, copied: usize) {
+        let status = result.to_le_bytes();
+        self.reply[..8].copy_from_slice(&status);
         self.call_len = 0;
+        let len = 8 + copied;
+        if !Link::socket_reply(self.slot, &self.reply[..len]) {
+            self.buffers.save(self.slot, &self.reply[8..len]);
+            self.waiting[self.slot] = Some(Pending::Reply(status, len));
+        }
+    }
+    fn reject(&mut self, errno: i64) -> Option<usize> {
+        self.complete(-errno, 0);
         None
     }
     fn wait_or_again(&mut self, nonblocking: bool) -> Option<usize> {
@@ -531,7 +545,7 @@ impl<'a> Sockets<'a> {
         // Preserve the exact request length. A native connect retries its
         // address, while a TCP connect waits for completion with no body.
         self.buffers.save(self.slot, &self.call[HEADER..self.call_len]);
-        self.waiting[self.slot] = Some((self.call[..HEADER].try_into().ok()?, self.call_len));
+        self.waiting[self.slot] = Some(Pending::Call(self.call[..HEADER].try_into().ok()?, self.call_len));
         self.notified[self.slot] = false;
         self.call_len = 0;
         None
@@ -749,17 +763,11 @@ impl<'a> Sockets<'a> {
         // Each endpoint gets at most one turn per network sweep. A slow
         // reader retains its reply, and a packet ends the batch immediately.
         let mut remaining = SOCKET_ENDPOINTS;
-        let mut frame = self.poll_socket(out, &mut remaining, &mut now);
+        let mut frame = self.poll_socket(out, &mut now);
         let pool = Link::packages();
-        loop {
-            self.events.discard_rights(&mut self.files, pool.table(0)?);
-            if frame.is_some() { break; }
-            if self.reply_len == 0 || !Link::socket_reply(self.slot, &self.reply[..self.reply_len]) {
-                return None;
-            }
-            self.reply_len = 0;
-            if remaining == 0 { return None; }
+        while frame.is_none() && remaining != 0 {
             frame = self.poll_calls(out, &mut remaining, &mut now);
+            self.events.discard_rights(&mut self.files, pool.table(0)?);
         }
         let mut n = frame?;
         if n < 34 || out[12..14] != [8, 0] || out[30..34] != crate::net::ADDRESS { return Some(n); }
@@ -774,7 +782,7 @@ impl<'a> Sockets<'a> {
         self.local_mac = physical_mac;
         None
     }
-    fn poll_socket(&mut self, out: &mut [u8], remaining: &mut usize, now: &mut impl FnMut() -> u64) -> Option<usize> {
+    fn poll_socket(&mut self, out: &mut [u8], now: &mut impl FnMut() -> u64) -> Option<usize> {
         for grant in [Grant::First, Grant::Second, Grant::Loopback] {
             if grant.endpoint().is_none() { continue; }
             for link in grant.connections() {
@@ -830,8 +838,7 @@ impl<'a> Sockets<'a> {
             }
             return Some(n);
         }
-        if self.reply_len != 0 { return None; }
-        self.poll_calls(out, remaining, now)
+        None
     }
 
     fn poll_calls(&mut self, out: &mut [u8], remaining: &mut usize, now: &mut impl FnMut() -> u64) -> Option<usize> {
@@ -840,13 +847,22 @@ impl<'a> Sockets<'a> {
             if *remaining == 0 { return None; }
             *remaining -= 1;
             self.slot = (self.slot + 1) % SOCKET_ENDPOINTS;
-            let parked = self.waiting[self.slot];
-            if !synced && (self.slot == 0 || parked.is_some()) {
+            let endpoint = Link::socket_endpoint(self.slot);
+            if !synced && (self.slot == 0 || matches!(self.waiting[self.slot], Some(Pending::Call(..)))) {
                 self.sync_process_descriptors()?;
                 synced = true;
             }
-            let endpoint = Link::socket_endpoint(self.slot);
-            if let Some((header, _)) = parked {
+            let parked = self.waiting[self.slot];
+            if let Some(Pending::Reply(result, len)) = parked {
+                if !endpoint.has_send_credit() { continue; }
+                self.reply[..8].copy_from_slice(&result);
+                self.buffers.restore(self.slot, &mut self.reply[8..len]);
+                if Link::socket_reply(self.slot, &self.reply[..len]) {
+                    self.waiting[self.slot] = None;
+                }
+                continue;
+            }
+            if let Some(Pending::Call(header, _)) = parked {
                 let op = word(&header, 0);
                 if endpoint.call_cancelled() || (op == Some(READ) && endpoint.read_interrupted()) {
                     self.fifo_open[self.slot] = None;
@@ -856,11 +872,11 @@ impl<'a> Sockets<'a> {
                 let expired = matches!(op, Some(POLL | EPOLL_PWAIT | SELECT))
                     && word(&header, 3).is_some_and(|deadline| self.deadline_reached(deadline));
                 if self.notified[self.slot] || expired { break; }
-            } else if endpoint.unread() {
+            } else if endpoint.unread() && endpoint.has_send_credit() {
                 break;
             }
         }
-        if let Some((header, len)) = self.waiting[self.slot].take() {
+        if let Some(Pending::Call(header, len)) = self.waiting[self.slot].take() {
             self.call[..HEADER].copy_from_slice(&header);
             self.buffers.restore(self.slot, &mut self.call[HEADER..len]);
             self.call_len = len;
@@ -2306,7 +2322,7 @@ impl<'a> Sockets<'a> {
             }
             // A later open may reuse the same number before this waiter runs.
             for (slot, header) in self.waiting.iter_mut().enumerate() {
-                let Some((header, _)) = header else { continue };
+                let Some(Pending::Call(header, _)) = header else { continue };
                 let caller = Link::socket_endpoint(slot).socket_control().file_table.load(core::sync::atomic::Ordering::Acquire);
                 if usize::from(caller) == process && self.fifo_open[slot] == Some(fd) {
                     self.fifo_open[slot] = Some(u64::MAX);
@@ -2320,9 +2336,7 @@ impl<'a> Sockets<'a> {
         let result = if can_continue && result == LIMIT as i64 {
             FULL_FILE_CHUNK
         } else { result };
-        self.reply[..8].copy_from_slice(&result.to_le_bytes());
-        self.reply_len = 8 + copied;
-        self.call_len = 0;
+        self.complete(result, copied);
         frame
     }
 }

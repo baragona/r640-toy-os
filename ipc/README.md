@@ -27,6 +27,25 @@ listener. Other loopback ports stay local. The local TCP fallback in `sockets.rs
 to the service itself. Applications still enter the monitor for socket I/O.
 They have no direct mapping of the other container’s stream pages.
 
+## Progress under backpressure
+
+* A service owns its state and never waits synchronously for a caller.
+  Its round-robin sweep visits each endpoint at most once. A full reply
+  lane leaves the next request queued. If credit disappears after a call
+  commits, that endpoint retains the result in its existing payload slot.
+  Only delivery is retried. A different caller can still close a descriptor
+  or supply the bytes needed to unblock a read.
+* Receive progress must be independent of send progress. Services drain
+  full incoming lanes into private socket storage even while local writers
+  are blocked. A direct shim implementation must preserve this property
+  when a thread sleeps. Never hold a lock, queue claim or sole service
+  thread across a wait for another peer.
+* Finite storage cannot guarantee that two applications can both finish
+  arbitrary blocking writes before either reads. Protocols that need that
+  guarantee must negotiate a bounded request size with reserved receive
+  space, or allow concurrent reads and partial writes. Adding queue depth
+  alone only moves the point at which both writers can block.
+
 ## Lane and event
 
 One producer publishes bytes to a fixed, nonempty set of consumers. Each

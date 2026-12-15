@@ -995,6 +995,11 @@ impl<'a> Endpoint<'a> {
     }
     pub fn unread(&self) -> bool { self.incoming().frame_pending() }
 
+    // Admission hint only. send() validates credit again at publication.
+    pub fn has_send_credit(&self) -> bool {
+        self.own.published.load(Relaxed) == self.peer.acknowledged.load(Acquire)
+    }
+
     pub fn interrupt_read(&self) {
         self.own.interrupted.store((1u64 << 32) | u64::from(self.own.published.load(Acquire)), Release);
     }

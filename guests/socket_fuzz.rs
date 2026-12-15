@@ -1443,6 +1443,52 @@ fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
     assert_eq!(request(service, 0, [abi::READ, dial, 0, 2], &[]), (2, b"OK".to_vec()));
 }
 
+// Withhold one reply while another endpoint completes an independent call.
+// The delayed reply includes handles, so replaying the operation would leak fds.
+fn stalled_reader_does_not_stop_other_callers(service: &mut sockets::Sockets) {
+    if channel::SOCKET_ENDPOINTS < 2 { return; }
+    let client = Endpoint {
+        outbound: Direction::SocketCall,
+        own: &link::SOCKET_CALL[0],
+        peer: &link::SOCKET_RETURN[0],
+    };
+    let prior = 123i64.to_le_bytes();
+    let mut frame = [0; channel::FRAME_CAPACITY];
+    let mut reply = [0; 16];
+    let mut call = [0; abi::HEADER];
+    call[..8].copy_from_slice(&abi::PIPE2.to_le_bytes());
+    assert!(link::Link::socket_reply(0, &prior));
+    assert!(client.send(&call));
+    service.poll(&mut frame);
+    assert_eq!(request(service, 1, [abi::CLOSE, 99999, 0, 0], &[]).0, -9);
+    assert!(!client.has_send_credit(), "leave the next call queued until reply space is available");
+    assert_eq!(client.receive(&mut reply), Received::Message(8));
+    assert_eq!(reply[..8], prior);
+    service.poll(&mut frame);
+    assert_eq!(client.receive(&mut reply), Received::Message(16));
+    assert_eq!(reply[..8], [0; 8]);
+    let reader = u32::from_le_bytes(reply[8..12].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(reply[12..16].try_into().unwrap()) as u64;
+
+    // Simulate loss of credit after admission. Reading the pipe commits
+    // once. Delivery of the saved byte must not require a second write.
+    let read = [abi::READ, reader, 0, 1].map(u64::to_le_bytes);
+    assert!(client.send(read.as_flattened()));
+    service.poll(&mut frame);
+    assert!(client.has_send_credit());
+    assert!(link::Link::socket_reply(0, &prior));
+    assert_eq!(request(service, 1, [abi::WRITE, writer, 0, 1], b"x").0, 1);
+    service.poll(&mut frame);
+    assert_eq!(request(service, 1, [abi::CLOSE, writer, 0, 0], &[]).0, 0);
+    assert_eq!(client.receive(&mut reply), Received::Message(8));
+    assert_eq!(reply[..8], prior);
+    service.poll(&mut frame);
+    assert_eq!(client.receive(&mut reply), Received::Message(9));
+    assert_eq!(reply[..8], 1i64.to_le_bytes());
+    assert_eq!(reply[8], b'x');
+    assert_eq!(request(service, 0, [abi::CLOSE, reader, 0, 0], &[]).0, 0);
+}
+
 // Keep sockets and TCP state between inputs. Cross the same bounded IPC pages
 // as a Linux process, then consume replies from the real kernel poll loop.
 #[test]
@@ -1464,6 +1510,7 @@ fn socket_packets_and_ethernet_frames() {
     let mut reply = [0; 8 + abi::LIMIT];
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &link::SOCKET_CALL { page.file_table.store(0, Relaxed); }
+    stalled_reader_does_not_stop_other_callers(&mut service);
     if events::PRIVATE_INET && net::STREAM_PEER.is_some() && !net::SHARED_LOOPBACK
         && link::channel::local_stream::Lane::COUNT >= 3 {
         use abi::*;
