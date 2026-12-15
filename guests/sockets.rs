@@ -798,6 +798,10 @@ impl<'a> Sockets<'a> {
                 stream.outgoing = false;
                 stream.client = None;
                 if connected { if let Some(n) = stream.tcp.stream_close(out) { return Some(n); } }
+            } else if let Native::Connected(link) = stream.native {
+                if stream.incoming.refill(&link.stream()) {
+                    self.notified.fill(true);
+                }
             } else if let Native::Connecting(grant) = stream.native {
                 // Only the accepting end can publish the new generation.
                 // A pending descriptor never owns the old ring.
@@ -2147,7 +2151,7 @@ impl<'a> Sockets<'a> {
                     let max = (c as usize).min(LIMIT);
                     socket.incoming.read(&stream, &mut self.reply[8..8+max], b & MSG_PEEK != 0)
                 } else {
-                    socket.incoming.write(&stream, body)
+                    stream.write(body)
                 };
                 match result {
                     Ok(n) => {

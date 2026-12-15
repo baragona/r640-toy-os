@@ -1,26 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-use super::local_stream::{Stream, StreamError};
+use super::{SOCKET_PAYLOAD, local_stream::{Stream, StreamError}};
 
 // Each socket owns this storage privately. A blocked writer can make room
-// for a peer's last record without discarding bytes the application expects.
+// for one full peer RPC, even when the shared lane holds only a fraction
+// of it. Preserve the prefix across retries until the application reads.
 pub struct ReadAhead {
-    bytes: [u8; 128],
+    bytes: [u8; SOCKET_PAYLOAD],
     len: usize,
 }
 
 impl ReadAhead {
-    pub const fn new() -> Self { Self { bytes: [0;128], len: 0 } }
-    pub fn write(&mut self, stream: &Stream<'_>, data: &[u8]) -> Result<usize, StreamError> {
-        let result = stream.write(data);
-        if self.len == 0 && matches!(result, Err(StreamError::WouldBlock)) {
-            match stream.read(&mut self.bytes, false) {
-                Ok(n) => self.len = n,
-                Err(StreamError::WouldBlock) => (),
-                Err(e) => return Err(e),
-            }
-        }
-        result
+    pub const fn new() -> Self { Self { bytes: [0; SOCKET_PAYLOAD], len: 0 } }
+    // The peer may still be blocked after our last write completes. Move
+    // full lanes into the socket buffer even when the owner is off CPU.
+    pub fn refill(&mut self, stream: &Stream<'_>) -> bool {
+        if self.len == self.bytes.len() || !stream.incoming_full() { return false; }
+        let Ok(n) = stream.read(&mut self.bytes[self.len..], false) else { return false; };
+        self.len += n;
+        n != 0
     }
 
     pub fn readiness(&self, stream: &Stream<'_>) -> u32 {
@@ -60,12 +58,13 @@ fn concurrent_writers_can_finish_records_on_every_lane() {
         while x.write(&[1;128]).is_ok() {
             assert_eq!(y.write(&[2;128]), Ok(128));
         }
-        assert!(matches!(left.write(&x, &[3;92]), Err(StreamError::WouldBlock)));
+        assert!(matches!(x.write(&[3;92]), Err(StreamError::WouldBlock)));
+        assert!(left.refill(&x));
         assert_ne!(left.readiness(&x) & 1, 0);
-        assert_eq!(right.write(&y, &[4;111]), Ok(111));
+        assert_eq!(y.write(&[4;111]), Ok(111));
         assert_eq!(right.read(&y, &mut block, false), Ok(128));
         assert_eq!(block, [1;128]);
-        assert_eq!(left.write(&x, &[3;92]), Ok(92));
+        assert_eq!(x.write(&[3;92]), Ok(92));
         assert_eq!(left.read(&x, &mut block[..17], true), Ok(17));
         assert_eq!(left.read(&x, &mut block[..45], false), Ok(45));
         assert_eq!(left.read(&x, &mut block[45..], false), Ok(83));
@@ -85,12 +84,58 @@ fn region_close_discards_pending_bytes_before_reuse() {
     assert!(y.accept());
     let mut pending = ReadAhead::new();
     while x.write(&[0;128]).is_ok() {}
-    assert_eq!(y.write(b"before"), Ok(6));
-    assert!(matches!(pending.write(&x, b"x"), Err(StreamError::WouldBlock)));
-    assert_eq!(pending.len, 6);
+    while y.write(&[1;128]).is_ok() {}
+    assert!(matches!(x.write(b"x"), Err(StreamError::WouldBlock)));
+    assert!(pending.refill(&x));
+    assert!(pending.len > 0);
     control.depart(1);
     let mut out = [0;6];
     assert_eq!(pending.read(&x, &mut out, true), Ok(0));
     assert_eq!(pending.len, 0);
     assert_eq!(out, [0;6]);
+}
+
+#[test]
+fn simultaneous_full_rpc_writes_finish_before_either_application_reads() {
+    use super::{Page, local_stream::Lane};
+    for lane in Lane::all() {
+        let (a, b) = (Page::empty(), Page::empty());
+        let x = Stream::on(&a, &b, lane);
+        let y = Stream::on(&b, &a, lane);
+        y.set_listening(true);
+        x.connect().unwrap();
+        assert!(y.accept());
+        let mut left = ReadAhead::new();
+        let mut right = ReadAhead::new();
+        let data: [u8; SOCKET_PAYLOAD] = core::array::from_fn(|i| i as u8);
+        let mut reverse = data;
+        reverse.reverse();
+        let (mut sent, mut returned) = (0, 0);
+        for _ in 0..=data.len() {
+            for (stream, bytes, pos) in [
+                (&x, &data, &mut sent),
+                (&y, &reverse, &mut returned),
+            ] {
+                match stream.write(&bytes[*pos..]) {
+                    Ok(n) => *pos += n,
+                    Err(StreamError::WouldBlock) => (),
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            left.refill(&x);
+            right.refill(&y);
+            if sent == data.len() && returned == data.len() { break; }
+        }
+        assert_eq!((sent, returned), (data.len(), data.len()));
+        for (mut buffer, stream, expected) in [(left, x, reverse), (right, y, data)] {
+            let mut dst = [0; SOCKET_PAYLOAD];
+            let mut pos = 0;
+            while pos < dst.len() {
+                let n = buffer.read(&stream, &mut dst[pos..], false).unwrap();
+                assert!(n > 0);
+                pos += n;
+            }
+            assert_eq!(dst, expected);
+        }
+    }
 }

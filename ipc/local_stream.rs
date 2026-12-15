@@ -173,6 +173,10 @@ impl<'a> Stream<'a> {
         Consumer { bytes: self.peer.payload, head: self.peer.published, cursor: self.own.acknowledged }
     }
 
+    pub(super) fn incoming_full(&self) -> bool {
+        self.incoming().available() == Ok(self.peer.payload.len())
+    }
+
     /// Linux poll/epoll event bits for a connected stream. A peer's
     /// half-close wakes readers even after the final bytes have been drained.
     pub fn readiness(&self) -> u32 {
