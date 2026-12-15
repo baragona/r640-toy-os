@@ -22,14 +22,20 @@ pub const CORE_THREADS: usize = match option_env!("LINUX_CORE_THREADS") {
     Some(n) => match n.as_bytes() { b"1" => 1, b"15" => 15, b"16" => 16, b"17" => 17, _ => panic!("unsupported Passenger core thread count") },
 };
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD && EXEC_THREADS == 6);
-// The NIC needs 17 contiguous pages below the manager grant window.
-// Keep the original alignment where it fits, otherwise use the last
-// page-aligned position. The linker consumes this same address.
-const LAST_DMA_BASE: usize = 0x1c0000 - 17 * 4096;
+// Prefer space below the grant window. In large images the NIC uses
+// its own private pages above the grants, where the service maps its
+// separate package index. Neither VM maps the other's backing.
+const GRANT_START: usize = 0x1c0000;
+pub const DMA_BYTES: usize = 17 * 4096;
+const LAST_DMA_BASE: usize = GRANT_START - DMA_BYTES;
+const MAILBOX_FLOOR: usize = 0x125000;
 const fn dma_base(end: usize) -> usize {
     if end <= 0x180000 { return 0x180000; }
     if end < 0x1a0000 || CORE_THREADS > 1 { return end.next_multiple_of(0x10000); }
-    assert!(end + 4096 <= LAST_DMA_BASE);
+    if end + 4096 > LAST_DMA_BASE {
+        assert!(end + 4096 <= GRANT_START);
+        return KERNEL_INDEX_BASE;
+    }
     LAST_DMA_BASE
 }
 const fn mailbox_base(bytes: usize) -> usize {
@@ -39,11 +45,11 @@ const fn mailbox_base(bytes: usize) -> usize {
     if before_dma >= 0x130000 { return before_dma; }
     // Expanded private images leave the usual database area to IPC.
     if bytes > 0x19f000 - 0x130000 {
-        let start = LAST_DMA_BASE - 4096 - bytes;
-        // Each endpoint adds two pages. Reserve up to one full mask of
-        // endpoints plus the fixed protocol pages and three region controls.
-        // The linker checks the actual private image against this base.
-        assert!(start >= 0x125000);
+        let limit = if MAILBOX_FLOOR + bytes + 4096 <= LAST_DMA_BASE {
+            LAST_DMA_BASE
+        } else { GRANT_START };
+        let start = limit - 4096 - bytes;
+        assert!(start >= MAILBOX_FLOOR);
         return start;
     }
     let start = 0x130000;
@@ -252,9 +258,9 @@ const _: () = assert!(PEER_MAILBOX_HANDLE <= 256 && REPLY_END <= 1 << 24);
 // The first four replies already have handles 16..20.
 pub const REPLY_END: usize = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
 pub const SOCKET_ENDPOINTS: usize = maximum(&[PRIMARY_ENDPOINTS, PEER_ENDPOINTS, endpoints(SECOND_ENDPOINTS, SECOND_CHILDREN), endpoints(FOURTH_ENDPOINTS, FOURTH_CHILDREN)]);
-const _: () = assert!(SOCKET_ENDPOINTS <= u64::BITS as usize);
+const _: () = assert!(SOCKET_ENDPOINTS <= u8::MAX as usize);
 pub const DMA_BASE: usize = dma_base(MAILBOX_END);
-pub const TEMP_BLOCK_BASE: usize = if DMA_BASE > 0x180000 { TEST_REPORT + 4096 } else { 0x180000 };
+pub const TEMP_BLOCK_BASE: usize = if DMA_BASE == KERNEL_INDEX_BASE { 0x1e0000 } else if DMA_BASE > 0x180000 { TEST_REPORT + 4096 } else { 0x180000 };
 pub const fn core_thread_mailbox(slot: usize) -> usize {
     assert!(slot < CORE_THREADS);
     if slot == 0 { THREAD_SLOTS - 1 } else { EXEC_ENDPOINTS + slot - 1 }
@@ -520,6 +526,28 @@ fn private_mailboxes_leave_space_for_report_and_dma() {
 }
 
 #[test]
+fn expanded_mailboxes_never_cover_grants_or_the_driver_stack() {
+    if CORE_THREADS > 1 { return; }
+    for controls in 0..=3 {
+        let pages = (GRANT_START - MAILBOX_FLOOR) / 4096;
+        for endpoints in 65..=(pages - controls - 7) / 2 {
+            let bytes = (6 + 2 * endpoints + controls) * 4096;
+            let base = mailbox_base(bytes);
+            let report = base + bytes;
+            assert!(base >= MAILBOX_FLOOR && report + 4096 <= GRANT_START);
+            let dma = dma_base(report);
+            if MAILBOX_FLOOR + bytes + 4096 <= LAST_DMA_BASE {
+                assert_eq!(dma, LAST_DMA_BASE);
+                assert_eq!(report + 4096, dma);
+            } else {
+                assert_eq!(dma, KERNEL_INDEX_BASE);
+            }
+            assert!(dma + DMA_BYTES <= (2 << 20) - 32 * 1024);
+        }
+    }
+}
+
+#[test]
 fn primary_socket_grant_stops_at_the_first_sibling_mailbox() {
     assert_eq!(primary_socket_capacity(&[Role::App, Role::Linux]), THREAD_SLOTS);
     assert_eq!(primary_socket_capacity(&[Role::Shell, Role::Linux]), THREAD_SLOTS - 1);
@@ -547,7 +575,7 @@ fn exec_thread_mailboxes_fit_the_image_and_do_not_overlap_other_processes() {
     for worker in 0..BANK_WORKERS {
         assert!(!core::mem::replace(&mut used[worker_mailbox(worker)], true));
         assert!(!core::mem::replace(&mut tables[worker_table(worker)], true));
-        assert_eq!(THREAD_POOL_MASK & (1 << worker_mailbox(worker)), 0);
+        assert_eq!(THREAD_POOL_MASK.checked_shr(worker_mailbox(worker) as u32).unwrap_or(0) & 1, 0);
     }
     for worker in 0..WORKER_VMS {
         let slot = worker_mailbox(local_worker(worker));
@@ -1170,7 +1198,7 @@ fn leased_peer_mailboxes_exclude_all_process_leaders() {
     if !PEER_FORK { return; }
     assert_eq!(THREAD_POOL_MASK.count_ones() as usize, THREAD_POOL_LIMIT);
     for leader in core::iter::once(0).chain((0..BANK_WORKERS).map(worker_mailbox)) {
-        assert_eq!(THREAD_POOL_MASK & (1 << leader), 0);
+        assert_eq!(THREAD_POOL_MASK.checked_shr(leader as u32).unwrap_or(0) & 1, 0);
     }
     for slot in 1..=THREAD_POOL_LIMIT {
         assert!(slot < PEER_THREAD_SLOTS);

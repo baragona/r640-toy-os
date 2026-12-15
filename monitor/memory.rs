@@ -1820,7 +1820,7 @@ impl Ept {
                     && end <= super::channel::TEMP_BLOCK_BASE + 0x20000 && matches!(perms, Perms::Write);
                 let kernel_files = role == Role::Kernel && addr == KERNEL_FILE_STORAGE && size == 0
                     && end <= super::resource_manager_calls::PAGE_WINDOW && matches!(perms, Perms::Write);
-                if addr == DMA && role == Role::Nic && end <= 0x1c0000 && size == 0 && perms as u64 == 3 {
+                if addr == DMA && role == Role::Nic && end <= DMA + super::channel::DMA_BYTES && size == 0 && perms as u64 == 3 {
                     dma_len = mem;
                 } else if role == Role::Kernel && LARGE_KERNEL_STACK
                     && addr == super::channel::KERNEL_INDEX_BASE && end <= STACK_TOP

@@ -33,8 +33,8 @@ SECTIONS {
            WEB_REQUEST == ipc_base + 4 * 4096 && WEB_RESPONSE == ipc_base + 5 * 4096 && SOCKET_CALL == ipc_base + 6 * 4096 && SOCKET_RETURN == SOCKET_CALL + socket_endpoints * 4096 && SIZEOF(.ipc) == (6 + 2 * socket_endpoints) * 4096, "IPC page layout mismatch")
     .regions (NOLOAD) : { KEEP(*(.regions)) } :NONE
     ASSERT(. <= report_base && . <= dma_base, "region controls overlap report or DMA")
-    ASSERT(dma_base % 4096 == 0 && dma_base + 0x11000 <= 0x1c0000, "invalid DMA window")
-    blocks_base = dma_base > 0x180000 ? report_base + 4096 : 0x180000;
+    ASSERT(dma_base % 4096 == 0 && (dma_base + 0x11000 <= 0x1c0000 || dma_base == 0x1c4000), "invalid DMA window")
+    blocks_base = dma_base == 0x1c4000 ? 0x1e0000 : (dma_base > 0x180000 ? report_base + 4096 : 0x180000);
     ASSERT(ipc_base + SIZEOF(.ipc) <= dma_base, "IPC overlaps DMA")
     . = dma_base;
     .dma (NOLOAD) : { *(.dma.rx_ring) rx_ring_end = .; *(.dma.tx_ring) tx_ring_end = .;
@@ -42,10 +42,10 @@ SECTIONS {
         tx_start = .; *(.dma.tx)
         . = ALIGN(4096); } :dma
     ASSERT(SIZEOF(.dma) == 0 || (rx_ring_end == dma_base + 0x100 && tx_ring_end == dma_base + 0x200 && rx_start == dma_base + 0x1000 && tx_start == dma_base + 0x9000 && . == dma_base + 0x11000), "unexpected I350 DMA layout")
-    ASSERT(. <= 0x1c0000, "DMA pool overlaps guest stack")
+    ASSERT(. <= 0x1f8000, "DMA pool overlaps guest stack")
     .temporary_blocks blocks_base (NOLOAD) : { *(.temporary_blocks) } :blocks
     ASSERT(SIZEOF(.temporary_blocks) <= 0x20000, "temporary storage overlaps database storage")
-    ASSERT(SIZEOF(.temporary_blocks) == 0 || blocks_base + SIZEOF(.temporary_blocks) <= 0x1c0000, "temporary blocks overlap grant window")
+    ASSERT(SIZEOF(.temporary_blocks) == 0 || blocks_base + SIZEOF(.temporary_blocks) <= 0x1c0000 || blocks_base == 0x1e0000, "temporary blocks overlap grant window")
     .kernel_files 0x1a0000 (NOLOAD) : { *(.kernel_files) } :files
     ASSERT(SIZEOF(.kernel_files) == 0 || report_base + 4096 <= 0x1a0000 || report_base >= 0x1c0000, "kernel files overlap IPC")
     ASSERT(SIZEOF(.kernel_files) <= 0x20000, "kernel files overlap grant window")

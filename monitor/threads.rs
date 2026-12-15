@@ -1440,7 +1440,7 @@ fn worker_banks_lease_the_same_local_slots_independently() {
             let slot = channel::worker_mailbox(local);
             assert_eq!(memory::PRIMARY_MAILBOXES.reply_slot(slot), Some(slot));
             assert_eq!(memory::PEER_MAILBOXES.reply_slot(slot), None);
-            assert_eq!(channel::PRIMARY_HELPER_MASK & (1 << slot), 0);
+            assert_eq!(channel::PRIMARY_HELPER_MASK.checked_shr(slot as u32).unwrap_or(0) & 1, 0);
         }
         for i in 0..channel::PRIMARY_HELPERS {
             let lease = pool.acquire().unwrap();
