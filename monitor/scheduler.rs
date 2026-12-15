@@ -626,10 +626,6 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 }
             }
             let migrates = affinity(id).count_ones() > 1;
-            if migrates || cpu.needs_attach {
-                cpu.attach(hw)?;
-                cpu.needs_attach = false;
-            }
             cpu.set_quantum(QUANTA[vm_index(id)].load(core::sync::atomic::Ordering::Acquire));
             let peer = ROLES[vm_index(id)] == Role::PeerProcess;
             let second = ROLES[vm_index(id)] == Role::SecondProcess;
@@ -702,9 +698,8 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                         thread.init(hw, pointer, Some(slot), vmx::Entry::User(RAM[vm].start(ROLES[vm])), QUANTA[vm].load(Relaxed))?;
                         thread.generation = 0;
                     }
-                    thread.attach(hw)?;
                     thread.set_quantum(QUANTA[vm].load(Relaxed));
-                    let result = step(thread, id, (slot, tid), device, previous, core, &mut ept_seen[vm]);
+                    let result = step(hw, thread, id, (slot, tid), device, previous, core, &mut ept_seen[vm]);
                     thread.detach()?;
                     if !thread.alive { cpu.alive = false; }
                     result
@@ -712,7 +707,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             } else if lane != 0 && matches!(ROLES[vm_index(id)], Role::Worker(_)) {
                 Some(())
             } else {
-                step(cpu, id, (lane, None), device, previous, core, &mut ept_seen[vm_index(id)])
+                step(hw, cpu, id, (lane, None), device, previous, core, &mut ept_seen[vm_index(id)])
             };
             if result.is_some() {
                 let vm = vm_index(id);
@@ -733,7 +728,6 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                         memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64)), QUANTA[vm].load(Relaxed))?;
                     cpu.regs.gpr[5] = RAM[vm].shim_context(0) as u64;
                     cpu.generation = pid;
-                    cpu.needs_attach = true;
                 }
             }
             if ROLES[vm_index(id)] == Role::ExecChild && (!cpu.alive || result.is_none()) {
@@ -755,7 +749,6 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                         vmx::Entry::Supervisor((memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64)), quantum)?;
                     cpu.regs.gpr[5] = RAM[id].shim_context(0) as u64;
                     cpu.generation = 1;
-                    cpu.needs_attach = true;
                     SUBPROCESS_EXECUTABLE.store(usize::MAX, Relaxed);
                     let endpoint = Role::ExecChild.primary_socket_slot()?;
                     RECOVERY_THREADS.wait(|g| {
@@ -823,7 +816,6 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     (memory::SHIM_ENTRY as u64, memory::SHIM_STACK_TOP as u64)), QUANTA[id].load(Relaxed))?;
                 cpu.regs.gpr[5] = RAM[id].shim_context(0) as u64;
                 cpu.generation = pid;
-                cpu.needs_attach = true;
                 EXIT_CODES[id].store(u32::MAX, Relaxed);
                 THREADS.wait(|group| publish_thread_contexts(group));
             }
@@ -956,7 +948,7 @@ impl Manager {
     // core and run() selects it again after other vCPUs have used the CPU.
     fn step(&mut self, hw: &vmx::Hardware, changed: bool, nic: &mut NicSlot) -> Option<()> {
         use super::resource_manager_calls::*;
-        match self.cpu.run(changed)? {
+        match self.cpu.run(hw, changed)? {
             (52, true) => return Some(()),
             (10, true) => (),
             (reason, true) if matches!(reason, interrupt::EXCEPTION_OR_NMI | interrupt::EXTERNAL) => {
@@ -1333,7 +1325,6 @@ fn init_vcpu(hw: &vmx::Hardware, i: usize, id: usize, pointer: u64, quantum: u32
         } else {
             0
         };
-        cpu.needs_attach = affinity(id) != 1;
         if affinity(id) != 1 {
             cpu.detach()?;
         }
@@ -1417,6 +1408,7 @@ static RUN_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64:
 fn elapsed_ms() -> Option<u64> { let (s,n) = crate::ticks::clock(1)?; Some(s*1000+n/1_000_000) }
 
 fn step(
+    hw: &vmx::Hardware,
     cpu: &mut vmx::Cpu,
     id: usize,
     context: (usize, Option<u32>),
@@ -1531,7 +1523,7 @@ fn step(
         *ept_seen = current;
     }
     let guest_start = role.linux_abi().then(crate::ticks::read);
-    let (reason, ring3) = cpu.run(changed_vm)?;
+    let (reason, ring3) = cpu.run(hw, changed_vm)?;
     let guest_ticks = guest_start.and_then(|start| {
         let elapsed = crate::ticks::read().saturating_sub(start);
         threads.wait(|group| group.charge_guest(slot, cpu.generation, elapsed))
@@ -2034,7 +2026,9 @@ fn step(
                 }
                 if let Some(ret) = group.call(ram, &mut cpu.regs) {
                     cpu.regs.gpr[0] = ret;
-                    if matches!(nr, 202 | 60) {
+                    // WAIT returns zero when queued. Only a positive WAKE
+                    // result changed another slot. Exit may clear a child TID.
+                    if nr == 60 || (nr == 202 && (ret as i64) > 0) {
                         if shell { wake_finished_futex(group, id); }
                         else {
                             for peer in LINUX_ID..WORKER_QUEUE_BASE { wake_finished_futex(group, peer); }

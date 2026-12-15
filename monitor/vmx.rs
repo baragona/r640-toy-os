@@ -187,7 +187,6 @@ pub struct Cpu {
     pub regs: Registers,
     pub generation: u32,
     pub spin_reply: Option<usize>,
-    pub needs_attach: bool,
     quantum: u32,
     vmcs: Table,
     launched: bool,
@@ -199,7 +198,6 @@ impl Cpu {
             regs: Registers::new(),
             generation: 0,
             spin_reply: None,
-            needs_attach: false,
             quantum: 0,
             vmcs: Table::empty(),
             launched: false,
@@ -222,8 +220,11 @@ impl Cpu {
 
     }
     pub fn set_quantum(&mut self, ticks: u32) { self.quantum = ticks; }
-    pub fn run(&mut self, changed_vm: bool) -> Option<(u64, bool)> {
+    pub fn run(&mut self, hw: &Hardware, changed_vm: bool) -> Option<(u64, bool)> {
         self.select()?;
+        // VMCLEAR is mandatory before migration and resets launched. Only a
+        // VMLAUNCH needs core-local host fields. A blocked turn never gets here.
+        if !self.launched { self.load_host_state(hw)?; }
         vmcs::reload_timer(self.quantum)?;
         // SWAPGS accesses an MSR outside the VMCS. No guest inherits another
         // domain's alternate GS base. The monitor itself never uses SWAPGS.
@@ -232,7 +233,7 @@ impl Cpu {
             write_msr(MsrWrite::PredictorBarrier); // IA32_PRED_CMD.IBPB
             write_msr(MsrWrite::FlushL1d); // IA32_FLUSH_CMD.L1D_FLUSH also clears MDS buffers
         }
-        // SAFETY: select installed this exclusively held VMCS, attach wrote its host
+        // SAFETY: select installed this exclusively held VMCS, load_host_state wrote its host
         // state on this CPU, and switch.S uses the offsets of this aligned Registers.
         if unsafe { run_vcpu(&mut self.regs, u32::from(self.launched)) } != 0 {
             return None;
@@ -253,8 +254,7 @@ mod vmcs {
 
     }
     impl Cpu {
-        pub fn attach(&mut self, hw: &Hardware) -> Option<()> {
-            self.select()?;
+        pub(super) fn load_host_state(&self, hw: &Hardware) -> Option<()> {
             for (field, value) in [
                 (HOST_CR0, cr0()),
                 (HOST_CR3, cr3()),
@@ -346,20 +346,12 @@ mod vmcs {
                 (GUEST_DEBUGCTL, 0),
                 (GUEST_PERF_GLOBAL_CTRL, 0),
                 (GUEST_PAT, 0x0007_0406_0007_0406), // architectural reset PAT
-                (HOST_PAT, msr(MsrRead::Pat)),
                 (HOST_PERF_GLOBAL_CTRL, 0), // monitor uses no performance counters
                 (GUEST_EFER, hw.efer & !1),
-                (HOST_EFER, hw.efer),
                 (CR0_MASK, u64::MAX),
                 (CR4_MASK, u64::MAX),
-                (HOST_CR0, cr0()),
-                (HOST_CR3, cr3()),
-                (HOST_CR4, cr4()),
                 (HOST_FS_BASE, 0),
                 (HOST_GS_BASE, 0),
-                (HOST_TR_BASE, hw.tr),
-                (HOST_GDTR_BASE, hw.gdt),
-                (HOST_IDTR_BASE, hw.idt),
                 (HOST_ES, 16),
                 (HOST_CS, 8),
                 (HOST_SS, 16),
