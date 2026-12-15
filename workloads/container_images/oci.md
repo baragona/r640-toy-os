@@ -76,8 +76,9 @@ docker buildx build --build-context linux-payload="$stage/payload" \
 For a writable directory in the primary container, set
 `WORKLOAD_TMPFS_PATH=/data`. Its metadata shares the service stack.
 `WORKLOAD_TMPFS_SLOTS` sets the base file count from 32 to 192 (default 192).
-Large-stack builds double that count. The directory limit is half the base
-count. Set the separate data quota with `WORKLOAD_TMPFS_MIB`.
+Large-stack builds double that count. The directory limit defaults to half
+the base count. Set `WORKLOAD_TMPFS_DIRS` to reserve 16 to 512 directory
+slots, including the mount point. Set the separate data quota with `WORKLOAD_TMPFS_MIB`.
 
 This is build-time import. The guest sees a read-only package with flattened
 links and one identity. OCI User, device nodes, volumes and runtime hooks
