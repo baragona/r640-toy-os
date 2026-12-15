@@ -522,7 +522,7 @@ pub struct Files {
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
     handles: Tables<u16, HANDLE_SLOTS>,
     descriptions: [Option<Open>; DESCRIPTIONS],
-    queued: [u16; DESCRIPTIONS],
+    references: [usize; DESCRIPTIONS],
     process: usize,
     pipes: [named_pipe::NamedPipe; NAMED_PIPES],
     temporary: [temporary_file::TemporaryFile; TEMP_FILES],
@@ -601,7 +601,7 @@ impl Files {
             temporary_directories: directories,
             handles: [[None; HANDLE_SLOTS]; PROCESS_TABLES],
             descriptions: [None; DESCRIPTIONS],
-            queued: [0; DESCRIPTIONS],
+            references: [0; DESCRIPTIONS],
             process: 0,
             blocks: temporary_file::Blocks::new(storage.blocks),
             databases: storage.databases,
@@ -621,8 +621,11 @@ impl Files {
     pub fn inherit(&mut self, fork: Fork) {
         let child = fork.child();
         self.release_process_locks(child);
+        self.clear_handles(child);
         fork.copy(&mut self.handles);
-        self.release_unused_descriptions();
+        for slot in self.handles[child].iter().flatten() {
+            self.references[usize::from(slot.description)] += 1;
+        }
         self.reclaim_unlinked();
         fork.copy(&mut self.masks);
         fork.copy(&mut self.directories);
@@ -801,6 +804,7 @@ impl Files {
         self.descriptions.iter().position(Option::is_none).map(|i| i as u16)
     }
     fn install(&mut self, fd: u64, open: Open, flags: u64) {
+        self.references[usize::from(open.description)] = 1;
         self.descriptions[usize::from(open.description)] = Some(open);
         self.handles[self.process][Self::index(fd)] = Some(Slot {
             description: open.description, cloexec: flags & 0x80000 != 0,
@@ -809,13 +813,18 @@ impl Files {
     fn position(&mut self, description: u16, pos: usize) {
         if let Some(h) = &mut self.descriptions[usize::from(description)] { h.pos = pos; }
     }
-    fn release_unused_descriptions(&mut self) {
-        let mut live = self.queued.map(|count| count != 0);
-        for fd in self.handles.iter().flatten().flatten() {
-            live[usize::from(fd.description)] = true;
-        }
-        for (slot, used) in self.descriptions.iter_mut().zip(live) {
-            if !used { *slot = None; }
+    // Each installed descriptor and each queued right owns one reference.
+    // Closing a file touches only its description, even with many processes.
+    fn release_reference(&mut self, id: u16) {
+        let i = usize::from(id);
+        self.references[i] -= 1;
+        if self.references[i] == 0 { self.descriptions[i] = None; }
+    }
+    fn clear_handles(&mut self, process: usize) {
+        for i in 0..HANDLE_SLOTS {
+            if let Some(slot) = self.handles[process][i].take() {
+                self.release_reference(slot.description);
+            }
         }
     }
     // /var/run aliases /run in the workload image. Keep its files distinct from /tmp.
@@ -1098,19 +1107,18 @@ impl Files {
     }
     pub fn hold_file(&mut self, fd: u64) -> Option<u16> {
         let id = self.descriptor(fd)?.description;
-        let count = &mut self.queued[usize::from(id)];
+        let count = &mut self.references[usize::from(id)];
         *count = count.checked_add(1)?;
         Some(id)
     }
     pub fn install_file(&mut self, id: u16, cloexec: bool) -> Option<u64> {
         let fd = self.available_fd(FILE_FD, false)?;
         self.handles[self.process][Self::index(fd)] = Some(Slot { description: id, cloexec });
-        self.queued[usize::from(id)] -= 1;
+        // Transfer the queued reference to the receiver.
         Some(fd)
     }
     pub fn drop_file(&mut self, id: u16) {
-        self.queued[usize::from(id)] -= 1;
-        self.release_unused_descriptions();
+        self.release_reference(id);
         self.reclaim_unlinked();
     }
 
@@ -1120,6 +1128,7 @@ impl Files {
         if source != destination {
             self.close(destination);
             open.cloexec = cloexec;
+            self.references[usize::from(open.description)] += 1;
             self.handles[self.process][Self::index(destination)] = Some(open);
         }
         Some(destination as i64)
@@ -1130,9 +1139,7 @@ impl Files {
         };
         let index = usize::from(entry.description);
         let Some(handle) = self.descriptions[index] else { return -9; };
-        if self.queued[index] == 0 && !self.handles.iter().flatten().flatten().any(|h| h.description == entry.description) {
-            self.descriptions[index] = None;
-        }
+        self.release_reference(entry.description);
         if let Node::Temporary(index) = handle.node {
             let file = &mut self.temporary[index];
             Self::release_locks(self.process, &mut file.readers, &mut file.writers);
@@ -1490,8 +1497,7 @@ impl Files {
         self.close_descriptors(Close::OnExec);
     }
     pub fn drop_process_files(&mut self) {
-        self.handles[self.process].fill(None);
-        self.release_unused_descriptions();
+        self.clear_handles(self.process);
         self.reclaim_unlinked();
         self.release_process_locks(self.process);
     }
@@ -1556,6 +1562,7 @@ impl Files {
         if minimum >= HIGH_FILE_FDS.end { return -22; }
         let Some(dest) = self.available_fd(minimum, HIGH_FILE_FDS.contains(&fd)) else { return -24; };
         open.cloexec = cloexec;
+        self.references[usize::from(open.description)] += 1;
         self.handles[self.process][Self::index(dest)] = Some(open);
         dest as i64
     }
@@ -3179,4 +3186,32 @@ fn packed_paths_preserve_byte_boundaries_and_sizes() {
     assert_eq!(TAIL.file(1), Some(("/z", u32::MAX as u64)));
     assert_eq!(TAIL.file(2), None);
     assert_eq!(IndexPart::EMPTY.file(0), None);
+}
+
+#[test]
+fn queued_and_inherited_file_references_survive_table_replacement() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = Files::new();
+    let fd = files.create_temp(u64::from(AT_FDCWD), b"/tmp/shared", 0xc2, 0o600).unwrap() as u64;
+    let id = files.hold_file(fd).unwrap();
+    let i = usize::from(id);
+    assert!(files.duplicate(fd, FILE_FD, true) >= 0);
+    assert_eq!(files.redirect_low(fd, 1, false), Some(1));
+    let fork = Fork::new(0, 1).unwrap();
+    files.inherit(fork);
+    files.inherit(fork);
+    assert_eq!(files.references[i], 7);
+    files.drop_process_files();
+    files.select_process(1).unwrap();
+    files.close_on_exec();
+    assert_eq!(files.references[i], 3);
+    files.drop_process_files();
+    assert_eq!(files.references[i], 1);
+    let received = files.install_file(id, false).unwrap();
+    assert_eq!(files.hold_file(received), Some(id));
+    assert_eq!(files.close(received), 0);
+    assert!(files.descriptions[i].is_some());
+    files.drop_file(id);
+    assert!(files.descriptions[i].is_none());
+    assert_eq!(files.references[i], 0);
 }
