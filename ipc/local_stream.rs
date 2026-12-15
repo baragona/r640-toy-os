@@ -193,7 +193,9 @@ impl<'a> Stream<'a> {
         if available != 0 || eof || read_closed { events |= IN; }
         if eof { events |= RDHUP; }
         if !write_closed && !broken && room != 0 { events |= OUT; }
-        if broken && !write_closed { events |= ERR; }
+        // Final close already wakes both sides through HUP. Reporting ERR
+        // as well makes clients discard a valid response before reading it.
+        if broken && !write_closed && peer & RELEASED == 0 { events |= ERR; }
         if (eof || read_closed) && (write_closed || broken) { events |= HUP; }
         events
     }
@@ -457,6 +459,22 @@ mod tests {
         assert_eq!(b.readiness(), 1 | 8 | 16 | 0x2000);
         second.acknowledged.store(123456, Relaxed);
         assert_eq!(a.readiness(), 8);
+    }
+
+    #[test]
+    fn final_close_reports_eof_without_a_spurious_socket_error() {
+        let (first, second) = (Page::empty(), Page::empty());
+        let server = Stream::new(&first, &second);
+        let client = Stream::new(&second, &first);
+        assert_eq!(server.write(b"ok"), Ok(2));
+        server.release();
+        let mut buf = [0; 2];
+        assert_eq!(client.readiness(), 1 | 16 | 0x2000);
+        assert_eq!(client.read(&mut buf, false), Ok(2));
+        assert_eq!(&buf, b"ok");
+        assert_eq!(client.readiness(), 1 | 16 | 0x2000);
+        assert_eq!(client.read(&mut buf, false), Ok(0));
+        assert_eq!(client.write(b"x"), Err(StreamError::BrokenPipe));
     }
 
     #[test]
