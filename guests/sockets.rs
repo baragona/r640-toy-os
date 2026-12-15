@@ -1534,11 +1534,11 @@ impl<'a> Sockets<'a> {
                 } else { -111 }
             }
             CONNECT => -22,
-            // In-memory loopback has no network path to probe. Its peer's
+            // In-memory streams have no network path to probe. The peer's
             // descriptor lifetime determines EOF. Leave wire TCP unchanged.
-            SETSOCKOPT if b == SOL_SOCKET && c == SO_KEEPALIVE && self.events.private_port(fd).is_some() => 0,
+            SETSOCKOPT if b == SOL_SOCKET && c == SO_KEEPALIVE && (native || self.events.private_port(fd).is_some()) => 0,
             SETSOCKOPT if b == IPPROTO_TCP && matches!(c, TCP_KEEPIDLE | TCP_KEEPINTVL)
-                && self.events.private_port(fd).is_some() => {
+                && (native || self.events.private_port(fd).is_some()) => {
                 let seconds = i32::from_ne_bytes(body.try_into().ok()?);
                 if (1..=32767).contains(&seconds) { 0 } else { -22 }
             }

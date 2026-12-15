@@ -776,15 +776,7 @@ fn loopback_upload(service: &mut sockets::Sockets) {
     assert_eq!(waiter.receive(&mut reply), Received::Empty);
     let client = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
     assert_eq!(request(service, 0, [CONNECT, client, 0, 16], &addr).0, 0);
-    for (level, name, value) in [(1, 9, 1i32), (6, 4, 45), (6, 5, 15), (1, 9, 0)] {
-        let option = [SETSOCKOPT, client, level, name];
-        assert_eq!(request(service, 0, option, &value.to_ne_bytes()).0, 0);
-        assert_eq!(request(service, 0, option, &[1]).0, -92);
-    }
-    for seconds in [-1i32, 0, 32768] {
-        assert_eq!(request(service, 0, [SETSOCKOPT, client, 6, 4], &seconds.to_ne_bytes()).0, -22);
-    }
-    assert_eq!(request(service, 0, [SETSOCKOPT, u64::MAX, 1, 9], &1i32.to_ne_bytes()).0, -92);
+    check_keepalive(service, client);
     poll_mailboxes(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), Received::Message(24));
     let accepted = u64::from_le_bytes(reply[..8].try_into().unwrap());
@@ -999,6 +991,19 @@ fn loopback_with_upstreams(service: &mut sockets::Sockets, listener: u64) {
     }
 }
 
+fn check_keepalive(service: &mut sockets::Sockets, fd: u64) {
+    use abi::*;
+    for (level, name, value) in [(1, 9, 1i32), (6, 4, 45), (6, 5, 15), (1, 9, 0)] {
+        let option = [SETSOCKOPT, fd, level, name];
+        assert_eq!(request(service, 0, option, &value.to_ne_bytes()).0, 0);
+        assert_eq!(request(service, 0, option, &[1]).0, -92);
+    }
+    for seconds in [-1i32, 0, 32768] {
+        assert_eq!(request(service, 0, [SETSOCKOPT, fd, 6, 4], &seconds.to_ne_bytes()).0, -22);
+    }
+    assert_eq!(request(service, 0, [SETSOCKOPT, u64::MAX, 1, 9], &1i32.to_ne_bytes()).0, -92);
+}
+
 fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     use abi::*;
     let peer = link::channel::local_stream::Stream::new(&link::RX_PAGE, &link::TX_PAGE);
@@ -1019,6 +1024,7 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     address[2..4].copy_from_slice(&sockets::STREAM_PEER_PORT.to_be_bytes());
     assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
     assert!(peer.accept());
+    check_keepalive(service, fd);
     if net::LOOPBACK_CLIENT {
         let (ret, local) = request(service, 0, [GETSOCKNAME, fd, 0, 0], &[]);
         assert_eq!(ret, 0);
