@@ -469,6 +469,19 @@ impl<'a> Sockets<'a> {
         let fd = STREAM_FDS[index];
         self.files.status_flags(fd).is_none() && self.events.kind(fd) == crate::events::EventKind::Other
     }
+    // Only accept and readiness queries need the listener backlog. Prefer
+    // an established TCP stream before sampling any inter-VM cursors.
+    fn pending_accept(&self) -> Option<(usize, Option<Connection>)> {
+        if self.listener != Listener::Listening { return None; }
+        let slot = |tcp: bool| self.streams[..DIAL_SLOT].iter().enumerate()
+            .position(|(i, s)| s.client.is_none()
+                && (if tcp { s.tcp.stream_id().is_some() } else { s.tcp.reusable() })
+                && self.stream_number_free(i));
+        if let Some(i) = slot(true) { return Some((i, None)); }
+        crate::net::STREAM_PEER?;
+        let link = INBOUND.connections().into_iter().find(|link| link.stream().accept_pending())?;
+        Some((slot(false)?, Some(link)))
+    }
     fn spare_dial(&self) -> Option<usize> {
         // Reserve an accept slot while listening. A provisional socket
         // becoming an outbound stream needs no such reservation.
@@ -893,8 +906,6 @@ impl<'a> Sockets<'a> {
         let body = &p[HEADER..];
         let mut frame = None;
         let mut copied = 0;
-        let incoming_native = crate::net::STREAM_PEER.and_then(|_| INBOUND.connections()
-            .into_iter().find(|link| link.stream().accept_pending()));
         let listener_fd = self.listener_fd;
         let outbound = (self.listener == Listener::Dialing && fd == listener_fd) || (fd == self.streams[DIAL_SLOT].fd && self.streams[DIAL_SLOT].client.is_some());
         let shell = SSH && self.slot == THREAD_SLOTS - 1;
@@ -903,11 +914,6 @@ impl<'a> Sockets<'a> {
         let packages = pool.table(process)?;
         self.files.select_process(process)?;
         self.events.select_process(process)?;
-        let available_slot = |pending: bool| self.streams[..DIAL_SLOT].iter().enumerate()
-            .position(|(i, s)| s.client.is_none()
-                && (if pending { s.tcp.stream_id().is_some() } else { s.tcp.reusable() })
-                && self.stream_number_free(i));
-        let available = available_slot(true).or_else(|| incoming_native.and_then(|_| available_slot(false)));
         // utimensat carries two timespecs followed by an optional pathname.
         let timed_path = nr == UTIMENSAT && b == 1;
         let (times, body) = if timed_path && body.len() >= 32 { body.split_at(32) } else { (&[][..], body) };
@@ -1325,6 +1331,7 @@ impl<'a> Sockets<'a> {
             }
             SELECT if body.len() % 16 != 0 || body.len() > 2 * (FD_SET_BYTES - 8) => -22,
             SELECT => {
+                let accept_ready = self.pending_accept().is_some();
                 let tail = body.len() / 2;
                 let width = (8 + tail).max(SELECT_MIN_BYTES);
                 let mut requested: SelectSets = [[0; FD_SET_BYTES]; 2];
@@ -1354,7 +1361,7 @@ impl<'a> Sockets<'a> {
                             // A full loopback backlog leaves the socket open for a retry.
                             0
                         } else if i == listener_fd && owns_listener && self.listener == Listener::Listening {
-                            u32::from(available.is_some())
+                            u32::from(accept_ready)
                         } else if i == listener_fd && owns_listener && self.listener == Listener::Dialing {
                             self.streams[DIAL_SLOT].readiness()
                         } else if let Some(stream) = self.descriptors[process].stream(&self.streams, i) {
@@ -1390,6 +1397,7 @@ impl<'a> Sockets<'a> {
             }
             POLL if body.len() % POLLFD_BYTES != 0 => -22,
             POLL => {
+                let accept_ready = self.pending_accept().is_some();
                 let count = body.len() / POLLFD_BYTES;
                 let mut hits = 0;
                 for (i, entry) in body.as_chunks::<POLLFD_BYTES>().0.iter().enumerate() {
@@ -1403,7 +1411,7 @@ impl<'a> Sockets<'a> {
                     } else if self.files.status_flags(target as u64).is_some() || packages.lookup(target as u64).is_some() {
                         1 | 4 // Regular file I/O can proceed immediately, including reads at EOF.
                     } else if target as u64 == listener_fd && owns_listener && self.listener == Listener::Listening {
-                        u32::from(available.is_some())
+                        u32::from(accept_ready)
                     } else if target as u64 == listener_fd && owns_listener && self.listener == Listener::Dialing {
                         let tcp = &self.streams[DIAL_SLOT].tcp;
                         if !matches!(self.streams[DIAL_SLOT].native, Native::Inactive) { self.streams[DIAL_SLOT].readiness() }
@@ -1632,13 +1640,14 @@ impl<'a> Sockets<'a> {
             ),
             EPOLL_PWAIT if !(1..=i32::MAX as u64).contains(&b) => -22,
             EPOLL_PWAIT => {
+                let accept_ready = self.pending_accept().is_some();
                 let count = (b as usize).min(LIMIT / EPOLL_EVENT_BYTES);
                 let n = self.events.wait(
                     fd,
                     &mut self.reply[8..8 + count * EPOLL_EVENT_BYTES],
                     |target| {
                         if target == listener_fd && owns_listener {
-                            return if self.listener == Listener::Dialing { self.streams[DIAL_SLOT].readiness() } else { u32::from(available.is_some()) };
+                            return if self.listener == Listener::Dialing { self.streams[DIAL_SLOT].readiness() } else { u32::from(accept_ready) };
                         }
                         self.descriptors[process].stream(&self.streams, target).map_or(0, Stream::readiness)
                     },
@@ -2078,12 +2087,17 @@ impl<'a> Sockets<'a> {
             }
             ACCEPT if self.listener != Listener::Listening => -22,
             ACCEPT => {
-                let Some(i) = available else {
+                let Some((i, incoming_native)) = self.pending_accept() else {
                     return self.wait_or_again(self.listener_nonblocking);
                 };
+                // A peer can withdraw between observing readiness and accepting.
+                // Do not install a descriptor unless the handshake succeeded.
+                if incoming_native.is_some_and(|link| !link.stream().accept()) {
+                    return self.wait_or_again(self.listener_nonblocking);
+                }
                 let stream = &mut self.streams[i];
                 stream.fd = STREAM_FDS[i];
-                if let Some(link) = incoming_native.filter(|link| stream.tcp.stream_id().is_none() && link.stream().accept()) {
+                if let Some(link) = incoming_native {
                     stream.native = Native::Connected(link);
                     stream.client = Some(1);
                 } else { stream.client = stream.tcp.stream_id(); }
