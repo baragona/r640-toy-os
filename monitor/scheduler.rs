@@ -1624,19 +1624,20 @@ fn step(
         cpu.regs.gpr[3] = seconds >> 32;
         return vmx::advance();
     }
-    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::shim_syscalls::COPY_OUT) {
-        let (dst, source, len) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize);
-        let copied = threads.wait(|_| ram.copy_shim_output(slot, dst, source, len));
-        cpu.regs.gpr[0] = u64::from(!copied);
-        return vmx::advance();
-    }
-    if in_shim && reason == CPUID_EXIT && cpu.regs.gpr[0] == u64::from(super::shim_syscalls::EXCHANGE_WORD) {
-        let (input, output, arg) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3]);
-        let value = threads.wait(|_| super::shim_syscalls::exchange_user(input, output, arg.to_le_bytes(),
-            |src, dst| ram.copy_in(src, dst).is_ok(), |dst, src| ram.copy_out(dst, src)));
-        cpu.regs.gpr[0] = u64::from(value.is_none());
-        cpu.regs.gpr[3] = value.map(u64::from_le_bytes).unwrap_or(0);
-        return vmx::advance();
+    if in_shim && reason == CPUID_EXIT {
+        use super::shim_syscalls::CopyOp;
+        if let Some(op) = CopyOp::decode(cpu.regs.gpr[0]) {
+            let (a, b, arg) = (cpu.regs.gpr[5] as usize, cpu.regs.gpr[4] as usize, cpu.regs.gpr[3]);
+            let value = threads.wait(|_| match op {
+                CopyOp::Output => ram.copy_shim_output(slot, a, b, arg as usize).then_some(0),
+                CopyOp::ExchangeWord => super::shim_syscalls::exchange_user(a, b, arg.to_le_bytes(),
+                    |src, dst| ram.copy_in(src, dst).is_ok(), |dst, src| ram.copy_out(dst, src))
+                    .map(u64::from_le_bytes),
+            });
+            cpu.regs.gpr[0] = u64::from(value.is_none());
+            cpu.regs.gpr[3] = value.unwrap_or(0);
+            return vmx::advance();
+        }
     }
     if CHECK_TABLES && ring3 && role.linux_abi() {
         assert_eq!(vmx::read(vmcs_fields::GUEST_CR3)?, memory::shim_paging::PROCESS_ROOT as u64);

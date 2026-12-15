@@ -74,17 +74,17 @@ fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
         }
         return Some(result);
     }
-    monitor_copy_request(input, output, old, shim_syscalls::EXCHANGE_WORD)
+    monitor_copy_request(input, output, old, shim_syscalls::CopyOp::ExchangeWord)
 }
 
 #[repr(C)]
 struct CopyReply { status: u64, value: u64 }
 
-fn monitor_copy_request(a: u64, b: u64, c: u64, operation: u32) -> Option<u64> {
+fn monitor_copy_request(a: u64, b: u64, c: u64, operation: shim_syscalls::CopyOp) -> Option<u64> {
     unsafe extern "C" { fn monitor_copy(a: u64, b: u64, c: u64, operation: u32) -> CopyReply; }
     // SAFETY: the SysV stub preserves RBX and returns the two integer words
     // in RAX/RDX. The monitor checks all spans and offsets synchronously.
-    let reply = unsafe { monitor_copy(a, b, c, operation) };
+    let reply = unsafe { monitor_copy(a, b, c, operation as u32) };
     (reply.status == 0).then_some(reply.value)
 }
 
@@ -112,5 +112,5 @@ fn copy_to_user(dst: u64, bytes: &[u8]) -> bool {
         }
         return true;
     }
-    monitor_copy_request(dst, bytes.as_ptr() as u64, bytes.len() as u64, shim_syscalls::COPY_OUT).is_some()
+    monitor_copy_request(dst, bytes.as_ptr() as u64, bytes.len() as u64, shim_syscalls::CopyOp::Output).is_some()
 }

@@ -59,13 +59,13 @@ impl Page {
     }
 
     pub fn helper(&self, leaf: u64) {
-        use super::shim_syscalls::{CLOCK_SAMPLE, COPY_OUT, EXCHANGE_WORD};
-        let index = match u32::try_from(leaf).ok() {
-            Some(CLOCK_SAMPLE) => 0,
-            Some(COPY_OUT) => 1,
+        use super::shim_syscalls::{CLOCK_SAMPLE, CopyOp};
+        let index = match CopyOp::decode(leaf) {
+            None if leaf == u64::from(CLOCK_SAMPLE) => 0,
+            Some(CopyOp::Output) => 1,
             // Slot 2 remains reserved for older exchange-record profiles.
-            Some(EXCHANGE_WORD) => 3,
-            _ => 4,
+            Some(CopyOp::ExchangeWord) => 3,
+            None => 4,
         };
         Self::increment(&self.helpers[index]);
     }

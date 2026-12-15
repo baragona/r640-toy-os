@@ -185,7 +185,9 @@ handler still pays for entry and any explicit copy hypercalls.
 The shim copies clock results, the 390-byte `uname` record, and signal-mask
 words directly within the permanently mapped initial stack. The loader
 guarantees the full interval for every Linux role. Other buffers still use
-checked monitor copies through a single assembly stub. A stack-backed
+checked monitor copies through a single assembly stub. The shim, monitor
+and profiler use the same `CopyOp` values for output and word exchange.
+The monitor checks the full leaf before touching guest memory. A stack-backed
 `uname` avoids service IPC and the copy exit. Syscall entry still exits.
 Run `linux_compat/tests/stack_copy.py` with the shim build directory to
 exercise the compiled handler without a monitor. This includes `times(2)`,
@@ -264,6 +266,11 @@ skip the translation rendezvous where the VM permits concurrent syscalls.
 Multi-vCPU worker retirement still requires a stop. Waits and unrecognized
 operations retain the conservative stop. Exit counts alone cannot measure
 the cost of those stops.
+
+The same distinction applies to `getcpu`, `sched_getaffinity`,
+`sched_getparam` and `sched_getscheduler`. They still exit, but the
+thread-group lock suffices for the lookup and checked copy. None changes
+page permissions. The separate worker retirement rule still applies.
 
 On v3 boots, `timed-wait-expired` counts a queued futex wait when the
 scheduler consumes its timeout. A wake that clears the wait before then

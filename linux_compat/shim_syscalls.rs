@@ -92,7 +92,35 @@ fn signal_action_dispatch_checks_before_requesting_a_copy() {
     }
 }
 
-pub const COPY_OUT: u32 = 0x4000_a400;
+// Shared by the shim entry stub, monitor dispatch and exit profiler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum CopyOp {
+    Output = 0x4000_a400,
+    ExchangeWord = 0x4000_a100,
+}
+
+impl CopyOp {
+    pub fn decode(leaf: u64) -> Option<Self> {
+        match u32::try_from(leaf).ok()? {
+            n if n == Self::Output as u32 => Some(Self::Output),
+            n if n == Self::ExchangeWord as u32 => Some(Self::ExchangeWord),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn copy_operations_require_exact_leaf_values() {
+    for op in [CopyOp::Output, CopyOp::ExchangeWord] {
+        assert_eq!(CopyOp::decode(op as u64), Some(op));
+        for bit in 0..64 {
+            assert_eq!(CopyOp::decode(op as u64 ^ (1 << bit)), None);
+        }
+    }
+    assert_eq!(CopyOp::decode(CLOCK_SAMPLE as u64), None);
+}
+
 // Same read-only page used by the vDSO. Each timestamp is independent.
 pub const CLOCK_PAGE: usize = VDSO - 4096;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -252,8 +280,6 @@ fn time_optionally_copies_the_same_epoch_it_returns() {
     }
     assert_eq!(time(42, u64::MAX, |_, _| panic!()), -22);
 }
-
-pub const EXCHANGE_WORD: u32 = 0x4000_a100;
 
 pub fn signal_mask(how: u64, input: u64, output: u64, size: u64, thread: &mut ThreadContext,
     exchange: impl FnOnce(u64, u64, u64) -> Option<u64>) -> i64 {
