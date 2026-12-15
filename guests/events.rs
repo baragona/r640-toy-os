@@ -743,8 +743,14 @@ impl<'a> Events<'a> {
                 else {
                     return -32;
                 };
-                match pipes.0[*buffer].writer().write_all(input) {
-                    Ok(true) => input.len() as i64,
+                let writer = pipes.0[*buffer].writer();
+                match writer.write_all(input) {
+                    Ok(true) => {
+                        // Clear the delivered edge while full, even if a reader
+                        // makes space before the next epoll_wait.
+                        if writer.room() == Ok(0) { self.drained(fd, 4); }
+                        input.len() as i64
+                    }
                     Ok(false) => -11,
                     Err(_) => -5,
                 }
@@ -769,7 +775,11 @@ impl<'a> Events<'a> {
                     Some(Object::LocalStream { len, delivery, .. }) if !delivery.queued() && *len < LOCAL_BYTES));
                 u32::from(*len != 0 || delivery.queued() || *read_closed || peer.is_none()) | (u32::from(writable || *write_closed) << 2) | (u32::from(peer.is_none() || (*read_closed && *write_closed)) << 4) | (u32::from(*read_closed || peer.is_none()) << 13)
             }
-            Object::Writer(_) => 4,
+            Object::Writer(None) => 4 | 8, // POLLOUT | POLLERR, write returns EPIPE
+            Object::Writer(Some(reader)) => {
+                let Object::Reader { buffer, .. } = &self.objects.get(*reader)?.as_ref()?.object else { return None };
+                u32::from(self.pipes.0[*buffer].writer().room().ok()? != 0) << 2
+            }
             Object::Epoll(_) => 0,
         })
     }
@@ -1507,4 +1517,26 @@ fn binding_an_existing_socket_needs_no_extra_descriptor() {
     assert!(events.private_port(FD_LIMIT).is_some());
     events.close_on_exec(0).unwrap();
     assert!(events.private_port(FD_LIMIT).is_none());
+}
+
+#[test]
+fn pipe_writer_reports_capacity_edges_and_reader_loss() {
+    let mut events = Events::new();
+    let [read, write] = events.pipe(0).unwrap().map(|fd| fd as u64);
+    let ep = events.create(0) as u64;
+    let mut event = [0; 12];
+    event[..4].copy_from_slice(&(EDGE | 4).to_ne_bytes());
+    assert_eq!(events.ctl(ep, 1, write, &event, false), 0);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
+    assert_eq!(events.write(write, &[1; PIPE_BYTES]), PIPE_BYTES as i64);
+    assert_eq!(events.readiness(write), Some(0));
+    // No epoll_wait between filling the pipe and making room again.
+    assert_eq!(events.read(read, &mut [0]), 1);
+    assert_eq!(events.readiness(write), Some(4));
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
+    assert_eq!(events.close(read), 0);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
+    assert_eq!(event[0], 8);
+    assert_eq!(events.write(write, b"x"), -32);
 }
