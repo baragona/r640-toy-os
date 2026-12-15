@@ -91,6 +91,23 @@ excluded. Make used its built-in file function without a shell or compiler.
 All four profiles include runtime initialization. Measure steady-state
 deltas separately before prioritizing signal setup over file operations.
 
+## Live workload intervals
+
+Two 12-second QEMU samples with `--by-vm --seconds 12` during an ongoing
+multi-container workload with repeated compiler launches. Counts sum the
+syscall rows across VM slots. Individual workers can start during a sample.
+
+| Interval | All syscall exits | poll | futex | mmap | munmap | rt_sigaction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 20,258 | 11,670 | 4,212 | 439 | 298 | 256 |
+| B | 21,396 | 12,126 | 4,496 | 552 | 418 | 256 |
+
+One parent accounted for 11,668 and 12,124 poll exits respectively.
+Measure its requested timeouts and ready versus timed-out returns before
+choosing between local waits and service notifications. Counts alone
+cannot distinguish useful readiness from repeated empty polls or tell us
+which operation consumes the most CPU time.
+
 ## Process boundary
 
 The target isolation boundary is the container application VM. Its ring-0
