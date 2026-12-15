@@ -70,33 +70,16 @@ fn run_private(sockets: &mut crate::sockets::Sockets<'_>) -> ! {
     sockets.set_interface_mac(mac);
     let mut port = Link::first();
     let mut out = [0; FRAME_CAPACITY];
-    let mut incoming = [0; FRAME_CAPACITY];
-    let mut received = 0;
     let mut pending = 0;
     loop {
-        // Acknowledge input even while waiting for the other side to take our
-        // output. Otherwise two simultaneous transmissions can stall both ends.
-        if received == 0 {
-            if let Some(frame) = port.receive_ethernet_peer() {
-                received = frame.len();
-                incoming[..received].copy_from_slice(frame);
-            }
+        if let Some(frame) = port.poll_ethernet_peer(&out, &mut pending) {
+            pending = sockets.receive(frame, &mac, &mut out).unwrap_or_else(|| {
+                if frame.get(12..14) != Some(&[8, 6]) { return 0; }
+                out[..frame.len()].copy_from_slice(frame);
+                crate::net::reply(&mut out[..frame.len()], &mac, &mut false).unwrap_or(0)
+            });
         }
-        // A retired kernel will never acknowledge another Ethernet frame.
-        // Discard output for that link so local sockets keep making progress.
-        if pending != 0 && (port.ethernet_peer_closed() || port.send(&out[..pending])) { pending = 0; }
-        if pending == 0 {
-            if received != 0 {
-                let frame = &incoming[..received];
-                pending = sockets.receive(frame, &mac, &mut out).unwrap_or_else(|| {
-                    if frame.get(12..14) != Some(&[8, 6]) { return 0; }
-                    out[..received].copy_from_slice(frame);
-                    crate::net::reply(&mut out[..received], &mac, &mut false).unwrap_or(0)
-                });
-                received = 0;
-            }
-            if pending == 0 { pending = sockets.poll(&mut out).unwrap_or(0); }
-        }
+        if pending == 0 { pending = sockets.poll(&mut out).unwrap_or(0); }
         core::hint::spin_loop();
     }
 }

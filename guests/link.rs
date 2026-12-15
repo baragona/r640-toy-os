@@ -105,6 +105,8 @@ unsafe extern "C" {
 pub struct Link {
     endpoint: Endpoint<'static>,
     scratch: [u8; MAX_FRAME],
+    #[cfg(role = "kernel")]
+    queued: usize,
 }
 impl Link {
     fn open(outbound: Direction) -> Self {
@@ -125,6 +127,8 @@ impl Link {
                 peer: page(outbound.reverse()),
             },
             scratch: [0; MAX_FRAME],
+            #[cfg(role = "kernel")]
+            queued: 0,
         }
     }
     #[cfg(not(role = "manager"))]
@@ -192,16 +196,26 @@ impl Link {
         sent
     }
     #[cfg(role = "kernel")]
-    pub fn ethernet_peer_closed(&self) -> bool {
-        REGIONS.first().is_some_and(|page| !page.pair_live())
-    }
-    #[cfg(role = "kernel")]
-    pub fn receive_ethernet_peer(&mut self) -> Option<&[u8]> {
-        if self.ethernet_peer_closed() { return None; }
-        match self.endpoint.receive_ethernet_peer(&mut self.scratch) {
-            channel::Received::Message(n) if !self.ethernet_peer_closed() => Some(&self.scratch[..n]),
-            _ => None,
+    pub fn poll_ethernet_peer(&mut self, outgoing: &[u8], pending: &mut usize) -> Option<&[u8]> {
+        let closed = || REGIONS.first().is_some_and(|page| !page.pair_live());
+        // Acknowledge before sending so simultaneous sends cannot deadlock.
+        // While blocked, retain the private snapshot in this link's scratch.
+        if self.queued == 0 && !closed() {
+            if let channel::Received::Message(n) = self.endpoint.receive_ethernet_peer(&mut self.scratch) {
+                self.queued = n;
+            }
         }
+        if closed() {
+            self.queued = 0;
+            *pending = 0;
+            return None;
+        }
+        if *pending != 0 {
+            if !self.send(&outgoing[..*pending]) { return None; }
+            *pending = 0;
+        }
+        let n = core::mem::take(&mut self.queued);
+        (n != 0).then_some(&self.scratch[..n])
     }
     pub fn receive(&mut self) -> Option<&[u8]> {
         #[cfg(role = "kernel")]
@@ -233,3 +247,29 @@ pub fn exercise_app_fault() -> ! {
 #[cfg_attr(not(test), link_section = ".python_library")]
 pub static LIBRARY: [u8; include_bytes!(env!("PYTHON_ZIP")).len()] =
     *include_bytes!(env!("PYTHON_ZIP"));
+
+#[cfg(all(test, role = "kernel"))]
+#[test]
+fn peer_frames_survive_simultaneous_backpressure_in_order() {
+    let a = Box::leak(Box::new(Page::empty()));
+    let b = Box::leak(Box::new(Page::empty()));
+    let mut port = Link {
+        endpoint: Endpoint { outbound: Direction::Tx, own: a, peer: b },
+        scratch: [0; MAX_FRAME], queued: 0,
+    };
+    let peer = Endpoint { outbound: Direction::Tx, own: b, peer: a };
+    assert!(port.send(&[1; 64]));
+    assert!(peer.send(&[2; 64]));
+    let mut pending = 64;
+    assert!(port.poll_ethernet_peer(&[3; 64], &mut pending).is_none());
+    assert_eq!(pending, 64);
+    assert!(peer.send(&[4; 64]));
+    let mut frame = [0; 64];
+    assert_eq!(peer.receive_ethernet_peer(&mut frame), channel::Received::Message(64));
+    assert_eq!(frame, [1; 64]);
+    assert_eq!(port.poll_ethernet_peer(&[3; 64], &mut pending).unwrap(), &[2; 64]);
+    assert_eq!(pending, 0);
+    assert_eq!(peer.receive_ethernet_peer(&mut frame), channel::Received::Message(64));
+    assert_eq!(frame, [3; 64]);
+    assert_eq!(port.poll_ethernet_peer(&[], &mut pending).unwrap(), &[4; 64]);
+}

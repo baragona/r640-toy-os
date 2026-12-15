@@ -42,6 +42,11 @@ checks the counter and length before copying, then acknowledges the sampled
 counter even on a malformed frame. A sender cannot reuse the slot before
 that acknowledgment. Direction-specific size checks stay in the endpoint.
 
+Private Ethernet peers acknowledge incoming frames before retrying a
+blocked send. Each link holds one private snapshot until it can dispatch
+the frame. This lets both peers drain full lanes simultaneously. When
+the region closes, the link drops queued input and pending output.
+
 Stream positions wrap at 2^32. Pipes use the same lanes inside the service,
 where descriptor operations serialize access. For a non-power-of-two pipe
 capacity, positions wrap at twice the capacity and larger positions are invalid.
