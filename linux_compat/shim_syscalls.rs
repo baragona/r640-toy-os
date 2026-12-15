@@ -50,7 +50,36 @@ pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {
     (index < SIGNAL_COUNT).then(|| index * size_of::<SignalAction>())
 }
 
-// Shim-only hypercall: copy in one optional user word, then copy out another.
+// Only an actual disposition exchange needs the serialized copy path.
+pub fn signal_action(signal: u64, input: u64, output: u64, size: u64,
+    exchange: impl FnOnce(usize) -> bool) -> i64 {
+    if size != 8 { return -22; }
+    let Some(offset) = action_offset(signal, input != 0) else { return -22 };
+    if input == 0 && output == 0 || exchange(offset) { 0 } else { -14 }
+}
+
+#[test]
+fn signal_action_dispatch_checks_before_requesting_a_copy() {
+    for signal in (0..=65).chain([u64::MAX]) {
+        let valid = (1..=64).contains(&signal);
+        let install = valid && !matches!(signal, 9 | 19);
+        assert_eq!(signal_action(signal, 0, 0, 8, |_| panic!()), if valid { 0 } else { -22 });
+        assert_eq!(signal_action(signal, 1, 1, 7, |_| panic!()), -22);
+        for input in [0, 1] {
+            let allowed = if input == 0 { valid } else { install };
+            for copied in [false, true] {
+                let result = signal_action(signal, input, 1, 8, |offset| {
+                    assert!(allowed);
+                    assert_eq!(offset, (signal as usize - 1) * 32);
+                    copied
+                });
+                assert_eq!(result, if !allowed { -22 } else if copied { 0 } else { -14 });
+            }
+        }
+    }
+}
+
+// Shim-only hypercall for the 32-byte disposition record.
 pub const EXCHANGE_RECORD: u32 = 0x4000_a200;
 pub const COPY_OUT: u32 = 0x4000_a400;
 // Same read-only page used by the vDSO. Each timestamp is independent.

@@ -49,6 +49,13 @@ fn advance(pos: u32, n: usize, capacity: usize) -> u32 {
     else { ((pos as u64 + n as u64) % (2 * capacity as u64)) as u32 }
 }
 
+// distance has validated a nonempty ring and bounded the transfer to one
+// lap. Split once so neither copy loop needs a division per byte.
+fn ring_bytes(bytes: &[AtomicU8], position: u32) -> impl Iterator<Item = &AtomicU8> {
+    let (prefix, suffix) = bytes.split_at(position as usize % bytes.len());
+    suffix.iter().chain(prefix)
+}
+
 impl<const N: usize> Producer<'_, N> {
     fn space(&self, head: u32) -> Result<usize, InvalidCursor> {
         if N == 0 { return Err(InvalidCursor); }
@@ -88,8 +95,8 @@ impl<const N: usize> Producer<'_, N> {
         let head = self.head.load(Relaxed);
         let n = src.len().min(self.space(head)?);
         if whole && n < src.len() { return Ok(Some(0)); }
-        for (i, &byte) in src[..n].iter().enumerate() {
-            self.bytes[(head as usize + i) % self.bytes.len()].store(byte, Relaxed);
+        for (cell, &byte) in ring_bytes(self.bytes, head).zip(&src[..n]) {
+            cell.store(byte, Relaxed);
         }
         if !live() { return Ok(None); }
         if n > 0 { Event(self.head).publish(advance(head, n, self.bytes.len())); }
@@ -118,8 +125,8 @@ impl Consumer<'_> {
         if !live() { return Ok(None); }
         let cursor = self.cursor.load(Relaxed);
         let n = dst.len().min(self.pending(cursor)?);
-        for (i, byte) in dst[..n].iter_mut().enumerate() {
-            *byte = self.bytes[(cursor as usize + i) % self.bytes.len()].load(Relaxed);
+        for (cell, byte) in ring_bytes(self.bytes, cursor).zip(&mut dst[..n]) {
+            *byte = cell.load(Relaxed);
         }
         if !live() { dst[..n].fill(0); return Ok(None); }
         if n > 0 && !peek { Event(self.cursor).publish(advance(cursor, n, self.bytes.len())); }

@@ -735,8 +735,7 @@ impl Threads {
     }
 
     pub fn futex_waiting(&self, slot: usize) -> bool {
-        self.slots[slot].wait.is_some_and(|w|
-            w.deadline.is_none_or(|(clock, end)| millis(clock).is_none_or(|now| now < end)))
+        self.slots[slot].wait.is_some_and(|w| w.expired(millis).flatten().is_none())
     }
 
     pub fn forward_syscall(&mut self, ram: &Ram, regs: &mut Registers) -> Option<bool> {
