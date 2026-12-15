@@ -180,3 +180,25 @@ for _ in range(iterations):
 All other profiled counts matched. The additional 2,000 changes cost
 4,000 profiled exits. This measures cost per operation. It does not
 establish how often an application changes handlers after startup.
+
+### Futex outcomes during multi-container startup
+
+Two consecutive v2 QMP snapshots taken 30.91 seconds apart during browser
+workload startup showed the following deltas for VM slot 5. Use `--by-vm`
+and subtract rows for the same slot. These measurements precede browser
+traffic and do not characterize the parent poll loop.
+
+| Counter | First | Second | Delta |
+| --- | ---: | ---: | ---: |
+| syscall 202 | 20,413 | 60,503 | 40,090 |
+| wake-empty | 9,799 | 29,034 | 19,235 |
+| timed-wait-queued | 9,482 | 28,572 | 19,090 |
+| wake-hit | 609 | 1,688 | 1,079 |
+| wait-queued | 526 | 1,211 | 685 |
+| wait EAGAIN | 0 | 0 | 0 |
+
+The outcome deltas sum to 40,089 because the live reads can straddle a
+call. Empty wakes and queued timed waits account for about 96% of calls.
+A shim could skip an empty wake only if it can rule out waiters across
+all participating vCPUs without racing registration. The counters alone
+cannot tell whether the timed waits expired or were woken.
