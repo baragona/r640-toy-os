@@ -498,6 +498,9 @@ fn save_stdin_for_here_document(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [CLOSE, writer, 0, 0], &[]).0, 0);
     assert_eq!(request(service, 0, [DUP2, reader, 0, 0], &[]).0, 0);
     assert_eq!(request(service, 0, [CLOSE, reader, 0, 0], &[]).0, 0);
+    // A reader probing stdin's current offset must still be able to drain it.
+    assert_eq!(request(service, 0, [LSEEK, 0, 0, 1], &[]).0, -29);
+    assert_eq!(request(service, 0, [LSEEK, reader, 0, 1], &[]).0, -9);
     assert_eq!(request(service, 0, [READ, 0, 0, 3], &[]), (3, b"abc".to_vec()));
     assert_eq!(request(service, 0, [DUP2, saved, 0, 0], &[]).0, 0);
     assert_eq!(request(service, 0, [FCNTL, 0, 1, 0], &[]).0, 0);

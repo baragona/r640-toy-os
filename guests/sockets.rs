@@ -1252,7 +1252,7 @@ impl<'a> Sockets<'a> {
                 self.notified.fill(true);
                 0
             }
-            LSEEK if shell && fd < 3 => -29, // ESPIPE
+            LSEEK if pipe_inode.is_some() || is_local || (shell && fd < 3) => -29, // ESPIPE
             _ if shell && !(matches!(nr, UNAME | GETCWD | PRLIMIT64)
                 || fd < 3 && (nr == FCNTL || nr == NEWFSTATAT && body.is_empty() && c == 0x1000)) => -9,
             SOCKET
