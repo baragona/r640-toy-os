@@ -96,3 +96,23 @@ or a monitor-owned aggregate. The existing socket wake path remains separate.
 The lane implementation supports multiple readers. Local streams use one
 reader per direction. Dynamic region membership, shared parking, device
 grants and migration of service RPC and NIC queues are future work.
+
+### Host checks
+
+From `ipc/checks` inside the build container, run
+`RUSTFLAGS="--cfg loom" cargo test --locked --test ordering` to model
+publication, cursor wrap and slot reuse. Only this model substitutes Loom
+atomics. The OS has no dependency on the checks crate.
+
+The cargo-fuzz target can also run directly with stable Rust and libFuzzer.
+
+```sh
+cargo rustc --locked --features libfuzzer-sys --bin records -- \
+  -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=3 \
+  -Cllvm-args=-sanitizer-coverage-inline-8bit-counters \
+  -Cllvm-args=-sanitizer-coverage-pc-table
+target/debug/records -runs=100000 -max_len=512
+```
+
+The input drives whole writes and independent reads against two reference
+queues. The framing belongs to the test driver. The lane carries bytes.

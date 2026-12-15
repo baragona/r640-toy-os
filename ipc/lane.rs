@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 //! Borrowed views over single-writer pages. The grant fixes the participants.
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
+#[cfg(not(loom))]
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 
 #[derive(Debug, PartialEq)]
@@ -102,7 +105,7 @@ impl Consumer<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
@@ -164,6 +167,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 #[path = "lane_fuzz.rs"]
 mod fuzz;
