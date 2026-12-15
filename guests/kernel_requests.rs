@@ -41,6 +41,10 @@ pub const PRLIMIT64: u64 = 302;
 pub const MSG_NOSIGNAL: u64 = 0x4000;
 pub const MSG_MORE: u64 = 0x8000;
 pub const MSG_PEEK: u64 = 2;
+// Private hint above Linux’s 32-bit flags. Streams can accept a prefix,
+// but a packet socket must reject an incomplete record before delivery.
+pub const SENDMSG_TRUNCATED: u64 = 1 << 32;
+
 // SENDMSG appends little-endian fd words after its counted payload.
 // RECVMSG carries control capacity in the upper half of the flags word.
 // A rights reply ends with a count byte, with the high bit marking truncation.

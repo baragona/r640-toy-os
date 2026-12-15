@@ -857,6 +857,7 @@ impl<'a> Sockets<'a> {
         let distinct = nr == DUP2 && c & DUP_DISTINCT != 0;
         let c = if distinct { c & !DUP_DISTINCT } else { c };
         let receive_message = nr == RECVMSG;
+        let short_send = nr == SENDMSG && b & SENDMSG_TRUNCATED != 0;
         let ancillary = b >> 32;
         let receive_cloexec = b & MSG_CMSG_CLOEXEC != 0;
         let file_chunks = matches!(nr, READ | WRITE) && matches!(b, ASK_FILE_CONTINUATION | CONTINUE_FILE_IO);
@@ -866,7 +867,7 @@ impl<'a> Sockets<'a> {
         // upper half of RECVMSG carries the caller's control buffer capacity.
         let flags = u64::from(b as u32);
         let (nr, b) = match nr {
-            SENDMSG if b & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE) != 0 => return self.reject(95),
+            SENDMSG if b & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE | SENDMSG_TRUNCATED) != 0 => return self.reject(95),
             RECVMSG if flags & !(MSG_DONTWAIT | MSG_CMSG_CLOEXEC) != 0 => return self.reject(95),
             RECVMSG => (READ, flags & MSG_DONTWAIT),
             SENDMSG if c == (p.len() - HEADER) as u64 => (WRITE, flags & MSG_DONTWAIT),
@@ -992,6 +993,7 @@ impl<'a> Sockets<'a> {
         use crate::events::EventKind;
         let kind = self.events.kind(fd);
         let is_local = kind == EventKind::Local;
+        if short_send && self.events.packet_options(fd).is_some() { return self.reject(90); }
         let pipe_inode = match kind { EventKind::Pipe(inode) => Some(inode), _ => None };
         let event_fd = is_local || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd);
         let redirected_pipe = fd < crate::events::BASE && pipe_inode.is_some();

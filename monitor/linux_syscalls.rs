@@ -118,10 +118,10 @@ fn copy_cstr(ram: &Ram, start: usize, out: &mut [u8]) -> Result<usize, i32> {
     Err(36)
 }
 
-// Reads and message sends use the first nonempty vector. writev gathers as
-// many vectors as fit in one service request. Only inspect bytes we consume.
+// Reads use the first nonempty vector. Gather writes into one request and
+// tell the service when a message has more bytes than the request holds.
 fn marshal_iovecs(ram: &Ram, vectors: usize, count: usize, op: u64,
-    payload: &mut [u8]) -> Result<(usize, usize), i32> {
+    payload: &mut [u8]) -> Result<(usize, usize, bool), i32> {
     if count > IOV_MAX {
         return Err(if matches!(op, SENDMSG | RECVMSG) { 90 } else { 22 });
     }
@@ -136,14 +136,17 @@ fn marshal_iovecs(ram: &Ram, vectors: usize, count: usize, op: u64,
         let ptr = u64::from_ne_bytes(fields.as_chunks::<8>().0[0]) as usize;
         let len = u64::from_ne_bytes(fields.as_chunks::<8>().0[1]) as usize;
         let take = len.min(payload.len() - used);
-        if take == 0 { continue; }
+        if len == 0 { continue; }
+        if take == 0 { return Ok((first, used, true)); }
         if !ram.user_range(ptr, take, receive) { return Err(14); }
         if used == 0 { first = ptr; }
         if !receive && !ram.read(ptr, &mut payload[used..used + take]) { return Err(14); }
         used += take;
-        if op != WRITEV || used == payload.len() { break; }
+        if receive { break; }
+        if take < len { return Ok((first, used, true)); }
+        if op == WRITEV && used == payload.len() { break; }
     }
-    Ok((first, used))
+    Ok((first, used, false))
 }
 
 #[path = "syscall_table.rs"]
@@ -1077,14 +1080,14 @@ impl Process {
                 let payload = &mut packet[HEADER..HEADER + LIMIT - rights_len];
                 match vectors.and_then(|(ptr, count)| marshal_iovecs(ram, ptr, count, nr, payload)) {
                     Err(errno) => Some(errno),
-                    Ok((dst, capacity)) => {
+                    Ok((dst, capacity, truncated)) => {
                         let (op, flags) = match nr {
                             RECVMSG => (RECVMSG, u64::from(c as u32) | ((control.1 as u64) << 32)),
                             SENDMSG => {
                                 let start = HEADER + capacity;
                                 packet[start..start + rights_len].copy_from_slice(&rights[..rights_len]);
                                 size += rights_len;
-                                (SENDMSG, u64::from(c as u32))
+                                (SENDMSG, u64::from(c as u32) | if truncated { SENDMSG_TRUNCATED } else { 0 })
                             }
                             READV if matches!(gpr[0], PREADV | PREADV2) && option != u64::MAX => (PREAD, option),
                             WRITEV if matches!(gpr[0], PWRITEV | PWRITEV2) && option != u64::MAX => (PWRITE, option),
@@ -2034,29 +2037,33 @@ mod tests {
         assert!(kernel.send(&32u64.to_ne_bytes()));
         assert!(process.ready(&MAPPED, &mut regs[0]));
         assert_eq!(regs[0], 32);
-        // Memcached batches responses into a single sendmsg. A partial write
-        // can use the first nonempty vector even when many more follow it.
-        let header = dst + 512;
+        // One sendmsg must preserve the record across all nonempty vectors.
+        let header = dst + 256;
         MAPPED.write(header, &[0; 56]);
-        MAPPED.write(header + 16, &(vector as u64).to_ne_bytes());
+        MAPPED.write(header + 16, &(many as u64).to_ne_bytes());
         MAPPED.write(header + 24, &32u64.to_ne_bytes());
+        MAPPED.write(many + 8, &0u64.to_ne_bytes());
+        MAPPED.write(many + 16 + 8, &2u64.to_ne_bytes());
         let mut regs = [0; 15];
         regs[0] = SENDMSG;
         regs[4] = header as u64;
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
-        let mut send = [0; HEADER + 4];
+        let mut send = [0; HEADER + 122];
         assert_eq!(kernel.receive(&mut send), Received::Message(send.len()));
         assert_eq!(word(&send, 0), Some(SENDMSG));
-        assert_eq!(&send[HEADER..], b"test");
-        assert!(kernel.send(&4u64.to_ne_bytes()));
+        assert_eq!(word(&send, 2), Some(0));
+        assert_eq!(&send[HEADER..HEADER + 2], b"te");
+        assert!(send[HEADER + 2..].chunks_exact(4).all(|part| part == b"test"));
+        assert!(kernel.send(&122u64.to_ne_bytes()));
         assert!(process.ready(&MAPPED, &mut regs[0]));
-        assert_eq!(regs[0], 4);
+        assert_eq!(regs[0], 122);
         MAPPED.write(header + 24, &1025u64.to_ne_bytes());
         regs[0] = SENDMSG;
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
         assert_eq!(regs[0] as i64, -90);
         assert_eq!(kernel.receive(&mut send), Received::Empty);
         // A full-size stream write still carries its descriptor exactly once.
+        MAPPED.write(header + 16, &(vector as u64).to_ne_bytes());
         let control = dst + 640;
         let body = dst + 1024;
         assert!(MAPPED.write(body, &[0x5a; LIMIT]));
@@ -2072,6 +2079,7 @@ mod tests {
         let mut batch = [0; HEADER + LIMIT];
         assert_eq!(kernel.receive(&mut batch), Received::Message(batch.len()));
         assert_eq!(word(&batch, 0), Some(SENDMSG));
+        assert_eq!(word(&batch, 2), Some(SENDMSG_TRUNCATED));
         assert_eq!(word(&batch, 3), Some((LIMIT - 4) as u64));
         assert_eq!(&batch[HEADER..HEADER + LIMIT - 4], &[0x5a; LIMIT - 4]);
         assert_eq!(&batch[HEADER + LIMIT - 4..], &42u32.to_ne_bytes());

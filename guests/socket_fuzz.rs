@@ -1473,6 +1473,7 @@ fn socket_packets_and_ethernet_frames() {
     let records = [u64::MAX, 0x7fff_ffff, a | (4 << 32)].map(u64::to_le_bytes).concat();
     assert_eq!(request(&mut service, 0, poll, &records[..23]).0, -22);
     assert_eq!(request(&mut service, 0, poll, &records), (2, vec![0, 0, 32, 0, 4, 0]));
+    assert_eq!(request(&mut service, 0, [abi::SENDMSG, a, abi::SENDMSG_TRUNCATED, 1], b"x").0, -90);
     // Rejected flags must neither enqueue data nor consume a queued packet.
     assert_eq!(request(&mut service, 0, [abi::SENDMSG, a, abi::MSG_PEEK, 1], b"x").0, -95);
     assert_eq!(request(&mut service, 0, [abi::WRITE, a, abi::MSG_MORE, 1], b"x").0, -38);
