@@ -915,7 +915,10 @@ use process_state::Published;
 // frame index checks still constrain which budgets can be combined.
 const MAX_SHARED_PAGES: usize = (32 << 20) / 4096;
 pub const SHARED_PAGES: usize = budget(option_env!("SHARED_MEMORY_PAGES"), 8, MAX_SHARED_PAGES);
-pub const FILE_PAGES: usize = budget(option_env!("SHARED_FILE_PAGES"), 0, MAX_SHARED_PAGES);
+// A service can back different windows in multiple processes. Its aggregate
+// file pool is bounded by the frame index and control-page space, independently
+// of how many pages one process can map at once.
+pub const FILE_PAGES: usize = budget(option_env!("SHARED_FILE_PAGES"), 0, u16::MAX as usize);
 // Internal MAP_TMPFS mode, distinct from shared permission bits.
 pub const PRIVATE_SNAPSHOT: u64 = 1 << 32;
 const TAIL_BYTES: usize = if local_stream::TAIL_BYTES < 256 { 256 } else { local_stream::TAIL_BYTES };

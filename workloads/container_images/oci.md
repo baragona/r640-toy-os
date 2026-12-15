@@ -97,3 +97,14 @@ Private anonymous read/write buffers smaller than 2 MiB require backing
 up front. Larger buffers can fall back to demand paging. Touching an
 unbacked page after the grant runs out can terminate the process.
 Explicit PROT_NONE reservations still defer allocation.
+
+### Shared file capacity
+
+`SHARED_MEMORY_PAGES` limits the mapping window in each process.
+`SHARED_FILE_PAGES` reserves backing in each sufficiently large tmpfs.
+The backing can be larger than one window when several processes map
+different files. Leave room in the tmpfs for ordinary files as well.
+
+The file pool and `SHARED_ANON_FRAMES` share a 16-bit frame index.
+Their sum must fit in 65,535 entries. File reference counts must also
+fit in the service's existing control pages. The build checks both limits.
