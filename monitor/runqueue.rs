@@ -89,14 +89,19 @@ pub fn eligible<const N: usize>(
     candidates
 }
 
-/// Rotate through live threads assigned to one execution lane. A stable
-/// assignment keeps two vCPUs from choosing the same thread between exits.
-pub fn thread_for_turn(live: usize, lane: usize, lanes: usize, turn: usize) -> Option<usize> {
-    let mut eligible = live & match (lane, lanes) {
-        (0, 1) => usize::MAX,
-        (0..=1, 2) => (usize::MAX / 3) << lane,
-        _ => return None,
-    };
+/// A slot stays on one lane across exits. Limit the live set before
+/// scheduling so a borrowed helper outside this process cannot be selected.
+pub fn lane_threads(live: usize, limit: usize, lane: usize, lanes: usize) -> usize {
+    let Some(shift) = (usize::BITS as usize).checked_sub(limit) else { return 0 };
+    let bounded = live & usize::MAX.checked_shr(shift as u32).unwrap_or(0);
+    match (lane, lanes) {
+        (0, 1) => bounded,
+        (0..=1, 2) => bounded & ((usize::MAX / 3) << lane),
+        _ => 0,
+    }
+}
+
+fn thread_for_turn(mut eligible: usize, turn: usize) -> Option<usize> {
     for _ in 0..turn.checked_rem(eligible.count_ones() as usize)? {
         eligible &= eligible - 1;
     }
@@ -110,7 +115,7 @@ const THREAD_TURNS: usize = 16;
 pub fn next_runnable(live: usize, cursor: &mut usize, blocked: impl Fn(usize) -> bool) -> Option<usize> {
     // Resolve the starting rank once. Walk the remaining bits in circular
     // order so a bank of sleeping helpers takes one linear scan under lock.
-    let first = thread_for_turn(live, 0, 1, *cursor / THREAD_TURNS)?;
+    let first = thread_for_turn(live, *cursor / THREAD_TURNS)?;
     let mut pending = live.rotate_right(first as u32);
     while pending != 0 {
         let slot = (first + pending.trailing_zeros() as usize) % usize::BITS as usize;
@@ -171,6 +176,29 @@ mod tests {
     }
 
     #[test]
+    fn blocked_helpers_yield_to_a_ready_sibling_on_the_same_lane() {
+        for lanes in [1, 2] {
+            for lane in 0..lanes {
+                let mut cursor = 0;
+                let live = lane_threads(usize::MAX, 6, lane, lanes);
+                let ready = lane + 2 * lanes;
+                assert_eq!(next_runnable(live, &mut cursor, |slot| {
+                    assert_eq!(slot % lanes, lane);
+                    assert!(slot < 6);
+                    slot != ready
+                }), Some(ready));
+                assert_eq!(next_runnable(live, &mut cursor, |_| true), None);
+            }
+        }
+        let width = usize::BITS as usize;
+        assert_eq!(lane_threads(usize::MAX, width, 0, 1), usize::MAX);
+        for limit in [0, width + 1] {
+            assert_eq!(lane_threads(usize::MAX, limit, 0, 1), 0);
+        }
+        assert_eq!(lane_threads(usize::MAX, width, 1, 1), 0);
+    }
+
+    #[test]
     fn sleeping_helpers_are_checked_once_even_across_counter_wrap() {
         let live = usize::MAX ^ 0b1010;
         for start in [0, 17, 123, usize::MAX - 16, usize::MAX] {
@@ -221,11 +249,11 @@ mod tests {
         let live = (1 << 20) - 1;
         for lane in 0..2 {
             for turn in 0..20 {
-                assert_eq!(thread_for_turn(live, lane, 2, turn), Some(2 * (turn % 10) + lane));
+                assert_eq!(thread_for_turn(lane_threads(live, 20, lane, 2), turn), Some(2 * (turn % 10) + lane));
             }
         }
-        assert_eq!(thread_for_turn(0b10100, 1, 2, 0), None);
-        assert_eq!(thread_for_turn(0b10100, 0, 2, 1), Some(4));
+        assert_eq!(thread_for_turn(lane_threads(0b10100, 5, 1, 2), 0), None);
+        assert_eq!(thread_for_turn(lane_threads(0b10100, 5, 0, 2), 1), Some(4));
     }
 
     #[test]

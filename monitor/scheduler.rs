@@ -446,7 +446,7 @@ static PRIMARY_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::PRIMARY_HELPERS]
     [const { super::lock::Lock::new(vmx::Cpu::new()) }; channel::PRIMARY_HELPERS];
 static POOLED_PTHREADS: [super::lock::Lock<vmx::Cpu>; POOL_SIZE] =
     [const { super::lock::Lock::new(vmx::Cpu::new()) }; POOL_SIZE];
-static WORKER_TURNS: [core::sync::atomic::AtomicUsize; VCPUS] =
+static THREAD_CURSORS: [core::sync::atomic::AtomicUsize; VCPUS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; VCPUS];
 // A forked child must begin with the same ELF layout as its parent before
 // copying the mutable pages. Only a monitor-validated exec changes this tag.
@@ -468,7 +468,7 @@ static WORKER_THREADS: [super::lock::Lock<super::threads::Threads>; channel::WOR
 fn publish_worker_helpers(vm: usize, group: &super::threads::Threads) {
     if channel::WORKER_VCPUS == 2 {
         let lane = QUEUE_BASES[vm] + 1;
-        let ready = super::runqueue::thread_for_turn(group.live_mask(), 1, 2, 0).is_some();
+        let ready = super::runqueue::lane_threads(group.live_mask(), channel::MAX_THREAD_CONTEXTS, 1, 2) != 0;
         ADMISSION[lane].set_context_ready(ready);
         if ready { BELLS.ring(lane); }
     }
@@ -584,8 +584,6 @@ static EXEC_PTHREADS: [super::lock::Lock<vmx::Cpu>; channel::EXEC_THREADS - 1] =
 const DEDICATED_PEER_HELPERS: usize = if channel::PEER_FORK { 0 } else { channel::PEER_THREAD_SLOTS.saturating_sub(1) };
 static PEER_PTHREADS: [super::lock::Lock<vmx::Cpu>; DEDICATED_PEER_HELPERS] =
     [const { super::lock::Lock::new(vmx::Cpu::new()) }; DEDICATED_PEER_HELPERS];
-static CORE_PTHREAD_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static EXEC_PTHREAD_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
     // One generation per EPT on this logical processor. The cache stays
     // on the core when a pooled VMCS moves to another processor.
@@ -665,32 +663,26 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
             let second = ROLES[vm_index(id)] == Role::SecondProcess;
             let helpers = if second {
                 let count = channel::PROCESS_SLOTS[process_index(vm_index(id))].threads;
-                Some((&WORKER_TURNS[id], thread_group(vm_index(id)), count))
+                Some((thread_group(vm_index(id)), count))
             } else if peer {
-                Some((&WORKER_TURNS[id], &PEER_THREADS, channel::PEER_THREAD_SLOTS))
+                Some((&PEER_THREADS, channel::PEER_THREAD_SLOTS))
             } else if id == 0 && channel::EXEC_THREADS > 1 {
-                Some((&EXEC_PTHREAD_TURN, &RECOVERY_THREADS, channel::EXEC_THREADS))
+                Some((&RECOVERY_THREADS, channel::EXEC_THREADS))
             } else if id == 3 && channel::CORE_THREADS > 1 && NESTED_CHILD.load(core::sync::atomic::Ordering::Acquire) {
-                Some((&CORE_PTHREAD_TURN, &FORK_THREADS, channel::CORE_THREADS))
+                Some((&FORK_THREADS, channel::CORE_THREADS))
             } else if let Role::Worker(index) = ROLES[vm_index(id)] {
-                Some((&WORKER_TURNS[id], &WORKER_THREADS[index], channel::MAX_THREAD_CONTEXTS))
+                Some((&WORKER_THREADS[index], channel::MAX_THREAD_CONTEXTS))
             } else { None };
-            let helper = helpers.and_then(|(turn, threads, limit)| {
+            let helper = helpers.and_then(|(threads, limit)| {
                 threads.wait(|group| {
-                    let live = group.live_mask() & ((1usize << limit) - 1);
-                    let worker = matches!(ROLES[vm_index(id)], Role::Worker(_));
-                    let lanes = if worker { channel::WORKER_VCPUS } else { 1 };
-                    let slot = if worker && lanes == 1 {
-                        // The worker queue claim owns this cursor until yield.
-                        let mut cursor = turn.load(Relaxed);
-                        let next = super::runqueue::next_runnable(live, &mut cursor, |s| group.helper_blocked(s));
-                        turn.store(cursor, Relaxed);
-                        next?
-                    } else {
-                        let slot = super::runqueue::thread_for_turn(live, lane, lanes, turn.fetch_add(1, Relaxed))?;
-                        if slot != 0 && group.helper_blocked(slot) { return None; }
-                        slot
-                    };
+                    let lanes = if matches!(ROLES[vm_index(id)], Role::Worker(_)) { channel::WORKER_VCPUS } else { 1 };
+                    let live = super::runqueue::lane_threads(group.live_mask(), limit, lane, lanes);
+                    // The queue claim owns the cursor until yield, even after migration.
+                    let turn = &THREAD_CURSORS[id];
+                    let mut cursor = turn.load(Relaxed);
+                    let next = super::runqueue::next_runnable(live, &mut cursor, |s| group.helper_blocked(s));
+                    turn.store(cursor, Relaxed);
+                    let slot = next?;
                     if slot == 0 { return None; }
                     let bank = match ROLES[vm_index(id)] {
                         Role::SecondProcess => Some(process_index(vm_index(id))),
@@ -755,7 +747,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 };
                 if pid != 0 {
                     if ROLES[vm] == Role::ForkChild {
-                        CORE_PTHREAD_TURN.store(0, Relaxed);
+                        THREAD_CURSORS[id].store(0, Relaxed);
                     }
                     let pointer = EPTS[vm].wait(|table| table.pointer());
                     cpu.init(hw, pointer, Some(0), vmx::Entry::Supervisor((
@@ -770,7 +762,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 let clean_exit = result.is_some() && !cpu.alive && status <= u8::MAX.into();
                 if channel::EXEC_THREADS > 1 {
                     for helper in &EXEC_PTHREADS { helper.wait(|thread| thread.alive = false); }
-                    EXEC_PTHREAD_TURN.store(0, Relaxed);
+                    THREAD_CURSORS[id].store(0, Relaxed);
                 }
                 if clean_exit {
                     // This role has one vCPU. Its queue claim stays held while its
