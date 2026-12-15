@@ -58,3 +58,10 @@ for dst in (start, start + 4093, end - len(uts)):
     c.memset(dst, 0xff, len(uts))
     assert dispatch(dst, 0, 0, 63, context, 0, 0) == 0
     assert c.string_at(dst, len(uts)) == uts
+
+# times uses the monotonic sample (8765 ms), truncated to whole 10 ms ticks.
+assert dispatch(0, 0, 0, 100, context, 0, 0) == 876
+for dst in (start, start + 4093, end - 32):
+    c.memset(dst, 0xff, 32)
+    assert dispatch(dst, 0, 0, 100, context, 0, 0) == 876
+    assert c.string_at(dst, 32) == bytes(32)

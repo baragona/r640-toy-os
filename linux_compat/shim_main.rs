@@ -47,6 +47,7 @@ pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u
                 .is_some() { 0 } else { -14 }
         }
         TimeOfDay => shim_syscalls::gettimeofday(arg, second, clock_sample, copy_to_user),
+        Times => shim_syscalls::times(arg, clock_sample(1), |dst, record| copy_to_user(dst, record)),
         Time => {
             let (seconds, _) = clock_sample(0);
             shim_syscalls::time(arg, seconds, |dst, value| copy_to_user(dst, &value.to_le_bytes()))

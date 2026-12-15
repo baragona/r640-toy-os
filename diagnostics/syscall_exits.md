@@ -40,17 +40,21 @@ sample boundaries can differ slightly across vCPUs.
 ## Reading time without an exit
 
 The loader advertises a Linux 2.6 vDSO through `AT_SYSINFO_EHDR`. Its
-`clock_gettime` and `gettimeofday` functions read one aligned timestamp
-from the preceding read-only page. Core zero publishes milliseconds on
-scheduler ticks. A delayed tick can leave a sample stale. On direct syscalls the shim reads the same page. Only thread CPU time
+`clock_gettime`, `gettimeofday` and `time` functions read one aligned
+timestamp from the preceding read-only page. Core zero publishes milliseconds
+on scheduler ticks. A delayed tick can leave a sample stale. If wall time
+is unavailable, `time` falls back to syscall 201. The vDSO and shim use the
+same clock IDs and millisecond precision for `clock_getres`.
+
+On direct syscalls the shim reads the same page. Only thread CPU time
 uses the scheduler's clock helper. Direct calls still exit for syscall
-entry and for copying a result to user memory. A future SMAP-enabled shim
+entry. Copies outside the permanent stack also exit. A future SMAP-enabled shim
 will need a supervisor alias or guarded access to this user-readable page.
 
 To check symbol versions and timing conversions independently of the
 monitor, run `python3 linux_compat/tests/vdso.py /tmp/linux/shim.bin.vdso`
 on x86-64 glibc with the built artifact. For a workload measurement, compare
-syscalls 228 and 96 and the shim clock row over equivalent intervals.
+syscalls 228, 96, 201 and 229 and the shim clock row over equivalent intervals.
 Applications that issue raw syscalls bypass the vDSO.
 
 ## A clock-heavy Python comparison before direct shim clock reads
@@ -184,7 +188,10 @@ guarantees the full interval for every Linux role. Other buffers still use
 checked monitor copies through a single assembly stub. A stack-backed
 `uname` avoids service IPC and the copy exit. Syscall entry still exits.
 Run `linux_compat/tests/stack_copy.py` with the shim build directory to
-exercise the compiled handler without a monitor.
+exercise the compiled handler without a monitor. This includes `times(2)`,
+which truncates published monotonic milliseconds to 100 Hz ticks and
+returns zero for the four untracked process and child CPU counters.
+The test enters the Rust dispatcher directly, so it cannot measure VM exits.
 
 For rt_sigaction the shim checks the signal and mask size. Today
 the monitor intercepts #UD on SYSCALL and reflects it to the shim, then

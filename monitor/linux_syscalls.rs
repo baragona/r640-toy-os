@@ -728,13 +728,6 @@ impl Process {
             return Some(true);
         };
         let (nr, a, b, c, option) = canonical_call(gpr, op, layout);
-        if nr == super::shim_syscalls::TIMES {
-            let clock = crate::ticks::clock(1).unwrap_or((u64::MAX, 0));
-            gpr[0] = super::shim_syscalls::times(a, (clock.0, clock.1 as u32), |dst, buf| {
-                ram.copy_out(dst as usize, buf)
-            }) as u64;
-            return Some(true);
-        }
         let packages = &self.mailboxes.socket_endpoint(0)?.peer.packages.table(self.file_table)?;
         if let Some(answer) = super::package::syscall(ram, packages, nr, [a, b, c, option, gpr[7], gpr[8]]) {
             gpr[0] = answer.map_or_else(|e| (-i64::from(e)) as u64, |v| v as u64);
@@ -1250,7 +1243,7 @@ mod tests {
 
     #[test]
     fn only_shim_handlers_are_reflected() {
-        let shim = [13, 14, 39, 40, 63, 96, 102, 104, 107, 108, 110, 115, 117, 119, 126, 157, 186, 201, 218, 228, 229];
+        let shim = [13, 14, 39, 40, 63, 96, 100, 102, 104, 107, 108, 110, 115, 117, 119, 126, 157, 186, 201, 218, 228, 229];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
             assert_eq!(route(nr) == Route::Shim, shim.contains(&nr), "syscall {nr}");
         }
@@ -1956,12 +1949,11 @@ mod tests {
         MAPPED.write(vector + 24, &4u64.to_ne_bytes());
         let mut process = Process::new(0);
         for (address, expected) in [(dst, 100), (0, 100), (usize::MAX - 15, -14)] {
-            let mut call = [0; 15];
-            call[0] = 100; // times(2), using the one-second test clock
-            call[5] = address as u64;
             assert!(MAPPED.write(dst, &[0xab; 32]));
-            assert_eq!(process.call(&MAPPED, &mut call), Some(true));
-            assert_eq!(call[0] as i64, expected);
+            let clock = crate::ticks::clock(1).unwrap();
+            let result = super::super::shim_syscalls::times(address as u64, (clock.0, clock.1 as u32),
+                |out, record| MAPPED.copy_out(out as usize, record));
+            assert_eq!(result, expected);
             let mut accounting = [0; 32];
             assert!(MAPPED.read(dst, &mut accounting));
             assert_eq!(accounting, if address == dst { [0; 32] } else { [0xab; 32] });
@@ -2347,7 +2339,10 @@ mod tests {
                         9 | 10 | 11 | 42 => assert!(alive && regs[0] as i64 == -22),
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
-                        100 => assert!(alive && regs[0] == 100),
+                        100 => {
+                            assert_eq!(route(nr), Route::Shim);
+                            assert!(alive && regs[0] as i64 == -38);
+                        }
                         318 => assert!(alive && regs[0] == 0),
                         60 | 231 => assert!(!alive),
                         _ => assert!(alive && regs[0] as i64 == -38, "syscall {nr}"),

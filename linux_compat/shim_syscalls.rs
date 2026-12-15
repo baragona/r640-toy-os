@@ -100,9 +100,12 @@ pub const CLOCK_GETTIME: u64 = 228;
 pub const CLOCK_GETRES: u64 = 229;
 
 // The monitor quantizes all guest clock samples to whole milliseconds.
+#[path = "clock_resolution.rs"]
+mod clock_resolution;
+
 pub fn clock_getres(id: u64, dst: u64, write: impl FnOnce(u64, u64, u64) -> bool) -> i64 {
-    if !matches!(id, 0 | 1 | 3 | 4 | 6) { return -22; }
-    if dst == 0 || write(dst, 0, 1_000_000) { 0 } else { -14 }
+    if id >= 32 || clock_resolution::SUPPORTED & (1 << id) == 0 { return -22; }
+    if dst == 0 || write(dst, 0, clock_resolution::NANOS) { 0 } else { -14 }
 }
 
 #[test]
@@ -157,14 +160,16 @@ fn timeval_uses_realtime_microseconds_and_checked_optional_outputs() {
 pub fn times(dst: u64, sample: (u64, u32), copy: impl FnOnce(u64, &[u8; 32]) -> bool) -> i64 {
     let (seconds, nanos) = sample;
     if seconds == u64::MAX { return -22; }
-    if dst != 0 && !copy(dst, &[0; 32]) { return -14; }
+    // Keep the record on the trap stack for the checked COPY_OUT fallback.
+    let record = [0; 32];
+    if dst != 0 && !copy(dst, core::hint::black_box(&record)) { return -14; }
     let partial_ticks = u64::from(nanos) / (1_000_000_000 / CLOCK_TICKS_PER_SECOND);
     seconds.wrapping_mul(CLOCK_TICKS_PER_SECOND).wrapping_add(partial_ticks) as i64
 }
 
 #[test]
 fn times_returns_elapsed_ticks_and_checks_optional_tms() {
-    assert!(!handles_syscall(TIMES));
+    assert!(handles_syscall(TIMES));
     assert_eq!(times(0, (2, 9_999_999), |_, _| panic!()), 200);
     assert_eq!(times(7, (2, 10_000_000), |dst, buf| dst == 7 && *buf == [0; 32]), 201);
     assert_eq!(times(7, (2, 0), |_, _| false), -14);
@@ -349,6 +354,7 @@ local_calls! {
     SignalMask => [RT_SIGPROCMASK],
     TimeOfDay => [GETTIMEOFDAY],
     Time => [TIME],
+    Times => [TIMES],
     Clock => [CLOCK_GETTIME, CLOCK_GETRES],
 }
 
@@ -458,9 +464,17 @@ pub fn sleep_deadline(clock: u64, flags: u64, time: impl FnOnce() -> Result<(u64
         Ok(pair) => pair,
         Err(errno) => return Some(Err(-i64::from(errno))),
     };
+    timer_deadline(clock, flags == 0, sec, ns, millis)
+}
+
+// Both nanosleep and futex use the same millisecond clock. Zero is already
+// expired on either clock, even when the wall clock is not published yet.
+fn timer_deadline(clock: u64, relative: bool, sec: u64, ns: u64,
+    millis: impl FnOnce(u64) -> Option<u64>) -> Option<Result<Option<u64>, i64>> {
     let Some(duration) = timeout_ms(sec, ns, 1_000_000_000) else { return Some(Err(-22)) };
+    if duration == 0 { return Some(Ok(None)); }
     let now = millis(clock)?;
-    let end = if flags == 0 { now.saturating_add(duration) } else { duration };
+    let end = if relative { now.saturating_add(duration) } else { duration };
     Some(Ok((end > now).then_some(end)))
 }
 
@@ -470,6 +484,9 @@ fn sleep_deadlines_sample_once_after_validating_inputs() {
     assert_eq!(sleep_deadline(1, 2, || panic!(), |_| panic!()), Some(Err(-22)));
     assert_eq!(sleep_deadline(1, 0, || Err(14), |_| panic!()), Some(Err(-14)));
     assert_eq!(sleep_deadline(0, 0, || Ok((0, 1_000_000_000)), |_| panic!()), Some(Err(-22)));
+    for flags in [0, 1] {
+        assert_eq!(sleep_deadline(0, flags, || Ok((0, 0)), |_| panic!()), Some(Ok(None)));
+    }
     let time = || Ok((0, 1));
     assert_eq!(sleep_deadline(1, 0, time, |_| None), None);
     assert_eq!(sleep_deadline(1, 0, time, |id| Some(10 + id)), Some(Ok(Some(12))));
@@ -566,13 +583,13 @@ pub fn futex(flags: u64, value: u32, mask: u32, word: impl FnOnce() -> u32,
                 Err(errno) => return Some(Err(errno)),
                 Ok(None) => None,
                 Ok(Some((sec, ns))) => {
-                    let Some(end) = timeout_ms(sec, ns, 1_000_000_000) else { return Some(Err(-22)) };
                     let clock = u64::from(flags & REALTIME == 0);
                     // WAIT is relative, WAIT_BITSET is absolute.
-                    if end == 0 { return Some(Err(-110)); }
-                    let now = millis(clock)?;
-                    let deadline = if op == 0 { end.saturating_add(now) } else { end };
-                    if deadline <= now { return Some(Err(-110)); }
+                    let deadline = match timer_deadline(clock, op == 0, sec, ns, millis)? {
+                        Err(errno) => return Some(Err(errno)),
+                        Ok(None) => return Some(Err(-110)),
+                        Ok(Some(end)) => end,
+                    };
                     Some((clock, deadline))
                 }
             };
