@@ -17,12 +17,19 @@ mod index {
     use crate::files::package::PACKAGE_META as FILES;
     const COUNT: usize = super::channel::index_entries(FILES);
     const BYTES: usize = super::channel::index_path_bytes(FILES);
-    // Copy just the suffix so the linker need not retain the whole source table.
-    pub(crate) static INDEX_TAIL: [(&str, u64); FILES.len() - COUNT] = {
-        let mut tail = [("", 0); FILES.len() - COUNT];
-        tail.copy_from_slice(FILES.split_at(COUNT).1);
-        tail
+    use crate::files::{IndexTail, PackedIndex};
+    const TAIL: &[(&str, u64)] = FILES.split_at(COUNT).1;
+    const TAIL_BYTES: usize = {
+        let mut n = 0;
+        let mut i = 0;
+        while i < TAIL.len() {
+            n += TAIL[i].0.len();
+            i += 1;
+        }
+        n
     };
+    static PACKED: PackedIndex<{ TAIL.len() }, TAIL_BYTES> = PackedIndex::new(TAIL);
+    pub(crate) const INDEX_TAIL: IndexTail = PACKED.view();
 
     #[link_section = ".image_index"]
     static PATHS: [u8; BYTES] = {
