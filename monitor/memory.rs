@@ -530,15 +530,16 @@ impl LinuxPages {
         f(&self.0[..])
     }
 
-    fn clear_bytes(&self) -> Option<()> {
+    fn clear_bytes(&self, end: usize) -> Option<()> {
+        let len = end.checked_sub(BANK_BASE)?;
         #[cfg(not(test))]
         if FIRMWARE_BANKS {
             return self.8.wait(|slot| {
-                clear_exclusive(slot.as_deref_mut()?);
+                clear_exclusive(slot.as_deref_mut()?.get_mut(..len)?);
                 Some(())
             });
         }
-        for byte in self.0.iter() { byte.store(0, Relaxed); }
+        for byte in self.0.get(..len)? { byte.store(0, Relaxed); }
         Some(())
     }
 
@@ -1353,6 +1354,8 @@ impl Ram {
     }
 }
 
+enum Reset { Exec, Reclaim }
+
 #[repr(C)]
 pub struct Ept {
     root: EptDirectory,
@@ -1466,7 +1469,6 @@ impl Ept {
     /// The caller must exclude guest entry through the complete reload. A failed
     /// reload leaves the process stopped. Device and kernel images are ineligible.
     pub(super) fn reload_process(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
-        use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
         let reloadable = super::channel::PREFORK && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild)
             || super::channel::CONTAINER_PROCESS && matches!(role, Role::ExecChild | Role::PeerProcess)
             || super::channel::PEER_FORK && matches!(role, Role::Worker(_))
@@ -1475,7 +1477,7 @@ impl Ept {
             return None;
         }
         ram.high()?;
-        self.scrub(ram, PAGE_WINDOW / PAGE..PAGE_WINDOW / PAGE + PAGE_SLOTS)?;
+        self.scrub(ram, Reset::Exec)?;
         self.init(ram, role, elf)
     }
 
@@ -1484,7 +1486,7 @@ impl Ept {
     pub(super) fn reclaim(&mut self, ram: &Ram, expected: Option<usize>) -> Option<()> {
         use core::sync::atomic::Ordering::{Acquire, Release};
         if ram.3.load(Acquire) != expected.unwrap_or(usize::MAX) { return None; }
-        self.scrub(ram, 0..0)?;
+        self.scrub(ram, Reset::Reclaim)?;
         self.root = EptDirectory::empty();
         self.storage = None;
         ram.revoke_storage();
@@ -1497,7 +1499,14 @@ impl Ept {
         Some(())
     }
 
-    fn scrub(&mut self, ram: &Ram, grants: core::ops::Range<usize>) -> Option<()> {
+    fn scrub(&mut self, ram: &Ram, reset: Reset) -> Option<()> {
+        use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
+        // Exec retains the same Ram and its immutable address limit. Only
+        // reclaim can release a bank to a VM with a larger address space.
+        let (grants, end) = match reset {
+            Reset::Exec => (PAGE_WINDOW / PAGE..PAGE_WINDOW / PAGE + PAGE_SLOTS, ram.limit()),
+            Reset::Reclaim => (0..0, LINUX_END),
+        };
         ram.release_shared();
         // The capability manager owns the optional grant window across exec.
         // Mailbox frames live outside Ram and keep their own lifetime.
@@ -1508,7 +1517,7 @@ impl Ept {
         }
         let bank = ram.high();
         if let Some(bank) = bank {
-            bank.clear_bytes()?;
+            bank.clear_bytes(end)?;
             for byte in &bank.1 { byte.store(0, Relaxed); }
             bank.2.store(0, Relaxed);
             bank.7.store(false, Relaxed);
@@ -2171,4 +2180,23 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
             }
         }
     }
+}
+
+#[test]
+fn exec_clears_the_addressable_bank_and_reclaim_clears_the_tail() {
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    let end = RAM.limit();
+    let mut ept = Ept::new();
+    let last = end - BANK_BASE - 1;
+    HIGH.0[last].store(1, Relaxed);
+    HIGH.0[LINUX_END - BANK_BASE - 1].store(2, Relaxed);
+    ept.scrub(&RAM, Reset::Exec).unwrap();
+    assert_eq!(HIGH.0[last].load(Relaxed), 0);
+    if end < LINUX_END {
+        assert!(RAM.physical(end).is_none());
+        assert_eq!(HIGH.0[LINUX_END - BANK_BASE - 1].load(Relaxed), 2);
+    }
+    ept.reclaim(&RAM, None).unwrap();
+    assert_eq!(HIGH.0[LINUX_END - BANK_BASE - 1].load(Relaxed), 0);
 }
