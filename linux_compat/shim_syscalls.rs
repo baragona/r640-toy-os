@@ -426,3 +426,53 @@ fn exchange_snapshots_alias_and_skips_output_on_fault() {
     assert_eq!(exchange_user(1, 2, [0; 8], |_, _| false, |_, _| panic!()), None);
     assert_eq!(exchange_user(0, 2, [0; 8], |_, _| panic!(), |_, _| false), None);
 }
+
+// Decode while the caller holds the wait queue lock. Never touch a timeout
+// for a wake, or for a wait whose expected value already mismatches.
+#[derive(Debug, PartialEq)]
+pub enum Futex {
+    Wake { count: u32, bits: u32 },
+    Wait { bits: u32, deadline: Option<(u64, u64)> },
+}
+
+pub fn futex(flags: u64, value: u32, mask: u32, word: impl FnOnce() -> u32,
+    timeout: impl FnOnce() -> Result<Option<(u64, u64)>, i64>,
+    millis: impl FnOnce(u64) -> Option<u64>) -> Option<Result<Futex, i64>> {
+    const PRIVATE: u64 = 128;
+    const REALTIME: u64 = 256;
+    let op = flags & !(PRIVATE | REALTIME);
+    let bits = if matches!(op, 9 | 10) { mask } else { u32::MAX };
+    if bits == 0 { return Some(Err(-22)); }
+    match op {
+        1 | 10 => Some(Ok(Futex::Wake { count: value, bits })),
+        0 | 9 => {
+            if word() != value { return Some(Err(-11)); }
+            let deadline = match timeout() {
+                Err(errno) => return Some(Err(errno)),
+                Ok(None) => None,
+                Ok(Some((sec, ns))) => {
+                    let Some(end) = timeout_ms(sec, ns, 1_000_000_000) else { return Some(Err(-22)) };
+                    let clock = u64::from(flags & REALTIME == 0);
+                    // WAIT is relative, WAIT_BITSET is absolute.
+                    Some((clock, if op == 0 { end.saturating_add(millis(clock)?) } else { end }))
+                }
+            };
+            Some(Ok(Futex::Wait { bits, deadline }))
+        }
+        _ => Some(Err(-38)),
+    }
+}
+
+#[test]
+fn futex_reads_only_required_arguments_and_samples_relative_time_once() {
+    assert_eq!(futex(129, 2, 0, || panic!(), || panic!(), |_| panic!()),
+        Some(Ok(Futex::Wake { count: 2, bits: u32::MAX })));
+    assert_eq!(futex(9, 0, 0, || panic!(), || panic!(), |_| panic!()), Some(Err(-22)));
+    assert_eq!(futex(0, 1, 0, || 2, || panic!(), |_| panic!()), Some(Err(-11)));
+    let time = || Ok(Some((1, 0)));
+    assert_eq!(futex(9 | 256, 1, 7, || 1, time, |_| panic!()),
+        Some(Ok(Futex::Wait { bits: 7, deadline: Some((0, 1000)) })));
+    assert_eq!(futex(128, 1, 0, || 1, time, |_| Some(50)),
+        Some(Ok(Futex::Wait { bits: u32::MAX, deadline: Some((1, 1050)) })));
+    assert_eq!(futex(0, 1, 0, || 1, time, |_| None), None);
+}

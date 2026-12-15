@@ -904,43 +904,24 @@ impl Threads {
                 if a % 4 != 0 || !ram.user_range(a as usize, 4, false) {
                     return Some(EFAULT);
                 }
-                let op = b & !0x180;
-                let bits = if matches!(op, 9 | 10) {
-                    f as u32
-                } else {
-                    u32::MAX
+                use super::shim_syscalls::{futex, Futex};
+                let word = || {
+                    let mut bytes = [0; 4];
+                    ram.read(a as usize, &mut bytes);
+                    u32::from_ne_bytes(bytes)
                 };
-                if bits == 0 {
-                    return Some(EINVAL);
-                }
-                match op {
-                    1 | 10 => self.wake(a as usize, c as u32, bits),
-                    0 | 9 => {
-                        let mut word = [0; 4];
-                        ram.read(a as usize, &mut word);
-                        if u32::from_ne_bytes(word) != c as u32 {
-                            return Some(EAGAIN);
-                        }
-                        let deadline = if d == 0 {
-                            None
-                        } else {
-                            if !ram.user_range(d as usize, 16, false) {
-                                return Some(EFAULT);
-                            }
-                            let sec = read64(ram, d as usize);
-                            let ns = read64(ram, d as usize + 8);
-                            let Some(mut end) = super::shim_syscalls::timeout_ms(sec, ns, 1_000_000_000)
-                                else { return Some(EINVAL) };
-                            let clock = if b & 256 != 0 { 0 } else { 1 };
-                            if op == 0 {
-                                end = end.saturating_add(millis(clock)?);
-                            }
-                            Some((clock, end))
-                        };
+                let timeout = || {
+                    if d == 0 { return Ok(None); }
+                    if !ram.user_range(d as usize, 16, false) { return Err(-14); }
+                    Ok(Some((read64(ram, d as usize), read64(ram, d as usize + 8))))
+                };
+                match futex(b, c as u32, f as u32, word, timeout, millis)? {
+                    Err(errno) => errno as u64,
+                    Ok(Futex::Wake { count, bits }) => self.wake(a as usize, count, bits),
+                    Ok(Futex::Wait { bits, deadline }) => {
                         self.wait_on_futex(a as usize, bits, deadline);
                         0
                     }
-                    _ => (-38i64) as u64,
                 }
             }
             60 if self.slots.iter().filter(|t| t.id != 0).count() > 1 => {
