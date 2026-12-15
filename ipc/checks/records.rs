@@ -21,12 +21,16 @@ fuzz_target!(|input: &[u8]| {
     let cursors = [AtomicU32::new(start), AtomicU32::new(start)];
     let tx = lane::Producer { bytes, head: &head, readers: cursors.each_ref() };
     let control = region::Control::new(0b111);
+    let mut writer = true;
     let mut live = [true; 2];
     let mut queues = [VecDeque::new(), VecDeque::new()];
     while let Some((&op, rest)) = ops.split_first() {
         ops = rest;
         let len = usize::from(op & 63);
-        if matches!(op, 0x80 | 0xc0) {
+        if op == 0 {
+            writer = false;
+            control.depart(0);
+        } else if matches!(op, 0x80 | 0xc0) {
             // A zero-length read drops this reader, even with outstanding data.
             let i = usize::from(op >> 6) & 1;
             live[i] = false;
@@ -35,7 +39,9 @@ fuzz_target!(|input: &[u8]| {
         } else if op < 128 {
             let Some((record, tail)) = ops.split_at_checked(len) else { break };
             ops = tail;
-            if op >= 64 || !live.iter().all(|&v| v) {
+            if !writer {
+                assert_eq!(tx.broadcast(&control, record), Ok(None));
+            } else if op >= 64 || !live.iter().all(|&v| v) {
                 let room = bytes.len() - queues[0].len().max(queues[1].len());
                 let count = len.min(room);
                 let expected = live.contains(&true).then_some(count);
@@ -60,6 +66,8 @@ fuzz_target!(|input: &[u8]| {
             assert_eq!(rx.read(&mut out[..len], false), Ok(n));
             assert!(out[..n].iter().copied().eq(q.drain(..n)));
         }
+        let members = u32::from(writer) | (u32::from(live[0]) << 1) | (u32::from(live[1]) << 2);
+        assert_eq!(control.snapshot(), region::Snapshot { members, epoch: 4 - members.count_ones() });
         if live == [true, true] {
             assert_eq!(tx.room(), Ok(bytes.len() - queues[0].len().max(queues[1].len())));
         }

@@ -92,3 +92,19 @@ fn departing_reader_can_delay_only_the_racing_publication() {
         assert_eq!(out, [2]);
     });
 }
+
+#[test]
+fn simultaneous_departures_advance_epoch_once_per_member() {
+    loom::model(|| {
+        let control = Arc::new(region::Control::new(0b111));
+        let peer = control.clone();
+        let exit = thread::spawn(move || peer.depart(1));
+        control.depart(0);
+        control.depart(0);
+        let state = control.snapshot();
+        assert_eq!(state.members & 1, 0);
+        assert_eq!(state.epoch, 4 - state.members.count_ones());
+        exit.join().unwrap();
+        assert_eq!(control.snapshot(), region::Snapshot { members: 4, epoch: 3 });
+    });
+}
