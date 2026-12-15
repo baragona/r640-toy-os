@@ -743,6 +743,13 @@ impl<'a> Sockets<'a> {
         let frame = self.poll_socket(out);
         let pool = &Link::socket_endpoint(0).own.packages;
         self.events.discard_rights(&mut self.files, pool.table(0)?);
+        // A local RPC can publish immediately after descriptor cleanup.
+        // Preserve packet ordering and retry an occupied reply lane on the
+        // next pass without consuming another request into the same buffer.
+        if frame.is_none() && self.reply_len != 0
+            && Link::socket_reply(self.slot, &self.reply[..self.reply_len]) {
+            self.reply_len = 0;
+        }
         let mut n = frame?;
         if n < 34 || out[12..14] != [8, 0] || out[30..34] != crate::net::ADDRESS { return Some(n); }
         // Deliver local TCP through the same receive path, without touching the NIC.
@@ -821,12 +828,7 @@ impl<'a> Sockets<'a> {
             }
             return Some(n);
         }
-        if self.reply_len != 0 {
-            if Link::socket_reply(self.slot, &self.reply[..self.reply_len]) {
-                self.reply_len = 0;
-            }
-            return None;
-        }
+        if self.reply_len != 0 { return None; }
         // Visit each endpoint at most once. A sleeping reader must not
         // force a new network and descriptor sweep before every later call.
         let start = self.slot;

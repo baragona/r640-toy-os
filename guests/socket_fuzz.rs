@@ -1496,8 +1496,15 @@ fn socket_packets_and_ethernet_frames() {
         peer: &link::SOCKET_RETURN[0],
     };
     let ioctl = [abi::IOCTL, 1, u64::MAX, 0].into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+    // Complete a local call in one visit. Leave the first reply unread
+    // while issuing a second call to exercise reply-lane backpressure.
     assert!(caller.send(&ioctl));
     service.poll(&mut output);
+    assert!(caller.unread());
+    assert!(caller.send(&ioctl));
+    service.poll(&mut output);
+    assert_eq!(caller.receive(&mut reply), Received::Message(8));
+    assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -25);
     service.poll(&mut output);
     assert_eq!(caller.receive(&mut reply), Received::Message(8));
     assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -25);
