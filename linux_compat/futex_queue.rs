@@ -64,13 +64,18 @@ impl<const N: usize> FutexQueue<N> {
     }
 
     fn enqueue(&mut self, slot: usize, addr: usize) {
+        let key = bucket(addr);
         // A timed-out or interrupted slot may still be in the queue.
         if let Some(i) = self.order[..self.len].iter().position(|&(n, _)| usize::from(n) == slot) {
+            let old = self.order[i].1;
             self.order[i..self.len].rotate_left(1);
+            // Another waiter may still occupy the old hash bucket.
+            if old != key && !self.order[..self.len - 1].iter().any(|&(_, tag)| tag == old) {
+                self.buckets &= !(1 << old);
+            }
         } else {
             self.len += 1;
         }
-        let key = bucket(addr);
         self.order[self.len - 1] = (slot as u8, key);
         self.buckets |= 1 << key;
     }
@@ -189,4 +194,18 @@ fn interrupted_waits_need_no_clock_and_stale_wakes_do_not_end_sleep() {
     assert_eq!(queue.wake(4, 1, 1, &mut slots, |w| w), 0);
     assert_eq!(slots[0].unwrap().expired(|_| Some(3)), Some(Some(0)));
     assert_eq!(Wait::Interrupted.expired(|_| panic!()), Some(Some(-4)));
+}
+
+#[test]
+fn replacing_waiter_keeps_only_occupied_buckets() {
+    let mut queue = FutexQueue::<2>::new();
+    let a = 4096;
+    let b = a + 4;
+    queue.enqueue(0, a);
+    queue.enqueue(1, a + 256); // same bucket as a
+    queue.enqueue(0, b);
+    assert_eq!(queue.buckets, (1 << bucket(a)) | (1 << bucket(b)));
+    queue.enqueue(1, b);
+    assert_eq!(queue.buckets, 1 << bucket(b));
+    assert_eq!(queue.wake(a, 1, 1, &mut [None::<Wait>; 2], |_| panic!("stale bucket scanned")), 0);
 }
