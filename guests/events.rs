@@ -432,11 +432,13 @@ impl<'a> Events<'a> {
         0
     }
     fn stream_buffers(&self) -> Result<[usize; 2], i64> {
-        // Live descriptions own buffers, so dup, fork and last-close need no
-        // separate bookkeeping. A reused buffer exposes only newly written bytes.
+        // After the last peer closes, no writer can reach this endpoint.
+        // Keep its receive buffer only until the final data or record drains.
         let mut used = [false; STREAM_BUFFERS];
         for d in self.objects.iter().flatten() {
-            if let Object::LocalStream { buffer, .. } = &d.object { used[*buffer] = true; }
+            if let Object::LocalStream { buffer, peer, len, delivery, .. } = &d.object {
+                if peer.is_some() || *len != 0 || delivery.queued() { used[*buffer] = true; }
+            }
         }
         let mut free = (0..STREAM_BUFFERS).filter(|&i| !used[i]);
         Ok([free.next().ok_or(-105i64)?, free.next().ok_or(-105i64)?]) // ENOBUFS
@@ -1444,7 +1446,9 @@ fn stream_buffers_follow_the_last_alias_and_reuse_starts_empty() {
     assert_eq!(events.duplicate_at(b, 8, false), 8);
     // Fill the remaining buffers without depending on the per-process fd limit.
     for buffer in 2..STREAM_BUFFERS {
-        events.allocate(Events::stream(buffer, None, None, Delivery::Stream), 0).unwrap();
+        let mut occupied = Events::stream(buffer, None, None, Delivery::Stream);
+        if let Object::LocalStream { len, .. } = &mut occupied { *len = 1; }
+        events.allocate(occupied, 0).unwrap();
     }
     events.close(a);
     events.close(b);
@@ -1453,6 +1457,28 @@ fn stream_buffers_follow_the_last_alias_and_reuse_starts_empty() {
     events.close(8);
     let [_, fresh] = events.socket_pair(1).unwrap();
     assert_eq!(events.read(fresh as u64, &mut [0]), -11);
+}
+
+#[test]
+fn drained_disconnected_stream_releases_storage_before_close() {
+    let mut events = Events::new();
+    let [a, b] = events.socket_pair(1).unwrap().map(|fd| fd as u64);
+    assert_eq!(events.write(a, b"xy"), 2);
+    assert_eq!(events.close(a), 0);
+    let mut byte = [0];
+    assert_eq!(events.read(b, &mut byte), 1);
+    assert_eq!(byte, [b'x']);
+    assert_ne!(events.stream_buffers().ok(), Some([0, 1]));
+    assert_eq!(events.read(b, &mut byte), 1);
+    assert_eq!(byte, [b'y']);
+    assert_eq!(events.stream_buffers(), Ok([0, 1]));
+    let [tx, rx] = events.socket_pair(1).unwrap().map(|fd| fd as u64);
+    assert_eq!(events.write(tx, b"z"), 1);
+    assert_eq!(events.peek(b, &mut byte), 0);
+    assert_eq!(events.read(b, &mut byte), 0);
+    assert_eq!(events.write(b, b"!"), -32);
+    assert_eq!(events.read(rx, &mut byte), 1);
+    assert_eq!(byte, [b'z']);
 }
 
 #[test]
