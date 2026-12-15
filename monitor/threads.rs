@@ -108,6 +108,31 @@ struct SignalDelivery {
     restorer: u64,
     mask: u64,
 }
+// Keep the disposition layout shared with the shim. Snapshot the record
+// under the thread-group lock before checking either instruction pointer.
+struct Disposition {
+    signal: SignalDelivery,
+    flags: u64,
+}
+impl Disposition {
+    fn read(ram: &Ram, number: u64) -> Option<Self> {
+        let base = super::memory::SIGNAL_ACTIONS + super::shim_syscalls::action_offset(number, false)?;
+        let mut record = super::shim_syscalls::SignalAction::default();
+        ram.read(base, &mut record).then_some(())?;
+        let [handler, flags, restorer, mask] = record.as_chunks::<8>().0 else { return None };
+        let signal = SignalDelivery { number, handler: u64::from_le_bytes(*handler),
+            restorer: u64::from_le_bytes(*restorer), mask: u64::from_le_bytes(*mask) };
+        Some(Self { signal, flags: u64::from_le_bytes(*flags) })
+    }
+
+    fn delivery(self, ram: &Ram, allow_restart: bool) -> Option<SignalDelivery> {
+        const RESTORER: u64 = 0x04000000;
+        const RESTART: u64 = 0x10000000;
+        let flags = if allow_restart { self.flags & !RESTART } else { self.flags };
+        (flags == RESTORER && ram.executable_address(self.signal.handler)
+            && ram.executable_address(self.signal.restorer)).then_some(self.signal)
+    }
+}
 struct SignalReturn {
     registers: Registers,
     state: UserState,
@@ -521,22 +546,15 @@ impl Threads {
     // until a thread can take it, without overwriting another delivery.
     pub fn request_signal(&mut self, ram: &Ram, signal: FatalSignal) -> TermAction {
         let number = signal as u64;
-        let base = super::memory::SIGNAL_ACTIONS + (number as usize - 1) * 32;
-        let handler = read64(ram, base);
-        if handler == 1 { return TermAction::Consumed; }
+        let Some(action) = Disposition::read(ram, number) else { return TermAction::Terminate };
+        if action.signal.handler == 1 { return TermAction::Consumed; }
         let Some((_, t)) = self.slots.iter_mut().enumerate().find(|(slot, t)| {
             t.id != 0 && t.syscall.poll_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(*slot))) & (1 << (number - 1)) == 0
         }) else { return TermAction::Deferred; };
-        if handler == 0 { return TermAction::Terminate; }
+        if action.signal.handler == 0 { return TermAction::Terminate; }
         if t.pending_signal.is_some() || t.signal_return.is_some() { return TermAction::Deferred; }
-        let restorer = read64(ram, base + 16);
-        const RESTORER: u64 = 0x04000000;
-        const RESTART: u64 = 0x10000000;
-        if read64(ram, base + 8) & !RESTART != RESTORER
-            || !ram.executable_address(handler) || !ram.executable_address(restorer) {
-            return TermAction::Terminate;
-        }
-        t.pending_signal = Some(SignalDelivery { number, handler, restorer, mask: read64(ram, base + 24) });
+        let Some(signal) = action.delivery(ram, true) else { return TermAction::Terminate };
+        t.pending_signal = Some(signal);
         t.interrupt_for_signal();
         TermAction::Consumed
     }
@@ -647,15 +665,7 @@ impl Threads {
             && read64(ram, ram.signal_mask_slot(slot)) & (1 << (SIGCHLD - 1)) == 0
             && UserState::can_deliver_signal()? {
             self.child_notice = false;
-            let base = super::memory::SIGNAL_ACTIONS + (SIGCHLD as usize - 1) * 32;
-            let handler = read64(ram, base);
-            let restorer = read64(ram, base + 16);
-            const RESTORER: u64 = 0x04000000;
-            const RESTART: u64 = 0x10000000;
-            if read64(ram, base + 8) & !RESTART == RESTORER && ram.executable_address(handler)
-                && ram.executable_address(restorer) {
-                t.pending_signal = Some(SignalDelivery { number: SIGCHLD, handler, restorer, mask: read64(ram, base + 24) });
-            }
+            t.pending_signal = Disposition::read(ram, SIGCHLD)?.delivery(ram, true);
         }
         if let Some(signal) = &t.pending_signal {
             let bit = 1u64 << (signal.number - 1);
@@ -777,15 +787,11 @@ impl Threads {
                 let pid = read64(ram, ram.process_ids_slot(self.active)) as u32;
                 if a != u64::from(pid) || b == 0 { return Some((-3i64) as u64); }
                 let Some(slot) = self.slots.iter().position(|t| u64::from(t.id) == b) else { return Some((-3i64) as u64) };
-                let base = super::memory::SIGNAL_ACTIONS + (SIGUSR1 as usize - 1) * 32;
-                let handler = read64(ram, base);
-                if handler == 1 { return Some(0); }
-                let restorer = read64(ram, base + 16);
-                if read64(ram, base + 8) != 0x04000000 || !ram.executable_address(handler) || !ram.executable_address(restorer) {
-                    return Some((-95i64) as u64);
-                }
+                let action = Disposition::read(ram, SIGUSR1)?;
+                if action.signal.handler == 1 { return Some(0); }
+                let Some(signal) = action.delivery(ram, false) else { return Some((-95i64) as u64) };
                 let t = &mut self.slots[slot];
-                t.pending_signal = Some(SignalDelivery { number: SIGUSR1, handler, restorer, mask: read64(ram, base + 24) });
+                t.pending_signal = Some(signal);
                 if t.syscall.poll_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_slot(slot))) & USR1_MASK == 0 {
                     t.interrupt_for_signal();
                 }
