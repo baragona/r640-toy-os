@@ -849,7 +849,10 @@ fn physical_bank_assignment_has_one_owner() {
     assert!(SECOND.high().is_none());
     let mut ept = Ept::new();
     ept.init(&FIRST, channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
-    let address = FIRST.program_break(0) - 1;
+    // A static ELF can end in read-only code or have no high data segment.
+    // Write to an explicitly allocated page in the bank being reclaimed.
+    let address = FIRST.map_anonymous(PAGE, 3).unwrap();
+    assert!(address >= memory::STACK_TOP);
     assert!(FIRST.write(address, &[77]));
     assert!(ept.reclaim(&FIRST, Some(1)).is_none());
     assert!(SECOND.assign_bank(0).is_none());
