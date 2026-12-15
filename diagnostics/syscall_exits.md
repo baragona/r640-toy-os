@@ -25,7 +25,7 @@ QMP reads a running VM, so a snapshot may split an exit and its result.
 The third samples all VMs in one pass per snapshot. Each output row starts
 with the decimal VM index. Reused worker slots accumulate counts across
 executables, so correlate the interval with worker start and exit events.
-A validated SYSCALL reflected to the shim still counts as one exit.
+Only syscalls forwarded to the monitor count as syscall exits.
 Additional shim CPUID exits are separate rows. Timer exits, page faults,
 invalid instructions and calls completed without exits are outside this
 profile. Counts measure exits, not successful calls or elapsed CPU time.
@@ -179,8 +179,7 @@ on every core before reusing backing pages.
 
 The monitor and the freestanding shim compile the same local syscall list
 in `linux_compat/shim_syscalls.rs`. Each number selects one shim handler.
-The monitor rejects conflicting registrations at compile time. A local
-handler still pays for entry and any explicit copy hypercalls.
+The monitor rejects conflicting registrations at compile time. Local entry costs no VM exit. Explicit copy hypercalls still exit.
 
 The shim copies clock results, the 390-byte `uname` record, and signal-mask
 words directly within the permanently mapped initial stack. The loader
@@ -188,22 +187,22 @@ guarantees the full interval for every Linux role. Other buffers still use
 checked monitor copies through a single assembly stub. The shim, monitor
 and profiler use the same `CopyOp` values for output and word exchange.
 The monitor checks the full leaf before touching guest memory. A stack-backed
-`uname` avoids service IPC and the copy exit. Syscall entry still exits.
+`uname` avoids service IPC and the copy exit. Local entry stays in the guest.
 Run `linux_compat/tests/stack_copy.py` with the shim build directory to
 exercise the compiled handler without a monitor. This includes `times(2)`,
 which truncates published monotonic milliseconds to 100 Hz ticks and
 returns zero for the four untracked process and child CPU counters.
 The test also checks `getresuid` and `getresgid` against the scalar calls.
-The shim stores each ID in order. Each destination outside the permanent
-stack still costs a copy hypercall. A fault ends the sequence immediately.
-The test enters the Rust dispatcher directly, so it cannot measure VM exits.
+The shim stores each ID in order. Destinations outside the permanent
+stack and low ELF window require a copy hypercall. A fault ends the sequence immediately.
+The userspace test substitutes NOPs for privileged STAC and CLAC in its
+private code copy. Use the QEMU probe below to exercise SMAP and count exits.
 
 The monitor now completes rt_sigaction on the original SYSCALL exit under
 the same thread-group lock used for delivery. It uses the shared shim
 validator and snapshots overlapping input before copying out. No helper
 exit is needed. Profile slot 2 stays reserved for historical samples.
-Zero exits still require local entry, fault-aware copies and synchronized
-delivery inside the guest.
+Local disposition changes still require synchronization with signal delivery.
 
 The following measurements predate that change.
 
@@ -292,13 +291,11 @@ exits. Timer and other unprofiled exits remain outside this budget.
 
 ## Local entry
 
-Build both the shim and firmware with `LOCAL_SYSCALL_ENTRY=1` for this
-experiment. Leave it unset for the reflected baseline. VMX switches STAR,
-LSTAR and FMASK for Linux guests. Local entry requires SMEP and SMAP.
-The shim finds its supervisor stack via TR and the pinned GDT, then builds
-the same IRET frame used by the reflected path. For nonlocal calls the forwarding stub
-exits via CPUID with the original syscall arguments. The monitor restores
-user state and reuses its existing dispatcher.
+Linux guests use a single syscall entry path. VMX switches STAR, LSTAR
+and FMASK. The shim requires SMEP and SMAP. It finds its supervisor stack
+via TR and the pinned GDT, then builds an IRET frame. For nonlocal calls
+the forwarding stub exits via CPUID with the original syscall arguments.
+The monitor restores user state and reuses its existing dispatcher.
 
 The shim copies output and exchanges signal-mask words directly in the
 permanent user stack and low ELF window. CR0.WP enforces read-only mappings.
@@ -314,16 +311,15 @@ a waiter and waker from both missing each other. A collision or stale nonzero
 hint sends the wake through the normal syscall path.
 
 Use [local_entry.S](local_entry.S) as a static x86-64 ELF at 0x100000 with
-separate code pages and no mapping at 0x118000. Run the same binary in both
-builds. Each process checks 1,000 getpid, private wake and uname results,
+separate code pages and no mapping at 0x118000. Run it in two simultaneous private containers. Each process checks 1,000 getpid, private wake and uname results,
 then expects EFAULT for an unmapped uname buffer. It also installs a signal
 mask from the ELF, attempts an invalid replacement and reads the mask back.
 Require a serial exit
 status of zero before interpreting the counters. Status 77 means a check failed.
 
-Nested QEMU/KVM on an R640, two simultaneous private containers, same
-probe in each. Both exited with status zero in both builds. Counts below
-are QMP totals across both processes.
+Nested QEMU/KVM on an R640. Counts are QMP totals across both processes.
+The reflected column is a historical comparison from commit `12df318`.
+Both processes exited with status zero in each run.
 
 | Counted exit | Reflected | LSTAR |
 | --- | ---: | ---: |

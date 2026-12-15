@@ -16,13 +16,9 @@ shim_start:
     mov ${signal_actions}, %edx
     mov %r12, %rcx
     xor %r12d, %r12d
-    .if {local}
     stac /* initial_stack writes the validated user launch buffer */
-    .endif
     call initial_stack
-    .if {local}
     clac
-    .endif
     test %rax, %rax
     jz .Linvalid
     mov %rax, %rdi
@@ -42,13 +38,6 @@ shim_start:
 .Linvalid:
     ud2
 
-/* The monitor reflects a native SYSCALL #UD for calls handled by this shim.
- * The interrupt gate switches to this vCPU's RSP0. RCX and R11 are
- * the only syscall-clobbered registers besides the result in RAX. */
-.org 128
-.global shim_syscall_entry
-shim_syscall_entry:
-    jmp .Lsave
 .org 144
 .global shim_forward
 shim_forward:
@@ -110,7 +99,7 @@ shim_lstar:
     jne shim_forward
     jmp .Lframe
 .Lsave:
-    /* Preserve syscall arguments across the SysV Rust call. Hardware pushed
+    /* Preserve syscall arguments across the SysV Rust call. We pushed
      * five words on the aligned RSP0 stack, so one more word aligns CALL. */
     push %rdi
     push %rsi

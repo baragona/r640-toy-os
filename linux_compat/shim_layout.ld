@@ -3,7 +3,6 @@ ENTRY(shim_start)
 SECTIONS {
     . = shim_load_base;
     .shim : { KEEP(*(.text.entry)) *(.text .text.*) }
-    ASSERT(shim_syscall_entry == shim_load_base + 128, "guest IDT handler address")
     ASSERT(shim_forward == shim_load_base + 144, "syscall forwarding address")
     ASSERT(shim_lstar == shim_load_base + 160, "LSTAR address")
     ASSERT(copy_store == shim_load_base + 448 && copy_failed == shim_load_base + 456, "copy exception table")

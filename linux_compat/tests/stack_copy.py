@@ -26,6 +26,14 @@ def reserve(base, size):
 
 
 image = (build / "shim.bin").read_bytes()
+# A userspace process cannot execute STAC/CLAC. Emulate these two SMAP
+# instructions as no-ops in the test copy of the code page only. The QEMU
+# entry probe runs the pristine image with hardware access checks enabled.
+code = image[:4096]
+for instruction in (bytes.fromhex("0f 01 cb"), bytes.fromhex("0f 01 ca")):
+    assert instruction in code
+    code = code.replace(instruction, b"\x90" * 3)
+image = code + image[4096:]
 base = address("shim_start")
 reserve(base, len(image) + 4096)
 c.memmove(base, image, len(image))

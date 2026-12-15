@@ -994,17 +994,15 @@ impl Threads {
                 let key = futex_queue::bucket(a as usize);
                 let hint = super::shim_syscalls::FUTEX_HINTS + usize::from(key);
                 // Group lock serializes writers. A stale one only forces an exit.
-                if super::shim_syscalls::LOCAL_ENTRY {
-                    ram.write(hint, &[1]).then_some(())?;
-                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                }
+                ram.write(hint, &[1]).then_some(())?;
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                 let request = super::shim_syscalls::futex_request([a, b, c, d, 0, f],
                     |ptr, len| ram.user_range(ptr, len, false), |ptr, bytes| ram.copy_in(ptr, bytes), millis)?;
                 let result = match request {
                     Err(errno) => errno as u64,
                     Ok(op) => self.futexes.apply(self.active, a as usize, op, &mut self.slots, |t| &mut t.wait)?,
                 };
-                if super::shim_syscalls::LOCAL_ENTRY && !self.futexes.occupied(key) {
+                if !self.futexes.occupied(key) {
                     ram.write(hint, &[0]).then_some(())?;
                 }
                 result
@@ -1868,13 +1866,12 @@ fn private_futex_hint_survives_a_colliding_wake() {
     regs.gpr[4] = 128;
     assert_eq!(group.call(&RAM, &mut regs), Some(0));
     assert!(group.futex_waiting(0));
-    let expected = u8::from(super::shim_syscalls::LOCAL_ENTRY);
-    assert_eq!(published(), expected);
+    assert_eq!(published(), 1);
     regs.gpr[4] = 129;
     regs.gpr[3] = 1;
     regs.gpr[5] = collision as u64;
     assert_eq!(group.call(&RAM, &mut regs), Some(0));
-    assert_eq!(published(), expected);
+    assert_eq!(published(), 1);
     regs.gpr[5] = addr as u64;
     assert_eq!(group.call(&RAM, &mut regs), Some(1));
     assert_eq!(published(), 0);

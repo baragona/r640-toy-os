@@ -93,9 +93,7 @@ and available memory still determine whether a packaged program runs.
 
 ### Private buffer allocation
 
-Build with `LINUX_OVERCOMMIT=0` for programs that handle allocation failure
-by retrying with smaller buffers. Ordinary anonymous read/write allocations
-then need backing up front or return ENOMEM. The default permits buffers of
-at least 2 MiB to fall back to demand paging. Touching an unbacked page
-after the grant runs out can terminate the process. This setting covers the
-whole EFI image and leaves explicit PROT_NONE reservations unchanged.
+Private anonymous read/write buffers smaller than 2 MiB require backing
+up front. Larger buffers can fall back to demand paging. Touching an
+unbacked page after the grant runs out can terminate the process.
+Explicit PROT_NONE reservations still defer allocation.

@@ -1,13 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // Number of logical processors reserved for the monitor.
-pub const CORES: usize = match option_env!("SMP") {
-    Some(mode) if matches!(mode.as_bytes(), b"pool") => {
-        settings(option_env!("SMP_CORES"), [5])[0] as usize
-    }
-    Some(mode) if matches!(mode.as_bytes(), b"0") => 1,
-    _ => 5,
-};
+pub const CORES: usize = settings(option_env!("SMP_CORES"), [5])[0] as usize;
 const _: () = assert!(CORES > 0 && CORES <= 32);
 pub(crate) const fn settings<const N: usize>(text: Option<&str>, default: [u32; N]) -> [u32; N] {
     let Some(text) = text else {

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use super::shim_syscalls::LOCAL_ENTRY;
 use super::vmcs_fields::*;
 use crate::cpu::{cr0, cr3, cr4, fixed, msr, write_msr, MsrRead, MsrWrite};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
@@ -141,13 +140,7 @@ impl Hardware {
         const STIBP: u32 = 1 << 27;
         const FLUSH_L1D: u32 = 1 << 28;
         const MD_CLEAR: u32 = 1 << 10;
-        let required = IBRS_IBPB
-            | STIBP
-            | if crate::smp::enabled() && option_env!("SMP") != Some("pool") {
-                0
-            } else {
-                FLUSH_L1D | MD_CLEAR
-            };
+        let required = IBRS_IBPB | STIBP | FLUSH_L1D | MD_CLEAR;
         if features & required != required || msr(MsrRead::ApicBase) & (1 << 11) == 0 {
             return None;
         }
@@ -188,7 +181,7 @@ impl Hardware {
         Some(Self {
             revision,
             host_msrs: [MsrRead::Star, MsrRead::Lstar, MsrRead::Fmask]
-                .map(|reg| entry(reg, if LOCAL_ENTRY { msr(reg) } else { 0 })),
+                .map(|reg| entry(reg, msr(reg))),
             efer: msr(MsrRead::Efer),
             gdt: gdt.as_ptr() as u64,
             idt: idt.base,
@@ -270,7 +263,7 @@ impl Cpu {
     }
 }
 
-pub use vmcs::{forward_syscall, advance, reflect_invalid_opcode, linux_fs, resume_syscall, user_state, UserState};
+pub use vmcs::{forward_syscall, advance, linux_fs, resume_syscall, user_state, UserState};
 mod vmcs {
     use super::*;
     fn write(field: u64, val: u64) -> Option<()> {
@@ -304,7 +297,7 @@ mod vmcs {
             quantum: u32,
         ) -> Option<()> {
             let slot = shim_slot.unwrap_or(0);
-            let local = LOCAL_ENTRY && shim_slot.is_some();
+            let local = shim_slot.is_some();
             let count = if local { SHIM_MSRS.len() as u64 } else { 0 };
             let supervisor = matches!(entry, Entry::Supervisor(_));
             let start = match entry {
@@ -414,9 +407,9 @@ mod vmcs {
                 (GUEST_RIP, start.0),
                 (GUEST_RFLAGS, 2),
                 (GUEST_GDTR_BASE, GDT as u64),
-                (GUEST_IDTR_BASE, if shim_slot.is_some() { super::super::memory::SHIM_IDT as u64 } else { 0 }),
                 (GUEST_GDTR_LIMIT, (tss_selector(slot) + 15) as u64),
-                (GUEST_IDTR_LIMIT, if shim_slot.is_some() { (16 * (super::super::memory::UD_VECTOR + 1) - 1) as u64 } else { 0 }),
+                (GUEST_IDTR_BASE, 0),
+                (GUEST_IDTR_LIMIT, 0),
                 (ENTRY_INTERRUPTION_INFO, 0),
                 (GUEST_INTERRUPTIBILITY, 0),
                 (GUEST_ACTIVITY, 0),
@@ -482,8 +475,7 @@ mod vmcs {
                 interruptibility: 0,
             }
         }
-        // A reflected SYSCALL still needs its #UD delivered at the original
-        // RIP. Redirecting entry now would inject it into the handler instead.
+        // Never redirect a thread inside the shim or with an event pending.
         pub fn can_deliver_signal() -> Option<bool> {
             const VALID: u64 = 1 << 31;
             Some(read(GUEST_CS_SELECTOR)? & 3 == 3 && read(ENTRY_INTERRUPTION_INFO)? & VALID == 0)
@@ -524,9 +516,6 @@ mod vmcs {
             gs: read(GUEST_ES_BASE + 10)?,
             interruptibility: read(GUEST_INTERRUPTIBILITY)?,
         })
-    }
-    pub fn reflect_invalid_opcode() -> Option<()> {
-        write(ENTRY_INTERRUPTION_INFO, 0x8000_0306)
     }
     pub fn linux_fs(base: u64) -> Option<()> {
         write(GUEST_ES_BASE + 2 * 4, base)

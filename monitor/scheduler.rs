@@ -890,12 +890,12 @@ impl Manager {
     fn configure(&mut self, hw: &vmx::Hardware, capacities: [usize; ORIGINAL_VMS]) -> Option<()> {
         use super::resource_manager_calls::*;
         self.authority.install(WAIT_SLOT as usize, Right::Wait)?;
+        let all_cores = u32::MAX >> (32 - super::CORES);
         for (vm, vcpus) in capacities.into_iter().enumerate() {
             let cores = if ROLES[vm] == Role::Nic {
                 self.authority.install(DEVICE_SLOT, Right::DeviceGrant { vm })?;
                 1
-            }
-                else { u32::MAX >> (32 - super::CORES) };
+            } else { all_cores };
             for index in 0..PAGE_SLOTS {
                 self.authority.install(PAGE_BASE as usize + vm * PAGE_SLOTS + index, Right::Page { vm, index })?;
             }
@@ -905,13 +905,13 @@ impl Manager {
         for worker in 0..channel::WORKER_VMS {
             let vm = ORIGINAL_VMS + worker;
             let handle = channel::WORKER_SCHEDULE + worker;
-            self.authority.install(handle, Right::Schedule { vm, vcpus: channel::WORKER_VCPUS, cores: (1 << super::CORES) - 1 })?;
+            self.authority.install(handle, Right::Schedule { vm, vcpus: channel::WORKER_VCPUS, cores: all_cores })?;
             self.authority.install(handle + channel::WORKER_VMS, Right::Namespace(vm))?;
         }
         for n in 0..EXTRA_VMS {
             let vm = SECOND_PROCESS + n;
             let handle = channel::ADDITIONAL_SCHEDULE + n;
-            self.authority.install(handle, Right::Schedule { vm, vcpus: 1, cores: (1 << super::CORES) - 1 })?;
+            self.authority.install(handle, Right::Schedule { vm, vcpus: 1, cores: all_cores })?;
             self.authority.install(handle + EXTRA_VMS, Right::Namespace(vm))?;
         }
         if channel::FOURTH_SERVICE {
@@ -1421,10 +1421,8 @@ impl Monitor {
         // the initial CPU grants to the backing each image actually owns.
         let limit = channel::primary_socket_capacity(&ROLES);
         MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
-        if crate::smp::enabled() {
-            for index in 1..super::CORES {
-                crate::smp::launch(index)?;
-            }
+        for index in 1..super::CORES {
+            crate::smp::launch(index)?;
         }
         serve_core(0, &hw, NicSlot { bar, device: None })
     }
@@ -1557,27 +1555,14 @@ fn step(
     let guest_start = role.linux_abi().then(crate::ticks::read);
     let (reason, ring3) = cpu.run(hw, changed_vm)?;
     let elapsed = guest_start.map(|start| crate::ticks::read().saturating_sub(start));
-    let forwarded = super::shim_syscalls::LOCAL_ENTRY && role.linux_abi() && !ring3 && reason == CPUID_EXIT
+    let forwarded = role.linux_abi() && !ring3 && reason == CPUID_EXIT
         && vmx::read(vmcs_fields::GUEST_RIP)? == memory::SHIM_ENTRY as u64 + 144;
     if forwarded { vmx::forward_syscall(cpu.regs.gpr[2], cpu.regs.gpr[10])?; }
     let ring3 = ring3 || forwarded;
-    let syscall_exit = forwarded || role.linux_abi()
-        && reason == 0
-        && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
     use super::linux_syscalls::{exit_route, Route};
-    let syscall_route = syscall_exit.then(|| exit_route(cpu.regs.gpr[0], cpu.regs.gpr[4]));
-    // Validate reflected instructions under the accounting lock while
-    // the translation permit still pins this image. Other routes recheck
-    // after the rendezvous because a worker may have been replaced.
-    let shim_rip = if ring3 && syscall_route == Some(Route::Shim) {
-        Some(usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?)
-    } else { None };
-    let (guest_ticks, reflect) = elapsed.map_or((None, false), |ticks| {
-        threads.wait(|group| {
-            let charged = group.charge_guest(slot, cpu.generation, ticks);
-            (charged, shim_rip.is_some_and(|rip| ram.is_syscall(rip)))
-        })
-    });
+    let syscall_route = forwarded.then(|| exit_route(cpu.regs.gpr[0], cpu.regs.gpr[4]));
+    let guest_ticks = elapsed.and_then(|ticks|
+        threads.wait(|group| group.charge_guest(slot, cpu.generation, ticks)));
     *previous = Some(current_vm);
     const CONTROL_REGISTER_EXIT: u64 = 28;
     if PROFILE && reason == CONTROL_REGISTER_EXIT {
@@ -1639,7 +1624,7 @@ fn step(
     if CHECK_TABLES && ring3 && role.linux_abi() {
         assert_eq!(vmx::read(vmcs_fields::GUEST_CR3)?, memory::shim_paging::PROCESS_ROOT as u64);
     }
-    if super::shim_syscalls::LOCAL_ENTRY && in_shim && reason == 0
+    if in_shim && reason == 0
         && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == USER_PAGE_FAULT {
         if let Some(fix) = super::shim_syscalls::copy_fixup(
             vmx::read(vmcs_fields::GUEST_RIP)? as usize,
@@ -1650,10 +1635,6 @@ fn step(
     }
     if in_shim && reason == TIMER_EXIT {
         return Some(());
-    }
-    if reflect {
-        if PROFILE { EXIT_PAGES[id].syscall(cpu.regs.gpr[0]); }
-        return vmx::reflect_invalid_opcode();
     }
     drop(permit);
     // Worker exits can retire all threads or publish a replacement process.
@@ -1689,7 +1670,7 @@ fn step(
             &(u32::from_le_bytes(bytes) | peers as u32).to_le_bytes(),
         );
     }
-    if syscall_exit && ring3 && syscall_route != Some(Route::Shim) {
+    if forwarded && syscall_route != Some(Route::Shim) {
         let rip = usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?;
         if threads.wait(|_| ram.is_syscall(rip)) {
             if PROFILE { EXIT_PAGES[id].syscall(cpu.regs.gpr[0]); }

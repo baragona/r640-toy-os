@@ -782,7 +782,6 @@ fn poll_deadlines_preserve_infinite_immediate_and_saturated_waits() {
 // One byte per bucket after the session leader in supervisor-only RAM.
 pub const FUTEX_HINTS: usize = SIGNAL_ACTIONS + size_of::<Dispositions>() + 8;
 const _: () = assert!(FUTEX_HINTS + futex_queue::BUCKETS <= SIGNAL_ACTIONS + 4096);
-pub const LOCAL_ENTRY: bool = matches!(option_env!("LOCAL_SYSCALL_ENTRY"), Some(v) if matches!(v.as_bytes(), b"1"));
 
 // This low ELF window never includes supervisor stacks, IPC or MMIO.
 // Absent and read-only pages fault under CR0.WP during copy-out.

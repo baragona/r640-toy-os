@@ -5,7 +5,6 @@ mod shim_syscalls;
 use shim_syscalls::futex_queue;
 core::arch::global_asm!(
     include_str!("shim_entry.S"),
-    local = const shim_syscalls::LOCAL_ENTRY as usize,
     stack_start = const boot::STACK_COPY_START,
     stack_end = const boot::INITIAL_STACK_END,
     hints = const shim_syscalls::FUTEX_HINTS,
@@ -75,21 +74,7 @@ pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u
 }
 
 fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
-    if (input == 0 || boot::stack_buffer(input, 8)) && (output == 0 || boot::stack_buffer(output, 8)) {
-        let mut result = 0u64;
-        // SAFETY: both non-null spans are private user stack memory for
-        // the life of this image. Snapshot before writing an aliased output.
-        user_access(|| unsafe {
-            if input != 0 {
-                core::arch::asm!("mov {}, [{}]", out(reg) result, in(reg) input, options(nostack, preserves_flags));
-            }
-            if output != 0 {
-                core::arch::asm!("mov [{}], {}", in(reg) output, in(reg) old, options(nostack, preserves_flags));
-            }
-        });
-        return Some(result);
-    }
-    if shim_syscalls::LOCAL_ENTRY && (input == 0 || local_buffer(input, 8))
+    if (input == 0 || local_buffer(input, 8))
         && (output == 0 || local_buffer(output, 8)) {
         return shim_syscalls::exchange_user(input as usize, output as usize, old.to_le_bytes(),
             |src, dst| {
@@ -128,7 +113,6 @@ fn clock_sample(source: u32) -> (u64, u32) {
 
 // Only infallible accesses to pinned mappings use this window.
 fn user_access<T>(access: impl FnOnce() -> T) -> T {
-    if !shim_syscalls::LOCAL_ENTRY { return access(); }
     // SAFETY: the local entry contract requires SMAP and CPL0.
     unsafe { core::arch::asm!("stac", options(nostack)); }
     let value = access();
@@ -142,21 +126,11 @@ fn local_buffer(addr: u64, len: usize) -> bool {
 }
 
 fn copy_to_user(dst: u64, bytes: &[u8]) -> bool {
-    if shim_syscalls::LOCAL_ENTRY && local_buffer(dst, bytes.len()) {
+    if local_buffer(dst, bytes.len()) {
         unsafe extern "C" { fn copy_output(dst: u64, src: *const u8, len: usize) -> bool; }
         // SAFETY: bounded user-only destination, pinned source for this call.
         // The monitor redirects faults at copy_store to copy_failed.
         return unsafe { copy_output(dst, bytes.as_ptr(), bytes.len()) };
-    }
-    if boot::stack_buffer(dst, bytes.len()) {
-        // SAFETY: the entire destination is permanently writable, disjoint
-        // from the shim stack. Entry clears DF. Form no user references.
-        unsafe {
-            core::arch::asm!("rep movsb", inout("rdi") dst => _,
-                inout("rsi") bytes.as_ptr() => _, inout("rcx") bytes.len() => _,
-                options(nostack, preserves_flags));
-        }
-        return true;
     }
     monitor_copy_request(dst, bytes.as_ptr() as u64, bytes.len() as u64, shim_syscalls::CopyOp::Output).is_some()
 }

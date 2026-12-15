@@ -216,15 +216,12 @@ struct SharedCode([u8; 5 * PAGE]);
 static SHIM: SharedCode = SharedCode(*include_bytes!(env!("SHIM_IMAGE")));
 
 pub const GDT: usize = 0x4000;
-pub const SHIM_IDT: usize = GDT + 1024;
-pub const UD_VECTOR: usize = 6;
 const TSS: usize = 0x5000;
 const TSS_BYTES: usize = 104;
 // Keep each hardware task-state segment 16-byte aligned.
 const TSS_STRIDE: usize = TSS_BYTES.next_multiple_of(16);
-// Use the space immediately after the final interrupt gate. Both the
-// table and its first spare byte are 16-byte aligned.
-const EXTRA_TSS: usize = SHIM_IDT + (UD_VECTOR + 1) * 16;
+// Reserve the first KiB for GDT descriptors.
+const EXTRA_TSS: usize = GDT + 1024;
 const PRIMARY_TSS_SLOTS: usize = PAGE / TSS_STRIDE;
 const TSS_CAPACITY: usize = PRIMARY_TSS_SLOTS + (TSS - EXTRA_TSS) / TSS_STRIDE;
 const _: () = assert!(EXTRA_TSS % 16 == 0 && super::channel::THREAD_CONTEXT_LIMIT <= TSS_CAPACITY);
@@ -268,7 +265,7 @@ const fn extra_stacks(limit: usize) -> core::ops::Range<usize> {
     base..base + EXTRA_STACK_BYTES
 }
 const _: () = assert!(super::channel::MAX_THREAD_CONTEXTS <= TSS_CAPACITY
-    && FIRST_TSS_SELECTOR + super::channel::MAX_THREAD_CONTEXTS * 16 <= SHIM_IDT - GDT
+    && FIRST_TSS_SELECTOR + super::channel::MAX_THREAD_CONTEXTS * 16 <= EXTRA_TSS - GDT
     && (EXTRA_STACK_BYTES == 0 || super::channel::MAILBOX_END <= extra_stacks(LINUX_END).start)
     && (HIGH_TRAP_STACKS || extra_stacks(LINUX_END).end <= super::resource_manager_calls::PAGE_WINDOW)
     && SIGNAL_ACTIONS + PAGE <= LINUX_USER_START
@@ -286,7 +283,7 @@ fn thread_task_segments_fit_between_descriptor_and_leaf_tables() {
     }).collect();
     segments.sort_by_key(|segment| segment.start);
     assert!(segments.iter().all(|s| s.start % 16 == 0));
-    assert!(segments.first().unwrap().start >= SHIM_IDT + (UD_VECTOR + 1) * 16);
+    assert!(segments.first().unwrap().start >= EXTRA_TSS);
     assert!(segments.last().unwrap().end <= shim_paging::FIRST_USER_TABLE);
     assert!(segments.windows(2).all(|pair| pair[0].end <= pair[1].start));
 }
@@ -1713,13 +1710,6 @@ impl Ept {
         .enumerate()
         {
             ram.word(GDT + i * 8, desc);
-        }
-        if role.linux_abi() {
-            let handler = (SHIM_ENTRY + 128) as u64;
-            // 64-bit interrupt gate, ring-0 code selector, IST zero (use RSP0).
-            let gate = (handler & 0xffff) | (8 << 16) | (0x8e << 40) | ((handler >> 16) << 48);
-            ram.word(SHIM_IDT + UD_VECTOR * 16, gate);
-            ram.word(SHIM_IDT + UD_VECTOR * 16 + 8, 0);
         }
         for slot in 0..context_count(role, ram) {
             let base = tss_address(slot);

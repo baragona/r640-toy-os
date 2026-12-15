@@ -97,11 +97,10 @@ pub fn run() -> ! {
     for (slot, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {
         let grant = __cpuid_count(abi::CAPACITY + slot as u32, 0);
         assert!(grant.eax != u32::MAX && grant.ebx != 0);
-        let mask = match option_env!("SMP") {
-            Some("pool") if option_env!("VM_CPU_MASKS").unwrap_or("").is_empty() => grant.ebx,
-            Some("pool") => scheduling_policy::MASKS[slot],
-            Some("1" | "cross") => [4, 2, 1, 8, 16][slot],
-            _ => 1,
+        let mask = if option_env!("VM_CPU_MASKS").unwrap_or("").is_empty() {
+            grant.ebx
+        } else {
+            scheduling_policy::MASKS[slot]
         };
         assert_eq!(mask & grant.ebx, mask);
         // The SQLite contention and recovery workloads each run a single

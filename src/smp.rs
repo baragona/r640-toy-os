@@ -31,7 +31,7 @@ unsafe extern "C" {
     safe static ap_blob: [u8; TRAMPOLINE_BYTES];
 }
 pub fn enabled() -> bool {
-    matches!(option_env!("SMP"), Some("1" | "cross" | "pool"))
+    CORES > 1
 }
 static LAUNCH_STACK: AtomicU64 = AtomicU64::new(0);
 static LAUNCH_INDEX: AtomicU64 = AtomicU64::new(0);
@@ -58,7 +58,6 @@ pub fn choose(madt: &[u8]) -> Option<()> {
     let bsp = smt.edx;
     let mut ids = [bsp; CORES];
     for n in 1..ids.len() {
-        let cross = n == 2 && option_env!("SMP") == Some("cross");
         let mut entries = madt.get(44..)?;
         while !entries.is_empty() {
             let len = *entries.get(1)? as usize;
@@ -74,8 +73,6 @@ pub fn choose(madt: &[u8]) -> Option<()> {
                 _ => continue,
             };
             if flags & 1 != 0
-                && (option_env!("SMP") == Some("pool")
-                    || (id >> package.eax != bsp >> package.eax) == cross)
                 && !ids[..n]
                     .iter()
                     .any(|other| other >> smt.eax == id >> smt.eax)
