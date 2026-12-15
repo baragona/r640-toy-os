@@ -215,7 +215,7 @@ impl<'a> Events<'a> {
         let Some(object) = &self.objects[index] else { return -9; };
         match object.object {
             Object::LocalStream { .. } if target < BASE => {}
-            _ if object.pipe_inode.is_some() && matches!(target, 0..=4 | 8..=15) => {}
+            _ if object.pipe_inode.is_some() && (matches!(target, 0..=4 | 8..=15) || (BASE..FD_LIMIT).contains(&target)) => {}
             _ => return -9,
         }
         if source != target {

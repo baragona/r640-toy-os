@@ -1118,7 +1118,9 @@ impl<'a> Sockets<'a> {
                 let worker = (0..crate::link::channel::BANK_WORKERS)
                     .any(|w| crate::link::channel::worker_table(w) == process);
                 let mut flags = c;
-                let backing = if unix || (pipe && (b < 3 || (worker && matches!(b, LISTENER | CLIENT)))) {
+                let backing = if unix || (pipe && (b < 3
+                    || (crate::events::BASE..crate::events::FD_LIMIT).contains(&b)
+                    || (worker && matches!(b, LISTENER | CLIENT)))) {
                     let result = self.events.duplicate_at(fd, b, c != 0);
                     if result < 0 || fd == b { break 'duplicate result; }
                     if b == listener_fd { Self::release_listener(&mut self.descriptors, &mut self.listener, process); }

@@ -1570,6 +1570,10 @@ fn socket_packets_and_ethernet_frames() {
         let (ret, ends) = request(&mut service, child, [abi::PIPE2, 0, 0, 0], &[]);
         assert_eq!(ret, 0);
         let writer = u32::from_le_bytes(ends[4..].try_into().unwrap()) as u64;
+        let target = crate::events::FD_LIMIT - 1;
+        assert_eq!(request(&mut service, child, [abi::DUP2, writer, target, abi::SOCK_CLOEXEC], &[]).0, target as i64);
+        assert_eq!(request(&mut service, child, [abi::FCNTL, target, 1, 0], &[]).0, 1);
+        assert_eq!(request(&mut service, child, [abi::CLOSE, target, 0, 0], &[]).0, 0);
         for flags in [abi::SOCK_CLOEXEC, 0, abi::SOCK_CLOEXEC] {
             assert_eq!(request(&mut service, child, [abi::DUP2, writer, 1, flags], &[]).0, 1);
             assert_eq!(request(&mut service, child, [abi::FCNTL, 1, 1, 0], &[]).0, i64::from(flags != 0));
