@@ -4,6 +4,7 @@
 use super::{channel::Role, jit};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
+mod clock_slots;
 mod page_entries;
 mod file_mappings;
 mod shared_mappings;
@@ -33,7 +34,7 @@ pub struct MailboxBank {
     loopback: Option<&'static EthernetPair>,
     second_stream: Option<&'static EthernetPair>,
     pages: [Mailbox; MAILBOX_COUNT],
-    clock_slots: AtomicUsize,
+    clock_slots: clock_slots::ClockSlots<{ clock_slots::words(super::channel::SOCKET_ENDPOINTS) }>,
 }
 static DEPLOYMENT_ETHERNET: EthernetPair = EthernetPair::new();
 pub(super) static PEER_MAILBOXES: MailboxBank = MailboxBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::Second);
@@ -77,7 +78,7 @@ impl MailboxBank {
             file_data: super::lock::Lock::new(None),
             ethernet: None, loopback: None, second_stream: None,
             pages: [const { Mailbox::empty() }; MAILBOX_COUNT],
-            clock_slots: AtomicUsize::new(0),
+            clock_slots: clock_slots::ClockSlots::new(),
         }
     }
 
@@ -156,12 +157,7 @@ impl MailboxBank {
 
     pub fn set_clock(&self, slot: usize, enabled: bool) {
         if slot >= super::channel::SOCKET_ENDPOINTS { return; }
-        let bit = 1usize << slot;
-        if enabled {
-            self.clock_slots.fetch_or(bit, core::sync::atomic::Ordering::Release);
-        } else if self.clock_slots.load(Relaxed) & bit != 0 {
-            self.clock_slots.fetch_and(!bit, Relaxed);
-        }
+        self.clock_slots.set(slot, enabled);
     }
 
     pub fn advance_clocks(&self, ms: u64) {
@@ -169,12 +165,9 @@ impl MailboxBank {
         if let Some(endpoint) = self.socket_endpoint(0) {
             endpoint.socket_control().realtime_ms.store(CLOCK.realtime_ms.load(Relaxed), Relaxed);
         }
-        let mut slots = self.clock_slots.load(core::sync::atomic::Ordering::Acquire);
-        while slots != 0 {
-            let slot = slots.trailing_zeros() as usize;
-            slots &= slots - 1;
+        self.clock_slots.visit(|slot| {
             if let Some(endpoint) = self.socket_endpoint(slot) { endpoint.socket_control().monotonic_ms.fetch_max(ms, Relaxed); }
-        }
+        });
     }
 
     pub fn read_command(&self, pid: u32, offset: usize, out: &mut [u8]) -> Option<usize> {
