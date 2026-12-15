@@ -20,7 +20,7 @@ pub enum Termination {
     Signal(FatalSignal),
 }
 #[derive(Clone, Copy)]
-pub enum FatalSignal { IllegalInstruction = 4, Arithmetic = 8, Killed = 9, SegmentationFault = 11, Terminated = 15 }
+pub enum FatalSignal { Interrupt = 2, IllegalInstruction = 4, Arithmetic = 8, Killed = 9, SegmentationFault = 11, Terminated = 15 }
 impl FatalSignal {
     pub fn from_exception(vector: u8) -> Option<Self> {
         match vector {

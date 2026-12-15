@@ -188,10 +188,11 @@ fn worker_report(worker: usize) -> usize {
     channel::TEST_REPORT + channel::REPORT_WORKERS + worker * channel::WORKER_REPORT_SIZE
 }
 // Keep the PID in the low word to revalidate the incarnation after a stop.
-// An untagged PID means SIGKILL. A default SIGTERM becomes irreversible
+// An untagged PID means SIGKILL. A default SIGINT or SIGTERM becomes irreversible
 // before draining IPC, even if a second vCPU was about to change its mask.
-const TERM_REQUEST: u64 = 1 << 32;
-const TERM_DRAIN: u64 = 1 << 33;
+const SIGNAL_REQUEST: u64 = 1 << 32;
+const SIGNAL_DRAIN: u64 = 1 << 33;
+const INTERRUPT_REQUEST: u64 = 1 << 34;
 static WORKER_SIGNAL: [AtomicU64; channel::WORKER_VMS] =
     [const { AtomicU64::new(0) }; channel::WORKER_VMS];
 
@@ -211,10 +212,12 @@ fn worker_parent(index: usize) -> Option<Role> {
 
 fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
     use core::sync::atomic::Ordering::{Acquire, Release};
-    if pid == 0 || pid > i32::MAX as u64 { return -22; }
+    let (pid, group) = match super::threads::worker_target(pid) {
+        Ok(target) => target, Err(errno) => return errno,
+    };
     let deliver = |parent_vm: usize| thread_group(parent_vm).wait(|parent| {
         let lookup = if caller == parent_vm {
-            parent.signal_target(pid as i32, signal == 0)
+            parent.signal_target(pid as i32, signal == 0 && !group)
         } else {
             let Role::Worker(source) = ROLES[caller] else { return -3; };
             if worker_parent_vm(source) != Some(parent_vm) || !same_container(caller, parent_vm) { return -3; }
@@ -235,12 +238,22 @@ fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
         let Some(endpoint) = RAM[target].mailboxes().socket_endpoint(slot) else { return -3 };
         let generation = endpoint.socket_control().fork_generation.load(Acquire);
         if generation & !channel::EXEC_GENERATION != pid as u32 { return -3; }
+        if group {
+            let has_children = (0..channel::WORKER_VMS).any(|i| worker_parent_vm(i) == Some(target));
+            if let Err(errno) = super::threads::check_worker_group(&RAM[target], pid, has_children) {
+                return errno;
+            }
+        }
         if signal == 0 { return 0; }
-        if signal == super::threads::SIGTERM {
-            // Coalesce duplicates. A pending SIGKILL always takes priority.
-            let _ = WORKER_SIGNAL[index].compare_exchange(0, pid | TERM_REQUEST, Release, Relaxed);
-        } else {
+        if signal == 9 {
             WORKER_SIGNAL[index].store(pid, Release);
+        } else {
+            let tag = if signal == super::threads::SIGINT { INTERRUPT_REQUEST } else { 0 };
+            let request = pid | SIGNAL_REQUEST | tag;
+            // Coalesce duplicates. Never replace SIGKILL or a committed exit.
+            if let Err(old) = WORKER_SIGNAL[index].compare_exchange(0, request, Release, Relaxed) {
+                if old & SIGNAL_REQUEST != 0 && old != request { return -11; }
+            }
         }
         BELLS.ring(QUEUE_BASES[target]);
         0
@@ -558,7 +571,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 'signal: {
                     if request == 0 { break 'signal; }
                     if lane != 0 {
-                        if request & TERM_REQUEST != 0 { break 'signal; }
+                        if request & SIGNAL_REQUEST != 0 { break 'signal; }
                         return Some(true);
                     }
                     let _stop = TRANSLATIONS[vm_index(id)].stop(crate::smp::kick);
@@ -567,12 +580,15 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                         return Some(true);
                     }
                     use super::threads::{FatalSignal, TermAction};
-                    let fatal = if request & TERM_DRAIN != 0 {
-                        FatalSignal::Terminated
-                    } else if request & TERM_REQUEST == 0 {
+                    let requested = if request & INTERRUPT_REQUEST != 0 {
+                        FatalSignal::Interrupt
+                    } else { FatalSignal::Terminated };
+                    let fatal = if request & SIGNAL_DRAIN != 0 {
+                        requested
+                    } else if request & SIGNAL_REQUEST == 0 {
                         FatalSignal::Killed
                     } else {
-                        match WORKER_THREADS[index].wait(|group| group.request_term(&RAM[vm_index(id)])) {
+                        match WORKER_THREADS[index].wait(|group| group.request_signal(&RAM[vm_index(id)], requested)) {
                             TermAction::Deferred => break 'signal,
                             TermAction::Consumed => {
                                 // A concurrently posted SIGKILL must survive this acknowledgement.
@@ -580,11 +596,11 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                                 break 'signal;
                             }
                             TermAction::Terminate => {
-                                let drain = (request & !TERM_REQUEST) | TERM_DRAIN;
+                                let drain = (request & !SIGNAL_REQUEST) | SIGNAL_DRAIN;
                                 if WORKER_SIGNAL[index].compare_exchange(request, drain, Relaxed, Relaxed).is_err() {
                                     return Some(true);
                                 }
-                                FatalSignal::Terminated
+                                requested
                             }
                         }
                     };
@@ -1673,7 +1689,7 @@ fn step(
                 }
             }
             let arg = cpu.regs.gpr[5];
-            if nr == 62 && channel::WORKER_VMS != 0 && matches!(cpu.regs.gpr[4], 0 | 9 | super::threads::SIGTERM)
+            if nr == 62 && channel::WORKER_VMS != 0 && matches!(cpu.regs.gpr[4], 0 | 9 | super::threads::SIGINT | super::threads::SIGTERM)
                 && matches!(role, Role::Linux | Role::ExecChild | Role::ForkChild | Role::Worker(_) | Role::PeerProcess | Role::SecondProcess) {
                 cpu.regs.gpr[0] = signal_worker(vm_index(id), arg, cpu.regs.gpr[4]) as u64;
                 return Some(());
