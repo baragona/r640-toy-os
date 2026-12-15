@@ -83,6 +83,25 @@ pub fn route(nr: u64) -> Route {
     syscall_spec(nr).map_or(Route::Exclusive, |spec| spec.0)
 }
 
+// A wake only validates the address and updates the serialized wait queue.
+// A wait still needs a stable comparison with the user word.
+pub fn exit_route(nr: u64, second: u64) -> Route {
+    if nr == 202 && super::super::shim_syscalls::futex_wake(second) {
+        Route::Concurrent
+    } else {
+        route(nr)
+    }
+}
+
+#[test]
+fn futex_only_wakes_skip_the_translation_rendezvous() {
+    for flags in (0..1024).chain([u64::MAX, 1 << 32 | 1]) {
+        assert_eq!(exit_route(202, flags) == Route::Concurrent,
+            matches!(flags, 1 | 10 | 129 | 138 | 257 | 266 | 385 | 394));
+        assert_eq!(exit_route(10, flags), Route::Exclusive);
+    }
+}
+
 #[test]
 fn every_rewrite_has_a_registered_target() {
     for spec in CALLS.iter().flatten() {

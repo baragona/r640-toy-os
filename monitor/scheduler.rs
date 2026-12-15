@@ -1559,8 +1559,8 @@ fn step(
     let syscall_exit = role.linux_abi()
         && reason == 0
         && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0306;
-    use super::linux_syscalls::{route, Route};
-    let syscall_route = syscall_exit.then(|| route(cpu.regs.gpr[0]));
+    use super::linux_syscalls::{exit_route, Route};
+    let syscall_route = syscall_exit.then(|| exit_route(cpu.regs.gpr[0], cpu.regs.gpr[4]));
     // Validate reflected instructions under the accounting lock while
     // the translation permit still pins this image. Other routes recheck
     // after the rendezvous because a worker may have been replaced.

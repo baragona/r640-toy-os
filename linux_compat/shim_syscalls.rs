@@ -632,16 +632,22 @@ pub enum Futex {
     Wait { bits: u32, deadline: Option<(u64, u64)> },
 }
 
+const FUTEX_REALTIME: u64 = 256;
+pub fn futex_op(flags: u64) -> u64 {
+    const PRIVATE: u64 = 128;
+    flags & !(PRIVATE | FUTEX_REALTIME)
+}
+
+pub fn futex_wake(flags: u64) -> bool { matches!(futex_op(flags), 1 | 10) }
+
 pub fn futex(flags: u64, value: u32, mask: u32, word: impl FnOnce() -> Option<u32>,
     timeout: impl FnOnce() -> Result<Option<(u64, u64)>, i64>,
     millis: impl FnOnce(u64) -> Option<u64>) -> Option<Result<Futex, i64>> {
-    const PRIVATE: u64 = 128;
-    const REALTIME: u64 = 256;
-    let op = flags & !(PRIVATE | REALTIME);
+    let op = futex_op(flags);
     let bits = if matches!(op, 9 | 10) { mask } else { u32::MAX };
     if bits == 0 { return Some(Err(-22)); }
     match op {
-        1 | 10 => Some(Ok(Futex::Wake { count: value, bits })),
+        _ if futex_wake(flags) => Some(Ok(Futex::Wake { count: value, bits })),
         0 | 9 => {
             let Some(actual) = word() else { return Some(Err(-14)); };
             if actual != value { return Some(Err(-11)); }
@@ -649,7 +655,7 @@ pub fn futex(flags: u64, value: u32, mask: u32, word: impl FnOnce() -> Option<u3
                 Err(errno) => return Some(Err(errno)),
                 Ok(None) => None,
                 Ok(Some((sec, ns))) => {
-                    let clock = u64::from(flags & REALTIME == 0);
+                    let clock = u64::from(flags & FUTEX_REALTIME == 0);
                     // WAIT is relative, WAIT_BITSET is absolute.
                     let deadline = match timer_deadline(clock, op == 0, sec, ns, millis)? {
                         Err(errno) => return Some(Err(errno)),

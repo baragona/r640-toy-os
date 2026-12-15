@@ -39,7 +39,7 @@ impl Page {
 
     // Subcounts of syscall 202. A queued wait can still time out later.
     pub fn futex_result(&self, flags: u64, timed: bool, result: u64) {
-        let bucket = match (flags & !0x180, result as i64) {
+        let bucket = match (super::shim_syscalls::futex_op(flags), result as i64) {
             (0 | 9, 0) => usize::from(timed),
             (0 | 9, -11) => 2,
             (1 | 10, 0) => 3,

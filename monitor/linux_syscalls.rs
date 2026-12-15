@@ -142,7 +142,7 @@ fn marshal_iovecs(ram: &Ram, vectors: usize, count: usize, op: u64,
 
 #[path = "syscall_table.rs"]
 mod syscall_table;
-pub use syscall_table::{route, Route};
+pub use syscall_table::{exit_route, route, Route};
 use syscall_table::{syscall_spec, Arguments};
 
 // Keep the guest registers intact for both sides of clone. Unsupported

@@ -248,6 +248,13 @@ A shim could skip an empty wake only if it can rule out waiters across
 all participating vCPUs without racing registration. The counters alone
 cannot tell whether the timed waits expired or were woken.
 
+WAKE and WAKE_BITSET still exit. They check the address and update the
+queue under the thread-group lock without reading the user word. They can
+skip the translation rendezvous where the VM permits concurrent syscalls.
+Multi-vCPU worker retirement still requires a stop. Waits and unrecognized
+operations retain the conservative stop. Exit counts alone cannot measure
+the cost of those stops.
+
 On v3 boots, `timed-wait-expired` counts a queued futex wait when the
 scheduler consumes its timeout. A wake that clears the wait before then
 does not count, even if the deadline has passed. Sleep and interrupted
