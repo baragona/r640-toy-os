@@ -113,20 +113,25 @@ pub const MIN_KERNEL_STACK_BYTES: usize = 440 * 1024 + SOCKET_STACK_RESERVE;
 // are free for the service's read-only array of file names and lengths.
 pub const KERNEL_INDEX_BASE: usize = 0x1c4000;
 
-// Keep the sorted suffix in the service's read-only library when entries
-// alone exceed the high index window. Both ranges retain their ELF guards.
+// Each record stores a cumulative path end and byte length. Split only
+// between files so both read-only ELF segments can be searched directly.
+pub type IndexRecord = (u32, u32);
 pub const fn index_entries(files: &[(&str, u64)]) -> usize {
-    let capacity = ((2usize << 20) - KERNEL_INDEX_BASE) / core::mem::size_of::<(&str, u64)>();
-    if files.len() > capacity { capacity } else { files.len() }
+    let mut remaining = (2usize << 20) - KERNEL_INDEX_BASE;
+    let mut i = 0;
+    while i < files.len() {
+        let bytes = core::mem::size_of::<IndexRecord>() + files[i].0.len();
+        if bytes > remaining { break; }
+        remaining -= bytes;
+        i += 1;
+    }
+    i
 }
 
-// Pack whole paths into the space left after the fixed-size index entries.
-// The guest linker independently checks the end of this read-only segment.
 pub const fn index_path_bytes(files: &[(&str, u64)]) -> usize {
-    let capacity = ((2usize << 20) - KERNEL_INDEX_BASE).saturating_sub(core::mem::size_of_val(files));
     let mut used = 0;
     let mut i = 0;
-    while i < files.len() && used + files[i].0.len() <= capacity {
+    while i < files.len() {
         used += files[i].0.len();
         i += 1;
     }

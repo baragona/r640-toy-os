@@ -340,12 +340,12 @@ const _: () = assert!(DESCRIPTIONS <= u16::MAX as usize);
 // The part that spills out of .image_index competes with the service
 // stack. Store cumulative UTF-8 ends and file sizes instead of fat pointers.
 #[derive(Clone, Copy)]
-pub struct IndexTail {
+pub struct IndexPart {
     paths: &'static str,
     records: &'static [(u32, u32)],
 }
 
-impl IndexTail {
+impl IndexPart {
     const EMPTY: Self = Self { paths: "", records: &[] };
 
     fn file(self, i: usize) -> Option<(&'static str, u64)> {
@@ -356,8 +356,9 @@ impl IndexTail {
 }
 
 #[cfg(any(test, kernel_index))]
+#[repr(C)]
 pub struct PackedIndex<const N: usize, const B: usize> {
-    records: [(u32, u32); N],
+    records: [crate::link::channel::IndexRecord; N],
     paths: [u8; B],
 }
 
@@ -381,9 +382,9 @@ impl<const N: usize, const B: usize> PackedIndex<N, B> {
         index
     }
 
-    pub const fn view(&'static self) -> IndexTail {
+    pub const fn view(&'static self) -> IndexPart {
         let Ok(paths) = core::str::from_utf8(&self.paths) else { panic!("invalid image paths") };
-        IndexTail { paths, records: &self.records }
+        IndexPart { paths, records: &self.records }
     }
 }
 
@@ -391,17 +392,22 @@ impl<const N: usize, const B: usize> PackedIndex<N, B> {
 pub struct ImageDirectory {
     pub executables: &'static [&'static str],
     pub files: &'static [(&'static str, u64)],
-    pub tail: IndexTail,
+    pub packed: [IndexPart; 2],
     pub empty_dirs: &'static [(usize, &'static str)],
     pub cwd: &'static [u8],
 }
 
 impl ImageDirectory {
-    fn file_count(self) -> usize { self.files.len() + self.tail.records.len() }
+    fn file_count(self) -> usize { self.files.len() + self.packed[0].records.len() + self.packed[1].records.len() }
 
     fn file(self, index: usize) -> Option<(&'static str, u64)> {
         if index < self.files.len() { self.files.get(index).copied() }
-        else { self.tail.file(index - self.files.len()) }
+        else {
+            let i = index - self.files.len();
+            let [front, back] = self.packed;
+            if i < front.records.len() { front.file(i) }
+            else { back.file(i - front.records.len()) }
+        }
     }
 
     fn lower_bound(self, before: impl Fn(&str) -> bool) -> usize {
@@ -525,11 +531,11 @@ impl Files {
         Self::for_image(ImageDirectory {
             executables: package::EXECUTABLES,
             #[cfg(kernel_index)]
-            files: &crate::link::IMAGE_INDEX,
+            files: &[],
             #[cfg(kernel_index)]
-            tail: crate::link::INDEX_TAIL,
+            packed: crate::link::INDEX,
             #[cfg(not(kernel_index))]
-            tail: IndexTail::EMPTY,
+            packed: [IndexPart::EMPTY; 2],
             #[cfg(not(kernel_index))]
             files: package::PACKAGE_META,
             empty_dirs: package::EMPTY_DIRECTORIES, cwd: package::WORKING_DIRECTORY,
@@ -2525,8 +2531,8 @@ fn flock_follows_open_file_descriptions_through_fork_and_last_close() {
 
 #[test]
 fn separate_image_roots_have_their_own_names_lengths_and_working_directory() {
-    let a = Files::for_image(ImageDirectory { tail: IndexTail::EMPTY, executables: &[], files: &[("/first/file", 7)], empty_dirs: &[], cwd: b"/first" }, WritableStorage::new());
-    let b = Files::for_image(ImageDirectory { tail: IndexTail::EMPTY, executables: &[], files: &[("/second/file", 19)], empty_dirs: &[], cwd: b"/second" }, WritableStorage::new());
+    let a = Files::for_image(ImageDirectory { packed: [IndexPart::EMPTY; 2], executables: &[], files: &[("/first/file", 7)], empty_dirs: &[], cwd: b"/first" }, WritableStorage::new());
+    let b = Files::for_image(ImageDirectory { packed: [IndexPart::EMPTY; 2], executables: &[], files: &[("/second/file", 19)], empty_dirs: &[], cwd: b"/second" }, WritableStorage::new());
     for (root, own, other, directory, length) in [
         (&a, b"/first/file".as_slice(), b"/second/file".as_slice(), b"/first".as_slice(), 7),
         (&b, b"/second/file".as_slice(), b"/first/file".as_slice(), b"/second".as_slice(), 19),
@@ -2742,7 +2748,7 @@ fn mounted_directory_supports_startup_writability_probe() {
 #[test]
 fn merged_directory_order_preserves_file_indexes() {
     let image = ImageDirectory {
-        tail: IndexTail::EMPTY,
+        packed: [IndexPart::EMPTY; 2],
         executables: &[],
         files: &[("/b", 7), ("/e", 9)],
         empty_dirs: &[(0, "/a/"), (2, "/c/"), (3, "/d/"), (5, "/f/")],
@@ -2755,7 +2761,7 @@ fn merged_directory_order_preserves_file_indexes() {
 #[test]
 fn empty_packaged_directory_lists_only_dot_entries() {
     let mut files = Files::for_image(
-        ImageDirectory { tail: IndexTail::EMPTY, executables: &[], files: &[], empty_dirs: &[(0, "/etc/service.d/")], cwd: b"/" },
+        ImageDirectory { packed: [IndexPart::EMPTY; 2], executables: &[], files: &[], empty_dirs: &[(0, "/etc/service.d/")], cwd: b"/" },
         WritableStorage::new(),
     );
     let fd = u64::try_from(files.open(u64::from(AT_FDCWD), b"/etc/service.d", 0x10000)).unwrap();
@@ -2887,7 +2893,7 @@ fn file_allocation_respects_image_aliases_in_the_same_process() {
 #[test]
 fn executable_discovery_uses_the_image_manifest() {
     let files = Files::for_image(ImageDirectory {
-        tail: IndexTail::EMPTY,
+        packed: [IndexPart::EMPTY; 2],
         files: &[("/bin/helper", 7), ("/bin/input", 7)],
         executables: &["/bin/helper"],
         empty_dirs: &[],
@@ -2901,10 +2907,11 @@ fn executable_discovery_uses_the_image_manifest() {
 
 #[test]
 fn sorted_image_lookup_matches_merged_directory_order() {
-    const TAIL: IndexTail = PackedIndex::<2, 13>::new(&[("/lib/b", 2), ("/lib2/c", 3)]).view();
+    const FRONT: IndexPart = PackedIndex::<1, 6>::new(&[("/lib/b", 2)]).view();
+    const BACK: IndexPart = PackedIndex::<1, 7>::new(&[("/lib2/c", 3)]).view();
     let image = ImageDirectory {
         files: &[("/lib-old", 0), ("/lib/a", 1)],
-        tail: TAIL,
+        packed: [FRONT, BACK],
         executables: &[],
         empty_dirs: &[(0, "/empty/"), (2, "/lib/0/"), (6, "/z/")],
         cwd: b"/",
@@ -2920,7 +2927,7 @@ fn sorted_image_lookup_matches_merged_directory_order() {
 #[test]
 fn packaged_directory_cursor_skips_subtrees_across_duplicate_handles() {
     let mut files = Files::for_image(ImageDirectory {
-        tail: IndexTail::EMPTY,
+        packed: [IndexPart::EMPTY; 2],
         executables: &[],
         files: &[("/a", 1), ("/dir-old", 1), ("/dir/a/1", 1), ("/dir/a/2", 1),
             ("/dir/a/3", 1), ("/dir/b", 1), ("/dir/d", 1), ("/dir2/e", 1)],
@@ -3048,7 +3055,7 @@ fn tmpfs_wal_index_locks_report_the_conflicting_byte() {
 #[test]
 fn mounted_image_unlink_hides_name_across_recreation_but_preserves_open_index() {
     let mut files = Files::for_image(ImageDirectory {
-        tail: IndexTail::EMPTY, executables: &[], empty_dirs: &[], cwd: b"/",
+        packed: [IndexPart::EMPTY; 2], executables: &[], empty_dirs: &[], cwd: b"/",
         files: &[("/etc/static", 1), ("/tmp/sub/generated", 17)],
     }, WritableStorage::new());
     let cwd = u64::from(AT_FDCWD);
@@ -3079,9 +3086,9 @@ fn mounted_image_unlink_hides_name_across_recreation_but_preserves_open_index() 
 
 #[test]
 fn packed_paths_preserve_byte_boundaries_and_sizes() {
-    const TAIL: IndexTail = PackedIndex::<2, 5>::new(&[("/é", 0), ("/z", u32::MAX as u64)]).view();
+    const TAIL: IndexPart = PackedIndex::<2, 5>::new(&[("/é", 0), ("/z", u32::MAX as u64)]).view();
     assert_eq!(TAIL.file(0), Some(("/é", 0)));
     assert_eq!(TAIL.file(1), Some(("/z", u32::MAX as u64)));
     assert_eq!(TAIL.file(2), None);
-    assert_eq!(IndexTail::EMPTY.file(0), None);
+    assert_eq!(IndexPart::EMPTY.file(0), None);
 }

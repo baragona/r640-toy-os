@@ -15,55 +15,19 @@ pub static REGIONS: [channel::region::Control; channel::REGION_PAGES] =
 #[cfg(kernel_index)]
 mod index {
     use crate::files::package::PACKAGE_META as FILES;
-    const COUNT: usize = super::channel::index_entries(FILES);
-    const BYTES: usize = super::channel::index_path_bytes(FILES);
-    use crate::files::{IndexTail, PackedIndex};
-    const TAIL: &[(&str, u64)] = FILES.split_at(COUNT).1;
-    const TAIL_BYTES: usize = {
-        let mut n = 0;
-        let mut i = 0;
-        while i < TAIL.len() {
-            n += TAIL[i].0.len();
-            i += 1;
-        }
-        n
-    };
-    static PACKED: PackedIndex<{ TAIL.len() }, TAIL_BYTES> = PackedIndex::new(TAIL);
-    pub(crate) const INDEX_TAIL: IndexTail = PACKED.view();
+    use crate::files::{IndexPart, PackedIndex};
+    use super::channel::{index_entries, index_path_bytes};
+    const PARTS: (&[(&str, u64)], &[(&str, u64)]) = FILES.split_at(index_entries(FILES));
 
     #[link_section = ".image_index"]
-    static PATHS: [u8; BYTES] = {
-        let mut bytes = [0; BYTES];
-        let mut rest = bytes.as_mut_slice();
-        let mut i = 0;
-        while !rest.is_empty() {
-            let path = FILES[i].0.as_bytes();
-            let (dest, tail) = rest.split_at_mut(path.len());
-            dest.copy_from_slice(path);
-            rest = tail;
-            i += 1;
-        }
-        bytes
-    };
-
-    #[link_section = ".image_index"]
-    pub(crate) static IMAGE_INDEX: [(&str, u64); COUNT] = {
-        let mut entries = [("", 0); COUNT];
-        entries.copy_from_slice(FILES.split_at(COUNT).0);
-        let mut rest = PATHS.as_slice();
-        let mut i = 0;
-        while !rest.is_empty() {
-            let (path, tail) = rest.split_at(entries[i].0.len());
-            let Ok(name) = core::str::from_utf8(path) else { panic!("invalid packaged path") };
-            entries[i].0 = name;
-            rest = tail;
-            i += 1;
-        }
-        entries
-    };
+    static FRONT: PackedIndex<{ PARTS.0.len() }, { index_path_bytes(PARTS.0) }> =
+        PackedIndex::new(PARTS.0);
+    static BACK: PackedIndex<{ PARTS.1.len() }, { index_path_bytes(PARTS.1) }> =
+        PackedIndex::new(PARTS.1);
+    pub(crate) const INDEX: [IndexPart; 2] = [FRONT.view(), BACK.view()];
 }
 #[cfg(kernel_index)]
-pub(crate) use index::{IMAGE_INDEX, INDEX_TAIL};
+pub(crate) use index::INDEX;
 
 // Private zero-filled database and rollback journal in the kernel guest.
 #[cfg(role = "kernel")]
