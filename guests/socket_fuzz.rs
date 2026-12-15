@@ -1645,6 +1645,14 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
         assert_eq!(request(&mut service, 0, [abi::RENAME, 0, 0, 0], b"./probe\0./logs/probe\0").0, 0);
         assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], b"logs/probe").0, 0);
+        for unlink in [[abi::UNLINK, 0, 0, 0], [abi::UNLINKAT, cwd, 0, 0]] {
+            let fd = request(&mut service, 0, [abi::OPENAT, cwd, 0o600, 0xc2], b"probe").0;
+            assert!(fd >= 0);
+            assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
+            assert_eq!(request(&mut service, 0, unlink, b"missing/../probe").0, -2);
+            assert_eq!(request(&mut service, 0, unlink, via_parent).0, 0);
+            assert_eq!(request(&mut service, 0, open, b"probe").0, -2);
+        }
         assert_eq!(request(&mut service, 0, [abi::CHDIR, 0, 0, 0], b"/").0, 0);
     }
     if env!("LINUX_EXECUTABLE") != "dropbearmulti" {

@@ -932,6 +932,7 @@ impl<'a> Sockets<'a> {
         } else { body };
         let mut resolved = [0; 256];
         let body = if !too_long && (matches!(nr, SCRIPT_HEADER | READLINK | CHMOD | CHOWN)
+            || nr == UNLINK || (nr == UNLINKAT && fd as i32 == -100 && c == 0)
             || matches!(nr, OPENAT | NEWFSTATAT | FACCESSAT2) && fd as i32 == -100) {
             match self.files.mounted_path(body, &mut resolved) {
                 Ok(path) => path,
