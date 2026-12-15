@@ -23,7 +23,8 @@ Writes can return partial progress. A private client with two upstreams
 can use every lane on both grants concurrently.
 
 Exact address and port grants on private streams connect the two service
-VMs directly. The local TCP fallback in `sockets.rs` handles packets addressed
+VMs directly. An exact grant takes precedence over a service-local loopback
+listener. Other loopback ports stay local. The local TCP fallback in `sockets.rs` handles packets addressed
 to the service itself. Applications still enter the monitor for socket I/O.
 They have no direct mapping of the other container’s stream pages.
 

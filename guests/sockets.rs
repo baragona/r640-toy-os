@@ -1456,16 +1456,15 @@ impl<'a> Sockets<'a> {
                     && body[..2] == [2, 0] => 'connect: {
                 let ip: [u8; 4] = body[4..8].try_into().ok()?;
                 let port = u16::from_be_bytes([body[2], body[3]]);
-                if crate::events::PRIVATE_INET && ip == crate::net::LOOPBACK && port != LISTEN_PORT {
-                    break 'connect self.loopback_socket(process, fd, crate::events::Loopback::Connect(port));
-                }
                 let route = [Grant::First, Grant::Second].into_iter()
                     .find(|g| !(crate::net::LOOPBACK_SERVER && !SEPARATE_LISTENER && matches!(g, Grant::First))
                         && g.endpoint() == Some((ip, port)));
-                // Only the exact granted loopback port crosses the container boundary.
-                // Other local connections still need a listener in this service.
+                // An exact peer grant takes precedence over service-local listeners.
                 let direct = route.is_some();
                 if !direct {
+                    if crate::events::PRIVATE_INET && ip == crate::net::LOOPBACK && port != LISTEN_PORT {
+                        break 'connect self.loopback_socket(process, fd, crate::events::Loopback::Connect(port));
+                    }
                     if Server::local_address(ip) {
                         if self.listener != Listener::Listening || port != LISTEN_PORT {
                             break 'connect -111;
