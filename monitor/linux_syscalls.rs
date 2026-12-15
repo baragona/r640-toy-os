@@ -77,12 +77,7 @@ fn receive_control(ram: &Ram, (dst, capacity): (usize, usize), trailer: &[u8]) -
 }
 
 pub(super) fn read_time_pair(ram: &Ram, ptr: usize) -> Result<(u64, u64), i32> {
-    let mut time = [0; 16];
-    ram.copy_in(ptr, &mut time)?;
-    let words = time.as_chunks::<8>().0;
-    let seconds = u64::from_ne_bytes(words[0]);
-    let fraction = u64::from_ne_bytes(words[1]);
-    Ok((seconds, fraction))
+    super::shim_syscalls::read_time_pair(ptr, |addr, bytes| ram.copy_in(addr, bytes))
 }
 
 fn wait_deadline(ram: &Ram, ptr: usize, units_per_second: u64) -> Result<u64, i32> {

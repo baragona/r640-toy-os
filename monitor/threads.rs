@@ -902,20 +902,9 @@ impl Threads {
                 0
             }
             202 => {
-                if a % 4 != 0 || !ram.user_range(a as usize, 4, false) {
-                    return Some(EFAULT);
-                }
-                use super::shim_syscalls::{futex, Futex};
-                let word = || {
-                    let mut bytes = [0; 4];
-                    ram.read(a as usize, &mut bytes);
-                    u32::from_ne_bytes(bytes)
-                };
-                let timeout = || {
-                    if d == 0 { return Ok(None); }
-                    super::linux_syscalls::read_time_pair(ram, d as usize).map(Some).map_err(|e| -i64::from(e))
-                };
-                match futex(b, c as u32, f as u32, word, timeout, millis)? {
+                use super::shim_syscalls::{futex_request, Futex};
+                match futex_request([a, b, c, d, 0, f], |ptr, len| ram.user_range(ptr, len, false),
+                    |ptr, bytes| ram.copy_in(ptr, bytes), millis)? {
                     Err(errno) => errno as u64,
                     Ok(Futex::Wake { count, bits }) => self.wake(a as usize, count, bits),
                     Ok(Futex::Wait { bits, deadline }) => {

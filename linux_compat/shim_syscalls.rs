@@ -559,6 +559,45 @@ fn exchange_snapshots_alias_and_skips_output_on_fault() {
     assert_eq!(exchange_user(0, 2, [0; 8], |_, _| panic!(), |_, _| false), None);
 }
 
+// One checked snapshot, even when the two words span separate pages.
+pub fn read_time_pair(ptr: usize, copy: impl FnOnce(usize, &mut [u8]) -> Result<(), i32>)
+    -> Result<(u64, u64), i32> {
+    let mut time = [0; 16];
+    copy(ptr, &mut time)?;
+    let words = time.as_chunks::<8>().0;
+    Ok((u64::from_ne_bytes(words[0]), u64::from_ne_bytes(words[1])))
+}
+
+pub fn futex_request([addr, flags, value, timeout, _, mask]: [u64; 6],
+    readable: impl FnOnce(usize, usize) -> bool,
+    copy: impl Fn(usize, &mut [u8]) -> Result<(), i32>,
+    millis: impl FnOnce(u64) -> Option<u64>) -> Option<Result<Futex, i64>> {
+    let addr = addr as usize;
+    if addr % 4 != 0 || !readable(addr, 4) { return Some(Err(-14)); }
+    let word = || {
+        let mut bytes = [0; 4];
+        copy(addr, &mut bytes).ok()?;
+        Some(u32::from_ne_bytes(bytes))
+    };
+    let time = || {
+        if timeout == 0 { return Ok(None); }
+        read_time_pair(timeout as usize, &copy).map(Some).map_err(|e| -i64::from(e))
+    };
+    futex(flags, value as u32, mask as u32, word, time, millis)
+}
+
+#[test]
+fn futex_copy_faults_never_register_a_wait() {
+    let args = [4096, 128, 0, 8192, 0, 0];
+    for bad in [4096, 8192] {
+        assert_eq!(futex_request(args, |_, _| true, |addr, _| {
+            if addr == bad { Err(14) } else { Ok(()) }
+        }, |_| panic!()), Some(Err(-14)));
+    }
+    assert_eq!(futex_request([4096, 129, 1, 8192, 0, 0], |_, _| true,
+        |_, _| panic!(), |_| panic!()), Some(Ok(Futex::Wake { count: 1, bits: u32::MAX })));
+}
+
 // Decode while the caller holds the wait queue lock. Never touch a timeout
 // for a wake, or for a wait whose expected value already mismatches.
 #[derive(Debug, PartialEq)]
@@ -567,7 +606,7 @@ pub enum Futex {
     Wait { bits: u32, deadline: Option<(u64, u64)> },
 }
 
-pub fn futex(flags: u64, value: u32, mask: u32, word: impl FnOnce() -> u32,
+pub fn futex(flags: u64, value: u32, mask: u32, word: impl FnOnce() -> Option<u32>,
     timeout: impl FnOnce() -> Result<Option<(u64, u64)>, i64>,
     millis: impl FnOnce(u64) -> Option<u64>) -> Option<Result<Futex, i64>> {
     const PRIVATE: u64 = 128;
@@ -578,7 +617,8 @@ pub fn futex(flags: u64, value: u32, mask: u32, word: impl FnOnce() -> u32,
     match op {
         1 | 10 => Some(Ok(Futex::Wake { count: value, bits })),
         0 | 9 => {
-            if word() != value { return Some(Err(-11)); }
+            let Some(actual) = word() else { return Some(Err(-14)); };
+            if actual != value { return Some(Err(-11)); }
             let deadline = match timeout() {
                 Err(errno) => return Some(Err(errno)),
                 Ok(None) => None,
@@ -604,24 +644,24 @@ fn futex_reads_only_required_arguments_and_samples_relative_time_once() {
     assert_eq!(futex(129, 2, 0, || panic!(), || panic!(), |_| panic!()),
         Some(Ok(Futex::Wake { count: 2, bits: u32::MAX })));
     assert_eq!(futex(9, 0, 0, || panic!(), || panic!(), |_| panic!()), Some(Err(-22)));
-    assert_eq!(futex(0, 1, 0, || 2, || panic!(), |_| panic!()), Some(Err(-11)));
+    assert_eq!(futex(0, 1, 0, || Some(2), || panic!(), |_| panic!()), Some(Err(-11)));
     let time = || Ok(Some((1, 0)));
-    assert_eq!(futex(9 | 256, 1, 7, || 1, time, |clock| { assert_eq!(clock, 0); Some(999) }),
+    assert_eq!(futex(9 | 256, 1, 7, || Some(1), time, |clock| { assert_eq!(clock, 0); Some(999) }),
         Some(Ok(Futex::Wait { bits: 7, deadline: Some((0, 1000)) })));
-    assert_eq!(futex(128, 1, 0, || 1, time, |_| Some(50)),
+    assert_eq!(futex(128, 1, 0, || Some(1), time, |_| Some(50)),
         Some(Ok(Futex::Wait { bits: u32::MAX, deadline: Some((1, 1050)) })));
-    assert_eq!(futex(0, 1, 0, || 1, time, |_| None), None);
+    assert_eq!(futex(0, 1, 0, || Some(1), time, |_| None), None);
 }
 
 
 #[test]
 fn expired_waits_never_join_the_wake_queue() {
     for op in [0, 128, 9, 9 | 256] {
-        assert_eq!(futex(op, 1, 1, || 1, || Ok(Some((0, 0))), |_| panic!()), Some(Err(-110)));
-        assert_eq!(futex(op, 1, 1, || 2, || panic!(), |_| panic!()), Some(Err(-11)));
+        assert_eq!(futex(op, 1, 1, || Some(1), || Ok(Some((0, 0))), |_| panic!()), Some(Err(-110)));
+        assert_eq!(futex(op, 1, 1, || Some(2), || panic!(), |_| panic!()), Some(Err(-11)));
     }
     for now in [1000, 1001] {
-        assert_eq!(futex(9, 1, 1, || 1, || Ok(Some((1, 0))), |clock| {
+        assert_eq!(futex(9, 1, 1, || Some(1), || Ok(Some((1, 0))), |clock| {
             assert_eq!(clock, 1);
             Some(now)
         }), Some(Err(-110)));
