@@ -621,8 +621,15 @@ impl Files {
         self.directory_path(self.directories[self.process])
     }
 
+    // Only the configured mount itself and mkdir's mounted children can
+    // occupy these slots. Image imports need no scan of the writable tree.
+    fn temporary_directory_index(&self, path: &[u8]) -> Option<usize> {
+        if Some(path) != extra_mount() { mount_for_child(path)?; }
+        self.temporary_directories.iter().position(|d| d.matches(path))
+    }
+
     fn directory_named(&self, path: &[u8]) -> Result<WorkingDirectory, i64> {
-        if let Some(i) = self.temporary_directories.iter().position(|d| d.matches(path)) {
+        if let Some(i) = self.temporary_directory_index(path) {
             return Ok(WorkingDirectory::Temporary(i));
         }
         if self.temporary_index(path).is_some() { return Err(-20); }
@@ -804,7 +811,7 @@ impl Files {
     fn temporary_parent_exists(&self, path: &[u8]) -> bool {
         let Some(index) = path.iter().rposition(|&b| b == b'/') else { return false; };
         let parent = &path[..index];
-        mount_for_child(path) == Some(parent) || self.temporary_directories.iter().any(|d| d.matches(parent))
+        mount_for_child(path) == Some(parent) || self.temporary_directory_index(parent).is_some()
             || mount_for_child(parent).is_some() && self.package_directory(parent).is_some()
     }
 
@@ -880,7 +887,7 @@ impl Files {
         let directory = path.strip_suffix(b"/").unwrap_or(path);
         if directory != b"/tmp" && Some(directory) != extra_mount() {
             if mount_for_child(directory).is_none() { return -95; }
-            if !self.temporary_directories.iter().any(|d| d.matches(directory))
+            if self.temporary_directory_index(directory).is_none()
                 && self.package_directory(directory).is_none() { return -2; }
         }
         let Some(fd) = self.available_fd(0, false) else { return -24; };
@@ -913,7 +920,7 @@ impl Files {
         if existing.is_some_and(|i| self.temporary[i].symlink) { return Some(-40); }
         if flags & O_CREAT == 0 && existing.is_none() { return None; }
         if mount_for_child(key).is_some() && !self.temporary_parent_exists(path) { return Some(-2); }
-        if mount_for_child(key).is_some() && self.temporary_directories.iter().any(|d| d.matches(key)) { return Some(-17); }
+        if mount_for_child(key).is_some() && self.temporary_directory_index(key).is_some() { return Some(-17); }
         if existing.is_some() && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return Some(-17); }
         if flags & !(O_CREAT | O_EXCL | O_TRUNC | O_NOCTTY | O_NONBLOCK | 0x400 | 0x80000 | 0x20000 | 0x8000 | 3) != 0
             || flags & 3 == 3 || flags & O_TRUNC != 0 && flags & 3 == 0 { return Some(-22); }
@@ -982,7 +989,7 @@ impl Files {
         }
         let mut scratch = [0; 256];
         let normalized = self.package_path(path, &mut scratch).unwrap_or(path);
-        let runtime_dir = self.temporary_directories.iter().position(|d| d.matches(directory_key(normalized))).map(Node::RuntimeDirectory);
+        let runtime_dir = self.temporary_directory_index(directory_key(normalized)).map(Node::RuntimeDirectory);
         let Some(node) = runtime_dir.or_else(|| Node::lookup(path)).or_else(|| self.package_directory(normalized)) else {
             return -2;
         };
@@ -1250,7 +1257,7 @@ impl Files {
         if !self.temporary_parent_exists(path) { return Err(-2); }
         mount_for_child(path).ok_or(-2i64)?;
         if Node::lookup(path).is_some() || self.temporary_index(path).is_some()
-            || self.temporary_directories.iter().any(|d| d.matches(path)) { return Err(-98); }
+            || self.temporary_directory_index(path).is_some() { return Err(-98); }
         Ok(self.creation_mode(0o777))
     }
     pub fn fchmod(&mut self, fd: u64, mode: u32) -> i64 {
@@ -1274,7 +1281,7 @@ impl Files {
     }
     pub fn chown_directory(&self, path: &[u8], uid: u32, gid: u32) -> i64 {
         if mount_for_child(path).is_none() { return -30; }
-        if self.temporary_index(path).is_none() && !self.temporary_directories.iter().any(|d| d.matches(path)) { return -2; }
+        if self.temporary_index(path).is_none() && self.temporary_directory_index(path).is_none() { return -2; }
         Self::retain_owner(uid, gid)
     }
     pub fn chmod_path(&mut self, path: &[u8], mode: u32) -> Option<i64> {
@@ -1282,7 +1289,8 @@ impl Files {
         if let Some(index) = self.temporary_index(key) {
             self.temporary[index].mode = mode & 0o777;
         } else {
-            self.temporary_directories.iter_mut().find(|d| d.matches(key))?.mode = mode & 0o777;
+            let index = self.temporary_directory_index(key)?;
+            self.temporary_directories[index].mode = mode & 0o777;
         }
         Some(0)
     }
@@ -1295,7 +1303,7 @@ impl Files {
         if name.is_empty() || matches!(name, b"." | b"..") { return -17; }
         if name.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b".."))
             || !self.temporary_parent_exists(path) { return -2; }
-        if self.temporary_index(path).is_some() || self.temporary_directories.iter().any(|d| d.matches(path)) {
+        if self.temporary_index(path).is_some() || self.temporary_directory_index(path).is_some() {
             return -17;
         }
         let Some(slot) = self.temporary_directories.iter().enumerate().position(|(i, d)| d.length == 0
@@ -1339,7 +1347,7 @@ impl Files {
     pub fn readlink(&self, path: &[u8]) -> i64 {
         // A packaged executable is a regular file even when several names
         // refer to the same bytes. CPython checks this while resolving argv[0].
-        if self.temporary_index(path).is_some() || self.temporary_directories.iter().any(|d| d.matches(path))
+        if self.temporary_index(path).is_some() || self.temporary_directory_index(path).is_some()
             || path == b"/python" || Node::lookup(path).is_some()
             || self.package_open(u64::from(AT_FDCWD), path, 0).is_some()
             || self.package_directory(path).is_some() {
@@ -1519,7 +1527,7 @@ impl Files {
         let path = directory_key(path);
         if Some(path) == extra_mount() { return -16; }
         if mount_for_child(path).is_none() { return -30; }
-        let Some(index) = self.temporary_directories.iter().position(|d| d.matches(path)) else {
+        let Some(index) = self.temporary_directory_index(path) else {
             return if self.temporary_index(path).is_some() { -20 } else { -2 };
         };
         let below = |child: &[u8], parent: &[u8]| child.strip_prefix(parent).is_some_and(|rest| rest.starts_with(b"/"));
@@ -1571,7 +1579,7 @@ impl Files {
         let name = &dest[root.len()+1..];
         if name.split(|&b| b == b'/').any(|p| matches!(p, b"" | b"." | b"..")) { return -22; }
         if !self.temporary_parent_exists(dest) { return -2; }
-        if self.temporary_directories.iter().any(|d| d.matches(dest)) || self.package_directory(dest).is_some() { return -21; }
+        if self.temporary_directory_index(dest).is_some() || self.package_directory(dest).is_some() { return -21; }
         if self.visible_file_index(dest).is_some() || events.named_paths().any(|(_, p)| p == dest) { return -30; }
         let replaced = self.temporary_index(dest);
         if link {
@@ -1591,7 +1599,7 @@ impl Files {
             return 0;
         }
         let source = match resolve(cwd, &paths[..split], &mut source_buf) { Ok(p) => p, Err(e) => return e };
-        if self.temporary_directories.iter().any(|d| d.matches(source)) {
+        if self.temporary_directory_index(source).is_some() {
             return self.rename_tree(source, dest, events);
         }
         let Some(index) = self.temporary_index(source) else { return -2 };
@@ -1630,7 +1638,7 @@ impl Files {
     pub fn update_file_time(&mut self, fd: u64, path: Option<&[u8]>, times: &[u8]) -> i64 {
         let Ok(times) = <&[u8; 32]>::try_from(times) else { return -22 };
         let node = if let Some(path) = path {
-            if let Some(i) = self.temporary_directories.iter().position(|d| d.matches(path)) {
+            if let Some(i) = self.temporary_directory_index(path) {
                 Node::RuntimeDirectory(i)
             } else if let Some(i) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)) {
                 Node::Temporary(i)
@@ -1722,7 +1730,7 @@ impl Files {
                 let parent = &d.name[..d.length];
                 let end = parent.iter().rposition(|&b| b == b'/').unwrap_or(0);
                 let ancestor = &parent[..end];
-                let parent_node = self.temporary_directories.iter().position(|d| d.matches(ancestor))
+                let parent_node = self.temporary_directory_index(ancestor)
                     .map(Node::RuntimeDirectory).or_else(|| Node::lookup(ancestor))
                     .or_else(|| self.package_directory(ancestor)).unwrap_or(Node::Root);
                 Some((parent, parent_node))
@@ -1928,7 +1936,7 @@ impl Files {
         let mut scratch = [0; 256];
         if let Some(path) = (dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100))
             .then(|| self.package_path(path, &mut scratch)).flatten() {
-            if let Some(index) = self.temporary_directories.iter().position(|d| d.matches(directory_key(path))) {
+            if let Some(index) = self.temporary_directory_index(directory_key(path)) {
                 return self.directory_stat(index, out);
             }
             if let Some(index) = self.visible_file_index(path) {
@@ -2652,6 +2660,22 @@ fn trailing_slashes_do_not_leak_directory_slots() {
         assert_eq!(files.remove_directory(b"/tmp/.cache/", &events), 0);
         assert_eq!(files.remove_directory(b"/tmp/.cache", &events), -2);
     }
+}
+
+#[test]
+fn writable_directory_lookup_tracks_roots_children_and_removal() {
+    let mut files = Files::new();
+    let events = crate::events::Events::new();
+    if let Some(root) = extra_mount() {
+        assert_eq!(files.temporary_directory_index(root), Some(0));
+    }
+    let path = b"/tmp/lookup-child";
+    assert_eq!(files.mkdir(path, 0o700), 0);
+    let index = files.temporary_directory_index(path).unwrap();
+    assert!(files.temporary_directories[index].matches(path));
+    assert_eq!(files.temporary_directory_index(b"/tmp2/lookup-child"), None);
+    assert_eq!(files.remove_directory(path, &events), 0);
+    assert_eq!(files.temporary_directory_index(path), None);
 }
 
 #[test]
