@@ -129,6 +129,14 @@ the timeout argument directly. Recheck both generation words after
 reading the payloads and join on (slot, generation), since the reply
 page often still contains the previous result.
 
+A separate read-only QMP sample checked the timeout argument directly.
+Use the build's CPUS symbol and Cpu layout to read saved registers for
+each listener vCPU. Filter on RAX = 7 (poll), then inspect RSI (nfds)
+and the signed low 32 bits of RDX (timeout in milliseconds). In 50 rounds
+across eleven vCPUs, 549 of 550 snapshots showed poll. All 549 requested
+one fd and **10 ms**. These are register observations and can repeat a
+call. Only the generation-matched mailbox samples above count replies.
+
 The parent's share of all syscall exits was 57.6% in A and 56.7% in B.
 Eleven listeners waking every 10 ms could account for 1,100 calls per
 second, consistent with the measured rate. This is workload-specific.
