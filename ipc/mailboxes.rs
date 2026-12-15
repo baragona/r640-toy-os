@@ -41,7 +41,7 @@ const fn mailbox_base(bytes: usize) -> usize {
         // At 63 endpoints, three controls take one more page below IPC.
         // The linker checks the actual private image against this base.
         assert!(start >= 0x127000);
-        return if start > 0x130000 { 0x130000 } else { start };
+        return start;
     }
     let start = 0x130000;
     // An aligned end would place the report on the first DMA page.
@@ -497,6 +497,11 @@ fn private_mailboxes_leave_space_for_report_and_dma() {
             let floor = if controls < 3 { 0x128000 } else { 0x127000 };
             assert!(base >= floor && end + 4096 <= dma);
             assert!(dma + 0x11000 <= 0x1c0000);
+            if dma == LAST_DMA_BASE {
+                // Once DMA is at its limit, leave every unused page below
+                // the mailboxes available for the service image.
+                assert_eq!(end + 4096, dma);
+            }
         }
     }
 }
