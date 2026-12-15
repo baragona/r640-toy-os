@@ -1970,6 +1970,23 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
         assert!(process.ready(&CLIENT, &mut regs[0]));
         regs[0] as i64
     };
+    // Fill the window through the final file page, including every EPT
+    // table boundary. Releasing it must make the whole range reusable.
+    let pages = channel::SHARED_PAGES.min(channel::FILE_PAGES);
+    let first = (channel::FILE_PAGES - pages) as i64;
+    let span = pages * PAGE;
+    let start = usize::try_from(file_map(first, span as u64, 3, 1)).unwrap();
+    let last = start + span - PAGE;
+    assert_eq!(ept.permissions(last), 3);
+    if pages == channel::SHARED_PAGES {
+        assert_eq!(CLIENT.map_tmpfs(0, PAGE, 1), Err(12));
+    }
+    CLIENT.change_anonymous(start, span, None).unwrap();
+    assert_eq!(ept.permissions(last), 0);
+    let reused = CLIENT.map_tmpfs(first as usize, span, 1).unwrap();
+    assert_eq!(reused, start);
+    assert_eq!(ept.permissions(last), 1);
+    CLIENT.release_shared();
     let snapshot = usize::try_from(file_map(0, PAGE as u64, 1, 2)).unwrap();
     assert_eq!(ept.permissions(snapshot), 1);
     assert_eq!(CLIENT.change_anonymous(snapshot, PAGE, Some(3)), Err(13));
