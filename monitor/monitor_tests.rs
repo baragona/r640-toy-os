@@ -1642,11 +1642,22 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     assert_eq!(TARGET.map_anonymous(PAGE, 3).unwrap(), code);
     let stale = TARGET.map_file(&[0xc3], 0, 0, PAGE, 5, false).unwrap();
     assert_eq!(stale, data);
+    // A child-only executable mapping must be withdrawn before slot reuse.
+    let orphan = TARGET.map_file(&[0xc3], 0, 0, PAGE, 5, false).unwrap();
+    assert!(!SOURCE.user_range(orphan, 1, false));
+    assert_eq!(child.permissions(orphan + memory::LINUX_END), 5);
     assert_eq!(child.permissions(data + memory::LINUX_END), 5);
     assert!(SOURCE.copy_process_image(&SOURCE).is_none());
-    SOURCE.copy_process_image(&TARGET).unwrap();
-    assert_eq!(child.permissions(data + memory::LINUX_END), 0);
-    assert_eq!(child.permissions(data), 3);
+    for _ in 0..2 {
+        SOURCE.copy_process_image(&TARGET).unwrap();
+        assert_eq!(child.permissions(data + memory::LINUX_END), 0);
+        assert_eq!(child.permissions(data), 3);
+        assert!(!TARGET.user_range(orphan, 1, false));
+        assert_eq!(child.permissions(orphan + memory::LINUX_END), 0);
+        let mut entry = [0xff; 8];
+        assert!(TARGET.read(memory::guest_pte_address(orphan), &mut entry));
+        assert_eq!(entry, [0; 8]);
+    }
     let mut bytes = [0; 6];
     assert!(TARGET.read(data, &mut bytes));
     assert_eq!(&bytes, b"parent");

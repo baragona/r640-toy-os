@@ -904,6 +904,17 @@ impl Ram {
             };
             if addr >= floor && addr < end {
                 if let Some(views) = child_views { views.inherit(child, addr, file_exec)?; }
+                // Both images are stopped. In the private heap, zero flags mean
+                // no PTE or file tag. Hidden sparse frames and PROT_NONE have
+                // nonzero flags. Never skip a mapping left by an earlier child.
+                if flags == 0 && child.1[index].load(Relaxed) == 0 {
+                    debug_assert!({
+                        let mut entry = [0; 8];
+                        child.read(guest_pte_address(addr), &mut entry) && entry == [0; 8]
+                            && child_bank.5.get(index) == 0 && source_bank.5.get(index) == 0
+                    });
+                    continue;
+                }
             }
             // PROT_NONE mappings still contain data visible after mprotect.
             if flags != 0 {
