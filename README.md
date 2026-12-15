@@ -8,6 +8,12 @@ Applications run at guest ring 3. The [Linux compatibility shim](linux_compat/sh
 
 Use [Linux/amd64 OCI images](workloads/container_images/oci.md) for new containers and application VMs. The build packages their files and launch settings into the EFI. The default demo is a [static HTTP server](workloads/musl_http_server/) on port 8080.
 
+## Design goal — independent forward progress
+
+A slow or stalled peer should block only the work that depends on it. If one client stops reading, the service should still answer other clients, accept incoming data, and release resources.
+
+Give each resource one owner and each runnable endpoint a fair turn. Reserve reply space before accepting work. Never wait for a peer while holding a lock or the only thread that can unblock it. Treat wakeups as hints and use [published queue state](ipc/README.md#progress-under-backpressure) to decide when work can resume.
+
 ## Build and boot
 
 Choose an unused LAN address and pass it as hexadecimal IPv4 (example: `192.0.2.10` → `0xc000020a`).
