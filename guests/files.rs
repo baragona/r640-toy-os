@@ -416,6 +416,10 @@ enum WorkingDirectory {
 pub struct Files {
     packages: Option<&'static crate::link::channel::PackageSlots>,
     image: ImageDirectory,
+    // Unlink hides a lower-layer name for this mount's lifetime. Existing
+    // descriptors still refer to the original, immutable image index.
+    whiteouts: [usize; TEMP_FILES],
+    hidden: usize,
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
     handles: Tables<u16, HANDLE_SLOTS>,
     descriptions: [Option<Open>; DESCRIPTIONS],
@@ -493,6 +497,8 @@ impl Files {
         Self {
             packages: None,
             image,
+            whiteouts: [0; TEMP_FILES],
+            hidden: 0,
             temporary_directories: directories,
             handles: [[None; HANDLE_SLOTS]; PROCESS_TABLES],
             descriptions: [None; DESCRIPTIONS],
@@ -579,7 +585,7 @@ impl Files {
             None => {
                 if let Some(i) = self.image.first_child(path) {
                     Ok(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..path.len()])
-                } else if self.image.file_index(path).is_some() {
+                } else if self.visible_file_index(path).is_some() {
                     Err(-20)
                 } else { Err(-2) }
             }
@@ -1505,7 +1511,7 @@ impl Files {
         if name.split(|&b| b == b'/').any(|p| matches!(p, b"" | b"." | b"..")) { return -22; }
         if !self.temporary_parent_exists(dest) { return -2; }
         if self.temporary_directories.iter().any(|d| d.matches(dest)) || self.package_directory(dest).is_some() { return -21; }
-        if self.image.file_index(dest).is_some() || events.named_paths().any(|(_, p)| p == dest) { return -30; }
+        if self.visible_file_index(dest).is_some() || events.named_paths().any(|(_, p)| p == dest) { return -30; }
         let replaced = self.temporary_index(dest);
         if link {
             let target = &paths[..split];
@@ -1537,11 +1543,23 @@ impl Files {
         }
         0
     }
+    fn visible_file_index(&self, path: &[u8]) -> Option<usize> {
+        self.image.file_index(path).filter(|i| !self.whiteouts[..self.hidden].contains(i))
+    }
+
     pub fn unlink(&mut self, path: &[u8]) -> i64 {
         if let Some(i) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)) {
             self.temporary[i].unlink();
             self.reclaim_unlinked();
             return 0;
+        }
+        if mount_for_child(path).is_some() {
+            if let Some(index) = self.visible_file_index(path) {
+                let Some(slot) = self.whiteouts.get_mut(self.hidden) else { return -28 };
+                *slot = index;
+                self.hidden += 1;
+                return 0;
+            }
         }
         let Some(node) = Node::lookup(path) else { return -2 };
         let Some(k) = node.db_index() else { return -30 };
@@ -1744,6 +1762,11 @@ impl Files {
                 if last_dir == Some(name) { return None; }
                 last_dir = Some(name);
                 (name, Node::PackageDirectory(i, directory?.len() + 1 + name.len()).inode(), 4)
+            } else if self.whiteouts[..self.hidden].contains(&file_index) {
+                // A recreated name keeps its directory position but has a new inode.
+                let index = self.temporary_index(self.image.file(file_index)?.0.as_bytes())?;
+                let file = &self.temporary[index];
+                (rest, Node::Temporary(index).inode(), if file.symlink { 10 } else if file.fifo.is_some() { 1 } else { 8 })
             } else { (rest, file_index as u64 + 1, 8) };
             if children.iter().any(|(_, n)| *n == name) { return None; }
             Some((base + i + 1, name, inode, kind))
@@ -1847,7 +1870,7 @@ impl Files {
             if let Some(index) = self.temporary_directories.iter().position(|d| d.matches(directory_key(path))) {
                 return self.directory_stat(index, out);
             }
-            if let Some(index) = self.image.file_index(path) {
+            if let Some(index) = self.visible_file_index(path) {
                 return self.package_stat(index as u64, out);
             }
             let directory = path.strip_suffix(b"/").unwrap_or(path);
@@ -1910,7 +1933,7 @@ impl Files {
         if dir as u32 != AT_FDCWD { return None; }
         let mut scratch = [0; 256];
         let path = self.package_path(path, &mut scratch)?;
-        let index = self.image.file_index(path)?;
+        let index = self.visible_file_index(path)?;
         // Every packaged entry is a regular file, so O_NOFOLLOW is satisfied.
         const READ_ONLY_FLAGS: u64 = 0x80000 | 0x20000 | 0x8000 | 0x800; // CLOEXEC | NOFOLLOW | LARGEFILE | NONBLOCK
         Some(if flags & !READ_ONLY_FLAGS == 0 { Ok(index as u64) } else { Err(-13) })
@@ -2964,4 +2987,36 @@ fn tmpfs_wal_index_locks_report_the_conflicting_byte() {
     assert_eq!(files.record_lock(fd, false, &mut lock(2, 0, 0)), 0);
     files.select_process(1).unwrap();
     assert_eq!(files.record_lock(fd, false, &mut lock(1, 120, 9)), 0);
+}
+
+#[test]
+fn mounted_image_unlink_hides_name_across_recreation_but_preserves_open_index() {
+    let mut files = Files::for_image(ImageDirectory {
+        tail: &[], executables: &[], empty_dirs: &[], cwd: b"/",
+        files: &[("/etc/static", 1), ("/tmp/sub/generated", 17)],
+    }, WritableStorage::new());
+    let cwd = u64::from(AT_FDCWD);
+    let path = b"/tmp/sub/generated";
+    let mut record = [0; 144];
+    assert_eq!(files.package_open(cwd, path, 0), Some(Ok(1)));
+    assert_ne!(files.unlink(b"/etc/static"), 0);
+    assert_eq!(files.package_open(cwd, b"/etc/static", 0), Some(Ok(0)));
+    assert_eq!(files.unlink(path), 0);
+    assert_eq!(files.unlink(path), -2);
+    assert_eq!(files.access(cwd, path, 0), -2);
+    assert_eq!(files.package_open(cwd, path, 0), None);
+    assert_eq!(files.package_stat(1, &mut record), 0);
+    assert_eq!(files.package_seek_position(1, 0, 0, 2), Ok(17));
+    let dir = u64::try_from(files.open(cwd, b"/tmp/sub", 0x10000)).unwrap();
+    let mut entries = [0; 256];
+    let n = files.entries(dir, &mut entries).unwrap();
+    assert!(!entries[..n].windows(9).any(|s| s == b"generated"));
+    let fd = u64::try_from(files.create_temp(cwd, path, 0x41, 0o644).unwrap()).unwrap();
+    assert_eq!(files.access(cwd, path, 0), 0);
+    let reopened = u64::try_from(files.open(cwd, b"/tmp/sub", 0x10000)).unwrap();
+    let n = files.entries(reopened, &mut entries).unwrap();
+    assert!(entries[..n].windows(9).any(|s| s == b"generated"));
+    assert_eq!(files.close(fd), 0);
+    assert_eq!(files.unlink(path), 0);
+    assert_eq!(files.access(cwd, path, 0), -2);
 }
