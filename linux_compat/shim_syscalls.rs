@@ -638,6 +638,9 @@ fn futex_copy_faults_never_register_a_wait() {
         |_, _| panic!(), |_| panic!()), Some(Ok(Futex::Wake { count: 1, bits: u32::MAX })));
 }
 
+#[path = "futex_queue.rs"]
+pub mod futex_queue;
+
 // Decode while the caller holds the wait queue lock. Never touch a timeout
 // for a wake, or for a wait whose expected value already mismatches.
 #[derive(Debug, PartialEq)]

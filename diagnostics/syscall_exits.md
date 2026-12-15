@@ -251,6 +251,13 @@ A shim could skip an empty wake only if it can rule out waiters across
 all participating vCPUs without racing registration. The counters alone
 cannot tell whether the timed waits expired or were woken.
 
+The monitor owns the live wait slots. The shared
+[`FutexQueue`](../linux_compat/futex_queue.rs) applies a decoded request
+while the monitor holds the thread-group lock across the word comparison
+and registration. A wake can only consume a futex wait. An interrupted
+wait returns EINTR without sampling the clock, even if the thread was
+previously sleeping indefinitely.
+
 WAKE and WAKE_BITSET still exit. They check the address and update the
 queue under the thread-group lock without reading the user word. They can
 skip the translation rendezvous where the VM permits concurrent syscalls.

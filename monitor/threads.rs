@@ -5,8 +5,7 @@ use super::{
     vmx::{self, Registers, UserState},
 };
 
-#[path = "../linux_compat/futex_queue.rs"]
-mod futex_queue;
+use super::shim_syscalls::futex_queue;
 #[path = "thread_pool.rs"]
 mod thread_pool;
 #[path = "child_processes.rs"]
@@ -192,7 +191,7 @@ impl Thread {
     fn interrupt_for_signal(&mut self) {
         self.syscall.interrupt_wait();
         if self.wait_child.take().is_some() || self.wait.is_some() {
-            self.wait = Some(Wait { addr: 0, bits: 0, deadline: Some((1, 0)), timeout_result: -4 });
+            self.wait = Some(Wait::Interrupted);
         }
     }
 
@@ -727,11 +726,11 @@ impl Threads {
     }
 
     pub fn pending_futex_timeout(&self, slot: usize) -> bool {
-        self.slots[slot].wait.is_some_and(|w| w.deadline.is_some() && w.timeout_result == -110)
+        matches!(self.slots[slot].wait, Some(Wait::Futex { deadline: Some(_), .. }))
     }
 
     pub fn wait_deadline(&self, slot: usize) -> Option<(u64, u64)> {
-        self.slots[slot].wait?.deadline
+        self.slots[slot].wait?.deadline()
     }
 
     pub fn futex_waiting(&self, slot: usize) -> bool {
@@ -746,12 +745,10 @@ impl Threads {
     pub fn syscall(&mut self) -> &mut super::linux_syscalls::Process {
         &mut self.slots[self.active].syscall
     }
-    // Only queued slots participate. Lazy removal means a
-    // timeout, signal or thread exit needs no separate dequeue operation.
+    #[cfg(test)]
     fn wait_on_futex(&mut self, addr: usize, bits: u32, deadline: Option<(u64, u64)>) {
-        let slot = self.active;
-        self.futexes.enqueue(slot, addr);
-        self.slots[slot].wait = Some(Wait { addr, bits, deadline, timeout_result: -110 });
+        let request = super::shim_syscalls::Futex::Wait { bits, deadline };
+        assert_eq!(self.futexes.apply(self.active, addr, request, &mut self.slots, |t| &mut t.wait), Some(0));
     }
 
     fn wake(&mut self, addr: usize, max: u32, bits: u32) -> u64 {
@@ -923,23 +920,17 @@ impl Threads {
                     Err(errno) => return Some(errno as u64),
                     Ok(None) => return Some(0),
                     Ok(Some(end)) => {
-                        self.slots[self.active].wait = Some(Wait {
-                            addr: 0, bits: 0, deadline: Some((a, end)), timeout_result: 0,
-                        });
+                        self.slots[self.active].wait = Some(Wait::Sleep { clock: a, end });
                     }
                 }
                 0
             }
             202 => {
-                use super::shim_syscalls::{futex_request, Futex};
-                match futex_request([a, b, c, d, 0, f], |ptr, len| ram.user_range(ptr, len, false),
-                    |ptr, bytes| ram.copy_in(ptr, bytes), millis)? {
+                let request = super::shim_syscalls::futex_request([a, b, c, d, 0, f],
+                    |ptr, len| ram.user_range(ptr, len, false), |ptr, bytes| ram.copy_in(ptr, bytes), millis)?;
+                match request {
                     Err(errno) => errno as u64,
-                    Ok(Futex::Wake { count, bits }) => self.wake(a as usize, count, bits),
-                    Ok(Futex::Wait { bits, deadline }) => {
-                        self.wait_on_futex(a as usize, bits, deadline);
-                        0
-                    }
+                    Ok(op) => self.futexes.apply(self.active, a as usize, op, &mut self.slots, |t| &mut t.wait)?,
                 }
             }
             60 if self.slots.iter().filter(|t| t.id != 0).count() > 1 => {
@@ -1172,7 +1163,7 @@ fn supervised_relaunch_uses_a_fresh_tid_and_preserves_cpu_admission() {
 fn leader_exec_retires_sibling_futex_wait_and_preserves_the_leader() {
     let mut group = Threads::new();
     group.slots[1].id = 7;
-    group.slots[1].wait = Some(Wait { addr: 4096, bits: 1, deadline: None, timeout_result: 0 });
+    group.slots[1].wait = Some(Wait::Futex { addr: 4096, bits: 1, deadline: None });
     group.active = 1;
     assert!(!group.retire_exec_siblings());
     assert_eq!(group.live_mask(), 3);
@@ -1539,7 +1530,7 @@ fn worker_term_respects_masks_dispositions_and_wait_status() {
     assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Consumed);
     assert_eq!(group.slots[0].pending_signal.as_ref().unwrap().number, SIGTERM);
     assert!(group.slots[0].wait_child.is_none());
-    assert_eq!(group.slots[0].wait.as_ref().unwrap().timeout_result, -4);
+    assert_eq!(group.slots[0].wait.unwrap().expired(millis), Some(Some(-4)));
     assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated), TermAction::Deferred);
 }
 
@@ -1617,7 +1608,7 @@ fn worker_usr1_interrupts_only_the_addressed_live_thread() {
     assert!(group.slots[0].pending_signal.is_none());
     assert_eq!(group.slots[1].pending_signal.as_ref().unwrap().number, SIGUSR1);
     assert!(!group.futex_waiting(1));
-    assert_eq!(group.slots[1].wait.unwrap().timeout_result, -4);
+    assert_eq!(group.slots[1].wait.unwrap().expired(millis), Some(Some(-4)));
 }
 
 #[test]
