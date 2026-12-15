@@ -2419,27 +2419,25 @@ fn step(
         if let Role::Worker(worker) = role {
             if ring3 && reason == 0 {
                 let info = vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?;
-                if info & 0x8000_0700 == 0x8000_0300 {
-                    if let Some(signal) = super::threads::FatalSignal::from_exception(info as u8) {
-                        // The translation stop excludes peer execution. Reuse only a
-                        // lone leader with no outstanding IPC and no child workers.
-                        // Otherwise retain its occupied thread slots until reset.
-                        let reusable = threads.wait(|group| {
-                            let reusable = slot == 0 && group.live_mask() == 1 && group.syscall().waiting_slot().is_none()
-                                && !(0..channel::WORKER_VMS).any(|n| worker_parent(n) == Some(role));
-                            if reusable {
-                                cpu.spin_reply = None;
-                                group.retire_group();
-                                ram.release_shared();
-                            }
-                            reusable
-                        });
-                        stop_worker_lanes(worker);
-                        drop(_exclusive);
-                        publish_worker_termination(worker, super::threads::Termination::Signal(signal))?;
-                        cpu.alive = reusable;
-                        return Some(());
-                    }
+                if let Some(signal) = super::threads::FatalSignal::from_exception(info) {
+                    // The translation stop excludes peer execution. Reuse only a
+                    // lone leader with no outstanding IPC and no child workers.
+                    // Otherwise retain its occupied thread slots until reset.
+                    let reusable = threads.wait(|group| {
+                        let reusable = slot == 0 && group.live_mask() == 1 && group.syscall().waiting_slot().is_none()
+                            && !(0..channel::WORKER_VMS).any(|n| worker_parent(n) == Some(role));
+                        if reusable {
+                            cpu.spin_reply = None;
+                            group.retire_group();
+                            ram.release_shared();
+                        }
+                        reusable
+                    });
+                    stop_worker_lanes(worker);
+                    drop(_exclusive);
+                    publish_worker_termination(worker, super::threads::Termination::Signal(signal))?;
+                    cpu.alive = reusable;
+                    return Some(());
                 }
             }
         }

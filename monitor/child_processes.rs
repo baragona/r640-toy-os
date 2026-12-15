@@ -20,13 +20,20 @@ pub enum Termination {
     Signal(FatalSignal),
 }
 #[derive(Clone, Copy)]
-pub enum FatalSignal { Interrupt = 2, IllegalInstruction = 4, Arithmetic = 8, Killed = 9, SegmentationFault = 11, Terminated = 15 }
+pub enum FatalSignal { Interrupt = 2, IllegalInstruction = 4, Trap = 5, Arithmetic = 8, Killed = 9, SegmentationFault = 11, Terminated = 15 }
 impl FatalSignal {
-    pub fn from_exception(vector: u8) -> Option<Self> {
-        match vector {
-            0 | 16 | 19 => Some(Self::Arithmetic),
-            6 => Some(Self::IllegalInstruction),
-            12..=14 => Some(Self::SegmentationFault),
+    pub fn from_exception(info: u64) -> Option<Self> {
+        // VM-exit interruption information includes the event type. INT3
+        // is a software exception. Never interpret an interrupt as a trap.
+        const VALID: u64 = 1 << 31;
+        const HARDWARE: u64 = 3 << 8;
+        const SOFTWARE: u64 = 6 << 8;
+        if info & VALID == 0 { return None; }
+        match (info & (7 << 8), info as u8) {
+            (SOFTWARE, 3) => Some(Self::Trap),
+            (HARDWARE, 0 | 16 | 19) => Some(Self::Arithmetic),
+            (HARDWARE, 6) => Some(Self::IllegalInstruction),
+            (HARDWARE, 12..=14) => Some(Self::SegmentationFault),
             _ => None,
         }
     }
@@ -116,7 +123,7 @@ fn wait_distinguishes_running_missing_and_reapable_children() {
 fn parent_reaps_a_faulted_child_by_signal_and_can_reuse_the_slot() {
     let mut children = Children::<1>::new();
     children.start(0, 11).unwrap();
-    let sig = FatalSignal::from_exception(13).unwrap();
+    let sig = FatalSignal::from_exception(0x8000_0b0d).unwrap();
     children.terminated(0, Termination::Signal(sig)).unwrap();
     assert_eq!(children.try_wait(11, |status| status == 11), 11);
     children.start(0, 12).unwrap();
@@ -145,4 +152,18 @@ fn replacing_an_unreaped_child_keeps_both_wait_statuses() {
     children.exited(0, 13).unwrap();
     assert_eq!(children.try_wait(11, |status| status == 13 << 8), 11);
     assert_eq!(children.try_wait(10, |status| status == 9), 10);
+}
+
+#[test]
+fn breakpoint_terminates_the_worker_and_delivers_sigtrap_once() {
+    let mut children = Children::<1>::new();
+    children.start(0, 42).unwrap();
+    let signal = FatalSignal::from_exception(0x8000_0603).unwrap();
+    children.terminated(0, Termination::Signal(signal)).unwrap();
+    assert_eq!(children.try_wait(42, |status| status == 5), 42);
+    assert_eq!(children.try_wait(42, |_| unreachable!()), -10);
+    assert!(children.start(0, 43).is_some());
+    for other in [0x0603, 0x8000_0003, 0x8000_060d, 0x8000_0303] {
+        assert!(FatalSignal::from_exception(other).is_none());
+    }
 }
