@@ -24,6 +24,10 @@ pub fn getcpu(ram: &Ram, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64 {
     0
 }
 const WRITEV: u64 = 20;
+const PREADV: u64 = 295;
+const PWRITEV: u64 = 296;
+const PREADV2: u64 = 327;
+const PWRITEV2: u64 = 328;
 const PPOLL: u64 = 271;
 const GETRESUID: u64 = 118;
 const GETRESGID: u64 = 120;
@@ -1034,8 +1038,10 @@ impl Process {
                     copy_in(ram, gpr[9] as usize, &mut packet[HEADER..size]).err()
                 }
             }
-            READV | WRITEV if matches!(gpr[0], 327 | 328) && gpr[8] != 0 => Some(95),
-            READV | WRITEV if matches!(gpr[0], 327 | 328) && (option as i64) < -1 => Some(22),
+            READV | WRITEV if matches!(gpr[0], PREADV2 | PWRITEV2) && gpr[8] != 0 => Some(95),
+            // Only the v2 calls accept -1 to use the descriptor's current position.
+            READV | WRITEV if matches!(gpr[0], PREADV | PWRITEV) && (option as i64) < 0 => Some(22),
+            READV | WRITEV if matches!(gpr[0], PREADV2 | PWRITEV2) && (option as i64) < -1 => Some(22),
             READV | WRITEV | SENDMSG | RECVMSG => {
                 let message = matches!(nr, SENDMSG | RECVMSG);
                 let receive = matches!(nr, READV | RECVMSG);
@@ -1072,8 +1078,8 @@ impl Process {
                                 size += rights_len;
                                 (SENDMSG, u64::from(c as u32))
                             }
-                            READV if gpr[0] == 327 && option != u64::MAX => (PREAD, option),
-                            WRITEV if gpr[0] == 328 && option != u64::MAX => (PWRITE, option),
+                            READV if matches!(gpr[0], PREADV | PREADV2) && option != u64::MAX => (PREAD, option),
+                            WRITEV if matches!(gpr[0], PWRITEV | PWRITEV2) && option != u64::MAX => (PWRITE, option),
                             READV => (READ, 0),
                             _ => (WRITE, 0),
                         };
@@ -1843,13 +1849,13 @@ mod tests {
         let mut out = [0; 4];
         MAPPED.read(dst, &mut out);
         assert_eq!(&out, b"test");
-        for (nr, offset, op) in [(327, 71, PREAD), (328, 72, PWRITE), (327, u64::MAX, READ), (328, u64::MAX, WRITE)] {
+        for (nr, offset, op) in [(295, 69, PREAD), (296, 70, PWRITE), (327, 71, PREAD), (328, 72, PWRITE), (327, u64::MAX, READ), (328, u64::MAX, WRITE)] {
             regs[0] = nr;
             regs[9] = offset;
             let mut process = Process::new(0);
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut msg = [0; HEADER + 4];
-            let write = nr == 328;
+            let write = matches!(nr, 296 | 328);
             assert_eq!(kernel.receive(&mut msg), Received::Message(HEADER + if write { 4 } else { 0 }));
             assert_eq!(word(&msg, 0), Some(op));
             assert_eq!(word(&msg, 2), Some(if offset == u64::MAX { 0 } else { offset }));
@@ -1857,6 +1863,14 @@ mod tests {
             assert!(kernel.send(if write { &reply[..8] } else { &reply }));
             assert!(process.ready(&MAPPED, &mut regs[0]));
             assert_eq!(regs[0], 4);
+        }
+        for nr in [295, 296] {
+            regs[0] = nr;
+            regs[9] = u64::MAX;
+            let mut process = Process::new(0);
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(regs[0] as i64, -22);
+            assert!(process.pending.is_none());
         }
         regs[9] = 0;
         // Passenger uses one iovec per response header before the body.
@@ -2131,7 +2145,7 @@ mod tests {
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
                 0 | 1 | 3 | 7 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 54 | 232 | 233 | 281 | 72
-                | 73 | 74 | 75 | 77 | 79 | 81 | 91 | 93 | 95 | EPOLL_CREATE | 217 | 280 | 285 | 288 | 290 | 291 | 292 | 327 | 328 => {
+                | 73 | 74 | 75 | 77 | 79 | 81 | 91 | 93 | 95 | EPOLL_CREATE | 217 | 280 | 285 | 288 | 290 | 291 | 292 | 295 | 296 | 327 | 328 => {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
@@ -2142,8 +2156,8 @@ mod tests {
                         Some(match nr {
                             20 | 44 => 1,
                             19 | 45 => 0,
-                            327 => 17,
-                            328 => 18,
+                            295 | 327 => 17,
+                            296 | 328 => 18,
                             232 => 281,
                             288 => 43,
                             EPOLL_CREATE => EPOLL_CREATE1,
