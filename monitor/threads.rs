@@ -10,6 +10,28 @@ mod thread_pool;
 #[path = "child_processes.rs"]
 mod child_processes;
 pub(super) use child_processes::{FatalSignal, Termination};
+
+// Only positive PIDs can address a worker outside the caller's direct
+// children and siblings. The original process tree survives intermediate
+// parent exit. The scheduler also checks the live container grant.
+pub(super) fn tree_signal_target(source: usize, target: usize, group: bool,
+    pid: u32, generation: u32) -> bool {
+    !group && source != 0 && source == target && pid != 0
+        && generation & !super::channel::EXEC_GENERATION == pid
+}
+
+#[test]
+fn tree_signal_target_requires_live_pid_and_matching_tree() {
+    let exec = super::channel::EXEC_GENERATION;
+    assert!(tree_signal_target(4, 4, false, 42, 42 | exec));
+    assert!(tree_signal_target(4, 4, false, 42, 42));
+    assert!(!tree_signal_target(0, 0, false, 42, 42));
+    assert!(!tree_signal_target(4, 5, false, 42, 42));
+    assert!(!tree_signal_target(4, 4, true, 42, 42));
+    assert!(!tree_signal_target(4, 4, false, 42, 0));
+    assert!(!tree_signal_target(4, 4, false, 42, 43 | exec));
+    assert!(!tree_signal_target(4, 4, false, 0, 0));
+}
 use super::channel::MAX_THREAD_CONTEXTS as MAX_THREADS;
 const _: () = assert!(MAX_THREADS <= u8::MAX as usize);
 // Keep room for every worker wait slot and the separate exec child,

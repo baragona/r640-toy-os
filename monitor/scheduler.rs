@@ -201,6 +201,18 @@ static WORKER_SIGNAL: [AtomicU64; channel::WORKER_VMS] =
 static PROCESS_PARENTS: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; channel::WORKER_VMS];
 
+// Root VM plus one, inherited at fork rather than following a parent
+// slot that could have been released or recycled since the fork.
+static WORKER_TREE: [core::sync::atomic::AtomicUsize; channel::WORKER_VMS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; channel::WORKER_VMS];
+
+fn process_tree(vm: usize) -> usize {
+    match ROLES[vm] {
+        Role::Worker(index) => WORKER_TREE[index].load(core::sync::atomic::Ordering::Acquire),
+        _ => vm + 1,
+    }
+}
+
 fn worker_parent_vm(index: usize) -> Option<usize> {
     let encoded = PROCESS_PARENTS[index].load(core::sync::atomic::Ordering::Acquire);
     encoded.checked_sub(1).filter(|&vm| vm < ROLES.len())
@@ -215,8 +227,24 @@ fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
     let (pid, group) = match super::threads::worker_target(pid) {
         Ok(target) => target, Err(errno) => return errno,
     };
-    let deliver = |parent_vm: usize| thread_group(parent_vm).wait(|parent| {
-        let lookup = if caller == parent_vm {
+    let generation_of = |index: usize| {
+        let slot = channel::worker_mailbox(channel::local_worker(index));
+        let mail = RAM[ORIGINAL_VMS + index].mailboxes().socket_endpoint(slot)?;
+        Some(mail.socket_control().fork_generation.load(Acquire))
+    };
+    let in_tree = |index: usize| {
+        let target = ORIGINAL_VMS + index;
+        caller != target && same_container(caller, target)
+            && super::threads::tree_signal_target(process_tree(caller), process_tree(target),
+                group, pid as u32, generation_of(index).unwrap_or(0))
+    };
+    let deliver = |parent_vm: usize, nested: Option<usize>| thread_group(parent_vm).wait(|parent| {
+        let lookup = if let Some(index) = nested {
+            // Exit clears the generation under this same lock. The parent's
+            // wait table may already belong to a new process in its old slot.
+            if !in_tree(index) { return -3; }
+            Ok(Some(index))
+        } else if caller == parent_vm {
             parent.signal_target(pid as i32, signal == 0 && !group)
         } else {
             let Role::Worker(source) = ROLES[caller] else { return -3; };
@@ -234,9 +262,7 @@ fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
         let target = ORIGINAL_VMS + index;
         if caller == target || worker_parent_vm(index) != Some(parent_vm)
             || !same_container(caller, target) { return -1; }
-        let slot = channel::worker_mailbox(channel::local_worker(index));
-        let Some(endpoint) = RAM[target].mailboxes().socket_endpoint(slot) else { return -3 };
-        let generation = endpoint.socket_control().fork_generation.load(Acquire);
+        let Some(generation) = generation_of(index) else { return -3; };
         if generation & !channel::EXEC_GENERATION != pid as u32 { return -3; }
         if group {
             let has_children = (0..channel::WORKER_VMS).any(|i| worker_parent_vm(i) == Some(target));
@@ -259,15 +285,21 @@ fn signal_worker(caller: usize, pid: u64, signal: u64) -> i64 {
         0
     });
     // Consult the common parent without nesting thread-group locks.
-    let direct = deliver(caller);
-    if direct == -3 {
-        if let Role::Worker(index) = ROLES[caller] {
-            if let Some(parent) = worker_parent_vm(index) {
-                return deliver(parent);
-            }
+    let direct = deliver(caller, None);
+    if direct != -3 { return direct; }
+    let Role::Worker(source) = ROLES[caller] else { return direct; };
+    let Some(parent) = worker_parent_vm(source) else { return direct; };
+    let sibling = deliver(parent, None);
+    if sibling != -3 || group { return sibling; }
+    // A supervisor can stop a subprocess after its immediate parent dies.
+    // Only take the target parent's lock, then revalidate the candidate.
+    for index in 0..channel::WORKER_VMS {
+        let Some(owner) = worker_parent_vm(index) else { continue; };
+        if owner != caller && owner != parent && matches!(ROLES[owner], Role::Worker(_)) && in_tree(index) {
+            return deliver(owner, Some(index));
         }
     }
-    direct
+    -3
 }
 
 // Close both lanes before releasing the translation stop or reporting the
@@ -292,6 +324,7 @@ fn publish_worker_termination(worker: usize, status: super::threads::Termination
                 .wait(|cmd| *cmd = exec_arguments::CommandLine::new());
         }
         if group.worker_pid_at(worker) == Some(pid as i32) { group.worker_terminated(worker, status)?; }
+        WORKER_TREE[worker].store(0, core::sync::atomic::Ordering::Release);
         PROCESS_PARENTS[worker].store(0, core::sync::atomic::Ordering::Release);
         Some(())
     })
@@ -1971,6 +2004,7 @@ fn step(
                                 super::threads::ForkTarget::Worker(worker))
                         }).unwrap_or((-12i64) as u64);
                         if result as i64 > 0 {
+                            WORKER_TREE[worker].store(process_tree(vm_index(id)), core::sync::atomic::Ordering::Release);
                             if worker_vfork { group.wait_for_worker_exec()?; }
                             if DIAGNOSTIC {
                                 let image_kind = WORKER_IMAGE[worker].load(Relaxed);
