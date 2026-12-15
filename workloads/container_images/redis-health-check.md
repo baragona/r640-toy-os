@@ -260,8 +260,9 @@ many shared libraries can use `PRIMARY_MEMORY_MIB=512` with
 `LINUX_PREFORK_MIB=768`. This changes how much of each process's own bank is
 mapped. It does not allocate additional banks or change the peer's limit.
 
-For a process that needs more than 768 MiB, set both values to 1024.
-This fills the guest's 512 directory entries and leaves no spare slot
-for the Node JIT alias. Use it only for workloads without that alias.
+For larger processes, set both values to 1024 or 1280. Both profiles
+fill the first page directory and leave no slot for the Node JIT alias.
+The 1280 MiB profile places a second directory after the upper leaf tables
+in the reserved final 2 MiB. The monitor maps it read-only.
 The bank size includes the image, stacks and page tables. Increasing
 it costs memory for each reserved worker bank, even for small children.

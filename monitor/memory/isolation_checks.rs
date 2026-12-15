@@ -12,8 +12,10 @@ impl Ept {
             assert!(core::ptr::eq(owner.data, grant.data) && core::ptr::eq(owner.leaves, grant.leaves));
         }
         let crosses_gib = end > 512 * STACK_TOP;
-        let upper_aliases = ram.file_views().is_some() && ram.heap_end() > ram.4.load(Relaxed)
-            && LINUX_END / STACK_TOP + ram.heap_end().div_ceil(STACK_TOP) > 512;
+        let banks = ram.limit() / STACK_TOP;
+        let aliases = LINUX_END / STACK_TOP + ram.4.load(Relaxed) / STACK_TOP
+            ..LINUX_END / STACK_TOP + ram.heap_end().div_ceil(STACK_TOP);
+        let file_views = ram.file_views().is_some() && ram.heap_end() > ram.4.load(Relaxed);
         let directory_word = |base: usize| {
             if base < HIGH_BASE || base >= end { 0 }
             else if end - base < STACK_TOP { 0x8027 }
@@ -21,10 +23,18 @@ impl Ept {
         };
         for slot in 0..512 {
             assert_eq!(self.root.entries().nth(slot), Some(if slot == 0 { self.pointers.addr() | 7 } else { 0 }));
-            let pd = match slot { 0 => self.low_directory.addr() | 7, 1 if crosses_gib || upper_aliases => self.upper_directory.addr() | 7, _ => 0 };
+            let first = slot * 512;
+            let aliases_here = file_views && aliases.start < first + 512 && aliases.end > first;
+            let pd = if first < banks || aliases_here || (slot == 1 && crosses_gib) {
+                self.directories[slot].addr() | 7
+            } else { 0 };
             assert_eq!(self.pointers.entries().nth(slot), Some(pd));
             assert_eq!(ram.table_word(0x1000 + slot * 8), if slot == 0 { 0x2027 } else if role.linux_abi() { ram.11.wait(|s| s.root_link(slot)) } else { 0 });
-            assert_eq!(ram.table_word(0x2000 + slot * 8), match slot { 0 => 0x3027, 1 if crosses_gib => 0x7027, _ => 0 });
+            assert_eq!(ram.table_word(0x2000 + slot * 8), match slot { 0 => 0x3027, 1 if crosses_gib => 0x7027, 1 if banks > 512 => shim_paging::SECOND_PD as u64 | 0x27, _ => 0 });
+            if banks > 512 {
+                let link = if 512 + slot < banks { guest_leaf_table(512 + slot) as u64 | 0x27 } else { 0 };
+                assert_eq!(ram.table_word(shim_paging::SECOND_PD + slot * 8), link);
+            }
             if crosses_gib { assert_eq!(ram.table_word(0x7000 + slot * 8), directory_word((512 + slot) * STACK_TOP)); }
             if end % STACK_TOP != 0 {
                 let page = end / STACK_TOP * STACK_TOP + slot * PAGE;
@@ -71,7 +81,7 @@ impl Ept {
             }
         }
         let views = ram.file_views();
-        for (bank, parent) in self.low_directory.entries().chain(self.upper_directory.entries()).enumerate() {
+        for (bank, parent) in self.directories.iter().flat_map(|d| d.entries()).enumerate() {
             let base = bank * STACK_TOP;
             if let Some((grant, table)) = storage.and_then(|g| Some((g, g.table(bank)?))) {
                 assert_eq!(parent, table.as_ptr() as u64 | 7);
@@ -219,7 +229,7 @@ impl Ept {
                     continue;
                 }
                 if ram.limit() / STACK_TOP > shim_paging::LOW_LEAF_BANKS
-                    && (shim_paging::UPPER_LEAF_BASE..guest_leaf_table(ram.limit() / STACK_TOP)).contains(&gpa) {
+                    && ((shim_paging::UPPER_LEAF_BASE..guest_leaf_table(ram.limit() / STACK_TOP)).contains(&gpa) || (banks > 512 && gpa == shim_paging::SECOND_PD)) {
                     assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | READ);
                     assert!(!ram.user_range(gpa, PAGE, false));
                     continue;

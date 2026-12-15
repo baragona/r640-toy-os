@@ -13,6 +13,14 @@ pub const fn leaf_table(first: usize, bank: usize) -> usize {
     if bank < LOW_LEAF_BANKS { first + bank * PAGE }
     else { UPPER_LEAF_BASE + (bank - LOW_LEAF_BANKS) * PAGE }
 }
+// Reserve one supervisor page after the split leaf tables for the second GiB.
+const BANKS_PER_DIRECTORY: usize = PAGE / size_of::<u64>();
+const BANK_MIB: usize = BANKS_PER_DIRECTORY * PAGE >> 20;
+const MAX_BANKS: usize = if super::shim_syscalls::PREFORK_MIB > 1024 {
+    super::shim_syscalls::PREFORK_MIB / BANK_MIB
+} else { BANKS_PER_DIRECTORY };
+const _: () = assert!(MAX_BANKS <= 2 * BANKS_PER_DIRECTORY);
+pub const SECOND_PD: usize = leaf_table(FIRST_USER_TABLE, MAX_BANKS);
 pub type LeafTable = [u64; 512];
 
 // At startup the low directory links this single identity-mapped bank.
@@ -51,7 +59,12 @@ pub fn install(root: usize, shape: &[usize; 4], mut store: impl FnMut(usize, u64
         if overlaps(&directories, &range) || overlaps(&leaves, &range) { return None; }
         Some(range)
     } else { None };
-    if banks > 512 || overlaps(&directories, &leaves) { return None; }
+    if banks > MAX_BANKS || overlaps(&directories, &leaves) { return None; }
+    if banks > 512 {
+        let pd = pages(SECOND_PD, 1)?;
+        if overlaps(&pd, &directories) || overlaps(&pd, &leaves)
+            || upper.as_ref().is_some_and(|r| overlaps(r, &pd)) { return None; }
+    }
     if jit_slot != 0 {
         let jit = pages(jit_leaf, 1)?;
         if !(banks..512).contains(&jit_slot) || overlaps(&directories, &jit) || overlaps(&leaves, &jit) || upper.is_some_and(|r| overlaps(&r, &jit)) {
@@ -61,8 +74,13 @@ pub fn install(root: usize, shape: &[usize; 4], mut store: impl FnMut(usize, u64
 
     for addr in directories.step_by(8) { store(addr, 0)?; }
     let directory = root + 2 * PAGE;
+    if banks > 512 {
+        for i in 0..512 { store(SECOND_PD + i * 8, 0)?; }
+        store(root + PAGE + 8, SECOND_PD as u64 | FLAGS)?;
+    }
     for i in 0..banks {
-        store(directory + i * 8, leaf_table(first_leaf, i) as u64 | FLAGS)?;
+        let base = if i < 512 { directory } else { SECOND_PD };
+        store(base + i % 512 * 8, leaf_table(first_leaf, i) as u64 | FLAGS)?;
     }
     if jit_slot != 0 { store(directory + jit_slot * 8, jit_leaf as u64 | FLAGS)?; }
     store(root + PAGE, directory as u64 | FLAGS)?;
@@ -137,5 +155,37 @@ fn full_directory_fits_the_reserved_upper_leaf_area() {
     let shape = [FIRST_USER_TABLE, 512, 0, 0];
     assert_eq!(initialize(&mut dirs, PROCESS_ROOT, &shape), Some(PROCESS_ROOT));
     assert_eq!(dirs[2][511], ((super::shim_syscalls::PREFORK_MIB - 1) * (1 << 20) - PAGE) as u64 | 0x27);
+    // A caller supplying only the low directory pages cannot publish a second one.
     assert_eq!(initialize(&mut dirs, PROCESS_ROOT, &[FIRST_USER_TABLE, 513, 0, 0]), None);
+}
+
+#[test]
+fn second_directory_stays_outside_the_gdt_and_leaf_tables() {
+    let reject = |banks| {
+        assert_eq!(install(PROCESS_ROOT, &[FIRST_USER_TABLE, banks, 0, 0],
+            |_, _| panic!("invalid shape must not publish")), None);
+    };
+    reject(MAX_BANKS + 1);
+    let banks = MAX_BANKS;
+    if banks <= 512 { return; }
+
+    assert!(SECOND_PD + PAGE <= UPPER_LEAF_BASE + (2 << 20));
+    let mut low = [[0; 512]; DIRECTORY_PAGES];
+    let mut high = [u64::MAX; 512];
+    let shape = [FIRST_USER_TABLE, MAX_BANKS, 0, 0];
+    let root = install(PROCESS_ROOT, &shape, |addr, word| {
+        if (SECOND_PD..SECOND_PD + PAGE).contains(&addr) {
+            high[(addr - SECOND_PD) / 8] = word;
+        } else {
+            // A fourth consecutive page would overwrite the GDT.
+            low[(addr - PROCESS_ROOT) / PAGE][addr % PAGE / 8] = word;
+        }
+        Some(())
+    });
+    assert_eq!(root, Some(PROCESS_ROOT));
+    assert_eq!(low[1][1], SECOND_PD as u64 | 0x27);
+    assert_eq!(low[2][511], (UPPER_LEAF_BASE + 255 * PAGE) as u64 | 0x27);
+    assert_eq!(high[0], (UPPER_LEAF_BASE + 256 * PAGE) as u64 | 0x27);
+    assert_eq!(high[banks - 513], (SECOND_PD - PAGE) as u64 | 0x27);
+    assert!(high[banks - 512..].iter().all(|&word| word == 0));
 }

@@ -421,12 +421,18 @@ const fn low_leaf_end(banks: usize) -> usize {
 }
 const LEAF_TABLE_END: usize = low_leaf_end(LINUX_END / STACK_TOP);
 const _: () = if LINUX_END / STACK_TOP > shim_paging::LOW_LEAF_BANKS {
-    let upper_end = guest_leaf_table(LINUX_END / STACK_TOP);
+    let upper_end = if LINUX_END / STACK_TOP > 512 { shim_paging::SECOND_PD + PAGE } else { guest_leaf_table(LINUX_END / STACK_TOP) };
     assert!(upper_end <= LINUX_END && (!HIGH_TRAP_STACKS || upper_end <= extra_stacks(LINUX_END).start));
 };
 const _: () = assert!(LEAF_TABLE_END <= SHIM_ENTRY && (!NODE || LEAF_TABLE_END <= JIT_PT));
 const FILE_BANKS: usize = if workload::FILES.is_empty() { 0 } else { LINUX_END / STACK_TOP };
-const _: () = assert!(LINUX_END / STACK_TOP + FILE_BANKS <= 1024);
+// Storage grants can span two GiB. The executable aliases for a large
+// process may require a third directory even though its own RAM fits in two.
+const EPT_DIRECTORIES: usize = {
+    let count = (LINUX_END / STACK_TOP + FILE_BANKS).div_ceil(512);
+    if count < 2 { 2 } else { count }
+};
+const _: () = assert!(LINUX_END / STACK_TOP + FILE_BANKS <= 512 * EPT_DIRECTORIES);
 const _: () = assert!(!NODE || LINUX_END / STACK_TOP + FILE_BANKS <= jit::BASE / STACK_TOP);
 
 #[repr(C, align(4096))]
@@ -929,6 +935,9 @@ impl Ram {
         for n in 0..shim_paging::DIRECTORY_PAGES {
             self.copy_private_page(child, shim_paging::PROCESS_ROOT + n * PAGE)?;
         }
+        if self.limit() / STACK_TOP > 512 {
+            self.copy_private_page(child, shim_paging::SECOND_PD)?;
+        }
         self.copy_private_page(child, SIGNAL_ACTIONS)?;
         let reservations = self.11.wait(|ranges| *ranges);
         child.11.wait(|ranges| *ranges = reservations);
@@ -1360,8 +1369,7 @@ enum Reset { Exec, Reclaim }
 pub struct Ept {
     root: EptDirectory,
     pointers: EptDirectory,
-    low_directory: EptDirectory,
-    upper_directory: EptDirectory,
+    directories: [EptDirectory; EPT_DIRECTORIES],
     storage: Option<StorageGrant>,
     ram: [LeafTable; LINUX_END / STACK_TOP],
     #[cfg(test)]
@@ -1382,8 +1390,7 @@ impl Ept {
         Self {
             root: EptDirectory::empty(),
             pointers: EptDirectory::empty(),
-            low_directory: EptDirectory::empty(),
-            upper_directory: EptDirectory::empty(),
+            directories: [const { EptDirectory::empty() }; EPT_DIRECTORIES],
             storage: None,
             ram: [const { LeafTable::empty() }; LINUX_END / STACK_TOP],
             #[cfg(test)]
@@ -1535,8 +1542,7 @@ impl Ept {
             }
             bank.3.active.store(false, Relaxed);
         }
-        self.low_directory = EptDirectory::empty();
-        self.upper_directory = EptDirectory::empty();
+        self.directories = [const { EptDirectory::empty() }; EPT_DIRECTORIES];
         self.pointers = EptDirectory::empty();
         ram.mapping_changed();
         Some(())
@@ -1559,15 +1565,18 @@ impl Ept {
         #[cfg(test)]
         { self.shared_bank = None; self.views = None; }
         self.root.link(0, &self.pointers);
-        self.pointers.link(0, &self.low_directory);
+        for i in 0..ram.limit().div_ceil(512 * STACK_TOP) {
+            self.pointers.link(i, self.directories.get(i)?);
+        }
         for n in 0..ram.limit() / STACK_TOP {
-            self.low_directory.link_leaves(n, &self.ram[n]);
+            self.directories[n / 512].link_leaves(n % 512, &self.ram[n]);
         }
         if let Some(mappings) = ram.shared().filter(|_| role.linux_abi()) {
             let window = ram.shared_range();
             if window.start < STACK_TOP || window.len() != mappings.tables.len() * STACK_TOP { return None; }
             for (i, table) in mappings.tables.iter().enumerate() {
-                self.low_directory.link_leaves(window.start / STACK_TOP + i, table);
+                let n = window.start / STACK_TOP + i;
+                self.directories[n / 512].link_leaves(n % 512, table);
             }
             #[cfg(test)]
             { self.shared_bank = Some((window.start, mappings)); }
@@ -1601,12 +1610,15 @@ impl Ept {
         self.map(ram, BOOT_ROOT, low_leaf_end(banks), Perms::Read)?;
         if banks > shim_paging::LOW_LEAF_BANKS {
             self.map(ram, shim_paging::UPPER_LEAF_BASE, guest_leaf_table(banks), Perms::Read)?;
+            if banks > 512 {
+                self.map(ram, shim_paging::SECOND_PD, shim_paging::SECOND_PD + PAGE, Perms::Read)?;
+            }
         }
         if NODE && role.linux_abi() {
             let high = ram.high()?;
             self.map(ram, JIT_PT, JIT_PT + PAGE, Perms::Read)?;
             for (alias, table) in high.4.iter().enumerate() {
-                self.low_directory.link_leaves(jit::BASE / STACK_TOP + alias, table);
+                self.directories[0].link_leaves(jit::BASE / STACK_TOP + alias, table);
             }
         }
         if role.linux_abi() {
@@ -1725,10 +1737,10 @@ impl Ept {
                     self.storage_guest_pages(ram, mem)?;
                     for (i, table) in grant.leaves.chunks_exact(PAGE).enumerate() {
                         let bank = HIGH_BASE / STACK_TOP + i;
-                        let directory = if bank < 512 { &mut self.low_directory } else { &mut self.upper_directory };
+                        let directory = self.directories.get_mut(bank / 512)?;
                         directory.link_storage(bank % 512, table)?;
                     }
-                    if end > 512 * STACK_TOP { self.pointers.link(1, &self.upper_directory); }
+                    if end > 512 * STACK_TOP { self.pointers.link(1, &self.directories[1]); }
                     self.storage = Some(grant);
                     continue;
                 }
@@ -1844,13 +1856,11 @@ impl Ept {
                             for (leaf, initial) in data.0.iter().zip(&self.ram[bank].0) {
                                 leaf.set(initial.get());
                             }
-                            self.low_directory.link_leaves(bank, data);
+                            self.directories[bank / 512].link_leaves(bank % 512, data);
                             let alias = LINUX_END / STACK_TOP + bank;
-                            if alias < 512 { self.low_directory.link_leaves(alias, exec); }
-                            else {
-                                self.upper_directory.link_leaves(alias - 512, exec);
-                                self.pointers.link(1, &self.upper_directory);
-                            }
+                            let directory = self.directories.get_mut(alias / 512)?;
+                            directory.link_leaves(alias % 512, exec);
+                            self.pointers.link(alias / 512, directory);
                         }
                         views.active.store(true, Relaxed);
                         #[cfg(test)]
@@ -1954,7 +1964,7 @@ impl Ept {
             let tables = if gpa < LINUX_END { &views.data } else { &views.exec };
             let slot = (gpa % LINUX_END) / STACK_TOP;
             if let Some(table) = tables.get(slot) {
-                if self.low_directory.entries().chain(self.upper_directory.entries()).nth(bank) == Some(table.0.as_ptr() as u64 | 7) {
+                if self.directories.iter().flat_map(|d| d.entries()).nth(bank) == Some(table.0.as_ptr() as u64 | 7) {
                     return table.0[gpa % STACK_TOP / PAGE].get().bits() & 7;
                 }
             }
