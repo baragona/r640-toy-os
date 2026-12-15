@@ -1581,3 +1581,22 @@ fn pipe_writer_reports_capacity_edges_and_reader_loss() {
     assert_eq!(event[0], 8);
     assert_eq!(events.write(write, b"x"), -32);
 }
+
+#[test]
+fn local_writer_regains_one_edge_when_peer_reads_between_waits() {
+    for (kind, bytes) in [(1, LOCAL_BYTES), (5, 1), (5, 0)] {
+        let mut events = Events::new();
+        let [tx, rx] = events.socket_pair(kind).unwrap().map(|fd| fd as u64);
+        let ep = events.create(0) as u64;
+        let mut event = [0; 12];
+        event[..4].copy_from_slice(&(EDGE | 4).to_ne_bytes());
+        assert_eq!(events.ctl(ep, 1, tx, &event, false), 0);
+        assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
+        assert_eq!(events.write(tx, &[1; LOCAL_BYTES][..bytes]), bytes as i64);
+        assert_eq!(events.readiness(tx), Some(0));
+        assert_eq!(events.read(rx, &mut [0]), bytes.min(1) as i64);
+        assert_eq!(events.readiness(tx), Some(4));
+        assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
+        assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
+    }
+}
