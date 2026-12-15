@@ -780,10 +780,9 @@ impl Threads {
                 self.slots[slot].pending_term = Some(pid);
                 0
             }
-            // Passenger interrupts the two helper threads observing a spawn.
-            // Only a same-group, non-restarting, one-argument signal is supported.
-            234 if self.slots[0].syscall.endpoint_slot() == super::channel::core_thread_mailbox(0)
-                && super::channel::CORE_THREADS > 1 && c == SIGUSR1 => {
+            // tgkill targets a live thread in this process. The mailbox
+            // location and number of vCPUs do not identify the thread group.
+            234 if c == SIGUSR1 => {
                 let pid = read64(ram, ram.process_ids_slot(self.active)) as u32;
                 if a != u64::from(pid) || b == 0 { return Some((-3i64) as u64); }
                 let Some(slot) = self.slots.iter().position(|t| u64::from(t.id) == b) else { return Some((-3i64) as u64) };
@@ -1540,4 +1539,36 @@ fn futex_signal_interrupt_supersedes_the_published_deadline() {
         assert_eq!(group.slots[0].wait.unwrap().expired(millis), Some(Some(-4)));
         hint.clear();
     }
+}
+
+#[test]
+fn worker_usr1_interrupts_only_the_addressed_live_thread() {
+    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    let role = super::channel::Role::Linux;
+    super::memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let mut group = Threads::with_endpoint(super::channel::worker_mailbox(0), 2);
+    group.slots[1].id = 99;
+    assert!(RAM.write(RAM.process_ids_slot(0), &42u64.to_le_bytes()));
+    let base = super::memory::SIGNAL_ACTIONS + super::shim_syscalls::action_offset(SIGUSR1, true).unwrap();
+    let entry = RAM.start(role).0.to_le_bytes();
+    assert!(RAM.write(base, &entry));
+    assert!(RAM.write(base + 8, &0x04000000u64.to_le_bytes()));
+    assert!(RAM.write(base + 16, &entry));
+    group.active = 1;
+    group.wait_on_futex(4096, 1, None);
+    group.active = 0;
+    let mut regs = Registers::new();
+    regs.gpr[0] = 234;
+    regs.gpr[3] = SIGUSR1;
+    regs.gpr[4] = 99;
+    regs.gpr[5] = 43;
+    assert_eq!(group.call(&RAM, &mut regs), Some((-3i64) as u64));
+    assert!(group.futex_waiting(1));
+    regs.gpr[5] = 42;
+    assert_eq!(group.call(&RAM, &mut regs), Some(0));
+    assert!(group.slots[0].pending_signal.is_none());
+    assert_eq!(group.slots[1].pending_signal.as_ref().unwrap().number, SIGUSR1);
+    assert!(!group.futex_waiting(1));
+    assert_eq!(group.slots[1].wait.unwrap().timeout_result, -4);
 }
