@@ -66,22 +66,34 @@ impl<const N: usize> Producer<'_, N> {
     }
 
     pub fn write(&self, src: &[u8]) -> Result<usize, InvalidCursor> {
-        self.push(src, false)
+        self.push(src, false, || true).map(Option::unwrap_or_default)
     }
 
     pub fn write_all(&self, src: &[u8]) -> Result<bool, InvalidCursor> {
-        Ok(self.push(src, true)? == src.len())
+        Ok(self.push(src, true, || true)? == Some(src.len()))
     }
 
-    fn push(&self, src: &[u8], whole: bool) -> Result<usize, InvalidCursor> {
+    // Like read_checked, the caller pins the backing for this operation.
+    // Closure during staging leaves the bytes outside the published range.
+    pub fn write_checked(&self, src: &[u8], live: impl Fn() -> bool)
+        -> Result<Option<usize>, InvalidCursor>
+    {
+        self.push(src, false, live)
+    }
+
+    fn push(&self, src: &[u8], whole: bool, live: impl Fn() -> bool)
+        -> Result<Option<usize>, InvalidCursor>
+    {
+        if !live() { return Ok(None); }
         let head = self.head.load(Relaxed);
         let n = src.len().min(self.space(head)?);
-        if whole && n < src.len() { return Ok(0); }
+        if whole && n < src.len() { return Ok(Some(0)); }
         for (i, &byte) in src[..n].iter().enumerate() {
             self.bytes[(head as usize + i) % self.bytes.len()].store(byte, Relaxed);
         }
+        if !live() { return Ok(None); }
         if n > 0 { Event(self.head).publish(advance(head, n, self.bytes.len())); }
-        Ok(n)
+        Ok(Some(n))
     }
 }
 
@@ -118,6 +130,21 @@ impl Consumer<'_> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closure_during_write_keeps_staged_bytes_unpublished() {
+        let bytes = [AtomicU8::new(0)];
+        let head = AtomicU32::new(0);
+        let cursor = AtomicU32::new(0);
+        let tx = Producer { bytes: &bytes, head: &head, readers: [&cursor] };
+        let live = core::cell::Cell::new(true);
+        assert_eq!(tx.write_checked(b"x", || live.replace(false)), Ok(None));
+        assert_eq!(head.load(Relaxed), 0);
+        assert_eq!(tx.write_checked(b"y", || false), Ok(None));
+        assert_eq!(bytes[0].load(Relaxed), b'x');
+        assert_eq!(tx.write(b"z"), Ok(1));
+        assert_eq!(bytes[0].load(Relaxed), b'z');
+    }
 
     #[test]
     fn closure_during_copy_discards_bytes_without_acknowledging() {

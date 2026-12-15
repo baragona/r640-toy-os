@@ -205,7 +205,8 @@ impl<'a> Stream<'a> {
         if self.own.stream_flags.load(Relaxed) & WRITE_CLOSED != 0 || self.peer_flags() & READ_CLOSED != 0 {
             return Err(StreamError::BrokenPipe);
         }
-        let n = self.outgoing().write(bytes).map_err(|_| StreamError::InvalidCursor)?;
+        let n = self.outgoing().write_checked(bytes, || !self.revoked())
+            .map_err(|_| StreamError::InvalidCursor)?.ok_or(StreamError::BrokenPipe)?;
         if n == 0 { Err(StreamError::WouldBlock) } else { Ok(n) }
     }
 
