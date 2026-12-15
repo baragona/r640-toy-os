@@ -844,13 +844,19 @@ impl<'a> Sockets<'a> {
     }
 
     fn poll_calls(&mut self, out: &mut [u8], remaining: &mut usize, now: &mut impl FnMut() -> u64) -> Option<usize> {
+        // Fresh calls acquire their own publication before inspecting process
+        // state. Only an idle sweep or a parked call needs a separate scan.
+        let full_sweep = *remaining == SOCKET_ENDPOINTS;
         let mut synced = false;
         loop {
-            if *remaining == 0 { return None; }
+            if *remaining == 0 {
+                if full_sweep && !synced { self.sync_process_descriptors()?; }
+                return None;
+            }
             *remaining -= 1;
             self.slot = (self.slot + 1) % SOCKET_ENDPOINTS;
             let endpoint = Link::socket_endpoint(self.slot);
-            if !synced && (self.slot == 0 || matches!(self.waiting[self.slot], Some(Pending::Call(..)))) {
+            if !synced && matches!(self.waiting[self.slot], Some(Pending::Call(..))) {
                 self.sync_process_descriptors()?;
                 synced = true;
             }
@@ -883,17 +889,15 @@ impl<'a> Sockets<'a> {
             self.buffers.restore(self.slot, &mut self.call[HEADER..len]);
             self.call_len = len;
         } else {
-            let Received::Message(n) = Link::socket_endpoint(self.slot).try_receive(&mut self.call)
-            else {
-                return None;
-            };
+            let received = Link::socket_endpoint(self.slot).try_receive(&mut self.call);
+            self.sync_process_descriptors()?;
+            let Received::Message(n) = received else { return None; };
             if Link::socket_endpoint(self.slot).call_cancelled() {
                 return self.reject(4);
             }
             let wall_ms = Link::socket_endpoint(0).socket_control().realtime_ms.load(Relaxed);
             self.files.next_request(self.slot, wall_ms);
             self.call_len = n;
-            self.sync_process_descriptors()?;
         }
         let p = &self.call[..self.call_len];
         let (nr, fd, b, c) = (word(p, 0)?, word(p, 1)?, word(p, 2)?, word(p, 3)?);

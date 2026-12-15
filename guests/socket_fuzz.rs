@@ -687,6 +687,11 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
         page.file_table.store(worker_table(worker) as u8, Relaxed);
         page.fork_parent_table.store(parent as u8, Relaxed);
         page.fork_generation.store(100 + worker as u32, std::sync::atomic::Ordering::Release);
+        if worker == 1 {
+            // A new child can wait for inheritance before making any call.
+            service.poll(&mut [0; link::channel::FRAME_CAPACITY]);
+            assert_eq!(link::SOCKET_RETURN[worker_mailbox(worker)].inherited_pid.load(Relaxed), 101);
+        }
     }
     assert_eq!(request(service, parent, [CLOSE, writer, 0, 0], &[]).0, 0);
     link::SOCKET_CALL[worker_mailbox(1)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
