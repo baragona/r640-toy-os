@@ -310,7 +310,7 @@ fn walker_rejects_foreign_backing_and_ungranted_executable_view() {
     static RAM: GuestRam = GuestRam::new();
     static OTHER: GuestRam = GuestRam::new();
     let mut ept = ExtendedPageTable::new();
-    let role = ComponentKind::RequestHandler;
+    let role = ComponentKind::UdpPingResponder;
     ept.init(
         &RAM,
         role,

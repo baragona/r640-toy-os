@@ -13,7 +13,7 @@ use super::shim_local_syscalls::futex_queue;
 mod helper_thread_pool;
 #[path = "child_processes.rs"]
 mod child_processes;
-pub(super) use child_processes::{FatalSignal, ParentBinding, ChildTermination};
+pub(super) use child_processes::{FatalSignal, ParentBinding, ProcessId, ProcessTermination};
 
 // Only positive PIDs can address a worker outside the caller's direct
 // children and siblings. The original process tree survives intermediate
@@ -331,8 +331,8 @@ impl ThreadGroup {
             session_leader: read64(ram, super::guest_memory::SESSION_LEADER), pid };
         ram.read(ram.shim_context(0), &mut parent.context).then_some(())?;
         ram.read(super::guest_memory::SIGNAL_ACTIONS, &mut parent.actions).then_some(())?;
-        let Some(child_index) = self.children.start_available(pid as i32) else { return Some(EAGAIN); };
-        self.running_subprocess = Some(child_index);
+        let Some(wait_index) = self.children.start_available(pid as i32) else { return Some(EAGAIN); };
+        self.running_subprocess = Some(wait_index);
         let parent_pid = read64(ram, ram.process_ids_address(0)) as u32;
         for (addr, value) in [(ram.shim_context(0), u64::from(pid)),
             (ram.process_ids_address(0), u64::from(pid) | (u64::from(parent_pid) << 32)),
@@ -412,7 +412,7 @@ impl ThreadGroup {
         self.children.running_pid(ForkTarget::ForkVm(index).wait_index())
     }
 
-    pub fn fork_vm_terminated(&mut self, index: usize, status: ChildTermination) -> Option<()> {
+    pub fn fork_vm_terminated(&mut self, index: usize, status: ProcessTermination) -> Option<()> {
         let (pid, status) = self.children.terminated(ForkTarget::ForkVm(index).wait_index(), status)?;
         // Coalesce notifications. The exit statuses remain available to wait4.
         self.child_notice.get_or_insert(SignalInfo::Child { pid, status });
@@ -1291,9 +1291,9 @@ fn child_notifications_coalesce_while_masked_without_consuming_wait_status() {
     let mask = RAM.signal_mask_address(0);
     assert!(RAM.write(mask, &(1u64 << (SIGCHLD - 1)).to_ne_bytes()));
     for index in 0..2 {
-        let child_index = ForkTarget::ForkVm(index).wait_index();
-        group.children.start(child_index, 20 + index as i32).unwrap();
-        group.fork_vm_terminated(index, ChildTermination::Exit(0)).unwrap();
+        let wait_index = ForkTarget::ForkVm(index).wait_index();
+        group.children.start(wait_index, 20 + index as i32).unwrap();
+        group.fork_vm_terminated(index, ProcessTermination::Exit(0)).unwrap();
     }
     assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
     assert!(group.child_notice.is_some());
@@ -1432,14 +1432,14 @@ fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
 #[test]
 fn signal_target_is_local_to_live_children_and_survives_entry_reuse() {
     let mut parent = ThreadGroup::new();
-    let child_index = ForkTarget::ForkVm(0).wait_index();
-    parent.children.start(child_index, 42).unwrap();
+    let wait_index = ForkTarget::ForkVm(0).wait_index();
+    parent.children.start(wait_index, 42).unwrap();
     assert_eq!(ThreadGroup::new().signal_target(42, false), Err(-3));
     if super::guest_memory_layout::FORK_VM_COUNT > 0 {
         assert_eq!(parent.signal_target(42, false), Ok(Some(0)));
     }
-    parent.fork_vm_terminated(0, ChildTermination::Exit(1)).unwrap();
-    parent.children.start(child_index, 43).unwrap();
+    parent.fork_vm_terminated(0, ProcessTermination::Exit(1)).unwrap();
+    parent.children.start(wait_index, 43).unwrap();
     assert_eq!(parent.signal_target(42, true), Ok(None));
     assert_eq!(parent.signal_target(42, false), Err(-3));
     assert_eq!(parent.children.try_wait(42, |_| true), 42);
@@ -1506,7 +1506,7 @@ fn sibling_target_requires_two_live_children_of_one_parent() {
     assert_eq!(parent.sibling_target(0, 42 | super::guest_memory_layout::EXEC_GENERATION, 43), Ok(1));
     assert_eq!(parent.sibling_target(0, 42, 42), Err(-3));
     assert_eq!(parent.sibling_target(1, 42, 43), Err(-3));
-    parent.fork_vm_terminated(1, ChildTermination::Exit(0)).unwrap();
+    parent.fork_vm_terminated(1, ProcessTermination::Exit(0)).unwrap();
     parent.children.start(b, 44).unwrap();
     assert_eq!(parent.sibling_target(0, 42, 43), Err(-3));
     assert_eq!(parent.sibling_target(1, 43, 42), Err(-3));
@@ -1531,7 +1531,7 @@ fn fork_vm_term_respects_masks_dispositions_and_wait_status() {
     assert!(RAM.write(base, &[0; 8]));
     assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Terminate);
     group.children.start(0, 42).unwrap();
-    group.children.terminated(0, ChildTermination::Signal(FatalSignal::Terminated)).unwrap();
+    group.children.terminated(0, ProcessTermination::Signal(FatalSignal::Terminated)).unwrap();
     assert_eq!(group.children.try_wait(42, |status| status == 15), 42);
 
     let entry = RAM.start(role).0;
@@ -1570,7 +1570,7 @@ fn fork_vm_interrupt_requires_a_live_singleton_group_and_uses_its_own_mask() {
     assert!(RAM.write(super::guest_memory::SIGNAL_ACTIONS + 32, &1u64.to_ne_bytes()));
     assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt, 77), TermAction::Consumed);
     group.children.start(0, 42).unwrap();
-    group.children.terminated(0, ChildTermination::Signal(FatalSignal::Interrupt)).unwrap();
+    group.children.terminated(0, ProcessTermination::Signal(FatalSignal::Interrupt)).unwrap();
     assert_eq!(group.children.try_wait(42, |status| status == 2), 42);
 }
 
@@ -1718,8 +1718,8 @@ fn fork_vm_child_siginfo_wakes_sigsuspend_without_reaping() {
     let mut group = ThreadGroup::new();
     let mut generation = group.contexts[0].id.0;
     for (termination, code, value, status) in [
-        (ChildTermination::Exit(7), 1i32, 7i32, 7 << 8),
-        (ChildTermination::Signal(FatalSignal::Terminated), 2, 15, 15),
+        (ProcessTermination::Exit(7), 1i32, 7i32, 7 << 8),
+        (ProcessTermination::Signal(FatalSignal::Terminated), 2, 15, 15),
     ] {
         group.children.start(ForkTarget::ForkVm(0).wait_index(), 42).unwrap();
         group.contexts[0].suspend_mask = Some(0);

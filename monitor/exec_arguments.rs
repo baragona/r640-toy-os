@@ -463,10 +463,10 @@ fn script_exec_rejects_an_ungranted_interpreter_and_cycles() {
 
 #[test]
 fn fork_vm_cmdline_uses_only_argv_and_follows_script_rewrites() {
-    use super::guest_memory_layout::{BANK_FORK_VMS, EXEC_GENERATION, fork_vm_endpoint_index};
+    use super::guest_memory_layout::{MAX_FORK_VMS_PER_BANK, EXEC_GENERATION, fork_vm_endpoint_index};
     use super::guest_memory::RpcEndpointTable;
     use core::sync::atomic::Ordering::Release;
-    if !super::guest_memory_layout::PEER_FORK || BANK_FORK_VMS == 0 { return; }
+    if !super::guest_memory_layout::PEER_FORK || MAX_FORK_VMS_PER_BANK == 0 { return; }
     static BANK: RpcEndpointTable = RpcEndpointTable::new();
     static OTHER: RpcEndpointTable = RpcEndpointTable::new();
     let mut args = ExecArguments::new();

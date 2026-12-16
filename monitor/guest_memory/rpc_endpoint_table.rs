@@ -13,7 +13,7 @@ impl EthernetPair {
 }
 #[derive(Clone, Copy)]
 pub enum EthernetEnd { First, Second }
-const COMMAND_COUNT: usize = if guest_memory_layout::PEER_FORK { guest_memory_layout::BANK_FORK_VMS } else { 0 };
+const COMMAND_COUNT: usize = if guest_memory_layout::PEER_FORK { guest_memory_layout::MAX_FORK_VMS_PER_BANK } else { 0 };
 pub struct RpcEndpointTable {
     pub(crate) fork_vm_commands: [MonitorLock<CommandLine>; COMMAND_COUNT],
     // Published once by the owning service before any client starts.

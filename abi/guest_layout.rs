@@ -18,7 +18,7 @@ pub const PEER_THREAD_CAPACITY: usize = if PRIVATE_ETHERNET {
     thread_budget(option_env!("PEER_THREADS"))
 } else { 0 };
 pub const CONTAINER_PROCESS: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"container"));
-pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else if BANK_FORK_VMS > 1 { BASE_THREAD_CAPACITY + BANK_FORK_VMS } else { BASE_THREAD_CAPACITY + CONTAINER_PROCESS as usize };
+pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else if MAX_FORK_VMS_PER_BANK > 1 { BASE_THREAD_CAPACITY + MAX_FORK_VMS_PER_BANK } else { BASE_THREAD_CAPACITY + CONTAINER_PROCESS as usize };
 // The endpoint ABI reserves the largest table ID for an unbound endpoint.
 const _: () = assert!(PROCESS_TABLES <= u8::MAX as usize);
 const fn maximum(values: &[usize]) -> usize {
@@ -138,7 +138,7 @@ const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && COR
 pub const FORK_VM_COUNT: usize = if CORE_THREADS > 1 { 8 } else { SERVICE_FORK_VMS + APPLICATION_CHILDREN };
 // The monitor schedules global VM indices. A service sees only the local
 // indices in its own bank and can reuse the same layout as another service.
-pub const BANK_FORK_VMS: usize = if PEER_FORK {
+pub const MAX_FORK_VMS_PER_BANK: usize = if PEER_FORK {
     maximum(&[APPLICATION_CHILDREN, PEER_CHILDREN, UPSTREAM_CHILDREN, COMPANION_CHILDREN])
 } else { FORK_VM_COUNT };
 // Extra thread contexts for forked primary processes follow the dedicated
@@ -180,7 +180,7 @@ const fn endpoints(threads: usize, children: usize) -> usize {
 }
 // Workers lease helpers from the same pool as the other prefork
 // processes. No helper endpoint is tied to a worker's ordinal.
-const BASE_ENDPOINTS: usize = fork_vm_endpoint_index(BANK_FORK_VMS);
+const BASE_ENDPOINTS: usize = fork_vm_endpoint_index(MAX_FORK_VMS_PER_BANK);
 const RESERVED_HELPERS: usize = if PEER_FORK { PEER_THREAD_CAPACITY - 1 }
     else if FORK_VM_COUNT == 0 { 0 } else { EXEC_THREADS - 1 + CORE_THREADS - 1 };
 const BASE_HELPERS: usize = RESERVED_HELPERS + if CORE_THREADS > 1 { BASE_THREAD_CAPACITY - 1 } else { 0 };
@@ -384,8 +384,8 @@ pub enum ComponentKind {
     ResourceManager,
     Service,
     NicDriver,
-    RequestHandler,
-    AuxiliaryHandler,
+    UdpPingResponder,
+    HttpResponder,
     Process(ProcessBinding),
 }
 
@@ -395,12 +395,11 @@ pub enum ComponentKind {
 pub enum ProcessBinding {
     Application,
     Peer,
-    Upstream,
+    ImageEndpoints(usize),
     ForkVm(usize),
     ForkGroup,
     ExecGroup,
-    Dedicated(usize),
-    StreamWriter,
+    SingleEndpoint { index: usize, closes_stream: bool },
 }
 
 pub const AUXILIARY_ENDPOINT: usize = BASE_THREAD_CAPACITY - 1;
@@ -427,7 +426,7 @@ impl ComponentKind {
 
     pub fn accepts_reply(self, endpoint_index: usize, vcpu_index: usize, roles: &[Self]) -> bool {
         let Self::Process(binding) = self else { return false };
-        binding.accepts_reply(endpoint_index, vcpu_index, roles)
+        binding.accepts_reply(endpoint_index, vcpu_index, roles, &PROCESS_LAYOUTS)
     }
 
     pub const fn is_process(self) -> bool {
@@ -436,33 +435,37 @@ impl ComponentKind {
 
     pub const fn stream_writer_endpoint(self) -> Option<usize> {
         match self {
-            Self::Process(ProcessBinding::StreamWriter) => Some(AUXILIARY_ENDPOINT),
+            Self::Process(ProcessBinding::SingleEndpoint { index, closes_stream: true }) => Some(index),
             _ => None,
         }
     }
 }
 
 impl ProcessBinding {
+    pub const fn stream_writer() -> Self {
+        Self::SingleEndpoint { index: AUXILIARY_ENDPOINT, closes_stream: true }
+    }
+
     pub const fn endpoint_index(self) -> usize {
         match self {
-            Self::Application | Self::Upstream | Self::Peer => 0,
+            Self::Application | Self::ImageEndpoints(_) | Self::Peer => 0,
             Self::ForkVm(index) => fork_vm_endpoint_index(local_fork_vm(index)),
             Self::ForkGroup => core_thread_endpoint_index(0),
             Self::ExecGroup => exec_thread_endpoint_index(0),
-            Self::Dedicated(index) => index,
-            Self::StreamWriter => AUXILIARY_ENDPOINT,
+            Self::SingleEndpoint { index, .. } => index,
         }
     }
 
-    fn accepts_reply(self, endpoint: usize, vcpu: usize, components: &[ComponentKind]) -> bool {
+    fn accepts_reply(self, endpoint: usize, vcpu: usize, components: &[ComponentKind], layouts: &[ProcessLayout]) -> bool {
         match self {
             Self::Application => vcpu < application_endpoint_capacity(components)
                 && endpoint == application_thread_endpoint_index(vcpu),
-            Self::Upstream => vcpu == 0 && PROCESS_LAYOUTS.iter().any(|layout| endpoint < layout.threads),
+            Self::ImageEndpoints(index) => vcpu == 0 && layouts.get(index)
+                .is_some_and(|layout| endpoint < layout.threads),
             Self::Peer if !PEER_FORK => endpoint < PEER_THREAD_CAPACITY,
             Self::ExecGroup => (0..EXEC_THREADS).any(|i| exec_thread_endpoint_index(i) == endpoint),
             Self::ForkGroup => (0..CORE_THREADS).any(|i| core_thread_endpoint_index(i) == endpoint),
-            Self::Peer | Self::ForkVm(_) | Self::Dedicated(_) | Self::StreamWriter =>
+            Self::Peer | Self::ForkVm(_) | Self::SingleEndpoint { .. } =>
                 endpoint == self.endpoint_index(),
         }
     }
@@ -479,15 +482,29 @@ pub fn application_endpoint_capacity(roles: &[ComponentKind]) -> usize {
 }
 
 #[test]
+fn replies_are_bounded_by_the_granted_image() {
+    let layouts = process_layout::<2>(0, &[(1, 0), (2, 0)]);
+    let accepts = |image, endpoint, vcpu| {
+        ProcessBinding::ImageEndpoints(image).accepts_reply(endpoint, vcpu, &[], &layouts)
+    };
+    assert!(accepts(0, 0, 0));
+    assert!(!accepts(0, 1, 0));
+    assert!(accepts(1, 1, 0));
+    assert!(!accepts(1, 2, 0));
+    assert!(!accepts(1, 0, 1));
+    assert!(!accepts(2, 0, 0));
+}
+
+#[test]
 fn stream_close_authority_is_independent_of_endpoint_number() {
     use ComponentKind::Process;
-    let writer = Process(ProcessBinding::StreamWriter);
-    let client = Process(ProcessBinding::Dedicated(AUXILIARY_ENDPOINT));
+    let writer = Process(ProcessBinding::stream_writer());
+    let client = Process(ProcessBinding::SingleEndpoint { index: AUXILIARY_ENDPOINT, closes_stream: false });
     assert_eq!(writer.application_endpoint_index(), client.application_endpoint_index());
     assert_eq!(writer.stream_writer_endpoint(), Some(AUXILIARY_ENDPOINT));
     assert_eq!(client.stream_writer_endpoint(), None);
     for component in [ComponentKind::ResourceManager, ComponentKind::NicDriver,
-        ComponentKind::Service, ComponentKind::RequestHandler, ComponentKind::AuxiliaryHandler] {
+        ComponentKind::Service, ComponentKind::UdpPingResponder, ComponentKind::HttpResponder] {
         assert!(!component.is_process());
         assert_eq!(component.application_endpoint_index(), None);
         assert!(!component.accepts_reply(AUXILIARY_ENDPOINT, 0, &[component]));
@@ -513,9 +530,9 @@ fn expanded_endpoint_bank_never_cover_grants_or_the_driver_stack() {
 
 #[test]
 fn application_socket_grant_excludes_sibling_endpoints() {
-    assert_eq!(application_endpoint_capacity(&[ComponentKind::RequestHandler, ComponentKind::Process(ProcessBinding::Application)]), BASE_THREAD_CAPACITY);
-    assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(ProcessBinding::StreamWriter), ComponentKind::Process(ProcessBinding::Application)]), BASE_THREAD_CAPACITY - 1);
-    assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(ProcessBinding::Dedicated(AUXILIARY_ENDPOINT)), ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::Dedicated(RESERVED_EXEC_ENDPOINT))]), 2);
+    assert_eq!(application_endpoint_capacity(&[ComponentKind::UdpPingResponder, ComponentKind::Process(ProcessBinding::Application)]), BASE_THREAD_CAPACITY);
+    assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(ProcessBinding::stream_writer()), ComponentKind::Process(ProcessBinding::Application)]), BASE_THREAD_CAPACITY - 1);
+    assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(ProcessBinding::SingleEndpoint { index: AUXILIARY_ENDPOINT, closes_stream: false }), ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::SingleEndpoint { index: RESERVED_EXEC_ENDPOINT, closes_stream: false })]), 2);
 }
 
 #[test]
@@ -536,7 +553,7 @@ fn exec_thread_endpoint_bank_fit_the_image_and_do_not_overlap_other_processes() 
     }
     let mut tables = [false; PROCESS_TABLES];
     for table in [0, SUBPROCESS_TABLE, BASE_THREAD_CAPACITY - 1] { tables[table] = true; }
-    for fork_vm in 0..BANK_FORK_VMS {
+    for fork_vm in 0..MAX_FORK_VMS_PER_BANK {
         assert!(!core::mem::replace(&mut used[fork_vm_endpoint_index(fork_vm)], true));
         assert!(!core::mem::replace(&mut tables[fork_vm_table(fork_vm)], true));
         assert!(!THREAD_POOL_ENDPOINTS.contains(&fork_vm_endpoint_index(fork_vm)));
@@ -628,8 +645,8 @@ impl RpcDirection {
         Some(match self {
             Self::Rx => ComponentKind::NicDriver,
             Self::Tx | Self::Request | Self::AuxiliaryRequest => ComponentKind::Service,
-            Self::Response => ComponentKind::RequestHandler,
-            Self::AuxiliaryResponse => ComponentKind::AuxiliaryHandler,
+            Self::Response => ComponentKind::UdpPingResponder,
+            Self::AuxiliaryResponse => ComponentKind::HttpResponder,
             Self::SocketCall => return None,
             Self::SocketReturn => ComponentKind::Service,
         })

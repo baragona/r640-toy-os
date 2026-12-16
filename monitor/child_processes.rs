@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Child process table for a worker process: tracks running and exited children, wait status for reaping, and fatal-signal mapping from exceptions.
+// Child process table for a Linux process: tracks running and exited children, wait status for reaping, and fatal-signal mapping from exceptions.
 #![forbid(unsafe_code)]
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-struct ProcessId(i32);
+pub(crate) struct ProcessId(pub i32);
 
 // An exited child retains its PID and wait status until the parent reaps it.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -14,13 +14,13 @@ enum ProcessState {
 }
 #[derive(Clone, Copy)]
 struct ChildProcess {
-    fork_vm_index: usize,
+    wait_index: usize,
     pid: ProcessId,
     state: ProcessState,
 }
 
 #[derive(Clone, Copy)]
-pub enum ChildTermination {
+pub enum ProcessTermination {
     Exit(u8),
     Signal(FatalSignal),
 }
@@ -50,10 +50,10 @@ pub struct ChildTable<const N: usize> {
 impl<const N: usize> ChildTable<N> {
     pub const fn new() -> Self { Self { children: [None; N] } }
 
-    pub fn start(&mut self, child_index: usize, pid: i32) -> Option<()> {
-        if child_index >= N || pid <= 0 || self.contains(pid) || self.running_pid(child_index).is_some() { return None; }
+    pub fn start(&mut self, wait_index: usize, pid: i32) -> Option<()> {
+        if wait_index >= N || pid <= 0 || self.contains(pid) || self.running_pid(wait_index).is_some() { return None; }
         let entry = self.children.iter_mut().find(|entry| entry.is_none())?;
-        *entry = Some(ChildProcess { fork_vm_index: child_index, pid: ProcessId(pid), state: ProcessState::Running });
+        *entry = Some(ChildProcess { wait_index, pid: ProcessId(pid), state: ProcessState::Running });
         Some(())
     }
 
@@ -61,27 +61,27 @@ impl<const N: usize> ChildTable<N> {
         self.children.iter().flatten().any(|child| child.pid == ProcessId(pid))
     }
 
-    pub fn running_pid(&self, child_index: usize) -> Option<i32> {
+    pub fn running_pid(&self, wait_index: usize) -> Option<i32> {
         self.children.iter().flatten()
-            .find(|child| child.fork_vm_index == child_index && child.state == ProcessState::Running)
+            .find(|child| child.wait_index == wait_index && child.state == ProcessState::Running)
             .map(|child| child.pid.0)
     }
 
     pub fn start_available(&mut self, pid: i32) -> Option<usize> {
-        let child_index = (0..N).find(|&child_index| self.running_pid(child_index).is_none())?;
-        self.start(child_index, pid)?;
-        Some(child_index)
+        let wait_index = (0..N).find(|&wait_index| self.running_pid(wait_index).is_none())?;
+        self.start(wait_index, pid)?;
+        Some(wait_index)
     }
 
-    pub fn exited(&mut self, child_index: usize, status: u8) -> Option<()> {
-        self.terminated(child_index, ChildTermination::Exit(status)).map(|_| ())
+    pub fn exited(&mut self, wait_index: usize, status: u8) -> Option<()> {
+        self.terminated(wait_index, ProcessTermination::Exit(status)).map(|_| ())
     }
 
-    pub fn terminated(&mut self, child_index: usize, termination: ChildTermination) -> Option<(i32, i32)> {
-        let child = self.children.iter_mut().flatten().find(|c| c.fork_vm_index == child_index && c.state == ProcessState::Running)?;
+    pub fn terminated(&mut self, wait_index: usize, termination: ProcessTermination) -> Option<(i32, i32)> {
+        let child = self.children.iter_mut().flatten().find(|c| c.wait_index == wait_index && c.state == ProcessState::Running)?;
         let status = match termination {
-            ChildTermination::Exit(code) => i32::from(code) << 8,
-            ChildTermination::Signal(sig) => sig as i32,
+            ProcessTermination::Exit(code) => i32::from(code) << 8,
+            ProcessTermination::Signal(sig) => sig as i32,
         };
         child.state = ProcessState::Exited(status);
         Some((child.pid.0, status))
@@ -133,7 +133,7 @@ fn parent_reaps_a_faulted_child_by_signal_and_can_reuse_the_entry() {
     let mut children = ChildTable::<1>::new();
     children.start(0, 11).unwrap();
     let sig = FatalSignal::from_exception(0x8000_0b0d).unwrap();
-    children.terminated(0, ChildTermination::Signal(sig)).unwrap();
+    children.terminated(0, ProcessTermination::Signal(sig)).unwrap();
     assert_eq!(children.try_wait(11, |status| status == 11), 11);
     children.start(0, 12).unwrap();
     assert_eq!(children.try_wait(12, |_| false), 0);
@@ -144,7 +144,7 @@ fn killed_child_is_visible_until_wait_collects_its_signal() {
     let mut children = ChildTable::<1>::new();
     children.start(0, 19).unwrap();
     assert!(children.contains(19));
-    children.terminated(0, ChildTermination::Signal(FatalSignal::Killed)).unwrap();
+    children.terminated(0, ProcessTermination::Signal(FatalSignal::Killed)).unwrap();
     assert!(children.contains(19));
     assert_eq!(children.try_wait(19, |status| status == 9), 19);
     assert!(!children.contains(19));
@@ -154,7 +154,7 @@ fn killed_child_is_visible_until_wait_collects_its_signal() {
 fn replacing_an_unreaped_child_keeps_both_wait_statuses() {
     let mut children = ChildTable::<2>::new();
     children.start(0, 10).unwrap();
-    children.terminated(0, ChildTermination::Signal(FatalSignal::Killed)).unwrap();
+    children.terminated(0, ProcessTermination::Signal(FatalSignal::Killed)).unwrap();
     children.start(0, 11).unwrap();
     assert_eq!(children.running_pid(0), Some(11));
     assert!(children.contains(10));
@@ -168,7 +168,7 @@ fn breakpoint_terminates_the_fork_vm_and_delivers_sigtrap_once() {
     let mut children = ChildTable::<1>::new();
     children.start(0, 42).unwrap();
     let signal = FatalSignal::from_exception(0x8000_0603).unwrap();
-    children.terminated(0, ChildTermination::Signal(signal)).unwrap();
+    children.terminated(0, ProcessTermination::Signal(signal)).unwrap();
     assert_eq!(children.try_wait(42, |status| status == 5), 42);
     assert_eq!(children.try_wait(42, |_| unreachable!()), -10);
     assert!(children.start(0, 43).is_some());
@@ -177,29 +177,31 @@ fn breakpoint_terminates_the_fork_vm_and_delivers_sigtrap_once() {
     }
 }
 
-// A child can outlive its parent's execution slot. Keep the VM index for
+use super::super::capabilities::VmId;
+
+// A child can outlive its parent's VM assignment. Keep the VM index for
 // routing exit reports, but compare both fields for process membership.
 pub(crate) struct ParentBinding(core::sync::atomic::AtomicU64);
 
 impl ParentBinding {
     pub const fn new() -> Self { Self(core::sync::atomic::AtomicU64::new(0)) }
 
-    fn encode(vm: usize, pid: u32) -> u64 {
-        (u64::from(pid) << 32) | (vm as u64 + 1)
+    fn encode(vm: VmId, pid: ProcessId) -> u64 {
+        (u64::from(pid.0 as u32) << 32) | (vm.0 as u64 + 1)
     }
 
-    pub fn claim(&self, vm: usize, pid: u32) -> bool {
+    pub fn claim(&self, vm: VmId, pid: ProcessId) -> bool {
         use core::sync::atomic::Ordering::{AcqRel, Relaxed};
-        vm < u32::MAX as usize && self.0.compare_exchange(0, Self::encode(vm, pid), AcqRel, Relaxed).is_ok()
+        vm.0 < u32::MAX as usize && self.0.compare_exchange(0, Self::encode(vm, pid), AcqRel, Relaxed).is_ok()
     }
 
-    pub fn vm(&self) -> Option<usize> {
+    pub fn vm(&self) -> Option<VmId> {
         let word = self.0.load(core::sync::atomic::Ordering::Acquire);
-        (word as u32).checked_sub(1).map(|vm| vm as usize)
+        (word as u32).checked_sub(1).map(|vm| VmId(vm as usize))
     }
 
-    pub fn belongs_to(&self, vm: usize, pid: u32) -> bool {
-        vm < u32::MAX as usize && self.0.load(core::sync::atomic::Ordering::Acquire) == Self::encode(vm, pid)
+    pub fn belongs_to(&self, vm: VmId, pid: ProcessId) -> bool {
+        vm.0 < u32::MAX as usize && self.0.load(core::sync::atomic::Ordering::Acquire) == Self::encode(vm, pid)
     }
 
     pub fn release(&self) { self.0.store(0, core::sync::atomic::Ordering::Release); }
@@ -209,15 +211,15 @@ impl ParentBinding {
 fn fork_vm_parent_identity_survives_vm_reuse() {
     let parent = ParentBinding::new();
     assert_eq!(parent.vm(), None);
-    assert!(!parent.claim(usize::MAX, 1));
-    assert!(parent.claim(7, 42));
-    assert!(!parent.claim(7, 43));
-    assert_eq!(parent.vm(), Some(7));
-    assert!(parent.belongs_to(7, 42));
-    assert!(!parent.belongs_to(7, 43));
-    assert!(!parent.belongs_to(8, 42));
+    assert!(!parent.claim(VmId(usize::MAX), ProcessId(1)));
+    assert!(parent.claim(VmId(7), ProcessId(42)));
+    assert!(!parent.claim(VmId(7), ProcessId(43)));
+    assert_eq!(parent.vm(), Some(VmId(7)));
+    assert!(parent.belongs_to(VmId(7), ProcessId(42)));
+    assert!(!parent.belongs_to(VmId(7), ProcessId(43)));
+    assert!(!parent.belongs_to(VmId(8), ProcessId(42)));
     parent.release();
-    assert!(!parent.belongs_to(7, 42));
-    assert!(parent.claim(0, 0));
-    assert_eq!(parent.vm(), Some(0));
+    assert!(!parent.belongs_to(VmId(7), ProcessId(42)));
+    assert!(parent.claim(VmId(0), ProcessId(0)));
+    assert_eq!(parent.vm(), Some(VmId(0)));
 }

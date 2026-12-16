@@ -2,7 +2,7 @@
 // Host-test RAM backing: lazily allocated, page-aligned memory standing in for firmware-reserved guest RAM.
 // Each host-side VM fixture needs independently owned, page-aligned RAM.
 // Allocate it on first use so the aggregate fixtures fit the host linker's reach.
-use super::{AtomicU8, BANK_BASE, LINUX_END, PAGE};
+use super::{AtomicU8, MEMORY_BANK_BASE, LINUX_END, PAGE};
 use std::sync::OnceLock;
 
 // Keep the following JIT backing page-aligned, as in the firmware image.
@@ -17,7 +17,7 @@ impl core::ops::Deref for TestBacking {
     type Target = [AtomicU8];
 
     fn deref(&self) -> &Self::Target {
-        let len = LINUX_END - BANK_BASE;
+        let len = LINUX_END - MEMORY_BANK_BASE;
         let bytes = self.0.get_or_init(|| {
             let mut bytes = Vec::new();
             bytes.resize_with(len + PAGE - 1, || AtomicU8::new(0));

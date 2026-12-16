@@ -4,10 +4,10 @@
 // dispatches exits (syscalls, hypercalls, faults), and handles fork/exec/exit.
 use crate::guest_memory_layout::ProcessBinding;
 use super::{
-    capabilities::{self, BankReservation, ContainerId, ContainerMembership, CapabilityRight, CapabilityTable, EndpointIndex, VmId},
+    capabilities::{self, MemoryBankReservation, ContainerId, ContainerMembership, CapabilityRight, CapabilityTable, EndpointIndex, VmId},
     core_rendezvous, exec_arguments,
     exit_dispatch::{self, CPUID_EXIT, PAUSE_EXIT, RDTSC_EXIT, TIMER_EXIT},
-    fork_state::{ForkLease, ForkState},
+    fork_state::{ForkGroupLifecycle, ForkLease, ForkState},
     forwarded_linux_syscalls::{self, exit_route, SyscallRoute},
     guest_memory::{self, ExtendedPageTable, GuestRam, PageTable},
     guest_memory_layout::{
@@ -56,12 +56,7 @@ static EXEC_LEASE: ForkLease = ForkLease::new();
 static MANAGER_EXEC_STATUS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 // After a fork child execs in VM 0 its former VM 3 has no live thread.
-// The exec process retains table 3; its own fork uses table 2 on endpoint 3.
-static EXEC_GROUP_HAS_CHILD: AtomicBool = AtomicBool::new(false);
-// Different parents can allocate the same numeric PID. Force the destination
-// VMCS to load its saved user state on the first turn of every new child.
-static FORK_FIRST_ENTRY: AtomicBool = AtomicBool::new(false);
-static FORK_IMAGE_IS_EXEC: AtomicBool = AtomicBool::new(false);
+static FORK_GROUP: ForkGroupLifecycle = ForkGroupLifecycle::new();
 static FORK_GROUP_EXEC_PID: AtomicU32 = AtomicU32::new(0);
 const RESTART_ON_TEMPFAIL: bool =
     matches!(option_env!("LINUX_RESTART_ON_TEMPFAIL"), Some(v) if matches!(v.as_bytes(), b"1"));
@@ -72,9 +67,9 @@ const BASE_COMPONENTS: [ComponentKind; 5] = [
     if guest_memory_layout::EXEC_CHILD {
         ComponentKind::Process(ProcessBinding::ExecGroup)
     } else if FILE_RECOVERY_TEST {
-        ComponentKind::Process(ProcessBinding::Dedicated(crate::guest_memory_layout::RESERVED_EXEC_ENDPOINT))
+        ComponentKind::Process(ProcessBinding::SingleEndpoint { index: crate::guest_memory_layout::RESERVED_EXEC_ENDPOINT, closes_stream: false })
     } else {
-        ComponentKind::RequestHandler
+        ComponentKind::UdpPingResponder
     },
     ComponentKind::Service,
     if guest_memory_layout::PRIVATE_ETHERNET {
@@ -87,11 +82,11 @@ const BASE_COMPONENTS: [ComponentKind; 5] = [
     } else if FORK_GROUP_ENABLED {
         ComponentKind::Process(ProcessBinding::ForkGroup)
     } else if SSH {
-        ComponentKind::Process(ProcessBinding::StreamWriter)
+        ComponentKind::Process(ProcessBinding::stream_writer())
     } else if FILE_RECOVERY_TEST {
-        ComponentKind::Process(ProcessBinding::Dedicated(crate::guest_memory_layout::AUXILIARY_ENDPOINT))
+        ComponentKind::Process(ProcessBinding::SingleEndpoint { index: crate::guest_memory_layout::AUXILIARY_ENDPOINT, closes_stream: false })
     } else {
-        ComponentKind::AuxiliaryHandler
+        ComponentKind::HttpResponder
     },
     ComponentKind::Process(ProcessBinding::Application),
 ];
@@ -105,7 +100,7 @@ const COMPONENTS: [ComponentKind; VM_COUNT] = {
     let mut i = 0;
     while i < VM_COUNT {
         components[i] = match i {
-            _ if i >= UPSTREAM_PROCESS && (i - UPSTREAM_PROCESS) % 2 == 0 => ComponentKind::Process(ProcessBinding::Upstream),
+            _ if i >= UPSTREAM_PROCESS && (i - UPSTREAM_PROCESS) % 2 == 0 => ComponentKind::Process(ProcessBinding::ImageEndpoints(process_index(i))),
             _ if i >= UPSTREAM_PROCESS => ComponentKind::Service,
             _ if i < ORIGINAL_VMS => BASE_COMPONENTS[i],
             _ => ComponentKind::Process(ProcessBinding::ForkVm(i - ORIGINAL_VMS)),
@@ -199,7 +194,7 @@ impl ProcessImage {
 }
 static PROCESS_IMAGES: [ProcessImage; guest_memory_layout::ADDITIONAL_PROCESSES] =
     include!(concat!(env!("GUEST_DIR"), "/process-images.rs"));
-fn process_index(vm: usize) -> usize {
+const fn process_index(vm: usize) -> usize {
     (vm - UPSTREAM_PROCESS) / 2
 }
 static AUXILIARY_THREADS: MonitorLock<thread_group::ThreadGroup> = MonitorLock::new(
@@ -304,7 +299,7 @@ fn process_tree(vm: usize) -> usize {
 }
 
 fn fork_vm_parent_vm(index: usize) -> Option<usize> {
-    PROCESS_PARENTS[index].vm().filter(|&vm| vm < COMPONENTS.len())
+    PROCESS_PARENTS[index].vm().map(|vm| vm.0).filter(|&vm| vm < COMPONENTS.len())
 }
 
 fn fork_vm_parent(index: usize) -> Option<ComponentKind> {
@@ -387,7 +382,7 @@ fn signal_fork_vm(caller: usize, pid: u64, signal: u64) -> i64 {
             if group {
                 let has_children = PROCESS_PARENTS
                     .iter()
-                    .any(|p| p.belongs_to(target, pid as u32));
+                    .any(|p| p.belongs_to(VmId(target), thread_group::ProcessId(pid as i32)));
                 if let Err(errno) =
                     thread_group::check_fork_vm_group(&RAM[target], pid, has_children)
                 {
@@ -472,7 +467,7 @@ fn stop_fork_vm_vcpus(fork_vm: usize) {
 }
 
 // Preserve terminations when Passenger reuses a short-lived helper's VM slot.
-fn publish_fork_vm_termination(fork_vm: usize, status: thread_group::ChildTermination) -> Option<()> {
+fn publish_fork_vm_termination(fork_vm: usize, status: thread_group::ProcessTermination) -> Option<()> {
     // Several process VMs can have the same role but distinct wait queues.
     let parent = thread_group(fork_vm_parent_vm(fork_vm)?);
     parent.wait(|group| {
@@ -553,11 +548,11 @@ fn wake_finished_futex(group: &thread_group::ThreadGroup, id: usize) {
 
 fn thread_group(vm: usize) -> &'static MonitorLock<thread_group::ThreadGroup> {
     match COMPONENTS[vm] {
-        ComponentKind::Process(ProcessBinding::Upstream) => &PROCESS_IMAGES[process_index(vm)].threads,
+        ComponentKind::Process(ProcessBinding::ImageEndpoints(index)) => &PROCESS_IMAGES[index].threads,
         ComponentKind::Process(ProcessBinding::Peer) => &PEER_THREADS,
         ComponentKind::Process(ProcessBinding::ForkVm(index)) => &FORK_THREAD_GROUPS[index],
         ComponentKind::Process(ProcessBinding::Application) => &THREADS,
-        ComponentKind::Process(ProcessBinding::ExecGroup) | ComponentKind::Process(ProcessBinding::Dedicated(crate::guest_memory_layout::RESERVED_EXEC_ENDPOINT)) => &EXEC_GROUP_THREADS,
+        ComponentKind::Process(ProcessBinding::ExecGroup) | ComponentKind::Process(ProcessBinding::SingleEndpoint { index: crate::guest_memory_layout::RESERVED_EXEC_ENDPOINT, closes_stream: false }) => &EXEC_GROUP_THREADS,
         ComponentKind::Process(ProcessBinding::ForkGroup) => &FORK_THREADS,
         _ => &AUXILIARY_THREADS,
     }
@@ -930,7 +925,7 @@ fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<
                         drop(_stop);
                         publish_fork_vm_termination(
                             index,
-                            thread_group::ChildTermination::Signal(fatal),
+                            thread_group::ProcessTermination::Signal(fatal),
                         )?;
                     }
                     return Some(true);
@@ -939,9 +934,8 @@ fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<
             let migrates = affinity(id).count_ones() > 1;
             cpu.set_quantum(QUANTA[vm_index(id)].load(Ordering::Acquire));
             let peer = COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessBinding::Peer);
-            let is_upstream = COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessBinding::Upstream);
-            let helpers = if is_upstream {
-                let count = guest_memory_layout::PROCESS_LAYOUTS[process_index(vm_index(id))].threads;
+            let helpers = if let ComponentKind::Process(ProcessBinding::ImageEndpoints(index)) = COMPONENTS[vm_index(id)] {
+                let count = guest_memory_layout::PROCESS_LAYOUTS[index].threads;
                 Some((thread_group(vm_index(id)), count))
             } else if peer {
                 Some((&PEER_THREADS, guest_memory_layout::PEER_THREAD_CAPACITY))
@@ -949,7 +943,7 @@ fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<
                 Some((&EXEC_GROUP_THREADS, guest_memory_layout::EXEC_THREADS))
             } else if id == 3
                 && guest_memory_layout::CORE_THREADS > 1
-                && EXEC_GROUP_HAS_CHILD.load(Ordering::Acquire)
+                && FORK_GROUP.has_exec_parent()
             {
                 Some((&FORK_THREADS, guest_memory_layout::CORE_THREADS))
             } else if let ComponentKind::Process(ProcessBinding::ForkVm(index)) = COMPONENTS[vm_index(id)] {
@@ -979,7 +973,7 @@ fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<
                         return None;
                     }
                     let bank = match COMPONENTS[vm_index(id)] {
-                        ComponentKind::Process(ProcessBinding::Upstream) => Some(process_index(vm_index(id))),
+                        ComponentKind::Process(ProcessBinding::ImageEndpoints(index)) => Some(index),
                         ComponentKind::Process(ProcessBinding::ForkVm(fork_vm)) => guest_memory_layout::fork_vm_bank(fork_vm),
                         _ => None,
                     };
@@ -1068,7 +1062,7 @@ fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<
                 let pid = match COMPONENTS[vm] {
                     ComponentKind::Process(ProcessBinding::ExecGroup) => SUBPROCESS_EXEC_GENERATION.swap(0, Ordering::AcqRel),
                     ComponentKind::Process(ProcessBinding::ForkGroup) => FORK_GROUP_EXEC_PID.swap(0, Ordering::AcqRel),
-                    ComponentKind::Process(ProcessBinding::Upstream) if partition == 0 => PROCESS_IMAGES[process_index(vm)]
+                    ComponentKind::Process(ProcessBinding::ImageEndpoints(index)) if partition == 0 => PROCESS_IMAGES[index]
                         .exec_pid
                         .swap(0, Ordering::AcqRel),
                     ComponentKind::Process(ProcessBinding::Peer) if partition == 0 => PEER_EXEC_PID.swap(0, Ordering::AcqRel),
@@ -1147,7 +1141,7 @@ fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<
                 if owner == ForkState::ExecutingChild {
                     cpu_storage(3)?.wait(|_| {
                         FORK_THREADS.wait(|fork_vm| fork_vm.retire_group());
-                        EXEC_GROUP_HAS_CHILD.store(false, Ordering::Release);
+                        FORK_GROUP.retire();
                         RAM[3]
                             .rpc_endpoints()
                             .socket_endpoint(3)?
@@ -1276,7 +1270,7 @@ struct ResourceManagerState {
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments<VCPUS>,
     containers: capabilities::ContainerTable<VM_COUNT>,
     exec_receipt: vcpu_lifecycle::ExecReceipt,
-    banks: [Option<BankReservation>; COMPONENTS.len()],
+    banks: [Option<MemoryBankReservation>; COMPONENTS.len()],
     dma_size: usize,
     created: [bool; VCPUS],
     cpu: vmx::VirtualCpu,
@@ -1765,13 +1759,13 @@ impl ResourceManagerState {
                     {
                         let reservation = &mut self.banks[vm];
                         if op & !255 == ASSIGN_MEMORY {
-                            BankReservation::reserve(
+                            MemoryBankReservation::reserve(
                                 reservation,
                                 &mut self.authority,
                                 value as usize,
                             )
                         } else {
-                            BankReservation::cancel(
+                            MemoryBankReservation::cancel(
                                 reservation,
                                 &mut self.authority,
                                 value as usize,
@@ -1849,7 +1843,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     let role = COMPONENTS[i];
     let kind = match role {
         ComponentKind::Process(ProcessBinding::ExecGroup) => 2,
-        ComponentKind::Process(ProcessBinding::ForkGroup) if FORK_IMAGE_IS_EXEC.load(Ordering::Relaxed) => 2,
+        ComponentKind::Process(ProcessBinding::ForkGroup) if FORK_GROUP.uses_exec_image() => 2,
         ComponentKind::Process(ProcessBinding::ForkVm(fork_vm)) => match fork_vm_parent(fork_vm) {
             Some(ComponentKind::Process(ProcessBinding::ForkGroup) | ComponentKind::Process(ProcessBinding::ExecGroup)) => 2,
             Some(ComponentKind::Process(ProcessBinding::ForkVm(parent))) => FORK_VM_IMAGE[parent].load(Ordering::Relaxed).max(1),
@@ -1859,7 +1853,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     };
     let launch = match role {
         ComponentKind::Process(ProcessBinding::Peer) => Some((peer_image::LAUNCH_PACKET, peer_image::EXECUTABLE_PATH)),
-        ComponentKind::Process(ProcessBinding::Upstream) => PROCESS_IMAGES.get(process_index(i))?.launch,
+        ComponentKind::Process(ProcessBinding::ImageEndpoints(index)) => PROCESS_IMAGES.get(index)?.launch,
         _ => None,
     };
     let image = if let Some((_, path)) = launch {
@@ -1873,7 +1867,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
             .1
     } else if i >= UPSTREAM_PROCESS && role == ComponentKind::Service {
         PROCESS_IMAGES.get(process_index(i))?.service
-    } else if role == ComponentKind::Process(ProcessBinding::Upstream) {
+    } else if matches!(role, ComponentKind::Process(ProcessBinding::ImageEndpoints(_))) {
         if argument != guest_memory::launch_packet_limits::MAIN {
             return None;
         }
@@ -1917,7 +1911,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
         };
         let inherited = match fork_vm_parent(fork_vm) {
             Some(ComponentKind::Process(ProcessBinding::ForkVm(parent))) => FORK_VM_EXECUTABLE[parent].load(Ordering::Relaxed),
-            Some(ComponentKind::Process(ProcessBinding::Peer) | ComponentKind::Process(ProcessBinding::Upstream)) | None => leader.load(Ordering::Relaxed),
+            Some(ComponentKind::Process(ProcessBinding::Peer) | ComponentKind::Process(ProcessBinding::ImageEndpoints(_))) | None => leader.load(Ordering::Relaxed),
             _ => return None,
         };
         FORK_VM_EXECUTABLE[fork_vm].store(inherited, Ordering::Relaxed);
@@ -2034,7 +2028,7 @@ fn init_vcpu(hw: &vmx::VmxHardware, i: usize, id: usize, pointer: u64, quantum: 
         {
             cpu.regs.gpr[5] = RAM[i].shim_context(0) as u64;
         }
-        cpu.generation = if role == ComponentKind::Process(ProcessBinding::Upstream)
+        cpu.generation = if matches!(role, ComponentKind::Process(ProcessBinding::ImageEndpoints(_)))
             || id == LINUX_ID
             || role.is_process()
                 && !matches!(role, ComponentKind::Process(ProcessBinding::ForkGroup) | ComponentKind::Process(ProcessBinding::ForkVm(_)))
@@ -2175,7 +2169,7 @@ fn step(
     }
     if role == ComponentKind::Process(ProcessBinding::ForkGroup)
         && EXEC_LEASE.state() == ForkState::ExecutingChild
-        && !EXEC_GROUP_HAS_CHILD.load(Ordering::Acquire)
+        && !FORK_GROUP.has_exec_parent()
     {
         return Some(());
     }
@@ -2215,7 +2209,7 @@ fn step(
             if thread_index != 0 && g.vfork_active() {
                 return Some(false);
             }
-            if role == ComponentKind::Process(ProcessBinding::ForkGroup) && FORK_FIRST_ENTRY.swap(false, Ordering::AcqRel) {
+            if role == ComponentKind::Process(ProcessBinding::ForkGroup) && FORK_GROUP.take_first_entry() {
                 cpu.generation = 0;
             }
             // Under the group lock only prepare can consume a pending timeout.
@@ -2238,11 +2232,11 @@ fn step(
             if !ready
                 && (matches!(
                     role,
-                    ComponentKind::Process(ProcessBinding::Upstream) | ComponentKind::Process(ProcessBinding::Peer) | ComponentKind::Process(ProcessBinding::ForkVm(_))
+                    ComponentKind::Process(ProcessBinding::ImageEndpoints(_)) | ComponentKind::Process(ProcessBinding::Peer) | ComponentKind::Process(ProcessBinding::ForkVm(_))
                 ) || role == ComponentKind::Process(ProcessBinding::ExecGroup) && guest_memory_layout::EXEC_THREADS > 1
                     || role == ComponentKind::Process(ProcessBinding::ForkGroup)
                         && guest_memory_layout::CORE_THREADS > 1
-                        && EXEC_GROUP_HAS_CHILD.load(Ordering::Relaxed))
+                        && FORK_GROUP.has_exec_parent())
             {
                 // Several threads share this vCPU. Parking its queue claim
                 // for one pending call would also park unrelated threads.
@@ -2496,7 +2490,7 @@ fn step(
                 | ComponentKind::Process(ProcessBinding::ForkGroup)
                 | ComponentKind::Process(ProcessBinding::ExecGroup)
                 | ComponentKind::Process(ProcessBinding::Peer)
-                | ComponentKind::Process(ProcessBinding::Upstream)
+                | ComponentKind::Process(ProcessBinding::ImageEndpoints(_))
         )
         && reason == RDTSC_EXIT
         && !ram.image_files().is_empty()
@@ -2716,7 +2710,7 @@ fn step(
                     drop(_exclusive);
                     publish_fork_vm_termination(
                         fork_vm,
-                        thread_group::ChildTermination::Signal(signal),
+                        thread_group::ProcessTermination::Signal(signal),
                     )?;
                     cpu.alive = reusable;
                     return Some(());
@@ -2807,7 +2801,7 @@ fn handle_syscall_exit(
                 | ComponentKind::Process(ProcessBinding::ForkGroup)
                 | ComponentKind::Process(ProcessBinding::ForkVm(_))
                 | ComponentKind::Process(ProcessBinding::Peer)
-                | ComponentKind::Process(ProcessBinding::Upstream)
+                | ComponentKind::Process(ProcessBinding::ImageEndpoints(_))
         )
     {
         cpu.regs.gpr[0] = signal_fork_vm(vm_index(id), arg, cpu.regs.gpr[4]) as u64;
@@ -2823,7 +2817,7 @@ fn handle_syscall_exit(
             return Some(false);
         }
         let bank = match role {
-            ComponentKind::Process(ProcessBinding::Upstream) => Some(process_index(vm_index(id))),
+            ComponentKind::Process(ProcessBinding::ImageEndpoints(index)) => Some(index),
             ComponentKind::Process(ProcessBinding::ForkVm(fork_vm)) => guest_memory_layout::fork_vm_bank(fork_vm),
             _ => None,
         };
@@ -2844,7 +2838,7 @@ fn handle_syscall_exit(
                 ))
             }
             ComponentKind::Process(ProcessBinding::Peer) => Some((&PEER_EXECUTABLE, &PEER_EXEC_PID, 0)),
-            ComponentKind::Process(ProcessBinding::Upstream) if guest_memory_layout::PROCESS_LAYOUTS[bank?].fork_vms != 0 => {
+            ComponentKind::Process(ProcessBinding::ImageEndpoints(_)) if guest_memory_layout::PROCESS_LAYOUTS[bank?].fork_vms != 0 => {
                 let image = image?;
                 Some((&image.executable, &image.exec_pid, 0))
             }
@@ -3083,7 +3077,7 @@ fn handle_syscall_exit(
         if guest_memory_layout::FORK_VM_COUNT != 0
             && (nr == 57 || clone_process || fork_vm_vfork)
             && (guest_memory_layout::PEER_FORK
-                && matches!(role, ComponentKind::Process(ProcessBinding::Peer) | ComponentKind::Process(ProcessBinding::Upstream))
+                && matches!(role, ComponentKind::Process(ProcessBinding::Peer) | ComponentKind::Process(ProcessBinding::ImageEndpoints(_)))
                 || role == ComponentKind::Process(ProcessBinding::Application)
                     && (guest_memory_layout::APPLICATION_CHILDREN != 0
                         || nr == 57
@@ -3091,8 +3085,8 @@ fn handle_syscall_exit(
                 || role == ComponentKind::Process(ProcessBinding::ExecGroup)
                     && (guest_memory_layout::APPLICATION_CHILDREN != 0
                         || nr == 57
-                        || EXEC_GROUP_HAS_CHILD.load(Ordering::Acquire))
-                || role == ComponentKind::Process(ProcessBinding::ForkGroup) && EXEC_GROUP_HAS_CHILD.load(Ordering::Acquire)
+                        || FORK_GROUP.has_exec_parent())
+                || role == ComponentKind::Process(ProcessBinding::ForkGroup) && FORK_GROUP.has_exec_parent()
                 || matches!(role, ComponentKind::Process(ProcessBinding::ForkVm(_))))
         {
             let mut result = (-11i64) as u64;
@@ -3108,7 +3102,7 @@ fn handle_syscall_exit(
                     continue;
                 }
                 let owner = &PROCESS_PARENTS[fork_vm];
-                if !owner.claim(vm_index(id), parent_pid) {
+                if !owner.claim(VmId(vm_index(id)), thread_group::ProcessId(parent_pid as i32)) {
                     continue;
                 }
                 let vm = ORIGINAL_VMS + fork_vm;
@@ -3182,7 +3176,7 @@ fn handle_syscall_exit(
                     (1 << guest_memory_layout::FORK_VM_VCPU_COUNT) - 1
                 } else if matches!(
                     role,
-                    ComponentKind::Process(ProcessBinding::ExecGroup) | ComponentKind::Process(ProcessBinding::ForkGroup) | ComponentKind::Process(ProcessBinding::Peer) | ComponentKind::Process(ProcessBinding::Upstream)
+                    ComponentKind::Process(ProcessBinding::ExecGroup) | ComponentKind::Process(ProcessBinding::ForkGroup) | ComponentKind::Process(ProcessBinding::Peer) | ComponentKind::Process(ProcessBinding::ImageEndpoints(_))
                 ) {
                     1
                 } else {
@@ -3334,7 +3328,7 @@ fn handle_syscall_exit(
         if !alive {
             stop_fork_vm_vcpus(fork_vm);
             drop(exclusive);
-            publish_fork_vm_termination(fork_vm, thread_group::ChildTermination::Exit(arg as u8))?;
+            publish_fork_vm_termination(fork_vm, thread_group::ProcessTermination::Exit(arg as u8))?;
             return Some(());
         }
     }
@@ -3344,7 +3338,7 @@ fn handle_syscall_exit(
         page.exited_generation.store(pid, Ordering::Release);
     }
     if !alive && role == ComponentKind::Process(ProcessBinding::ForkGroup) {
-        if EXEC_GROUP_HAS_CHILD.load(Ordering::Acquire) {
+        if FORK_GROUP.has_exec_parent() {
             EXEC_GROUP_THREADS.wait(|parent| {
                 ram.rpc_endpoints()
                     .socket_endpoint(3)?
@@ -3352,10 +3346,11 @@ fn handle_syscall_exit(
                     .vfork_generation
                     .store(0, Ordering::Release);
                 parent.child_exited(arg as u8);
-                EXEC_GROUP_HAS_CHILD.store(false, Ordering::Release);
+                FORK_GROUP.retire();
                 Some(())
             })?;
         } else {
+            FORK_GROUP.retire();
             THREADS.wait(|parent| parent.child_exited(arg as u8));
         }
         return Some(());
@@ -3455,7 +3450,7 @@ fn fork_child(
     let ret = if !same_container(vm_index(id), 3)
         || (from_exec_group && owner != ForkState::ExecutingChild)
         || (!from_exec_group && owner == ForkState::ExecutingChild)
-        || EXEC_GROUP_HAS_CHILD.load(Ordering::Acquire)
+        || FORK_GROUP.has_exec_parent()
     {
         (-11i64) as u64
     } else {
@@ -3464,8 +3459,8 @@ fn fork_child(
             if child.live_mask() != 0 {
                 return Some((-11i64) as u64);
             }
-            if FORK_IMAGE_IS_EXEC.load(Ordering::Relaxed) != from_exec_group {
-                FORK_IMAGE_IS_EXEC.store(from_exec_group, Ordering::Relaxed);
+            if FORK_GROUP.uses_exec_image() != from_exec_group {
+                FORK_GROUP.select_image(from_exec_group);
                 initialize_image(3, guest_memory::launch_packet_limits::MAIN, true)?;
             }
             let ret = group.fork_into(
@@ -3481,10 +3476,7 @@ fn fork_child(
                 },
             )?;
             if (ret as i64) > 0 {
-                FORK_FIRST_ENTRY.store(true, Ordering::Release);
-                if from_exec_group {
-                    EXEC_GROUP_HAS_CHILD.store(true, Ordering::Release);
-                }
+                FORK_GROUP.publish();
                 BELLS.ring(3);
             }
             Some(ret)
@@ -3518,7 +3510,7 @@ fn handle_vfork_exec(
             && role == ComponentKind::Process(ProcessBinding::ForkGroup)
             && !group.vfork_active()
         {
-            if EXEC_GROUP_HAS_CHILD.load(Ordering::Acquire) {
+            if FORK_GROUP.has_exec_parent() {
                 return exec_from_fork_group(group, cpu, ram, thread_index, arg);
             }
             return exec_fork_child(group, cpu, id, started, arg);

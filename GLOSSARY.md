@@ -23,12 +23,13 @@ IA32_KERNEL_GS_BASE retain their vendor spelling in documentation.
 | core | Physical execution resource hosting vCPUs | |
 | process | Linux application address space and process state | |
 | thread | Schedulable execution context within a process | |
+| child | A process in relation to its parent. Use wait_index for a wait-table key and ProcessTermination for exit status | =child_index =childtermination |
 | fork_vm | VM currently used to run a forked child | worker* |
 | run_queue | Work eligible to run on a core | |
 | partition | Threads assigned to a core | |
 | page | 4096 bytes of mapped memory | |
 | frame | Physical page | |
-| bank | Independently allocated group of memory pages or page tables | |
+| bank | Independently allocated group of memory pages or page tables | =bankreservation =bank_base =bank_fork_vms |
 | image | Packaged executable content and its launch metadata | |
 | peer | Counterpart at the other end of a connection | |
 | rpc_endpoint_table | Per-domain RPC pages and their routing and timing state | |

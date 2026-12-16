@@ -167,7 +167,7 @@ fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
     stream_writer
         .init(
             &BASH_RAM,
-            guest_memory_layout::ComponentKind::Process(ProcessBinding::StreamWriter),
+            guest_memory_layout::ComponentKind::Process(ProcessBinding::stream_writer()),
             include_bytes!(env!("SHELL_ELF")),
         )
         .unwrap();
@@ -299,10 +299,10 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         crate::TEST_PROGRAM,
     ];
     for (i, role) in [
-        guest_memory_layout::ComponentKind::RequestHandler,
+        guest_memory_layout::ComponentKind::UdpPingResponder,
         guest_memory_layout::ComponentKind::Service,
         guest_memory_layout::ComponentKind::NicDriver,
-        guest_memory_layout::ComponentKind::AuxiliaryHandler,
+        guest_memory_layout::ComponentKind::HttpResponder,
         guest_memory_layout::ComponentKind::Process(ProcessBinding::Application),
     ]
     .into_iter()

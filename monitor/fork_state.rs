@@ -102,3 +102,103 @@ mod tests {
         assert!(!lease.claim(ForkState::ExecutingChild));
     }
 }
+
+/// The cached address space survives process exit. Starting a new process
+/// always requires a register reload, even when its PID matches the old PID.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ForkGroupState {
+    ApplicationCached,
+    ApplicationStarting,
+    ApplicationRunning,
+    ExecCached,
+    ExecStarting,
+    ExecRunning,
+}
+
+pub struct ForkGroupLifecycle(core::sync::atomic::AtomicU8);
+
+impl ForkGroupLifecycle {
+    pub const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU8::new(ForkGroupState::ApplicationCached as u8))
+    }
+
+    fn state(&self) -> ForkGroupState {
+        use ForkGroupState::*;
+        match self.0.load(Ordering::Acquire) {
+            n if n == ApplicationStarting as u8 => ApplicationStarting,
+            n if n == ApplicationRunning as u8 => ApplicationRunning,
+            n if n == ExecCached as u8 => ExecCached,
+            n if n == ExecStarting as u8 => ExecStarting,
+            n if n == ExecRunning as u8 => ExecRunning,
+            _ => ApplicationCached,
+        }
+    }
+
+    pub fn uses_exec_image(&self) -> bool {
+        use ForkGroupState::*;
+        matches!(self.state(), ExecCached | ExecStarting | ExecRunning)
+    }
+
+    pub fn has_exec_parent(&self) -> bool {
+        use ForkGroupState::*;
+        matches!(self.state(), ExecStarting | ExecRunning)
+    }
+
+    // Image replacement and publication run under the thread group lock.
+    pub fn select_image(&self, exec: bool) {
+        use ForkGroupState::*;
+        let state = if exec { ExecCached } else { ApplicationCached };
+        self.0.store(state as u8, Ordering::Release);
+    }
+
+    pub fn publish(&self) {
+        use ForkGroupState::*;
+        let state = if self.uses_exec_image() { ExecStarting } else { ApplicationStarting };
+        self.0.store(state as u8, Ordering::Release);
+    }
+
+    pub fn take_first_entry(&self) -> bool {
+        use ForkGroupState::*;
+        let current = self.state();
+        let running = match current {
+            ApplicationStarting => ApplicationRunning,
+            ExecStarting => ExecRunning,
+            _ => return false,
+        };
+        self.0.compare_exchange(current as u8, running as u8, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub fn retire(&self) {
+        use ForkGroupState::*;
+        self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            match n {
+                n if n == ExecStarting as u8 || n == ExecRunning as u8 => Some(ExecCached as u8),
+                n if n == ApplicationStarting as u8 || n == ApplicationRunning as u8 => Some(ApplicationCached as u8),
+                _ => None,
+            }
+        }).ok();
+    }
+}
+
+#[test]
+fn fork_group_reloads_each_process_and_remembers_only_the_cached_image() {
+    let group = ForkGroupLifecycle::new();
+    assert!(!group.uses_exec_image());
+    for exec in [false, true, true, false] {
+        group.select_image(exec);
+        assert!(!group.has_exec_parent());
+        assert!(!group.take_first_entry());
+        group.publish();
+        assert_eq!(group.has_exec_parent(), exec);
+        assert!(group.take_first_entry());
+        assert!(!group.take_first_entry());
+        assert_eq!(group.has_exec_parent(), exec);
+        group.retire();
+        assert_eq!(group.uses_exec_image(), exec);
+        assert!(!group.has_exec_parent());
+        group.publish();
+        group.retire();
+        assert!(!group.take_first_entry());
+    }
+}

@@ -112,8 +112,8 @@ pub fn assign_device<const S: usize, const D: usize>(
 // Preserve the original handle through launch so stop can return the bank
 // after the scheduler clears every VMCS and scrubs the backing.
 #[derive(Clone, Copy)]
-pub struct BankReservation { pub bank: usize, handle: usize, pub heap: super::guest_memory::HeapBudget }
-impl BankReservation {
+pub struct MemoryBankReservation { pub bank: usize, handle: usize, pub heap: super::guest_memory::HeapBudget }
+impl MemoryBankReservation {
     pub fn reserve<const N: usize>(reservation: &mut Option<Self>, issuer: &mut CapabilityTable<N>, handle: usize) -> Option<()> {
         if reservation.is_some() { return None; }
         let right @ CapabilityRight::MemoryBank(bank) = issuer.get(handle as u64)? else { return None };
@@ -204,11 +204,11 @@ mod tests {
         issuer.install(8, CapabilityRight::MemoryBank(0)).unwrap();
         let (mut first, mut second) = (None, None);
         assert_eq!(issuer.free_bank(), Some(5));
-        BankReservation::reserve(&mut first, &mut issuer, 5).unwrap();
+        MemoryBankReservation::reserve(&mut first, &mut issuer, 5).unwrap();
         assert_eq!(issuer.free_bank(), Some(8));
-        BankReservation::reserve(&mut second, &mut issuer, 8).unwrap();
+        MemoryBankReservation::reserve(&mut second, &mut issuer, 8).unwrap();
         assert_eq!(issuer.free_bank(), None);
-        BankReservation::cancel(&mut first, &mut issuer, 5).unwrap();
+        MemoryBankReservation::cancel(&mut first, &mut issuer, 5).unwrap();
         assert_eq!(issuer.free_bank(), Some(5));
     }
     #[test]
@@ -217,13 +217,13 @@ mod tests {
         let mut issuer = CapabilityTable::<2>::new();
         issuer.install(1, CapabilityRight::MemoryBank(0)).unwrap();
         let mut reservation = None;
-        BankReservation::reserve(&mut reservation, &mut issuer, 1).unwrap();
+        MemoryBankReservation::reserve(&mut reservation, &mut issuer, 1).unwrap();
         let small = HeapBudget::pages(1).unwrap();
         reservation.as_mut().unwrap().heap = small;
-        assert!(BankReservation::cancel(&mut reservation, &mut issuer, 0).is_none());
+        assert!(MemoryBankReservation::cancel(&mut reservation, &mut issuer, 0).is_none());
         assert_eq!(reservation.unwrap().heap, small);
-        BankReservation::cancel(&mut reservation, &mut issuer, 1).unwrap();
-        BankReservation::reserve(&mut reservation, &mut issuer, 1).unwrap();
+        MemoryBankReservation::cancel(&mut reservation, &mut issuer, 1).unwrap();
+        MemoryBankReservation::reserve(&mut reservation, &mut issuer, 1).unwrap();
         assert_eq!(reservation.unwrap().heap, HeapBudget::FULL);
     }
     #[test]
@@ -432,7 +432,7 @@ impl<const N: usize> ContainerTable<N> {
     // Called under the manager lock after every member has quiesced and
     // its capability space was cleared. Only unbound banks are refundable.
     pub fn finish_stop<const H: usize>(&mut self, leader: VmId,
-        owners: &[ContainerMembership; N], banks: &mut [Option<BankReservation>; N],
+        owners: &[ContainerMembership; N], banks: &mut [Option<MemoryBankReservation>; N],
         issuer: &mut CapabilityTable<H>, created: impl Fn(VmId) -> bool) -> Option<()> {
         let state_entry @ ContainerState::Stopping(_) = self.leaders.get_mut(leader.0)? else { return None; };
         let owner = Some(leader);
@@ -442,7 +442,7 @@ impl<const N: usize> ContainerTable<N> {
             if owners[vm].owner() != owner { continue; }
             launched |= created(VmId(vm));
             if let Some(reservation) = *bank {
-                BankReservation::cancel(bank, issuer, reservation.handle)?;
+                MemoryBankReservation::cancel(bank, issuer, reservation.handle)?;
             }
         }
         if launched {
@@ -468,7 +468,7 @@ fn cancelling_before_launch_returns_only_the_groups_reservations() {
     let mut issuer = CapabilityTable::<3>::new();
     for (i, bank) in banks.iter_mut().enumerate() {
         issuer.install(i, CapabilityRight::MemoryBank(i)).unwrap();
-        BankReservation::reserve(bank, &mut issuer, i).unwrap();
+        MemoryBankReservation::reserve(bank, &mut issuer, i).unwrap();
     }
     let token = containers.create(VmId(1), &owners[1]).unwrap();
     assert!(containers.finish_stop(VmId(1), &owners, &mut banks, &mut issuer, |_| false).is_none());

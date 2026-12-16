@@ -95,7 +95,7 @@ pub struct SocketService<'a> {
     manager_exec_exits: u32,
     subprocess_execs: u32,
     fork_generation: u32,
-    fork_vm_generations: [u32; crate::shared_memory_mappings::guest_memory_layout::BANK_FORK_VMS],
+    fork_vm_generations: [u32; crate::shared_memory_mappings::guest_memory_layout::MAX_FORK_VMS_PER_BANK],
     subprocess_generation: u32,
     subprocess_parent: usize,
     stream_bridge: crate::stream_bridge::StreamBridge,
@@ -338,7 +338,7 @@ impl<'a> SocketService<'a> {
             manager_exec_exits: 0,
             subprocess_execs: 0,
             fork_generation: 0,
-            fork_vm_generations: [0; crate::shared_memory_mappings::guest_memory_layout::BANK_FORK_VMS],
+            fork_vm_generations: [0; crate::shared_memory_mappings::guest_memory_layout::MAX_FORK_VMS_PER_BANK],
             subprocess_generation: 0,
             subprocess_parent: 0,
             stream_bridge: crate::stream_bridge::StreamBridge::new(),
@@ -1168,7 +1168,7 @@ impl<'a> SocketService<'a> {
                 // caller's descriptor. Poll releases the connection after its last owner.
                 let unix = !stream_writer && is_local && self.events.private_port(fd).is_none()
                     && (b < 3 || b == LISTENER || STREAM_FDS.contains(&b));
-                let fork_vm = (0..crate::shared_memory_mappings::guest_memory_layout::BANK_FORK_VMS)
+                let fork_vm = (0..crate::shared_memory_mappings::guest_memory_layout::MAX_FORK_VMS_PER_BANK)
                     .any(|w| crate::shared_memory_mappings::guest_memory_layout::fork_vm_table(w) == process);
                 let mut flags = c;
                 let backing = if unix || (pipe && (b < 3

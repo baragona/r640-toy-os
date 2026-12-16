@@ -282,20 +282,20 @@ fn both_socket_directions_use_the_monitor_published_call_page() {
 
 #[test]
 fn reply_binding_rejects_another_process_endpoint_index_in_the_same_bank() {
-    let roles = [ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::StreamWriter)];
+    let roles = [ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::stream_writer())];
     assert!(ComponentKind::Process(ProcessBinding::Application).accepts_reply(0, 0, &roles));
     assert!(!ComponentKind::Process(ProcessBinding::Application).accepts_reply(1, 0, &roles));
-    let stream_writer = ComponentKind::Process(ProcessBinding::StreamWriter).application_endpoint_index().unwrap();
+    let stream_writer = ComponentKind::Process(ProcessBinding::stream_writer()).application_endpoint_index().unwrap();
     assert!(!ComponentKind::Process(ProcessBinding::Application).accepts_reply(stream_writer, stream_writer, &roles));
-    assert!(!ComponentKind::Process(ProcessBinding::StreamWriter).accepts_reply(0, 0, &roles));
-    assert!(ComponentKind::Process(ProcessBinding::StreamWriter).accepts_reply(stream_writer, 0, &roles));
+    assert!(!ComponentKind::Process(ProcessBinding::stream_writer()).accepts_reply(0, 0, &roles));
+    assert!(ComponentKind::Process(ProcessBinding::stream_writer()).accepts_reply(stream_writer, 0, &roles));
 }
 
 #[test]
 fn leased_peer_endpoint_bank_exclude_all_process_leaders() {
     if !PEER_FORK { return; }
     assert!(THREAD_POOL_ENDPOINTS.iter().copied().eq(1..=THREAD_POOL_LIMIT));
-    for leader in core::iter::once(0).chain((0..BANK_FORK_VMS).map(fork_vm_endpoint_index)) {
+    for leader in core::iter::once(0).chain((0..MAX_FORK_VMS_PER_BANK).map(fork_vm_endpoint_index)) {
         assert!(!THREAD_POOL_ENDPOINTS.contains(&leader));
     }
     for endpoint_index in 1..=THREAD_POOL_LIMIT {

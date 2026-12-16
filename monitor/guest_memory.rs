@@ -162,7 +162,7 @@ fn context_count(role: ComponentKind, ram: &GuestRam) -> usize {
     match role {
         ComponentKind::Process(ProcessBinding::Application) => super::guest_memory_layout::APPLICATION_THREADS,
         ComponentKind::Process(ProcessBinding::Peer) => super::guest_memory_layout::PEER_THREAD_CAPACITY,
-        ComponentKind::Process(ProcessBinding::Upstream) => ram.rpc_endpoints().process_layout().map_or(0, |layout| layout.threads),
+        ComponentKind::Process(ProcessBinding::ImageEndpoints(_)) => ram.rpc_endpoints().process_layout().map_or(0, |layout| layout.threads),
         ComponentKind::Process(ProcessBinding::ExecGroup) => super::guest_memory_layout::EXEC_THREADS,
         ComponentKind::Process(ProcessBinding::ForkGroup) => super::guest_memory_layout::CORE_THREADS,
         ComponentKind::Process(ProcessBinding::ForkVm(_)) => super::guest_memory_layout::MAX_THREAD_CONTEXTS,
@@ -197,7 +197,7 @@ const _: () = assert!(launch_packet_limits::INITIAL_STACK_END >= super::guest_me
 const HIGH_BASE: usize = 4 << 20;
 // Passenger can start a fixed ELF whose PT_LOAD crosses the normal shared-mmap
 // window. Its own bank backs those pages exclusively for that executable.
-const BANK_BASE: usize = if super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::CONTAINER_PROCESS { STACK_TOP } else { HIGH_BASE };
+const MEMORY_BANK_BASE: usize = if super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::CONTAINER_PROCESS { STACK_TOP } else { HIGH_BASE };
 const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
@@ -322,13 +322,13 @@ impl FileViews {
 // Reserve multi-process banks through UEFI. Even small banks exceed the
 // EFI image size limit when multiplied by enough workers.
 const FIRMWARE_BANKS: bool = super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::PRIVATE_ETHERNET;
-const STATIC_BANK_BYTES: usize = if FIRMWARE_BANKS { 0 } else { LINUX_END - BANK_BASE };
+const STATIC_BANK_BYTES: usize = if FIRMWARE_BANKS { 0 } else { LINUX_END - MEMORY_BANK_BASE };
 #[cfg(not(test))]
 pub(crate) fn reserve_fork_vm_banks(mut allocate: impl FnMut(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
     if FIRMWARE_BANKS {
         for bank in &BANKS {
-            let bytes = allocate(LINUX_END - BANK_BASE)?;
-            if bytes.len() != LINUX_END - BANK_BASE || bytes.as_ptr() as usize % PAGE != 0 { return None; }
+            let bytes = allocate(LINUX_END - MEMORY_BANK_BASE)?;
+            if bytes.len() != LINUX_END - MEMORY_BANK_BASE || bytes.as_ptr() as usize % PAGE != 0 { return None; }
             bank.8.wait(|backing| if backing.is_some() { None } else { *backing = Some(bytes); Some(()) })?;
         }
     }
@@ -381,7 +381,7 @@ enum PageTransfer<'a> {
 impl PageTransfer<'_> {
     fn apply(self, bank: &mut [AtomicU8], addr: usize) -> Option<()> {
         if addr % PAGE != 0 { return None; }
-        let offset = addr.checked_sub(BANK_BASE)?;
+        let offset = addr.checked_sub(MEMORY_BANK_BASE)?;
         let bytes = bank.get_mut(offset..offset.checked_add(PAGE)?)?;
         match self {
             Self::Read(out) => {
@@ -400,13 +400,13 @@ fn stopped_page_transfer_checks_the_entire_bank_span() {
     let mut bank = [const { AtomicU8::new(0x55) }; 3 * PAGE - 1];
     let mut page = [0; PAGE];
     for (i, b) in page.iter_mut().enumerate() { *b = i as u8; }
-    for bad in [BANK_BASE - PAGE, BANK_BASE + 1, BANK_BASE + 2 * PAGE, usize::MAX & !(PAGE - 1)] {
+    for bad in [MEMORY_BANK_BASE - PAGE, MEMORY_BANK_BASE + 1, MEMORY_BANK_BASE + 2 * PAGE, usize::MAX & !(PAGE - 1)] {
         assert!(PageTransfer::Write(&page).apply(&mut bank, bad).is_none());
     }
     assert!(bank.iter().all(|b| b.load(Relaxed) == 0x55));
-    PageTransfer::Write(&page).apply(&mut bank, BANK_BASE + PAGE).unwrap();
+    PageTransfer::Write(&page).apply(&mut bank, MEMORY_BANK_BASE + PAGE).unwrap();
     let mut copy = [0; PAGE];
-    PageTransfer::Read(&mut copy).apply(&mut bank, BANK_BASE + PAGE).unwrap();
+    PageTransfer::Read(&mut copy).apply(&mut bank, MEMORY_BANK_BASE + PAGE).unwrap();
     assert_eq!(copy, page);
     assert!(bank[..PAGE].iter().chain(&bank[2 * PAGE..]).all(|b| b.load(Relaxed) == 0x55));
 }
@@ -422,7 +422,7 @@ impl LinuxPages {
     // Only for stopped images or unmapped private pages. Validate the
     // entire span before clearing, then publish the PTEs after releasing it.
     fn clear_bytes(&self, start: usize, end: usize) -> Option<()> {
-        let range = start.checked_sub(BANK_BASE)?..end.checked_sub(BANK_BASE)?;
+        let range = start.checked_sub(MEMORY_BANK_BASE)?..end.checked_sub(MEMORY_BANK_BASE)?;
         #[cfg(not(test))]
         if FIRMWARE_BANKS {
             return self.8.wait(|backing| {
@@ -755,7 +755,7 @@ impl GuestRam {
         if (STACK_TOP..HIGH_BASE).contains(&addr) && !self.low_elf() { return None; }
         if addr < STACK_TOP { return self.low_bytes(addr, len).map(f); }
         if addr.checked_add(len)? > self.limit() { return None; }
-        let start = addr.checked_sub(BANK_BASE)?;
+        let start = addr.checked_sub(MEMORY_BANK_BASE)?;
         self.high()?.with_bytes(|bytes| bytes.get(start..start.checked_add(len)?).map(f))
     }
     pub(super) fn low_bytes(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
@@ -796,7 +796,7 @@ impl GuestRam {
         // each VM's own supervisor structures, resource grants and EPT pointers.
         let pages = (LINUX_USER_START..super::guest_memory_layout::BASE).step_by(PAGE)
             .chain((STACK_TOP - LINUX_STACK_BYTES..STACK_TOP).step_by(PAGE))
-            .chain(((if self.low_elf() { BANK_BASE } else { HIGH_BASE })..self.private_end()).step_by(PAGE));
+            .chain(((if self.low_elf() { MEMORY_BANK_BASE } else { HIGH_BASE })..self.private_end()).step_by(PAGE));
         for addr in pages {
             let index = addr / PAGE;
             let flags = self.1[index].load(Relaxed);
@@ -959,7 +959,7 @@ impl GuestRam {
         [self.4.load(Relaxed), floor, free, largest]
     }
     fn low_elf(&self) -> bool {
-        BANK_BASE == STACK_TOP && self.high().is_some_and(|bank| bank.7.load(Relaxed))
+        MEMORY_BANK_BASE == STACK_TOP && self.high().is_some_and(|bank| bank.7.load(Relaxed))
     }
     fn shared(&self) -> Option<&'static shared_mappings::SharedPageMappings> {
         // Only the single-table window competes with a low ET_EXEC segment.
@@ -1392,7 +1392,7 @@ impl ExtendedPageTable {
         let reloadable = super::guest_memory_layout::FORK_GROUP_ENABLED && matches!(role, ComponentKind::Process(ProcessBinding::Application) | ComponentKind::Process(ProcessBinding::ForkVm(_)) | ComponentKind::Process(ProcessBinding::ForkGroup) | ComponentKind::Process(ProcessBinding::ExecGroup))
             || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, ComponentKind::Process(ProcessBinding::ExecGroup) | ComponentKind::Process(ProcessBinding::Peer))
             || super::guest_memory_layout::PEER_FORK && matches!(role, ComponentKind::Process(ProcessBinding::ForkVm(_)))
-            || role == ComponentKind::Process(ProcessBinding::Upstream) && ram.rpc_endpoints().process_layout().is_some_and(|s| s.fork_vms != 0);
+            || matches!(role, ComponentKind::Process(ProcessBinding::ImageEndpoints(_))) && ram.rpc_endpoints().process_layout().is_some_and(|s| s.fork_vms != 0);
         if !reloadable {
             return None;
         }
@@ -1437,7 +1437,7 @@ impl ExtendedPageTable {
         }
         let bank = ram.high();
         if let Some(bank) = bank {
-            bank.clear_bytes(BANK_BASE, end)?;
+            bank.clear_bytes(MEMORY_BANK_BASE, end)?;
             for byte in &bank.1 { byte.store(0, Relaxed); }
             bank.2.store(0, Relaxed);
             bank.7.store(false, Relaxed);
@@ -1465,8 +1465,8 @@ impl ExtendedPageTable {
         if let Some(bank) = ram.high() {
             let mut low = false;
             let private_low_image = matches!(role, ComponentKind::Process(ProcessBinding::ForkVm(_)))
-                || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, ComponentKind::Process(ProcessBinding::Application) | ComponentKind::Process(ProcessBinding::Peer) | ComponentKind::Process(ProcessBinding::Upstream) | ComponentKind::Process(ProcessBinding::ExecGroup));
-            if BANK_BASE == STACK_TOP && private_low_image && u16_at(elf, 16)? == 2 {
+                || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, ComponentKind::Process(ProcessBinding::Application) | ComponentKind::Process(ProcessBinding::Peer) | ComponentKind::Process(ProcessBinding::ImageEndpoints(_)) | ComponentKind::Process(ProcessBinding::ExecGroup));
+            if MEMORY_BANK_BASE == STACK_TOP && private_low_image && u16_at(elf, 16)? == 2 {
                 let ph = usize::try_from(u64_at(elf, 32)?).ok()?;
                 for i in 0..usize::from(u16_at(elf, 56)?) {
                     let h = elf.get(ph.checked_add(i * 56)?..)?.get(..56)?;
@@ -1945,7 +1945,7 @@ mod private_ethernet_tests {
         for dir in [RpcDirection::AuxiliaryRequest, RpcDirection::AuxiliaryResponse] {
             let granted = CLIENT.guest_page(ComponentKind::Service, dir, 0).unwrap();
             assert!(CLIENT.guest_page(ComponentKind::Service, dir, 1).is_none());
-            assert!(!core::ptr::eq(granted, CLIENT.guest_page(ComponentKind::AuxiliaryHandler, dir, 0).unwrap()));
+            assert!(!core::ptr::eq(granted, CLIENT.guest_page(ComponentKind::HttpResponder, dir, 0).unwrap()));
             assert!(!core::ptr::eq(granted, A.guest_page(ComponentKind::Service, dir, 0).unwrap()));
         }
         a.set_listening(true);
@@ -2115,8 +2115,8 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
         assert_eq!(call.bits() & !(PAGE as u64 - 1), control);
         assert_eq!(call.bits() & 7, READ);
     }
-    for role in [ComponentKind::ResourceManager, ComponentKind::RequestHandler, ComponentKind::AuxiliaryHandler, ComponentKind::NicDriver, ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::Peer), ComponentKind::Process(ProcessBinding::Upstream), ComponentKind::Process(ProcessBinding::ForkVm(0)), ComponentKind::Process(ProcessBinding::ForkGroup),
-        ComponentKind::Process(ProcessBinding::ExecGroup), ComponentKind::Process(ProcessBinding::Dedicated(crate::guest_memory_layout::AUXILIARY_ENDPOINT)), ComponentKind::Process(ProcessBinding::Dedicated(crate::guest_memory_layout::RESERVED_EXEC_ENDPOINT)), ComponentKind::Process(ProcessBinding::StreamWriter)] {
+    for role in [ComponentKind::ResourceManager, ComponentKind::UdpPingResponder, ComponentKind::HttpResponder, ComponentKind::NicDriver, ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::Peer), ComponentKind::Process(ProcessBinding::ImageEndpoints(0)), ComponentKind::Process(ProcessBinding::ForkVm(0)), ComponentKind::Process(ProcessBinding::ForkGroup),
+        ComponentKind::Process(ProcessBinding::ExecGroup), ComponentKind::Process(ProcessBinding::SingleEndpoint { index: crate::guest_memory_layout::AUXILIARY_ENDPOINT, closes_stream: false }), ComponentKind::Process(ProcessBinding::SingleEndpoint { index: crate::guest_memory_layout::RESERVED_EXEC_ENDPOINT, closes_stream: false }), ComponentKind::Process(ProcessBinding::stream_writer())] {
         for direction in [RpcDirection::SocketCall, RpcDirection::SocketReturn] {
             for page_index in 0..direction.pages() {
                 assert!(OwnedPage::rpc_page(&CLIENT, role, direction, page_index).is_none());
@@ -2131,17 +2131,17 @@ fn exec_clears_the_addressable_bank_and_reclaim_clears_the_tail() {
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     let end = RAM.limit();
     let mut ept = ExtendedPageTable::new();
-    let last = end - BANK_BASE - 1;
+    let last = end - MEMORY_BANK_BASE - 1;
     HIGH.0[last].store(1, Relaxed);
-    HIGH.0[LINUX_END - BANK_BASE - 1].store(2, Relaxed);
+    HIGH.0[LINUX_END - MEMORY_BANK_BASE - 1].store(2, Relaxed);
     ept.scrub(&RAM, MemoryReset::Exec).unwrap();
     assert_eq!(HIGH.0[last].load(Relaxed), 0);
     if end < LINUX_END {
         assert!(RAM.physical(end).is_none());
-        assert_eq!(HIGH.0[LINUX_END - BANK_BASE - 1].load(Relaxed), 2);
+        assert_eq!(HIGH.0[LINUX_END - MEMORY_BANK_BASE - 1].load(Relaxed), 2);
     }
     ept.reclaim(&RAM, None).unwrap();
-    assert_eq!(HIGH.0[LINUX_END - BANK_BASE - 1].load(Relaxed), 0);
+    assert_eq!(HIGH.0[LINUX_END - MEMORY_BANK_BASE - 1].load(Relaxed), 0);
 }
 
 // Return the length including the terminator so two pathnames can be packed
