@@ -110,7 +110,7 @@ fn high_image_alias_is_inherited_and_closed_by_number() {
     let parent = pool.table(0).unwrap();
     let mut child = pool.table(1).unwrap();
     let source = parent.open(3, false).unwrap();
-    let high = crate::event_loop_descriptors::SOCKET_END + 25;
+    let high = crate::descriptor_layout::SOCKET_END + 25;
     assert_eq!(parent.duplicate_high(source, high, true), Some(high as i64));
     assert_eq!(parent.duplicate_high(source, u64::MAX, true), None);
     pool.inherit(0, 1).unwrap();

@@ -11,7 +11,7 @@ The Dockerfile runs [build_guests.sh](build_guests.sh), which reads its deployme
 
 ## Workspace layers
 
-The root package builds the UEFI monitor. Cargo selects a separate target and linker for each guest. Build the image through the [Dockerfile](../Dockerfile) so each invocation receives its own workload files, layout and CPU settings.
+The default package in [monitor](../monitor/) builds the UEFI monitor. Cargo selects a separate target and linker for each guest. Build the image through the [Dockerfile](../Dockerfile) so each invocation receives its own workload files, layout and CPU settings.
 
 | Layer | Packages | Allowed local dependencies |
 |---|---|---|
@@ -21,4 +21,4 @@ The root package builds the UEFI monitor. Cargo selects a separate target and li
 
 Keep orchestration at the top of each component. Boot code accepts the AP entry point and stack size from its caller. File operations receive a view of socket paths. This lets lower modules work without importing the scheduler or socket dispatcher.
 
-Run `python3 guest_build/test_workspace.py` to check the Cargo dependency direction. Cargo rejects crate cycles. The test also checks literal Rust source includes against the layer rules and scans qualified paths and imports for cycles between production files. It assumes unique file stems within each component and cannot resolve macro-generated references or aliases like the Rust compiler. The host integration harness in [monitor_tests.rs](../monitor/monitor_tests.rs) compiles several components together for tests. The [Loom models](../ipc/loom_models/) use a separate workspace and lockfile.
+Run `python3 guest_build/test_workspace.py` to check the Cargo dependency direction. Cargo rejects crate cycles. The test also checks literal Rust source includes against the layer rules and scans qualified paths and imports for cycles within each package, including test modules and fuzz harnesses. It assumes unique file stems within each component and cannot resolve macro-generated references or aliases like the Rust compiler. The host integration harness in [monitor_tests.rs](../monitor/monitor_tests.rs) compiles several components together for tests. The [Loom models](../ipc/loom_models/) use a separate workspace and lockfile.

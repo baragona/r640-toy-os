@@ -9,15 +9,49 @@
 )]
 #![deny(unsafe_op_in_unsafe_fn, static_mut_refs)]
 
-#[path = "../monitor/boot/cpu_tables_and_registers.rs"]
+#[path = "boot/cpu_tables_and_registers.rs"]
 mod cpu_tables_and_registers;
-#[path = "../monitor/boot/mmio.rs"]
+#[path = "boot/mmio.rs"]
 mod mmio;
-#[path = "../monitor/mod.rs"]
-mod monitor;
-#[path = "../monitor/boot/start_application_processors.rs"]
+#[path = "boot/acpi.rs"]
+mod acpi;
+mod capabilities;
+use toy_abi::resource_manager_calls;
+mod vm_slot_lifecycle;
+mod syscall_exit_profile;
+use toy_ipc::guest_memory_layout;
+mod vmcs_fields;
+#[allow(dead_code)]
+use toy_linux_abi::shim_local_syscalls;
+mod exit_interruption_info;
+mod v8_code_range_reservation;
+mod forwarded_linux_syscalls;
+mod monitor_lock;
+mod guest_memory;
+
+mod exec_arguments;
+mod dma_grant;
+mod workload_package;
+mod i350_mmio_grant;
+use toy_abi::nic_driver_calls;
+#[path = "boot/pcie.rs"]
+mod pcie;
+use toy_abi::topology::CORES;
+#[path = "boot/pci_configuration.rs"]
+mod pci_configuration;
+mod core_rendezvous;
+mod run_queue;
+use toy_ipc::service_request_encoding;
+mod worker_threads;
+mod virtual_tsc;
+mod vmx;
+mod vtd_iommu;
+
+mod scheduler;
+mod serial_progress_log;
+#[path = "boot/start_application_processors.rs"]
 mod start_application_processors;
-#[path = "../monitor/boot/tsc_ticks.rs"]
+#[path = "boot/tsc_ticks.rs"]
 mod tsc_ticks;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -59,7 +93,7 @@ impl Tables {
     }
 }
 
-const MAP_WORDS: usize = monitor::CORE_STACK_BYTES / size_of::<AtomicU32>();
+const MAP_WORDS: usize = scheduler::CORE_STACK_BYTES / size_of::<AtomicU32>();
 #[repr(align(16))]
 struct MemoryMap {
     words: [AtomicU32; MAP_WORDS],
@@ -116,7 +150,7 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
             return Status::UNSUPPORTED;
         }
     }
-    if monitor::reserve_guest_memory(|len| {
+    if scheduler::reserve_guest_memory(|len| {
         use uefi_raw::table::boot::{AllocateType, MemoryType};
         const PAGE: usize = 4096;
         let mut address = (1u64 << 39) - 1;
@@ -223,7 +257,7 @@ impl Boot<'_> {
         }
         let words = MAP.words.get(..size / 4).ok_or(Status::UNSUPPORTED)?;
         // SAFETY: the validated live firmware map and system table belong to this boot token.
-        unsafe { monitor::pci_configuration::discover(self.system, words, stride / 4) }
+        unsafe { pci_configuration::discover(self.system, words, stride / 4) }
             .ok_or(Status::UNSUPPORTED)?;
         Ok(key)
     }
@@ -247,10 +281,10 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 #[no_mangle]
 extern "win64" fn kernel() -> ! {
     cpu_tables_and_registers::initialize_idt();
-    monitor::run()
+    scheduler::run()
 }
 
 extern "win64" fn ap_entry(index: usize) -> ! {
     start_application_processors::initialize_ap(index);
-    monitor::ap(index)
+    scheduler::ap(index)
 }

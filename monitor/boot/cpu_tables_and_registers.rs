@@ -40,8 +40,8 @@ const fn initial_gdt() -> [AtomicU64; 5] {
 }
 pub(crate) static GDT: [AtomicU64; 5] = initial_gdt();
 // GDTR retains a pointer after LGDT returns. Each AP owns a permanent table.
-pub(crate) static AP_GDTS: [[AtomicU64; 5]; crate::monitor::CORES - 1] =
-    [const { initial_gdt() }; crate::monitor::CORES - 1];
+pub(crate) static AP_GDTS: [[AtomicU64; 5]; toy_abi::topology::CORES - 1] =
+    [const { initial_gdt() }; toy_abi::topology::CORES - 1];
 /// # Safety
 /// Boot services must have exited, TABLES must be initialized, and the
 /// firmware memory map must be retired so the BSP can reuse it as its stack.

@@ -3,6 +3,14 @@
 #![forbid(unsafe_code)]
 use super::*;
 
+struct NoSocketPaths;
+
+impl SocketPaths for NoSocketPaths {
+    fn named_paths(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        core::iter::empty()
+    }
+}
+
 #[test]
 fn packaged_stat_preserves_the_linux_record_layout() {
     let files = Files::new();
@@ -276,7 +284,7 @@ fn service_restart_restores_the_image_working_directory() {
 #[test]
 fn removed_child_cwd_cannot_follow_reused_directory_slot() {
     let mut files = Files::new();
-    let events = crate::event_loop_descriptors::Events::new();
+    let events = NoSocketPaths;
     let path = b"/tmp/project";
     assert_eq!(files.mkdir(path, 0o700), 0);
     assert_eq!(files.change_directory(path), 0);
@@ -585,7 +593,7 @@ fn writable_root_lists_immediate_children_and_resumes_from_cookie() {
 fn replacing_a_file_preserves_both_open_inodes() {
     if TEMP_FILES == 0 { return; }
     let mut files = Files::new();
-    let events = crate::event_loop_descriptors::Events::new();
+    let events = NoSocketPaths;
     let cwd = u64::from(AT_FDCWD);
     let src = files.create_temp(cwd, b"/tmp/src", 0x42, 0o600).unwrap() as u64;
     let dst = files.create_temp(cwd, b"/tmp/dst", 0x42, 0o600).unwrap() as u64;
@@ -605,7 +613,7 @@ fn replacing_a_file_preserves_both_open_inodes() {
 #[test]
 fn trailing_slashes_do_not_leak_directory_slots() {
     let mut files = Files::new();
-    let events = crate::event_loop_descriptors::Events::new();
+    let events = NoSocketPaths;
     for _ in 0..=TEMP_DIRS {
         assert_eq!(files.mkdir(b"/tmp/.cache", 0o700), 0);
         assert_eq!(files.mkdir(b"/tmp/.cache/sub", 0o700), 0);
@@ -619,7 +627,7 @@ fn trailing_slashes_do_not_leak_directory_slots() {
 #[test]
 fn writable_directory_lookup_tracks_roots_children_and_removal() {
     let mut files = Files::new();
-    let events = crate::event_loop_descriptors::Events::new();
+    let events = NoSocketPaths;
     if let Some(root) = extra_mount() {
         assert_eq!(files.temporary_directory_index(root), Some(0));
     }
@@ -636,7 +644,7 @@ fn writable_directory_lookup_tracks_roots_children_and_removal() {
 fn mounted_cache_directories_are_bounded_and_reusable() {
     if extra_mount().is_none() { return; }
     let mut files = Files::new();
-    let events = crate::event_loop_descriptors::Events::new();
+    let events = NoSocketPaths;
     // The mount point itself occupies the first directory slot.
     let limit = option_env!("CONTAINER_TMPFS_DIRS").filter(|s| !s.is_empty())
         .map_or(MOUNTED_FILES / 2, |s| s.parse::<usize>().unwrap());
@@ -669,7 +677,7 @@ fn configured_mount_keeps_its_own_directory_entries() {
         assert_eq!(value[0], expected);
         assert_eq!(files.close(fd), 0);
     }
-    let events = crate::event_loop_descriptors::Events::new();
+    let events = NoSocketPaths;
     let cross = [nested.as_slice(), b"/record\0/tmp/record\0"].concat();
     assert_eq!(files.rename(&cross, &events), -18);
     let fd = files.open(cwd, root, 0x10000) as u64;

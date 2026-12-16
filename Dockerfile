@@ -10,7 +10,6 @@ RUN rustup component add clippy && rustup target add x86_64-unknown-uefi x86_64-
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY abi ./abi
-COPY src ./src
 COPY workloads ./workloads
 COPY linux_shim ./linux_shim
 COPY linux_abi ./linux_abi

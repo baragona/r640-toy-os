@@ -45,29 +45,22 @@ class WorkspaceLayers(unittest.TestCase):
             self.assertIn(owner, {package, *self.allowed_dependencies(package)}, (path, target))
 
     def test_module_references_are_acyclic(self):
-        # Source convention: each production module has a unique file stem.
+        # Source convention: each module has a unique file stem.
         # Scan qualified paths and grouped imports across all runtime roles.
         for package in self.packages:
             with self.subTest(package=package.name):
-                dirs = [package] if package != self.root else [package / "src", package / "monitor"]
                 modules = {}
-                for folder in dirs:
-                    for path in folder.rglob("*.rs"):
-                        if {"tests", "loom_models", "target"} & set(path.relative_to(folder).parts):
-                            continue
-                        if path.stem.endswith(("_tests", "_fuzz")):
-                            continue
-                        self.assertNotIn(path.stem, modules, path)
-                        modules[path.stem] = path
+                for path in package.rglob("*.rs"):
+                    if {"loom_models", "target"} & set(path.relative_to(package).parts):
+                        continue
+                    self.assertNotIn(path.stem, modules, path)
+                    modules[path.stem] = path
                 graph = TopologicalSorter()
                 for path in list(modules.values()):
-                    self.check_source_paths(package, path, path.read_text(), modules)
+                    if not path.stem.endswith(("_tests", "_fuzz")) and "tests" not in path.relative_to(package).parts:
+                        self.check_source_paths(package, path, path.read_text(), modules)
                 for name, path in modules.items():
                     source = re.sub(r"//[^\n]*", "", path.read_text())
-                    source = re.sub(
-                        r"#\[(?:test|cfg\(test\))\]\s*(?:#\[[^\]]*\]\s*)*"
-                        r"(?:mod|fn)\b[^{};]*(?:;|\{.*?^})", "", source, flags=re.S | re.M,
-                    )
                     refs = set(re.findall(r"\b(\w+)::", source))
                     for imports in re.findall(r"\buse\s+([^;]+);", source):
                         refs.update(re.findall(r"\b\w+\b", imports))
@@ -83,7 +76,7 @@ class WorkspaceLayers(unittest.TestCase):
 
     def test_local_dependencies_only_point_down(self):
         root, packages = self.root, self.packages
-        self.assertTrue(self.allowed_dependencies(root) <= packages.keys())
+        self.assertTrue({root / "monitor", *self.allowed_dependencies(root)} <= packages.keys())
         for path, package in packages.items():
             allowed = self.allowed_dependencies(path)
             for dep in package["dependencies"]:

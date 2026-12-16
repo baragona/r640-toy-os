@@ -1,0 +1,19 @@
+[package]
+name = "toy"
+version = "0.3.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+[dependencies]
+toy-ipc = { path = "../ipc" }
+toy-linux-abi = { path = "../linux_abi" }
+toy-abi = { path = "../abi" }
+uefi-raw = "=0.13.0"
+
+[[bin]]
+name = "toy"
+path = "main.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

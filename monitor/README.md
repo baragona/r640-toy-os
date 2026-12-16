@@ -16,7 +16,7 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [guest_memory.rs](guest_memory.rs) — guest RAM, EPT, guest page tables, mailboxes and checked copies.
 - [helper_thread_pool.rs](helper_thread_pool.rs) — allocator for helper vCPUs and their RPC endpoints.
 - [i350_mmio_grant.rs](i350_mmio_grant.rs) — monitor-side I350 queue register programming.
-- [mod.rs](mod.rs) — monitor crate root and module list.
+- [main.rs](main.rs) — monitor crate root and module list.
 - [monitor_lock.rs](monitor_lock.rs) — closure-based spin lock for monitor-global state.
 - [monitor_tests.rs](monitor_tests.rs) — host test harness (`rustc --test`).
 - [nic_driver_calls.rs](../abi/nic_driver_calls.rs) — CPUID hypercall ABI for the NIC driver VM.

@@ -37,7 +37,7 @@ pub fn enabled() -> bool {
 static LAUNCH_STACK: AtomicU64 = AtomicU64::new(0);
 static LAUNCH_INDEX: AtomicU64 = AtomicU64::new(0);
 static LOW: AtomicU64 = AtomicU64::new(0);
-use crate::monitor::CORES;
+use toy_abi::topology::CORES;
 static IDS: [AtomicU32; CORES] = [const { AtomicU32::new(u32::MAX) }; CORES];
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
 pub fn current_index() -> Option<usize> {

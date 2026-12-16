@@ -95,7 +95,7 @@ mod config {
     use super::*;
     // CF8 is a shared selector. Hold the lock across each transaction, including
     // the complete probe and restore while memory decoding is disabled.
-    static PORTS: crate::monitor::monitor_lock::Lock<Ports> = crate::monitor::monitor_lock::Lock::new(Ports);
+    static PORTS: crate::monitor_lock::Lock<Ports> = crate::monitor_lock::Lock::new(Ports);
     struct Ports;
     enum ConfigWrite {
         ProbeBar0,
