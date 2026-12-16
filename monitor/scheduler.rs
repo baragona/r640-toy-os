@@ -159,11 +159,7 @@ pub(crate) fn reserve_guest_memory(mut allocate: impl FnMut(usize) -> Option<&'s
     guest_memory::reserve_worker_banks(&mut allocate)?;
     for (role, ram) in ROLES.iter().zip(&RAM) {
         if *role != Role::Kernel { continue; }
-        let (_, quota) = ram.mailboxes().storage_budget();
-        if let Some(mib) = quota.filter(|s| !s.is_empty()) {
-            ram.reserve_storage(mib, &mut allocate)?;
-            ram.publish_file_data()?;
-        }
+        ram.reserve_service_memory(&mut allocate)?;
     }
     Some(())
 }

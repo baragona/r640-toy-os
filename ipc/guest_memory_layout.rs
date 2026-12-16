@@ -138,7 +138,7 @@ pub const fn tmpfs_slots(value: Option<&str>) -> usize {
     count
 }
 
-// With a mounted tmpfs, reserve a service-only stack before its file blocks.
+// Each large service has a private stack, followed by any tmpfs blocks.
 // The unmapped gap below the grant guards against downward stack growth.
 // Large metadata arrays also have temporary copies during service startup.
 // The expanded file/path budgets can put the initial frame above 1 MiB.

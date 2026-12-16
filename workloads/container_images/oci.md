@@ -85,6 +85,7 @@ slots, including the mount point. `WORKLOAD_TMPFS_PATH_BYTES` reserves 112 to
 of that setting and 192 bytes. Longer paths increase metadata storage even for
 unused slots. Requesting more than 192 base slots or more than 112 path bytes
 raises the shared service stack size setting from 1 MiB to 2 MiB per service VM.
+Each large service gets a private guarded stack even without a mounted filesystem.
 Set the separate data quota with `WORKLOAD_TMPFS_MIB`.
 
 This is build-time import. The guest sees a read-only package with flattened

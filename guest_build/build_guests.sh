@@ -30,7 +30,7 @@ fi
 mkdir -p "$out"
 rustc --edition=2021 guest_build/print_guest_memory_layout.rs -o "$out/mailbox-layout"
 layout=$("$out/mailbox-layout")
-read -r ipc_base endpoints report_base large_stack library_base dma_base min_stack index_base service_stack <<EOF
+read -r ipc_base endpoints report_base large_stack library_base dma_base index_base service_stack <<EOF
 $layout
 EOF
 rm "$out/mailbox-layout"
@@ -166,13 +166,13 @@ PYNET
     fi
     storage_bytes=0
     stack_bytes=0
+    if [ "$role" = kernel ]; then stack_bytes=$service_stack; fi
     if [ -n "$mib" ]; then
         test -n "$mount"
         case "$mib" in 0*|*[!0-9]*) exit 1 ;; esac
         test "$mib" -le 1500
         export CONTAINER_TMPFS_MIB=$mib
         # One 4 KiB payload and two x86-64 index words per block.
-        stack_bytes=$service_stack
         storage_bytes=$((mib * 256 * 4112))
     fi
     if [ -n "$mount" ]; then
@@ -197,9 +197,8 @@ PYMOUNT
     library_limit=0x100000
     if [ "$role" = kernel ] && { [ "${LINUX_MODE:-}" = container ] || [ -n "${PEER_IMAGE_FILES:-}" ] || [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; }; then
         if [ "$large_stack" = 1 ]; then
-            # A mounted service already has a high stack. Keep the guard in both layouts.
+            # Reserve a guard below the service entry point.
             library_limit=$((0x100000 - 4096))
-            if [ "$stack_bytes" = 0 ]; then library_limit=$((library_limit - min_stack)); fi
         fi
         echo '*(.rodata .rodata.*)' > "$out/early_rodata.ld"
     else

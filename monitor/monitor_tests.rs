@@ -177,14 +177,6 @@ fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
     }
 }
 
-fn service_stack_base(ept: &Ept) -> usize {
-    let mut guard = guest_memory_layout::KERNEL_LIBRARY_BASE;
-    while guard < ENTRY && ept.permissions(guard) == 1 { guard += PAGE; }
-    assert_eq!(ept.permissions(guard), 0);
-    assert!(guard + PAGE <= ENTRY - guest_memory_layout::MIN_KERNEL_STACK_BYTES);
-    guard + PAGE
-}
-
 #[test]
 fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
     static RAM: Ram = Ram::new();
@@ -197,16 +189,16 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
     assert_eq!(ept.permissions(sp), 3);
     assert_eq!(ept.permissions(resource_manager_calls::PAGE_WINDOW), 0);
     assert_eq!(ept.permissions(guest_memory_layout::KERNEL_LIBRARY_BASE - PAGE), 0);
-    let mounted = provisioned_storage(option_env!("WORKLOAD_TMPFS_MIB")).is_some();
-    if mounted || guest_memory_layout::LARGE_KERNEL_STACK {
+    if guest_memory_layout::LARGE_KERNEL_STACK {
         assert!(guest_memory_layout::SERVICE_STACK_BYTES >= guest_memory_layout::MIN_KERNEL_STACK_BYTES);
         let high = 4 << 20;
-        if mounted {
-            assert_eq!(sp + 8, high + guest_memory_layout::SERVICE_STACK_BYTES);
-            assert_eq!(ept.permissions(high - PAGE), 0);
-            for page in (high..sp).step_by(PAGE) { assert_eq!(ept.permissions(page), 3); }
-        } else {
-            assert_eq!(sp + 8, ENTRY);
+        assert_eq!(sp + 8, high + guest_memory_layout::SERVICE_STACK_BYTES);
+        assert_eq!(ept.permissions(high - PAGE), 0);
+        assert_eq!(ept.permissions(ENTRY - PAGE), 0);
+        for page in (high..sp).step_by(PAGE) { assert_eq!(ept.permissions(page), 3); }
+        if provisioned_storage(option_env!("WORKLOAD_TMPFS_MIB")).is_none() {
+            assert_eq!(ept.permissions(sp + 8), 0);
+            assert!(!RAM.write(sp + 8, &[1]));
         }
         let index = guest_memory_layout::KERNEL_INDEX_BASE;
         for slot in 0..resource_manager_calls::PAGE_SLOTS {
@@ -228,15 +220,6 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
         for page in (end..STACK_TOP).step_by(PAGE) {
             assert_eq!(ept.permissions(page), 0);
         }
-        if mounted { assert_eq!(ept.permissions(ENTRY - PAGE), 0); return; }
-        let base = service_stack_base(&ept);
-        for page in (base..ENTRY).step_by(PAGE) {
-            assert_eq!(ept.permissions(page), 3);
-            let mut pte = [0; 8];
-            assert!(RAM.read(guest_memory::guest_pte_address(page), &mut pte));
-            assert_eq!(u64::from_le_bytes(pte) & 7, 7);
-        }
-        assert_eq!(ept.permissions(base - PAGE), 0);
     }
 }
 
@@ -249,13 +232,24 @@ fn elf_headers(elf: &[u8]) -> impl Iterator<Item=&[u8]> {
 }
 
 #[test]
+fn large_service_requires_its_stack_segment() {
+    if !guest_memory_layout::LARGE_KERNEL_STACK { return; }
+    static RAM: Ram = Ram::new();
+    reserve_service_storage(&RAM);
+    let mut elf = include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).to_vec();
+    let index = elf_headers(&elf).position(|h| elf_word(h, 16) == 4 << 20).unwrap();
+    let header = elf_word(&elf, 32) + index * 56;
+    elf[header..header + 4].fill(0); // PT_NULL omits the stack grant.
+    assert!(Ept::new().init(&RAM, guest_memory_layout::Role::Kernel, &elf).is_none());
+}
+
+#[test]
 fn kernel_library_stops_at_the_guard_for_its_stack_layout() {
     if !guest_memory_layout::LARGE_KERNEL_STACK { return; }
     static RAM: Ram = Ram::new();
     reserve_service_storage(&RAM);
     let role = guest_memory_layout::Role::Kernel;
-    let high_stack = RAM.start(role).1 >= (4 << 20);
-    let guard = ENTRY - PAGE - if high_stack { 0 } else { guest_memory_layout::MIN_KERNEL_STACK_BYTES };
+    let guard = ENTRY - PAGE;
     let mut elf = include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).to_vec();
     let base = guest_memory_layout::KERNEL_LIBRARY_BASE;
     let index = elf_headers(&elf).position(|h| elf_word(h, 16) == base).unwrap();
@@ -405,9 +399,6 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         for pointer in [0x1000, 0x2000, 0x3000] {
             assert_eq!(entry(pointer) & 5, 5);
         }
-        let stack_base = if role == guest_memory_layout::Role::Kernel && guest_memory_layout::LARGE_KERNEL_STACK {
-            if RAM[i].start(role).1 >= (4 << 20) { ENTRY } else { service_stack_base(&ept) }
-        } else { ENTRY };
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_eq!(
                 entry(guest_memory::guest_pte_address(addr)) & 4 != 0,
@@ -418,7 +409,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                             || ept.permissions(addr) & 1 != 0)))
                     || (role == guest_memory_layout::Role::Kernel
                         && addr >= guest_memory_layout::KERNEL_LIBRARY_BASE
-                        && (ept.permissions(addr) == 1 || (stack_base..ENTRY).contains(&addr))),
+                        && ept.permissions(addr) == 1),
                 "user PTE for image {i} at {addr:#x}"
             );
         }
@@ -1255,14 +1246,11 @@ fn provisioned_storage(quota: Option<&str>) -> Option<(usize, usize)> {
 }
 
 fn reserve_service_storage(ram: &Ram) {
-    let (_, quota) = ram.mailboxes().storage_budget();
-    if let Some(quota) = quota.filter(|q| !q.is_empty()) {
-        ram.reserve_storage(quota, |size| {
-            let bytes = Box::leak((0..size+PAGE).map(|_| core::sync::atomic::AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
-            let start = bytes.as_ptr().align_offset(PAGE);
-            bytes.get_mut(start..start+size)
-        }).unwrap();
-    }
+    ram.reserve_service_memory(|size| {
+        let bytes = Box::leak((0..size+PAGE).map(|_| core::sync::atomic::AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
+        let start = bytes.as_ptr().align_offset(PAGE);
+        bytes.get_mut(start..start+size)
+    }).unwrap();
 }
 
 // Both service images use the same linker layout. Each must receive its own
@@ -1351,6 +1339,12 @@ fn peer_kernel_writable_segments_have_private_backing() {
             && !(guest_memory_layout::BASE..=guest_memory_layout::TEST_REPORT).contains(&page) {
             assert_ne!(MAIN.physical(page).unwrap(), PEER.physical(page).unwrap());
         }
+    }
+    let high = 4 << 20;
+    for page in (high..high + guest_memory_layout::SERVICE_STACK_BYTES).step_by(PAGE) {
+        assert_eq!(tables[0].permissions(page), 3);
+        assert_eq!(tables[1].permissions(page), 3);
+        assert_ne!(MAIN.physical(page).unwrap(), PEER.physical(page).unwrap());
     }
     assert!(MAIN.write(starts[0], b"main"));
     assert!(PEER.write(starts[1], b"peer"));
@@ -1891,7 +1885,12 @@ fn check_private_service_grants(primary_and_peer: &[Ept; 2]) {
         reserve_service_storage(ram);
         ept.init(ram, Role::Kernel, image).expect("additional service ELF load");
         if core::ptr::eq(ram, &KERNELS[0]) {
-            assert_eq!(ept.permissions(4 << 20), 0);
+            let end = (4 << 20) + guest_memory_layout::SERVICE_STACK_BYTES;
+            assert_eq!(ept.permissions(end), 0);
+            if guest_memory_layout::LARGE_KERNEL_STACK {
+                assert_eq!(ram.start(Role::Kernel).1 as usize + 8, end);
+                assert_eq!(ept.permissions(end - 1), 3);
+            }
         } else if guest_memory_layout::LOOPBACK_SERVICE {
             if let Some(mib) = option_env!("LOOPBACK_TMPFS_MIB").filter(|v| !v.is_empty()) {
                 let end = (4 << 20) + guest_memory_layout::SERVICE_STACK_BYTES + mib.parse::<usize>().unwrap() * 256 * 4112;
@@ -1943,7 +1942,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     static OTHER: MailboxBank = MailboxBank::new();
     static FOREIGN: Ram = Ram::with_test_bank(&HIGH, peer::FILES, &OTHER);
     let storage_mib = (guest_memory_layout::FILE_PAGES / 256 + 1).max(4);
-    SERVICE.reserve_storage(&storage_mib.to_string(), |size| {
+    SERVICE.reserve_storage(Some(&storage_mib.to_string()), |size| {
         let data = Box::leak((0..size+PAGE).map(|_| AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
         let start = data.as_ptr().align_offset(PAGE);
         data.get_mut(start..start+size)
