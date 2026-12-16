@@ -1,22 +1,68 @@
 # R640 toy OS
 
-A diskless Dell PowerEdge R640 boots this Rust microhypervisor over UEFI PXE. One EFI image contains the monitor, guest services, and a workload. Programs that run on hardware include CPython, Node.js, SQLite, and Dropbear.
+Can a small Rust microhypervisor and isolated services replace a conventional Linux container host while running existing cloud applications unchanged? That host stack is the Linux kernel, an init system such as systemd, and a container runtime. The aim is a system small enough to understand and audit, with hardware isolation by default. Drivers and services run as sandboxed, restartable VMs, as in a microkernel. A secondary hypothesis is that direct IPC and fewer mode switches can eventually make this smaller stack faster per operation than Linux, as well as safer.
 
-The [resource manager](guests/resource_manager.rs) assigns resources. The [monitor](monitor/) checks those grants, schedules vCPUs, isolates guest memory with EPT, and confines Intel I350 DMA with VT-d. The [NIC driver](guests/i350_driver.rs) and [network and file service](guests/kernel_service.rs) run in sibling VMs and communicate through [shared mailboxes](ipc/mailboxes.rs).
+## What works today
 
-Applications run at guest ring 3. The [Linux compatibility shim](linux_compat/shim_entry.S) runs at guest ring 0 during startup and selected syscalls. Both compile the same [dispatch table](linux_compat/syscall_table.rs). [LSTAR entry](diagnostics/syscall_exits.md#local-entry) requires SMEP and SMAP. The shim handles local calls directly and forwards the rest to the monitor. The shim trusts monitor-installed page tables and per-thread stacks. EPT still limits each container’s memory. The monitor currently owns process page tables and traps CR3 changes. [The migration plan](diagnostics/syscall_exits.md#process-boundary) moves both into the container shim. Each ordinary fork still uses a separate worker VM with its own EPT. Programs see one identity. File modes and umask preserve metadata for tools such as shells, while VM grants and mount boundaries control access.
+Diskless Dell PowerEdge R640 servers boot over UEFI PXE. The build bundles the monitor, services and workload into one EFI image. CPython, Node.js, SQLite and Dropbear have run on real hardware. Use [Linux/amd64 OCI images](workloads/container_images/oci.md) for new workloads. The default demo is a [static HTTP server](workloads/musl_http_server/) on port 8080.
 
-Use [Linux/amd64 OCI images](workloads/container_images/oci.md) for new containers and application VMs. The build packages their files and launch settings into the EFI. The default demo is a [static HTTP server](workloads/musl_http_server/) on port 8080.
+The [resource manager](guests/resource_manager.rs) assigns resources. The [monitor](monitor/) enforces grants, schedules vCPUs, isolates memory with EPT and confines Intel I350 DMA with VT-d. The [NIC driver](guests/i350_driver.rs) and [network and file service](guests/kernel_service.rs) run in sibling VMs and communicate through [shared mailboxes](ipc/mailboxes.rs).
 
-## Design goal — independent forward progress
+Applications run at guest ring 3. A [ring-0 shim](linux_compat/shim_entry.S) handles selected syscalls locally and forwards others to the monitor. They share a [dispatch table](linux_compat/syscall_table.rs). [LSTAR entry](diagnostics/syscall_exits.md#local-entry) requires SMEP and SMAP. The monitor installs page tables and per-thread stacks, traps CR3 changes and uses a worker VM for each ordinary fork.
 
-A slow or stalled peer should block only the work that depends on it. If one client stops reading, the service should still answer other clients, accept incoming data, and release resources.
+The firmware, PXE path, monitor, resource manager and shared kernel service are trusted. Shared-cache and timing side channels remain.
 
-Give each resource one owner and each runnable endpoint a fair turn. Reserve reply space before accepting work. Never wait for a peer while holding a lock or the only thread that can unblock it. Treat wakeups as hints and use [published queue state](ipc/README.md#progress-under-backpressure) to decide when work can resume.
+## Design goals
+
+### Threat model
+
+- **Container workloads are hostile.** Containers may read or write only resources explicitly granted to them. Use resource budgets to bound interference between containers on shared hardware. No container may escalate to the monitor, a driver, a service or the control plane.
+- **Services are not trusted and not shared globally.** The network and file service is trusted and shared by all containers today. The goal is to stop trusting it and to stop sharing it. Each container, or a small set of containers, gets its own service instance, and a compromised service affects only the containers it serves.
+- **Isolate the control plane.** A container must not be able to reach or influence the container management API unless it has been granted access.
+- **Side channels are a lower priority.** Shared-cache and timing channels may leak data, which matters most for cryptography. They must not allow privilege escalation. Avoid relying on in-guest secrets for isolation.
+
+### Native containers
+
+- **Boot once.** Load, start, replace and destroy OCI workloads at runtime without rebuilding the monitor or rebooting. Each container owns its memory and CPU budget, storage and network identity. Reclaim all grants and resources on teardown.
+- **Familiar control plane.** Manage containers through an interface compatible with most of the Docker CLI or the Docker Engine socket, whichever is simpler. Kubernetes is out of scope for now.
+- **Scale with resources.** Available capacity and explicit budgets should determine how many containers, VMs, processes, threads, connections and open files can coexist. Keep image dependencies, topology, startup order and sizing in the workload. Give no special meaning to an application name or slot number.
+- **Implement just enough Unix.** Add Linux ABI behavior when real programs need it. Present one identity and preserve mode metadata for compatibility. Enforce access through capabilities, mount boundaries and hardware grants. Leave out Unix account and group management.
+
+### Isolation and communication
+
+- **Keep the monitor small.** Retain EPT, DMA isolation, physical grants, revocation and vCPU lifecycle. [Move process page tables, CR3 switching, fork and mmap into each container’s shim](diagnostics/syscall_exits.md#process-boundary). Processes in one container share the fate of that shim. Isolate containers, drivers and services from one another.
+- **Communicate directly.** Use [lanes](ipc/lane.rs), [regions](ipc/region.rs) and doorbells for pairs and groups. Share buffering and notification code across pipes, RPC, sockets and NIC queues. Local socket traffic should travel over memory streams. Use the TCP stack for external traffic.
+- **Give shared state one writer.** Each producer owns its lane and each reader owns its cursor. Snapshot peer indices, check bounds and copy bytes before parsing. Peer data cannot confer a grant or supply a trusted pointer. Withdraw mappings before reusing pages.
+
+### Independent forward progress
+
+A slow or stalled peer should block only the work that depends on it. If one client stops reading, the service should still answer other clients, accept incoming data and release resources.
+
+- Give runnable endpoints fair turns. Reserve reply space before accepting work. Never wait for a peer while holding a lock or the only thread that can unblock it.
+- For independent workloads, aim for near-linear throughput scaling across cores and sockets until a shared resource saturates. Data paths should take no global locks. No monitor, service or scheduler structure should become something every core must pass through. Schedule per core and send wakeups between cores as messages.
+- Waking a peer on another core should not require a VM exit on either side. Use polled cursors or posted interrupts.
+- Keep frequent operations local to a core or endpoint. Shard busy services. Centralize resource allocation where useful and keep intermediaries off steady-state paths whenever peers can communicate directly.
+- Treat wakeups as hints. Recheck [published queue state](ipc/README.md#progress-under-backpressure) before sleeping. Idle workloads should consume negligible CPU.
+- Contain failures to the failed component and its dependents. Allow applications, containers, drivers and services to restart independently.
+
+### Engineering
+
+- **Prove compatibility.** Run unchanged application images and test suites, including multi-container workloads. Compare discovered test IDs, passes, failures and skips against Linux.
+- **Measure the cost.** Prefer a user-space read, then a shim call, then a lane to the responsible service. Exit to the monitor only when necessary. Set [exit budgets](diagnostics/syscall_exits.md) from steady-state measurements. Measure whether direct IPC and fewer mode switches lower the cost per operation compared with Linux on the same hardware.
+- **Widen hardware support gradually.** Start with the Dell R640. Later targets are other bare-metal x86-64 servers, then cloud VMs, and possibly arm64. Keep architecture-specific and device-specific code isolated.
+- **Reuse existing drivers.** We chose GPL-2.0-only for compatibility with Linux. Port drivers from Linux and the BSDs, adapting them to isolated driver VMs or rewriting them in Rust as needed. Check each file’s license for compatibility and preserve upstream attribution and required notices, including in Rust ports.
+- **Work toward proofs.** Formally verify selected components once the guarantees they must provide have been defined.
+- **Design for review.** Use safe Rust wherever possible. Keep one canonical execution model, share implementations where isolation permits and delete obsolete paths. Favor descriptive filenames, logical directories and few dependencies. Make concurrency rules simple enough to explain, then test them with Loom and fuzzing. Document current limitations alongside goals.
+
+### Not yet goals
+
+- **Persistent storage.** Consider this once the rest of the system is robust. Today storage is diskless tmpfs.
+- **Full observability tooling.** Keep basic diagnostics for development. Expand logging, metrics and debugging tools only when real workloads need them.
+- **Kubernetes integration and Unix account management.**
 
 ## Build and boot
 
-Choose an unused LAN address and pass it as hexadecimal IPv4 (example: `192.0.2.10` → `0xc000020a`).
+PXE is convenient for the current diskless hardware. Choose an unused LAN address and pass it as hexadecimal IPv4 (`192.0.2.10` → `0xc000020a`).
 
 ```sh
 docker buildx build --build-arg TOY_IPV4=0xc000020a --output type=local,dest=out .
@@ -28,4 +74,4 @@ The build runs the host tests and exports `out/toy.efi`. Serve it over PXE to th
 python3 diagnostics/network_smoke.py SERVER_IP
 ```
 
-The firmware, PXE path, monitor, resource manager, and shared kernel service are trusted. Shared-cache and timing side channels remain. [GPL-2.0-only](LICENSE)
+[GPL-2.0-only](LICENSE)
