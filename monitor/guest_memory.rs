@@ -17,7 +17,10 @@ use sparse_pages::Sparse;
 use page_entries::{AtomicLeaf, EptDirectory, EptLeaf, GuestPage, OwnedPage, Perms};
 
 pub mod workload { include!(env!("WORKLOAD_FILES")); }
-pub use super::dma_grant::{Table, PAGE};
+mod command_line;
+pub(super) use command_line::CommandLine;
+mod page_table;
+pub use page_table::{Table, PAGE};
 pub const ENTRY: usize = 0x10_0000;
 use super::guest_memory_layout::{Direction, Page as Mailbox, MAILBOX_COUNT};
 use super::guest_memory_layout::local_stream::Endpoints;
@@ -31,7 +34,7 @@ impl EthernetPair {
 pub enum EthernetEnd { First, Second }
 const COMMAND_SLOTS: usize = if super::guest_memory_layout::PEER_FORK { super::guest_memory_layout::BANK_WORKERS } else { 0 };
 pub struct MailboxBank {
-    pub(super) worker_commands: [super::monitor_lock::Lock<super::exec_arguments::CommandLine>; COMMAND_SLOTS],
+    pub(super) worker_commands: [super::monitor_lock::Lock<CommandLine>; COMMAND_SLOTS],
     // Published once by the owning service before any client starts.
     file_data: super::monitor_lock::Lock<Option<&'static [AtomicU8]>>,
     ethernet: Option<(&'static EthernetPair, EthernetEnd)>,
@@ -78,7 +81,7 @@ impl MailboxBank {
 
     pub const fn new() -> Self {
         Self {
-            worker_commands: [const { super::monitor_lock::Lock::new(super::exec_arguments::CommandLine::new()) }; COMMAND_SLOTS],
+            worker_commands: [const { super::monitor_lock::Lock::new(CommandLine::new()) }; COMMAND_SLOTS],
             file_data: super::monitor_lock::Lock::new(None),
             ethernet: None, loopback: None, second_stream: None,
             pages: [const { Mailbox::empty() }; MAILBOX_COUNT],
@@ -214,10 +217,16 @@ const _: () = assert!(super::guest_memory_layout::SOCKET_BASE == STACK_TOP
     && SOCKET_TABLE + PAGE < super::guest_memory_layout::KERNEL_LIBRARY_BASE);
 use super::guest_memory_layout::{LARGE_KERNEL_STACK, SERVICE_STACK_BYTES};
 #[allow(dead_code)]
-#[path = "../linux_shim/guest_page_tables.rs"]
+#[cfg(test)]
+#[path = "../linux_abi/guest_page_tables.rs"]
 pub mod guest_page_tables;
+#[cfg(not(test))]
+pub use toy_linux_abi::guest_page_tables;
+#[cfg(test)]
 #[path = "../abi/launch_packet_limits.rs"]
 pub mod launch_packet_limits;
+#[cfg(not(test))]
+pub use toy_abi::launch_packet_limits;
 pub const BOOT_ROOT: usize = guest_page_tables::PROCESS_ROOT;
 use super::shim_local_syscalls;
 pub use shim_local_syscalls::SHIM_ENTRY;
@@ -2302,4 +2311,25 @@ fn exec_clears_the_addressable_bank_and_reclaim_clears_the_tail() {
     }
     ept.reclaim(&RAM, None).unwrap();
     assert_eq!(HIGH.0[LINUX_END - BANK_BASE - 1].load(Relaxed), 0);
+}
+
+// Return the length including the terminator so two pathnames can be packed
+// back to back. Stop at NUL before inspecting the next guest address.
+pub(super) fn copy_cstr(ram: &Ram, start: usize, out: &mut [u8]) -> Result<usize, i32> {
+    let mut copied = 0;
+    while copied < out.len() {
+        let addr = start.checked_add(copied).ok_or(14)?;
+        let n = (PAGE - addr % PAGE).min(out.len() - copied);
+        if !ram.user_range(addr, n, false) { return Err(14); }
+        if ram.with_backing(addr, n, |bytes| {
+            for byte in bytes {
+                let value = byte.load(core::sync::atomic::Ordering::Relaxed);
+                out[copied] = value;
+                copied += 1;
+                if value == 0 { return true; }
+            }
+            false
+        }).ok_or(14)? { return Ok(copied); }
+    }
+    Err(36)
 }

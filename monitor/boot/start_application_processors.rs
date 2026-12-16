@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Brings up application processors after ExitBootServices: reserves the SIPI page and stacks, fills the trampoline, and sends INIT/SIPI.
+// Brings up application processors after ExitBootServices: reserves the SIPI page, fills the trampoline, and sends INIT/SIPI.
 // Start the kernel and application cores after firmware exit; the UDP app may use the other socket.
 use core::arch::{global_asm, x86_64::__cpuid_count};
 use core::sync::atomic::{
@@ -40,11 +40,6 @@ static LOW: AtomicU64 = AtomicU64::new(0);
 use crate::monitor::CORES;
 static IDS: [AtomicU32; CORES] = [const { AtomicU32::new(u32::MAX) }; CORES];
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
-#[repr(align(4096))]
-struct Stack([AtomicU8; crate::monitor::CORE_STACK_BYTES]);
-static STACKS: [Stack; CORES - 1] =
-    [const { Stack([const { AtomicU8::new(0) }; crate::monitor::CORE_STACK_BYTES]) }; CORES - 1];
-
 pub fn current_index() -> Option<usize> {
     if !enabled() { return Some(0); }
     let apic = __cpuid_count(0xb, 0).edx;
@@ -91,7 +86,7 @@ pub fn choose(madt: &[u8]) -> Option<()> {
     }
     Some(())
 }
-pub fn reserve(boot: &BootServices) -> Option<()> {
+pub fn reserve(boot: &BootServices, ap_entry: extern "win64" fn(usize) -> !) -> Option<()> {
     let mut addr = 0xfffff;
     // SAFETY: the live boot service receives a writable address and a bounded page count.
     if unsafe {
@@ -184,10 +179,30 @@ fn delay(ticks: u64) {
         core::hint::spin_loop();
     }
 }
-pub fn launch(index: usize) -> Option<()> {
+#[repr(align(4096))]
+struct Stack<const N: usize>([AtomicU8; N]);
+
+// Boot owns the permanent stacks. The scheduler supplies their size.
+pub struct Stacks<const N: usize>([Stack<N>; CORES - 1]);
+impl<const N: usize> Stacks<N> {
+    pub const fn new() -> Self {
+        assert!(N >= 128 * 1024 && N % PAGE == 0);
+        Self([const { Stack([const { AtomicU8::new(0) }; N]) }; CORES - 1])
+    }
+
+    pub fn launch_all(&'static self) -> Option<()> {
+        static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        if STARTED.swap(true, Relaxed) { return None; }
+        for (slot, stack) in self.0.iter().enumerate() {
+            launch(slot + 1, &stack.0)?;
+        }
+        Some(())
+    }
+}
+
+fn launch(index: usize, stack: &'static [AtomicU8]) -> Option<()> {
     let base = LOW.load(Acquire);
-    let stack = &STACKS.get(index.checked_sub(1)?)?.0;
-    let id = IDS[index].load(Relaxed);
+    let id = IDS.get(index)?.load(Relaxed);
     if base == 0 {
         return None;
     }
@@ -213,12 +228,11 @@ pub fn launch(index: usize) -> Option<()> {
     }
     None
 }
-extern "win64" fn ap_entry(index: usize) -> ! {
+pub fn initialize_ap(index: usize) {
     if index >= IDS.len() || index == 0 || __cpuid_count(0xb, 0).edx != IDS[index].load(Relaxed) {
         crate::cpu_tables_and_registers::halt(&());
     }
     crate::cpu_tables_and_registers::load_idt();
-    crate::monitor::ap(index)
 }
 
 pub fn ready(index: usize) {

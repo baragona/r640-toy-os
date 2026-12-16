@@ -4,7 +4,7 @@
 // Encodes requests to the network and file service; the goal is to shrink this file as work moves into shims and services.
 const MAP_FIXED: u64 = 0x10;
 // Linux ignores this historical loader flag on both private file and anonymous maps.
-pub(super) const MAP_DENYWRITE: u64 = 0x800;
+pub(super) use super::workload_package::MAP_DENYWRITE;
 use super::{
     guest_memory_layout::Received,
     guest_memory::{MailboxBank, Ram, PRIMARY_MAILBOXES},
@@ -45,28 +45,7 @@ fn wait_deadline(ram: &Ram, ptr: usize, units_per_second: u64) -> Result<u64, i3
     Ok(now_ms().saturating_add(duration))
 }
 
-// Return the length including the terminator so two pathnames can be packed
-// back to back. Stop at NUL before inspecting the next guest address.
-pub(super) fn copy_cstr(ram: &Ram, start: usize, out: &mut [u8]) -> Result<usize, i32> {
-    use super::guest_memory::PAGE;
-    let mut copied = 0;
-    while copied < out.len() {
-        let addr = start.checked_add(copied).ok_or(14)?;
-        let n = (PAGE - addr % PAGE).min(out.len() - copied);
-        if !ram.user_range(addr, n, false) { return Err(14); }
-        if ram.with_backing(addr, n, |bytes| {
-            for byte in bytes {
-                let value = byte.load(core::sync::atomic::Ordering::Relaxed);
-                out[copied] = value;
-                copied += 1;
-                if value == 0 { return true; }
-            }
-            false
-        }).ok_or(14)? { return Ok(copied); }
-    }
-    Err(36)
-}
-
+use super::guest_memory::copy_cstr;
 use super::shim_local_syscalls::syscall_table;
 pub use syscall_table::{exit_route, route, Route, SCHED_GETPARAM, SCHED_GETSCHEDULER, SCHED_GETAFFINITY, GETCPU};
 use syscall_table::{syscall_spec, canonical_call, WRITEV, PREADV, PWRITEV, PREADV2, PWRITEV2, PPOLL};

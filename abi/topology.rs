@@ -4,7 +4,7 @@
 // Number of logical processors reserved for the monitor.
 pub const CORES: usize = settings(option_env!("SMP_CORES"), [5])[0] as usize;
 const _: () = assert!(CORES > 0 && CORES <= 32);
-pub(crate) const fn settings<const N: usize>(text: Option<&str>, default: [u32; N]) -> [u32; N] {
+pub const fn settings<const N: usize>(text: Option<&str>, default: [u32; N]) -> [u32; N] {
     let Some(text) = text else {
         return default;
     };

@@ -214,7 +214,7 @@ fn broadcast_checks_both_endpoints_even_when_the_region_stays_open() {
 }
 
 #[allow(dead_code)]
-#[path = "../../monitor/vcpu_doorbells.rs"]
+#[path = "../vcpu_doorbells.rs"]
 mod vcpu_doorbells;
 
 #[test]

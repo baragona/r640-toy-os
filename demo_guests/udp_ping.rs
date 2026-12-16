@@ -10,9 +10,7 @@ use crate::shared_memory_mappings::{
 // The monitor starts this entire guest at CPL3. Its only endpoint is the
 // network and file service, and its protocol exposes only length and prefix.
 #[cfg(linux_diagnostic)]
-#[path = "../abi/resource_manager_calls.rs"]
-#[allow(dead_code)]
-mod resource_manager_calls;
+use toy_abi::resource_manager_calls;
 #[cfg(linux_diagnostic)]
 use crate::shared_memory_mappings::PROBE;
 

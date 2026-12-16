@@ -6,7 +6,7 @@
 // named files and four anonymous ones before most application tables existed.
 // A small writable directory can use a smaller metadata budget without
 // changing the byte quota or reserving database-sized tables on the stack.
-pub(super) const MOUNTED_FILES: usize = crate::shared_memory_mappings::guest_memory_layout::tmpfs_slots(option_env!("CONTAINER_TMPFS_SLOTS"));
+pub(crate) const MOUNTED_FILES: usize = crate::shared_memory_mappings::guest_memory_layout::tmpfs_slots(option_env!("CONTAINER_TMPFS_SLOTS"));
 const IMAGE_TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
     if crate::shared_memory_mappings::guest_memory_layout::LARGE_KERNEL_STACK { 2 * MOUNTED_FILES } else { MOUNTED_FILES }
 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 {
@@ -16,24 +16,24 @@ const IMAGE_TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some()
 else { 0 };
 // File-operation tests need temporary files even for a read-only guest.
 // Keep the image quotas unchanged for ELF layout and mapping checks.
-pub(super) const TEMP_FILES: usize = if cfg!(test) && IMAGE_TEMP_FILES == 0 { 24 } else { IMAGE_TEMP_FILES };
+pub(crate) const TEMP_FILES: usize = if cfg!(test) && IMAGE_TEMP_FILES == 0 { 24 } else { IMAGE_TEMP_FILES };
 // The builder passes a mount only to its owning service kernel.
-pub(super) fn extra_mount() -> Option<&'static [u8]> {
+pub(crate) fn extra_mount() -> Option<&'static [u8]> {
     option_env!("CONTAINER_TMPFS_PATH").map(str::as_bytes).filter(|p| !p.is_empty())
 }
-pub(super) fn runtime_directory() -> Option<&'static [u8]> {
+pub(crate) fn runtime_directory() -> Option<&'static [u8]> {
     option_env!("CONTAINER_RUNTIME_DIR").map(str::as_bytes).filter(|path| !path.is_empty())
 }
-pub(super) fn directory_key(mut path: &[u8]) -> &[u8] {
+pub(crate) fn directory_key(mut path: &[u8]) -> &[u8] {
     while path.len() > 1 && path.ends_with(b"/") { path = &path[..path.len() - 1]; }
     path
 }
-pub(super) fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
+pub(crate) fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
     [Some(b"/tmp".as_slice()), extra_mount(), runtime_directory()].into_iter().flatten()
         .find(|root| path.strip_prefix(*root).is_some_and(|tail| tail.starts_with(b"/")))
 }
 // A mounted tree can shard its files across many small cache directories.
-pub(super) const TEMP_DIRS: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
+pub(crate) const TEMP_DIRS: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
     let slots = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("CONTAINER_TMPFS_DIRS"), MOUNTED_FILES / 2, 512);
     assert!(slots >= 16);
     slots
@@ -45,4 +45,4 @@ pub(crate) const TEMP_BLOCKS: usize = match usize::from_str_radix(env!("CONTAINE
 };
 #[cfg(not(large_tmpfs))]
 pub(crate) const TEMP_BLOCKS: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 192 } else if IMAGE_TEMP_FILES == 0 { 0 } else { 64 };
-pub(super) const BACKING_BLOCKS: usize = if cfg!(test) && TEMP_BLOCKS == 0 { 64 } else { TEMP_BLOCKS };
+pub(crate) const BACKING_BLOCKS: usize = if cfg!(test) && TEMP_BLOCKS == 0 { 64 } else { TEMP_BLOCKS };

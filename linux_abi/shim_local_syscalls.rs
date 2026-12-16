@@ -441,8 +441,11 @@ fn local_dispatch_matches_monitor_routing() {
     }
 }
 
+#[cfg(test)]
 #[path = "../abi/unprivileged_identity.rs"]
 mod unprivileged_identity;
+#[cfg(not(test))]
+use toy_abi::unprivileged_identity;
 pub use unprivileged_identity::USER_ID;
 #[cfg(test)]
 fn handles_syscall(nr: u64) -> bool {

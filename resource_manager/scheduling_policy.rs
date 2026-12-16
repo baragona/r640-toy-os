@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // Scheduling policy: build-time CPU masks, vCPU counts and time quanta for each VM slot, checked at compile time.
-#[path = "../build_config/topology.rs"]
-mod topology;
-use topology::{settings, CORES};
+use toy_abi::topology::{settings, CORES};
 const ALL: u32 = u32::MAX >> (32 - CORES);
 pub const MASKS: [u32; 5] = settings(option_env!("VM_CPU_MASKS"), [ALL, ALL, 1, ALL, ALL]);
 // Requests apply to advertised capacity; the monitor enforces each grant's bound.

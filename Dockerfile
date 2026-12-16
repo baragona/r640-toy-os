@@ -10,10 +10,10 @@ RUN rustup component add clippy && rustup target add x86_64-unknown-uefi x86_64-
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY abi ./abi
-COPY build_config ./build_config
 COPY src ./src
 COPY workloads ./workloads
 COPY linux_shim ./linux_shim
+COPY linux_abi ./linux_abi
 RUN workloads/musl_http_server/build_musl_http_server.sh /tmp/linux
 
 FROM scratch AS musl-http

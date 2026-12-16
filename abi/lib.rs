@@ -8,3 +8,5 @@ pub mod nic_driver_calls;
 pub mod resource_manager_calls;
 pub mod service_request_numbers;
 pub mod unprivileged_identity;
+pub mod guest_layout;
+pub mod topology;

@@ -7,7 +7,7 @@ use loom::sync::atomic::{fence, AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed
 use core::sync::atomic::{fence, AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 
 #[derive(Debug, PartialEq)]
-pub(crate) struct InvalidCursor;
+pub struct InvalidCursor;
 
 // The cursor is the event word. Keep the writer separate from peer observers.
 #[derive(Clone, Copy)]
@@ -17,13 +17,13 @@ impl Event<'_> {
     fn publish(self, value: u32) { self.0.store(value, Release); }
 }
 
-pub(crate) struct Producer<'a, const N: usize> {
+pub struct Producer<'a, const N: usize> {
     pub bytes: &'a [AtomicU8],
     pub head: &'a AtomicU32,
     pub readers: [&'a AtomicU32; N],
 }
 
-pub(crate) struct Consumer<'a> {
+pub struct Consumer<'a> {
     pub bytes: &'a [AtomicU8],
     pub head: &'a AtomicU32,
     pub cursor: &'a AtomicU32,

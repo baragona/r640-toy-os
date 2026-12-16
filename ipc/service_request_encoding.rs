@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Wire format for syscalls forwarded to the service VM: request/return
 // layout, ioctl/poll/sendmsg flag constants and request numbers.
+#[cfg(test)]
 #[path = "../abi/service_request_numbers.rs"]
 mod service_request_numbers;
+#[cfg(not(test))]
+use toy_abi::service_request_numbers;
 pub use service_request_numbers::*;
 
 // x86-64 Linux syscall numbers. A call is four little-endian words (number

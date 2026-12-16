@@ -3,7 +3,8 @@
 // Intel VT-d IOMMU driver: confines the NIC's DMA to granted guest pages.
 // VT-d legacy root/context mode, four-level second-level translation. Configure
 // exactly the DRHD covering the NIC. Unmapped pages and interrupt entries fault.
-use super::dma_grant::{DmaPages, Table, PAGE};
+use super::dma_grant::DmaPages;
+use super::guest_memory::{Table, PAGE};
 
 #[derive(Clone, Copy)]
 pub enum Access {

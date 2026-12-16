@@ -4,11 +4,11 @@ Can a small Rust microhypervisor and isolated services replace a conventional Li
 
 ## What works today
 
-Diskless Dell PowerEdge R640 servers boot over UEFI PXE. The build bundles the monitor, services and workload into one EFI image. CPython, Node.js, SQLite and Dropbear have run on real hardware. Use [Linux/amd64 OCI images](workloads/container_images/oci.md) for new workloads. The default demo is a [static HTTP server](workloads/musl_http_server/) on port 8080.
+Diskless Dell PowerEdge R640 servers boot over UEFI PXE. The [workspace build](guest_build/README.md#workspace-layers) bundles the monitor, services and workload into one EFI image. CPython, Node.js, SQLite and Dropbear have run on real hardware. Use [Linux/amd64 OCI images](workloads/container_images/oci.md) for new workloads. The default demo is a [static HTTP server](workloads/musl_http_server/) on port 8080.
 
 The [resource manager](resource_manager/resource_manager.rs) assigns resources. The [monitor](monitor/) enforces grants, schedules vCPUs, isolates memory with EPT and confines Intel I350 DMA with VT-d. The [NIC driver](drivers/i350_nic/driver.rs) and [network and file service](services/network_and_file_service/network_and_file_service.rs) run in sibling VMs and communicate through [RPC endpoints](ipc/rpc_endpoint.rs).
 
-Applications run at guest ring 3. A [ring-0 shim](linux_shim/shim_entry.S) handles selected syscalls locally and forwards others to the monitor. They share a [dispatch table](linux_shim/syscall_table.rs). [LSTAR entry](diagnostics/syscall_exits.md#local-entry) requires SMEP and SMAP. The monitor installs page tables and per-thread stacks, traps CR3 changes and uses a worker VM for each ordinary fork.
+Applications run at guest ring 3. A [ring-0 shim](linux_shim/shim_entry.S) handles selected syscalls locally and forwards others to the monitor. They share a [dispatch table](linux_abi/syscall_table.rs). [LSTAR entry](diagnostics/syscall_exits.md#local-entry) requires SMEP and SMAP. The monitor installs page tables and per-thread stacks, traps CR3 changes and uses a worker VM for each ordinary fork.
 
 The firmware, PXE path, monitor, resource manager and shared network and file service are trusted. Shared-cache and timing side channels remain.
 
@@ -52,7 +52,18 @@ A slow or stalled peer should block only the work that depends on it. If one cli
 - **Widen hardware support gradually.** Start with the Dell R640. Later targets are other bare-metal x86-64 servers, then cloud VMs, and possibly arm64. Keep architecture-specific and device-specific code isolated.
 - **Reuse existing drivers.** We chose GPL-2.0-only for compatibility with Linux. Port drivers from Linux and the BSDs, adapting them to isolated driver VMs or rewriting them in Rust as needed. Check each file’s license for compatibility and preserve upstream attribution and required notices, including in Rust ports.
 - **Work toward proofs.** Formally verify selected components once the guarantees they must provide have been defined.
+- **Layer dependencies strictly.** Organize the project as a Cargo workspace of small crates with dependencies running only one way. `abi` holds shared numbers and layouts. `ipc` and `linux_abi` provide the hardened primitives. Independent leaf crates such as `monitor`, `linux_shim`, each service, each driver and `resource_manager` depend only on lower layers and never on one another. Inside each crate, modules also form a hierarchy without cycles. Today, sources are shared through `#[path]` includes and two module cycles remain, so this structure is still a migration target.
 - **Design for review.** Use safe Rust wherever possible. Keep one canonical execution model, share implementations where isolation permits and delete obsolete paths. Favor descriptive filenames, logical directories and few dependencies. Make concurrency rules simple enough to explain, then test them with Loom and fuzzing. Document current limitations alongside goals.
+
+### Code quality principles
+
+1. **Let the compiler enforce rules.** Express layering, address kinds, validated peer data and error cases as types and crate boundaries, so that violations fail to compile.
+2. **Do each thing one way.** Use one configuration, one path per mechanism and one place for each concept. Delete the old path once its replacement lands.
+3. **Keep the core generic.** Production code has no knowledge of specific workloads, tests or applications. That knowledge lives at the edges and reaches the core only through general mechanisms.
+4. **Distrust at the boundary, trust inside.** Parse untrusted input once, where it enters, into checked types. Code past that point handles only valid values.
+5. **Contain dangerous code.** Confine `unsafe`, hardware access and shared memory to a few small modules with thorough tests.
+6. **Make feedback fast, local and automatic.** Anyone should be able to build and test with one command and no special environment. A single local check script should run formatting, lints, host tests, fuzzers, Loom models and structural checks, such as dependency layering and README file lists. Run it before every push. There is no hosted CI yet.
+7. **Write code to be read.** Format consistently, keep files short, choose names that explain themselves and keep documentation checkable against the code.
 
 ### Not yet goals
 

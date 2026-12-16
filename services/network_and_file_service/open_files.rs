@@ -3,10 +3,9 @@
 // Open files: Linux file calls served by the network and file service, over packaged image files, tmpfs, named pipes
 // and an optional in-memory database file. Tracks working directories, cursors and locks per process.
 // Each open has a cursor and lock shared by its duplicates and inherited handles.
-#[path = "in_memory_database_file.rs"]
-mod in_memory_database_file;
-#[path = "tmpfs_file_storage.rs"]
-pub(crate) mod tmpfs_file_storage;
+pub(crate) use crate::file_storage::{package, ImageDirectory, IndexPart, PackedIndex};
+use crate::file_storage::{DatabaseFile, FileBacking, LockOwners, WAL_LOCKS, DIRECTORY_BYTES,
+    SQLITE_FILES, RAM_FILE_CAPACITY, tmpfs_file_storage, tmpfs::*};
 #[path = "named_pipe.rs"]
 mod named_pipe;
 #[path = "directory_rename.rs"]
@@ -14,23 +13,6 @@ mod directory_rename;
 const UNNAMED_FILE_BIT: u64 = 0o20000000;
 const O_TMPFILE: u64 = UNNAMED_FILE_BIT | 0o200000; // Linux also requires O_DIRECTORY.
 const NAMED_PIPES: usize = if crate::shared_memory_mappings::guest_memory_layout::WORKER_VMS == 0 { 0 } else { 2 };
-#[path = "tmpfs.rs"]
-mod tmpfs;
-use tmpfs::*;
-pub(crate) use tmpfs::TEMP_BLOCKS;
-#[allow(dead_code)]
-pub(crate) mod package { include!(env!("WORKLOAD_FILES")); }
-const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
-    || matches!(option_env!("LINUX_SQLITE_FILE"), Some(flag) if matches!(flag.as_bytes(), b"1"));
-const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
-pub(crate) type DatabaseFile = in_memory_database_file::Storage<RAM_FILE_CAPACITY>;
-// Hardware backing is in the owning kernel VM's private zero-filled ELF
-// segments. Host fixtures own allocations with the same layout.
-#[cfg(not(test))]
-pub(crate) type FileBacking<T> = &'static T;
-#[cfg(test)]
-pub(crate) type FileBacking<T> = Box<T>;
-
 struct WritableStorage {
     blocks: FileBacking<tmpfs_file_storage::Storage<BACKING_BLOCKS>>,
     databases: FileBacking<[DatabaseFile; 2]>,
@@ -38,7 +20,7 @@ struct WritableStorage {
 impl WritableStorage {
     fn new() -> Self {
         #[cfg(not(test))]
-        { Self { blocks: crate::shared_memory_mappings::temporary_blocks(), databases: &crate::shared_memory_mappings::DB_FILES } }
+        { Self { blocks: crate::file_storage_mappings::temporary_blocks(), databases: &crate::file_storage_mappings::DB_FILES } }
         #[cfg(test)]
         { Self {
             blocks: Box::new(tmpfs_file_storage::Storage::empty()),
@@ -68,7 +50,12 @@ use crate::shared_memory_mappings::LIBRARY;
 #[cfg(test)]
 static LIBRARY: [u8; include_bytes!(env!("PYTHON_ZIP")).len()] =
     *include_bytes!(env!("PYTHON_ZIP"));
-pub const FILE_FD: u64 = 16;
+pub use crate::descriptor_layout::FILE_FD;
+
+// Directory mutations need only the names occupied by local sockets.
+pub trait SocketPaths {
+    fn named_paths(&self) -> impl Iterator<Item = (usize, &[u8])>;
+}
 const AT_FDCWD: u32 = (-100i32) as u32;
 const AT_EMPTY_PATH: u64 = 0x1000;
 // The Linux shim reports this identity for both effective user and group.
@@ -262,13 +249,6 @@ impl Open {
     fn writable(self) -> bool { matches!(self.status_flags & 3, 1 | 2) }
 }
 
-// Store full paths up to the syscall copy limit. Smaller images keep their
-// original per-entry allocations unless the workload requests longer paths.
-const DIRECTORY_BYTES: usize = crate::shared_memory_mappings::guest_memory_layout::budget(
-    option_env!("CONTAINER_TMPFS_PATH_BYTES"), 112, 256);
-const _: () = assert!(DIRECTORY_BYTES >= 112);
-const FILE_PATH_BYTES: usize = if DIRECTORY_BYTES > 192 { DIRECTORY_BYTES } else { 192 };
-
 #[derive(Clone, Copy)]
 struct TemporaryDirectory {
     modified: [i64; 2],
@@ -285,32 +265,11 @@ impl TemporaryDirectory {
 use crate::open_descriptions::{Close, DescriptorPool, Fork, Slot, Tables};
 use crate::shared_memory_mappings::guest_memory_layout::PROCESS_TABLES;
 
-// Record locks are per process. Size the bitmap to the descriptor tables
-// instead of making a machine word the limit on concurrent children.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LockOwners([u8; PROCESS_TABLES.div_ceil(8)]);
-
-impl LockOwners {
-    const EMPTY: Self = Self([0; PROCESS_TABLES.div_ceil(8)]);
-
-    fn set(&mut self, process: usize, held: bool) {
-        let bit = 1 << (process % 8);
-        let byte = &mut self.0[process / 8];
-        if held { *byte |= bit; } else { *byte &= !bit; }
-    }
-
-    fn other(mut self, process: usize) -> Option<u32> {
-        self.set(process, false);
-        let i = self.0.iter().position(|&b| b != 0)?;
-        Some(i as u32 * 8 + self.0[i].trailing_zeros())
-    }
-}
-const WAL_LOCKS: usize = 9;
 const OPEN_FILES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 || option_env!("CONTAINER_TMPFS_PATH").is_some() { 8 } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::shared_memory_mappings::guest_memory_layout::PACKAGE_FD);
 // Passenger keeps the spawn journey directories open across its worker handshake.
 const HIGH_HANDLES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 32 } else if option_env!("CONTAINER_TMPFS_PATH").is_some() { MOUNTED_FILES } else { 0 };
-pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::event_loop_descriptors::SOCKET_END..crate::event_loop_descriptors::SOCKET_END + HIGH_HANDLES as u64;
+pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::descriptor_layout::SOCKET_END..crate::descriptor_layout::SOCKET_END + HIGH_HANDLES as u64;
 const HANDLE_SLOTS: usize = OPEN_FILES + HIGH_HANDLES + FILE_FD as usize; // Low slots are explicit dup targets.
 // The mounted service shares one pool across processes. More inodes do not
 // require more simultaneous open descriptions.
@@ -318,10 +277,6 @@ const DESCRIPTIONS: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
     MOUNTED_FILES + TEMP_DIRS + OPEN_FILES * PROCESS_TABLES
 } else { (OPEN_FILES + HIGH_HANDLES + 3) * PROCESS_TABLES };
 const _: () = assert!(DESCRIPTIONS <= u16::MAX as usize);
-
-#[path = "image_filesystem.rs"]
-mod image_filesystem;
-pub use image_filesystem::{ImageDirectory, IndexPart, PackedIndex};
 
 pub fn strip_current_directory(mut path: &[u8]) -> &[u8] {
     while let Some(rest) = path.strip_prefix(b"./") {
@@ -397,7 +352,7 @@ impl Files {
             #[cfg(kernel_index)]
             files: &[],
             #[cfg(kernel_index)]
-            packed: crate::shared_memory_mappings::INDEX,
+            packed: crate::file_storage_mappings::INDEX,
             #[cfg(not(kernel_index))]
             packed: [IndexPart::EMPTY; 2],
             #[cfg(not(kernel_index))]
@@ -1393,7 +1348,7 @@ impl Files {
         dest as i64
     }
 
-    pub fn remove_directory(&mut self, path: &[u8], events: &crate::event_loop_descriptors::Events) -> i64 {
+    pub fn remove_directory(&mut self, path: &[u8], events: &impl SocketPaths) -> i64 {
         let path = directory_key(path);
         if Some(path) == extra_mount() { return -16; }
         if mount_for_child(path).is_none() { return -30; }
@@ -1417,15 +1372,15 @@ impl Files {
         0
     }
 
-    pub fn rename(&mut self, packet: &[u8], events: &crate::event_loop_descriptors::Events) -> i64 {
+    pub fn rename(&mut self, packet: &[u8], events: &impl SocketPaths) -> i64 {
         self.two_paths(packet, events, false)
     }
 
-    pub fn symlink(&mut self, packet: &[u8], events: &crate::event_loop_descriptors::Events) -> i64 {
+    pub fn symlink(&mut self, packet: &[u8], events: &impl SocketPaths) -> i64 {
         self.two_paths(packet, events, true)
     }
 
-    fn two_paths(&mut self, packet: &[u8], events: &crate::event_loop_descriptors::Events, link: bool) -> i64 {
+    fn two_paths(&mut self, packet: &[u8], events: &impl SocketPaths, link: bool) -> i64 {
         let Some(paths) = packet.strip_suffix(&[0]) else { return -22 };
         let Some(split) = paths.iter().position(|&b| b == 0) else { return -22 };
         let cwd = self.directory();

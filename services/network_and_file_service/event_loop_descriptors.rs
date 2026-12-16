@@ -37,28 +37,14 @@ pub struct PipeBuffers([Queue<PIPE_BYTES>; PIPE_BUFFERS]);
 impl PipeBuffers {
     pub const fn new() -> Self { Self([const { Queue::EMPTY }; PIPE_BUFFERS]) }
 }
-pub const BASE: u64 = 32;
-// Two descriptors per pipe. Keep the event range below the reserved socket numbers.
-const N: usize = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("EVENT_DESCRIPTORS"),
-    if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 96 }
-    else if crate::shared_memory_mappings::guest_memory_layout::EXEC_THREADS > 2 { 32 } else { 16 }, 96);
-const _: () = assert!(N >= 16 && N % 2 == 0);
-pub const FD_LIMIT: u64 = BASE + N as u64;
-// Reserve numbers for sockets that may become local listeners at bind.
-// Their descriptions still come from the same bounded object pool.
-pub const PRIVATE_INET: bool = (crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS
-    || matches!(option_env!("SHARED_LOOPBACK"), Some(s) if matches!(s.as_bytes(), b"1")))
-    && !matches!(option_env!("LOOPBACK_CLIENT"), Some(s) if matches!(s.as_bytes(), b"1"));
-// Keep the descriptor ranges stable across clients and services regardless
-// of which grants are attached. Only the service assigns these numbers.
-const MAX_STREAMS: u64 = 2 * crate::shared_memory_mappings::guest_memory_layout::local_stream::Lane::COUNT as u64;
-pub const FIRST_STREAM: u64 = 4;
-pub const LOW_STREAMS: usize = (crate::open_files::FILE_FD - FIRST_STREAM - 2) as usize;
-pub const PROVISIONAL_END: u64 = FD_LIMIT + if PRIVATE_INET {
-    // Keep one provisional socket number available per independent lane.
-    if MAX_STREAMS > 16 { MAX_STREAMS } else { 16 }
-} else { 0 };
-pub const SOCKET_END: u64 = PROVISIONAL_END + MAX_STREAMS.saturating_sub(LOW_STREAMS as u64);
+pub use crate::descriptor_layout::{BASE, FD_LIMIT, PRIVATE_INET, FIRST_STREAM, LOW_STREAMS, PROVISIONAL_END, SOCKET_END};
+use crate::descriptor_layout::{N, STREAM_COUNT};
+
+impl crate::open_files::SocketPaths for Events<'_> {
+    fn named_paths(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        Events::named_paths(self)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum EventKind { Pipe(u64), Local, Other }
@@ -67,7 +53,7 @@ const EDGE: u32 = 1 << 31;
 // Keep room for the listener and a wakeup descriptor even when every
 // stream is live. Small images retain their existing event budget.
 const WATCHES: usize = {
-    let streams = crate::sockets::STREAM_COUNT + 2;
+    let streams = STREAM_COUNT + 2;
     if streams > 12 { streams } else { 12 }
 };
 // Closing a socket leaves its pathname behind until unlink. Budget these

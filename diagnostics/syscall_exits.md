@@ -181,7 +181,7 @@ intentional mappings and switch without CR3 exits. Recheck grant revocation
 on every core before reusing backing pages.
 
 The monitor and the freestanding shim compile the same local syscall list
-in `linux_shim/shim_local_syscalls.rs`. Each number selects one shim handler.
+in `linux_abi/shim_local_syscalls.rs`. Each number selects one shim handler.
 The monitor rejects conflicting registrations at compile time. Local entry costs no VM exit. Explicit copy hypercalls still exit.
 
 The shim copies clock results, the 390-byte `uname` record, and signal-mask
@@ -256,7 +256,7 @@ all participating vCPUs without racing registration. The counters alone
 cannot tell whether the timed waits expired or were woken.
 
 The monitor owns the live wait slots. The shared
-[`FutexQueue`](../linux_shim/futex_queue.rs) applies a decoded request
+[`FutexQueue`](../linux_abi/futex_queue.rs) applies a decoded request
 while the monitor holds the thread-group lock across the word comparison
 and registration. A wake can only consume a futex wait. An interrupted
 wait returns EINTR without sampling the clock, even if the thread was

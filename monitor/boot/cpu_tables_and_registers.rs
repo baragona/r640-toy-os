@@ -61,8 +61,7 @@ pub(super) unsafe fn enter() -> ! {
 // after LIDT, and this single boot CPU never modifies them thereafter.
 static IDT: [[AtomicU64; 2]; 256] = [const { [const { AtomicU64::new(0) }; 2] }; 256];
 
-#[no_mangle]
-extern "win64" fn kernel() -> ! {
+pub(crate) fn initialize_idt() {
     for (vector, gate) in IDT.iter().enumerate() {
         let handler = if vector == 2 {
             ignore_nmi as *const ()
@@ -77,7 +76,6 @@ extern "win64" fn kernel() -> ! {
         gate[1].store(handler >> 32, Relaxed);
     }
     load_idt();
-    crate::monitor::run()
 }
 pub(crate) fn load_idt() {
     let register = TableRegister {

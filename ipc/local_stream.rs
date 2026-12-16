@@ -8,8 +8,7 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 // A connection never shares a writable page with another connection.
 // Each side publishes its own bytes and acknowledges the reverse lane.
-const EXTRA_LANES: usize = super::budget(option_env!("EXTRA_STREAM_LANES"), 2, 16);
-const _: () = assert!(EXTRA_LANES >= 2);
+use super::EXTRA_STREAM_LANES as EXTRA_LANES;
 const CAPACITY: usize = 2048;
 const LISTENING: u8 = 1;
 const CONNECTING: u8 = 2;
@@ -53,7 +52,7 @@ pub struct Endpoints {
     pub flags: StreamFlags,
 }
 impl Endpoints {
-    pub const PAGES: usize = Lane::COUNT + 1;
+    pub const PAGES: usize = super::STREAM_ENDPOINT_PAGES;
     pub const fn empty() -> Self {
         Self {
             data: [const { StreamPage::empty() }; Lane::COUNT],

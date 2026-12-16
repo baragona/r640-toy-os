@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // I350 DMA rings: advanced RX/TX descriptors and packet buffers shared with the NIC, held as atomics.
-use crate::driver::{BUFFER, SLOTS};
+use toy_abi::nic_driver_calls::SLOTS;
+pub const BUFFER: usize = 2048;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 // Both advanced descriptors have a buffer address and two 32-bit words.
 // RX writeback replaces these with packet metadata; TX writeback sets DD.

@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#![forbid(unsafe_code)]
+// Device-independent fd ranges and stream capacity for this service instance.
+use crate::shared_memory_mappings::guest_memory_layout::local_stream::Lane;
+pub const FILE_FD: u64 = 16;
+pub const BASE: u64 = 32;
+// Two descriptors per pipe. Keep the event range below the reserved socket numbers.
+pub(crate) const N: usize = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("EVENT_DESCRIPTORS"),
+    if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 96 }
+    else if crate::shared_memory_mappings::guest_memory_layout::EXEC_THREADS > 2 { 32 } else { 16 }, 96);
+const _: () = assert!(N >= 16 && N % 2 == 0);
+pub const FD_LIMIT: u64 = BASE + N as u64;
+// Reserve numbers for sockets that may become local listeners at bind.
+// Their descriptions still come from the same bounded object pool.
+pub const PRIVATE_INET: bool = (crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS
+    || matches!(option_env!("SHARED_LOOPBACK"), Some(s) if matches!(s.as_bytes(), b"1")))
+    && !matches!(option_env!("LOOPBACK_CLIENT"), Some(s) if matches!(s.as_bytes(), b"1"));
+// Keep the descriptor ranges stable across clients and services regardless
+// of which grants are attached. Only the service assigns these numbers.
+const MAX_STREAMS: u64 = 2 * crate::shared_memory_mappings::guest_memory_layout::local_stream::Lane::COUNT as u64;
+pub const FIRST_STREAM: u64 = 4;
+pub const LOW_STREAMS: usize = (FILE_FD - FIRST_STREAM - 2) as usize;
+pub const PROVISIONAL_END: u64 = FD_LIMIT + if PRIVATE_INET {
+    // Keep one provisional socket number available per independent lane.
+    if MAX_STREAMS > 16 { MAX_STREAMS } else { 16 }
+} else { 0 };
+pub const SOCKET_END: u64 = PROVISIONAL_END + MAX_STREAMS.saturating_sub(LOW_STREAMS as u64);
+
+// A standalone pair shares the first stream. With two upstreams the
+// primary listener uses its own loopback grant.
+pub(crate) const SEPARATE_LISTENER: bool = crate::ethernet_ipv4_udp::LOOPBACK_SERVER && crate::shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE;
+// An upstream connection keeps its descriptor while a new socket can
+// independently bind an ephemeral port inside the same service.
+pub(crate) const INDEPENDENT_DIALS: bool = SEPARATE_LISTENER
+    || (PRIVATE_INET && !crate::ethernet_ipv4_udp::SHARED_LOOPBACK);
+// Independent outbound grants each advertise a full set of lanes. A shared
+// loopback listener instead reserves an accept slot and a second upstream.
+pub(crate) const STREAM_COUNT: usize = if crate::shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE {
+    Lane::COUNT + 2
+} else if INDEPENDENT_DIALS && crate::ethernet_ipv4_udp::SECOND_STREAM_PEER.is_some() {
+    2 * Lane::COUNT
+} else if INDEPENDENT_DIALS && crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
+    // Accept uses all but the reserved outbound slot.
+    Lane::COUNT + 1
+} else {
+    Lane::COUNT
+};

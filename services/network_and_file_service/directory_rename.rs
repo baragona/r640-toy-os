@@ -3,26 +3,12 @@
 #![forbid(unsafe_code)]
 use super::*;
 
-fn in_tree(path: &[u8], root: &[u8]) -> bool {
-    path.strip_prefix(root).is_some_and(|tail| tail.is_empty() || tail.starts_with(b"/"))
-}
-
-pub(super) fn rebase(name: &mut [u8], len: &mut usize, source: &[u8], dest: &[u8], apply: bool) -> bool {
-    if !in_tree(&name[..*len], source) { return true; }
-    let end = dest.len() + (*len - source.len());
-    if end > name.len() { return false; }
-    if apply {
-        name.copy_within(source.len()..*len, dest.len());
-        name[..dest.len()].copy_from_slice(dest);
-        *len = end;
-    }
-    true
-}
+use crate::file_storage::{in_tree, rebase};
 
 impl Files {
     // Temporary directory and file names are absolute. Keep their slot numbers
     // intact so cwd, open descriptions and inherited handles follow the move.
-    pub(super) fn rename_tree(&mut self, source: &[u8], dest: &[u8], events: &crate::event_loop_descriptors::Events) -> i64 {
+    pub(super) fn rename_tree(&mut self, source: &[u8], dest: &[u8], events: &impl SocketPaths) -> i64 {
         if mount_for_child(source) != mount_for_child(dest) { return -18; }
         if in_tree(dest, source) { return -22; }
         if self.temporary_index(dest).is_some() { return -20; }

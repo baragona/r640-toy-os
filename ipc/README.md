@@ -182,7 +182,9 @@ The framing belongs to the test driver. The lane carries bytes.
 
 ## Files
 
-- [guest_memory_layout.rs](guest_memory_layout.rs): fixed guest addresses, page structs and build-time IPC budgets.
+- [guest_layout.rs](../abi/guest_layout.rs) defines guest addresses, role assignments and IPC budgets.
+- [guest_memory_layout.rs](guest_memory_layout.rs) defines the shared pages.
+- [vcpu_doorbells.rs](vcpu_doorbells.rs) tracks pending wakes and parked vCPUs.
 - [lane.rs](lane.rs): single-writer ring lanes (producer/consumer views, cursors, frames).
 - [lane_fuzz.rs](lane_fuzz.rs): randomised tests of lanes against hostile cursors and peers.
 - [local_stream.rs](local_stream.rs): local stream sockets on per-connection page pairs.
@@ -191,7 +193,7 @@ The framing belongs to the test driver. The lane carries bytes.
 - [reply_wait.rs](reply_wait.rs): park/wake handshake for RPC replies.
 - [rpc_endpoint.rs](rpc_endpoint.rs): request/reply mailbox endpoint over a lane pair.
 - [service_request_encoding.rs](service_request_encoding.rs): wire format for syscalls forwarded to the service.
-- [shared_memory_mappings.rs](shared_memory_mappings.rs): linker-placed statics naming the shared pages per role.
+- [shared_memory_mappings.rs](../guest_build/shared_memory_mappings.rs): linker-placed statics naming the shared pages per role.
 - [shared_region.rs](shared_region.rs): membership/epoch control for static shared regions and broadcast lanes.
 - [unprivileged_identity.rs](../abi/unprivileged_identity.rs): the single unprivileged uid/gid used by shim and service.
 - [loom_models/](loom_models/README.md): Loom ordering models and a record fuzzer for these files.

@@ -7,7 +7,7 @@ static TEST_PROGRAM: &[u8] = include_bytes!(env!("LINUX_HTTPD"));
 mod acpi;
 #[path = "../linux_shim/argv_environment_staging.rs"]
 mod argv_environment_staging;
-#[path = "../linux_shim/shim_local_syscalls.rs"]
+#[path = "../linux_abi/shim_local_syscalls.rs"]
 mod shim_local_syscalls;
 use guest_memory::launch_packet_limits;
 #[path = "../linux_shim/initial_user_stack.rs"]
@@ -642,7 +642,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert_eq!(ept.permissions(guest_memory_layout::TEMP_BLOCK_BASE), 0);
                 region
             } else {
-                (guest_memory_layout::TEMP_BLOCK_BASE, core::mem::size_of::<open_files::tmpfs_file_storage::Storage<{ open_files::TEMP_BLOCKS }>>())
+                (guest_memory_layout::TEMP_BLOCK_BASE, core::mem::size_of::<file_storage::tmpfs_file_storage::Storage<{ file_storage::TEMP_BLOCKS }>>())
             }
         } else { (DMA, dma) };
         if role == guest_memory_layout::Role::Kernel {
@@ -808,8 +808,6 @@ mod open_descriptions;
 mod open_files;
 mod shared_memory_mappings {
     pub(crate) use crate::guest_memory_layout;
-    use super::open_files::DatabaseFile;
-    pub(crate) static DB_FILES: [DatabaseFile; 2] = [const { DatabaseFile::new() }; 2];
 }
 #[test]
 fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
@@ -1114,11 +1112,13 @@ fn readonly_file_supports_zip_style_end_relative_seeks() {
     assert_eq!(files.read(fd, &mut buf), Ok(0));
 }
 
-// These descriptor tests instantiate Events without an Internet service.
-// The full service tests exercise the configured stream pool.
-mod sockets {
-    pub const STREAM_COUNT: usize = 0;
-}
+#[path = "../services/network_and_file_service/file_storage.rs"]
+mod file_storage;
+#[path = "../services/network_and_file_service/descriptor_layout.rs"]
+mod descriptor_layout;
+#[path = "../services/network_and_file_service/ethernet_ipv4_udp.rs"]
+#[allow(dead_code)]
+mod ethernet_ipv4_udp;
 
 #[path = "../services/network_and_file_service/event_loop_descriptors.rs"]
 #[allow(dead_code)]

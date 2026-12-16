@@ -11,9 +11,9 @@ pub struct IndexPart {
 }
 
 impl IndexPart {
-    pub(super) const EMPTY: Self = Self { paths: "", records: &[] };
+    pub(crate) const EMPTY: Self = Self { paths: "", records: &[] };
 
-    pub(super) fn file(self, i: usize) -> Option<(&'static str, u64)> {
+    pub(crate) fn file(self, i: usize) -> Option<(&'static str, u64)> {
         let &(end, size) = self.records.get(i)?;
         let start = if i == 0 { 0 } else { self.records[i - 1].0 };
         Some((self.paths.get(start as usize..end as usize)?, u64::from(size)))
@@ -63,9 +63,9 @@ pub struct ImageDirectory {
 }
 
 impl ImageDirectory {
-    pub(super) fn file_count(self) -> usize { self.files.len() + self.packed[0].records.len() + self.packed[1].records.len() }
+    pub(crate) fn file_count(self) -> usize { self.files.len() + self.packed[0].records.len() + self.packed[1].records.len() }
 
-    pub(super) fn file(self, index: usize) -> Option<(&'static str, u64)> {
+    pub(crate) fn file(self, index: usize) -> Option<(&'static str, u64)> {
         if index < self.files.len() { self.files.get(index).copied() }
         else {
             let i = index - self.files.len();
@@ -85,7 +85,7 @@ impl ImageDirectory {
 
     // Descendants are contiguous in the merged listing. Include the slash
     // so similarly named siblings remain visible. Avoid a search for singletons.
-    pub(super) fn after_subtree(self, next: usize, prefix: &[u8]) -> usize {
+    pub(crate) fn after_subtree(self, next: usize, prefix: &[u8]) -> usize {
         let child = |j| self.entry(j).is_some_and(|(p, _)| p.as_bytes().starts_with(prefix));
         if !child(next) { return next; }
         Self::partition(next + 1, self.file_count() + self.empty_dirs.len(), child)
@@ -93,7 +93,7 @@ impl ImageDirectory {
 
     // embed_workload_files.py sorts both lists by their UTF-8 paths.
     // A miss still locates the first possible descendant for stat.
-    pub(super) fn search_file(self, path: &[u8]) -> Result<usize, usize> {
+    pub(crate) fn search_file(self, path: &[u8]) -> Result<usize, usize> {
         let index = Self::partition(0, self.file_count(), |i| self.file(i).is_some_and(|(name, _)| name.as_bytes() < path));
         if self.file(index).is_some_and(|(name, _)| name.as_bytes() == path) {
             Ok(index)
@@ -102,11 +102,11 @@ impl ImageDirectory {
         }
     }
 
-    pub(super) fn first_child(self, directory: &[u8]) -> Option<usize> {
+    pub(crate) fn first_child(self, directory: &[u8]) -> Option<usize> {
         self.first_child_from(directory, 0)
     }
 
-    pub(super) fn first_child_from(self, directory: &[u8], start: usize) -> Option<usize> {
+    pub(crate) fn first_child_from(self, directory: &[u8], start: usize) -> Option<usize> {
         // Lower bound for "directory/" in the merged listing. A sibling
         // such as "lib-old" sorts before the slash and must be skipped.
         let before = |name: &str| {
@@ -127,7 +127,7 @@ impl ImageDirectory {
 
     // Empty directories have no payload. Store only their positions in the
     // merged listing so file descriptors keep indexing the original image.
-    pub(super) fn entry(self, index: usize) -> Option<(&'static str, usize)> {
+    pub(crate) fn entry(self, index: usize) -> Option<(&'static str, usize)> {
         let before = self.empty_dirs.partition_point(|&(slot, _)| slot < index);
         if let Some(&(slot, path)) = self.empty_dirs.get(before) {
             if slot == index { return Some((path, 0)); }
@@ -136,7 +136,7 @@ impl ImageDirectory {
         Some((self.file(file)?.0, file))
     }
 
-    pub(super) fn entries(self) -> impl Iterator<Item = (&'static str, usize)> {
+    pub(crate) fn entries(self) -> impl Iterator<Item = (&'static str, usize)> {
         (0..self.file_count() + self.empty_dirs.len()).map_while(move |i| self.entry(i))
     }
 }

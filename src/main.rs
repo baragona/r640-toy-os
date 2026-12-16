@@ -198,7 +198,7 @@ impl Boot<'_> {
             tsc_ticks::initialize(start, end, epoch);
         }
         if start_application_processors::enabled() {
-            start_application_processors::reserve(self.services).ok_or(Status::OUT_OF_RESOURCES)?;
+            start_application_processors::reserve(self.services, ap_entry).ok_or(Status::OUT_OF_RESOURCES)?;
         }
         Ok(())
     }
@@ -242,4 +242,15 @@ impl Boot<'_> {
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     cpu_tables_and_registers::halt(&())
+}
+
+#[no_mangle]
+extern "win64" fn kernel() -> ! {
+    cpu_tables_and_registers::initialize_idt();
+    monitor::run()
+}
+
+extern "win64" fn ap_entry(index: usize) -> ! {
+    start_application_processors::initialize_ap(index);
+    monitor::ap(index)
 }

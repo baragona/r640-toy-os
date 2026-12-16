@@ -318,7 +318,7 @@ fn publish_worker_termination(worker: usize, status: super::worker_threads::Term
             .swap(0, core::sync::atomic::Ordering::AcqRel) & !guest_memory_layout::EXEC_GENERATION;
         if guest_memory_layout::PEER_FORK {
             RAM[ORIGINAL_VMS + worker].mailboxes().worker_commands.get(guest_memory_layout::local_worker(worker))?
-                .wait(|cmd| *cmd = exec_arguments::CommandLine::new());
+                .wait(|cmd| *cmd = guest_memory::CommandLine::new());
         }
         if group.worker_pid_at(worker) == Some(pid as i32) { group.worker_terminated(worker, status)?; }
         WORKER_TREE[worker].store(0, core::sync::atomic::Ordering::Release);
@@ -1418,9 +1418,9 @@ impl Monitor {
         // the initial CPU grants to the backing each image actually owns.
         let limit = guest_memory_layout::primary_socket_capacity(&ROLES);
         MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
-        for index in 1..super::CORES {
-            crate::start_application_processors::launch(index)?;
-        }
+        static STACKS: crate::start_application_processors::Stacks<CORE_STACK_BYTES> =
+            crate::start_application_processors::Stacks::new();
+        STACKS.launch_all()?;
         serve_core(0, &hw, NicSlot { bar, device: None })
     }
 }
@@ -1784,7 +1784,7 @@ fn step(
                         let generation = &ram.mailboxes().socket_endpoint(mailbox)?.socket_control().fork_generation;
                         if let Role::Worker(worker) = role {
                             ram.mailboxes().worker_commands.get(guest_memory_layout::local_worker(worker))?
-                                .wait(|cmd| cmd.replace(ids as u32, args));
+                                .wait(|cmd| args.publish(ids as u32, cmd));
                             // Publish the resolved interpreter, independent of argv[0].
                             let program = u32::try_from(index).ok()?.checked_add(1)?;
                             ram.mailboxes().socket_endpoint(mailbox)?.socket_control().worker_program

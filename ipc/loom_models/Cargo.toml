@@ -27,3 +27,6 @@ name = "records"
 path = "record_fuzz.rs"
 test = false
 required-features = ["libfuzzer-sys"]
+
+# The model checker has its own toolchain flags and lockfile.
+[workspace]

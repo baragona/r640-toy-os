@@ -317,8 +317,11 @@ mod tests {
     }
 }
 
-#[path = "vcpu_doorbells.rs"]
+#[cfg(test)]
+#[path = "../ipc/vcpu_doorbells.rs"]
 mod vcpu_doorbells;
+#[cfg(not(test))]
+use toy_ipc::vcpu_doorbells;
 pub use vcpu_doorbells::{Doorbells, BELL_BANK_SLOTS};
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Guest build script: validates deployment options, then compiles guest_main.rs once per role
+# Guest build script: validates deployment options, then builds the corresponding Cargo binary for each role
 # (app, kernel, driver, web, manager and optional peer kernels) into ELF images under the output directory.
 set -eu
 out=$1
@@ -212,10 +212,17 @@ PYMOUNT
     if [ "${APP_FAULT_TEST:-0}" = 1 ]; then set -- "$@" --cfg app_fault_test; fi
     if [ "${LINUX_DIAGNOSTIC:-0}" = 1 ]; then set -- "$@" --cfg linux_diagnostic; fi
     # guest_layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.
-    WORKLOAD_FILES="$files" LINUX_EXECUTABLE="$executable" rustc guest_build/guest_main.rs "$@" --edition=2021 --target x86_64-unknown-none \
-        --cfg "role=\"$role\"" -C panic=abort -C opt-level=z -C lto -C strip=symbols \
-        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_base="$library_base" -C link-arg=--defsym=index_base="$index_base" -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=stack_bytes="$stack_bytes" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=report_base="$report_base" -C link-arg=--defsym=dma_base="$dma_base" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$out" -C link-arg=-Tguest_build/guest_layout.ld \
-        -o "$out/$image.elf"
+    case "$role" in
+        driver) package=i350-driver ;;
+        kernel) package=network-and-file-service ;;
+        manager) package=resource-manager ;;
+        app|web) package=demo-guests ;;
+        *) exit 1 ;;
+    esac
+    WORKLOAD_FILES="$files" LINUX_EXECUTABLE="$executable" cargo rustc --locked --profile guest -p "$package" --target x86_64-unknown-none -- "$@" \
+        --cfg "role=\"$role\"" \
+        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_base="$library_base" -C link-arg=--defsym=index_base="$index_base" -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=stack_bytes="$stack_bytes" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=report_base="$report_base" -C link-arg=--defsym=dma_base="$dma_base" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$(realpath "$out")" -C link-arg=-T"$PWD/guest_build/guest_layout.ld"
+    cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-none/guest/$package" "$out/$image.elf"
 ); done
 # The scheduler's auxiliary slot normally hosts the demo web guest.
 # A private deployment starts the second kernel there with its own image root.

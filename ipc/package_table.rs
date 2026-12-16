@@ -4,42 +4,8 @@
 // service's reply pages; handles, shared descriptions and close-on-exec flags.
 use super::*;
 
-pub const PACKAGE_FD: u64 = 24;
-pub(crate) const PACKAGE_SLOTS: usize = 8;
-// The final handle is reserved for stdin redirected from an image file.
-const PACKAGE_HANDLES: usize = PACKAGE_SLOTS + 1;
-// Fork copies handles and shares descriptions. Spread both across the
-// service's existing reply pages. No extra mappings or writers are needed.
-const TABLES_PER_PAGE: usize = PROCESS_TABLES.div_ceil(SOCKET_ENDPOINTS);
-const PACKAGE_DESCRIPTIONS: usize = budget(option_env!("PACKAGE_DESCRIPTIONS"),
-    PACKAGE_SLOTS * PROCESS_TABLES, PACKAGE_SLOTS * PROCESS_TABLES);
-const DESCRIPTIONS_PER_PAGE: usize = PACKAGE_DESCRIPTIONS.div_ceil(SOCKET_ENDPOINTS);
-const _: () = assert!(PACKAGE_DESCRIPTIONS >= PACKAGE_SLOTS);
-// One atomic slot publishes the one-based description and descriptor flag
-// together. Zero is vacant. Only the service mutates flags, the monitor
-// copies the whole slot at fork and reads the description for mmap.
-const CLOSE_ON_EXEC: u16 = 1 << 15;
-const _: () = assert!(PACKAGE_DESCRIPTIONS < CLOSE_ON_EXEC as usize);
 fn description(handle: u16) -> Option<usize> {
     (handle & !CLOSE_ON_EXEC).checked_sub(1).map(usize::from)
-}
-
-// Each live handle or queued descriptor owns one reference. A service
-// queues at most one batch per event object, indexed by its u128 mask.
-const _: () = assert!(PACKAGE_HANDLES * PROCESS_TABLES + (u128::BITS as usize + 1) * RIGHTS_LIMIT < u16::MAX as usize);
-pub(super) struct PackageShard {
-    handles: [[AtomicU32; PACKAGE_HANDLES]; TABLES_PER_PAGE],
-    descriptions: [AtomicU64; DESCRIPTIONS_PER_PAGE],
-    references: [AtomicU16; DESCRIPTIONS_PER_PAGE],
-}
-impl PackageShard {
-    pub(super) const fn new() -> Self {
-        Self {
-            handles: [const { [const { AtomicU32::new(0) }; PACKAGE_HANDLES] }; TABLES_PER_PAGE],
-            descriptions: [const { AtomicU64::new(0) }; DESCRIPTIONS_PER_PAGE],
-            references: [const { AtomicU16::new(0) }; DESCRIPTIONS_PER_PAGE],
-        }
-    }
 }
 
 #[derive(Clone, Copy)]

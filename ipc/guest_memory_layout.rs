@@ -4,7 +4,6 @@
 // build-time budgets (threads, endpoints, tables) used by monitor and guests.
 // Each direction has a dedicated 4 KiB page. Its sender writes the payload,
 // publication counter and acknowledgment for the reverse direction.
-use core::mem::size_of;
 use core::sync::atomic::{
     AtomicU16, AtomicU32, AtomicU64, AtomicU8,
     Ordering::{Acquire, Relaxed, Release},
@@ -13,7 +12,7 @@ use core::sync::atomic::{
 #[path = "reply_wait.rs"]
 mod reply_wait;
 #[path = "lane.rs"]
-pub(crate) mod lane;
+pub mod lane;
 #[path = "shared_region.rs"]
 pub mod shared_region;
 #[path = "local_stream.rs"]
@@ -21,640 +20,56 @@ pub mod local_stream;
 #[path = "stream_read_ahead.rs"]
 pub mod stream_read_ahead;
 
-pub const CORE_THREADS: usize = budget(option_env!("LINUX_CORE_THREADS"), 1, THREAD_CONTEXT_LIMIT);
-const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD);
-// Only the service maps socket RPC pages. Its second 2 MiB directory
-// slot is free between private low memory and the mounted storage grant.
-pub const BASE: usize = 0x160000;
-pub const SOCKET_BASE: usize = 0x200000;
-pub const DMA_BASE: usize = 0x180000;
-pub const DMA_BYTES: usize = 17 * 4096;
-// The service and driver use separate private memory at this address.
-pub const TEMP_BLOCK_BASE: usize = DMA_BASE;
+#[cfg(test)]
+#[path = "../abi/guest_layout.rs"]
+mod guest_layout;
+#[cfg(not(test))]
+use toy_abi::guest_layout;
+pub use guest_layout::*;
+
+const _: () = assert!(core::mem::align_of::<Page>() == 4096);
 // Diagnostic builds use a reserved byte of the request page as a harmless canary.
 pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
-pub const THREAD_SLOTS: usize = 4;
-pub const PRIVATE_ETHERNET: bool = matches!(option_env!("WORKLOAD_NETWORK"), Some(mode) if matches!(mode.as_bytes(), b"private"));
-pub const PEER_THREAD_SLOTS: usize = if PRIVATE_ETHERNET {
-    thread_budget(option_env!("PEER_THREADS"))
-} else { 0 };
-pub const CONTAINER_PROCESS: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"container"));
-pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else if BANK_WORKERS > 1 { THREAD_SLOTS + BANK_WORKERS } else { THREAD_SLOTS + CONTAINER_PROCESS as usize };
-// The mailbox ABI reserves the largest table ID for an unbound endpoint.
-const _: () = assert!(PROCESS_TABLES <= u8::MAX as usize);
-const fn maximum(values: &[usize]) -> usize {
-    let mut largest = 0;
-    let mut i = 0;
-    while i < values.len() {
-        if values[i] > largest { largest = values[i]; }
-        i += 1;
-    }
-    largest
-}
-// The monitor checks this ceiling against the TSS and selector layout.
-// Endpoint numbers are independent of the local thread context index.
-pub const THREAD_CONTEXT_LIMIT: usize = 61;
-pub const MAX_THREAD_CONTEXTS: usize = maximum(&[
-    THREAD_SLOTS, PRIMARY_THREADS, PEER_THREAD_SLOTS, SECOND_ENDPOINTS, FOURTH_ENDPOINTS,
-    CORE_THREADS, EXEC_THREADS,
-    // The bank can grant more helpers than a single process can use.
-    if PRIMARY_HELPERS >= THREAD_CONTEXT_LIMIT { THREAD_CONTEXT_LIMIT } else { PRIMARY_HELPERS + 1 },
-    // A worker can lease all available helpers in addition to its leader.
-    THREAD_POOL_LIMIT + 1,
-]);
-pub const PRIMARY_THREADS: usize = thread_budget(option_env!("PRIMARY_THREADS"));
-const _: () = assert!(PRIMARY_THREADS == THREAD_SLOTS || (CONTAINER_PROCESS
-    && PRIMARY_THREADS >= THREAD_SLOTS && CORE_THREADS == 1 && EXEC_THREADS == 1));
-pub const fn primary_thread_mailbox(slot: usize) -> usize {
-    if CONTAINER_PROCESS && slot >= THREAD_SLOTS { slot + 1 } else { slot }
-}
-const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { PRIMARY_THREADS + 1 } else if EXEC_THREADS > 2 { THREAD_SLOTS + EXEC_THREADS - 1 } else { THREAD_SLOTS };
-const WORKER_CAPACITY: usize = u8::MAX as usize - THREAD_SLOTS;
-const fn child_budget(value: Option<&str>) -> usize {
-    match value {
-        Some(s) if matches!(s.as_bytes(), b"0") => 0,
-        value => budget(value, 0, WORKER_CAPACITY),
-    }
-}
-pub const PRIMARY_CHILDREN: usize = child_budget(option_env!("PRIMARY_FORK"));
-pub const PEER_CHILDREN: usize = child_budget(option_env!("PEER_FORK"));
-const SECOND_CHILDREN: usize = child_budget(option_env!("SECOND_STREAM_FORK"));
-const FOURTH_CHILDREN: usize = child_budget(option_env!("LOOPBACK_FORK"));
-const _: () = assert!(SECOND_CHILDREN == 0 || SECOND_SERVICE && !PAIR_COPY);
-const _: () = assert!(FOURTH_CHILDREN == 0 || LOOPBACK_SERVICE);
-// Append primary workers so adding them leaves the other banks' VM indices stable.
-const SERVICE_WORKERS: usize = PEER_CHILDREN + SECOND_CHILDREN + FOURTH_CHILDREN;
-pub const PEER_FORK: bool = SERVICE_WORKERS + PRIMARY_CHILDREN != 0;
-pub const fn primary_worker(worker: usize) -> bool {
-    PRIMARY_CHILDREN != 0 && worker >= SERVICE_WORKERS && worker < WORKER_VMS
-}
-// Native kernel page tables end below this page, including the mounted
-// storage directory and tail table. Only the library segment maps it.
-pub const KERNEL_LIBRARY_BASE: usize = 0xb000;
-// Leave room for the service startup frame, nested calls and a guard below the stack.
-// Services without a mount share the same image and use the low stack.
-pub const SOCKET_STACK_RESERVE: usize = if STACK_SOCKET_BUFFERS { 256 * 1024 } else { 0 };
-pub const MIN_KERNEL_STACK_BYTES: usize = 440 * 1024 + SOCKET_STACK_RESERVE;
-// With the stack below the entry point, the pages above the grant window
-// are free for the service's read-only array of file names and lengths.
-pub const KERNEL_INDEX_BASE: usize = 0x1c4000;
 
-// Each record stores a cumulative path end and byte length. Split only
-// between files so both read-only ELF segments can be searched directly.
-pub type IndexRecord = (u32, u32);
-pub const fn index_entries(files: &[(&str, u64)]) -> usize {
-    let mut remaining = (2usize << 20) - KERNEL_INDEX_BASE;
-    let mut i = 0;
-    while i < files.len() {
-        let bytes = core::mem::size_of::<IndexRecord>() + files[i].0.len();
-        if bytes > remaining { break; }
-        remaining -= bytes;
-        i += 1;
-    }
-    i
-}
-
-pub const fn index_path_bytes(files: &[(&str, u64)]) -> usize {
-    let mut used = 0;
-    let mut i = 0;
-    while i < files.len() {
-        used += files[i].0.len();
-        i += 1;
-    }
-    used
-}
-
-// Mounted services keep inode and descriptor metadata on the stack even
-// without fork workers. Decide the layout before per-service mount selection.
-const fn mounted(size: Option<&str>) -> bool {
-    matches!(size, Some(value) if !value.is_empty())
-}
-pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0
-    || mounted(option_env!("WORKLOAD_TMPFS_MIB"))
-    || mounted(option_env!("PEER_TMPFS_MIB"))
-    || mounted(option_env!("LOOPBACK_TMPFS_MIB"));
-const DEFAULT_TMPFS_SLOTS: usize = 192;
-pub const fn tmpfs_slots(value: Option<&str>) -> usize {
-    let count = budget(value, DEFAULT_TMPFS_SLOTS, 384);
-    assert!(count >= 32);
-    count
-}
-
-// Each large service has a private stack, followed by any tmpfs blocks.
-// The unmapped gap below the grant guards against downward stack growth.
-// Large metadata arrays also have temporary copies during service startup.
-// The expanded file/path budgets can put the initial frame above 1 MiB.
-// Use the same workload options in the linker layout and the monitor.
-const EXPANDED_METADATA: bool = tmpfs_slots(option_env!("WORKLOAD_TMPFS_SLOTS")) > DEFAULT_TMPFS_SLOTS
-    || tmpfs_slots(option_env!("PEER_TMPFS_SLOTS")) > DEFAULT_TMPFS_SLOTS
-    || tmpfs_slots(option_env!("LOOPBACK_TMPFS_SLOTS")) > DEFAULT_TMPFS_SLOTS
-    || budget(option_env!("WORKLOAD_TMPFS_PATH_BYTES"), 112, 256) > 112;
-// Wide records scale with endpoint count. Keep their backing storage out
-// of the fixed low image when the service has a guarded stack grant.
-pub const STACK_SOCKET_BUFFERS: bool = LARGE_KERNEL_STACK
-    && (SOCKET_PAYLOAD > 1024 || SOCKET_PAYLOAD * SOCKET_ENDPOINTS >= 48 * 1024);
-pub const SERVICE_STACK_BYTES: usize = if !LARGE_KERNEL_STACK { 0 }
-    else if EXPANDED_METADATA || STACK_SOCKET_BUFFERS { 2 << 20 } else { 1 << 20 };
-const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
-pub const WORKER_VMS: usize = if CORE_THREADS > 1 { 8 } else { SERVICE_WORKERS + PRIMARY_CHILDREN };
-// The monitor schedules global VM indices. A service sees only the local
-// indices in its own bank and can reuse the same layout as another service.
-pub const BANK_WORKERS: usize = if PEER_FORK {
-    maximum(&[PRIMARY_CHILDREN, PEER_CHILDREN, SECOND_CHILDREN, FOURTH_CHILDREN])
-} else { WORKER_VMS };
-// Extra thread contexts for forked primary processes follow the dedicated
-// primary and exec endpoints. Worker leaders come after every bank's helpers.
-pub const PRIMARY_HELPERS: usize = if PRIMARY_CHILDREN == 0 { 0 } else {
-    match option_env!("PRIMARY_FORK_THREADS") {
-        Some(value) if matches!(value.as_bytes(), b"0") => 0,
-        value => budget(value, 0, u8::MAX as usize),
-    }
-};
-pub const PRIMARY_HELPER_BASE: usize = EXEC_ENDPOINTS;
-const WORKER_BASE: usize = if PEER_FORK {
-    maximum(&[EXEC_ENDPOINTS + PRIMARY_HELPERS, PEER_THREAD_SLOTS,
-        if SECOND_CHILDREN > 0 { SECOND_ENDPOINTS } else { 0 },
-        if FOURTH_CHILDREN > 0 { FOURTH_ENDPOINTS } else { 0 }])
-} else { EXEC_ENDPOINTS + CORE_THREADS - 1 };
-pub const fn worker_bank(worker: usize) -> Option<usize> {
-    if !PEER_FORK || primary_worker(worker) || worker < PEER_CHILDREN { return None; }
-    let mut i = 0;
-    let mut end = PEER_CHILDREN;
-    while i < BUDGETS.len() {
-        end += BUDGETS[i].1;
-        if worker < end { return Some(i); }
-        i += 1;
-    }
-    panic!("unassigned worker")
-}
-pub const fn local_worker(worker: usize) -> usize {
-    if primary_worker(worker) { return worker - SERVICE_WORKERS; }
-    match worker_bank(worker) {
-        Some(i) => worker - PROCESS_SLOTS[i].first_worker,
-        None => worker,
-    }
-}
-pub const fn worker_mailbox(local: usize) -> usize { WORKER_BASE + local }
-pub const fn worker_table(local: usize) -> usize { if local == 0 { 1 } else if PEER_FORK { THREAD_SLOTS + local } else { local + 3 } }
-const fn endpoints(threads: usize, children: usize) -> usize {
-    if children == 0 { threads } else { worker_mailbox(children) }
-}
-// Workers lease helpers from the same pool as the other prefork
-// processes. No helper endpoint is tied to a worker's ordinal.
-const BASE_ENDPOINTS: usize = worker_mailbox(BANK_WORKERS);
-const RESERVED_HELPERS: usize = if PEER_FORK { PEER_THREAD_SLOTS - 1 }
-    else if WORKER_VMS == 0 { 0 } else { EXEC_THREADS - 1 + CORE_THREADS - 1 };
-const BASE_HELPERS: usize = RESERVED_HELPERS + if CORE_THREADS > 1 { THREAD_SLOTS - 1 } else { 0 };
-pub const THREAD_POOL_LIMIT: usize = budget(option_env!("LINUX_THREAD_POOL"), BASE_HELPERS, THREAD_CONTEXT_LIMIT - 1);
-const _: () = assert!(THREAD_POOL_LIMIT <= BASE_HELPERS || CORE_THREADS > 1);
-const _: () = assert!(MAX_THREAD_CONTEXTS <= THREAD_CONTEXT_LIMIT);
-// Execution capacity is independent of the maximum number of live threads.
-pub const WORKER_VCPUS: usize = match option_env!("LINUX_WORKER_VCPUS") {
-    None => 1,
-    Some(n) => match n.as_bytes() { b"" | b"1" => 1, b"2" => 2, _ => panic!("unsupported worker vCPU count") },
-};
-const _: () = assert!(WORKER_VCPUS == 1 || WORKER_VMS != 0);
-pub const PRIMARY_ENDPOINTS: usize = if PEER_FORK { endpoints(EXEC_ENDPOINTS, PRIMARY_CHILDREN) } else { BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(RESERVED_HELPERS) };
-pub const PEER_ENDPOINTS: usize = endpoints(PEER_THREAD_SLOTS, PEER_CHILDREN);
-// Manager and monitor must assign identical handles for any launch plan.
-// The original namespaces end at 44. Reserve a device and up to three
-// system banks (initial process, exec and fork), then the requested banks.
-pub const MAILBOX_BASE: usize = 45;
-const BANK_CAPACITY: usize = 3 + ADDITIONAL_PROCESSES + WORKER_VMS + PRIVATE_ETHERNET as usize;
-// Scheduling, namespace and unbind operations use the low byte of the
-// CPUID leaf. Put those handles first. Reply grants use a 24-bit operand.
-pub const WORKER_SCHEDULE: usize = MAILBOX_BASE + PRIMARY_ENDPOINTS + 1 + BANK_CAPACITY;
-pub const ADDITIONAL_SCHEDULE: usize = WORKER_SCHEDULE + 2 * WORKER_VMS;
-// Each additional process has a service, each with a schedule and namespace.
-pub const PEER_MAILBOX_HANDLE: usize = ADDITIONAL_SCHEDULE + 4 * ADDITIONAL_PROCESSES;
-pub const EXTRA_REPLIES: usize = PEER_MAILBOX_HANDLE + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS;
-// FIND_MAILBOX returns a 24-bit binding handle. Only schedules and namespaces use the low byte.
-const _: () = assert!(PEER_MAILBOX_HANDLE <= 256 && REPLY_END <= 1 << 24);
-// The first four replies already have handles 16..20.
-pub const REPLY_END: usize = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
-pub const SOCKET_ENDPOINTS: usize = maximum(&[PRIMARY_ENDPOINTS, PEER_ENDPOINTS, endpoints(SECOND_ENDPOINTS, SECOND_CHILDREN), endpoints(FOURTH_ENDPOINTS, FOURTH_CHILDREN)]);
-const _: () = assert!(SOCKET_ENDPOINTS <= u8::MAX as usize);
-pub const fn core_thread_mailbox(slot: usize) -> usize {
-    assert!(slot < CORE_THREADS);
-    if slot == 0 { THREAD_SLOTS - 1 } else { EXEC_ENDPOINTS + slot - 1 }
-}
-// The prefork workload shares helper contexts. Leader endpoints retain their
-// process identity for fork, exec and descriptor inheritance.
-pub const THREAD_POOL_ENDPOINTS: [usize; THREAD_POOL_LIMIT] = {
-    let mut endpoints = [0; THREAD_POOL_LIMIT];
-    let mut i = 0;
-    while i < THREAD_POOL_LIMIT {
-        // Prefer the last reserved helpers for smaller pools, then append
-        // extra endpoints beyond the worker leaders.
-        let slot = RESERVED_HELPERS.saturating_sub(THREAD_POOL_LIMIT) + i;
-        endpoints[i] = if PEER_FORK { i + 1 }
-            else if slot >= RESERVED_HELPERS { BASE_ENDPOINTS + slot - RESERVED_HELPERS }
-            else if slot < EXEC_THREADS - 1 { exec_thread_mailbox(slot + 1) }
-            else { core_thread_mailbox(slot - (EXEC_THREADS - 1) + 1) };
-        i += 1;
-    }
-    endpoints
-};
-// Each additional destination owns a distinct bank, even when it uses
-// the same local thread slots as another process.
-pub const SECOND_SERVICE: bool = matches!(option_env!("SECOND_STREAM_IMAGE_FILES"), Some(path) if !path.is_empty());
-const fn thread_budget(value: Option<&str>) -> usize {
-    budget(value, THREAD_SLOTS, THREAD_CONTEXT_LIMIT)
-}
-pub const fn budget(value: Option<&str>, default: usize, capacity: usize) -> usize {
-    let Some(value) = value else { return default; };
-    if value.is_empty() { return default; }
-    let mut count = 0;
-    let mut i = 0;
-    while i < value.len() {
-        let byte = value.as_bytes()[i];
-        assert!(byte.is_ascii_digit());
-        count = count * 10 + (byte - b'0') as usize;
-        assert!(count <= capacity, "requested resource exceeds capacity");
-        i += 1;
-    }
-    assert!(count > 0);
-    count
-}
-pub const SECOND_ENDPOINTS: usize = if SECOND_SERVICE {
-    thread_budget(option_env!("SECOND_STREAM_THREADS"))
-} else { 0 };
-pub const PAIR_COPY: bool = matches!(option_env!("PRIVATE_PAIR_COPY"), Some(mode) if matches!(mode.as_bytes(), b"1"));
-const _: () = assert!(!PAIR_COPY || SECOND_SERVICE && WORKER_VMS == 0);
-pub const LOOPBACK_SERVICE: bool = matches!(option_env!("LOOPBACK_IMAGE_FILES"), Some(path) if !path.is_empty());
-const _: () = assert!(!LOOPBACK_SERVICE || SECOND_SERVICE && !PAIR_COPY);
-pub const FOURTH_SERVICE: bool = PAIR_COPY || LOOPBACK_SERVICE;
-pub const ADDITIONAL_PROCESSES: usize = SECOND_SERVICE as usize + FOURTH_SERVICE as usize;
-pub const FOURTH_ENDPOINTS: usize = if LOOPBACK_SERVICE {
-    thread_budget(option_env!("LOOPBACK_THREADS"))
-} else if PAIR_COPY { THREAD_SLOTS } else { 0 };
-// Each process has a leader on its scheduled vCPU. Additional contexts and
-// reply slots are packed independently, with no gaps between allocations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProcessSlots {
-    pub mailbox: usize,
-    pub threads: usize,
-    pub helpers: usize,
-    pub first_worker: usize,
-    pub workers: usize,
-}
-
-impl ProcessSlots {
-    pub const fn endpoints(&self) -> usize { endpoints(self.threads, self.workers) }
-    pub fn local(&self, mailbox: usize) -> Option<usize> {
-        mailbox.checked_sub(self.mailbox).filter(|&slot| slot < self.endpoints())
-    }
-}
-
-pub const fn process_slots<const N: usize>(base: usize, budgets: &[(usize, usize)]) -> [ProcessSlots; N] {
-    assert!(budgets.len() == N);
-    let mut slots = [ProcessSlots { mailbox: base, threads: 0, helpers: 0, first_worker: 0, workers: 0 }; N];
-    let mut next = base;
-    let mut first_worker = PEER_CHILDREN;
-    let mut helpers = 0;
-    let mut i = 0;
-    while i < N {
-        let (threads, workers) = budgets[i];
-        assert!(threads != 0 && threads <= MAX_THREAD_CONTEXTS && threads <= SOCKET_ENDPOINTS);
-        slots[i] = ProcessSlots { mailbox: next, threads, helpers, first_worker, workers };
-        helpers += threads - 1;
-        first_worker += workers;
-        next = match next.checked_add(slots[i].endpoints()) { Some(n) => n, None => panic!("mailbox overflow") };
-        i += 1;
-    }
-    slots
-}
-
-pub const SECOND_MAILBOX_BASE: usize = 2 * SOCKET_ENDPOINTS;
-const BUDGETS: &[(usize, usize)] = if FOURTH_SERVICE { &[(SECOND_ENDPOINTS, SECOND_CHILDREN), (FOURTH_ENDPOINTS, FOURTH_CHILDREN)] }
-    else if SECOND_SERVICE { &[(SECOND_ENDPOINTS, SECOND_CHILDREN)] } else { &[] };
-pub const PROCESS_SLOTS: [ProcessSlots; ADDITIONAL_PROCESSES] =
-    process_slots(SECOND_MAILBOX_BASE, BUDGETS);
-pub const ADDITIONAL_ENDPOINTS: usize = match PROCESS_SLOTS.last() {
-    Some(last) => last.mailbox - SECOND_MAILBOX_BASE + last.endpoints(),
-    None => 0,
-};
-const _: () = assert!(!SECOND_SERVICE || PRIVATE_ETHERNET && CONTAINER_PROCESS && WORKER_VCPUS == 1);
-pub const MAILBOX_COUNT: usize = 6 + 2 * SOCKET_ENDPOINTS;
-pub const fn exec_thread_mailbox(slot: usize) -> usize {
-    assert!(slot < EXEC_THREADS);
-    if slot == 0 { if CONTAINER_PROCESS { THREAD_SLOTS } else { 2 } } else if EXEC_THREADS == 2 { 1 } else { THREAD_SLOTS + slot - 1 }
-}
-pub const REPORT_RUNTIME: usize = 360;
-pub const REPORT_SCHEDULER: usize = REPORT_RUNTIME + size_of::<u64>();
-pub const REPORT_JIT: usize = REPORT_SCHEDULER + 4 * size_of::<u64>();
-pub const REPORT_VCPUS: usize = REPORT_JIT + 4 * size_of::<u64>();
-pub const REPORT_PROCESS: usize = REPORT_VCPUS + 8;
-pub const REPORT_UNSUPPORTED: usize = REPORT_PROCESS + 256;
-pub const REPORT_WORKERS: usize = REPORT_UNSUPPORTED + 128;
-pub const WORKER_REPORT_SIZE: usize = 32;
-pub const REPORT_EXITS: usize = REPORT_WORKERS + WORKER_VMS * WORKER_REPORT_SIZE;
-const EXIT_BYTES: usize = 128;
-pub const REPORT_WORKER_CALLS: usize = REPORT_EXITS + EXIT_BYTES;
-pub const WORKER_CALL_BYTES: usize = 256;
-pub const REPORT_ALLOCATION_FAILURES: usize = REPORT_WORKER_CALLS + WORKER_VMS * WORKER_CALL_BYTES;
-pub const ALLOCATION_FAILURE_BYTES: usize = 64;
-pub const REPORT_CORE_CALLS: usize = REPORT_ALLOCATION_FAILURES + WORKER_VMS * ALLOCATION_FAILURE_BYTES;
-pub const CORE_CALL_BYTES: usize = CORE_THREADS * 16;
-pub const REPORT_BYTES: usize = REPORT_CORE_CALLS + CORE_CALL_BYTES;
-pub const DIAGNOSTIC: bool = matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
-const _: () = assert!(!DIAGNOSTIC || REPORT_BYTES <= 4096, "worker diagnostics exceed the report page");
-pub const RANDOM_WORD_LEAF: u32 = 0x4000_8400;
-pub const RETIRE_LEAF: u32 = 0x4000_8300;
-pub const WRITER_RETIRE_HANDLE: u32 = 1;
-pub const CONTENTION_READER_SIGNAL: u32 = 2;
-// This handle is free in the container-launch profile; the SQLite workload
-// uses it independently. Only the manager can install its target.
-pub const LISTENER_READY_SIGNAL: u32 = 2;
-pub const EXEC_AFTER_LISTEN: bool = matches!(option_env!("CONTAINER_EXEC_AFTER_LISTEN"), Some(s) if matches!(s.as_bytes(), b"1"));
-pub const SOCKET_BELL_BASE: u32 = 4;
-pub const DOORBELL_LEAF: u32 = 0x40006402;
-pub const REGION_PAGES: usize = PRIVATE_ETHERNET as usize
-    + (SECOND_SERVICE && !PAIR_COPY) as usize + LOOPBACK_SERVICE as usize;
-pub const STREAM_BASE: usize = SOCKET_BASE + 2 * SOCKET_ENDPOINTS * 4096;
-pub const STREAM_PAGES: usize = REGION_PAGES * 2 * local_stream::Endpoints::PAGES;
-const _: () = assert!(STREAM_BASE + STREAM_PAGES * 4096 <= 0x400000);
-pub const REGION_BASE: usize = BASE + Direction::SocketCall.index() * 4096;
-pub const MAILBOX_END: usize = REGION_BASE + REGION_PAGES * 4096;
-pub const TEST_REPORT: usize = MAILBOX_END;
-pub const MAC_BYTES: usize = 6;
-const ETHERNET_HEADER: usize = 2 * MAC_BYTES + 2;
-pub const FRAME_CAPACITY: usize = 2048;
-pub const MAX_FRAME: usize = MAC_BYTES + FRAME_CAPACITY;
-
-// Kernel/app wire format: sequence, request-only payload length, then prefix.
-pub const TOKEN_BYTES: usize = size_of::<u64>();
-pub const PREFIX_START: usize = TOKEN_BYTES + size_of::<u16>();
-pub const PREFIX_BYTES: usize = 4;
-pub const WEB_LIMIT: usize = 1024;
-// A local packet and its credentials, descriptor words and count must fit
-// in one reply. The request header is larger and sets the frame ceiling.
-const CONTROL_RESERVE: usize = 12 + 4 * RIGHTS_LIMIT + 1;
-const MAX_SOCKET_PAYLOAD: usize = FRAME_CAPACITY - 32;
-pub const LOCAL_SOCKET_BYTES: usize = budget(option_env!("LOCAL_SOCKET_BYTES"),
-    256, MAX_SOCKET_PAYLOAD - CONTROL_RESERVE);
-pub const SOCKET_PAYLOAD: usize = maximum(&[1024, (LOCAL_SOCKET_BYTES + CONTROL_RESERVE).next_multiple_of(8)]);
-pub const REQUEST_BYTES: usize = PREFIX_START + PREFIX_BYTES;
-pub const RESPONSE_BYTES: usize = TOKEN_BYTES + PREFIX_BYTES;
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Manager,
-    App,
-    Kernel,
-    Nic,
-    Web,
-    Linux,
-    Shell,
-    ForkChild,
-    Worker(usize),
-    ExecChild,
-    SqlWriter,
-    SqlRecovery,
-    PeerProcess,
-    SecondProcess,
-}
-// The worker's vfork child uses a separate process table on the worker's mailbox.
-pub const SUBPROCESS_TABLE: usize = 2;
-pub const PREFORK: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork"));
-pub const EXEC_GENERATION: u32 = 1 << 31;
-pub const EXEC_CHILD_PATH: &str = match option_env!("LINUX_EXEC_CHILD") { Some(s) => s, None => "" };
-pub const WORKER_PROGRAMS: [(&str, u32); 8] = [
-    (EXEC_CHILD_PATH, 2), ("/usr/bin/ruby3.3", 3), ("/opt/venv/bin/python3.14", 4),
-    ("/bin/sh", 5), ("/usr/bin/id", 6), ("/usr/bin/rm", 7),
-    ("/usr/bin/env", 8), ("/usr/bin/chmod", 9),
-];
-pub const EXEC_CHILD: bool = !EXEC_CHILD_PATH.is_empty();
-// All exec threads share one scheduling grant. Larger groups get separate
-// kernel request channels after the original four endpoints.
-pub const EXEC_THREADS: usize = budget(option_env!("LINUX_EXEC_THREADS"), 1, THREAD_CONTEXT_LIMIT);
-const _: () = assert!(EXEC_THREADS == 1 || EXEC_CHILD);
-const _: () = assert!(!EXEC_CHILD || PREFORK || CONTAINER_PROCESS);
-const _: () = assert!(!CONTAINER_PROCESS || EXEC_CHILD && EXEC_THREADS == 1 && CORE_THREADS == 1);
-pub const SQL_CONTENTION: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-contention"));
-pub const SQL_RECOVERY_TEST: bool = (SQL_CONTENTION || matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-file")))
-    && matches!(option_env!("LINUX_EXECUTABLE"), Some(name) if matches!(name.as_bytes(), b"sqlite3"))
-    && matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
-impl Role {
-    pub const fn primary_socket_slot(self) -> Option<usize> {
-        match self {
-            Self::Worker(worker) => Some(worker_mailbox(local_worker(worker))),
-            Self::Linux | Self::SecondProcess | Self::PeerProcess => Some(0),
-            Self::Shell | Self::SqlWriter | Self::ForkChild => Some(THREAD_SLOTS - 1),
-            Self::SqlRecovery => Some(2),
-            Self::ExecChild => Some(exec_thread_mailbox(0)),
-            _ => None,
-        }
-    }
-    pub fn accepts_reply(self, mailbox: usize, lane: usize, roles: &[Role]) -> bool {
-        match self {
-            Self::Linux => lane < primary_socket_capacity(roles) && mailbox == primary_thread_mailbox(lane),
-            Self::SecondProcess => lane == 0 && PROCESS_SLOTS.iter().any(|slots| mailbox < slots.threads),
-            Self::PeerProcess if PEER_FORK => mailbox == 0,
-            Self::PeerProcess => mailbox < PEER_THREAD_SLOTS,
-            Self::ExecChild => (0..EXEC_THREADS).any(|i| exec_thread_mailbox(i) == mailbox),
-            Self::ForkChild => (0..CORE_THREADS).any(|i| core_thread_mailbox(i) == mailbox),
-            Self::Worker(worker) => mailbox == worker_mailbox(local_worker(worker)),
-            other => other.primary_socket_slot() == Some(mailbox),
-        }
-    }
-    pub fn linux_abi(self) -> bool {
-        matches!(self, Self::Linux | Self::SecondProcess | Self::PeerProcess | Self::Shell | Self::ForkChild | Self::Worker(_) | Self::ExecChild | Self::SqlWriter | Self::SqlRecovery)
-    }
-}
-// Only the dedicated exec mailbox can be skipped in a primary grant.
-pub fn primary_socket_capacity(roles: &[Role]) -> usize {
-    if EXEC_THREADS == 2 && roles.contains(&Role::ExecChild) { return 1; }
-    if PRIMARY_THREADS > THREAD_SLOTS && roles.contains(&Role::ExecChild)
-        && roles.iter().filter_map(|role| role.primary_socket_slot()).all(|i| i == 0 || i >= THREAD_SLOTS) {
-        return PRIMARY_THREADS;
-    }
-    roles.iter().filter_map(|role| role.primary_socket_slot())
-        .filter(|slot| *slot != 0).min().unwrap_or(THREAD_SLOTS)
-}
-
-#[test]
-fn private_mailboxes_leave_space_for_report_and_dma() {
-    assert_eq!(REGION_BASE, Direction::WebResponse.address() + 4096);
-    assert!(TEST_REPORT + 4096 <= DMA_BASE);
-    assert!(DMA_BASE + DMA_BYTES <= 0x1c0000);
-}
-
-#[test]
-fn expanded_mailboxes_never_cover_grants_or_the_driver_stack() {
-    assert_eq!(Direction::SocketCall.address(), SOCKET_BASE);
-    let bytes = SOCKET_ENDPOINTS * 4096;
-    assert_eq!(Direction::SocketReturn.address(), SOCKET_BASE + bytes);
-    assert!(SOCKET_BASE + 2 * bytes <= 0x400000);
-    assert!(SOCKET_BASE >= KERNEL_INDEX_BASE && SOCKET_BASE >= DMA_BASE + DMA_BYTES);
-}
-
-#[test]
-fn primary_socket_grant_stops_at_the_first_sibling_mailbox() {
-    assert_eq!(primary_socket_capacity(&[Role::App, Role::Linux]), THREAD_SLOTS);
-    assert_eq!(primary_socket_capacity(&[Role::Shell, Role::Linux]), THREAD_SLOTS - 1);
-    assert_eq!(primary_socket_capacity(&[Role::SqlWriter, Role::Linux, Role::SqlRecovery]), 2);
-}
-
-#[test]
-fn exec_thread_mailboxes_fit_the_image_and_do_not_overlap_other_processes() {
-    let mut used = [false; SOCKET_ENDPOINTS];
-    let main = primary_socket_capacity(&[Role::ExecChild, Role::Linux, Role::ForkChild]);
-    used[..main].fill(true);
-    used[Role::ForkChild.primary_socket_slot().unwrap()] = true;
-    for slot in 0..EXEC_THREADS {
-        let mailbox = exec_thread_mailbox(slot);
-        assert!(!used[mailbox]);
-        used[mailbox] = true;
-    }
-    for slot in 1..CORE_THREADS {
-        let mailbox = core_thread_mailbox(slot);
-        assert!(!used[mailbox]);
-        used[mailbox] = true;
-    }
-    let mut tables = [false; PROCESS_TABLES];
-    for table in [0, SUBPROCESS_TABLE, THREAD_SLOTS - 1] { tables[table] = true; }
-    for worker in 0..BANK_WORKERS {
-        assert!(!core::mem::replace(&mut used[worker_mailbox(worker)], true));
-        assert!(!core::mem::replace(&mut tables[worker_table(worker)], true));
-        assert!(!THREAD_POOL_ENDPOINTS.contains(&worker_mailbox(worker)));
-    }
-    for worker in 0..WORKER_VMS {
-        let slot = worker_mailbox(local_worker(worker));
-        for mailbox in 0..SOCKET_ENDPOINTS {
-            assert_eq!(Role::Worker(worker).accepts_reply(mailbox, 0, &[]), mailbox == slot);
-        }
-    }
-    for (i, &endpoint) in THREAD_POOL_ENDPOINTS.iter().enumerate() {
-        assert!(endpoint < SOCKET_ENDPOINTS);
-        assert!(!THREAD_POOL_ENDPOINTS[..i].contains(&endpoint));
-    }
-    assert!(MAILBOX_END <= DMA_BASE); // DMA region in guest_layout.ld
-    assert!(MAILBOX_END <= TEST_REPORT && TEST_REPORT + 4096 <= DMA_BASE);
-}
-
-#[derive(Clone, Copy)]
-pub enum Direction {
-    Rx,
-    Tx,
-    Request,
-    Response,
-    WebRequest,
-    WebResponse,
-    SocketCall,
-    SocketReturn,
-}
-// Each physical mailbox in a bank occupies one aligned EPT page. A
-// monitor-written request is the only direction without a guest writer.
-const _: () = {
-    assert!(BASE % 4096 == 0 && REGION_BASE == BASE + Direction::SocketCall.index() * 4096);
-    assert!(core::mem::align_of::<Page>() == 4096);
-    let mut assigned = [false; MAILBOX_COUNT];
-    let mut i = 0;
-    while i < Direction::ALL.len() {
-        let d = Direction::ALL[i];
-        assert!(d.guest_writer().is_none() == matches!(d, Direction::SocketCall));
-        assert!(d.reverse().reverse() as usize == d as usize);
-        assert!(d.reverse().pages() == d.pages());
-        let mut slot = 0;
-        while slot < d.pages() {
-            let index = d.index() + slot;
-            assert!(!assigned[index]);
-            assigned[index] = true;
-            slot += 1;
-        }
-        i += 1;
-    }
-    let mut page = 0;
-    while page < MAILBOX_COUNT {
-        assert!(assigned[page]);
-        page += 1;
-    }
-};
-
-impl Direction {
-    pub const ALL: [Self; 8] = [
-        Self::Rx,
-        Self::Tx,
-        Self::Request,
-        Self::Response,
-        Self::WebRequest,
-        Self::WebResponse,
-        Self::SocketCall,
-        Self::SocketReturn,
-    ];
-    pub const fn address(self) -> usize {
-        match self {
-            Self::SocketCall => SOCKET_BASE,
-            Self::SocketReturn => SOCKET_BASE + SOCKET_ENDPOINTS * 4096,
-            _ => BASE + self.index() * 4096,
-        }
-    }
-    pub const fn index(self) -> usize {
-        match self {
-            Self::SocketReturn => Self::SocketCall as usize + SOCKET_ENDPOINTS,
-            _ => self as usize,
-        }
-    }
-    pub const fn pages(self) -> usize {
-        match self {
-            Self::SocketCall | Self::SocketReturn => SOCKET_ENDPOINTS,
-            _ => 1,
-        }
-    }
-    // Socket requests are copied by the monitor. No guest owns the call page.
-    pub const fn guest_writer(self) -> Option<Role> {
-        Some(match self {
-            Self::Rx => Role::Nic,
-            Self::Tx | Self::Request | Self::WebRequest => Role::Kernel,
-            Self::Response => Role::App,
-            Self::WebResponse => Role::Web,
-            Self::SocketCall => return None,
-            Self::SocketReturn => Role::Kernel,
-        })
-    }
-    pub const fn reverse(self) -> Self {
-        match self {
-            Self::Rx => Self::Tx,
-            Self::Tx => Self::Rx,
-            Self::Request => Self::Response,
-            Self::Response => Self::Request,
-            Self::WebRequest => Self::WebResponse,
-            Self::WebResponse => Self::WebRequest,
-            Self::SocketCall => Self::SocketReturn,
-            Self::SocketReturn => Self::SocketCall,
-        }
-    }
-    fn permits(self, size: usize) -> bool {
-        match self {
-            Self::Rx => ((MAC_BYTES + ETHERNET_HEADER)..=MAX_FRAME).contains(&size),
-            Self::Tx => (ETHERNET_HEADER..=FRAME_CAPACITY).contains(&size),
-            Self::SocketCall => (32..=32 + SOCKET_PAYLOAD).contains(&size),
-            Self::SocketReturn => (8..=8 + SOCKET_PAYLOAD).contains(&size),
-            Self::Request => size == REQUEST_BYTES,
-            Self::Response => size == RESPONSE_BYTES,
-            Self::WebRequest | Self::WebResponse => {
-                (TOKEN_BYTES + 1..=TOKEN_BYTES + WEB_LIMIT).contains(&size)
-            }
-        }
-    }
-}
-// Package slots occupy fds 24..32. Each service-owned slot publishes the
-// one-based manifest index and 32-bit read cursor together, so recycling a
-// descriptor also resets its offset. The monitor checks the manifest on use.
-pub const PROC_MAPS_INDEX: usize = u32::MAX as usize - 1;
-// Worker command lines reuse the package descriptor cursor. The monitor
-// resolves these synthetic indices only within the caller's mailbox bank.
-pub const CMDLINE_BASE: usize = 1 << 31;
-pub fn command_index(pid: u32) -> Option<usize> {
-    let index = CMDLINE_BASE + pid as usize;
-    (pid != 0 && index < PROC_MAPS_INDEX).then_some(index)
-}
-pub const RIGHTS_LIMIT: usize = 8;
 #[path = "package_table.rs"]
 mod package_table;
-pub use package_table::{PackageSlots, PackageTable, PACKAGE_FD};
-pub(crate) use package_table::PACKAGE_SLOTS;
-use package_table::PackageShard;
+pub use package_table::{PackageSlots, PackageTable};
+
+pub const PACKAGE_FD: u64 = 24;
+pub const PACKAGE_SLOTS: usize = 8;
+// The final handle is reserved for stdin redirected from an image file.
+const PACKAGE_HANDLES: usize = PACKAGE_SLOTS + 1;
+// Fork copies handles and shares descriptions. Spread both across the
+// service's existing reply pages. No extra mappings or writers are needed.
+const TABLES_PER_PAGE: usize = PROCESS_TABLES.div_ceil(SOCKET_ENDPOINTS);
+const PACKAGE_DESCRIPTIONS: usize = budget(option_env!("PACKAGE_DESCRIPTIONS"),
+    PACKAGE_SLOTS * PROCESS_TABLES, PACKAGE_SLOTS * PROCESS_TABLES);
+const DESCRIPTIONS_PER_PAGE: usize = PACKAGE_DESCRIPTIONS.div_ceil(SOCKET_ENDPOINTS);
+const _: () = assert!(PACKAGE_DESCRIPTIONS >= PACKAGE_SLOTS);
+// One atomic slot publishes the one-based description and descriptor flag
+// together. Zero is vacant. Only the service mutates flags, the monitor
+// copies the whole slot at fork and reads the description for mmap.
+const CLOSE_ON_EXEC: u16 = 1 << 15;
+const _: () = assert!(PACKAGE_DESCRIPTIONS < CLOSE_ON_EXEC as usize);
+// Each live handle or queued descriptor owns one reference. A service
+// queues at most one batch per event object, indexed by its u128 mask.
+const _: () = assert!(PACKAGE_HANDLES * PROCESS_TABLES + (u128::BITS as usize + 1) * RIGHTS_LIMIT < u16::MAX as usize);
+struct PackageShard {
+    handles: [[AtomicU32; PACKAGE_HANDLES]; TABLES_PER_PAGE],
+    descriptions: [AtomicU64; DESCRIPTIONS_PER_PAGE],
+    references: [AtomicU16; DESCRIPTIONS_PER_PAGE],
+}
+impl PackageShard {
+    const fn new() -> Self {
+        Self {
+            handles: [const { [const { AtomicU32::new(0) }; PACKAGE_HANDLES] }; TABLES_PER_PAGE],
+            descriptions: [const { AtomicU64::new(0) }; DESCRIPTIONS_PER_PAGE],
+            references: [const { AtomicU16::new(0) }; DESCRIPTIONS_PER_PAGE],
+        }
+    }
+}
+
+
 // Guests may observe process state but cannot publish it. EPT enforces
 // this even for raw guest stores. Host tests also simulate the monitor.
 mod process_state {

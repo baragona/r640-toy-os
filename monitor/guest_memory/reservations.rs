@@ -3,7 +3,7 @@
 //! IPC, and code views. Nothing here installs a guest PTE or an EPT grant.
 use super::PAGE;
 
-use super::sparse_pages::START;
+pub(super) const START: usize = 1 << 39; // First address above PML4 slot zero.
 const END: usize = 1 << 47; // lower canonical half with four-level paging
 const ENOMEM: i32 = 12;
 const EINVAL: i32 = 22;

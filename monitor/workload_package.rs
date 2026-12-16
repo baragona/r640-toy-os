@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // Serves read/pread/mmap of files packaged into the workload image directly from the monitor.
+pub(super) const MAP_DENYWRITE: u64 = 0x800;
 use super::guest_memory::Ram;
 use super::service_request_encoding::{PREAD, READ};
 use super::guest_memory_layout::{PackageTable, PROC_MAPS_INDEX};
@@ -45,7 +46,7 @@ pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Opti
         // alias or turn a shared mapping into a private writable one.
         9 if d == 1 && c == 1 => ram.map_shared_package(index, f as usize, b as usize),
         9 if d == 1 => Err(13),
-        9 if d & !(0x10 | super::forwarded_linux_syscalls::MAP_DENYWRITE) == 2 && matches!(c, 1 | 3 | 5) => ram.map_packaged_file(
+        9 if d & !(0x10 | MAP_DENYWRITE) == 2 && matches!(c, 1 | 3 | 5) => ram.map_packaged_file(
             index,
             f as usize,
             a as usize,

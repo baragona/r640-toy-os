@@ -2,9 +2,13 @@
 // Root of the in-guest CPL0 Linux syscall shim: wires the local handlers,
 // user-access helpers and monitor copy requests; built by build_shim.sh.
 #![no_std]
-#[path = "../abi/launch_packet_limits.rs"]
-mod launch_packet_limits;
-mod shim_local_syscalls;
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    // SAFETY: UD2 retires the current guest without touching memory.
+    unsafe { core::arch::asm!("ud2", options(noreturn, nostack)) }
+}
+use toy_abi::launch_packet_limits;
+use toy_linux_abi::shim_local_syscalls;
 use shim_local_syscalls::futex_queue;
 core::arch::global_asm!(
     include_str!("shim_entry.S"),
@@ -21,7 +25,7 @@ core::arch::global_asm!(
     options(att_syntax)
 );
 
-mod guest_page_tables;
+use toy_linux_abi::guest_page_tables;
 mod argv_environment_staging;
 
 mod initial_user_stack;

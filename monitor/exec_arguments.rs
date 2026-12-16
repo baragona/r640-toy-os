@@ -30,39 +30,6 @@ pub fn read_exe_link(ram: &Ram, path: usize, dst: usize, capacity: usize, execut
 
 const STRINGS: usize = launch_packet_limits::INITIAL_SP + launch_packet_limits::STRING_OFFSET;
 
-// Keep at most one page of argv per worker, private to its service bank.
-// Follow the argument offsets: script interpreters can append arguments
-// physically after the environment, so the string arena is not an argv slice.
-pub(super) struct CommandLine {
-    bytes: [u8; super::guest_memory::PAGE],
-    len: usize,
-    pid: u32,
-}
-impl CommandLine {
-    pub const fn new() -> Self { Self { bytes: [0; super::guest_memory::PAGE], len: 0, pid: 0 } }
-
-    pub fn replace(&mut self, pid: u32, args: &Arguments) {
-        self.pid = pid;
-        self.len = 0;
-        for &offset in &args.offsets[..args.counts[0]] {
-            let tail = &args.strings[offset..args.used];
-            let Some(end) = tail.iter().position(|&b| b == 0) else { break; };
-            let n = (end + 1).min(self.bytes.len() - self.len);
-            self.bytes[self.len..self.len+n].copy_from_slice(&tail[..n]);
-            self.len += n;
-            if self.len == self.bytes.len() { break; }
-        }
-    }
-
-    pub fn read(&self, pid: u32, offset: usize, out: &mut [u8]) -> Option<usize> {
-        if pid != self.pid { return None; }
-        let rest = self.bytes[..self.len].get(offset..).unwrap_or_default();
-        let n = rest.len().min(out.len());
-        out[..n].copy_from_slice(&rest[..n]);
-        Some(n)
-    }
-}
-
 /// Copy every user pointer before replacing the old address space.
 pub struct Arguments {
     counts: [usize; 2],
@@ -74,6 +41,10 @@ pub struct Arguments {
 }
 
 impl Arguments {
+    pub fn publish(&self, pid: u32, cmd: &mut super::guest_memory::CommandLine) {
+        cmd.replace(pid, &self.offsets[..self.counts[0]], &self.strings[..self.used]);
+    }
+
     pub const fn new() -> Self {
         Self { counts: [0; 2], offsets: [0; launch_packet_limits::EXEC_POINTERS], strings: [0; launch_packet_limits::INITIAL_STACK_END - STRINGS],
             used: 0, filename_offset: 0, session: [0; 8] }
@@ -183,7 +154,7 @@ impl Arguments {
                     *self.offsets.get_mut(count).ok_or(7)? = self.used;
                     // Vector storage exhaustion is E2BIG, not a pathname length error.
                     let remaining = self.strings.get_mut(self.used..).ok_or(7)?;
-                    self.used += super::forwarded_linux_syscalls::copy_cstr(source, addr, remaining)
+                    self.used += super::guest_memory::copy_cstr(source, addr, remaining)
                         .map_err(|errno| if errno == 36 { 7 } else { errno })?;
                     count += 1;
                 }
@@ -500,7 +471,7 @@ fn worker_cmdline_uses_only_argv_and_follows_script_rewrites() {
     args.capture_image_launch(b"\x03\x01old\0\0last\0PRIVATE=value\0", b"/script").unwrap();
     args.executable(&["/script", "/sh"], &[("/script", b"#!/sh -e\n"), ("/sh", b"\x7fELF")], 0).unwrap();
     let generation = &BANK.socket_endpoint(worker_mailbox(0)).unwrap().socket_control().fork_generation;
-    BANK.worker_commands[0].wait(|cmd| cmd.replace(42, &args));
+    BANK.worker_commands[0].wait(|cmd| args.publish(42, cmd));
     let mut out = [0xaa; 64];
     assert_eq!(BANK.read_command(42, 0, &mut out), None);
     generation.store(42 | EXEC_GENERATION, Release);

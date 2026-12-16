@@ -8,6 +8,8 @@ license = "GPL-2.0-only"
 publish = false
 
 [dependencies]
+toy-ipc = { path = "ipc" }
+toy-linux-abi = { path = "linux_abi" }
 toy-abi = { path = "abi" }
 uefi-raw = "=0.13.0"
 
@@ -22,4 +24,22 @@ strip = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [workspace]
-members = ["abi"]
+members = ["abi", "ipc", "linux_abi", "linux_shim", "services/network_and_file_service", "drivers/i350_nic", "resource_manager", "demo_guests"]
+exclude = ["ipc/loom_models"]
+default-members = ["."]
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(role, values("kernel","driver","app","web","manager"))', 'cfg(large_tmpfs)', 'cfg(kernel_index)', 'cfg(linux_diagnostic)', 'cfg(app_fault_test)'] }
+
+[profile.guest]
+lto = true
+codegen-units = 1
+opt-level = "z"
+inherits = "release"
+
+[profile.shim]
+lto = true
+codegen-units = 1
+inherits = "release"
+opt-level = "s"
+strip = false

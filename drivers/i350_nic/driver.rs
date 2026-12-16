@@ -11,9 +11,7 @@ use core::{
     sync::atomic::{fence, Ordering, Ordering::Relaxed},
 };
 
-#[path = "../../abi/nic_driver_calls.rs"]
-#[allow(dead_code)]
-mod nic_driver_calls;
+use toy_abi::nic_driver_calls;
 pub(crate) use nic_driver_calls::SLOTS;
 use nic_driver_calls::{RX_TAIL, TX_TAIL};
 fn call(op: u32) -> u64 {
@@ -23,7 +21,7 @@ fn call(op: u32) -> u64 {
 const RX_END_OF_PACKET: u32 = 1 << 1;
 const RX_FRAME_ERRORS: u32 = 0x97000000;
 const TX_DATA_EOP_FCS_REPORT: u32 = (3 << 20) | (1 << 29) | (1 << 24) | (1 << 25) | (1 << 27);
-pub(crate) const BUFFER: usize = 2048;
+use crate::dma_descriptors::BUFFER;
 const DONE: u32 = 1;
 pub(super) fn run() -> ! {
     // DMA storage contains only atomic integers. Never lend device-owned memory

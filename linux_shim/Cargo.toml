@@ -1,0 +1,20 @@
+[package]
+name = "linux-shim"
+version = "0.3.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+path = "shim_main.rs"
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+toy-abi = { path = "../abi" }
+toy-linux-abi = { path = "../linux_abi" }
+
+[lints]
+workspace = true

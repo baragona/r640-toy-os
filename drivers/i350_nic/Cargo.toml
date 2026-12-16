@@ -1,0 +1,19 @@
+[package]
+name = "i350-driver"
+version = "0.3.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+[[bin]]
+name = "i350-driver"
+path = "main.rs"
+test = false
+bench = false
+
+[dependencies]
+toy-abi = { path = "../../abi" }
+toy-ipc = { path = "../../ipc" }
+
+[lints]
+workspace = true

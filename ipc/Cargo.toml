@@ -1,0 +1,17 @@
+[package]
+name = "toy-ipc"
+version = "0.3.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+[lib]
+path = "lib.rs"
+bench = false
+doctest = false
+
+[dependencies]
+toy-abi = { path = "../abi" }
+
+[lints]
+workspace = true

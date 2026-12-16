@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Sockets: Linux socket calls served by the network and file service, over TCP for external peers and memory streams
 // for local ones. Also dispatches each process's file, pipe and epoll requests.
+#[cfg(test)]
 #[path = "../../ipc/service_request_encoding.rs"]
 mod service_request_encoding;
+#[cfg(not(test))]
+use toy_ipc::service_request_encoding;
 #[path = "process_descriptor_tables.rs"]
 mod process_descriptor_tables;
 use crate::shared_memory_mappings::guest_memory_layout::stream_read_ahead;
@@ -121,13 +124,7 @@ pub struct Sockets<'a> {
 #[derive(Clone, Copy, PartialEq)]
 enum Grant { First, Second, Loopback }
 
-// A standalone pair shares the first stream. With two upstreams the
-// primary listener uses its own loopback grant.
-const SEPARATE_LISTENER: bool = crate::ethernet_ipv4_udp::LOOPBACK_SERVER && crate::shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE;
-// An upstream connection keeps its descriptor while a new socket can
-// independently bind an ephemeral port inside the same service.
-const INDEPENDENT_DIALS: bool = SEPARATE_LISTENER
-    || (crate::event_loop_descriptors::PRIVATE_INET && !crate::ethernet_ipv4_udp::SHARED_LOOPBACK);
+use crate::descriptor_layout::{SEPARATE_LISTENER, INDEPENDENT_DIALS};
 const INBOUND: Grant = if SEPARATE_LISTENER { Grant::Loopback } else { Grant::First };
 
 pub(super) const SECOND_STREAM_PORT: u16 = port(option_env!("SECOND_STREAM_PORT"), STREAM_PEER_PORT);
@@ -257,18 +254,7 @@ impl Listener {
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const LISTENER: u64 = 3;
 use crate::event_loop_descriptors::{FIRST_STREAM as CLIENT, LOW_STREAMS};
-// Independent outbound grants each advertise a full set of lanes. A shared
-// loopback listener instead reserves an accept slot and a second upstream.
-pub(crate) const STREAM_COUNT: usize = if crate::shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE {
-    Lane::COUNT + 2
-} else if INDEPENDENT_DIALS && crate::ethernet_ipv4_udp::SECOND_STREAM_PEER.is_some() {
-    2 * Lane::COUNT
-} else if INDEPENDENT_DIALS && crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
-    // Accept uses all but the reserved outbound slot.
-    Lane::COUNT + 1
-} else {
-    Lane::COUNT
-};
+pub(crate) use crate::descriptor_layout::STREAM_COUNT;
 // Leave one low descriptor each for the shell and console redirection.
 // Larger configurations reserve the remaining numbers above the event range.
 const HIGH_STREAMS: usize = STREAM_COUNT.saturating_sub(LOW_STREAMS);
@@ -298,8 +284,11 @@ const TCP_KEEPIDLE: u64 = 4;
 const TCP_KEEPINTVL: u64 = 5;
 const SO_TYPE: u64 = 3;
 const SO_PASSCRED: u64 = 16;
+#[cfg(test)]
 #[path = "../../abi/unprivileged_identity.rs"]
 mod unprivileged_identity;
+#[cfg(not(test))]
+use toy_abi::unprivileged_identity;
 
 // SCM_CREDENTIALS carries Linux struct ucred. The sender PID comes from
 // the service's record of the process that queued this packet.

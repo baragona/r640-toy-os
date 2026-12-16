@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Linker-placed statics naming the shared IPC pages (regions, streams, NIC,
-// socket call pages, packed file index); the VMM backs them per role's EPT.
+// socket call pages); the VMM backs them per role's EPT.
 
-#[path = "guest_memory_layout.rs"]
+#[cfg(test)]
+#[path = "../ipc/guest_memory_layout.rs"]
 #[allow(dead_code)]
 pub(crate) mod guest_memory_layout;
+#[cfg(not(test))]
+pub(crate) use toy_ipc::guest_memory_layout;
 use guest_memory_layout::{Direction, Endpoint, Page, MAX_FRAME};
 
 #[cfg_attr(not(test), link_section = ".regions")]
@@ -18,50 +21,6 @@ pub static REGIONS: [guest_memory_layout::shared_region::Control; guest_memory_l
 #[used]
 pub static STREAMS: [[guest_memory_layout::local_stream::Endpoints; 2]; guest_memory_layout::REGION_PAGES] =
     [const { [const { guest_memory_layout::local_stream::Endpoints::empty() }; 2] }; guest_memory_layout::REGION_PAGES];
-
-// Use spare index space for path bytes at link time, leaving more room
-// below the kernel entry point for the service stack and its guard page.
-#[cfg(kernel_index)]
-mod index {
-    use crate::open_files::package::PACKAGE_META as FILES;
-    use crate::open_files::{IndexPart, PackedIndex};
-    use super::guest_memory_layout::{index_entries, index_path_bytes};
-    const PARTS: (&[(&str, u64)], &[(&str, u64)]) = FILES.split_at(index_entries(FILES));
-
-    #[link_section = ".image_index"]
-    static FRONT: PackedIndex<{ PARTS.0.len() }, { index_path_bytes(PARTS.0) }> =
-        PackedIndex::new(PARTS.0);
-    static BACK: PackedIndex<{ PARTS.1.len() }, { index_path_bytes(PARTS.1) }> =
-        PackedIndex::new(PARTS.1);
-    pub(crate) const INDEX: [IndexPart; 2] = [FRONT.view(), BACK.view()];
-}
-#[cfg(kernel_index)]
-pub(crate) use index::INDEX;
-
-// Private zero-filled database and rollback journal in the kernel guest.
-#[cfg(role = "kernel")]
-#[cfg_attr(not(test), link_section = ".kernel_files")]
-pub(crate) static DB_FILES: [crate::open_files::DatabaseFile; 2] = [const { crate::open_files::DatabaseFile::new() }; 2];
-
-#[cfg(all(role = "kernel", not(test), not(large_tmpfs)))]
-#[link_section = ".temporary_blocks"]
-pub(crate) static TEMPORARY_BLOCKS: crate::open_files::tmpfs_file_storage::Storage<{ crate::open_files::TEMP_BLOCKS }> =
-    crate::open_files::tmpfs_file_storage::Storage::empty();
-
-#[cfg(all(role = "kernel", not(test)))]
-pub(crate) fn temporary_blocks() -> &'static crate::open_files::tmpfs_file_storage::Storage<{ crate::open_files::TEMP_BLOCKS }> {
-    #[cfg(not(large_tmpfs))]
-    { &TEMPORARY_BLOCKS }
-    #[cfg(large_tmpfs)]
-    {
-        unsafe extern "C" {
-            static container_storage: crate::open_files::tmpfs_file_storage::Storage<{ crate::open_files::TEMP_BLOCKS }>;
-        }
-        // SAFETY: guest_layout.ld reserves the page-aligned zero-filled segment
-        // for this service kernel. Block contains only zero-valid atomics.
-        unsafe { &container_storage }
-    }
-}
 
 // The linker assigns these atomic objects guest addresses; the VMM supplies
 // their backing pages according to the role's EPT. They occupy no ELF payload.

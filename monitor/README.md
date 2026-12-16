@@ -9,7 +9,7 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [capabilities.rs](capabilities.rs) — per-VM capability namespaces and grants.
 - [child_processes.rs](child_processes.rs) — child process table and wait status for worker processes.
 - [core_rendezvous.rs](core_rendezvous.rs) — tracks cores using a VM's translations so they can be revoked.
-- [dma_grant.rs](dma_grant.rs) — IOMMU table type and guest-RAM-to-frame conversion for DMA.
+- [dma_grant.rs](dma_grant.rs) — guest-RAM-to-frame conversion for DMA. The [page table](guest_memory/page_table.rs) type is shared with EPT.
 - [exec_arguments.rs](exec_arguments.rs) — execve argument capture, interpreter lookup, /proc/self/exe and cmdline.
 - [exit_interruption_info.rs](exit_interruption_info.rs) — decodes VM-exit interruption info (NMI vs external).
 - [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) — slow path for Linux syscalls forwarded by the shim.
@@ -27,9 +27,9 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [signal_delivery.rs](signal_delivery.rs) — Linux signal frames, dispositions and alternate stacks.
 - [syscall_exit_profile.rs](syscall_exit_profile.rs) — per-vCPU VM-exit counters for diagnostics.
 - [syscall_fuzz.rs](syscall_fuzz.rs) — host fuzz test of the forwarded syscall path.
-- [topology.rs](../build_config/topology.rs) — monitor core count and build-setting parser.
+- [topology.rs](../abi/topology.rs) — monitor core count and build-setting parser.
 - [v8_code_range_reservation.rs](v8_code_range_reservation.rs) — partially backed V8 JIT code range.
-- [vcpu_doorbells.rs](vcpu_doorbells.rs) — lossless per-vCPU wake/sleep bits.
+- [vcpu_doorbells.rs](../ipc/vcpu_doorbells.rs) — lossless per-vCPU wake/sleep bits.
 - [vcpu_switch.S](vcpu_switch.S) — VM entry/exit assembly stub.
 - [virtual_tsc.rs](virtual_tsc.rs) — per-VM monotonic virtual time counter.
 - [vm_slot_lifecycle.rs](vm_slot_lifecycle.rs) — VM slot admission states and runtime requests.

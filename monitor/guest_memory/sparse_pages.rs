@@ -3,7 +3,7 @@
 //! determine the backing used for syscall copies, never a guest page walk.
 use super::{GuestPage, OwnedPage, PAGE, Ram, Relaxed, reservations::Reservations, guest_page_tables};
 
-pub(super) const START: usize = 1 << 39;
+pub(super) use super::reservations::START;
 pub(super) const HIDDEN: u8 = 32;
 // Each independent commitment needs one run, regardless of byte size.
 // This metadata budget never increases the process's physical heap grant.

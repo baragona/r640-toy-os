@@ -106,8 +106,8 @@ pub struct TemporaryFile {
     pub mode: u32,
     pub symlink: bool,
     pub fifo: Option<usize>,
-    pub(super) readers: [super::LockOwners; super::WAL_LOCKS + 3],
-    pub(super) writers: [super::LockOwners; super::WAL_LOCKS + 3],
+    pub(crate) readers: [super::LockOwners; super::WAL_LOCKS + 3],
+    pub(crate) writers: [super::LockOwners; super::WAL_LOCKS + 3],
     head: usize,
     cursor: usize,
     length: usize,
@@ -133,8 +133,8 @@ impl TemporaryFile {
     pub fn proc_link(&self) -> Option<(&[u8], bool)> {
         (self.name_len != 0).then_some((&self.name[..self.name_len], self.deleted))
     }
-    pub(super) fn rebase(&mut self, source: &[u8], dest: &[u8], apply: bool) -> bool {
-        self.deleted || super::directory_rename::rebase(&mut self.name, &mut self.name_len, source, dest, apply)
+    pub(crate) fn rebase(&mut self, source: &[u8], dest: &[u8], apply: bool) -> bool {
+        self.deleted || super::rebase(&mut self.name, &mut self.name_len, source, dest, apply)
     }
     pub fn rename(&mut self, name: &[u8]) -> Result<(), i64> {
         let dest = self.name.get_mut(..name.len()).ok_or(-36)?;

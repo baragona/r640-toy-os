@@ -6,9 +6,11 @@
 #[path = "../../ipc/service_request_encoding.rs"]
 mod service_request_encoding;
 mod event_loop_descriptors;
+mod file_storage;
+mod descriptor_layout;
 mod open_descriptions;
 mod open_files;
-#[path = "../../ipc/shared_memory_mappings.rs"]
+#[path = "../../guest_build/shared_memory_mappings.rs"]
 mod shared_memory_mappings;
 mod ethernet_ipv4_udp;
 mod ipv4_route_config;

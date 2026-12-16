@@ -9,16 +9,72 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 
 [[package]]
+name = "demo-guests"
+version = "0.3.0"
+dependencies = [
+ "toy-abi",
+ "toy-ipc",
+]
+
+[[package]]
+name = "i350-driver"
+version = "0.3.0"
+dependencies = [
+ "toy-abi",
+ "toy-ipc",
+]
+
+[[package]]
+name = "linux-shim"
+version = "0.3.0"
+dependencies = [
+ "toy-abi",
+ "toy-linux-abi",
+]
+
+[[package]]
+name = "network-and-file-service"
+version = "0.3.0"
+dependencies = [
+ "toy-abi",
+ "toy-ipc",
+]
+
+[[package]]
+name = "resource-manager"
+version = "0.3.0"
+dependencies = [
+ "toy-abi",
+ "toy-ipc",
+]
+
+[[package]]
 name = "toy"
 version = "0.3.0"
 dependencies = [
  "toy-abi",
+ "toy-ipc",
+ "toy-linux-abi",
  "uefi-raw",
 ]
 
 [[package]]
 name = "toy-abi"
 version = "0.3.0"
+
+[[package]]
+name = "toy-ipc"
+version = "0.3.0"
+dependencies = [
+ "toy-abi",
+]
+
+[[package]]
+name = "toy-linux-abi"
+version = "0.3.0"
+dependencies = [
+ "toy-abi",
+]
 
 [[package]]
 name = "uefi-raw"
