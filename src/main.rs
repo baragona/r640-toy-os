@@ -27,22 +27,22 @@ use uefi_raw::{
 struct Tables {
     root: [AtomicU64; 512],
     pointers: [AtomicU64; 512],
-    directories: [[AtomicU64; 512]; 32],
+    // One directory per GiB in the 39-bit identity map. Populate only used slots.
+    directories: [[AtomicU64; 512]; 512],
 }
 static TABLES: Tables = Tables {
     root: [const { AtomicU64::new(0) }; 512],
     pointers: [const { AtomicU64::new(0) }; 512],
-    directories: [const { [const { AtomicU64::new(0) }; 512] }; 32],
+    directories: [const { [const { AtomicU64::new(0) }; 512] }; 512],
 };
 
 impl Tables {
-    fn map_gib(&self, index: usize, next: &mut usize) -> Option<()> {
+    fn map_gib(&self, index: usize) -> Option<()> {
         let pointer = self.pointers.get(index)?;
         if pointer.load(Relaxed) != 0 {
             return Some(());
         }
-        let directory = self.directories.get(*next)?;
-        *next += 1;
+        let directory = self.directories.get(index)?;
         const WRITABLE_PRESENT: u64 = 3;
         pointer.store(directory.as_ptr() as u64 | WRITABLE_PRESENT, Relaxed);
         for (i, entry) in directory.iter().enumerate() {
@@ -106,9 +106,8 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
 
     // Only the boot CPU accesses TABLES. Cover low MMIO and the whole loaded image.
     let tables = &TABLES;
-    let mut next = 0;
     for index in (0..4).chain((start as usize >> 30)..=((end as usize - 1) >> 30)) {
-        if tables.map_gib(index, &mut next).is_none() {
+        if tables.map_gib(index).is_none() {
             return Status::UNSUPPORTED;
         }
     }
@@ -123,7 +122,7 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
         let end = address.checked_add(len as u64)?;
         if end > 1 << 39 { return None; }
         for index in (address as usize >> 30)..=((end as usize - 1) >> 30) {
-            tables.map_gib(index, &mut next)?;
+            tables.map_gib(index)?;
         }
         let base = address as *mut AtomicU8;
         // SAFETY: this entire allocation belongs to this bank. Zero initializes every AtomicU8 before publication.
