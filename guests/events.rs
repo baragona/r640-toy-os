@@ -518,8 +518,11 @@ impl<'a> Events<'a> {
         if let Some(i) = *peer {
             if let Some(Object::LocalStream { read_closed, write_closed, .. }) =
                 self.objects[i].as_mut().map(|d| &mut d.object) {
+                let eof = how != 0 && !*read_closed;
                 *read_closed |= how != 0;
                 *write_closed |= how != 1;
+                // EPOLLIN alone must signal EOF even before the last bytes drain.
+                if eof { self.rearm_target(Target::Event(i), 1); }
             }
         }
         0
@@ -688,7 +691,7 @@ impl<'a> Events<'a> {
                 let other = *peer;
                 if queue.reader().available() == Ok(0) {
                     if other.is_none() { *buffer = None; }
-                    self.drained(fd, 1);
+                    else if !*read_closed { self.drained(fd, 1); }
                 }
                 if consumed || n != 0 {
                     if let Some(i) = other { self.rearm_target(Target::Event(i), 4); }
@@ -1714,4 +1717,26 @@ fn each_connection_signals_one_edge_even_before_accept() {
     let extra = e.unix_socket(0) as u64;
     assert_eq!(e.unix_connect(extra, path), -11);
     assert_eq!(e.wait(ep, &mut event, |_| 0), 0);
+}
+
+#[test]
+fn write_shutdown_signals_readers_even_with_queued_bytes() {
+    let mut e = Events::new();
+    let [tx, rx] = e.socket_pair(1).unwrap().map(|fd| fd as u64);
+    let ep = e.create(0) as u64;
+    let mut event = [0; 12];
+    event[..4].copy_from_slice(&(EDGE | 1).to_ne_bytes());
+    assert_eq!(e.ctl(ep, 1, rx, &event, false), 0);
+    assert_eq!(e.write(tx, b"abc"), 3);
+    assert_eq!(e.wait(ep, &mut event, |_| 0), 1);
+    assert_eq!(e.wait(ep, &mut event, |_| 0), 0);
+    assert_eq!(e.local_shutdown(tx, 1), 0);
+    assert_eq!(e.wait(ep, &mut event, |_| 0), 1);
+    assert_eq!(e.wait(ep, &mut event, |_| 0), 0);
+    let mut data = [0; 4];
+    assert_eq!(e.read(rx, &mut data), 3);
+    assert_eq!(&data[..3], b"abc");
+    assert_eq!(e.read(rx, &mut data), 0);
+    assert_eq!(e.wait(ep, &mut event, |_| 0), 0);
+    assert_eq!(e.write(rx, b"x"), 1);
 }
