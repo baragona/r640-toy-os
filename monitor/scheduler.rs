@@ -225,6 +225,7 @@ static EXEC_GROUP_THREADS: MonitorLock<thread_group::ThreadGroup> =
         guest_memory_layout::EXEC_THREADS,
     ));
 struct ForkVmState {
+    trace_sequence: AtomicU64,
     signal: AtomicU64,
     parent: ParentBinding,
     // Root VM plus one, inherited at fork rather than following a parent
@@ -238,6 +239,7 @@ struct ForkVmState {
     threads: MonitorLock<thread_group::ThreadGroup>,
 }
 static FORK_VMS: [ForkVmState; guest_memory_layout::FORK_VM_COUNT] = [const { ForkVmState {
+    trace_sequence: AtomicU64::new(0),
     signal: AtomicU64::new(0),
     parent: ParentBinding::new(),
     tree: AtomicUsize::new(0),
@@ -3266,6 +3268,124 @@ fn handle_placement_call(
     Some(false)
 }
 
+fn syscall_errno(result: u64) -> u64 {
+    let signed = result as i64;
+    if (-4095..0).contains(&signed) { (-signed) as u64 } else { 0 }
+}
+
+fn trace_group_syscall(thread_index: usize, rip: usize, nr: u64, diagnostic_args: [u64; 3], result: u64) {
+    let arg = diagnostic_args[0];
+    let errno = syscall_errno(result);
+    let start =
+        guest_memory_layout::TEST_REPORT + guest_memory_layout::REPORT_CORE_CALLS + thread_index * 16;
+    let detail = match nr {
+        202 => (arg as u32 as u64) | ((diagnostic_args[1] & 0xffff) << 32),
+        56 | 61 | 0 | 1 | 3 | 7 | 23 | 232 | 271 | 281 => arg & 0xffff_ffff,
+        _ => 0,
+    };
+    let site = (rip as u32 as u64) | ((nr & 0xffff) << 32) | (errno << 48);
+    RAM[1].write(start, &site.to_le_bytes());
+    RAM[1].write(start + 8, &detail.to_le_bytes());
+}
+
+fn trace_fork_syscall(fork_vm: usize, nr: u64, result: u64) {
+    let seq = FORK_VMS[fork_vm].trace_sequence.fetch_add(1, Ordering::Relaxed);
+    let errno = syscall_errno(result);
+    let record = ((seq + 1) << 32) | (errno << 16) | (nr & 0xffff);
+    let offset = guest_memory_layout::REPORT_FORK_VM_CALLS
+        + fork_vm * guest_memory_layout::FORK_VM_CALL_BYTES
+        + (seq as usize % (guest_memory_layout::FORK_VM_CALL_BYTES / 8)) * 8;
+    RAM[1].write(
+        guest_memory_layout::TEST_REPORT + offset,
+        &record.to_le_bytes(),
+    );
+    RAM[1].write(fork_vm_report(fork_vm) + 8, &nr.to_le_bytes());
+    RAM[1].write(fork_vm_report(fork_vm) + 16, &result.to_le_bytes());
+}
+
+fn trace_process_syscall(role: ComponentKind, nr: u64, result: u64) {
+    if matches!(role, ComponentKind::Process(ProcessGrants::EXEC_GROUP) | ComponentKind::Process(ProcessGrants::FORK_GROUP) | ComponentKind::Process(ProcessGrants { fork_vm: Some(_), .. }))
+        && matches!(nr, 33 | 56 | 58 | 59 | 60 | 61 | 80 | 231 | 247 | 293 | 435)
+    {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let start = guest_memory_layout::TEST_REPORT
+            + guest_memory_layout::REPORT_PROCESS
+            + (sequence as usize % 16) * 16;
+        let process = match role {
+            ComponentKind::Process(ProcessGrants::EXEC_GROUP) => 1,
+            ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) => 2 + index as u64,
+            _ => 0,
+        };
+        let label = ((sequence + 1) << 32) | (process << 16) | (nr & 0xffff);
+        RAM[1].write(start, &label.to_le_bytes());
+        RAM[1].write(start + 8, &result.to_le_bytes());
+    }
+}
+
+fn trace_allocation(ram: &GuestRam, role: ComponentKind, nr: u64, diagnostic_args: [u64; 3], result: u64) {
+    let arg = diagnostic_args[0];
+    let report = guest_memory_layout::TEST_REPORT;
+    if let Some(fork_vm) = role.fork_vm_index() {
+        if (nr == 9 && (result as i64) < 0) || (nr == 12 && arg != 0 && result != arg) {
+            let start = report
+                + guest_memory_layout::REPORT_ALLOCATION_FAILURES
+                + fork_vm * guest_memory_layout::ALLOCATION_FAILURE_BYTES;
+            let values = [
+                nr,
+                diagnostic_args[0],
+                diagnostic_args[1],
+                diagnostic_args[2],
+                result,
+            ];
+            for (i, value) in values
+                .into_iter()
+                .chain(ram.allocation_stats()[1..].iter().map(|v| *v as u64))
+                .enumerate()
+            {
+                RAM[1].write(start + i * 8, &value.to_le_bytes());
+            }
+        }
+    }
+    if nr == 9 && result as i64 == -12 {
+        for (i, value) in ram.allocation_stats().into_iter().enumerate() {
+            RAM[1].write(report + 328 + i * 8, &value.to_le_bytes());
+        }
+    }
+    if let Some(index) = [9, 10, 56, 158].iter().position(|&x| x == nr) {
+        for (i, value) in diagnostic_args
+            .into_iter()
+            .chain([result])
+            .enumerate()
+        {
+            RAM[1].write(report + 200 + index * 32 + i * 8, &value.to_le_bytes());
+        }
+    }
+}
+
+fn trace_thread_syscall(thread_index: usize, nr: u64, result: u64) {
+    let report = guest_memory_layout::TEST_REPORT;
+    let trace = report + 96 + thread_index * 16;
+    RAM[1].write(trace, &nr.to_le_bytes());
+    RAM[1].write(trace + 8, &result.to_le_bytes());
+    if result == (-38i64) as u64 {
+        static UNSUPPORTED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let seq = UNSUPPORTED_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let record = ((seq + 1) << 32) | u64::from(nr as u32);
+        RAM[1].write(
+            report + guest_memory_layout::REPORT_UNSUPPORTED + (seq as usize % 16) * 8,
+            &record.to_le_bytes(),
+        );
+        let mut seen = [0];
+        RAM[1].read(report, &mut seen);
+        if seen == [0] {
+            RAM[1].write(report + 1, &(nr as u32).to_le_bytes());
+            RAM[1].write(report + 5, &(-38i32).to_le_bytes());
+            RAM[1].write(report, &[1]);
+        }
+    }
+}
+
 fn handle_syscall_exit(
     cpu: &mut vmx::VirtualCpu,
     id: usize,
@@ -3406,22 +3526,7 @@ fn handle_syscall_exit(
         return Some(());
     }
     if DIAGNOSTIC && role == ComponentKind::Process(ProcessGrants::FORK_GROUP) {
-        let start =
-            guest_memory_layout::TEST_REPORT + guest_memory_layout::REPORT_CORE_CALLS + thread_index * 16;
-        let result = cpu.regs.gpr[0] as i64;
-        let errno = if (-4095..0).contains(&result) {
-            (-result) as u64
-        } else {
-            0
-        };
-        let detail = match nr {
-            202 => (arg as u32 as u64) | ((diagnostic_args[1] & 0xffff) << 32),
-            56 | 61 | 0 | 1 | 3 | 7 | 23 | 232 | 271 | 281 => arg & 0xffff_ffff,
-            _ => 0,
-        };
-        let site = (rip as u32 as u64) | ((nr & 0xffff) << 32) | (errno << 48);
-        RAM[1].write(start, &site.to_le_bytes());
-        RAM[1].write(start + 8, &detail.to_le_bytes());
+        trace_group_syscall(thread_index, rip, nr, diagnostic_args, cpu.regs.gpr[0]);
     }
     if !alive {
         serial_progress_log::record(b"exit", vm_index(id), arg as u32);
@@ -3429,46 +3534,9 @@ fn handle_syscall_exit(
     }
     if DIAGNOSTIC {
         if let Some(fork_vm) = role.fork_vm_index() {
-            static SEQUENCE: [AtomicU64; guest_memory_layout::FORK_VM_COUNT] =
-                [const { AtomicU64::new(0) }; guest_memory_layout::FORK_VM_COUNT];
-            let seq = SEQUENCE[fork_vm].fetch_add(1, Ordering::Relaxed);
-            let result = cpu.regs.gpr[0] as i64;
-            // Record only the syscall number and an immediate errno,
-            // never guest arguments or result pointers.
-            let errno = if (-4095..0).contains(&result) {
-                (-result) as u64
-            } else {
-                0
-            };
-            let record = ((seq + 1) << 32) | (errno << 16) | (nr & 0xffff);
-            let offset = guest_memory_layout::REPORT_FORK_VM_CALLS
-                + fork_vm * guest_memory_layout::FORK_VM_CALL_BYTES
-                + (seq as usize % (guest_memory_layout::FORK_VM_CALL_BYTES / 8)) * 8;
-            RAM[1].write(
-                guest_memory_layout::TEST_REPORT + offset,
-                &record.to_le_bytes(),
-            );
-            RAM[1].write(fork_vm_report(fork_vm) + 8, &nr.to_le_bytes());
-            RAM[1].write(fork_vm_report(fork_vm) + 16, &cpu.regs.gpr[0].to_le_bytes());
+            trace_fork_syscall(fork_vm, nr, cpu.regs.gpr[0]);
         }
-    }
-    if DIAGNOSTIC
-        && matches!(role, ComponentKind::Process(ProcessGrants::EXEC_GROUP) | ComponentKind::Process(ProcessGrants::FORK_GROUP) | ComponentKind::Process(ProcessGrants { fork_vm: Some(_), .. }))
-        && matches!(nr, 33 | 56 | 58 | 59 | 60 | 61 | 80 | 231 | 247 | 293 | 435)
-    {
-        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let start = guest_memory_layout::TEST_REPORT
-            + guest_memory_layout::REPORT_PROCESS
-            + (sequence as usize % 16) * 16;
-        let process = match role {
-            ComponentKind::Process(ProcessGrants::EXEC_GROUP) => 1,
-            ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) => 2 + index as u64,
-            _ => 0,
-        };
-        let label = ((sequence + 1) << 32) | (process << 16) | (nr & 0xffff);
-        RAM[1].write(start, &label.to_le_bytes());
-        RAM[1].write(start + 8, &cpu.regs.gpr[0].to_le_bytes());
+        trace_process_syscall(role, nr, cpu.regs.gpr[0]);
     }
     if matches!(nr, 9 | 10 | 11 | 12 | 28) {
         check_tables(vm_index(id));
@@ -3508,68 +3576,15 @@ fn handle_syscall_exit(
         cpu.alive = false;
     }
     if DIAGNOSTIC {
-        let report = guest_memory_layout::TEST_REPORT;
         let result = cpu.regs.gpr[0];
-        if let Some(fork_vm) = role.fork_vm_index() {
-            if (nr == 9 && (result as i64) < 0) || (nr == 12 && arg != 0 && result != arg) {
-                let start = report
-                    + guest_memory_layout::REPORT_ALLOCATION_FAILURES
-                    + fork_vm * guest_memory_layout::ALLOCATION_FAILURE_BYTES;
-                let values = [
-                    nr,
-                    diagnostic_args[0],
-                    diagnostic_args[1],
-                    diagnostic_args[2],
-                    result,
-                ];
-                for (i, value) in values
-                    .into_iter()
-                    .chain(ram.allocation_stats()[1..].iter().map(|v| *v as u64))
-                    .enumerate()
-                {
-                    RAM[1].write(start + i * 8, &value.to_le_bytes());
-                }
-            }
-        }
-        if nr == 9 && cpu.regs.gpr[0] as i64 == -12 {
-            for (i, value) in ram.allocation_stats().into_iter().enumerate() {
-                RAM[1].write(report + 328 + i * 8, &value.to_le_bytes());
-            }
-        }
-        if let Some(index) = [9, 10, 56, 158].iter().position(|&x| x == nr) {
-            for (i, value) in diagnostic_args
-                .into_iter()
-                .chain([cpu.regs.gpr[0]])
-                .enumerate()
-            {
-                RAM[1].write(report + 200 + index * 32 + i * 8, &value.to_le_bytes());
-            }
-        }
-        let trace = report
-            + 96
-            + (if is_auxiliary_process {
-                guest_memory_layout::BASE_THREAD_CAPACITY - 1
-            } else {
-                thread_index
-            }) * 16;
-        RAM[1].write(trace, &nr.to_le_bytes());
-        RAM[1].write(trace + 8, &cpu.regs.gpr[0].to_le_bytes());
-        if cpu.regs.gpr[0] == (-38i64) as u64 {
-            static UNSUPPORTED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-            let seq = UNSUPPORTED_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let record = ((seq + 1) << 32) | u64::from(nr as u32);
-            RAM[1].write(
-                report + guest_memory_layout::REPORT_UNSUPPORTED + (seq as usize % 16) * 8,
-                &record.to_le_bytes(),
-            );
-            let mut seen = [0];
-            RAM[1].read(report, &mut seen);
-            if seen == [0] {
-                RAM[1].write(report + 1, &(nr as u32).to_le_bytes());
-                RAM[1].write(report + 5, &(-38i32).to_le_bytes());
-                RAM[1].write(report, &[1]);
-            }
-        }
+        trace_allocation(ram, role, nr, diagnostic_args, result);
+        let index = if is_auxiliary_process {
+            guest_memory_layout::BASE_THREAD_CAPACITY - 1
+        } else {
+            thread_index
+        };
+        trace_thread_syscall(index, nr, result);
+        let report = guest_memory_layout::TEST_REPORT;
         if !alive {
             if role == ComponentKind::Process(ProcessGrants::APPLICATION) {
                 let ms = elapsed_ms()?
