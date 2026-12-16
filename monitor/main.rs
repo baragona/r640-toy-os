@@ -23,6 +23,7 @@ use toy_ipc::guest_memory_layout;
 mod vmcs_fields;
 #[allow(dead_code)]
 use toy_linux_abi::shim_local_syscalls;
+mod exit_dispatch;
 mod exit_interruption_info;
 mod v8_code_range_reservation;
 mod forwarded_linux_syscalls;

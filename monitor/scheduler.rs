@@ -4,7 +4,8 @@
 // dispatches exits (syscalls, hypercalls, faults), and handles fork/exec/exit.
 use super::{
     capabilities::{self, BankReservation, Right, Space},
-    core_rendezvous, exec_arguments, exit_interruption_info,
+    core_rendezvous, exec_arguments,
+    exit_dispatch::{self, CPUID_EXIT, PAUSE_EXIT, RDTSC_EXIT, TIMER_EXIT},
     forwarded_linux_syscalls::{self, exit_route, Route},
     guest_memory::{self, Ept, Ram, Table},
     guest_memory_layout::{
@@ -24,7 +25,7 @@ use super::{
     run_queue::{self, Doorbells, ReplyHint, WaitHint},
     serial_progress_log,
     shim_local_syscalls::{self, CopyOp},
-    syscall_exit_profile, virtual_tsc,
+    syscall_exit_profile,
     vm_slot_lifecycle::{self, RuntimeRequest},
     vmcs_fields, vmx, vtd_iommu,
     worker_threads::{self, FatalSignal, ParentSlot, TermAction},
@@ -1468,25 +1469,9 @@ impl Manager {
     // core and run() selects it again after other vCPUs have used the CPU.
     fn step(&mut self, hw: &vmx::Hardware, changed: bool, nic: &mut NicSlot) -> Option<()> {
         match self.cpu.run(hw, changed)? {
-            (52, true) => return Some(()),
-            (10, true) => (),
-            (reason, true)
-                if matches!(
-                    reason,
-                    exit_interruption_info::EXCEPTION_OR_NMI | exit_interruption_info::EXTERNAL
-                ) =>
-            {
-                return match exit_interruption_info::decode(
-                    reason,
-                    vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?,
-                ) {
-                    Some(exit_interruption_info::Interrupt::Nmi) => Some(()),
-                    Some(exit_interruption_info::Interrupt::External(vector)) => {
-                        start_application_processors::finish_interrupt(vector)
-                    }
-                    _ => None,
-                };
-            }
+            (TIMER_EXIT, true) => return Some(()),
+            (CPUID_EXIT, true) => (),
+            (reason, true) if exit_dispatch::interrupt(reason)? => return Some(()),
             _ => return None,
         }
         let op = self.cpu.regs.gpr[0] as u32;
@@ -3415,7 +3400,6 @@ fn step(
         return Some(());
     }
     // A migrating vCPU must continue the same virtual clock.
-    const RDTSC_EXIT: u64 = 16;
     if ring3
         && matches!(
             role,
@@ -3429,15 +3413,9 @@ fn step(
         && reason == RDTSC_EXIT
         && !ram.image_files().is_empty()
     {
-        let (seconds, nanos) = tsc_ticks::clock(1)?;
         static LAST: [AtomicU64; ROLES.len()] = [const { AtomicU64::new(0) }; ROLES.len()];
-        let coarse_ns = seconds.saturating_mul(1_000_000_000).saturating_add(nanos);
-        let ticks = virtual_tsc::sample(&LAST[vm_index(id)], coarse_ns);
-        cpu.regs.gpr[0] = ticks & u64::from(u32::MAX);
-        cpu.regs.gpr[3] = ticks >> 32;
-        return vmx::advance();
+        return exit_dispatch::rdtsc(&mut cpu.regs, &LAST[vm_index(id)]);
     }
-    const CPUID_EXIT: u64 = 10;
     let caps = &CAPS[vm_index(id)];
     if ring3 && reason == CPUID_EXIT {
         let op = cpu.regs.gpr[0] as u32;
@@ -3483,15 +3461,7 @@ fn step(
         && role == Role::Kernel
         && cpu.regs.gpr[0] as u32 == guest_memory_layout::RANDOM_WORD_LEAF
     {
-        let sample = cpu_tables_and_registers::random_word();
-        let bits = sample.unwrap_or(0);
-        cpu.regs.gpr[..4].copy_from_slice(&[
-            u64::from(sample.is_some()),
-            bits & u64::from(u32::MAX),
-            bits >> 32,
-            0,
-        ]);
-        return vmx::advance();
+        return exit_dispatch::random_word(&mut cpu.regs);
     }
     if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == guest_memory_layout::RETIRE_LEAF {
         let accepted = caps
@@ -3559,14 +3529,7 @@ fn step(
         }
     }
     if ring3 && reason == CPUID_EXIT && role.linux_abi() {
-        let leaf = cpu.regs.gpr[0] as u32;
-        let host_ecx = match leaf {
-            1 | 0x8000_0001 => core::arch::x86_64::__cpuid(leaf).ecx,
-            _ => 0,
-        };
-        let [eax, ebx, ecx, edx] = forwarded_linux_syscalls::cpuid(leaf, host_ecx);
-        cpu.regs.gpr[..4].copy_from_slice(&[eax, ebx, ecx, edx].map(u64::from));
-        return vmx::advance();
+        return exit_dispatch::linux_cpuid(&mut cpu.regs);
     }
     if ring3
         && reason == CPUID_EXIT
@@ -3581,27 +3544,9 @@ fn step(
             return vmx::advance();
         }
     }
-    if (ring3 || in_shim)
-        && matches!(
-            reason,
-            exit_interruption_info::EXCEPTION_OR_NMI | exit_interruption_info::EXTERNAL
-        )
-    {
-        match exit_interruption_info::decode(
-            reason,
-            vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?,
-        ) {
-            Some(exit_interruption_info::Interrupt::Nmi) => return Some(()),
-            Some(exit_interruption_info::Interrupt::External(vector))
-                if start_application_processors::finish_interrupt(vector).is_some() =>
-            {
-                return Some(())
-            }
-            _ => {}
-        }
+    if (ring3 || in_shim) && exit_dispatch::interrupt(reason)? {
+        return Some(());
     }
-    const PAUSE_EXIT: u64 = 40;
-    const TIMER_EXIT: u64 = 52;
     if ring3 && reason == PAUSE_EXIT {
         return vmx::advance();
     }

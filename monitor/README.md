@@ -11,6 +11,7 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [core_rendezvous.rs](core_rendezvous.rs) — tracks cores using a VM's translations so they can be revoked.
 - [dma_grant.rs](dma_grant.rs) — guest-RAM-to-frame conversion for DMA. The [page table](guest_memory/page_table.rs) type is shared with EPT.
 - [exec_arguments.rs](exec_arguments.rs) — execve argument capture, interpreter lookup, /proc/self/exe and cmdline.
+- [exit_dispatch.rs](exit_dispatch.rs) — interrupt handling and emulated clock, CPU and random-word exits.
 - [exit_interruption_info.rs](exit_interruption_info.rs) — decodes VM-exit interruption info (NMI vs external).
 - [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) — slow path for Linux syscalls forwarded by the shim.
 - [guest_memory.rs](guest_memory.rs) — guest RAM, EPT, guest page tables, mailboxes and checked copies.
