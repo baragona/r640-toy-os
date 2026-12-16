@@ -103,14 +103,22 @@ fn decimal(mut value: usize, digits: &mut [u8; 20]) -> &[u8] {
     }
 }
 
-// Only the first four fields are modeled. Two u32 IDs need at most 20 digits.
-fn process_stat(pid: u32, parent: u32, out: &mut [u8; 32]) -> &[u8] {
+// Readers index fields such as starttime (22) even without accounting.
+// Preserve the Linux field positions and zero the unmodelled counters.
+const STAT_ZERO_FIELDS: usize = 52 - 4;
+const STAT_BYTES: usize = 20 + b" (app) R ".len() + 2 * STAT_ZERO_FIELDS + 1;
+fn process_stat(pid: u32, parent: u32, out: &mut [u8; STAT_BYTES]) -> &[u8] {
     let mut used = 0;
-    for part in [decimal(pid as usize, &mut [0; 20]), b" (app) R ", decimal(parent as usize, &mut [0; 20]), b"\n"] {
+    for part in [decimal(pid as usize, &mut [0; 20]), b" (app) R ", decimal(parent as usize, &mut [0; 20])] {
         out[used..used + part.len()].copy_from_slice(part);
         used += part.len();
     }
-    &out[..used]
+    for _ in 0..STAT_ZERO_FIELDS {
+        out[used..used + 2].copy_from_slice(b" 0");
+        used += 2;
+    }
+    out[used] = b'\n';
+    &out[..=used]
 }
 
 impl Node {
@@ -1035,7 +1043,7 @@ impl Files {
             return Ok(self.databases[k].read(self.db_lengths[k].ok_or(-2)?, offset as usize, out));
         }
         if let Node::Temporary(i) = node { return Ok(self.temporary[i].read(&self.blocks, offset as usize, out)); }
-        let mut status = [0; 32];
+        let mut status = [0; STAT_BYTES];
         let bytes = if let Node::ProcessStat(pid, parent) = node {
             process_stat(pid, parent, &mut status)
         } else if matches!(node, Node::Host | Node::TempHost) {
@@ -1498,7 +1506,7 @@ impl Files {
         }
         let length = match h.node {
             Node::Temporary(i) => self.temporary[i].len(),
-            Node::ProcessStat(pid, parent) => process_stat(pid, parent, &mut [0; 32]).len(),
+            Node::ProcessStat(pid, parent) => process_stat(pid, parent, &mut [0; STAT_BYTES]).len(),
             other => match other.contents() { Some(bytes) => bytes.len(), None => return -22 },
         };
         let base = match whence {

@@ -196,8 +196,10 @@ fn local_listener_round_trip(service: &mut sockets::Sockets) {
     assert_eq!(request(service, 0, [CLOSE, fresh, 0, 0], &[]).0, 0);
 }
 
-fn check_process_stat(service: &mut sockets::Sockets, path: &[u8], expected: &[u8]) {
+fn check_process_stat(service: &mut sockets::Sockets, path: &[u8], prefix: &str) {
     use service_request_encoding::*;
+    let expected = format!("{prefix}{}\n", " 0".repeat(52 - 4));
+    let expected = expected.as_bytes();
     let open = [OPENAT, (-100i64) as u64, 0, 0x80000];
     let fd = u64::try_from(request(service, 0, open, path).0).unwrap();
     let mut data = Vec::new();
@@ -230,8 +232,8 @@ fn list_open_descriptors(service: &mut sockets::Sockets) {
         }
     }
     assert!(pids.contains(&1));
-    check_process_stat(service, b"/proc/self/stat", b"1 (app) R 0\n");
-    check_process_stat(service, b"/proc/1/stat", b"1 (app) R 0\n");
+    check_process_stat(service, b"/proc/self/stat", "1 (app) R 0");
+    check_process_stat(service, b"/proc/1/stat", "1 (app) R 0");
     assert_eq!(request(service, 0, [OPENAT, (-100i64) as u64, 0, 0], b"/proc/0/stat").0, -2);
     let cwd = request(service, 0, [GETCWD, 0, 0, 256], &[]).1;
     let target = cwd.strip_suffix(&[0]).unwrap();
@@ -735,7 +737,7 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
     shared_memory_mappings::SOCKET_CALL[utility].file_table.store(worker_table(1) as u8, Relaxed);
     shared_memory_mappings::SOCKET_CALL[utility].fork_generation.store(206, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, utility, [WRITE, 2, 0, 1], b"u").0, 1);
-    check_process_stat(service, b"/proc/206/stat", b"206 (app) R 102\n");
+    check_process_stat(service, b"/proc/206/stat", "206 (app) R 102");
     let open = [OPENAT, (-100i64) as u64, 0, 0];
     assert_eq!(request(service, 0, open, b"/proc/101/stat").0, -2);
     if shared_memory_mappings::guest_memory_layout::PEER_FORK {
