@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Host fuzz test: feeds generated Linux syscalls through the forwarding path and checks private memory and IPC bounds hold.
 use super::{
     guest_memory_layout::{Direction, Endpoint, Received, Role},
     forwarded_linux_syscalls::Process,

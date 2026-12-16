@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Test-only EPT and page-table walkers that assert each VM sees only its own RAM and its granted shared pages.
 // Walk only known table objects. Compare a hardware pointer before following
 // it, so a corrupted pointer produces a test failure without a raw host load.
 use super::*;

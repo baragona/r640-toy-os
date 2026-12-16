@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Pure PCIe capability checks: confirms the NIC sits directly below a root port and computes the ACS control bits to enforce.
 // The supported assignment is one controller directly below a PCIe root port.
 pub fn root_port(mut config: impl FnMut(u8) -> u32) -> bool {
     if config(8) >> 16 != 0x0604 || (config(12) >> 16) & 0x7f != 1 || config(4) & (1 << 20) == 0 {

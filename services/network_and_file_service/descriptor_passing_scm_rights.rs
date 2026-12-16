@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// SCM_RIGHTS: queues descriptors passed over local Unix sockets until the receiver installs them in its own table.
 //! Pending SCM_RIGHTS references are local to this service. No descriptor
 //! number from the sender is used as a receiver slot.
 use super::{Events, Object, Delivery, OBJECTS};

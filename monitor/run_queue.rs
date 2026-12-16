@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Run queue: per-vCPU ready bits and claim/yield used by the scheduler to pick the next vCPU, plus per-thread turn selection.
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Ready bits are vCPU identifiers. A successful claim removes one bit until

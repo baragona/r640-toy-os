@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Helper thread pool: bitmap allocator of helper vCPUs, each with its own RPC endpoint, with draining before reuse.
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU64, Ordering};

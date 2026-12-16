@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Probe CLOCK_REALTIME/CLOCK_MONOTONIC sanity and progress, and that a faulting
+// clock_gettime returns EFAULT without writing a partially mapped buffer.
 #include <time.h>
 #include <errno.h>
 #include <stdint.h>

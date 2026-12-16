@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Demo HTTP guest: answers GET / and /echo/<token> with plain-text HTTP/1.1 replies.
+// It sees only request bytes and an opaque token; the network and file service owns the TCP connection.
 use crate::shared_memory_mappings::{
     guest_memory_layout::{TOKEN_BYTES, WEB_LIMIT},
     Link,

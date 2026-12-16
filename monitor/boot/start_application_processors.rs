@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Brings up application processors after ExitBootServices: reserves the SIPI page and stacks, fills the trampoline, and sends INIT/SIPI.
 // Start the kernel and application cores after firmware exit; the UDP app may use the other socket.
 use core::arch::{global_asm, x86_64::__cpuid_count};
 use core::sync::atomic::{

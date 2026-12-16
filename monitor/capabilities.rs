@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Per-VM capability namespaces: handle slots holding monitor-written rights (signals, pages, mailboxes, namespaces) and device/bank grants.
 
 // Guest handles name slots in the calling VM's namespace. Object references
 // in slots are written by the monitor and never decoded from guest arguments.

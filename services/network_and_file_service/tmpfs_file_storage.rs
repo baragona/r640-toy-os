@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Tmpfs file storage: a block allocator for file contents, with allocator links kept out of pages that can be granted to clients.
 #![forbid(unsafe_code)]
 
 // Each allocated block belongs to one inode. Holes consume no blocks.

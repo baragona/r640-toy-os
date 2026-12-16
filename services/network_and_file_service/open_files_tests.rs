@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Host unit tests for open_files.rs: open, stat, directories, tmpfs, rename and descriptor behavior.
 #![forbid(unsafe_code)]
 use super::*;
 

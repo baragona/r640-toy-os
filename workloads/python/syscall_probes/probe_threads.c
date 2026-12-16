@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Probe pthread create/join, mutex and condvar handoff, and per-thread TLS values.
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>

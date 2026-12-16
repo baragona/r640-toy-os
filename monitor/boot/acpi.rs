@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// ACPI table reader: validates RSDP/XSDT checksums and lengths against the firmware memory map and looks up tables by signature.
 // ACPI tables may be read only while the firmware's identity mapping is live.
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 

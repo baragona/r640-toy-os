@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Per-vCPU counters of syscall and other VM exits, read by diagnostics/syscall_exits.py.
 #![forbid(unsafe_code)]
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 

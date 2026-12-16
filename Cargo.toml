@@ -1,3 +1,5 @@
+# Cargo manifest for the `toy` UEFI monitor crate: pins uefi-raw and sets a
+# size-optimised, panic=abort release profile; allows the custom `loom` cfg.
 [package]
 name = "toy"
 version = "0.3.0"

@@ -1,3 +1,4 @@
+# Build outputs and Python caches kept out of version control.
 /out/
 /target/
 /__pycache__/

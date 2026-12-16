@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Guest page-table layout the shim relies on (root, leaf tables, upper
+// banks) and checks that user ranges are present, writable identity maps.
 
 // Guest physical address. Each workload EPT backs this page with its own RAM.
 pub const PROCESS_ROOT: usize = PAGE;

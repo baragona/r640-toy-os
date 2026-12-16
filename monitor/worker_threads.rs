@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Linux threads and processes in worker VMs: thread table, futexes, clone/vfork/wait, signals, and helper-thread pools.
 use super::{
     guest_memory::Ram,
     vmx::{self, Registers, UserState},

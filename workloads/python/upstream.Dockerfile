@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
+# Package the pinned python-build-standalone musl CPython 3.12 executable and a
+# zipped stdlib subset into a scratch image serving /www via http.server.
 FROM --platform=linux/amd64 debian:bookworm-slim AS package
 ARG URL=https://github.com/astral-sh/python-build-standalone/releases/download/20241016/cpython-3.12.7%2B20241016-x86_64-unknown-linux-musl-install_only_stripped.tar.gz
 ADD --checksum=sha256:9314cb4d5aa525f2dc9f8d6ac204bebcfdfa8eb0dd4d3788af68769184355484 ${URL} /upstream.tar.gz

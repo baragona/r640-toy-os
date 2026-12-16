@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Lays out the initial userspace stack (argv, envp, auxv, strings, random
+// seed) for the embedded workload before the first CPL3 entry.
 #[allow(dead_code)]
 mod workload {
     include!(env!("WORKLOAD_FILES"));

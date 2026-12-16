@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+// Low-level entry stubs: enter_kernel loads the new GDT, stack and CR3; fault_halt and ignore_nmi are the minimal exception handlers.
 // Microsoft x64 ABI: RCX = physical PML4, RDX = aligned stack top, R8 = GDTR operand, R9 = CR4 with PGE cleared.
 .text
 .globl enter_kernel

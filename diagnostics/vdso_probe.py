@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
+# Loads a built shim.bin.vdso into this process and checks its clock entry
+# points against a synthetic monitor clock page.
 """Run with x86-64 glibc Python and the path to a built shim.bin.vdso."""
 import ctypes as c
 import mmap

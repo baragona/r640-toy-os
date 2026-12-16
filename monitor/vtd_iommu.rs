@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Intel VT-d IOMMU driver: confines the NIC's DMA to granted guest pages.
 // VT-d legacy root/context mode, four-level second-level translation. Configure
 // exactly the DRHD covering the NIC. Unmapped pages and interrupt entries fault.
 use super::dma_grant::{DmaPages, Table, PAGE};

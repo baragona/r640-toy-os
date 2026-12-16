@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Per-process descriptor tables for package (image) files, packed into the
+// service's reply pages; handles, shared descriptions and close-on-exec flags.
 use super::*;
 
 pub const PACKAGE_FD: u64 = 24;

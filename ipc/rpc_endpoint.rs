@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Mailbox endpoint over a request/reply lane pair: send, receive, reply
+// arming, cancellation and private-Ethernet frame receive.
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]

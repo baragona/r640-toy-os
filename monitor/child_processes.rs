@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Child process table for a worker process: tracks running and exited children, wait status for reaping, and fatal-signal mapping from exceptions.
 #![forbid(unsafe_code)]
 
 // An exited child retains its PID and wait status until the parent reaps it.

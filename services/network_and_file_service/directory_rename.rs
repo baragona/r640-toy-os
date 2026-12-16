@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Directory rename: moves a tmpfs subtree by rewriting the absolute names of every file under it.
 #![forbid(unsafe_code)]
 use super::*;
 

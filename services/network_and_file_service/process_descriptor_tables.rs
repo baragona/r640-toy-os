@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Process descriptor tables: per-process standard streams, console aliases and listener slots for the socket layer.
 #![forbid(unsafe_code)]
 
 use crate::shared_memory_mappings::guest_memory_layout::PackageTable;

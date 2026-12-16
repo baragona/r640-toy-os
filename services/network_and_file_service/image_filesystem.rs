@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Image filesystem index: a compact, sorted index of the read-only files packaged in the container image.
 #![forbid(unsafe_code)]
 
 // The part that spills out of .image_index competes with the service

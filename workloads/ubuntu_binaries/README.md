@@ -92,3 +92,8 @@ two runs with the kernel dispatch change. The last pair parked once each.
 In the earlier dispatch loop, checking an unrelated empty mailbox could
 execute PAUSE and cause a VM exit before the kernel checked the next one.
 These measurements include both ends of the RPC and scheduler time.
+
+## Files
+
+- [Dockerfile](Dockerfile): extracts Ubuntu grep, sed and mawk with their loader and libraries into scratch images.
+- [verify_ubuntu_binaries.py](verify_ubuntu_binaries.py): check a `diagnostics/guest_status.py` report for an Ubuntu workload.

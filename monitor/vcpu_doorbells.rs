@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// vCPU doorbells: per-vCPU atomic wake/sleep bits so a wakeup racing with wait is never lost.
 #![forbid(unsafe_code)]
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicU64, Ordering};

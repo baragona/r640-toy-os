@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Guest memory model: per-VM RAM, EPT construction, guest page tables, mailboxes and shared regions, and checked copies in and out of guest memory.
+// Note: the monitor still owns process page tables here; see the README for the plan to move them into the shim.
 // Each guest owns its RAM. Endpoints and explicitly inherited shared mappings may alias.
 use super::{guest_memory_layout::Role, v8_code_range_reservation};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};

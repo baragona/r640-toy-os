@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Demo UDP ping guest: a CPL3 app that replies "pong" to "ping" requests relayed by the network and file service.
+// Diagnostic builds also exercise resource manager page mapping and EPT fault checks.
 use crate::shared_memory_mappings::{
     guest_memory_layout::{PREFIX_BYTES, PREFIX_START, REQUEST_BYTES, RESPONSE_BYTES, TOKEN_BYTES},
     Link,

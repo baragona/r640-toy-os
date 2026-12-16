@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Serves read/pread/mmap of files packaged into the workload image directly from the monitor.
 use super::guest_memory::Ram;
 use super::service_request_encoding::{PREAD, READ};
 use super::guest_memory_layout::{PackageTable, PROC_MAPS_INDEX};

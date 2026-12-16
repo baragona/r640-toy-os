@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Boot-time CPU setup: GDT/IDT, control-register and MSR accessors, IPIs, RDRAND, MONITOR/MWAIT, and the switch onto the monitor's page tables.
 use core::arch::{asm, global_asm};
 use core::mem::{size_of, size_of_val};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Builds the argc/argv/envp/auxv header at the start of a Linux user stack
+// from staged pointer arrays (initial launch and exec).
 
 const AT_SYSINFO_EHDR: u64 = 33;
 const AT_CLKTCK: u64 = 17;

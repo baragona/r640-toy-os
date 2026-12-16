@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// TCP: a small TCP implementation for the service's listener and outbound connections, including the demo web guest's port 80.
 use crate::shared_memory_mappings::{
     guest_memory_layout::{TOKEN_BYTES, WEB_LIMIT},
     Link,

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// DMA grant helpers: page-aligned IOMMU table type and conversion of a guest RAM range into host frames for VT-d mapping.
 pub const PAGE: usize = 4096;
 #[repr(C, align(4096))]
 pub struct Table(pub [u64; 512]);

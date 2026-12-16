@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// execve support: captures argv/envp from guest memory, resolves packaged executables and #! interpreters, and serves /proc/self/exe and cmdline.
 #![forbid(unsafe_code)]
 use super::guest_memory::{launch_packet_limits, Ram, BOOT_INFO};
 

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// no_std static probe: checks uid/gid/pid/tid syscalls, register
+// preservation and sigaction/clone details; exits nonzero on failure.
 #![no_std]
 core::arch::global_asm!(r#"
 .global _start

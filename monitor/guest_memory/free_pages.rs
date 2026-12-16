@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Top-down search for the highest free run of pages, used by the guest heap allocator.
 use core::ops::Range;
 
 // Visit candidate runs from high to low, checking each from low to high.

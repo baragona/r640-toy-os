@@ -1,5 +1,8 @@
 # Peer IPC
 
+How protection domains share memory for peer IPC: page ownership rules,
+stream lanes, grants and the source files that implement them.
+
 ## Ownership
 
 For control words and lane payloads, exactly one protection domain can write
@@ -176,3 +179,19 @@ The input drives whole writes, partial broadcasts, independent reads and
 writer and reader departure against two reference queues. A departed reader can leave
 unread bytes behind. Only surviving readers limit the next broadcast.
 The framing belongs to the test driver. The lane carries bytes.
+
+## Files
+
+- [guest_memory_layout.rs](guest_memory_layout.rs): fixed guest addresses, page structs and build-time IPC budgets.
+- [lane.rs](lane.rs): single-writer ring lanes (producer/consumer views, cursors, frames).
+- [lane_fuzz.rs](lane_fuzz.rs): randomised tests of lanes against hostile cursors and peers.
+- [local_stream.rs](local_stream.rs): local stream sockets on per-connection page pairs.
+- [stream_read_ahead.rs](stream_read_ahead.rs): per-socket read-ahead buffer draining stream lanes.
+- [package_table.rs](package_table.rs): per-process package-file descriptor tables in reply pages.
+- [reply_wait.rs](reply_wait.rs): park/wake handshake for RPC replies.
+- [rpc_endpoint.rs](rpc_endpoint.rs): request/reply mailbox endpoint over a lane pair.
+- [service_request_encoding.rs](service_request_encoding.rs): wire format for syscalls forwarded to the service.
+- [shared_memory_mappings.rs](shared_memory_mappings.rs): linker-placed statics naming the shared pages per role.
+- [shared_region.rs](shared_region.rs): membership/epoch control for static shared regions and broadcast lanes.
+- [unprivileged_identity.rs](unprivileged_identity.rs): the single unprivileged uid/gid used by shim and service.
+- [loom_models/](loom_models/README.md): Loom ordering models and a record fuzzer for these files.

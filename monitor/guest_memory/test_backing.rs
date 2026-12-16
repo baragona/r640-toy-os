@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Host-test RAM backing: lazily allocated, page-aligned memory standing in for firmware-reserved guest RAM.
 // Each host-side VM fixture needs independently owned, page-aligned RAM.
 // Allocate it on first use so the aggregate fixtures fit the host linker's reach.
 use super::{AtomicU8, BANK_BASE, LINUX_END, PAGE};

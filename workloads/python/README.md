@@ -269,3 +269,16 @@ In three further requests, 20 threads in the same process each computed a
 verified digest and reported their vCPU through Linux `getcpu`. Both
 vCPUs ran threads in each request. An earlier repeat returned HTTP 502.
 Its cause is unknown.
+
+## Files
+
+- [Dockerfile](Dockerfile): cross-builds static CPython and the syscall probes; `http-python` and `arithmetic-python` stages.
+- [upstream.Dockerfile](upstream.Dockerfile): image from the pinned python-build-standalone musl CPython.
+- [upstream_stdlib.py](upstream_stdlib.py): zips the upstream stdlib sources the HTTP demo needs.
+- [freeze_http.py](freeze_http.py): adds the stdlib HTTP CLI imports to CPython's freezer.
+- [single_http.py](single_http.py): minimal `http.server` serving `/www`; embedded into the EFI image.
+- [socket_http.py](socket_http.py): HTTP smoke-suite server using only `socket`; embedded into the EFI image.
+- [check_files.py](check_files.py): host check of the static file handler, optionally with concurrent clients.
+- [verify_linux.sh](verify_linux.sh): trace the executable on x86-64 Linux in an empty root.
+- [http_document_root/](http_document_root/README.md): static content served at `/www`.
+- [syscall_probes/](syscall_probes/README.md): small Linux ABI probe programs.

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+// AP startup trampoline: real-mode SIPI code that switches an application processor to long mode and jumps to its Rust entry.
 // Position-independent SIPI entry. The BSP fills the trailer once at reservation.
 // DS=CS in real mode; ESI keeps the physical base across the long-mode jump.
 .text

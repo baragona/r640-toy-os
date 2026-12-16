@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Open files: Linux file calls served by the network and file service, over packaged image files, tmpfs, named pipes
+// and an optional in-memory database file. Tracks working directories, cursors and locks per process.
 // Each open has a cursor and lock shared by its duplicates and inherited handles.
 #[path = "in_memory_database_file.rs"]
 mod in_memory_database_file;

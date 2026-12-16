@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Randomised tests for lane.rs: hostile cursors, a concurrently mutating peer
+// and untrusted frame headers must keep bounds and local progress intact.
 use super::*;
 use std::{sync::mpsc::sync_channel, thread};
 

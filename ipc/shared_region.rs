@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Membership/epoch control word for static shared regions and broadcast lanes;
+// the monitor records departures so survivors stop waiting on them.
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
 #[cfg(not(loom))]

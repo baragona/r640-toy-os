@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Linker script for the 4 KiB vDSO shared object: single load segment,
+ * clock page one page below, and the LINUX_2.6 exported symbols. */
 PHDRS {
     image PT_LOAD FILEHDR PHDRS FLAGS(5);
     dynamic PT_DYNAMIC FLAGS(4);

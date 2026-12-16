@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Core rendezvous for revocation: tracks which cores may use a VM's translations and lets the monitor close entry and wait for them to leave.
 use core::sync::atomic::{
     AtomicUsize,
     Ordering::{AcqRel, Acquire, Release},

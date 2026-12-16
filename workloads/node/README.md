@@ -128,3 +128,12 @@ unknown. The main Linux vCPU visited all five cores on both boots.
 
 A separate checked Ubuntu mawk boot printed 20000 and exited zero in 1.809 s.
 It recorded 26 completed table walks, seven INVEPTs and no JIT flips.
+
+## Files
+
+- [Dockerfile](Dockerfile): scratch image with the pinned static Node.js executable, `http.js` and `hello.txt`.
+- [http.js](http.js): HTTP server returning `/www/hello.txt` on port 8080; embedded into the EFI image.
+- [jit_bench.js](jit_bench.js): diagnostic workload that repeatedly forces V8 to optimize and discard code.
+- [jit_check.js](jit_check.js): diagnostic startup check that fails unless V8 runs optimized code.
+- [measure_jit.py](measure_jit.py): host script timing jit-bench requests and hardware counter deltas.
+- [check_qemu.sh](check_qemu.sh): run the Node image under QEMU in a temporary chroot (as root).

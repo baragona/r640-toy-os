@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Linux signal delivery for worker threads: sigaction dispositions, alternate stacks, siginfo and signal frame setup and return.
 #![forbid(unsafe_code)]
 use super::*;
 

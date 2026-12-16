@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Virtual TSC: a per-VM strictly increasing time counter that never exposes the host TSC.
 #![forbid(unsafe_code)]
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 

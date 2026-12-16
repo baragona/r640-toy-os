@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Private per-socket read-ahead buffer that drains stream lanes so a blocked
+// peer can finish a full RPC write; plus tests for multi-lane writers.
 use super::{SOCKET_PAYLOAD, local_stream::{Stream, StreamError}};
 
 // Each socket owns this storage privately. A blocked writer can make room

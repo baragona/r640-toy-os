@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Named pipes: a bounded FIFO buffer with Linux read/write semantics for mkfifo files.
 #![forbid(unsafe_code)]
 
 // Each request fits in the pipe, so a single kernel mailbox write stays atomic.

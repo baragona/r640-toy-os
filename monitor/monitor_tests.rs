@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Host test harness: builds the monitor modules for `rustc --test` with test RAM backing and a packaged HTTP server workload.
 // Share large OCI executables across all host tests.
 static TEST_PROGRAM: &[u8] = include_bytes!(env!("LINUX_HTTPD"));
 #[allow(dead_code)] // The host tests supply safe byte slices in place of firmware.

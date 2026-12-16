@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Probe mmap of a PROT_NONE region, mprotect of its middle page, zero fill and munmap.
 #include <sys/mman.h>
 #include <stddef.h>
 int main(void) {

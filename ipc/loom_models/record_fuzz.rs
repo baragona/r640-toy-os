@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// libFuzzer target: replays length-prefixed writes/reads through lane.rs
+// broadcast lanes and compares against independent byte queues.
 #![no_main]
 
 #[allow(dead_code)]

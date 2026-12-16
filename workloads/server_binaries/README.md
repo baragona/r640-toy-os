@@ -193,3 +193,14 @@ The two-worker image passed the same test on DV768M2 with 4,096 bytes queued
 and 524,288 bytes verified. Memcached itself reported `STAT threads 2` over
 the second connection while the first was paused. Pass `--workers 1` or
 `--workers 2` to the checker to enforce the expected runtime setting.
+
+## Files
+
+- [fetch_server_binaries.sh](fetch_server_binaries.sh): download and verify the published x86-64 ELF payloads.
+- [Dockerfile](Dockerfile): OCI images built from the fetched binaries.
+- [nginx.conf](nginx.conf), [haproxy.cfg](haproxy.cfg), [lock_contention.sql](lock_contention.sql): guest configs/scripts embedded byte-for-byte into the EFI image.
+- [make_tls_fixture.sh](make_tls_fixture.sh): create a short-lived CA and server identity.
+- [check_server.py](check_server.py): probe the precompiled service on a booted guest.
+- [check_transfer.py](check_transfer.py): fetch the nginx fixture with a small receive window and a pause.
+- [check_memcached.py](check_memcached.py): two memcached clients while one receive window is full.
+- [check_tls.py](check_tls.py): check the completed `s_client` process on a diagnostic image.

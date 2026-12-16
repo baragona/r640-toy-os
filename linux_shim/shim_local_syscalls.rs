@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Syscalls the shim completes in-guest without a monitor exit (identity,
+// clocks, signal masks/actions, uname, ...) plus shim memory constants.
 
 #[derive(Default)]
 #[repr(C, align(16))]

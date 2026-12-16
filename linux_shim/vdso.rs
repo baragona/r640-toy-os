@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![no_std]
+// Minimal Linux vDSO (clock_gettime, gettimeofday, time, clock_getres)
+// reading the monitor-published clock page.
 mod clock_resolution;
 // Linux x86-64 vDSO entry points. The linker places the monitor clock
 // one page before the ELF header. A single aligned load snapshots each

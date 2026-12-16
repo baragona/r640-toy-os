@@ -1,5 +1,8 @@
 # Ranking syscall exits in QEMU
 
+This guide explains how to count and rank the syscalls that leave a Linux
+guest in a QEMU diagnostic boot, and how to run the related shim probes.
+
 Build the Docker `test-image` target with `--build-arg MONITOR_SERIAL=1`
 and `--build-arg SYSCALL_EXITS=1` alongside the workload options. The
 production target rejects both. Start QEMU with a fresh serial log and a

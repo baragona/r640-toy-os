@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Local stream sockets over per-connection single-writer pages: connection
+// flags, connect/accept/close state machine and byte read/write on lanes.
 use super::lane::{Producer, Consumer};
 use core::sync::atomic::{AtomicU8, AtomicU32};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};

@@ -1,5 +1,7 @@
 #![no_std]
 // SPDX-License-Identifier: GPL-2.0-only
+// Guest entry point: a no_std crate root that pulls in one role's modules via #[path] (selected by --cfg role)
+// and jumps to that role's run(). A panic raises #UD so the monitor retires the vCPU.
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 

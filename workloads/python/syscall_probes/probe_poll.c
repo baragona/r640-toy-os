@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Probe a nonblocking listening socket: empty poll, EAGAIN accept and O_NONBLOCK toggling.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>

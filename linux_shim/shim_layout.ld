@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Linker script for shim.bin: entry code first, fixed offsets for the forward,
+ * LSTAR and copy-fixup symbols, then a separate constants mapping. */
 ENTRY(shim_start)
 SECTIONS {
     . = shim_load_base;

@@ -1,5 +1,6 @@
 #![no_std]
 // SPDX-License-Identifier: GPL-2.0-only
+// UEFI entry point (efi_main): maps memory, reads the memory map, exits boot services, starts cores, and hands off to the monitor.
 #![no_main]
 #![deny(
     clippy::undocumented_unsafe_blocks,

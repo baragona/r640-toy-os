@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Core scheduler and VM-exit loop: launches VMs, runs vCPUs on each core, dispatches exits (syscalls, hypercalls, faults), and handles fork/exec/exit.
 use super::{guest_memory_layout, vmcs_fields, exit_interruption_info, guest_memory, i350_mmio_grant, nic_driver_calls, pci_configuration, vmx, vtd_iommu};
 use super::capabilities::{BankReservation, Right, Space};
 use guest_memory_layout::{Role, PREFORK, SQL_RECOVERY_TEST};

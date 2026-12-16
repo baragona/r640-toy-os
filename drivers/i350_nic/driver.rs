@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Intel I350 NIC driver guest: polls the RX/TX descriptor rings and relays Ethernet frames
+// to and from the network and file service over an IPC link. The monitor programs the device and confines its DMA.
 use crate::dma_descriptors::{RECEIVED, RX, SENDING, TX};
 // The boot CPU exclusively controls function zero. Descriptors and buffers have
 // identity DMA addresses; the NIC and CPU exchange ownership at the queue tails.

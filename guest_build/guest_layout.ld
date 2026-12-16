@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Guest linker script: places code, data, DMA, file and storage segments at the addresses the monitor's memory layout expects. */
 ENTRY(guest_start)
 PHDRS {
     library PT_LOAD FLAGS(4);

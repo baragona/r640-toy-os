@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Root of the in-guest CPL0 Linux syscall shim: wires the local handlers,
+// user-access helpers and monitor copy requests; built by build_shim.sh.
 #![no_std]
 mod launch_packet_limits;
 mod shim_local_syscalls;

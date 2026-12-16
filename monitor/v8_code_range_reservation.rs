@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// V8 code-range support for Node.js: a large reserved JIT range where only the first 2 MiB is backed.
 // One V8 code-range reservation. Only its first two MiB have physical backing.
 // Remaining addresses stay non-present, including the alignment tail that
 // V8 releases immediately after reserving the range.

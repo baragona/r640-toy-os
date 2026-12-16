@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Loom models of IPC memory ordering: lane publication/reuse, region
+// departures, doorbells, reply parking and futex wake registration.
 #[cfg(not(loom))]
 compile_error!("run with RUSTFLAGS='--cfg loom'");
 

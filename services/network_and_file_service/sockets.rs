@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Sockets: Linux socket calls served by the network and file service, over TCP for external peers and memory streams
+// for local ones. Also dispatches each process's file, pipe and epoll requests.
 #[path = "../../ipc/service_request_encoding.rs"]
 mod service_request_encoding;
 #[path = "process_descriptor_tables.rs"]

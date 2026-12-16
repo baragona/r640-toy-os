@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Launch-packet ABI shared with the workload embedder: boot record fields,
+// argv/envp/string budgets and initial stack addresses.
 
 pub const MAIN: u64 = 0;
 pub const SHELL: u64 = 1;

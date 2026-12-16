@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Futex wait queue for a Linux VM's threads: hashed buckets, timeouts and
+// wake/requeue under the group lock.
 
 #[derive(Clone, Copy)]
 pub enum Wait {

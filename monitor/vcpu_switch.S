@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+// VM entry/exit stub: run_vcpu saves host registers, loads guest GPR/FX state and does VMLAUNCH/VMRESUME; vm_exit saves guest state back.
 // Win64 RCX = GPR/FX context, EDX = previously launched. Enter with IF=0.
 // VM exits restore host RIP/RSP from the VMCS, but leave GPRs and FP state live.
 .text

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Tmpfs sizing: build-time metadata budgets and mount paths for the container's writable temporary directories.
 #![forbid(unsafe_code)]
 
 // Inode metadata lives on the service stack. A mounted database used 188

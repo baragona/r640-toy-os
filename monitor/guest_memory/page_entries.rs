@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Typed constructors for EPT leaves and guest PTEs; the only code allowed to put a host physical address into a mapping.
 // Only these constructors can produce the address part of a leaf.
 use super::{Direction, Ram, Role, PAGE, WB};
 

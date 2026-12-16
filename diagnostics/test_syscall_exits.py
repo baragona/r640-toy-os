@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
+# Unit tests for syscall_exits.py counter aggregation and page reads.
 import io
 import unittest
 from unittest.mock import patch

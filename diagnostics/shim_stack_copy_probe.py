@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
+# Loads the built shim on the host and calls its local syscall handler
+# directly to test stack-backed copies (uname, times, sigprocmask, ...).
 """Run with x86-64 Python and the output directory of build_shim.sh."""
 import ctypes as c
 from pathlib import Path

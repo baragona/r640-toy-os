@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Linker-placed statics naming the shared IPC pages (regions, streams, NIC,
+// socket call pages, packed file index); the VMM backs them per role's EPT.
 
 #[path = "guest_memory_layout.rs"]
 #[allow(dead_code)]

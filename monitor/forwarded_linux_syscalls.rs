@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Slow path for Linux syscalls the shim forwards to the monitor (mmap, futex deadlines, socket rights, stat, cpuid, ...).
+// Encodes requests to the network and file service; the goal is to shrink this file as work moves into shims and services.
 const MAP_FIXED: u64 = 0x10;
 // Linux ignores this historical loader flag on both private file and anonymous maps.
 pub(super) const MAP_DENYWRITE: u64 = 0x800;

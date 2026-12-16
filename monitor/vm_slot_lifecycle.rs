@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// VM slot lifecycle: decodes resource-manager runtime requests and tracks admission state (vacant, live, ready, retiring) per VM slot.
 use super::{
     capabilities::{Right, Space},
     resource_manager_calls::*,

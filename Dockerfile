@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
+# Multi-stage build of the bootable toy image: compiles the monitor, shim and
+# workload payloads, with test-image, production-check and production targets.
 FROM scratch AS loopback-payload
 FROM scratch AS second-payload
 FROM scratch AS peer-payload

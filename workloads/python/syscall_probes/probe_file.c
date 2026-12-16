@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Probe stat, open, split reads, EOF and ENOENT against /www/hello.txt.
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>

@@ -1,5 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
+# Build http_server.rs as a static musl x86-64 ELF (OUT/httpd) using rustc and
+# rust-lld from the Rust toolchain, then print its program headers.
 set -eu
 out=$1
 mkdir -p "$out"

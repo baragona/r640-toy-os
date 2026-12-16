@@ -1,0 +1,13 @@
+# Guest memory submodules
+
+Private submodules of [guest_memory.rs](../guest_memory.rs), which models each VM's RAM, its EPT and the guest page tables the monitor builds. Each guest owns its RAM; only mailboxes, shared regions and explicitly granted shared mappings may alias. The monitor's own records, never a guest page walk, decide which host page backs a guest address. Building guest page tables here is a current limitation: the plan is to move process page tables into the shim.
+
+- [clock_slots.rs](clock_slots.rs) — bitmap of mailboxes with a pending timed request.
+- [file_mappings.rs](file_mappings.rs) — file-backed mappings of packaged files and /proc/self/maps output.
+- [free_pages.rs](free_pages.rs) — highest-free-run search for the heap allocator.
+- [isolation_checks.rs](isolation_checks.rs) — test-only walkers asserting EPT and page-table isolation.
+- [page_entries.rs](page_entries.rs) — typed constructors for EPT leaves and guest PTEs.
+- [reservations.rs](reservations.rs) — unbacked address-range reservations.
+- [shared_mappings.rs](shared_mappings.rs) — shared anonymous frames and tmpfs file aliases.
+- [sparse_pages.rs](sparse_pages.rs) — sparse private data above the first 512 GiB.
+- [test_backing.rs](test_backing.rs) — lazily allocated RAM backing for host tests.

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Event loop descriptors: per-process epoll, pipe and local Unix socket objects for Linux event loops.
 // Process-local descriptors for the Linux event loop. The bounded tables
 // belong to the kernel sibling, which already owns file and socket state.
 #[path = "descriptor_passing_scm_rights.rs"]

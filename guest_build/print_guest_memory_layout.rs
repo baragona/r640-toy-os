@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Run on the build host so the guest linker uses the monitor's layout.
+// Build-host helper: prints the monitor's guest memory layout constants so build_guests.sh can pass them to the guest linker.
 #![allow(dead_code)]
 #[path = "../ipc/guest_memory_layout.rs"]
 mod guest_memory_layout;

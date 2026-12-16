@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Monitor-side Intel I350 setup: programs queue registers and ring tails on behalf of the NIC driver VM without exposing the BAR.
 // Function zero is exclusively assigned. Only the monitor maps its BAR.
 // No guest operand is interpreted as a register offset, DMA base or host pointer.
 use super::guest_memory::DMA;

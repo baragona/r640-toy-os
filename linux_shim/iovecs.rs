@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Validates and marshals readv/writev/sendmsg/recvmsg iovec arrays into a
+// single service request.
 use super::syscall_table::{service_request_numbers::{READV, RECVMSG, SENDMSG}, WRITEV};
 
 const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV

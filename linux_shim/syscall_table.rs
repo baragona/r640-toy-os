@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Per-syscall routing table: handle in the shim, forward concurrently, or
+// forward exclusively, with the service op and argument layout.
 #[path = "service_request_numbers.rs"]
 pub(super) mod service_request_numbers;
 use service_request_numbers::*;

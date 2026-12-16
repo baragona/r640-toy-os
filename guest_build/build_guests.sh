@@ -1,5 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
+# Guest build script: validates deployment options, then compiles guest_main.rs once per role
+# (app, kernel, driver, web, manager and optional peer kernels) into ELF images under the output directory.
 set -eu
 out=$1
 unset LOOPBACK_CLIENT

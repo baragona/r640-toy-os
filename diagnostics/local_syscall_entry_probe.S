@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # x86-64 static ELF probe for diagnostics/syscall_exits.md
+# Loops getpid, private wake and uname via the shim's local entry, then checks
+# EFAULT and signal-mask handling; exits 77 on failure.
 .global _start
 _start:
  sub $512,%rsp

@@ -1,0 +1,40 @@
+# Monitor
+
+The monitor is the microhypervisor: the only code that runs in VMX root mode after boot. It enforces the grants the [resource manager](../resource_manager/) assigns, isolates guest memory with EPT, confines Intel I350 DMA with VT-d, schedules vCPUs across cores and handles every VM exit. Drivers, services and container workloads run in sibling VMs above it.
+
+Current limitations: the monitor still builds and owns process page tables, traps CR3 changes and runs a worker VM per ordinary fork; the plan is to move these into each container's shim. [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) is the slow path for syscalls the shim cannot handle locally and is meant to shrink over time. The monitor and the shared network and file service are trusted.
+
+Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memory/](guest_memory/) (submodules of `guest_memory.rs`).
+
+- [capabilities.rs](capabilities.rs) — per-VM capability namespaces and grants.
+- [child_processes.rs](child_processes.rs) — child process table and wait status for worker processes.
+- [core_rendezvous.rs](core_rendezvous.rs) — tracks cores using a VM's translations so they can be revoked.
+- [dma_grant.rs](dma_grant.rs) — IOMMU table type and guest-RAM-to-frame conversion for DMA.
+- [exec_arguments.rs](exec_arguments.rs) — execve argument capture, interpreter lookup, /proc/self/exe and cmdline.
+- [exit_interruption_info.rs](exit_interruption_info.rs) — decodes VM-exit interruption info (NMI vs external).
+- [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) — slow path for Linux syscalls forwarded by the shim.
+- [guest_memory.rs](guest_memory.rs) — guest RAM, EPT, guest page tables, mailboxes and checked copies.
+- [helper_thread_pool.rs](helper_thread_pool.rs) — allocator for helper vCPUs and their RPC endpoints.
+- [i350_mmio_grant.rs](i350_mmio_grant.rs) — monitor-side I350 queue register programming.
+- [mod.rs](mod.rs) — monitor crate root and module list.
+- [monitor_lock.rs](monitor_lock.rs) — closure-based spin lock for monitor-global state.
+- [monitor_tests.rs](monitor_tests.rs) — host test harness (`rustc --test`).
+- [nic_driver_calls.rs](nic_driver_calls.rs) — CPUID hypercall ABI for the NIC driver VM.
+- [resource_manager_calls.rs](resource_manager_calls.rs) — CPUID hypercall ABI for the resource manager.
+- [run_queue.rs](run_queue.rs) — ready bits and claim/yield for vCPU scheduling.
+- [scheduler.rs](scheduler.rs) — per-core scheduling loop and VM-exit dispatch, fork/exec/exit.
+- [serial_progress_log.rs](serial_progress_log.rs) — optional COM1 progress records for diagnostic boots.
+- [signal_delivery.rs](signal_delivery.rs) — Linux signal frames, dispositions and alternate stacks.
+- [syscall_exit_profile.rs](syscall_exit_profile.rs) — per-vCPU VM-exit counters for diagnostics.
+- [syscall_fuzz.rs](syscall_fuzz.rs) — host fuzz test of the forwarded syscall path.
+- [topology.rs](topology.rs) — monitor core count and build-setting parser.
+- [v8_code_range_reservation.rs](v8_code_range_reservation.rs) — partially backed V8 JIT code range.
+- [vcpu_doorbells.rs](vcpu_doorbells.rs) — lossless per-vCPU wake/sleep bits.
+- [vcpu_switch.S](vcpu_switch.S) — VM entry/exit assembly stub.
+- [virtual_tsc.rs](virtual_tsc.rs) — per-VM monotonic virtual time counter.
+- [vm_slot_lifecycle.rs](vm_slot_lifecycle.rs) — VM slot admission states and runtime requests.
+- [vmcs_fields.rs](vmcs_fields.rs) — VMCS field encodings.
+- [vmx.rs](vmx.rs) — VMX enablement, VMCS setup and vCPU entry.
+- [vtd_iommu.rs](vtd_iommu.rs) — VT-d IOMMU driver confining NIC DMA.
+- [worker_threads.rs](worker_threads.rs) — Linux threads, futexes, clone/vfork/wait in worker VMs.
+- [workload_package.rs](workload_package.rs) — read/pread/mmap of files packaged in the image.

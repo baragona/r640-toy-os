@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+// Park/wake handshake for RPC replies: the client arms a flag and the server
+// checks it after publishing, so neither side misses the other.
 #[cfg(loom)]
 use loom::sync::atomic as atomic;
 #[cfg(not(loom))]

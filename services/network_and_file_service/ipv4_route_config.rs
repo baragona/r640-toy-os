@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// IPv4 routing: picks the next hop (direct or gateway) from the build-time address and prefix, and builds and parses ARP requests.
 use crate::ethernet_ipv4_udp::ADDRESS;
 
 // The R640 deployment supplies its IPv4 gateway and prefix at image build time.

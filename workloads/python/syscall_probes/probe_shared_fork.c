@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Probe that fork shares MAP_SHARED pages with the child but copies MAP_PRIVATE ones.
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/mman.h>

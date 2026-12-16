@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Wire format for syscalls forwarded to the service VM: request/return
+// layout, ioctl/poll/sendmsg flag constants and request numbers.
 #[path = "../linux_shim/service_request_numbers.rs"]
 mod service_request_numbers;
 pub use service_request_numbers::*;

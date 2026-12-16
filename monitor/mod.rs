@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Monitor crate root: declares the monitor's modules (some shared via #[path] from boot/, ipc/ and linux_shim/) and exports run/ap entry points.
 #[path = "boot/acpi.rs"]
 mod acpi;
 mod capabilities;

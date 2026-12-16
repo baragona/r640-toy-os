@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
+// Socket fuzz test: a host test crate that drives the real socket, file and TCP code with random syscall requests
+// and Ethernet frames, plus scripted scenarios for pipes, directories and local listeners.
 #![allow(dead_code)]
 #[path = "../../ipc/service_request_encoding.rs"]
 mod service_request_encoding;

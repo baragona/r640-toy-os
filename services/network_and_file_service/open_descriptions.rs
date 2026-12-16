@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Open descriptions: per-process descriptor slot tables shared by every object pool, with fork and close-on-exec handling.
 #![forbid(unsafe_code)]
 
 use crate::shared_memory_mappings::guest_memory_layout::{PackageTable, PROCESS_TABLES};
