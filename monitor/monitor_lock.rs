@@ -13,15 +13,15 @@ pub struct MonitorLock<T> {
 // closure cannot return a reference borrowed from the protected value.
 unsafe impl<T: Send> Sync for MonitorLock<T> {}
 
-struct Guard<'a, T>(&'a MonitorLock<T>);
-impl<T> Guard<'_, T> {
+struct LockGuard<'a, T>(&'a MonitorLock<T>);
+impl<T> LockGuard<'_, T> {
     fn apply<R>(self, f: impl FnOnce(&mut T) -> R) -> R {
         // SAFETY: successful acquisition is the sole constructor. This guard
         // cannot be cloned; dropping it releases the lock even on unwind.
         f(unsafe { &mut *self.0.value.get() })
     }
 }
-impl<T> Drop for Guard<'_, T> {
+impl<T> Drop for LockGuard<'_, T> {
     fn drop(&mut self) {
         self.0.held.store(false, Ordering::Release);
     }
@@ -33,11 +33,11 @@ impl<T> MonitorLock<T> {
             value: UnsafeCell::new(value),
         }
     }
-    fn try_lock(&self) -> Option<Guard<'_, T>> {
+    fn try_lock(&self) -> Option<LockGuard<'_, T>> {
         self.held
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()?;
-        Some(Guard(self))
+        Some(LockGuard(self))
     }
     pub fn wait<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         loop {

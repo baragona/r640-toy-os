@@ -3,7 +3,7 @@
 // Demo HTTP guest: answers GET / and /echo/<token> with plain-text HTTP/1.1 replies.
 // It sees only request bytes and an opaque token; the network and file service owns the TCP connection.
 use crate::shared_memory_mappings::{
-    guest_memory_layout::{TOKEN_BYTES, WEB_LIMIT},
+    guest_memory_layout::{TOKEN_BYTES, REQUEST_LIMIT_BYTES},
     SharedMappings,
 };
 
@@ -60,7 +60,7 @@ fn respond(request: &[u8], out: &mut [u8]) -> Option<usize> {
 }
 pub fn run() -> ! {
     let mut service = SharedMappings::first();
-    let mut reply = [0; TOKEN_BYTES + WEB_LIMIT];
+    let mut reply = [0; TOKEN_BYTES + REQUEST_LIMIT_BYTES];
     loop {
         if let Some((token, request)) = service
             .receive()

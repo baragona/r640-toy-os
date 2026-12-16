@@ -7,20 +7,20 @@ use super::{
 };
 
 use super::guest_memory_layout::EXTRA_REPLIES;
-fn reply_slot(endpoint_index: usize) -> Option<usize> {
-    use super::guest_memory_layout::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
+fn reply_handle(endpoint_index: usize) -> Option<usize> {
+    use super::guest_memory_layout::{PEER_ENDPOINTS, APPLICATION_ENDPOINTS, SOCKET_ENDPOINTS};
     // RpcEndpoint identities retain the bank stride, but only live endpoints
     // need a slot in the manager's capability namespace.
-    let index = if endpoint_index < PRIMARY_ENDPOINTS {
+    let index = if endpoint_index < APPLICATION_ENDPOINTS {
         endpoint_index
-    } else if endpoint_index >= super::guest_memory_layout::SECOND_RPC_ENDPOINT_BASE {
-        let offset = endpoint_index - super::guest_memory_layout::SECOND_RPC_ENDPOINT_BASE;
+    } else if endpoint_index >= super::guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE {
+        let offset = endpoint_index - super::guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE;
         if offset >= super::guest_memory_layout::ADDITIONAL_ENDPOINTS { return None; }
-        PRIMARY_ENDPOINTS + PEER_ENDPOINTS + offset
+        APPLICATION_ENDPOINTS + PEER_ENDPOINTS + offset
     } else {
         let peer = endpoint_index.checked_sub(SOCKET_ENDPOINTS)?;
         if peer >= PEER_ENDPOINTS { return None; }
-        PRIMARY_ENDPOINTS + peer
+        APPLICATION_ENDPOINTS + peer
     };
     Some(if index < 4 { 16 + index } else { EXTRA_REPLIES + index - 4 })
 }
@@ -44,7 +44,7 @@ impl RuntimeRequest {
         if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
             let CapabilityRight::Namespace(vm) = space.get(u64::from(op & 255))? else { return None };
             let CapabilityRight::Page { vm: owner, index } = space.get(u64::from(value))? else { return None };
-            if vm != owner || index >= PAGE_SLOTS { return None; }
+            if vm != owner || index >= GRANT_PAGE_COUNT { return None; }
             return Some(Self::Page { vm, index, writable: match op & !255 {
                 MAP_READ => Some(false), MAP_WRITE => Some(true), _ => None,
             }});
@@ -124,7 +124,7 @@ pub fn bind_reply<const S: usize>(
     let vcpu_index = (operand & 255) as usize;
     let id = bases.get(vm)?.checked_add(vcpu_index)?;
     if vcpu_index >= vcpus || !*created.get(id)? { return None; }
-    authority.install(reply_slot(endpoint_index)?, CapabilityRight::Reply { endpoint_index: EndpointIndex(endpoint_index), vcpu: VcpuId(id) })
+    authority.install(reply_handle(endpoint_index)?, CapabilityRight::Reply { endpoint_index: EndpointIndex(endpoint_index), vcpu: VcpuId(id) })
 }
 
 // Only the manager grants capabilities into guest namespaces. Its single
@@ -133,7 +133,7 @@ pub fn unbind_reply<const S: usize>(
     authority: &mut CapabilityTable<S>, endpoint_handle: u32, delegated: impl FnOnce(CapabilityRight) -> bool,
 ) -> Option<()> {
     let CapabilityRight::RpcEndpoint(endpoint_index) = authority.get(u64::from(endpoint_handle))? else { return None };
-    let handle_index = reply_slot(endpoint_index)?;
+    let handle_index = reply_handle(endpoint_index)?;
     let right = authority.get(handle_index as u64)?;
     if !matches!(right, CapabilityRight::Reply { endpoint_index: bound, .. } if bound.0 == endpoint_index) || delegated(right) {
         return None;
@@ -188,7 +188,7 @@ mod tests {
         assert!(!admission.runnable());
     }
     #[test]
-    fn runtime_creation_requires_a_secondary_slot_in_the_scheduling_grant() {
+    fn runtime_creation_requires_a_secondary_entry_in_the_scheduling_grant() {
         let mut caps = CapabilityTable::<2>::new();
         caps.install(1, CapabilityRight::Schedule { vm: 4, vcpus: 3, cores: 1 }).unwrap();
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VCPU | 1, 2),
@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, create_operand(2, 5, true)), None);
     }
     #[test]
-    fn retirement_of_a_suspended_slot_cannot_be_cancelled_by_a_resume() {
+    fn retirement_of_a_suspended_entry_cannot_be_cancelled_by_a_resume() {
         let admission = VcpuAdmission::new();
         assert!(admission.request_retirement().is_none());
         admission.provision(true, true).unwrap();
@@ -224,7 +224,7 @@ mod tests {
         assert!(admission.request_retirement().is_none());
     }
     #[test]
-    fn suspension_cannot_activate_a_vacant_or_retired_slot() {
+    fn suspension_cannot_activate_a_vacant_or_retired_entry() {
         let admission = VcpuAdmission::new();
         assert_eq!(admission.activate(true), None);
         admission.provision(true, true).unwrap();
@@ -256,7 +256,7 @@ mod tests {
         }
     }
     #[test]
-    fn binding_requires_endpoint_index_and_schedule_rights_and_a_created_local_slot() {
+    fn binding_requires_endpoint_index_and_schedule_rights_and_a_created_local_entry() {
         let mut caps = CapabilityTable::<48>::new();
         caps.install(0, CapabilityRight::Schedule { vm: 1, vcpus: 2, cores: 1 }).unwrap();
         caps.install(45, CapabilityRight::RpcEndpoint(0)).unwrap();
@@ -348,7 +348,7 @@ impl ExecReceipt {
 }
 
 #[test]
-fn only_the_matching_terminal_receipt_releases_the_exec_slot() {
+fn only_the_matching_terminal_receipt_releases_the_exec_entry() {
     let mut receipt = ExecReceipt::new();
     assert!(receipt.available());
     receipt.started(21);
@@ -366,19 +366,19 @@ fn only_the_matching_terminal_receipt_releases_the_exec_slot() {
 }
 
 #[test]
-fn manager_reply_slots_pack_only_configured_endpoints() {
-    use super::guest_memory_layout::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
-    use super::guest_memory_layout::{SECOND_RPC_ENDPOINT_BASE, ADDITIONAL_ENDPOINTS};
-    let end = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
+fn manager_reply_entries_pack_only_configured_endpoints() {
+    use super::guest_memory_layout::{PEER_ENDPOINTS, APPLICATION_ENDPOINTS, SOCKET_ENDPOINTS};
+    use super::guest_memory_layout::{UPSTREAM_RPC_ENDPOINT_BASE, ADDITIONAL_ENDPOINTS};
+    let end = EXTRA_REPLIES + APPLICATION_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
     assert_eq!(end, super::guest_memory_layout::REPLY_END);
     let expected = (16..20).chain(EXTRA_REPLIES..end);
-    let endpoint_bank = (0..PRIMARY_ENDPOINTS).chain(SOCKET_ENDPOINTS..SOCKET_ENDPOINTS + PEER_ENDPOINTS)
-        .chain(SECOND_RPC_ENDPOINT_BASE..SECOND_RPC_ENDPOINT_BASE + ADDITIONAL_ENDPOINTS);
-    assert!(endpoint_bank.map(reply_slot).eq(expected.map(Some)));
-    for gap in PRIMARY_ENDPOINTS..SOCKET_ENDPOINTS { assert_eq!(reply_slot(gap), None); }
-    for gap in SOCKET_ENDPOINTS + PEER_ENDPOINTS..SECOND_RPC_ENDPOINT_BASE { assert_eq!(reply_slot(gap), None); }
-    assert_eq!(reply_slot(SECOND_RPC_ENDPOINT_BASE + ADDITIONAL_ENDPOINTS), None);
-    assert_eq!(reply_slot(usize::MAX), None);
+    let rpc_endpoints = (0..APPLICATION_ENDPOINTS).chain(SOCKET_ENDPOINTS..SOCKET_ENDPOINTS + PEER_ENDPOINTS)
+        .chain(UPSTREAM_RPC_ENDPOINT_BASE..UPSTREAM_RPC_ENDPOINT_BASE + ADDITIONAL_ENDPOINTS);
+    assert!(rpc_endpoints.map(reply_handle).eq(expected.map(Some)));
+    for gap in APPLICATION_ENDPOINTS..SOCKET_ENDPOINTS { assert_eq!(reply_handle(gap), None); }
+    for gap in SOCKET_ENDPOINTS + PEER_ENDPOINTS..UPSTREAM_RPC_ENDPOINT_BASE { assert_eq!(reply_handle(gap), None); }
+    assert_eq!(reply_handle(UPSTREAM_RPC_ENDPOINT_BASE + ADDITIONAL_ENDPOINTS), None);
+    assert_eq!(reply_handle(usize::MAX), None);
 }
 
 #[test]
@@ -400,9 +400,9 @@ fn reply_grants_keep_handle_bits_above_the_low_byte() {
 
 // One manager allocates and returns slots. A queue id stays stable even when
 // a different vCPU later receives the same physical VMCS page.
-pub struct VcpuSlots<const N: usize>([usize; N]);
+pub struct VmcsAssignments<const N: usize>([usize; N]);
 
-impl<const N: usize> VcpuSlots<N> {
+impl<const N: usize> VmcsAssignments<N> {
     pub const fn new() -> Self {
         Self([N; N])
     }
@@ -432,14 +432,14 @@ impl<const N: usize> VcpuSlots<N> {
 
 #[test]
 fn cleared_vmcs_storage_can_move_to_a_different_queue() {
-    let mut slots = VcpuSlots::<3>::new();
-    let a = slots.allocate(2).unwrap();
-    let b = slots.allocate(0).unwrap();
+    let mut assignments = VmcsAssignments::<3>::new();
+    let a = assignments.allocate(2).unwrap();
+    let b = assignments.allocate(0).unwrap();
     assert_ne!(a, b);
-    assert!(slots.allocate(2).is_none());
-    slots.release(2).unwrap();
-    assert_eq!(slots.allocate(1), Some(a));
-    assert_eq!(slots.lookup(0), Some(b));
-    assert!(slots.release(2).is_none());
-    assert!(slots.lookup(2).is_none());
+    assert!(assignments.allocate(2).is_none());
+    assignments.release(2).unwrap();
+    assert_eq!(assignments.allocate(1), Some(a));
+    assert_eq!(assignments.lookup(0), Some(b));
+    assert!(assignments.release(2).is_none());
+    assert!(assignments.lookup(2).is_none());
 }

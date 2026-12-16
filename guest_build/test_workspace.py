@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check workspace layering, documentation, and Rust naming conventions."""
 from graphlib import TopologicalSorter
+from collections import defaultdict
+import io
+import tokenize
 import json
 import re
 from pathlib import Path
@@ -36,29 +39,45 @@ class WorkspaceLayers(unittest.TestCase):
         for package in self.packages:
             self.assertTrue((package / "README.md").is_file(), package)
 
-    def retired_names(self):
+    def vocabulary(self):
         glossary = (self.root / "GLOSSARY.md").read_text()
         rows = [row.split("|") for row in glossary.splitlines() if row.startswith("| ")][2:]
         terms = [row[1].strip() for row in rows]
         self.assertEqual(len(terms), len(set(terms)), "duplicate glossary term")
         rules = {word for row in rows for word in row[3].split()}
-        self.assertTrue({"mailbox", "lane", "kernel", "=slot"} <= rules)
-        return rules
+        self.assertTrue({"mailbox", "lane", "kernel", "slot*", "worker*"} <= rules)
+        return set(terms), rules
 
     @staticmethod
-    def naming_errors(source, rules):
-        # Only identifiers count. Comments and strings can describe an external ABI.
-        code = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', ' ', source, flags=re.S)
-        def parts(name):
-            return re.findall(r'[A-Z]+(?=[A-Z][a-z]|[0-9_]|$)|[A-Z]?[a-z]+|[0-9]+', name)
+    def parts(name):
+        return re.findall(r'[A-Z]+(?=[A-Z][a-z]|[0-9_]|$)|[A-Z]?[a-z]+|[0-9]+', name)
 
+    def retired(self, names, rules):
+        prefixes = tuple(rule[:-1] for rule in rules if rule.endswith("*") and not rule.endswith("_*"))
+        order_words = {rule[:-2] for rule in rules if rule.endswith("_*")}
         errors = set()
-        for name in set(re.findall(r'\b[A-Za-z_]\w*', code)):
-            if '=' + name.strip('_').lower() in rules or any(
-                    part.lower() in rules for part in parts(name)):
+        for name in set(names):
+            words = [part.lower() for part in self.parts(name)]
+            if ("=" + name.strip("_").lower() in rules
+                    or any(word in rules or word.startswith(prefixes) for word in words)
+                    or (len(words) > 1 and words[0] in order_words)
+                    or any(name.lower().startswith(rule[1:-1]) for rule in rules if rule.startswith("=") and rule.endswith("*"))):
                 errors.add(name)
-        for name in re.findall(r'\bpub\s+(?:struct|enum|trait|union|type)\s+(\w+)', code):
-            if len(parts(name)) < 2:
+        return errors
+
+    @staticmethod
+    def rust_code(source):
+        # External wire spellings and vendor names can appear in strings and comments.
+        return re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', ' ', source, flags=re.S)
+
+    def naming_errors(self, source, rules):
+        code = self.rust_code(source)
+        errors = self.retired(re.findall(r'\b[A-Za-z_]\w*', code), rules)
+        for kind, name in re.findall(r'\b(struct|enum|trait|union|type)\s+(\w+)', code):
+            # Deref::Target has a name prescribed by Rust. Fd and Generation<T> are canonical glossary types.
+            if (kind, name) in {("type", "Target"), ("struct", "Fd"), ("struct", "Generation")}:
+                continue
+            if len(self.parts(name)) < 2:
                 errors.add(name)
         return errors
 
@@ -66,24 +85,75 @@ class WorkspaceLayers(unittest.TestCase):
         source = """
             pub struct Page;
             pub struct RingReader;
+            pub(crate) enum Run {}
+            pub(super) struct Watch;
+            struct Word;
             fn reserve_slot_index() { let slot = RPC_MAILBOXES; }
             mod kernel_service;
+            type PrimaryProcess = usize;
+            const SECOND_SERVICE: u32 = 2;
+            fn nested_exec() {}
+            pub(crate) struct V8Reservation;
             type StreamLane = usize;
+            const DIAL_SLOT: usize = 0;
+            let fork = WorkerQueues::new();
+            let slots = PackageSlots::new();
             // Linux kernel
             const LABEL: &str = "mailbox";
         """
-        self.assertEqual(self.naming_errors(source, self.retired_names()),
-                         {"Page", "slot", "RPC_MAILBOXES", "kernel_service", "StreamLane"})
+        self.assertEqual(self.naming_errors(source, self.vocabulary()[1]),
+                         {"Page", "Run", "Watch", "Word", "reserve_slot_index", "slot",
+                          "RPC_MAILBOXES", "kernel_service", "StreamLane", "DIAL_SLOT",
+                          "WorkerQueues", "slots", "PackageSlots",
+                          "PrimaryProcess", "SECOND_SERVICE", "nested_exec", "V8Reservation"})
 
     def test_project_vocabulary(self):
-        rules = self.retired_names()
-        for path in self.root.rglob("*.rs"):
+        terms, rules = self.vocabulary()
+        used = set()
+        declarations = defaultdict(list)
+        for path in self.root.rglob("*"):
             relative = path.relative_to(self.root)
-            if {"target", "out", "workloads"} & set(relative.parts):
+            if {"target", "out", "workloads", ".git"} & set(relative.parts):
+                continue
+            if path.suffix not in {".md", ".rs", ".py", ".S", ".sh"} or path.name == "GLOSSARY.md":
                 continue
             with self.subTest(source=relative):
-                self.assertEqual(self.naming_errors(path.stem, rules), set())
-                self.assertEqual(self.naming_errors(path.read_text(), rules), set())
+                self.assertEqual(self.retired([path.stem], rules), set())
+                text = path.read_text()
+                if path.suffix == ".rs":
+                    self.assertEqual(self.naming_errors(text, rules), set())
+                    code = self.rust_code(text)
+                    for name in re.findall(r'(?m)^\s*(?:pub(?:\([^)]*\))? )?(?:struct|enum|trait|union|type) (\w+)', code):
+                        declarations[name].append(str(relative))
+                    names = set(re.findall(r'\b[A-Za-z_]\w*', self.rust_code(text)))
+                elif path.suffix == ".py" and relative.parts[0] == "diagnostics":
+                    names = {t.string for t in tokenize.generate_tokens(io.StringIO(text).readline)
+                             if t.type == tokenize.NAME}
+                    self.assertEqual(self.retired(names, rules), set())
+                elif path.suffix == ".md":
+                    self.assertNotRegex(text, r'(?i)\b(?:mailboxes|mailbox|lanes?|workers?|slots?)\b')
+                    # The Docker-compatible control plane is still a design goal.
+                    if "control plane" in text.lower():
+                        used.add("control_plane")
+                    continue
+                else:
+                    continue
+                for name in names:
+                    words = [part.lower() for part in self.parts(name)]
+                    for start in range(len(words)):
+                        for end in range(start + 1, min(start + 3, len(words)) + 1):
+                            used.add("_".join(words[start:end]))
+        # Associated types, VMX test doubles and host/guest aliases share one contract.
+        shared = {
+            "Target": ["ipc/guest_memory_layout.rs", "monitor/guest_memory/test_backing.rs"],
+            "GuestRegisters": ["monitor/monitor_tests.rs", "monitor/vmx.rs"],
+            "UserState": ["monitor/monitor_tests.rs", "monitor/vmx.rs"],
+            "FileBacking": ["services/network_and_file_service/file_storage.rs"] * 2,
+        }
+        for name, paths in declarations.items():
+            if len(paths) > 1:
+                self.assertEqual(sorted(paths), shared.get(name), name)
+        self.assertEqual(terms - used, set(), "unused glossary terms")
 
     def test_rust_source_whitespace(self):
         for path in self.root.rglob("*.rs"):

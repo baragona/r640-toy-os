@@ -95,7 +95,7 @@ def check(address, fault_test=False, ept_test=False):
             try:
                 sock.recv(128)
             except socket.timeout:
-                print("Application stopped while kernel and driver continued answering ICMP")
+                print("Application stopped while service and driver continued answering ICMP")
             else:
                 raise RuntimeError("unexpected UDP reply after app termination")
 

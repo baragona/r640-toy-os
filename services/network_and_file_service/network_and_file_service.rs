@@ -43,20 +43,20 @@ fn report(payload: &mut [u8]) -> bool {
         (b"scheduler-v1", 32, guest_memory_layout::REPORT_SCHEDULER),
         (b"process-calls", 256, guest_memory_layout::REPORT_PROCESS),
         (b"unsupported-calls", 128, guest_memory_layout::REPORT_UNSUPPORTED),
-        (b"worker-slots", guest_memory_layout::WORKER_VMS * guest_memory_layout::WORKER_REPORT_SIZE, guest_memory_layout::REPORT_WORKERS),
+        (b"worker-slots", guest_memory_layout::FORK_VM_COUNT * guest_memory_layout::FORK_VM_REPORT_SIZE, guest_memory_layout::REPORT_FORK_VMS),
         (b"process-exits", 128, guest_memory_layout::REPORT_EXITS),
         (b"core-calls", guest_memory_layout::CORE_CALL_BYTES, guest_memory_layout::REPORT_CORE_CALLS),
     ];
     let indexed = [
-        (b"worker-calls", guest_memory_layout::WORKER_CALL_BYTES, guest_memory_layout::REPORT_WORKER_CALLS),
+        (b"worker-calls", guest_memory_layout::FORK_VM_CALL_BYTES, guest_memory_layout::REPORT_FORK_VM_CALLS),
         (b"worker-alloc", guest_memory_layout::ALLOCATION_FAILURE_BYTES, guest_memory_layout::REPORT_ALLOCATION_FAILURES),
     ];
     let start = REPORTS.iter().find_map(|&(name, len, start)| {
         (payload.len() == len && payload.starts_with(name)).then_some(start)
     }).or_else(|| indexed.iter().find_map(|&(name, len, start)| {
-        let worker = usize::from(*payload.get(name.len())?);
-        (payload.len() == len && payload.starts_with(name) && worker < guest_memory_layout::WORKER_VMS)
-            .then(|| start + worker * len)
+        let fork_vm = usize::from(*payload.get(name.len())?);
+        (payload.len() == len && payload.starts_with(name) && fork_vm < guest_memory_layout::FORK_VM_COUNT)
+            .then(|| start + fork_vm * len)
     }));
     let Some(bytes) = start.and_then(|s| crate::shared_memory_mappings::LINUX_REPORT.get(s..s + payload.len())) else { return false; };
     for (dst, byte) in payload.iter_mut().zip(bytes) {
@@ -105,7 +105,7 @@ fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
         loop { sockets.poll(&mut frame); core::hint::spin_loop(); }
     }
     if option_env!("WORKLOAD_NETWORK") == Some("private") { run_private(&mut sockets); }
-    let mut web = SharedMappings::web();
+    let mut request_handler = SharedMappings::request_handler();
     let mut driver = SharedMappings::first();
     let mut app = SharedMappings::second();
     let mut frame = [0; FRAME_CAPACITY];
@@ -154,7 +154,7 @@ fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
         if let Some(n) = sockets.poll(&mut frame) {
             if WORKLOAD_LAN { driver.send(&frame[..n]); }
         }
-        if let Some(n) = tcp.poll(&mut web, &mut frame) {
+        if let Some(n) = tcp.poll(&mut request_handler, &mut frame) {
             driver.send(&frame[..n]);
         }
         if let Some(reply) = app.receive() {

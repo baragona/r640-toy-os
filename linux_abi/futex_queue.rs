@@ -56,11 +56,11 @@ impl<const N: usize> FutexQueue<N> {
     // Caller holds the same lock from the futex word comparison through
     // registration. A missing slot must never look like a successful wait.
     pub fn apply<T>(&mut self, thread_index: usize, addr: usize, request: super::FutexRequest,
-        slots: &mut [T; N], mut wait: impl FnMut(&mut T) -> &mut Option<ThreadWait>) -> Option<u64> {
+        waiters: &mut [T; N], mut wait: impl FnMut(&mut T) -> &mut Option<ThreadWait>) -> Option<u64> {
         match request {
-            super::FutexRequest::Wake { count, bits } => Some(self.wake(addr, count, bits, slots, wait)),
+            super::FutexRequest::Wake { count, bits } => Some(self.wake(addr, count, bits, waiters, wait)),
             super::FutexRequest::Wait { bits, deadline } => {
-                let entry = wait(slots.get_mut(thread_index)?);
+                let entry = wait(waiters.get_mut(thread_index)?);
                 self.enqueue(thread_index, addr);
                 *entry = Some(ThreadWait::Futex { addr, bits, deadline });
                 Some(0)
@@ -91,7 +91,7 @@ impl<const N: usize> FutexQueue<N> {
     // map directly to queue entries only for dedicated thread contexts.
     pub fn last_wake(&self) -> usize { self.last_wake }
 
-    pub fn wake<T>(&mut self, addr: usize, max: u32, bits: u32, slots: &mut [T; N],
+    pub fn wake<T>(&mut self, addr: usize, max: u32, bits: u32, waiters: &mut [T; N],
         mut wait: impl FnMut(&mut T) -> &mut Option<ThreadWait>) -> u64 {
         let key = bucket(addr);
         self.last_wake = 0;
@@ -104,7 +104,7 @@ impl<const N: usize> FutexQueue<N> {
             // can wait for a matching wake or the next enqueue of that slot.
             let (thread_index, tag) = self.order[i];
             if woke < max && tag == key {
-                let entry = wait(&mut slots[usize::from(thread_index)]);
+                let entry = wait(&mut waiters[usize::from(thread_index)]);
                 let Some(ThreadWait::Futex { addr: target, bits: mask, .. }) = *entry else { continue };
                 if target == addr && mask & bits != 0 {
                     *entry = None;
@@ -132,13 +132,13 @@ fn futex_filter_skips_absent_addresses_and_preserves_collisions() {
     queue.enqueue(0, a);
     queue.enqueue(1, b);
     let waiter = |addr| Some(ThreadWait::Futex { addr, bits: 2, deadline: None });
-    let mut slots = [waiter(a), waiter(b), None];
-    assert_eq!(queue.wake(a + 4, 1, 2, &mut slots, |_| panic!("absent address scanned")), 0);
-    assert_eq!(queue.wake(a, 1, 1, &mut slots, |s| s), 0);
-    assert_eq!(queue.wake(a, 1, 2, &mut slots, |s| s), 1);
-    assert!(slots[0].is_none() && slots[1].is_some());
-    assert_eq!(queue.wake(b, 2, 2, &mut slots, |s| s), 1);
-    assert_eq!(queue.wake(a, 1, 2, &mut slots, |_| panic!("empty queue scanned")), 0);
+    let mut waiters = [waiter(a), waiter(b), None];
+    assert_eq!(queue.wake(a + 4, 1, 2, &mut waiters, |_| panic!("absent address scanned")), 0);
+    assert_eq!(queue.wake(a, 1, 1, &mut waiters, |s| s), 0);
+    assert_eq!(queue.wake(a, 1, 2, &mut waiters, |s| s), 1);
+    assert!(waiters[0].is_none() && waiters[1].is_some());
+    assert_eq!(queue.wake(b, 2, 2, &mut waiters, |s| s), 1);
+    assert_eq!(queue.wake(a, 1, 2, &mut waiters, |_| panic!("empty queue scanned")), 0);
 }
 
 #[test]
@@ -152,34 +152,34 @@ fn wait_deadline_uses_selected_clock_and_preserves_errors() {
 }
 
 #[test]
-fn partial_wake_only_visits_queued_slots_and_preserves_requeue_order() {
+fn partial_wake_only_visits_queued_entries_and_preserves_requeue_order() {
     let mut queue = FutexQueue::<64>::new();
-    let mut slots = [None; 64];
+    let mut waiters = [None; 64];
     for thread_index in [7, 42, 3, 63, 7] {
-        slots[thread_index] = Some(ThreadWait::Futex { addr: 4, bits: 1, deadline: None });
+        waiters[thread_index] = Some(ThreadWait::Futex { addr: 4, bits: 1, deadline: None });
         queue.enqueue(thread_index, 4);
     }
-    slots[3] = None; // timeout
+    waiters[3] = None; // timeout
     // Stop at the wake quota. The second scan skips the expired slot first.
     for (expected, visits) in [(42, 1), (63, 2), (7, 1)] {
         let mut scanned = 0;
-        assert_eq!(queue.wake(4, 1, 1, &mut slots, |s| { scanned += 1; s }), 1);
+        assert_eq!(queue.wake(4, 1, 1, &mut waiters, |s| { scanned += 1; s }), 1);
         assert_eq!(scanned, visits);
         assert_eq!(queue.last_wake(), 1usize << expected);
-        assert!(slots[expected].is_none());
+        assert!(waiters[expected].is_none());
     }
 }
 
 #[test]
-fn wake_skips_unrelated_contexts_after_a_slot_changes_bucket() {
+fn wake_skips_unrelated_contexts_after_a_entry_changes_bucket() {
     let mut queue = FutexQueue::<2>::new();
-    let mut slots = [None; 2];
+    let mut waiters = [None; 2];
     for (thread_index, addr) in [(0, 4), (1, 4), (0, 8)] {
-        slots[thread_index] = Some(ThreadWait::Futex { addr, bits: 1, deadline: None });
+        waiters[thread_index] = Some(ThreadWait::Futex { addr, bits: 1, deadline: None });
         queue.enqueue(thread_index, addr);
     }
     for addr in [4, 8] {
-        assert_eq!(queue.wake(addr, 1, 1, &mut slots, |wait| {
+        assert_eq!(queue.wake(addr, 1, 1, &mut waiters, |wait| {
             assert!(matches!(*wait, Some(ThreadWait::Futex { addr: target, .. }) if target == addr));
             wait
         }), 1);
@@ -187,27 +187,27 @@ fn wake_skips_unrelated_contexts_after_a_slot_changes_bucket() {
 }
 
 #[test]
-fn futex_registration_and_wake_share_the_same_slot() {
+fn futex_registration_and_wake_share_the_same_entry() {
     use super::FutexRequest;
     let mut queue = FutexQueue::<1>::new();
-    let mut slots = [None];
+    let mut waiters = [None];
     let request = || FutexRequest::Wait { bits: 2, deadline: Some((1, 200)) };
-    assert_eq!(queue.apply(1, 4, request(), &mut slots, |w| w), None);
+    assert_eq!(queue.apply(1, 4, request(), &mut waiters, |w| w), None);
     assert_eq!(queue.len, 0);
-    assert_eq!(queue.apply(0, 4, request(), &mut slots, |w| w), Some(0));
-    assert_eq!(slots[0].unwrap().expired(|_| Some(199)), Some(None));
+    assert_eq!(queue.apply(0, 4, request(), &mut waiters, |w| w), Some(0));
+    assert_eq!(waiters[0].unwrap().expired(|_| Some(199)), Some(None));
     let wake = FutexRequest::Wake { count: 1, bits: 2 };
-    assert_eq!(queue.apply(0, 4, wake, &mut slots, |w| w), Some(1));
-    assert!(slots[0].is_none());
+    assert_eq!(queue.apply(0, 4, wake, &mut waiters, |w| w), Some(1));
+    assert!(waiters[0].is_none());
 }
 
 #[test]
 fn interrupted_waits_need_no_clock_and_stale_wakes_do_not_end_sleep() {
     let mut queue = FutexQueue::<1>::new();
     queue.enqueue(0, 4);
-    let mut slots = [Some(ThreadWait::Sleep { clock: 1, end: 3 })];
-    assert_eq!(queue.wake(4, 1, 1, &mut slots, |w| w), 0);
-    assert_eq!(slots[0].unwrap().expired(|_| Some(3)), Some(Some(0)));
+    let mut waiters = [Some(ThreadWait::Sleep { clock: 1, end: 3 })];
+    assert_eq!(queue.wake(4, 1, 1, &mut waiters, |w| w), 0);
+    assert_eq!(waiters[0].unwrap().expired(|_| Some(3)), Some(Some(0)));
     assert_eq!(ThreadWait::Interrupted.expired(|_| panic!()), Some(Some(-4)));
 }
 

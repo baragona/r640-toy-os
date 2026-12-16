@@ -15,7 +15,7 @@ pub const LOW_LEAF_BANKS: usize = 256;
 const UPPER_TABLE_PAGES: usize = MAX_BANKS - LOW_LEAF_BANKS + 1;
 const STACK_PAGES: usize = 2 * 64;
 const RESERVED_BYTES: usize = ((UPPER_TABLE_PAGES + STACK_PAGES) * PAGE).next_multiple_of(BANK_MIB << 20);
-const MEMORY_END: usize = super::shim_local_syscalls::PREFORK_MIB << 20;
+const MEMORY_END: usize = super::shim_local_syscalls::PROCESS_MEMORY_MIB << 20;
 pub const UPPER_LEAF_BASE: usize = MEMORY_END - RESERVED_BYTES;
 pub const fn leaf_table(first: usize, bank: usize) -> usize {
     if bank < LOW_LEAF_BANKS { first + bank * PAGE }
@@ -24,11 +24,11 @@ pub const fn leaf_table(first: usize, bank: usize) -> usize {
 // Reserve one supervisor page after the split leaf tables for the second GiB.
 const BANKS_PER_DIRECTORY: usize = PAGE / size_of::<u64>();
 const BANK_MIB: usize = BANKS_PER_DIRECTORY * PAGE >> 20;
-const MAX_BANKS: usize = if super::shim_local_syscalls::PREFORK_MIB > 1024 {
-    super::shim_local_syscalls::PREFORK_MIB / BANK_MIB
+const MAX_BANKS: usize = if super::shim_local_syscalls::PROCESS_MEMORY_MIB > 1024 {
+    super::shim_local_syscalls::PROCESS_MEMORY_MIB / BANK_MIB
 } else { BANKS_PER_DIRECTORY };
 const _: () = assert!(MAX_BANKS <= 2 * BANKS_PER_DIRECTORY);
-pub const SECOND_PD: usize = leaf_table(FIRST_USER_TABLE, MAX_BANKS);
+pub const UPPER_PAGE_DIRECTORY: usize = leaf_table(FIRST_USER_TABLE, MAX_BANKS);
 pub type LeafTable = [u64; 512];
 
 // At startup the low directory links this single identity-mapped bank.
@@ -54,7 +54,7 @@ pub type PageDirectories = [[u64; 512]; DIRECTORY_PAGES];
 // monitor stack. Validate every link before writing, then publish the root last.
 pub fn install(root: usize, shape: &[usize; 4], mut store: impl FnMut(usize, u64) -> Option<()>) -> Option<usize> {
     const FLAGS: u64 = 0x27;
-    let [first_leaf, banks, jit_leaf, jit_slot] = *shape;
+    let [first_leaf, banks, jit_leaf, jit_directory_index] = *shape;
     fn pages(base: usize, count: usize) -> Option<core::ops::Range<usize>> {
         let end = base.checked_add(count.checked_mul(PAGE)?)?;
         (base != 0 && base % PAGE == 0 && count != 0 && end <= (1usize << 52)).then_some(base..end)
@@ -69,13 +69,13 @@ pub fn install(root: usize, shape: &[usize; 4], mut store: impl FnMut(usize, u64
     } else { None };
     if banks > MAX_BANKS || overlaps(&directories, &leaves) { return None; }
     if banks > 512 {
-        let pd = pages(SECOND_PD, 1)?;
+        let pd = pages(UPPER_PAGE_DIRECTORY, 1)?;
         if overlaps(&pd, &directories) || overlaps(&pd, &leaves)
             || upper.as_ref().is_some_and(|r| overlaps(r, &pd)) { return None; }
     }
-    if jit_slot != 0 {
+    if jit_directory_index != 0 {
         let jit = pages(jit_leaf, 1)?;
-        if !(banks..512).contains(&jit_slot) || overlaps(&directories, &jit) || overlaps(&leaves, &jit) || upper.is_some_and(|r| overlaps(&r, &jit)) {
+        if !(banks..512).contains(&jit_directory_index) || overlaps(&directories, &jit) || overlaps(&leaves, &jit) || upper.is_some_and(|r| overlaps(&r, &jit)) {
             return None;
         }
     } else if jit_leaf != 0 { return None; }
@@ -83,14 +83,14 @@ pub fn install(root: usize, shape: &[usize; 4], mut store: impl FnMut(usize, u64
     for addr in directories.step_by(8) { store(addr, 0)?; }
     let directory = root + 2 * PAGE;
     if banks > 512 {
-        for i in 0..512 { store(SECOND_PD + i * 8, 0)?; }
-        store(root + PAGE + 8, SECOND_PD as u64 | FLAGS)?;
+        for i in 0..512 { store(UPPER_PAGE_DIRECTORY + i * 8, 0)?; }
+        store(root + PAGE + 8, UPPER_PAGE_DIRECTORY as u64 | FLAGS)?;
     }
     for i in 0..banks {
-        let base = if i < 512 { directory } else { SECOND_PD };
+        let base = if i < 512 { directory } else { UPPER_PAGE_DIRECTORY };
         store(base + i % 512 * 8, leaf_table(first_leaf, i) as u64 | FLAGS)?;
     }
-    if jit_slot != 0 { store(directory + jit_slot * 8, jit_leaf as u64 | FLAGS)?; }
+    if jit_directory_index != 0 { store(directory + jit_directory_index * 8, jit_leaf as u64 | FLAGS)?; }
     store(root + PAGE, directory as u64 | FLAGS)?;
     store(root, (root + PAGE) as u64 | FLAGS)?;
     Some(root)
@@ -177,15 +177,15 @@ fn additional_directory_stays_outside_the_gdt_and_leaf_tables() {
     let banks = MAX_BANKS;
     if banks <= 512 { return; }
 
-    assert_eq!(SECOND_PD, UPPER_LEAF_BASE + (banks - LOW_LEAF_BANKS) * PAGE);
-    assert!(SECOND_PD + PAGE + STACK_PAGES * PAGE <= MEMORY_END);
+    assert_eq!(UPPER_PAGE_DIRECTORY, UPPER_LEAF_BASE + (banks - LOW_LEAF_BANKS) * PAGE);
+    assert!(UPPER_PAGE_DIRECTORY + PAGE + STACK_PAGES * PAGE <= MEMORY_END);
     assert_eq!(UPPER_LEAF_BASE % (BANK_MIB << 20), 0);
     let mut low = [[0; 512]; DIRECTORY_PAGES];
     let mut high = [u64::MAX; 512];
     let shape = [FIRST_USER_TABLE, MAX_BANKS, 0, 0];
     let root = install(PROCESS_ROOT, &shape, |addr, word| {
-        if (SECOND_PD..SECOND_PD + PAGE).contains(&addr) {
-            high[(addr - SECOND_PD) / 8] = word;
+        if (UPPER_PAGE_DIRECTORY..UPPER_PAGE_DIRECTORY + PAGE).contains(&addr) {
+            high[(addr - UPPER_PAGE_DIRECTORY) / 8] = word;
         } else {
             // A fourth consecutive page would overwrite the GDT.
             low[(addr - PROCESS_ROOT) / PAGE][addr % PAGE / 8] = word;
@@ -193,9 +193,9 @@ fn additional_directory_stays_outside_the_gdt_and_leaf_tables() {
         Some(())
     });
     assert_eq!(root, Some(PROCESS_ROOT));
-    assert_eq!(low[1][1], SECOND_PD as u64 | 0x27);
+    assert_eq!(low[1][1], UPPER_PAGE_DIRECTORY as u64 | 0x27);
     assert_eq!(low[2][511], (UPPER_LEAF_BASE + 255 * PAGE) as u64 | 0x27);
     assert_eq!(high[0], (UPPER_LEAF_BASE + 256 * PAGE) as u64 | 0x27);
-    assert_eq!(high[banks - 513], (SECOND_PD - PAGE) as u64 | 0x27);
+    assert_eq!(high[banks - 513], (UPPER_PAGE_DIRECTORY - PAGE) as u64 | 0x27);
     assert!(high[banks - 512..].iter().all(|&word| word == 0));
 }

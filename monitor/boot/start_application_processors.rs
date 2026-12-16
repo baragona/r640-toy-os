@@ -125,17 +125,17 @@ pub fn reserve(boot: &BootServices, ap_entry: extern "win64" fn(usize) -> !) -> 
     LOW.store(addr, Release);
     Some(())
 }
-enum Apic {
+enum LocalApic {
     X2,
-    Local(crate::mmio::Mmio),
+    Local(crate::mmio::MmioWindow),
 }
-fn apic() -> Option<Apic> {
+fn apic() -> Option<LocalApic> {
     let config = crate::cpu_tables_and_registers::msr(crate::cpu_tables_and_registers::MsrRead::ApicBase);
     if config & (1 << 11) == 0 {
         return None;
     }
     if config & (1 << 10) != 0 {
-        return Some(Apic::X2);
+        return Some(LocalApic::X2);
     }
     let base = config & 0x000f_ffff_ffff_f000;
     if base != 0xfee00000 {
@@ -143,21 +143,21 @@ fn apic() -> Option<Apic> {
     }
     // SAFETY: the enabled CPU-local APIC reports the architectural MMIO
     // base, and the host identity maps this page uncached.
-    Some(Apic::Local(unsafe { crate::mmio::Mmio::new(base, PAGE) }?))
+    Some(LocalApic::Local(unsafe { crate::mmio::MmioWindow::new(base, PAGE) }?))
 }
 // Request a VM exit from the selected online cores. The VMX preemption
 // timer also guarantees an exit if an IPI arrives just before guest entry.
 pub fn kick(mask: usize) {
     for (core, id) in IDS.iter().enumerate() {
         if mask & (1 << core) != 0 {
-            let _ = ipi(id.load(Relaxed), crate::cpu_tables_and_registers::Ipi::Nmi);
+            let _ = ipi(id.load(Relaxed), crate::cpu_tables_and_registers::InterprocessorInterrupt::Nmi);
         }
     }
 }
-fn ipi(id: u32, signal: crate::cpu_tables_and_registers::Ipi) -> Option<()> {
+fn ipi(id: u32, signal: crate::cpu_tables_and_registers::InterprocessorInterrupt) -> Option<()> {
     match apic()? {
-        Apic::X2 => crate::cpu_tables_and_registers::write_msr(crate::cpu_tables_and_registers::MsrWrite::Icr(id, signal)),
-        Apic::Local(regs) => {
+        LocalApic::X2 => crate::cpu_tables_and_registers::write_msr(crate::cpu_tables_and_registers::MsrWrite::Icr(id, signal)),
+        LocalApic::Local(regs) => {
             if id > 255 {
                 return None;
             }
@@ -180,14 +180,14 @@ fn delay(ticks: u64) {
     }
 }
 #[repr(align(4096))]
-struct Stack<const N: usize>([AtomicU8; N]);
+struct ProcessorStack<const N: usize>([AtomicU8; N]);
 
 // Boot owns the permanent stacks. The scheduler supplies their size.
-pub struct ProcessorStacks<const N: usize>([Stack<N>; CORES - 1]);
+pub struct ProcessorStacks<const N: usize>([ProcessorStack<N>; CORES - 1]);
 impl<const N: usize> ProcessorStacks<N> {
     pub const fn new() -> Self {
         assert!(N >= 128 * 1024 && N % PAGE == 0);
-        Self([const { Stack([const { AtomicU8::new(0) }; N]) }; CORES - 1])
+        Self([const { ProcessorStack([const { AtomicU8::new(0) }; N]) }; CORES - 1])
     }
 
     pub fn launch_all(&'static self) -> Option<()> {
@@ -210,11 +210,11 @@ fn launch(index: usize, stack: &'static [AtomicU8]) -> Option<()> {
     LAUNCH_STACK.store(stack.as_ptr().wrapping_add(stack.len()) as u64, Relaxed);
     LAUNCH_INDEX.store(index as u64, Relaxed);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    ipi(id, crate::cpu_tables_and_registers::Ipi::InitAssert)?;
+    ipi(id, crate::cpu_tables_and_registers::InterprocessorInterrupt::InitAssert)?;
     delay(30_000_000);
-    ipi(id, crate::cpu_tables_and_registers::Ipi::InitDeassert)?;
+    ipi(id, crate::cpu_tables_and_registers::InterprocessorInterrupt::InitDeassert)?;
     delay(1_000_000);
-    let sipi = crate::cpu_tables_and_registers::Ipi::Startup(u8::try_from(base >> 12).ok()?);
+    let sipi = crate::cpu_tables_and_registers::InterprocessorInterrupt::Startup(u8::try_from(base >> 12).ok()?);
     ipi(id, sipi)?;
     delay(1_000_000);
     if ARRIVED.load(Acquire) < index as u32 {
@@ -248,8 +248,8 @@ pub fn finish_interrupt(vector: u8) -> Option<()> {
         X2Isr0, X2Isr1, X2Isr2, X2Isr3, X2Isr4, X2Isr5, X2Isr6, X2Isr7,
     ];
     let read = |offset: usize, register| match &apic {
-        Apic::X2 => Some(crate::cpu_tables_and_registers::msr(register) as u32),
-        Apic::Local(regs) => regs.r32(offset),
+        LocalApic::X2 => Some(crate::cpu_tables_and_registers::msr(register) as u32),
+        LocalApic::Local(regs) => regs.r32(offset),
     };
     for (group, register) in ISR.into_iter().enumerate().rev() {
         let bits = read(0x100 + group * 16, register)?;
@@ -260,8 +260,8 @@ pub fn finish_interrupt(vector: u8) -> Option<()> {
             return (vector == read(0xf0, X2SpuriousVector)? as u8).then_some(());
         }
         match apic {
-            Apic::X2 => crate::cpu_tables_and_registers::write_msr(crate::cpu_tables_and_registers::MsrWrite::Eoi),
-            Apic::Local(regs) => regs.w32(0xb0, 0)?,
+            LocalApic::X2 => crate::cpu_tables_and_registers::write_msr(crate::cpu_tables_and_registers::MsrWrite::Eoi),
+            LocalApic::Local(regs) => regs.w32(0xb0, 0)?,
         }
         return Some(());
     }

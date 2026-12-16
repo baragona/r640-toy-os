@@ -64,7 +64,7 @@ fn find_port(nic: u16, mcfg: &[u8]) -> Option<u64> {
     }
     // SAFETY: trusted MCFG identifies this function's aligned ECAM page in
     // the device window; firmware provides its mapping during discovery.
-    let page = unsafe { crate::mmio::Mmio::new(address, 4096) }?;
+    let page = unsafe { crate::mmio::MmioWindow::new(address, 4096) }?;
     if page.r32(0)? != pci(port, 0) {
         return None;
     }
@@ -78,7 +78,7 @@ pub fn isolate_port() -> Option<()> {
     // its upstream ACS control halfword and verify the enforced policy.
     // SAFETY: find_port saved the verified four-byte ACS capability/control
     // pair inside the dedicated port's ECAM page. Zero means undiscovered.
-    let pair = unsafe { crate::mmio::Mmio::new(ACS.load(Relaxed), 4) }?;
+    let pair = unsafe { crate::mmio::MmioWindow::new(ACS.load(Relaxed), 4) }?;
     let wanted = super::pcie::control(pair.r16(0)?, pair.r16(2)?)?;
     pair.w16(2, wanted)?;
     (pair.r16(2)? == wanted).then_some(())
@@ -95,14 +95,14 @@ mod config {
     use super::*;
     // CF8 is a shared selector. Hold the lock across each transaction, including
     // the complete probe and restore while memory decoding is disabled.
-    static PORTS: crate::monitor_lock::MonitorLock<Ports> = crate::monitor_lock::MonitorLock::new(Ports);
-    struct Ports;
+    static PORTS: crate::monitor_lock::MonitorLock<ConfigPorts> = crate::monitor_lock::MonitorLock::new(ConfigPorts);
+    struct ConfigPorts;
     enum ConfigWrite {
         ProbeBar0,
         RestoreBar0(u32),
         Command(u16),
     }
-    impl Ports {
+    impl ConfigPorts {
         fn select(&mut self, bdf: u16, offset: u8) {
             let address = 0x80000000 | (u32::from(bdf) << 8) | u32::from(offset & !3);
             // SAFETY: CPL0, fixed PCI selector port, aligned configuration dword.
@@ -188,7 +188,7 @@ pub fn command(mode: DeviceAccess) {
     }
 }
 // Called after firmware exit with I/O, memory decoding and bus mastering disabled.
-pub fn aperture() -> Option<crate::mmio::Mmio> {
+pub fn aperture() -> Option<crate::mmio::MmioWindow> {
     let mut primary = None;
     for function in 0..4 {
         let Some(nic) = NicFunction::discovered(function) else {
@@ -206,7 +206,7 @@ pub fn aperture() -> Option<crate::mmio::Mmio> {
         if function == 0 {
             // SAFETY: PCI enumeration identified the I350 and sized this BAR
             // with decoding disabled. The full aligned aperture is in our UC window.
-            primary = unsafe { crate::mmio::Mmio::new(base, size) };
+            primary = unsafe { crate::mmio::MmioWindow::new(base, size) };
         }
     }
     primary
@@ -373,7 +373,7 @@ fn check_reserved_regions(dmar: &[u8], unit: u64) -> Option<()> {
     Some(())
 }
 
-pub fn remapping_registers() -> Option<crate::mmio::Mmio> {
+pub fn remapping_registers() -> Option<crate::mmio::MmioWindow> {
     // Only fixed registers in the first page are used. Before using fault
     // records or IOTLB registers, derive the full extent from CAP.FRO/NFR
     // or ECAP.IRO, then validate the whole range against the UC device window.
@@ -383,5 +383,5 @@ pub fn remapping_registers() -> Option<crate::mmio::Mmio> {
     }
     // SAFETY: trusted ACPI discovery selected this DRHD for the assigned
     // requester; this aligned page lies in the monitor's uncached device window.
-    unsafe { crate::mmio::Mmio::new(base, 4096) }
+    unsafe { crate::mmio::MmioWindow::new(base, 4096) }
 }

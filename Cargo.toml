@@ -5,7 +5,7 @@ exclude = ["ipc/loom_models"]
 default-members = ["monitor"]
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(role, values("service","driver","app","web","manager"))', 'cfg(large_tmpfs)', 'cfg(service_index)', 'cfg(linux_diagnostic)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(role, values("service","driver","app","responder","manager"))', 'cfg(large_tmpfs)', 'cfg(service_index)', 'cfg(linux_diagnostic)'] }
 
 [profile.guest]
 lto = true

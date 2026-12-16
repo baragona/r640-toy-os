@@ -5,7 +5,7 @@
 
 #[cfg(role = "app")]
 mod udp_ping;
-#[cfg(role = "web")]
+#[cfg(role = "responder")]
 mod http_service;
 
 #[path = "../guest_build/shared_memory_mappings.rs"]
@@ -13,7 +13,7 @@ mod shared_memory_mappings;
 include!("../guest_build/guest_entry.rs");
 #[cfg(role = "app")]
 use udp_ping::run;
-#[cfg(role = "web")]
+#[cfg(role = "responder")]
 use http_service::run;
 
 #[cfg(all(role = "app", feature = "fault-probe"))]

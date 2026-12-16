@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(caps.namespace_for_schedule(11), None);
     }
     #[test]
-    fn discover_endpoint_index_and_bound_reply_in_sparse_slots() {
+    fn discover_endpoint_index_and_bound_reply_in_sparse_entries() {
         let mut caps = CapabilityTable::<12>::new();
         caps.install(9, CapabilityRight::RpcEndpoint(2)).unwrap();
         caps.install(1, CapabilityRight::Reply { endpoint_index: EndpointIndex(1), vcpu: VcpuId(2) }).unwrap();
@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(issuer.device_grant(1), None);
     }
     #[test]
-    fn all_transitions_of_a_three_slot_two_frame_namespace_match_the_model() {
+    fn all_transitions_of_a_three_entry_two_frame_namespace_match_the_model() {
         // Every slot is empty or names one of two frames. Enumerating all 27
         // states also covers every successor, regardless of operation history.
         let mut issuer = CapabilityTable::<3>::new();
@@ -370,7 +370,7 @@ struct ContainerId(u32);
 // Container tokens never enter guest capability spaces. Only the manager
 // can issue these calls. Stopping invalidates the token for new work.
 // Retired identities stay sealed even after their backing has been returned.
-pub(super) struct Containers<const N: usize> {
+pub(super) struct ContainerTable<const N: usize> {
     leaders: [ContainerState; N],
     next: u32,
 }
@@ -383,7 +383,7 @@ enum ContainerState {
     Retired,
 }
 
-impl<const N: usize> Containers<N> {
+impl<const N: usize> ContainerTable<N> {
     pub const fn new() -> Self {
         Self { leaders: [ContainerState::Free; N], next: 1 }
     }
@@ -448,7 +448,7 @@ impl<const N: usize> Containers<N> {
 #[test]
 fn cancelling_before_launch_returns_only_the_groups_reservations() {
     use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    let mut containers = Containers::<3>::new();
+    let mut containers = ContainerTable::<3>::new();
     let owners = [AtomicUsize::new(2), AtomicUsize::new(2), AtomicUsize::new(3)];
     let mut banks = [None; 3];
     let mut issuer = CapabilityTable::<3>::new();
@@ -475,8 +475,8 @@ fn cancelling_before_launch_returns_only_the_groups_reservations() {
 }
 
 #[test]
-fn container_tokens_are_independent_of_vm_numbers_and_grant_slots() {
-    let mut table = Containers::<300>::new();
+fn container_tokens_are_independent_of_vm_numbers_and_grant_entries() {
+    let mut table = ContainerTable::<300>::new();
     assert_eq!(table.create(300), None);
     let tokens: [u32; 300] = core::array::from_fn(|i| table.create(299 - i).unwrap());
     for (index, token) in tokens.into_iter().enumerate() {
@@ -501,7 +501,7 @@ fn container_tokens_are_independent_of_vm_numbers_and_grant_slots() {
 
 #[test]
 fn exhausted_container_tokens_never_wrap() {
-    let mut table = Containers::<2>::new();
+    let mut table = ContainerTable::<2>::new();
     table.next = super::resource_manager_calls::CONTAINER_TOKEN;
     let last = table.create(0).unwrap();
     assert_eq!(table.create(1), None);

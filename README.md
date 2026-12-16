@@ -10,7 +10,7 @@ Diskless Dell PowerEdge R640 servers boot over UEFI PXE. The [workspace build](g
 
 The [resource manager](resource_manager/resource_manager.rs) assigns resources. The [monitor](monitor/) enforces grants, schedules vCPUs, isolates memory with EPT and confines Intel I350 DMA with VT-d. The [NIC driver](drivers/i350_nic/driver.rs) and [network and file service](services/network_and_file_service/network_and_file_service.rs) run in sibling VMs and communicate through [RPC endpoints](ipc/rpc_endpoint.rs).
 
-Applications run at guest ring 3. A [ring-0 shim](linux_shim/shim_entry.S) handles selected syscalls locally and forwards others to the monitor. They share a [dispatch table](linux_abi/syscall_table.rs). [LSTAR entry](diagnostics/syscall_exits.md#local-entry) requires SMEP and SMAP. The monitor installs page tables and per-thread stacks, traps CR3 changes and uses a worker VM for each ordinary fork.
+Applications run at guest ring 3. A [ring-0 shim](linux_shim/shim_entry.S) handles selected syscalls locally and forwards others to the monitor. They share a [dispatch table](linux_abi/syscall_table.rs). [LSTAR entry](diagnostics/syscall_exits.md#local-entry) requires SMEP and SMAP. The monitor installs page tables and per-thread stacks, traps CR3 changes and uses a fork VM for each ordinary fork.
 
 The firmware, PXE path, monitor, resource manager and shared network and file service are trusted. Shared-cache and timing side channels remain.
 
@@ -28,7 +28,7 @@ The firmware, PXE path, monitor, resource manager and shared network and file se
 
 - **Boot once.** Load, start, replace and destroy OCI workloads at runtime without rebuilding the monitor or rebooting. Each container owns its memory and CPU budget, storage and network identity. Reclaim all grants and resources on teardown.
 - **Familiar control plane.** Manage containers through an interface compatible with most of the Docker CLI or the Docker Engine socket, whichever is simpler. Kubernetes is out of scope for now.
-- **Scale with resources.** Available capacity and explicit budgets should determine how many containers, VMs, processes, threads, connections and open files can coexist. Keep image dependencies, topology, startup order and sizing in the workload. Give no special meaning to an application name or slot number.
+- **Scale with resources.** Available capacity and explicit budgets should determine how many containers, VMs, processes, threads, connections and open files can coexist. Keep image dependencies, topology, startup order and sizing in the workload. Give no special meaning to an application name or index.
 - **Implement just enough Unix.** Add Linux ABI behavior when real programs need it. Present one identity and preserve mode metadata for compatibility. Enforce access through capabilities, mount boundaries and hardware grants. Leave out Unix account and group management.
 
 ### Isolation and communication

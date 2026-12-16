@@ -75,10 +75,10 @@ fn invalid_fork_cannot_replace_a_live_table() {
 
 #[test]
 fn exec_releases_only_marked_child_handles() {
-    use crate::shared_memory_mappings::guest_memory_layout::PackageSlots;
+    use crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool;
     if PROCESS_TABLES < 2 { return; }
-    let pages = PackageSlots::test_pages();
-    let pool = PackageSlots::replies(&pages);
+    let pages = PackageDescriptorPool::test_pages();
+    let pool = PackageDescriptorPool::replies(&pages);
     let parent = pool.table(0).unwrap();
     let mut child = pool.table(1).unwrap();
     let kept = parent.open(2, false).unwrap();
@@ -105,8 +105,8 @@ fn exec_releases_only_marked_child_handles() {
 
 #[test]
 fn high_image_alias_is_inherited_and_closed_by_number() {
-    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
-    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(&pages);
+    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool::test_pages();
+    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool::replies(&pages);
     let parent = pool.table(0).unwrap();
     let mut child = pool.table(1).unwrap();
     let source = parent.open(3, false).unwrap();

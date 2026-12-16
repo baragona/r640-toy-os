@@ -5,28 +5,28 @@
 // Each allocated block belongs to one inode. Holes consume no blocks.
 pub(crate) const BLOCK: usize = if cfg!(large_tmpfs) { 4096 } else { 512 };
 #[cfg(large_tmpfs)]
-const _: () = assert!(core::mem::size_of::<DatabaseStorage<1>>() == 4112);
+const _: () = assert!(core::mem::size_of::<TmpfsStorage<1>>() == 4112);
 use crate::shared_memory_mappings::guest_memory_layout::{FILE_PAGES, SOCKET_ENDPOINTS};
 const PENDING: usize = if FILE_PAGES == 0 { 0 } else { SOCKET_ENDPOINTS };
 const NONE: usize = usize::MAX;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 #[repr(C)]
-struct SharedMappings {
+struct BlockLink {
     logical: AtomicUsize,
     next: AtomicUsize,
 }
 // Keep every link out of the page-aligned payload region. The monitor
 // may grant a client access to payload pages, never the allocator links.
 #[repr(C)]
-pub(crate) struct DatabaseStorage<const N: usize> {
+pub(crate) struct TmpfsStorage<const N: usize> {
     bytes: [[AtomicU8; BLOCK]; N],
-    links: [SharedMappings; N],
+    links: [BlockLink; N],
 }
-impl<const N: usize> DatabaseStorage<N> {
+impl<const N: usize> TmpfsStorage<N> {
     pub(crate) const fn empty() -> Self {
         Self {
             bytes: [const { [const { AtomicU8::new(0) }; BLOCK] }; N],
-            links: [const { SharedMappings { logical: AtomicUsize::new(0), next: AtomicUsize::new(0) } }; N],
+            links: [const { BlockLink { logical: AtomicUsize::new(0), next: AtomicUsize::new(0) } }; N],
         }
     }
 }
@@ -34,7 +34,7 @@ impl<const N: usize> DatabaseStorage<N> {
 // The service guest is single-threaded. Its fixed block pool lives in private
 // zero-filled RAM, so building the socket service never copies it on the stack.
 pub struct TmpfsBlocks<const N: usize> {
-    data: super::FileBacking<DatabaseStorage<N>>,
+    data: super::FileBacking<TmpfsStorage<N>>,
     // Pages in an outstanding reply cannot be recycled before
     // the client receives it. A new request on that endpoint proves receipt.
     pending: [core::ops::Range<usize>; PENDING],
@@ -45,7 +45,7 @@ pub struct TmpfsBlocks<const N: usize> {
     modification_ns: u64,
 }
 impl<const N: usize> TmpfsBlocks<N> {
-    pub fn new(data: super::FileBacking<DatabaseStorage<N>>) -> Self {
+    pub fn new(data: super::FileBacking<TmpfsStorage<N>>) -> Self {
         let reserved = Self::RESERVED;
         Self { data, modification_ns: 0, pending: [const { 0..0 }; PENDING],
             released: NONE, unused: reserved, available: N - reserved }
@@ -330,7 +330,7 @@ impl TemporaryFile {
 
 #[test]
 fn pool_exhaustion_is_atomic_and_reused_blocks_hide_old_contents() {
-    let mut blocks = TmpfsBlocks::<2>::new(Box::new(DatabaseStorage::empty()));
+    let mut blocks = TmpfsBlocks::<2>::new(Box::new(TmpfsStorage::empty()));
     let mut first = TemporaryFile::empty();
     let mut second = TemporaryFile::empty();
     first.write(&mut blocks, 0, &[0xa5; BLOCK]).unwrap();
@@ -349,7 +349,7 @@ fn pool_exhaustion_is_atomic_and_reused_blocks_hide_old_contents() {
 
 #[test]
 fn truncate_releases_blocks_and_regrowth_reads_zeroes() {
-    let mut pool = TmpfsBlocks::<2>::new(Box::new(DatabaseStorage::empty()));
+    let mut pool = TmpfsBlocks::<2>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     file.write(&mut pool, 0, &[7; BLOCK * 2]).unwrap();
     file.resize(&mut pool, 1).unwrap();
@@ -372,7 +372,7 @@ fn truncate_releases_blocks_and_regrowth_reads_zeroes() {
 
 #[test]
 fn sparse_writes_in_reverse_order_preserve_holes() {
-    let mut pool = TmpfsBlocks::<2>::new(Box::new(DatabaseStorage::empty()));
+    let mut pool = TmpfsBlocks::<2>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     let offset = 1500 * 1024 * 1024 - 1;
     file.write(&mut pool, offset, &[9]).unwrap();
@@ -387,7 +387,7 @@ fn sparse_writes_in_reverse_order_preserve_holes() {
 
 #[test]
 fn reservations_charge_only_holes_and_fail_atomically() {
-    let mut pool = TmpfsBlocks::<3>::new(Box::new(DatabaseStorage::empty()));
+    let mut pool = TmpfsBlocks::<3>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     file.write(&mut pool, BLOCK, &[42]).unwrap();
     assert_eq!(file.allocate(&mut pool, 0, 4 * BLOCK), Err(-28));
@@ -408,8 +408,8 @@ fn reservations_charge_only_holes_and_fail_atomically() {
 fn mapped_file_bytes_are_separate_from_links_and_stay_pinned_after_close() {
     if FILE_PAGES == 0 { return; }
     const COUNT: usize = FILE_PAGES + 1;
-    let mut pool = TmpfsBlocks::<COUNT>::new(Box::new(DatabaseStorage::empty()));
-    assert_eq!(core::mem::offset_of!(DatabaseStorage<COUNT>, links), COUNT * BLOCK);
+    let mut pool = TmpfsBlocks::<COUNT>::new(Box::new(TmpfsStorage::empty()));
+    assert_eq!(core::mem::offset_of!(TmpfsStorage<COUNT>, links), COUNT * BLOCK);
     let mut file = TemporaryFile::empty();
     let len = BLOCK * FILE_PAGES;
     file.create(&mut pool, b"/tmp/shared", 0o600).unwrap();
@@ -447,7 +447,7 @@ fn mapped_file_bytes_are_separate_from_links_and_stay_pinned_after_close() {
 
 #[test]
 fn read_cursor_handles_backward_seeks_and_sparse_insertion() {
-    let mut pool = TmpfsBlocks::<4>::new(Box::new(DatabaseStorage::empty()));
+    let mut pool = TmpfsBlocks::<4>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     for i in [0, 2, 3] {
         file.write(&mut pool, i * BLOCK, &[i as u8 + 1]).unwrap();
@@ -467,7 +467,7 @@ fn read_cursor_handles_backward_seeks_and_sparse_insertion() {
 
 #[test]
 fn mtime_tracks_wall_clock_without_losing_same_tick_edits() {
-    let mut blocks = TmpfsBlocks::<1>::new(Box::new(DatabaseStorage::empty()));
+    let mut blocks = TmpfsBlocks::<1>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     blocks.sample_clock(1_800_000_000_123);
     file.write(&mut blocks, 0, b"a").unwrap();
@@ -483,7 +483,7 @@ fn mtime_tracks_wall_clock_without_losing_same_tick_edits() {
 
 #[test]
 fn same_size_writes_change_mtime_but_failed_and_empty_writes_preserve_it() {
-    let mut blocks = TmpfsBlocks::<1>::new(Box::new(DatabaseStorage::empty()));
+    let mut blocks = TmpfsBlocks::<1>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     file.write(&mut blocks, 0, b"one").unwrap();
     let first = file.modified;
@@ -504,7 +504,7 @@ fn same_size_writes_change_mtime_but_failed_and_empty_writes_preserve_it() {
 #[cfg(large_tmpfs)]
 fn named_file_maps_share_bytes_across_open_and_unlink() {
     if FILE_PAGES == 0 { return; }
-    let mut pool = TmpfsBlocks::<{ FILE_PAGES + 1 }>::new(Box::new(DatabaseStorage::empty()));
+    let mut pool = TmpfsBlocks::<{ FILE_PAGES + 1 }>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     file.create(&mut pool, b"/tmp/index", 0o600).unwrap();
     file.write(&mut pool, BLOCK - 1, b"x").unwrap();
@@ -523,7 +523,7 @@ fn named_file_maps_share_bytes_across_open_and_unlink() {
 
 #[test]
 fn empty_file_creation_and_reuse_start_with_current_mtime() {
-    let mut blocks = TmpfsBlocks::<1>::new(Box::new(DatabaseStorage::empty()));
+    let mut blocks = TmpfsBlocks::<1>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     for second in [1_800_000_000i64, 1_800_000_005] {
         blocks.sample_clock(second as u64 * 1000);

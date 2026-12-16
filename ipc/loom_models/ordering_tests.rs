@@ -10,7 +10,7 @@ mod byte_ring;
 use loom::{sync::{Arc, atomic::{AtomicU8, AtomicU32}}, thread};
 
 #[test]
-fn publish_and_reuse_one_slot() {
+fn publish_and_reuse_one_entry() {
     loom::model(|| {
         let shared = Arc::new(([AtomicU8::new(0)], AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)));
         let peer = shared.clone();
@@ -39,7 +39,7 @@ fn publish_and_reuse_one_slot() {
 }
 
 #[test]
-fn fast_reader_cannot_release_a_slow_readers_slot() {
+fn fast_reader_cannot_release_a_slow_readers_entry() {
     loom::model(|| {
         let shared = Arc::new(([AtomicU8::new(0)], AtomicU32::new(0),
             AtomicU32::new(0), AtomicU32::new(0)));
@@ -112,7 +112,7 @@ fn simultaneous_departures_advance_epoch_once_per_member() {
 }
 
 #[test]
-fn detaching_a_stalled_reader_never_releases_a_live_readers_slot() {
+fn detaching_a_stalled_reader_never_releases_a_live_readers_entry() {
     loom::model(|| {
         let shared = Arc::new(([AtomicU8::new(1)], AtomicU32::new(0),
             AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX), shared_region::RegionControl::new(0b111)));

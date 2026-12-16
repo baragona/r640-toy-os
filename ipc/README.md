@@ -40,7 +40,7 @@ They have no direct mapping of the other container’s stream pages.
 * A service owns its state and never waits synchronously for a caller.
   Its round-robin sweep visits each endpoint at most once. A full reply
   byte ring leaves the next request queued. If credit disappears after a call
-  commits, that endpoint retains the result in its existing payload slot.
+  commits, that endpoint retains the result in its existing payload buffer.
   Only delivery is retried. A different caller can still close a descriptor
   or supply the bytes needed to unblock a read.
 * Receive progress must be independent of send progress. Services drain
@@ -66,7 +66,7 @@ RPC endpoints use a one-frame byte ring in each direction for service calls,
 replies and Ethernet packets. The counter counts frames. One publication
 covers the payload, length and reset of the cancellation marker. The reader
 checks the counter and length before copying, then acknowledges the sampled
-counter even on a malformed frame. A sender cannot reuse the slot before
+counter even on a malformed frame. A sender cannot reuse the buffer before
 that acknowledgment. Direction-specific size checks stay in the endpoint.
 
 Private Ethernet peers acknowledge incoming frames before retrying a
@@ -105,7 +105,7 @@ never consumes a reply, and the next tick retries a missed notification.
 Each private pair also shares one monitor-owned control page. Only the
 participating network and file services map it, read-only through EPT. The low 32 bits
 of one atomic word hold membership, the high 32 bits the epoch. Both members
-start live at epoch one. A kernel retirement clears its bit and increments
+start live at epoch one. A service retirement clears its bit and increments
 the epoch in one operation. Duplicate exits do nothing. Membership can only
 shrink, so the epoch cannot wrap. Local streams check for the original pair
 before and after copying. A reader that observes closure discards the copy
@@ -161,7 +161,7 @@ Timeouts continue to use the separate monotonic clock.
 
 From `ipc/loom_models` inside the build container, run
 `RUSTFLAGS="--cfg loom" cargo test --locked --test ordering` to model
-byte and frame publication, cursor wrap, slot reuse and parking races. Mount
+byte and frame publication, cursor wrap, buffer reuse and parking races. Mount
 `monitor` alongside `ipc` for the doorbell model. Only the models use Loom
 atomics. The OS has no dependency on the checks crate.
 

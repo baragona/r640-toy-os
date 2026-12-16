@@ -34,7 +34,7 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         expected[16..24].copy_from_slice(&1u64.to_le_bytes());
         let mode = if name == package::EXECUTABLE_PATH
             || package::EXECUTABLES.iter().any(|path| path.as_bytes() == name)
-            || !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK && crate::shared_memory_mappings::guest_memory_layout::WORKER_VMS != 0 && crate::shared_memory_mappings::guest_memory_layout::WORKER_PROGRAMS.iter()
+            || !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT != 0 && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_PROGRAMS.iter()
             .any(|&(path, _)| path.as_bytes() == name) { 0o100555u32 } else { 0o100444 };
         assert_eq!(files.access(u64::from(AT_FDCWD), name, 5), if mode == 0o100555 { 0 } else { -13 });
         assert_eq!(files.access(u64::from(AT_FDCWD), name, 2), 0);
@@ -55,7 +55,7 @@ fn packaged_stat_preserves_the_linux_record_layout() {
 fn stat_reports_implicit_packaged_directories_at_component_boundaries() {
     let mut files = OpenFiles::new();
     let Some((path, _)) = package::PACKAGE_META.iter().find(|(p, _)| {
-        p.rsplit_once('/').is_some_and(|(parent, _)| parent.len() > 1 && Node::lookup(parent.as_bytes()).is_none())
+        p.rsplit_once('/').is_some_and(|(parent, _)| parent.len() > 1 && FileNode::lookup(parent.as_bytes()).is_none())
     }) else { return };
     let (parent, leaf) = path.rsplit_once('/').unwrap();
     let back = parent.rsplit('/').next().unwrap();
@@ -283,7 +283,7 @@ fn service_restart_restores_the_image_working_directory() {
 }
 
 #[test]
-fn removed_child_cwd_cannot_follow_reused_directory_slot() {
+fn removed_child_cwd_cannot_follow_reused_directory_entry() {
     let mut files = OpenFiles::new();
     let events = NoSocketPaths;
     let path = b"/tmp/project";
@@ -356,7 +356,7 @@ fn temporary_directory_mode_survives_duplicate_mkdir() {
 #[test]
 fn temporary_working_directory_supports_chmod_and_nested_logs() {
     let mut files = OpenFiles::new();
-    assert_eq!(Node::TmpDir.mode(), 0o41777);
+    assert_eq!(FileNode::TmpDir.mode(), 0o41777);
     assert_eq!(files.mkdir(b"/tmp/service/logs", 0o755), -2);
     assert_eq!(files.mkdir(b"/tmp/service", 0o700), 0);
     assert_eq!(files.chmod_path(b"/tmp/service", 0o755), Some(0));
@@ -373,19 +373,19 @@ fn temporary_working_directory_supports_chmod_and_nested_logs() {
 }
 
 #[test]
-fn replacing_a_worker_releases_only_that_workers_database_locks() {
+fn replacing_a_fork_vm_releases_only_that_fork_vms_database_locks() {
     let mut files = OpenFiles::new();
     let parent = 0;
-    let worker = PROCESS_TABLES - 1;
+    let fork_vm = PROCESS_TABLES - 1;
     let mut parent_only = LockOwners::EMPTY;
     parent_only.set(parent, true);
     files.db_readers[2] = parent_only;
-    files.db_readers[2].set(worker, true);
-    files.db_writers[3].set(worker, true);
+    files.db_readers[2].set(fork_vm, true);
+    files.db_writers[3].set(fork_vm, true);
     files.db_writers[4] = parent_only;
-    assert_eq!(files.db_readers[2].other(parent), Some(worker as u32));
-    assert_eq!(files.db_readers[2].other(worker), Some(parent as u32));
-    files.inherit(DescriptorFork::new(parent, worker).unwrap());
+    assert_eq!(files.db_readers[2].other(parent), Some(fork_vm as u32));
+    assert_eq!(files.db_readers[2].other(fork_vm), Some(parent as u32));
+    files.inherit(DescriptorFork::new(parent, fork_vm).unwrap());
     assert_eq!(files.db_readers[2], parent_only);
     assert_eq!(files.db_writers[3], LockOwners::EMPTY);
     assert_eq!(files.db_writers[4], parent_only);
@@ -425,13 +425,13 @@ fn urandom_reads_partial_words_and_reports_character_device() {
 }
 
 #[test]
-fn concurrent_worker_spawn_files_remain_readable_after_close() {
-    if crate::shared_memory_mappings::guest_memory_layout::WORKER_VMS == 0 { return; }
+fn concurrent_fork_vm_spawn_files_remain_readable_after_close() {
+    if crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT == 0 { return; }
     let mut files = OpenFiles::new();
-    let (workers, steps) = if crate::shared_memory_mappings::guest_memory_layout::PEER_FORK { (1, 16) } else { (2, 64) };
-    for worker in 0..workers {
+    let (fork_vms, steps) = if crate::shared_memory_mappings::guest_memory_layout::PEER_FORK { (1, 16) } else { (2, 64) };
+    for fork_vm in 0..fork_vms {
         for step in 0..steps {
-            let path = format!("/tmp/worker-{worker}-arg-{step}");
+            let path = format!("/tmp/worker-{fork_vm}-arg-{step}");
             let fd = files.create_temp(u64::from(AT_FDCWD), path.as_bytes(), 0xc2, 0o600).unwrap();
             assert!(fd >= 0);
             let size = if step % 4 == 0 { 513 } else { 1 };
@@ -439,9 +439,9 @@ fn concurrent_worker_spawn_files_remain_readable_after_close() {
             assert_eq!(files.close(fd as u64), 0);
         }
     }
-    for worker in 0..workers {
+    for fork_vm in 0..fork_vms {
         let last = steps - 1;
-        let path = format!("/tmp/worker-{worker}-arg-{last}");
+        let path = format!("/tmp/worker-{fork_vm}-arg-{last}");
         let fd = files.create_temp(u64::from(AT_FDCWD), path.as_bytes(), 0, 0).unwrap();
         let mut byte = [0];
         assert_eq!(files.read(fd as u64, &mut byte), Ok(1));
@@ -612,7 +612,7 @@ fn replacing_a_file_preserves_both_open_inodes() {
 }
 
 #[test]
-fn trailing_slashes_do_not_leak_directory_slots() {
+fn trailing_slashes_do_not_leak_directory_entries() {
     let mut files = OpenFiles::new();
     let events = NoSocketPaths;
     for _ in 0..=TEMP_DIRS {
@@ -766,7 +766,7 @@ fn empty_packaged_directory_lists_only_dot_entries() {
 fn mounted_peer_child_can_use_spare_handles_for_regular_files() {
     if !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK || extra_mount().is_none() { return; }
     let mut files = OpenFiles::new();
-    files.select_process(crate::shared_memory_mappings::guest_memory_layout::worker_table(0)).unwrap();
+    files.select_process(crate::shared_memory_mappings::guest_memory_layout::fork_vm_table(0)).unwrap();
     for i in 0..=OPEN_FILES {
         let name = format!("/tmp/data-{i}");
         let fd = files.create_temp(u64::from(AT_FDCWD), name.as_bytes(), 0xc2, 0o600).unwrap();
@@ -817,7 +817,7 @@ fn open_description_pool_recycles_after_a_child_drops_its_table() {
     loop {
         let fd = files.open(cwd, b"/dev/null", 2);
         if fd == -24 { break; }
-        assert!(fd >= 0 && count < HANDLE_SLOTS);
+        assert!(fd >= 0 && count < HANDLE_COUNT);
         count += 1;
     }
     assert!(count >= OPEN_FILES);
@@ -845,7 +845,7 @@ fn large_mount_can_add_schema_files_after_initialization() {
 }
 
 #[test]
-fn exec_closes_only_marked_file_slots_in_the_selected_process() {
+fn exec_closes_only_marked_file_entries_in_the_selected_process() {
     let mut files = OpenFiles::new();
     let fd = u64::try_from(files.open(u64::from(AT_FDCWD), b"/dev/null", 2)).unwrap();
     let copy = u64::try_from(files.duplicate(fd, 0, true)).unwrap();
@@ -862,8 +862,8 @@ fn exec_closes_only_marked_file_slots_in_the_selected_process() {
 #[test]
 fn file_allocation_respects_image_aliases_in_the_same_process() {
     if HIGH_FILE_FDS.is_empty() { return; }
-    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
-    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(pages.leak());
+    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool::test_pages();
+    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool::replies(pages.leak());
     let mut files = OpenFiles::with_packages(pool);
     let table = pool.table(0).unwrap();
     let source = table.open(1, false).unwrap();

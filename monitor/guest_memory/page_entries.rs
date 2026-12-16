@@ -4,20 +4,34 @@
 use super::{RpcDirection, GuestRam, ComponentKind, PAGE, WB};
 
 #[derive(Clone, Copy)]
-pub(super) enum Perms {
+pub(super) enum EptPermissions {
     Read = 1,
     Write = 3,
     Execute = 5,
 }
 
+// The monitor uses an identity mapping. Only constructors here can bind
+// a host address to an owned page, after resolving the backing object.
 #[derive(Clone, Copy)]
-pub(super) struct OwnedPage(u64);
+#[repr(transparent)]
+struct HostPhys(u64);
+
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(crate) struct GuestPhys(pub usize);
+
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(crate) struct GuestVirt(pub usize);
+
+#[derive(Clone, Copy)]
+pub(super) struct OwnedPage(HostPhys);
 impl OwnedPage {
-    pub fn ram(ram: &GuestRam, page: usize) -> Option<Self> {
+    pub fn ram(ram: &GuestRam, GuestPhys(page): GuestPhys) -> Option<Self> {
         if page % PAGE != 0 {
             return None;
         }
-        ram.with_backing(page, PAGE, |bytes| Self(bytes.as_ptr() as u64))
+        ram.with_backing(page, PAGE, |bytes| Self(HostPhys(bytes.as_ptr() as u64)))
     }
     // The private heap is one contiguous bank. Keep the bank pinned while
     // installing its leaves, and derive every frame from the checked slice.
@@ -27,61 +41,62 @@ impl OwnedPage {
             || start >= end || end > ram.heap_end() { return None; }
         ram.with_backing(start, end - start, |bytes| {
             for (index, frame) in bytes.chunks_exact(PAGE).enumerate() {
-                install(start + index * PAGE, Self(frame.as_ptr() as u64))?;
+                install(start + index * PAGE, Self(HostPhys(frame.as_ptr() as u64)))?;
             }
             Some(())
         })?
     }
     pub fn jit(ram: &GuestRam, index: usize) -> Option<Self> {
-        Some(Self(ram.high()?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64))
+        Some(Self(HostPhys(ram.high()?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64)))
     }
-    pub(super) fn shared_data(frame: &super::shared_mappings::Frame, writable: bool) -> EptLeaf {
-        Self(frame.address()).leaf(if writable { Perms::Write } else { Perms::Read })
+    pub(super) fn shared_data(frame: &super::shared_mappings::SharedFrame, writable: bool) -> EptLeaf {
+        Self(HostPhys(frame.address())).leaf(if writable { EptPermissions::Write } else { EptPermissions::Read })
     }
     pub fn clock() -> EptLeaf {
-        Self(core::ptr::from_ref(&super::CLOCK) as u64).leaf(Perms::Read)
+        Self(HostPhys(core::ptr::from_ref(&super::CLOCK) as u64)).leaf(EptPermissions::Read)
     }
     pub fn vdso() -> EptLeaf {
-        Self(super::VDSO_CODE.0.as_ptr() as u64).leaf(Perms::Execute)
+        Self(HostPhys(super::VDSO_CODE.0.as_ptr() as u64)).leaf(EptPermissions::Execute)
     }
     pub fn shim_code() -> EptLeaf {
-        Self(super::SHIM.0.as_ptr() as u64).leaf(Perms::Execute)
+        Self(HostPhys(super::SHIM.0.as_ptr() as u64)).leaf(EptPermissions::Execute)
     }
     pub fn shim_data(index: usize) -> Option<EptLeaf> {
         let page = super::SHIM.0.chunks_exact(PAGE).nth(index)?;
-        (index >= 2).then(|| Self(page.as_ptr() as u64).leaf(Perms::Read))
+        (index >= 2).then(|| Self(HostPhys(page.as_ptr() as u64)).leaf(EptPermissions::Read))
     }
     pub fn rpc_page(ram: &GuestRam, role: ComponentKind, direction: RpcDirection, page_index: usize) -> Option<EptLeaf> {
         if role.is_process() || page_index >= direction.pages() {
             return None;
         }
         let perms = if Some(role) == direction.guest_writer() {
-            Perms::Write
+            EptPermissions::Write
         } else if Some(role) == direction.reverse().guest_writer() {
-            Perms::Read
+            EptPermissions::Read
         } else {
             return None;
         };
-        let page = ram.endpoint_bank().guest_page(role, direction, page_index)?;
-        Some(Self(core::ptr::from_ref(page) as u64).leaf(perms))
+        let page = ram.rpc_endpoints().guest_page(role, direction, page_index)?;
+        Some(Self(HostPhys(core::ptr::from_ref(page) as u64)).leaf(perms))
     }
     pub fn stream(ram: &GuestRam, role: ComponentKind, grant: usize, index: usize, peer: bool) -> Option<EptLeaf> {
         if role != ComponentKind::Service { return None; }
-        let pages = ram.endpoint_bank().stream_endpoints(grant, peer)?;
+        let pages = ram.rpc_endpoints().stream_endpoints(grant, peer)?;
         let address = if index == pages.data.len() {
             core::ptr::from_ref(&pages.flags) as u64
         } else {
             core::ptr::from_ref(pages.data.get(index)?) as u64
         };
-        Some(Self(address).leaf(if peer { Perms::Read } else { Perms::Write }))
+        Some(Self(HostPhys(address)).leaf(if peer { EptPermissions::Read } else { EptPermissions::Write }))
     }
     pub fn control(ram: &GuestRam, role: ComponentKind, page_index: usize) -> Option<EptLeaf> {
         if role != ComponentKind::Service { return None; }
-        let (pair, _) = ram.endpoint_bank().grant(page_index)?;
-        Some(Self(core::ptr::from_ref(&pair.1) as u64).leaf(Perms::Read))
+        let (pair, _) = ram.rpc_endpoints().grant(page_index)?;
+        Some(Self(HostPhys(core::ptr::from_ref(&pair.1) as u64)).leaf(EptPermissions::Read))
     }
-    pub fn leaf(self, perms: Perms) -> EptLeaf {
-        EptLeaf(self.0 | WB | perms as u64)
+    pub fn leaf(self, perms: EptPermissions) -> EptLeaf {
+        let HostPhys(address) = self.0;
+        EptLeaf(address | WB | perms as u64)
     }
 }
 
@@ -94,7 +109,7 @@ pub(super) enum GuestPage {
     FileExec,
 }
 impl GuestPage {
-    pub fn encode(self, page: usize) -> u64 {
+    pub fn encode(self, GuestPhys(page): GuestPhys) -> u64 {
         match self {
             Self::Supervisor => page as u64 | 0x63,
             Self::Absent => 0,
@@ -144,7 +159,7 @@ impl EptDirectory {
     pub fn link(&mut self, entry_index: usize, child: &Self) {
         self.0[entry_index] = DirectoryEntry(child.addr() | 7);
     }
-    pub fn link_leaves(&mut self, entry_index: usize, child: &super::LeafTable) {
+    pub fn link_leaves(&mut self, entry_index: usize, child: &super::EptLeafTable) {
         self.0[entry_index] = DirectoryEntry(child.0.as_ptr() as u64 | 7);
     }
     pub(super) fn link_storage(&mut self, entry_index: usize, table: &[core::sync::atomic::AtomicU8]) -> Option<()> {

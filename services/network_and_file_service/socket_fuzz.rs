@@ -14,15 +14,15 @@ mod open_files;
 mod shared_memory_mappings;
 mod ethernet_ipv4_udp;
 mod ipv4_route_config;
-mod ssh_shell_channel;
+mod stream_bridge;
 mod sockets;
 mod tcp;
 
 use core::sync::atomic::Ordering::Relaxed;
-use shared_memory_mappings::guest_memory_layout::{self, RpcDirection, RpcEndpoint, ReceiveResult, THREAD_SLOTS};
+use shared_memory_mappings::guest_memory_layout::{self, RpcDirection, RpcEndpoint, ReceiveResult, BASE_THREAD_CAPACITY};
 
-struct Random(u64);
-impl Random {
+struct PacketGenerator(u64);
+impl PacketGenerator {
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
@@ -612,15 +612,15 @@ fn blocking_pipe_read_waits_for_data(service: &mut sockets::SocketService) {
 // A subprocess can close the final writer by exiting without sending a socket request.
 fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::SocketService, endpoint_index: usize) {
     use service_request_encoding::*;
-    let worker = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
-    worker.file_table.store(endpoint_index as u8, Relaxed);
+    let fork_vm = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
+    fork_vm.file_table.store(endpoint_index as u8, Relaxed);
     let (ret, fds) = request(service, endpoint_index, [PIPE2, 0, 0, 0], &[]);
     assert_eq!(ret, 0);
     let reader = u32::from_le_bytes(fds[..4].try_into().unwrap()) as u64;
     let writer = u32::from_le_bytes(fds[4..].try_into().unwrap()) as u64;
-    worker.vfork_generation.store(65536, std::sync::atomic::Ordering::Release);
+    fork_vm.vfork_generation.store(65536, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, endpoint_index, [CLOSE, writer, 0, 0], &[]).0, 0);
-    let waiter = RpcEndpoint { outbound: RpcDirection::SocketCall, own: worker, peer: &shared_memory_mappings::SOCKET_RETURN[endpoint_index] };
+    let waiter = RpcEndpoint { outbound: RpcDirection::SocketCall, own: fork_vm, peer: &shared_memory_mappings::SOCKET_RETURN[endpoint_index] };
     assert!(waiter.send(&[POLL, u64::MAX, u64::MAX, u64::MAX, reader | (1 << 32)].map(u64::to_le_bytes).concat()));
     let mut frame = [0; shared_memory_mappings::guest_memory_layout::FRAME_CAPACITY];
     let mut reply = [0; 10];
@@ -635,12 +635,12 @@ fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::SocketService, endpoin
         poll_rpc_endpoints(service, &mut frame);
         assert_eq!(service.retries[endpoint_index], before);
     }
-    worker.vfork_generation.store(0, std::sync::atomic::Ordering::Release);
+    fork_vm.vfork_generation.store(0, std::sync::atomic::Ordering::Release);
     poll_rpc_endpoints(service, &mut frame);
     assert_eq!(waiter.receive(&mut reply), ReceiveResult::Message(10));
     assert_ne!(u16::from_le_bytes(reply[8..].try_into().unwrap()) & 16, 0);
     assert_eq!(request(service, endpoint_index, [CLOSE, reader, 0, 0], &[]).0, 0);
-    worker.file_table.store(0, Relaxed);
+    fork_vm.file_table.store(0, Relaxed);
 }
 
 fn daemon_parent_exit_releases_its_pipe_writer(service: &mut sockets::SocketService) {
@@ -649,9 +649,9 @@ fn daemon_parent_exit_releases_its_pipe_writer(service: &mut sockets::SocketServ
     assert_eq!(ret, 0);
     let reader = u64::from(u32::from_le_bytes(fds[..4].try_into().unwrap()));
     let writer = u64::from(u32::from_le_bytes(fds[4..].try_into().unwrap()));
-    let endpoint_index = shared_memory_mappings::guest_memory_layout::worker_endpoint_index(0);
+    let endpoint_index = shared_memory_mappings::guest_memory_layout::fork_vm_endpoint_index(0);
     let child = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
-    child.file_table.store(shared_memory_mappings::guest_memory_layout::worker_table(0) as u8, Relaxed);
+    child.file_table.store(shared_memory_mappings::guest_memory_layout::fork_vm_table(0) as u8, Relaxed);
     child.fork_generation.store(100, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, endpoint_index, [CLOSE, writer, 0, 0], &[]).0, 0);
     assert_eq!(request(service, endpoint_index, [READ, reader, 0, 1], &[]).0, -11);
@@ -690,28 +690,28 @@ fn daemon_can_redirect_its_standard_streams(service: &mut sockets::SocketService
     for fd in [0, 1] { assert_eq!(request(service, endpoint_index, [CLOSE, fd, 0, 0], &[]).0, 0); }
 }
 
-fn worker_processes_share_inherited_pipe(service: &mut sockets::SocketService) {
+fn fork_vm_processes_share_inherited_pipe(service: &mut sockets::SocketService) {
     use service_request_encoding::*;
-    use shared_memory_mappings::guest_memory_layout::{worker_endpoint_index, worker_table, SUBPROCESS_TABLE};
+    use shared_memory_mappings::guest_memory_layout::{fork_vm_endpoint_index, fork_vm_table, SUBPROCESS_TABLE};
     let parent = SUBPROCESS_TABLE;
     let (result, descriptors) = request(service, parent, [PIPE2, 0, 0, 0], &[]);
     assert_eq!(result, 0);
     let reader = u32::from_le_bytes(descriptors[..4].try_into().unwrap()) as u64;
     let writer = u32::from_le_bytes(descriptors[4..].try_into().unwrap()) as u64;
-    for worker in [1, 2] {
-        let page = &shared_memory_mappings::SOCKET_CALL[worker_endpoint_index(worker)];
-        page.file_table.store(worker_table(worker) as u8, Relaxed);
+    for fork_vm in [1, 2] {
+        let page = &shared_memory_mappings::SOCKET_CALL[fork_vm_endpoint_index(fork_vm)];
+        page.file_table.store(fork_vm_table(fork_vm) as u8, Relaxed);
         page.fork_parent_table.store(parent as u8, Relaxed);
-        page.fork_generation.store(100 + worker as u32, std::sync::atomic::Ordering::Release);
-        if worker == 1 {
+        page.fork_generation.store(100 + fork_vm as u32, std::sync::atomic::Ordering::Release);
+        if fork_vm == 1 {
             // A new child can wait for inheritance before making any call.
             service.poll(&mut [0; shared_memory_mappings::guest_memory_layout::FRAME_CAPACITY]);
-            assert_eq!(shared_memory_mappings::SOCKET_RETURN[worker_endpoint_index(worker)].inherited_pid.load(Relaxed), 101);
+            assert_eq!(shared_memory_mappings::SOCKET_RETURN[fork_vm_endpoint_index(fork_vm)].inherited_pid.load(Relaxed), 101);
         }
     }
     assert_eq!(request(service, parent, [CLOSE, writer, 0, 0], &[]).0, 0);
-    shared_memory_mappings::SOCKET_CALL[worker_endpoint_index(1)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
-    let child = worker_endpoint_index(2);
+    shared_memory_mappings::SOCKET_CALL[fork_vm_endpoint_index(1)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
+    let child = fork_vm_endpoint_index(2);
     let path = b"/tmp/worker.log";
     let file = request(service, child, [OPENAT, (-100i64) as u64, 0o600, 0x41], path).0;
     assert!(file >= 3);
@@ -732,9 +732,9 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::SocketService) {
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]), (1, b"w".to_vec()));
     // Reuse the first child VM as a child of the second. Its parent now
     // has a higher VM number and a different set of standard descriptors.
-    let utility = worker_endpoint_index(1);
-    shared_memory_mappings::SOCKET_CALL[utility].fork_parent_table.store(worker_table(2) as u8, Relaxed);
-    shared_memory_mappings::SOCKET_CALL[utility].file_table.store(worker_table(1) as u8, Relaxed);
+    let utility = fork_vm_endpoint_index(1);
+    shared_memory_mappings::SOCKET_CALL[utility].fork_parent_table.store(fork_vm_table(2) as u8, Relaxed);
+    shared_memory_mappings::SOCKET_CALL[utility].file_table.store(fork_vm_table(1) as u8, Relaxed);
     shared_memory_mappings::SOCKET_CALL[utility].fork_generation.store(206, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, utility, [WRITE, 2, 0, 1], b"u").0, 1);
     check_process_stat(service, b"/proc/206/stat", "206 (app) R 102");
@@ -744,7 +744,7 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::SocketService) {
         let exe = b"/proc/206/exe";
         let link = [READLINK, 0, 0, 256];
         assert_eq!(request(service, 0, link, exe).0, -2);
-        shared_memory_mappings::SOCKET_CALL[utility].worker_program.store(1, Relaxed);
+        shared_memory_mappings::SOCKET_CALL[utility].fork_vm_program.store(1, Relaxed);
         let cmd = b"/proc/206/cmdline";
         assert_eq!(request(service, 0, open, cmd).0, -2);
         shared_memory_mappings::SOCKET_CALL[utility].fork_generation.store(206 | shared_memory_mappings::guest_memory_layout::EXEC_GENERATION, std::sync::atomic::Ordering::Release);
@@ -760,7 +760,7 @@ fn worker_processes_share_inherited_pipe(service: &mut sockets::SocketService) {
     assert_eq!(request(service, 0, [OPENAT, open[1], 0, 1], b"/proc/206/stat").0, -30);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]), (1, b"u".to_vec()));
     shared_memory_mappings::SOCKET_CALL[utility].fork_generation.store(0, std::sync::atomic::Ordering::Release);
-    shared_memory_mappings::SOCKET_CALL[worker_endpoint_index(2)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
+    shared_memory_mappings::SOCKET_CALL[fork_vm_endpoint_index(2)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, 0, open, b"/proc/206/stat").0, -2);
     assert_eq!(request(service, 0, [READLINK, 0, 0, 256], b"/proc/206/exe").0, -2);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]).0, 0);
@@ -861,12 +861,12 @@ fn exercise_private_listeners(service: &mut sockets::SocketService) -> Vec<u64> 
     // A launcher probes a free port, closes the probe, then passes the
     // number to its worker. A busy port must leave the worker socket usable.
     assert_eq!(request(service, 0, [CLOSE, listeners[5], 0, 0], &[]).0, 0);
-    let worker = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
-    assert_eq!(request(service, 0, [BIND, worker, 0, 16], &addresses[4]).0, -98);
-    assert_eq!(request(service, 0, [BIND, worker, 0, 16], &addresses[5]).0, 0);
-    assert_eq!(request(service, 0, [GETSOCKNAME, worker, 0, 0], &[]), (0, addresses[5].clone()));
-    assert_eq!(request(service, 0, [LISTEN, worker, 1, 0], &[]).0, 0);
-    listeners[5] = worker;
+    let fork_vm = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+    assert_eq!(request(service, 0, [BIND, fork_vm, 0, 16], &addresses[4]).0, -98);
+    assert_eq!(request(service, 0, [BIND, fork_vm, 0, 16], &addresses[5]).0, 0);
+    assert_eq!(request(service, 0, [GETSOCKNAME, fork_vm, 0, 0], &[]), (0, addresses[5].clone()));
+    assert_eq!(request(service, 0, [LISTEN, fork_vm, 1, 0], &[]).0, 0);
+    listeners[5] = fork_vm;
     let client = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
     assert_eq!(request(service, 0, [CONNECT, client, 0, 16], &addresses[5]).0, 0);
     assert_eq!(request(service, 0, [SETSOCKOPT, client, 6, 1], &1u32.to_ne_bytes()).0, 0);
@@ -888,11 +888,11 @@ fn private_loopback_listeners(service: &mut sockets::SocketService) -> Vec<u64> 
     let mut any = [0; 16];
     any[0] = 2;
     // A client may briefly probe for unread bytes before publishing its own listener.
-    if let Some(ip) = ethernet_ipv4_udp::SECOND_STREAM_PEER {
+    if let Some(ip) = ethernet_ipv4_udp::UPSTREAM_STREAM_PEER {
         let peer = remote_stream(1, 0);
         peer.set_listening(true);
         let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
-        any[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
+        any[2..4].copy_from_slice(&sockets::UPSTREAM_STREAM_PORT.to_be_bytes());
         any[4..8].copy_from_slice(&ip);
         assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &any).0, 0);
         assert!(peer.accept());
@@ -908,19 +908,19 @@ fn private_loopback_listeners(service: &mut sockets::SocketService) -> Vec<u64> 
             assert!(second.accept());
             assert_eq!(second.write(b"2"), Ok(1));
             assert_eq!(request(service, 0, [READ, other, 0, 1], &[]), (1, vec![b'2']));
-            let web = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
-            assert_ne!(fd, web);
-            assert_eq!(request(service, 0, [SETSOCKOPT, web, 1, 2], &1u32.to_ne_bytes()).0, 0);
+            let request_handler = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+            assert_ne!(fd, request_handler);
+            assert_eq!(request(service, 0, [SETSOCKOPT, request_handler, 1, 2], &1u32.to_ne_bytes()).0, 0);
             any[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
             any[4..8].fill(0);
-            assert_eq!(request(service, 0, [BIND, web, 0, 16], &any).0, 0);
-            assert_eq!(request(service, 0, [LISTEN, web, 1, 0], &[]).0, 0);
+            assert_eq!(request(service, 0, [BIND, request_handler, 0, 16], &any).0, 0);
+            assert_eq!(request(service, 0, [LISTEN, request_handler, 1, 0], &[]).0, 0);
             let last = remote_stream(1, 2);
             last.set_listening(true);
             let third = request(service, 0, [SOCKET, 2, 1, 6], &[]).0;
             assert!(third >= 0, "third outbound socket: {third}");
             let third = third as u64;
-            any[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
+            any[2..4].copy_from_slice(&sockets::UPSTREAM_STREAM_PORT.to_be_bytes());
             any[4..8].copy_from_slice(&ip);
             assert_eq!(request(service, 0, [CONNECT, third, 0, 16], &any).0, 0);
             assert!(last.accept());
@@ -951,7 +951,7 @@ fn private_loopback_listeners(service: &mut sockets::SocketService) -> Vec<u64> 
             assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
             assert_eq!(peer.write(b"R"), Ok(1));
             assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]), (1, vec![b'R']));
-            assert_eq!(request(service, 0, [CLOSE, web, 0, 0], &[]).0, 0);
+            assert_eq!(request(service, 0, [CLOSE, request_handler, 0, 0], &[]).0, 0);
         }
         assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
         peer.release();
@@ -997,7 +997,7 @@ fn loopback_with_upstreams(service: &mut sockets::SocketService, listener: u64) 
         fd
     };
     let first = dial(&db, ethernet_ipv4_udp::STREAM_PEER.unwrap(), sockets::STREAM_PEER_PORT);
-    let second = dial(&cache, ethernet_ipv4_udp::SECOND_STREAM_PEER.unwrap(), sockets::SECOND_STREAM_PORT);
+    let second = dial(&cache, ethernet_ipv4_udp::UPSTREAM_STREAM_PEER.unwrap(), sockets::UPSTREAM_STREAM_PORT);
     assert_eq!(browser.write(b"H"), Ok(1));
     assert_eq!(db.write(b"D"), Ok(1));
     assert_eq!(cache.write(b"C"), Ok(1));
@@ -1156,10 +1156,10 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
     }
     assert_eq!(request(service, 0, [GETPEERNAME, fd, 0, 0], &[]), (0, address.to_vec()));
     // A child can replace an inherited connection without taking the parent's connection.
-    if fd == 3 && guest_memory_layout::BANK_WORKERS > 0 && guest_memory_layout::CONTAINER_PROCESS && !ethernet_ipv4_udp::LOOPBACK_CLIENT {
-        let endpoint_index = guest_memory_layout::worker_endpoint_index(0);
+    if fd == 3 && guest_memory_layout::BANK_FORK_VMS > 0 && guest_memory_layout::CONTAINER_PROCESS && !ethernet_ipv4_udp::LOOPBACK_CLIENT {
+        let endpoint_index = guest_memory_layout::fork_vm_endpoint_index(0);
         let child = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
-        let old = child.file_table.swap(guest_memory_layout::worker_table(0) as u8, Relaxed);
+        let old = child.file_table.swap(guest_memory_layout::fork_vm_table(0) as u8, Relaxed);
         child.fork_parent_table.store(0, Relaxed);
         child.fork_generation.store(305, std::sync::atomic::Ordering::Release);
         let (rc, pair) = request(service, endpoint_index, [SOCKETPAIR, 1, 1, 0], &[]);
@@ -1196,10 +1196,10 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
             live.push((socket, remote, tag));
         }
         // Every granted peer must remain usable while the first grant is full.
-        if let Some(ip) = ethernet_ipv4_udp::SECOND_STREAM_PEER {
+        if let Some(ip) = ethernet_ipv4_udp::UPSTREAM_STREAM_PEER {
             let mut target = address;
             target[4..8].copy_from_slice(&ip);
-            target[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
+            target[2..4].copy_from_slice(&sockets::UPSTREAM_STREAM_PORT.to_be_bytes());
             for connection_index in ConnectionIndex::all() {
                 let remote = remote_stream(1, connection_index.index());
                 remote.set_listening(true);
@@ -1268,7 +1268,7 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
     assert_eq!(request(service, 0, [EPOLL_CTL, ep, 1, fd], &interest).0, 0);
     let wait = [EPOLL_PWAIT, ep, 1, 0];
     assert_eq!(request(service, 0, wait, &[]).0, 0);
-    if let Some(other_ip) = crate::ethernet_ipv4_udp::SECOND_STREAM_PEER {
+    if let Some(other_ip) = crate::ethernet_ipv4_udp::UPSTREAM_STREAM_PEER {
         let second = remote_stream(1, 0);
         second.set_listening(true);
         let other = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
@@ -1278,7 +1278,7 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
         target[2..4].copy_from_slice(&0u16.to_be_bytes());
         let connect = [CONNECT, other, 0, 16];
         assert_eq!(request(service, 0, connect, &target).0, -111);
-        target[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
+        target[2..4].copy_from_slice(&sockets::UPSTREAM_STREAM_PORT.to_be_bytes());
         assert_eq!(request(service, 0, connect, &target).0, 0);
         assert!(second.accept());
         assert_eq!(request(service, 0, [GETPEERNAME, other, 0, 0], &[]), (0, target.to_vec()));
@@ -1389,13 +1389,13 @@ fn seed_stream(service: &mut sockets::SocketService, mac: &[u8; 6]) {
             .0,
             0
         );
-        let shell = THREAD_SLOTS - 1;
+        let stream_writer = BASE_THREAD_CAPACITY - 1;
         assert_eq!(request(service, 0, [service_request_encoding::WRITE, fd, 0, 3], b"abc").0, 3);
         assert_eq!(
-            request(service, shell, [service_request_encoding::READ, 0, 0, 3], &[]),
+            request(service, stream_writer, [service_request_encoding::READ, 0, 0, 3], &[]),
             (3, b"abc".to_vec())
         );
-        assert_eq!(request(service, shell, [service_request_encoding::WRITE, 1, 0, 3], b"xyz").0, 3);
+        assert_eq!(request(service, stream_writer, [service_request_encoding::WRITE, 1, 0, 3], b"xyz").0, 3);
         assert_eq!(
             request(service, 0, [service_request_encoding::READ, fd, 0, 3], &[]),
             (3, b"xyz".to_vec())
@@ -1437,7 +1437,7 @@ fn seed_stream(service: &mut sockets::SocketService, mac: &[u8; 6]) {
     frame[47] = 16;
     checksums(&mut frame[..54]);
     service.receive(&frame[..54], mac, &mut out);
-    if shared_memory_mappings::guest_memory_layout::BANK_WORKERS >= 4 {
+    if shared_memory_mappings::guest_memory_layout::BANK_FORK_VMS >= 4 {
         // Passenger's feedback socket is fd 3 in a different process. Connecting
         // to Nginx must never look like the watchdog has written to that socket.
         let (ok, pair) = request(service, 2, [service_request_encoding::SOCKETPAIR, 1, 1, 0], &[]);
@@ -1485,7 +1485,7 @@ fn seed_stream(service: &mut sockets::SocketService, mac: &[u8; 6]) {
         poll_rpc_endpoints(service, &mut out);
         let mut reply = [0; 40];
         assert_eq!(waiter.receive(&mut reply), ReceiveResult::Empty);
-        let writer = shared_memory_mappings::guest_memory_layout::worker_endpoint_index(0);
+        let writer = shared_memory_mappings::guest_memory_layout::fork_vm_endpoint_index(0);
         let old = shared_memory_mappings::SOCKET_CALL[writer].file_table.swap(shared_memory_mappings::SOCKET_CALL[2].file_table.load(Relaxed), Relaxed);
         assert_eq!(request(service, writer, [service_request_encoding::WRITE, counter, 0, 8], &1u64.to_le_bytes()).0, 8);
         shared_memory_mappings::SOCKET_CALL[writer].file_table.store(old, Relaxed);
@@ -1500,33 +1500,33 @@ fn seed_stream(service: &mut sockets::SocketService, mac: &[u8; 6]) {
         }
         // The daemon inherits the HTTP listener, then its worker inherits it again.
         // A completed TCP handshake must be observable in the worker's epoll table.
-        for (worker, pid) in [(0, 100), (3, 101)] {
-            let endpoint = &shared_memory_mappings::SOCKET_CALL[shared_memory_mappings::guest_memory_layout::worker_endpoint_index(worker)];
-            endpoint.file_table.store(shared_memory_mappings::guest_memory_layout::worker_table(worker) as u8, Relaxed);
-            endpoint.fork_parent_table.store(if worker == 0 { 0 } else { shared_memory_mappings::guest_memory_layout::worker_table(0) as u8 }, Relaxed);
+        for (fork_vm, pid) in [(0, 100), (3, 101)] {
+            let endpoint = &shared_memory_mappings::SOCKET_CALL[shared_memory_mappings::guest_memory_layout::fork_vm_endpoint_index(fork_vm)];
+            endpoint.file_table.store(shared_memory_mappings::guest_memory_layout::fork_vm_table(fork_vm) as u8, Relaxed);
+            endpoint.fork_parent_table.store(if fork_vm == 0 { 0 } else { shared_memory_mappings::guest_memory_layout::fork_vm_table(0) as u8 }, Relaxed);
             endpoint.fork_generation.store(pid, std::sync::atomic::Ordering::Release);
         }
-        let endpoint_index = shared_memory_mappings::guest_memory_layout::worker_endpoint_index(3);
+        let endpoint_index = shared_memory_mappings::guest_memory_layout::fork_vm_endpoint_index(3);
         let epoll = request(service, endpoint_index, [service_request_encoding::EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
         let mut interest = [0; 12];
         interest[0] = 1;
         interest[4] = 77;
         assert_eq!(request(service, endpoint_index, [service_request_encoding::EPOLL_CTL, epoll, 1, fd], &interest).0, 0);
-        assert_eq!(request(service, shared_memory_mappings::guest_memory_layout::worker_endpoint_index(0), [service_request_encoding::CLOSE, fd, 0, 0], &[]).0, 0);
+        assert_eq!(request(service, shared_memory_mappings::guest_memory_layout::fork_vm_endpoint_index(0), [service_request_encoding::CLOSE, fd, 0, 0], &[]).0, 0);
         assert_eq!(request(service, endpoint_index, [service_request_encoding::EPOLL_PWAIT, epoll, 8, 0], &[]), (1, interest.to_vec()));
         assert_eq!(request(service, endpoint_index, [service_request_encoding::CLOSE, epoll, 0, 0], &[]).0, 0);
-        for worker in [0, 3] {
-            shared_memory_mappings::SOCKET_CALL[shared_memory_mappings::guest_memory_layout::worker_endpoint_index(worker)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
+        for fork_vm in [0, 3] {
+            shared_memory_mappings::SOCKET_CALL[shared_memory_mappings::guest_memory_layout::fork_vm_endpoint_index(fork_vm)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
         }
     }
     let stream = request(service, 0, [service_request_encoding::ACCEPT, fd, 0, 0x800], &[]).0 as u64;
     assert_eq!(stream, 4);
-    if shared_memory_mappings::guest_memory_layout::BANK_WORKERS != 0 {
+    if shared_memory_mappings::guest_memory_layout::BANK_FORK_VMS != 0 {
         // A spawn helper closes fd 4 during redirection while Nginx owns this connection.
         assert_eq!(request(service, 2, [service_request_encoding::CLOSE, stream, 0, 0], &[]).0, -9);
-        let endpoint_index = shared_memory_mappings::guest_memory_layout::worker_endpoint_index(0);
+        let endpoint_index = shared_memory_mappings::guest_memory_layout::fork_vm_endpoint_index(0);
         let page = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
-        page.file_table.store(shared_memory_mappings::guest_memory_layout::worker_table(0) as u8, Relaxed);
+        page.file_table.store(shared_memory_mappings::guest_memory_layout::fork_vm_table(0) as u8, Relaxed);
         page.fork_generation.store(102, std::sync::atomic::Ordering::Release);
         assert_eq!(request(service, endpoint_index, [service_request_encoding::FCNTL, stream, 2, 1], &[]).0, 0);
         assert_eq!(request(service, 0, [service_request_encoding::FCNTL, stream, 1, 0], &[]).0, 0);
@@ -1643,7 +1643,7 @@ fn socket_packets_and_ethernet_frames() {
         .map(|s| s.parse::<usize>().expect("fuzz round count"))
         .unwrap_or(16_000);
     assert!(rounds >= 256);
-    let mut random = Random(seed);
+    let mut random = PacketGenerator(seed);
     let buffers = sockets::SocketBuffers::new();
     let mut service = sockets::SocketService::new(&buffers);
     let mut output = [0; shared_memory_mappings::guest_memory_layout::FRAME_CAPACITY];
@@ -1660,12 +1660,12 @@ fn socket_packets_and_ethernet_frames() {
         // A published listener and an outbound socket can coexist with a
         // private listener even when there is only one upstream grant.
         let open = [SOCKET, 2, 1, 0];
-        let web = request(&mut service, 0, open, &[]).0 as u64;
+        let request_handler = request(&mut service, 0, open, &[]).0 as u64;
         let mut addr = [0; 16];
         addr[0] = 2;
         addr[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
-        assert_eq!(request(&mut service, 0, [BIND, web, 0, 16], &addr).0, 0);
-        assert_eq!(request(&mut service, 0, [LISTEN, web, 1, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [BIND, request_handler, 0, 16], &addr).0, 0);
+        assert_eq!(request(&mut service, 0, [LISTEN, request_handler, 1, 0], &[]).0, 0);
         let outbound = u64::try_from(request(&mut service, 0, open, &[]).0).unwrap();
         let local = u64::try_from(request(&mut service, 0, open, &[]).0).unwrap();
         assert_ne!(local, outbound);
@@ -1674,7 +1674,7 @@ fn socket_packets_and_ethernet_frames() {
         addr[4..8].copy_from_slice(&ethernet_ipv4_udp::LOOPBACK);
         assert_eq!(request(&mut service, 0, [BIND, local, 0, 16], &addr).0, 0);
         assert_eq!(request(&mut service, 0, [LISTEN, local, 1, 0], &[]).0, 0);
-        for fd in [local, outbound, web] {
+        for fd in [local, outbound, request_handler] {
             assert_eq!(request(&mut service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
         }
     }
@@ -1822,7 +1822,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(expected.0, 0);
         assert_eq!(stat(&mut service, flags | 0x800), expected);
     }
-    if shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS && !shared_memory_mappings::guest_memory_layout::PREFORK {
+    if shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS && !shared_memory_mappings::guest_memory_layout::HAS_FORK_GROUP {
         subprocess_exit_wakes_pipe_poll(&mut service, 0);
         let open = |service: &mut sockets::SocketService<'_>, flags| {
             u64::try_from(request(service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0, flags], b"/tmp").0).unwrap()
@@ -1883,13 +1883,13 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, [service_request_encoding::CLOSE, inherited, 0, 0], &[]).0, 0);
     }
     if shared_memory_mappings::guest_memory_layout::PEER_FORK {
-        let endpoint_index = shared_memory_mappings::guest_memory_layout::worker_endpoint_index(0);
+        let endpoint_index = shared_memory_mappings::guest_memory_layout::fork_vm_endpoint_index(0);
         let page = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
         let (result, ends) = request(&mut service, 0, [service_request_encoding::PIPE2, 0, 0, 0], &[]);
         assert_eq!(result, 0);
         let reader = u32::from_le_bytes(ends[..4].try_into().unwrap()) as u64;
         let writer = u32::from_le_bytes(ends[4..].try_into().unwrap()) as u64;
-        page.file_table.store(shared_memory_mappings::guest_memory_layout::worker_table(0) as u8, Relaxed);
+        page.file_table.store(shared_memory_mappings::guest_memory_layout::fork_vm_table(0) as u8, Relaxed);
         page.fork_parent_table.store(0, Relaxed);
         page.fork_generation.store(42, std::sync::atomic::Ordering::Release);
         assert_eq!(request(&mut service, 0, [service_request_encoding::CLOSE, writer, 0, 0], &[]).0, 0);
@@ -1942,7 +1942,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, [service_request_encoding::READ, fd as u64, service_request_encoding::CONTINUE_FILE_IO, 3], &[]),
             (3, b"end".to_vec()));
         assert_eq!(request(&mut service, 0, [service_request_encoding::READ, u64::MAX, service_request_encoding::CONTINUE_FILE_IO, 1], &[]).0, -9);
-        if shared_memory_mappings::guest_memory_layout::BANK_WORKERS == 0 {
+        if shared_memory_mappings::guest_memory_layout::BANK_FORK_VMS == 0 {
             let mut copies = Vec::new();
             loop {
                 let copy = request(&mut service, 0, [service_request_encoding::DUP, fd as u64, 0, 0], &[]).0;
@@ -2053,15 +2053,15 @@ fn socket_packets_and_ethernet_frames() {
     list_open_descriptors(&mut service);
     reopen_inherited_pipe(&mut service);
     blocking_pipe_read_waits_for_data(&mut service);
-    if shared_memory_mappings::guest_memory_layout::PREFORK && shared_memory_mappings::guest_memory_layout::BANK_WORKERS >= 3 {
+    if shared_memory_mappings::guest_memory_layout::HAS_FORK_GROUP && shared_memory_mappings::guest_memory_layout::BANK_FORK_VMS >= 3 {
         response_file_under_directory_fd(&mut service);
         daemon_parent_exit_releases_its_pipe_writer(&mut service);
         service = sockets::SocketService::new(&buffers);
         daemon_can_redirect_its_standard_streams(&mut service);
     }
-    if shared_memory_mappings::guest_memory_layout::BANK_WORKERS >= 3 {
+    if shared_memory_mappings::guest_memory_layout::BANK_FORK_VMS >= 3 {
         service = sockets::SocketService::new(&buffers);
-        worker_processes_share_inherited_pipe(&mut service);
+        fork_vm_processes_share_inherited_pipe(&mut service);
     }
     if shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS {
         let mut address = vec![1, 0];
@@ -2092,7 +2092,7 @@ fn socket_packets_and_ethernet_frames() {
         }
         assert_eq!(request(&mut service, 0, [service_request_encoding::UNLINK, 0, 0, 0], path.as_bytes()).0, 0);
     }
-    if shared_memory_mappings::guest_memory_layout::PREFORK {
+    if shared_memory_mappings::guest_memory_layout::HAS_FORK_GROUP {
         for (call, errno) in [
             ([service_request_encoding::DUP2, 3, 3, service_request_encoding::DUP_DISTINCT], -22),
             ([service_request_encoding::DUP2, 3, 2, service_request_encoding::DUP_DISTINCT | 1], -22),
@@ -2110,10 +2110,10 @@ fn socket_packets_and_ethernet_frames() {
         pipe_can_replace_closed_stderr(&mut service);
         local_listener_round_trip(&mut service);
         subprocess_exit_wakes_pipe_poll(&mut service, 0);
-        subprocess_exit_wakes_pipe_poll(&mut service, THREAD_SLOTS - 1);
+        subprocess_exit_wakes_pipe_poll(&mut service, BASE_THREAD_CAPACITY - 1);
     }
     if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
-        shared_memory_mappings::SOCKET_CALL[THREAD_SLOTS - 1].file_table.store((THREAD_SLOTS - 1) as u8, Relaxed);
+        shared_memory_mappings::SOCKET_CALL[BASE_THREAD_CAPACITY - 1].file_table.store((BASE_THREAD_CAPACITY - 1) as u8, Relaxed);
     }
     let dir = request(&mut service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0, 0x90000], b"/www").0;
     assert_eq!(dir as u64, open_files::FILE_FD);
@@ -2127,10 +2127,10 @@ fn socket_packets_and_ethernet_frames() {
     assert_eq!(request(&mut service, 1, [service_request_encoding::READ, fd as u64, 0, 1], &[]), (1, b"H".to_vec()));
     if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
         // Bash owns the last endpoint and its own descriptor table.
-        let shell = THREAD_SLOTS - 1;
-        assert_eq!(request(&mut service, shell, [service_request_encoding::CLOSE, fd as u64, 0, 0], &[]).0, -9);
-        assert_eq!(request(&mut service, shell, [service_request_encoding::OPENAT, (-100i64) as u64, 0, 0], b"/www/hello.txt").0, -9);
-        assert_eq!(request(&mut service, shell, [service_request_encoding::READ, fd as u64, 0, 1], &[]).0, -9);
+        let stream_writer = BASE_THREAD_CAPACITY - 1;
+        assert_eq!(request(&mut service, stream_writer, [service_request_encoding::CLOSE, fd as u64, 0, 0], &[]).0, -9);
+        assert_eq!(request(&mut service, stream_writer, [service_request_encoding::OPENAT, (-100i64) as u64, 0, 0], b"/www/hello.txt").0, -9);
+        assert_eq!(request(&mut service, stream_writer, [service_request_encoding::READ, fd as u64, 0, 1], &[]).0, -9);
     }
     assert_eq!(request(&mut service, 0, [service_request_encoding::READ, fd as u64, 0, 1], &[]), (1, b"e".to_vec()));
     assert_eq!(request(&mut service, 0, [service_request_encoding::CLOSE, fd as u64, 0, 0], &[]).0, 0);
@@ -2187,7 +2187,7 @@ fn socket_packets_and_ethernet_frames() {
         // All four callers may legitimately block indefinitely. Start a fresh
         // stateful trace periodically so the rest of the corpus still executes.
         if round != 0 && round % 1024 == 0 {
-            for endpoint_index in 0..THREAD_SLOTS {
+            for endpoint_index in 0..BASE_THREAD_CAPACITY {
                 let service = shared_memory_mappings::SharedMappings::socket_endpoint(endpoint_index);
                 let client = RpcEndpoint {
                     outbound: RpcDirection::SocketCall,
@@ -2201,7 +2201,7 @@ fn socket_packets_and_ethernet_frames() {
             service = sockets::SocketService::new(&buffers);
             seed_stream(&mut service, &mac);
         }
-        let endpoint_index = round % THREAD_SLOTS;
+        let endpoint_index = round % BASE_THREAD_CAPACITY;
         let endpoint = RpcEndpoint {
             outbound: RpcDirection::SocketCall,
             own: &shared_memory_mappings::SOCKET_CALL[endpoint_index],

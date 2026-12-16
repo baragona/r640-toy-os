@@ -30,7 +30,7 @@ pub fn sender_info(number: u64, code: i32, pid: u32) -> [u8; SIGINFO_BYTES] {
 pub type SignalAction = [u8; 32];
 pub const SIGNAL_COUNT: usize = 64;
 // Supervisor-only guest address, privately backed for each Linux VM.
-pub const PREFORK_MIB: usize = match option_env!("LINUX_PREFORK_MIB") {
+pub const PROCESS_MEMORY_MIB: usize = match option_env!("LINUX_PREFORK_MIB") {
     None => 128,
     Some(value) => match usize::from_str_radix(value, 10) {
         // Smaller layouts have fixed shim offsets. The split layout
@@ -40,9 +40,9 @@ pub const PREFORK_MIB: usize = match option_env!("LINUX_PREFORK_MIB") {
         _ => panic!("unsupported prefork memory size"),
     }
 };
-pub const LARGE_PREFORK: bool = PREFORK_MIB > 128;
+pub const LARGE_PROCESS: bool = PROCESS_MEMORY_MIB > 128;
 // At most 256 leaf tables live below the shim. Larger banks split the tables.
-pub const SHIM_ENTRY: usize = match PREFORK_MIB {
+pub const SHIM_ENTRY: usize = match PROCESS_MEMORY_MIB {
     128 => 0x80000,
     384 => 0xc8000,
     448 => 0xe8000,
@@ -602,7 +602,7 @@ pub fn exchange_action(input: usize, output: usize, offset: usize,
 }
 
 #[test]
-fn signal_exchange_rejects_invalid_slots_and_never_commits_on_copy_fault() {
+fn signal_exchange_rejects_invalid_entries_and_never_commits_on_copy_fault() {
     for offset in (0..=size_of::<SignalDispositions>()).chain([usize::MAX]) {
         let valid = offset < size_of::<SignalDispositions>() && offset % size_of::<SignalAction>() == 0;
         let mut loaded = false;
@@ -785,7 +785,7 @@ const _: () = assert!(FUTEX_HINTS + futex_queue::BUCKETS <= SIGNAL_ACTIONS + 409
 
 // This low ELF window never includes supervisor stacks, IPC or MMIO.
 // Absent and read-only pages fault under CR0.WP during copy-out.
-pub const COPY_START: usize = if PREFORK_MIB >= 512 { SIGNAL_ACTIONS + 4096 } else { 0x100000 };
+pub const COPY_START: usize = if PROCESS_MEMORY_MIB >= 512 { SIGNAL_ACTIONS + 4096 } else { 0x100000 };
 pub const COPY_END: usize = 0x11d000;
 pub fn low_buffer(addr: usize, len: usize) -> bool {
     addr >= COPY_START && addr.checked_add(len).is_some_and(|end| end <= COPY_END)

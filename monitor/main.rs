@@ -16,9 +16,10 @@ mod mmio;
 #[path = "boot/acpi.rs"]
 mod acpi;
 mod capabilities;
+mod generation;
 mod fork_state;
 use toy_abi::resource_manager_calls;
-mod vm_slot_lifecycle;
+mod vcpu_lifecycle;
 mod syscall_exit_profile;
 use toy_ipc::guest_memory_layout;
 mod vmcs_fields;
@@ -26,7 +27,7 @@ mod vmcs_fields;
 use toy_linux_abi::shim_local_syscalls;
 mod exit_dispatch;
 mod exit_interruption_info;
-mod v8_code_range_reservation;
+mod jit_reservation;
 mod forwarded_linux_syscalls;
 mod monitor_lock;
 mod guest_memory;
@@ -44,7 +45,7 @@ mod pci_configuration;
 mod core_rendezvous;
 mod run_queue;
 use toy_ipc::service_request_encoding;
-mod worker_threads;
+mod thread_group;
 mod virtual_tsc;
 mod vmx;
 mod vtd_iommu;
@@ -65,19 +66,19 @@ use uefi_raw::{
 
 // The loader and its static storage are part of the same EFI image as the monitor.
 #[repr(C, align(4096))]
-struct DescriptorTables {
+struct BootPageTables {
     root: [AtomicU64; 512],
     pointers: [AtomicU64; 512],
     // One directory per GiB in the 39-bit identity map. Populate only used slots.
     directories: [[AtomicU64; 512]; 512],
 }
-static TABLES: DescriptorTables = DescriptorTables {
+static TABLES: BootPageTables = BootPageTables {
     root: [const { AtomicU64::new(0) }; 512],
     pointers: [const { AtomicU64::new(0) }; 512],
     directories: [const { [const { AtomicU64::new(0) }; 512] }; 512],
 };
 
-impl DescriptorTables {
+impl BootPageTables {
     fn map_gib(&self, index: usize) -> Option<()> {
         let pointer = self.pointers.get(index)?;
         if pointer.load(Relaxed) != 0 {
@@ -128,7 +129,7 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
     let Some(runtime) = (unsafe { system.runtime_services.as_ref() }) else {
         return Status::INVALID_PARAMETER;
     };
-    let mut boot = LaunchPacket {
+    let mut boot = FirmwareBoot {
         handle,
         system,
         services,
@@ -192,13 +193,13 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
 }
 
 // This token is private to EFI entry. A successful exit consumes it.
-struct LaunchPacket<'a> {
+struct FirmwareBoot<'a> {
     handle: Handle,
     system: &'a SystemTable,
     services: &'a uefi_raw::table::boot::BootServices,
     runtime: &'a uefi_raw::table::runtime::RuntimeServices,
 }
-impl LaunchPacket<'_> {
+impl FirmwareBoot<'_> {
     fn image(&self) -> Result<(u64, u64), Status> {
         let mut ptr = null_mut();
         // SAFETY: use the current image handle and the matching protocol GUID.

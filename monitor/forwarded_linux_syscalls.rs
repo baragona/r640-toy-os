@@ -7,7 +7,7 @@ const MAP_FIXED: u64 = 0x10;
 pub(super) use super::workload_package::MAP_DENYWRITE;
 use super::{
     guest_memory_layout::ReceiveResult,
-    guest_memory::{EndpointBank, GuestRam, PRIMARY_ENDPOINTS},
+    guest_memory::{RpcEndpointTable, GuestRam, APPLICATION_ENDPOINTS},
     service_request_encoding::*,
     vmx,
 };
@@ -130,14 +130,14 @@ pub fn cpuid(leaf: u32, host_ecx: u32) -> [u32; 4] {
 
 // Fixed records share the same request and reply checks. None omits a
 // buffer, while Some(0) is a required pointer and must pass validation.
-struct Record {
+struct RecordLayout {
     args: [u64; 4],
     input: Option<u64>,
     output: Option<u64>,
     bytes: usize,
 }
 
-fn record_layout(nr: u64, a: u64, b: u64, c: u64, d: u64) -> Option<Record> {
+fn record_layout(nr: u64, a: u64, b: u64, c: u64, d: u64) -> Option<RecordLayout> {
     let (args, input, output, bytes) = match nr {
         PRLIMIT64 if c != 0 || d != 0 =>
             ([nr, a, b, u64::from(d != 0)], (c != 0).then_some(c), (d != 0).then_some(d), RLIMIT_BYTES),
@@ -147,13 +147,13 @@ fn record_layout(nr: u64, a: u64, b: u64, c: u64, d: u64) -> Option<Record> {
         PIPE2 => ([nr, 0, b, 0], None, Some(a), 8),
         _ => return None,
     };
-    Some(Record { args, input, output, bytes })
+    Some(RecordLayout { args, input, output, bytes })
 }
 
 // Record the output contract before publishing a service request. The
 // service can supply bytes and a return value, never a destination.
 #[derive(Clone, Copy)]
-enum Output {
+enum OutputLayout {
     Bytes,
     EpollEvents,
     Fixed,
@@ -178,7 +178,7 @@ fn statx(stat: &[u8; STAT_BYTES]) -> [u8; 256] {
     out
 }
 
-impl Output {
+impl OutputLayout {
     fn size(self, ret: usize, capacity: usize) -> Option<usize> {
         match self {
             Self::Fixed | Self::Statx => (ret == 0).then_some(capacity),
@@ -196,7 +196,7 @@ struct Fd(u64);
 
 // Only multi-packet file transfers need state beyond the current buffer.
 #[derive(Clone, Copy)]
-struct Continuation {
+struct TransferProgress {
     fd: Fd,
     offset: Option<u64>,
     total: usize,
@@ -210,7 +210,7 @@ enum FileMapping {
 }
 
 #[derive(Clone, Copy)]
-enum Reply {
+enum PendingReply {
     Script { rip: u64, path: [u8; SCRIPT_BYTES], len: usize },
     ScriptReady { rip: u64, path: [u8; SCRIPT_BYTES], len: usize, header: [u8; SCRIPT_BYTES], size: usize },
     MapFile { len: usize, mapping: FileMapping },
@@ -233,40 +233,40 @@ enum Reply {
         len: usize,
         capacity: usize,
     },
-    Buffer { layout: Output, addr: usize, capacity: usize, next: Option<Continuation> },
+    Buffer { layout: OutputLayout, addr: usize, capacity: usize, next: Option<TransferProgress> },
 }
-impl Reply {
-    fn buffer(layout: Output, addr: usize, capacity: usize) -> Self {
+impl PendingReply {
+    fn buffer(layout: OutputLayout, addr: usize, capacity: usize) -> Self {
         Self::Buffer { layout, addr, capacity, next: None }
     }
 }
 pub struct SyscallState {
-    endpoint_bank: &'static EndpointBank,
+    rpc_endpoints: &'static RpcEndpointTable,
     endpoint_index: usize,
     file_table: usize,
     // A blocked syscall yields to the other guests, including on one CPU.
-    pending: Option<Reply>,
+    pending: Option<PendingReply>,
 }
 fn now_ms() -> u64 {
     crate::tsc_ticks::clock(1).map_or(0, |(s, n)| s * 1000 + n / 1_000_000)
 }
 impl SyscallState {
     pub const fn new(endpoint_index: usize) -> Self {
-        Self::with_endpoint_bank(endpoint_index, &PRIMARY_ENDPOINTS)
+        Self::with_rpc_endpoints(endpoint_index, &APPLICATION_ENDPOINTS)
     }
-    pub const fn with_endpoint_bank(endpoint_index: usize, endpoint_bank: &'static EndpointBank) -> Self {
+    pub const fn with_rpc_endpoints(endpoint_index: usize, rpc_endpoints: &'static RpcEndpointTable) -> Self {
         Self {
-            endpoint_bank,
+            rpc_endpoints,
             endpoint_index,
             file_table: endpoint_index,
             pending: None,
         }
     }
     pub fn child(&self, endpoint_index: usize) -> Self {
-        Self { file_table: self.file_table, ..Self::with_endpoint_bank(endpoint_index, self.endpoint_bank) }
+        Self { file_table: self.file_table, ..Self::with_rpc_endpoints(endpoint_index, self.rpc_endpoints) }
     }
     pub fn select_file_table(&mut self, table: usize) -> Option<()> {
-        let rpc_endpoint = self.endpoint_bank.socket_endpoint(self.endpoint_index)?;
+        let rpc_endpoint = self.rpc_endpoints.socket_endpoint(self.endpoint_index)?;
         if table >= super::guest_memory_layout::PROCESS_TABLES { return None; }
         if self.pending.is_some() { return None; }
         self.file_table = table;
@@ -274,22 +274,22 @@ impl SyscallState {
         Some(())
     }
     pub fn publish_file_table(&mut self) -> Option<()> { self.select_file_table(self.file_table) }
-    pub fn endpoint_bank(&self) -> &'static EndpointBank { self.endpoint_bank }
+    pub fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.rpc_endpoints }
     pub fn endpoint_index(&self) -> usize { self.endpoint_index }
     pub fn file_table(&self) -> usize { self.file_table }
 
     // A helper can yield before loading its VMCS. Keep its timeout running
     // even if it never enters ready() before the service sends its reply.
     pub fn waiting_for_service(&self) -> bool {
-        if matches!(self.pending, None | Some(Reply::Mapped(_) | Reply::ScriptReady { .. })) { return false; }
-        let Some(mail) = self.endpoint_bank.socket_endpoint(self.endpoint_index) else { return false; };
+        if matches!(self.pending, None | Some(PendingReply::Mapped(_) | PendingReply::ScriptReady { .. })) { return false; }
+        let Some(mail) = self.rpc_endpoints.socket_endpoint(self.endpoint_index) else { return false; };
         if mail.unread() { return false; }
-        if self.needs_clock() { self.endpoint_bank.set_clock(self.endpoint_index, true); }
+        if self.needs_clock() { self.rpc_endpoints.set_clock(self.endpoint_index, true); }
         true
     }
 
     pub fn waiting_endpoint_index(&self) -> Option<usize> {
-        self.pending.filter(|r| !matches!(r, Reply::ScriptReady { .. })).map(|_| self.endpoint_index)
+        self.pending.filter(|r| !matches!(r, PendingReply::ScriptReady { .. })).map(|_| self.endpoint_index)
     }
 
     pub fn request_script(&mut self, ram: &GuestRam, address: usize, rip: u64) -> Result<(), i32> {
@@ -298,25 +298,25 @@ impl SyscallState {
         if len == 0 { return Err(2); }
         let mut packet = [0; HEADER + SCRIPT_BYTES];
         packet[HEADER..HEADER + len].copy_from_slice(&path[..len]);
-        match self.publish([SCRIPT_HEADER, 0, 0, 0], &mut packet[..HEADER + len], Reply::Script { rip, path, len }) {
+        match self.publish([SCRIPT_HEADER, 0, 0, 0], &mut packet[..HEADER + len], PendingReply::Script { rip, path, len }) {
             Some(true) => Ok(()),
             _ => Err(11),
         }
     }
 
     pub fn script_retry(&self) -> Option<u64> {
-        match self.pending { Some(Reply::ScriptReady { rip, .. }) => Some(rip), _ => None }
+        match self.pending { Some(PendingReply::ScriptReady { rip, .. }) => Some(rip), _ => None }
     }
 
     pub fn take_script(&mut self, f: impl FnOnce(&[u8], &[u8]) -> Result<usize, i32>) -> Option<Result<usize, i32>> {
-        let Some(Reply::ScriptReady { path, len, header, size, .. }) = self.pending else { return None };
+        let Some(PendingReply::ScriptReady { path, len, header, size, .. }) = self.pending else { return None };
         self.pending = None;
         Some(f(&path[..len], &header[..size]))
     }
 
     pub fn drain_on_exit(&mut self) -> bool {
-        if matches!(self.pending, None | Some(Reply::Mapped(_) | Reply::ScriptReady { .. })) { self.pending = None; return true; }
-        let Some(endpoint) = self.endpoint_bank.socket_endpoint(self.endpoint_index) else { return false };
+        if matches!(self.pending, None | Some(PendingReply::Mapped(_) | PendingReply::ScriptReady { .. })) { self.pending = None; return true; }
+        let Some(endpoint) = self.rpc_endpoints.socket_endpoint(self.endpoint_index) else { return false };
         endpoint.cancel_call();
         if endpoint.try_receive(&mut []) == ReceiveResult::Empty { return false; }
         self.pending = None;
@@ -326,16 +326,16 @@ impl SyscallState {
     // The overlay exists exactly while this thread owns its pending poll.
     // Completion, cancellation and invalid replies all drop it with the request.
     pub fn poll_mask(&self) -> Option<u64> {
-        match self.pending { Some(Reply::Poll { mask, .. }) => mask, _ => None }
+        match self.pending { Some(PendingReply::Poll { mask, .. }) => mask, _ => None }
     }
 
     pub fn interrupt_wait(&self) {
-        if matches!(self.pending, Some(Reply::Poll { .. } | Reply::Select { .. }
-            | Reply::Buffer { layout: Output::EpollEvents, .. })) {
-            if let Some(endpoint) = self.endpoint_bank.socket_endpoint(self.endpoint_index) { endpoint.cancel_call(); }
+        if matches!(self.pending, Some(PendingReply::Poll { .. } | PendingReply::Select { .. }
+            | PendingReply::Buffer { layout: OutputLayout::EpollEvents, .. })) {
+            if let Some(endpoint) = self.rpc_endpoints.socket_endpoint(self.endpoint_index) { endpoint.cancel_call(); }
         }
-        if matches!(self.pending, Some(Reply::Buffer { layout: Output::Bytes, next: None | Some(Continuation { offset: None, .. }), .. })) {
-            if let Some(endpoint) = self.endpoint_bank.socket_endpoint(self.endpoint_index) { endpoint.interrupt_read(); }
+        if matches!(self.pending, Some(PendingReply::Buffer { layout: OutputLayout::Bytes, next: None | Some(TransferProgress { offset: None, .. }), .. })) {
+            if let Some(endpoint) = self.rpc_endpoints.socket_endpoint(self.endpoint_index) { endpoint.interrupt_read(); }
         }
     }
 
@@ -343,21 +343,21 @@ impl SyscallState {
         // Any descriptor can alias a stream. Let the service decide whether
         // the operation actually needs a timer, including after dup or fork.
         matches!(self.pending, Some(
-            Reply::Connect | Reply::Poll { .. } | Reply::Select { .. } | Reply::StreamMessage { .. }
-            | Reply::Buffer { layout: Output::EpollEvents | Output::Bytes | Output::WriteCount, .. }
+            PendingReply::Connect | PendingReply::Poll { .. } | PendingReply::Select { .. } | PendingReply::StreamMessage { .. }
+            | PendingReply::Buffer { layout: OutputLayout::EpollEvents | OutputLayout::Bytes | OutputLayout::WriteCount, .. }
         ))
     }
 
     pub fn mapping_ready(&self) -> bool {
-        matches!(self.pending, Some(Reply::MapFile { .. }))
-            && self.endpoint_bank.socket_endpoint(self.endpoint_index).is_some_and(|endpoint| endpoint.unread())
+        matches!(self.pending, Some(PendingReply::MapFile { .. }))
+            && self.rpc_endpoints.socket_endpoint(self.endpoint_index).is_some_and(|endpoint| endpoint.unread())
     }
     // Called only after stopping the address space and checking the thread
     // incarnation. Keep the result with this thread until its next entry.
     pub fn finish_mapping(&mut self, ram: &GuestRam) {
-        let Some(Reply::MapFile { len, mapping }) = self.pending else { return };
-        if !core::ptr::eq(self.endpoint_bank, ram.endpoint_bank()) { return; }
-        let Some(endpoint) = self.endpoint_bank.socket_endpoint(self.endpoint_index) else { return };
+        let Some(PendingReply::MapFile { len, mapping }) = self.pending else { return };
+        if !core::ptr::eq(self.rpc_endpoints, ram.rpc_endpoints()) { return; }
+        let Some(endpoint) = self.rpc_endpoints.socket_endpoint(self.endpoint_index) else { return };
         let mut reply = [0; 8 + LIMIT];
         let result = match endpoint.receive(&mut reply) {
             ReceiveResult::Empty => return,
@@ -381,20 +381,20 @@ impl SyscallState {
             }
             _ => (-5i64) as u64,
         };
-        self.pending = Some(Reply::Mapped(result));
+        self.pending = Some(PendingReply::Mapped(result));
     }
     pub fn ready(&mut self, ram: &GuestRam, result: &mut u64) -> bool {
         let Some(expected) = self.pending else {
             return true;
         };
         if self.script_retry().is_some() { return true; }
-        if matches!(expected, Reply::MapFile { .. }) { return false; }
-        if let Reply::Mapped(value) = expected {
+        if matches!(expected, PendingReply::MapFile { .. }) { return false; }
+        if let PendingReply::Mapped(value) = expected {
             self.pending = None;
             *result = value;
             return true;
         }
-        let Some(endpoint) = self.endpoint_bank.socket_endpoint(self.endpoint_index).filter(|_| core::ptr::eq(self.endpoint_bank, ram.endpoint_bank())) else {
+        let Some(endpoint) = self.rpc_endpoints.socket_endpoint(self.endpoint_index).filter(|_| core::ptr::eq(self.rpc_endpoints, ram.rpc_endpoints())) else {
             self.pending = None;
             *result = (-5i64) as u64;
             return true;
@@ -410,11 +410,11 @@ impl SyscallState {
         self.complete(ram, result, received, &response)
     }
 
-    fn publish(&mut self, args: [u64; 4], packet: &mut [u8], expected: Reply) -> Option<bool> {
+    fn publish(&mut self, args: [u64; 4], packet: &mut [u8], expected: PendingReply) -> Option<bool> {
         for (word, arg) in packet.get_mut(..HEADER)?.chunks_exact_mut(8).zip(args) {
             word.copy_from_slice(&arg.to_le_bytes());
         }
-        if !self.endpoint_bank.socket_endpoint(self.endpoint_index)?.send(packet) { return Some(false); }
+        if !self.rpc_endpoints.socket_endpoint(self.endpoint_index)?.send(packet) { return Some(false); }
         self.pending = Some(expected);
         Some(true)
     }
@@ -437,20 +437,20 @@ impl SyscallState {
             return true;
         };
         let data = &bytes[8..];
-        if let Reply::Script { rip, path, len } = expected {
+        if let PendingReply::Script { rip, path, len } = expected {
             if (-4095..0).contains(&ret) && data.is_empty() {
                 *result = ret as u64;
             } else if ret == data.len() as i64 && data.len() <= SCRIPT_BYTES {
                 let mut header = [0; SCRIPT_BYTES];
                 header[..data.len()].copy_from_slice(data);
-                self.pending = Some(Reply::ScriptReady { rip, path, len, header, size: data.len() });
+                self.pending = Some(PendingReply::ScriptReady { rip, path, len, header, size: data.len() });
                 *result = SCRIPT_HEADER;
             }
             return true;
         }
-        if let Reply::Buffer { layout, addr: dst, capacity, next } = expected {
+        if let PendingReply::Buffer { layout, addr: dst, capacity, next } = expected {
             let marker = ret == FULL_FILE_CHUNK && capacity == LIMIT
-                && matches!(next, Some(Continuation { offset: None, .. }));
+                && matches!(next, Some(TransferProgress { offset: None, .. }));
             let ret = if marker { LIMIT as i64 } else { ret };
             if ret < 0 {
                 if ret >= -4095 && data.is_empty() {
@@ -460,7 +460,7 @@ impl SyscallState {
             }
             if layout.size(ret as usize, capacity) != Some(data.len()) { return true; }
             let converted;
-            let data = if matches!(layout, Output::Statx) {
+            let data = if matches!(layout, OutputLayout::Statx) {
                 let Ok(record) = data.try_into() else { return true; };
                 converted = statx(record);
                 &converted[..]
@@ -469,13 +469,13 @@ impl SyscallState {
                 return true;
             }
             *result = ret as u64;
-            let Some(Continuation { fd, offset, total, done }) = next else { return true; };
+            let Some(TransferProgress { fd, offset, total, done }) = next else { return true; };
             let done = done + ret as usize;
             *result = done as u64;
             if (!marker && offset.is_none()) || ret as usize != capacity || done == total { return true; }
             let count = (total - done).min(LIMIT);
             let Some(addr) = dst.checked_add(capacity) else { return true; };
-            let read = matches!(layout, Output::Bytes);
+            let read = matches!(layout, OutputLayout::Bytes);
             let (op, pos) = if let Some(start) = offset {
                 let Some(pos) = start.checked_add(done as u64).filter(|p| *p <= i64::MAX as u64) else { return true; };
                 (if read { PREAD } else { PWRITE }, pos)
@@ -488,15 +488,15 @@ impl SyscallState {
                 if !ram.read(addr, &mut packet[HEADER..HEADER + count]) { return true; }
                 HEADER + count
             };
-            let reply = Reply::Buffer { layout, addr, capacity: count,
-                next: Some(Continuation { fd, offset, total, done }) };
+            let reply = PendingReply::Buffer { layout, addr, capacity: count,
+                next: Some(TransferProgress { fd, offset, total, done }) };
             return self.publish([op, fd.0, pos, count as u64], &mut packet[..length], reply) != Some(true);
         }
         let valid = if ret < 0 {
             ret >= -4095 && data.is_empty()
         } else {
             match expected {
-                Reply::StreamMessage { header, dst, capacity, control } => {
+                PendingReply::StreamMessage { header, dst, capacity, control } => {
                     let n = ret as usize;
                     if n > capacity || n > data.len() || !ram.user_range(header, 56, true)
                         || !ram.user_range(dst, n, true) { return true; }
@@ -507,8 +507,8 @@ impl SyscallState {
                     ram.write(header + 48, &flags.to_ne_bytes());
                     true
                 }
-                Reply::Buffer { .. } | Reply::MapFile { .. } | Reply::Mapped(_) | Reply::Script { .. } | Reply::ScriptReady { .. } => false,
-                Reply::Address { dst, len, capacity } => {
+                PendingReply::Buffer { .. } | PendingReply::MapFile { .. } | PendingReply::Mapped(_) | PendingReply::Script { .. } | PendingReply::ScriptReady { .. } => false,
+                PendingReply::Address { dst, len, capacity } => {
                     let copied = capacity.min(data.len());
                     if !valid_socket_address(data)
                         || !ram.user_range(len, 4, true)
@@ -522,7 +522,7 @@ impl SyscallState {
                     ram.write(len, &(data.len() as u32).to_ne_bytes());
                     true
                 }
-                Reply::Select { ptr, requested, bytes } => {
+                PendingReply::Select { ptr, requested, bytes } => {
                     let width = bytes.max(SELECT_MIN_BYTES);
                     if data.len() != width * 2 || bytes > FD_SET_BYTES { return true; }
                     let (read, write) = data.split_at(width);
@@ -541,7 +541,7 @@ impl SyscallState {
                     }
                     true
                 }
-                Reply::Poll { dst, count, .. } => {
+                PendingReply::Poll { dst, count, .. } => {
                     if data.len() != count * 2 || !ram.user_range(dst, count * POLLFD_BYTES, true) {
                         return true;
                     }
@@ -558,8 +558,8 @@ impl SyscallState {
                     }
                     true
                 }
-                Reply::Connect => ret == 0 && data.is_empty(),
-                Reply::Scalar => data.is_empty(),
+                PendingReply::Connect => ret == 0 && data.is_empty(),
+                PendingReply::Scalar => data.is_empty(),
             }
         };
         if valid {
@@ -572,13 +572,13 @@ impl SyscallState {
         self.call_for_thread(ram, gpr, 1)
     }
     pub fn call_for_thread(&mut self, ram: &GuestRam, gpr: &mut [u64; 15], threads: u32) -> Option<bool> {
-        if !core::ptr::eq(self.endpoint_bank, ram.endpoint_bank()) { return None; }
+        if !core::ptr::eq(self.rpc_endpoints, ram.rpc_endpoints()) { return None; }
         let Some((_, op, layout)) = syscall_spec(gpr[0]) else {
             gpr[0] = (-38i64) as u64;
             return Some(true);
         };
         let (nr, a, b, c, option) = canonical_call(gpr, op, layout);
-        let packages = &self.endpoint_bank.packages().table(self.file_table)?;
+        let packages = &self.rpc_endpoints.packages().table(self.file_table)?;
         if let Some(answer) = super::workload_package::syscall(ram, packages, nr, [a, b, c, option, gpr[7], gpr[8]]) {
             gpr[0] = answer.map_or_else(|e| (-i64::from(e)) as u64, |v| v as u64);
             return Some(true);
@@ -586,7 +586,7 @@ impl SyscallState {
         let mut args = [nr, a, b, c];
         let mut packet = [0; HEADER + LIMIT];
         let mut size = HEADER;
-        let mut expected = Reply::Scalar;
+        let mut expected = PendingReply::Scalar;
         let error = if let Some(record) = record_layout(nr, a, b, c, option) {
             args = record.args;
             let len = record.bytes;
@@ -597,7 +597,7 @@ impl SyscallState {
             } else {
                 if record.input.is_some() { size += len; }
                 if let Some(dst) = record.output {
-                    expected = Reply::buffer(Output::Fixed, dst as usize, len);
+                    expected = PendingReply::buffer(OutputLayout::Fixed, dst as usize, len);
                 }
                 None
             }
@@ -613,7 +613,7 @@ impl SyscallState {
                 && b <= (super::guest_memory_layout::FILE_PAGES * super::guest_memory::PAGE) as u64
                 && matches!(c, 1 | 3) && gpr[9] == 1 && gpr[8] == 0 => {
                 args = [MAP_TMPFS, gpr[7], b, c];
-                expected = Reply::MapFile { len: b as usize, mapping: FileMapping::Shared(c as u8) };
+                expected = PendingReply::MapFile { len: b as usize, mapping: FileMapping::Shared(c as u8) };
                 None
             }
             // A small PROT_READ | MAP_PRIVATE file fits in one positional read.
@@ -621,14 +621,14 @@ impl SyscallState {
             MAP_TMPFS if a == 0 && (1..=LIMIT as u64).contains(&b) && c == 1
                 && gpr[9] == 2 && gpr[8] == 0 && gpr[7] as i32 >= 0 => {
                 args = [PREAD, gpr[7], 0, b];
-                expected = Reply::MapFile { len: b as usize, mapping: FileMapping::PrivateCopy };
+                expected = PendingReply::MapFile { len: b as usize, mapping: FileMapping::PrivateCopy };
                 None
             }
             // Larger private reads use a frozen copy in the service page pool.
             MAP_TMPFS if a == 0 && b > LIMIT as u64 && b <= (super::guest_memory_layout::FILE_PAGES * super::guest_memory::PAGE) as u64
                 && c == 1 && gpr[9] == 2 && gpr[8] == 0 && gpr[7] as i32 >= 0 => {
                 args = [MAP_TMPFS, gpr[7], b, PRIVATE_SNAPSHOT];
-                expected = Reply::MapFile { len: b as usize, mapping: FileMapping::Shared(1) };
+                expected = PendingReply::MapFile { len: b as usize, mapping: FileMapping::Shared(1) };
                 None
             }
             9 if gpr[7] as i32 != -1 || gpr[8] != 0 => Some(22),
@@ -640,7 +640,7 @@ impl SyscallState {
             10 | 11 => {
                 let (addr, len) = (a as usize, b as usize);
                 let code = super::guest_memory::NODE
-                    && (super::v8_code_range_reservation::BASE..super::v8_code_range_reservation::BASE + super::v8_code_range_reservation::MAX_RESERVATION).contains(&addr);
+                    && (super::jit_reservation::BASE..super::jit_reservation::BASE + super::jit_reservation::MAX_RESERVATION).contains(&addr);
                 let result = match (nr, code, c) {
                     (11, true, _) => ram.release_code_range(addr, len),
                     // Staging code cannot publish an executable mapping.
@@ -660,7 +660,7 @@ impl SyscallState {
                     Some(14)
                 } else {
                     args = [nr, 0, 0, capacity as u64];
-                    expected = Reply::buffer(Output::Bytes, a as usize, capacity);
+                    expected = PendingReply::buffer(OutputLayout::Bytes, a as usize, capacity);
                     None
                 }
             }
@@ -761,11 +761,11 @@ impl SyscallState {
                             if nr == READLINK {
                                 let capacity = option.min(LIMIT as u64) as usize;
                                 args[3] = capacity as u64;
-                                expected = Reply::buffer(Output::Bytes, c as usize, capacity);
+                                expected = PendingReply::buffer(OutputLayout::Bytes, c as usize, capacity);
                             } else if nr == NEWFSTATAT {
                                 args[2] = u64::from(threads);
                                 args[3] = option;
-                                expected = Reply::buffer(if extended { Output::Statx } else { Output::Fixed }, c as usize, STAT_BYTES);
+                                expected = PendingReply::buffer(if extended { OutputLayout::Statx } else { OutputLayout::Fixed }, c as usize, STAT_BYTES);
                             }
                             None
                         }
@@ -802,7 +802,7 @@ impl SyscallState {
                             size += bytes - 8;
                         }
                     }
-                    expected = Reply::Select {
+                    expected = PendingReply::Select {
                         ptr,
                         requested: sets, bytes,
                     };
@@ -842,7 +842,7 @@ impl SyscallState {
                         // revents is output-only. Never forward its previous contents.
                         ram.read(a as usize + i * POLLFD_BYTES, &mut entry[..6]);
                     }
-                    expected = Reply::Poll {
+                    expected = PendingReply::Poll {
                         mask,
                         dst: a as usize,
                         count: b as usize,
@@ -861,7 +861,7 @@ impl SyscallState {
                     packet[HEADER..HEADER + 4].copy_from_slice(&n);
                     size += 4;
                     let capacity = (u32::from_ne_bytes(n) as usize).min(4);
-                    expected = Reply::buffer(Output::Fixed, ptr, capacity);
+                    expected = PendingReply::buffer(OutputLayout::Fixed, ptr, capacity);
                     None
                 }
             }
@@ -922,9 +922,9 @@ impl SyscallState {
                         };
                         args = [op, a, flags, capacity as u64];
                         expected = match nr {
-                            RECVMSG => Reply::StreamMessage { header: b as usize, dst, capacity, control },
-                            READV => Reply::buffer(Output::Bytes, dst, capacity),
-                            _ => { size += capacity; Reply::buffer(Output::WriteCount, 0, capacity) }
+                            RECVMSG => PendingReply::StreamMessage { header: b as usize, dst, capacity, control },
+                            READV => PendingReply::buffer(OutputLayout::Bytes, dst, capacity),
+                            _ => { size += capacity; PendingReply::buffer(OutputLayout::WriteCount, 0, capacity) }
                         };
                         None
                     }
@@ -951,7 +951,7 @@ impl SyscallState {
                         u64::from(c as u32),
                         super::shim_local_syscalls::poll_deadline(timeout, now_ms),
                     ];
-                    expected = Reply::buffer(Output::EpollEvents, b as usize, capacity);
+                    expected = PendingReply::buffer(OutputLayout::EpollEvents, b as usize, capacity);
                     None
                 }
             }
@@ -970,7 +970,7 @@ impl SyscallState {
                     if !ram.user_range(b as usize, capacity, true) {
                         Some(14)
                     } else {
-                        expected = Reply::Address {
+                        expected = PendingReply::Address {
                             dst: b as usize,
                             len: c as usize,
                             capacity,
@@ -992,19 +992,19 @@ impl SyscallState {
                         _ => 0,
                     };
                     if nr == CONNECT {
-                        expected = Reply::Connect;
+                        expected = PendingReply::Connect;
                         args[2] = crate::cpu_tables_and_registers::random_word()?;
                     }
                     args[3] = count as u64; // never forward a guest address
                     let read = matches!(nr, READ | PREAD | GETDENTS64);
                     if read || matches!(nr, WRITE | PWRITE) {
-                        let layout = if read { Output::Bytes } else { Output::WriteCount };
+                        let layout = if read { OutputLayout::Bytes } else { OutputLayout::WriteCount };
                         let next = if c > LIMIT as u64 && matches!(gpr[0], READ | WRITE | PREAD | PWRITE) {
                             let offset = matches!(nr, PREAD | PWRITE).then_some(gpr[9]);
                             if offset.is_none() { args[2] = ASK_FILE_CONTINUATION; }
-                            Some(Continuation { fd: Fd(a), offset, total: c.min(0x7ffff000) as usize, done: 0 })
+                            Some(TransferProgress { fd: Fd(a), offset, total: c.min(0x7ffff000) as usize, done: 0 })
                         } else { None };
-                        expected = Reply::Buffer { layout, addr: b as usize, capacity: count, next };
+                        expected = PendingReply::Buffer { layout, addr: b as usize, capacity: count, next };
                     }
                     if !read && count != 0 {
                         ram.read(b as usize, &mut packet[HEADER..HEADER + count]);
@@ -1040,7 +1040,7 @@ mod tests {
         let mut packet = [0; 8 + SCRIPT_BYTES + 1];
         packet[8..13].copy_from_slice(b"#!/sh");
         for (ret, size, expected) in [(5i64, 4, -5i64), (257, 257, -5), (-2, 0, -2), (-2, 1, -5), (5, 5, 59)] {
-            process.pending = Some(Reply::Script { rip: 123, path, len: 4 });
+            process.pending = Some(PendingReply::Script { rip: 123, path, len: 4 });
             packet[..8].copy_from_slice(&ret.to_le_bytes());
             let mut result = 0;
             assert!(process.complete(&RAM, &mut result, ReceiveResult::Message(8 + size), &packet));
@@ -1068,11 +1068,11 @@ mod tests {
 
     #[test]
     fn cloned_threads_keep_the_process_file_table() {
-        for primary in 0..super::super::guest_memory_layout::THREAD_SLOTS {
-            let parent = SyscallState::new(primary);
+        for parent_table in 0..super::super::guest_memory_layout::BASE_THREAD_CAPACITY {
+            let parent = SyscallState::new(parent_table);
             let child = parent.child(1);
             assert_eq!(child.endpoint_index(), 1);
-            assert_eq!(child.child(2).file_table, primary);
+            assert_eq!(child.child(2).file_table, parent_table);
         }
     }
 
@@ -1098,10 +1098,10 @@ mod tests {
 
     #[test]
     fn stream_clock_follows_the_request_even_after_dup() {
-        static BANK: EndpointBank = EndpointBank::new();
-        let mut process = SyscallState::with_endpoint_bank(0, &BANK);
+        static BANK: RpcEndpointTable = RpcEndpointTable::new();
+        let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
         assert!(!process.needs_clock());
-        let reply = Reply::buffer(Output::Bytes, 0, 1);
+        let reply = PendingReply::buffer(OutputLayout::Bytes, 0, 1);
         assert_eq!(process.publish([READ, 97, 0, 1], &mut [0; HEADER], reply), Some(true));
         assert!(process.needs_clock());
         let mut result = 0;
@@ -1112,10 +1112,10 @@ mod tests {
     #[test]
     fn pending_syscall_waits_only_for_an_empty_endpoint_index() {
         let mut process = SyscallState {
-            endpoint_bank: &PRIMARY_ENDPOINTS,
+            rpc_endpoints: &APPLICATION_ENDPOINTS,
             endpoint_index: 0,
             file_table: 0,
-            pending: Some(Reply::Scalar),
+            pending: Some(PendingReply::Scalar),
         };
         let mut result = 17;
         assert!(!process.complete(&RAM, &mut result, ReceiveResult::Empty, &[]));
@@ -1129,21 +1129,21 @@ mod tests {
 
     #[test]
     fn syscall_reply_must_match_the_pending_operation() {
-        let read = Reply::buffer(Output::Bytes, 0, 4);
-        let chunk = |offset| Reply::Buffer {
-            layout: Output::WriteCount, addr: 0, capacity: LIMIT,
-            next: Some(Continuation { fd: Fd(16), offset, total: LIMIT * 2, done: LIMIT }),
+        let read = PendingReply::buffer(OutputLayout::Bytes, 0, 4);
+        let chunk = |offset| PendingReply::Buffer {
+            layout: OutputLayout::WriteCount, addr: 0, capacity: LIMIT,
+            next: Some(TransferProgress { fd: Fd(16), offset, total: LIMIT * 2, done: LIMIT }),
         };
         for (expected, ret, bytes, want) in [
-            (Reply::buffer(Output::Fixed, 0, 4), 1, 4, -5),
-            (Reply::buffer(Output::Fixed, 0, 4), 0, 3, -5),
-            (Reply::buffer(Output::EpollEvents, 0, 2), 1, 1, -5),
-            (Reply::buffer(Output::WriteCount, 0, 2), 1, 1, -5),
+            (PendingReply::buffer(OutputLayout::Fixed, 0, 4), 1, 4, -5),
+            (PendingReply::buffer(OutputLayout::Fixed, 0, 4), 0, 3, -5),
+            (PendingReply::buffer(OutputLayout::EpollEvents, 0, 2), 1, 1, -5),
+            (PendingReply::buffer(OutputLayout::WriteCount, 0, 2), 1, 1, -5),
             (chunk(None), -9, 0, LIMIT as i64),
             (chunk(None), -9, 1, -5),
             (chunk(None), FULL_FILE_CHUNK, 0, (2 * LIMIT) as i64),
             (chunk(Some(0)), FULL_FILE_CHUNK, 0, -5),
-            (Reply::buffer(Output::WriteCount, 0, LIMIT), FULL_FILE_CHUNK, 0, -5),
+            (PendingReply::buffer(OutputLayout::WriteCount, 0, LIMIT), FULL_FILE_CHUNK, 0, -5),
             (read, 500i64, 0, -5),
             (read, 1, 0, -5),
             (read, 1, 2, -5),
@@ -1153,22 +1153,22 @@ mod tests {
             (read, -9, 1, -5),
             (read, -4096, 0, -5),
             (
-                Reply::buffer(Output::Bytes, usize::MAX, 0),
+                PendingReply::buffer(OutputLayout::Bytes, usize::MAX, 0),
                 1,
                 0,
                 -5,
             ),
-            (Reply::Scalar, 16, 0, 16),
-            (Reply::Scalar, 0, 7, -5),
-            (Reply::Scalar, 1, 8, -5),
-            (Reply::Scalar, 0, 8, -5), // an open returns only a scalar fd
-            (Reply::Scalar, 3, 0, 3),
-            (Reply::Scalar, 1, 1, -5),
-            (Reply::buffer(Output::WriteCount, 0, 2), 2, 0, 2),
-            (Reply::buffer(Output::WriteCount, 0, 2), 3, 0, -5),
+            (PendingReply::Scalar, 16, 0, 16),
+            (PendingReply::Scalar, 0, 7, -5),
+            (PendingReply::Scalar, 1, 8, -5),
+            (PendingReply::Scalar, 0, 8, -5), // an open returns only a scalar fd
+            (PendingReply::Scalar, 3, 0, 3),
+            (PendingReply::Scalar, 1, 1, -5),
+            (PendingReply::buffer(OutputLayout::WriteCount, 0, 2), 2, 0, 2),
+            (PendingReply::buffer(OutputLayout::WriteCount, 0, 2), 3, 0, -5),
         ] {
             let mut process = SyscallState {
-                endpoint_bank: &PRIMARY_ENDPOINTS,
+                rpc_endpoints: &APPLICATION_ENDPOINTS,
                 endpoint_index: 0,
                 file_table: 0,
                 pending: Some(expected),
@@ -1186,14 +1186,14 @@ mod tests {
     fn select_copies_high_words_and_masks_padding_before_publish() {
         use super::super::guest_memory_layout::{RpcDirection, RpcEndpoint, ComponentKind};
         use super::super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP};
-        static BANK: EndpointBank = EndpointBank::new();
+        static BANK: RpcEndpointTable = RpcEndpointTable::new();
         static HIGH: LinuxPages = LinuxPages::new();
         static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
         ExtendedPageTable::new().init(&MAPPED, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
         let endpoint = BANK.socket_endpoint(0).unwrap();
         let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
-        let mut process = SyscallState::with_endpoint_bank(0, &BANK);
+        let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
         let mut regs = [0; 15];
         regs[0] = SELECT;
         regs[5] = 1025;
@@ -1233,14 +1233,14 @@ mod tests {
     fn readlink_keeps_the_destination_private_and_bounds_the_reply() {
         use super::super::guest_memory_layout::{RpcDirection, RpcEndpoint, ComponentKind};
         use super::super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP};
-        static BANK: EndpointBank = EndpointBank::new();
+        static BANK: RpcEndpointTable = RpcEndpointTable::new();
         static HIGH: LinuxPages = LinuxPages::new();
         static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
         ExtendedPageTable::new().init(&MAPPED, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
         let endpoint = BANK.socket_endpoint(0).unwrap();
         let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
-        let mut process = SyscallState::with_endpoint_bank(0, &BANK);
+        let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
         let path = b"/proc/self/cwd";
         assert!(MAPPED.write(base, b"/proc/self/cwd\0"));
         let dst = base + 128;
@@ -1269,7 +1269,7 @@ mod tests {
     fn io_preserves_send_flags_and_advances_only_acknowledged_bytes() {
         use super::super::guest_memory_layout::{RpcDirection, RpcEndpoint, ComponentKind};
         use super::super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP};
-        static BANK: EndpointBank = EndpointBank::new();
+        static BANK: RpcEndpointTable = RpcEndpointTable::new();
         static HIGH: LinuxPages = LinuxPages::new();
         static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
         ExtendedPageTable::new().init(&MAPPED, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
@@ -1311,7 +1311,7 @@ mod tests {
         let data = [0x5au8; LIMIT + 7];
         assert!(MAPPED.write(base, &data));
         for flags in [MSG_DONTWAIT, MSG_DONTWAIT | MSG_NOSIGNAL] {
-            let mut process = SyscallState::with_endpoint_bank(0, &BANK);
+            let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
             let mut regs = [0; 15];
             regs[0] = SENDTO;
             regs[5] = 32;
@@ -1330,7 +1330,7 @@ mod tests {
             assert_eq!(result as i64, -11);
         }
         for (final_reply, expected) in [(7i64, LIMIT + 7), (3, LIMIT + 3), (-28, LIMIT)] {
-            let mut process = SyscallState::with_endpoint_bank(0, &BANK);
+            let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
             let mut regs = [0; 15];
             regs[0] = PWRITE;
             regs[5] = 16;
@@ -1351,7 +1351,7 @@ mod tests {
         }
         for op in [READ, WRITE] {
             for regular in [false, true] {
-                let mut process = SyscallState::with_endpoint_bank(0, &BANK);
+                let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
                 let mut regs = [0; 15];
                 regs[0] = op;
                 regs[5] = 16;
@@ -1378,12 +1378,12 @@ mod tests {
                 assert_eq!(result as usize, if regular { LIMIT + 7 } else { LIMIT });
             }
         }
-        let mut mapped = SyscallState::with_endpoint_bank(0, &BANK);
-        mapped.pending = Some(Reply::Mapped(0));
+        let mut mapped = SyscallState::with_rpc_endpoints(0, &BANK);
+        mapped.pending = Some(PendingReply::Mapped(0));
         assert!(!mapped.waiting_for_service());
         for (ret, bytes, want) in [(7i64, 7, (LIMIT + 7) as i64), (2, 2, (LIMIT + 2) as i64),
             (0, 0, LIMIT as i64), (-5, 0, LIMIT as i64), (7, 6, -5)] {
-            let mut process = SyscallState::with_endpoint_bank(0, &BANK);
+            let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
             assert!(MAPPED.write(base, &[0; LIMIT + 8]));
             let mut regs = [0; 15];
             regs[0] = PREAD;
@@ -1419,7 +1419,7 @@ mod tests {
             let mut process = SyscallState::new(0);
             let mut requested = [[0; FD_SET_BYTES]; 2];
             requested[0][..16].copy_from_slice(&wanted.to_le_bytes());
-            process.pending = Some(Reply::Select { ptr: [0; 3], requested, bytes: 16 });
+            process.pending = Some(PendingReply::Select { ptr: [0; 3], requested, bytes: 16 });
             let mut packet = [0u8; 40];
             packet[..8].copy_from_slice(&count.to_le_bytes());
             packet[8..24].copy_from_slice(&returned.to_le_bytes());
@@ -1688,7 +1688,7 @@ mod tests {
             .init(&MAPPED, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM)
             .unwrap();
         let dst = STACK_TOP - 4096;
-        let endpoint = PRIMARY_ENDPOINTS.socket_endpoint(0).unwrap();
+        let endpoint = APPLICATION_ENDPOINTS.socket_endpoint(0).unwrap();
         let service = RpcEndpoint {
             outbound: RpcDirection::SocketReturn,
             own: endpoint.peer,
@@ -2079,7 +2079,7 @@ mod tests {
         }
         let mask_addr = dst + 16;
         assert!(MAPPED.write(mask_addr, &1u64.to_ne_bytes()));
-        assert!(MAPPED.write(MAPPED.signal_mask_slot(1), &2u64.to_ne_bytes()));
+        assert!(MAPPED.write(MAPPED.signal_mask_address(1), &2u64.to_ne_bytes()));
         for (addr, size, errno) in [(mask_addr, 7, 22), (usize::MAX, 8, 14), (mask_addr, 8, 22)] {
             let mut regs = [0; 15];
             regs[0] = PPOLL;
@@ -2141,7 +2141,7 @@ mod tests {
             if nr == 271 {
                 let mask = 0x85807u64.to_ne_bytes();
                 assert!(MAPPED.write(dst + 16, &mask));
-                assert!(MAPPED.write(MAPPED.signal_mask_slot(0), &mask));
+                assert!(MAPPED.write(MAPPED.signal_mask_address(0), &mask));
                 regs[5] = dst as u64; regs[4] = 1; regs[9] = (dst + 16) as u64; regs[7] = 8;
             }
             if nr == 53 {

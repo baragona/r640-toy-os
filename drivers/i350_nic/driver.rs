@@ -12,7 +12,7 @@ use core::{
 };
 
 use toy_abi::nic_driver_calls;
-pub(crate) use nic_driver_calls::SLOTS;
+pub(crate) use nic_driver_calls::DESCRIPTOR_COUNT;
 use nic_driver_calls::{RX_TAIL, TX_TAIL};
 fn call(op: u32) -> u64 {
     let r = core::arch::x86_64::__cpuid_count(nic_driver_calls::LEAF, op);
@@ -29,7 +29,7 @@ pub(super) fn run() -> ! {
     let mut link = crate::shared_memory_mappings::SharedMappings::first();
     let mut scratch = [0u8; BUFFER + 6];
 
-    for descriptor_index in 0..SLOTS {
+    for descriptor_index in 0..DESCRIPTOR_COUNT {
         RX.0[descriptor_index].prepare_rx(&RECEIVED.0[descriptor_index]);
         TX.0[descriptor_index]
             .buffer
@@ -52,7 +52,7 @@ pub(super) fn run() -> ! {
                         .store(TX_DATA_EOP_FCS_REPORT | packet.len() as u32, Relaxed);
                     t.upper.store((packet.len() as u32) << 14, Relaxed);
                     fence(Ordering::SeqCst);
-                    ti = (ti + 1) % SLOTS;
+                    ti = (ti + 1) % DESCRIPTOR_COUNT;
                     call(TX_TAIL + ti as u32);
                 }
             }
@@ -77,6 +77,6 @@ pub(super) fn run() -> ! {
         r.prepare_rx(&RECEIVED.0[ri]);
         fence(Ordering::SeqCst);
         call(RX_TAIL + ri as u32);
-        ri = (ri + 1) % SLOTS;
+        ri = (ri + 1) % DESCRIPTOR_COUNT;
     }
 }

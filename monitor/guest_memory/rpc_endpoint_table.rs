@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#![forbid(unsafe_code)]
+use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use crate::{guest_memory_layout::{self, ComponentKind, RpcDirection, RpcPage, RPC_ENDPOINT_COUNT},
+    monitor_lock::MonitorLock};
+use super::{CLOCK, CommandLine, StreamEndpoints, timed_endpoints};
+
+/// A point-to-point Ethernet grant. Each service writes its transmit page and
+/// reads the other end's transmit page. Neither end receives a physical NIC.
+pub struct EthernetPair(pub(super) [RpcPage; 2], pub(super) guest_memory_layout::shared_region::RegionControl, pub(super) [StreamEndpoints; 2]);
+impl EthernetPair {
+    pub const fn new() -> Self { Self([const { RpcPage::empty() }; 2], guest_memory_layout::shared_region::RegionControl::pair(), [const { StreamEndpoints::empty() }; 2]) }
+}
+#[derive(Clone, Copy)]
+pub enum EthernetEnd { First, Second }
+const COMMAND_COUNT: usize = if guest_memory_layout::PEER_FORK { guest_memory_layout::BANK_FORK_VMS } else { 0 };
+pub struct RpcEndpointTable {
+    pub(crate) fork_vm_commands: [MonitorLock<CommandLine>; COMMAND_COUNT],
+    // Published once by the owning service before any client starts.
+    pub(super) file_data: MonitorLock<Option<&'static [AtomicU8]>>,
+    ethernet: Option<(&'static EthernetPair, EthernetEnd)>,
+    loopback: Option<&'static EthernetPair>,
+    upstream_link: Option<&'static EthernetPair>,
+    pub(super) pages: [RpcPage; RPC_ENDPOINT_COUNT],
+    timed_endpoints: timed_endpoints::TimedEndpoints<{ timed_endpoints::words(guest_memory_layout::SOCKET_ENDPOINTS) }>,
+}
+static DEPLOYMENT_ETHERNET: EthernetPair = EthernetPair::new();
+pub(crate) static PEER_ENDPOINTS: RpcEndpointTable = RpcEndpointTable::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::Second);
+static UPSTREAM_LINK: EthernetPair = EthernetPair::new();
+pub(crate) static UPSTREAM_ENDPOINTS: RpcEndpointTable = RpcEndpointTable::with_ethernet(&UPSTREAM_LINK, EthernetEnd::Second);
+static LOOPBACK_LINK: EthernetPair = EthernetPair::new();
+pub(crate) static COMPANION_ENDPOINTS: RpcEndpointTable = if guest_memory_layout::LOOPBACK_SERVICE {
+    RpcEndpointTable::with_ethernet(&LOOPBACK_LINK, EthernetEnd::Second)
+} else { RpcEndpointTable::with_ethernet(&UPSTREAM_LINK, EthernetEnd::First) };
+pub(crate) const PROCESS_ENDPOINT_TABLES: &[&RpcEndpointTable] = if guest_memory_layout::COMPANION_SERVICE {
+    &[&UPSTREAM_ENDPOINTS, &COMPANION_ENDPOINTS]
+} else if guest_memory_layout::UPSTREAM_SERVICE { &[&UPSTREAM_ENDPOINTS] } else { &[] };
+const _: () = assert!(PROCESS_ENDPOINT_TABLES.len() == guest_memory_layout::PROCESS_LAYOUTS.len());
+
+pub(crate) static APPLICATION_ENDPOINTS: RpcEndpointTable = if guest_memory_layout::UPSTREAM_SERVICE && !guest_memory_layout::PAIR_COPY {
+    RpcEndpointTable {
+        loopback: if guest_memory_layout::LOOPBACK_SERVICE { Some(&LOOPBACK_LINK) } else { None },
+        ..RpcEndpointTable::with_streams(&DEPLOYMENT_ETHERNET, &UPSTREAM_LINK)
+    }
+} else if guest_memory_layout::PRIVATE_ETHERNET {
+    RpcEndpointTable::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::First)
+} else { RpcEndpointTable::new() };
+
+impl RpcEndpointTable {
+    // Select stack and storage budgets from the same service identity.
+    // A replica runs the primary image with fresh backing of its own.
+    pub(crate) fn storage_budget(&self) -> (Option<&'static str>, Option<&'static str>) {
+        if core::ptr::eq(self, &PEER_ENDPOINTS) {
+            (option_env!("PEER_TMPFS_PATH"), option_env!("PEER_TMPFS_MIB"))
+        } else if core::ptr::eq(self, &APPLICATION_ENDPOINTS)
+            || guest_memory_layout::PAIR_COPY && core::ptr::eq(self, &COMPANION_ENDPOINTS) {
+            (option_env!("WORKLOAD_TMPFS_PATH"), option_env!("WORKLOAD_TMPFS_MIB"))
+        } else if guest_memory_layout::LOOPBACK_SERVICE && core::ptr::eq(self, &COMPANION_ENDPOINTS) {
+            (option_env!("LOOPBACK_TMPFS_PATH"), option_env!("LOOPBACK_TMPFS_MIB"))
+        } else { (None, None) }
+    }
+
+    pub const fn new() -> Self {
+        Self {
+            fork_vm_commands: [const { MonitorLock::new(CommandLine::new()) }; COMMAND_COUNT],
+            file_data: MonitorLock::new(None),
+            ethernet: None, loopback: None, upstream_link: None,
+            pages: [const { RpcPage::empty() }; RPC_ENDPOINT_COUNT],
+            timed_endpoints: timed_endpoints::TimedEndpoints::new(),
+        }
+    }
+
+    pub const fn with_ethernet(pair: &'static EthernetPair, end: EthernetEnd) -> Self {
+        Self { ethernet: Some((pair, end)), ..Self::new() }
+    }
+
+    // Only the client receives two grants. Both servers use their ordinary
+    // Tx/Rx pages, and neither can map the other server's connection.
+    pub const fn with_streams(first: &'static EthernetPair, second: &'static EthernetPair) -> Self {
+        Self { upstream_link: Some(second), ..Self::with_ethernet(first, EthernetEnd::First) }
+    }
+
+    pub(super) fn process_layout(&self) -> Option<&'static guest_memory_layout::ProcessLayout> {
+        let index = PROCESS_ENDPOINT_TABLES.iter().position(|&endpoints| core::ptr::eq(self, endpoints))?;
+        guest_memory_layout::PROCESS_LAYOUTS.get(index)
+    }
+
+    /// Translate a manager endpoint number only within the receiving container's grant.
+    pub fn local_reply_index(&self, endpoint_index: usize) -> Option<usize> {
+        if let Some(layout) = self.process_layout() {
+            layout.local(endpoint_index)
+        } else if core::ptr::eq(self, &PEER_ENDPOINTS) {
+            endpoint_index.checked_sub(guest_memory_layout::SOCKET_ENDPOINTS)
+                .filter(|&local_index| local_index < guest_memory_layout::PEER_ENDPOINTS)
+        } else if core::ptr::eq(self, &APPLICATION_ENDPOINTS) && endpoint_index < guest_memory_layout::APPLICATION_ENDPOINTS {
+            Some(endpoint_index)
+        } else { None }
+    }
+
+    pub(super) fn grant(&self, grant_index: usize) -> Option<(&'static EthernetPair, EthernetEnd)> {
+        match grant_index {
+            0 => self.ethernet,
+            1 => Some((self.upstream_link?, EthernetEnd::First)),
+            2 => Some((self.loopback?, EthernetEnd::First)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn stream_endpoints(&self, grant: usize, peer: bool) -> Option<&'static StreamEndpoints> {
+        let (pair, end) = self.grant(grant)?;
+        Some(&pair.2[end as usize ^ peer as usize])
+    }
+
+    pub fn close_ethernet(&self) {
+        for grant_index in 0..3 {
+            if let Some((pair, end)) = self.grant(grant_index) {
+                pair.1.depart(end as u32);
+            }
+        }
+    }
+
+    pub(super) fn guest_page(&self, role: ComponentKind, direction: RpcDirection, page_index: usize) -> Option<&RpcPage> {
+        // Private services never use the demo app/web protocol. Only the primary
+        // service can substitute granted streams at these virtual addresses.
+        if role == ComponentKind::Service {
+            let grant = match direction {
+                RpcDirection::Request | RpcDirection::Response => self.loopback,
+                RpcDirection::AuxiliaryRequest | RpcDirection::AuxiliaryResponse => self.upstream_link,
+                _ => None,
+            };
+            if let Some(pair) = grant {
+                if page_index != 0 { return None; }
+                return pair.0.get(matches!(direction, RpcDirection::Response | RpcDirection::AuxiliaryResponse) as usize);
+            }
+        }
+        if let Some((pair, end)) = self.ethernet {
+            if role == ComponentKind::Service && matches!(direction, RpcDirection::Tx | RpcDirection::Rx) {
+                if page_index != 0 { return None; }
+                let transmit = matches!(end, EthernetEnd::Second) as usize;
+                return pair.0.get(transmit ^ matches!(direction, RpcDirection::Rx) as usize);
+            }
+        }
+        self.page(direction, page_index)
+    }
+
+    pub(super) fn page(&self, direction: RpcDirection, page_index: usize) -> Option<&RpcPage> {
+        if page_index >= direction.pages() { return None; }
+        self.pages.get(direction.index() + page_index)
+    }
+
+    pub fn set_clock(&self, endpoint_index: usize, enabled: bool) {
+        if endpoint_index >= guest_memory_layout::SOCKET_ENDPOINTS { return; }
+        self.timed_endpoints.set(endpoint_index, enabled);
+    }
+
+    pub fn advance_clocks(&self, ms: u64) {
+        // Reuse the vDSO sample. No timestamp work on the syscall path.
+        if let Some(endpoint) = self.socket_endpoint(0) {
+            endpoint.socket_control().realtime_ms.store(CLOCK.realtime_ms.load(Relaxed), Relaxed);
+        }
+        self.timed_endpoints.visit(|endpoint_index| {
+            if let Some(endpoint) = self.socket_endpoint(endpoint_index) { endpoint.socket_control().monotonic_ms.fetch_max(ms, Relaxed); }
+        });
+    }
+
+    pub fn read_command(&self, pid: u32, offset: usize, out: &mut [u8]) -> Option<usize> {
+        use guest_memory_layout::{EXEC_GENERATION, fork_vm_endpoint_index};
+        guest_memory_layout::command_index(pid)?;
+        self.fork_vm_commands.iter().enumerate().find_map(|(fork_vm, command_lock)| {
+            let generation = &self.socket_endpoint(fork_vm_endpoint_index(fork_vm))?.socket_control().fork_generation;
+            if generation.load(core::sync::atomic::Ordering::Acquire) != (pid | EXEC_GENERATION) { return None; }
+            command_lock.wait(|cmd| cmd.read(pid, offset, out))
+        })
+    }
+
+    pub fn packages(&self) -> guest_memory_layout::PackageDescriptorPool<'_> {
+        guest_memory_layout::PackageDescriptorPool::replies(&self.pages[RpcDirection::SocketReturn.index()..])
+    }
+
+    pub fn socket_endpoint(&self, endpoint_index: usize) -> Option<guest_memory_layout::RpcEndpoint<'_>> {
+        Some(guest_memory_layout::RpcEndpoint {
+            outbound: RpcDirection::SocketCall,
+            own: self.page(RpcDirection::SocketCall, endpoint_index)?,
+            peer: self.page(RpcDirection::SocketReturn, endpoint_index)?,
+        })
+    }
+}

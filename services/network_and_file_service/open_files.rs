@@ -12,9 +12,9 @@ mod named_pipe;
 mod directory_rename;
 const UNNAMED_FILE_BIT: u64 = 0o20000000;
 const O_TMPFILE: u64 = UNNAMED_FILE_BIT | 0o200000; // Linux also requires O_DIRECTORY.
-const NAMED_PIPES: usize = if crate::shared_memory_mappings::guest_memory_layout::WORKER_VMS == 0 { 0 } else { 2 };
+const NAMED_PIPES: usize = if crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT == 0 { 0 } else { 2 };
 struct WritableStorage {
-    blocks: FileBacking<tmpfs_file_storage::DatabaseStorage<BACKING_BLOCKS>>,
+    blocks: FileBacking<tmpfs_file_storage::TmpfsStorage<BACKING_BLOCKS>>,
     databases: FileBacking<[DatabaseFile; 2]>,
 }
 impl WritableStorage {
@@ -23,7 +23,7 @@ impl WritableStorage {
         { Self { blocks: crate::file_storage_mappings::temporary_blocks(), databases: &crate::file_storage_mappings::DB_FILES } }
         #[cfg(test)]
         { Self {
-            blocks: Box::new(tmpfs_file_storage::DatabaseStorage::empty()),
+            blocks: Box::new(tmpfs_file_storage::TmpfsStorage::empty()),
             databases: Box::new([const { DatabaseFile::new() }; 2]),
         } }
     }
@@ -61,7 +61,7 @@ const AT_EMPTY_PATH: u64 = 0x1000;
 // The Linux shim reports this identity for both effective user and group.
 const TEMP_OWNER: u32 = 65534;
 #[derive(Clone, Copy, PartialEq)]
-enum Node {
+enum FileNode {
     PackageDirectory(usize, usize),
     RuntimeDirectory(usize),
     Temporary(usize),
@@ -121,7 +121,7 @@ fn process_stat(pid: u32, parent: u32, out: &mut [u8; STAT_BYTES]) -> &[u8] {
     &out[..=used]
 }
 
-impl Node {
+impl FileNode {
     fn lookup(path: &[u8]) -> Option<Self> {
         if path == b"/etc/passwd" { return Some(Self::Passwd); }
         if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
@@ -240,15 +240,15 @@ impl Node {
 }
 
 #[derive(Clone, Copy)]
-struct Open {
+struct OpenDescription {
     flock: u8,
     description: u16,
-    node: Node,
+    node: FileNode,
     pos: usize,
     status_flags: u32,
 }
 
-impl Open {
+impl OpenDescription {
     fn status_flags(flags: u64) -> u32 {
         // x86-64 open adds O_LARGEFILE. Creation and descriptor flags are separate.
         const RETAINED: u32 = 3 | 0x400 | 0x800 | 0x10000 | 0x20000; // access, NONBLOCK, DIRECTORY, NOFOLLOW
@@ -278,7 +278,7 @@ const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::shared_memory_mappin
 // Passenger keeps the spawn journey directories open across its worker handshake.
 const HIGH_HANDLES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 32 } else if option_env!("CONTAINER_TMPFS_PATH").is_some() { MOUNTED_FILES } else { 0 };
 pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::descriptor_layout::SOCKET_END..crate::descriptor_layout::SOCKET_END + HIGH_HANDLES as u64;
-const HANDLE_SLOTS: usize = OPEN_FILES + HIGH_HANDLES + FILE_FD as usize; // Low slots are explicit dup targets.
+const HANDLE_COUNT: usize = OPEN_FILES + HIGH_HANDLES + FILE_FD as usize; // Low slots are explicit dup targets.
 // The mounted service shares one pool across processes. More inodes do not
 // require more simultaneous open descriptions.
 const DESCRIPTIONS: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
@@ -302,15 +302,15 @@ enum WorkingDirectory {
 }
 
 pub struct OpenFiles {
-    packages: Option<crate::shared_memory_mappings::guest_memory_layout::PackageSlots<'static>>,
+    packages: Option<crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool<'static>>,
     image: ImageDirectory,
     // Unlink hides a lower-layer name for this mount's lifetime. Existing
     // descriptors still refer to the original, immutable image index.
     whiteouts: [usize; TEMP_FILES],
     hidden: usize,
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
-    handles: DescriptorTables<u16, HANDLE_SLOTS>,
-    descriptions: [Option<Open>; DESCRIPTIONS],
+    handles: DescriptorTables<u16, HANDLE_COUNT>,
+    descriptions: [Option<OpenDescription>; DESCRIPTIONS],
     references: [usize; DESCRIPTIONS],
     process: usize,
     pipes: [named_pipe::NamedPipe; NAMED_PIPES],
@@ -369,7 +369,7 @@ impl OpenFiles {
         }, WritableStorage::new())
     }
 
-    pub fn with_packages(packages: crate::shared_memory_mappings::guest_memory_layout::PackageSlots<'static>) -> Self {
+    pub fn with_packages(packages: crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool<'static>) -> Self {
         let mut files = Self::new();
         files.packages = Some(packages);
         files
@@ -388,7 +388,7 @@ impl OpenFiles {
             whiteouts: [0; TEMP_FILES],
             hidden: 0,
             temporary_directories: directories,
-            handles: [[None; HANDLE_SLOTS]; PROCESS_TABLES],
+            handles: [[None; HANDLE_COUNT]; PROCESS_TABLES],
             descriptions: [None; DESCRIPTIONS],
             references: [0; DESCRIPTIONS],
             process: 0,
@@ -473,12 +473,12 @@ impl OpenFiles {
                 return Ok(&root[..path.len()]);
             }
         }
-        match Node::lookup(path) {
-            Some(Node::Root) => Ok(b"/"),
-            Some(Node::TmpDir) => Ok(b"/tmp"),
-            Some(Node::Www) => Ok(b"/www"),
-            Some(Node::AuthDir) => Ok(b"/auth"),
-            Some(Node::Lib) => Ok(b"/lib"),
+        match FileNode::lookup(path) {
+            Some(FileNode::Root) => Ok(b"/"),
+            Some(FileNode::TmpDir) => Ok(b"/tmp"),
+            Some(FileNode::Www) => Ok(b"/www"),
+            Some(FileNode::AuthDir) => Ok(b"/auth"),
+            Some(FileNode::Lib) => Ok(b"/lib"),
             Some(_) => Err(-20), // ENOTDIR
             None => {
                 if let Some(i) = self.image.first_child(path) {
@@ -494,17 +494,17 @@ impl OpenFiles {
     pub fn change_directory_fd(&mut self, fd: u64) -> i64 {
         let node = match self.handle(fd) { Ok(h) => h.node, Err(e) => return e };
         self.directories[self.process] = match node {
-            Node::RuntimeDirectory(i) if self.temporary_directories[i].length == 0 => return -2,
-            Node::RuntimeDirectory(i) => WorkingDirectory::Temporary(i),
-            Node::PackageDirectory(i, len) => {
+            FileNode::RuntimeDirectory(i) if self.temporary_directories[i].length == 0 => return -2,
+            FileNode::RuntimeDirectory(i) => WorkingDirectory::Temporary(i),
+            FileNode::PackageDirectory(i, len) => {
                 let Some(path) = self.image.entry(i).and_then(|(p, _)| p.as_bytes().get(..len)) else { return -2; };
                 WorkingDirectory::Image(path)
             }
-            Node::Root => WorkingDirectory::Image(b"/"),
-            Node::TmpDir => WorkingDirectory::Image(b"/tmp"),
-            Node::Www => WorkingDirectory::Image(b"/www"),
-            Node::Lib => WorkingDirectory::Image(b"/lib"),
-            Node::AuthDir => WorkingDirectory::Image(b"/auth"),
+            FileNode::Root => WorkingDirectory::Image(b"/"),
+            FileNode::TmpDir => WorkingDirectory::Image(b"/tmp"),
+            FileNode::Www => WorkingDirectory::Image(b"/www"),
+            FileNode::Lib => WorkingDirectory::Image(b"/lib"),
+            FileNode::AuthDir => WorkingDirectory::Image(b"/auth"),
             _ => return -20,
         };
         0
@@ -592,7 +592,7 @@ impl OpenFiles {
     fn free_description(&self) -> Option<u16> {
         self.descriptions.iter().position(Option::is_none).map(|i| i as u16)
     }
-    fn install(&mut self, fd: u64, open: Open, flags: u64) {
+    fn install(&mut self, fd: u64, open: OpenDescription, flags: u64) {
         self.references[usize::from(open.description)] = 1;
         self.descriptions[usize::from(open.description)] = Some(open);
         self.handles[self.process][Self::index(fd)] = Some(DescriptorEntry {
@@ -610,7 +610,7 @@ impl OpenFiles {
         if self.references[i] == 0 { self.descriptions[i] = None; }
     }
     fn clear_handles(&mut self, process: usize) {
-        for i in 0..HANDLE_SLOTS {
+        for i in 0..HANDLE_COUNT {
             if let Some(descriptor) = self.handles[process][i].take() {
                 self.release_reference(descriptor.description);
             }
@@ -635,7 +635,7 @@ impl OpenFiles {
     fn reclaim_unlinked(&mut self) {
         for (index, file) in self.temporary.iter_mut().enumerate() {
             if (file.fifo.is_some() || file.len() != 0 && file.name().is_empty()) &&
-                !self.descriptions.iter().flatten().any(|h| h.node == Node::Temporary(index)) {
+                !self.descriptions.iter().flatten().any(|h| h.node == FileNode::Temporary(index)) {
                 if let Some(pipe) = file.fifo {
                     self.pipes[pipe].clear();
                     if file.name().is_empty() { file.fifo = None; }
@@ -653,7 +653,7 @@ impl OpenFiles {
 
     fn fifo_peers(&self, inode: usize) -> [bool; 2] {
         let mut peers = [false; 2];
-        for h in self.descriptions.iter().flatten().filter(|h| h.node == Node::Temporary(inode)) {
+        for h in self.descriptions.iter().flatten().filter(|h| h.node == FileNode::Temporary(inode)) {
             if h.status_flags & 3 != 1 { peers[0] = true; }
             if h.writable() { peers[1] = true; }
         }
@@ -677,9 +677,9 @@ impl OpenFiles {
         0
     }
 
-    fn fifo_handle(&self, fd: u64) -> Option<(Open, usize, usize)> {
+    fn fifo_handle(&self, fd: u64) -> Option<(OpenDescription, usize, usize)> {
         let h = *self.handle(fd).ok()?;
-        let Node::Temporary(inode) = h.node else { return None; };
+        let FileNode::Temporary(inode) = h.node else { return None; };
         Some((h, inode, self.temporary[inode].fifo?))
     }
 
@@ -714,7 +714,7 @@ impl OpenFiles {
 
     fn free_inode(&self) -> Option<usize> {
         self.temporary.iter().enumerate().position(|(i, file)| file.name().is_empty()
-            && !self.descriptions.iter().flatten().any(|h| h.node == Node::Temporary(i)))
+            && !self.descriptions.iter().flatten().any(|h| h.node == FileNode::Temporary(i)))
     }
 
     fn open_unnamed(&mut self, path: &[u8], flags: u64, mode: u32) -> i64 {
@@ -731,9 +731,9 @@ impl OpenFiles {
         let Some(index) = self.free_inode() else { return -28; };
         self.temporary[index] = tmpfs_file_storage::TemporaryFile::empty();
         self.temporary[index].mode = self.creation_mode(mode);
-        self.install(fd, Open {
-            flock: 0, description, node: Node::Temporary(index), pos: 0,
-            status_flags: Open::status_flags(flags) | UNNAMED_FILE_BIT as u32,
+        self.install(fd, OpenDescription {
+            flock: 0, description, node: FileNode::Temporary(index), pos: 0,
+            status_flags: OpenDescription::status_flags(flags) | UNNAMED_FILE_BIT as u32,
         }, flags);
         fd as i64
     }
@@ -784,9 +784,9 @@ impl OpenFiles {
             if access != 1 { opened[0] = opened[0].wrapping_add(1); }
             if access != 0 { opened[1] = opened[1].wrapping_add(1); }
         }
-        self.install(fd, Open {
+        self.install(fd, OpenDescription {
             flock: 0,
-            description, node: Node::Temporary(index), pos, status_flags: Open::status_flags(flags),
+            description, node: FileNode::Temporary(index), pos, status_flags: OpenDescription::status_flags(flags),
         }, flags);
         Some(fd as i64)
     }
@@ -797,8 +797,8 @@ impl OpenFiles {
         let descriptor = self.handles.get(table)?.get(Self::index(fd))?.as_ref()?;
         let open = self.descriptions.get(usize::from(descriptor.description))?.as_ref()?;
         match open.node {
-            Node::Temporary(i) => self.temporary.get(i)?.proc_link(),
-            Node::Null => Some((b"/dev/null", false)),
+            FileNode::Temporary(i) => self.temporary.get(i)?.proc_link(),
+            FileNode::Null => Some((b"/dev/null", false)),
             _ => None,
         }
     }
@@ -809,12 +809,12 @@ impl OpenFiles {
 
     pub fn directory_name(&self, fd: u64) -> Option<&[u8]> {
         let h = self.handle(fd).ok()?;
-        if h.node == Node::Proc { return Some(b"/proc"); }
-        if h.node == Node::ProcFds { return Some(b"/proc/self/fd"); }
-        if let Node::PackageDirectory(i, len) = h.node {
+        if h.node == FileNode::Proc { return Some(b"/proc"); }
+        if h.node == FileNode::ProcFds { return Some(b"/proc/self/fd"); }
+        if let FileNode::PackageDirectory(i, len) = h.node {
             return self.image.entry(i)?.0.as_bytes().get(..len);
         }
-        let Node::RuntimeDirectory(i) = h.node else { return None; };
+        let FileNode::RuntimeDirectory(i) = h.node else { return None; };
         let d = self.temporary_directories.get(i)?;
         (d.length != 0).then_some(&d.name[..d.length])
     }
@@ -825,21 +825,21 @@ impl OpenFiles {
         }
         let mut scratch = [0; 256];
         let normalized = self.package_path(path, &mut scratch).unwrap_or(path);
-        let runtime_dir = self.temporary_directory_index(directory_key(normalized)).map(Node::RuntimeDirectory);
-        let Some(node) = runtime_dir.or_else(|| Node::lookup(path)).or_else(|| self.package_directory(normalized)) else {
+        let runtime_dir = self.temporary_directory_index(directory_key(normalized)).map(FileNode::RuntimeDirectory);
+        let Some(node) = runtime_dir.or_else(|| FileNode::lookup(path)).or_else(|| self.package_directory(normalized)) else {
             return -2;
         };
         self.open_node(node, flags)
     }
     pub fn open_process_stat(&mut self, pid: u32, parent: u32, flags: u64) -> i64 {
-        self.open_node(Node::ProcessStat(pid, parent), flags)
+        self.open_node(FileNode::ProcessStat(pid, parent), flags)
     }
-    fn open_node(&mut self, node: Node, flags: u64) -> i64 {
+    fn open_node(&mut self, node: FileNode, flags: u64) -> i64 {
         // These virtual files cannot become a controlling terminal, so O_NOCTTY is a no-op.
         const O_NOCTTY: u64 = 0x100;
         let key = match node {
-            Node::Host => Some(0),
-            Node::TempHost => Some(1),
+            FileNode::Host => Some(0),
+            FileNode::TempHost => Some(1),
             _ => None,
         };
         if let Some(k) = key {
@@ -856,13 +856,13 @@ impl OpenFiles {
                 _ => (),
             }
             3 | 0xc0 | 0x200 | 0x20000
-        } else if node == Node::Null {
+        } else if node == FileNode::Null {
             3 | 0x40 | 0x200 | 0x400 // O_APPEND has no offset effect on /dev/null.
-        } else if matches!(node, Node::RuntimeDirectory(_)) {
+        } else if matches!(node, FileNode::RuntimeDirectory(_)) {
             0x20000 // O_NOFOLLOW on a directory we created.
         } else if key.is_some() {
             2 | 0xc0
-        } else if node == Node::Pid {
+        } else if node == FileNode::Pid {
             2 | 0x40 | 0x200
         } else {
             0
@@ -873,9 +873,9 @@ impl OpenFiles {
         if flags & 0x10000 != 0 && node.mode() & 0o170000 != 0o040000 {
             return -20;
         }
-        let Some(fd) = self.available_fd(0, matches!(node, Node::RuntimeDirectory(_))) else { return -24; };
+        let Some(fd) = self.available_fd(0, matches!(node, FileNode::RuntimeDirectory(_))) else { return -24; };
         let Some(description) = self.free_description() else { return -24; };
-        if node == Node::Pid && flags & 0x200 != 0 {
+        if node == FileNode::Pid && flags & 0x200 != 0 {
             self.pid_len = 0;
             self.pid.fill(0);
         }
@@ -886,10 +886,10 @@ impl OpenFiles {
             let len = self.db_lengths[k].get_or_insert(0);
             if flags & 0x200 != 0 { *len = 0; }
         }
-        self.install(fd, Open {
+        self.install(fd, OpenDescription {
             flock: 0,
             description, node,
-            status_flags: Open::status_flags(flags),
+            status_flags: OpenDescription::status_flags(flags),
             pos: 0,
         }, flags);
         fd as i64
@@ -929,12 +929,12 @@ impl OpenFiles {
         let index = usize::from(entry.description);
         let Some(handle) = self.descriptions[index] else { return -9; };
         self.release_reference(entry.description);
-        if let Node::Temporary(index) = handle.node {
+        if let FileNode::Temporary(index) = handle.node {
             let file = &mut self.temporary[index];
             Self::release_locks(self.process, &mut file.readers, &mut file.writers);
             self.reclaim_unlinked();
         }
-        if handle.node == Node::Database {
+        if handle.node == FileNode::Database {
             // POSIX record locks are released when this process closes any
             // descriptor referring to the inode.
             self.release_database_locks(self.process);
@@ -944,7 +944,7 @@ impl OpenFiles {
     fn descriptor(&self, fd: u64) -> Option<DescriptorEntry<u16>> {
         self.handles[self.process].get(Self::index(fd)).copied().flatten()
     }
-    fn handle(&self, fd: u64) -> Result<&Open, i64> {
+    fn handle(&self, fd: u64) -> Result<&OpenDescription, i64> {
         let entry = self.descriptor(fd).ok_or(-9)?;
         self.descriptions[usize::from(entry.description)].as_ref().ok_or(-9)
     }
@@ -952,7 +952,7 @@ impl OpenFiles {
     // references inherited across fork. Independent opens can conflict.
     pub fn flock(&mut self, fd: u64, operation: u64) -> (i64, bool) {
         let handle = match self.handle(fd) { Ok(h) => *h, Err(e) => return (e, false) };
-        if !matches!(handle.node, Node::Temporary(_)) { return (-95, false); }
+        if !matches!(handle.node, FileNode::Temporary(_)) { return (-95, false); }
         let requested = match operation & !4 { 1 => 1, 2 => 2, 8 => 0, _ => return (-22, false) };
         if requested == handle.flock { return (0, false); }
         let conflict = requested != 0 && self.descriptions.iter().flatten().any(|h|
@@ -977,7 +977,7 @@ impl OpenFiles {
             let writes = self.fifo_peers(inode)[1];
             return self.pipes[pipe].read(out, writes);
         }
-        if h.node == Node::Urandom {
+        if h.node == FileNode::Urandom {
             let mut done = 0;
             for chunk in out.chunks_mut(8) {
                 let Some(word) = random_word() else {
@@ -1001,18 +1001,18 @@ impl OpenFiles {
             let reads = self.fifo_peers(inode)[0];
             return self.pipes[pipe].write(bytes, reads);
         }
-        if let Node::Temporary(i) = h.node {
+        if let FileNode::Temporary(i) = h.node {
             let pos = if h.status_flags & 0x400 != 0 { self.temporary[i].len() } else { h.pos };
             self.temporary[i].write(&mut self.blocks, pos, bytes)?;
             self.position(h.description, pos + bytes.len());
             return Ok(bytes.len());
         }
-        if h.node == Node::Null {
+        if h.node == FileNode::Null {
             return Ok(bytes.len());
         }
         let k = match h.node {
-            Node::Host => 0,
-            Node::TempHost => 1,
+            FileNode::Host => 0,
+            FileNode::TempHost => 1,
             _ => return Err(-9),
         };
         if !h.writable() {
@@ -1029,7 +1029,7 @@ impl OpenFiles {
     }
     pub fn regular_tmpfs_handle(&self, fd: u64) -> bool {
         self.handle(fd).is_ok_and(|h|
-            matches!(h.node, Node::Temporary(i) if self.temporary[i].fifo.is_none()))
+            matches!(h.node, FileNode::Temporary(i) if self.temporary[i].fifo.is_none()))
     }
     pub fn pread(&mut self, fd: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
         if self.fifo_handle(fd).is_some() { return Err(-29); }
@@ -1042,16 +1042,16 @@ impl OpenFiles {
         if let Some(k) = node.db_index() {
             return Ok(self.databases[k].read(self.db_lengths[k].ok_or(-2)?, offset as usize, out));
         }
-        if let Node::Temporary(i) = node { return Ok(self.temporary[i].read(&self.blocks, offset as usize, out)); }
+        if let FileNode::Temporary(i) = node { return Ok(self.temporary[i].read(&self.blocks, offset as usize, out)); }
         let mut status = [0; STAT_BYTES];
-        let bytes = if let Node::ProcessStat(pid, parent) = node {
+        let bytes = if let FileNode::ProcessStat(pid, parent) = node {
             process_stat(pid, parent, &mut status)
-        } else if matches!(node, Node::Host | Node::TempHost) {
-            let k = usize::from(node == Node::TempHost);
+        } else if matches!(node, FileNode::Host | FileNode::TempHost) {
+            let k = usize::from(node == FileNode::TempHost);
             &self.keys[k][..self.key_lengths[k].ok_or(-2)?]
-        } else if node == Node::Executable {
+        } else if node == FileNode::Executable {
             return Err(-95);
-        } else if node == Node::Pid {
+        } else if node == FileNode::Pid {
             &self.pid[..self.pid_len]
         } else {
             node.contents().ok_or(-21)?
@@ -1067,13 +1067,13 @@ impl OpenFiles {
             if !h.writable() { return Err(-9); }
             return self.databases[k].write(self.db_lengths[k].as_mut().ok_or(-2)?, offset as usize, data);
         }
-        if let Node::Temporary(index) = h.node {
+        if let FileNode::Temporary(index) = h.node {
             if !h.writable() { return Err(-9); }
             if offset > i64::MAX as u64 { return Err(-22); }
             self.temporary[index].write(&mut self.blocks, offset as usize, data)?;
             return Ok(data.len());
         }
-        if h.node != Node::Pid || !h.writable() {
+        if h.node != FileNode::Pid || !h.writable() {
             return Err(-9);
         }
         let start = offset as usize;
@@ -1090,13 +1090,13 @@ impl OpenFiles {
         if matches!(name, b"" | b"." | b"..") { return Err(-22); }
         if !self.temporary_parent_exists(path) { return Err(-2); }
         mount_for_child(path).ok_or(-2i64)?;
-        if Node::lookup(path).is_some() || self.temporary_index(path).is_some()
+        if FileNode::lookup(path).is_some() || self.temporary_index(path).is_some()
             || self.temporary_directory_index(path).is_some() { return Err(-98); }
         Ok(self.creation_mode(0o777))
     }
     pub fn fchmod(&mut self, fd: u64, mode: u32) -> i64 {
         match self.handle(fd).map(|h| h.node) {
-            Ok(Node::Temporary(i)) => { self.temporary[i].mode = mode & 0o777; 0 }
+            Ok(FileNode::Temporary(i)) => { self.temporary[i].mode = mode & 0o777; 0 }
             Ok(_) => -30,
             Err(e) => e,
         }
@@ -1108,7 +1108,7 @@ impl OpenFiles {
     }
     pub fn fchown(&mut self, fd: u64, uid: u32, gid: u32) -> i64 {
         match self.handle(fd).map(|h| h.node) {
-            Ok(Node::Temporary(_) | Node::RuntimeDirectory(_)) => Self::retain_owner(uid, gid),
+            Ok(FileNode::Temporary(_) | FileNode::RuntimeDirectory(_)) => Self::retain_owner(uid, gid),
             Ok(_) => -30,
             Err(errno) => errno,
         }
@@ -1130,7 +1130,7 @@ impl OpenFiles {
     }
     pub fn mkdir(&mut self, path: &[u8], mode: u32) -> i64 {
         let path = directory_key(path);
-        if Node::lookup(path).is_some() || self.image.first_child(path).is_some() { return -17; }
+        if FileNode::lookup(path).is_some() || self.image.first_child(path).is_some() { return -17; }
         if Some(path) == extra_mount() { return -17; }
         let Some(root) = mount_for_child(path) else { return -30; };
         let name = &path[root.len()+1..];
@@ -1141,7 +1141,7 @@ impl OpenFiles {
             return -17;
         }
         let Some(directory_index) = self.temporary_directories.iter().enumerate().position(|(i, d)| d.length == 0
-            && !self.descriptions.iter().flatten().any(|h| h.node == Node::RuntimeDirectory(i))) else { return -28; };
+            && !self.descriptions.iter().flatten().any(|h| h.node == FileNode::RuntimeDirectory(i))) else { return -28; };
         let mode = self.creation_mode(mode);
         let d = &mut self.temporary_directories[directory_index];
         let Some(dst) = d.name.get_mut(..path.len()) else { return -36; };
@@ -1182,7 +1182,7 @@ impl OpenFiles {
         // A packaged executable is a regular file even when several names
         // refer to the same bytes. CPython checks this while resolving argv[0].
         if self.temporary_index(path).is_some() || self.temporary_directory_index(path).is_some()
-            || path == b"/python" || Node::lookup(path).is_some()
+            || path == b"/python" || FileNode::lookup(path).is_some()
             || self.package_open(u64::from(AT_FDCWD), path, 0).is_some()
             || self.package_directory(path).is_some() {
             -22
@@ -1211,9 +1211,9 @@ impl OpenFiles {
         let db_range = start >= LOCK_BASE && end <= LOCK_END;
         let db_byte = |pos: i64| (pos.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
         let (read, write, range): (&mut [LockOwners], &mut [LockOwners], _) = match h.node {
-            Node::Database if db_range || kind == 2 =>
+            FileNode::Database if db_range || kind == 2 =>
                 (&mut self.db_readers, &mut self.db_writers, db_byte(start)..db_byte(end)),
-            Node::Temporary(index) => {
+            FileNode::Temporary(index) => {
                 let file = &mut self.temporary[index];
                 if file.fifo.is_some() { return -22; }
                 if !query && kind == 1 && !h.writable() { return -9; }
@@ -1242,8 +1242,8 @@ impl OpenFiles {
                 if !query { return -11; }
                 lock[..2].copy_from_slice(&i16::from(writer.is_some()).to_ne_bytes());
                 let (offset, length): (i64, i64) = match h.node {
-                    Node::Temporary(_) if i < WAL_LOCKS => (WAL + i as i64, 1),
-                    Node::Temporary(_) => (LOCK_BASE + (i - WAL_LOCKS) as i64, if i == WAL_LOCKS + 2 { 510 } else { 1 }),
+                    FileNode::Temporary(_) if i < WAL_LOCKS => (WAL + i as i64, 1),
+                    FileNode::Temporary(_) => (LOCK_BASE + (i - WAL_LOCKS) as i64, if i == WAL_LOCKS + 2 { 510 } else { 1 }),
                     _ => (LOCK_BASE + i as i64, 1),
                 };
                 lock[8..16].copy_from_slice(&offset.to_ne_bytes());
@@ -1261,17 +1261,17 @@ impl OpenFiles {
     }
     pub fn sync(&mut self, fd: u64) -> i64 {
         match self.handle(fd).map(|h| h.node) {
-            Ok(Node::Root | Node::TmpDir | Node::RuntimeDirectory(_)) => 0,
+            Ok(FileNode::Root | FileNode::TmpDir | FileNode::RuntimeDirectory(_)) => 0,
             Ok(node) if node.db_index().is_some() => 0,
             // Regular tmpfs writes have already reached the mount's backing memory.
-            Ok(Node::Temporary(i)) if self.temporary[i].fifo.is_none() => 0,
+            Ok(FileNode::Temporary(i)) if self.temporary[i].fifo.is_none() => 0,
             Ok(_) => -22,
             Err(e) => e,
         }
     }
     #[cfg(linux_diagnostic)]
     pub fn journaled_overwrite(&mut self, fd: u64, offset: u64, data: &[u8]) -> bool {
-        if !self.handle(fd).is_ok_and(|h| h.node == Node::Database) { return false; }
+        if !self.handle(fd).is_ok_and(|h| h.node == FileNode::Database) { return false; }
         let Some(len) = self.db_lengths[0] else { return false };
         let Some(journal) = self.db_lengths[1] else { return false };
         let mut magic = [0; 8];
@@ -1316,7 +1316,7 @@ impl OpenFiles {
         if offset < 0 || length <= 0 { return -22; }
         let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
         if !h.writable() { return -9; }
-        let Node::Temporary(i) = h.node else { return -95; };
+        let FileNode::Temporary(i) = h.node else { return -95; };
         if self.temporary[i].fifo.is_some() { return -29; }
         self.temporary[i].allocate(&mut self.blocks, offset as usize, length as usize).err().unwrap_or(0)
     }
@@ -1326,7 +1326,7 @@ impl OpenFiles {
     }
     pub fn map_file(&mut self, endpoint_index: usize, fd: u64, len: usize, prot: u64, pinned: impl Fn(usize) -> bool) -> i64 {
         let handle = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
-        let Node::Temporary(index) = handle.node else { return -19 };
+        let FileNode::Temporary(index) = handle.node else { return -19 };
         if prot == crate::shared_memory_mappings::guest_memory_layout::PRIVATE_SNAPSHOT {
             if !matches!(handle.status_flags & 3, 0 | 2) { return -13; }
             return self.temporary[index].snapshot(&mut self.blocks, endpoint_index, len, pinned).map_or_else(|e| e, |i| i as i64);
@@ -1336,7 +1336,7 @@ impl OpenFiles {
     }
     pub fn truncate(&mut self, fd: u64, len: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
-        if let Node::Temporary(index) = h.node {
+        if let FileNode::Temporary(index) = h.node {
             if !h.writable() { return -9; }
             if self.temporary[index].fifo.is_some() || (len as i64) < 0 { return -22; }
             return self.temporary[index].resize(&mut self.blocks, len as usize).err().unwrap_or(0);
@@ -1468,7 +1468,7 @@ impl OpenFiles {
                 return 0;
             }
         }
-        let Some(node) = Node::lookup(path) else { return -2 };
+        let Some(node) = FileNode::lookup(path) else { return -2 };
         let Some(k) = node.db_index() else { return -30 };
         if self.descriptions.iter().flatten().any(|h| h.node == node) { return -16; }
         if self.db_lengths[k].take().is_some() { 0 } else { -2 }
@@ -1477,9 +1477,9 @@ impl OpenFiles {
         let Ok(times) = <&[u8; 32]>::try_from(times) else { return -22 };
         let node = if let Some(path) = path {
             if let Some(i) = self.temporary_directory_index(path) {
-                Node::RuntimeDirectory(i)
+                FileNode::RuntimeDirectory(i)
             } else if let Some(i) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)) {
-                Node::Temporary(i)
+                FileNode::Temporary(i)
             } else { return -2; }
         } else {
             let Ok(handle) = self.handle(fd) else { return -9 };
@@ -1489,8 +1489,8 @@ impl OpenFiles {
         let nanos = i64::from_ne_bytes(times[24..32].try_into().unwrap());
         if !(0..1_000_000_000).contains(&nanos) { return -22; }
         match node {
-            Node::Temporary(i) => self.temporary[i].modified = [seconds, nanos],
-            Node::RuntimeDirectory(i) => self.temporary_directories[i].modified = [seconds, nanos],
+            FileNode::Temporary(i) => self.temporary[i].modified = [seconds, nanos],
+            FileNode::RuntimeDirectory(i) => self.temporary_directories[i].modified = [seconds, nanos],
             _ => return -95,
         }
         0
@@ -1500,13 +1500,13 @@ impl OpenFiles {
         let h = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
         if self.fifo_handle(fd).is_some() { return -29; }
         // rewinddir resets the position shared by every duplicate.
-        if whence == 0 && offset == 0 && matches!(h.node, Node::TmpDir | Node::RuntimeDirectory(_) | Node::PackageDirectory(..)) {
+        if whence == 0 && offset == 0 && matches!(h.node, FileNode::TmpDir | FileNode::RuntimeDirectory(_) | FileNode::PackageDirectory(..)) {
             self.position(h.description, 0);
             return 0;
         }
         let length = match h.node {
-            Node::Temporary(i) => self.temporary[i].len(),
-            Node::ProcessStat(pid, parent) => process_stat(pid, parent, &mut [0; STAT_BYTES]).len(),
+            FileNode::Temporary(i) => self.temporary[i].len(),
+            FileNode::ProcessStat(pid, parent) => process_stat(pid, parent, &mut [0; STAT_BYTES]).len(),
             other => match other.contents() { Some(bytes) => bytes.len(), None => return -22 },
         };
         let base = match whence {
@@ -1528,8 +1528,8 @@ impl OpenFiles {
         descriptors: impl Iterator<Item=(u64, bool)>, pids: &[u32]) -> Result<usize, i64> {
         let mut h = *self.handle(fd)?;
         let mut used = 0;
-        let proc = h.node == Node::Proc;
-        if proc || h.node == Node::ProcFds {
+        let proc = h.node == FileNode::Proc;
+        if proc || h.node == FileNode::ProcFds {
             // Use the descriptor number as the cursor so closing a lower fd
             // between calls cannot cause a later entry to be skipped.
             let live = descriptors.take(if proc { 0 } else { usize::MAX }).filter_map(|(fd, external)| {
@@ -1543,7 +1543,7 @@ impl OpenFiles {
                 let mut digits = [0; 20];
                 let (name, inode, kind) = match entry_index {
                     0 => (b".".as_slice(), h.node.inode(), 4),
-                    1 => (b"..".as_slice(), if proc { Node::Root } else { Node::Proc }.inode(), 4),
+                    1 => (b"..".as_slice(), if proc { FileNode::Root } else { FileNode::Proc }.inode(), 4),
                     _ => {
                         let name = decimal(value, &mut digits);
                         if proc { (name, 0x20000 + value as u64, 4) }
@@ -1561,25 +1561,25 @@ impl OpenFiles {
             if !proc { self.position(h.description, h.pos); return Ok(used); }
         }
         let writable_parent = match h.node {
-            Node::TmpDir => Some((&b"/tmp"[..], Node::Root)),
-            Node::RuntimeDirectory(index) => {
+            FileNode::TmpDir => Some((&b"/tmp"[..], FileNode::Root)),
+            FileNode::RuntimeDirectory(index) => {
                 let d = &self.temporary_directories[index];
                 if d.length == 0 { return Ok(0); }
                 let parent = &d.name[..d.length];
                 let end = parent.iter().rposition(|&b| b == b'/').unwrap_or(0);
                 let ancestor = &parent[..end];
                 let parent_node = self.temporary_directory_index(ancestor)
-                    .map(Node::RuntimeDirectory).or_else(|| Node::lookup(ancestor))
-                    .or_else(|| self.package_directory(ancestor)).unwrap_or(Node::Root);
+                    .map(FileNode::RuntimeDirectory).or_else(|| FileNode::lookup(ancestor))
+                    .or_else(|| self.package_directory(ancestor)).unwrap_or(FileNode::Root);
                 Some((parent, parent_node))
             }
             _ => None,
         };
         if let Some((parent, parent_node)) = writable_parent {
             let dirs = self.temporary_directories.iter().enumerate().map(|(i, d)|
-                (2 + i, &d.name[..d.length], Node::RuntimeDirectory(i).inode(), 4));
+                (2 + i, &d.name[..d.length], FileNode::RuntimeDirectory(i).inode(), 4));
             let files = self.temporary.iter().enumerate().map(|(i, f)|
-                (2 + TEMP_DIRS + i, f.name(), Node::Temporary(i).inode(), if f.symlink {10} else if f.fifo.is_some() {1} else {8}));
+                (2 + TEMP_DIRS + i, f.name(), FileNode::Temporary(i).inode(), if f.symlink {10} else if f.fifo.is_some() {1} else {8}));
             let sockets = sockets.map(|(i, name)|
                 (2 + TEMP_DIRS + TEMP_FILES + i, name, 0x800 + i as u64, 12));
             let dots = [(0, b".".as_slice(), h.node.inode(), 4), (1, b"..".as_slice(), parent_node.inode(), 4)];
@@ -1598,61 +1598,61 @@ impl OpenFiles {
             self.position(h.description, h.pos);
             return Ok(used);
         }
-        let children: &[(Node, &[u8])] = match h.node {
-            Node::Lib => &[
-                (Node::Lib, b"."),
-                (Node::Root, b".."),
-                (Node::Library, b"python312.zip"),
+        let children: &[(FileNode, &[u8])] = match h.node {
+            FileNode::Lib => &[
+                (FileNode::Lib, b"."),
+                (FileNode::Root, b".."),
+                (FileNode::Library, b"python312.zip"),
             ],
-            Node::Root if option_env!("LINUX_EXECUTABLE") == Some("node") => &[
-                (Node::Root, b"."),
-                (Node::Root, b".."),
-                (Node::Www, b"www"),
-                (Node::Executable, b"node"),
+            FileNode::Root if option_env!("LINUX_EXECUTABLE") == Some("node") => &[
+                (FileNode::Root, b"."),
+                (FileNode::Root, b".."),
+                (FileNode::Www, b"www"),
+                (FileNode::Executable, b"node"),
             ],
-            Node::Root if !LIBRARY.is_empty() => &[
-                (Node::Root, b"."),
-                (Node::Root, b".."),
-                (Node::Www, b"www"),
-                (Node::Lib, b"lib"),
+            FileNode::Root if !LIBRARY.is_empty() => &[
+                (FileNode::Root, b"."),
+                (FileNode::Root, b".."),
+                (FileNode::Www, b"www"),
+                (FileNode::Lib, b"lib"),
             ],
-            Node::Root => &[(Node::Root, b"."), (Node::Root, b".."), (Node::Www, b"www")],
-            Node::Www => &[
-                (Node::Www, b"."),
-                (Node::Root, b".."),
-                (Node::Hello, b"hello.txt"),
+            FileNode::Root => &[(FileNode::Root, b"."), (FileNode::Root, b".."), (FileNode::Www, b"www")],
+            FileNode::Www => &[
+                (FileNode::Www, b"."),
+                (FileNode::Root, b".."),
+                (FileNode::Hello, b"hello.txt"),
             ],
-            Node::PackageDirectory(..) | Node::Proc | Node::ProcFds => &[],
-            Node::TmpDir | Node::RuntimeDirectory(_) => return Err(-95),
-            Node::Temporary(_) | Node::Null | Node::Urandom
-            | Node::TlsIdentity | Node::TlsCa | Node::ContentionScript
-            | Node::AuthDir
-            | Node::Authorized
-            | Node::Passwd
-            | Node::Shells
-            | Node::Host
-            | Node::TempHost
-            | Node::NginxConfig
-            | Node::Pid
-            | Node::ProcessStat(..)
-            | Node::Database
-            | Node::Journal
-            | Node::CapabilityTransfer
-            | Node::ProxyConfig
-            | Node::Hello
-            | Node::Library
-            | Node::Executable => return Err(-20),
+            FileNode::PackageDirectory(..) | FileNode::Proc | FileNode::ProcFds => &[],
+            FileNode::TmpDir | FileNode::RuntimeDirectory(_) => return Err(-95),
+            FileNode::Temporary(_) | FileNode::Null | FileNode::Urandom
+            | FileNode::TlsIdentity | FileNode::TlsCa | FileNode::ContentionScript
+            | FileNode::AuthDir
+            | FileNode::Authorized
+            | FileNode::Passwd
+            | FileNode::Shells
+            | FileNode::Host
+            | FileNode::TempHost
+            | FileNode::NginxConfig
+            | FileNode::Pid
+            | FileNode::ProcessStat(..)
+            | FileNode::Database
+            | FileNode::Journal
+            | FileNode::CapabilityTransfer
+            | FileNode::ProxyConfig
+            | FileNode::Hello
+            | FileNode::Library
+            | FileNode::Executable => return Err(-20),
         };
         let directory: Option<&[u8]> = match h.node {
-            Node::PackageDirectory(i, len) => Some(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..len]),
-            Node::Proc => Some(b"/proc"), Node::Root => Some(b""), Node::Www => Some(b"/www"), Node::Lib => Some(b"/lib"),
+            FileNode::PackageDirectory(i, len) => Some(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..len]),
+            FileNode::Proc => Some(b"/proc"), FileNode::Root => Some(b""), FileNode::Www => Some(b"/www"), FileNode::Lib => Some(b"/lib"),
             _ => None,
         };
         // After built-ins and dot entries, d_off indexes the sorted image.
         // Resume at the next raw entry even when a directory spans many files.
-        let base = children.len() + if proc { 2 + pids.len() } else if matches!(h.node, Node::PackageDirectory(..)) { 2 } else { 0 };
+        let base = children.len() + if proc { 2 + pids.len() } else if matches!(h.node, FileNode::PackageDirectory(..)) { 2 } else { 0 };
         let first = match h.node {
-            Node::PackageDirectory(i, _) => i,
+            FileNode::PackageDirectory(i, _) => i,
             _ => directory.and_then(|path| self.image.first_child(path)).unwrap_or(self.image.file_count() + self.image.empty_dirs.len()),
         };
         let start = first.max(h.pos.saturating_sub(base));
@@ -1671,19 +1671,19 @@ impl OpenFiles {
         }).filter_map(|(i, next, rest, file_index, subdir)| {
             if rest.is_empty() { return None; }
             let (name, inode, kind) = if let Some(name) = subdir {
-                (name, Node::PackageDirectory(i, directory?.len() + 1 + name.len()).inode(), 4)
+                (name, FileNode::PackageDirectory(i, directory?.len() + 1 + name.len()).inode(), 4)
             } else if self.whiteouts[..self.hidden].contains(&file_index) {
                 // A recreated name keeps its directory position but has a new inode.
                 let index = self.temporary_index(self.image.file(file_index)?.0.as_bytes())?;
                 let file = &self.temporary[index];
-                (rest, Node::Temporary(index).inode(), if file.symlink { 10 } else if file.fifo.is_some() { 1 } else { 8 })
+                (rest, FileNode::Temporary(index).inode(), if file.symlink { 10 } else if file.fifo.is_some() { 1 } else { 8 })
             } else { (rest, file_index as u64 + 1, 8) };
             if children.iter().any(|(_, n)| *n == name) { return None; }
             Some((base + next, name, inode, kind))
         });
-        let dots = directory.into_iter().filter(|_| matches!(h.node, Node::PackageDirectory(..)))
+        let dots = directory.into_iter().filter(|_| matches!(h.node, FileNode::PackageDirectory(..)))
             .flat_map(|path| {
-                let parent = path.iter().rposition(|&b| b == b'/').and_then(|end| self.package_directory(&path[..end])).unwrap_or(Node::Root);
+                let parent = path.iter().rposition(|&b| b == b'/').and_then(|end| self.package_directory(&path[..end])).unwrap_or(FileNode::Root);
                 [(b".".as_slice(), h.node.inode(), 4), (b"..".as_slice(), parent.inode(), 4)]
             });
         let entries = children.iter().map(|&(node, name)| (name, node.inode(),
@@ -1711,10 +1711,10 @@ impl OpenFiles {
         entry[19..19 + name.len()].copy_from_slice(name);
         Some(len)
     }
-    fn package_directory(&self, path: &[u8]) -> Option<Node> {
+    fn package_directory(&self, path: &[u8]) -> Option<FileNode> {
         let directory = path.strip_suffix(b"/").unwrap_or(path);
         if directory.is_empty() { return None; }
-        self.image.first_child(directory).map(|i| Node::PackageDirectory(i, directory.len()))
+        self.image.first_child(directory).map(|i| FileNode::PackageDirectory(i, directory.len()))
     }
 
     // ELF libraries frequently use $ORIGIN/../lib. Walk only the immutable
@@ -1767,7 +1767,7 @@ impl OpenFiles {
 
     fn directory_stat(&self, i: usize, out: &mut [u8]) -> i64 {
         let dir = &self.temporary_directories[i];
-        let result = Self::owned_stat(out, Node::RuntimeDirectory(i).inode(), 0o040000 | dir.mode, 0);
+        let result = Self::owned_stat(out, FileNode::RuntimeDirectory(i).inode(), 0o040000 | dir.mode, 0);
         out[88..96].copy_from_slice(&dir.modified[0].to_ne_bytes());
         out[96..104].copy_from_slice(&dir.modified[1].to_ne_bytes());
         result
@@ -1785,9 +1785,9 @@ impl OpenFiles {
                 Err(i) => i,
             };
             let directory = path.strip_suffix(b"/").unwrap_or(path);
-            if !directory.is_empty() && Node::lookup(path).is_none() {
+            if !directory.is_empty() && FileNode::lookup(path).is_none() {
                 if let Some(i) = self.image.first_child_from(directory, start) {
-                    let node = Node::PackageDirectory(i, directory.len());
+                    let node = FileNode::PackageDirectory(i, directory.len());
                     return Self::write_stat(out, 4, node.inode(), 0o40555, 0);
                 }
             }
@@ -1801,20 +1801,20 @@ impl OpenFiles {
                 };
                 h.node
             } else if dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100) {
-                let Some(n) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)).map(Node::Temporary).or_else(|| Node::lookup(path)) else {
+                let Some(n) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)).map(FileNode::Temporary).or_else(|| FileNode::lookup(path)) else {
                     return -2;
                 };
                 n
             } else {
                 return -2;
             };
-            if let Node::RuntimeDirectory(i) = node {
+            if let FileNode::RuntimeDirectory(i) = node {
                 return self.directory_stat(i, out);
             }
-            if let Node::PackageDirectory(..) = node {
+            if let FileNode::PackageDirectory(..) = node {
                 return Self::write_stat(out, 4, node.inode(), node.mode(), 0);
             }
-            if let Node::Temporary(i) = node {
+            if let FileNode::Temporary(i) = node {
                 let file = &self.temporary[i];
                 let kind = if file.symlink { 0o120000 } else if file.fifo.is_some() { 0o010000 } else { 0o100000 };
                 let result = Self::owned_stat(out, node.inode(), kind | file.mode, file.len() as u64);
@@ -1829,7 +1829,7 @@ impl OpenFiles {
                 if let Some(k) = node.db_index() {
                     let Some(len) = self.db_lengths[k] else { return -2; };
                     len as u64
-                } else if node == Node::Executable {
+                } else if node == FileNode::Executable {
                     option_env!("NODE_FILE_SIZE")
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0)
@@ -1873,8 +1873,8 @@ impl OpenFiles {
         let Some((path, len)) = self.image.file(index as usize) else { return -9; };
         let executable = path.as_bytes() == package::EXECUTABLE_PATH
             || self.image.executables.contains(&path)
-            || !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK && crate::shared_memory_mappings::guest_memory_layout::WORKER_VMS != 0
-                && crate::shared_memory_mappings::guest_memory_layout::WORKER_PROGRAMS.iter().any(|&(name, _)| name == path);
+            || !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT != 0
+                && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_PROGRAMS.iter().any(|&(name, _)| name == path);
         Self::write_stat(out, 2, index + 1, if executable { 0o100555 } else { 0o100444 }, len)
     }
 

@@ -26,8 +26,8 @@ returning EAGAIN observed a changed word. Wake hits count calls that woke
 at least one waiter. The error bucket includes unsupported operations.
 QMP reads a running VM, so a snapshot may split an exit and its result.
 The third samples all VMs in one pass per snapshot. Each output row starts
-with the decimal VM index. Reused worker slots accumulate counts across
-executables, so correlate the interval with worker start and exit events.
+with the decimal VM index. Reused fork VM IDs accumulate counts across
+executables, so correlate the interval with fork VM start and exit events.
 Only syscalls forwarded to the monitor count as syscall exits.
 Additional shim CPUID exits are separate rows. Timer exits, page faults,
 invalid instructions and calls completed without exits are outside this
@@ -36,7 +36,7 @@ profile. Counts measure exits, not successful calls or elapsed CPU time.
 One 4 KiB page per vCPU stays in monitor memory. The serial header
 identifies the base and page count. The reader observes the pages through
 QMP without changing guest mappings. Guests have no access. Counts follow
-a VM slot across process reuse. Sample a single deployment when comparing
+a VM ID across process reuse. Sample a single deployment when comparing
 workloads. Pages are read in sequence while execution continues, so the
 sample boundaries can differ slightly across vCPUs.
 
@@ -108,7 +108,7 @@ deltas separately before prioritizing signal setup over file operations.
 
 Two 12-second QEMU samples with `--by-vm --seconds 12` during an ongoing
 multi-container workload with repeated compiler launches. Counts sum the
-syscall rows across VM slots. Individual workers can start during a sample.
+syscall rows across VM IDs. Individual fork VMs can start during a sample.
 
 | Interval | All syscall exits | poll | futex | mmap | munmap | rt_sigaction |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -121,20 +121,20 @@ A later stack sample found eleven Python server threads in
 The packaged workload sets the server shutdown polling interval to 10 ms.
 
 Read-only QMP sampling showed eleven separate single-fd POLLIN waits.
-For a denser sample of one listener, match request and reply by slot and
+For a denser sample of one listener, match request and reply by endpoint index and
 generation, discard requests whose generation changed during inspection,
 and count each matched generation once. All 1,091 matched replies returned
 zero with no events. Of 1,091 adjacent request pairs, 1,090 advanced their
 absolute deadline by 10 ms and one by 16 ms. These are sampled intervals,
-not a complete trace. The VM slot aggregates all threads.
+not a complete trace. The VM ID aggregates all threads.
 
-A second run sampled each thread slot in a burst of 100 QMP reads.
+A second run sampled each thread context in a burst of 100 QMP reads.
 Across eleven distinct listeners, all 399 matched replies returned zero
 with no events (1 to 50 matches per listener). Of 396 adjacent request
 pairs, 395 advanced the deadline by 10 ms and one by 1,703 ms. A gap
 between deadlines includes time before the next call. It does not measure
 the timeout argument directly. Recheck both generation words after
-reading the payloads and join on (slot, generation), since the reply
+reading the payloads and join on (endpoint index, generation), since the reply
 page often still contains the previous result.
 
 A separate read-only QMP sample checked the timeout argument directly.
@@ -204,7 +204,7 @@ private code copy. Use the QEMU probe below to exercise SMAP and count exits.
 The monitor now completes rt_sigaction on the original SYSCALL exit under
 the same thread-group lock used for delivery. It uses the shared shim
 validator and snapshots overlapping input before copying out. No helper
-exit is needed. Profile slot 2 stays reserved for historical samples.
+exit is needed. Profile index 2 stays reserved for historical samples.
 Local disposition changes still require synchronization with signal delivery.
 
 The following measurements predate that change.
@@ -236,8 +236,8 @@ establish how often an application changes handlers after startup.
 ### Futex outcomes during multi-container startup
 
 Two consecutive v2 QMP snapshots taken 30.91 seconds apart during browser
-workload startup showed the following deltas for VM slot 5. Use `--by-vm`
-and subtract rows for the same slot. These measurements precede browser
+workload startup showed the following deltas for VM ID 5. Use `--by-vm`
+and subtract rows for the same VM ID. These measurements precede browser
 traffic and do not characterize the parent poll loop.
 
 | Counter | First | Second | Delta |
@@ -255,7 +255,7 @@ A shim could skip an empty wake only if it can rule out waiters across
 all participating vCPUs without racing registration. The counters alone
 cannot tell whether the timed waits expired or were woken.
 
-The monitor owns the live wait slots. The shared
+The monitor owns the live wait records. The shared
 [`FutexQueue`](../linux_abi/futex_queue.rs) applies a decoded request
 while the monitor holds the thread-group lock across the word comparison
 and registration. A wake can only consume a futex wait. An interrupted
@@ -265,14 +265,14 @@ previously sleeping indefinitely.
 WAKE and WAKE_BITSET still exit. They check the address and update the
 queue under the thread-group lock without reading the user word. They can
 skip the translation rendezvous where the VM permits concurrent syscalls.
-Multi-vCPU worker retirement still requires a stop. Waits and unrecognized
+Multi-vCPU fork VM retirement still requires a stop. Waits and unrecognized
 operations retain the conservative stop. Exit counts alone cannot measure
 the cost of those stops.
 
 The same distinction applies to `getcpu`, `sched_getaffinity`,
 `sched_getparam` and `sched_getscheduler`. They still exit, but the
 thread-group lock suffices for the lookup and checked copy. None changes
-page permissions. The separate worker retirement rule still applies.
+page permissions. The separate fork VM retirement rule still applies.
 
 On v3 boots, `timed-wait-expired` counts a queued futex wait when the
 scheduler consumes its timeout. A wake that clears the wait before then
@@ -342,14 +342,14 @@ The current probe also opens and closes 128 stream sockets per container
 after the local checks. This phase was added after the historical comparison
 above. With the one-frame byte rings, nested QEMU recorded 256 socket and 256
 close exits in addition to the two final exits. Both containers returned
-zero. This checks service RPC slot reuse. It does not measure data transfer
+zero. This checks service RPC buffer reuse. It does not measure data transfer
 between connected applications.
 
 ### Connected streams
 
 The transport and the syscall path are separate. RPC and NIC endpoints use
 the same [byte ring](../ipc/byte_ring.rs) publication and acknowledgement rules as
-byte streams. A frame holds its slot until acknowledged. There is no RPC
+byte streams. A frame holds its buffer until acknowledged. There is no RPC
 pipelining on one endpoint.
 
 For a granted address and port, the two services exchange bytes through

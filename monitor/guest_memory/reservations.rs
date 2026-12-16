@@ -9,9 +9,9 @@ const ENOMEM: i32 = 12;
 const EINVAL: i32 = 22;
 
 #[derive(Clone, Copy)]
-pub(super) struct Reservations([(usize, usize); 16]);
+pub(super) struct AddressReservations([(usize, usize); 16]);
 
-impl Reservations {
+impl AddressReservations {
     pub const EMPTY: Self = Self([(0, 0); 16]);
 
     pub fn reserve(&mut self, hint: usize, size: usize) -> Result<usize, i32> {
@@ -73,7 +73,7 @@ impl Reservations {
 
 #[test]
 fn sparse_ranges_do_not_overlap_or_wrap() {
-    let mut ranges = Reservations::EMPTY;
+    let mut ranges = AddressReservations::EMPTY;
     let size = 32usize << 30;
     let hint = START + 11 * size;
     assert_eq!(ranges.reserve(hint, size), Ok(hint));
@@ -89,7 +89,7 @@ fn sparse_ranges_do_not_overlap_or_wrap() {
 
 #[test]
 fn exhausted_split_keeps_original_reservation() {
-    let mut ranges = Reservations::EMPTY;
+    let mut ranges = AddressReservations::EMPTY;
     for _ in 0..ranges.0.len() { ranges.reserve(START, 3 * PAGE).unwrap(); }
     assert_eq!(ranges.change(START + PAGE, PAGE, None), Err(ENOMEM));
     assert_eq!(ranges.change(START, 3 * PAGE, None), Ok(()));

@@ -5,19 +5,19 @@ use crate::cpu_tables_and_registers::{cr0, cr3, cr4, fixed, msr, write_msr, MsrR
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
 use super::guest_memory::{tss_address, tss_selector, PageTable, GDT};
 use core::arch::{asm, global_asm};
-type Gprs = [u64; 15];
-type Fx = [u8; 512];
+type GeneralRegisters = [u64; 15];
+type FloatingPointState = [u8; 512];
 // The assembly pushes exactly fifteen GPRs; FXSAVE64 always transfers 512 bytes.
 const _: () = assert!(
-    size_of::<Gprs>() == 15 * size_of::<u64>()
-        && size_of::<Fx>() == 512
+    size_of::<GeneralRegisters>() == 15 * size_of::<u64>()
+        && size_of::<FloatingPointState>() == 512
         && core::mem::offset_of!(GuestRegisters, fx) % 16 == 0
 );
 global_asm!(include_str!("vcpu_switch.S"),
     gpr=const core::mem::offset_of!(GuestRegisters,gpr), cr2=const core::mem::offset_of!(GuestRegisters,cr2),
     fx=const core::mem::offset_of!(GuestRegisters,fx), word=const size_of::<u64>(),
-    gpr_bytes=const size_of::<Gprs>(), gpr_count=const size_of::<Gprs>()/size_of::<u64>(),
-    fx_bytes=const size_of::<Fx>(), host_frame=const size_of::<Fx>() + size_of::<u64>(),
+    gpr_bytes=const size_of::<GeneralRegisters>(), gpr_count=const size_of::<GeneralRegisters>()/size_of::<u64>(),
+    fx_bytes=const size_of::<FloatingPointState>(), host_frame=const size_of::<FloatingPointState>() + size_of::<u64>(),
     options(att_syntax));
 extern "win64" {
     fn vm_exit();
@@ -27,9 +27,9 @@ extern "win64" {
 #[repr(C, align(16))]
 #[derive(Clone)]
 pub struct GuestRegisters {
-    pub gpr: Gprs,
+    pub gpr: GeneralRegisters,
     cr2: u64,
-    fx: Fx,
+    fx: FloatingPointState,
 }
 impl GuestRegisters {
     pub const fn new() -> Self {
@@ -293,12 +293,12 @@ mod vmcs {
             &mut self,
             hw: &VmxHardware,
             ept: u64,
-            shim_slot: Option<usize>,
+            shim_thread_index: Option<usize>,
             entry: VmEntry,
             quantum: u32,
         ) -> Option<()> {
-            let thread_index = shim_slot.unwrap_or(0);
-            let local = shim_slot.is_some();
+            let thread_index = shim_thread_index.unwrap_or(0);
+            let local = shim_thread_index.is_some();
             let count = if local { SHIM_MSRS.len() as u64 } else { 0 };
             let supervisor = matches!(entry, VmEntry::Supervisor(_));
             let start = match entry {
@@ -425,13 +425,13 @@ mod vmcs {
 
     // A reused thread keeps its own TSS and LDT. Reset all other segment
     // caches before installing a user context, including CS and SS privilege.
-    fn load_segments(supervisor: bool, new_slot: Option<usize>) -> Option<()> {
-        for idx in 0..if new_slot.is_some() { 8 } else { 6 } {
+    fn load_segments(supervisor: bool, tss_index: Option<usize>) -> Option<()> {
+        for idx in 0..if tss_index.is_some() { 8 } else { 6 } {
             let (sel, attr, base, limit) = match idx {
                 1 if supervisor => (8, 0xa09b, 0, 0xffffffff),
                 1 => (35, 0xa0fb, 0, 0xffffffff),
                 6 => (0, 1 << 16, 0, 0),
-                7 => (tss_selector(new_slot?) as u64, 0x8b, tss_address(new_slot?) as u64, 103),
+                7 => (tss_selector(tss_index?) as u64, 0x8b, tss_address(tss_index?) as u64, 103),
                 _ if supervisor => (16, 0xc093, 0, 0xffffffff),
                 _ => (27, 0xc0f3, 0, 0xffffffff),
             };

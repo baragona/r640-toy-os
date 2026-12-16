@@ -3,7 +3,7 @@
 //! determine the backing used for syscall copies, never a guest page walk.
 #[cfg(test)]
 use crate::guest_memory_layout::ProcessBinding;
-use super::{GuestPage, OwnedPage, PAGE, GuestRam, Relaxed, reservations::Reservations, guest_page_tables};
+use super::{GuestPhys, GuestVirt, GuestPage, OwnedPage, PAGE, GuestRam, Relaxed, reservations::AddressReservations, guest_page_tables};
 
 pub(super) use super::reservations::START;
 pub(super) const HIDDEN: u8 = 32;
@@ -21,39 +21,39 @@ const LINK: u64 = 0x27;
 const LEVELS: [usize; 3] = [39, 30, 21];
 
 #[derive(Clone, Copy)]
-struct Run {
+struct PageRun {
     start: usize,
     end: usize,
     frame: usize,
     auto_flip: bool,
 }
-impl Run {
+impl PageRun {
     const EMPTY: Self = Self { start: 0, end: 0, frame: 0, auto_flip: false };
     fn contains(self, address: usize) -> bool { self.start <= address && address < self.end }
 }
 
 #[derive(Clone, Copy)]
-struct PageTable { shift: usize, prefix: usize, frame: usize }
+struct SparseTableRecord { shift: usize, prefix: usize, frame: usize }
 
 #[derive(Clone, Copy)]
-pub(super) struct Sparse {
-    pub ranges: Reservations,
+pub(super) struct SparsePages {
+    pub ranges: AddressReservations,
     // Only these private data ranges can acquire new RW pages on user faults.
-    demand: Reservations,
+    demand: AddressReservations,
     // One lazy code reservation per address space, bounded by the same
     // physical frame and mapping budgets as ordinary sparse commitments.
     code: Option<(usize, usize)>,
-    tables: [PageTable; TABLES],
-    runs: [Run; RUNS],
+    tables: [SparseTableRecord; TABLES],
+    runs: [PageRun; RUNS],
 }
 
-impl Sparse {
+impl SparsePages {
     pub const EMPTY: Self = Self {
-        ranges: Reservations::EMPTY,
-        demand: Reservations::EMPTY,
+        ranges: AddressReservations::EMPTY,
+        demand: AddressReservations::EMPTY,
         code: None,
-        tables: [PageTable { shift: 0, prefix: 0, frame: 0 }; TABLES],
-        runs: [Run::EMPTY; RUNS],
+        tables: [SparseTableRecord { shift: 0, prefix: 0, frame: 0 }; TABLES],
+        runs: [PageRun::EMPTY; RUNS],
     };
 
     fn table(&self, addr: usize, shift: usize) -> Option<usize> {
@@ -114,12 +114,12 @@ impl Sparse {
                 if self.table(addr, shift).is_some() { continue; }
                 let entry = self.entry(addr, shift).ok_or(ENOMEM)?;
                 *self.tables.iter_mut().find(|t| t.frame == 0).ok_or(ENOMEM)? =
-                    PageTable { shift, prefix, frame };
+                    SparseTableRecord { shift, prefix, frame };
                 ram.word(entry, frame as u64 | LINK);
                 frame += PAGE;
             }
         }
-        self.runs[index] = Run { start, end, frame, auto_flip };
+        self.runs[index] = PageRun { start, end, frame, auto_flip };
         Ok(index)
     }
 
@@ -131,11 +131,11 @@ impl Sparse {
     // both EPT views before exposing the new translation to the guest.
     fn flip(&self, ram: &GuestRam, addr: usize, frame: usize, publish: bool) -> Option<()> {
         let entry = self.entry(addr, 12)?;
-        let page = OwnedPage::ram(ram, frame)?;
+        let page = OwnedPage::ram(ram, GuestPhys(frame))?;
         if ram.file_views()?.protect(frame, page, publish) { ram.mapping_changed(); }
         let (pte, state) = if publish { (GuestPage::FileExec, PUBLISHED) }
             else { (GuestPage::Write, STAGING) };
-        ram.word(entry, pte.encode(frame));
+        ram.word(entry, pte.encode(GuestPhys(frame)));
         ram.1[frame / PAGE].store(state, Relaxed);
         Some(())
     }
@@ -183,7 +183,7 @@ impl Sparse {
         let mut ranges = self.ranges;
         ranges.change(start, size, prot.map(|_| 0))?;
         let end = (start + size).next_multiple_of(PAGE);
-        let overlaps = |r: &Run| r.start < end && start < r.end;
+        let overlaps = |r: &PageRun| r.start < end && start < r.end;
         let demand = if matches!(prot, None | Some(0)) {
             self.demand.excluding(start, end)?
         } else {
@@ -227,12 +227,12 @@ impl Sparse {
             for addr in (start.max(run.start)..end.min(run.end)).step_by(PAGE) {
                 let frame = run.frame + (addr - run.start);
                 if revoke { ram.revoke_file_exec(frame); }
-                ram.word(self.entry(addr, 12).ok_or(ENOMEM)?, page.encode(frame));
+                ram.word(self.entry(addr, 12).ok_or(ENOMEM)?, page.encode(GuestPhys(frame)));
                 ram.1[frame / PAGE].store(prot.map_or(0, |p| HIDDEN | (p << 6)), Relaxed);
             }
         }
         if prot.is_none() {
-            for run in &mut self.runs { if overlaps(run) { *run = Run::EMPTY; } }
+            for run in &mut self.runs { if overlaps(run) { *run = PageRun::EMPTY; } }
             self.release_empty_tables(ram, start, end);
         }
         if revoke { self.code = None; }
@@ -278,7 +278,7 @@ impl Sparse {
                         for offset in (0..run.end - run.start).step_by(PAGE) {
                             ram.1[(run.frame + offset) / PAGE].store(0, Relaxed);
                         }
-                        *run = Run::EMPTY;
+                        *run = PageRun::EMPTY;
                     }
                     self.release_empty_tables(ram, start, end);
                     return Err(error);
@@ -302,7 +302,7 @@ impl Sparse {
                 if self.runs.iter().any(|r| r.start < limit && r.end > base) { continue; }
                 let Some(parent) = self.entry(base, shift) else { continue; };
                 ram.word(parent, 0);
-                self.tables[i] = PageTable { shift: 0, prefix: 0, frame: 0 };
+                self.tables[i] = SparseTableRecord { shift: 0, prefix: 0, frame: 0 };
                 ram.1[table.frame / PAGE].store(0, Relaxed);
             }
         }
@@ -341,7 +341,7 @@ impl Sparse {
             let base = table.prefix << table.shift;
             assert!(base >= START && table.frame < ram.heap_end());
             assert_eq!(ram.1[table.frame / PAGE].load(Relaxed), HIDDEN);
-            assert_eq!(ram.table_word(super::guest_pte_address(table.frame)), 0);
+            assert_eq!(ram.table_word(super::guest_pte_address(GuestVirt(table.frame))), 0);
             let parent = self.entry(base, table.shift).unwrap();
             assert_eq!(ram.table_word(parent), table.frame as u64 | LINK);
             let shift = table.shift - 9;
@@ -352,7 +352,7 @@ impl Sparse {
                 } else if let Some(run) = self.runs.iter().find(|run| run.contains(address)) {
                     let frame = run.frame + (address - run.start);
                     assert!(frame < ram.heap_end());
-                    assert_eq!(ram.table_word(super::guest_pte_address(frame)), 0);
+                    assert_eq!(ram.table_word(super::guest_pte_address(GuestVirt(frame))), 0);
                     let flags = ram.1[frame / PAGE].load(Relaxed);
                     if let Some(views) = ram.file_views() {
                         let leaf = (frame / PAGE) % 512;
@@ -363,13 +363,13 @@ impl Sparse {
                     }
                     if flags == PUBLISHED {
                         assert!(self.in_code(address) && ram.has_file_views());
-                        GuestPage::FileExec.encode(frame)
+                        GuestPage::FileExec.encode(GuestPhys(frame))
                     } else {
                         assert_eq!(flags & 0x3f, HIDDEN);
                         match flags >> 6 {
                             0 => 0,
-                            1 => GuestPage::Read.encode(frame),
-                            3 => GuestPage::Write.encode(frame),
+                            1 => GuestPage::Read.encode(GuestPhys(frame)),
+                            3 => GuestPage::Write.encode(GuestPhys(frame)),
                             _ => panic!("invalid sparse page permissions"),
                         }
                     }
@@ -451,7 +451,7 @@ fn sparse_commit_uses_only_the_private_heap() {
         assert!(!RAM.user_range(p, PAGE, false));
         assert!(RAM.replace_anonymous(p, PAGE, 3).is_err());
         let mut low = [0;8];
-        assert!(RAM.read(guest_pte_address(p), &mut low));
+        assert!(RAM.read(guest_pte_address(GuestVirt(p)), &mut low));
         assert_eq!(low, [0;8]);
     }
     let mut entry = guest_page_tables::PROCESS_ROOT;
@@ -466,10 +466,10 @@ fn sparse_commit_uses_only_the_private_heap() {
     assert_eq!(RAM.physical(entry), RAM.physical(addr));
     ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
     let pte = RAM.11.wait(|s| s.entry(addr, 12)).unwrap();
-    RAM.word(pte, GuestPage::Write.encode(floor));
+    RAM.word(pte, GuestPage::Write.encode(GuestPhys(floor)));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
         ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application)))).is_err());
-    RAM.word(pte, GuestPage::Write.encode(entry));
+    RAM.word(pte, GuestPage::Write.encode(GuestPhys(entry)));
     RAM.change_anonymous(addr, PAGE, Some(0)).unwrap();
     assert!(!RAM.user_range(addr, 1, false));
     RAM.read_only(addr, PAGE).unwrap();

@@ -75,11 +75,11 @@ pub(super) struct SignalDelivery {
 }
 // Keep the disposition layout shared with the shim. Snapshot the record
 // under the thread-group lock before checking either instruction pointer.
-pub(super) struct Disposition {
+pub(super) struct SignalDisposition {
     pub(super) signal: SignalDelivery,
     flags: u64,
 }
-impl Disposition {
+impl SignalDisposition {
     pub(super) fn read(ram: &GuestRam, number: u64) -> Option<Self> {
         let base = super::super::guest_memory::SIGNAL_ACTIONS + super::super::shim_local_syscalls::action_offset(number, false)?;
         let mut record = super::super::shim_local_syscalls::SignalAction::default();

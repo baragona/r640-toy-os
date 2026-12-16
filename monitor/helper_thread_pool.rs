@@ -8,7 +8,7 @@ const BITS: usize = u64::BITS as usize;
 // A pool can span processes. Each helper has one distinct RPC endpoint.
 const WORDS: usize = super::super::guest_memory_layout::SOCKET_ENDPOINTS.div_ceil(BITS);
 
-struct Word {
+struct ThreadBitmapWord {
     available: AtomicU64,
     draining: AtomicU64,
 }
@@ -16,7 +16,7 @@ struct Word {
 pub(super) struct ThreadPool {
     first: usize,
     endpoints: &'static [usize],
-    words: [Word; WORDS],
+    words: [ThreadBitmapWord; WORDS],
 }
 
 pub(super) struct ThreadLease<'a> {
@@ -27,7 +27,7 @@ pub(super) struct ThreadLease<'a> {
 impl ThreadPool {
     pub(super) const fn range(first: usize, count: usize) -> Self {
         assert!(count <= WORDS * BITS && first.checked_add(count).is_some());
-        let mut words = [const { Word { available: AtomicU64::new(0), draining: AtomicU64::new(0) } }; WORDS];
+        let mut words = [const { ThreadBitmapWord { available: AtomicU64::new(0), draining: AtomicU64::new(0) } }; WORDS];
         let mut i = 0;
         while i * BITS < count {
             let remaining = count - i * BITS;
@@ -72,7 +72,7 @@ impl ThreadPool {
 }
 
 impl ThreadLease<'_> {
-    fn word(&self) -> &Word { &self.pool.words[self.index / BITS] }
+    fn word(&self) -> &ThreadBitmapWord { &self.pool.words[self.index / BITS] }
     fn bit(&self) -> u64 { 1 << (self.index % BITS) }
     pub(super) fn defer(self) {
         self.word().draining.fetch_or(self.bit(), Ordering::Release);

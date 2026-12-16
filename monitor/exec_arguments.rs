@@ -462,18 +462,18 @@ fn script_exec_rejects_an_ungranted_interpreter_and_cycles() {
 }
 
 #[test]
-fn worker_cmdline_uses_only_argv_and_follows_script_rewrites() {
-    use super::guest_memory_layout::{BANK_WORKERS, EXEC_GENERATION, worker_endpoint_index};
-    use super::guest_memory::EndpointBank;
+fn fork_vm_cmdline_uses_only_argv_and_follows_script_rewrites() {
+    use super::guest_memory_layout::{BANK_FORK_VMS, EXEC_GENERATION, fork_vm_endpoint_index};
+    use super::guest_memory::RpcEndpointTable;
     use core::sync::atomic::Ordering::Release;
-    if !super::guest_memory_layout::PEER_FORK || BANK_WORKERS == 0 { return; }
-    static BANK: EndpointBank = EndpointBank::new();
-    static OTHER: EndpointBank = EndpointBank::new();
+    if !super::guest_memory_layout::PEER_FORK || BANK_FORK_VMS == 0 { return; }
+    static BANK: RpcEndpointTable = RpcEndpointTable::new();
+    static OTHER: RpcEndpointTable = RpcEndpointTable::new();
     let mut args = ExecArguments::new();
     args.capture_image_launch(b"\x03\x01old\0\0last\0PRIVATE=value\0", b"/script").unwrap();
     args.executable(&["/script", "/sh"], &[("/script", b"#!/sh -e\n"), ("/sh", b"\x7fELF")], 0).unwrap();
-    let generation = &BANK.socket_endpoint(worker_endpoint_index(0)).unwrap().socket_control().fork_generation;
-    BANK.worker_commands[0].wait(|cmd| args.publish(42, cmd));
+    let generation = &BANK.socket_endpoint(fork_vm_endpoint_index(0)).unwrap().socket_control().fork_generation;
+    BANK.fork_vm_commands[0].wait(|cmd| args.publish(42, cmd));
     let mut out = [0xaa; 64];
     assert_eq!(BANK.read_command(42, 0, &mut out), None);
     generation.store(42 | EXEC_GENERATION, Release);
@@ -491,10 +491,10 @@ fn worker_cmdline_uses_only_argv_and_follows_script_rewrites() {
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_test_bank(&HIGH, FILES, &BANK);
     ExtendedPageTable::new().init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
-    let slots = BANK.packages().table(0).unwrap();
-    let fd = slots.open(command_index(42).unwrap() as u64, false).unwrap();
+    let descriptors = BANK.packages().table(0).unwrap();
+    let fd = descriptors.open(command_index(42).unwrap() as u64, false).unwrap();
     let dst = STACK_TOP - 64;
-    let read = |n| super::workload_package::syscall(&RAM, &slots, READ, [fd, dst as u64, n, 0, 0, 0]);
+    let read = |n| super::workload_package::syscall(&RAM, &descriptors, READ, [fd, dst as u64, n, 0, 0, 0]);
     assert_eq!(read(4), Some(Ok(4)));
     assert_eq!(read(64), Some(Ok(expected.len() - 4)));
     assert!(RAM.read(dst, &mut out[..expected.len()-4]));

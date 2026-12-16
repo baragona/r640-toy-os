@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // TCP: a small TCP implementation for the service's listener and outbound connections, including the demo web guest's port 80.
 use crate::shared_memory_mappings::{
-    guest_memory_layout::{TOKEN_BYTES, WEB_LIMIT},
+    guest_memory_layout::{TOKEN_BYTES, REQUEST_LIMIT_BYTES},
     SharedMappings,
 };
 use crate::ethernet_ipv4_udp::{checksum, ADDRESS};
@@ -33,7 +33,7 @@ fn tcp_sum(src: &[u8], dst: &[u8], segment: &[u8]) -> u16 {
     !((sum as u16).wrapping_add((sum >> 16) as u16))
 }
 #[derive(PartialEq, Eq, Clone, Copy)]
-enum Phase {
+enum TcpState {
     Idle,
     Resolving,
     Connecting,
@@ -47,7 +47,7 @@ enum Phase {
 // One bounded HTTP connection. A fresh SYN can replace an abandoned client.
 // HTTP bytes are the only network input delivered to the web task.
 pub struct TcpServer {
-    phase: Phase,
+    phase: TcpState,
     local_port: u16,
     eof: bool,
     local_mac: [u8; 6],
@@ -58,9 +58,9 @@ pub struct TcpServer {
     initial_rx: u32,
     rx: u32,
     tx: u32,
-    message: [u8; TOKEN_BYTES + WEB_LIMIT],
+    message: [u8; TOKEN_BYTES + REQUEST_LIMIT_BYTES],
     used: usize,
-    unacked: [u8; WEB_LIMIT],
+    unacked: [u8; REQUEST_LIMIT_BYTES],
     in_flight: usize,
     peer_window: usize,
     retry_at: u64,
@@ -69,7 +69,7 @@ pub struct TcpServer {
 impl TcpServer {
     pub fn new(local_port: u16) -> Self {
         Self {
-            phase: Phase::Idle,
+            phase: TcpState::Idle,
             local_port,
             eof: false,
             local_mac: [0; 6],
@@ -80,9 +80,9 @@ impl TcpServer {
             initial_rx: 0,
             rx: 0,
             tx: 0,
-            message: [0; TOKEN_BYTES + WEB_LIMIT],
+            message: [0; TOKEN_BYTES + REQUEST_LIMIT_BYTES],
             used: 0,
-            unacked: [0; WEB_LIMIT],
+            unacked: [0; REQUEST_LIMIT_BYTES],
             in_flight: 0,
             peer_window: 0,
             retry_at: 0,
@@ -98,7 +98,7 @@ impl TcpServer {
         self.peer_ip = if Self::local_address(ip) { ADDRESS } else { ip };
         self.port = port;
         self.tx = entropy as u32;
-        self.phase = if self.peer_ip == ADDRESS { Phase::Connecting } else { Phase::Resolving };
+        self.phase = if self.peer_ip == ADDRESS { TcpState::Connecting } else { TcpState::Resolving };
     }
     pub fn local_dial(&self) -> bool { self.peer_ip == ADDRESS }
     fn next_hop(&self) -> [u8; 4] {
@@ -113,8 +113,8 @@ impl TcpServer {
             self.peer_mac = mac;
         }
         let n = match self.phase {
-            Phase::Resolving => crate::ipv4_route_config::who_has(out, mac, self.next_hop()),
-            Phase::Connecting => self.emit(out, self.tx.wrapping_sub(1), SYN, &[]),
+            TcpState::Resolving => crate::ipv4_route_config::who_has(out, mac, self.next_hop()),
+            TcpState::Connecting => self.emit(out, self.tx.wrapping_sub(1), SYN, &[]),
             _ => None,
         }?;
         self.local_mac = mac;
@@ -143,10 +143,10 @@ impl TcpServer {
         t[8..12].copy_from_slice(&self.rx.to_be_bytes());
         t[12] = 5 << 4;
         t[13] = flags;
-        let window = if self.phase == Phase::Reading && self.local_port != 80 {
-            WEB_LIMIT - self.used
+        let window = if self.phase == TcpState::Reading && self.local_port != 80 {
+            REQUEST_LIMIT_BYTES - self.used
         } else {
-            WEB_LIMIT
+            REQUEST_LIMIT_BYTES
         };
         t[14..16].copy_from_slice(&(window as u16).to_be_bytes());
         t[20..].copy_from_slice(body);
@@ -163,9 +163,9 @@ impl TcpServer {
         )
     }
     pub fn receive(&mut self, p: &[u8], mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
-        if self.phase == Phase::Resolving {
+        if self.phase == TcpState::Resolving {
             self.peer_mac = crate::ipv4_route_config::resolved(p, *mac, self.next_hop())?;
-            self.phase = Phase::Connecting;
+            self.phase = TcpState::Connecting;
             self.retry_at = 0;
             return self.dial_packet(*mac, 0, out);
         }
@@ -194,12 +194,12 @@ impl TcpServer {
         let ack = seq(t, 8);
         let flags = t[13];
         let peer = self.port == src && self.peer_ip == p[IP + 12..IP + 16];
-        if self.phase == Phase::Connecting {
+        if self.phase == TcpState::Connecting {
             if !peer || ack != self.tx || flags & ACK == 0 {
                 return None;
             }
             if flags & RST != 0 {
-                self.phase = Phase::Idle;
+                self.phase = TcpState::Idle;
                 return Some(0);
             }
             if flags & SYN == 0 {
@@ -207,16 +207,16 @@ impl TcpServer {
             }
             self.rx = sequence.wrapping_add(1);
             self.peer_window = word(t, 14) as usize;
-            self.phase = Phase::Reading;
+            self.phase = TcpState::Reading;
             return self.emit(out, self.tx, ACK, &[]);
         }
         if flags & (SYN | ACK | RST | FIN) == SYN && self.local_port < 49152 {
-            if !(self.phase == Phase::Handshake && peer && sequence == self.initial_rx) {
+            if !(self.phase == TcpState::Handshake && peer && sequence == self.initial_rx) {
                 self.token = self.token.wrapping_add(1);
                 self.tx = (self.token as u32)
                     .wrapping_mul(65537)
                     .wrapping_add(sequence.rotate_left(13));
-                self.phase = Phase::Handshake;
+                self.phase = TcpState::Handshake;
                 self.initial_rx = sequence;
                 self.rx = sequence.wrapping_add(1);
                 self.used = 0;
@@ -231,19 +231,19 @@ impl TcpServer {
             }
             return self.emit(out, self.tx.wrapping_sub(1), SYN | ACK, &[]);
         }
-        if !peer || self.phase == Phase::Idle {
+        if !peer || self.phase == TcpState::Idle {
             return Some(0);
         }
         if flags & RST != 0 {
             if sequence == self.rx {
-                self.phase = Phase::Idle;
+                self.phase = TcpState::Idle;
             }
             return Some(0);
         }
         if flags & ACK == 0 || flags & SYN != 0 {
             return Some(0);
         }
-        if self.phase == Phase::Closing {
+        if self.phase == TcpState::Closing {
             let end = self.tx.wrapping_add(self.used as u32 + 1);
             if ack == end {
                 if flags & FIN != 0 {
@@ -271,7 +271,7 @@ impl TcpServer {
         if ack != self.tx {
             return Some(0);
         }
-        if matches!(self.phase, Phase::Dispatch | Phase::Waiting) {
+        if matches!(self.phase, TcpState::Dispatch | TcpState::Waiting) {
             return Some(0);
         }
         if sequence != self.rx {
@@ -279,20 +279,20 @@ impl TcpServer {
         }
         self.unanswered_retries = 0;
         self.peer_window = word(t, 14) as usize;
-        if self.phase == Phase::Handshake {
-            self.phase = Phase::Reading;
+        if self.phase == TcpState::Handshake {
+            self.phase = TcpState::Reading;
         }
-        if self.phase != Phase::Reading {
+        if self.phase != TcpState::Reading {
             return Some(0);
         }
         if bytes.is_empty() && flags & FIN == 0 {
             return Some(0);
         }
-        if self.used + bytes.len() > WEB_LIMIT {
+        if self.used + bytes.len() > REQUEST_LIMIT_BYTES {
             if self.local_port != 80 {
                 return self.emit(out, self.tx.wrapping_add(self.in_flight as u32), ACK, &[]);
             }
-            self.phase = Phase::Idle;
+            self.phase = TcpState::Idle;
             return self.emit(out, self.tx, RST | ACK, &[]);
         }
         let start = TOKEN_BYTES + self.used;
@@ -309,25 +309,25 @@ impl TcpServer {
             .windows(4)
             .any(|s| s == b"\r\n\r\n")
         {
-            self.phase = Phase::Dispatch;
+            self.phase = TcpState::Dispatch;
             // The response also acknowledges the final request bytes. A lost
             // response causes the client to retransmit, which replays it.
             return Some(0);
         }
         if flags & FIN != 0 {
-            self.phase = Phase::Idle;
+            self.phase = TcpState::Idle;
             return self.emit(out, self.tx, RST | ACK, &[]);
         }
         self.emit(out, self.tx, ACK, &[])
     }
     pub fn matches_peer(&self, frame: &[u8]) -> bool {
         frame.len() >= DATA
-            && self.phase != Phase::Idle
+            && self.phase != TcpState::Idle
             && self.peer_ip == frame[IP + 12..IP + 16]
             && self.port == word(frame, TCP)
     }
     pub fn reusable(&self) -> bool {
-        matches!(self.phase, Phase::Idle | Phase::Closing)
+        matches!(self.phase, TcpState::Idle | TcpState::Closing)
     }
     pub fn address(&self, peer: bool) -> [u8; 16] {
         let (ip, port) = if peer {
@@ -342,16 +342,16 @@ impl TcpServer {
         addr
     }
     pub fn stream_id(&self) -> Option<u64> {
-        (self.phase == Phase::Reading).then_some(self.token)
+        (self.phase == TcpState::Reading).then_some(self.token)
     }
     pub fn closing(&self) -> bool {
-        self.phase == Phase::Closing
+        self.phase == TcpState::Closing
     }
     pub fn readable(&self) -> bool {
-        (self.phase == Phase::Reading && self.used != 0) || self.eof || self.phase == Phase::Idle
+        (self.phase == TcpState::Reading && self.used != 0) || self.eof || self.phase == TcpState::Idle
     }
     pub fn readiness(&self) -> u32 {
-        if self.phase == Phase::Idle {
+        if self.phase == TcpState::Idle {
             return 1 | 8 | 16; // EOF, POLLERR and POLLHUP also wake writers after reset.
         }
         u32::from(self.readable()) | (u32::from(self.writable() != 0) * 4)
@@ -375,11 +375,11 @@ impl TcpServer {
         self.emit(out, self.tx.wrapping_add(self.in_flight as u32), ACK, &[])
     }
     pub fn connecting(&self) -> bool {
-        matches!(self.phase, Phase::Resolving | Phase::Connecting)
+        matches!(self.phase, TcpState::Resolving | TcpState::Connecting)
     }
     pub fn writable(&self) -> usize {
-        if self.phase != Phase::Reading { return 0; }
-        WEB_LIMIT.min(self.peer_window).saturating_sub(self.in_flight)
+        if self.phase != TcpState::Reading { return 0; }
+        REQUEST_LIMIT_BYTES.min(self.peer_window).saturating_sub(self.in_flight)
     }
     pub fn stream_write(&mut self, body: &[u8], now: u64, out: &mut [u8]) -> Option<usize> {
         let end = self.in_flight.checked_add(body.len())?;
@@ -397,7 +397,7 @@ impl TcpServer {
         Some(packet)
     }
     pub fn retransmit(&mut self, clock: impl FnOnce() -> u64, out: &mut [u8]) -> Option<usize> {
-        if self.phase != Phase::Reading || (self.in_flight == 0 && self.peer_window != 0) {
+        if self.phase != TcpState::Reading || (self.in_flight == 0 && self.peer_window != 0) {
             return None;
         }
         let now = clock();
@@ -405,7 +405,7 @@ impl TcpServer {
         // At a 250 ms retry interval, give a silent peer 30 seconds. Replies
         // that continue to advertise a closed window keep the connection alive.
         if self.unanswered_retries == 120 {
-            self.phase = Phase::Idle;
+            self.phase = TcpState::Idle;
             return Some(0);
         }
         self.unanswered_retries += 1;
@@ -423,20 +423,20 @@ impl TcpServer {
             .get_mut(TOKEN_BYTES..TOKEN_BYTES + body.len())?
             .copy_from_slice(body);
         self.used = body.len();
-        self.phase = Phase::Closing;
+        self.phase = TcpState::Closing;
         self.response(out)
     }
-    pub fn poll(&mut self, web: &mut SharedMappings, out: &mut [u8]) -> Option<usize> {
-        if self.phase == Phase::Dispatch && web.send(&self.message[..TOKEN_BYTES + self.used]) {
-            self.phase = Phase::Waiting;
+    pub fn poll(&mut self, request_handler: &mut SharedMappings, out: &mut [u8]) -> Option<usize> {
+        if self.phase == TcpState::Dispatch && request_handler.send(&self.message[..TOKEN_BYTES + self.used]) {
+            self.phase = TcpState::Waiting;
         }
-        let (token, body) = web.receive()?.split_first_chunk::<TOKEN_BYTES>()?;
-        if self.phase != Phase::Waiting || *token != self.token.to_le_bytes() || body.len() > 512 {
+        let (token, body) = request_handler.receive()?.split_first_chunk::<TOKEN_BYTES>()?;
+        if self.phase != TcpState::Waiting || *token != self.token.to_le_bytes() || body.len() > 512 {
             return None;
         }
         self.message[TOKEN_BYTES..TOKEN_BYTES + body.len()].copy_from_slice(body);
         self.used = body.len();
-        self.phase = Phase::Closing;
+        self.phase = TcpState::Closing;
         self.response(out)
     }
 }
@@ -446,7 +446,7 @@ fn only_pending_tcp_retries_read_the_clock() {
     let mut tcp = TcpServer::new(80);
     let mut out = [0; DATA + 1];
     assert_eq!(tcp.retransmit(|| panic!("idle"), &mut out), None);
-    tcp.phase = Phase::Reading;
+    tcp.phase = TcpState::Reading;
     tcp.peer_window = 1;
     assert_eq!(tcp.retransmit(|| panic!("nothing in flight"), &mut out), None);
 

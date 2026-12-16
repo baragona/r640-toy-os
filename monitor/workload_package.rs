@@ -6,14 +6,14 @@ use super::guest_memory::GuestRam;
 use super::service_request_encoding::{PREAD, READ};
 use super::guest_memory_layout::{PackageTable, PROC_MAPS_INDEX};
 
-pub fn syscall(ram: &GuestRam, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
+pub fn syscall(ram: &GuestRam, descriptors: &PackageTable, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
     let files = ram.image_files();
     if files.is_empty() || !matches!(nr, READ | PREAD | 9) {
         return None;
     }
     let [a, b, c, d, e, f] = args;
     let fd = if nr == 9 { e } else { a };
-    let (index, pos) = slots.lookup(fd)?;
+    let (index, pos) = descriptors.lookup(fd)?;
     let mut maps = [0u8; 1024];
     let proc_file = index >= super::guest_memory_layout::CMDLINE_BASE;
     let offset = if nr == READ { pos as usize } else { d as usize };
@@ -24,7 +24,7 @@ pub fn syscall(ram: &GuestRam, slots: &PackageTable, nr: u64, args: [u64; 6]) ->
             ram.read_file_mappings(offset, &mut maps[..cap])
         } else {
             let pid = (index - super::guest_memory_layout::CMDLINE_BASE) as u32;
-            let Some(n) = ram.endpoint_bank().read_command(pid, offset, &mut maps[..cap]) else { return Some(Err(3)); };
+            let Some(n) = ram.rpc_endpoints().read_command(pid, offset, &mut maps[..cap]) else { return Some(Err(3)); };
             n
         };
         &maps[..n]
@@ -35,7 +35,7 @@ pub fn syscall(ram: &GuestRam, slots: &PackageTable, nr: u64, args: [u64; 6]) ->
             let n = bytes.len().min(c as usize);
             if !ram.user_range(b as usize, n, true) {
                 Err(14)
-            } else if nr == READ && slots.advance(fd, index, pos, n).is_none() {
+            } else if nr == READ && descriptors.advance(fd, index, pos, n).is_none() {
                 Err(11)
             } else {
                 ram.write(b as usize, &bytes[..n]);
@@ -61,36 +61,36 @@ pub fn syscall(ram: &GuestRam, slots: &PackageTable, nr: u64, args: [u64; 6]) ->
 
 #[cfg(test)]
 mod tests {
-    use super::super::guest_memory_layout::PackageSlots;
+    use super::super::guest_memory_layout::PackageDescriptorPool;
 
     #[test]
     fn close_and_reuse_reset_the_cursor_and_reject_stale_updates() {
-        let pages = PackageSlots::test_pages();
-        let pool = PackageSlots::replies(&pages);
-        let slots = pool.table(0).unwrap();
-        let fd = slots.open(2, false).unwrap();
-        assert_eq!(slots.advance(fd, 2, 0, 19), Some(()));
-        assert_eq!(slots.lookup(fd), Some((2, 19)));
-        assert!(slots.close(fd));
-        assert!(!slots.close(fd));
-        assert_eq!(slots.open(3, false), Some(fd));
-        assert_eq!(slots.advance(fd, 2, 19, 1), None);
-        assert_eq!(slots.lookup(fd), Some((3, 0)));
+        let pages = PackageDescriptorPool::test_pages();
+        let pool = PackageDescriptorPool::replies(&pages);
+        let descriptors = pool.table(0).unwrap();
+        let fd = descriptors.open(2, false).unwrap();
+        assert_eq!(descriptors.advance(fd, 2, 0, 19), Some(()));
+        assert_eq!(descriptors.lookup(fd), Some((2, 19)));
+        assert!(descriptors.close(fd));
+        assert!(!descriptors.close(fd));
+        assert_eq!(descriptors.open(3, false), Some(fd));
+        assert_eq!(descriptors.advance(fd, 2, 19, 1), None);
+        assert_eq!(descriptors.lookup(fd), Some((3, 0)));
     }
 
     #[test]
     fn simultaneous_opens_get_distinct_descriptors() {
-        let pages = PackageSlots::test_pages();
-        let pool = PackageSlots::replies(&pages);
+        let pages = PackageDescriptorPool::test_pages();
+        let pool = PackageDescriptorPool::replies(&pages);
         let table = pool.table(0).unwrap();
         std::thread::scope(|scope| {
             let shared = &table;
-            let workers: Vec<_> = (0..8)
+            let fork_vms: Vec<_> = (0..8)
                 .map(|index| scope.spawn(move || shared.open(index as u64, false).unwrap()))
                 .collect();
             let mut used = [false; 8];
-            for (index, worker) in workers.into_iter().enumerate() {
-                let entry = (worker.join().unwrap() - super::super::guest_memory_layout::PACKAGE_FD) as usize;
+            for (index, fork_vm) in fork_vms.into_iter().enumerate() {
+                let entry = (fork_vm.join().unwrap() - super::super::guest_memory_layout::PACKAGE_FD) as usize;
                 assert!(!used[entry]);
                 used[entry] = true;
                 assert_eq!(table.lookup(super::super::guest_memory_layout::PACKAGE_FD + entry as u64), Some((index, 0)));
@@ -102,8 +102,8 @@ mod tests {
 
 #[test]
 fn fork_keeps_a_shared_cursor_until_both_descriptors_close() {
-    let pages = super::guest_memory_layout::PackageSlots::test_pages();
-    let pool = super::guest_memory_layout::PackageSlots::replies(&pages);
+    let pages = super::guest_memory_layout::PackageDescriptorPool::test_pages();
+    let pool = super::guest_memory_layout::PackageDescriptorPool::replies(&pages);
     let parent = pool.table(0).unwrap();
     let child = pool.table(1).unwrap();
     let fd = parent.open(5, true).unwrap();

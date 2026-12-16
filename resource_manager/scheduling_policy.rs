@@ -19,7 +19,7 @@ const _: () = {
 };
 
 // A missing override inherits the grant actually selected by the manager.
-pub const fn worker_masks<const N: usize>() -> Option<[u32; N]> {
+pub const fn fork_vm_masks<const N: usize>() -> Option<[u32; N]> {
     let Some(text) = option_env!("WORKER_CPU_MASKS") else { return None; };
     if text.is_empty() { return None; }
     let masks = settings(Some(text), [0; N]);

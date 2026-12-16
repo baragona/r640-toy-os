@@ -6,19 +6,19 @@ import struct
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("address")
-parser.add_argument("--threads", action="store_true", help="show last syscall in each thread slot")
+parser.add_argument("--threads", action="store_true", help="show last syscall in each thread context")
 parser.add_argument("--endpoint", type=int, choices=range(36), help="inspect an individual service RPC endpoint wait and its epoll interests")
 parser.add_argument("--socket-history", type=int, choices=range(36), help="show recent socket calls for one service RPC endpoint")
 parser.add_argument("--core-threads", type=int, choices=(15, 16, 17), default=15, help="Passenger core contexts reserved by this image")
 parser.add_argument("--core-calls", action="store_true", help="show latest dispatched calls of the Passenger core threads")
-parser.add_argument("--worker-allocation", type=int, choices=range(8), help="show the latest refused brk or mmap for a worker slot")
-parser.add_argument("--worker-calls", type=int, choices=range(8), help="show recent dispatched syscalls and immediate errors for one worker")
-parser.add_argument("--workers", action="store_true", help="show PID, executable and latest syscall for Passenger process slots")
+parser.add_argument("--fork-vm-allocation", type=int, choices=range(8), help="show the latest refused brk or mmap for a fork VM")
+parser.add_argument("--fork-vm-calls", type=int, choices=range(8), help="show recent dispatched syscalls and immediate errors for one fork VM")
+parser.add_argument("--fork-vms", action="store_true", help="show PID, executable and latest syscall for fork VMs")
 parser.add_argument("--exits", action="store_true", help="show recent process exit statuses and vCPU faults")
-parser.add_argument("--processes", action="store_true", help="show recent worker and subprocess creation, redirection and exit calls")
+parser.add_argument("--processes", action="store_true", help="show recent fork VM and subprocess creation, redirection and exit calls")
 parser.add_argument("--files", action="store_true", help="show the last open and stat calls")
 parser.add_argument("--mappings", action="store_true", help="show the latest memory and thread setup calls")
-parser.add_argument("--sockets", action="store_true", help="show completed kernel socket calls, last fd and result")
+parser.add_argument("--sockets", action="store_true", help="show completed service socket calls, last fd and result")
 parser.add_argument("--scheduler", action="store_true", help="show guest runtime and scheduler counters")
 parser.add_argument("--jit", action="store_true", help="show JIT page flips and completed table checks")
 parser.add_argument("--vcpus", action="store_true", help="show initialized vCPUs per VM")
@@ -63,11 +63,11 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
     if args.core_calls:
         size = args.core_threads * 16
         client.send(b"core-calls".ljust(size, b"\0"))
-        for slot, (site, detail) in enumerate(struct.iter_unpack("<QQ", client.recv(size + 1))):
+        for thread_index, (site, detail) in enumerate(struct.iter_unpack("<QQ", client.recv(size + 1))):
             if site:
-                print(f"core thread {slot}: syscall {(site >> 32) & 0xffff}, errno {site >> 48}, RIP {site & 0xffffffff:#x}, argument {detail & 0xffffffff:#x}, futex operation {detail >> 32:#x}")
-    if args.worker_allocation is not None:
-        client.send((b"worker-alloc" + bytes([args.worker_allocation])).ljust(64, b"\0"))
+                print(f"core thread {thread_index}: syscall {(site >> 32) & 0xffff}, errno {site >> 48}, RIP {site & 0xffffffff:#x}, argument {detail & 0xffffffff:#x}, futex operation {detail >> 32:#x}")
+    if args.fork_vm_allocation is not None:
+        client.send((b"worker-alloc" + bytes([args.fork_vm_allocation])).ljust(64, b"\0"))
         nr, a, b, c, result, heap, free, largest = struct.unpack("<4Qq3Q", client.recv(65))
         print(f"allocation syscall {nr}({a:#x}, {b:#x}, {c:#x}) returned {result:#x}; brk={heap:#x} free={free:#x} largest={largest:#x}")
     if args.mappings:
@@ -97,28 +97,28 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         for result, fd, tag in struct.iter_unpack("<iHH", client.recv(257)):
             if tag >> 15:
                 print(f"socket call {tag & 0x7fff}, fd or family {fd}, result {result}")
-    if args.worker_calls is not None:
-        client.send((b"worker-calls" + bytes([args.worker_calls])).ljust(256, b"\0"))
+    if args.fork_vm_calls is not None:
+        client.send((b"worker-calls" + bytes([args.fork_vm_calls])).ljust(256, b"\0"))
         for record in sorted(struct.unpack("<32Q", client.recv(257))):
             if record:
                 print(f"dispatch {record >> 32}, syscall {record & 0xffff}, immediate errno {(record >> 16) & 0xffff}")
-    if args.workers:
+    if args.fork_vms:
         client.send(b"worker-slots".ljust(256, b"\0"))
         try:
-            slots = client.recv(257)
+            records = client.recv(257)
         except socket.timeout:
             client.send(b"worker-slots".ljust(160, b"\0"))
-            slots = client.recv(161)
-        for slot, (pid, image, syscall, result, fault) in enumerate(struct.iter_unpack("<IIQqQ", slots)):
+            records = client.recv(161)
+        for vm_index, (pid, image, syscall, result, fault) in enumerate(struct.iter_unpack("<IIQqQ", records)):
             if pid:
                 executable = {1: "nginx", 2: "PassengerAgent", 3: "Ruby", 4: "Python", 5: "sh", 6: "id", 7: "rm", 8: "env", 9: "chmod"}.get(image, "unknown")
-                print(f"worker VM {slot}: PID {pid}, {executable}, syscall {syscall}, register {result}, VM exit fault {fault - 1 if fault else None}")
+                print(f"fork VM {vm_index}: PID {pid}, {executable}, syscall {syscall}, register {result}, VM exit fault {fault - 1 if fault else None}")
     if args.exits:
         client.send(b"process-exits".ljust(128, b"\0"))
         for label, rip in sorted(struct.iter_unpack("<QQ", client.recv(129))):
             if label:
                 source = label >> 40 & 0xff
-                role = {0: "Linux parent", 1: "exec child", 2: "fork child"}.get(source, f"worker VM {source - 3}")
+                role = {0: "Linux parent", 1: "exec child", 2: "fork child"}.get(source, f"fork VM {source - 3}")
                 code = label & 0xffffffff
                 outcome = f"vCPU retired on VM exit {code} at {rip:#x}" if label >> 32 & 1 else f"process exited with status {code}"
                 print(f"{label >> 48} {role}: {outcome}")
@@ -127,7 +127,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         for label, result in sorted(struct.iter_unpack("<Qq", client.recv(257))):
             if label:
                 process = (label >> 16) & 0xffff
-                role = {0: "fork child", 1: "exec child"}.get(process, f"worker VM {process - 2}")
+                role = {0: "fork child", 1: "exec child"}.get(process, f"fork VM {process - 2}")
                 print(f"{label >> 32} {role} syscall {label & 0xffff}, dispatcher register {result}")
     if args.sockets:
         client.send(b"socket-counts".ljust(192, b"\0"))
@@ -146,7 +146,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         try:
             masks = struct.unpack("<8I", client.recv(33))
             if len(masks) == 8:
-                print("cores seen by vCPU:", dict(zip(("app", "kernel", "nic", "web", "linux0", "linux1", "linux2", "linux3"), map(hex, masks))))
+                print("cores seen by vCPU:", dict(zip(("app", "service", "nic", "responder", "linux0", "linux1", "linux2", "linux3"), map(hex, masks))))
         except socket.timeout:
             pass
         client.send(b"vm-quies")
@@ -158,7 +158,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.send(b"linux-threads-v1".ljust(64, b"\0"))
         sample = client.recv(65)
         for i, (number, result) in enumerate(struct.iter_unpack("<Qq", sample)):
-            print(f"slot {i}: syscall {number}, dispatcher register {result}")
+            print(f"thread {i}: syscall {number}, dispatcher register {result}")
     if args.startup_stderr:
         chunks = []
         for page in range(16):

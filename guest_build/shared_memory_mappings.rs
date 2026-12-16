@@ -39,12 +39,12 @@ pub static REQUEST_PAGE: RpcPage = RpcPage::empty();
 #[cfg_attr(not(test), link_section = ".ipc.response")]
 #[cfg_attr(not(test), no_mangle)]
 pub static RESPONSE_PAGE: RpcPage = RpcPage::empty();
-#[cfg_attr(not(test), link_section = ".ipc.web_request")]
+#[cfg_attr(not(test), link_section = ".ipc.auxiliary_request")]
 #[cfg_attr(not(test), no_mangle)]
-pub static WEB_REQUEST: RpcPage = RpcPage::empty();
-#[cfg_attr(not(test), link_section = ".ipc.web_response")]
+pub static AUXILIARY_REQUEST: RpcPage = RpcPage::empty();
+#[cfg_attr(not(test), link_section = ".ipc.auxiliary_response")]
 #[cfg_attr(not(test), no_mangle)]
-pub static WEB_RESPONSE: RpcPage = RpcPage::empty();
+pub static AUXILIARY_RESPONSE: RpcPage = RpcPage::empty();
 #[cfg_attr(not(test), link_section = ".ipc.socket_call")]
 #[cfg_attr(not(test), no_mangle)]
 pub static SOCKET_CALL: [RpcPage; guest_memory_layout::SOCKET_ENDPOINTS] =
@@ -59,7 +59,7 @@ pub static SOCKET_RETURN: [RpcPage; guest_memory_layout::SOCKET_ENDPOINTS] =
 pub static LINUX_REPORT: [core::sync::atomic::AtomicU8; guest_memory_layout::REPORT_BYTES] =
     [const { core::sync::atomic::AtomicU8::new(0) }; guest_memory_layout::REPORT_BYTES];
 
-#[cfg(any(role = "app", role = "web"))]
+#[cfg(any(role = "app", role = "responder"))]
 unsafe extern "C" {
     // Linked HLT/RET stub, which parks only the calling service.
     pub safe fn park_until_request();
@@ -78,8 +78,8 @@ impl SharedMappings {
             RpcDirection::Tx => &TX_PAGE,
             RpcDirection::Request => &REQUEST_PAGE,
             RpcDirection::Response => &RESPONSE_PAGE,
-            RpcDirection::AuxiliaryRequest => &WEB_REQUEST,
-            RpcDirection::AuxiliaryResponse => &WEB_RESPONSE,
+            RpcDirection::AuxiliaryRequest => &AUXILIARY_REQUEST,
+            RpcDirection::AuxiliaryResponse => &AUXILIARY_RESPONSE,
             RpcDirection::SocketCall => &SOCKET_CALL[0],
             RpcDirection::SocketReturn => &SOCKET_RETURN[0],
         };
@@ -96,7 +96,7 @@ impl SharedMappings {
     }
     #[cfg(not(role = "manager"))]
     pub fn first() -> Self {
-        #[cfg(role = "web")]
+        #[cfg(role = "responder")]
         let dir = RpcDirection::AuxiliaryResponse;
         #[cfg(role = "app")]
         let dir = RpcDirection::Response;
@@ -107,8 +107,8 @@ impl SharedMappings {
         Self::open(dir)
     }
     #[cfg(role = "service")]
-    pub fn packages() -> guest_memory_layout::PackageSlots<'static> {
-        guest_memory_layout::PackageSlots::replies(&SOCKET_RETURN)
+    pub fn packages() -> guest_memory_layout::PackageDescriptorPool<'static> {
+        guest_memory_layout::PackageDescriptorPool::replies(&SOCKET_RETURN)
     }
     #[cfg(role = "service")]
     pub fn socket_endpoint(endpoint_index: usize) -> RpcEndpoint<'static> {
@@ -119,7 +119,7 @@ impl SharedMappings {
         }
     }
     #[cfg(role = "service")]
-    pub fn web() -> Self {
+    pub fn request_handler() -> Self {
         Self::open(RpcDirection::AuxiliaryRequest)
     }
     #[cfg(role = "service")]

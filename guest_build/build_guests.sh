@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Guest build script: validates deployment options, then builds the corresponding Cargo binary for each role
-# (app, service, driver, web, manager and optional peer services) into ELF images under the output directory.
+# (app, service, driver, responder, manager and optional peer services) into ELF images under the output directory.
 set -eu
 out=$1
 unset LOOPBACK_CLIENT
@@ -44,7 +44,7 @@ pub const EXECUTABLE_PATH: &[u8] = &[];
 pub const LAUNCH_PACKET: &[u8] = &[];
 EMPTY_IMAGE
 }
-images="app service driver web manager"
+images="app service driver responder manager"
 if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-service"; fi
 if [ -n "${SECOND_STREAM_IMAGE_FILES:-}${SECOND_STREAM_IPV4:-}${SECOND_STREAM_PORT:-}" ]; then
     test "${PRIVATE_STREAM:-0}" = 1 && test -n "${PEER_IMAGE_FILES:-}" && test -s "${SECOND_STREAM_IMAGE_FILES:-}" || exit 1
@@ -220,7 +220,7 @@ PYMOUNT
         driver) package=i350-driver ;;
         service) package=network-and-file-service ;;
         manager) package=resource-manager ;;
-        app|web) package=demo-guests ;;
+        app|responder) package=demo-guests ;;
         *) exit 1 ;;
     esac
     WORKLOAD_FILES="$files" LINUX_EXECUTABLE="$executable" cargo rustc --locked --profile guest $features -p "$package" --target x86_64-unknown-none -- "$@" \
@@ -228,9 +228,9 @@ PYMOUNT
         -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_base="$library_base" -C link-arg=--defsym=index_base="$index_base" -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=stack_bytes="$stack_bytes" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=report_base="$report_base" -C link-arg=--defsym=dma_base="$dma_base" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$(realpath "$out")" -C link-arg=-T"$PWD/guest_build/guest_layout.ld"
     cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-none/guest/$package" "$out/$image.elf"
 ); done
-# The scheduler's auxiliary slot normally hosts the demo web guest.
+# The scheduler's auxiliary VM normally hosts the demo responder guest.
 # A private deployment starts the second service there with its own image root.
-auxiliary=web
+auxiliary=responder
 if [ "${WORKLOAD_NETWORK:-}" = private ]; then
     test "${LINUX_MODE:-}" = container && test -n "${PEER_IMAGE_FILES:-}" || exit 1
     auxiliary=peer-service

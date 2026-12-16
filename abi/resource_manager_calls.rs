@@ -8,7 +8,7 @@ pub const SET_AFFINITY: u32 = 0x4000_7200;
 // EAX returns the vCPU limit and EBX the allowed logical-core mask.
 pub const CAPACITY: u32 = 0x4000_7400;
 pub const WAIT: u32 = 0x4000_7600;
-pub const WAIT_SLOT: u32 = 5;
+pub const WAIT_HANDLE: u32 = 5;
 pub const REMAINING_COUNT: u32 = 0x4000_7700;
 pub const GRANT: u32 = 0x4000_7800;
 pub const REVOKE: u32 = 0x4000_7900;
@@ -22,7 +22,7 @@ pub const MAP_READ: u32 = 0x4000_7b00;
 pub const MAP_WRITE: u32 = 0x4000_7c00;
 pub const UNMAP: u32 = 0x4000_7d00;
 pub const PAGE_BASE: u32 = 20;
-pub const PAGE_SLOTS: usize = 4;
+pub const GRANT_PAGE_COUNT: usize = 4;
 pub const PAGE_WINDOW: usize = 0x1c0000;
 pub const SUSPEND: u32 = 0x4000_7e00;
 pub const RESUME: u32 = 0x4000_7f00;

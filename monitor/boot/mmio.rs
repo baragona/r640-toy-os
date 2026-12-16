@@ -10,14 +10,14 @@ impl RegisterWord for u16 {}
 impl RegisterWord for u32 {}
 impl RegisterWord for u64 {}
 
-pub(crate) struct Mmio {
+pub(crate) struct MmioWindow {
     // Device handles stay on the acquiring core: neither Send nor Sync.
     core_local: PhantomData<*mut ()>,
     base: usize,
     len: usize,
 }
 
-impl Mmio {
+impl MmioWindow {
     /// # Safety
     /// The entire range must be live, identity-mapped uncached device memory
     /// throughout use. The caller owns register access and must restrict the
@@ -79,7 +79,7 @@ mod tests {
     use super::*;
     #[test]
     fn checks_whole_access_and_absolute_alignment_without_touching_hardware() {
-        let window = Mmio {
+        let window = MmioWindow {
             core_local: PhantomData,
             base: 0x1000,
             len: 16,

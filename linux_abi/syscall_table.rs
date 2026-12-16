@@ -34,10 +34,10 @@ pub enum SyscallArguments {
 // Scheduling applies to the original number, even when two ABI variants
 // share a service operation. Unlisted calls always rendezvous first.
 #[derive(Clone, Copy)]
-struct Spec { route: SyscallRoute, op: u16, layout: SyscallArguments }
+struct SyscallSpec { route: SyscallRoute, op: u16, layout: SyscallArguments }
 
 const COUNT: usize = FACCESSAT2 as usize + 1;
-static CALLS: [Option<Spec>; COUNT] = {
+static CALLS: [Option<SyscallSpec>; COUNT] = {
     use super::{LOCAL_NUMBERS, RT_SIGACTION};
     use SyscallArguments::*;
     use SyscallRoute::*;
@@ -47,7 +47,7 @@ static CALLS: [Option<Spec>; COUNT] = {
             let nr: u64 = $number;
             let op: u64 = register!(@target nr $(, $op)?);
             assert!(op < COUNT as u64 && calls[nr as usize].is_none());
-            calls[nr as usize] = Some(Spec { route: $route, op: op as u16, layout: $layout });
+            calls[nr as usize] = Some(SyscallSpec { route: $route, op: op as u16, layout: $layout });
         })+};
         (@target $nr:ident) => { $nr };
         (@target $nr:ident, $op:expr) => { $op };

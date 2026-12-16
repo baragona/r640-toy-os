@@ -9,14 +9,14 @@ fn description(handle: u16) -> Option<usize> {
 }
 
 #[derive(Clone, Copy)]
-pub struct PackageSlots<'a>(&'a [RpcPage]);
+pub struct PackageDescriptorPool<'a>(&'a [RpcPage]);
 
 #[derive(Clone, Copy)]
 pub struct PackageTable<'a> {
-    pool: PackageSlots<'a>,
+    pool: PackageDescriptorPool<'a>,
     handles: &'a [AtomicU32; PACKAGE_HANDLES],
 }
-impl<'a> PackageSlots<'a> {
+impl<'a> PackageDescriptorPool<'a> {
     pub fn replies(pages: &'a [RpcPage]) -> Self { Self(pages) }
 
     #[cfg(test)]
@@ -56,30 +56,30 @@ impl PackageTable<'_> {
     // A nonzero upper half names a sparse dup target. The fd and the
     // description are sampled together, even during concurrent lookup.
     fn handle(&self, fd: u64) -> Option<(&AtomicU32, u32)> {
-        let index = if fd == 0 { PACKAGE_SLOTS } else {
+        let index = if fd == 0 { PACKAGE_HANDLE_COUNT } else {
             usize::try_from(fd.checked_sub(PACKAGE_FD)?).ok()?
         };
-        if fd == 0 || index < PACKAGE_SLOTS {
+        if fd == 0 || index < PACKAGE_HANDLE_COUNT {
             let handle_word = &self.handles[index];
             let word = handle_word.load(Acquire);
             return (word >> 16 == 0).then_some((handle_word, word));
         }
-        self.handles[..PACKAGE_SLOTS].iter().find_map(|handle_word| {
+        self.handles[..PACKAGE_HANDLE_COUNT].iter().find_map(|handle_word| {
             let word = handle_word.load(Acquire);
             (u64::from(word >> 16) == fd).then_some((handle_word, word))
         })
     }
-    pub fn descriptor_numbers(&self) -> [u64; PACKAGE_SLOTS] {
+    pub fn descriptor_numbers(&self) -> [u64; PACKAGE_HANDLE_COUNT] {
         core::array::from_fn(|i| match self.handles[i].load(Acquire) >> 16 {
             0 => PACKAGE_FD + i as u64,
             alias => u64::from(alias),
         })
     }
     pub fn duplicate_high(&self, source: u64, target: u64, cloexec: bool) -> Option<i64> {
-        if target < PACKAGE_FD + PACKAGE_SLOTS as u64 || target > u16::MAX as u64 { return None; }
+        if target < PACKAGE_FD + PACKAGE_HANDLE_COUNT as u64 || target > u16::MAX as u64 { return None; }
         let id = self.hold_package(source)?;
         let dest = self.handle(target).map(|(handle_word, _)| handle_word)
-            .or_else(|| self.handles[..PACKAGE_SLOTS].iter().find(|handle_word| handle_word.load(Acquire) == 0));
+            .or_else(|| self.handles[..PACKAGE_HANDLE_COUNT].iter().find(|handle_word| handle_word.load(Acquire) == 0));
         let Some(dest) = dest else { self.drop_package(id); return Some(-24); };
         let word = ((target as u32) << 16) | u32::from(id | if cloexec { CLOSE_ON_EXEC } else { 0 });
         let old = dest.swap(word, core::sync::atomic::Ordering::AcqRel);
@@ -95,7 +95,7 @@ impl PackageTable<'_> {
     }
     pub fn install_package(&self, id: u16, cloexec: bool) -> Option<u64> {
         let handle = id | if cloexec { CLOSE_ON_EXEC } else { 0 };
-        let handle_index = self.handles[..PACKAGE_SLOTS].iter().position(|s|
+        let handle_index = self.handles[..PACKAGE_HANDLE_COUNT].iter().position(|s|
             s.compare_exchange(0, u32::from(handle), Release, Relaxed).is_ok())?;
         Some(PACKAGE_FD + handle_index as u64)
     }
@@ -108,7 +108,7 @@ impl PackageTable<'_> {
     pub fn redirect_stdin(&self, fd: u64) -> Option<()> {
         let id = self.hold_package(fd)?;
         self.close(0);
-        self.handles[PACKAGE_SLOTS].store(u32::from(id), Release);
+        self.handles[PACKAGE_HANDLE_COUNT].store(u32::from(id), Release);
         Some(())
     }
     pub fn close_all(&self) {
@@ -167,8 +167,8 @@ impl PackageTable<'_> {
 
 #[test]
 fn package_inheritance_across_reply_pages_preserves_one_cursor() {
-    let pages = PackageSlots::test_pages();
-    let pool = PackageSlots::replies(&pages);
+    let pages = PackageDescriptorPool::test_pages();
+    let pool = PackageDescriptorPool::replies(&pages);
     let parent = pool.table(0).unwrap();
     let last = PROCESS_TABLES - 1;
     assert!(last >= TABLES_PER_PAGE);
@@ -182,16 +182,16 @@ fn package_inheritance_across_reply_pages_preserves_one_cursor() {
     assert!(child.close(fd));
     assert!(pool.table(PROCESS_TABLES).is_none());
     assert!(pool.entry(PACKAGE_DESCRIPTIONS).is_none());
-    assert!(PackageSlots::replies(&pages[..1]).table(last).is_none());
+    assert!(PackageDescriptorPool::replies(&pages[..1]).table(last).is_none());
 }
 
 #[test]
 fn shared_package_budget_reuses_only_released_descriptions() {
-    let pages = PackageSlots::test_pages();
-    let pool = PackageSlots::replies(&pages);
+    let pages = PackageDescriptorPool::test_pages();
+    let pool = PackageDescriptorPool::replies(&pages);
     for n in 0..PACKAGE_DESCRIPTIONS {
-        let table = pool.table(n / PACKAGE_SLOTS).unwrap();
-        assert_eq!(table.open(n as u64, false), Some(PACKAGE_FD + (n % PACKAGE_SLOTS) as u64));
+        let table = pool.table(n / PACKAGE_HANDLE_COUNT).unwrap();
+        assert_eq!(table.open(n as u64, false), Some(PACKAGE_FD + (n % PACKAGE_HANDLE_COUNT) as u64));
     }
     let last = pool.table(PROCESS_TABLES - 1).unwrap();
     assert_eq!(last.open(0, false), None);

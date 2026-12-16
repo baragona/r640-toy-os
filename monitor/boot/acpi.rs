@@ -3,11 +3,11 @@
 // ACPI tables may be read only while the firmware's identity mapping is live.
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-struct Acpi<'a> {
+struct FirmwareMemoryMap<'a> {
     map: &'a [AtomicU32],
     stride: usize,
 }
-impl<'a> Acpi<'a> {
+impl<'a> FirmwareMemoryMap<'a> {
     fn contains(&self, address: u64, len: usize) -> bool {
         let Some(end) = address.checked_add(len as u64) else {
             return false;
@@ -37,11 +37,11 @@ fn sum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b))
 }
 
-pub(super) struct Root<'a, F> {
+pub(super) struct AcpiRoot<'a, F> {
     entries: &'a [u8],
     bytes: F,
 }
-impl<'a, F: Fn(u64, usize) -> Option<&'a [u8]>> Root<'a, F> {
+impl<'a, F: Fn(u64, usize) -> Option<&'a [u8]>> AcpiRoot<'a, F> {
     fn open(rsdp: u64, bytes: F) -> Option<Self> {
         let root = bytes(rsdp, 36)?;
         if &root[..8] != b"RSD PTR " || root[15] < 2 || sum(&root[..20]) != 0 || sum(root) != 0 {
@@ -79,9 +79,9 @@ pub(super) unsafe fn firmware<'a>(
     rsdp: u64,
     map: &'a [AtomicU32],
     stride: usize,
-) -> Option<Root<'a, impl Fn(u64, usize) -> Option<&'a [u8]>>> {
-    let acpi = Acpi { map, stride };
-    Root::open(rsdp, move |address, len| {
+) -> Option<AcpiRoot<'a, impl Fn(u64, usize) -> Option<&'a [u8]>>> {
+    let acpi = FirmwareMemoryMap { map, stride };
+    AcpiRoot::open(rsdp, move |address, len| {
         if !acpi.contains(address, len) {
             return None;
         }
@@ -99,12 +99,12 @@ mod tests {
             9, 0, 0x1000, 0, 0, 0, 1, 0, 0, 0, 0, 0, 10, 0, 0x4000, 1, 0, 0, 2, 0, 0, 0, 0, 0,
         ]
         .map(AtomicU32::new);
-        let acpi = Acpi {
+        let acpi = FirmwareMemoryMap {
             map: &words,
             stride: 12,
         };
         for stride in 0..10 {
-            assert!(!Acpi {
+            assert!(!FirmwareMemoryMap {
                 map: &words,
                 stride
             }
@@ -124,8 +124,8 @@ mod tests {
     #[test]
     fn follows_checked_tables_and_rejects_a_corrupt_length() {
         #[repr(align(4096))]
-        struct Page([u8; 4096]);
-        let mut page = Page([0; 4096]);
+        struct FirmwarePage([u8; 4096]);
+        let mut page = FirmwarePage([0; 4096]);
         let base = page.0.as_ptr() as u64;
         let b = &mut page.0;
         b[..8].copy_from_slice(b"RSD PTR ");
@@ -142,7 +142,7 @@ mod tests {
         b[132..136].copy_from_slice(&48u32.to_le_bytes());
         b[137] = sum(&b[128..176]).wrapping_neg();
         fn lookup(b: &[u8], base: u64) -> Option<&[u8]> {
-            Root::open(base, |address, len| {
+            AcpiRoot::open(base, |address, len| {
                 let i = usize::try_from(address.checked_sub(base)?).ok()?;
                 b.get(i..i.checked_add(len)?)
             })?

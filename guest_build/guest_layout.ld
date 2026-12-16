@@ -27,11 +27,11 @@ SECTIONS {
     .bss (NOLOAD) : { *(.bss .bss.* COMMON) } :data
     ASSERT(. <= ipc_base, "guest private image overlaps IPC RPC endpoints")
     .ipc ipc_base (NOLOAD) : {
-        KEEP(*(.ipc.rx)) KEEP(*(.ipc.tx)) KEEP(*(.ipc.request)) KEEP(*(.ipc.response)) KEEP(*(.ipc.web_request)) KEEP(*(.ipc.web_response))
+        KEEP(*(.ipc.rx)) KEEP(*(.ipc.tx)) KEEP(*(.ipc.request)) KEEP(*(.ipc.response)) KEEP(*(.ipc.auxiliary_request)) KEEP(*(.ipc.auxiliary_response))
     } :NONE
     ASSERT(RX_PAGE == ipc_base && TX_PAGE == ipc_base + 1 * 4096 &&
            REQUEST_PAGE == ipc_base + 2 * 4096 && RESPONSE_PAGE == ipc_base + 3 * 4096 &&
-           WEB_REQUEST == ipc_base + 4 * 4096 && WEB_RESPONSE == ipc_base + 5 * 4096 && SIZEOF(.ipc) == 6 * 4096, "IPC page layout mismatch")
+           AUXILIARY_REQUEST == ipc_base + 4 * 4096 && AUXILIARY_RESPONSE == ipc_base + 5 * 4096 && SIZEOF(.ipc) == 6 * 4096, "IPC page layout mismatch")
     .regions (NOLOAD) : { KEEP(*(.regions)) } :NONE
     ASSERT(. <= report_base && . <= dma_base, "region controls overlap report or DMA")
     ASSERT(dma_base % 4096 == 0 && dma_base + 0x11000 <= 0x1c0000, "invalid DMA window")

@@ -2,19 +2,20 @@
 
 The monitor is the microhypervisor: the only code that runs in VMX root mode after boot. It enforces the grants the [resource manager](../resource_manager/) assigns, isolates guest memory with EPT, confines Intel I350 DMA with VT-d, schedules vCPUs across cores and handles every VM exit. Drivers, services and container workloads run in sibling VMs above it.
 
-Current limitations: the monitor still builds and owns process page tables, traps CR3 changes and runs a worker VM per ordinary fork; the plan is to move these into each container's shim. [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) is the slow path for syscalls the shim cannot handle locally and is meant to shrink over time. The monitor and the shared network and file service are trusted.
+Current limitations: the monitor still builds and owns process page tables, traps CR3 changes and runs a fork VM per ordinary fork; the plan is to move these into each container's shim. [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) is the slow path for syscalls the shim cannot handle locally and is meant to shrink over time. The monitor and the shared network and file service are trusted.
 
 Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memory/](guest_memory/) (submodules of `guest_memory.rs`).
 
 - [capabilities.rs](capabilities.rs) — per-VM capability namespaces and grants.
 - [fork_state.rs](fork_state.rs) — ownership and lifecycle of a reserved exec image.
-- [child_processes.rs](child_processes.rs) — child process table and wait status for worker processes.
+- [child_processes.rs](child_processes.rs) — child process table and wait status for forked processes.
 - [core_rendezvous.rs](core_rendezvous.rs) — tracks cores using a VM's translations so they can be revoked.
 - [dma_grant.rs](dma_grant.rs) — guest-RAM-to-frame conversion for DMA. The [page table](guest_memory/page_table.rs) type is shared with EPT.
 - [exec_arguments.rs](exec_arguments.rs) — execve argument capture, interpreter lookup, /proc/self/exe and cmdline.
 - [exit_dispatch.rs](exit_dispatch.rs) — interrupt handling and emulated clock, CPU and random-word exits.
 - [exit_interruption_info.rs](exit_interruption_info.rs) — decodes VM-exit interruption info (NMI vs external).
 - [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) — slow path for Linux syscalls forwarded by the shim.
+- [generation.rs](generation.rs) — typed versions for reusable resources and cache refresh.
 - [guest_memory.rs](guest_memory.rs) — guest RAM, EPT, guest page tables, RPC endpoints and checked copies.
 - [helper_thread_pool.rs](helper_thread_pool.rs) — allocator for helper vCPUs and their RPC endpoints.
 - [i350_mmio_grant.rs](i350_mmio_grant.rs) — monitor-side I350 queue register programming.
@@ -30,13 +31,13 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [syscall_exit_profile.rs](syscall_exit_profile.rs) — per-vCPU VM-exit counters for diagnostics.
 - [syscall_fuzz.rs](syscall_fuzz.rs) — host fuzz test of the forwarded syscall path.
 - [topology.rs](../abi/topology.rs) — monitor core count and build-setting parser.
-- [v8_code_range_reservation.rs](v8_code_range_reservation.rs) — partially backed V8 JIT code range.
+- [jit_reservation.rs](jit_reservation.rs) — partially backed executable address range.
 - [vcpu_doorbells.rs](../ipc/vcpu_doorbells.rs) — lossless per-vCPU wake/sleep bits.
 - [vcpu_switch.S](vcpu_switch.S) — VM entry/exit assembly stub.
 - [virtual_tsc.rs](virtual_tsc.rs) — per-VM monotonic virtual time counter.
-- [vm_slot_lifecycle.rs](vm_slot_lifecycle.rs) — VM slot admission states and runtime requests.
+- [vcpu_lifecycle.rs](vcpu_lifecycle.rs) — vCPU admission states and runtime requests.
 - [vmcs_fields.rs](vmcs_fields.rs) — VMCS field encodings.
 - [vmx.rs](vmx.rs) — VMX enablement, VMCS setup and vCPU entry.
 - [vtd_iommu.rs](vtd_iommu.rs) — VT-d IOMMU driver confining NIC DMA.
-- [worker_threads.rs](worker_threads.rs) — Linux threads, futexes, clone/vfork/wait in worker VMs.
+- [thread_group.rs](thread_group.rs) — Linux threads, futexes, clone/vfork/wait in fork VMs.
 - [workload_package.rs](workload_package.rs) — read/pread/mmap of files packaged in the image.

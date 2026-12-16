@@ -4,7 +4,7 @@ Private submodules of [guest_memory.rs](../guest_memory.rs), which models each V
 
 - [page_table.rs](page_table.rs) — Page table storage and entry encoding.
 - [command_line.rs](command_line.rs) — Initial workload arguments.
-- [clock_slots.rs](clock_slots.rs) — bitmap of RPC endpoints with a pending timed request.
+- [timed_endpoints.rs](timed_endpoints.rs) — bitmap of RPC endpoints with a pending timed request.
 - [file_mappings.rs](file_mappings.rs) — file-backed mappings of packaged files and /proc/self/maps output.
 - [free_pages.rs](free_pages.rs) — highest-free-run search for the heap allocator.
 - [isolation_checks.rs](isolation_checks.rs) — test-only walkers asserting EPT and page-table isolation.
@@ -13,3 +13,5 @@ Private submodules of [guest_memory.rs](../guest_memory.rs), which models each V
 - [shared_mappings.rs](shared_mappings.rs) — shared anonymous frames and tmpfs file aliases.
 - [sparse_pages.rs](sparse_pages.rs) — sparse private data above the first 512 GiB.
 - [test_backing.rs](test_backing.rs) — lazily allocated RAM backing for host tests.
+
+- [rpc_endpoint_table.rs](rpc_endpoint_table.rs) — endpoint pages, connection grants and per-process routing.

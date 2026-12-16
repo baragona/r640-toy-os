@@ -168,13 +168,13 @@ pub(crate) fn msr(register: MsrRead) -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 #[derive(Clone, Copy)]
-pub(crate) enum Ipi {
+pub(crate) enum InterprocessorInterrupt {
     Nmi,
     InitAssert,
     InitDeassert,
     Startup(u8),
 }
-impl Ipi {
+impl InterprocessorInterrupt {
     pub fn bits(self) -> u32 {
         match self {
             Self::Nmi => 0x4400, // physical destination, assert, NMI delivery
@@ -191,7 +191,7 @@ pub(crate) enum MsrWrite {
     RestrictSpeculation,
     PredictorBarrier,
     FlushL1d,
-    Icr(u32, Ipi),
+    Icr(u32, InterprocessorInterrupt),
     Eoi,
 }
 pub(crate) fn write_msr(operation: MsrWrite) {

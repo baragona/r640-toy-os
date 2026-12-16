@@ -2,12 +2,12 @@
 
 Use the same noun in Rust, file names and documentation. The workspace
 test reads the last column as forbidden identifier components. An equals
-sign restricts a rule to a whole identifier. Architecture names such as
+sign restricts a rule to a whole identifier. A trailing star matches the start of a component. Use _* for a leading word and =prefix* for a literal prefix. Architecture names such as
 IA32_KERNEL_GS_BASE retain their vendor spelling in documentation.
 
 | Term | Meaning | Retired identifiers |
 | --- | --- | --- |
-| component_kind | What runs in a VM. Only a process has a ProcessBinding | =vmrole |
+| component_kind | What runs in a VM. Only a process has a ProcessBinding | =vmrole primary_* second_* third_* fourth_* nested_* sql web shell =v8* |
 | process_binding | Static assignment of process endpoints and stream ownership | |
 | process_state | Runtime lifecycle of a process, maintained separately from its binding | |
 | monitor | Hypervisor that enforces isolation and grants | |
@@ -22,11 +22,15 @@ IA32_KERNEL_GS_BASE retain their vendor spelling in documentation.
 | core | Physical execution resource hosting vCPUs | |
 | process | Linux application address space and process state | |
 | thread | Schedulable execution context within a process | |
-| fork_vm | VM currently used to run a forked child | |
+| fork_vm | VM currently used to run a forked child | worker* |
 | run_queue | Work eligible to run on a core | |
 | partition | Threads assigned to a core | |
 | page | 4096 bytes of mapped memory | |
 | frame | Physical page | |
+| bank | Independently allocated group of memory pages or page tables | |
+| image | Packaged executable content and its launch metadata | |
+| peer | Counterpart at the other end of a connection | |
+| rpc_endpoint_table | Per-domain RPC pages and their routing and timing state | |
 | region | Mapped range of pages | |
 | grant | Revocable right to a region or device | |
 | capability | Authority to perform an operation | |
@@ -40,7 +44,10 @@ IA32_KERNEL_GS_BASE retain their vendor spelling in documentation.
 | stream | Duplex byte connection over two rings | |
 | connection_index | Selects a parallel stream between two peers | |
 | message | Framed unit on a ring | |
-| index | Position in a named collection. Name the collection or the entry | =slot |
+| guest_phys | Physical address interpreted by a guest or EPT | |
+| host_phys | Physical address of backing memory on the host | |
+| guest_virt | Address translated by a guest page table | |
+| index | Position in a named collection. Name the collection or the entry | slot* |
 
 Use singular noun phrases for public types and plural names or Table or Set
 for collections. Name a file for its main type or job in snake_case. Keep

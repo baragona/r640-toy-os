@@ -29,7 +29,7 @@ pub(crate) const STREAM_PEER: Option<[u8; 4]> = match (option_env!("PRIVATE_STRE
     (Some(mode), Some(ip)) if matches!(mode.as_bytes(), b"1") => Some(if LOOPBACK_CLIENT { LOOPBACK } else { ipv4(ip) }),
     _ => None,
 };
-pub(crate) const SECOND_STREAM_PEER: Option<[u8; 4]> = match (STREAM_PEER, option_env!("SECOND_STREAM_IPV4")) {
+pub(crate) const UPSTREAM_STREAM_PEER: Option<[u8; 4]> = match (STREAM_PEER, option_env!("SECOND_STREAM_IPV4")) {
     (Some(_), Some(ip)) if !crate::shared_memory_mappings::guest_memory_layout::PAIR_COPY && !ip.is_empty() => Some(ipv4(ip)),
     _ => None,
 };

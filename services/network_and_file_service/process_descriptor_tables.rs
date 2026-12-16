@@ -4,16 +4,16 @@
 
 use crate::shared_memory_mappings::guest_memory_layout::PackageTable;
 use crate::{event_loop_descriptors::EventDescriptors, open_files::OpenFiles};
-use super::{Stream, SOCK_CLOEXEC, CONSOLE_ALIAS_BASE};
+use super::{SocketStream, SOCK_CLOEXEC, CONSOLE_ALIAS_BASE};
 use crate::open_descriptions::{DescriptorClose, DescriptorPool, DescriptorEntry};
 const ALIASES: usize = (crate::open_files::FILE_FD - CONSOLE_ALIAS_BASE) as usize;
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Backing { Console, Event, Package, File }
+pub(super) enum DescriptorBacking { Console, Event, Package, File }
 
 #[derive(Clone, Copy)]
-pub(super) struct Standard {
-    pub(super) backing: Backing,
+pub(super) struct StandardDescriptor {
+    pub(super) backing: DescriptorBacking,
     pub(super) flags: u64,
 }
 
@@ -21,7 +21,7 @@ pub(super) struct Standard {
 pub(super) struct DescriptorTable {
     pub(super) parent_pid: u32,
     console_aliases: [Option<DescriptorEntry<u64>>; ALIASES],
-    pub(super) stdio: [Option<Standard>; 3],
+    pub(super) stdio: [Option<StandardDescriptor>; 3],
     // None means absent. Some records FD_CLOEXEC for this process.
     pub(super) listener: Option<bool>,
     pub(super) streams: [Option<bool>; super::STREAM_COUNT],
@@ -31,19 +31,19 @@ impl DescriptorTable {
     pub(super) const INITIAL: Self = Self {
         parent_pid: 0,
         console_aliases: [None; ALIASES],
-        stdio: [Some(Standard { backing: Backing::Console, flags: 0 }); 3],
+        stdio: [Some(StandardDescriptor { backing: DescriptorBacking::Console, flags: 0 }); 3],
         listener: None,
         streams: [None; super::STREAM_COUNT],
     };
 
-    pub(super) fn contains(&self, fd: u64, listener: u64, streams: &[Stream]) -> bool {
+    pub(super) fn contains(&self, fd: u64, listener: u64, streams: &[SocketStream]) -> bool {
         self.stdio.get(fd as usize).is_some_and(Option::is_some)
             || fd == listener && self.listener.is_some()
             || self.stream(streams, fd).is_some()
             || fd.checked_sub(CONSOLE_ALIAS_BASE).is_some_and(|i| self.console_aliases.get(i as usize).is_some_and(Option::is_some))
     }
 
-    pub(super) fn alias_slot(&mut self, fd: u64) -> Option<&mut Option<DescriptorEntry<u64>>> {
+    pub(super) fn alias_entry(&mut self, fd: u64) -> Option<&mut Option<DescriptorEntry<u64>>> {
         self.console_aliases.get_mut(fd.checked_sub(CONSOLE_ALIAS_BASE)? as usize)
     }
 
@@ -71,22 +71,22 @@ impl DescriptorTable {
 
     // Each pool installs its replacement first, releasing any previous
     // handle in that pool. Only a different old pool still needs cleanup.
-    pub(super) fn replace_standard(&mut self, fd: u64, next: Option<Standard>,
+    pub(super) fn replace_standard(&mut self, fd: u64, next: Option<StandardDescriptor>,
         packages: PackageTable<'_>, files: &mut OpenFiles,
         events: &mut EventDescriptors<'_>) {
         let old = core::mem::replace(&mut self.stdio[fd as usize], next);
         let Some(old) = old else { return; };
         if next.is_some_and(|new| new.backing == old.backing) { return; }
         match old.backing {
-            Backing::Console => {}
-            Backing::Package => { packages.close(fd); }
-            Backing::File => { files.close(fd); }
-            Backing::Event => { events.close(fd); }
+            DescriptorBacking::Console => {}
+            DescriptorBacking::Package => { packages.close(fd); }
+            DescriptorBacking::File => { files.close(fd); }
+            DescriptorBacking::Event => { events.close(fd); }
         }
     }
 
-    pub(super) fn stream<'s>(&self, streams: &'s [Stream], fd: u64) -> Option<&'s Stream> {
-        let index = Stream::index(streams, fd)?;
+    pub(super) fn stream<'s>(&self, streams: &'s [SocketStream], fd: u64) -> Option<&'s SocketStream> {
+        let index = SocketStream::index(streams, fd)?;
         streams.get(index).filter(|_| self.owns(index))
     }
 

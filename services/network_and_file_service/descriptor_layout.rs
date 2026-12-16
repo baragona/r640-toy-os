@@ -41,7 +41,7 @@ pub(crate) const INDEPENDENT_DIALS: bool = SEPARATE_LISTENER
 // loopback listener instead reserves an accept slot and a second upstream.
 pub(crate) const STREAM_COUNT: usize = if crate::shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE {
     ConnectionIndex::COUNT + 2
-} else if INDEPENDENT_DIALS && crate::ethernet_ipv4_udp::SECOND_STREAM_PEER.is_some() {
+} else if INDEPENDENT_DIALS && crate::ethernet_ipv4_udp::UPSTREAM_STREAM_PEER.is_some() {
     2 * ConnectionIndex::COUNT
 } else if INDEPENDENT_DIALS && crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
     // Accept uses all but the reserved outbound slot.

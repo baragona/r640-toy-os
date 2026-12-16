@@ -4,7 +4,7 @@
 // Function zero is exclusively assigned. Only the monitor maps its BAR.
 // No guest operand is interpreted as a register offset, DMA base or host pointer.
 use super::guest_memory::DMA;
-use crate::mmio::Mmio;
+use crate::mmio::MmioWindow;
 use crate::tsc_ticks;
 use core::hint::spin_loop;
 
@@ -27,10 +27,10 @@ const BUFFER: usize = 2048;
 const QUEUE_ENABLE: u32 = 1 << 25;
 const SRRCTL_ADVANCED_ONE_BUFFER: u32 = 1 << 25;
 
-struct Port {
-    regs: Mmio,
+struct NicPort {
+    regs: MmioWindow,
 }
-impl Port {
+impl NicPort {
     fn wait_for(&self, offset: usize, mask: u32, expected: u32) -> Option<()> {
         let start = tsc_ticks::read();
         while self.regs.r32(offset)? & mask != expected {
@@ -54,7 +54,7 @@ impl Port {
         )?;
         self.wait_for(base + QUEUE_CONTROL, QUEUE_ENABLE, QUEUE_ENABLE)
     }
-    fn open(bar: Mmio) -> Option<(Self, [u8; 6])> {
+    fn open(bar: MmioWindow) -> Option<(Self, [u8; 6])> {
         let port = Self { regs: bar };
         const CTRL: usize = 0;
         const IMC: usize = 0xd8;
@@ -92,13 +92,13 @@ impl Port {
 }
 
 pub struct I350Device {
-    port: Port,
+    port: NicPort,
     mac: u64,
     started: bool,
 }
 impl I350Device {
-    pub fn open(bar: Mmio) -> Option<Self> {
-        let (port, bytes) = Port::open(bar)?;
+    pub fn open(bar: MmioWindow) -> Option<Self> {
+        let (port, bytes) = NicPort::open(bar)?;
         let mut mac = [0; 8];
         mac[..6].copy_from_slice(&bytes);
         Some(Self {
@@ -119,7 +119,7 @@ impl I350Device {
             port.regs.w32(TCTL, (64 << 12) | (15 << 4) | 0xa)?; // enable TX and pad short packets
             port.regs.w32(RCTL, (1 << 26) | (1 << 15) | 2)?; // strip CRC, accept broadcasts, enable RX
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            port.regs.w32(RXQ + TAIL, (SLOTS - 1) as u32)?;
+            port.regs.w32(RXQ + TAIL, (DESCRIPTOR_COUNT - 1) as u32)?;
             self.started = true;
             return Some(self.mac);
         }

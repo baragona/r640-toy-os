@@ -11,8 +11,8 @@ pub struct InvalidCursor;
 
 // The cursor is the event word. Keep the writer separate from peer observers.
 #[derive(Clone, Copy)]
-struct Event<'a>(&'a AtomicU32);
-impl Event<'_> {
+struct RingEvent<'a>(&'a AtomicU32);
+impl RingEvent<'_> {
     fn observe(self) -> u32 { self.0.load(Acquire) }
     fn publish(self, value: u32) { self.0.store(value, Release); }
 }
@@ -61,7 +61,7 @@ impl<const N: usize> RingWriter<'_, N> {
         if N == 0 { return Err(InvalidCursor); }
         let mut room = capacity;
         for cursor in self.readers {
-            let used = distance(head, Event(cursor).observe(), capacity)?;
+            let used = distance(head, RingEvent(cursor).observe(), capacity)?;
             room = room.min(capacity - used);
         }
         Ok(room)
@@ -102,7 +102,7 @@ impl<const N: usize> RingWriter<'_, N> {
             cell.store(byte, Relaxed);
         }
         if !live() { return Ok(None); }
-        if n > 0 { Event(self.head).publish(advance(head, n, self.bytes.len())); }
+        if n > 0 { RingEvent(self.head).publish(advance(head, n, self.bytes.len())); }
         Ok(Some(n))
     }
 }
@@ -116,14 +116,14 @@ impl RingWriter<'_, 1> {
         for (cell, &byte) in self.bytes.iter().zip(src) { cell.store(byte, Relaxed); }
         prepare();
         length.store(src.len() as u32, Relaxed);
-        Event(self.head).publish(advance(head, 1, 1));
+        RingEvent(self.head).publish(advance(head, 1, 1));
         true
     }
 }
 
 impl RingReader<'_> {
     pub fn frame_pending(&self) -> bool {
-        Event(self.head).observe() != self.cursor.load(Relaxed)
+        RingEvent(self.head).observe() != self.cursor.load(Relaxed)
     }
 
     // Consume invalid frames once so a bad peer cannot wedge the next
@@ -132,7 +132,7 @@ impl RingReader<'_> {
         -> Result<Option<usize>, InvalidCursor>
     {
         let cursor = self.cursor.load(Relaxed);
-        let head = Event(self.head).observe();
+        let head = RingEvent(self.head).observe();
         if head == cursor { return Ok(None); }
         let n = length.load(Relaxed) as usize;
         let valid = distance(head, cursor, 1) == Ok(1)
@@ -140,12 +140,12 @@ impl RingReader<'_> {
         if valid {
             for (out, cell) in dst[..n].iter_mut().zip(self.bytes) { *out = cell.load(Relaxed); }
         }
-        Event(self.cursor).publish(head);
+        RingEvent(self.cursor).publish(head);
         if valid { Ok(Some(n)) } else { Err(InvalidCursor) }
     }
 
     fn pending(&self, cursor: u32) -> Result<usize, InvalidCursor> {
-        distance(Event(self.head).observe(), cursor, self.bytes.len())
+        distance(RingEvent(self.head).observe(), cursor, self.bytes.len())
     }
 
     pub fn available(&self) -> Result<usize, InvalidCursor> {
@@ -176,7 +176,7 @@ impl RingReader<'_> {
         // Pair with the staging fence through any reused cell we read.
         if n != 0 { fence(Acquire); }
         if !live() { dst[..n].fill(0); return Ok(None); }
-        if n > 0 && !peek { Event(self.cursor).publish(advance(cursor, n, self.bytes.len())); }
+        if n > 0 && !peek { RingEvent(self.cursor).publish(advance(cursor, n, self.bytes.len())); }
         Ok(Some(n))
     }
 }

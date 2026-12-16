@@ -6,13 +6,13 @@
 // named files and four anonymous ones before most application tables existed.
 // A small writable directory can use a smaller metadata budget without
 // changing the byte quota or reserving database-sized tables on the stack.
-pub(crate) const MOUNTED_FILES: usize = crate::shared_memory_mappings::guest_memory_layout::tmpfs_slots(option_env!("CONTAINER_TMPFS_SLOTS"));
+pub(crate) const MOUNTED_FILES: usize = crate::shared_memory_mappings::guest_memory_layout::tmpfs_file_count(option_env!("CONTAINER_TMPFS_SLOTS"));
 const IMAGE_TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
     if crate::shared_memory_mappings::guest_memory_layout::LARGE_SERVICE_STACK { 2 * MOUNTED_FILES } else { MOUNTED_FILES }
 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 {
     // Two overlapping Passenger worker handshakes, each with 72 temporary files.
     144
-} else if crate::shared_memory_mappings::guest_memory_layout::PREFORK || crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS { 24 }
+} else if crate::shared_memory_mappings::guest_memory_layout::HAS_FORK_GROUP || crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS { 24 }
 else { 0 };
 // File-operation tests need temporary files even for a read-only guest.
 // Keep the image quotas unchanged for ELF layout and mapping checks.
@@ -34,9 +34,9 @@ pub(crate) fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
 }
 // A mounted tree can shard its files across many small cache directories.
 pub(crate) const TEMP_DIRS: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
-    let slots = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("CONTAINER_TMPFS_DIRS"), MOUNTED_FILES / 2, 512);
-    assert!(slots >= 16);
-    slots
+    let file_count = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("CONTAINER_TMPFS_DIRS"), MOUNTED_FILES / 2, 512);
+    assert!(file_count >= 16);
+    file_count
 } else if TEMP_FILES == 0 { 4 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 40 } else { 16 };
 #[cfg(large_tmpfs)]
 pub(crate) const TEMP_BLOCKS: usize = match usize::from_str_radix(env!("CONTAINER_TMPFS_MIB"), 10) {

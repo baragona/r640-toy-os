@@ -30,19 +30,19 @@ pub use guest_layout::*;
 const _: () = assert!(core::mem::align_of::<RpcPage>() == 4096);
 #[path = "package_table.rs"]
 mod package_table;
-pub use package_table::{PackageSlots, PackageTable};
+pub use package_table::{PackageDescriptorPool, PackageTable};
 
 pub const PACKAGE_FD: u64 = 24;
-pub const PACKAGE_SLOTS: usize = 8;
+pub const PACKAGE_HANDLE_COUNT: usize = 8;
 // The final handle is reserved for stdin redirected from an image file.
-const PACKAGE_HANDLES: usize = PACKAGE_SLOTS + 1;
+const PACKAGE_HANDLES: usize = PACKAGE_HANDLE_COUNT + 1;
 // Fork copies handles and shares descriptions. Spread both across the
 // service's existing reply pages. No extra mappings or writers are needed.
 const TABLES_PER_PAGE: usize = PROCESS_TABLES.div_ceil(SOCKET_ENDPOINTS);
 const PACKAGE_DESCRIPTIONS: usize = budget(option_env!("PACKAGE_DESCRIPTIONS"),
-    PACKAGE_SLOTS * PROCESS_TABLES, PACKAGE_SLOTS * PROCESS_TABLES);
+    PACKAGE_HANDLE_COUNT * PROCESS_TABLES, PACKAGE_HANDLE_COUNT * PROCESS_TABLES);
 const DESCRIPTIONS_PER_PAGE: usize = PACKAGE_DESCRIPTIONS.div_ceil(SOCKET_ENDPOINTS);
-const _: () = assert!(PACKAGE_DESCRIPTIONS >= PACKAGE_SLOTS);
+const _: () = assert!(PACKAGE_DESCRIPTIONS >= PACKAGE_HANDLE_COUNT);
 // One atomic word publishes the one-based description and descriptor flag
 // together. Zero is vacant. Only the service mutates flags, the monitor
 // copies the whole word at fork and reads the description for mmap.
@@ -121,7 +121,7 @@ pub struct RpcPage {
     // Only the monitor writes these fields on the socket call page.
     pub file_table: PublishedValue<AtomicU8>,
     pub inherited_pid: AtomicU32, // reply page: file descriptors installed by the service
-    pub worker_program: PublishedValue<AtomicU32>, // one-based executable grant, zero before exec
+    pub fork_vm_program: PublishedValue<AtomicU32>, // one-based executable grant, zero before exec
     pub service_generation: PublishedValue<AtomicU32>, // primary call page: new supervised prefork process
     pub exited_generation: PublishedValue<AtomicU32>, // primary call page: release this process's file table after fork inheritance
     pub fork_generation: PublishedValue<AtomicU32>, // published before parent or child returns to userspace
@@ -168,7 +168,7 @@ impl RpcPage {
             waiting_for_reply: AtomicU8::new(0),
             file_table: PublishedValue::new(AtomicU8::new(u8::MAX)),
             inherited_pid: AtomicU32::new(0),
-            worker_program: PublishedValue::new(AtomicU32::new(0)),
+            fork_vm_program: PublishedValue::new(AtomicU32::new(0)),
             fork_parent_table: PublishedValue::new(AtomicU8::new(0)),
             service_generation: PublishedValue::new(AtomicU32::new(0)),
             exited_generation: PublishedValue::new(AtomicU32::new(0)),
@@ -181,7 +181,7 @@ impl RpcPage {
     }
 }
 #[test]
-fn worker_reply_replaces_the_entire_working_directory() {
+fn fork_vm_reply_replaces_the_entire_working_directory() {
     let page = RpcPage::empty();
     let mut out = [0; 255];
     for path in [b"/first/child".as_slice(), b"/", &[b'x'; 255]] {
@@ -200,16 +200,16 @@ mod tests {
     use super::*;
     #[test]
     fn mounted_file_budget_preserves_defaults_and_accepts_explicit_limits() {
-        assert_eq!(tmpfs_slots(None), 192);
-        assert_eq!(tmpfs_slots(Some("")), 192);
-        assert_eq!(tmpfs_slots(Some("32")), 32);
-        assert_eq!(tmpfs_slots(Some("384")), 384);
+        assert_eq!(tmpfs_file_count(None), 192);
+        assert_eq!(tmpfs_file_count(Some("")), 192);
+        assert_eq!(tmpfs_file_count(Some("32")), 32);
+        assert_eq!(tmpfs_file_count(Some("384")), 384);
     }
 
     #[test]
     #[should_panic(expected = "requested resource exceeds capacity")]
     fn mounted_file_budget_rejects_oversized_tables() {
-        tmpfs_slots(Some("385"));
+        tmpfs_file_count(Some("385"));
     }
 
     #[test]
@@ -285,21 +285,21 @@ fn reply_binding_rejects_another_process_endpoint_index_in_the_same_bank() {
     let roles = [ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::StreamWriter)];
     assert!(ComponentKind::Process(ProcessBinding::Application).accepts_reply(0, 0, &roles));
     assert!(!ComponentKind::Process(ProcessBinding::Application).accepts_reply(1, 0, &roles));
-    let shell = ComponentKind::Process(ProcessBinding::StreamWriter).application_endpoint_index().unwrap();
-    assert!(!ComponentKind::Process(ProcessBinding::Application).accepts_reply(shell, shell, &roles));
+    let stream_writer = ComponentKind::Process(ProcessBinding::StreamWriter).application_endpoint_index().unwrap();
+    assert!(!ComponentKind::Process(ProcessBinding::Application).accepts_reply(stream_writer, stream_writer, &roles));
     assert!(!ComponentKind::Process(ProcessBinding::StreamWriter).accepts_reply(0, 0, &roles));
-    assert!(ComponentKind::Process(ProcessBinding::StreamWriter).accepts_reply(shell, 0, &roles));
+    assert!(ComponentKind::Process(ProcessBinding::StreamWriter).accepts_reply(stream_writer, 0, &roles));
 }
 
 #[test]
 fn leased_peer_endpoint_bank_exclude_all_process_leaders() {
     if !PEER_FORK { return; }
     assert!(THREAD_POOL_ENDPOINTS.iter().copied().eq(1..=THREAD_POOL_LIMIT));
-    for leader in core::iter::once(0).chain((0..BANK_WORKERS).map(worker_endpoint_index)) {
+    for leader in core::iter::once(0).chain((0..BANK_FORK_VMS).map(fork_vm_endpoint_index)) {
         assert!(!THREAD_POOL_ENDPOINTS.contains(&leader));
     }
     for endpoint_index in 1..=THREAD_POOL_LIMIT {
-        assert!(endpoint_index < PEER_THREAD_SLOTS);
+        assert!(endpoint_index < PEER_THREAD_CAPACITY);
         assert!(!ComponentKind::Process(ProcessBinding::Peer).accepts_reply(endpoint_index, 0, &[]));
     }
 }
@@ -308,7 +308,7 @@ fn leased_peer_endpoint_bank_exclude_all_process_leaders() {
 fn application_threads_never_receive_exec_replies() {
     if !CONTAINER_PROCESS { return; }
     let roles = [ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::ExecGroup)];
-    let mut used = [false; PRIMARY_ENDPOINTS];
+    let mut used = [false; APPLICATION_ENDPOINTS];
     used[exec_thread_endpoint_index(0)] = true;
     for vcpu_index in 0..application_endpoint_capacity(&roles) {
         let endpoint_index = application_thread_endpoint_index(vcpu_index);

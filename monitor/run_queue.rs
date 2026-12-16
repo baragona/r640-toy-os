@@ -322,11 +322,11 @@ mod tests {
 mod vcpu_doorbells;
 #[cfg(not(test))]
 use toy_ipc::vcpu_doorbells;
-pub use vcpu_doorbells::{VcpuDoorbells, BELL_BANK_SLOTS};
+pub use vcpu_doorbells::{VcpuDoorbells, DOORBELLS_PER_WORD};
 
 #[cfg(test)]
 #[test]
-fn independent_parked_slots_and_early_notifications() {
+fn independent_parked_entries_and_early_notifications() {
     let bells = VcpuDoorbells::<4>::new();
     for id in [1, 32, 65, 127] { bells.wait(id); }
     bells.ring(65);
@@ -418,7 +418,7 @@ impl WaitHint {
 }
 
 #[test]
-fn futex_timer_skips_future_waits_and_handles_slot_reuse() {
+fn futex_timer_skips_future_waits_and_handles_entry_reuse() {
     let hint = WaitHint::new();
     assert!(!hint.parked() && !hint.due(u64::MAX));
     hint.publish(None);

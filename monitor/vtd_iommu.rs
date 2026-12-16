@@ -13,10 +13,10 @@ pub enum DmaAccess {
     ReadWrite,
 }
 const ZERO_LENGTH_READ: u64 = 1 << 22;
-pub fn supports_write_only(regs: &Mmio) -> Option<bool> {
+pub fn supports_write_only(regs: &MmioWindow) -> Option<bool> {
     Some(regs.r64(CAP)? & ZERO_LENGTH_READ != 0)
 }
-use crate::mmio::Mmio;
+use crate::mmio::MmioWindow;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 // VT-d legacy-mode register offsets in bytes from the remapping unit base.
@@ -29,7 +29,7 @@ const IQT: usize = 0x88;
 const IQA: usize = 0x90;
 const IRTA: usize = 0xb8;
 
-fn wait(regs: &Mmio, bit: u32, set: bool) -> Option<()> {
+fn wait(regs: &MmioWindow, bit: u32, set: bool) -> Option<()> {
     for _ in 0..1_000_000 {
         if (regs.r32(GSTS)? & bit != 0) == set {
             return Some(());
@@ -38,7 +38,7 @@ fn wait(regs: &Mmio, bit: u32, set: bool) -> Option<()> {
     }
     None
 }
-fn cmd(regs: &Mmio, value: u32, bit: u32) -> Option<()> {
+fn cmd(regs: &MmioWindow, value: u32, bit: u32) -> Option<()> {
     regs.w32(GCMD, value)?;
     wait(regs, bit, true)
 }
@@ -109,7 +109,7 @@ impl DmaDomain {
     }
     pub fn install(
         &mut self,
-        r: Mmio,
+        r: MmioWindow,
         bdf: u16,
         base: usize,
         pages: DmaPages,

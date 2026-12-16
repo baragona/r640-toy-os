@@ -7,13 +7,13 @@ use super::{
     forwarded_linux_syscalls::SyscallState,
     guest_memory::{self, ExtendedPageTable, GuestRam, PAGE, STACK_TOP},
     service_request_encoding::{HEADER, LIMIT},
-    worker_threads::ThreadGroup,
+    thread_group::ThreadGroup,
     vmx::GuestRegisters,
 };
 
-struct Generator(u64);
+struct SyscallGenerator(u64);
 
-impl Generator {
+impl SyscallGenerator {
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
@@ -54,7 +54,7 @@ fn generated_linux_syscalls_preserve_private_memory_and_bound_ipc() {
     let mut process = SyscallState::new(1);
     let seed = std::env::var("TOY_FUZZ_SEED").map_or(0x640, |s| s.parse().unwrap());
     assert_ne!(seed, 0);
-    let mut rng = Generator(seed);
+    let mut rng = SyscallGenerator(seed);
     let numbers = [
         0,
         1,

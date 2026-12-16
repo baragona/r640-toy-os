@@ -37,7 +37,7 @@ pub fn prepare(
     header: &mut [u64; super::argv_environment_staging::STACK_WORDS],
 ) -> Option<()> {
     // The shim chooses argv and envp for the supplied executable variant.
-    use super::launch_packet_limits::{MAIN, SHELL, SQL_RECOVERY, SQL_WRITER};
+    use super::launch_packet_limits::{MAIN, STREAM_WRITER, RECOVERY_CLIENT, STORAGE_WRITER};
     let role = boot.variant;
     if role == super::launch_packet_limits::EXEC {
         return super::argv_environment_staging::initialize(header, boot.aux_image()?, random, boot.exec_counts, boot.exec_filename);
@@ -46,7 +46,7 @@ pub fn prepare(
         workload::ARGS
     } else {
         match option_env!("LINUX_EXECUTABLE") {
-                Some("dropbearmulti") if role == SHELL => &[b"/bin/bash", b"--noprofile", b"--norc", b"-s"],
+                Some("dropbearmulti") if role == STREAM_WRITER => &[b"/bin/bash", b"--noprofile", b"--norc", b"-s"],
                 Some("dropbearmulti") => &[b"dropbear", b"-i", b"-E", b"-m", b"-s", b"-w", b"-k", b"-z", b"-R", b"-D", b"/auth"],
                 Some("openssl") if option_env!("LINUX_MODE") == Some("tls-server") => &[
                     b"/openssl", b"s_server", b"-4", b"-accept", b"8080", b"-cert", b"/identity.pem",
@@ -71,20 +71,20 @@ pub fn prepare(
                 ],
                 Some("bash") => &[b"/bin/bash", b"--noprofile", b"--norc", b"-c",
                     br#"for n in 6 7; do ((sum+=n)); done; printf 'bash %s sum=%d\n' "$BASH_VERSION" "$sum""#],
-                Some("sqlite3") if option_env!("LINUX_MODE") == Some("sqlite-contention") && role == SQL_WRITER => &[
+                Some("sqlite3") if option_env!("LINUX_MODE") == Some("sqlite-contention") && role == STORAGE_WRITER => &[
                     b"/sqlite3", b"-batch", b"/db", b"BEGIN IMMEDIATE; UPDATE t SET v=99;", b".read /hold",
                 ],
-                Some("sqlite3") if option_env!("LINUX_MODE") == Some("sqlite-contention") && role == SQL_RECOVERY => &[
+                Some("sqlite3") if option_env!("LINUX_MODE") == Some("sqlite-contention") && role == RECOVERY_CLIENT => &[
                     b"/sqlite3", b"-batch", b"/db", b".read /contend.sql",
                 ],
                 Some("sqlite3") if option_env!("LINUX_MODE") == Some("sqlite-contention") => &[
                     b"/sqlite3", b"-batch", b"/db", b"CREATE TABLE t(v); INSERT INTO t VALUES(17);",
                 ],
-                Some("sqlite3") if role == SQL_WRITER => &[
+                Some("sqlite3") if role == STORAGE_WRITER => &[
                     b"/sqlite3", b"-batch", b"/db",
                     b"SELECT 'fresh='||v FROM t WHERE k=1; PRAGMA cache_size=2; BEGIN IMMEDIATE; UPDATE t SET v=99 WHERE k=1; INSERT INTO t SELECT k+100,zeroblob(700) FROM t; COMMIT;",
                 ],
-                Some("sqlite3") if role == SQL_RECOVERY => &[
+                Some("sqlite3") if role == RECOVERY_CLIENT => &[
                     b"/sqlite3", b"-batch", b"/db",
                     b"SELECT 'recovered='||v||' count='||(SELECT count(*) FROM t) FROM t WHERE k=1; PRAGMA integrity_check;",
                 ],

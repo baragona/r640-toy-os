@@ -1,18 +1,18 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // SSH shell channel: one private duplex channel between the SSH session and the shell VM.
-pub struct ShellIo {
-    input: Buffer,
-    output: Buffer,
+pub struct StreamBridge {
+    input: StreamBuffer,
+    output: StreamBuffer,
     attached: bool,
     input_closed: bool,
     output_closed: bool,
 }
-struct Buffer {
+struct StreamBuffer {
     bytes: [u8; 1024],
     used: usize,
 }
-impl Buffer {
+impl StreamBuffer {
     const fn new() -> Self {
         Self {
             bytes: [0; 1024],
@@ -39,11 +39,11 @@ impl Buffer {
         n as i64
     }
 }
-impl ShellIo {
+impl StreamBridge {
     pub const fn new() -> Self {
         Self {
-            input: Buffer::new(),
-            output: Buffer::new(),
+            input: StreamBuffer::new(),
+            output: StreamBuffer::new(),
             attached: false,
             input_closed: false,
             output_closed: false,
@@ -56,15 +56,15 @@ impl ShellIo {
         self.attached = true;
         0
     }
-    pub fn read(&mut self, shell: bool, buf: &mut [u8]) -> i64 {
-        if shell {
+    pub fn read(&mut self, stream_writer: bool, buf: &mut [u8]) -> i64 {
+        if stream_writer {
             self.input.read(buf, self.input_closed)
         } else {
             self.output.read(buf, self.output_closed)
         }
     }
-    pub fn write(&mut self, shell: bool, bytes: &[u8]) -> i64 {
-        if shell {
+    pub fn write(&mut self, stream_writer: bool, bytes: &[u8]) -> i64 {
+        if stream_writer {
             self.output.write(bytes)
         } else if self.input_closed {
             -32
@@ -72,8 +72,8 @@ impl ShellIo {
             self.input.write(bytes)
         }
     }
-    pub fn half_close(&mut self, shell: bool) {
-        if shell {
+    pub fn half_close(&mut self, stream_writer: bool) {
+        if stream_writer {
             self.output_closed = true
         } else {
             self.input_closed = true

@@ -13,8 +13,8 @@ enum ProcessState {
     Exited(i32),
 }
 #[derive(Clone, Copy)]
-struct Child {
-    worker_index: usize,
+struct ChildProcess {
+    fork_vm_index: usize,
     pid: ProcessId,
     state: ProcessState,
 }
@@ -45,25 +45,25 @@ impl FatalSignal {
 }
 
 pub struct ChildTable<const N: usize> {
-    slots: [Option<Child>; N],
+    children: [Option<ChildProcess>; N],
 }
 impl<const N: usize> ChildTable<N> {
-    pub const fn new() -> Self { Self { slots: [None; N] } }
+    pub const fn new() -> Self { Self { children: [None; N] } }
 
     pub fn start(&mut self, child_index: usize, pid: i32) -> Option<()> {
         if child_index >= N || pid <= 0 || self.contains(pid) || self.running_pid(child_index).is_some() { return None; }
-        let entry = self.slots.iter_mut().find(|entry| entry.is_none())?;
-        *entry = Some(Child { worker_index: child_index, pid: ProcessId(pid), state: ProcessState::Running });
+        let entry = self.children.iter_mut().find(|entry| entry.is_none())?;
+        *entry = Some(ChildProcess { fork_vm_index: child_index, pid: ProcessId(pid), state: ProcessState::Running });
         Some(())
     }
 
     pub fn contains(&self, pid: i32) -> bool {
-        self.slots.iter().flatten().any(|child| child.pid == ProcessId(pid))
+        self.children.iter().flatten().any(|child| child.pid == ProcessId(pid))
     }
 
     pub fn running_pid(&self, child_index: usize) -> Option<i32> {
-        self.slots.iter().flatten()
-            .find(|child| child.worker_index == child_index && child.state == ProcessState::Running)
+        self.children.iter().flatten()
+            .find(|child| child.fork_vm_index == child_index && child.state == ProcessState::Running)
             .map(|child| child.pid.0)
     }
 
@@ -78,7 +78,7 @@ impl<const N: usize> ChildTable<N> {
     }
 
     pub fn terminated(&mut self, child_index: usize, termination: ChildTermination) -> Option<(i32, i32)> {
-        let child = self.slots.iter_mut().flatten().find(|c| c.worker_index == child_index && c.state == ProcessState::Running)?;
+        let child = self.children.iter_mut().flatten().find(|c| c.fork_vm_index == child_index && c.state == ProcessState::Running)?;
         let status = match termination {
             ChildTermination::Exit(code) => i32::from(code) << 8,
             ChildTermination::Signal(sig) => sig as i32,
@@ -96,7 +96,7 @@ impl<const N: usize> ChildTable<N> {
 
     pub fn collect(&mut self, pid: i32, mut copy_status: impl FnMut(i32, i32) -> bool) -> i64 {
         let mut running = false;
-        for entry in &mut self.slots {
+        for entry in &mut self.children {
             let Some(child) = *entry else { continue };
             if pid != -1 && child.pid != ProcessId(pid) { continue; }
             match child.state {
@@ -129,7 +129,7 @@ fn wait_distinguishes_running_missing_and_reapable_children() {
 }
 
 #[test]
-fn parent_reaps_a_faulted_child_by_signal_and_can_reuse_the_slot() {
+fn parent_reaps_a_faulted_child_by_signal_and_can_reuse_the_entry() {
     let mut children = ChildTable::<1>::new();
     children.start(0, 11).unwrap();
     let sig = FatalSignal::from_exception(0x8000_0b0d).unwrap();
@@ -164,7 +164,7 @@ fn replacing_an_unreaped_child_keeps_both_wait_statuses() {
 }
 
 #[test]
-fn breakpoint_terminates_the_worker_and_delivers_sigtrap_once() {
+fn breakpoint_terminates_the_fork_vm_and_delivers_sigtrap_once() {
     let mut children = ChildTable::<1>::new();
     children.start(0, 42).unwrap();
     let signal = FatalSignal::from_exception(0x8000_0603).unwrap();
@@ -179,9 +179,9 @@ fn breakpoint_terminates_the_worker_and_delivers_sigtrap_once() {
 
 // A child can outlive its parent's execution slot. Keep the VM index for
 // routing exit reports, but compare both fields for process membership.
-pub(crate) struct ParentSlot(core::sync::atomic::AtomicU64);
+pub(crate) struct ParentBinding(core::sync::atomic::AtomicU64);
 
-impl ParentSlot {
+impl ParentBinding {
     pub const fn new() -> Self { Self(core::sync::atomic::AtomicU64::new(0)) }
 
     fn encode(vm: usize, pid: u32) -> u64 {
@@ -206,8 +206,8 @@ impl ParentSlot {
 }
 
 #[test]
-fn worker_parent_identity_survives_vm_reuse() {
-    let parent = ParentSlot::new();
+fn fork_vm_parent_identity_survives_vm_reuse() {
+    let parent = ParentBinding::new();
     assert_eq!(parent.vm(), None);
     assert!(!parent.claim(usize::MAX, 1));
     assert!(parent.claim(7, 42));

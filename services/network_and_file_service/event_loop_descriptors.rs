@@ -14,12 +14,12 @@ pub(super) const PIPE_BYTES: usize = crate::shared_memory_mappings::guest_memory
 // Each process has N descriptor slots. All processes draw pipe pairs from
 // the service's shared object pool, even when they reuse the same fd numbers.
 const PIPE_BUFFERS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("PIPE_BUFFERS"), N / 2, OBJECTS / 2);
-struct Queue<const BYTES: usize> {
+struct PipeQueue<const BYTES: usize> {
     bytes: [AtomicU8; BYTES],
     head: AtomicU32,
     cursor: AtomicU32,
 }
-impl<const BYTES: usize> Queue<BYTES> {
+impl<const BYTES: usize> PipeQueue<BYTES> {
     const EMPTY: Self = Self {
         bytes: [const { AtomicU8::new(0) }; BYTES],
         head: AtomicU32::new(0), cursor: AtomicU32::new(0),
@@ -33,9 +33,9 @@ impl<const BYTES: usize> Queue<BYTES> {
     }
 }
 
-pub struct PipeBuffers([Queue<PIPE_BYTES>; PIPE_BUFFERS]);
+pub struct PipeBuffers([PipeQueue<PIPE_BYTES>; PIPE_BUFFERS]);
 impl PipeBuffers {
-    pub const fn new() -> Self { Self([const { Queue::EMPTY }; PIPE_BUFFERS]) }
+    pub const fn new() -> Self { Self([const { PipeQueue::EMPTY }; PIPE_BUFFERS]) }
 }
 pub use crate::descriptor_layout::{BASE, FD_LIMIT, PRIVATE_INET, FIRST_STREAM, LOW_STREAMS, PROVISIONAL_END, SOCKET_END};
 use crate::descriptor_layout::{N, STREAM_COUNT};
@@ -63,10 +63,10 @@ const NONBLOCK: u64 = 0x800;
 const ASYNC: u64 = 0x2000;
 const CLOEXEC: u64 = 0x80000;
 #[derive(Clone, Copy, PartialEq)]
-enum Target { Event(usize), Socket(u64) }
+enum WatchTarget { Event(usize), Socket(u64) }
 
 #[derive(Clone, Copy)]
-struct Watch {
+struct PollWatch {
     // Socket watches need only the descriptor number. Aliased events
     // also retain the object index from their descriptor slot.
     fd: u16,
@@ -75,36 +75,36 @@ struct Watch {
     delivered: u32,
     data: [u8; 8],
 }
-impl Watch {
-    fn target(&self) -> Target {
-        self.object.map_or(Target::Socket(u64::from(self.fd)), |i| Target::Event(usize::from(i)))
+impl PollWatch {
+    fn target(&self) -> WatchTarget {
+        self.object.map_or(WatchTarget::Socket(u64::from(self.fd)), |i| WatchTarget::Event(usize::from(i)))
     }
 }
 // The largest watch array sets the size of every event object on the service stack.
-const _: () = assert!(core::mem::size_of::<Option<Watch>>() <= 20);
+const _: () = assert!(core::mem::size_of::<Option<PollWatch>>() <= 20);
 const _: () = assert!(SOCKET_END <= u16::MAX as u64);
 
 // A sequenced pair uses the existing receive buffer as a one-record queue.
 // Occupancy is separate from length so empty records survive a round trip.
 #[derive(Clone, Copy, PartialEq)]
-enum Delivery { Stream, Empty, Queued(u32) }
-impl Delivery {
+enum MessageDelivery { Stream, Empty, Queued(u32) }
+impl MessageDelivery {
     fn queued(self) -> bool { matches!(self, Self::Queued(_)) }
 }
 
 #[derive(Clone, Copy)]
-enum Object {
-    Epoll([Option<Watch>; WATCHES]),
+enum EventObject {
+    Epoll([Option<PollWatch>; WATCHES]),
     Counter(u64),
     Reader { buffer: usize, eof: bool },
     Writer(Option<usize>),
     LocalSocket { backlog: usize, pending: Option<usize> },
-    LocalStream { delivery: Delivery, passcred: bool, peer: Option<usize>, peer_address: Option<LocalAddress>, read_closed: bool, write_closed: bool, buffer: Option<usize> },
+    LocalStream { delivery: MessageDelivery, passcred: bool, peer: Option<usize>, peer_address: Option<LocalAddress>, read_closed: bool, write_closed: bool, buffer: Option<usize> },
 }
 #[derive(Clone, Copy)]
-struct Descriptor {
+struct EventDescriptor {
     address: Option<LocalAddress>,
-    object: Object,
+    object: EventObject,
     flags: u64,
     pipe_inode: Option<u64>,
     next_pending: Option<usize>,
@@ -137,9 +137,9 @@ const _: () = assert!(OBJECTS >= N && OBJECTS <= u8::MAX as usize);
 pub struct EventDescriptors<'a> {
     handles: DescriptorTables<u8, { SOCKET_END as usize }>,
     pipes: &'a PipeBuffers,
-    objects: [Option<Descriptor>; OBJECTS],
-    streams: [Queue<LOCAL_BYTES>; STREAM_BUFFERS],
-    rights: descriptor_passing_scm_rights::Queues,
+    objects: [Option<EventDescriptor>; OBJECTS],
+    streams: [PipeQueue<LOCAL_BYTES>; STREAM_BUFFERS],
+    rights: descriptor_passing_scm_rights::DescriptorQueues,
     names: [Option<UnixName>; UNIX_NAMES],
     next_inode: u64,
     process: usize,
@@ -156,7 +156,7 @@ impl<'a> EventDescriptors<'a> {
     #[cfg(test)]
     pub fn new() -> Self { Self::with_buffers(Box::leak(Box::new(PipeBuffers::new()))) }
     pub const fn with_buffers(pipes: &'a PipeBuffers) -> Self {
-        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, objects: [None; OBJECTS], streams: [const { Queue::EMPTY }; STREAM_BUFFERS], rights: descriptor_passing_scm_rights::Queues::EMPTY, names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
+        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, objects: [None; OBJECTS], streams: [const { PipeQueue::EMPTY }; STREAM_BUFFERS], rights: descriptor_passing_scm_rights::DescriptorQueues::EMPTY, names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         if process >= PROCESS_TABLES { return None; }
@@ -191,10 +191,10 @@ impl<'a> EventDescriptors<'a> {
     }
     pub fn close_all(&mut self, process: usize) -> Option<()> { self.close_matching(process, DescriptorClose::All) }
     pub fn close_on_exec(&mut self, process: usize) -> Option<()> { self.close_matching(process, DescriptorClose::OnExec) }
-    fn entry(&self, fd: u64) -> Option<&Descriptor> {
+    fn entry(&self, fd: u64) -> Option<&EventDescriptor> {
         self.objects[self.index(fd)?].as_ref()
     }
-    fn entry_mut(&mut self, fd: u64) -> Option<&mut Descriptor> {
+    fn entry_mut(&mut self, fd: u64) -> Option<&mut EventDescriptor> {
         let i = self.index(fd)?;
         self.objects[i].as_mut()
     }
@@ -204,7 +204,7 @@ impl<'a> EventDescriptors<'a> {
         let Some(index) = self.index(source) else { return -9; };
         let Some(object) = &self.objects[index] else { return -9; };
         match object.object {
-            Object::LocalStream { .. } if target < BASE => {}
+            EventObject::LocalStream { .. } if target < BASE => {}
             _ if object.pipe_inode.is_some() && (matches!(target, 0..=4 | 8..=15) || (BASE..FD_LIMIT).contains(&target)) => {}
             _ => return -9,
         }
@@ -218,19 +218,19 @@ impl<'a> EventDescriptors<'a> {
         target as i64
     }
     fn install(&mut self, index: usize, cloexec: bool) -> Option<u64> {
-        let slots = &mut self.handles[self.process][BASE as usize..FD_LIMIT as usize];
+        let handles = &mut self.handles[self.process][BASE as usize..FD_LIMIT as usize];
         // Prefer the corresponding slot when available, then reuse any hole.
-        let handle_index = if slots.get(index).is_some_and(Option::is_none) { index }
-            else { slots.iter().position(Option::is_none)? };
-        slots[handle_index] = Some(DescriptorEntry { description: index as u8, cloexec });
+        let handle_index = if handles.get(index).is_some_and(Option::is_none) { index }
+            else { handles.iter().position(Option::is_none)? };
+        handles[handle_index] = Some(DescriptorEntry { description: index as u8, cloexec });
         Some(BASE + handle_index as u64)
     }
-    fn allocate(&mut self, object: Object, flags: u64) -> Result<usize, i64> {
+    fn allocate(&mut self, object: EventObject, flags: u64) -> Result<usize, i64> {
         let i = self.objects.iter().position(Option::is_none).ok_or(-23i64)?;
-        self.objects[i] = Some(Descriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, next_pending: None, async_owner: 0, references: 1 });
+        self.objects[i] = Some(EventDescriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, next_pending: None, async_owner: 0, references: 1 });
         Ok(i)
     }
-    fn add(&mut self, object: Object, flags: u64) -> Result<u64, i64> {
+    fn add(&mut self, object: EventObject, flags: u64) -> Result<u64, i64> {
         if self.handles[self.process][BASE as usize..FD_LIMIT as usize].iter().all(Option::is_some) { return Err(-24); }
         let index = self.allocate(object, flags)?;
         Ok(self.install(index, flags & CLOEXEC != 0).unwrap())
@@ -239,14 +239,14 @@ impl<'a> EventDescriptors<'a> {
         if flags & !CLOEXEC != 0 {
             return -22;
         }
-        self.add(Object::Epoll([None; WATCHES]), flags)
+        self.add(EventObject::Epoll([None; WATCHES]), flags)
             .map_or_else(|e| e, |fd| fd as i64)
     }
     pub fn counter(&mut self, value: u64, flags: u64) -> i64 {
         if flags & !(CLOEXEC | NONBLOCK) != 0 {
             return -22;
         }
-        self.add(Object::Counter(value as u32 as u64), flags)
+        self.add(EventObject::Counter(value as u32 as u64), flags)
             .map_or_else(|e| e, |fd| fd as i64)
     }
     pub fn pipe(&mut self, flags: u64) -> Result<[i32; 2], i64> {
@@ -254,15 +254,15 @@ impl<'a> EventDescriptors<'a> {
             return Err(-22);
         }
         let buffer = (0..self.pipes.0.len()).find(|i| !self.objects.iter().flatten().any(|d|
-            matches!(d.object, Object::Reader { buffer, .. } if buffer == *i))).ok_or(-23i64)?;
+            matches!(d.object, EventObject::Reader { buffer, .. } if buffer == *i))).ok_or(-23i64)?;
         let inode = self.next_inode;
         let next = inode.checked_add(1).ok_or(-75i64)?;
         // No reader owns this buffer. Discard any unread bytes before reuse.
         let pipe = &self.pipes.0[buffer];
         pipe.discard();
-        let r = self.add(Object::Reader { buffer, eof: false }, flags)?;
+        let r = self.add(EventObject::Reader { buffer, eof: false }, flags)?;
         let reader = self.index(r).unwrap();
-        let w = match self.add(Object::Writer(Some(reader)), flags) {
+        let w = match self.add(EventObject::Writer(Some(reader)), flags) {
             Ok(fd) => fd,
             Err(e) => {
                 self.close(r);
@@ -276,19 +276,19 @@ impl<'a> EventDescriptors<'a> {
         Ok([r as i32, w as i32])
     }
     pub fn unix_socket(&mut self, flags: u64) -> i64 {
-        self.add(Object::LocalSocket { backlog: 0, pending: None }, flags)
+        self.add(EventObject::LocalSocket { backlog: 0, pending: None }, flags)
             .map_or_else(|e| e, |fd| fd as i64)
     }
     pub fn nonblocking(&self, fd: u64) -> bool {
         self.entry(fd).is_some_and(|d| d.flags & NONBLOCK != 0)
     }
     pub fn local_listening(&self, fd: u64) -> bool {
-        matches!(self.entry(fd).map(|d| &d.object), Some(Object::LocalSocket { backlog: 1.., .. }))
+        matches!(self.entry(fd).map(|d| &d.object), Some(EventObject::LocalSocket { backlog: 1.., .. }))
     }
     pub fn kind(&self, fd: u64) -> EventKind {
         let Some(entry) = self.entry(fd) else { return EventKind::Other; };
         match entry.object {
-            Object::LocalSocket { .. } | Object::LocalStream { .. } => EventKind::Local,
+            EventObject::LocalSocket { .. } | EventObject::LocalStream { .. } => EventKind::Local,
             _ => entry.pipe_inode.map_or(EventKind::Other, EventKind::Pipe),
         }
     }
@@ -299,7 +299,7 @@ impl<'a> EventDescriptors<'a> {
         let descriptor = self.entry(fd).ok_or(-9i64)?;
         let address = if peer_name {
             // A peer can close before accept. Its object slot may already be reused.
-            let Object::LocalStream { peer_address, .. } = descriptor.object else { return Err(-107); };
+            let EventObject::LocalStream { peer_address, .. } = descriptor.object else { return Err(-107); };
             peer_address
         } else { descriptor.address };
         out.get_mut(..2).ok_or(-22i64)?.copy_from_slice(&[1, 0]);
@@ -323,7 +323,7 @@ impl<'a> EventDescriptors<'a> {
     }
     pub fn unix_bind(&mut self, fd: u64, path: &[u8], mode: u32) -> i64 {
         let Some(i) = self.index(fd) else { return -9; };
-        if !matches!(self.entry(fd), Some(Descriptor { object: Object::LocalSocket { .. }, address: None, .. })) { return -22; }
+        if !matches!(self.entry(fd), Some(EventDescriptor { object: EventObject::LocalSocket { .. }, address: None, .. })) { return -22; }
         if self.name_index(path).is_some() { return -98; }
         if path.is_empty() || path.len() > 108 { return -22; }
         let Some(name_entry) = self.names.iter_mut().find(|n| n.is_none()) else { return -28; };
@@ -357,13 +357,13 @@ impl<'a> EventDescriptors<'a> {
         let Some(i) = self.index(fd) else { return -9; };
         if self.entry(fd).and_then(|d| d.address).is_none() { return -22; }
         match &mut self.objects[i].as_mut().unwrap().object {
-            Object::LocalSocket { backlog, .. } => { *backlog = (limit as u32 as usize).clamp(1, OBJECTS); 0 }
+            EventObject::LocalSocket { backlog, .. } => { *backlog = (limit as u32 as usize).clamp(1, OBJECTS); 0 }
             _ => -22,
         }
     }
     pub fn unix_connect(&mut self, fd: u64, path: &[u8]) -> i64 {
         let Some(client) = self.index(fd) else { return -9; };
-        if !matches!(self.objects[client].as_ref().map(|d| &d.object), Some(Object::LocalSocket { backlog: 0, .. })) { return -106; }
+        if !matches!(self.objects[client].as_ref().map(|d| &d.object), Some(EventObject::LocalSocket { backlog: 0, .. })) { return -106; }
         let Some(name) = self.name_index(path).and_then(|i| self.names[i]) else { return -2; };
         if name.mode & 0o200 == 0 { return -13; }
         let Some(server) = name.socket else { return -111; };
@@ -399,12 +399,12 @@ impl<'a> EventDescriptors<'a> {
         };
         let server = if let LoopbackOperation::Connect(port) = operation {
             let Some(index) = self.objects.iter().position(|o| matches!(o,
-                Some(Descriptor { address: Some(LocalAddress::LoopbackOperation(p)),
-                    object: Object::LocalSocket { backlog: 1.., .. }, .. }) if *p == port))
+                Some(EventDescriptor { address: Some(LocalAddress::LoopbackOperation(p)),
+                    object: EventObject::LocalSocket { backlog: 1.., .. }, .. }) if *p == port))
                 else { return -111; };
             Some(index)
         } else { None };
-        let index = match self.allocate(Object::LocalSocket { backlog: 0, pending: None }, flags) {
+        let index = match self.allocate(EventObject::LocalSocket { backlog: 0, pending: None }, flags) {
             Ok(i) => i, Err(e) => return e,
         };
         // Bind and connect already own this provisional descriptor.
@@ -423,20 +423,20 @@ impl<'a> EventDescriptors<'a> {
         // Keep its receive buffer only until the final data or record drains.
         let mut used = [false; STREAM_BUFFERS];
         for d in self.objects.iter().flatten() {
-            if let Object::LocalStream { buffer: Some(i), .. } = d.object { used[i] = true; }
+            if let EventObject::LocalStream { buffer: Some(i), .. } = d.object { used[i] = true; }
         }
         let mut free = (0..STREAM_BUFFERS).filter(|&i| !used[i]);
         let pair = [free.next().ok_or(-105i64)?, free.next().ok_or(-105i64)?]; // ENOBUFS
         for i in pair { self.streams[i].discard(); }
         Ok(pair)
     }
-    fn stream(buffer: usize, peer: Option<usize>, peer_address: Option<LocalAddress>, delivery: Delivery) -> Object {
-        Object::LocalStream {
+    fn stream(buffer: usize, peer: Option<usize>, peer_address: Option<LocalAddress>, delivery: MessageDelivery) -> EventObject {
+        EventObject::LocalStream {
             delivery, passcred: false, peer, peer_address, read_closed: false, write_closed: false, buffer: Some(buffer),
         }
     }
     fn connect_stream(&mut self, client: usize, server: usize) -> i64 {
-        let Object::LocalSocket { backlog, pending } = self.objects[server].as_ref().unwrap().object else { return -111; };
+        let EventObject::LocalSocket { backlog, pending } = self.objects[server].as_ref().unwrap().object else { return -111; };
         if backlog == 0 { return -111; }
         // Link endpoints in the existing pool instead of reserving a queue per socket.
         let mut tail = None;
@@ -450,36 +450,36 @@ impl<'a> EventDescriptors<'a> {
         let [left, right] = match self.stream_buffers() { Ok(pair) => pair, Err(e) => return e };
         let client_address = self.objects[client].as_ref().unwrap().address;
         let server_address = self.objects[server].as_ref().unwrap().address;
-        let accepted = match self.allocate(Self::stream(right, Some(client), client_address, Delivery::Stream), 0) {
+        let accepted = match self.allocate(Self::stream(right, Some(client), client_address, MessageDelivery::Stream), 0) {
             Ok(index) => index, Err(e) => return e,
         };
         // The listener holds the new endpoint until accept transfers its reference.
         self.objects[accepted].as_mut().unwrap().address = server_address;
-        self.objects[client].as_mut().unwrap().object = Self::stream(left, Some(accepted), server_address, Delivery::Stream);
+        self.objects[client].as_mut().unwrap().object = Self::stream(left, Some(accepted), server_address, MessageDelivery::Stream);
         if let Some(i) = tail {
             self.objects[i].as_mut().unwrap().next_pending = Some(accepted);
             // A new arrival signals EPOLLIN even with earlier clients still queued.
-            self.rearm_target(Target::Event(server), 1);
+            self.rearm_target(WatchTarget::Event(server), 1);
         } else {
-            self.objects[server].as_mut().unwrap().object = Object::LocalSocket { backlog, pending: Some(accepted) };
+            self.objects[server].as_mut().unwrap().object = EventObject::LocalSocket { backlog, pending: Some(accepted) };
         }
         0
     }
     pub fn local_accept(&mut self, fd: u64, flags: u64) -> i64 {
         let Some(listener) = self.index(fd) else { return -22; };
-        let Object::LocalSocket { backlog: backlog @ 1.., pending } = self.objects[listener].as_ref().unwrap().object else { return -22; };
+        let EventObject::LocalSocket { backlog: backlog @ 1.., pending } = self.objects[listener].as_ref().unwrap().object else { return -22; };
         let Some(i) = pending else { return -11; };
         let Some(number) = self.install(i, flags & CLOEXEC != 0) else { return -24; };
         let pending = self.objects[i].as_mut().unwrap().next_pending.take();
-        self.objects[listener].as_mut().unwrap().object = Object::LocalSocket { backlog, pending };
+        self.objects[listener].as_mut().unwrap().object = EventObject::LocalSocket { backlog, pending };
         self.objects[i].as_mut().unwrap().flags = flags & NONBLOCK;
         if pending.is_none() { self.drained(fd, 1); }
         number as i64
     }
     pub fn socket_pair(&mut self, flags: u64) -> Result<[i32; 2], i64> {
         let delivery = match flags & !(CLOEXEC | NONBLOCK) {
-            1 => Delivery::Stream,
-            5 => Delivery::Empty, // SOCK_SEQPACKET
+            1 => MessageDelivery::Stream,
+            5 => MessageDelivery::Empty, // SOCK_SEQPACKET
             _ => return Err(-94),
         };
         let flags = flags & (CLOEXEC | NONBLOCK);
@@ -491,37 +491,37 @@ impl<'a> EventDescriptors<'a> {
             Err(error) => { self.close(left); return Err(error); }
         };
         let ri = self.index(right).unwrap();
-        if let Some(Object::LocalStream { peer, .. }) = self.objects[li].as_mut().map(|d| &mut d.object) {
+        if let Some(EventObject::LocalStream { peer, .. }) = self.objects[li].as_mut().map(|d| &mut d.object) {
             *peer = Some(ri);
         }
         Ok([left as i32, right as i32])
     }
     pub fn local_shutdown(&mut self, fd: u64, how: u64) -> i64 {
         if how > 2 { return -22; }
-        let Some(Object::LocalStream { peer, read_closed, write_closed, .. }) =
+        let Some(EventObject::LocalStream { peer, read_closed, write_closed, .. }) =
             self.entry_mut(fd).map(|d| &mut d.object) else { return -107; };
         *read_closed |= how != 1;
         *write_closed |= how != 0;
         if let Some(i) = *peer {
-            if let Some(Object::LocalStream { read_closed, write_closed, .. }) =
+            if let Some(EventObject::LocalStream { read_closed, write_closed, .. }) =
                 self.objects[i].as_mut().map(|d| &mut d.object) {
                 let eof = how != 0 && !*read_closed;
                 *read_closed |= how != 0;
                 *write_closed |= how != 1;
                 // EPOLLIN alone must signal EOF even before the last bytes drain.
-                if eof { self.rearm_target(Target::Event(i), 1); }
+                if eof { self.rearm_target(WatchTarget::Event(i), 1); }
             }
         }
         0
     }
     pub fn waits_for_write(&self, fd: u64) -> bool {
-        self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, Object::Writer(_) | Object::LocalStream { .. }))
+        self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, EventObject::Writer(_) | EventObject::LocalStream { .. }))
     }
     pub fn waits_for_read(&self, fd: u64) -> bool {
-        self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, Object::Reader { .. } | Object::LocalStream { .. }))
+        self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, EventObject::Reader { .. } | EventObject::LocalStream { .. }))
     }
     pub fn pipe_reader(&self, fd: u64) -> bool {
-        matches!(self.entry(fd).map(|d| &d.object), Some(Object::Reader { .. }))
+        matches!(self.entry(fd).map(|d| &d.object), Some(EventObject::Reader { .. }))
     }
     pub fn pipe_inode(&self, fd: u64) -> Option<u64> { self.entry(fd)?.pipe_inode }
     pub fn close(&mut self, fd: u64) -> i64 {
@@ -540,22 +540,22 @@ impl<'a> EventDescriptors<'a> {
             if n.socket == Some(index) { n.socket = None; }
         }
         match object {
-            Object::LocalSocket { mut pending, .. } => {
+            EventObject::LocalSocket { mut pending, .. } => {
                 while let Some(i) = pending {
                     pending = self.objects[i].as_mut().unwrap().next_pending.take();
                     self.release(i);
                 }
             }
-            Object::LocalStream { peer: Some(i), .. } => {
-                if let Some(Object::LocalStream { peer, buffer, delivery, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) {
+            EventObject::LocalStream { peer: Some(i), .. } => {
+                if let Some(EventObject::LocalStream { peer, buffer, delivery, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) {
                     *peer = None;
                     if !delivery.queued() && buffer.is_some_and(|b| self.streams[b].reader().available() == Ok(0)) {
                         *buffer = None;
                     }
                 }
             }
-            Object::Writer(Some(reader)) => {
-                if let Some(Descriptor { object: Object::Reader { eof, .. }, .. }) = self.objects.get_mut(reader).and_then(Option::as_mut) {
+            EventObject::Writer(Some(reader)) => {
+                if let Some(EventDescriptor { object: EventObject::Reader { eof, .. }, .. }) = self.objects.get_mut(reader).and_then(Option::as_mut) {
                     *eof = true;
                 }
             }
@@ -564,18 +564,18 @@ impl<'a> EventDescriptors<'a> {
         self.objects[index] = None;
         // Disassociate a surviving writer before the reader number can be reused.
         for d in self.objects.iter_mut().flatten() {
-            if let Object::Writer(r) = &mut d.object {
+            if let EventObject::Writer(r) = &mut d.object {
                 if *r == Some(index) {
                     *r = None;
                 }
             }
         }
-        self.forget_target(Target::Event(index));
+        self.forget_target(WatchTarget::Event(index));
     }
-    pub fn forget(&mut self, fd: u64) { self.forget_target(Target::Socket(fd)); }
-    fn forget_target(&mut self, target: Target) {
+    pub fn forget(&mut self, fd: u64) { self.forget_target(WatchTarget::Socket(fd)); }
+    fn forget_target(&mut self, target: WatchTarget) {
         for d in self.objects.iter_mut().flatten() {
-            if let Object::Epoll(w) = &mut d.object {
+            if let EventObject::Epoll(w) = &mut d.object {
                 for watch_entry in w {
                     if watch_entry.is_some_and(|v| v.target() == target) {
                         *watch_entry = None
@@ -586,15 +586,15 @@ impl<'a> EventDescriptors<'a> {
     }
     pub fn packet_options(&self, fd: u64) -> Option<(bool, Option<u32>)> {
         match self.entry(fd)?.object {
-            Object::LocalStream { delivery: Delivery::Queued(pid), passcred, .. } => Some((passcred, Some(pid))),
-            Object::LocalStream { delivery: Delivery::Empty, passcred, .. } => Some((passcred, None)),
+            EventObject::LocalStream { delivery: MessageDelivery::Queued(pid), passcred, .. } => Some((passcred, Some(pid))),
+            EventObject::LocalStream { delivery: MessageDelivery::Empty, passcred, .. } => Some((passcred, None)),
             _ => None,
         }
     }
     pub fn set_passcred(&mut self, fd: u64, enabled: bool) -> i64 {
         let Some(d) = self.entry_mut(fd) else { return -9; };
         match &mut d.object {
-            Object::LocalStream { delivery, passcred, .. } if *delivery != Delivery::Stream => {
+            EventObject::LocalStream { delivery, passcred, .. } if *delivery != MessageDelivery::Stream => {
                 *passcred = enabled;
                 0
             }
@@ -603,13 +603,13 @@ impl<'a> EventDescriptors<'a> {
     }
     pub fn set_async(&mut self, fd: u64, enabled: bool) -> i64 {
         let Some(d) = self.entry_mut(fd) else { return -9; };
-        if !matches!(d.object, Object::LocalStream { .. }) { return -25; }
+        if !matches!(d.object, EventObject::LocalStream { .. }) { return -25; }
         if enabled { d.flags |= ASYNC; } else { d.flags &= !ASYNC; }
         0
     }
     pub fn set_async_owner(&mut self, fd: u64, owner: u64, caller: u32) -> i64 {
         let Some(d) = self.entry_mut(fd) else { return -9; };
-        if !matches!(d.object, Object::LocalStream { .. }) { return -22; }
+        if !matches!(d.object, EventObject::LocalStream { .. }) { return -22; }
         if owner != 0 && owner != u64::from(caller) { return -3; }
         d.async_owner = owner as u32;
         0
@@ -623,12 +623,12 @@ impl<'a> EventDescriptors<'a> {
         }
         let Some(d) = self.objects[usize::from(descriptor.description)].as_mut() else { return -9; };
         match op {
-            9 if matches!(d.object, Object::LocalStream { .. }) => i64::from(d.async_owner),
+            9 if matches!(d.object, EventObject::LocalStream { .. }) => i64::from(d.async_owner),
             3 => {
                 (d.flags & (NONBLOCK | ASYNC)) as i64
                     | match d.object {
-                        Object::Writer(_) => 1,
-                        Object::Reader { .. } => 0,
+                        EventObject::Writer(_) => 1,
+                        EventObject::Reader { .. } => 0,
                         _ => 2,
                     }
             }
@@ -641,13 +641,13 @@ impl<'a> EventDescriptors<'a> {
     }
     pub fn peek(&self, fd: u64, out: &mut [u8]) -> i64 {
         match self.entry(fd).map(|d| &d.object) {
-            Some(Object::LocalStream { buffer, peer, read_closed, delivery, .. }) => {
+            Some(EventObject::LocalStream { buffer, peer, read_closed, delivery, .. }) => {
                 let Some(i) = *buffer else { return 0; };
                 let Ok(n) = self.streams[i].reader().read(out, true) else { return -5; };
                 if n == 0 && !delivery.queued() && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
                 n as i64
             }
-            Some(Object::LocalSocket { .. }) => -107,
+            Some(EventObject::LocalSocket { .. }) => -107,
             _ => -88,
         }
     }
@@ -656,7 +656,7 @@ impl<'a> EventDescriptors<'a> {
         self.rights.discard(index);
         let pipes = self.pipes;
         match self.objects[index].as_mut().map(|d| &mut d.object) {
-            Some(Object::Counter(n)) if out.len() >= 8 => {
+            Some(EventObject::Counter(n)) if out.len() >= 8 => {
                 if *n == 0 {
                     return -11;
                 };
@@ -665,14 +665,14 @@ impl<'a> EventDescriptors<'a> {
                 self.drained(fd, 1);
                 8
             }
-            Some(Object::LocalStream { buffer, peer, read_closed, delivery, .. }) => {
+            Some(EventObject::LocalStream { buffer, peer, read_closed, delivery, .. }) => {
                 let Some(i) = *buffer else { return 0; };
                 let queue = &self.streams[i];
                 let Ok(n) = queue.reader().read(out, false) else { return -5; };
                 let consumed = delivery.queued();
                 if n == 0 && !consumed && peer.is_some() && !*read_closed && !out.is_empty() { return -11; }
                 if consumed {
-                    *delivery = Delivery::Empty;
+                    *delivery = MessageDelivery::Empty;
                     queue.discard(); // A short packet read drops its tail.
                 }
                 let other = *peer;
@@ -681,11 +681,11 @@ impl<'a> EventDescriptors<'a> {
                     else if !*read_closed { self.drained(fd, 1); }
                 }
                 if consumed || n != 0 {
-                    if let Some(i) = other { self.rearm_target(Target::Event(i), 4); }
+                    if let Some(i) = other { self.rearm_target(WatchTarget::Event(i), 4); }
                 }
                 n as i64
             }
-            Some(Object::Reader { buffer, eof }) => {
+            Some(EventObject::Reader { buffer, eof }) => {
                 let reader = pipes.0[*buffer].reader();
                 let Ok(n) = reader.read(out, false) else { return -5 };
                 if n == 0 && !*eof && !out.is_empty() { return -11; }
@@ -704,7 +704,7 @@ impl<'a> EventDescriptors<'a> {
             return -9;
         };
         match &mut d.object {
-            Object::Counter(n) => {
+            EventObject::Counter(n) => {
                 let Ok(bytes) = input.try_into() else {
                     return -22;
                 };
@@ -718,16 +718,16 @@ impl<'a> EventDescriptors<'a> {
                 *n = sum;
                 8
             }
-            Object::LocalStream { peer, write_closed, .. } => {
+            EventObject::LocalStream { peer, write_closed, .. } => {
                 if *write_closed { return -32; }
                 let Some(i) = *peer else { return -32; };
-                let Some(Object::LocalStream { buffer: Some(buffer), delivery, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) else { return -32; };
+                let Some(EventObject::LocalStream { buffer: Some(buffer), delivery, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) else { return -32; };
                 let writer = self.streams[*buffer].writer();
-                if *delivery != Delivery::Stream {
+                if *delivery != MessageDelivery::Stream {
                     if input.len() > LOCAL_BYTES { return -90; }
                     if delivery.queued() { return -11; }
                     if writer.write_all(input) != Ok(true) { return -5; }
-                    *delivery = Delivery::Queued(sender);
+                    *delivery = MessageDelivery::Queued(sender);
                     return input.len() as i64;
                 }
                 let Ok(n) = writer.write(input) else { return -5; };
@@ -735,14 +735,14 @@ impl<'a> EventDescriptors<'a> {
                 // Linux signals new arrivals even when the previous read left
                 // bytes queued. Empty queues already rearmed on the last read.
                 if n != 0 && writer.room().is_ok_and(|room| room < LOCAL_BYTES - n) {
-                    self.rearm_target(Target::Event(i), 1);
+                    self.rearm_target(WatchTarget::Event(i), 1);
                 }
                 n as i64
             }
-            Object::Writer(r) => {
+            EventObject::Writer(r) => {
                 let Some(r) = *r else { return -32; };
-                let Some(Descriptor {
-                    object: Object::Reader { buffer, .. },
+                let Some(EventDescriptor {
+                    object: EventObject::Reader { buffer, .. },
                     ..
                 }) = self.objects.get_mut(r).and_then(Option::as_mut)
                 else {
@@ -768,25 +768,25 @@ impl<'a> EventDescriptors<'a> {
     }
     fn object_readiness(&self, index: usize) -> Option<u32> {
         Some(match &self.objects.get(index)?.as_ref()?.object {
-            Object::LocalSocket { pending, .. } => u32::from(pending.is_some()),
-            Object::Counter(v) => u32::from(*v != 0) | 4,
-            Object::Reader { buffer, eof } => {
+            EventObject::LocalSocket { pending, .. } => u32::from(pending.is_some()),
+            EventObject::Counter(v) => u32::from(*v != 0) | 4,
+            EventObject::Reader { buffer, eof } => {
                 let pending = self.pipes.0[*buffer].reader().available().ok()?;
                 u32::from(pending != 0) | (u32::from(*eof) << 4)
             }
-            Object::LocalStream { peer, buffer, read_closed, write_closed, delivery, .. } => {
+            EventObject::LocalStream { peer, buffer, read_closed, write_closed, delivery, .. } => {
                 let pending = buffer.is_some_and(|i| self.streams[i].reader().available() != Ok(0));
                 let writable = peer.is_some_and(|i| matches!(
                     self.objects[i].as_ref().map(|d| &d.object),
-                    Some(Object::LocalStream { buffer: Some(i), delivery, .. }) if !delivery.queued() && self.streams[*i].writer().room().is_ok_and(|n| n != 0)));
+                    Some(EventObject::LocalStream { buffer: Some(i), delivery, .. }) if !delivery.queued() && self.streams[*i].writer().room().is_ok_and(|n| n != 0)));
                 u32::from(pending || delivery.queued() || *read_closed || peer.is_none()) | (u32::from(writable || *write_closed) << 2) | (u32::from(peer.is_none() || (*read_closed && *write_closed)) << 4) | (u32::from(*read_closed || peer.is_none()) << 13)
             }
-            Object::Writer(None) => 4 | 8, // POLLOUT | POLLERR, write returns EPIPE
-            Object::Writer(Some(reader)) => {
-                let Object::Reader { buffer, .. } = &self.objects.get(*reader)?.as_ref()?.object else { return None };
+            EventObject::Writer(None) => 4 | 8, // POLLOUT | POLLERR, write returns EPIPE
+            EventObject::Writer(Some(reader)) => {
+                let EventObject::Reader { buffer, .. } = &self.objects.get(*reader)?.as_ref()?.object else { return None };
                 u32::from(self.pipes.0[*buffer].writer().room().ok()? != 0) << 2
             }
-            Object::Epoll(_) => 0,
+            EventObject::Epoll(_) => 0,
         })
     }
     pub fn ctl(&mut self, ep: u64, op: u64, fd: u64, event: &[u8], socket: bool) -> i64 {
@@ -794,11 +794,11 @@ impl<'a> EventDescriptors<'a> {
         if !socket && self.entry(fd).is_none() {
             return -9;
         }
-        if fd == ep || matches!(self.entry(fd).map(|d| &d.object), Some(Object::Epoll(_))) {
+        if fd == ep || matches!(self.entry(fd).map(|d| &d.object), Some(EventObject::Epoll(_))) {
             return -22;
         }
-        let Some(Descriptor {
-            object: Object::Epoll(w),
+        let Some(EventDescriptor {
+            object: EventObject::Epoll(w),
             ..
         }) = self.entry_mut(ep)
         else {
@@ -827,7 +827,7 @@ impl<'a> EventDescriptors<'a> {
         if mask & !(EDGE | 1 | 2 | 4 | 8 | 16 | 0x2000) != 0 {
             return -22;
         }
-        w[watch_index] = Some(Watch {
+        w[watch_index] = Some(PollWatch {
             fd, object,
             mask,
             delivered: 0,
@@ -837,12 +837,12 @@ impl<'a> EventDescriptors<'a> {
     }
     // An edge becomes eligible again when the underlying queue drains.
     pub fn drained(&mut self, fd: u64, bits: u32) {
-        let target = self.index(fd).map_or(Target::Socket(fd), Target::Event);
+        let target = self.index(fd).map_or(WatchTarget::Socket(fd), WatchTarget::Event);
         self.rearm_target(target, bits);
     }
-    fn rearm_target(&mut self, target: Target, bits: u32) {
+    fn rearm_target(&mut self, target: WatchTarget, bits: u32) {
         for descriptor in self.objects.iter_mut().flatten() {
-            if let Object::Epoll(watches) = &mut descriptor.object {
+            if let EventObject::Epoll(watches) = &mut descriptor.object {
                 for watch in watches.iter_mut().flatten().filter(|w| w.target() == target) {
                     watch.delivered &= !bits;
                 }
@@ -853,7 +853,7 @@ impl<'a> EventDescriptors<'a> {
     pub fn describe_epoll(&self, process: usize, ep: u64, out: &mut [u8]) {
         let Some(descriptor) = self.handles.get(process).and_then(|table| table.get(ep as usize)).copied().flatten() else { return; };
         let Some(d) = self.objects[descriptor.description as usize].as_ref() else { return; };
-        if let Object::Epoll(watches) = &d.object {
+        if let EventObject::Epoll(watches) = &d.object {
             for (record, watch) in out.chunks_exact_mut(16).zip(watches.iter().flatten()) {
                 record[..8].copy_from_slice(&u64::from(watch.fd).to_le_bytes());
                 record[8..12].copy_from_slice(&watch.mask.to_le_bytes());
@@ -862,8 +862,8 @@ impl<'a> EventDescriptors<'a> {
         }
     }
     pub fn wait(&mut self, ep: u64, out: &mut [u8], socket: impl Fn(u64) -> u32) -> i64 {
-        let Some(Descriptor {
-            object: Object::Epoll(w),
+        let Some(EventDescriptor {
+            object: EventObject::Epoll(w),
             ..
         }) = self.entry(ep)
         else {
@@ -875,8 +875,8 @@ impl<'a> EventDescriptors<'a> {
         for (index, watch_entry) in watches.iter_mut().enumerate() {
             let Some(watch) = watch_entry else { continue };
             let state = match watch.target() {
-                Target::Event(index) => self.object_readiness(index).unwrap_or(0),
-                Target::Socket(fd) => socket(fd),
+                WatchTarget::Event(index) => self.object_readiness(index).unwrap_or(0),
+                WatchTarget::Socket(fd) => socket(fd),
             };
             let ready = state & (watch.mask | 8 | 16);
             watch.delivered &= ready;
@@ -895,8 +895,8 @@ impl<'a> EventDescriptors<'a> {
                 n += 1;
             }
         }
-        if let Some(Descriptor {
-            object: Object::Epoll(w),
+        if let Some(EventDescriptor {
+            object: EventObject::Epoll(w),
             ..
         }) = self.entry_mut(ep)
         {
@@ -979,7 +979,7 @@ fn redirected_stdout_keeps_the_pipe_open_after_close_of_original_fd() {
 }
 
 #[test]
-fn shell_can_save_redirect_and_restore_stdout() {
+fn stream_writer_can_save_redirect_and_restore_stdout() {
     let mut events = EventDescriptors::new();
     let [out, w] = events.pipe(0).unwrap().map(|v| v as u64);
     let [err, e] = events.pipe(0).unwrap().map(|v| v as u64);
@@ -1004,13 +1004,13 @@ fn shell_can_save_redirect_and_restore_stdout() {
 #[test]
 fn forked_feedback_descriptor_survives_exec_and_parent_keeps_its_endpoint() {
     let mut events = EventDescriptors::new();
-    let [parent, worker] = events.socket_pair(1 | CLOEXEC).unwrap().map(|fd| fd as u64);
+    let [parent, fork_vm] = events.socket_pair(1 | CLOEXEC).unwrap().map(|fd| fd as u64);
     events.inherit(DescriptorFork::new(0, 3).unwrap()).unwrap();
     events.select_process(3).unwrap();
     assert_eq!(events.close(parent), 0);
-    assert_eq!(events.duplicate_at(worker, 3, false), 3);
+    assert_eq!(events.duplicate_at(fork_vm, 3, false), 3);
     events.close_on_exec(3).unwrap();
-    assert_eq!(events.fcntl(worker, 1, 0), -9);
+    assert_eq!(events.fcntl(fork_vm, 1, 0), -9);
     assert_eq!(events.write(3, b"ok"), 2);
     events.select_process(0).unwrap();
     assert_eq!(events.fcntl(3, 1, 0), -9);
@@ -1204,7 +1204,7 @@ fn core_epoll_delivers_pipe_readiness_above_fd_63() {
 }
 
 #[test]
-fn closing_a_workers_pipe_preserves_its_siblings_inherited_writer() {
+fn closing_a_fork_vms_pipe_preserves_its_siblings_inherited_writer() {
     let mut events = EventDescriptors::new();
     let parent = PROCESS_TABLES - 3;
     let first = PROCESS_TABLES - 2;
@@ -1289,8 +1289,8 @@ fn separate_processes_can_watch_different_objects_at_the_same_number() {
 }
 
 #[test]
-fn worker_pipes_can_coexist_with_parent_descriptors() {
-    if crate::shared_memory_mappings::guest_memory_layout::WORKER_VMS == 0 { return; }
+fn fork_vm_pipes_can_coexist_with_parent_descriptors() {
+    if crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT == 0 { return; }
     let mut events = EventDescriptors::new();
     let pairs = if crate::shared_memory_mappings::guest_memory_layout::PEER_FORK { 4 } else { 32 };
     for _ in 0..pairs { events.pipe(0).unwrap(); }
@@ -1303,7 +1303,7 @@ fn worker_pipes_can_coexist_with_parent_descriptors() {
 }
 
 #[test]
-fn replacing_an_event_slot_installs_flags_only_on_the_duplicate() {
+fn replacing_an_event_entry_installs_flags_only_on_the_duplicate() {
     let mut events = EventDescriptors::new();
     let [reader, writer] = events.pipe(0).unwrap().map(|fd| fd as u64);
     assert_eq!(events.duplicate_at(writer, 8, true), 8);
@@ -1375,8 +1375,8 @@ fn sequenced_pair_shares_credentials_and_queue_across_fork_and_exec() {
 #[test]
 fn queued_socket_survives_sender_close_until_receiver_exec() {
     let mut e = EventDescriptors::new();
-    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
-    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(&pages);
+    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool::test_pages();
+    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool::replies(&pages);
     let packages = pool.table(0).unwrap();
     let mut files = crate::open_files::OpenFiles::new();
     let [tx, rx] = e.socket_pair(5).unwrap().map(|fd| fd as u64);
@@ -1403,8 +1403,8 @@ fn queued_socket_survives_sender_close_until_receiver_exec() {
 fn undelivered_rights_release_the_socket() {
     for discard in 0..3 {
         let mut e = EventDescriptors::new();
-        let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
-        let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(&pages);
+        let pages = crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool::test_pages();
+        let pool = crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool::replies(&pages);
         let packages = pool.table(0).unwrap();
         let mut files = crate::open_files::OpenFiles::new();
         let [tx, rx] = e.socket_pair(5).unwrap().map(|fd| fd as u64);
@@ -1422,7 +1422,7 @@ fn undelivered_rights_release_the_socket() {
 }
 
 #[test]
-fn pipe_storage_budget_is_reusable_and_independent_of_socket_slots() {
+fn pipe_storage_budget_is_reusable_and_independent_of_socket_entries() {
     let mut events = EventDescriptors::new();
     let mut pipes = Vec::new();
     for i in 0..PIPE_BUFFERS {
@@ -1453,7 +1453,7 @@ fn stream_buffers_follow_the_last_alias_and_reuse_starts_empty() {
     assert_eq!(events.duplicate_at(b, 8, false), 8);
     // Fill the remaining buffers without depending on the per-process fd limit.
     for buffer in 2..STREAM_BUFFERS {
-        let occupied = EventDescriptors::stream(buffer, None, None, Delivery::Stream);
+        let occupied = EventDescriptors::stream(buffer, None, None, MessageDelivery::Stream);
         assert_eq!(events.streams[buffer].writer().write(b"x"), Ok(1));
         events.allocate(occupied, 0).unwrap();
     }
@@ -1495,10 +1495,10 @@ fn replacing_an_inherited_listener_keeps_the_parent_listening() {
     assert_eq!(events.loopback_socket(3, 0, 80, LoopbackOperation::Bind(0)), 0);
     assert_eq!(events.local_listen(3, 1), 0);
     let port = events.private_port(3).unwrap();
-    let [parent, worker] = events.socket_pair(1 | CLOEXEC).unwrap().map(|fd| fd as u64);
+    let [parent, fork_vm] = events.socket_pair(1 | CLOEXEC).unwrap().map(|fd| fd as u64);
     events.inherit(DescriptorFork::new(0, 1).unwrap()).unwrap();
     events.select_process(1).unwrap();
-    assert_eq!(events.duplicate_at(worker, 3, false), 3);
+    assert_eq!(events.duplicate_at(fork_vm, 3, false), 3);
     events.close_on_exec(1).unwrap();
     assert_eq!(events.write(3, b"x"), 1);
     events.select_process(0).unwrap();

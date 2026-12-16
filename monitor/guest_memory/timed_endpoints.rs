@@ -6,9 +6,9 @@ use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 const BITS: usize = usize::BITS as usize;
 pub const fn words(count: usize) -> usize { count.div_ceil(BITS) }
 
-pub struct ClockSlots<const WORDS: usize>([AtomicUsize; WORDS]);
+pub struct TimedEndpoints<const WORDS: usize>([AtomicUsize; WORDS]);
 
-impl<const WORDS: usize> ClockSlots<WORDS> {
+impl<const WORDS: usize> TimedEndpoints<WORDS> {
     pub const fn new() -> Self { Self([const { AtomicUsize::new(0) }; WORDS]) }
 
     pub fn set(&self, endpoint_index: usize, enabled: bool) {
@@ -34,17 +34,17 @@ impl<const WORDS: usize> ClockSlots<WORDS> {
 
 #[test]
 fn timers_in_different_words_do_not_alias() {
-    let slots = ClockSlots::<{ words(BITS * 2 + 1) }>::new();
+    let pending = TimedEndpoints::<{ words(BITS * 2 + 1) }>::new();
     let mut seen = Vec::new();
     for endpoint_index in [0, BITS - 1, BITS, BITS + 1, BITS * 2, usize::MAX] {
-        slots.set(endpoint_index, true);
+        pending.set(endpoint_index, true);
     }
-    slots.set(BITS, false);
-    slots.visit(|endpoint_index| seen.push(endpoint_index));
+    pending.set(BITS, false);
+    pending.visit(|endpoint_index| seen.push(endpoint_index));
     assert_eq!(seen, [0, BITS - 1, BITS + 1, BITS * 2]);
     seen.clear();
-    slots.set(0, false);
-    slots.set(BITS, true);
-    slots.visit(|endpoint_index| seen.push(endpoint_index));
+    pending.set(0, false);
+    pending.set(BITS, true);
+    pending.visit(|endpoint_index| seen.push(endpoint_index));
     assert_eq!(seen, [BITS - 1, BITS, BITS + 1, BITS * 2]);
 }

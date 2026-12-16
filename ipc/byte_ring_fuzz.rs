@@ -98,7 +98,7 @@ fn concurrent_peer_mutates_payload_head_and_acknowledgment() {
 }
 
 #[test]
-fn frame_slot_bounds_and_recovers_from_untrusted_headers() {
+fn frame_entry_bounds_and_recovers_from_untrusted_headers() {
     let mut seed = 0xfa73_2194;
     for i in 0..8192 {
         let bytes = [const { AtomicU8::new(7) }; 16];

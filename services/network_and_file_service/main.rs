@@ -10,7 +10,7 @@ mod open_files;
 mod file_storage_mappings;
 mod event_loop_descriptors;
 mod sockets;
-mod ssh_shell_channel;
+mod stream_bridge;
 mod tcp;
 mod network_and_file_service;
 mod ethernet_ipv4_udp;

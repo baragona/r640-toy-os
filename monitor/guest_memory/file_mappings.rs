@@ -17,9 +17,9 @@ impl FileMappings {
     }
 }
 
-struct Window<'a> { skip: usize, used: usize, out: &'a mut [u8] }
+struct ReadWindow<'a> { skip: usize, used: usize, out: &'a mut [u8] }
 
-impl Write for Window<'_> {
+impl Write for ReadWindow<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let skip = self.skip.min(text.len());
         self.skip -= skip;
@@ -52,7 +52,7 @@ impl GuestRam {
 
     pub fn read_file_mappings(&self, offset: usize, out: &mut [u8]) -> usize {
         let Some(high) = self.high() else { return 0 };
-        let mut window = Window { skip: offset, used: 0, out };
+        let mut window = ReadWindow { skip: offset, used: 0, out };
         let mut page = 0;
         while page < PAGES && window.used < window.out.len() {
             let start = page;

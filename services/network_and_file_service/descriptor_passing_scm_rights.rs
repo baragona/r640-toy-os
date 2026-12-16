@@ -2,30 +2,30 @@
 // SCM_RIGHTS: queues descriptors passed over local Unix sockets until the receiver installs them in its own table.
 //! Pending SCM_RIGHTS references are local to this service. No descriptor
 //! number from the sender is used as a receiver slot.
-use super::{EventDescriptors, Object, Delivery, OBJECTS};
+use super::{EventDescriptors, EventObject, MessageDelivery, OBJECTS};
 use crate::{open_files::OpenFiles, shared_memory_mappings::guest_memory_layout::{PackageTable, RIGHTS_LIMIT}};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Pool { Socket, File, Package }
+enum DescriptorPoolKind { Socket, File, Package }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Held { pool: Pool, id: u16 }
+struct HeldDescriptor { pool: DescriptorPoolKind, id: u16 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Batch([Option<Held>; RIGHTS_LIMIT]);
-impl Batch {
+pub(super) struct DescriptorBatch([Option<HeldDescriptor>; RIGHTS_LIMIT]);
+impl DescriptorBatch {
     const EMPTY: Self = Self([None; RIGHTS_LIMIT]);
 }
 
 const WORD_BITS: usize = usize::BITS as usize;
 const WORDS: usize = OBJECTS.div_ceil(WORD_BITS);
 
-pub(super) struct Queues {
-    packets: [Batch; OBJECTS],
+pub(super) struct DescriptorQueues {
+    packets: [DescriptorBatch; OBJECTS],
     discarded: [usize; WORDS],
 }
-impl Queues {
-    pub(super) const EMPTY: Self = Self { packets: [Batch::EMPTY; OBJECTS], discarded: [0; WORDS] };
+impl DescriptorQueues {
+    pub(super) const EMPTY: Self = Self { packets: [DescriptorBatch::EMPTY; OBJECTS], discarded: [0; WORDS] };
 
     pub(super) fn discard(&mut self, index: usize) {
         if self.packets[index].0[0].is_some() {
@@ -33,18 +33,18 @@ impl Queues {
         }
     }
 
-    fn pop_discarded(&mut self) -> Option<Batch> {
+    fn pop_discarded(&mut self) -> Option<DescriptorBatch> {
         let (bank, bits) = self.discarded.iter_mut().enumerate().find(|(_, bits)| **bits != 0)?;
         let index = bank * WORD_BITS + bits.trailing_zeros() as usize;
         *bits &= *bits - 1;
-        Some(core::mem::replace(&mut self.packets[index], Batch::EMPTY))
+        Some(core::mem::replace(&mut self.packets[index], DescriptorBatch::EMPTY))
     }
 }
 
 // A queued reference is consumed exactly once, including failed sends,
 // short control buffers and receivers with no free descriptors.
 trait TransferPool {
-    fn pool(&self) -> Pool;
+    fn pool(&self) -> DescriptorPoolKind;
     fn hold(&mut self, fd: u64, receiver: usize) -> Result<Option<u16>, i64>;
     fn install_held(&mut self, id: u16, cloexec: bool) -> Option<u64>;
     fn release_held(&mut self, id: u16);
@@ -57,13 +57,13 @@ trait TransferPool {
 }
 
 impl TransferPool for EventDescriptors<'_> {
-    fn pool(&self) -> Pool { Pool::Socket }
+    fn pool(&self) -> DescriptorPoolKind { DescriptorPoolKind::Socket }
     fn hold(&mut self, fd: u64, receiver: usize) -> Result<Option<u16>, i64> {
         let Some(i) = self.index(fd) else { return Ok(None); };
         // Keep the socket graph one edge deep, including aliases.
         if i == receiver || self.rights.packets[i].0[0].is_some()
-            || self.rights.packets.iter().any(|q| q.0.contains(&Some(Held { pool: self.pool(), id: receiver as u16 })))
-            || !matches!(self.entry(fd).map(|d| &d.object), Some(Object::LocalStream { .. }))
+            || self.rights.packets.iter().any(|q| q.0.contains(&Some(HeldDescriptor { pool: self.pool(), id: receiver as u16 })))
+            || !matches!(self.entry(fd).map(|d| &d.object), Some(EventObject::LocalStream { .. }))
         { return Err(-95); }
         let refs = &mut self.objects[i].as_mut().unwrap().references;
         *refs = refs.checked_add(1).ok_or(-24i64)?;
@@ -74,7 +74,7 @@ impl TransferPool for EventDescriptors<'_> {
 }
 
 impl TransferPool for OpenFiles {
-    fn pool(&self) -> Pool { Pool::File }
+    fn pool(&self) -> DescriptorPoolKind { DescriptorPoolKind::File }
     fn hold(&mut self, fd: u64, _: usize) -> Result<Option<u16>, i64> {
         Ok(self.hold_file(fd))
     }
@@ -83,7 +83,7 @@ impl TransferPool for OpenFiles {
 }
 
 impl TransferPool for PackageTable<'_> {
-    fn pool(&self) -> Pool { Pool::Package }
+    fn pool(&self) -> DescriptorPoolKind { DescriptorPoolKind::Package }
     fn hold(&mut self, fd: u64, _: usize) -> Result<Option<u16>, i64> {
         Ok(self.hold_package(fd))
     }
@@ -100,7 +100,7 @@ impl EventDescriptors<'_> {
     }
 
     fn finish_right(&mut self, files: &mut OpenFiles, mut packages: PackageTable<'_>,
-        right: Held, install: Option<bool>) -> Option<u64> {
+        right: HeldDescriptor, install: Option<bool>) -> Option<u64> {
         self.transfer_pools(files, &mut packages).into_iter()
             .find(|pool| pool.pool() == right.pool)?.finish(right.id, install)
     }
@@ -116,23 +116,23 @@ impl EventDescriptors<'_> {
     pub fn send_rights(&mut self, files: &mut OpenFiles, mut packages: PackageTable<'_>, fd: u64,
         input: &[u8], sender: u32, rights: &[u8]) -> i64 {
         if rights.is_empty() || rights.len() % 4 != 0 || rights.len() > RIGHTS_LIMIT * 4 { return -22; }
-        let Some(Object::LocalStream { peer: Some(to), delivery, .. }) =
+        let Some(EventObject::LocalStream { peer: Some(to), delivery, .. }) =
             self.entry(fd).map(|d| &d.object) else { return -95; };
         let to = *to;
-        if *delivery == Delivery::Stream {
+        if *delivery == MessageDelivery::Stream {
             // Keep one batch at the head of the byte queue. Backpressure
             // avoids attaching it to bytes from an earlier plain write.
             if input.is_empty() { return 0; }
             if !matches!(self.objects[to].as_ref().map(|d| &d.object),
-                Some(Object::LocalStream { buffer: Some(i), .. }) if self.streams[*i].reader().available() == Ok(0)) { return -11; }
+                Some(EventObject::LocalStream { buffer: Some(i), .. }) if self.streams[*i].reader().available() == Ok(0)) { return -11; }
         }
         if self.rights.packets[to].0[0].is_some() { return -11; }
-        let mut batch = Batch::EMPTY;
+        let mut batch = DescriptorBatch::EMPTY;
         let held = batch.0.iter_mut().zip(rights.as_chunks::<4>().0).try_for_each(|(destination, bytes)| {
             let source = u64::from(u32::from_le_bytes(*bytes));
             for pool in self.transfer_pools(files, &mut packages) {
                 if let Some(id) = pool.hold(source, to)? {
-                    *destination = Some(Held { pool: pool.pool(), id });
+                    *destination = Some(HeldDescriptor { pool: pool.pool(), id });
                     return Ok(());
                 }
             }
@@ -149,7 +149,7 @@ impl EventDescriptors<'_> {
     pub fn take_rights(&mut self, files: &mut OpenFiles, packages: PackageTable<'_>, fd: u64,
         cloexec: bool, output: &mut [i32]) -> (usize, bool) {
         let Some(i) = self.index(fd) else { return (0, false); };
-        let batch = core::mem::replace(&mut self.rights.packets[i], Batch::EMPTY);
+        let batch = core::mem::replace(&mut self.rights.packets[i], DescriptorBatch::EMPTY);
         let mut used = 0;
         let mut truncated = false;
         for right in batch.0.into_iter().flatten() {
@@ -169,8 +169,8 @@ impl EventDescriptors<'_> {
 #[test]
 fn mixed_rights_preserve_order_offsets_and_unlinked_data() {
     let mut e = EventDescriptors::new();
-    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
-    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(&pages);
+    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool::test_pages();
+    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool::replies(&pages);
     let sender = pool.table(0).unwrap();
     let receiver = pool.table(1).unwrap();
     let mut files = OpenFiles::new();
@@ -211,8 +211,8 @@ fn mixed_rights_preserve_order_offsets_and_unlinked_data() {
 #[test]
 fn stream_rights_belong_to_the_first_byte_of_the_send() {
     let mut e = EventDescriptors::new();
-    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
-    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(&pages);
+    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool::test_pages();
+    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool::replies(&pages);
     let packages = pool.table(0).unwrap();
     let mut files = OpenFiles::new();
     let [tx, rx] = e.socket_pair(1).unwrap().map(|fd| fd as u64);
@@ -239,14 +239,14 @@ fn stream_rights_belong_to_the_first_byte_of_the_send() {
 
 #[test]
 fn discard_releases_every_queued_batch_once_across_the_object_pool() {
-    let mut queues = Queues::EMPTY;
+    let mut queues = DescriptorQueues::EMPTY;
     for i in (0..OBJECTS).rev() {
-        queues.packets[i].0[0] = Some(Held { pool: Pool::Socket, id: i as u16 });
+        queues.packets[i].0[0] = Some(HeldDescriptor { pool: DescriptorPoolKind::Socket, id: i as u16 });
         queues.discard(i);
         queues.discard(i);
     }
     for i in 0..OBJECTS {
-        assert!(queues.pop_discarded().unwrap().0[0] == Some(Held { pool: Pool::Socket, id: i as u16 }));
+        assert!(queues.pop_discarded().unwrap().0[0] == Some(HeldDescriptor { pool: DescriptorPoolKind::Socket, id: i as u16 }));
         assert!(queues.packets[i].0[0].is_none());
     }
     assert!(queues.pop_discarded().is_none());

@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-// V8 code-range support for Node.js: a large reserved JIT range where only the first 2 MiB is backed.
-// One V8 code-range reservation. Only its first two MiB have physical backing.
+// JIT reservation policy: a large reserved JIT range where only the first 2 MiB is backed.
+// One executable code-range reservation. Only its first two MiB have physical backing.
 // Remaining addresses stay non-present, including the alignment tail that
-// V8 releases immediately after reserving the range.
+// the runtime releases immediately after reserving the range.
 pub const BASE: usize = 256 << 20;
 pub const BACKED: usize = 2 << 20;
 pub const MAX_RESERVATION: usize = 513 << 20;
@@ -14,7 +14,7 @@ pub enum PageState {
     Uncommitted,
     Data,
     Staging,
-    PublishedValue,
+    Executable,
 }
 
 impl PageState {
@@ -30,11 +30,11 @@ impl PageState {
     }
 
     pub fn publish(self) -> Option<Self> {
-        (self == Self::Staging).then_some(Self::PublishedValue)
+        (self == Self::Staging).then_some(Self::Executable)
     }
 
     pub fn reopen(self) -> Option<Self> {
-        (self == Self::PublishedValue).then_some(Self::Staging)
+        (self == Self::Executable).then_some(Self::Staging)
     }
 }
 
@@ -55,13 +55,13 @@ mod tests {
         for state in [
             PageState::Uncommitted,
             PageState::Data,
-            PageState::PublishedValue,
+            PageState::Executable,
         ] {
             assert_eq!(state.publish(), None);
         }
         assert_eq!(PageState::prepare(7), Some(PageState::Staging));
-        assert_eq!(PageState::Staging.publish(), Some(PageState::PublishedValue));
-        assert_eq!(PageState::PublishedValue.reopen(), Some(PageState::Staging));
+        assert_eq!(PageState::Staging.publish(), Some(PageState::Executable));
+        assert_eq!(PageState::Executable.reopen(), Some(PageState::Staging));
     }
     #[test]
     fn ranges_stay_in_the_backed_prefix() {
