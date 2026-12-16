@@ -893,20 +893,17 @@ impl<'a> Events<'a> {
             };
             let ready = state & (watch.mask | 8 | 16);
             watch.delivered &= ready;
-            let pending = if watch.mask & EDGE != 0 {
-                ready & !watch.delivered
-            } else {
-                ready
-            };
-            if pending != 0 {
+            // An edge determines when to notify. The event reports every
+            // requested bit that is ready at delivery, including older ones.
+            if ready != 0 && (watch.mask & EDGE == 0 || ready != watch.delivered) {
                 let Some(entry) = dest.next() else {
                     // Resume at the first undelivered event. Keep edge history
                     // with each watch as level-triggered sockets take turns.
                     watches.rotate_left(index);
                     break;
                 };
-                entry[..4].copy_from_slice(&pending.to_le_bytes());
-                watch.delivered |= pending;
+                entry[..4].copy_from_slice(&ready.to_le_bytes());
+                watch.delivered = ready;
                 entry[4..].copy_from_slice(&watch.data);
                 n += 1;
             }
@@ -1618,7 +1615,9 @@ fn pipe_writer_reports_capacity_edges_and_reader_loss() {
     assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
     assert_eq!(events.close(read), 0);
     assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
-    assert_eq!(event[0], 8);
+    // The new EPOLLERR edge also reports the still-ready EPOLLOUT.
+    assert_eq!(event[..4], (8u32 | 4).to_ne_bytes());
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
     assert_eq!(events.write(write, b"x"), -32);
 }
 
@@ -1739,4 +1738,27 @@ fn write_shutdown_signals_readers_even_with_queued_bytes() {
     assert_eq!(e.read(rx, &mut data), 0);
     assert_eq!(e.wait(ep, &mut event, |_| 0), 0);
     assert_eq!(e.write(rx, b"x"), 1);
+}
+
+#[test]
+fn stream_edge_reports_all_currently_ready_interests() {
+    let mut e = Events::new();
+    let [tx, rx] = e.socket_pair(1).unwrap().map(|fd| fd as u64);
+    let ep = e.create(0) as u64;
+    let mut event = [0; 12];
+    let (input, output, half_closed) = (1, 4, 0x2000);
+    event[..4].copy_from_slice(&(EDGE | input | output | half_closed).to_ne_bytes());
+    assert_eq!(e.ctl(ep, 1, rx, &event, false), 0);
+    let mut expect = |e: &mut Events<'_>, mask: u32| {
+        assert_eq!(e.wait(ep, &mut event, |_| 0), 1);
+        assert_eq!(event[..4], mask.to_ne_bytes());
+        assert_eq!(e.wait(ep, &mut event, |_| 0), 0);
+    };
+    expect(&mut e, output);
+    assert_eq!(e.write(tx, b"a"), 1);
+    expect(&mut e, input | output);
+    assert_eq!(e.local_shutdown(tx, 1), 0);
+    expect(&mut e, input | output | half_closed);
+    assert_eq!(e.read(rx, &mut [0]), 1);
+    assert_eq!(e.wait(ep, &mut event, |_| 0), 0);
 }
