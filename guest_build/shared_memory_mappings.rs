@@ -95,7 +95,7 @@ impl SharedMappings {
         }
     }
     #[cfg(not(role = "manager"))]
-    pub fn first() -> Self {
+    pub fn component_endpoint() -> Self {
         #[cfg(role = "responder")]
         let dir = RpcDirection::AuxiliaryResponse;
         #[cfg(role = "app")]
@@ -123,7 +123,7 @@ impl SharedMappings {
         Self::open(RpcDirection::AuxiliaryRequest)
     }
     #[cfg(role = "service")]
-    pub fn second() -> Self {
+    pub fn application_requests() -> Self {
         Self::open(RpcDirection::Request)
     }
     #[cfg(role = "service")]

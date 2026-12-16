@@ -26,7 +26,7 @@ const DONE: u32 = 1;
 pub(super) fn run() -> ! {
     // DMA storage contains only atomic integers. Never lend device-owned memory
     // to the packet parser. Stage each completed frame in ordinary CPU-owned RAM.
-    let mut link = crate::shared_memory_mappings::SharedMappings::first();
+    let mut link = crate::shared_memory_mappings::SharedMappings::component_endpoint();
     let mut scratch = [0u8; BUFFER + 6];
 
     for descriptor_index in 0..DESCRIPTOR_COUNT {

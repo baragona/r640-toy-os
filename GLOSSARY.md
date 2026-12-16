@@ -32,7 +32,7 @@ IA32_KERNEL_GS_BASE retain their vendor spelling in documentation.
 | frame | Physical page | |
 | memory_bank | Independently allocated group of memory pages or page tables | =bank =bankreservation =bank_base =bank_fork_vms |
 | image | Packaged executable content and its launch metadata | |
-| peer | Counterpart at the other end of a connection | |
+| peer | The other endpoint of a grant, including a stream connection | |
 | rpc_endpoint_table | Per-domain RPC pages and their routing and timing state | |
 | region | Mapped range of pages | |
 | grant | Revocable right to a region or device | |

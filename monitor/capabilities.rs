@@ -376,9 +376,7 @@ fn container_membership_rejects_duplicate_late_and_stopped_claims() {
     assert_eq!(membership.owner(), Some(VmId(2)));
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub(super) struct ContainerId(pub u32);
+pub(super) use super::resource_manager_calls::{ContainerGrants, ContainerId};
 
 // Container tokens never enter guest capability spaces. Only the manager
 // can issue these calls. Stopping invalidates the token for new work.
@@ -391,7 +389,7 @@ pub(super) struct ContainerTable<const N: usize> {
 #[derive(Clone, Copy, PartialEq)]
 enum ContainerState {
     Free,
-    Active(ContainerId),
+    Active(ContainerId, ContainerGrants),
     Stopping(ContainerId),
     Retired,
 }
@@ -401,29 +399,42 @@ impl<const N: usize> ContainerTable<N> {
         Self { leaders: [ContainerState::Free; N], next: 1 }
     }
 
-    pub fn create(&mut self, leader: VmId, membership: &ContainerMembership) -> Option<ContainerId> {
+    #[cfg(test)]
+    fn create(&mut self, leader: VmId, membership: &ContainerMembership) -> Option<ContainerId> {
+        self.create_with_grants(leader, membership, ContainerGrants::default())
+    }
+
+    pub fn create_with_grants(&mut self, leader: VmId, membership: &ContainerMembership,
+        grants: ContainerGrants) -> Option<ContainerId> {
         let state_entry = self.leaders.get_mut(leader.0)?;
         if *state_entry != ContainerState::Free || self.next > super::resource_manager_calls::CONTAINER_TOKEN {
             return None;
         }
         membership.claim(leader, false, false)?;
-        let token = ContainerId(self.next);
+        let token = ContainerId::from_token(self.next)?;
         self.next += 1;
-        *state_entry = ContainerState::Active(token);
+        *state_entry = ContainerState::Active(token, grants);
         Some(token)
     }
 
     pub fn active(&self, token: ContainerId) -> Option<VmId> {
-        self.leaders.iter().position(|s| *s == ContainerState::Active(token)).map(VmId)
+        self.lookup(token).map(|(owner, _)| owner)
+    }
+
+    pub fn lookup(&self, token: ContainerId) -> Option<(VmId, ContainerGrants)> {
+        self.leaders.iter().enumerate().find_map(|(vm, state)| match *state {
+            ContainerState::Active(id, grants) if id == token => Some((VmId(vm), grants)),
+            _ => None,
+        })
     }
 
     pub fn sealed(&self, leader: VmId) -> bool {
-        !matches!(self.leaders.get(leader.0), Some(ContainerState::Active(_)))
+        !matches!(self.leaders.get(leader.0), Some(ContainerState::Active(..)))
     }
 
     pub fn stop(&mut self, token: ContainerId, busy: impl FnOnce(VmId) -> bool) -> Option<VmId> {
         let i = self.leaders.iter().position(|s| matches!(*s,
-            ContainerState::Active(t) | ContainerState::Stopping(t) if token == t))?;
+            ContainerState::Active(t, _) | ContainerState::Stopping(t) if token == t))?;
         if busy(VmId(i)) { return None; }
         self.leaders[i] = ContainerState::Stopping(token);
         Some(VmId(i))
@@ -470,7 +481,9 @@ fn cancelling_before_launch_returns_only_the_groups_reservations() {
         issuer.install(i, CapabilityRight::MemoryBank(i)).unwrap();
         MemoryBankReservation::reserve(memory_bank_index, &mut issuer, i).unwrap();
     }
-    let token = containers.create(VmId(1), &owners[1]).unwrap();
+    let grants = ContainerGrants { attach_fork_vm: true, managed_exec: true };
+    let token = containers.create_with_grants(VmId(1), &owners[1], grants).unwrap();
+    assert_eq!(containers.lookup(token), Some((VmId(1), grants)));
     assert!(containers.finish_stop(VmId(1), &owners, &mut banks, &mut issuer, |_| false).is_none());
     assert_eq!(containers.stop(token, |_| false), Some(VmId(1)));
     containers.finish_stop(VmId(1), &owners, &mut banks, &mut issuer, |_| false).unwrap();
@@ -484,6 +497,8 @@ fn cancelling_before_launch_returns_only_the_groups_reservations() {
     assert_eq!(issuer.get(2), None);
     let fresh = containers.create(VmId(1), &owners[1]).unwrap();
     assert_ne!(fresh, token);
+    assert_eq!(containers.lookup(token), None);
+    assert_eq!(containers.lookup(fresh), Some((VmId(1), ContainerGrants::default())));
     assert_eq!(containers.stop(token, |_| false), None);
     assert_eq!(containers.active(fresh), Some(VmId(1)));
 }
@@ -507,10 +522,10 @@ fn container_tokens_are_independent_of_vm_numbers_and_grant_entries() {
         table.finish_stop(VmId(i), &owners, &mut [None; 300], &mut CapabilityTable::<1>::new(), |_| true).unwrap();
         assert_eq!(table.stop(token, |_| false), None);
         assert_eq!(table.create(VmId(i), &owners[i]), None);
-        assert_eq!(table.active(ContainerId(1)), None);
+        assert_eq!(table.active(ContainerId::from_token(1).unwrap()), None);
     }
     assert!(table.next > 256);
-    assert_eq!(table.active(ContainerId(0)), None);
+    assert_eq!(ContainerId::from_token(0).and_then(|id| table.active(id)), None);
 }
 
 #[test]

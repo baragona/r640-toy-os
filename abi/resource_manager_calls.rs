@@ -53,7 +53,7 @@ pub const ASSIGN_MEMORY: u32 = 0x4000_8a00;
 pub const FREE_MEMORY_BANK: u32 = 0x4000_8c00;
 pub const CANCEL_MEMORY: u32 = 0x4000_8b00;
 
-// CREATE_CONTAINER takes the initial VM namespace; ATTACH_PROCESS_VM takes
+// CREATE_CONTAINER takes a namespace and grants; ATTACH_PROCESS_VM takes
 // the returned container handle and another unstarted VM namespace.
 pub const CREATE_CONTAINER: u32 = 0x4000_9100;
 // Container operations use the high byte for the operation and the low
@@ -77,3 +77,79 @@ pub const ATTACH_SERVICE_VM: u32 = 0x4400_0000;
 // created again with a fresh token. Launched groups keep their VM identities,
 // queue IDs and IPC endpoints sealed until reboot.
 pub const STOP_CONTAINER: u32 = 0x4500_0000;
+
+/// Manager-issued identity. Zero and error replies are never valid IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ContainerId(u32);
+
+impl ContainerId {
+    pub fn from_token(token: u32) -> Option<Self> {
+        (1..=CONTAINER_TOKEN).contains(&token).then_some(Self(token))
+    }
+
+    pub fn token(self) -> u32 { self.0 }
+
+    pub fn from_leaf(leaf: u32) -> Option<Self> {
+        Self::from_token(leaf & CONTAINER_TOKEN)
+    }
+
+    pub fn call_leaf(self, operation: u32) -> u32 {
+        assert_eq!(operation & CONTAINER_TOKEN, 0);
+        operation | self.0
+    }
+}
+
+#[test]
+fn container_ids_preserve_the_operation_and_reject_error_replies() {
+    for token in [1, 256, CONTAINER_TOKEN] {
+        let id = ContainerId::from_token(token).unwrap();
+        let leaf = id.call_leaf(STOP_CONTAINER);
+        assert_eq!(leaf & !CONTAINER_TOKEN, STOP_CONTAINER);
+        assert_eq!(ContainerId::from_leaf(leaf), Some(id));
+    }
+    assert_eq!(ContainerId::from_leaf(STOP_CONTAINER), None);
+    assert_eq!(ContainerId::from_token(CONTAINER_TOKEN + 1), None);
+    assert_eq!(ContainerId::from_token(u32::MAX), None);
+}
+
+/// Requested operations within the supplied namespace. They cannot confer
+/// authority over another VM or enlarge the reserved address space.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct ContainerGrants {
+    pub attach_fork_vm: bool,
+    pub managed_exec: bool,
+}
+
+impl ContainerGrants {
+    const NAMESPACE: u32 = 0x00ff_ffff;
+    const FORK: u32 = 1 << 24;
+    const EXEC: u32 = 1 << 25;
+
+    pub fn launch_packet(self, namespace: u32) -> u32 {
+        assert!(namespace <= Self::NAMESPACE);
+        namespace | (self.attach_fork_vm as u32 * Self::FORK)
+            | (self.managed_exec as u32 * Self::EXEC)
+    }
+
+    pub fn decode_launch(packet: u32) -> Option<(u32, Self)> {
+        if packet & !(Self::NAMESPACE | Self::FORK | Self::EXEC) != 0 { return None; }
+        Some((packet & Self::NAMESPACE, Self {
+            attach_fork_vm: packet & Self::FORK != 0,
+            managed_exec: packet & Self::EXEC != 0,
+        }))
+    }
+}
+
+#[test]
+fn launch_grants_are_independent_of_namespace_bits() {
+    for attach_fork_vm in [false, true] {
+        for managed_exec in [false, true] {
+            let grants = ContainerGrants { attach_fork_vm, managed_exec };
+            for ns in [0, 1, ContainerGrants::NAMESPACE] {
+                assert_eq!(ContainerGrants::decode_launch(grants.launch_packet(ns)), Some((ns, grants)));
+            }
+        }
+    }
+    assert_eq!(ContainerGrants::decode_launch(1 << 26), None);
+}

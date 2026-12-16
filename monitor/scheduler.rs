@@ -18,6 +18,7 @@ use super::{
     monitor_lock::MonitorLock,
     nic_driver_calls, pci_configuration,
     resource_manager_calls::{
+        ContainerGrants,
         ASSIGN_DEVICE, ASSIGN_MEMORY, ATTACH_PROCESS_VM, ATTACH_SERVICE_VM, BIND_REPLY,
         CANCEL_MEMORY, CONTAINER_EXEC_STATUS, CONTAINER_TOKEN, CREATE_CONTAINER, EXEC_CONTAINER,
         EXEC_FAULTED, EXEC_RUNNING, FIND_CONTROL, FIND_DEVICE, FIND_RPC_ENDPOINT, FIND_NAMESPACE,
@@ -251,8 +252,7 @@ struct VmSchedule {
     translations: core_rendezvous::CoreRendezvous,
     placement: AtomicU32,
     quantum: AtomicU32,
-    // The first VM owns scheduling authority. All backing remains pinned even
-    // when an entry or VMCLEAR fails and the boot processor stops.
+    // Reclamation waits for all admitted vCPUs to retire.
     remaining: AtomicU32,
     // A workload exit publishes its status before its final vCPU retires.
     exit_code: AtomicU32,
@@ -1322,6 +1322,7 @@ fn same_container(source: usize, destination: usize) -> bool {
 struct ResourceManagerState {
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments<VCPUS>,
     containers: capabilities::ContainerTable<VM_COUNT>,
+    exec_request: exec_arguments::ExecArguments,
     exec_receipt: vcpu_lifecycle::ExecReceipt,
     banks: [Option<MemoryBankReservation>; COMPONENTS.len()],
     dma_size: usize,
@@ -1333,6 +1334,7 @@ struct ResourceManagerState {
 static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(ResourceManagerState {
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments::new(),
     containers: capabilities::ContainerTable::new(),
+    exec_request: exec_arguments::ExecArguments::new(),
     exec_receipt: vcpu_lifecycle::ExecReceipt::new(),
     banks: [None; COMPONENTS.len()],
     dma_size: 0,
@@ -1505,6 +1507,129 @@ impl ResourceManagerState {
     }
     // The manager stays on the boot core. Its VMCS remains active on that
     // core and run() selects it again after other vCPUs have used the CPU.
+    fn create_container(&mut self, packet: u32) -> Option<ContainerId> {
+        let (namespace, grants) = ContainerGrants::decode_launch(packet)?;
+        let CapabilityRight::Namespace(owner @ VmId(vm)) = self.authority.get(namespace.into())? else {
+            return None;
+        };
+        if !COMPONENTS[vm].uses_linux_shim() || self.created[QUEUE_BASES[vm]]
+            || CONTAINER_OWNER[vm].owner().is_some() {
+            return None;
+        }
+        self.containers.create_with_grants(owner, &CONTAINER_OWNER[vm], grants)
+    }
+
+    fn attach_container_vm(&self, op: u32, namespace: u32) -> Option<()> {
+        let (owner, grants) = self.containers.lookup(ContainerId::from_leaf(op)?)?;
+        let CapabilityRight::Namespace(VmId(vm)) = self.authority.get(namespace.into())? else {
+            return None;
+        };
+        let component = COMPONENTS[vm];
+        let allowed = if op & !CONTAINER_TOKEN == ATTACH_SERVICE_VM {
+            guest_memory_layout::PRIVATE_ETHERNET && component == ComponentKind::Service
+                && core::ptr::eq(RAM[vm].rpc_endpoints(), RAM[owner.0].rpc_endpoints())
+        } else {
+            component.uses_linux_shim() && RAM[vm].same_container_resources(&RAM[owner.0])
+                && (component.fork_vm_index().is_none() || grants.attach_fork_vm)
+        };
+        if !allowed { return None; }
+        CONTAINER_OWNER[vm].claim(owner, self.containers.sealed(owner), self.created[QUEUE_BASES[vm]])
+    }
+
+    fn reclaim_container(&mut self, owner: usize) -> Option<()> {
+        for (vm, caps) in CAPS.iter().enumerate() {
+            if !same_container(vm, owner) { continue; }
+            let _closed =
+                VM_SCHEDULES[vm].translations.stop(start_application_processors::kick);
+            caps.wait(|space| *space = CapabilityTable::new());
+            if !self.created[QUEUE_BASES[vm]] {
+                continue;
+            }
+            if COMPONENTS[vm].uses_linux_shim() {
+                thread_group(vm).wait(|group| group.retire_group());
+            }
+            let memory_bank_index = self.banks[vm].map(|lease| lease.memory_bank_index);
+            EPTS[vm].wait(|ept| ept.reclaim(&RAM[vm], memory_bank_index))?;
+            for id in QUEUE_BASES[vm]..QUEUE_BASES[vm + 1] {
+                if !self.created[id] {
+                    continue;
+                }
+                VCPU_SCHEDULES[id].futex.clear();
+                cpu_storage(id)?.wait(|cpu| *cpu = vmx::VirtualCpu::new());
+                VCPU_SCHEDULES[id].vmcs_index.store(VCPUS, Ordering::Release);
+                self.vmcs_assignments.release(id)?;
+            }
+        }
+        self.containers.finish_stop(
+            VmId(owner),
+            &CONTAINER_OWNER,
+            &mut self.banks,
+            &mut self.authority,
+            |VmId(vm)| self.created[QUEUE_BASES[vm]],
+        )?;
+        Some(())
+    }
+
+    fn stop_container(&mut self, op: u32) -> Option<u32> {
+        let Some(id) = ContainerId::from_leaf(op) else { return Some(u32::MAX) };
+        let Some(VmId(owner)) = self.containers.stop(id, |VmId(vm)| {
+            same_container(vm, 0) && MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
+        }) else { return Some(u32::MAX) };
+        let mut live = 0;
+        for (vm, count) in VM_SCHEDULES.iter().map(|vm| &vm.remaining).enumerate() {
+            if !same_container(vm, owner) {
+                continue;
+            }
+            for admission in VCPU_SCHEDULES[QUEUE_BASES[vm]..QUEUE_BASES[vm + 1]].iter().map(|vcpu| &vcpu.admission) {
+                admission.request_retirement();
+            }
+            live += count.load(Ordering::Acquire);
+        }
+        if live == 0 {
+            self.reclaim_container(owner)?;
+            serial_progress_log::record(b"reclaimed", owner, id.token());
+        }
+        BELLS.tick();
+        Some(live)
+    }
+
+    fn exec_container(&mut self, op: u32, value: u32) -> Option<u32> {
+        let right = ContainerId::from_leaf(op)
+            .and_then(|id| self.containers.lookup(id))
+            .and_then(|(owner, grants)| grants.managed_exec.then_some(owner));
+        if !self.exec_receipt.available()
+            || MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
+            || !guest_memory_layout::EXEC_CHILD
+            || !self.created[0]
+            || !matches!(right, Some(owner) if
+                CONTAINER_OWNER[0].owner() == Some(owner))
+            || EXEC_LEASE.started()
+            || !EXEC_LEASE.claim(ForkState::ExecutingManagedProcess)
+        {
+            return None;
+        }
+        let result = (|| {
+            let args = &mut self.exec_request;
+            args.capture_launch(
+                &MANAGER_RAM,
+                value as usize,
+                guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes(),
+            )?;
+            let pid = thread_group::allocate_process_id().ok_or(11)?;
+            args.install(&RAM[0], (1 << 32) | u64::from(pid))
+                .map(|()| pid)
+        })();
+        let Ok(pid) = result else {
+            EXEC_LEASE.cancel();
+            return None;
+        };
+        self.exec_receipt.started(pid);
+        MANAGER_EXEC_STATUS.store(EXEC_RUNNING, Ordering::Relaxed);
+        EXEC_LEASE.start();
+        BELLS.tick();
+        Some(pid)
+    }
+
     fn step(&mut self, hw: &vmx::VmxHardware, changed: bool, nic: &mut NicAssignment) -> Option<()> {
         match self.cpu.run(hw, changed)? {
             (TIMER_EXIT, true) => return Some(()),
@@ -1656,143 +1781,24 @@ impl ResourceManagerState {
                 secondary_result = reply;
                 handle
             }
-            None if op == CREATE_CONTAINER => match self.authority.get(u64::from(value)) {
-                Some(CapabilityRight::Namespace(VmId(vm)))
-                    if COMPONENTS[vm].uses_linux_shim()
-                        && !self.created[QUEUE_BASES[vm]]
-                        && CONTAINER_OWNER[vm].owner().is_none() =>
-                {
-                    self.containers.create(VmId(vm), &CONTAINER_OWNER[vm]).map_or(u32::MAX, |token| token.0)
-                }
-                _ => u32::MAX,
-            },
+            None if op == CREATE_CONTAINER => self.create_container(value).map_or(u32::MAX, ContainerId::token),
             None if matches!(op & !CONTAINER_TOKEN, ATTACH_SERVICE_VM | ATTACH_PROCESS_VM) => {
-                let token = ContainerId(op & CONTAINER_TOKEN);
-                match (
-                    self.containers.active(token),
-                    self.authority.get(u64::from(value)),
-                ) {
-                    (Some(owner), Some(CapabilityRight::Namespace(VmId(vm)))) => {
-                        let allowed = if op & !CONTAINER_TOKEN == ATTACH_SERVICE_VM {
-                            guest_memory_layout::PRIVATE_ETHERNET
-                                && COMPONENTS[vm] == ComponentKind::Service
-                                && core::ptr::eq(RAM[vm].rpc_endpoints(), RAM[owner.0].rpc_endpoints())
-                        } else {
-                            COMPONENTS[vm].uses_linux_shim() && RAM[vm].same_container_resources(&RAM[owner.0])
-                        };
-                        if allowed {
-                            CONTAINER_OWNER[vm].claim(
-                                owner,
-                                self.containers.sealed(owner),
-                                self.created[QUEUE_BASES[vm]],
-                            )
-                            .map_or(u32::MAX, |_| 0)
-                        } else {
-                            u32::MAX
-                        }
-                    }
-                    _ => u32::MAX,
-                }
+                self.attach_container_vm(op, value).map_or(u32::MAX, |_| 0)
             }
             None if op & !CONTAINER_TOKEN == STOP_CONTAINER
                 && value == 0
                 && guest_memory_layout::PRIVATE_ETHERNET =>
             {
-                match self.containers.stop(ContainerId(op & CONTAINER_TOKEN), |VmId(owner)| {
-                    same_container(owner, 0)
-                        && MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
-                }) {
-                    Some(VmId(owner)) => {
-                        let mut live = 0;
-                        for (vm, count) in VM_SCHEDULES.iter().map(|vm| &vm.remaining).enumerate() {
-                            if !same_container(vm, owner) {
-                                continue;
-                            }
-                            for admission in VCPU_SCHEDULES[QUEUE_BASES[vm]..QUEUE_BASES[vm + 1]].iter().map(|vcpu| &vcpu.admission) {
-                                admission.request_retirement();
-                            }
-                            live += count.load(Ordering::Acquire);
-                        }
-                        if live == 0 {
-                            for (vm, caps) in CAPS.iter().enumerate() {
-                                if same_container(vm, owner) {
-                                    let _closed =
-                                        VM_SCHEDULES[vm].translations.stop(start_application_processors::kick);
-                                    caps.wait(|space| *space = CapabilityTable::new());
-                                    if !self.created[QUEUE_BASES[vm]] {
-                                        continue;
-                                    }
-                                    if COMPONENTS[vm].uses_linux_shim() {
-                                        thread_group(vm).wait(|group| group.retire_group());
-                                    }
-                                    let memory_bank_index = self.banks[vm].map(|lease| lease.memory_bank_index);
-                                    EPTS[vm].wait(|ept| ept.reclaim(&RAM[vm], memory_bank_index))?;
-                                    for id in QUEUE_BASES[vm]..QUEUE_BASES[vm + 1] {
-                                        if !self.created[id] {
-                                            continue;
-                                        }
-                                        VCPU_SCHEDULES[id].futex.clear();
-                                        cpu_storage(id)?.wait(|cpu| *cpu = vmx::VirtualCpu::new());
-                                        VCPU_SCHEDULES[id].vmcs_index.store(VCPUS, Ordering::Release);
-                                        self.vmcs_assignments.release(id)?;
-                                    }
-                                }
-                            }
-                            self.containers.finish_stop(
-                                VmId(owner),
-                                &CONTAINER_OWNER,
-                                &mut self.banks,
-                                &mut self.authority,
-                                |VmId(vm)| self.created[QUEUE_BASES[vm]],
-                            )?;
-                            serial_progress_log::record(b"reclaimed", owner, op & CONTAINER_TOKEN);
-                        }
-                        BELLS.tick();
-                        live
-                    }
-                    _ => u32::MAX,
-                }
+                self.stop_container(op)?
             }
             None if op & !CONTAINER_TOKEN == EXEC_CONTAINER => {
-                let right = self.containers.active(ContainerId(op & CONTAINER_TOKEN));
-                if !self.exec_receipt.available()
-                    || MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
-                    || !guest_memory_layout::EXEC_CHILD
-                    || !self.created[0]
-                    || !matches!(right, Some(owner) if
-                        CONTAINER_OWNER[0].owner() == Some(owner))
-                    || EXEC_LEASE.started()
-                    || !EXEC_LEASE.claim(ForkState::ExecutingManagedProcess)
-                {
-                    u32::MAX
-                } else {
-                    static REQUEST: MonitorLock<exec_arguments::ExecArguments> =
-                        MonitorLock::new(exec_arguments::ExecArguments::new());
-                    let result = REQUEST.wait(|args| {
-                        args.capture_launch(
-                            &MANAGER_RAM,
-                            value as usize,
-                            guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes(),
-                        )?;
-                        let pid = thread_group::allocate_process_id().ok_or(11)?;
-                        args.install(&RAM[0], (1 << 32) | u64::from(pid))
-                            .map(|()| pid)
-                    });
-                    if let Ok(pid) = result {
-                        self.exec_receipt.started(pid);
-                        secondary_result = pid;
-                        MANAGER_EXEC_STATUS.store(EXEC_RUNNING, Ordering::Relaxed);
-                        EXEC_LEASE.start();
-                        BELLS.tick();
-                        0
-                    } else {
-                        EXEC_LEASE.cancel();
-                        u32::MAX
-                    }
-                }
+                self.exec_container(op, value).map_or(u32::MAX, |pid| {
+                    secondary_result = pid;
+                    0
+                })
             }
             None if op & !CONTAINER_TOKEN == CONTAINER_EXEC_STATUS => {
-                match self.containers.active(ContainerId(op & CONTAINER_TOKEN)) {
+                match ContainerId::from_leaf(op).and_then(|id| self.containers.active(id)) {
                     Some(owner) if CONTAINER_OWNER[0].owner() == Some(owner) => self
                         .exec_receipt
                         .status(value, MANAGER_EXEC_STATUS.load(Ordering::Acquire))

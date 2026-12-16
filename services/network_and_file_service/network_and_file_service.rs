@@ -71,7 +71,7 @@ fn run_private(sockets: &mut crate::sockets::SocketService<'_>) -> ! {
     let ip = crate::ethernet_ipv4_udp::ADDRESS;
     let mac = [2, 0, ip[0], ip[1], ip[2], ip[3]];
     sockets.set_interface_mac(mac);
-    let mut port = SharedMappings::first();
+    let mut port = SharedMappings::component_endpoint();
     let mut out = [0; FRAME_CAPACITY];
     let mut pending = 0;
     loop {
@@ -106,8 +106,8 @@ fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
     }
     if option_env!("WORKLOAD_NETWORK") == Some("private") { run_private(&mut sockets); }
     let mut request_handler = SharedMappings::request_handler();
-    let mut driver = SharedMappings::first();
-    let mut app = SharedMappings::second();
+    let mut driver = SharedMappings::component_endpoint();
+    let mut app = SharedMappings::application_requests();
     let mut frame = [0; FRAME_CAPACITY];
     let mut pending = [0; FRAME_CAPACITY];
     let mut request = [0; REQUEST_BYTES];

@@ -31,7 +31,7 @@ pub fn run() -> ! {
         map(resource_manager_calls::UNMAP);
     }
 
-    let mut service = SharedMappings::first();
+    let mut service = SharedMappings::component_endpoint();
     let mut reply = [0; RESPONSE_BYTES];
     loop {
         if let Some(message) = service.receive() {
