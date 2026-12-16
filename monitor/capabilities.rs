@@ -342,30 +342,43 @@ mod tests {
     }
 }
 
-/// Attachment is permanent for this container lifetime. Zero denotes an unclaimed VM.
-pub(super) fn claim_container_member(membership: &core::sync::atomic::AtomicUsize, owner: usize,
-    stopping: bool, created: bool) -> Option<()> {
-    use core::sync::atomic::Ordering::{AcqRel, Relaxed};
-    if stopping || created { return None; }
-    membership.compare_exchange(0, owner.checked_add(1)?, AcqRel, Relaxed).ok().map(|_| ())
+
+use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, AcqRel, Relaxed, Release}};
+
+/// Zero represents an unattached VM. The stored owner is the leader VM,
+/// independent of the token presented by the resource manager.
+pub(super) struct ContainerMembership(AtomicUsize);
+
+impl ContainerMembership {
+    pub const fn empty() -> Self { Self(AtomicUsize::new(0)) }
+
+    pub fn owner(&self) -> Option<VmId> {
+        self.0.load(Acquire).checked_sub(1).map(VmId)
+    }
+
+    pub fn claim(&self, leader: VmId, stopping: bool, created: bool) -> Option<()> {
+        if stopping || created { return None; }
+        self.0.compare_exchange(0, leader.0.checked_add(1)?, AcqRel, Relaxed).ok().map(|_| ())
+    }
 }
 
 #[test]
 fn container_membership_rejects_duplicate_late_and_stopped_claims() {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    let membership = AtomicUsize::new(0);
-    assert_eq!(claim_container_member(&membership, 2, true, false), None);
-    assert_eq!(claim_container_member(&membership, 2, false, true), None);
-    assert_eq!(claim_container_member(&membership, 2, false, false), Some(()));
+    let membership = ContainerMembership::empty();
+    assert_eq!(membership.owner(), None);
+    assert_eq!(membership.claim(VmId(usize::MAX), false, false), None);
+    assert_eq!(membership.claim(VmId(2), true, false), None);
+    assert_eq!(membership.claim(VmId(2), false, true), None);
+    assert_eq!(membership.claim(VmId(2), false, false), Some(()));
     for owner in [2, 3] {
-        assert_eq!(claim_container_member(&membership, owner, false, false), None);
+        assert_eq!(membership.claim(VmId(owner), false, false), None);
     }
-    assert_eq!(membership.load(Ordering::Relaxed), 3);
+    assert_eq!(membership.owner(), Some(VmId(2)));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-struct ContainerId(u32);
+pub(super) struct ContainerId(pub u32);
 
 // Container tokens never enter guest capability spaces. Only the manager
 // can issue these calls. Stopping invalidates the token for new work.
@@ -388,46 +401,46 @@ impl<const N: usize> ContainerTable<N> {
         Self { leaders: [ContainerState::Free; N], next: 1 }
     }
 
-    pub fn create(&mut self, leader: usize) -> Option<u32> {
-        let state_entry = self.leaders.get_mut(leader)?;
+    pub fn create(&mut self, leader: VmId, membership: &ContainerMembership) -> Option<ContainerId> {
+        let state_entry = self.leaders.get_mut(leader.0)?;
         if *state_entry != ContainerState::Free || self.next > super::resource_manager_calls::CONTAINER_TOKEN {
             return None;
         }
-        let token = self.next;
+        membership.claim(leader, false, false)?;
+        let token = ContainerId(self.next);
         self.next += 1;
-        *state_entry = ContainerState::Active(ContainerId(token));
+        *state_entry = ContainerState::Active(token);
         Some(token)
     }
 
-    pub fn active(&self, token: u32) -> Option<usize> {
-        self.leaders.iter().position(|s| *s == ContainerState::Active(ContainerId(token)))
+    pub fn active(&self, token: ContainerId) -> Option<VmId> {
+        self.leaders.iter().position(|s| *s == ContainerState::Active(token)).map(VmId)
     }
 
-    pub fn sealed(&self, leader: usize) -> bool {
-        !matches!(self.leaders.get(leader), Some(ContainerState::Active(_)))
+    pub fn sealed(&self, leader: VmId) -> bool {
+        !matches!(self.leaders.get(leader.0), Some(ContainerState::Active(_)))
     }
 
-    pub fn stop(&mut self, token: u32, busy: impl FnOnce(usize) -> bool) -> Option<usize> {
+    pub fn stop(&mut self, token: ContainerId, busy: impl FnOnce(VmId) -> bool) -> Option<VmId> {
         let i = self.leaders.iter().position(|s| matches!(*s,
-            ContainerState::Active(t) | ContainerState::Stopping(t) if ContainerId(token) == t))?;
-        if busy(i) { return None; }
-        self.leaders[i] = ContainerState::Stopping(ContainerId(token));
-        Some(i)
+            ContainerState::Active(t) | ContainerState::Stopping(t) if token == t))?;
+        if busy(VmId(i)) { return None; }
+        self.leaders[i] = ContainerState::Stopping(token);
+        Some(VmId(i))
     }
 
     // Called under the manager lock after every member has quiesced and
     // its capability space was cleared. Only unbound banks are refundable.
-    pub fn finish_stop<const H: usize>(&mut self, leader: usize,
-        owners: &[core::sync::atomic::AtomicUsize; N], banks: &mut [Option<BankReservation>; N],
-        issuer: &mut CapabilityTable<H>, created: impl Fn(usize) -> bool) -> Option<()> {
-        use core::sync::atomic::Ordering::{Acquire, Release};
-        let state_entry @ ContainerState::Stopping(_) = self.leaders.get_mut(leader)? else { return None; };
-        let owner = leader + 1;
-        if owners[leader].load(Acquire) != owner { return None; }
+    pub fn finish_stop<const H: usize>(&mut self, leader: VmId,
+        owners: &[ContainerMembership; N], banks: &mut [Option<BankReservation>; N],
+        issuer: &mut CapabilityTable<H>, created: impl Fn(VmId) -> bool) -> Option<()> {
+        let state_entry @ ContainerState::Stopping(_) = self.leaders.get_mut(leader.0)? else { return None; };
+        let owner = Some(leader);
+        if owners[leader.0].owner() != owner { return None; }
         let mut launched = false;
         for (vm, bank) in banks.iter_mut().enumerate() {
-            if owners[vm].load(Acquire) != owner { continue; }
-            launched |= created(vm);
+            if owners[vm].owner() != owner { continue; }
+            launched |= created(VmId(vm));
             if let Some(reservation) = *bank {
                 BankReservation::cancel(bank, issuer, reservation.handle)?;
             }
@@ -437,7 +450,7 @@ impl<const N: usize> ContainerTable<N> {
             *state_entry = ContainerState::Retired;
         } else {
             for member in owners {
-                if member.load(Acquire) == owner { member.store(0, Release); }
+                if member.owner() == owner { member.0.store(0, Release); }
             }
             *state_entry = ContainerState::Free;
         }
@@ -447,63 +460,64 @@ impl<const N: usize> ContainerTable<N> {
 
 #[test]
 fn cancelling_before_launch_returns_only_the_groups_reservations() {
-    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let mut containers = ContainerTable::<3>::new();
-    let owners = [AtomicUsize::new(2), AtomicUsize::new(2), AtomicUsize::new(3)];
+    let owners = [const { ContainerMembership::empty() }; 3];
+    owners[0].claim(VmId(1), false, false).unwrap();
+    owners[2].claim(VmId(2), false, false).unwrap();
     let mut banks = [None; 3];
     let mut issuer = CapabilityTable::<3>::new();
     for (i, bank) in banks.iter_mut().enumerate() {
         issuer.install(i, CapabilityRight::MemoryBank(i)).unwrap();
         BankReservation::reserve(bank, &mut issuer, i).unwrap();
     }
-    let token = containers.create(1).unwrap();
-    assert!(containers.finish_stop(1, &owners, &mut banks, &mut issuer, |_| false).is_none());
-    assert_eq!(containers.stop(token, |_| false), Some(1));
-    containers.finish_stop(1, &owners, &mut banks, &mut issuer, |_| false).unwrap();
+    let token = containers.create(VmId(1), &owners[1]).unwrap();
+    assert!(containers.finish_stop(VmId(1), &owners, &mut banks, &mut issuer, |_| false).is_none());
+    assert_eq!(containers.stop(token, |_| false), Some(VmId(1)));
+    containers.finish_stop(VmId(1), &owners, &mut banks, &mut issuer, |_| false).unwrap();
     for i in 0..2 {
-        assert_eq!(owners[i].load(Relaxed), 0);
+        assert_eq!(owners[i].owner(), None);
         assert_eq!(issuer.get(i as u64), Some(CapabilityRight::MemoryBank(i)));
         assert!(banks[i].is_none());
     }
-    assert_eq!(owners[2].load(Relaxed), 3);
+    assert_eq!(owners[2].owner(), Some(VmId(2)));
     assert!(banks[2].is_some());
     assert_eq!(issuer.get(2), None);
-    let fresh = containers.create(1).unwrap();
+    let fresh = containers.create(VmId(1), &owners[1]).unwrap();
     assert_ne!(fresh, token);
     assert_eq!(containers.stop(token, |_| false), None);
-    assert_eq!(containers.active(fresh), Some(1));
+    assert_eq!(containers.active(fresh), Some(VmId(1)));
 }
 
 #[test]
 fn container_tokens_are_independent_of_vm_numbers_and_grant_entries() {
     let mut table = ContainerTable::<300>::new();
-    assert_eq!(table.create(300), None);
-    let tokens: [u32; 300] = core::array::from_fn(|i| table.create(299 - i).unwrap());
+    assert_eq!(table.create(VmId(300), &ContainerMembership::empty()), None);
+    let owners = [const { ContainerMembership::empty() }; 300];
+    let tokens: [ContainerId; 300] = core::array::from_fn(|i| table.create(VmId(299 - i), &owners[299 - i]).unwrap());
     for (index, token) in tokens.into_iter().enumerate() {
         let i = 299 - index;
-        assert_eq!(table.active(token), Some(i));
-        assert_eq!(table.create(i), None);
+        assert_eq!(table.active(token), Some(VmId(i)));
+        assert_eq!(table.create(VmId(i), &owners[i]), None);
         assert_eq!(table.stop(token, |_| true), None);
-        assert!(!table.sealed(i));
-        assert_eq!(table.stop(token, |_| false), Some(i));
+        assert!(!table.sealed(VmId(i)));
+        assert_eq!(table.stop(token, |_| false), Some(VmId(i)));
         assert_eq!(table.active(token), None);
-        assert!(table.sealed(i));
-        assert_eq!(table.stop(token, |_| false), Some(i));
-        let owners = core::array::from_fn(|vm| core::sync::atomic::AtomicUsize::new(vm + 1));
-        table.finish_stop(i, &owners, &mut [None; 300], &mut CapabilityTable::<1>::new(), |_| true).unwrap();
+        assert!(table.sealed(VmId(i)));
+        assert_eq!(table.stop(token, |_| false), Some(VmId(i)));
+        table.finish_stop(VmId(i), &owners, &mut [None; 300], &mut CapabilityTable::<1>::new(), |_| true).unwrap();
         assert_eq!(table.stop(token, |_| false), None);
-        assert_eq!(table.create(i), None);
-        assert_eq!(table.active(1), None);
+        assert_eq!(table.create(VmId(i), &owners[i]), None);
+        assert_eq!(table.active(ContainerId(1)), None);
     }
     assert!(table.next > 256);
-    assert_eq!(table.active(0), None);
+    assert_eq!(table.active(ContainerId(0)), None);
 }
 
 #[test]
 fn exhausted_container_tokens_never_wrap() {
     let mut table = ContainerTable::<2>::new();
     table.next = super::resource_manager_calls::CONTAINER_TOKEN;
-    let last = table.create(0).unwrap();
-    assert_eq!(table.create(1), None);
-    assert_eq!(table.active(last), Some(0));
+    let last = table.create(VmId(0), &ContainerMembership::empty()).unwrap();
+    assert_eq!(table.create(VmId(1), &ContainerMembership::empty()), None);
+    assert_eq!(table.active(last), Some(VmId(0)));
 }

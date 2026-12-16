@@ -4,7 +4,7 @@
 // dispatches exits (syscalls, hypercalls, faults), and handles fork/exec/exit.
 use crate::guest_memory_layout::ProcessBinding;
 use super::{
-    capabilities::{self, BankReservation, CapabilityRight, CapabilityTable, EndpointIndex, VmId},
+    capabilities::{self, BankReservation, ContainerId, ContainerMembership, CapabilityRight, CapabilityTable, EndpointIndex, VmId},
     core_rendezvous, exec_arguments,
     exit_dispatch::{self, CPUID_EXIT, PAUSE_EXIT, RDTSC_EXIT, TIMER_EXIT},
     fork_state::{ForkLease, ForkState},
@@ -1266,10 +1266,10 @@ const MANAGER_HANDLES: usize =
     guest_memory_layout::REPLY_END + guest_memory_layout::COMPANION_SERVICE as usize;
 const _: () = assert!(MANAGER_HANDLES <= 1 << 24);
 // An assigned process VM keeps its owner across fork, exec and VM-slot reuse.
-static CONTAINER_OWNER: [AtomicUsize; VM_COUNT] = [const { AtomicUsize::new(0) }; VM_COUNT];
+static CONTAINER_OWNER: [ContainerMembership; VM_COUNT] = [const { ContainerMembership::empty() }; VM_COUNT];
 fn same_container(source: usize, destination: usize) -> bool {
-    let owner = CONTAINER_OWNER[source].load(Ordering::Acquire);
-    owner != 0 && owner == CONTAINER_OWNER[destination].load(Ordering::Acquire)
+    let owner = CONTAINER_OWNER[source].owner();
+    owner.is_some() && owner == CONTAINER_OWNER[destination].owner()
 }
 
 struct ResourceManagerState {
@@ -1447,9 +1447,7 @@ impl ResourceManagerState {
                 })
             })?;
         } else {
-            if CONTAINER_OWNER[vm]
-                .load(Ordering::Relaxed)
-                .checked_sub(1)
+            if CONTAINER_OWNER[vm].owner()
                 .is_some_and(|owner| self.containers.sealed(owner))
             {
                 return None;
@@ -1492,7 +1490,7 @@ impl ResourceManagerState {
                 let eligible = if is_leader {
                     (!COMPONENTS[vm].is_process()
                         || (self.banks[vm].is_some()
-                            && CONTAINER_OWNER[vm].load(Ordering::Relaxed) != 0))
+                            && CONTAINER_OWNER[vm].owner().is_some()))
                         && affinity(id) != 0
                         && QUANTA[vm].load(Ordering::Relaxed) != 0
                 } else {
@@ -1500,10 +1498,8 @@ impl ResourceManagerState {
                 };
                 let service_unowned = guest_memory_layout::PRIVATE_ETHERNET
                     && COMPONENTS[vm] == ComponentKind::Service
-                    && CONTAINER_OWNER[vm].load(Ordering::Relaxed) == 0;
-                let stopped = CONTAINER_OWNER[vm]
-                    .load(Ordering::Relaxed)
-                    .checked_sub(1)
+                    && CONTAINER_OWNER[vm].owner().is_none();
+                let stopped = CONTAINER_OWNER[vm].owner()
                     .is_some_and(|owner| self.containers.sealed(owner));
                 if stopped || service_unowned || !eligible || *self.created.get(id)? {
                     u32::MAX
@@ -1619,17 +1615,14 @@ impl ResourceManagerState {
                 Some(CapabilityRight::Namespace(VmId(vm)))
                     if COMPONENTS[vm].is_process()
                         && !self.created[QUEUE_BASES[vm]]
-                        && CONTAINER_OWNER[vm].load(Ordering::Relaxed) == 0 =>
+                        && CONTAINER_OWNER[vm].owner().is_none() =>
                 {
-                    self.containers.create(vm).map_or(u32::MAX, |token| {
-                        CONTAINER_OWNER[vm].store(vm + 1, Ordering::Release);
-                        token
-                    })
+                    self.containers.create(VmId(vm), &CONTAINER_OWNER[vm]).map_or(u32::MAX, |token| token.0)
                 }
                 _ => u32::MAX,
             },
             None if matches!(op & !CONTAINER_TOKEN, ATTACH_SERVICE_VM | ATTACH_PROCESS_VM) => {
-                let token = op & CONTAINER_TOKEN;
+                let token = ContainerId(op & CONTAINER_TOKEN);
                 match (
                     self.containers.active(token),
                     self.authority.get(u64::from(value)),
@@ -1638,13 +1631,12 @@ impl ResourceManagerState {
                         let allowed = if op & !CONTAINER_TOKEN == ATTACH_SERVICE_VM {
                             guest_memory_layout::PRIVATE_ETHERNET
                                 && COMPONENTS[vm] == ComponentKind::Service
-                                && core::ptr::eq(RAM[vm].rpc_endpoints(), RAM[owner].rpc_endpoints())
+                                && core::ptr::eq(RAM[vm].rpc_endpoints(), RAM[owner.0].rpc_endpoints())
                         } else {
-                            COMPONENTS[vm].is_process() && RAM[vm].same_container_resources(&RAM[owner])
+                            COMPONENTS[vm].is_process() && RAM[vm].same_container_resources(&RAM[owner.0])
                         };
                         if allowed {
-                            capabilities::claim_container_member(
-                                &CONTAINER_OWNER[vm],
+                            CONTAINER_OWNER[vm].claim(
                                 owner,
                                 self.containers.sealed(owner),
                                 self.created[QUEUE_BASES[vm]],
@@ -1661,11 +1653,11 @@ impl ResourceManagerState {
                 && value == 0
                 && guest_memory_layout::PRIVATE_ETHERNET =>
             {
-                match self.containers.stop(op & CONTAINER_TOKEN, |owner| {
+                match self.containers.stop(ContainerId(op & CONTAINER_TOKEN), |VmId(owner)| {
                     same_container(owner, 0)
                         && MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
                 }) {
-                    Some(owner) => {
+                    Some(VmId(owner)) => {
                         let mut live = 0;
                         for (vm, count) in REMAINING.iter().enumerate() {
                             if !same_container(vm, owner) {
@@ -1702,11 +1694,11 @@ impl ResourceManagerState {
                                 }
                             }
                             self.containers.finish_stop(
-                                owner,
+                                VmId(owner),
                                 &CONTAINER_OWNER,
                                 &mut self.banks,
                                 &mut self.authority,
-                                |vm| self.created[QUEUE_BASES[vm]],
+                                |VmId(vm)| self.created[QUEUE_BASES[vm]],
                             )?;
                             serial_progress_log::record(b"reclaimed", owner, op & CONTAINER_TOKEN);
                         }
@@ -1717,13 +1709,13 @@ impl ResourceManagerState {
                 }
             }
             None if op & !CONTAINER_TOKEN == EXEC_CONTAINER => {
-                let right = self.containers.active(op & CONTAINER_TOKEN);
+                let right = self.containers.active(ContainerId(op & CONTAINER_TOKEN));
                 if !self.exec_receipt.available()
                     || MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
                     || !guest_memory_layout::EXEC_CHILD
                     || !self.created[0]
                     || !matches!(right, Some(owner) if
-                        CONTAINER_OWNER[0].load(Ordering::Relaxed) == owner + 1)
+                        CONTAINER_OWNER[0].owner() == Some(owner))
                     || EXEC_LEASE.started()
                     || !EXEC_LEASE.claim(ForkState::ExecutingManagedProcess)
                 {
@@ -1755,8 +1747,8 @@ impl ResourceManagerState {
                 }
             }
             None if op & !CONTAINER_TOKEN == CONTAINER_EXEC_STATUS => {
-                match self.containers.active(op & CONTAINER_TOKEN) {
-                    Some(owner) if CONTAINER_OWNER[0].load(Ordering::Relaxed) == owner + 1 => self
+                match self.containers.active(ContainerId(op & CONTAINER_TOKEN)) {
+                    Some(owner) if CONTAINER_OWNER[0].owner() == Some(owner) => self
                         .exec_receipt
                         .status(value, MANAGER_EXEC_STATUS.load(Ordering::Acquire))
                         .unwrap_or(u32::MAX),
