@@ -64,6 +64,7 @@ A slow or stalled peer should block only the work that depends on it. If one cli
 5. **Contain dangerous code.** Confine `unsafe`, hardware access and shared memory to a few small modules with thorough tests.
 6. **Make feedback fast, local and automatic.** Anyone should be able to build and test with one command and no special environment. Run [./check.sh](check.sh) with Docker Buildx for source whitespace checks, lints, host tests, fuzzers, Loom models and structural checks, such as dependency layering and README file lists. Run it before every push. There is no hosted CI yet.
 7. **Write code to be read.** Format consistently, keep files short, choose names that explain themselves and keep documentation checkable against the code.
+8. **Keep units small, with explicit state.** A function should do one thing and fit on a screen. A module should have one responsibility and a narrow interface. Pass state explicitly or give it a single owner, rather than spreading it across global flags. Model lifecycles as enums of states, not combinations of booleans. Branch on capabilities, not on who the caller is. When a fix would lengthen a large function or add another special case, refactor first.
 
 ### Not yet goals
 
