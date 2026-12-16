@@ -7,6 +7,7 @@ Current limitations: the monitor still builds and owns process page tables, trap
 Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memory/](guest_memory/) (submodules of `guest_memory.rs`).
 
 - [capabilities.rs](capabilities.rs) — per-VM capability namespaces and grants.
+- [fork_state.rs](fork_state.rs) — ownership and lifecycle of a reserved exec image.
 - [child_processes.rs](child_processes.rs) — child process table and wait status for worker processes.
 - [core_rendezvous.rs](core_rendezvous.rs) — tracks cores using a VM's translations so they can be revoked.
 - [dma_grant.rs](dma_grant.rs) — guest-RAM-to-frame conversion for DMA. The [page table](guest_memory/page_table.rs) type is shared with EPT.

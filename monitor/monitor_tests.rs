@@ -13,6 +13,7 @@ use guest_memory::launch_packet_limits;
 #[path = "../linux_shim/initial_user_stack.rs"]
 mod initial_user_stack;
 mod capabilities;
+mod fork_state;
 #[path = "../abi/resource_manager_calls.rs"]
 mod resource_manager_calls;
 mod vm_slot_lifecycle;

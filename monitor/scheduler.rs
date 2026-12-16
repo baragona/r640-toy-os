@@ -6,6 +6,7 @@ use super::{
     capabilities::{self, BankReservation, Right, Space},
     core_rendezvous, exec_arguments,
     exit_dispatch::{self, CPUID_EXIT, PAUSE_EXIT, RDTSC_EXIT, TIMER_EXIT},
+    fork_state::{ForkSlot, ForkState},
     forwarded_linux_syscalls::{self, exit_route, Route},
     guest_memory::{self, Ept, Ram, Table},
     guest_memory_layout::{
@@ -50,12 +51,9 @@ mod second_image {
 // one exec image are reserved. Hold ownership from vfork through child exit.
 // A forked worker can also replace its image in the dormant exec VM. It keeps
 // the worker's PID and descriptor table while the original vCPU is suspended.
-const FORK_EXEC_OWNER: usize = usize::MAX - 1;
-const MANAGER_EXEC_OWNER: usize = usize::MAX - 2;
-const NO_VFORK_PARENT: usize = usize::MAX;
-static VFORK_PARENT: AtomicUsize = AtomicUsize::new(NO_VFORK_PARENT);
+static EXEC_SLOT: ForkSlot = ForkSlot::new();
 static MANAGER_EXEC_STATUS: AtomicU32 = AtomicU32::new(u32::MAX);
-static EXEC_STARTED: AtomicBool = AtomicBool::new(false);
+
 // After a fork child execs in VM 0 its former VM 3 has no live thread.
 // The exec process retains table 3; its own fork uses table 2 on mailbox 3.
 static NESTED_CHILD: AtomicBool = AtomicBool::new(false);
@@ -1110,7 +1108,7 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                 if clean_exit {
                     // This role has one vCPU. Its queue claim stays held while its
                     // process RAM and VMCS are restored. The worker cannot submit
-                    // a new exec until it observes EXEC_STARTED cleared below.
+                    // a new exec until it observes the exec slot released below.
                     let _stopped = TRANSLATIONS[id].stop(start_application_processors::kick);
                     let (_, pointer) =
                         initialize_image(id, guest_memory::launch_packet_limits::EXEC, true)?;
@@ -1139,13 +1137,13 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                     })?;
                     EXIT_CODES[id].store(u32::MAX, Ordering::Relaxed);
                 }
-                let owner = VFORK_PARENT.load(Ordering::Acquire);
+                let owner = EXEC_SLOT.state();
                 let child_status = if status == u32::MAX {
                     128
                 } else {
                     status as u8
                 };
-                if owner == FORK_EXEC_OWNER {
+                if owner == ForkState::ForkExec {
                     cpu_storage(3)?.wait(|_| {
                         FORK_THREADS.wait(|worker| worker.retire_group());
                         NESTED_CHILD.store(false, Ordering::Release);
@@ -1164,23 +1162,16 @@ fn serve_core(core: usize, hw: &vmx::Hardware, nic: NicSlot) -> Option<()> {
                         Some(())
                     })?;
                     THREADS.wait(|parent| parent.child_exited(child_status));
-                } else if owner != MANAGER_EXEC_OWNER {
+                } else if owner != ForkState::ManagerExec {
                     let parent = match owner {
-                        LINUX_ID => &THREADS,
-                        3 => &FORK_THREADS,
+                        ForkState::Vfork(LINUX_ID) => &THREADS,
+                        ForkState::Vfork(3) => &FORK_THREADS,
                         _ => return None,
                     };
                     parent.wait(|g| g.finish_exec(child_status))?;
                 }
-                if clean_exit {
-                    EXEC_STARTED.store(false, Ordering::Release);
-                }
-                // A faulted exec image stays unavailable. Release the fork
-                // lease so later children can still fork, run and exit.
-                if clean_exit || owner == FORK_EXEC_OWNER || owner == MANAGER_EXEC_OWNER {
-                    VFORK_PARENT.store(NO_VFORK_PARENT, Ordering::Release);
-                }
-                if owner == MANAGER_EXEC_OWNER {
+                EXEC_SLOT.finish(clean_exit);
+                if owner == ForkState::ManagerExec {
                     if guest_memory_layout::CONTAINER_PROCESS {
                         let endpoint = guest_memory_layout::exec_thread_mailbox(0);
                         RAM[0]
@@ -1730,15 +1721,8 @@ impl Manager {
                     || !self.created[0]
                     || !matches!(right, Some(owner) if
                         CONTAINER_OWNER[0].load(Ordering::Relaxed) == owner + 1)
-                    || EXEC_STARTED.load(Ordering::Acquire)
-                    || VFORK_PARENT
-                        .compare_exchange(
-                            NO_VFORK_PARENT,
-                            MANAGER_EXEC_OWNER,
-                            Ordering::AcqRel,
-                            Ordering::Relaxed,
-                        )
-                        .is_err()
+                    || EXEC_SLOT.started()
+                    || !EXEC_SLOT.claim(ForkState::ManagerExec)
                 {
                     u32::MAX
                 } else {
@@ -1758,11 +1742,11 @@ impl Manager {
                         self.exec_receipt.started(pid);
                         secondary_result = pid;
                         MANAGER_EXEC_STATUS.store(EXEC_RUNNING, Ordering::Relaxed);
-                        EXEC_STARTED.store(true, Ordering::Release);
+                        EXEC_SLOT.start();
                         BELLS.tick();
                         0
                     } else {
-                        VFORK_PARENT.store(NO_VFORK_PARENT, Ordering::Release);
+                        EXEC_SLOT.cancel();
                         u32::MAX
                     }
                 }
@@ -2189,14 +2173,13 @@ fn step(
     let role = ROLES[vm_index(id)];
     let (slot, expected_tid) = context;
     let ram = &RAM[vm_index(id)];
-    let shell = role.linux_abi() && role != Role::Linux;
     let threads = thread_group(vm_index(id));
-    let started = guest_memory_layout::EXEC_CHILD && EXEC_STARTED.load(Ordering::Acquire);
+    let started = guest_memory_layout::EXEC_CHILD && EXEC_SLOT.started();
     if role == Role::ExecChild && !started {
         return Some(());
     }
     if role == Role::ForkChild
-        && VFORK_PARENT.load(Ordering::Acquire) == FORK_EXEC_OWNER
+        && EXEC_SLOT.state() == ForkState::ForkExec
         && !NESTED_CHILD.load(Ordering::Acquire)
     {
         return Some(());
@@ -2480,897 +2463,7 @@ fn step(
     if forwarded && syscall_route != Some(Route::Shim) {
         let rip = usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?;
         if threads.wait(|_| ram.is_syscall(rip)) {
-            if PROFILE {
-                EXIT_PAGES[id].syscall(cpu.regs.gpr[0]);
-            }
-            let next = rip.checked_add(2)? as u64;
-            cpu.regs.gpr[2] = next; // RCX and R11 are clobbered by Linux SYSCALL.
-            cpu.regs.gpr[10] = vmx::read(vmcs_fields::GUEST_RFLAGS)?;
-            vmx::resume_syscall(next)?;
-            let nr = cpu.regs.gpr[0];
-            if option_env!("MONITOR_SERIAL") == Some("1") && role == Role::PeerProcess {
-                static CALLS: AtomicU64 = AtomicU64::new(0);
-                let sample = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-                if sample <= 64 || sample.is_power_of_two() {
-                    serial_progress_log::record(b"syscall", current_vm, nr as u32);
-                }
-            }
-            let arg = cpu.regs.gpr[5];
-            if nr == 62
-                && guest_memory_layout::WORKER_VMS != 0
-                && matches!(
-                    cpu.regs.gpr[4],
-                    0 | 9 | worker_threads::SIGINT | worker_threads::SIGTERM
-                )
-                && matches!(
-                    role,
-                    Role::Linux
-                        | Role::ExecChild
-                        | Role::ForkChild
-                        | Role::Worker(_)
-                        | Role::PeerProcess
-                        | Role::SecondProcess
-                )
-            {
-                cpu.regs.gpr[0] = signal_worker(vm_index(id), arg, cpu.regs.gpr[4]) as u64;
-                return Some(());
-            }
-            let diagnostic_args = [arg, cpu.regs.gpr[4], cpu.regs.gpr[3]];
-            // A sibling may have retired the group while this exit waited for
-            // the lock. Its syscall argument is not another process exit code.
-            let mut stale = false;
-            let alive = threads.wait(|group| {
-                if !group.select_live(slot, cpu.generation) {
-                    stale = true;
-                    return Some(false);
-                }
-                let bank = match role {
-                    Role::SecondProcess => Some(process_index(vm_index(id))),
-                    Role::Worker(worker) => guest_memory_layout::worker_bank(worker),
-                    _ => None,
-                };
-                let image = bank.and_then(|index| PROCESS_IMAGES.get(index));
-                let image_exec = match role {
-                    // A manager-launched health check retains its fixed command.
-                    Role::ExecChild
-                        if guest_memory_layout::CONTAINER_PROCESS
-                            && !PREFORK
-                            && guest_memory_layout::EXEC_THREADS == 1
-                            && !guest_memory_layout::EXEC_AFTER_LISTEN
-                            && group.syscall().file_table()
-                                == guest_memory_layout::SUBPROCESS_TABLE =>
-                    {
-                        Some((
-                            &SUBPROCESS_EXECUTABLE,
-                            &SUBPROCESS_EXEC_GENERATION,
-                            guest_memory_layout::exec_thread_mailbox(0),
-                        ))
-                    }
-                    Role::PeerProcess => Some((&PEER_EXECUTABLE, &PEER_EXEC_PID, 0)),
-                    Role::SecondProcess
-                        if guest_memory_layout::PROCESS_SLOTS[bank?].workers != 0 =>
-                    {
-                        let image = image?;
-                        Some((&image.executable, &image.exec_pid, 0))
-                    }
-                    Role::Worker(worker) if guest_memory_layout::PEER_FORK => Some((
-                        &WORKER_EXECUTABLE[worker],
-                        &WORKER_EXEC_PID[worker],
-                        guest_memory_layout::worker_mailbox(guest_memory_layout::local_worker(
-                            worker,
-                        )),
-                    )),
-                    _ => None,
-                };
-                let (grants, initial) = match image {
-                    Some(image) => (
-                        image.programs,
-                        image.launch.map_or(&[][..], |entry| entry.1),
-                    ),
-                    None if role == Role::ExecChild => (
-                        guest_memory::workload::EXECUTABLES,
-                        guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
-                    ),
-                    None if matches!(role, Role::Worker(w) if primary_worker(w)) => (
-                        guest_memory::workload::EXECUTABLES,
-                        guest_memory::workload::EXECUTABLE_PATH,
-                    ),
-                    None => (peer_image::EXECUTABLES, peer_image::EXECUTABLE_PATH),
-                };
-                if let (Some((executable, _, _)), 89) = (image_exec, nr) {
-                    let path = grants
-                        .get(executable.load(Ordering::Relaxed))
-                        .copied()
-                        .or_else(|| core::str::from_utf8(initial).ok())?;
-                    if let Some(result) = exec_arguments::read_exe_link(
-                        ram,
-                        arg as usize,
-                        cpu.regs.gpr[4] as usize,
-                        cpu.regs.gpr[3] as usize,
-                        path,
-                    ) {
-                        cpu.regs.gpr[0] = result as u64;
-                        return Some(true);
-                    }
-                }
-                if let (Some((executable, exec_pid, mailbox)), 59) = (image_exec, nr) {
-                    let worker =
-                        matches!(role, Role::Worker(_)) && guest_memory_layout::WORKER_VCPUS == 1;
-                    if slot != 0 || (!worker && group.live_mask() != 1) {
-                        cpu.regs.gpr[0] = (-11i64) as u64;
-                        return Some(true);
-                    }
-                    static CAPTURE: Lock<exec_arguments::Arguments> =
-                        Lock::new(exec_arguments::Arguments::new());
-                    return CAPTURE.wait(|args| {
-                        let current = grants
-                            .get(executable.load(Ordering::Relaxed))
-                            .map(|s| s.as_bytes())
-                            .unwrap_or(initial);
-                        let mut directory = [0; 255];
-                        let cwd = if worker {
-                            ram.mailboxes()
-                                .socket_endpoint(mailbox)?
-                                .peer
-                                .exec_cwd(&mut directory)
-                        } else {
-                            &[]
-                        };
-                        let vectors = [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize];
-                        let script = group.syscall().take_script(|path, header| {
-                            args.capture_script(ram, grants, path, header, vectors)
-                        });
-                        let target = script.unwrap_or_else(|| {
-                            args.capture_program(ram, grants, current, cwd, arg as usize, vectors)
-                        });
-                        let index = match target {
-                            Ok(index) => index,
-                            // Only an idle single-threaded worker can retry without
-                            // a sibling changing the address space during lookup.
-                            Err(2) if script.is_none() && worker && group.live_mask() == 1 => {
-                                match group
-                                    .syscall()
-                                    .request_script(ram, arg as usize, rip as u64)
-                                {
-                                    Ok(()) => cpu.spin_reply = group.syscall().waiting_slot(),
-                                    Err(errno) => cpu.regs.gpr[0] = (-i64::from(errno)) as u64,
-                                }
-                                return Some(true);
-                            }
-                            Err(errno) => {
-                                cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
-                                return Some(true);
-                            }
-                        };
-                        let (index, image) = match args.executable(grants, ram.image_files(), index)
-                        {
-                            Ok(target) => target,
-                            Err(errno) => {
-                                cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
-                                return Some(true);
-                            }
-                        };
-                        let mut ids = [0; 8];
-                        ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
-                        let ids = u64::from_le_bytes(ids);
-                        // Only a single-vCPU worker is guaranteed quiescent here.
-                        // Keep siblings intact until the image and arguments validate.
-                        if worker && !group.retire_exec_siblings() {
-                            cpu.regs.gpr[0] = (-11i64) as u64;
-                            return Some(true);
-                        }
-                        initialize_elf(
-                            vm_index(id),
-                            guest_memory::launch_packet_limits::EXEC,
-                            true,
-                            image,
-                        )?;
-                        args.install(ram, ids).ok()?;
-                        group.reset_exec_signal_stack();
-                        let generation = &ram
-                            .mailboxes()
-                            .socket_endpoint(mailbox)?
-                            .socket_control()
-                            .fork_generation;
-                        if let Role::Worker(worker) = role {
-                            ram.mailboxes()
-                                .worker_commands
-                                .get(guest_memory_layout::local_worker(worker))?
-                                .wait(|cmd| args.publish(ids as u32, cmd));
-                            // Publish the resolved interpreter, independent of argv[0].
-                            let program = u32::try_from(index).ok()?.checked_add(1)?;
-                            ram.mailboxes()
-                                .socket_endpoint(mailbox)?
-                                .socket_control()
-                                .worker_program
-                                .store(program, Ordering::Release);
-                            generation.store(
-                                ids as u32 | guest_memory_layout::EXEC_GENERATION,
-                                Ordering::Release,
-                            );
-                        } else {
-                            generation.fetch_add(1, Ordering::Release);
-                        }
-                        executable.store(index, Ordering::Relaxed);
-                        // Keep the live thread slot across exec. A vfork child has
-                        // its own Linux PID but uses the reserved slot's generation.
-                        exec_pid.store(cpu.generation, Ordering::Release);
-                        Some(true)
-                    });
-                }
-                if let Role::Worker(worker) = role {
-                    if nr == 89 {
-                        let kind = WORKER_IMAGE[worker].load(Ordering::Relaxed);
-                        if let Some(&(path, _)) =
-                            WORKER_PROGRAMS.iter().find(|(_, tag)| *tag == kind)
-                        {
-                            if let Some(result) = exec_arguments::read_exe_link(
-                                ram,
-                                arg as usize,
-                                cpu.regs.gpr[4] as usize,
-                                cpu.regs.gpr[3] as usize,
-                                path,
-                            ) {
-                                cpu.regs.gpr[0] = result as u64;
-                                return Some(true);
-                            }
-                        }
-                    }
-                    if nr == 59 {
-                        // Only named executables from the immutable package may replace a worker.
-                        static CAPTURE: Lock<exec_arguments::Arguments> =
-                            Lock::new(exec_arguments::Arguments::new());
-                        return CAPTURE.wait(|args| {
-                            // Passenger may re-exec its own helper before replacing it with Python.
-                            for (path, image_kind) in WORKER_PROGRAMS {
-                                let Some((_, image)) =
-                                    ram.image_files().iter().find(|(name, _)| *name == path)
-                                else {
-                                    continue;
-                                };
-                                match args.capture(
-                                    ram,
-                                    path.as_bytes(),
-                                    arg as usize,
-                                    [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize],
-                                ) {
-                                    Err(2) => continue,
-                                    Err(errno) => {
-                                        cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
-                                        return Some(true);
-                                    }
-                                    Ok(()) => {}
-                                }
-                                let mut ids = [0; 8];
-                                ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
-                                let ids = u64::from_le_bytes(ids);
-                                // Validate the path and arguments before ending any siblings.
-                                if !group.retire_exec_siblings() {
-                                    cpu.regs.gpr[0] = (-11i64) as u64;
-                                    return Some(true);
-                                }
-                                publish_worker_helpers(vm_index(id), group);
-                                initialize_elf(
-                                    vm_index(id),
-                                    guest_memory::launch_packet_limits::EXEC,
-                                    true,
-                                    image,
-                                )?;
-                                args.install(ram, ids).ok()?;
-                                group.reset_exec_signal_stack();
-                                ram.mailboxes()
-                                    .socket_endpoint(guest_memory_layout::worker_mailbox(
-                                        guest_memory_layout::local_worker(worker),
-                                    ))?
-                                    .socket_control()
-                                    .fork_generation
-                                    .store(
-                                        ids as u32 | guest_memory_layout::EXEC_GENERATION,
-                                        Ordering::Release,
-                                    );
-                                if DIAGNOSTIC {
-                                    RAM[1].write(
-                                        worker_report(worker) + 4,
-                                        &image_kind.to_le_bytes(),
-                                    );
-                                }
-                                WORKER_IMAGE[worker].store(image_kind, Ordering::Relaxed);
-                                WORKER_EXEC_PID[worker].store(ids as u32, Ordering::Release);
-                                return Some(true);
-                            }
-                            cpu.regs.gpr[0] = (-2i64) as u64;
-                            Some(true)
-                        });
-                    }
-                }
-                // A private worker snapshots only the caller's thread context.
-                // Other threads stay in the parent during the exec handoff.
-                let worker_vfork = nr == 58
-                    && guest_memory_layout::PEER_FORK
-                    && (matches!(role, Role::ExecChild | Role::Worker(_))
-                        || role == Role::Linux && guest_memory_layout::PRIMARY_CHILDREN != 0)
-                    && !group.vfork_active();
-                // An independently started primary has an idle exec VM. The
-                // manager owns that slot in health-gated deployments.
-                let primary_exec = guest_memory_layout::CONTAINER_PROCESS
-                    && !guest_memory_layout::EXEC_AFTER_LISTEN
-                    && role == Role::Linux
-                    && slot == 0;
-                if primary_exec || PREFORK && matches!(role, Role::ForkChild | Role::Linux) {
-                    if nr == 59
-                        && guest_memory_layout::EXEC_CHILD
-                        && role == Role::ForkChild
-                        && !group.vfork_active()
-                    {
-                        if NESTED_CHILD.load(Ordering::Acquire) {
-                            // This handoff installs a fresh leader VMCS. Only the
-                            // single surviving thread after fork can use it.
-                            if slot != 0 || group.live_mask() != 1 {
-                                cpu.regs.gpr[0] = (-11i64) as u64;
-                                return Some(true);
-                            }
-                            static CAPTURE: Lock<exec_arguments::Arguments> =
-                                Lock::new(exec_arguments::Arguments::new());
-                            return CAPTURE.wait(|args| {
-                                if let Err(errno) = args.capture(
-                                    ram,
-                                    guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
-                                    arg as usize,
-                                    [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize],
-                                ) {
-                                    cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
-                                    return Some(true);
-                                }
-                                let mut ids = [0; 8];
-                                ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
-                                let ids = u64::from_ne_bytes(ids);
-                                initialize_image(
-                                    3,
-                                    guest_memory::launch_packet_limits::EXEC,
-                                    true,
-                                )?;
-                                args.install(ram, ids).ok()?;
-                                group.reset_exec_signal_stack();
-                                for slot in 1..guest_memory_layout::CORE_THREADS {
-                                    group.admit_slot(slot)?;
-                                }
-                                ram.mailboxes()
-                                    .socket_endpoint(3)?
-                                    .socket_control()
-                                    .vfork_generation
-                                    .store(
-                                        ids as u32 | guest_memory_layout::EXEC_GENERATION,
-                                        Ordering::Release,
-                                    );
-                                NESTED_EXEC_PID.store(ids as u32, Ordering::Release);
-                                Some(true)
-                            });
-                        }
-                        if !same_container(vm_index(id), 0)
-                            || started
-                            || VFORK_PARENT
-                                .compare_exchange(
-                                    NO_VFORK_PARENT,
-                                    FORK_EXEC_OWNER,
-                                    Ordering::AcqRel,
-                                    Ordering::Relaxed,
-                                )
-                                .is_err()
-                        {
-                            cpu.regs.gpr[0] = (-11i64) as u64;
-                            return Some(true);
-                        }
-                        let mut ids = [0; 8];
-                        ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
-                        let ids = u64::from_le_bytes(ids);
-                        if let Err(errno) = exec_arguments::prepare(
-                            ram,
-                            &RAM[0],
-                            guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
-                            arg as usize,
-                            [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize],
-                            ids,
-                        ) {
-                            VFORK_PARENT.store(NO_VFORK_PARENT, Ordering::Release);
-                            cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
-                        } else {
-                            let table = group.syscall().endpoint_slot();
-                            RECOVERY_THREADS
-                                .wait(|exec| exec.syscall().select_file_table(table))?;
-                            ram.release_shared();
-                            group.retire_group();
-                            ram.mailboxes()
-                                .socket_endpoint(0)?
-                                .socket_control()
-                                .fork_generation
-                                .store(
-                                    ids as u32 | guest_memory_layout::EXEC_GENERATION,
-                                    Ordering::Release,
-                                );
-                            EXEC_STARTED.store(true, Ordering::Release);
-                            BELLS.tick();
-                        }
-                        return Some(true);
-                    }
-                    if nr == 59 && guest_memory_layout::EXEC_CHILD && group.vfork_active() {
-                        let result = if started || !same_container(vm_index(id), 0) {
-                            Err(11)
-                        } else {
-                            let mut ids = [0; 8];
-                            ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
-                            exec_arguments::prepare(
-                                ram,
-                                &RAM[0],
-                                guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
-                                arg as usize,
-                                [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize],
-                                u64::from_ne_bytes(ids),
-                            )
-                        };
-                        if let Err(errno) = result {
-                            cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
-                        } else {
-                            if primary_exec {
-                                // The exec mailbox is distinct from the inherited file table.
-                                RECOVERY_THREADS.wait(|exec| {
-                                    exec.syscall()
-                                        .select_file_table(guest_memory_layout::SUBPROCESS_TABLE)
-                                })?;
-                            }
-                            group.begin_exec(ram, &mut cpu.regs)?;
-                            EXEC_STARTED.store(true, Ordering::Release);
-                            BELLS.tick();
-                        }
-                        return Some(true);
-                    }
-                    if group.vfork_active() && matches!(nr, 56 | 57 | 58 | 435) {
-                        cpu.regs.gpr[0] = (-11i64) as u64;
-                        return Some(true);
-                    }
-                    if (nr == 58 && !worker_vfork) || (nr == 56 && arg == 0x4111) {
-                        let stack = if nr == 58 { 0 } else { cpu.regs.gpr[4] };
-                        if VFORK_PARENT
-                            .compare_exchange(
-                                NO_VFORK_PARENT,
-                                id,
-                                Ordering::AcqRel,
-                                Ordering::Relaxed,
-                            )
-                            .is_err()
-                        {
-                            cpu.regs.gpr[0] = (-11i64) as u64;
-                        } else {
-                            cpu.regs.gpr[0] = group.vfork(ram, &mut cpu.regs, stack)?;
-                            if cpu.regs.gpr[0] != 0 {
-                                VFORK_PARENT.store(NO_VFORK_PARENT, Ordering::Release);
-                            }
-                        }
-                        return Some(true);
-                    }
-                    if matches!(nr, 60 | 231) && group.exit_vfork(ram, &mut cpu.regs, arg as u8)? {
-                        VFORK_PARENT.store(NO_VFORK_PARENT, Ordering::Release);
-                        return Some(true);
-                    }
-                }
-                let clone_process =
-                    nr == 56 && matches!(arg, 17 | 0x0120_0011) && cpu.regs.gpr[4] == 0;
-                if guest_memory_layout::WORKER_VMS != 0
-                    && (nr == 57 || clone_process || worker_vfork)
-                    && (guest_memory_layout::PEER_FORK
-                        && matches!(role, Role::PeerProcess | Role::SecondProcess)
-                        || role == Role::Linux
-                            && (guest_memory_layout::PRIMARY_CHILDREN != 0
-                                || nr == 57
-                                || VFORK_PARENT.load(Ordering::Acquire) == FORK_EXEC_OWNER)
-                        || role == Role::ExecChild
-                            && (guest_memory_layout::PRIMARY_CHILDREN != 0
-                                || nr == 57
-                                || NESTED_CHILD.load(Ordering::Acquire))
-                        || role == Role::ForkChild && NESTED_CHILD.load(Ordering::Acquire)
-                        || matches!(role, Role::Worker(_)))
-                {
-                    let mut result = (-11i64) as u64;
-                    // Exec changes the generation flag but preserves the process.
-                    let parent_pid = match role {
-                        Role::Worker(index) => {
-                            worker_generation(index)? & !guest_memory_layout::EXEC_GENERATION
-                        }
-                        _ => 0,
-                    };
-                    for (worker, destination) in WORKER_THREADS.iter().enumerate() {
-                        if !same_container(vm_index(id), ORIGINAL_VMS + worker) {
-                            continue;
-                        }
-                        let owner = &PROCESS_PARENTS[worker];
-                        if !owner.claim(vm_index(id), parent_pid) {
-                            continue;
-                        }
-                        let vm = ORIGINAL_VMS + worker;
-                        let _closed = TRANSLATIONS[vm].stop(start_application_processors::kick);
-                        result = destination
-                            .wait(|child| {
-                                if child.live_mask() != 0 {
-                                    return Some((-11i64) as u64);
-                                }
-                                initialize_image(
-                                    vm,
-                                    guest_memory::launch_packet_limits::MAIN,
-                                    true,
-                                )?;
-                                group.fork_into(
-                                    ram,
-                                    child,
-                                    &RAM[vm],
-                                    &cpu.regs,
-                                    (nr == 56 && arg == 0x0120_0011)
-                                        .then_some(cpu.regs.gpr[9] as usize),
-                                    worker_threads::ForkTarget::Worker(worker),
-                                )
-                            })
-                            .unwrap_or((-12i64) as u64);
-                        if result as i64 > 0 {
-                            WORKER_TREE[worker]
-                                .store(process_tree(vm_index(id)), Ordering::Release);
-                            if worker_vfork {
-                                group.wait_for_worker_exec()?;
-                            }
-                            if DIAGNOSTIC {
-                                let image_kind = WORKER_IMAGE[worker].load(Ordering::Relaxed);
-                                RAM[1].write(
-                                    worker_report(worker),
-                                    &[0; guest_memory_layout::WORKER_REPORT_SIZE],
-                                );
-                                RAM[1].write(worker_report(worker), &(result as u32).to_le_bytes());
-                                RAM[1].write(worker_report(worker) + 4, &image_kind.to_le_bytes());
-                            }
-                            let queue = QUEUE_BASES[vm];
-                            ADMISSION[queue].set_context_ready(true);
-                            BELLS.ring(queue);
-                            break;
-                        }
-                        owner.release();
-                    }
-                    cpu.regs.gpr[0] = result;
-                    return Some(true);
-                }
-                if PREFORK
-                    && matches!(role, Role::Linux | Role::ExecChild)
-                    && nr == 56
-                    && arg == 0x0120_0011
-                    && cpu.regs.gpr[4] == 0
-                {
-                    let nested = role == Role::ExecChild;
-                    let owner = VFORK_PARENT.load(Ordering::Acquire);
-                    let ret = if !same_container(vm_index(id), 3)
-                        || (nested && owner != FORK_EXEC_OWNER)
-                        || (!nested && owner == FORK_EXEC_OWNER)
-                        || NESTED_CHILD.load(Ordering::Acquire)
-                    {
-                        (-11i64) as u64
-                    } else {
-                        let _stopped = TRANSLATIONS[3].stop(start_application_processors::kick);
-                        FORK_THREADS.wait(|child| {
-                            if child.live_mask() != 0 {
-                                return Some((-11i64) as u64);
-                            }
-                            if FORK_IMAGE_IS_EXEC.load(Ordering::Relaxed) != nested {
-                                FORK_IMAGE_IS_EXEC.store(nested, Ordering::Relaxed);
-                                initialize_image(
-                                    3,
-                                    guest_memory::launch_packet_limits::MAIN,
-                                    true,
-                                )?;
-                            }
-                            let ret = group.fork_into(
-                                ram,
-                                child,
-                                &RAM[3],
-                                &cpu.regs,
-                                Some(cpu.regs.gpr[9] as usize),
-                                if nested {
-                                    worker_threads::ForkTarget::Nested
-                                } else {
-                                    worker_threads::ForkTarget::First
-                                },
-                            )?;
-                            if (ret as i64) > 0 {
-                                FORK_FIRST_ENTRY.store(true, Ordering::Release);
-                                if nested {
-                                    NESTED_CHILD.store(true, Ordering::Release);
-                                }
-                                BELLS.ring(3);
-                            }
-                            Some(ret)
-                        })?
-                    };
-                    cpu.regs.gpr[0] = ret;
-                    return Some(true);
-                }
-                if nr == forwarded_linux_syscalls::GETCPU {
-                    cpu.regs.gpr[0] = forwarded_linux_syscalls::getcpu(
-                        ram,
-                        arg as usize,
-                        cpu.regs.gpr[4] as usize,
-                        (id - QUEUE_BASES[vm_index(id)]) as u32,
-                    );
-                    return Some(true);
-                }
-                if nr == forwarded_linux_syscalls::SCHED_GETAFFINITY {
-                    cpu.regs.gpr[0] = group.get_affinity(
-                        ram,
-                        arg as i32,
-                        cpu.regs.gpr[4] as usize,
-                        cpu.regs.gpr[3] as usize,
-                        if matches!(role, Role::Worker(_)) {
-                            (1 << guest_memory_layout::WORKER_VCPUS) - 1
-                        } else if matches!(
-                            role,
-                            Role::ExecChild
-                                | Role::ForkChild
-                                | Role::PeerProcess
-                                | Role::SecondProcess
-                        ) {
-                            1
-                        } else {
-                            affinity(id)
-                        },
-                    );
-                    return Some(true);
-                }
-                if let Some(ret) = group.call(ram, &mut cpu.regs) {
-                    if PROFILE && nr == 202 {
-                        EXIT_PAGES[id].futex_result(cpu.regs.gpr[4], cpu.regs.gpr[9] != 0, ret);
-                    }
-                    cpu.regs.gpr[0] = ret;
-                    // WAIT returns zero when queued. Only a positive WAKE
-                    // result changed another slot. Exit may clear a child TID.
-                    // A successful tgkill may replace even an indefinite
-                    // wait with EINTR. Recheck before releasing the group.
-                    if nr == 60 || (nr == 234 && ret == 0) || (nr == 202 && (ret as i64) > 0) {
-                        if shell {
-                            wake_finished_futex(group, id);
-                        } else if nr == 202 {
-                            let mut slots = group.last_futex_wake();
-                            while slots != 0 {
-                                let peer = LINUX_ID + slots.trailing_zeros() as usize;
-                                if peer < WORKER_QUEUE_BASE {
-                                    wake_finished_futex(group, peer);
-                                }
-                                slots &= slots - 1;
-                            }
-                        } else {
-                            for peer in LINUX_ID..WORKER_QUEUE_BASE {
-                                wake_finished_futex(group, peer);
-                            }
-                        }
-                    }
-                    if matches!(nr, 56 | 60 | 435) {
-                        if matches!(role, Role::Worker(_)) {
-                            publish_worker_helpers(vm_index(id), group);
-                        } else if !shell {
-                            publish_thread_contexts(group);
-                        }
-                    }
-                    return Some(true);
-                }
-                let alive = group.forward_syscall(ram, &mut cpu.regs)?;
-                cpu.spin_reply = group.syscall().waiting_slot();
-                if !alive {
-                    if RESTART_ON_TEMPFAIL
-                        && id == LINUX_ID
-                        && nr == 231
-                        && arg == 75
-                        && group.live_mask() == 1
-                        && VFORK_PARENT.load(Ordering::Acquire) == NO_VFORK_PARENT
-                        && FORK_THREADS.wait(|worker| worker.live_mask() == 0)
-                    {
-                        RESTART_REQUESTED.store(true, Ordering::Release);
-                    }
-                    for (peer, endpoint) in group.live_endpoints() {
-                        let vcpu = if shell { id } else { LINUX_ID + peer };
-                        ram.mailboxes()
-                            .socket_endpoint(endpoint)?
-                            .own
-                            .waiting_for_reply
-                            .store(0, Ordering::Relaxed);
-                        ram.mailboxes().set_clock(endpoint, false);
-                        FUTEX_STATE[vcpu].clear();
-                    }
-                    EXIT_CODES[vm_index(id)].store(u32::from(arg as u8), Ordering::Release);
-                    ram.release_shared();
-                    group.retire_group();
-                    if !shell {
-                        publish_thread_contexts(group);
-                    }
-                }
-                Some(alive)
-            })?;
-            if stale {
-                return Some(());
-            }
-            if DIAGNOSTIC && role == Role::ForkChild {
-                let start = guest_memory_layout::TEST_REPORT
-                    + guest_memory_layout::REPORT_CORE_CALLS
-                    + slot * 16;
-                let result = cpu.regs.gpr[0] as i64;
-                let errno = if (-4095..0).contains(&result) {
-                    (-result) as u64
-                } else {
-                    0
-                };
-                let detail = match nr {
-                    202 => (arg as u32 as u64) | ((diagnostic_args[1] & 0xffff) << 32),
-                    56 | 61 | 0 | 1 | 3 | 7 | 23 | 232 | 271 | 281 => arg & 0xffff_ffff,
-                    _ => 0,
-                };
-                let site = (rip as u32 as u64) | ((nr & 0xffff) << 32) | (errno << 48);
-                RAM[1].write(start, &site.to_le_bytes());
-                RAM[1].write(start + 8, &detail.to_le_bytes());
-            }
-            if !alive {
-                serial_progress_log::record(b"exit", vm_index(id), arg as u32);
-                report_exit(role, false, u32::from(arg as u8), 0);
-            }
-            if DIAGNOSTIC {
-                if let Role::Worker(worker) = role {
-                    static SEQUENCE: [AtomicU64; guest_memory_layout::WORKER_VMS] =
-                        [const { AtomicU64::new(0) }; guest_memory_layout::WORKER_VMS];
-                    let seq = SEQUENCE[worker].fetch_add(1, Ordering::Relaxed);
-                    let result = cpu.regs.gpr[0] as i64;
-                    // Record only the syscall number and an immediate errno,
-                    // never guest arguments or result pointers.
-                    let errno = if (-4095..0).contains(&result) {
-                        (-result) as u64
-                    } else {
-                        0
-                    };
-                    let record = ((seq + 1) << 32) | (errno << 16) | (nr & 0xffff);
-                    let offset = guest_memory_layout::REPORT_WORKER_CALLS
-                        + worker * guest_memory_layout::WORKER_CALL_BYTES
-                        + (seq as usize % (guest_memory_layout::WORKER_CALL_BYTES / 8)) * 8;
-                    RAM[1].write(
-                        guest_memory_layout::TEST_REPORT + offset,
-                        &record.to_le_bytes(),
-                    );
-                    RAM[1].write(worker_report(worker) + 8, &nr.to_le_bytes());
-                    RAM[1].write(worker_report(worker) + 16, &cpu.regs.gpr[0].to_le_bytes());
-                }
-            }
-            if DIAGNOSTIC
-                && matches!(role, Role::ExecChild | Role::ForkChild | Role::Worker(_))
-                && matches!(nr, 33 | 56 | 58 | 59 | 60 | 61 | 80 | 231 | 247 | 293 | 435)
-            {
-                static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-                let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-                let start = guest_memory_layout::TEST_REPORT
-                    + guest_memory_layout::REPORT_PROCESS
-                    + (sequence as usize % 16) * 16;
-                let process = match role {
-                    Role::ExecChild => 1,
-                    Role::Worker(index) => 2 + index as u64,
-                    _ => 0,
-                };
-                let label = ((sequence + 1) << 32) | (process << 16) | (nr & 0xffff);
-                RAM[1].write(start, &label.to_le_bytes());
-                RAM[1].write(start + 8, &cpu.regs.gpr[0].to_le_bytes());
-            }
-            if matches!(nr, 9 | 10 | 11 | 12 | 28) {
-                check_tables(vm_index(id));
-            }
-            if let Role::Worker(worker) = role {
-                if !alive {
-                    stop_worker_lanes(worker);
-                    drop(_exclusive);
-                    publish_worker_termination(
-                        worker,
-                        worker_threads::Termination::Exit(arg as u8),
-                    )?;
-                    return Some(());
-                }
-            }
-            if !alive && role == Role::Linux && guest_memory_layout::WORKER_VMS != 0 {
-                let page = ram.mailboxes().socket_endpoint(0)?.socket_control();
-                let pid = page.service_generation.load(Ordering::Acquire).max(1);
-                page.exited_generation.store(pid, Ordering::Release);
-            }
-            if !alive && role == Role::ForkChild {
-                if NESTED_CHILD.load(Ordering::Acquire) {
-                    RECOVERY_THREADS.wait(|parent| {
-                        ram.mailboxes()
-                            .socket_endpoint(3)?
-                            .socket_control()
-                            .vfork_generation
-                            .store(0, Ordering::Release);
-                        parent.child_exited(arg as u8);
-                        NESTED_CHILD.store(false, Ordering::Release);
-                        Some(())
-                    })?;
-                } else {
-                    THREADS.wait(|parent| parent.child_exited(arg as u8));
-                }
-                return Some(());
-            }
-            if !alive {
-                cpu.alive = false;
-            }
-            if DIAGNOSTIC {
-                let report = guest_memory_layout::TEST_REPORT;
-                let result = cpu.regs.gpr[0];
-                if let Role::Worker(worker) = role {
-                    if (nr == 9 && (result as i64) < 0) || (nr == 12 && arg != 0 && result != arg) {
-                        let start = report
-                            + guest_memory_layout::REPORT_ALLOCATION_FAILURES
-                            + worker * guest_memory_layout::ALLOCATION_FAILURE_BYTES;
-                        let values = [
-                            nr,
-                            diagnostic_args[0],
-                            diagnostic_args[1],
-                            diagnostic_args[2],
-                            result,
-                        ];
-                        for (i, value) in values
-                            .into_iter()
-                            .chain(ram.allocation_stats()[1..].iter().map(|v| *v as u64))
-                            .enumerate()
-                        {
-                            RAM[1].write(start + i * 8, &value.to_le_bytes());
-                        }
-                    }
-                }
-                if nr == 9 && cpu.regs.gpr[0] as i64 == -12 {
-                    for (i, value) in ram.allocation_stats().into_iter().enumerate() {
-                        RAM[1].write(report + 328 + i * 8, &value.to_le_bytes());
-                    }
-                }
-                if let Some(index) = [9, 10, 56, 158].iter().position(|&x| x == nr) {
-                    for (i, value) in diagnostic_args
-                        .into_iter()
-                        .chain([cpu.regs.gpr[0]])
-                        .enumerate()
-                    {
-                        RAM[1].write(report + 200 + index * 32 + i * 8, &value.to_le_bytes());
-                    }
-                }
-                let trace = report
-                    + 96
-                    + (if shell {
-                        guest_memory_layout::THREAD_SLOTS - 1
-                    } else {
-                        slot
-                    }) * 16;
-                RAM[1].write(trace, &nr.to_le_bytes());
-                RAM[1].write(trace + 8, &cpu.regs.gpr[0].to_le_bytes());
-                if cpu.regs.gpr[0] == (-38i64) as u64 {
-                    static UNSUPPORTED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-                    let seq = UNSUPPORTED_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-                    let record = ((seq + 1) << 32) | u64::from(nr as u32);
-                    RAM[1].write(
-                        report + guest_memory_layout::REPORT_UNSUPPORTED + (seq as usize % 16) * 8,
-                        &record.to_le_bytes(),
-                    );
-                    let mut seen = [0];
-                    RAM[1].read(report, &mut seen);
-                    if seen == [0] {
-                        RAM[1].write(report + 1, &(nr as u32).to_le_bytes());
-                        RAM[1].write(report + 5, &(-38i32).to_le_bytes());
-                        RAM[1].write(report, &[1]);
-                    }
-                }
-                if !alive {
-                    if role == Role::Linux {
-                        let ms = elapsed_ms()?
-                            .saturating_add(1)
-                            .saturating_sub(RUN_START.load(Ordering::Relaxed));
-                        RAM[1].write(
-                            report + guest_memory_layout::REPORT_RUNTIME,
-                            &ms.to_le_bytes(),
-                        );
-                    }
-                    RAM[1].write(report + 10, &(arg as u32).to_le_bytes());
-                    RAM[1].write(report + 9, &[1]);
-                }
-            }
-            return Some(());
+            return handle_syscall_exit(cpu, id, slot, rip, started, _exclusive);
         }
     }
     if page_fault {
@@ -3674,4 +2767,919 @@ pub fn ap(index: usize) -> ! {
         let _ = serve_core(index, &hw, NicSlot::default());
     }
     cpu_tables_and_registers::halt(&(&vmxon, &tss))
+}
+
+fn handle_syscall_exit(
+    cpu: &mut vmx::Cpu,
+    id: usize,
+    slot: usize,
+    rip: usize,
+    started: bool,
+    exclusive: Option<core_rendezvous::Permit<'_>>,
+) -> Option<()> {
+    let current_vm = vm_index(id);
+    let role = ROLES[current_vm];
+    let shell = role.linux_abi() && role != Role::Linux;
+    let ram = &RAM[current_vm];
+    let threads = thread_group(current_vm);
+    if PROFILE {
+        EXIT_PAGES[id].syscall(cpu.regs.gpr[0]);
+    }
+    let next = rip.checked_add(2)? as u64;
+    cpu.regs.gpr[2] = next; // RCX and R11 are clobbered by Linux SYSCALL.
+    cpu.regs.gpr[10] = vmx::read(vmcs_fields::GUEST_RFLAGS)?;
+    vmx::resume_syscall(next)?;
+    let nr = cpu.regs.gpr[0];
+    if option_env!("MONITOR_SERIAL") == Some("1") && role == Role::PeerProcess {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let sample = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if sample <= 64 || sample.is_power_of_two() {
+            serial_progress_log::record(b"syscall", current_vm, nr as u32);
+        }
+    }
+    let arg = cpu.regs.gpr[5];
+    if nr == 62
+        && guest_memory_layout::WORKER_VMS != 0
+        && matches!(
+            cpu.regs.gpr[4],
+            0 | 9 | worker_threads::SIGINT | worker_threads::SIGTERM
+        )
+        && matches!(
+            role,
+            Role::Linux
+                | Role::ExecChild
+                | Role::ForkChild
+                | Role::Worker(_)
+                | Role::PeerProcess
+                | Role::SecondProcess
+        )
+    {
+        cpu.regs.gpr[0] = signal_worker(vm_index(id), arg, cpu.regs.gpr[4]) as u64;
+        return Some(());
+    }
+    let diagnostic_args = [arg, cpu.regs.gpr[4], cpu.regs.gpr[3]];
+    // A sibling may have retired the group while this exit waited for
+    // the lock. Its syscall argument is not another process exit code.
+    let mut stale = false;
+    let alive = threads.wait(|group| {
+        if !group.select_live(slot, cpu.generation) {
+            stale = true;
+            return Some(false);
+        }
+        let bank = match role {
+            Role::SecondProcess => Some(process_index(vm_index(id))),
+            Role::Worker(worker) => guest_memory_layout::worker_bank(worker),
+            _ => None,
+        };
+        let image = bank.and_then(|index| PROCESS_IMAGES.get(index));
+        let image_exec = match role {
+            // A manager-launched health check retains its fixed command.
+            Role::ExecChild
+                if guest_memory_layout::CONTAINER_PROCESS
+                    && !PREFORK
+                    && guest_memory_layout::EXEC_THREADS == 1
+                    && !guest_memory_layout::EXEC_AFTER_LISTEN
+                    && group.syscall().file_table() == guest_memory_layout::SUBPROCESS_TABLE =>
+            {
+                Some((
+                    &SUBPROCESS_EXECUTABLE,
+                    &SUBPROCESS_EXEC_GENERATION,
+                    guest_memory_layout::exec_thread_mailbox(0),
+                ))
+            }
+            Role::PeerProcess => Some((&PEER_EXECUTABLE, &PEER_EXEC_PID, 0)),
+            Role::SecondProcess if guest_memory_layout::PROCESS_SLOTS[bank?].workers != 0 => {
+                let image = image?;
+                Some((&image.executable, &image.exec_pid, 0))
+            }
+            Role::Worker(worker) if guest_memory_layout::PEER_FORK => Some((
+                &WORKER_EXECUTABLE[worker],
+                &WORKER_EXEC_PID[worker],
+                guest_memory_layout::worker_mailbox(guest_memory_layout::local_worker(worker)),
+            )),
+            _ => None,
+        };
+        let (grants, initial) = match image {
+            Some(image) => (
+                image.programs,
+                image.launch.map_or(&[][..], |entry| entry.1),
+            ),
+            None if role == Role::ExecChild => (
+                guest_memory::workload::EXECUTABLES,
+                guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
+            ),
+            None if matches!(role, Role::Worker(w) if primary_worker(w)) => (
+                guest_memory::workload::EXECUTABLES,
+                guest_memory::workload::EXECUTABLE_PATH,
+            ),
+            None => (peer_image::EXECUTABLES, peer_image::EXECUTABLE_PATH),
+        };
+        if let (Some((executable, _, _)), 89) = (image_exec, nr) {
+            let path = grants
+                .get(executable.load(Ordering::Relaxed))
+                .copied()
+                .or_else(|| core::str::from_utf8(initial).ok())?;
+            if let Some(result) = exec_arguments::read_exe_link(
+                ram,
+                arg as usize,
+                cpu.regs.gpr[4] as usize,
+                cpu.regs.gpr[3] as usize,
+                path,
+            ) {
+                cpu.regs.gpr[0] = result as u64;
+                return Some(true);
+            }
+        }
+        if let (Some((executable, exec_pid, mailbox)), 59) = (image_exec, nr) {
+            let worker = matches!(role, Role::Worker(_)) && guest_memory_layout::WORKER_VCPUS == 1;
+            if slot != 0 || (!worker && group.live_mask() != 1) {
+                cpu.regs.gpr[0] = (-11i64) as u64;
+                return Some(true);
+            }
+            static CAPTURE: Lock<exec_arguments::Arguments> =
+                Lock::new(exec_arguments::Arguments::new());
+            return CAPTURE.wait(|args| {
+                let current = grants
+                    .get(executable.load(Ordering::Relaxed))
+                    .map(|s| s.as_bytes())
+                    .unwrap_or(initial);
+                let mut directory = [0; 255];
+                let cwd = if worker {
+                    ram.mailboxes()
+                        .socket_endpoint(mailbox)?
+                        .peer
+                        .exec_cwd(&mut directory)
+                } else {
+                    &[]
+                };
+                let vectors = [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize];
+                let script = group.syscall().take_script(|path, header| {
+                    args.capture_script(ram, grants, path, header, vectors)
+                });
+                let target = script.unwrap_or_else(|| {
+                    args.capture_program(ram, grants, current, cwd, arg as usize, vectors)
+                });
+                let index = match target {
+                    Ok(index) => index,
+                    // Only an idle single-threaded worker can retry without
+                    // a sibling changing the address space during lookup.
+                    Err(2) if script.is_none() && worker && group.live_mask() == 1 => {
+                        match group
+                            .syscall()
+                            .request_script(ram, arg as usize, rip as u64)
+                        {
+                            Ok(()) => cpu.spin_reply = group.syscall().waiting_slot(),
+                            Err(errno) => cpu.regs.gpr[0] = (-i64::from(errno)) as u64,
+                        }
+                        return Some(true);
+                    }
+                    Err(errno) => {
+                        cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
+                        return Some(true);
+                    }
+                };
+                let (index, image) = match args.executable(grants, ram.image_files(), index) {
+                    Ok(target) => target,
+                    Err(errno) => {
+                        cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
+                        return Some(true);
+                    }
+                };
+                let mut ids = [0; 8];
+                ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
+                let ids = u64::from_le_bytes(ids);
+                // Only a single-vCPU worker is guaranteed quiescent here.
+                // Keep siblings intact until the image and arguments validate.
+                if worker && !group.retire_exec_siblings() {
+                    cpu.regs.gpr[0] = (-11i64) as u64;
+                    return Some(true);
+                }
+                initialize_elf(
+                    vm_index(id),
+                    guest_memory::launch_packet_limits::EXEC,
+                    true,
+                    image,
+                )?;
+                args.install(ram, ids).ok()?;
+                group.reset_exec_signal_stack();
+                let generation = &ram
+                    .mailboxes()
+                    .socket_endpoint(mailbox)?
+                    .socket_control()
+                    .fork_generation;
+                if let Role::Worker(worker) = role {
+                    ram.mailboxes()
+                        .worker_commands
+                        .get(guest_memory_layout::local_worker(worker))?
+                        .wait(|cmd| args.publish(ids as u32, cmd));
+                    // Publish the resolved interpreter, independent of argv[0].
+                    let program = u32::try_from(index).ok()?.checked_add(1)?;
+                    ram.mailboxes()
+                        .socket_endpoint(mailbox)?
+                        .socket_control()
+                        .worker_program
+                        .store(program, Ordering::Release);
+                    generation.store(
+                        ids as u32 | guest_memory_layout::EXEC_GENERATION,
+                        Ordering::Release,
+                    );
+                } else {
+                    generation.fetch_add(1, Ordering::Release);
+                }
+                executable.store(index, Ordering::Relaxed);
+                // Keep the live thread slot across exec. A vfork child has
+                // its own Linux PID but uses the reserved slot's generation.
+                exec_pid.store(cpu.generation, Ordering::Release);
+                Some(true)
+            });
+        }
+        if let Role::Worker(worker) = role {
+            if nr == 89 {
+                let kind = WORKER_IMAGE[worker].load(Ordering::Relaxed);
+                if let Some(&(path, _)) = WORKER_PROGRAMS.iter().find(|(_, tag)| *tag == kind) {
+                    if let Some(result) = exec_arguments::read_exe_link(
+                        ram,
+                        arg as usize,
+                        cpu.regs.gpr[4] as usize,
+                        cpu.regs.gpr[3] as usize,
+                        path,
+                    ) {
+                        cpu.regs.gpr[0] = result as u64;
+                        return Some(true);
+                    }
+                }
+            }
+            if nr == 59 {
+                // Only named executables from the immutable package may replace a worker.
+                static CAPTURE: Lock<exec_arguments::Arguments> =
+                    Lock::new(exec_arguments::Arguments::new());
+                return CAPTURE.wait(|args| {
+                    // Passenger may re-exec its own helper before replacing it with Python.
+                    for (path, image_kind) in WORKER_PROGRAMS {
+                        let Some((_, image)) =
+                            ram.image_files().iter().find(|(name, _)| *name == path)
+                        else {
+                            continue;
+                        };
+                        match args.capture(
+                            ram,
+                            path.as_bytes(),
+                            arg as usize,
+                            [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize],
+                        ) {
+                            Err(2) => continue,
+                            Err(errno) => {
+                                cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
+                                return Some(true);
+                            }
+                            Ok(()) => {}
+                        }
+                        let mut ids = [0; 8];
+                        ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
+                        let ids = u64::from_le_bytes(ids);
+                        // Validate the path and arguments before ending any siblings.
+                        if !group.retire_exec_siblings() {
+                            cpu.regs.gpr[0] = (-11i64) as u64;
+                            return Some(true);
+                        }
+                        publish_worker_helpers(vm_index(id), group);
+                        initialize_elf(
+                            vm_index(id),
+                            guest_memory::launch_packet_limits::EXEC,
+                            true,
+                            image,
+                        )?;
+                        args.install(ram, ids).ok()?;
+                        group.reset_exec_signal_stack();
+                        ram.mailboxes()
+                            .socket_endpoint(guest_memory_layout::worker_mailbox(
+                                guest_memory_layout::local_worker(worker),
+                            ))?
+                            .socket_control()
+                            .fork_generation
+                            .store(
+                                ids as u32 | guest_memory_layout::EXEC_GENERATION,
+                                Ordering::Release,
+                            );
+                        if DIAGNOSTIC {
+                            RAM[1].write(worker_report(worker) + 4, &image_kind.to_le_bytes());
+                        }
+                        WORKER_IMAGE[worker].store(image_kind, Ordering::Relaxed);
+                        WORKER_EXEC_PID[worker].store(ids as u32, Ordering::Release);
+                        return Some(true);
+                    }
+                    cpu.regs.gpr[0] = (-2i64) as u64;
+                    Some(true)
+                });
+            }
+        }
+        // A private worker snapshots only the caller's thread context.
+        // Other threads stay in the parent during the exec handoff.
+        let worker_vfork = nr == 58
+            && guest_memory_layout::PEER_FORK
+            && (matches!(role, Role::ExecChild | Role::Worker(_))
+                || role == Role::Linux && guest_memory_layout::PRIMARY_CHILDREN != 0)
+            && !group.vfork_active();
+        if handle_vfork_exec(group, cpu, id, slot, (nr, arg), started, worker_vfork)? {
+            return Some(true);
+        }
+        let clone_process = nr == 56 && matches!(arg, 17 | 0x0120_0011) && cpu.regs.gpr[4] == 0;
+        if guest_memory_layout::WORKER_VMS != 0
+            && (nr == 57 || clone_process || worker_vfork)
+            && (guest_memory_layout::PEER_FORK
+                && matches!(role, Role::PeerProcess | Role::SecondProcess)
+                || role == Role::Linux
+                    && (guest_memory_layout::PRIMARY_CHILDREN != 0
+                        || nr == 57
+                        || EXEC_SLOT.state() == ForkState::ForkExec)
+                || role == Role::ExecChild
+                    && (guest_memory_layout::PRIMARY_CHILDREN != 0
+                        || nr == 57
+                        || NESTED_CHILD.load(Ordering::Acquire))
+                || role == Role::ForkChild && NESTED_CHILD.load(Ordering::Acquire)
+                || matches!(role, Role::Worker(_)))
+        {
+            let mut result = (-11i64) as u64;
+            // Exec changes the generation flag but preserves the process.
+            let parent_pid = match role {
+                Role::Worker(index) => {
+                    worker_generation(index)? & !guest_memory_layout::EXEC_GENERATION
+                }
+                _ => 0,
+            };
+            for (worker, destination) in WORKER_THREADS.iter().enumerate() {
+                if !same_container(vm_index(id), ORIGINAL_VMS + worker) {
+                    continue;
+                }
+                let owner = &PROCESS_PARENTS[worker];
+                if !owner.claim(vm_index(id), parent_pid) {
+                    continue;
+                }
+                let vm = ORIGINAL_VMS + worker;
+                let _closed = TRANSLATIONS[vm].stop(start_application_processors::kick);
+                result = destination
+                    .wait(|child| {
+                        if child.live_mask() != 0 {
+                            return Some((-11i64) as u64);
+                        }
+                        initialize_image(vm, guest_memory::launch_packet_limits::MAIN, true)?;
+                        group.fork_into(
+                            ram,
+                            child,
+                            &RAM[vm],
+                            &cpu.regs,
+                            (nr == 56 && arg == 0x0120_0011).then_some(cpu.regs.gpr[9] as usize),
+                            worker_threads::ForkTarget::Worker(worker),
+                        )
+                    })
+                    .unwrap_or((-12i64) as u64);
+                if result as i64 > 0 {
+                    WORKER_TREE[worker].store(process_tree(vm_index(id)), Ordering::Release);
+                    if worker_vfork {
+                        group.wait_for_worker_exec()?;
+                    }
+                    if DIAGNOSTIC {
+                        let image_kind = WORKER_IMAGE[worker].load(Ordering::Relaxed);
+                        RAM[1].write(
+                            worker_report(worker),
+                            &[0; guest_memory_layout::WORKER_REPORT_SIZE],
+                        );
+                        RAM[1].write(worker_report(worker), &(result as u32).to_le_bytes());
+                        RAM[1].write(worker_report(worker) + 4, &image_kind.to_le_bytes());
+                    }
+                    let queue = QUEUE_BASES[vm];
+                    ADMISSION[queue].set_context_ready(true);
+                    BELLS.ring(queue);
+                    break;
+                }
+                owner.release();
+            }
+            cpu.regs.gpr[0] = result;
+            return Some(true);
+        }
+        if PREFORK
+            && matches!(role, Role::Linux | Role::ExecChild)
+            && nr == 56
+            && arg == 0x0120_0011
+            && cpu.regs.gpr[4] == 0
+        {
+            cpu.regs.gpr[0] = fork_child(group, id, &cpu.regs)?;
+
+            return Some(true);
+        }
+        if nr == forwarded_linux_syscalls::GETCPU {
+            cpu.regs.gpr[0] = forwarded_linux_syscalls::getcpu(
+                ram,
+                arg as usize,
+                cpu.regs.gpr[4] as usize,
+                (id - QUEUE_BASES[vm_index(id)]) as u32,
+            );
+            return Some(true);
+        }
+        if nr == forwarded_linux_syscalls::SCHED_GETAFFINITY {
+            cpu.regs.gpr[0] = group.get_affinity(
+                ram,
+                arg as i32,
+                cpu.regs.gpr[4] as usize,
+                cpu.regs.gpr[3] as usize,
+                if matches!(role, Role::Worker(_)) {
+                    (1 << guest_memory_layout::WORKER_VCPUS) - 1
+                } else if matches!(
+                    role,
+                    Role::ExecChild | Role::ForkChild | Role::PeerProcess | Role::SecondProcess
+                ) {
+                    1
+                } else {
+                    affinity(id)
+                },
+            );
+            return Some(true);
+        }
+        if let Some(ret) = group.call(ram, &mut cpu.regs) {
+            if PROFILE && nr == 202 {
+                EXIT_PAGES[id].futex_result(cpu.regs.gpr[4], cpu.regs.gpr[9] != 0, ret);
+            }
+            cpu.regs.gpr[0] = ret;
+            // WAIT returns zero when queued. Only a positive WAKE
+            // result changed another slot. Exit may clear a child TID.
+            // A successful tgkill may replace even an indefinite
+            // wait with EINTR. Recheck before releasing the group.
+            if nr == 60 || (nr == 234 && ret == 0) || (nr == 202 && (ret as i64) > 0) {
+                if shell {
+                    wake_finished_futex(group, id);
+                } else if nr == 202 {
+                    let mut slots = group.last_futex_wake();
+                    while slots != 0 {
+                        let peer = LINUX_ID + slots.trailing_zeros() as usize;
+                        if peer < WORKER_QUEUE_BASE {
+                            wake_finished_futex(group, peer);
+                        }
+                        slots &= slots - 1;
+                    }
+                } else {
+                    for peer in LINUX_ID..WORKER_QUEUE_BASE {
+                        wake_finished_futex(group, peer);
+                    }
+                }
+            }
+            if matches!(nr, 56 | 60 | 435) {
+                if matches!(role, Role::Worker(_)) {
+                    publish_worker_helpers(vm_index(id), group);
+                } else if !shell {
+                    publish_thread_contexts(group);
+                }
+            }
+            return Some(true);
+        }
+        let alive = group.forward_syscall(ram, &mut cpu.regs)?;
+        cpu.spin_reply = group.syscall().waiting_slot();
+        if !alive {
+            if RESTART_ON_TEMPFAIL
+                && id == LINUX_ID
+                && nr == 231
+                && arg == 75
+                && group.live_mask() == 1
+                && EXEC_SLOT.state() == ForkState::Idle
+                && FORK_THREADS.wait(|worker| worker.live_mask() == 0)
+            {
+                RESTART_REQUESTED.store(true, Ordering::Release);
+            }
+            for (peer, endpoint) in group.live_endpoints() {
+                let vcpu = if shell { id } else { LINUX_ID + peer };
+                ram.mailboxes()
+                    .socket_endpoint(endpoint)?
+                    .own
+                    .waiting_for_reply
+                    .store(0, Ordering::Relaxed);
+                ram.mailboxes().set_clock(endpoint, false);
+                FUTEX_STATE[vcpu].clear();
+            }
+            EXIT_CODES[vm_index(id)].store(u32::from(arg as u8), Ordering::Release);
+            ram.release_shared();
+            group.retire_group();
+            if !shell {
+                publish_thread_contexts(group);
+            }
+        }
+        Some(alive)
+    })?;
+    if stale {
+        return Some(());
+    }
+    if DIAGNOSTIC && role == Role::ForkChild {
+        let start =
+            guest_memory_layout::TEST_REPORT + guest_memory_layout::REPORT_CORE_CALLS + slot * 16;
+        let result = cpu.regs.gpr[0] as i64;
+        let errno = if (-4095..0).contains(&result) {
+            (-result) as u64
+        } else {
+            0
+        };
+        let detail = match nr {
+            202 => (arg as u32 as u64) | ((diagnostic_args[1] & 0xffff) << 32),
+            56 | 61 | 0 | 1 | 3 | 7 | 23 | 232 | 271 | 281 => arg & 0xffff_ffff,
+            _ => 0,
+        };
+        let site = (rip as u32 as u64) | ((nr & 0xffff) << 32) | (errno << 48);
+        RAM[1].write(start, &site.to_le_bytes());
+        RAM[1].write(start + 8, &detail.to_le_bytes());
+    }
+    if !alive {
+        serial_progress_log::record(b"exit", vm_index(id), arg as u32);
+        report_exit(role, false, u32::from(arg as u8), 0);
+    }
+    if DIAGNOSTIC {
+        if let Role::Worker(worker) = role {
+            static SEQUENCE: [AtomicU64; guest_memory_layout::WORKER_VMS] =
+                [const { AtomicU64::new(0) }; guest_memory_layout::WORKER_VMS];
+            let seq = SEQUENCE[worker].fetch_add(1, Ordering::Relaxed);
+            let result = cpu.regs.gpr[0] as i64;
+            // Record only the syscall number and an immediate errno,
+            // never guest arguments or result pointers.
+            let errno = if (-4095..0).contains(&result) {
+                (-result) as u64
+            } else {
+                0
+            };
+            let record = ((seq + 1) << 32) | (errno << 16) | (nr & 0xffff);
+            let offset = guest_memory_layout::REPORT_WORKER_CALLS
+                + worker * guest_memory_layout::WORKER_CALL_BYTES
+                + (seq as usize % (guest_memory_layout::WORKER_CALL_BYTES / 8)) * 8;
+            RAM[1].write(
+                guest_memory_layout::TEST_REPORT + offset,
+                &record.to_le_bytes(),
+            );
+            RAM[1].write(worker_report(worker) + 8, &nr.to_le_bytes());
+            RAM[1].write(worker_report(worker) + 16, &cpu.regs.gpr[0].to_le_bytes());
+        }
+    }
+    if DIAGNOSTIC
+        && matches!(role, Role::ExecChild | Role::ForkChild | Role::Worker(_))
+        && matches!(nr, 33 | 56 | 58 | 59 | 60 | 61 | 80 | 231 | 247 | 293 | 435)
+    {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let start = guest_memory_layout::TEST_REPORT
+            + guest_memory_layout::REPORT_PROCESS
+            + (sequence as usize % 16) * 16;
+        let process = match role {
+            Role::ExecChild => 1,
+            Role::Worker(index) => 2 + index as u64,
+            _ => 0,
+        };
+        let label = ((sequence + 1) << 32) | (process << 16) | (nr & 0xffff);
+        RAM[1].write(start, &label.to_le_bytes());
+        RAM[1].write(start + 8, &cpu.regs.gpr[0].to_le_bytes());
+    }
+    if matches!(nr, 9 | 10 | 11 | 12 | 28) {
+        check_tables(vm_index(id));
+    }
+    if let Role::Worker(worker) = role {
+        if !alive {
+            stop_worker_lanes(worker);
+            drop(exclusive);
+            publish_worker_termination(worker, worker_threads::Termination::Exit(arg as u8))?;
+            return Some(());
+        }
+    }
+    if !alive && role == Role::Linux && guest_memory_layout::WORKER_VMS != 0 {
+        let page = ram.mailboxes().socket_endpoint(0)?.socket_control();
+        let pid = page.service_generation.load(Ordering::Acquire).max(1);
+        page.exited_generation.store(pid, Ordering::Release);
+    }
+    if !alive && role == Role::ForkChild {
+        if NESTED_CHILD.load(Ordering::Acquire) {
+            RECOVERY_THREADS.wait(|parent| {
+                ram.mailboxes()
+                    .socket_endpoint(3)?
+                    .socket_control()
+                    .vfork_generation
+                    .store(0, Ordering::Release);
+                parent.child_exited(arg as u8);
+                NESTED_CHILD.store(false, Ordering::Release);
+                Some(())
+            })?;
+        } else {
+            THREADS.wait(|parent| parent.child_exited(arg as u8));
+        }
+        return Some(());
+    }
+    if !alive {
+        cpu.alive = false;
+    }
+    if DIAGNOSTIC {
+        let report = guest_memory_layout::TEST_REPORT;
+        let result = cpu.regs.gpr[0];
+        if let Role::Worker(worker) = role {
+            if (nr == 9 && (result as i64) < 0) || (nr == 12 && arg != 0 && result != arg) {
+                let start = report
+                    + guest_memory_layout::REPORT_ALLOCATION_FAILURES
+                    + worker * guest_memory_layout::ALLOCATION_FAILURE_BYTES;
+                let values = [
+                    nr,
+                    diagnostic_args[0],
+                    diagnostic_args[1],
+                    diagnostic_args[2],
+                    result,
+                ];
+                for (i, value) in values
+                    .into_iter()
+                    .chain(ram.allocation_stats()[1..].iter().map(|v| *v as u64))
+                    .enumerate()
+                {
+                    RAM[1].write(start + i * 8, &value.to_le_bytes());
+                }
+            }
+        }
+        if nr == 9 && cpu.regs.gpr[0] as i64 == -12 {
+            for (i, value) in ram.allocation_stats().into_iter().enumerate() {
+                RAM[1].write(report + 328 + i * 8, &value.to_le_bytes());
+            }
+        }
+        if let Some(index) = [9, 10, 56, 158].iter().position(|&x| x == nr) {
+            for (i, value) in diagnostic_args
+                .into_iter()
+                .chain([cpu.regs.gpr[0]])
+                .enumerate()
+            {
+                RAM[1].write(report + 200 + index * 32 + i * 8, &value.to_le_bytes());
+            }
+        }
+        let trace = report
+            + 96
+            + (if shell {
+                guest_memory_layout::THREAD_SLOTS - 1
+            } else {
+                slot
+            }) * 16;
+        RAM[1].write(trace, &nr.to_le_bytes());
+        RAM[1].write(trace + 8, &cpu.regs.gpr[0].to_le_bytes());
+        if cpu.regs.gpr[0] == (-38i64) as u64 {
+            static UNSUPPORTED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+            let seq = UNSUPPORTED_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let record = ((seq + 1) << 32) | u64::from(nr as u32);
+            RAM[1].write(
+                report + guest_memory_layout::REPORT_UNSUPPORTED + (seq as usize % 16) * 8,
+                &record.to_le_bytes(),
+            );
+            let mut seen = [0];
+            RAM[1].read(report, &mut seen);
+            if seen == [0] {
+                RAM[1].write(report + 1, &(nr as u32).to_le_bytes());
+                RAM[1].write(report + 5, &(-38i32).to_le_bytes());
+                RAM[1].write(report, &[1]);
+            }
+        }
+        if !alive {
+            if role == Role::Linux {
+                let ms = elapsed_ms()?
+                    .saturating_add(1)
+                    .saturating_sub(RUN_START.load(Ordering::Relaxed));
+                RAM[1].write(
+                    report + guest_memory_layout::REPORT_RUNTIME,
+                    &ms.to_le_bytes(),
+                );
+            }
+            RAM[1].write(report + 10, &(arg as u32).to_le_bytes());
+            RAM[1].write(report + 9, &[1]);
+        }
+    }
+    Some(())
+}
+
+fn fork_child(
+    group: &mut worker_threads::Threads,
+    id: usize,
+    regs: &vmx::Registers,
+) -> Option<u64> {
+    let role = ROLES[vm_index(id)];
+    let ram = &RAM[vm_index(id)];
+    let nested = role == Role::ExecChild;
+    let owner = EXEC_SLOT.state();
+    let ret = if !same_container(vm_index(id), 3)
+        || (nested && owner != ForkState::ForkExec)
+        || (!nested && owner == ForkState::ForkExec)
+        || NESTED_CHILD.load(Ordering::Acquire)
+    {
+        (-11i64) as u64
+    } else {
+        let _stopped = TRANSLATIONS[3].stop(start_application_processors::kick);
+        FORK_THREADS.wait(|child| {
+            if child.live_mask() != 0 {
+                return Some((-11i64) as u64);
+            }
+            if FORK_IMAGE_IS_EXEC.load(Ordering::Relaxed) != nested {
+                FORK_IMAGE_IS_EXEC.store(nested, Ordering::Relaxed);
+                initialize_image(3, guest_memory::launch_packet_limits::MAIN, true)?;
+            }
+            let ret = group.fork_into(
+                ram,
+                child,
+                &RAM[3],
+                regs,
+                Some(regs.gpr[9] as usize),
+                if nested {
+                    worker_threads::ForkTarget::Nested
+                } else {
+                    worker_threads::ForkTarget::First
+                },
+            )?;
+            if (ret as i64) > 0 {
+                FORK_FIRST_ENTRY.store(true, Ordering::Release);
+                if nested {
+                    NESTED_CHILD.store(true, Ordering::Release);
+                }
+                BELLS.ring(3);
+            }
+            Some(ret)
+        })?
+    };
+    Some(ret)
+}
+
+// True if the reserved subprocess path consumed the syscall.
+fn handle_vfork_exec(
+    group: &mut worker_threads::Threads,
+    cpu: &mut vmx::Cpu,
+    id: usize,
+    slot: usize,
+    call: (u64, u64),
+    started: bool,
+    worker_vfork: bool,
+) -> Option<bool> {
+    let (nr, arg) = call;
+    let role = ROLES[vm_index(id)];
+    let ram = &RAM[vm_index(id)];
+    // An independently started primary has an idle exec VM. The
+    // manager owns that slot in health-gated deployments.
+    let primary_exec = guest_memory_layout::CONTAINER_PROCESS
+        && !guest_memory_layout::EXEC_AFTER_LISTEN
+        && role == Role::Linux
+        && slot == 0;
+    if primary_exec || PREFORK && matches!(role, Role::ForkChild | Role::Linux) {
+        if nr == 59
+            && guest_memory_layout::EXEC_CHILD
+            && role == Role::ForkChild
+            && !group.vfork_active()
+        {
+            if NESTED_CHILD.load(Ordering::Acquire) {
+                return exec_nested(group, cpu, ram, slot, arg);
+            }
+            return exec_fork_child(group, cpu, id, started, arg);
+        }
+        if nr == 59 && guest_memory_layout::EXEC_CHILD && group.vfork_active() {
+            return exec_vfork_child(group, cpu, id, started, arg, primary_exec);
+        }
+        if group.vfork_active() && matches!(nr, 56 | 57 | 58 | 435) {
+            cpu.regs.gpr[0] = (-11i64) as u64;
+            return Some(true);
+        }
+        if (nr == 58 && !worker_vfork) || (nr == 56 && arg == 0x4111) {
+            let stack = if nr == 58 { 0 } else { cpu.regs.gpr[4] };
+            if !EXEC_SLOT.claim(ForkState::Vfork(id)) {
+                cpu.regs.gpr[0] = (-11i64) as u64;
+            } else {
+                cpu.regs.gpr[0] = group.vfork(ram, &mut cpu.regs, stack)?;
+                if cpu.regs.gpr[0] != 0 {
+                    EXEC_SLOT.cancel();
+                }
+            }
+            return Some(true);
+        }
+        if matches!(nr, 60 | 231) && group.exit_vfork(ram, &mut cpu.regs, arg as u8)? {
+            EXEC_SLOT.cancel();
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn exec_nested(
+    group: &mut worker_threads::Threads,
+    cpu: &mut vmx::Cpu,
+    ram: &Ram,
+    slot: usize,
+    arg: u64,
+) -> Option<bool> {
+    // This handoff installs a fresh leader VMCS. Only the
+    // single surviving thread after fork can use it.
+    if slot != 0 || group.live_mask() != 1 {
+        cpu.regs.gpr[0] = (-11i64) as u64;
+        return Some(true);
+    }
+    static CAPTURE: Lock<exec_arguments::Arguments> = Lock::new(exec_arguments::Arguments::new());
+    CAPTURE.wait(|args| {
+        if let Err(errno) = args.capture(
+            ram,
+            guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
+            arg as usize,
+            [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize],
+        ) {
+            cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
+            return Some(true);
+        }
+        let mut ids = [0; 8];
+        ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
+        let ids = u64::from_ne_bytes(ids);
+        initialize_image(3, guest_memory::launch_packet_limits::EXEC, true)?;
+        args.install(ram, ids).ok()?;
+        group.reset_exec_signal_stack();
+        for slot in 1..guest_memory_layout::CORE_THREADS {
+            group.admit_slot(slot)?;
+        }
+        ram.mailboxes()
+            .socket_endpoint(3)?
+            .socket_control()
+            .vfork_generation
+            .store(
+                ids as u32 | guest_memory_layout::EXEC_GENERATION,
+                Ordering::Release,
+            );
+        NESTED_EXEC_PID.store(ids as u32, Ordering::Release);
+        Some(true)
+    })
+}
+
+fn exec_fork_child(
+    group: &mut worker_threads::Threads,
+    cpu: &mut vmx::Cpu,
+    id: usize,
+    started: bool,
+    arg: u64,
+) -> Option<bool> {
+    let ram = &RAM[vm_index(id)];
+    if !same_container(vm_index(id), 0) || started || !EXEC_SLOT.claim(ForkState::ForkExec) {
+        cpu.regs.gpr[0] = (-11i64) as u64;
+        return Some(true);
+    }
+    let mut ids = [0; 8];
+    ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
+    let ids = u64::from_le_bytes(ids);
+    if let Err(errno) = exec_arguments::prepare(
+        ram,
+        &RAM[0],
+        guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
+        arg as usize,
+        [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize],
+        ids,
+    ) {
+        EXEC_SLOT.cancel();
+        cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
+    } else {
+        let table = group.syscall().endpoint_slot();
+        RECOVERY_THREADS.wait(|exec| exec.syscall().select_file_table(table))?;
+        ram.release_shared();
+        group.retire_group();
+        ram.mailboxes()
+            .socket_endpoint(0)?
+            .socket_control()
+            .fork_generation
+            .store(
+                ids as u32 | guest_memory_layout::EXEC_GENERATION,
+                Ordering::Release,
+            );
+        EXEC_SLOT.start();
+        BELLS.tick();
+    }
+    Some(true)
+}
+
+fn exec_vfork_child(
+    group: &mut worker_threads::Threads,
+    cpu: &mut vmx::Cpu,
+    id: usize,
+    started: bool,
+    arg: u64,
+    primary_exec: bool,
+) -> Option<bool> {
+    let ram = &RAM[vm_index(id)];
+    let result = if started || !same_container(vm_index(id), 0) {
+        Err(11)
+    } else {
+        let mut ids = [0; 8];
+        ram.read(ram.process_ids_slot(0), &mut ids).then_some(())?;
+        exec_arguments::prepare(
+            ram,
+            &RAM[0],
+            guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
+            arg as usize,
+            [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize],
+            u64::from_ne_bytes(ids),
+        )
+    };
+    if let Err(errno) = result {
+        cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
+    } else {
+        if primary_exec {
+            // The exec mailbox is distinct from the inherited file table.
+            RECOVERY_THREADS.wait(|exec| {
+                exec.syscall()
+                    .select_file_table(guest_memory_layout::SUBPROCESS_TABLE)
+            })?;
+        }
+        group.begin_exec(ram, &mut cpu.regs)?;
+        EXEC_SLOT.start();
+        BELLS.tick();
+    }
+    Some(true)
 }

@@ -16,6 +16,7 @@ mod mmio;
 #[path = "boot/acpi.rs"]
 mod acpi;
 mod capabilities;
+mod fork_state;
 use toy_abi::resource_manager_calls;
 mod vm_slot_lifecycle;
 mod syscall_exit_profile;
