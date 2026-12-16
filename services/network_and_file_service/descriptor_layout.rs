@@ -23,6 +23,10 @@ pub const LOW_STREAMS: usize = (FILE_FD - FIRST_STREAM - 2) as usize;
 pub const PROVISIONAL_END: u64 = FD_LIMIT + if PRIVATE_INET {
     // Keep one provisional socket number available per independent lane.
     if MAX_STREAMS > 16 { MAX_STREAMS } else { 16 }
+} else if crate::ethernet_ipv4_udp::LOOPBACK_CLIENT {
+    // The client has one primary dial slot. An inherited Unix socket or
+    // pipe may already occupy its preferred descriptor.
+    1
 } else { 0 };
 pub const SOCKET_END: u64 = PROVISIONAL_END + MAX_STREAMS.saturating_sub(LOW_STREAMS as u64);
 

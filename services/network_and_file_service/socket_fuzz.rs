@@ -2023,7 +2023,25 @@ fn socket_packets_and_ethernet_frames() {
         if shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE { loopback_with_upstreams(&mut service, fd); }
         for local in private { assert_eq!(request(&mut service, 0, [CLOSE, local, 0, 0], &[]).0, 0); }
         assert_eq!(request(&mut service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
-    } else if let Some(ip) = ethernet_ipv4_udp::STREAM_PEER { granted_byte_stream(&mut service, ip); }
+    } else if let Some(ip) = ethernet_ipv4_udp::STREAM_PEER {
+        granted_byte_stream(&mut service, ip);
+        if ethernet_ipv4_udp::LOOPBACK_CLIENT {
+            use service_request_encoding::*;
+            // A child process may already have a Unix control channel on fd 3.
+            let (rc, pair) = request(&mut service, 0, [SOCKETPAIR, 1, 1, 0], &[]);
+            assert_eq!(rc, 0);
+            let source = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+            let peer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+            assert_eq!(request(&mut service, 0, [DUP2, source, 3, 0], &[]).0, 3);
+            remote_stream(0, 0).rearm();
+            granted_byte_stream(&mut service, ip);
+            assert_eq!(request(&mut service, 0, [WRITE, 3, 0, 1], b"x").0, 1);
+            assert_eq!(request(&mut service, 0, [READ, peer, 0, 1], &[]).1, b"x");
+            for fd in [source, peer, 3] {
+                assert_eq!(request(&mut service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+            }
+        }
+    }
     if shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS && !shared_memory_mappings::guest_memory_layout::SQL_RECOVERY_TEST {
         save_stdin_for_here_document(&mut service);
         scan_directory_by_descriptor(&mut service);

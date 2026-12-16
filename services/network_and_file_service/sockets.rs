@@ -2095,11 +2095,10 @@ impl<'a> Sockets<'a> {
             SOCKET if self.listener != Listener::Closed => -24,
             SOCKET => 'open: {
                 let occupied = |fd| Stream::index(&self.streams, fd).is_some();
-                let listener_fd = if self.events.private_port(LISTENER).is_some() || occupied(LISTENER) {
+                let listener_fd = if self.events.kind(LISTENER) != EventKind::Other || occupied(LISTENER) {
                     let Some(fd) = self.events.free_socket_number(occupied) else { break 'open -24; };
                     fd
-                } else if self.events.kind(LISTENER) == EventKind::Local { break 'open -24; }
-                else { LISTENER };
+                } else { LISTENER };
                 self.listener_fd = listener_fd;
                 self.events.forget(listener_fd);
                 self.listener = Listener::Created;
