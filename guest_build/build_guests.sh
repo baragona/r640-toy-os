@@ -82,7 +82,7 @@ fi
     if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
         echo 'ProcessImage::new(1, loopback_image::FILES, loopback_image::EXECUTABLES, Some((loopback_image::LAUNCH_PACKET, loopback_image::EXECUTABLE_PATH)), include_bytes!(concat!(env!("GUEST_DIR"), "/loopback-kernel.elf"))),'
     elif [ "${PRIVATE_PAIR_COPY:-0}" = 1 ]; then
-        echo 'ProcessImage::new(1, memory::workload::FILES, &[], None, IMAGES[1]),'
+        echo 'ProcessImage::new(1, guest_memory::workload::FILES, &[], None, IMAGES[1]),'
     fi
     echo ']'
 } > "$out/process-images.rs"

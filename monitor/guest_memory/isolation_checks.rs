@@ -36,10 +36,10 @@ impl Ept {
             } else { 0 };
             assert_eq!(self.pointers.entries().nth(slot), Some(pd));
             assert_eq!(ram.table_word(0x1000 + slot * 8), if slot == 0 { 0x2027 } else if role.linux_abi() { ram.11.wait(|s| s.root_link(slot)) } else { 0 });
-            assert_eq!(ram.table_word(0x2000 + slot * 8), match slot { 0 => 0x3027, 1 if crosses_gib => 0x7027, 1 if banks > 512 => shim_paging::SECOND_PD as u64 | 0x27, _ => 0 });
+            assert_eq!(ram.table_word(0x2000 + slot * 8), match slot { 0 => 0x3027, 1 if crosses_gib => 0x7027, 1 if banks > 512 => guest_page_tables::SECOND_PD as u64 | 0x27, _ => 0 });
             if banks > 512 {
                 let link = if 512 + slot < banks { guest_leaf_table(512 + slot) as u64 | 0x27 } else { 0 };
-                assert_eq!(ram.table_word(shim_paging::SECOND_PD + slot * 8), link);
+                assert_eq!(ram.table_word(guest_page_tables::SECOND_PD + slot * 8), link);
             }
             if crosses_gib { assert_eq!(ram.table_word(0x7000 + slot * 8), directory_word((512 + slot) * STACK_TOP)); }
             if end % STACK_TOP != 0 {
@@ -50,7 +50,7 @@ impl Ept {
                 SOCKET_TABLE as u64 | 0x27
             } else if slot < ram.limit() / STACK_TOP {
                 guest_leaf_table(slot) as u64 | 0x27
-            } else if NODE && role.linux_abi() && slot == jit::BASE / STACK_TOP {
+            } else if NODE && role.linux_abi() && slot == v8_code_range_reservation::BASE / STACK_TOP {
                 JIT_PT as u64 | 0x27
             } else {
                 0
@@ -81,9 +81,9 @@ impl Ept {
             }
         }
         if role == Role::Kernel {
-            for slot in 0..super::super::channel::REGION_PAGES {
+            for slot in 0..super::super::guest_memory_layout::REGION_PAGES {
                 if let Some((pair, end)) = ram.mailboxes().grant(slot) {
-                    let start = super::super::channel::STREAM_BASE / PAGE + slot * 2 * Endpoints::PAGES;
+                    let start = super::super::guest_memory_layout::STREAM_BASE / PAGE + slot * 2 * Endpoints::PAGES;
                     for (side, pages) in pair.2.iter().enumerate() {
                         let peer = side != end as usize;
                         let addresses = pages.data.iter().map(|p| core::ptr::from_ref(p) as u64)
@@ -94,7 +94,7 @@ impl Ept {
                             mailbox[address] = Some(page | WB | if peer { 1 } else { 3 });
                         }
                     }
-                    mailbox[super::super::channel::REGION_BASE / PAGE + slot] =
+                    mailbox[super::super::guest_memory_layout::REGION_BASE / PAGE + slot] =
                         Some(core::ptr::from_ref(&pair.1) as u64 | WB | 1);
                 }
             }
@@ -130,9 +130,9 @@ impl Ept {
             }
             let jit_bank = NODE
                 && role.linux_abi()
-                && (jit::BASE..jit::BASE + 2 * jit::BACKED).contains(&base);
+                && (v8_code_range_reservation::BASE..v8_code_range_reservation::BASE + 2 * v8_code_range_reservation::BACKED).contains(&base);
             if jit_bank {
-                expected = ram.high().unwrap().4[(base - jit::BASE) / STACK_TOP].0.as_ptr() as u64 | 7;
+                expected = ram.high().unwrap().4[(base - v8_code_range_reservation::BASE) / STACK_TOP].0.as_ptr() as u64 | 7;
             }
             assert_eq!(parent, expected, "EPT directory {bank}");
             if parent == 0 {
@@ -151,14 +151,14 @@ impl Ept {
                     assert!(a == 0 || a == physical | WB | 3);
                     assert!(b == 0 || b == physical | WB | 5);
                     let pte = ram.code_pte(i);
-                    let data_gpa = (jit::BASE + i * PAGE) as u64;
+                    let data_gpa = (v8_code_range_reservation::BASE + i * PAGE) as u64;
                     match (a != 0, b != 0) {
                         (false, false) => assert_eq!(pte, 0),
                         (true, false) => {
                             assert!(pte == data_gpa | USER_PTE || pte == data_gpa | STAGING_PTE)
                         }
                         (false, true) => {
-                            assert_eq!(pte, (data_gpa + jit::BACKED as u64) | USER_PTE)
+                            assert_eq!(pte, (data_gpa + v8_code_range_reservation::BACKED as u64) | USER_PTE)
                         }
                         (true, true) => panic!("writable and executable JIT aliases"),
                     }
@@ -168,7 +168,7 @@ impl Ept {
                 if base < ram.limit() {
                     let pte = ram.table_word(guest_pte_address(page));
                     // Direct shim copies rely on these pages remaining private and RW.
-                    if role.linux_abi() && boot::stack_buffer(gpa as u64, PAGE) {
+                    if role.linux_abi() && launch_packet_limits::stack_buffer(gpa as u64, PAGE) {
                         assert_eq!(pte, GuestPage::Write.encode(gpa));
                         assert_eq!(self.ram[bank].0[i].get().bits(), ram.physical(gpa).unwrap() | WB | READ | WRITE);
                     }
@@ -186,7 +186,7 @@ impl Ept {
                         assert_eq!(pte & 4, 0, "user permission inside supervisor prefix");
                     }
                     if role.linux_abi() && page >= LINUX_USER_START
-                        && (page < super::super::channel::BASE || page >= STACK_TOP - LINUX_STACK_BYTES)
+                        && (page < super::super::guest_memory_layout::BASE || page >= STACK_TOP - LINUX_STACK_BYTES)
                     {
                         let user_present = pte & 5 == 5;
                         assert_eq!(user_present, ram.user_range(page, PAGE, false));
@@ -253,14 +253,14 @@ impl Ept {
                     let top = ram.trap_stack_top(slot);
                     let rsp0 = ram.table_word(tss_address(slot) + 4) as usize;
                     assert_eq!(rsp0 % 16, 0);
-                    assert_eq!(rsp0.checked_add(size_of::<super::super::shim_syscalls::ThreadContext>()), Some(top));
+                    assert_eq!(rsp0.checked_add(size_of::<super::super::shim_local_syscalls::ThreadContext>()), Some(top));
                     assert_eq!(ram.table_word(guest_pte_address(gpa)), gpa as u64 | 0x63);
                     let expected = if gpa == top - PAGE { ram.physical(gpa).unwrap() | WB | 3 } else { 0 };
                     assert_eq!(leaf, expected);
                     continue;
                 }
-                if ram.limit() / STACK_TOP > shim_paging::LOW_LEAF_BANKS
-                    && ((shim_paging::UPPER_LEAF_BASE..guest_leaf_table(ram.limit() / STACK_TOP)).contains(&gpa) || (banks > 512 && gpa == shim_paging::SECOND_PD)) {
+                if ram.limit() / STACK_TOP > guest_page_tables::LOW_LEAF_BANKS
+                    && ((guest_page_tables::UPPER_LEAF_BASE..guest_leaf_table(ram.limit() / STACK_TOP)).contains(&gpa) || (banks > 512 && gpa == guest_page_tables::SECOND_PD)) {
                     assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | READ);
                     assert!(!ram.user_range(gpa, PAGE, false));
                     continue;

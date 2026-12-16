@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 #[path = "../../ipc/service_request_encoding.rs"]
-mod abi;
+mod service_request_encoding;
 #[path = "process_descriptor_tables.rs"]
-mod process_descriptors;
-use crate::mappings::channel::stream_read_ahead;
-use process_descriptors::{Backing, DescriptorTable, Standard};
-use super::{mappings::Link, tcp::Server};
-use crate::descriptors::{Fork, Slot};
-use crate::mappings::channel::local_stream::{Lane, Progress};
-use crate::mappings::channel::{self, Received, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
-use abi::*;
+mod process_descriptor_tables;
+use crate::shared_memory_mappings::guest_memory_layout::stream_read_ahead;
+use process_descriptor_tables::{Backing, DescriptorTable, Standard};
+use super::{shared_memory_mappings::Link, tcp::Server};
+use crate::open_descriptions::{Fork, Slot};
+use crate::shared_memory_mappings::guest_memory_layout::local_stream::{Lane, Progress};
+use crate::shared_memory_mappings::guest_memory_layout::{self, Received, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
+use service_request_encoding::*;
 use core::sync::atomic::Ordering::Relaxed;
 
 // One listener and a bounded set of independent accepted streams. Descriptors and the bind policy
@@ -35,16 +35,16 @@ static STARTUP_STDERR: [core::sync::atomic::AtomicU8; 4096] =
     [const { core::sync::atomic::AtomicU8::new(0) }; 4096];
 // A blocked write retains its bytes until the pipe or stream becomes writable.
 // Each service owns one pool for its entire lifetime.
-const _: () = assert!(crate::events::PIPE_BYTES >= LIMIT);
+const _: () = assert!(crate::event_loop_descriptors::PIPE_BYTES >= LIMIT);
 pub struct SocketBuffers {
     pending: [[core::sync::atomic::AtomicU8; LIMIT]; SOCKET_ENDPOINTS],
-    pipes: crate::events::PipeBuffers,
+    pipes: crate::event_loop_descriptors::PipeBuffers,
 }
-const _: () = assert!(!channel::STACK_SOCKET_BUFFERS
-    || size_of::<SocketBuffers>() <= channel::SOCKET_STACK_RESERVE);
+const _: () = assert!(!guest_memory_layout::STACK_SOCKET_BUFFERS
+    || size_of::<SocketBuffers>() <= guest_memory_layout::SOCKET_STACK_RESERVE);
 impl SocketBuffers {
     pub const fn new() -> Self {
-        Self { pending: [const { [const { core::sync::atomic::AtomicU8::new(0) }; LIMIT] }; SOCKET_ENDPOINTS], pipes: crate::events::PipeBuffers::new() }
+        Self { pending: [const { [const { core::sync::atomic::AtomicU8::new(0) }; LIMIT] }; SOCKET_ENDPOINTS], pipes: crate::event_loop_descriptors::PipeBuffers::new() }
     }
     fn save(&self, slot: usize, bytes: &[u8]) {
         for (cell, &byte) in self.pending[slot][..bytes.len()].iter().zip(bytes) { cell.store(byte, Relaxed); }
@@ -82,18 +82,18 @@ pub struct Sockets<'a> {
     fifo_open: [Option<u64>; SOCKET_ENDPOINTS],
     #[cfg(linux_diagnostic)]
     last_file: [u8; 128],
-    files: crate::files::Files,
-    events: crate::events::Events<'a>,
+    files: crate::open_files::Files,
+    events: crate::event_loop_descriptors::Events<'a>,
     descriptors: [DescriptorTable; PROCESS_TABLES],
     service_generation: u32,
     exited_generation: u32,
     manager_exec_exits: u32,
     subprocess_execs: u32,
     fork_generation: u32,
-    worker_generations: [u32; crate::mappings::channel::BANK_WORKERS],
+    worker_generations: [u32; crate::shared_memory_mappings::guest_memory_layout::BANK_WORKERS],
     subprocess_generation: u32,
     subprocess_parent: usize,
-    shell_io: crate::shell_io::ShellIo,
+    shell_io: crate::ssh_shell_channel::ShellIo,
     shell_fd: bool,
     local_mac: Option<[u8; 6]>,
     listener: Listener,
@@ -121,11 +121,11 @@ enum Grant { First, Second, Loopback }
 
 // A standalone pair shares the first stream. With two upstreams the
 // primary listener uses its own loopback grant.
-const SEPARATE_LISTENER: bool = crate::net::LOOPBACK_SERVER && crate::mappings::channel::LOOPBACK_SERVICE;
+const SEPARATE_LISTENER: bool = crate::ethernet_ipv4_udp::LOOPBACK_SERVER && crate::shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE;
 // An upstream connection keeps its descriptor while a new socket can
 // independently bind an ephemeral port inside the same service.
 const INDEPENDENT_DIALS: bool = SEPARATE_LISTENER
-    || (crate::events::PRIVATE_INET && !crate::net::SHARED_LOOPBACK);
+    || (crate::event_loop_descriptors::PRIVATE_INET && !crate::ethernet_ipv4_udp::SHARED_LOOPBACK);
 const INBOUND: Grant = if SEPARATE_LISTENER { Grant::Loopback } else { Grant::First };
 
 pub(super) const SECOND_STREAM_PORT: u16 = port(option_env!("SECOND_STREAM_PORT"), STREAM_PEER_PORT);
@@ -133,9 +133,9 @@ pub(super) const SECOND_STREAM_PORT: u16 = port(option_env!("SECOND_STREAM_PORT"
 impl Grant {
     fn endpoint(self) -> Option<([u8; 4], u16)> {
         match self {
-            Self::Loopback => SEPARATE_LISTENER.then_some((crate::net::LOOPBACK, LISTEN_PORT)),
-            Self::First => Some((crate::net::STREAM_PEER?, STREAM_PEER_PORT)),
-            Self::Second => Some((crate::net::SECOND_STREAM_PEER?, SECOND_STREAM_PORT)),
+            Self::Loopback => SEPARATE_LISTENER.then_some((crate::ethernet_ipv4_udp::LOOPBACK, LISTEN_PORT)),
+            Self::First => Some((crate::ethernet_ipv4_udp::STREAM_PEER?, STREAM_PEER_PORT)),
+            Self::Second => Some((crate::ethernet_ipv4_udp::SECOND_STREAM_PEER?, SECOND_STREAM_PORT)),
         }
     }
 
@@ -152,8 +152,8 @@ impl Grant {
 struct Connection { grant: Grant, lane: Lane }
 
 impl Connection {
-    fn stream(self) -> crate::mappings::channel::local_stream::Stream<'static> {
-        use crate::mappings::{channel::local_stream::Stream, REGIONS, STREAMS};
+    fn stream(self) -> crate::shared_memory_mappings::guest_memory_layout::local_stream::Stream<'static> {
+        use crate::shared_memory_mappings::{guest_memory_layout::local_stream::Stream, REGIONS, STREAMS};
         let grant = self.grant as usize;
         let [own, peer] = &STREAMS[grant];
         Stream::on(own, peer, self.lane).with_control(&REGIONS[grant])
@@ -169,8 +169,8 @@ impl Connection {
         };
         address[..2].copy_from_slice(&2u16.to_ne_bytes());
         address[2..4].copy_from_slice(&port.to_be_bytes());
-        let loopback = matches!(self.grant, Grant::Loopback) || crate::net::SHARED_LOOPBACK && !SEPARATE_LISTENER && matches!(self.grant, Grant::First);
-        let host = if loopback { crate::net::LOOPBACK } else if peer { ip } else { crate::net::ADDRESS };
+        let loopback = matches!(self.grant, Grant::Loopback) || crate::ethernet_ipv4_udp::SHARED_LOOPBACK && !SEPARATE_LISTENER && matches!(self.grant, Grant::First);
+        let host = if loopback { crate::ethernet_ipv4_udp::LOOPBACK } else if peer { ip } else { crate::ethernet_ipv4_udp::ADDRESS };
         address[4..8].copy_from_slice(&host);
         Some(address)
     }
@@ -246,7 +246,7 @@ enum Listener {
 }
 impl Listener {
     fn close(&mut self) {
-        if *self == Self::Listening && crate::net::STREAM_PEER.is_some() {
+        if *self == Self::Listening && crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
             INBOUND.set_listening(false);
         }
         *self = Self::Closed;
@@ -254,14 +254,14 @@ impl Listener {
 }
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const LISTENER: u64 = 3;
-use crate::events::{FIRST_STREAM as CLIENT, LOW_STREAMS};
+use crate::event_loop_descriptors::{FIRST_STREAM as CLIENT, LOW_STREAMS};
 // Independent outbound grants each advertise a full set of lanes. A shared
 // loopback listener instead reserves an accept slot and a second upstream.
-pub(crate) const STREAM_COUNT: usize = if crate::mappings::channel::LOOPBACK_SERVICE {
+pub(crate) const STREAM_COUNT: usize = if crate::shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE {
     Lane::COUNT + 2
-} else if INDEPENDENT_DIALS && crate::net::SECOND_STREAM_PEER.is_some() {
+} else if INDEPENDENT_DIALS && crate::ethernet_ipv4_udp::SECOND_STREAM_PEER.is_some() {
     2 * Lane::COUNT
-} else if INDEPENDENT_DIALS && crate::net::STREAM_PEER.is_some() {
+} else if INDEPENDENT_DIALS && crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
     // Accept uses all but the reserved outbound slot.
     Lane::COUNT + 1
 } else {
@@ -270,8 +270,8 @@ pub(crate) const STREAM_COUNT: usize = if crate::mappings::channel::LOOPBACK_SER
 // Leave one low descriptor each for the shell and console redirection.
 // Larger configurations reserve the remaining numbers above the event range.
 const HIGH_STREAMS: usize = STREAM_COUNT.saturating_sub(LOW_STREAMS);
-const _: () = assert!(crate::events::PROVISIONAL_END + HIGH_STREAMS as u64 <= crate::events::SOCKET_END);
-const _: () = assert!(CONSOLE_ALIAS_BASE < crate::files::FILE_FD);
+const _: () = assert!(crate::event_loop_descriptors::PROVISIONAL_END + HIGH_STREAMS as u64 <= crate::event_loop_descriptors::SOCKET_END);
+const _: () = assert!(CONSOLE_ALIAS_BASE < crate::open_files::FILE_FD);
 // Keep fd 6 in the dedicated outbound slot.
 const STREAM_FDS: [u64; STREAM_COUNT] = {
     let mut fds = [6; STREAM_COUNT];
@@ -280,7 +280,7 @@ const STREAM_FDS: [u64; STREAM_COUNT] = {
         fds[i] = if i < LOW_STREAMS - 1 {
             CLIENT + i as u64 + (i >= 2) as u64
         } else {
-            crate::events::PROVISIONAL_END + (i + 1 - LOW_STREAMS) as u64
+            crate::event_loop_descriptors::PROVISIONAL_END + (i + 1 - LOW_STREAMS) as u64
         };
         i += 1;
     }
@@ -297,13 +297,13 @@ const TCP_KEEPINTVL: u64 = 5;
 const SO_TYPE: u64 = 3;
 const SO_PASSCRED: u64 = 16;
 #[path = "../../ipc/unprivileged_identity.rs"]
-mod identity;
+mod unprivileged_identity;
 
 // SCM_CREDENTIALS carries Linux struct ucred. The sender PID comes from
 // the service's record of the process that queued this packet.
 fn sender_credentials(pid: u32) -> [u8; 12] {
     let mut data = [0; 12];
-    for (field, value) in data.chunks_exact_mut(4).zip([pid, identity::USER_ID, identity::USER_ID]) {
+    for (field, value) in data.chunks_exact_mut(4).zip([pid, unprivileged_identity::USER_ID, unprivileged_identity::USER_ID]) {
         field.copy_from_slice(&value.to_le_bytes());
     }
     data
@@ -318,8 +318,8 @@ impl<'a> Sockets<'a> {
     #[cfg(linux_diagnostic)]
     fn retire_writer() {
         #[cfg(not(test))]
-        assert_eq!(core::arch::x86_64::__cpuid_count(crate::mappings::channel::RETIRE_LEAF,
-            crate::mappings::channel::WRITER_RETIRE_HANDLE).eax, 0);
+        assert_eq!(core::arch::x86_64::__cpuid_count(crate::shared_memory_mappings::guest_memory_layout::RETIRE_LEAF,
+            crate::shared_memory_mappings::guest_memory_layout::WRITER_RETIRE_HANDLE).eax, 0);
     }
     pub fn new(buffers: &'a SocketBuffers) -> Self {
         Self {
@@ -339,18 +339,18 @@ impl<'a> Sockets<'a> {
             fifo_open: [None; SOCKET_ENDPOINTS],
             #[cfg(linux_diagnostic)]
             last_file: [0; 128],
-            files: crate::files::Files::with_packages(Link::packages()),
-            events: crate::events::Events::with_buffers(&buffers.pipes),
+            files: crate::open_files::Files::with_packages(Link::packages()),
+            events: crate::event_loop_descriptors::Events::with_buffers(&buffers.pipes),
             descriptors: [DescriptorTable::INITIAL; PROCESS_TABLES],
             service_generation: 0,
             exited_generation: 0,
             manager_exec_exits: 0,
             subprocess_execs: 0,
             fork_generation: 0,
-            worker_generations: [0; crate::mappings::channel::BANK_WORKERS],
+            worker_generations: [0; crate::shared_memory_mappings::guest_memory_layout::BANK_WORKERS],
             subprocess_generation: 0,
             subprocess_parent: 0,
-            shell_io: crate::shell_io::ShellIo::new(),
+            shell_io: crate::ssh_shell_channel::ShellIo::new(),
             shell_fd: false,
             local_mac: None,
             listener_fd: LISTENER,
@@ -474,7 +474,7 @@ impl<'a> Sockets<'a> {
     }
     fn stream_number_free(&self, index: usize) -> bool {
         let fd = STREAM_FDS[index];
-        self.files.status_flags(fd).is_none() && self.events.kind(fd) == crate::events::EventKind::Other
+        self.files.status_flags(fd).is_none() && self.events.kind(fd) == crate::event_loop_descriptors::EventKind::Other
     }
     // Only accept and readiness queries need the listener backlog. Prefer
     // an established TCP stream before sampling any inter-VM cursors.
@@ -485,7 +485,7 @@ impl<'a> Sockets<'a> {
                 && (if tcp { s.tcp.stream_id().is_some() } else { s.tcp.reusable() })
                 && self.stream_number_free(i));
         if let Some(i) = slot(true) { return Some((i, None)); }
-        crate::net::STREAM_PEER?;
+        crate::ethernet_ipv4_udp::STREAM_PEER?;
         let link = INBOUND.connections().into_iter().find(|link| link.stream().accept_pending())?;
         Some((slot(false)?, Some(link)))
     }
@@ -497,7 +497,7 @@ impl<'a> Sockets<'a> {
             && self.streams[i].tcp.reusable() && self.stream_number_free(i))
     }
 
-    fn loopback_socket(&mut self, process: usize, fd: u64, operation: crate::events::Loopback) -> i64 {
+    fn loopback_socket(&mut self, process: usize, fd: u64, operation: crate::event_loop_descriptors::Loopback) -> i64 {
         // Only retire the provisional network slot once the local endpoint
         // has been installed. A failed connect leaves the descriptor open.
         let listener = fd == self.listener_fd;
@@ -618,12 +618,12 @@ impl<'a> Sockets<'a> {
     fn process_id(&self, table: usize) -> u32 {
         let generation = match table {
             0 => self.service_generation.max(1),
-            crate::mappings::channel::SUBPROCESS_TABLE => self.subprocess_generation,
+            crate::shared_memory_mappings::guest_memory_layout::SUBPROCESS_TABLE => self.subprocess_generation,
             _ if table == THREAD_SLOTS - 1 => self.fork_generation,
             _ => self.worker_generations.iter().enumerate().find_map(|(index, &value)|
-                (crate::mappings::channel::worker_table(index) == table).then_some(value)).unwrap_or(0),
+                (crate::shared_memory_mappings::guest_memory_layout::worker_table(index) == table).then_some(value)).unwrap_or(0),
         };
-        generation & !crate::mappings::channel::EXEC_GENERATION
+        generation & !crate::shared_memory_mappings::guest_memory_layout::EXEC_GENERATION
     }
     fn proc_table(&self, caller: usize, name: &[u8]) -> Option<usize> {
         if name == b"self" { return Some(caller); }
@@ -632,14 +632,14 @@ impl<'a> Sockets<'a> {
     }
 
     fn exec_worker(generations: &[u32], table: usize) -> Option<usize> {
-        use crate::mappings::channel::{worker_table, EXEC_GENERATION};
+        use crate::shared_memory_mappings::guest_memory_layout::{worker_table, EXEC_GENERATION};
         generations.iter().enumerate().position(|(worker, &generation)|
             worker_table(worker) == table && generation & EXEC_GENERATION != 0)
     }
 
     fn sync_worker_descriptors(&mut self) -> Option<()> {
         for worker in 0..self.worker_generations.len() {
-            use crate::mappings::channel::{worker_mailbox, worker_table, EXEC_GENERATION};
+            use crate::shared_memory_mappings::guest_memory_layout::{worker_mailbox, worker_table, EXEC_GENERATION};
             let current = Link::socket_endpoint(worker_mailbox(worker)).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
             let previous = self.worker_generations[worker];
             if current == previous { continue; }
@@ -666,21 +666,21 @@ impl<'a> Sockets<'a> {
     }
 
     fn sync_subprocess_descriptors(&mut self, worker: usize) -> Option<()> {
-        let child = crate::mappings::channel::SUBPROCESS_TABLE;
+        let child = crate::shared_memory_mappings::guest_memory_layout::SUBPROCESS_TABLE;
         let main_generation = Link::socket_endpoint(0).socket_control().vfork_generation.load(core::sync::atomic::Ordering::Acquire);
         let (parent, current) = if worker == 0 || main_generation != 0 { (0, main_generation) } else {
             (worker, Link::socket_endpoint(worker).socket_control().vfork_generation.load(core::sync::atomic::Ordering::Acquire))
         };
         let parent_changed = self.subprocess_parent != parent;
         self.subprocess_parent = parent;
-        if parent_changed || (current ^ self.subprocess_generation) & !crate::mappings::channel::EXEC_GENERATION != 0 {
+        if parent_changed || (current ^ self.subprocess_generation) & !crate::shared_memory_mappings::guest_memory_layout::EXEC_GENERATION != 0 {
             if current == 0 {
                 self.release_descriptors(child)?;
             } else {
                 self.inherit_process_descriptors(parent, child)?;
             }
         }
-        if (parent_changed || current != self.subprocess_generation) && current & crate::mappings::channel::EXEC_GENERATION != 0 {
+        if (parent_changed || current != self.subprocess_generation) && current & crate::shared_memory_mappings::guest_memory_layout::EXEC_GENERATION != 0 {
             self.close_on_exec(child)?;
         }
         if parent_changed || current != self.subprocess_generation {
@@ -692,13 +692,13 @@ impl<'a> Sockets<'a> {
     }
 
     fn sync_process_descriptors(&mut self) -> Option<()> {
-        if crate::mappings::channel::CONTAINER_PROCESS {
+        if crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS {
             let generation = Link::socket_endpoint(0).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
-            if !crate::mappings::channel::PREFORK && generation != self.fork_generation {
+            if !crate::shared_memory_mappings::guest_memory_layout::PREFORK && generation != self.fork_generation {
                 self.close_on_exec(0)?;
                 self.fork_generation = generation;
             }
-            let table = crate::mappings::channel::exec_thread_mailbox(0);
+            let table = crate::shared_memory_mappings::guest_memory_layout::exec_thread_mailbox(0);
             let exits = Link::socket_endpoint(table).socket_control().exited_generation.load(core::sync::atomic::Ordering::Acquire);
             if exits != self.manager_exec_exits {
                 self.release_descriptors(table)?;
@@ -706,16 +706,16 @@ impl<'a> Sockets<'a> {
                 self.manager_exec_exits = exits;
             }
         }
-        if !crate::mappings::channel::PREFORK {
-            if crate::mappings::channel::CONTAINER_PROCESS {
+        if !crate::shared_memory_mappings::guest_memory_layout::PREFORK {
+            if crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS {
                 self.sync_subprocess_descriptors(0)?;
                 // After the first vfork/exec, the child can exec again without
                 // changing PID. Never copy the parent table on a replacement.
-                let replacements = Link::socket_endpoint(crate::mappings::channel::exec_thread_mailbox(0))
+                let replacements = Link::socket_endpoint(crate::shared_memory_mappings::guest_memory_layout::exec_thread_mailbox(0))
                     .socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
                 if self.subprocess_execs != replacements {
-                    if self.subprocess_generation & crate::mappings::channel::EXEC_GENERATION != 0 {
-                        self.close_on_exec(crate::mappings::channel::SUBPROCESS_TABLE)?;
+                    if self.subprocess_generation & crate::shared_memory_mappings::guest_memory_layout::EXEC_GENERATION != 0 {
+                        self.close_on_exec(crate::shared_memory_mappings::guest_memory_layout::SUBPROCESS_TABLE)?;
                         self.notified.fill(true);
                     }
                     self.subprocess_execs = replacements;
@@ -732,11 +732,11 @@ impl<'a> Sockets<'a> {
             let worker = THREAD_SLOTS - 1;
             self.release_descriptors(worker)?;
             self.notified.fill(true);
-        } else if (generation ^ self.fork_generation) & !crate::mappings::channel::EXEC_GENERATION != 0 {
+        } else if (generation ^ self.fork_generation) & !crate::shared_memory_mappings::guest_memory_layout::EXEC_GENERATION != 0 {
             let worker = THREAD_SLOTS - 1;
             self.inherit_process_descriptors(0, worker)?;
         }
-        if generation != self.fork_generation && generation & crate::mappings::channel::EXEC_GENERATION != 0 {
+        if generation != self.fork_generation && generation & crate::shared_memory_mappings::guest_memory_layout::EXEC_GENERATION != 0 {
             self.close_on_exec(THREAD_SLOTS - 1)?;
         }
         self.fork_generation = generation;
@@ -774,11 +774,11 @@ impl<'a> Sockets<'a> {
             self.events.discard_rights(&mut self.files, pool.table(0)?);
         }
         let mut n = frame?;
-        if n < 34 || out[12..14] != [8, 0] || out[30..34] != crate::net::ADDRESS { return Some(n); }
+        if n < 34 || out[12..14] != [8, 0] || out[30..34] != crate::ethernet_ipv4_udp::ADDRESS { return Some(n); }
         // Deliver local TCP through the same receive path, without touching the NIC.
         let mac: [u8; 6] = out[..6].try_into().ok()?;
         let physical_mac = self.local_mac;
-        let mut packet = [0; crate::mappings::channel::FRAME_CAPACITY];
+        let mut packet = [0; crate::shared_memory_mappings::guest_memory_layout::FRAME_CAPACITY];
         while n != 0 {
             packet.get_mut(..n)?.copy_from_slice(&out[..n]);
             n = self.receive(&packet[..n], &mac, out).unwrap_or(0);
@@ -815,7 +815,7 @@ impl<'a> Sockets<'a> {
                 // A pending descriptor never owns the old ring.
                 stream.native = match grant.stream().connect() {
                     Ok(()) => Native::Connected(grant),
-                    Err(crate::mappings::channel::local_stream::ConnectError::Closing) => continue,
+                    Err(crate::shared_memory_mappings::guest_memory_layout::local_stream::ConnectError::Closing) => continue,
                     Err(_) => Native::Refused,
                 };
                 self.notified.fill(true);
@@ -964,7 +964,7 @@ impl<'a> Sockets<'a> {
         if relative && base_path.is_empty() { return self.reject(2); }
         // The selected base is already a directory. Consume leading "./"
         // components without changing which directory owns the lookup.
-        let body = if relative { crate::files::strip_current_directory(body) } else { body };
+        let body = if relative { crate::open_files::strip_current_directory(body) } else { body };
         let prefix = if base_path == b"/" { 0 } else { base_path.len() };
         let current_directory = relative && (body.is_empty() || body == b".");
         let too_long = relative && (if current_directory { base_path.len() } else { prefix + 1 + body.len() }) > LIMIT;
@@ -1030,19 +1030,19 @@ impl<'a> Sockets<'a> {
         let grant = match state { Native::Connected(g) => Some(g), _ => None };
         let native = grant.is_some();
         let extra = index < DIAL_SLOT && self.streams[index].outgoing;
-        let redirected_file = (3..crate::files::FILE_FD).contains(&fd) && self.files.status_flags(fd).is_some();
-        let file_fd = redirected_file || fd >= crate::files::FILE_FD && fd != listener_fd && index == usize::MAX;
+        let redirected_file = (3..crate::open_files::FILE_FD).contains(&fd) && self.files.status_flags(fd).is_some();
+        let file_fd = redirected_file || fd >= crate::open_files::FILE_FD && fd != listener_fd && index == usize::MAX;
         let dial = if extra { index } else { DIAL_SLOT };
         // The shell's mailbox is chosen by its own VMCS group. It cannot use
         // the SSH server's sockets, files, handles or control descriptors.
 
-        use crate::events::EventKind;
+        use crate::event_loop_descriptors::EventKind;
         let kind = self.events.kind(fd);
         let is_local = kind == EventKind::Local;
         if short_send && self.events.packet_options(fd).is_some() { return self.reject(90); }
         let pipe_inode = match kind { EventKind::Pipe(inode) => Some(inode), _ => None };
-        let event_fd = is_local || (crate::events::BASE..crate::events::FD_LIMIT).contains(&fd);
-        let redirected_pipe = fd < crate::events::BASE && pipe_inode.is_some();
+        let event_fd = is_local || (crate::event_loop_descriptors::BASE..crate::event_loop_descriptors::FD_LIMIT).contains(&fd);
+        let redirected_pipe = fd < crate::event_loop_descriptors::BASE && pipe_inode.is_some();
         // Only a blocking pipe writer can wait for space across RPCs.
         // Readers and nonblocking writers return their immediate byte count.
         let can_continue = file_chunks && (self.files.regular_tmpfs_handle(fd)
@@ -1088,7 +1088,7 @@ impl<'a> Sockets<'a> {
             IOCTL if b == FIOASYNC => self.events.set_async(fd, c != 0),
             IOCTL => -25,
             FCNTL if b == F_SETOWN => self.events.set_async_owner(fd, c, self.process_id(process)),
-            SOCKET if (crate::mappings::channel::PREFORK || crate::mappings::channel::CONTAINER_PROCESS) && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
+            SOCKET if (crate::shared_memory_mappings::guest_memory_layout::PREFORK || crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS) && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
                 self.events.unix_socket(b & !1),
             BIND | CONNECT if self.events.private_port(fd).is_some() => -22,
             BIND | CONNECT if is_local => {
@@ -1130,7 +1130,7 @@ impl<'a> Sockets<'a> {
             NEWFSTATAT if fd as i32 == -100 && matches!(c, 0 | 0x100) && self.events.unix_mode(body).is_some() => {
                 let (index, mode) = self.events.unix_mode(body)?;
                 copied = STAT_BYTES;
-                crate::files::Files::owned_stat(&mut self.reply[8..8+copied], 0x800 + index as u64, 0o140000 | mode, 0)
+                crate::open_files::Files::owned_stat(&mut self.reply[8..8+copied], 0x800 + index as u64, 0o140000 | mode, 0)
             }
             CHOWN => self.files.chown_directory(body, b as u32, c as u32),
             CHMOD => self.files.chmod_path(body, b as u32)
@@ -1140,7 +1140,7 @@ impl<'a> Sockets<'a> {
             CLOSE | READ | WRITE | FCNTL | DUP | LSEEK if closed => -9,
             NEWFSTATAT if closed && body.is_empty() && c == 0x1000 => -9,
             DUP2 if !closed && fd == b && fd < 3 => fd as i64,
-            DUP2 if !shell && b >= crate::events::SOCKET_END && packages.lookup(fd).is_some() => {
+            DUP2 if !shell && b >= crate::event_loop_descriptors::SOCKET_END && packages.lookup(fd).is_some() => {
                 if fd == b { fd as i64 } else {
                     let result = packages.duplicate_high(fd, b, c != 0).unwrap_or(-9);
                     if result >= 0 { self.files.close(b); }
@@ -1149,7 +1149,7 @@ impl<'a> Sockets<'a> {
             }
             // Only the SSH service can allocate the reserved shell socket.
             DUP2 if !shell && (STREAM_FDS.contains(&b) || (!SSH && b == SHELL_FD)
-                || (CONSOLE_ALIAS_BASE..crate::files::FILE_FD).contains(&b))
+                || (CONSOLE_ALIAS_BASE..crate::open_files::FILE_FD).contains(&b))
                 && Stream::index(&self.streams, b).is_none()
                 && self.events.kind(b) == EventKind::Other && self.files.status_flags(fd).is_some() =>
             {
@@ -1163,11 +1163,11 @@ impl<'a> Sockets<'a> {
                 // caller's descriptor. Poll releases the lane after its last owner.
                 let unix = !shell && is_local && self.events.private_port(fd).is_none()
                     && (b < 3 || b == LISTENER || STREAM_FDS.contains(&b));
-                let worker = (0..crate::mappings::channel::BANK_WORKERS)
-                    .any(|w| crate::mappings::channel::worker_table(w) == process);
+                let worker = (0..crate::shared_memory_mappings::guest_memory_layout::BANK_WORKERS)
+                    .any(|w| crate::shared_memory_mappings::guest_memory_layout::worker_table(w) == process);
                 let mut flags = c;
                 let backing = if unix || (pipe && (b < 3
-                    || (crate::events::BASE..crate::events::FD_LIMIT).contains(&b)
+                    || (crate::event_loop_descriptors::BASE..crate::event_loop_descriptors::FD_LIMIT).contains(&b)
                     || (worker && matches!(b, LISTENER | CLIENT)))) {
                     let result = self.events.duplicate_at(fd, b, c != 0);
                     if result < 0 || fd == b { break 'duplicate result; }
@@ -1197,7 +1197,7 @@ impl<'a> Sockets<'a> {
                 let (source, minimum, cloexec) = event_copy?;
                 let standard = (minimum..3).find(|&n| self.descriptors[process].stdio[n as usize].is_none());
                 let target = standard.or_else(|| self.descriptors[process].free_alias(minimum, &self.events, &self.files));
-                if minimum >= crate::events::FD_LIMIT { -22 }
+                if minimum >= crate::event_loop_descriptors::FD_LIMIT { -22 }
                 else if let Some(target) = target {
                     let result = self.events.duplicate_at(source, target, cloexec);
                     if result >= 0 && target < 3 {
@@ -1216,7 +1216,7 @@ impl<'a> Sockets<'a> {
             READ if event_fd || redirected_pipe => {
                 let credentials = receive_message.then(|| self.events.packet_options(fd)).flatten();
                 let overhead = if matches!(credentials, Some((true, Some(_)))) { 32 } else { 0 };
-                let mut rights = [0; crate::mappings::channel::RIGHTS_LIMIT];
+                let mut rights = [0; crate::shared_memory_mappings::guest_memory_layout::RIGHTS_LIMIT];
                 let room = if receive_message { ancillary.saturating_sub(overhead + 16) as usize / 4 } else { 0 };
                 let count = room.min(rights.len());
                 let (used, truncated) = if c == 0 && self.events.packet_options(fd).is_none() {
@@ -1480,21 +1480,21 @@ impl<'a> Sockets<'a> {
                 let ip: [u8; 4] = body[4..8].try_into().ok()?;
                 let port = u16::from_be_bytes([body[2], body[3]]);
                 let route = [Grant::First, Grant::Second].into_iter()
-                    .find(|g| !(crate::net::LOOPBACK_SERVER && !SEPARATE_LISTENER && matches!(g, Grant::First))
+                    .find(|g| !(crate::ethernet_ipv4_udp::LOOPBACK_SERVER && !SEPARATE_LISTENER && matches!(g, Grant::First))
                         && g.endpoint() == Some((ip, port)));
                 // An exact peer grant takes precedence over service-local listeners.
                 let direct = route.is_some();
                 if !direct {
-                    if crate::events::PRIVATE_INET && ip == crate::net::LOOPBACK && port != LISTEN_PORT {
-                        break 'connect self.loopback_socket(process, fd, crate::events::Loopback::Connect(port));
+                    if crate::event_loop_descriptors::PRIVATE_INET && ip == crate::ethernet_ipv4_udp::LOOPBACK && port != LISTEN_PORT {
+                        break 'connect self.loopback_socket(process, fd, crate::event_loop_descriptors::Loopback::Connect(port));
                     }
                     if Server::local_address(ip) {
                         if self.listener != Listener::Listening || port != LISTEN_PORT {
                             break 'connect -111;
                         }
-                    } else if [crate::net::STREAM_PEER, crate::net::SECOND_STREAM_PEER].contains(&Some(ip)) {
+                    } else if [crate::ethernet_ipv4_udp::STREAM_PEER, crate::ethernet_ipv4_udp::SECOND_STREAM_PEER].contains(&Some(ip)) {
                         break 'connect -111;
-                    } else if crate::net::STREAM_PEER.is_some() {
+                    } else if crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
                         break 'connect -101;
                     }
                 }
@@ -1503,7 +1503,7 @@ impl<'a> Sockets<'a> {
                     i
                 } else { dial };
                 if let Some(grant) = route {
-                    use crate::mappings::channel::local_stream::ConnectError;
+                    use crate::shared_memory_mappings::guest_memory_layout::local_stream::ConnectError;
                     // A closing lane may stay busy until its server consumes EOF.
                     // Try every unreserved lane before waiting for that handoff.
                     let mut closing = None;
@@ -1593,12 +1593,12 @@ impl<'a> Sockets<'a> {
             }
             SETSOCKOPT => -92,
             GETDENTS64 => {
-                use crate::descriptors::DescriptorPool;
+                use crate::open_descriptions::DescriptorPool;
                 let pids: Option<[u32; PROCESS_TABLES]> = (self.files.directory_name(fd) == Some(b"/proc"))
                     .then(|| core::array::from_fn(|table| self.process_id(table)));
                 let mut aliases = packages.descriptor_numbers();
                 aliases.sort_unstable();
-                let end = crate::files::HIGH_FILE_FDS.end;
+                let end = crate::open_files::HIGH_FILE_FDS.end;
                 let descriptors = (0..end).chain(aliases.into_iter().filter(|&n| n >= end))
                     .map(|n| (n, self.descriptors[process].contains(n, listener_fd, &self.streams)
                         || self.events.descriptor_flag(n).is_some() || packages.cloexec(n).is_some()));
@@ -1616,11 +1616,11 @@ impl<'a> Sockets<'a> {
             FCNTL if matches!(b, 0 | 1030) && self.files.status_flags(fd).is_some() =>
                 self.files.duplicate(fd, c, b == 1030),
             DUP if self.files.status_flags(fd).is_some() => self.files.duplicate(fd, 0, false),
-            DUP | FCNTL if (!SSH || fd == 2) && !crate::mappings::channel::SQL_RECOVERY_TEST
+            DUP | FCNTL if (!SSH || fd == 2) && !crate::shared_memory_mappings::guest_memory_layout::SQL_RECOVERY_TEST
                 && (matches!(fd, 1 | 2) || (fd == 0 && !TLS_CLIENT && packages.lookup(fd).is_none() && pipe_inode.is_none() && self.files.status_flags(fd).is_none()))
                 && (nr == DUP || matches!(b, 0 | 1030)) => {
                 let minimum = if nr == DUP { 0 } else { c };
-                if minimum >= crate::events::FD_LIMIT { -22 }
+                if minimum >= crate::event_loop_descriptors::FD_LIMIT { -22 }
                 else if let Some(target) = self.descriptors[process].free_alias(minimum, &self.events, &self.files) {
                     *self.descriptors[process].alias_slot(target)? = Some(Slot { description: fd, cloexec: nr == FCNTL && b == 1030 });
                     target as i64
@@ -1708,7 +1708,7 @@ impl<'a> Sockets<'a> {
                 let mut lock = <[u8; FLOCK_BYTES]>::try_from(body).ok()?;
                 let ret = self.files.record_lock(fd, b == 5, &mut lock);
                 #[cfg(linux_diagnostic)]
-                if crate::mappings::channel::SQL_CONTENTION && self.slot == 2 && b == 6 && ret == -11 &&
+                if crate::shared_memory_mappings::guest_memory_layout::SQL_CONTENTION && self.slot == 2 && b == 6 && ret == -11 &&
                     self.writer_holds_lock {
                     self.files.select_process(3)?;
                     self.files.drop_process_files();
@@ -1723,7 +1723,7 @@ impl<'a> Sockets<'a> {
                 ret
             }
             FCNTL if event_fd => self.events.fcntl(fd, b, c),
-            FCNTL if b == 3 && (redirected_file || (crate::files::FILE_FD..crate::mappings::channel::PACKAGE_FD).contains(&fd) || crate::files::HIGH_FILE_FDS.contains(&fd)) =>
+            FCNTL if b == 3 && (redirected_file || (crate::open_files::FILE_FD..crate::shared_memory_mappings::guest_memory_layout::PACKAGE_FD).contains(&fd) || crate::open_files::HIGH_FILE_FDS.contains(&fd)) =>
                 self.files.status_flags(fd).map_or(-9, i64::from),
             FCNTL if matches!(b, 3 | 4) => {
                 let mode = if fd == listener_fd && !outbound && self.listener != Listener::Closed {
@@ -1806,7 +1806,7 @@ impl<'a> Sockets<'a> {
             UNLINKAT if c == 0x200 => {
                 let result = self.files.remove_directory(body, &self.events);
                 if result == 0 {
-                    use crate::mappings::channel::{worker_mailbox, worker_table};
+                    use crate::shared_memory_mappings::guest_memory_layout::{worker_mailbox, worker_table};
                     for worker in 0..self.worker_generations.len() {
                         if self.files.process_directory(worker_table(worker)).is_none() {
                             Link::socket_endpoint(worker_mailbox(worker)).own.publish_exec_cwd(b"");
@@ -1826,7 +1826,7 @@ impl<'a> Sockets<'a> {
                 let result = if nr == CHDIR { self.files.change_directory(body) }
                     else { self.files.change_directory_fd(fd) };
                 if result == 0 {
-                    use crate::mappings::channel::{worker_mailbox, worker_table};
+                    use crate::shared_memory_mappings::guest_memory_layout::{worker_mailbox, worker_table};
                     if let Some(worker) = (0..self.worker_generations.len()).find(|&w| worker_table(w) == process) {
                         Link::socket_endpoint(worker_mailbox(worker)).own.publish_exec_cwd(self.files.directory());
                     }
@@ -1846,7 +1846,7 @@ impl<'a> Sockets<'a> {
             },
             PWRITE if c == body.len() as u64 => {
                 #[cfg(linux_diagnostic)]
-                let interrupt = crate::mappings::channel::SQL_RECOVERY_TEST && self.slot == 3
+                let interrupt = crate::shared_memory_mappings::guest_memory_layout::SQL_RECOVERY_TEST && self.slot == 3
                     && self.files.journaled_overwrite(fd, b, body);
                 let result = self.files.pwrite(fd, b, body);
                 #[cfg(linux_diagnostic)]
@@ -1873,7 +1873,7 @@ impl<'a> Sockets<'a> {
                     if suffix == b"exe" {
                         use core::sync::atomic::Ordering::Acquire;
                         let worker = Self::exec_worker(&self.worker_generations, table)?;
-                        let page = Link::socket_endpoint(channel::worker_mailbox(worker)).socket_control();
+                        let page = Link::socket_endpoint(guest_memory_layout::worker_mailbox(worker)).socket_control();
                         let program = page.worker_program.load(Acquire);
                         if page.fork_generation.load(Acquire) != self.worker_generations[worker] { return None; }
                         return Some((self.files.program_path(program)?, false));
@@ -1916,11 +1916,11 @@ impl<'a> Sockets<'a> {
                 }
             }
             #[cfg(linux_diagnostic)]
-            OPENAT | NEWFSTATAT if crate::mappings::channel::SQL_CONTENTION && self.slot == 3 && body == b"/hold" => {
+            OPENAT | NEWFSTATAT if crate::shared_memory_mappings::guest_memory_layout::SQL_CONTENTION && self.slot == 3 && body == b"/hold" => {
                 // Withhold this reply so the writer stays alive holding its transaction.
                 self.writer_holds_lock = true;
                 #[cfg(not(test))]
-                Link::signal(crate::mappings::channel::CONTENTION_READER_SIGNAL);
+                Link::signal(crate::shared_memory_mappings::guest_memory_layout::CONTENTION_READER_SIGNAL);
                 self.call_len = 0;
                 return None;
             }
@@ -1932,11 +1932,11 @@ impl<'a> Sockets<'a> {
                     None => -2,
                 }
             }
-            OPENAT if channel::PEER_FORK && body.starts_with(b"/proc/") && body.ends_with(b"/cmdline") => {
+            OPENAT if guest_memory_layout::PEER_FORK && body.starts_with(b"/proc/") && body.ends_with(b"/cmdline") => {
                 let index = body.strip_prefix(b"/proc/").and_then(|p| p.strip_suffix(b"/cmdline"))
                     .and_then(|name| self.proc_table(process, name))
                     .and_then(|table| Self::exec_worker(&self.worker_generations, table).map(|_| self.process_id(table)))
-                    .and_then(channel::command_index);
+                    .and_then(guest_memory_layout::command_index);
                 match index {
                     None => -2,
                     Some(_) if c & !(SOCK_CLOEXEC | 0x8000) != 0 => -13,
@@ -1952,7 +1952,7 @@ impl<'a> Sockets<'a> {
             NEWFSTATAT => {
                 let pid = self.process_id(process);
                 let out = &mut self.reply[8..8 + STAT_BYTES];
-                use crate::descriptors::DescriptorPool;
+                use crate::open_descriptions::DescriptorPool;
                 // Follow numeric proc links through the caller's live fd table.
                 let target = body.strip_prefix(b"/proc/self/fd/")
                     .filter(|s| matches!(c, 0 | 0x100) && s.iter().all(u8::is_ascii_digit))
@@ -1965,31 +1965,31 @@ impl<'a> Sockets<'a> {
                 let ret = match packages.lookup(fd) {
                     None if target.is_some() && !native && !event && self.files.descriptor_flag(fd).is_none() => -2,
                     _ if target.is_some() && nofollow =>
-                        crate::files::Files::write_stat(out, 5, 0x10000 + fd, 0o120700, 0),
+                        crate::open_files::Files::write_stat(out, 5, 0x10000 + fd, 0o120700, 0),
                     // A task directory has one subdirectory per live thread.
                     _ if matches!(body, b"/proc/self/task" | b"/proc/self/task/") && matches!(c, 0 | 0x100) => {
-                        let status = crate::files::Files::write_stat(out, 5, pid as u64, 0o40555, 0);
+                        let status = crate::open_files::Files::write_stat(out, 5, pid as u64, 0o40555, 0);
                         out[16..24].copy_from_slice(&(2 + u64::from(b as u32)).to_ne_bytes());
                         status
                     }
                     Some((index, _)) if body.is_empty() && c == 0x1000 => {
-                        if index >= channel::CMDLINE_BASE { crate::files::Files::process_maps_stat(out) }
+                        if index >= guest_memory_layout::CMDLINE_BASE { crate::open_files::Files::process_maps_stat(out) }
                         else { self.files.package_stat(index as u64, out) }
                     }
                     Some(_) => -22,
                     None if target.is_some() && event => match self.events.kind(fd) {
-                        EventKind::Pipe(inode) => crate::files::Files::pipe_stat(inode, out),
-                        EventKind::Local => crate::files::Files::write_stat(out, 5, fd, 0o140600, 0),
-                        EventKind::Other => crate::files::Files::write_stat(out, 5, fd, 0o600, 0),
+                        EventKind::Pipe(inode) => crate::open_files::Files::pipe_stat(inode, out),
+                        EventKind::Local => crate::open_files::Files::write_stat(out, 5, fd, 0o140600, 0),
+                        EventKind::Other => crate::open_files::Files::write_stat(out, 5, fd, 0o600, 0),
                     },
                     None if target.is_some() && native && fd >= 3 => {
                         let socket = fd == listener_fd || table.stream(&self.streams, fd).is_some();
-                        crate::files::Files::write_stat(out, 5, fd, if socket { 0o140600 } else { 0o10600 }, 0)
+                        crate::open_files::Files::write_stat(out, 5, fd, if socket { 0o140600 } else { 0o10600 }, 0)
                     }
-                    None if body.is_empty() && c == 0x1000 && ((crate::events::BASE..crate::events::FD_LIMIT).contains(&fd) || pipe_inode.is_some()) =>
-                        pipe_inode.map_or(-9, |inode| crate::files::Files::pipe_stat(inode, out)),
+                    None if body.is_empty() && c == 0x1000 && ((crate::event_loop_descriptors::BASE..crate::event_loop_descriptors::FD_LIMIT).contains(&fd) || pipe_inode.is_some()) =>
+                        pipe_inode.map_or(-9, |inode| crate::open_files::Files::pipe_stat(inode, out)),
                     None if pipe.is_some() && c == 0 =>
-                        crate::files::Files::pipe_stat(self.events.pipe_inode(pipe?)?, out),
+                        crate::open_files::Files::pipe_stat(self.events.pipe_inode(pipe?)?, out),
                     None => self.files.stat(fd, body, c, out),
                 };
                 if ret == 0 {
@@ -2059,8 +2059,8 @@ impl<'a> Sockets<'a> {
             SOCKET if matches!(self.listener, Listener::Listening | Listener::Dialing) => {
                 let slot = if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() {
                     self.stream_number_free(DIAL_SLOT).then_some(DIAL_SLOT)
-                } else if crate::events::PRIVATE_INET || crate::net::LOOPBACK_CLIENT
-                    || crate::net::SECOND_STREAM_PEER.is_some() {
+                } else if crate::event_loop_descriptors::PRIVATE_INET || crate::ethernet_ipv4_udp::LOOPBACK_CLIENT
+                    || crate::ethernet_ipv4_udp::SECOND_STREAM_PEER.is_some() {
                     self.spare_dial()
                 } else { None };
                 if let Some(slot) = slot {
@@ -2092,24 +2092,24 @@ impl<'a> Sockets<'a> {
                 self.descriptors[process].listener = Some(b & SOCK_CLOEXEC != 0);
                 listener_fd as i64
             }
-            BIND if crate::events::PRIVATE_INET && c == 16 && body.len() == 16
+            BIND if crate::event_loop_descriptors::PRIVATE_INET && c == 16 && body.len() == 16
                 && ((fd == listener_fd && self.listener == Listener::Created)
                     || ((fd == DIAL_FD || extra) && self.streams[dial].client == Some(0)))
-                && body[..2] == [2, 0] && body[4..8] == crate::net::LOOPBACK
+                && body[..2] == [2, 0] && body[4..8] == crate::ethernet_ipv4_udp::LOOPBACK
                 && body[2..4] != LISTEN_PORT.to_be_bytes() => {
                 let port = u16::from_be_bytes([body[2], body[3]]);
-                self.loopback_socket(process, fd, crate::events::Loopback::Bind(port))
+                self.loopback_socket(process, fd, crate::event_loop_descriptors::Loopback::Bind(port))
             }
             BIND | LISTEN | ACCEPT if fd != listener_fd || self.listener == Listener::Closed => -9,
             BIND if self.listener != Listener::Created || c != 16 || body.len() != 16 => -22,
             BIND if body[..2] != [2, 0] || body[2..4] != LISTEN_PORT.to_be_bytes()
-                || !(body[4..8] == [0; 4] || !crate::net::LOOPBACK_SERVER && body[4..8] == crate::net::ADDRESS
-                    || crate::net::SHARED_LOOPBACK && body[4..8] == crate::net::LOOPBACK) =>
+                || !(body[4..8] == [0; 4] || !crate::ethernet_ipv4_udp::LOOPBACK_SERVER && body[4..8] == crate::ethernet_ipv4_udp::ADDRESS
+                    || crate::ethernet_ipv4_udp::SHARED_LOOPBACK && body[4..8] == crate::ethernet_ipv4_udp::LOOPBACK) =>
             {
                 -99
             }
             BIND => {
-                self.bound_loopback = body[4..8] == crate::net::LOOPBACK;
+                self.bound_loopback = body[4..8] == crate::ethernet_ipv4_udp::LOOPBACK;
                 self.listener = Listener::Bound;
                 0
             }
@@ -2118,10 +2118,10 @@ impl<'a> Sockets<'a> {
                 #[cfg(not(test))]
                 let first = self.listener == Listener::Bound;
                 self.listener = Listener::Listening;
-                if crate::net::STREAM_PEER.is_some() && !crate::net::LOOPBACK_CLIENT { INBOUND.set_listening(true); }
+                if crate::ethernet_ipv4_udp::STREAM_PEER.is_some() && !crate::ethernet_ipv4_udp::LOOPBACK_CLIENT { INBOUND.set_listening(true); }
                 #[cfg(not(test))]
-                if first && process == 0 && crate::mappings::channel::EXEC_AFTER_LISTEN {
-                    Link::signal(crate::mappings::channel::LISTENER_READY_SIGNAL);
+                if first && process == 0 && crate::shared_memory_mappings::guest_memory_layout::EXEC_AFTER_LISTEN {
+                    Link::signal(crate::shared_memory_mappings::guest_memory_layout::LISTENER_READY_SIGNAL);
                 }
                 0
             }
@@ -2166,13 +2166,13 @@ impl<'a> Sockets<'a> {
             GETSOCKNAME if fd == listener_fd && self.listener != Listener::Closed => {
                 copied = SOCKADDR_BYTES;
                 self.reply[8..8 + copied].copy_from_slice(&self.streams[0].tcp.address(false));
-                if self.bound_loopback { self.reply[12..16].copy_from_slice(&crate::net::LOOPBACK); }
+                if self.bound_loopback { self.reply[12..16].copy_from_slice(&crate::ethernet_ipv4_udp::LOOPBACK); }
                 0
             }
             READ | WRITE if matches!(state, Native::Connecting(_)) => -11,
             READ | WRITE if matches!(state, Native::Refused) => -111,
             READ | WRITE if native && (nr == READ || c == body.len() as u64) => {
-                use crate::mappings::channel::local_stream::StreamError;
+                use crate::shared_memory_mappings::guest_memory_layout::local_stream::StreamError;
                 let stream = grant?.stream();
                 let socket = &mut self.streams[index];
                 let result = if nr == READ {
@@ -2375,7 +2375,7 @@ fn resource_limit(pid: u64, resource: u64, want_old: u64, new: &[u8]) -> Result<
         // No separate RLIMIT_DATA ceiling. The monitor enforces the memory grant.
         DATA => [u64::MAX; 2],
         STACK => [512 * 1024, u64::MAX],
-        NOFILE => [crate::files::HIGH_FILE_FDS.end; 2],
+        NOFILE => [crate::open_files::HIGH_FILE_FDS.end; 2],
         _ => return Err(-38),
     };
     if !new.is_empty() {
@@ -2406,7 +2406,7 @@ fn positive_decimal(name: &[u8]) -> Option<u32> {
 }
 
 fn process_maps_open(pid: u32, dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
-    use crate::mappings::channel::{PREFORK, PROC_MAPS_INDEX};
+    use crate::shared_memory_mappings::guest_memory_layout::{PREFORK, PROC_MAPS_INDEX};
     if !PREFORK || pid == 0 || dir as i32 != -100 { return None; }
     if path != b"/proc/self/maps" {
         let name = path.strip_prefix(b"/proc/")?.strip_suffix(b"/maps")?;
@@ -2419,7 +2419,7 @@ fn process_maps_open(pid: u32, dir: u64, path: &[u8], flags: u64) -> Option<Resu
 
 #[test]
 fn prefork_maps_descriptors_are_read_only_and_scoped_to_the_caller() {
-    use crate::mappings::channel::{PREFORK, PROC_MAPS_INDEX};
+    use crate::shared_memory_mappings::guest_memory_layout::{PREFORK, PROC_MAPS_INDEX};
     let cwd = -100i64 as u64;
     for (process, own, peer) in [(1, b"/proc/1/maps".as_slice(), b"/proc/2/maps".as_slice()),
         (2, b"/proc/2/maps", b"/proc/1/maps"), (4, b"/proc/4/maps", b"/proc/1/maps"),

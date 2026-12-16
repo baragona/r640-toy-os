@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-use crate::mappings::{
-    channel::{TOKEN_BYTES, WEB_LIMIT},
+use crate::shared_memory_mappings::{
+    guest_memory_layout::{TOKEN_BYTES, WEB_LIMIT},
     Link,
 };
 
@@ -71,7 +71,7 @@ pub fn run() -> ! {
                 }
             }
         } else {
-            crate::mappings::park_until_request();
+            crate::shared_memory_mappings::park_until_request();
         }
     }
 }

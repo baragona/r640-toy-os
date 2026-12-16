@@ -94,7 +94,7 @@ mod config {
     use super::*;
     // CF8 is a shared selector. Hold the lock across each transaction, including
     // the complete probe and restore while memory decoding is disabled.
-    static PORTS: crate::monitor::lock::Lock<Ports> = crate::monitor::lock::Lock::new(Ports);
+    static PORTS: crate::monitor::monitor_lock::Lock<Ports> = crate::monitor::monitor_lock::Lock::new(Ports);
     struct Ports;
     enum ConfigWrite {
         ProbeBar0,
@@ -277,15 +277,15 @@ pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -
         .vendor_table;
     // SAFETY: this boot invocation owns the live map and the RSDP came from its system table.
     let root = unsafe { super::acpi::firmware(rsdp as u64, map, stride) }?;
-    if crate::smp::enabled() {
+    if crate::start_application_processors::enabled() {
         let madt = root.table(b"APIC")?;
-        crate::smp::choose(madt)?;
+        crate::start_application_processors::choose(madt)?;
     }
     let Some(nic) = (0..8192)
         .map(|slot| slot << 3)
         .find(|bdf| pci(*bdf, 0) == 0x15218086) else {
         // An offline deployment has no NIC guest or device grant.
-        return super::channel::PRIVATE_ETHERNET.then_some(());
+        return super::guest_memory_layout::PRIVATE_ETHERNET.then_some(());
     };
     let dmar = root.table(b"DMAR")?;
     let mcfg = root.table(b"MCFG")?;

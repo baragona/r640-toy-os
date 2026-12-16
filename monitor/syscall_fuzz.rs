@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 use super::{
-    channel::{Direction, Endpoint, Received, Role},
-    linux_syscalls::Process,
-    memory::{self, Ept, Ram, PAGE, STACK_TOP},
+    guest_memory_layout::{Direction, Endpoint, Received, Role},
+    forwarded_linux_syscalls::Process,
+    guest_memory::{self, Ept, Ram, PAGE, STACK_TOP},
     service_request_encoding::{HEADER, LIMIT},
-    threads::Threads,
+    worker_threads::Threads,
     vmx::Registers,
 };
 
@@ -25,7 +25,7 @@ impl Generator {
             0 => self.next(),
             1 => size[self.next() as usize % size.len()],
             2 => (STACK_TOP as u64).wrapping_sub(self.next() % 65),
-            _ => [0, memory::GDT as u64, u64::MAX, (STACK_TOP - PAGE) as u64]
+            _ => [0, guest_memory::GDT as u64, u64::MAX, (STACK_TOP - PAGE) as u64]
                 [self.next() as usize % 4],
         }
     }
@@ -33,17 +33,17 @@ impl Generator {
 
 #[test]
 fn generated_linux_syscalls_preserve_private_memory_and_bound_ipc() {
-    static HIGH: memory::LinuxPages = memory::LinuxPages::new();
+    static HIGH: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
     let mut ept = Ept::new();
     ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM)
         .unwrap();
     let mut protected = [0; 32];
-    assert!(RAM.read(memory::GDT, &mut protected));
-    assert!(!RAM.user_range(memory::GDT, protected.len(), true));
+    assert!(RAM.read(guest_memory::GDT, &mut protected));
+    assert!(!RAM.user_range(guest_memory::GDT, protected.len(), true));
 
     // Other parallel host tests use mailbox slots 0, 2 and 3.
-    let endpoint = memory::socket_endpoint(1).unwrap();
+    let endpoint = guest_memory::socket_endpoint(1).unwrap();
     let kernel = Endpoint {
         outbound: Direction::SocketReturn,
         own: endpoint.peer,
@@ -143,7 +143,7 @@ fn generated_linux_syscalls_preserve_private_memory_and_bound_ipc() {
             }
             ept.check_isolation(&RAM, Role::Linux);
             let mut after = [0; 32];
-            assert!(RAM.read(memory::GDT, &mut after));
+            assert!(RAM.read(guest_memory::GDT, &mut after));
             assert_eq!(after, protected, "{context:?}");
         }
     }

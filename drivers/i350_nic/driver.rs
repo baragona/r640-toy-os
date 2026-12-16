@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-use crate::dma::{RECEIVED, RX, SENDING, TX};
+use crate::dma_descriptors::{RECEIVED, RX, SENDING, TX};
 // The boot CPU exclusively controls function zero. Descriptors and buffers have
 // identity DMA addresses; the NIC and CPU exchange ownership at the queue tails.
 
@@ -11,11 +11,11 @@ use core::{
 
 #[path = "../../monitor/nic_driver_calls.rs"]
 #[allow(dead_code)]
-mod abi;
-pub(crate) use abi::SLOTS;
-use abi::{RX_TAIL, TX_TAIL};
+mod nic_driver_calls;
+pub(crate) use nic_driver_calls::SLOTS;
+use nic_driver_calls::{RX_TAIL, TX_TAIL};
 fn call(op: u32) -> u64 {
-    let r = core::arch::x86_64::__cpuid_count(abi::LEAF, op);
+    let r = core::arch::x86_64::__cpuid_count(nic_driver_calls::LEAF, op);
     u64::from(r.eax) | (u64::from(r.edx) << 32)
 }
 const RX_END_OF_PACKET: u32 = 1 << 1;
@@ -26,7 +26,7 @@ const DONE: u32 = 1;
 pub(super) fn run() -> ! {
     // DMA storage contains only atomic integers. Never lend device-owned memory
     // to the packet parser. Stage each completed frame in ordinary CPU-owned RAM.
-    let mut link = crate::mappings::Link::first();
+    let mut link = crate::shared_memory_mappings::Link::first();
     let mut scratch = [0u8; BUFFER + 6];
 
     for slot in 0..SLOTS {
@@ -37,7 +37,7 @@ pub(super) fn run() -> ! {
         TX.0[slot].upper.store(DONE, Relaxed);
     }
     fence(Ordering::SeqCst);
-    let mac = call(abi::START).to_le_bytes();
+    let mac = call(nic_driver_calls::START).to_le_bytes();
     scratch[..6].copy_from_slice(&mac[..6]);
     let (mut ri, mut ti) = (0, 0);
     loop {

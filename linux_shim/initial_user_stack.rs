@@ -5,20 +5,20 @@ mod workload {
     include!(env!("WORKLOAD_FILES"));
 }
 
-const STRING_BYTES: usize = super::boot::LAUNCH_BYTES - super::boot::STRING_OFFSET;
+const STRING_BYTES: usize = super::launch_packet_limits::LAUNCH_BYTES - super::launch_packet_limits::STRING_OFFSET;
 
 /// The initial userspace stack pages, laid out before entering CPL3.
 #[repr(C)]
 pub struct InitialStack {
-    header: [u64; super::stack::STACK_WORDS],
-    seed: [u64; super::boot::SEED_WORDS],
+    header: [u64; super::argv_environment_staging::STACK_WORDS],
+    seed: [u64; super::launch_packet_limits::SEED_WORDS],
     strings: [u8; STRING_BYTES],
 }
-const _: () = assert!(core::mem::size_of::<InitialStack>() == super::boot::LAUNCH_BYTES);
-const _: () = assert!(core::mem::offset_of!(InitialStack, strings) == super::boot::STRING_OFFSET);
+const _: () = assert!(core::mem::size_of::<InitialStack>() == super::launch_packet_limits::LAUNCH_BYTES);
+const _: () = assert!(core::mem::offset_of!(InitialStack, strings) == super::launch_packet_limits::STRING_OFFSET);
 
 impl InitialStack {
-    pub fn initialize(&mut self, boot: &super::boot::Boot) -> Option<()> {
+    pub fn initialize(&mut self, boot: &super::launch_packet_limits::Boot) -> Option<()> {
         let strings = self.strings.as_ptr() as usize;
         let random = self.seed.as_ptr() as u64;
         prepare(boot, strings, random, &mut self.strings, &mut self.header)?;
@@ -28,17 +28,17 @@ impl InitialStack {
 }
 
 pub fn prepare(
-    boot: &super::boot::Boot,
+    boot: &super::launch_packet_limits::Boot,
     strings_base: usize,
     random: u64,
     strings: &mut [u8],
-    header: &mut [u64; super::stack::STACK_WORDS],
+    header: &mut [u64; super::argv_environment_staging::STACK_WORDS],
 ) -> Option<()> {
     // The shim chooses argv and envp for the supplied executable variant.
-    use super::boot::{MAIN, SHELL, SQL_RECOVERY, SQL_WRITER};
+    use super::launch_packet_limits::{MAIN, SHELL, SQL_RECOVERY, SQL_WRITER};
     let role = boot.variant;
-    if role == super::boot::EXEC {
-        return super::stack::initialize(header, boot.aux_image()?, random, boot.exec_counts, boot.exec_filename);
+    if role == super::launch_packet_limits::EXEC {
+        return super::argv_environment_staging::initialize(header, boot.aux_image()?, random, boot.exec_counts, boot.exec_filename);
     }
     let args: &[&[u8]] = if role == MAIN && !workload::ARGS.is_empty() {
         workload::ARGS
@@ -168,7 +168,7 @@ pub fn prepare(
             .checked_add(start)
             .map(|p| p as u64)
     };
-    let pointers = &mut header[..super::boot::EXEC_POINTERS];
+    let pointers = &mut header[..super::launch_packet_limits::EXEC_POINTERS];
     let mut envc = 0;
     for (i, arg) in args.iter().enumerate() {
         *pointers.get_mut(i)? = copy(arg)?;
@@ -181,15 +181,15 @@ pub fn prepare(
         envc += 1;
     }
     let filename = pointers[0];
-    super::stack::initialize(header, boot.aux_image()?, random, [args.len() as u64, envc], filename)
+    super::argv_environment_staging::initialize(header, boot.aux_image()?, random, [args.len() as u64, envc], filename)
 }
 
 #[cfg(test)]
 #[test]
 fn auxiliary_vector_points_to_this_process_entropy() {
-    let mut stack = InitialStack { header: [0; super::stack::STACK_WORDS], seed: [0; 2],
+    let mut stack = InitialStack { header: [0; super::argv_environment_staging::STACK_WORDS], seed: [0; 2],
         strings: [0; STRING_BYTES] };
-    let mut boot = super::boot::Boot { entropy: [0x1234, 0x5678], ..Default::default() };
+    let mut boot = super::launch_packet_limits::Boot { entropy: [0x1234, 0x5678], ..Default::default() };
     boot.header.0.copy_from_slice(&include_bytes!(env!("LINUX_HTTPD"))[..64]);
     stack.initialize(&boot).unwrap();
     let argc = stack.header[0] as usize;

@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-use crate::mappings::{
-    channel::{FRAME_CAPACITY, MAC_BYTES, PREFIX_BYTES, PREFIX_START, REQUEST_BYTES, TOKEN_BYTES},
+use crate::shared_memory_mappings::{
+    guest_memory_layout::{FRAME_CAPACITY, MAC_BYTES, PREFIX_BYTES, PREFIX_START, REQUEST_BYTES, TOKEN_BYTES},
     Link,
 };
 
-// Fixed Ethernet, IPv4 and UDP headers, as validated by net::reply.
+// Fixed Ethernet, IPv4 and UDP headers, as validated by ethernet_ipv4_udp::reply.
 // This grant covers the workload socket service. The kernel's diagnostic
 // endpoint and the independent demo web service have their own paths.
 const WORKLOAD_LAN: bool = match option_env!("WORKLOAD_NETWORK") {
@@ -21,7 +21,7 @@ const UDP_DATA: usize = 14 + 20 + 8;
 
 #[cfg(linux_diagnostic)]
 fn report(payload: &mut [u8]) -> bool {
-    use crate::mappings::channel;
+    use crate::shared_memory_mappings::guest_memory_layout;
 
     // Each request doubles as the output buffer. Its full length selects
     // the wire format, while the prefix identifies the report.
@@ -34,28 +34,28 @@ fn report(payload: &mut [u8]) -> bool {
         (b"vm-quies", 8, 192),
         (b"linux-mappings", 128, 200),
         (b"linux-allocation", 32, 328),
-        (b"run-time", 8, channel::REPORT_RUNTIME),
-        (b"vm-count", 8, channel::REPORT_VCPUS),
-        (b"jit-counts-v1", 32, channel::REPORT_JIT),
-        (b"scheduler-v1", 32, channel::REPORT_SCHEDULER),
-        (b"process-calls", 256, channel::REPORT_PROCESS),
-        (b"unsupported-calls", 128, channel::REPORT_UNSUPPORTED),
-        (b"worker-slots", channel::WORKER_VMS * channel::WORKER_REPORT_SIZE, channel::REPORT_WORKERS),
-        (b"process-exits", 128, channel::REPORT_EXITS),
-        (b"core-calls", channel::CORE_CALL_BYTES, channel::REPORT_CORE_CALLS),
+        (b"run-time", 8, guest_memory_layout::REPORT_RUNTIME),
+        (b"vm-count", 8, guest_memory_layout::REPORT_VCPUS),
+        (b"jit-counts-v1", 32, guest_memory_layout::REPORT_JIT),
+        (b"scheduler-v1", 32, guest_memory_layout::REPORT_SCHEDULER),
+        (b"process-calls", 256, guest_memory_layout::REPORT_PROCESS),
+        (b"unsupported-calls", 128, guest_memory_layout::REPORT_UNSUPPORTED),
+        (b"worker-slots", guest_memory_layout::WORKER_VMS * guest_memory_layout::WORKER_REPORT_SIZE, guest_memory_layout::REPORT_WORKERS),
+        (b"process-exits", 128, guest_memory_layout::REPORT_EXITS),
+        (b"core-calls", guest_memory_layout::CORE_CALL_BYTES, guest_memory_layout::REPORT_CORE_CALLS),
     ];
     let indexed = [
-        (b"worker-calls", channel::WORKER_CALL_BYTES, channel::REPORT_WORKER_CALLS),
-        (b"worker-alloc", channel::ALLOCATION_FAILURE_BYTES, channel::REPORT_ALLOCATION_FAILURES),
+        (b"worker-calls", guest_memory_layout::WORKER_CALL_BYTES, guest_memory_layout::REPORT_WORKER_CALLS),
+        (b"worker-alloc", guest_memory_layout::ALLOCATION_FAILURE_BYTES, guest_memory_layout::REPORT_ALLOCATION_FAILURES),
     ];
     let start = REPORTS.iter().find_map(|&(name, len, start)| {
         (payload.len() == len && payload.starts_with(name)).then_some(start)
     }).or_else(|| indexed.iter().find_map(|&(name, len, start)| {
         let worker = usize::from(*payload.get(name.len())?);
-        (payload.len() == len && payload.starts_with(name) && worker < channel::WORKER_VMS)
+        (payload.len() == len && payload.starts_with(name) && worker < guest_memory_layout::WORKER_VMS)
             .then(|| start + worker * len)
     }));
-    let Some(bytes) = start.and_then(|s| crate::mappings::LINUX_REPORT.get(s..s + payload.len())) else { return false; };
+    let Some(bytes) = start.and_then(|s| crate::shared_memory_mappings::LINUX_REPORT.get(s..s + payload.len())) else { return false; };
     for (dst, byte) in payload.iter_mut().zip(bytes) {
         *dst = byte.load(core::sync::atomic::Ordering::Relaxed);
     }
@@ -65,7 +65,7 @@ fn report(payload: &mut [u8]) -> bool {
 // Private pairs carry raw Ethernet frames. Backpressure on the peer's page
 // retains the frame until acknowledged, without needing a host-side queue.
 fn run_private(sockets: &mut crate::sockets::Sockets<'_>) -> ! {
-    let ip = crate::net::ADDRESS;
+    let ip = crate::ethernet_ipv4_udp::ADDRESS;
     let mac = [2, 0, ip[0], ip[1], ip[2], ip[3]];
     sockets.set_interface_mac(mac);
     let mut port = Link::first();
@@ -76,7 +76,7 @@ fn run_private(sockets: &mut crate::sockets::Sockets<'_>) -> ! {
             pending = sockets.receive(frame, &mac, &mut out).unwrap_or_else(|| {
                 if frame.get(12..14) != Some(&[8, 6]) { return 0; }
                 out[..frame.len()].copy_from_slice(frame);
-                crate::net::reply(&mut out[..frame.len()], &mac, &mut false).unwrap_or(0)
+                crate::ethernet_ipv4_udp::reply(&mut out[..frame.len()], &mac, &mut false).unwrap_or(0)
             });
         }
         if pending == 0 { pending = sockets.poll(&mut out).unwrap_or(0); }
@@ -86,7 +86,7 @@ fn run_private(sockets: &mut crate::sockets::Sockets<'_>) -> ! {
 
 pub fn run() -> ! {
     use crate::sockets::SocketBuffers;
-    if crate::mappings::channel::STACK_SOCKET_BUFFERS {
+    if crate::shared_memory_mappings::guest_memory_layout::STACK_SOCKET_BUFFERS {
         serve(&SocketBuffers::new())
     } else {
         static BUFFERS: SocketBuffers = SocketBuffers::new();
@@ -97,7 +97,7 @@ pub fn run() -> ! {
 fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
     let mut tcp = crate::tcp::Server::new(80);
     let mut sockets = crate::sockets::Sockets::new(buffers);
-    if crate::net::STREAM_PEER.is_some() {
+    if crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
         let mut frame = [0; FRAME_CAPACITY];
         loop { sockets.poll(&mut frame); core::hint::spin_loop(); }
     }
@@ -124,7 +124,7 @@ fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
                 }
                 frame[..data.len()].copy_from_slice(data);
                 let mut udp = false;
-                if let Some(n) = crate::net::reply(&mut frame[..data.len()], mac, &mut udp) {
+                if let Some(n) = crate::ethernet_ipv4_udp::reply(&mut frame[..data.len()], mac, &mut udp) {
                     if udp && n >= UDP_DATA + PREFIX_BYTES {
                         #[cfg(linux_diagnostic)]
                         if report(&mut frame[UDP_DATA..n]) || sockets.console(&mut frame[UDP_DATA..n]) {
@@ -134,7 +134,7 @@ fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
                         #[cfg(app_fault_test)]
                         if &frame[UDP_DATA..n] == b"stat" {
                             frame[UDP_DATA..n].copy_from_slice(
-                                if crate::mappings::confirmed_ept_fault() {
+                                if crate::shared_memory_mappings::confirmed_ept_fault() {
                                     b"deny"
                                 } else {
                                     b"none"

@@ -275,4 +275,4 @@ mod tests {
 
 #[cfg(all(test, not(loom)))]
 #[path = "lane_fuzz.rs"]
-mod fuzz;
+mod lane_fuzz;

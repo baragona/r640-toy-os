@@ -437,8 +437,8 @@ fn local_dispatch_matches_monitor_routing() {
 }
 
 #[path = "../ipc/unprivileged_identity.rs"]
-mod identity;
-pub use identity::USER_ID;
+mod unprivileged_identity;
+pub use unprivileged_identity::USER_ID;
 #[cfg(test)]
 fn handles_syscall(nr: u64) -> bool {
     syscall_table::route(nr) == syscall_table::Route::Shim
@@ -754,7 +754,7 @@ pub mod syscall_table;
 pub mod iovecs;
 
 #[path = "socket_control_messages.rs"]
-pub mod ancillary;
+pub mod socket_control_messages;
 
 // Both poll and epoll_wait take a signed millisecond timeout.
 pub fn poll_deadline(timeout: i32, now: impl FnOnce() -> u64) -> u64 {

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 
-use crate::mappings::channel::PackageTable;
-use crate::{events::Events, files::Files};
+use crate::shared_memory_mappings::guest_memory_layout::PackageTable;
+use crate::{event_loop_descriptors::Events, open_files::Files};
 use super::{Stream, SOCK_CLOEXEC, CONSOLE_ALIAS_BASE};
-use crate::descriptors::{Close, DescriptorPool, Slot};
-const ALIASES: usize = (crate::files::FILE_FD - CONSOLE_ALIAS_BASE) as usize;
+use crate::open_descriptions::{Close, DescriptorPool, Slot};
+const ALIASES: usize = (crate::open_files::FILE_FD - CONSOLE_ALIAS_BASE) as usize;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Backing { Console, Event, Package, File }
@@ -50,7 +50,7 @@ impl DescriptorTable {
     pub(super) fn free_alias(&self, minimum: u64, events: &Events<'_>, files: &Files) -> Option<u64> {
         self.console_aliases.iter().enumerate().find_map(|(i, slot)| {
             let fd = CONSOLE_ALIAS_BASE + i as u64;
-            (fd >= minimum && slot.is_none() && events.kind(fd) == crate::events::EventKind::Other && files.status_flags(fd).is_none()).then_some(fd)
+            (fd >= minimum && slot.is_none() && events.kind(fd) == crate::event_loop_descriptors::EventKind::Other && files.status_flags(fd).is_none()).then_some(fd)
         })
     }
 

@@ -4,8 +4,8 @@ const MAP_FIXED: u64 = 0x10;
 // Linux ignores this historical loader flag on both private file and anonymous maps.
 pub(super) const MAP_DENYWRITE: u64 = 0x800;
 use super::{
-    channel::Received,
-    memory::{MailboxBank, Ram, PRIMARY_MAILBOXES},
+    guest_memory_layout::Received,
+    guest_memory::{MailboxBank, Ram, PRIMARY_MAILBOXES},
     service_request_encoding::*,
     vmx,
 };
@@ -21,32 +21,32 @@ pub fn getcpu(ram: &Ram, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64 {
     0
 }
 
-use super::shim_syscalls::ancillary::{self, CONTROL_BYTES, RIGHTS_BYTES};
-const _: () = assert!(ancillary::RIGHTS_LIMIT == super::channel::RIGHTS_LIMIT);
+use super::shim_local_syscalls::socket_control_messages::{self, CONTROL_BYTES, RIGHTS_BYTES};
+const _: () = assert!(socket_control_messages::RIGHTS_LIMIT == super::guest_memory_layout::RIGHTS_LIMIT);
 
 fn send_rights(ram: &Ram, src: usize, len: u64, rights: &mut [u8; RIGHTS_BYTES]) -> Result<usize, i32> {
-    ancillary::send_rights(|addr, bytes| ram.copy_in(addr, bytes), src, len, rights)
+    socket_control_messages::send_rights(|addr, bytes| ram.copy_in(addr, bytes), src, len, rights)
 }
 
 fn receive_control(ram: &Ram, control: (usize, usize), trailer: &[u8]) -> Option<(u64, u32)> {
-    ancillary::receive_control(|addr, bytes| ram.copy_out(addr, bytes), control, trailer)
+    socket_control_messages::receive_control(|addr, bytes| ram.copy_out(addr, bytes), control, trailer)
 }
 
 pub(super) fn read_time_pair(ram: &Ram, ptr: usize) -> Result<(u64, u64), i32> {
-    super::shim_syscalls::read_time_pair(ptr, |addr, bytes| ram.copy_in(addr, bytes))
+    super::shim_local_syscalls::read_time_pair(ptr, |addr, bytes| ram.copy_in(addr, bytes))
 }
 
 fn wait_deadline(ram: &Ram, ptr: usize, units_per_second: u64) -> Result<u64, i32> {
     if ptr == 0 { return Ok(u64::MAX); }
     let (seconds, fraction) = read_time_pair(ram, ptr)?;
-    let duration = super::shim_syscalls::timeout_ms(seconds, fraction, units_per_second).ok_or(22)?;
+    let duration = super::shim_local_syscalls::timeout_ms(seconds, fraction, units_per_second).ok_or(22)?;
     Ok(now_ms().saturating_add(duration))
 }
 
 // Return the length including the terminator so two pathnames can be packed
 // back to back. Stop at NUL before inspecting the next guest address.
 pub(super) fn copy_cstr(ram: &Ram, start: usize, out: &mut [u8]) -> Result<usize, i32> {
-    use super::memory::PAGE;
+    use super::guest_memory::PAGE;
     let mut copied = 0;
     while copied < out.len() {
         let addr = start.checked_add(copied).ok_or(14)?;
@@ -65,7 +65,7 @@ pub(super) fn copy_cstr(ram: &Ram, start: usize, out: &mut [u8]) -> Result<usize
     Err(36)
 }
 
-use super::shim_syscalls::syscall_table;
+use super::shim_local_syscalls::syscall_table;
 pub use syscall_table::{exit_route, route, Route, SCHED_GETPARAM, SCHED_GETSCHEDULER, SCHED_GETAFFINITY, GETCPU};
 use syscall_table::{syscall_spec, canonical_call, WRITEV, PREADV, PWRITEV, PREADV2, PWRITEV2, PPOLL};
 
@@ -73,23 +73,23 @@ pub(super) fn task_call(ram: &Ram, g: &[u64; 15]) -> Result<(u64, [u64; 6]), i32
     syscall_table::task_call(g, |addr, dst| ram.copy_in(addr, dst))
 }
 
-// File-backed mappings have already gone through package::syscall.
+// File-backed mappings have already gone through workload_package::syscall.
 fn anonymous_mapping(ram: &Ram, addr: usize, len: usize, prot: u64, flags: u64) -> Result<usize, i32> {
     const PRIVATE_ANON: u64 = 0x22;
     const SHARED_ANON: u64 = 0x21;
     const MAP_NORESERVE: u64 = 0x4000;
     const MAP_STACK: u64 = 0x20000;
     // One page-table leaf bank. Smaller failed calls keep synchronous ENOMEM.
-    const LARGE_BUFFER: usize = super::memory::PAGE * 512;
+    const LARGE_BUFFER: usize = super::guest_memory::PAGE * 512;
     if flags == SHARED_ANON { return ram.map_shared(len, prot); }
     if flags & !(MAP_NORESERVE | MAP_STACK | MAP_FIXED | MAP_DENYWRITE) != PRIVATE_ANON {
         return Err(22);
     }
     // V8 reserves its sparse code range separately from the heap.
-    if super::memory::NODE && prot == 0 && flags == (PRIVATE_ANON | MAP_NORESERVE) && len >= 512 << 20 {
+    if super::guest_memory::NODE && prot == 0 && flags == (PRIVATE_ANON | MAP_NORESERVE) && len >= 512 << 20 {
         return ram.reserve_code_range(len);
     }
-    if addr == 0 && len == super::memory::PAGE && prot == 7 && flags == PRIVATE_ANON {
+    if addr == 0 && len == super::guest_memory::PAGE && prot == 7 && flags == PRIVATE_ANON {
         return ram.stage_callback();
     }
     if !matches!(prot, 0 | 1 | 3) { return Err(22); }
@@ -263,7 +263,7 @@ pub struct Process {
     pending: Option<Reply>,
 }
 fn now_ms() -> u64 {
-    crate::ticks::clock(1).map_or(0, |(s, n)| s * 1000 + n / 1_000_000)
+    crate::tsc_ticks::clock(1).map_or(0, |(s, n)| s * 1000 + n / 1_000_000)
 }
 impl Process {
     pub const fn new(slot: usize) -> Self {
@@ -282,7 +282,7 @@ impl Process {
     }
     pub fn select_file_table(&mut self, table: usize) -> Option<()> {
         let mailbox = self.mailboxes.socket_endpoint(self.slot)?;
-        if table >= super::channel::PROCESS_TABLES { return None; }
+        if table >= super::guest_memory_layout::PROCESS_TABLES { return None; }
         if self.pending.is_some() { return None; }
         self.file_table = table;
         mailbox.socket_control().file_table.store(table as u8, core::sync::atomic::Ordering::Release);
@@ -594,7 +594,7 @@ impl Process {
         };
         let (nr, a, b, c, option) = canonical_call(gpr, op, layout);
         let packages = &self.mailboxes.packages().table(self.file_table)?;
-        if let Some(answer) = super::package::syscall(ram, packages, nr, [a, b, c, option, gpr[7], gpr[8]]) {
+        if let Some(answer) = super::workload_package::syscall(ram, packages, nr, [a, b, c, option, gpr[7], gpr[8]]) {
             gpr[0] = answer.map_or_else(|e| (-i64::from(e)) as u64, |v| v as u64);
             return Some(true);
         }
@@ -624,8 +624,8 @@ impl Process {
                     .map_or(0, |e| (-i64::from(e)) as u64);
                 return Some(true);
             }
-            MAP_TMPFS if super::channel::FILE_PAGES != 0 && a == 0 && b != 0
-                && b <= (super::channel::FILE_PAGES * super::memory::PAGE) as u64
+            MAP_TMPFS if super::guest_memory_layout::FILE_PAGES != 0 && a == 0 && b != 0
+                && b <= (super::guest_memory_layout::FILE_PAGES * super::guest_memory::PAGE) as u64
                 && matches!(c, 1 | 3) && gpr[9] == 1 && gpr[8] == 0 => {
                 args = [MAP_TMPFS, gpr[7], b, c];
                 expected = Reply::MapFile { len: b as usize, mapping: FileMapping::Shared(c as u8) };
@@ -640,7 +640,7 @@ impl Process {
                 None
             }
             // Larger private reads use a frozen copy in the service page pool.
-            MAP_TMPFS if a == 0 && b > LIMIT as u64 && b <= (super::channel::FILE_PAGES * super::memory::PAGE) as u64
+            MAP_TMPFS if a == 0 && b > LIMIT as u64 && b <= (super::guest_memory_layout::FILE_PAGES * super::guest_memory::PAGE) as u64
                 && c == 1 && gpr[9] == 2 && gpr[8] == 0 && gpr[7] as i32 >= 0 => {
                 args = [MAP_TMPFS, gpr[7], b, PRIVATE_SNAPSHOT];
                 expected = Reply::MapFile { len: b as usize, mapping: FileMapping::Shared(1) };
@@ -654,8 +654,8 @@ impl Process {
             }
             10 | 11 => {
                 let (addr, len) = (a as usize, b as usize);
-                let code = super::memory::NODE
-                    && (super::jit::BASE..super::jit::BASE + super::jit::MAX_RESERVATION).contains(&addr);
+                let code = super::guest_memory::NODE
+                    && (super::v8_code_range_reservation::BASE..super::v8_code_range_reservation::BASE + super::v8_code_range_reservation::MAX_RESERVATION).contains(&addr);
                 let result = match (nr, code, c) {
                     (11, true, _) => ram.release_code_range(addr, len),
                     // Staging code cannot publish an executable mapping.
@@ -702,7 +702,7 @@ impl Process {
                 } else {
                     let mut done = 0;
                     while done < n {
-                        let Some(random) = crate::cpu::random_word() else {
+                        let Some(random) = crate::cpu_tables_and_registers::random_word() else {
                             break;
                         };
                         let size = (n - done).min(8);
@@ -731,7 +731,7 @@ impl Process {
                 size += times.len();
                 let sample = if c != 0 {
                     ram.copy_in(c as usize, times)
-                } else if let Some((seconds, nanos)) = crate::ticks::clock(0) {
+                } else if let Some((seconds, nanos)) = crate::tsc_ticks::clock(0) {
                     for ts in times.chunks_exact_mut(16) {
                         ts[..8].copy_from_slice(&seconds.to_ne_bytes());
                         ts[8..].copy_from_slice(&nanos.to_ne_bytes());
@@ -849,7 +849,7 @@ impl Process {
                                 Err(errno) => { gpr[0] = (-i64::from(errno)) as u64; return Some(true); }
                             }
                         } else {
-                            super::shim_syscalls::poll_deadline(c as i32, now_ms)
+                            super::shim_local_syscalls::poll_deadline(c as i32, now_ms)
                         },
                     ];
                     size += b as usize * POLLFD_BYTES;
@@ -918,7 +918,7 @@ impl Process {
                 // Reserve the descriptor trailer before choosing a short
                 // stream write. Only payload bytes count toward the result.
                 let payload = &mut packet[HEADER..HEADER + LIMIT - rights_len];
-                match vectors.and_then(|(ptr, count)| super::shim_syscalls::iovecs::marshal_iovecs(
+                match vectors.and_then(|(ptr, count)| super::shim_local_syscalls::iovecs::marshal_iovecs(
                     ptr, count, nr, payload, |p, n, w| ram.user_range(p, n, w), |p, dst| ram.read(p, dst))) {
                     Err(errno) => Some(errno),
                     Ok((dst, capacity, truncated)) => {
@@ -964,7 +964,7 @@ impl Process {
                         EPOLL_PWAIT,
                         a,
                         u64::from(c as u32),
-                        super::shim_syscalls::poll_deadline(timeout, now_ms),
+                        super::shim_local_syscalls::poll_deadline(timeout, now_ms),
                     ];
                     expected = Reply::buffer(Output::Events, b as usize, capacity);
                     None
@@ -1008,7 +1008,7 @@ impl Process {
                     };
                     if nr == CONNECT {
                         expected = Reply::Connect;
-                        args[2] = crate::cpu::random_word()?;
+                        args[2] = crate::cpu_tables_and_registers::random_word()?;
                     }
                     args[3] = count as u64; // never forward a guest address
                     let read = matches!(nr, READ | PREAD | GETDENTS64);
@@ -1082,7 +1082,7 @@ mod tests {
 
     #[test]
     fn cloned_threads_keep_the_process_file_table() {
-        for primary in 0..super::super::channel::THREAD_SLOTS {
+        for primary in 0..super::super::guest_memory_layout::THREAD_SLOTS {
             let parent = Process::new(primary);
             let child = parent.child(1);
             assert_eq!(child.endpoint_slot(), 1);
@@ -1198,11 +1198,11 @@ mod tests {
 
     #[test]
     fn select_copies_high_words_and_masks_padding_before_publish() {
-        use super::super::channel::{Direction, Endpoint, Role};
-        use super::super::memory::{Ept, LinuxPages, STACK_TOP};
+        use super::super::guest_memory_layout::{Direction, Endpoint, Role};
+        use super::super::guest_memory::{Ept, LinuxPages, STACK_TOP};
         static BANK: MailboxBank = MailboxBank::new();
         static HIGH: LinuxPages = LinuxPages::new();
-        static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::memory::workload::FILES, &BANK);
+        static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
         Ept::new().init(&MAPPED, Role::Linux, crate::TEST_PROGRAM).unwrap();
         let endpoint = BANK.socket_endpoint(0).unwrap();
         let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
@@ -1245,11 +1245,11 @@ mod tests {
 
     #[test]
     fn readlink_keeps_the_destination_private_and_bounds_the_reply() {
-        use super::super::channel::{Direction, Endpoint, Role};
-        use super::super::memory::{Ept, LinuxPages, STACK_TOP};
+        use super::super::guest_memory_layout::{Direction, Endpoint, Role};
+        use super::super::guest_memory::{Ept, LinuxPages, STACK_TOP};
         static BANK: MailboxBank = MailboxBank::new();
         static HIGH: LinuxPages = LinuxPages::new();
-        static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::memory::workload::FILES, &BANK);
+        static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
         Ept::new().init(&MAPPED, Role::Linux, crate::TEST_PROGRAM).unwrap();
         let endpoint = BANK.socket_endpoint(0).unwrap();
         let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
@@ -1281,11 +1281,11 @@ mod tests {
 
     #[test]
     fn io_preserves_send_flags_and_advances_only_acknowledged_bytes() {
-        use super::super::channel::{Direction, Endpoint, Role};
-        use super::super::memory::{Ept, LinuxPages, STACK_TOP};
+        use super::super::guest_memory_layout::{Direction, Endpoint, Role};
+        use super::super::guest_memory::{Ept, LinuxPages, STACK_TOP};
         static BANK: MailboxBank = MailboxBank::new();
         static HIGH: LinuxPages = LinuxPages::new();
-        static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::memory::workload::FILES, &BANK);
+        static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
         Ept::new().init(&MAPPED, Role::Linux, crate::TEST_PROGRAM).unwrap();
         let endpoint = BANK.socket_endpoint(0).unwrap();
         let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
@@ -1450,7 +1450,7 @@ mod tests {
         let mut regs = [0; 15];
         let hint = 1u64 << 42;
         regs[5] = hint;
-        regs[4] = super::super::memory::PAGE as u64;
+        regs[4] = super::super::guest_memory::PAGE as u64;
         regs[9] = 0x22;
         regs[7] = u64::MAX;
         for (prot, result) in [(3, (-12i64) as u64), (0, hint)] {
@@ -1465,7 +1465,7 @@ mod tests {
 
     #[test]
     fn fragmented_private_buffer_spans_runs_and_returns_all_frames() {
-        use super::super::{channel::Role, memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, HeapBudget, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
         static RAM: Ram = Ram::with_linux_pages(&HIGH);
         RAM.set_heap_budget(HeapBudget::pages(16).unwrap());
@@ -1504,7 +1504,7 @@ mod tests {
 
     #[test]
     fn large_private_buffer_uses_fragmented_grant_before_demand_paging() {
-        use super::super::{channel::Role, memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, HeapBudget, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
         static RAM: Ram = Ram::with_linux_pages(&HIGH);
         RAM.set_heap_budget(HeapBudget::pages(801).unwrap());
@@ -1534,7 +1534,7 @@ mod tests {
 
     #[test]
     fn fragmented_private_buffer_reuses_small_holes_without_overcommit() {
-        use super::super::{channel::Role, memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, HeapBudget, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
         static RAM: Ram = Ram::with_linux_pages(&HIGH);
         RAM.set_heap_budget(HeapBudget::pages(192).unwrap());
@@ -1563,7 +1563,7 @@ mod tests {
 
     #[test]
     fn oversized_private_buffer_uses_the_existing_heap_on_demand() {
-        use super::super::{channel::Role, memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, HeapBudget, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
         static RAM: Ram = Ram::with_linux_pages(&HIGH);
         RAM.set_heap_budget(HeapBudget::pages(12).unwrap());
@@ -1598,7 +1598,7 @@ mod tests {
 
     #[test]
     fn demand_pages_stop_at_the_grant_and_release_on_unmap() {
-        use super::super::{channel::Role, memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, HeapBudget, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
         static RAM: Ram = Ram::with_linux_pages(&HIGH);
         // Three table pages and one data page leave no room for another fault.
@@ -1626,7 +1626,7 @@ mod tests {
 
     #[test]
     fn noreserve_defers_backing_even_when_the_range_fits() {
-        use super::super::{channel::Role, memory::{Ept, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
         static RAM: Ram = Ram::with_linux_pages(&HIGH);
         let mut ept = Ept::new();
@@ -1670,7 +1670,7 @@ mod tests {
 
     #[test]
     fn path_copy_checks_each_page_and_stops_at_nul() {
-        use super::super::{channel::Role, memory::{Ept, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
         static RAM: Ram = Ram::with_linux_pages(&HIGH);
         let mut ept = Ept::new();
@@ -1691,12 +1691,12 @@ mod tests {
 
     #[test]
     fn only_allowlisted_syscall_numbers_reach_ipc_or_local_handlers() {
-        use super::super::channel::{Direction, Endpoint};
+        use super::super::guest_memory_layout::{Direction, Endpoint};
         use super::super::{
-            channel::Role,
-            memory::{Ept, STACK_TOP},
+            guest_memory_layout::Role,
+            guest_memory::{Ept, STACK_TOP},
         };
-        static HIGH: super::super::memory::LinuxPages = super::super::memory::LinuxPages::new();
+        static HIGH: super::super::guest_memory::LinuxPages = super::super::guest_memory::LinuxPages::new();
         static MAPPED: Ram = Ram::with_linux_pages(&HIGH);
         Ept::new()
             .init(&MAPPED, Role::Linux, crate::TEST_PROGRAM)
@@ -1833,8 +1833,8 @@ mod tests {
         let mut process = Process::new(0);
         for (address, expected) in [(dst, 100), (0, 100), (usize::MAX - 15, -14)] {
             assert!(MAPPED.write(dst, &[0xab; 32]));
-            let clock = crate::ticks::clock(1).unwrap();
-            let result = super::super::shim_syscalls::times(address as u64, (clock.0, clock.1 as u32),
+            let clock = crate::tsc_ticks::clock(1).unwrap();
+            let result = super::super::shim_local_syscalls::times(address as u64, (clock.0, clock.1 as u32),
                 |out, record| MAPPED.copy_out(out as usize, record));
             assert_eq!(result, expected);
             let mut accounting = [0; 32];
@@ -1979,7 +1979,7 @@ mod tests {
         assert!(MAPPED.read(dst, &mut old));
         assert_eq!(old, [13; RLIMIT_BYTES]);
         for nr in [118, 120] {
-            use super::super::shim_syscalls::{local_call, LocalCall, copy_identity};
+            use super::super::shim_local_syscalls::{local_call, LocalCall, copy_identity};
             assert_eq!(route(nr), Route::Shim);
             assert_eq!(local_call(nr), Some(LocalCall::SavedIdentity));
             let copy = |p: u64, bytes: &[u8]| MAPPED.user_range(p as usize, bytes.len(), true)
@@ -1988,7 +1988,7 @@ mod tests {
             assert_eq!(copy_identity([base, base + 4, base + 8], copy), 0);
             let mut ids = [0; 12];
             assert!(MAPPED.read(dst, &mut ids));
-            assert_eq!(ids.as_slice(), super::super::shim_syscalls::USER_ID.to_ne_bytes().repeat(3));
+            assert_eq!(ids.as_slice(), super::super::shim_local_syscalls::USER_ID.to_ne_bytes().repeat(3));
             for bad in 0..3 {
                 let mut out = [base; 3];
                 out[bad] = u64::MAX;

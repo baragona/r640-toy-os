@@ -21,7 +21,7 @@ pub(super) fn rebase(name: &mut [u8], len: &mut usize, source: &[u8], dest: &[u8
 impl Files {
     // Temporary directory and file names are absolute. Keep their slot numbers
     // intact so cwd, open descriptions and inherited handles follow the move.
-    pub(super) fn rename_tree(&mut self, source: &[u8], dest: &[u8], events: &crate::events::Events) -> i64 {
+    pub(super) fn rename_tree(&mut self, source: &[u8], dest: &[u8], events: &crate::event_loop_descriptors::Events) -> i64 {
         if mount_for_child(source) != mount_for_child(dest) { return -18; }
         if in_tree(dest, source) { return -22; }
         if self.temporary_index(dest).is_some() { return -20; }
@@ -47,7 +47,7 @@ impl Files {
 #[test]
 fn move_tree_preserves_handles_and_checks_every_path_before_commit() {
     let mut files = Files::new();
-    let events = crate::events::Events::new();
+    let events = crate::event_loop_descriptors::Events::new();
     for path in [b"/tmp/a".as_slice(), b"/tmp/a/sub", b"/tmp/ab"] {
         assert_eq!(files.mkdir(path, 0o700), 0);
     }

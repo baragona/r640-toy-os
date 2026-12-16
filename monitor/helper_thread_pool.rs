@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 const BITS: usize = u64::BITS as usize;
 // A pool can span processes. Each helper has one distinct RPC endpoint.
-const WORDS: usize = super::super::channel::SOCKET_ENDPOINTS.div_ceil(BITS);
+const WORDS: usize = super::super::guest_memory_layout::SOCKET_ENDPOINTS.div_ceil(BITS);
 
 struct Word {
     available: AtomicU64,

@@ -8,19 +8,19 @@
 mod udp_ping;
 #[cfg(role = "kernel")]
 #[path = "../services/network_and_file_service/open_descriptions.rs"]
-mod descriptors;
+mod open_descriptions;
 #[cfg(role = "kernel")]
 #[path = "../services/network_and_file_service/open_files.rs"]
-mod files;
+mod open_files;
 #[cfg(role = "kernel")]
 #[path = "../services/network_and_file_service/event_loop_descriptors.rs"]
-mod events;
+mod event_loop_descriptors;
 #[cfg(role = "kernel")]
 #[path = "../services/network_and_file_service/sockets.rs"]
 mod sockets;
 #[cfg(role = "kernel")]
 #[path = "../services/network_and_file_service/ssh_shell_channel.rs"]
-mod shell_io;
+mod ssh_shell_channel;
 #[cfg(role = "kernel")]
 #[path = "../services/network_and_file_service/tcp.rs"]
 mod tcp;
@@ -30,24 +30,24 @@ mod http_service;
 
 #[cfg(role = "driver")]
 #[path = "../drivers/i350_nic/dma_descriptors.rs"]
-mod dma;
+mod dma_descriptors;
 #[cfg(role = "kernel")]
 #[path = "../services/network_and_file_service/network_and_file_service.rs"]
 mod network_and_file_service;
 #[path = "../ipc/shared_memory_mappings.rs"]
-mod mappings;
+mod shared_memory_mappings;
 #[cfg(role = "manager")]
 #[path = "../resource_manager/resource_manager.rs"]
 mod resource_manager;
 #[cfg(role = "kernel")]
 #[path = "../services/network_and_file_service/ethernet_ipv4_udp.rs"]
-mod net;
+mod ethernet_ipv4_udp;
 #[cfg(role = "kernel")]
 #[path = "../services/network_and_file_service/ipv4_route_config.rs"]
-mod route;
+mod ipv4_route_config;
 #[cfg(role = "driver")]
 #[path = "../drivers/i350_nic/driver.rs"]
-mod i350_driver;
+mod driver;
 
 #[link_section = ".entry"]
 #[no_mangle]
@@ -64,7 +64,7 @@ extern "C" fn guest_start() -> ! {
     }
     #[cfg(role = "driver")]
     {
-        i350_driver::run()
+        driver::run()
     }
     #[cfg(role = "app")]
     {

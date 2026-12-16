@@ -317,8 +317,8 @@ mod tests {
 }
 
 #[path = "vcpu_doorbells.rs"]
-mod doorbells;
-pub use doorbells::{Doorbells, BELL_BANK_SLOTS};
+mod vcpu_doorbells;
+pub use vcpu_doorbells::{Doorbells, BELL_BANK_SLOTS};
 
 #[cfg(test)]
 #[test]

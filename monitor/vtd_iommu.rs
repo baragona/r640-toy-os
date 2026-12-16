@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // VT-d legacy root/context mode, four-level second-level translation. Configure
 // exactly the DRHD covering the NIC. Unmapped pages and interrupt entries fault.
-use super::page::{DmaPages, Table, PAGE};
+use super::dma_grant::{DmaPages, Table, PAGE};
 
 #[derive(Clone, Copy)]
 pub enum Access {
@@ -168,7 +168,7 @@ impl Domain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{Ram, DMA};
+    use crate::guest_memory::{Ram, DMA};
     #[test]
     fn only_assigned_requester_and_dma_pages_are_present() {
         static RAM: Ram = Ram::new();

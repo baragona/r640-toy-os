@@ -3,16 +3,16 @@
 // Process-local descriptors for the Linux event loop. The bounded tables
 // belong to the kernel sibling, which already owns file and socket state.
 #[path = "descriptor_passing_scm_rights.rs"]
-mod descriptor_transfer;
-use crate::descriptors::{Close, DescriptorPool, Fork, Slot, Tables};
-use crate::mappings::channel::PROCESS_TABLES;
-use crate::mappings::channel::lane::{Consumer, Producer};
+mod descriptor_passing_scm_rights;
+use crate::open_descriptions::{Close, DescriptorPool, Fork, Slot, Tables};
+use crate::shared_memory_mappings::guest_memory_layout::PROCESS_TABLES;
+use crate::shared_memory_mappings::guest_memory_layout::lane::{Consumer, Producer};
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
-use crate::mappings::channel::LOCAL_SOCKET_BYTES as LOCAL_BYTES;
-pub(super) const PIPE_BYTES: usize = crate::mappings::channel::SOCKET_PAYLOAD;
+use crate::shared_memory_mappings::guest_memory_layout::LOCAL_SOCKET_BYTES as LOCAL_BYTES;
+pub(super) const PIPE_BYTES: usize = crate::shared_memory_mappings::guest_memory_layout::SOCKET_PAYLOAD;
 // Each process has N descriptor slots. All processes draw pipe pairs from
 // the service's shared object pool, even when they reuse the same fd numbers.
-const PIPE_BUFFERS: usize = crate::mappings::channel::budget(option_env!("PIPE_BUFFERS"), N / 2, OBJECTS / 2);
+const PIPE_BUFFERS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("PIPE_BUFFERS"), N / 2, OBJECTS / 2);
 struct Queue<const BYTES: usize> {
     bytes: [AtomicU8; BYTES],
     head: AtomicU32,
@@ -38,21 +38,21 @@ impl PipeBuffers {
 }
 pub const BASE: u64 = 32;
 // Two descriptors per pipe. Keep the event range below the reserved socket numbers.
-const N: usize = crate::mappings::channel::budget(option_env!("EVENT_DESCRIPTORS"),
-    if crate::mappings::channel::CORE_THREADS > 1 { 96 }
-    else if crate::mappings::channel::EXEC_THREADS > 2 { 32 } else { 16 }, 96);
+const N: usize = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("EVENT_DESCRIPTORS"),
+    if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 96 }
+    else if crate::shared_memory_mappings::guest_memory_layout::EXEC_THREADS > 2 { 32 } else { 16 }, 96);
 const _: () = assert!(N >= 16 && N % 2 == 0);
 pub const FD_LIMIT: u64 = BASE + N as u64;
 // Reserve numbers for sockets that may become local listeners at bind.
 // Their descriptions still come from the same bounded object pool.
-pub const PRIVATE_INET: bool = (crate::mappings::channel::CONTAINER_PROCESS
+pub const PRIVATE_INET: bool = (crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS
     || matches!(option_env!("SHARED_LOOPBACK"), Some(s) if matches!(s.as_bytes(), b"1")))
     && !matches!(option_env!("LOOPBACK_CLIENT"), Some(s) if matches!(s.as_bytes(), b"1"));
 // Keep the descriptor ranges stable across clients and services regardless
 // of which grants are attached. Only the service assigns these numbers.
-const MAX_STREAMS: u64 = 2 * crate::mappings::channel::local_stream::Lane::COUNT as u64;
+const MAX_STREAMS: u64 = 2 * crate::shared_memory_mappings::guest_memory_layout::local_stream::Lane::COUNT as u64;
 pub const FIRST_STREAM: u64 = 4;
-pub const LOW_STREAMS: usize = (crate::files::FILE_FD - FIRST_STREAM - 2) as usize;
+pub const LOW_STREAMS: usize = (crate::open_files::FILE_FD - FIRST_STREAM - 2) as usize;
 pub const PROVISIONAL_END: u64 = FD_LIMIT + if PRIVATE_INET {
     // Keep one provisional socket number available per independent lane.
     if MAX_STREAMS > 16 { MAX_STREAMS } else { 16 }
@@ -71,7 +71,7 @@ const WATCHES: usize = {
 };
 // Closing a socket leaves its pathname behind until unlink. Budget these
 // directory entries independently of live descriptors and stream buffers.
-const UNIX_NAMES: usize = crate::mappings::channel::budget(option_env!("UNIX_SOCKET_NAMES"), 5, 255);
+const UNIX_NAMES: usize = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("UNIX_SOCKET_NAMES"), 5, 255);
 const NONBLOCK: u64 = 0x800;
 const ASYNC: u64 = 0x2000;
 const CLOEXEC: u64 = 0x80000;
@@ -141,9 +141,9 @@ struct UnixName {
 }
 // Open descriptions are shared across processes. Descriptor numbers are local.
 // Pending descriptor transfers use one discard bit per description.
-const OBJECTS: usize = crate::mappings::channel::budget(option_env!("EVENT_OBJECTS"), N, u8::MAX as usize);
+const OBJECTS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("EVENT_OBJECTS"), N, u8::MAX as usize);
 // Both ends reserve receive space at connection time. Only streams consume it.
-const STREAM_BUFFERS: usize = crate::mappings::channel::budget(option_env!("LOCAL_STREAM_BUFFERS"), OBJECTS, OBJECTS);
+const STREAM_BUFFERS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("LOCAL_STREAM_BUFFERS"), OBJECTS, OBJECTS);
 const _: () = assert!(STREAM_BUFFERS >= 2);
 const _: () = assert!(OBJECTS >= N && OBJECTS <= u8::MAX as usize);
 
@@ -152,7 +152,7 @@ pub struct Events<'a> {
     pipes: &'a PipeBuffers,
     objects: [Option<Descriptor>; OBJECTS],
     streams: [Queue<LOCAL_BYTES>; STREAM_BUFFERS],
-    rights: descriptor_transfer::Queues,
+    rights: descriptor_passing_scm_rights::Queues,
     names: [Option<UnixName>; UNIX_NAMES],
     next_inode: u64,
     process: usize,
@@ -169,7 +169,7 @@ impl<'a> Events<'a> {
     #[cfg(test)]
     pub fn new() -> Self { Self::with_buffers(Box::leak(Box::new(PipeBuffers::new()))) }
     pub const fn with_buffers(pipes: &'a PipeBuffers) -> Self {
-        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, objects: [None; OBJECTS], streams: [const { Queue::EMPTY }; STREAM_BUFFERS], rights: descriptor_transfer::Queues::EMPTY, names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
+        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, objects: [None; OBJECTS], streams: [const { Queue::EMPTY }; STREAM_BUFFERS], rights: descriptor_passing_scm_rights::Queues::EMPTY, names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         if process >= PROCESS_TABLES { return None; }
@@ -1188,7 +1188,7 @@ fn replacement_listener_keeps_its_name_when_the_old_listener_closes() {
 
 #[test]
 fn threaded_watchdog_can_keep_its_event_loops_and_pipes_open() {
-    if crate::mappings::channel::EXEC_THREADS <= 2 { return; }
+    if crate::shared_memory_mappings::guest_memory_layout::EXEC_THREADS <= 2 { return; }
     let mut events = Events::new();
     for _ in 0..6 { events.pipe(CLOEXEC).unwrap(); }
     for _ in 0..3 {
@@ -1203,7 +1203,7 @@ fn threaded_watchdog_can_keep_its_event_loops_and_pipes_open() {
 
 #[test]
 fn core_epoll_delivers_pipe_readiness_above_fd_63() {
-    if crate::mappings::channel::CORE_THREADS == 1 { return; }
+    if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS == 1 { return; }
     let mut events = Events::new();
     let epoll = events.create(CLOEXEC) as u64;
     for _ in BASE + 1..64 { assert!(events.counter(0, 0) >= 0); }
@@ -1247,7 +1247,7 @@ fn closing_a_workers_pipe_preserves_its_siblings_inherited_writer() {
 #[test]
 fn unix_names_outlive_descriptors_and_unlink_releases_capacity() {
     let mut events = Events::new();
-    let names = crate::mappings::channel::budget(option_env!("UNIX_SOCKET_NAMES"), UNIX_NAMES, 255);
+    let names = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("UNIX_SOCKET_NAMES"), UNIX_NAMES, 255);
     for i in 0..names {
         let fd = events.unix_socket(0);
         assert!(fd >= 0);
@@ -1306,15 +1306,15 @@ fn separate_processes_can_watch_different_objects_at_the_same_number() {
 
 #[test]
 fn worker_pipes_can_coexist_with_parent_descriptors() {
-    if crate::mappings::channel::WORKER_VMS == 0 { return; }
+    if crate::shared_memory_mappings::guest_memory_layout::WORKER_VMS == 0 { return; }
     let mut events = Events::new();
-    let pairs = if crate::mappings::channel::PEER_FORK { 4 } else { 32 };
+    let pairs = if crate::shared_memory_mappings::guest_memory_layout::PEER_FORK { 4 } else { 32 };
     for _ in 0..pairs { events.pipe(0).unwrap(); }
     for process in [1, 2] {
         events.select_process(process).unwrap();
         let [reader, writer] = events.pipe(CLOEXEC).unwrap();
         assert!(reader >= BASE as i32 + 2 * pairs && writer > reader);
-        assert!(u64::try_from(writer).unwrap() < crate::files::HIGH_FILE_FDS.start);
+        assert!(u64::try_from(writer).unwrap() < crate::open_files::HIGH_FILE_FDS.start);
     }
 }
 
@@ -1391,10 +1391,10 @@ fn sequenced_pair_shares_credentials_and_queue_across_fork_and_exec() {
 #[test]
 fn queued_socket_survives_sender_close_until_receiver_exec() {
     let mut e = Events::new();
-    let pages = crate::mappings::channel::PackageSlots::test_pages();
-    let pool = crate::mappings::channel::PackageSlots::replies(&pages);
+    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
+    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(&pages);
     let packages = pool.table(0).unwrap();
-    let mut files = crate::files::Files::new();
+    let mut files = crate::open_files::Files::new();
     let [tx, rx] = e.socket_pair(5).unwrap().map(|fd| fd as u64);
     e.inherit(Fork::new(0, 1).unwrap()).unwrap();
     let [a, b] = e.socket_pair(1).unwrap().map(|fd| fd as u64);
@@ -1419,10 +1419,10 @@ fn queued_socket_survives_sender_close_until_receiver_exec() {
 fn undelivered_rights_release_the_socket() {
     for discard in 0..3 {
         let mut e = Events::new();
-        let pages = crate::mappings::channel::PackageSlots::test_pages();
-        let pool = crate::mappings::channel::PackageSlots::replies(&pages);
+        let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
+        let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(&pages);
         let packages = pool.table(0).unwrap();
-        let mut files = crate::files::Files::new();
+        let mut files = crate::open_files::Files::new();
         let [tx, rx] = e.socket_pair(5).unwrap().map(|fd| fd as u64);
         let [a, b] = e.socket_pair(1).unwrap().map(|fd| fd as u64);
         assert_eq!(e.send_rights(&mut files, packages, tx, b"x", 12, &(a as u32).to_le_bytes()), 1);

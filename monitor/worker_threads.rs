@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 use super::{
-    memory::Ram,
+    guest_memory::Ram,
     vmx::{self, Registers, UserState},
 };
 
-use super::shim_syscalls::futex_queue;
+use super::shim_local_syscalls::futex_queue;
 #[path = "helper_thread_pool.rs"]
-mod thread_pool;
+mod helper_thread_pool;
 #[path = "child_processes.rs"]
 mod child_processes;
 pub(super) use child_processes::{FatalSignal, ParentSlot, Termination};
@@ -18,12 +18,12 @@ pub(super) use child_processes::{FatalSignal, ParentSlot, Termination};
 pub(super) fn tree_signal_target(source: usize, target: usize, group: bool,
     pid: u32, generation: u32) -> bool {
     !group && source != 0 && source == target && pid != 0
-        && generation & !super::channel::EXEC_GENERATION == pid
+        && generation & !super::guest_memory_layout::EXEC_GENERATION == pid
 }
 
 #[test]
 fn tree_signal_target_requires_live_pid_and_matching_tree() {
-    let exec = super::channel::EXEC_GENERATION;
+    let exec = super::guest_memory_layout::EXEC_GENERATION;
     assert!(tree_signal_target(4, 4, false, 42, 42 | exec));
     assert!(tree_signal_target(4, 4, false, 42, 42));
     assert!(!tree_signal_target(0, 0, false, 42, 42));
@@ -33,14 +33,14 @@ fn tree_signal_target_requires_live_pid_and_matching_tree() {
     assert!(!tree_signal_target(4, 4, false, 42, 43 | exec));
     assert!(!tree_signal_target(4, 4, false, 0, 0));
 }
-use super::channel::MAX_THREAD_CONTEXTS as MAX_THREADS;
+use super::guest_memory_layout::MAX_THREAD_CONTEXTS as MAX_THREADS;
 const _: () = assert!(MAX_THREADS <= u8::MAX as usize);
 // Keep room for every worker wait slot and the separate exec child,
 // even when a workload has more processes than threads per process.
-const CHILD_SLOTS: usize = if MAX_THREADS > super::channel::WORKER_VMS {
+const CHILD_SLOTS: usize = if MAX_THREADS > super::guest_memory_layout::WORKER_VMS {
     MAX_THREADS
 } else {
-    super::channel::WORKER_VMS + 1
+    super::guest_memory_layout::WORKER_VMS + 1
 };
 const EFAULT: u64 = (-14i64) as u64;
 const EINVAL: u64 = (-22i64) as u64;
@@ -63,7 +63,7 @@ pub(super) fn worker_target(raw: u64) -> Result<(u64, bool), i64> {
 }
 
 pub(super) fn check_worker_group(ram: &Ram, pid: u64, has_children: bool) -> Result<(), i64> {
-    if read64(ram, super::memory::SESSION_LEADER) != pid { return Err(-3); }
+    if read64(ram, super::guest_memory::SESSION_LEADER) != pid { return Err(-3); }
     if has_children { return Err(-95); }
     Ok(())
 }
@@ -73,7 +73,7 @@ pub(super) const SIGTERM: u64 = FatalSignal::Terminated as u64;
 #[derive(Debug, PartialEq)]
 pub(super) enum TermAction { Deferred, Consumed, Terminate }
 const TERM_MASK: u64 = 1 << (SIGTERM - 1);
-use super::shim_syscalls::{sender_info, SIGINFO_BYTES, SI_USER, SI_TKILL};
+use super::shim_local_syscalls::{sender_info, SIGINFO_BYTES, SI_USER, SI_TKILL};
 const SIGCHLD: u64 = 17;
 const SIGUSR1: u64 = 10;
 const USR1_MASK: u64 = 1 << (SIGUSR1 - 1);
@@ -82,35 +82,35 @@ struct SignalReturn {
     state: UserState,
     mask: u64,
 }
-static PRIMARY_HELPERS: thread_pool::ThreadPool = thread_pool::ThreadPool::range(
-    super::channel::PRIMARY_HELPER_BASE, super::channel::PRIMARY_HELPERS);
-static HELPERS: thread_pool::ThreadPool = thread_pool::ThreadPool::mapped(&super::channel::THREAD_POOL_ENDPOINTS);
-static PROCESS_POOLS: [thread_pool::ThreadPool; super::channel::ADDITIONAL_PROCESSES] = {
-    let mut pools = [const { thread_pool::ThreadPool::range(0, 0) }; super::channel::ADDITIONAL_PROCESSES];
+static PRIMARY_HELPERS: helper_thread_pool::ThreadPool = helper_thread_pool::ThreadPool::range(
+    super::guest_memory_layout::PRIMARY_HELPER_BASE, super::guest_memory_layout::PRIMARY_HELPERS);
+static HELPERS: helper_thread_pool::ThreadPool = helper_thread_pool::ThreadPool::mapped(&super::guest_memory_layout::THREAD_POOL_ENDPOINTS);
+static PROCESS_POOLS: [helper_thread_pool::ThreadPool; super::guest_memory_layout::ADDITIONAL_PROCESSES] = {
+    let mut pools = [const { helper_thread_pool::ThreadPool::range(0, 0) }; super::guest_memory_layout::ADDITIONAL_PROCESSES];
     let mut i = 0;
     while i < pools.len() {
-        let layout = super::channel::PROCESS_SLOTS[i];
+        let layout = super::guest_memory_layout::PROCESS_SLOTS[i];
         if layout.workers != 0 {
-            pools[i] = thread_pool::ThreadPool::range(1, layout.threads - 1);
+            pools[i] = helper_thread_pool::ThreadPool::range(1, layout.threads - 1);
         }
         i += 1;
     }
     pools
 };
 
-fn helper_pool(ram: &Ram, leader: usize) -> Option<&'static thread_pool::ThreadPool> {
-    use super::channel;
-    if channel::PEER_FORK {
-        if channel::PRIMARY_CHILDREN != 0 && leader >= channel::worker_mailbox(0)
-            && core::ptr::eq(ram.mailboxes(), &super::memory::PRIMARY_MAILBOXES) {
+fn helper_pool(ram: &Ram, leader: usize) -> Option<&'static helper_thread_pool::ThreadPool> {
+    use super::guest_memory_layout;
+    if guest_memory_layout::PEER_FORK {
+        if guest_memory_layout::PRIMARY_CHILDREN != 0 && leader >= guest_memory_layout::worker_mailbox(0)
+            && core::ptr::eq(ram.mailboxes(), &super::guest_memory::PRIMARY_MAILBOXES) {
             return Some(&PRIMARY_HELPERS);
         }
-        if core::ptr::eq(ram.mailboxes(), &super::memory::PEER_MAILBOXES) { return Some(&HELPERS); }
-        let bank = super::memory::PROCESS_BANKS.iter().position(|&b| core::ptr::eq(b, ram.mailboxes()))?;
-        return (channel::PROCESS_SLOTS[bank].workers != 0).then_some(&PROCESS_POOLS[bank]);
+        if core::ptr::eq(ram.mailboxes(), &super::guest_memory::PEER_MAILBOXES) { return Some(&HELPERS); }
+        let bank = super::guest_memory::PROCESS_BANKS.iter().position(|&b| core::ptr::eq(b, ram.mailboxes()))?;
+        return (guest_memory_layout::PROCESS_SLOTS[bank].workers != 0).then_some(&PROCESS_POOLS[bank]);
     }
-    (channel::WORKER_VMS != 0 && (leader == 2 || leader == channel::core_thread_mailbox(0)
-        || leader >= channel::worker_mailbox(0))).then_some(&HELPERS)
+    (guest_memory_layout::WORKER_VMS != 0 && (leader == 2 || leader == guest_memory_layout::core_thread_mailbox(0)
+        || leader >= guest_memory_layout::worker_mailbox(0))).then_some(&HELPERS)
 }
 
 
@@ -127,7 +127,7 @@ struct Thread {
     wait_child: Option<(i32, usize, bool)>,
     regs: Registers,
     state: UserState,
-    syscall: super::linux_syscalls::Process,
+    syscall: super::forwarded_linux_syscalls::Process,
 }
 impl Thread {
     fn temporary_mask(&self) -> Option<u64> {
@@ -149,7 +149,7 @@ impl Thread {
             wait: None, wait_child: None,
             regs: Registers::new(),
             state: UserState::new(),
-            syscall: super::linux_syscalls::Process::new(0),
+            syscall: super::forwarded_linux_syscalls::Process::new(0),
         }
     }
 }
@@ -158,8 +158,8 @@ struct SuspendedParent {
     signal_stack: SignalStack,
     regs: Registers,
     state: UserState,
-    context: [u8; core::mem::size_of::<super::shim_syscalls::ThreadContext>()],
-    actions: [u8; core::mem::size_of::<super::shim_syscalls::Dispositions>()],
+    context: [u8; core::mem::size_of::<super::shim_local_syscalls::ThreadContext>()],
+    actions: [u8; core::mem::size_of::<super::shim_local_syscalls::Dispositions>()],
     session_leader: u64,
     pid: u32,
 }
@@ -188,7 +188,7 @@ pub struct Threads {
     running_subprocess: Option<usize>,
     pending_inheritance: Option<PendingFork>,
     slots: [Thread; MAX_THREADS],
-    leases: [Option<thread_pool::ThreadLease<'static>>; MAX_THREADS],
+    leases: [Option<helper_thread_pool::ThreadLease<'static>>; MAX_THREADS],
     active: usize,
     next_id: u32,
     children: child_processes::Children<CHILD_SLOTS>,
@@ -198,14 +198,14 @@ pub struct Threads {
 }
 impl Threads {
     pub const fn new() -> Self {
-        Self::with_endpoint(0, super::channel::PRIMARY_THREADS)
+        Self::with_endpoint(0, super::guest_memory_layout::PRIMARY_THREADS)
     }
     pub const fn with_endpoint(endpoint: usize, slot_limit: usize) -> Self {
-        Self::with_mailboxes(endpoint, slot_limit, &super::memory::PRIMARY_MAILBOXES)
+        Self::with_mailboxes(endpoint, slot_limit, &super::guest_memory::PRIMARY_MAILBOXES)
     }
-    pub const fn with_mailboxes(endpoint: usize, slot_limit: usize, bank: &'static super::memory::MailboxBank) -> Self {
+    pub const fn with_mailboxes(endpoint: usize, slot_limit: usize, bank: &'static super::guest_memory::MailboxBank) -> Self {
         let mut slots = [const { Thread::empty() }; MAX_THREADS];
-        slots[0].syscall = super::linux_syscalls::Process::with_mailboxes(endpoint, bank);
+        slots[0].syscall = super::forwarded_linux_syscalls::Process::with_mailboxes(endpoint, bank);
         slots[0].id = 1;
         let mut admitted = [false; MAX_THREADS];
         let mut i = 0;
@@ -262,15 +262,15 @@ impl Threads {
         child.child_notice = None;
         child.admitted[1..].fill(matches!(target, ForkTarget::Worker(_)));
         let endpoint = match target {
-            ForkTarget::Worker(index) => super::channel::worker_mailbox(super::channel::local_worker(index)),
+            ForkTarget::Worker(index) => super::guest_memory_layout::worker_mailbox(super::guest_memory_layout::local_worker(index)),
             _ => child.slots[0].syscall.endpoint_slot(),
         };
         let table = match target {
-            ForkTarget::Worker(index) => super::channel::worker_table(super::channel::local_worker(index)),
-            ForkTarget::Nested => super::channel::SUBPROCESS_TABLE,
+            ForkTarget::Worker(index) => super::guest_memory_layout::worker_table(super::guest_memory_layout::local_worker(index)),
+            ForkTarget::Nested => super::guest_memory_layout::SUBPROCESS_TABLE,
             ForkTarget::First => endpoint,
         };
-        let mut syscall = super::linux_syscalls::Process::with_mailboxes(endpoint, dest.mailboxes());
+        let mut syscall = super::forwarded_linux_syscalls::Process::with_mailboxes(endpoint, dest.mailboxes());
         syscall.select_file_table(table)?;
         source.mailboxes().packages().inherit(parent_table, table)?;
         let mut child_regs = regs.clone();
@@ -315,11 +315,11 @@ impl Threads {
         let pid = self.next_id.max(65536);
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
         let mut parent = SuspendedParent { guest_ticks: self.slots[0].guest_ticks, signal_stack: self.slots[0].signal_stack, regs: regs.clone(), state: vmx::user_state()?,
-            context: [0; size_of::<super::shim_syscalls::ThreadContext>()],
-            actions: [0; size_of::<super::shim_syscalls::Dispositions>()],
-            session_leader: read64(ram, super::memory::SESSION_LEADER), pid };
+            context: [0; size_of::<super::shim_local_syscalls::ThreadContext>()],
+            actions: [0; size_of::<super::shim_local_syscalls::Dispositions>()],
+            session_leader: read64(ram, super::guest_memory::SESSION_LEADER), pid };
         ram.read(ram.shim_context(0), &mut parent.context).then_some(())?;
-        ram.read(super::memory::SIGNAL_ACTIONS, &mut parent.actions).then_some(())?;
+        ram.read(super::guest_memory::SIGNAL_ACTIONS, &mut parent.actions).then_some(())?;
         let Some(slot) = self.children.start_available(pid as i32) else { return Some(EAGAIN); };
         self.running_subprocess = Some(slot);
         let parent_pid = read64(ram, ram.process_ids_slot(0)) as u32;
@@ -333,8 +333,8 @@ impl Threads {
             child.rsp = stack;
             child.restore()?;
         }
-        ram.mailboxes().packages().inherit(endpoint, super::channel::SUBPROCESS_TABLE)?;
-        self.slots[0].syscall.select_file_table(super::channel::SUBPROCESS_TABLE)?;
+        ram.mailboxes().packages().inherit(endpoint, super::guest_memory_layout::SUBPROCESS_TABLE)?;
+        self.slots[0].syscall.select_file_table(super::guest_memory_layout::SUBPROCESS_TABLE)?;
         mailbox.socket_control().vfork_generation.store(pid, core::sync::atomic::Ordering::Release);
         self.next_id = next;
         self.slots[0].guest_ticks = 0;
@@ -346,7 +346,7 @@ impl Threads {
     pub fn begin_exec(&mut self, ram: &Ram, regs: &mut Registers) -> Option<()> {
         let pid = self.restore_parent(ram, regs)?;
         let mailbox = self.slots[0].syscall.mailboxes().socket_endpoint(self.slots[0].syscall.endpoint_slot())?;
-        mailbox.socket_control().vfork_generation.store(pid | super::channel::EXEC_GENERATION,
+        mailbox.socket_control().vfork_generation.store(pid | super::guest_memory_layout::EXEC_GENERATION,
             core::sync::atomic::Ordering::Release);
         Some(())
     }
@@ -366,8 +366,8 @@ impl Threads {
         let endpoint = self.slots[0].syscall.endpoint_slot();
         self.slots[0].syscall.select_file_table(endpoint)?;
         ram.write(ram.shim_context(0), &parent.context).then_some(())?;
-        ram.write(super::memory::SIGNAL_ACTIONS, &parent.actions).then_some(())?;
-        ram.write(super::memory::SESSION_LEADER, &parent.session_leader.to_le_bytes()).then_some(())?;
+        ram.write(super::guest_memory::SIGNAL_ACTIONS, &parent.actions).then_some(())?;
+        ram.write(super::guest_memory::SESSION_LEADER, &parent.session_leader.to_le_bytes()).then_some(())?;
         self.slots[0].signal_stack = parent.signal_stack;
         parent.state.restore()?;
         self.slots[0].guest_ticks = parent.guest_ticks;
@@ -381,7 +381,7 @@ impl Threads {
     pub fn signal_target(&self, pid: i32, probe: bool) -> Result<Option<usize>, i64> {
         if !self.children.contains(pid) { return Err(-3); }
         if probe { return Ok(None); }
-        (0..super::channel::WORKER_VMS)
+        (0..super::guest_memory_layout::WORKER_VMS)
             .find(|&index| self.worker_pid_at(index) == Some(pid))
             .map(Some).ok_or(-3)
     }
@@ -390,7 +390,7 @@ impl Threads {
     // parent still has both live children. Reaping or reusing either slot
     // invalidates the old PID pair, including for signal-zero probes.
     pub fn sibling_target(&self, caller: usize, generation: u32, pid: i32) -> Result<usize, i64> {
-        let source = generation & !super::channel::EXEC_GENERATION;
+        let source = generation & !super::guest_memory_layout::EXEC_GENERATION;
         if source == 0 || source == pid as u32 || self.worker_pid_at(caller) != Some(source as i32) {
             return Err(-3);
         }
@@ -706,12 +706,12 @@ impl Threads {
         let threads = self.live_mask().count_ones();
         self.slots[slot].syscall.call_for_thread(ram, &mut regs.gpr, threads)
     }
-    pub fn syscall(&mut self) -> &mut super::linux_syscalls::Process {
+    pub fn syscall(&mut self) -> &mut super::forwarded_linux_syscalls::Process {
         &mut self.slots[self.active].syscall
     }
     #[cfg(test)]
     fn wait_on_futex(&mut self, addr: usize, bits: u32, deadline: Option<(u64, u64)>) {
-        let request = super::shim_syscalls::Futex::Wait { bits, deadline };
+        let request = super::shim_local_syscalls::Futex::Wait { bits, deadline };
         assert_eq!(self.futexes.apply(self.active, addr, request, &mut self.slots, |t| &mut t.wait), Some(0));
     }
 
@@ -722,9 +722,9 @@ impl Threads {
     }
     // None means the ordinary Linux dispatcher owns this syscall.
     pub fn call(&mut self, ram: &Ram, regs: &mut Registers) -> Option<u64> {
-        use super::linux_syscalls::{SCHED_GETPARAM, SCHED_GETSCHEDULER};
+        use super::forwarded_linux_syscalls::{SCHED_GETPARAM, SCHED_GETSCHEDULER};
         let g = &regs.gpr;
-        let (nr, [a, b, c, d, e, f]) = match super::linux_syscalls::task_call(ram, g) {
+        let (nr, [a, b, c, d, e, f]) = match super::forwarded_linux_syscalls::task_call(ram, g) {
             Ok(args) => args,
             Err(errno) => return Some((-i64::from(errno)) as u64),
         };
@@ -736,8 +736,8 @@ impl Threads {
                 0
             }
             // Disposition reads and updates share the group lock. No translation changes.
-            super::shim_syscalls::RT_SIGACTION => super::shim_syscalls::signal_action(a, b, c, d, |offset| {
-                super::shim_syscalls::exchange_action(b as usize, c as usize, offset,
+            super::shim_local_syscalls::RT_SIGACTION => super::shim_local_syscalls::signal_action(a, b, c, d, |offset| {
+                super::shim_local_syscalls::exchange_action(b as usize, c as usize, offset,
                     |src, dst| ram.copy_in(src, dst).is_ok(), |dst, src| ram.copy_out(dst, src),
                     |slot, old| ram.read(slot, old), |slot, new| ram.write(slot, new)).is_some()
             }) as u64,
@@ -752,7 +752,7 @@ impl Threads {
                 0
             }
             // The database peer waits indefinitely for its own shutdown signal.
-            128 if core::ptr::eq(ram.mailboxes(), &super::memory::PEER_MAILBOXES) => {
+            128 if core::ptr::eq(ram.mailboxes(), &super::guest_memory::PEER_MAILBOXES) => {
                 if d != 8 { return Some(EINVAL); }
                 if !ram.user_range(a as usize, 8, false)
                     || b != 0 && !ram.user_range(b as usize, SIGINFO_BYTES, true) { return Some(EFAULT); }
@@ -760,7 +760,7 @@ impl Threads {
                 self.slots[self.active].term_wait = Some(b as usize);
                 0
             }
-            234 if c == SIGTERM && core::ptr::eq(ram.mailboxes(), &super::memory::PEER_MAILBOXES) => {
+            234 if c == SIGTERM && core::ptr::eq(ram.mailboxes(), &super::guest_memory::PEER_MAILBOXES) => {
                 let pid = read64(ram, ram.process_ids_slot(self.active)) as u32;
                 let Some(slot) = self.slots.iter().position(|t| b != 0 && u64::from(t.id) == b && a == u64::from(pid))
                     else { return Some((-3i64) as u64); };
@@ -798,8 +798,8 @@ impl Threads {
             // leader is also the process group leader.
             112 => {
                 let pid = read64(ram, ram.process_ids_slot(self.active)) as u32 as u64;
-                if pid == 0 || pid == read64(ram, super::memory::SESSION_LEADER) { return Some((-1i64) as u64); }
-                ram.write(super::memory::SESSION_LEADER, &pid.to_le_bytes()).then_some(())?;
+                if pid == 0 || pid == read64(ram, super::guest_memory::SESSION_LEADER) { return Some((-1i64) as u64); }
+                ram.write(super::guest_memory::SESSION_LEADER, &pid.to_le_bytes()).then_some(())?;
                 pid
             }
             61 if c <= 1 && d == 0 && (a as i32 == -1 || a as i32 > 0) => {
@@ -835,11 +835,11 @@ impl Threads {
                 let leader = self.slots[0].syscall.endpoint_slot();
                 let lease = if let Some(pool) = helper_pool(ram, leader).filter(|_| i != 0) {
                     pool.reclaim(|slot| ram.mailboxes().socket_endpoint(slot).is_some_and(|mail|
-                        mail.try_receive(&mut []) != super::channel::Received::Empty));
+                        mail.try_receive(&mut []) != super::guest_memory_layout::Received::Empty));
                     let Some(lease) = pool.acquire() else { return Some(EAGAIN); };
                     Some(lease)
                 } else { None };
-                let id = if lease.is_some() || leader >= super::channel::worker_mailbox(0) {
+                let id = if lease.is_some() || leader >= super::guest_memory_layout::worker_mailbox(0) {
                     allocate_process_id()?
                 } else { self.next_id.max(process_id.checked_add(1)?) };
                 self.next_id = id.checked_add(1)?;
@@ -864,13 +864,13 @@ impl Threads {
                     regs: child,
                     state,
                     syscall: self.slots[self.active].syscall.child(
-                        if let Some(lease) = &lease { lease.index() } else if super::channel::EXEC_THREADS > 2 && self.slots[0].syscall.endpoint_slot() == 2 {
-                            super::channel::exec_thread_mailbox(i)
-                        } else if super::channel::CORE_THREADS > 1 && self.slots[0].syscall.endpoint_slot() == super::channel::THREAD_SLOTS - 1 {
-                            super::channel::core_thread_mailbox(i)
+                        if let Some(lease) = &lease { lease.index() } else if super::guest_memory_layout::EXEC_THREADS > 2 && self.slots[0].syscall.endpoint_slot() == 2 {
+                            super::guest_memory_layout::exec_thread_mailbox(i)
+                        } else if super::guest_memory_layout::CORE_THREADS > 1 && self.slots[0].syscall.endpoint_slot() == super::guest_memory_layout::THREAD_SLOTS - 1 {
+                            super::guest_memory_layout::core_thread_mailbox(i)
                         } else if self.slots[0].syscall.endpoint_slot() == 0 && core::ptr::eq(
-                            self.slots[0].syscall.mailboxes(), &super::memory::PRIMARY_MAILBOXES) {
-                            super::channel::primary_thread_mailbox(i)
+                            self.slots[0].syscall.mailboxes(), &super::guest_memory::PRIMARY_MAILBOXES) {
+                            super::guest_memory_layout::primary_thread_mailbox(i)
                         } else { i }),
                 };
                 self.leases[i] = lease;
@@ -879,8 +879,8 @@ impl Threads {
                 u64::from(id)
             }
             230 => {
-                let time = || super::linux_syscalls::read_time_pair(ram, c as usize);
-                match super::shim_syscalls::sleep_deadline(a, b, time, millis)? {
+                let time = || super::forwarded_linux_syscalls::read_time_pair(ram, c as usize);
+                match super::shim_local_syscalls::sleep_deadline(a, b, time, millis)? {
                     Err(errno) => return Some(errno as u64),
                     Ok(None) => return Some(0),
                     Ok(Some(end)) => {
@@ -891,11 +891,11 @@ impl Threads {
             }
             202 => {
                 let key = futex_queue::bucket(a as usize);
-                let hint = super::shim_syscalls::FUTEX_HINTS + usize::from(key);
+                let hint = super::shim_local_syscalls::FUTEX_HINTS + usize::from(key);
                 // Group lock serializes writers. A stale one only forces an exit.
                 ram.write(hint, &[1]).then_some(())?;
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                let request = super::shim_syscalls::futex_request([a, b, c, d, 0, f],
+                let request = super::shim_local_syscalls::futex_request([a, b, c, d, 0, f],
                     |ptr, len| ram.user_range(ptr, len, false), |ptr, bytes| ram.copy_in(ptr, bytes), millis)?;
                 let result = match request {
                     Err(errno) => errno as u64,
@@ -937,15 +937,15 @@ fn read64(ram: &Ram, addr: usize) -> u64 {
     u64::from_ne_bytes(v)
 }
 fn millis(id: u64) -> Option<u64> {
-    let (s, n) = crate::ticks::clock(id)?;
+    let (s, n) = crate::tsc_ticks::clock(id)?;
     Some(s.saturating_mul(1000) + n / 1_000_000)
 }
 
 #[test]
 fn usr1_requires_a_live_thread_in_the_callers_group_and_a_valid_disposition() {
-    if super::channel::CORE_THREADS < 2 { return; }
+    if super::guest_memory_layout::CORE_THREADS < 2 { return; }
     static RAM: Ram = Ram::new();
-    let mut group = Threads::with_endpoint(super::channel::core_thread_mailbox(0), 2);
+    let mut group = Threads::with_endpoint(super::guest_memory_layout::core_thread_mailbox(0), 2);
     assert!(RAM.write(RAM.process_ids_slot(0), &5u64.to_le_bytes()));
     group.slots[1].id = 99;
     let mut regs = Registers::new();
@@ -959,7 +959,7 @@ fn usr1_requires_a_live_thread_in_the_callers_group_and_a_valid_disposition() {
     assert_eq!(group.call(&RAM, &mut regs), Some((-3i64) as u64));
     regs.gpr[4] = 99;
     assert_eq!(group.call(&RAM, &mut regs), Some((-95i64) as u64));
-    assert!(RAM.write(super::memory::SIGNAL_ACTIONS + 9*32, &1u64.to_le_bytes()));
+    assert!(RAM.write(super::guest_memory::SIGNAL_ACTIONS + 9*32, &1u64.to_le_bytes()));
     assert_eq!(group.call(&RAM, &mut regs), Some(0));
     assert!(group.slots[1].pending_signal.is_none());
     regs.gpr[0] = 15;
@@ -993,13 +993,13 @@ fn blocking_wait_resumes_only_when_a_matching_child_is_reapable() {
 #[test]
 fn worker_vfork_waits_for_inheritance_then_exec_or_exit() {
     use core::sync::atomic::Ordering::Release;
-    static BANK: super::memory::MailboxBank = super::memory::MailboxBank::new();
+    static BANK: super::guest_memory::MailboxBank = super::guest_memory::MailboxBank::new();
     static RAM: Ram = Ram::with_mailboxes(&[], &BANK);
     let mailbox = BANK.socket_endpoint(0).unwrap();
     let mut regs = Registers::new();
     let mut generation = 1;
     let pid = 42;
-    for released in [pid | super::channel::EXEC_GENERATION, 0, pid + 1] {
+    for released in [pid | super::guest_memory_layout::EXEC_GENERATION, 0, pid + 1] {
         let mut parent = Threads::with_mailboxes(0, 2, &BANK);
         parent.slots[1].id = 2;
         let mut helper = 2;
@@ -1033,17 +1033,17 @@ fn vfork_child_shares_bytes_but_exit_restores_parent_state() {
     assert_eq!(worker.call(&RAM, &mut regs), Some(child as u32 as u64));
     assert_eq!(worker.call(&RAM, &mut regs), Some((-1i64) as u64));
     regs.gpr[4] = 0;
-    RAM.write(super::memory::SIGNAL_ACTIONS, &[9]);
+    RAM.write(super::guest_memory::SIGNAL_ACTIONS, &[9]);
     RAM.write(RAM.clear_tid_slot(0), &12u64.to_le_bytes());
-    let shared = super::memory::STACK_TOP - 8;
+    let shared = super::guest_memory::STACK_TOP - 8;
     RAM.write(shared, &7u64.to_le_bytes());
     assert_eq!(worker.exit_vfork(&RAM, &mut regs, 7), Some(true));
     assert_eq!(regs.gpr[4], 123);
     assert_eq!(regs.gpr[0], child as u32 as u64);
     assert_eq!(read64(&RAM, RAM.process_ids_slot(0)), 2);
     assert_eq!(read64(&RAM, RAM.clear_tid_slot(0)), 0);
-    assert_eq!(read64(&RAM, super::memory::SIGNAL_ACTIONS), 0);
-    assert_eq!(read64(&RAM, super::memory::SESSION_LEADER), 0);
+    assert_eq!(read64(&RAM, super::guest_memory::SIGNAL_ACTIONS), 0);
+    assert_eq!(read64(&RAM, super::guest_memory::SESSION_LEADER), 0);
     assert_eq!(read64(&RAM, shared), 7);
     assert_eq!(worker.children.try_wait(child as i32, |status| status == 7 << 8), child as i32 as i64);
 }
@@ -1149,14 +1149,14 @@ fn leader_exec_retires_sibling_futex_wait_and_preserves_the_leader() {
 
 #[test]
 fn signal_action_preserves_overlapping_input_and_rejects_bad_output() {
-    use super::memory::{Ept, LinuxPages, STACK_TOP};
+    use super::guest_memory::{Ept, LinuxPages, STACK_TOP};
     static HIGH: LinuxPages = LinuxPages::new();
-    static RAM: Ram = Ram::with_test_bank(&HIGH, super::memory::workload::FILES, &super::memory::PEER_MAILBOXES);
-    Ept::new().init(&RAM, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
-    let mut group = Threads::with_mailboxes(0, 1, &super::memory::PEER_MAILBOXES);
+    static RAM: Ram = Ram::with_test_bank(&HIGH, super::guest_memory::workload::FILES, &super::guest_memory::PEER_MAILBOXES);
+    Ept::new().init(&RAM, super::guest_memory_layout::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let mut group = Threads::with_mailboxes(0, 1, &super::guest_memory::PEER_MAILBOXES);
     let mut call = |input, output| {
         let mut regs = Registers::new();
-        regs.gpr[0] = super::shim_syscalls::RT_SIGACTION;
+        regs.gpr[0] = super::shim_local_syscalls::RT_SIGACTION;
         regs.gpr[5] = 10;
         regs.gpr[4] = input;
         regs.gpr[3] = output;
@@ -1178,10 +1178,10 @@ fn signal_action_preserves_overlapping_input_and_rejects_bad_output() {
 
 #[test]
 fn peer_wait_consumes_only_its_targeted_shutdown_signal() {
-    use super::memory::{Ept, LinuxPages, PEER_MAILBOXES, STACK_TOP};
+    use super::guest_memory::{Ept, LinuxPages, PEER_MAILBOXES, STACK_TOP};
     static HIGH: LinuxPages = LinuxPages::new();
-    static RAM: Ram = Ram::with_test_bank(&HIGH, super::memory::workload::FILES, &PEER_MAILBOXES);
-    Ept::new().init(&RAM, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    static RAM: Ram = Ram::with_test_bank(&HIGH, super::guest_memory::workload::FILES, &PEER_MAILBOXES);
+    Ept::new().init(&RAM, super::guest_memory_layout::Role::Linux, crate::TEST_PROGRAM).unwrap();
     let set = STACK_TOP - 512;
     let info = set + 16;
     assert!(RAM.write(set, &TERM_MASK.to_le_bytes()));
@@ -1217,7 +1217,7 @@ fn peer_wait_consumes_only_its_targeted_shutdown_signal() {
         assert_eq!(&bytes[0..4], &(SIGTERM as u32).to_le_bytes());
         assert_eq!(&bytes[8..12], &(-6i32).to_le_bytes());
         assert_eq!(&bytes[16..20], &1u32.to_le_bytes());
-        assert_eq!(&bytes[20..24], &super::shim_syscalls::USER_ID.to_le_bytes());
+        assert_eq!(&bytes[20..24], &super::shim_local_syscalls::USER_ID.to_le_bytes());
     }
 }
 
@@ -1305,32 +1305,32 @@ fn child_notifications_coalesce_while_masked_without_consuming_wait_status() {
 fn every_worker_has_a_wait_slot_even_with_a_small_thread_budget() {
     let mut children = child_processes::Children::<CHILD_SLOTS>::new();
     children.start(0, 1).unwrap();
-    for worker in 0..super::channel::WORKER_VMS {
+    for worker in 0..super::guest_memory_layout::WORKER_VMS {
         children.start(ForkTarget::Worker(worker).wait_slot(), 2 + worker as i32).unwrap();
     }
 }
 
 #[test]
 fn worker_banks_lease_the_same_local_slots_independently() {
-    use super::{channel, memory};
+    use super::{guest_memory_layout, guest_memory};
     let mut held = Vec::new();
-    for (i, layout) in channel::PROCESS_SLOTS.iter().enumerate() {
-        let ram = Ram::with_mailboxes(&[], memory::PROCESS_BANKS[i]);
+    for (i, layout) in guest_memory_layout::PROCESS_SLOTS.iter().enumerate() {
+        let ram = Ram::with_mailboxes(&[], guest_memory::PROCESS_BANKS[i]);
         if layout.workers == 0 {
             assert!(helper_pool(&ram, 0).is_none());
             continue;
         }
         let pool = helper_pool(&ram, 0).unwrap();
         for worker in layout.first_worker..layout.first_worker + layout.workers {
-            assert_eq!(channel::worker_bank(worker), Some(i));
-            let local = channel::local_worker(worker);
+            assert_eq!(guest_memory_layout::worker_bank(worker), Some(i));
+            let local = guest_memory_layout::local_worker(worker);
             assert_eq!(local, worker - layout.first_worker);
-            let slot = channel::worker_mailbox(local);
+            let slot = guest_memory_layout::worker_mailbox(local);
             assert!(core::ptr::eq(pool, helper_pool(&ram, slot).unwrap()));
             let handle = layout.mailbox + slot;
             assert_eq!(ram.mailboxes().reply_slot(handle), Some(slot));
-            assert_eq!(memory::PEER_MAILBOXES.reply_slot(handle), None);
-            assert_eq!(memory::PRIMARY_MAILBOXES.reply_slot(handle), None);
+            assert_eq!(guest_memory::PEER_MAILBOXES.reply_slot(handle), None);
+            assert_eq!(guest_memory::PRIMARY_MAILBOXES.reply_slot(handle), None);
         }
         for index in 1..layout.threads {
             let lease = pool.acquire().unwrap();
@@ -1339,26 +1339,26 @@ fn worker_banks_lease_the_same_local_slots_independently() {
         }
         assert!(pool.acquire().is_none());
     }
-    if channel::PRIMARY_CHILDREN != 0 {
-        let ram = Ram::with_mailboxes(&[], &memory::PRIMARY_MAILBOXES);
+    if guest_memory_layout::PRIMARY_CHILDREN != 0 {
+        let ram = Ram::with_mailboxes(&[], &guest_memory::PRIMARY_MAILBOXES);
         assert!(helper_pool(&ram, 0).is_none());
-        let pool = helper_pool(&ram, channel::worker_mailbox(0)).unwrap();
-        for (local, worker) in (0..channel::WORKER_VMS).filter(|&w| channel::primary_worker(w)).enumerate() {
-            assert_eq!(channel::local_worker(worker), local);
-            let slot = channel::worker_mailbox(local);
-            assert_eq!(memory::PRIMARY_MAILBOXES.reply_slot(slot), Some(slot));
-            assert_eq!(memory::PEER_MAILBOXES.reply_slot(slot), None);
-            assert!(slot >= channel::PRIMARY_HELPER_BASE + channel::PRIMARY_HELPERS);
+        let pool = helper_pool(&ram, guest_memory_layout::worker_mailbox(0)).unwrap();
+        for (local, worker) in (0..guest_memory_layout::WORKER_VMS).filter(|&w| guest_memory_layout::primary_worker(w)).enumerate() {
+            assert_eq!(guest_memory_layout::local_worker(worker), local);
+            let slot = guest_memory_layout::worker_mailbox(local);
+            assert_eq!(guest_memory::PRIMARY_MAILBOXES.reply_slot(slot), Some(slot));
+            assert_eq!(guest_memory::PEER_MAILBOXES.reply_slot(slot), None);
+            assert!(slot >= guest_memory_layout::PRIMARY_HELPER_BASE + guest_memory_layout::PRIMARY_HELPERS);
         }
-        for i in 0..channel::PRIMARY_HELPERS {
+        for i in 0..guest_memory_layout::PRIMARY_HELPERS {
             let lease = pool.acquire().unwrap();
-            assert_eq!(lease.index(), channel::PRIMARY_THREADS + 1 + i);
+            assert_eq!(lease.index(), guest_memory_layout::PRIMARY_THREADS + 1 + i);
             held.push(lease);
         }
         assert!(pool.acquire().is_none());
     }
-    if channel::PEER_CHILDREN > 0 && channel::THREAD_POOL_LIMIT != 0 {
-        let ram = Ram::with_mailboxes(&[], &memory::PEER_MAILBOXES);
+    if guest_memory_layout::PEER_CHILDREN > 0 && guest_memory_layout::THREAD_POOL_LIMIT != 0 {
+        let ram = Ram::with_mailboxes(&[], &guest_memory::PEER_MAILBOXES);
         let pool = helper_pool(&ram, 0).unwrap();
         assert_eq!(pool.acquire().unwrap().index(), 1);
     }
@@ -1366,10 +1366,10 @@ fn worker_banks_lease_the_same_local_slots_independently() {
 
 #[test]
 fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
-    use super::memory::{Ept, LinuxPages, STACK_TOP};
+    use super::guest_memory::{Ept, LinuxPages, STACK_TOP};
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    Ept::new().init(&RAM, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    Ept::new().init(&RAM, super::guest_memory_layout::Role::Linux, crate::TEST_PROGRAM).unwrap();
     let dst = STACK_TOP - 512;
     let mut group = Threads::new();
     let mut regs = Registers::new();
@@ -1388,7 +1388,7 @@ fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
     // si_pid and si_uid are adjacent 32-bit fields in siginfo_t.
     let sender = read64(&RAM, dst + 16);
     assert_eq!(sender as u32, 42);
-    assert_eq!(sender >> 32, u64::from(super::shim_syscalls::USER_ID));
+    assert_eq!(sender >> 32, u64::from(super::shim_local_syscalls::USER_ID));
     assert_eq!(read64(&RAM, dst + 24), 13);
     assert_eq!(group.call(&RAM, &mut regs), Some((-10i64) as u64));
     let base = STACK_TOP as u64 - 8192;
@@ -1398,13 +1398,13 @@ fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
     regs.gpr[5] = dst as u64;
     regs.gpr[4] = 64;
     let before = regs.gpr;
-    assert_eq!(super::linux_syscalls::task_call(&RAM, &regs.gpr),
+    assert_eq!(super::forwarded_linux_syscalls::task_call(&RAM, &regs.gpr),
         Ok((56, [args[0], base+4096, base+4, base, base+8, 0])));
     assert!(RAM.write(dst, &0u64.to_le_bytes()));
     assert_eq!(group.call(&RAM, &mut regs), Some((-38i64) as u64));
     assert_eq!(regs.gpr, before);
 
-    use super::memory::PAGE;
+    use super::guest_memory::PAGE;
     let stack = RAM.map_anonymous(PAGE * 2, 3).unwrap();
     RAM.change_anonymous(stack, PAGE, Some(0)).unwrap();
     assert!(!RAM.user_range(stack, PAGE * 2, true));
@@ -1424,7 +1424,7 @@ fn signal_target_is_local_to_live_children_and_survives_slot_reuse() {
     let slot = ForkTarget::Worker(0).wait_slot();
     parent.children.start(slot, 42).unwrap();
     assert_eq!(Threads::new().signal_target(42, false), Err(-3));
-    if super::channel::WORKER_VMS > 0 {
+    if super::guest_memory_layout::WORKER_VMS > 0 {
         assert_eq!(parent.signal_target(42, false), Ok(Some(0)));
     }
     parent.worker_terminated(0, Termination::Exit(1)).unwrap();
@@ -1437,24 +1437,24 @@ fn signal_target_is_local_to_live_children_and_survives_slot_reuse() {
 
 #[test]
 fn worker_reuse_does_not_inherit_a_retired_helpers_pending_call() {
-    static BANK: super::memory::MailboxBank = super::memory::MailboxBank::new();
-    static POOL: thread_pool::ThreadPool = thread_pool::ThreadPool::range(1, 1);
+    static BANK: super::guest_memory::MailboxBank = super::guest_memory::MailboxBank::new();
+    static POOL: helper_thread_pool::ThreadPool = helper_thread_pool::ThreadPool::range(1, 1);
     static RAM: Ram = Ram::with_mailboxes(&[], &BANK);
     check_busy_helper(&RAM, &POOL, true);
 }
 
 #[test]
 fn leader_exec_defers_a_busy_helper_mailbox_until_reply() {
-    static BANK: super::memory::MailboxBank = super::memory::MailboxBank::new();
-    static POOL: thread_pool::ThreadPool = thread_pool::ThreadPool::range(1, 1);
+    static BANK: super::guest_memory::MailboxBank = super::guest_memory::MailboxBank::new();
+    static POOL: helper_thread_pool::ThreadPool = helper_thread_pool::ThreadPool::range(1, 1);
     static RAM: Ram = Ram::with_mailboxes(&[], &BANK);
     check_busy_helper(&RAM, &POOL, false);
 }
 
 #[cfg(test)]
 fn check_busy_helper(ram: &'static Ram,
-                     pool: &'static thread_pool::ThreadPool, reuse_worker: bool) {
-    use super::channel::{Direction, Endpoint, Received};
+                     pool: &'static helper_thread_pool::ThreadPool, reuse_worker: bool) {
+    use super::guest_memory_layout::{Direction, Endpoint, Received};
     let bank = ram.mailboxes();
     let mut group = Threads::with_mailboxes(0, 2, bank);
     group.slots[1].id = 7;
@@ -1485,14 +1485,14 @@ fn check_busy_helper(ram: &'static Ram,
 
 #[test]
 fn sibling_target_requires_two_live_children_of_one_parent() {
-    if super::channel::WORKER_VMS < 2 { return; }
+    if super::guest_memory_layout::WORKER_VMS < 2 { return; }
     let mut parent = Threads::new();
     let a = ForkTarget::Worker(0).wait_slot();
     let b = ForkTarget::Worker(1).wait_slot();
     parent.children.start(a, 42).unwrap();
     assert_eq!(parent.sibling_target(0, 42, 43), Err(-3));
     parent.children.start(b, 43).unwrap();
-    assert_eq!(parent.sibling_target(0, 42 | super::channel::EXEC_GENERATION, 43), Ok(1));
+    assert_eq!(parent.sibling_target(0, 42 | super::guest_memory_layout::EXEC_GENERATION, 43), Ok(1));
     assert_eq!(parent.sibling_target(0, 42, 42), Err(-3));
     assert_eq!(parent.sibling_target(1, 42, 43), Err(-3));
     parent.worker_terminated(1, Termination::Exit(0)).unwrap();
@@ -1504,12 +1504,12 @@ fn sibling_target_requires_two_live_children_of_one_parent() {
 
 #[test]
 fn worker_term_respects_masks_dispositions_and_wait_status() {
-    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    let role = super::channel::Role::Linux;
-    super::memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let role = super::guest_memory_layout::Role::Linux;
+    super::guest_memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
     let mut group = Threads::new();
-    let base = super::memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
+    let base = super::guest_memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
     let mask = RAM.signal_mask_slot(0);
     assert!(RAM.write(mask, &TERM_MASK.to_le_bytes()));
     assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Deferred);
@@ -1547,7 +1547,7 @@ fn worker_interrupt_requires_a_live_singleton_group_and_uses_its_own_mask() {
         assert_eq!(worker_target(raw), Ok((42, true)));
     }
     assert_eq!(check_worker_group(&RAM, 42, false), Err(-3));
-    assert!(RAM.write(super::memory::SESSION_LEADER, &42u64.to_ne_bytes()));
+    assert!(RAM.write(super::guest_memory::SESSION_LEADER, &42u64.to_ne_bytes()));
     assert_eq!(check_worker_group(&RAM, 42, true), Err(-95));
     assert_eq!(check_worker_group(&RAM, 42, false), Ok(()));
     let mut group = Threads::new();
@@ -1556,7 +1556,7 @@ fn worker_interrupt_requires_a_live_singleton_group_and_uses_its_own_mask() {
     assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt, 77), TermAction::Deferred);
     assert!(RAM.write(mask, &TERM_MASK.to_ne_bytes()));
     assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt, 77), TermAction::Terminate);
-    assert!(RAM.write(super::memory::SIGNAL_ACTIONS + 32, &1u64.to_ne_bytes()));
+    assert!(RAM.write(super::guest_memory::SIGNAL_ACTIONS + 32, &1u64.to_ne_bytes()));
     assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt, 77), TermAction::Consumed);
     group.children.start(0, 42).unwrap();
     group.children.terminated(0, Termination::Signal(FatalSignal::Interrupt)).unwrap();
@@ -1566,7 +1566,7 @@ fn worker_interrupt_requires_a_live_singleton_group_and_uses_its_own_mask() {
 #[test]
 fn futex_signal_interrupt_supersedes_the_published_deadline() {
     let mut group = Threads::new();
-    let hint = super::runqueue::WaitHint::new();
+    let hint = super::run_queue::WaitHint::new();
     for deadline in [None, Some((1, 5000))] {
         group.wait_on_futex(4096, 1, deadline);
         hint.publish(group.wait_deadline(0));
@@ -1582,14 +1582,14 @@ fn futex_signal_interrupt_supersedes_the_published_deadline() {
 
 #[test]
 fn worker_usr1_interrupts_only_the_addressed_live_thread() {
-    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    let role = super::channel::Role::Linux;
-    super::memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
-    let mut group = Threads::with_endpoint(super::channel::worker_mailbox(0), 2);
+    let role = super::guest_memory_layout::Role::Linux;
+    super::guest_memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let mut group = Threads::with_endpoint(super::guest_memory_layout::worker_mailbox(0), 2);
     group.slots[1].id = 99;
     assert!(RAM.write(RAM.process_ids_slot(0), &42u64.to_le_bytes()));
-    let base = super::memory::SIGNAL_ACTIONS + super::shim_syscalls::action_offset(SIGUSR1, true).unwrap();
+    let base = super::guest_memory::SIGNAL_ACTIONS + super::shim_local_syscalls::action_offset(SIGUSR1, true).unwrap();
     let entry = RAM.start(role).0.to_le_bytes();
     assert!(RAM.write(base, &entry));
     assert!(RAM.write(base + 8, &0x04000000u64.to_le_bytes()));
@@ -1614,10 +1614,10 @@ fn worker_usr1_interrupts_only_the_addressed_live_thread() {
 
 #[test]
 fn worker_term_sigsuspend_uses_a_temporary_mask() {
-    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    let role = super::channel::Role::Linux;
-    super::memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let role = super::guest_memory_layout::Role::Linux;
+    super::guest_memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
     let mut group = Threads::new();
     let mut regs = Registers::new();
     regs.gpr[0] = 130;
@@ -1627,7 +1627,7 @@ fn worker_term_sigsuspend_uses_a_temporary_mask() {
     let mask = RAM.signal_mask_slot(0);
     assert!(RAM.write(mask, &TERM_MASK.to_ne_bytes()));
     assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Deferred);
-    let ptr = super::memory::boot::INITIAL_SP;
+    let ptr = super::guest_memory::launch_packet_limits::INITIAL_SP;
     assert!(RAM.write(ptr, &[0; 8]));
     regs.gpr[5] = ptr as u64;
     assert_eq!(group.call(&RAM, &mut regs), Some(0));
@@ -1637,7 +1637,7 @@ fn worker_term_sigsuspend_uses_a_temporary_mask() {
     assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Terminate);
     assert_eq!(read64(&RAM, mask), TERM_MASK);
 
-    let base = super::memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
+    let base = super::guest_memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
     let entry = RAM.start(role).0.to_le_bytes();
     assert!(RAM.write(base, &entry));
     assert!(RAM.write(base + 8, &0x04000000u64.to_le_bytes()));
@@ -1658,16 +1658,16 @@ fn worker_term_sigsuspend_uses_a_temporary_mask() {
 
 #[test]
 fn worker_term_siginfo_preserves_red_zone_and_restores_argument_registers() {
-    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    let role = super::channel::Role::Linux;
-    super::memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
-    let base = super::memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
+    let role = super::guest_memory_layout::Role::Linux;
+    super::guest_memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let base = super::guest_memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
     let entry = RAM.start(role).0.to_le_bytes();
     assert!(RAM.write(base, &entry));
     assert!(RAM.write(base + 8, &0x14000004u64.to_le_bytes()));
     assert!(RAM.write(base + 16, &entry));
-    let sp = super::memory::boot::INITIAL_SP;
+    let sp = super::guest_memory::launch_packet_limits::INITIAL_SP;
     assert!(RAM.write(sp - 128, &[0xab; 128]));
     let mut group = Threads::new();
     let mut generation = group.slots[0].id;
@@ -1683,7 +1683,7 @@ fn worker_term_siginfo_preserves_red_zone_and_restores_argument_registers() {
     assert!(RAM.read(regs.gpr[4] as usize, &mut info));
     assert_eq!(&info[..4], &(SIGTERM as u32).to_le_bytes());
     assert_eq!(&info[8..12], &[0; 4]); // SI_USER
-    assert_eq!(&info[20..24], &super::shim_syscalls::USER_ID.to_le_bytes());
+    assert_eq!(&info[20..24], &super::shim_local_syscalls::USER_ID.to_le_bytes());
     assert_eq!(&info[16..20], &77u32.to_ne_bytes());
     let mut red_zone = [0; 128];
     assert!(RAM.read(sp - 128, &mut red_zone));
@@ -1695,12 +1695,12 @@ fn worker_term_siginfo_preserves_red_zone_and_restores_argument_registers() {
 
 #[test]
 fn worker_child_siginfo_wakes_sigsuspend_without_reaping() {
-    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    let role = super::channel::Role::Linux;
-    super::memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let role = super::guest_memory_layout::Role::Linux;
+    super::guest_memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
     let entry = RAM.start(role).0.to_le_bytes();
-    let base = super::memory::SIGNAL_ACTIONS + (SIGCHLD as usize - 1) * 32;
+    let base = super::guest_memory::SIGNAL_ACTIONS + (SIGCHLD as usize - 1) * 32;
     assert!(RAM.write(base, &entry));
     assert!(RAM.write(base + 8, &0x04000004u64.to_le_bytes()));
     assert!(RAM.write(base + 16, &entry));
@@ -1714,7 +1714,7 @@ fn worker_child_siginfo_wakes_sigsuspend_without_reaping() {
         group.slots[0].suspend_mask = Some(0);
         group.worker_terminated(0, termination).unwrap();
         let mut regs = Registers::new();
-        vmx::USER_RSP.set(super::memory::boot::INITIAL_SP as u64);
+        vmx::USER_RSP.set(super::guest_memory::launch_packet_limits::INITIAL_SP as u64);
         assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
         vmx::USER_RSP.set(0);
         assert_eq!(regs.gpr[5], SIGCHLD);
@@ -1731,16 +1731,16 @@ fn worker_child_siginfo_wakes_sigsuspend_without_reaping() {
 
 #[test]
 fn worker_onstack_selects_registered_stack_and_checks_frame_bounds() {
-    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    let role = super::channel::Role::Linux;
-    super::memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
-    let action = super::memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
+    let role = super::guest_memory_layout::Role::Linux;
+    super::guest_memory::Ept::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let action = super::guest_memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
     let entry = RAM.start(role).0.to_le_bytes();
     assert!(RAM.write(action, &entry));
     assert!(RAM.write(action + 8, &0x0c000000u64.to_le_bytes()));
     assert!(RAM.write(action + 16, &entry));
-    let sp = super::memory::boot::INITIAL_SP & !15;
+    let sp = super::guest_memory::launch_packet_limits::INITIAL_SP & !15;
     let end = sp - 512;
     let mut group = Threads::new();
     let stack = &mut group.slots[0].signal_stack;
@@ -1765,14 +1765,14 @@ fn worker_onstack_selects_registered_stack_and_checks_frame_bounds() {
 
 #[test]
 fn private_futex_hint_survives_a_colliding_wake() {
-    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    super::memory::Ept::new().init(&RAM, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    super::guest_memory::Ept::new().init(&RAM, super::guest_memory_layout::Role::Linux, crate::TEST_PROGRAM).unwrap();
     let mut group = Threads::new();
-    let addr = super::memory::boot::STACK_COPY_START;
+    let addr = super::guest_memory::launch_packet_limits::STACK_COPY_START;
     let collision = addr + 256;
     assert_eq!(futex_queue::bucket(addr), futex_queue::bucket(collision));
-    let hint = super::shim_syscalls::FUTEX_HINTS + usize::from(futex_queue::bucket(addr));
+    let hint = super::shim_local_syscalls::FUTEX_HINTS + usize::from(futex_queue::bucket(addr));
     let published = || {
         let mut byte = [0];
         assert!(RAM.read(hint, &mut byte));

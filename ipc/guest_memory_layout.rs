@@ -13,7 +13,7 @@ mod reply_wait;
 #[path = "lane.rs"]
 pub(crate) mod lane;
 #[path = "shared_region.rs"]
-pub mod region;
+pub mod shared_region;
 #[path = "local_stream.rs"]
 pub mod local_stream;
 #[path = "stream_read_ahead.rs"]

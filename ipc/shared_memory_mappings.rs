@@ -2,28 +2,28 @@
 
 #[path = "guest_memory_layout.rs"]
 #[allow(dead_code)]
-pub(crate) mod channel;
-use channel::{Direction, Endpoint, Page, MAX_FRAME};
+pub(crate) mod guest_memory_layout;
+use guest_memory_layout::{Direction, Endpoint, Page, MAX_FRAME};
 
 #[cfg_attr(not(test), link_section = ".regions")]
 #[used]
-pub static REGIONS: [channel::region::Control; channel::REGION_PAGES] =
-    [const { channel::region::Control::pair() }; channel::REGION_PAGES];
+pub static REGIONS: [guest_memory_layout::shared_region::Control; guest_memory_layout::REGION_PAGES] =
+    [const { guest_memory_layout::shared_region::Control::pair() }; guest_memory_layout::REGION_PAGES];
 
 // The monitor maps the first array writable and the second read-only.
 // Absent grants leave the corresponding addresses unmapped.
 #[cfg_attr(not(test), link_section = ".stream_ipc")]
 #[used]
-pub static STREAMS: [[channel::local_stream::Endpoints; 2]; channel::REGION_PAGES] =
-    [const { [const { channel::local_stream::Endpoints::empty() }; 2] }; channel::REGION_PAGES];
+pub static STREAMS: [[guest_memory_layout::local_stream::Endpoints; 2]; guest_memory_layout::REGION_PAGES] =
+    [const { [const { guest_memory_layout::local_stream::Endpoints::empty() }; 2] }; guest_memory_layout::REGION_PAGES];
 
 // Use spare index space for path bytes at link time, leaving more room
 // below the kernel entry point for the service stack and its guard page.
 #[cfg(kernel_index)]
 mod index {
-    use crate::files::package::PACKAGE_META as FILES;
-    use crate::files::{IndexPart, PackedIndex};
-    use super::channel::{index_entries, index_path_bytes};
+    use crate::open_files::package::PACKAGE_META as FILES;
+    use crate::open_files::{IndexPart, PackedIndex};
+    use super::guest_memory_layout::{index_entries, index_path_bytes};
     const PARTS: (&[(&str, u64)], &[(&str, u64)]) = FILES.split_at(index_entries(FILES));
 
     #[link_section = ".image_index"]
@@ -39,21 +39,21 @@ pub(crate) use index::INDEX;
 // Private zero-filled database and rollback journal in the kernel guest.
 #[cfg(role = "kernel")]
 #[cfg_attr(not(test), link_section = ".kernel_files")]
-pub(crate) static DB_FILES: [crate::files::DatabaseFile; 2] = [const { crate::files::DatabaseFile::new() }; 2];
+pub(crate) static DB_FILES: [crate::open_files::DatabaseFile; 2] = [const { crate::open_files::DatabaseFile::new() }; 2];
 
 #[cfg(all(role = "kernel", not(test), not(large_tmpfs)))]
 #[link_section = ".temporary_blocks"]
-pub(crate) static TEMPORARY_BLOCKS: crate::files::temporary_file::Storage<{ crate::files::TEMP_BLOCKS }> =
-    crate::files::temporary_file::Storage::empty();
+pub(crate) static TEMPORARY_BLOCKS: crate::open_files::tmpfs_file_storage::Storage<{ crate::open_files::TEMP_BLOCKS }> =
+    crate::open_files::tmpfs_file_storage::Storage::empty();
 
 #[cfg(all(role = "kernel", not(test)))]
-pub(crate) fn temporary_blocks() -> &'static crate::files::temporary_file::Storage<{ crate::files::TEMP_BLOCKS }> {
+pub(crate) fn temporary_blocks() -> &'static crate::open_files::tmpfs_file_storage::Storage<{ crate::open_files::TEMP_BLOCKS }> {
     #[cfg(not(large_tmpfs))]
     { &TEMPORARY_BLOCKS }
     #[cfg(large_tmpfs)]
     {
         unsafe extern "C" {
-            static container_storage: crate::files::temporary_file::Storage<{ crate::files::TEMP_BLOCKS }>;
+            static container_storage: crate::open_files::tmpfs_file_storage::Storage<{ crate::open_files::TEMP_BLOCKS }>;
         }
         // SAFETY: guest_layout.ld reserves the page-aligned zero-filled segment
         // for this service kernel. Block contains only zero-valid atomics.
@@ -86,12 +86,12 @@ pub static WEB_REQUEST: Page = Page::empty();
 pub static WEB_RESPONSE: Page = Page::empty();
 #[cfg_attr(not(test), link_section = ".ipc.socket_call")]
 #[cfg_attr(not(test), no_mangle)]
-pub static SOCKET_CALL: [Page; channel::SOCKET_ENDPOINTS] =
-    [const { Page::empty() }; channel::SOCKET_ENDPOINTS];
+pub static SOCKET_CALL: [Page; guest_memory_layout::SOCKET_ENDPOINTS] =
+    [const { Page::empty() }; guest_memory_layout::SOCKET_ENDPOINTS];
 #[cfg_attr(not(test), link_section = ".ipc.socket_return")]
 #[cfg_attr(not(test), no_mangle)]
-pub static SOCKET_RETURN: [Page; channel::SOCKET_ENDPOINTS] =
-    [const { Page::empty() }; channel::SOCKET_ENDPOINTS];
+pub static SOCKET_RETURN: [Page; guest_memory_layout::SOCKET_ENDPOINTS] =
+    [const { Page::empty() }; guest_memory_layout::SOCKET_ENDPOINTS];
 #[cfg(all(role = "kernel", app_fault_test))]
 #[cfg_attr(not(test), link_section = ".ipc.report")]
 #[cfg_attr(not(test), no_mangle)]
@@ -100,8 +100,8 @@ pub static FAULT_REPORT: core::sync::atomic::AtomicU8 = core::sync::atomic::Atom
 #[cfg(all(role = "kernel", linux_diagnostic))]
 #[cfg_attr(not(test), link_section = ".ipc.report")]
 #[cfg_attr(not(test), no_mangle)]
-pub static LINUX_REPORT: [core::sync::atomic::AtomicU8; channel::REPORT_BYTES] =
-    [const { core::sync::atomic::AtomicU8::new(0) }; channel::REPORT_BYTES];
+pub static LINUX_REPORT: [core::sync::atomic::AtomicU8; guest_memory_layout::REPORT_BYTES] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; guest_memory_layout::REPORT_BYTES];
 
 #[cfg(any(role = "app", role = "web"))]
 unsafe extern "C" {
@@ -151,8 +151,8 @@ impl Link {
         Self::open(dir)
     }
     #[cfg(role = "kernel")]
-    pub fn packages() -> channel::PackageSlots<'static> {
-        channel::PackageSlots::replies(&SOCKET_RETURN)
+    pub fn packages() -> guest_memory_layout::PackageSlots<'static> {
+        guest_memory_layout::PackageSlots::replies(&SOCKET_RETURN)
     }
     #[cfg(role = "kernel")]
     pub fn socket_endpoint(slot: usize) -> Endpoint<'static> {
@@ -179,7 +179,7 @@ impl Link {
             // Pair publication with the monitor's arm-then-recheck sequence.
             if endpoint.peer_armed() {
                 core::hint::black_box(core::arch::x86_64::__cpuid_count(
-                    channel::DOORBELL_LEAF, channel::SOCKET_BELL_BASE + slot as u32));
+                    guest_memory_layout::DOORBELL_LEAF, guest_memory_layout::SOCKET_BELL_BASE + slot as u32));
             }
         }
         sent
@@ -188,7 +188,7 @@ impl Link {
     #[cfg(all(role = "kernel", not(test)))]
     pub fn signal(handle: u32) {
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        core::hint::black_box(core::arch::x86_64::__cpuid_count(channel::DOORBELL_LEAF, handle));
+        core::hint::black_box(core::arch::x86_64::__cpuid_count(guest_memory_layout::DOORBELL_LEAF, handle));
     }
 
     pub fn send(&self, bytes: &[u8]) -> bool {
@@ -212,7 +212,7 @@ impl Link {
         // Acknowledge before sending so simultaneous sends cannot deadlock.
         // While blocked, retain the private snapshot in this link's scratch.
         if self.queued == 0 && !closed() {
-            if let channel::Received::Message(n) = self.endpoint.receive_ethernet_peer(&mut self.scratch) {
+            if let guest_memory_layout::Received::Message(n) = self.endpoint.receive_ethernet_peer(&mut self.scratch) {
                 self.queued = n;
             }
         }
@@ -233,7 +233,7 @@ impl Link {
         let received = self.endpoint.try_receive(&mut self.scratch);
         #[cfg(not(role = "kernel"))]
         let received = self.endpoint.receive(&mut self.scratch);
-        let channel::Received::Message(size) = received else {
+        let guest_memory_layout::Received::Message(size) = received else {
             return None;
         };
         Some(&self.scratch[..size])
@@ -276,11 +276,11 @@ fn peer_frames_survive_simultaneous_backpressure_in_order() {
     assert_eq!(pending, 64);
     assert!(peer.send(&[4; 64]));
     let mut frame = [0; 64];
-    assert_eq!(peer.receive_ethernet_peer(&mut frame), channel::Received::Message(64));
+    assert_eq!(peer.receive_ethernet_peer(&mut frame), guest_memory_layout::Received::Message(64));
     assert_eq!(frame, [1; 64]);
     assert_eq!(port.poll_ethernet_peer(&[3; 64], &mut pending).unwrap(), &[2; 64]);
     assert_eq!(pending, 0);
-    assert_eq!(peer.receive_ethernet_peer(&mut frame), channel::Received::Message(64));
+    assert_eq!(peer.receive_ethernet_peer(&mut frame), guest_memory_layout::Received::Message(64));
     assert_eq!(frame, [3; 64]);
     assert_eq!(port.poll_ethernet_peer(&[], &mut pending).unwrap(), &[4; 64]);
 }

@@ -74,7 +74,7 @@ fn concurrent_writers_can_finish_records_on_every_lane() {
 
 #[test]
 fn region_close_discards_pending_bytes_before_reuse() {
-    use super::{local_stream::Endpoints as Page, region::Control};
+    use super::{local_stream::Endpoints as Page, shared_region::Control};
     let (a, b) = (Page::empty(), Page::empty());
     let control = Control::pair();
     let x = Stream::new(&a, &b).with_control(&control);

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! Translate Linux control messages to the service wire format. The caller
 //! provides the address-space accessors. Only the service installs handles.
-use super::syscall_table::numbers::RIGHTS_TRUNCATED;
+use super::syscall_table::service_request_numbers::RIGHTS_TRUNCATED;
 
 pub const RIGHTS_LIMIT: usize = 8;
 pub const RIGHTS_BYTES: usize = 4 * RIGHTS_LIMIT;

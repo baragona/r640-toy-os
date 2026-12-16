@@ -80,8 +80,8 @@ pub(super) struct Disposition {
 }
 impl Disposition {
     pub(super) fn read(ram: &Ram, number: u64) -> Option<Self> {
-        let base = super::super::memory::SIGNAL_ACTIONS + super::super::shim_syscalls::action_offset(number, false)?;
-        let mut record = super::super::shim_syscalls::SignalAction::default();
+        let base = super::super::guest_memory::SIGNAL_ACTIONS + super::super::shim_local_syscalls::action_offset(number, false)?;
+        let mut record = super::super::shim_local_syscalls::SignalAction::default();
         ram.read(base, &mut record).then_some(())?;
         let [handler, flags, restorer, mask] = record.as_chunks::<8>().0 else { return None };
         let signal = SignalDelivery { alternate: false, info: None, number, handler: u64::from_le_bytes(*handler),

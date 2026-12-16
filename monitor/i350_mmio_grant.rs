@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Function zero is exclusively assigned. Only the monitor maps its BAR.
 // No guest operand is interpreted as a register offset, DMA base or host pointer.
-use super::memory::DMA;
+use super::guest_memory::DMA;
 use crate::mmio::Mmio;
-use crate::ticks;
+use crate::tsc_ticks;
 use core::hint::spin_loop;
 
 const RCTL: usize = 0x100;
@@ -31,9 +31,9 @@ struct Port {
 }
 impl Port {
     fn wait_for(&self, offset: usize, mask: u32, expected: u32) -> Option<()> {
-        let start = ticks::read();
+        let start = tsc_ticks::read();
         while self.regs.r32(offset)? & mask != expected {
-            if ticks::read().wrapping_sub(start) > 3_000_000_000 {
+            if tsc_ticks::read().wrapping_sub(start) > 3_000_000_000 {
                 return None;
             }
             spin_loop();
@@ -65,8 +65,8 @@ impl Port {
         const STATUS: usize = 0x08;
         const RESET_SETTLE_TSC_TICKS: u64 = 300_000_000;
         port.regs.r32(STATUS)?; // flush the posted reset before waiting for auto-load
-        let start = ticks::read();
-        while ticks::read().wrapping_sub(start) < RESET_SETTLE_TSC_TICKS {
+        let start = tsc_ticks::read();
+        while tsc_ticks::read().wrapping_sub(start) < RESET_SETTLE_TSC_TICKS {
             spin_loop();
         }
         port.wait_for(CTRL, RESET, 0)?;

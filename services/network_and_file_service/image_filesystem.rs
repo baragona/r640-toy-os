@@ -22,7 +22,7 @@ impl IndexPart {
 #[cfg(any(test, kernel_index))]
 #[repr(C)]
 pub struct PackedIndex<const N: usize, const B: usize> {
-    records: [crate::mappings::channel::IndexRecord; N],
+    records: [crate::shared_memory_mappings::guest_memory_layout::IndexRecord; N],
     paths: [u8; B],
 }
 

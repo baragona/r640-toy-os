@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-use crate::mappings::{
-    channel::{PREFIX_BYTES, PREFIX_START, REQUEST_BYTES, RESPONSE_BYTES, TOKEN_BYTES},
+use crate::shared_memory_mappings::{
+    guest_memory_layout::{PREFIX_BYTES, PREFIX_START, REQUEST_BYTES, RESPONSE_BYTES, TOKEN_BYTES},
     Link,
 };
 
@@ -10,25 +10,25 @@ use crate::mappings::{
 #[cfg(linux_diagnostic)]
 #[path = "../monitor/resource_manager_calls.rs"]
 #[allow(dead_code)]
-mod abi;
+mod resource_manager_calls;
 #[cfg(linux_diagnostic)]
-use crate::mappings::PROBE;
+use crate::shared_memory_mappings::PROBE;
 
 pub fn run() -> ! {
     #[cfg(linux_diagnostic)]
     {
         use core::arch::x86_64::__cpuid_count;
         use core::sync::atomic::Ordering::Relaxed;
-        assert_eq!(core::ptr::addr_of!(PROBE) as usize, abi::PAGE_WINDOW);
+        assert_eq!(core::ptr::addr_of!(PROBE) as usize, resource_manager_calls::PAGE_WINDOW);
         let map = |op| assert_eq!(__cpuid_count(op + 1, 0).eax, 0);
-        map(abi::MAP_WRITE);
+        map(resource_manager_calls::MAP_WRITE);
         PROBE.store(0xb017, Relaxed);
-        map(abi::MAP_READ);
+        map(resource_manager_calls::MAP_READ);
         assert_eq!(PROBE.load(Relaxed), 0xb017);
-        map(abi::UNMAP);
-        map(abi::MAP_READ);
+        map(resource_manager_calls::UNMAP);
+        map(resource_manager_calls::MAP_READ);
         assert_eq!(PROBE.load(Relaxed), 0xb017);
-        map(abi::UNMAP);
+        map(resource_manager_calls::UNMAP);
     }
 
     let mut kernel = Link::first();
@@ -40,11 +40,11 @@ pub fn run() -> ! {
             };
             #[cfg(app_fault_test)]
             if &message[PREFIX_START..] == b"ept!" {
-                crate::mappings::check_readonly_page();
+                crate::shared_memory_mappings::check_readonly_page();
             }
             #[cfg(app_fault_test)]
             if &message[PREFIX_START..] == b"test" {
-                crate::mappings::exercise_app_fault();
+                crate::shared_memory_mappings::exercise_app_fault();
             }
             if &message[PREFIX_START..] != b"ping" {
                 continue;
@@ -58,7 +58,7 @@ pub fn run() -> ! {
             });
             kernel.send(&reply);
         } else {
-            crate::mappings::park_until_request();
+            crate::shared_memory_mappings::park_until_request();
         }
     }
 }

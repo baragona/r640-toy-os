@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-use crate::mappings::{
-    channel::{TOKEN_BYTES, WEB_LIMIT},
+use crate::shared_memory_mappings::{
+    guest_memory_layout::{TOKEN_BYTES, WEB_LIMIT},
     Link,
 };
-use crate::net::{checksum, ADDRESS};
+use crate::ethernet_ipv4_udp::{checksum, ADDRESS};
 
 const IP: usize = 14;
 const TCP: usize = IP + 20;
@@ -101,7 +101,7 @@ impl Server {
     }
     pub fn local_dial(&self) -> bool { self.peer_ip == ADDRESS }
     fn next_hop(&self) -> [u8; 4] {
-        crate::route::next_hop(self.peer_ip, crate::net::GATEWAY, 24)
+        crate::ipv4_route_config::next_hop(self.peer_ip, crate::ethernet_ipv4_udp::GATEWAY, 24)
     }
     pub fn dial_packet(&mut self, mac: [u8; 6], now: u64, out: &mut [u8]) -> Option<usize> {
         if now < self.retry_at {
@@ -112,7 +112,7 @@ impl Server {
             self.peer_mac = mac;
         }
         let n = match self.phase {
-            Phase::Resolving => crate::route::who_has(out, mac, self.next_hop()),
+            Phase::Resolving => crate::ipv4_route_config::who_has(out, mac, self.next_hop()),
             Phase::Connecting => self.emit(out, self.tx.wrapping_sub(1), SYN, &[]),
             _ => None,
         }?;
@@ -163,7 +163,7 @@ impl Server {
     }
     pub fn receive(&mut self, p: &[u8], mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
         if self.phase == Phase::Resolving {
-            self.peer_mac = crate::route::resolved(p, *mac, self.next_hop())?;
+            self.peer_mac = crate::ipv4_route_config::resolved(p, *mac, self.next_hop())?;
             self.phase = Phase::Connecting;
             self.retry_at = 0;
             return self.dial_packet(*mac, 0, out);

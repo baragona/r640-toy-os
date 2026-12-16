@@ -1,20 +1,20 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 use super::{
-    capability::{Right, Space},
+    capabilities::{Right, Space},
     resource_manager_calls::*,
 };
 
-use super::channel::EXTRA_REPLIES;
+use super::guest_memory_layout::EXTRA_REPLIES;
 fn reply_slot(mailbox: usize) -> Option<usize> {
-    use super::channel::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
+    use super::guest_memory_layout::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
     // Mailbox identities retain the bank stride, but only live endpoints
     // need a slot in the manager's capability namespace.
     let index = if mailbox < PRIMARY_ENDPOINTS {
         mailbox
-    } else if mailbox >= super::channel::SECOND_MAILBOX_BASE {
-        let slot = mailbox - super::channel::SECOND_MAILBOX_BASE;
-        if slot >= super::channel::ADDITIONAL_ENDPOINTS { return None; }
+    } else if mailbox >= super::guest_memory_layout::SECOND_MAILBOX_BASE {
+        let slot = mailbox - super::guest_memory_layout::SECOND_MAILBOX_BASE;
+        if slot >= super::guest_memory_layout::ADDITIONAL_ENDPOINTS { return None; }
         PRIMARY_ENDPOINTS + PEER_ENDPOINTS + slot
     } else {
         let peer = mailbox.checked_sub(SOCKET_ENDPOINTS)?;
@@ -277,7 +277,7 @@ mod tests {
         let mut receiver = Space::<2>::new();
         bind_reply(&mut issuer, 0, 45 << 8, &[0], &[true; 2]).unwrap();
         let aliases = [0, 1].map(|slot|
-            super::super::capability::Transfer::resolve(&issuer, 6, 16 << 8 | slot).unwrap());
+            super::super::capabilities::Transfer::resolve(&issuer, 6, 16 << 8 | slot).unwrap());
         for alias in &aliases { alias.grant(&mut receiver).unwrap(); }
         for alias in &aliases {
             assert!(unbind_reply(&mut issuer, 45, |r| receiver.contains(r)).is_none());
@@ -366,10 +366,10 @@ fn only_the_matching_terminal_receipt_releases_the_exec_slot() {
 
 #[test]
 fn manager_reply_slots_pack_only_configured_endpoints() {
-    use super::channel::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
-    use super::channel::{SECOND_MAILBOX_BASE, ADDITIONAL_ENDPOINTS};
+    use super::guest_memory_layout::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
+    use super::guest_memory_layout::{SECOND_MAILBOX_BASE, ADDITIONAL_ENDPOINTS};
     let end = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
-    assert_eq!(end, super::channel::REPLY_END);
+    assert_eq!(end, super::guest_memory_layout::REPLY_END);
     let expected = (16..20).chain(EXTRA_REPLIES..end);
     let mailboxes = (0..PRIMARY_ENDPOINTS).chain(SOCKET_ENDPOINTS..SOCKET_ENDPOINTS + PEER_ENDPOINTS)
         .chain(SECOND_MAILBOX_BASE..SECOND_MAILBOX_BASE + ADDITIONAL_ENDPOINTS);
@@ -382,7 +382,7 @@ fn manager_reply_slots_pack_only_configured_endpoints() {
 
 #[test]
 fn reply_grants_keep_handle_bits_above_the_low_byte() {
-    use super::capability::Transfer;
+    use super::capabilities::Transfer;
     let mut issuer = Space::<257>::new();
     let mut service = Space::<8>::new();
     issuer.install(0, Right::Namespace(3)).unwrap();

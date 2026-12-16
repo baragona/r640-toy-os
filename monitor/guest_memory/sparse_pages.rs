@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Sparse private data above the first PML4 slot. Only the monitor's records
 //! determine the backing used for syscall copies, never a guest page walk.
-use super::{GuestPage, OwnedPage, PAGE, Ram, Relaxed, reservations::Reservations, shim_paging};
+use super::{GuestPage, OwnedPage, PAGE, Ram, Relaxed, reservations::Reservations, guest_page_tables};
 
 pub(super) const START: usize = 1 << 39;
 pub(super) const HIDDEN: u8 = 32;
 // Each independent commitment needs one run, regardless of byte size.
 // This metadata budget never increases the process's physical heap grant.
-const RUNS: usize = super::super::channel::budget(option_env!("SPARSE_RUNS"), 128, 2048);
+const RUNS: usize = super::super::guest_memory_layout::budget(option_env!("SPARSE_RUNS"), 128, 2048);
 // A 1 GiB window needs at most 512 leaf tables and two ancestors.
 // Keep the existing frame budget even when tracking more runs within it.
 const TABLES: usize = match RUNS + 2 { 0..64 => 64, 515.. => 514, n => n };
@@ -59,7 +59,7 @@ impl Sparse {
     }
 
     fn entry(&self, addr: usize, shift: usize) -> Option<usize> {
-        let base = if shift == 39 { shim_paging::PROCESS_ROOT } else { self.table(addr, shift + 9)? };
+        let base = if shift == 39 { guest_page_tables::PROCESS_ROOT } else { self.table(addr, shift + 9)? };
         Some(base + ((addr >> shift) & 511) * 8)
     }
 
@@ -452,7 +452,7 @@ fn sparse_commit_uses_only_the_private_heap() {
         assert!(RAM.read(guest_pte_address(p), &mut low));
         assert_eq!(low, [0;8]);
     }
-    let mut entry = shim_paging::PROCESS_ROOT;
+    let mut entry = guest_page_tables::PROCESS_ROOT;
     for shift in [39,30,21,12] {
         let mut bytes = [0;8];
         assert!(RAM.read(entry + ((addr >> shift) & 511) * 8, &mut bytes));

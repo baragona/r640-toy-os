@@ -69,12 +69,12 @@ fn fast_reader_cannot_release_a_slow_readers_slot() {
 
 #[allow(dead_code)]
 #[path = "../shared_region.rs"]
-mod region;
+mod shared_region;
 
 #[test]
 fn departing_reader_can_delay_only_the_racing_publication() {
     loom::model(|| {
-        let control = Arc::new(region::Control::new(0b111));
+        let control = Arc::new(shared_region::Control::new(0b111));
         let bytes = [AtomicU8::new(1)];
         let head = AtomicU32::new(1);
         let live = AtomicU32::new(1);
@@ -84,7 +84,7 @@ fn departing_reader_can_delay_only_the_racing_publication() {
         let exit = thread::spawn(move || peer.depart(2));
         let first = tx.broadcast(&control, &[2]).unwrap().unwrap();
         exit.join().unwrap();
-        assert_eq!(control.snapshot(), region::Snapshot { members: 3, epoch: 2 });
+        assert_eq!(control.snapshot(), shared_region::Snapshot { members: 3, epoch: 2 });
         assert_eq!(tx.broadcast(&control, &[2]), Ok(Some(1 - first)));
         let rx = lane::Consumer { bytes: &bytes, head: &head, cursor: &live };
         let mut out = [0];
@@ -96,7 +96,7 @@ fn departing_reader_can_delay_only_the_racing_publication() {
 #[test]
 fn simultaneous_departures_advance_epoch_once_per_member() {
     loom::model(|| {
-        let control = Arc::new(region::Control::new(0b111));
+        let control = Arc::new(shared_region::Control::new(0b111));
         let peer = control.clone();
         let exit = thread::spawn(move || peer.depart(1));
         control.depart(0);
@@ -105,7 +105,7 @@ fn simultaneous_departures_advance_epoch_once_per_member() {
         assert_eq!(state.members & 1, 0);
         assert_eq!(state.epoch, 4 - state.members.count_ones());
         exit.join().unwrap();
-        assert_eq!(control.snapshot(), region::Snapshot { members: 4, epoch: 3 });
+        assert_eq!(control.snapshot(), shared_region::Snapshot { members: 4, epoch: 3 });
     });
 }
 
@@ -113,7 +113,7 @@ fn simultaneous_departures_advance_epoch_once_per_member() {
 fn detaching_a_stalled_reader_never_releases_a_live_readers_slot() {
     loom::model(|| {
         let shared = Arc::new(([AtomicU8::new(1)], AtomicU32::new(0),
-            AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX), region::Control::new(0b111)));
+            AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX), shared_region::Control::new(0b111)));
         let peer = shared.clone();
         let reader = thread::spawn(move || {
             let (bytes, head, cursor, _, _) = &*peer;
@@ -140,7 +140,7 @@ fn detaching_a_stalled_reader_never_releases_a_live_readers_slot() {
 #[test]
 fn closing_a_pair_during_read_never_acknowledges_discarded_bytes() {
     loom::model(|| {
-        let control = Arc::new(region::Control::new(0b11));
+        let control = Arc::new(shared_region::Control::new(0b11));
         let peer = control.clone();
         let exit = thread::spawn(move || peer.depart(0));
         let bytes = [AtomicU8::new(42)];
@@ -162,7 +162,7 @@ fn closing_a_pair_during_read_never_acknowledges_discarded_bytes() {
 #[test]
 fn closing_a_pair_during_publication_never_commits_a_discarded_write() {
     loom::model(|| {
-        let control = Arc::new(region::Control::new(0b11));
+        let control = Arc::new(shared_region::Control::new(0b11));
         let bytes = [AtomicU8::new(0)];
         let head = AtomicU32::new(0);
         let cursor = AtomicU32::new(0);
@@ -186,7 +186,7 @@ fn closing_a_pair_during_publication_never_commits_a_discarded_write() {
 fn broadcast_checks_both_endpoints_even_when_the_region_stays_open() {
     for departing in [0, 1, 2] {
         loom::model(move || {
-            let control = Arc::new(region::Control::new(0b111));
+            let control = Arc::new(shared_region::Control::new(0b111));
             let peer = control.clone();
             let exit = thread::spawn(move || peer.depart(departing));
             let bytes = [AtomicU8::new(42)];
@@ -213,13 +213,13 @@ fn broadcast_checks_both_endpoints_even_when_the_region_stays_open() {
 
 #[allow(dead_code)]
 #[path = "../../monitor/vcpu_doorbells.rs"]
-mod doorbells;
+mod vcpu_doorbells;
 
 #[test]
 fn notification_racing_park_publishes_data_without_disturbing_neighbors() {
     use loom::sync::atomic::Ordering::Relaxed;
     loom::model(|| {
-        let state = Arc::new((doorbells::Doorbells::<2>::new(), AtomicU32::new(0)));
+        let state = Arc::new((vcpu_doorbells::Doorbells::<2>::new(), AtomicU32::new(0)));
         state.0.wait(32);
         let sender = state.clone();
         let send = thread::spawn(move || {
@@ -240,7 +240,7 @@ fn notification_racing_park_publishes_data_without_disturbing_neighbors() {
 fn a_retired_cursor_cannot_poison_a_surviving_broadcast() {
     use loom::sync::atomic::Ordering::Release;
     loom::model(|| {
-        let pair = Arc::new((region::Control::new(0b111), AtomicU32::new(0)));
+        let pair = Arc::new((shared_region::Control::new(0b111), AtomicU32::new(0)));
         let retired = pair.clone();
         let exit = thread::spawn(move || {
             retired.0.depart(1);
@@ -269,7 +269,7 @@ fn a_retired_cursor_cannot_poison_a_surviving_broadcast() {
 fn a_retired_writer_cannot_turn_closure_into_a_cursor_error() {
     use loom::sync::atomic::Ordering::Release;
     loom::model(|| {
-        let pair = Arc::new((region::Control::new(0b111), AtomicU32::new(0)));
+        let pair = Arc::new((shared_region::Control::new(0b111), AtomicU32::new(0)));
         let writer = pair.clone();
         let exit = thread::spawn(move || {
             writer.0.depart(0);
@@ -294,7 +294,7 @@ mod reply_wait;
 fn racing_reply_cannot_leave_a_socket_parked() {
     use loom::sync::atomic::Ordering::{Acquire, Release};
     loom::model(|| {
-        let shared = Arc::new((doorbells::Doorbells::<1>::new(), AtomicU8::new(0), AtomicU32::new(0)));
+        let shared = Arc::new((vcpu_doorbells::Doorbells::<1>::new(), AtomicU8::new(0), AtomicU32::new(0)));
         let server = shared.clone();
         let sender = thread::spawn(move || {
             server.2.store(1, Release);
@@ -315,7 +315,7 @@ fn racing_reply_cannot_leave_a_socket_parked() {
 fn departing_reader_never_consumes_the_next_lap() {
     use loom::sync::atomic::Ordering::Relaxed;
     loom::model(|| {
-        let shared = Arc::new((region::Control::new(0b111), [AtomicU8::new(1)],
+        let shared = Arc::new((shared_region::Control::new(0b111), [AtomicU8::new(1)],
             AtomicU32::new(1), AtomicU32::new(0), AtomicU32::new(1)));
         let writer = shared.clone();
         let reuse = thread::spawn(move || {

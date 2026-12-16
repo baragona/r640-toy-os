@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-use super::syscall_table::{numbers::{READV, RECVMSG, SENDMSG}, WRITEV};
+use super::syscall_table::{service_request_numbers::{READV, RECVMSG, SENDMSG}, WRITEV};
 
 const IOV_MAX: usize = 1024; // Linux UIO_MAXIOV
 

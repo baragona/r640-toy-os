@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-use super::memory::{boot, Ram, BOOT_INFO};
+use super::guest_memory::{launch_packet_limits, Ram, BOOT_INFO};
 
 const SELF_EXE: &[u8] = b"/proc/self/exe";
 
@@ -27,18 +27,18 @@ pub fn read_exe_link(ram: &Ram, path: usize, dst: usize, capacity: usize, execut
     Some(n as i64)
 }
 
-const STRINGS: usize = boot::INITIAL_SP + boot::STRING_OFFSET;
+const STRINGS: usize = launch_packet_limits::INITIAL_SP + launch_packet_limits::STRING_OFFSET;
 
 // Keep at most one page of argv per worker, private to its service bank.
 // Follow the argument offsets: script interpreters can append arguments
 // physically after the environment, so the string arena is not an argv slice.
 pub(super) struct CommandLine {
-    bytes: [u8; super::memory::PAGE],
+    bytes: [u8; super::guest_memory::PAGE],
     len: usize,
     pid: u32,
 }
 impl CommandLine {
-    pub const fn new() -> Self { Self { bytes: [0; super::memory::PAGE], len: 0, pid: 0 } }
+    pub const fn new() -> Self { Self { bytes: [0; super::guest_memory::PAGE], len: 0, pid: 0 } }
 
     pub fn replace(&mut self, pid: u32, args: &Arguments) {
         self.pid = pid;
@@ -65,8 +65,8 @@ impl CommandLine {
 /// Copy every user pointer before replacing the old address space.
 pub struct Arguments {
     counts: [usize; 2],
-    offsets: [usize; boot::EXEC_POINTERS],
-    strings: [u8; boot::INITIAL_STACK_END - STRINGS],
+    offsets: [usize; launch_packet_limits::EXEC_POINTERS],
+    strings: [u8; launch_packet_limits::INITIAL_STACK_END - STRINGS],
     used: usize,
     filename_offset: usize,
     session: [u8; 8],
@@ -74,7 +74,7 @@ pub struct Arguments {
 
 impl Arguments {
     pub const fn new() -> Self {
-        Self { counts: [0; 2], offsets: [0; boot::EXEC_POINTERS], strings: [0; boot::INITIAL_STACK_END - STRINGS],
+        Self { counts: [0; 2], offsets: [0; launch_packet_limits::EXEC_POINTERS], strings: [0; launch_packet_limits::INITIAL_STACK_END - STRINGS],
             used: 0, filename_offset: 0, session: [0; 8] }
     }
 
@@ -182,7 +182,7 @@ impl Arguments {
                     *self.offsets.get_mut(count).ok_or(7)? = self.used;
                     // Vector storage exhaustion is E2BIG, not a pathname length error.
                     let remaining = self.strings.get_mut(self.used..).ok_or(7)?;
-                    self.used += super::linux_syscalls::copy_cstr(source, addr, remaining)
+                    self.used += super::forwarded_linux_syscalls::copy_cstr(source, addr, remaining)
                         .map_err(|errno| if errno == 36 { 7 } else { errno })?;
                     count += 1;
                 }
@@ -194,7 +194,7 @@ impl Arguments {
         self.strings.get_mut(self.used..end).ok_or(7)?.copy_from_slice(allowed);
         *self.strings.get_mut(end).ok_or(7)? = 0;
         self.used = end + 1;
-        source.read(super::memory::SESSION_LEADER, &mut self.session).then_some(()).ok_or(14)
+        source.read(super::guest_memory::SESSION_LEADER, &mut self.session).then_some(()).ok_or(14)
     }
 
     /// Decode a manager-owned request: argc and envc bytes followed by
@@ -243,20 +243,20 @@ impl Arguments {
     pub fn install(&self, dest: &Ram, ids: u64) -> Result<(), i32> {
         let record = |offset, value: u64| dest.write(BOOT_INFO + offset, &value.to_ne_bytes()).then_some(()).ok_or(14);
         for (index, &offset) in self.offsets[..self.counts.iter().sum()].iter().enumerate() {
-            dest.write(boot::INITIAL_SP + index * 8, &(STRINGS + offset).to_ne_bytes()).then_some(()).ok_or(14)?;
+            dest.write(launch_packet_limits::INITIAL_SP + index * 8, &(STRINGS + offset).to_ne_bytes()).then_some(()).ok_or(14)?;
         }
         for (group, count) in self.counts.into_iter().enumerate() {
-            record(core::mem::offset_of!(boot::Boot, exec_counts) + group * 8, count as u64)?;
+            record(core::mem::offset_of!(launch_packet_limits::Boot, exec_counts) + group * 8, count as u64)?;
         }
-        record(core::mem::offset_of!(boot::Boot, exec_filename), (STRINGS + self.filename_offset) as u64)?;
+        record(core::mem::offset_of!(launch_packet_limits::Boot, exec_filename), (STRINGS + self.filename_offset) as u64)?;
         dest.write(STRINGS, &self.strings[..self.used]).then_some(()).ok_or(14)?;
-        dest.write(super::memory::SESSION_LEADER, &self.session).then_some(()).ok_or(14)?;
-        record(core::mem::offset_of!(boot::Boot, exec_pid), ids)
+        dest.write(super::guest_memory::SESSION_LEADER, &self.session).then_some(()).ok_or(14)?;
+        record(core::mem::offset_of!(launch_packet_limits::Boot, exec_pid), ids)
     }
 }
 
 pub fn prepare(source: &Ram, dest: &Ram, allowed: &[u8], path: usize, vectors: [usize; 2], ids: u64) -> Result<(), i32> {
-    static CAPTURE: super::lock::Lock<Arguments> = super::lock::Lock::new(Arguments::new());
+    static CAPTURE: super::monitor_lock::Lock<Arguments> = super::monitor_lock::Lock::new(Arguments::new());
     CAPTURE.wait(|args| {
         args.capture(source, allowed, path, vectors)?;
         args.install(dest, ids)
@@ -265,12 +265,12 @@ pub fn prepare(source: &Ram, dest: &Ram, allowed: &[u8], path: usize, vectors: [
 
 #[test]
 fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
-    use super::memory::{Ept, LinuxPages};
+    use super::guest_memory::{Ept, LinuxPages};
     static HIGH: LinuxPages = LinuxPages::new();
     static SOURCE: Ram = Ram::with_linux_pages(&HIGH);
     static CHILD: Ram = Ram::new();
-    Ept::new().init(&SOURCE, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
-    let base = boot::INITIAL_STACK_END - 256;
+    Ept::new().init(&SOURCE, super::guest_memory_layout::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let base = launch_packet_limits::INITIAL_STACK_END - 256;
     assert!(SOURCE.user_range(base, 256, true));
     assert!(SOURCE.write(base, &[0; 256]));
     assert!(SOURCE.write(base, b"/proc/self/exe\0"));
@@ -306,20 +306,20 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     assert_eq!(prepare(&SOURCE, &CHILD, b"/bin/tool", base, [usize::MAX, 0], 27), Err(14));
     prepare(&SOURCE, &CHILD, b"/bin/tool", base, vecs, 27).unwrap();
     let mut counts = [0; 16];
-    CHILD.read(BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_counts), &mut counts);
+    CHILD.read(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::Boot, exec_counts), &mut counts);
     assert_eq!(counts[..8], 2u64.to_le_bytes());
     assert_eq!(counts[8..], 1u64.to_le_bytes());
-    let strings = boot::INITIAL_SP + boot::STRING_OFFSET;
+    let strings = launch_packet_limits::INITIAL_SP + launch_packet_limits::STRING_OFFSET;
     for (index, offset) in [0, 10, 14].into_iter().enumerate() {
         let mut address = [0; 8];
-        CHILD.read(boot::INITIAL_SP + 8 * index, &mut address);
+        CHILD.read(launch_packet_limits::INITIAL_SP + 8 * index, &mut address);
         assert_eq!(usize::from_ne_bytes(address), strings + offset);
     }
     let mut contents = [0; 24];
     CHILD.read(strings, &mut contents);
     assert_eq!(&contents, b"/bin/tool\0arg\0KEY=value\0");
     let mut filename = [0; 8];
-    assert!(CHILD.read(BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_filename), &mut filename));
+    assert!(CHILD.read(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::Boot, exec_filename), &mut filename));
     let mut path = [0; 10];
     assert!(CHILD.read(usize::from_ne_bytes(filename), &mut path));
     assert_eq!(&path, b"/bin/tool\0");
@@ -334,12 +334,12 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
 
 #[test]
 fn exec_installs_long_vectors_on_the_child_stack_without_packet_count_limits() {
-    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static SOURCE: Ram = Ram::with_linux_pages(&HIGH);
     static CHILD: Ram = Ram::new();
-    super::memory::Ept::new().init(&SOURCE, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    super::guest_memory::Ept::new().init(&SOURCE, super::guest_memory_layout::Role::Linux, crate::TEST_PROGRAM).unwrap();
     let argc = 320;
-    let base = boot::INITIAL_SP;
+    let base = launch_packet_limits::INITIAL_SP;
     let arg = base + 4096;
     let env = base + (argc + 1) * 8;
     assert!(SOURCE.write(arg, b"/tool\0K=value\0"));
@@ -355,16 +355,16 @@ fn exec_installs_long_vectors_on_the_child_stack_without_packet_count_limits() {
         assert!(CHILD.read(addr, &mut bytes));
         u64::from_ne_bytes(bytes)
     };
-    let counts = BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_counts);
-    let mut info = boot::Boot {
-        variant: boot::EXEC,
+    let counts = BOOT_INFO + core::mem::offset_of!(launch_packet_limits::Boot, exec_counts);
+    let mut info = launch_packet_limits::Boot {
+        variant: launch_packet_limits::EXEC,
         exec_counts: [word(counts), word(counts + 8)],
-        exec_filename: word(BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_filename)),
+        exec_filename: word(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::Boot, exec_filename)),
         ..Default::default()
     };
     info.header.0.copy_from_slice(&crate::TEST_PROGRAM[..64]);
     let mut words = core::array::from_fn(|i| word(base + i * 8));
-    crate::launch::prepare(&info, STRINGS, 0, &mut [], &mut words).unwrap();
+    crate::initial_user_stack::prepare(&info, STRINGS, 0, &mut [], &mut words).unwrap();
     assert_eq!(words[0], argc as u64);
     for i in 0..argc { assert_eq!(words[i + 1], (STRINGS + 6 * i) as u64); }
     assert_eq!(&words[argc + 1..argc + 4], &[0, (STRINGS + 6 * argc) as u64, 0]);
@@ -372,11 +372,11 @@ fn exec_installs_long_vectors_on_the_child_stack_without_packet_count_limits() {
 
 #[test]
 fn exec_copies_a_large_single_argument_across_pages() {
-    static HIGH: super::memory::LinuxPages = super::memory::LinuxPages::new();
+    static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static SOURCE: Ram = Ram::with_linux_pages(&HIGH);
     static CHILD: Ram = Ram::new();
-    super::memory::Ept::new().init(&SOURCE, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
-    let base = boot::INITIAL_SP;
+    super::guest_memory::Ept::new().init(&SOURCE, super::guest_memory_layout::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let base = launch_packet_limits::INITIAL_SP;
     let arg = base + 4096;
     assert!(SOURCE.write(base + 16, b"/tool\0"));
     let mut script = vec![b'x'; 56 * 1024];
@@ -392,10 +392,10 @@ fn exec_copies_a_large_single_argument_across_pages() {
 
 #[test]
 fn exec_string_stops_before_an_unmapped_page() {
-    use super::memory::{Ept, LinuxPages, PAGE};
+    use super::guest_memory::{Ept, LinuxPages, PAGE};
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    Ept::new().init(&RAM, super::channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    Ept::new().init(&RAM, super::guest_memory_layout::Role::Linux, crate::TEST_PROGRAM).unwrap();
     let base = RAM.map_anonymous(2 * PAGE, 3).unwrap();
     RAM.change_anonymous(base + PAGE, PAGE, None).unwrap();
     let arg = base + PAGE - 2;
@@ -418,10 +418,10 @@ fn launch_strings_end_before_the_fixed_elf_page() {
     packet.push(0);
     args.capture_image_launch(&packet, b"/tool").unwrap();
     assert_eq!(args.used, args.strings.len());
-    assert!(DEST.write(boot::INITIAL_STACK_END, &[42]));
+    assert!(DEST.write(launch_packet_limits::INITIAL_STACK_END, &[42]));
     args.install(&DEST, 1).unwrap();
     let mut tail = [0; 7];
-    assert!(DEST.read(boot::INITIAL_STACK_END - 6, &mut tail));
+    assert!(DEST.read(launch_packet_limits::INITIAL_STACK_END - 6, &mut tail));
     assert_eq!(&tail, b"/tool\0*");
     packet.insert(2, b'x');
     assert_eq!(args.capture_image_launch(&packet, b"/tool"), Err(7));
@@ -489,10 +489,10 @@ fn script_exec_rejects_an_ungranted_interpreter_and_cycles() {
 
 #[test]
 fn worker_cmdline_uses_only_argv_and_follows_script_rewrites() {
-    use super::channel::{BANK_WORKERS, EXEC_GENERATION, worker_mailbox};
-    use super::memory::MailboxBank;
+    use super::guest_memory_layout::{BANK_WORKERS, EXEC_GENERATION, worker_mailbox};
+    use super::guest_memory::MailboxBank;
     use core::sync::atomic::Ordering::Release;
-    if !super::channel::PEER_FORK || BANK_WORKERS == 0 { return; }
+    if !super::guest_memory_layout::PEER_FORK || BANK_WORKERS == 0 { return; }
     static BANK: MailboxBank = MailboxBank::new();
     static OTHER: MailboxBank = MailboxBank::new();
     let mut args = Arguments::new();
@@ -511,8 +511,8 @@ fn worker_cmdline_uses_only_argv_and_follows_script_rewrites() {
     assert_eq!(BANK.read_command(42, 4, &mut out[..2]), Some(2));
     assert_eq!(&out[..2], b"-e");
     assert_eq!(BANK.read_command(42, usize::MAX, &mut out), Some(0));
-    use super::memory::{Ept, LinuxPages, STACK_TOP, workload::FILES};
-    use super::channel::{Role, command_index};
+    use super::guest_memory::{Ept, LinuxPages, STACK_TOP, workload::FILES};
+    use super::guest_memory_layout::{Role, command_index};
     use super::service_request_encoding::READ;
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: Ram = Ram::with_test_bank(&HIGH, FILES, &BANK);
@@ -520,7 +520,7 @@ fn worker_cmdline_uses_only_argv_and_follows_script_rewrites() {
     let slots = BANK.packages().table(0).unwrap();
     let fd = slots.open(command_index(42).unwrap() as u64, false).unwrap();
     let dst = STACK_TOP - 64;
-    let read = |n| super::package::syscall(&RAM, &slots, READ, [fd, dst as u64, n, 0, 0, 0]);
+    let read = |n| super::workload_package::syscall(&RAM, &slots, READ, [fd, dst as u64, n, 0, 0, 0]);
     assert_eq!(read(4), Some(Ok(4)));
     assert_eq!(read(64), Some(Ok(expected.len() - 4)));
     assert!(RAM.read(dst, &mut out[..expected.len()-4]));

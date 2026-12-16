@@ -86,7 +86,7 @@ pub struct Stream<'a> {
     peer: &'a StreamPage,
     local_state: &'a AtomicU8,
     remote_state: &'a AtomicU8,
-    control: Option<&'a super::region::Control>,
+    control: Option<&'a super::shared_region::Control>,
 }
 impl<'a> Stream<'a> {
     #[cfg(test)]
@@ -102,7 +102,7 @@ impl<'a> Stream<'a> {
         }
     }
 
-    pub fn with_control(mut self, control: &'a super::region::Control) -> Self {
+    pub fn with_control(mut self, control: &'a super::shared_region::Control) -> Self {
         self.control = Some(control);
         self
     }
@@ -294,7 +294,7 @@ mod tests {
         let (a, b) = (Endpoints::empty(), Endpoints::empty());
         let (client, server) = (Stream::new(&a, &b), Stream::new(&b, &a));
         let (other, accepted) = (Stream::on(&a, &b, Lane::all()[1]), Stream::on(&b, &a, Lane::all()[1]));
-        let control = super::super::region::Control::pair();
+        let control = super::super::shared_region::Control::pair();
         let client = client.with_control(&control);
         let other = other.with_control(&control);
         server.set_listening(true);

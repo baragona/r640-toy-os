@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-use crate::net::ADDRESS;
+use crate::ethernet_ipv4_udp::ADDRESS;
 
 // The R640 deployment supplies its IPv4 gateway and prefix at image build time.
 pub fn next_hop(dest: [u8; 4], gateway: [u8; 4], prefix: u32) -> [u8; 4] {

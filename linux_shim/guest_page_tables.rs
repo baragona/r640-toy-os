@@ -8,7 +8,7 @@ pub const FIRST_USER_TABLE: usize = 0x6000;
 // The first 256 leaf tables fit below the shim. A larger bank puts
 // the remaining tables in its last 2 MiB, outside the workload heap.
 pub const LOW_LEAF_BANKS: usize = 256;
-pub const UPPER_LEAF_BASE: usize = (super::shim_syscalls::PREFORK_MIB - 2) << 20;
+pub const UPPER_LEAF_BASE: usize = (super::shim_local_syscalls::PREFORK_MIB - 2) << 20;
 pub const fn leaf_table(first: usize, bank: usize) -> usize {
     if bank < LOW_LEAF_BANKS { first + bank * PAGE }
     else { UPPER_LEAF_BASE + (bank - LOW_LEAF_BANKS) * PAGE }
@@ -16,8 +16,8 @@ pub const fn leaf_table(first: usize, bank: usize) -> usize {
 // Reserve one supervisor page after the split leaf tables for the second GiB.
 const BANKS_PER_DIRECTORY: usize = PAGE / size_of::<u64>();
 const BANK_MIB: usize = BANKS_PER_DIRECTORY * PAGE >> 20;
-const MAX_BANKS: usize = if super::shim_syscalls::PREFORK_MIB > 1024 {
-    super::shim_syscalls::PREFORK_MIB / BANK_MIB
+const MAX_BANKS: usize = if super::shim_local_syscalls::PREFORK_MIB > 1024 {
+    super::shim_local_syscalls::PREFORK_MIB / BANK_MIB
 } else { BANKS_PER_DIRECTORY };
 const _: () = assert!(MAX_BANKS <= 2 * BANKS_PER_DIRECTORY);
 pub const SECOND_PD: usize = leaf_table(FIRST_USER_TABLE, MAX_BANKS);
@@ -154,7 +154,7 @@ fn full_directory_fits_the_reserved_upper_leaf_area() {
     let mut dirs = [[0; 512]; DIRECTORY_PAGES];
     let shape = [FIRST_USER_TABLE, 512, 0, 0];
     assert_eq!(initialize(&mut dirs, PROCESS_ROOT, &shape), Some(PROCESS_ROOT));
-    assert_eq!(dirs[2][511], ((super::shim_syscalls::PREFORK_MIB - 1) * (1 << 20) - PAGE) as u64 | 0x27);
+    assert_eq!(dirs[2][511], ((super::shim_local_syscalls::PREFORK_MIB - 1) * (1 << 20) - PAGE) as u64 | 0x27);
     // A caller supplying only the low directory pages cannot publish a second one.
     assert_eq!(initialize(&mut dirs, PROCESS_ROOT, &[FIRST_USER_TABLE, 513, 0, 0]), None);
 }

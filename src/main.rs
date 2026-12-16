@@ -9,15 +9,15 @@
 #![deny(unsafe_op_in_unsafe_fn, static_mut_refs)]
 
 #[path = "../monitor/boot/cpu_tables_and_registers.rs"]
-mod cpu;
+mod cpu_tables_and_registers;
 #[path = "../monitor/boot/mmio.rs"]
 mod mmio;
 #[path = "../monitor/mod.rs"]
 mod monitor;
 #[path = "../monitor/boot/start_application_processors.rs"]
-mod smp;
+mod start_application_processors;
 #[path = "../monitor/boot/tsc_ticks.rs"]
-mod ticks;
+mod tsc_ticks;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
@@ -146,7 +146,7 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
         match boot.exit(key) {
             Ok(()) => {
                 // SAFETY: the initialized host tables cover the image; firmware has released the map and discovery has finished reading it.
-                unsafe { cpu::enter() }
+                unsafe { cpu_tables_and_registers::enter() }
             }
             Err((still_live, Status::INVALID_PARAMETER)) => boot = still_live,
             Err((_, status)) => return status,
@@ -186,18 +186,18 @@ impl Boot<'_> {
         let mut time = uefi_raw::time::Time::default();
         // SAFETY: these services and the initialized output are live before ExitBootServices.
         let time_status = unsafe { (self.runtime.get_time)(&mut time, null_mut()) };
-        let start = ticks::read();
+        let start = tsc_ticks::read();
         // SAFETY: boot services are live; Stall takes only a delay in microseconds.
         let delay_status = unsafe { (self.services.stall)(20_000) };
-        let end = ticks::read();
+        let end = tsc_ticks::read();
         if delay_status == Status::SUCCESS {
             let epoch = (time_status == Status::SUCCESS)
-                .then(|| ticks::epoch(&time))
+                .then(|| tsc_ticks::epoch(&time))
                 .flatten();
-            ticks::initialize(start, end, epoch);
+            tsc_ticks::initialize(start, end, epoch);
         }
-        if smp::enabled() {
-            smp::reserve(self.services).ok_or(Status::OUT_OF_RESOURCES)?;
+        if start_application_processors::enabled() {
+            start_application_processors::reserve(self.services).ok_or(Status::OUT_OF_RESOURCES)?;
         }
         Ok(())
     }
@@ -222,7 +222,7 @@ impl Boot<'_> {
         }
         let words = MAP.words.get(..size / 4).ok_or(Status::UNSUPPORTED)?;
         // SAFETY: the validated live firmware map and system table belong to this boot token.
-        unsafe { monitor::platform::discover(self.system, words, stride / 4) }
+        unsafe { monitor::pci_configuration::discover(self.system, words, stride / 4) }
             .ok_or(Status::UNSUPPORTED)?;
         Ok(key)
     }
@@ -240,5 +240,5 @@ impl Boot<'_> {
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    cpu::halt(&())
+    cpu_tables_and_registers::halt(&())
 }

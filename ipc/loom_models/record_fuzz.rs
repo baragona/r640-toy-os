@@ -6,7 +6,7 @@
 mod lane;
 #[allow(dead_code)]
 #[path = "../shared_region.rs"]
-mod region;
+mod shared_region;
 use std::{collections::VecDeque, sync::atomic::{AtomicU8, AtomicU32}};
 use libfuzzer_sys::fuzz_target;
 
@@ -20,7 +20,7 @@ fuzz_target!(|input: &[u8]| {
     let head = AtomicU32::new(start);
     let cursors = [AtomicU32::new(start), AtomicU32::new(start)];
     let tx = lane::Producer { bytes, head: &head, readers: cursors.each_ref() };
-    let control = region::Control::new(0b111);
+    let control = shared_region::Control::new(0b111);
     let mut writer = true;
     let mut live = [true; 2];
     let mut queues = [VecDeque::new(), VecDeque::new()];
@@ -75,7 +75,7 @@ fuzz_target!(|input: &[u8]| {
             }
         }
         let members = u32::from(writer) | (u32::from(live[0]) << 1) | (u32::from(live[1]) << 2);
-        assert_eq!(control.snapshot(), region::Snapshot { members, epoch: 4 - members.count_ones() });
+        assert_eq!(control.snapshot(), shared_region::Snapshot { members, epoch: 4 - members.count_ones() });
         if live == [true, true] {
             assert_eq!(tx.room(), Ok(bytes.len() - queues[0].len().max(queues[1].len())));
         }

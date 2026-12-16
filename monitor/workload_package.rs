@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-use super::memory::Ram;
+use super::guest_memory::Ram;
 use super::service_request_encoding::{PREAD, READ};
-use super::channel::{PackageTable, PROC_MAPS_INDEX};
+use super::guest_memory_layout::{PackageTable, PROC_MAPS_INDEX};
 
 pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
     let files = ram.image_files();
@@ -13,7 +13,7 @@ pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Opti
     let fd = if nr == 9 { e } else { a };
     let (index, pos) = slots.lookup(fd)?;
     let mut maps = [0u8; 1024];
-    let proc_file = index >= super::channel::CMDLINE_BASE;
+    let proc_file = index >= super::guest_memory_layout::CMDLINE_BASE;
     let offset = if nr == READ { pos as usize } else { d as usize };
     let data = if proc_file {
         if nr == 9 { return Some(Err(19)); }
@@ -21,7 +21,7 @@ pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Opti
         let n = if index == PROC_MAPS_INDEX {
             ram.read_file_mappings(offset, &mut maps[..cap])
         } else {
-            let pid = (index - super::channel::CMDLINE_BASE) as u32;
+            let pid = (index - super::guest_memory_layout::CMDLINE_BASE) as u32;
             let Some(n) = ram.mailboxes().read_command(pid, offset, &mut maps[..cap]) else { return Some(Err(3)); };
             n
         };
@@ -44,7 +44,7 @@ pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Opti
         // alias or turn a shared mapping into a private writable one.
         9 if d == 1 && c == 1 => ram.map_shared_package(index, f as usize, b as usize),
         9 if d == 1 => Err(13),
-        9 if d & !(0x10 | super::linux_syscalls::MAP_DENYWRITE) == 2 && matches!(c, 1 | 3 | 5) => ram.map_packaged_file(
+        9 if d & !(0x10 | super::forwarded_linux_syscalls::MAP_DENYWRITE) == 2 && matches!(c, 1 | 3 | 5) => ram.map_packaged_file(
             index,
             f as usize,
             a as usize,
@@ -59,7 +59,7 @@ pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::super::channel::PackageSlots;
+    use super::super::guest_memory_layout::PackageSlots;
 
     #[test]
     fn close_and_reuse_reset_the_cursor_and_reject_stale_updates() {
@@ -88,10 +88,10 @@ mod tests {
                 .collect();
             let mut used = [false; 8];
             for (index, worker) in workers.into_iter().enumerate() {
-                let slot = (worker.join().unwrap() - super::super::channel::PACKAGE_FD) as usize;
+                let slot = (worker.join().unwrap() - super::super::guest_memory_layout::PACKAGE_FD) as usize;
                 assert!(!used[slot]);
                 used[slot] = true;
-                assert_eq!(table.lookup(super::super::channel::PACKAGE_FD + slot as u64), Some((index, 0)));
+                assert_eq!(table.lookup(super::super::guest_memory_layout::PACKAGE_FD + slot as u64), Some((index, 0)));
             }
             assert_eq!(table.open(0, false), None);
         });
@@ -100,8 +100,8 @@ mod tests {
 
 #[test]
 fn fork_keeps_a_shared_cursor_until_both_descriptors_close() {
-    let pages = super::channel::PackageSlots::test_pages();
-    let pool = super::channel::PackageSlots::replies(&pages);
+    let pages = super::guest_memory_layout::PackageSlots::test_pages();
+    let pool = super::guest_memory_layout::PackageSlots::replies(&pages);
     let parent = pool.table(0).unwrap();
     let child = pool.table(1).unwrap();
     let fd = parent.open(5, true).unwrap();

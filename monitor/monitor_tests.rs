@@ -2,61 +2,54 @@
 // Share large OCI executables across all host tests.
 static TEST_PROGRAM: &[u8] = include_bytes!(env!("LINUX_HTTPD"));
 #[allow(dead_code)] // The host tests supply safe byte slices in place of firmware.
+#[path = "boot/acpi.rs"]
 mod acpi;
 #[path = "../linux_shim/argv_environment_staging.rs"]
-mod stack;
+mod argv_environment_staging;
 #[path = "../linux_shim/shim_local_syscalls.rs"]
-mod shim_syscalls;
-use memory::boot;
+mod shim_local_syscalls;
+use guest_memory::launch_packet_limits;
 #[path = "../linux_shim/initial_user_stack.rs"]
-mod launch;
-mod capability;
+mod initial_user_stack;
+mod capabilities;
 mod resource_manager_calls;
-#[path = "vm_slot_lifecycle.rs"]
-mod allocation;
-#[path = "syscall_exit_profile.rs"]
-mod syscall_exits;
+mod vm_slot_lifecycle;
+mod syscall_exit_profile;
 #[allow(dead_code)]
 #[path = "../ipc/guest_memory_layout.rs"]
-mod channel;
-#[path = "monitor_lock.rs"]
-mod lock;
+mod guest_memory_layout;
+mod monitor_lock;
 #[allow(dead_code)]
-#[path = "guest_memory.rs"]
-mod memory;
+mod guest_memory;
 mod exec_arguments;
-#[path = "dma_grant.rs"]
-mod page;
-#[path = "workload_package.rs"]
-mod package;
+mod dma_grant;
+mod workload_package;
 #[path = "boot/mmio.rs"]
 #[allow(dead_code)]
 mod mmio;
+#[path = "boot/pcie.rs"]
 mod pcie;
-#[path = "core_rendezvous.rs"]
-mod rendezvous;
-#[path = "run_queue.rs"]
-mod runqueue;
+mod core_rendezvous;
+mod run_queue;
 #[allow(dead_code)]
-#[path = "vtd_iommu.rs"]
-mod vtd;
-use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
+mod vtd_iommu;
+use guest_memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
 #[test]
 fn additional_thread_slots_can_be_admitted_in_any_order() {
-    let mut threads = threads::Threads::new();
+    let mut threads = worker_threads::Threads::new();
     threads.limit_before_start(1).unwrap();
     assert_eq!(threads.admit_slot(2), Some(()));
     assert_eq!(threads.admit_slot(1), Some(()));
     assert_eq!(threads.admit_slot(1), Some(()));
     assert_eq!(threads.admit_slot(2), Some(()));
-    assert_eq!(threads.admit_slot(channel::MAX_THREAD_CONTEXTS), None);
+    assert_eq!(threads.admit_slot(guest_memory_layout::MAX_THREAD_CONTEXTS), None);
 }
 
 #[test]
 fn suspension_covers_a_core_that_observed_readiness_before_the_stop() {
-    let slot = allocation::Admission::new();
-    let gate = rendezvous::Rendezvous::new();
+    let slot = vm_slot_lifecycle::Admission::new();
+    let gate = core_rendezvous::Rendezvous::new();
     slot.provision(true, true).unwrap();
     let (claimed, observed) = std::sync::mpsc::channel();
     let (resume_check, recheck) = std::sync::mpsc::channel();
@@ -83,11 +76,11 @@ fn suspension_covers_a_core_that_observed_readiness_before_the_stop() {
 
 #[test]
 fn last_page_handle_revokes_the_live_ept_leaf() {
-    use capability::{Right, Space, Transfer};
+    use capabilities::{Right, Space, Transfer};
     use resource_manager_calls::PAGE_WINDOW;
     static RAM: Ram = Ram::new();
     let mut ept = Ept::new();
-    let role = channel::Role::Manager;
+    let role = guest_memory_layout::Role::Manager;
     ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf"))).unwrap();
     let mut issuer = Space::<2>::new();
     issuer.install(0, Right::Namespace(1)).unwrap();
@@ -114,7 +107,7 @@ fn reserved_page_permissions_follow_the_grant_and_retain_private_contents() {
     use resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
     static RAM: Ram = Ram::new();
     let mut ept = Ept::new();
-    let role = channel::Role::Manager;
+    let role = guest_memory_layout::Role::Manager;
     ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf"))).unwrap();
     assert_eq!(ept.permissions(PAGE_WINDOW), 0);
     assert_eq!(ept.set_grant(&RAM, PAGE_SLOTS, Some(true)), None);
@@ -138,11 +131,11 @@ fn reserved_page_permissions_follow_the_grant_and_retain_private_contents() {
 fn first_guest_has_private_code_stack_and_no_channel_grants() {
     static RAM: Ram = Ram::new();
     let mut ept = Ept::new();
-    let role = channel::Role::Manager;
+    let role = guest_memory_layout::Role::Manager;
     assert_eq!(ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf"))), Some(0));
     assert_eq!(ept.permissions(ENTRY), 5);
     assert_eq!(ept.permissions(RAM.start(role).1 as usize), 3);
-    for address in (channel::BASE..=channel::TEST_REPORT).step_by(PAGE) {
+    for address in (guest_memory_layout::BASE..=guest_memory_layout::TEST_REPORT).step_by(PAGE) {
         assert_eq!(ept.permissions(address), 0);
     }
 }
@@ -152,8 +145,8 @@ fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
     if env!("LINUX_EXECUTABLE") != "dropbearmulti" {
         return;
     }
-    static SSH_PAGES: memory::LinuxPages = memory::LinuxPages::new();
-    static BASH_PAGES: memory::LinuxPages = memory::LinuxPages::new();
+    static SSH_PAGES: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
+    static BASH_PAGES: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static SSH_RAM: Ram = Ram::with_linux_pages(&SSH_PAGES);
     static BASH_RAM: Ram = Ram::with_linux_pages(&BASH_PAGES);
     let mut server = Ept::new();
@@ -161,41 +154,41 @@ fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
     server
         .init(
             &SSH_RAM,
-            channel::Role::Linux,
+            guest_memory_layout::Role::Linux,
             crate::TEST_PROGRAM,
         )
         .unwrap();
     shell
         .init(
             &BASH_RAM,
-            channel::Role::Shell,
+            guest_memory_layout::Role::Shell,
             include_bytes!(env!("SHELL_ELF")),
         )
         .unwrap();
     assert_ne!(server.pointer(), shell.pointer());
-    for page in (0..memory::LINUX_END).step_by(PAGE) {
+    for page in (0..guest_memory::LINUX_END).step_by(PAGE) {
         if let (Some(a), Some(b)) = (SSH_RAM.physical(page), BASH_RAM.physical(page)) {
             assert_ne!(a, b);
         }
     }
-    for addr in (channel::BASE..=channel::TEST_REPORT).step_by(PAGE) {
+    for addr in (guest_memory_layout::BASE..=guest_memory_layout::TEST_REPORT).step_by(PAGE) {
         assert_eq!(server.permissions(addr), 0);
         assert_eq!(shell.permissions(addr), 0);
     }
 }
 
 fn service_stack_base(ept: &Ept) -> usize {
-    let mut guard = channel::KERNEL_LIBRARY_BASE;
+    let mut guard = guest_memory_layout::KERNEL_LIBRARY_BASE;
     while guard < ENTRY && ept.permissions(guard) == 1 { guard += PAGE; }
     assert_eq!(ept.permissions(guard), 0);
-    assert!(guard + PAGE <= ENTRY - channel::MIN_KERNEL_STACK_BYTES);
+    assert!(guard + PAGE <= ENTRY - guest_memory_layout::MIN_KERNEL_STACK_BYTES);
     guard + PAGE
 }
 
 #[test]
 fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
     static RAM: Ram = Ram::new();
-    let role = channel::Role::Kernel;
+    let role = guest_memory_layout::Role::Kernel;
     let mut ept = Ept::new();
     reserve_service_storage(&RAM);
     ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf"))).unwrap();
@@ -203,31 +196,31 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
     assert_eq!(sp % 16, 8);
     assert_eq!(ept.permissions(sp), 3);
     assert_eq!(ept.permissions(resource_manager_calls::PAGE_WINDOW), 0);
-    assert_eq!(ept.permissions(channel::KERNEL_LIBRARY_BASE - PAGE), 0);
+    assert_eq!(ept.permissions(guest_memory_layout::KERNEL_LIBRARY_BASE - PAGE), 0);
     let mounted = provisioned_storage(option_env!("WORKLOAD_TMPFS_MIB")).is_some();
-    if mounted || channel::LARGE_KERNEL_STACK {
-        assert!(channel::SERVICE_STACK_BYTES >= channel::MIN_KERNEL_STACK_BYTES);
+    if mounted || guest_memory_layout::LARGE_KERNEL_STACK {
+        assert!(guest_memory_layout::SERVICE_STACK_BYTES >= guest_memory_layout::MIN_KERNEL_STACK_BYTES);
         let high = 4 << 20;
         if mounted {
-            assert_eq!(sp + 8, high + channel::SERVICE_STACK_BYTES);
+            assert_eq!(sp + 8, high + guest_memory_layout::SERVICE_STACK_BYTES);
             assert_eq!(ept.permissions(high - PAGE), 0);
             for page in (high..sp).step_by(PAGE) { assert_eq!(ept.permissions(page), 3); }
         } else {
             assert_eq!(sp + 8, ENTRY);
         }
-        let index = channel::KERNEL_INDEX_BASE;
+        let index = guest_memory_layout::KERNEL_INDEX_BASE;
         for slot in 0..resource_manager_calls::PAGE_SLOTS {
             assert_eq!(ept.permissions(resource_manager_calls::PAGE_WINDOW + slot * PAGE), 0);
         }
-        let files = memory::workload::PACKAGE_META;
-        let count = channel::index_entries(files);
-        let bytes = count * size_of::<channel::IndexRecord>() + channel::index_path_bytes(&files[..count]);
+        let files = guest_memory::workload::PACKAGE_META;
+        let count = guest_memory_layout::index_entries(files);
+        let bytes = count * size_of::<guest_memory_layout::IndexRecord>() + guest_memory_layout::index_path_bytes(&files[..count]);
         let end = index + bytes.next_multiple_of(PAGE);
         assert!(end <= STACK_TOP);
         for page in (index..end).step_by(PAGE) {
             assert_eq!(ept.permissions(page), 1);
             let mut pte = [0; 8];
-            assert!(RAM.read(memory::guest_pte_address(page), &mut pte));
+            assert!(RAM.read(guest_memory::guest_pte_address(page), &mut pte));
             let entry = u64::from_le_bytes(pte) as usize;
             assert_eq!(entry & 7, 5);
             assert_eq!(entry & !(PAGE - 1), page);
@@ -240,7 +233,7 @@ fn kernel_initial_stack_has_private_writable_pages_and_a_guard() {
         for page in (base..ENTRY).step_by(PAGE) {
             assert_eq!(ept.permissions(page), 3);
             let mut pte = [0; 8];
-            assert!(RAM.read(memory::guest_pte_address(page), &mut pte));
+            assert!(RAM.read(guest_memory::guest_pte_address(page), &mut pte));
             assert_eq!(u64::from_le_bytes(pte) & 7, 7);
         }
         assert_eq!(ept.permissions(base - PAGE), 0);
@@ -257,14 +250,14 @@ fn elf_headers(elf: &[u8]) -> impl Iterator<Item=&[u8]> {
 
 #[test]
 fn kernel_library_stops_at_the_guard_for_its_stack_layout() {
-    if !channel::LARGE_KERNEL_STACK { return; }
+    if !guest_memory_layout::LARGE_KERNEL_STACK { return; }
     static RAM: Ram = Ram::new();
     reserve_service_storage(&RAM);
-    let role = channel::Role::Kernel;
+    let role = guest_memory_layout::Role::Kernel;
     let high_stack = RAM.start(role).1 >= (4 << 20);
-    let guard = ENTRY - PAGE - if high_stack { 0 } else { channel::MIN_KERNEL_STACK_BYTES };
+    let guard = ENTRY - PAGE - if high_stack { 0 } else { guest_memory_layout::MIN_KERNEL_STACK_BYTES };
     let mut elf = include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).to_vec();
-    let base = channel::KERNEL_LIBRARY_BASE;
+    let base = guest_memory_layout::KERNEL_LIBRARY_BASE;
     let index = elf_headers(&elf).position(|h| elf_word(h, 16) == base).unwrap();
     let header = elf_word(&elf, 32) + index * 56;
     // Point the library header at a padded copy, leaving all other segments intact.
@@ -290,7 +283,7 @@ fn kernel_library_stops_at_the_guard_for_its_stack_layout() {
 
 #[test]
 fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
-    static HIGH: memory::LinuxPages = memory::LinuxPages::new();
+    static HIGH: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static RAM: [Ram; 5] = [
         Ram::new(),
         Ram::new(),
@@ -306,20 +299,20 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         crate::TEST_PROGRAM,
     ];
     for (i, role) in [
-        channel::Role::App,
-        channel::Role::Kernel,
-        channel::Role::Nic,
-        channel::Role::Web,
-        channel::Role::Linux,
+        guest_memory_layout::Role::App,
+        guest_memory_layout::Role::Kernel,
+        guest_memory_layout::Role::Nic,
+        guest_memory_layout::Role::Web,
+        guest_memory_layout::Role::Linux,
     ]
     .into_iter()
     .enumerate()
     {
         let mut ept = Ept::new();
         assert_eq!(RAM[i].physical(0).unwrap() % PAGE as u64, 0);
-        if role == channel::Role::Kernel { reserve_service_storage(&RAM[i]); }
+        if role == guest_memory_layout::Role::Kernel { reserve_service_storage(&RAM[i]); }
         let dma = ept.init(&RAM[i], role, images[i]).unwrap();
-        for (dir, perms) in channel::Direction::ALL.into_iter().zip([
+        for (dir, perms) in guest_memory_layout::Direction::ALL.into_iter().zip([
             [0, 1, 3, 0, 0],
             [0, 3, 1, 0, 0],
             [1, 3, 0, 0, 0],
@@ -333,9 +326,9 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert_eq!(ept.permissions(dir.address() + slot * PAGE), perms[i]);
             }
         }
-        if role == channel::Role::Kernel {
+        if role == guest_memory_layout::Role::Kernel {
             for i in (0..include_bytes!(env!("PYTHON_ZIP")).len()).step_by(PAGE) {
-                assert_eq!(ept.permissions(channel::KERNEL_LIBRARY_BASE + i), 1);
+                assert_eq!(ept.permissions(guest_memory_layout::KERNEL_LIBRARY_BASE + i), 1);
             }
         }
         let entry = |address| {
@@ -344,11 +337,11 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             u64::from_le_bytes(bytes)
         };
         if role.linux_abi() {
-            let vdso = shim_syscalls::VDSO;
+            let vdso = shim_local_syscalls::VDSO;
             assert_eq!(ept.permissions(vdso), 5);
             assert_eq!(ept.permissions(vdso - PAGE), 1);
             for addr in [vdso, vdso - PAGE] {
-                assert_eq!(entry(memory::guest_pte_address(addr)), addr as u64 | 0x65);
+                assert_eq!(entry(guest_memory::guest_pte_address(addr)), addr as u64 | 0x65);
                 assert!(!RAM[i].user_range(addr, 8, true));
             }
             let source = RAM[i].shim_context(0) - 16;
@@ -358,53 +351,53 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 (0, source - PAGE, 16), (0, usize::MAX, 16), (0, source, 257)] {
                 assert!(!RAM[i].copy_shim_output(slot, dst, ptr, len));
             }
-            assert!(!RAM[i].copy_shim_output(0, memory::SHIM_ENTRY, source, 16));
+            assert!(!RAM[i].copy_shim_output(0, guest_memory::SHIM_ENTRY, source, 16));
             assert!(RAM[i].copy_shim_output(0, dst, source, 16));
             let mut copied = [0; 16];
             assert!(RAM[i].read(dst, &mut copied));
             assert_eq!(copied, [0x5a; 16]);
-            let len = shim_syscalls::UTS_BYTES;
+            let len = shim_local_syscalls::UTS_BYTES;
             let source = RAM[i].shim_context(0) - len;
             let dst = dst - len;
-            assert!(RAM[i].write(source, &shim_syscalls::UTS));
+            assert!(RAM[i].write(source, &shim_local_syscalls::UTS));
             assert!(!RAM[i].copy_shim_output(0, dst, source - 1, len + 1));
             assert!(RAM[i].copy_shim_output(0, dst, source, len));
-            let mut uts = [0; shim_syscalls::UTS_BYTES];
+            let mut uts = [0; shim_local_syscalls::UTS_BYTES];
             assert!(RAM[i].read(dst, &mut uts));
-            assert_eq!(uts, shim_syscalls::UTS);
-            let handoff = memory::SHIM_STACK_TOP - PAGE;
+            assert_eq!(uts, shim_local_syscalls::UTS);
+            let handoff = guest_memory::SHIM_STACK_TOP - PAGE;
             // The monitor installs all three directory levels before first entry.
-            let root = memory::shim_paging::PROCESS_ROOT;
-            for level in 0..memory::shim_paging::DIRECTORY_PAGES {
+            let root = guest_memory::guest_page_tables::PROCESS_ROOT;
+            for level in 0..guest_memory::guest_page_tables::DIRECTORY_PAGES {
                 let addr = root + level * PAGE;
                 assert_eq!(ept.permissions(addr), 1);
                 assert!(!RAM[i].user_range(addr, PAGE, true));
-                let child = if level == 2 { memory::shim_paging::FIRST_USER_TABLE } else { addr + PAGE };
+                let child = if level == 2 { guest_memory::guest_page_tables::FIRST_USER_TABLE } else { addr + PAGE };
                 assert_eq!(entry(addr), child as u64 | 0x27);
             }
             ept.check_isolation(&RAM[i], role);
-            let mut boot = boot::Boot::default();
-            assert!(RAM[i].read(handoff + core::mem::offset_of!(boot::Boot, header), &mut boot.header.0));
+            let mut boot = launch_packet_limits::Boot::default();
+            assert!(RAM[i].read(handoff + core::mem::offset_of!(launch_packet_limits::Boot, header), &mut boot.header.0));
             macro_rules! load_fields {
-                ($($field:ident),*) => { $(boot.$field = entry(handoff + core::mem::offset_of!(boot::Boot, $field));)* };
+                ($($field:ident),*) => { $(boot.$field = entry(handoff + core::mem::offset_of!(launch_packet_limits::Boot, $field));)* };
             }
             load_fields!(header_segment, segment_offset, program_bias, interpreter_bias, interpreter_entry, variant);
             assert_eq!(boot.first_pc(), Some(RAM[i].start(role).0));
-            let mut words = [0; stack::STACK_WORDS];
+            let mut words = [0; argv_environment_staging::STACK_WORDS];
             let sp = RAM[i].start(role).1 as usize;
-            let stack_base = STACK_TOP - memory::LINUX_STACK_BYTES;
+            let stack_base = STACK_TOP - guest_memory::LINUX_STACK_BYTES;
             assert_eq!(ept.permissions(stack_base - PAGE), 0);
             for page in (stack_base..sp).step_by(PAGE) {
                 assert_eq!(ept.permissions(page), 3);
-                assert_eq!(entry(memory::guest_pte_address(page)) & 7, 7);
+                assert_eq!(entry(guest_memory::guest_pte_address(page)) & 7, 7);
             }
-            let low_table = std::array::from_fn(|n| entry(memory::shim_paging::FIRST_USER_TABLE + n * 8));
-            assert!(memory::shim_paging::writable_identity_range(
-                &low_table, sp, core::mem::size_of::<launch::InitialStack>()
+            let low_table = std::array::from_fn(|n| entry(guest_memory::guest_page_tables::FIRST_USER_TABLE + n * 8));
+            assert!(guest_memory::guest_page_tables::writable_identity_range(
+                &low_table, sp, core::mem::size_of::<initial_user_stack::InitialStack>()
             ));
-            let mut strings = [0; boot::LAUNCH_BYTES - boot::STRING_OFFSET];
-            launch::prepare(&boot, sp + boot::STRING_OFFSET, (sp + stack::STACK_WORDS * 8) as u64, &mut strings, &mut words).expect("guest initial stack");
-            assert!(RAM[i].write(sp + boot::STRING_OFFSET, &strings));
+            let mut strings = [0; launch_packet_limits::LAUNCH_BYTES - launch_packet_limits::STRING_OFFSET];
+            initial_user_stack::prepare(&boot, sp + launch_packet_limits::STRING_OFFSET, (sp + argv_environment_staging::STACK_WORDS * 8) as u64, &mut strings, &mut words).expect("guest initial stack");
+            assert!(RAM[i].write(sp + launch_packet_limits::STRING_OFFSET, &strings));
             for (n, value) in words.into_iter().enumerate() {
                 assert!(RAM[i].write(sp + 8 * n, &value.to_le_bytes()));
             }
@@ -412,19 +405,19 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         for pointer in [0x1000, 0x2000, 0x3000] {
             assert_eq!(entry(pointer) & 5, 5);
         }
-        let stack_base = if role == channel::Role::Kernel && channel::LARGE_KERNEL_STACK {
+        let stack_base = if role == guest_memory_layout::Role::Kernel && guest_memory_layout::LARGE_KERNEL_STACK {
             if RAM[i].start(role).1 >= (4 << 20) { ENTRY } else { service_stack_base(&ept) }
         } else { ENTRY };
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_eq!(
-                entry(memory::guest_pte_address(addr)) & 4 != 0,
-                (role.linux_abi() && [shim_syscalls::VDSO - PAGE, shim_syscalls::VDSO].contains(&addr))
-                    || (addr >= (if role.linux_abi() { memory::LINUX_USER_START } else { ENTRY }) && (!role.linux_abi()
+                entry(guest_memory::guest_pte_address(addr)) & 4 != 0,
+                (role.linux_abi() && [shim_local_syscalls::VDSO - PAGE, shim_local_syscalls::VDSO].contains(&addr))
+                    || (addr >= (if role.linux_abi() { guest_memory::LINUX_USER_START } else { ENTRY }) && (!role.linux_abi()
                     || !RAM[i].extra_stacks().contains(&addr)
-                        && ((channel::BASE..STACK_TOP - memory::LINUX_STACK_BYTES).contains(&addr)
+                        && ((guest_memory_layout::BASE..STACK_TOP - guest_memory::LINUX_STACK_BYTES).contains(&addr)
                             || ept.permissions(addr) & 1 != 0)))
-                    || (role == channel::Role::Kernel
-                        && addr >= channel::KERNEL_LIBRARY_BASE
+                    || (role == guest_memory_layout::Role::Kernel
+                        && addr >= guest_memory_layout::KERNEL_LIBRARY_BASE
                         && (ept.permissions(addr) == 1 || (stack_base..ENTRY).contains(&addr))),
                 "user PTE for image {i} at {addr:#x}"
             );
@@ -433,9 +426,9 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         // Ept::init runs check_isolation on all 512 directory pointers.
         // Large dynamic images need the second directory for RX aliases.
         assert_eq!(
-            ept.permissions(channel::TEST_REPORT),
+            ept.permissions(guest_memory_layout::TEST_REPORT),
             u64::from(
-                role == channel::Role::Kernel
+                role == guest_memory_layout::Role::Kernel
                     && (option_env!("APP_FAULT_TEST") == Some("1")
                         || option_env!("LINUX_DIAGNOSTIC") == Some("1"))
             )
@@ -443,13 +436,13 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         assert_eq!(ept.permissions(RAM[i].start(role).0 as usize), 5);
         assert_eq!(ept.permissions(RAM[i].start(role).1 as usize), 3);
         assert_eq!(ept.permissions(0), 0);
-        for addr in (0..memory::LINUX_END).step_by(PAGE) {
+        for addr in (0..guest_memory::LINUX_END).step_by(PAGE) {
             assert_ne!(ept.permissions(addr) & 6, 6, "writable executable page");
         }
-        if role == channel::Role::Linux {
-            if memory::NODE {
+        if role == guest_memory_layout::Role::Linux {
+            if guest_memory::NODE {
                 let ram = &RAM[i];
-                let addr = jit::BASE;
+                let addr = v8_code_range_reservation::BASE;
                 let size = 512 << 20;
                 assert_eq!(ram.prepare_code(addr, PAGE, 7), Err(12));
                 assert_eq!(ram.reserve_code_range(size), Ok(addr));
@@ -460,14 +453,14 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 let (backing, perms) = ept.jit_translation(ram, addr).unwrap();
                 assert_eq!(perms, 3);
                 ept.check_isolation(ram, role);
-                assert_eq!(ept.jit_translation(ram, addr + jit::BACKED), None);
-                assert!(ram.code_fault(addr + jit::BACKED, 2)); // stale write exit
+                assert_eq!(ept.jit_translation(ram, addr + v8_code_range_reservation::BACKED), None);
+                assert!(ram.code_fault(addr + v8_code_range_reservation::BACKED, 2)); // stale write exit
                 assert!(ram.code_fault(addr, 4));
                 assert!(ram.code_fault(addr, 4)); // stale fetch exit
                 assert_eq!(ept.jit_translation(ram, addr), Some((backing, 5)));
                 ept.check_isolation(ram, role);
                 assert_eq!(ram.discard(addr, PAGE), Err(13));
-                assert!(ram.code_fault(addr + jit::BACKED, 2));
+                assert!(ram.code_fault(addr + v8_code_range_reservation::BACKED, 2));
                 assert_eq!(ept.jit_translation(ram, addr), Some((backing, 3)));
                 ept.check_isolation(ram, role);
                 assert!(ram.release_code_range(addr, size).is_ok());
@@ -500,9 +493,9 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 && option_env!("LINUX_MODE") == Some("arithmetic")
             {
                 let sp = RAM[i].start(role).1 as usize;
-            let low_table = std::array::from_fn(|n| entry(memory::shim_paging::FIRST_USER_TABLE + n * 8));
-            assert!(memory::shim_paging::writable_identity_range(
-                &low_table, sp, core::mem::size_of::<launch::InitialStack>()
+            let low_table = std::array::from_fn(|n| entry(guest_memory::guest_page_tables::FIRST_USER_TABLE + n * 8));
+            assert!(guest_memory::guest_page_tables::writable_identity_range(
+                &low_table, sp, core::mem::size_of::<initial_user_stack::InitialStack>()
             ));
                 let expected = ["/python", "-I", "-S", "-c", "print(6 * 7)"];
                 assert_eq!(sp % 16, 0);
@@ -517,7 +510,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert_eq!(entry(sp + (expected.len() + 1) * 8), 0);
                 assert_eq!(entry(sp + (expected.len() + 2) * 8), 0);
             }
-            if let Some((index, &(path, loader))) = memory::workload::FILES.iter().enumerate().find(|(_, (p, _))| p.starts_with("/lib64/ld-")) {
+            if let Some((index, &(path, loader))) = guest_memory::workload::FILES.iter().enumerate().find(|(_, (p, _))| p.starts_with("/lib64/ld-")) {
                 let ram = &RAM[i];
                 let (rip, sp) = ram.start(role);
                 let argc = entry(sp as usize);
@@ -550,10 +543,10 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert!(ram.read(addr, &mut first));
                 assert_eq!(first, loader[PAGE..PAGE + 8]);
                 assert!(!ram.user_range(addr, PAGE, true));
-                assert_eq!(entry(memory::guest_pte_address(addr)) & !4095, (addr + memory::LINUX_END) as u64);
+                assert_eq!(entry(guest_memory::guest_pte_address(addr)) & !4095, (addr + guest_memory::LINUX_END) as u64);
                 assert!(ram.map_file(loader, 0, addr, PAGE, 7, true).is_err());
                 assert!(ram.map_file(loader, 0, values[9] as usize & !(PAGE - 1), PAGE, 3, true).is_err());
-                let alias = addr + memory::LINUX_END;
+                let alias = addr + guest_memory::LINUX_END;
                 assert_eq!((ept.permissions(addr), ept.permissions(alias)), (1, 5));
                 assert_eq!(ept.permissions(alias - PAGE), 0);
                 assert!(ram.change_anonymous(addr, PAGE, Some(5)).is_err());
@@ -567,7 +560,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 ept.check_isolation(ram, role);
                 ram.change_anonymous(addr, PAGE, Some(1)).unwrap();
                 assert_eq!(ram.ept_generation(), initial + 2);
-                assert_eq!(entry(memory::guest_pte_address(addr)) & !4095, addr as u64);
+                assert_eq!(entry(guest_memory::guest_pte_address(addr)) & !4095, addr as u64);
                 assert_eq!(ept.permissions(alias), 0);
                 assert!(!ram.user_range(addr, 1, true));
                 assert_eq!(ram.map_packaged_file(index, PAGE, addr, PAGE, 5, true), Ok(addr));
@@ -587,13 +580,13 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert!(RAM[i].user_range(floor, 1, true));
             RAM[i].read_only(floor, PAGE).unwrap();
             assert!(!RAM[i].user_range(floor, 1, true));
-            assert_eq!(entry(memory::guest_pte_address(floor)) & 7, 5);
+            assert_eq!(entry(guest_memory::guest_pte_address(floor)) & 7, 5);
             assert!(RAM[i].change_anonymous(floor, 2 * PAGE, Some(3)).is_err());
             assert!(!RAM[i].user_range(floor, PAGE, true));
             RAM[i].change_anonymous(floor, 8, Some(3)).unwrap();
             RAM[i].change_anonymous(floor, 12, Some(3)).unwrap();
             assert!(RAM[i].user_range(floor, PAGE, true));
-            assert_eq!(entry(memory::guest_pte_address(floor)) & 7, 7);
+            assert_eq!(entry(guest_memory::guest_pte_address(floor)) & 7, 7);
             assert_eq!(RAM[i].program_break(usize::MAX), floor + PAGE);
             assert_eq!(RAM[i].program_break(floor), floor);
             assert!(!RAM[i].user_range(floor, 1, false));
@@ -603,8 +596,8 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             reserve[0] = 9;
             reserve[4] = (2 * PAGE) as u64;
             reserve[7] = u64::MAX;
-            reserve[9] = 0x22 | linux_syscalls::MAP_DENYWRITE;
-            assert_eq!(linux_syscalls::Process::new(0).call(&RAM[i], &mut reserve), Some(true));
+            reserve[9] = 0x22 | forwarded_linux_syscalls::MAP_DENYWRITE;
+            assert_eq!(forwarded_linux_syscalls::Process::new(0).call(&RAM[i], &mut reserve), Some(true));
             assert!((reserve[0] as i64) > 0);
             let mapping = reserve[0] as usize;
             assert!(!RAM[i].user_range(mapping, 1, false));
@@ -618,7 +611,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 regs[5] = (mapping + PAGE) as u64;
                 regs[4] = PAGE as u64;
                 regs[3] = prot;
-                assert_eq!(linux_syscalls::Process::new(0).call(&RAM[i], &mut regs), Some(true));
+                assert_eq!(forwarded_linux_syscalls::Process::new(0).call(&RAM[i], &mut regs), Some(true));
                 assert_eq!(regs[0] as i64, -22);
                 assert_eq!(ept.permissions(mapping + PAGE), 3);
                 assert!(!RAM[i].code_fault(mapping + PAGE, 4));
@@ -646,20 +639,20 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             let mut byte = [99];
             RAM[i].read(floor, &mut byte);
             assert_eq!(byte, [0]);
-            for direction in channel::Direction::ALL {
+            for direction in guest_memory_layout::Direction::ALL {
                 assert!(!RAM[i].user_range(direction.address(), 1, false));
             }
         }
-        assert_eq!(dma != 0, role == channel::Role::Nic);
-        let (base, bytes) = if role == channel::Role::Kernel {
+        assert_eq!(dma != 0, role == guest_memory_layout::Role::Nic);
+        let (base, bytes) = if role == guest_memory_layout::Role::Kernel {
             if let Some(region) = provisioned_storage(option_env!("WORKLOAD_TMPFS_MIB")) {
-                assert_eq!(ept.permissions(channel::TEMP_BLOCK_BASE), 0);
+                assert_eq!(ept.permissions(guest_memory_layout::TEMP_BLOCK_BASE), 0);
                 region
             } else {
-                (channel::TEMP_BLOCK_BASE, core::mem::size_of::<files::temporary_file::Storage<{ files::TEMP_BLOCKS }>>())
+                (guest_memory_layout::TEMP_BLOCK_BASE, core::mem::size_of::<open_files::tmpfs_file_storage::Storage<{ open_files::TEMP_BLOCKS }>>())
             }
         } else { (DMA, dma) };
-        if role == channel::Role::Kernel {
+        if role == guest_memory_layout::Role::Kernel {
             // Private temporary blocks can share the NIC ring's guest
             // address, but must have distinct physical backing.
             if (base..base + bytes).contains(&DMA) {
@@ -671,10 +664,10 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         }
         for offset in (0..bytes).step_by(PAGE) {
             assert_eq!(ept.permissions(base + offset), 3);
-            if role == channel::Role::Kernel {
+            if role == guest_memory_layout::Role::Kernel {
                 assert_ne!(RAM[i].physical(base + offset), RAM[2].physical(DMA + offset));
             } else {
-                assert!(role == channel::Role::Nic);
+                assert!(role == guest_memory_layout::Role::Nic);
             }
         }
         assert_eq!(ept.permissions(base + bytes.next_multiple_of(PAGE)), 0);
@@ -692,7 +685,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
 
 #[test]
 fn concurrent_mailbox_preserves_sequence_and_payload() {
-    use channel::{Direction, Endpoint, Page};
+    use guest_memory_layout::{Direction, Endpoint, Page};
     let (app, kernel) = (Page::empty(), Page::empty());
     let tx = Endpoint {
         outbound: Direction::Response,
@@ -708,7 +701,7 @@ fn concurrent_mailbox_preserves_sequence_and_payload() {
     assert!(tx.send(&[1; 12]));
     assert!(!tx.send(&[2; 12]));
     let mut buf = [0; 12];
-    assert_eq!(rx.receive(&mut buf), channel::Received::Message(12));
+    assert_eq!(rx.receive(&mut buf), guest_memory_layout::Received::Message(12));
     assert_eq!(buf, [1; 12]);
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -718,7 +711,7 @@ fn concurrent_mailbox_preserves_sequence_and_payload() {
             }
         });
         for seq in 1..=10_000u32 {
-            while rx.receive(&mut buf) == channel::Received::Empty {}
+            while rx.receive(&mut buf) == guest_memory_layout::Received::Empty {}
             assert_eq!(buf.as_slice(), seq.to_le_bytes().repeat(3));
         }
     });
@@ -738,11 +731,10 @@ fn nic_calls_only_select_existing_queue_tails() {
     }
 }
 
-#[path = "exit_interruption_info.rs"]
-mod interrupt;
+mod exit_interruption_info;
 #[test]
 fn host_interrupts_are_distinguished_from_guest_faults() {
-    use interrupt::{decode, Interrupt};
+    use exit_interruption_info::{decode, Interrupt};
     assert_eq!(decode(0, 0x8000_0202), Some(Interrupt::Nmi));
     assert_eq!(decode(1, 0x8000_00f1), Some(Interrupt::External(0xf1)));
     for (reason, info) in [
@@ -759,13 +751,11 @@ fn host_interrupts_are_distinguished_from_guest_faults() {
     }
 }
 
-#[path = "forwarded_linux_syscalls.rs"]
-mod linux_syscalls;
+mod forwarded_linux_syscalls;
 #[path = "../ipc/service_request_encoding.rs"]
 mod service_request_encoding;
 // Host tests run the production syscall dispatcher without entering VMX.
-#[path = "worker_threads.rs"]
-mod threads;
+mod worker_threads;
 mod virtual_tsc;
 mod vmx {
     #[derive(Clone)]
@@ -806,53 +796,53 @@ mod vmx {
     }
 }
 
-mod cpu {
+mod cpu_tables_and_registers {
     pub fn random_word() -> Option<u64> {
         Some(0)
     }
 }
 
-mod ticks {
+mod tsc_ticks {
     pub fn clock(_: u64) -> Option<(u64, u64)> {
         Some((1, 0))
     }
 }
 
 #[path = "../services/network_and_file_service/open_descriptions.rs"]
-mod descriptors;
+mod open_descriptions;
 #[path = "../services/network_and_file_service/open_files.rs"]
-mod files;
-mod mappings {
-    pub(crate) use crate::channel;
-    use super::files::DatabaseFile;
+mod open_files;
+mod shared_memory_mappings {
+    pub(crate) use crate::guest_memory_layout;
+    use super::open_files::DatabaseFile;
     pub(crate) static DB_FILES: [DatabaseFile; 2] = [const { DatabaseFile::new() }; 2];
 }
 #[test]
 fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
-    let mut files = files::Files::new();
+    let mut files = open_files::Files::new();
     let cwd = (-100_i64) as u64;
     let path = b"/www/hello.txt";
     assert_eq!(files.open(cwd, path, 1), -30);
     assert_eq!(files.open(cwd, b"/www/missing.txt", 0), -2);
-    assert_eq!(files.open(cwd, path, 0x80000), files::FILE_FD as i64);
+    assert_eq!(files.open(cwd, path, 0x80000), open_files::FILE_FD as i64);
     let mut st = [0xff; service_request_encoding::STAT_BYTES];
-    assert_eq!(files.stat(files::FILE_FD, b"", 0x1000, &mut st), 0);
+    assert_eq!(files.stat(open_files::FILE_FD, b"", 0x1000, &mut st), 0);
     assert_eq!(u32::from_le_bytes(st[24..28].try_into().unwrap()), 0o100444);
     let mut bytes = [0; 64];
-    assert_eq!(files.read(files::FILE_FD, &mut bytes[..5]), Ok(5));
-    let n = files.read(files::FILE_FD, &mut bytes[5..]).unwrap() + 5;
+    assert_eq!(files.read(open_files::FILE_FD, &mut bytes[..5]), Ok(5));
+    let n = files.read(open_files::FILE_FD, &mut bytes[5..]).unwrap() + 5;
     assert_eq!(u64::from_le_bytes(st[48..56].try_into().unwrap()), n as u64);
     assert_eq!(&bytes[..n], include_bytes!("../workloads/python/http_document_root/hello.txt"));
-    assert_eq!(files.read(files::FILE_FD, &mut bytes), Ok(0));
-    assert_eq!(files.close(files::FILE_FD), 0);
-    assert_eq!(files.read(files::FILE_FD, &mut bytes), Err(-9));
+    assert_eq!(files.read(open_files::FILE_FD, &mut bytes), Ok(0));
+    assert_eq!(files.close(open_files::FILE_FD), 0);
+    assert_eq!(files.read(open_files::FILE_FD, &mut bytes), Err(-9));
 }
 
 #[test]
 fn physical_bank_assignment_has_one_owner() {
     static FIRST: Ram = Ram::new();
     static SECOND: Ram = Ram::new();
-    assert!(FIRST.assign_bank(memory::MEMORY_BANKS).is_none());
+    assert!(FIRST.assign_bank(guest_memory::MEMORY_BANKS).is_none());
     assert!(FIRST.high().is_none());
     FIRST.assign_bank(0).unwrap();
     assert!(FIRST.high().is_some());
@@ -860,11 +850,11 @@ fn physical_bank_assignment_has_one_owner() {
     assert!(SECOND.assign_bank(0).is_none());
     assert!(SECOND.high().is_none());
     let mut ept = Ept::new();
-    ept.init(&FIRST, channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    ept.init(&FIRST, guest_memory_layout::Role::Linux, crate::TEST_PROGRAM).unwrap();
     // A static ELF can end in read-only code or have no high data segment.
     // Write to an explicitly allocated page in the bank being reclaimed.
     let address = FIRST.map_anonymous(PAGE, 3).unwrap();
-    assert!(address >= memory::STACK_TOP);
+    assert!(address >= guest_memory::STACK_TOP);
     assert!(FIRST.write(address, &[77]));
     assert!(ept.reclaim(&FIRST, Some(1)).is_none());
     assert!(SECOND.assign_bank(0).is_none());
@@ -880,28 +870,28 @@ fn physical_bank_assignment_has_one_owner() {
 
 #[test]
 fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
-    static HIGH: memory::LinuxPages = memory::LinuxPages::new();
+    static HIGH: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    assert!(memory::HeapBudget::pages(u32::MAX).is_none());
-    RAM.set_heap_budget(memory::HeapBudget::pages(3).unwrap());
+    assert!(guest_memory::HeapBudget::pages(u32::MAX).is_none());
+    RAM.set_heap_budget(guest_memory::HeapBudget::pages(3).unwrap());
     let mut ept = Ept::new();
-    ept.init(&RAM, channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    ept.init(&RAM, guest_memory_layout::Role::Linux, crate::TEST_PROGRAM).unwrap();
     let start = RAM.program_break(0);
-    let end = start + 3 * memory::PAGE;
-    for addr in (start..end).step_by(memory::PAGE) {
+    let end = start + 3 * guest_memory::PAGE;
+    for addr in (start..end).step_by(guest_memory::PAGE) {
         let mut entry = [0xff; 8];
-        assert!(RAM.read(memory::guest_pte_address(addr), &mut entry));
+        assert!(RAM.read(guest_memory::guest_pte_address(addr), &mut entry));
         assert_eq!(entry, [0; 8]);
         assert!(!RAM.user_range(addr, 1, false));
         assert_eq!(ept.permissions(addr), 3);
     }
     assert_eq!(RAM.program_break(end + 1), start);
-    assert_eq!(RAM.map_anonymous(4 * memory::PAGE, 3), Err(12));
-    assert_eq!(RAM.map_anonymous(3 * memory::PAGE, 3), Ok(start));
+    assert_eq!(RAM.map_anonymous(4 * guest_memory::PAGE, 3), Err(12));
+    assert_eq!(RAM.map_anonymous(3 * guest_memory::PAGE, 3), Ok(start));
     // Recycle the same two pages through both allocators. The live top
     // page immediately after the range must survive both clears.
-    let len = 2 * memory::PAGE;
-    let mut bytes = [0x55; 2 * memory::PAGE + 1];
+    let len = 2 * guest_memory::PAGE;
+    let mut bytes = [0x55; 2 * guest_memory::PAGE + 1];
     assert!(RAM.write(start, &bytes));
     RAM.change_anonymous(start, len, None).unwrap();
     assert_eq!(RAM.program_break(start + len), start + len);
@@ -915,18 +905,18 @@ fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
     assert!(RAM.read(start, &mut bytes));
     assert_eq!(bytes[len], 0x55);
     assert!(bytes[..len].iter().all(|&b| b == 0));
-    assert_eq!(ept.permissions(end - memory::PAGE), 3);
+    assert_eq!(ept.permissions(end - guest_memory::PAGE), 3);
     assert_eq!(ept.permissions(end), 0);
-    ept.check_isolation(&RAM, channel::Role::Linux);
+    ept.check_isolation(&RAM, guest_memory_layout::Role::Linux);
 }
 
 #[test]
 fn alternate_stack_registration_preserves_previous_state_on_error() {
-    static HIGH: memory::LinuxPages = memory::LinuxPages::new();
+    static HIGH: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
     let mut ept = Ept::new();
-    ept.init(&RAM, channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
-    let mut threads = threads::Threads::new();
+    ept.init(&RAM, guest_memory_layout::Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let mut threads = worker_threads::Threads::new();
     let input = STACK_TOP - 256;
     let output = input + 24;
     let mut call = |new: usize, old: usize| {
@@ -961,16 +951,16 @@ fn alternate_stack_registration_preserves_previous_state_on_error() {
 
 #[test]
 fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
-    static HIGH: memory::LinuxPages = memory::LinuxPages::new();
+    static HIGH: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static RAM: Ram = Ram::with_linux_pages(&HIGH);
     let mut ept = Ept::new();
     ept.init(
         &RAM,
-        channel::Role::Linux,
+        guest_memory_layout::Role::Linux,
         crate::TEST_PROGRAM,
     )
     .unwrap();
-    let mut pool = threads::Threads::new();
+    let mut pool = worker_threads::Threads::new();
     pool.limit_before_start(1).unwrap();
     pool.admit_slot(2).unwrap();
     let dst = STACK_TOP - 128;
@@ -1019,7 +1009,7 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     let mut parent_generation = 1;
     let mut child_generation = 0;
     let mut child = vmx::Registers::new();
-    vmx::CURRENT_CR3.set(memory::BOOT_ROOT as u64);
+    vmx::CURRENT_CR3.set(guest_memory::BOOT_ROOT as u64);
     assert_eq!(
         pool.prepare(2, &mut child_generation, &RAM, &mut child),
         Some(true)
@@ -1063,7 +1053,7 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
 
 #[test]
 fn directory_records_fit_entirely_and_eof_is_stable() {
-    let mut files = files::Files::new();
+    let mut files = open_files::Files::new();
     let fd = files.open((-100i64) as u64, b"/www", 0x10000) as u64;
     let mut buf = [0; 128];
     assert_eq!(files.entries(fd, &mut buf[..8]), Err(-22));
@@ -1096,9 +1086,9 @@ fn guest_memory_copies_require_contiguous_backing() {
 
 #[test]
 fn unanswered_linux_thread_does_not_occupy_another_threads_mailbox() {
-    use channel::{Direction, Endpoint, Received};
-    use memory::socket_endpoint;
-    assert!(socket_endpoint(channel::SOCKET_ENDPOINTS).is_none());
+    use guest_memory_layout::{Direction, Endpoint, Received};
+    use guest_memory::socket_endpoint;
+    assert!(socket_endpoint(guest_memory_layout::SOCKET_ENDPOINTS).is_none());
     assert!(socket_endpoint(usize::MAX).is_none());
     let stalled = socket_endpoint(2).unwrap();
     let running = socket_endpoint(3).unwrap();
@@ -1119,7 +1109,7 @@ fn unanswered_linux_thread_does_not_occupy_another_threads_mailbox() {
 
 #[test]
 fn readonly_file_supports_zip_style_end_relative_seeks() {
-    let mut files = files::Files::new();
+    let mut files = open_files::Files::new();
     let fd = files.open((-100i64) as u64, b"/www/hello.txt", 0) as u64;
     assert_eq!(files.seek(fd, -2, 2), 33);
     let mut buf = [0; 2];
@@ -1138,11 +1128,11 @@ mod sockets {
 
 #[path = "../services/network_and_file_service/event_loop_descriptors.rs"]
 #[allow(dead_code)]
-mod events;
+mod event_loop_descriptors;
 
 #[test]
 fn epoll_preserves_the_token_and_drops_watches_when_descriptors_are_reused() {
-    let mut events = events::Events::new();
+    let mut events = event_loop_descriptors::Events::new();
     let ep = events.create(0) as u64;
     let [reader, writer] = events.pipe(0).unwrap().map(|fd| fd as u64);
     let mut request = [0u8; 12];
@@ -1162,7 +1152,7 @@ fn epoll_preserves_the_token_and_drops_watches_when_descriptors_are_reused() {
 
 #[test]
 fn edge_triggered_socket_is_rearmed_after_drain() {
-    let mut e = events::Events::new();
+    let mut e = event_loop_descriptors::Events::new();
     let ep = e.create(0) as u64;
     let mut event = [0; 12];
     event[..4].copy_from_slice(&0x80000001u32.to_le_bytes());
@@ -1174,15 +1164,13 @@ fn edge_triggered_socket_is_rearmed_after_drain() {
     assert_eq!(e.wait(ep, &mut out, |_| 1), 1);
 }
 
-#[path = "v8_code_range_reservation.rs"]
-mod jit;
-#[path = "syscall_fuzz.rs"]
+mod v8_code_range_reservation;
 mod syscall_fuzz;
 
 #[test]
 fn sqlite_file_locks_conflict_and_close_releases_the_owner() {
     if env!("LINUX_EXECUTABLE") != "sqlite3" { return; }
-    let mut files = files::Files::new();
+    let mut files = open_files::Files::new();
     let fd = files.open((-100i64) as u64, b"/db", 0x42) as u64;
     let mut lock = [0; 32];
     lock[..2].copy_from_slice(&1i16.to_ne_bytes());
@@ -1208,10 +1196,10 @@ fn sqlite_file_locks_conflict_and_close_releases_the_owner() {
 
 #[test]
 fn parked_socket_recovers_an_unread_reply_without_a_doorbell() {
-    use channel::{Direction, Endpoint, Received};
-    static BANK: memory::MailboxBank = memory::MailboxBank::new();
+    use guest_memory_layout::{Direction, Endpoint, Received};
+    static BANK: guest_memory::MailboxBank = guest_memory::MailboxBank::new();
     static CLIENT: Ram = Ram::with_mailboxes(&[], &BANK);
-    let mut group = threads::Threads::with_mailboxes(0, 1, &BANK);
+    let mut group = worker_threads::Threads::with_mailboxes(0, 1, &BANK);
     let mut regs = vmx::Registers::new();
     regs.gpr[0] = 41; // socket(AF_INET, SOCK_STREAM, 0)
     regs.gpr[5] = 2;
@@ -1219,8 +1207,8 @@ fn parked_socket_recovers_an_unread_reply_without_a_doorbell() {
     assert_eq!(group.forward_syscall(&CLIENT, &mut regs), Some(true));
     let client = BANK.socket_endpoint(0).unwrap();
     let service = Endpoint { outbound: Direction::SocketReturn, own: client.peer, peer: client.own };
-    let bells = runqueue::Doorbells::<1>::new();
-    let hint = runqueue::ReplyHint::new();
+    let bells = run_queue::Doorbells::<1>::new();
+    let hint = run_queue::ReplyHint::new();
     hint.publish(group.syscall().waiting_slot().unwrap());
     let ready = || hint.ready(|slot| BANK.socket_endpoint(slot).is_some_and(|m| m.unread()));
     bells.park_socket(0);
@@ -1241,12 +1229,12 @@ fn parked_socket_recovers_an_unread_reply_without_a_doorbell() {
 
 #[test]
 fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
-    use channel::{Direction, Endpoint, Page, Received};
+    use guest_memory_layout::{Direction, Endpoint, Page, Received};
     use core::sync::atomic::Ordering::Relaxed;
     let (call, reply) = (Page::empty(), Page::empty());
     let client = Endpoint { outbound: Direction::SocketCall, own: &call, peer: &reply };
     let kernel = Endpoint { outbound: Direction::SocketReturn, own: &reply, peer: &call };
-    let state = runqueue::Doorbells::<1>::new();
+    let state = run_queue::Doorbells::<1>::new();
     state.park_socket(4);
     assert!(kernel.send(&[7; 8]));
     assert!(!kernel.peer_armed());
@@ -1263,7 +1251,7 @@ fn publication_between_scheduler_park_and_mailbox_arm_cancels_sleep() {
 // data block also carries 16 bytes of allocation metadata.
 fn provisioned_storage(quota: Option<&str>) -> Option<(usize, usize)> {
     let mib = quota.filter(|q| !q.is_empty())?.parse::<usize>().unwrap();
-    Some(((4 << 20) + channel::SERVICE_STACK_BYTES, mib * 256 * 4112))
+    Some(((4 << 20) + guest_memory_layout::SERVICE_STACK_BYTES, mib * 256 * 4112))
 }
 
 fn reserve_service_storage(ram: &Ram) {
@@ -1283,8 +1271,8 @@ fn reserve_service_storage(ram: &Ram) {
 #[test]
 fn peer_kernel_writable_segments_have_private_backing() {
     static MAIN: Ram = Ram::new();
-    static PEER: Ram = Ram::with_mailboxes(&[], &memory::PEER_MAILBOXES);
-    let role = channel::Role::Kernel;
+    static PEER: Ram = Ram::with_mailboxes(&[], &guest_memory::PEER_MAILBOXES);
+    let role = guest_memory_layout::Role::Kernel;
     let images = [
         include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).as_slice(),
         include_bytes!(concat!(env!("GUEST_DIR"), "/peer-kernel.elf")).as_slice(),
@@ -1297,7 +1285,7 @@ fn peer_kernel_writable_segments_have_private_backing() {
     }
     #[cfg(second_stream_test)]
     check_private_service_grants(&tables);
-    if channel::WORKER_VMS == 0 {
+    if guest_memory_layout::WORKER_VMS == 0 {
         let probe = STACK_TOP - 224 * 1024;
         for (table, mount) in tables.iter().zip([option_env!("WORKLOAD_TMPFS_PATH"), option_env!("PEER_TMPFS_PATH")]) {
             assert_eq!(table.permissions(probe), if mount.is_some_and(|p| !p.is_empty()) { 3 } else { 0 });
@@ -1322,23 +1310,23 @@ fn peer_kernel_writable_segments_have_private_backing() {
     // File timestamps update even when nobody waits on a socket timer.
     assert_ne!(wall.load(core::sync::atomic::Ordering::Relaxed), u64::MAX);
     assert_eq!(second.socket_control().monotonic_ms.load(core::sync::atomic::Ordering::Relaxed), 101);
-    let mut process = linux_syscalls::Process::with_mailboxes(0, PEER.mailboxes());
+    let mut process = forwarded_linux_syscalls::Process::with_mailboxes(0, PEER.mailboxes());
     let mut registers = [0; 15];
     registers[0] = service_request_encoding::SOCKET;
     registers[5] = 2; // AF_INET
     registers[4] = 1; // SOCK_STREAM
     assert!(process.call(&MAIN, &mut registers).is_none());
     assert_eq!(process.call(&PEER, &mut registers), Some(true));
-    let server = channel::Endpoint {
-        outbound: channel::Direction::SocketReturn, own: second.peer, peer: second.own,
+    let server = guest_memory_layout::Endpoint {
+        outbound: guest_memory_layout::Direction::SocketReturn, own: second.peer, peer: second.own,
     };
     let mut request = [0; service_request_encoding::HEADER];
-    assert!(matches!(server.receive(&mut request), channel::Received::Message(service_request_encoding::HEADER)));
+    assert!(matches!(server.receive(&mut request), guest_memory_layout::Received::Message(service_request_encoding::HEADER)));
     assert_eq!(&request[..8], &service_request_encoding::SOCKET.to_le_bytes());
     assert!(server.send(&3u64.to_le_bytes()));
     assert!(process.ready(&PEER, &mut registers[0]));
     assert_eq!(registers[0], 3);
-    let temp = channel::TEMP_BLOCK_BASE;
+    let temp = guest_memory_layout::TEMP_BLOCK_BASE;
     let mut starts = [temp; 2];
     for (i, quota) in [option_env!("WORKLOAD_TMPFS_MIB"), option_env!("PEER_TMPFS_MIB")].into_iter().enumerate() {
         if let Some((base, len)) = provisioned_storage(quota) {
@@ -1360,7 +1348,7 @@ fn peer_kernel_writable_segments_have_private_backing() {
     }
     for page in (0..STACK_TOP).step_by(PAGE) {
         if tables[0].permissions(page) == 3 && tables[1].permissions(page) == 3
-            && !(channel::BASE..=channel::TEST_REPORT).contains(&page) {
+            && !(guest_memory_layout::BASE..=guest_memory_layout::TEST_REPORT).contains(&page) {
             assert_ne!(MAIN.physical(page).unwrap(), PEER.physical(page).unwrap());
         }
     }
@@ -1377,33 +1365,33 @@ fn peer_kernel_writable_segments_have_private_backing() {
 fn both_image_executables_load_their_own_interpreter() {
     #[allow(dead_code)]
     mod peer { include!(env!("PEER_IMAGE_FILES")); }
-    static MAIN_BANK: memory::LinuxPages = memory::LinuxPages::new();
-    static PEER_BANK: memory::LinuxPages = memory::LinuxPages::new();
+    static MAIN_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
+    static PEER_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static MAIN: Ram = Ram::with_linux_pages(&MAIN_BANK);
-    static PEER: Ram = Ram::with_test_bank(&PEER_BANK, peer::FILES, &memory::PEER_MAILBOXES);
+    static PEER: Ram = Ram::with_test_bank(&PEER_BANK, peer::FILES, &guest_memory::PEER_MAILBOXES);
     let mut tables = [Ept::new(), Ept::new()];
     for ((ram, role, elf), table) in [
-        (&MAIN, channel::Role::Linux, crate::TEST_PROGRAM),
-        (&PEER, channel::Role::PeerProcess, include_bytes!(env!("PEER_PROGRAM")).as_slice()),
+        (&MAIN, guest_memory_layout::Role::Linux, crate::TEST_PROGRAM),
+        (&PEER, guest_memory_layout::Role::PeerProcess, include_bytes!(env!("PEER_PROGRAM")).as_slice()),
     ].into_iter().zip(&mut tables) {
         table.init(ram, role, elf).expect("load ELF with its image interpreter");
-        let contexts = if role == channel::Role::PeerProcess {
-            channel::PEER_THREAD_SLOTS
-        } else { channel::PRIMARY_THREADS };
+        let contexts = if role == guest_memory_layout::Role::PeerProcess {
+            guest_memory_layout::PEER_THREAD_SLOTS
+        } else { guest_memory_layout::PRIMARY_THREADS };
         for slot in 0..contexts {
             let mut rsp0 = [0; 8];
-            assert!(ram.read(memory::tss_address(slot) + 4, &mut rsp0));
+            assert!(ram.read(guest_memory::tss_address(slot) + 4, &mut rsp0));
             let stack = ram.shim_context(slot);
             assert_eq!(usize::from_le_bytes(rsp0), stack);
             assert_eq!(table.permissions(stack - 8), 3);
             assert_eq!(table.permissions(stack - PAGE), 0);
             let mut pte = [0; 8];
-            assert!(ram.read(memory::guest_pte_address(stack), &mut pte));
+            assert!(ram.read(guest_memory::guest_pte_address(stack), &mut pte));
             // Present and writable in the shim, inaccessible to user mode.
             assert_eq!(u64::from_le_bytes(pte) & 7, 3, "trap stack {slot} of {contexts}");
         }
         let mut base = [0; 8];
-        assert!(ram.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, interpreter_bias), &mut base));
+        assert!(ram.read(guest_memory::BOOT_INFO + core::mem::offset_of!(launch_packet_limits::Boot, interpreter_bias), &mut base));
         let base = usize::from_le_bytes(base);
         assert_ne!(base, 0, "expected a dynamically linked test workload");
         let start = ram.start(role).0 as usize;
@@ -1422,32 +1410,32 @@ fn both_image_executables_load_their_own_interpreter() {
         assert_eq!(code, loader[offset..][..code.len()]);
         table.check_isolation(ram, role);
     }
-    if channel::PRIVATE_ETHERNET && !channel::PREFORK && memory::LINUX_END > 128 << 20 {
+    if guest_memory_layout::PRIVATE_ETHERNET && !guest_memory_layout::PREFORK && guest_memory::LINUX_END > 128 << 20 {
         let allocation = 131 << 20;
-        assert!(MAIN.physical(memory::PRIMARY_END).is_none());
-        assert_eq!(MAIN.map_anonymous(memory::PRIMARY_END, 3), Err(12));
-        if memory::PRIMARY_END == 128 << 20 {
+        assert!(MAIN.physical(guest_memory::PRIMARY_END).is_none());
+        assert_eq!(MAIN.map_anonymous(guest_memory::PRIMARY_END, 3), Err(12));
+        if guest_memory::PRIMARY_END == 128 << 20 {
             assert_eq!(MAIN.map_anonymous(allocation, 3), Err(12));
         } else {
             let page = MAIN.map_anonymous(PAGE, 3).unwrap();
-            assert!(page >= 128 << 20 && page < memory::PRIMARY_END);
+            assert!(page >= 128 << 20 && page < guest_memory::PRIMARY_END);
             assert!(MAIN.user_range(page, PAGE, true));
-            tables[0].check_isolation(&MAIN, channel::Role::Linux);
+            tables[0].check_isolation(&MAIN, guest_memory_layout::Role::Linux);
             MAIN.change_anonymous(page, PAGE, None).unwrap();
         }
         let address = PEER.map_anonymous(allocation, 3).expect("large peer heap grant");
         assert!(PEER.user_range(address, allocation, true));
-        if memory::LINUX_END > 512 << 20 {
+        if guest_memory::LINUX_END > 512 << 20 {
             assert!(address >= 512 << 20);
             let code = PEER.map_file(&[0xc3], 0, 0, PAGE, 5, false).unwrap();
-            let alias = code + memory::LINUX_END;
+            let alias = code + guest_memory::LINUX_END;
             assert!(alias >= 1 << 30);
             assert_eq!((tables[1].permissions(code), tables[1].permissions(alias)), (1, 5));
-            tables[1].check_isolation(&PEER, channel::Role::PeerProcess);
+            tables[1].check_isolation(&PEER, guest_memory_layout::Role::PeerProcess);
             PEER.change_anonymous(code, PAGE, None).unwrap();
             assert_eq!(tables[1].permissions(alias), 0);
         }
-        tables[1].check_isolation(&PEER, channel::Role::PeerProcess);
+        tables[1].check_isolation(&PEER, guest_memory_layout::Role::PeerProcess);
     }
     let request = include_bytes!(env!("PEER_LAUNCH"));
     let mut launch = exec_arguments::Arguments::new();
@@ -1458,37 +1446,37 @@ fn both_image_executables_load_their_own_interpreter() {
     launch.capture_image_launch(request, peer::EXECUTABLE_PATH).unwrap();
     launch.install(&PEER, 1).unwrap();
     let mut filename = [0; 8];
-    assert!(PEER.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_filename), &mut filename));
+    assert!(PEER.read(guest_memory::BOOT_INFO + core::mem::offset_of!(launch_packet_limits::Boot, exec_filename), &mut filename));
     let mut path = vec![0; peer::EXECUTABLE_PATH.len() + 1];
     assert!(PEER.read(usize::from_le_bytes(filename), &mut path));
     assert_eq!(path.pop(), Some(0));
     assert_eq!(path, peer::EXECUTABLE_PATH);
     let mut counts = [0; 16];
-    assert!(PEER.read(memory::BOOT_INFO + core::mem::offset_of!(boot::Boot, exec_counts), &mut counts));
+    assert!(PEER.read(guest_memory::BOOT_INFO + core::mem::offset_of!(launch_packet_limits::Boot, exec_counts), &mut counts));
     assert_eq!(elf_word(&counts, 0), peer::ARGS.len());
     assert_eq!(elf_word(&counts, 8), peer::ENVIRONMENT.len());
     for (index, expected) in peer::ARGS.iter().chain(peer::ENVIRONMENT).enumerate() {
         let mut pointer = [0; 8];
-        assert!(PEER.read(boot::INITIAL_SP + index * 8, &mut pointer));
+        assert!(PEER.read(launch_packet_limits::INITIAL_SP + index * 8, &mut pointer));
         let mut value = vec![0; expected.len() + 1];
         assert!(PEER.read(usize::from_le_bytes(pointer), &mut value));
         assert_eq!(value.pop(), Some(0));
         assert_eq!(value, *expected);
     }
-    assert_ne!(MAIN.physical(memory::BOOT_INFO), PEER.physical(memory::BOOT_INFO));
-    if channel::CONTAINER_PROCESS {
-        let address = PEER.map_anonymous(memory::PAGE, 3).unwrap();
+    assert_ne!(MAIN.physical(guest_memory::BOOT_INFO), PEER.physical(guest_memory::BOOT_INFO));
+    if guest_memory_layout::CONTAINER_PROCESS {
+        let address = PEER.map_anonymous(guest_memory::PAGE, 3).unwrap();
         assert!(PEER.write(address, b"old process"));
         let replacement = peer::FILES.iter().find(|(path, _)| *path == "/usr/bin/bash")
             .map_or(include_bytes!(env!("PEER_PROGRAM")).as_slice(), |(_, image)| *image);
-        tables[1].reload_process(&PEER, channel::Role::PeerProcess, replacement).unwrap();
-        assert!(!PEER.user_range(address, memory::PAGE, true));
+        tables[1].reload_process(&PEER, guest_memory_layout::Role::PeerProcess, replacement).unwrap();
+        assert!(!PEER.user_range(address, guest_memory::PAGE, true));
         // A shell which replaced its image forks from that new executable.
-        static CHILD_BANK: memory::LinuxPages = memory::LinuxPages::new();
-        static CHILD: Ram = Ram::with_test_bank(&CHILD_BANK, peer::FILES, &memory::PEER_MAILBOXES);
+        static CHILD_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
+        static CHILD: Ram = Ram::with_test_bank(&CHILD_BANK, peer::FILES, &guest_memory::PEER_MAILBOXES);
         let mut child_ept = Ept::new();
-        child_ept.init(&CHILD, channel::Role::PeerProcess, replacement).unwrap();
-        let page = PEER.map_anonymous(memory::PAGE, 3).unwrap();
+        child_ept.init(&CHILD, guest_memory_layout::Role::PeerProcess, replacement).unwrap();
+        let page = PEER.map_anonymous(guest_memory::PAGE, 3).unwrap();
         assert!(PEER.write(page, b"parent"));
         assert!(PEER.copy_process_image(&MAIN).is_none());
         PEER.copy_process_image(&CHILD).unwrap();
@@ -1499,9 +1487,9 @@ fn both_image_executables_load_their_own_interpreter() {
         assert!(CHILD.write(page, b"child!"));
         assert!(PEER.read(page, &mut data));
         assert_eq!(&data, b"parent");
-        child_ept.check_isolation(&CHILD, channel::Role::PeerProcess);
-        tables[1].check_isolation(&PEER, channel::Role::PeerProcess);
-        tables[0].check_isolation(&MAIN, channel::Role::Linux);
+        child_ept.check_isolation(&CHILD, guest_memory_layout::Role::PeerProcess);
+        tables[1].check_isolation(&PEER, guest_memory_layout::Role::PeerProcess);
+        tables[0].check_isolation(&MAIN, guest_memory_layout::Role::Linux);
     }
 }
 
@@ -1511,11 +1499,11 @@ fn dynamic_program_requires_its_interpreter_in_the_selected_image() {
     let ph = usize::try_from(u64::from_le_bytes(program[32..40].try_into().unwrap())).unwrap();
     let count = u16::from_le_bytes(program[56..58].try_into().unwrap()) as usize;
     if !(0..count).any(|i| program[ph + i * 56..][..4] == 3u32.to_le_bytes()) { return; }
-    static BANK: memory::LinuxPages = memory::LinuxPages::new();
+    static BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static CHILD: Ram = Ram::with_linux_pages(&BANK);
-    let role = channel::Role::Linux;
+    let role = guest_memory_layout::Role::Linux;
     static EMPTY: Ram = {
-        static EMPTY_BANK: memory::LinuxPages = memory::LinuxPages::new();
+        static EMPTY_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
         Ram::with_test_image(&EMPTY_BANK, &[])
     };
     assert!(Ept::new().init(&EMPTY, role, program).is_none());
@@ -1526,19 +1514,19 @@ fn dynamic_program_requires_its_interpreter_in_the_selected_image() {
 
 #[test]
 fn same_packaged_file_index_reads_and_maps_only_the_process_image() {
-    if memory::workload::FILES.is_empty() { return; }
-    static BANKS: [memory::LinuxPages; 2] = [const { memory::LinuxPages::new() }; 2];
-    let pages = channel::PackageSlots::test_pages();
-    let slots = channel::PackageSlots::replies(&pages);
+    if guest_memory::workload::FILES.is_empty() { return; }
+    static BANKS: [guest_memory::LinuxPages; 2] = [const { guest_memory::LinuxPages::new() }; 2];
+    let pages = guest_memory_layout::PackageSlots::test_pages();
+    let slots = guest_memory_layout::PackageSlots::replies(&pages);
     let table = slots.table(0).unwrap();
     let fd = table.open(0, false).unwrap();
     for (bank, expected) in BANKS.iter().zip([b"first".as_slice(), b"second".as_slice()]) {
         let mut image = vec![("/fixture", expected)];
-        image.extend_from_slice(memory::workload::FILES);
+        image.extend_from_slice(guest_memory::workload::FILES);
         let ram = Ram::with_test_image(bank, image.leak());
         let mut ept = Ept::new();
-        ept.init(&ram, channel::Role::Linux, crate::TEST_PROGRAM).unwrap();
-        let shared = |prot| package::syscall(&ram, &table, 9, [0, PAGE as u64, prot, 1, fd, 0]).unwrap();
+        ept.init(&ram, guest_memory_layout::Role::Linux, crate::TEST_PROGRAM).unwrap();
+        let shared = |prot| workload_package::syscall(&ram, &table, 9, [0, PAGE as u64, prot, 1, fd, 0]).unwrap();
         assert_eq!(shared(3), Err(13));
         let view = shared(1).unwrap();
         let mut contents = [0; 6];
@@ -1555,7 +1543,7 @@ fn same_packaged_file_index_reads_and_maps_only_the_process_image() {
         assert!(ram.read(addr, &mut bytes[..expected.len()]));
         assert_eq!(&bytes[..expected.len()], expected);
         assert!(ram.write(addr, &[0; 6]));
-        assert_eq!(package::syscall(&ram, &table, service_request_encoding::PREAD,
+        assert_eq!(workload_package::syscall(&ram, &table, service_request_encoding::PREAD,
             [fd, addr as u64, 6, 0, 0, 0]), Some(Ok(expected.len())));
         assert!(ram.read(addr, &mut bytes[..expected.len()]));
         assert_eq!(&bytes[..expected.len()], expected);
@@ -1564,13 +1552,13 @@ fn same_packaged_file_index_reads_and_maps_only_the_process_image() {
 
 #[test]
 fn configured_exec_program_loads_in_its_own_vm() {
-    if !channel::EXEC_CHILD { return; }
-    static BANK: memory::LinuxPages = memory::LinuxPages::new();
+    if !guest_memory_layout::EXEC_CHILD { return; }
+    static BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static CHILD: Ram = Ram::with_linux_pages(&BANK);
-    let (_, elf) = memory::workload::FILES.iter()
-        .find(|(name, _)| *name == channel::EXEC_CHILD_PATH)
+    let (_, elf) = guest_memory::workload::FILES.iter()
+        .find(|(name, _)| *name == guest_memory_layout::EXEC_CHILD_PATH)
         .expect("configured exec program must be packaged");
-    let role = channel::Role::ExecChild;
+    let role = guest_memory_layout::Role::ExecChild;
     let mut ept = Ept::new();
     ept.init(&CHILD, role, elf).expect("load configured exec program");
     ept.check_isolation(&CHILD, role);
@@ -1578,49 +1566,49 @@ fn configured_exec_program_loads_in_its_own_vm() {
 
 #[test]
 fn passenger_core_has_a_guarded_trap_stack_for_each_admitted_thread() {
-    if channel::CORE_THREADS == 1 { return; }
-    static BANK: memory::LinuxPages = memory::LinuxPages::new();
+    if guest_memory_layout::CORE_THREADS == 1 { return; }
+    static BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static CHILD: Ram = Ram::with_linux_pages(&BANK);
     let mut ept = Ept::new();
-    let elf = memory::workload::FILES.iter().find(|(name, _)| *name == channel::EXEC_CHILD_PATH).unwrap().1;
-    ept.init(&CHILD, channel::Role::ForkChild, elf).unwrap();
-    for slot in 0..channel::CORE_THREADS {
+    let elf = guest_memory::workload::FILES.iter().find(|(name, _)| *name == guest_memory_layout::EXEC_CHILD_PATH).unwrap().1;
+    ept.init(&CHILD, guest_memory_layout::Role::ForkChild, elf).unwrap();
+    for slot in 0..guest_memory_layout::CORE_THREADS {
         let context = CHILD.shim_context(slot);
         assert_eq!(ept.permissions(context), 3);
         assert_eq!(ept.permissions(context - PAGE), 0);
         assert!(!CHILD.user_range(context, 8, true));
         let mut rsp = [0; 8];
-        assert!(CHILD.read(memory::tss_address(slot) + 4, &mut rsp));
+        assert!(CHILD.read(guest_memory::tss_address(slot) + 4, &mut rsp));
         assert_eq!(u64::from_le_bytes(rsp), context as u64);
     }
-    ept.check_isolation(&CHILD, channel::Role::ForkChild);
+    ept.check_isolation(&CHILD, guest_memory_layout::Role::ForkChild);
 }
 
 #[test]
 fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
-    if !channel::PEER_FORK && !channel::PREFORK { return; }
-    static SOURCE_BANK: memory::LinuxPages = memory::LinuxPages::new();
-    static CHILD_BANK: memory::LinuxPages = memory::LinuxPages::new();
+    if !guest_memory_layout::PEER_FORK && !guest_memory_layout::PREFORK { return; }
+    static SOURCE_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
+    static CHILD_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     #[cfg(peer_image_test)]
     #[allow(dead_code)]
     mod peer { include!(env!("PEER_IMAGE_FILES")); }
     #[cfg(peer_image_test)]
-    const fn bank(high: &'static memory::LinuxPages) -> Ram {
-        Ram::with_test_bank(high, peer::FILES, &memory::PEER_MAILBOXES)
+    const fn bank(high: &'static guest_memory::LinuxPages) -> Ram {
+        Ram::with_test_bank(high, peer::FILES, &guest_memory::PEER_MAILBOXES)
     }
     #[cfg(not(peer_image_test))]
-    const fn bank(high: &'static memory::LinuxPages) -> Ram { Ram::with_linux_pages(high) }
+    const fn bank(high: &'static guest_memory::LinuxPages) -> Ram { Ram::with_linux_pages(high) }
     static SOURCE: Ram = bank(&SOURCE_BANK);
     static CHILD: Ram = bank(&CHILD_BANK);
     #[cfg(peer_image_test)]
-    let (elf, source_role, child_role) = (include_bytes!(env!("PEER_PROGRAM")), channel::Role::PeerProcess, channel::Role::Worker(0));
+    let (elf, source_role, child_role) = (include_bytes!(env!("PEER_PROGRAM")), guest_memory_layout::Role::PeerProcess, guest_memory_layout::Role::Worker(0));
     #[cfg(not(peer_image_test))]
-    let (elf, source_role, child_role) = (crate::TEST_PROGRAM, channel::Role::Linux, channel::Role::ForkChild);
+    let (elf, source_role, child_role) = (crate::TEST_PROGRAM, guest_memory_layout::Role::Linux, guest_memory_layout::Role::ForkChild);
     let mut parent = Ept::new();
     let mut child = Ept::new();
     parent.init(&SOURCE, source_role, elf).unwrap();
     child.init(&CHILD, child_role, elf).unwrap();
-    let pages = channel::SHARED_PAGES;
+    let pages = guest_memory_layout::SHARED_PAGES;
     assert_eq!(SOURCE.map_shared(usize::MAX, 3), Err(12));
     assert_eq!(SOURCE.map_shared(PAGE, 7), Err(22));
     if pages >= 3 {
@@ -1684,15 +1672,15 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
 #[test]
 fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     if !matches!(env!("LINUX_MODE"), "python-web" | "python-prefork" | "container") { return; }
-    static SOURCE_BANK: memory::LinuxPages = memory::LinuxPages::new();
-    static TARGET_BANK: memory::LinuxPages = memory::LinuxPages::new();
+    static SOURCE_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
+    static TARGET_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static SOURCE: Ram = Ram::with_linux_pages(&SOURCE_BANK);
     static TARGET: Ram = Ram::with_linux_pages(&TARGET_BANK);
     let elf = crate::TEST_PROGRAM;
     let mut parent = Ept::new();
     let mut child = Ept::new();
-    parent.init(&SOURCE, channel::Role::Linux, elf).unwrap();
-    child.init(&TARGET, channel::Role::Linux, elf).unwrap();
+    parent.init(&SOURCE, guest_memory_layout::Role::Linux, elf).unwrap();
+    child.init(&TARGET, guest_memory_layout::Role::Linux, elf).unwrap();
     let code = SOURCE.map_file(&[0xc3], 0, 0, PAGE, 5, false).unwrap();
     let data = SOURCE.map_anonymous(PAGE, 3).unwrap();
     assert!(SOURCE.write(data, b"parent"));
@@ -1703,17 +1691,17 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     // A child-only executable mapping must be withdrawn before slot reuse.
     let orphan = TARGET.map_file(&[0xc3], 0, 0, PAGE, 5, false).unwrap();
     assert!(!SOURCE.user_range(orphan, 1, false));
-    assert_eq!(child.permissions(orphan + memory::LINUX_END), 5);
-    assert_eq!(child.permissions(data + memory::LINUX_END), 5);
+    assert_eq!(child.permissions(orphan + guest_memory::LINUX_END), 5);
+    assert_eq!(child.permissions(data + guest_memory::LINUX_END), 5);
     assert!(SOURCE.copy_process_image(&SOURCE).is_none());
     for _ in 0..2 {
         SOURCE.copy_process_image(&TARGET).unwrap();
-        assert_eq!(child.permissions(data + memory::LINUX_END), 0);
+        assert_eq!(child.permissions(data + guest_memory::LINUX_END), 0);
         assert_eq!(child.permissions(data), 3);
         assert!(!TARGET.user_range(orphan, 1, false));
-        assert_eq!(child.permissions(orphan + memory::LINUX_END), 0);
+        assert_eq!(child.permissions(orphan + guest_memory::LINUX_END), 0);
         let mut entry = [0xff; 8];
-        assert!(TARGET.read(memory::guest_pte_address(orphan), &mut entry));
+        assert!(TARGET.read(guest_memory::guest_pte_address(orphan), &mut entry));
         assert_eq!(entry, [0; 8]);
     }
     let mut bytes = [0; 6];
@@ -1724,17 +1712,17 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     assert_eq!(&bytes, b"parent");
     assert_ne!(SOURCE.physical(code), TARGET.physical(code));
     assert_eq!(child.permissions(code), 1);
-    assert_eq!(child.permissions(code + memory::LINUX_END), 5);
+    assert_eq!(child.permissions(code + guest_memory::LINUX_END), 5);
     assert!(!TARGET.user_range(code, 1, true));
-    if channel::PREFORK {
+    if guest_memory_layout::PREFORK {
         let old_generation = TARGET.ept_generation();
         let grant = resource_manager_calls::PAGE_WINDOW;
         child.set_grant(&TARGET, 0, Some(true)).unwrap();
         TARGET.write(grant, b"keep");
-        child.reload_process(&TARGET, channel::Role::Linux, elf).unwrap();
+        child.reload_process(&TARGET, guest_memory_layout::Role::Linux, elf).unwrap();
         assert!(TARGET.ept_generation() > old_generation);
         assert!(!TARGET.user_range(data, 1, true));
-        assert_eq!(child.permissions(code + memory::LINUX_END), 0);
+        assert_eq!(child.permissions(code + guest_memory::LINUX_END), 0);
         assert_eq!(child.permissions(grant), 3);
         let mut kept = [0; 4];
         assert!(TARGET.read(grant, &mut kept));
@@ -1749,11 +1737,11 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
 
 #[test]
 fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
-    if channel::WORKER_VMS == 0 { return; }
-    static HIGH: memory::LinuxPages = memory::LinuxPages::new();
-    const fn worker(high: &'static memory::LinuxPages) -> Ram {
-        if channel::PEER_FORK {
-            Ram::with_test_bank(high, memory::workload::FILES, &memory::PEER_MAILBOXES)
+    if guest_memory_layout::WORKER_VMS == 0 { return; }
+    static HIGH: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
+    const fn worker(high: &'static guest_memory::LinuxPages) -> Ram {
+        if guest_memory_layout::PEER_FORK {
+            Ram::with_test_bank(high, guest_memory::workload::FILES, &guest_memory::PEER_MAILBOXES)
         } else { Ram::with_linux_pages(high) }
     }
     static RAM: Ram = worker(&HIGH);
@@ -1777,9 +1765,9 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     }
     elf[PAGE] = 0xc3;
     let mut ept = Ept::new();
-    let role = channel::Role::Worker(2);
+    let role = guest_memory_layout::Role::Worker(2);
     ept.init(&RAM, role, &elf).unwrap();
-    for slot in 0..channel::MAX_THREAD_CONTEXTS {
+    for slot in 0..guest_memory_layout::MAX_THREAD_CONTEXTS {
         let header = RAM.shim_context(slot);
         assert_eq!(ept.permissions(header), 3);
         assert_eq!(ept.permissions(header - PAGE), 0);
@@ -1788,16 +1776,16 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     }
     let cpu_out = STACK_TOP - 16;
     let node_out = STACK_TOP - 8;
-    assert_eq!(linux_syscalls::getcpu(&RAM, cpu_out, node_out, 1), 0);
+    assert_eq!(forwarded_linux_syscalls::getcpu(&RAM, cpu_out, node_out, 1), 0);
     let mut out = [0; 4];
     assert!(RAM.read(cpu_out, &mut out));
     assert_eq!(u32::from_le_bytes(out), 1);
     assert!(RAM.read(node_out, &mut out));
     assert_eq!(u32::from_le_bytes(out), 0);
-    assert_eq!(linux_syscalls::getcpu(&RAM, cpu_out, RAM.shim_context(0), 0) as i64, -14);
+    assert_eq!(forwarded_linux_syscalls::getcpu(&RAM, cpu_out, RAM.shim_context(0), 0) as i64, -14);
     assert!(RAM.read(cpu_out, &mut out));
     assert_eq!(u32::from_le_bytes(out), 1);
-    assert_eq!(linux_syscalls::getcpu(&RAM, 0, 0, 1), 0);
+    assert_eq!(forwarded_linux_syscalls::getcpu(&RAM, 0, 0, 1), 0);
     assert_eq!(ept.permissions(STACK_TOP - PAGE), 3);
     assert_eq!(ept.permissions(STACK_TOP), 5);
     assert!(!RAM.user_range(STACK_TOP, 1, true));
@@ -1810,14 +1798,14 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     assert_eq!(before, after);
     assert_eq!(RAM.copy_in(usize::MAX, &mut after), Err(14));
     assert!(!RAM.copy_out(usize::MAX, &before));
-    if channel::SHARED_PAGES * PAGE > STACK_TOP {
+    if guest_memory_layout::SHARED_PAGES * PAGE > STACK_TOP {
         let shared = RAM.map_shared(PAGE, 3).unwrap();
         assert!(shared >= 2 * STACK_TOP);
         assert!(RAM.write(shared, b"shared"));
         assert_eq!(ept.permissions(shared), 3);
         assert_eq!(ept.permissions(STACK_TOP), 5);
         ept.check_isolation(&RAM, role);
-        static CHILD_BANK: memory::LinuxPages = memory::LinuxPages::new();
+        static CHILD_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
         static CHILD: Ram = worker(&CHILD_BANK);
         let mut child = Ept::new();
         child.init(&CHILD, role, &elf).unwrap();
@@ -1834,7 +1822,7 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     }
     ept.check_isolation(&RAM, role);
     let loader = b"/lib64/ld-linux-x86-64.so.2";
-    if !memory::workload::FILES.iter().any(|(name, _)| name.as_bytes() == loader) { return; }
+    if !guest_memory::workload::FILES.iter().any(|(name, _)| name.as_bytes() == loader) { return; }
     elf[56..58].copy_from_slice(&3u16.to_le_bytes());
     let interp = &mut elf[176..232];
     interp[..4].copy_from_slice(&3u32.to_le_bytes());
@@ -1842,12 +1830,12 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
     interp[32..40].copy_from_slice(&(loader.len() as u64 + 1).to_le_bytes());
     elf[256..256 + loader.len()].copy_from_slice(loader);
     ept.reload_process(&RAM, role, &elf).unwrap();
-    for supervisor in [memory::SHIM_ENTRY, memory::SIGNAL_ACTIONS, memory::LINUX_USER_START - PAGE] {
+    for supervisor in [guest_memory::SHIM_ENTRY, guest_memory::SIGNAL_ACTIONS, guest_memory::LINUX_USER_START - PAGE] {
         assert!(!RAM.user_range(supervisor, 1, false));
         assert!(!RAM.user_range(supervisor, 1, true));
     }
     let page = RAM.stage_callback().unwrap();
-    let alias = page + memory::LINUX_END;
+    let alias = page + guest_memory::LINUX_END;
     assert_eq!((ept.permissions(page), ept.permissions(alias)), (3, 0));
     assert!(!RAM.seal_callback(page, 2));
     assert!(!RAM.seal_callback(page - PAGE, 4));
@@ -1862,25 +1850,25 @@ fn fixed_worker_elf_uses_private_pages_across_the_shared_mapping_window() {
 
 #[test]
 fn reply_handles_select_only_their_container_mailboxes() {
-    for mailbox in 0..=channel::SECOND_MAILBOX_BASE + channel::ADDITIONAL_ENDPOINTS {
-        assert_eq!(memory::PRIMARY_MAILBOXES.reply_slot(mailbox), (mailbox < channel::PRIMARY_ENDPOINTS).then_some(mailbox));
-        let peer = (channel::SOCKET_ENDPOINTS..channel::SOCKET_ENDPOINTS + channel::PEER_ENDPOINTS)
+    for mailbox in 0..=guest_memory_layout::SECOND_MAILBOX_BASE + guest_memory_layout::ADDITIONAL_ENDPOINTS {
+        assert_eq!(guest_memory::PRIMARY_MAILBOXES.reply_slot(mailbox), (mailbox < guest_memory_layout::PRIMARY_ENDPOINTS).then_some(mailbox));
+        let peer = (guest_memory_layout::SOCKET_ENDPOINTS..guest_memory_layout::SOCKET_ENDPOINTS + guest_memory_layout::PEER_ENDPOINTS)
             .position(|id| id == mailbox);
-        assert_eq!(memory::PEER_MAILBOXES.reply_slot(mailbox), peer);
-        let second = (channel::SECOND_MAILBOX_BASE..channel::SECOND_MAILBOX_BASE + channel::PROCESS_SLOTS.first().map_or(0, |s| s.endpoints()))
+        assert_eq!(guest_memory::PEER_MAILBOXES.reply_slot(mailbox), peer);
+        let second = (guest_memory_layout::SECOND_MAILBOX_BASE..guest_memory_layout::SECOND_MAILBOX_BASE + guest_memory_layout::PROCESS_SLOTS.first().map_or(0, |s| s.endpoints()))
             .position(|id| id == mailbox);
-        assert_eq!(memory::SECOND_MAILBOXES.reply_slot(mailbox), second);
-        let copy = (channel::SECOND_MAILBOX_BASE + channel::PROCESS_SLOTS.first().map_or(0, |s| s.endpoints())
-            ..channel::SECOND_MAILBOX_BASE + channel::ADDITIONAL_ENDPOINTS).position(|id| id == mailbox);
-        assert_eq!(memory::FOURTH_MAILBOXES.reply_slot(mailbox), copy);
+        assert_eq!(guest_memory::SECOND_MAILBOXES.reply_slot(mailbox), second);
+        let copy = (guest_memory_layout::SECOND_MAILBOX_BASE + guest_memory_layout::PROCESS_SLOTS.first().map_or(0, |s| s.endpoints())
+            ..guest_memory_layout::SECOND_MAILBOX_BASE + guest_memory_layout::ADDITIONAL_ENDPOINTS).position(|id| id == mailbox);
+        assert_eq!(guest_memory::FOURTH_MAILBOXES.reply_slot(mailbox), copy);
     }
 }
 
 // Reuse the first two EPTs, including any configured tmpfs backing.
 #[cfg(second_stream_test)]
 fn check_private_service_grants(primary_and_peer: &[Ept; 2]) {
-    use channel::{Direction::*, Role};
-    assert!(channel::SECOND_SERVICE);
+    use guest_memory_layout::{Direction::*, Role};
+    assert!(guest_memory_layout::SECOND_SERVICE);
     let check = |ept: &Ept| {
         for dir in [Tx, WebRequest, Request] {
             assert_eq!(ept.permissions(dir.address()), 3);
@@ -1889,13 +1877,13 @@ fn check_private_service_grants(primary_and_peer: &[Ept; 2]) {
     };
     for table in primary_and_peer { check(table); }
     static KERNELS: [Ram; 2] = [
-        Ram::with_mailboxes(&[], &memory::SECOND_MAILBOXES),
-        Ram::with_mailboxes(&[], &memory::FOURTH_MAILBOXES),
+        Ram::with_mailboxes(&[], &guest_memory::SECOND_MAILBOXES),
+        Ram::with_mailboxes(&[], &guest_memory::FOURTH_MAILBOXES),
     ];
     let additional = include_bytes!(concat!(env!("GUEST_DIR"), "/second-kernel.elf")).as_slice();
-    let fourth = if channel::LOOPBACK_SERVICE {
+    let fourth = if guest_memory_layout::LOOPBACK_SERVICE {
         Some(include_bytes!(concat!(env!("GUEST_DIR"), "/loopback-kernel.elf")).as_slice())
-    } else if channel::PAIR_COPY {
+    } else if guest_memory_layout::PAIR_COPY {
         Some(include_bytes!(concat!(env!("GUEST_DIR"), "/kernel.elf")).as_slice())
     } else { None };
     for (ram, image) in KERNELS.iter().zip([additional].into_iter().chain(fourth)) {
@@ -1904,9 +1892,9 @@ fn check_private_service_grants(primary_and_peer: &[Ept; 2]) {
         ept.init(ram, Role::Kernel, image).expect("additional service ELF load");
         if core::ptr::eq(ram, &KERNELS[0]) {
             assert_eq!(ept.permissions(4 << 20), 0);
-        } else if channel::LOOPBACK_SERVICE {
+        } else if guest_memory_layout::LOOPBACK_SERVICE {
             if let Some(mib) = option_env!("LOOPBACK_TMPFS_MIB").filter(|v| !v.is_empty()) {
-                let end = (4 << 20) + channel::SERVICE_STACK_BYTES + mib.parse::<usize>().unwrap() * 256 * 4112;
+                let end = (4 << 20) + guest_memory_layout::SERVICE_STACK_BYTES + mib.parse::<usize>().unwrap() * 256 * 4112;
                 assert_eq!(ept.permissions(end - 1), 3);
                 assert_eq!(ept.permissions(end), 0);
                 assert!(ram.write(end - 1, &[1]));
@@ -1921,7 +1909,7 @@ fn check_private_service_grants(primary_and_peer: &[Ept; 2]) {
 #[test]
 fn process_slots_pack_independent_thread_budgets() {
     let budgets = [1, 3, 2, 4, 1, 2, 1];
-    let layout = channel::process_slots::<7>(37, &budgets.map(|n| (n, 0)));
+    let layout = guest_memory_layout::process_slots::<7>(37, &budgets.map(|n| (n, 0)));
     let mut mailbox = 37;
     let mut helpers = 0;
     for (i, slots) in layout.iter().enumerate() {
@@ -1936,16 +1924,16 @@ fn process_slots_pack_independent_thread_budgets() {
         assert_eq!(slots.local(mailbox), None);
         assert_eq!(slots.local(usize::MAX), None);
     }
-    assert!(channel::process_slots::<0>(0, &[]).is_empty());
+    assert!(guest_memory_layout::process_slots::<0>(0, &[]).is_empty());
 }
 
 #[test]
 #[cfg(peer_image_test)]
 fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap() {
-    use channel::{Direction, Endpoint, Received, Role};
+    use guest_memory_layout::{Direction, Endpoint, Received, Role};
     use core::sync::atomic::{AtomicU8, Ordering::Acquire};
-    use memory::{LinuxPages, MailboxBank};
-    if channel::FILE_PAGES < 2 { return; }
+    use guest_memory::{LinuxPages, MailboxBank};
+    if guest_memory_layout::FILE_PAGES < 2 { return; }
     #[allow(dead_code)]
     mod peer { include!(env!("PEER_IMAGE_FILES")); }
     static BANK: MailboxBank = MailboxBank::new();
@@ -1954,7 +1942,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     static CLIENT: Ram = Ram::with_test_bank(&HIGH, peer::FILES, &BANK);
     static OTHER: MailboxBank = MailboxBank::new();
     static FOREIGN: Ram = Ram::with_test_bank(&HIGH, peer::FILES, &OTHER);
-    let storage_mib = (channel::FILE_PAGES / 256 + 1).max(4);
+    let storage_mib = (guest_memory_layout::FILE_PAGES / 256 + 1).max(4);
     SERVICE.reserve_storage(&storage_mib.to_string(), |size| {
         let data = Box::leak((0..size+PAGE).map(|_| AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
         let start = data.as_ptr().align_offset(PAGE);
@@ -1967,7 +1955,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     assert_eq!(FOREIGN.map_tmpfs(0, PAGE, 3), Err(19));
     let endpoint = BANK.socket_endpoint(0).unwrap();
     let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
-    let mut process = linux_syscalls::Process::with_mailboxes(0, &BANK);
+    let mut process = forwarded_linux_syscalls::Process::with_mailboxes(0, &BANK);
     let mut file_map = |first: i64, len: u64, prot: u64, flags: u64| {
         let mut regs = [0; 15];
         regs[0] = 9;
@@ -1989,13 +1977,13 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     };
     // Fill the window through the final file page, including every EPT
     // table boundary. Releasing it must make the whole range reusable.
-    let pages = channel::SHARED_PAGES.min(channel::FILE_PAGES);
-    let first = (channel::FILE_PAGES - pages) as i64;
+    let pages = guest_memory_layout::SHARED_PAGES.min(guest_memory_layout::FILE_PAGES);
+    let first = (guest_memory_layout::FILE_PAGES - pages) as i64;
     let span = pages * PAGE;
     let start = usize::try_from(file_map(first, span as u64, 3, 1)).unwrap();
     let last = start + span - PAGE;
     assert_eq!(ept.permissions(last), 3);
-    if pages == channel::SHARED_PAGES {
+    if pages == guest_memory_layout::SHARED_PAGES {
         assert_eq!(CLIENT.map_tmpfs(0, PAGE, 1), Err(12));
     }
     CLIENT.change_anonymous(start, span, None).unwrap();
@@ -2012,23 +2000,23 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     let mut rw = |first| map(first, 2 * PAGE as u64, 3);
     assert_eq!(rw(-9), -9);
     assert_eq!(rw(i64::MAX), -22);
-    assert_eq!(rw(channel::FILE_PAGES as i64 - 1), -22);
+    assert_eq!(rw(guest_memory_layout::FILE_PAGES as i64 - 1), -22);
     let addr = usize::try_from(rw(0)).unwrap();
     let alias = usize::try_from(rw(0)).unwrap();
     assert_ne!(addr, alias);
     let refs = endpoint.socket_control().mapped_files.first().unwrap();
     assert_eq!(refs.load(Acquire), 2);
     assert_eq!(ept.permissions(addr), 3);
-    if channel::SERVICE_STACK_BYTES != 0 {
+    if guest_memory_layout::SERVICE_STACK_BYTES != 0 {
         assert!(SERVICE.write((4 << 20) + PAGE - 1, b"xy"));
     }
     assert!(CLIENT.write(addr + PAGE - 1, b"ab"));
     let mut data = [0; 2];
-    if channel::SERVICE_STACK_BYTES != 0 {
+    if guest_memory_layout::SERVICE_STACK_BYTES != 0 {
         assert!(SERVICE.read((4 << 20) + PAGE - 1, &mut data));
         assert_eq!(&data, b"xy");
     }
-    assert!(SERVICE.read((4 << 20) + channel::SERVICE_STACK_BYTES + PAGE - 1, &mut data));
+    assert!(SERVICE.read((4 << 20) + guest_memory_layout::SERVICE_STACK_BYTES + PAGE - 1, &mut data));
     assert_eq!(&data, b"ab");
     assert!(CLIENT.read(alias + PAGE - 1, &mut data));
     assert_eq!(&data, b"ab");
@@ -2043,7 +2031,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     assert_eq!(ept.permissions(ro), 1);
     assert!(!CLIENT.user_range(ro, 4, true));
     CLIENT.change_anonymous(ro, PAGE, Some(0)).unwrap();
-    if channel::PEER_FORK {
+    if guest_memory_layout::PEER_FORK {
         static CHILD_HIGH: LinuxPages = LinuxPages::new();
         static CHILD: Ram = Ram::with_test_bank(&CHILD_HIGH, peer::FILES, &BANK);
         let mut child = Ept::new();
@@ -2063,7 +2051,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     CLIENT.release_shared();
     assert_eq!(refs.load(Acquire), 0);
     // Keep a small mapping live so the file crosses a leaf-table boundary.
-    if channel::SHARED_PAGES > 2 * STACK_TOP / PAGE && channel::FILE_PAGES >= STACK_TOP / PAGE {
+    if guest_memory_layout::SHARED_PAGES > 2 * STACK_TOP / PAGE && guest_memory_layout::FILE_PAGES >= STACK_TOP / PAGE {
         let small = CLIENT.map_shared(PAGE, 3).unwrap();
         let first = usize::try_from(map(0, STACK_TOP as u64, 3)).unwrap();
         let second = usize::try_from(map(0, STACK_TOP as u64, 1)).unwrap();

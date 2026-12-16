@@ -12,18 +12,18 @@
 use super::{AtomicU8, EptLeaf, GuestPage, LeafTable, OwnedPage, Ram, PAGE, STACK_TOP};
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
-use super::super::channel;
+use super::super::guest_memory_layout;
 use core::sync::atomic::{AtomicBool, AtomicU16};
 
-pub(super) const ENABLED: bool = channel::PREFORK || channel::PEER_FORK || channel::FILE_PAGES != 0;
-const SLOTS: usize = channel::SHARED_PAGES;
+pub(super) const ENABLED: bool = guest_memory_layout::PREFORK || guest_memory_layout::PEER_FORK || guest_memory_layout::FILE_PAGES != 0;
+const SLOTS: usize = guest_memory_layout::SHARED_PAGES;
 const PAGES_PER_TABLE: usize = STACK_TOP / PAGE;
 pub(super) const TABLES: usize = SLOTS.div_ceil(PAGES_PER_TABLE);
 // Preserve the original full-backing default. A smaller explicit pool
 // still admits a single full-window request when the pool is empty.
 const fn anonymous_frames(slots: usize, banks: usize, budget: Option<&str>) -> usize {
     let full = slots * banks;
-    let frames = channel::budget(budget, full, full);
+    let frames = guest_memory_layout::budget(budget, full, full);
     assert!(frames >= slots);
     frames
 }
@@ -40,7 +40,7 @@ fn shared_frame_budget_is_independent_of_file_alias_slots() {
     assert!(frames + 4096 <= u16::MAX as usize);
 }
 
-const _: () = assert!(FRAMES + channel::FILE_PAGES <= u16::MAX as usize && super::MEMORY_BANKS <= u8::MAX as usize);
+const _: () = assert!(FRAMES + guest_memory_layout::FILE_PAGES <= u16::MAX as usize && super::MEMORY_BANKS <= u8::MAX as usize);
 
 #[repr(C, align(4096))]
 struct Pool([[AtomicU8; PAGE]; FRAMES]);
@@ -58,9 +58,9 @@ fn backing(ram: &Ram, index: usize) -> Option<(&'static [AtomicU8], usize)> {
 fn references(ram: &Ram, index: usize) -> &AtomicU16 {
     if index < FRAMES { return &REFERENCES[index]; }
     let page = index - FRAMES;
-    let slot = page % channel::SOCKET_ENDPOINTS;
+    let slot = page % guest_memory_layout::SOCKET_ENDPOINTS;
     &ram.mailboxes().pages[super::Direction::SocketCall.index() + slot]
-        .mapped_files[page / channel::SOCKET_ENDPOINTS]
+        .mapped_files[page / guest_memory_layout::SOCKET_ENDPOINTS]
 }
 
 pub(super) struct Mappings {

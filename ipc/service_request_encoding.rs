@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 #[path = "../linux_shim/service_request_numbers.rs"]
-mod service_numbers;
-pub use service_numbers::*;
+mod service_request_numbers;
+pub use service_request_numbers::*;
 
 // x86-64 Linux syscall numbers. A call is four little-endian words (number
 // and three scalar arguments) followed by optional copied bytes. A return
@@ -58,7 +58,7 @@ fn socket_address_lengths_follow_the_address_family() {
 }
 pub const STAT_BYTES: usize = 144;
 pub const HEADER: usize = 32;
-pub const LIMIT: usize = super::channel::SOCKET_PAYLOAD;
+pub const LIMIT: usize = super::guest_memory_layout::SOCKET_PAYLOAD;
 // Private READ/WRITE request marker. Regular files and blocking pipe writes can
 // acknowledge a full chunk and request another. Other I/O may return short.
 pub const ASK_FILE_CONTINUATION: u64 = u64::MAX;
@@ -80,5 +80,5 @@ pub type SelectSets = [[u8; FD_SET_BYTES]; 2];
 
 // The service returns a tmpfs payload page index for a whole-file mapping.
 pub const MAP_TMPFS: u64 = 9;
-pub use super::channel::PRIVATE_SNAPSHOT;
+pub use super::guest_memory_layout::PRIVATE_SNAPSHOT;
 pub const FLOCK_BYTES: usize = 32; // x86-64 struct flock

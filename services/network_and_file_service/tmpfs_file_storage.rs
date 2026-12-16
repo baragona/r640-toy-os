@@ -5,7 +5,7 @@
 pub(crate) const BLOCK: usize = if cfg!(large_tmpfs) { 4096 } else { 512 };
 #[cfg(large_tmpfs)]
 const _: () = assert!(core::mem::size_of::<Storage<1>>() == 4112);
-use crate::mappings::channel::{FILE_PAGES, SOCKET_ENDPOINTS};
+use crate::shared_memory_mappings::guest_memory_layout::{FILE_PAGES, SOCKET_ENDPOINTS};
 const PENDING: usize = if FILE_PAGES == 0 { 0 } else { SOCKET_ENDPOINTS };
 const NONE: usize = usize::MAX;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 #[path = "service_request_numbers.rs"]
-pub(super) mod numbers;
-use numbers::*;
+pub(super) mod service_request_numbers;
+use service_request_numbers::*;
 
 pub const DUP3: u64 = 292;
 pub const SCHED_GETPARAM: u64 = 143;

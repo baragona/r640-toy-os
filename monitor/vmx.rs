@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::vmcs_fields::*;
-use crate::cpu::{cr0, cr3, cr4, fixed, msr, write_msr, MsrRead, MsrWrite};
+use crate::cpu_tables_and_registers::{cr0, cr3, cr4, fixed, msr, write_msr, MsrRead, MsrWrite};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
-use super::memory::{tss_address, tss_selector, Table, GDT};
+use super::guest_memory::{tss_address, tss_selector, Table, GDT};
 use core::arch::{asm, global_asm};
 type Gprs = [u64; 15];
 type Fx = [u8; 512];
@@ -93,7 +93,7 @@ const fn entry(index: MsrRead, value: u64) -> MsrEntry {
 }
 static SHIM_MSRS: [MsrEntry; 3] = [
     entry(MsrRead::Star, (8 << 32) | (19 << 48)),
-    entry(MsrRead::Lstar, super::memory::SHIM_ENTRY as u64 + 160),
+    entry(MsrRead::Lstar, super::guest_memory::SHIM_ENTRY as u64 + 160),
     entry(MsrRead::Fmask, u32::MAX as u64),
 ];
 
@@ -132,7 +132,7 @@ impl Hardware {
             return None;
         }
         const SINGLE_CONTEXT_INVEPT: u64 = (1 << 20) | (1 << 25);
-        if (super::memory::NODE || !super::memory::workload::FILES.is_empty()) && ept & SINGLE_CONTEXT_INVEPT != SINGLE_CONTEXT_INVEPT {
+        if (super::guest_memory::NODE || !super::guest_memory::workload::FILES.is_empty()) && ept & SINGLE_CONTEXT_INVEPT != SINGLE_CONTEXT_INVEPT {
             return None;
         }
         let features = core::arch::x86_64::__cpuid_count(7, 0).edx;
@@ -149,11 +149,11 @@ impl Hardware {
         static ENABLED: [core::sync::atomic::AtomicBool; super::CORES] =
             [const { core::sync::atomic::AtomicBool::new(false) }; super::CORES];
         // Claim before the first hardware mutation. A partial setup cannot be retried.
-        if ENABLED[crate::smp::current_index()?].swap(true, Relaxed) { return None; }
+        if ENABLED[crate::start_application_processors::current_index()?].swap(true, Relaxed) { return None; }
         write_msr(MsrWrite::RestrictSpeculation);
         // This polling monitor has no maskable interrupt consumers. CR8 masks
         // ordinary local-APIC fixed vectors before they can cause VM exits.
-        crate::cpu::prepare_vmx_controls();
+        crate::cpu_tables_and_registers::prepare_vmx_controls();
         let revision = basic as u32 & 0x7fffffff;
         region.0[0] = revision.into();
         let addr = region.addr();
@@ -398,7 +398,7 @@ mod vmcs {
             );
             for (f, v) in [
                 (GUEST_CR0, guest_cr0),
-                (GUEST_CR3, super::super::memory::BOOT_ROOT as u64),
+                (GUEST_CR3, super::super::guest_memory::BOOT_ROOT as u64),
                 (GUEST_CR4, guest_cr4),
                 (CR0_SHADOW, guest_cr0),
                 (CR4_SHADOW, guest_cr4 & !(1 << 13)),

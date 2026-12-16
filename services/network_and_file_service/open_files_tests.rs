@@ -24,7 +24,7 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         expected[16..24].copy_from_slice(&1u64.to_le_bytes());
         let mode = if name == package::EXECUTABLE_PATH
             || package::EXECUTABLES.iter().any(|path| path.as_bytes() == name)
-            || !crate::mappings::channel::PEER_FORK && crate::mappings::channel::WORKER_VMS != 0 && crate::mappings::channel::WORKER_PROGRAMS.iter()
+            || !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK && crate::shared_memory_mappings::guest_memory_layout::WORKER_VMS != 0 && crate::shared_memory_mappings::guest_memory_layout::WORKER_PROGRAMS.iter()
             .any(|&(path, _)| path.as_bytes() == name) { 0o100555u32 } else { 0o100444 };
         assert_eq!(files.access(u64::from(AT_FDCWD), name, 5), if mode == 0o100555 { 0 } else { -13 });
         assert_eq!(files.access(u64::from(AT_FDCWD), name, 2), 0);
@@ -275,7 +275,7 @@ fn service_restart_restores_the_image_working_directory() {
 #[test]
 fn removed_child_cwd_cannot_follow_reused_directory_slot() {
     let mut files = Files::new();
-    let events = crate::events::Events::new();
+    let events = crate::event_loop_descriptors::Events::new();
     let path = b"/tmp/project";
     assert_eq!(files.mkdir(path, 0o700), 0);
     assert_eq!(files.change_directory(path), 0);
@@ -416,9 +416,9 @@ fn urandom_reads_partial_words_and_reports_character_device() {
 
 #[test]
 fn concurrent_worker_spawn_files_remain_readable_after_close() {
-    if crate::mappings::channel::WORKER_VMS == 0 { return; }
+    if crate::shared_memory_mappings::guest_memory_layout::WORKER_VMS == 0 { return; }
     let mut files = Files::new();
-    let (workers, steps) = if crate::mappings::channel::PEER_FORK { (1, 16) } else { (2, 64) };
+    let (workers, steps) = if crate::shared_memory_mappings::guest_memory_layout::PEER_FORK { (1, 16) } else { (2, 64) };
     for worker in 0..workers {
         for step in 0..steps {
             let path = format!("/tmp/worker-{worker}-arg-{step}");
@@ -584,7 +584,7 @@ fn writable_root_lists_immediate_children_and_resumes_from_cookie() {
 fn replacing_a_file_preserves_both_open_inodes() {
     if TEMP_FILES == 0 { return; }
     let mut files = Files::new();
-    let events = crate::events::Events::new();
+    let events = crate::event_loop_descriptors::Events::new();
     let cwd = u64::from(AT_FDCWD);
     let src = files.create_temp(cwd, b"/tmp/src", 0x42, 0o600).unwrap() as u64;
     let dst = files.create_temp(cwd, b"/tmp/dst", 0x42, 0o600).unwrap() as u64;
@@ -604,7 +604,7 @@ fn replacing_a_file_preserves_both_open_inodes() {
 #[test]
 fn trailing_slashes_do_not_leak_directory_slots() {
     let mut files = Files::new();
-    let events = crate::events::Events::new();
+    let events = crate::event_loop_descriptors::Events::new();
     for _ in 0..=TEMP_DIRS {
         assert_eq!(files.mkdir(b"/tmp/.cache", 0o700), 0);
         assert_eq!(files.mkdir(b"/tmp/.cache/sub", 0o700), 0);
@@ -618,7 +618,7 @@ fn trailing_slashes_do_not_leak_directory_slots() {
 #[test]
 fn writable_directory_lookup_tracks_roots_children_and_removal() {
     let mut files = Files::new();
-    let events = crate::events::Events::new();
+    let events = crate::event_loop_descriptors::Events::new();
     if let Some(root) = extra_mount() {
         assert_eq!(files.temporary_directory_index(root), Some(0));
     }
@@ -635,7 +635,7 @@ fn writable_directory_lookup_tracks_roots_children_and_removal() {
 fn mounted_cache_directories_are_bounded_and_reusable() {
     if extra_mount().is_none() { return; }
     let mut files = Files::new();
-    let events = crate::events::Events::new();
+    let events = crate::event_loop_descriptors::Events::new();
     // The mount point itself occupies the first directory slot.
     let limit = option_env!("CONTAINER_TMPFS_DIRS").filter(|s| !s.is_empty())
         .map_or(MOUNTED_FILES / 2, |s| s.parse::<usize>().unwrap());
@@ -668,7 +668,7 @@ fn configured_mount_keeps_its_own_directory_entries() {
         assert_eq!(value[0], expected);
         assert_eq!(files.close(fd), 0);
     }
-    let events = crate::events::Events::new();
+    let events = crate::event_loop_descriptors::Events::new();
     let cross = [nested.as_slice(), b"/record\0/tmp/record\0"].concat();
     assert_eq!(files.rename(&cross, &events), -18);
     let fd = files.open(cwd, root, 0x10000) as u64;
@@ -754,9 +754,9 @@ fn empty_packaged_directory_lists_only_dot_entries() {
 
 #[test]
 fn mounted_peer_child_can_use_spare_handles_for_regular_files() {
-    if !crate::mappings::channel::PEER_FORK || extra_mount().is_none() { return; }
+    if !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK || extra_mount().is_none() { return; }
     let mut files = Files::new();
-    files.select_process(crate::mappings::channel::worker_table(0)).unwrap();
+    files.select_process(crate::shared_memory_mappings::guest_memory_layout::worker_table(0)).unwrap();
     for i in 0..=OPEN_FILES {
         let name = format!("/tmp/data-{i}");
         let fd = files.create_temp(u64::from(AT_FDCWD), name.as_bytes(), 0xc2, 0o600).unwrap();
@@ -823,7 +823,7 @@ fn open_description_pool_recycles_after_a_child_drops_its_table() {
 #[test]
 fn large_mount_can_add_schema_files_after_initialization() {
     let Some(root) = extra_mount() else { return; };
-    if !crate::mappings::channel::LARGE_KERNEL_STACK { return; }
+    if !crate::shared_memory_mappings::guest_memory_layout::LARGE_KERNEL_STACK { return; }
     let mut files = Files::new();
     let cwd = u64::from(AT_FDCWD);
     for i in 0..320 {
@@ -852,8 +852,8 @@ fn exec_closes_only_marked_file_slots_in_the_selected_process() {
 #[test]
 fn file_allocation_respects_image_aliases_in_the_same_process() {
     if HIGH_FILE_FDS.is_empty() { return; }
-    let pages = crate::mappings::channel::PackageSlots::test_pages();
-    let pool = crate::mappings::channel::PackageSlots::replies(pages.leak());
+    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
+    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(pages.leak());
     let mut files = Files::with_packages(pool);
     let table = pool.table(0).unwrap();
     let source = table.open(1, false).unwrap();

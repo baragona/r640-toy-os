@@ -2,7 +2,7 @@
 //! Pending SCM_RIGHTS references are local to this service. No descriptor
 //! number from the sender is used as a receiver slot.
 use super::{Events, Object, Delivery, OBJECTS};
-use crate::{files::Files, mappings::channel::{PackageTable, RIGHTS_LIMIT}};
+use crate::{open_files::Files, shared_memory_mappings::guest_memory_layout::{PackageTable, RIGHTS_LIMIT}};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pool { Socket, File, Package }
@@ -168,13 +168,13 @@ impl Events<'_> {
 #[test]
 fn mixed_rights_preserve_order_offsets_and_unlinked_data() {
     let mut e = Events::new();
-    let pages = crate::mappings::channel::PackageSlots::test_pages();
-    let pool = crate::mappings::channel::PackageSlots::replies(&pages);
+    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
+    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(&pages);
     let sender = pool.table(0).unwrap();
     let receiver = pool.table(1).unwrap();
     let mut files = Files::new();
     let [tx, rx] = e.socket_pair(5).unwrap().map(|fd| fd as u64);
-    e.inherit(crate::descriptors::Fork::new(0, 1).unwrap()).unwrap();
+    e.inherit(crate::open_descriptions::Fork::new(0, 1).unwrap()).unwrap();
     let [a, b] = e.socket_pair(1).unwrap().map(|fd| fd as u64);
     let file = files.create_temp((-100i64) as u64, b"/tmp/batch", 0x42, 0o600).unwrap() as u64;
     assert_eq!(files.write(file, b"abc"), Ok(3));
@@ -210,8 +210,8 @@ fn mixed_rights_preserve_order_offsets_and_unlinked_data() {
 #[test]
 fn stream_rights_belong_to_the_first_byte_of_the_send() {
     let mut e = Events::new();
-    let pages = crate::mappings::channel::PackageSlots::test_pages();
-    let pool = crate::mappings::channel::PackageSlots::replies(&pages);
+    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
+    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(&pages);
     let packages = pool.table(0).unwrap();
     let mut files = Files::new();
     let [tx, rx] = e.socket_pair(1).unwrap().map(|fd| fd as u64);

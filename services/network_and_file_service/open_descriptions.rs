@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 
-use crate::mappings::channel::{PackageTable, PROCESS_TABLES};
+use crate::shared_memory_mappings::guest_memory_layout::{PackageTable, PROCESS_TABLES};
 
 // Fork copies slots, not the open descriptions they refer to. Each object
 // pool keeps its own compact index width and last-close cleanup.
@@ -74,7 +74,7 @@ fn invalid_fork_cannot_replace_a_live_table() {
 
 #[test]
 fn exec_releases_only_marked_child_handles() {
-    use crate::mappings::channel::PackageSlots;
+    use crate::shared_memory_mappings::guest_memory_layout::PackageSlots;
     if PROCESS_TABLES < 2 { return; }
     let pages = PackageSlots::test_pages();
     let pool = PackageSlots::replies(&pages);
@@ -104,12 +104,12 @@ fn exec_releases_only_marked_child_handles() {
 
 #[test]
 fn high_image_alias_is_inherited_and_closed_by_number() {
-    let pages = crate::mappings::channel::PackageSlots::test_pages();
-    let pool = crate::mappings::channel::PackageSlots::replies(&pages);
+    let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
+    let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(&pages);
     let parent = pool.table(0).unwrap();
     let mut child = pool.table(1).unwrap();
     let source = parent.open(3, false).unwrap();
-    let high = crate::events::SOCKET_END + 25;
+    let high = crate::event_loop_descriptors::SOCKET_END + 25;
     assert_eq!(parent.duplicate_high(source, high, true), Some(high as i64));
     assert_eq!(parent.duplicate_high(source, u64::MAX, true), None);
     pool.inherit(0, 1).unwrap();
