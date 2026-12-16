@@ -4,16 +4,16 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub struct Lock<T> {
+pub struct MonitorLock<T> {
     held: AtomicBool,
     value: UnsafeCell<T>,
 }
 
 // SAFETY: access to T is exclusive and ordered by acquire/release. The
 // closure cannot return a reference borrowed from the protected value.
-unsafe impl<T: Send> Sync for Lock<T> {}
+unsafe impl<T: Send> Sync for MonitorLock<T> {}
 
-struct Guard<'a, T>(&'a Lock<T>);
+struct Guard<'a, T>(&'a MonitorLock<T>);
 impl<T> Guard<'_, T> {
     fn apply<R>(self, f: impl FnOnce(&mut T) -> R) -> R {
         // SAFETY: successful acquisition is the sole constructor. This guard
@@ -26,7 +26,7 @@ impl<T> Drop for Guard<'_, T> {
         self.0.held.store(false, Ordering::Release);
     }
 }
-impl<T> Lock<T> {
+impl<T> MonitorLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
             held: AtomicBool::new(false),
@@ -57,7 +57,7 @@ mod tests {
     use super::*;
     #[test]
     fn a_panic_releases_the_lock_and_contenders_cannot_modify_its_value() {
-        let value = Lock::new(4);
+        let value = MonitorLock::new(4);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             value.wait(|n| {
                 *n += 1;

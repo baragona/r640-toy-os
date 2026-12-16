@@ -4,10 +4,10 @@
 // VT-d legacy root/context mode, four-level second-level translation. Configure
 // exactly the DRHD covering the NIC. Unmapped pages and interrupt entries fault.
 use super::dma_grant::DmaPages;
-use super::guest_memory::{Table, PAGE};
+use super::guest_memory::{PageTable, PAGE};
 
 #[derive(Clone, Copy)]
-pub enum Access {
+pub enum DmaAccess {
     Read,
     Write,
     ReadWrite,
@@ -42,28 +42,28 @@ fn cmd(regs: &Mmio, value: u32, bit: u32) -> Option<()> {
     regs.w32(GCMD, value)?;
     wait(regs, bit, true)
 }
-pub struct Domain {
-    root: Table,
-    context: Table,
-    l4: Table,
-    l3: Table,
-    l2: Table,
-    l1: Table,
-    irq: Table,
-    queue: Table,
+pub struct DmaDomain {
+    root: PageTable,
+    context: PageTable,
+    l4: PageTable,
+    l3: PageTable,
+    l2: PageTable,
+    l1: PageTable,
+    irq: PageTable,
+    queue: PageTable,
     complete: AtomicU32,
 }
-impl Domain {
+impl DmaDomain {
     pub const fn new() -> Self {
         Self {
-            root: Table::empty(),
-            context: Table::empty(),
-            l4: Table::empty(),
-            l3: Table::empty(),
-            l2: Table::empty(),
-            l1: Table::empty(),
-            irq: Table::empty(),
-            queue: Table::empty(),
+            root: PageTable::empty(),
+            context: PageTable::empty(),
+            l4: PageTable::empty(),
+            l3: PageTable::empty(),
+            l2: PageTable::empty(),
+            l1: PageTable::empty(),
+            irq: PageTable::empty(),
+            queue: PageTable::empty(),
             complete: AtomicU32::new(0),
         }
     }
@@ -72,7 +72,7 @@ impl Domain {
         bdf: u16,
         base: usize,
         pages: &DmaPages,
-        access: &[Access],
+        access: &[DmaAccess],
         cap: u64,
     ) -> Option<()> {
         let first = base / PAGE;
@@ -80,15 +80,15 @@ impl Domain {
         if base % PAGE != 0
             || pages.frames().len() != access.len()
             || end > self.l1.0.len()
-            || (cap & ZERO_LENGTH_READ == 0 && access.iter().any(|p| matches!(p, Access::Write)))
+            || (cap & ZERO_LENGTH_READ == 0 && access.iter().any(|p| matches!(p, DmaAccess::Write)))
             || self.root.0.iter().any(|entry| *entry != 0)
         {
             return None;
         }
         self.root.0[usize::from(bdf >> 8) * 2] = self.context.addr() | 1;
-        let slot = usize::from(bdf & 255) * 2;
-        self.context.0[slot] = self.l4.addr() | 1;
-        self.context.0[slot + 1] = (1 << 8) | 2;
+        let entry = usize::from(bdf & 255) * 2;
+        self.context.0[entry] = self.l4.addr() | 1;
+        self.context.0[entry + 1] = (1 << 8) | 2;
         self.l4.0[0] = self.l3.addr() | 3;
         self.l3.0[0] = self.l2.addr() | 3;
         self.l2.0[0] = self.l1.addr() | 3;
@@ -99,9 +99,9 @@ impl Domain {
         {
             // Without zero-length read support a DMA write buffer also needs read permission.
             let bits = match permission {
-                Access::Read => 1,
-                Access::Write => 2,
-                Access::ReadWrite => 3,
+                DmaAccess::Read => 1,
+                DmaAccess::Write => 2,
+                DmaAccess::ReadWrite => 3,
             };
             *leaf = frame | bits;
         }
@@ -113,7 +113,7 @@ impl Domain {
         bdf: u16,
         base: usize,
         pages: DmaPages,
-        access: &[Access],
+        access: &[DmaAccess],
     ) -> Option<()> {
         let cap = r.r64(CAP)?;
         let ecap = r.r64(ECAP)?;
@@ -170,16 +170,16 @@ impl Domain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guest_memory::{Ram, DMA};
+    use crate::guest_memory::{GuestRam, DMA};
     #[test]
     fn only_assigned_requester_and_dma_pages_are_present() {
-        static RAM: Ram = Ram::new();
-        let mut domain = Domain::new();
+        static RAM: GuestRam = GuestRam::new();
+        let mut domain = DmaDomain::new();
         let bdf = 0x1900;
         let pages = RAM.dma_pages(DMA, 17 * PAGE).unwrap();
-        let mut access = [Access::Read; 17];
-        access[0] = Access::ReadWrite;
-        access[1..9].fill(Access::Write);
+        let mut access = [DmaAccess::Read; 17];
+        access[0] = DmaAccess::ReadWrite;
+        access[1..9].fill(DmaAccess::Write);
         assert!(domain.map(bdf, DMA, &pages, &access[1..], 0).is_none());
         assert!(domain.map(bdf, usize::MAX, &pages, &access, 0).is_none());
         assert!(domain.map(bdf, DMA, &pages, &access, 0).is_none());

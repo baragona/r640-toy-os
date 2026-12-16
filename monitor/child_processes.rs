@@ -2,21 +2,25 @@
 // Child process table for a worker process: tracks running and exited children, wait status for reaping, and fatal-signal mapping from exceptions.
 #![forbid(unsafe_code)]
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+struct ProcessId(i32);
+
 // An exited child retains its PID and wait status until the parent reaps it.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum State {
+enum ProcessState {
     Running,
     Exited(i32),
 }
 #[derive(Clone, Copy)]
 struct Child {
-    execution_slot: usize,
-    pid: i32,
-    state: State,
+    worker_index: usize,
+    pid: ProcessId,
+    state: ProcessState,
 }
 
 #[derive(Clone, Copy)]
-pub enum Termination {
+pub enum ChildTermination {
     Exit(u8),
     Signal(FatalSignal),
 }
@@ -40,47 +44,47 @@ impl FatalSignal {
     }
 }
 
-pub struct Children<const N: usize> {
+pub struct ChildTable<const N: usize> {
     slots: [Option<Child>; N],
 }
-impl<const N: usize> Children<N> {
+impl<const N: usize> ChildTable<N> {
     pub const fn new() -> Self { Self { slots: [None; N] } }
 
-    pub fn start(&mut self, slot: usize, pid: i32) -> Option<()> {
-        if slot >= N || pid <= 0 || self.contains(pid) || self.running_pid(slot).is_some() { return None; }
+    pub fn start(&mut self, child_index: usize, pid: i32) -> Option<()> {
+        if child_index >= N || pid <= 0 || self.contains(pid) || self.running_pid(child_index).is_some() { return None; }
         let entry = self.slots.iter_mut().find(|entry| entry.is_none())?;
-        *entry = Some(Child { execution_slot: slot, pid, state: State::Running });
+        *entry = Some(Child { worker_index: child_index, pid: ProcessId(pid), state: ProcessState::Running });
         Some(())
     }
 
     pub fn contains(&self, pid: i32) -> bool {
-        self.slots.iter().flatten().any(|child| child.pid == pid)
+        self.slots.iter().flatten().any(|child| child.pid == ProcessId(pid))
     }
 
-    pub fn running_pid(&self, slot: usize) -> Option<i32> {
+    pub fn running_pid(&self, child_index: usize) -> Option<i32> {
         self.slots.iter().flatten()
-            .find(|child| child.execution_slot == slot && child.state == State::Running)
-            .map(|child| child.pid)
+            .find(|child| child.worker_index == child_index && child.state == ProcessState::Running)
+            .map(|child| child.pid.0)
     }
 
     pub fn start_available(&mut self, pid: i32) -> Option<usize> {
-        let slot = (0..N).find(|&slot| self.running_pid(slot).is_none())?;
-        self.start(slot, pid)?;
-        Some(slot)
+        let child_index = (0..N).find(|&child_index| self.running_pid(child_index).is_none())?;
+        self.start(child_index, pid)?;
+        Some(child_index)
     }
 
-    pub fn exited(&mut self, slot: usize, status: u8) -> Option<()> {
-        self.terminated(slot, Termination::Exit(status)).map(|_| ())
+    pub fn exited(&mut self, child_index: usize, status: u8) -> Option<()> {
+        self.terminated(child_index, ChildTermination::Exit(status)).map(|_| ())
     }
 
-    pub fn terminated(&mut self, slot: usize, termination: Termination) -> Option<(i32, i32)> {
-        let child = self.slots.iter_mut().flatten().find(|c| c.execution_slot == slot && c.state == State::Running)?;
+    pub fn terminated(&mut self, child_index: usize, termination: ChildTermination) -> Option<(i32, i32)> {
+        let child = self.slots.iter_mut().flatten().find(|c| c.worker_index == child_index && c.state == ProcessState::Running)?;
         let status = match termination {
-            Termination::Exit(code) => i32::from(code) << 8,
-            Termination::Signal(sig) => sig as i32,
+            ChildTermination::Exit(code) => i32::from(code) << 8,
+            ChildTermination::Signal(sig) => sig as i32,
         };
-        child.state = State::Exited(status);
-        Some((child.pid, status))
+        child.state = ProcessState::Exited(status);
+        Some((child.pid.0, status))
     }
 
     // WNOHANG. Copy the exit status before releasing the PID, so a bad user
@@ -92,15 +96,15 @@ impl<const N: usize> Children<N> {
 
     pub fn collect(&mut self, pid: i32, mut copy_status: impl FnMut(i32, i32) -> bool) -> i64 {
         let mut running = false;
-        for slot in &mut self.slots {
-            let Some(child) = *slot else { continue };
-            if pid != -1 && child.pid != pid { continue; }
+        for entry in &mut self.slots {
+            let Some(child) = *entry else { continue };
+            if pid != -1 && child.pid != ProcessId(pid) { continue; }
             match child.state {
-                State::Running => running = true,
-                State::Exited(status) => {
-                    if !copy_status(child.pid, status) { return -14; }
-                    *slot = None;
-                    return i64::from(child.pid);
+                ProcessState::Running => running = true,
+                ProcessState::Exited(status) => {
+                    if !copy_status(child.pid.0, status) { return -14; }
+                    *entry = None;
+                    return i64::from(child.pid.0);
                 }
             }
         }
@@ -110,7 +114,7 @@ impl<const N: usize> Children<N> {
 
 #[test]
 fn wait_distinguishes_running_missing_and_reapable_children() {
-    let mut children = Children::<2>::new();
+    let mut children = ChildTable::<2>::new();
     assert_eq!(children.try_wait(-1, |_| unreachable!()), -10);
     assert_eq!(children.start(0, 2), Some(()));
     assert_eq!(children.start(1, 3), Some(()));
@@ -126,10 +130,10 @@ fn wait_distinguishes_running_missing_and_reapable_children() {
 
 #[test]
 fn parent_reaps_a_faulted_child_by_signal_and_can_reuse_the_slot() {
-    let mut children = Children::<1>::new();
+    let mut children = ChildTable::<1>::new();
     children.start(0, 11).unwrap();
     let sig = FatalSignal::from_exception(0x8000_0b0d).unwrap();
-    children.terminated(0, Termination::Signal(sig)).unwrap();
+    children.terminated(0, ChildTermination::Signal(sig)).unwrap();
     assert_eq!(children.try_wait(11, |status| status == 11), 11);
     children.start(0, 12).unwrap();
     assert_eq!(children.try_wait(12, |_| false), 0);
@@ -137,10 +141,10 @@ fn parent_reaps_a_faulted_child_by_signal_and_can_reuse_the_slot() {
 
 #[test]
 fn killed_child_is_visible_until_wait_collects_its_signal() {
-    let mut children = Children::<1>::new();
+    let mut children = ChildTable::<1>::new();
     children.start(0, 19).unwrap();
     assert!(children.contains(19));
-    children.terminated(0, Termination::Signal(FatalSignal::Killed)).unwrap();
+    children.terminated(0, ChildTermination::Signal(FatalSignal::Killed)).unwrap();
     assert!(children.contains(19));
     assert_eq!(children.try_wait(19, |status| status == 9), 19);
     assert!(!children.contains(19));
@@ -148,9 +152,9 @@ fn killed_child_is_visible_until_wait_collects_its_signal() {
 
 #[test]
 fn replacing_an_unreaped_child_keeps_both_wait_statuses() {
-    let mut children = Children::<2>::new();
+    let mut children = ChildTable::<2>::new();
     children.start(0, 10).unwrap();
-    children.terminated(0, Termination::Signal(FatalSignal::Killed)).unwrap();
+    children.terminated(0, ChildTermination::Signal(FatalSignal::Killed)).unwrap();
     children.start(0, 11).unwrap();
     assert_eq!(children.running_pid(0), Some(11));
     assert!(children.contains(10));
@@ -161,10 +165,10 @@ fn replacing_an_unreaped_child_keeps_both_wait_statuses() {
 
 #[test]
 fn breakpoint_terminates_the_worker_and_delivers_sigtrap_once() {
-    let mut children = Children::<1>::new();
+    let mut children = ChildTable::<1>::new();
     children.start(0, 42).unwrap();
     let signal = FatalSignal::from_exception(0x8000_0603).unwrap();
-    children.terminated(0, Termination::Signal(signal)).unwrap();
+    children.terminated(0, ChildTermination::Signal(signal)).unwrap();
     assert_eq!(children.try_wait(42, |status| status == 5), 42);
     assert_eq!(children.try_wait(42, |_| unreachable!()), -10);
     assert!(children.start(0, 43).is_some());
@@ -203,17 +207,17 @@ impl ParentSlot {
 
 #[test]
 fn worker_parent_identity_survives_vm_reuse() {
-    let slot = ParentSlot::new();
-    assert_eq!(slot.vm(), None);
-    assert!(!slot.claim(usize::MAX, 1));
-    assert!(slot.claim(7, 42));
-    assert!(!slot.claim(7, 43));
-    assert_eq!(slot.vm(), Some(7));
-    assert!(slot.belongs_to(7, 42));
-    assert!(!slot.belongs_to(7, 43));
-    assert!(!slot.belongs_to(8, 42));
-    slot.release();
-    assert!(!slot.belongs_to(7, 42));
-    assert!(slot.claim(0, 0));
-    assert_eq!(slot.vm(), Some(0));
+    let parent = ParentSlot::new();
+    assert_eq!(parent.vm(), None);
+    assert!(!parent.claim(usize::MAX, 1));
+    assert!(parent.claim(7, 42));
+    assert!(!parent.claim(7, 43));
+    assert_eq!(parent.vm(), Some(7));
+    assert!(parent.belongs_to(7, 42));
+    assert!(!parent.belongs_to(7, 43));
+    assert!(!parent.belongs_to(8, 42));
+    parent.release();
+    assert!(!parent.belongs_to(7, 42));
+    assert!(parent.claim(0, 0));
+    assert_eq!(parent.vm(), Some(0));
 }

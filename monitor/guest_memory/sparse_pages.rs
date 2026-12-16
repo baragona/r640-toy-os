@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Sparse private data above the first PML4 slot. Only the monitor's records
 //! determine the backing used for syscall copies, never a guest page walk.
-use super::{GuestPage, OwnedPage, PAGE, Ram, Relaxed, reservations::Reservations, guest_page_tables};
+use super::{GuestPage, OwnedPage, PAGE, GuestRam, Relaxed, reservations::Reservations, guest_page_tables};
 
 pub(super) use super::reservations::START;
 pub(super) const HIDDEN: u8 = 32;
@@ -31,7 +31,7 @@ impl Run {
 }
 
 #[derive(Clone, Copy)]
-struct Table { shift: usize, prefix: usize, frame: usize }
+struct PageTable { shift: usize, prefix: usize, frame: usize }
 
 #[derive(Clone, Copy)]
 pub(super) struct Sparse {
@@ -41,7 +41,7 @@ pub(super) struct Sparse {
     // One lazy code reservation per address space, bounded by the same
     // physical frame and mapping budgets as ordinary sparse commitments.
     code: Option<(usize, usize)>,
-    tables: [Table; TABLES],
+    tables: [PageTable; TABLES],
     runs: [Run; RUNS],
 }
 
@@ -50,7 +50,7 @@ impl Sparse {
         ranges: Reservations::EMPTY,
         demand: Reservations::EMPTY,
         code: None,
-        tables: [Table { shift: 0, prefix: 0, frame: 0 }; TABLES],
+        tables: [PageTable { shift: 0, prefix: 0, frame: 0 }; TABLES],
         runs: [Run::EMPTY; RUNS],
     };
 
@@ -63,7 +63,7 @@ impl Sparse {
         Some(base + ((addr >> shift) & 511) * 8)
     }
 
-    pub fn translate(&self, ram: &Ram, addr: usize, len: usize, access: u8) -> Option<usize> {
+    pub fn translate(&self, ram: &GuestRam, addr: usize, len: usize, access: u8) -> Option<usize> {
         let run = self.runs.iter().find(|r| r.contains(addr))?;
         if addr.checked_add(len)? > run.end { return None; }
         let frame = run.frame + (addr - run.start);
@@ -77,7 +77,7 @@ impl Sparse {
 
     // Validate the entire interval before copying. A short final run or a
     // read-only page must never leave a partially written syscall result.
-    pub fn permits(&self, ram: &Ram, start: usize, len: usize, access: u8) -> bool {
+    pub fn permits(&self, ram: &GuestRam, start: usize, len: usize, access: u8) -> bool {
         let Some(end) = start.checked_add(len) else { return false };
         let mut addr = start;
         while addr < end {
@@ -91,7 +91,7 @@ impl Sparse {
 
     // Allocate every missing level and the data in a single transaction.
     // The ordinary allocator zeroes the frames and leaves the low PTEs absent.
-    fn allocate(&mut self, ram: &Ram, start: usize, end: usize, auto_flip: bool) -> Result<usize, i32> {
+    fn allocate(&mut self, ram: &GuestRam, start: usize, end: usize, auto_flip: bool) -> Result<usize, i32> {
         let index = self.runs.iter().position(|r| r.frame == 0).ok_or(ENOMEM)?;
         let mut missing = 0;
         let free = self.tables.iter().filter(|t| t.frame == 0).count();
@@ -112,7 +112,7 @@ impl Sparse {
                 if self.table(addr, shift).is_some() { continue; }
                 let entry = self.entry(addr, shift).ok_or(ENOMEM)?;
                 *self.tables.iter_mut().find(|t| t.frame == 0).ok_or(ENOMEM)? =
-                    Table { shift, prefix, frame };
+                    PageTable { shift, prefix, frame };
                 ram.word(entry, frame as u64 | LINK);
                 frame += PAGE;
             }
@@ -127,7 +127,7 @@ impl Sparse {
 
     // These transitions run with every vCPU of the process stopped. Change
     // both EPT views before exposing the new translation to the guest.
-    fn flip(&self, ram: &Ram, addr: usize, frame: usize, publish: bool) -> Option<()> {
+    fn flip(&self, ram: &GuestRam, addr: usize, frame: usize, publish: bool) -> Option<()> {
         let entry = self.entry(addr, 12)?;
         let page = OwnedPage::ram(ram, frame)?;
         if ram.file_views()?.protect(frame, page, publish) { ram.mapping_changed(); }
@@ -138,7 +138,7 @@ impl Sparse {
         Some(())
     }
 
-    fn publish(&self, ram: &Ram, physical: usize) -> Option<()> {
+    fn publish(&self, ram: &GuestRam, physical: usize) -> Option<()> {
         let frame = physical & !(PAGE - 1);
         if ram.1.get(frame / PAGE)?.load(Relaxed) != STAGING { return None; }
         let run = self.runs.iter().find(|r| frame >= r.frame && frame - r.frame < r.end - r.start)?;
@@ -147,7 +147,7 @@ impl Sparse {
         self.flip(ram, addr, frame, true)
     }
 
-    fn fault(&mut self, ram: &Ram, address: usize, error: u32) -> Option<()> {
+    fn fault(&mut self, ram: &GuestRam, address: usize, error: u32) -> Option<()> {
         let addr = address & !(PAGE - 1);
         if !self.in_code(addr) {
             // Never convert a protection fault, an instruction fetch or an
@@ -170,7 +170,7 @@ impl Sparse {
         self.flip(ram, addr, frame, false)
     }
 
-    pub fn change(&mut self, ram: &Ram, start: usize, size: usize, prot: Option<u8>) -> Result<(), i32> {
+    pub fn change(&mut self, ram: &GuestRam, start: usize, size: usize, prot: Option<u8>) -> Result<(), i32> {
         let page = match prot {
             None | Some(0) => GuestPage::Absent,
             Some(1) => GuestPage::Read,
@@ -241,7 +241,7 @@ impl Sparse {
 
     // Ordinary mprotect may span existing runs and untouched holes.
     // Publish permissions only after every hole has backing.
-    fn commit_gaps(&mut self, ram: &Ram, start: usize, end: usize) -> Result<(), i32> {
+    fn commit_gaps(&mut self, ram: &GuestRam, start: usize, end: usize) -> Result<(), i32> {
         let mut added = [false; RUNS];
         let mut cursor = start;
         while cursor < end {
@@ -289,7 +289,7 @@ impl Sparse {
 
     // The address space is stopped. Unlink children before freeing parents.
     // Check committed runs, since PROT_NONE leaves have no present PTE.
-    fn release_empty_tables(&mut self, ram: &Ram, start: usize, end: usize) {
+    fn release_empty_tables(&mut self, ram: &GuestRam, start: usize, end: usize) {
         for shift in LEVELS.into_iter().rev() {
             for i in 0..self.tables.len() {
                 let table = self.tables[i];
@@ -300,7 +300,7 @@ impl Sparse {
                 if self.runs.iter().any(|r| r.start < limit && r.end > base) { continue; }
                 let Some(parent) = self.entry(base, shift) else { continue; };
                 ram.word(parent, 0);
-                self.tables[i] = Table { shift: 0, prefix: 0, frame: 0 };
+                self.tables[i] = PageTable { shift: 0, prefix: 0, frame: 0 };
                 ram.1[table.frame / PAGE].store(0, Relaxed);
             }
         }
@@ -308,7 +308,7 @@ impl Sparse {
 
     // DONTNEED preserves protections. Untouched holes already read as zero
     // on first commitment, so work is bounded by resident data.
-    pub fn discard(&self, ram: &Ram, start: usize, end: usize) -> Result<(), i32> {
+    pub fn discard(&self, ram: &GuestRam, start: usize, end: usize) -> Result<(), i32> {
         let mut ranges = self.ranges;
         ranges.change(start, end - start, Some(0))?;
         // V8 discards the entire reservation before its first write. Check
@@ -334,7 +334,7 @@ impl Sparse {
 
     // Validate every link against monitor records before inspecting its target.
     // This also covers a process whose shim has not populated its low root yet.
-    pub fn check_tables(&self, ram: &Ram) {
+    pub fn check_tables(&self, ram: &GuestRam) {
         for table in self.tables.iter().filter(|t| t.frame != 0) {
             let base = table.prefix << table.shift;
             assert!(base >= START && table.frame < ram.heap_end());
@@ -343,8 +343,8 @@ impl Sparse {
             let parent = self.entry(base, table.shift).unwrap();
             assert_eq!(ram.table_word(parent), table.frame as u64 | LINK);
             let shift = table.shift - 9;
-            for slot in 0..512 {
-                let address = base + (slot << shift);
+            for page_index in 0..512 {
+                let address = base + (page_index << shift);
                 let expected = if shift != 12 {
                     self.table(address, shift).map_or(0, |frame| frame as u64 | LINK)
                 } else if let Some(run) = self.runs.iter().find(|run| run.contains(address)) {
@@ -372,17 +372,17 @@ impl Sparse {
                         }
                     }
                 } else { 0 };
-                assert_eq!(ram.table_word(table.frame + slot * 8), expected);
+                assert_eq!(ram.table_word(table.frame + page_index * 8), expected);
             }
         }
     }
 
-    pub fn root_link(&self, slot: usize) -> u64 {
-        self.table(slot << 39, 39).map_or(0, |frame| frame as u64 | LINK)
+    pub fn root_link(&self, page_index: usize) -> u64 {
+        self.table(page_index << 39, 39).map_or(0, |frame| frame as u64 | LINK)
     }
 }
 
-impl Ram {
+impl GuestRam {
     // Only retry if there are enough free frames for the full mapping.
     // Page tables count against the same grant and may still cause ENOMEM.
     pub(crate) fn fragmented_buffer(&self, len: usize) -> Result<usize, i32> {
@@ -428,12 +428,12 @@ impl Ram {
 
 #[test]
 fn sparse_commit_uses_only_the_private_heap() {
-    use super::{Ept, HeapBudget, LinuxPages, Role, guest_pte_address};
+    use super::{ExtendedPageTable, HeapBudget, LinuxPages, VmRole, guest_pte_address};
     static HIGH: LinuxPages = LinuxPages::new();
-    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     RAM.set_heap_budget(HeapBudget::pages(4).unwrap());
-    let mut ept = Ept::new();
-    ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let mut ept = ExtendedPageTable::new();
+    ept.init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
     let base = RAM.reserve_address_space(START, 32 << 30).unwrap();
     let addr = base + PAGE;
     let floor = RAM.program_break(0);
@@ -462,11 +462,11 @@ fn sparse_commit_uses_only_the_private_heap() {
         assert!((floor..floor + 4 * PAGE).contains(&entry));
     }
     assert_eq!(RAM.physical(entry), RAM.physical(addr));
-    ept.check_isolation(&RAM, Role::Linux);
+    ept.check_isolation(&RAM, VmRole::Linux);
     let pte = RAM.11.wait(|s| s.entry(addr, 12)).unwrap();
     RAM.word(pte, GuestPage::Write.encode(floor));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-        ept.check_isolation(&RAM, Role::Linux))).is_err());
+        ept.check_isolation(&RAM, VmRole::Linux))).is_err());
     RAM.word(pte, GuestPage::Write.encode(entry));
     RAM.change_anonymous(addr, PAGE, Some(0)).unwrap();
     assert!(!RAM.user_range(addr, 1, false));
@@ -502,14 +502,14 @@ fn sparse_commit_uses_only_the_private_heap() {
 
 #[test]
 fn sparse_commit_spans_more_than_64_leaf_tables() {
-    use super::{Ept, HeapBudget, LinuxPages, Role};
+    use super::{ExtendedPageTable, HeapBudget, LinuxPages, VmRole};
     static HIGH: LinuxPages = LinuxPages::new();
-    static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    let mut ept = Ept::new();
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
+    let mut ept = ExtendedPageTable::new();
     const STRIDE: usize = 1 << 21;
     const COUNT: usize = if RUNS < 65 { RUNS } else { 65 };
     RAM.set_heap_budget(HeapBudget::pages(160).unwrap());
-    ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+    ept.init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
     let base = RAM.reserve_address_space(START, COUNT * STRIDE).unwrap();
     for i in 0..COUNT {
         let addr = base + i * STRIDE;
@@ -517,7 +517,7 @@ fn sparse_commit_spans_more_than_64_leaf_tables() {
         assert!(RAM.write(addr, &[i as u8]));
         assert!(!RAM.user_range(addr + PAGE, PAGE, false));
     }
-    ept.check_isolation(&RAM, Role::Linux);
+    ept.check_isolation(&RAM, VmRole::Linux);
     for i in 0..COUNT {
         let addr = base + i * STRIDE;
         let mut byte = [0];
@@ -527,19 +527,19 @@ fn sparse_commit_spans_more_than_64_leaf_tables() {
         // Release the untouched gap too, keeping the reservation contiguous.
         RAM.change_anonymous(addr + PAGE, STRIDE - PAGE, None).unwrap();
     }
-    ept.check_isolation(&RAM, Role::Linux);
+    ept.check_isolation(&RAM, VmRole::Linux);
 }
 
 #[test]
 fn sparse_commit_budget_is_reusable() {
-    use super::{Ept, HeapBudget, LinuxPages, Role};
+    use super::{ExtendedPageTable, HeapBudget, LinuxPages, VmRole};
     static HIGH: LinuxPages = LinuxPages::new();
-    static RAM: Ram = Ram::with_linux_pages(&HIGH);
-    let mut ept = Ept::new();
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
+    let mut ept = ExtendedPageTable::new();
     let mut data = [0; 4];
     // Leave spare heap pages so only the run budget limits these commitments.
     RAM.set_heap_budget(HeapBudget::pages((RUNS + 16) as u32).unwrap());
-    ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+    ept.init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
     let region = RAM.reserve_address_space(START, (RUNS + 1) * PAGE).unwrap();
     for i in 0..RUNS {
         RAM.change_anonymous(region + i * PAGE, PAGE, Some(3)).unwrap();
@@ -555,17 +555,17 @@ fn sparse_commit_budget_is_reusable() {
     assert!(!RAM.user_range(region, PAGE, false));
     assert!(RAM.read(next, &mut data));
     assert_eq!(data, [0; 4]);
-    ept.check_isolation(&RAM, Role::Linux);
+    ept.check_isolation(&RAM, VmRole::Linux);
 }
 
 #[test]
 fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
-    use super::{Ept, HeapBudget, LinuxPages, Role, LINUX_END};
+    use super::{ExtendedPageTable, HeapBudget, LinuxPages, VmRole, LINUX_END};
     static HIGH: LinuxPages = LinuxPages::new();
-    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     RAM.set_heap_budget(HeapBudget::pages(5).unwrap());
-    let mut ept = Ept::new();
-    ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let mut ept = ExtendedPageTable::new();
+    ept.init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
     if !RAM.has_file_views() { return; }
     let size = 512 << 20;
     let base = RAM.reserve_address_space(START, size).unwrap();
@@ -599,7 +599,7 @@ fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
     assert_eq!(bytes, [0; 4]);
     assert!(!RAM.user_range(base, 1, true));
     assert!(RAM.user_range(base + PAGE, 1, true));
-    ept.check_isolation(&RAM, Role::Linux);
+    ept.check_isolation(&RAM, VmRole::Linux);
     assert!(RAM.sparse_page_fault(base, 7));
     assert_eq!(ept.permissions(frame + LINUX_END), 0);
     assert_eq!(ept.permissions(frame), 3);
@@ -621,24 +621,24 @@ fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
     assert!(!RAM.sparse_page_fault(builtins, 7));
     assert!(!RAM.write(builtins, b"patch"));
     assert!(RAM.executable_address(builtins as u64));
-    ept.check_isolation(&RAM, Role::Linux);
+    ept.check_isolation(&RAM, VmRole::Linux);
     RAM.change_anonymous(builtins, PAGE, Some(3)).unwrap();
     assert!(!RAM.executable_address(builtins as u64));
     assert!(RAM.write(builtins, b"patch"));
     RAM.change_anonymous(base, size, None).unwrap();
-    ept.check_isolation(&RAM, Role::Linux);
+    ept.check_isolation(&RAM, VmRole::Linux);
 }
 
 #[test]
 fn sparse_unmap_returns_table_frames_to_the_private_heap() {
-    use super::{Ept, HeapBudget, LinuxPages, Role};
+    use super::{ExtendedPageTable, HeapBudget, LinuxPages, VmRole};
     static HIGH: LinuxPages = LinuxPages::new();
-    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     // Two data frames share three paging structures. A protected page
     // still owns its path even when its leaf entry looks empty.
     RAM.set_heap_budget(HeapBudget::pages(5).unwrap());
-    let mut ept = Ept::new();
-    ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+    let mut ept = ExtendedPageTable::new();
+    ept.init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
     for i in 0..3 {
         let a = RAM.reserve_address_space(START + (i << 30), 2 * PAGE).unwrap();
         let b = a + PAGE;
@@ -673,5 +673,5 @@ fn sparse_unmap_returns_table_frames_to_the_private_heap() {
     assert_eq!(data, *b"y");
     assert!(!RAM.user_range(a, 1, true));
     assert!(!RAM.user_range(b, 1, true));
-    ept.check_isolation(&RAM, Role::Linux);
+    ept.check_isolation(&RAM, VmRole::Linux);
 }

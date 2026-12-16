@@ -20,8 +20,8 @@ pub const STRING_OFFSET: usize =
 
 /// Read-only inputs consumed by the shim before it starts userspace.
 #[repr(C)]
-pub struct Boot {
-    pub header: Header,
+pub struct LaunchPacket {
+    pub header: LaunchHeader,
     pub header_segment: u64, // mapped address of the segment containing the program headers
     pub segment_offset: u64, // corresponding offset in the executable
     pub program_bias: u64,
@@ -34,9 +34,9 @@ pub struct Boot {
     pub exec_filename: u64,
 }
 
-impl Default for Boot {
+impl Default for LaunchPacket {
     fn default() -> Self {
-        Self { header: Header::default(), header_segment: 0, segment_offset: 0,
+        Self { header: LaunchHeader::default(), header_segment: 0, segment_offset: 0,
             program_bias: 0, interpreter_bias: 0, interpreter_entry: 0, variant: MAIN,
             entropy: [0; 2], exec_pid: 0, exec_counts: [0; 2],
             exec_filename: 0 }
@@ -53,12 +53,12 @@ pub const INITIAL_SP: usize = INITIAL_STACK_END - LAUNCH_BYTES;
 const _: () = assert!(INITIAL_SP % 16 == 0);
 
 #[repr(transparent)]
-pub struct Header(pub [u8; 64]);
-impl Default for Header {
+pub struct LaunchHeader(pub [u8; 64]);
+impl Default for LaunchHeader {
     fn default() -> Self { Self([0; 64]) }
 }
 
-impl Boot {
+impl LaunchPacket {
     pub fn aux_image(&self) -> Option<[u64; 4]> {
         let h = &self.header.0;
         if h[..7] != *b"\x7fELF\x02\x01\x01" || u16::from_le_bytes(h[54..56].try_into().ok()?) != 56 {
@@ -84,7 +84,7 @@ impl Boot {
 #[cfg(test)]
 #[test]
 fn relocated_entry_and_headers_use_their_own_bases() {
-    let mut boot = Boot::default();
+    let mut boot = LaunchPacket::default();
     boot.header.0[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     boot.header.0[24..32].copy_from_slice(&0x170u64.to_le_bytes());
     boot.header.0[32..40].copy_from_slice(&0x80u64.to_le_bytes());

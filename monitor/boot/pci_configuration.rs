@@ -22,8 +22,8 @@ fn find_port(nic: u16, mcfg: &[u8]) -> Option<u64> {
     }
     // Reject any other device on the downstream bus. Discovery separately
     // checks every function on the controller itself.
-    for slot in 0..32 {
-        let bdf = (nic & 0xff00) | (slot << 3);
+    for device_number in 0..32 {
+        let bdf = (nic & 0xff00) | (device_number << 3);
         if bdf != nic && (0..8).any(|f| pci(bdf + f, 0) as u16 != 0xffff) {
             return None;
         }
@@ -95,7 +95,7 @@ mod config {
     use super::*;
     // CF8 is a shared selector. Hold the lock across each transaction, including
     // the complete probe and restore while memory decoding is disabled.
-    static PORTS: crate::monitor_lock::Lock<Ports> = crate::monitor_lock::Lock::new(Ports);
+    static PORTS: crate::monitor_lock::MonitorLock<Ports> = crate::monitor_lock::MonitorLock::new(Ports);
     struct Ports;
     enum ConfigWrite {
         ProbeBar0,
@@ -151,7 +151,7 @@ mod config {
                 let decode = if self.0 == NIC.load(Relaxed) as u16 {
                     match mode {
                         DeviceAccess::Disabled => 0,
-                        DeviceAccess::Registers => MEMORY_SPACE,
+                        DeviceAccess::MmioOnly => MEMORY_SPACE,
                         DeviceAccess::Dma => MEMORY_SPACE | BUS_MASTER,
                     }
                 } else { 0 };
@@ -181,7 +181,7 @@ mod config {
 }
 use config::{pci, NicFunction};
 #[derive(Clone, Copy)]
-pub enum DeviceAccess { Disabled, Registers, Dma }
+pub enum DeviceAccess { Disabled, MmioOnly, Dma }
 pub fn command(mode: DeviceAccess) {
     for function in (0..4).filter_map(NicFunction::discovered) {
         function.command(mode);
@@ -283,7 +283,7 @@ pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -
         crate::start_application_processors::choose(madt)?;
     }
     let Some(nic) = (0..8192)
-        .map(|slot| slot << 3)
+        .map(|device_number| device_number << 3)
         .find(|bdf| pci(*bdf, 0) == 0x15218086) else {
         // An offline deployment has no NIC guest or device grant.
         return super::guest_memory_layout::PRIVATE_ETHERNET.then_some(());

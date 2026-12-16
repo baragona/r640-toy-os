@@ -1,28 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-// Mailbox endpoint over a request/reply lane pair: send, receive, reply
+// RPC endpoint over a request/reply byte ring pair: send, receive, reply
 // arming, cancellation and private-Ethernet frame receive.
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Received {
+pub enum ReceiveResult {
     Empty,
     Invalid,
     Message(usize),
 }
 
-pub struct Endpoint<'a> {
-    pub outbound: Direction,
-    pub own: &'a Page,
-    pub peer: &'a Page,
+pub struct RpcEndpoint<'a> {
+    pub outbound: RpcDirection,
+    pub own: &'a RpcPage,
+    pub peer: &'a RpcPage,
 }
-impl<'a> Endpoint<'a> {
+impl<'a> RpcEndpoint<'a> {
     /// The monitor publishes descriptor identity and lifecycle on the call page.
     /// Service EPTs grant read access only. Linux EPTs omit both socket pages.
-    pub fn socket_control(&self) -> &'a Page {
+    pub fn socket_control(&self) -> &'a RpcPage {
         match self.outbound {
-            Direction::SocketCall => self.own,
-            Direction::SocketReturn => self.peer,
+            RpcDirection::SocketCall => self.own,
+            RpcDirection::SocketReturn => self.peer,
             _ => unreachable!("socket metadata requires a socket endpoint"),
         }
     }
@@ -35,8 +35,8 @@ impl<'a> Endpoint<'a> {
     pub fn peer_armed(&self) -> bool {
         reply_wait::needs_wake(&self.peer.waiting_for_reply)
     }
-    fn incoming(&self) -> lane::Consumer<'_> {
-        lane::Consumer { bytes: &self.peer.payload, head: &self.peer.published, cursor: &self.own.acknowledged }
+    fn incoming(&self) -> byte_ring::RingReader<'_> {
+        byte_ring::RingReader { bytes: &self.peer.payload, head: &self.peer.published, cursor: &self.own.acknowledged }
     }
     pub fn unread(&self) -> bool { self.incoming().frame_pending() }
 
@@ -61,38 +61,38 @@ impl<'a> Endpoint<'a> {
         if !self.outbound.permits(bytes.len()) {
             return false;
         }
-        let tx = lane::Producer {
+        let tx = byte_ring::RingWriter {
             bytes: &self.own.payload, head: &self.own.published, readers: [&self.peer.acknowledged],
         };
         let sent = tx.write_frame(bytes, &self.own.length, || self.own.interrupted.store(0, Relaxed));
         if !sent { core::hint::spin_loop(); }
         sent
     }
-    pub fn receive(&self, dst: &mut [u8]) -> Received {
+    pub fn receive(&self, dst: &mut [u8]) -> ReceiveResult {
         let result = self.try_receive(dst);
-        if result == Received::Empty {
+        if result == ReceiveResult::Empty {
             core::hint::spin_loop();
         }
         result
     }
 
-    // A dispatcher checking several mailboxes yields once after the pass.
-    pub fn try_receive(&self, dst: &mut [u8]) -> Received {
+    // A dispatcher checking several endpoint bank yields once after the pass.
+    pub fn try_receive(&self, dst: &mut [u8]) -> ReceiveResult {
         self.receive_from(dst, self.outbound.reverse())
     }
 
     // Both endpoints of a private Ethernet pair publish raw transmit frames.
     // Physical NIC receive messages additionally carry the local MAC prefix.
-    pub fn receive_ethernet_peer(&self, dst: &mut [u8]) -> Received {
-        if !matches!(self.outbound, Direction::Tx) { return Received::Invalid; }
-        self.receive_from(dst, Direction::Tx)
+    pub fn receive_ethernet_peer(&self, dst: &mut [u8]) -> ReceiveResult {
+        if !matches!(self.outbound, RpcDirection::Tx) { return ReceiveResult::Invalid; }
+        self.receive_from(dst, RpcDirection::Tx)
     }
 
-    fn receive_from(&self, dst: &mut [u8], source: Direction) -> Received {
+    fn receive_from(&self, dst: &mut [u8], source: RpcDirection) -> ReceiveResult {
         match self.incoming().read_frame(dst, &self.peer.length, |len| source.permits(len)) {
-            Ok(None) => Received::Empty,
-            Ok(Some(n)) => Received::Message(n),
-            Err(_) => Received::Invalid,
+            Ok(None) => ReceiveResult::Empty,
+            Ok(Some(n)) => ReceiveResult::Message(n),
+            Err(_) => ReceiveResult::Invalid,
         }
     }
 }

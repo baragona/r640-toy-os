@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Randomised tests for lane.rs: hostile cursors, a concurrently mutating peer
+// Randomised tests for byte_ring.rs: hostile cursors, a concurrently mutating peer
 // and untrusted frame headers must keep bounds and local progress intact.
 use super::*;
 use std::{sync::mpsc::sync_channel, thread};
@@ -23,8 +23,8 @@ fn hostile_positions_preserve_bounds_and_failed_operations() {
             let delta = [0, 1, capacity, capacity+1, u32::MAX as usize, next(&mut seed) as usize][seed as usize % 6];
             let head = AtomicU32::new(pos.wrapping_add(delta as u32));
             let cursor = AtomicU32::new(pos);
-            let tx = Producer { bytes, head: &head, readers: [&cursor] };
-            let rx = Consumer { bytes, head: &head, cursor: &cursor };
+            let tx = RingWriter { bytes, head: &head, readers: [&cursor] };
+            let rx = RingReader { bytes, head: &head, cursor: &cursor };
             let before = data.each_ref().map(|v| v.load(Relaxed));
             let mut out = [0xab; 40];
             let start = head.load(Relaxed);
@@ -56,13 +56,13 @@ fn hostile_positions_preserve_bounds_and_failed_operations() {
 #[test]
 fn concurrent_peer_mutates_payload_head_and_acknowledgment() {
     // The remote writer controls the incoming bytes and the acknowledgment
-    // of the opposite lane. Only bounds and local cursor progress are trusted.
+    // of the opposite byte ring. Only bounds and local cursor progress are trusted.
     let incoming = [const { AtomicU8::new(0) }; 32];
     let outgoing = [const { AtomicU8::new(0) }; 32];
     let (head, ack) = (AtomicU32::new(0), AtomicU32::new(0));
     let (sent, read) = (AtomicU32::new(0), AtomicU32::new(0));
-    let tx = Producer { bytes: &outgoing, head: &sent, readers: [&ack] };
-    let rx = Consumer { bytes: &incoming, head: &head, cursor: &read };
+    let tx = RingWriter { bytes: &outgoing, head: &sent, readers: [&ack] };
+    let rx = RingReader { bytes: &incoming, head: &head, cursor: &read };
     let (start, batch) = sync_channel(0);
     thread::scope(|scope| {
         let (incoming, head, ack, sent, read) = (&incoming, &head, &ack, &sent, &read);
@@ -109,8 +109,8 @@ fn frame_slot_bounds_and_recovers_from_untrusted_headers() {
         let cursor = AtomicU32::new(seen);
         let n = [0, 1, 8, 12, 16, 17, u32::MAX, next(&mut seed)][next(&mut seed) as usize % 8];
         let length = AtomicU32::new(n);
-        let tx = Producer { bytes: &bytes, head: &head, readers: [&cursor] };
-        let rx = Consumer { bytes: &bytes, head: &head, cursor: &cursor };
+        let tx = RingWriter { bytes: &bytes, head: &head, readers: [&cursor] };
+        let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursor };
         if delta != 0 {
             assert!(!tx.write_frame(&[2], &length, || panic!()));
             assert_eq!(length.load(Relaxed), n);

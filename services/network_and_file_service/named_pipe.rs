@@ -2,7 +2,7 @@
 // Named pipes: a bounded FIFO buffer with Linux read/write semantics for mkfifo files.
 #![forbid(unsafe_code)]
 
-// Each request fits in the pipe, so a single kernel mailbox write stays atomic.
+// Each request fits in the pipe, so a single service endpoint write stays atomic.
 const CAPACITY: usize = 4096; // Linux PIPE_BUF
 pub(super) struct NamedPipe {
     bytes: [u8; CAPACITY],

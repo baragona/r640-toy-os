@@ -22,23 +22,23 @@ fn control_grant(schedule: u32, retiring: bool, destination: u32) -> u32 {
     handle << 8 | destination
 }
 
-fn grant_reply(mailbox: u32, vm: u32, slot: u32) -> (u32, u32) {
-    let available = __cpuid_count(resource_manager_calls::FIND_MAILBOX, mailbox);
+fn grant_reply(endpoint_index: u32, vm: u32, vcpu_index: u32) -> (u32, u32) {
+    let available = __cpuid_count(resource_manager_calls::FIND_RPC_ENDPOINT, endpoint_index);
     assert_ne!(available.eax, u32::MAX);
     assert_eq!(available.ebx, u32::MAX);
-    let binding = available.eax << 8 | slot;
+    let binding = available.eax << 8 | vcpu_index;
     assert_eq!(__cpuid_count(resource_manager_calls::BIND_REPLY + vm, binding).eax, 0);
     use crate::shared_memory_mappings::guest_memory_layout;
-    let (service, base) = if guest_memory_layout::SECOND_SERVICE && mailbox >= guest_memory_layout::SECOND_MAILBOX_BASE as u32 {
+    let (service, base) = if guest_memory_layout::SECOND_SERVICE && endpoint_index >= guest_memory_layout::SECOND_RPC_ENDPOINT_BASE as u32 {
         let (bank, layout) = guest_memory_layout::PROCESS_SLOTS.iter().enumerate()
-            .find(|(_, layout)| layout.local(mailbox as usize).is_some()).expect("unallocated reply");
+            .find(|(_, layout)| layout.local(endpoint_index as usize).is_some()).expect("unallocated reply");
         (guest_memory_layout::ADDITIONAL_SCHEDULE as u32 + 2 * bank as u32 + 1,
-            layout.mailbox)
-    } else if guest_memory_layout::PRIVATE_ETHERNET && mailbox >= guest_memory_layout::SOCKET_ENDPOINTS as u32 {
+            layout.endpoint_index)
+    } else if guest_memory_layout::PRIVATE_ETHERNET && endpoint_index >= guest_memory_layout::SOCKET_ENDPOINTS as u32 {
         (3, guest_memory_layout::SOCKET_ENDPOINTS)
     } else { (1, 0) };
-    let destination = guest_memory_layout::SOCKET_BELL_BASE + mailbox - base as u32;
-    let reply = __cpuid_count(resource_manager_calls::FIND_MAILBOX, mailbox).ebx;
+    let destination = guest_memory_layout::SOCKET_BELL_BASE + endpoint_index - base as u32;
+    let reply = __cpuid_count(resource_manager_calls::FIND_RPC_ENDPOINT, endpoint_index).ebx;
     assert_ne!(reply, u32::MAX);
     let grant = reply << 8 | destination;
     assert_eq!(__cpuid_count(resource_manager_calls::GRANT + namespace(service), grant).eax, 0);
@@ -68,7 +68,7 @@ fn reserve_bank(vm: u32) -> u32 {
 }
 
 pub fn run() -> ! {
-    let sql_test = crate::shared_memory_mappings::guest_memory_layout::SQL_RECOVERY_TEST;
+    let recovery_test = crate::shared_memory_mappings::guest_memory_layout::FILE_RECOVERY_TEST;
     let exec = crate::shared_memory_mappings::guest_memory_layout::EXEC_CHILD;
     let request = include_bytes!(env!("CONTAINER_EXEC_REQUEST"));
     let together = option_env!("CONTAINER_START_TOGETHER") == Some("1");
@@ -76,11 +76,11 @@ pub fn run() -> ! {
     assert!(!(together && wait_for_peer));
     assert!(!(together || wait_for_peer) || crate::shared_memory_mappings::guest_memory_layout::PRIVATE_ETHERNET && request.is_empty());
     let after_listen = crate::shared_memory_mappings::guest_memory_layout::EXEC_AFTER_LISTEN;
-    assert!(!after_listen || exec && !sql_test && !request.is_empty());
+    assert!(!after_listen || exec && !recovery_test && !request.is_empty());
     let fork_child = crate::shared_memory_mappings::guest_memory_layout::PREFORK;
     let shell = option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti");
-    assert!(!(sql_test || exec) || scheduling_policy::VCPUS[0] > 0);
-    assert!(!(sql_test || shell || fork_child || crate::shared_memory_mappings::guest_memory_layout::PRIVATE_ETHERNET) || scheduling_policy::VCPUS[3] > 0);
+    assert!(!(recovery_test || exec) || scheduling_policy::VCPUS[0] > 0);
+    assert!(!(recovery_test || shell || fork_child || crate::shared_memory_mappings::guest_memory_layout::PRIVATE_ETHERNET) || scheduling_policy::VCPUS[3] > 0);
     // Cancel before installing capabilities or starting any member. The
     // normal boot below must be able to reclaim the same namespace and bank.
     #[cfg(linux_diagnostic)]
@@ -94,22 +94,22 @@ pub fn run() -> ! {
     }
     let mut counts = [0; scheduling_policy::QUANTA.len()];
     let mut linux_mask = 0;
-    for (slot, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {
-        let grant = __cpuid_count(resource_manager_calls::CAPACITY + slot as u32, 0);
+    for (vm_index, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {
+        let grant = __cpuid_count(resource_manager_calls::CAPACITY + vm_index as u32, 0);
         assert!(grant.eax != u32::MAX && grant.ebx != 0);
         let mask = if option_env!("VM_CPU_MASKS").unwrap_or("").is_empty() {
             grant.ebx
         } else {
-            scheduling_policy::MASKS[slot]
+            scheduling_policy::MASKS[vm_index]
         };
         assert_eq!(mask & grant.ebx, mask);
         // The SQLite contention and recovery workloads each run a single
         // thread per VM. Other workloads use the configured scheduling policy.
-        let count = if slot == 4 && sql_test { 1 } else { grant.eax.min(scheduling_policy::VCPUS[slot]) };
-        counts[slot] = count;
-        if slot == 4 { linux_mask = mask; }
+        let count = if vm_index == 4 && recovery_test { 1 } else { grant.eax.min(scheduling_policy::VCPUS[vm_index]) };
+        counts[vm_index] = count;
+        if vm_index == 4 { linux_mask = mask; }
         for (op, value) in [(resource_manager_calls::SET_AFFINITY, mask), (resource_manager_calls::SET_QUANTUM, quantum)] {
-            assert_eq!(__cpuid_count(op + slot as u32, value).eax, 0);
+            assert_eq!(__cpuid_count(op + vm_index as u32, value).eax, 0);
         }
     }
     if after_listen || wait_for_peer {
@@ -118,9 +118,9 @@ pub fn run() -> ! {
         let signal = control_grant(waiter, false, crate::shared_memory_mappings::guest_memory_layout::LISTENER_READY_SIGNAL);
         assert_eq!(__cpuid_count(resource_manager_calls::GRANT + namespace(service), signal).eax, 0);
     }
-    let mut writer_held = sql_test;
-    let mut reader_held = sql_test && option_env!("LINUX_MODE") == Some("sqlite-file");
-    if sql_test && !reader_held {
+    let mut writer_held = recovery_test;
+    let mut reader_held = recovery_test && option_env!("LINUX_MODE") == Some("sqlite-file");
+    if recovery_test && !reader_held {
         let signal = control_grant(0, false, crate::shared_memory_mappings::guest_memory_layout::CONTENTION_READER_SIGNAL);
         assert_eq!(__cpuid_count(resource_manager_calls::GRANT + namespace(1), signal).eax, 0);
     }
@@ -129,13 +129,13 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(resource_manager_calls::GRANT + namespace(1), right).eax, 0);
     }
     for vm in [0, 3] {
-        if counts[vm as usize] == 0 || sql_test || vm == 0 && exec || vm == 3 && (shell || fork_child || crate::shared_memory_mappings::guest_memory_layout::PRIVATE_ETHERNET) { continue; }
+        if counts[vm as usize] == 0 || recovery_test || vm == 0 && exec || vm == 3 && (shell || fork_child || crate::shared_memory_mappings::guest_memory_layout::PRIVATE_ETHERNET) { continue; }
         // Install wait in the receiver and the matching signal in the network and file service.
         assert_eq!(__cpuid_count(resource_manager_calls::GRANT + namespace(vm), resource_manager_calls::WAIT_SLOT << 8).eax, 0);
         let signal = control_grant(vm, false, vm);
         assert_eq!(__cpuid_count(resource_manager_calls::GRANT + namespace(1), signal).eax, 0);
     }
-    if cfg!(linux_diagnostic) && !sql_test && !exec && counts[0] != 0 {
+    if cfg!(linux_diagnostic) && !recovery_test && !exec && counts[0] != 0 {
         let operand = resource_manager_calls::PAGE_BASE << 8 | 1;
         assert_eq!(__cpuid_count(resource_manager_calls::GRANT + namespace(0), operand).eax, 0);
     }
@@ -150,10 +150,10 @@ pub fn run() -> ! {
     let attach = |schedule| {
         assert_eq!(__cpuid_count(resource_manager_calls::ATTACH_PROCESS_VM + container, namespace(schedule)).eax, 0);
     };
-    if sql_test || exec { attach(0); }
-    if shell || sql_test || fork_child { attach(3); }
+    if recovery_test || exec { attach(0); }
+    if shell || recovery_test || fork_child { attach(3); }
     for worker in 0..crate::shared_memory_mappings::guest_memory_layout::WORKER_VMS {
-        if !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK || crate::shared_memory_mappings::guest_memory_layout::primary_worker(worker) { attach(crate::shared_memory_mappings::guest_memory_layout::WORKER_SCHEDULE as u32 + worker as u32); }
+        if !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK || crate::shared_memory_mappings::guest_memory_layout::is_application_worker(worker) { attach(crate::shared_memory_mappings::guest_memory_layout::WORKER_SCHEDULE as u32 + worker as u32); }
     }
     // Assign each Linux instance a distinct bank before creating any vCPUs.
     // All banks start unowned. A successful transfer consumes the bank handle.
@@ -165,12 +165,12 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(resource_manager_calls::CANCEL_MEMORY + ns, bank).eax, 0);
         assert_eq!(__cpuid_count(resource_manager_calls::CREATE_VM + ns, 4).eax, u32::MAX);
     }
-    if sql_test || exec { reserve_bank(0); }
-    if shell || sql_test || fork_child { reserve_bank(3); }
+    if recovery_test || exec { reserve_bank(0); }
+    if shell || recovery_test || fork_child { reserve_bank(3); }
     let _main_bank = reserve_bank(4);
     // Establish auxiliary VMs and their reply channels before any service runs.
     if counts[0] != 0 {
-        create_suspended(0, if exec { launch_packet_limits::EXEC } else if sql_test { launch_packet_limits::SQL_RECOVERY } else { launch_packet_limits::MAIN }, (sql_test && !reader_held) || after_listen);
+        create_suspended(0, if exec { launch_packet_limits::EXEC } else if recovery_test { launch_packet_limits::SQL_RECOVERY } else { launch_packet_limits::MAIN }, (recovery_test && !reader_held) || after_listen);
     }
     let mut peer_container = None;
     if crate::shared_memory_mappings::guest_memory_layout::PRIVATE_ETHERNET {
@@ -187,20 +187,20 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(resource_manager_calls::ATTACH_SERVICE_VM + client, namespace(3)).eax, 0);
     }
     if counts[3] != 0 {
-        let variant = if sql_test { launch_packet_limits::SQL_WRITER } else if shell { launch_packet_limits::SHELL } else { launch_packet_limits::MAIN };
+        let variant = if recovery_test { launch_packet_limits::SQL_WRITER } else if shell { launch_packet_limits::SHELL } else { launch_packet_limits::MAIN };
         create_suspended(3, variant, false);
     }
-    if sql_test || exec { grant_reply(crate::shared_memory_mappings::guest_memory_layout::exec_thread_mailbox(0) as u32, 0, 0); }
-    for slot in 1..crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS { grant_reply(crate::shared_memory_mappings::guest_memory_layout::core_thread_mailbox(slot) as u32, 3, 0); }
-    for slot in 1..crate::shared_memory_mappings::guest_memory_layout::EXEC_THREADS { grant_reply(crate::shared_memory_mappings::guest_memory_layout::exec_thread_mailbox(slot) as u32, 0, 0); }
-    if sql_test || shell || fork_child { grant_reply(crate::shared_memory_mappings::guest_memory_layout::THREAD_SLOTS as u32 - 1, 3, 0); }
+    if recovery_test || exec { grant_reply(crate::shared_memory_mappings::guest_memory_layout::exec_thread_endpoint_index(0) as u32, 0, 0); }
+    for vcpu_index in 1..crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS { grant_reply(crate::shared_memory_mappings::guest_memory_layout::core_thread_endpoint_index(vcpu_index) as u32, 3, 0); }
+    for vcpu_index in 1..crate::shared_memory_mappings::guest_memory_layout::EXEC_THREADS { grant_reply(crate::shared_memory_mappings::guest_memory_layout::exec_thread_endpoint_index(vcpu_index) as u32, 0, 0); }
+    if recovery_test || shell || fork_child { grant_reply(crate::shared_memory_mappings::guest_memory_layout::THREAD_SLOTS as u32 - 1, 3, 0); }
     if crate::shared_memory_mappings::guest_memory_layout::PRIVATE_ETHERNET {
         assert!((after_listen || together || wait_for_peer) && counts[2] > 0);
         reserve_bank(2);
         create_suspended(2, launch_packet_limits::EXEC, false);
         let dedicated = if crate::shared_memory_mappings::guest_memory_layout::PEER_FORK { 1 } else { crate::shared_memory_mappings::guest_memory_layout::PEER_THREAD_SLOTS };
-        for slot in 0..dedicated {
-            grant_reply((crate::shared_memory_mappings::guest_memory_layout::SOCKET_ENDPOINTS + slot) as u32, 2, 0);
+        for vcpu_index in 0..dedicated {
+            grant_reply((crate::shared_memory_mappings::guest_memory_layout::SOCKET_ENDPOINTS + vcpu_index) as u32, 2, 0);
         }
     } else if counts[2] != 0 {
         let device = __cpuid_count(resource_manager_calls::FIND_DEVICE + namespace(2), 0).eax;
@@ -215,14 +215,14 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(resource_manager_calls::ASSIGN_DEVICE + namespace(2), device).eax, 0);
         assert_eq!(__cpuid_count(resource_manager_calls::RESUME + 2, 0).eax, 0);
     }
-    let mut second_container = None;
+    let mut upstream_container = None;
     let mut fourth_container = None;
     let mut stop_primary = false;
     for (bank, layout) in crate::shared_memory_mappings::guest_memory_layout::PROCESS_SLOTS.iter().enumerate() {
         use crate::shared_memory_mappings::guest_memory_layout;
         let process = guest_memory_layout::ADDITIONAL_SCHEDULE as u32 + 2 * bank as u32;
-        let kernel = process + 1;
-        for (schedule, quantum) in [(process, scheduling_policy::QUANTA[4]), (kernel, scheduling_policy::QUANTA[1])] {
+        let service = process + 1;
+        for (schedule, quantum) in [(process, scheduling_policy::QUANTA[4]), (service, scheduling_policy::QUANTA[1])] {
             assert_eq!(__cpuid_count(resource_manager_calls::SET_AFFINITY + schedule, linux_mask).eax, 0);
             assert_eq!(__cpuid_count(resource_manager_calls::SET_QUANTUM + schedule, quantum).eax, 0);
         }
@@ -233,23 +233,23 @@ pub fn run() -> ! {
             assert_eq!(__cpuid_count(resource_manager_calls::ATTACH_PROCESS_VM + owner, namespace(schedule)).eax, 0);
         }
         if bank == 0 {
-            second_container = Some((owner, process));
+            upstream_container = Some((owner, process));
         } else {
             fourth_container = Some((owner, process));
-            let (service, client) = if guest_memory_layout::PAIR_COPY { (kernel, process - 2) } else { (1, process) };
+            let (service, client) = if guest_memory_layout::PAIR_COPY { (service, process - 2) } else { (1, process) };
             let signal = control_grant(client, false, guest_memory_layout::LISTENER_READY_SIGNAL);
             assert_eq!(__cpuid_count(resource_manager_calls::GRANT + namespace(service), signal).eax, 0);
         }
-        assert_eq!(__cpuid_count(resource_manager_calls::ATTACH_SERVICE_VM + owner, namespace(kernel)).eax, 0);
+        assert_eq!(__cpuid_count(resource_manager_calls::ATTACH_SERVICE_VM + owner, namespace(service)).eax, 0);
         reserve_bank(process);
-        create_suspended(kernel as u8, launch_packet_limits::MAIN, false);
+        create_suspended(service as u8, launch_packet_limits::MAIN, false);
         let replica = bank == 1 && guest_memory_layout::PAIR_COPY;
         let parked = if bank == 0 { guest_memory_layout::PAIR_COPY } else { guest_memory_layout::LOOPBACK_SERVICE };
         create_suspended(process as u8, if replica { launch_packet_limits::MAIN } else { launch_packet_limits::EXEC }, parked);
-        for slot in 0..if layout.workers == 0 { layout.threads } else { 1 } {
-            grant_reply((layout.mailbox + slot) as u32, process, 0);
+        for vcpu_index in 0..if layout.workers == 0 { layout.threads } else { 1 } {
+            grant_reply((layout.endpoint_index + vcpu_index) as u32, process, 0);
         }
-        assert_eq!(__cpuid_count(resource_manager_calls::RESUME + kernel, 0).eax, 0);
+        assert_eq!(__cpuid_count(resource_manager_calls::RESUME + service, 0).eax, 0);
         assert_eq!(__cpuid_count(resource_manager_calls::RESUME + process, 0).eax, 0);
     }
     create_suspended(1, launch_packet_limits::MAIN, false);
@@ -267,22 +267,22 @@ pub fn run() -> ! {
     assert_eq!(__cpuid_count(resource_manager_calls::CANCEL_MEMORY + namespace(4), _main_bank).eax, u32::MAX);
     #[cfg(linux_diagnostic)]
     assert_eq!(__cpuid_count(resource_manager_calls::SET_HEAP_PAGES + namespace(4), 0).eax, u32::MAX);
-    let (_mailbox, _grant) = grant_reply(0, 4, 0);
+    let (_endpoint_index, _grant) = grant_reply(0, 4, 0);
     #[cfg(linux_diagnostic)]
     {
         // Slot zero is suspended until these initial bindings are complete.
-        let unbind = resource_manager_calls::UNBIND_REPLY + _mailbox;
+        let unbind = resource_manager_calls::UNBIND_REPLY + _endpoint_index;
         assert_eq!(__cpuid_count(unbind, 0).eax, u32::MAX);
         assert_eq!(__cpuid_count(resource_manager_calls::REVOKE + namespace(1), _grant).eax, 0);
         assert_eq!(__cpuid_count(unbind, 0).eax, 0);
         grant_reply(0, 4, 0);
     }
-    for slot in (1..counts[4]).rev() {
-        assert_eq!(__cpuid_count(resource_manager_calls::CREATE_VCPU + 4, slot).eax, 0);
+    for vcpu_index in (1..counts[4]).rev() {
+        assert_eq!(__cpuid_count(resource_manager_calls::CREATE_VCPU + 4, vcpu_index).eax, 0);
         #[cfg(linux_diagnostic)]
-        assert_eq!(__cpuid_count(resource_manager_calls::CREATE_VCPU + 4, slot).eax, u32::MAX);
-        grant_reply(crate::shared_memory_mappings::guest_memory_layout::primary_thread_mailbox(slot as usize) as u32, 4, slot);
-        assert_eq!(__cpuid_count(resource_manager_calls::RESUME + 4, slot).eax, 0);
+        assert_eq!(__cpuid_count(resource_manager_calls::CREATE_VCPU + 4, vcpu_index).eax, u32::MAX);
+        grant_reply(crate::shared_memory_mappings::guest_memory_layout::application_thread_endpoint_index(vcpu_index as usize) as u32, 4, vcpu_index);
+        assert_eq!(__cpuid_count(resource_manager_calls::RESUME + 4, vcpu_index).eax, 0);
     }
     const WORKERS: usize = crate::shared_memory_mappings::guest_memory_layout::WORKER_VMS;
     const OVERRIDES: Option<[u32; WORKERS]> = scheduling_policy::worker_masks();
@@ -293,17 +293,17 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(resource_manager_calls::SET_QUANTUM + schedule, scheduling_policy::QUANTA[4]).eax, 0);
         reserve_bank(schedule);
         create_suspended(schedule as u8, launch_packet_limits::MAIN, false);
-        for lane in 1..crate::shared_memory_mappings::guest_memory_layout::WORKER_VCPUS as u32 {
-            assert_eq!(__cpuid_count(resource_manager_calls::CREATE_VCPU + schedule, lane).eax, 0);
-            assert_eq!(__cpuid_count(resource_manager_calls::RESUME + schedule, lane).eax, 0);
+        for vcpu_index in 1..crate::shared_memory_mappings::guest_memory_layout::WORKER_VCPUS as u32 {
+            assert_eq!(__cpuid_count(resource_manager_calls::CREATE_VCPU + schedule, vcpu_index).eax, 0);
+            assert_eq!(__cpuid_count(resource_manager_calls::RESUME + schedule, vcpu_index).eax, 0);
         }
         use crate::shared_memory_mappings::guest_memory_layout;
         let bank = match guest_memory_layout::worker_bank(worker) {
-            Some(index) => guest_memory_layout::PROCESS_SLOTS[index].mailbox,
-            None if guest_memory_layout::PEER_FORK && !guest_memory_layout::primary_worker(worker) => guest_memory_layout::SOCKET_ENDPOINTS,
+            Some(index) => guest_memory_layout::PROCESS_SLOTS[index].endpoint_index,
+            None if guest_memory_layout::PEER_FORK && !guest_memory_layout::is_application_worker(worker) => guest_memory_layout::SOCKET_ENDPOINTS,
             None => 0,
         };
-        grant_reply((bank + guest_memory_layout::worker_mailbox(guest_memory_layout::local_worker(worker))) as u32, schedule, 0);
+        grant_reply((bank + guest_memory_layout::worker_endpoint_index(guest_memory_layout::local_worker(worker))) as u32, schedule, 0);
         assert_eq!(__cpuid_count(resource_manager_calls::RESUME + schedule, 0).eax, 0);
     }
     assert_eq!(__cpuid_count(resource_manager_calls::RESUME + 4, 0).eax, 0);
@@ -317,7 +317,7 @@ pub fn run() -> ! {
     };
     let mut health_pid = (!request.is_empty()).then(launch_health);
     #[cfg(linux_diagnostic)]
-    if !sql_test && counts[0] != 0 {
+    if !recovery_test && counts[0] != 0 {
         // Exercise admission on a real provisioned vCPU before the manager parks.
         assert_eq!(__cpuid_count(resource_manager_calls::SUSPEND, 0).eax, 0);
         assert_eq!(__cpuid_count(resource_manager_calls::RESUME, 1).eax, u32::MAX);
@@ -337,11 +337,11 @@ pub fn run() -> ! {
                 }
             }
         }
-        if let Some((owner, process)) = second_container {
+        if let Some((owner, process)) = upstream_container {
             if __cpuid_count(resource_manager_calls::REMAINING_COUNT + process, 0).eax == 0 {
                 let live = __cpuid_count(resource_manager_calls::STOP_CONTAINER + owner, 0).eax;
                 assert!(live <= 1);
-                if live == 0 { second_container = None; }
+                if live == 0 { upstream_container = None; }
             }
         }
         if let Some(client) = peer_container {
@@ -365,7 +365,7 @@ pub fn run() -> ! {
             stop_primary = __cpuid_count(resource_manager_calls::STOP_CONTAINER + container, 0).eax != 0;
         }
         if let Some((owner, process)) = fourth_container {
-            let finished = if crate::shared_memory_mappings::guest_memory_layout::PAIR_COPY { second_container.is_none() }
+            let finished = if crate::shared_memory_mappings::guest_memory_layout::PAIR_COPY { upstream_container.is_none() }
                 else { __cpuid_count(resource_manager_calls::REMAINING_COUNT + process, 0).eax == 0 };
             if finished && __cpuid_count(resource_manager_calls::STOP_CONTAINER + owner, 0).eax == 0 {
                 fourth_container = None;
@@ -382,12 +382,12 @@ pub fn run() -> ! {
         }
         // Keep each VM's aggregate time quantum when its provisioned vCPUs retire.
         // Signals can coalesce, so read the current count under each grant.
-        for (slot, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {
-            let left = __cpuid_count(resource_manager_calls::REMAINING_COUNT + slot as u32, 0).eax;
-            if left > 0 && left < counts[slot] {
-                let ticks = u64::from(quantum) * u64::from(counts[slot]) / u64::from(left);
+        for (vm_index, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {
+            let left = __cpuid_count(resource_manager_calls::REMAINING_COUNT + vm_index as u32, 0).eax;
+            if left > 0 && left < counts[vm_index] {
+                let ticks = u64::from(quantum) * u64::from(counts[vm_index]) / u64::from(left);
                 let ticks = ticks.min(u64::from(u32::MAX)) as u32;
-                assert_eq!(__cpuid_count(resource_manager_calls::SET_QUANTUM + slot as u32, ticks).eax, 0);
+                assert_eq!(__cpuid_count(resource_manager_calls::SET_QUANTUM + vm_index as u32, ticks).eax, 0);
             }
         }
     }

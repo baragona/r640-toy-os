@@ -19,7 +19,7 @@ impl<const WORDS: usize> RunQueue<WORDS> {
         Self(words)
     }
 
-    pub fn claim(&self, eligible: [usize; WORDS], cursor: usize) -> Option<Turn<'_>> {
+    pub fn claim(&self, eligible: [usize; WORDS], cursor: usize) -> Option<QueueTurn<'_>> {
         let width = usize::BITS as usize;
         let first = (cursor / width) % WORDS;
         let upper = usize::MAX << (cursor % width);
@@ -41,8 +41,8 @@ impl<const WORDS: usize> RunQueue<WORDS> {
             let ready = &self.0[word];
             let mut seen = ready.load(Ordering::Relaxed);
             while seen & mask != 0 {
-                let slot = (seen & mask).trailing_zeros() as usize;
-                let bit = 1 << slot;
+                let vcpu_index = (seen & mask).trailing_zeros() as usize;
+                let bit = 1 << vcpu_index;
                 match ready.compare_exchange_weak(
                     seen,
                     seen & !bit,
@@ -50,10 +50,10 @@ impl<const WORDS: usize> RunQueue<WORDS> {
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
-                        return Some(Turn {
+                        return Some(QueueTurn {
                             ready,
                             bit,
-                            id: word * width + slot,
+                            id: word * width + vcpu_index,
                         })
                     }
                     Err(current) => seen = current,
@@ -81,23 +81,23 @@ pub fn eligible<const N: usize>(
         }
         let mut pending = *word;
         while pending != 0 {
-            let slot = pending.trailing_zeros() as usize;
-            let bit = 1usize << slot;
-            if !runnable(bank, bases[bank] + slot) { *word &= !bit; }
+            let thread_index = pending.trailing_zeros() as usize;
+            let bit = 1usize << thread_index;
+            if !runnable(bank, bases[bank] + thread_index) { *word &= !bit; }
             pending &= !bit;
         }
     }
     candidates
 }
 
-/// A slot stays on one lane across exits. Limit the live set before
+/// A slot stays on one partition across exits. Limit the live set before
 /// scheduling so a borrowed helper outside this process cannot be selected.
-pub fn lane_threads(live: usize, limit: usize, lane: usize, lanes: usize) -> usize {
+pub fn partition_threads(live: usize, limit: usize, partition: usize, partitions: usize) -> usize {
     let Some(shift) = (usize::BITS as usize).checked_sub(limit) else { return 0 };
     let bounded = live & usize::MAX.checked_shr(shift as u32).unwrap_or(0);
-    match (lane, lanes) {
+    match (partition, partitions) {
         (0, 1) => bounded,
-        (0..=1, 2) => bounded & ((usize::MAX / 3) << lane),
+        (0..=1, 2) => bounded & ((usize::MAX / 3) << partition),
         _ => 0,
     }
 }
@@ -119,23 +119,23 @@ pub fn next_runnable(live: usize, cursor: &mut usize, blocked: impl Fn(usize) ->
     let first = thread_for_turn(live, *cursor / THREAD_TURNS)?;
     let mut pending = live.rotate_right(first as u32);
     while pending != 0 {
-        let slot = (first + pending.trailing_zeros() as usize) % usize::BITS as usize;
+        let thread_index = (first + pending.trailing_zeros() as usize) % usize::BITS as usize;
         pending &= pending - 1;
-        if !blocked(slot) {
+        if !blocked(thread_index) {
             *cursor = cursor.wrapping_add(1);
-            return Some(slot);
+            return Some(thread_index);
         }
         *cursor = cursor.wrapping_add(THREAD_TURNS - *cursor % THREAD_TURNS);
     }
     None
 }
 
-pub struct Turn<'a> {
+pub struct QueueTurn<'a> {
     ready: &'a AtomicUsize,
     bit: usize,
     id: usize,
 }
-impl<'a> Turn<'a> {
+impl<'a> QueueTurn<'a> {
     // The acquire on claim sees the previous owner's release on yield.
     // An earlier eligibility scan can predate that owner's decision to park.
     pub fn recheck(self, runnable: impl FnOnce(usize) -> bool) -> Option<Self> {
@@ -177,26 +177,26 @@ mod tests {
     }
 
     #[test]
-    fn blocked_helpers_yield_to_a_ready_sibling_on_the_same_lane() {
-        for lanes in [1, 2] {
-            for lane in 0..lanes {
+    fn blocked_helpers_yield_to_a_ready_sibling_on_the_same_partition() {
+        for partitions in [1, 2] {
+            for partition in 0..partitions {
                 let mut cursor = 0;
-                let live = lane_threads(usize::MAX, 6, lane, lanes);
-                let ready = lane + 2 * lanes;
-                assert_eq!(next_runnable(live, &mut cursor, |slot| {
-                    assert_eq!(slot % lanes, lane);
-                    assert!(slot < 6);
-                    slot != ready
+                let live = partition_threads(usize::MAX, 6, partition, partitions);
+                let ready = partition + 2 * partitions;
+                assert_eq!(next_runnable(live, &mut cursor, |thread_index| {
+                    assert_eq!(thread_index % partitions, partition);
+                    assert!(thread_index < 6);
+                    thread_index != ready
                 }), Some(ready));
                 assert_eq!(next_runnable(live, &mut cursor, |_| true), None);
             }
         }
         let width = usize::BITS as usize;
-        assert_eq!(lane_threads(usize::MAX, width, 0, 1), usize::MAX);
+        assert_eq!(partition_threads(usize::MAX, width, 0, 1), usize::MAX);
         for limit in [0, width + 1] {
-            assert_eq!(lane_threads(usize::MAX, limit, 0, 1), 0);
+            assert_eq!(partition_threads(usize::MAX, limit, 0, 1), 0);
         }
-        assert_eq!(lane_threads(usize::MAX, width, 1, 1), 0);
+        assert_eq!(partition_threads(usize::MAX, width, 1, 1), 0);
     }
 
     #[test]
@@ -205,8 +205,8 @@ mod tests {
         for start in [0, 17, 123, usize::MAX - 16, usize::MAX] {
             let visited = core::cell::Cell::new(0usize);
             let mut cursor = start;
-            assert_eq!(next_runnable(live, &mut cursor, |slot| {
-                let bit = 1usize << slot;
+            assert_eq!(next_runnable(live, &mut cursor, |thread_index| {
+                let bit = 1usize << thread_index;
                 assert_eq!(visited.get() & bit, 0);
                 visited.set(visited.get() | bit);
                 true
@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn a_stale_ready_mask_cannot_claim_a_newly_parked_thread() {
         let queue = RunQueue::new([1]);
-        let bells = Doorbells::<1>::new();
+        let bells = VcpuDoorbells::<1>::new();
         let owner = queue.claim([1], 0).unwrap();
         let stale = [usize::from(!bells.is_sleeping(0))];
         bells.park_socket(0);
@@ -246,15 +246,15 @@ mod tests {
     }
 
     #[test]
-    fn twenty_threads_rotate_on_two_disjoint_lanes() {
+    fn twenty_threads_rotate_on_two_disjoint_partitions() {
         let live = (1 << 20) - 1;
-        for lane in 0..2 {
+        for partition in 0..2 {
             for turn in 0..20 {
-                assert_eq!(thread_for_turn(lane_threads(live, 20, lane, 2), turn), Some(2 * (turn % 10) + lane));
+                assert_eq!(thread_for_turn(partition_threads(live, 20, partition, 2), turn), Some(2 * (turn % 10) + partition));
             }
         }
-        assert_eq!(thread_for_turn(lane_threads(0b10100, 5, 1, 2), 0), None);
-        assert_eq!(thread_for_turn(lane_threads(0b10100, 5, 0, 2), 1), Some(4));
+        assert_eq!(thread_for_turn(partition_threads(0b10100, 5, 1, 2), 0), None);
+        assert_eq!(thread_for_turn(partition_threads(0b10100, 5, 0, 2), 1), Some(4));
     }
 
     #[test]
@@ -322,12 +322,12 @@ mod tests {
 mod vcpu_doorbells;
 #[cfg(not(test))]
 use toy_ipc::vcpu_doorbells;
-pub use vcpu_doorbells::{Doorbells, BELL_BANK_SLOTS};
+pub use vcpu_doorbells::{VcpuDoorbells, BELL_BANK_SLOTS};
 
 #[cfg(test)]
 #[test]
 fn independent_parked_slots_and_early_notifications() {
-    let bells = Doorbells::<4>::new();
+    let bells = VcpuDoorbells::<4>::new();
     for id in [1, 32, 65, 127] { bells.wait(id); }
     bells.ring(65);
     bells.wait(65);
@@ -346,7 +346,7 @@ fn wake_selects_the_correct_vcpu_above_the_first_word() {
     let bases = [0, 64];
     let candidates = [2, 2];
     let queue = RunQueue::new(candidates);
-    let bells = Doorbells::<3>::new();
+    let bells = VcpuDoorbells::<3>::new();
     let claim = || queue.claim(eligible(&bases, candidates, |_| true, |_, id| !bells.is_sleeping(id)), 0);
     bells.wait(1);
     bells.wait(65);
@@ -377,14 +377,14 @@ impl ReplyHint {
 }
 
 #[test]
-fn reply_hint_tracks_the_last_parked_mailbox() {
+fn reply_hint_tracks_the_last_parked_endpoint_index() {
     let hint = ReplyHint::new();
-    assert!(!hint.ready(|_| panic!("unpublished mailbox")));
+    assert!(!hint.ready(|_| panic!("unpublished endpoint_index")));
     hint.publish(0);
-    assert!(hint.ready(|slot| slot == 0));
+    assert!(hint.ready(|endpoint_index| endpoint_index == 0));
     hint.publish(67);
-    assert!(!hint.ready(|slot| slot == 0));
-    assert!(hint.ready(|slot| slot == 67));
+    assert!(!hint.ready(|endpoint_index| endpoint_index == 0));
+    assert!(hint.ready(|endpoint_index| endpoint_index == 67));
 }
 
 

@@ -48,7 +48,7 @@ ARG PEER_FORK=0
 ARG SECOND_STREAM_FORK=0
 ARG LOOPBACK_FORK=0
 ARG PACKAGE_DESCRIPTIONS
-ARG EXTRA_STREAM_LANES
+ARG EXTRA_STREAM_CONNECTIONS
 ARG INITIAL_STACK_PAGES
 ARG SPARSE_RUNS
 ARG PIPE_BUFFERS
@@ -119,7 +119,7 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
         test "$SECOND_STREAM_EXECUTABLE" = "$(basename -- "$SECOND_STREAM_EXECUTABLE")" && \
         test -f "/tmp/second-payload/$SECOND_STREAM_EXECUTABLE" && \
         env -u CONTAINER_EXEC_REQUEST -u LINUX_EXEC_CHILD IMAGE_LAUNCH_REQUEST=/tmp/second-launch python3 workloads/embed_workload_files.py /tmp/second-payload /tmp/second-files.rs "$SECOND_STREAM_EXECUTABLE" && \
-        export SECOND_STREAM_IMAGE_FILES=/tmp/second-files.rs SECOND_STREAM_PROGRAM="/tmp/second-payload/$SECOND_STREAM_EXECUTABLE" && peer_test="$peer_test --cfg=second_stream_test"; \
+        export SECOND_STREAM_IMAGE_FILES=/tmp/second-files.rs SECOND_STREAM_PROGRAM="/tmp/second-payload/$SECOND_STREAM_EXECUTABLE" && peer_test="$peer_test --cfg=upstream_link_test"; \
     fi && \
     if [ -n "$LOOPBACK_EXECUTABLE" ]; then \
         test "$LOOPBACK_EXECUTABLE" = "$(basename -- "$LOOPBACK_EXECUTABLE")" && \
@@ -138,12 +138,12 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     for socket_mode in httpd dropbearmulti; do \
         env -u PRIMARY_FORK -u PRIMARY_FORK_THREADS -u PEER_FORK -u SECOND_STREAM_FORK -u LOOPBACK_FORK \
-            -u LOOPBACK_IMAGE_FILES -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
+            -u LOOPBACK_IMAGE_FILES -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
     if [ "$LINUX_MODE" = container ]; then \
         for client in 0 $(if [ "$SHARED_LOOPBACK" = 1 ]; then echo 1; fi); do \
             port=$PEER_LISTEN_PORT; if [ "$client" = 1 ]; then port=$LINUX_LISTEN_PORT; fi; \
-            LOOPBACK_CLIENT="$client" STREAM_PEER_IPV4="$PEER_IPV4" STREAM_PEER_PORT="$port" rustc --edition=2021 --cfg 'role="kernel"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \
+            LOOPBACK_CLIENT="$client" STREAM_PEER_IPV4="$PEER_IPV4" STREAM_PEER_PORT="$port" rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \
         done; \
     fi && \
     TMPDIR=/run/monitor-tests rustc --edition=2021 -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes $peer_test --test monitor/monitor_tests.rs -o /run/monitor-tests/check && RUST_MIN_STACK=16777216 /run/monitor-tests/check && rm /run/monitor-tests/check && \
@@ -180,9 +180,9 @@ RUN --mount=type=bind,target=/checkout cd /checkout && \
     LINUX_MODE=container LINUX_WORKER_VCPUS=1 LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 \
     TOY_IPV4=0x0a4e0002 TOY_GATEWAY=0x0a4e0001 WORKLOAD_NETWORK=private \
     PRIVATE_STREAM=1 STREAM_PEER_IPV4=0x0a4e0003 STREAM_PEER_PORT=8000 \
-    SHARED_LOOPBACK=1 LOOPBACK_CLIENT=1 EXTRA_STREAM_LANES=11 \
+    SHARED_LOOPBACK=1 LOOPBACK_CLIENT=1 EXTRA_STREAM_CONNECTIONS=11 \
     TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null \
-    rustc --edition=2021 --cfg 'role="kernel"' --test services/network_and_file_service/socket_fuzz.rs \
+    rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/loopback-check && /tmp/loopback-check --test-threads=1
 
 FROM scratch AS production

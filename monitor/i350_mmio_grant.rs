@@ -91,12 +91,12 @@ impl Port {
     }
 }
 
-pub struct Device {
+pub struct I350Device {
     port: Port,
     mac: u64,
     started: bool,
 }
-impl Device {
+impl I350Device {
     pub fn open(bar: Mmio) -> Option<Self> {
         let (port, bytes) = Port::open(bar)?;
         let mut mac = [0; 8];
@@ -128,8 +128,8 @@ impl Device {
         }
         let (queue, tail) = decode_tail(op)?;
         let reg = match queue {
-            Queue::Rx => RXQ,
-            Queue::Tx => TXQ,
+            NicQueue::Rx => RXQ,
+            NicQueue::Tx => TXQ,
         };
         self.port.regs.w32(reg + TAIL, tail)?;
         Some(0)

@@ -3,7 +3,7 @@
 use super::vmcs_fields::*;
 use crate::cpu_tables_and_registers::{cr0, cr3, cr4, fixed, msr, write_msr, MsrRead, MsrWrite};
 // Intel SDM vol. 3, VMCS field encodings and VM-entry checks. Single physical CPU.
-use super::guest_memory::{tss_address, tss_selector, Table, GDT};
+use super::guest_memory::{tss_address, tss_selector, PageTable, GDT};
 use core::arch::{asm, global_asm};
 type Gprs = [u64; 15];
 type Fx = [u8; 512];
@@ -11,27 +11,27 @@ type Fx = [u8; 512];
 const _: () = assert!(
     size_of::<Gprs>() == 15 * size_of::<u64>()
         && size_of::<Fx>() == 512
-        && core::mem::offset_of!(Registers, fx) % 16 == 0
+        && core::mem::offset_of!(GuestRegisters, fx) % 16 == 0
 );
 global_asm!(include_str!("vcpu_switch.S"),
-    gpr=const core::mem::offset_of!(Registers,gpr), cr2=const core::mem::offset_of!(Registers,cr2),
-    fx=const core::mem::offset_of!(Registers,fx), word=const size_of::<u64>(),
+    gpr=const core::mem::offset_of!(GuestRegisters,gpr), cr2=const core::mem::offset_of!(GuestRegisters,cr2),
+    fx=const core::mem::offset_of!(GuestRegisters,fx), word=const size_of::<u64>(),
     gpr_bytes=const size_of::<Gprs>(), gpr_count=const size_of::<Gprs>()/size_of::<u64>(),
     fx_bytes=const size_of::<Fx>(), host_frame=const size_of::<Fx>() + size_of::<u64>(),
     options(att_syntax));
 extern "win64" {
     fn vm_exit();
-    fn run_vcpu(context: *mut Registers, launched: u32) -> u32;
+    fn run_vcpu(context: *mut GuestRegisters, launched: u32) -> u32;
 }
 
 #[repr(C, align(16))]
 #[derive(Clone)]
-pub struct Registers {
+pub struct GuestRegisters {
     pub gpr: Gprs,
     cr2: u64,
     fx: Fx,
 }
-impl Registers {
+impl GuestRegisters {
     pub const fn new() -> Self {
         Self {
             gpr: [0; 15],
@@ -98,7 +98,7 @@ static SHIM_MSRS: [MsrEntry; 3] = [
     entry(MsrRead::Fmask, u32::MAX as u64),
 ];
 
-pub struct Hardware {
+pub struct VmxHardware {
     host_msrs: [MsrEntry; 3],
     revision: u32,
     efer: u64,
@@ -106,9 +106,9 @@ pub struct Hardware {
     idt: u64,
     tr: u64,
 }
-impl Hardware {
+impl VmxHardware {
     pub fn enable(
-        region: &mut Table,
+        region: &mut PageTable,
         tss: &mut HostTss,
         gdt: &[core::sync::atomic::AtomicU64; 5],
     ) -> Option<Self> {
@@ -190,28 +190,28 @@ impl Hardware {
         })
     }
 }
-pub enum Entry {
+pub enum VmEntry {
     User((u64, u64)),
     Supervisor((u64, u64)),
 }
 
-pub struct Cpu {
-    pub regs: Registers,
+pub struct VirtualCpu {
+    pub regs: GuestRegisters,
     pub generation: u32,
     pub spin_reply: Option<usize>,
     quantum: u32,
-    vmcs: Table,
+    vmcs: PageTable,
     launched: bool,
     pub alive: bool,
 }
-impl Cpu {
+impl VirtualCpu {
     pub const fn new() -> Self {
         Self {
-            regs: Registers::new(),
+            regs: GuestRegisters::new(),
             generation: 0,
             spin_reply: None,
             quantum: 0,
-            vmcs: Table::empty(),
+            vmcs: PageTable::empty(),
             launched: false,
             alive: false,
         }
@@ -227,19 +227,19 @@ impl Cpu {
     }
     // The scheduler can inspect waits using software state alone. Keep the
     // selection operation borrowed from the same CPU as the saved registers.
-    pub fn preparation(&mut self) -> (&mut u32, &mut Registers, impl Fn() -> Option<()> + '_) {
+    pub fn preparation(&mut self) -> (&mut u32, &mut GuestRegisters, impl Fn() -> Option<()> + '_) {
         let table = &self.vmcs;
         (&mut self.generation, &mut self.regs, move || Self::select_table(table))
     }
     pub fn select(&self) -> Option<()> { Self::select_table(&self.vmcs) }
-    fn select_table(table: &Table) -> Option<()> {
+    fn select_table(table: &PageTable) -> Option<()> {
         let addr = table.addr();
         // The queue claim excludes another CPU loading this VMCS.
         checked_vmx!("vmptrld [{p}]", p = in(reg) &addr,)
 
     }
     pub fn set_quantum(&mut self, ticks: u32) { self.quantum = ticks; }
-    pub fn run(&mut self, hw: &Hardware, changed_vm: bool) -> Option<(u64, bool)> {
+    pub fn run(&mut self, hw: &VmxHardware, changed_vm: bool) -> Option<(u64, bool)> {
         self.select()?;
         // VMCLEAR is mandatory before migration and resets launched. Only a
         // VMLAUNCH needs core-local host fields. A blocked turn never gets here.
@@ -247,7 +247,7 @@ impl Cpu {
         vmcs::reload_timer(self.quantum)?;
         // SWAPGS accesses an MSR outside the VMCS. No guest inherits another
         // domain's alternate GS base. The monitor itself never uses SWAPGS.
-        write_msr(MsrWrite::ClearKernelGs);
+        write_msr(MsrWrite::ClearSwapGsBase);
         if changed_vm {
             write_msr(MsrWrite::PredictorBarrier); // IA32_PRED_CMD.IBPB
             write_msr(MsrWrite::FlushL1d); // IA32_FLUSH_CMD.L1D_FLUSH also clears MDS buffers
@@ -272,8 +272,8 @@ mod vmcs {
         checked_vmx!("vmwrite {f}, {v}", f = in(reg) field, v = in(reg) val,)
 
     }
-    impl Cpu {
-        pub(super) fn load_host_state(&self, hw: &Hardware) -> Option<()> {
+    impl VirtualCpu {
+        pub(super) fn load_host_state(&self, hw: &VmxHardware) -> Option<()> {
             for (field, value) in [
                 (HOST_CR0, cr0()),
                 (HOST_CR3, cr3()),
@@ -291,22 +291,22 @@ mod vmcs {
         }
         pub fn init(
             &mut self,
-            hw: &Hardware,
+            hw: &VmxHardware,
             ept: u64,
             shim_slot: Option<usize>,
-            entry: Entry,
+            entry: VmEntry,
             quantum: u32,
         ) -> Option<()> {
-            let slot = shim_slot.unwrap_or(0);
+            let thread_index = shim_slot.unwrap_or(0);
             let local = shim_slot.is_some();
             let count = if local { SHIM_MSRS.len() as u64 } else { 0 };
-            let supervisor = matches!(entry, Entry::Supervisor(_));
+            let supervisor = matches!(entry, VmEntry::Supervisor(_));
             let start = match entry {
-                Entry::User(pc_sp) | Entry::Supervisor(pc_sp) => pc_sp,
+                VmEntry::User(pc_sp) | VmEntry::Supervisor(pc_sp) => pc_sp,
             };
             self.quantum = quantum;
             self.alive = true;
-            self.regs = Registers::new();
+            self.regs = GuestRegisters::new();
             self.spin_reply = None;
             self.regs.fx[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
             self.regs.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
@@ -408,7 +408,7 @@ mod vmcs {
                 (GUEST_RIP, start.0),
                 (GUEST_RFLAGS, 2),
                 (GUEST_GDTR_BASE, GDT as u64),
-                (GUEST_GDTR_LIMIT, (tss_selector(slot) + 15) as u64),
+                (GUEST_GDTR_LIMIT, (tss_selector(thread_index) + 15) as u64),
                 (GUEST_IDTR_BASE, 0),
                 (GUEST_IDTR_LIMIT, 0),
                 (ENTRY_INTERRUPTION_INFO, 0),
@@ -419,7 +419,7 @@ mod vmcs {
             ] {
                 write(f, v)?;
             }
-            load_segments(supervisor, Some(slot))
+            load_segments(supervisor, Some(thread_index))
         }
     }
 

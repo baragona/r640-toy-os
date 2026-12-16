@@ -4,7 +4,7 @@
 // It sees only request bytes and an opaque token; the network and file service owns the TCP connection.
 use crate::shared_memory_mappings::{
     guest_memory_layout::{TOKEN_BYTES, WEB_LIMIT},
-    Link,
+    SharedMappings,
 };
 
 // Only application bytes and an opaque request token cross this boundary.
@@ -59,16 +59,16 @@ fn respond(request: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(used)
 }
 pub fn run() -> ! {
-    let mut kernel = Link::first();
+    let mut service = SharedMappings::first();
     let mut reply = [0; TOKEN_BYTES + WEB_LIMIT];
     loop {
-        if let Some((token, request)) = kernel
+        if let Some((token, request)) = service
             .receive()
             .and_then(|m| m.split_first_chunk::<TOKEN_BYTES>())
         {
             reply[..TOKEN_BYTES].copy_from_slice(token);
             if let Some(n) = respond(request, &mut reply[TOKEN_BYTES..]) {
-                while !kernel.send(&reply[..TOKEN_BYTES + n]) {
+                while !service.send(&reply[..TOKEN_BYTES + n]) {
                     core::hint::spin_loop();
                 }
             }

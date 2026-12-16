@@ -143,7 +143,7 @@ each listener vCPU. Filter on RAX = 7 (poll), then inspect RSI (nfds)
 and the signed low 32 bits of RDX (timeout in milliseconds). In 50 rounds
 across eleven vCPUs, 549 of 550 snapshots showed poll. All 549 requested
 one fd and **10 ms**. These are register observations and can repeat a
-call. Only the generation-matched mailbox samples above count replies.
+call. Only the generation-matched RPC endpoint samples above count replies.
 
 The parent's share of all syscall exits was 57.6% in A and 56.7% in B.
 Eleven listeners waking every 10 ms could account for 1,100 calls per
@@ -340,7 +340,7 @@ waits, heap futexes, or a server workload.
 
 The current probe also opens and closes 128 stream sockets per container
 after the local checks. This phase was added after the historical comparison
-above. With the one-frame lanes, nested QEMU recorded 256 socket and 256
+above. With the one-frame byte rings, nested QEMU recorded 256 socket and 256
 close exits in addition to the two final exits. Both containers returned
 zero. This checks service RPC slot reuse. It does not measure data transfer
 between connected applications.
@@ -348,7 +348,7 @@ between connected applications.
 ### Connected streams
 
 The transport and the syscall path are separate. RPC and NIC endpoints use
-the same [lane](../ipc/lane.rs) publication and acknowledgement rules as
+the same [byte ring](../ipc/byte_ring.rs) publication and acknowledgement rules as
 byte streams. A frame holds its slot until acknowledged. There is no RPC
 pipelining on one endpoint.
 
@@ -358,7 +358,7 @@ The receiver's read-ahead buffer is private to the connection owner.
 The applications still issue forwarded syscalls on both ends. Moving those
 bytes directly between shims requires granting each endpoint its own
 writable pages, binding the grant to the open description across dup and
-fork, and withdrawing access before reusing a lane. Each connection has
+fork, and withdrawing access before reusing a byte ring. Each connection has
 dedicated data pages. The services keep handshake flags on separate pages.
 
 Measure connected reads and writes separately from socket setup and close.

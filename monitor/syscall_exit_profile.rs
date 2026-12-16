@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 // only. Each vCPU owns one page for the boot, even if its process changes.
 const NUMBERS: usize = 497;
 #[repr(C, align(4096))]
-pub struct Page {
+pub struct ExitProfilePage {
     vm: AtomicU64,
     other: AtomicU64,
     helpers: [AtomicU64; 5],
@@ -16,9 +16,9 @@ pub struct Page {
     expired: AtomicU64,
     futex: [AtomicU64; 6],
 }
-const _: () = assert!(core::mem::size_of::<Page>() == 4096);
+const _: () = assert!(core::mem::size_of::<ExitProfilePage>() == 4096);
 
-impl Page {
+impl ExitProfilePage {
     pub const fn new() -> Self {
         Self {
             vm: AtomicU64::new(0),
@@ -79,12 +79,12 @@ impl Page {
 
 #[test]
 fn independent_vcpus_count_original_numbers_and_helper_exits_separately() {
-    let pages = [Page::new(), Page::new()];
+    let pages = [ExitProfilePage::new(), ExitProfilePage::new()];
     let p = &pages[0];
     p.bind(4);
     for q in [3, 0x713, 0, 4, 8, 0x23, 0x33] { p.control_register(q); }
     assert_eq!(p.cr3.load(Relaxed), 2);
-    assert_eq!(core::mem::offset_of!(Page, cr3), 56);
+    assert_eq!(core::mem::offset_of!(ExitProfilePage, cr3), 56);
     for nr in [0, 0, 496, 497, u64::MAX] { p.syscall(nr); }
     p.helper(u64::from(super::shim_local_syscalls::CLOCK_SAMPLE));
     p.helper(u64::MAX);
@@ -95,20 +95,20 @@ fn independent_vcpus_count_original_numbers_and_helper_exits_separately() {
     assert_eq!(p.helpers[0].load(Relaxed), 1);
     assert_eq!(p.helpers[4].load(Relaxed), 1);
     assert_eq!(pages[1].calls[0].load(Relaxed), 0);
-    assert_eq!(core::mem::offset_of!(Page, calls), 64);
+    assert_eq!(core::mem::offset_of!(ExitProfilePage, calls), 64);
 }
 
 #[test]
 fn futex_subcounts_do_not_increment_exit_totals() {
-    let page = Page::new();
+    let page = ExitProfilePage::new();
     for (op, timed, result) in [(128, false, 0), (9 | 384, true, 0),
         (0, false, -11i64 as u64), (129, false, 0), (10, false, 3), (2, false, 0)] {
         page.futex_result(op, timed, result);
     }
     page.futex_timeout();
     assert_eq!(page.expired.load(Relaxed), 1);
-    assert_eq!(core::mem::offset_of!(Page, expired), 505 * 8);
+    assert_eq!(core::mem::offset_of!(ExitProfilePage, expired), 505 * 8);
     assert_eq!(page.futex.each_ref().map(|v| v.load(Relaxed)), [1; 6]);
     assert_eq!(page.calls[202].load(Relaxed), 0);
-    assert_eq!(core::mem::offset_of!(Page, futex), 506 * 8);
+    assert_eq!(core::mem::offset_of!(ExitProfilePage, futex), 506 * 8);
 }

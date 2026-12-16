@@ -28,7 +28,7 @@ impl SignalStack {
         (top? & !15).checked_sub(bytes).filter(|&sp| sp >= floor)
     }
 
-    pub(super) fn configure(&mut self, ram: &Ram, input: usize, output: usize) -> u64 {
+    pub(super) fn configure(&mut self, ram: &GuestRam, input: usize, output: usize) -> u64 {
         let mut next = *self;
         if input != 0 {
             if !ram.user_range(input, 24, false) || !ram.read(input, &mut next.0) { return EFAULT; }
@@ -80,7 +80,7 @@ pub(super) struct Disposition {
     flags: u64,
 }
 impl Disposition {
-    pub(super) fn read(ram: &Ram, number: u64) -> Option<Self> {
+    pub(super) fn read(ram: &GuestRam, number: u64) -> Option<Self> {
         let base = super::super::guest_memory::SIGNAL_ACTIONS + super::super::shim_local_syscalls::action_offset(number, false)?;
         let mut record = super::super::shim_local_syscalls::SignalAction::default();
         ram.read(base, &mut record).then_some(())?;
@@ -90,7 +90,7 @@ impl Disposition {
         Some(Self { signal, flags: u64::from_le_bytes(*flags) })
     }
 
-    pub(super) fn delivery(mut self, ram: &Ram, allow_restart: bool, info: Option<SignalInfo>) -> Option<SignalDelivery> {
+    pub(super) fn delivery(mut self, ram: &GuestRam, allow_restart: bool, info: Option<SignalInfo>) -> Option<SignalDelivery> {
         const SIGINFO: u64 = 4;
         if self.flags & SIGINFO != 0 {
             self.signal.info = Some(info?);

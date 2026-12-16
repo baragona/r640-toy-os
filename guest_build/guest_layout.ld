@@ -25,7 +25,7 @@ SECTIONS {
     . = ALIGN(4096);
     .data : { *(.data .data.* .got .got.*) } :data
     .bss (NOLOAD) : { *(.bss .bss.* COMMON) } :data
-    ASSERT(. <= ipc_base, "guest private image overlaps IPC mailboxes")
+    ASSERT(. <= ipc_base, "guest private image overlaps IPC RPC endpoints")
     .ipc ipc_base (NOLOAD) : {
         KEEP(*(.ipc.rx)) KEEP(*(.ipc.tx)) KEEP(*(.ipc.request)) KEEP(*(.ipc.response)) KEEP(*(.ipc.web_request)) KEEP(*(.ipc.web_response))
     } :NONE
@@ -46,13 +46,13 @@ SECTIONS {
     .temporary_blocks blocks_base (NOLOAD) : { *(.temporary_blocks) } :blocks
     ASSERT(SIZEOF(.temporary_blocks) <= 0x20000, "temporary storage overlaps database storage")
     ASSERT(SIZEOF(.temporary_blocks) == 0 || blocks_base + SIZEOF(.temporary_blocks) <= 0x1a0000, "temporary blocks overlap grant window")
-    .kernel_files 0x1a0000 (NOLOAD) : { *(.kernel_files) } :files
-    ASSERT(SIZEOF(.kernel_files) == 0 || report_base + 4096 <= 0x1a0000, "kernel files overlap IPC")
-    ASSERT(SIZEOF(.kernel_files) <= 0x20000, "kernel files overlap grant window")
+    .service_files 0x1a0000 (NOLOAD) : { *(.service_files) } :files
+    ASSERT(SIZEOF(.service_files) == 0 || report_base + 4096 <= 0x1a0000, "service files overlap IPC")
+    ASSERT(SIZEOF(.service_files) <= 0x20000, "service files overlap grant window")
     .grant_probe 0x1c0000 (NOLOAD) : { KEEP(*(.grant_probe)) } :NONE
     .report report_base (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
     .image_index index_base : { *(.image_index) } :index
-    ASSERT(. <= 0x200000, "package index exceeds private kernel RAM")
+    ASSERT(. <= 0x200000, "package index exceeds private service RAM")
     .socket_ipc 0x200000 (NOLOAD) : {
         KEEP(*(.ipc.socket_call)) KEEP(*(.ipc.socket_return))
     } :NONE

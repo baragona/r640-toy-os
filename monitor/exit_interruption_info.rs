@@ -7,11 +7,11 @@ pub const EXCEPTION_OR_NMI: u64 = 0;
 pub const EXTERNAL: u64 = 1;
 
 #[derive(Debug, PartialEq)]
-pub enum Interrupt {
+pub enum ExitInterrupt {
     Nmi,
     External(u8),
 }
-pub fn decode(reason: u64, info: u64) -> Option<Interrupt> {
+pub fn decode(reason: u64, info: u64) -> Option<ExitInterrupt> {
     const VALID: u64 = 1 << 31;
     const TYPE: u64 = 7 << 8;
     const ERROR_CODE: u64 = 1 << 11;
@@ -20,8 +20,8 @@ pub fn decode(reason: u64, info: u64) -> Option<Interrupt> {
         return None;
     }
     match (reason, info & TYPE, info as u8) {
-        (EXCEPTION_OR_NMI, NMI, 2) => Some(Interrupt::Nmi),
-        (EXTERNAL, 0, vector) => Some(Interrupt::External(vector)),
+        (EXCEPTION_OR_NMI, NMI, 2) => Some(ExitInterrupt::Nmi),
+        (EXTERNAL, 0, vector) => Some(ExitInterrupt::External(vector)),
         _ => None,
     }
 }

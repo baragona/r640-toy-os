@@ -11,8 +11,8 @@ use core::sync::atomic::{
 
 #[path = "reply_wait.rs"]
 mod reply_wait;
-#[path = "lane.rs"]
-pub mod lane;
+#[path = "byte_ring.rs"]
+pub mod byte_ring;
 #[path = "shared_region.rs"]
 pub mod shared_region;
 #[path = "local_stream.rs"]
@@ -27,7 +27,7 @@ mod guest_layout;
 use toy_abi::guest_layout;
 pub use guest_layout::*;
 
-const _: () = assert!(core::mem::align_of::<Page>() == 4096);
+const _: () = assert!(core::mem::align_of::<RpcPage>() == 4096);
 #[path = "package_table.rs"]
 mod package_table;
 pub use package_table::{PackageSlots, PackageTable};
@@ -43,9 +43,9 @@ const PACKAGE_DESCRIPTIONS: usize = budget(option_env!("PACKAGE_DESCRIPTIONS"),
     PACKAGE_SLOTS * PROCESS_TABLES, PACKAGE_SLOTS * PROCESS_TABLES);
 const DESCRIPTIONS_PER_PAGE: usize = PACKAGE_DESCRIPTIONS.div_ceil(SOCKET_ENDPOINTS);
 const _: () = assert!(PACKAGE_DESCRIPTIONS >= PACKAGE_SLOTS);
-// One atomic slot publishes the one-based description and descriptor flag
+// One atomic word publishes the one-based description and descriptor flag
 // together. Zero is vacant. Only the service mutates flags, the monitor
-// copies the whole slot at fork and reads the description for mmap.
+// copies the whole word at fork and reads the description for mmap.
 const CLOSE_ON_EXEC: u16 = 1 << 15;
 const _: () = assert!(PACKAGE_DESCRIPTIONS < CLOSE_ON_EXEC as usize);
 // Each live handle or queued descriptor owns one reference. A service
@@ -74,29 +74,29 @@ mod process_state {
     use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
     #[repr(transparent)]
-    pub struct Published<T>(T);
-    impl<T> Published<T> {
+    pub struct PublishedValue<T>(T);
+    impl<T> PublishedValue<T> {
         pub(super) const fn new(value: T) -> Self { Self(value) }
     }
     #[cfg(not(target_os = "none"))]
-    impl<T> core::ops::Deref for Published<T> {
+    impl<T> core::ops::Deref for PublishedValue<T> {
         type Target = T;
         fn deref(&self) -> &T { &self.0 }
     }
     #[cfg(target_os = "none")]
-    impl Published<AtomicU8> {
+    impl PublishedValue<AtomicU8> {
         pub fn load(&self, order: Ordering) -> u8 { self.0.load(order) }
     }
     #[cfg(target_os = "none")]
-    impl Published<AtomicU32> {
+    impl PublishedValue<AtomicU32> {
         pub fn load(&self, order: Ordering) -> u32 { self.0.load(order) }
     }
 }
-use process_state::Published;
+use process_state::PublishedValue;
 
 // File mappings use the first pages of a mounted tmpfs. Only the monitor
 // updates reference counts. Spread them over the existing control pages.
-// Allow up to 32 MiB per window. The Page layout below and the monitor's
+// Allow up to 32 MiB per window. The RpcPage layout below and the monitor's
 // frame index checks still constrain which budgets can be combined.
 const MAX_SHARED_PAGES: usize = (32 << 20) / 4096;
 pub const SHARED_PAGES: usize = budget(option_env!("SHARED_MEMORY_PAGES"), 8, MAX_SHARED_PAGES);
@@ -109,7 +109,7 @@ pub const PRIVATE_SNAPSHOT: u64 = 1 << 32;
 const PATH_BYTES: usize = 256;
 const FILE_REFS: usize = FILE_PAGES.div_ceil(SOCKET_ENDPOINTS);
 #[repr(C, align(4096))]
-pub struct Page {
+pub struct RpcPage {
     published: AtomicU32,
     acknowledged: AtomicU32,
     interrupted: AtomicU64, // valid bit and generation of one interrupted blocking read
@@ -119,23 +119,23 @@ pub struct Page {
     pub writer_closed: AtomicU8,
     pub waiting_for_reply: AtomicU8,
     // Only the monitor writes these fields on the socket call page.
-    pub file_table: Published<AtomicU8>,
-    pub inherited_pid: AtomicU32, // reply page: file descriptors installed by the kernel
-    pub worker_program: Published<AtomicU32>, // one-based executable grant, zero before exec
-    pub service_generation: Published<AtomicU32>, // primary call page: new supervised prefork process
-    pub exited_generation: Published<AtomicU32>, // primary call page: release this process's file table after fork inheritance
-    pub fork_generation: Published<AtomicU32>, // published before parent or child returns to userspace
-    pub vfork_generation: Published<AtomicU32>, // child borrowing this process address space, including its exec phase
+    pub file_table: PublishedValue<AtomicU8>,
+    pub inherited_pid: AtomicU32, // reply page: file descriptors installed by the service
+    pub worker_program: PublishedValue<AtomicU32>, // one-based executable grant, zero before exec
+    pub service_generation: PublishedValue<AtomicU32>, // primary call page: new supervised prefork process
+    pub exited_generation: PublishedValue<AtomicU32>, // primary call page: release this process's file table after fork inheritance
+    pub fork_generation: PublishedValue<AtomicU32>, // published before parent or child returns to userspace
+    pub vfork_generation: PublishedValue<AtomicU32>, // child borrowing this process address space, including its exec phase
     packages: PackageShard,
-    pub fork_parent_table: Published<AtomicU8>,
+    pub fork_parent_table: PublishedValue<AtomicU8>,
     // Length-prefixed working directory on worker replies.
     working_directory: [AtomicU8; PATH_BYTES],
     pub mapped_files: [AtomicU16; FILE_REFS],
     pub realtime_ms: AtomicU64, // Service wall clock, published on endpoint zero.
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
 }
-const _: () = assert!(core::mem::size_of::<Page>() == 4096);
-impl Page {
+const _: () = assert!(core::mem::size_of::<RpcPage>() == 4096);
+impl RpcPage {
     // The service publishes the worker cwd before acknowledging inheritance
     // or a directory change. Workers run a single thread during exec.
     pub fn publish_exec_cwd(&self, path: &[u8]) {
@@ -166,14 +166,14 @@ impl Page {
             canary: AtomicU8::new(0),
             writer_closed: AtomicU8::new(0),
             waiting_for_reply: AtomicU8::new(0),
-            file_table: Published::new(AtomicU8::new(u8::MAX)),
+            file_table: PublishedValue::new(AtomicU8::new(u8::MAX)),
             inherited_pid: AtomicU32::new(0),
-            worker_program: Published::new(AtomicU32::new(0)),
-            fork_parent_table: Published::new(AtomicU8::new(0)),
-            service_generation: Published::new(AtomicU32::new(0)),
-            exited_generation: Published::new(AtomicU32::new(0)),
-            fork_generation: Published::new(AtomicU32::new(0)),
-            vfork_generation: Published::new(AtomicU32::new(0)),
+            worker_program: PublishedValue::new(AtomicU32::new(0)),
+            fork_parent_table: PublishedValue::new(AtomicU8::new(0)),
+            service_generation: PublishedValue::new(AtomicU32::new(0)),
+            exited_generation: PublishedValue::new(AtomicU32::new(0)),
+            fork_generation: PublishedValue::new(AtomicU32::new(0)),
+            vfork_generation: PublishedValue::new(AtomicU32::new(0)),
             packages: PackageShard::new(),
             realtime_ms: AtomicU64::new(0),
             monotonic_ms: AtomicU64::new(0),
@@ -182,7 +182,7 @@ impl Page {
 }
 #[test]
 fn worker_reply_replaces_the_entire_working_directory() {
-    let page = Page::empty();
+    let page = RpcPage::empty();
     let mut out = [0; 255];
     for path in [b"/first/child".as_slice(), b"/", &[b'x'; 255]] {
         page.publish_exec_cwd(path);
@@ -194,7 +194,7 @@ fn worker_reply_replaces_the_entire_working_directory() {
 
 #[path = "rpc_endpoint.rs"]
 mod rpc_endpoint;
-pub use rpc_endpoint::{Endpoint, Received};
+pub use rpc_endpoint::{RpcEndpoint, ReceiveResult};
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,52 +215,52 @@ mod tests {
     #[test]
     fn an_early_reply_prevents_parking_and_a_late_reply_requests_a_bell() {
         for early in [true, false] {
-            let (call, reply) = (Page::empty(), Page::empty());
-            let client = Endpoint { outbound: Direction::SocketCall, own: &call, peer: &reply };
-            let kernel = Endpoint { outbound: Direction::SocketReturn, own: &reply, peer: &call };
+            let (call, reply) = (RpcPage::empty(), RpcPage::empty());
+            let client = RpcEndpoint { outbound: RpcDirection::SocketCall, own: &call, peer: &reply };
+            let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: &reply, peer: &call };
             if early {
-                assert!(kernel.send(&[0;8]));
-                assert!(!kernel.peer_armed());
+                assert!(service.send(&[0;8]));
+                assert!(!service.peer_armed());
                 assert!(!client.arm_for_reply());
-                assert!(!kernel.peer_armed());
+                assert!(!service.peer_armed());
             } else {
                 assert!(client.arm_for_reply());
-                assert!(kernel.send(&[0;8]));
-                assert!(kernel.peer_armed());
+                assert!(service.send(&[0;8]));
+                assert!(service.peer_armed());
             }
-            assert_eq!(client.receive(&mut [0;8]), Received::Message(8));
+            assert_eq!(client.receive(&mut [0;8]), ReceiveResult::Message(8));
         }
     }
     #[test]
     fn receiver_bounds_untrusted_lengths_and_handles_counter_wrap() {
-        let (own, peer) = (Page::empty(), Page::empty());
-        let endpoint = Endpoint {
-            outbound: Direction::Request,
+        let (own, peer) = (RpcPage::empty(), RpcPage::empty());
+        let endpoint = RpcEndpoint {
+            outbound: RpcDirection::Request,
             own: &own,
             peer: &peer,
         };
         let mut dst = [9; 12];
         peer.length.store(u32::MAX, Relaxed);
         peer.published.store(1, Release);
-        assert_eq!(endpoint.receive(&mut dst), Received::Invalid);
+        assert_eq!(endpoint.receive(&mut dst), ReceiveResult::Invalid);
         assert_eq!(dst, [9; 12]);
-        assert_eq!(endpoint.receive(&mut dst), Received::Empty);
+        assert_eq!(endpoint.receive(&mut dst), ReceiveResult::Empty);
         peer.length.store(12, Relaxed);
         peer.published.store(u32::MAX, Release);
-        assert_eq!(endpoint.receive(&mut dst), Received::Invalid);
+        assert_eq!(endpoint.receive(&mut dst), ReceiveResult::Invalid);
         peer.published.store(0, Release);
-        assert_eq!(endpoint.receive(&mut dst), Received::Message(12));
+        assert_eq!(endpoint.receive(&mut dst), ReceiveResult::Message(12));
         assert_eq!(dst, [0; 12]);
     }
     #[test]
     fn each_direction_enforces_its_wire_size() {
         for (dir, lo, hi) in [
-            (Direction::Request, 14, 14),
-            (Direction::Response, 12, 12),
-            (Direction::Tx, 14, 2048),
-            (Direction::Rx, 20, 2054),
-            (Direction::SocketCall, 32, 32 + super::SOCKET_PAYLOAD),
-            (Direction::SocketReturn, 8, 8 + super::SOCKET_PAYLOAD),
+            (RpcDirection::Request, 14, 14),
+            (RpcDirection::Response, 12, 12),
+            (RpcDirection::Tx, 14, 2048),
+            (RpcDirection::Rx, 20, 2054),
+            (RpcDirection::SocketCall, 32, 32 + super::SOCKET_PAYLOAD),
+            (RpcDirection::SocketReturn, 8, 8 + super::SOCKET_PAYLOAD),
         ] {
             for size in 0..=2055 {
                 assert_eq!(dir.permits(size), (lo..=hi).contains(&size));
@@ -271,50 +271,50 @@ mod tests {
 
 #[test]
 fn both_socket_directions_use_the_monitor_published_call_page() {
-    let call = Page::empty();
-    let reply = Page::empty();
-    let client = Endpoint { own: &call, peer: &reply, outbound: Direction::SocketCall };
-    let service = Endpoint { own: &reply, peer: &call, outbound: Direction::SocketReturn };
+    let call = RpcPage::empty();
+    let reply = RpcPage::empty();
+    let client = RpcEndpoint { own: &call, peer: &reply, outbound: RpcDirection::SocketCall };
+    let service = RpcEndpoint { own: &reply, peer: &call, outbound: RpcDirection::SocketReturn };
     assert!(core::ptr::eq(client.socket_control(), &call));
     assert!(core::ptr::eq(service.socket_control(), &call));
 }
 
 
 #[test]
-fn reply_binding_rejects_another_process_mailbox_in_the_same_bank() {
-    let roles = [Role::Linux, Role::Shell];
-    assert!(Role::Linux.accepts_reply(0, 0, &roles));
-    assert!(!Role::Linux.accepts_reply(1, 0, &roles));
-    let shell = Role::Shell.primary_socket_slot().unwrap();
-    assert!(!Role::Linux.accepts_reply(shell, shell, &roles));
-    assert!(!Role::Shell.accepts_reply(0, 0, &roles));
-    assert!(Role::Shell.accepts_reply(shell, 0, &roles));
+fn reply_binding_rejects_another_process_endpoint_index_in_the_same_bank() {
+    let roles = [VmRole::Linux, VmRole::Shell];
+    assert!(VmRole::Linux.accepts_reply(0, 0, &roles));
+    assert!(!VmRole::Linux.accepts_reply(1, 0, &roles));
+    let shell = VmRole::Shell.application_endpoint_index().unwrap();
+    assert!(!VmRole::Linux.accepts_reply(shell, shell, &roles));
+    assert!(!VmRole::Shell.accepts_reply(0, 0, &roles));
+    assert!(VmRole::Shell.accepts_reply(shell, 0, &roles));
 }
 
 #[test]
-fn leased_peer_mailboxes_exclude_all_process_leaders() {
+fn leased_peer_endpoint_bank_exclude_all_process_leaders() {
     if !PEER_FORK { return; }
     assert!(THREAD_POOL_ENDPOINTS.iter().copied().eq(1..=THREAD_POOL_LIMIT));
-    for leader in core::iter::once(0).chain((0..BANK_WORKERS).map(worker_mailbox)) {
+    for leader in core::iter::once(0).chain((0..BANK_WORKERS).map(worker_endpoint_index)) {
         assert!(!THREAD_POOL_ENDPOINTS.contains(&leader));
     }
-    for slot in 1..=THREAD_POOL_LIMIT {
-        assert!(slot < PEER_THREAD_SLOTS);
-        assert!(!Role::PeerProcess.accepts_reply(slot, 0, &[]));
+    for endpoint_index in 1..=THREAD_POOL_LIMIT {
+        assert!(endpoint_index < PEER_THREAD_SLOTS);
+        assert!(!VmRole::PeerProcess.accepts_reply(endpoint_index, 0, &[]));
     }
 }
 
 #[test]
-fn primary_threads_never_receive_exec_replies() {
+fn application_threads_never_receive_exec_replies() {
     if !CONTAINER_PROCESS { return; }
-    let roles = [Role::Linux, Role::ExecChild];
+    let roles = [VmRole::Linux, VmRole::ExecChild];
     let mut used = [false; PRIMARY_ENDPOINTS];
-    used[exec_thread_mailbox(0)] = true;
-    for lane in 0..primary_socket_capacity(&roles) {
-        let mailbox = primary_thread_mailbox(lane);
-        assert!(!used[mailbox]);
-        used[mailbox] = true;
-        assert!(Role::Linux.accepts_reply(mailbox, lane, &roles));
-        assert!(!Role::Linux.accepts_reply(exec_thread_mailbox(0), lane, &roles));
+    used[exec_thread_endpoint_index(0)] = true;
+    for vcpu_index in 0..application_endpoint_capacity(&roles) {
+        let endpoint_index = application_thread_endpoint_index(vcpu_index);
+        assert!(!used[endpoint_index]);
+        used[endpoint_index] = true;
+        assert!(VmRole::Linux.accepts_reply(endpoint_index, vcpu_index, &roles));
+        assert!(!VmRole::Linux.accepts_reply(exec_thread_endpoint_index(0), vcpu_index, &roles));
     }
 }

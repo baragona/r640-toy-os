@@ -9,7 +9,7 @@ fn description(handle: u16) -> Option<usize> {
 }
 
 #[derive(Clone, Copy)]
-pub struct PackageSlots<'a>(&'a [Page]);
+pub struct PackageSlots<'a>(&'a [RpcPage]);
 
 #[derive(Clone, Copy)]
 pub struct PackageTable<'a> {
@@ -17,11 +17,11 @@ pub struct PackageTable<'a> {
     handles: &'a [AtomicU32; PACKAGE_HANDLES],
 }
 impl<'a> PackageSlots<'a> {
-    pub fn replies(pages: &'a [Page]) -> Self { Self(pages) }
+    pub fn replies(pages: &'a [RpcPage]) -> Self { Self(pages) }
 
     #[cfg(test)]
-    pub fn test_pages() -> Vec<Page> {
-        (0..SOCKET_ENDPOINTS).map(|_| Page::empty()).collect()
+    pub fn test_pages() -> Vec<RpcPage> {
+        (0..SOCKET_ENDPOINTS).map(|_| RpcPage::empty()).collect()
     }
 
     pub fn table(self, process: usize) -> Option<PackageTable<'a>> {
@@ -33,8 +33,8 @@ impl<'a> PackageSlots<'a> {
     fn entry(self, index: usize) -> Option<(&'a AtomicU64, &'a AtomicU16)> {
         if index >= PACKAGE_DESCRIPTIONS { return None; }
         let shard = &self.0.get(index / DESCRIPTIONS_PER_PAGE)?.packages;
-        let slot = index % DESCRIPTIONS_PER_PAGE;
-        Some((&shard.descriptions[slot], &shard.references[slot]))
+        let description_index = index % DESCRIPTIONS_PER_PAGE;
+        Some((&shard.descriptions[description_index], &shard.references[description_index]))
     }
     /// Called with the single-threaded parent stopped and the child unpublished.
     pub fn inherit(&self, parent: usize, child: usize) -> Option<()> {
@@ -60,13 +60,13 @@ impl PackageTable<'_> {
             usize::try_from(fd.checked_sub(PACKAGE_FD)?).ok()?
         };
         if fd == 0 || index < PACKAGE_SLOTS {
-            let slot = &self.handles[index];
-            let word = slot.load(Acquire);
-            return (word >> 16 == 0).then_some((slot, word));
+            let handle_word = &self.handles[index];
+            let word = handle_word.load(Acquire);
+            return (word >> 16 == 0).then_some((handle_word, word));
         }
-        self.handles[..PACKAGE_SLOTS].iter().find_map(|slot| {
-            let word = slot.load(Acquire);
-            (u64::from(word >> 16) == fd).then_some((slot, word))
+        self.handles[..PACKAGE_SLOTS].iter().find_map(|handle_word| {
+            let word = handle_word.load(Acquire);
+            (u64::from(word >> 16) == fd).then_some((handle_word, word))
         })
     }
     pub fn descriptor_numbers(&self) -> [u64; PACKAGE_SLOTS] {
@@ -78,8 +78,8 @@ impl PackageTable<'_> {
     pub fn duplicate_high(&self, source: u64, target: u64, cloexec: bool) -> Option<i64> {
         if target < PACKAGE_FD + PACKAGE_SLOTS as u64 || target > u16::MAX as u64 { return None; }
         let id = self.hold_package(source)?;
-        let dest = self.handle(target).map(|(slot, _)| slot)
-            .or_else(|| self.handles[..PACKAGE_SLOTS].iter().find(|slot| slot.load(Acquire) == 0));
+        let dest = self.handle(target).map(|(handle_word, _)| handle_word)
+            .or_else(|| self.handles[..PACKAGE_SLOTS].iter().find(|handle_word| handle_word.load(Acquire) == 0));
         let Some(dest) = dest else { self.drop_package(id); return Some(-24); };
         let word = ((target as u32) << 16) | u32::from(id | if cloexec { CLOSE_ON_EXEC } else { 0 });
         let old = dest.swap(word, core::sync::atomic::Ordering::AcqRel);
@@ -95,9 +95,9 @@ impl PackageTable<'_> {
     }
     pub fn install_package(&self, id: u16, cloexec: bool) -> Option<u64> {
         let handle = id | if cloexec { CLOSE_ON_EXEC } else { 0 };
-        let slot = self.handles[..PACKAGE_SLOTS].iter().position(|s|
+        let handle_index = self.handles[..PACKAGE_SLOTS].iter().position(|s|
             s.compare_exchange(0, u32::from(handle), Release, Relaxed).is_ok())?;
-        Some(PACKAGE_FD + slot as u64)
+        Some(PACKAGE_FD + handle_index as u64)
     }
     pub fn drop_package(&self, id: u16) {
         if let Some((_, refs)) = description(id).and_then(|i| self.pool.entry(i)) {
@@ -114,7 +114,7 @@ impl PackageTable<'_> {
     pub fn close_all(&self) {
         for handle in self.handles { self.release(handle); }
     }
-    fn slot(&self, fd: u64) -> Option<&AtomicU64> {
+    fn description_word(&self, fd: u64) -> Option<&AtomicU64> {
         Some(self.pool.entry(description(self.handle(fd)?.1 as u16)?)?.0)
     }
     pub fn cloexec(&self, fd: u64) -> Option<bool> {
@@ -122,10 +122,10 @@ impl PackageTable<'_> {
         description(handle).map(|_| handle & CLOSE_ON_EXEC != 0)
     }
     pub fn set_cloexec(&self, fd: u64, enabled: bool) -> Option<()> {
-        let (slot, old) = self.handle(fd)?;
+        let (handle_word, old) = self.handle(fd)?;
         description(old as u16)?;
         let new = (old & !u32::from(CLOSE_ON_EXEC)) | if enabled { u32::from(CLOSE_ON_EXEC) } else { 0 };
-        slot.compare_exchange(old, new, Release, Relaxed).ok().map(|_| ())
+        handle_word.compare_exchange(old, new, Release, Relaxed).ok().map(|_| ())
     }
     pub fn open(&self, index: u64, cloexec: bool) -> Option<u64> {
         let tag = u64::from(u32::try_from(index.checked_add(1)?).ok()?) << 32;
@@ -140,17 +140,17 @@ impl PackageTable<'_> {
         fd
     }
     pub fn close(&self, fd: u64) -> bool {
-        let Some((slot, _)) = self.handle(fd) else { return false; };
-        self.release(slot)
+        let Some((handle_word, _)) = self.handle(fd) else { return false; };
+        self.release(handle_word)
     }
-    fn release(&self, slot: &AtomicU32) -> bool {
-        let Some(id) = description(slot.swap(0, core::sync::atomic::Ordering::AcqRel) as u16) else { return false; };
+    fn release(&self, handle_word: &AtomicU32) -> bool {
+        let Some(id) = description(handle_word.swap(0, core::sync::atomic::Ordering::AcqRel) as u16) else { return false; };
         let Some((_, refs)) = self.pool.entry(id) else { return false; };
         refs.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
         true
     }
     pub fn lookup(&self, fd: u64) -> Option<(usize, u32)> {
-        let word = self.slot(fd)?.load(Acquire);
+        let word = self.description_word(fd)?.load(Acquire);
         Some((((word >> 32).checked_sub(1)?) as usize, word as u32))
     }
     pub fn advance(&self, fd: u64, index: usize, pos: u32, count: usize) -> Option<()> {
@@ -159,7 +159,7 @@ impl PackageTable<'_> {
     }
     pub fn reposition(&self, fd: u64, index: usize, pos: u32, end: u32) -> Option<()> {
         let tag = u64::from(u32::try_from(index.checked_add(1)?).ok()?) << 32;
-        self.slot(fd)?.compare_exchange(tag | u64::from(pos), tag | u64::from(end),
+        self.description_word(fd)?.compare_exchange(tag | u64::from(pos), tag | u64::from(end),
             core::sync::atomic::Ordering::AcqRel, Relaxed).ok()?;
         Some(())
     }

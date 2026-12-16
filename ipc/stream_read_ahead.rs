@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-// Private per-socket read-ahead buffer that drains stream lanes so a blocked
-// peer can finish a full RPC write; plus tests for multi-lane writers.
-use super::{SOCKET_PAYLOAD, local_stream::{Stream, StreamError}};
+// Private per-socket read-ahead buffer that drains stream connections so a blocked
+// peer can finish a full RPC write; plus tests for multi-connection writers.
+use super::{SOCKET_PAYLOAD, local_stream::{LocalStream, StreamError}};
 
 // Each socket owns this storage privately. A blocked writer can make room
-// for one full peer RPC, even when the shared lane holds only a fraction
+// for one full peer RPC, even when the shared connection holds only a fraction
 // of it. Preserve the prefix across retries until the application reads.
 pub struct ReadAhead {
     bytes: [u8; SOCKET_PAYLOAD],
@@ -15,22 +15,22 @@ pub struct ReadAhead {
 impl ReadAhead {
     pub const fn new() -> Self { Self { bytes: [0; SOCKET_PAYLOAD], len: 0 } }
     // The peer may still be blocked after our last write completes. Move
-    // full lanes into the socket buffer even when the owner is off CPU.
-    pub fn refill(&mut self, stream: &Stream<'_>) -> bool {
+    // full connections into the socket buffer even when the owner is off CPU.
+    pub fn refill(&mut self, stream: &LocalStream<'_>) -> bool {
         if self.len == self.bytes.len() || !stream.incoming_full() { return false; }
         let Ok(n) = stream.read(&mut self.bytes[self.len..], false) else { return false; };
         self.len += n;
         n != 0
     }
 
-    pub fn readiness(&self, stream: &Stream<'_>) -> u32 {
+    pub fn readiness(&self, stream: &LocalStream<'_>) -> u32 {
         stream.readiness() | u32::from(self.len != 0)
     }
 
     pub fn clear(&mut self) {
         self.len = 0;
     }
-    pub fn read(&mut self, stream: &Stream<'_>, dst: &mut [u8], peek: bool) -> Result<usize, StreamError> {
+    pub fn read(&mut self, stream: &LocalStream<'_>, dst: &mut [u8], peek: bool) -> Result<usize, StreamError> {
         if self.len == 0 { return stream.read(dst, peek); }
         if stream.revoked() {
             self.clear();
@@ -47,11 +47,11 @@ impl ReadAhead {
 }
 
 #[test]
-fn concurrent_writers_can_finish_records_on_every_lane() {
-    use super::local_stream::{Endpoints as Page, Lane};
-    for lane in Lane::all() {
-        let (a, b) = (Page::empty(), Page::empty());
-        let (x, y) = (Stream::on(&a,&b,lane), Stream::on(&b,&a,lane));
+fn concurrent_writers_can_finish_records_on_every_connection_index() {
+    use super::local_stream::{StreamEndpoints as RpcPage, ConnectionIndex};
+    for connection_index in ConnectionIndex::all() {
+        let (a, b) = (RpcPage::empty(), RpcPage::empty());
+        let (x, y) = (LocalStream::on(&a,&b,connection_index), LocalStream::on(&b,&a,connection_index));
         y.set_listening(true);
         x.connect().unwrap();
         assert!(y.accept());
@@ -76,11 +76,11 @@ fn concurrent_writers_can_finish_records_on_every_lane() {
 
 #[test]
 fn region_close_discards_pending_bytes_before_reuse() {
-    use super::{local_stream::Endpoints as Page, shared_region::Control};
-    let (a, b) = (Page::empty(), Page::empty());
-    let control = Control::pair();
-    let x = Stream::new(&a, &b).with_control(&control);
-    let y = Stream::new(&b, &a).with_control(&control);
+    use super::{local_stream::StreamEndpoints as RpcPage, shared_region::RegionControl};
+    let (a, b) = (RpcPage::empty(), RpcPage::empty());
+    let control = RegionControl::pair();
+    let x = LocalStream::new(&a, &b).with_control(&control);
+    let y = LocalStream::new(&b, &a).with_control(&control);
     y.set_listening(true);
     x.connect().unwrap();
     assert!(y.accept());
@@ -99,11 +99,11 @@ fn region_close_discards_pending_bytes_before_reuse() {
 
 #[test]
 fn simultaneous_full_rpc_writes_finish_before_either_application_reads() {
-    use super::local_stream::{Endpoints as Page, Lane};
-    for lane in Lane::all() {
-        let (a, b) = (Page::empty(), Page::empty());
-        let x = Stream::on(&a, &b, lane);
-        let y = Stream::on(&b, &a, lane);
+    use super::local_stream::{StreamEndpoints as RpcPage, ConnectionIndex};
+    for connection_index in ConnectionIndex::all() {
+        let (a, b) = (RpcPage::empty(), RpcPage::empty());
+        let x = LocalStream::on(&a, &b, connection_index);
+        let y = LocalStream::on(&b, &a, connection_index);
         y.set_listening(true);
         x.connect().unwrap();
         assert!(y.accept());

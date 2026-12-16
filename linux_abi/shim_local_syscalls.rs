@@ -53,7 +53,7 @@ pub const VDSO: usize = SHIM_ENTRY + 6 * 4096;
 // Keep a fixed prefix. The monitor places additional guarded trap stacks
 // outside it, independently of the process's thread budget.
 pub const SIGNAL_ACTIONS: usize = SHIM_ENTRY + 17 * 4096;
-pub type Dispositions = [SignalAction; SIGNAL_COUNT];
+pub type SignalDispositions = [SignalAction; SIGNAL_COUNT];
 pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {
     if installing && matches!(signal, 9 | 19) { return None; }
     let index = usize::try_from(signal.checked_sub(1)?).ok()?;
@@ -449,7 +449,7 @@ use toy_abi::unprivileged_identity;
 pub use unprivileged_identity::USER_ID;
 #[cfg(test)]
 fn handles_syscall(nr: u64) -> bool {
-    syscall_table::route(nr) == syscall_table::Route::Shim
+    syscall_table::route(nr) == syscall_table::SyscallRoute::Shim
 }
 
 pub fn process_identity(arg: u64, effective: u32, saved: u32, nr: u64, thread: &mut ThreadContext) -> i64 {
@@ -585,7 +585,7 @@ fn signed_timeouts_round_up_and_saturate() {
     }
 }
 
-// The caller serializes the disposition table. Snapshot the input before
+// The caller serializes the disposition table. RegionSnapshot the input before
 // overwriting an aliased output, and commit only after both copies succeed.
 pub fn exchange_action(input: usize, output: usize, offset: usize,
     read: impl FnOnce(usize, &mut [u8]) -> bool,
@@ -594,20 +594,20 @@ pub fn exchange_action(input: usize, output: usize, offset: usize,
     store: impl FnOnce(usize, &SignalAction) -> bool,
 ) -> Option<()> {
     let mut old = SignalAction::default();
-    if offset % old.len() != 0 || offset >= size_of::<Dispositions>() { return None; }
-    let slot = SIGNAL_ACTIONS + offset;
-    if output != 0 && !load(slot, &mut old) { return None; }
+    if offset % old.len() != 0 || offset >= size_of::<SignalDispositions>() { return None; }
+    let action_address = SIGNAL_ACTIONS + offset;
+    if output != 0 && !load(action_address, &mut old) { return None; }
     let new = exchange_user(input, output, old, read, write)?;
-    (input == 0 || store(slot, &new)).then_some(())
+    (input == 0 || store(action_address, &new)).then_some(())
 }
 
 #[test]
 fn signal_exchange_rejects_invalid_slots_and_never_commits_on_copy_fault() {
-    for offset in (0..=size_of::<Dispositions>()).chain([usize::MAX]) {
-        let valid = offset < size_of::<Dispositions>() && offset % size_of::<SignalAction>() == 0;
+    for offset in (0..=size_of::<SignalDispositions>()).chain([usize::MAX]) {
+        let valid = offset < size_of::<SignalDispositions>() && offset % size_of::<SignalAction>() == 0;
         let mut loaded = false;
         assert_eq!(exchange_action(1, 2, offset, |_, _| true, |_, _| false,
-            |slot, _| { assert_eq!(slot, SIGNAL_ACTIONS + offset); loaded = true; true },
+            |action_address, _| { assert_eq!(action_address, SIGNAL_ACTIONS + offset); loaded = true; true },
             |_, _| panic!()), None);
         assert_eq!(loaded, valid);
     }
@@ -650,7 +650,7 @@ pub fn read_time_pair(ptr: usize, copy: impl FnOnce(usize, &mut [u8]) -> Result<
 pub fn futex_request([addr, flags, value, timeout, _, mask]: [u64; 6],
     readable: impl FnOnce(usize, usize) -> bool,
     copy: impl Fn(usize, &mut [u8]) -> Result<(), i32>,
-    millis: impl FnOnce(u64) -> Option<u64>) -> Option<Result<Futex, i64>> {
+    millis: impl FnOnce(u64) -> Option<u64>) -> Option<Result<FutexRequest, i64>> {
     let addr = addr as usize;
     if addr % 4 != 0 || !readable(addr, 4) { return Some(Err(-14)); }
     let word = || {
@@ -674,7 +674,7 @@ fn futex_copy_faults_never_register_a_wait() {
         }, |_| panic!()), Some(Err(-14)));
     }
     assert_eq!(futex_request([4096, 129, 1, 8192, 0, 0], |_, _| true,
-        |_, _| panic!(), |_| panic!()), Some(Ok(Futex::Wake { count: 1, bits: u32::MAX })));
+        |_, _| panic!(), |_| panic!()), Some(Ok(FutexRequest::Wake { count: 1, bits: u32::MAX })));
 }
 
 #[path = "futex_queue.rs"]
@@ -683,7 +683,7 @@ pub mod futex_queue;
 // Decode while the caller holds the wait queue lock. Never touch a timeout
 // for a wake, or for a wait whose expected value already mismatches.
 #[derive(Debug, PartialEq)]
-pub enum Futex {
+pub enum FutexRequest {
     Wake { count: u32, bits: u32 },
     Wait { bits: u32, deadline: Option<(u64, u64)> },
 }
@@ -698,12 +698,12 @@ pub fn futex_wake(flags: u64) -> bool { matches!(futex_op(flags), 1 | 10) }
 
 pub fn futex(flags: u64, value: u32, mask: u32, word: impl FnOnce() -> Option<u32>,
     timeout: impl FnOnce() -> Result<Option<(u64, u64)>, i64>,
-    millis: impl FnOnce(u64) -> Option<u64>) -> Option<Result<Futex, i64>> {
+    millis: impl FnOnce(u64) -> Option<u64>) -> Option<Result<FutexRequest, i64>> {
     let op = futex_op(flags);
     let bits = if matches!(op, 9 | 10) { mask } else { u32::MAX };
     if bits == 0 { return Some(Err(-22)); }
     match op {
-        _ if futex_wake(flags) => Some(Ok(Futex::Wake { count: value, bits })),
+        _ if futex_wake(flags) => Some(Ok(FutexRequest::Wake { count: value, bits })),
         0 | 9 => {
             let Some(actual) = word() else { return Some(Err(-14)); };
             if actual != value { return Some(Err(-11)); }
@@ -721,7 +721,7 @@ pub fn futex(flags: u64, value: u32, mask: u32, word: impl FnOnce() -> Option<u3
                     Some((clock, deadline))
                 }
             };
-            Some(Ok(Futex::Wait { bits, deadline }))
+            Some(Ok(FutexRequest::Wait { bits, deadline }))
         }
         _ => Some(Err(-38)),
     }
@@ -730,14 +730,14 @@ pub fn futex(flags: u64, value: u32, mask: u32, word: impl FnOnce() -> Option<u3
 #[test]
 fn futex_reads_only_required_arguments_and_samples_relative_time_once() {
     assert_eq!(futex(129, 2, 0, || panic!(), || panic!(), |_| panic!()),
-        Some(Ok(Futex::Wake { count: 2, bits: u32::MAX })));
+        Some(Ok(FutexRequest::Wake { count: 2, bits: u32::MAX })));
     assert_eq!(futex(9, 0, 0, || panic!(), || panic!(), |_| panic!()), Some(Err(-22)));
     assert_eq!(futex(0, 1, 0, || Some(2), || panic!(), |_| panic!()), Some(Err(-11)));
     let time = || Ok(Some((1, 0)));
     assert_eq!(futex(9 | 256, 1, 7, || Some(1), time, |clock| { assert_eq!(clock, 0); Some(999) }),
-        Some(Ok(Futex::Wait { bits: 7, deadline: Some((0, 1000)) })));
+        Some(Ok(FutexRequest::Wait { bits: 7, deadline: Some((0, 1000)) })));
     assert_eq!(futex(128, 1, 0, || Some(1), time, |_| Some(50)),
-        Some(Ok(Futex::Wait { bits: u32::MAX, deadline: Some((1, 1050)) })));
+        Some(Ok(FutexRequest::Wait { bits: u32::MAX, deadline: Some((1, 1050)) })));
     assert_eq!(futex(0, 1, 0, || Some(1), time, |_| None), None);
 }
 
@@ -780,7 +780,7 @@ fn poll_deadlines_preserve_infinite_immediate_and_saturated_waits() {
 }
 
 // One byte per bucket after the session leader in supervisor-only RAM.
-pub const FUTEX_HINTS: usize = SIGNAL_ACTIONS + size_of::<Dispositions>() + 8;
+pub const FUTEX_HINTS: usize = SIGNAL_ACTIONS + size_of::<SignalDispositions>() + 8;
 const _: () = assert!(FUTEX_HINTS + futex_queue::BUCKETS <= SIGNAL_ACTIONS + 4096);
 
 // This low ELF window never includes supervisor stacks, IPC or MMIO.

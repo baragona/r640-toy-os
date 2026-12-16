@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Typed constructors for EPT leaves and guest PTEs; the only code allowed to put a host physical address into a mapping.
 // Only these constructors can produce the address part of a leaf.
-use super::{Direction, Ram, Role, PAGE, WB};
+use super::{RpcDirection, GuestRam, VmRole, PAGE, WB};
 
 #[derive(Clone, Copy)]
 pub(super) enum Perms {
@@ -13,7 +13,7 @@ pub(super) enum Perms {
 #[derive(Clone, Copy)]
 pub(super) struct OwnedPage(u64);
 impl OwnedPage {
-    pub fn ram(ram: &Ram, page: usize) -> Option<Self> {
+    pub fn ram(ram: &GuestRam, page: usize) -> Option<Self> {
         if page % PAGE != 0 {
             return None;
         }
@@ -21,7 +21,7 @@ impl OwnedPage {
     }
     // The private heap is one contiguous bank. Keep the bank pinned while
     // installing its leaves, and derive every frame from the checked slice.
-    pub fn visit_heap(ram: &Ram, start: usize, end: usize,
+    pub fn visit_heap(ram: &GuestRam, start: usize, end: usize,
         mut install: impl FnMut(usize, Self) -> Option<()>) -> Option<()> {
         if start < super::HIGH_BASE || start % PAGE != 0 || end % PAGE != 0
             || start >= end || end > ram.heap_end() { return None; }
@@ -32,7 +32,7 @@ impl OwnedPage {
             Some(())
         })?
     }
-    pub fn jit(ram: &Ram, index: usize) -> Option<Self> {
+    pub fn jit(ram: &GuestRam, index: usize) -> Option<Self> {
         Some(Self(ram.high()?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64))
     }
     pub(super) fn shared_data(frame: &super::shared_mappings::Frame, writable: bool) -> EptLeaf {
@@ -51,8 +51,8 @@ impl OwnedPage {
         let page = super::SHIM.0.chunks_exact(PAGE).nth(index)?;
         (index >= 2).then(|| Self(page.as_ptr() as u64).leaf(Perms::Read))
     }
-    pub fn mailbox(ram: &Ram, role: Role, direction: Direction, slot: usize) -> Option<EptLeaf> {
-        if role.linux_abi() || slot >= direction.pages() {
+    pub fn rpc_page(ram: &GuestRam, role: VmRole, direction: RpcDirection, page_index: usize) -> Option<EptLeaf> {
+        if role.linux_abi() || page_index >= direction.pages() {
             return None;
         }
         let perms = if Some(role) == direction.guest_writer() {
@@ -62,12 +62,12 @@ impl OwnedPage {
         } else {
             return None;
         };
-        let page = ram.mailboxes().guest_page(role, direction, slot)?;
+        let page = ram.endpoint_bank().guest_page(role, direction, page_index)?;
         Some(Self(core::ptr::from_ref(page) as u64).leaf(perms))
     }
-    pub fn stream(ram: &Ram, role: Role, grant: usize, index: usize, peer: bool) -> Option<EptLeaf> {
-        if role != Role::Kernel { return None; }
-        let pages = ram.mailboxes().stream_endpoints(grant, peer)?;
+    pub fn stream(ram: &GuestRam, role: VmRole, grant: usize, index: usize, peer: bool) -> Option<EptLeaf> {
+        if role != VmRole::Service { return None; }
+        let pages = ram.endpoint_bank().stream_endpoints(grant, peer)?;
         let address = if index == pages.data.len() {
             core::ptr::from_ref(&pages.flags) as u64
         } else {
@@ -75,9 +75,9 @@ impl OwnedPage {
         };
         Some(Self(address).leaf(if peer { Perms::Read } else { Perms::Write }))
     }
-    pub fn control(ram: &Ram, role: Role, slot: usize) -> Option<EptLeaf> {
-        if role != Role::Kernel { return None; }
-        let (pair, _) = ram.mailboxes().grant(slot)?;
+    pub fn control(ram: &GuestRam, role: VmRole, page_index: usize) -> Option<EptLeaf> {
+        if role != VmRole::Service { return None; }
+        let (pair, _) = ram.endpoint_bank().grant(page_index)?;
         Some(Self(core::ptr::from_ref(&pair.1) as u64).leaf(Perms::Read))
     }
     pub fn leaf(self, perms: Perms) -> EptLeaf {
@@ -141,16 +141,16 @@ impl EptDirectory {
     pub fn addr(&self) -> u64 {
         self.0.as_ptr() as u64
     }
-    pub fn link(&mut self, slot: usize, child: &Self) {
-        self.0[slot] = DirectoryEntry(child.addr() | 7);
+    pub fn link(&mut self, entry_index: usize, child: &Self) {
+        self.0[entry_index] = DirectoryEntry(child.addr() | 7);
     }
-    pub fn link_leaves(&mut self, slot: usize, child: &super::LeafTable) {
-        self.0[slot] = DirectoryEntry(child.0.as_ptr() as u64 | 7);
+    pub fn link_leaves(&mut self, entry_index: usize, child: &super::LeafTable) {
+        self.0[entry_index] = DirectoryEntry(child.0.as_ptr() as u64 | 7);
     }
-    pub(super) fn link_storage(&mut self, slot: usize, table: &[core::sync::atomic::AtomicU8]) -> Option<()> {
+    pub(super) fn link_storage(&mut self, entry_index: usize, table: &[core::sync::atomic::AtomicU8]) -> Option<()> {
         let address = table.as_ptr() as u64;
-        if table.len() != PAGE || address % PAGE as u64 != 0 || self.0.get(slot)?.0 != 0 { return None; }
-        self.0[slot] = DirectoryEntry(address | 7);
+        if table.len() != PAGE || address % PAGE as u64 != 0 || self.0.get(entry_index)?.0 != 0 { return None; }
+        self.0[entry_index] = DirectoryEntry(address | 7);
         Some(())
     }
     pub fn entries(&self) -> impl Iterator<Item = u64> + '_ {

@@ -48,7 +48,7 @@ pub fn writable_identity_range(table: &LeafTable, addr: usize, len: usize) -> bo
 pub const DIRECTORY_PAGES: usize = 3;
 const PAGE: usize = 4096;
 #[cfg(test)]
-pub type Directories = [[u64; 512]; DIRECTORY_PAGES];
+pub type PageDirectories = [[u64; 512]; DIRECTORY_PAGES];
 
 // Initialize an inactive address space without placing three pages on the
 // monitor stack. Validate every link before writing, then publish the root last.
@@ -97,7 +97,7 @@ pub fn install(root: usize, shape: &[usize; 4], mut store: impl FnMut(usize, u64
 }
 
 #[cfg(test)]
-fn initialize(process: &mut Directories, root: usize, shape: &[usize; 4]) -> Option<usize> {
+fn initialize(process: &mut PageDirectories, root: usize, shape: &[usize; 4]) -> Option<usize> {
     install(root, shape, |addr, word| {
         let offset = addr.checked_sub(root)?;
         *process.get_mut(offset / PAGE)?.get_mut(offset % PAGE / 8)? = word;
@@ -168,7 +168,7 @@ fn full_directory_fits_the_reserved_upper_leaf_area() {
 }
 
 #[test]
-fn second_directory_stays_outside_the_gdt_and_leaf_tables() {
+fn additional_directory_stays_outside_the_gdt_and_leaf_tables() {
     let reject = |banks| {
         assert_eq!(install(PROCESS_ROOT, &[FIRST_USER_TABLE, banks, 0, 0],
             |_, _| panic!("invalid shape must not publish")), None);

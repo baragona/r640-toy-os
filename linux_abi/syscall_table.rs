@@ -23,10 +23,10 @@ pub const PPOLL: u64 = 271;
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Route { Shim, Concurrent, Exclusive }
+pub enum SyscallRoute { Shim, Concurrent, Exclusive }
 
 #[derive(Clone, Copy)]
-pub enum Arguments {
+pub enum SyscallArguments {
     Direct, One, Two, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathOnly, AtPathFlags, RemoveDirectory,
     DupFlags, Owner, PathMode, Path, PathOutput, Statx, Task,
 }
@@ -34,13 +34,13 @@ pub enum Arguments {
 // Scheduling applies to the original number, even when two ABI variants
 // share a service operation. Unlisted calls always rendezvous first.
 #[derive(Clone, Copy)]
-struct Spec { route: Route, op: u16, layout: Arguments }
+struct Spec { route: SyscallRoute, op: u16, layout: SyscallArguments }
 
 const COUNT: usize = FACCESSAT2 as usize + 1;
 static CALLS: [Option<Spec>; COUNT] = {
     use super::{LOCAL_NUMBERS, RT_SIGACTION};
-    use Arguments::*;
-    use Route::*;
+    use SyscallArguments::*;
+    use SyscallRoute::*;
     let mut calls = [None; COUNT];
     macro_rules! register {
         ($route:ident, $layout:ident, $($number:expr $(=> $op:expr)?),+ $(,)?) => {$({
@@ -97,20 +97,20 @@ static CALLS: [Option<Spec>; COUNT] = {
     calls
 };
 
-pub fn syscall_spec(nr: u64) -> Option<(Route, u64, Arguments)> {
+pub fn syscall_spec(nr: u64) -> Option<(SyscallRoute, u64, SyscallArguments)> {
     let spec = CALLS.get(usize::try_from(nr).ok()?)?.as_ref()?;
     Some((spec.route, u64::from(spec.op), spec.layout))
 }
 
-pub fn route(nr: u64) -> Route {
-    syscall_spec(nr).map_or(Route::Exclusive, |spec| spec.0)
+pub fn route(nr: u64) -> SyscallRoute {
+    syscall_spec(nr).map_or(SyscallRoute::Exclusive, |spec| spec.0)
 }
 
 // A wake only validates the address and updates the serialized wait queue.
 // A wait still needs a stable comparison with the user word.
-pub fn exit_route(nr: u64, second: u64) -> Route {
+pub fn exit_route(nr: u64, second: u64) -> SyscallRoute {
     if nr == 202 && super::futex_wake(second) {
-        Route::Concurrent
+        SyscallRoute::Concurrent
     } else {
         route(nr)
     }
@@ -119,9 +119,9 @@ pub fn exit_route(nr: u64, second: u64) -> Route {
 #[test]
 fn futex_only_wakes_skip_the_translation_rendezvous() {
     for flags in (0..1024).chain([u64::MAX, 1 << 32 | 1]) {
-        assert_eq!(exit_route(202, flags) == Route::Concurrent,
+        assert_eq!(exit_route(202, flags) == SyscallRoute::Concurrent,
             matches!(flags, 1 | 10 | 129 | 138 | 257 | 266 | 385 | 394));
-        assert_eq!(exit_route(10, flags), Route::Exclusive);
+        assert_eq!(exit_route(10, flags), SyscallRoute::Exclusive);
     }
 }
 
@@ -132,13 +132,13 @@ fn every_rewrite_has_a_registered_target() {
     }
     for nr in [400, COUNT as u64, 1 << 32, u64::MAX] {
         assert!(syscall_spec(nr).is_none());
-        assert_eq!(route(nr), Route::Exclusive);
+        assert_eq!(route(nr), SyscallRoute::Exclusive);
     }
 }
 
 
-pub fn canonical_call(gpr: &[u64; 15], op: u64, layout: Arguments) -> (u64, u64, u64, u64, u64) {
-    use Arguments::*;
+pub fn canonical_call(gpr: &[u64; 15], op: u64, layout: SyscallArguments) -> (u64, u64, u64, u64, u64) {
+    use SyscallArguments::*;
     const AT_FDCWD: u64 = -100i64 as u64;
     let (nr, a, b, c, d) = (gpr[0], gpr[5], gpr[4], gpr[3], gpr[9]);
     match layout {
@@ -173,7 +173,7 @@ fn empty_attribute_lists_only_check_the_path() {
         regs[0] = nr;
         regs[5] = 0x1234;
         let (route, op, layout) = syscall_spec(nr).unwrap();
-        assert_eq!(route, Route::Exclusive);
+        assert_eq!(route, SyscallRoute::Exclusive);
         assert_eq!(canonical_call(&regs, op, layout), (FACCESSAT2, -100i64 as u64, 0x1234, 0, 0));
     }
 }
@@ -182,7 +182,7 @@ fn empty_attribute_lists_only_check_the_path() {
 // process creation features retain ENOSYS for libc's legacy fallback.
 pub fn task_call(g: &[u64; 15], copy_in: impl FnOnce(usize, &mut [u8]) -> Result<(), i32>) -> Result<(u64, [u64; 6]), i32> {
     let args = [g[5], g[4], g[3], g[9], g[7], g[8]];
-    let Some((_, op, Arguments::Task)) = syscall_spec(g[0]) else { return Ok((g[0], args)); };
+    let Some((_, op, SyscallArguments::Task)) = syscall_spec(g[0]) else { return Ok((g[0], args)); };
     match op {
         56 => {
             let [ptr, size, ..] = args;

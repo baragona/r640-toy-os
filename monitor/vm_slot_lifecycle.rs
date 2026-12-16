@@ -2,23 +2,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // VM slot lifecycle: decodes resource-manager runtime requests and tracks admission state (vacant, live, ready, retiring) per VM slot.
 use super::{
-    capabilities::{Right, Space},
+    capabilities::{CapabilityRight, CapabilityTable, EndpointIndex, VcpuId},
     resource_manager_calls::*,
 };
 
 use super::guest_memory_layout::EXTRA_REPLIES;
-fn reply_slot(mailbox: usize) -> Option<usize> {
+fn reply_slot(endpoint_index: usize) -> Option<usize> {
     use super::guest_memory_layout::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
-    // Mailbox identities retain the bank stride, but only live endpoints
+    // RpcEndpoint identities retain the bank stride, but only live endpoints
     // need a slot in the manager's capability namespace.
-    let index = if mailbox < PRIMARY_ENDPOINTS {
-        mailbox
-    } else if mailbox >= super::guest_memory_layout::SECOND_MAILBOX_BASE {
-        let slot = mailbox - super::guest_memory_layout::SECOND_MAILBOX_BASE;
-        if slot >= super::guest_memory_layout::ADDITIONAL_ENDPOINTS { return None; }
-        PRIMARY_ENDPOINTS + PEER_ENDPOINTS + slot
+    let index = if endpoint_index < PRIMARY_ENDPOINTS {
+        endpoint_index
+    } else if endpoint_index >= super::guest_memory_layout::SECOND_RPC_ENDPOINT_BASE {
+        let offset = endpoint_index - super::guest_memory_layout::SECOND_RPC_ENDPOINT_BASE;
+        if offset >= super::guest_memory_layout::ADDITIONAL_ENDPOINTS { return None; }
+        PRIMARY_ENDPOINTS + PEER_ENDPOINTS + offset
     } else {
-        let peer = mailbox.checked_sub(SOCKET_ENDPOINTS)?;
+        let peer = endpoint_index.checked_sub(SOCKET_ENDPOINTS)?;
         if peer >= PEER_ENDPOINTS { return None; }
         PRIMARY_ENDPOINTS + peer
     };
@@ -30,8 +30,8 @@ pub enum RuntimeRequest {
     Wait,
     Count(usize),
     ExitStatus(usize),
-    Create { vm: usize, slot: usize, argument: u16, parked: bool },
-    Activate { vm: usize, slot: usize, enabled: bool },
+    Create { vm: usize, vcpu_index: usize, argument: u16, parked: bool },
+    Activate { vm: usize, vcpu_index: usize, enabled: bool },
     Page { vm: usize, index: usize, writable: Option<bool> },
     HeapPages { vm: usize, pages: u32 },
     Capacity { vcpus: usize, cores: u32 },
@@ -40,31 +40,31 @@ pub enum RuntimeRequest {
 }
 
 impl RuntimeRequest {
-    pub fn decode<const S: usize>(space: &Space<S>, op: u32, value: u32) -> Option<Self> {
+    pub fn decode<const S: usize>(space: &CapabilityTable<S>, op: u32, value: u32) -> Option<Self> {
         if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
-            let Right::Namespace(vm) = space.get(u64::from(op & 255))? else { return None };
-            let Right::Page { vm: owner, index } = space.get(u64::from(value))? else { return None };
+            let CapabilityRight::Namespace(vm) = space.get(u64::from(op & 255))? else { return None };
+            let CapabilityRight::Page { vm: owner, index } = space.get(u64::from(value))? else { return None };
             if vm != owner || index >= PAGE_SLOTS { return None; }
             return Some(Self::Page { vm, index, writable: match op & !255 {
                 MAP_READ => Some(false), MAP_WRITE => Some(true), _ => None,
             }});
         }
         match (op & !255, space.get(u64::from(op & 255))?) {
-            (CREATE_VM, Right::Namespace(vm))
-                if value & !(CREATE_PARKED | 0x00ff_ffff) == 0 && matches!(space.get(u64::from(value as u8)), Some(Right::Schedule { vm: owner, vcpus: 1.., .. }) if owner == vm) =>
-                Some(Self::Create { vm, slot: 0, argument: (value >> 8) as u16, parked: value & CREATE_PARKED != 0 }),
-            (CREATE_VCPU, Right::Schedule { vm, vcpus, .. }) if value > 0 && (value as usize) < vcpus =>
-                Some(Self::Create { vm, slot: value as usize, argument: 0, parked: false }),
-            (SUSPEND | RESUME, Right::Schedule { vm, vcpus, .. }) if (value as usize) < vcpus =>
-                Some(Self::Activate { vm, slot: value as usize, enabled: op & !255 == RESUME }),
-            (WAIT, Right::Wait) => Some(Self::Wait),
-            (EXIT_STATUS, Right::Schedule { vm, .. }) => Some(Self::ExitStatus(vm)),
-            (REMAINING_COUNT, Right::Schedule { vm, .. }) => Some(Self::Count(vm)),
-            (SET_HEAP_PAGES, Right::Namespace(vm)) => Some(Self::HeapPages { vm, pages: value }),
-            (CAPACITY, Right::Schedule { vcpus, cores, .. }) => Some(Self::Capacity { vcpus, cores }),
-            (SET_AFFINITY, Right::Schedule { vm, cores, .. }) if value != 0 && value & !cores == 0 =>
+            (CREATE_VM, CapabilityRight::Namespace(vm))
+                if value & !(CREATE_PARKED | 0x00ff_ffff) == 0 && matches!(space.get(u64::from(value as u8)), Some(CapabilityRight::Schedule { vm: owner, vcpus: 1.., .. }) if owner == vm) =>
+                Some(Self::Create { vm, vcpu_index: 0, argument: (value >> 8) as u16, parked: value & CREATE_PARKED != 0 }),
+            (CREATE_VCPU, CapabilityRight::Schedule { vm, vcpus, .. }) if value > 0 && (value as usize) < vcpus =>
+                Some(Self::Create { vm, vcpu_index: value as usize, argument: 0, parked: false }),
+            (SUSPEND | RESUME, CapabilityRight::Schedule { vm, vcpus, .. }) if (value as usize) < vcpus =>
+                Some(Self::Activate { vm, vcpu_index: value as usize, enabled: op & !255 == RESUME }),
+            (WAIT, CapabilityRight::Wait) => Some(Self::Wait),
+            (EXIT_STATUS, CapabilityRight::Schedule { vm, .. }) => Some(Self::ExitStatus(vm)),
+            (REMAINING_COUNT, CapabilityRight::Schedule { vm, .. }) => Some(Self::Count(vm)),
+            (SET_HEAP_PAGES, CapabilityRight::Namespace(vm)) => Some(Self::HeapPages { vm, pages: value }),
+            (CAPACITY, CapabilityRight::Schedule { vcpus, cores, .. }) => Some(Self::Capacity { vcpus, cores }),
+            (SET_AFFINITY, CapabilityRight::Schedule { vm, cores, .. }) if value != 0 && value & !cores == 0 =>
                 Some(Self::Placement { vm, mask: value }),
-            (SET_QUANTUM, Right::Schedule { vm, .. }) if value != 0 =>
+            (SET_QUANTUM, CapabilityRight::Schedule { vm, .. }) if value != 0 =>
                 Some(Self::Quantum { vm, ticks: value }),
             _ => None,
         }
@@ -73,8 +73,8 @@ impl RuntimeRequest {
 
 // A slot starts vacant. Retirement is terminal until its VMCS is explicitly
 // provisioned again. Each transition is atomic with a simultaneous retirement.
-pub struct Admission(core::sync::atomic::AtomicU8);
-impl Admission {
+pub struct VcpuAdmission(core::sync::atomic::AtomicU8);
+impl VcpuAdmission {
     // A live slot may independently be enabled by its manager and have a
     // context ready to execute. Vacant and retiring slots carry neither bit.
     const VACANT: u8 = 0;
@@ -115,30 +115,30 @@ impl Admission {
 }
 
 // Both object identities come from manager capabilities. The operand names
-// a mailbox handle and a VM-local vCPU slot, never a global vCPU number.
+// an endpoint handle and a VM-local vCPU slot, never a global vCPU number.
 pub fn bind_reply<const S: usize>(
-    authority: &mut Space<S>, schedule: u32, operand: u32, bases: &[usize], created: &[bool],
+    authority: &mut CapabilityTable<S>, schedule: u32, operand: u32, bases: &[usize], created: &[bool],
 ) -> Option<()> {
-    let Right::Schedule { vm, vcpus, .. } = authority.get(u64::from(schedule))? else { return None };
-    let Right::Mailbox(mailbox) = authority.get(u64::from(operand >> 8))? else { return None };
-    let slot = (operand & 255) as usize;
-    let id = bases.get(vm)?.checked_add(slot)?;
-    if slot >= vcpus || !*created.get(id)? { return None; }
-    authority.install(reply_slot(mailbox)?, Right::Reply { mailbox, vcpu: id })
+    let CapabilityRight::Schedule { vm, vcpus, .. } = authority.get(u64::from(schedule))? else { return None };
+    let CapabilityRight::RpcEndpoint(endpoint_index) = authority.get(u64::from(operand >> 8))? else { return None };
+    let vcpu_index = (operand & 255) as usize;
+    let id = bases.get(vm)?.checked_add(vcpu_index)?;
+    if vcpu_index >= vcpus || !*created.get(id)? { return None; }
+    authority.install(reply_slot(endpoint_index)?, CapabilityRight::Reply { endpoint_index: EndpointIndex(endpoint_index), vcpu: VcpuId(id) })
 }
 
 // Only the manager grants capabilities into guest namespaces. Its single
 // command stream serializes the delegated-copy check with grants and revokes.
 pub fn unbind_reply<const S: usize>(
-    authority: &mut Space<S>, mailbox_handle: u32, delegated: impl FnOnce(Right) -> bool,
+    authority: &mut CapabilityTable<S>, endpoint_handle: u32, delegated: impl FnOnce(CapabilityRight) -> bool,
 ) -> Option<()> {
-    let Right::Mailbox(mailbox) = authority.get(u64::from(mailbox_handle))? else { return None };
-    let slot = reply_slot(mailbox)?;
-    let right = authority.get(slot as u64)?;
-    if !matches!(right, Right::Reply { mailbox: bound, .. } if bound == mailbox) || delegated(right) {
+    let CapabilityRight::RpcEndpoint(endpoint_index) = authority.get(u64::from(endpoint_handle))? else { return None };
+    let handle_index = reply_slot(endpoint_index)?;
+    let right = authority.get(handle_index as u64)?;
+    if !matches!(right, CapabilityRight::Reply { endpoint_index: bound, .. } if bound.0 == endpoint_index) || delegated(right) {
         return None;
     }
-    authority.remove(slot, right)
+    authority.remove(handle_index, right)
 }
 
 #[cfg(test)]
@@ -146,109 +146,109 @@ mod tests {
     use super::*;
     #[test]
     fn creating_a_vm_requires_its_namespace_and_matching_schedule() {
-        let mut caps = Space::<3>::new();
-        caps.install(0, Right::Namespace(1)).unwrap();
-        caps.install(1, Right::Schedule { vm: 1, vcpus: 1, cores: 1 }).unwrap();
-        caps.install(2, Right::Schedule { vm: 2, vcpus: 1, cores: 1 }).unwrap();
-        assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, 1), Some(RuntimeRequest::Create { vm: 1, slot: 0, argument: 0, parked: false }));
+        let mut caps = CapabilityTable::<3>::new();
+        caps.install(0, CapabilityRight::Namespace(1)).unwrap();
+        caps.install(1, CapabilityRight::Schedule { vm: 1, vcpus: 1, cores: 1 }).unwrap();
+        caps.install(2, CapabilityRight::Schedule { vm: 2, vcpus: 1, cores: 1 }).unwrap();
+        assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, 1), Some(RuntimeRequest::Create { vm: 1, vcpu_index: 0, argument: 0, parked: false }));
         for (op, value) in [(CREATE_VM, 2), (CREATE_VM | 1, 1), (CREATE_VM, u32::MAX)] {
             assert_eq!(RuntimeRequest::decode(&caps, op, value), None);
         }
     }
     #[test]
     fn creation_publishes_only_the_requested_initial_state() {
-        let slot = Admission::new();
-        slot.set_context_ready(true);
-        slot.provision(false, true).unwrap();
-        assert!(!slot.runnable());
-        assert!(slot.provision(true, true).is_none());
-        assert!(!slot.runnable());
-        slot.activate(true).unwrap();
-        assert!(slot.runnable());
-        slot.request_retirement().unwrap();
-        slot.set_context_ready(true);
-        assert!(slot.retiring());
-        slot.retire();
-        slot.set_context_ready(true);
-        slot.provision(true, false).unwrap();
-        assert!(!slot.runnable());
+        let admission = VcpuAdmission::new();
+        admission.set_context_ready(true);
+        admission.provision(false, true).unwrap();
+        assert!(!admission.runnable());
+        assert!(admission.provision(true, true).is_none());
+        assert!(!admission.runnable());
+        admission.activate(true).unwrap();
+        assert!(admission.runnable());
+        admission.request_retirement().unwrap();
+        admission.set_context_ready(true);
+        assert!(admission.retiring());
+        admission.retire();
+        admission.set_context_ready(true);
+        admission.provision(true, false).unwrap();
+        assert!(!admission.runnable());
     }
 
     #[test]
     fn publishing_a_context_cannot_resume_a_suspended_vcpu() {
-        let slot = Admission::new();
-        slot.provision(true, false).unwrap();
-        assert!(!slot.runnable());
-        slot.activate(false).unwrap();
-        slot.set_context_ready(true);
-        assert!(!slot.runnable());
-        slot.activate(true).unwrap();
-        assert!(slot.runnable());
-        slot.set_context_ready(false);
-        assert!(!slot.runnable());
+        let admission = VcpuAdmission::new();
+        admission.provision(true, false).unwrap();
+        assert!(!admission.runnable());
+        admission.activate(false).unwrap();
+        admission.set_context_ready(true);
+        assert!(!admission.runnable());
+        admission.activate(true).unwrap();
+        assert!(admission.runnable());
+        admission.set_context_ready(false);
+        assert!(!admission.runnable());
     }
     #[test]
     fn runtime_creation_requires_a_secondary_slot_in_the_scheduling_grant() {
-        let mut caps = Space::<2>::new();
-        caps.install(1, Right::Schedule { vm: 4, vcpus: 3, cores: 1 }).unwrap();
+        let mut caps = CapabilityTable::<2>::new();
+        caps.install(1, CapabilityRight::Schedule { vm: 4, vcpus: 3, cores: 1 }).unwrap();
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VCPU | 1, 2),
-            Some(RuntimeRequest::Create { vm: 4, slot: 2, argument: 0, parked: false }));
-        for (op, slot) in [(CREATE_VCPU, 1), (CREATE_VCPU | 1, 0),
+            Some(RuntimeRequest::Create { vm: 4, vcpu_index: 2, argument: 0, parked: false }));
+        for (op, vcpu_index) in [(CREATE_VCPU, 1), (CREATE_VCPU | 1, 0),
                            (CREATE_VCPU | 1, 3), (CREATE_VCPU | 1, u32::MAX)] {
-            assert_eq!(RuntimeRequest::decode(&caps, op, slot), None);
+            assert_eq!(RuntimeRequest::decode(&caps, op, vcpu_index), None);
         }
     }
     #[test]
     fn creation_options_require_matching_grants_and_reject_reserved_bits() {
-        let mut caps = Space::<3>::new();
-        caps.install(0, Right::Namespace(1)).unwrap();
-        caps.install(1, Right::Schedule { vm: 1, vcpus: 1, cores: 1 }).unwrap();
+        let mut caps = CapabilityTable::<3>::new();
+        caps.install(0, CapabilityRight::Namespace(1)).unwrap();
+        caps.install(1, CapabilityRight::Schedule { vm: 1, vcpus: 1, cores: 1 }).unwrap();
         let operand = create_operand(1, u16::MAX, true);
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, operand),
-            Some(RuntimeRequest::Create { vm: 1, slot: 0, argument: u16::MAX, parked: true }));
+            Some(RuntimeRequest::Create { vm: 1, vcpu_index: 0, argument: u16::MAX, parked: true }));
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, operand | (1 << 24)), None);
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, create_operand(2, 5, true)), None);
     }
     #[test]
     fn retirement_of_a_suspended_slot_cannot_be_cancelled_by_a_resume() {
-        let slot = Admission::new();
-        assert!(slot.request_retirement().is_none());
-        slot.provision(true, true).unwrap();
-        slot.activate(false).unwrap();
-        slot.request_retirement().unwrap();
-        assert!(slot.retiring());
-        assert!(slot.activate(true).is_none());
-        assert!(!slot.runnable());
-        slot.retire();
-        assert!(!slot.retiring());
-        assert!(slot.request_retirement().is_none());
+        let admission = VcpuAdmission::new();
+        assert!(admission.request_retirement().is_none());
+        admission.provision(true, true).unwrap();
+        admission.activate(false).unwrap();
+        admission.request_retirement().unwrap();
+        assert!(admission.retiring());
+        assert!(admission.activate(true).is_none());
+        assert!(!admission.runnable());
+        admission.retire();
+        assert!(!admission.retiring());
+        assert!(admission.request_retirement().is_none());
     }
     #[test]
     fn suspension_cannot_activate_a_vacant_or_retired_slot() {
-        let slot = Admission::new();
-        assert_eq!(slot.activate(true), None);
-        slot.provision(true, true).unwrap();
-        assert!(slot.runnable());
-        slot.activate(false).unwrap();
-        assert!(!slot.runnable());
-        slot.activate(true).unwrap();
-        assert!(slot.runnable());
-        slot.retire();
-        assert_eq!(slot.activate(true), None);
-        assert!(!slot.runnable());
-        let mut caps = Space::<2>::new();
-        caps.install(1, Right::Schedule { vm: 4, vcpus: 2, cores: 1 }).unwrap();
-        assert_eq!(RuntimeRequest::decode(&caps, SUSPEND | 1, 1), Some(RuntimeRequest::Activate { vm: 4, slot: 1, enabled: false }));
+        let admission = VcpuAdmission::new();
+        assert_eq!(admission.activate(true), None);
+        admission.provision(true, true).unwrap();
+        assert!(admission.runnable());
+        admission.activate(false).unwrap();
+        assert!(!admission.runnable());
+        admission.activate(true).unwrap();
+        assert!(admission.runnable());
+        admission.retire();
+        assert_eq!(admission.activate(true), None);
+        assert!(!admission.runnable());
+        let mut caps = CapabilityTable::<2>::new();
+        caps.install(1, CapabilityRight::Schedule { vm: 4, vcpus: 2, cores: 1 }).unwrap();
+        assert_eq!(RuntimeRequest::decode(&caps, SUSPEND | 1, 1), Some(RuntimeRequest::Activate { vm: 4, vcpu_index: 1, enabled: false }));
         assert_eq!(RuntimeRequest::decode(&caps, RESUME | 1, 2), None);
         assert_eq!(RuntimeRequest::decode(&caps, SUSPEND, 0), None);
     }
 
     #[test]
     fn a_mapping_requires_the_matching_namespace_and_owned_frame() {
-        let mut caps = Space::<4>::new();
-        caps.install(0, Right::Namespace(3)).unwrap();
-        caps.install(1, Right::Namespace(1)).unwrap();
-        caps.install(2, Right::Page { vm: 3, index: 2 }).unwrap();
+        let mut caps = CapabilityTable::<4>::new();
+        caps.install(0, CapabilityRight::Namespace(3)).unwrap();
+        caps.install(1, CapabilityRight::Namespace(1)).unwrap();
+        caps.install(2, CapabilityRight::Page { vm: 3, index: 2 }).unwrap();
         for (op, writable) in [(MAP_READ, Some(false)), (MAP_WRITE, Some(true)), (UNMAP, None)] {
             assert_eq!(RuntimeRequest::decode(&caps, op, 2), Some(RuntimeRequest::Page { vm: 3, index: 2, writable }));
             assert_eq!(RuntimeRequest::decode(&caps, op | 1, 2), None);
@@ -256,29 +256,29 @@ mod tests {
         }
     }
     #[test]
-    fn binding_requires_mailbox_and_schedule_rights_and_a_created_local_slot() {
-        let mut caps = Space::<48>::new();
-        caps.install(0, Right::Schedule { vm: 1, vcpus: 2, cores: 1 }).unwrap();
-        caps.install(45, Right::Mailbox(0)).unwrap();
+    fn binding_requires_endpoint_index_and_schedule_rights_and_a_created_local_slot() {
+        let mut caps = CapabilityTable::<48>::new();
+        caps.install(0, CapabilityRight::Schedule { vm: 1, vcpus: 2, cores: 1 }).unwrap();
+        caps.install(45, CapabilityRight::RpcEndpoint(0)).unwrap();
         let created = [true, false, true, true];
         for (schedule, operand) in [(1, 45 << 8), (0, 44 << 8), (0, 45 << 8), (0, 45 << 8 | 2)] {
             assert_eq!(bind_reply(&mut caps, schedule, operand, &[0, 1], &created), None);
             assert_eq!(caps.get(16), None);
         }
         assert_eq!(bind_reply(&mut caps, 0, 45 << 8 | 1, &[0, 1], &created), Some(()));
-        assert_eq!(caps.get(16), Some(Right::Reply { mailbox: 0, vcpu: 2 }));
+        assert_eq!(caps.get(16), Some(CapabilityRight::Reply { endpoint_index: EndpointIndex(0), vcpu: VcpuId(2) }));
         assert_eq!(bind_reply(&mut caps, 0, 45 << 8 | 1, &[0, 1], &created), None);
     }
     #[test]
     fn rebinding_requires_revocation_of_every_delegated_copy() {
-        let mut issuer = Space::<48>::new();
-        issuer.install(0, Right::Schedule { vm: 0, vcpus: 2, cores: 1 }).unwrap();
-        issuer.install(6, Right::Namespace(0)).unwrap();
-        issuer.install(45, Right::Mailbox(0)).unwrap();
-        let mut receiver = Space::<2>::new();
+        let mut issuer = CapabilityTable::<48>::new();
+        issuer.install(0, CapabilityRight::Schedule { vm: 0, vcpus: 2, cores: 1 }).unwrap();
+        issuer.install(6, CapabilityRight::Namespace(0)).unwrap();
+        issuer.install(45, CapabilityRight::RpcEndpoint(0)).unwrap();
+        let mut receiver = CapabilityTable::<2>::new();
         bind_reply(&mut issuer, 0, 45 << 8, &[0], &[true; 2]).unwrap();
-        let aliases = [0, 1].map(|slot|
-            super::super::capabilities::Transfer::resolve(&issuer, 6, 16 << 8 | slot).unwrap());
+        let aliases = [0, 1].map(|handle_index|
+            super::super::capabilities::CapabilityTransfer::resolve(&issuer, 6, 16 << 8 | handle_index).unwrap());
         for alias in &aliases { alias.grant(&mut receiver).unwrap(); }
         for alias in &aliases {
             assert!(unbind_reply(&mut issuer, 45, |r| receiver.contains(r)).is_none());
@@ -287,15 +287,15 @@ mod tests {
         assert!(unbind_reply(&mut issuer, 16, |_| false).is_none());
         unbind_reply(&mut issuer, 45, |r| receiver.contains(r)).unwrap();
         bind_reply(&mut issuer, 0, 45 << 8 | 1, &[0], &[true; 2]).unwrap();
-        assert_eq!(issuer.get(16), Some(Right::Reply { mailbox: 0, vcpu: 1 }));
+        assert_eq!(issuer.get(16), Some(CapabilityRight::Reply { endpoint_index: EndpointIndex(0), vcpu: VcpuId(1) }));
         assert_eq!(receiver.get(0), None);
         assert_eq!(receiver.get(1), None);
     }
     #[test]
     fn runtime_requests_resolve_the_object_from_the_capability() {
-        let mut caps = Space::<3>::new();
-        caps.install(2, Right::Schedule { vm: 4, vcpus: 2, cores: 3 }).unwrap();
-        caps.install(0, Right::Wait).unwrap();
+        let mut caps = CapabilityTable::<3>::new();
+        caps.install(2, CapabilityRight::Schedule { vm: 4, vcpus: 2, cores: 3 }).unwrap();
+        caps.install(0, CapabilityRight::Wait).unwrap();
         assert_eq!(RuntimeRequest::decode(&caps, WAIT, 0), Some(RuntimeRequest::Wait));
         assert_eq!(RuntimeRequest::decode(&caps, EXIT_STATUS | 2, 0), Some(RuntimeRequest::ExitStatus(4)));
         assert_eq!(RuntimeRequest::decode(&caps, EXIT_STATUS, 0), None);
@@ -308,17 +308,17 @@ mod tests {
     }
     #[test]
     fn runtime_placement_and_capacity_require_the_referenced_scheduling_grant() {
-        let mut caps = Space::<4>::new();
+        let mut caps = CapabilityTable::<4>::new();
         caps.install(
             2,
-            Right::Schedule {
+            CapabilityRight::Schedule {
                 vm: 0,
                 vcpus: 3,
                 cores: 0b101,
             },
         )
         .unwrap();
-        caps.install(0, Right::Wait).unwrap();
+        caps.install(0, CapabilityRight::Wait).unwrap();
         assert_eq!(RuntimeRequest::decode(&caps, CAPACITY | 2, 0), Some(RuntimeRequest::Capacity { vcpus: 3, cores: 0b101 }));
         assert_eq!(RuntimeRequest::decode(&caps, CAPACITY, 0), None);
         for mask in 0..8 {
@@ -368,30 +368,30 @@ fn only_the_matching_terminal_receipt_releases_the_exec_slot() {
 #[test]
 fn manager_reply_slots_pack_only_configured_endpoints() {
     use super::guest_memory_layout::{PEER_ENDPOINTS, PRIMARY_ENDPOINTS, SOCKET_ENDPOINTS};
-    use super::guest_memory_layout::{SECOND_MAILBOX_BASE, ADDITIONAL_ENDPOINTS};
+    use super::guest_memory_layout::{SECOND_RPC_ENDPOINT_BASE, ADDITIONAL_ENDPOINTS};
     let end = EXTRA_REPLIES + PRIMARY_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
     assert_eq!(end, super::guest_memory_layout::REPLY_END);
     let expected = (16..20).chain(EXTRA_REPLIES..end);
-    let mailboxes = (0..PRIMARY_ENDPOINTS).chain(SOCKET_ENDPOINTS..SOCKET_ENDPOINTS + PEER_ENDPOINTS)
-        .chain(SECOND_MAILBOX_BASE..SECOND_MAILBOX_BASE + ADDITIONAL_ENDPOINTS);
-    assert!(mailboxes.map(reply_slot).eq(expected.map(Some)));
+    let endpoint_bank = (0..PRIMARY_ENDPOINTS).chain(SOCKET_ENDPOINTS..SOCKET_ENDPOINTS + PEER_ENDPOINTS)
+        .chain(SECOND_RPC_ENDPOINT_BASE..SECOND_RPC_ENDPOINT_BASE + ADDITIONAL_ENDPOINTS);
+    assert!(endpoint_bank.map(reply_slot).eq(expected.map(Some)));
     for gap in PRIMARY_ENDPOINTS..SOCKET_ENDPOINTS { assert_eq!(reply_slot(gap), None); }
-    for gap in SOCKET_ENDPOINTS + PEER_ENDPOINTS..SECOND_MAILBOX_BASE { assert_eq!(reply_slot(gap), None); }
-    assert_eq!(reply_slot(SECOND_MAILBOX_BASE + ADDITIONAL_ENDPOINTS), None);
+    for gap in SOCKET_ENDPOINTS + PEER_ENDPOINTS..SECOND_RPC_ENDPOINT_BASE { assert_eq!(reply_slot(gap), None); }
+    assert_eq!(reply_slot(SECOND_RPC_ENDPOINT_BASE + ADDITIONAL_ENDPOINTS), None);
     assert_eq!(reply_slot(usize::MAX), None);
 }
 
 #[test]
 fn reply_grants_keep_handle_bits_above_the_low_byte() {
-    use super::capabilities::Transfer;
-    let mut issuer = Space::<257>::new();
-    let mut service = Space::<8>::new();
-    issuer.install(0, Right::Namespace(3)).unwrap();
-    let right = Right::Reply { mailbox: 42, vcpu: 5 };
+    use super::capabilities::CapabilityTransfer;
+    let mut issuer = CapabilityTable::<257>::new();
+    let mut service = CapabilityTable::<8>::new();
+    issuer.install(0, CapabilityRight::Namespace(3)).unwrap();
+    let right = CapabilityRight::Reply { endpoint_index: EndpointIndex(42), vcpu: VcpuId(5) };
     issuer.install(256, right).unwrap();
-    let (_, reply) = issuer.mailbox_handles(42);
+    let (_, reply) = issuer.endpoint_handles(42);
     assert_eq!(reply, 256);
-    let transfer = Transfer::resolve(&issuer, 0, reply << 8 | 7).unwrap();
+    let transfer = CapabilityTransfer::resolve(&issuer, 0, reply << 8 | 7).unwrap();
     transfer.grant(&mut service).unwrap();
     assert_eq!(service.get(7), Some(right));
     transfer.revoke(&mut service, |_| unreachable!()).unwrap();
@@ -408,19 +408,19 @@ impl<const N: usize> VcpuSlots<N> {
     }
 
     pub fn lookup(&self, id: usize) -> Option<usize> {
-        let slot = *self.0.get(id)?;
-        (slot < N).then_some(slot)
+        let vmcs_index = *self.0.get(id)?;
+        (vmcs_index < N).then_some(vmcs_index)
     }
 
     pub fn allocate(&mut self, id: usize) -> Option<usize> {
         if self.lookup(id).is_some() { return None; }
         let mut used = [false; N];
         for i in 0..N {
-            if let Some(slot) = self.lookup(i) { used[slot] = true; }
+            if let Some(vmcs_index) = self.lookup(i) { used[vmcs_index] = true; }
         }
-        let slot = used.iter().position(|busy| !busy)?;
-        *self.0.get_mut(id)? = slot;
-        Some(slot)
+        let vmcs_index = used.iter().position(|busy| !busy)?;
+        *self.0.get_mut(id)? = vmcs_index;
+        Some(vmcs_index)
     }
 
     pub fn release(&mut self, id: usize) -> Option<()> {

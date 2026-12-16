@@ -14,7 +14,7 @@ const UNNAMED_FILE_BIT: u64 = 0o20000000;
 const O_TMPFILE: u64 = UNNAMED_FILE_BIT | 0o200000; // Linux also requires O_DIRECTORY.
 const NAMED_PIPES: usize = if crate::shared_memory_mappings::guest_memory_layout::WORKER_VMS == 0 { 0 } else { 2 };
 struct WritableStorage {
-    blocks: FileBacking<tmpfs_file_storage::Storage<BACKING_BLOCKS>>,
+    blocks: FileBacking<tmpfs_file_storage::DatabaseStorage<BACKING_BLOCKS>>,
     databases: FileBacking<[DatabaseFile; 2]>,
 }
 impl WritableStorage {
@@ -23,7 +23,7 @@ impl WritableStorage {
         { Self { blocks: crate::file_storage_mappings::temporary_blocks(), databases: &crate::file_storage_mappings::DB_FILES } }
         #[cfg(test)]
         { Self {
-            blocks: Box::new(tmpfs_file_storage::Storage::empty()),
+            blocks: Box::new(tmpfs_file_storage::DatabaseStorage::empty()),
             databases: Box::new([const { DatabaseFile::new() }; 2]),
         } }
     }
@@ -79,7 +79,7 @@ enum Node {
     Urandom,
     Www,
     Hello,
-    Transfer,
+    CapabilityTransfer,
     ProxyConfig,
     Library,
     Executable,
@@ -139,11 +139,11 @@ impl Node {
             }
         }
         match path {
-            b"/www/transfer.bin" if option_env!("LINUX_EXECUTABLE") == Some("nginx") => Some(Self::Transfer),
+            b"/www/transfer.bin" if option_env!("LINUX_EXECUTABLE") == Some("nginx") => Some(Self::CapabilityTransfer),
             b"/haproxy.cfg" if option_env!("LINUX_EXECUTABLE") == Some("haproxy") => Some(Self::ProxyConfig),
             b"/identity.pem" if option_env!("LINUX_MODE") == Some("tls-server") => Some(Self::TlsIdentity),
             b"/ca.pem" if option_env!("LINUX_EXECUTABLE") == Some("openssl") => Some(Self::TlsCa),
-            b"transfer.bin" | b"/transfer.bin" if option_env!("LINUX_MODE") == Some("tls-server") => Some(Self::Transfer),
+            b"transfer.bin" | b"/transfer.bin" if option_env!("LINUX_MODE") == Some("tls-server") => Some(Self::CapabilityTransfer),
             b"/contend.sql" if option_env!("LINUX_MODE") == Some("sqlite-contention") => Some(Self::ContentionScript),
             b"/db" if SQLITE_FILES => Some(Self::Database),
             b"/db-journal" if SQLITE_FILES => Some(Self::Journal),
@@ -196,7 +196,7 @@ impl Node {
             Self::Urandom => 27,
             Self::Www => 2,
             Self::Hello => 3,
-            Self::Transfer => 20,
+            Self::CapabilityTransfer => 20,
             Self::ProxyConfig => 21,
             Self::Library => 8,
             Self::Lib => 9,
@@ -214,7 +214,7 @@ impl Node {
             Self::Null => Some(b""),
             Self::Hello => Some(HELLO),
             Self::ProxyConfig => Some(include_bytes!("../../workloads/server_binaries/haproxy.cfg")),
-            Self::Transfer => Some(TRANSFER),
+            Self::CapabilityTransfer => Some(TRANSFER),
             Self::NginxConfig => Some(include_bytes!("../../workloads/server_binaries/nginx.conf")),
             Self::Library => Some(&LIBRARY),
             _ => None,
@@ -270,7 +270,7 @@ impl TemporaryDirectory {
     }
 }
 
-use crate::open_descriptions::{Close, DescriptorPool, Fork, Slot, Tables};
+use crate::open_descriptions::{DescriptorClose, DescriptorPool, DescriptorFork, DescriptorEntry, DescriptorTables};
 use crate::shared_memory_mappings::guest_memory_layout::PROCESS_TABLES;
 
 const OPEN_FILES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 || option_env!("CONTAINER_TMPFS_PATH").is_some() { 8 } else { 4 };
@@ -301,7 +301,7 @@ enum WorkingDirectory {
     Detached { name: [u8; DIRECTORY_BYTES], length: usize },
 }
 
-pub struct Files {
+pub struct OpenFiles {
     packages: Option<crate::shared_memory_mappings::guest_memory_layout::PackageSlots<'static>>,
     image: ImageDirectory,
     // Unlink hides a lower-layer name for this mount's lifetime. Existing
@@ -309,13 +309,13 @@ pub struct Files {
     whiteouts: [usize; TEMP_FILES],
     hidden: usize,
     temporary_directories: [TemporaryDirectory; TEMP_DIRS],
-    handles: Tables<u16, HANDLE_SLOTS>,
+    handles: DescriptorTables<u16, HANDLE_SLOTS>,
     descriptions: [Option<Open>; DESCRIPTIONS],
     references: [usize; DESCRIPTIONS],
     process: usize,
     pipes: [named_pipe::NamedPipe; NAMED_PIPES],
     temporary: [tmpfs_file_storage::TemporaryFile; TEMP_FILES],
-    blocks: tmpfs_file_storage::Blocks<BACKING_BLOCKS>,
+    blocks: tmpfs_file_storage::TmpfsBlocks<BACKING_BLOCKS>,
     // umask affects the mode returned by stat. It never authorizes file access.
     masks: [u32; PROCESS_TABLES],
     directories: [WorkingDirectory; PROCESS_TABLES],
@@ -343,27 +343,27 @@ fn random_word() -> Option<[u8; 8]> {
     Some(word)
 }
 
-impl DescriptorPool for Files {
+impl DescriptorPool for OpenFiles {
     fn descriptors(&self) -> impl Iterator<Item = u64> + 'static {
         (3..FILE_FD + OPEN_FILES as u64).chain(HIGH_FILE_FDS)
     }
     fn descriptor_flag(&self, fd: u64) -> Option<bool> {
-        self.descriptor(fd).map(|slot| slot.cloexec)
+        self.descriptor(fd).map(|descriptor| descriptor.cloexec)
     }
     fn release_descriptor(&mut self, fd: u64) { self.close(fd); }
 }
 
-impl Files {
+impl OpenFiles {
     pub fn new() -> Self {
         Self::for_image(ImageDirectory {
             executables: package::EXECUTABLES,
-            #[cfg(kernel_index)]
+            #[cfg(service_index)]
             files: &[],
-            #[cfg(kernel_index)]
+            #[cfg(service_index)]
             packed: crate::file_storage_mappings::INDEX,
-            #[cfg(not(kernel_index))]
+            #[cfg(not(service_index))]
             packed: [IndexPart::EMPTY; 2],
-            #[cfg(not(kernel_index))]
+            #[cfg(not(service_index))]
             files: package::PACKAGE_META,
             empty_dirs: package::EMPTY_DIRECTORIES, cwd: package::WORKING_DIRECTORY,
         }, WritableStorage::new())
@@ -392,7 +392,7 @@ impl Files {
             descriptions: [None; DESCRIPTIONS],
             references: [0; DESCRIPTIONS],
             process: 0,
-            blocks: tmpfs_file_storage::Blocks::new(storage.blocks),
+            blocks: tmpfs_file_storage::TmpfsBlocks::new(storage.blocks),
             databases: storage.databases,
             pipes: [const { named_pipe::NamedPipe::new() }; NAMED_PIPES],
             temporary: [const { tmpfs_file_storage::TemporaryFile::empty() }; TEMP_FILES],
@@ -407,13 +407,13 @@ impl Files {
             key_lengths: [None; 2],
         }
     }
-    pub fn inherit(&mut self, fork: Fork) {
+    pub fn inherit(&mut self, fork: DescriptorFork) {
         let child = fork.child();
         self.release_process_locks(child);
         self.clear_handles(child);
         fork.copy(&mut self.handles);
-        for slot in self.handles[child].iter().flatten() {
-            self.references[usize::from(slot.description)] += 1;
+        for descriptor in self.handles[child].iter().flatten() {
+            self.references[usize::from(descriptor.description)] += 1;
         }
         self.reclaim_unlinked();
         fork.copy(&mut self.masks);
@@ -595,7 +595,7 @@ impl Files {
     fn install(&mut self, fd: u64, open: Open, flags: u64) {
         self.references[usize::from(open.description)] = 1;
         self.descriptions[usize::from(open.description)] = Some(open);
-        self.handles[self.process][Self::index(fd)] = Some(Slot {
+        self.handles[self.process][Self::index(fd)] = Some(DescriptorEntry {
             description: open.description, cloexec: flags & 0x80000 != 0,
         });
     }
@@ -611,8 +611,8 @@ impl Files {
     }
     fn clear_handles(&mut self, process: usize) {
         for i in 0..HANDLE_SLOTS {
-            if let Some(slot) = self.handles[process][i].take() {
-                self.release_reference(slot.description);
+            if let Some(descriptor) = self.handles[process][i].take() {
+                self.release_reference(descriptor.description);
             }
         }
     }
@@ -794,8 +794,8 @@ impl Files {
     // Resolve a redirected descriptor in its owner's table without switching
     // the current process or granting access to the open description.
     pub fn descriptor_path(&self, table: usize, fd: u64) -> Option<(&[u8], bool)> {
-        let slot = self.handles.get(table)?.get(Self::index(fd))?.as_ref()?;
-        let open = self.descriptions.get(usize::from(slot.description))?.as_ref()?;
+        let descriptor = self.handles.get(table)?.get(Self::index(fd))?.as_ref()?;
+        let open = self.descriptions.get(usize::from(descriptor.description))?.as_ref()?;
         match open.node {
             Node::Temporary(i) => self.temporary.get(i)?.proc_link(),
             Node::Null => Some((b"/dev/null", false)),
@@ -902,7 +902,7 @@ impl Files {
     }
     pub fn install_file(&mut self, id: u16, cloexec: bool) -> Option<u64> {
         let fd = self.available_fd(FILE_FD, false)?;
-        self.handles[self.process][Self::index(fd)] = Some(Slot { description: id, cloexec });
+        self.handles[self.process][Self::index(fd)] = Some(DescriptorEntry { description: id, cloexec });
         // Transfer the queued reference to the receiver.
         Some(fd)
     }
@@ -941,7 +941,7 @@ impl Files {
         }
         0
     }
-    fn descriptor(&self, fd: u64) -> Option<Slot<u16>> {
+    fn descriptor(&self, fd: u64) -> Option<DescriptorEntry<u16>> {
         self.handles[self.process].get(Self::index(fd)).copied().flatten()
     }
     fn handle(&self, fd: u64) -> Result<&Open, i64> {
@@ -1140,10 +1140,10 @@ impl Files {
         if self.temporary_index(path).is_some() || self.temporary_directory_index(path).is_some() {
             return -17;
         }
-        let Some(slot) = self.temporary_directories.iter().enumerate().position(|(i, d)| d.length == 0
+        let Some(directory_index) = self.temporary_directories.iter().enumerate().position(|(i, d)| d.length == 0
             && !self.descriptions.iter().flatten().any(|h| h.node == Node::RuntimeDirectory(i))) else { return -28; };
         let mode = self.creation_mode(mode);
-        let d = &mut self.temporary_directories[slot];
+        let d = &mut self.temporary_directories[directory_index];
         let Some(dst) = d.name.get_mut(..path.len()) else { return -36; };
         dst.copy_from_slice(path);
         d.length = path.len();
@@ -1221,7 +1221,7 @@ impl Files {
                 // shared range. A whole-file unlock must cover both groups.
                 if !db_range && kind != 2 && !(start == 0 && len == 0)
                     && !(start >= WAL && end <= WAL_END) { return -22; }
-                let slot = |pos: i64| {
+                let directory_entry = |pos: i64| {
                     let wal = (pos.clamp(WAL, WAL_END) - WAL) as usize;
                     match db_byte(pos) {
                         0..=2 => Some(wal + db_byte(pos)),
@@ -1229,7 +1229,7 @@ impl Files {
                         _ => None, // never widen a partial shared lock
                     }
                 };
-                let (Some(first), Some(last)) = (slot(start), slot(end)) else { return -22 };
+                let (Some(first), Some(last)) = (directory_entry(start), directory_entry(end)) else { return -22 };
                 (&mut file.readers, &mut file.writers, first..last)
             }
             _ => return -22,
@@ -1283,7 +1283,7 @@ impl Files {
     }
     // Redirected stdio has its own descriptor flags in the service.
     pub fn close_on_exec(&mut self) {
-        self.close_descriptors(Close::OnExec);
+        self.close_descriptors(DescriptorClose::OnExec);
     }
     pub fn drop_process_files(&mut self) {
         self.clear_handles(self.process);
@@ -1320,19 +1320,19 @@ impl Files {
         if self.temporary[i].fifo.is_some() { return -29; }
         self.temporary[i].allocate(&mut self.blocks, offset as usize, length as usize).err().unwrap_or(0)
     }
-    pub fn next_request(&mut self, slot: usize, wall_ms: u64) {
-        self.blocks.received_next(slot);
+    pub fn next_request(&mut self, endpoint_index: usize, wall_ms: u64) {
+        self.blocks.received_next(endpoint_index);
         self.blocks.sample_clock(wall_ms);
     }
-    pub fn map_file(&mut self, slot: usize, fd: u64, len: usize, prot: u64, pinned: impl Fn(usize) -> bool) -> i64 {
+    pub fn map_file(&mut self, endpoint_index: usize, fd: u64, len: usize, prot: u64, pinned: impl Fn(usize) -> bool) -> i64 {
         let handle = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
         let Node::Temporary(index) = handle.node else { return -19 };
         if prot == crate::shared_memory_mappings::guest_memory_layout::PRIVATE_SNAPSHOT {
             if !matches!(handle.status_flags & 3, 0 | 2) { return -13; }
-            return self.temporary[index].snapshot(&mut self.blocks, slot, len, pinned).map_or_else(|e| e, |i| i as i64);
+            return self.temporary[index].snapshot(&mut self.blocks, endpoint_index, len, pinned).map_or_else(|e| e, |i| i as i64);
         }
         if !matches!((handle.status_flags & 3, prot), (0, 1) | (2, 1 | 3)) { return -13; }
-        self.temporary[index].map(&mut self.blocks, slot, len, pinned).map_or_else(|e| e, |i| i as i64)
+        self.temporary[index].map(&mut self.blocks, endpoint_index, len, pinned).map_or_else(|e| e, |i| i as i64)
     }
     pub fn truncate(&mut self, fd: u64, len: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
@@ -1462,8 +1462,8 @@ impl Files {
         }
         if mount_for_child(path).is_some() {
             if let Some(index) = self.visible_file_index(path) {
-                let Some(slot) = self.whiteouts.get_mut(self.hidden) else { return -28 };
-                *slot = index;
+                let Some(whiteout) = self.whiteouts.get_mut(self.hidden) else { return -28 };
+                *whiteout = index;
                 self.hidden += 1;
                 return 0;
             }
@@ -1538,10 +1538,10 @@ impl Files {
             // Table slots give stable offsets even when a child exits between reads.
             let processes = pids.iter().enumerate().filter_map(|(i, &pid)|
                 (proc && pid != 0 && !pids[..i].contains(&pid)).then_some((i + 2, pid as usize)));
-            for (slot, value) in [(0, 0), (1, 0)].into_iter().chain(live).chain(processes) {
-                if slot < h.pos { continue; }
+            for (entry_index, value) in [(0, 0), (1, 0)].into_iter().chain(live).chain(processes) {
+                if entry_index < h.pos { continue; }
                 let mut digits = [0; 20];
-                let (name, inode, kind) = match slot {
+                let (name, inode, kind) = match entry_index {
                     0 => (b".".as_slice(), h.node.inode(), 4),
                     1 => (b"..".as_slice(), if proc { Node::Root } else { Node::Proc }.inode(), 4),
                     _ => {
@@ -1550,12 +1550,12 @@ impl Files {
                         else { (name, 0x10000 + value as u64, 10) }
                     }
                 };
-                let Some(n) = Self::dirent(&mut out[used..], slot + 1, name, inode, kind) else {
+                let Some(n) = Self::dirent(&mut out[used..], entry_index + 1, name, inode, kind) else {
                     if used == 0 { return Err(-22); }
                     self.position(h.description, h.pos);
                     return Ok(used);
                 };
-                h.pos = slot + 1;
+                h.pos = entry_index + 1;
                 used += n;
             }
             if !proc { self.position(h.description, h.pos); return Ok(used); }
@@ -1584,16 +1584,16 @@ impl Files {
                 (2 + TEMP_DIRS + TEMP_FILES + i, name, 0x800 + i as u64, 12));
             let dots = [(0, b".".as_slice(), h.node.inode(), 4), (1, b"..".as_slice(), parent_node.inode(), 4)];
             let mut used = 0;
-            for (slot, name, inode, kind) in dots.into_iter().chain(dirs.chain(files).chain(sockets).filter_map(|(slot, path, ino, kind)| {
+            for (entry_index, name, inode, kind) in dots.into_iter().chain(dirs.chain(files).chain(sockets).filter_map(|(entry_index, path, ino, kind)| {
                 let name = path.strip_prefix(parent)?.strip_prefix(b"/")?;
-                (!name.is_empty() && !name.contains(&b'/')).then_some((slot, name, ino, kind))
+                (!name.is_empty() && !name.contains(&b'/')).then_some((entry_index, name, ino, kind))
             })) {
-                if slot < h.pos { continue; }
-                let Some(n) = Self::dirent(&mut out[used..], slot + 1, name, inode, kind) else {
+                if entry_index < h.pos { continue; }
+                let Some(n) = Self::dirent(&mut out[used..], entry_index + 1, name, inode, kind) else {
                     if used == 0 { return Err(-22); } break;
                 };
                 used += n;
-                h.pos = slot + 1;
+                h.pos = entry_index + 1;
             }
             self.position(h.description, h.pos);
             return Ok(used);
@@ -1637,7 +1637,7 @@ impl Files {
             | Node::ProcessStat(..)
             | Node::Database
             | Node::Journal
-            | Node::Transfer
+            | Node::CapabilityTransfer
             | Node::ProxyConfig
             | Node::Hello
             | Node::Library

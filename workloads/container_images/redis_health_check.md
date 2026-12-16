@@ -4,7 +4,7 @@ On the R640, Redis 5.0.14 logged `Ready to accept connections`. The resource
 manager launched the image's `redis-cli ping` in another process VM in the
 same container. The client printed `PONG` and exited with status 0. Both
 binaries used the kernel guest's loopback path. Redis used four available
-thread slots and the client had a separate socket mailbox.
+thread slots and the client had a separate socket RPC endpoint.
 
 The [OCI recipe](oci.md) packages the pinned Redis binaries and their
 libraries. The image launches Redis directly and the deployment specifies
@@ -186,7 +186,7 @@ handles, and the boot image still limits the number of provisioned VMs.
 
 In this profile the manager uses ATTACH_SERVICE_VM with a container handle
 and an unstarted kernel namespace. The monitor checks that both use the same
-mailbox bank. STOP_CONTAINER requests retirement of every vCPU owned by that
+endpoint bank. STOP_CONTAINER requests retirement of every vCPU owned by that
 container and returns the number still live. A stopping container rejects
 new attachments and execs. Once stop returns zero the token expires and none of
 those vCPUs can run again. The monitor returns cleared VMCS slots and scrubbed

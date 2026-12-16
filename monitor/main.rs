@@ -63,21 +63,21 @@ use uefi_raw::{
     protocol::loaded_image::LoadedImageProtocol, table::system::SystemTable, Handle, Status,
 };
 
-// The loader and its static storage are part of the same EFI image as the kernel.
+// The loader and its static storage are part of the same EFI image as the monitor.
 #[repr(C, align(4096))]
-struct Tables {
+struct DescriptorTables {
     root: [AtomicU64; 512],
     pointers: [AtomicU64; 512],
     // One directory per GiB in the 39-bit identity map. Populate only used slots.
     directories: [[AtomicU64; 512]; 512],
 }
-static TABLES: Tables = Tables {
+static TABLES: DescriptorTables = DescriptorTables {
     root: [const { AtomicU64::new(0) }; 512],
     pointers: [const { AtomicU64::new(0) }; 512],
     directories: [const { [const { AtomicU64::new(0) }; 512] }; 512],
 };
 
-impl Tables {
+impl DescriptorTables {
     fn map_gib(&self, index: usize) -> Option<()> {
         let pointer = self.pointers.get(index)?;
         if pointer.load(Relaxed) != 0 {
@@ -128,7 +128,7 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
     let Some(runtime) = (unsafe { system.runtime_services.as_ref() }) else {
         return Status::INVALID_PARAMETER;
     };
-    let mut boot = Boot {
+    let mut boot = LaunchPacket {
         handle,
         system,
         services,
@@ -192,13 +192,13 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
 }
 
 // This token is private to EFI entry. A successful exit consumes it.
-struct Boot<'a> {
+struct LaunchPacket<'a> {
     handle: Handle,
     system: &'a SystemTable,
     services: &'a uefi_raw::table::boot::BootServices,
     runtime: &'a uefi_raw::table::runtime::RuntimeServices,
 }
-impl Boot<'_> {
+impl LaunchPacket<'_> {
     fn image(&self) -> Result<(u64, u64), Status> {
         let mut ptr = null_mut();
         // SAFETY: use the current image handle and the matching protocol GUID.
@@ -281,7 +281,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 }
 
 #[no_mangle]
-extern "win64" fn kernel() -> ! {
+extern "win64" fn monitor_main() -> ! {
     cpu_tables_and_registers::initialize_idt();
     scheduler::run()
 }

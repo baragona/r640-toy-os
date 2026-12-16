@@ -15,8 +15,8 @@ pub(crate) mod package { include!(env!("WORKLOAD_FILES")); }
 pub(crate) const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
     || matches!(option_env!("LINUX_SQLITE_FILE"), Some(flag) if matches!(flag.as_bytes(), b"1"));
 pub(crate) const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
-pub(crate) type DatabaseFile = in_memory_database_file::Storage<RAM_FILE_CAPACITY>;
-// Hardware backing is in the owning kernel VM's private zero-filled ELF
+pub(crate) type DatabaseFile = in_memory_database_file::DatabaseStorage<RAM_FILE_CAPACITY>;
+// Hardware backing is in the owning service VM's private zero-filled ELF
 // segments. Host fixtures own allocations with the same layout.
 #[cfg(not(test))]
 pub(crate) type FileBacking<T> = &'static T;
@@ -54,7 +54,7 @@ pub(crate) const WAL_LOCKS: usize = 9;
 #[path = "image_filesystem.rs"]
 mod image_filesystem;
 pub use image_filesystem::{ImageDirectory, IndexPart};
-#[cfg(any(test, kernel_index))]
+#[cfg(any(test, service_index))]
 pub use image_filesystem::PackedIndex;
 
 pub(crate) fn in_tree(path: &[u8], root: &[u8]) -> bool {

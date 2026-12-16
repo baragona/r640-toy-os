@@ -26,15 +26,15 @@ const DONE: u32 = 1;
 pub(super) fn run() -> ! {
     // DMA storage contains only atomic integers. Never lend device-owned memory
     // to the packet parser. Stage each completed frame in ordinary CPU-owned RAM.
-    let mut link = crate::shared_memory_mappings::Link::first();
+    let mut link = crate::shared_memory_mappings::SharedMappings::first();
     let mut scratch = [0u8; BUFFER + 6];
 
-    for slot in 0..SLOTS {
-        RX.0[slot].prepare_rx(&RECEIVED.0[slot]);
-        TX.0[slot]
+    for descriptor_index in 0..SLOTS {
+        RX.0[descriptor_index].prepare_rx(&RECEIVED.0[descriptor_index]);
+        TX.0[descriptor_index]
             .buffer
-            .store(SENDING.0[slot].as_ptr() as u64, Relaxed);
-        TX.0[slot].upper.store(DONE, Relaxed);
+            .store(SENDING.0[descriptor_index].as_ptr() as u64, Relaxed);
+        TX.0[descriptor_index].upper.store(DONE, Relaxed);
     }
     fence(Ordering::SeqCst);
     let mac = call(nic_driver_calls::START).to_le_bytes();

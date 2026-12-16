@@ -36,7 +36,7 @@ pub extern "C" fn startup_stack_writable(table: &guest_page_tables::LeafTable) -
 }
 
 #[no_mangle]
-pub extern "C" fn initial_stack(out: &mut initial_user_stack::InitialStack, boot: &launch_packet_limits::Boot, dispositions: &mut shim_local_syscalls::Dispositions, first: &mut shim_local_syscalls::ThreadContext) -> u64 {
+pub extern "C" fn initial_stack(out: &mut initial_user_stack::InitialStack, boot: &launch_packet_limits::LaunchPacket, dispositions: &mut shim_local_syscalls::SignalDispositions, first: &mut shim_local_syscalls::ThreadContext) -> u64 {
     let ids = if boot.exec_pid != 0 { boot.exec_pid } else { 1 };
     *first = shim_local_syscalls::ThreadContext { tid: u64::from(ids as u32), pid: ids as u32,
         parent_pid: (ids >> 32) as u32, ..Default::default() };

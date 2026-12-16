@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Brings up application processors after ExitBootServices: reserves the SIPI page, fills the trampoline, and sends INIT/SIPI.
-// Start the kernel and application cores after firmware exit; the UDP app may use the other socket.
+// Start the monitor and application cores after firmware exit; the UDP app may use the other socket.
 use core::arch::{global_asm, x86_64::__cpuid_count};
 use core::sync::atomic::{
     AtomicU32, AtomicU64, AtomicU8,
@@ -183,8 +183,8 @@ fn delay(ticks: u64) {
 struct Stack<const N: usize>([AtomicU8; N]);
 
 // Boot owns the permanent stacks. The scheduler supplies their size.
-pub struct Stacks<const N: usize>([Stack<N>; CORES - 1]);
-impl<const N: usize> Stacks<N> {
+pub struct ProcessorStacks<const N: usize>([Stack<N>; CORES - 1]);
+impl<const N: usize> ProcessorStacks<N> {
     pub const fn new() -> Self {
         assert!(N >= 128 * 1024 && N % PAGE == 0);
         Self([const { Stack([const { AtomicU8::new(0) }; N]) }; CORES - 1])
@@ -193,8 +193,8 @@ impl<const N: usize> Stacks<N> {
     pub fn launch_all(&'static self) -> Option<()> {
         static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         if STARTED.swap(true, Relaxed) { return None; }
-        for (slot, stack) in self.0.iter().enumerate() {
-            launch(slot + 1, &stack.0)?;
+        for (entry, stack) in self.0.iter().enumerate() {
+            launch(entry + 1, &stack.0)?;
         }
         Some(())
     }

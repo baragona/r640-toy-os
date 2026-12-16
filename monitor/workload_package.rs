@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Serves read/pread/mmap of files packaged into the workload image directly from the monitor.
 pub(super) const MAP_DENYWRITE: u64 = 0x800;
-use super::guest_memory::Ram;
+use super::guest_memory::GuestRam;
 use super::service_request_encoding::{PREAD, READ};
 use super::guest_memory_layout::{PackageTable, PROC_MAPS_INDEX};
 
-pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
+pub fn syscall(ram: &GuestRam, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
     let files = ram.image_files();
     if files.is_empty() || !matches!(nr, READ | PREAD | 9) {
         return None;
@@ -24,7 +24,7 @@ pub fn syscall(ram: &Ram, slots: &PackageTable, nr: u64, args: [u64; 6]) -> Opti
             ram.read_file_mappings(offset, &mut maps[..cap])
         } else {
             let pid = (index - super::guest_memory_layout::CMDLINE_BASE) as u32;
-            let Some(n) = ram.mailboxes().read_command(pid, offset, &mut maps[..cap]) else { return Some(Err(3)); };
+            let Some(n) = ram.endpoint_bank().read_command(pid, offset, &mut maps[..cap]) else { return Some(Err(3)); };
             n
         };
         &maps[..n]
@@ -90,10 +90,10 @@ mod tests {
                 .collect();
             let mut used = [false; 8];
             for (index, worker) in workers.into_iter().enumerate() {
-                let slot = (worker.join().unwrap() - super::super::guest_memory_layout::PACKAGE_FD) as usize;
-                assert!(!used[slot]);
-                used[slot] = true;
-                assert_eq!(table.lookup(super::super::guest_memory_layout::PACKAGE_FD + slot as u64), Some((index, 0)));
+                let entry = (worker.join().unwrap() - super::super::guest_memory_layout::PACKAGE_FD) as usize;
+                assert!(!used[entry]);
+                used[entry] = true;
+                assert_eq!(table.lookup(super::super::guest_memory_layout::PACKAGE_FD + entry as u64), Some((index, 0)));
             }
             assert_eq!(table.open(0, false), None);
         });

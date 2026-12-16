@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check direct Cargo edges, including build and target-specific dependencies."""
+"""Check workspace layering, documentation, and Rust naming conventions."""
 from graphlib import TopologicalSorter
 import json
 import re
@@ -35,6 +35,55 @@ class WorkspaceLayers(unittest.TestCase):
                         self.assertTrue((doc.parent / link).exists())
         for package in self.packages:
             self.assertTrue((package / "README.md").is_file(), package)
+
+    def retired_names(self):
+        glossary = (self.root / "GLOSSARY.md").read_text()
+        rows = [row.split("|") for row in glossary.splitlines() if row.startswith("| ")][2:]
+        terms = [row[1].strip() for row in rows]
+        self.assertEqual(len(terms), len(set(terms)), "duplicate glossary term")
+        rules = {word for row in rows for word in row[3].split()}
+        self.assertTrue({"mailbox", "lane", "kernel", "=slot"} <= rules)
+        return rules
+
+    @staticmethod
+    def naming_errors(source, rules):
+        # Only identifiers count. Comments and strings can describe an external ABI.
+        code = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', ' ', source, flags=re.S)
+        def parts(name):
+            return re.findall(r'[A-Z]+(?=[A-Z][a-z]|[0-9_]|$)|[A-Z]?[a-z]+|[0-9]+', name)
+
+        errors = set()
+        for name in set(re.findall(r'\b[A-Za-z_]\w*', code)):
+            if '=' + name.strip('_').lower() in rules or any(
+                    part.lower() in rules for part in parts(name)):
+                errors.add(name)
+        for name in re.findall(r'\bpub\s+(?:struct|enum|trait|union|type)\s+(\w+)', code):
+            if len(parts(name)) < 2:
+                errors.add(name)
+        return errors
+
+    def test_naming_examples(self):
+        source = """
+            pub struct Page;
+            pub struct RingReader;
+            fn reserve_slot_index() { let slot = RPC_MAILBOXES; }
+            mod kernel_service;
+            type StreamLane = usize;
+            // Linux kernel
+            const LABEL: &str = "mailbox";
+        """
+        self.assertEqual(self.naming_errors(source, self.retired_names()),
+                         {"Page", "slot", "RPC_MAILBOXES", "kernel_service", "StreamLane"})
+
+    def test_project_vocabulary(self):
+        rules = self.retired_names()
+        for path in self.root.rglob("*.rs"):
+            relative = path.relative_to(self.root)
+            if {"target", "out", "workloads"} & set(relative.parts):
+                continue
+            with self.subTest(source=relative):
+                self.assertEqual(self.naming_errors(path.stem, rules), set())
+                self.assertEqual(self.naming_errors(path.read_text(), rules), set())
 
     def test_rust_source_whitespace(self):
         for path in self.root.rglob("*.rs"):

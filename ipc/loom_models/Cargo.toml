@@ -1,7 +1,7 @@
 # Standalone check crate for ipc/: Loom ordering tests (--cfg loom) and an
-# optional cargo-fuzz record fuzzer over lane.rs and shared_region.rs.
+# optional cargo-fuzz record fuzzer over byte_ring.rs and shared_region.rs.
 [package]
-name = "lane-checks"
+name = "byte-ring-checks"
 version = "0.1.0"
 edition = "2021"
 publish = false

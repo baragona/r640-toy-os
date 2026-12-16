@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! File-backed guest virtual mappings for the process's own proc maps file.
-use super::{workload::FILES, Ram, LINUX_END, PAGE};
+use super::{workload::FILES, GuestRam, LINUX_END, PAGE};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -13,7 +13,7 @@ impl FileMappings {
         self.0.get(page).map_or(0, |v| v.load(Relaxed))
     }
     pub(super) fn set(&self, page: usize, value: u64) {
-        if let Some(slot) = self.0.get(page) { slot.store(value, Relaxed); }
+        if let Some(entry) = self.0.get(page) { entry.store(value, Relaxed); }
     }
 }
 
@@ -31,7 +31,7 @@ impl Write for Window<'_> {
     }
 }
 
-impl Ram {
+impl GuestRam {
     pub fn map_shared_package(&self, index: usize, offset: usize, len: usize) -> Result<usize, i32> {
         let start = self.map_packaged_file(index, offset, 0, len, 1, false)?;
         for page in start / PAGE..start / PAGE + len.div_ceil(PAGE) {

@@ -4,10 +4,10 @@
 
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-// The kernel vCPU serializes filesystem calls. Keep file contents off its stack.
-pub struct Storage<const N: usize>([AtomicU8; N]);
+// The service vCPU serializes filesystem calls. Keep file contents off its stack.
+pub struct DatabaseStorage<const N: usize>([AtomicU8; N]);
 
-impl<const N: usize> Storage<N> {
+impl<const N: usize> DatabaseStorage<N> {
     pub const fn new() -> Self {
         Self([const { AtomicU8::new(0) }; N])
     }
@@ -53,7 +53,7 @@ mod tests {
     use super::*;
     #[test]
     fn growth_zeroes_holes_and_failed_writes_preserve_data() {
-        let file = Storage::<6>::new();
+        let file = DatabaseStorage::<6>::new();
         let mut len = 0;
         file.write(&mut len, 0, b"abcdef").unwrap();
         file.resize(&mut len, 1).unwrap();

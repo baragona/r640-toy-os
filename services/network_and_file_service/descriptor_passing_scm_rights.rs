@@ -2,8 +2,8 @@
 // SCM_RIGHTS: queues descriptors passed over local Unix sockets until the receiver installs them in its own table.
 //! Pending SCM_RIGHTS references are local to this service. No descriptor
 //! number from the sender is used as a receiver slot.
-use super::{Events, Object, Delivery, OBJECTS};
-use crate::{open_files::Files, shared_memory_mappings::guest_memory_layout::{PackageTable, RIGHTS_LIMIT}};
+use super::{EventDescriptors, Object, Delivery, OBJECTS};
+use crate::{open_files::OpenFiles, shared_memory_mappings::guest_memory_layout::{PackageTable, RIGHTS_LIMIT}};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pool { Socket, File, Package }
@@ -56,7 +56,7 @@ trait TransferPool {
     }
 }
 
-impl TransferPool for Events<'_> {
+impl TransferPool for EventDescriptors<'_> {
     fn pool(&self) -> Pool { Pool::Socket }
     fn hold(&mut self, fd: u64, receiver: usize) -> Result<Option<u16>, i64> {
         let Some(i) = self.index(fd) else { return Ok(None); };
@@ -73,7 +73,7 @@ impl TransferPool for Events<'_> {
     fn release_held(&mut self, id: u16) { self.release(id.into()); }
 }
 
-impl TransferPool for Files {
+impl TransferPool for OpenFiles {
     fn pool(&self) -> Pool { Pool::File }
     fn hold(&mut self, fd: u64, _: usize) -> Result<Option<u16>, i64> {
         Ok(self.hold_file(fd))
@@ -91,15 +91,15 @@ impl TransferPool for PackageTable<'_> {
     fn release_held(&mut self, id: u16) { self.drop_package(id); }
 }
 
-impl Events<'_> {
+impl EventDescriptors<'_> {
     // One registry determines both lookup order and the recipient of
     // install/release. Only the service constructs these handles.
-    fn transfer_pools<'a>(&'a mut self, files: &'a mut Files, packages: &'a mut PackageTable<'_>)
+    fn transfer_pools<'a>(&'a mut self, files: &'a mut OpenFiles, packages: &'a mut PackageTable<'_>)
         -> [&'a mut dyn TransferPool; 3] {
         [self, packages, files]
     }
 
-    fn finish_right(&mut self, files: &mut Files, mut packages: PackageTable<'_>,
+    fn finish_right(&mut self, files: &mut OpenFiles, mut packages: PackageTable<'_>,
         right: Held, install: Option<bool>) -> Option<u64> {
         self.transfer_pools(files, &mut packages).into_iter()
             .find(|pool| pool.pool() == right.pool)?.finish(right.id, install)
@@ -107,13 +107,13 @@ impl Events<'_> {
 
     // Closing the last alias (including at exec) can discard a packet.
     // Drain before the next service request, while all three pools are available.
-    pub fn discard_rights(&mut self, files: &mut Files, packages: PackageTable<'_>) {
+    pub fn discard_rights(&mut self, files: &mut OpenFiles, packages: PackageTable<'_>) {
         while let Some(batch) = self.rights.pop_discarded() {
             for right in batch.0.into_iter().flatten() { self.finish_right(files, packages, right, None); }
         }
     }
 
-    pub fn send_rights(&mut self, files: &mut Files, mut packages: PackageTable<'_>, fd: u64,
+    pub fn send_rights(&mut self, files: &mut OpenFiles, mut packages: PackageTable<'_>, fd: u64,
         input: &[u8], sender: u32, rights: &[u8]) -> i64 {
         if rights.is_empty() || rights.len() % 4 != 0 || rights.len() > RIGHTS_LIMIT * 4 { return -22; }
         let Some(Object::LocalStream { peer: Some(to), delivery, .. }) =
@@ -128,11 +128,11 @@ impl Events<'_> {
         }
         if self.rights.packets[to].0[0].is_some() { return -11; }
         let mut batch = Batch::EMPTY;
-        let held = batch.0.iter_mut().zip(rights.as_chunks::<4>().0).try_for_each(|(slot, bytes)| {
+        let held = batch.0.iter_mut().zip(rights.as_chunks::<4>().0).try_for_each(|(destination, bytes)| {
             let source = u64::from(u32::from_le_bytes(*bytes));
             for pool in self.transfer_pools(files, &mut packages) {
                 if let Some(id) = pool.hold(source, to)? {
-                    *slot = Some(Held { pool: pool.pool(), id });
+                    *destination = Some(Held { pool: pool.pool(), id });
                     return Ok(());
                 }
             }
@@ -146,7 +146,7 @@ impl Events<'_> {
         result
     }
 
-    pub fn take_rights(&mut self, files: &mut Files, packages: PackageTable<'_>, fd: u64,
+    pub fn take_rights(&mut self, files: &mut OpenFiles, packages: PackageTable<'_>, fd: u64,
         cloexec: bool, output: &mut [i32]) -> (usize, bool) {
         let Some(i) = self.index(fd) else { return (0, false); };
         let batch = core::mem::replace(&mut self.rights.packets[i], Batch::EMPTY);
@@ -168,14 +168,14 @@ impl Events<'_> {
 
 #[test]
 fn mixed_rights_preserve_order_offsets_and_unlinked_data() {
-    let mut e = Events::new();
+    let mut e = EventDescriptors::new();
     let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
     let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(&pages);
     let sender = pool.table(0).unwrap();
     let receiver = pool.table(1).unwrap();
-    let mut files = Files::new();
+    let mut files = OpenFiles::new();
     let [tx, rx] = e.socket_pair(5).unwrap().map(|fd| fd as u64);
-    e.inherit(crate::open_descriptions::Fork::new(0, 1).unwrap()).unwrap();
+    e.inherit(crate::open_descriptions::DescriptorFork::new(0, 1).unwrap()).unwrap();
     let [a, b] = e.socket_pair(1).unwrap().map(|fd| fd as u64);
     let file = files.create_temp((-100i64) as u64, b"/tmp/batch", 0x42, 0o600).unwrap() as u64;
     assert_eq!(files.write(file, b"abc"), Ok(3));
@@ -210,11 +210,11 @@ fn mixed_rights_preserve_order_offsets_and_unlinked_data() {
 
 #[test]
 fn stream_rights_belong_to_the_first_byte_of_the_send() {
-    let mut e = Events::new();
+    let mut e = EventDescriptors::new();
     let pages = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::test_pages();
     let pool = crate::shared_memory_mappings::guest_memory_layout::PackageSlots::replies(&pages);
     let packages = pool.table(0).unwrap();
-    let mut files = Files::new();
+    let mut files = OpenFiles::new();
     let [tx, rx] = e.socket_pair(1).unwrap().map(|fd| fd as u64);
     let [a, b] = e.socket_pair(1).unwrap();
     let rights = a.to_le_bytes();

@@ -1,17 +1,29 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-// Per-VM capability namespaces: handle slots holding monitor-written rights (signals, pages, mailboxes, namespaces) and device/bank grants.
+// Per-VM capability namespaces: handle slots holding monitor-written rights (signals, pages, endpoint bank, namespaces) and device/bank grants.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct VmId(pub usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct VcpuId(pub usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct EndpointIndex(pub usize);
 
 // Guest handles name slots in the calling VM's namespace. Object references
 // in slots are written by the monitor and never decoded from guest arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Right {
+pub enum CapabilityRight {
     Signal(usize),
     Retire(usize),
     Namespace(usize),
     Page { vm: usize, index: usize },
-    Mailbox(usize),
-    Reply { mailbox: usize, vcpu: usize },
+    RpcEndpoint(usize),
+    Reply { endpoint_index: EndpointIndex, vcpu: VcpuId },
     Schedule { vm: usize, vcpus: usize, cores: u32 },
     Wait,
     DeviceGrant { vm: usize },
@@ -20,80 +32,80 @@ pub enum Right {
 }
 
 #[derive(Clone, Copy)]
-pub struct Space<const N: usize>([Option<Right>; N]);
+pub struct CapabilityTable<const N: usize>([Option<CapabilityRight>; N]);
 
-impl<const N: usize> Space<N> {
+impl<const N: usize> CapabilityTable<N> {
     pub const fn new() -> Self {
         Self([None; N])
     }
 
-    pub fn install(&mut self, handle: usize, right: Right) -> Option<()> {
-        let slot = self.0.get_mut(handle)?;
-        if slot.is_some() {
+    pub fn install(&mut self, handle: usize, right: CapabilityRight) -> Option<()> {
+        let entry = self.0.get_mut(handle)?;
+        if entry.is_some() {
             return None;
         }
-        *slot = Some(right);
+        *entry = Some(right);
         Some(())
     }
 
-    pub(super) fn remove(&mut self, slot: usize, expected: Right) -> Option<()> {
-        let entry = self.0.get_mut(slot)?;
+    pub(super) fn remove(&mut self, entry: usize, expected: CapabilityRight) -> Option<()> {
+        let entry = self.0.get_mut(entry)?;
         if *entry != Some(expected) { return None; }
         *entry = None;
         Some(())
     }
 
     pub fn free_bank(&self) -> Option<u32> {
-        let slot = self.0.iter().position(|entry| matches!(entry, Some(Right::MemoryBank(_))))?;
-        u32::try_from(slot).ok()
+        let entry = self.0.iter().position(|entry| matches!(entry, Some(CapabilityRight::MemoryBank(_))))?;
+        u32::try_from(entry).ok()
     }
 
-    pub fn mailbox_handles(&self, mailbox: usize) -> (u32, u32) {
-        let handle = |predicate: &dyn Fn(&Option<Right>) -> bool|
-            self.0.iter().position(predicate).and_then(|slot| u32::try_from(slot).ok()).unwrap_or(u32::MAX);
-        (handle(&|entry| *entry == Some(Right::Mailbox(mailbox))),
-         handle(&|entry| matches!(entry, Some(Right::Reply { mailbox: id, .. }) if *id == mailbox)))
+    pub fn endpoint_handles(&self, endpoint_index: usize) -> (u32, u32) {
+        let handle = |predicate: &dyn Fn(&Option<CapabilityRight>) -> bool|
+            self.0.iter().position(predicate).and_then(|entry| u32::try_from(entry).ok()).unwrap_or(u32::MAX);
+        (handle(&|entry| *entry == Some(CapabilityRight::RpcEndpoint(endpoint_index))),
+         handle(&|entry| matches!(entry, Some(CapabilityRight::Reply { endpoint_index: id, .. }) if id.0 == endpoint_index)))
     }
 
-    fn handle(&self, right: Right) -> Option<u32> {
-        let slot = self.0.iter().position(|entry| *entry == Some(right))?;
-        u32::try_from(slot).ok()
+    fn handle(&self, right: CapabilityRight) -> Option<u32> {
+        let entry = self.0.iter().position(|entry| *entry == Some(right))?;
+        u32::try_from(entry).ok()
     }
 
     pub fn control_handles(&self, schedule: u64) -> (u32, u32) {
-        let Some(Right::Schedule { vm, .. }) = self.get(schedule) else {
+        let Some(CapabilityRight::Schedule { vm, .. }) = self.get(schedule) else {
             return (u32::MAX, u32::MAX);
         };
-        (self.handle(Right::Signal(vm)).unwrap_or(u32::MAX),
-         self.handle(Right::Retire(vm)).unwrap_or(u32::MAX))
+        (self.handle(CapabilityRight::Signal(vm)).unwrap_or(u32::MAX),
+         self.handle(CapabilityRight::Retire(vm)).unwrap_or(u32::MAX))
     }
 
     pub fn namespace_for_schedule(&self, schedule: u64) -> Option<u32> {
-        let Right::Schedule { vm, .. } = self.get(schedule)? else { return None };
-        self.handle(Right::Namespace(vm))
+        let CapabilityRight::Schedule { vm, .. } = self.get(schedule)? else { return None };
+        self.handle(CapabilityRight::Namespace(vm))
     }
 
     pub fn device_grant(&self, namespace: u64) -> Option<u32> {
-        let Right::Namespace(vm) = self.get(namespace)? else { return None };
-        self.handle(Right::DeviceGrant { vm })
+        let CapabilityRight::Namespace(vm) = self.get(namespace)? else { return None };
+        self.handle(CapabilityRight::DeviceGrant { vm })
     }
 
-    pub fn contains(&self, right: Right) -> bool { self.0.contains(&Some(right)) }
+    pub fn contains(&self, right: CapabilityRight) -> bool { self.0.contains(&Some(right)) }
 
-    pub fn get(&self, handle: u64) -> Option<Right> {
+    pub fn get(&self, handle: u64) -> Option<CapabilityRight> {
         *self.0.get(usize::try_from(handle).ok()?)?
     }
 }
 
 // Move the one-shot assignment authority into the DMA owner's driver handle.
 pub fn assign_device<const S: usize, const D: usize>(
-    issuer: &mut Space<S>, namespace: u64, source: usize, vm: usize, dest: &mut Space<D>,
+    issuer: &mut CapabilityTable<S>, namespace: u64, source: usize, vm: usize, dest: &mut CapabilityTable<D>,
 ) -> Option<()> {
-    let grant = Right::DeviceGrant { vm };
-    if issuer.get(namespace) != Some(Right::Namespace(vm)) || issuer.get(source as u64) != Some(grant) {
+    let grant = CapabilityRight::DeviceGrant { vm };
+    if issuer.get(namespace) != Some(CapabilityRight::Namespace(vm)) || issuer.get(source as u64) != Some(grant) {
         return None;
     }
-    dest.install(0, Right::Device)?;
+    dest.install(0, CapabilityRight::Device)?;
     issuer.remove(source, grant)
 }
 
@@ -102,42 +114,42 @@ pub fn assign_device<const S: usize, const D: usize>(
 #[derive(Clone, Copy)]
 pub struct BankReservation { pub bank: usize, handle: usize, pub heap: super::guest_memory::HeapBudget }
 impl BankReservation {
-    pub fn reserve<const N: usize>(slot: &mut Option<Self>, issuer: &mut Space<N>, handle: usize) -> Option<()> {
-        if slot.is_some() { return None; }
-        let right @ Right::MemoryBank(bank) = issuer.get(handle as u64)? else { return None };
+    pub fn reserve<const N: usize>(reservation: &mut Option<Self>, issuer: &mut CapabilityTable<N>, handle: usize) -> Option<()> {
+        if reservation.is_some() { return None; }
+        let right @ CapabilityRight::MemoryBank(bank) = issuer.get(handle as u64)? else { return None };
         issuer.remove(handle, right)?;
-        *slot = Some(Self { bank, handle, heap: super::guest_memory::HeapBudget::FULL });
+        *reservation = Some(Self { bank, handle, heap: super::guest_memory::HeapBudget::FULL });
         Some(())
     }
-    pub fn cancel<const N: usize>(slot: &mut Option<Self>, issuer: &mut Space<N>, handle: usize) -> Option<()> {
-        let reservation = slot.as_ref()?;
-        if reservation.handle != handle { return None; }
-        issuer.install(handle, Right::MemoryBank(reservation.bank))?;
-        *slot = None;
+    pub fn cancel<const N: usize>(reservation: &mut Option<Self>, issuer: &mut CapabilityTable<N>, handle: usize) -> Option<()> {
+        let current = reservation.as_ref()?;
+        if current.handle != handle { return None; }
+        issuer.install(handle, CapabilityRight::MemoryBank(current.bank))?;
+        *reservation = None;
         Some(())
     }
 }
 // A caller must hold both the destination namespace and the exact right.
-pub struct Transfer { pub vm: usize, slot: usize, right: Right }
-impl Transfer {
-    pub fn resolve<const N: usize>(caller: &Space<N>, namespace: u64, operand: u32) -> Option<Self> {
-        let Right::Namespace(vm) = caller.get(namespace)? else { return None };
+pub struct CapabilityTransfer { pub vm: VmId, reservation: usize, right: CapabilityRight }
+impl CapabilityTransfer {
+    pub fn resolve<const N: usize>(caller: &CapabilityTable<N>, namespace: u64, operand: u32) -> Option<Self> {
+        let CapabilityRight::Namespace(vm) = caller.get(namespace)? else { return None };
         let right = caller.get(u64::from(operand >> 8))?;
         match right {
-            Right::Page { vm: owner, .. } if owner == vm => (),
-            Right::Wait | Right::Retire(_) | Right::Signal(_) | Right::Reply { .. } => (),
+            CapabilityRight::Page { vm: owner, .. } if owner == vm => (),
+            CapabilityRight::Wait | CapabilityRight::Retire(_) | CapabilityRight::Signal(_) | CapabilityRight::Reply { .. } => (),
             _ => return None,
         }
-        Some(Self { vm, slot: (operand & 255) as usize, right })
+        Some(Self { vm: VmId(vm), reservation: (operand & 255) as usize, right })
     }
-    pub fn is_page(&self) -> bool { matches!(self.right, Right::Page { .. }) }
-    pub fn grant<const N: usize>(&self, dest: &mut Space<N>) -> Option<()> {
-        dest.install(self.slot, self.right)
+    pub fn is_page(&self) -> bool { matches!(self.right, CapabilityRight::Page { .. }) }
+    pub fn grant<const N: usize>(&self, dest: &mut CapabilityTable<N>) -> Option<()> {
+        dest.install(self.reservation, self.right)
     }
-    pub fn revoke<const N: usize>(&self, dest: &mut Space<N>, unmap: impl FnOnce(usize) -> Option<()>) -> Option<()> {
+    pub fn revoke<const N: usize>(&self, dest: &mut CapabilityTable<N>, unmap: impl FnOnce(usize) -> Option<()>) -> Option<()> {
         let mut next = *dest;
-        next.remove(self.slot, self.right)?;
-        if let Right::Page { index, .. } = self.right {
+        next.remove(self.reservation, self.right)?;
+        if let CapabilityRight::Page { index, .. } = self.right {
             if !next.0.contains(&Some(self.right)) { unmap(index)?; }
         }
         *dest = next;
@@ -150,46 +162,46 @@ mod tests {
     use super::*;
     #[test]
     fn control_discovery_returns_only_live_rights_for_the_scheduled_vm() {
-        let mut caps = Space::<16>::new();
-        caps.install(2, Right::Schedule { vm: 3, vcpus: 1, cores: 1 }).unwrap();
-        caps.install(8, Right::Retire(4)).unwrap();
-        caps.install(9, Right::Signal(3)).unwrap();
+        let mut caps = CapabilityTable::<16>::new();
+        caps.install(2, CapabilityRight::Schedule { vm: 3, vcpus: 1, cores: 1 }).unwrap();
+        caps.install(8, CapabilityRight::Retire(4)).unwrap();
+        caps.install(9, CapabilityRight::Signal(3)).unwrap();
         assert_eq!(caps.control_handles(2), (9, u32::MAX));
         assert_eq!(caps.control_handles(9), (u32::MAX, u32::MAX));
-        caps.install(12, Right::Retire(3)).unwrap();
-        caps.remove(9, Right::Signal(3)).unwrap();
+        caps.install(12, CapabilityRight::Retire(3)).unwrap();
+        caps.remove(9, CapabilityRight::Signal(3)).unwrap();
         assert_eq!(caps.control_handles(2), (u32::MAX, 12));
     }
 
     #[test]
     fn discovering_a_namespace_requires_both_rights_for_the_same_vm() {
-        let mut caps = Space::<12>::new();
-        caps.install(3, Right::Schedule { vm: 1, vcpus: 2, cores: 3 }).unwrap();
-        caps.install(4, Right::Namespace(3)).unwrap();
+        let mut caps = CapabilityTable::<12>::new();
+        caps.install(3, CapabilityRight::Schedule { vm: 1, vcpus: 2, cores: 3 }).unwrap();
+        caps.install(4, CapabilityRight::Namespace(3)).unwrap();
         assert_eq!(caps.namespace_for_schedule(3), None);
-        caps.install(11, Right::Namespace(1)).unwrap();
+        caps.install(11, CapabilityRight::Namespace(1)).unwrap();
         assert_eq!(caps.namespace_for_schedule(3), Some(11));
         assert_eq!(caps.namespace_for_schedule(11), None);
     }
     #[test]
-    fn discover_mailbox_and_bound_reply_in_sparse_slots() {
-        let mut caps = Space::<12>::new();
-        caps.install(9, Right::Mailbox(2)).unwrap();
-        caps.install(1, Right::Reply { mailbox: 1, vcpu: 2 }).unwrap();
-        assert_eq!(caps.mailbox_handles(2), (9, u32::MAX));
-        let bound = Right::Reply { mailbox: 2, vcpu: 4 };
+    fn discover_endpoint_index_and_bound_reply_in_sparse_slots() {
+        let mut caps = CapabilityTable::<12>::new();
+        caps.install(9, CapabilityRight::RpcEndpoint(2)).unwrap();
+        caps.install(1, CapabilityRight::Reply { endpoint_index: EndpointIndex(1), vcpu: VcpuId(2) }).unwrap();
+        assert_eq!(caps.endpoint_handles(2), (9, u32::MAX));
+        let bound = CapabilityRight::Reply { endpoint_index: EndpointIndex(2), vcpu: VcpuId(4) };
         caps.install(6, bound).unwrap();
-        assert_eq!(caps.mailbox_handles(2), (9, 6));
+        assert_eq!(caps.endpoint_handles(2), (9, 6));
         caps.remove(6, bound).unwrap();
-        assert_eq!(caps.mailbox_handles(2), (9, u32::MAX));
-        assert_eq!(caps.mailbox_handles(usize::MAX), (u32::MAX, u32::MAX));
+        assert_eq!(caps.endpoint_handles(2), (9, u32::MAX));
+        assert_eq!(caps.endpoint_handles(usize::MAX), (u32::MAX, u32::MAX));
     }
     #[test]
     fn bank_discovery_follows_live_handles_in_a_sparse_namespace() {
-        let mut issuer = Space::<9>::new();
-        issuer.install(1, Right::Namespace(0)).unwrap();
-        issuer.install(5, Right::MemoryBank(1)).unwrap();
-        issuer.install(8, Right::MemoryBank(0)).unwrap();
+        let mut issuer = CapabilityTable::<9>::new();
+        issuer.install(1, CapabilityRight::Namespace(0)).unwrap();
+        issuer.install(5, CapabilityRight::MemoryBank(1)).unwrap();
+        issuer.install(8, CapabilityRight::MemoryBank(0)).unwrap();
         let (mut first, mut second) = (None, None);
         assert_eq!(issuer.free_bank(), Some(5));
         BankReservation::reserve(&mut first, &mut issuer, 5).unwrap();
@@ -202,35 +214,35 @@ mod tests {
     #[test]
     fn cancelling_a_bank_discards_its_heap_budget_only_on_success() {
         use super::super::guest_memory::HeapBudget;
-        let mut issuer = Space::<2>::new();
-        issuer.install(1, Right::MemoryBank(0)).unwrap();
-        let mut slot = None;
-        BankReservation::reserve(&mut slot, &mut issuer, 1).unwrap();
+        let mut issuer = CapabilityTable::<2>::new();
+        issuer.install(1, CapabilityRight::MemoryBank(0)).unwrap();
+        let mut reservation = None;
+        BankReservation::reserve(&mut reservation, &mut issuer, 1).unwrap();
         let small = HeapBudget::pages(1).unwrap();
-        slot.as_mut().unwrap().heap = small;
-        assert!(BankReservation::cancel(&mut slot, &mut issuer, 0).is_none());
-        assert_eq!(slot.unwrap().heap, small);
-        BankReservation::cancel(&mut slot, &mut issuer, 1).unwrap();
-        BankReservation::reserve(&mut slot, &mut issuer, 1).unwrap();
-        assert_eq!(slot.unwrap().heap, HeapBudget::FULL);
+        reservation.as_mut().unwrap().heap = small;
+        assert!(BankReservation::cancel(&mut reservation, &mut issuer, 0).is_none());
+        assert_eq!(reservation.unwrap().heap, small);
+        BankReservation::cancel(&mut reservation, &mut issuer, 1).unwrap();
+        BankReservation::reserve(&mut reservation, &mut issuer, 1).unwrap();
+        assert_eq!(reservation.unwrap().heap, HeapBudget::FULL);
     }
     #[test]
     fn device_assignment_is_bound_to_the_dma_owner_and_consumed_on_success() {
-        let mut issuer = Space::<3>::new();
-        issuer.install(0, Right::Namespace(0)).unwrap();
-        issuer.install(1, Right::Namespace(1)).unwrap();
-        issuer.install(2, Right::DeviceGrant { vm: 1 }).unwrap();
+        let mut issuer = CapabilityTable::<3>::new();
+        issuer.install(0, CapabilityRight::Namespace(0)).unwrap();
+        issuer.install(1, CapabilityRight::Namespace(1)).unwrap();
+        issuer.install(2, CapabilityRight::DeviceGrant { vm: 1 }).unwrap();
         assert_eq!(issuer.device_grant(0), None);
         assert_eq!(issuer.device_grant(2), None);
         assert_eq!(issuer.device_grant(1), Some(2));
-        let mut dest = Space::<1>::new();
+        let mut dest = CapabilityTable::<1>::new();
         assert!(assign_device(&mut issuer, 0, 2, 0, &mut dest).is_none());
         assert!(assign_device(&mut issuer, 0, 2, 1, &mut dest).is_none());
-        dest.install(0, Right::Wait).unwrap();
+        dest.install(0, CapabilityRight::Wait).unwrap();
         assert!(assign_device(&mut issuer, 1, 2, 1, &mut dest).is_none());
-        dest.remove(0, Right::Wait).unwrap();
+        dest.remove(0, CapabilityRight::Wait).unwrap();
         assign_device(&mut issuer, 1, 2, 1, &mut dest).unwrap();
-        assert_eq!(dest.get(0), Some(Right::Device));
+        assert_eq!(dest.get(0), Some(CapabilityRight::Device));
         assert_eq!(issuer.get(2), None);
         assert_eq!(issuer.device_grant(1), None);
     }
@@ -238,20 +250,20 @@ mod tests {
     fn all_transitions_of_a_three_slot_two_frame_namespace_match_the_model() {
         // Every slot is empty or names one of two frames. Enumerating all 27
         // states also covers every successor, regardless of operation history.
-        let mut issuer = Space::<3>::new();
-        issuer.install(0, Right::Namespace(0)).unwrap();
-        let page = |index| Right::Page { vm: 0, index };
+        let mut issuer = CapabilityTable::<3>::new();
+        issuer.install(0, CapabilityRight::Namespace(0)).unwrap();
+        let page = |index| CapabilityRight::Page { vm: 0, index };
         for frame in 0..2 { issuer.install(frame + 1, page(frame)).unwrap(); }
         for state in 0..27usize {
             let model: [usize; 3] = core::array::from_fn(|i| state / 3usize.pow(i as u32) % 3);
-            let mut initial = Space::<3>::new();
-            for (slot, &value) in model.iter().enumerate() {
-                if value != 0 { initial.install(slot, page(value - 1)).unwrap(); }
+            let mut initial = CapabilityTable::<3>::new();
+            for (handle_index, &value) in model.iter().enumerate() {
+                if value != 0 { initial.install(handle_index, page(value - 1)).unwrap(); }
             }
             for frame in 0..2 {
                 let value = frame + 1;
-                for slot in 0..3 {
-                    let transfer = Transfer::resolve(&issuer, 0, ((value << 8) | slot) as u32).unwrap();
+                for handle_index in 0..3 {
+                    let transfer = CapabilityTransfer::resolve(&issuer, 0, ((value << 8) | handle_index) as u32).unwrap();
                     for (grant, unmap_ok) in [(true, true), (false, true), (false, false)] {
                         let mut actual = initial;
                         let mut unmapped = Vec::new();
@@ -263,14 +275,14 @@ mod tests {
                                 unmap_ok.then_some(())
                             })
                         };
-                        let last = !grant && model[slot] == value
+                        let last = !grant && model[handle_index] == value
                             && model.iter().filter(|&&v| v == value).count() == 1;
-                        let accepted = if grant { model[slot] == 0 }
-                            else { model[slot] == value && (!last || unmap_ok) };
+                        let accepted = if grant { model[handle_index] == 0 }
+                            else { model[handle_index] == value && (!last || unmap_ok) };
                         assert_eq!(result.is_some(), accepted);
                         assert_eq!(unmapped.as_slice(), if last { core::slice::from_ref(&frame) } else { &[] });
                         for (i, &old) in model.iter().enumerate() {
-                            let expected = if i == slot && accepted {
+                            let expected = if i == handle_index && accepted {
                                 if grant { value } else { 0 }
                             } else { old };
                             assert_eq!(actual.get(i as u64), expected.checked_sub(1).map(page));
@@ -282,48 +294,48 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_grant_preserves_the_mailbox_and_vcpu_selected_by_the_issuer() {
-        let mut issuer = Space::<3>::new();
-        let mut receiver = Space::<4>::new();
-        issuer.install(0, Right::Namespace(1)).unwrap();
-        issuer.install(1, Right::Reply { mailbox: 3, vcpu: 5 }).unwrap();
-        let transfer = Transfer::resolve(&issuer, 0, 0x102).unwrap();
+    fn a_reply_grant_preserves_the_endpoint_index_and_vcpu_selected_by_the_issuer() {
+        let mut issuer = CapabilityTable::<3>::new();
+        let mut receiver = CapabilityTable::<4>::new();
+        issuer.install(0, CapabilityRight::Namespace(1)).unwrap();
+        issuer.install(1, CapabilityRight::Reply { endpoint_index: EndpointIndex(3), vcpu: VcpuId(5) }).unwrap();
+        let transfer = CapabilityTransfer::resolve(&issuer, 0, 0x102).unwrap();
         transfer.grant(&mut receiver).unwrap();
-        assert_eq!(receiver.get(2), Some(Right::Reply { mailbox: 3, vcpu: 5 }));
-        assert!(Transfer::resolve(&issuer, 0, 0x202).is_none());
+        assert_eq!(receiver.get(2), Some(CapabilityRight::Reply { endpoint_index: EndpointIndex(3), vcpu: VcpuId(5) }));
+        assert!(CapabilityTransfer::resolve(&issuer, 0, 0x202).is_none());
         transfer.revoke(&mut receiver, |_| unreachable!()).unwrap();
         assert_eq!(receiver.get(2), None);
     }
     #[test]
     fn grants_require_both_handles_and_revocation_matches_the_installed_right() {
-        let mut root = Space::<4>::new();
-        root.install(0, Right::Namespace(2)).unwrap();
-        root.install(1, Right::Signal(3)).unwrap();
-        root.install(2, Right::Device).unwrap();
-        root.install(3, Right::Wait).unwrap();
-        let mut dest = Space::<2>::new();
-        let grant = Transfer::resolve(&root, 0, 0x101).unwrap();
-        assert_eq!(grant.vm, 2);
-        assert!(Transfer::resolve(&root, 1, 0x101).is_none());
-        assert!(Transfer::resolve(&root, 0, 0x201).is_none());
-        assert!(Transfer::resolve(&root, 0, 0x1000101).is_none());
+        let mut root = CapabilityTable::<4>::new();
+        root.install(0, CapabilityRight::Namespace(2)).unwrap();
+        root.install(1, CapabilityRight::Signal(3)).unwrap();
+        root.install(2, CapabilityRight::Device).unwrap();
+        root.install(3, CapabilityRight::Wait).unwrap();
+        let mut dest = CapabilityTable::<2>::new();
+        let grant = CapabilityTransfer::resolve(&root, 0, 0x101).unwrap();
+        assert_eq!(grant.vm, VmId(2));
+        assert!(CapabilityTransfer::resolve(&root, 1, 0x101).is_none());
+        assert!(CapabilityTransfer::resolve(&root, 0, 0x201).is_none());
+        assert!(CapabilityTransfer::resolve(&root, 0, 0x1000101).is_none());
         assert_eq!(grant.grant(&mut dest), Some(()));
         assert_eq!(grant.grant(&mut dest), None);
-        assert_eq!(Transfer::resolve(&root, 0, 0x301).unwrap().revoke(&mut dest, |_| unreachable!()), None);
-        assert_eq!(dest.get(1), Some(Right::Signal(3)));
+        assert_eq!(CapabilityTransfer::resolve(&root, 0, 0x301).unwrap().revoke(&mut dest, |_| unreachable!()), None);
+        assert_eq!(dest.get(1), Some(CapabilityRight::Signal(3)));
         assert_eq!(grant.revoke(&mut dest, |_| unreachable!()), Some(()));
         assert_eq!(dest.get(1), None);
     }
     #[test]
     fn handles_resolve_only_in_the_callers_namespace() {
-        let mut sender = Space::<2>::new();
-        let mut receiver = Space::<2>::new();
-        sender.install(0, Right::Signal(3)).unwrap();
-        receiver.install(0, Right::Wait).unwrap();
-        assert_eq!(sender.get(0), Some(Right::Signal(3)));
-        assert_eq!(receiver.get(0), Some(Right::Wait));
-        assert_eq!(sender.install(0, Right::Device), None);
-        assert_eq!(sender.get(0), Some(Right::Signal(3)));
+        let mut sender = CapabilityTable::<2>::new();
+        let mut receiver = CapabilityTable::<2>::new();
+        sender.install(0, CapabilityRight::Signal(3)).unwrap();
+        receiver.install(0, CapabilityRight::Wait).unwrap();
+        assert_eq!(sender.get(0), Some(CapabilityRight::Signal(3)));
+        assert_eq!(receiver.get(0), Some(CapabilityRight::Wait));
+        assert_eq!(sender.install(0, CapabilityRight::Device), None);
+        assert_eq!(sender.get(0), Some(CapabilityRight::Signal(3)));
         for handle in [1, 2, 1 << 32, u64::MAX] {
             assert_eq!(sender.get(handle), None);
         }
@@ -331,25 +343,29 @@ mod tests {
 }
 
 /// Attachment is permanent for this container lifetime. Zero denotes an unclaimed VM.
-pub(super) fn claim_container_member(slot: &core::sync::atomic::AtomicUsize, owner: usize,
+pub(super) fn claim_container_member(membership: &core::sync::atomic::AtomicUsize, owner: usize,
     stopping: bool, created: bool) -> Option<()> {
     use core::sync::atomic::Ordering::{AcqRel, Relaxed};
     if stopping || created { return None; }
-    slot.compare_exchange(0, owner.checked_add(1)?, AcqRel, Relaxed).ok().map(|_| ())
+    membership.compare_exchange(0, owner.checked_add(1)?, AcqRel, Relaxed).ok().map(|_| ())
 }
 
 #[test]
 fn container_membership_rejects_duplicate_late_and_stopped_claims() {
     use core::sync::atomic::{AtomicUsize, Ordering};
-    let slot = AtomicUsize::new(0);
-    assert_eq!(claim_container_member(&slot, 2, true, false), None);
-    assert_eq!(claim_container_member(&slot, 2, false, true), None);
-    assert_eq!(claim_container_member(&slot, 2, false, false), Some(()));
+    let membership = AtomicUsize::new(0);
+    assert_eq!(claim_container_member(&membership, 2, true, false), None);
+    assert_eq!(claim_container_member(&membership, 2, false, true), None);
+    assert_eq!(claim_container_member(&membership, 2, false, false), Some(()));
     for owner in [2, 3] {
-        assert_eq!(claim_container_member(&slot, owner, false, false), None);
+        assert_eq!(claim_container_member(&membership, owner, false, false), None);
     }
-    assert_eq!(slot.load(Ordering::Relaxed), 3);
+    assert_eq!(membership.load(Ordering::Relaxed), 3);
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+struct ContainerId(u32);
 
 // Container tokens never enter guest capability spaces. Only the manager
 // can issue these calls. Stopping invalidates the token for new work.
@@ -362,8 +378,8 @@ pub(super) struct Containers<const N: usize> {
 #[derive(Clone, Copy, PartialEq)]
 enum ContainerState {
     Free,
-    Active(u32),
-    Stopping(u32),
+    Active(ContainerId),
+    Stopping(ContainerId),
     Retired,
 }
 
@@ -373,18 +389,18 @@ impl<const N: usize> Containers<N> {
     }
 
     pub fn create(&mut self, leader: usize) -> Option<u32> {
-        let slot = self.leaders.get_mut(leader)?;
-        if *slot != ContainerState::Free || self.next > super::resource_manager_calls::CONTAINER_TOKEN {
+        let state_entry = self.leaders.get_mut(leader)?;
+        if *state_entry != ContainerState::Free || self.next > super::resource_manager_calls::CONTAINER_TOKEN {
             return None;
         }
         let token = self.next;
         self.next += 1;
-        *slot = ContainerState::Active(token);
+        *state_entry = ContainerState::Active(ContainerId(token));
         Some(token)
     }
 
     pub fn active(&self, token: u32) -> Option<usize> {
-        self.leaders.iter().position(|s| *s == ContainerState::Active(token))
+        self.leaders.iter().position(|s| *s == ContainerState::Active(ContainerId(token)))
     }
 
     pub fn sealed(&self, leader: usize) -> bool {
@@ -393,9 +409,9 @@ impl<const N: usize> Containers<N> {
 
     pub fn stop(&mut self, token: u32, busy: impl FnOnce(usize) -> bool) -> Option<usize> {
         let i = self.leaders.iter().position(|s| matches!(*s,
-            ContainerState::Active(t) | ContainerState::Stopping(t) if token == t))?;
+            ContainerState::Active(t) | ContainerState::Stopping(t) if ContainerId(token) == t))?;
         if busy(i) { return None; }
-        self.leaders[i] = ContainerState::Stopping(token);
+        self.leaders[i] = ContainerState::Stopping(ContainerId(token));
         Some(i)
     }
 
@@ -403,9 +419,9 @@ impl<const N: usize> Containers<N> {
     // its capability space was cleared. Only unbound banks are refundable.
     pub fn finish_stop<const H: usize>(&mut self, leader: usize,
         owners: &[core::sync::atomic::AtomicUsize; N], banks: &mut [Option<BankReservation>; N],
-        issuer: &mut Space<H>, created: impl Fn(usize) -> bool) -> Option<()> {
+        issuer: &mut CapabilityTable<H>, created: impl Fn(usize) -> bool) -> Option<()> {
         use core::sync::atomic::Ordering::{Acquire, Release};
-        let slot @ ContainerState::Stopping(_) = self.leaders.get_mut(leader)? else { return None; };
+        let state_entry @ ContainerState::Stopping(_) = self.leaders.get_mut(leader)? else { return None; };
         let owner = leader + 1;
         if owners[leader].load(Acquire) != owner { return None; }
         let mut launched = false;
@@ -418,12 +434,12 @@ impl<const N: usize> Containers<N> {
         }
         if launched {
             // Queue ids and IPC endpoints stay sealed even after backing is returned.
-            *slot = ContainerState::Retired;
+            *state_entry = ContainerState::Retired;
         } else {
             for member in owners {
                 if member.load(Acquire) == owner { member.store(0, Release); }
             }
-            *slot = ContainerState::Free;
+            *state_entry = ContainerState::Free;
         }
         Some(())
     }
@@ -435,9 +451,9 @@ fn cancelling_before_launch_returns_only_the_groups_reservations() {
     let mut containers = Containers::<3>::new();
     let owners = [AtomicUsize::new(2), AtomicUsize::new(2), AtomicUsize::new(3)];
     let mut banks = [None; 3];
-    let mut issuer = Space::<3>::new();
+    let mut issuer = CapabilityTable::<3>::new();
     for (i, bank) in banks.iter_mut().enumerate() {
-        issuer.install(i, Right::MemoryBank(i)).unwrap();
+        issuer.install(i, CapabilityRight::MemoryBank(i)).unwrap();
         BankReservation::reserve(bank, &mut issuer, i).unwrap();
     }
     let token = containers.create(1).unwrap();
@@ -446,7 +462,7 @@ fn cancelling_before_launch_returns_only_the_groups_reservations() {
     containers.finish_stop(1, &owners, &mut banks, &mut issuer, |_| false).unwrap();
     for i in 0..2 {
         assert_eq!(owners[i].load(Relaxed), 0);
-        assert_eq!(issuer.get(i as u64), Some(Right::MemoryBank(i)));
+        assert_eq!(issuer.get(i as u64), Some(CapabilityRight::MemoryBank(i)));
         assert!(banks[i].is_none());
     }
     assert_eq!(owners[2].load(Relaxed), 3);
@@ -474,7 +490,7 @@ fn container_tokens_are_independent_of_vm_numbers_and_grant_slots() {
         assert!(table.sealed(i));
         assert_eq!(table.stop(token, |_| false), Some(i));
         let owners = core::array::from_fn(|vm| core::sync::atomic::AtomicUsize::new(vm + 1));
-        table.finish_stop(i, &owners, &mut [None; 300], &mut Space::<1>::new(), |_| true).unwrap();
+        table.finish_stop(i, &owners, &mut [None; 300], &mut CapabilityTable::<1>::new(), |_| true).unwrap();
         assert_eq!(table.stop(token, |_| false), None);
         assert_eq!(table.create(i), None);
         assert_eq!(table.active(1), None);

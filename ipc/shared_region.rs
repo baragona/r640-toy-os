@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-// Membership/epoch control word for static shared regions and broadcast lanes;
+// Membership/epoch control word for static shared regions and broadcast byte_rings;
 // the monitor records departures so survivors stop waiting on them.
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
@@ -11,25 +11,25 @@ use core::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
 // Static grants only lose members, so at most 32 increments are possible.
 // Loom models ordering only. Its coroutine stack cannot hold page-aligned values.
 #[cfg_attr(not(loom), repr(C, align(4096)))]
-pub struct Control(AtomicU64);
+pub struct RegionControl(AtomicU64);
 const EPOCH: u64 = 1 << 32;
 const PAIR: u32 = 0b11;
 #[cfg(not(loom))]
-const _: () = assert!(core::mem::size_of::<Control>() == 4096
-    && core::mem::align_of::<Control>() == 4096);
+const _: () = assert!(core::mem::size_of::<RegionControl>() == 4096
+    && core::mem::align_of::<RegionControl>() == 4096);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Snapshot {
+pub struct RegionSnapshot {
     pub members: u32,
     pub epoch: u32,
 }
 
-impl Snapshot {
+impl RegionSnapshot {
     // Static regions never admit new members. A single survivor has no peer.
     pub fn closed(self) -> bool { self.members.count_ones() < 2 }
 }
 
-impl Control {
+impl RegionControl {
     #[cfg(not(loom))]
     pub const fn new(members: u32) -> Self {
         assert!(members.count_ones() >= 2);
@@ -42,12 +42,12 @@ impl Control {
     #[cfg(not(loom))]
     pub const fn pair() -> Self { Self::new(PAIR) }
 
-    pub fn snapshot(&self) -> Snapshot {
+    pub fn snapshot(&self) -> RegionSnapshot {
         let word = self.0.load(Acquire);
-        Snapshot { members: word as u32, epoch: (word >> 32) as u32 }
+        RegionSnapshot { members: word as u32, epoch: (word >> 32) as u32 }
     }
 
-    pub fn pair_live(&self) -> bool { self.snapshot() == (Snapshot { members: PAIR, epoch: 1 }) }
+    pub fn pair_live(&self) -> bool { self.snapshot() == (RegionSnapshot { members: PAIR, epoch: 1 }) }
 
     // Monitor only. Simultaneous exits may arrive on different cores.
     pub fn depart(&self, member: u32) {
@@ -59,26 +59,26 @@ impl Control {
 }
 
 // Static broadcast grants number the writer 0 and readers 1..=N.
-// Storage stays pinned for the lifetime of the borrowed lane. A departure
+// Storage stays pinned for the lifetime of the borrowed byte ring. A departure
 // racing publication can delay this attempt, never the next one.
-impl<const N: usize> super::lane::Producer<'_, N> {
+impl<const N: usize> super::byte_ring::RingWriter<'_, N> {
     #[allow(dead_code)]
-    pub(crate) fn broadcast(&self, control: &Control, src: &[u8])
-        -> Result<Option<usize>, super::lane::InvalidCursor>
+    pub(crate) fn broadcast(&self, control: &RegionControl, src: &[u8])
+        -> Result<Option<usize>, super::byte_ring::InvalidCursor>
     {
         let state = control.snapshot();
         if state.closed() || state.members & 1 == 0 { return Ok(None); }
         let readers = state.members >> 1;
-        if N > 31 || readers >> N != 0 { return Err(super::lane::InvalidCursor); }
+        if N > 31 || readers >> N != 0 { return Err(super::byte_ring::InvalidCursor); }
         // A detached reader contributes zero backlog. Only this producer
         // advances head, so it stays fixed throughout the space calculation.
         let active = core::array::from_fn(|i| {
             if readers & (1 << i) == 0 { self.head } else { self.readers[i] }
         });
-        let lane = Self { bytes: self.bytes, head: self.head, readers: active };
+        let byte_ring = Self { bytes: self.bytes, head: self.head, readers: active };
         // Membership only shrinks. Retry with fresh cursors if a reader
         // departed during staging, unless the writer or last reader left.
-        let result = lane.write_checked(src, || control.snapshot() == state);
+        let result = byte_ring.write_checked(src, || control.snapshot() == state);
         if let Ok(Some(_)) = result { return result; }
         // A cursor may already be retired by the time space() samples it.
         // Only report a malformed cursor against the same membership.
@@ -92,17 +92,17 @@ impl<const N: usize> super::lane::Producer<'_, N> {
 #[test]
 fn broadcast_detaches_only_departed_readers() {
     use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
-    let control = Control::new(0b1111);
+    let control = RegionControl::new(0b1111);
     let bytes = [const { AtomicU8::new(0) }; 3];
     let head = AtomicU32::new(0);
     let cursors = [const { AtomicU32::new(0) }; 3];
-    let tx = super::lane::Producer { bytes: &bytes, head: &head, readers: cursors.each_ref() };
+    let tx = super::byte_ring::RingWriter { bytes: &bytes, head: &head, readers: cursors.each_ref() };
     assert_eq!(tx.broadcast(&control, b"abc"), Ok(Some(3)));
     cursors[0].store(3, Relaxed);
     cursors[2].store(1, Relaxed);
     assert_eq!(tx.broadcast(&control, b"x"), Ok(Some(0)));
     cursors[1].store(u32::MAX, Relaxed);
-    assert_eq!(tx.broadcast(&control, b"x"), Err(super::lane::InvalidCursor));
+    assert_eq!(tx.broadcast(&control, b"x"), Err(super::byte_ring::InvalidCursor));
     control.depart(2);
     assert_eq!(tx.broadcast(&control, b"xy"), Ok(Some(1)));
     assert_eq!(bytes.each_ref().map(|b| b.load(Relaxed)), *b"xbc");
@@ -115,7 +115,7 @@ fn broadcast_detaches_only_departed_readers() {
 #[cfg(not(loom))]
 #[test]
 fn concurrent_departures_change_epoch_once_per_member() {
-    let page = Control::new(0b111);
+    let page = RegionControl::new(0b111);
     std::thread::scope(|s| {
         for i in [0, 2, 0, 32, 2] { let p = &page; s.spawn(move || p.depart(i)); }
     });
@@ -127,11 +127,11 @@ fn concurrent_departures_change_epoch_once_per_member() {
 #[cfg(not(loom))]
 #[test]
 fn a_departure_invalidates_the_snapshot_without_closing_surviving_peers() {
-    let page = Control::new(0b111);
+    let page = RegionControl::new(0b111);
     let initial = page.snapshot();
     page.depart(2);
     let remaining = page.snapshot();
-    assert_eq!(remaining, Snapshot { members: PAIR, epoch: initial.epoch + 1 });
+    assert_eq!(remaining, RegionSnapshot { members: PAIR, epoch: initial.epoch + 1 });
     assert!(!remaining.closed());
     assert!(!page.pair_live()); // A three-party region cannot become a fresh pair.
     page.depart(2);
@@ -139,17 +139,17 @@ fn a_departure_invalidates_the_snapshot_without_closing_surviving_peers() {
     page.depart(0);
     assert!(page.snapshot().closed());
     page.depart(1);
-    assert_eq!(page.snapshot(), Snapshot { members: 0, epoch: 4 });
+    assert_eq!(page.snapshot(), RegionSnapshot { members: 0, epoch: 4 });
 }
 
 // Membership only shrinks. A different reader leaving cannot invalidate
 // this copy. The grant supplies the reader number and its private cursor.
-impl super::lane::Consumer<'_> {
+impl super::byte_ring::RingReader<'_> {
     #[allow(dead_code)]
-    pub(crate) fn receive_broadcast(&self, control: &Control, member: u32, dst: &mut [u8])
-        -> Result<Option<usize>, super::lane::InvalidCursor>
+    pub(crate) fn receive_broadcast(&self, control: &RegionControl, member: u32, dst: &mut [u8])
+        -> Result<Option<usize>, super::byte_ring::InvalidCursor>
     {
-        if !(1..32).contains(&member) { return Err(super::lane::InvalidCursor); }
+        if !(1..32).contains(&member) { return Err(super::byte_ring::InvalidCursor); }
         let required = 1 | (1 << member);
         self.read_checked(dst, false, || control.snapshot().members & required == required)
     }
@@ -159,21 +159,21 @@ impl super::lane::Consumer<'_> {
 #[test]
 fn retired_endpoints_cannot_drain_a_queued_record() {
     use core::sync::atomic::{AtomicU8, AtomicU32};
-    use super::lane::{Consumer, Producer};
+    use super::byte_ring::{RingReader, RingWriter};
     for member in [0, 1] {
-        let control = Control::new(0b111);
+        let control = RegionControl::new(0b111);
         let bytes = [AtomicU8::new(0)];
         let head = AtomicU32::new(u32::MAX);
         let cursors = [AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)];
-        let tx = Producer { bytes: &bytes, head: &head, readers: cursors.each_ref() };
+        let tx = RingWriter { bytes: &bytes, head: &head, readers: cursors.each_ref() };
         assert_eq!(tx.broadcast(&control, &[42]), Ok(Some(1)));
         control.depart(member);
         let mut out = [99];
-        let rx = Consumer { bytes: &bytes, head: &head, cursor: &cursors[0] };
+        let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursors[0] };
         assert_eq!(rx.receive_broadcast(&control, 1, &mut out), Ok(None));
         assert_eq!(out, [99]);
         assert_eq!(cursors[0].load(Acquire), u32::MAX);
-        let other = Consumer { cursor: &cursors[1], ..rx };
+        let other = RingReader { cursor: &cursors[1], ..rx };
         let live = member != 0;
         assert_eq!(other.receive_broadcast(&control, 2, &mut out), Ok(live.then_some(1)));
         assert_eq!(out, [if live { 42 } else { 99 }]);

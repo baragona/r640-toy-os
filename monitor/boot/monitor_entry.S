@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-// Low-level entry stubs: enter_kernel loads the new GDT, stack and CR3; fault_halt and ignore_nmi are the minimal exception handlers.
+// Low-level entry stubs: enter_monitor loads the new GDT, stack and CR3; fault_halt and ignore_nmi are the minimal exception handlers.
 // Microsoft x64 ABI: RCX = physical PML4, RDX = aligned stack top, R8 = GDTR operand, R9 = CR4 with PGE cleared.
 .text
-.globl enter_kernel
-enter_kernel:
+.globl enter_monitor
+enter_monitor:
     cli
     cld
     mov %rdx, %rsp
@@ -22,12 +22,12 @@ segments_ready:
     mov %ax, %fs
     mov %ax, %gs
     // Clear global-page enable to flush old global translations; CR3 then
-    // selects the kernel identity map. RIP and RSP keep their addresses.
+    // selects the monitor identity map. RIP and RSP keep their addresses.
     mov %r9, %cr4
     mov %rcx, %cr3
     // Reserve the caller-provided shadow space required by the x64 C ABI.
     sub $32, %rsp
-    call kernel
+    call monitor_main
 .globl fault_halt
 fault_halt:
     cli

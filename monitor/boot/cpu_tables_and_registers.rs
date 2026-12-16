@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 global_asm!(include_str!("monitor_entry.S"), options(att_syntax));
 unsafe extern "win64" {
-    fn enter_kernel(
+    fn enter_monitor(
         root: *const u64,
         stack_top: *mut u8,
         gdtr: *const TableRegister,
@@ -28,7 +28,7 @@ struct TableRegister {
 }
 const _: () = assert!(size_of::<TableRegister>() == 10);
 
-// Null, readable kernel code, writable kernel data.
+// Null, readable monitor code, writable monitor data.
 const fn initial_gdt() -> [AtomicU64; 5] {
     [
         AtomicU64::new(0),
@@ -54,7 +54,7 @@ pub(super) unsafe fn enter() -> ! {
         base: GDT.as_ptr() as u64,
     };
     // SAFETY: top is one past the aligned static stack, and src/monitor_entry.S uses the Win64 ABI.
-    unsafe { enter_kernel(root, top, &gdtr, cr4() & !(1 << 7)) }
+    unsafe { enter_monitor(root, top, &gdtr, cr4() & !(1 << 7)) }
 }
 
 // A long-mode interrupt gate is two 64-bit words. The CPU only reads them
@@ -187,7 +187,7 @@ impl Ipi {
 pub(crate) enum MsrWrite {
     ClearFs,
     ClearGs,
-    ClearKernelGs,
+    ClearSwapGsBase,
     RestrictSpeculation,
     PredictorBarrier,
     FlushL1d,
@@ -199,7 +199,7 @@ pub(crate) fn write_msr(operation: MsrWrite) {
     let (index, value): (u32, u64) = match operation {
         ClearFs => (0xc0000100, 0),
         ClearGs => (0xc0000101, 0),
-        ClearKernelGs => (0xc0000102, 0),
+        ClearSwapGsBase => (0xc0000102, 0),
         RestrictSpeculation => (0x48, msr(MsrRead::SpecCtrl) | 3),
         PredictorBarrier => (0x49, 1),
         FlushL1d => (0x10b, 1),

@@ -1,5 +1,7 @@
 # R640 toy OS
 
+See the [project glossary](GLOSSARY.md) for terminology and naming rules.
+
 Can a small Rust microhypervisor and isolated services replace a conventional Linux container host while running existing cloud applications unchanged? That host stack is the Linux kernel, an init system such as systemd, and a container runtime. The aim is a system small enough to understand and audit, with hardware isolation by default. Drivers and services run as sandboxed, restartable VMs, as in a microkernel. A secondary hypothesis is that direct IPC and fewer mode switches can eventually make this smaller stack faster per operation than Linux, as well as safer.
 
 ## What works today
@@ -18,7 +20,7 @@ The firmware, PXE path, monitor, resource manager and shared network and file se
 
 - **Container workloads are hostile.** Containers may read or write only resources explicitly granted to them. Use resource budgets to bound interference between containers on shared hardware. No container may escalate to the monitor, a driver, a service or the control plane.
 - **Services are untrusted and must never be shared globally.** A compromised service may affect only the containers it serves. Give each container or explicitly authorized group its own instance and validate every reply.
-  - **Today**, private deployments already run separate network and file service VMs with their own mailbox grants. Clients still rely on those services for correct file and network behavior.
+  - **Today**, private deployments already run separate network and file service VMs with their own RPC endpoint grants. Clients still rely on those services for correct file and network behavior.
 - **Isolate the control plane.** A container must not be able to reach or influence the container management API unless it has been granted access.
 - **Side channels are a lower priority.** Shared-cache and timing channels may leak data, which matters most for cryptography. They must not allow privilege escalation. Avoid relying on in-guest secrets for isolation.
 
@@ -32,8 +34,8 @@ The firmware, PXE path, monitor, resource manager and shared network and file se
 ### Isolation and communication
 
 - **Keep the monitor small.** Retain EPT, DMA isolation, physical grants, revocation and vCPU lifecycle. [Move process page tables, CR3 switching, fork and mmap into each container’s shim](diagnostics/syscall_exits.md#process-boundary). Processes in one container share the fate of that shim. Isolate containers, drivers and services from one another.
-- **Communicate directly.** Use [lanes](ipc/lane.rs), [regions](ipc/shared_region.rs) and doorbells for pairs and groups. Share buffering and notification code across pipes, RPC, sockets and NIC queues. Local socket traffic should travel over memory streams. Use the TCP stack for external traffic.
-- **Give shared state one writer.** Each producer owns its lane and each reader owns its cursor. Snapshot peer indices, check bounds and copy bytes before parsing. Peer data cannot confer a grant or supply a trusted pointer. Withdraw mappings before reusing pages.
+- **Communicate directly.** Use [byte rings](ipc/byte_ring.rs), [regions](ipc/shared_region.rs) and doorbells for pairs and groups. Share buffering and notification code across pipes, RPC, sockets and NIC queues. Local socket traffic should travel over memory streams. Use the TCP stack for external traffic.
+- **Give shared state one writer.** Each producer owns its byte ring and each reader owns its cursor. Snapshot peer indices, check bounds and copy bytes before parsing. Peer data cannot confer a grant or supply a trusted pointer. Withdraw mappings before reusing pages.
 
 ### Independent forward progress
 
@@ -49,7 +51,7 @@ A slow or stalled peer should block only the work that depends on it. If one cli
 ### Engineering
 
 - **Prove compatibility.** Run unchanged application images and test suites, including multi-container workloads. Compare discovered test IDs, passes, failures and skips against Linux.
-- **Measure the cost.** Prefer a user-space read, then a shim call, then a lane to the responsible service. Exit to the monitor only when necessary. Set [exit budgets](diagnostics/syscall_exits.md) from steady-state measurements. Measure whether direct IPC and fewer mode switches lower the cost per operation compared with Linux on the same hardware.
+- **Measure the cost.** Prefer a user-space read, then a shim call, then a byte ring to the responsible service. Exit to the monitor only when necessary. Set [exit budgets](diagnostics/syscall_exits.md) from steady-state measurements. Measure whether direct IPC and fewer mode switches lower the cost per operation compared with Linux on the same hardware.
 - **Widen hardware support gradually.** Start with the Dell R640. Later targets are other bare-metal x86-64 servers, then cloud VMs, and possibly arm64. Keep architecture-specific and device-specific code isolated.
 - **Reuse existing drivers.** We chose GPL-2.0-only for compatibility with Linux. Port drivers from Linux and the BSDs, adapting them to isolated driver VMs or rewriting them in Rust as needed. Check each file’s license for compatibility and preserve upstream attribution and required notices, including in Rust ports.
 - **Work toward proofs.** Formally verify selected components once the guarantees they must provide have been defined.

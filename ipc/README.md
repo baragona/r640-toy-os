@@ -1,11 +1,11 @@
 # Peer IPC
 
 How protection domains share memory for peer IPC: page ownership rules,
-stream lanes, grants and the source files that implement them.
+stream byte rings, grants and the source files that implement them.
 
 ## Ownership
 
-For control words and lane payloads, exactly one protection domain can write
+For control words and byte ring payloads, exactly one protection domain can write
 each byte. A writer serializes all its own vCPUs. Readers get read-only EPT
 mappings, including through aliases. Group fields by writer on 4 KiB pages.
 A cache line per hot cursor reduces contention but cannot enforce ownership.
@@ -19,10 +19,10 @@ bytes, the publication cursor and the acknowledgment for incoming bytes.
 Each service has a separate control page for its connection flags.
 A generation bit coordinates reuse within the service grant. It cannot authorize a new grant.
 
-`EXTRA_STREAM_LANES` selects two through sixteen extra connections per
+`EXTRA_STREAM_CONNECTIONS` selects two through sixteen extra connections per
 service pair. Both endpoints must use the same layout.
 Writes can return partial progress. A private client with two upstreams
-can use every lane on both grants concurrently.
+can use every byte ring on both grants concurrently.
 
 Exact address and port grants on private streams connect the two service
 VMs directly. An exact grant takes precedence over a service-local loopback
@@ -33,18 +33,18 @@ They have no direct mapping of the other container’s stream pages.
 ## Progress under backpressure
 
 * Watch publication and acknowledgment counters when deciding whether to
-  retry blocked stream operations. A reader can drain a lane and a peer
+  retry blocked stream operations. A reader can drain a byte ring and a peer
   can refill it between sweeps. Both samples say “readable” even though a
   second reader needs another turn. The same holds for writers and space.
 
 * A service owns its state and never waits synchronously for a caller.
   Its round-robin sweep visits each endpoint at most once. A full reply
-  lane leaves the next request queued. If credit disappears after a call
+  byte ring leaves the next request queued. If credit disappears after a call
   commits, that endpoint retains the result in its existing payload slot.
   Only delivery is retried. A different caller can still close a descriptor
   or supply the bytes needed to unblock a read.
 * Receive progress must be independent of send progress. Services drain
-  full incoming lanes into private socket storage even while local writers
+  full incoming byte rings into private socket storage even while local writers
   are blocked. A direct shim implementation must preserve this property
   when a thread sleeps. Never hold a lock, queue claim or sole service
   thread across a wait for another peer.
@@ -54,15 +54,15 @@ They have no direct mapping of the other container’s stream pages.
   space, or allow concurrent reads and partial writes. Adding queue depth
   alone only moves the point at which both writers can block.
 
-## Lane and event
+## Byte rings and doorbells
 
-One producer publishes bytes to a fixed, nonempty set of consumers. Each
-consumer publishes its own acknowledgment. The producer snapshots its head
+One writer publishes bytes to a fixed, nonempty set of readers. Each
+reader publishes its own acknowledgment. The writer snapshots its head
 and each acknowledgment once and uses the least remaining room. A slow or
-dishonest reader can stall that lane. An independent lane per producer
-keeps other senders independent. Request and reply use opposite lanes.
+dishonest reader can stall that byte ring. An independent byte ring per writer
+keeps other senders independent. Request and reply use opposite byte rings.
 
-Mailbox endpoints use a one-frame lane in each direction for service calls,
+RPC endpoints use a one-frame byte ring in each direction for service calls,
 replies and Ethernet packets. The counter counts frames. One publication
 covers the payload, length and reset of the cancellation marker. The reader
 checks the counter and length before copying, then acknowledges the sampled
@@ -71,10 +71,10 @@ that acknowledgment. Direction-specific size checks stay in the endpoint.
 
 Private Ethernet peers acknowledge incoming frames before retrying a
 blocked send. Each link holds one private snapshot until it can dispatch
-the frame. This lets both peers drain full lanes simultaneously. When
+the frame. This lets both peers drain full byte rings simultaneously. When
 the region closes, the link drops queued input and pending output.
 
-Stream positions wrap at 2^32. Pipes use the same lanes inside the service,
+Stream positions wrap at 2^32. Pipes use the same byte rings inside the service,
 where descriptor operations serialize access. For a non-power-of-two pipe
 capacity, positions wrap at twice the capacity and larger positions are invalid.
 Pipe writes publish the entire request or leave the ring untouched.
@@ -109,7 +109,7 @@ start live at epoch one. A kernel retirement clears its bit and increments
 the epoch in one operation. Duplicate exits do nothing. Membership can only
 shrink, so the epoch cannot wrap. Local streams check for the original pair
 before and after copying. A reader that observes closure discards the copy
-without advancing its cursor. Departure ends every lane, even with unread data.
+without advancing its cursor. Departure ends every byte ring, even with unread data.
 An ordinary stream shutdown still allows draining. These pages stay reserved
 for the boot. Closing a pair does not withdraw its translations.
 
@@ -130,7 +130,7 @@ and notify waiters. Reject stale handles and retire on epoch exhaustion.
 A device grant also requires DMA quiescence and VT-d invalidation before
 reassignment. Never repurpose a page until access has ended and it is scrubbed.
 
-On member death, revoke its grant and close affected lanes from the monitor
+On member death, revoke its grant and close affected byte rings from the monitor
 control page. Readers acquire the epoch and closure before and after copying,
 discard on change, and never consult a dead peer for a final length. Graceful
 stream shutdown instead release-publishes EOF after the last data, which
@@ -144,9 +144,9 @@ does not prevent a lost wake. The monitor must serialize queueing with wake
 delivery. A receiver with multiple senders needs a separate signal per writer
 or a monitor-owned aggregate. The existing socket wake path remains separate.
 
-The lane implementation supports multiple readers. Local streams use one
+The byte ring implementation supports multiple readers. Local streams use one
 reader per direction. Dynamic region membership, shared parking, device
-grants, pipelined RPC and direct application lanes are future work.
+grants, pipelined RPC and direct application byte rings are future work.
 
 ### File timestamps
 
@@ -178,7 +178,7 @@ target/debug/records -runs=100000 -max_len=512
 The input drives whole writes, partial broadcasts, independent reads and
 writer and reader departure against two reference queues. A departed reader can leave
 unread bytes behind. Only surviving readers limit the next broadcast.
-The framing belongs to the test driver. The lane carries bytes.
+The framing belongs to the test driver. The byte ring carries bytes.
 
 ## Files
 
@@ -186,15 +186,15 @@ The framing belongs to the test driver. The lane carries bytes.
 - [guest_layout.rs](../abi/guest_layout.rs) defines guest addresses, role assignments and IPC budgets.
 - [guest_memory_layout.rs](guest_memory_layout.rs) defines the shared pages.
 - [vcpu_doorbells.rs](vcpu_doorbells.rs) tracks pending wakes and parked vCPUs.
-- [lane.rs](lane.rs): single-writer ring lanes (producer/consumer views, cursors, frames).
-- [lane_fuzz.rs](lane_fuzz.rs): randomised tests of lanes against hostile cursors and peers.
+- [byte_ring.rs](byte_ring.rs): single-writer byte rings (writer and reader views, cursors, frames).
+- [byte_ring_fuzz.rs](byte_ring_fuzz.rs): randomised tests of byte rings against hostile cursors and peers.
 - [local_stream.rs](local_stream.rs): local stream sockets on per-connection page pairs.
-- [stream_read_ahead.rs](stream_read_ahead.rs): per-socket read-ahead buffer draining stream lanes.
+- [stream_read_ahead.rs](stream_read_ahead.rs): per-socket read-ahead buffer draining stream byte rings.
 - [package_table.rs](package_table.rs): per-process package-file descriptor tables in reply pages.
 - [reply_wait.rs](reply_wait.rs): park/wake handshake for RPC replies.
-- [rpc_endpoint.rs](rpc_endpoint.rs): request/reply mailbox endpoint over a lane pair.
+- [rpc_endpoint.rs](rpc_endpoint.rs): RPC endpoint over a byte ring pair.
 - [service_request_encoding.rs](service_request_encoding.rs): wire format for syscalls forwarded to the service.
 - [shared_memory_mappings.rs](../guest_build/shared_memory_mappings.rs): linker-placed statics naming the shared pages per role.
-- [shared_region.rs](shared_region.rs): membership/epoch control for static shared regions and broadcast lanes.
+- [shared_region.rs](shared_region.rs): membership/epoch control for static shared regions and broadcast byte rings.
 - [unprivileged_identity.rs](../abi/unprivileged_identity.rs): the single unprivileged uid/gid used by shim and service.
 - [loom_models/](loom_models/README.md): Loom ordering models and a record fuzzer for these files.

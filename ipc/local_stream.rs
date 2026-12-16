@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 // Local stream sockets over per-connection single-writer pages: connection
-// flags, connect/accept/close state machine and byte read/write on lanes.
-use super::lane::{Producer, Consumer};
+// flags, connect/accept/close state machine and byte read/write on connections.
+use super::byte_ring::{RingWriter, RingReader};
 use core::sync::atomic::{AtomicU8, AtomicU32};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 // A connection never shares a writable page with another connection.
-// Each side publishes its own bytes and acknowledges the reverse lane.
-use super::EXTRA_STREAM_LANES as EXTRA_LANES;
+// Each side publishes its own bytes and acknowledges the reverse ring.
+use super::EXTRA_STREAM_CONNECTIONS as EXTRA_CONNECTIONS;
 const CAPACITY: usize = 2048;
 const LISTENING: u8 = 1;
 const CONNECTING: u8 = 2;
@@ -42,67 +42,67 @@ impl StreamPage {
 }
 
 // Only services negotiate reuse. Keep their control words off the
-// individually mappable pages containing data and lane cursors.
+// individually mappable pages containing data and connection cursors.
 #[repr(C, align(4096))]
-pub struct StreamFlags([AtomicU8; Lane::COUNT]);
+pub struct StreamFlags([AtomicU8; ConnectionIndex::COUNT]);
 
 #[repr(C)]
-pub struct Endpoints {
-    pub data: [StreamPage; Lane::COUNT],
+pub struct StreamEndpoints {
+    pub data: [StreamPage; ConnectionIndex::COUNT],
     pub flags: StreamFlags,
 }
-impl Endpoints {
+impl StreamEndpoints {
     pub const PAGES: usize = super::STREAM_ENDPOINT_PAGES;
     pub const fn empty() -> Self {
         Self {
-            data: [const { StreamPage::empty() }; Lane::COUNT],
-            flags: StreamFlags([const { AtomicU8::new(0) }; Lane::COUNT]),
+            data: [const { StreamPage::empty() }; ConnectionIndex::COUNT],
+            flags: StreamFlags([const { AtomicU8::new(0) }; ConnectionIndex::COUNT]),
         }
     }
 }
-const _: () = assert!(size_of::<Endpoints>() == Endpoints::PAGES * 4096);
+const _: () = assert!(size_of::<StreamEndpoints>() == StreamEndpoints::PAGES * 4096);
 
 #[derive(Clone, Copy, PartialEq)]
-pub struct Lane(usize);
-impl Lane {
-    pub const COUNT: usize = 1 + EXTRA_LANES;
+pub struct ConnectionIndex(usize);
+impl ConnectionIndex {
+    pub const COUNT: usize = 1 + EXTRA_CONNECTIONS;
     pub fn all() -> [Self; Self::COUNT] { core::array::from_fn(Self) }
     pub fn index(self) -> usize { self.0 }
 }
 
 // A readiness bit can be identical before and after a drain/refill.
 // Track the peer's actual publications and returned credit instead. A
-// single bounded lane cannot wrap a cursor between service sweeps without
+// single bounded ring cannot wrap a cursor between service sweeps without
 // the local endpoint also moving. This snapshot is only a wakeup hint.
 #[derive(Clone, Copy, PartialEq)]
-pub struct Progress {
+pub struct StreamProgress {
     published: u32,
     acknowledged: u32,
     local: u8,
     remote: u8,
 }
 
-/// A single duplex connection. No listener flags, sibling lanes or authority
+/// A single duplex connection. No listener flags, sibling connections or authority
 /// to reconnect. Only one actor per endpoint may advance its cursors.
 pub struct StreamData<'a> {
     own: &'a StreamPage,
     peer: &'a StreamPage,
-    control: Option<&'a super::shared_region::Control>,
+    control: Option<&'a super::shared_region::RegionControl>,
 }
 
 impl<'a> StreamData<'a> {
-    pub fn granted(own: &'a StreamPage, peer: &'a StreamPage, control: &'a super::shared_region::Control) -> Self {
+    pub fn granted(own: &'a StreamPage, peer: &'a StreamPage, control: &'a super::shared_region::RegionControl) -> Self {
         Self { own, peer, control: Some(control) }
     }
 
     fn revoked(&self) -> bool { self.control.is_some_and(|page| !page.pair_live()) }
 
-    fn outgoing(&self) -> Producer<'_, 1> {
-        Producer { bytes: &self.own.payload, head: &self.own.published, readers: [&self.peer.acknowledged] }
+    fn outgoing(&self) -> RingWriter<'_, 1> {
+        RingWriter { bytes: &self.own.payload, head: &self.own.published, readers: [&self.peer.acknowledged] }
     }
 
-    fn incoming(&self) -> Consumer<'_> {
-        Consumer { bytes: &self.peer.payload, head: &self.peer.published, cursor: &self.own.acknowledged }
+    fn incoming(&self) -> RingReader<'_> {
+        RingReader { bytes: &self.peer.payload, head: &self.peer.published, cursor: &self.own.acknowledged }
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<usize, StreamError> {
@@ -121,34 +121,34 @@ impl<'a> StreamData<'a> {
     }
 }
 
-pub struct Stream<'a> {
+pub struct LocalStream<'a> {
     data: StreamData<'a>,
     local_state: &'a AtomicU8,
     remote_state: &'a AtomicU8,
 }
-impl<'a> Stream<'a> {
+impl<'a> LocalStream<'a> {
     #[cfg(test)]
-    pub fn new(own: &'a Endpoints, peer: &'a Endpoints) -> Self {
-        Self::on(own, peer, Lane(0))
+    pub fn new(own: &'a StreamEndpoints, peer: &'a StreamEndpoints) -> Self {
+        Self::on(own, peer, ConnectionIndex(0))
     }
-    pub fn on(own: &'a Endpoints, peer: &'a Endpoints, lane: Lane) -> Self {
-        let i = lane.index();
+    pub fn on(own: &'a StreamEndpoints, peer: &'a StreamEndpoints, connection_index: ConnectionIndex) -> Self {
+        let i = connection_index.index();
         Self {
             data: StreamData { own: &own.data[i], peer: &peer.data[i], control: None },
             local_state: &own.flags.0[i], remote_state: &peer.flags.0[i],
         }
     }
 
-    pub fn with_control(mut self, control: &'a super::shared_region::Control) -> Self {
+    pub fn with_control(mut self, control: &'a super::shared_region::RegionControl) -> Self {
         self.data = StreamData::granted(self.data.own, self.data.peer, control);
         self
     }
 
     pub fn revoked(&self) -> bool { self.data.revoked() }
 
-    pub fn progress(&self) -> Option<Progress> {
+    pub fn progress(&self) -> Option<StreamProgress> {
         if self.revoked() { return None; }
-        Some(Progress {
+        Some(StreamProgress {
             published: self.data.peer.published.load(Acquire),
             acknowledged: self.data.peer.acknowledged.load(Acquire),
             local: self.local_state.load(Relaxed),
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn data_pages_alone_carry_a_duplex_stream_until_revocation() {
         let (a, b) = (StreamPage::empty(), StreamPage::empty());
-        let control = super::super::shared_region::Control::pair();
+        let control = super::super::shared_region::RegionControl::pair();
         let left = StreamData::granted(&a, &b, &control);
         let right = StreamData::granted(&b, &a, &control);
         assert_eq!(left.write(b"abc"), Ok(3));
@@ -290,10 +290,10 @@ mod tests {
     }
 
     #[test]
-    fn primary_stream_accepts_crossed_bursts_with_all_lanes_configured() {
-        let (a, b) = (Endpoints::empty(), Endpoints::empty());
-        let client = Stream::new(&a, &b);
-        let server = Stream::new(&b, &a);
+    fn application_stream_accepts_crossed_bursts_with_all_connections_configured() {
+        let (a, b) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let client = LocalStream::new(&a, &b);
+        let server = LocalStream::new(&b, &a);
         server.set_listening(true);
         client.connect().unwrap();
         assert!(server.accept());
@@ -311,33 +311,33 @@ mod tests {
 
     #[test]
     fn every_connection_can_exchange_a_burst_before_either_side_reads() {
-        let (a, b) = (Endpoints::empty(), Endpoints::empty());
-        for lane in Lane::all() {
-            let byte = lane.index() as u8 + 1;
-            let client = Stream::on(&a, &b, lane);
-            let server = Stream::on(&b, &a, lane);
+        let (a, b) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        for connection_index in ConnectionIndex::all() {
+            let byte = connection_index.index() as u8 + 1;
+            let client = LocalStream::on(&a, &b, connection_index);
+            let server = LocalStream::on(&b, &a, connection_index);
             server.set_listening(true);
             client.connect().unwrap();
             assert!(server.accept());
             assert_eq!(client.write(&[byte; CAPACITY]), Ok(CAPACITY));
             assert_eq!(server.write(&[!byte; CAPACITY]), Ok(CAPACITY));
         }
-        for lane in Lane::all() {
-            let byte = lane.index() as u8 + 1;
+        for connection_index in ConnectionIndex::all() {
+            let byte = connection_index.index() as u8 + 1;
             let mut buf = [0; CAPACITY];
-            assert_eq!(Stream::on(&b, &a, lane).read(&mut buf, false), Ok(CAPACITY));
+            assert_eq!(LocalStream::on(&b, &a, connection_index).read(&mut buf, false), Ok(CAPACITY));
             assert_eq!(buf, [byte; CAPACITY]);
-            assert_eq!(Stream::on(&a, &b, lane).read(&mut buf, false), Ok(CAPACITY));
+            assert_eq!(LocalStream::on(&a, &b, connection_index).read(&mut buf, false), Ok(CAPACITY));
             assert_eq!(buf, [!byte; CAPACITY]);
         }
     }
 
     #[test]
     fn two_connections_share_only_the_service_lifetime() {
-        let (a, b) = (Endpoints::empty(), Endpoints::empty());
-        let (client, server) = (Stream::new(&a, &b), Stream::new(&b, &a));
-        let (other, accepted) = (Stream::on(&a, &b, Lane::all()[1]), Stream::on(&b, &a, Lane::all()[1]));
-        let control = super::super::shared_region::Control::pair();
+        let (a, b) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (client, server) = (LocalStream::new(&a, &b), LocalStream::new(&b, &a));
+        let (other, accepted) = (LocalStream::on(&a, &b, ConnectionIndex::all()[1]), LocalStream::on(&b, &a, ConnectionIndex::all()[1]));
+        let control = super::super::shared_region::RegionControl::pair();
         let client = client.with_control(&control);
         let other = other.with_control(&control);
         server.set_listening(true);
@@ -373,9 +373,9 @@ mod tests {
 
     #[test]
     fn partial_io_wraparound_peek_and_half_close() {
-        let (first, second) = (Endpoints::empty(), Endpoints::empty());
-        let a = Stream::new(&first, &second);
-        let b = Stream::new(&second, &first);
+        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let a = LocalStream::new(&first, &second);
+        let b = LocalStream::new(&second, &first);
         first.data[0].published.store(u32::MAX - 1, Relaxed);
         second.data[0].acknowledged.store(u32::MAX - 1, Relaxed);
         assert_eq!(a.write(&[9; CAPACITY + 1]), Ok(CAPACITY));
@@ -398,11 +398,11 @@ mod tests {
 
     #[test]
     fn concurrent_reader_drains_the_last_write_before_eof() {
-        let (first, second) = (Endpoints::empty(), Endpoints::empty());
+        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
         let input: Vec<_> = (0..65_537usize).map(|i| (i % 251) as u8).collect();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let tx = Stream::new(&first, &second);
+                let tx = LocalStream::new(&first, &second);
                 let mut remaining = input.as_slice();
                 while !remaining.is_empty() {
                     match tx.write(&remaining[..remaining.len().min(317)]) {
@@ -413,7 +413,7 @@ mod tests {
                 }
                 tx.shutdown_write();
             });
-            let rx = Stream::new(&second, &first);
+            let rx = LocalStream::new(&second, &first);
             let mut received = Vec::new();
             let mut chunk = [0; 173];
             loop {
@@ -430,9 +430,9 @@ mod tests {
 
     #[test]
     fn connection_request_can_queue_data_before_accept() {
-        let (first, second) = (Endpoints::empty(), Endpoints::empty());
-        let client = Stream::new(&first, &second);
-        let server = Stream::new(&second, &first);
+        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let client = LocalStream::new(&first, &second);
+        let server = LocalStream::new(&second, &first);
         assert_eq!(client.connect(), Err(ConnectError::Refused));
         server.set_listening(true);
         assert!(!server.accept_pending());
@@ -452,9 +452,9 @@ mod tests {
 
     #[test]
     fn reconnect_discards_unread_bytes_only_after_both_last_closes() {
-        let (first, second) = (Endpoints::empty(), Endpoints::empty());
-        let client = Stream::new(&first, &second);
-        let server = Stream::new(&second, &first);
+        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let client = LocalStream::new(&first, &second);
+        let server = LocalStream::new(&second, &first);
         server.set_listening(true);
         for round in 0..8 {
             client.connect().unwrap();
@@ -479,9 +479,9 @@ mod tests {
 
     #[test]
     fn reverse_connect_cannot_replace_an_accepted_stream() {
-        let (first, second) = (Endpoints::empty(), Endpoints::empty());
-        let client = Stream::new(&first, &second);
-        let server = Stream::new(&second, &first);
+        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let client = LocalStream::new(&first, &second);
+        let server = LocalStream::new(&second, &first);
         client.set_listening(true);
         server.set_listening(true);
         client.connect().unwrap();
@@ -506,9 +506,9 @@ mod tests {
 
     #[test]
     fn readiness_tracks_credit_data_and_independent_shutdown() {
-        let (first, second) = (Endpoints::empty(), Endpoints::empty());
-        let a = Stream::new(&first, &second);
-        let b = Stream::new(&second, &first);
+        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let a = LocalStream::new(&first, &second);
+        let b = LocalStream::new(&second, &first);
         assert_eq!(a.readiness(), 4);
         a.write(&[0; CAPACITY]).unwrap();
         assert_eq!(a.readiness(), 0);
@@ -527,9 +527,9 @@ mod tests {
 
     #[test]
     fn final_close_reports_eof_without_a_spurious_socket_error() {
-        let (first, second) = (Endpoints::empty(), Endpoints::empty());
-        let server = Stream::new(&first, &second);
-        let client = Stream::new(&second, &first);
+        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let server = LocalStream::new(&first, &second);
+        let client = LocalStream::new(&second, &first);
         assert_eq!(server.write(b"ok"), Ok(2));
         server.release();
         let mut buf = [0; 2];
@@ -543,8 +543,8 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range_peer_cursors() {
-        let (own, peer) = (Endpoints::empty(), Endpoints::empty());
-        let stream = Stream::new(&own, &peer);
+        let (own, peer) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let stream = LocalStream::new(&own, &peer);
         peer.data[0].published.store(CAPACITY as u32 + 1, Relaxed);
         peer.data[0].acknowledged.store(1, Relaxed);
         assert_eq!(stream.read(&mut [0], false), Err(StreamError::InvalidCursor));

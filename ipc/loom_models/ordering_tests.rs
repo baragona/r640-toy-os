@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Loom models of IPC memory ordering: lane publication/reuse, region
+// Loom models of IPC memory ordering: byte ring publication/reuse, region
 // departures, doorbells, reply parking and futex wake registration.
 #[cfg(not(loom))]
 compile_error!("run with RUSTFLAGS='--cfg loom'");
 
 #[allow(dead_code)]
-#[path = "../lane.rs"]
-mod lane;
+#[path = "../byte_ring.rs"]
+mod byte_ring;
 use loom::{sync::{Arc, atomic::{AtomicU8, AtomicU32}}, thread};
 
 #[test]
@@ -16,7 +16,7 @@ fn publish_and_reuse_one_slot() {
         let peer = shared.clone();
         let reader = thread::spawn(move || {
             let (bytes, head, cursor) = &*peer;
-            let rx = lane::Consumer { bytes, head, cursor };
+            let rx = byte_ring::RingReader { bytes, head, cursor };
             let mut out = [0];
             if rx.read(&mut out, false).unwrap() == 1 {
                 assert_eq!(out, [1]);
@@ -26,12 +26,12 @@ fn publish_and_reuse_one_slot() {
             }
         });
         let (bytes, head, cursor) = &*shared;
-        let tx = lane::Producer { bytes, head, readers: [cursor] };
+        let tx = byte_ring::RingWriter { bytes, head, readers: [cursor] };
         assert!(tx.write_all(&[1]).unwrap());
         let reused = tx.write_all(&[2]).unwrap();
         let consumed = reader.join().unwrap();
         assert!(!reused || consumed);
-        let rx = lane::Consumer { bytes, head, cursor };
+        let rx = byte_ring::RingReader { bytes, head, cursor };
         let mut out = [0];
         assert_eq!(rx.read(&mut out, false).unwrap(), usize::from(!consumed || reused));
         assert_eq!(out, [if reused { 2 } else if consumed { 0 } else { 1 }]);
@@ -44,17 +44,17 @@ fn fast_reader_cannot_release_a_slow_readers_slot() {
         let shared = Arc::new(([AtomicU8::new(0)], AtomicU32::new(0),
             AtomicU32::new(0), AtomicU32::new(0)));
         let (bytes, head, fast, slow) = &*shared;
-        let tx = lane::Producer { bytes, head, readers: [fast, slow] };
+        let tx = byte_ring::RingWriter { bytes, head, readers: [fast, slow] };
         assert!(tx.write_all(&[1]).unwrap());
         let peer = shared.clone();
         let reader = thread::spawn(move || {
             let (bytes, head, _, cursor) = &*peer;
-            let rx = lane::Consumer { bytes, head, cursor };
+            let rx = byte_ring::RingReader { bytes, head, cursor };
             let mut out = [0];
             assert_eq!(rx.read(&mut out, false), Ok(1));
             assert_eq!(out, [1]);
         });
-        let rx = lane::Consumer { bytes, head, cursor: fast };
+        let rx = byte_ring::RingReader { bytes, head, cursor: fast };
         let mut out = [0];
         assert_eq!(rx.read(&mut out, false), Ok(1));
         assert_eq!(out, [1]);
@@ -62,7 +62,7 @@ fn fast_reader_cannot_release_a_slow_readers_slot() {
         reader.join().unwrap();
         if !reused { assert!(tx.write_all(&[2]).unwrap()); }
         for cursor in [fast, slow] {
-            let rx = lane::Consumer { bytes, head, cursor };
+            let rx = byte_ring::RingReader { bytes, head, cursor };
             assert_eq!(rx.read(&mut out, false), Ok(1));
             assert_eq!(out, [2]);
         }
@@ -76,19 +76,19 @@ mod shared_region;
 #[test]
 fn departing_reader_can_delay_only_the_racing_publication() {
     loom::model(|| {
-        let control = Arc::new(shared_region::Control::new(0b111));
+        let control = Arc::new(shared_region::RegionControl::new(0b111));
         let bytes = [AtomicU8::new(1)];
         let head = AtomicU32::new(1);
         let live = AtomicU32::new(1);
         let stalled = AtomicU32::new(0);
-        let tx = lane::Producer { bytes: &bytes, head: &head, readers: [&live, &stalled] };
+        let tx = byte_ring::RingWriter { bytes: &bytes, head: &head, readers: [&live, &stalled] };
         let peer = control.clone();
         let exit = thread::spawn(move || peer.depart(2));
         let first = tx.broadcast(&control, &[2]).unwrap().unwrap();
         exit.join().unwrap();
-        assert_eq!(control.snapshot(), shared_region::Snapshot { members: 3, epoch: 2 });
+        assert_eq!(control.snapshot(), shared_region::RegionSnapshot { members: 3, epoch: 2 });
         assert_eq!(tx.broadcast(&control, &[2]), Ok(Some(1 - first)));
-        let rx = lane::Consumer { bytes: &bytes, head: &head, cursor: &live };
+        let rx = byte_ring::RingReader { bytes: &bytes, head: &head, cursor: &live };
         let mut out = [0];
         assert_eq!(rx.read(&mut out, false), Ok(1));
         assert_eq!(out, [2]);
@@ -98,7 +98,7 @@ fn departing_reader_can_delay_only_the_racing_publication() {
 #[test]
 fn simultaneous_departures_advance_epoch_once_per_member() {
     loom::model(|| {
-        let control = Arc::new(shared_region::Control::new(0b111));
+        let control = Arc::new(shared_region::RegionControl::new(0b111));
         let peer = control.clone();
         let exit = thread::spawn(move || peer.depart(1));
         control.depart(0);
@@ -107,7 +107,7 @@ fn simultaneous_departures_advance_epoch_once_per_member() {
         assert_eq!(state.members & 1, 0);
         assert_eq!(state.epoch, 4 - state.members.count_ones());
         exit.join().unwrap();
-        assert_eq!(control.snapshot(), shared_region::Snapshot { members: 4, epoch: 3 });
+        assert_eq!(control.snapshot(), shared_region::RegionSnapshot { members: 4, epoch: 3 });
     });
 }
 
@@ -115,11 +115,11 @@ fn simultaneous_departures_advance_epoch_once_per_member() {
 fn detaching_a_stalled_reader_never_releases_a_live_readers_slot() {
     loom::model(|| {
         let shared = Arc::new(([AtomicU8::new(1)], AtomicU32::new(0),
-            AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX), shared_region::Control::new(0b111)));
+            AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX), shared_region::RegionControl::new(0b111)));
         let peer = shared.clone();
         let reader = thread::spawn(move || {
             let (bytes, head, cursor, _, _) = &*peer;
-            let rx = lane::Consumer { bytes, head, cursor };
+            let rx = byte_ring::RingReader { bytes, head, cursor };
             let mut out = [0];
             assert_eq!(rx.read(&mut out, false), Ok(1));
             assert_eq!(out, [1]);
@@ -127,13 +127,13 @@ fn detaching_a_stalled_reader_never_releases_a_live_readers_slot() {
         let peer = shared.clone();
         let exit = thread::spawn(move || peer.4.depart(2));
         let (bytes, head, live, stalled, control) = &*shared;
-        let tx = lane::Producer { bytes, head, readers: [live, stalled] };
+        let tx = byte_ring::RingWriter { bytes, head, readers: [live, stalled] };
         let first = tx.broadcast(control, &[2]).unwrap().unwrap();
         reader.join().unwrap();
         exit.join().unwrap();
         assert_eq!(tx.broadcast(control, &[2]), Ok(Some(1 - first)));
         let mut out = [0];
-        let rx = lane::Consumer { bytes, head, cursor: live };
+        let rx = byte_ring::RingReader { bytes, head, cursor: live };
         assert_eq!(rx.read(&mut out, false), Ok(1));
         assert_eq!(out, [2]);
     });
@@ -142,13 +142,13 @@ fn detaching_a_stalled_reader_never_releases_a_live_readers_slot() {
 #[test]
 fn closing_a_pair_during_read_never_acknowledges_discarded_bytes() {
     loom::model(|| {
-        let control = Arc::new(shared_region::Control::new(0b11));
+        let control = Arc::new(shared_region::RegionControl::new(0b11));
         let peer = control.clone();
         let exit = thread::spawn(move || peer.depart(0));
         let bytes = [AtomicU8::new(42)];
         let head = AtomicU32::new(1);
         let cursor = AtomicU32::new(0);
-        let rx = lane::Consumer { bytes: &bytes, head: &head, cursor: &cursor };
+        let rx = byte_ring::RingReader { bytes: &bytes, head: &head, cursor: &cursor };
         let mut out = [0];
         let result = rx.read_checked(&mut out, false, || control.pair_live()).unwrap();
         exit.join().unwrap();
@@ -164,17 +164,17 @@ fn closing_a_pair_during_read_never_acknowledges_discarded_bytes() {
 #[test]
 fn closing_a_pair_during_publication_never_commits_a_discarded_write() {
     loom::model(|| {
-        let control = Arc::new(shared_region::Control::new(0b11));
+        let control = Arc::new(shared_region::RegionControl::new(0b11));
         let bytes = [AtomicU8::new(0)];
         let head = AtomicU32::new(0);
         let cursor = AtomicU32::new(0);
-        let tx = lane::Producer { bytes: &bytes, head: &head, readers: [&cursor] };
+        let tx = byte_ring::RingWriter { bytes: &bytes, head: &head, readers: [&cursor] };
         let peer = control.clone();
         let exit = thread::spawn(move || peer.depart(1));
         let result = tx.broadcast(&control, &[42]).unwrap();
         exit.join().unwrap();
         assert_eq!(tx.broadcast(&control, &[99]), Ok(None));
-        let rx = lane::Consumer { bytes: &bytes, head: &head, cursor: &cursor };
+        let rx = byte_ring::RingReader { bytes: &bytes, head: &head, cursor: &cursor };
         let mut out = [0];
         match result {
             Some(1) => assert_eq!((rx.read(&mut out, false), out), (Ok(1), [42])),
@@ -188,16 +188,16 @@ fn closing_a_pair_during_publication_never_commits_a_discarded_write() {
 fn broadcast_checks_both_endpoints_even_when_the_region_stays_open() {
     for departing in [0, 1, 2] {
         loom::model(move || {
-            let control = Arc::new(shared_region::Control::new(0b111));
+            let control = Arc::new(shared_region::RegionControl::new(0b111));
             let peer = control.clone();
             let exit = thread::spawn(move || peer.depart(departing));
             let bytes = [AtomicU8::new(42)];
             let head = AtomicU32::new(1);
             let cursor = AtomicU32::new(0);
-            let rx = lane::Consumer { bytes: &bytes, head: &head, cursor: &cursor };
+            let rx = byte_ring::RingReader { bytes: &bytes, head: &head, cursor: &cursor };
             let mut out = [0];
             for invalid in [0, 32, u32::MAX] {
-                assert_eq!(rx.receive_broadcast(&control, invalid, &mut out), Err(lane::InvalidCursor));
+                assert_eq!(rx.receive_broadcast(&control, invalid, &mut out), Err(byte_ring::InvalidCursor));
             }
             let result = rx.receive_broadcast(&control, 1, &mut out).unwrap();
             exit.join().unwrap();
@@ -221,7 +221,7 @@ mod vcpu_doorbells;
 fn notification_racing_park_publishes_data_without_disturbing_neighbors() {
     use loom::sync::atomic::Ordering::Relaxed;
     loom::model(|| {
-        let state = Arc::new((vcpu_doorbells::Doorbells::<2>::new(), AtomicU32::new(0)));
+        let state = Arc::new((vcpu_doorbells::VcpuDoorbells::<2>::new(), AtomicU32::new(0)));
         state.0.wait(32);
         let sender = state.clone();
         let send = thread::spawn(move || {
@@ -242,7 +242,7 @@ fn notification_racing_park_publishes_data_without_disturbing_neighbors() {
 fn a_retired_cursor_cannot_poison_a_surviving_broadcast() {
     use loom::sync::atomic::Ordering::Release;
     loom::model(|| {
-        let pair = Arc::new((shared_region::Control::new(0b111), AtomicU32::new(0)));
+        let pair = Arc::new((shared_region::RegionControl::new(0b111), AtomicU32::new(0)));
         let retired = pair.clone();
         let exit = thread::spawn(move || {
             retired.0.depart(1);
@@ -252,7 +252,7 @@ fn a_retired_cursor_cannot_poison_a_surviving_broadcast() {
         let bytes = [AtomicU8::new(0)];
         let head = AtomicU32::new(0);
         let survivor = AtomicU32::new(0);
-        let tx = lane::Producer { bytes: &bytes, head: &head, readers: [&pair.1, &survivor] };
+        let tx = byte_ring::RingWriter { bytes: &bytes, head: &head, readers: [&pair.1, &survivor] };
         let sent = tx.broadcast(&pair.0, &[42]).unwrap();
         exit.join().unwrap();
         if sent == Some(0) {
@@ -260,7 +260,7 @@ fn a_retired_cursor_cannot_poison_a_surviving_broadcast() {
         } else {
             assert_eq!(sent, Some(1));
         }
-        let rx = lane::Consumer { bytes: &bytes, head: &head, cursor: &survivor };
+        let rx = byte_ring::RingReader { bytes: &bytes, head: &head, cursor: &survivor };
         let mut out = [0];
         assert_eq!(rx.receive_broadcast(&pair.0, 2, &mut out), Ok(Some(1)));
         assert_eq!(out, [42]);
@@ -271,7 +271,7 @@ fn a_retired_cursor_cannot_poison_a_surviving_broadcast() {
 fn a_retired_writer_cannot_turn_closure_into_a_cursor_error() {
     use loom::sync::atomic::Ordering::Release;
     loom::model(|| {
-        let pair = Arc::new((shared_region::Control::new(0b111), AtomicU32::new(0)));
+        let pair = Arc::new((shared_region::RegionControl::new(0b111), AtomicU32::new(0)));
         let writer = pair.clone();
         let exit = thread::spawn(move || {
             writer.0.depart(0);
@@ -279,7 +279,7 @@ fn a_retired_writer_cannot_turn_closure_into_a_cursor_error() {
         });
         let bytes = [AtomicU8::new(42)];
         let cursor = AtomicU32::new(0);
-        let rx = lane::Consumer { bytes: &bytes, head: &pair.1, cursor: &cursor };
+        let rx = byte_ring::RingReader { bytes: &bytes, head: &pair.1, cursor: &cursor };
         let mut out = [0];
         let result = rx.receive_broadcast(&pair.0, 1, &mut out);
         exit.join().unwrap();
@@ -296,7 +296,7 @@ mod reply_wait;
 fn racing_reply_cannot_leave_a_socket_parked() {
     use loom::sync::atomic::Ordering::{Acquire, Release};
     loom::model(|| {
-        let shared = Arc::new((vcpu_doorbells::Doorbells::<1>::new(), AtomicU8::new(0), AtomicU32::new(0)));
+        let shared = Arc::new((vcpu_doorbells::VcpuDoorbells::<1>::new(), AtomicU8::new(0), AtomicU32::new(0)));
         let server = shared.clone();
         let sender = thread::spawn(move || {
             server.2.store(1, Release);
@@ -317,17 +317,17 @@ fn racing_reply_cannot_leave_a_socket_parked() {
 fn departing_reader_never_consumes_the_next_lap() {
     use loom::sync::atomic::Ordering::Relaxed;
     loom::model(|| {
-        let shared = Arc::new((shared_region::Control::new(0b111), [AtomicU8::new(1)],
+        let shared = Arc::new((shared_region::RegionControl::new(0b111), [AtomicU8::new(1)],
             AtomicU32::new(1), AtomicU32::new(0), AtomicU32::new(1)));
         let writer = shared.clone();
         let reuse = thread::spawn(move || {
             let (control, bytes, head, slow, fast) = &*writer;
             control.depart(1);
-            let tx = lane::Producer { bytes, head, readers: [slow, fast] };
+            let tx = byte_ring::RingWriter { bytes, head, readers: [slow, fast] };
             assert_eq!(tx.broadcast(control, &[2]), Ok(Some(1)));
         });
         let (control, bytes, head, cursor, _) = &*shared;
-        let rx = lane::Consumer { bytes, head, cursor };
+        let rx = byte_ring::RingReader { bytes, head, cursor };
         let mut out = [0];
         match rx.receive_broadcast(control, 1, &mut out).unwrap() {
             Some(1) => assert_eq!((out, cursor.load(Relaxed)), ([1], 1)),
@@ -366,7 +366,7 @@ fn frame_length_and_payload_stay_together_until_acknowledged() {
         let peer = shared.clone();
         let reader = thread::spawn(move || {
             let (bytes, head, cursor, length) = &*peer;
-            let rx = lane::Consumer { bytes, head, cursor };
+            let rx = byte_ring::RingReader { bytes, head, cursor };
             let mut out = [0; 2];
             let got = rx.read_frame(&mut out, length, |_| true).unwrap();
             if got.is_some() {
@@ -376,12 +376,12 @@ fn frame_length_and_payload_stay_together_until_acknowledged() {
             got.is_some()
         });
         let (bytes, head, cursor, length) = &*shared;
-        let tx = lane::Producer { bytes, head, readers: [cursor] };
+        let tx = byte_ring::RingWriter { bytes, head, readers: [cursor] };
         assert!(tx.write_frame(&[1, 2], length, || {}));
         let reused = tx.write_frame(&[3], length, || {});
         let consumed = reader.join().unwrap();
         assert!(!reused || consumed);
-        let rx = lane::Consumer { bytes, head, cursor };
+        let rx = byte_ring::RingReader { bytes, head, cursor };
         let mut out = [0; 2];
         let got = rx.read_frame(&mut out, length, |_| true).unwrap();
         assert_eq!((got, out), if reused { (Some(1), [3, 0]) }

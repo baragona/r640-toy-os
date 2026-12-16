@@ -6,14 +6,14 @@ const MAP_FIXED: u64 = 0x10;
 // Linux ignores this historical loader flag on both private file and anonymous maps.
 pub(super) use super::workload_package::MAP_DENYWRITE;
 use super::{
-    guest_memory_layout::Received,
-    guest_memory::{MailboxBank, Ram, PRIMARY_MAILBOXES},
+    guest_memory_layout::ReceiveResult,
+    guest_memory::{EndpointBank, GuestRam, PRIMARY_ENDPOINTS},
     service_request_encoding::*,
     vmx,
 };
 
 
-pub fn getcpu(ram: &Ram, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64 {
+pub fn getcpu(ram: &GuestRam, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64 {
     for ptr in [cpu_ptr, node_ptr] {
         if ptr != 0 && !ram.user_range(ptr, size_of::<u32>(), true) { return (-14i64) as u64; }
     }
@@ -26,19 +26,19 @@ pub fn getcpu(ram: &Ram, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64 {
 use super::shim_local_syscalls::socket_control_messages::{self, CONTROL_BYTES, RIGHTS_BYTES};
 const _: () = assert!(socket_control_messages::RIGHTS_LIMIT == super::guest_memory_layout::RIGHTS_LIMIT);
 
-fn send_rights(ram: &Ram, src: usize, len: u64, rights: &mut [u8; RIGHTS_BYTES]) -> Result<usize, i32> {
+fn send_rights(ram: &GuestRam, src: usize, len: u64, rights: &mut [u8; RIGHTS_BYTES]) -> Result<usize, i32> {
     socket_control_messages::send_rights(|addr, bytes| ram.copy_in(addr, bytes), src, len, rights)
 }
 
-fn receive_control(ram: &Ram, control: (usize, usize), trailer: &[u8]) -> Option<(u64, u32)> {
+fn receive_control(ram: &GuestRam, control: (usize, usize), trailer: &[u8]) -> Option<(u64, u32)> {
     socket_control_messages::receive_control(|addr, bytes| ram.copy_out(addr, bytes), control, trailer)
 }
 
-pub(super) fn read_time_pair(ram: &Ram, ptr: usize) -> Result<(u64, u64), i32> {
+pub(super) fn read_time_pair(ram: &GuestRam, ptr: usize) -> Result<(u64, u64), i32> {
     super::shim_local_syscalls::read_time_pair(ptr, |addr, bytes| ram.copy_in(addr, bytes))
 }
 
-fn wait_deadline(ram: &Ram, ptr: usize, units_per_second: u64) -> Result<u64, i32> {
+fn wait_deadline(ram: &GuestRam, ptr: usize, units_per_second: u64) -> Result<u64, i32> {
     if ptr == 0 { return Ok(u64::MAX); }
     let (seconds, fraction) = read_time_pair(ram, ptr)?;
     let duration = super::shim_local_syscalls::timeout_ms(seconds, fraction, units_per_second).ok_or(22)?;
@@ -47,15 +47,15 @@ fn wait_deadline(ram: &Ram, ptr: usize, units_per_second: u64) -> Result<u64, i3
 
 use super::guest_memory::copy_cstr;
 use super::shim_local_syscalls::syscall_table;
-pub use syscall_table::{exit_route, route, Route, SCHED_GETPARAM, SCHED_GETSCHEDULER, SCHED_GETAFFINITY, GETCPU};
+pub use syscall_table::{exit_route, route, SyscallRoute, SCHED_GETPARAM, SCHED_GETSCHEDULER, SCHED_GETAFFINITY, GETCPU};
 use syscall_table::{syscall_spec, canonical_call, WRITEV, PREADV, PWRITEV, PREADV2, PWRITEV2, PPOLL};
 
-pub(super) fn task_call(ram: &Ram, g: &[u64; 15]) -> Result<(u64, [u64; 6]), i32> {
+pub(super) fn task_call(ram: &GuestRam, g: &[u64; 15]) -> Result<(u64, [u64; 6]), i32> {
     syscall_table::task_call(g, |addr, dst| ram.copy_in(addr, dst))
 }
 
 // File-backed mappings have already gone through workload_package::syscall.
-fn anonymous_mapping(ram: &Ram, addr: usize, len: usize, prot: u64, flags: u64) -> Result<usize, i32> {
+fn anonymous_mapping(ram: &GuestRam, addr: usize, len: usize, prot: u64, flags: u64) -> Result<usize, i32> {
     const PRIVATE_ANON: u64 = 0x22;
     const SHARED_ANON: u64 = 0x21;
     const MAP_NORESERVE: u64 = 0x4000;
@@ -155,7 +155,7 @@ fn record_layout(nr: u64, a: u64, b: u64, c: u64, d: u64) -> Option<Record> {
 #[derive(Clone, Copy)]
 enum Output {
     Bytes,
-    Events,
+    EpollEvents,
     Fixed,
     Statx,
     WriteCount,
@@ -184,16 +184,20 @@ impl Output {
             Self::Fixed | Self::Statx => (ret == 0).then_some(capacity),
             _ if ret > capacity => None,
             Self::Bytes => Some(ret),
-            Self::Events => ret.checked_mul(EPOLL_EVENT_BYTES),
+            Self::EpollEvents => ret.checked_mul(EPOLL_EVENT_BYTES),
             Self::WriteCount => Some(0),
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+struct Fd(u64);
+
 // Only multi-packet file transfers need state beyond the current buffer.
 #[derive(Clone, Copy)]
 struct Continuation {
-    fd: u64,
+    fd: Fd,
     offset: Option<u64>,
     total: usize,
     done: usize,
@@ -202,7 +206,7 @@ struct Continuation {
 #[derive(Clone, Copy)]
 enum FileMapping {
     Shared(u8),
-    Snapshot,
+    PrivateCopy,
 }
 
 #[derive(Clone, Copy)]
@@ -236,9 +240,9 @@ impl Reply {
         Self::Buffer { layout, addr, capacity, next: None }
     }
 }
-pub struct Process {
-    mailboxes: &'static MailboxBank,
-    slot: usize,
+pub struct SyscallState {
+    endpoint_bank: &'static EndpointBank,
+    endpoint_index: usize,
     file_table: usize,
     // A blocked syscall yields to the other guests, including on one CPU.
     pending: Option<Reply>,
@@ -246,49 +250,49 @@ pub struct Process {
 fn now_ms() -> u64 {
     crate::tsc_ticks::clock(1).map_or(0, |(s, n)| s * 1000 + n / 1_000_000)
 }
-impl Process {
-    pub const fn new(slot: usize) -> Self {
-        Self::with_mailboxes(slot, &PRIMARY_MAILBOXES)
+impl SyscallState {
+    pub const fn new(endpoint_index: usize) -> Self {
+        Self::with_endpoint_bank(endpoint_index, &PRIMARY_ENDPOINTS)
     }
-    pub const fn with_mailboxes(slot: usize, mailboxes: &'static MailboxBank) -> Self {
+    pub const fn with_endpoint_bank(endpoint_index: usize, endpoint_bank: &'static EndpointBank) -> Self {
         Self {
-            mailboxes,
-            slot,
-            file_table: slot,
+            endpoint_bank,
+            endpoint_index,
+            file_table: endpoint_index,
             pending: None,
         }
     }
-    pub fn child(&self, slot: usize) -> Self {
-        Self { file_table: self.file_table, ..Self::with_mailboxes(slot, self.mailboxes) }
+    pub fn child(&self, endpoint_index: usize) -> Self {
+        Self { file_table: self.file_table, ..Self::with_endpoint_bank(endpoint_index, self.endpoint_bank) }
     }
     pub fn select_file_table(&mut self, table: usize) -> Option<()> {
-        let mailbox = self.mailboxes.socket_endpoint(self.slot)?;
+        let rpc_endpoint = self.endpoint_bank.socket_endpoint(self.endpoint_index)?;
         if table >= super::guest_memory_layout::PROCESS_TABLES { return None; }
         if self.pending.is_some() { return None; }
         self.file_table = table;
-        mailbox.socket_control().file_table.store(table as u8, core::sync::atomic::Ordering::Release);
+        rpc_endpoint.socket_control().file_table.store(table as u8, core::sync::atomic::Ordering::Release);
         Some(())
     }
     pub fn publish_file_table(&mut self) -> Option<()> { self.select_file_table(self.file_table) }
-    pub fn mailboxes(&self) -> &'static MailboxBank { self.mailboxes }
-    pub fn endpoint_slot(&self) -> usize { self.slot }
+    pub fn endpoint_bank(&self) -> &'static EndpointBank { self.endpoint_bank }
+    pub fn endpoint_index(&self) -> usize { self.endpoint_index }
     pub fn file_table(&self) -> usize { self.file_table }
 
     // A helper can yield before loading its VMCS. Keep its timeout running
     // even if it never enters ready() before the service sends its reply.
     pub fn waiting_for_service(&self) -> bool {
         if matches!(self.pending, None | Some(Reply::Mapped(_) | Reply::ScriptReady { .. })) { return false; }
-        let Some(mail) = self.mailboxes.socket_endpoint(self.slot) else { return false; };
+        let Some(mail) = self.endpoint_bank.socket_endpoint(self.endpoint_index) else { return false; };
         if mail.unread() { return false; }
-        if self.needs_clock() { self.mailboxes.set_clock(self.slot, true); }
+        if self.needs_clock() { self.endpoint_bank.set_clock(self.endpoint_index, true); }
         true
     }
 
-    pub fn waiting_slot(&self) -> Option<usize> {
-        self.pending.filter(|r| !matches!(r, Reply::ScriptReady { .. })).map(|_| self.slot)
+    pub fn waiting_endpoint_index(&self) -> Option<usize> {
+        self.pending.filter(|r| !matches!(r, Reply::ScriptReady { .. })).map(|_| self.endpoint_index)
     }
 
-    pub fn request_script(&mut self, ram: &Ram, address: usize, rip: u64) -> Result<(), i32> {
+    pub fn request_script(&mut self, ram: &GuestRam, address: usize, rip: u64) -> Result<(), i32> {
         let mut path = [0; SCRIPT_BYTES];
         let len = copy_cstr(ram, address, &mut path)? - 1;
         if len == 0 { return Err(2); }
@@ -312,9 +316,9 @@ impl Process {
 
     pub fn drain_on_exit(&mut self) -> bool {
         if matches!(self.pending, None | Some(Reply::Mapped(_) | Reply::ScriptReady { .. })) { self.pending = None; return true; }
-        let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) else { return false };
+        let Some(endpoint) = self.endpoint_bank.socket_endpoint(self.endpoint_index) else { return false };
         endpoint.cancel_call();
-        if endpoint.try_receive(&mut []) == Received::Empty { return false; }
+        if endpoint.try_receive(&mut []) == ReceiveResult::Empty { return false; }
         self.pending = None;
         true
     }
@@ -327,11 +331,11 @@ impl Process {
 
     pub fn interrupt_wait(&self) {
         if matches!(self.pending, Some(Reply::Poll { .. } | Reply::Select { .. }
-            | Reply::Buffer { layout: Output::Events, .. })) {
-            if let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) { endpoint.cancel_call(); }
+            | Reply::Buffer { layout: Output::EpollEvents, .. })) {
+            if let Some(endpoint) = self.endpoint_bank.socket_endpoint(self.endpoint_index) { endpoint.cancel_call(); }
         }
         if matches!(self.pending, Some(Reply::Buffer { layout: Output::Bytes, next: None | Some(Continuation { offset: None, .. }), .. })) {
-            if let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) { endpoint.interrupt_read(); }
+            if let Some(endpoint) = self.endpoint_bank.socket_endpoint(self.endpoint_index) { endpoint.interrupt_read(); }
         }
     }
 
@@ -340,31 +344,31 @@ impl Process {
         // the operation actually needs a timer, including after dup or fork.
         matches!(self.pending, Some(
             Reply::Connect | Reply::Poll { .. } | Reply::Select { .. } | Reply::StreamMessage { .. }
-            | Reply::Buffer { layout: Output::Events | Output::Bytes | Output::WriteCount, .. }
+            | Reply::Buffer { layout: Output::EpollEvents | Output::Bytes | Output::WriteCount, .. }
         ))
     }
 
     pub fn mapping_ready(&self) -> bool {
         matches!(self.pending, Some(Reply::MapFile { .. }))
-            && self.mailboxes.socket_endpoint(self.slot).is_some_and(|endpoint| endpoint.unread())
+            && self.endpoint_bank.socket_endpoint(self.endpoint_index).is_some_and(|endpoint| endpoint.unread())
     }
     // Called only after stopping the address space and checking the thread
     // incarnation. Keep the result with this thread until its next entry.
-    pub fn finish_mapping(&mut self, ram: &Ram) {
+    pub fn finish_mapping(&mut self, ram: &GuestRam) {
         let Some(Reply::MapFile { len, mapping }) = self.pending else { return };
-        if !core::ptr::eq(self.mailboxes, ram.mailboxes()) { return; }
-        let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot) else { return };
+        if !core::ptr::eq(self.endpoint_bank, ram.endpoint_bank()) { return; }
+        let Some(endpoint) = self.endpoint_bank.socket_endpoint(self.endpoint_index) else { return };
         let mut reply = [0; 8 + LIMIT];
         let result = match endpoint.receive(&mut reply) {
-            Received::Empty => return,
-            Received::Message(n) if n >= 8 => {
+            ReceiveResult::Empty => return,
+            ReceiveResult::Message(n) if n >= 8 => {
                 let ret = word(&reply, 0).unwrap_or_default() as i64;
                 let data = &reply[8..n];
                 let mapped = match (mapping, ret) {
                     (_, -4095..=-1) if data.is_empty() => Err(-ret as i32),
                     (FileMapping::Shared(prot), 0..) if data.is_empty() =>
                         ram.map_tmpfs(ret as usize, len, prot),
-                    (FileMapping::Snapshot, 1..) if data.len() == len && ret as usize == len =>
+                    (FileMapping::PrivateCopy, 1..) if data.len() == len && ret as usize == len =>
                         ram.map_anonymous(len, 1).and_then(|addr| {
                             if ram.write(addr, data) { Ok(addr) } else {
                                 let _ = ram.change_anonymous(addr, len, None);
@@ -379,7 +383,7 @@ impl Process {
         };
         self.pending = Some(Reply::Mapped(result));
     }
-    pub fn ready(&mut self, ram: &Ram, result: &mut u64) -> bool {
+    pub fn ready(&mut self, ram: &GuestRam, result: &mut u64) -> bool {
         let Some(expected) = self.pending else {
             return true;
         };
@@ -390,7 +394,7 @@ impl Process {
             *result = value;
             return true;
         }
-        let Some(endpoint) = self.mailboxes.socket_endpoint(self.slot).filter(|_| core::ptr::eq(self.mailboxes, ram.mailboxes())) else {
+        let Some(endpoint) = self.endpoint_bank.socket_endpoint(self.endpoint_index).filter(|_| core::ptr::eq(self.endpoint_bank, ram.endpoint_bank())) else {
             self.pending = None;
             *result = (-5i64) as u64;
             return true;
@@ -407,23 +411,23 @@ impl Process {
     }
 
     fn publish(&mut self, args: [u64; 4], packet: &mut [u8], expected: Reply) -> Option<bool> {
-        for (slot, arg) in packet.get_mut(..HEADER)?.chunks_exact_mut(8).zip(args) {
-            slot.copy_from_slice(&arg.to_le_bytes());
+        for (word, arg) in packet.get_mut(..HEADER)?.chunks_exact_mut(8).zip(args) {
+            word.copy_from_slice(&arg.to_le_bytes());
         }
-        if !self.mailboxes.socket_endpoint(self.slot)?.send(packet) { return Some(false); }
+        if !self.endpoint_bank.socket_endpoint(self.endpoint_index)?.send(packet) { return Some(false); }
         self.pending = Some(expected);
         Some(true)
     }
 
-    fn complete(&mut self, ram: &Ram, result: &mut u64, received: Received, buffer: &[u8]) -> bool {
-        if received == Received::Empty {
+    fn complete(&mut self, ram: &GuestRam, result: &mut u64, received: ReceiveResult, buffer: &[u8]) -> bool {
+        if received == ReceiveResult::Empty {
             return false;
         }
         let Some(expected) = self.pending.take() else {
             return true;
         };
         *result = (-5i64) as u64; // EIO unless the complete reply validates.
-        let Received::Message(size) = received else {
+        let ReceiveResult::Message(size) = received else {
             return true;
         };
         let Some(bytes) = buffer.get(..size) else {
@@ -486,7 +490,7 @@ impl Process {
             };
             let reply = Reply::Buffer { layout, addr, capacity: count,
                 next: Some(Continuation { fd, offset, total, done }) };
-            return self.publish([op, fd, pos, count as u64], &mut packet[..length], reply) != Some(true);
+            return self.publish([op, fd.0, pos, count as u64], &mut packet[..length], reply) != Some(true);
         }
         let valid = if ret < 0 {
             ret >= -4095 && data.is_empty()
@@ -564,17 +568,17 @@ impl Process {
         true
     }
     #[cfg(test)]
-    pub fn call(&mut self, ram: &Ram, gpr: &mut [u64; 15]) -> Option<bool> {
+    pub fn call(&mut self, ram: &GuestRam, gpr: &mut [u64; 15]) -> Option<bool> {
         self.call_for_thread(ram, gpr, 1)
     }
-    pub fn call_for_thread(&mut self, ram: &Ram, gpr: &mut [u64; 15], threads: u32) -> Option<bool> {
-        if !core::ptr::eq(self.mailboxes, ram.mailboxes()) { return None; }
+    pub fn call_for_thread(&mut self, ram: &GuestRam, gpr: &mut [u64; 15], threads: u32) -> Option<bool> {
+        if !core::ptr::eq(self.endpoint_bank, ram.endpoint_bank()) { return None; }
         let Some((_, op, layout)) = syscall_spec(gpr[0]) else {
             gpr[0] = (-38i64) as u64;
             return Some(true);
         };
         let (nr, a, b, c, option) = canonical_call(gpr, op, layout);
-        let packages = &self.mailboxes.packages().table(self.file_table)?;
+        let packages = &self.endpoint_bank.packages().table(self.file_table)?;
         if let Some(answer) = super::workload_package::syscall(ram, packages, nr, [a, b, c, option, gpr[7], gpr[8]]) {
             gpr[0] = answer.map_or_else(|e| (-i64::from(e)) as u64, |v| v as u64);
             return Some(true);
@@ -617,7 +621,7 @@ impl Process {
             MAP_TMPFS if a == 0 && (1..=LIMIT as u64).contains(&b) && c == 1
                 && gpr[9] == 2 && gpr[8] == 0 && gpr[7] as i32 >= 0 => {
                 args = [PREAD, gpr[7], 0, b];
-                expected = Reply::MapFile { len: b as usize, mapping: FileMapping::Snapshot };
+                expected = Reply::MapFile { len: b as usize, mapping: FileMapping::PrivateCopy };
                 None
             }
             // Larger private reads use a frozen copy in the service page pool.
@@ -947,7 +951,7 @@ impl Process {
                         u64::from(c as u32),
                         super::shim_local_syscalls::poll_deadline(timeout, now_ms),
                     ];
-                    expected = Reply::buffer(Output::Events, b as usize, capacity);
+                    expected = Reply::buffer(Output::EpollEvents, b as usize, capacity);
                     None
                 }
             }
@@ -998,7 +1002,7 @@ impl Process {
                         let next = if c > LIMIT as u64 && matches!(gpr[0], READ | WRITE | PREAD | PWRITE) {
                             let offset = matches!(nr, PREAD | PWRITE).then_some(gpr[9]);
                             if offset.is_none() { args[2] = ASK_FILE_CONTINUATION; }
-                            Some(Continuation { fd: a, offset, total: c.min(0x7ffff000) as usize, done: 0 })
+                            Some(Continuation { fd: Fd(a), offset, total: c.min(0x7ffff000) as usize, done: 0 })
                         } else { None };
                         expected = Reply::Buffer { layout, addr: b as usize, capacity: count, next };
                     }
@@ -1025,11 +1029,11 @@ impl Process {
 #[cfg(test)]
 mod tests {
     use super::*;
-    static RAM: Ram = Ram::new();
+    static RAM: GuestRam = GuestRam::new();
 
     #[test]
     fn script_reply_is_bounded_and_consumed_once() {
-        let mut process = Process::new(0);
+        let mut process = SyscallState::new(0);
         let mut path = [0; SCRIPT_BYTES];
         path[..4].copy_from_slice(b"tool");
         let mut packet = [0; 8 + SCRIPT_BYTES + 1];
@@ -1038,9 +1042,9 @@ mod tests {
             process.pending = Some(Reply::Script { rip: 123, path, len: 4 });
             packet[..8].copy_from_slice(&ret.to_le_bytes());
             let mut result = 0;
-            assert!(process.complete(&RAM, &mut result, Received::Message(8 + size), &packet));
+            assert!(process.complete(&RAM, &mut result, ReceiveResult::Message(8 + size), &packet));
             assert_eq!(result as i64, expected);
-            assert_eq!(process.waiting_slot(), None);
+            assert_eq!(process.waiting_endpoint_index(), None);
             assert_eq!(process.script_retry(), (expected == 59).then_some(123));
         }
         assert_eq!(process.take_script(|p, h| {
@@ -1064,9 +1068,9 @@ mod tests {
     #[test]
     fn cloned_threads_keep_the_process_file_table() {
         for primary in 0..super::super::guest_memory_layout::THREAD_SLOTS {
-            let parent = Process::new(primary);
+            let parent = SyscallState::new(primary);
             let child = parent.child(1);
-            assert_eq!(child.endpoint_slot(), 1);
+            assert_eq!(child.endpoint_index(), 1);
             assert_eq!(child.child(2).file_table, primary);
         }
     }
@@ -1075,7 +1079,7 @@ mod tests {
     fn only_shim_handlers_have_the_local_route() {
         let shim = [14, 39, 40, 63, 96, 100, 102, 104, 107, 108, 110, 115, 117, 118, 119, 120, 126, 157, 186, 201, 218, 228, 229];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
-            assert_eq!(route(nr) == Route::Shim, shim.contains(&nr), "syscall {nr}");
+            assert_eq!(route(nr) == SyscallRoute::Shim, shim.contains(&nr), "syscall {nr}");
         }
     }
 
@@ -1084,7 +1088,7 @@ mod tests {
         let allowed = [0, 1, 7, 13, 20, 44, 45, 143, 145, 204, 233, 281, 291, 309];
         for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
             assert_eq!(
-                route(nr) == Route::Concurrent,
+                route(nr) == SyscallRoute::Concurrent,
                 allowed.contains(&nr),
                 "syscall {nr}"
             );
@@ -1093,30 +1097,30 @@ mod tests {
 
     #[test]
     fn stream_clock_follows_the_request_even_after_dup() {
-        static BANK: MailboxBank = MailboxBank::new();
-        let mut process = Process::with_mailboxes(0, &BANK);
+        static BANK: EndpointBank = EndpointBank::new();
+        let mut process = SyscallState::with_endpoint_bank(0, &BANK);
         assert!(!process.needs_clock());
         let reply = Reply::buffer(Output::Bytes, 0, 1);
         assert_eq!(process.publish([READ, 97, 0, 1], &mut [0; HEADER], reply), Some(true));
         assert!(process.needs_clock());
         let mut result = 0;
-        assert!(process.complete(&RAM, &mut result, Received::Invalid, &[]));
+        assert!(process.complete(&RAM, &mut result, ReceiveResult::Invalid, &[]));
         assert!(!process.needs_clock());
     }
 
     #[test]
-    fn pending_syscall_waits_only_for_an_empty_mailbox() {
-        let mut process = Process {
-            mailboxes: &PRIMARY_MAILBOXES,
-            slot: 0,
+    fn pending_syscall_waits_only_for_an_empty_endpoint_index() {
+        let mut process = SyscallState {
+            endpoint_bank: &PRIMARY_ENDPOINTS,
+            endpoint_index: 0,
             file_table: 0,
             pending: Some(Reply::Scalar),
         };
         let mut result = 17;
-        assert!(!process.complete(&RAM, &mut result, Received::Empty, &[]));
+        assert!(!process.complete(&RAM, &mut result, ReceiveResult::Empty, &[]));
         assert!(process.pending.is_some());
         assert_eq!(result, 17);
-        assert!(process.complete(&RAM, &mut result, Received::Invalid, &[]));
+        assert!(process.complete(&RAM, &mut result, ReceiveResult::Invalid, &[]));
         assert!(process.pending.is_none());
         assert_eq!(result as i64, -5);
         assert!(process.ready(&RAM, &mut result));
@@ -1127,12 +1131,12 @@ mod tests {
         let read = Reply::buffer(Output::Bytes, 0, 4);
         let chunk = |offset| Reply::Buffer {
             layout: Output::WriteCount, addr: 0, capacity: LIMIT,
-            next: Some(Continuation { fd: 16, offset, total: LIMIT * 2, done: LIMIT }),
+            next: Some(Continuation { fd: Fd(16), offset, total: LIMIT * 2, done: LIMIT }),
         };
         for (expected, ret, bytes, want) in [
             (Reply::buffer(Output::Fixed, 0, 4), 1, 4, -5),
             (Reply::buffer(Output::Fixed, 0, 4), 0, 3, -5),
-            (Reply::buffer(Output::Events, 0, 2), 1, 1, -5),
+            (Reply::buffer(Output::EpollEvents, 0, 2), 1, 1, -5),
             (Reply::buffer(Output::WriteCount, 0, 2), 1, 1, -5),
             (chunk(None), -9, 0, LIMIT as i64),
             (chunk(None), -9, 1, -5),
@@ -1162,16 +1166,16 @@ mod tests {
             (Reply::buffer(Output::WriteCount, 0, 2), 2, 0, 2),
             (Reply::buffer(Output::WriteCount, 0, 2), 3, 0, -5),
         ] {
-            let mut process = Process {
-                mailboxes: &PRIMARY_MAILBOXES,
-                slot: 0,
+            let mut process = SyscallState {
+                endpoint_bank: &PRIMARY_ENDPOINTS,
+                endpoint_index: 0,
                 file_table: 0,
                 pending: Some(expected),
             };
             let mut packet = [0xff; 16];
             packet[..8].copy_from_slice(&ret.to_le_bytes());
             let mut result = 0;
-            assert!(process.complete(&RAM, &mut result, Received::Message(8 + bytes), &packet));
+            assert!(process.complete(&RAM, &mut result, ReceiveResult::Message(8 + bytes), &packet));
             assert!(process.pending.is_none());
             assert_eq!(result as i64, want);
         }
@@ -1179,16 +1183,16 @@ mod tests {
 
     #[test]
     fn select_copies_high_words_and_masks_padding_before_publish() {
-        use super::super::guest_memory_layout::{Direction, Endpoint, Role};
-        use super::super::guest_memory::{Ept, LinuxPages, STACK_TOP};
-        static BANK: MailboxBank = MailboxBank::new();
+        use super::super::guest_memory_layout::{RpcDirection, RpcEndpoint, VmRole};
+        use super::super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP};
+        static BANK: EndpointBank = EndpointBank::new();
         static HIGH: LinuxPages = LinuxPages::new();
-        static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
-        Ept::new().init(&MAPPED, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
+        ExtendedPageTable::new().init(&MAPPED, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
         let endpoint = BANK.socket_endpoint(0).unwrap();
-        let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
+        let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
-        let mut process = Process::with_mailboxes(0, &BANK);
+        let mut process = SyscallState::with_endpoint_bank(0, &BANK);
         let mut regs = [0; 15];
         regs[0] = SELECT;
         regs[5] = 1025;
@@ -1205,7 +1209,7 @@ mod tests {
             regs[3] = (base + 128) as u64;
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut request = [0; HEADER + 240];
-            assert_eq!(service.receive(&mut request), Received::Message(request.len()));
+            assert_eq!(service.receive(&mut request), ReceiveResult::Message(request.len()));
             assert_eq!(word(&request, 0), Some(SELECT));
             assert_eq!(request[HEADER + 8], 2);
             assert_eq!(request[HEADER + 239], 1);
@@ -1226,16 +1230,16 @@ mod tests {
 
     #[test]
     fn readlink_keeps_the_destination_private_and_bounds_the_reply() {
-        use super::super::guest_memory_layout::{Direction, Endpoint, Role};
-        use super::super::guest_memory::{Ept, LinuxPages, STACK_TOP};
-        static BANK: MailboxBank = MailboxBank::new();
+        use super::super::guest_memory_layout::{RpcDirection, RpcEndpoint, VmRole};
+        use super::super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP};
+        static BANK: EndpointBank = EndpointBank::new();
         static HIGH: LinuxPages = LinuxPages::new();
-        static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
-        Ept::new().init(&MAPPED, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
+        ExtendedPageTable::new().init(&MAPPED, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
         let endpoint = BANK.socket_endpoint(0).unwrap();
-        let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
+        let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
-        let mut process = Process::with_mailboxes(0, &BANK);
+        let mut process = SyscallState::with_endpoint_bank(0, &BANK);
         let path = b"/proc/self/cwd";
         assert!(MAPPED.write(base, b"/proc/self/cwd\0"));
         let dst = base + 128;
@@ -1247,7 +1251,7 @@ mod tests {
         regs[3] = 3;
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
         let mut packet = [0; HEADER + 14];
-        assert_eq!(service.receive(&mut packet), Received::Message(packet.len()));
+        assert_eq!(service.receive(&mut packet), ReceiveResult::Message(packet.len()));
         assert_eq!(word(&packet, 2), Some(0));
         assert_eq!(word(&packet, 3), Some(3));
         assert_eq!(&packet[HEADER..], path);
@@ -1262,14 +1266,14 @@ mod tests {
 
     #[test]
     fn io_preserves_send_flags_and_advances_only_acknowledged_bytes() {
-        use super::super::guest_memory_layout::{Direction, Endpoint, Role};
-        use super::super::guest_memory::{Ept, LinuxPages, STACK_TOP};
-        static BANK: MailboxBank = MailboxBank::new();
+        use super::super::guest_memory_layout::{RpcDirection, RpcEndpoint, VmRole};
+        use super::super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP};
+        static BANK: EndpointBank = EndpointBank::new();
         static HIGH: LinuxPages = LinuxPages::new();
-        static MAPPED: Ram = Ram::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
-        Ept::new().init(&MAPPED, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
+        ExtendedPageTable::new().init(&MAPPED, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
         let endpoint = BANK.socket_endpoint(0).unwrap();
-        let service = Endpoint { outbound: Direction::SocketReturn, own: endpoint.peer, peer: endpoint.own };
+        let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
         let sender = [17u32, 123, 456].map(u32::to_ne_bytes).concat();
         assert_eq!(receive_control(&MAPPED, (base, 32), &[0; 12]), None);
@@ -1306,7 +1310,7 @@ mod tests {
         let data = [0x5au8; LIMIT + 7];
         assert!(MAPPED.write(base, &data));
         for flags in [MSG_DONTWAIT, MSG_DONTWAIT | MSG_NOSIGNAL] {
-            let mut process = Process::with_mailboxes(0, &BANK);
+            let mut process = SyscallState::with_endpoint_bank(0, &BANK);
             let mut regs = [0; 15];
             regs[0] = SENDTO;
             regs[5] = 32;
@@ -1315,7 +1319,7 @@ mod tests {
             regs[9] = flags;
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut packet = [0; HEADER + 78];
-            assert_eq!(service.receive(&mut packet), Received::Message(packet.len()));
+            assert_eq!(service.receive(&mut packet), ReceiveResult::Message(packet.len()));
             assert_eq!(word(&packet, 0), Some(WRITE));
             assert_eq!(word(&packet, 2), Some(flags));
             assert_eq!(&packet[HEADER..], &data[..78]);
@@ -1324,8 +1328,8 @@ mod tests {
             assert!(process.ready(&MAPPED, &mut result));
             assert_eq!(result as i64, -11);
         }
-        for (second_reply, expected) in [(7i64, LIMIT + 7), (3, LIMIT + 3), (-28, LIMIT)] {
-            let mut process = Process::with_mailboxes(0, &BANK);
+        for (final_reply, expected) in [(7i64, LIMIT + 7), (3, LIMIT + 3), (-28, LIMIT)] {
+            let mut process = SyscallState::with_endpoint_bank(0, &BANK);
             let mut regs = [0; 15];
             regs[0] = PWRITE;
             regs[5] = 16;
@@ -1334,9 +1338,9 @@ mod tests {
             regs[9] = 0x12345678;
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut result = 0;
-            for (done, count, response) in [(0, LIMIT, LIMIT as i64), (LIMIT, 7, second_reply)] {
+            for (done, count, response) in [(0, LIMIT, LIMIT as i64), (LIMIT, 7, final_reply)] {
                 let mut packet = [0; HEADER + LIMIT];
-                assert_eq!(service.receive(&mut packet), Received::Message(HEADER + count));
+                assert_eq!(service.receive(&mut packet), ReceiveResult::Message(HEADER + count));
                 assert_eq!(word(&packet, 2), Some(regs[9] + done as u64));
                 assert_eq!(&packet[HEADER..HEADER + count], &data[done..done + count]);
                 assert!(service.send(&response.to_le_bytes()));
@@ -1346,7 +1350,7 @@ mod tests {
         }
         for op in [READ, WRITE] {
             for regular in [false, true] {
-                let mut process = Process::with_mailboxes(0, &BANK);
+                let mut process = SyscallState::with_endpoint_bank(0, &BANK);
                 let mut regs = [0; 15];
                 regs[0] = op;
                 regs[5] = 16;
@@ -1357,7 +1361,7 @@ mod tests {
                 for (part, count) in [LIMIT, 7].into_iter().enumerate() {
                     let mut packet = [0; HEADER + LIMIT];
                     let payload = if op == READ { 0 } else { count };
-                    assert_eq!(service.receive(&mut packet), Received::Message(HEADER + payload));
+                    assert_eq!(service.receive(&mut packet), ReceiveResult::Message(HEADER + payload));
                     assert_eq!(word(&packet, 0), Some(op));
                     assert_eq!(word(&packet, 2), Some(if part == 0 { ASK_FILE_CONTINUATION } else { CONTINUE_FILE_IO }));
                     let continuing = regular && part == 0;
@@ -1373,12 +1377,12 @@ mod tests {
                 assert_eq!(result as usize, if regular { LIMIT + 7 } else { LIMIT });
             }
         }
-        let mut mapped = Process::with_mailboxes(0, &BANK);
+        let mut mapped = SyscallState::with_endpoint_bank(0, &BANK);
         mapped.pending = Some(Reply::Mapped(0));
         assert!(!mapped.waiting_for_service());
         for (ret, bytes, want) in [(7i64, 7, (LIMIT + 7) as i64), (2, 2, (LIMIT + 2) as i64),
             (0, 0, LIMIT as i64), (-5, 0, LIMIT as i64), (7, 6, -5)] {
-            let mut process = Process::with_mailboxes(0, &BANK);
+            let mut process = SyscallState::with_endpoint_bank(0, &BANK);
             assert!(MAPPED.write(base, &[0; LIMIT + 8]));
             let mut regs = [0; 15];
             regs[0] = PREAD;
@@ -1390,7 +1394,7 @@ mod tests {
             let mut result = 0;
             for (done, requested, returned, supplied) in [(0, LIMIT, LIMIT as i64, LIMIT), (LIMIT, 7, ret, bytes)] {
                 let mut packet = [0; HEADER];
-                assert_eq!(service.receive(&mut packet), Received::Message(HEADER));
+                assert_eq!(service.receive(&mut packet), ReceiveResult::Message(HEADER));
                 assert_eq!(word(&packet, 2), Some(4096 + done as u64));
                 assert_eq!(word(&packet, 3), Some(requested as u64));
                 let mut reply = [0x5a; 8 + LIMIT];
@@ -1411,7 +1415,7 @@ mod tests {
     fn select_reply_accepts_only_requested_high_descriptors_and_exact_count() {
         let wanted = 1u128 << 97;
         for (returned, count, want) in [(wanted, 1i64, 1i64), (wanted << 1, 1, -5), (wanted, 0, -5)] {
-            let mut process = Process::new(0);
+            let mut process = SyscallState::new(0);
             let mut requested = [[0; FD_SET_BYTES]; 2];
             requested[0][..16].copy_from_slice(&wanted.to_le_bytes());
             process.pending = Some(Reply::Select { ptr: [0; 3], requested, bytes: 16 });
@@ -1419,15 +1423,15 @@ mod tests {
             packet[..8].copy_from_slice(&count.to_le_bytes());
             packet[8..24].copy_from_slice(&returned.to_le_bytes());
             let mut result = 0;
-            assert!(process.complete(&RAM, &mut result, Received::Message(packet.len()), &packet));
+            assert!(process.complete(&RAM, &mut result, ReceiveResult::Message(packet.len()), &packet));
             assert_eq!(result as i64, want);
         }
     }
 
     #[test]
     fn sparse_reservation_falls_back_when_the_heap_cannot_fit_a_small_mapping() {
-        static RAM: Ram = Ram::new();
-        let mut process = Process::new(0);
+        static RAM: GuestRam = GuestRam::new();
+        let mut process = SyscallState::new(0);
         let mut regs = [0; 15];
         let hint = 1u64 << 42;
         regs[5] = hint;
@@ -1446,12 +1450,12 @@ mod tests {
 
     #[test]
     fn fragmented_private_buffer_spans_runs_and_returns_all_frames() {
-        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::VmRole, guest_memory::{ExtendedPageTable, HeapBudget, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
-        static RAM: Ram = Ram::with_linux_pages(&HIGH);
+        static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
         RAM.set_heap_budget(HeapBudget::pages(16).unwrap());
-        let mut ept = Ept::new();
-        ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        let mut ept = ExtendedPageTable::new();
+        ept.init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
         let top = RAM.map_anonymous(7 * PAGE, 3).unwrap();
         let guard = RAM.map_anonymous(PAGE, 3).unwrap();
         RAM.change_anonymous(top, 7 * PAGE, None).unwrap();
@@ -1474,23 +1478,23 @@ mod tests {
         buf.fill(0);
         assert!(RAM.read(base, &mut buf));
         assert!(buf.iter().all(|&b| b == 42));
-        ept.check_isolation(&RAM, Role::Linux);
+        ept.check_isolation(&RAM, VmRole::Linux);
         RAM.change_anonymous(base, len, None).unwrap();
         assert_eq!(RAM.allocation_stats(), before);
         assert!(!RAM.user_range(base, 1, false));
         assert!(RAM.read(guard, &mut buf[..1]));
         assert_eq!(buf[0], b'G');
-        ept.check_isolation(&RAM, Role::Linux);
+        ept.check_isolation(&RAM, VmRole::Linux);
     }
 
     #[test]
     fn large_private_buffer_uses_fragmented_grant_before_demand_paging() {
-        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::VmRole, guest_memory::{ExtendedPageTable, HeapBudget, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
-        static RAM: Ram = Ram::with_linux_pages(&HIGH);
+        static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
         RAM.set_heap_budget(HeapBudget::pages(801).unwrap());
-        let mut ept = Ept::new();
-        ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        let mut ept = ExtendedPageTable::new();
+        ept.init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
         let top = RAM.map_anonymous(400 * PAGE, 3).unwrap();
         let guard = RAM.map_anonymous(PAGE, 3).unwrap();
         assert!(RAM.write(guard, b"g"));
@@ -1505,7 +1509,7 @@ mod tests {
         assert!(RAM.user_range(base, len, true));
         assert_eq!(RAM.allocation_stats()[2], 96 * PAGE);
         assert!(RAM.write(base + 512 * PAGE - 2, b"data"));
-        ept.check_isolation(&RAM, Role::Linux);
+        ept.check_isolation(&RAM, VmRole::Linux);
         RAM.change_anonymous(base, len, None).unwrap();
         assert_eq!(RAM.allocation_stats(), before);
         let mut byte = [0];
@@ -1515,12 +1519,12 @@ mod tests {
 
     #[test]
     fn fragmented_private_buffer_reuses_small_holes_without_overcommit() {
-        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::VmRole, guest_memory::{ExtendedPageTable, HeapBudget, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
-        static RAM: Ram = Ram::with_linux_pages(&HIGH);
+        static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
         RAM.set_heap_budget(HeapBudget::pages(192).unwrap());
-        let mut ept = Ept::new();
-        ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        let mut ept = ExtendedPageTable::new();
+        ept.init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
         // Twelve small holes separated by live pages. Even the largest
         // hole is too small for a single half-megabyte allocation.
         let pool = RAM.map_anonymous(192 * PAGE, 3).unwrap();
@@ -1536,7 +1540,7 @@ mod tests {
             assert_eq!(RAM.allocation_stats()[2], 50 * PAGE);
             assert_eq!(super::anonymous_mapping(&RAM, 0, len, 3, 0x22), Err(12));
             assert!(RAM.write(base + len - 1, b"x"));
-            ept.check_isolation(&RAM, Role::Linux);
+            ept.check_isolation(&RAM, VmRole::Linux);
             RAM.change_anonymous(base, len, None).unwrap();
             assert_eq!(RAM.allocation_stats(), before);
         }
@@ -1544,12 +1548,12 @@ mod tests {
 
     #[test]
     fn oversized_private_buffer_uses_the_existing_heap_on_demand() {
-        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::VmRole, guest_memory::{ExtendedPageTable, HeapBudget, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
-        static RAM: Ram = Ram::with_linux_pages(&HIGH);
+        static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
         RAM.set_heap_budget(HeapBudget::pages(12).unwrap());
-        let mut ept = Ept::new();
-        ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        let mut ept = ExtendedPageTable::new();
+        ept.init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
         let before = RAM.allocation_stats();
         let len = 300 << 20;
         let base = super::anonymous_mapping(&RAM, 0, len, 3, 0x22).unwrap();
@@ -1568,30 +1572,30 @@ mod tests {
         RAM.change_anonymous(base + PAGE, PAGE, Some(0)).unwrap();
         assert!(!RAM.sparse_page_fault(base + PAGE, 6));
         assert!(RAM.sparse_page_fault(base + 2 * PAGE, 4));
-        ept.check_isolation(&RAM, Role::Linux);
+        ept.check_isolation(&RAM, VmRole::Linux);
         RAM.change_anonymous(base, len, None).unwrap();
         assert!(!RAM.sparse_page_fault(tail, 6));
         assert_eq!(RAM.allocation_stats(), before);
         assert_eq!(RAM.reserve_address_space(base, len), Ok(base));
         assert!(!RAM.sparse_page_fault(base, 6));
-        ept.check_isolation(&RAM, Role::Linux);
+        ept.check_isolation(&RAM, VmRole::Linux);
     }
 
     #[test]
     fn demand_pages_stop_at_the_grant_and_release_on_unmap() {
-        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::VmRole, guest_memory::{ExtendedPageTable, HeapBudget, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
-        static RAM: Ram = Ram::with_linux_pages(&HIGH);
+        static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
         // Three table pages and one data page leave no room for another fault.
         RAM.set_heap_budget(HeapBudget::pages(4).unwrap());
-        let mut ept = Ept::new();
-        ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        let mut ept = ExtendedPageTable::new();
+        ept.init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
         let before = RAM.allocation_stats();
         let len = 8 << 20;
         // A sub-threshold buffer still requires physical backing up front.
         assert_eq!(super::anonymous_mapping(&RAM, 0, 1 << 20, 3, 0x22), Err(12));
         assert_eq!(RAM.allocation_stats(), before);
-        ept.check_isolation(&RAM, Role::Linux);
+        ept.check_isolation(&RAM, VmRole::Linux);
         let base = super::anonymous_mapping(&RAM, 0, len, 3, 0x22).unwrap();
         assert!(!RAM.sparse_page_fault(base + PAGE, 6));
         assert!(!RAM.sparse_page_fault(usize::MAX, 4));
@@ -1602,16 +1606,16 @@ mod tests {
         RAM.change_anonymous(base, len, None).unwrap();
         assert_eq!(RAM.allocation_stats(), before);
         assert!(!RAM.sparse_page_fault(base + PAGE, 6));
-        ept.check_isolation(&RAM, Role::Linux);
+        ept.check_isolation(&RAM, VmRole::Linux);
     }
 
     #[test]
     fn noreserve_defers_backing_even_when_the_range_fits() {
-        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::VmRole, guest_memory::{ExtendedPageTable, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
-        static RAM: Ram = Ram::with_linux_pages(&HIGH);
-        let mut ept = Ept::new();
-        ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
+        let mut ept = ExtendedPageTable::new();
+        ept.init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
         let before = RAM.allocation_stats();
         let len = 8 << 20;
         assert!(before[3] >= len);
@@ -1628,8 +1632,8 @@ mod tests {
 
     #[test]
     fn sparse_reservation_grants_no_guest_memory() {
-        static RAM: Ram = Ram::new();
-        let mut process = Process::new(0);
+        static RAM: GuestRam = GuestRam::new();
+        let mut process = SyscallState::new(0);
         let mut regs = [0; 15];
         let hint = 1u64 << 42;
         regs[0] = 9;
@@ -1651,11 +1655,11 @@ mod tests {
 
     #[test]
     fn path_copy_checks_each_page_and_stops_at_nul() {
-        use super::super::{guest_memory_layout::Role, guest_memory::{Ept, LinuxPages, PAGE}};
+        use super::super::{guest_memory_layout::VmRole, guest_memory::{ExtendedPageTable, LinuxPages, PAGE}};
         static HIGH: LinuxPages = LinuxPages::new();
-        static RAM: Ram = Ram::with_linux_pages(&HIGH);
-        let mut ept = Ept::new();
-        ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
+        let mut ept = ExtendedPageTable::new();
+        ept.init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
         let base = RAM.map_anonymous(2 * PAGE, 3).unwrap();
         let start = base + PAGE - 2;
         let mut out = [0xaa; 5];
@@ -1672,25 +1676,25 @@ mod tests {
 
     #[test]
     fn only_allowlisted_syscall_numbers_reach_ipc_or_local_handlers() {
-        use super::super::guest_memory_layout::{Direction, Endpoint};
+        use super::super::guest_memory_layout::{RpcDirection, RpcEndpoint};
         use super::super::{
-            guest_memory_layout::Role,
-            guest_memory::{Ept, STACK_TOP},
+            guest_memory_layout::VmRole,
+            guest_memory::{ExtendedPageTable, STACK_TOP},
         };
         static HIGH: super::super::guest_memory::LinuxPages = super::super::guest_memory::LinuxPages::new();
-        static MAPPED: Ram = Ram::with_linux_pages(&HIGH);
-        Ept::new()
-            .init(&MAPPED, Role::Linux, crate::TEST_PROGRAM)
+        static MAPPED: GuestRam = GuestRam::with_linux_pages(&HIGH);
+        ExtendedPageTable::new()
+            .init(&MAPPED, VmRole::Linux, crate::TEST_PROGRAM)
             .unwrap();
         let dst = STACK_TOP - 4096;
-        let endpoint = PRIMARY_MAILBOXES.socket_endpoint(0).unwrap();
-        let kernel = Endpoint {
-            outbound: Direction::SocketReturn,
+        let endpoint = PRIMARY_ENDPOINTS.socket_endpoint(0).unwrap();
+        let service = RpcEndpoint {
+            outbound: RpcDirection::SocketReturn,
             own: endpoint.peer,
             peer: endpoint.own,
         };
         {
-            let mut process = Process::new(0);
+            let mut process = SyscallState::new(0);
             let mut regs = [0; 15];
             regs[0] = 332;
             regs[4] = dst as u64;
@@ -1699,11 +1703,11 @@ mod tests {
             assert!(MAPPED.write(dst, &[0]));
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut msg = [0; HEADER];
-            assert_eq!(kernel.receive(&mut msg), Received::Message(HEADER));
+            assert_eq!(service.receive(&mut msg), ReceiveResult::Message(HEADER));
             assert_eq!((word(&msg, 0), word(&msg, 3)), (Some(NEWFSTATAT), Some(0x1000)));
             let mut reply = [0; 8 + STAT_BYTES];
             reply[56..64].copy_from_slice(&123u64.to_le_bytes());
-            assert!(kernel.send(&reply));
+            assert!(service.send(&reply));
             assert!(process.ready(&MAPPED, &mut regs[0]));
             assert_eq!(regs[0], 0);
             let mut record = [0; 256];
@@ -1712,7 +1716,7 @@ mod tests {
             assert_eq!(record[255], 0);
         }
         // symlink(2) uses two NUL-terminated strings, like rename(2).
-        let mut process = Process::new(0);
+        let mut process = SyscallState::new(0);
         let paths = b"target\0/tmp/link\0";
         assert!(MAPPED.write(dst, paths));
         let mut regs = [0; 15];
@@ -1721,14 +1725,14 @@ mod tests {
         regs[4] = (dst + 7) as u64;
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
         let mut msg = [0; HEADER + 17];
-        assert_eq!(kernel.receive(&mut msg), Received::Message(msg.len()));
+        assert_eq!(service.receive(&mut msg), ReceiveResult::Message(msg.len()));
         assert_eq!(word(&msg, 0), Some(SYMLINK));
         assert_eq!(&msg[HEADER..], paths);
-        assert!(kernel.send(&0i64.to_le_bytes()));
+        assert!(service.send(&0i64.to_le_bytes()));
         assert!(process.ready(&MAPPED, &mut regs[0]));
         assert_eq!(regs[0], 0);
         for (nr, now) in [(UTIMENSAT, false), (UTIMENSAT, true), (84, false)] {
-            let mut process = Process::new(0);
+            let mut process = SyscallState::new(0);
             let mut regs = [0; 15];
             let path = b"/tmp/copy";
             assert!(MAPPED.write(dst, b"/tmp/copy\0"));
@@ -1740,7 +1744,7 @@ mod tests {
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut msg = [0; HEADER + 64];
             let start = HEADER + if nr == UTIMENSAT { 32 } else { 0 };
-            assert_eq!(kernel.receive(&mut msg), Received::Message(start + path.len()));
+            assert_eq!(service.receive(&mut msg), ReceiveResult::Message(start + path.len()));
             assert_eq!(&msg[start..start + path.len()], path);
             if nr == UTIMENSAT {
                 assert_eq!(word(&msg, 2), Some(1));
@@ -1755,13 +1759,13 @@ mod tests {
             } else {
                 assert_eq!((word(&msg, 0), word(&msg, 3)), (Some(UNLINKAT), Some(0x200)));
             }
-            assert!(kernel.send(&0u64.to_le_bytes()));
+            assert!(service.send(&0u64.to_le_bytes()));
             assert!(process.ready(&MAPPED, &mut regs[0]));
         }
         // The service decides which lengths it supports. A misbehaving
         // service still cannot return more than the caller offered.
         for len in [2u32, 4, 8] {
-            let mut process = Process::new(0);
+            let mut process = SyscallState::new(0);
             let mut regs = [0; 15];
             regs[0] = GETSOCKOPT;
             regs[9] = dst as u64;
@@ -1770,9 +1774,9 @@ mod tests {
             assert!(MAPPED.write(dst + 8, &len.to_ne_bytes()));
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut msg = [0; HEADER + 4];
-            assert_eq!(kernel.receive(&mut msg), Received::Message(msg.len()));
+            assert_eq!(service.receive(&mut msg), ReceiveResult::Message(msg.len()));
             assert_eq!(&msg[HEADER..], &len.to_ne_bytes());
-            assert!(kernel.send(&[0; 12]));
+            assert!(service.send(&[0; 12]));
             assert!(process.ready(&MAPPED, &mut regs[0]));
             assert_eq!(regs[0] as i64, if len < 4 { -5 } else { 0 });
             let mut value = [0; 4];
@@ -1781,7 +1785,7 @@ mod tests {
         }
         // An unknown ioctl must not dereference or expose the third argument.
         for command in [FIONBIO, FIOASYNC, u64::MAX] {
-            let mut process = Process::new(0);
+            let mut process = SyscallState::new(0);
             let mut regs = [0; 15];
             regs[0] = IOCTL;
             regs[4] = command;
@@ -1796,10 +1800,10 @@ mod tests {
             }
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut msg = [0; HEADER];
-            assert_eq!(kernel.receive(&mut msg), Received::Message(HEADER));
+            assert_eq!(service.receive(&mut msg), ReceiveResult::Message(HEADER));
             assert_eq!(word(&msg, 2), Some(command));
             assert_eq!(word(&msg, 3), Some(if command == u64::MAX { 0 } else { 42 }));
-            assert!(kernel.send(&(-25i64).to_ne_bytes()));
+            assert!(service.send(&(-25i64).to_ne_bytes()));
             assert!(process.ready(&MAPPED, &mut regs[0]));
             assert_eq!(regs[0] as i64, -25);
         }
@@ -1811,7 +1815,7 @@ mod tests {
         MAPPED.write(vector + 8, &0u64.to_ne_bytes());
         MAPPED.write(vector + 16, &(dst as u64).to_ne_bytes());
         MAPPED.write(vector + 24, &4u64.to_ne_bytes());
-        let mut process = Process::new(0);
+        let mut process = SyscallState::new(0);
         for (address, expected) in [(dst, 100), (0, 100), (usize::MAX - 15, -14)] {
             assert!(MAPPED.write(dst, &[0xab; 32]));
             let clock = crate::tsc_ticks::clock(1).unwrap();
@@ -1828,12 +1832,12 @@ mod tests {
         regs[3] = 2;
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
         let mut call = [0; HEADER];
-        assert_eq!(kernel.receive(&mut call), Received::Message(HEADER));
+        assert_eq!(service.receive(&mut call), ReceiveResult::Message(HEADER));
         assert_eq!((word(&call, 0), word(&call, 3)), (Some(READ), Some(4)));
         let mut reply = [0; 12];
         reply[..8].copy_from_slice(&4u64.to_ne_bytes());
         reply[8..].copy_from_slice(b"test");
-        assert!(kernel.send(&reply));
+        assert!(service.send(&reply));
         assert!(process.ready(&MAPPED, &mut regs[0]));
         let mut out = [0; 4];
         MAPPED.read(dst, &mut out);
@@ -1841,22 +1845,22 @@ mod tests {
         for (nr, offset, op) in [(295, 69, PREAD), (296, 70, PWRITE), (327, 71, PREAD), (328, 72, PWRITE), (327, u64::MAX, READ), (328, u64::MAX, WRITE)] {
             regs[0] = nr;
             regs[9] = offset;
-            let mut process = Process::new(0);
+            let mut process = SyscallState::new(0);
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut msg = [0; HEADER + 4];
             let write = matches!(nr, 296 | 328);
-            assert_eq!(kernel.receive(&mut msg), Received::Message(HEADER + if write { 4 } else { 0 }));
+            assert_eq!(service.receive(&mut msg), ReceiveResult::Message(HEADER + if write { 4 } else { 0 }));
             assert_eq!(word(&msg, 0), Some(op));
             assert_eq!(word(&msg, 2), Some(if offset == u64::MAX { 0 } else { offset }));
             if write { assert_eq!(&msg[HEADER..], b"test"); }
-            assert!(kernel.send(if write { &reply[..8] } else { &reply }));
+            assert!(service.send(if write { &reply[..8] } else { &reply }));
             assert!(process.ready(&MAPPED, &mut regs[0]));
             assert_eq!(regs[0], 4);
         }
         for nr in [295, 296] {
             regs[0] = nr;
             regs[9] = u64::MAX;
-            let mut process = Process::new(0);
+            let mut process = SyscallState::new(0);
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             assert_eq!(regs[0] as i64, -22);
             assert!(process.pending.is_none());
@@ -1873,19 +1877,19 @@ mod tests {
         regs[3] = 32;
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
         let mut gathered = [0; HEADER + 128];
-        assert_eq!(kernel.receive(&mut gathered), Received::Message(gathered.len()));
+        assert_eq!(service.receive(&mut gathered), ReceiveResult::Message(gathered.len()));
         assert_eq!(word(&gathered, 3), Some(128));
         assert!(gathered[HEADER..].chunks_exact(4).all(|bytes| bytes == b"test"));
-        assert!(kernel.send(&128u64.to_ne_bytes()));
+        assert!(service.send(&128u64.to_ne_bytes()));
         assert!(process.ready(&MAPPED, &mut regs[0]));
 
         let mut regs = [0; 15];
         regs[0] = EPOLL_CREATE;
         regs[5] = 512;
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
-        assert_eq!(kernel.receive(&mut call), Received::Message(HEADER));
+        assert_eq!(service.receive(&mut call), ReceiveResult::Message(HEADER));
         assert_eq!((word(&call, 0), word(&call, 1)), (Some(EPOLL_CREATE1), Some(0)));
-        assert!(kernel.send(&32u64.to_ne_bytes()));
+        assert!(service.send(&32u64.to_ne_bytes()));
         assert!(process.ready(&MAPPED, &mut regs[0]));
         assert_eq!(regs[0], 32);
         // One sendmsg must preserve the record across all nonempty vectors.
@@ -1900,19 +1904,19 @@ mod tests {
         regs[4] = header as u64;
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
         let mut send = [0; HEADER + 122];
-        assert_eq!(kernel.receive(&mut send), Received::Message(send.len()));
+        assert_eq!(service.receive(&mut send), ReceiveResult::Message(send.len()));
         assert_eq!(word(&send, 0), Some(SENDMSG));
         assert_eq!(word(&send, 2), Some(0));
         assert_eq!(&send[HEADER..HEADER + 2], b"te");
         assert!(send[HEADER + 2..].chunks_exact(4).all(|part| part == b"test"));
-        assert!(kernel.send(&122u64.to_ne_bytes()));
+        assert!(service.send(&122u64.to_ne_bytes()));
         assert!(process.ready(&MAPPED, &mut regs[0]));
         assert_eq!(regs[0], 122);
         MAPPED.write(header + 24, &1025u64.to_ne_bytes());
         regs[0] = SENDMSG;
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
         assert_eq!(regs[0] as i64, -90);
-        assert_eq!(kernel.receive(&mut send), Received::Empty);
+        assert_eq!(service.receive(&mut send), ReceiveResult::Empty);
         // A full-size stream write still carries its descriptor exactly once.
         MAPPED.write(header + 16, &(vector as u64).to_ne_bytes());
         let control = dst + 640;
@@ -1928,13 +1932,13 @@ mod tests {
         regs[0] = SENDMSG;
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
         let mut batch = [0; HEADER + LIMIT];
-        assert_eq!(kernel.receive(&mut batch), Received::Message(batch.len()));
+        assert_eq!(service.receive(&mut batch), ReceiveResult::Message(batch.len()));
         assert_eq!(word(&batch, 0), Some(SENDMSG));
         assert_eq!(word(&batch, 2), Some(SENDMSG_TRUNCATED));
         assert_eq!(word(&batch, 3), Some((LIMIT - 4) as u64));
         assert_eq!(&batch[HEADER..HEADER + LIMIT - 4], &[0x5a; LIMIT - 4]);
         assert_eq!(&batch[HEADER + LIMIT - 4..], &42u32.to_ne_bytes());
-        assert!(kernel.send(&960u64.to_ne_bytes()));
+        assert!(service.send(&960u64.to_ne_bytes()));
         assert!(process.ready(&MAPPED, &mut regs[0]));
         assert_eq!(regs[0], 960);
         // The source and destination can alias. Snapshot the request before
@@ -1948,12 +1952,12 @@ mod tests {
         regs[9] = dst as u64;
         assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
         let mut request = [0; HEADER + RLIMIT_BYTES];
-        assert_eq!(kernel.receive(&mut request), Received::Message(request.len()));
+        assert_eq!(service.receive(&mut request), ReceiveResult::Message(request.len()));
         assert_eq!(word(&request, 3), Some(1));
         assert_eq!(&request[HEADER..], &limits);
         let mut reply = [0; 8 + RLIMIT_BYTES];
         reply[8..].fill(13);
-        assert!(kernel.send(&reply));
+        assert!(service.send(&reply));
         assert!(process.ready(&MAPPED, &mut regs[0]));
         assert_eq!(regs[0], 0);
         let mut old = [0; RLIMIT_BYTES];
@@ -1961,7 +1965,7 @@ mod tests {
         assert_eq!(old, [13; RLIMIT_BYTES]);
         for nr in [118, 120] {
             use super::super::shim_local_syscalls::{local_call, LocalCall, copy_identity};
-            assert_eq!(route(nr), Route::Shim);
+            assert_eq!(route(nr), SyscallRoute::Shim);
             assert_eq!(local_call(nr), Some(LocalCall::SavedIdentity));
             let copy = |p: u64, bytes: &[u8]| MAPPED.user_range(p as usize, bytes.len(), true)
                 && MAPPED.write(p as usize, bytes);
@@ -1987,11 +1991,11 @@ mod tests {
             regs[7] = 16;
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut msg = [0; HEADER];
-            assert_eq!(kernel.receive(&mut msg), Received::Message(HEADER));
+            assert_eq!(service.receive(&mut msg), ReceiveResult::Message(HEADER));
             assert_eq!(msg.as_slice(), [PREAD, 16, 0, 3].map(u64::to_le_bytes).concat());
             let mut reply = result.to_le_bytes().to_vec();
             if result >= 0 { reply.extend_from_slice(b"abc"); }
-            assert!(kernel.send(&reply));
+            assert!(service.send(&reply));
             assert!(process.mapping_ready());
             process.finish_mapping(&MAPPED);
             assert!(process.ready(&MAPPED, &mut regs[0]));
@@ -2014,14 +2018,14 @@ mod tests {
             regs[5] = u64::MAX; // ignored even when unmapped
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut wire = [0; HEADER];
-            assert_eq!(kernel.receive(&mut wire), Received::Message(HEADER));
+            assert_eq!(service.receive(&mut wire), ReceiveResult::Message(HEADER));
             assert_eq!(word(&wire, 0), Some(POLL));
             assert_eq!(word(&wire, 3), Some(if nr == PPOLL { u64::MAX } else { now_ms() }));
-            assert!(kernel.send(&0i64.to_le_bytes()));
+            assert!(service.send(&0i64.to_le_bytes()));
             assert!(process.ready(&MAPPED, &mut regs[0]));
             assert_eq!(regs[0], 0);
         }
-        // Signals cancel each readiness wait through the same mailbox
+        // Signals cancel each readiness wait through the same endpoint
         // sequence. Never let cancellation leak into a subsequent request.
         for nr in [SELECT, 270, EPOLL_WAIT, EPOLL_PWAIT] {
             let mut regs = [0; 15];
@@ -2034,11 +2038,11 @@ mod tests {
             }
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut wire = [0; HEADER];
-            assert_eq!(kernel.receive(&mut wire), Received::Message(HEADER));
-            assert!(!kernel.call_cancelled());
+            assert_eq!(service.receive(&mut wire), ReceiveResult::Message(HEADER));
+            assert!(!service.call_cancelled());
             process.interrupt_wait();
-            assert!(kernel.call_cancelled());
-            assert!(kernel.send(&(-4i64).to_ne_bytes()));
+            assert!(service.call_cancelled());
+            assert!(service.send(&(-4i64).to_ne_bytes()));
             assert!(process.ready(&MAPPED, &mut regs[0]));
             assert_eq!(regs[0] as i64, -4);
         }
@@ -2057,12 +2061,12 @@ mod tests {
                 continue;
             }
             let mut wire = vec![0; HEADER + bytes];
-            assert_eq!(kernel.receive(&mut wire), Received::Message(wire.len()));
+            assert_eq!(service.receive(&mut wire), ReceiveResult::Message(wire.len()));
             assert!(wire[HEADER..].chunks_exact(8).all(|v| v[..6] == [0xaa; 6] && v[6..] == [0; 2]));
             let mut reply = vec![0; 8 + 2 * count];
             reply[0] = 1;
             reply[8 + 2 * (count - 1)] = 4;
-            assert!(kernel.send(&reply));
+            assert!(service.send(&reply));
             assert!(process.ready(&MAPPED, &mut regs[0]));
             assert_eq!(regs[0], 1);
             let mut result = vec![0; bytes];
@@ -2098,14 +2102,14 @@ mod tests {
             assert!(MAPPED.write(mask_addr, &7u64.to_ne_bytes()));
             assert_eq!(process.poll_mask(), Some(1));
             let mut poll = [0; HEADER + POLLFD_BYTES];
-            assert_eq!(kernel.receive(&mut poll), Received::Message(poll.len()));
+            assert_eq!(service.receive(&mut poll), ReceiveResult::Message(poll.len()));
             if interrupted {
                 process.interrupt_wait();
-                assert!(kernel.call_cancelled());
-                assert!(kernel.send(&(-4i64).to_ne_bytes()));
+                assert!(service.call_cancelled());
+                assert!(service.send(&(-4i64).to_ne_bytes()));
             } else {
-                assert!(!kernel.call_cancelled());
-                assert!(kernel.send(&[0; 10]));
+                assert!(!service.call_cancelled());
+                assert!(service.send(&[0; 10]));
             }
             assert!(process.ready(&MAPPED, &mut regs[0]));
             assert_eq!(regs[0] as i64, if interrupted { -4 } else { 0 });
@@ -2119,17 +2123,17 @@ mod tests {
             regs[3] = flags;
             assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
             let mut call = [0; HEADER];
-            assert_eq!(kernel.receive(&mut call), Received::Message(HEADER));
+            assert_eq!(service.receive(&mut call), ReceiveResult::Message(HEADER));
             assert_eq!(word(&call, 0), Some(DUP2));
             assert_eq!(word(&call, 3), Some(DUP_DISTINCT | flags));
-            assert!(kernel.send(&(-i64::from(errno)).to_ne_bytes()));
+            assert!(service.send(&(-i64::from(errno)).to_ne_bytes()));
             assert!(process.ready(&MAPPED, &mut regs[0]));
             assert_eq!(regs[0] as i64, -i64::from(errno));
             assert!(process.pending.is_none());
         }
         MAPPED.write(dst, &[0; 4]);
         for nr in (0..=1024).chain([0x4000_0000, u64::MAX]) {
-            let mut process = Process::new(0);
+            let mut process = SyscallState::new(0);
             let mut regs = [0; 15];
             regs[0] = nr;
             if matches!(nr, 33 | 292) { regs[5] = 3; regs[4] = 2; regs[3] = 0x80000; }
@@ -2159,7 +2163,7 @@ mod tests {
             }
             let alive = process.call(&MAPPED, &mut regs).unwrap();
             let mut wire = [0; HEADER + 32];
-            let received = kernel.receive(&mut wire);
+            let received = service.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
             match nr {
                 0 | 1 | 3 | 7 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 54 | 232 | 233 | 281 | 72
@@ -2167,7 +2171,7 @@ mod tests {
                     assert!(alive && process.pending.is_some());
                     assert_eq!(
                         received,
-                        Received::Message(HEADER + match nr { 49 => 16, 271 => POLLFD_BYTES, 280 => 32, 285 => 4, _ => 0 })
+                        ReceiveResult::Message(HEADER + match nr { 49 => 16, 271 => POLLFD_BYTES, 280 => 32, 285 => 4, _ => 0 })
                     );
                     assert_eq!(
                         word(&wire, 0),
@@ -2188,7 +2192,7 @@ mod tests {
                     if matches!(nr, 33 | 292) { assert_eq!(word(&wire, 3), Some(if nr == 292 { DUP_DISTINCT | 0x80000 } else { 0 })); }
                     if matches!(nr, 232 | 281) {
                         assert_eq!(word(&wire, 2), Some(0));
-                        assert!(kernel.send(&(-22i64).to_ne_bytes()));
+                        assert!(service.send(&(-22i64).to_ne_bytes()));
                         assert!(process.ready(&MAPPED, &mut regs[0]));
                         assert_eq!(regs[0] as i64, -22);
                     }
@@ -2198,7 +2202,7 @@ mod tests {
                         let mut reply = [0; 16];
                         reply[8..12].copy_from_slice(&32i32.to_le_bytes());
                         reply[12..].copy_from_slice(&33i32.to_le_bytes());
-                        assert!(kernel.send(&reply));
+                        assert!(service.send(&reply));
                         assert!(process.ready(&MAPPED, &mut regs[0]));
                         let mut descriptors = [0; 8];
                         assert!(MAPPED.read(dst, &mut descriptors));
@@ -2209,7 +2213,7 @@ mod tests {
                         let mut reply = [0; 10];
                         reply[..8].copy_from_slice(&2u64.to_le_bytes());
                         reply[8..].copy_from_slice(b"ok");
-                        assert!(kernel.send(&reply));
+                        assert!(service.send(&reply));
                         assert!(process.ready(&MAPPED, &mut regs[0]));
                         assert_eq!(regs[0], 2);
                         let mut bytes = [0; 4];
@@ -2218,7 +2222,7 @@ mod tests {
                     }
                 }
                 _ => {
-                    assert_eq!(received, Received::Empty);
+                    assert_eq!(received, ReceiveResult::Empty);
                     assert!(process.pending.is_none());
                     match nr {
                         2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
@@ -2228,7 +2232,7 @@ mod tests {
                         12 => assert!(alive && regs[0] >= (4 << 20)),
                         158 => assert!(alive && regs[0] == 0),
                         100 | 118 | 120 => {
-                            assert_eq!(route(nr), Route::Shim);
+                            assert_eq!(route(nr), SyscallRoute::Shim);
                             assert!(alive && regs[0] as i64 == -38);
                         }
                         318 => assert!(alive && regs[0] == 0),

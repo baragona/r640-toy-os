@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Use spare index space for path bytes at link time, leaving more room
-// below the kernel entry point for the service stack and its guard page.
-#[cfg(kernel_index)]
+// below the service entry point for the service stack and its guard page.
+#[cfg(service_index)]
 mod index {
     use crate::file_storage::package::PACKAGE_META as FILES;
     use crate::file_storage::{IndexPart, PackedIndex};
@@ -15,30 +15,30 @@ mod index {
         PackedIndex::new(PARTS.1);
     pub(crate) const INDEX: [IndexPart; 2] = [FRONT.view(), BACK.view()];
 }
-#[cfg(kernel_index)]
+#[cfg(service_index)]
 pub(crate) use index::INDEX;
 
-// Private zero-filled database and rollback journal in the kernel guest.
-#[cfg(role = "kernel")]
-#[cfg_attr(not(test), link_section = ".kernel_files")]
+// Private zero-filled database and rollback journal in the service guest.
+#[cfg(role = "service")]
+#[cfg_attr(not(test), link_section = ".service_files")]
 pub(crate) static DB_FILES: [crate::file_storage::DatabaseFile; 2] = [const { crate::file_storage::DatabaseFile::new() }; 2];
 
-#[cfg(all(role = "kernel", not(test), not(large_tmpfs)))]
+#[cfg(all(role = "service", not(test), not(large_tmpfs)))]
 #[link_section = ".temporary_blocks"]
-pub(crate) static TEMPORARY_BLOCKS: crate::file_storage::tmpfs_file_storage::Storage<{ crate::file_storage::TEMP_BLOCKS }> =
-    crate::file_storage::tmpfs_file_storage::Storage::empty();
+pub(crate) static TEMPORARY_BLOCKS: crate::file_storage::tmpfs_file_storage::DatabaseStorage<{ crate::file_storage::TEMP_BLOCKS }> =
+    crate::file_storage::tmpfs_file_storage::DatabaseStorage::empty();
 
-#[cfg(all(role = "kernel", not(test)))]
-pub(crate) fn temporary_blocks() -> &'static crate::file_storage::tmpfs_file_storage::Storage<{ crate::file_storage::TEMP_BLOCKS }> {
+#[cfg(all(role = "service", not(test)))]
+pub(crate) fn temporary_blocks() -> &'static crate::file_storage::tmpfs_file_storage::DatabaseStorage<{ crate::file_storage::TEMP_BLOCKS }> {
     #[cfg(not(large_tmpfs))]
     { &TEMPORARY_BLOCKS }
     #[cfg(large_tmpfs)]
     {
         unsafe extern "C" {
-            static container_storage: crate::file_storage::tmpfs_file_storage::Storage<{ crate::file_storage::TEMP_BLOCKS }>;
+            static container_storage: crate::file_storage::tmpfs_file_storage::DatabaseStorage<{ crate::file_storage::TEMP_BLOCKS }>;
         }
         // SAFETY: guest_layout.ld reserves the page-aligned zero-filled segment
-        // for this service kernel. Block contains only zero-valid atomics.
+        // for this service. Block contains only zero-valid atomics.
         unsafe { &container_storage }
     }
 }

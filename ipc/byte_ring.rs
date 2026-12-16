@@ -17,13 +17,13 @@ impl Event<'_> {
     fn publish(self, value: u32) { self.0.store(value, Release); }
 }
 
-pub struct Producer<'a, const N: usize> {
+pub struct RingWriter<'a, const N: usize> {
     pub bytes: &'a [AtomicU8],
     pub head: &'a AtomicU32,
     pub readers: [&'a AtomicU32; N],
 }
 
-pub struct Consumer<'a> {
+pub struct RingReader<'a> {
     pub bytes: &'a [AtomicU8],
     pub head: &'a AtomicU32,
     pub cursor: &'a AtomicU32,
@@ -56,7 +56,7 @@ fn ring_bytes(bytes: &[AtomicU8], position: u32) -> impl Iterator<Item = &Atomic
     suffix.iter().chain(prefix)
 }
 
-impl<const N: usize> Producer<'_, N> {
+impl<const N: usize> RingWriter<'_, N> {
     fn space(&self, head: u32, capacity: usize) -> Result<usize, InvalidCursor> {
         if N == 0 { return Err(InvalidCursor); }
         let mut room = capacity;
@@ -107,9 +107,9 @@ impl<const N: usize> Producer<'_, N> {
     }
 }
 
-// A mailbox counts complete frames instead of bytes. A frame occupies
+// A endpoint counts complete frames instead of bytes. A frame occupies
 // the entire slot until acknowledged, even for a short payload.
-impl Producer<'_, 1> {
+impl RingWriter<'_, 1> {
     pub fn write_frame(&self, src: &[u8], length: &AtomicU32, prepare: impl FnOnce()) -> bool {
         let head = self.head.load(Relaxed);
         if src.len() > self.bytes.len() || self.space(head, 1) != Ok(1) { return false; }
@@ -121,7 +121,7 @@ impl Producer<'_, 1> {
     }
 }
 
-impl Consumer<'_> {
+impl RingReader<'_> {
     pub fn frame_pending(&self) -> bool {
         Event(self.head).observe() != self.cursor.load(Relaxed)
     }
@@ -190,7 +190,7 @@ mod tests {
         let bytes = [AtomicU8::new(0)];
         let head = AtomicU32::new(0);
         let cursor = AtomicU32::new(0);
-        let tx = Producer { bytes: &bytes, head: &head, readers: [&cursor] };
+        let tx = RingWriter { bytes: &bytes, head: &head, readers: [&cursor] };
         let live = core::cell::Cell::new(true);
         assert_eq!(tx.write_checked(b"x", || live.replace(false)), Ok(None));
         assert_eq!(head.load(Relaxed), 0);
@@ -205,7 +205,7 @@ mod tests {
         let bytes = [AtomicU8::new(42)];
         let head = AtomicU32::new(1);
         let cursor = AtomicU32::new(0);
-        let rx = Consumer { bytes: &bytes, head: &head, cursor: &cursor };
+        let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursor };
         let live = core::cell::Cell::new(true);
         let mut out = [7, 8];
         assert_eq!(rx.read_checked(&mut out, false, || live.replace(false)), Ok(None));
@@ -220,7 +220,7 @@ mod tests {
         let bytes = [const { AtomicU8::new(0) }; 16];
         let head = AtomicU32::new(u32::MAX - 7);
         let cursors = [const { AtomicU32::new(u32::MAX - 7) }; 3];
-        let tx = Producer { bytes: &bytes, head: &head, readers: cursors.each_ref() };
+        let tx = RingWriter { bytes: &bytes, head: &head, readers: cursors.each_ref() };
         let mut sent = 0usize;
         let mut received = [0usize; 3];
         let mut seed = 0x3154_ef29u32;
@@ -237,7 +237,7 @@ mod tests {
                 assert_eq!(tx.write(&src[..len]), Ok(room.min(len)));
                 sent += room.min(len);
             } else {
-                let rx = Consumer { bytes: &bytes, head: &head, cursor: &cursors[i] };
+                let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursors[i] };
                 let peek = seed & 4 != 0;
                 let mut dst = [0xaa; 24];
                 let n = (sent - received[i]).min(len);
@@ -258,8 +258,8 @@ mod tests {
         let head = AtomicU32::new(0);
         let good = AtomicU32::new(0);
         let bad = AtomicU32::new(0);
-        let tx = Producer { bytes: &bytes, head: &head, readers: [&good, &bad] };
-        let rx = Consumer { bytes: &bytes, head: &bad, cursor: &good };
+        let tx = RingWriter { bytes: &bytes, head: &head, readers: [&good, &bad] };
+        let rx = RingReader { bytes: &bytes, head: &bad, cursor: &good };
         for value in [9, 257, 1 << 31, u32::MAX - 8] {
             bad.store(value, Relaxed);
             let mut out = [3; 8];
@@ -274,5 +274,5 @@ mod tests {
 }
 
 #[cfg(all(test, not(loom)))]
-#[path = "lane_fuzz.rs"]
-mod lane_fuzz;
+#[path = "byte_ring_fuzz.rs"]
+mod byte_ring_fuzz;

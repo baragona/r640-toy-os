@@ -14,7 +14,7 @@ pub enum PageState {
     Uncommitted,
     Data,
     Staging,
-    Published,
+    PublishedValue,
 }
 
 impl PageState {
@@ -30,11 +30,11 @@ impl PageState {
     }
 
     pub fn publish(self) -> Option<Self> {
-        (self == Self::Staging).then_some(Self::Published)
+        (self == Self::Staging).then_some(Self::PublishedValue)
     }
 
     pub fn reopen(self) -> Option<Self> {
-        (self == Self::Published).then_some(Self::Staging)
+        (self == Self::PublishedValue).then_some(Self::Staging)
     }
 }
 
@@ -55,13 +55,13 @@ mod tests {
         for state in [
             PageState::Uncommitted,
             PageState::Data,
-            PageState::Published,
+            PageState::PublishedValue,
         ] {
             assert_eq!(state.publish(), None);
         }
         assert_eq!(PageState::prepare(7), Some(PageState::Staging));
-        assert_eq!(PageState::Staging.publish(), Some(PageState::Published));
-        assert_eq!(PageState::Published.reopen(), Some(PageState::Staging));
+        assert_eq!(PageState::Staging.publish(), Some(PageState::PublishedValue));
+        assert_eq!(PageState::PublishedValue.reopen(), Some(PageState::Staging));
     }
     #[test]
     fn ranges_stay_in_the_backed_prefix() {

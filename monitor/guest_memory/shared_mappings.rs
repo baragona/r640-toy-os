@@ -9,7 +9,7 @@
 //! large tmpfs. The service tracks open files and pending replies, while the
 //! monitor counts live aliases (including inherited ones) on the control pages.
 //! A page is reusable only after all three kinds of references have gone.
-use super::{AtomicU8, EptLeaf, GuestPage, LeafTable, OwnedPage, Ram, PAGE, STACK_TOP};
+use super::{AtomicU8, EptLeaf, GuestPage, LeafTable, OwnedPage, GuestRam, PAGE, STACK_TOP};
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 use super::super::guest_memory_layout;
@@ -51,15 +51,15 @@ static REFERENCES: [AtomicU16; FRAMES] = [const { AtomicU16::new(0) }; FRAMES];
 
 // The stored index selects either an anonymous frame or a page relative
 // to this bank's own grant. A service never supplies a physical address.
-fn backing(ram: &Ram, index: usize) -> Option<(&'static [AtomicU8], usize)> {
+fn backing(ram: &GuestRam, index: usize) -> Option<(&'static [AtomicU8], usize)> {
     if index < FRAMES { return Some((DATA.0.as_flattened(), index)); }
-    Some((ram.mailboxes().file_data.wait(|data| *data)?, index - FRAMES))
+    Some((ram.endpoint_bank().file_data.wait(|data| *data)?, index - FRAMES))
 }
-fn references(ram: &Ram, index: usize) -> &AtomicU16 {
+fn references(ram: &GuestRam, index: usize) -> &AtomicU16 {
     if index < FRAMES { return &REFERENCES[index]; }
     let page = index - FRAMES;
-    let slot = page % guest_memory_layout::SOCKET_ENDPOINTS;
-    &ram.mailboxes().pages[super::Direction::SocketCall.index() + slot]
+    let endpoint_index = page % guest_memory_layout::SOCKET_ENDPOINTS;
+    &ram.endpoint_bank().pages[super::RpcDirection::SocketCall.index() + endpoint_index]
         .mapped_files[page / guest_memory_layout::SOCKET_ENDPOINTS]
 }
 
@@ -78,55 +78,55 @@ impl Mappings {
             read_only: [const { AtomicBool::new(false) }; SLOTS],
         }
     }
-    fn frame(&self, slot: usize) -> Option<usize> {
-        usize::from(self.frames.get(slot)?.load(Acquire)).checked_sub(1)
+    fn frame(&self, page_index: usize) -> Option<usize> {
+        usize::from(self.frames.get(page_index)?.load(Acquire)).checked_sub(1)
     }
-    pub fn bytes(&self, ram: &Ram, addr: usize, len: usize) -> Option<&'static [AtomicU8]> {
+    pub fn bytes(&self, ram: &GuestRam, addr: usize, len: usize) -> Option<&'static [AtomicU8]> {
         let offset = addr.checked_sub(ram.shared_range().start)?;
-        let slot = offset / PAGE;
-        let frame = self.frame(slot)?;
+        let page_index = offset / PAGE;
+        let frame = self.frame(page_index)?;
         // A slice may span pages only when every page is still mapped to
         // the corresponding contiguous frame. Partial unmap can punch holes.
         let pages = (offset % PAGE).checked_add(len)?.div_ceil(PAGE);
-        if !(1..pages).all(|i| self.frame(slot + i) == Some(frame + i)) { return None; }
+        if !(1..pages).all(|i| self.frame(page_index + i) == Some(frame + i)) { return None; }
         let (data, index) = backing(ram, frame)?;
         let start = index * PAGE + offset % PAGE;
         data.get(start..start.checked_add(len)?)
     }
-    fn protect(&self, ram: &Ram, slot: usize, prot: u8) {
-        let page = ram.shared_range().start + slot * PAGE;
+    fn protect(&self, ram: &GuestRam, page_index: usize, prot: u8) {
+        let page = ram.shared_range().start + page_index * PAGE;
         let pte = match prot { 1 => GuestPage::Read, 3 => GuestPage::Write, _ => GuestPage::Absent };
         let leaf = match (self.bytes(ram, page, PAGE), prot) {
             (Some(bytes), 1 | 3) => OwnedPage::shared_data(&Frame(bytes), prot == 3),
             _ => EptLeaf::EMPTY,
         };
-        self.tables[slot / PAGES_PER_TABLE].0[slot % PAGES_PER_TABLE].set(leaf);
+        self.tables[page_index / PAGES_PER_TABLE].0[page_index % PAGES_PER_TABLE].set(leaf);
         ram.word(super::guest_pte_address(page), pte.encode(page));
         ram.1[page / PAGE].store(prot, Relaxed);
         ram.mapping_changed();
     }
-    fn install(&self, ram: &Ram, slot: usize, frame: usize, prot: u8, read_only: bool) {
-        self.read_only[slot].store(read_only, Relaxed);
-        self.frames[slot].store((frame + 1) as u16, Release);
-        self.protect(ram, slot, prot);
+    fn install(&self, ram: &GuestRam, page_index: usize, frame: usize, prot: u8, read_only: bool) {
+        self.read_only[page_index].store(read_only, Relaxed);
+        self.frames[page_index].store((frame + 1) as u16, Release);
+        self.protect(ram, page_index, prot);
     }
-    fn remove(&self, ram: &Ram, slot: usize) {
-        if let Some(frame) = self.frame(slot) {
-            self.protect(ram, slot, 0);
-            self.frames[slot].store(0, Release);
+    fn remove(&self, ram: &GuestRam, page_index: usize) {
+        if let Some(frame) = self.frame(page_index) {
+            self.protect(ram, page_index, 0);
+            self.frames[page_index].store(0, Release);
             references(ram, frame).fetch_sub(1, AcqRel);
         }
     }
-    pub fn clear(&self, ram: &Ram) {
-        for slot in 0..SLOTS { self.remove(ram, slot); }
+    pub fn clear(&self, ram: &GuestRam) {
+        for page_index in 0..SLOTS { self.remove(ram, page_index); }
     }
-    pub fn inherit(&self, ram: &Ram, child: &Ram, target: &Self) {
+    pub fn inherit(&self, ram: &GuestRam, child: &GuestRam, target: &Self) {
         target.clear(child);
-        for slot in 0..SLOTS {
-            if let Some(frame) = self.frame(slot) {
+        for page_index in 0..SLOTS {
+            if let Some(frame) = self.frame(page_index) {
                 // Both tasks are stopped, and the source mapping holds a reference.
                 references(ram, frame).fetch_add(1, AcqRel);
-                target.install(child, slot, frame, ram.1[ram.shared_range().start / PAGE + slot].load(Relaxed), self.read_only[slot].load(Relaxed));
+                target.install(child, page_index, frame, ram.1[ram.shared_range().start / PAGE + page_index].load(Relaxed), self.read_only[page_index].load(Relaxed));
             }
         }
     }
@@ -135,24 +135,24 @@ impl Mappings {
         self.frames.windows(pages)
             .position(|run| run.iter().all(|f| f.load(Acquire) == 0)).ok_or(12)
     }
-    pub fn map_file(&self, ram: &Ram, first: usize, len: usize, prot: u8) -> Result<usize, i32> {
+    pub fn map_file(&self, ram: &GuestRam, first: usize, len: usize, prot: u8) -> Result<usize, i32> {
         if !matches!(prot, 1 | 3) { return Err(22); }
         let pages = len.div_ceil(PAGE);
         let end = first.checked_add(pages).ok_or(22)?;
-        let data = ram.mailboxes().file_data.wait(|data| *data).ok_or(19)?;
+        let data = ram.endpoint_bank().file_data.wait(|data| *data).ok_or(19)?;
         if len == 0 || end > data.len() / PAGE { return Err(22); }
-        let slot = self.vacant(pages)?;
+        let page_index = self.vacant(pages)?;
         for i in 0..pages {
             let frame = FRAMES + first + i;
             references(ram, frame).fetch_add(1, AcqRel);
-            self.install(ram, slot + i, frame, prot, prot == 1);
+            self.install(ram, page_index + i, frame, prot, prot == 1);
         }
-        Ok(ram.shared_range().start + slot * PAGE)
+        Ok(ram.shared_range().start + page_index * PAGE)
     }
-    pub fn allocate(&self, ram: &Ram, len: usize, prot: u64) -> Result<usize, i32> {
+    pub fn allocate(&self, ram: &GuestRam, len: usize, prot: u64) -> Result<usize, i32> {
         if len == 0 || !matches!(prot, 0 | 1 | 3) { return Err(22); }
         let pages = len.div_ceil(PAGE);
-        let slot = self.vacant(pages)?;
+        let page_index = self.vacant(pages)?;
         // Claim the entire run before publishing any translation. Competing
         // allocators can only see reserved frames, never half a mapping.
         for (base, run) in REFERENCES.windows(pages).enumerate() {
@@ -163,16 +163,16 @@ impl Mappings {
             }
             for i in 0..pages {
                 for byte in &DATA.0[base + i] { byte.store(0, Relaxed); }
-                self.install(ram, slot + i, base + i, prot as u8, false);
+                self.install(ram, page_index + i, base + i, prot as u8, false);
             }
-            return Ok(ram.shared_range().start + slot * PAGE);
+            return Ok(ram.shared_range().start + page_index * PAGE);
         }
         Err(12)
     }
-    pub fn change(&self, ram: &Ram, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
+    pub fn change(&self, ram: &GuestRam, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
         if addr % PAGE != 0 || len == 0 || !matches!(prot, None | Some(0 | 1 | 3)) { return Err(22); }
-        let slot = (addr - ram.shared_range().start) / PAGE;
-        let range = slot..slot + len.div_ceil(PAGE);
+        let page_index = (addr - ram.shared_range().start) / PAGE;
+        let range = page_index..page_index + len.div_ceil(PAGE);
         if range.end > SLOTS || range.clone().any(|i| self.frame(i).is_none()) { return Err(12); }
         if prot == Some(3) && range.clone().any(|i| self.read_only[i].load(Relaxed)) { return Err(13); }
         for i in range {

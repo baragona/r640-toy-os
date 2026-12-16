@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // Network and file service: the service VM's main loop. It routes frames between the NIC driver, its TCP and socket
-// stacks, the demo guests and the Linux workload. Each instance serves the clients in its mailbox grant.
+// stacks, the demo guests and the Linux workload. Each instance serves the clients in its endpoint grant.
 use crate::shared_memory_mappings::{
     guest_memory_layout::{FRAME_CAPACITY, MAC_BYTES, PREFIX_BYTES, PREFIX_START, REQUEST_BYTES, TOKEN_BYTES},
-    Link,
+    SharedMappings,
 };
 
 // Fixed Ethernet, IPv4 and UDP headers, as validated by ethernet_ipv4_udp::reply.
-// This grant covers the workload socket service. The kernel's diagnostic
+// This grant covers the workload socket service. The service's diagnostic
 // endpoint and the independent demo web service have their own paths.
 const WORKLOAD_LAN: bool = match option_env!("WORKLOAD_NETWORK") {
     Some(mode) => match mode.as_bytes() {
@@ -67,11 +67,11 @@ fn report(payload: &mut [u8]) -> bool {
 
 // Private pairs carry raw Ethernet frames. Backpressure on the peer's page
 // retains the frame until acknowledged, without needing a host-side queue.
-fn run_private(sockets: &mut crate::sockets::Sockets<'_>) -> ! {
+fn run_private(sockets: &mut crate::sockets::SocketService<'_>) -> ! {
     let ip = crate::ethernet_ipv4_udp::ADDRESS;
     let mac = [2, 0, ip[0], ip[1], ip[2], ip[3]];
     sockets.set_interface_mac(mac);
-    let mut port = Link::first();
+    let mut port = SharedMappings::first();
     let mut out = [0; FRAME_CAPACITY];
     let mut pending = 0;
     loop {
@@ -98,16 +98,16 @@ pub fn run() -> ! {
 }
 
 fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
-    let mut tcp = crate::tcp::Server::new(80);
-    let mut sockets = crate::sockets::Sockets::new(buffers);
+    let mut tcp = crate::tcp::TcpServer::new(80);
+    let mut sockets = crate::sockets::SocketService::new(buffers);
     if crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
         let mut frame = [0; FRAME_CAPACITY];
         loop { sockets.poll(&mut frame); core::hint::spin_loop(); }
     }
     if option_env!("WORKLOAD_NETWORK") == Some("private") { run_private(&mut sockets); }
-    let mut web = Link::web();
-    let mut driver = Link::first();
-    let mut app = Link::second();
+    let mut web = SharedMappings::web();
+    let mut driver = SharedMappings::first();
+    let mut app = SharedMappings::second();
     let mut frame = [0; FRAME_CAPACITY];
     let mut pending = [0; FRAME_CAPACITY];
     let mut request = [0; REQUEST_BYTES];

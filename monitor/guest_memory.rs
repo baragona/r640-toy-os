@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-// Guest memory model: per-VM RAM, EPT construction, guest page tables, mailboxes and shared regions, and checked copies in and out of guest memory.
+// Guest memory model: per-VM RAM, EPT construction, guest page tables, endpoint bank and shared regions, and checked copies in and out of guest memory.
 // Note: the monitor still owns process page tables here; see the README for the plan to move them into the shim.
-// Each guest owns its RAM. Endpoints and explicitly inherited shared mappings may alias.
-use super::{guest_memory_layout::Role, v8_code_range_reservation};
+// Each guest owns its RAM. StreamEndpoints and explicitly inherited shared mappings may alias.
+use super::{guest_memory_layout::VmRole, v8_code_range_reservation};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 mod clock_slots;
@@ -20,71 +20,71 @@ pub mod workload { include!(env!("WORKLOAD_FILES")); }
 mod command_line;
 pub(super) use command_line::CommandLine;
 mod page_table;
-pub use page_table::{Table, PAGE};
+pub use page_table::{PageTable, PAGE};
 pub const ENTRY: usize = 0x10_0000;
-use super::guest_memory_layout::{Direction, Page as Mailbox, MAILBOX_COUNT};
-use super::guest_memory_layout::local_stream::Endpoints;
-/// A point-to-point Ethernet grant. Each kernel writes its transmit page and
+use super::guest_memory_layout::{RpcDirection, RpcPage, RPC_ENDPOINT_COUNT};
+use super::guest_memory_layout::local_stream::StreamEndpoints;
+/// A point-to-point Ethernet grant. Each service writes its transmit page and
 /// reads the other end's transmit page. Neither end receives a physical NIC.
-pub struct EthernetPair([Mailbox; 2], super::guest_memory_layout::shared_region::Control, [Endpoints; 2]);
+pub struct EthernetPair([RpcPage; 2], super::guest_memory_layout::shared_region::RegionControl, [StreamEndpoints; 2]);
 impl EthernetPair {
-    pub const fn new() -> Self { Self([const { Mailbox::empty() }; 2], super::guest_memory_layout::shared_region::Control::pair(), [const { Endpoints::empty() }; 2]) }
+    pub const fn new() -> Self { Self([const { RpcPage::empty() }; 2], super::guest_memory_layout::shared_region::RegionControl::pair(), [const { StreamEndpoints::empty() }; 2]) }
 }
 #[derive(Clone, Copy)]
 pub enum EthernetEnd { First, Second }
 const COMMAND_SLOTS: usize = if super::guest_memory_layout::PEER_FORK { super::guest_memory_layout::BANK_WORKERS } else { 0 };
-pub struct MailboxBank {
-    pub(super) worker_commands: [super::monitor_lock::Lock<CommandLine>; COMMAND_SLOTS],
-    // Published once by the owning service before any client starts.
-    file_data: super::monitor_lock::Lock<Option<&'static [AtomicU8]>>,
+pub struct EndpointBank {
+    pub(super) worker_commands: [super::monitor_lock::MonitorLock<CommandLine>; COMMAND_SLOTS],
+    // PublishedValue once by the owning service before any client starts.
+    file_data: super::monitor_lock::MonitorLock<Option<&'static [AtomicU8]>>,
     ethernet: Option<(&'static EthernetPair, EthernetEnd)>,
     loopback: Option<&'static EthernetPair>,
-    second_stream: Option<&'static EthernetPair>,
-    pages: [Mailbox; MAILBOX_COUNT],
+    upstream_link: Option<&'static EthernetPair>,
+    pages: [RpcPage; RPC_ENDPOINT_COUNT],
     clock_slots: clock_slots::ClockSlots<{ clock_slots::words(super::guest_memory_layout::SOCKET_ENDPOINTS) }>,
 }
 static DEPLOYMENT_ETHERNET: EthernetPair = EthernetPair::new();
-pub(super) static PEER_MAILBOXES: MailboxBank = MailboxBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::Second);
+pub(super) static PEER_ENDPOINTS: EndpointBank = EndpointBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::Second);
 static SECOND_LINK: EthernetPair = EthernetPair::new();
-pub(super) static SECOND_MAILBOXES: MailboxBank = MailboxBank::with_ethernet(&SECOND_LINK, EthernetEnd::Second);
+pub(super) static SECOND_ENDPOINTS: EndpointBank = EndpointBank::with_ethernet(&SECOND_LINK, EthernetEnd::Second);
 static LOOPBACK_LINK: EthernetPair = EthernetPair::new();
-pub(super) static FOURTH_MAILBOXES: MailboxBank = if super::guest_memory_layout::LOOPBACK_SERVICE {
-    MailboxBank::with_ethernet(&LOOPBACK_LINK, EthernetEnd::Second)
-} else { MailboxBank::with_ethernet(&SECOND_LINK, EthernetEnd::First) };
-pub(super) const PROCESS_BANKS: &[&MailboxBank] = if super::guest_memory_layout::FOURTH_SERVICE {
-    &[&SECOND_MAILBOXES, &FOURTH_MAILBOXES]
-} else if super::guest_memory_layout::SECOND_SERVICE { &[&SECOND_MAILBOXES] } else { &[] };
+pub(super) static FOURTH_ENDPOINTS: EndpointBank = if super::guest_memory_layout::LOOPBACK_SERVICE {
+    EndpointBank::with_ethernet(&LOOPBACK_LINK, EthernetEnd::Second)
+} else { EndpointBank::with_ethernet(&SECOND_LINK, EthernetEnd::First) };
+pub(super) const PROCESS_BANKS: &[&EndpointBank] = if super::guest_memory_layout::FOURTH_SERVICE {
+    &[&SECOND_ENDPOINTS, &FOURTH_ENDPOINTS]
+} else if super::guest_memory_layout::SECOND_SERVICE { &[&SECOND_ENDPOINTS] } else { &[] };
 const _: () = assert!(PROCESS_BANKS.len() == super::guest_memory_layout::PROCESS_SLOTS.len());
 
-pub(super) static PRIMARY_MAILBOXES: MailboxBank = if super::guest_memory_layout::SECOND_SERVICE && !super::guest_memory_layout::PAIR_COPY {
-    MailboxBank {
+pub(super) static PRIMARY_ENDPOINTS: EndpointBank = if super::guest_memory_layout::SECOND_SERVICE && !super::guest_memory_layout::PAIR_COPY {
+    EndpointBank {
         loopback: if super::guest_memory_layout::LOOPBACK_SERVICE { Some(&LOOPBACK_LINK) } else { None },
-        ..MailboxBank::with_streams(&DEPLOYMENT_ETHERNET, &SECOND_LINK)
+        ..EndpointBank::with_streams(&DEPLOYMENT_ETHERNET, &SECOND_LINK)
     }
 } else if super::guest_memory_layout::PRIVATE_ETHERNET {
-    MailboxBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::First)
-} else { MailboxBank::new() };
+    EndpointBank::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::First)
+} else { EndpointBank::new() };
 
-impl MailboxBank {
+impl EndpointBank {
     // Select stack and storage budgets from the same service identity.
     // A replica runs the primary image with fresh backing of its own.
     pub(super) fn storage_budget(&self) -> (Option<&'static str>, Option<&'static str>) {
-        if core::ptr::eq(self, &PEER_MAILBOXES) {
+        if core::ptr::eq(self, &PEER_ENDPOINTS) {
             (option_env!("PEER_TMPFS_PATH"), option_env!("PEER_TMPFS_MIB"))
-        } else if core::ptr::eq(self, &PRIMARY_MAILBOXES)
-            || super::guest_memory_layout::PAIR_COPY && core::ptr::eq(self, &FOURTH_MAILBOXES) {
+        } else if core::ptr::eq(self, &PRIMARY_ENDPOINTS)
+            || super::guest_memory_layout::PAIR_COPY && core::ptr::eq(self, &FOURTH_ENDPOINTS) {
             (option_env!("WORKLOAD_TMPFS_PATH"), option_env!("WORKLOAD_TMPFS_MIB"))
-        } else if super::guest_memory_layout::LOOPBACK_SERVICE && core::ptr::eq(self, &FOURTH_MAILBOXES) {
+        } else if super::guest_memory_layout::LOOPBACK_SERVICE && core::ptr::eq(self, &FOURTH_ENDPOINTS) {
             (option_env!("LOOPBACK_TMPFS_PATH"), option_env!("LOOPBACK_TMPFS_MIB"))
         } else { (None, None) }
     }
 
     pub const fn new() -> Self {
         Self {
-            worker_commands: [const { super::monitor_lock::Lock::new(CommandLine::new()) }; COMMAND_SLOTS],
-            file_data: super::monitor_lock::Lock::new(None),
-            ethernet: None, loopback: None, second_stream: None,
-            pages: [const { Mailbox::empty() }; MAILBOX_COUNT],
+            worker_commands: [const { super::monitor_lock::MonitorLock::new(CommandLine::new()) }; COMMAND_SLOTS],
+            file_data: super::monitor_lock::MonitorLock::new(None),
+            ethernet: None, loopback: None, upstream_link: None,
+            pages: [const { RpcPage::empty() }; RPC_ENDPOINT_COUNT],
             clock_slots: clock_slots::ClockSlots::new(),
         }
     }
@@ -96,7 +96,7 @@ impl MailboxBank {
     // Only the client receives two grants. Both servers use their ordinary
     // Tx/Rx pages, and neither can map the other server's connection.
     pub const fn with_streams(first: &'static EthernetPair, second: &'static EthernetPair) -> Self {
-        Self { second_stream: Some(second), ..Self::with_ethernet(first, EthernetEnd::First) }
+        Self { upstream_link: Some(second), ..Self::with_ethernet(first, EthernetEnd::First) }
     }
 
     fn process_slots(&self) -> Option<&'static super::guest_memory_layout::ProcessSlots> {
@@ -104,72 +104,72 @@ impl MailboxBank {
         super::guest_memory_layout::PROCESS_SLOTS.get(index)
     }
 
-    /// Translate a manager mailbox number only within the receiving container's grant.
-    pub fn reply_slot(&self, mailbox: usize) -> Option<usize> {
+    /// Translate a manager endpoint number only within the receiving container's grant.
+    pub fn reply_slot(&self, endpoint_index: usize) -> Option<usize> {
         if let Some(slots) = self.process_slots() {
-            slots.local(mailbox)
-        } else if core::ptr::eq(self, &PEER_MAILBOXES) {
-            mailbox.checked_sub(super::guest_memory_layout::SOCKET_ENDPOINTS)
-                .filter(|&slot| slot < super::guest_memory_layout::PEER_ENDPOINTS)
-        } else if core::ptr::eq(self, &PRIMARY_MAILBOXES) && mailbox < super::guest_memory_layout::PRIMARY_ENDPOINTS {
-            Some(mailbox)
+            slots.local(endpoint_index)
+        } else if core::ptr::eq(self, &PEER_ENDPOINTS) {
+            endpoint_index.checked_sub(super::guest_memory_layout::SOCKET_ENDPOINTS)
+                .filter(|&local_index| local_index < super::guest_memory_layout::PEER_ENDPOINTS)
+        } else if core::ptr::eq(self, &PRIMARY_ENDPOINTS) && endpoint_index < super::guest_memory_layout::PRIMARY_ENDPOINTS {
+            Some(endpoint_index)
         } else { None }
     }
 
-    fn grant(&self, slot: usize) -> Option<(&'static EthernetPair, EthernetEnd)> {
-        match slot {
+    fn grant(&self, grant_index: usize) -> Option<(&'static EthernetPair, EthernetEnd)> {
+        match grant_index {
             0 => self.ethernet,
-            1 => Some((self.second_stream?, EthernetEnd::First)),
+            1 => Some((self.upstream_link?, EthernetEnd::First)),
             2 => Some((self.loopback?, EthernetEnd::First)),
             _ => None,
         }
     }
 
-    fn stream_endpoints(&self, grant: usize, peer: bool) -> Option<&'static Endpoints> {
+    fn stream_endpoints(&self, grant: usize, peer: bool) -> Option<&'static StreamEndpoints> {
         let (pair, end) = self.grant(grant)?;
         Some(&pair.2[end as usize ^ peer as usize])
     }
 
     pub fn close_ethernet(&self) {
-        for slot in 0..3 {
-            if let Some((pair, end)) = self.grant(slot) {
+        for grant_index in 0..3 {
+            if let Some((pair, end)) = self.grant(grant_index) {
                 pair.1.depart(end as u32);
             }
         }
     }
 
-    fn guest_page(&self, role: Role, direction: Direction, slot: usize) -> Option<&Mailbox> {
-        // Private kernels never use the demo app/web protocol. Only the primary
-        // kernel can substitute granted streams at these virtual addresses.
-        if role == Role::Kernel {
+    fn guest_page(&self, role: VmRole, direction: RpcDirection, page_index: usize) -> Option<&RpcPage> {
+        // Private services never use the demo app/web protocol. Only the primary
+        // service can substitute granted streams at these virtual addresses.
+        if role == VmRole::Service {
             let grant = match direction {
-                Direction::Request | Direction::Response => self.loopback,
-                Direction::WebRequest | Direction::WebResponse => self.second_stream,
+                RpcDirection::Request | RpcDirection::Response => self.loopback,
+                RpcDirection::WebRequest | RpcDirection::WebResponse => self.upstream_link,
                 _ => None,
             };
             if let Some(pair) = grant {
-                if slot != 0 { return None; }
-                return pair.0.get(matches!(direction, Direction::Response | Direction::WebResponse) as usize);
+                if page_index != 0 { return None; }
+                return pair.0.get(matches!(direction, RpcDirection::Response | RpcDirection::WebResponse) as usize);
             }
         }
         if let Some((pair, end)) = self.ethernet {
-            if role == Role::Kernel && matches!(direction, Direction::Tx | Direction::Rx) {
-                if slot != 0 { return None; }
+            if role == VmRole::Service && matches!(direction, RpcDirection::Tx | RpcDirection::Rx) {
+                if page_index != 0 { return None; }
                 let transmit = matches!(end, EthernetEnd::Second) as usize;
-                return pair.0.get(transmit ^ matches!(direction, Direction::Rx) as usize);
+                return pair.0.get(transmit ^ matches!(direction, RpcDirection::Rx) as usize);
             }
         }
-        self.page(direction, slot)
+        self.page(direction, page_index)
     }
 
-    fn page(&self, direction: Direction, slot: usize) -> Option<&Mailbox> {
-        if slot >= direction.pages() { return None; }
-        self.pages.get(direction.index() + slot)
+    fn page(&self, direction: RpcDirection, page_index: usize) -> Option<&RpcPage> {
+        if page_index >= direction.pages() { return None; }
+        self.pages.get(direction.index() + page_index)
     }
 
-    pub fn set_clock(&self, slot: usize, enabled: bool) {
-        if slot >= super::guest_memory_layout::SOCKET_ENDPOINTS { return; }
-        self.clock_slots.set(slot, enabled);
+    pub fn set_clock(&self, endpoint_index: usize, enabled: bool) {
+        if endpoint_index >= super::guest_memory_layout::SOCKET_ENDPOINTS { return; }
+        self.clock_slots.set(endpoint_index, enabled);
     }
 
     pub fn advance_clocks(&self, ms: u64) {
@@ -177,45 +177,45 @@ impl MailboxBank {
         if let Some(endpoint) = self.socket_endpoint(0) {
             endpoint.socket_control().realtime_ms.store(CLOCK.realtime_ms.load(Relaxed), Relaxed);
         }
-        self.clock_slots.visit(|slot| {
-            if let Some(endpoint) = self.socket_endpoint(slot) { endpoint.socket_control().monotonic_ms.fetch_max(ms, Relaxed); }
+        self.clock_slots.visit(|endpoint_index| {
+            if let Some(endpoint) = self.socket_endpoint(endpoint_index) { endpoint.socket_control().monotonic_ms.fetch_max(ms, Relaxed); }
         });
     }
 
     pub fn read_command(&self, pid: u32, offset: usize, out: &mut [u8]) -> Option<usize> {
-        use super::guest_memory_layout::{EXEC_GENERATION, worker_mailbox};
+        use super::guest_memory_layout::{EXEC_GENERATION, worker_endpoint_index};
         super::guest_memory_layout::command_index(pid)?;
-        self.worker_commands.iter().enumerate().find_map(|(worker, slot)| {
-            let generation = &self.socket_endpoint(worker_mailbox(worker))?.socket_control().fork_generation;
+        self.worker_commands.iter().enumerate().find_map(|(worker, command_lock)| {
+            let generation = &self.socket_endpoint(worker_endpoint_index(worker))?.socket_control().fork_generation;
             if generation.load(core::sync::atomic::Ordering::Acquire) != (pid | EXEC_GENERATION) { return None; }
-            slot.wait(|cmd| cmd.read(pid, offset, out))
+            command_lock.wait(|cmd| cmd.read(pid, offset, out))
         })
     }
 
     pub fn packages(&self) -> super::guest_memory_layout::PackageSlots<'_> {
-        super::guest_memory_layout::PackageSlots::replies(&self.pages[Direction::SocketReturn.index()..])
+        super::guest_memory_layout::PackageSlots::replies(&self.pages[RpcDirection::SocketReturn.index()..])
     }
 
-    pub fn socket_endpoint(&self, slot: usize) -> Option<super::guest_memory_layout::Endpoint<'_>> {
-        Some(super::guest_memory_layout::Endpoint {
-            outbound: Direction::SocketCall,
-            own: self.page(Direction::SocketCall, slot)?,
-            peer: self.page(Direction::SocketReturn, slot)?,
+    pub fn socket_endpoint(&self, endpoint_index: usize) -> Option<super::guest_memory_layout::RpcEndpoint<'_>> {
+        Some(super::guest_memory_layout::RpcEndpoint {
+            outbound: RpcDirection::SocketCall,
+            own: self.page(RpcDirection::SocketCall, endpoint_index)?,
+            peer: self.page(RpcDirection::SocketReturn, endpoint_index)?,
         })
     }
 }
-const KERNEL_FILE_STORAGE: usize = 0x1a_0000;
+const SERVICE_FILE_STORAGE: usize = 0x1a_0000;
 const _: () = {
     use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
-    assert!(super::guest_memory_layout::KERNEL_INDEX_BASE == PAGE_WINDOW + PAGE_SLOTS * PAGE);
+    assert!(super::guest_memory_layout::SERVICE_INDEX_BASE == PAGE_WINDOW + PAGE_SLOTS * PAGE);
 };
 pub const DMA: usize = super::guest_memory_layout::DMA_BASE;
 pub const STACK_TOP: usize = 0x20_0000;
 const SOCKET_TABLE: usize = 0x9000;
 const _: () = assert!(super::guest_memory_layout::SOCKET_BASE == STACK_TOP
     && STACK_TOP + 2 * super::guest_memory_layout::SOCKET_ENDPOINTS * PAGE <= HIGH_BASE
-    && SOCKET_TABLE + PAGE < super::guest_memory_layout::KERNEL_LIBRARY_BASE);
-use super::guest_memory_layout::{LARGE_KERNEL_STACK, SERVICE_STACK_BYTES};
+    && SOCKET_TABLE + PAGE < super::guest_memory_layout::SERVICE_LIBRARY_BASE);
+use super::guest_memory_layout::{LARGE_SERVICE_STACK, SERVICE_STACK_BYTES};
 #[allow(dead_code)]
 #[cfg(test)]
 #[path = "../linux_abi/guest_page_tables.rs"]
@@ -266,7 +266,7 @@ pub(super) fn publish_clock(ms: u64) {
 
 pub use super::shim_local_syscalls::SIGNAL_ACTIONS;
 // Process-wide supervisor state, copied along with signal dispositions on fork.
-pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<shim_local_syscalls::Dispositions>();
+pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<shim_local_syscalls::SignalDispositions>();
 const _: () = assert!(SESSION_LEADER + 8 <= SIGNAL_ACTIONS + PAGE);
 // Worker contexts beyond the shim prefix use a separate supervisor-only bank.
 const PREFIX_STACKS: usize = (SIGNAL_ACTIONS - TRAP_STACK_BASE) / (2 * PAGE);
@@ -283,19 +283,19 @@ const fn extra_stacks(limit: usize) -> core::ops::Range<usize> {
 }
 const _: () = assert!(super::guest_memory_layout::MAX_THREAD_CONTEXTS <= TSS_CAPACITY
     && FIRST_TSS_SELECTOR + super::guest_memory_layout::MAX_THREAD_CONTEXTS * 16 <= EXTRA_TSS - GDT
-    && (EXTRA_STACK_BYTES == 0 || super::guest_memory_layout::MAILBOX_END <= extra_stacks(LINUX_END).start)
+    && (EXTRA_STACK_BYTES == 0 || super::guest_memory_layout::RPC_ENDPOINT_END <= extra_stacks(LINUX_END).start)
     && (HIGH_TRAP_STACKS || extra_stacks(LINUX_END).end <= super::resource_manager_calls::PAGE_WINDOW)
     && SIGNAL_ACTIONS + PAGE <= LINUX_USER_START
     && size_of::<super::shim_local_syscalls::SignalAction>() * super::shim_local_syscalls::SIGNAL_COUNT <= PAGE);
-pub fn tss_address(slot: usize) -> usize {
-    if slot < PRIMARY_TSS_SLOTS { TSS + slot * TSS_STRIDE }
-    else { EXTRA_TSS + (slot - PRIMARY_TSS_SLOTS) * TSS_STRIDE }
+pub fn tss_address(thread_index: usize) -> usize {
+    if thread_index < PRIMARY_TSS_SLOTS { TSS + thread_index * TSS_STRIDE }
+    else { EXTRA_TSS + (thread_index - PRIMARY_TSS_SLOTS) * TSS_STRIDE }
 }
 
 #[test]
 fn thread_task_segments_fit_between_descriptor_and_leaf_tables() {
-    let mut segments: Vec<_> = (0..TSS_CAPACITY).map(|slot| {
-        let start = tss_address(slot);
+    let mut segments: Vec<_> = (0..TSS_CAPACITY).map(|thread_index| {
+        let start = tss_address(thread_index);
         start..start + TSS_BYTES
     }).collect();
     segments.sort_by_key(|segment| segment.start);
@@ -304,35 +304,35 @@ fn thread_task_segments_fit_between_descriptor_and_leaf_tables() {
     assert!(segments.last().unwrap().end <= guest_page_tables::FIRST_USER_TABLE);
     assert!(segments.windows(2).all(|pair| pair[0].end <= pair[1].start));
 }
-pub fn tss_selector(slot: usize) -> usize { FIRST_TSS_SELECTOR + slot * 16 }
-impl Ram {
+pub fn tss_selector(thread_index: usize) -> usize { FIRST_TSS_SELECTOR + thread_index * 16 }
+impl GuestRam {
     pub(super) fn extra_stacks(&self) -> core::ops::Range<usize> {
         extra_stacks(self.limit())
     }
     // Reserve a 16-byte aligned header above the hardware interrupt frame.
-    pub fn shim_context(&self, slot: usize) -> usize { self.trap_stack_top(slot) - core::mem::size_of::<super::shim_local_syscalls::ThreadContext>() }
-    pub fn process_ids_slot(&self, slot: usize) -> usize {
-        self.shim_context(slot) + core::mem::offset_of!(super::shim_local_syscalls::ThreadContext, pid)
+    pub fn shim_context(&self, thread_index: usize) -> usize { self.trap_stack_top(thread_index) - core::mem::size_of::<super::shim_local_syscalls::ThreadContext>() }
+    pub fn process_ids_slot(&self, thread_index: usize) -> usize {
+        self.shim_context(thread_index) + core::mem::offset_of!(super::shim_local_syscalls::ThreadContext, pid)
     }
-    pub fn clear_tid_slot(&self, slot: usize) -> usize {
-        self.shim_context(slot) + core::mem::offset_of!(super::shim_local_syscalls::ThreadContext, clear_tid)
+    pub fn clear_tid_slot(&self, thread_index: usize) -> usize {
+        self.shim_context(thread_index) + core::mem::offset_of!(super::shim_local_syscalls::ThreadContext, clear_tid)
     }
-    pub fn signal_mask_slot(&self, slot: usize) -> usize {
-        self.shim_context(slot) + core::mem::offset_of!(super::shim_local_syscalls::ThreadContext, signal_mask)
+    pub fn signal_mask_slot(&self, thread_index: usize) -> usize {
+        self.shim_context(thread_index) + core::mem::offset_of!(super::shim_local_syscalls::ThreadContext, signal_mask)
     }
-    fn trap_stack_top(&self, slot: usize) -> usize {
-        if slot < PREFIX_STACKS { TRAP_STACK_BASE + (slot + 1) * 2 * PAGE }
-        else { self.extra_stacks().start + (slot - PREFIX_STACKS + 1) * 2 * PAGE }
+    fn trap_stack_top(&self, thread_index: usize) -> usize {
+        if thread_index < PREFIX_STACKS { TRAP_STACK_BASE + (thread_index + 1) * 2 * PAGE }
+        else { self.extra_stacks().start + (thread_index - PREFIX_STACKS + 1) * 2 * PAGE }
     }
 }
-fn context_count(role: Role, ram: &Ram) -> usize {
+fn context_count(role: VmRole, ram: &GuestRam) -> usize {
     match role {
-        Role::Linux => super::guest_memory_layout::PRIMARY_THREADS,
-        Role::PeerProcess => super::guest_memory_layout::PEER_THREAD_SLOTS,
-        Role::SecondProcess => ram.mailboxes().process_slots().map_or(0, |slots| slots.threads),
-        Role::ExecChild => super::guest_memory_layout::EXEC_THREADS,
-        Role::ForkChild => super::guest_memory_layout::CORE_THREADS,
-        Role::Worker(_) => super::guest_memory_layout::MAX_THREAD_CONTEXTS,
+        VmRole::Linux => super::guest_memory_layout::PRIMARY_THREADS,
+        VmRole::PeerProcess => super::guest_memory_layout::PEER_THREAD_SLOTS,
+        VmRole::UpstreamProcess => ram.endpoint_bank().process_slots().map_or(0, |slots| slots.threads),
+        VmRole::ExecChild => super::guest_memory_layout::EXEC_THREADS,
+        VmRole::ForkChild => super::guest_memory_layout::CORE_THREADS,
+        VmRole::Worker(_) => super::guest_memory_layout::MAX_THREAD_CONTEXTS,
         _ => 1,
     }
 }
@@ -360,7 +360,7 @@ const _: () = assert!(super::guest_memory_layout::TEST_REPORT < super::resource_
     (super::guest_memory_layout::TEST_REPORT >= super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::PAGE_SLOTS * PAGE &&
      super::guest_memory_layout::TEST_REPORT + PAGE <= STACK_TOP - LINUX_STACK_BYTES));
 // The fixed-address ELF exception begins beyond the entire IPC window.
-const _: () = assert!(launch_packet_limits::INITIAL_STACK_END >= super::guest_memory_layout::MAILBOX_END);
+const _: () = assert!(launch_packet_limits::INITIAL_STACK_END >= super::guest_memory_layout::RPC_ENDPOINT_END);
 const HIGH_BASE: usize = 4 << 20;
 // Passenger can start a fixed ELF whose PT_LOAD crosses the normal shared-mmap
 // window. Its own bank backs those pages exclusively for that executable.
@@ -459,7 +459,7 @@ impl FileViews {
         }
     }
 
-    fn inherit(&self, child: &Ram, page: usize, execute: bool) -> Option<()> {
+    fn inherit(&self, child: &GuestRam, page: usize, execute: bool) -> Option<()> {
         // Most of the heap has no executable alias in either process. Avoid
         // resolving (and locking) its backing bank just to store EMPTY again.
         if !execute && self.exec[page / STACK_TOP].0[page % STACK_TOP / PAGE].get() == EptLeaf::EMPTY {
@@ -471,9 +471,9 @@ impl FileViews {
 
     fn protect(&self, page: usize, physical: OwnedPage, execute: bool) -> bool {
         let bank = page / STACK_TOP;
-        let slot = page % STACK_TOP / PAGE;
-        let data = &self.data[bank].0[slot];
-        let exec = &self.exec[bank].0[slot];
+        let page_index = page % STACK_TOP / PAGE;
+        let data = &self.data[bank].0[page_index];
+        let exec = &self.exec[bank].0[page_index];
 
         let alias = if execute { physical.leaf(Perms::Execute) } else { EptLeaf::EMPTY };
         if exec.get() == alias { return false; }
@@ -497,7 +497,7 @@ pub(crate) fn reserve_worker_banks(mut allocate: impl FnMut(usize) -> Option<&'s
         for bank in &BANKS {
             let bytes = allocate(LINUX_END - BANK_BASE)?;
             if bytes.len() != LINUX_END - BANK_BASE || bytes.as_ptr() as usize % PAGE != 0 { return None; }
-            bank.8.wait(|slot| if slot.is_some() { None } else { *slot = Some(bytes); Some(()) })?;
+            bank.8.wait(|backing| if backing.is_some() { None } else { *backing = Some(bytes); Some(()) })?;
         }
     }
     Some(())
@@ -515,7 +515,7 @@ pub struct LinuxPages(
     file_mappings::FileMappings,
     [shared_mappings::Mappings; shared_mappings::ENABLED as usize],
     AtomicBool, // fixed executable owns the normally shared low range
-    #[cfg(not(test))] super::monitor_lock::Lock<Option<&'static mut [AtomicU8]>>,
+    #[cfg(not(test))] super::monitor_lock::MonitorLock<Option<&'static mut [AtomicU8]>>,
 );
 const _: () = assert!(core::mem::offset_of!(LinuxPages, 1) % PAGE == 0);
 fn clear_exclusive(bytes: &mut [AtomicU8]) {
@@ -583,7 +583,7 @@ impl LinuxPages {
     // Keep shared views scoped to the bank lock.
     fn with_bytes<T>(&self, f: impl FnOnce(&[AtomicU8]) -> Option<T>) -> Option<T> {
         #[cfg(not(test))]
-        if FIRMWARE_BANKS { return self.8.wait(|slot| f(slot.as_deref()?)); }
+        if FIRMWARE_BANKS { return self.8.wait(|backing| f(backing.as_deref()?)); }
         f(&self.0[..])
     }
 
@@ -593,8 +593,8 @@ impl LinuxPages {
         let range = start.checked_sub(BANK_BASE)?..end.checked_sub(BANK_BASE)?;
         #[cfg(not(test))]
         if FIRMWARE_BANKS {
-            return self.8.wait(|slot| {
-                clear_exclusive(slot.as_deref_mut()?.get_mut(range)?);
+            return self.8.wait(|backing| {
+                clear_exclusive(backing.as_deref_mut()?.get_mut(range)?);
                 Some(())
             });
         }
@@ -615,13 +615,13 @@ impl LinuxPages {
             file_mappings::FileMappings::new(),
             [const { shared_mappings::Mappings::empty() }; shared_mappings::ENABLED as usize],
             AtomicBool::new(false),
-            #[cfg(not(test))] super::monitor_lock::Lock::new(None),
+            #[cfg(not(test))] super::monitor_lock::MonitorLock::new(None),
         )
     }
 }
 
-pub const MEMORY_BANKS: usize = super::guest_memory_layout::ADDITIONAL_PROCESSES + super::guest_memory_layout::WORKER_VMS + super::guest_memory_layout::PRIVATE_ETHERNET as usize + 1 + (super::guest_memory_layout::SQL_RECOVERY_TEST || super::guest_memory_layout::EXEC_CHILD) as usize
-    + (super::guest_memory_layout::SQL_RECOVERY_TEST || super::guest_memory_layout::PREFORK || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
+pub const MEMORY_BANKS: usize = super::guest_memory_layout::ADDITIONAL_PROCESSES + super::guest_memory_layout::WORKER_VMS + super::guest_memory_layout::PRIVATE_ETHERNET as usize + 1 + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::EXEC_CHILD) as usize
+    + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::PREFORK || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
 static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
 
@@ -644,7 +644,7 @@ impl StorageGrant {
 }
 
 #[repr(C, align(4096))]
-pub struct Ram(
+pub struct GuestRam(
     [AtomicU8; STACK_TOP],
     [AtomicU8; LINUX_END / PAGE],
     AtomicUsize,
@@ -654,23 +654,23 @@ pub struct Ram(
     AtomicU64, // EPT generation for this VM, including native images
     AtomicUsize, // maximum heap bytes above the loaded image
     ImageFiles, // immutable filesystem assigned to this address space
-    &'static MailboxBank, // IPC backing granted to this address space
-    super::monitor_lock::Lock<Option<StorageGrant>>, // private service filesystem grant
-    super::monitor_lock::Lock<Sparse>,
+    &'static EndpointBank, // IPC backing granted to this address space
+    super::monitor_lock::MonitorLock<Option<StorageGrant>>, // private service filesystem grant
+    super::monitor_lock::MonitorLock<Sparse>,
     #[cfg(test)] Option<&'static LinuxPages>, // independent backing for parallel test fixtures
 );
 const LINUX_SP: usize = launch_packet_limits::INITIAL_SP;
 pub const BOOT_INFO: usize = SHIM_STACK_TOP - PAGE;
 #[cfg(test)]
-pub fn socket_endpoint(slot: usize) -> Option<super::guest_memory_layout::Endpoint<'static>> {
-    PRIMARY_MAILBOXES.socket_endpoint(slot)
+pub fn socket_endpoint(endpoint_index: usize) -> Option<super::guest_memory_layout::RpcEndpoint<'static>> {
+    PRIMARY_ENDPOINTS.socket_endpoint(endpoint_index)
 }
-impl Ram {
+impl GuestRam {
     pub const fn new() -> Self { Self::with_image_files(PRIMARY_FILES) }
     pub const fn with_image_files(files: ImageFiles) -> Self {
-        Self::with_mailboxes(files, &PRIMARY_MAILBOXES)
+        Self::with_endpoint_bank(files, &PRIMARY_ENDPOINTS)
     }
-    pub const fn with_mailboxes(files: ImageFiles, mailboxes: &'static MailboxBank) -> Self {
+    pub const fn with_endpoint_bank(files: ImageFiles, endpoint_bank: &'static EndpointBank) -> Self {
         Self(
             [const { AtomicU8::new(0) }; STACK_TOP],
             [const { AtomicU8::new(0) }; LINUX_END / PAGE],
@@ -681,15 +681,15 @@ impl Ram {
             AtomicU64::new(0),
             AtomicUsize::new(LINUX_END),
             files,
-            mailboxes,
-            super::monitor_lock::Lock::new(None),
-            super::monitor_lock::Lock::new(Sparse::EMPTY),
+            endpoint_bank,
+            super::monitor_lock::MonitorLock::new(None),
+            super::monitor_lock::MonitorLock::new(Sparse::EMPTY),
             #[cfg(test)] None,
         )
     }
     // A service with no filesystem quota still needs its own guarded stack.
     pub(super) fn reserve_service_memory(&self, allocate: impl FnOnce(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
-        let (_, quota) = self.mailboxes().storage_budget();
+        let (_, quota) = self.endpoint_bank().storage_budget();
         let quota = quota.filter(|s| !s.is_empty());
         self.reserve_storage(quota, allocate)?;
         if quota.is_some() { self.publish_file_data()?; }
@@ -704,8 +704,8 @@ impl Ram {
         // Each 4 KiB payload carries two index words. A whole MiB of payload
         // and its indexes together occupy a whole number of firmware pages.
         let bytes = SERVICE_STACK_BYTES + mib * 256 * (PAGE + 2 * core::mem::size_of::<usize>());
-        self.10.wait(|slot| {
-            if slot.is_some() { return None; }
+        self.10.wait(|storage| {
+            if storage.is_some() { return None; }
             let total = bytes + bytes.div_ceil(STACK_TOP) * PAGE;
             let pages = allocate(total)?;
             if pages.len() != total || pages.as_ptr() as usize % PAGE != 0 { return None; }
@@ -715,15 +715,15 @@ impl Ram {
                 for (dst, byte) in entry.iter_mut().zip(bits.to_le_bytes()) { *dst.get_mut() = byte; }
             }
             for byte in &mut leaves[data.len() / PAGE * 8..] { *byte.get_mut() = 0; }
-            *slot = Some(StorageGrant { data, leaves });
+            *storage = Some(StorageGrant { data, leaves });
             Some(())
         })
     }
     // Called after the service and its clients have all detached. The
     // published tmpfs view excludes the private service stack.
     fn revoke_storage(&self) {
-        let Some(grant) = self.10.wait(|slot| slot.take()) else { return; };
-        self.mailboxes().file_data.wait(|data| {
+        let Some(grant) = self.10.wait(|storage| storage.take()) else { return; };
+        self.endpoint_bank().file_data.wait(|data| {
             if data.is_some_and(|view| view.as_ptr() == grant.filesystem().as_ptr()) {
                 *data = None;
             }
@@ -736,7 +736,7 @@ impl Ram {
         if count == 0 { return Some(()); }
         let grant = self.10.wait(|owner| *owner)?;
         if count >= grant.filesystem().len() / (PAGE + 16) { return Some(()); }
-        self.mailboxes().file_data.wait(|data| {
+        self.endpoint_bank().file_data.wait(|data| {
             if data.is_some() { return None; }
             *data = Some(grant.filesystem().get(..count * PAGE)?);
             Some(())
@@ -745,14 +745,14 @@ impl Ram {
     pub(super) fn map_tmpfs(&self, first: usize, len: usize, prot: u8) -> Result<usize, i32> {
         self.shared().ok_or(19)?.map_file(self, first, len, prot)
     }
-    fn storage_segment(&self, role: Role, addr: usize, mem: usize, file_size: usize, flags: u32) -> Option<StorageGrant> {
-        if role != Role::Kernel || addr != HIGH_BASE || file_size != 0 || flags != 6 { return None; }
-        self.10.wait(|slot| slot.filter(|grant| grant.data.len() == mem))
+    fn storage_segment(&self, role: VmRole, addr: usize, mem: usize, file_size: usize, flags: u32) -> Option<StorageGrant> {
+        if role != VmRole::Service || addr != HIGH_BASE || file_size != 0 || flags != 6 { return None; }
+        self.10.wait(|storage| storage.filter(|grant| grant.data.len() == mem))
     }
-    pub fn mailboxes(&self) -> &'static MailboxBank { self.9 }
+    pub fn endpoint_bank(&self) -> &'static EndpointBank { self.9 }
     pub fn image_files(&self) -> ImageFiles { self.8 }
     pub fn same_container_resources(&self, other: &Self) -> bool {
-        core::ptr::eq(self.mailboxes(), other.mailboxes()) && core::ptr::eq(self.image_files(), other.image_files())
+        core::ptr::eq(self.endpoint_bank(), other.endpoint_bank()) && core::ptr::eq(self.image_files(), other.image_files())
     }
     pub fn high(&self) -> Option<&'static LinuxPages> {
         #[cfg(test)]
@@ -778,11 +778,11 @@ impl Ram {
     }
     #[cfg(test)]
     pub const fn with_test_image(high: &'static LinuxPages, files: ImageFiles) -> Self {
-        Self::with_test_bank(high, files, &PRIMARY_MAILBOXES)
+        Self::with_test_bank(high, files, &PRIMARY_ENDPOINTS)
     }
     #[cfg(test)]
-    pub const fn with_test_bank(high: &'static LinuxPages, files: ImageFiles, mailboxes: &'static MailboxBank) -> Self {
-        let mut ram = Self::with_mailboxes(files, mailboxes);
+    pub const fn with_test_bank(high: &'static LinuxPages, files: ImageFiles, endpoint_bank: &'static EndpointBank) -> Self {
+        let mut ram = Self::with_endpoint_bank(files, endpoint_bank);
         ram.12 = Some(high);
         ram
     }
@@ -843,7 +843,7 @@ impl Ram {
             v8_code_range_reservation::PageState::Uncommitted => 0,
             v8_code_range_reservation::PageState::Data => addr as u64 | USER_PTE,
             v8_code_range_reservation::PageState::Staging => addr as u64 | STAGING_PTE,
-            v8_code_range_reservation::PageState::Published => (addr + v8_code_range_reservation::BACKED) as u64 | USER_PTE,
+            v8_code_range_reservation::PageState::PublishedValue => (addr + v8_code_range_reservation::BACKED) as u64 | USER_PTE,
         };
         let Some(high) = self.high() else { return };
         if pte == self.code_pte(i) { return; }
@@ -851,7 +851,7 @@ impl Ram {
         let Some(backing) = OwnedPage::jit(self, i) else { return };
         // All sibling vCPUs are stopped. Revoke both aliases before granting one.
         if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
-            if state == v8_code_range_reservation::PageState::Published && data.0[i].get() != EptLeaf::EMPTY {
+            if state == v8_code_range_reservation::PageState::PublishedValue && data.0[i].get() != EptLeaf::EMPTY {
                 JIT_PUBLISH.fetch_add(1, Relaxed);
             } else if matches!(state, v8_code_range_reservation::PageState::Staging | v8_code_range_reservation::PageState::Data)
                 && exec.0[i].get() != EptLeaf::EMPTY {
@@ -862,7 +862,7 @@ impl Ram {
         exec.0[i].set(EptLeaf::EMPTY);
         match state {
             v8_code_range_reservation::PageState::Uncommitted => (),
-            v8_code_range_reservation::PageState::Published => exec.0[i].set(backing.leaf(Perms::Execute)),
+            v8_code_range_reservation::PageState::PublishedValue => exec.0[i].set(backing.leaf(Perms::Execute)),
             _ => data.0[i].set(backing.leaf(Perms::Write)),
         }
         self.word(JIT_PT + i * 8, pte);
@@ -898,7 +898,7 @@ impl Ram {
                 v8_code_range_reservation::PageState::Staging.publish()
             }
             2 | 3 if offset >= v8_code_range_reservation::BACKED && pte == (page as u64 | USER_PTE) => {
-                v8_code_range_reservation::PageState::Published.reopen()
+                v8_code_range_reservation::PageState::PublishedValue.reopen()
             }
             _ => None,
         };
@@ -941,7 +941,7 @@ impl Ram {
     fn limit(&self) -> usize {
         if self.high().is_none() { return STACK_TOP; }
         if super::guest_memory_layout::PRIVATE_ETHERNET && !super::guest_memory_layout::PREFORK
-            && !core::ptr::eq(self.mailboxes(), &PEER_MAILBOXES) {
+            && !core::ptr::eq(self.endpoint_bank(), &PEER_ENDPOINTS) {
             return LINUX_END.min(PRIMARY_END);
         }
         LINUX_END
@@ -1219,7 +1219,7 @@ impl Ram {
             if pages.end * PAGE > high.2.load(Relaxed) {
                 return Err(12);
             }
-            // Published pages may only change through the staging transition.
+            // PublishedValue pages may only change through the staging transition.
             if pages
                 .clone()
                 .any(|i| self.code_pte(i) & !(PAGE as u64 - 1) >= (v8_code_range_reservation::BASE + v8_code_range_reservation::BACKED) as u64)
@@ -1374,13 +1374,13 @@ impl Ram {
     }
     pub fn write(&self, addr: usize, bytes: &[u8]) -> bool {
         self.copy_chunks(addr, bytes.len(), true, |offset, range| {
-            for (slot, b) in range.iter().zip(&bytes[offset..]) { slot.store(*b, Relaxed); }
+            for (cell, b) in range.iter().zip(&bytes[offset..]) { cell.store(*b, Relaxed); }
         })
     }
-    pub fn start(&self, role: Role) -> (u64, u64) {
+    pub fn start(&self, role: VmRole) -> (u64, u64) {
         if role.linux_abi() {
             (self.2.load(Relaxed) as u64, LINUX_SP as u64)
-        } else if role == Role::Kernel && LARGE_KERNEL_STACK {
+        } else if role == VmRole::Service && LARGE_SERVICE_STACK {
             (ENTRY as u64, (HIGH_BASE + SERVICE_STACK_BYTES - 8) as u64)
         } else {
             (ENTRY as u64, (STACK_TOP - 8) as u64)
@@ -1388,11 +1388,11 @@ impl Ram {
     }
     // Called under the VM's mapping lock. The interrupt stack has a guard
     // page below it and private thread state above RSP0.
-    pub fn copy_shim_output(&self, slot: usize, dst: usize, source: usize, len: usize) -> bool {
+    pub fn copy_shim_output(&self, thread_index: usize, dst: usize, source: usize, len: usize) -> bool {
         let mut scratch = [0; shim_local_syscalls::UTS_BYTES];
         let Some(bytes) = scratch.get_mut(..len) else { return false };
-        slot < super::guest_memory_layout::MAX_THREAD_CONTEXTS && source >= self.trap_stack_top(slot) - PAGE
-            && source.checked_add(len).is_some_and(|end| end <= self.shim_context(slot))
+        thread_index < super::guest_memory_layout::MAX_THREAD_CONTEXTS && source >= self.trap_stack_top(thread_index) - PAGE
+            && source.checked_add(len).is_some_and(|end| end <= self.shim_context(thread_index))
             && self.user_range(dst, len, true) && self.read(source, bytes) && self.write(dst, bytes)
     }
     // Callers hold the address space stable for the duration of the copy.
@@ -1436,7 +1436,7 @@ impl Ram {
     }
     pub fn read(&self, addr: usize, dst: &mut [u8]) -> bool {
         self.copy_chunks(addr, dst.len(), false, |offset, range| {
-            for (b, slot) in dst[offset..].iter_mut().zip(range) { *b = slot.load(Relaxed); }
+            for (b, cell) in dst[offset..].iter_mut().zip(range) { *b = cell.load(Relaxed); }
         })
     }
     fn word(&self, addr: usize, value: u64) {
@@ -1447,7 +1447,7 @@ impl Ram {
 enum Reset { Exec, Reclaim }
 
 #[repr(C)]
-pub struct Ept {
+pub struct ExtendedPageTable {
     root: EptDirectory,
     pointers: EptDirectory,
     directories: [EptDirectory; EPT_DIRECTORIES],
@@ -1466,7 +1466,7 @@ const READ: u64 = 1;
 const WRITE: u64 = 2;
 const EXEC: u64 = 4;
 const WB: u64 = 6 << 3;
-impl Ept {
+impl ExtendedPageTable {
     pub const fn new() -> Self {
         Self {
             root: EptDirectory::empty(),
@@ -1485,7 +1485,7 @@ impl Ept {
     }
     // The caller holds this VM's translation rendezvous. The reserved frame
     // remains owned by this RAM even while unmapped, and has no DMA grant.
-    pub fn set_grant(&self, ram: &Ram, index: usize, writable: Option<bool>) -> Option<()> {
+    pub fn set_grant(&self, ram: &GuestRam, index: usize, writable: Option<bool>) -> Option<()> {
         use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
         if index >= PAGE_SLOTS { return None; }
         let address = PAGE_WINDOW + index * PAGE;
@@ -1501,7 +1501,7 @@ impl Ept {
         ram.mapping_changed();
         Some(())
     }
-    fn map(&mut self, ram: &Ram, addr: usize, end: usize, perms: Perms) -> Option<()> {
+    fn map(&mut self, ram: &GuestRam, addr: usize, end: usize, perms: Perms) -> Option<()> {
         use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
         if (addr < PAGE_WINDOW + PAGE_SLOTS * PAGE && end > PAGE_WINDOW)
             || addr % PAGE != 0
@@ -1512,18 +1512,18 @@ impl Ept {
             return None;
         }
         for page in (addr..end).step_by(PAGE) {
-            let slot = &mut self.ram[page / STACK_TOP].0[(page % STACK_TOP) / PAGE];
-            if slot.get() != EptLeaf::EMPTY {
+            let leaf = &mut self.ram[page / STACK_TOP].0[(page % STACK_TOP) / PAGE];
+            if leaf.get() != EptLeaf::EMPTY {
                 return None;
             }
-            slot.set(OwnedPage::ram(ram, page)?.leaf(perms));
+            leaf.set(OwnedPage::ram(ram, page)?.leaf(perms));
             ram.1[page / PAGE].store(perms as u8, Relaxed);
         }
         Some(())
     }
-    // The native kernel uses one low page table at 0x6000. The following
-    // two pages are available to the monitor for this kernel's storage view.
-    fn storage_guest_pages(&mut self, ram: &Ram, len: usize) -> Option<()> {
+    // The native service uses one low page table at 0x6000. The following
+    // two pages are available to the monitor for this service's storage view.
+    fn storage_guest_pages(&mut self, ram: &GuestRam, len: usize) -> Option<()> {
         const SECOND_DIRECTORY: usize = 0x7000;
         const TAIL_TABLE: usize = 0x8000;
         const _: () = assert!(TAIL_TABLE + PAGE <= SOCKET_TABLE);
@@ -1540,27 +1540,27 @@ impl Ept {
         }
         for base in (HIGH_BASE..end).step_by(STACK_TOP) {
             let directory = if base < DIRECTORY_BYTES { 0x3000 } else { SECOND_DIRECTORY };
-            let slot = directory + ((base / STACK_TOP) % 512) * 8;
+            let entry_address = directory + ((base / STACK_TOP) % 512) * 8;
             if end - base >= STACK_TOP {
-                ram.word(slot, GuestPage::Write.encode(base) | LARGE_PAGE);
+                ram.word(entry_address, GuestPage::Write.encode(base) | LARGE_PAGE);
             } else {
                 self.map(ram, TAIL_TABLE, TAIL_TABLE + PAGE, Perms::Read)?;
                 for page in (base..end).step_by(PAGE) {
                     ram.word(TAIL_TABLE + (page - base) / PAGE * 8, GuestPage::Write.encode(page));
                 }
-                ram.word(slot, TAIL_TABLE as u64 | TABLE_FLAGS);
+                ram.word(entry_address, TAIL_TABLE as u64 | TABLE_FLAGS);
             }
         }
         Some(())
     }
     /// Replace a stopped prefork process image in its current bank.
     /// The caller must exclude guest entry through the complete reload. A failed
-    /// reload leaves the process stopped. Device and kernel images are ineligible.
-    pub(super) fn reload_process(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
-        let reloadable = super::guest_memory_layout::PREFORK && matches!(role, Role::Linux | Role::Worker(_) | Role::ForkChild | Role::ExecChild)
-            || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, Role::ExecChild | Role::PeerProcess)
-            || super::guest_memory_layout::PEER_FORK && matches!(role, Role::Worker(_))
-            || role == Role::SecondProcess && ram.mailboxes().process_slots().is_some_and(|s| s.workers != 0);
+    /// reload leaves the process stopped. Device and service images are ineligible.
+    pub(super) fn reload_process(&mut self, ram: &GuestRam, role: VmRole, elf: &[u8]) -> Option<usize> {
+        let reloadable = super::guest_memory_layout::PREFORK && matches!(role, VmRole::Linux | VmRole::Worker(_) | VmRole::ForkChild | VmRole::ExecChild)
+            || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, VmRole::ExecChild | VmRole::PeerProcess)
+            || super::guest_memory_layout::PEER_FORK && matches!(role, VmRole::Worker(_))
+            || role == VmRole::UpstreamProcess && ram.endpoint_bank().process_slots().is_some_and(|s| s.workers != 0);
         if !reloadable {
             return None;
         }
@@ -1571,7 +1571,7 @@ impl Ept {
 
     // The scheduler holds the translation gate after all vCPUs have detached.
     // Revoke every leaf before publishing the bank to another address space.
-    pub(super) fn reclaim(&mut self, ram: &Ram, expected: Option<usize>) -> Option<()> {
+    pub(super) fn reclaim(&mut self, ram: &GuestRam, expected: Option<usize>) -> Option<()> {
         use core::sync::atomic::Ordering::{Acquire, Release};
         if ram.3.load(Acquire) != expected.unwrap_or(usize::MAX) { return None; }
         self.scrub(ram, Reset::Reclaim)?;
@@ -1587,7 +1587,7 @@ impl Ept {
         Some(())
     }
 
-    fn scrub(&mut self, ram: &Ram, reset: Reset) -> Option<()> {
+    fn scrub(&mut self, ram: &GuestRam, reset: Reset) -> Option<()> {
         use super::resource_manager_calls::{PAGE_SLOTS, PAGE_WINDOW};
         // Exec retains the same Ram and its immutable address limit. Only
         // reclaim can release a bank to a VM with a larger address space.
@@ -1597,7 +1597,7 @@ impl Ept {
         };
         ram.release_shared();
         // The capability manager owns the optional grant window across exec.
-        // Mailbox frames live outside Ram and keep their own lifetime.
+        // RpcPage frames live outside Ram and keep their own lifetime.
         for (index, page) in ram.0.chunks_exact(PAGE).enumerate() {
             if !grants.contains(&index) {
                 for byte in page { byte.store(0, Relaxed); }
@@ -1610,16 +1610,16 @@ impl Ept {
             bank.2.store(0, Relaxed);
             bank.7.store(false, Relaxed);
         }
-        for (index, slot) in self.ram.iter().flat_map(|table| &table.0).enumerate() {
+        for (index, leaf) in self.ram.iter().flat_map(|table| &table.0).enumerate() {
             if !grants.contains(&index) {
-                slot.set(EptLeaf::EMPTY);
+                leaf.set(EptLeaf::EMPTY);
                 ram.1[index].store(0, Relaxed);
             }
             if let Some(bank) = bank { bank.5.set(index, 0); }
         }
         if let Some(bank) = bank {
             for table in bank.3.data.iter().chain(&bank.3.exec).chain(&bank.4) {
-                for slot in &table.0 { slot.set(EptLeaf::EMPTY); }
+                for leaf in &table.0 { leaf.set(EptLeaf::EMPTY); }
             }
             bank.3.active.store(false, Relaxed);
         }
@@ -1628,12 +1628,12 @@ impl Ept {
         ram.mapping_changed();
         Some(())
     }
-    pub fn init(&mut self, ram: &Ram, role: Role, elf: &[u8]) -> Option<usize> {
+    pub fn init(&mut self, ram: &GuestRam, role: VmRole, elf: &[u8]) -> Option<usize> {
         ram.11.wait(|ranges| *ranges = Sparse::EMPTY);
         if let Some(bank) = ram.high() {
             let mut low = false;
-            let private_low_image = matches!(role, Role::Worker(_))
-                || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, Role::Linux | Role::PeerProcess | Role::SecondProcess | Role::ExecChild);
+            let private_low_image = matches!(role, VmRole::Worker(_))
+                || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, VmRole::Linux | VmRole::PeerProcess | VmRole::UpstreamProcess | VmRole::ExecChild);
             if BANK_BASE == STACK_TOP && private_low_image && u16_at(elf, 16)? == 2 {
                 let ph = usize::try_from(u64_at(elf, 32)?).ok()?;
                 for i in 0..usize::from(u16_at(elf, 56)?) {
@@ -1672,7 +1672,7 @@ impl Ept {
             ram.write(addr, &word.to_le_bytes()).then_some(())
         })?;
         // Only payload pages are user-accessible. Paging and descriptor tables
-        // remain supervisor-only, including in the kernel and driver guests.
+        // remain supervisor-only, including in the service and driver guests.
         let stacks = ram.extra_stacks();
         for addr in (0..ram.limit()).step_by(PAGE) {
             let user_start = if role.linux_abi() { LINUX_USER_START } else { ENTRY };
@@ -1728,21 +1728,21 @@ impl Ept {
         {
             ram.word(GDT + i * 8, desc);
         }
-        for slot in 0..context_count(role, ram) {
-            let base = tss_address(slot);
+        for thread_index in 0..context_count(role, ram) {
+            let base = tss_address(thread_index);
             let descriptor = ((base as u64) << 16) | (0x8b << 40) | (TSS_BYTES - 1) as u64;
-            ram.word(GDT + tss_selector(slot), descriptor);
-            ram.word(GDT + tss_selector(slot) + 8, 0);
+            ram.word(GDT + tss_selector(thread_index), descriptor);
+            ram.word(GDT + tss_selector(thread_index) + 8, 0);
             ram.write(base + 102, &(TSS_BYTES as u16).to_le_bytes()).then_some(())?;
             if role.linux_abi() {
-                let top = ram.trap_stack_top(slot);
+                let top = ram.trap_stack_top(thread_index);
                 self.map(ram, top - PAGE, top, Perms::Write)?;
                 // RSP0 follows the reserved first four bytes of a 64-bit TSS.
-                let context = ram.shim_context(slot);
+                let context = ram.shim_context(thread_index);
                 ram.write(base + 4, &(context as u64).to_le_bytes()).then_some(())?;
             }
         }
-        let library_limit = if LARGE_KERNEL_STACK { ENTRY - PAGE } else { ENTRY };
+        let library_limit = if LARGE_SERVICE_STACK { ENTRY - PAGE } else { ENTRY };
         let mut interpreter = None;
         let mut interpreter_base = 0;
         let mut dma_len = 0;
@@ -1800,7 +1800,7 @@ impl Ept {
                 if size > mem || virtual_addr != u64_at(h, 24)? as usize {
                     return None;
                 }
-                if role == Role::Kernel && addr >= HIGH_BASE {
+                if role == VmRole::Service && addr >= HIGH_BASE {
                     let grant = ram.storage_segment(role, addr, mem, size, flags)?;
                     if self.storage.is_some() { return None; }
                     self.storage_guest_pages(ram, mem)?;
@@ -1819,35 +1819,35 @@ impl Ept {
                     6 => Perms::Write,
                     _ => return None,
                 };
-                // Only the kernel guest may populate these two zero-filled private storage regions.
-                let temp_blocks = role == Role::Kernel && addr == super::guest_memory_layout::TEMP_BLOCK_BASE && size == 0
+                // Only the service guest may populate these two zero-filled private storage regions.
+                let temp_blocks = role == VmRole::Service && addr == super::guest_memory_layout::TEMP_BLOCK_BASE && size == 0
                     && end <= super::guest_memory_layout::TEMP_BLOCK_BASE + 0x20000 && matches!(perms, Perms::Write);
-                let kernel_files = role == Role::Kernel && addr == KERNEL_FILE_STORAGE && size == 0
+                let service_files = role == VmRole::Service && addr == SERVICE_FILE_STORAGE && size == 0
                     && end <= super::resource_manager_calls::PAGE_WINDOW && matches!(perms, Perms::Write);
-                if addr == DMA && role == Role::Nic && end <= DMA + super::guest_memory_layout::DMA_BYTES && size == 0 && perms as u64 == 3 {
+                if addr == DMA && role == VmRole::Nic && end <= DMA + super::guest_memory_layout::DMA_BYTES && size == 0 && perms as u64 == 3 {
                     dma_len = mem;
-                } else if role == Role::Kernel && LARGE_KERNEL_STACK
-                    && addr == super::guest_memory_layout::KERNEL_INDEX_BASE && end <= STACK_TOP
+                } else if role == VmRole::Service && LARGE_SERVICE_STACK
+                    && addr == super::guest_memory_layout::SERVICE_INDEX_BASE && end <= STACK_TOP
                     && perms as u64 == READ && size == mem
                 {
                     // map() also excludes grant slots and previously occupied pages.
                     for p in (addr..end).step_by(PAGE) {
                         ram.word(guest_pte_address(p), GuestPage::Read.encode(p));
                     }
-                } else if role == Role::Kernel
-                    && addr == super::guest_memory_layout::KERNEL_LIBRARY_BASE
+                } else if role == VmRole::Service
+                    && addr == super::guest_memory_layout::SERVICE_LIBRARY_BASE
                     && addr >= low_leaf_end(banks)
                     && end <= library_limit
                     && perms as u64 == READ
                     && size == mem
                 {
-                    // Read-only library segment inside the kernel sibling's own low memory.
+                    // Read-only library segment inside the service sibling's own low memory.
                     for p in (addr..end).step_by(PAGE) {
                         ram.word(guest_pte_address(p), GuestPage::Read.encode(p));
                     }
                 } else if addr < (if role.linux_abi() { LINUX_USER_START } else { ENTRY })
                     || (end > super::guest_memory_layout::BASE
-                        && !kernel_files && !temp_blocks && !(role.linux_abi() && end <= ram.private_end()
+                        && !service_files && !temp_blocks && !(role.linux_abi() && end <= ram.private_end()
                             && (addr >= HIGH_BASE || ram.low_elf() && addr >= launch_packet_limits::INITIAL_STACK_END)))
                 {
                     return None;
@@ -1880,18 +1880,18 @@ impl Ept {
             if !is_interpreter { program_bias = bias; }
         }
         // Do not start a service with its stack in an absent ELF segment.
-        if role == Role::Kernel && LARGE_KERNEL_STACK && self.storage.is_none() { return None; }
-        let (mount_path, _) = ram.mailboxes().storage_budget();
+        if role == VmRole::Service && LARGE_SERVICE_STACK && self.storage.is_none() { return None; }
+        let (mount_path, _) = ram.endpoint_bank().storage_budget();
         let stack_size = match role {
             role if role.linux_abi() => LINUX_STACK_BYTES,
             // The storage segment already maps the stack and its guard gap.
-            Role::Kernel if LARGE_KERNEL_STACK => 0,
+            VmRole::Service if LARGE_SERVICE_STACK => 0,
             // The mounted inode table and its constructor coexist during service startup.
-            Role::Kernel if mount_path.is_some_and(|path| !path.is_empty()) => {
+            VmRole::Service if mount_path.is_some_and(|path| !path.is_empty()) => {
                 if super::guest_memory_layout::PEER_FORK { STACK_TOP - (super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::PAGE_SLOTS * PAGE) } else { 224 * 1024 }
             }
-            Role::Kernel if super::guest_memory_layout::PREFORK || super::guest_memory_layout::CONTAINER_PROCESS => 160 * 1024,
-            Role::Kernel => 96 * 1024, // network queues and per-thread pending I/O
+            VmRole::Service if super::guest_memory_layout::PREFORK || super::guest_memory_layout::CONTAINER_PROCESS => 160 * 1024,
+            VmRole::Service => 96 * 1024, // network queues and per-thread pending I/O
             _ => 32 * 1024,
         };
         let top = STACK_TOP;
@@ -1916,9 +1916,9 @@ impl Ept {
                     // range. Install only RW/NX backing until brk or mmap
                     // publishes a page. Do not reenter the bank lock here.
                     OwnedPage::visit_heap(ram, heap, end, |page, frame| {
-                        let slot = &self.ram[page / STACK_TOP].0[(page % STACK_TOP) / PAGE];
-                        if slot.get() != EptLeaf::EMPTY { return None; }
-                        slot.set(frame.leaf(Perms::Write));
+                        let leaf = &self.ram[page / STACK_TOP].0[(page % STACK_TOP) / PAGE];
+                        if leaf.get() != EptLeaf::EMPTY { return None; }
+                        leaf.set(frame.leaf(Perms::Write));
                         ram.1[page / PAGE].store(0, Relaxed);
                         Some(())
                     })?;
@@ -1943,29 +1943,29 @@ impl Ept {
                 }
             }
             let (mapped, offset) = header_segment?;
-            ram.write(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::Boot, header), elf.get(..64)?).then_some(())?;
+            ram.write(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::LaunchPacket, header), elf.get(..64)?).then_some(())?;
             for (field, value) in [
-                (core::mem::offset_of!(launch_packet_limits::Boot, header_segment), mapped),
-                (core::mem::offset_of!(launch_packet_limits::Boot, segment_offset), offset),
-                (core::mem::offset_of!(launch_packet_limits::Boot, program_bias), program_bias),
-                (core::mem::offset_of!(launch_packet_limits::Boot, interpreter_bias), interpreter_base),
+                (core::mem::offset_of!(launch_packet_limits::LaunchPacket, header_segment), mapped),
+                (core::mem::offset_of!(launch_packet_limits::LaunchPacket, segment_offset), offset),
+                (core::mem::offset_of!(launch_packet_limits::LaunchPacket, program_bias), program_bias),
+                (core::mem::offset_of!(launch_packet_limits::LaunchPacket, interpreter_bias), interpreter_base),
             ] { ram.word(BOOT_INFO + field, value as u64); }
             if let Some(loader) = interpreter {
-                ram.word(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::Boot, interpreter_entry), u64_at(loader, 24)?);
+                ram.word(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::LaunchPacket, interpreter_entry), u64_at(loader, 24)?);
             }
             ram.2.store(entry, Relaxed);
         }
-        if !ram.permitted(entry, 1, EXEC) || (role == Role::Nic) != (dma_len > 0) {
+        if !ram.permitted(entry, 1, EXEC) || (role == VmRole::Nic) != (dma_len > 0) {
             return None;
         }
-        for slot in 0..super::guest_memory_layout::REGION_PAGES {
-            if let Some(leaf) = OwnedPage::control(ram, role, slot) {
-                let entry = &self.ram[0].0[super::guest_memory_layout::REGION_BASE / PAGE + slot];
+        for region_index in 0..super::guest_memory_layout::REGION_PAGES {
+            if let Some(leaf) = OwnedPage::control(ram, role, region_index) {
+                let entry = &self.ram[0].0[super::guest_memory_layout::REGION_BASE / PAGE + region_index];
                 entry.set(leaf);
                 debug_assert_eq!(entry.get().bits() & 7, Perms::Read as u64);
             }
         }
-        if role == Role::Kernel {
+        if role == VmRole::Service {
             if ram.limit() != STACK_TOP { return None; }
             self.map(ram, SOCKET_TABLE, SOCKET_TABLE + PAGE, Perms::Read)?;
             self.directories[0].link_leaves(1, &self.ram[1]);
@@ -1978,22 +1978,22 @@ impl Ept {
             }
             for grant in 0..super::guest_memory_layout::REGION_PAGES {
                 for peer in [false, true] {
-                    for index in 0..Endpoints::PAGES {
+                    for index in 0..StreamEndpoints::PAGES {
                         let Some(leaf) = OwnedPage::stream(ram, role, grant, index, peer) else { continue };
-                        let page = (grant * 2 + peer as usize) * Endpoints::PAGES + index;
+                        let page = (grant * 2 + peer as usize) * StreamEndpoints::PAGES + index;
                         let address = super::guest_memory_layout::STREAM_BASE + page * PAGE;
-                        let slot = (address - STACK_TOP) / PAGE;
+                        let page_index = (address - STACK_TOP) / PAGE;
                         let access = if peer { GuestPage::Read } else { GuestPage::Write };
-                        self.ram[1].0[slot].set(leaf);
-                        ram.word(SOCKET_TABLE + slot * 8, access.encode(address));
+                        self.ram[1].0[page_index].set(leaf);
+                        ram.word(SOCKET_TABLE + page_index * 8, access.encode(address));
                     }
                 }
             }
         }
-        for direction in Direction::ALL {
-            for slot in 0..direction.pages() {
-                if let Some(leaf) = OwnedPage::mailbox(ram, role, direction, slot) {
-                    let address = direction.address() + slot * PAGE;
+        for direction in RpcDirection::ALL {
+            for page_index in 0..direction.pages() {
+                if let Some(leaf) = OwnedPage::rpc_page(ram, role, direction, page_index) {
+                    let address = direction.address() + page_index * PAGE;
                     let entry = &self.ram[address / STACK_TOP].0[address % STACK_TOP / PAGE];
                     entry.set(leaf);
                     let writer = direction.guest_writer() == Some(role);
@@ -2002,7 +2002,7 @@ impl Ept {
                 }
             }
         }
-        if role == Role::Kernel
+        if role == VmRole::Service
             && super::guest_memory_layout::DIAGNOSTIC
         {
             let address = super::guest_memory_layout::TEST_REPORT;
@@ -2024,8 +2024,8 @@ fn u64_at(b: &[u8], i: usize) -> Option<u64> {
 }
 
 #[cfg(test)]
-impl Ept {
-    pub fn jit_translation(&self, ram: &Ram, virtual_addr: usize) -> Option<(u64, u64)> {
+impl ExtendedPageTable {
+    pub fn jit_translation(&self, ram: &GuestRam, virtual_addr: usize) -> Option<(u64, u64)> {
         let read_word = |address| {
             let mut bytes = [0; 8];
             ram.read(address, &mut bytes)
@@ -2057,8 +2057,8 @@ impl Ept {
         if let Some(views) = self.views {
             let bank = gpa / STACK_TOP;
             let tables = if gpa < LINUX_END { &views.data } else { &views.exec };
-            let slot = (gpa % LINUX_END) / STACK_TOP;
-            if let Some(table) = tables.get(slot) {
+            let bank_index = (gpa % LINUX_END) / STACK_TOP;
+            if let Some(table) = tables.get(bank_index) {
                 if self.directories.iter().flat_map(|d| d.entries()).nth(bank) == Some(table.0.as_ptr() as u64 | 7) {
                     return table.0[gpa % STACK_TOP / PAGE].get().bits() & 7;
                 }
@@ -2078,43 +2078,43 @@ mod isolation_checks;
 #[cfg(test)]
 mod private_ethernet_tests {
     use super::*;
-    use super::super::guest_memory_layout::{Endpoint, Received, FRAME_CAPACITY};
+    use super::super::guest_memory_layout::{RpcEndpoint, ReceiveResult, FRAME_CAPACITY};
 
     #[test]
     fn separate_server_grants_have_independent_data_and_lifetimes() {
-        use super::super::guest_memory_layout::local_stream::{Lane, Stream};
+        use super::super::guest_memory_layout::local_stream::{ConnectionIndex, LocalStream};
         static FIRST: EthernetPair = EthernetPair::new();
         static SECOND: EthernetPair = EthernetPair::new();
-        static CLIENT: MailboxBank = MailboxBank::with_streams(&FIRST, &SECOND);
-        static A: MailboxBank = MailboxBank::with_ethernet(&FIRST, EthernetEnd::Second);
-        static B: MailboxBank = MailboxBank::with_ethernet(&SECOND, EthernetEnd::Second);
-        // No endpoint overlaps another lane, direction or upstream.
+        static CLIENT: EndpointBank = EndpointBank::with_streams(&FIRST, &SECOND);
+        static A: EndpointBank = EndpointBank::with_ethernet(&FIRST, EthernetEnd::Second);
+        static B: EndpointBank = EndpointBank::with_ethernet(&SECOND, EthernetEnd::Second);
+        // No endpoint overlaps another connection, direction or upstream.
         let mut pages = std::collections::BTreeSet::new();
         for (grant, server) in [&A, &B].into_iter().enumerate() {
-            for lane in Lane::all() {
+            for connection_index in ConnectionIndex::all() {
                 for peer in [false, true] {
-                    let page = &CLIENT.stream_endpoints(grant, peer).unwrap().data[lane.index()];
+                    let page = &CLIENT.stream_endpoints(grant, peer).unwrap().data[connection_index.index()];
                     let addr = core::ptr::from_ref(page) as usize;
                     assert_eq!(addr % PAGE, 0);
                     assert!(pages.insert(addr));
-                    assert!(core::ptr::eq(page, &server.stream_endpoints(0, !peer).unwrap().data[lane.index()]));
+                    assert!(core::ptr::eq(page, &server.stream_endpoints(0, !peer).unwrap().data[connection_index.index()]));
                 }
             }
         }
-        let link = |bank: &'static MailboxBank, tx: Direction| {
-            let grant = matches!(tx, Direction::WebRequest) as usize;
-            Stream::new(bank.stream_endpoints(grant, false).unwrap(),
+        let link = |bank: &'static EndpointBank, tx: RpcDirection| {
+            let grant = matches!(tx, RpcDirection::WebRequest) as usize;
+            LocalStream::new(bank.stream_endpoints(grant, false).unwrap(),
                 bank.stream_endpoints(grant, true).unwrap()).with_control(&bank.grant(grant).unwrap().0.1)
         };
-        let a = link(&A, Direction::Tx);
-        let b = link(&B, Direction::Tx);
-        let first = link(&CLIENT, Direction::Tx);
-        let second = link(&CLIENT, Direction::WebRequest);
-        for dir in [Direction::WebRequest, Direction::WebResponse] {
-            let granted = CLIENT.guest_page(Role::Kernel, dir, 0).unwrap();
-            assert!(CLIENT.guest_page(Role::Kernel, dir, 1).is_none());
-            assert!(!core::ptr::eq(granted, CLIENT.guest_page(Role::Web, dir, 0).unwrap()));
-            assert!(!core::ptr::eq(granted, A.guest_page(Role::Kernel, dir, 0).unwrap()));
+        let a = link(&A, RpcDirection::Tx);
+        let b = link(&B, RpcDirection::Tx);
+        let first = link(&CLIENT, RpcDirection::Tx);
+        let second = link(&CLIENT, RpcDirection::WebRequest);
+        for dir in [RpcDirection::WebRequest, RpcDirection::WebResponse] {
+            let granted = CLIENT.guest_page(VmRole::Service, dir, 0).unwrap();
+            assert!(CLIENT.guest_page(VmRole::Service, dir, 1).is_none());
+            assert!(!core::ptr::eq(granted, CLIENT.guest_page(VmRole::Web, dir, 0).unwrap()));
+            assert!(!core::ptr::eq(granted, A.guest_page(VmRole::Service, dir, 0).unwrap()));
         }
         a.set_listening(true);
         b.set_listening(true);
@@ -2143,16 +2143,16 @@ mod private_ethernet_tests {
     #[test]
     fn loopback_and_upstreams_have_disjoint_page_pairs() {
         if !super::super::guest_memory_layout::LOOPBACK_SERVICE { return; }
-        use Direction::*;
+        use RpcDirection::*;
         let mut pages = Vec::new();
-        for (dir, remote) in [(Tx, &PEER_MAILBOXES), (WebRequest, &SECOND_MAILBOXES), (Request, &FOURTH_MAILBOXES)] {
+        for (dir, remote) in [(Tx, &PEER_ENDPOINTS), (WebRequest, &SECOND_ENDPOINTS), (Request, &FOURTH_ENDPOINTS)] {
             for (local, peer) in [(dir, Rx), (dir.reverse(), Tx)] {
-                let page = PRIMARY_MAILBOXES.guest_page(Role::Kernel, local, 0).unwrap();
-                assert!(core::ptr::eq(page, remote.guest_page(Role::Kernel, peer, 0).unwrap()));
+                let page = PRIMARY_ENDPOINTS.guest_page(VmRole::Service, local, 0).unwrap();
+                assert!(core::ptr::eq(page, remote.guest_page(VmRole::Service, peer, 0).unwrap()));
                 assert!(!pages.contains(&core::ptr::from_ref(page)));
                 pages.push(core::ptr::from_ref(page));
-                assert!(PRIMARY_MAILBOXES.guest_page(Role::Kernel, local, 1).is_none());
-                assert!(!core::ptr::eq(page, PRIMARY_MAILBOXES.guest_page(Role::Linux, local, 0).unwrap()));
+                assert!(PRIMARY_ENDPOINTS.guest_page(VmRole::Service, local, 1).is_none());
+                assert!(!core::ptr::eq(page, PRIMARY_ENDPOINTS.guest_page(VmRole::Linux, local, 0).unwrap()));
             }
         }
     }
@@ -2160,37 +2160,37 @@ mod private_ethernet_tests {
     #[test]
     fn replicated_services_only_share_pages_with_their_own_partner() {
         if !super::super::guest_memory_layout::PAIR_COPY { return; }
-        let page = |bank: &'static MailboxBank, dir| bank.guest_page(Role::Kernel, dir, 0).unwrap();
-        for dir in [Direction::Tx, Direction::Rx] {
-            let a = page(&PRIMARY_MAILBOXES, dir);
-            let b = page(&FOURTH_MAILBOXES, dir);
-            assert!(core::ptr::eq(a, page(&PEER_MAILBOXES, dir.reverse())));
-            assert!(core::ptr::eq(b, page(&SECOND_MAILBOXES, dir.reverse())));
-            for bank in [&FOURTH_MAILBOXES, &SECOND_MAILBOXES] {
-                for other in [Direction::Tx, Direction::Rx, Direction::WebRequest, Direction::WebResponse] {
+        let page = |bank: &'static EndpointBank, dir| bank.guest_page(VmRole::Service, dir, 0).unwrap();
+        for dir in [RpcDirection::Tx, RpcDirection::Rx] {
+            let a = page(&PRIMARY_ENDPOINTS, dir);
+            let b = page(&FOURTH_ENDPOINTS, dir);
+            assert!(core::ptr::eq(a, page(&PEER_ENDPOINTS, dir.reverse())));
+            assert!(core::ptr::eq(b, page(&SECOND_ENDPOINTS, dir.reverse())));
+            for bank in [&FOURTH_ENDPOINTS, &SECOND_ENDPOINTS] {
+                for other in [RpcDirection::Tx, RpcDirection::Rx, RpcDirection::WebRequest, RpcDirection::WebResponse] {
                     assert!(!core::ptr::eq(a, page(bank, other)));
-                    assert!(!core::ptr::eq(b, page(&PRIMARY_MAILBOXES, other)));
+                    assert!(!core::ptr::eq(b, page(&PRIMARY_ENDPOINTS, other)));
                 }
             }
         }
     }
 
     #[test]
-    fn ethernet_grants_connect_only_the_selected_kernels() {
+    fn ethernet_grants_connect_only_the_selected_services() {
         static FIRST: EthernetPair = EthernetPair::new();
         static SECOND: EthernetPair = EthernetPair::new();
-        static A: MailboxBank = MailboxBank::with_ethernet(&FIRST, EthernetEnd::First);
-        static B: MailboxBank = MailboxBank::with_ethernet(&FIRST, EthernetEnd::Second);
-        static C: MailboxBank = MailboxBank::with_ethernet(&SECOND, EthernetEnd::First);
-        let port = |bank: &'static MailboxBank| Endpoint {
-            outbound: Direction::Tx,
-            own: bank.guest_page(Role::Kernel, Direction::Tx, 0).unwrap(),
-            peer: bank.guest_page(Role::Kernel, Direction::Rx, 0).unwrap(),
+        static A: EndpointBank = EndpointBank::with_ethernet(&FIRST, EthernetEnd::First);
+        static B: EndpointBank = EndpointBank::with_ethernet(&FIRST, EthernetEnd::Second);
+        static C: EndpointBank = EndpointBank::with_ethernet(&SECOND, EthernetEnd::First);
+        let port = |bank: &'static EndpointBank| RpcEndpoint {
+            outbound: RpcDirection::Tx,
+            own: bank.guest_page(VmRole::Service, RpcDirection::Tx, 0).unwrap(),
+            peer: bank.guest_page(VmRole::Service, RpcDirection::Rx, 0).unwrap(),
         };
         let (a, b, c) = (port(&A), port(&B), port(&C));
         assert!(core::ptr::eq(a.own, b.peer) && core::ptr::eq(a.peer, b.own));
-        for dir in [Direction::Tx, Direction::Rx] {
-            let nic = A.guest_page(Role::Nic, dir, 0).unwrap();
+        for dir in [RpcDirection::Tx, RpcDirection::Rx] {
+            let nic = A.guest_page(VmRole::Nic, dir, 0).unwrap();
             assert!(!core::ptr::eq(nic, a.own) && !core::ptr::eq(nic, a.peer));
         }
         let short = [1; 14];
@@ -2198,10 +2198,10 @@ mod private_ethernet_tests {
         let mut input = [0; FRAME_CAPACITY];
         assert!(a.send(&short) && b.send(&long));
         assert!(!a.send(&short));
-        assert_eq!(c.receive_ethernet_peer(&mut input), Received::Empty);
-        assert_eq!(b.receive_ethernet_peer(&mut input), Received::Message(short.len()));
+        assert_eq!(c.receive_ethernet_peer(&mut input), ReceiveResult::Empty);
+        assert_eq!(b.receive_ethernet_peer(&mut input), ReceiveResult::Message(short.len()));
         assert_eq!(&input[..short.len()], &short);
-        assert_eq!(a.receive_ethernet_peer(&mut input), Received::Message(long.len()));
+        assert_eq!(a.receive_ethernet_peer(&mut input), ReceiveResult::Message(long.len()));
         assert_eq!(input, long);
         assert!(a.send(&short));
         B.close_ethernet();
@@ -2212,10 +2212,10 @@ mod private_ethernet_tests {
 }
 
 #[test]
-fn storage_grant_requires_exact_kernel_segment_and_unique_owner() {
-    static BANK: MailboxBank = MailboxBank::new();
-    static OWNER: Ram = Ram::with_mailboxes(&[], &BANK);
-    static OTHER: Ram = Ram::new();
+fn storage_grant_requires_exact_service_segment_and_unique_owner() {
+    static BANK: EndpointBank = EndpointBank::new();
+    static OWNER: GuestRam = GuestRam::with_endpoint_bank(&[], &BANK);
+    static OTHER: GuestRam = GuestRam::new();
     assert!(OWNER.reserve_storage(Some("0"), |_| panic!()).is_none());
     assert!(OWNER.reserve_storage(Some("1501"), |_| panic!()).is_none());
     let len = SERVICE_STACK_BYTES + 256 * (PAGE + 16);
@@ -2226,28 +2226,28 @@ fn storage_grant_requires_exact_kernel_segment_and_unique_owner() {
         bytes.get_mut(start..start+size)
     }).unwrap();
     assert!(OWNER.reserve_storage(Some("1"), |_| panic!()).is_none());
-    assert!(OWNER.storage_segment(Role::Kernel, HIGH_BASE, len, 0, 6).is_some());
-    assert!(OTHER.storage_segment(Role::Kernel, HIGH_BASE, len, 0, 6).is_none());
+    assert!(OWNER.storage_segment(VmRole::Service, HIGH_BASE, len, 0, 6).is_some());
+    assert!(OTHER.storage_segment(VmRole::Service, HIGH_BASE, len, 0, 6).is_none());
     for (role, address, bytes, file, flags) in [
-        (Role::Linux, HIGH_BASE, len, 0, 6), (Role::Kernel, HIGH_BASE+PAGE, len, 0, 6),
-        (Role::Kernel, HIGH_BASE, len-PAGE, 0, 6), (Role::Kernel, HIGH_BASE, len, 1, 6),
-        (Role::Kernel, HIGH_BASE, len, 0, 7),
+        (VmRole::Linux, HIGH_BASE, len, 0, 6), (VmRole::Service, HIGH_BASE+PAGE, len, 0, 6),
+        (VmRole::Service, HIGH_BASE, len-PAGE, 0, 6), (VmRole::Service, HIGH_BASE, len, 1, 6),
+        (VmRole::Service, HIGH_BASE, len, 0, 7),
     ] {
         assert!(OWNER.storage_segment(role, address, bytes, file, flags).is_none());
     }
-    let grant = OWNER.storage_segment(Role::Kernel, HIGH_BASE, len, 0, 6).unwrap();
+    let grant = OWNER.storage_segment(VmRole::Service, HIGH_BASE, len, 0, 6).unwrap();
     grant.data[0].store(77, Relaxed);
     BANK.file_data.wait(|data| *data = Some(&grant.filesystem()[..PAGE]));
-    Ept::new().reclaim(&OWNER, None).unwrap();
-    assert!(OWNER.storage_segment(Role::Kernel, HIGH_BASE, len, 0, 6).is_none());
+    ExtendedPageTable::new().reclaim(&OWNER, None).unwrap();
+    assert!(OWNER.storage_segment(VmRole::Service, HIGH_BASE, len, 0, 6).is_none());
     assert!(BANK.file_data.wait(|view| view.is_none()));
     assert!(grant.data.iter().chain(grant.leaves).all(|byte| byte.load(Relaxed) == 0));
 }
 
 #[test]
 fn storage_guest_walk_stops_at_the_exact_grant_boundary() {
-    static RAM: Ram = Ram::new();
-    let mut ept = Ept::new();
+    static RAM: GuestRam = GuestRam::new();
+    let mut ept = ExtendedPageTable::new();
     let len = 1500 * 256 * (PAGE + 16);
     ept.storage_guest_pages(&RAM, len).unwrap();
     let word = |addr| {
@@ -2261,12 +2261,12 @@ fn storage_guest_walk_stops_at_the_exact_grant_boundary() {
     assert_eq!(word(0x3000 + 16), HIGH_BASE as u64 | 0xe7);
     assert_eq!(word(0x2000 + 8), 0x7027);
     assert_eq!(word(0x7000), (1 << 30) | 0xe7);
-    let slot = 0x7000 + ((last / STACK_TOP) % 512) * 8;
-    assert_eq!(word(slot), 0x8027);
+    let entry_address = 0x7000 + ((last / STACK_TOP) % 512) * 8;
+    assert_eq!(word(entry_address), 0x8027);
     let tail = 0x8000 + (end - last) / PAGE * 8;
     assert_eq!(word(tail - 8), (end - PAGE) as u64 | 0x67);
     assert_eq!(word(tail), 0);
-    assert_eq!(word(slot + 8), 0);
+    assert_eq!(word(entry_address + 8), 0);
     assert_eq!(ept.permissions(0x7000), 1);
     assert_eq!(ept.permissions(0x8000), 1);
 }
@@ -2274,20 +2274,20 @@ fn storage_guest_walk_stops_at_the_exact_grant_boundary() {
 
 #[test]
 fn linux_clients_have_no_shared_socket_page_in_their_ept() {
-    static CLIENT: Ram = Ram::new();
-    assert!(Direction::SocketCall.guest_writer().is_none());
-    for slot in 0..Direction::SocketCall.pages() {
-        let call = OwnedPage::mailbox(&CLIENT, Role::Kernel, Direction::SocketCall, slot).unwrap();
-        let client = CLIENT.mailboxes().socket_endpoint(slot).unwrap();
+    static CLIENT: GuestRam = GuestRam::new();
+    assert!(RpcDirection::SocketCall.guest_writer().is_none());
+    for page_index in 0..RpcDirection::SocketCall.pages() {
+        let call = OwnedPage::rpc_page(&CLIENT, VmRole::Service, RpcDirection::SocketCall, page_index).unwrap();
+        let client = CLIENT.endpoint_bank().socket_endpoint(page_index).unwrap();
         let control = core::ptr::from_ref(client.socket_control()) as u64;
         assert_eq!(call.bits() & !(PAGE as u64 - 1), control);
         assert_eq!(call.bits() & 7, READ);
     }
-    for role in [Role::Manager, Role::App, Role::Web, Role::Nic, Role::Linux, Role::PeerProcess, Role::SecondProcess, Role::Worker(0), Role::ForkChild,
-        Role::ExecChild, Role::SqlWriter, Role::SqlRecovery, Role::Shell] {
-        for direction in [Direction::SocketCall, Direction::SocketReturn] {
-            for slot in 0..direction.pages() {
-                assert!(OwnedPage::mailbox(&CLIENT, role, direction, slot).is_none());
+    for role in [VmRole::Manager, VmRole::App, VmRole::Web, VmRole::Nic, VmRole::Linux, VmRole::PeerProcess, VmRole::UpstreamProcess, VmRole::Worker(0), VmRole::ForkChild,
+        VmRole::ExecChild, VmRole::WriterProcess, VmRole::RecoveryProcess, VmRole::Shell] {
+        for direction in [RpcDirection::SocketCall, RpcDirection::SocketReturn] {
+            for page_index in 0..direction.pages() {
+                assert!(OwnedPage::rpc_page(&CLIENT, role, direction, page_index).is_none());
             }
         }
     }
@@ -2296,9 +2296,9 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
 #[test]
 fn exec_clears_the_addressable_bank_and_reclaim_clears_the_tail() {
     static HIGH: LinuxPages = LinuxPages::new();
-    static RAM: Ram = Ram::with_linux_pages(&HIGH);
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     let end = RAM.limit();
-    let mut ept = Ept::new();
+    let mut ept = ExtendedPageTable::new();
     let last = end - BANK_BASE - 1;
     HIGH.0[last].store(1, Relaxed);
     HIGH.0[LINUX_END - BANK_BASE - 1].store(2, Relaxed);
@@ -2314,7 +2314,7 @@ fn exec_clears_the_addressable_bank_and_reclaim_clears_the_tail() {
 
 // Return the length including the terminator so two pathnames can be packed
 // back to back. Stop at NUL before inspecting the next guest address.
-pub(super) fn copy_cstr(ram: &Ram, start: usize, out: &mut [u8]) -> Result<usize, i32> {
+pub(super) fn copy_cstr(ram: &GuestRam, start: usize, out: &mut [u8]) -> Result<usize, i32> {
     let mut copied = 0;
     while copied < out.len() {
         let addr = start.checked_add(copied).ok_or(14)?;

@@ -9,15 +9,15 @@ pub const START: u32 = 0;
 pub const RX_TAIL: u32 = 1;
 pub const TX_TAIL: u32 = RX_TAIL + SLOTS as u32;
 #[derive(Debug, PartialEq)]
-pub enum Queue {
+pub enum NicQueue {
     Rx,
     Tx,
 }
-pub fn decode_tail(op: u32) -> Option<(Queue, u32)> {
+pub fn decode_tail(op: u32) -> Option<(NicQueue, u32)> {
     if (RX_TAIL..TX_TAIL).contains(&op) {
-        Some((Queue::Rx, op - RX_TAIL))
+        Some((NicQueue::Rx, op - RX_TAIL))
     } else if (TX_TAIL..TX_TAIL + SLOTS as u32).contains(&op) {
-        Some((Queue::Tx, op - TX_TAIL))
+        Some((NicQueue::Tx, op - TX_TAIL))
     } else {
         None
     }

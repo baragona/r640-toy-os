@@ -8,7 +8,7 @@
 // changing the byte quota or reserving database-sized tables on the stack.
 pub(crate) const MOUNTED_FILES: usize = crate::shared_memory_mappings::guest_memory_layout::tmpfs_slots(option_env!("CONTAINER_TMPFS_SLOTS"));
 const IMAGE_TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
-    if crate::shared_memory_mappings::guest_memory_layout::LARGE_KERNEL_STACK { 2 * MOUNTED_FILES } else { MOUNTED_FILES }
+    if crate::shared_memory_mappings::guest_memory_layout::LARGE_SERVICE_STACK { 2 * MOUNTED_FILES } else { MOUNTED_FILES }
 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 {
     // Two overlapping Passenger worker handshakes, each with 72 temporary files.
     144
@@ -17,7 +17,7 @@ else { 0 };
 // File-operation tests need temporary files even for a read-only guest.
 // Keep the image quotas unchanged for ELF layout and mapping checks.
 pub(crate) const TEMP_FILES: usize = if cfg!(test) && IMAGE_TEMP_FILES == 0 { 24 } else { IMAGE_TEMP_FILES };
-// The builder passes a mount only to its owning service kernel.
+// The builder passes a mount only to its owning service.
 pub(crate) fn extra_mount() -> Option<&'static [u8]> {
     option_env!("CONTAINER_TMPFS_PATH").map(str::as_bytes).filter(|p| !p.is_empty())
 }

@@ -4,9 +4,9 @@
 // it, so a corrupted pointer produces a test failure without a raw host load.
 use super::*;
 
-impl Ept {
-    pub(crate) fn check_isolation(&self, ram: &Ram, role: Role) {
-        if role == Role::Kernel {
+impl ExtendedPageTable {
+    pub(crate) fn check_isolation(&self, ram: &GuestRam, role: VmRole) {
+        if role == VmRole::Service {
             // The service's socket page table lives in its private low RAM.
             let leaf = self.ram[SOCKET_TABLE / STACK_TOP].0[SOCKET_TABLE % STACK_TOP / PAGE].get();
             assert_eq!(leaf.bits(), ram.physical(SOCKET_TABLE).unwrap() | WB | READ);
@@ -28,44 +28,44 @@ impl Ept {
             else if end - base < STACK_TOP { 0x8027 }
             else { base as u64 | 0xe7 }
         };
-        for slot in 0..512 {
-            assert_eq!(self.root.entries().nth(slot), Some(if slot == 0 { self.pointers.addr() | 7 } else { 0 }));
-            let first = slot * 512;
+        for entry_index in 0..512 {
+            assert_eq!(self.root.entries().nth(entry_index), Some(if entry_index == 0 { self.pointers.addr() | 7 } else { 0 }));
+            let first = entry_index * 512;
             let aliases_here = file_views && aliases.start < first + 512 && aliases.end > first;
-            let pd = if first < banks || aliases_here || (slot == 1 && crosses_gib) {
-                self.directories[slot].addr() | 7
+            let pd = if first < banks || aliases_here || (entry_index == 1 && crosses_gib) {
+                self.directories[entry_index].addr() | 7
             } else { 0 };
-            assert_eq!(self.pointers.entries().nth(slot), Some(pd));
-            assert_eq!(ram.table_word(0x1000 + slot * 8), if slot == 0 { 0x2027 } else if role.linux_abi() { ram.11.wait(|s| s.root_link(slot)) } else { 0 });
-            assert_eq!(ram.table_word(0x2000 + slot * 8), match slot { 0 => 0x3027, 1 if crosses_gib => 0x7027, 1 if banks > 512 => guest_page_tables::SECOND_PD as u64 | 0x27, _ => 0 });
+            assert_eq!(self.pointers.entries().nth(entry_index), Some(pd));
+            assert_eq!(ram.table_word(0x1000 + entry_index * 8), if entry_index == 0 { 0x2027 } else if role.linux_abi() { ram.11.wait(|s| s.root_link(entry_index)) } else { 0 });
+            assert_eq!(ram.table_word(0x2000 + entry_index * 8), match entry_index { 0 => 0x3027, 1 if crosses_gib => 0x7027, 1 if banks > 512 => guest_page_tables::SECOND_PD as u64 | 0x27, _ => 0 });
             if banks > 512 {
-                let link = if 512 + slot < banks { guest_leaf_table(512 + slot) as u64 | 0x27 } else { 0 };
-                assert_eq!(ram.table_word(guest_page_tables::SECOND_PD + slot * 8), link);
+                let link = if 512 + entry_index < banks { guest_leaf_table(512 + entry_index) as u64 | 0x27 } else { 0 };
+                assert_eq!(ram.table_word(guest_page_tables::SECOND_PD + entry_index * 8), link);
             }
-            if crosses_gib { assert_eq!(ram.table_word(0x7000 + slot * 8), directory_word((512 + slot) * STACK_TOP)); }
+            if crosses_gib { assert_eq!(ram.table_word(0x7000 + entry_index * 8), directory_word((512 + entry_index) * STACK_TOP)); }
             if end % STACK_TOP != 0 {
-                let page = end / STACK_TOP * STACK_TOP + slot * PAGE;
-                assert_eq!(ram.table_word(0x8000 + slot * 8), if page < end { page as u64 | 0x67 } else { 0 });
+                let page = end / STACK_TOP * STACK_TOP + entry_index * PAGE;
+                assert_eq!(ram.table_word(0x8000 + entry_index * 8), if page < end { page as u64 | 0x67 } else { 0 });
             }
-            let directory = if role == Role::Kernel && slot == 1 {
+            let directory = if role == VmRole::Service && entry_index == 1 {
                 SOCKET_TABLE as u64 | 0x27
-            } else if slot < ram.limit() / STACK_TOP {
-                guest_leaf_table(slot) as u64 | 0x27
-            } else if NODE && role.linux_abi() && slot == v8_code_range_reservation::BASE / STACK_TOP {
+            } else if entry_index < ram.limit() / STACK_TOP {
+                guest_leaf_table(entry_index) as u64 | 0x27
+            } else if NODE && role.linux_abi() && entry_index == v8_code_range_reservation::BASE / STACK_TOP {
                 JIT_PT as u64 | 0x27
             } else {
                 0
             };
-            let expected = if storage.is_some() && slot >= HIGH_BASE / STACK_TOP {
-                directory_word(slot * STACK_TOP)
+            let expected = if storage.is_some() && entry_index >= HIGH_BASE / STACK_TOP {
+                directory_word(entry_index * STACK_TOP)
             } else { directory };
-            assert_eq!(ram.table_word(0x3000 + slot * 8), expected);
+            assert_eq!(ram.table_word(0x3000 + entry_index * 8), expected);
         }
         if role.linux_abi() {
             ram.11.wait(|s| s.check_tables(ram));
         }
-        let mut mailbox = [None; 2 * STACK_TOP / PAGE];
-        for dir in Direction::ALL {
+        let mut endpoint_index = [None; 2 * STACK_TOP / PAGE];
+        for dir in RpcDirection::ALL {
             let perms = if Some(role) == dir.guest_writer() {
                 3
             } else if Some(role) == dir.reverse().guest_writer() {
@@ -77,25 +77,25 @@ impl Ept {
                 continue;
             }
             for i in 0..dir.pages() {
-                mailbox[dir.address() / PAGE + i] =
-                    ram.mailboxes().guest_page(role, dir, i).map(|p| core::ptr::from_ref(p) as u64 | WB | perms);
+                endpoint_index[dir.address() / PAGE + i] =
+                    ram.endpoint_bank().guest_page(role, dir, i).map(|p| core::ptr::from_ref(p) as u64 | WB | perms);
             }
         }
-        if role == Role::Kernel {
-            for slot in 0..super::super::guest_memory_layout::REGION_PAGES {
-                if let Some((pair, end)) = ram.mailboxes().grant(slot) {
-                    let start = super::super::guest_memory_layout::STREAM_BASE / PAGE + slot * 2 * Endpoints::PAGES;
+        if role == VmRole::Service {
+            for region_index in 0..super::super::guest_memory_layout::REGION_PAGES {
+                if let Some((pair, end)) = ram.endpoint_bank().grant(region_index) {
+                    let start = super::super::guest_memory_layout::STREAM_BASE / PAGE + region_index * 2 * StreamEndpoints::PAGES;
                     for (side, pages) in pair.2.iter().enumerate() {
                         let peer = side != end as usize;
                         let addresses = pages.data.iter().map(|p| core::ptr::from_ref(p) as u64)
                             .chain([core::ptr::from_ref(&pages.flags) as u64]);
                         for (index, page) in addresses.enumerate() {
-                            let address = start + peer as usize * Endpoints::PAGES + index;
-                            assert!(mailbox[address].is_none());
-                            mailbox[address] = Some(page | WB | if peer { 1 } else { 3 });
+                            let address = start + peer as usize * StreamEndpoints::PAGES + index;
+                            assert!(endpoint_index[address].is_none());
+                            endpoint_index[address] = Some(page | WB | if peer { 1 } else { 3 });
                         }
                     }
-                    mailbox[super::super::guest_memory_layout::REGION_BASE / PAGE + slot] =
+                    endpoint_index[super::super::guest_memory_layout::REGION_BASE / PAGE + region_index] =
                         Some(core::ptr::from_ref(&pair.1) as u64 | WB | 1);
                 }
             }
@@ -113,7 +113,7 @@ impl Ept {
                 continue;
             }
             let mut expected = 0;
-            if base < ram.limit() || role == Role::Kernel && bank == 1 {
+            if base < ram.limit() || role == VmRole::Service && bank == 1 {
                 expected = self.ram[bank].0.as_ptr() as u64 | 7;
             }
             let window = ram.shared_range();
@@ -232,15 +232,15 @@ impl Ept {
                     assert_eq!(leaf, if rights == 0 { 0 } else { ram.physical(gpa).unwrap() | WB | u64::from(rights) });
                     continue;
                 }
-                if role == Role::Kernel && bank == 1 {
-                    let expected = mailbox[gpa / PAGE].unwrap_or(0);
+                if role == VmRole::Service && bank == 1 {
+                    let expected = endpoint_index[gpa / PAGE].unwrap_or(0);
                     assert_eq!(leaf, expected);
                     let flags = match expected & 7 { 0 => 0, 1 => 0x65, 3 => 0x67, _ => unreachable!() };
                     assert_eq!(ram.table_word(SOCKET_TABLE + i * 8), if flags == 0 { 0 } else { gpa as u64 | flags });
                     continue;
                 }
                 if base == 0 {
-                    if let Some(expected) = mailbox[i] {
+                    if let Some(expected) = endpoint_index[i] {
                         assert_eq!(leaf, expected);
                         continue;
                     }
@@ -250,9 +250,9 @@ impl Ept {
                 } else if ram.extra_stacks().contains(&gpa) {
                     Some(PREFIX_STACKS + (gpa - ram.extra_stacks().start) / (2 * PAGE))
                 } else { None };
-                if let Some(slot) = trap_slot.filter(|&s| role.linux_abi() && s < context_count(role, ram)) {
-                    let top = ram.trap_stack_top(slot);
-                    let rsp0 = ram.table_word(tss_address(slot) + 4) as usize;
+                if let Some(thread_index) = trap_slot.filter(|&s| role.linux_abi() && s < context_count(role, ram)) {
+                    let top = ram.trap_stack_top(thread_index);
+                    let rsp0 = ram.table_word(tss_address(thread_index) + 4) as usize;
                     assert_eq!(rsp0 % 16, 0);
                     assert_eq!(rsp0.checked_add(size_of::<super::super::shim_local_syscalls::ThreadContext>()), Some(top));
                     assert_eq!(ram.table_word(guest_pte_address(gpa)), gpa as u64 | 0x63);
@@ -297,7 +297,7 @@ impl Ept {
         }
     }
 }
-impl Ram {
+impl GuestRam {
     pub(super) fn table_word(&self, address: usize) -> u64 {
         let mut value = [0; 8];
         assert!(self.read(address, &mut value));
@@ -307,10 +307,10 @@ impl Ram {
 
 #[test]
 fn walker_rejects_foreign_backing_and_ungranted_executable_view() {
-    static RAM: Ram = Ram::new();
-    static OTHER: Ram = Ram::new();
-    let mut ept = Ept::new();
-    let role = Role::App;
+    static RAM: GuestRam = GuestRam::new();
+    static OTHER: GuestRam = GuestRam::new();
+    let mut ept = ExtendedPageTable::new();
+    let role = VmRole::App;
     ept.init(
         &RAM,
         role,

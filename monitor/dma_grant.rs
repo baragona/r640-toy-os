@@ -7,7 +7,7 @@ use super::guest_memory::PAGE;
 pub struct DmaPages<'a> {
     bytes: &'a [core::sync::atomic::AtomicU8],
 }
-impl super::guest_memory::Ram {
+impl super::guest_memory::GuestRam {
     pub fn dma_pages(&self, guest: usize, len: usize) -> Option<DmaPages<'_>> {
         if len == 0 || len % PAGE != 0 || guest % PAGE != 0 {
             return None;

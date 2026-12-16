@@ -5,7 +5,7 @@ use super::*;
 
 use crate::file_storage::{in_tree, rebase};
 
-impl Files {
+impl OpenFiles {
     // Temporary directory and file names are absolute. Keep their slot numbers
     // intact so cwd, open descriptions and inherited handles follow the move.
     pub(super) fn rename_tree(&mut self, source: &[u8], dest: &[u8], events: &impl SocketPaths) -> i64 {
@@ -33,8 +33,8 @@ impl Files {
 
 #[test]
 fn move_tree_preserves_handles_and_checks_every_path_before_commit() {
-    let mut files = Files::new();
-    let events = crate::event_loop_descriptors::Events::new();
+    let mut files = OpenFiles::new();
+    let events = crate::event_loop_descriptors::EventDescriptors::new();
     for path in [b"/tmp/a".as_slice(), b"/tmp/a/sub", b"/tmp/ab"] {
         assert_eq!(files.mkdir(path, 0o700), 0);
     }

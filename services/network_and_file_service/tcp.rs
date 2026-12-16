@@ -3,7 +3,7 @@
 // TCP: a small TCP implementation for the service's listener and outbound connections, including the demo web guest's port 80.
 use crate::shared_memory_mappings::{
     guest_memory_layout::{TOKEN_BYTES, WEB_LIMIT},
-    Link,
+    SharedMappings,
 };
 use crate::ethernet_ipv4_udp::{checksum, ADDRESS};
 
@@ -46,7 +46,7 @@ enum Phase {
 
 // One bounded HTTP connection. A fresh SYN can replace an abandoned client.
 // HTTP bytes are the only network input delivered to the web task.
-pub struct Server {
+pub struct TcpServer {
     phase: Phase,
     local_port: u16,
     eof: bool,
@@ -66,7 +66,7 @@ pub struct Server {
     retry_at: u64,
     unanswered_retries: u8,
 }
-impl Server {
+impl TcpServer {
     pub fn new(local_port: u16) -> Self {
         Self {
             phase: Phase::Idle,
@@ -426,7 +426,7 @@ impl Server {
         self.phase = Phase::Closing;
         self.response(out)
     }
-    pub fn poll(&mut self, web: &mut Link, out: &mut [u8]) -> Option<usize> {
+    pub fn poll(&mut self, web: &mut SharedMappings, out: &mut [u8]) -> Option<usize> {
         if self.phase == Phase::Dispatch && web.send(&self.message[..TOKEN_BYTES + self.used]) {
             self.phase = Phase::Waiting;
         }
@@ -443,7 +443,7 @@ impl Server {
 
 #[test]
 fn only_pending_tcp_retries_read_the_clock() {
-    let mut tcp = Server::new(80);
+    let mut tcp = TcpServer::new(80);
     let mut out = [0; DATA + 1];
     assert_eq!(tcp.retransmit(|| panic!("idle"), &mut out), None);
     tcp.phase = Phase::Reading;

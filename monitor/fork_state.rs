@@ -5,18 +5,18 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForkState {
     Idle,
-    Vfork(usize),
-    ForkExec,
-    ManagerExec,
+    Vforking(usize),
+    ExecutingChild,
+    ExecutingManagedProcess,
 }
 
 // One lease per reserved exec image. A fault can leave the image busy even
 // after the descriptor lease is returned for a vfork that won't exec.
-pub struct ForkSlot(AtomicUsize);
+pub struct ForkLease(AtomicUsize);
 const STARTED: usize = 1 << (usize::BITS - 1);
 const FIRST_PARENT: usize = 3;
 
-impl ForkSlot {
+impl ForkLease {
     pub const fn new() -> Self {
         Self(AtomicUsize::new(0))
     }
@@ -24,22 +24,22 @@ impl ForkSlot {
     pub fn state(&self) -> ForkState {
         match self.0.load(Ordering::Acquire) & !STARTED {
             0 => ForkState::Idle,
-            1 => ForkState::ForkExec,
-            2 => ForkState::ManagerExec,
-            n => ForkState::Vfork(n - FIRST_PARENT),
+            1 => ForkState::ExecutingChild,
+            2 => ForkState::ExecutingManagedProcess,
+            n => ForkState::Vforking(n - FIRST_PARENT),
         }
     }
 
     pub fn claim(&self, owner: ForkState) -> bool {
         let code = match owner {
             ForkState::Idle => return false,
-            ForkState::ForkExec => 1,
-            ForkState::ManagerExec => 2,
-            ForkState::Vfork(id) if id < STARTED - FIRST_PARENT => FIRST_PARENT + id,
-            ForkState::Vfork(_) => return false,
+            ForkState::ExecutingChild => 1,
+            ForkState::ExecutingManagedProcess => 2,
+            ForkState::Vforking(id) if id < STARTED - FIRST_PARENT => FIRST_PARENT + id,
+            ForkState::Vforking(_) => return false,
         };
         let old = self.0.load(Ordering::Acquire);
-        if old != 0 && !(old == STARTED && matches!(owner, ForkState::Vfork(_))) {
+        if old != 0 && !(old == STARTED && matches!(owner, ForkState::Vforking(_))) {
             return false;
         }
         self.0
@@ -60,7 +60,7 @@ impl ForkSlot {
     pub fn finish(&self, clean: bool) {
         if clean {
             self.0.store(0, Ordering::Release);
-        } else if matches!(self.state(), ForkState::ForkExec | ForkState::ManagerExec) {
+        } else if matches!(self.state(), ForkState::ExecutingChild | ForkState::ExecutingManagedProcess) {
             self.cancel();
         }
     }
@@ -71,34 +71,34 @@ mod tests {
     use super::*;
     #[test]
     fn exec_owners_exclude_each_other_until_exit() {
-        let slot = ForkSlot::new();
+        let lease = ForkLease::new();
         for owner in [
-            ForkState::Vfork(0),
-            ForkState::Vfork(3),
-            ForkState::ManagerExec,
-            ForkState::ForkExec,
+            ForkState::Vforking(0),
+            ForkState::Vforking(3),
+            ForkState::ExecutingManagedProcess,
+            ForkState::ExecutingChild,
         ] {
-            assert!(slot.claim(owner));
-            assert_eq!(slot.state(), owner);
-            assert!(!slot.claim(ForkState::Vfork(1)));
-            slot.start();
-            assert!(slot.started());
-            assert!(!slot.claim(ForkState::ManagerExec));
-            slot.finish(true);
-            assert_eq!(slot.state(), ForkState::Idle);
-            assert!(!slot.started());
+            assert!(lease.claim(owner));
+            assert_eq!(lease.state(), owner);
+            assert!(!lease.claim(ForkState::Vforking(1)));
+            lease.start();
+            assert!(lease.started());
+            assert!(!lease.claim(ForkState::ExecutingManagedProcess));
+            lease.finish(true);
+            assert_eq!(lease.state(), ForkState::Idle);
+            assert!(!lease.started());
         }
     }
     #[test]
     fn fault_keeps_image_unavailable_even_after_vfork_cancel() {
-        let slot = ForkSlot::new();
-        assert!(slot.claim(ForkState::ForkExec));
-        slot.start();
-        slot.finish(false);
-        assert!(!slot.claim(ForkState::ManagerExec));
-        assert!(slot.claim(ForkState::Vfork(7)));
-        slot.cancel();
-        assert!(slot.started());
-        assert!(!slot.claim(ForkState::ForkExec));
+        let lease = ForkLease::new();
+        assert!(lease.claim(ForkState::ExecutingChild));
+        lease.start();
+        lease.finish(false);
+        assert!(!lease.claim(ForkState::ExecutingManagedProcess));
+        assert!(lease.claim(ForkState::Vforking(7)));
+        lease.cancel();
+        assert!(lease.started());
+        assert!(!lease.claim(ForkState::ExecutingChild));
     }
 }

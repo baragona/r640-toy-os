@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Progress records for a diagnostic boot with a firmware-initialized COM1.
+// StreamProgress records for a diagnostic boot with a firmware-initialized COM1.
 use core::arch::asm;
 
 pub fn record(event: &[u8], vm: usize, value: u32) {
     if option_env!("MONITOR_SERIAL") != Some("1") { return; }
     // COM1 is shared across cores. Only hold the port for one bounded
     // record. Drop the diagnostic if the writer stops making progress.
-    static PORT: super::monitor_lock::Lock<()> = super::monitor_lock::Lock::new(());
+    static PORT: super::monitor_lock::MonitorLock<()> = super::monitor_lock::MonitorLock::new(());
     for _ in 0..65_536 {
         if PORT.with(|_| write_record(event, vm, value)).is_some() { return; }
         core::hint::spin_loop();

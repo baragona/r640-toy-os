@@ -78,7 +78,7 @@ For example, with the guest LAN address in `R640` and a verified host key:
 
 On DV768M2 the public-key login succeeded and the client received its fresh
 test nonce followed by `5.3.9(1)-release 57`. Dropbear and Bash each have
-a private EPT and syscall mailbox. This interface supports shell scripts
+a private EPT and syscall RPC endpoint. This interface supports shell scripts
 and line-oriented commands. PTY allocation and SSH exec channels are
 currently unsupported.
 

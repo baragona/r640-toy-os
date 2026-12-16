@@ -4,7 +4,7 @@
 
 use super::{
     cpu_tables_and_registers,
-    exit_interruption_info::{self, Interrupt, EXCEPTION_OR_NMI, EXTERNAL},
+    exit_interruption_info::{self, ExitInterrupt, EXCEPTION_OR_NMI, EXTERNAL},
     forwarded_linux_syscalls, start_application_processors, tsc_ticks, virtual_tsc, vmcs_fields,
     vmx,
 };
@@ -23,15 +23,15 @@ pub(super) fn interrupt(reason: u64) -> Option<bool> {
     }
     let info = vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?;
     Some(match exit_interruption_info::decode(reason, info) {
-        Some(Interrupt::Nmi) => true,
-        Some(Interrupt::External(vector)) => {
+        Some(ExitInterrupt::Nmi) => true,
+        Some(ExitInterrupt::External(vector)) => {
             start_application_processors::finish_interrupt(vector).is_some()
         }
         _ => false,
     })
 }
 
-pub(super) fn rdtsc(regs: &mut vmx::Registers, last: &AtomicU64) -> Option<()> {
+pub(super) fn rdtsc(regs: &mut vmx::GuestRegisters, last: &AtomicU64) -> Option<()> {
     let (seconds, nanos) = tsc_ticks::clock(1)?;
     let coarse_ns = seconds.saturating_mul(1_000_000_000).saturating_add(nanos);
     let ticks = virtual_tsc::sample(last, coarse_ns);
@@ -40,7 +40,7 @@ pub(super) fn rdtsc(regs: &mut vmx::Registers, last: &AtomicU64) -> Option<()> {
     vmx::advance()
 }
 
-pub(super) fn random_word(regs: &mut vmx::Registers) -> Option<()> {
+pub(super) fn random_word(regs: &mut vmx::GuestRegisters) -> Option<()> {
     let sample = cpu_tables_and_registers::random_word();
     let bits = sample.unwrap_or(0);
     regs.gpr[..4].copy_from_slice(&[
@@ -52,7 +52,7 @@ pub(super) fn random_word(regs: &mut vmx::Registers) -> Option<()> {
     vmx::advance()
 }
 
-pub(super) fn linux_cpuid(regs: &mut vmx::Registers) -> Option<()> {
+pub(super) fn linux_cpuid(regs: &mut vmx::GuestRegisters) -> Option<()> {
     let leaf = regs.gpr[0] as u32;
     let host_ecx = match leaf {
         1 | 0x8000_0001 => core::arch::x86_64::__cpuid(leaf).ecx,

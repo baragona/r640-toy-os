@@ -15,7 +15,7 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [exit_dispatch.rs](exit_dispatch.rs) — interrupt handling and emulated clock, CPU and random-word exits.
 - [exit_interruption_info.rs](exit_interruption_info.rs) — decodes VM-exit interruption info (NMI vs external).
 - [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) — slow path for Linux syscalls forwarded by the shim.
-- [guest_memory.rs](guest_memory.rs) — guest RAM, EPT, guest page tables, mailboxes and checked copies.
+- [guest_memory.rs](guest_memory.rs) — guest RAM, EPT, guest page tables, RPC endpoints and checked copies.
 - [helper_thread_pool.rs](helper_thread_pool.rs) — allocator for helper vCPUs and their RPC endpoints.
 - [i350_mmio_grant.rs](i350_mmio_grant.rs) — monitor-side I350 queue register programming.
 - [main.rs](main.rs) — monitor crate root and module list.

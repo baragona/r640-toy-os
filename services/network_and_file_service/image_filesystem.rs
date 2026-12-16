@@ -20,14 +20,14 @@ impl IndexPart {
     }
 }
 
-#[cfg(any(test, kernel_index))]
+#[cfg(any(test, service_index))]
 #[repr(C)]
 pub struct PackedIndex<const N: usize, const B: usize> {
     records: [crate::shared_memory_mappings::guest_memory_layout::IndexRecord; N],
     paths: [u8; B],
 }
 
-#[cfg(any(test, kernel_index))]
+#[cfg(any(test, service_index))]
 impl<const N: usize, const B: usize> PackedIndex<N, B> {
     pub const fn new(files: &[(&str, u64)]) -> Self {
         assert!(files.len() == N && B <= u32::MAX as usize);
@@ -128,9 +128,9 @@ impl ImageDirectory {
     // Empty directories have no payload. Store only their positions in the
     // merged listing so file descriptors keep indexing the original image.
     pub(crate) fn entry(self, index: usize) -> Option<(&'static str, usize)> {
-        let before = self.empty_dirs.partition_point(|&(slot, _)| slot < index);
-        if let Some(&(slot, path)) = self.empty_dirs.get(before) {
-            if slot == index { return Some((path, 0)); }
+        let before = self.empty_dirs.partition_point(|&(directory_index, _)| directory_index < index);
+        if let Some(&(directory_index, path)) = self.empty_dirs.get(before) {
+            if directory_index == index { return Some((path, 0)); }
         }
         let file = index.checked_sub(before)?;
         Some((self.file(file)?.0, file))

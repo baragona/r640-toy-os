@@ -7,25 +7,25 @@ use crate::shared_memory_mappings::guest_memory_layout::{PackageTable, PROCESS_T
 // Fork copies slots, not the open descriptions they refer to. Each object
 // pool keeps its own compact index width and last-close cleanup.
 #[derive(Clone, Copy)]
-pub struct Slot<Index> {
+pub struct DescriptorEntry<Index> {
     pub description: Index,
     pub cloexec: bool,
 }
 
-pub type Tables<Index, const N: usize> = [[Option<Slot<Index>>; N]; PROCESS_TABLES];
+pub type DescriptorTables<Index, const N: usize> = [[Option<DescriptorEntry<Index>>; N]; PROCESS_TABLES];
 
 // Handle ownership is process-local. Each pool releases its own description
 // (including last-close side effects), but all use the same selection rule.
-pub enum Close { All, OnExec }
+pub enum DescriptorClose { All, OnExec }
 
 pub trait DescriptorPool {
     fn descriptors(&self) -> impl Iterator<Item = u64> + 'static;
     fn descriptor_flag(&self, fd: u64) -> Option<bool>;
     fn release_descriptor(&mut self, fd: u64);
 
-    fn close_descriptors(&mut self, mode: Close) {
+    fn close_descriptors(&mut self, mode: DescriptorClose) {
         for fd in self.descriptors() {
-            if self.descriptor_flag(fd).is_some_and(|cloexec| matches!(mode, Close::All) || cloexec) {
+            if self.descriptor_flag(fd).is_some_and(|cloexec| matches!(mode, DescriptorClose::All) || cloexec) {
                 self.release_descriptor(fd);
             }
         }
@@ -38,22 +38,22 @@ impl DescriptorPool for PackageTable<'_> {
     fn release_descriptor(&mut self, fd: u64) { self.close(fd); }
 }
 
-impl<T, const N: usize> DescriptorPool for [Option<Slot<T>>; N] {
+impl<T, const N: usize> DescriptorPool for [Option<DescriptorEntry<T>>; N] {
     fn descriptors(&self) -> impl Iterator<Item = u64> + 'static { 0..N as u64 }
     fn descriptor_flag(&self, fd: u64) -> Option<bool> {
-        self.get(fd as usize)?.as_ref().map(|slot| slot.cloexec)
+        self.get(fd as usize)?.as_ref().map(|descriptor| descriptor.cloexec)
     }
-    fn release_descriptor(&mut self, fd: u64) { if let Some(slot) = self.get_mut(fd as usize) { *slot = None; } }
+    fn release_descriptor(&mut self, fd: u64) { if let Some(descriptor) = self.get_mut(fd as usize) { *descriptor = None; } }
 }
 
 // Validate both ends before releasing anything from the destination.
 #[derive(Clone, Copy)]
-pub struct Fork {
+pub struct DescriptorFork {
     parent: usize,
     child: usize,
 }
 
-impl Fork {
+impl DescriptorFork {
     pub fn new(parent: usize, child: usize) -> Option<Self> {
         (parent != child && parent < PROCESS_TABLES && child < PROCESS_TABLES)
             .then_some(Self { parent, child })
@@ -68,9 +68,9 @@ impl Fork {
 
 #[test]
 fn invalid_fork_cannot_replace_a_live_table() {
-    assert!(Fork::new(0, 0).is_none());
-    assert!(Fork::new(PROCESS_TABLES, 0).is_none());
-    assert!(Fork::new(0, PROCESS_TABLES).is_none());
+    assert!(DescriptorFork::new(0, 0).is_none());
+    assert!(DescriptorFork::new(PROCESS_TABLES, 0).is_none());
+    assert!(DescriptorFork::new(0, PROCESS_TABLES).is_none());
 }
 
 #[test]
@@ -84,15 +84,15 @@ fn exec_releases_only_marked_child_handles() {
     let kept = parent.open(2, false).unwrap();
     let dropped = parent.open(3, true).unwrap();
     pool.inherit(0, 1).unwrap();
-    let mut aliases: Tables<u8, 2> = [[None; 2]; PROCESS_TABLES];
+    let mut aliases: DescriptorTables<u8, 2> = [[None; 2]; PROCESS_TABLES];
     aliases[0] = [
-        Some(Slot { description: 1, cloexec: false }),
-        Some(Slot { description: 2, cloexec: true }),
+        Some(DescriptorEntry { description: 1, cloexec: false }),
+        Some(DescriptorEntry { description: 2, cloexec: true }),
     ];
-    Fork::new(0, 1).unwrap().copy(&mut aliases);
+    DescriptorFork::new(0, 1).unwrap().copy(&mut aliases);
 
-    child.close_descriptors(Close::OnExec);
-    aliases[1].close_descriptors(Close::OnExec);
+    child.close_descriptors(DescriptorClose::OnExec);
+    aliases[1].close_descriptors(DescriptorClose::OnExec);
     assert_eq!(child.lookup(kept), Some((2, 0)));
     assert_eq!(child.lookup(dropped), None);
     assert_eq!(parent.lookup(dropped), Some((3, 0)));
@@ -117,7 +117,7 @@ fn high_image_alias_is_inherited_and_closed_by_number() {
     assert!(parent.close(source));
     assert_eq!(child.lookup(high), Some((3, 0)));
     child.advance(high, 3, 0, 12).unwrap();
-    child.close_descriptors(Close::OnExec);
+    child.close_descriptors(DescriptorClose::OnExec);
     assert_eq!(child.lookup(high), None);
     assert_eq!(child.lookup(source), Some((3, 12)));
     assert_eq!(parent.lookup(high), Some((3, 12)));

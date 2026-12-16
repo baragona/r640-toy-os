@@ -4,7 +4,7 @@
 // Diagnostic builds also exercise resource manager page mapping and EPT fault checks.
 use crate::shared_memory_mappings::{
     guest_memory_layout::{PREFIX_BYTES, PREFIX_START, REQUEST_BYTES, RESPONSE_BYTES, TOKEN_BYTES},
-    Link,
+    SharedMappings,
 };
 
 // The monitor starts this entire guest at CPL3. Its only endpoint is the
@@ -31,10 +31,10 @@ pub fn run() -> ! {
         map(resource_manager_calls::UNMAP);
     }
 
-    let mut kernel = Link::first();
+    let mut service = SharedMappings::first();
     let mut reply = [0; RESPONSE_BYTES];
     loop {
-        if let Some(message) = kernel.receive() {
+        if let Some(message) = service.receive() {
             let Ok(message) = <&[u8; REQUEST_BYTES]>::try_from(message) else {
                 continue;
             };
@@ -45,7 +45,7 @@ pub fn run() -> ! {
                     let address = core::ptr::from_ref(target).addr() as u32;
                     reply[..TOKEN_BYTES].copy_from_slice(&message[..TOKEN_BYTES]);
                     reply[TOKEN_BYTES..].copy_from_slice(&address.to_le_bytes());
-                    kernel.send(&reply);
+                    service.send(&reply);
                     continue;
                 }
                 b"ept!" => crate::shared_memory_mappings::REQUEST_PAGE.canary.store(
@@ -63,7 +63,7 @@ pub fn run() -> ! {
             } else {
                 b"bare"
             });
-            kernel.send(&reply);
+            service.send(&reply);
         } else {
             crate::shared_memory_mappings::park_until_request();
         }

@@ -9,18 +9,18 @@ use core::sync::atomic::{
 // The high bit closes admission. Other bits name cores which may currently
 // use this VM's translations. One atomic word orders entry against revocation.
 const CLOSED: usize = 1 << (usize::BITS - 1);
-pub struct Rendezvous(AtomicUsize);
-pub struct Permit<'a>(&'a AtomicUsize, usize);
-impl Drop for Permit<'_> {
+pub struct CoreRendezvous(AtomicUsize);
+pub struct RendezvousPermit<'a>(&'a AtomicUsize, usize);
+impl Drop for RendezvousPermit<'_> {
     fn drop(&mut self) {
         self.0.fetch_and(!self.1, Release);
     }
 }
-impl Rendezvous {
+impl CoreRendezvous {
     pub const fn new() -> Self {
         Self(AtomicUsize::new(0))
     }
-    pub fn enter(&self, core: usize) -> Option<Permit<'_>> {
+    pub fn enter(&self, core: usize) -> Option<RendezvousPermit<'_>> {
         if core >= (usize::BITS - 1) as usize {
             return None;
         }
@@ -30,9 +30,9 @@ impl Rendezvous {
                 ((old & (CLOSED | bit)) == 0).then_some(old | bit)
             })
             .ok()?;
-        Some(Permit(&self.0, bit))
+        Some(RendezvousPermit(&self.0, bit))
     }
-    pub fn stop(&self, kick: impl FnOnce(usize)) -> Permit<'_> {
+    pub fn stop(&self, kick: impl FnOnce(usize)) -> RendezvousPermit<'_> {
         let peers = loop {
             if let Ok(bits) = self.0.fetch_update(AcqRel, Acquire, |old| {
                 (old & CLOSED == 0).then_some(old | CLOSED)
@@ -41,7 +41,7 @@ impl Rendezvous {
             }
             core::hint::spin_loop();
         };
-        let guard = Permit(&self.0, CLOSED);
+        let guard = RendezvousPermit(&self.0, CLOSED);
         if peers != 0 {
             kick(peers);
         }
@@ -57,7 +57,7 @@ mod tests {
     use super::*;
     #[test]
     fn revocation_waits_for_exit_and_excludes_new_entries() {
-        let gate = Rendezvous::new();
+        let gate = CoreRendezvous::new();
         let running = gate.enter(1).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {

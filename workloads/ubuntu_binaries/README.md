@@ -85,11 +85,11 @@ All eight runs printed 20000 and exited zero.
 | Original polling | 3,405 | 3,419 | Disabled |
 | Park immediately | 8,441 | 8,429 | 80,006 / 80,006 |
 | Spin up to 40 µs, then park | 7,529 | 7,904 | 69,704 / 74,377 |
-| Same spin, kernel checks all mailboxes before yielding | 1,269 | 1,541 | 1 / 1 |
+| Same spin, service checks all RPC endpoints before yielding | 1,269 | 1,541 | 1 / 1 |
 
 Boot order was immediate, polling, spin, spin, polling, immediate, then the
 two runs with the kernel dispatch change. The last pair parked once each.
-In the earlier dispatch loop, checking an unrelated empty mailbox could
+In the earlier dispatch loop, checking an unrelated empty RPC endpoint could
 execute PAUSE and cause a VM exit before the kernel checked the next one.
 These measurements include both ends of the RPC and scheduler time.
 

@@ -11,15 +11,15 @@ use toy_ipc::service_request_encoding;
 mod process_descriptor_tables;
 use crate::shared_memory_mappings::guest_memory_layout::stream_read_ahead;
 use process_descriptor_tables::{Backing, DescriptorTable, Standard};
-use super::{shared_memory_mappings::Link, tcp::Server};
-use crate::open_descriptions::{Fork, Slot};
-use crate::shared_memory_mappings::guest_memory_layout::local_stream::{Lane, Progress};
-use crate::shared_memory_mappings::guest_memory_layout::{self, Received, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
+use super::{shared_memory_mappings::SharedMappings, tcp::TcpServer};
+use crate::open_descriptions::{DescriptorFork, DescriptorEntry};
+use crate::shared_memory_mappings::guest_memory_layout::local_stream::{ConnectionIndex, StreamProgress};
+use crate::shared_memory_mappings::guest_memory_layout::{self, ReceiveResult, PROCESS_TABLES, SOCKET_ENDPOINTS, THREAD_SLOTS};
 use service_request_encoding::*;
 use core::sync::atomic::Ordering::Relaxed;
 
 // One listener and a bounded set of independent accepted streams. Descriptors and the bind policy
-// belong to the kernel VM; the Linux binary receives only syscall results.
+// belong to the service VM; the Linux binary receives only syscall results.
 const fn port(value: Option<&str>, default: u16) -> u16 {
     match value {
         Some(text) if !text.is_empty() => match u16::from_str_radix(text, 10) {
@@ -33,7 +33,7 @@ pub(super) const LISTEN_PORT: u16 = port(option_env!("LINUX_LISTEN_PORT"), 8080)
 pub(super) const STREAM_PEER_PORT: u16 = port(option_env!("STREAM_PEER_PORT"), LISTEN_PORT);
 const TLS_CLIENT: bool = matches!(env!("LINUX_MODE").as_bytes(), b"tls-client" | b"tls-client-wrong");
 const TLS_REQUEST: &[u8] = b"GET /transfer.bin HTTP/1.0\r\n\r\n";
-// The single kernel vCPU appends to this diagnostic buffer. Keep it off
+// The single service vCPU appends to this diagnostic buffer. Keep it off
 // its fixed stack, which also holds the live descriptor and inode tables.
 #[cfg(linux_diagnostic)]
 static STARTUP_STDERR: [core::sync::atomic::AtomicU8; 4096] =
@@ -51,11 +51,11 @@ impl SocketBuffers {
     pub const fn new() -> Self {
         Self { pending: [const { [const { core::sync::atomic::AtomicU8::new(0) }; LIMIT] }; SOCKET_ENDPOINTS], pipes: crate::event_loop_descriptors::PipeBuffers::new() }
     }
-    fn save(&self, slot: usize, bytes: &[u8]) {
-        for (cell, &byte) in self.pending[slot][..bytes.len()].iter().zip(bytes) { cell.store(byte, Relaxed); }
+    fn save(&self, endpoint_index: usize, bytes: &[u8]) {
+        for (cell, &byte) in self.pending[endpoint_index][..bytes.len()].iter().zip(bytes) { cell.store(byte, Relaxed); }
     }
-    fn restore(&self, slot: usize, bytes: &mut [u8]) {
-        for (cell, byte) in self.pending[slot][..bytes.len()].iter().zip(bytes) { *byte = cell.load(Relaxed); }
+    fn restore(&self, endpoint_index: usize, bytes: &mut [u8]) {
+        for (cell, byte) in self.pending[endpoint_index][..bytes.len()].iter().zip(bytes) { *byte = cell.load(Relaxed); }
     }
 }
 // Keep call metadata only. Arguments may point into private workload data.
@@ -70,7 +70,7 @@ enum Pending {
     Reply([u8; 8], usize),
 }
 
-pub struct Sockets<'a> {
+pub struct SocketService<'a> {
     stdin_position: usize,
     #[cfg(linux_diagnostic)]
     tls_output: (usize, bool),
@@ -87,8 +87,8 @@ pub struct Sockets<'a> {
     fifo_open: [Option<u64>; SOCKET_ENDPOINTS],
     #[cfg(linux_diagnostic)]
     last_file: [u8; 128],
-    files: crate::open_files::Files,
-    events: crate::event_loop_descriptors::Events<'a>,
+    files: crate::open_files::OpenFiles,
+    events: crate::event_loop_descriptors::EventDescriptors<'a>,
     descriptors: [DescriptorTable; PROCESS_TABLES],
     service_generation: u32,
     exited_generation: u32,
@@ -106,9 +106,9 @@ pub struct Sockets<'a> {
     listener_nonblocking: bool,
     bound_loopback: bool,
     streams: [Stream; STREAM_COUNT],
-    native_progress: [[Option<Progress>; Lane::COUNT]; 3],
+    native_progress: [[Option<StreamProgress>; ConnectionIndex::COUNT]; 3],
     dial_completion_pending: bool,
-    slot: usize,
+    endpoint_index: usize,
     waiting: [Option<Pending>; SOCKET_ENDPOINTS],
     #[cfg(test)]
     pub retries: [usize; SOCKET_ENDPOINTS],
@@ -122,24 +122,24 @@ pub struct Sockets<'a> {
 }
 // Grant order matches the region control and endpoint page arrays.
 #[derive(Clone, Copy, PartialEq)]
-enum Grant { First, Second, Loopback }
+enum Grant { First, Second, LoopbackOperation }
 
 use crate::descriptor_layout::{SEPARATE_LISTENER, INDEPENDENT_DIALS};
-const INBOUND: Grant = if SEPARATE_LISTENER { Grant::Loopback } else { Grant::First };
+const INBOUND: Grant = if SEPARATE_LISTENER { Grant::LoopbackOperation } else { Grant::First };
 
 pub(super) const SECOND_STREAM_PORT: u16 = port(option_env!("SECOND_STREAM_PORT"), STREAM_PEER_PORT);
 
 impl Grant {
     fn endpoint(self) -> Option<([u8; 4], u16)> {
         match self {
-            Self::Loopback => SEPARATE_LISTENER.then_some((crate::ethernet_ipv4_udp::LOOPBACK, LISTEN_PORT)),
+            Self::LoopbackOperation => SEPARATE_LISTENER.then_some((crate::ethernet_ipv4_udp::LOOPBACK, LISTEN_PORT)),
             Self::First => Some((crate::ethernet_ipv4_udp::STREAM_PEER?, STREAM_PEER_PORT)),
             Self::Second => Some((crate::ethernet_ipv4_udp::SECOND_STREAM_PEER?, SECOND_STREAM_PORT)),
         }
     }
 
-    fn connections(self) -> [Connection; Lane::COUNT] {
-        Lane::all().map(|lane| Connection { grant: self, lane })
+    fn connections(self) -> [Connection; ConnectionIndex::COUNT] {
+        ConnectionIndex::all().map(|connection_index| Connection { grant: self, connection_index })
     }
 
     fn set_listening(self, listening: bool) {
@@ -148,14 +148,14 @@ impl Grant {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Connection { grant: Grant, lane: Lane }
+struct Connection { grant: Grant, connection_index: ConnectionIndex }
 
 impl Connection {
-    fn stream(self) -> crate::shared_memory_mappings::guest_memory_layout::local_stream::Stream<'static> {
-        use crate::shared_memory_mappings::{guest_memory_layout::local_stream::Stream, REGIONS, STREAMS};
+    fn stream(self) -> crate::shared_memory_mappings::guest_memory_layout::local_stream::LocalStream<'static> {
+        use crate::shared_memory_mappings::{guest_memory_layout::local_stream::LocalStream, REGIONS, STREAMS};
         let grant = self.grant as usize;
         let [own, peer] = &STREAMS[grant];
-        Stream::on(own, peer, self.lane).with_control(&REGIONS[grant])
+        LocalStream::on(own, peer, self.connection_index).with_control(&REGIONS[grant])
     }
 
     fn address(self, outbound: bool, peer: bool) -> Option<[u8; SOCKADDR_BYTES]> {
@@ -164,11 +164,11 @@ impl Connection {
         let port = match (outbound, peer) {
             (true, true) => port,
             (false, false) => LISTEN_PORT,
-            _ => 49152 + self.lane.index() as u16,
+            _ => 49152 + self.connection_index.index() as u16,
         };
         address[..2].copy_from_slice(&2u16.to_ne_bytes());
         address[2..4].copy_from_slice(&port.to_be_bytes());
-        let loopback = matches!(self.grant, Grant::Loopback) || crate::ethernet_ipv4_udp::SHARED_LOOPBACK && !SEPARATE_LISTENER && matches!(self.grant, Grant::First);
+        let loopback = matches!(self.grant, Grant::LoopbackOperation) || crate::ethernet_ipv4_udp::SHARED_LOOPBACK && !SEPARATE_LISTENER && matches!(self.grant, Grant::First);
         let host = if loopback { crate::ethernet_ipv4_udp::LOOPBACK } else if peer { ip } else { crate::ethernet_ipv4_udp::ADDRESS };
         address[4..8].copy_from_slice(&host);
         Some(address)
@@ -201,12 +201,12 @@ struct Stream {
     outgoing: bool,
     client: Option<u64>,
     nonblocking: bool,
-    tcp: Server,
+    tcp: TcpServer,
 }
 impl Stream {
-    fn vacant(slot: usize) -> Self {
-        Self { fd: STREAM_FDS[slot], native: Native::Inactive, incoming: stream_read_ahead::ReadAhead::new(), outgoing: false,
-            client: None, nonblocking: false, tcp: Server::new(LISTEN_PORT) }
+    fn vacant(stream_index: usize) -> Self {
+        Self { fd: STREAM_FDS[stream_index], native: Native::Inactive, incoming: stream_read_ahead::ReadAhead::new(), outgoing: false,
+            client: None, nonblocking: false, tcp: TcpServer::new(LISTEN_PORT) }
     }
 
     // Close and deferred cleanup after exec, exit or dup2 must release
@@ -305,7 +305,7 @@ const TCP_NODELAY: u64 = 1;
 const DIAL_FD: u64 = STREAM_FDS[DIAL_SLOT];
 const SHELL_FD: u64 = CLIENT + (STREAM_COUNT - HIGH_STREAMS) as u64;
 pub(crate) const CONSOLE_ALIAS_BASE: u64 = SHELL_FD + 1;
-impl<'a> Sockets<'a> {
+impl<'a> SocketService<'a> {
     #[cfg(linux_diagnostic)]
     fn retire_writer() {
         #[cfg(not(test))]
@@ -330,8 +330,8 @@ impl<'a> Sockets<'a> {
             fifo_open: [None; SOCKET_ENDPOINTS],
             #[cfg(linux_diagnostic)]
             last_file: [0; 128],
-            files: crate::open_files::Files::with_packages(Link::packages()),
-            events: crate::event_loop_descriptors::Events::with_buffers(&buffers.pipes),
+            files: crate::open_files::OpenFiles::with_packages(SharedMappings::packages()),
+            events: crate::event_loop_descriptors::EventDescriptors::with_buffers(&buffers.pipes),
             descriptors: [DescriptorTable::INITIAL; PROCESS_TABLES],
             service_generation: 0,
             exited_generation: 0,
@@ -352,10 +352,10 @@ impl<'a> Sockets<'a> {
             },
             listener_nonblocking: false,
             bound_loopback: false,
-            native_progress: [[None; Lane::COUNT]; 3],
+            native_progress: [[None; ConnectionIndex::COUNT]; 3],
             dial_completion_pending: false,
             streams: core::array::from_fn(Stream::vacant),
-            slot: 0,
+            endpoint_index: 0,
             waiting: [None; SOCKET_ENDPOINTS],
             #[cfg(test)]
             retries: [0; SOCKET_ENDPOINTS],
@@ -391,21 +391,21 @@ impl<'a> Sockets<'a> {
             return false;
         }
         if request.starts_with(b"socket-history") {
-            let slot = usize::from(request[14]);
-            let Some(history) = SOCKET_HISTORY.get(slot) else { return false; };
-            let start = self.history_cursor[slot];
+            let endpoint_index = usize::from(request[14]);
+            let Some(history) = SOCKET_HISTORY.get(endpoint_index) else { return false; };
+            let start = self.history_cursor[endpoint_index];
             for (i, dst) in request.chunks_exact_mut(8).enumerate() {
                 dst.copy_from_slice(&history[(start + i) % history.len()].load(Relaxed).to_le_bytes());
             }
             return true;
         }
         if request.starts_with(b"endpoint-wait") {
-            let slot = usize::from(request[13]);
-            let Some(wait) = self.waiting.get(slot) else { return false; };
-            let process = usize::from(Link::socket_endpoint(slot).socket_control().file_table.load(Relaxed));
+            let endpoint_index = usize::from(request[13]);
+            let Some(wait) = self.waiting.get(endpoint_index) else { return false; };
+            let process = usize::from(SharedMappings::socket_endpoint(endpoint_index).socket_control().file_table.load(Relaxed));
             request.fill(0);
             request[32] = process as u8;
-            request[33] = self.notified[slot] as u8;
+            request[33] = self.notified[endpoint_index] as u8;
             // Preserve the first four owner bytes at 34, 37, 38 and 39.
             // The remainder fits before the epoll data at offset 64.
             for (i, d) in self.descriptors.iter().enumerate() {
@@ -471,14 +471,14 @@ impl<'a> Sockets<'a> {
     // an established TCP stream before sampling any inter-VM cursors.
     fn pending_accept(&self) -> Option<(usize, Option<Connection>)> {
         if self.listener != Listener::Listening { return None; }
-        let slot = |tcp: bool| self.streams[..DIAL_SLOT].iter().enumerate()
+        let find_stream = |tcp: bool| self.streams[..DIAL_SLOT].iter().enumerate()
             .position(|(i, s)| s.client.is_none()
                 && (if tcp { s.tcp.stream_id().is_some() } else { s.tcp.reusable() })
                 && self.stream_number_free(i));
-        if let Some(i) = slot(true) { return Some((i, None)); }
+        if let Some(i) = find_stream(true) { return Some((i, None)); }
         crate::ethernet_ipv4_udp::STREAM_PEER?;
         let link = INBOUND.connections().into_iter().find(|link| link.stream().accept_pending())?;
-        Some((slot(false)?, Some(link)))
+        Some((find_stream(false)?, Some(link)))
     }
     fn spare_dial(&self) -> Option<usize> {
         // Reserve an accept slot while listening. A provisional socket
@@ -488,7 +488,7 @@ impl<'a> Sockets<'a> {
             && self.streams[i].tcp.reusable() && self.stream_number_free(i))
     }
 
-    fn loopback_socket(&mut self, process: usize, fd: u64, operation: crate::event_loop_descriptors::Loopback) -> i64 {
+    fn loopback_socket(&mut self, process: usize, fd: u64, operation: crate::event_loop_descriptors::LoopbackOperation) -> i64 {
         // Only retire the provisional network slot once the local endpoint
         // has been installed. A failed connect leaves the descriptor open.
         let listener = fd == self.listener_fd;
@@ -515,7 +515,7 @@ impl<'a> Sockets<'a> {
         rc
     }
     fn deadline_reached(&self, deadline: u64) -> bool {
-        Link::socket_endpoint(self.slot)
+        SharedMappings::socket_endpoint(self.endpoint_index)
             .socket_control()
             .monotonic_ms
             .load(Relaxed)
@@ -526,9 +526,9 @@ impl<'a> Sockets<'a> {
         self.reply[..8].copy_from_slice(&status);
         self.call_len = 0;
         let len = 8 + copied;
-        if !Link::socket_reply(self.slot, &self.reply[..len]) {
-            self.buffers.save(self.slot, &self.reply[8..len]);
-            self.waiting[self.slot] = Some(Pending::Reply(status, len));
+        if !SharedMappings::socket_reply(self.endpoint_index, &self.reply[..len]) {
+            self.buffers.save(self.endpoint_index, &self.reply[8..len]);
+            self.waiting[self.endpoint_index] = Some(Pending::Reply(status, len));
         }
     }
     fn reject(&mut self, errno: i64) -> Option<usize> {
@@ -539,14 +539,14 @@ impl<'a> Sockets<'a> {
         if nonblocking { return self.reject(11); }
         // Preserve the exact request length. A native connect retries its
         // address, while a TCP connect waits for completion with no body.
-        self.buffers.save(self.slot, &self.call[HEADER..self.call_len]);
-        self.waiting[self.slot] = Some(Pending::Call(self.call[..HEADER].try_into().ok()?, self.call_len));
-        self.notified[self.slot] = false;
+        self.buffers.save(self.endpoint_index, &self.call[HEADER..self.call_len]);
+        self.waiting[self.endpoint_index] = Some(Pending::Call(self.call[..HEADER].try_into().ok()?, self.call_len));
+        self.notified[self.endpoint_index] = false;
         self.call_len = 0;
         None
     }
     // Only a quiescent prefork service can start a new generation. Drop the
-    // exited processes' handles while retaining this kernel's filesystem.
+    // exited processes' handles while retaining this service's filesystem.
     fn reset_service(&mut self, generation: u32) -> Option<()> {
         for process in 0..PROCESS_TABLES {
             self.events.close_all(process)?;
@@ -555,7 +555,7 @@ impl<'a> Sockets<'a> {
         self.descriptors.fill(DescriptorTable::INITIAL);
         self.listener = Listener::Closed;
         self.listener_nonblocking = false;
-        for (slot, stream) in self.streams.iter_mut().enumerate() { *stream = Stream::vacant(slot); }
+        for (stream_index, stream) in self.streams.iter_mut().enumerate() { *stream = Stream::vacant(stream_index); }
         self.waiting.fill(None);
         self.notified.fill(true);
         self.fork_generation = 0;
@@ -566,7 +566,7 @@ impl<'a> Sockets<'a> {
     }
 
     fn close_on_exec(&mut self, process: usize) -> Option<()> {
-        let packages = Link::packages().table(process)?;
+        let packages = SharedMappings::packages().table(process)?;
         self.events.close_on_exec(process)?;
         self.files.select_process(process)?;
         self.events.select_process(process)?;
@@ -579,7 +579,7 @@ impl<'a> Sockets<'a> {
     }
 
     fn inherit_process_descriptors(&mut self, parent: usize, child: usize) -> Option<()> {
-        let fork = Fork::new(parent, child)?;
+        let fork = DescriptorFork::new(parent, child)?;
         Self::release_listener(&mut self.descriptors, &mut self.listener, child);
         self.files.inherit(fork);
         self.events.inherit(fork)?;
@@ -602,7 +602,7 @@ impl<'a> Sockets<'a> {
         self.events.close_all(process)?;
         Self::release_listener(&mut self.descriptors, &mut self.listener, process);
         self.descriptors[process] = DescriptorTable::INITIAL;
-        Link::packages().table(process)?.close_all();
+        SharedMappings::packages().table(process)?.close_all();
         Some(())
     }
 
@@ -630,8 +630,8 @@ impl<'a> Sockets<'a> {
 
     fn sync_worker_descriptors(&mut self) -> Option<()> {
         for worker in 0..self.worker_generations.len() {
-            use crate::shared_memory_mappings::guest_memory_layout::{worker_mailbox, worker_table, EXEC_GENERATION};
-            let current = Link::socket_endpoint(worker_mailbox(worker)).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
+            use crate::shared_memory_mappings::guest_memory_layout::{worker_endpoint_index, worker_table, EXEC_GENERATION};
+            let current = SharedMappings::socket_endpoint(worker_endpoint_index(worker)).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
             let previous = self.worker_generations[worker];
             if current == previous { continue; }
             let table = worker_table(worker);
@@ -639,14 +639,14 @@ impl<'a> Sockets<'a> {
                 if current == 0 {
                     self.release_descriptors(table)?;
                 } else {
-                    let parent = usize::from(Link::socket_endpoint(worker_mailbox(worker)).socket_control().fork_parent_table.load(Relaxed));
+                    let parent = usize::from(SharedMappings::socket_endpoint(worker_endpoint_index(worker)).socket_control().fork_parent_table.load(Relaxed));
                     self.inherit_process_descriptors(parent, table)?;
                 }
             }
             if current & EXEC_GENERATION != 0 { self.close_on_exec(table)?; }
             self.worker_generations[worker] = current;
             if current != 0 {
-                let reply = Link::socket_endpoint(worker_mailbox(worker)).own;
+                let reply = SharedMappings::socket_endpoint(worker_endpoint_index(worker)).own;
                 reply.publish_exec_cwd(self.files.process_directory(table)?);
                 reply.inherited_pid.store(
                     current & !EXEC_GENERATION, core::sync::atomic::Ordering::Release);
@@ -658,9 +658,9 @@ impl<'a> Sockets<'a> {
 
     fn sync_subprocess_descriptors(&mut self, worker: usize) -> Option<()> {
         let child = crate::shared_memory_mappings::guest_memory_layout::SUBPROCESS_TABLE;
-        let main_generation = Link::socket_endpoint(0).socket_control().vfork_generation.load(core::sync::atomic::Ordering::Acquire);
+        let main_generation = SharedMappings::socket_endpoint(0).socket_control().vfork_generation.load(core::sync::atomic::Ordering::Acquire);
         let (parent, current) = if worker == 0 || main_generation != 0 { (0, main_generation) } else {
-            (worker, Link::socket_endpoint(worker).socket_control().vfork_generation.load(core::sync::atomic::Ordering::Acquire))
+            (worker, SharedMappings::socket_endpoint(worker).socket_control().vfork_generation.load(core::sync::atomic::Ordering::Acquire))
         };
         let parent_changed = self.subprocess_parent != parent;
         self.subprocess_parent = parent;
@@ -684,13 +684,13 @@ impl<'a> Sockets<'a> {
 
     fn sync_process_descriptors(&mut self) -> Option<()> {
         if crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS {
-            let generation = Link::socket_endpoint(0).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
+            let generation = SharedMappings::socket_endpoint(0).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
             if !crate::shared_memory_mappings::guest_memory_layout::PREFORK && generation != self.fork_generation {
                 self.close_on_exec(0)?;
                 self.fork_generation = generation;
             }
-            let table = crate::shared_memory_mappings::guest_memory_layout::exec_thread_mailbox(0);
-            let exits = Link::socket_endpoint(table).socket_control().exited_generation.load(core::sync::atomic::Ordering::Acquire);
+            let table = crate::shared_memory_mappings::guest_memory_layout::exec_thread_endpoint_index(0);
+            let exits = SharedMappings::socket_endpoint(table).socket_control().exited_generation.load(core::sync::atomic::Ordering::Acquire);
             if exits != self.manager_exec_exits {
                 self.release_descriptors(table)?;
                 self.notified.fill(true);
@@ -702,7 +702,7 @@ impl<'a> Sockets<'a> {
                 self.sync_subprocess_descriptors(0)?;
                 // After the first vfork/exec, the child can exec again without
                 // changing PID. Never copy the parent table on a replacement.
-                let replacements = Link::socket_endpoint(crate::shared_memory_mappings::guest_memory_layout::exec_thread_mailbox(0))
+                let replacements = SharedMappings::socket_endpoint(crate::shared_memory_mappings::guest_memory_layout::exec_thread_endpoint_index(0))
                     .socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
                 if self.subprocess_execs != replacements {
                     if self.subprocess_generation & crate::shared_memory_mappings::guest_memory_layout::EXEC_GENERATION != 0 {
@@ -715,10 +715,10 @@ impl<'a> Sockets<'a> {
             }
             return Some(());
         }
-        let exited = Link::socket_endpoint(0).socket_control().exited_generation.load(core::sync::atomic::Ordering::Acquire);
-        let generation = Link::socket_endpoint(0).socket_control().service_generation.load(core::sync::atomic::Ordering::Acquire);
+        let exited = SharedMappings::socket_endpoint(0).socket_control().exited_generation.load(core::sync::atomic::Ordering::Acquire);
+        let generation = SharedMappings::socket_endpoint(0).socket_control().service_generation.load(core::sync::atomic::Ordering::Acquire);
         if generation != self.service_generation { self.reset_service(generation)?; }
-        let generation = Link::socket_endpoint(0).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
+        let generation = SharedMappings::socket_endpoint(0).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
         if generation == 0 && self.fork_generation != 0 {
             let worker = THREAD_SLOTS - 1;
             self.release_descriptors(worker)?;
@@ -746,12 +746,12 @@ impl<'a> Sockets<'a> {
     }
 
     pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
-        // Private streams need no TCP timer. Sample the mailbox clocks at
+        // Private streams need no TCP timer. Sample the endpoint clocks at
         // most once per poll, only for TCP dials, writes and retries.
         let mut timestamp = None;
         let mut now = || *timestamp.get_or_insert_with(|| {
             (0..SOCKET_ENDPOINTS)
-                .map(|i| Link::socket_endpoint(i).socket_control().monotonic_ms.load(Relaxed))
+                .map(|i| SharedMappings::socket_endpoint(i).socket_control().monotonic_ms.load(Relaxed))
                 .max()
                 .unwrap_or(0)
         });
@@ -759,7 +759,7 @@ impl<'a> Sockets<'a> {
         // reader retains its reply, and a packet ends the batch immediately.
         let mut remaining = SOCKET_ENDPOINTS;
         let mut frame = self.poll_socket(out, &mut now);
-        let pool = Link::packages();
+        let pool = SharedMappings::packages();
         while frame.is_none() && remaining != 0 {
             frame = self.poll_calls(out, &mut remaining, &mut now);
             self.events.discard_rights(&mut self.files, pool.table(0)?);
@@ -778,13 +778,13 @@ impl<'a> Sockets<'a> {
         None
     }
     fn poll_socket(&mut self, out: &mut [u8], now: &mut impl FnMut() -> u64) -> Option<usize> {
-        for grant in [Grant::First, Grant::Second, Grant::Loopback] {
+        for grant in [Grant::First, Grant::Second, Grant::LoopbackOperation] {
             if grant.endpoint().is_none() { continue; }
             for link in grant.connections() {
                 let stream = link.stream();
                 stream.rearm();
                 let current = stream.progress();
-                let previous = &mut self.native_progress[grant as usize][link.lane.index()];
+                let previous = &mut self.native_progress[grant as usize][link.connection_index.index()];
                 if *previous != current {
                     *previous = current;
                     self.notified.fill(true);
@@ -812,7 +812,7 @@ impl<'a> Sockets<'a> {
                 self.notified.fill(true);
             }
         }
-        if SSH && !self.shell_io.output_closed() && Link::socket_endpoint(THREAD_SLOTS - 1).peer.writer_closed.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        if SSH && !self.shell_io.output_closed() && SharedMappings::socket_endpoint(THREAD_SLOTS - 1).peer.writer_closed.load(core::sync::atomic::Ordering::Acquire) != 0 {
             self.shell_io.half_close(true);
             self.notified.fill(true);
         }
@@ -849,51 +849,51 @@ impl<'a> Sockets<'a> {
                 return None;
             }
             *remaining -= 1;
-            self.slot = (self.slot + 1) % SOCKET_ENDPOINTS;
-            let endpoint = Link::socket_endpoint(self.slot);
-            if !synced && matches!(self.waiting[self.slot], Some(Pending::Call(..))) {
+            self.endpoint_index = (self.endpoint_index + 1) % SOCKET_ENDPOINTS;
+            let endpoint = SharedMappings::socket_endpoint(self.endpoint_index);
+            if !synced && matches!(self.waiting[self.endpoint_index], Some(Pending::Call(..))) {
                 self.sync_process_descriptors()?;
                 synced = true;
             }
-            let parked = self.waiting[self.slot];
+            let parked = self.waiting[self.endpoint_index];
             if let Some(Pending::Reply(result, len)) = parked {
                 if !endpoint.has_send_credit() { continue; }
                 self.reply[..8].copy_from_slice(&result);
-                self.buffers.restore(self.slot, &mut self.reply[8..len]);
-                if Link::socket_reply(self.slot, &self.reply[..len]) {
-                    self.waiting[self.slot] = None;
+                self.buffers.restore(self.endpoint_index, &mut self.reply[8..len]);
+                if SharedMappings::socket_reply(self.endpoint_index, &self.reply[..len]) {
+                    self.waiting[self.endpoint_index] = None;
                 }
                 continue;
             }
             if let Some(Pending::Call(header, _)) = parked {
                 let op = word(&header, 0);
                 if endpoint.call_cancelled() || (op == Some(READ) && endpoint.read_interrupted()) {
-                    self.fifo_open[self.slot] = None;
-                    self.waiting[self.slot] = None;
+                    self.fifo_open[self.endpoint_index] = None;
+                    self.waiting[self.endpoint_index] = None;
                     return self.reject(4);
                 }
                 let expired = matches!(op, Some(POLL | EPOLL_PWAIT | SELECT))
                     && word(&header, 3).is_some_and(|deadline| self.deadline_reached(deadline));
-                if self.notified[self.slot] || expired { break; }
+                if self.notified[self.endpoint_index] || expired { break; }
             } else if endpoint.unread() && endpoint.has_send_credit() {
                 break;
             }
         }
-        if let Some(Pending::Call(header, len)) = self.waiting[self.slot].take() {
+        if let Some(Pending::Call(header, len)) = self.waiting[self.endpoint_index].take() {
             #[cfg(test)]
-            { self.retries[self.slot] += 1; }
+            { self.retries[self.endpoint_index] += 1; }
             self.call[..HEADER].copy_from_slice(&header);
-            self.buffers.restore(self.slot, &mut self.call[HEADER..len]);
+            self.buffers.restore(self.endpoint_index, &mut self.call[HEADER..len]);
             self.call_len = len;
         } else {
-            let received = Link::socket_endpoint(self.slot).try_receive(&mut self.call);
+            let received = SharedMappings::socket_endpoint(self.endpoint_index).try_receive(&mut self.call);
             self.sync_process_descriptors()?;
-            let Received::Message(n) = received else { return None; };
-            if Link::socket_endpoint(self.slot).call_cancelled() {
+            let ReceiveResult::Message(n) = received else { return None; };
+            if SharedMappings::socket_endpoint(self.endpoint_index).call_cancelled() {
                 return self.reject(4);
             }
-            let wall_ms = Link::socket_endpoint(0).socket_control().realtime_ms.load(Relaxed);
-            self.files.next_request(self.slot, wall_ms);
+            let wall_ms = SharedMappings::socket_endpoint(0).socket_control().realtime_ms.load(Relaxed);
+            self.files.next_request(self.endpoint_index, wall_ms);
             self.call_len = n;
         }
         let p = &self.call[..self.call_len];
@@ -933,9 +933,9 @@ impl<'a> Sockets<'a> {
         let mut copied = 0;
         let listener_fd = self.listener_fd;
         let outbound = (self.listener == Listener::Dialing && fd == listener_fd) || (fd == self.streams[DIAL_SLOT].fd && self.streams[DIAL_SLOT].client.is_some());
-        let shell = SSH && self.slot == THREAD_SLOTS - 1;
-        let process = usize::from(Link::socket_endpoint(self.slot).socket_control().file_table.load(core::sync::atomic::Ordering::Acquire));
-        let pool = Link::packages();
+        let shell = SSH && self.endpoint_index == THREAD_SLOTS - 1;
+        let process = usize::from(SharedMappings::socket_endpoint(self.endpoint_index).socket_control().file_table.load(core::sync::atomic::Ordering::Acquire));
+        let pool = SharedMappings::packages();
         let packages = pool.table(process)?;
         self.files.select_process(process)?;
         self.events.select_process(process)?;
@@ -1014,7 +1014,7 @@ impl<'a> Sockets<'a> {
         let standard_file = matches!(standard, Some(Some(Standard { backing: Backing::File, .. })));
         // Duplicates share stream state. FD_CLOEXEC and close are descriptor-local.
         let fd = if matches!(nr, WRITE | DUP) || (nr == FCNTL && matches!(b, 3 | 4)) {
-            alias.map_or(fd, |slot| slot.description)
+            alias.map_or(fd, |alias_entry| alias_entry.description)
         } else { fd };
         let inetd_fd = SSH && !shell && matches!(fd, 0 | 1)
             && matches!(self.descriptors[process].stdio[fd as usize], Some(Standard { backing: Backing::Console, .. }));
@@ -1038,7 +1038,7 @@ impl<'a> Sockets<'a> {
         let redirected_file = (3..crate::open_files::FILE_FD).contains(&fd) && self.files.status_flags(fd).is_some();
         let file_fd = redirected_file || fd >= crate::open_files::FILE_FD && fd != listener_fd && index == usize::MAX;
         let dial = if extra { index } else { DIAL_SLOT };
-        // The shell's mailbox is chosen by its own VMCS group. It cannot use
+        // The shell's endpoint is chosen by its own VMCS group. It cannot use
         // the SSH server's sockets, files, handles or control descriptors.
 
         use crate::event_loop_descriptors::EventKind;
@@ -1074,13 +1074,13 @@ impl<'a> Sockets<'a> {
             FACCESSAT2 if b & !0x200 != 0 => -38,
             _ if too_long => -36,
             MKNODAT => self.files.make_fifo(fd, body, c as u32),
-            OPENAT if self.fifo_open[self.slot].is_some() => {
-                let handle = self.fifo_open[self.slot]?;
+            OPENAT if self.fifo_open[self.endpoint_index].is_some() => {
+                let handle = self.fifo_open[self.endpoint_index]?;
                 if !self.files.blocking_fifo(handle) {
-                    self.fifo_open[self.slot] = None;
+                    self.fifo_open[self.endpoint_index] = None;
                     -9
                 } else if self.files.fifo_open_ready(handle) {
-                    self.fifo_open[self.slot] = None;
+                    self.fifo_open[self.endpoint_index] = None;
                     handle as i64
                 } else { return self.wait_or_again(false); }
             }
@@ -1135,7 +1135,7 @@ impl<'a> Sockets<'a> {
             NEWFSTATAT if fd as i32 == -100 && matches!(c, 0 | 0x100) && self.events.unix_mode(body).is_some() => {
                 let (index, mode) = self.events.unix_mode(body)?;
                 copied = STAT_BYTES;
-                crate::open_files::Files::owned_stat(&mut self.reply[8..8+copied], 0x800 + index as u64, 0o140000 | mode, 0)
+                crate::open_files::OpenFiles::owned_stat(&mut self.reply[8..8+copied], 0x800 + index as u64, 0o140000 | mode, 0)
             }
             CHOWN => self.files.chown_directory(body, b as u32, c as u32),
             CHMOD => self.files.chmod_path(body, b as u32)
@@ -1159,13 +1159,13 @@ impl<'a> Sockets<'a> {
                 && self.events.kind(b) == EventKind::Other && self.files.status_flags(fd).is_some() =>
             {
                 let result = self.files.redirect_low(fd, b, c != 0)?;
-                if let Some(slot) = self.descriptors[process].alias_slot(b) { *slot = None; }
+                if let Some(alias_entry) = self.descriptors[process].alias_slot(b) { *alias_entry = None; }
                 result
             }
             DUP2 => 'duplicate: {
                 let pipe = !shell && pipe_inode.is_some();
                 // The stream pool is shared, but replacement affects only the
-                // caller's descriptor. Poll releases the lane after its last owner.
+                // caller's descriptor. Poll releases the connection after its last owner.
                 let unix = !shell && is_local && self.events.private_port(fd).is_none()
                     && (b < 3 || b == LISTENER || STREAM_FDS.contains(&b));
                 let worker = (0..crate::shared_memory_mappings::guest_memory_layout::BANK_WORKERS)
@@ -1191,7 +1191,7 @@ impl<'a> Sockets<'a> {
                     self.files.redirect_low(fd, b, false)?;
                     flags |= u64::from(self.files.status_flags(b)?) & !SOCK_CLOEXEC;
                     Backing::File
-                } else if b < 3 && alias.is_some_and(|slot| slot.description == b) {
+                } else if b < 3 && alias.is_some_and(|alias_entry| alias_entry.description == b) {
                     Backing::Console
                 } else { break 'duplicate -9; };
                 self.descriptors[process].replace_standard(b, Some(Standard { backing, flags }),
@@ -1491,9 +1491,9 @@ impl<'a> Sockets<'a> {
                 let direct = route.is_some();
                 if !direct {
                     if crate::event_loop_descriptors::PRIVATE_INET && ip == crate::ethernet_ipv4_udp::LOOPBACK && port != LISTEN_PORT {
-                        break 'connect self.loopback_socket(process, fd, crate::event_loop_descriptors::Loopback::Connect(port));
+                        break 'connect self.loopback_socket(process, fd, crate::event_loop_descriptors::LoopbackOperation::Connect(port));
                     }
-                    if Server::local_address(ip) {
+                    if TcpServer::local_address(ip) {
                         if self.listener != Listener::Listening || port != LISTEN_PORT {
                             break 'connect -111;
                         }
@@ -1509,8 +1509,8 @@ impl<'a> Sockets<'a> {
                 } else { dial };
                 if let Some(grant) = route {
                     use crate::shared_memory_mappings::guest_memory_layout::local_stream::ConnectError;
-                    // A closing lane may stay busy until its server consumes EOF.
-                    // Try every unreserved lane before waiting for that handoff.
+                    // A closing connection may stay busy until its server consumes EOF.
+                    // Try every unreserved connection before waiting for that handoff.
                     let mut closing = None;
                     let connected = grant.connections().into_iter().find(|link| {
                         if self.streams.iter().any(|s| matches!(s.native,
@@ -1630,13 +1630,13 @@ impl<'a> Sockets<'a> {
             FCNTL if matches!(b, 0 | 1030) && self.files.status_flags(fd).is_some() =>
                 self.files.duplicate(fd, c, b == 1030),
             DUP if self.files.status_flags(fd).is_some() => self.files.duplicate(fd, 0, false),
-            DUP | FCNTL if (!SSH || fd == 2) && !crate::shared_memory_mappings::guest_memory_layout::SQL_RECOVERY_TEST
+            DUP | FCNTL if (!SSH || fd == 2) && !crate::shared_memory_mappings::guest_memory_layout::FILE_RECOVERY_TEST
                 && (matches!(fd, 1 | 2) || (fd == 0 && !TLS_CLIENT && packages.lookup(fd).is_none() && pipe_inode.is_none() && self.files.status_flags(fd).is_none()))
                 && (nr == DUP || matches!(b, 0 | 1030)) => {
                 let minimum = if nr == DUP { 0 } else { c };
                 if minimum >= crate::event_loop_descriptors::FD_LIMIT { -22 }
                 else if let Some(target) = self.descriptors[process].free_alias(minimum, &self.events, &self.files) {
-                    *self.descriptors[process].alias_slot(target)? = Some(Slot { description: fd, cloexec: nr == FCNTL && b == 1030 });
+                    *self.descriptors[process].alias_slot(target)? = Some(DescriptorEntry { description: fd, cloexec: nr == FCNTL && b == 1030 });
                     target as i64
                 } else { -24 }
             }
@@ -1723,11 +1723,11 @@ impl<'a> Sockets<'a> {
                 let mut lock = <[u8; FLOCK_BYTES]>::try_from(body).ok()?;
                 let ret = self.files.record_lock(fd, b == 5, &mut lock);
                 #[cfg(linux_diagnostic)]
-                if crate::shared_memory_mappings::guest_memory_layout::SQL_CONTENTION && self.slot == 2 && b == 6 && ret == -11 &&
+                if crate::shared_memory_mappings::guest_memory_layout::FILE_LOCK_CONTENTION_TEST && self.endpoint_index == 2 && b == 6 && ret == -11 &&
                     self.writer_holds_lock {
                     self.files.select_process(3)?;
                     self.files.drop_process_files();
-                    self.files.select_process(self.slot)?;
+                    self.files.select_process(self.endpoint_index)?;
                     self.writer_holds_lock = false;
                     Self::retire_writer();
                 }
@@ -1810,8 +1810,8 @@ impl<'a> Sockets<'a> {
             FCHOWN => self.files.fchown(fd, b as u32, c as u32),
             FCHMOD => self.files.fchmod(fd, b as u32),
             FALLOCATE => self.files.allocate(fd, b as i64, c as i64),
-            MAP_TMPFS if body.is_empty() => self.files.map_file(self.slot, fd, b as usize, c, |page| {
-                Link::socket_endpoint(page % SOCKET_ENDPOINTS).socket_control()
+            MAP_TMPFS if body.is_empty() => self.files.map_file(self.endpoint_index, fd, b as usize, c, |page| {
+                SharedMappings::socket_endpoint(page % SOCKET_ENDPOINTS).socket_control()
                     .mapped_files[page / SOCKET_ENDPOINTS].load(core::sync::atomic::Ordering::Acquire) != 0
             }),
             FTRUNCATE => self.files.truncate(fd, b),
@@ -1821,10 +1821,10 @@ impl<'a> Sockets<'a> {
             UNLINKAT if c == 0x200 => {
                 let result = self.files.remove_directory(body, &self.events);
                 if result == 0 {
-                    use crate::shared_memory_mappings::guest_memory_layout::{worker_mailbox, worker_table};
+                    use crate::shared_memory_mappings::guest_memory_layout::{worker_endpoint_index, worker_table};
                     for worker in 0..self.worker_generations.len() {
                         if self.files.process_directory(worker_table(worker)).is_none() {
-                            Link::socket_endpoint(worker_mailbox(worker)).own.publish_exec_cwd(b"");
+                            SharedMappings::socket_endpoint(worker_endpoint_index(worker)).own.publish_exec_cwd(b"");
                         }
                     }
                 }
@@ -1841,9 +1841,9 @@ impl<'a> Sockets<'a> {
                 let result = if nr == CHDIR { self.files.change_directory(body) }
                     else { self.files.change_directory_fd(fd) };
                 if result == 0 {
-                    use crate::shared_memory_mappings::guest_memory_layout::{worker_mailbox, worker_table};
+                    use crate::shared_memory_mappings::guest_memory_layout::{worker_endpoint_index, worker_table};
                     if let Some(worker) = (0..self.worker_generations.len()).find(|&w| worker_table(w) == process) {
-                        Link::socket_endpoint(worker_mailbox(worker)).own.publish_exec_cwd(self.files.directory());
+                        SharedMappings::socket_endpoint(worker_endpoint_index(worker)).own.publish_exec_cwd(self.files.directory());
                     }
                 }
                 result
@@ -1861,7 +1861,7 @@ impl<'a> Sockets<'a> {
             },
             PWRITE if c == body.len() as u64 => {
                 #[cfg(linux_diagnostic)]
-                let interrupt = crate::shared_memory_mappings::guest_memory_layout::SQL_RECOVERY_TEST && self.slot == 3
+                let interrupt = crate::shared_memory_mappings::guest_memory_layout::FILE_RECOVERY_TEST && self.endpoint_index == 3
                     && self.files.journaled_overwrite(fd, b, body);
                 let result = self.files.pwrite(fd, b, body);
                 #[cfg(linux_diagnostic)]
@@ -1888,7 +1888,7 @@ impl<'a> Sockets<'a> {
                     if suffix == b"exe" {
                         use core::sync::atomic::Ordering::Acquire;
                         let worker = Self::exec_worker(&self.worker_generations, table)?;
-                        let page = Link::socket_endpoint(guest_memory_layout::worker_mailbox(worker)).socket_control();
+                        let page = SharedMappings::socket_endpoint(guest_memory_layout::worker_endpoint_index(worker)).socket_control();
                         let program = page.worker_program.load(Acquire);
                         if page.fork_generation.load(Acquire) != self.worker_generations[worker] { return None; }
                         return Some((self.files.program_path(program)?, false));
@@ -1931,11 +1931,11 @@ impl<'a> Sockets<'a> {
                 }
             }
             #[cfg(linux_diagnostic)]
-            OPENAT | NEWFSTATAT if crate::shared_memory_mappings::guest_memory_layout::SQL_CONTENTION && self.slot == 3 && body == b"/hold" => {
+            OPENAT | NEWFSTATAT if crate::shared_memory_mappings::guest_memory_layout::FILE_LOCK_CONTENTION_TEST && self.endpoint_index == 3 && body == b"/hold" => {
                 // Withhold this reply so the writer stays alive holding its transaction.
                 self.writer_holds_lock = true;
                 #[cfg(not(test))]
-                Link::signal(crate::shared_memory_mappings::guest_memory_layout::CONTENTION_READER_SIGNAL);
+                SharedMappings::signal(crate::shared_memory_mappings::guest_memory_layout::CONTENTION_READER_SIGNAL);
                 self.call_len = 0;
                 return None;
             }
@@ -1980,31 +1980,31 @@ impl<'a> Sockets<'a> {
                 let ret = match packages.lookup(fd) {
                     None if target.is_some() && !native && !event && self.files.descriptor_flag(fd).is_none() => -2,
                     _ if target.is_some() && nofollow =>
-                        crate::open_files::Files::write_stat(out, 5, 0x10000 + fd, 0o120700, 0),
+                        crate::open_files::OpenFiles::write_stat(out, 5, 0x10000 + fd, 0o120700, 0),
                     // A task directory has one subdirectory per live thread.
                     _ if matches!(body, b"/proc/self/task" | b"/proc/self/task/") && matches!(c, 0 | 0x100) => {
-                        let status = crate::open_files::Files::write_stat(out, 5, pid as u64, 0o40555, 0);
+                        let status = crate::open_files::OpenFiles::write_stat(out, 5, pid as u64, 0o40555, 0);
                         out[16..24].copy_from_slice(&(2 + u64::from(b as u32)).to_ne_bytes());
                         status
                     }
                     Some((index, _)) if body.is_empty() && c == 0x1000 => {
-                        if index >= guest_memory_layout::CMDLINE_BASE { crate::open_files::Files::process_maps_stat(out) }
+                        if index >= guest_memory_layout::CMDLINE_BASE { crate::open_files::OpenFiles::process_maps_stat(out) }
                         else { self.files.package_stat(index as u64, out) }
                     }
                     Some(_) => -22,
                     None if target.is_some() && event => match self.events.kind(fd) {
-                        EventKind::Pipe(inode) => crate::open_files::Files::pipe_stat(inode, out),
-                        EventKind::Local => crate::open_files::Files::write_stat(out, 5, fd, 0o140600, 0),
-                        EventKind::Other => crate::open_files::Files::write_stat(out, 5, fd, 0o600, 0),
+                        EventKind::Pipe(inode) => crate::open_files::OpenFiles::pipe_stat(inode, out),
+                        EventKind::Local => crate::open_files::OpenFiles::write_stat(out, 5, fd, 0o140600, 0),
+                        EventKind::Other => crate::open_files::OpenFiles::write_stat(out, 5, fd, 0o600, 0),
                     },
                     None if target.is_some() && native && fd >= 3 => {
                         let socket = fd == listener_fd || table.stream(&self.streams, fd).is_some();
-                        crate::open_files::Files::write_stat(out, 5, fd, if socket { 0o140600 } else { 0o10600 }, 0)
+                        crate::open_files::OpenFiles::write_stat(out, 5, fd, if socket { 0o140600 } else { 0o10600 }, 0)
                     }
                     None if body.is_empty() && c == 0x1000 && ((crate::event_loop_descriptors::BASE..crate::event_loop_descriptors::FD_LIMIT).contains(&fd) || pipe_inode.is_some()) =>
-                        pipe_inode.map_or(-9, |inode| crate::open_files::Files::pipe_stat(inode, out)),
+                        pipe_inode.map_or(-9, |inode| crate::open_files::OpenFiles::pipe_stat(inode, out)),
                     None if pipe.is_some() && c == 0 =>
-                        crate::open_files::Files::pipe_stat(self.events.pipe_inode(pipe?)?, out),
+                        crate::open_files::OpenFiles::pipe_stat(self.events.pipe_inode(pipe?)?, out),
                     None => self.files.stat(fd, body, c, out),
                 };
                 if ret == 0 {
@@ -2073,22 +2073,22 @@ impl<'a> Sockets<'a> {
             }
             SOCKET if matches!(self.listener, Listener::Listening | Listener::Dialing)
                 || (crate::ethernet_ipv4_udp::LOOPBACK_CLIENT && self.listener == Listener::Created) => {
-                let slot = if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() {
+                let stream_index = if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() {
                     self.stream_number_free(DIAL_SLOT).then_some(DIAL_SLOT)
                 } else if crate::event_loop_descriptors::PRIVATE_INET || crate::ethernet_ipv4_udp::LOOPBACK_CLIENT
                     || crate::ethernet_ipv4_udp::SECOND_STREAM_PEER.is_some() {
                     self.spare_dial()
                 } else { None };
-                if let Some(slot) = slot {
-                    let number = STREAM_FDS[slot];
-                    if slot != DIAL_SLOT { self.events.forget(number); }
-                    let stream = &mut self.streams[slot];
+                if let Some(stream_index) = stream_index {
+                    let number = STREAM_FDS[stream_index];
+                    if stream_index != DIAL_SLOT { self.events.forget(number); }
+                    let stream = &mut self.streams[stream_index];
                     stream.fd = number;
-                    stream.outgoing = slot != DIAL_SLOT;
-                    if slot == DIAL_SLOT { stream.tcp = Server::new(0); }
+                    stream.outgoing = stream_index != DIAL_SLOT;
+                    if stream_index == DIAL_SLOT { stream.tcp = TcpServer::new(0); }
                     stream.client = Some(0);
                     stream.nonblocking = b & SOCK_NONBLOCK != 0;
-                    self.descriptors[process].streams[slot] = Some(b & SOCK_CLOEXEC != 0);
+                    self.descriptors[process].streams[stream_index] = Some(b & SOCK_CLOEXEC != 0);
                     number as i64
                 } else { -24 }
             }
@@ -2113,7 +2113,7 @@ impl<'a> Sockets<'a> {
                 && body[..2] == [2, 0] && body[4..8] == crate::ethernet_ipv4_udp::LOOPBACK
                 && body[2..4] != LISTEN_PORT.to_be_bytes() => {
                 let port = u16::from_be_bytes([body[2], body[3]]);
-                self.loopback_socket(process, fd, crate::event_loop_descriptors::Loopback::Bind(port))
+                self.loopback_socket(process, fd, crate::event_loop_descriptors::LoopbackOperation::Bind(port))
             }
             BIND | LISTEN | ACCEPT if fd != listener_fd || self.listener == Listener::Closed => -9,
             BIND if self.listener != Listener::Created || c != 16 || body.len() != 16 => -22,
@@ -2136,7 +2136,7 @@ impl<'a> Sockets<'a> {
                 if crate::ethernet_ipv4_udp::STREAM_PEER.is_some() && !crate::ethernet_ipv4_udp::LOOPBACK_CLIENT { INBOUND.set_listening(true); }
                 #[cfg(not(test))]
                 if first && process == 0 && crate::shared_memory_mappings::guest_memory_layout::EXEC_AFTER_LISTEN {
-                    Link::signal(crate::shared_memory_mappings::guest_memory_layout::LISTENER_READY_SIGNAL);
+                    SharedMappings::signal(crate::shared_memory_mappings::guest_memory_layout::LISTENER_READY_SIGNAL);
                 }
                 0
             }
@@ -2307,8 +2307,8 @@ impl<'a> Sockets<'a> {
                 .iter().position(|&call| call == nr);
             if let Some(i) = index { self.trace[i] = (self.trace[i].0.saturating_add(1), fd as u32, result); }
             if index.is_some() || matches!(nr, PIPE2 | DUP2 | FCNTL | FCHOWN | MKNODAT | UNLINKAT) {
-                let history = &SOCKET_HISTORY[self.slot];
-                let cursor = &mut self.history_cursor[self.slot];
+                let history = &SOCKET_HISTORY[self.endpoint_index];
+                let cursor = &mut self.history_cursor[self.endpoint_index];
                 let entry = (1 << 63) | (nr << 48) | ((fd & 0xffff) << 32) | u64::from(result as u32);
                 history[*cursor].store(entry, Relaxed);
                 *cursor = (*cursor + 1) % history.len();
@@ -2327,7 +2327,7 @@ impl<'a> Sockets<'a> {
         if nr == OPENAT && result >= 0 && self.files.blocking_fifo(result as u64) {
             self.notified.fill(true);
             if !self.files.fifo_open_ready(result as u64) {
-                self.fifo_open[self.slot] = Some(result as u64);
+                self.fifo_open[self.endpoint_index] = Some(result as u64);
                 return self.wait_or_again(false);
             }
         }
@@ -2354,18 +2354,18 @@ impl<'a> Sockets<'a> {
                 self.events.forget(fd);
             }
             // A later open may reuse the same number before this waiter runs.
-            for (slot, header) in self.waiting.iter_mut().enumerate() {
+            for (endpoint_index, header) in self.waiting.iter_mut().enumerate() {
                 let Some(Pending::Call(header, _)) = header else { continue };
-                let caller = Link::socket_endpoint(slot).socket_control().file_table.load(core::sync::atomic::Ordering::Acquire);
+                let caller = SharedMappings::socket_endpoint(endpoint_index).socket_control().file_table.load(core::sync::atomic::Ordering::Acquire);
                 // Image files and directories have no shared readiness or locks.
                 // A pipe, stream or lock release can unblock a different table.
                 if usize::from(caller) != process {
-                    if !local_close { self.notified[slot] = true; }
+                    if !local_close { self.notified[endpoint_index] = true; }
                     continue;
                 }
-                self.notified[slot] = true;
-                if self.fifo_open[slot] == Some(fd) {
-                    self.fifo_open[slot] = Some(u64::MAX);
+                self.notified[endpoint_index] = true;
+                if self.fifo_open[endpoint_index] == Some(fd) {
+                    self.fifo_open[endpoint_index] = Some(u64::MAX);
                 }
                 if word(header, 1) == Some(fd) {
                     header[8..16].copy_from_slice(&u64::from(i32::MAX as u32).to_le_bytes());

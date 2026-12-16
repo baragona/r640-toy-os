@@ -187,9 +187,9 @@ Writes by the child before exec are invisible to the parent.
 
 Set `LINUX_EXEC_THREADS` to reserve pthread contexts for the prefork exec
 child. They take turns on its scheduling grant. Each has its own
-VMCS, trap stack and socket request mailbox. The two-thread build lends mailbox 1 to the
+VMCS, trap stack and socket request RPC endpoint. The two-thread build lends RPC endpoint 1 to the
 second pthread, leaving one for the original Linux process. Builds with three
-or more contexts allocate additional mailboxes. The default exec child has
+or more contexts allocate additional RPC endpoints. The default exec child has
 one thread.
 
 With a six-thread watchdog and the 128 MiB prefork image, set
@@ -245,12 +245,12 @@ In the prefork profile, `LINUX_THREAD_POOL` sets the shared helper budget.
 The core and exec thread counts accept integer budgets instead of presets.
 A worker may lease available helpers up to its process limit. The current
 per-process ceiling is 61 contexts including the leader, subject to the
-image's mailbox and stack layout. `LINUX_WORKER_VCPUS` controls how many
+image's RPC endpoint and stack layout. `LINUX_WORKER_VCPUS` controls how many
 of those threads can run simultaneously (one or two).
 
 Private container images allocate `PRIMARY_FORK_THREADS` helpers separately
 from the primary process and its exec slot. The shared pool can span
-multiple 64-bit words across workers. Each helper needs a mailbox
+multiple 64-bit words across workers. Each helper needs an RPC endpoint
 and a saved CPU context. The service maps request pages read-only and
 reply pages read-write in its own 2–4 MiB window. Each private stream
 connection reserves two of the window’s 512 pages and each service pair

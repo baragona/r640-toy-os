@@ -94,17 +94,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sparse_mailboxes_keep_dense_context_indices() {
+    fn sparse_endpoint_bank_keep_dense_context_indices() {
         let pool = ThreadPool::mapped(&[2, 75, 190]);
         let leases: Vec<_> = (0..3).map(|_| pool.acquire().unwrap()).collect();
         assert_eq!((leases[1].ordinal(), leases[1].index()), (1, 75));
         for lease in leases { lease.defer(); }
-        pool.reclaim(|slot| slot == 190);
+        pool.reclaim(|endpoint_index| endpoint_index == 190);
         assert_eq!(pool.acquire().unwrap().ordinal(), 2);
     }
 
     #[test]
-    fn mailbox_numbers_are_independent_of_pool_bits() {
+    fn endpoint_index_numbers_are_independent_of_pool_bits() {
         let pool = ThreadPool::range(100, WORDS * BITS);
         let mut leases: Vec<_> = (0..WORDS * BITS).map(|_| pool.acquire().unwrap()).collect();
         assert_eq!(leases[0].index(), 100);
@@ -112,7 +112,7 @@ mod tests {
         leases.swap_remove(63).defer();
         if WORDS > 1 { leases.swap_remove(63).defer(); }
         assert!(pool.acquire().is_none());
-        pool.reclaim(|slot| slot == 163);
+        pool.reclaim(|endpoint_index| endpoint_index == 163);
         let recovered = pool.acquire().unwrap();
         assert_eq!(recovered.index(), 163);
         assert!(pool.acquire().is_none());
@@ -128,7 +128,7 @@ mod tests {
         pool.acquire().unwrap().defer();
         pool.reclaim(|_| false);
         assert!(pool.acquire().is_none());
-        pool.reclaim(|slot| slot == 7);
+        pool.reclaim(|endpoint_index| endpoint_index == 7);
         let lease = pool.acquire().unwrap();
         assert_eq!(lease.index(), 7);
         assert!(pool.acquire().is_none());

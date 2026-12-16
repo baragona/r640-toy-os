@@ -29,9 +29,9 @@ pub const RESUME: u32 = 0x4000_7f00;
 pub const CREATE_VCPU: u32 = 0x4000_8000;
 pub const EXIT_STATUS: u32 = 0x4000_8100;
 pub const BIND_REPLY: u32 = 0x4000_8500;
-// ECX selects the logical mailbox. EAX is its handle, EBX the bound reply
+// ECX selects the logical endpoint. EAX is its handle, EBX the bound reply
 // handle. A missing right is reported as u32::MAX.
-pub const FIND_MAILBOX: u32 = 0x4000_8e00;
+pub const FIND_RPC_ENDPOINT: u32 = 0x4000_8e00;
 pub const UNBIND_REPLY: u32 = 0x4000_8600;
 pub const CREATE_VM: u32 = 0x4000_8700;
 pub const ASSIGN_DEVICE: u32 = 0x4000_8800;
@@ -69,7 +69,7 @@ pub const CONTAINER_EXEC_STATUS: u32 = 0x4300_0000;
 pub const EXEC_RUNNING: u32 = 256;
 pub const EXEC_FAULTED: u32 = 257;
 
-// Bind a dedicated kernel-service namespace before provisioning its first vCPU.
+// Bind a dedicated service namespace before provisioning its first vCPU.
 pub const ATTACH_SERVICE_VM: u32 = 0x4400_0000;
 // Repeat while the return value counts live vCPUs. Zero completes teardown:
 // revoke capabilities and storage, release threads, scrub RAM and return

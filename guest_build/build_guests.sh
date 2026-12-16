@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Guest build script: validates deployment options, then builds the corresponding Cargo binary for each role
-# (app, kernel, driver, web, manager and optional peer kernels) into ELF images under the output directory.
+# (app, service, driver, web, manager and optional peer services) into ELF images under the output directory.
 set -eu
 out=$1
 unset LOOPBACK_CLIENT
@@ -30,22 +30,22 @@ elif [ "${WORKLOAD_NETWORK:-}" = private ]; then
     fi
 fi
 mkdir -p "$out"
-rustc --edition=2021 guest_build/print_guest_memory_layout.rs -o "$out/mailbox-layout"
-layout=$("$out/mailbox-layout")
+rustc --edition=2021 guest_build/print_guest_memory_layout.rs -o "$out/guest-memory-layout"
+layout=$("$out/guest-memory-layout")
 read -r ipc_base endpoints report_base large_stack library_base dma_base index_base service_stack <<EOF
 $layout
 EOF
-rm "$out/mailbox-layout"
+rm "$out/guest-memory-layout"
 empty_service_image() {
-    : > "$out/$1-kernel.elf"
+    : > "$out/$1-service.elf"
     cat > "$out/$1-process.rs" <<'EMPTY_IMAGE'
 pub const FILES: &[(&str, &[u8])] = &[];
 pub const EXECUTABLE_PATH: &[u8] = &[];
 pub const LAUNCH_PACKET: &[u8] = &[];
 EMPTY_IMAGE
 }
-images="app kernel driver web manager"
-if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-kernel"; fi
+images="app service driver web manager"
+if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-service"; fi
 if [ -n "${SECOND_STREAM_IMAGE_FILES:-}${SECOND_STREAM_IPV4:-}${SECOND_STREAM_PORT:-}" ]; then
     test "${PRIVATE_STREAM:-0}" = 1 && test -n "${PEER_IMAGE_FILES:-}" && test -s "${SECOND_STREAM_IMAGE_FILES:-}" || exit 1
     test -s "${SECOND_STREAM_PROGRAM:-}" && test -n "${SECOND_STREAM_PORT:-}" || exit 1
@@ -60,7 +60,7 @@ if len(hosts) != 3 or len({ip >> 8 for ip in hosts}) != 1 or any(ip & 255 in (0,
     sys.exit("private streams need three distinct host addresses in the same /24")
 PYNET
     fi
-    images="$images second-kernel"
+    images="$images second-service"
     cp "$SECOND_STREAM_IMAGE_FILES" "$out/second-process.rs"
 else
     empty_service_image second
@@ -69,7 +69,7 @@ if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
     test "${SHARED_LOOPBACK:-0}" = 1 && test -s "${SECOND_STREAM_IMAGE_FILES:-}" &&
         test "${PRIVATE_PAIR_COPY:-0}" = 0 && test "${CONTAINER_EXEC_AFTER_LISTEN:-0}" = 0 &&
         test -s "${LOOPBACK_PROGRAM:-}" || exit 1
-    images="$images loopback-kernel"
+    images="$images loopback-service"
     cp "$LOOPBACK_IMAGE_FILES" "$out/loopback-process.rs"
 else
     empty_service_image loopback
@@ -79,10 +79,10 @@ fi
 {
     echo '['
     if [ -n "${SECOND_STREAM_IMAGE_FILES:-}" ]; then
-        echo 'ProcessImage::new(0, second_image::FILES, second_image::EXECUTABLES, Some((second_image::LAUNCH_PACKET, second_image::EXECUTABLE_PATH)), include_bytes!(concat!(env!("GUEST_DIR"), "/second-kernel.elf"))),'
+        echo 'ProcessImage::new(0, upstream_image::FILES, upstream_image::EXECUTABLES, Some((upstream_image::LAUNCH_PACKET, upstream_image::EXECUTABLE_PATH)), include_bytes!(concat!(env!("GUEST_DIR"), "/second-service.elf"))),'
     fi
     if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
-        echo 'ProcessImage::new(1, loopback_image::FILES, loopback_image::EXECUTABLES, Some((loopback_image::LAUNCH_PACKET, loopback_image::EXECUTABLE_PATH)), include_bytes!(concat!(env!("GUEST_DIR"), "/loopback-kernel.elf"))),'
+        echo 'ProcessImage::new(1, loopback_image::FILES, loopback_image::EXECUTABLES, Some((loopback_image::LAUNCH_PACKET, loopback_image::EXECUTABLE_PATH)), include_bytes!(concat!(env!("GUEST_DIR"), "/loopback-service.elf"))),'
     elif [ "${PRIVATE_PAIR_COPY:-0}" = 1 ]; then
         echo 'ProcessImage::new(1, guest_memory::workload::FILES, &[], None, IMAGES[1]),'
     fi
@@ -99,7 +99,7 @@ for image in $images; do (
     unset CONTAINER_TMPFS_PATH CONTAINER_TMPFS_MIB CONTAINER_RUNTIME_DIR CONTAINER_TMPFS_SLOTS CONTAINER_TMPFS_DIRS CONTAINER_TMPFS_PATH_BYTES
     mount=
     mib=
-    if [ "$image" = kernel ]; then
+    if [ "$image" = service ]; then
         mount=${WORKLOAD_TMPFS_PATH:-}
         mib=${WORKLOAD_TMPFS_MIB:-}
         if [ -n "$mount" ]; then
@@ -112,9 +112,9 @@ for image in $images; do (
     executable=$LINUX_EXECUTABLE
     if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
         case "$image" in
-            kernel) export CONTAINER_EXEC_AFTER_LISTEN=1 ;;
-            peer-kernel|second-kernel) unset SHARED_LOOPBACK ;;
-            loopback-kernel)
+            service) export CONTAINER_EXEC_AFTER_LISTEN=1 ;;
+            peer-service|second-service) unset SHARED_LOOPBACK ;;
+            loopback-service)
                 PEER_IMAGE_FILES=$LOOPBACK_IMAGE_FILES
                 PEER_PROGRAM=$LOOPBACK_PROGRAM
                 PEER_LISTEN_PORT=$primary_port
@@ -123,14 +123,14 @@ for image in $images; do (
                 unset PEER_RUNTIME_DIR CONTAINER_WAIT_FOR_PEER ;;
         esac
     fi
-    if [ "$image" = second-kernel ]; then
+    if [ "$image" = second-service ]; then
         PEER_IMAGE_FILES=$SECOND_STREAM_IMAGE_FILES
         PEER_PROGRAM=$SECOND_STREAM_PROGRAM
         PEER_IPV4=$SECOND_STREAM_IPV4
         PEER_LISTEN_PORT=$SECOND_STREAM_PORT
         unset PEER_RUNTIME_DIR PEER_TMPFS_PATH PEER_TMPFS_MIB CONTAINER_WAIT_FOR_PEER
     fi
-    if [ "$image" = peer-kernel ] || [ "$image" = second-kernel ] || [ "$image" = loopback-kernel ]; then
+    if [ "$image" = peer-service ] || [ "$image" = second-service ] || [ "$image" = loopback-service ]; then
         test "$LINUX_MODE" = container
         export LINUX_LISTEN_PORT=${PEER_LISTEN_PORT:-$primary_port}
         unset SECOND_STREAM_IPV4 SECOND_STREAM_PORT
@@ -162,13 +162,13 @@ PYNET
         fi
         mount=${PEER_TMPFS_PATH:-}
         mib=${PEER_TMPFS_MIB:-}
-        role=kernel
+        role=service
         files=$PEER_IMAGE_FILES
         executable=${PEER_PROGRAM##*/}
     fi
     storage_bytes=0
     stack_bytes=0
-    if [ "$role" = kernel ]; then stack_bytes=$service_stack; fi
+    if [ "$role" = service ]; then stack_bytes=$service_stack; fi
     if [ -n "$mib" ]; then
         test -n "$mount"
         case "$mib" in 0*|*[!0-9]*) exit 1 ;; esac
@@ -189,15 +189,15 @@ if (len(path) > 112 or components[0] or any(c in (b"", b".", b"..") for c in com
 PYMOUNT
         export CONTAINER_TMPFS_PATH=$mount
         case "$image" in
-            kernel) export CONTAINER_TMPFS_SLOTS=${WORKLOAD_TMPFS_SLOTS:-} ;;
-            peer-kernel) export CONTAINER_TMPFS_SLOTS=${PEER_TMPFS_SLOTS:-} ;;
-            loopback-kernel) export CONTAINER_TMPFS_SLOTS=${LOOPBACK_TMPFS_SLOTS:-} ;;
+            service) export CONTAINER_TMPFS_SLOTS=${WORKLOAD_TMPFS_SLOTS:-} ;;
+            peer-service) export CONTAINER_TMPFS_SLOTS=${PEER_TMPFS_SLOTS:-} ;;
+            loopback-service) export CONTAINER_TMPFS_SLOTS=${LOOPBACK_TMPFS_SLOTS:-} ;;
         esac
     fi
-    # The kernel's packaged path index can exceed the space between code and
-    # mailboxes. Place its constants in the existing read-only library segment.
+    # The service's packaged path index can exceed the space between code and
+    # RPC endpoints. Place its constants in the existing read-only library segment.
     library_limit=0x100000
-    if [ "$role" = kernel ] && { [ "${LINUX_MODE:-}" = container ] || [ -n "${PEER_IMAGE_FILES:-}" ] || [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; }; then
+    if [ "$role" = service ] && { [ "${LINUX_MODE:-}" = container ] || [ -n "${PEER_IMAGE_FILES:-}" ] || [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; }; then
         if [ "$large_stack" = 1 ]; then
             # Reserve a guard below the service entry point.
             library_limit=$((0x100000 - 4096))
@@ -207,7 +207,7 @@ PYMOUNT
         : > "$out/early_rodata.ld"
     fi
     set --
-    if [ "$large_stack" = 1 ] && [ "$role" = kernel ]; then set -- "$@" --cfg kernel_index; fi
+    if [ "$large_stack" = 1 ] && [ "$role" = service ]; then set -- "$@" --cfg service_index; fi
     if [ "$storage_bytes" -gt 0 ]; then set -- "$@" --cfg large_tmpfs; fi
     features=
     if [ "$role" = app ] && [ "${APP_FAULT_TEST:-0}" = 1 ]; then
@@ -218,7 +218,7 @@ PYMOUNT
     # guest_layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.
     case "$role" in
         driver) package=i350-driver ;;
-        kernel) package=network-and-file-service ;;
+        service) package=network-and-file-service ;;
         manager) package=resource-manager ;;
         app|web) package=demo-guests ;;
         *) exit 1 ;;
@@ -229,11 +229,11 @@ PYMOUNT
     cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-none/guest/$package" "$out/$image.elf"
 ); done
 # The scheduler's auxiliary slot normally hosts the demo web guest.
-# A private deployment starts the second kernel there with its own image root.
+# A private deployment starts the second service there with its own image root.
 auxiliary=web
 if [ "${WORKLOAD_NETWORK:-}" = private ]; then
     test "${LINUX_MODE:-}" = container && test -n "${PEER_IMAGE_FILES:-}" || exit 1
-    auxiliary=peer-kernel
+    auxiliary=peer-service
     cp "$PEER_IMAGE_FILES" "$out/peer-process.rs"
 else
     cat > "$out/peer-process.rs" <<'EMPTY_IMAGE'

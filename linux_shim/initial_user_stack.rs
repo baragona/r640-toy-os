@@ -20,7 +20,7 @@ const _: () = assert!(core::mem::size_of::<InitialStack>() == super::launch_pack
 const _: () = assert!(core::mem::offset_of!(InitialStack, strings) == super::launch_packet_limits::STRING_OFFSET);
 
 impl InitialStack {
-    pub fn initialize(&mut self, boot: &super::launch_packet_limits::Boot) -> Option<()> {
+    pub fn initialize(&mut self, boot: &super::launch_packet_limits::LaunchPacket) -> Option<()> {
         let strings = self.strings.as_ptr() as usize;
         let random = self.seed.as_ptr() as u64;
         prepare(boot, strings, random, &mut self.strings, &mut self.header)?;
@@ -30,7 +30,7 @@ impl InitialStack {
 }
 
 pub fn prepare(
-    boot: &super::launch_packet_limits::Boot,
+    boot: &super::launch_packet_limits::LaunchPacket,
     strings_base: usize,
     random: u64,
     strings: &mut [u8],
@@ -191,7 +191,7 @@ pub fn prepare(
 fn auxiliary_vector_points_to_this_process_entropy() {
     let mut stack = InitialStack { header: [0; super::argv_environment_staging::STACK_WORDS], seed: [0; 2],
         strings: [0; STRING_BYTES] };
-    let mut boot = super::launch_packet_limits::Boot { entropy: [0x1234, 0x5678], ..Default::default() };
+    let mut boot = super::launch_packet_limits::LaunchPacket { entropy: [0x1234, 0x5678], ..Default::default() };
     boot.header.0.copy_from_slice(&include_bytes!(env!("LINUX_HTTPD"))[..64]);
     stack.initialize(&boot).unwrap();
     let argc = stack.header[0] as usize;

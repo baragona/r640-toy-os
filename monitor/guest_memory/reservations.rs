@@ -26,7 +26,7 @@ impl Reservations {
                     start = next;
                     continue;
                 }
-                *self.0.iter_mut().find(|slot| **slot == (0, 0)).ok_or(ENOMEM)? = (start, end);
+                *self.0.iter_mut().find(|range_entry| **range_entry == (0, 0)).ok_or(ENOMEM)? = (start, end);
                 return Ok(start);
             }
         }
@@ -63,7 +63,7 @@ impl Reservations {
             (true,false) => (end,b),
             (false,true) => (a,start),
             (false,false) => {
-                *self.0.iter_mut().find(|slot| **slot == (0,0)).ok_or(ENOMEM)? = (end,b);
+                *self.0.iter_mut().find(|range_entry| **range_entry == (0,0)).ok_or(ENOMEM)? = (end,b);
                 (a,start)
             }
         };
