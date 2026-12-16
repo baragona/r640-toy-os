@@ -1061,6 +1061,8 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
         let pending = request(service, 0, [SOCKET, 2, 1, 6], &[]).0;
         assert!(pending >= 0, "second socket returned {pending}");
         assert_ne!(fd, pending as u64);
+        check_keepalive(service, fd);
+        check_keepalive(service, pending as u64);
         assert_eq!(request(service, 0, [CLOSE, pending as u64, 0, 0], &[]).0, 0);
     }
     let mut address = [0; 16];

@@ -1567,13 +1567,22 @@ impl<'a> Sockets<'a> {
                 } else { -111 }
             }
             CONNECT => -22,
-            // In-memory streams have no network path to probe. The peer's
-            // descriptor lifetime determines EOF. Leave wire TCP unchanged.
-            SETSOCKOPT if b == SOL_SOCKET && c == SO_KEEPALIVE && (native || self.events.private_port(fd).is_some()) => 0,
-            SETSOCKOPT if b == IPPROTO_TCP && matches!(c, TCP_KEEPIDLE | TCP_KEEPINTVL)
-                && (native || self.events.private_port(fd).is_some()) => {
-                let seconds = i32::from_ne_bytes(body.try_into().ok()?);
-                if (1..=32767).contains(&seconds) { 0 } else { -22 }
+            // Loopback clients configure keepalive before connect. A peer
+            // grant has no wire path to probe, even while the dial is pending.
+            SETSOCKOPT if matches!((b, c), (SOL_SOCKET, SO_KEEPALIVE)
+                | (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL)) => {
+                let pending = crate::ethernet_ipv4_udp::LOOPBACK_CLIENT
+                    && crate::ethernet_ipv4_udp::STREAM_PEER.is_some()
+                    && ((fd == listener_fd && owns_listener && self.listener == Listener::Created)
+                        || self.streams.get(index).is_some_and(|s| s.client == Some(0)
+                            && self.descriptors[process].owns(index)));
+                if !pending && !native && !matches!(state, Native::Connecting(_))
+                    && self.events.private_port(fd).is_none() { -92 }
+                else if b == SOL_SOCKET { 0 }
+                else {
+                    let seconds = i32::from_ne_bytes(body.try_into().ok()?);
+                    if (1..=32767).contains(&seconds) { 0 } else { -22 }
+                }
             }
             // Closed ports are immediately reusable and writes are sent immediately.
             SETSOCKOPT if matches!((b, c), (SOL_SOCKET, SO_REUSEADDR) | (IPPROTO_TCP, TCP_NODELAY)) => {
