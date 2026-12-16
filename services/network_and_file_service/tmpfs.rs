@@ -12,7 +12,7 @@ const IMAGE_TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some()
 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 {
     // Two overlapping Passenger worker handshakes, each with 72 temporary files.
     144
-} else if crate::shared_memory_mappings::guest_memory_layout::HAS_FORK_GROUP || crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS { 24 }
+} else if crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED || crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS { 24 }
 else { 0 };
 // File-operation tests need temporary files even for a read-only guest.
 // Keep the image quotas unchanged for ELF layout and mapping checks.

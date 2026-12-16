@@ -203,9 +203,9 @@ pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
 pub const HAS_JIT_RESERVATION: bool = option_env!("RESERVE_JIT_RANGE").is_some();
 pub const LINUX_END: usize = if shim_local_syscalls::LARGE_PROCESS {
-    assert!(super::guest_memory_layout::HAS_FORK_GROUP || super::guest_memory_layout::PRIVATE_ETHERNET);
+    assert!(super::guest_memory_layout::FORK_GROUP_ENABLED || super::guest_memory_layout::PRIVATE_ETHERNET);
     shim_local_syscalls::PROCESS_MEMORY_MIB << 20
-} else if HAS_JIT_RESERVATION || super::guest_memory_layout::HAS_FORK_GROUP || super::guest_memory_layout::PRIVATE_ETHERNET
+} else if HAS_JIT_RESERVATION || super::guest_memory_layout::FORK_GROUP_ENABLED || super::guest_memory_layout::PRIVATE_ETHERNET
     || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
     // The second image has its own interpreter and imports, even when the primary is Redis.
     128 << 20
@@ -453,7 +453,7 @@ impl LinuxPages {
 }
 
 pub const MEMORY_BANKS: usize = super::guest_memory_layout::ADDITIONAL_PROCESSES + super::guest_memory_layout::FORK_VM_COUNT + super::guest_memory_layout::PRIVATE_ETHERNET as usize + 1 + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::EXEC_CHILD) as usize
-    + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::HAS_FORK_GROUP || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
+    + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::FORK_GROUP_ENABLED || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
 static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
 
@@ -772,7 +772,7 @@ impl GuestRam {
     }
     fn limit(&self) -> usize {
         if self.high().is_none() { return STACK_TOP; }
-        if super::guest_memory_layout::PRIVATE_ETHERNET && !super::guest_memory_layout::HAS_FORK_GROUP
+        if super::guest_memory_layout::PRIVATE_ETHERNET && !super::guest_memory_layout::FORK_GROUP_ENABLED
             && !core::ptr::eq(self.rpc_endpoints(), &PEER_ENDPOINTS) {
             return LINUX_END.min(APPLICATION_END);
         }
@@ -1389,7 +1389,7 @@ impl ExtendedPageTable {
     /// The caller must exclude guest entry through the complete reload. A failed
     /// reload leaves the process stopped. Device and service images are ineligible.
     pub(super) fn reload_process(&mut self, ram: &GuestRam, role: ComponentKind, elf: &[u8]) -> Option<usize> {
-        let reloadable = super::guest_memory_layout::HAS_FORK_GROUP && matches!(role, ComponentKind::Process(ProcessBinding::Application) | ComponentKind::Process(ProcessBinding::ForkVm(_)) | ComponentKind::Process(ProcessBinding::ForkGroup) | ComponentKind::Process(ProcessBinding::ExecGroup))
+        let reloadable = super::guest_memory_layout::FORK_GROUP_ENABLED && matches!(role, ComponentKind::Process(ProcessBinding::Application) | ComponentKind::Process(ProcessBinding::ForkVm(_)) | ComponentKind::Process(ProcessBinding::ForkGroup) | ComponentKind::Process(ProcessBinding::ExecGroup))
             || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, ComponentKind::Process(ProcessBinding::ExecGroup) | ComponentKind::Process(ProcessBinding::Peer))
             || super::guest_memory_layout::PEER_FORK && matches!(role, ComponentKind::Process(ProcessBinding::ForkVm(_)))
             || role == ComponentKind::Process(ProcessBinding::Upstream) && ram.rpc_endpoints().process_layout().is_some_and(|s| s.fork_vms != 0);
@@ -1722,7 +1722,7 @@ impl ExtendedPageTable {
             ComponentKind::Service if mount_path.is_some_and(|path| !path.is_empty()) => {
                 if super::guest_memory_layout::PEER_FORK { STACK_TOP - (super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::GRANT_PAGE_COUNT * PAGE) } else { 224 * 1024 }
             }
-            ComponentKind::Service if super::guest_memory_layout::HAS_FORK_GROUP || super::guest_memory_layout::CONTAINER_PROCESS => 160 * 1024,
+            ComponentKind::Service if super::guest_memory_layout::FORK_GROUP_ENABLED || super::guest_memory_layout::CONTAINER_PROCESS => 160 * 1024,
             ComponentKind::Service => 96 * 1024, // network queues and per-thread pending I/O
             _ => 32 * 1024,
         };

@@ -14,3 +14,10 @@ runs or packages. Some files here are embedded into the EFI image with
 - [python/](python/README.md): static CPython builds, HTTP demos and syscall probes.
 - [server_binaries/](server_binaries/README.md): published static server binaries (nginx, HAProxy, Redis, SQLite, ...).
 - [ubuntu_binaries/](ubuntu_binaries/README.md): dynamically linked Ubuntu grep/sed/mawk.
+
+### Launch recipes
+
+`launch_profile.sh` translates image settings into fork, exec and file recovery
+requirements before the guest build. `launch_programs.py` supplies executable
+tags and per-process command lines to `embed_workload_files.py`.
+`test_launch_programs.py` checks these defaults and explicit argument overrides.

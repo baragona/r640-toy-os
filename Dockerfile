@@ -108,6 +108,7 @@ ENV SHIM_IMAGE=/tmp/linux/shim.bin
 ENV CARGO_TARGET_X86_64_UNKNOWN_UEFI_RUSTFLAGS="-C link-arg=/timestamp:0"
 RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     if [ "$LINUX_MODE" = container ] && [ -z "$LINUX_EXEC_CHILD" ] && [ -s "/tmp/extra-linux/$LINUX_EXECUTABLE.path" ]; then export LINUX_EXEC_CHILD="$(cat "/tmp/extra-linux/$LINUX_EXECUTABLE.path")"; fi && \
+    . ./workloads/launch_profile.sh && \
     export CONTAINER_EXEC_REQUEST=/tmp/container-exec-request WORKLOAD_FILES=/tmp/workload-files.rs && python3 workloads/embed_workload_files.py /tmp/extra-linux "$WORKLOAD_FILES" "$LINUX_EXECUTABLE" && \
     peer_test= && if [ -n "$PEER_EXECUTABLE" ]; then \
         test "$PEER_EXECUTABLE" = "$(basename -- "$PEER_EXECUTABLE")" && \
@@ -138,7 +139,8 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
     linux_shim/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guest_build/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     for socket_mode in httpd dropbearmulti; do \
-        env -u PRIMARY_FORK -u PRIMARY_FORK_THREADS -u PEER_FORK -u SECOND_STREAM_FORK -u LOOPBACK_FORK \
+        env -u LAUNCH_FORK_GROUP -u LAUNCH_EXEC -u LAUNCH_RECOVERY -u LAUNCH_CONTENTION \
+            -u PRIMARY_FORK -u PRIMARY_FORK_THREADS -u PEER_FORK -u SECOND_STREAM_FORK -u LOOPBACK_FORK \
             -u LOOPBACK_IMAGE_FILES -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
     if [ "$LINUX_MODE" = container ]; then \
@@ -177,7 +179,7 @@ RUN --mount=type=bind,target=/checkout cd /checkout && \
 # Exercise the client side of shared loopback even on a default image build.
 RUN --mount=type=bind,target=/checkout cd /checkout && \
     mkdir /tmp/empty && python3 workloads/embed_workload_files.py /tmp/empty /tmp/package.rs httpd && \
-    WORKLOAD_FILES=/tmp/package.rs LINUX_EXECUTABLE=httpd LINUX_EXEC_CHILD=/bin/true \
+    WORKLOAD_FILES=/tmp/package.rs LAUNCH_EXEC=1 LINUX_EXECUTABLE=httpd LINUX_EXEC_CHILD=/bin/true \
     LINUX_MODE=container LINUX_WORKER_VCPUS=1 LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 \
     TOY_IPV4=0x0a4e0002 TOY_GATEWAY=0x0a4e0001 WORKLOAD_NETWORK=private \
     PRIVATE_STREAM=1 STREAM_PEER_IPV4=0x0a4e0003 STREAM_PEER_PORT=8000 \

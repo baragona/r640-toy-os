@@ -34,7 +34,7 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         expected[16..24].copy_from_slice(&1u64.to_le_bytes());
         let mode = if name == package::EXECUTABLE_PATH
             || package::EXECUTABLES.iter().any(|path| path.as_bytes() == name)
-            || !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT != 0 && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_PROGRAMS.iter()
+            || !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT != 0 && package::FORK_PROGRAMS.iter()
             .any(|&(path, _)| path.as_bytes() == name) { 0o100555u32 } else { 0o100444 };
         assert_eq!(files.access(u64::from(AT_FDCWD), name, 5), if mode == 0o100555 { 0 } else { -13 });
         assert_eq!(files.access(u64::from(AT_FDCWD), name, 2), 0);

@@ -685,7 +685,7 @@ impl<'a> SocketService<'a> {
     fn sync_process_descriptors(&mut self) -> Option<()> {
         if crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS {
             let generation = SharedMappings::socket_endpoint(0).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
-            if !crate::shared_memory_mappings::guest_memory_layout::HAS_FORK_GROUP && generation != self.fork_generation {
+            if !crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED && generation != self.fork_generation {
                 self.close_on_exec(0)?;
                 self.fork_generation = generation;
             }
@@ -697,7 +697,7 @@ impl<'a> SocketService<'a> {
                 self.manager_exec_exits = exits;
             }
         }
-        if !crate::shared_memory_mappings::guest_memory_layout::HAS_FORK_GROUP {
+        if !crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED {
             if crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS {
                 self.sync_subprocess_descriptors(0)?;
                 // After the first vfork/exec, the child can exec again without
@@ -1093,7 +1093,7 @@ impl<'a> SocketService<'a> {
             IOCTL if b == FIOASYNC => self.events.set_async(fd, c != 0),
             IOCTL => -25,
             FCNTL if b == F_SETOWN => self.events.set_async_owner(fd, c, self.process_id(process)),
-            SOCKET if (crate::shared_memory_mappings::guest_memory_layout::HAS_FORK_GROUP || crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS) && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
+            SOCKET if (crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED || crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS) && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
                 self.events.unix_socket(b & !1),
             BIND | CONNECT if self.events.private_port(fd).is_some() => -22,
             BIND | CONNECT if is_local => {
@@ -2420,8 +2420,8 @@ fn positive_decimal(name: &[u8]) -> Option<u32> {
 }
 
 fn process_maps_open(pid: u32, dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
-    use crate::shared_memory_mappings::guest_memory_layout::{HAS_FORK_GROUP, PROC_MAPS_INDEX};
-    if !HAS_FORK_GROUP || pid == 0 || dir as i32 != -100 { return None; }
+    use crate::shared_memory_mappings::guest_memory_layout::{FORK_GROUP_ENABLED, PROC_MAPS_INDEX};
+    if !FORK_GROUP_ENABLED || pid == 0 || dir as i32 != -100 { return None; }
     if path != b"/proc/self/maps" {
         let name = path.strip_prefix(b"/proc/")?.strip_suffix(b"/maps")?;
         if positive_decimal(name)? != pid {
@@ -2433,16 +2433,16 @@ fn process_maps_open(pid: u32, dir: u64, path: &[u8], flags: u64) -> Option<Resu
 
 #[test]
 fn prefork_maps_descriptors_are_read_only_and_scoped_to_the_caller() {
-    use crate::shared_memory_mappings::guest_memory_layout::{HAS_FORK_GROUP, PROC_MAPS_INDEX};
+    use crate::shared_memory_mappings::guest_memory_layout::{FORK_GROUP_ENABLED, PROC_MAPS_INDEX};
     let cwd = -100i64 as u64;
     for (process, own, peer) in [(1, b"/proc/1/maps".as_slice(), b"/proc/2/maps".as_slice()),
         (2, b"/proc/2/maps", b"/proc/1/maps"), (4, b"/proc/4/maps", b"/proc/1/maps"),
         (5, b"/proc/5/maps", b"/proc/2/maps"), (65536, b"/proc/65536/maps", b"/proc/5/maps")] {
-        let expected = HAS_FORK_GROUP.then_some(Ok(PROC_MAPS_INDEX as u64));
+        let expected = FORK_GROUP_ENABLED.then_some(Ok(PROC_MAPS_INDEX as u64));
         assert_eq!(process_maps_open(process, cwd, own, 0), expected);
         assert_eq!(process_maps_open(process, cwd, b"/proc/self/maps", 0x80000), expected);
         assert_eq!(process_maps_open(process, cwd, peer, 0), None);
-        assert_eq!(process_maps_open(process, cwd, own, 2), HAS_FORK_GROUP.then_some(Err(-13)));
+        assert_eq!(process_maps_open(process, cwd, own, 2), FORK_GROUP_ENABLED.then_some(Err(-13)));
         assert_eq!(process_maps_open(process, 3, own, 0), None);
     }
 }

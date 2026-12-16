@@ -1874,7 +1874,7 @@ impl OpenFiles {
         let executable = path.as_bytes() == package::EXECUTABLE_PATH
             || self.image.executables.contains(&path)
             || !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT != 0
-                && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_PROGRAMS.iter().any(|&(name, _)| name == path);
+                && package::FORK_PROGRAMS.iter().any(|&(name, _)| name == path);
         Self::write_stat(out, 2, index + 1, if executable { 0o100555 } else { 0o100444 }, len)
     }
 

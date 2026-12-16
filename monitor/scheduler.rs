@@ -11,8 +11,8 @@ use super::{
     forwarded_linux_syscalls::{self, exit_route, SyscallRoute},
     guest_memory::{self, ExtendedPageTable, GuestRam, PageTable},
     guest_memory_layout::{
-        self, is_application_fork_vm, ComponentKind, DIAGNOSTIC, RPC_ENDPOINT_BASE, PEER_RPC_ENDPOINT_HANDLE, HAS_FORK_GROUP,
-        FILE_RECOVERY_TEST, FORK_VM_PROGRAMS,
+        self, is_application_fork_vm, ComponentKind, DIAGNOSTIC, RPC_ENDPOINT_BASE, PEER_RPC_ENDPOINT_HANDLE, FORK_GROUP_ENABLED,
+        FILE_RECOVERY_TEST,
     },
     i350_mmio_grant::I350Device,
     monitor_lock::MonitorLock,
@@ -65,7 +65,7 @@ static FORK_IMAGE_IS_EXEC: AtomicBool = AtomicBool::new(false);
 static FORK_GROUP_EXEC_PID: AtomicU32 = AtomicU32::new(0);
 const RESTART_ON_TEMPFAIL: bool =
     matches!(option_env!("LINUX_RESTART_ON_TEMPFAIL"), Some(v) if matches!(v.as_bytes(), b"1"));
-const _: () = assert!(!RESTART_ON_TEMPFAIL || HAS_FORK_GROUP);
+const _: () = assert!(!RESTART_ON_TEMPFAIL || FORK_GROUP_ENABLED);
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
 const BASE_COMPONENTS: [ComponentKind; 5] = [
@@ -84,7 +84,7 @@ const BASE_COMPONENTS: [ComponentKind; 5] = [
     },
     if guest_memory_layout::PRIVATE_ETHERNET {
         ComponentKind::Service
-    } else if HAS_FORK_GROUP {
+    } else if FORK_GROUP_ENABLED {
         ComponentKind::Process(ProcessBinding::ForkGroup)
     } else if SSH {
         ComponentKind::Process(ProcessBinding::StreamWriter)
@@ -124,7 +124,7 @@ const IMAGES: [&[u8]; 5] = [
     include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
     if SSH {
         include_bytes!(env!("SHELL_ELF"))
-    } else if FILE_RECOVERY_TEST || HAS_FORK_GROUP {
+    } else if FILE_RECOVERY_TEST || FORK_GROUP_ENABLED {
         include_bytes!(env!("LINUX_HTTPD"))
     } else {
         include_bytes!(concat!(env!("GUEST_DIR"), "/auxiliary.elf"))
@@ -1727,7 +1727,7 @@ impl ResourceManagerState {
                         args.capture_launch(
                             &MANAGER_RAM,
                             value as usize,
-                            guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
+                            guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes(),
                         )?;
                         let pid = thread_group::allocate_process_id().ok_or(11)?;
                         args.install(&RAM[0], (1 << 32) | u64::from(pid))
@@ -1897,7 +1897,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
             RAM[i]
                 .image_files()
                 .iter()
-                .find(|(name, _)| *name == guest_memory_layout::EXEC_CHILD_PATH)?
+                .find(|(name, _)| *name == guest_memory::workload::EXEC_PROGRAM_PATH)?
                 .1
         } else {
             IMAGES[LINUX_ID]
@@ -1933,7 +1933,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     } else if kind == 1 {
         IMAGES[i.min(LINUX_ID)]
     } else {
-        let path = FORK_VM_PROGRAMS.iter().find(|(_, tag)| *tag == kind)?.0;
+        let path = guest_memory::workload::FORK_PROGRAMS.iter().find(|(_, tag)| *tag == kind)?.0;
         RAM[i]
             .image_files()
             .iter()
@@ -2832,7 +2832,7 @@ fn handle_syscall_exit(
             // A manager-launched health check retains its fixed command.
             ComponentKind::Process(ProcessBinding::ExecGroup)
                 if guest_memory_layout::CONTAINER_PROCESS
-                    && !HAS_FORK_GROUP
+                    && !FORK_GROUP_ENABLED
                     && guest_memory_layout::EXEC_THREADS == 1
                     && !guest_memory_layout::EXEC_AFTER_LISTEN
                     && group.syscall().file_table() == guest_memory_layout::SUBPROCESS_TABLE =>
@@ -2862,7 +2862,7 @@ fn handle_syscall_exit(
             ),
             None if role == ComponentKind::Process(ProcessBinding::ExecGroup) => (
                 guest_memory::workload::EXECUTABLES,
-                guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
+                guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes(),
             ),
             None if matches!(role, ComponentKind::Process(ProcessBinding::ForkVm(w)) if is_application_fork_vm(w)) => (
                 guest_memory::workload::EXECUTABLES,
@@ -2992,7 +2992,7 @@ fn handle_syscall_exit(
         if let ComponentKind::Process(ProcessBinding::ForkVm(fork_vm)) = role {
             if nr == 89 {
                 let kind = FORK_VM_IMAGE[fork_vm].load(Ordering::Relaxed);
-                if let Some(&(path, _)) = FORK_VM_PROGRAMS.iter().find(|(_, tag)| *tag == kind) {
+                if let Some(&(path, _)) = guest_memory::workload::FORK_PROGRAMS.iter().find(|(_, tag)| *tag == kind) {
                     if let Some(result) = exec_arguments::read_exe_link(
                         ram,
                         arg as usize,
@@ -3011,7 +3011,7 @@ fn handle_syscall_exit(
                     MonitorLock::new(exec_arguments::ExecArguments::new());
                 return CAPTURE.wait(|args| {
                     // Passenger may re-exec its own helper before replacing it with Python.
-                    for (path, image_kind) in FORK_VM_PROGRAMS {
+                    for (path, image_kind) in guest_memory::workload::FORK_PROGRAMS {
                         let Some((_, image)) =
                             ram.image_files().iter().find(|(name, _)| *name == path)
                         else {
@@ -3153,7 +3153,7 @@ fn handle_syscall_exit(
             cpu.regs.gpr[0] = result;
             return Some(true);
         }
-        if HAS_FORK_GROUP
+        if FORK_GROUP_ENABLED
             && matches!(role, ComponentKind::Process(ProcessBinding::Application) | ComponentKind::Process(ProcessBinding::ExecGroup))
             && nr == 56
             && arg == 0x0120_0011
@@ -3512,7 +3512,7 @@ fn handle_vfork_exec(
         && !guest_memory_layout::EXEC_AFTER_LISTEN
         && role == ComponentKind::Process(ProcessBinding::Application)
         && thread_index == 0;
-    if is_application_exec || HAS_FORK_GROUP && matches!(role, ComponentKind::Process(ProcessBinding::ForkGroup) | ComponentKind::Process(ProcessBinding::Application)) {
+    if is_application_exec || FORK_GROUP_ENABLED && matches!(role, ComponentKind::Process(ProcessBinding::ForkGroup) | ComponentKind::Process(ProcessBinding::Application)) {
         if nr == 59
             && guest_memory_layout::EXEC_CHILD
             && role == ComponentKind::Process(ProcessBinding::ForkGroup)
@@ -3567,7 +3567,7 @@ fn exec_from_fork_group(
     CAPTURE.wait(|args| {
         if let Err(errno) = args.capture(
             ram,
-            guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
+            guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes(),
             arg as usize,
             [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize],
         ) {
@@ -3614,7 +3614,7 @@ fn exec_fork_child(
     if let Err(errno) = exec_arguments::prepare(
         ram,
         &RAM[0],
-        guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
+        guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes(),
         arg as usize,
         [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize],
         ids,
@@ -3657,7 +3657,7 @@ fn exec_vfork_child(
         exec_arguments::prepare(
             ram,
             &RAM[0],
-            guest_memory_layout::EXEC_CHILD_PATH.as_bytes(),
+            guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes(),
             arg as usize,
             [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize],
             u64::from_ne_bytes(ids),

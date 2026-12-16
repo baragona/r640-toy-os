@@ -77,7 +77,7 @@ pub fn run() -> ! {
     assert!(!(together || wait_for_peer) || crate::shared_memory_mappings::guest_memory_layout::PRIVATE_ETHERNET && request.is_empty());
     let after_listen = crate::shared_memory_mappings::guest_memory_layout::EXEC_AFTER_LISTEN;
     assert!(!after_listen || exec && !recovery_test && !request.is_empty());
-    let fork_child = crate::shared_memory_mappings::guest_memory_layout::HAS_FORK_GROUP;
+    let fork_child = crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED;
     let stream_writer = option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti");
     assert!(!(recovery_test || exec) || scheduling_policy::VCPUS[0] > 0);
     assert!(!(recovery_test || stream_writer || fork_child || crate::shared_memory_mappings::guest_memory_layout::PRIVATE_ETHERNET) || scheduling_policy::VCPUS[3] > 0);
@@ -103,7 +103,7 @@ pub fn run() -> ! {
             scheduling_policy::MASKS[vm_index]
         };
         assert_eq!(mask & grant.ebx, mask);
-        // The SQLite contention and recovery workloads each run a single
+        // The file contention and recovery workloads each run a single
         // thread per VM. Other workloads use the configured scheduling policy.
         let count = if vm_index == 4 && recovery_test { 1 } else { grant.eax.min(scheduling_policy::VCPUS[vm_index]) };
         counts[vm_index] = count;
@@ -119,7 +119,7 @@ pub fn run() -> ! {
         assert_eq!(__cpuid_count(resource_manager_calls::GRANT + namespace(service), signal).eax, 0);
     }
     let mut writer_held = recovery_test;
-    let mut reader_held = recovery_test && option_env!("LINUX_MODE") == Some("sqlite-file");
+    let mut reader_held = recovery_test && !crate::shared_memory_mappings::guest_memory_layout::FILE_LOCK_CONTENTION_TEST;
     if recovery_test && !reader_held {
         let signal = control_grant(0, false, crate::shared_memory_mappings::guest_memory_layout::CONTENTION_READER_SIGNAL);
         assert_eq!(__cpuid_count(resource_manager_calls::GRANT + namespace(1), signal).eax, 0);

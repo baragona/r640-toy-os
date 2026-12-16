@@ -15,7 +15,7 @@ use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use super::super::guest_memory_layout;
 use core::sync::atomic::{AtomicBool, AtomicU16};
 
-pub(super) const ENABLED: bool = guest_memory_layout::HAS_FORK_GROUP || guest_memory_layout::PEER_FORK || guest_memory_layout::FILE_PAGES != 0;
+pub(super) const ENABLED: bool = guest_memory_layout::FORK_GROUP_ENABLED || guest_memory_layout::PEER_FORK || guest_memory_layout::FILE_PAGES != 0;
 const FRAME_COUNT: usize = guest_memory_layout::SHARED_PAGES;
 const PAGES_PER_TABLE: usize = STACK_TOP / PAGE;
 pub(super) const TABLES: usize = FRAME_COUNT.div_ceil(PAGES_PER_TABLE);

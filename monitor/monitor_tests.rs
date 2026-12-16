@@ -1410,7 +1410,7 @@ fn both_image_executables_load_their_own_interpreter() {
         assert_eq!(code, loader[offset..][..code.len()]);
         table.check_isolation(ram, role);
     }
-    if guest_memory_layout::PRIVATE_ETHERNET && !guest_memory_layout::HAS_FORK_GROUP && guest_memory::LINUX_END > 128 << 20 {
+    if guest_memory_layout::PRIVATE_ETHERNET && !guest_memory_layout::FORK_GROUP_ENABLED && guest_memory::LINUX_END > 128 << 20 {
         let allocation = 131 << 20;
         assert!(MAIN.physical(guest_memory::APPLICATION_END).is_none());
         assert_eq!(MAIN.map_anonymous(guest_memory::APPLICATION_END, 3), Err(12));
@@ -1556,7 +1556,7 @@ fn configured_exec_program_loads_in_its_own_vm() {
     static BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static CHILD: GuestRam = GuestRam::with_linux_pages(&BANK);
     let (_, elf) = guest_memory::workload::FILES.iter()
-        .find(|(name, _)| *name == guest_memory_layout::EXEC_CHILD_PATH)
+        .find(|(name, _)| *name == guest_memory::workload::EXEC_PROGRAM_PATH)
         .expect("configured exec program must be packaged");
     let role = guest_memory_layout::ComponentKind::Process(ProcessBinding::ExecGroup);
     let mut ept = ExtendedPageTable::new();
@@ -1570,7 +1570,7 @@ fn passenger_core_has_a_guarded_trap_stack_for_each_admitted_thread() {
     static BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static CHILD: GuestRam = GuestRam::with_linux_pages(&BANK);
     let mut ept = ExtendedPageTable::new();
-    let elf = guest_memory::workload::FILES.iter().find(|(name, _)| *name == guest_memory_layout::EXEC_CHILD_PATH).unwrap().1;
+    let elf = guest_memory::workload::FILES.iter().find(|(name, _)| *name == guest_memory::workload::EXEC_PROGRAM_PATH).unwrap().1;
     ept.init(&CHILD, guest_memory_layout::ComponentKind::Process(ProcessBinding::ForkGroup), elf).unwrap();
     for thread_index in 0..guest_memory_layout::CORE_THREADS {
         let context = CHILD.shim_context(thread_index);
@@ -1586,7 +1586,7 @@ fn passenger_core_has_a_guarded_trap_stack_for_each_admitted_thread() {
 
 #[test]
 fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
-    if !guest_memory_layout::PEER_FORK && !guest_memory_layout::HAS_FORK_GROUP { return; }
+    if !guest_memory_layout::PEER_FORK && !guest_memory_layout::FORK_GROUP_ENABLED { return; }
     static SOURCE_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static CHILD_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     #[cfg(peer_image_test)]
@@ -1714,7 +1714,7 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     assert_eq!(child.permissions(code), 1);
     assert_eq!(child.permissions(code + guest_memory::LINUX_END), 5);
     assert!(!TARGET.user_range(code, 1, true));
-    if guest_memory_layout::HAS_FORK_GROUP {
+    if guest_memory_layout::FORK_GROUP_ENABLED {
         let old_generation = TARGET.ept_generation();
         let grant = resource_manager_calls::PAGE_WINDOW;
         child.set_grant(&TARGET, 0, Some(true)).unwrap();

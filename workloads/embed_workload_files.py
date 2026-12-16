@@ -8,6 +8,7 @@ import pathlib
 import sys
 import struct
 
+from launch_programs import fork_programs, launch_arguments
 from container_images.service_hosts import add_service_hosts
 
 root, output = map(pathlib.Path, sys.argv[1:3])
@@ -141,6 +142,14 @@ def literal(text):
     return json.dumps(text, ensure_ascii=False)
 
 
+def encode_args(name, items):
+    values = ", ".join("&[" + ",".join(map(str, arg)) + "]" for arg in items)
+    return f"pub const {name}: &[&[u8]] = &[{values}];\n"
+
+
+entry = os.environ.get("LINUX_EXEC_CHILD", "")
+fork_images = fork_programs(entry)
+args, writer_args, reader_args = launch_arguments(program.name, os.environ.get("LINUX_MODE"), args)
 output.write_text("".join(
     f"static CONTENT_{i}: &[u8] = include_bytes!({literal(path)});\n" for path, i in blobs.items()) +
     "pub const LAUNCH_PACKET: &[u8] = &[" + ",".join(map(str, launch_packet)) + "];\n" +
@@ -156,5 +165,8 @@ output.write_text("".join(
     for name, path in rows) + "];\n" +
     "pub const PACKAGE_META: &[(&str, u64)] = &[" + ", ".join(
         f"({literal(name)}, {pathlib.Path(path).stat().st_size})" for name, path in rows) + "];\n" +
-    "pub const ARGS: &[&[u8]] = &[" + ", ".join(
-        "&[" + ",".join(map(str, arg)) + "]" for arg in args) + "];\n")
+    f"pub const EXEC_PROGRAM_PATH: &str = {literal(entry)};\n" +
+    f"pub const FORK_PROGRAMS: [(&str, u32); {len(fork_images)}] = [" +
+    ", ".join(f"({literal(path)}, {tag})" for path, tag in fork_images) + "];\n" +
+    encode_args("ARGS", args) + encode_args("WRITER_ARGS", writer_args) +
+    encode_args("READER_ARGS", reader_args))

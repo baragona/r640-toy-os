@@ -1822,7 +1822,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(expected.0, 0);
         assert_eq!(stat(&mut service, flags | 0x800), expected);
     }
-    if shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS && !shared_memory_mappings::guest_memory_layout::HAS_FORK_GROUP {
+    if shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS && !shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED {
         subprocess_exit_wakes_pipe_poll(&mut service, 0);
         let open = |service: &mut sockets::SocketService<'_>, flags| {
             u64::try_from(request(service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0, flags], b"/tmp").0).unwrap()
@@ -2053,7 +2053,7 @@ fn socket_packets_and_ethernet_frames() {
     list_open_descriptors(&mut service);
     reopen_inherited_pipe(&mut service);
     blocking_pipe_read_waits_for_data(&mut service);
-    if shared_memory_mappings::guest_memory_layout::HAS_FORK_GROUP && shared_memory_mappings::guest_memory_layout::BANK_FORK_VMS >= 3 {
+    if shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED && shared_memory_mappings::guest_memory_layout::BANK_FORK_VMS >= 3 {
         response_file_under_directory_fd(&mut service);
         daemon_parent_exit_releases_its_pipe_writer(&mut service);
         service = sockets::SocketService::new(&buffers);
@@ -2092,7 +2092,7 @@ fn socket_packets_and_ethernet_frames() {
         }
         assert_eq!(request(&mut service, 0, [service_request_encoding::UNLINK, 0, 0, 0], path.as_bytes()).0, 0);
     }
-    if shared_memory_mappings::guest_memory_layout::HAS_FORK_GROUP {
+    if shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED {
         for (call, errno) in [
             ([service_request_encoding::DUP2, 3, 3, service_request_encoding::DUP_DISTINCT], -22),
             ([service_request_encoding::DUP2, 3, 2, service_request_encoding::DUP_DISTINCT | 1], -22),

@@ -408,25 +408,17 @@ pub const RESERVED_EXEC_ENDPOINT: usize = 2;
 
 // The worker's vfork child uses a separate process table on the worker's endpoint.
 pub const SUBPROCESS_TABLE: usize = 2;
-pub const HAS_FORK_GROUP: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork"));
+pub const FORK_GROUP_ENABLED: bool = option_env!("LAUNCH_FORK_GROUP").is_some();
 pub const EXEC_GENERATION: u32 = 1 << 31;
-pub const EXEC_CHILD_PATH: &str = match option_env!("LINUX_EXEC_CHILD") { Some(s) => s, None => "" };
-pub const FORK_VM_PROGRAMS: [(&str, u32); 8] = [
-    (EXEC_CHILD_PATH, 2), ("/usr/bin/ruby3.3", 3), ("/opt/venv/bin/python3.14", 4),
-    ("/bin/sh", 5), ("/usr/bin/id", 6), ("/usr/bin/rm", 7),
-    ("/usr/bin/env", 8), ("/usr/bin/chmod", 9),
-];
-pub const EXEC_CHILD: bool = !EXEC_CHILD_PATH.is_empty();
+pub const EXEC_CHILD: bool = option_env!("LAUNCH_EXEC").is_some();
 // All exec threads share one scheduling grant. Larger groups get separate
 // service request channels after the original four endpoints.
 pub const EXEC_THREADS: usize = budget(option_env!("LINUX_EXEC_THREADS"), 1, THREAD_CONTEXT_LIMIT);
 const _: () = assert!(EXEC_THREADS == 1 || EXEC_CHILD);
-const _: () = assert!(!EXEC_CHILD || HAS_FORK_GROUP || CONTAINER_PROCESS);
+const _: () = assert!(!EXEC_CHILD || FORK_GROUP_ENABLED || CONTAINER_PROCESS);
 const _: () = assert!(!CONTAINER_PROCESS || EXEC_CHILD && EXEC_THREADS == 1 && CORE_THREADS == 1);
-pub const FILE_LOCK_CONTENTION_TEST: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-contention"));
-pub const FILE_RECOVERY_TEST: bool = (FILE_LOCK_CONTENTION_TEST || matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-file")))
-    && matches!(option_env!("LINUX_EXECUTABLE"), Some(name) if matches!(name.as_bytes(), b"sqlite3"))
-    && matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
+pub const FILE_LOCK_CONTENTION_TEST: bool = option_env!("LAUNCH_CONTENTION").is_some();
+pub const FILE_RECOVERY_TEST: bool = option_env!("LAUNCH_RECOVERY").is_some();
 impl ComponentKind {
     pub const fn application_endpoint_index(self) -> Option<usize> {
         let Self::Process(binding) = self else { return None };
