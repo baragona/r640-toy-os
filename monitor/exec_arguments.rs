@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // execve support: captures argv/envp from guest memory, resolves packaged executables and #! interpreters, and serves /proc/self/exe and cmdline.
 #![forbid(unsafe_code)]
+#[cfg(test)]
+use crate::guest_memory_layout::ProcessBinding;
 use super::guest_memory::{launch_packet_limits, GuestRam, BOOT_INFO};
 
 const SELF_EXE: &[u8] = b"/proc/self/exe";
@@ -241,7 +243,7 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     static HIGH: LinuxPages = LinuxPages::new();
     static SOURCE: GuestRam = GuestRam::with_linux_pages(&HIGH);
     static CHILD: GuestRam = GuestRam::new();
-    ExtendedPageTable::new().init(&SOURCE, super::guest_memory_layout::VmRole::Linux, crate::TEST_PROGRAM).unwrap();
+    ExtendedPageTable::new().init(&SOURCE, super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
     let base = launch_packet_limits::INITIAL_STACK_END - 256;
     assert!(SOURCE.user_range(base, 256, true));
     assert!(SOURCE.write(base, &[0; 256]));
@@ -309,7 +311,7 @@ fn exec_installs_long_vectors_on_the_child_stack_without_packet_count_limits() {
     static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static SOURCE: GuestRam = GuestRam::with_linux_pages(&HIGH);
     static CHILD: GuestRam = GuestRam::new();
-    super::guest_memory::ExtendedPageTable::new().init(&SOURCE, super::guest_memory_layout::VmRole::Linux, crate::TEST_PROGRAM).unwrap();
+    super::guest_memory::ExtendedPageTable::new().init(&SOURCE, super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
     let argc = 320;
     let base = launch_packet_limits::INITIAL_SP;
     let arg = base + 4096;
@@ -347,7 +349,7 @@ fn exec_copies_a_large_single_argument_across_pages() {
     static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static SOURCE: GuestRam = GuestRam::with_linux_pages(&HIGH);
     static CHILD: GuestRam = GuestRam::new();
-    super::guest_memory::ExtendedPageTable::new().init(&SOURCE, super::guest_memory_layout::VmRole::Linux, crate::TEST_PROGRAM).unwrap();
+    super::guest_memory::ExtendedPageTable::new().init(&SOURCE, super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
     let base = launch_packet_limits::INITIAL_SP;
     let arg = base + 4096;
     assert!(SOURCE.write(base + 16, b"/tool\0"));
@@ -367,7 +369,7 @@ fn exec_string_stops_before_an_unmapped_page() {
     use super::guest_memory::{ExtendedPageTable, LinuxPages, PAGE};
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
-    ExtendedPageTable::new().init(&RAM, super::guest_memory_layout::VmRole::Linux, crate::TEST_PROGRAM).unwrap();
+    ExtendedPageTable::new().init(&RAM, super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
     let base = RAM.map_anonymous(2 * PAGE, 3).unwrap();
     RAM.change_anonymous(base + PAGE, PAGE, None).unwrap();
     let arg = base + PAGE - 2;
@@ -484,11 +486,11 @@ fn worker_cmdline_uses_only_argv_and_follows_script_rewrites() {
     assert_eq!(&out[..2], b"-e");
     assert_eq!(BANK.read_command(42, usize::MAX, &mut out), Some(0));
     use super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP, workload::FILES};
-    use super::guest_memory_layout::{VmRole, command_index};
+    use super::guest_memory_layout::{ComponentKind, command_index};
     use super::service_request_encoding::READ;
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_test_bank(&HIGH, FILES, &BANK);
-    ExtendedPageTable::new().init(&RAM, VmRole::Linux, crate::TEST_PROGRAM).unwrap();
+    ExtendedPageTable::new().init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
     let slots = BANK.packages().table(0).unwrap();
     let fd = slots.open(command_index(42).unwrap() as u64, false).unwrap();
     let dst = STACK_TOP - 64;

@@ -7,6 +7,9 @@ IA32_KERNEL_GS_BASE retain their vendor spelling in documentation.
 
 | Term | Meaning | Retired identifiers |
 | --- | --- | --- |
+| component_kind | What runs in a VM. Only a process has a ProcessBinding | =vmrole |
+| process_binding | Static assignment of process endpoints and stream ownership | |
+| process_state | Runtime lifecycle of a process, maintained separately from its binding | |
 | monitor | Hypervisor that enforces isolation and grants | |
 | vm | Guest isolated by EPT | |
 | container | OCI workload running in one or more VMs | |

@@ -78,8 +78,8 @@ impl SharedMappings {
             RpcDirection::Tx => &TX_PAGE,
             RpcDirection::Request => &REQUEST_PAGE,
             RpcDirection::Response => &RESPONSE_PAGE,
-            RpcDirection::WebRequest => &WEB_REQUEST,
-            RpcDirection::WebResponse => &WEB_RESPONSE,
+            RpcDirection::AuxiliaryRequest => &WEB_REQUEST,
+            RpcDirection::AuxiliaryResponse => &WEB_RESPONSE,
             RpcDirection::SocketCall => &SOCKET_CALL[0],
             RpcDirection::SocketReturn => &SOCKET_RETURN[0],
         };
@@ -97,7 +97,7 @@ impl SharedMappings {
     #[cfg(not(role = "manager"))]
     pub fn first() -> Self {
         #[cfg(role = "web")]
-        let dir = RpcDirection::WebResponse;
+        let dir = RpcDirection::AuxiliaryResponse;
         #[cfg(role = "app")]
         let dir = RpcDirection::Response;
         #[cfg(role = "service")]
@@ -120,7 +120,7 @@ impl SharedMappings {
     }
     #[cfg(role = "service")]
     pub fn web() -> Self {
-        Self::open(RpcDirection::WebRequest)
+        Self::open(RpcDirection::AuxiliaryRequest)
     }
     #[cfg(role = "service")]
     pub fn second() -> Self {
@@ -153,7 +153,7 @@ impl SharedMappings {
         if sent {
             let target = match self.endpoint.outbound {
                 RpcDirection::Request => Some(0),
-                RpcDirection::WebRequest => Some(3),
+                RpcDirection::AuxiliaryRequest => Some(3),
                 _ => None,
             };
             if let Some(target) = target {

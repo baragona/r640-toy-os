@@ -317,7 +317,7 @@ const _: () = assert!(!SECOND_SERVICE || PRIVATE_ETHERNET && CONTAINER_PROCESS &
 pub const RPC_ENDPOINT_COUNT: usize = 6 + 2 * SOCKET_ENDPOINTS;
 pub const fn exec_thread_endpoint_index(thread_index: usize) -> usize {
     assert!(thread_index < EXEC_THREADS);
-    if thread_index == 0 { if CONTAINER_PROCESS { THREAD_SLOTS } else { 2 } } else if EXEC_THREADS == 2 { 1 } else { THREAD_SLOTS + thread_index - 1 }
+    if thread_index == 0 { if CONTAINER_PROCESS { THREAD_SLOTS } else { RESERVED_EXEC_ENDPOINT } } else if EXEC_THREADS == 2 { 1 } else { THREAD_SLOTS + thread_index - 1 }
 }
 pub const REPORT_RUNTIME: usize = 360;
 pub const REPORT_SCHEDULER: usize = REPORT_RUNTIME + size_of::<u64>();
@@ -380,22 +380,32 @@ pub const SOCKET_PAYLOAD: usize = maximum(&[1024, (LOCAL_SOCKET_BYTES + CONTROL_
 pub const REQUEST_BYTES: usize = PREFIX_START + PREFIX_BYTES;
 pub const RESPONSE_BYTES: usize = TOKEN_BYTES + PREFIX_BYTES;
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum VmRole {
-    Manager,
-    App,
+pub enum ComponentKind {
+    ResourceManager,
     Service,
-    Nic,
-    Web,
-    Linux,
-    Shell,
-    ForkChild,
-    Worker(usize),
-    ExecChild,
-    WriterProcess,
-    RecoveryProcess,
-    PeerProcess,
-    UpstreamProcess,
+    NicDriver,
+    RequestHandler,
+    AuxiliaryHandler,
+    Process(ProcessBinding),
 }
+
+// Stable routing information for an address space. Its lifecycle is tracked
+// separately by the monitor, so an exit never changes a component's grants.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProcessBinding {
+    Application,
+    Peer,
+    Upstream,
+    ForkVm(usize),
+    ForkGroup,
+    ExecGroup,
+    Dedicated(usize),
+    StreamWriter,
+}
+
+pub const AUXILIARY_ENDPOINT: usize = THREAD_SLOTS - 1;
+pub const RESERVED_EXEC_ENDPOINT: usize = 2;
+
 // The worker's vfork child uses a separate process table on the worker's endpoint.
 pub const SUBPROCESS_TABLE: usize = 2;
 pub const PREFORK: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"python-prefork"));
@@ -417,37 +427,58 @@ pub const FILE_LOCK_CONTENTION_TEST: bool = matches!(option_env!("LINUX_MODE"), 
 pub const FILE_RECOVERY_TEST: bool = (FILE_LOCK_CONTENTION_TEST || matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"sqlite-file")))
     && matches!(option_env!("LINUX_EXECUTABLE"), Some(name) if matches!(name.as_bytes(), b"sqlite3"))
     && matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
-impl VmRole {
+impl ComponentKind {
     pub const fn application_endpoint_index(self) -> Option<usize> {
+        let Self::Process(binding) = self else { return None };
+        Some(binding.endpoint_index())
+    }
+
+    pub fn accepts_reply(self, endpoint_index: usize, vcpu_index: usize, roles: &[Self]) -> bool {
+        let Self::Process(binding) = self else { return false };
+        binding.accepts_reply(endpoint_index, vcpu_index, roles)
+    }
+
+    pub const fn is_process(self) -> bool {
+        matches!(self, Self::Process(_))
+    }
+
+    pub const fn stream_writer_endpoint(self) -> Option<usize> {
         match self {
-            Self::Worker(worker) => Some(worker_endpoint_index(local_worker(worker))),
-            Self::Linux | Self::UpstreamProcess | Self::PeerProcess => Some(0),
-            Self::Shell | Self::WriterProcess | Self::ForkChild => Some(THREAD_SLOTS - 1),
-            Self::RecoveryProcess => Some(2),
-            Self::ExecChild => Some(exec_thread_endpoint_index(0)),
+            Self::Process(ProcessBinding::StreamWriter) => Some(AUXILIARY_ENDPOINT),
             _ => None,
         }
     }
-    pub fn accepts_reply(self, endpoint_index: usize, vcpu_index: usize, roles: &[VmRole]) -> bool {
+}
+
+impl ProcessBinding {
+    pub const fn endpoint_index(self) -> usize {
         match self {
-            Self::Linux => vcpu_index < application_endpoint_capacity(roles) && endpoint_index == application_thread_endpoint_index(vcpu_index),
-            Self::UpstreamProcess => vcpu_index == 0 && PROCESS_SLOTS.iter().any(|slots| endpoint_index < slots.threads),
-            Self::PeerProcess if PEER_FORK => endpoint_index == 0,
-            Self::PeerProcess => endpoint_index < PEER_THREAD_SLOTS,
-            Self::ExecChild => (0..EXEC_THREADS).any(|i| exec_thread_endpoint_index(i) == endpoint_index),
-            Self::ForkChild => (0..CORE_THREADS).any(|i| core_thread_endpoint_index(i) == endpoint_index),
-            Self::Worker(worker) => endpoint_index == worker_endpoint_index(local_worker(worker)),
-            other => other.application_endpoint_index() == Some(endpoint_index),
+            Self::Application | Self::Upstream | Self::Peer => 0,
+            Self::ForkVm(index) => worker_endpoint_index(local_worker(index)),
+            Self::ForkGroup => core_thread_endpoint_index(0),
+            Self::ExecGroup => exec_thread_endpoint_index(0),
+            Self::Dedicated(index) => index,
+            Self::StreamWriter => AUXILIARY_ENDPOINT,
         }
     }
-    pub fn linux_abi(self) -> bool {
-        matches!(self, Self::Linux | Self::UpstreamProcess | Self::PeerProcess | Self::Shell | Self::ForkChild | Self::Worker(_) | Self::ExecChild | Self::WriterProcess | Self::RecoveryProcess)
+
+    fn accepts_reply(self, endpoint: usize, vcpu: usize, components: &[ComponentKind]) -> bool {
+        match self {
+            Self::Application => vcpu < application_endpoint_capacity(components)
+                && endpoint == application_thread_endpoint_index(vcpu),
+            Self::Upstream => vcpu == 0 && PROCESS_SLOTS.iter().any(|layout| endpoint < layout.threads),
+            Self::Peer if !PEER_FORK => endpoint < PEER_THREAD_SLOTS,
+            Self::ExecGroup => (0..EXEC_THREADS).any(|i| exec_thread_endpoint_index(i) == endpoint),
+            Self::ForkGroup => (0..CORE_THREADS).any(|i| core_thread_endpoint_index(i) == endpoint),
+            Self::Peer | Self::ForkVm(_) | Self::Dedicated(_) | Self::StreamWriter =>
+                endpoint == self.endpoint_index(),
+        }
     }
 }
-// Only the dedicated exec endpoint can be skipped in a primary grant.
-pub fn application_endpoint_capacity(roles: &[VmRole]) -> usize {
-    if EXEC_THREADS == 2 && roles.contains(&VmRole::ExecChild) { return 1; }
-    if PRIMARY_THREADS > THREAD_SLOTS && roles.contains(&VmRole::ExecChild)
+
+pub fn application_endpoint_capacity(roles: &[ComponentKind]) -> usize {
+    if EXEC_THREADS == 2 && roles.contains(&ComponentKind::Process(ProcessBinding::ExecGroup)) { return 1; }
+    if PRIMARY_THREADS > THREAD_SLOTS && roles.contains(&ComponentKind::Process(ProcessBinding::ExecGroup))
         && roles.iter().filter_map(|role| role.application_endpoint_index()).all(|i| i == 0 || i >= THREAD_SLOTS) {
         return PRIMARY_THREADS;
     }
@@ -456,8 +487,25 @@ pub fn application_endpoint_capacity(roles: &[VmRole]) -> usize {
 }
 
 #[test]
+fn stream_close_authority_is_independent_of_endpoint_number() {
+    use ComponentKind::Process;
+    let writer = Process(ProcessBinding::StreamWriter);
+    let client = Process(ProcessBinding::Dedicated(AUXILIARY_ENDPOINT));
+    assert_eq!(writer.application_endpoint_index(), client.application_endpoint_index());
+    assert_eq!(writer.stream_writer_endpoint(), Some(AUXILIARY_ENDPOINT));
+    assert_eq!(client.stream_writer_endpoint(), None);
+    for component in [ComponentKind::ResourceManager, ComponentKind::NicDriver,
+        ComponentKind::Service, ComponentKind::RequestHandler, ComponentKind::AuxiliaryHandler] {
+        assert!(!component.is_process());
+        assert_eq!(component.application_endpoint_index(), None);
+        assert!(!component.accepts_reply(AUXILIARY_ENDPOINT, 0, &[component]));
+        assert_eq!(component.stream_writer_endpoint(), None);
+    }
+}
+
+#[test]
 fn private_endpoint_bank_leave_space_for_report_and_dma() {
-    assert_eq!(REGION_BASE, RpcDirection::WebResponse.address() + 4096);
+    assert_eq!(REGION_BASE, RpcDirection::AuxiliaryResponse.address() + 4096);
     assert!(TEST_REPORT + 4096 <= DMA_BASE);
     assert!(DMA_BASE + DMA_BYTES <= 0x1c0000);
 }
@@ -473,17 +521,17 @@ fn expanded_endpoint_bank_never_cover_grants_or_the_driver_stack() {
 
 #[test]
 fn application_socket_grant_excludes_sibling_endpoints() {
-    assert_eq!(application_endpoint_capacity(&[VmRole::App, VmRole::Linux]), THREAD_SLOTS);
-    assert_eq!(application_endpoint_capacity(&[VmRole::Shell, VmRole::Linux]), THREAD_SLOTS - 1);
-    assert_eq!(application_endpoint_capacity(&[VmRole::WriterProcess, VmRole::Linux, VmRole::RecoveryProcess]), 2);
+    assert_eq!(application_endpoint_capacity(&[ComponentKind::RequestHandler, ComponentKind::Process(ProcessBinding::Application)]), THREAD_SLOTS);
+    assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(ProcessBinding::StreamWriter), ComponentKind::Process(ProcessBinding::Application)]), THREAD_SLOTS - 1);
+    assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(ProcessBinding::Dedicated(AUXILIARY_ENDPOINT)), ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::Dedicated(RESERVED_EXEC_ENDPOINT))]), 2);
 }
 
 #[test]
 fn exec_thread_endpoint_bank_fit_the_image_and_do_not_overlap_other_processes() {
     let mut used = [false; SOCKET_ENDPOINTS];
-    let main = application_endpoint_capacity(&[VmRole::ExecChild, VmRole::Linux, VmRole::ForkChild]);
+    let main = application_endpoint_capacity(&[ComponentKind::Process(ProcessBinding::ExecGroup), ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::ForkGroup)]);
     used[..main].fill(true);
-    used[VmRole::ForkChild.application_endpoint_index().unwrap()] = true;
+    used[ComponentKind::Process(ProcessBinding::ForkGroup).application_endpoint_index().unwrap()] = true;
     for thread_index in 0..EXEC_THREADS {
         let endpoint_index = exec_thread_endpoint_index(thread_index);
         assert!(!used[endpoint_index]);
@@ -504,7 +552,7 @@ fn exec_thread_endpoint_bank_fit_the_image_and_do_not_overlap_other_processes() 
     for worker in 0..WORKER_VMS {
         let worker_endpoint = worker_endpoint_index(local_worker(worker));
         for endpoint_index in 0..SOCKET_ENDPOINTS {
-            assert_eq!(VmRole::Worker(worker).accepts_reply(endpoint_index, 0, &[]), endpoint_index == worker_endpoint);
+            assert_eq!(ComponentKind::Process(ProcessBinding::ForkVm(worker)).accepts_reply(endpoint_index, 0, &[]), endpoint_index == worker_endpoint);
         }
     }
     for (i, &endpoint) in THREAD_POOL_ENDPOINTS.iter().enumerate() {
@@ -521,8 +569,8 @@ pub enum RpcDirection {
     Tx,
     Request,
     Response,
-    WebRequest,
-    WebResponse,
+    AuxiliaryRequest,
+    AuxiliaryResponse,
     SocketCall,
     SocketReturn,
 }
@@ -559,8 +607,8 @@ impl RpcDirection {
         Self::Tx,
         Self::Request,
         Self::Response,
-        Self::WebRequest,
-        Self::WebResponse,
+        Self::AuxiliaryRequest,
+        Self::AuxiliaryResponse,
         Self::SocketCall,
         Self::SocketReturn,
     ];
@@ -584,14 +632,14 @@ impl RpcDirection {
         }
     }
     // Socket requests are copied by the monitor. No guest owns the call page.
-    pub const fn guest_writer(self) -> Option<VmRole> {
+    pub const fn guest_writer(self) -> Option<ComponentKind> {
         Some(match self {
-            Self::Rx => VmRole::Nic,
-            Self::Tx | Self::Request | Self::WebRequest => VmRole::Service,
-            Self::Response => VmRole::App,
-            Self::WebResponse => VmRole::Web,
+            Self::Rx => ComponentKind::NicDriver,
+            Self::Tx | Self::Request | Self::AuxiliaryRequest => ComponentKind::Service,
+            Self::Response => ComponentKind::RequestHandler,
+            Self::AuxiliaryResponse => ComponentKind::AuxiliaryHandler,
             Self::SocketCall => return None,
-            Self::SocketReturn => VmRole::Service,
+            Self::SocketReturn => ComponentKind::Service,
         })
     }
     pub const fn reverse(self) -> Self {
@@ -600,8 +648,8 @@ impl RpcDirection {
             Self::Tx => Self::Rx,
             Self::Request => Self::Response,
             Self::Response => Self::Request,
-            Self::WebRequest => Self::WebResponse,
-            Self::WebResponse => Self::WebRequest,
+            Self::AuxiliaryRequest => Self::AuxiliaryResponse,
+            Self::AuxiliaryResponse => Self::AuxiliaryRequest,
             Self::SocketCall => Self::SocketReturn,
             Self::SocketReturn => Self::SocketCall,
         }
@@ -614,7 +662,7 @@ impl RpcDirection {
             Self::SocketReturn => (8..=8 + SOCKET_PAYLOAD).contains(&size),
             Self::Request => size == REQUEST_BYTES,
             Self::Response => size == RESPONSE_BYTES,
-            Self::WebRequest | Self::WebResponse => {
+            Self::AuxiliaryRequest | Self::AuxiliaryResponse => {
                 (TOKEN_BYTES + 1..=TOKEN_BYTES + WEB_LIMIT).contains(&size)
             }
         }

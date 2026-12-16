@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Typed constructors for EPT leaves and guest PTEs; the only code allowed to put a host physical address into a mapping.
 // Only these constructors can produce the address part of a leaf.
-use super::{RpcDirection, GuestRam, VmRole, PAGE, WB};
+use super::{RpcDirection, GuestRam, ComponentKind, PAGE, WB};
 
 #[derive(Clone, Copy)]
 pub(super) enum Perms {
@@ -51,8 +51,8 @@ impl OwnedPage {
         let page = super::SHIM.0.chunks_exact(PAGE).nth(index)?;
         (index >= 2).then(|| Self(page.as_ptr() as u64).leaf(Perms::Read))
     }
-    pub fn rpc_page(ram: &GuestRam, role: VmRole, direction: RpcDirection, page_index: usize) -> Option<EptLeaf> {
-        if role.linux_abi() || page_index >= direction.pages() {
+    pub fn rpc_page(ram: &GuestRam, role: ComponentKind, direction: RpcDirection, page_index: usize) -> Option<EptLeaf> {
+        if role.is_process() || page_index >= direction.pages() {
             return None;
         }
         let perms = if Some(role) == direction.guest_writer() {
@@ -65,8 +65,8 @@ impl OwnedPage {
         let page = ram.endpoint_bank().guest_page(role, direction, page_index)?;
         Some(Self(core::ptr::from_ref(page) as u64).leaf(perms))
     }
-    pub fn stream(ram: &GuestRam, role: VmRole, grant: usize, index: usize, peer: bool) -> Option<EptLeaf> {
-        if role != VmRole::Service { return None; }
+    pub fn stream(ram: &GuestRam, role: ComponentKind, grant: usize, index: usize, peer: bool) -> Option<EptLeaf> {
+        if role != ComponentKind::Service { return None; }
         let pages = ram.endpoint_bank().stream_endpoints(grant, peer)?;
         let address = if index == pages.data.len() {
             core::ptr::from_ref(&pages.flags) as u64
@@ -75,8 +75,8 @@ impl OwnedPage {
         };
         Some(Self(address).leaf(if peer { Perms::Read } else { Perms::Write }))
     }
-    pub fn control(ram: &GuestRam, role: VmRole, page_index: usize) -> Option<EptLeaf> {
-        if role != VmRole::Service { return None; }
+    pub fn control(ram: &GuestRam, role: ComponentKind, page_index: usize) -> Option<EptLeaf> {
+        if role != ComponentKind::Service { return None; }
         let (pair, _) = ram.endpoint_bank().grant(page_index)?;
         Some(Self(core::ptr::from_ref(&pair.1) as u64).leaf(Perms::Read))
     }
