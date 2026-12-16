@@ -53,7 +53,9 @@ impl LockOwners {
 pub(crate) const WAL_LOCKS: usize = 9;
 #[path = "image_filesystem.rs"]
 mod image_filesystem;
-pub use image_filesystem::{ImageDirectory, IndexPart, PackedIndex};
+pub use image_filesystem::{ImageDirectory, IndexPart};
+#[cfg(any(test, kernel_index))]
+pub use image_filesystem::PackedIndex;
 
 pub(crate) fn in_tree(path: &[u8], root: &[u8]) -> bool {
     path.strip_prefix(root).is_some_and(|tail| tail.is_empty() || tail.starts_with(b"/"))

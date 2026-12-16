@@ -5,6 +5,7 @@ host-side Python readers and smoke tests, plus small static probes run as
 guest workloads or against the built shim. Most require diagnostic build
 options; production images reject them.
 
+- [test_network_smoke.py](test_network_smoke.py) — Checks the EPT diagnostic report decoder.
 - [syscall_exits.md](syscall_exits.md): how to rank syscall exits in QEMU and use the shim probes.
 - [syscall_exits.py](syscall_exits.py): reads monitor-owned syscall counters from a local QEMU diagnostic boot.
 - [test_syscall_exits.py](test_syscall_exits.py): unit tests for syscall_exits.py.

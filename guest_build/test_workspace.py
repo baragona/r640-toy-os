@@ -20,6 +20,31 @@ class WorkspaceLayers(unittest.TestCase):
         cls.root = root
         cls.packages = packages
 
+    def test_documented_sources_and_local_links(self):
+        for doc in self.root.rglob("README.md"):
+            if {"target", "out"} & set(doc.relative_to(self.root).parts):
+                continue
+            text = doc.read_text()
+            for path in doc.parent.iterdir():
+                if path.suffix in {".rs", ".S", ".sh", ".py"}:
+                    with self.subTest(source=path):
+                        self.assertIn(path.name, text)
+            for link in re.findall(r"\]\(([^)# ]+)", text):
+                if ":" not in link:
+                    with self.subTest(readme=doc, link=link):
+                        self.assertTrue((doc.parent / link).exists())
+        for package in self.packages:
+            self.assertTrue((package / "README.md").is_file(), package)
+
+    def test_rust_source_whitespace(self):
+        for path in self.root.rglob("*.rs"):
+            if {"target", "out"} & set(path.relative_to(self.root).parts):
+                continue
+            with self.subTest(source=path):
+                data = path.read_bytes()
+                self.assertTrue(data.endswith(b"\n"))
+                self.assertNotRegex(data, rb"(?m)[ \t]+$|\r|^\t")
+
     def allowed_dependencies(self, package):
         abi = self.root / "abi"
         primitives = {self.root / "ipc", self.root / "linux_abi"}

@@ -4,6 +4,7 @@ Each guest binary has its own Cargo package and crate root. The build script sel
 
 The Dockerfile runs [build_guests.sh](build_guests.sh), which reads its deployment options from environment variables.
 
+- [shared_memory_mappings.rs](shared_memory_mappings.rs) — Shared page declarations linked into guest binaries.
 - [build_guests.sh](build_guests.sh) — Validates deployment options and builds every guest ELF image.
 - [guest_entry.rs](guest_entry.rs) — shared entry point and panic handler for all guest roles.
 - [guest_layout.ld](guest_layout.ld) — Linker script for the guest memory layout.

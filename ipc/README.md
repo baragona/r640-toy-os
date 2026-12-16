@@ -182,6 +182,7 @@ The framing belongs to the test driver. The lane carries bytes.
 
 ## Files
 
+- [lib.rs](lib.rs) — Exports the shared transport primitives.
 - [guest_layout.rs](../abi/guest_layout.rs) defines guest addresses, role assignments and IPC budgets.
 - [guest_memory_layout.rs](guest_memory_layout.rs) defines the shared pages.
 - [vcpu_doorbells.rs](vcpu_doorbells.rs) tracks pending wakes and parked vCPUs.

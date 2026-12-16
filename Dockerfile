@@ -105,7 +105,7 @@ ARG APP_FAULT_TEST=0
 ARG TOY_GATEWAY=0x0a000202
 ARG TOY_IPV4=0x0a00020f
 ENV SHIM_IMAGE=/tmp/linux/shim.bin
-ENV RUSTFLAGS="-C link-arg=/timestamp:0"
+ENV CARGO_TARGET_X86_64_UNKNOWN_UEFI_RUSTFLAGS="-C link-arg=/timestamp:0"
 RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     if [ "$LINUX_MODE" = container ] && [ -z "$LINUX_EXEC_CHILD" ] && [ -s "/tmp/extra-linux/$LINUX_EXECUTABLE.path" ]; then export LINUX_EXEC_CHILD="$(cat "/tmp/extra-linux/$LINUX_EXECUTABLE.path")"; fi && \
     export CONTAINER_EXEC_REQUEST=/tmp/container-exec-request WORKLOAD_FILES=/tmp/workload-files.rs && python3 workloads/embed_workload_files.py /tmp/extra-linux "$WORKLOAD_FILES" "$LINUX_EXECUTABLE" && \
@@ -157,6 +157,21 @@ COPY --from=build /tmp/selected-linux/ /
 
 FROM build AS production-check
 RUN test "$SYSCALL_EXITS" = 0 && test "$MONITOR_SERIAL" = 0 && test "$CHECK_GUEST_TABLES" = 0 && test "$LINUX_DIAGNOSTIC" = 0 && test "$APP_FAULT_TEST" = 0
+
+# Independent of the deployment image. Keep model-checker dependencies out of it.
+FROM http-build AS local-check
+ENV CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
+COPY ipc ./ipc
+RUN cd ipc/loom_models && RUSTFLAGS='--cfg loom' cargo test --locked --release && \
+    cargo rustc --locked --features libfuzzer-sys --bin records -- \
+      -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=3 \
+      -Cllvm-args=-sanitizer-coverage-inline-8bit-counters \
+      -Cllvm-args=-sanitizer-coverage-pc-table && \
+    target/debug/records -seed=1 -runs=100000 -max_len=512
+RUN --mount=type=bind,target=/checkout cd /checkout && \
+    python3 -B guest_build/test_workspace.py && \
+    python3 -B -m unittest discover -s diagnostics && \
+    python3 -B -m unittest discover -s workloads
 
 FROM scratch AS production
 COPY --from=production-check /src/target/x86_64-unknown-uefi/release/toy.efi /

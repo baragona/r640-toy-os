@@ -3,7 +3,7 @@
 // Open files: Linux file calls served by the network and file service, over packaged image files, tmpfs, named pipes
 // and an optional in-memory database file. Tracks working directories, cursors and locks per process.
 // Each open has a cursor and lock shared by its duplicates and inherited handles.
-pub(crate) use crate::file_storage::{package, ImageDirectory, IndexPart, PackedIndex};
+pub(crate) use crate::file_storage::{package, ImageDirectory, IndexPart};
 use crate::file_storage::{DatabaseFile, FileBacking, LockOwners, WAL_LOCKS, DIRECTORY_BYTES,
     SQLITE_FILES, RAM_FILE_CAPACITY, tmpfs_file_storage, tmpfs::*};
 #[path = "named_pipe.rs"]

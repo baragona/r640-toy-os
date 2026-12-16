@@ -62,7 +62,7 @@ A slow or stalled peer should block only the work that depends on it. If one cli
 3. **Keep the core generic.** Production code has no knowledge of specific workloads, tests or applications. That knowledge lives at the edges and reaches the core only through general mechanisms.
 4. **Distrust at the boundary, trust inside.** Parse untrusted input once, where it enters, into checked types. Code past that point handles only valid values.
 5. **Contain dangerous code.** Confine `unsafe`, hardware access and shared memory to a few small modules with thorough tests.
-6. **Make feedback fast, local and automatic.** Anyone should be able to build and test with one command and no special environment. A single local check script should run formatting, lints, host tests, fuzzers, Loom models and structural checks, such as dependency layering and README file lists. Run it before every push. There is no hosted CI yet.
+6. **Make feedback fast, local and automatic.** Anyone should be able to build and test with one command and no special environment. Run [./check.sh](check.sh) with Docker Buildx for source whitespace checks, lints, host tests, fuzzers, Loom models and structural checks, such as dependency layering and README file lists. Run it before every push. There is no hosted CI yet.
 7. **Write code to be read.** Format consistently, keep files short, choose names that explain themselves and keep documentation checkable against the code.
 
 ### Not yet goals
