@@ -16,8 +16,7 @@ const NAMED_PIPES: usize = if crate::link::channel::WORKER_VMS == 0 { 0 } else {
 // named files and four anonymous ones before most application tables existed.
 // A small writable directory can use a smaller metadata budget without
 // changing the byte quota or reserving database-sized tables on the stack.
-const MOUNTED_FILES: usize = crate::link::channel::budget(option_env!("CONTAINER_TMPFS_SLOTS"), 192, 256);
-const _: () = assert!(MOUNTED_FILES >= 32);
+const MOUNTED_FILES: usize = crate::link::channel::tmpfs_slots(option_env!("CONTAINER_TMPFS_SLOTS"));
 const IMAGE_TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
     if crate::link::channel::LARGE_KERNEL_STACK { 2 * MOUNTED_FILES } else { MOUNTED_FILES }
 } else if crate::link::channel::CORE_THREADS > 1 {

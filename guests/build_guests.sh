@@ -101,7 +101,6 @@ for image in $images; do (
         mount=${WORKLOAD_TMPFS_PATH:-}
         mib=${WORKLOAD_TMPFS_MIB:-}
         if [ -n "$mount" ]; then
-            export CONTAINER_TMPFS_SLOTS=${WORKLOAD_TMPFS_SLOTS:-}
             export CONTAINER_TMPFS_DIRS=${WORKLOAD_TMPFS_DIRS:-}
             export CONTAINER_TMPFS_PATH_BYTES=${WORKLOAD_TMPFS_PATH_BYTES:-}
         fi
@@ -187,6 +186,11 @@ if (len(path) > 112 or components[0] or any(c in (b"", b".", b"..") for c in com
     sys.exit("invalid container tmpfs mount path")
 PYMOUNT
         export CONTAINER_TMPFS_PATH=$mount
+        case "$image" in
+            kernel) export CONTAINER_TMPFS_SLOTS=${WORKLOAD_TMPFS_SLOTS:-} ;;
+            peer-kernel) export CONTAINER_TMPFS_SLOTS=${PEER_TMPFS_SLOTS:-} ;;
+            loopback-kernel) export CONTAINER_TMPFS_SLOTS=${LOOPBACK_TMPFS_SLOTS:-} ;;
+        esac
     fi
     # The kernel's packaged path index can exceed the space between code and
     # mailboxes. Place its constants in the existing read-only library segment.

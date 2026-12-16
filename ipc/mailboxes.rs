@@ -131,12 +131,21 @@ pub const LARGE_KERNEL_STACK: bool = WORKER_VMS != 0
     || mounted(option_env!("WORKLOAD_TMPFS_MIB"))
     || mounted(option_env!("PEER_TMPFS_MIB"))
     || mounted(option_env!("LOOPBACK_TMPFS_MIB"));
+const DEFAULT_TMPFS_SLOTS: usize = 192;
+pub const fn tmpfs_slots(value: Option<&str>) -> usize {
+    let count = budget(value, DEFAULT_TMPFS_SLOTS, 384);
+    assert!(count >= 32);
+    count
+}
+
 // With a mounted tmpfs, reserve a service-only stack before its file blocks.
 // The unmapped gap below the grant guards against downward stack growth.
 // Large metadata arrays also have temporary copies during service startup.
 // The expanded file/path budgets can put the initial frame above 1 MiB.
 // Use the same workload options in the linker layout and the monitor.
-const EXPANDED_METADATA: bool = budget(option_env!("WORKLOAD_TMPFS_SLOTS"), 192, 256) > 192
+const EXPANDED_METADATA: bool = tmpfs_slots(option_env!("WORKLOAD_TMPFS_SLOTS")) > DEFAULT_TMPFS_SLOTS
+    || tmpfs_slots(option_env!("PEER_TMPFS_SLOTS")) > DEFAULT_TMPFS_SLOTS
+    || tmpfs_slots(option_env!("LOOPBACK_TMPFS_SLOTS")) > DEFAULT_TMPFS_SLOTS
     || budget(option_env!("WORKLOAD_TMPFS_PATH_BYTES"), 112, 256) > 112;
 // Wide records scale with endpoint count. Keep their backing storage out
 // of the fixed low image when the service has a guarded stack grant.
@@ -1055,6 +1064,20 @@ impl<'a> Endpoint<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mounted_file_budget_preserves_defaults_and_accepts_explicit_limits() {
+        assert_eq!(tmpfs_slots(None), 192);
+        assert_eq!(tmpfs_slots(Some("")), 192);
+        assert_eq!(tmpfs_slots(Some("32")), 32);
+        assert_eq!(tmpfs_slots(Some("384")), 384);
+    }
+
+    #[test]
+    #[should_panic(expected = "requested resource exceeds capacity")]
+    fn mounted_file_budget_rejects_oversized_tables() {
+        tmpfs_slots(Some("385"));
+    }
+
     #[test]
     fn an_early_reply_prevents_parking_and_a_late_reply_requests_a_bell() {
         for early in [true, false] {
