@@ -1053,6 +1053,42 @@ fn refill_between_sweeps(service: &mut sockets::Sockets, fd: u64, peer: &guest_m
     clients[1].own.file_table.store(table, Relaxed);
 }
 
+// Exercise a full set of connections, then replace the first while replies
+// remain queued on every other lane. Each reply identifies its own lane.
+fn recycle_busy_client(service: &mut sockets::Sockets, first: u64, address: &[u8]) {
+    use guest_memory_layout::local_stream::Lane;
+    use service_request_encoding::*;
+
+    let mut pending = Vec::new();
+    for lane in Lane::all().into_iter().skip(1) {
+        let fd = request(service, 0, [SOCKET, 2, 1, 6], &[]).0;
+        let socket = u64::try_from(fd).unwrap();
+        let remote = remote_stream(0, lane.index());
+        remote.set_listening(true);
+        assert_eq!(request(service, 0, [CONNECT, socket, 0, 16], address).0, 0);
+        assert!(remote.accept());
+        let byte = lane.index() as u8;
+        assert_eq!(remote.write(&[byte]), Ok(1));
+        pending.push((socket, remote, byte));
+    }
+
+    let peer = remote_stream(0, 0);
+    assert_eq!(request(service, 0, [CLOSE, first, 0, 0], &[]).0, 0);
+    peer.release();
+    peer.rearm();
+    assert_eq!(request(service, 0, [SOCKET, 2, 1, 6], &[]).0, first as i64);
+    assert_eq!(request(service, 0, [CONNECT, first, 0, 16], address).0, 0);
+    assert!(peer.accept());
+
+    for (socket, remote, byte) in pending.into_iter().rev() {
+        assert_eq!(request(service, 0, [READ, socket, 0, 1], &[]), (1, vec![byte]));
+        assert_eq!(request(service, 0, [CLOSE, socket, 0, 0], &[]).0, 0);
+        remote.release();
+        remote.rearm();
+        remote.set_listening(false);
+    }
+}
+
 fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     use service_request_encoding::*;
     let peer = remote_stream(0, 0);
@@ -1096,6 +1132,7 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
         for socket in pending {
             assert_eq!(request(service, 0, [CLOSE, socket, 0, 0], &[]).0, 0);
         }
+        recycle_busy_client(service, fd, &address);
         // A second connection to the same grant can progress while the first is open.
         let spare = remote_stream(0, 1);
         spare.set_listening(true);
