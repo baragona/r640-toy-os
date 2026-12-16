@@ -300,7 +300,7 @@ fn leased_peer_endpoint_bank_exclude_all_process_leaders() {
     }
     for endpoint_index in 1..=THREAD_POOL_LIMIT {
         assert!(endpoint_index < PEER_THREAD_CAPACITY);
-        assert!(!ComponentKind::Process(ProcessBinding::Peer).accepts_reply(endpoint_index, 0, &[]));
+        assert!(!ComponentKind::Process(ProcessBinding::SHARED_POOL).accepts_reply(endpoint_index, 0, &[]));
     }
 }
 

@@ -158,11 +158,10 @@ impl GuestRam {
         else { self.extra_stacks().start + (thread_index - PREFIX_STACKS + 1) * 2 * PAGE }
     }
 }
-fn context_count(role: ComponentKind, ram: &GuestRam) -> usize {
+fn context_count(role: ComponentKind) -> usize {
     match role {
         ComponentKind::Process(ProcessBinding::Application) => super::guest_memory_layout::APPLICATION_THREADS,
-        ComponentKind::Process(ProcessBinding::Peer) => super::guest_memory_layout::PEER_THREAD_CAPACITY,
-        ComponentKind::Process(ProcessBinding::ImageEndpoints(_)) => ram.rpc_endpoints().process_layout().map_or(0, |layout| layout.threads),
+        ComponentKind::Process(ProcessBinding::ImageEndpoints(grant)) => grant.threads,
         ComponentKind::Process(ProcessBinding::ExecGroup) => super::guest_memory_layout::EXEC_THREADS,
         ComponentKind::Process(ProcessBinding::ForkGroup) => super::guest_memory_layout::CORE_THREADS,
         ComponentKind::Process(ProcessBinding::ForkVm(_)) => super::guest_memory_layout::MAX_THREAD_CONTEXTS,
@@ -1390,9 +1389,9 @@ impl ExtendedPageTable {
     /// reload leaves the process stopped. Device and service images are ineligible.
     pub(super) fn reload_process(&mut self, ram: &GuestRam, role: ComponentKind, elf: &[u8]) -> Option<usize> {
         let reloadable = super::guest_memory_layout::FORK_GROUP_ENABLED && matches!(role, ComponentKind::Process(ProcessBinding::Application) | ComponentKind::Process(ProcessBinding::ForkVm(_)) | ComponentKind::Process(ProcessBinding::ForkGroup) | ComponentKind::Process(ProcessBinding::ExecGroup))
-            || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, ComponentKind::Process(ProcessBinding::ExecGroup) | ComponentKind::Process(ProcessBinding::Peer))
+            || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, ComponentKind::Process(ProcessBinding::ExecGroup))
             || super::guest_memory_layout::PEER_FORK && matches!(role, ComponentKind::Process(ProcessBinding::ForkVm(_)))
-            || matches!(role, ComponentKind::Process(ProcessBinding::ImageEndpoints(_))) && ram.rpc_endpoints().process_layout().is_some_and(|s| s.fork_vms != 0);
+            || matches!(role, ComponentKind::Process(ProcessBinding::ImageEndpoints(grant)) if grant.can_exec);
         if !reloadable {
             return None;
         }
@@ -1465,7 +1464,7 @@ impl ExtendedPageTable {
         if let Some(bank) = ram.high() {
             let mut low = false;
             let private_low_image = matches!(role, ComponentKind::Process(ProcessBinding::ForkVm(_)))
-                || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, ComponentKind::Process(ProcessBinding::Application) | ComponentKind::Process(ProcessBinding::Peer) | ComponentKind::Process(ProcessBinding::ImageEndpoints(_)) | ComponentKind::Process(ProcessBinding::ExecGroup));
+                || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, ComponentKind::Process(ProcessBinding::Application) | ComponentKind::Process(ProcessBinding::ImageEndpoints(_)) | ComponentKind::Process(ProcessBinding::ExecGroup));
             if MEMORY_BANK_BASE == STACK_TOP && private_low_image && u16_at(elf, 16)? == 2 {
                 let ph = usize::try_from(u64_at(elf, 32)?).ok()?;
                 for i in 0..usize::from(u16_at(elf, 56)?) {
@@ -1560,7 +1559,7 @@ impl ExtendedPageTable {
         {
             ram.word(GDT + i * 8, desc);
         }
-        for thread_index in 0..context_count(role, ram) {
+        for thread_index in 0..context_count(role) {
             let base = tss_address(thread_index);
             let descriptor = ((base as u64) << 16) | (0x8b << 40) | (TSS_BYTES - 1) as u64;
             ram.word(GDT + tss_selector(thread_index), descriptor);
@@ -2115,7 +2114,9 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
         assert_eq!(call.bits() & !(PAGE as u64 - 1), control);
         assert_eq!(call.bits() & 7, READ);
     }
-    for role in [ComponentKind::ResourceManager, ComponentKind::UdpPingResponder, ComponentKind::HttpResponder, ComponentKind::NicDriver, ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::Peer), ComponentKind::Process(ProcessBinding::ImageEndpoints(0)), ComponentKind::Process(ProcessBinding::ForkVm(0)), ComponentKind::Process(ProcessBinding::ForkGroup),
+    let layouts = crate::guest_memory_layout::process_layout::<1>(0, &[(1, 0)]);
+    let grant = crate::guest_memory_layout::ImageGrant::from_layout(0, &layouts).unwrap();
+    for role in [ComponentKind::ResourceManager, ComponentKind::UdpPingResponder, ComponentKind::HttpResponder, ComponentKind::NicDriver, ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::SHARED_POOL), ComponentKind::Process(ProcessBinding::ImageEndpoints(grant)), ComponentKind::Process(ProcessBinding::ForkVm(0)), ComponentKind::Process(ProcessBinding::ForkGroup),
         ComponentKind::Process(ProcessBinding::ExecGroup), ComponentKind::Process(ProcessBinding::SingleEndpoint { index: crate::guest_memory_layout::AUXILIARY_ENDPOINT, closes_stream: false }), ComponentKind::Process(ProcessBinding::SingleEndpoint { index: crate::guest_memory_layout::RESERVED_EXEC_ENDPOINT, closes_stream: false }), ComponentKind::Process(ProcessBinding::stream_writer())] {
         for direction in [RpcDirection::SocketCall, RpcDirection::SocketReturn] {
             for page_index in 0..direction.pages() {

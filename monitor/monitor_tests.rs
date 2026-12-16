@@ -1372,10 +1372,10 @@ fn both_image_executables_load_their_own_interpreter() {
     let mut tables = [ExtendedPageTable::new(), ExtendedPageTable::new()];
     for ((ram, role, elf), table) in [
         (&MAIN, guest_memory_layout::ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM),
-        (&PEER, guest_memory_layout::ComponentKind::Process(ProcessBinding::Peer), include_bytes!(env!("PEER_PROGRAM")).as_slice()),
+        (&PEER, guest_memory_layout::ComponentKind::Process(ProcessBinding::SHARED_POOL), include_bytes!(env!("PEER_PROGRAM")).as_slice()),
     ].into_iter().zip(&mut tables) {
         table.init(ram, role, elf).expect("load ELF with its image interpreter");
-        let contexts = if role == guest_memory_layout::ComponentKind::Process(ProcessBinding::Peer) {
+        let contexts = if role == guest_memory_layout::ComponentKind::Process(ProcessBinding::SHARED_POOL) {
             guest_memory_layout::PEER_THREAD_CAPACITY
         } else { guest_memory_layout::APPLICATION_THREADS };
         for thread_index in 0..contexts {
@@ -1431,11 +1431,11 @@ fn both_image_executables_load_their_own_interpreter() {
             let alias = code + guest_memory::LINUX_END;
             assert!(alias >= 1 << 30);
             assert_eq!((tables[1].permissions(code), tables[1].permissions(alias)), (1, 5));
-            tables[1].check_isolation(&PEER, guest_memory_layout::ComponentKind::Process(ProcessBinding::Peer));
+            tables[1].check_isolation(&PEER, guest_memory_layout::ComponentKind::Process(ProcessBinding::SHARED_POOL));
             PEER.change_anonymous(code, PAGE, None).unwrap();
             assert_eq!(tables[1].permissions(alias), 0);
         }
-        tables[1].check_isolation(&PEER, guest_memory_layout::ComponentKind::Process(ProcessBinding::Peer));
+        tables[1].check_isolation(&PEER, guest_memory_layout::ComponentKind::Process(ProcessBinding::SHARED_POOL));
     }
     let request = include_bytes!(env!("PEER_LAUNCH"));
     let mut launch = exec_arguments::ExecArguments::new();
@@ -1469,13 +1469,13 @@ fn both_image_executables_load_their_own_interpreter() {
         assert!(PEER.write(address, b"old process"));
         let replacement = peer::FILES.iter().find(|(path, _)| *path == "/usr/bin/bash")
             .map_or(include_bytes!(env!("PEER_PROGRAM")).as_slice(), |(_, image)| *image);
-        tables[1].reload_process(&PEER, guest_memory_layout::ComponentKind::Process(ProcessBinding::Peer), replacement).unwrap();
+        tables[1].reload_process(&PEER, guest_memory_layout::ComponentKind::Process(ProcessBinding::SHARED_POOL), replacement).unwrap();
         assert!(!PEER.user_range(address, guest_memory::PAGE, true));
         // A shell which replaced its image forks from that new executable.
         static CHILD_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
         static CHILD: GuestRam = GuestRam::with_test_bank(&CHILD_BANK, peer::FILES, &guest_memory::PEER_ENDPOINTS);
         let mut child_ept = ExtendedPageTable::new();
-        child_ept.init(&CHILD, guest_memory_layout::ComponentKind::Process(ProcessBinding::Peer), replacement).unwrap();
+        child_ept.init(&CHILD, guest_memory_layout::ComponentKind::Process(ProcessBinding::SHARED_POOL), replacement).unwrap();
         let page = PEER.map_anonymous(guest_memory::PAGE, 3).unwrap();
         assert!(PEER.write(page, b"parent"));
         assert!(PEER.copy_process_image(&MAIN).is_none());
@@ -1487,8 +1487,8 @@ fn both_image_executables_load_their_own_interpreter() {
         assert!(CHILD.write(page, b"child!"));
         assert!(PEER.read(page, &mut data));
         assert_eq!(&data, b"parent");
-        child_ept.check_isolation(&CHILD, guest_memory_layout::ComponentKind::Process(ProcessBinding::Peer));
-        tables[1].check_isolation(&PEER, guest_memory_layout::ComponentKind::Process(ProcessBinding::Peer));
+        child_ept.check_isolation(&CHILD, guest_memory_layout::ComponentKind::Process(ProcessBinding::SHARED_POOL));
+        tables[1].check_isolation(&PEER, guest_memory_layout::ComponentKind::Process(ProcessBinding::SHARED_POOL));
         tables[0].check_isolation(&MAIN, guest_memory_layout::ComponentKind::Process(ProcessBinding::Application));
     }
 }
@@ -1601,7 +1601,7 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
     static SOURCE: GuestRam = bank(&SOURCE_BANK);
     static CHILD: GuestRam = bank(&CHILD_BANK);
     #[cfg(peer_image_test)]
-    let (elf, source_role, child_role) = (include_bytes!(env!("PEER_PROGRAM")), guest_memory_layout::ComponentKind::Process(ProcessBinding::Peer), guest_memory_layout::ComponentKind::Process(ProcessBinding::ForkVm(0)));
+    let (elf, source_role, child_role) = (include_bytes!(env!("PEER_PROGRAM")), guest_memory_layout::ComponentKind::Process(ProcessBinding::SHARED_POOL), guest_memory_layout::ComponentKind::Process(ProcessBinding::ForkVm(0)));
     #[cfg(not(peer_image_test))]
     let (elf, source_role, child_role) = (crate::TEST_PROGRAM, guest_memory_layout::ComponentKind::Process(ProcessBinding::Application), guest_memory_layout::ComponentKind::Process(ProcessBinding::ForkGroup));
     let mut parent = ExtendedPageTable::new();
@@ -1956,7 +1956,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     SERVICE.publish_file_data().unwrap();
     assert!(SERVICE.publish_file_data().is_none());
     let mut ept = ExtendedPageTable::new();
-    ept.init(&CLIENT, ComponentKind::Process(ProcessBinding::Peer), include_bytes!(env!("PEER_PROGRAM"))).unwrap();
+    ept.init(&CLIENT, ComponentKind::Process(ProcessBinding::SHARED_POOL), include_bytes!(env!("PEER_PROGRAM"))).unwrap();
     assert_eq!(FOREIGN.map_tmpfs(0, PAGE, 3), Err(19));
     let endpoint = BANK.socket_endpoint(0).unwrap();
     let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
@@ -2026,7 +2026,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     assert!(CLIENT.read(alias + PAGE - 1, &mut data));
     assert_eq!(&data, b"ab");
     assert_eq!(CLIENT.change_anonymous(addr, PAGE, Some(5)), Err(22));
-    ept.check_isolation(&CLIENT, ComponentKind::Process(ProcessBinding::Peer));
+    ept.check_isolation(&CLIENT, ComponentKind::Process(ProcessBinding::SHARED_POOL));
     CLIENT.change_anonymous(addr, 2 * PAGE, None).unwrap();
     assert_eq!(refs.load(Acquire), 1);
     CLIENT.release_shared();
@@ -2052,7 +2052,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     assert_eq!(ept.permissions(ro), 0);
     CLIENT.change_anonymous(ro, PAGE, Some(1)).unwrap();
     assert_eq!(ept.permissions(ro), 1);
-    ept.check_isolation(&CLIENT, ComponentKind::Process(ProcessBinding::Peer));
+    ept.check_isolation(&CLIENT, ComponentKind::Process(ProcessBinding::SHARED_POOL));
     CLIENT.release_shared();
     assert_eq!(refs.load(Acquire), 0);
     // Keep a small mapping live so the file crosses a leaf-table boundary.
@@ -2070,7 +2070,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
         CLIENT.change_anonymous(first, STACK_TOP, None).unwrap();
         assert_eq!(ept.permissions(first + offset + 1), 0);
         assert_eq!(ept.permissions(second + offset + 1), 1);
-        ept.check_isolation(&CLIENT, ComponentKind::Process(ProcessBinding::Peer));
+        ept.check_isolation(&CLIENT, ComponentKind::Process(ProcessBinding::SHARED_POOL));
         CLIENT.release_shared();
         assert_eq!(refs.load(Acquire), 0);
     }

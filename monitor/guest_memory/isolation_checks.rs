@@ -250,7 +250,7 @@ impl ExtendedPageTable {
                 } else if ram.extra_stacks().contains(&gpa) {
                     Some(PREFIX_STACKS + (gpa - ram.extra_stacks().start) / (2 * PAGE))
                 } else { None };
-                if let Some(thread_index) = trap_thread_index.filter(|&s| role.is_process() && s < context_count(role, ram)) {
+                if let Some(thread_index) = trap_thread_index.filter(|&s| role.is_process() && s < context_count(role)) {
                     let top = ram.trap_stack_top(thread_index);
                     let rsp0 = ram.table_word(tss_address(thread_index) + 4) as usize;
                     assert_eq!(rsp0 % 16, 0);

@@ -389,13 +389,44 @@ pub enum ComponentKind {
     Process(ProcessBinding),
 }
 
+/// Resources assigned to an image. Pooled helpers have separate reply
+/// grants, so the image's thread and reply counts can differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ImageGrant {
+    pub layout_index: Option<usize>,
+    pub threads: usize,
+    pub can_exec: bool,
+    replies: usize,
+}
+
+impl ImageGrant {
+    pub const fn shared_pool() -> Self {
+        Self {
+            layout_index: None,
+            threads: PEER_THREAD_CAPACITY,
+            can_exec: CONTAINER_PROCESS,
+            replies: if PEER_FORK { 1 } else { PEER_THREAD_CAPACITY },
+        }
+    }
+
+    pub const fn from_layout(index: usize, layouts: &[ProcessLayout]) -> Option<Self> {
+        if index >= layouts.len() { return None; }
+        let layout = &layouts[index];
+        Some(Self {
+            layout_index: Some(index),
+            threads: layout.threads,
+            can_exec: layout.fork_vms != 0,
+            replies: layout.threads,
+        })
+    }
+}
+
 // Stable routing information for an address space. Its lifecycle is tracked
 // separately by the monitor, so an exit never changes a component's grants.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProcessBinding {
     Application,
-    Peer,
-    ImageEndpoints(usize),
+    ImageEndpoints(ImageGrant),
     ForkVm(usize),
     ForkGroup,
     ExecGroup,
@@ -426,7 +457,7 @@ impl ComponentKind {
 
     pub fn accepts_reply(self, endpoint_index: usize, vcpu_index: usize, roles: &[Self]) -> bool {
         let Self::Process(binding) = self else { return false };
-        binding.accepts_reply(endpoint_index, vcpu_index, roles, &PROCESS_LAYOUTS)
+        binding.accepts_reply(endpoint_index, vcpu_index, roles)
     }
 
     pub const fn is_process(self) -> bool {
@@ -442,13 +473,15 @@ impl ComponentKind {
 }
 
 impl ProcessBinding {
+    pub const SHARED_POOL: Self = Self::ImageEndpoints(ImageGrant::shared_pool());
+
     pub const fn stream_writer() -> Self {
         Self::SingleEndpoint { index: AUXILIARY_ENDPOINT, closes_stream: true }
     }
 
     pub const fn endpoint_index(self) -> usize {
         match self {
-            Self::Application | Self::ImageEndpoints(_) | Self::Peer => 0,
+            Self::Application | Self::ImageEndpoints(_) => 0,
             Self::ForkVm(index) => fork_vm_endpoint_index(local_fork_vm(index)),
             Self::ForkGroup => core_thread_endpoint_index(0),
             Self::ExecGroup => exec_thread_endpoint_index(0),
@@ -456,16 +489,14 @@ impl ProcessBinding {
         }
     }
 
-    fn accepts_reply(self, endpoint: usize, vcpu: usize, components: &[ComponentKind], layouts: &[ProcessLayout]) -> bool {
+    fn accepts_reply(self, endpoint: usize, vcpu: usize, components: &[ComponentKind]) -> bool {
         match self {
             Self::Application => vcpu < application_endpoint_capacity(components)
                 && endpoint == application_thread_endpoint_index(vcpu),
-            Self::ImageEndpoints(index) => vcpu == 0 && layouts.get(index)
-                .is_some_and(|layout| endpoint < layout.threads),
-            Self::Peer if !PEER_FORK => endpoint < PEER_THREAD_CAPACITY,
+            Self::ImageEndpoints(grant) => vcpu == 0 && endpoint < grant.replies,
             Self::ExecGroup => (0..EXEC_THREADS).any(|i| exec_thread_endpoint_index(i) == endpoint),
             Self::ForkGroup => (0..CORE_THREADS).any(|i| core_thread_endpoint_index(i) == endpoint),
-            Self::Peer | Self::ForkVm(_) | Self::SingleEndpoint { .. } =>
+            Self::ForkVm(_) | Self::SingleEndpoint { .. } =>
                 endpoint == self.endpoint_index(),
         }
     }
@@ -485,7 +516,8 @@ pub fn application_endpoint_capacity(roles: &[ComponentKind]) -> usize {
 fn replies_are_bounded_by_the_granted_image() {
     let layouts = process_layout::<2>(0, &[(1, 0), (2, 0)]);
     let accepts = |image, endpoint, vcpu| {
-        ProcessBinding::ImageEndpoints(image).accepts_reply(endpoint, vcpu, &[], &layouts)
+        ImageGrant::from_layout(image, &layouts).is_some_and(|grant|
+            ProcessBinding::ImageEndpoints(grant).accepts_reply(endpoint, vcpu, &[]))
     };
     assert!(accepts(0, 0, 0));
     assert!(!accepts(0, 1, 0));

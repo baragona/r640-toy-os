@@ -9,6 +9,7 @@ IA32_KERNEL_GS_BASE retain their vendor spelling in documentation.
 | --- | --- | --- |
 | component_kind | What runs in a VM. Only a process has a ProcessBinding | =vmrole primary_* second_* third_* fourth_* nested_* sql web shell =v8* |
 | process_binding | Static assignment of process endpoints and stream ownership | |
+| image_grant | Thread budget, reply endpoints and exec permission assigned to an image | |
 | process_state | Runtime lifecycle of a process, maintained separately from its binding | |
 | monitor | Hypervisor that enforces isolation and grants | |
 | vm | Guest isolated by EPT | |
