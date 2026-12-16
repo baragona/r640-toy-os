@@ -2,7 +2,7 @@
 //! Sparse private data above the first PML4 slot. Only the monitor's records
 //! determine the backing used for syscall copies, never a guest page walk.
 #[cfg(test)]
-use crate::guest_memory_layout::ProcessBinding;
+use crate::guest_memory_layout::ProcessGrants;
 use super::{GuestPhys, GuestVirt, GuestPage, OwnedPage, PAGE, GuestRam, Relaxed, reservations::AddressReservations, guest_page_tables};
 
 pub(super) use super::reservations::START;
@@ -435,7 +435,7 @@ fn sparse_commit_uses_only_the_private_heap() {
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     RAM.set_heap_budget(HeapBudget::pages(4).unwrap());
     let mut ept = ExtendedPageTable::new();
-    ept.init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+    ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let base = RAM.reserve_address_space(START, 32 << 30).unwrap();
     let addr = base + PAGE;
     let floor = RAM.program_break(0);
@@ -464,11 +464,11 @@ fn sparse_commit_uses_only_the_private_heap() {
         assert!((floor..floor + 4 * PAGE).contains(&entry));
     }
     assert_eq!(RAM.physical(entry), RAM.physical(addr));
-    ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+    ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
     let pte = RAM.11.wait(|s| s.entry(addr, 12)).unwrap();
     RAM.word(pte, GuestPage::Write.encode(GuestPhys(floor)));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-        ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application)))).is_err());
+        ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION)))).is_err());
     RAM.word(pte, GuestPage::Write.encode(GuestPhys(entry)));
     RAM.change_anonymous(addr, PAGE, Some(0)).unwrap();
     assert!(!RAM.user_range(addr, 1, false));
@@ -511,7 +511,7 @@ fn sparse_commit_spans_more_than_64_leaf_tables() {
     const STRIDE: usize = 1 << 21;
     const COUNT: usize = if RUNS < 65 { RUNS } else { 65 };
     RAM.set_heap_budget(HeapBudget::pages(160).unwrap());
-    ept.init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+    ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let base = RAM.reserve_address_space(START, COUNT * STRIDE).unwrap();
     for i in 0..COUNT {
         let addr = base + i * STRIDE;
@@ -519,7 +519,7 @@ fn sparse_commit_spans_more_than_64_leaf_tables() {
         assert!(RAM.write(addr, &[i as u8]));
         assert!(!RAM.user_range(addr + PAGE, PAGE, false));
     }
-    ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+    ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
     for i in 0..COUNT {
         let addr = base + i * STRIDE;
         let mut byte = [0];
@@ -529,7 +529,7 @@ fn sparse_commit_spans_more_than_64_leaf_tables() {
         // Release the untouched gap too, keeping the reservation contiguous.
         RAM.change_anonymous(addr + PAGE, STRIDE - PAGE, None).unwrap();
     }
-    ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+    ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
 }
 
 #[test]
@@ -541,7 +541,7 @@ fn sparse_commit_budget_is_reusable() {
     let mut data = [0; 4];
     // Leave spare heap pages so only the run budget limits these commitments.
     RAM.set_heap_budget(HeapBudget::pages((RUNS + 16) as u32).unwrap());
-    ept.init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+    ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let region = RAM.reserve_address_space(START, (RUNS + 1) * PAGE).unwrap();
     for i in 0..RUNS {
         RAM.change_anonymous(region + i * PAGE, PAGE, Some(3)).unwrap();
@@ -557,7 +557,7 @@ fn sparse_commit_budget_is_reusable() {
     assert!(!RAM.user_range(region, PAGE, false));
     assert!(RAM.read(next, &mut data));
     assert_eq!(data, [0; 4]);
-    ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+    ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
 }
 
 #[test]
@@ -567,7 +567,7 @@ fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     RAM.set_heap_budget(HeapBudget::pages(5).unwrap());
     let mut ept = ExtendedPageTable::new();
-    ept.init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+    ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     if !RAM.has_file_views() { return; }
     let size = 512 << 20;
     let base = RAM.reserve_address_space(START, size).unwrap();
@@ -601,7 +601,7 @@ fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
     assert_eq!(bytes, [0; 4]);
     assert!(!RAM.user_range(base, 1, true));
     assert!(RAM.user_range(base + PAGE, 1, true));
-    ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+    ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
     assert!(RAM.sparse_page_fault(base, 7));
     assert_eq!(ept.permissions(frame + LINUX_END), 0);
     assert_eq!(ept.permissions(frame), 3);
@@ -623,12 +623,12 @@ fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
     assert!(!RAM.sparse_page_fault(builtins, 7));
     assert!(!RAM.write(builtins, b"patch"));
     assert!(RAM.executable_address(builtins as u64));
-    ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+    ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
     RAM.change_anonymous(builtins, PAGE, Some(3)).unwrap();
     assert!(!RAM.executable_address(builtins as u64));
     assert!(RAM.write(builtins, b"patch"));
     RAM.change_anonymous(base, size, None).unwrap();
-    ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+    ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
 }
 
 #[test]
@@ -640,7 +640,7 @@ fn sparse_unmap_returns_table_frames_to_the_private_heap() {
     // still owns its path even when its leaf entry looks empty.
     RAM.set_heap_budget(HeapBudget::pages(5).unwrap());
     let mut ept = ExtendedPageTable::new();
-    ept.init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+    ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     for i in 0..3 {
         let a = RAM.reserve_address_space(START + (i << 30), 2 * PAGE).unwrap();
         let b = a + PAGE;
@@ -675,5 +675,5 @@ fn sparse_unmap_returns_table_frames_to_the_private_heap() {
     assert_eq!(data, *b"y");
     assert!(!RAM.user_range(a, 1, true));
     assert!(!RAM.user_range(b, 1, true));
-    ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+    ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
 }

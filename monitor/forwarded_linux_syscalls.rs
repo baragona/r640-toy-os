@@ -1028,7 +1028,7 @@ impl SyscallState {
 
 #[cfg(test)]
 mod tests {
-    use crate::guest_memory_layout::ProcessBinding;
+    use crate::guest_memory_layout::ProcessGrants;
     use super::*;
     static RAM: GuestRam = GuestRam::new();
 
@@ -1189,7 +1189,7 @@ mod tests {
         static BANK: RpcEndpointTable = RpcEndpointTable::new();
         static HIGH: LinuxPages = LinuxPages::new();
         static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
-        ExtendedPageTable::new().init(&MAPPED, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+        ExtendedPageTable::new().init(&MAPPED, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
         let endpoint = BANK.socket_endpoint(0).unwrap();
         let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
@@ -1236,7 +1236,7 @@ mod tests {
         static BANK: RpcEndpointTable = RpcEndpointTable::new();
         static HIGH: LinuxPages = LinuxPages::new();
         static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
-        ExtendedPageTable::new().init(&MAPPED, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+        ExtendedPageTable::new().init(&MAPPED, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
         let endpoint = BANK.socket_endpoint(0).unwrap();
         let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
@@ -1272,7 +1272,7 @@ mod tests {
         static BANK: RpcEndpointTable = RpcEndpointTable::new();
         static HIGH: LinuxPages = LinuxPages::new();
         static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
-        ExtendedPageTable::new().init(&MAPPED, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+        ExtendedPageTable::new().init(&MAPPED, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
         let endpoint = BANK.socket_endpoint(0).unwrap();
         let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
@@ -1456,7 +1456,7 @@ mod tests {
         static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
         RAM.set_heap_budget(HeapBudget::pages(16).unwrap());
         let mut ept = ExtendedPageTable::new();
-        ept.init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+        ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
         let top = RAM.map_anonymous(7 * PAGE, 3).unwrap();
         let guard = RAM.map_anonymous(PAGE, 3).unwrap();
         RAM.change_anonymous(top, 7 * PAGE, None).unwrap();
@@ -1479,13 +1479,13 @@ mod tests {
         buf.fill(0);
         assert!(RAM.read(base, &mut buf));
         assert!(buf.iter().all(|&b| b == 42));
-        ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+        ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
         RAM.change_anonymous(base, len, None).unwrap();
         assert_eq!(RAM.allocation_stats(), before);
         assert!(!RAM.user_range(base, 1, false));
         assert!(RAM.read(guard, &mut buf[..1]));
         assert_eq!(buf[0], b'G');
-        ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+        ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
     }
 
     #[test]
@@ -1495,7 +1495,7 @@ mod tests {
         static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
         RAM.set_heap_budget(HeapBudget::pages(801).unwrap());
         let mut ept = ExtendedPageTable::new();
-        ept.init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+        ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
         let top = RAM.map_anonymous(400 * PAGE, 3).unwrap();
         let guard = RAM.map_anonymous(PAGE, 3).unwrap();
         assert!(RAM.write(guard, b"g"));
@@ -1510,7 +1510,7 @@ mod tests {
         assert!(RAM.user_range(base, len, true));
         assert_eq!(RAM.allocation_stats()[2], 96 * PAGE);
         assert!(RAM.write(base + 512 * PAGE - 2, b"data"));
-        ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+        ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
         RAM.change_anonymous(base, len, None).unwrap();
         assert_eq!(RAM.allocation_stats(), before);
         let mut byte = [0];
@@ -1525,7 +1525,7 @@ mod tests {
         static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
         RAM.set_heap_budget(HeapBudget::pages(192).unwrap());
         let mut ept = ExtendedPageTable::new();
-        ept.init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+        ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
         // Twelve small holes separated by live pages. Even the largest
         // hole is too small for a single half-megabyte allocation.
         let pool = RAM.map_anonymous(192 * PAGE, 3).unwrap();
@@ -1541,7 +1541,7 @@ mod tests {
             assert_eq!(RAM.allocation_stats()[2], 50 * PAGE);
             assert_eq!(super::anonymous_mapping(&RAM, 0, len, 3, 0x22), Err(12));
             assert!(RAM.write(base + len - 1, b"x"));
-            ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+            ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
             RAM.change_anonymous(base, len, None).unwrap();
             assert_eq!(RAM.allocation_stats(), before);
         }
@@ -1554,7 +1554,7 @@ mod tests {
         static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
         RAM.set_heap_budget(HeapBudget::pages(12).unwrap());
         let mut ept = ExtendedPageTable::new();
-        ept.init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+        ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
         let before = RAM.allocation_stats();
         let len = 300 << 20;
         let base = super::anonymous_mapping(&RAM, 0, len, 3, 0x22).unwrap();
@@ -1573,13 +1573,13 @@ mod tests {
         RAM.change_anonymous(base + PAGE, PAGE, Some(0)).unwrap();
         assert!(!RAM.sparse_page_fault(base + PAGE, 6));
         assert!(RAM.sparse_page_fault(base + 2 * PAGE, 4));
-        ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+        ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
         RAM.change_anonymous(base, len, None).unwrap();
         assert!(!RAM.sparse_page_fault(tail, 6));
         assert_eq!(RAM.allocation_stats(), before);
         assert_eq!(RAM.reserve_address_space(base, len), Ok(base));
         assert!(!RAM.sparse_page_fault(base, 6));
-        ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+        ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
     }
 
     #[test]
@@ -1590,13 +1590,13 @@ mod tests {
         // Three table pages and one data page leave no room for another fault.
         RAM.set_heap_budget(HeapBudget::pages(4).unwrap());
         let mut ept = ExtendedPageTable::new();
-        ept.init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+        ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
         let before = RAM.allocation_stats();
         let len = 8 << 20;
         // A sub-threshold buffer still requires physical backing up front.
         assert_eq!(super::anonymous_mapping(&RAM, 0, 1 << 20, 3, 0x22), Err(12));
         assert_eq!(RAM.allocation_stats(), before);
-        ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+        ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
         let base = super::anonymous_mapping(&RAM, 0, len, 3, 0x22).unwrap();
         assert!(!RAM.sparse_page_fault(base + PAGE, 6));
         assert!(!RAM.sparse_page_fault(usize::MAX, 4));
@@ -1607,7 +1607,7 @@ mod tests {
         RAM.change_anonymous(base, len, None).unwrap();
         assert_eq!(RAM.allocation_stats(), before);
         assert!(!RAM.sparse_page_fault(base + PAGE, 6));
-        ept.check_isolation(&RAM, ComponentKind::Process(ProcessBinding::Application));
+        ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
     }
 
     #[test]
@@ -1616,7 +1616,7 @@ mod tests {
         static HIGH: LinuxPages = LinuxPages::new();
         static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
         let mut ept = ExtendedPageTable::new();
-        ept.init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+        ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
         let before = RAM.allocation_stats();
         let len = 8 << 20;
         assert!(before[3] >= len);
@@ -1660,7 +1660,7 @@ mod tests {
         static HIGH: LinuxPages = LinuxPages::new();
         static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
         let mut ept = ExtendedPageTable::new();
-        ept.init(&RAM, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+        ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
         let base = RAM.map_anonymous(2 * PAGE, 3).unwrap();
         let start = base + PAGE - 2;
         let mut out = [0xaa; 5];
@@ -1685,7 +1685,7 @@ mod tests {
         static HIGH: super::super::guest_memory::LinuxPages = super::super::guest_memory::LinuxPages::new();
         static MAPPED: GuestRam = GuestRam::with_linux_pages(&HIGH);
         ExtendedPageTable::new()
-            .init(&MAPPED, ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM)
+            .init(&MAPPED, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM)
             .unwrap();
         let dst = STACK_TOP - 4096;
         let endpoint = APPLICATION_ENDPOINTS.socket_endpoint(0).unwrap();

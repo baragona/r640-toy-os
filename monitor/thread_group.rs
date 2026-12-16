@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Linux threads and processes in worker VMs: thread table, futexes, clone/vfork/wait, signals, and helper-thread pools.
 #[cfg(test)]
-use crate::guest_memory_layout::ProcessBinding;
+use crate::guest_memory_layout::ProcessGrants;
 use super::{
     guest_memory::GuestRam,
     vmx::{self, GuestRegisters, UserState},
@@ -1163,7 +1163,7 @@ fn signal_action_preserves_overlapping_input_and_rejects_bad_output() {
     use super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP};
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_test_bank(&HIGH, super::guest_memory::workload::FILES, &super::guest_memory::PEER_ENDPOINTS);
-    ExtendedPageTable::new().init(&RAM, super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+    ExtendedPageTable::new().init(&RAM, super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let mut group = ThreadGroup::with_rpc_endpoints(0, 1, &super::guest_memory::PEER_ENDPOINTS);
     let mut call = |input, output| {
         let mut regs = GuestRegisters::new();
@@ -1192,7 +1192,7 @@ fn peer_wait_consumes_only_its_targeted_shutdown_signal() {
     use super::guest_memory::{ExtendedPageTable, LinuxPages, PEER_ENDPOINTS, STACK_TOP};
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_test_bank(&HIGH, super::guest_memory::workload::FILES, &PEER_ENDPOINTS);
-    ExtendedPageTable::new().init(&RAM, super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+    ExtendedPageTable::new().init(&RAM, super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let set = STACK_TOP - 512;
     let info = set + 16;
     assert!(RAM.write(set, &TERM_MASK.to_le_bytes()));
@@ -1380,7 +1380,7 @@ fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
     use super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP};
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
-    ExtendedPageTable::new().init(&RAM, super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+    ExtendedPageTable::new().init(&RAM, super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let dst = STACK_TOP - 512;
     let mut group = ThreadGroup::new();
     let mut regs = GuestRegisters::new();
@@ -1517,7 +1517,7 @@ fn sibling_target_requires_two_live_children_of_one_parent() {
 fn fork_vm_term_respects_masks_dispositions_and_wait_status() {
     static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
-    let role = super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application);
+    let role = super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION);
     super::guest_memory::ExtendedPageTable::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
     let mut group = ThreadGroup::new();
     let base = super::guest_memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
@@ -1595,7 +1595,7 @@ fn futex_signal_interrupt_supersedes_the_published_deadline() {
 fn fork_vm_usr1_interrupts_only_the_addressed_live_thread() {
     static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
-    let role = super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application);
+    let role = super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION);
     super::guest_memory::ExtendedPageTable::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
     let mut group = ThreadGroup::with_endpoint(super::guest_memory_layout::fork_vm_endpoint_index(0), 2);
     group.contexts[1].id = ThreadId(99);
@@ -1627,7 +1627,7 @@ fn fork_vm_usr1_interrupts_only_the_addressed_live_thread() {
 fn fork_vm_term_sigsuspend_uses_a_temporary_mask() {
     static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
-    let role = super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application);
+    let role = super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION);
     super::guest_memory::ExtendedPageTable::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
     let mut group = ThreadGroup::new();
     let mut regs = GuestRegisters::new();
@@ -1671,7 +1671,7 @@ fn fork_vm_term_sigsuspend_uses_a_temporary_mask() {
 fn fork_vm_term_siginfo_preserves_red_zone_and_restores_argument_registers() {
     static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
-    let role = super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application);
+    let role = super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION);
     super::guest_memory::ExtendedPageTable::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
     let base = super::guest_memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
     let entry = RAM.start(role).0.to_le_bytes();
@@ -1708,7 +1708,7 @@ fn fork_vm_term_siginfo_preserves_red_zone_and_restores_argument_registers() {
 fn fork_vm_child_siginfo_wakes_sigsuspend_without_reaping() {
     static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
-    let role = super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application);
+    let role = super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION);
     super::guest_memory::ExtendedPageTable::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
     let entry = RAM.start(role).0.to_le_bytes();
     let base = super::guest_memory::SIGNAL_ACTIONS + (SIGCHLD as usize - 1) * 32;
@@ -1744,7 +1744,7 @@ fn fork_vm_child_siginfo_wakes_sigsuspend_without_reaping() {
 fn fork_vm_onstack_selects_registered_stack_and_checks_frame_bounds() {
     static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
-    let role = super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application);
+    let role = super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION);
     super::guest_memory::ExtendedPageTable::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
     let action = super::guest_memory::SIGNAL_ACTIONS + (SIGTERM as usize - 1) * 32;
     let entry = RAM.start(role).0.to_le_bytes();
@@ -1778,7 +1778,7 @@ fn fork_vm_onstack_selects_registered_stack_and_checks_frame_bounds() {
 fn private_futex_hint_survives_a_colliding_wake() {
     static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
-    super::guest_memory::ExtendedPageTable::new().init(&RAM, super::guest_memory_layout::ComponentKind::Process(ProcessBinding::Application), crate::TEST_PROGRAM).unwrap();
+    super::guest_memory::ExtendedPageTable::new().init(&RAM, super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let mut group = ThreadGroup::new();
     let addr = super::guest_memory::launch_packet_limits::STACK_COPY_START;
     let collision = addr + 256;

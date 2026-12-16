@@ -3,7 +3,7 @@
 // Guest memory model: per-VM RAM, EPT construction, guest page tables, RPC endpoint table and shared regions, and checked copies in and out of guest memory.
 // Note: the monitor still owns process page tables here; see the README for the plan to move them into the shim.
 // Each guest owns its RAM. StreamEndpoints and explicitly inherited shared mappings may alias.
-use crate::guest_memory_layout::ProcessBinding;
+use crate::guest_memory_layout::ProcessGrants;
 use super::{guest_memory_layout::ComponentKind, jit_reservation};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
@@ -160,11 +160,7 @@ impl GuestRam {
 }
 fn context_count(role: ComponentKind) -> usize {
     match role {
-        ComponentKind::Process(ProcessBinding::Application) => super::guest_memory_layout::APPLICATION_THREADS,
-        ComponentKind::Process(ProcessBinding::ImageEndpoints(grant)) => grant.threads,
-        ComponentKind::Process(ProcessBinding::ExecGroup) => super::guest_memory_layout::EXEC_THREADS,
-        ComponentKind::Process(ProcessBinding::ForkGroup) => super::guest_memory_layout::CORE_THREADS,
-        ComponentKind::Process(ProcessBinding::ForkVm(_)) => super::guest_memory_layout::MAX_THREAD_CONTEXTS,
+        ComponentKind::Process(grants) => grants.contexts,
         _ => 1,
     }
 }
@@ -1388,10 +1384,7 @@ impl ExtendedPageTable {
     /// The caller must exclude guest entry through the complete reload. A failed
     /// reload leaves the process stopped. Device and service images are ineligible.
     pub(super) fn reload_process(&mut self, ram: &GuestRam, role: ComponentKind, elf: &[u8]) -> Option<usize> {
-        let reloadable = super::guest_memory_layout::FORK_GROUP_ENABLED && matches!(role, ComponentKind::Process(ProcessBinding::Application) | ComponentKind::Process(ProcessBinding::ForkVm(_)) | ComponentKind::Process(ProcessBinding::ForkGroup) | ComponentKind::Process(ProcessBinding::ExecGroup))
-            || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, ComponentKind::Process(ProcessBinding::ExecGroup))
-            || super::guest_memory_layout::PEER_FORK && matches!(role, ComponentKind::Process(ProcessBinding::ForkVm(_)))
-            || matches!(role, ComponentKind::Process(ProcessBinding::ImageEndpoints(grant)) if grant.can_exec);
+        let reloadable = matches!(role, ComponentKind::Process(grants) if grants.can_exec);
         if !reloadable {
             return None;
         }
@@ -1463,8 +1456,7 @@ impl ExtendedPageTable {
         ram.11.wait(|ranges| *ranges = SparsePages::EMPTY);
         if let Some(bank) = ram.high() {
             let mut low = false;
-            let private_low_image = matches!(role, ComponentKind::Process(ProcessBinding::ForkVm(_)))
-                || super::guest_memory_layout::CONTAINER_PROCESS && matches!(role, ComponentKind::Process(ProcessBinding::Application) | ComponentKind::Process(ProcessBinding::ImageEndpoints(_)) | ComponentKind::Process(ProcessBinding::ExecGroup));
+            let private_low_image = matches!(role, ComponentKind::Process(grants) if grants.private_low_image);
             if MEMORY_BANK_BASE == STACK_TOP && private_low_image && u16_at(elf, 16)? == 2 {
                 let ph = usize::try_from(u64_at(elf, 32)?).ok()?;
                 for i in 0..usize::from(u16_at(elf, 56)?) {
@@ -1983,7 +1975,7 @@ mod private_ethernet_tests {
                 assert!(!pages.contains(&core::ptr::from_ref(page)));
                 pages.push(core::ptr::from_ref(page));
                 assert!(APPLICATION_ENDPOINTS.guest_page(ComponentKind::Service, local, 1).is_none());
-                assert!(!core::ptr::eq(page, APPLICATION_ENDPOINTS.guest_page(ComponentKind::Process(ProcessBinding::Application), local, 0).unwrap()));
+                assert!(!core::ptr::eq(page, APPLICATION_ENDPOINTS.guest_page(ComponentKind::Process(ProcessGrants::APPLICATION), local, 0).unwrap()));
             }
         }
     }
@@ -2060,7 +2052,7 @@ fn storage_grant_requires_exact_service_segment_and_unique_owner() {
     assert!(OWNER.storage_segment(ComponentKind::Service, HIGH_BASE, len, 0, 6).is_some());
     assert!(OTHER.storage_segment(ComponentKind::Service, HIGH_BASE, len, 0, 6).is_none());
     for (role, address, bytes, file, flags) in [
-        (ComponentKind::Process(ProcessBinding::Application), HIGH_BASE, len, 0, 6), (ComponentKind::Service, HIGH_BASE+PAGE, len, 0, 6),
+        (ComponentKind::Process(ProcessGrants::APPLICATION), HIGH_BASE, len, 0, 6), (ComponentKind::Service, HIGH_BASE+PAGE, len, 0, 6),
         (ComponentKind::Service, HIGH_BASE, len-PAGE, 0, 6), (ComponentKind::Service, HIGH_BASE, len, 1, 6),
         (ComponentKind::Service, HIGH_BASE, len, 0, 7),
     ] {
@@ -2116,8 +2108,8 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
     }
     let layouts = crate::guest_memory_layout::process_layout::<1>(0, &[(1, 0)]);
     let grant = crate::guest_memory_layout::ImageGrant::from_layout(0, &layouts).unwrap();
-    for role in [ComponentKind::ResourceManager, ComponentKind::UdpPingResponder, ComponentKind::HttpResponder, ComponentKind::NicDriver, ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::SHARED_POOL), ComponentKind::Process(ProcessBinding::ImageEndpoints(grant)), ComponentKind::Process(ProcessBinding::ForkVm(0)), ComponentKind::Process(ProcessBinding::ForkGroup),
-        ComponentKind::Process(ProcessBinding::ExecGroup), ComponentKind::Process(ProcessBinding::SingleEndpoint { index: crate::guest_memory_layout::AUXILIARY_ENDPOINT, closes_stream: false }), ComponentKind::Process(ProcessBinding::SingleEndpoint { index: crate::guest_memory_layout::RESERVED_EXEC_ENDPOINT, closes_stream: false }), ComponentKind::Process(ProcessBinding::stream_writer())] {
+    for role in [ComponentKind::ResourceManager, ComponentKind::UdpPingResponder, ComponentKind::HttpResponder, ComponentKind::NicDriver, ComponentKind::Process(ProcessGrants::APPLICATION), ComponentKind::Process(ProcessGrants::SHARED_POOL), ComponentKind::Process(ProcessGrants::from_image(grant)), ComponentKind::Process(ProcessGrants::for_fork_vm(0)), ComponentKind::Process(ProcessGrants::FORK_GROUP),
+        ComponentKind::Process(ProcessGrants::EXEC_GROUP), ComponentKind::Process(ProcessGrants::single(crate::guest_memory_layout::AUXILIARY_ENDPOINT)), ComponentKind::Process(ProcessGrants::RESERVED_EXEC), ComponentKind::Process(ProcessGrants::stream_writer())] {
         for direction in [RpcDirection::SocketCall, RpcDirection::SocketReturn] {
             for page_index in 0..direction.pages() {
                 assert!(OwnedPage::rpc_page(&CLIENT, role, direction, page_index).is_none());

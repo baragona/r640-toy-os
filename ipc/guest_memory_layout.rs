@@ -282,13 +282,13 @@ fn both_socket_directions_use_the_monitor_published_call_page() {
 
 #[test]
 fn reply_binding_rejects_another_process_endpoint_index_in_the_same_bank() {
-    let roles = [ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::stream_writer())];
-    assert!(ComponentKind::Process(ProcessBinding::Application).accepts_reply(0, 0, &roles));
-    assert!(!ComponentKind::Process(ProcessBinding::Application).accepts_reply(1, 0, &roles));
-    let stream_writer = ComponentKind::Process(ProcessBinding::stream_writer()).application_endpoint_index().unwrap();
-    assert!(!ComponentKind::Process(ProcessBinding::Application).accepts_reply(stream_writer, stream_writer, &roles));
-    assert!(!ComponentKind::Process(ProcessBinding::stream_writer()).accepts_reply(0, 0, &roles));
-    assert!(ComponentKind::Process(ProcessBinding::stream_writer()).accepts_reply(stream_writer, 0, &roles));
+    let roles = [ComponentKind::Process(ProcessGrants::APPLICATION), ComponentKind::Process(ProcessGrants::stream_writer())];
+    assert!(ComponentKind::Process(ProcessGrants::APPLICATION).accepts_reply(0, 0, &roles));
+    assert!(!ComponentKind::Process(ProcessGrants::APPLICATION).accepts_reply(1, 0, &roles));
+    let stream_writer = ComponentKind::Process(ProcessGrants::stream_writer()).application_endpoint_index().unwrap();
+    assert!(!ComponentKind::Process(ProcessGrants::APPLICATION).accepts_reply(stream_writer, stream_writer, &roles));
+    assert!(!ComponentKind::Process(ProcessGrants::stream_writer()).accepts_reply(0, 0, &roles));
+    assert!(ComponentKind::Process(ProcessGrants::stream_writer()).accepts_reply(stream_writer, 0, &roles));
 }
 
 #[test]
@@ -300,21 +300,21 @@ fn leased_peer_endpoint_bank_exclude_all_process_leaders() {
     }
     for endpoint_index in 1..=THREAD_POOL_LIMIT {
         assert!(endpoint_index < PEER_THREAD_CAPACITY);
-        assert!(!ComponentKind::Process(ProcessBinding::SHARED_POOL).accepts_reply(endpoint_index, 0, &[]));
+        assert!(!ComponentKind::Process(ProcessGrants::SHARED_POOL).accepts_reply(endpoint_index, 0, &[]));
     }
 }
 
 #[test]
 fn application_threads_never_receive_exec_replies() {
     if !CONTAINER_PROCESS { return; }
-    let roles = [ComponentKind::Process(ProcessBinding::Application), ComponentKind::Process(ProcessBinding::ExecGroup)];
+    let roles = [ComponentKind::Process(ProcessGrants::APPLICATION), ComponentKind::Process(ProcessGrants::EXEC_GROUP)];
     let mut used = [false; APPLICATION_ENDPOINTS];
     used[exec_thread_endpoint_index(0)] = true;
     for vcpu_index in 0..application_endpoint_capacity(&roles) {
         let endpoint_index = application_thread_endpoint_index(vcpu_index);
         assert!(!used[endpoint_index]);
         used[endpoint_index] = true;
-        assert!(ComponentKind::Process(ProcessBinding::Application).accepts_reply(endpoint_index, vcpu_index, &roles));
-        assert!(!ComponentKind::Process(ProcessBinding::Application).accepts_reply(exec_thread_endpoint_index(0), vcpu_index, &roles));
+        assert!(ComponentKind::Process(ProcessGrants::APPLICATION).accepts_reply(endpoint_index, vcpu_index, &roles));
+        assert!(!ComponentKind::Process(ProcessGrants::APPLICATION).accepts_reply(exec_thread_endpoint_index(0), vcpu_index, &roles));
     }
 }
