@@ -1475,21 +1475,20 @@ impl ResourceManagerState {
                 BELLS.wait(MANAGER_VCPU);
                 0
             }
-            Some(RuntimeRequest::Page { vm, .. }) if !self.created[QUEUE_BASES[vm]] => u32::MAX,
+            Some(RuntimeRequest::Page { vm: VmId(vm), .. }) if !self.created[QUEUE_BASES[vm]] => u32::MAX,
             Some(RuntimeRequest::Page {
-                vm,
+                vm: VmId(vm),
                 index,
                 writable,
             }) => change_grant(vm, index, writable).map_or(u32::MAX, |()| 0),
             Some(RuntimeRequest::Create {
-                vm,
-                vcpu_index,
+                target,
                 argument,
                 parked,
             }) => {
-                let id = QUEUE_BASES.get(vm)?.checked_add(vcpu_index)?;
-                // The grant bounds the slot within its VM. Retired queue ids stay sealed.
-                let is_leader = vcpu_index == 0;
+                let VmId(vm) = target.vm();
+                let id = target.resolve(&QUEUE_BASES)?.0;
+                let is_leader = target.is_leader();
                 let eligible = if is_leader {
                     (!COMPONENTS[vm].is_process()
                         || (self.banks[vm].is_some()
@@ -1550,32 +1549,34 @@ impl ResourceManagerState {
                     0
                 }
             }
-            Some(RuntimeRequest::Activate { vm, vcpu_index, enabled }) => {
-                if vm == 2 && vcpu_index == 0 && enabled {
+            Some(RuntimeRequest::Activate { target, enabled }) => {
+                let VmId(vm) = target.vm();
+                let id = target.resolve(&QUEUE_BASES)?.0;
+                if vm == 2 && target.is_leader() && enabled {
                     serial_progress_log::record(b"resume", vm, 0);
                 }
                 let _closed = TRANSLATIONS
                     .get(vm)?
                     .stop(start_application_processors::kick);
                 let changed = ADMISSION
-                    .get(QUEUE_BASES[vm].checked_add(vcpu_index)?)?
+                    .get(id)?
                     .activate(enabled);
                 if changed.is_none() {
                     u32::MAX
                 } else if enabled
                     && vm == LINUX_ID
-                    && THREADS.wait(|group| group.admit_thread(vcpu_index)).is_none()
+                    && THREADS.wait(|group| group.admit_thread(target.local_index())).is_none()
                 {
-                    ADMISSION[QUEUE_BASES[vm] + vcpu_index].activate(false)?;
+                    ADMISSION[id].activate(false)?;
                     u32::MAX
                 } else {
                     BELLS.tick();
                     0
                 }
             }
-            Some(RuntimeRequest::ExitStatus(vm)) => EXIT_CODES[vm].load(Ordering::Acquire),
-            Some(RuntimeRequest::Count(vm)) => REMAINING.get(vm)?.load(Ordering::Acquire),
-            Some(RuntimeRequest::HeapPages { vm, pages }) => match (
+            Some(RuntimeRequest::ExitStatus(VmId(vm))) => EXIT_CODES[vm].load(Ordering::Acquire),
+            Some(RuntimeRequest::Count(VmId(vm))) => REMAINING.get(vm)?.load(Ordering::Acquire),
+            Some(RuntimeRequest::HeapPages { vm: VmId(vm), pages }) => match (
                 self.banks[vm].as_mut(),
                 guest_memory::HeapBudget::pages(pages),
             ) {
@@ -1591,12 +1592,12 @@ impl ResourceManagerState {
             }
             // Once a VMCS is attached to a core, changing its affinity requires
             // an explicit detach on that core. Placement is fixed at creation.
-            Some(RuntimeRequest::Placement { vm, mask }) if !self.created[QUEUE_BASES[vm]] => {
+            Some(RuntimeRequest::Placement { vm: VmId(vm), mask }) if !self.created[QUEUE_BASES[vm]] => {
                 PLACEMENT[vm].store(mask, Ordering::Release);
                 0
             }
             Some(RuntimeRequest::Placement { .. }) => u32::MAX,
-            Some(RuntimeRequest::Quantum { vm, ticks }) => {
+            Some(RuntimeRequest::Quantum { vm: VmId(vm), ticks }) => {
                 QUANTA.get(vm)?.store(ticks, Ordering::Release);
                 0
             }

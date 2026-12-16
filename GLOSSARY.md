@@ -19,6 +19,7 @@ IA32_KERNEL_GS_BASE retain their vendor spelling in documentation.
 | resource_manager | Allocator of resources and capabilities | |
 | control_plane | Docker-compatible management API | |
 | vcpu | Schedulable virtual CPU context | |
+| vcpu_target | VM identity and a vCPU index within its scheduling grant. Resolves to a global VcpuId | |
 | core | Physical execution resource hosting vCPUs | |
 | process | Linux application address space and process state | |
 | thread | Schedulable execution context within a process | |

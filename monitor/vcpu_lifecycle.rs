@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-// VM slot lifecycle: decodes resource-manager runtime requests and tracks admission state (vacant, live, ready, retiring) per VM slot.
+// Decode resource-manager requests and track admission for each vCPU.
 use super::{
     capabilities::{CapabilityRight, CapabilityTable, EndpointIndex, VcpuId, VmId},
     resource_manager_calls::*,
@@ -25,46 +25,77 @@ fn reply_handle(EndpointIndex(endpoint_index): EndpointIndex) -> Option<usize> {
     Some(if index < 4 { 16 + index } else { EXTRA_REPLIES + index - 4 })
 }
 
+/// A VM-local vCPU number paired with the VM that granted it.
+/// Only a schedule capability can authorize a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VcpuTarget {
+    vm: VmId,
+    index: usize,
+}
+
+impl VcpuTarget {
+    fn new(vm: VmId, index: usize, count: usize) -> Option<Self> {
+        (index < count).then_some(Self { vm, index })
+    }
+
+    pub fn vm(self) -> VmId { self.vm }
+    pub fn local_index(self) -> usize { self.index }
+    pub fn is_leader(self) -> bool { self.index == 0 }
+
+    pub fn resolve(self, bases: &[usize]) -> Option<VcpuId> {
+        bases.get(self.vm.0)?.checked_add(self.index).map(VcpuId)
+    }
+}
+
+#[test]
+fn vcpu_target_resolves_relative_to_its_vm() {
+    let target = VcpuTarget::new(VmId(1), 1, 2).unwrap();
+    assert_eq!(target.resolve(&[0, 4]), Some(VcpuId(5)));
+    assert_eq!(target.resolve(&[0]), None);
+    assert_eq!(target.resolve(&[0, usize::MAX]), None);
+    assert_eq!(VcpuTarget::new(VmId(1), 2, 2), None);
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RuntimeRequest {
     Wait,
-    Count(usize),
-    ExitStatus(usize),
-    Create { vm: usize, vcpu_index: usize, argument: u16, parked: bool },
-    Activate { vm: usize, vcpu_index: usize, enabled: bool },
-    Page { vm: usize, index: usize, writable: Option<bool> },
-    HeapPages { vm: usize, pages: u32 },
+    Count(VmId),
+    ExitStatus(VmId),
+    Create { target: VcpuTarget, argument: u16, parked: bool },
+    Activate { target: VcpuTarget, enabled: bool },
+    Page { vm: VmId, index: usize, writable: Option<bool> },
+    HeapPages { vm: VmId, pages: u32 },
     Capacity { vcpus: usize, cores: u32 },
-    Placement { vm: usize, mask: u32 },
-    Quantum { vm: usize, ticks: u32 },
+    Placement { vm: VmId, mask: u32 },
+    Quantum { vm: VmId, ticks: u32 },
 }
 
 impl RuntimeRequest {
     pub fn decode<const S: usize>(space: &CapabilityTable<S>, op: u32, value: u32) -> Option<Self> {
         if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
-            let CapabilityRight::Namespace(VmId(vm)) = space.get(u64::from(op & 255))? else { return None };
-            let CapabilityRight::Page { vm: VmId(owner), index } = space.get(u64::from(value))? else { return None };
+            let CapabilityRight::Namespace(vm) = space.get(u64::from(op & 255))? else { return None };
+            let CapabilityRight::Page { vm: owner, index } = space.get(u64::from(value))? else { return None };
             if vm != owner || index >= GRANT_PAGE_COUNT { return None; }
             return Some(Self::Page { vm, index, writable: match op & !255 {
                 MAP_READ => Some(false), MAP_WRITE => Some(true), _ => None,
             }});
         }
         match (op & !255, space.get(u64::from(op & 255))?) {
-            (CREATE_VM, CapabilityRight::Namespace(VmId(vm)))
-                if value & !(CREATE_PARKED | 0x00ff_ffff) == 0 && matches!(space.get(u64::from(value as u8)), Some(CapabilityRight::Schedule { vm: VmId(owner), vcpus: 1.., .. }) if owner == vm) =>
-                Some(Self::Create { vm, vcpu_index: 0, argument: (value >> 8) as u16, parked: value & CREATE_PARKED != 0 }),
-            (CREATE_VCPU, CapabilityRight::Schedule { vm: VmId(vm), vcpus, .. }) if value > 0 && (value as usize) < vcpus =>
-                Some(Self::Create { vm, vcpu_index: value as usize, argument: 0, parked: false }),
-            (SUSPEND | RESUME, CapabilityRight::Schedule { vm: VmId(vm), vcpus, .. }) if (value as usize) < vcpus =>
-                Some(Self::Activate { vm, vcpu_index: value as usize, enabled: op & !255 == RESUME }),
+            (CREATE_VM, CapabilityRight::Namespace(vm))
+                if value & !(CREATE_PARKED | 0x00ff_ffff) == 0 && matches!(space.get(u64::from(value as u8)), Some(CapabilityRight::Schedule { vm: owner, vcpus: 1.., .. }) if owner == vm) =>
+                Some(Self::Create { target: VcpuTarget { vm, index: 0 }, argument: (value >> 8) as u16, parked: value & CREATE_PARKED != 0 }),
+            (CREATE_VCPU, CapabilityRight::Schedule { vm, vcpus, .. }) if value > 0 =>
+                Some(Self::Create { target: VcpuTarget::new(vm, value as usize, vcpus)?, argument: 0, parked: false }),
+            (SUSPEND | RESUME, CapabilityRight::Schedule { vm, vcpus, .. }) =>
+                Some(Self::Activate { target: VcpuTarget::new(vm, value as usize, vcpus)?, enabled: op & !255 == RESUME }),
             (WAIT, CapabilityRight::Wait) => Some(Self::Wait),
-            (EXIT_STATUS, CapabilityRight::Schedule { vm: VmId(vm), .. }) => Some(Self::ExitStatus(vm)),
-            (REMAINING_COUNT, CapabilityRight::Schedule { vm: VmId(vm), .. }) => Some(Self::Count(vm)),
-            (SET_HEAP_PAGES, CapabilityRight::Namespace(VmId(vm))) => Some(Self::HeapPages { vm, pages: value }),
+            (EXIT_STATUS, CapabilityRight::Schedule { vm, .. }) => Some(Self::ExitStatus(vm)),
+            (REMAINING_COUNT, CapabilityRight::Schedule { vm, .. }) => Some(Self::Count(vm)),
+            (SET_HEAP_PAGES, CapabilityRight::Namespace(vm)) => Some(Self::HeapPages { vm, pages: value }),
             (CAPACITY, CapabilityRight::Schedule { vcpus, cores, .. }) => Some(Self::Capacity { vcpus, cores }),
-            (SET_AFFINITY, CapabilityRight::Schedule { vm: VmId(vm), cores, .. }) if value != 0 && value & !cores == 0 =>
+            (SET_AFFINITY, CapabilityRight::Schedule { vm, cores, .. }) if value != 0 && value & !cores == 0 =>
                 Some(Self::Placement { vm, mask: value }),
-            (SET_QUANTUM, CapabilityRight::Schedule { vm: VmId(vm), .. }) if value != 0 =>
+            (SET_QUANTUM, CapabilityRight::Schedule { vm, .. }) if value != 0 =>
                 Some(Self::Quantum { vm, ticks: value }),
             _ => None,
         }
@@ -119,12 +150,12 @@ impl VcpuAdmission {
 pub fn bind_reply<const S: usize>(
     authority: &mut CapabilityTable<S>, schedule: u32, operand: u32, bases: &[usize], created: &[bool],
 ) -> Option<()> {
-    let CapabilityRight::Schedule { vm: VmId(vm), vcpus, .. } = authority.get(u64::from(schedule))? else { return None };
+    let CapabilityRight::Schedule { vm, vcpus, .. } = authority.get(u64::from(schedule))? else { return None };
     let CapabilityRight::RpcEndpoint(endpoint_index) = authority.get(u64::from(operand >> 8))? else { return None };
     let vcpu_index = (operand & 255) as usize;
-    let id = bases.get(vm)?.checked_add(vcpu_index)?;
-    if vcpu_index >= vcpus || !*created.get(id)? { return None; }
-    authority.install(reply_handle(endpoint_index)?, CapabilityRight::Reply { endpoint_index, vcpu: VcpuId(id) })
+    let vcpu = VcpuTarget::new(vm, vcpu_index, vcpus)?.resolve(bases)?;
+    if !*created.get(vcpu.0)? { return None; }
+    authority.install(reply_handle(endpoint_index)?, CapabilityRight::Reply { endpoint_index, vcpu })
 }
 
 // Only the manager grants capabilities into guest namespaces. Its single
@@ -150,7 +181,7 @@ mod tests {
         caps.install(0, CapabilityRight::Namespace(VmId(1))).unwrap();
         caps.install(1, CapabilityRight::Schedule { vm: VmId(1), vcpus: 1, cores: 1 }).unwrap();
         caps.install(2, CapabilityRight::Schedule { vm: VmId(2), vcpus: 1, cores: 1 }).unwrap();
-        assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, 1), Some(RuntimeRequest::Create { vm: 1, vcpu_index: 0, argument: 0, parked: false }));
+        assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, 1), Some(RuntimeRequest::Create { target: VcpuTarget { vm: VmId(1), index: 0 }, argument: 0, parked: false }));
         for (op, value) in [(CREATE_VM, 2), (CREATE_VM | 1, 1), (CREATE_VM, u32::MAX)] {
             assert_eq!(RuntimeRequest::decode(&caps, op, value), None);
         }
@@ -192,7 +223,7 @@ mod tests {
         let mut caps = CapabilityTable::<2>::new();
         caps.install(1, CapabilityRight::Schedule { vm: VmId(4), vcpus: 3, cores: 1 }).unwrap();
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VCPU | 1, 2),
-            Some(RuntimeRequest::Create { vm: 4, vcpu_index: 2, argument: 0, parked: false }));
+            Some(RuntimeRequest::Create { target: VcpuTarget { vm: VmId(4), index: 2 }, argument: 0, parked: false }));
         for (op, vcpu_index) in [(CREATE_VCPU, 1), (CREATE_VCPU | 1, 0),
                            (CREATE_VCPU | 1, 3), (CREATE_VCPU | 1, u32::MAX)] {
             assert_eq!(RuntimeRequest::decode(&caps, op, vcpu_index), None);
@@ -205,7 +236,7 @@ mod tests {
         caps.install(1, CapabilityRight::Schedule { vm: VmId(1), vcpus: 1, cores: 1 }).unwrap();
         let operand = create_operand(1, u16::MAX, true);
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, operand),
-            Some(RuntimeRequest::Create { vm: 1, vcpu_index: 0, argument: u16::MAX, parked: true }));
+            Some(RuntimeRequest::Create { target: VcpuTarget { vm: VmId(1), index: 0 }, argument: u16::MAX, parked: true }));
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, operand | (1 << 24)), None);
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, create_operand(2, 5, true)), None);
     }
@@ -238,7 +269,7 @@ mod tests {
         assert!(!admission.runnable());
         let mut caps = CapabilityTable::<2>::new();
         caps.install(1, CapabilityRight::Schedule { vm: VmId(4), vcpus: 2, cores: 1 }).unwrap();
-        assert_eq!(RuntimeRequest::decode(&caps, SUSPEND | 1, 1), Some(RuntimeRequest::Activate { vm: 4, vcpu_index: 1, enabled: false }));
+        assert_eq!(RuntimeRequest::decode(&caps, SUSPEND | 1, 1), Some(RuntimeRequest::Activate { target: VcpuTarget { vm: VmId(4), index: 1 }, enabled: false }));
         assert_eq!(RuntimeRequest::decode(&caps, RESUME | 1, 2), None);
         assert_eq!(RuntimeRequest::decode(&caps, SUSPEND, 0), None);
     }
@@ -250,7 +281,7 @@ mod tests {
         caps.install(1, CapabilityRight::Namespace(VmId(1))).unwrap();
         caps.install(2, CapabilityRight::Page { vm: VmId(3), index: 2 }).unwrap();
         for (op, writable) in [(MAP_READ, Some(false)), (MAP_WRITE, Some(true)), (UNMAP, None)] {
-            assert_eq!(RuntimeRequest::decode(&caps, op, 2), Some(RuntimeRequest::Page { vm: 3, index: 2, writable }));
+            assert_eq!(RuntimeRequest::decode(&caps, op, 2), Some(RuntimeRequest::Page { vm: VmId(3), index: 2, writable }));
             assert_eq!(RuntimeRequest::decode(&caps, op | 1, 2), None);
             assert_eq!(RuntimeRequest::decode(&caps, op, 3), None);
         }
@@ -297,10 +328,10 @@ mod tests {
         caps.install(2, CapabilityRight::Schedule { vm: VmId(4), vcpus: 2, cores: 3 }).unwrap();
         caps.install(0, CapabilityRight::Wait).unwrap();
         assert_eq!(RuntimeRequest::decode(&caps, WAIT, 0), Some(RuntimeRequest::Wait));
-        assert_eq!(RuntimeRequest::decode(&caps, EXIT_STATUS | 2, 0), Some(RuntimeRequest::ExitStatus(4)));
+        assert_eq!(RuntimeRequest::decode(&caps, EXIT_STATUS | 2, 0), Some(RuntimeRequest::ExitStatus(VmId(4))));
         assert_eq!(RuntimeRequest::decode(&caps, EXIT_STATUS, 0), None);
-        assert_eq!(RuntimeRequest::decode(&caps, REMAINING_COUNT | 2, 0), Some(RuntimeRequest::Count(4)));
-        assert_eq!(RuntimeRequest::decode(&caps, SET_QUANTUM | 2, 17), Some(RuntimeRequest::Quantum { vm: 4, ticks: 17 }));
+        assert_eq!(RuntimeRequest::decode(&caps, REMAINING_COUNT | 2, 0), Some(RuntimeRequest::Count(VmId(4))));
+        assert_eq!(RuntimeRequest::decode(&caps, SET_QUANTUM | 2, 17), Some(RuntimeRequest::Quantum { vm: VmId(4), ticks: 17 }));
         for (op, value) in [(WAIT | 2, 0), (SET_QUANTUM, 17), (SET_QUANTUM | 2, 0),
                             (SET_AFFINITY | 2, 4), (REMAINING_COUNT | 1, 0)] {
             assert_eq!(RuntimeRequest::decode(&caps, op, value), None);
@@ -322,7 +353,7 @@ mod tests {
         assert_eq!(RuntimeRequest::decode(&caps, CAPACITY | 2, 0), Some(RuntimeRequest::Capacity { vcpus: 3, cores: 0b101 }));
         assert_eq!(RuntimeRequest::decode(&caps, CAPACITY, 0), None);
         for mask in 0..8 {
-            let expected = matches!(mask, 1 | 4 | 5).then_some(RuntimeRequest::Placement { vm: 0, mask });
+            let expected = matches!(mask, 1 | 4 | 5).then_some(RuntimeRequest::Placement { vm: VmId(0), mask });
             assert_eq!(RuntimeRequest::decode(&caps, SET_AFFINITY | 2, mask), expected);
             assert_eq!(RuntimeRequest::decode(&caps, SET_AFFINITY, mask), None);
         }
