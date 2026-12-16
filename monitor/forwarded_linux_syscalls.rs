@@ -262,7 +262,7 @@ impl SyscallState {
             pending: None,
         }
     }
-    pub fn child(&self, endpoint_index: usize) -> Self {
+    pub fn for_fork(&self, endpoint_index: usize) -> Self {
         Self { file_table: self.file_table, ..Self::with_rpc_endpoints(endpoint_index, self.rpc_endpoints) }
     }
     pub fn select_file_table(&mut self, table: usize) -> Option<()> {
@@ -1070,9 +1070,9 @@ mod tests {
     fn cloned_threads_keep_the_process_file_table() {
         for parent_table in 0..super::super::guest_memory_layout::BASE_THREAD_CAPACITY {
             let parent = SyscallState::new(parent_table);
-            let child = parent.child(1);
-            assert_eq!(child.endpoint_index(), 1);
-            assert_eq!(child.child(2).file_table, parent_table);
+            let fork_call = parent.for_fork(1);
+            assert_eq!(fork_call.endpoint_index(), 1);
+            assert_eq!(fork_call.for_fork(2).file_table, parent_table);
         }
     }
 
@@ -1098,8 +1098,8 @@ mod tests {
 
     #[test]
     fn stream_clock_follows_the_request_even_after_dup() {
-        static BANK: RpcEndpointTable = RpcEndpointTable::new();
-        let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
+        static RPC_ENDPOINTS: RpcEndpointTable = RpcEndpointTable::new();
+        let mut process = SyscallState::with_rpc_endpoints(0, &RPC_ENDPOINTS);
         assert!(!process.needs_clock());
         let reply = PendingReply::buffer(OutputLayout::Bytes, 0, 1);
         assert_eq!(process.publish([READ, 97, 0, 1], &mut [0; HEADER], reply), Some(true));
@@ -1186,14 +1186,14 @@ mod tests {
     fn select_copies_high_words_and_masks_padding_before_publish() {
         use super::super::guest_memory_layout::{RpcDirection, RpcEndpoint, ComponentKind};
         use super::super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP};
-        static BANK: RpcEndpointTable = RpcEndpointTable::new();
+        static RPC_ENDPOINTS: RpcEndpointTable = RpcEndpointTable::new();
         static HIGH: LinuxPages = LinuxPages::new();
-        static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
+        static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &RPC_ENDPOINTS);
         ExtendedPageTable::new().init(&MAPPED, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
-        let endpoint = BANK.socket_endpoint(0).unwrap();
+        let endpoint = RPC_ENDPOINTS.socket_endpoint(0).unwrap();
         let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
-        let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
+        let mut process = SyscallState::with_rpc_endpoints(0, &RPC_ENDPOINTS);
         let mut regs = [0; 15];
         regs[0] = SELECT;
         regs[5] = 1025;
@@ -1233,14 +1233,14 @@ mod tests {
     fn readlink_keeps_the_destination_private_and_bounds_the_reply() {
         use super::super::guest_memory_layout::{RpcDirection, RpcEndpoint, ComponentKind};
         use super::super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP};
-        static BANK: RpcEndpointTable = RpcEndpointTable::new();
+        static RPC_ENDPOINTS: RpcEndpointTable = RpcEndpointTable::new();
         static HIGH: LinuxPages = LinuxPages::new();
-        static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
+        static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &RPC_ENDPOINTS);
         ExtendedPageTable::new().init(&MAPPED, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
-        let endpoint = BANK.socket_endpoint(0).unwrap();
+        let endpoint = RPC_ENDPOINTS.socket_endpoint(0).unwrap();
         let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
-        let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
+        let mut process = SyscallState::with_rpc_endpoints(0, &RPC_ENDPOINTS);
         let path = b"/proc/self/cwd";
         assert!(MAPPED.write(base, b"/proc/self/cwd\0"));
         let dst = base + 128;
@@ -1269,11 +1269,11 @@ mod tests {
     fn io_preserves_send_flags_and_advances_only_acknowledged_bytes() {
         use super::super::guest_memory_layout::{RpcDirection, RpcEndpoint, ComponentKind};
         use super::super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP};
-        static BANK: RpcEndpointTable = RpcEndpointTable::new();
+        static RPC_ENDPOINTS: RpcEndpointTable = RpcEndpointTable::new();
         static HIGH: LinuxPages = LinuxPages::new();
-        static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &BANK);
+        static MAPPED: GuestRam = GuestRam::with_test_bank(&HIGH, super::super::guest_memory::workload::FILES, &RPC_ENDPOINTS);
         ExtendedPageTable::new().init(&MAPPED, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
-        let endpoint = BANK.socket_endpoint(0).unwrap();
+        let endpoint = RPC_ENDPOINTS.socket_endpoint(0).unwrap();
         let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
         let base = STACK_TOP - 4096;
         let sender = [17u32, 123, 456].map(u32::to_ne_bytes).concat();
@@ -1311,7 +1311,7 @@ mod tests {
         let data = [0x5au8; LIMIT + 7];
         assert!(MAPPED.write(base, &data));
         for flags in [MSG_DONTWAIT, MSG_DONTWAIT | MSG_NOSIGNAL] {
-            let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
+            let mut process = SyscallState::with_rpc_endpoints(0, &RPC_ENDPOINTS);
             let mut regs = [0; 15];
             regs[0] = SENDTO;
             regs[5] = 32;
@@ -1330,7 +1330,7 @@ mod tests {
             assert_eq!(result as i64, -11);
         }
         for (final_reply, expected) in [(7i64, LIMIT + 7), (3, LIMIT + 3), (-28, LIMIT)] {
-            let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
+            let mut process = SyscallState::with_rpc_endpoints(0, &RPC_ENDPOINTS);
             let mut regs = [0; 15];
             regs[0] = PWRITE;
             regs[5] = 16;
@@ -1351,7 +1351,7 @@ mod tests {
         }
         for op in [READ, WRITE] {
             for regular in [false, true] {
-                let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
+                let mut process = SyscallState::with_rpc_endpoints(0, &RPC_ENDPOINTS);
                 let mut regs = [0; 15];
                 regs[0] = op;
                 regs[5] = 16;
@@ -1378,12 +1378,12 @@ mod tests {
                 assert_eq!(result as usize, if regular { LIMIT + 7 } else { LIMIT });
             }
         }
-        let mut mapped = SyscallState::with_rpc_endpoints(0, &BANK);
+        let mut mapped = SyscallState::with_rpc_endpoints(0, &RPC_ENDPOINTS);
         mapped.pending = Some(PendingReply::Mapped(0));
         assert!(!mapped.waiting_for_service());
         for (ret, bytes, want) in [(7i64, 7, (LIMIT + 7) as i64), (2, 2, (LIMIT + 2) as i64),
             (0, 0, LIMIT as i64), (-5, 0, LIMIT as i64), (7, 6, -5)] {
-            let mut process = SyscallState::with_rpc_endpoints(0, &BANK);
+            let mut process = SyscallState::with_rpc_endpoints(0, &RPC_ENDPOINTS);
             assert!(MAPPED.write(base, &[0; LIMIT + 8]));
             let mut regs = [0; 15];
             regs[0] = PREAD;

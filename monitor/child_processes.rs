@@ -50,24 +50,24 @@ pub struct ChildTable<const N: usize> {
 impl<const N: usize> ChildTable<N> {
     pub const fn new() -> Self { Self { children: [None; N] } }
 
-    pub fn start(&mut self, wait_index: usize, pid: i32) -> Option<()> {
-        if wait_index >= N || pid <= 0 || self.contains(pid) || self.running_pid(wait_index).is_some() { return None; }
+    pub fn start(&mut self, wait_index: usize, pid: ProcessId) -> Option<()> {
+        if wait_index >= N || pid.0 <= 0 || self.contains(pid) || self.running_pid(wait_index).is_some() { return None; }
         let entry = self.children.iter_mut().find(|entry| entry.is_none())?;
-        *entry = Some(ChildProcess { wait_index, pid: ProcessId(pid), state: ProcessState::Running });
+        *entry = Some(ChildProcess { wait_index, pid, state: ProcessState::Running });
         Some(())
     }
 
-    pub fn contains(&self, pid: i32) -> bool {
-        self.children.iter().flatten().any(|child| child.pid == ProcessId(pid))
+    pub fn contains(&self, pid: ProcessId) -> bool {
+        self.children.iter().flatten().any(|process| process.pid == pid)
     }
 
-    pub fn running_pid(&self, wait_index: usize) -> Option<i32> {
+    pub fn running_pid(&self, wait_index: usize) -> Option<ProcessId> {
         self.children.iter().flatten()
-            .find(|child| child.wait_index == wait_index && child.state == ProcessState::Running)
-            .map(|child| child.pid.0)
+            .find(|process| process.wait_index == wait_index && process.state == ProcessState::Running)
+            .map(|process| process.pid)
     }
 
-    pub fn start_available(&mut self, pid: i32) -> Option<usize> {
+    pub fn start_available(&mut self, pid: ProcessId) -> Option<usize> {
         let wait_index = (0..N).find(|&wait_index| self.running_pid(wait_index).is_none())?;
         self.start(wait_index, pid)?;
         Some(wait_index)
@@ -78,13 +78,13 @@ impl<const N: usize> ChildTable<N> {
     }
 
     pub fn terminated(&mut self, wait_index: usize, termination: ProcessTermination) -> Option<(i32, i32)> {
-        let child = self.children.iter_mut().flatten().find(|c| c.wait_index == wait_index && c.state == ProcessState::Running)?;
+        let process = self.children.iter_mut().flatten().find(|c| c.wait_index == wait_index && c.state == ProcessState::Running)?;
         let status = match termination {
             ProcessTermination::Exit(code) => i32::from(code) << 8,
             ProcessTermination::Signal(sig) => sig as i32,
         };
-        child.state = ProcessState::Exited(status);
-        Some((child.pid.0, status))
+        process.state = ProcessState::Exited(status);
+        Some((process.pid.0, status))
     }
 
     // WNOHANG. Copy the exit status before releasing the PID, so a bad user
@@ -97,14 +97,14 @@ impl<const N: usize> ChildTable<N> {
     pub fn collect(&mut self, pid: i32, mut copy_status: impl FnMut(i32, i32) -> bool) -> i64 {
         let mut running = false;
         for entry in &mut self.children {
-            let Some(child) = *entry else { continue };
-            if pid != -1 && child.pid != ProcessId(pid) { continue; }
-            match child.state {
+            let Some(process) = *entry else { continue };
+            if pid != -1 && process.pid != ProcessId(pid) { continue; }
+            match process.state {
                 ProcessState::Running => running = true,
                 ProcessState::Exited(status) => {
-                    if !copy_status(child.pid.0, status) { return -14; }
+                    if !copy_status(process.pid.0, status) { return -14; }
                     *entry = None;
-                    return i64::from(child.pid.0);
+                    return i64::from(process.pid.0);
                 }
             }
         }
@@ -116,48 +116,48 @@ impl<const N: usize> ChildTable<N> {
 fn wait_distinguishes_running_missing_and_reapable_children() {
     let mut children = ChildTable::<2>::new();
     assert_eq!(children.try_wait(-1, |_| unreachable!()), -10);
-    assert_eq!(children.start(0, 2), Some(()));
-    assert_eq!(children.start(1, 3), Some(()));
+    assert_eq!(children.start(0, ProcessId(2)), Some(()));
+    assert_eq!(children.start(1, ProcessId(3)), Some(()));
     assert_eq!(children.try_wait(-1, |_| unreachable!()), 0);
     assert_eq!(children.exited(1, 42), Some(()));
     assert_eq!(children.try_wait(2, |_| unreachable!()), 0);
     assert_eq!(children.try_wait(-1, |_| false), -14);
-    assert_eq!(children.start(1, 4), None);
+    assert_eq!(children.start(1, ProcessId(4)), None);
     assert_eq!(children.try_wait(-1, |status| status == 42 << 8), 3);
     assert_eq!(children.try_wait(3, |_| unreachable!()), -10);
-    assert_eq!(children.start(1, 4), Some(()));
+    assert_eq!(children.start(1, ProcessId(4)), Some(()));
 }
 
 #[test]
 fn parent_reaps_a_faulted_child_by_signal_and_can_reuse_the_entry() {
     let mut children = ChildTable::<1>::new();
-    children.start(0, 11).unwrap();
+    children.start(0, ProcessId(11)).unwrap();
     let sig = FatalSignal::from_exception(0x8000_0b0d).unwrap();
     children.terminated(0, ProcessTermination::Signal(sig)).unwrap();
     assert_eq!(children.try_wait(11, |status| status == 11), 11);
-    children.start(0, 12).unwrap();
+    children.start(0, ProcessId(12)).unwrap();
     assert_eq!(children.try_wait(12, |_| false), 0);
 }
 
 #[test]
 fn killed_child_is_visible_until_wait_collects_its_signal() {
     let mut children = ChildTable::<1>::new();
-    children.start(0, 19).unwrap();
-    assert!(children.contains(19));
+    children.start(0, ProcessId(19)).unwrap();
+    assert!(children.contains(ProcessId(19)));
     children.terminated(0, ProcessTermination::Signal(FatalSignal::Killed)).unwrap();
-    assert!(children.contains(19));
+    assert!(children.contains(ProcessId(19)));
     assert_eq!(children.try_wait(19, |status| status == 9), 19);
-    assert!(!children.contains(19));
+    assert!(!children.contains(ProcessId(19)));
 }
 
 #[test]
 fn replacing_an_unreaped_child_keeps_both_wait_statuses() {
     let mut children = ChildTable::<2>::new();
-    children.start(0, 10).unwrap();
+    children.start(0, ProcessId(10)).unwrap();
     children.terminated(0, ProcessTermination::Signal(FatalSignal::Killed)).unwrap();
-    children.start(0, 11).unwrap();
-    assert_eq!(children.running_pid(0), Some(11));
-    assert!(children.contains(10));
+    children.start(0, ProcessId(11)).unwrap();
+    assert_eq!(children.running_pid(0), Some(ProcessId(11)));
+    assert!(children.contains(ProcessId(10)));
     children.exited(0, 13).unwrap();
     assert_eq!(children.try_wait(11, |status| status == 13 << 8), 11);
     assert_eq!(children.try_wait(10, |status| status == 9), 10);
@@ -166,12 +166,12 @@ fn replacing_an_unreaped_child_keeps_both_wait_statuses() {
 #[test]
 fn breakpoint_terminates_the_fork_vm_and_delivers_sigtrap_once() {
     let mut children = ChildTable::<1>::new();
-    children.start(0, 42).unwrap();
+    children.start(0, ProcessId(42)).unwrap();
     let signal = FatalSignal::from_exception(0x8000_0603).unwrap();
     children.terminated(0, ProcessTermination::Signal(signal)).unwrap();
     assert_eq!(children.try_wait(42, |status| status == 5), 42);
     assert_eq!(children.try_wait(42, |_| unreachable!()), -10);
-    assert!(children.start(0, 43).is_some());
+    assert!(children.start(0, ProcessId(43)).is_some());
     for other in [0x0603, 0x8000_0003, 0x8000_060d, 0x8000_0303] {
         assert!(FatalSignal::from_exception(other).is_none());
     }

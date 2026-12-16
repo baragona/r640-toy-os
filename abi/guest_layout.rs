@@ -64,6 +64,15 @@ const _: () = assert!(COMPANION_CHILDREN == 0 || LOOPBACK_SERVICE);
 // Append primary workers so adding them leaves the other banks' VM indices stable.
 const SERVICE_FORK_VMS: usize = PEER_CHILDREN + UPSTREAM_CHILDREN + COMPANION_CHILDREN;
 pub const PEER_FORK: bool = SERVICE_FORK_VMS + APPLICATION_CHILDREN != 0;
+// Helpers lease independent endpoints when fork VMs share the pool.
+// Resolve this once alongside the other image budgets.
+const POOLED_IMAGE: ImageGrant = ImageGrant {
+    layout_index: None,
+    threads: PEER_THREAD_CAPACITY,
+    can_exec: CONTAINER_PROCESS,
+    replies: if PEER_FORK { 1 } else { PEER_THREAD_CAPACITY },
+};
+
 pub const fn is_application_fork_vm(fork_vm: usize) -> bool {
     APPLICATION_CHILDREN != 0 && fork_vm >= SERVICE_FORK_VMS && fork_vm < FORK_VM_COUNT
 }
@@ -384,8 +393,6 @@ pub enum ComponentKind {
     ResourceManager,
     Service,
     NicDriver,
-    UdpPingResponder,
-    HttpResponder,
     Process(ProcessGrants),
 }
 
@@ -400,15 +407,6 @@ pub struct ImageGrant {
 }
 
 impl ImageGrant {
-    pub const fn shared_pool() -> Self {
-        Self {
-            layout_index: None,
-            threads: PEER_THREAD_CAPACITY,
-            can_exec: CONTAINER_PROCESS,
-            replies: if PEER_FORK { 1 } else { PEER_THREAD_CAPACITY },
-        }
-    }
-
     pub const fn from_layout(index: usize, layouts: &[ProcessLayout]) -> Option<Self> {
         if index >= layouts.len() { return None; }
         let layout = &layouts[index];
@@ -436,6 +434,8 @@ pub struct ProcessGrants {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReplyGrant {
+    Response,
+    AuxiliaryResponse,
     PerVcpu,
     LeaderRange(usize),
     ThreadGroup { leader: usize, helpers: usize },
@@ -475,7 +475,7 @@ impl ComponentKind {
 
     pub const fn application_endpoint_index(self) -> Option<usize> {
         let Self::Process(grants) = self else { return None };
-        Some(grants.endpoint_index())
+        grants.application_endpoint_index()
     }
 
     pub fn accepts_reply(self, endpoint_index: usize, vcpu_index: usize, roles: &[Self]) -> bool {
@@ -483,19 +483,23 @@ impl ComponentKind {
         grants.accepts_reply(endpoint_index, vcpu_index, roles)
     }
 
-    pub const fn is_process(self) -> bool {
-        matches!(self, Self::Process(_))
+    pub const fn uses_linux_shim(self) -> bool {
+        self.application_endpoint_index().is_some()
     }
 
     pub const fn stream_writer_endpoint(self) -> Option<usize> {
         match self {
-            Self::Process(grants) if grants.closes_stream => Some(grants.endpoint_index()),
+            Self::Process(grants) if grants.closes_stream => grants.application_endpoint_index(),
             _ => None,
         }
     }
 }
 
 impl ProcessGrants {
+    // Native processes publish directly to their granted RPC page.
+    pub const RESPONSE: Self = Self { replies: ReplyGrant::Response, ..Self::single(0) };
+    pub const AUXILIARY_RESPONSE: Self = Self { replies: ReplyGrant::AuxiliaryResponse, ..Self::single(0) };
+
     pub const APPLICATION: Self = Self {
         replies: ReplyGrant::PerVcpu,
         contexts: APPLICATION_THREADS,
@@ -525,7 +529,7 @@ impl ProcessGrants {
         ..Self::single(0)
     };
 
-    pub const SHARED_POOL: Self = Self::from_image(ImageGrant::shared_pool());
+    pub const SHARED_POOL: Self = Self::from_image(POOLED_IMAGE);
     pub const RESERVED_EXEC: Self = Self::single(RESERVED_EXEC_ENDPOINT);
 
     pub const fn single(index: usize) -> Self {
@@ -565,15 +569,17 @@ impl ProcessGrants {
         Self { closes_stream: true, ..Self::single(AUXILIARY_ENDPOINT) }
     }
 
-    pub const fn endpoint_index(self) -> usize {
-        match self.replies {
+    const fn application_endpoint_index(self) -> Option<usize> {
+        Some(match self.replies {
+            ReplyGrant::Response | ReplyGrant::AuxiliaryResponse => return None,
             ReplyGrant::PerVcpu | ReplyGrant::LeaderRange(_) => 0,
             ReplyGrant::ThreadGroup { leader, .. } | ReplyGrant::Single(leader) => leader,
-        }
+        })
     }
 
     fn accepts_reply(self, endpoint: usize, vcpu: usize, components: &[ComponentKind]) -> bool {
         match self.replies {
+            ReplyGrant::Response | ReplyGrant::AuxiliaryResponse => false,
             ReplyGrant::PerVcpu => vcpu < application_endpoint_capacity(components)
                 && endpoint == application_thread_endpoint_index(vcpu),
             ReplyGrant::LeaderRange(count) => vcpu == 0 && endpoint < count,
@@ -622,6 +628,21 @@ fn replies_are_bounded_by_the_granted_image() {
 }
 
 #[test]
+fn native_processes_publish_only_to_their_granted_response_page() {
+    for (grant, response) in [
+        (ProcessGrants::RESPONSE, RpcDirection::Response),
+        (ProcessGrants::AUXILIARY_RESPONSE, RpcDirection::AuxiliaryResponse),
+    ] {
+        let process = ComponentKind::Process(grant);
+        assert!(!process.uses_linux_shim());
+        assert!(!process.accepts_reply(0, 0, &[process]));
+        for direction in RpcDirection::ALL {
+            assert_eq!(direction.guest_writer() == Some(process), direction.index() == response.index());
+        }
+    }
+}
+
+#[test]
 fn stream_close_authority_is_independent_of_endpoint_number() {
     use ComponentKind::Process;
     let writer = Process(ProcessGrants::stream_writer());
@@ -630,8 +651,8 @@ fn stream_close_authority_is_independent_of_endpoint_number() {
     assert_eq!(writer.stream_writer_endpoint(), Some(AUXILIARY_ENDPOINT));
     assert_eq!(client.stream_writer_endpoint(), None);
     for component in [ComponentKind::ResourceManager, ComponentKind::NicDriver,
-        ComponentKind::Service, ComponentKind::UdpPingResponder, ComponentKind::HttpResponder] {
-        assert!(!component.is_process());
+        ComponentKind::Service, ComponentKind::Process(ProcessGrants::RESPONSE), ComponentKind::Process(ProcessGrants::AUXILIARY_RESPONSE)] {
+        assert!(!component.uses_linux_shim());
         assert_eq!(component.application_endpoint_index(), None);
         assert!(!component.accepts_reply(AUXILIARY_ENDPOINT, 0, &[component]));
         assert_eq!(component.stream_writer_endpoint(), None);
@@ -656,7 +677,7 @@ fn expanded_endpoint_bank_never_cover_grants_or_the_driver_stack() {
 
 #[test]
 fn application_socket_grant_excludes_sibling_endpoints() {
-    assert_eq!(application_endpoint_capacity(&[ComponentKind::UdpPingResponder, ComponentKind::Process(ProcessGrants::APPLICATION)]), BASE_THREAD_CAPACITY);
+    assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(ProcessGrants::RESPONSE), ComponentKind::Process(ProcessGrants::APPLICATION)]), BASE_THREAD_CAPACITY);
     assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(ProcessGrants::stream_writer()), ComponentKind::Process(ProcessGrants::APPLICATION)]), BASE_THREAD_CAPACITY - 1);
     assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(ProcessGrants::single(AUXILIARY_ENDPOINT)), ComponentKind::Process(ProcessGrants::APPLICATION), ComponentKind::Process(ProcessGrants::RESERVED_EXEC)]), 2);
 }
@@ -771,8 +792,8 @@ impl RpcDirection {
         Some(match self {
             Self::Rx => ComponentKind::NicDriver,
             Self::Tx | Self::Request | Self::AuxiliaryRequest => ComponentKind::Service,
-            Self::Response => ComponentKind::UdpPingResponder,
-            Self::AuxiliaryResponse => ComponentKind::HttpResponder,
+            Self::Response => ComponentKind::Process(ProcessGrants::RESPONSE),
+            Self::AuxiliaryResponse => ComponentKind::Process(ProcessGrants::AUXILIARY_RESPONSE),
             Self::SocketCall => return None,
             Self::SocketReturn => ComponentKind::Service,
         })

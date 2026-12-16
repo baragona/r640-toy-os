@@ -119,7 +119,7 @@ fn helper_pool(ram: &GuestRam, leader: usize) -> Option<&'static helper_thread_p
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-struct ThreadId(u32);
+pub(super) struct ThreadId(pub(super) u32);
 
 impl ThreadId {
     const VACANT: Self = Self(0);
@@ -242,11 +242,11 @@ impl ThreadGroup {
 
     /// Called after advancing the parent's syscall RIP, with its peers stopped
     /// and the destination group locked. Only publish the child after copying.
-    pub fn fork_into(&mut self, source: &GuestRam, child: &mut Self, dest: &GuestRam,
+    pub fn fork_into(&mut self, source: &GuestRam, fork_group: &mut Self, dest: &GuestRam,
                      regs: &GuestRegisters, child_tid: Option<usize>, target: ForkTarget) -> Option<u64> {
         // The translation rendezvous has stopped all parent vCPUs. The child
         // inherits the calling thread alone, even when another thread owns slot 0.
-        if self.contexts[self.active].id == ThreadId::VACANT || child.live_mask() != 0 { return Some(EAGAIN); }
+        if self.contexts[self.active].id == ThreadId::VACANT || fork_group.live_mask() != 0 { return Some(EAGAIN); }
         if child_tid.is_some_and(|addr| !source.user_range(addr, 4, true)) { return Some(EFAULT); }
         let parent_pid = read64(source, source.process_ids_address(self.active)) as u32;
         if parent_pid == 0 { return None; }
@@ -269,12 +269,12 @@ impl ThreadGroup {
             dest.write(addr, &value.to_le_bytes()).then_some(())?;
         }
         if let Some(addr) = child_tid { dest.write(addr, &pid.to_le_bytes()).then_some(())?; }
-        child.children = child_processes::ChildTable::new();
-        child.child_notice = None;
-        child.admitted[1..].fill(matches!(target, ForkTarget::ForkVm(_)));
+        fork_group.children = child_processes::ChildTable::new();
+        fork_group.child_notice = None;
+        fork_group.admitted[1..].fill(matches!(target, ForkTarget::ForkVm(_)));
         let endpoint = match target {
             ForkTarget::ForkVm(index) => super::guest_memory_layout::fork_vm_endpoint_index(super::guest_memory_layout::local_fork_vm(index)),
-            _ => child.contexts[0].syscall.endpoint_index(),
+            _ => fork_group.contexts[0].syscall.endpoint_index(),
         };
         let table = match target {
             ForkTarget::ForkVm(index) => super::guest_memory_layout::fork_vm_table(super::guest_memory_layout::local_fork_vm(index)),
@@ -296,12 +296,12 @@ impl ThreadGroup {
             ForkTarget::Vfork => &rpc_endpoint.socket_control().vfork_generation,
             ForkTarget::Fork => &rpc_endpoint.socket_control().fork_generation,
         };
-        if self.children.start(target.wait_index(), pid as i32).is_none() { return Some(EAGAIN); }
-        child.contexts[0] = ScheduledThread { guest_ticks: 0, suspend_mask: None, term_wait: None, pending_term: None, pending_signal: None, signal_return: None, signal_stack: self.contexts[self.active].signal_stack, id: ThreadId(pid), wait: None, wait_child: None, regs: child_regs, state,
+        if self.children.start(target.wait_index(), ProcessId(pid as i32)).is_none() { return Some(EAGAIN); }
+        fork_group.contexts[0] = ScheduledThread { guest_ticks: 0, suspend_mask: None, term_wait: None, pending_term: None, pending_signal: None, signal_return: None, signal_stack: self.contexts[self.active].signal_stack, id: ThreadId(pid), wait: None, wait_child: None, regs: child_regs, state,
             syscall };
         if let ForkTarget::ForkVm(_) = target {
-            child.pending_inheritance = Some(PendingFork { endpoint, pid, wait_for_exec: false });
-            self.pending_inheritance = child.pending_inheritance;
+            fork_group.pending_inheritance = Some(PendingFork { endpoint, pid, wait_for_exec: false });
+            self.pending_inheritance = fork_group.pending_inheritance;
         }
         generation.store(pid, core::sync::atomic::Ordering::Release);
         if !matches!(target, ForkTarget::ForkVm(_)) { self.next_id = next; }
@@ -331,7 +331,7 @@ impl ThreadGroup {
             session_leader: read64(ram, super::guest_memory::SESSION_LEADER), pid };
         ram.read(ram.shim_context(0), &mut parent.context).then_some(())?;
         ram.read(super::guest_memory::SIGNAL_ACTIONS, &mut parent.actions).then_some(())?;
-        let Some(wait_index) = self.children.start_available(pid as i32) else { return Some(EAGAIN); };
+        let Some(wait_index) = self.children.start_available(ProcessId(pid as i32)) else { return Some(EAGAIN); };
         self.running_subprocess = Some(wait_index);
         let parent_pid = read64(ram, ram.process_ids_address(0)) as u32;
         for (addr, value) in [(ram.shim_context(0), u64::from(pid)),
@@ -340,9 +340,9 @@ impl ThreadGroup {
             ram.write(addr, &value.to_ne_bytes()).then_some(())?;
         }
         if stack != 0 {
-            let mut child = parent.state;
-            child.rsp = stack;
-            child.restore()?;
+            let mut fork_state = parent.state;
+            fork_state.rsp = stack;
+            fork_state.restore()?;
         }
         ram.rpc_endpoints().packages().inherit(endpoint, super::guest_memory_layout::SUBPROCESS_TABLE)?;
         self.contexts[0].syscall.select_file_table(super::guest_memory_layout::SUBPROCESS_TABLE)?;
@@ -390,10 +390,10 @@ impl ThreadGroup {
     // Resolve under the parent's lock. An unreaped exit can still be
     // probed, but must never target a new occupant of the same VM slot.
     pub fn signal_target(&self, pid: i32, probe: bool) -> Result<Option<usize>, i64> {
-        if !self.children.contains(pid) { return Err(-3); }
+        if !self.children.contains(ProcessId(pid)) { return Err(-3); }
         if probe { return Ok(None); }
         (0..super::guest_memory_layout::FORK_VM_COUNT)
-            .find(|&index| self.fork_vm_pid_at(index) == Some(pid))
+            .find(|&index| self.fork_vm_pid_at(index) == Some(ProcessId(pid)))
             .map(Some).ok_or(-3)
     }
 
@@ -402,20 +402,20 @@ impl ThreadGroup {
     // invalidates the old PID pair, including for signal-zero probes.
     pub fn sibling_target(&self, caller: usize, generation: u32, pid: i32) -> Result<usize, i64> {
         let source = generation & !super::guest_memory_layout::EXEC_GENERATION;
-        if source == 0 || source == pid as u32 || self.fork_vm_pid_at(caller) != Some(source as i32) {
+        if source == 0 || source == pid as u32 || self.fork_vm_pid_at(caller) != Some(ProcessId(source as i32)) {
             return Err(-3);
         }
         self.signal_target(pid, false)?.ok_or(-3)
     }
 
-    pub fn fork_vm_pid_at(&self, index: usize) -> Option<i32> {
+    pub fn fork_vm_pid_at(&self, index: usize) -> Option<ProcessId> {
         self.children.running_pid(ForkTarget::ForkVm(index).wait_index())
     }
 
     pub fn fork_vm_terminated(&mut self, index: usize, status: ProcessTermination) -> Option<()> {
         let (pid, status) = self.children.terminated(ForkTarget::ForkVm(index).wait_index(), status)?;
         // Coalesce notifications. The exit statuses remain available to wait4.
-        self.child_notice.get_or_insert(SignalInfo::Child { pid, status });
+        self.child_notice.get_or_insert(SignalInfo::ChildExit { pid, status });
         Some(())
     }
 
@@ -542,15 +542,15 @@ impl ThreadGroup {
     }
     // Charge only the thread incarnation that entered the guest. A sibling
     // may have retired the slot while this vCPU was returning to the monitor.
-    pub fn charge_guest(&mut self, thread_index: usize, generation: u32, ticks: u64) -> Option<u64> {
+    pub fn charge_guest(&mut self, thread_index: usize, tid: ThreadId, ticks: u64) -> Option<u64> {
         let t = self.contexts.get_mut(thread_index)?;
-        if generation == 0 || t.id != ThreadId(generation) { return None; }
+        if tid == ThreadId::VACANT || t.id != tid { return None; }
         t.guest_ticks = t.guest_ticks.saturating_add(ticks);
         Some(t.guest_ticks)
     }
 
-    pub fn select_live(&mut self, thread_index: usize, generation: u32) -> bool {
-        if generation == 0 || self.contexts.get(thread_index).map(|s| s.id) != Some(ThreadId(generation)) {
+    pub fn select_live(&mut self, thread_index: usize, tid: ThreadId) -> bool {
+        if tid == ThreadId::VACANT || self.contexts.get(thread_index).map(|s| s.id) != Some(tid) {
             return false;
         }
         self.active = thread_index;
@@ -857,8 +857,8 @@ impl ThreadGroup {
                 let mut state = vmx::user_state()?;
                 state.rsp = b;
                 state.fs = e;
-                let mut child = regs.clone();
-                child.gpr[0] = 0;
+                let mut fork_regs = regs.clone();
+                fork_regs.gpr[0] = 0;
                 ram.write(ram.shim_context(i), &u64::from(id).to_le_bytes()).then_some(())?;
                 ram.write(ram.clear_tid_address(i), &d.to_le_bytes()).then_some(())?;
                 let mut ids = [0; 8];
@@ -872,9 +872,9 @@ impl ThreadGroup {
                     signal_stack: SignalStack::DISABLED,
                     id: ThreadId(id),
                     wait: None, wait_child: None,
-                    regs: child,
+                    regs: fork_regs,
                     state,
-                    syscall: self.contexts[self.active].syscall.child(
+                    syscall: self.contexts[self.active].syscall.for_fork(
                         if let Some(lease) = &lease { lease.index() } else if super::guest_memory_layout::EXEC_THREADS > 2 && self.contexts[0].syscall.endpoint_index() == 2 {
                             super::guest_memory_layout::exec_thread_endpoint_index(i)
                         } else if super::guest_memory_layout::CORE_THREADS > 1 && self.contexts[0].syscall.endpoint_index() == super::guest_memory_layout::BASE_THREAD_CAPACITY - 1 {
@@ -935,10 +935,10 @@ impl ThreadGroup {
     }
 }
 fn reap(children: &mut child_processes::ChildTable<CHILD_CAPACITY>, ram: &GuestRam, pid: i32, dst: usize, info: bool) -> i64 {
-    children.collect(pid, |child, status| {
+    children.collect(pid, |child_pid, status| {
         if dst == 0 { return true; }
         if !info { return ram.copy_out(dst, &status.to_le_bytes()); }
-        let record = SignalInfo::Child { pid: child, status }.record(SIGCHLD);
+        let record = SignalInfo::ChildExit { pid: child_pid, status }.record(SIGCHLD);
         ram.copy_out(dst, &record)
     })
 }
@@ -983,7 +983,7 @@ fn blocking_wait_resumes_only_when_a_matching_child_is_reapable() {
     let mut threads = ThreadGroup::new();
     let mut regs = GuestRegisters::new();
     let mut generation = 1;
-    threads.children.start(0, 2).unwrap();
+    threads.children.start(0, ProcessId(2)).unwrap();
     regs.gpr[0] = 61;
     regs.gpr[5] = 2;
     assert_eq!(threads.call(&RAM, &mut regs), Some(0));
@@ -1004,14 +1004,14 @@ fn blocking_wait_resumes_only_when_a_matching_child_is_reapable() {
 #[test]
 fn fork_vm_vfork_waits_for_inheritance_then_exec_or_exit() {
     use core::sync::atomic::Ordering::Release;
-    static BANK: super::guest_memory::RpcEndpointTable = super::guest_memory::RpcEndpointTable::new();
-    static RAM: GuestRam = GuestRam::with_rpc_endpoints(&[], &BANK);
-    let rpc_endpoint = BANK.socket_endpoint(0).unwrap();
+    static RPC_ENDPOINTS: super::guest_memory::RpcEndpointTable = super::guest_memory::RpcEndpointTable::new();
+    static RAM: GuestRam = GuestRam::with_rpc_endpoints(&[], &RPC_ENDPOINTS);
+    let rpc_endpoint = RPC_ENDPOINTS.socket_endpoint(0).unwrap();
     let mut regs = GuestRegisters::new();
     let mut generation = 1;
     let pid = 42;
     for released in [pid | super::guest_memory_layout::EXEC_GENERATION, 0, pid + 1] {
-        let mut parent = ThreadGroup::with_rpc_endpoints(0, 2, &BANK);
+        let mut parent = ThreadGroup::with_rpc_endpoints(0, 2, &RPC_ENDPOINTS);
         parent.contexts[1].id = ThreadId(2);
         let mut helper = 2;
         parent.pending_inheritance = Some(PendingFork { endpoint: 0, pid, wait_for_exec: false });
@@ -1037,11 +1037,11 @@ fn vfork_child_shares_bytes_but_exit_restores_parent_state() {
     regs.gpr[4] = 123;
     RAM.write(RAM.process_ids_address(0), &2u64.to_le_bytes());
     assert_eq!(fork_vm.vfork(&RAM, &mut regs, 0), Some(0));
-    let child = read64(&RAM, RAM.process_ids_address(0));
-    assert_eq!(child >> 32, 2);
+    let process_ids = read64(&RAM, RAM.process_ids_address(0));
+    assert_eq!(process_ids >> 32, 2);
     assert_eq!(fork_vm.vfork(&RAM, &mut regs, 0), Some(EAGAIN));
     regs.gpr[0] = 112;
-    assert_eq!(fork_vm.call(&RAM, &mut regs), Some(child as u32 as u64));
+    assert_eq!(fork_vm.call(&RAM, &mut regs), Some(process_ids as u32 as u64));
     assert_eq!(fork_vm.call(&RAM, &mut regs), Some((-1i64) as u64));
     regs.gpr[4] = 0;
     RAM.write(super::guest_memory::SIGNAL_ACTIONS, &[9]);
@@ -1050,13 +1050,13 @@ fn vfork_child_shares_bytes_but_exit_restores_parent_state() {
     RAM.write(shared, &7u64.to_le_bytes());
     assert_eq!(fork_vm.exit_vfork(&RAM, &mut regs, 7), Some(true));
     assert_eq!(regs.gpr[4], 123);
-    assert_eq!(regs.gpr[0], child as u32 as u64);
+    assert_eq!(regs.gpr[0], process_ids as u32 as u64);
     assert_eq!(read64(&RAM, RAM.process_ids_address(0)), 2);
     assert_eq!(read64(&RAM, RAM.clear_tid_address(0)), 0);
     assert_eq!(read64(&RAM, super::guest_memory::SIGNAL_ACTIONS), 0);
     assert_eq!(read64(&RAM, super::guest_memory::SESSION_LEADER), 0);
     assert_eq!(read64(&RAM, shared), 7);
-    assert_eq!(fork_vm.children.try_wait(child as i32, |status| status == 7 << 8), child as i32 as i64);
+    assert_eq!(fork_vm.children.try_wait(process_ids as i32, |status| status == 7 << 8), process_ids as i32 as i64);
 }
 
 #[test]
@@ -1107,26 +1107,26 @@ fn exited_children_keep_their_status_without_occupying_the_execution_entry() {
 fn guest_clock_follows_thread_incarnation() {
     let mut group = ThreadGroup::with_endpoint(0, 2);
     group.contexts[1].id = ThreadId(2);
-    assert_eq!(group.charge_guest(0, 1, 7), Some(7));
-    assert_eq!(group.charge_guest(1, 2, 3), Some(3));
-    assert_eq!(group.charge_guest(0, 1, 5), Some(12));
+    assert_eq!(group.charge_guest(0, ThreadId(1), 7), Some(7));
+    assert_eq!(group.charge_guest(1, ThreadId(2), 3), Some(3));
+    assert_eq!(group.charge_guest(0, ThreadId(1), 5), Some(12));
     group.retire_group();
     group.next_id = 3;
     assert_eq!(group.relaunch(), Some(3));
-    assert_eq!(group.charge_guest(0, 1, 100), None);
-    assert_eq!(group.charge_guest(0, 3, 1), Some(1));
+    assert_eq!(group.charge_guest(0, ThreadId(1), 100), None);
+    assert_eq!(group.charge_guest(0, ThreadId(3), 1), Some(1));
 }
 
 #[test]
 fn stale_syscall_cannot_select_a_recycled_thread() {
     let mut group = ThreadGroup::with_endpoint(0, 2);
     group.contexts[1].id = ThreadId(7);
-    assert!(group.select_live(0, 1));
-    assert!(!group.select_live(1, 2));
+    assert!(group.select_live(0, ThreadId(1)));
+    assert!(!group.select_live(1, ThreadId(2)));
     assert_eq!(group.active, 0);
-    assert!(group.select_live(1, 7));
+    assert!(group.select_live(1, ThreadId(7)));
     group.retire_group();
-    assert!(!group.select_live(1, 7));
+    assert!(!group.select_live(1, ThreadId(7)));
 }
 
 #[test]
@@ -1139,8 +1139,8 @@ fn supervised_relaunch_uses_a_fresh_tid_and_preserves_cpu_admission() {
     assert_eq!(group.relaunch(), Some(9));
     assert_eq!(group.live_mask(), 1);
     assert_eq!(group.admitted, admitted);
-    assert!(group.select_live(0, 9));
-    assert!(!group.select_live(0, 1));
+    assert!(group.select_live(0, ThreadId(9)));
+    assert!(!group.select_live(0, ThreadId(1)));
     assert_eq!(group.next_id, 10);
 }
 
@@ -1292,7 +1292,7 @@ fn child_notifications_coalesce_while_masked_without_consuming_wait_status() {
     assert!(RAM.write(mask, &(1u64 << (SIGCHLD - 1)).to_ne_bytes()));
     for index in 0..2 {
         let wait_index = ForkTarget::ForkVm(index).wait_index();
-        group.children.start(wait_index, 20 + index as i32).unwrap();
+        group.children.start(wait_index, ProcessId(20 + index as i32)).unwrap();
         group.fork_vm_terminated(index, ProcessTermination::Exit(0)).unwrap();
     }
     assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
@@ -1315,9 +1315,9 @@ fn child_notifications_coalesce_while_masked_without_consuming_wait_status() {
 #[test]
 fn every_fork_vm_has_a_wait_entry_even_with_a_small_thread_budget() {
     let mut children = child_processes::ChildTable::<CHILD_CAPACITY>::new();
-    children.start(0, 1).unwrap();
+    children.start(0, ProcessId(1)).unwrap();
     for fork_vm in 0..super::guest_memory_layout::FORK_VM_COUNT {
-        children.start(ForkTarget::ForkVm(fork_vm).wait_index(), 2 + fork_vm as i32).unwrap();
+        children.start(ForkTarget::ForkVm(fork_vm).wait_index(), ProcessId(2 + fork_vm as i32)).unwrap();
     }
 }
 
@@ -1387,7 +1387,7 @@ fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
     regs.gpr[0] = 247;
     regs.gpr[3] = dst as u64;
     regs.gpr[9] = 5;
-    group.children.start(0, 42).unwrap();
+    group.children.start(0, ProcessId(42)).unwrap();
     assert!(RAM.write(dst, &[0xaa; 128]));
     assert_eq!(group.call(&RAM, &mut regs), Some(0));
     assert_eq!(read64(&RAM, dst + 16), 0);
@@ -1433,13 +1433,13 @@ fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
 fn signal_target_is_local_to_live_children_and_survives_entry_reuse() {
     let mut parent = ThreadGroup::new();
     let wait_index = ForkTarget::ForkVm(0).wait_index();
-    parent.children.start(wait_index, 42).unwrap();
+    parent.children.start(wait_index, ProcessId(42)).unwrap();
     assert_eq!(ThreadGroup::new().signal_target(42, false), Err(-3));
     if super::guest_memory_layout::FORK_VM_COUNT > 0 {
         assert_eq!(parent.signal_target(42, false), Ok(Some(0)));
     }
     parent.fork_vm_terminated(0, ProcessTermination::Exit(1)).unwrap();
-    parent.children.start(wait_index, 43).unwrap();
+    parent.children.start(wait_index, ProcessId(43)).unwrap();
     assert_eq!(parent.signal_target(42, true), Ok(None));
     assert_eq!(parent.signal_target(42, false), Err(-3));
     assert_eq!(parent.children.try_wait(42, |_| true), 42);
@@ -1448,17 +1448,17 @@ fn signal_target_is_local_to_live_children_and_survives_entry_reuse() {
 
 #[test]
 fn fork_vm_reuse_does_not_inherit_a_retired_helpers_pending_call() {
-    static BANK: super::guest_memory::RpcEndpointTable = super::guest_memory::RpcEndpointTable::new();
+    static RPC_ENDPOINTS: super::guest_memory::RpcEndpointTable = super::guest_memory::RpcEndpointTable::new();
     static POOL: helper_thread_pool::ThreadPool = helper_thread_pool::ThreadPool::range(1, 1);
-    static RAM: GuestRam = GuestRam::with_rpc_endpoints(&[], &BANK);
+    static RAM: GuestRam = GuestRam::with_rpc_endpoints(&[], &RPC_ENDPOINTS);
     check_busy_helper(&RAM, &POOL, true);
 }
 
 #[test]
 fn leader_exec_defers_a_busy_helper_endpoint_index_until_reply() {
-    static BANK: super::guest_memory::RpcEndpointTable = super::guest_memory::RpcEndpointTable::new();
+    static RPC_ENDPOINTS: super::guest_memory::RpcEndpointTable = super::guest_memory::RpcEndpointTable::new();
     static POOL: helper_thread_pool::ThreadPool = helper_thread_pool::ThreadPool::range(1, 1);
-    static RAM: GuestRam = GuestRam::with_rpc_endpoints(&[], &BANK);
+    static RAM: GuestRam = GuestRam::with_rpc_endpoints(&[], &RPC_ENDPOINTS);
     check_busy_helper(&RAM, &POOL, false);
 }
 
@@ -1469,7 +1469,7 @@ fn check_busy_helper(ram: &'static GuestRam,
     let endpoints = ram.rpc_endpoints();
     let mut group = ThreadGroup::with_rpc_endpoints(0, 2, endpoints);
     group.contexts[1].id = ThreadId(7);
-    group.contexts[1].syscall = group.contexts[0].syscall.child(1);
+    group.contexts[1].syscall = group.contexts[0].syscall.for_fork(1);
     let mut regs = [0; 15];
     regs[0] = 3; // close
     assert_eq!(group.contexts[1].syscall.call(ram, &mut regs), Some(true));
@@ -1500,14 +1500,14 @@ fn sibling_target_requires_two_live_children_of_one_parent() {
     let mut parent = ThreadGroup::new();
     let a = ForkTarget::ForkVm(0).wait_index();
     let b = ForkTarget::ForkVm(1).wait_index();
-    parent.children.start(a, 42).unwrap();
+    parent.children.start(a, ProcessId(42)).unwrap();
     assert_eq!(parent.sibling_target(0, 42, 43), Err(-3));
-    parent.children.start(b, 43).unwrap();
+    parent.children.start(b, ProcessId(43)).unwrap();
     assert_eq!(parent.sibling_target(0, 42 | super::guest_memory_layout::EXEC_GENERATION, 43), Ok(1));
     assert_eq!(parent.sibling_target(0, 42, 42), Err(-3));
     assert_eq!(parent.sibling_target(1, 42, 43), Err(-3));
     parent.fork_vm_terminated(1, ProcessTermination::Exit(0)).unwrap();
-    parent.children.start(b, 44).unwrap();
+    parent.children.start(b, ProcessId(44)).unwrap();
     assert_eq!(parent.sibling_target(0, 42, 43), Err(-3));
     assert_eq!(parent.sibling_target(1, 43, 42), Err(-3));
     assert_eq!(parent.sibling_target(1, 44, 42), Ok(0));
@@ -1530,7 +1530,7 @@ fn fork_vm_term_respects_masks_dispositions_and_wait_status() {
     assert!(RAM.write(mask, &[0; 8]));
     assert!(RAM.write(base, &[0; 8]));
     assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Terminate);
-    group.children.start(0, 42).unwrap();
+    group.children.start(0, ProcessId(42)).unwrap();
     group.children.terminated(0, ProcessTermination::Signal(FatalSignal::Terminated)).unwrap();
     assert_eq!(group.children.try_wait(42, |status| status == 15), 42);
 
@@ -1569,7 +1569,7 @@ fn fork_vm_interrupt_requires_a_live_singleton_group_and_uses_its_own_mask() {
     assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt, 77), TermAction::Terminate);
     assert!(RAM.write(super::guest_memory::SIGNAL_ACTIONS + 32, &1u64.to_ne_bytes()));
     assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt, 77), TermAction::Consumed);
-    group.children.start(0, 42).unwrap();
+    group.children.start(0, ProcessId(42)).unwrap();
     group.children.terminated(0, ProcessTermination::Signal(FatalSignal::Interrupt)).unwrap();
     assert_eq!(group.children.try_wait(42, |status| status == 2), 42);
 }
@@ -1721,7 +1721,7 @@ fn fork_vm_child_siginfo_wakes_sigsuspend_without_reaping() {
         (ProcessTermination::Exit(7), 1i32, 7i32, 7 << 8),
         (ProcessTermination::Signal(FatalSignal::Terminated), 2, 15, 15),
     ] {
-        group.children.start(ForkTarget::ForkVm(0).wait_index(), 42).unwrap();
+        group.children.start(ForkTarget::ForkVm(0).wait_index(), ProcessId(42)).unwrap();
         group.contexts[0].suspend_mask = Some(0);
         group.fork_vm_terminated(0, termination).unwrap();
         let mut regs = GuestRegisters::new();

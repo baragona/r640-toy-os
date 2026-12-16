@@ -356,10 +356,10 @@ impl SparsePages {
                     let flags = ram.1[frame / PAGE].load(Relaxed);
                     if let Some(views) = ram.file_views() {
                         let leaf = (frame / PAGE) % 512;
-                        let bank = frame / super::STACK_TOP;
+                        let table_index = frame / super::STACK_TOP;
                         let exec = if flags == PUBLISHED { ram.physical(frame).unwrap() | super::WB | 5 }
                             else { 0 };
-                        assert_eq!(views.exec[bank].0[leaf].get().bits(), exec);
+                        assert_eq!(views.exec[table_index].0[leaf].get().bits(), exec);
                     }
                     if flags == PUBLISHED {
                         assert!(self.in_code(address) && ram.has_file_views());

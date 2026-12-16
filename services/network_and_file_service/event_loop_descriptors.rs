@@ -174,10 +174,10 @@ impl<'a> EventDescriptors<'a> {
         self.description(fd).map(usize::from)
     }
     pub fn inherit(&mut self, fork: DescriptorFork) -> Option<()> {
-        let child = fork.child();
-        self.close_all(child)?;
+        let child_table = fork.child_table();
+        self.close_all(child_table)?;
         fork.copy(&mut self.handles);
-        for handle in self.handles[child].iter().flatten() {
+        for handle in self.handles[child_table].iter().flatten() {
             self.objects[usize::from(handle.description)].as_mut()?.references += 1;
         }
         Some(())

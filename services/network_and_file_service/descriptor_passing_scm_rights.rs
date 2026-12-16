@@ -34,8 +34,8 @@ impl DescriptorQueues {
     }
 
     fn pop_discarded(&mut self) -> Option<DescriptorBatch> {
-        let (bank, bits) = self.discarded.iter_mut().enumerate().find(|(_, bits)| **bits != 0)?;
-        let index = bank * WORD_BITS + bits.trailing_zeros() as usize;
+        let (word_index, bits) = self.discarded.iter_mut().enumerate().find(|(_, bits)| **bits != 0)?;
+        let index = word_index * WORD_BITS + bits.trailing_zeros() as usize;
         *bits &= *bits - 1;
         Some(core::mem::replace(&mut self.packets[index], DescriptorBatch::EMPTY))
     }

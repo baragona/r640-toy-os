@@ -120,13 +120,13 @@ impl SharedPageMappings {
     pub fn clear(&self, ram: &GuestRam) {
         for page_index in 0..FRAME_COUNT { self.remove(ram, page_index); }
     }
-    pub fn inherit(&self, ram: &GuestRam, child: &GuestRam, target: &Self) {
-        target.clear(child);
+    pub fn inherit(&self, ram: &GuestRam, destination_ram: &GuestRam, target: &Self) {
+        target.clear(destination_ram);
         for page_index in 0..FRAME_COUNT {
             if let Some(frame) = self.frame(page_index) {
                 // Both tasks are stopped, and the source mapping holds a reference.
                 references(ram, frame).fetch_add(1, AcqRel);
-                target.install(child, page_index, frame, ram.1[ram.shared_range().start / PAGE + page_index].load(Relaxed), self.read_only[page_index].load(Relaxed));
+                target.install(destination_ram, page_index, frame, ram.1[ram.shared_range().start / PAGE + page_index].load(Relaxed), self.read_only[page_index].load(Relaxed));
             }
         }
     }

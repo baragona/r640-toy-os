@@ -72,10 +72,10 @@ pub fn eligible<const N: usize>(
     mut placed: impl FnMut(usize) -> bool,
     mut runnable: impl FnMut(usize, usize) -> bool,
 ) -> [usize; N] {
-    for (bank, word) in candidates.iter_mut().enumerate() {
+    for (vm_index, word) in candidates.iter_mut().enumerate() {
         // Placement is shared by all vCPUs of a VM. Skip the entire bank
         // before touching any of its admission or sleep state.
-        if !placed(bank) {
+        if !placed(vm_index) {
             *word = 0;
             continue;
         }
@@ -83,7 +83,7 @@ pub fn eligible<const N: usize>(
         while pending != 0 {
             let thread_index = pending.trailing_zeros() as usize;
             let bit = 1usize << thread_index;
-            if !runnable(bank, bases[bank] + thread_index) { *word &= !bit; }
+            if !runnable(vm_index, bases[vm_index] + thread_index) { *word &= !bit; }
             pending &= !bit;
         }
     }
@@ -162,9 +162,9 @@ mod tests {
         let ready = eligible(
             &[0, 8, 72],
             [0xff, usize::MAX, 0b101],
-            |bank| {
-                checked[bank] += 1;
-                bank != 1
+            |vm_index| {
+                checked[vm_index] += 1;
+                vm_index != 1
             },
             |_, id| {
                 visited.push(id);
@@ -331,7 +331,7 @@ fn independent_parked_entries_and_early_notifications() {
     for id in [1, 32, 65, 127] { bells.wait(id); }
     bells.ring(65);
     bells.wait(65);
-    assert_eq!([0, 1, 2, 3].map(|bank| bells.sleeping(bank)), [2, 1, 0, 1 << 31]);
+    assert_eq!([0, 1, 2, 3].map(|vm_index| bells.sleeping(vm_index)), [2, 1, 0, 1 << 31]);
     bells.park_socket(67);
     let before = bells.epoch.load(Ordering::Acquire);
     assert!(bells.wake_socket(67));

@@ -112,19 +112,19 @@ pub fn assign_device<const S: usize, const D: usize>(
 // Preserve the original handle through launch so stop can return the bank
 // after the scheduler clears every VMCS and scrubs the backing.
 #[derive(Clone, Copy)]
-pub struct MemoryBankReservation { pub bank: usize, handle: usize, pub heap: super::guest_memory::HeapBudget }
+pub struct MemoryBankReservation { pub memory_bank_index: usize, handle: usize, pub heap: super::guest_memory::HeapBudget }
 impl MemoryBankReservation {
     pub fn reserve<const N: usize>(reservation: &mut Option<Self>, issuer: &mut CapabilityTable<N>, handle: usize) -> Option<()> {
         if reservation.is_some() { return None; }
-        let right @ CapabilityRight::MemoryBank(bank) = issuer.get(handle as u64)? else { return None };
+        let right @ CapabilityRight::MemoryBank(memory_bank_index) = issuer.get(handle as u64)? else { return None };
         issuer.remove(handle, right)?;
-        *reservation = Some(Self { bank, handle, heap: super::guest_memory::HeapBudget::FULL });
+        *reservation = Some(Self { memory_bank_index, handle, heap: super::guest_memory::HeapBudget::FULL });
         Some(())
     }
     pub fn cancel<const N: usize>(reservation: &mut Option<Self>, issuer: &mut CapabilityTable<N>, handle: usize) -> Option<()> {
         let current = reservation.as_ref()?;
         if current.handle != handle { return None; }
-        issuer.install(handle, CapabilityRight::MemoryBank(current.bank))?;
+        issuer.install(handle, CapabilityRight::MemoryBank(current.memory_bank_index))?;
         *reservation = None;
         Some(())
     }
@@ -438,11 +438,11 @@ impl<const N: usize> ContainerTable<N> {
         let owner = Some(leader);
         if owners[leader.0].owner() != owner { return None; }
         let mut launched = false;
-        for (vm, bank) in banks.iter_mut().enumerate() {
+        for (vm, memory_bank_index) in banks.iter_mut().enumerate() {
             if owners[vm].owner() != owner { continue; }
             launched |= created(VmId(vm));
-            if let Some(reservation) = *bank {
-                MemoryBankReservation::cancel(bank, issuer, reservation.handle)?;
+            if let Some(reservation) = *memory_bank_index {
+                MemoryBankReservation::cancel(memory_bank_index, issuer, reservation.handle)?;
             }
         }
         if launched {
@@ -466,9 +466,9 @@ fn cancelling_before_launch_returns_only_the_groups_reservations() {
     owners[2].claim(VmId(2), false, false).unwrap();
     let mut banks = [None; 3];
     let mut issuer = CapabilityTable::<3>::new();
-    for (i, bank) in banks.iter_mut().enumerate() {
+    for (i, memory_bank_index) in banks.iter_mut().enumerate() {
         issuer.install(i, CapabilityRight::MemoryBank(i)).unwrap();
-        MemoryBankReservation::reserve(bank, &mut issuer, i).unwrap();
+        MemoryBankReservation::reserve(memory_bank_index, &mut issuer, i).unwrap();
     }
     let token = containers.create(VmId(1), &owners[1]).unwrap();
     assert!(containers.finish_stop(VmId(1), &owners, &mut banks, &mut issuer, |_| false).is_none());

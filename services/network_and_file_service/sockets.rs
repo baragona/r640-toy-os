@@ -578,13 +578,13 @@ impl<'a> SocketService<'a> {
         Some(())
     }
 
-    fn inherit_process_descriptors(&mut self, parent: usize, child: usize) -> Option<()> {
-        let fork = DescriptorFork::new(parent, child)?;
-        Self::release_listener(&mut self.descriptors, &mut self.listener, child);
+    fn inherit_process_descriptors(&mut self, parent: usize, child_table: usize) -> Option<()> {
+        let fork = DescriptorFork::new(parent, child_table)?;
+        Self::release_listener(&mut self.descriptors, &mut self.listener, child_table);
         self.files.inherit(fork);
         self.events.inherit(fork)?;
         fork.copy(&mut self.descriptors);
-        self.descriptors[child].parent_pid = self.process_id(parent);
+        self.descriptors[child_table].parent_pid = self.process_id(parent);
         Some(())
     }
 
@@ -657,7 +657,7 @@ impl<'a> SocketService<'a> {
     }
 
     fn sync_subprocess_descriptors(&mut self, fork_vm: usize) -> Option<()> {
-        let child = crate::shared_memory_mappings::guest_memory_layout::SUBPROCESS_TABLE;
+        let child_table = crate::shared_memory_mappings::guest_memory_layout::SUBPROCESS_TABLE;
         let main_generation = SharedMappings::socket_endpoint(0).socket_control().vfork_generation.load(core::sync::atomic::Ordering::Acquire);
         let (parent, current) = if fork_vm == 0 || main_generation != 0 { (0, main_generation) } else {
             (fork_vm, SharedMappings::socket_endpoint(fork_vm).socket_control().vfork_generation.load(core::sync::atomic::Ordering::Acquire))
@@ -666,13 +666,13 @@ impl<'a> SocketService<'a> {
         self.subprocess_parent = parent;
         if parent_changed || (current ^ self.subprocess_generation) & !crate::shared_memory_mappings::guest_memory_layout::EXEC_GENERATION != 0 {
             if current == 0 {
-                self.release_descriptors(child)?;
+                self.release_descriptors(child_table)?;
             } else {
-                self.inherit_process_descriptors(parent, child)?;
+                self.inherit_process_descriptors(parent, child_table)?;
             }
         }
         if (parent_changed || current != self.subprocess_generation) && current & crate::shared_memory_mappings::guest_memory_layout::EXEC_GENERATION != 0 {
-            self.close_on_exec(child)?;
+            self.close_on_exec(child_table)?;
         }
         if parent_changed || current != self.subprocess_generation {
             // Closing inherited pipe ends can finish a poll with no further syscall from the child.

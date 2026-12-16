@@ -17,9 +17,9 @@ const STACK_PAGES: usize = 2 * 64;
 const RESERVED_BYTES: usize = ((UPPER_TABLE_PAGES + STACK_PAGES) * PAGE).next_multiple_of(BANK_MIB << 20);
 const MEMORY_END: usize = super::shim_local_syscalls::PROCESS_MEMORY_MIB << 20;
 pub const UPPER_LEAF_BASE: usize = MEMORY_END - RESERVED_BYTES;
-pub const fn leaf_table(first: usize, bank: usize) -> usize {
-    if bank < LOW_LEAF_BANKS { first + bank * PAGE }
-    else { UPPER_LEAF_BASE + (bank - LOW_LEAF_BANKS) * PAGE }
+pub const fn leaf_table(first: usize, table_index: usize) -> usize {
+    if table_index < LOW_LEAF_BANKS { first + table_index * PAGE }
+    else { UPPER_LEAF_BASE + (table_index - LOW_LEAF_BANKS) * PAGE }
 }
 // Reserve one supervisor page after the split leaf tables for the second GiB.
 const BANKS_PER_DIRECTORY: usize = PAGE / size_of::<u64>();

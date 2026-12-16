@@ -36,7 +36,7 @@ impl ExtendedPageTable {
                 self.directories[entry_index].addr() | 7
             } else { 0 };
             assert_eq!(self.pointers.entries().nth(entry_index), Some(pd));
-            assert_eq!(ram.table_word(0x1000 + entry_index * 8), if entry_index == 0 { 0x2027 } else if role.is_process() { ram.11.wait(|s| s.root_link(entry_index)) } else { 0 });
+            assert_eq!(ram.table_word(0x1000 + entry_index * 8), if entry_index == 0 { 0x2027 } else if role.uses_linux_shim() { ram.11.wait(|s| s.root_link(entry_index)) } else { 0 });
             assert_eq!(ram.table_word(0x2000 + entry_index * 8), match entry_index { 0 => 0x3027, 1 if crosses_gib => 0x7027, 1 if banks > 512 => guest_page_tables::UPPER_PAGE_DIRECTORY as u64 | 0x27, _ => 0 });
             if banks > 512 {
                 let link = if 512 + entry_index < banks { guest_leaf_table(512 + entry_index) as u64 | 0x27 } else { 0 };
@@ -51,7 +51,7 @@ impl ExtendedPageTable {
                 SOCKET_TABLE as u64 | 0x27
             } else if entry_index < ram.limit() / STACK_TOP {
                 guest_leaf_table(entry_index) as u64 | 0x27
-            } else if HAS_JIT_RESERVATION && role.is_process() && entry_index == jit_reservation::BASE / STACK_TOP {
+            } else if HAS_JIT_RESERVATION && role.uses_linux_shim() && entry_index == jit_reservation::BASE / STACK_TOP {
                 JIT_PT as u64 | 0x27
             } else {
                 0
@@ -61,7 +61,7 @@ impl ExtendedPageTable {
             } else { directory };
             assert_eq!(ram.table_word(0x3000 + entry_index * 8), expected);
         }
-        if role.is_process() {
+        if role.uses_linux_shim() {
             ram.11.wait(|s| s.check_tables(ram));
         }
         let mut endpoint_index = [None; 2 * STACK_TOP / PAGE];
@@ -73,7 +73,7 @@ impl ExtendedPageTable {
             } else {
                 continue;
             };
-            if role.is_process() {
+            if role.uses_linux_shim() {
                 continue;
             }
             for i in 0..dir.pages() {
@@ -101,9 +101,9 @@ impl ExtendedPageTable {
             }
         }
         let views = ram.file_views();
-        for (bank, parent) in self.directories.iter().flat_map(|d| d.entries()).enumerate() {
-            let base = bank * STACK_TOP;
-            if let Some((grant, table)) = storage.and_then(|g| Some((g, g.table(bank)?))) {
+        for (table_index, parent) in self.directories.iter().flat_map(|d| d.entries()).enumerate() {
+            let base = table_index * STACK_TOP;
+            if let Some((grant, table)) = storage.and_then(|g| Some((g, g.table(table_index)?))) {
                 assert_eq!(parent, table.as_ptr() as u64 | 7);
                 for (i, entry) in table.chunks_exact(8).enumerate() {
                     let offset = base - HIGH_BASE + i * PAGE;
@@ -113,11 +113,11 @@ impl ExtendedPageTable {
                 continue;
             }
             let mut expected = 0;
-            if base < ram.limit() || role == ComponentKind::Service && bank == 1 {
-                expected = self.ram[bank].0.as_ptr() as u64 | 7;
+            if base < ram.limit() || role == ComponentKind::Service && table_index == 1 {
+                expected = self.ram[table_index].0.as_ptr() as u64 | 7;
             }
             let window = ram.shared_range();
-            let shared = ram.shared().filter(|_| window.contains(&base) && role.is_process());
+            let shared = ram.shared().filter(|_| window.contains(&base) && role.uses_linux_shim());
             let shared_table = || (base - window.start) / STACK_TOP;
             if let Some(mappings) = shared { expected = mappings.tables[shared_table()].0.as_ptr() as u64 | 7; }
             let heap = ram.4.load(Relaxed);
@@ -130,12 +130,12 @@ impl ExtendedPageTable {
                 expected = table[base % LINUX_END / STACK_TOP].0.as_ptr() as u64 | 7;
             }
             let jit_bank = HAS_JIT_RESERVATION
-                && role.is_process()
+                && role.uses_linux_shim()
                 && (jit_reservation::BASE..jit_reservation::BASE + 2 * jit_reservation::BACKED).contains(&base);
             if jit_bank {
                 expected = ram.high().unwrap().4[(base - jit_reservation::BASE) / STACK_TOP].0.as_ptr() as u64 | 7;
             }
-            assert_eq!(parent, expected, "EPT directory {bank}");
+            assert_eq!(parent, expected, "EPT directory {table_index}");
             if parent == 0 {
                 continue;
             }
@@ -169,24 +169,24 @@ impl ExtendedPageTable {
                 if base < ram.limit() {
                     let pte = ram.table_word(guest_pte_address(GuestVirt(page)));
                     // Direct shim copies rely on these pages remaining private and RW.
-                    if role.is_process() && launch_packet_limits::stack_buffer(gpa as u64, PAGE) {
+                    if role.uses_linux_shim() && launch_packet_limits::stack_buffer(gpa as u64, PAGE) {
                         assert_eq!(pte, GuestPage::Write.encode(GuestPhys(gpa)));
-                        assert_eq!(self.ram[bank].0[i].get().bits(), ram.physical(gpa).unwrap() | WB | READ | WRITE);
+                        assert_eq!(self.ram[table_index].0[i].get().bits(), ram.physical(gpa).unwrap() | WB | READ | WRITE);
                     }
-                    if role.is_process() && matches!(gpa, CLOCK_PAGE | VDSO) {
+                    if role.uses_linux_shim() && matches!(gpa, CLOCK_PAGE | VDSO) {
                         let expected = if gpa == CLOCK_PAGE {
                             core::ptr::from_ref(&CLOCK) as u64 | WB | READ
                         } else {
                             VDSO_CODE.0.as_ptr() as u64 | WB | READ | EXEC
                         };
-                        assert_eq!(self.ram[bank].0[i].get().bits(), expected);
+                        assert_eq!(self.ram[table_index].0[i].get().bits(), expected);
                         assert_eq!(pte, gpa as u64 | 0x65);
                         continue;
                     }
-                    if role.is_process() && page < LINUX_USER_START {
+                    if role.uses_linux_shim() && page < LINUX_USER_START {
                         assert_eq!(pte & 4, 0, "user permission inside supervisor prefix");
                     }
-                    if role.is_process() && page >= LINUX_USER_START
+                    if role.uses_linux_shim() && page >= LINUX_USER_START
                         && (page < super::super::guest_memory_layout::BASE || page >= STACK_TOP - LINUX_STACK_BYTES)
                     {
                         let user_present = pte & 5 == 5;
@@ -196,7 +196,7 @@ impl ExtendedPageTable {
                     if pte != 0 && pte & !4095 != page as u64 {
                         assert_eq!(pte, (page + LINUX_END) as u64 | 0x65);
                         assert!(file_bank);
-                        let grant = views.unwrap().exec[bank].0[i].get().bits();
+                        let grant = views.unwrap().exec[table_index].0[i].get().bits();
                         assert_eq!(grant, ram.physical(page).unwrap() | WB | READ | EXEC);
                     }
                 }
@@ -223,7 +223,7 @@ impl ExtendedPageTable {
                         normal
                     }
                 } else {
-                    self.ram[bank].0[i].get().bits()
+                    self.ram[table_index].0[i].get().bits()
                 };
                 use super::super::resource_manager_calls::{GRANT_PAGE_COUNT, PAGE_WINDOW};
                 if (PAGE_WINDOW..PAGE_WINDOW + GRANT_PAGE_COUNT * PAGE).contains(&gpa) {
@@ -232,7 +232,7 @@ impl ExtendedPageTable {
                     assert_eq!(leaf, if rights == 0 { 0 } else { ram.physical(gpa).unwrap() | WB | u64::from(rights) });
                     continue;
                 }
-                if role == ComponentKind::Service && bank == 1 {
+                if role == ComponentKind::Service && table_index == 1 {
                     let expected = endpoint_index[gpa / PAGE].unwrap_or(0);
                     assert_eq!(leaf, expected);
                     let flags = match expected & 7 { 0 => 0, 1 => 0x65, 3 => 0x67, _ => unreachable!() };
@@ -250,7 +250,7 @@ impl ExtendedPageTable {
                 } else if ram.extra_stacks().contains(&gpa) {
                     Some(PREFIX_STACKS + (gpa - ram.extra_stacks().start) / (2 * PAGE))
                 } else { None };
-                if let Some(thread_index) = trap_thread_index.filter(|&s| role.is_process() && s < context_count(role)) {
+                if let Some(thread_index) = trap_thread_index.filter(|&s| role.uses_linux_shim() && s < context_count(role)) {
                     let top = ram.trap_stack_top(thread_index);
                     let rsp0 = ram.table_word(tss_address(thread_index) + 4) as usize;
                     assert_eq!(rsp0 % 16, 0);
@@ -266,21 +266,21 @@ impl ExtendedPageTable {
                     assert!(!ram.user_range(gpa, PAGE, false));
                     continue;
                 }
-                if role.is_process() && page >= ram.heap_end() {
+                if role.uses_linux_shim() && page >= ram.heap_end() {
                     assert_eq!(leaf, 0, "ordinary RAM beyond manager heap grant");
                 }
-                if role.is_process() && (gpa == SIGNAL_ACTIONS || gpa == SHIM_STACK_TOP - PAGE) {
+                if role.uses_linux_shim() && (gpa == SIGNAL_ACTIONS || gpa == SHIM_STACK_TOP - PAGE) {
                     assert_eq!(ram.table_word(guest_pte_address(GuestVirt(gpa))), gpa as u64 | 0x63);
                     assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | 3);
                     continue;
                 }
-                if role.is_process() && (SHIM_STACK_TOP..SHIM_STACK_TOP + 3 * PAGE).contains(&gpa) {
+                if role.uses_linux_shim() && (SHIM_STACK_TOP..SHIM_STACK_TOP + 3 * PAGE).contains(&gpa) {
                     let offset = gpa - SHIM_ENTRY;
                     assert_eq!(leaf, SHIM.0[offset..].as_ptr() as u64 | WB | READ);
                     assert_eq!(ram.table_word(guest_pte_address(GuestVirt(gpa))), gpa as u64 | 0x63);
                     continue;
                 }
-                if role.is_process() && gpa == SHIM_ENTRY {
+                if role.uses_linux_shim() && gpa == SHIM_ENTRY {
                     assert_eq!(ram.table_word(guest_pte_address(GuestVirt(gpa))), gpa as u64 | 0x63);
                     assert_eq!(leaf, SHIM.0.as_ptr() as u64 | WB | READ | EXEC);
                     continue;
@@ -310,7 +310,7 @@ fn walker_rejects_foreign_backing_and_ungranted_executable_view() {
     static RAM: GuestRam = GuestRam::new();
     static OTHER: GuestRam = GuestRam::new();
     let mut ept = ExtendedPageTable::new();
-    let role = ComponentKind::UdpPingResponder;
+    let role = ComponentKind::Process(ProcessGrants::RESPONSE);
     ept.init(
         &RAM,
         role,

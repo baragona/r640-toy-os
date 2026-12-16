@@ -408,11 +408,11 @@ impl OpenFiles {
         }
     }
     pub fn inherit(&mut self, fork: DescriptorFork) {
-        let child = fork.child();
-        self.release_process_locks(child);
-        self.clear_handles(child);
+        let child_table = fork.child_table();
+        self.release_process_locks(child_table);
+        self.clear_handles(child_table);
         fork.copy(&mut self.handles);
-        for descriptor in self.handles[child].iter().flatten() {
+        for descriptor in self.handles[child_table].iter().flatten() {
             self.references[usize::from(descriptor.description)] += 1;
         }
         self.reclaim_unlinked();
@@ -1363,10 +1363,10 @@ impl OpenFiles {
         let Some(index) = self.temporary_directory_index(path) else {
             return if self.temporary_index(path).is_some() { -20 } else { -2 };
         };
-        let below = |child: &[u8], parent: &[u8]| child.strip_prefix(parent).is_some_and(|rest| rest.starts_with(b"/"));
+        let below = |path: &[u8], parent: &[u8]| path.strip_prefix(parent).is_some_and(|rest| rest.starts_with(b"/"));
         if self.temporary_directories.iter().any(|d| below(&d.name[..d.length], path))
             || self.temporary.iter().any(|f| below(f.name(), path))
-            || events.named_paths().any(|(_, child)| below(child, path))
+            || events.named_paths().any(|(_, child_table)| below(child_table, path))
             || self.image.first_child(path).is_some() { return -39; }
         // Unlink the name even when another process still holds the cwd.
         // Reusing either the name or the slot must never reattach that process.

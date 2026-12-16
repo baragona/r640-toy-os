@@ -26,8 +26,8 @@ impl<const BANKS: usize> VcpuDoorbells<BANKS> {
     fn bank_and_bit(&self, id: usize) -> (&AtomicU64, u64) {
         (&self.states[id / DOORBELLS_PER_WORD], 1u64 << (id % DOORBELLS_PER_WORD))
     }
-    pub fn sleeping(&self, bank: usize) -> u32 {
-        self.states[bank].load(Ordering::Acquire) as u32
+    pub fn sleeping(&self, word_index: usize) -> u32 {
+        self.states[word_index].load(Ordering::Acquire) as u32
     }
     pub fn is_sleeping(&self, id: usize) -> bool {
         self.sleeping(id / DOORBELLS_PER_WORD) & (1 << (id % DOORBELLS_PER_WORD)) != 0

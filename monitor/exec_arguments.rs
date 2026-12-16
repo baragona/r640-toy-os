@@ -242,7 +242,7 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     use super::guest_memory::{ExtendedPageTable, LinuxPages};
     static HIGH: LinuxPages = LinuxPages::new();
     static SOURCE: GuestRam = GuestRam::with_linux_pages(&HIGH);
-    static CHILD: GuestRam = GuestRam::new();
+    static CHILD_RAM: GuestRam = GuestRam::new();
     ExtendedPageTable::new().init(&SOURCE, super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let base = launch_packet_limits::INITIAL_STACK_END - 256;
     assert!(SOURCE.user_range(base, 256, true));
@@ -276,26 +276,26 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
     }
     assert!(SOURCE.write(base + 112, b"./bin/tool\0"));
     assert_eq!(args.capture_program(&SOURCE, &grants, b"", b"/", base + 112, vecs), Ok(1));
-    assert_eq!(prepare(&SOURCE, &CHILD, b"/bin/other", base, vecs, 27), Err(2));
-    assert_eq!(prepare(&SOURCE, &CHILD, b"/bin/tool", base, [usize::MAX, 0], 27), Err(14));
-    prepare(&SOURCE, &CHILD, b"/bin/tool", base, vecs, 27).unwrap();
+    assert_eq!(prepare(&SOURCE, &CHILD_RAM, b"/bin/other", base, vecs, 27), Err(2));
+    assert_eq!(prepare(&SOURCE, &CHILD_RAM, b"/bin/tool", base, [usize::MAX, 0], 27), Err(14));
+    prepare(&SOURCE, &CHILD_RAM, b"/bin/tool", base, vecs, 27).unwrap();
     let mut counts = [0; 16];
-    CHILD.read(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::LaunchPacket, exec_counts), &mut counts);
+    CHILD_RAM.read(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::LaunchPacket, exec_counts), &mut counts);
     assert_eq!(counts[..8], 2u64.to_le_bytes());
     assert_eq!(counts[8..], 1u64.to_le_bytes());
     let strings = launch_packet_limits::INITIAL_SP + launch_packet_limits::STRING_OFFSET;
     for (index, offset) in [0, 10, 14].into_iter().enumerate() {
         let mut address = [0; 8];
-        CHILD.read(launch_packet_limits::INITIAL_SP + 8 * index, &mut address);
+        CHILD_RAM.read(launch_packet_limits::INITIAL_SP + 8 * index, &mut address);
         assert_eq!(usize::from_ne_bytes(address), strings + offset);
     }
     let mut contents = [0; 24];
-    CHILD.read(strings, &mut contents);
+    CHILD_RAM.read(strings, &mut contents);
     assert_eq!(&contents, b"/bin/tool\0arg\0KEY=value\0");
     let mut filename = [0; 8];
-    assert!(CHILD.read(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::LaunchPacket, exec_filename), &mut filename));
+    assert!(CHILD_RAM.read(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::LaunchPacket, exec_filename), &mut filename));
     let mut path = [0; 10];
-    assert!(CHILD.read(usize::from_ne_bytes(filename), &mut path));
+    assert!(CHILD_RAM.read(usize::from_ne_bytes(filename), &mut path));
     assert_eq!(&path, b"/bin/tool\0");
     // In-place exec discards all the old user pages between validation and installation.
     let mut captured = ExecArguments::new();
@@ -310,7 +310,7 @@ fn exec_copies_user_strings_and_rebases_the_pointers_into_child_memory() {
 fn exec_installs_long_vectors_on_the_child_stack_without_packet_count_limits() {
     static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static SOURCE: GuestRam = GuestRam::with_linux_pages(&HIGH);
-    static CHILD: GuestRam = GuestRam::new();
+    static CHILD_RAM: GuestRam = GuestRam::new();
     super::guest_memory::ExtendedPageTable::new().init(&SOURCE, super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let argc = 320;
     let base = launch_packet_limits::INITIAL_SP;
@@ -323,10 +323,10 @@ fn exec_installs_long_vectors_on_the_child_stack_without_packet_count_limits() {
     assert!(SOURCE.write(base + argc * 8, &[0; 8]));
     assert!(SOURCE.write(env, &(arg + 6).to_ne_bytes()));
     assert!(SOURCE.write(env + 8, &[0; 8]));
-    prepare(&SOURCE, &CHILD, b"/tool", arg, [base, env], 1).unwrap();
+    prepare(&SOURCE, &CHILD_RAM, b"/tool", arg, [base, env], 1).unwrap();
     let word = |addr| {
         let mut bytes = [0; 8];
-        assert!(CHILD.read(addr, &mut bytes));
+        assert!(CHILD_RAM.read(addr, &mut bytes));
         u64::from_ne_bytes(bytes)
     };
     let counts = BOOT_INFO + core::mem::offset_of!(launch_packet_limits::LaunchPacket, exec_counts);
@@ -348,7 +348,7 @@ fn exec_installs_long_vectors_on_the_child_stack_without_packet_count_limits() {
 fn exec_copies_a_large_single_argument_across_pages() {
     static HIGH: super::guest_memory::LinuxPages = super::guest_memory::LinuxPages::new();
     static SOURCE: GuestRam = GuestRam::with_linux_pages(&HIGH);
-    static CHILD: GuestRam = GuestRam::new();
+    static CHILD_RAM: GuestRam = GuestRam::new();
     super::guest_memory::ExtendedPageTable::new().init(&SOURCE, super::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let base = launch_packet_limits::INITIAL_SP;
     let arg = base + 4096;
@@ -358,9 +358,9 @@ fn exec_copies_a_large_single_argument_across_pages() {
     assert!(SOURCE.write(base, &arg.to_ne_bytes()));
     assert!(SOURCE.write(base + 8, &[0; 8]));
     assert!(SOURCE.write(arg, &script));
-    prepare(&SOURCE, &CHILD, b"/tool", base + 16, [base, 0], 1).unwrap();
+    prepare(&SOURCE, &CHILD_RAM, b"/tool", base + 16, [base, 0], 1).unwrap();
     let mut copied = vec![0; script.len()];
-    assert!(CHILD.read(STRINGS, &mut copied));
+    assert!(CHILD_RAM.read(STRINGS, &mut copied));
     assert_eq!(copied, script);
 }
 
@@ -467,31 +467,31 @@ fn fork_vm_cmdline_uses_only_argv_and_follows_script_rewrites() {
     use super::guest_memory::RpcEndpointTable;
     use core::sync::atomic::Ordering::Release;
     if !super::guest_memory_layout::PEER_FORK || MAX_FORK_VMS_PER_BANK == 0 { return; }
-    static BANK: RpcEndpointTable = RpcEndpointTable::new();
+    static RPC_ENDPOINTS: RpcEndpointTable = RpcEndpointTable::new();
     static OTHER: RpcEndpointTable = RpcEndpointTable::new();
     let mut args = ExecArguments::new();
     args.capture_image_launch(b"\x03\x01old\0\0last\0PRIVATE=value\0", b"/script").unwrap();
     args.executable(&["/script", "/sh"], &[("/script", b"#!/sh -e\n"), ("/sh", b"\x7fELF")], 0).unwrap();
-    let generation = &BANK.socket_endpoint(fork_vm_endpoint_index(0)).unwrap().socket_control().fork_generation;
-    BANK.fork_vm_commands[0].wait(|cmd| args.publish(42, cmd));
+    let generation = &RPC_ENDPOINTS.socket_endpoint(fork_vm_endpoint_index(0)).unwrap().socket_control().fork_generation;
+    RPC_ENDPOINTS.fork_vm_commands[0].wait(|cmd| args.publish(42, cmd));
     let mut out = [0xaa; 64];
-    assert_eq!(BANK.read_command(42, 0, &mut out), None);
+    assert_eq!(RPC_ENDPOINTS.read_command(42, 0, &mut out), None);
     generation.store(42 | EXEC_GENERATION, Release);
     assert_eq!(OTHER.read_command(42, 0, &mut out), None);
     let expected = b"/sh\0-e\0/script\0\0last\0";
-    assert_eq!(BANK.read_command(42, 0, &mut out), Some(expected.len()));
+    assert_eq!(RPC_ENDPOINTS.read_command(42, 0, &mut out), Some(expected.len()));
     assert_eq!(&out[..expected.len()], expected);
     assert_eq!(out[expected.len()], 0xaa);
-    assert_eq!(BANK.read_command(42, 4, &mut out[..2]), Some(2));
+    assert_eq!(RPC_ENDPOINTS.read_command(42, 4, &mut out[..2]), Some(2));
     assert_eq!(&out[..2], b"-e");
-    assert_eq!(BANK.read_command(42, usize::MAX, &mut out), Some(0));
+    assert_eq!(RPC_ENDPOINTS.read_command(42, usize::MAX, &mut out), Some(0));
     use super::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP, workload::FILES};
     use super::guest_memory_layout::{ComponentKind, command_index};
     use super::service_request_encoding::READ;
     static HIGH: LinuxPages = LinuxPages::new();
-    static RAM: GuestRam = GuestRam::with_test_bank(&HIGH, FILES, &BANK);
+    static RAM: GuestRam = GuestRam::with_test_bank(&HIGH, FILES, &RPC_ENDPOINTS);
     ExtendedPageTable::new().init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
-    let descriptors = BANK.packages().table(0).unwrap();
+    let descriptors = RPC_ENDPOINTS.packages().table(0).unwrap();
     let fd = descriptors.open(command_index(42).unwrap() as u64, false).unwrap();
     let dst = STACK_TOP - 64;
     let read = |n| super::workload_package::syscall(&RAM, &descriptors, READ, [fd, dst as u64, n, 0, 0, 0]);
@@ -502,9 +502,9 @@ fn fork_vm_cmdline_uses_only_argv_and_follows_script_rewrites() {
     assert_eq!(read(64), Some(Ok(0)));
     generation.store(0, Release);
     assert_eq!(read(64), Some(Err(3)));
-    assert_eq!(BANK.read_command(42, 0, &mut out), None);
+    assert_eq!(RPC_ENDPOINTS.read_command(42, 0, &mut out), None);
     generation.store(43 | EXEC_GENERATION, Release);
-    assert_eq!(BANK.read_command(43, 0, &mut out), None);
+    assert_eq!(RPC_ENDPOINTS.read_command(43, 0, &mut out), None);
 }
 
 #[test]

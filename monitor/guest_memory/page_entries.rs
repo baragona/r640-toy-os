@@ -66,7 +66,7 @@ impl OwnedPage {
         (index >= 2).then(|| Self(HostPhys(page.as_ptr() as u64)).leaf(EptPermissions::Read))
     }
     pub fn rpc_page(ram: &GuestRam, role: ComponentKind, direction: RpcDirection, page_index: usize) -> Option<EptLeaf> {
-        if role.is_process() || page_index >= direction.pages() {
+        if role.uses_linux_shim() || page_index >= direction.pages() {
             return None;
         }
         let perms = if Some(role) == direction.guest_writer() {
@@ -156,11 +156,11 @@ impl EptDirectory {
     pub fn addr(&self) -> u64 {
         self.0.as_ptr() as u64
     }
-    pub fn link(&mut self, entry_index: usize, child: &Self) {
-        self.0[entry_index] = DirectoryEntry(child.addr() | 7);
+    pub fn link(&mut self, entry_index: usize, target_table: &Self) {
+        self.0[entry_index] = DirectoryEntry(target_table.addr() | 7);
     }
-    pub fn link_leaves(&mut self, entry_index: usize, child: &super::EptLeafTable) {
-        self.0[entry_index] = DirectoryEntry(child.0.as_ptr() as u64 | 7);
+    pub fn link_leaves(&mut self, entry_index: usize, target_table: &super::EptLeafTable) {
+        self.0[entry_index] = DirectoryEntry(target_table.0.as_ptr() as u64 | 7);
     }
     pub(super) fn link_storage(&mut self, entry_index: usize, table: &[core::sync::atomic::AtomicU8]) -> Option<()> {
         let address = table.as_ptr() as u64;

@@ -86,9 +86,9 @@ impl ImageDirectory {
     // Descendants are contiguous in the merged listing. Include the slash
     // so similarly named siblings remain visible. Avoid a search for singletons.
     pub(crate) fn after_subtree(self, next: usize, prefix: &[u8]) -> usize {
-        let child = |j| self.entry(j).is_some_and(|(p, _)| p.as_bytes().starts_with(prefix));
-        if !child(next) { return next; }
-        Self::partition(next + 1, self.file_count() + self.empty_dirs.len(), child)
+        let is_descendant = |j| self.entry(j).is_some_and(|(p, _)| p.as_bytes().starts_with(prefix));
+        if !is_descendant(next) { return next; }
+        Self::partition(next + 1, self.file_count() + self.empty_dirs.len(), is_descendant)
     }
 
     // embed_workload_files.py sorts both lists by their UTF-8 paths.

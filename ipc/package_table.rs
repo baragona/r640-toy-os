@@ -37,12 +37,12 @@ impl<'a> PackageDescriptorPool<'a> {
         Some((&shard.descriptions[description_index], &shard.references[description_index]))
     }
     /// Called with the single-threaded parent stopped and the child unpublished.
-    pub fn inherit(&self, parent: usize, child: usize) -> Option<()> {
-        if parent == child { return None; }
+    pub fn inherit(&self, parent: usize, child_table: usize) -> Option<()> {
+        if parent == child_table { return None; }
         let parent = self.table(parent)?;
-        let child = self.table(child)?;
-        for (source, target) in parent.handles.iter().zip(child.handles) {
-            child.release(target);
+        let child_table = self.table(child_table)?;
+        for (source, target) in parent.handles.iter().zip(child_table.handles) {
+            child_table.release(target);
             let id = source.load(Acquire);
             if let Some(index) = description(id as u16) {
                 self.entry(index)?.1.fetch_add(1, Relaxed);
@@ -172,14 +172,14 @@ fn package_inheritance_across_reply_pages_preserves_one_cursor() {
     let parent = pool.table(0).unwrap();
     let last = PROCESS_TABLES - 1;
     assert!(last >= TABLES_PER_PAGE);
-    let child = pool.table(last).unwrap();
+    let child_table = pool.table(last).unwrap();
     let fd = parent.open(17, false).unwrap();
     pool.inherit(0, last).unwrap();
-    child.advance(fd, 17, 0, 9).unwrap();
+    child_table.advance(fd, 17, 0, 9).unwrap();
     assert_eq!(parent.lookup(fd), Some((17, 9)));
     assert!(parent.close(fd));
-    assert_eq!(child.lookup(fd), Some((17, 9)));
-    assert!(child.close(fd));
+    assert_eq!(child_table.lookup(fd), Some((17, 9)));
+    assert!(child_table.close(fd));
     assert!(pool.table(PROCESS_TABLES).is_none());
     assert!(pool.entry(PACKAGE_DESCRIPTIONS).is_none());
     assert!(PackageDescriptorPool::replies(&pages[..1]).table(last).is_none());

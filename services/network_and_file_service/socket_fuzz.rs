@@ -650,14 +650,14 @@ fn daemon_parent_exit_releases_its_pipe_writer(service: &mut sockets::SocketServ
     let reader = u64::from(u32::from_le_bytes(fds[..4].try_into().unwrap()));
     let writer = u64::from(u32::from_le_bytes(fds[4..].try_into().unwrap()));
     let endpoint_index = shared_memory_mappings::guest_memory_layout::fork_vm_endpoint_index(0);
-    let child = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
-    child.file_table.store(shared_memory_mappings::guest_memory_layout::fork_vm_table(0) as u8, Relaxed);
-    child.fork_generation.store(100, std::sync::atomic::Ordering::Release);
+    let fork_endpoint = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
+    fork_endpoint.file_table.store(shared_memory_mappings::guest_memory_layout::fork_vm_table(0) as u8, Relaxed);
+    fork_endpoint.fork_generation.store(100, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, endpoint_index, [CLOSE, writer, 0, 0], &[]).0, 0);
     assert_eq!(request(service, endpoint_index, [READ, reader, 0, 1], &[]).0, -11);
     shared_memory_mappings::SOCKET_CALL[0].exited_generation.store(1, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, endpoint_index, [READ, reader, 0, 1], &[]).0, 0);
-    child.fork_generation.store(0, Relaxed);
+    fork_endpoint.fork_generation.store(0, Relaxed);
     shared_memory_mappings::SOCKET_CALL[0].exited_generation.store(0, Relaxed);
 }
 
@@ -711,24 +711,24 @@ fn fork_vm_processes_share_inherited_pipe(service: &mut sockets::SocketService) 
     }
     assert_eq!(request(service, parent, [CLOSE, writer, 0, 0], &[]).0, 0);
     shared_memory_mappings::SOCKET_CALL[fork_vm_endpoint_index(1)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
-    let child = fork_vm_endpoint_index(2);
+    let fork_endpoint = fork_vm_endpoint_index(2);
     let path = b"/tmp/worker.log";
-    let file = request(service, child, [OPENAT, (-100i64) as u64, 0o600, 0x41], path).0;
+    let file = request(service, fork_endpoint, [OPENAT, (-100i64) as u64, 0o600, 0x41], path).0;
     assert!(file >= 3);
     for fd in [1, 2] {
-        assert_eq!(request(service, child, [DUP2, file as u64, fd, 0], &[]).0, fd as i64);
+        assert_eq!(request(service, fork_endpoint, [DUP2, file as u64, fd, 0], &[]).0, fd as i64);
         let link = format!("/proc/102/fd/{fd}");
         assert_eq!(request(service, parent, [READLINK, 0, 0, 256], link.as_bytes()), (path.len() as i64, path.to_vec()));
-        assert_eq!(request(service, child, [CLOSE, fd, 0, 0], &[]).0, 0);
+        assert_eq!(request(service, fork_endpoint, [CLOSE, fd, 0, 0], &[]).0, 0);
         assert_eq!(request(service, parent, [READLINK, 0, 0, 256], link.as_bytes()).0, -2);
     }
-    assert_eq!(request(service, child, [CLOSE, file as u64, 0, 0], &[]).0, 0);
-    assert_eq!(request(service, child, [UNLINK, 0, 0, 0], path).0, 0);
+    assert_eq!(request(service, fork_endpoint, [CLOSE, file as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, fork_endpoint, [UNLINK, 0, 0, 0], path).0, 0);
     for (source, target) in [(reader,3), (writer,4), (3,0), (4,1), (4,2)] {
-        assert_eq!(request(service, child, [DUP2, source, target, 0], &[]).0, target as i64);
+        assert_eq!(request(service, fork_endpoint, [DUP2, source, target, 0], &[]).0, target as i64);
     }
-    for fd in [3,4] { assert_eq!(request(service, child, [CLOSE, fd, 0, 0], &[]).0, 0); }
-    assert_eq!(request(service, child, [WRITE, 1, 0, 1], b"w").0, 1);
+    for fd in [3,4] { assert_eq!(request(service, fork_endpoint, [CLOSE, fd, 0, 0], &[]).0, 0); }
+    assert_eq!(request(service, fork_endpoint, [WRITE, 1, 0, 1], b"w").0, 1);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]), (1, b"w".to_vec()));
     // Reuse the first child VM as a child of the second. Its parent now
     // has a higher VM number and a different set of standard descriptors.
@@ -1158,10 +1158,10 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
     // A child can replace an inherited connection without taking the parent's connection.
     if fd == 3 && guest_memory_layout::MAX_FORK_VMS_PER_BANK > 0 && guest_memory_layout::CONTAINER_PROCESS && !ethernet_ipv4_udp::LOOPBACK_CLIENT {
         let endpoint_index = guest_memory_layout::fork_vm_endpoint_index(0);
-        let child = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
-        let old = child.file_table.swap(guest_memory_layout::fork_vm_table(0) as u8, Relaxed);
-        child.fork_parent_table.store(0, Relaxed);
-        child.fork_generation.store(305, std::sync::atomic::Ordering::Release);
+        let fork_endpoint = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
+        let old = fork_endpoint.file_table.swap(guest_memory_layout::fork_vm_table(0) as u8, Relaxed);
+        fork_endpoint.fork_parent_table.store(0, Relaxed);
+        fork_endpoint.fork_generation.store(305, std::sync::atomic::Ordering::Release);
         let (rc, pair) = request(service, endpoint_index, [SOCKETPAIR, 1, 1, 0], &[]);
         assert_eq!(rc, 0);
         let src = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
@@ -1175,8 +1175,8 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
         assert_eq!(peer.write(b"p"), Ok(1));
         assert_eq!(request(service, endpoint_index, [READ, fd, 0, 1], &[]).0, -9);
         assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).1, b"p");
-        child.fork_generation.store(0, std::sync::atomic::Ordering::Release);
-        child.file_table.store(old, Relaxed);
+        fork_endpoint.fork_generation.store(0, std::sync::atomic::Ordering::Release);
+        fork_endpoint.file_table.store(old, Relaxed);
         assert_eq!(request(service, 0, [GETPEERNAME, fd, 0, 0], &[]), (0, address.to_vec()));
     }
     // A live connection to a sibling must not consume the ability to
@@ -1831,52 +1831,52 @@ fn socket_packets_and_ethernet_frames() {
         let cloexec = open(&mut service, 0x10000 | 0x80000);
         // The child sends requests on its exec endpoint using the inherited
         // subprocess table. Exec and close must leave the parent intact.
-        let child = shared_memory_mappings::guest_memory_layout::exec_thread_endpoint_index(0);
-        let table = &shared_memory_mappings::SOCKET_CALL[child].file_table;
+        let fork_endpoint = shared_memory_mappings::guest_memory_layout::exec_thread_endpoint_index(0);
+        let table = &shared_memory_mappings::SOCKET_CALL[fork_endpoint].file_table;
         table.store(shared_memory_mappings::guest_memory_layout::SUBPROCESS_TABLE as u8, Relaxed);
         let generation = &shared_memory_mappings::SOCKET_CALL[0].vfork_generation;
         let listener = request(&mut service, 0, [service_request_encoding::SOCKET, 2, 1, 6], &[]).0;
         assert_eq!(listener, 3);
         generation.store(65537, std::sync::atomic::Ordering::Release);
-        assert_eq!(request(&mut service, child, [service_request_encoding::FCNTL, 3, 2, 1], &[]).0, 0);
+        assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::FCNTL, 3, 2, 1], &[]).0, 0);
         assert_eq!(request(&mut service, 0, [service_request_encoding::FCNTL, 3, 1, 0], &[]).0, 0);
-        let (ret, ends) = request(&mut service, child, [service_request_encoding::PIPE2, 0, 0, 0], &[]);
+        let (ret, ends) = request(&mut service, fork_endpoint, [service_request_encoding::PIPE2, 0, 0, 0], &[]);
         assert_eq!(ret, 0);
         let writer = u32::from_le_bytes(ends[4..].try_into().unwrap()) as u64;
         let target = crate::event_loop_descriptors::FD_LIMIT - 1;
-        assert_eq!(request(&mut service, child, [service_request_encoding::DUP2, writer, target, service_request_encoding::SOCK_CLOEXEC], &[]).0, target as i64);
-        assert_eq!(request(&mut service, child, [service_request_encoding::FCNTL, target, 1, 0], &[]).0, 1);
-        assert_eq!(request(&mut service, child, [service_request_encoding::CLOSE, target, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::DUP2, writer, target, service_request_encoding::SOCK_CLOEXEC], &[]).0, target as i64);
+        assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::FCNTL, target, 1, 0], &[]).0, 1);
+        assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::CLOSE, target, 0, 0], &[]).0, 0);
         for flags in [service_request_encoding::SOCK_CLOEXEC, 0, service_request_encoding::SOCK_CLOEXEC] {
-            assert_eq!(request(&mut service, child, [service_request_encoding::DUP2, writer, 1, flags], &[]).0, 1);
-            assert_eq!(request(&mut service, child, [service_request_encoding::FCNTL, 1, 1, 0], &[]).0, i64::from(flags != 0));
+            assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::DUP2, writer, 1, flags], &[]).0, 1);
+            assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::FCNTL, 1, 1, 0], &[]).0, i64::from(flags != 0));
         }
-        assert_eq!(request(&mut service, child, [service_request_encoding::DUP2, writer, 1, 1], &[]).0, -22);
-        assert_eq!(request(&mut service, child, [service_request_encoding::DUP2, u64::MAX, 1, 0], &[]).0, -9);
-        assert_eq!(request(&mut service, child, [service_request_encoding::FCNTL, 1, 1, 0], &[]).0, 1);
+        assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::DUP2, writer, 1, 1], &[]).0, -22);
+        assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::DUP2, u64::MAX, 1, 0], &[]).0, -9);
+        assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::FCNTL, 1, 1, 0], &[]).0, 1);
         for flag in [0, 1] {
-            assert_eq!(request(&mut service, child, [service_request_encoding::FCNTL, 1, 2, flag], &[]).0, 0);
-            assert_eq!(request(&mut service, child, [service_request_encoding::FCNTL, 1, 1, 0], &[]).0, flag as i64);
+            assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::FCNTL, 1, 2, flag], &[]).0, 0);
+            assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::FCNTL, 1, 1, 0], &[]).0, flag as i64);
         }
         generation.store(65537 | shared_memory_mappings::guest_memory_layout::EXEC_GENERATION, std::sync::atomic::Ordering::Release);
         for fd in [1, 3] {
-            assert_eq!(request(&mut service, child, [service_request_encoding::FCNTL, fd, 1, 0], &[]).0, -9);
+            assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::FCNTL, fd, 1, 0], &[]).0, -9);
             assert_eq!(request(&mut service, 0, [service_request_encoding::FCNTL, fd, 1, 0], &[]).0, 0);
         }
         assert_eq!(request(&mut service, 0, [service_request_encoding::CLOSE, 3, 0, 0], &[]).0, 0);
-        assert_eq!(request(&mut service, child, [service_request_encoding::CLOSE, cloexec, 0, 0], &[]).0, -9);
+        assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::CLOSE, cloexec, 0, 0], &[]).0, -9);
         // A shell may replace itself again after opening new descriptors.
         // Repeated execs close only the marked child descriptor, without
         // re-inheriting the parent's table or dropping the pipe writer.
         for _ in 0..2 {
-            assert_eq!(request(&mut service, child, [service_request_encoding::DUP2, writer, 1, service_request_encoding::SOCK_CLOEXEC], &[]).0, 1);
-            shared_memory_mappings::SOCKET_CALL[child].fork_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
-            assert_eq!(request(&mut service, child, [service_request_encoding::FCNTL, 1, 1, 0], &[]).0, -9);
+            assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::DUP2, writer, 1, service_request_encoding::SOCK_CLOEXEC], &[]).0, 1);
+            shared_memory_mappings::SOCKET_CALL[fork_endpoint].fork_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+            assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::FCNTL, 1, 1, 0], &[]).0, -9);
             assert_eq!(request(&mut service, 0, [service_request_encoding::FCNTL, 1, 1, 0], &[]).0, 0);
         }
-        assert_eq!(request(&mut service, child, [service_request_encoding::CLOSE, inherited, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, fork_endpoint, [service_request_encoding::CLOSE, inherited, 0, 0], &[]).0, 0);
         generation.store(0, std::sync::atomic::Ordering::Release);
-        table.store(child as u8, Relaxed);
+        table.store(fork_endpoint as u8, Relaxed);
         assert_eq!(request(&mut service, 0, [service_request_encoding::FCNTL, cloexec, 1, 0], &[]).0, 1);
         shared_memory_mappings::SOCKET_CALL[0].fork_generation.fetch_add(1, Relaxed);
         assert_eq!(request(&mut service, 0, [service_request_encoding::CLOSE, cloexec, 0, 0], &[]).0, -9);
