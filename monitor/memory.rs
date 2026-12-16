@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering:
 mod clock_slots;
 mod page_entries;
 mod file_mappings;
+mod free_pages;
 mod shared_mappings;
 mod reservations;
 mod sparse_pages;
@@ -1152,25 +1153,15 @@ impl Ram {
             .checked_next_multiple_of(PAGE)
             .filter(|&n| n != 0)
             .ok_or(22)?;
-        if floor == 0 || size > self.heap_end() - floor {
-            return Err(12);
+        if floor == 0 { return Err(12); }
+        let pages = floor / PAGE..self.heap_end() / PAGE;
+        let first = free_pages::highest_run(pages, size / PAGE, |i| self.1[i].load(Relaxed) != 0)
+            .ok_or(12)? * PAGE;
+        self.clear_new_heap_pages(first, first + size).ok_or(12)?;
+        for p in (first..first + size).step_by(PAGE) {
+            self.anon_protection(p, prot);
         }
-        let mut available = 0;
-        for page in (floor..self.heap_end()).step_by(PAGE).rev() {
-            if self.1[page / PAGE].load(Relaxed) != 0 {
-                available = 0;
-                continue;
-            }
-            available += PAGE;
-            if available == size {
-                self.clear_new_heap_pages(page, page + size).ok_or(12)?;
-                for p in (page..page + size).step_by(PAGE) {
-                    self.anon_protection(p, prot);
-                }
-                return Ok(page);
-            }
-        }
-        Err(12)
+        Ok(first)
     }
     pub fn map_file(&self, data: &[u8], offset: usize, addr: usize, len: usize, prot: u8, fixed: bool) -> Result<usize, i32> {
         if !self.has_file_views() || !matches!(prot, 1 | 3 | 5) || offset % PAGE != 0 || offset >= data.len() { return Err(22); }
