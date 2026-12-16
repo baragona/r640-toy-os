@@ -6,11 +6,11 @@ Can a small Rust microhypervisor and isolated services replace a conventional Li
 
 Diskless Dell PowerEdge R640 servers boot over UEFI PXE. The build bundles the monitor, services and workload into one EFI image. CPython, Node.js, SQLite and Dropbear have run on real hardware. Use [Linux/amd64 OCI images](workloads/container_images/oci.md) for new workloads. The default demo is a [static HTTP server](workloads/musl_http_server/) on port 8080.
 
-The [resource manager](guests/resource_manager.rs) assigns resources. The [monitor](monitor/) enforces grants, schedules vCPUs, isolates memory with EPT and confines Intel I350 DMA with VT-d. The [NIC driver](guests/i350_driver.rs) and [network and file service](guests/kernel_service.rs) run in sibling VMs and communicate through [shared mailboxes](ipc/mailboxes.rs).
+The [resource manager](resource_manager/resource_manager.rs) assigns resources. The [monitor](monitor/) enforces grants, schedules vCPUs, isolates memory with EPT and confines Intel I350 DMA with VT-d. The [NIC driver](drivers/i350_nic/driver.rs) and [network and file service](services/network_and_file_service/network_and_file_service.rs) run in sibling VMs and communicate through [RPC endpoints](ipc/rpc_endpoint.rs).
 
-Applications run at guest ring 3. A [ring-0 shim](linux_compat/shim_entry.S) handles selected syscalls locally and forwards others to the monitor. They share a [dispatch table](linux_compat/syscall_table.rs). [LSTAR entry](diagnostics/syscall_exits.md#local-entry) requires SMEP and SMAP. The monitor installs page tables and per-thread stacks, traps CR3 changes and uses a worker VM for each ordinary fork.
+Applications run at guest ring 3. A [ring-0 shim](linux_shim/shim_entry.S) handles selected syscalls locally and forwards others to the monitor. They share a [dispatch table](linux_shim/syscall_table.rs). [LSTAR entry](diagnostics/syscall_exits.md#local-entry) requires SMEP and SMAP. The monitor installs page tables and per-thread stacks, traps CR3 changes and uses a worker VM for each ordinary fork.
 
-The firmware, PXE path, monitor, resource manager and shared kernel service are trusted. Shared-cache and timing side channels remain.
+The firmware, PXE path, monitor, resource manager and shared network and file service are trusted. Shared-cache and timing side channels remain.
 
 ## Design goals
 
@@ -31,7 +31,7 @@ The firmware, PXE path, monitor, resource manager and shared kernel service are 
 ### Isolation and communication
 
 - **Keep the monitor small.** Retain EPT, DMA isolation, physical grants, revocation and vCPU lifecycle. [Move process page tables, CR3 switching, fork and mmap into each container’s shim](diagnostics/syscall_exits.md#process-boundary). Processes in one container share the fate of that shim. Isolate containers, drivers and services from one another.
-- **Communicate directly.** Use [lanes](ipc/lane.rs), [regions](ipc/region.rs) and doorbells for pairs and groups. Share buffering and notification code across pipes, RPC, sockets and NIC queues. Local socket traffic should travel over memory streams. Use the TCP stack for external traffic.
+- **Communicate directly.** Use [lanes](ipc/lane.rs), [regions](ipc/shared_region.rs) and doorbells for pairs and groups. Share buffering and notification code across pipes, RPC, sockets and NIC queues. Local socket traffic should travel over memory streams. Use the TCP stack for external traffic.
 - **Give shared state one writer.** Each producer owns its lane and each reader owns its cursor. Snapshot peer indices, check bounds and copy bytes before parsing. Peer data cannot confer a grant or supply a trusted pointer. Withdraw mappings before reusing pages.
 
 ### Independent forward progress
@@ -71,7 +71,7 @@ docker buildx build --build-arg TOY_IPV4=0xc000020a --output type=local,dest=out
 The build runs the host tests and exports `out/toy.efi`. Serve it over PXE to the test server’s MAC address only, then restore the normal boot selection. From another machine on the LAN, run:
 
 ```sh
-python3 diagnostics/network_smoke.py SERVER_IP
+python3 diagnostics/network_smoke_test.py SERVER_IP
 ```
 
 [GPL-2.0-only](LICENSE)

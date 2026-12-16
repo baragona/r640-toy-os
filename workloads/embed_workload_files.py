@@ -16,7 +16,7 @@ manifest = root / "files.list"
 rows = []
 args = []
 environment = []
-# Launch packet limits shared with linux_compat/boot.rs. The monitor
+# Launch packet limits shared with linux_shim/launch_packet_limits.rs. The monitor
 # owns the auxiliary vector and reserves space for it separately.
 EXEC_POINTERS = 479
 STRING_BYTES = 64 * 1024

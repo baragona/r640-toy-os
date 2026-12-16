@@ -8,11 +8,15 @@
 )]
 #![deny(unsafe_op_in_unsafe_fn, static_mut_refs)]
 
+#[path = "../monitor/boot/cpu_tables_and_registers.rs"]
 mod cpu;
+#[path = "../monitor/boot/mmio.rs"]
 mod mmio;
 #[path = "../monitor/mod.rs"]
 mod monitor;
+#[path = "../monitor/boot/start_application_processors.rs"]
 mod smp;
+#[path = "../monitor/boot/tsc_ticks.rs"]
 mod ticks;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};

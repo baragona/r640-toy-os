@@ -3,33 +3,42 @@
 static TEST_PROGRAM: &[u8] = include_bytes!(env!("LINUX_HTTPD"));
 #[allow(dead_code)] // The host tests supply safe byte slices in place of firmware.
 mod acpi;
-#[path = "../linux_compat/stack.rs"]
+#[path = "../linux_shim/argv_environment_staging.rs"]
 mod stack;
-#[path = "../linux_compat/shim_syscalls.rs"]
+#[path = "../linux_shim/shim_local_syscalls.rs"]
 mod shim_syscalls;
 use memory::boot;
-#[path = "../linux_compat/launch.rs"]
+#[path = "../linux_shim/initial_user_stack.rs"]
 mod launch;
 mod capability;
 mod resource_manager_calls;
+#[path = "vm_slot_lifecycle.rs"]
 mod allocation;
+#[path = "syscall_exit_profile.rs"]
 mod syscall_exits;
 #[allow(dead_code)]
-#[path = "../ipc/mailboxes.rs"]
+#[path = "../ipc/guest_memory_layout.rs"]
 mod channel;
+#[path = "monitor_lock.rs"]
 mod lock;
 #[allow(dead_code)]
+#[path = "guest_memory.rs"]
 mod memory;
 mod exec_arguments;
+#[path = "dma_grant.rs"]
 mod page;
+#[path = "workload_package.rs"]
 mod package;
-#[path = "../src/mmio.rs"]
+#[path = "boot/mmio.rs"]
 #[allow(dead_code)]
 mod mmio;
 mod pcie;
+#[path = "core_rendezvous.rs"]
 mod rendezvous;
+#[path = "run_queue.rs"]
 mod runqueue;
 #[allow(dead_code)]
+#[path = "vtd_iommu.rs"]
 mod vtd;
 use memory::{Ept, Ram, DMA, ENTRY, PAGE, STACK_TOP};
 
@@ -729,6 +738,7 @@ fn nic_calls_only_select_existing_queue_tails() {
     }
 }
 
+#[path = "exit_interruption_info.rs"]
 mod interrupt;
 #[test]
 fn host_interrupts_are_distinguished_from_guest_faults() {
@@ -749,10 +759,12 @@ fn host_interrupts_are_distinguished_from_guest_faults() {
     }
 }
 
+#[path = "forwarded_linux_syscalls.rs"]
 mod linux_syscalls;
-#[path = "../guests/kernel_requests.rs"]
-mod kernel_requests;
+#[path = "../ipc/service_request_encoding.rs"]
+mod service_request_encoding;
 // Host tests run the production syscall dispatcher without entering VMX.
+#[path = "worker_threads.rs"]
 mod threads;
 mod virtual_tsc;
 mod vmx {
@@ -806,11 +818,11 @@ mod ticks {
     }
 }
 
-#[path = "../guests/descriptors.rs"]
+#[path = "../services/network_and_file_service/open_descriptions.rs"]
 mod descriptors;
-#[path = "../guests/files.rs"]
+#[path = "../services/network_and_file_service/open_files.rs"]
 mod files;
-mod link {
+mod mappings {
     pub(crate) use crate::channel;
     use super::files::DatabaseFile;
     pub(crate) static DB_FILES: [DatabaseFile; 2] = [const { DatabaseFile::new() }; 2];
@@ -823,14 +835,14 @@ fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
     assert_eq!(files.open(cwd, path, 1), -30);
     assert_eq!(files.open(cwd, b"/www/missing.txt", 0), -2);
     assert_eq!(files.open(cwd, path, 0x80000), files::FILE_FD as i64);
-    let mut st = [0xff; kernel_requests::STAT_BYTES];
+    let mut st = [0xff; service_request_encoding::STAT_BYTES];
     assert_eq!(files.stat(files::FILE_FD, b"", 0x1000, &mut st), 0);
     assert_eq!(u32::from_le_bytes(st[24..28].try_into().unwrap()), 0o100444);
     let mut bytes = [0; 64];
     assert_eq!(files.read(files::FILE_FD, &mut bytes[..5]), Ok(5));
     let n = files.read(files::FILE_FD, &mut bytes[5..]).unwrap() + 5;
     assert_eq!(u64::from_le_bytes(st[48..56].try_into().unwrap()), n as u64);
-    assert_eq!(&bytes[..n], include_bytes!("../workloads/python/www/hello.txt"));
+    assert_eq!(&bytes[..n], include_bytes!("../workloads/python/http_document_root/hello.txt"));
     assert_eq!(files.read(files::FILE_FD, &mut bytes), Ok(0));
     assert_eq!(files.close(files::FILE_FD), 0);
     assert_eq!(files.read(files::FILE_FD, &mut bytes), Err(-9));
@@ -1124,7 +1136,7 @@ mod sockets {
     pub const STREAM_COUNT: usize = 0;
 }
 
-#[path = "../guests/events.rs"]
+#[path = "../services/network_and_file_service/event_loop_descriptors.rs"]
 #[allow(dead_code)]
 mod events;
 
@@ -1162,6 +1174,7 @@ fn edge_triggered_socket_is_rearmed_after_drain() {
     assert_eq!(e.wait(ep, &mut out, |_| 1), 1);
 }
 
+#[path = "v8_code_range_reservation.rs"]
 mod jit;
 #[path = "syscall_fuzz.rs"]
 mod syscall_fuzz;
@@ -1311,7 +1324,7 @@ fn peer_kernel_writable_segments_have_private_backing() {
     assert_eq!(second.socket_control().monotonic_ms.load(core::sync::atomic::Ordering::Relaxed), 101);
     let mut process = linux_syscalls::Process::with_mailboxes(0, PEER.mailboxes());
     let mut registers = [0; 15];
-    registers[0] = kernel_requests::SOCKET;
+    registers[0] = service_request_encoding::SOCKET;
     registers[5] = 2; // AF_INET
     registers[4] = 1; // SOCK_STREAM
     assert!(process.call(&MAIN, &mut registers).is_none());
@@ -1319,9 +1332,9 @@ fn peer_kernel_writable_segments_have_private_backing() {
     let server = channel::Endpoint {
         outbound: channel::Direction::SocketReturn, own: second.peer, peer: second.own,
     };
-    let mut request = [0; kernel_requests::HEADER];
-    assert!(matches!(server.receive(&mut request), channel::Received::Message(kernel_requests::HEADER)));
-    assert_eq!(&request[..8], &kernel_requests::SOCKET.to_le_bytes());
+    let mut request = [0; service_request_encoding::HEADER];
+    assert!(matches!(server.receive(&mut request), channel::Received::Message(service_request_encoding::HEADER)));
+    assert_eq!(&request[..8], &service_request_encoding::SOCKET.to_le_bytes());
     assert!(server.send(&3u64.to_le_bytes()));
     assert!(process.ready(&PEER, &mut registers[0]));
     assert_eq!(registers[0], 3);
@@ -1542,7 +1555,7 @@ fn same_packaged_file_index_reads_and_maps_only_the_process_image() {
         assert!(ram.read(addr, &mut bytes[..expected.len()]));
         assert_eq!(&bytes[..expected.len()], expected);
         assert!(ram.write(addr, &[0; 6]));
-        assert_eq!(package::syscall(&ram, &table, kernel_requests::PREAD,
+        assert_eq!(package::syscall(&ram, &table, service_request_encoding::PREAD,
             [fd, addr as u64, 6, 0, 0, 0]), Some(Ok(expected.len())));
         assert!(ram.read(addr, &mut bytes[..expected.len()]));
         assert_eq!(&bytes[..expected.len()], expected);
@@ -1965,7 +1978,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
         assert_eq!(process.call(&CLIENT, &mut regs), Some(true));
         let mut packet = [0; 32];
         assert_eq!(service.receive(&mut packet), Received::Message(32));
-        let mode = if flags == 2 { kernel_requests::PRIVATE_SNAPSHOT } else { prot };
+        let mode = if flags == 2 { service_request_encoding::PRIVATE_SNAPSHOT } else { prot };
         assert_eq!(packet.as_slice(), [9u64, 16, len, mode].map(u64::to_le_bytes).concat());
         assert!(service.send(&first.to_le_bytes()));
         assert!(process.mapping_ready());

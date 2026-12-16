@@ -1,6 +1,6 @@
 # Static Linux workloads
 
-Run `workloads/server_binaries/fetch.sh /tmp/toy-payloads` with Python 3, curl, sha256sum and UPX on
+Run `workloads/server_binaries/fetch_server_binaries.sh /tmp/toy-payloads` with Python 3, curl, sha256sum and UPX on
 the build host. The script verifies the published x86-64 ELF payloads before
 installing them. SQLite is distributed UPX-packed and unpacked before boot
 so its startup needs no executable anonymous mappings.
@@ -95,7 +95,7 @@ Docker target for tenant images; it requires diagnostics to be disabled.
 Use `target=redis` with the guest’s LAN address. The startup arguments select port 8080, an 8 MiB Redis
 data limit, and in-memory operation with snapshots and AOF disabled.
 
-    python3 workloads/server_binaries/check-server.py redis "$R640"
+    python3 workloads/server_binaries/check_server.py redis "$R640"
 
 On DV768M2, Redis 6.2.5 started its three background workers in a 64 MiB
 guest. A LAN client received PONG, stored a key, and read its exact value
@@ -115,8 +115,8 @@ The test configuration listens on port 8080 and uses the nginx upstream at
 192.168.1.9:8080. Use `target=nginx
 diagnostic=0` for the upstream and `target=haproxy` for the proxy, each with its own address. Both machines must be able to reach each other over IPv4.
 
-    python3 workloads/server_binaries/check-transfer.py 192.168.1.9
-    python3 workloads/server_binaries/check-transfer.py 192.168.1.253
+    python3 workloads/server_binaries/check_transfer.py 192.168.1.9
+    python3 workloads/server_binaries/check_transfer.py 192.168.1.253
 
 The client sets a small receive window before connecting, reads 65,536 bytes,
 pauses for two seconds and verifies the entire 131,072-byte file against an
@@ -153,18 +153,18 @@ stays powered. Rebooting the machine discards both files.
 
 ### Additional hardware test images
 
-Use the pinned amd64 binaries from `fetch.sh`. Build with the target's normal
+Use the pinned amd64 binaries from `fetch_server_binaries.sh`. Build with the target's normal
 `TOY_IPV4`, `TOY_GATEWAY` and `LINUX_BIND` settings. The observations below
 can be collected from a diagnostic image built with `LINUX_DIAGNOSTIC=1`.
 
 | Executable | Mode | How to check the workload |
 |---|---|---|
-| `memcached` | OCI target with `-t 1`, then `-t 2` | Run `python3 workloads/server_binaries/check-memcached.py HOST` for each image. Client B must finish while A's receive queue is stalled, then A must receive all sixteen 32 KiB values. |
+| `memcached` | OCI target with `-t 1`, then `-t 2` | Run `python3 workloads/server_binaries/check_memcached.py HOST` for each image. Client B must finish while A's receive queue is stalled, then A must receive all sixteen 32 KiB values. |
 | `sqlite3` | `sqlite-contention` | Read `diagnostics/guest_status.py HOST --files --threads`. The reader must print `before=17`, report a locked database (SQLite code 5), then print `committed=42` and `ok` from the same process. |
 | `openssl` | `tls-server` | Boot on 192.168.1.9. The published OpenSSL CLI serves the 128 KiB fixture on port 8080 using `s_server -WWW`. |
-| `openssl` | `tls-client`, then `tls-client-wrong` | Boot on the other R640. Run `python3 workloads/server_binaries/check-tls.py HOST` for the first image and repeat with `--wrong-hostname` for the second. |
+| `openssl` | `tls-client`, then `tls-client-wrong` | Boot on the other R640. Run `python3 workloads/server_binaries/check_tls.py HOST` for the first image and repeat with `--wrong-hostname` for the second. |
 
-Generate the TLS material with `workloads/server_binaries/make-tls-fixture.sh NEW_DIRECTORY`.
+Generate the TLS material with `workloads/server_binaries/make_tls_fixture.sh NEW_DIRECTORY`.
 Pass `--secret id=tls_identity,src=NEW_DIRECTORY/identity.pem` to the server
 Docker build and `--secret id=tls_ca,src=NEW_DIRECTORY/ca.pem` to both client
 builds. The server image contains its temporary private key. Keep that image

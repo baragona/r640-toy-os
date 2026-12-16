@@ -100,7 +100,7 @@ never consumes a reply, and the next tick retries a missed notification.
 ## Static region lifetime
 
 Each private pair also shares one monitor-owned control page. Only the
-participating kernel services map it, read-only through EPT. The low 32 bits
+participating network and file services map it, read-only through EPT. The low 32 bits
 of one atomic word hold membership, the high 32 bits the epoch. Both members
 start live at epoch one. A kernel retirement clears its bit and increments
 the epoch in one operation. Duplicate exits do nothing. Membership can only
@@ -156,7 +156,7 @@ Timeouts continue to use the separate monotonic clock.
 
 ### Host checks
 
-From `ipc/checks` inside the build container, run
+From `ipc/loom_models` inside the build container, run
 `RUSTFLAGS="--cfg loom" cargo test --locked --test ordering` to model
 byte and frame publication, cursor wrap, slot reuse and parking races. Mount
 `monitor` alongside `ipc` for the doorbell model. Only the models use Loom

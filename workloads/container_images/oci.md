@@ -16,7 +16,7 @@ special VM roles, injected test material or instrumentation.
 | [Node HTTP](../node/README.md) | `LINUX_MODE=jit` for V8 code pages |
 | [Standalone Bash, curl and in-memory SQLite](../server_binaries/README.md) | `LINUX_MODE=container` with diagnostic stdout |
 | [nginx, HAProxy, Redis and memcached](../server_binaries/README.md) | `LINUX_MODE=container` |
-| [Redis with an exec health check](redis-health-check.md) | Separate health-check command in the same image |
+| [Redis with an exec health check](redis_health_check.md) | Separate health-check command in the same image |
 
 Use Python 3.11+, Skopeo and umoci in a disposable build environment. Start
 with a trusted Linux/amd64 OCI layout directory or OCI archive. Keep the

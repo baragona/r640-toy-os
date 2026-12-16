@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Supply the verified fetch.sh output as the binaries build context.
+# Supply the verified fetch_server_binaries.sh output as the binaries build context.
 FROM scratch AS redis
 COPY --from=binaries /redis-server /
 ENTRYPOINT ["/redis-server", "--port", "8080", "--save", "", "--appendonly", "no", "--maxclients", "2", "--maxmemory", "8mb"]

@@ -513,7 +513,7 @@ fn worker_cmdline_uses_only_argv_and_follows_script_rewrites() {
     assert_eq!(BANK.read_command(42, usize::MAX, &mut out), Some(0));
     use super::memory::{Ept, LinuxPages, STACK_TOP, workload::FILES};
     use super::channel::{Role, command_index};
-    use super::kernel_requests::READ;
+    use super::service_request_encoding::READ;
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: Ram = Ram::with_test_bank(&HIGH, FILES, &BANK);
     Ept::new().init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();

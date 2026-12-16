@@ -9,7 +9,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY workloads ./workloads
-COPY linux_compat ./linux_compat
+COPY linux_shim ./linux_shim
 RUN workloads/musl_http_server/build_musl_http_server.sh /tmp/linux
 
 FROM scratch AS musl-http
@@ -18,7 +18,11 @@ ENTRYPOINT ["/httpd"]
 
 FROM http-build AS build
 COPY ipc ./ipc
-COPY guests ./guests
+COPY guest_build ./guest_build
+COPY services ./services
+COPY drivers ./drivers
+COPY demo_guests ./demo_guests
+COPY resource_manager ./resource_manager
 COPY monitor ./monitor
 COPY --from=linux-payload / /tmp/extra-linux/
 ARG PEER_EXECUTABLE
@@ -127,16 +131,16 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
     export PYTHON_ZIP=/tmp/extra-linux/python312.zip && \
     if [ ! -f "$PYTHON_ZIP" ]; then touch "$PYTHON_ZIP"; fi && \
     if [ "$LINUX_EXECUTABLE" = node ]; then export NODE_FILE_SIZE=$(wc -c </tmp/extra-linux/node); fi && \
-    linux_compat/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guests/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
+    linux_shim/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guest_build/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     for socket_mode in httpd dropbearmulti; do \
         env -u PRIMARY_FORK -u PRIMARY_FORK_THREADS -u PEER_FORK -u SECOND_STREAM_FORK -u LOOPBACK_FORK \
-            -u LOOPBACK_IMAGE_FILES -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
+            -u LOOPBACK_IMAGE_FILES -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="kernel"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
     if [ "$LINUX_MODE" = container ]; then \
         for client in 0 $(if [ "$SHARED_LOOPBACK" = 1 ]; then echo 1; fi); do \
             port=$PEER_LISTEN_PORT; if [ "$client" = 1 ]; then port=$LINUX_LISTEN_PORT; fi; \
-            LOOPBACK_CLIENT="$client" STREAM_PEER_IPV4="$PEER_IPV4" STREAM_PEER_PORT="$port" rustc --edition=2021 --cfg 'role="kernel"' --test guests/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \
+            LOOPBACK_CLIENT="$client" STREAM_PEER_IPV4="$PEER_IPV4" STREAM_PEER_PORT="$port" rustc --edition=2021 --cfg 'role="kernel"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \
         done; \
     fi && \
     TMPDIR=/run/monitor-tests rustc --edition=2021 -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes $peer_test --test monitor/monitor_tests.rs -o /run/monitor-tests/check && RUST_MIN_STACK=16777216 /run/monitor-tests/check && rm /run/monitor-tests/check && \

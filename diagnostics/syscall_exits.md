@@ -52,7 +52,7 @@ entry. Copies outside the permanent stack also exit. A future SMAP-enabled shim
 will need a supervisor alias or guarded access to this user-readable page.
 
 To check symbol versions and timing conversions independently of the
-monitor, run `python3 linux_compat/tests/vdso.py /tmp/linux/shim.bin.vdso`
+monitor, run `python3 linux_shim/tests/vdso.py /tmp/linux/shim.bin.vdso`
 on x86-64 glibc with the built artifact. For a workload measurement, compare
 syscalls 228, 96, 201 and 229 and the shim clock row over equivalent intervals.
 Applications that issue raw syscalls bypass the vDSO.
@@ -178,7 +178,7 @@ intentional mappings and switch without CR3 exits. Recheck grant revocation
 on every core before reusing backing pages.
 
 The monitor and the freestanding shim compile the same local syscall list
-in `linux_compat/shim_syscalls.rs`. Each number selects one shim handler.
+in `linux_shim/shim_local_syscalls.rs`. Each number selects one shim handler.
 The monitor rejects conflicting registrations at compile time. Local entry costs no VM exit. Explicit copy hypercalls still exit.
 
 The shim copies clock results, the 390-byte `uname` record, and signal-mask
@@ -188,7 +188,7 @@ checked monitor copies through a single assembly stub. The shim, monitor
 and profiler use the same `CopyOp` values for output and word exchange.
 The monitor checks the full leaf before touching guest memory. A stack-backed
 `uname` avoids service IPC and the copy exit. Local entry stays in the guest.
-Run `linux_compat/tests/stack_copy.py` with the shim build directory to
+Run `linux_shim/tests/stack_copy.py` with the shim build directory to
 exercise the compiled handler without a monitor. This includes `times(2)`,
 which truncates published monotonic milliseconds to 100 Hz ticks and
 returns zero for the four untracked process and child CPU counters.
@@ -253,7 +253,7 @@ all participating vCPUs without racing registration. The counters alone
 cannot tell whether the timed waits expired or were woken.
 
 The monitor owns the live wait slots. The shared
-[`FutexQueue`](../linux_compat/futex_queue.rs) applies a decoded request
+[`FutexQueue`](../linux_shim/futex_queue.rs) applies a decoded request
 while the monitor holds the thread-group lock across the word comparison
 and registration. A wake can only consume a futex wait. An interrupted
 wait returns EINTR without sampling the clock, even if the thread was
@@ -310,7 +310,7 @@ the group lock when the queue proves absence. Fences on both sides prevent
 a waiter and waker from both missing each other. A collision or stale nonzero
 hint sends the wake through the normal syscall path.
 
-Use [local_entry.S](local_entry.S) as a static x86-64 ELF at 0x100000 with
+Use [local_syscall_entry_probe.S](local_syscall_entry_probe.S) as a static x86-64 ELF at 0x100000 with
 separate code pages and no mapping at 0x118000. Run it in two simultaneous private containers. Each process checks 1,000 getpid, private wake and uname results,
 then expects EFAULT for an unmapped uname buffer. It also installs a signal
 mask from the ELF, attempts an invalid replacement and reads the mask back.

@@ -35,7 +35,7 @@ loader or libraries.
 
 The grep fixture uses a PCRE2 lookbehind to extract `R640` from the kernel
 guest's sample file. The sed fixture replaces `Python` with `Ubuntu` in that
-file. Save the status report and run `python3 workloads/ubuntu_binaries/verify.py grep REPORT`
+file. Save the status report and run `python3 workloads/ubuntu_binaries/verify_ubuntu_binaries.py grep REPORT`
 (or `sed REPORT`) to check exact stdout, stderr and process exit status. For
 the negative control, remove the libpcre2 row from the staged payload's
 `files.list`, rebuild the grep image and run the verifier with `missing-pcre2`.

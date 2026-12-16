@@ -7,7 +7,7 @@ build-time generators. GCC cross-compiles the static x86-64 Linux executable.
 
 On x86-64 Linux with strace and sudo, run:
 
-    workloads/python/verify-linux.sh /tmp/toy-python/python /tmp/toy-python.trace
+    workloads/python/verify_linux.sh /tmp/toy-python/python /tmp/toy-python.trace
 
 The verifier runs the interpreter as UID and GID 65534 inside a fresh
 root containing only the executable. The frozen startup codecs allow the
@@ -55,7 +55,7 @@ in a chroot and private network namespace. These are packaging tests.
 
 For the toy OS, select `LINUX_MODE=arithmetic`, `socket`, `file`, or
 `threaded`. For file and threaded modes, set `LINUX_BIND` to the dotted
-decimal equivalent of `TOY_IPV4`. Run `check-files.py SERVER_IP` for the
+decimal equivalent of `TOY_IPV4`. Run `check_files.py SERVER_IP` for the
 single-threaded stage, adding `--overlap` for the stock CLI.
 
 On the first reporting CPython boot the R640 recorded Linux syscall 273
@@ -102,7 +102,7 @@ To rebuild the stock CLI image for this server from the repository root:
     docker buildx build --build-context linux-payload="$stage/payload" \
       --build-arg LINUX_EXECUTABLE=image-init --build-arg LINUX_MODE=threaded \
       --build-arg TOY_IPV4=0xc0a801fd -o type=local,dest=/tmp/toy-stock-server .
-    python3 workloads/python/check-files.py 192.168.1.253 --overlap
+    python3 workloads/python/check_files.py 192.168.1.253 --overlap
 
 The shared-core probe on DV768M2 exited zero after checking a poll timeout,
 EAGAIN on nonblocking accept, and reading and changing the listener flags.
@@ -129,7 +129,7 @@ interpreter, so cross-platform Docker builders need amd64 emulation.
     docker buildx build --build-context linux-payload="$stage/payload" \
       --build-arg LINUX_EXECUTABLE=image-init --build-arg LINUX_MODE=threaded \
       --build-arg TOY_IPV4=0xc0a801fd -o type=local,dest=/tmp/toy-upstream-efi .
-    python3 workloads/python/check-files.py 192.168.1.253 --overlap
+    python3 workloads/python/check_files.py 192.168.1.253 --overlap
 
 The lab address and port belong to DV768M2. Both build commands run from
 the repository root. Run the last command after booting the EFI image.
@@ -160,7 +160,7 @@ share their read offsets. The master can wait for the worker or poll with
 Prefork processes can create up to eight anonymous shared mappings of one page
 each. A fork inherits the same physical frames. Each process can change its own
 read/write permissions or unmap independently, and an exec drops its mappings.
-The frames cannot be executed. `probes/probe-shared-fork.c` checks that a child
+The frames cannot be executed. `syscall_probes/probe_shared_fork.c` checks that a child
 write reaches the parent only through the shared mapping.
 
 The kernel guest accepts one TCP listen port, configured at image build time
@@ -195,7 +195,7 @@ one thread.
 With a six-thread watchdog and the 128 MiB prefork image, set
 `LINUX_CORE_THREADS=15` to reserve fifteen contexts for the process it forks
 and execs. The core has one scheduling grant and its own descriptor table.
-`probe-exec-feedback.c --passenger-core` exercises both generations and
+`probe_exec_feedback.c --passenger-core` exercises both generations and
 checks that the grandchild can report its identity over the inherited socket.
 
 The two-worker Passenger/Django run on the diskless R640 uses
@@ -233,8 +233,8 @@ RAM-backed SQLite database at `/db`. The kernel guest reserves 64 KiB each for
 the database and its rollback journal. The database survives closing and
 reopening a connection and is discarded on reboot.
 
-[The fork probe](probes/fork.py) checks identities, exit status, parent memory
-and slot reuse. [The subprocess timeout probe](probes/subprocess_timeout.py)
+[The fork probe](syscall_probes/fork.py) checks identities, exit status, parent memory
+and slot reuse. [The subprocess timeout probe](syscall_probes/subprocess_timeout.py)
 checks that the primary process can launch its packaged interpreter, terminate
 a timed-out child and reuse the slot. It also kills a child repeatedly calling
 `getpid` and checks the next interpreter launch. Run it with a private container pair

@@ -1,0 +1,234 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+out=$1
+unset LOOPBACK_CLIENT
+if [ -n "${LOOPBACK_TMPFS_PATH:-}${LOOPBACK_TMPFS_MIB:-}" ]; then
+    test -n "${LOOPBACK_IMAGE_FILES:-}" || { echo "loopback storage needs a loopback image" >&2; exit 1; }
+fi
+if [ "${SHARED_LOOPBACK:-0}" = 1 ]; then
+    test "${PRIVATE_STREAM:-0}" = 1 && test -n "${PEER_IMAGE_FILES:-}" || exit 1
+    if [ -n "${SECOND_STREAM_IMAGE_FILES:-}" ] && [ "${PRIVATE_PAIR_COPY:-0}" != 1 ]; then
+        test -s "${LOOPBACK_IMAGE_FILES:-}" || exit 1
+    fi
+fi
+case "${CONTAINER_START_TOGETHER:-0}:${CONTAINER_WAIT_FOR_PEER:-0}" in
+    0:0|1:0|0:1) ;;
+    *) echo "select at most one private startup mode" >&2; exit 1 ;;
+esac
+if [ "${CONTAINER_START_TOGETHER:-0}" = 1 ] || [ "${CONTAINER_WAIT_FOR_PEER:-0}" = 1 ]; then
+    if [ "${WORKLOAD_NETWORK:-}" != private ] || [ "${CONTAINER_EXEC_AFTER_LISTEN:-0}" != 0 ] || [ -s "${CONTAINER_EXEC_REQUEST:-/dev/null}" ]; then
+        echo "client startup requires a private pair without an exec health check" >&2
+        exit 1
+    fi
+elif [ "${WORKLOAD_NETWORK:-}" = private ]; then
+    if [ "${CONTAINER_EXEC_AFTER_LISTEN:-0}" != 1 ] || [ ! -s "${CONTAINER_EXEC_REQUEST:-/dev/null}" ]; then
+        echo "private deployment requires a health check, concurrent startup or waiting for the peer" >&2
+        exit 1
+    fi
+fi
+mkdir -p "$out"
+rustc --edition=2021 guest_build/print_guest_memory_layout.rs -o "$out/mailbox-layout"
+layout=$("$out/mailbox-layout")
+read -r ipc_base endpoints report_base large_stack library_base dma_base min_stack index_base service_stack <<EOF
+$layout
+EOF
+rm "$out/mailbox-layout"
+empty_service_image() {
+    : > "$out/$1-kernel.elf"
+    cat > "$out/$1-process.rs" <<'EMPTY_IMAGE'
+pub const FILES: &[(&str, &[u8])] = &[];
+pub const EXECUTABLE_PATH: &[u8] = &[];
+pub const LAUNCH_PACKET: &[u8] = &[];
+EMPTY_IMAGE
+}
+images="app kernel driver web manager"
+if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-kernel"; fi
+if [ -n "${SECOND_STREAM_IMAGE_FILES:-}${SECOND_STREAM_IPV4:-}${SECOND_STREAM_PORT:-}" ]; then
+    test "${PRIVATE_STREAM:-0}" = 1 && test -n "${PEER_IMAGE_FILES:-}" && test -s "${SECOND_STREAM_IMAGE_FILES:-}" || exit 1
+    test -s "${SECOND_STREAM_PROGRAM:-}" && test -n "${SECOND_STREAM_PORT:-}" || exit 1
+    if [ "${PRIVATE_PAIR_COPY:-0}" = 1 ]; then
+        test "$PEER_IPV4" = "$SECOND_STREAM_IPV4" && test "$PEER_LISTEN_PORT" = "$SECOND_STREAM_PORT" &&
+            test "${CONTAINER_EXEC_AFTER_LISTEN:-0}" = 1 || exit 1
+    else
+        python3 - "$TOY_IPV4" "$PEER_IPV4" "$SECOND_STREAM_IPV4" <<'PYNET'
+import sys
+hosts = {int(ip, 16) for ip in sys.argv[1:]}
+if len(hosts) != 3 or len({ip >> 8 for ip in hosts}) != 1 or any(ip & 255 in (0, 255) for ip in hosts):
+    sys.exit("private streams need three distinct host addresses in the same /24")
+PYNET
+    fi
+    images="$images second-kernel"
+    cp "$SECOND_STREAM_IMAGE_FILES" "$out/second-process.rs"
+else
+    empty_service_image second
+fi
+if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
+    test "${SHARED_LOOPBACK:-0}" = 1 && test -s "${SECOND_STREAM_IMAGE_FILES:-}" &&
+        test "${PRIVATE_PAIR_COPY:-0}" = 0 && test "${CONTAINER_EXEC_AFTER_LISTEN:-0}" = 0 &&
+        test -s "${LOOPBACK_PROGRAM:-}" || exit 1
+    images="$images loopback-kernel"
+    cp "$LOOPBACK_IMAGE_FILES" "$out/loopback-process.rs"
+else
+    empty_service_image loopback
+fi
+# Emit the deployment's image list. The monitor allocates one thread group
+# and one service VM for each entry, in the manager's grant order.
+{
+    echo '['
+    if [ -n "${SECOND_STREAM_IMAGE_FILES:-}" ]; then
+        echo 'ProcessImage::new(0, second_image::FILES, second_image::EXECUTABLES, Some((second_image::LAUNCH_PACKET, second_image::EXECUTABLE_PATH)), include_bytes!(concat!(env!("GUEST_DIR"), "/second-kernel.elf"))),'
+    fi
+    if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
+        echo 'ProcessImage::new(1, loopback_image::FILES, loopback_image::EXECUTABLES, Some((loopback_image::LAUNCH_PACKET, loopback_image::EXECUTABLE_PATH)), include_bytes!(concat!(env!("GUEST_DIR"), "/loopback-kernel.elf"))),'
+    elif [ "${PRIVATE_PAIR_COPY:-0}" = 1 ]; then
+        echo 'ProcessImage::new(1, memory::workload::FILES, &[], None, IMAGES[1]),'
+    fi
+    echo ']'
+} > "$out/process-images.rs"
+for image in $images; do (
+    primary_ipv4=$TOY_IPV4
+    primary_port=${LINUX_LISTEN_PORT:-8080}
+    export STREAM_PEER_PORT=${PEER_LISTEN_PORT:-$primary_port}
+    if [ "${PRIVATE_STREAM:-0}" = 1 ]; then
+        test "${WORKLOAD_NETWORK:-}" = private
+        export STREAM_PEER_IPV4=${PEER_IPV4:?missing private stream destination}
+    fi
+    unset CONTAINER_TMPFS_PATH CONTAINER_TMPFS_MIB CONTAINER_RUNTIME_DIR CONTAINER_TMPFS_SLOTS CONTAINER_TMPFS_DIRS CONTAINER_TMPFS_PATH_BYTES
+    mount=
+    mib=
+    if [ "$image" = kernel ]; then
+        mount=${WORKLOAD_TMPFS_PATH:-}
+        mib=${WORKLOAD_TMPFS_MIB:-}
+        if [ -n "$mount" ]; then
+            export CONTAINER_TMPFS_DIRS=${WORKLOAD_TMPFS_DIRS:-}
+            export CONTAINER_TMPFS_PATH_BYTES=${WORKLOAD_TMPFS_PATH_BYTES:-}
+        fi
+    fi
+    role=$image
+    files=$WORKLOAD_FILES
+    executable=$LINUX_EXECUTABLE
+    if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
+        case "$image" in
+            kernel) export CONTAINER_EXEC_AFTER_LISTEN=1 ;;
+            peer-kernel|second-kernel) unset SHARED_LOOPBACK ;;
+            loopback-kernel)
+                PEER_IMAGE_FILES=$LOOPBACK_IMAGE_FILES
+                PEER_PROGRAM=$LOOPBACK_PROGRAM
+                PEER_LISTEN_PORT=$primary_port
+                PEER_TMPFS_PATH=${LOOPBACK_TMPFS_PATH:-}
+                PEER_TMPFS_MIB=${LOOPBACK_TMPFS_MIB:-}
+                unset PEER_RUNTIME_DIR CONTAINER_WAIT_FOR_PEER ;;
+        esac
+    fi
+    if [ "$image" = second-kernel ]; then
+        PEER_IMAGE_FILES=$SECOND_STREAM_IMAGE_FILES
+        PEER_PROGRAM=$SECOND_STREAM_PROGRAM
+        PEER_IPV4=$SECOND_STREAM_IPV4
+        PEER_LISTEN_PORT=$SECOND_STREAM_PORT
+        unset PEER_RUNTIME_DIR PEER_TMPFS_PATH PEER_TMPFS_MIB CONTAINER_WAIT_FOR_PEER
+    fi
+    if [ "$image" = peer-kernel ] || [ "$image" = second-kernel ] || [ "$image" = loopback-kernel ]; then
+        test "$LINUX_MODE" = container
+        export LINUX_LISTEN_PORT=${PEER_LISTEN_PORT:-$primary_port}
+        unset SECOND_STREAM_IPV4 SECOND_STREAM_PORT
+        export STREAM_PEER_PORT=$primary_port
+        export LOOPBACK_CLIENT=${SHARED_LOOPBACK:-0}
+        export TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null
+        unset LINUX_RUNTIME_FILE
+        # Only the service holding the listener signal grant may send it.
+        export CONTAINER_EXEC_AFTER_LISTEN=${CONTAINER_WAIT_FOR_PEER:-0}
+        if [ "${WORKLOAD_NETWORK:-}" = private ]; then
+            export STREAM_PEER_IPV4=$primary_ipv4
+            export TOY_IPV4=${PEER_IPV4:?private peer needs an IPv4 address}
+            python3 - "$primary_ipv4" "$TOY_IPV4" <<'PYNET'
+import sys
+a, b = (int(ip, 16) for ip in sys.argv[1:])
+if a == b or a >> 8 != b >> 8 or any(ip & 255 in (0, 255) for ip in (a, b)):
+    sys.exit("private Ethernet requires two distinct host addresses in the same /24")
+PYNET
+        fi
+        if [ -n "${PEER_RUNTIME_DIR:-}" ]; then
+            case "$PEER_RUNTIME_DIR" in
+                /run/*|/var/run/*) ;;
+                *) echo "peer runtime directory must be under /run or /var/run" >&2; exit 1 ;;
+            esac
+            case "$PEER_RUNTIME_DIR/" in
+                *//*|*/./*|*/../*) echo "invalid peer runtime directory" >&2; exit 1 ;;
+            esac
+            export CONTAINER_RUNTIME_DIR=$PEER_RUNTIME_DIR
+        fi
+        mount=${PEER_TMPFS_PATH:-}
+        mib=${PEER_TMPFS_MIB:-}
+        role=kernel
+        files=$PEER_IMAGE_FILES
+        executable=${PEER_PROGRAM##*/}
+    fi
+    storage_bytes=0
+    stack_bytes=0
+    if [ -n "$mib" ]; then
+        test -n "$mount"
+        case "$mib" in 0*|*[!0-9]*) exit 1 ;; esac
+        test "$mib" -le 1500
+        export CONTAINER_TMPFS_MIB=$mib
+        # One 4 KiB payload and two x86-64 index words per block.
+        stack_bytes=$service_stack
+        storage_bytes=$((mib * 256 * 4112))
+    fi
+    if [ -n "$mount" ]; then
+        test "$LINUX_MODE" = container
+        python3 - "$mount" <<'PYMOUNT'
+import sys
+path = sys.argv[1].encode()
+components = path.split(b"/")
+if (len(path) > 112 or components[0] or any(c in (b"", b".", b"..") for c in components[1:])
+        or components[1] in (b"tmp", b"dev", b"proc", b"sys", b"run")):
+    sys.exit("invalid container tmpfs mount path")
+PYMOUNT
+        export CONTAINER_TMPFS_PATH=$mount
+        case "$image" in
+            kernel) export CONTAINER_TMPFS_SLOTS=${WORKLOAD_TMPFS_SLOTS:-} ;;
+            peer-kernel) export CONTAINER_TMPFS_SLOTS=${PEER_TMPFS_SLOTS:-} ;;
+            loopback-kernel) export CONTAINER_TMPFS_SLOTS=${LOOPBACK_TMPFS_SLOTS:-} ;;
+        esac
+    fi
+    # The kernel's packaged path index can exceed the space between code and
+    # mailboxes. Place its constants in the existing read-only library segment.
+    library_limit=0x100000
+    if [ "$role" = kernel ] && { [ "${LINUX_MODE:-}" = container ] || [ -n "${PEER_IMAGE_FILES:-}" ] || [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; }; then
+        if [ "$large_stack" = 1 ]; then
+            # A mounted service already has a high stack. Keep the guard in both layouts.
+            library_limit=$((0x100000 - 4096))
+            if [ "$stack_bytes" = 0 ]; then library_limit=$((library_limit - min_stack)); fi
+        fi
+        echo '*(.rodata .rodata.*)' > "$out/early_rodata.ld"
+    else
+        : > "$out/early_rodata.ld"
+    fi
+    set --
+    if [ "$large_stack" = 1 ] && [ "$role" = kernel ]; then set -- "$@" --cfg kernel_index; fi
+    if [ "$storage_bytes" -gt 0 ]; then set -- "$@" --cfg large_tmpfs; fi
+    if [ "${APP_FAULT_TEST:-0}" = 1 ]; then set -- "$@" --cfg app_fault_test; fi
+    if [ "${LINUX_DIAGNOSTIC:-0}" = 1 ]; then set -- "$@" --cfg linux_diagnostic; fi
+    # guest_layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.
+    WORKLOAD_FILES="$files" LINUX_EXECUTABLE="$executable" rustc guest_build/guest_main.rs "$@" --edition=2021 --target x86_64-unknown-none \
+        --cfg "role=\"$role\"" -C panic=abort -C opt-level=z -C lto -C strip=symbols \
+        -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_base="$library_base" -C link-arg=--defsym=index_base="$index_base" -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=stack_bytes="$stack_bytes" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=report_base="$report_base" -C link-arg=--defsym=dma_base="$dma_base" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$out" -C link-arg=-Tguest_build/guest_layout.ld \
+        -o "$out/$image.elf"
+); done
+# The scheduler's auxiliary slot normally hosts the demo web guest.
+# A private deployment starts the second kernel there with its own image root.
+auxiliary=web
+if [ "${WORKLOAD_NETWORK:-}" = private ]; then
+    test "${LINUX_MODE:-}" = container && test -n "${PEER_IMAGE_FILES:-}" || exit 1
+    auxiliary=peer-kernel
+    cp "$PEER_IMAGE_FILES" "$out/peer-process.rs"
+else
+    cat > "$out/peer-process.rs" <<'EMPTY_IMAGE'
+pub const FILES: &[(&str, &[u8])] = &[];
+pub const EXECUTABLES: &[&str] = &[];
+pub const EXECUTABLE_PATH: &[u8] = &[];
+pub const LAUNCH_PACKET: &[u8] = &[];
+EMPTY_IMAGE
+fi
+ln -f "$out/$auxiliary.elf" "$out/auxiliary.elf"

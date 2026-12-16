@@ -1,0 +1,2263 @@
+#![forbid(unsafe_code)]
+// SPDX-License-Identifier: GPL-2.0-only
+#![allow(dead_code)]
+#[path = "../../ipc/service_request_encoding.rs"]
+mod abi;
+#[path = "event_loop_descriptors.rs"]
+mod events;
+#[path = "open_descriptions.rs"]
+mod descriptors;
+#[path = "open_files.rs"]
+mod files;
+#[path = "../../ipc/shared_memory_mappings.rs"]
+mod mappings;
+#[path = "ethernet_ipv4_udp.rs"]
+mod net;
+#[path = "ipv4_route_config.rs"]
+mod route;
+#[path = "ssh_shell_channel.rs"]
+mod shell_io;
+mod sockets;
+mod tcp;
+
+use core::sync::atomic::Ordering::Relaxed;
+use mappings::channel::{self, Direction, Endpoint, Received, THREAD_SLOTS};
+
+struct Random(u64);
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn field(&mut self) -> u64 {
+        let value = self.next();
+        match value & 3 {
+            0 => u64::MAX,
+            1 => value >> 2,
+            _ => (value >> 2) % 128,
+        }
+    }
+}
+
+fn poll_one(service: &mut sockets::Sockets, slot: usize, fd: u64, events: u64) -> (i64, Vec<u8>) {
+    request(service, slot, [abi::POLL, u64::MAX, u64::MAX, 0], &(fd | (events << 32)).to_le_bytes())
+}
+
+fn request(
+    service: &mut sockets::Sockets,
+    slot: usize,
+    args: [u64; 4],
+    body: &[u8],
+) -> (i64, Vec<u8>) {
+    let endpoint = Endpoint {
+        outbound: Direction::SocketCall,
+        own: &mappings::SOCKET_CALL[slot],
+        peer: &mappings::SOCKET_RETURN[slot],
+    };
+    let mut packet = Vec::from_iter(args.into_iter().flat_map(u64::to_le_bytes));
+    packet.extend_from_slice(body);
+    assert!(endpoint.send(&packet));
+    let mut frame = [0; mappings::channel::FRAME_CAPACITY];
+    let mut reply = [0; 8 + abi::LIMIT];
+    for _ in 0..2 * mappings::channel::SOCKET_ENDPOINTS {
+        service.poll(&mut frame);
+        if let Received::Message(n) = endpoint.receive(&mut reply) {
+            return (
+                i64::from_le_bytes(reply[..8].try_into().unwrap()),
+                reply[8..n].to_vec(),
+            );
+        }
+    }
+    panic!("no reply to operation {}", args[0]);
+}
+
+// Visit every mailbox and allow one poll per reply publication.
+fn poll_mailboxes(service: &mut sockets::Sockets, frame: &mut [u8; mappings::channel::FRAME_CAPACITY]) {
+    for _ in 0..2 * mappings::channel::SOCKET_ENDPOINTS { service.poll(frame); }
+}
+
+fn checksums(frame: &mut [u8]) {
+    frame[24..26].fill(0);
+    let ip_sum = net::checksum(&frame[14..34]);
+    frame[24..26].copy_from_slice(&ip_sum.to_be_bytes());
+    frame[50..52].fill(0);
+    let mut pseudo = vec![0; 12 + frame.len() - 34];
+    pseudo[..8].copy_from_slice(&frame[26..34]);
+    pseudo[9] = 6;
+    pseudo[10..12].copy_from_slice(&((frame.len() - 34) as u16).to_be_bytes());
+    pseudo[12..].copy_from_slice(&frame[34..]);
+    frame[50..52].copy_from_slice(&net::checksum(&pseudo).to_be_bytes());
+}
+
+// Exercise separate server and client file tables over the actual kernel ABI.
+fn local_listener_round_trip(service: &mut sockets::Sockets) {
+    use abi::*;
+    let mut address = vec![1, 0];
+    address.extend_from_slice(b"/tmp/local-service");
+    address.push(0);
+    let mut padded = address.clone();
+    padded.resize(UNIX_ADDRESS_BYTES, 0xa5);
+    let server = request(service, 0, [SOCKET, 1, 1, 0], &[]).0 as u64;
+    let client = request(service, 2, [SOCKET, 1, 1, 0], &[]).0 as u64;
+    assert_eq!(request(service, 0, [BIND, server, 0, padded.len() as u64], &padded).0, 0);
+    let (status, metadata) = request(service, 0, [NEWFSTATAT, (-100i64) as u64, 0, 0x100], b"/tmp/local-service");
+    assert_eq!(status, 0);
+    assert_eq!(u32::from_ne_bytes(metadata[24..28].try_into().unwrap()) & 0o170000, 0o140000);
+    assert_eq!(u32::from_ne_bytes(metadata[28..32].try_into().unwrap()), 65534);
+    assert_eq!(u32::from_ne_bytes(metadata[32..36].try_into().unwrap()), 65534);
+    assert_eq!(request(service, 0, [LISTEN, server, 1, 0], &[]).0, 0);
+    let ep = request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
+    let mut event = [0; 12];
+    event[..4].copy_from_slice(&1u32.to_le_bytes());
+    event[4..].copy_from_slice(&server.to_le_bytes());
+    assert_eq!(request(service, 0, [EPOLL_CTL, ep, 1, server], &event).0, 0);
+
+    let waiter = Endpoint { outbound: Direction::SocketCall, own: &mappings::SOCKET_CALL[1], peer: &mappings::SOCKET_RETURN[1] };
+    let wait = [EPOLL_PWAIT, ep, 1, u64::MAX].map(u64::to_le_bytes).concat();
+    assert!(waiter.send(&wait));
+    let mut frame = [0; mappings::channel::FRAME_CAPACITY];
+    poll_mailboxes(service, &mut frame);
+    let mut reply = [0; 20];
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    assert_eq!(request(service, 2, [CONNECT, client, 0, address.len() as u64], &address).0, 0);
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Message(20));
+    assert_eq!(&reply[8..], &event);
+    let (accepted, peer) = request(service, 0, [ACCEPT, server, 1, SOCK_CLOEXEC], &[]);
+    assert!(accepted >= 0);
+    assert_eq!(peer, [1, 0]);
+    let read = [READ, accepted as u64, 0, 3].map(u64::to_le_bytes).concat();
+    assert!(waiter.send(&read));
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    assert_eq!(request(service, 2, [WRITE, client, 0, 3], b"abc").0, 3);
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Message(11));
+    assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), 3);
+    assert_eq!(&reply[8..11], b"abc");
+    assert_eq!(request(service, 0, [READ, accepted as u64, MSG_PEEK | MSG_DONTWAIT, 1], &[]).0, -11);
+    assert_eq!(request(service, 2, [WRITE, client, 0, 1], b"p").0, 1);
+    assert_eq!(request(service, 0, [READ, accepted as u64, MSG_PEEK, 1], &[]), (1, b"p".to_vec()));
+    assert_eq!(request(service, 0, [READ, accepted as u64, 0, 1], &[]), (1, b"p".to_vec()));
+    // Fill the receive buffer, then let the reader free space for a blocked writer.
+    assert_eq!(request(service, 2, [WRITE, client, 0, 256], &[42; 256]).0, 256);
+    // A one-shot nonblocking send must leave the next ordinary write blocking.
+    assert_eq!(request(service, 2, [WRITE, client, MSG_DONTWAIT, 1], &[7]).0, -11);
+    let writer = Endpoint { outbound: Direction::SocketCall, own: &mappings::SOCKET_CALL[2], peer: &mappings::SOCKET_RETURN[2] };
+    let mut pending = [WRITE, client, 0, 1].map(u64::to_le_bytes).concat();
+    pending.push(7);
+    assert!(writer.send(&pending));
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(writer.receive(&mut reply), Received::Empty);
+    assert_eq!(request(service, 0, [READ, accepted as u64, 0, 256], &[]), (256, vec![42; 256]));
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(writer.receive(&mut reply), Received::Message(8));
+    assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), 1);
+    assert_eq!(request(service, 0, [READ, accepted as u64, 0, 1], &[]), (1, vec![7]));
+    for enabled in [1, 0] {
+        assert_eq!(request(service, 2, [IOCTL, client, FIONBIO, enabled], &[]).0, 0);
+        let flags = request(service, 2, [FCNTL, client, 3, 0], &[]).0;
+        assert!(flags >= 0);
+        assert_eq!(flags as u64 & SOCK_NONBLOCK, enabled * SOCK_NONBLOCK);
+    }
+    // Nginx uses an edge-triggered, nonblocking upstream. A short write
+    // must produce a new writable edge once Passenger consumes some bytes.
+    assert_eq!(request(service, 2, [FCNTL, client, 4, SOCK_NONBLOCK], &[]).0, 0);
+    let upstream_ep = request(service, 2, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
+    let mut writable = [0; 12];
+    writable[..4].copy_from_slice(&(4u32 | (1 << 31)).to_le_bytes());
+    writable[4..].copy_from_slice(&client.to_le_bytes());
+    assert_eq!(request(service, 2, [EPOLL_CTL, upstream_ep, 1, client], &writable).0, 0);
+    let poll = [EPOLL_PWAIT, upstream_ep, 1, 0];
+    let mut ready = writable;
+    ready[..4].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(request(service, 2, poll, &[]), (1, ready.to_vec()));
+    assert_eq!(request(service, 2, [WRITE, client, 0, 300], &[42; 300]).0, 256);
+    assert_eq!(request(service, 2, [WRITE, client, 0, 44], &[7; 44]).0, -11);
+    assert_eq!(request(service, 0, [READ, accepted as u64, 0, 44], &[]), (44, vec![42; 44]));
+    assert_eq!(request(service, 2, poll, &[]), (1, ready.to_vec()));
+    assert_eq!(request(service, 2, [WRITE, client, 0, 44], &[7; 44]).0, 44);
+    assert_eq!(request(service, 2, [CLOSE, upstream_ep, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 2, [CLOSE, server, 0, 0], &[]).0, -9);
+    for (slot, fd) in [(0, ep), (0, accepted as u64), (2, client), (0, server)] {
+        assert_eq!(request(service, slot, [CLOSE, fd, 0, 0], &[]).0, 0);
+    }
+    assert_eq!(request(service, 0, [UNLINK, 0, 0, 0], &address[2..address.len()-1]).0, 0);
+    let old = request(service, 0, [SOCKET, 1, 1, 0], &[]).0 as u64;
+    assert_eq!(request(service, 0, [BIND, old, 0, address.len() as u64], &address).0, 0);
+    assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], b"/tmp/before-restart").0, 0);
+    mappings::SOCKET_CALL[0].service_generation.store(7, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, 0, [CLOSE, old, 0, 0], &[]).0, -9);
+    assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], b"/tmp/before-restart").0, -17);
+    let fresh = request(service, 0, [SOCKET, 1, 1, 0], &[]).0 as u64;
+    assert_eq!(request(service, 0, [CONNECT, fresh, 0, address.len() as u64], &address).0, -111);
+    assert_eq!(request(service, 0, [UNLINK, 0, 0, 0], &address[2..address.len()-1]).0, 0);
+    assert_eq!(request(service, 0, [BIND, fresh, 0, address.len() as u64], &address).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, fresh, 0, 0], &[]).0, 0);
+}
+
+fn check_process_stat(service: &mut sockets::Sockets, path: &[u8], expected: &[u8]) {
+    use abi::*;
+    let open = [OPENAT, (-100i64) as u64, 0, 0x80000];
+    let fd = u64::try_from(request(service, 0, open, path).0).unwrap();
+    let mut data = Vec::new();
+    loop {
+        let (n, bytes) = request(service, 0, [READ, fd, 0, 5], &[]);
+        assert_eq!(n, bytes.len() as i64);
+        if n == 0 { break; }
+        data.extend(bytes);
+        assert!(data.len() <= expected.len());
+    }
+    assert_eq!(data, expected);
+    assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+}
+
+fn list_open_descriptors(service: &mut sockets::Sockets) {
+    use abi::*;
+    let open = |base| [OPENAT, base, 0, 0x90000];
+    let root = u64::try_from(request(service, 0, open((-100i64) as u64), b"/proc").0).unwrap();
+    let mut pids = Vec::new();
+    loop {
+        let (count, entry) = request(service, 0, [GETDENTS64, root, 0, 32], &[]);
+        if count == 0 { break; }
+        assert_eq!(count as usize, entry.len());
+        let name = entry[19..].split(|b| *b == 0).next().unwrap();
+        if let Ok(pid) = std::str::from_utf8(name).unwrap().parse::<u32>() {
+            assert_eq!(entry[18], 4);
+            assert_ne!(pid, 0);
+            assert!(!pids.contains(&pid));
+            pids.push(pid);
+        }
+    }
+    assert!(pids.contains(&1));
+    check_process_stat(service, b"/proc/self/stat", b"1 (app) R 0\n");
+    check_process_stat(service, b"/proc/1/stat", b"1 (app) R 0\n");
+    assert_eq!(request(service, 0, [OPENAT, (-100i64) as u64, 0, 0], b"/proc/0/stat").0, -2);
+    let cwd = request(service, 0, [GETCWD, 0, 0, 256], &[]).1;
+    let target = cwd.strip_suffix(&[0]).unwrap();
+    for path in [b"/proc/self/cwd".as_slice(), b"/proc/1/cwd"] {
+        for limit in [1, 256] {
+            let (rc, link) = request(service, 0, [READLINK, 0, 0, limit], path);
+            let len = target.len().min(limit as usize);
+            assert_eq!(rc, len as i64);
+            assert_eq!(link, &target[..len]);
+        }
+        assert_eq!(request(service, 0, [READLINK, 0, 0, 0], path).0, -22);
+    }
+    for path in [b"/proc/0/cwd".as_slice(), b"/proc/01/cwd", b"/proc/4294967296/cwd"] {
+        assert_eq!(request(service, 0, [READLINK, 0, 0, 256], path).0, -2);
+    }
+    let listing = u64::try_from(request(service, 0, open(root), b"self/fd/").0).unwrap();
+    let closed = u64::try_from(request(service, 0, open(root), b"self/fd/").0).unwrap();
+    assert_eq!(request(service, 0, [CLOSE, closed, 0, 0], &[]).0, 0);
+    let mut found = Vec::new();
+    loop {
+        let (count, entry) = request(service, 0, [GETDENTS64, listing, 0, 32], &[]);
+        if count == 0 { break; }
+        assert_eq!(count as usize, entry.len());
+        let name = entry[19..].split(|b| *b == 0).next().unwrap();
+        if name.starts_with(b".") { continue; }
+        assert_eq!(entry[18], 10);
+        let fd = std::str::from_utf8(name).unwrap().parse::<u64>().unwrap();
+        let (rc, stat) = request(service, 0, [NEWFSTATAT, listing, 0, 0], name);
+        assert_eq!(rc, 0, "stat proc link {fd}");
+        if fd == root || fd == listing {
+            assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()) & 0o170000, 0o040000);
+        }
+        assert!(!found.contains(&fd));
+        found.push(fd);
+    }
+    assert_eq!(request(service, 0, [NEWFSTATAT, listing, 0, 0], closed.to_string().as_bytes()).0, -2);
+    assert!(found.contains(&root) && found.contains(&listing) && !found.contains(&closed));
+    for fd in [root, listing] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
+}
+
+// Recursive removal keeps the ancestor descriptors open and scans a duplicate
+// at the leaf. Cross the low descriptor range and reuse the slots on each pass.
+fn recursive_directory_cleanup(service: &mut sockets::Sockets) {
+    use abi::*;
+    let cwd = (-100i64) as u64;
+    let components = ["tree", "workspace", "project", ".git", "objects", "01", "a", "b", "c"];
+    for _ in 0..32 {
+        let mut path = String::from("/tmp");
+        let mut parent = cwd;
+        let mut stack = Vec::new();
+        for name in components {
+            path.push('/');
+            path.push_str(name);
+            assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], path.as_bytes()).0, 0);
+            let relative = if parent == cwd { path.as_str() } else { name };
+            let fd = request(service, 0, [OPENAT, parent, 0, 0x90000], relative.as_bytes()).0;
+            assert!(fd >= 0, "open {path}: {fd}");
+            stack.push((parent, relative.to_owned()));
+            parent = fd as u64;
+        }
+        let file = request(service, 0, [OPENAT, parent, 0o600, 0xc2], b"leaf").0;
+        assert!(file >= 0);
+        assert_eq!(request(service, 0, [CLOSE, file as u64, 0, 0], &[]).0, 0);
+        let copy = request(service, 0, [FCNTL, parent, 1030, 0], &[]).0;
+        assert!(copy >= 0, "duplicate directory: {copy}");
+        let (_, entries) = request(service, 0, [GETDENTS64, copy as u64, 0, 256], &[]);
+        assert!(entries.windows(5).any(|name| name == b"leaf\0"));
+        assert_eq!(request(service, 0, [CLOSE, copy as u64, 0, 0], &[]).0, 0);
+        assert_eq!(request(service, 0, [UNLINKAT, parent, 0, 0], b"leaf").0, 0);
+        while let Some((dir, name)) = stack.pop() {
+            assert_eq!(request(service, 0, [CLOSE, parent, 0, 0], &[]).0, 0);
+            assert_eq!(request(service, 0, [UNLINKAT, dir, 0, 0x200], name.as_bytes()).0, 0);
+            parent = dir;
+        }
+    }
+}
+
+// scandir(fd) duplicates its input and rewinds the shared cursor on close.
+fn scan_directory_by_descriptor(service: &mut sockets::Sockets) {
+    use abi::*;
+    let cwd = (-100i64) as u64;
+    let path = b"/tmp/copy";
+    let file = request(service, 0, [OPENAT, cwd, 0o600, 0xc2], path).0;
+    assert!(file >= 0);
+    let link = format!("/proc/1/fd/{file}");
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 256], link.as_bytes()), (path.len() as i64, path.to_vec()));
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 4], link.as_bytes()), (4, b"/tmp".to_vec()));
+    for bad in ["/proc/0/fd/1", "/proc/self/fd/+1", "/proc/self/fd/4294967296"] {
+        assert_eq!(request(service, 0, [READLINK, 0, 0, 256], bad.as_bytes()).0, -2);
+    }
+    assert_eq!(request(service, 0, [CLOSE, file as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 256], link.as_bytes()).0, -2);
+    let mut packet = vec![0; 32];
+    packet[16..24].copy_from_slice(&123i64.to_ne_bytes());
+    packet.extend_from_slice(path);
+    assert_eq!(request(service, 0, [UTIMENSAT, cwd, 1, 0], &packet).0, 0);
+    let (ret, stat) = request(service, 0, [NEWFSTATAT, cwd, 0, 0], path);
+    assert_eq!(ret, 0);
+    assert_eq!(&stat[88..96], &123i64.to_ne_bytes());
+    let held = u64::try_from(request(service, 0, [OPENAT, cwd, 0, 0], path).0).unwrap();
+    assert_eq!(request(service, 0, [UNLINK, 0, 0, 0], path).0, 0);
+    assert_eq!(request(service, 0, [UTIMENSAT, cwd, 1, 0], &packet).0, -2);
+    let deleted = format!("/proc/self/fd/{held}");
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 256], deleted.as_bytes()).1, b"/tmp/copy (deleted)");
+    assert_eq!(request(service, 0, [CLOSE, held, 0, 0], &[]).0, 0);
+    let dir = b"/tmp/scan";
+    assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], dir).0, 0);
+    let fd = request(service, 0, [OPENAT, cwd, 0, 0x90000], dir).0;
+    assert!(fd >= 0);
+    let fd = fd as u64;
+    let copy = request(service, 0, [FCNTL, fd, 1030, 0], &[]).0;
+    assert!(copy >= 0, "F_DUPFD_CLOEXEC returned {copy}");
+    let copy = copy as u64;
+    let before = request(service, 0, [GETCWD, 0, 0, 256], &[]).1;
+    assert_eq!(request(service, 0, [FCHDIR, copy, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [GETCWD, 0, 0, 256], &[]).1, b"/tmp/scan\0");
+    assert_eq!(request(service, 0, [UTIMENSAT, copy, 0, 0], &packet[..32]).0, 0);
+    let (rc, stat) = request(service, 0, [NEWFSTATAT, cwd, 0, 0], dir);
+    assert_eq!(rc, 0);
+    assert_eq!(&stat[88..96], &123i64.to_ne_bytes());
+    assert_eq!(request(service, 0, [CHDIR, 0, 0, 0], &before[..before.len()-1]).0, 0);
+    assert_ne!(fd, copy);
+    assert_eq!(request(service, 0, [FCNTL, copy, 1, 0], &[]).0, 1);
+    let first = request(service, 0, [GETDENTS64, copy, 0, 128], &[]);
+    assert!(first.0 > 0);
+    assert_eq!(request(service, 0, [GETDENTS64, fd, 0, 128], &[]).0, 0);
+    assert_eq!(request(service, 0, [LSEEK, copy, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, copy, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [GETDENTS64, fd, 0, 128], &[]), first);
+    assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CHDIR, 0, 0, 0], dir).0, 0);
+    assert_eq!(request(service, 0, [UNLINKAT, cwd, 0, 0x200], dir).0, 0);
+    assert_eq!(request(service, 0, [GETCWD, 0, 0, 256], &[]).0, -2);
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 256], b"/proc/self/cwd").1, b"/tmp/scan (deleted)");
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 12], b"/proc/self/cwd").1, b"/tmp/scan (d");
+    assert_eq!(request(service, 0, [CHDIR, 0, 0, 0], &before[..before.len()-1]).0, 0);
+}
+
+// Passenger keeps a directory handle and opens its worker's response relative to it.
+fn response_file_under_directory_fd(service: &mut sockets::Sockets) {
+    use abi::*;
+    let cwd = (-100i64) as u64;
+    let dir = b"/tmp/spawn-response";
+    assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], dir).0, 0);
+    let fd = request(service, 0, [OPENAT, cwd, 0, 0x10000 | 0x20000], dir).0;
+    assert!(fd >= 0, "opening runtime directory returned {fd}");
+    let fd = fd as u64;
+    let mut journey = Vec::new();
+    for step in 0..28 {
+        let path = format!("/tmp/spawn-step-{step}");
+        assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], path.as_bytes()).0, 0);
+        let directory = request(service, 0, [OPENAT, cwd, 0, 0x90000], path.as_bytes()).0 as u64;
+        assert!(files::HIGH_FILE_FDS.contains(&directory));
+        assert_eq!(request(service, 0, [FCNTL, directory, 1, 0], &[]).0, 1);
+        assert_eq!(request(service, 0, [NEWFSTATAT, directory, 0, 0x1000], &[]).0, 0);
+        journey.push(directory);
+    }
+    let output = request(service, 0, [OPENAT, fd, 0o600, 0x41], b"properties").0;
+    assert!(output >= 0);
+    assert_eq!(request(service, 0, [FCHOWN, output as u64, 65534, 65534], &[]).0, 0);
+    assert_eq!(request(service, 2, [FCHOWN, output as u64, 65534, 65534], &[]).0, -9);
+    assert_eq!(request(service, 0, [FCHOWN, output as u64, 0, 65534], &[]).0, -1);
+    assert_eq!(request(service, 0, [WRITE, output as u64, 0, 2], b"ok").0, 2);
+    assert_eq!(request(service, 0, [CLOSE, output as u64, 0, 0], &[]).0, 0);
+    for directory in journey { assert_eq!(request(service, 0, [CLOSE, directory, 0, 0], &[]).0, 0); }
+    let input = request(service, 0, [OPENAT, fd, 0, 0x20000], b"properties").0;
+    assert!(input >= 0);
+    assert_eq!(request(service, 0, [READ, input as u64, 0, 2], &[]), (2, b"ok".to_vec()));
+    assert_eq!(request(service, 0, [CLOSE, input as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [MKNODAT, fd, 0, 0o020600], b"device").0, -1);
+    assert_eq!(request(service, 0, [MKNODAT, fd, 0, 0o010600], b"finish").0, 0);
+    let path = b"/tmp/spawn-response/finish";
+    assert_eq!(request(service, 2, [OPENAT, cwd, 0, 0x801], path).0, -6);
+    let reader = request(service, 0, [OPENAT, fd, 0, 0x800], b"finish").0;
+    assert!(reader >= 0);
+    let writer = request(service, 2, [OPENAT, cwd, 0, 1], path).0;
+    assert!(writer >= 0);
+    assert_eq!(request(service, 0, [READ, reader as u64, 0, 1], &[]).0, -11);
+    assert_eq!(request(service, 2, [WRITE, writer as u64, 0, 1], b"1").0, 1);
+    assert_eq!(request(service, 2, [CLOSE, writer as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [READ, reader as u64, 0, 1], &[]), (1,b"1".to_vec()));
+    assert_eq!(request(service, 0, [READ, reader as u64, 0, 1], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, reader as u64, 0, 0], &[]).0, 0);
+    let waiter = Endpoint { outbound: Direction::SocketCall, own: &mappings::SOCKET_CALL[0], peer: &mappings::SOCKET_RETURN[0] };
+    let mut open = [OPENAT, fd, 0, 0x20000].map(u64::to_le_bytes).concat();
+    open.extend_from_slice(b"finish");
+    assert!(waiter.send(&open));
+    let mut frame = [0; mappings::channel::FRAME_CAPACITY];
+    let mut reply = [0; 8];
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    let writer = request(service, 2, [OPENAT, cwd, 0, 1], path).0;
+    assert!(writer >= 0);
+    assert_eq!(request(service, 2, [WRITE, writer as u64, 0, 1], b"1").0, 1);
+    assert_eq!(request(service, 2, [CLOSE, writer as u64, 0, 0], &[]).0, 0);
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Message(8));
+    let reader = u64::from_le_bytes(reply);
+    assert_eq!(request(service, 0, [READ, reader, 0, 1], &[]), (1,b"1".to_vec()));
+    assert_eq!(request(service, 0, [CLOSE, reader, 0, 0], &[]).0, 0);
+    // GNU rm holds a duplicate while getdents64 advances the shared cursor,
+    // then removes the children relative to that duplicate.
+    let duplicate = request(service, 0, [FCNTL, fd, 1030, 3], &[]).0 as u64;
+    assert!(files::HIGH_FILE_FDS.contains(&duplicate) && duplicate != fd);
+    assert_eq!(request(service, 0, [NEWFSTATAT, cwd, 0, 0x100], b"/").0, 0);
+    assert_eq!(request(service, 0, [UNLINKAT, cwd, 0, 0x200], dir).0, -39);
+    let (bytes, contents) = request(service, 0, [GETDENTS64, fd, 0, 96], &[]);
+    assert!(bytes > 0);
+    assert!(contents.windows(11).any(|name| name == b"properties\0"));
+    assert_eq!(request(service, 0, [UNLINKAT, duplicate, 0, 0], b"properties").0, 0);
+    let (_, rest) = request(service, 0, [GETDENTS64, duplicate, 0, 96], &[]);
+    assert!(rest.windows(7).any(|name| name == b"finish\0") || contents.windows(7).any(|name| name == b"finish\0"));
+    assert_eq!(request(service, 0, [UNLINKAT, duplicate, 0, 0], b"finish").0, 0);
+    assert_eq!(request(service, 0, [UNLINKAT, cwd, 0, 0x200], dir).0, 0);
+    assert_eq!(request(service, 0, [MKDIR, 0, 0o700, 0], dir).0, 0);
+    assert_eq!(request(service, 0, [UNLINKAT, duplicate, 0, 0], b"next").0, -9);
+    assert_eq!(request(service, 0, [CLOSE, duplicate, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+}
+
+// A shell may close stderr before duplicating a pipe at the lowest free descriptor.
+fn pipe_can_replace_closed_stderr(service: &mut sockets::Sockets) {
+    use abi::*;
+    let slot = 2;
+    let (result, pair) = request(service, slot, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(result, 0);
+    let reader = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    let saved = request(service, slot, [FCNTL, 2, 0, 10], &[]).0 as u64;
+    assert_eq!(saved, 10.max(sockets::CONSOLE_ALIAS_BASE));
+    assert_eq!(request(service, slot, [CLOSE, 2, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, slot, [FCNTL, writer, 0, 2], &[]).0, 2);
+    assert_eq!(request(service, slot, [WRITE, 2, 0, 2], b"ok").0, 2);
+    assert_eq!(request(service, slot, [READ, reader, 0, 2], &[]), (2, b"ok".to_vec()));
+    assert_eq!(request(service, slot, [DUP2, saved, 2, 0], &[]).0, 2);
+    for fd in [saved, writer] { assert_eq!(request(service, slot, [CLOSE, fd, 0, 0], &[]).0, 0); }
+    assert_eq!(request(service, slot, [READ, reader, 0, 2], &[]).0, 0);
+    assert_eq!(request(service, slot, [CLOSE, reader, 0, 0], &[]).0, 0);
+}
+
+fn console_duplicates_belong_to_each_process(service: &mut sockets::Sockets) {
+    use abi::*;
+    let last = crate::files::FILE_FD - 1;
+    assert_eq!(request(service, 0, [FCNTL, 2, 0, last], &[]).0, last as i64);
+    assert_eq!(request(service, 0, [FCNTL, 2, 0, last], &[]).0, -24);
+    assert_eq!(request(service, 0, [CLOSE, last, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [FCNTL, 2, 0, last], &[]).0, last as i64);
+    assert_eq!(request(service, 0, [CLOSE, last, 0, 0], &[]).0, 0);
+    let fd = request(service, 0, [FCNTL, 2, 1030, 10], &[]).0;
+    assert_eq!(fd, 10.max(sockets::CONSOLE_ALIAS_BASE as i64));
+    assert_eq!(request(service, 0, [FCNTL, fd as u64, 1, 0], &[]).0, 1);
+    assert_eq!(request(service, 2, [FCNTL, 1, 0, 10], &[]).0, fd);
+    assert_eq!(request(service, 2, [CLOSE, fd as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [FCNTL, fd as u64, 1, 0], &[]).0, 1);
+    assert_eq!(request(service, 0, [CLOSE, fd as u64, 0, 0], &[]).0, 0);
+}
+
+fn save_stdin_for_here_document(service: &mut sockets::Sockets) {
+    use abi::*;
+    let saved = request(service, 0, [FCNTL, 0, 0, 10], &[]).0;
+    assert_eq!(saved, 10.max(sockets::CONSOLE_ALIAS_BASE as i64));
+    let saved = saved as u64;
+    assert_eq!(request(service, 0, [FCNTL, saved, 2, 1], &[]).0, 0);
+    let (result, pair) = request(service, 0, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(result, 0);
+    let reader = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    assert_eq!(request(service, 0, [WRITE, writer, 0, 3], b"abc").0, 3);
+    assert_eq!(request(service, 0, [CLOSE, writer, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [DUP2, reader, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, reader, 0, 0], &[]).0, 0);
+    // A reader probing stdin's current offset must still be able to drain it.
+    assert_eq!(request(service, 0, [LSEEK, 0, 0, 1], &[]).0, -29);
+    assert_eq!(request(service, 0, [LSEEK, reader, 0, 1], &[]).0, -9);
+    assert_eq!(request(service, 0, [READ, 0, 0, 3], &[]), (3, b"abc".to_vec()));
+    assert_eq!(request(service, 0, [DUP2, saved, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [FCNTL, 0, 1, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, saved, 0, 0], &[]).0, 0);
+}
+
+fn reopen_inherited_pipe(service: &mut sockets::Sockets) {
+    use abi::*;
+    let (ret, pair) = request(service, 0, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(ret, 0);
+    let reader = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    let path = format!("/dev/fd/{reader}");
+    let cwd = -100i64 as u64;
+    let stat = request(service, 0, [NEWFSTATAT, cwd, 0, 0], path.as_bytes());
+    assert_eq!(stat.0, 0);
+    assert_eq!(stat, request(service, 0, [NEWFSTATAT, reader, 0, 0x1000], &[]));
+    let copy = request(service, 0, [OPENAT, cwd, 0, 0x80000], path.as_bytes()).0;
+    assert!(copy >= 0);
+    let copy = copy as u64;
+    assert_eq!(request(service, 0, [FCNTL, copy, 1, 0], &[]).0, 1);
+    assert_eq!(request(service, 0, [CLOSE, reader, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [OPENAT, cwd, 0, 0], path.as_bytes()).0, -2);
+    assert_eq!(request(service, 0, [WRITE, writer, 0, 2], b"ok").0, 2);
+    assert_eq!(request(service, 0, [READ, copy, 0, 2], &[]), (2, b"ok".to_vec()));
+    for fd in [copy, writer] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
+}
+
+fn blocking_pipe_read_waits_for_data(service: &mut sockets::Sockets) {
+    use abi::*;
+    let (result, bytes) = request(service, 0, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(result, 0);
+    let reader = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(bytes[4..].try_into().unwrap()) as u64;
+    let waiter = Endpoint { outbound: Direction::SocketCall, own: &mappings::SOCKET_CALL[0], peer: &mappings::SOCKET_RETURN[0] };
+    assert!(waiter.send(&[READ, reader, 0, 1].map(u64::to_le_bytes).concat()));
+    let mut frame = [0; mappings::channel::FRAME_CAPACITY];
+    let mut reply = [0; 9];
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    // Two calls from the same peer force the cursor past the blocked
+    // reader on wraparound. One scan and one reply suffice for each.
+    let peer = Endpoint { outbound: Direction::SocketCall, own: &mappings::SOCKET_CALL[1], peer: &mappings::SOCKET_RETURN[1] };
+    for _ in 0..2 {
+        assert!(peer.send(&[IOCTL, 1, u64::MAX, 0].map(u64::to_le_bytes).concat()));
+        service.poll(&mut frame);
+        service.poll(&mut frame);
+        assert_eq!(peer.receive(&mut reply), Received::Message(8));
+        assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -25);
+    }
+    waiter.interrupt_read();
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Message(8));
+    assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -4);
+    // Termination can arrive before the service accepts a call or after it parks.
+    // The next request on this mailbox must still receive its own response.
+    for service_already_polled in [false, true] {
+        assert!(waiter.send(&[READ, reader, 0, 1].map(u64::to_le_bytes).concat()));
+        if service_already_polled {
+            poll_mailboxes(service, &mut frame);
+            assert_eq!(waiter.receive(&mut reply), Received::Empty);
+        }
+        waiter.cancel_call();
+        poll_mailboxes(service, &mut frame);
+        assert_eq!(waiter.receive(&mut reply), Received::Message(8));
+        assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -4);
+    }
+    assert!(waiter.send(&[READ, reader, 0, 1].map(u64::to_le_bytes).concat()));
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    assert_eq!(request(service, 1, [WRITE, writer, 0, 1], b"x").0, 1);
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Message(9));
+    assert_eq!(reply, [1, 0, 0, 0, 0, 0, 0, 0, b'x']);
+    // A blocking write larger than one IPC message must wait for the reader
+    // and deliver the tail. A read returns the available prefix immediately.
+    let block = [42; LIMIT];
+    let write = [WRITE, writer, ASK_FILE_CONTINUATION, LIMIT as u64];
+    let read = [READ, reader, ASK_FILE_CONTINUATION, LIMIT as u64];
+    assert_eq!(request(service, 0, write, &block).0, FULL_FILE_CHUNK);
+    let mut tail = [WRITE, writer, CONTINUE_FILE_IO, 3].map(u64::to_le_bytes).concat();
+    tail.extend_from_slice(b"end");
+    assert!(waiter.send(&tail));
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    assert_eq!(request(service, 1, read, &[]), (LIMIT as i64, block.to_vec()));
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Message(8));
+    assert_eq!(&reply[..8], &3i64.to_le_bytes());
+    assert_eq!(request(service, 1, read, &[]), (3, b"end".to_vec()));
+    assert_eq!(request(service, 0, [FCNTL, writer, 4, 0x800], &[]).0, 0);
+    assert_eq!(request(service, 0, write, &block).0, LIMIT as i64);
+    assert_eq!(request(service, 0, [WRITE, writer, 0, 1], b"x").0, -11);
+    assert_eq!(request(service, 1, read, &[]), (LIMIT as i64, block.to_vec()));
+    assert_eq!(request(service, 0, [FCNTL, reader, 4, 0x800], &[]).0, 0);
+    assert_eq!(request(service, 0, [READ, reader, 0, 1], &[]).0, -11);
+    assert_eq!(request(service, 0, [CLOSE, writer, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [READ, reader, 0, 1], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, reader, 0, 0], &[]).0, 0);
+}
+
+// A subprocess can close the final writer by exiting without sending a socket request.
+fn subprocess_exit_wakes_pipe_poll(service: &mut sockets::Sockets, slot: usize) {
+    use abi::*;
+    let worker = &mappings::SOCKET_CALL[slot];
+    worker.file_table.store(slot as u8, Relaxed);
+    let (ret, fds) = request(service, slot, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(ret, 0);
+    let reader = u32::from_le_bytes(fds[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(fds[4..].try_into().unwrap()) as u64;
+    worker.vfork_generation.store(65536, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, slot, [CLOSE, writer, 0, 0], &[]).0, 0);
+    let waiter = Endpoint { outbound: Direction::SocketCall, own: worker, peer: &mappings::SOCKET_RETURN[slot] };
+    assert!(waiter.send(&[POLL, u64::MAX, u64::MAX, u64::MAX, reader | (1 << 32)].map(u64::to_le_bytes).concat()));
+    let mut frame = [0; mappings::channel::FRAME_CAPACITY];
+    let mut reply = [0; 10];
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    if slot != 0 {
+        // Imports in another process must leave this pipe waiter parked.
+        let before = service.retries[slot];
+        let dir = request(service, 0, [OPENAT, (-100i64) as u64, 0, 0], b"/proc").0;
+        assert!(dir >= 3);
+        assert_eq!(request(service, 0, [CLOSE, dir as u64, 0, 0], &[]).0, 0);
+        poll_mailboxes(service, &mut frame);
+        assert_eq!(service.retries[slot], before);
+    }
+    worker.vfork_generation.store(0, std::sync::atomic::Ordering::Release);
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Message(10));
+    assert_ne!(u16::from_le_bytes(reply[8..].try_into().unwrap()) & 16, 0);
+    assert_eq!(request(service, slot, [CLOSE, reader, 0, 0], &[]).0, 0);
+    worker.file_table.store(0, Relaxed);
+}
+
+fn daemon_parent_exit_releases_its_pipe_writer(service: &mut sockets::Sockets) {
+    use abi::*;
+    let (ret, fds) = request(service, 0, [PIPE2, 0, 0x800, 0], &[]);
+    assert_eq!(ret, 0);
+    let reader = u64::from(u32::from_le_bytes(fds[..4].try_into().unwrap()));
+    let writer = u64::from(u32::from_le_bytes(fds[4..].try_into().unwrap()));
+    let slot = mappings::channel::worker_mailbox(0);
+    let child = &mappings::SOCKET_CALL[slot];
+    child.file_table.store(mappings::channel::worker_table(0) as u8, Relaxed);
+    child.fork_generation.store(100, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, slot, [CLOSE, writer, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, slot, [READ, reader, 0, 1], &[]).0, -11);
+    mappings::SOCKET_CALL[0].exited_generation.store(1, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, slot, [READ, reader, 0, 1], &[]).0, 0);
+    child.fork_generation.store(0, Relaxed);
+    mappings::SOCKET_CALL[0].exited_generation.store(0, Relaxed);
+}
+
+fn daemon_can_redirect_its_standard_streams(service: &mut sockets::Sockets) {
+    use abi::*;
+    let slot = 2;
+    let (null, _) = request(service, slot, [OPENAT, (-100i64) as u64, 0, 2 | 0x400], b"/dev/null");
+    assert!(null >= 3);
+    for target in [0, 1] {
+        assert_eq!(request(service, slot, [DUP2, null as u64, target, 0], &[]).0, target as i64);
+    }
+    // Replace a file with a pipe and back. Failed replacement must leave
+    // the writer usable. Successful replacement drops its final reference.
+    let (result, pair) = request(service, slot, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(result, 0);
+    let reader = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    assert_eq!(request(service, slot, [DUP2, writer, 1, SOCK_CLOEXEC], &[]).0, 1);
+    assert_eq!(request(service, slot, [CLOSE, writer, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, slot, [DUP2, u64::MAX, 1, 0], &[]).0, -9);
+    assert_eq!(request(service, slot, [WRITE, 1, 0, 2], b"ok").0, 2);
+    assert_eq!(request(service, slot, [READ, reader, 0, 2], &[]), (2, b"ok".to_vec()));
+    assert_eq!(request(service, slot, [DUP2, null as u64, 1, 0], &[]).0, 1);
+    assert_eq!(request(service, slot, [FCNTL, 1, 1, 0], &[]).0, 0);
+    assert_eq!(request(service, slot, [READ, reader, 0, 2], &[]).0, 0);
+    assert_eq!(request(service, slot, [CLOSE, reader, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, slot, [CLOSE, null as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, slot, [READ, 0, 0, 4], &[]).0, 0);
+    assert_eq!(request(service, slot, [WRITE, 1, 0, 4], b"test").0, 4);
+    for fd in [0, 1] { assert_eq!(request(service, slot, [CLOSE, fd, 0, 0], &[]).0, 0); }
+}
+
+fn worker_processes_share_inherited_pipe(service: &mut sockets::Sockets) {
+    use abi::*;
+    use mappings::channel::{worker_mailbox, worker_table, SUBPROCESS_TABLE};
+    let parent = SUBPROCESS_TABLE;
+    let (result, descriptors) = request(service, parent, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(result, 0);
+    let reader = u32::from_le_bytes(descriptors[..4].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(descriptors[4..].try_into().unwrap()) as u64;
+    for worker in [1, 2] {
+        let page = &mappings::SOCKET_CALL[worker_mailbox(worker)];
+        page.file_table.store(worker_table(worker) as u8, Relaxed);
+        page.fork_parent_table.store(parent as u8, Relaxed);
+        page.fork_generation.store(100 + worker as u32, std::sync::atomic::Ordering::Release);
+        if worker == 1 {
+            // A new child can wait for inheritance before making any call.
+            service.poll(&mut [0; mappings::channel::FRAME_CAPACITY]);
+            assert_eq!(mappings::SOCKET_RETURN[worker_mailbox(worker)].inherited_pid.load(Relaxed), 101);
+        }
+    }
+    assert_eq!(request(service, parent, [CLOSE, writer, 0, 0], &[]).0, 0);
+    mappings::SOCKET_CALL[worker_mailbox(1)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
+    let child = worker_mailbox(2);
+    let path = b"/tmp/worker.log";
+    let file = request(service, child, [OPENAT, (-100i64) as u64, 0o600, 0x41], path).0;
+    assert!(file >= 3);
+    for fd in [1, 2] {
+        assert_eq!(request(service, child, [DUP2, file as u64, fd, 0], &[]).0, fd as i64);
+        let link = format!("/proc/102/fd/{fd}");
+        assert_eq!(request(service, parent, [READLINK, 0, 0, 256], link.as_bytes()), (path.len() as i64, path.to_vec()));
+        assert_eq!(request(service, child, [CLOSE, fd, 0, 0], &[]).0, 0);
+        assert_eq!(request(service, parent, [READLINK, 0, 0, 256], link.as_bytes()).0, -2);
+    }
+    assert_eq!(request(service, child, [CLOSE, file as u64, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, child, [UNLINK, 0, 0, 0], path).0, 0);
+    for (source, target) in [(reader,3), (writer,4), (3,0), (4,1), (4,2)] {
+        assert_eq!(request(service, child, [DUP2, source, target, 0], &[]).0, target as i64);
+    }
+    for fd in [3,4] { assert_eq!(request(service, child, [CLOSE, fd, 0, 0], &[]).0, 0); }
+    assert_eq!(request(service, child, [WRITE, 1, 0, 1], b"w").0, 1);
+    assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]), (1, b"w".to_vec()));
+    // Reuse the first child VM as a child of the second. Its parent now
+    // has a higher VM number and a different set of standard descriptors.
+    let utility = worker_mailbox(1);
+    mappings::SOCKET_CALL[utility].fork_parent_table.store(worker_table(2) as u8, Relaxed);
+    mappings::SOCKET_CALL[utility].file_table.store(worker_table(1) as u8, Relaxed);
+    mappings::SOCKET_CALL[utility].fork_generation.store(206, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, utility, [WRITE, 2, 0, 1], b"u").0, 1);
+    check_process_stat(service, b"/proc/206/stat", b"206 (app) R 102\n");
+    let open = [OPENAT, (-100i64) as u64, 0, 0];
+    assert_eq!(request(service, 0, open, b"/proc/101/stat").0, -2);
+    if mappings::channel::PEER_FORK {
+        let exe = b"/proc/206/exe";
+        let link = [READLINK, 0, 0, 256];
+        assert_eq!(request(service, 0, link, exe).0, -2);
+        mappings::SOCKET_CALL[utility].worker_program.store(1, Relaxed);
+        let cmd = b"/proc/206/cmdline";
+        assert_eq!(request(service, 0, open, cmd).0, -2);
+        mappings::SOCKET_CALL[utility].fork_generation.store(206 | mappings::channel::EXEC_GENERATION, std::sync::atomic::Ordering::Release);
+        if let Some(path) = files::package::EXECUTABLES.first() {
+            let expected = path.as_bytes();
+            assert_eq!(request(service, 0, link, exe), (expected.len() as i64, expected.to_vec()));
+            assert_eq!(request(service, 0, [READLINK, 0, 0, 1], exe).1, &expected[..1]);
+        }
+        let fd = u64::try_from(request(service, 0, open, cmd).0).unwrap();
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        assert_eq!(request(service, 0, [OPENAT, open[1], 0, 1], cmd).0, -13);
+    }
+    assert_eq!(request(service, 0, [OPENAT, open[1], 0, 1], b"/proc/206/stat").0, -30);
+    assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]), (1, b"u".to_vec()));
+    mappings::SOCKET_CALL[utility].fork_generation.store(0, std::sync::atomic::Ordering::Release);
+    mappings::SOCKET_CALL[worker_mailbox(2)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
+    assert_eq!(request(service, 0, open, b"/proc/206/stat").0, -2);
+    assert_eq!(request(service, 0, [READLINK, 0, 0, 256], b"/proc/206/exe").0, -2);
+    assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]).0, 0);
+    assert_eq!(request(service, parent, [CLOSE, reader, 0, 0], &[]).0, 0);
+}
+
+// A client waits briefly for a response before streaming a body. The server
+// may shut down and close before the client reads any of the reply.
+fn loopback_upload(service: &mut sockets::Sockets) {
+    use abi::*;
+    let probe = [POLL, u64::MAX, u64::MAX, 0];
+    assert_eq!(request(service, 0, probe, &[]), (0, vec![]));
+    assert_eq!(request(service, 0, probe, &[0]).0, -22);
+    let socket = [SOCKET, 2, 1, 6];
+    let listener = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
+    let mut addr = [0; 16];
+    addr[0] = 2;
+    addr[4..8].copy_from_slice(&net::LOOPBACK);
+    assert_eq!(request(service, 0, [BIND, listener, 0, 16], &addr).0, 0);
+    let (status, addr) = request(service, 0, [GETSOCKNAME, listener, 0, 0], &[]);
+    assert_eq!(status, 0);
+    assert_eq!(request(service, 0, [LISTEN, listener, 1, 0], &[]).0, 0);
+    // Only the listener's status flags decide whether accept waits.
+    // SOCK_NONBLOCK passed to accept4 applies to the new stream.
+    assert_eq!(request(service, 0, [FCNTL, listener, 4, SOCK_NONBLOCK], &[]).0, 0);
+    assert_eq!(request(service, 0, [ACCEPT, listener, 0, 0], &[]).0, -11);
+    assert_eq!(request(service, 0, [FCNTL, listener, 4, 0], &[]).0, 0);
+    let waiter = Endpoint { outbound: Direction::SocketCall, own: &mappings::SOCKET_CALL[1], peer: &mappings::SOCKET_RETURN[1] };
+    let accept = [ACCEPT, listener, 1, SOCK_NONBLOCK].map(u64::to_le_bytes).concat();
+    assert!(waiter.send(&accept));
+    let mut frame = [0; channel::FRAME_CAPACITY];
+    let mut reply = [0; 24];
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Empty);
+    let client = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
+    assert_eq!(request(service, 0, [CONNECT, client, 0, 16], &addr).0, 0);
+    check_keepalive(service, client);
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(waiter.receive(&mut reply), Received::Message(24));
+    let accepted = u64::from_le_bytes(reply[..8].try_into().unwrap());
+    assert_eq!(&reply[12..16], &net::LOOPBACK);
+    assert_eq!(request(service, 0, [READ, accepted, 0, 1], &[]).0, -11);
+    for fd in [client, accepted] {
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    }
+    for tag in 1..=3 {
+        let client = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
+        assert_eq!(request(service, 0, [CONNECT, client, 0, 16], &addr).0, 0);
+        assert_eq!(request(service, 0, [WRITE, client, 0, 1], &[tag]).0, 1);
+        let server = u64::try_from(request(service, 0, [ACCEPT, listener, 1, 0], &[]).0).unwrap();
+        assert_eq!(request(service, 0, [READ, server, 0, 1], &[]), (1, vec![tag]));
+        assert_eq!(poll_one(service, 0, client, 1).0, 0);
+        let body: Vec<_> = (0..2 * channel::LOCAL_SOCKET_BYTES + 1).map(|i| i as u8).collect();
+        let mut remaining = body.as_slice();
+        while !remaining.is_empty() {
+            let chunk = &remaining[..remaining.len().min(LIMIT)];
+            let n = request(service, 0, [WRITE, client, 0, chunk.len() as u64], chunk).0;
+            assert!(n > 0 && n as usize <= chunk.len());
+            assert_eq!(request(service, 0, [READ, server, 0, LIMIT as u64], &[]),
+                       (n, chunk[..n as usize].to_vec()));
+            remaining = &remaining[n as usize..];
+        }
+        assert_eq!(request(service, 0, [WRITE, server, 0, 1], &[tag]).0, 1);
+        assert_eq!(request(service, 0, [SHUTDOWN, server, 1, 0], &[]).0, 0);
+        assert_eq!(request(service, 0, [CLOSE, server, 0, 0], &[]).0, 0);
+        assert_eq!(poll_one(service, 0, client, 1).0, 1);
+        assert_eq!(request(service, 0, [READ, client, 0, 1], &[]), (1, vec![tag]));
+        assert_eq!(request(service, 0, [READ, client, 0, 1], &[]).0, 0);
+        assert_eq!(request(service, 0, [CLOSE, client, 0, 0], &[]).0, 0);
+    }
+    assert_eq!(request(service, 0, [CLOSE, listener, 0, 0], &[]).0, 0);
+}
+
+// Private listeners must neither claim the published web port nor alias
+// each other. Exercise addresses and data through the actual socket ABI.
+fn exercise_private_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
+    use abi::*;
+    let mut listeners = Vec::new();
+    let mut addresses = Vec::new();
+    let mut any = [0; 16];
+    any[0] = 2;
+    any[4..8].copy_from_slice(&net::LOOPBACK);
+    for _ in 0..12 {
+        let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 0], &[]).0).unwrap();
+        // Python's socketserver requests SO_REUSEADDR before bind.
+        assert_eq!(request(service, 0, [SETSOCKOPT, fd, 1, 2], &1u32.to_ne_bytes()).0, 0);
+        assert_eq!(request(service, 0, [BIND, fd, 0, 16], &any).0, 0);
+        let (rc, addr) = request(service, 0, [GETSOCKNAME, fd, 0, 0], &[]);
+        assert_eq!(rc, 0);
+        assert_eq!(addr.len(), 16);
+        assert_eq!(&addr[4..], &any[4..]);
+        let port = u16::from_be_bytes([addr[2], addr[3]]);
+        assert!(port != 0 && port != sockets::LISTEN_PORT && !addresses.contains(&addr));
+        assert_eq!(request(service, 0, [LISTEN, fd, 1, 0], &[]).0, 0);
+        addresses.push(addr);
+        listeners.push(fd);
+    }
+    // A launcher probes a free port, closes the probe, then passes the
+    // number to its worker. A busy port must leave the worker socket usable.
+    assert_eq!(request(service, 0, [CLOSE, listeners[5], 0, 0], &[]).0, 0);
+    let worker = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+    assert_eq!(request(service, 0, [BIND, worker, 0, 16], &addresses[4]).0, -98);
+    assert_eq!(request(service, 0, [BIND, worker, 0, 16], &addresses[5]).0, 0);
+    assert_eq!(request(service, 0, [GETSOCKNAME, worker, 0, 0], &[]), (0, addresses[5].clone()));
+    assert_eq!(request(service, 0, [LISTEN, worker, 1, 0], &[]).0, 0);
+    listeners[5] = worker;
+    let client = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+    assert_eq!(request(service, 0, [CONNECT, client, 0, 16], &addresses[5]).0, 0);
+    assert_eq!(request(service, 0, [SETSOCKOPT, client, 6, 1], &1u32.to_ne_bytes()).0, 0);
+    assert_eq!(request(service, 0, [GETPEERNAME, client, 0, 0], &[]), (0, addresses[5].clone()));
+    let (accepted, peer) = request(service, 0, [ACCEPT, listeners[5], 1, 0], &[]);
+    let accepted = u64::try_from(accepted).unwrap();
+    assert_eq!(request(service, 0, [GETSOCKNAME, client, 0, 0], &[]), (0, peer));
+    assert_eq!(request(service, 0, [WRITE, client, 0, 2], b"hi").0, 2);
+    assert_eq!(request(service, 0, [READ, accepted, 0, 2], &[]), (2, b"hi".to_vec()));
+    assert_eq!(request(service, 0, [WRITE, accepted, 0, 2], b"ok").0, 2);
+    assert_eq!(request(service, 0, [READ, client, 0, 2], &[]), (2, b"ok".to_vec()));
+    for fd in [client, accepted] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
+    listeners
+}
+
+fn private_loopback_listeners(service: &mut sockets::Sockets) -> Vec<u64> {
+    use abi::*;
+    let listeners = exercise_private_listeners(service);
+    let mut any = [0; 16];
+    any[0] = 2;
+    // A client may briefly probe for unread bytes before publishing its own listener.
+    if let Some(ip) = net::SECOND_STREAM_PEER {
+        let peer = remote_stream(1, 0);
+        peer.set_listening(true);
+        let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+        any[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
+        any[4..8].copy_from_slice(&ip);
+        assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &any).0, 0);
+        assert!(peer.accept());
+        assert_eq!(request(service, 0, [IOCTL, fd, FIONBIO, 1], &[]).0, 0);
+        assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).0, -11);
+        assert_eq!(request(service, 0, [FCNTL, fd, 4, 0], &[]).0, 0);
+        if mappings::channel::LOOPBACK_SERVICE {
+            let second = remote_stream(1, 1);
+            second.set_listening(true);
+            let other = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+            assert_ne!(fd, other);
+            assert_eq!(request(service, 0, [CONNECT, other, 0, 16], &any).0, 0);
+            assert!(second.accept());
+            assert_eq!(second.write(b"2"), Ok(1));
+            assert_eq!(request(service, 0, [READ, other, 0, 1], &[]), (1, vec![b'2']));
+            let web = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+            assert_ne!(fd, web);
+            assert_eq!(request(service, 0, [SETSOCKOPT, web, 1, 2], &1u32.to_ne_bytes()).0, 0);
+            any[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+            any[4..8].fill(0);
+            assert_eq!(request(service, 0, [BIND, web, 0, 16], &any).0, 0);
+            assert_eq!(request(service, 0, [LISTEN, web, 1, 0], &[]).0, 0);
+            let last = remote_stream(1, 2);
+            last.set_listening(true);
+            let third = request(service, 0, [SOCKET, 2, 1, 6], &[]).0;
+            assert!(third >= 0, "third outbound socket: {third}");
+            let third = third as u64;
+            any[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
+            any[4..8].copy_from_slice(&ip);
+            assert_eq!(request(service, 0, [CONNECT, third, 0, 16], &any).0, 0);
+            assert!(last.accept());
+            assert_eq!(last.write(b"3"), Ok(1));
+            assert_eq!(request(service, 0, [READ, third, 0, 1], &[]), (1, vec![b'3']));
+            let mut extra = Vec::new();
+            for lane in mappings::channel::local_stream::Lane::all().into_iter().skip(3) {
+                let remote = remote_stream(1, lane.index());
+                remote.set_listening(true);
+                let socket = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+                assert_eq!(request(service, 0, [CONNECT, socket, 0, 16], &any).0, 0);
+                assert!(remote.accept());
+                let tag = lane.index() as u8;
+                assert_eq!(remote.write(&[tag]), Ok(1));
+                extra.push((socket, remote, tag));
+            }
+            for (socket, remote, tag) in extra {
+                assert_eq!(request(service, 0, [READ, socket, 0, 1], &[]), (1, vec![tag]));
+                remote.release();
+                remote.set_listening(false);
+                assert_eq!(request(service, 0, [CLOSE, socket, 0, 0], &[]).0, 0);
+            }
+            last.release();
+            last.set_listening(false);
+            assert_eq!(request(service, 0, [CLOSE, third, 0, 0], &[]).0, 0);
+            second.release();
+            second.set_listening(false);
+            assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
+            assert_eq!(peer.write(b"R"), Ok(1));
+            assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]), (1, vec![b'R']));
+            assert_eq!(request(service, 0, [CLOSE, web, 0, 0], &[]).0, 0);
+        }
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        peer.release();
+        peer.rearm();
+        peer.set_listening(false);
+    }
+    listeners
+}
+
+// Keep the accepted request open while dialing both upstreams. The three
+// streams must remain distinct even when reads are serviced out of order.
+fn loopback_with_upstreams(service: &mut sockets::Sockets, listener: u64) {
+    use abi::*;
+    use mappings::channel::local_stream::Stream;
+    let browser = remote_stream(2, 0);
+    let db = remote_stream(0, 0);
+    let cache = remote_stream(1, 0);
+    assert_eq!(request(service, 0, [LISTEN, listener, 1, 0], &[]).0, 0);
+    browser.connect().unwrap();
+    let parallel = remote_stream(2, 1);
+    parallel.connect().unwrap();
+    let (accepted, addr) = request(service, 0, [ACCEPT, listener, 1, 0], &[]);
+    let client = u64::try_from(accepted).unwrap();
+    assert_eq!(&addr[4..8], &net::LOOPBACK);
+    let (other, other_addr) = request(service, 0, [ACCEPT, listener, 1, 0], &[]);
+    let other = u64::try_from(other).unwrap();
+    assert_ne!(client, other);
+    assert_ne!(addr, other_addr);
+    assert_eq!(parallel.write(b"P"), Ok(1));
+    assert_eq!(request(service, 0, [READ, other, 0, 1], &[]), (1, vec![b'P']));
+    assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
+    parallel.release();
+    refill_between_sweeps(service, client, &browser);
+    let mut dial = |peer: &Stream, ip: [u8; 4], port: u16| {
+        peer.set_listening(true);
+        let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+        let mut address = [0; 16];
+        address[..2].copy_from_slice(&2u16.to_ne_bytes());
+        address[2..4].copy_from_slice(&port.to_be_bytes());
+        address[4..8].copy_from_slice(&ip);
+        assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
+        assert!(peer.accept());
+        fd
+    };
+    let first = dial(&db, net::STREAM_PEER.unwrap(), sockets::STREAM_PEER_PORT);
+    let second = dial(&cache, net::SECOND_STREAM_PEER.unwrap(), sockets::SECOND_STREAM_PORT);
+    assert_eq!(browser.write(b"H"), Ok(1));
+    assert_eq!(db.write(b"D"), Ok(1));
+    assert_eq!(cache.write(b"C"), Ok(1));
+    for (fd, byte, peer) in [(second, b'C', cache), (first, b'D', db), (client, b'H', browser)] {
+        assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]), (1, vec![byte]));
+        assert_eq!(request(service, 0, [WRITE, fd, 0, 1], &[byte]).0, 1);
+        let mut data = [0];
+        assert_eq!(peer.read(&mut data, false), Ok(1));
+        assert_eq!(data, [byte]);
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        peer.release();
+        peer.set_listening(false);
+    }
+}
+
+fn check_keepalive(service: &mut sockets::Sockets, fd: u64) {
+    use abi::*;
+    for (level, name, value) in [(1, 9, 1i32), (6, 4, 45), (6, 5, 15), (1, 9, 0)] {
+        let option = [SETSOCKOPT, fd, level, name];
+        assert_eq!(request(service, 0, option, &value.to_ne_bytes()).0, 0);
+        assert_eq!(request(service, 0, option, &[1]).0, -92);
+    }
+    for seconds in [-1i32, 0, 32768] {
+        assert_eq!(request(service, 0, [SETSOCKOPT, fd, 6, 4], &seconds.to_ne_bytes()).0, -22);
+    }
+    assert_eq!(request(service, 0, [SETSOCKOPT, u64::MAX, 1, 9], &1i32.to_ne_bytes()).0, -92);
+}
+
+// Two readers compete for a byte during one sweep. The peer refills
+// before the next sweep, so POLLIN is set at both sample points.
+fn refill_between_sweeps(service: &mut sockets::Sockets, fd: u64, peer: &channel::local_stream::Stream) {
+    if channel::SOCKET_ENDPOINTS < 2 { return; }
+    let clients = [0, 1].map(|slot| Endpoint {
+        outbound: Direction::SocketCall,
+        own: &mappings::SOCKET_CALL[slot],
+        peer: &mappings::SOCKET_RETURN[slot],
+    });
+    let table = clients[1].own.file_table.swap(0, Relaxed);
+    let read = [abi::READ, fd, 0, 1].map(u64::to_le_bytes);
+    let mut frame = [0; channel::FRAME_CAPACITY];
+    let mut reply = [0; 9];
+    assert_eq!(peer.write(b"a"), Ok(1));
+    for client in &clients { assert!(client.send(read.as_flattened())); }
+    service.poll(&mut frame);
+    assert_ne!(clients[0].unread(), clients[1].unread());
+    let first = usize::from(clients[1].unread());
+    assert_eq!(clients[first].receive(&mut reply), Received::Message(9));
+    assert_eq!(reply[8], b'a');
+    assert_eq!(peer.write(b"b"), Ok(1));
+    service.poll(&mut frame);
+    assert_eq!(clients[1 - first].receive(&mut reply), Received::Message(9));
+    assert_eq!(reply[8], b'b');
+    clients[1].own.file_table.store(table, Relaxed);
+}
+
+fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
+    use abi::*;
+    let peer = remote_stream(0, 0);
+    peer.set_listening(true);
+    let fd = request(service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
+    let mut address = [0; 16];
+    address[..2].copy_from_slice(&2u16.to_ne_bytes());
+    address[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+    address[4..8].copy_from_slice(&ip);
+    if sockets::LISTEN_PORT != sockets::STREAM_PEER_PORT {
+        assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, -111);
+    }
+    if net::LOOPBACK_CLIENT {
+        assert_eq!(ip, net::LOOPBACK);
+        address[2..4].copy_from_slice(&(sockets::STREAM_PEER_PORT ^ 1).to_be_bytes());
+        assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, -111);
+    }
+    address[2..4].copy_from_slice(&sockets::STREAM_PEER_PORT.to_be_bytes());
+    assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
+    assert!(peer.accept());
+    if net::LOOPBACK_CLIENT {
+        // A second connection to the same grant can progress while the first is open.
+        let spare = remote_stream(0, 1);
+        spare.set_listening(true);
+        let other = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+        assert_ne!(fd, other);
+        assert_eq!(request(service, 0, [CONNECT, other, 0, 16], &address).0, 0);
+        assert!(spare.accept());
+        assert_eq!(spare.write(b"B"), Ok(1));
+        assert_eq!(request(service, 0, [READ, other, 0, 1], &[]), (1, b"B".to_vec()));
+        assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
+        spare.release();
+        spare.rearm();
+        spare.set_listening(false);
+    }
+    check_keepalive(service, fd);
+    refill_between_sweeps(service, fd, &peer);
+    if net::LOOPBACK_CLIENT {
+        let (ret, local) = request(service, 0, [GETSOCKNAME, fd, 0, 0], &[]);
+        assert_eq!(ret, 0);
+        assert_eq!(&local[4..8], &ip);
+    }
+    assert_eq!(request(service, 0, [GETPEERNAME, fd, 0, 0], &[]), (0, address.to_vec()));
+    // A child can replace an inherited connection without taking the parent's lane.
+    if fd == 3 && channel::BANK_WORKERS > 0 && channel::CONTAINER_PROCESS && !net::LOOPBACK_CLIENT {
+        let slot = channel::worker_mailbox(0);
+        let child = &mappings::SOCKET_CALL[slot];
+        let old = child.file_table.swap(channel::worker_table(0) as u8, Relaxed);
+        child.fork_parent_table.store(0, Relaxed);
+        child.fork_generation.store(305, std::sync::atomic::Ordering::Release);
+        let (rc, pair) = request(service, slot, [SOCKETPAIR, 1, 1, 0], &[]);
+        assert_eq!(rc, 0);
+        let src = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+        let dst = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+        assert_eq!(request(service, slot, [DUP2, src, fd, 0], &[]).0, 3);
+        assert_eq!(request(service, slot, [WRITE, fd, 0, 1], b"x").0, 1);
+        assert_eq!(request(service, slot, [READ, dst, 0, 1], &[]).1, b"x");
+        for handle in [src, dst, fd] {
+            assert_eq!(request(service, slot, [CLOSE, handle, 0, 0], &[]).0, 0);
+        }
+        assert_eq!(peer.write(b"p"), Ok(1));
+        assert_eq!(request(service, slot, [READ, fd, 0, 1], &[]).0, -9);
+        assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).1, b"p");
+        child.fork_generation.store(0, std::sync::atomic::Ordering::Release);
+        child.file_table.store(old, Relaxed);
+        assert_eq!(request(service, 0, [GETPEERNAME, fd, 0, 0], &[]), (0, address.to_vec()));
+    }
+    // A live connection to a sibling must not consume the ability to
+    // create process-local listeners. Subsequent traffic still uses the peer.
+    if channel::CONTAINER_PROCESS && !net::LOOPBACK_CLIENT {
+        // A client without a listener can dial every granted lane at once.
+        use mappings::channel::local_stream::Lane;
+        let mut live = Vec::new();
+        for lane in Lane::all().into_iter().skip(1) {
+            let remote = remote_stream(0, lane.index());
+            remote.set_listening(true);
+            let socket = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+            assert_eq!(request(service, 0, [CONNECT, socket, 0, 16], &address).0, 0);
+            assert!(remote.accept());
+            let tag = lane.index() as u8;
+            assert_eq!(remote.write(&[tag]), Ok(1));
+            live.push((socket, remote, tag));
+        }
+        // Every granted peer must remain usable while the first grant is full.
+        if let Some(ip) = net::SECOND_STREAM_PEER {
+            let mut target = address;
+            target[4..8].copy_from_slice(&ip);
+            target[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
+            for lane in Lane::all() {
+                let remote = remote_stream(1, lane.index());
+                remote.set_listening(true);
+                let socket = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+                assert_ne!(socket, fd);
+                assert!(live.iter().all(|(open, _, _)| *open != socket));
+                assert_eq!(request(service, 0, [CONNECT, socket, 0, 16], &target).0, 0);
+                assert!(remote.accept());
+                let tag = (Lane::COUNT + lane.index()) as u8;
+                assert_eq!(remote.write(&[tag]), Ok(1));
+                live.push((socket, remote, tag));
+            }
+        }
+        // Watch all readable streams together, including descriptors
+        // allocated above the process's event descriptor table.
+        let mut read = [0u8; FD_SET_BYTES];
+        for &(socket, _, _) in &live {
+            read[socket as usize / 8] |= 1 << (socket % 8);
+        }
+        let first = u64::from_le_bytes(read[..8].try_into().unwrap());
+        let mut tail = [0; 2 * (FD_SET_BYTES - 8)];
+        tail[..FD_SET_BYTES - 8].copy_from_slice(&read[8..]);
+        let (n, ready) = request(service, 0, [SELECT, first, 0, 0], &tail);
+        assert_eq!(n, live.len() as i64);
+        assert_eq!(ready[..FD_SET_BYTES], read);
+        assert_eq!(ready[FD_SET_BYTES..], [0; FD_SET_BYTES]);
+        // One event loop can monitor every granted connection at once.
+        let poller = request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
+        for socket in core::iter::once(fd).chain(live.iter().map(|entry| entry.0)) {
+            let mut event = [0; EPOLL_EVENT_BYTES];
+            event[..4].copy_from_slice(&1u32.to_ne_bytes());
+            event[4..].copy_from_slice(&socket.to_ne_bytes());
+            assert_eq!(request(service, 0, [EPOLL_CTL, poller, 1, socket], &event).0, 0);
+        }
+        for (socket, remote, tag) in live {
+            assert_eq!(request(service, 0, [READ, socket, 0, 1], &[]), (1, vec![tag]));
+            assert_eq!(request(service, 0, [CLOSE, socket, 0, 0], &[]).0, 0);
+            remote.release();
+            remote.rearm();
+            remote.set_listening(false);
+        }
+        // Closed sockets must leave space for fresh watches, including
+        // sockets whose numbers are above the event descriptor range.
+        if events::FD_LIMIT - events::BASE > sockets::STREAM_COUNT as u64 {
+            let mut counters = Vec::new();
+            for _ in 0..sockets::STREAM_COUNT {
+                let counter = u64::try_from(request(service, 0, [EVENTFD2, 0, 0, 0], &[]).0).unwrap();
+                let mut event = [0; EPOLL_EVENT_BYTES];
+                event[..4].copy_from_slice(&1u32.to_ne_bytes());
+                assert_eq!(request(service, 0, [EPOLL_CTL, poller, 1, counter], &event).0, 0);
+                counters.push(counter);
+            }
+            for counter in counters {
+                assert_eq!(request(service, 0, [CLOSE, counter, 0, 0], &[]).0, 0);
+            }
+        }
+        assert_eq!(request(service, 0, [CLOSE, poller, 0, 0], &[]).0, 0);
+        for local in exercise_private_listeners(service) {
+            assert_eq!(request(service, 0, [CLOSE, local, 0, 0], &[]).0, 0);
+        }
+    }
+    let ep = request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
+    let mut interest = [0; EPOLL_EVENT_BYTES];
+    interest[..4].copy_from_slice(&1u32.to_ne_bytes());
+    interest[4..].copy_from_slice(&123u64.to_ne_bytes());
+    assert_eq!(request(service, 0, [EPOLL_CTL, ep, 1, fd], &interest).0, 0);
+    let wait = [EPOLL_PWAIT, ep, 1, 0];
+    assert_eq!(request(service, 0, wait, &[]).0, 0);
+    if let Some(other_ip) = crate::net::SECOND_STREAM_PEER {
+        let second = remote_stream(1, 0);
+        second.set_listening(true);
+        let other = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+        assert_ne!(fd, other);
+        let mut target = address;
+        target[4..8].copy_from_slice(&other_ip);
+        target[2..4].copy_from_slice(&0u16.to_be_bytes());
+        let connect = [CONNECT, other, 0, 16];
+        assert_eq!(request(service, 0, connect, &target).0, -111);
+        target[2..4].copy_from_slice(&sockets::SECOND_STREAM_PORT.to_be_bytes());
+        assert_eq!(request(service, 0, connect, &target).0, 0);
+        assert!(second.accept());
+        assert_eq!(request(service, 0, [GETPEERNAME, other, 0, 0], &[]), (0, target.to_vec()));
+        assert_eq!(second.write(b"B"), Ok(1));
+        assert_eq!(request(service, 0, wait, &[]).0, 0);
+        assert_eq!(request(service, 0, [READ, other, 0, 1], &[]), (1, b"B".to_vec()));
+        assert_eq!(request(service, 0, [WRITE, other, 0, 1], b"C").0, 1);
+        let mut response = [0];
+        assert_eq!(second.read(&mut response, false), Ok(1));
+        assert_eq!(&response, b"C");
+        assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
+        second.release();
+        second.set_listening(false);
+    }
+    assert_eq!(peer.write(b"PING"), Ok(4));
+    assert_eq!(request(service, 0, wait, &[]), (1, interest.to_vec()));
+    assert_eq!(request(service, 0, [READ, fd, MSG_PEEK, 2], &[]), (2, b"PI".to_vec()));
+    assert_eq!(request(service, 0, [READ, fd, 0, 8], &[]), (4, b"PING".to_vec()));
+    assert_eq!(request(service, 0, [WRITE, fd, 0, 4], b"PONG").0, 4);
+    let mut response = [0; 4];
+    assert_eq!(peer.read(&mut response, false), Ok(4));
+    assert_eq!(&response, b"PONG");
+    peer.shutdown_write();
+    assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, ep, 0, 0], &[]).0, 0);
+    // The first lane is still closing. A different listening lane can
+    // complete a new dial without waiting for the first server to close.
+    {
+        let spare = remote_stream(0, 1);
+        spare.set_listening(true);
+        let fd = u64::try_from(request(service, 0, [SOCKET, 2, 0x801, 6], &[]).0).unwrap();
+        assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
+        assert!(spare.accept());
+        assert_eq!(spare.write(b"S"), Ok(1));
+        assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]), (1, b"S".to_vec()));
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        spare.release();
+        spare.rearm();
+        spare.set_listening(false);
+    }
+    // A client may reopen immediately while the server is still processing EOF.
+    let next = request(service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
+    let endpoint = Endpoint { outbound: Direction::SocketCall, own: &mappings::SOCKET_CALL[0], peer: &mappings::SOCKET_RETURN[0] };
+    let mut packet = [CONNECT, next, 0, 16].map(u64::to_le_bytes).concat();
+    packet.extend_from_slice(&address);
+    assert!(endpoint.send(&packet));
+    let mut frame = [0; mappings::channel::FRAME_CAPACITY];
+    let mut reply = [0; 8];
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(endpoint.receive(&mut reply), Received::Empty);
+    peer.release();
+    peer.rearm();
+    poll_mailboxes(service, &mut frame);
+    assert_eq!(endpoint.receive(&mut reply), Received::Message(8));
+    assert_eq!(i64::from_le_bytes(reply), 0);
+    assert!(peer.accept());
+    assert_eq!(peer.write(b"NEXT"), Ok(4));
+    assert_eq!(request(service, 0, [READ, next, 0, 4], &[]), (4, b"NEXT".to_vec()));
+    assert_eq!(request(service, 0, [CLOSE, next, 0, 0], &[]).0, 0);
+    // An asynchronous reconnect must wait for the old server descriptor
+    // without returning EAGAIN or exposing the previous stream's EOF.
+    let pending = request(service, 0, [SOCKET, 2, 0x801, 6], &[]).0 as u64;
+    let connect = [CONNECT, pending, 0, 16];
+    assert_eq!(request(service, 0, connect, &address).0, -115);
+    assert_eq!(request(service, 0, connect, &address).0, -114);
+    assert_eq!(poll_one(service, 0, pending, 4).0, 0);
+    assert_eq!(request(service, 0, [WRITE, pending, 0, 1], b"x").0, -11);
+    peer.release();
+    peer.rearm();
+    assert_eq!(poll_one(service, 0, pending, 4), (1, 4u16.to_le_bytes().to_vec()));
+    assert_eq!(request(service, 0, [GETSOCKOPT, pending, 1, 4], &4u32.to_le_bytes()), (0, vec![0; 4]));
+    assert!(peer.accept());
+    assert_eq!(request(service, 0, [WRITE, pending, 0, 1], b"y").0, 1);
+    assert_eq!(peer.read(&mut response, false), Ok(1));
+    assert_eq!(response[0], b'y');
+    assert_eq!(request(service, 0, [CLOSE, pending, 0, 0], &[]).0, 0);
+    // Cancelling a pending dial must leave the grant available for retry.
+    for cancel in [true, false] {
+        assert_eq!(request(service, 0, [SOCKET, 2, 0x801, 6], &[]).0, pending as i64);
+        assert_eq!(request(service, 0, connect, &address).0, -115);
+        if !cancel {
+            peer.set_listening(false);
+            assert_eq!(poll_one(service, 0, pending, 4), (1, 24u16.to_le_bytes().to_vec()));
+            assert_eq!(request(service, 0, [GETSOCKOPT, pending, 1, 4], &4u32.to_le_bytes()), (0, 111i32.to_le_bytes().to_vec()));
+        }
+        assert_eq!(request(service, 0, [CLOSE, pending, 0, 0], &[]).0, 0);
+    }
+    peer.release();
+}
+
+fn seed_stream(service: &mut sockets::Sockets, mac: &[u8; 6]) {
+    let [high, low] = sockets::LISTEN_PORT.to_be_bytes();
+    let address = [2, 0, high, low, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = request(service, 0, [abi::SOCKET, 2, 0x801, 6], &[]).0 as u64;
+    if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
+        // The shell descriptor follows the connection slots starting at fd 4.
+        let streams = mappings::channel::local_stream::Lane::COUNT
+            + if mappings::channel::LOOPBACK_SERVICE { 2 } else { 0 };
+        assert_eq!(fd, 4 + streams as u64);
+        assert_eq!(
+            request(
+                service,
+                0,
+                [abi::CONNECT, fd, 0, 0],
+                &[2, 0, 0x1f, 0x91, 127, 0, 0, 1]
+            )
+            .0,
+            0
+        );
+        let shell = THREAD_SLOTS - 1;
+        assert_eq!(request(service, 0, [abi::WRITE, fd, 0, 3], b"abc").0, 3);
+        assert_eq!(
+            request(service, shell, [abi::READ, 0, 0, 3], &[]),
+            (3, b"abc".to_vec())
+        );
+        assert_eq!(request(service, shell, [abi::WRITE, 1, 0, 3], b"xyz").0, 3);
+        assert_eq!(
+            request(service, 0, [abi::READ, fd, 0, 3], &[]),
+            (3, b"xyz".to_vec())
+        );
+        return;
+    }
+    assert_eq!(fd, 3);
+    for len in [0u32, 3, 5, u32::MAX] {
+        assert_eq!(request(service, 0, [abi::GETSOCKOPT, fd, 1, 3], &len.to_le_bytes()), (-22, vec![]));
+    }
+    for (option, value) in [(3, 1i32), (4, 0i32)] {
+        assert_eq!(request(service, 0, [abi::GETSOCKOPT, fd, 1, option], &4u32.to_le_bytes()),
+            (0, value.to_le_bytes().to_vec()));
+    }
+    assert_eq!(request(service, 0, [abi::GETSOCKOPT, fd, 6, 3], &4u32.to_le_bytes()).0, -92);
+    assert_eq!(request(service, 0, [abi::SETSOCKOPT, fd, 1, 99], &[0; 4]).0, -92);
+    let mut other_port = address;
+    other_port[3] ^= 1;
+    assert_eq!(request(service, 0, [abi::BIND, fd, 0, 16], &other_port).0, -99);
+    assert_eq!(request(service, 0, [abi::BIND, fd, 0, 16], &address).0, 0);
+    assert_eq!(request(service, 0, [abi::LISTEN, fd, 1, 0], &[]).0, 0);
+    let mut frame = [0; 57];
+    let mut out = [0; mappings::channel::FRAME_CAPACITY];
+    frame[..6].copy_from_slice(mac);
+    frame[12..15].copy_from_slice(&[8, 0, 0x45]);
+    frame[16..18].copy_from_slice(&40u16.to_be_bytes());
+    frame[23] = 6;
+    let mut remote = net::ADDRESS;
+    remote[3] ^= 1;
+    frame[26..30].copy_from_slice(&remote);
+    frame[30..34].copy_from_slice(&net::ADDRESS);
+    frame[34..38].copy_from_slice(&[0xc0, 1, high, low]);
+    frame[46..50].copy_from_slice(&[0x50, 2, 0x10, 0]);
+    checksums(&mut frame[..54]);
+    assert_eq!(service.receive(&frame[..54], mac, &mut out), Some(54));
+    let ack = u32::from_be_bytes(out[38..42].try_into().unwrap()).wrapping_add(1);
+    frame[38..42].copy_from_slice(&1u32.to_be_bytes());
+    frame[42..46].copy_from_slice(&ack.to_be_bytes());
+    frame[47] = 16;
+    checksums(&mut frame[..54]);
+    service.receive(&frame[..54], mac, &mut out);
+    if mappings::channel::BANK_WORKERS >= 4 {
+        // Passenger's feedback socket is fd 3 in a different process. Connecting
+        // to Nginx must never look like the watchdog has written to that socket.
+        let (ok, pair) = request(service, 2, [abi::SOCKETPAIR, 1, 1, 0], &[]);
+        assert_eq!(ok, 0);
+        let end = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+        let peer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+        assert_eq!(request(service, 2, [abi::DUP2, end, 3, 0], &[]).0, 3);
+        let select = [abi::SELECT, 1 << 3, 0, 0];
+        assert_eq!(request(service, 2, select, &[]).0, 0);
+        assert_eq!(poll_one(service, 2, 3, 1).0, 0);
+        assert_eq!(request(service, 2, [abi::WRITE, peer, 0, 1], b"x").0, 1);
+        assert_eq!(request(service, 2, select, &[]).0, 1);
+        assert_eq!(poll_one(service, 2, 3, 1).0, 1);
+        // Linux fd_sets have 1024 bits. A high nfds must not hide a
+        // ready low descriptor, or silently ignore a closed high one.
+        let mut tail = [0u8; 240];
+        let (count, ready) = request(service, 2, select, &tail);
+        assert_eq!(count, 1);
+        assert_eq!(ready.len(), 256);
+        assert_eq!(ready[0], 1 << 3);
+        assert!(ready[1..].iter().all(|&b| b == 0));
+        tail[239] = 0x80;
+        assert_eq!(request(service, 2, select, &tail).0, -9);
+        assert_eq!(request(service, 2, select, &[0; 256]).0, -22);
+        assert_eq!(request(service, 2, select, &[0; 17]).0, -22);
+        // The real WSGI loader waits on its owner pipe and Unix listener. During
+        // concurrent Passenger startup the listener can occupy the upper fd word.
+        // Smaller container builds have fewer than 64 descriptors. Exercise
+        // their last event slot and the same 128-bit select round trip.
+        let target = 64.min(events::FD_LIMIT - 1);
+        let mut handles = Vec::new();
+        loop {
+            let fd = request(service, 2, [abi::EVENTFD2, 0, 0, 0], &[]).0;
+            assert!(fd >= 0);
+            handles.push(fd as u64);
+            if fd >= target as i64 { break; }
+        }
+        let counter = *handles.last().unwrap();
+        let mask = 1u128 << counter;
+        let high_mask = (mask >> 64) as u64;
+        let select_call = [abi::SELECT, mask as u64, 0, u64::MAX].map(u64::to_le_bytes).concat();
+        let call = [select_call.as_slice(), &high_mask.to_le_bytes(), &[0; 8]].concat();
+        let waiter = Endpoint { outbound: Direction::SocketCall, own: &mappings::SOCKET_CALL[2], peer: &mappings::SOCKET_RETURN[2] };
+        assert!(waiter.send(&call));
+        poll_mailboxes(service, &mut out);
+        let mut reply = [0; 40];
+        assert_eq!(waiter.receive(&mut reply), Received::Empty);
+        let writer = mappings::channel::worker_mailbox(0);
+        let old = mappings::SOCKET_CALL[writer].file_table.swap(mappings::SOCKET_CALL[2].file_table.load(Relaxed), Relaxed);
+        assert_eq!(request(service, writer, [abi::WRITE, counter, 0, 8], &1u64.to_le_bytes()).0, 8);
+        mappings::SOCKET_CALL[writer].file_table.store(old, Relaxed);
+        poll_mailboxes(service, &mut out);
+        assert_eq!(waiter.receive(&mut reply), Received::Message(40));
+        assert_eq!(reply[..8], 1i64.to_le_bytes());
+        assert_eq!(reply[8..24], mask.to_le_bytes());
+        assert_eq!(reply[24..], [0; 16]);
+        for fd in handles { assert_eq!(request(service, 2, [abi::CLOSE, fd, 0, 0], &[]).0, 0); }
+        for handle in [end, peer, 3] {
+            assert_eq!(request(service, 2, [abi::CLOSE, handle, 0, 0], &[]).0, 0);
+        }
+        // The daemon inherits the HTTP listener, then its worker inherits it again.
+        // A completed TCP handshake must be observable in the worker's epoll table.
+        for (worker, pid) in [(0, 100), (3, 101)] {
+            let endpoint = &mappings::SOCKET_CALL[mappings::channel::worker_mailbox(worker)];
+            endpoint.file_table.store(mappings::channel::worker_table(worker) as u8, Relaxed);
+            endpoint.fork_parent_table.store(if worker == 0 { 0 } else { mappings::channel::worker_table(0) as u8 }, Relaxed);
+            endpoint.fork_generation.store(pid, std::sync::atomic::Ordering::Release);
+        }
+        let slot = mappings::channel::worker_mailbox(3);
+        let epoll = request(service, slot, [abi::EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
+        let mut interest = [0; 12];
+        interest[0] = 1;
+        interest[4] = 77;
+        assert_eq!(request(service, slot, [abi::EPOLL_CTL, epoll, 1, fd], &interest).0, 0);
+        assert_eq!(request(service, mappings::channel::worker_mailbox(0), [abi::CLOSE, fd, 0, 0], &[]).0, 0);
+        assert_eq!(request(service, slot, [abi::EPOLL_PWAIT, epoll, 8, 0], &[]), (1, interest.to_vec()));
+        assert_eq!(request(service, slot, [abi::CLOSE, epoll, 0, 0], &[]).0, 0);
+        for worker in [0, 3] {
+            mappings::SOCKET_CALL[mappings::channel::worker_mailbox(worker)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let stream = request(service, 0, [abi::ACCEPT, fd, 0, 0x800], &[]).0 as u64;
+    assert_eq!(stream, 4);
+    if mappings::channel::BANK_WORKERS != 0 {
+        // A spawn helper closes fd 4 during redirection while Nginx owns this connection.
+        assert_eq!(request(service, 2, [abi::CLOSE, stream, 0, 0], &[]).0, -9);
+        let slot = mappings::channel::worker_mailbox(0);
+        let page = &mappings::SOCKET_CALL[slot];
+        page.file_table.store(mappings::channel::worker_table(0) as u8, Relaxed);
+        page.fork_generation.store(102, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(service, slot, [abi::FCNTL, stream, 2, 1], &[]).0, 0);
+        assert_eq!(request(service, 0, [abi::FCNTL, stream, 1, 0], &[]).0, 0);
+        page.fork_generation.store(102 | mappings::channel::EXEC_GENERATION, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(service, slot, [abi::CLOSE, stream, 0, 0], &[]).0, -9);
+        page.fork_generation.store(0, std::sync::atomic::Ordering::Release);
+
+    }
+    assert_eq!(request(service, 0, [abi::READ, stream, abi::MSG_PEEK | abi::MSG_DONTWAIT, 1], &[]).0, -11);
+    frame[16..18].copy_from_slice(&43u16.to_be_bytes());
+    frame[54..].copy_from_slice(b"abc");
+    checksums(&mut frame);
+    service.receive(&frame, mac, &mut out);
+    assert_eq!(request(service, 0, [abi::READ, stream, abi::MSG_PEEK, 1], &[]), (1, b"a".to_vec()));
+    assert_eq!(
+        request(service, 0, [abi::READ, stream, 0, 3], &[]),
+        (3, b"abc".to_vec())
+    );
+    assert_eq!(request(service, 0, [abi::WRITE, stream, 0, 3], b"xyz").0, 3);
+    mappings::SOCKET_CALL[0].monotonic_ms.store(250, Relaxed);
+    assert_eq!(service.poll(&mut out), Some(57));
+    assert_eq!(&out[54..57], b"xyz");
+    let dial = request(service, 0, [abi::SOCKET, 2, 0x801, 6], &[]).0 as u64;
+    assert_eq!(dial, 6);
+    assert_eq!(poll_one(service, 0, stream, 1), (0, 0u16.to_le_bytes().to_vec()));
+    assert_eq!(
+        request(service, 0, [abi::CONNECT, dial, 0, 0], &address).0,
+        -115
+    );
+    assert_eq!(poll_one(service, 0, dial, 4), (1, 4u16.to_le_bytes().to_vec()));
+    assert_eq!(request(service, 0, [abi::CONNECT, dial, 0, 0], &address).0, 0);
+    assert_eq!(request(service, 0, [abi::CONNECT, dial, 0, 0], &address).0, -106);
+    let local = request(service, 0, [abi::ACCEPT, fd, 0, 0x800], &[]).0;
+    assert_eq!(local, 5);
+    assert_eq!(request(service, 0, [abi::WRITE, dial, 0, 3], b"GET").0, 3);
+    assert_eq!(request(service, 0, [abi::READ, local as u64, 0, 3], &[]), (3, b"GET".to_vec()));
+    assert_eq!(request(service, 0, [abi::WRITE, local as u64, 0, 2], b"OK").0, 2);
+    assert_eq!(request(service, 0, [abi::READ, dial, 0, 2], &[]), (2, b"OK".to_vec()));
+}
+
+// Withhold one reply while another endpoint completes an independent call.
+// The delayed reply includes handles, so replaying the operation would leak fds.
+fn stalled_reader_does_not_stop_other_callers(service: &mut sockets::Sockets) {
+    if channel::SOCKET_ENDPOINTS < 2 { return; }
+    let client = Endpoint {
+        outbound: Direction::SocketCall,
+        own: &mappings::SOCKET_CALL[0],
+        peer: &mappings::SOCKET_RETURN[0],
+    };
+    let prior = 123i64.to_le_bytes();
+    let mut frame = [0; channel::FRAME_CAPACITY];
+    let mut reply = [0; 16];
+    let mut call = [0; abi::HEADER];
+    call[..8].copy_from_slice(&abi::PIPE2.to_le_bytes());
+    assert!(mappings::Link::socket_reply(0, &prior));
+    assert!(client.send(&call));
+    service.poll(&mut frame);
+    assert_eq!(request(service, 1, [abi::CLOSE, 99999, 0, 0], &[]).0, -9);
+    assert!(!client.has_send_credit(), "leave the next call queued until reply space is available");
+    assert_eq!(client.receive(&mut reply), Received::Message(8));
+    assert_eq!(reply[..8], prior);
+    service.poll(&mut frame);
+    assert_eq!(client.receive(&mut reply), Received::Message(16));
+    assert_eq!(reply[..8], [0; 8]);
+    let reader = u32::from_le_bytes(reply[8..12].try_into().unwrap()) as u64;
+    let writer = u32::from_le_bytes(reply[12..16].try_into().unwrap()) as u64;
+
+    // Simulate loss of credit after admission. Reading the pipe commits
+    // once. Delivery of the saved byte must not require a second write.
+    let read = [abi::READ, reader, 0, 1].map(u64::to_le_bytes);
+    assert!(client.send(read.as_flattened()));
+    service.poll(&mut frame);
+    assert!(client.has_send_credit());
+    assert!(mappings::Link::socket_reply(0, &prior));
+    assert_eq!(request(service, 1, [abi::WRITE, writer, 0, 1], b"x").0, 1);
+    service.poll(&mut frame);
+    assert_eq!(request(service, 1, [abi::CLOSE, writer, 0, 0], &[]).0, 0);
+    assert_eq!(client.receive(&mut reply), Received::Message(8));
+    assert_eq!(reply[..8], prior);
+    service.poll(&mut frame);
+    assert_eq!(client.receive(&mut reply), Received::Message(9));
+    assert_eq!(reply[..8], 1i64.to_le_bytes());
+    assert_eq!(reply[8], b'x');
+    assert_eq!(request(service, 0, [abi::CLOSE, reader, 0, 0], &[]).0, 0);
+}
+
+// Keep sockets and TCP state between inputs. Cross the same bounded IPC pages
+// as a Linux process, then consume replies from the real kernel poll loop.
+#[test]
+fn socket_packets_and_ethernet_frames() {
+    let seed = std::env::var("SOCKET_FUZZ_SEED")
+        .map(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex fuzz seed"))
+        .unwrap_or(0xa911_c635_26b3_da1f);
+    assert_ne!(seed, 0);
+    let rounds = std::env::var("SOCKET_FUZZ_ROUNDS")
+        .map(|s| s.parse::<usize>().expect("fuzz round count"))
+        .unwrap_or(16_000);
+    assert!(rounds >= 256);
+    let mut random = Random(seed);
+    let buffers = sockets::SocketBuffers::new();
+    let mut service = sockets::Sockets::new(&buffers);
+    let mut output = [0; mappings::channel::FRAME_CAPACITY];
+    let mut input = [0; mappings::channel::FRAME_CAPACITY];
+    let mut packet = [0; abi::HEADER + abi::LIMIT];
+    let mut reply = [0; 8 + abi::LIMIT];
+    let mac = [2, 1, 2, 3, 4, 5];
+    for page in &mappings::SOCKET_CALL { page.file_table.store(0, Relaxed); }
+    stalled_reader_does_not_stop_other_callers(&mut service);
+    if events::PRIVATE_INET && net::STREAM_PEER.is_some() && !net::SHARED_LOOPBACK
+        && mappings::channel::local_stream::Lane::COUNT >= 3 {
+        use abi::*;
+        // A published listener and an outbound socket can coexist with a
+        // private listener even when there is only one upstream grant.
+        let open = [SOCKET, 2, 1, 0];
+        let web = request(&mut service, 0, open, &[]).0 as u64;
+        let mut addr = [0; 16];
+        addr[0] = 2;
+        addr[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+        assert_eq!(request(&mut service, 0, [BIND, web, 0, 16], &addr).0, 0);
+        assert_eq!(request(&mut service, 0, [LISTEN, web, 1, 0], &[]).0, 0);
+        let outbound = u64::try_from(request(&mut service, 0, open, &[]).0).unwrap();
+        let local = u64::try_from(request(&mut service, 0, open, &[]).0).unwrap();
+        assert_ne!(local, outbound);
+        assert_eq!(request(&mut service, 0, [SETSOCKOPT, local, 1, 2], &1u32.to_ne_bytes()).0, 0);
+        addr[2..4].fill(0);
+        addr[4..8].copy_from_slice(&net::LOOPBACK);
+        assert_eq!(request(&mut service, 0, [BIND, local, 0, 16], &addr).0, 0);
+        assert_eq!(request(&mut service, 0, [LISTEN, local, 1, 0], &[]).0, 0);
+        for fd in [local, outbound, web] {
+            assert_eq!(request(&mut service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        }
+    }
+    // One active endpoint should not wait one service poll per idle slot.
+    let caller = Endpoint {
+        outbound: Direction::SocketCall,
+        own: &mappings::SOCKET_CALL[0],
+        peer: &mappings::SOCKET_RETURN[0],
+    };
+    let ioctl = [abi::IOCTL, 1, u64::MAX, 0].into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+    // One sweep should answer all ready clients even when their slots
+    // straddle the end of the mailbox array.
+    let other = Endpoint {
+        outbound: Direction::SocketCall,
+        own: &mappings::SOCKET_CALL[1],
+        peer: &mappings::SOCKET_RETURN[1],
+    };
+    assert!(other.send(&ioctl));
+    assert!(caller.send(&ioctl));
+    service.poll(&mut output);
+    for client in [&caller, &other] {
+        assert_eq!(client.receive(&mut reply), Received::Message(8));
+        assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -25);
+    }
+    // Complete a local call in one visit. Leave the first reply unread
+    // while issuing a second call to exercise reply-lane backpressure.
+    assert!(caller.send(&ioctl));
+    service.poll(&mut output);
+    assert!(caller.unread());
+    assert!(caller.send(&ioctl));
+    service.poll(&mut output);
+    assert_eq!(caller.receive(&mut reply), Received::Message(8));
+    assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -25);
+    service.poll(&mut output);
+    assert_eq!(caller.receive(&mut reply), Received::Message(8));
+    assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -25);
+    spawn_can_redirect_a_stream_socket_to_standard_output();
+    mappings::SOCKET_CALL[2].file_table.store(2, Relaxed);
+    assert_eq!(request(&mut service, 0, [abi::IOCTL, 1, u64::MAX, 0], &[]).0, -25);
+    #[cfg(large_tmpfs)]
+    if mappings::channel::FILE_PAGES > 1 {
+        let path = b"/tmp/shared";
+        let open = |flags| [abi::OPENAT, (-100i64) as u64, 0o600, flags];
+        let rw = u64::try_from(request(&mut service, 0, open(0xc2), path).0).unwrap();
+        let ro = u64::try_from(request(&mut service, 0, open(0), path).0).unwrap();
+        let len = 8192;
+        assert_eq!(request(&mut service, 0, [abi::FTRUNCATE, rw, len, 0], &[]).0, 0);
+        let map = |fd| [abi::MAP_TMPFS, fd, len, 3];
+        assert_eq!(request(&mut service, 0, [abi::MAP_TMPFS, rw, len - 1, 3], &[]).0, -22);
+        assert_eq!(request(&mut service, 0, [abi::MAP_TMPFS, ro, len, abi::PRIVATE_SNAPSHOT], &[]), (0, vec![]));
+        assert_eq!(request(&mut service, 0, map(rw), &[]), (0, vec![]));
+        assert_eq!(request(&mut service, 0, [abi::MAP_TMPFS, ro, len, 1], &[]), (0, vec![]));
+        assert_eq!(request(&mut service, 0, map(ro), &[]).0, -13);
+        assert_eq!(request(&mut service, 0, open(0x202), path).0, -16);
+        assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], path).0, 0);
+        assert_eq!(request(&mut service, 0, map(ro), &[]).0, -13);
+        assert_eq!(request(&mut service, 0, map(rw), &[]), (0, vec![]));
+        for fd in [ro, rw] {
+            assert_eq!(request(&mut service, 0, [abi::MAP_TMPFS, fd, len, 1], &[]), (0, vec![]));
+            assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0);
+        }
+        assert_eq!(request(&mut service, 0, map(rw), &[]).0, -9);
+    }
+    let (rc, pair) = request(&mut service, 0, [abi::SOCKETPAIR, 1, 5 | abi::SOCK_NONBLOCK, 0], &[]);
+    assert_eq!(rc, 0);
+    let a = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let b = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    for count in [0, u32::MAX as u64] {
+        assert_eq!(request(&mut service, 0, [abi::EPOLL_PWAIT, a, count, 0], &[]).0, -22);
+    }
+    let poll = [abi::POLL, u64::MAX, u64::MAX, 0];
+    let records = [u64::MAX, 0x7fff_ffff, a | (4 << 32)].map(u64::to_le_bytes).concat();
+    assert_eq!(request(&mut service, 0, poll, &records[..23]).0, -22);
+    assert_eq!(request(&mut service, 0, poll, &records), (2, vec![0, 0, 32, 0, 4, 0]));
+    assert_eq!(request(&mut service, 0, [abi::SENDMSG, a, abi::SENDMSG_TRUNCATED, 1], b"x").0, -90);
+    // Rejected flags must neither enqueue data nor consume a queued packet.
+    assert_eq!(request(&mut service, 0, [abi::SENDMSG, a, abi::MSG_PEEK, 1], b"x").0, -95);
+    assert_eq!(request(&mut service, 0, [abi::WRITE, a, abi::MSG_MORE, 1], b"x").0, -38);
+    let flags = abi::MSG_MORE | abi::MSG_NOSIGNAL | abi::MSG_DONTWAIT;
+    assert_eq!(request(&mut service, 0, [abi::SENDMSG, a, flags, 1], b"y").0, 1);
+    assert_eq!(request(&mut service, 0, [abi::RECVMSG, b, abi::MSG_MORE, 1], &[]).0, -95);
+    assert_eq!(request(&mut service, 0, [abi::READ, b, abi::MSG_NOSIGNAL, 1], &[]).0, -38);
+    assert_eq!(request(&mut service, 0, [abi::READ, b, 0, 1], &[]), (1, b"y".to_vec()));
+    assert_eq!(request(&mut service, 0, [abi::WRITE, a, 0, 3], b"abc").0, 3);
+    assert_eq!(request(&mut service, 0, [abi::READ, b, 0, 2], &[]).1, b"ab");
+    assert_eq!(request(&mut service, 0, [abi::READ, b, 0, 2], &[]).0, -11);
+    assert_eq!(request(&mut service, 0, [abi::SETSOCKOPT, b, 1, 16], &1i32.to_le_bytes()).0, 0);
+    assert_eq!(request(&mut service, 0, [abi::GETSOCKOPT, b, 1, 3], &4u32.to_le_bytes()).1, 5i32.to_le_bytes());
+    assert_eq!(request(&mut service, 0, [abi::WRITE, a, 0, 1], b"x").0, 1);
+    let (count, received) = request(&mut service, 0, [abi::RECVMSG, b, 0, 1], &[]);
+    assert_eq!(count, 1);
+    assert_eq!(&received[..1], b"x");
+    assert_eq!(received[1..], [1u32, 65534, 65534].map(u32::to_le_bytes).concat());
+    let limit = [abi::PRLIMIT64, 0, 2, 1];
+    let unlimited = [0xff; 16];
+    assert_eq!(request(&mut service, 0, limit, &[]), (0, unlimited.to_vec()));
+    assert_eq!(request(&mut service, 0, limit, &unlimited).0, -38);
+    for threads in [1, 3, 17] {
+        let (rc, stat) = request(&mut service, 0, [abi::NEWFSTATAT, (-100i64) as u64, threads, 0], b"/proc/self/task/");
+        assert_eq!(rc, 0);
+        assert_eq!(u64::from_ne_bytes(stat[16..24].try_into().unwrap()), threads + 2);
+    }
+    let null = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0, 2], b"/dev/null").0;
+    assert!(null >= 0);
+    let last = crate::files::FILE_FD - 1;
+    assert_eq!(request(&mut service, 0, [abi::FCNTL, 2, 0, last], &[]).0, last as i64);
+    for target in [4, 5, 6, 10, last] {
+        assert_eq!(request(&mut service, 0, [abi::DUP2, null as u64, target, abi::SOCK_CLOEXEC], &[]).0, target as i64);
+        if target == last {
+            assert_eq!(request(&mut service, 0, [abi::FCNTL, 2, 0, last], &[]).0, -24);
+        }
+        assert_eq!(request(&mut service, 0, [abi::FCNTL, target, 1, 0], &[]).0, 1);
+        assert_eq!(request(&mut service, 0, [abi::WRITE, target, 0, 1], b"z").0, 1);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, target, 0, 0], &[]).0, 0);
+    }
+    assert_eq!(request(&mut service, 0, [abi::CLOSE, null as u64, 0, 0], &[]).0, 0);
+    // Queue a socket with credentials, then drop the sender's only copy.
+    let (rc, pair) = request(&mut service, 0, [abi::SOCKETPAIR, 1, 1, 0], &[]);
+    assert_eq!(rc, 0);
+    let passed = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let peer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    assert_eq!(request(&mut service, 0, [abi::SENDMSG, a, 0, 1], &[b"f".as_slice(), &(passed as u32).to_le_bytes()].concat()).0, 1);
+    assert_eq!(request(&mut service, 0, [abi::CLOSE, passed, 0, 0], &[]).0, 0);
+    let flags = (52 << 32) | abi::MSG_CMSG_CLOEXEC;
+    let (n, data) = request(&mut service, 0, [abi::RECVMSG, b, flags, 1], &[]);
+    assert_eq!(n, 1);
+    assert_eq!(&data[..1], b"f");
+    assert_eq!(&data[1..13], &received[1..]);
+    assert_eq!(&data[17..], &[1]);
+    let got = u32::from_le_bytes(data[13..17].try_into().unwrap()) as u64;
+    assert_eq!(request(&mut service, 0, [abi::FCNTL, got, 1, 0], &[]).0, 1);
+    assert_eq!(request(&mut service, 0, [abi::WRITE, got, 0, 1], b"r").0, 1);
+    assert_eq!(request(&mut service, 0, [abi::READ, peer, 0, 1], &[]).1, b"r");
+    for fd in [got, peer] { assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0); }
+    for target in [4, 5] {
+        assert_eq!(request(&mut service, 0, [abi::DUP2, a, target, 0], &[]).0, target as i64);
+        assert_eq!(request(&mut service, 0, [abi::WRITE, target, 0, 1], b"y").0, 1);
+        assert_eq!(request(&mut service, 0, [abi::READ, b, 0, 1], &[]).1, b"y");
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, target, 0, 0], &[]).0, 0);
+    }
+    for fd in [a,b] { assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0); }
+    for flags in [0, 0x100] {
+        let stat = |service: &mut sockets::Sockets<'_>, flags| request(service, 0, [abi::NEWFSTATAT, (-100i64) as u64, 0, flags], b"/tmp/");
+        let expected = stat(&mut service, flags);
+        assert_eq!(expected.0, 0);
+        assert_eq!(stat(&mut service, flags | 0x800), expected);
+    }
+    if mappings::channel::CONTAINER_PROCESS && !mappings::channel::PREFORK {
+        subprocess_exit_wakes_pipe_poll(&mut service, 0);
+        let open = |service: &mut sockets::Sockets<'_>, flags| {
+            u64::try_from(request(service, 0, [abi::OPENAT, (-100i64) as u64, 0, flags], b"/tmp").0).unwrap()
+        };
+        let inherited = open(&mut service, 0x10000);
+        let cloexec = open(&mut service, 0x10000 | 0x80000);
+        // The child sends requests on its exec mailbox using the inherited
+        // subprocess table. Exec and close must leave the parent intact.
+        let child = mappings::channel::exec_thread_mailbox(0);
+        let table = &mappings::SOCKET_CALL[child].file_table;
+        table.store(mappings::channel::SUBPROCESS_TABLE as u8, Relaxed);
+        let generation = &mappings::SOCKET_CALL[0].vfork_generation;
+        let listener = request(&mut service, 0, [abi::SOCKET, 2, 1, 6], &[]).0;
+        assert_eq!(listener, 3);
+        generation.store(65537, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(&mut service, child, [abi::FCNTL, 3, 2, 1], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::FCNTL, 3, 1, 0], &[]).0, 0);
+        let (ret, ends) = request(&mut service, child, [abi::PIPE2, 0, 0, 0], &[]);
+        assert_eq!(ret, 0);
+        let writer = u32::from_le_bytes(ends[4..].try_into().unwrap()) as u64;
+        let target = crate::events::FD_LIMIT - 1;
+        assert_eq!(request(&mut service, child, [abi::DUP2, writer, target, abi::SOCK_CLOEXEC], &[]).0, target as i64);
+        assert_eq!(request(&mut service, child, [abi::FCNTL, target, 1, 0], &[]).0, 1);
+        assert_eq!(request(&mut service, child, [abi::CLOSE, target, 0, 0], &[]).0, 0);
+        for flags in [abi::SOCK_CLOEXEC, 0, abi::SOCK_CLOEXEC] {
+            assert_eq!(request(&mut service, child, [abi::DUP2, writer, 1, flags], &[]).0, 1);
+            assert_eq!(request(&mut service, child, [abi::FCNTL, 1, 1, 0], &[]).0, i64::from(flags != 0));
+        }
+        assert_eq!(request(&mut service, child, [abi::DUP2, writer, 1, 1], &[]).0, -22);
+        assert_eq!(request(&mut service, child, [abi::DUP2, u64::MAX, 1, 0], &[]).0, -9);
+        assert_eq!(request(&mut service, child, [abi::FCNTL, 1, 1, 0], &[]).0, 1);
+        for flag in [0, 1] {
+            assert_eq!(request(&mut service, child, [abi::FCNTL, 1, 2, flag], &[]).0, 0);
+            assert_eq!(request(&mut service, child, [abi::FCNTL, 1, 1, 0], &[]).0, flag as i64);
+        }
+        generation.store(65537 | mappings::channel::EXEC_GENERATION, std::sync::atomic::Ordering::Release);
+        for fd in [1, 3] {
+            assert_eq!(request(&mut service, child, [abi::FCNTL, fd, 1, 0], &[]).0, -9);
+            assert_eq!(request(&mut service, 0, [abi::FCNTL, fd, 1, 0], &[]).0, 0);
+        }
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, 3, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, child, [abi::CLOSE, cloexec, 0, 0], &[]).0, -9);
+        // A shell may replace itself again after opening new descriptors.
+        // Repeated execs close only the marked child descriptor, without
+        // re-inheriting the parent's table or dropping the pipe writer.
+        for _ in 0..2 {
+            assert_eq!(request(&mut service, child, [abi::DUP2, writer, 1, abi::SOCK_CLOEXEC], &[]).0, 1);
+            mappings::SOCKET_CALL[child].fork_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+            assert_eq!(request(&mut service, child, [abi::FCNTL, 1, 1, 0], &[]).0, -9);
+            assert_eq!(request(&mut service, 0, [abi::FCNTL, 1, 1, 0], &[]).0, 0);
+        }
+        assert_eq!(request(&mut service, child, [abi::CLOSE, inherited, 0, 0], &[]).0, 0);
+        generation.store(0, std::sync::atomic::Ordering::Release);
+        table.store(child as u8, Relaxed);
+        assert_eq!(request(&mut service, 0, [abi::FCNTL, cloexec, 1, 0], &[]).0, 1);
+        mappings::SOCKET_CALL[0].fork_generation.fetch_add(1, Relaxed);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, cloexec, 0, 0], &[]).0, -9);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, inherited, 0, 0], &[]).0, 0);
+    }
+    if mappings::channel::PEER_FORK {
+        let slot = mappings::channel::worker_mailbox(0);
+        let page = &mappings::SOCKET_CALL[slot];
+        let (result, ends) = request(&mut service, 0, [abi::PIPE2, 0, 0, 0], &[]);
+        assert_eq!(result, 0);
+        let reader = u32::from_le_bytes(ends[..4].try_into().unwrap()) as u64;
+        let writer = u32::from_le_bytes(ends[4..].try_into().unwrap()) as u64;
+        page.file_table.store(mappings::channel::worker_table(0) as u8, Relaxed);
+        page.fork_parent_table.store(0, Relaxed);
+        page.fork_generation.store(42, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, writer, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, slot, [abi::WRITE, writer, 0, 1], b"x").0, 1);
+        assert_eq!(request(&mut service, 0, [abi::READ, reader, 0, 1], &[]), (1, b"x".to_vec()));
+        page.fork_generation.store(0, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, reader, 0, 0], &[]).0, 0);
+    }
+    if let Some(root) = option_env!("CONTAINER_TMPFS_PATH") {
+        let directory = [root.as_bytes(), b"/"].concat();
+        let missing = [root.as_bytes(), b"/missing"].concat();
+        let cwd = (-100i64) as u64;
+        assert_eq!(request(&mut service, 0, [abi::FACCESSAT2, cwd, 0, 0], &directory).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::FACCESSAT2, cwd, 0, 0], &missing).0, -2);
+        assert_eq!(request(&mut service, 0, [abi::CHDIR, 0, 0, 0], root.as_bytes()).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::MKDIR, 0, 0o750, 0], b"./logs/").0, 0);
+        assert_eq!(request(&mut service, 0, [abi::MKDIR, 0, 0o750, 0], b"./logs").0, -17);
+        // Keep data files open while syncing their parent directory.
+        let held = [(); 4].map(|_| {
+            u64::try_from(request(&mut service, 0, [abi::OPENAT, cwd, 0o600, 0o20200002], b"/tmp").0).unwrap()
+        });
+        let directory_fd = request(&mut service, 0, [abi::OPENAT, cwd, 0, 0], b".").0;
+        assert!(directory_fd >= 0, "opening current tmpfs directory returned {directory_fd}");
+        assert_eq!(request(&mut service, 0, [abi::FSYNC, directory_fd as u64, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, directory_fd as u64, 0, 0], &[]).0, 0);
+        for fd in held { assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0); }
+        let fd = request(&mut service, 0, [abi::OPENAT, cwd, 0o640, 0xc2], b"./probe").0;
+        assert!(fd >= 0, "relative create in tmpfs returned {fd}");
+        let via_parent = b"logs/../probe";
+        assert_eq!(request(&mut service, 0, [abi::FACCESSAT2, cwd, 0, 0], via_parent).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::SCRIPT_HEADER, 0, 0, 0], via_parent).0, -13);
+        let open = [abi::OPENAT, cwd, 0, 0];
+        let alias = request(&mut service, 0, open, via_parent).0;
+        assert!(alias >= 0);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, alias as u64, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, open, b"missing/../probe").0, -2);
+        assert_eq!(request(&mut service, 0, open, b"probe/../probe").0, -20);
+        assert_eq!(request(&mut service, 0, open, b"/tmp/../www").0, -2);
+        assert_eq!(request(&mut service, 0, [abi::CHMOD, 0, 0o644, 0], b"probe").0, 0);
+        let (status, stat) = request(&mut service, 0, [abi::NEWFSTATAT, fd as u64, 0, 0x1000], &[]);
+        assert_eq!(status, 0);
+        assert_eq!(u32::from_le_bytes(stat[24..28].try_into().unwrap()) & 0o777, 0o644);
+        let block = [0x5a; abi::LIMIT];
+        assert_eq!(request(&mut service, 0, [abi::WRITE, fd as u64, abi::ASK_FILE_CONTINUATION,
+            block.len() as u64], &block).0, abi::FULL_FILE_CHUNK);
+        assert_eq!(request(&mut service, 0, [abi::WRITE, fd as u64, abi::CONTINUE_FILE_IO, 3], b"end").0, 3);
+        assert_eq!(request(&mut service, 0, [abi::LSEEK, fd as u64, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::READ, fd as u64, abi::ASK_FILE_CONTINUATION,
+            block.len() as u64], &[]), (abi::FULL_FILE_CHUNK, block.to_vec()));
+        assert_eq!(request(&mut service, 0, [abi::READ, fd as u64, abi::CONTINUE_FILE_IO, 3], &[]),
+            (3, b"end".to_vec()));
+        assert_eq!(request(&mut service, 0, [abi::READ, u64::MAX, abi::CONTINUE_FILE_IO, 1], &[]).0, -9);
+        if mappings::channel::BANK_WORKERS == 0 {
+            let mut copies = Vec::new();
+            loop {
+                let copy = request(&mut service, 0, [abi::DUP, fd as u64, 0, 0], &[]).0;
+                if copy == -24 { break; }
+                let copy = u64::try_from(copy).unwrap();
+                assert!(copy < mappings::channel::PACKAGE_FD || files::HIGH_FILE_FDS.contains(&copy));
+                assert!(!copies.contains(&copy));
+                copies.push(copy);
+            }
+            assert!(copies.contains(&files::HIGH_FILE_FDS.start));
+            let released = copies.pop().unwrap();
+            assert_eq!(request(&mut service, 0, [abi::CLOSE, released, 0, 0], &[]).0, 0);
+            let reopened = request(&mut service, 0, [abi::OPENAT, cwd, 0, 0], b"./probe").0;
+            assert_eq!(reopened, released as i64);
+            copies.push(released);
+            for copy in copies { assert_eq!(request(&mut service, 0, [abi::CLOSE, copy, 0, 0], &[]).0, 0); }
+        }
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::RENAME, 0, 0, 0], b"./probe\0./logs/probe\0").0, 0);
+        assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], b"logs/probe").0, 0);
+        for unlink in [[abi::UNLINK, 0, 0, 0], [abi::UNLINKAT, cwd, 0, 0]] {
+            let fd = request(&mut service, 0, [abi::OPENAT, cwd, 0o600, 0xc2], b"probe").0;
+            assert!(fd >= 0);
+            assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
+            assert_eq!(request(&mut service, 0, unlink, b"missing/../probe").0, -2);
+            assert_eq!(request(&mut service, 0, unlink, via_parent).0, 0);
+            assert_eq!(request(&mut service, 0, open, b"probe").0, -2);
+        }
+        assert_eq!(request(&mut service, 0, [abi::CHDIR, 0, 0, 0], b"/").0, 0);
+    }
+    if env!("LINUX_EXECUTABLE") != "dropbearmulti" {
+        let fd = request(&mut service, 2, [abi::SOCKET, 2, 1, 6], &[]).0;
+        assert!(fd >= 0);
+        let mut address = [0; 16];
+        address[..2].copy_from_slice(&2u16.to_le_bytes());
+        address[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        assert_eq!(request(&mut service, 2, [abi::CONNECT, fd as u64, 0, 16], &address).0, -111);
+        assert_eq!(request(&mut service, 2, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
+        let server = request(&mut service, 0, [abi::SOCKET, 2, 1, 6], &[]).0;
+        assert!(server >= 0);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, server as u64, 0, 0], &[]).0, 0);
+    }
+    if mappings::channel::CONTAINER_PROCESS {
+        let fd = u64::try_from(request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0o600, 0o20200002 | 0x80000], b"/tmp/").0).unwrap();
+        let copy = u64::try_from(request(&mut service, 0, [abi::DUP, fd, 0, 0], &[]).0).unwrap();
+        assert_ne!(fd, copy);
+        assert_eq!(request(&mut service, 0, [abi::FCNTL, copy, 1, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::WRITE, fd, 0, 3], b"abc").0, 3);
+        assert_eq!(request(&mut service, 0, [abi::LSEEK, copy, 0, 1], &[]).0, 3);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, fd, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::LSEEK, copy, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::READ, copy, 0, 3], &[]), (3, b"abc".to_vec()));
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, copy, 0, 0], &[]).0, 0);
+        let exec = mappings::channel::exec_thread_mailbox(0);
+        mappings::SOCKET_CALL[exec].file_table.store(exec as u8, Relaxed);
+        let socket = [abi::SOCKET, 2, 1, 6];
+        let fd = request(&mut service, exec, socket, &[]).0;
+        assert!(fd >= 0);
+        // This process exits with its socket open. Its successor gets a fresh table.
+        mappings::SOCKET_CALL[exec].exited_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(request(&mut service, exec, socket, &[]).0, fd);
+        assert_eq!(request(&mut service, exec, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
+    }
+    if events::PRIVATE_INET { loopback_upload(&mut service); }
+    if net::LOOPBACK_SERVER {
+        use abi::*;
+        let private = private_loopback_listeners(&mut service);
+        let fd = request(&mut service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
+        let mut address = [0; 16];
+        address[..2].copy_from_slice(&2u16.to_ne_bytes());
+        address[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+        address[4..8].copy_from_slice(&net::ADDRESS);
+        assert_eq!(request(&mut service, 0, [BIND, fd, 0, 16], &address).0, -99);
+        address[4..8].copy_from_slice(&net::LOOPBACK);
+        assert_eq!(request(&mut service, 0, [BIND, fd, 0, 16], &address).0, 0);
+        assert_eq!(request(&mut service, 0, [GETSOCKNAME, fd, 0, 0], &[]), (0, address.to_vec()));
+        if mappings::channel::LOOPBACK_SERVICE { loopback_with_upstreams(&mut service, fd); }
+        for local in private { assert_eq!(request(&mut service, 0, [CLOSE, local, 0, 0], &[]).0, 0); }
+        assert_eq!(request(&mut service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    } else if let Some(ip) = net::STREAM_PEER { granted_byte_stream(&mut service, ip); }
+    if mappings::channel::CONTAINER_PROCESS && !mappings::channel::SQL_RECOVERY_TEST {
+        save_stdin_for_here_document(&mut service);
+        scan_directory_by_descriptor(&mut service);
+        if option_env!("CONTAINER_TMPFS_PATH").is_some() {
+            recursive_directory_cleanup(&mut service);
+        }
+    }
+    temporary_link_lifecycle(&mut service);
+    list_open_descriptors(&mut service);
+    reopen_inherited_pipe(&mut service);
+    blocking_pipe_read_waits_for_data(&mut service);
+    if mappings::channel::PREFORK && mappings::channel::BANK_WORKERS >= 3 {
+        response_file_under_directory_fd(&mut service);
+        daemon_parent_exit_releases_its_pipe_writer(&mut service);
+        service = sockets::Sockets::new(&buffers);
+        daemon_can_redirect_its_standard_streams(&mut service);
+    }
+    if mappings::channel::BANK_WORKERS >= 3 {
+        service = sockets::Sockets::new(&buffers);
+        worker_processes_share_inherited_pipe(&mut service);
+    }
+    if mappings::channel::CONTAINER_PROCESS {
+        let mut address = vec![1, 0];
+        let root = option_env!("CONTAINER_RUNTIME_DIR").unwrap_or("/tmp");
+        if option_env!("CONTAINER_RUNTIME_DIR").is_some() {
+            let pid_path = format!("{root}/daemon.pid");
+            let pid_fd = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0o600, 0x42], pid_path.as_bytes()).0;
+            assert!(pid_fd >= 0);
+            assert_eq!(request(&mut service, 0, [abi::WRITE, pid_fd as u64, 0, 2], b"42").0, 2);
+            assert_eq!(request(&mut service, 0, [abi::CLOSE, pid_fd as u64, 0, 0], &[]).0, 0);
+            assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], pid_path.as_bytes()).0, 0);
+        }
+        let path = format!("{root}/daemon.sock");
+        address.extend_from_slice(path.as_bytes());
+        address.push(0);
+        let server = request(&mut service, 0, [abi::SOCKET, 1, 1, 0], &[]).0;
+        assert!(server >= 0, "unix server socket: {server}");
+        let server = server as u64;
+        assert_eq!(request(&mut service, 0, [abi::BIND, server, 0, address.len() as u64], &address).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::LISTEN, server, 1, 0], &[]).0, 0);
+        let client = request(&mut service, 2, [abi::SOCKET, 1, 1, 0], &[]).0 as u64;
+        assert_eq!(request(&mut service, 2, [abi::CONNECT, client, 0, address.len() as u64], &address).0, 0);
+        let accepted = request(&mut service, 0, [abi::ACCEPT, server, 0, 0], &[]).0 as u64;
+        assert_eq!(request(&mut service, 2, [abi::WRITE, client, 0, 3], b"sql").0, 3);
+        assert_eq!(request(&mut service, 0, [abi::READ, accepted, 0, 3], &[]), (3, b"sql".to_vec()));
+        for (slot, fd) in [(0, server), (0, accepted), (2, client)] {
+            assert_eq!(request(&mut service, slot, [abi::CLOSE, fd, 0, 0], &[]).0, 0);
+        }
+        assert_eq!(request(&mut service, 0, [abi::UNLINK, 0, 0, 0], path.as_bytes()).0, 0);
+    }
+    if mappings::channel::PREFORK {
+        for (call, errno) in [
+            ([abi::DUP2, 3, 3, abi::DUP_DISTINCT], -22),
+            ([abi::DUP2, 3, 2, abi::DUP_DISTINCT | 1], -22),
+            ([abi::EPOLL_CREATE1, 0, 0, 1], -22),
+            ([abi::ACCEPT, 0, 0, 1], -22),
+            ([abi::EPOLL_CTL, 0, 4, 0], -22),
+            ([abi::SETSOCKOPT, 0, 1, 2], -92),
+            ([abi::FACCESSAT2, 0, 0, 8], -22),
+            ([abi::FACCESSAT2, 0, 1, 0], -38),
+        ] {
+            assert_eq!(request(&mut service, 0, call, &[]).0, errno);
+        }
+        assert_eq!(request(&mut service, 0, [abi::FALLOCATE, 0, 0, 10], &1u32.to_le_bytes()).0, -95);
+        console_duplicates_belong_to_each_process(&mut service);
+        pipe_can_replace_closed_stderr(&mut service);
+        local_listener_round_trip(&mut service);
+        subprocess_exit_wakes_pipe_poll(&mut service, 0);
+        subprocess_exit_wakes_pipe_poll(&mut service, THREAD_SLOTS - 1);
+    }
+    if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
+        mappings::SOCKET_CALL[THREAD_SLOTS - 1].file_table.store((THREAD_SLOTS - 1) as u8, Relaxed);
+    }
+    let dir = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0, 0x90000], b"/www").0;
+    assert_eq!(dir as u64, files::FILE_FD);
+    assert_eq!(request(&mut service, 0, [abi::FCNTL, dir as u64, 3, 0], &[]).0, 0x18000);
+    assert_eq!(request(&mut service, 0, [abi::CLOSE, dir as u64, 0, 0], &[]).0, 0);
+    let fd = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0, 0], b"/www/hello.txt").0;
+    assert_eq!(fd as u64, files::FILE_FD);
+    // A separately provisioned caller cannot close the primary process's descriptor.
+    assert_eq!(request(&mut service, 2, [abi::CLOSE, fd as u64, 0, 0], &[]).0, -9);
+    // Slot one belongs to another thread of the same Linux VM.
+    assert_eq!(request(&mut service, 1, [abi::READ, fd as u64, 0, 1], &[]), (1, b"H".to_vec()));
+    if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
+        // Bash owns the last mailbox and its own descriptor table.
+        let shell = THREAD_SLOTS - 1;
+        assert_eq!(request(&mut service, shell, [abi::CLOSE, fd as u64, 0, 0], &[]).0, -9);
+        assert_eq!(request(&mut service, shell, [abi::OPENAT, (-100i64) as u64, 0, 0], b"/www/hello.txt").0, -9);
+        assert_eq!(request(&mut service, shell, [abi::READ, fd as u64, 0, 1], &[]).0, -9);
+    }
+    assert_eq!(request(&mut service, 0, [abi::READ, fd as u64, 0, 1], &[]), (1, b"e".to_vec()));
+    assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
+    #[allow(dead_code)]
+    mod package { include!(env!("WORKLOAD_FILES")); }
+    if let Some(&(path, data)) = package::FILES.first() {
+        let fd = request(&mut service, 0, [abi::OPENAT, (-100i64) as u64, 0, 0], path.as_bytes()).0;
+        assert_eq!(fd as u64, mappings::channel::PACKAGE_FD);
+        assert_eq!(request(&mut service, 0, [abi::FCNTL, fd as u64, 4, 0], &[]).0, 0);
+        let stat = [abi::NEWFSTATAT, fd as u64, 0, 0x1000];
+        let (ret, record) = request(&mut service, 1, stat, &[]);
+        assert_eq!((ret, record.len()), (0, abi::STAT_BYTES));
+        assert_eq!(abi::word(&record, 6), Some(data.len() as u64));
+        assert_eq!(request(&mut service, 1, stat, b"x").0, -22);
+        if mappings::channel::CONTAINER_PROCESS {
+            let saved = request(&mut service, 0, [abi::FCNTL, 0, 0, 10], &[]).0;
+            assert!(saved >= 10);
+            assert_eq!(request(&mut service, 0, [abi::DUP2, fd as u64, 0, 0], &[]).0, 0);
+            let stdin_stat = [abi::NEWFSTATAT, 0, 0, 0x1000];
+            assert_eq!(request(&mut service, 0, stdin_stat, &[]), (0, record));
+            assert_eq!(request(&mut service, 0, [abi::DUP2, saved as u64, 0, 0], &[]).0, 0);
+            assert_eq!(request(&mut service, 0, [abi::CLOSE, saved as u64, 0, 0], &[]).0, 0);
+        }
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, fd as u64, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 1, stat, &[]).0, -9);
+    }
+    seed_stream(&mut service, &mac);
+    let calls = [
+        abi::SOCKET,
+        abi::BIND,
+        abi::LISTEN,
+        abi::ACCEPT,
+        abi::CONNECT,
+        abi::SELECT,
+        abi::POLL,
+        abi::EPOLL_CREATE1,
+        abi::EVENTFD2,
+        abi::PIPE2,
+        abi::EPOLL_CTL,
+        abi::EPOLL_PWAIT,
+        abi::READ,
+        abi::WRITE,
+        abi::SHUTDOWN,
+        abi::GETSOCKOPT,
+        abi::CLOSE,
+        abi::FCNTL,
+        abi::GETPEERNAME,
+        abi::GETSOCKNAME,
+        abi::DUP,
+        abi::SETSOCKOPT,
+    ];
+    let mut replies = 0;
+    for round in 0..rounds {
+        // All four callers may legitimately block indefinitely. Start a fresh
+        // stateful trace periodically so the rest of the corpus still executes.
+        if round != 0 && round % 1024 == 0 {
+            for slot in 0..THREAD_SLOTS {
+                let kernel = mappings::Link::socket_endpoint(slot);
+                let client = Endpoint {
+                    outbound: Direction::SocketCall,
+                    own: kernel.peer,
+                    peer: kernel.own,
+                };
+                kernel.receive(&mut packet);
+                client.receive(&mut reply);
+                client.socket_control().monotonic_ms.store(0, Relaxed);
+            }
+            service = sockets::Sockets::new(&buffers);
+            seed_stream(&mut service, &mac);
+        }
+        let slot = round % THREAD_SLOTS;
+        let endpoint = Endpoint {
+            outbound: Direction::SocketCall,
+            own: &mappings::SOCKET_CALL[slot],
+            peer: &mappings::SOCKET_RETURN[slot],
+        };
+        endpoint.socket_control().monotonic_ms.store(round as u64, Relaxed);
+        if let Received::Message(n) = endpoint.receive(&mut reply) {
+            assert!((8..=reply.len()).contains(&n));
+            replies += 1;
+        }
+        let nr = if round % 19 == 0 {
+            random.next()
+        } else {
+            calls[random.next() as usize % calls.len()]
+        };
+        // Keep real stream handles common, alongside event descriptors,
+        // arbitrary select bitsets and out-of-range descriptor numbers.
+        let fd = if round % 3 == 0 {
+            random.field()
+        } else {
+            random.next() % 10
+        };
+        let mut args = [nr, fd, random.field(), random.field()];
+        let mut n = random.next() as usize % (abi::LIMIT + 1);
+        for byte in &mut packet[abi::HEADER..abi::HEADER + n] {
+            *byte = random.next() as u8;
+        }
+        match round % 64 {
+            0 => {
+                args = [abi::SOCKET, 2, 0x801, 6];
+                n = 0;
+            }
+            1 => {
+                args = [abi::BIND, 3, 0, 16];
+                n = 16;
+                packet[abi::HEADER..abi::HEADER + 16].fill(0);
+                let [high, low] = sockets::LISTEN_PORT.to_be_bytes();
+                packet[abi::HEADER..abi::HEADER + 4].copy_from_slice(&[2, 0, high, low]);
+            }
+            2 => {
+                args = [abi::LISTEN, 3, 1, 0];
+                n = 0;
+            }
+            3 => {
+                args = [abi::ACCEPT, 3, 0x800, 0];
+                n = 0;
+            }
+            _ => (),
+        }
+        for (field, value) in packet.chunks_exact_mut(8).zip(args) {
+            field.copy_from_slice(&value.to_le_bytes());
+        }
+        endpoint.send(&packet[..abi::HEADER + n]);
+        let len = random.next() as usize % (input.len() + 1);
+        for byte in &mut input[..len] {
+            *byte = random.next() as u8;
+        }
+        if len >= 54 && round % 2 == 0 {
+            input[..6].copy_from_slice(&mac);
+            input[12..15].copy_from_slice(&[8, 0, 0x45]);
+            input[16..18].copy_from_slice(&((len - 14) as u16).to_be_bytes());
+            input[20..22].fill(0);
+            input[23] = 6;
+            input[30..34].copy_from_slice(&net::ADDRESS);
+            input[36..38].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+            input[46] = 0x50;
+            if round % 4 == 0 {
+                input[47] = 2;
+            }
+            checksums(&mut input[..len]);
+        }
+        if let Some(n) = service.receive(&input[..len], &mac, &mut output) {
+            assert!(n <= output.len());
+        }
+        for _ in 0..4 {
+            if let Some(n) = service.poll(&mut output) {
+                assert!(n <= output.len());
+            }
+        }
+    }
+    assert!(replies > rounds / 16, "only {replies} completed replies");
+}
+
+fn spawn_can_redirect_a_stream_socket_to_standard_output() {
+    let buffers = sockets::SocketBuffers::new();
+    let mut service = sockets::Sockets::new(&buffers);
+    let (rc, pair) = request(&mut service, 0, [abi::SOCKETPAIR, 1, 1, 0], &[]);
+    assert_eq!(rc, 0);
+    let source = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let peer = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    if events::PRIVATE_INET {
+        // A launcher can inherit a listener in the slot needed for its control socket.
+        let listener = request(&mut service, 0, [abi::SOCKET, 2, 1, 0], &[]).0 as u64;
+        assert_eq!(listener, 3);
+        let mut addr = [0; 16];
+        addr[0] = 2;
+        addr[4..8].copy_from_slice(&net::LOOPBACK);
+        assert_eq!(request(&mut service, 0, [abi::BIND, listener, 0, 16], &addr).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::LISTEN, listener, 1, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::DUP2, source, listener, 0], &[]).0, 3);
+        assert_eq!(request(&mut service, 0, [abi::WRITE, listener, 0, 1], b"x").0, 1);
+        assert_eq!(request(&mut service, 0, [abi::READ, peer, 0, 1], &[]).1, b"x");
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, listener, 0, 0], &[]).0, 0);
+        let socket = request(&mut service, 0, [abi::SOCKET, 2, 1, 0], &[]).0 as u64;
+        assert_eq!(socket, 3);
+        let writable = [abi::SELECT, 0, 1 << socket, 0];
+        assert_eq!(request(&mut service, 0, writable, &[]).0, 0);
+        assert_eq!(request(&mut service, 0, [abi::CLOSE, socket, 0, 0], &[]).0, 0);
+        assert_eq!(request(&mut service, 0, writable, &[]).0, -9);
+    }
+    assert_eq!(request(&mut service, 0, [abi::DUP2, source, 1, 0], &[]).0, 1);
+    assert_eq!(request(&mut service, 0, [abi::CLOSE, source, 0, 0], &[]).0, 0);
+    assert_eq!(request(&mut service, 0, [abi::WRITE, 1, 0, 2], b"ok").0, 2);
+    assert_eq!(request(&mut service, 0, [abi::READ, peer, 0, 2], &[]).1, b"ok");
+    assert_eq!(request(&mut service, 0, [abi::CLOSE, 1, 0, 0], &[]).0, 0);
+    assert_eq!(request(&mut service, 0, [abi::FCNTL, 1, 1, 0], &[]).0, -9);
+    assert_eq!(request(&mut service, 0, [abi::READ, peer, 0, 1], &[]).0, 0);
+}
+
+fn temporary_link_lifecycle(service: &mut sockets::Sockets) {
+    use abi::*;
+    let cwd = (-100i64) as u64;
+    let mut call = |args, path: &[u8]| request(service, 0, args, path);
+    let link = b"/tmp/link";
+    let pair = b"target\0/tmp/link\0";
+    assert_eq!(call([SYMLINK, 0, 0, 0], pair).0, 0);
+    assert_eq!(call([SYMLINK, 0, 0, 0], pair).0, -17);
+    assert_eq!(call([READLINK, 0, 0, 3], link), (3, b"tar".to_vec()));
+    let (rc, stat) = call([NEWFSTATAT, cwd, 0, 0x100], link);
+    assert_eq!(rc, 0);
+    assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()), 0o120777);
+    assert_eq!(call([NEWFSTATAT, cwd, 0, 0], link).0, -2);
+    assert_eq!(call([OPENAT, cwd, 0, 0x20000], link).0, -40);
+    let fd = call([OPENAT, cwd, 0o600, 0x42], b"/tmp/target").0;
+    assert!(fd >= 0);
+    assert_eq!(call([CLOSE, fd as u64, 0, 0], b"").0, 0);
+    assert_eq!(call([NEWFSTATAT, cwd, 0, 0], link).0, 0);
+    assert_eq!(call([UNLINKAT, cwd, 0, 0], link).0, 0);
+    assert_eq!(call([READLINK, 0, 0, 64], link).0, -2);
+    assert_eq!(call([NEWFSTATAT, cwd, 0, 0], b"/tmp/target").0, 0);
+    assert_eq!(call([UNLINKAT, cwd, 0, 0], b"/tmp/target").0, 0);
+    assert_eq!(call([SYMLINK, 0, 0, 0], b"/outside\0/tmp/link\0").0, 0);
+    assert_eq!(call([READLINK, 0, 0, 256], link), (8, b"/outside".to_vec()));
+    assert_eq!(call([OPENAT, cwd, 0, 0], link).0, -2);
+    assert_eq!(call([UNLINKAT, cwd, 0, 0], link).0, 0);
+    assert_eq!(call([SYMLINK, 0, 0, 0], b"link\0/tmp/link\0").0, 0);
+    assert_eq!(call([OPENAT, cwd, 0, 0], link).0, -40);
+    assert_eq!(call([UNLINKAT, cwd, 0, 0], link).0, 0);
+}
+
+fn remote_stream(grant: usize, lane: usize) -> mappings::channel::local_stream::Stream<'static> {
+    let [local, remote] = &mappings::STREAMS[grant];
+    use mappings::channel::local_stream::{Lane, Stream};
+    Stream::on(remote, local, Lane::all()[lane])
+}

@@ -1,0 +1,89 @@
+#![no_std]
+// SPDX-License-Identifier: GPL-2.0-only
+#![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+#[cfg(role = "app")]
+#[path = "../demo_guests/udp_ping.rs"]
+mod udp_ping;
+#[cfg(role = "kernel")]
+#[path = "../services/network_and_file_service/open_descriptions.rs"]
+mod descriptors;
+#[cfg(role = "kernel")]
+#[path = "../services/network_and_file_service/open_files.rs"]
+mod files;
+#[cfg(role = "kernel")]
+#[path = "../services/network_and_file_service/event_loop_descriptors.rs"]
+mod events;
+#[cfg(role = "kernel")]
+#[path = "../services/network_and_file_service/sockets.rs"]
+mod sockets;
+#[cfg(role = "kernel")]
+#[path = "../services/network_and_file_service/ssh_shell_channel.rs"]
+mod shell_io;
+#[cfg(role = "kernel")]
+#[path = "../services/network_and_file_service/tcp.rs"]
+mod tcp;
+#[cfg(role = "web")]
+#[path = "../demo_guests/http_service.rs"]
+mod http_service;
+
+#[cfg(role = "driver")]
+#[path = "../drivers/i350_nic/dma_descriptors.rs"]
+mod dma;
+#[cfg(role = "kernel")]
+#[path = "../services/network_and_file_service/network_and_file_service.rs"]
+mod network_and_file_service;
+#[path = "../ipc/shared_memory_mappings.rs"]
+mod mappings;
+#[cfg(role = "manager")]
+#[path = "../resource_manager/resource_manager.rs"]
+mod resource_manager;
+#[cfg(role = "kernel")]
+#[path = "../services/network_and_file_service/ethernet_ipv4_udp.rs"]
+mod net;
+#[cfg(role = "kernel")]
+#[path = "../services/network_and_file_service/ipv4_route_config.rs"]
+mod route;
+#[cfg(role = "driver")]
+#[path = "../drivers/i350_nic/driver.rs"]
+mod i350_driver;
+
+#[link_section = ".entry"]
+#[no_mangle]
+extern "C" fn guest_start() -> ! {
+    #[cfg(role = "manager")]
+    { resource_manager::run() }
+    #[cfg(role = "web")]
+    {
+        http_service::run()
+    }
+    #[cfg(role = "kernel")]
+    {
+        network_and_file_service::run()
+    }
+    #[cfg(role = "driver")]
+    {
+        i350_driver::run()
+    }
+    #[cfg(role = "app")]
+    {
+        udp_ping::run()
+    }
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    die(false)
+}
+
+fn die(test_halt: bool) -> ! {
+    #[cfg(all(role = "app", app_fault_test))]
+    if test_halt {
+        // SAFETY: CPL3 HLT triggers the test exit. UD2 prevents a fallthrough.
+        unsafe { core::arch::asm!("hlt", "ud2", options(noreturn, nostack)) }
+    }
+    let _ = test_halt;
+    // SAFETY: UD2 touches no memory. A guest panic raises #UD; the exception exit retires only this vCPU.
+    unsafe { core::arch::asm!("ud2", options(noreturn, nostack)) }
+}

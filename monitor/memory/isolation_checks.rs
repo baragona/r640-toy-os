@@ -6,7 +6,9 @@ use super::*;
 impl Ept {
     pub(crate) fn check_isolation(&self, ram: &Ram, role: Role) {
         if role == Role::Kernel {
-            assert_eq!(self.permissions(SOCKET_TABLE), READ);
+            // The service's socket page table lives in its private low RAM.
+            let leaf = self.ram[SOCKET_TABLE / STACK_TOP].0[SOCKET_TABLE % STACK_TOP / PAGE].get();
+            assert_eq!(leaf.bits(), ram.physical(SOCKET_TABLE).unwrap() | WB | READ);
             assert_eq!(ram.table_word(guest_pte_address(SOCKET_TABLE)), SOCKET_TABLE as u64 | 0x63);
         }
         let storage = self.storage;

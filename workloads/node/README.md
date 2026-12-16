@@ -27,7 +27,7 @@ the served file, a missing file, and two overlapping HTTP connections.
 
 ```sh
 curl -i http://192.168.1.253:8080/hello.txt
-python3 workloads/python/check-files.py 192.168.1.253 --overlap --node-version v22.23.5
+python3 workloads/python/check_files.py 192.168.1.253 --overlap --node-version v22.23.5
 ```
 
 The kernel sibling owns the bounded epoll, notification pipe and eventfd
@@ -40,7 +40,7 @@ and native addons require separate compatibility work.
 The [OCI image](../container_images/oci.md) supplies the executable, script, sample file, arguments and environment. The deployment opts into JIT memory with `LINUX_MODE=jit`.
 
 For a quick payload test on the arm64 development VM, run
-`sudo workloads/node/check-qemu.sh "$stage/payload/image-init"`. It starts QEMU user
+`sudo workloads/node/check_qemu.sh "$stage/payload/image-init"`. It starts QEMU user
 mode as UID 65534 in a temporary filesystem and a private loopback network,
 forces V8 to optimize a function, verifies its result and optimization status,
 then checks the file, 404, runtime version and overlapping clients.
@@ -66,7 +66,7 @@ waits for peer vCPUs to exit before switching mappings. VPID is disabled and
 the PTEs are non-global, so re-entry discards stale guest translations. The monitor keeps
 ordinary heap, anonymous data, stacks and other guests outside this path.
 
-The dedicated diagnostic fixtures use the raw executable with built-in probe scripts. Export it with `docker buildx build --platform linux/amd64 -o type=local,dest=/tmp/r640-node -f workloads/node/Dockerfile workloads` and use `LINUX_EXECUTABLE=node` with that directory as the payload. These images run `jit-check.js` before starting the HTTP server.
+The dedicated diagnostic fixtures use the raw executable with built-in probe scripts. Export it with `docker buildx build --platform linux/amd64 -o type=local,dest=/tmp/r640-node -f workloads/node/Dockerfile workloads` and use `LINUX_EXECUTABLE=node` with that directory as the payload. These images run `jit_check.js` before starting the HTTP server.
 The optimization intrinsics are enabled only for that check. The diagnostic
 image on R640 DV768M2 reported `V8 optimized result: 42`; the HTTP checks
 then passed over WireGuard and the LAN.
@@ -87,7 +87,7 @@ The original PXE configuration was restored after the transfer.
 
 Build a `test-image` with the raw diagnostic payload described above, `LINUX_DIAGNOSTIC=1` and
 `LINUX_MODE=jit-bench`. Once booted, run
-`python3 workloads/node/measure-jit.py ADDRESS`. Each of three HTTP requests
+`python3 workloads/node/measure_jit.py ADDRESS`. Each of three HTTP requests
 forces V8 to optimize, execute and deoptimize a function 512 times. Every
 iteration verifies optimized status, and the client verifies the checksum.
 The monitor counts actual changes between writable and executable EPT leaves.
