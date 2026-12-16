@@ -471,6 +471,8 @@ impl<'a> Events<'a> {
         self.objects[client].as_mut().unwrap().object = Self::stream(left, Some(accepted), server_address, Delivery::Stream);
         if let Some(i) = tail {
             self.objects[i].as_mut().unwrap().next_pending = Some(accepted);
+            // A new arrival signals EPOLLIN even with earlier clients still queued.
+            self.rearm_target(Target::Event(server), 1);
         } else {
             self.objects[server].as_mut().unwrap().object = Object::LocalSocket { backlog, pending: Some(accepted) };
         }
@@ -1689,4 +1691,27 @@ fn new_stream_bytes_signal_an_edge_with_unread_data() {
     let mut data = [0; 3];
     assert_eq!(events.read(rx, &mut data), 3);
     assert_eq!(&data, b"bcd");
+}
+
+#[test]
+fn each_connection_signals_one_edge_even_before_accept() {
+    if STREAM_BUFFERS < 4 { return; }
+    let mut e = Events::new();
+    let server = e.unix_socket(0) as u64;
+    let path = b"/tmp/accept-edges";
+    assert_eq!(e.unix_bind(server, path, 0o600), 0);
+    assert_eq!(e.local_listen(server, 2), 0);
+    let ep = e.create(0) as u64;
+    let mut event = [0; 12];
+    event[..4].copy_from_slice(&(EDGE | 1).to_ne_bytes());
+    assert_eq!(e.ctl(ep, 1, server, &event, false), 0);
+    for _ in 0..2 {
+        let client = e.unix_socket(0) as u64;
+        assert_eq!(e.unix_connect(client, path), 0);
+        assert_eq!(e.wait(ep, &mut event, |_| 0), 1);
+        assert_eq!(e.wait(ep, &mut event, |_| 0), 0);
+    }
+    let extra = e.unix_socket(0) as u64;
+    assert_eq!(e.unix_connect(extra, path), -11);
+    assert_eq!(e.wait(ep, &mut event, |_| 0), 0);
 }
