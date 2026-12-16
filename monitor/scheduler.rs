@@ -223,10 +223,68 @@ static EXEC_GROUP_THREADS: MonitorLock<thread_group::ThreadGroup> =
         guest_memory_layout::exec_thread_endpoint_index(0),
         guest_memory_layout::EXEC_THREADS,
     ));
-// A workload exit publishes its status before its final vCPU retires.
-static EXIT_CODES: [AtomicU32; COMPONENTS.len()] = [const { AtomicU32::new(u32::MAX) }; COMPONENTS.len()];
-static TRANSLATIONS: [core_rendezvous::CoreRendezvous; VM_COUNT] =
-    [const { core_rendezvous::CoreRendezvous::new() }; VM_COUNT];
+struct ForkVmState {
+    signal: AtomicU64,
+    parent: ParentBinding,
+    // Root VM plus one, inherited at fork rather than following a parent
+    // slot that could have been released or recycled since the fork.
+    tree: AtomicUsize,
+    // A forked child must begin with the same ELF layout as its parent before
+    // copying the mutable pages. Only a monitor-validated exec changes this tag.
+    image: AtomicU32,
+    executable: AtomicUsize,
+    exec_pid: AtomicU32,
+    threads: MonitorLock<thread_group::ThreadGroup>,
+}
+static FORK_VMS: [ForkVmState; guest_memory_layout::FORK_VM_COUNT] = [const { ForkVmState {
+    signal: AtomicU64::new(0),
+    parent: ParentBinding::new(),
+    tree: AtomicUsize::new(0),
+    image: AtomicU32::new(0),
+    executable: AtomicUsize::new(usize::MAX),
+    exec_pid: AtomicU32::new(0),
+    threads: MonitorLock::new(thread_group::ThreadGroup::child_group(0)),
+} }; guest_memory_layout::FORK_VM_COUNT];
+
+struct VmSchedule {
+    last_tsc: AtomicU64,
+    translations: core_rendezvous::CoreRendezvous,
+    placement: AtomicU32,
+    quantum: AtomicU32,
+    // The first VM owns scheduling authority. All backing remains pinned even
+    // when an entry or VMCLEAR fails and the boot processor stops.
+    remaining: AtomicU32,
+    // A workload exit publishes its status before its final vCPU retires.
+    exit_code: AtomicU32,
+}
+static VM_SCHEDULES: [VmSchedule; VM_COUNT] = [const { VmSchedule {
+    last_tsc: AtomicU64::new(0),
+    translations: core_rendezvous::CoreRendezvous::new(),
+    placement: AtomicU32::new(0),
+    quantum: AtomicU32::new(0),
+    remaining: AtomicU32::new(0),
+    exit_code: AtomicU32::new(u32::MAX),
+} }; VM_COUNT];
+
+struct VcpuSchedule {
+    reply: ReplyHint,
+    cursor: AtomicUsize,
+    // The thread-group lock serializes parking and waking. The timer only
+    // uses this published hint to decide which groups to visit.
+    futex: WaitHint,
+    // The manager publishes a backing slot before admission. A retiring queue
+    // cannot be claimed again, and the slot is withdrawn only after VMCLEAR.
+    vmcs_index: AtomicUsize,
+    admission: vcpu_lifecycle::VcpuAdmission,
+}
+static VCPU_SCHEDULES: [VcpuSchedule; VCPUS] = [const { VcpuSchedule {
+    reply: ReplyHint::new(),
+    cursor: AtomicUsize::new(0),
+    futex: WaitHint::new(),
+    vmcs_index: AtomicUsize::new(VCPUS),
+    admission: vcpu_lifecycle::VcpuAdmission::new(),
+} }; VCPUS];
+
 static RAM: [GuestRam; VM_COUNT] = {
     let mut guests = [const { GuestRam::new() }; VM_COUNT];
     if guest_memory_layout::PRIVATE_ETHERNET {
@@ -270,13 +328,8 @@ pub(crate) fn reserve_guest_memory(
     }
     Some(())
 }
-// VM memory and device ownership are initialized before a core enters this loop.
-static REPLY_HINTS: [ReplyHint; VCPUS] = [const { ReplyHint::new() }; VCPUS];
 const BELL_BANKS: usize = (VCPUS + 1).div_ceil(run_queue::DOORBELLS_PER_WORD);
 static BELLS: VcpuDoorbells<BELL_BANKS> = VcpuDoorbells::new();
-// The thread-group lock serializes parking and waking. The timer only
-// uses this published hint to decide which groups to visit.
-static FUTEX_STATE: [WaitHint; VCPUS] = [const { WaitHint::new() }; VCPUS];
 const CHECK_TABLES: bool =
     matches!(option_env!("CHECK_GUEST_TABLES"), Some(v) if matches!(v.as_bytes(), b"1"));
 const _: () = assert!(!CHECK_TABLES || DIAGNOSTIC);
@@ -295,26 +348,16 @@ const SIGNAL_DRAIN: u64 = 1 << 33;
 // the sender, bounded by allocate_process_id().
 const INTERRUPT_REQUEST: u64 = 1 << 31;
 const SENDER_SHIFT: u32 = 34;
-static FORK_VM_SIGNAL: [AtomicU64; guest_memory_layout::FORK_VM_COUNT] =
-    [const { AtomicU64::new(0) }; guest_memory_layout::FORK_VM_COUNT];
-
-static PROCESS_PARENTS: [ParentBinding; guest_memory_layout::FORK_VM_COUNT] =
-    [const { ParentBinding::new() }; guest_memory_layout::FORK_VM_COUNT];
-
-// Root VM plus one, inherited at fork rather than following a parent
-// slot that could have been released or recycled since the fork.
-static FORK_VM_TREE: [AtomicUsize; guest_memory_layout::FORK_VM_COUNT] =
-    [const { AtomicUsize::new(0) }; guest_memory_layout::FORK_VM_COUNT];
 
 fn process_tree(vm: usize) -> usize {
     match COMPONENTS[vm] {
-        ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) => FORK_VM_TREE[index].load(Ordering::Acquire),
+        ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) => FORK_VMS[index].tree.load(Ordering::Acquire),
         _ => vm + 1,
     }
 }
 
 fn fork_vm_parent_vm(index: usize) -> Option<usize> {
-    PROCESS_PARENTS[index].vm().map(|vm| vm.0).filter(|&vm| vm < COMPONENTS.len())
+    FORK_VMS[index].parent.vm().map(|vm| vm.0).filter(|&vm| vm < COMPONENTS.len())
 }
 
 fn fork_vm_parent(index: usize) -> Option<ComponentKind> {
@@ -395,9 +438,9 @@ fn signal_fork_vm(caller: usize, pid: u64, signal: u64) -> i64 {
                 return -3;
             }
             if group {
-                let has_children = PROCESS_PARENTS
+                let has_children = FORK_VMS
                     .iter()
-                    .any(|p| p.belongs_to(VmId(target), thread_group::ProcessId(pid as i32)));
+                    .any(|p| p.parent.belongs_to(VmId(target), thread_group::ProcessId(pid as i32)));
                 if let Err(errno) =
                     thread_group::check_fork_vm_group(&RAM[target], pid, has_children)
                 {
@@ -408,7 +451,7 @@ fn signal_fork_vm(caller: usize, pid: u64, signal: u64) -> i64 {
                 return 0;
             }
             if signal == 9 {
-                FORK_VM_SIGNAL[index].store(pid, Ordering::Release);
+                FORK_VMS[index].signal.store(pid, Ordering::Release);
             } else {
                 let tag = if signal == thread_group::SIGINT {
                     INTERRUPT_REQUEST
@@ -425,7 +468,7 @@ fn signal_fork_vm(caller: usize, pid: u64, signal: u64) -> i64 {
                 }
                 let request = pid | SIGNAL_REQUEST | tag | (sender << SENDER_SHIFT);
                 // Coalesce duplicates. Never replace SIGKILL or a committed exit.
-                if let Err(old) = FORK_VM_SIGNAL[index].compare_exchange(
+                if let Err(old) = FORK_VMS[index].signal.compare_exchange(
                     0,
                     request,
                     Ordering::Release,
@@ -476,7 +519,7 @@ fn signal_fork_vm(caller: usize, pid: u64, signal: u64) -> i64 {
 // PID to its parent. An older exit waiting for that stop must be discarded.
 fn stop_fork_vm_vcpus(fork_vm: usize) {
     let base = QUEUE_BASES[ORIGINAL_VMS + fork_vm];
-    for admission in &ADMISSION[base..base + guest_memory_layout::FORK_VM_VCPU_COUNT] {
+    for admission in VCPU_SCHEDULES[base..base + guest_memory_layout::FORK_VM_VCPU_COUNT].iter().map(|vcpu| &vcpu.admission) {
         admission.set_context_ready(false);
     }
 }
@@ -486,7 +529,7 @@ fn publish_fork_vm_termination(fork_vm: usize, status: thread_group::ProcessTerm
     // Several process VMs can have the same role but distinct wait queues.
     let parent = thread_group(fork_vm_parent_vm(fork_vm)?);
     parent.wait(|group| {
-        FORK_VM_SIGNAL[fork_vm].store(0, Ordering::Release);
+        FORK_VMS[fork_vm].signal.store(0, Ordering::Release);
         let pid = RAM[ORIGINAL_VMS + fork_vm]
             .rpc_endpoints()
             .socket_endpoint(guest_memory_layout::fork_vm_endpoint_index(
@@ -506,8 +549,8 @@ fn publish_fork_vm_termination(fork_vm: usize, status: thread_group::ProcessTerm
         if group.fork_vm_pid_at(fork_vm) == Some(thread_group::ProcessId(pid as i32)) {
             group.fork_vm_terminated(fork_vm, status)?;
         }
-        FORK_VM_TREE[fork_vm].store(0, Ordering::Release);
-        PROCESS_PARENTS[fork_vm].release();
+        FORK_VMS[fork_vm].tree.store(0, Ordering::Release);
+        FORK_VMS[fork_vm].parent.release();
         Some(())
     })
 }
@@ -540,8 +583,7 @@ fn check_tables(index: usize) {
     }
 }
 fn change_grant(vm: usize, index: usize, writable: Option<bool>) -> Option<()> {
-    let _closed = TRANSLATIONS
-        .get(vm)?
+    let _closed = VM_SCHEDULES.get(vm)?.translations
         .stop(start_application_processors::kick);
     EPTS.get(vm)?
         .wait(|ept| ept.set_grant(&RAM[vm], index, writable))?;
@@ -555,8 +597,8 @@ static IDLE_RETURNS: AtomicU64 = AtomicU64::new(0);
 static INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
 
 fn wake_finished_futex(group: &thread_group::ThreadGroup, id: usize) {
-    if FUTEX_STATE[id].parked() && !group.futex_waiting(id - QUEUE_BASES[vm_index(id)]) {
-        FUTEX_STATE[id].clear();
+    if VCPU_SCHEDULES[id].futex.parked() && !group.futex_waiting(id - QUEUE_BASES[vm_index(id)]) {
+        VCPU_SCHEDULES[id].futex.clear();
         BELLS.ring(id);
     }
 }
@@ -564,7 +606,7 @@ fn wake_finished_futex(group: &thread_group::ThreadGroup, id: usize) {
 fn thread_group(vm: usize) -> &'static MonitorLock<thread_group::ThreadGroup> {
     match COMPONENTS[vm] {
         ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) => &process_image(grant.layout_index).threads,
-        ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) => &FORK_THREAD_GROUPS[index],
+        ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) => &FORK_VMS[index].threads,
         ComponentKind::Process(ProcessGrants::APPLICATION) => &THREADS,
         ComponentKind::Process(ProcessGrants::EXEC_GROUP) | ComponentKind::Process(ProcessGrants::RESERVED_EXEC) => &EXEC_GROUP_THREADS,
         ComponentKind::Process(ProcessGrants::FORK_GROUP) => &FORK_THREADS,
@@ -603,13 +645,13 @@ fn service_timers(ms: u64) {
             ram.rpc_endpoints().advance_clocks(ms);
         }
     }
-    for (id, state) in FUTEX_STATE.iter().enumerate() {
+    for (id, state) in VCPU_SCHEDULES.iter().map(|vcpu| &vcpu.futex).enumerate() {
         // A published reply must eventually run its client even when the
         // notification was missed. Never consume the reply on the timer core.
         if BELLS.is_sleeping(id) {
             let vm = vm_index(id);
             if COMPONENTS[vm].uses_linux_shim()
-                && REPLY_HINTS[id].ready(|endpoint| {
+                && VCPU_SCHEDULES[id].reply.ready(|endpoint| {
                     RAM[vm]
                         .rpc_endpoints()
                         .socket_endpoint(endpoint)
@@ -670,20 +712,9 @@ static APPLICATION_PTHREADS: [MonitorLock<vmx::VirtualCpu>; guest_memory_layout:
     [const { MonitorLock::new(vmx::VirtualCpu::new()) }; guest_memory_layout::APPLICATION_HELPERS];
 static POOLED_PTHREADS: [MonitorLock<vmx::VirtualCpu>; POOL_SIZE] =
     [const { MonitorLock::new(vmx::VirtualCpu::new()) }; POOL_SIZE];
-static THREAD_CURSORS: [AtomicUsize; VCPUS] = [const { AtomicUsize::new(0) }; VCPUS];
-// A forked child must begin with the same ELF layout as its parent before
-// copying the mutable pages. Only a monitor-validated exec changes this tag.
-static FORK_VM_IMAGE: [AtomicU32; guest_memory_layout::FORK_VM_COUNT] =
-    [const { AtomicU32::new(0) }; guest_memory_layout::FORK_VM_COUNT];
 // The primary's subprocess can replace itself while holding its single vCPU.
 static SUBPROCESS_EXEC_GENERATION: AtomicU32 = AtomicU32::new(0);
 static SUBPROCESS_EXECUTABLE: AtomicUsize = AtomicUsize::new(usize::MAX);
-static FORK_VM_EXECUTABLE: [AtomicUsize; guest_memory_layout::FORK_VM_COUNT] =
-    [const { AtomicUsize::new(usize::MAX) }; guest_memory_layout::FORK_VM_COUNT];
-static FORK_VM_EXEC_PID: [AtomicU32; guest_memory_layout::FORK_VM_COUNT] =
-    [const { AtomicU32::new(0) }; guest_memory_layout::FORK_VM_COUNT];
-static FORK_THREAD_GROUPS: [MonitorLock<thread_group::ThreadGroup>; guest_memory_layout::FORK_VM_COUNT] =
-    [const { MonitorLock::new(thread_group::ThreadGroup::child_group(0)) }; guest_memory_layout::FORK_VM_COUNT];
 
 fn publish_fork_vm_helpers(vm: usize, group: &thread_group::ThreadGroup) {
     if guest_memory_layout::FORK_VM_VCPU_COUNT == 2 {
@@ -694,7 +725,7 @@ fn publish_fork_vm_helpers(vm: usize, group: &thread_group::ThreadGroup) {
             1,
             2,
         ) != 0;
-        ADMISSION[partition].set_context_ready(ready);
+        VCPU_SCHEDULES[partition].admission.set_context_ready(ready);
         if ready {
             BELLS.ring(partition);
         }
@@ -703,7 +734,7 @@ fn publish_fork_vm_helpers(vm: usize, group: &thread_group::ThreadGroup) {
 
 fn publish_thread_contexts(group: &thread_group::ThreadGroup) {
     let live = group.live_mask();
-    for (thread_index, admission) in ADMISSION[LINUX_ID..FORK_VM_QUEUE_BASE].iter().enumerate() {
+    for (thread_index, admission) in VCPU_SCHEDULES[LINUX_ID..FORK_VM_QUEUE_BASE].iter().map(|vcpu| &vcpu.admission).enumerate() {
         admission.set_context_ready(live & (1 << thread_index) != 0);
     }
     BELLS.tick();
@@ -736,13 +767,13 @@ fn run_core(
             if vm == MANAGER_BANK {
                 return core == 0;
             }
-            PLACEMENT[vm].load(Ordering::Acquire) as usize & (1 << core) != 0
+            VM_SCHEDULES[vm].placement.load(Ordering::Acquire) as usize & (1 << core) != 0
         };
         let runnable = |vm, id: usize| {
             if vm == MANAGER_BANK {
                 return !BELLS.is_sleeping(id);
             }
-            ADMISSION[id].retiring() || (ADMISSION[id].runnable() && !BELLS.is_sleeping(id))
+            VCPU_SCHEDULES[id].admission.retiring() || (VCPU_SCHEDULES[id].admission.runnable() && !BELLS.is_sleeping(id))
         };
         let ready = run_queue::eligible(&QUEUE_BASES, QUEUE_MASKS, placed, runnable);
         if let Some(turn) = RUN_QUEUE.claim(ready, cursor) {
@@ -778,7 +809,7 @@ fn run_core(
                     if guest_memory_layout::PRIVATE_ETHERNET {
                         cpu_storage(id)?.wait(|cpu| cpu.detach())?;
                     }
-                    ADMISSION[id].retire();
+                    VCPU_SCHEDULES[id].admission.retire();
                     if COMPONENTS[vm] == ComponentKind::Service {
                         RAM[vm].rpc_endpoints().close_ethernet();
                     }
@@ -793,7 +824,7 @@ fn run_core(
                             .writer_closed
                             .store(1, Ordering::Release);
                     }
-                    REMAINING[vm].fetch_sub(1, Ordering::AcqRel);
+                    VM_SCHEDULES[vm].remaining.fetch_sub(1, Ordering::AcqRel);
                     BELLS.ring(MANAGER_VCPU);
                     if retired.is_none() {
                         // Re-establish the domain after a failed run.
@@ -813,19 +844,14 @@ fn run_core(
         }
     }
 }
-static ADMISSION: [vcpu_lifecycle::VcpuAdmission; VCPUS] =
-    [const { vcpu_lifecycle::VcpuAdmission::new() }; VCPUS];
-// The manager publishes a backing slot before admission. A retiring queue
-// cannot be claimed again, and the slot is withdrawn only after VMCLEAR.
-static VMCS_INDEX: [AtomicUsize; VCPUS] = [const { AtomicUsize::new(VCPUS) }; VCPUS];
 fn cpu_storage(id: usize) -> Option<&'static MonitorLock<vmx::VirtualCpu>> {
-    CPUS.get(VMCS_INDEX.get(id)?.load(Ordering::Acquire))
+    CPUS.get(VCPU_SCHEDULES.get(id)?.vmcs_index.load(Ordering::Acquire))
 }
 static CPUS: [MonitorLock<vmx::VirtualCpu>; VCPUS] = [const { MonitorLock::new(vmx::VirtualCpu::new()) }; VCPUS];
 // Bit N permits execution on logical monitor core N. The NIC is served
 // by a core-local MMIO handle on the boot core.
 fn affinity(id: usize) -> usize {
-    PLACEMENT[vm_index(id)].load(Ordering::Acquire) as usize
+    VM_SCHEDULES[vm_index(id)].placement.load(Ordering::Acquire) as usize
 }
 // Each helper runs under its process's queue claim and detaches before
 // that claim can move to another physical core.
@@ -846,7 +872,7 @@ fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<
         cpu_storage(id)?.with(|cpu| {
             // A queue claim grants execution time. The storage lock independently
             // protects the VMCS and its registers from concurrent mutable access.
-            if ADMISSION[id].retiring() {
+            if VCPU_SCHEDULES[id].admission.retiring() {
                 cpu.alive = false;
                 return None;
             }
@@ -854,394 +880,15 @@ fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<
                 return Some(false);
             }
             let partition = id - QUEUE_BASES[vm_index(id)];
-            if let Some(index) = COMPONENTS[vm_index(id)].fork_vm_index() {
-                let request = FORK_VM_SIGNAL[index].load(Ordering::Acquire);
-                'signal: {
-                    if request == 0 {
-                        break 'signal;
-                    }
-                    if partition != 0 {
-                        if request & SIGNAL_REQUEST != 0 {
-                            break 'signal;
-                        }
-                        return Some(true);
-                    }
-                    let _stop = TRANSLATIONS[vm_index(id)].stop(start_application_processors::kick);
-                    // The prior occupant may have exited while we waited for its peers.
-                    if !ADMISSION[id].runnable()
-                        || FORK_VM_SIGNAL[index].load(Ordering::Acquire) != request
-                    {
-                        return Some(true);
-                    }
-                    let requested = if request & INTERRUPT_REQUEST != 0 {
-                        FatalSignal::Interrupt
-                    } else {
-                        FatalSignal::Terminated
-                    };
-                    let fatal = if request & SIGNAL_DRAIN != 0 {
-                        requested
-                    } else if request & SIGNAL_REQUEST == 0 {
-                        FatalSignal::Killed
-                    } else {
-                        let sender = (request >> SENDER_SHIFT) as u32;
-                        match FORK_THREAD_GROUPS[index].wait(|group| {
-                            group.request_signal(&RAM[vm_index(id)], requested, sender)
-                        }) {
-                            TermAction::Deferred => break 'signal,
-                            TermAction::Consumed => {
-                                // A concurrently posted SIGKILL must survive this acknowledgement.
-                                let _ = FORK_VM_SIGNAL[index].compare_exchange(
-                                    request,
-                                    0,
-                                    Ordering::Relaxed,
-                                    Ordering::Relaxed,
-                                );
-                                break 'signal;
-                            }
-                            TermAction::Terminate => {
-                                let drain = (request & !SIGNAL_REQUEST) | SIGNAL_DRAIN;
-                                if FORK_VM_SIGNAL[index]
-                                    .compare_exchange(
-                                        request,
-                                        drain,
-                                        Ordering::Relaxed,
-                                        Ordering::Relaxed,
-                                    )
-                                    .is_err()
-                                {
-                                    return Some(true);
-                                }
-                                requested
-                            }
-                        }
-                    };
-                    let drained = FORK_THREAD_GROUPS[index].wait(|group| {
-                        if !group.drain_on_exit() {
-                            return false;
-                        }
-                        for (_, endpoint) in group.live_endpoints() {
-                            RAM[vm_index(id)].rpc_endpoints().set_clock(endpoint, false);
-                            if let Some(mail) =
-                                RAM[vm_index(id)].rpc_endpoints().socket_endpoint(endpoint)
-                            {
-                                mail.own.waiting_for_reply.store(0, Ordering::Relaxed);
-                            }
-                        }
-                        group.retire_group();
-                        true
-                    });
-                    if drained {
-                        cpu.spin_reply = None;
-                        RAM[vm_index(id)].release_shared();
-                        stop_fork_vm_vcpus(index);
-                        drop(_stop);
-                        publish_fork_vm_termination(
-                            index,
-                            thread_group::ProcessTermination::Signal(fatal),
-                        )?;
-                    }
-                    return Some(true);
-                }
+            if deliver_fork_signal(cpu, id, partition)? {
+                return Some(true);
             }
             let migrates = affinity(id).count_ones() > 1;
-            cpu.set_quantum(QUANTA[vm_index(id)].load(Ordering::Acquire));
-            let helpers = if let Some(grant) = COMPONENTS[vm_index(id)].image_grant() {
-                Some((thread_group(vm_index(id)), grant.threads))
-            } else if id == 0 && guest_memory_layout::EXEC_THREADS > 1 {
-                Some((&EXEC_GROUP_THREADS, guest_memory_layout::EXEC_THREADS))
-            } else if id == 3
-                && guest_memory_layout::CORE_THREADS > 1
-                && FORK_GROUP.has_exec_parent()
-            {
-                Some((&FORK_THREADS, guest_memory_layout::CORE_THREADS))
-            } else if let Some(index) = COMPONENTS[vm_index(id)].fork_vm_index() {
-                Some((
-                    &FORK_THREAD_GROUPS[index],
-                    guest_memory_layout::MAX_THREAD_CONTEXTS,
-                ))
-            } else {
-                None
-            };
-            let helper = helpers.and_then(|(threads, limit)| {
-                threads.wait(|group| {
-                    let partitions = if COMPONENTS[vm_index(id)].fork_vm_index().is_some() {
-                        guest_memory_layout::FORK_VM_VCPU_COUNT
-                    } else {
-                        1
-                    };
-                    let live = run_queue::partition_threads(group.live_mask(), limit, partition, partitions);
-                    // The queue claim owns the cursor until yield, even after migration.
-                    let turn = &THREAD_CURSORS[id];
-                    let mut cursor = turn.load(Ordering::Relaxed);
-                    let next =
-                        run_queue::next_runnable(live, &mut cursor, |s| group.helper_blocked(s));
-                    turn.store(cursor, Ordering::Relaxed);
-                    let thread_index = next?;
-                    if thread_index == 0 {
-                        return None;
-                    }
-                    let memory_bank_index = match COMPONENTS[vm_index(id)] {
-                        ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) => grant.layout_index,
-                        ComponentKind::Process(ProcessGrants { fork_vm: Some(fork_vm), .. }) => guest_memory_layout::fork_vm_bank(fork_vm),
-                        _ => None,
-                    };
-                    if let Some(memory_bank_index) = memory_bank_index {
-                        let layout = guest_memory_layout::PROCESS_LAYOUTS[memory_bank_index];
-                        let helpers = PROCESS_HELPERS
-                            .get(layout.helpers..layout.helpers + layout.threads - 1)?;
-                        if layout.fork_vms != 0 {
-                            let (index, tid) = group.pooled_helper(thread_index)?;
-                            Some((thread_index, helpers.get(index)?, Some(tid), threads))
-                        } else {
-                            Some((thread_index, helpers.get(thread_index - 1)?, None, threads))
-                        }
-                    } else if COMPONENTS[vm_index(id)].fork_vm_index().is_some_and(is_application_fork_vm) {
-                        let (index, tid) = group.pooled_helper(thread_index)?;
-                        Some((thread_index, APPLICATION_PTHREADS.get(index)?, Some(tid), threads))
-                    } else if COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessGrants::SHARED_POOL) && !guest_memory_layout::PEER_FORK {
-                        Some((thread_index, PEER_PTHREADS.get(thread_index - 1)?, None, threads))
-                    } else if POOL_SIZE != 0 {
-                        let (index, tid) = group.pooled_helper(thread_index)?;
-                        Some((thread_index, &POOLED_PTHREADS[index], Some(tid), threads))
-                    } else {
-                        (group.live_mask() & (1 << thread_index) != 0).then_some((
-                            thread_index,
-                            &EXEC_PTHREADS[thread_index - 1],
-                            None,
-                            threads,
-                        ))
-                    }
-                })
-            });
-            let result = if let Some((thread_index, context, tid, group)) = helper {
-                let vm = vm_index(id);
-                context.wait(|thread| {
-                    // A different VM may already own this backing VMCS by the
-                    // time our queue claim gets its lock. Preserve its state.
-                    if let Some(tid) = tid {
-                        if !group.wait(|g| g.pooled_helper(thread_index).is_some_and(|(_, id)| id == tid)) {
-                            return Some(());
-                        }
-                    }
-                    if !thread.alive || tid.is_some_and(|tid| thread.generation != tid) {
-                        let pointer = EPTS[vm].wait(|table| table.pointer());
-                        thread.init(
-                            hw,
-                            pointer,
-                            Some(thread_index),
-                            vmx::VmEntry::User(RAM[vm].start(COMPONENTS[vm])),
-                            QUANTA[vm].load(Ordering::Relaxed),
-                        )?;
-                        thread.generation = 0;
-                    }
-                    thread.set_quantum(QUANTA[vm].load(Ordering::Relaxed));
-                    let result = step(
-                        hw,
-                        thread,
-                        id,
-                        (thread_index, tid),
-                        device,
-                        previous,
-                        core,
-                        &mut ept_seen[vm],
-                    );
-                    thread.detach()?;
-                    if !thread.alive {
-                        cpu.alive = false;
-                    }
-                    result
-                })
-            } else if partition != 0 && COMPONENTS[vm_index(id)].fork_vm_index().is_some() {
-                Some(())
-            } else {
-                step(
-                    hw,
-                    cpu,
-                    id,
-                    (partition, None),
-                    device,
-                    previous,
-                    core,
-                    &mut ept_seen[vm_index(id)],
-                )
-            };
-            if result.is_some() {
-                let vm = vm_index(id);
-                let pid = match COMPONENTS[vm] {
-                    ComponentKind::Process(ProcessGrants::EXEC_GROUP) => SUBPROCESS_EXEC_GENERATION.swap(0, Ordering::AcqRel),
-                    ComponentKind::Process(ProcessGrants::FORK_GROUP) => FORK_GROUP_EXEC_PID.swap(0, Ordering::AcqRel),
-                    ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) if partition == 0 => process_image(grant.layout_index)
-                        .exec_pid
-                        .swap(0, Ordering::AcqRel),
-                    ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) if partition == 0 => {
-                        FORK_VM_EXEC_PID[index].swap(0, Ordering::AcqRel)
-                    }
-                    _ => 0,
-                };
-                if pid != 0 {
-                    if COMPONENTS[vm] == ComponentKind::Process(ProcessGrants::FORK_GROUP) {
-                        THREAD_CURSORS[id].store(0, Ordering::Relaxed);
-                    }
-                    let pointer = EPTS[vm].wait(|table| table.pointer());
-                    cpu.init(
-                        hw,
-                        pointer,
-                        Some(0),
-                        vmx::VmEntry::Supervisor((
-                            guest_memory::SHIM_ENTRY as u64,
-                            guest_memory::SHIM_STACK_TOP as u64,
-                        )),
-                        QUANTA[vm].load(Ordering::Relaxed),
-                    )?;
-                    cpu.regs.gpr[5] = RAM[vm].shim_context(0) as u64;
-                    cpu.generation = pid;
-                }
-            }
-            if COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessGrants::EXEC_GROUP) && (!cpu.alive || result.is_none()) {
-                // The worker may already be reading the pipes or waiting for this PID.
-                let status = EXIT_CODES[0].load(Ordering::Acquire);
-                let clean_exit = result.is_some() && !cpu.alive && status <= u8::MAX.into();
-                if guest_memory_layout::EXEC_THREADS > 1 {
-                    for helper in &EXEC_PTHREADS {
-                        helper.wait(|thread| thread.alive = false);
-                    }
-                    THREAD_CURSORS[id].store(0, Ordering::Relaxed);
-                }
-                if clean_exit {
-                    // This role has one vCPU. Its queue claim stays held while its
-                    // process RAM and VMCS are restored. The worker cannot submit
-                    // a new exec until it observes the exec slot released below.
-                    let _stopped = TRANSLATIONS[id].stop(start_application_processors::kick);
-                    let (_, pointer) =
-                        initialize_image(id, guest_memory::launch_packet_limits::EXEC, true)?;
-                    let quantum = QUANTA[id].load(Ordering::Relaxed);
-                    cpu.init(
-                        hw,
-                        pointer,
-                        Some(0),
-                        vmx::VmEntry::Supervisor((
-                            guest_memory::SHIM_ENTRY as u64,
-                            guest_memory::SHIM_STACK_TOP as u64,
-                        )),
-                        quantum,
-                    )?;
-                    cpu.regs.gpr[5] = RAM[id].shim_context(0) as u64;
-                    cpu.generation = 1;
-                    SUBPROCESS_EXECUTABLE.store(usize::MAX, Ordering::Relaxed);
-                    let endpoint = ComponentKind::Process(ProcessGrants::EXEC_GROUP).application_endpoint_index()?;
-                    EXEC_GROUP_THREADS.wait(|g| {
-                        *g = thread_group::ThreadGroup::with_rpc_endpoints(
-                            endpoint,
-                            guest_memory_layout::EXEC_THREADS,
-                            RAM[vm_index(id)].rpc_endpoints(),
-                        );
-                        g.syscall().select_file_table(endpoint)
-                    })?;
-                    EXIT_CODES[id].store(u32::MAX, Ordering::Relaxed);
-                }
-                let owner = EXEC_LEASE.state();
-                let child_status = if status == u32::MAX {
-                    128
-                } else {
-                    status as u8
-                };
-                if owner == ForkState::ExecutingChild {
-                    cpu_storage(3)?.wait(|_| {
-                        FORK_THREADS.wait(|fork_vm| fork_vm.retire_group());
-                        FORK_GROUP.retire();
-                        RAM[3]
-                            .rpc_endpoints()
-                            .socket_endpoint(3)?
-                            .socket_control()
-                            .vfork_generation
-                            .store(0, Ordering::Release);
-                        RAM[LINUX_ID]
-                            .rpc_endpoints()
-                            .socket_endpoint(0)?
-                            .socket_control()
-                            .fork_generation
-                            .store(0, Ordering::Release);
-                        Some(())
-                    })?;
-                    THREADS.wait(|parent| parent.child_exited(child_status));
-                } else if owner != ForkState::ExecutingManagedProcess {
-                    let parent = match owner {
-                        ForkState::Vforking(LINUX_ID) => &THREADS,
-                        ForkState::Vforking(3) => &FORK_THREADS,
-                        _ => return None,
-                    };
-                    parent.wait(|g| g.finish_exec(child_status))?;
-                }
-                EXEC_LEASE.finish(clean_exit);
-                if owner == ForkState::ExecutingManagedProcess {
-                    if guest_memory_layout::CONTAINER_PROCESS {
-                        let endpoint = guest_memory_layout::exec_thread_endpoint_index(0);
-                        RAM[0]
-                            .rpc_endpoints()
-                            .socket_endpoint(endpoint)?
-                            .socket_control()
-                            .exited_generation
-                            .fetch_add(1, Ordering::Release);
-                    }
-                    MANAGER_EXEC_STATUS.store(
-                        if clean_exit { status } else { EXEC_FAULTED },
-                        Ordering::Release,
-                    );
-                    serial_progress_log::record(
-                        b"health",
-                        0,
-                        MANAGER_EXEC_STATUS.load(Ordering::Relaxed),
-                    );
-                    BELLS.ring(MANAGER_VCPU);
-                }
-            }
-            if id == LINUX_ID
-                && result.is_some()
-                && !cpu.alive
-                && RESTART_REQUESTED.swap(false, Ordering::AcqRel)
-            {
-                let _stopped = TRANSLATIONS[LINUX_ID].stop(start_application_processors::kick);
-                let pid = THREADS.wait(|group| group.relaunch())?;
-                let (_, pointer) =
-                    initialize_image(id, guest_memory::launch_packet_limits::MAIN, true)?;
-                RAM[id]
-                    .write(
-                        guest_memory::BOOT_INFO
-                            + core::mem::offset_of!(
-                                guest_memory::launch_packet_limits::LaunchPacket,
-                                exec_pid
-                            ),
-                        &u64::from(pid).to_le_bytes(),
-                    )
-                    .then_some(())?;
-                let endpoints = RAM[id].rpc_endpoints();
-                for table in 0..guest_memory_layout::BASE_THREAD_CAPACITY {
-                    let packages = endpoints.packages().table(table)?;
-                    packages.close_all();
-                    let request = endpoints.socket_endpoint(table)?.socket_control();
-                    request.fork_generation.store(0, Ordering::Relaxed);
-                    request.vfork_generation.store(0, Ordering::Relaxed);
-                }
-                endpoints
-                    .socket_endpoint(0)?
-                    .socket_control()
-                    .service_generation
-                    .store(pid, Ordering::Release);
-                cpu.init(
-                    hw,
-                    pointer,
-                    Some(0),
-                    vmx::VmEntry::Supervisor((
-                        guest_memory::SHIM_ENTRY as u64,
-                        guest_memory::SHIM_STACK_TOP as u64,
-                    )),
-                    QUANTA[id].load(Ordering::Relaxed),
-                )?;
-                cpu.regs.gpr[5] = RAM[id].shim_context(0) as u64;
-                cpu.generation = pid;
-                EXIT_CODES[id].store(u32::MAX, Ordering::Relaxed);
-                THREADS.wait(|group| publish_thread_contexts(group));
-            }
+            cpu.set_quantum(VM_SCHEDULES[vm_index(id)].quantum.load(Ordering::Acquire));
+            let result = run_partition(hw, cpu, id, partition, device, previous, core, &mut ept_seen);
+            apply_exec_generation(hw, cpu, id, result, partition)?;
+            finish_exec_group(hw, cpu, id, result)?;
+            restart_application(hw, cpu, id, result)?;
             if migrates {
                 cpu.detach()?;
             }
@@ -1251,12 +898,411 @@ fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<
     })
 }
 
-static PLACEMENT: [AtomicU32; VM_COUNT] = [const { AtomicU32::new(0) }; VM_COUNT];
+fn deliver_fork_signal(cpu: &mut vmx::VirtualCpu, id: usize, partition: usize) -> Option<bool> {
+    if let Some(index) = COMPONENTS[vm_index(id)].fork_vm_index() {
+        let request = FORK_VMS[index].signal.load(Ordering::Acquire);
+        'signal: {
+            if request == 0 {
+                break 'signal;
+            }
+            if partition != 0 {
+                if request & SIGNAL_REQUEST != 0 {
+                    break 'signal;
+                }
+                return Some(true);
+            }
+            let _stop = VM_SCHEDULES[vm_index(id)].translations.stop(start_application_processors::kick);
+            // The prior occupant may have exited while we waited for its peers.
+            if !VCPU_SCHEDULES[id].admission.runnable()
+                || FORK_VMS[index].signal.load(Ordering::Acquire) != request
+            {
+                return Some(true);
+            }
+            let requested = if request & INTERRUPT_REQUEST != 0 {
+                FatalSignal::Interrupt
+            } else {
+                FatalSignal::Terminated
+            };
+            let fatal = if request & SIGNAL_DRAIN != 0 {
+                requested
+            } else if request & SIGNAL_REQUEST == 0 {
+                FatalSignal::Killed
+            } else {
+                let sender = (request >> SENDER_SHIFT) as u32;
+                match FORK_VMS[index].threads.wait(|group| {
+                    group.request_signal(&RAM[vm_index(id)], requested, sender)
+                }) {
+                    TermAction::Deferred => break 'signal,
+                    TermAction::Consumed => {
+                        // A concurrently posted SIGKILL must survive this acknowledgement.
+                        let _ = FORK_VMS[index].signal.compare_exchange(
+                            request,
+                            0,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
+                        break 'signal;
+                    }
+                    TermAction::Terminate => {
+                        let drain = (request & !SIGNAL_REQUEST) | SIGNAL_DRAIN;
+                        if FORK_VMS[index].signal
+                            .compare_exchange(
+                                request,
+                                drain,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            )
+                            .is_err()
+                        {
+                            return Some(true);
+                        }
+                        requested
+                    }
+                }
+            };
+            let drained = FORK_VMS[index].threads.wait(|group| {
+                if !group.drain_on_exit() {
+                    return false;
+                }
+                for (_, endpoint) in group.live_endpoints() {
+                    RAM[vm_index(id)].rpc_endpoints().set_clock(endpoint, false);
+                    if let Some(mail) =
+                        RAM[vm_index(id)].rpc_endpoints().socket_endpoint(endpoint)
+                    {
+                        mail.own.waiting_for_reply.store(0, Ordering::Relaxed);
+                    }
+                }
+                group.retire_group();
+                true
+            });
+            if drained {
+                cpu.spin_reply = None;
+                RAM[vm_index(id)].release_shared();
+                stop_fork_vm_vcpus(index);
+                drop(_stop);
+                publish_fork_vm_termination(
+                    index,
+                    thread_group::ProcessTermination::Signal(fatal),
+                )?;
+            }
+            return Some(true);
+        }
+    }
+    Some(false)
+}
 
-// The first VM owns scheduling authority. All backing remains pinned even
-// when an entry or VMCLEAR fails and the boot processor stops.
-static REMAINING: [AtomicU32; VM_COUNT] = [const { AtomicU32::new(0) }; VM_COUNT];
-static QUANTA: [AtomicU32; VM_COUNT] = [const { AtomicU32::new(0) }; VM_COUNT];
+fn run_partition(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, partition: usize, device: Option<&mut I350Device>, previous: &mut Option<usize>, core: usize, ept_seen: &mut [guest_memory::EptGeneration]) -> Option<()> {
+    let helpers = if let Some(grant) = COMPONENTS[vm_index(id)].image_grant() {
+        Some((thread_group(vm_index(id)), grant.threads))
+    } else if id == 0 && guest_memory_layout::EXEC_THREADS > 1 {
+        Some((&EXEC_GROUP_THREADS, guest_memory_layout::EXEC_THREADS))
+    } else if id == 3
+        && guest_memory_layout::CORE_THREADS > 1
+        && FORK_GROUP.has_exec_parent()
+    {
+        Some((&FORK_THREADS, guest_memory_layout::CORE_THREADS))
+    } else if let Some(index) = COMPONENTS[vm_index(id)].fork_vm_index() {
+        Some((
+            &FORK_VMS[index].threads,
+            guest_memory_layout::MAX_THREAD_CONTEXTS,
+        ))
+    } else {
+        None
+    };
+    let helper = helpers.and_then(|(threads, limit)| {
+        threads.wait(|group| {
+            let partitions = if COMPONENTS[vm_index(id)].fork_vm_index().is_some() {
+                guest_memory_layout::FORK_VM_VCPU_COUNT
+            } else {
+                1
+            };
+            let live = run_queue::partition_threads(group.live_mask(), limit, partition, partitions);
+            // The queue claim owns the cursor until yield, even after migration.
+            let turn = &VCPU_SCHEDULES[id].cursor;
+            let mut cursor = turn.load(Ordering::Relaxed);
+            let next =
+                run_queue::next_runnable(live, &mut cursor, |s| group.helper_blocked(s));
+            turn.store(cursor, Ordering::Relaxed);
+            let thread_index = next?;
+            if thread_index == 0 {
+                return None;
+            }
+            let memory_bank_index = match COMPONENTS[vm_index(id)] {
+                ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) => grant.layout_index,
+                ComponentKind::Process(ProcessGrants { fork_vm: Some(fork_vm), .. }) => guest_memory_layout::fork_vm_bank(fork_vm),
+                _ => None,
+            };
+            if let Some(memory_bank_index) = memory_bank_index {
+                let layout = guest_memory_layout::PROCESS_LAYOUTS[memory_bank_index];
+                let helpers = PROCESS_HELPERS
+                    .get(layout.helpers..layout.helpers + layout.threads - 1)?;
+                if layout.fork_vms != 0 {
+                    let (index, tid) = group.pooled_helper(thread_index)?;
+                    Some((thread_index, helpers.get(index)?, Some(tid), threads))
+                } else {
+                    Some((thread_index, helpers.get(thread_index - 1)?, None, threads))
+                }
+            } else if COMPONENTS[vm_index(id)].fork_vm_index().is_some_and(is_application_fork_vm) {
+                let (index, tid) = group.pooled_helper(thread_index)?;
+                Some((thread_index, APPLICATION_PTHREADS.get(index)?, Some(tid), threads))
+            } else if COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessGrants::SHARED_POOL) && !guest_memory_layout::PEER_FORK {
+                Some((thread_index, PEER_PTHREADS.get(thread_index - 1)?, None, threads))
+            } else if POOL_SIZE != 0 {
+                let (index, tid) = group.pooled_helper(thread_index)?;
+                Some((thread_index, &POOLED_PTHREADS[index], Some(tid), threads))
+            } else {
+                (group.live_mask() & (1 << thread_index) != 0).then_some((
+                    thread_index,
+                    &EXEC_PTHREADS[thread_index - 1],
+                    None,
+                    threads,
+                ))
+            }
+        })
+    });
+    if let Some((thread_index, context, tid, group)) = helper {
+        let vm = vm_index(id);
+        context.wait(|thread| {
+            // A different VM may already own this backing VMCS by the
+            // time our queue claim gets its lock. Preserve its state.
+            if let Some(tid) = tid {
+                if !group.wait(|g| g.pooled_helper(thread_index).is_some_and(|(_, id)| id == tid)) {
+                    return Some(());
+                }
+            }
+            if !thread.alive || tid.is_some_and(|tid| thread.generation != tid) {
+                let pointer = EPTS[vm].wait(|table| table.pointer());
+                thread.init(
+                    hw,
+                    pointer,
+                    Some(thread_index),
+                    vmx::VmEntry::User(RAM[vm].start(COMPONENTS[vm])),
+                    VM_SCHEDULES[vm].quantum.load(Ordering::Relaxed),
+                )?;
+                thread.generation = 0;
+            }
+            thread.set_quantum(VM_SCHEDULES[vm].quantum.load(Ordering::Relaxed));
+            let result = step(
+                hw,
+                thread,
+                id,
+                (thread_index, tid),
+                device,
+                previous,
+                core,
+                &mut ept_seen[vm],
+            );
+            thread.detach()?;
+            if !thread.alive {
+                cpu.alive = false;
+            }
+            result
+        })
+    } else if partition != 0 && COMPONENTS[vm_index(id)].fork_vm_index().is_some() {
+        Some(())
+    } else {
+        step(
+            hw,
+            cpu,
+            id,
+            (partition, None),
+            device,
+            previous,
+            core,
+            &mut ept_seen[vm_index(id)],
+        )
+    }
+}
+
+fn apply_exec_generation(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, result: Option<()>, partition: usize) -> Option<()> {
+    if result.is_some() {
+        let vm = vm_index(id);
+        let pid = match COMPONENTS[vm] {
+            ComponentKind::Process(ProcessGrants::EXEC_GROUP) => SUBPROCESS_EXEC_GENERATION.swap(0, Ordering::AcqRel),
+            ComponentKind::Process(ProcessGrants::FORK_GROUP) => FORK_GROUP_EXEC_PID.swap(0, Ordering::AcqRel),
+            ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) if partition == 0 => process_image(grant.layout_index)
+                .exec_pid
+                .swap(0, Ordering::AcqRel),
+            ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) if partition == 0 => {
+                FORK_VMS[index].exec_pid.swap(0, Ordering::AcqRel)
+            }
+            _ => 0,
+        };
+        if pid != 0 {
+            if COMPONENTS[vm] == ComponentKind::Process(ProcessGrants::FORK_GROUP) {
+                VCPU_SCHEDULES[id].cursor.store(0, Ordering::Relaxed);
+            }
+            let pointer = EPTS[vm].wait(|table| table.pointer());
+            cpu.init(
+                hw,
+                pointer,
+                Some(0),
+                vmx::VmEntry::Supervisor((
+                    guest_memory::SHIM_ENTRY as u64,
+                    guest_memory::SHIM_STACK_TOP as u64,
+                )),
+                VM_SCHEDULES[vm].quantum.load(Ordering::Relaxed),
+            )?;
+            cpu.regs.gpr[5] = RAM[vm].shim_context(0) as u64;
+            cpu.generation = pid;
+        }
+    }
+    Some(())
+}
+
+fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, result: Option<()>) -> Option<()> {
+    if COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessGrants::EXEC_GROUP) && (!cpu.alive || result.is_none()) {
+        // The worker may already be reading the pipes or waiting for this PID.
+        let status = VM_SCHEDULES[0].exit_code.load(Ordering::Acquire);
+        let clean_exit = result.is_some() && !cpu.alive && status <= u8::MAX.into();
+        if guest_memory_layout::EXEC_THREADS > 1 {
+            for helper in &EXEC_PTHREADS {
+                helper.wait(|thread| thread.alive = false);
+            }
+            VCPU_SCHEDULES[id].cursor.store(0, Ordering::Relaxed);
+        }
+        if clean_exit {
+            // This role has one vCPU. Its queue claim stays held while its
+            // process RAM and VMCS are restored. The worker cannot submit
+            // a new exec until it observes the exec slot released below.
+            let _stopped = VM_SCHEDULES[id].translations.stop(start_application_processors::kick);
+            let (_, pointer) =
+                initialize_image(id, guest_memory::launch_packet_limits::EXEC, true)?;
+            let quantum = VM_SCHEDULES[id].quantum.load(Ordering::Relaxed);
+            cpu.init(
+                hw,
+                pointer,
+                Some(0),
+                vmx::VmEntry::Supervisor((
+                    guest_memory::SHIM_ENTRY as u64,
+                    guest_memory::SHIM_STACK_TOP as u64,
+                )),
+                quantum,
+            )?;
+            cpu.regs.gpr[5] = RAM[id].shim_context(0) as u64;
+            cpu.generation = 1;
+            SUBPROCESS_EXECUTABLE.store(usize::MAX, Ordering::Relaxed);
+            let endpoint = ComponentKind::Process(ProcessGrants::EXEC_GROUP).application_endpoint_index()?;
+            EXEC_GROUP_THREADS.wait(|g| {
+                *g = thread_group::ThreadGroup::with_rpc_endpoints(
+                    endpoint,
+                    guest_memory_layout::EXEC_THREADS,
+                    RAM[vm_index(id)].rpc_endpoints(),
+                );
+                g.syscall().select_file_table(endpoint)
+            })?;
+            VM_SCHEDULES[id].exit_code.store(u32::MAX, Ordering::Relaxed);
+        }
+        let owner = EXEC_LEASE.state();
+        let child_status = if status == u32::MAX {
+            128
+        } else {
+            status as u8
+        };
+        if owner == ForkState::ExecutingChild {
+            cpu_storage(3)?.wait(|_| {
+                FORK_THREADS.wait(|fork_vm| fork_vm.retire_group());
+                FORK_GROUP.retire();
+                RAM[3]
+                    .rpc_endpoints()
+                    .socket_endpoint(3)?
+                    .socket_control()
+                    .vfork_generation
+                    .store(0, Ordering::Release);
+                RAM[LINUX_ID]
+                    .rpc_endpoints()
+                    .socket_endpoint(0)?
+                    .socket_control()
+                    .fork_generation
+                    .store(0, Ordering::Release);
+                Some(())
+            })?;
+            THREADS.wait(|parent| parent.child_exited(child_status));
+        } else if owner != ForkState::ExecutingManagedProcess {
+            let parent = match owner {
+                ForkState::Vforking(LINUX_ID) => &THREADS,
+                ForkState::Vforking(3) => &FORK_THREADS,
+                _ => return None,
+            };
+            parent.wait(|g| g.finish_exec(child_status))?;
+        }
+        EXEC_LEASE.finish(clean_exit);
+        if owner == ForkState::ExecutingManagedProcess {
+            if guest_memory_layout::CONTAINER_PROCESS {
+                let endpoint = guest_memory_layout::exec_thread_endpoint_index(0);
+                RAM[0]
+                    .rpc_endpoints()
+                    .socket_endpoint(endpoint)?
+                    .socket_control()
+                    .exited_generation
+                    .fetch_add(1, Ordering::Release);
+            }
+            MANAGER_EXEC_STATUS.store(
+                if clean_exit { status } else { EXEC_FAULTED },
+                Ordering::Release,
+            );
+            serial_progress_log::record(
+                b"health",
+                0,
+                MANAGER_EXEC_STATUS.load(Ordering::Relaxed),
+            );
+            BELLS.ring(MANAGER_VCPU);
+        }
+    }
+    Some(())
+}
+
+fn restart_application(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, result: Option<()>) -> Option<()> {
+    if id == LINUX_ID
+        && result.is_some()
+        && !cpu.alive
+        && RESTART_REQUESTED.swap(false, Ordering::AcqRel)
+    {
+        let _stopped = VM_SCHEDULES[LINUX_ID].translations.stop(start_application_processors::kick);
+        let pid = THREADS.wait(|group| group.relaunch())?;
+        let (_, pointer) =
+            initialize_image(id, guest_memory::launch_packet_limits::MAIN, true)?;
+        RAM[id]
+            .write(
+                guest_memory::BOOT_INFO
+                    + core::mem::offset_of!(
+                        guest_memory::launch_packet_limits::LaunchPacket,
+                        exec_pid
+                    ),
+                &u64::from(pid).to_le_bytes(),
+            )
+            .then_some(())?;
+        let endpoints = RAM[id].rpc_endpoints();
+        for table in 0..guest_memory_layout::BASE_THREAD_CAPACITY {
+            let packages = endpoints.packages().table(table)?;
+            packages.close_all();
+            let request = endpoints.socket_endpoint(table)?.socket_control();
+            request.fork_generation.store(0, Ordering::Relaxed);
+            request.vfork_generation.store(0, Ordering::Relaxed);
+        }
+        endpoints
+            .socket_endpoint(0)?
+            .socket_control()
+            .service_generation
+            .store(pid, Ordering::Release);
+        cpu.init(
+            hw,
+            pointer,
+            Some(0),
+            vmx::VmEntry::Supervisor((
+                guest_memory::SHIM_ENTRY as u64,
+                guest_memory::SHIM_STACK_TOP as u64,
+            )),
+            VM_SCHEDULES[id].quantum.load(Ordering::Relaxed),
+        )?;
+        cpu.regs.gpr[5] = RAM[id].shim_context(0) as u64;
+        cpu.generation = pid;
+        VM_SCHEDULES[id].exit_code.store(u32::MAX, Ordering::Relaxed);
+        THREADS.wait(|group| publish_thread_contexts(group));
+    }
+    Some(())
+}
+
 const NAMESPACE_BASE: usize = 6;
 const DEVICE_HANDLE: usize = RPC_ENDPOINT_BASE + guest_memory_layout::APPLICATION_ENDPOINTS;
 const MEMORY_BASE: usize = DEVICE_HANDLE + 1;
@@ -1441,7 +1487,7 @@ impl ResourceManagerState {
         if op & !255 == REVOKE {
             let _closed = t
                 .is_page()
-                .then(|| TRANSLATIONS[vm].stop(start_application_processors::kick));
+                .then(|| VM_SCHEDULES[vm].translations.stop(start_application_processors::kick));
             caps.wait(|space| {
                 t.revoke(space, |index| {
                     EPTS[vm].wait(|ept| ept.set_grant(&RAM[vm], index, None))
@@ -1493,7 +1539,7 @@ impl ResourceManagerState {
                         || (self.banks[vm].is_some()
                             && CONTAINER_OWNER[vm].owner().is_some()))
                         && affinity(id) != 0
-                        && QUANTA[vm].load(Ordering::Relaxed) != 0
+                        && VM_SCHEDULES[vm].quantum.load(Ordering::Relaxed) != 0
                 } else {
                     self.created[QUEUE_BASES[vm]]
                 };
@@ -1505,7 +1551,7 @@ impl ResourceManagerState {
                 if stopped || service_unowned || !eligible || *self.created.get(id)? {
                     u32::MAX
                 } else {
-                    let _closed = TRANSLATIONS[vm].stop(start_application_processors::kick);
+                    let _closed = VM_SCHEDULES[vm].translations.stop(start_application_processors::kick);
                     let pointer = if is_leader {
                         if let Some(reservation) = self.banks[vm] {
                             RAM[vm].assign_bank(reservation.memory_bank_index)?;
@@ -1522,19 +1568,19 @@ impl ResourceManagerState {
                     } else {
                         EPTS[vm].wait(|ept| ept.pointer())
                     };
-                    VMCS_INDEX[id].store(self.vmcs_assignments.allocate(id)?, Ordering::Release);
-                    init_vcpu(hw, vm, id, pointer, QUANTA[vm].load(Ordering::Relaxed))?;
+                    VCPU_SCHEDULES[id].vmcs_index.store(self.vmcs_assignments.allocate(id)?, Ordering::Release);
+                    init_vcpu(hw, vm, id, pointer, VM_SCHEDULES[vm].quantum.load(Ordering::Relaxed))?;
                     self.cpu.select()?; // VMCS initialization selected the new vCPU.
                     if parked {
                         BELLS.wait(id);
                     }
-                    ADMISSION[id]
+                    VCPU_SCHEDULES[id].admission
                         .provision(false, is_leader && COMPONENTS[vm].fork_vm_index().is_none())?;
                     self.created[id] = true;
                     if is_leader {
                         serial_progress_log::record(b"created", vm, id as u32);
                     }
-                    let count = REMAINING[vm].fetch_add(1, Ordering::AcqRel) + 1;
+                    let count = VM_SCHEDULES[vm].remaining.fetch_add(1, Ordering::AcqRel) + 1;
                     if DIAGNOSTIC && vm < ORIGINAL_VMS {
                         RAM[1].write(
                             guest_memory_layout::TEST_REPORT
@@ -1552,11 +1598,9 @@ impl ResourceManagerState {
                 if vm == 2 && target.is_leader() && enabled {
                     serial_progress_log::record(b"resume", vm, 0);
                 }
-                let _closed = TRANSLATIONS
-                    .get(vm)?
+                let _closed = VM_SCHEDULES.get(vm)?.translations
                     .stop(start_application_processors::kick);
-                let changed = ADMISSION
-                    .get(id)?
+                let changed = VCPU_SCHEDULES.get(id)?.admission
                     .activate(enabled);
                 if changed.is_none() {
                     u32::MAX
@@ -1564,15 +1608,15 @@ impl ResourceManagerState {
                     && vm == LINUX_ID
                     && THREADS.wait(|group| group.admit_thread(target.local_index())).is_none()
                 {
-                    ADMISSION[id].activate(false)?;
+                    VCPU_SCHEDULES[id].admission.activate(false)?;
                     u32::MAX
                 } else {
                     BELLS.tick();
                     0
                 }
             }
-            Some(RuntimeRequest::ExitStatus(VmId(vm))) => EXIT_CODES[vm].load(Ordering::Acquire),
-            Some(RuntimeRequest::Count(VmId(vm))) => REMAINING.get(vm)?.load(Ordering::Acquire),
+            Some(RuntimeRequest::ExitStatus(VmId(vm))) => VM_SCHEDULES[vm].exit_code.load(Ordering::Acquire),
+            Some(RuntimeRequest::Count(VmId(vm))) => VM_SCHEDULES.get(vm)?.remaining.load(Ordering::Acquire),
             Some(RuntimeRequest::HeapPages { vm: VmId(vm), pages }) => match (
                 self.banks[vm].as_mut(),
                 guest_memory::HeapBudget::pages(pages),
@@ -1590,12 +1634,12 @@ impl ResourceManagerState {
             // Once a VMCS is attached to a core, changing its affinity requires
             // an explicit detach on that core. Placement is fixed at creation.
             Some(RuntimeRequest::Placement { vm: VmId(vm), mask }) if !self.created[QUEUE_BASES[vm]] => {
-                PLACEMENT[vm].store(mask, Ordering::Release);
+                VM_SCHEDULES[vm].placement.store(mask, Ordering::Release);
                 0
             }
             Some(RuntimeRequest::Placement { .. }) => u32::MAX,
             Some(RuntimeRequest::Quantum { vm: VmId(vm), ticks }) => {
-                QUANTA.get(vm)?.store(ticks, Ordering::Release);
+                VM_SCHEDULES.get(vm)?.quantum.store(ticks, Ordering::Release);
                 0
             }
             None if op & !255 == FIND_CONTROL && value == 0 => {
@@ -1660,11 +1704,11 @@ impl ResourceManagerState {
                 }) {
                     Some(VmId(owner)) => {
                         let mut live = 0;
-                        for (vm, count) in REMAINING.iter().enumerate() {
+                        for (vm, count) in VM_SCHEDULES.iter().map(|vm| &vm.remaining).enumerate() {
                             if !same_container(vm, owner) {
                                 continue;
                             }
-                            for admission in &ADMISSION[QUEUE_BASES[vm]..QUEUE_BASES[vm + 1]] {
+                            for admission in VCPU_SCHEDULES[QUEUE_BASES[vm]..QUEUE_BASES[vm + 1]].iter().map(|vcpu| &vcpu.admission) {
                                 admission.request_retirement();
                             }
                             live += count.load(Ordering::Acquire);
@@ -1673,7 +1717,7 @@ impl ResourceManagerState {
                             for (vm, caps) in CAPS.iter().enumerate() {
                                 if same_container(vm, owner) {
                                     let _closed =
-                                        TRANSLATIONS[vm].stop(start_application_processors::kick);
+                                        VM_SCHEDULES[vm].translations.stop(start_application_processors::kick);
                                     caps.wait(|space| *space = CapabilityTable::new());
                                     if !self.created[QUEUE_BASES[vm]] {
                                         continue;
@@ -1687,9 +1731,9 @@ impl ResourceManagerState {
                                         if !self.created[id] {
                                             continue;
                                         }
-                                        FUTEX_STATE[id].clear();
+                                        VCPU_SCHEDULES[id].futex.clear();
                                         cpu_storage(id)?.wait(|cpu| *cpu = vmx::VirtualCpu::new());
-                                        VMCS_INDEX[id].store(VCPUS, Ordering::Release);
+                                        VCPU_SCHEDULES[id].vmcs_index.store(VCPUS, Ordering::Release);
                                         self.vmcs_assignments.release(id)?;
                                     }
                                 }
@@ -1791,7 +1835,7 @@ impl ResourceManagerState {
                 let ns = u64::from(op & 255);
                 match self.authority.get(ns) {
                     Some(CapabilityRight::Namespace(VmId(vm)))
-                        if COMPONENTS[vm] == ComponentKind::NicDriver && REMAINING[vm].load(Ordering::Relaxed) != 0 =>
+                        if COMPONENTS[vm] == ComponentKind::NicDriver && VM_SCHEDULES[vm].remaining.load(Ordering::Relaxed) != 0 =>
                     {
                         CAPS[vm]
                             .wait(|dest| {
@@ -1853,7 +1897,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
         ComponentKind::Process(ProcessGrants::FORK_GROUP) if FORK_GROUP.uses_exec_image() => 2,
         ComponentKind::Process(ProcessGrants { fork_vm: Some(fork_vm), .. }) => match fork_vm_parent(fork_vm) {
             Some(ComponentKind::Process(ProcessGrants::FORK_GROUP) | ComponentKind::Process(ProcessGrants::EXEC_GROUP)) => 2,
-            Some(ComponentKind::Process(ProcessGrants { fork_vm: Some(parent), .. })) => FORK_VM_IMAGE[parent].load(Ordering::Relaxed).max(1),
+            Some(ComponentKind::Process(ProcessGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].image.load(Ordering::Relaxed).max(1),
             _ => 1,
         },
         _ => 1,
@@ -1881,12 +1925,12 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     } else if role.fork_vm_index().is_some_and(is_application_fork_vm) {
         let fork_vm = i.checked_sub(ORIGINAL_VMS)?;
         let inherited = match fork_vm_parent(fork_vm) {
-            Some(ComponentKind::Process(ProcessGrants { fork_vm: Some(parent), .. })) => FORK_VM_EXECUTABLE[parent].load(Ordering::Relaxed),
+            Some(ComponentKind::Process(ProcessGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].executable.load(Ordering::Relaxed),
             Some(ComponentKind::Process(ProcessGrants::EXEC_GROUP)) => SUBPROCESS_EXECUTABLE.load(Ordering::Relaxed),
             Some(ComponentKind::Process(ProcessGrants::APPLICATION)) | None => usize::MAX,
             _ => return None,
         };
-        FORK_VM_EXECUTABLE[fork_vm].store(inherited, Ordering::Relaxed);
+        FORK_VMS[fork_vm].executable.store(inherited, Ordering::Relaxed);
         if let Some(path) = guest_memory::workload::EXECUTABLES.get(inherited) {
             RAM[i]
                 .image_files()
@@ -1907,11 +1951,11 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
         let image = process_image(guest_memory_layout::fork_vm_bank(fork_vm));
         let (programs, initial, leader) = (image.programs, image.launch?.1, &image.executable);
         let inherited = match fork_vm_parent(fork_vm) {
-            Some(ComponentKind::Process(ProcessGrants { fork_vm: Some(parent), .. })) => FORK_VM_EXECUTABLE[parent].load(Ordering::Relaxed),
+            Some(ComponentKind::Process(ProcessGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].executable.load(Ordering::Relaxed),
             Some(ComponentKind::Process(ProcessGrants { image: Some(_), .. })) | None => leader.load(Ordering::Relaxed),
             _ => return None,
         };
-        FORK_VM_EXECUTABLE[fork_vm].store(inherited, Ordering::Relaxed);
+        FORK_VMS[fork_vm].executable.store(inherited, Ordering::Relaxed);
         let path = programs
             .get(inherited)
             .map(|s| s.as_bytes())
@@ -1932,7 +1976,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
             .1
     };
     if let Some(fork_vm) = role.fork_vm_index() {
-        FORK_VM_IMAGE[fork_vm].store(kind, Ordering::Relaxed);
+        FORK_VMS[fork_vm].image.store(kind, Ordering::Relaxed);
     }
     let loaded = initialize_elf(i, argument, reload, image)?;
     if let Some((packet, path)) = launch {
@@ -2146,6 +2190,212 @@ fn elapsed_ms() -> Option<u64> {
     Some(s * 1000 + n / 1_000_000)
 }
 
+const USER_PAGE_FAULT: u64 = 0x8000_0b0e;
+
+enum ThreadEntry { Ready, Blocked, Mapping }
+
+fn prepare_thread(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, expected_tid: Option<u32>, g: &mut thread_group::ThreadGroup) -> Option<ThreadEntry> {
+    let role = COMPONENTS[vm_index(id)];
+    let ram = &RAM[vm_index(id)];
+    // A pooled VMCS belongs to the selected thread incarnation. The
+    // slot may have been recycled while the scheduler took its lock.
+    if expected_tid.is_some_and(|tid| g.pooled_helper(thread_index).map(|(_, id)| id) != Some(tid))
+    {
+        return Some(ThreadEntry::Blocked);
+    }
+    if thread_index != 0 && g.vfork_active() {
+        return Some(ThreadEntry::Blocked);
+    }
+    if role == ComponentKind::Process(ProcessGrants::FORK_GROUP) && FORK_GROUP.take_first_entry() {
+        cpu.generation = 0;
+    }
+    // Under the group lock only prepare can consume a pending timeout.
+    // An earlier wake or signal already removed or replaced the wait.
+    let timed = PROFILE && g.pending_futex_timeout(thread_index);
+    let (generation, regs, select) = cpu.preparation();
+    let ready = g.prepare_for_entry(thread_index, generation, ram, regs, select)?;
+    if timed && !g.pending_futex_timeout(thread_index) {
+        EXIT_PAGES[id].futex_timeout();
+    }
+    if ready {
+        if let Some(rip) = g.syscall().script_retry() {
+            vmx::resume_syscall(rip)?;
+        }
+    }
+    if !ready && g.syscall().mapping_ready() {
+        return Some(ThreadEntry::Mapping);
+    }
+    if !ready
+        && (matches!(
+            role,
+            ComponentKind::Process(ProcessGrants { image: Some(_), .. }) | ComponentKind::Process(ProcessGrants { fork_vm: Some(_), .. })
+        ) || role == ComponentKind::Process(ProcessGrants::EXEC_GROUP) && guest_memory_layout::EXEC_THREADS > 1
+            || role == ComponentKind::Process(ProcessGrants::FORK_GROUP)
+                && guest_memory_layout::CORE_THREADS > 1
+                && FORK_GROUP.has_exec_parent())
+    {
+        // Several threads share this vCPU. Parking its queue claim
+        // for one pending call would also park unrelated threads.
+        if g.syscall().needs_clock() {
+            ram.rpc_endpoints().set_clock(g.syscall().endpoint_index(), true);
+        }
+    } else if !ready {
+        if let Some(endpoint) = g.syscall().waiting_endpoint_index() {
+            if g.syscall().needs_clock() {
+                ram.rpc_endpoints().set_clock(endpoint, true);
+            }
+            let rpc_endpoint = ram.rpc_endpoints().socket_endpoint(endpoint)?;
+            VCPU_SCHEDULES[id].reply.publish(endpoint);
+            BELLS.park_socket(id);
+            if rpc_endpoint.arm_for_reply() {
+                if DIAGNOSTIC {
+                    PARKS.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                BELLS.wake_socket(id);
+            }
+        } else if g.futex_waiting(thread_index) {
+            VCPU_SCHEDULES[id].futex.publish(g.wait_deadline(thread_index));
+            BELLS.wait(id);
+        }
+    } else {
+        let endpoint = g.syscall().endpoint_index();
+        let rpc_endpoint = ram.rpc_endpoints().socket_endpoint(endpoint)?;
+        if rpc_endpoint.own.waiting_for_reply.load(Ordering::Relaxed) != 0 {
+            rpc_endpoint.own.waiting_for_reply.store(0, Ordering::Relaxed);
+        }
+        ram.rpc_endpoints().set_clock(endpoint, false);
+    }
+    Some(if ready { ThreadEntry::Ready } else { ThreadEntry::Blocked })
+}
+
+fn record_vm_exit(id: usize, core: usize, reason: u64) -> Option<()> {
+    let current_vm = vm_index(id);
+    let role = COMPONENTS[vm_index(id)];
+    const CONTROL_REGISTER_EXIT: u64 = 28;
+    if PROFILE && reason == CONTROL_REGISTER_EXIT {
+        EXIT_PAGES[id].control_register(vmx::read(vmcs_fields::EXIT_QUALIFICATION)?);
+    }
+    if option_env!("MONITOR_SERIAL") == Some("1") && role == ComponentKind::Process(ProcessGrants::SHARED_POOL) {
+        static EXITS: AtomicU64 = AtomicU64::new(0);
+        let sample = EXITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if sample <= 4 || sample.is_power_of_two() {
+            serial_progress_log::record(b"vmexit", current_vm, reason as u32);
+        }
+    }
+    if DIAGNOSTIC {
+        // CPU lock covers this vCPU’s mask. Record an actual VM run, after exit.
+        let addr = guest_memory_layout::TEST_REPORT + 160 + id * 4;
+        let mut bytes = [0; 4];
+        RAM[1].read(addr, &mut bytes);
+        let seen = u32::from_le_bytes(bytes);
+        if seen & (1 << core) == 0 {
+            if id < FORK_VM_QUEUE_BASE {
+                RAM[1].write(addr, &(seen | (1 << core)).to_le_bytes());
+            }
+        }
+    }
+    Some(())
+}
+
+fn handle_shim_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, thread_index: usize, guest_ticks: Option<u64>) -> Option<bool> {
+    let ram = &RAM[vm_index(id)];
+    let threads = thread_group(vm_index(id));
+    if PROFILE && reason == CPUID_EXIT {
+        EXIT_PAGES[id].helper(cpu.regs.gpr[0]);
+    }
+    if reason == CPUID_EXIT
+        && cpu.regs.gpr[0] == u64::from(shim_local_syscalls::CLOCK_SAMPLE)
+    {
+        let (seconds, nanos) = match cpu.regs.gpr[2] {
+            3 => guest_ticks.and_then(|ticks| {
+                let ms = ticks.checked_div(tsc_ticks::ticks_for_us(1000))?;
+                Some((ms / 1000, ms % 1000 * 1_000_000))
+            }),
+            _ => None,
+        }
+        .unwrap_or((u64::MAX, 0));
+        cpu.regs.gpr[1] = nanos;
+        cpu.regs.gpr[0] = u64::from(seconds as u32);
+        cpu.regs.gpr[3] = seconds >> 32;
+        vmx::advance()?;
+        return Some(true);
+    }
+    if reason == CPUID_EXIT {
+        if let Some(op) = CopyOp::decode(cpu.regs.gpr[0]) {
+            let (a, b, arg) = (
+                cpu.regs.gpr[5] as usize,
+                cpu.regs.gpr[4] as usize,
+                cpu.regs.gpr[3],
+            );
+            let value = threads.wait(|_| match op {
+                CopyOp::Output => ram.copy_shim_output(thread_index, a, b, arg as usize).then_some(0),
+                CopyOp::ExchangeWord => shim_local_syscalls::exchange_user(
+                    a,
+                    b,
+                    arg.to_le_bytes(),
+                    |src, dst| ram.copy_in(src, dst).is_ok(),
+                    |dst, src| ram.copy_out(dst, src),
+                )
+                .map(u64::from_le_bytes),
+            });
+            cpu.regs.gpr[0] = u64::from(value.is_none());
+            cpu.regs.gpr[3] = value.unwrap_or(0);
+            vmx::advance()?;
+        return Some(true);
+        }
+    }
+    if reason == 0 && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == USER_PAGE_FAULT
+    {
+        if let Some(fix) = shim_local_syscalls::copy_fixup(
+            vmx::read(vmcs_fields::GUEST_RIP)? as usize,
+            vmx::read(vmcs_fields::EXIT_QUALIFICATION)? as usize,
+            cpu.regs.gpr[5] as usize,
+            cpu.regs.gpr[4] as usize,
+        ) {
+            vmx::resume_syscall(fix as u64)?;
+            return Some(true);
+        }
+    }
+    if reason == TIMER_EXIT {
+        return Some(true);
+    }
+    Some(false)
+}
+
+fn resolve_memory_fault(id: usize, page_fault: bool, ring3: bool, reason: u64) -> Option<bool> {
+    let role = COMPONENTS[vm_index(id)];
+    let ram = &RAM[vm_index(id)];
+    let threads = thread_group(vm_index(id));
+    if page_fault {
+        let addr = vmx::read(vmcs_fields::EXIT_QUALIFICATION)? as usize;
+        let error = vmx::read(vmcs_fields::EXIT_INTERRUPTION_ERROR)? as u32;
+        if threads.wait(|_| ram.sparse_page_fault(addr, error)) {
+            check_tables(vm_index(id));
+            return Some(true);
+        }
+    }
+    if ring3 && role.uses_linux_shim() && reason == 48 && {
+        let address = vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)? as usize;
+        let access = vmx::read(vmcs_fields::EXIT_QUALIFICATION)?;
+        threads.wait(|_| {
+            let handled = (access & 7 == 4 && ram.sparse_fetch(address))
+                || match role {
+                    ComponentKind::Process(ProcessGrants::APPLICATION) => ram.code_fault(address, access),
+                    ComponentKind::Process(ProcessGrants { fork_vm: Some(_), .. }) => ram.seal_callback(address, access),
+                    _ => false,
+                };
+            if handled {
+                check_tables(vm_index(id));
+            }
+            handled
+        })
+    } {
+        return Some(true);
+    }
+    Some(false)
+}
+
 fn step(
     hw: &vmx::VmxHardware,
     cpu: &mut vmx::VirtualCpu,
@@ -2185,91 +2435,20 @@ fn step(
             }
         }
     }
-    let translations = &TRANSLATIONS[vm_index(id)];
+    let translations = &VM_SCHEDULES[vm_index(id)].translations;
     let Some(permit) = translations.enter(core) else {
         return Some(());
     };
     // A core can claim a turn just before the manager suspends this slot.
     // Recheck under the same gate that serializes suspension with guest entry.
-    if !ADMISSION[id].runnable() {
+    if !VCPU_SCHEDULES[id].admission.runnable() {
         return Some(());
     }
     if role.uses_linux_shim() {
-        let mut mapping = false;
-        if !threads.wait(|g| {
-            // A pooled VMCS belongs to the selected thread incarnation. The
-            // slot may have been recycled while the scheduler took its lock.
-            if expected_tid.is_some_and(|tid| g.pooled_helper(thread_index).map(|(_, id)| id) != Some(tid))
-            {
-                return Some(false);
-            }
-            if thread_index != 0 && g.vfork_active() {
-                return Some(false);
-            }
-            if role == ComponentKind::Process(ProcessGrants::FORK_GROUP) && FORK_GROUP.take_first_entry() {
-                cpu.generation = 0;
-            }
-            // Under the group lock only prepare can consume a pending timeout.
-            // An earlier wake or signal already removed or replaced the wait.
-            let timed = PROFILE && g.pending_futex_timeout(thread_index);
-            let (generation, regs, select) = cpu.preparation();
-            let ready = g.prepare_for_entry(thread_index, generation, ram, regs, select)?;
-            if timed && !g.pending_futex_timeout(thread_index) {
-                EXIT_PAGES[id].futex_timeout();
-            }
-            if ready {
-                if let Some(rip) = g.syscall().script_retry() {
-                    vmx::resume_syscall(rip)?;
-                }
-            }
-            if !ready && g.syscall().mapping_ready() {
-                mapping = true;
-                return Some(false);
-            }
-            if !ready
-                && (matches!(
-                    role,
-                    ComponentKind::Process(ProcessGrants { image: Some(_), .. }) | ComponentKind::Process(ProcessGrants { fork_vm: Some(_), .. })
-                ) || role == ComponentKind::Process(ProcessGrants::EXEC_GROUP) && guest_memory_layout::EXEC_THREADS > 1
-                    || role == ComponentKind::Process(ProcessGrants::FORK_GROUP)
-                        && guest_memory_layout::CORE_THREADS > 1
-                        && FORK_GROUP.has_exec_parent())
-            {
-                // Several threads share this vCPU. Parking its queue claim
-                // for one pending call would also park unrelated threads.
-                if g.syscall().needs_clock() {
-                    ram.rpc_endpoints().set_clock(g.syscall().endpoint_index(), true);
-                }
-            } else if !ready {
-                if let Some(endpoint) = g.syscall().waiting_endpoint_index() {
-                    if g.syscall().needs_clock() {
-                        ram.rpc_endpoints().set_clock(endpoint, true);
-                    }
-                    let rpc_endpoint = ram.rpc_endpoints().socket_endpoint(endpoint)?;
-                    REPLY_HINTS[id].publish(endpoint);
-                    BELLS.park_socket(id);
-                    if rpc_endpoint.arm_for_reply() {
-                        if DIAGNOSTIC {
-                            PARKS.fetch_add(1, Ordering::Relaxed);
-                        }
-                    } else {
-                        BELLS.wake_socket(id);
-                    }
-                } else if g.futex_waiting(thread_index) {
-                    FUTEX_STATE[id].publish(g.wait_deadline(thread_index));
-                    BELLS.wait(id);
-                }
-            } else {
-                let endpoint = g.syscall().endpoint_index();
-                let rpc_endpoint = ram.rpc_endpoints().socket_endpoint(endpoint)?;
-                if rpc_endpoint.own.waiting_for_reply.load(Ordering::Relaxed) != 0 {
-                    rpc_endpoint.own.waiting_for_reply.store(0, Ordering::Relaxed);
-                }
-                ram.rpc_endpoints().set_clock(endpoint, false);
-            }
-            Some(ready)
-        })? {
-            if mapping {
+        match threads.wait(|group| prepare_thread(cpu, id, thread_index, expected_tid, group))? {
+            ThreadEntry::Ready => {}
+            ThreadEntry::Blocked => return Some(()),
+            ThreadEntry::Mapping => {
                 drop(permit);
                 let _stopped = translations.stop(start_application_processors::kick);
                 threads.wait(|g| {
@@ -2277,8 +2456,8 @@ fn step(
                         g.syscall().finish_mapping(ram);
                     }
                 });
+                return Some(());
             }
-            return Some(());
         }
         if DIAGNOSTIC
             && role == ComponentKind::Process(ProcessGrants::APPLICATION)
@@ -2313,96 +2492,20 @@ fn step(
     let guest_ticks = elapsed
         .and_then(|ticks| threads.wait(|group| group.charge_guest(thread_index, thread_group::ThreadId(cpu.generation), ticks)));
     *previous = Some(current_vm);
-    const CONTROL_REGISTER_EXIT: u64 = 28;
-    if PROFILE && reason == CONTROL_REGISTER_EXIT {
-        EXIT_PAGES[id].control_register(vmx::read(vmcs_fields::EXIT_QUALIFICATION)?);
-    }
-    if option_env!("MONITOR_SERIAL") == Some("1") && role == ComponentKind::Process(ProcessGrants::SHARED_POOL) {
-        static EXITS: AtomicU64 = AtomicU64::new(0);
-        let sample = EXITS.fetch_add(1, Ordering::Relaxed) + 1;
-        if sample <= 4 || sample.is_power_of_two() {
-            serial_progress_log::record(b"vmexit", current_vm, reason as u32);
-        }
-    }
-    if DIAGNOSTIC {
-        // CPU lock covers this vCPU’s mask. Record an actual VM run, after exit.
-        let addr = guest_memory_layout::TEST_REPORT + 160 + id * 4;
-        let mut bytes = [0; 4];
-        RAM[1].read(addr, &mut bytes);
-        let seen = u32::from_le_bytes(bytes);
-        if seen & (1 << core) == 0 {
-            if id < FORK_VM_QUEUE_BASE {
-                RAM[1].write(addr, &(seen | (1 << core)).to_le_bytes());
-            }
-        }
-    }
+    record_vm_exit(id, core, reason)?;
     // Host interrupts and preemption may interrupt the initial guest IRET frame.
     let in_shim = !ring3 && role.uses_linux_shim() && {
         let rip = usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?;
         (guest_memory::SHIM_ENTRY..guest_memory::SHIM_ENTRY + guest_memory::PAGE).contains(&rip)
     };
-    if PROFILE && in_shim && reason == CPUID_EXIT {
-        EXIT_PAGES[id].helper(cpu.regs.gpr[0]);
-    }
-    if in_shim
-        && reason == CPUID_EXIT
-        && cpu.regs.gpr[0] == u64::from(shim_local_syscalls::CLOCK_SAMPLE)
-    {
-        let (seconds, nanos) = match cpu.regs.gpr[2] {
-            3 => guest_ticks.and_then(|ticks| {
-                let ms = ticks.checked_div(tsc_ticks::ticks_for_us(1000))?;
-                Some((ms / 1000, ms % 1000 * 1_000_000))
-            }),
-            _ => None,
-        }
-        .unwrap_or((u64::MAX, 0));
-        cpu.regs.gpr[1] = nanos;
-        cpu.regs.gpr[0] = u64::from(seconds as u32);
-        cpu.regs.gpr[3] = seconds >> 32;
-        return vmx::advance();
-    }
-    if in_shim && reason == CPUID_EXIT {
-        if let Some(op) = CopyOp::decode(cpu.regs.gpr[0]) {
-            let (a, b, arg) = (
-                cpu.regs.gpr[5] as usize,
-                cpu.regs.gpr[4] as usize,
-                cpu.regs.gpr[3],
-            );
-            let value = threads.wait(|_| match op {
-                CopyOp::Output => ram.copy_shim_output(thread_index, a, b, arg as usize).then_some(0),
-                CopyOp::ExchangeWord => shim_local_syscalls::exchange_user(
-                    a,
-                    b,
-                    arg.to_le_bytes(),
-                    |src, dst| ram.copy_in(src, dst).is_ok(),
-                    |dst, src| ram.copy_out(dst, src),
-                )
-                .map(u64::from_le_bytes),
-            });
-            cpu.regs.gpr[0] = u64::from(value.is_none());
-            cpu.regs.gpr[3] = value.unwrap_or(0);
-            return vmx::advance();
-        }
+    if in_shim && handle_shim_exit(cpu, id, reason, thread_index, guest_ticks)? {
+        return Some(());
     }
     if CHECK_TABLES && ring3 && role.uses_linux_shim() {
         assert_eq!(
             vmx::read(vmcs_fields::GUEST_CR3)?,
             guest_memory::guest_page_tables::PROCESS_ROOT as u64
         );
-    }
-    if in_shim && reason == 0 && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == USER_PAGE_FAULT
-    {
-        if let Some(fix) = shim_local_syscalls::copy_fixup(
-            vmx::read(vmcs_fields::GUEST_RIP)? as usize,
-            vmx::read(vmcs_fields::EXIT_QUALIFICATION)? as usize,
-            cpu.regs.gpr[5] as usize,
-            cpu.regs.gpr[4] as usize,
-        ) {
-            return vmx::resume_syscall(fix as u64);
-        }
-    }
-    if in_shim && reason == TIMER_EXIT {
-        return Some(());
     }
     drop(permit);
     // Worker exits can retire all threads or publish a replacement process.
@@ -2412,7 +2515,6 @@ fn step(
     let stop_fork_vm = concurrent_fork_vm && (forwarded || reason == 0 || reason == 48);
     let stop_for_syscall = syscall_route.is_some_and(|r| r != SyscallRoute::Concurrent);
     // VMX reports the faulting linear address in EXIT_QUALIFICATION for #PF.
-    const USER_PAGE_FAULT: u64 = 0x8000_0b0e;
     let page_fault = role.uses_linux_shim()
         && ring3
         && reason == 0
@@ -2427,7 +2529,7 @@ fn step(
             })
         });
     if stop_fork_vm
-        && (!ADMISSION[id].runnable()
+        && (!VCPU_SCHEDULES[id].admission.runnable()
             || !threads.wait(|group| group.select_live(thread_index, thread_group::ThreadId(cpu.generation))))
     {
         return Some(());
@@ -2452,30 +2554,7 @@ fn step(
             return handle_syscall_exit(cpu, id, thread_index, rip, started, _exclusive);
         }
     }
-    if page_fault {
-        let addr = vmx::read(vmcs_fields::EXIT_QUALIFICATION)? as usize;
-        let error = vmx::read(vmcs_fields::EXIT_INTERRUPTION_ERROR)? as u32;
-        if threads.wait(|_| ram.sparse_page_fault(addr, error)) {
-            check_tables(vm_index(id));
-            return Some(());
-        }
-    }
-    if ring3 && role.uses_linux_shim() && reason == 48 && {
-        let address = vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)? as usize;
-        let access = vmx::read(vmcs_fields::EXIT_QUALIFICATION)?;
-        threads.wait(|_| {
-            let handled = (access & 7 == 4 && ram.sparse_fetch(address))
-                || match role {
-                    ComponentKind::Process(ProcessGrants::APPLICATION) => ram.code_fault(address, access),
-                    ComponentKind::Process(ProcessGrants { fork_vm: Some(_), .. }) => ram.seal_callback(address, access),
-                    _ => false,
-                };
-            if handled {
-                check_tables(vm_index(id));
-            }
-            handled
-        })
-    } {
+    if resolve_memory_fault(id, page_fault, ring3, reason)? {
         return Some(());
     }
     // A migrating vCPU must continue the same virtual clock.
@@ -2491,137 +2570,17 @@ fn step(
         && reason == RDTSC_EXIT
         && !ram.image_files().is_empty()
     {
-        static LAST: [AtomicU64; COMPONENTS.len()] = [const { AtomicU64::new(0) }; COMPONENTS.len()];
-        return exit_dispatch::rdtsc(&mut cpu.regs, &LAST[vm_index(id)]);
+        return exit_dispatch::rdtsc(&mut cpu.regs, &VM_SCHEDULES[vm_index(id)].last_tsc);
     }
-    let caps = &CAPS[vm_index(id)];
-    if ring3 && reason == CPUID_EXIT {
-        let op = cpu.regs.gpr[0] as u32;
-        if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
-            let vm = vm_index(id);
-            let access = match op & !255 {
-                MAP_READ => Some(false),
-                MAP_WRITE => Some(true),
-                _ => None,
-            };
-            // Close admission before checking the handle. An authorized call
-            // and its EPT update are serialized against capability revocation.
-            let handle = u64::from(op & 255);
-            if cpu.regs.gpr[2] != 0
-                || !caps.wait(
-                    |s| matches!(s.get(handle), Some(CapabilityRight::Page { vm: VmId(owner), .. }) if owner == vm),
-                )
-            {
-                cpu.regs.gpr[..4].copy_from_slice(&[u64::from(u32::MAX), 0, 0, 0]);
-                return vmx::advance();
-            }
-            let _closed = TRANSLATIONS[vm].stop(start_application_processors::kick);
-            let ok = caps.wait(|s| match s.get(handle) {
-                Some(CapabilityRight::Page { vm: VmId(owner), index }) if owner == vm => {
-                    EPTS[vm].wait(|ept| ept.set_grant(ram, index, access))
-                }
-                _ => None,
-            });
-            if ok.is_some() {
-                check_tables(vm);
-            }
-            cpu.regs.gpr[..4].copy_from_slice(&[
-                if ok.is_some() { 0 } else { u64::from(u32::MAX) },
-                0,
-                0,
-                0,
-            ]);
-            return vmx::advance();
-        }
-    }
-    if ring3
-        && reason == CPUID_EXIT
-        && role == ComponentKind::Service
-        && cpu.regs.gpr[0] as u32 == guest_memory_layout::RANDOM_WORD_LEAF
-    {
-        return exit_dispatch::random_word(&mut cpu.regs);
-    }
-    if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == guest_memory_layout::RETIRE_LEAF {
-        let accepted = caps
-            .wait(|space| {
-                let CapabilityRight::Retire(VmId(target)) = space.get(cpu.regs.gpr[2])? else {
-                    return None;
-                };
-                ADMISSION
-                    .get(*QUEUE_BASES.get(target)?)?
-                    .request_retirement()
-            })
-            .is_some();
-        if accepted {
-            BELLS.tick();
-        }
-        cpu.regs.gpr[0] = if accepted { 0 } else { u64::MAX };
-        return vmx::advance();
-    }
-    if ring3 && reason == CPUID_EXIT && cpu.regs.gpr[0] as u32 == guest_memory_layout::DOORBELL_LEAF
-    {
-        let handled = caps.wait(|space| {
-            match space.get(cpu.regs.gpr[2]) {
-                Some(CapabilityRight::Signal(VmId(target))) => BELLS.ring(*QUEUE_BASES.get(target)?),
-                Some(CapabilityRight::Reply { endpoint_index, vcpu }) => {
-                    let vcpu = vcpu.0;
-                    if !core::ptr::eq(ram.rpc_endpoints(), RAM.get(vm_index(vcpu))?.rpc_endpoints()) {
-                        return None;
-                    }
-                    let local_endpoint = ram.rpc_endpoints().local_reply_index(endpoint_index.0)?;
-                    let endpoint = ram.rpc_endpoints().socket_endpoint(local_endpoint)?;
-                    if endpoint.unread()
-                        && endpoint.own.waiting_for_reply.swap(0, Ordering::AcqRel) != 0
-                    {
-                        BELLS.wake_socket(vcpu);
-                    }
-                    if DIAGNOSTIC {
-                        REPLY_BELLS.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                _ => return Some(false),
-            }
-            Some(true)
-        })?;
-        if handled {
-            return vmx::advance();
-        }
+    if ring3 && reason == CPUID_EXIT && handle_cpuid_exit(cpu, id, device)? {
+        return Some(());
     }
     if ring3
         && (reason == 12
             || (reason == 0 && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == 0x8000_0b0d))
+        && park_waiter(id)?
     {
-        let parked = caps.wait(|space| {
-            if space.get(0) != Some(CapabilityRight::Wait) {
-                return Some(false);
-            }
-            let rip = vmx::read(vmcs_fields::GUEST_RIP)? as usize;
-            if !ram.code_pair(rip, [0xf4, 0xc3]) {
-                return Some(false);
-            }
-            vmx::resume_syscall(rip.checked_add(1)? as u64)?;
-            BELLS.wait(id);
-            Some(true)
-        })?;
-        if parked {
-            return Some(());
-        }
-    }
-    if ring3 && reason == CPUID_EXIT && role.uses_linux_shim() {
-        return exit_dispatch::linux_cpuid(&mut cpu.regs);
-    }
-    if ring3
-        && reason == CPUID_EXIT
-        && cpu.regs.gpr[0] as u32 == nic_driver_calls::LEAF
-        && caps.wait(|space| space.get(0)) == Some(CapabilityRight::Device)
-    {
-        if let Some(result) = device.and_then(|d| d.call(cpu.regs.gpr[2] as u32)) {
-            cpu.regs.gpr[0] = u64::from(result as u32);
-            cpu.regs.gpr[1] = 0;
-            cpu.regs.gpr[2] = 0;
-            cpu.regs.gpr[3] = result >> 32;
-            return vmx::advance();
-        }
+        return Some(());
     }
     if (ring3 || in_shim) && exit_dispatch::interrupt(reason)? {
         return Some(());
@@ -2630,119 +2589,256 @@ fn step(
         return vmx::advance();
     }
     if reason != TIMER_EXIT || !ring3 {
-        if DIAGNOSTIC {
-            if let Some(fork_vm) = role.fork_vm_index() {
-                RAM[1].write(fork_vm_report(fork_vm) + 24, &(1 + reason).to_le_bytes());
-            }
-        }
-        if DIAGNOSTIC
-            && matches!(
-                role,
-                ComponentKind::Process(ProcessGrants::APPLICATION) | ComponentKind::Process(ProcessGrants { fork_vm: Some(_), .. }) | ComponentKind::Process(ProcessGrants::FORK_GROUP) | ComponentKind::Process(ProcessGrants::EXEC_GROUP)
-            )
-        {
-            report_exit(
-                role,
-                true,
-                reason as u32,
-                vmx::read(vmcs_fields::GUEST_RIP)?,
-            );
-            let rsp = vmx::read(vmcs_fields::GUEST_RSP)?;
-            for (i, value) in [
-                vmx::read(vmcs_fields::EXIT_QUALIFICATION)?,
-                rsp,
-                cpu.regs.gpr[5],
-                cpu.regs.gpr[4],
-                cpu.regs.gpr[3],
-                cpu.regs.gpr[2],
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                RAM[1].write(
-                    guest_memory_layout::TEST_REPORT + 32 + 8 * i,
-                    &value.to_le_bytes(),
-                );
-            }
-            if ram.user_range(rsp as usize, 16, false) {
-                let mut stack = [0; 16];
-                ram.read(rsp as usize, &mut stack);
-                RAM[1].write(guest_memory_layout::TEST_REPORT + 80, &stack);
-            }
-            RAM[1].write(
-                guest_memory_layout::TEST_REPORT + 14,
-                &(reason as u16).to_le_bytes(),
-            );
-            RAM[1].write(
-                guest_memory_layout::TEST_REPORT + 16,
-                &vmx::read(vmcs_fields::GUEST_RIP)?.to_le_bytes(),
-            );
-            RAM[1].write(
-                guest_memory_layout::TEST_REPORT + 24,
-                &vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?.to_le_bytes(),
-            );
-        }
-        if let Some(fork_vm) = role.fork_vm_index() {
-            if ring3 && reason == 0 {
-                let info = vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?;
-                if let Some(signal) = thread_group::FatalSignal::from_exception(info) {
-                    // The translation stop excludes peer execution. Reuse only a
-                    // lone leader with no outstanding IPC and no child workers.
-                    // Otherwise retain its occupied thread slots until reset.
-                    let reusable = threads.wait(|group| {
-                        let reusable = thread_index == 0
-                            && group.live_mask() == 1
-                            && group.syscall().waiting_endpoint_index().is_none()
-                            && !(0..guest_memory_layout::FORK_VM_COUNT)
-                                .any(|n| fork_vm_parent(n) == Some(role));
-                        if reusable {
-                            cpu.spin_reply = None;
-                            group.retire_group();
-                            ram.release_shared();
-                        }
-                        reusable
-                    });
-                    stop_fork_vm_vcpus(fork_vm);
-                    drop(_exclusive);
-                    publish_fork_vm_termination(
-                        fork_vm,
-                        thread_group::ProcessTermination::Signal(signal),
-                    )?;
-                    cpu.alive = reusable;
-                    return Some(());
-                }
-            }
-        }
-        if reason == 48 && option_env!("MONITOR_SERIAL") == Some("1") {
-            serial_progress_log::record(
-                b"fault-page",
-                vm_index(id),
-                (vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)? >> 12) as u32,
-            );
-        }
-        serial_progress_log::record(b"fault", vm_index(id), reason as u32);
-        if DIAGNOSTIC && reason == 48 {
-            // Last fatal EPT violation. Interpretation belongs to the diagnostic client.
-            let base = guest_memory_layout::TEST_REPORT + guest_memory_layout::REPORT_EPT;
-            let origin = ((vm_index(id) as u64) << 32) | u64::from(ring3);
-            RAM[1].write(base, &origin.to_le_bytes());
-            RAM[1].write(
-                base + 8,
-                &vmx::read(vmcs_fields::EXIT_QUALIFICATION)?.to_le_bytes(),
-            );
-            RAM[1].write(
-                base + 16,
-                &vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)?.to_le_bytes(),
-            );
-        }
-        // A privilege failure or unsupported exit retires only this guest.
-        cpu.alive = false;
-        if role == ComponentKind::NicDriver {
-            pci_configuration::command(pci_configuration::DeviceAccess::Disabled);
-        }
+        return handle_unexpected_exit(cpu, id, thread_index, reason, ring3, _exclusive);
     }
     Some(())
 }
+
+fn handle_mapping_call(cpu: &mut vmx::VirtualCpu, id: usize, op: u32) -> Option<()> {
+    let caps = &CAPS[vm_index(id)];
+    let ram = &RAM[vm_index(id)];
+    let vm = vm_index(id);
+    let access = match op & !255 {
+        MAP_READ => Some(false),
+        MAP_WRITE => Some(true),
+        _ => None,
+    };
+    // Close admission before checking the handle. An authorized call
+    // and its EPT update are serialized against capability revocation.
+    let handle = u64::from(op & 255);
+    if cpu.regs.gpr[2] != 0
+        || !caps.wait(
+            |s| matches!(s.get(handle), Some(CapabilityRight::Page { vm: VmId(owner), .. }) if owner == vm),
+        )
+    {
+        cpu.regs.gpr[..4].copy_from_slice(&[u64::from(u32::MAX), 0, 0, 0]);
+        return vmx::advance();
+    }
+    let _closed = VM_SCHEDULES[vm].translations.stop(start_application_processors::kick);
+    let ok = caps.wait(|s| match s.get(handle) {
+        Some(CapabilityRight::Page { vm: VmId(owner), index }) if owner == vm => {
+            EPTS[vm].wait(|ept| ept.set_grant(ram, index, access))
+        }
+        _ => None,
+    });
+    if ok.is_some() {
+        check_tables(vm);
+    }
+    cpu.regs.gpr[..4].copy_from_slice(&[
+        if ok.is_some() { 0 } else { u64::from(u32::MAX) },
+        0,
+        0,
+        0,
+    ]);
+    return vmx::advance();
+}
+
+fn handle_retirement_call(cpu: &mut vmx::VirtualCpu, id: usize) -> Option<()> {
+    let caps = &CAPS[vm_index(id)];
+    let accepted = caps
+        .wait(|space| {
+            let CapabilityRight::Retire(VmId(target)) = space.get(cpu.regs.gpr[2])? else {
+                return None;
+            };
+            VCPU_SCHEDULES.get(*QUEUE_BASES.get(target)?)?.admission
+                .request_retirement()
+        })
+        .is_some();
+    if accepted {
+        BELLS.tick();
+    }
+    cpu.regs.gpr[0] = if accepted { 0 } else { u64::MAX };
+    return vmx::advance();
+}
+
+fn ring_doorbell(cpu: &mut vmx::VirtualCpu, id: usize) -> Option<bool> {
+    let caps = &CAPS[vm_index(id)];
+    let ram = &RAM[vm_index(id)];
+    let handled = caps.wait(|space| {
+        match space.get(cpu.regs.gpr[2]) {
+            Some(CapabilityRight::Signal(VmId(target))) => BELLS.ring(*QUEUE_BASES.get(target)?),
+            Some(CapabilityRight::Reply { endpoint_index, vcpu }) => {
+                let vcpu = vcpu.0;
+                if !core::ptr::eq(ram.rpc_endpoints(), RAM.get(vm_index(vcpu))?.rpc_endpoints()) {
+                    return None;
+                }
+                let local_endpoint = ram.rpc_endpoints().local_reply_index(endpoint_index.0)?;
+                let endpoint = ram.rpc_endpoints().socket_endpoint(local_endpoint)?;
+                if endpoint.unread()
+                    && endpoint.own.waiting_for_reply.swap(0, Ordering::AcqRel) != 0
+                {
+                    BELLS.wake_socket(vcpu);
+                }
+                if DIAGNOSTIC {
+                    REPLY_BELLS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            _ => return Some(false),
+        }
+        Some(true)
+    })?;
+    Some(handled)
+}
+
+fn park_waiter(id: usize) -> Option<bool> {
+    let caps = &CAPS[vm_index(id)];
+    let ram = &RAM[vm_index(id)];
+    let parked = caps.wait(|space| {
+        if space.get(0) != Some(CapabilityRight::Wait) {
+            return Some(false);
+        }
+        let rip = vmx::read(vmcs_fields::GUEST_RIP)? as usize;
+        if !ram.code_pair(rip, [0xf4, 0xc3]) {
+            return Some(false);
+        }
+        vmx::resume_syscall(rip.checked_add(1)? as u64)?;
+        BELLS.wait(id);
+        Some(true)
+    })?;
+    Some(parked)
+}
+
+fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I350Device>) -> Option<bool> {
+    let role = COMPONENTS[vm_index(id)];
+    let caps = &CAPS[vm_index(id)];
+    let op = cpu.regs.gpr[0] as u32;
+    if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
+        handle_mapping_call(cpu, id, op)?;
+    } else if role == ComponentKind::Service && op == guest_memory_layout::RANDOM_WORD_LEAF {
+        exit_dispatch::random_word(&mut cpu.regs)?;
+    } else if op == guest_memory_layout::RETIRE_LEAF {
+        handle_retirement_call(cpu, id)?;
+    } else if op == guest_memory_layout::DOORBELL_LEAF && ring_doorbell(cpu, id)? {
+        vmx::advance()?;
+    } else if role.uses_linux_shim() {
+        exit_dispatch::linux_cpuid(&mut cpu.regs)?;
+    } else if op == nic_driver_calls::LEAF && caps.wait(|space| space.get(0)) == Some(CapabilityRight::Device) {
+        let Some(result) = device.and_then(|d| d.call(cpu.regs.gpr[2] as u32)) else { return Some(false) };
+        cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result as u32), 0, 0, result >> 32]);
+        vmx::advance()?;
+    } else {
+        return Some(false);
+    }
+    Some(true)
+}
+
+fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, reason: u64, ring3: bool, exclusive: Option<core_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
+    let role = COMPONENTS[vm_index(id)];
+    let ram = &RAM[vm_index(id)];
+    let threads = thread_group(vm_index(id));
+    if DIAGNOSTIC {
+        if let Some(fork_vm) = role.fork_vm_index() {
+            RAM[1].write(fork_vm_report(fork_vm) + 24, &(1 + reason).to_le_bytes());
+        }
+    }
+    if DIAGNOSTIC
+        && matches!(
+            role,
+            ComponentKind::Process(ProcessGrants::APPLICATION) | ComponentKind::Process(ProcessGrants { fork_vm: Some(_), .. }) | ComponentKind::Process(ProcessGrants::FORK_GROUP) | ComponentKind::Process(ProcessGrants::EXEC_GROUP)
+        )
+    {
+        report_exit(
+            role,
+            true,
+            reason as u32,
+            vmx::read(vmcs_fields::GUEST_RIP)?,
+        );
+        let rsp = vmx::read(vmcs_fields::GUEST_RSP)?;
+        for (i, value) in [
+            vmx::read(vmcs_fields::EXIT_QUALIFICATION)?,
+            rsp,
+            cpu.regs.gpr[5],
+            cpu.regs.gpr[4],
+            cpu.regs.gpr[3],
+            cpu.regs.gpr[2],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            RAM[1].write(
+                guest_memory_layout::TEST_REPORT + 32 + 8 * i,
+                &value.to_le_bytes(),
+            );
+        }
+        if ram.user_range(rsp as usize, 16, false) {
+            let mut stack = [0; 16];
+            ram.read(rsp as usize, &mut stack);
+            RAM[1].write(guest_memory_layout::TEST_REPORT + 80, &stack);
+        }
+        RAM[1].write(
+            guest_memory_layout::TEST_REPORT + 14,
+            &(reason as u16).to_le_bytes(),
+        );
+        RAM[1].write(
+            guest_memory_layout::TEST_REPORT + 16,
+            &vmx::read(vmcs_fields::GUEST_RIP)?.to_le_bytes(),
+        );
+        RAM[1].write(
+            guest_memory_layout::TEST_REPORT + 24,
+            &vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?.to_le_bytes(),
+        );
+    }
+    if let Some(fork_vm) = role.fork_vm_index() {
+        if ring3 && reason == 0 {
+            let info = vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?;
+            if let Some(signal) = thread_group::FatalSignal::from_exception(info) {
+                // The translation stop excludes peer execution. Reuse only a
+                // lone leader with no outstanding IPC and no child workers.
+                // Otherwise retain its occupied thread slots until reset.
+                let reusable = threads.wait(|group| {
+                    let reusable = thread_index == 0
+                        && group.live_mask() == 1
+                        && group.syscall().waiting_endpoint_index().is_none()
+                        && !(0..guest_memory_layout::FORK_VM_COUNT)
+                            .any(|n| fork_vm_parent(n) == Some(role));
+                    if reusable {
+                        cpu.spin_reply = None;
+                        group.retire_group();
+                        ram.release_shared();
+                    }
+                    reusable
+                });
+                stop_fork_vm_vcpus(fork_vm);
+                drop(exclusive);
+                publish_fork_vm_termination(
+                    fork_vm,
+                    thread_group::ProcessTermination::Signal(signal),
+                )?;
+                cpu.alive = reusable;
+                return Some(());
+            }
+        }
+    }
+    if reason == 48 && option_env!("MONITOR_SERIAL") == Some("1") {
+        serial_progress_log::record(
+            b"fault-page",
+            vm_index(id),
+            (vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)? >> 12) as u32,
+        );
+    }
+    serial_progress_log::record(b"fault", vm_index(id), reason as u32);
+    if DIAGNOSTIC && reason == 48 {
+        // Last fatal EPT violation. Interpretation belongs to the diagnostic client.
+        let base = guest_memory_layout::TEST_REPORT + guest_memory_layout::REPORT_EPT;
+        let origin = ((vm_index(id) as u64) << 32) | u64::from(ring3);
+        RAM[1].write(base, &origin.to_le_bytes());
+        RAM[1].write(
+            base + 8,
+            &vmx::read(vmcs_fields::EXIT_QUALIFICATION)?.to_le_bytes(),
+        );
+        RAM[1].write(
+            base + 16,
+            &vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)?.to_le_bytes(),
+        );
+    }
+    // A privilege failure or unsupported exit retires only this guest.
+    cpu.alive = false;
+    if role == ComponentKind::NicDriver {
+        pci_configuration::command(pci_configuration::DeviceAccess::Disabled);
+    }
+    Some(())
+}
+
 pub fn ap(index: usize) -> ! {
     let gdt = &cpu_tables_and_registers::AP_GDTS[index - 1];
     cpu_tables_and_registers::load_gdt(gdt);
@@ -2793,8 +2889,8 @@ fn handle_image_call(
             Some((&image.executable, &image.exec_pid, 0))
         }
         ComponentKind::Process(ProcessGrants { fork_vm: Some(fork_vm), .. }) if guest_memory_layout::PEER_FORK => Some((
-            &FORK_VM_EXECUTABLE[fork_vm],
-            &FORK_VM_EXEC_PID[fork_vm],
+            &FORK_VMS[fork_vm].executable,
+            &FORK_VMS[fork_vm].exec_pid,
             guest_memory_layout::fork_vm_endpoint_index(guest_memory_layout::local_fork_vm(fork_vm)),
         )),
         _ => None,
@@ -2935,7 +3031,7 @@ fn handle_image_call(
     }
     if let Some(fork_vm) = role.fork_vm_index() {
         if nr == 89 {
-            let kind = FORK_VM_IMAGE[fork_vm].load(Ordering::Relaxed);
+            let kind = FORK_VMS[fork_vm].image.load(Ordering::Relaxed);
             if let Some(&(path, _)) = guest_memory::workload::FORK_PROGRAMS.iter().find(|(_, tag)| *tag == kind) {
                 if let Some(result) = exec_arguments::read_exe_link(
                     ram,
@@ -3004,8 +3100,8 @@ fn handle_image_call(
                     if DIAGNOSTIC {
                         RAM[1].write(fork_vm_report(fork_vm) + 4, &image_kind.to_le_bytes());
                     }
-                    FORK_VM_IMAGE[fork_vm].store(image_kind, Ordering::Relaxed);
-                    FORK_VM_EXEC_PID[fork_vm].store(ids as u32, Ordering::Release);
+                    FORK_VMS[fork_vm].image.store(image_kind, Ordering::Relaxed);
+                    FORK_VMS[fork_vm].exec_pid.store(ids as u32, Ordering::Release);
                     return Some(true);
                 }
                 cpu.regs.gpr[0] = (-2i64) as u64;
@@ -3061,16 +3157,16 @@ fn handle_process_call(
             }
             _ => 0,
         };
-        for (fork_vm, destination) in FORK_THREAD_GROUPS.iter().enumerate() {
+        for (fork_vm, destination) in FORK_VMS.iter().map(|vm| &vm.threads).enumerate() {
             if !same_container(vm_index(id), ORIGINAL_VMS + fork_vm) {
                 continue;
             }
-            let owner = &PROCESS_PARENTS[fork_vm];
+            let owner = &FORK_VMS[fork_vm].parent;
             if !owner.claim(VmId(vm_index(id)), thread_group::ProcessId(parent_pid as i32)) {
                 continue;
             }
             let vm = ORIGINAL_VMS + fork_vm;
-            let _closed = TRANSLATIONS[vm].stop(start_application_processors::kick);
+            let _closed = VM_SCHEDULES[vm].translations.stop(start_application_processors::kick);
             result = destination
                 .wait(|fork_group| {
                     if fork_group.live_mask() != 0 {
@@ -3088,12 +3184,12 @@ fn handle_process_call(
                 })
                 .unwrap_or((-12i64) as u64);
             if result as i64 > 0 {
-                FORK_VM_TREE[fork_vm].store(process_tree(vm_index(id)), Ordering::Release);
+                FORK_VMS[fork_vm].tree.store(process_tree(vm_index(id)), Ordering::Release);
                 if fork_vm_vfork {
                     group.wait_for_fork_vm_exec()?;
                 }
                 if DIAGNOSTIC {
-                    let image_kind = FORK_VM_IMAGE[fork_vm].load(Ordering::Relaxed);
+                    let image_kind = FORK_VMS[fork_vm].image.load(Ordering::Relaxed);
                     RAM[1].write(
                         fork_vm_report(fork_vm),
                         &[0; guest_memory_layout::FORK_VM_REPORT_SIZE],
@@ -3102,7 +3198,7 @@ fn handle_process_call(
                     RAM[1].write(fork_vm_report(fork_vm) + 4, &image_kind.to_le_bytes());
                 }
                 let queue = QUEUE_BASES[vm];
-                ADMISSION[queue].set_context_ready(true);
+                VCPU_SCHEDULES[queue].admission.set_context_ready(true);
                 BELLS.ring(queue);
                 break;
             }
@@ -3289,9 +3385,9 @@ fn handle_syscall_exit(
                     .waiting_for_reply
                     .store(0, Ordering::Relaxed);
                 ram.rpc_endpoints().set_clock(endpoint, false);
-                FUTEX_STATE[vcpu].clear();
+                VCPU_SCHEDULES[vcpu].futex.clear();
             }
-            EXIT_CODES[vm_index(id)].store(u32::from(arg as u8), Ordering::Release);
+            VM_SCHEDULES[vm_index(id)].exit_code.store(u32::from(arg as u8), Ordering::Release);
             ram.release_shared();
             group.retire_group();
             if !is_auxiliary_process {
@@ -3501,7 +3597,7 @@ fn fork_child(
     {
         (-11i64) as u64
     } else {
-        let _stopped = TRANSLATIONS[3].stop(start_application_processors::kick);
+        let _stopped = VM_SCHEDULES[3].translations.stop(start_application_processors::kick);
         FORK_THREADS.wait(|fork_group| {
             if fork_group.live_mask() != 0 {
                 return Some((-11i64) as u64);

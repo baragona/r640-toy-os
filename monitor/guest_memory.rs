@@ -159,8 +159,8 @@ impl GuestRam {
         else { self.extra_stacks().start + (thread_index - PREFIX_STACKS + 1) * 2 * PAGE }
     }
 }
-fn context_count(role: ComponentKind) -> usize {
-    match role {
+fn context_count(component: ComponentKind) -> usize {
+    match component {
         ComponentKind::Process(grants) => grants.contexts,
         _ => 1,
     }
@@ -573,8 +573,8 @@ impl GuestRam {
     pub(super) fn map_tmpfs(&self, first: usize, len: usize, prot: u8) -> Result<usize, i32> {
         self.shared().ok_or(19)?.map_file(self, first, len, prot)
     }
-    fn storage_segment(&self, role: ComponentKind, addr: usize, mem: usize, file_size: usize, flags: u32) -> Option<StorageGrant> {
-        if role != ComponentKind::Service || addr != HIGH_BASE || file_size != 0 || flags != 6 { return None; }
+    fn storage_segment(&self, component: ComponentKind, addr: usize, mem: usize, file_size: usize, flags: u32) -> Option<StorageGrant> {
+        if component != ComponentKind::Service || addr != HIGH_BASE || file_size != 0 || flags != 6 { return None; }
         self.10.wait(|storage| storage.filter(|grant| grant.data.len() == mem))
     }
     pub fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.9 }
@@ -1205,10 +1205,10 @@ impl GuestRam {
             for (cell, b) in range.iter().zip(&bytes[offset..]) { cell.store(*b, Relaxed); }
         })
     }
-    pub fn start(&self, role: ComponentKind) -> (u64, u64) {
-        if role.uses_linux_shim() {
+    pub fn start(&self, component: ComponentKind) -> (u64, u64) {
+        if component.uses_linux_shim() {
             (self.2.load(Relaxed) as u64, LINUX_SP as u64)
-        } else if role == ComponentKind::Service && LARGE_SERVICE_STACK {
+        } else if component == ComponentKind::Service && LARGE_SERVICE_STACK {
             (ENTRY as u64, (HIGH_BASE + SERVICE_STACK_BYTES - 8) as u64)
         } else {
             (ENTRY as u64, (STACK_TOP - 8) as u64)
@@ -1384,14 +1384,14 @@ impl ExtendedPageTable {
     /// Replace a stopped prefork process image in its current bank.
     /// The caller must exclude guest entry through the complete reload. A failed
     /// reload leaves the process stopped. Device and service images are ineligible.
-    pub(super) fn reload_process(&mut self, ram: &GuestRam, role: ComponentKind, elf: &[u8]) -> Option<usize> {
-        let reloadable = matches!(role, ComponentKind::Process(grants) if grants.can_exec);
+    pub(super) fn reload_process(&mut self, ram: &GuestRam, component: ComponentKind, elf: &[u8]) -> Option<usize> {
+        let reloadable = matches!(component, ComponentKind::Process(grants) if grants.can_exec);
         if !reloadable {
             return None;
         }
         ram.high()?;
         self.scrub(ram, MemoryReset::Exec)?;
-        self.init(ram, role, elf)
+        self.init(ram, component, elf)
     }
 
     // The scheduler holds the translation gate after all vCPUs have detached.
@@ -1453,11 +1453,11 @@ impl ExtendedPageTable {
         ram.mapping_changed();
         Some(())
     }
-    pub fn init(&mut self, ram: &GuestRam, role: ComponentKind, elf: &[u8]) -> Option<usize> {
+    pub fn init(&mut self, ram: &GuestRam, component: ComponentKind, elf: &[u8]) -> Option<usize> {
         ram.11.wait(|ranges| *ranges = SparsePages::EMPTY);
         if let Some(backing_pages) = ram.high() {
             let mut low = false;
-            let private_low_image = matches!(role, ComponentKind::Process(grants) if grants.private_low_image);
+            let private_low_image = matches!(component, ComponentKind::Process(grants) if grants.private_low_image);
             if MEMORY_BANK_BASE == STACK_TOP && private_low_image && u16_at(elf, 16)? == 2 {
                 let ph = usize::try_from(u64_at(elf, 32)?).ok()?;
                 for i in 0..usize::from(u16_at(elf, 56)?) {
@@ -1476,7 +1476,7 @@ impl ExtendedPageTable {
         for n in 0..ram.limit() / STACK_TOP {
             self.directories[n / 512].link_leaves(n % 512, &self.ram[n]);
         }
-        if let Some(mappings) = ram.shared().filter(|_| role.uses_linux_shim()) {
+        if let Some(mappings) = ram.shared().filter(|_| component.uses_linux_shim()) {
             let window = ram.shared_range();
             if window.start < STACK_TOP || window.len() != mappings.tables.len() * STACK_TOP { return None; }
             for (i, table) in mappings.tables.iter().enumerate() {
@@ -1489,7 +1489,7 @@ impl ExtendedPageTable {
         // Guest CR3, PDPT and PD. Pre-set accessed/dirty bits so the processor
         // need not write the read-only stage-one tables. EPT sets final rights.
         let banks = ram.limit() / STACK_TOP;
-        let jit = HAS_JIT_RESERVATION && role.uses_linux_shim();
+        let jit = HAS_JIT_RESERVATION && component.uses_linux_shim();
         let shape = [guest_page_tables::FIRST_USER_TABLE, banks,
             if jit { JIT_PT } else { 0 }, if jit { jit_reservation::BASE / STACK_TOP } else { 0 }];
         guest_page_tables::install(BOOT_ROOT, &shape, |addr, word| {
@@ -1499,12 +1499,12 @@ impl ExtendedPageTable {
         // remain supervisor-only, including in the service and driver guests.
         let stacks = ram.extra_stacks();
         for addr in (0..ram.limit()).step_by(PAGE) {
-            let user_start = if role.uses_linux_shim() { LINUX_USER_START } else { ENTRY };
-            // Every Linux ABI role can have contexts beyond the low prefix.
+            let user_start = if component.uses_linux_shim() { LINUX_USER_START } else { ENTRY };
+            // Every Linux ABI component can have contexts beyond the low prefix.
             // The EPT below backs only the active stacks, leaving guards unmapped.
-            let access = if addr < user_start || role.uses_linux_shim() && stacks.contains(&addr) {
+            let access = if addr < user_start || component.uses_linux_shim() && stacks.contains(&addr) {
                 GuestPage::Supervisor
-            } else if role.uses_linux_shim() && (addr < super::guest_memory_layout::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
+            } else if component.uses_linux_shim() && (addr < super::guest_memory_layout::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
                 // ELF, stack and heap acquire user access only when backed.
                 GuestPage::Absent
             } else {
@@ -1519,14 +1519,14 @@ impl ExtendedPageTable {
                 self.map(ram, guest_page_tables::UPPER_PAGE_DIRECTORY, guest_page_tables::UPPER_PAGE_DIRECTORY + PAGE, EptPermissions::Read)?;
             }
         }
-        if HAS_JIT_RESERVATION && role.uses_linux_shim() {
+        if HAS_JIT_RESERVATION && component.uses_linux_shim() {
             let high = ram.high()?;
             self.map(ram, JIT_PT, JIT_PT + PAGE, EptPermissions::Read)?;
             for (alias, table) in high.4.iter().enumerate() {
                 self.directories[0].link_leaves(jit_reservation::BASE / STACK_TOP + alias, table);
             }
         }
-        if role.uses_linux_shim() {
+        if component.uses_linux_shim() {
             self.ram[0].0[CLOCK_PAGE / PAGE].set(OwnedPage::clock());
             self.ram[0].0[VDSO / PAGE].set(OwnedPage::vdso());
             for addr in [CLOCK_PAGE, VDSO] {
@@ -1542,8 +1542,8 @@ impl ExtendedPageTable {
         }
         for (i, desc) in [
             0,
-            if role.uses_linux_shim() { 0x00af9b000000ffff } else { 0 },
-            if role.uses_linux_shim() { 0x00cf93000000ffff } else { 0 },
+            if component.uses_linux_shim() { 0x00af9b000000ffff } else { 0 },
+            if component.uses_linux_shim() { 0x00cf93000000ffff } else { 0 },
             0x00cff3000000ffff,
             0x00affb000000ffff,
         ]
@@ -1552,13 +1552,13 @@ impl ExtendedPageTable {
         {
             ram.word(GDT + i * 8, desc);
         }
-        for thread_index in 0..context_count(role) {
+        for thread_index in 0..context_count(component) {
             let base = tss_address(thread_index);
             let descriptor = ((base as u64) << 16) | (0x8b << 40) | (TSS_BYTES - 1) as u64;
             ram.word(GDT + tss_selector(thread_index), descriptor);
             ram.word(GDT + tss_selector(thread_index) + 8, 0);
             ram.write(base + 102, &(TSS_BYTES as u16).to_le_bytes()).then_some(())?;
-            if role.uses_linux_shim() {
+            if component.uses_linux_shim() {
                 let top = ram.trap_stack_top(thread_index);
                 self.map(ram, top - PAGE, top, EptPermissions::Write)?;
                 // RSP0 follows the reserved first four bytes of a 64-bit TSS.
@@ -1580,13 +1580,13 @@ impl ExtendedPageTable {
                 interpreter_base = image_end.max(HIGH_BASE).checked_next_multiple_of(PAGE)?;
                 loader
             } else { elf };
-            let pie = role.uses_linux_shim() && u16_at(elf, 16)? == 3;
+            let pie = component.uses_linux_shim() && u16_at(elf, 16)? == 3;
             let bias = if is_interpreter { interpreter_base } else if pie { HIGH_BASE } else { 0 };
             if is_interpreter && !pie { return None; }
             if elf.get(..7)? != b"\x7fELF\x02\x01\x01"
                 || u16_at(elf, 18)? != 62
                 || (!pie && u16_at(elf, 16)? != 2)
-                || (!role.uses_linux_shim() && u64_at(elf, 24)? != ENTRY as u64)
+                || (!component.uses_linux_shim() && u64_at(elf, 24)? != ENTRY as u64)
             {
                 return None;
             }
@@ -1599,13 +1599,13 @@ impl ExtendedPageTable {
             for i in 0..usize::from(u16_at(elf, 56)?) {
                 let h = elf.get(ph.checked_add(i * 56)?..)?.get(..56)?;
                 if u32_at(h, 0)? == 3 {
-                    if !role.uses_linux_shim() || interpreter.is_some() || is_interpreter { return None; }
+                    if !component.uses_linux_shim() || interpreter.is_some() || is_interpreter { return None; }
                     let pos = usize::try_from(u64_at(h, 8)?).ok()?;
                     let len = usize::try_from(u64_at(h, 32)?).ok()?;
                     let path = elf.get(pos..pos.checked_add(len)?)?.strip_suffix(&[0])?;
                     interpreter = Some(ram.image_files().iter().find(|(name, _)| name.as_bytes() == path)?.1);
                 }
-                if !role.uses_linux_shim() && !pie && u32_at(h, 0)? == 2 {
+                if !component.uses_linux_shim() && !pie && u32_at(h, 0)? == 2 {
                     return None;
                 }
                 if u32_at(h, 0)? != 1 {
@@ -1624,8 +1624,8 @@ impl ExtendedPageTable {
                 if size > mem || virtual_addr != u64_at(h, 24)? as usize {
                     return None;
                 }
-                if role == ComponentKind::Service && addr >= HIGH_BASE {
-                    let grant = ram.storage_segment(role, addr, mem, size, flags)?;
+                if component == ComponentKind::Service && addr >= HIGH_BASE {
+                    let grant = ram.storage_segment(component, addr, mem, size, flags)?;
                     if self.storage.is_some() { return None; }
                     self.storage_guest_pages(ram, mem)?;
                     for (i, table) in grant.leaves.chunks_exact(PAGE).enumerate() {
@@ -1644,13 +1644,13 @@ impl ExtendedPageTable {
                     _ => return None,
                 };
                 // Only the service guest may populate these two zero-filled private storage regions.
-                let temp_blocks = role == ComponentKind::Service && addr == super::guest_memory_layout::TEMP_BLOCK_BASE && size == 0
+                let temp_blocks = component == ComponentKind::Service && addr == super::guest_memory_layout::TEMP_BLOCK_BASE && size == 0
                     && end <= super::guest_memory_layout::TEMP_BLOCK_BASE + 0x20000 && matches!(perms, EptPermissions::Write);
-                let service_files = role == ComponentKind::Service && addr == SERVICE_FILE_STORAGE && size == 0
+                let service_files = component == ComponentKind::Service && addr == SERVICE_FILE_STORAGE && size == 0
                     && end <= super::resource_manager_calls::PAGE_WINDOW && matches!(perms, EptPermissions::Write);
-                if addr == DMA && role == ComponentKind::NicDriver && end <= DMA + super::guest_memory_layout::DMA_BYTES && size == 0 && perms as u64 == 3 {
+                if addr == DMA && component == ComponentKind::NicDriver && end <= DMA + super::guest_memory_layout::DMA_BYTES && size == 0 && perms as u64 == 3 {
                     dma_len = mem;
-                } else if role == ComponentKind::Service && LARGE_SERVICE_STACK
+                } else if component == ComponentKind::Service && LARGE_SERVICE_STACK
                     && addr == super::guest_memory_layout::SERVICE_INDEX_BASE && end <= STACK_TOP
                     && perms as u64 == READ && size == mem
                 {
@@ -1658,7 +1658,7 @@ impl ExtendedPageTable {
                     for p in (addr..end).step_by(PAGE) {
                         ram.word(guest_pte_address(GuestVirt(p)), GuestPage::Read.encode(GuestPhys(p)));
                     }
-                } else if role == ComponentKind::Service
+                } else if component == ComponentKind::Service
                     && addr == super::guest_memory_layout::SERVICE_LIBRARY_BASE
                     && addr >= low_leaf_end(banks)
                     && end <= library_limit
@@ -1669,9 +1669,9 @@ impl ExtendedPageTable {
                     for p in (addr..end).step_by(PAGE) {
                         ram.word(guest_pte_address(GuestVirt(p)), GuestPage::Read.encode(GuestPhys(p)));
                     }
-                } else if addr < (if role.uses_linux_shim() { LINUX_USER_START } else { ENTRY })
+                } else if addr < (if component.uses_linux_shim() { LINUX_USER_START } else { ENTRY })
                     || (end > super::guest_memory_layout::BASE
-                        && !service_files && !temp_blocks && !(role.uses_linux_shim() && end <= ram.private_end()
+                        && !service_files && !temp_blocks && !(component.uses_linux_shim() && end <= ram.private_end()
                             && (addr >= HIGH_BASE || ram.low_elf() && addr >= launch_packet_limits::INITIAL_STACK_END)))
                 {
                     return None;
@@ -1679,7 +1679,7 @@ impl ExtendedPageTable {
                 executable_entry |= perms as u64 & EXEC != 0 && (addr..end).contains(&image_entry);
                 image_end = image_end.max(end);
                 let page = addr & !(PAGE - 1);
-                if role.uses_linux_shim() {
+                if component.uses_linux_shim() {
                     if addr % PAGE != file % PAGE {
                         return None;
                     }
@@ -1691,7 +1691,7 @@ impl ExtendedPageTable {
                     return None;
                 }
                 self.map(ram, page, end, perms)?;
-                if role.uses_linux_shim() {
+                if component.uses_linux_shim() {
                     for addr in (page..end).step_by(PAGE) {
                         let access = if matches!(perms, EptPermissions::Write) { GuestPage::Write } else { GuestPage::Read };
                         ram.word(guest_pte_address(GuestVirt(addr)), access.encode(GuestPhys(addr)));
@@ -1704,10 +1704,10 @@ impl ExtendedPageTable {
             if !is_interpreter { program_bias = bias; }
         }
         // Do not start a service with its stack in an absent ELF segment.
-        if role == ComponentKind::Service && LARGE_SERVICE_STACK && self.storage.is_none() { return None; }
+        if component == ComponentKind::Service && LARGE_SERVICE_STACK && self.storage.is_none() { return None; }
         let (mount_path, _) = ram.rpc_endpoints().storage_budget();
-        let stack_size = match role {
-            role if role.uses_linux_shim() => LINUX_STACK_BYTES,
+        let stack_size = match component {
+            component if component.uses_linux_shim() => LINUX_STACK_BYTES,
             // The storage segment already maps the stack and its guard gap.
             ComponentKind::Service if LARGE_SERVICE_STACK => 0,
             // The mounted inode table and its constructor coexist during service startup.
@@ -1723,12 +1723,12 @@ impl ExtendedPageTable {
         if stack_size != 0 {
             self.map(ram, top - stack_size, stack_end, EptPermissions::Write)?;
         }
-        if role.uses_linux_shim() {
+        if component.uses_linux_shim() {
             for page in (top - stack_size..stack_end).step_by(PAGE) {
                 ram.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhys(page)));
             }
         }
-        if role.uses_linux_shim() {
+        if component.uses_linux_shim() {
             if ram.high().is_some() {
                 let heap = image_end.max(HIGH_BASE).next_multiple_of(PAGE);
                 if heap > ram.private_end() { return None; }
@@ -1779,17 +1779,17 @@ impl ExtendedPageTable {
             }
             ram.2.store(entry, Relaxed);
         }
-        if !ram.permitted(entry, 1, EXEC) || (role == ComponentKind::NicDriver) != (dma_len > 0) {
+        if !ram.permitted(entry, 1, EXEC) || (component == ComponentKind::NicDriver) != (dma_len > 0) {
             return None;
         }
         for region_index in 0..super::guest_memory_layout::REGION_PAGES {
-            if let Some(leaf) = OwnedPage::control(ram, role, region_index) {
+            if let Some(leaf) = OwnedPage::control(ram, component, region_index) {
                 let entry = &self.ram[0].0[super::guest_memory_layout::REGION_BASE / PAGE + region_index];
                 entry.set(leaf);
                 debug_assert_eq!(entry.get().bits() & 7, EptPermissions::Read as u64);
             }
         }
-        if role == ComponentKind::Service {
+        if component == ComponentKind::Service {
             if ram.limit() != STACK_TOP { return None; }
             self.map(ram, SOCKET_TABLE, SOCKET_TABLE + PAGE, EptPermissions::Read)?;
             self.directories[0].link_leaves(1, &self.ram[1]);
@@ -1803,7 +1803,7 @@ impl ExtendedPageTable {
             for grant in 0..super::guest_memory_layout::REGION_PAGES {
                 for peer in [false, true] {
                     for index in 0..StreamEndpoints::PAGES {
-                        let Some(leaf) = OwnedPage::stream(ram, role, grant, index, peer) else { continue };
+                        let Some(leaf) = OwnedPage::stream(ram, component, grant, index, peer) else { continue };
                         let page = (grant * 2 + peer as usize) * StreamEndpoints::PAGES + index;
                         let address = super::guest_memory_layout::STREAM_BASE + page * PAGE;
                         let page_index = (address - STACK_TOP) / PAGE;
@@ -1816,24 +1816,24 @@ impl ExtendedPageTable {
         }
         for direction in RpcDirection::ALL {
             for page_index in 0..direction.pages() {
-                if let Some(leaf) = OwnedPage::rpc_page(ram, role, direction, page_index) {
+                if let Some(leaf) = OwnedPage::rpc_page(ram, component, direction, page_index) {
                     let address = direction.address() + page_index * PAGE;
                     let entry = &self.ram[address / STACK_TOP].0[address % STACK_TOP / PAGE];
                     entry.set(leaf);
-                    let writer = direction.guest_writer() == Some(role);
+                    let writer = direction.guest_writer() == Some(component);
                     debug_assert_eq!(entry.get().bits() & 7,
                         if writer { EptPermissions::Write } else { EptPermissions::Read } as u64);
                 }
             }
         }
-        if role == ComponentKind::Service
+        if component == ComponentKind::Service
             && super::guest_memory_layout::DIAGNOSTIC
         {
             let address = super::guest_memory_layout::TEST_REPORT;
             self.map(ram, address, address + PAGE, EptPermissions::Read)?;
         }
         #[cfg(test)]
-        self.check_isolation(ram, role);
+        self.check_isolation(ram, component);
         Some(dma_len)
     }
 }
@@ -2052,12 +2052,12 @@ fn storage_grant_requires_exact_service_segment_and_unique_owner() {
     assert!(OWNER.reserve_storage(Some("1"), |_| panic!()).is_none());
     assert!(OWNER.storage_segment(ComponentKind::Service, HIGH_BASE, len, 0, 6).is_some());
     assert!(OTHER.storage_segment(ComponentKind::Service, HIGH_BASE, len, 0, 6).is_none());
-    for (role, address, bytes, file, flags) in [
+    for (component, address, bytes, file, flags) in [
         (ComponentKind::Process(ProcessGrants::APPLICATION), HIGH_BASE, len, 0, 6), (ComponentKind::Service, HIGH_BASE+PAGE, len, 0, 6),
         (ComponentKind::Service, HIGH_BASE, len-PAGE, 0, 6), (ComponentKind::Service, HIGH_BASE, len, 1, 6),
         (ComponentKind::Service, HIGH_BASE, len, 0, 7),
     ] {
-        assert!(OWNER.storage_segment(role, address, bytes, file, flags).is_none());
+        assert!(OWNER.storage_segment(component, address, bytes, file, flags).is_none());
     }
     let grant = OWNER.storage_segment(ComponentKind::Service, HIGH_BASE, len, 0, 6).unwrap();
     grant.data[0].store(77, Relaxed);
@@ -2109,11 +2109,11 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
     }
     let layouts = crate::guest_memory_layout::process_layout::<1>(0, &[(1, 0)]);
     let grant = crate::guest_memory_layout::ImageGrant::from_layout(0, &layouts).unwrap();
-    for role in [ComponentKind::ResourceManager, ComponentKind::Process(ProcessGrants::RESPONSE), ComponentKind::Process(ProcessGrants::AUXILIARY_RESPONSE), ComponentKind::NicDriver, ComponentKind::Process(ProcessGrants::APPLICATION), ComponentKind::Process(ProcessGrants::SHARED_POOL), ComponentKind::Process(ProcessGrants::from_image(grant)), ComponentKind::Process(ProcessGrants::for_fork_vm(0)), ComponentKind::Process(ProcessGrants::FORK_GROUP),
+    for component in [ComponentKind::ResourceManager, ComponentKind::Process(ProcessGrants::RESPONSE), ComponentKind::Process(ProcessGrants::AUXILIARY_RESPONSE), ComponentKind::NicDriver, ComponentKind::Process(ProcessGrants::APPLICATION), ComponentKind::Process(ProcessGrants::SHARED_POOL), ComponentKind::Process(ProcessGrants::from_image(grant)), ComponentKind::Process(ProcessGrants::for_fork_vm(0)), ComponentKind::Process(ProcessGrants::FORK_GROUP),
         ComponentKind::Process(ProcessGrants::EXEC_GROUP), ComponentKind::Process(ProcessGrants::single(crate::guest_memory_layout::AUXILIARY_ENDPOINT)), ComponentKind::Process(ProcessGrants::RESERVED_EXEC), ComponentKind::Process(ProcessGrants::stream_writer())] {
         for direction in [RpcDirection::SocketCall, RpcDirection::SocketReturn] {
             for page_index in 0..direction.pages() {
-                assert!(OwnedPage::rpc_page(&CLIENT, role, direction, page_index).is_none());
+                assert!(OwnedPage::rpc_page(&CLIENT, component, direction, page_index).is_none());
             }
         }
     }
