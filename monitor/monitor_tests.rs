@@ -436,7 +436,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_ne!(ept.permissions(addr) & 6, 6, "writable executable page");
         }
         if role == guest_memory_layout::ComponentKind::Process(ProcessBinding::Application) {
-            if guest_memory::NODE {
+            if guest_memory::HAS_JIT_RESERVATION {
                 let ram = &RAM[i];
                 let addr = jit_reservation::BASE;
                 let size = 512 << 20;

@@ -51,7 +51,7 @@ impl ExtendedPageTable {
                 SOCKET_TABLE as u64 | 0x27
             } else if entry_index < ram.limit() / STACK_TOP {
                 guest_leaf_table(entry_index) as u64 | 0x27
-            } else if NODE && role.is_process() && entry_index == jit_reservation::BASE / STACK_TOP {
+            } else if HAS_JIT_RESERVATION && role.is_process() && entry_index == jit_reservation::BASE / STACK_TOP {
                 JIT_PT as u64 | 0x27
             } else {
                 0
@@ -129,7 +129,7 @@ impl ExtendedPageTable {
                 let table = if base < LINUX_END { &v.data } else { &v.exec };
                 expected = table[base % LINUX_END / STACK_TOP].0.as_ptr() as u64 | 7;
             }
-            let jit_bank = NODE
+            let jit_bank = HAS_JIT_RESERVATION
                 && role.is_process()
                 && (jit_reservation::BASE..jit_reservation::BASE + 2 * jit_reservation::BACKED).contains(&base);
             if jit_bank {

@@ -133,6 +133,7 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
     if [ "$LINUX_EXECUTABLE" = dropbearmulti ]; then cp /tmp/extra-linux/bash "$SHELL_ELF" && cp /tmp/extra-linux/authorized_keys "$AUTHORIZED_KEYS" && test -s "$AUTHORIZED_KEYS"; fi && \
     export PYTHON_ZIP=/tmp/extra-linux/python312.zip && \
     if [ ! -f "$PYTHON_ZIP" ]; then touch "$PYTHON_ZIP"; fi && \
+    if [ "$LINUX_EXECUTABLE" = node ] || [ "$LINUX_MODE" = jit ]; then export RESERVE_JIT_RANGE=1; fi && \
     if [ "$LINUX_EXECUTABLE" = node ]; then export NODE_FILE_SIZE=$(wc -c </tmp/extra-linux/node); fi && \
     linux_shim/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guest_build/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \

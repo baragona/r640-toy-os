@@ -67,7 +67,7 @@ fn anonymous_mapping(ram: &GuestRam, addr: usize, len: usize, prot: u64, flags: 
         return Err(22);
     }
     // V8 reserves its sparse code range separately from the heap.
-    if super::guest_memory::NODE && prot == 0 && flags == (PRIVATE_ANON | MAP_NORESERVE) && len >= 512 << 20 {
+    if super::guest_memory::HAS_JIT_RESERVATION && prot == 0 && flags == (PRIVATE_ANON | MAP_NORESERVE) && len >= 512 << 20 {
         return ram.reserve_code_range(len);
     }
     if addr == 0 && len == super::guest_memory::PAGE && prot == 7 && flags == PRIVATE_ANON {
@@ -639,7 +639,7 @@ impl SyscallState {
             }
             10 | 11 => {
                 let (addr, len) = (a as usize, b as usize);
-                let code = super::guest_memory::NODE
+                let code = super::guest_memory::HAS_JIT_RESERVATION
                     && (super::jit_reservation::BASE..super::jit_reservation::BASE + super::jit_reservation::MAX_RESERVATION).contains(&addr);
                 let result = match (nr, code, c) {
                     (11, true, _) => ram.release_code_range(addr, len),

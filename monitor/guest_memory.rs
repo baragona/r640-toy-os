@@ -201,12 +201,11 @@ const BANK_BASE: usize = if super::guest_memory_layout::FORK_VM_COUNT != 0 || su
 const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
-pub const NODE: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"node")
-    || matches!(env!("LINUX_MODE").as_bytes(), b"jit");
+pub const HAS_JIT_RESERVATION: bool = option_env!("RESERVE_JIT_RANGE").is_some();
 pub const LINUX_END: usize = if shim_local_syscalls::LARGE_PROCESS {
     assert!(super::guest_memory_layout::HAS_FORK_GROUP || super::guest_memory_layout::PRIVATE_ETHERNET);
     shim_local_syscalls::PROCESS_MEMORY_MIB << 20
-} else if NODE || super::guest_memory_layout::HAS_FORK_GROUP || super::guest_memory_layout::PRIVATE_ETHERNET
+} else if HAS_JIT_RESERVATION || super::guest_memory_layout::HAS_FORK_GROUP || super::guest_memory_layout::PRIVATE_ETHERNET
     || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
     // The second image has its own interpreter and imports, even when the primary is Redis.
     128 << 20
@@ -239,7 +238,7 @@ impl HeapBudget {
     }
 }
 
-const JIT_BYTES: usize = if NODE { jit_reservation::BACKED } else { 0 };
+const JIT_BYTES: usize = if HAS_JIT_RESERVATION { jit_reservation::BACKED } else { 0 };
 // One guest page table covers the entire physically backed code window.
 const JIT_PT: usize = 0x50000;
 const USER_PTE: u64 = 0x67; // present, writable, user, accessed, dirty
@@ -260,7 +259,7 @@ const _: () = if LINUX_END / STACK_TOP > guest_page_tables::LOW_LEAF_BANKS {
     let upper_end = if LINUX_END / STACK_TOP > 512 { guest_page_tables::UPPER_PAGE_DIRECTORY + PAGE } else { guest_leaf_table(LINUX_END / STACK_TOP) };
     assert!(upper_end <= LINUX_END && (!HIGH_TRAP_STACKS || upper_end <= extra_stacks(LINUX_END).start));
 };
-const _: () = assert!(LEAF_TABLE_END <= SHIM_ENTRY && (!NODE || LEAF_TABLE_END <= JIT_PT));
+const _: () = assert!(LEAF_TABLE_END <= SHIM_ENTRY && (!HAS_JIT_RESERVATION || LEAF_TABLE_END <= JIT_PT));
 const FILE_BANKS: usize = if workload::FILES.is_empty() { 0 } else { LINUX_END / STACK_TOP };
 // Storage grants can span two GiB. The executable aliases for a large
 // process may require a third directory even though its own RAM fits in two.
@@ -269,7 +268,7 @@ const EPT_DIRECTORIES: usize = {
     if count < 2 { 2 } else { count }
 };
 const _: () = assert!(LINUX_END / STACK_TOP + FILE_BANKS <= 512 * EPT_DIRECTORIES);
-const _: () = assert!(!NODE || LINUX_END / STACK_TOP + FILE_BANKS <= jit_reservation::BASE / STACK_TOP);
+const _: () = assert!(!HAS_JIT_RESERVATION || LINUX_END / STACK_TOP + FILE_BANKS <= jit_reservation::BASE / STACK_TOP);
 
 #[repr(C, align(4096))]
 struct EptLeafTable([AtomicLeaf; 512]);
@@ -344,7 +343,7 @@ pub struct LinuxPages(
     [AtomicU8; JIT_BYTES],
     AtomicUsize,
     FileViews,
-    [EptLeafTable; if NODE { 2 } else { 0 }],
+    [EptLeafTable; if HAS_JIT_RESERVATION { 2 } else { 0 }],
     file_mappings::FileMappings,
     [shared_mappings::SharedPageMappings; shared_mappings::ENABLED as usize],
     AtomicBool, // fixed executable owns the normally shared low range
@@ -444,7 +443,7 @@ impl LinuxPages {
             [const { AtomicU8::new(0) }; JIT_BYTES],
             AtomicUsize::new(0),
             FileViews::new(),
-            [const { EptLeafTable::empty() }; if NODE { 2 } else { 0 }],
+            [const { EptLeafTable::empty() }; if HAS_JIT_RESERVATION { 2 } else { 0 }],
             file_mappings::FileMappings::new(),
             [const { shared_mappings::SharedPageMappings::empty() }; shared_mappings::ENABLED as usize],
             AtomicBool::new(false),
@@ -620,7 +619,7 @@ impl GuestRam {
         ram
     }
     pub fn reserve_code_range(&self, len: usize) -> Result<usize, i32> {
-        let high = self.high().filter(|_| NODE).ok_or(12)?;
+        let high = self.high().filter(|_| HAS_JIT_RESERVATION).ok_or(12)?;
         let size = len.checked_next_multiple_of(PAGE).ok_or(12)?;
         if !(jit_reservation::BACKED..=jit_reservation::MAX_RESERVATION).contains(&size) {
             return Err(12);
@@ -631,7 +630,7 @@ impl GuestRam {
         Ok(jit_reservation::BASE)
     }
     pub fn release_code_range(&self, address: usize, len: usize) -> Result<(), i32> {
-        let high = self.high().filter(|_| NODE).ok_or(22)?;
+        let high = self.high().filter(|_| HAS_JIT_RESERVATION).ok_or(22)?;
         let offset = address.checked_sub(jit_reservation::BASE).ok_or(22)?;
         let end = offset
             .checked_add(len.checked_next_multiple_of(PAGE).ok_or(22)?)
@@ -651,7 +650,7 @@ impl GuestRam {
         u64::from_le_bytes(bytes)
     }
     pub fn prepare_code(&self, address: usize, len: usize, protection: u64) -> Result<(), i32> {
-        let high = self.high().filter(|_| NODE).ok_or(22)?;
+        let high = self.high().filter(|_| HAS_JIT_RESERVATION).ok_or(22)?;
         let pages = jit_reservation::backed_pages(address, len).ok_or(12)?;
         if pages.end * PAGE > high.2.load(Relaxed) {
             return Err(12);
@@ -702,7 +701,7 @@ impl GuestRam {
         self.mapping_changed();
     }
     pub fn code_fault(&self, physical: usize, access: u64) -> bool {
-        if !NODE || self.high().is_none() {
+        if !HAS_JIT_RESERVATION || self.high().is_none() {
             return false;
         }
         let page = physical & !(PAGE - 1);
@@ -786,7 +785,7 @@ impl GuestRam {
         let end = self.heap_end();
         let source_bank = self.high()?;
         let child_bank = child.high()?;
-        if !self.same_container_resources(child) || NODE || self.low_elf() != child.low_elf() || floor < HIGH_BASE || floor != child.4.load(Relaxed)
+        if !self.same_container_resources(child) || HAS_JIT_RESERVATION || self.low_elf() != child.low_elf() || floor < HIGH_BASE || floor != child.4.load(Relaxed)
             || end != child.heap_end() || core::ptr::eq(source_bank, child_bank) {
             return None;
         }
@@ -1047,7 +1046,7 @@ impl GuestRam {
         if addr >= sparse_pages::START {
             return self.11.wait(|s| s.discard(self, addr, end));
         }
-        if let Some(high) = self.high().filter(|_| NODE && addr >= jit_reservation::BASE) {
+        if let Some(high) = self.high().filter(|_| HAS_JIT_RESERVATION && addr >= jit_reservation::BASE) {
             let pages = jit_reservation::backed_pages(addr, len).ok_or(12)?;
             if pages.end * PAGE > high.2.load(Relaxed) {
                 return Err(12);
@@ -1498,7 +1497,7 @@ impl ExtendedPageTable {
         // Guest CR3, PDPT and PD. Pre-set accessed/dirty bits so the processor
         // need not write the read-only stage-one tables. EPT sets final rights.
         let banks = ram.limit() / STACK_TOP;
-        let jit = NODE && role.is_process();
+        let jit = HAS_JIT_RESERVATION && role.is_process();
         let shape = [guest_page_tables::FIRST_USER_TABLE, banks,
             if jit { JIT_PT } else { 0 }, if jit { jit_reservation::BASE / STACK_TOP } else { 0 }];
         guest_page_tables::install(BOOT_ROOT, &shape, |addr, word| {
@@ -1528,7 +1527,7 @@ impl ExtendedPageTable {
                 self.map(ram, guest_page_tables::UPPER_PAGE_DIRECTORY, guest_page_tables::UPPER_PAGE_DIRECTORY + PAGE, EptPermissions::Read)?;
             }
         }
-        if NODE && role.is_process() {
+        if HAS_JIT_RESERVATION && role.is_process() {
             let high = ram.high()?;
             self.map(ram, JIT_PT, JIT_PT + PAGE, EptPermissions::Read)?;
             for (alias, table) in high.4.iter().enumerate() {
