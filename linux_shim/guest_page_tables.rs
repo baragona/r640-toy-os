@@ -6,9 +6,15 @@ pub const PROCESS_ROOT: usize = PAGE;
 
 pub const FIRST_USER_TABLE: usize = 0x6000;
 // The first 256 leaf tables fit below the shim. A larger bank puts
-// the remaining tables in its last 2 MiB, outside the workload heap.
+// the remaining tables above the workload heap, below the trap stacks.
 pub const LOW_LEAF_BANKS: usize = 256;
-pub const UPPER_LEAF_BASE: usize = (super::shim_local_syscalls::PREFORK_MIB - 2) << 20;
+// Allow one page for the second directory and two pages per trap
+// stack for up to 64 contexts. Keep the heap boundary bank-aligned.
+const UPPER_TABLE_PAGES: usize = MAX_BANKS - LOW_LEAF_BANKS + 1;
+const STACK_PAGES: usize = 2 * 64;
+const RESERVED_BYTES: usize = ((UPPER_TABLE_PAGES + STACK_PAGES) * PAGE).next_multiple_of(BANK_MIB << 20);
+const MEMORY_END: usize = super::shim_local_syscalls::PREFORK_MIB << 20;
+pub const UPPER_LEAF_BASE: usize = MEMORY_END - RESERVED_BYTES;
 pub const fn leaf_table(first: usize, bank: usize) -> usize {
     if bank < LOW_LEAF_BANKS { first + bank * PAGE }
     else { UPPER_LEAF_BASE + (bank - LOW_LEAF_BANKS) * PAGE }
@@ -154,7 +160,7 @@ fn full_directory_fits_the_reserved_upper_leaf_area() {
     let mut dirs = [[0; 512]; DIRECTORY_PAGES];
     let shape = [FIRST_USER_TABLE, 512, 0, 0];
     assert_eq!(initialize(&mut dirs, PROCESS_ROOT, &shape), Some(PROCESS_ROOT));
-    assert_eq!(dirs[2][511], ((super::shim_local_syscalls::PREFORK_MIB - 1) * (1 << 20) - PAGE) as u64 | 0x27);
+    assert_eq!(dirs[2][511], (UPPER_LEAF_BASE + (511 - LOW_LEAF_BANKS) * PAGE) as u64 | 0x27);
     // A caller supplying only the low directory pages cannot publish a second one.
     assert_eq!(initialize(&mut dirs, PROCESS_ROOT, &[FIRST_USER_TABLE, 513, 0, 0]), None);
 }
@@ -169,7 +175,9 @@ fn second_directory_stays_outside_the_gdt_and_leaf_tables() {
     let banks = MAX_BANKS;
     if banks <= 512 { return; }
 
-    assert!(SECOND_PD + PAGE <= UPPER_LEAF_BASE + (2 << 20));
+    assert_eq!(SECOND_PD, UPPER_LEAF_BASE + (banks - LOW_LEAF_BANKS) * PAGE);
+    assert!(SECOND_PD + PAGE + STACK_PAGES * PAGE <= MEMORY_END);
+    assert_eq!(UPPER_LEAF_BASE % (BANK_MIB << 20), 0);
     let mut low = [[0; 512]; DIRECTORY_PAGES];
     let mut high = [u64::MAX; 512];
     let shape = [FIRST_USER_TABLE, MAX_BANKS, 0, 0];

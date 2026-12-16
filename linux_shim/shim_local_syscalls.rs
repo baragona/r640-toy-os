@@ -31,7 +31,10 @@ pub const SIGNAL_COUNT: usize = 64;
 pub const PREFORK_MIB: usize = match option_env!("LINUX_PREFORK_MIB") {
     None => 128,
     Some(value) => match usize::from_str_radix(value, 10) {
-        Ok(mib @ (128 | 384 | 448 | 512 | 768 | 1024 | 1280)) => mib,
+        // Smaller layouts have fixed shim offsets. The split layout
+        // covers up to two page directories in whole 2 MiB banks.
+        Ok(mib @ (128 | 384 | 448)) => mib,
+        Ok(mib @ 512..=2048) if mib % 2 == 0 => mib,
         _ => panic!("unsupported prefork memory size"),
     }
 };
