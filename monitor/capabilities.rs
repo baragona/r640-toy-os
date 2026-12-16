@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-// Per-VM capability namespaces: handle slots holding monitor-written rights (signals, pages, endpoint bank, namespaces) and device/bank grants.
+// Per-VM capability namespaces: handles holding monitor-written rights (signals, pages, RPC endpoints, namespaces) and device/bank grants.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
@@ -14,19 +14,19 @@ pub struct VcpuId(pub usize);
 #[repr(transparent)]
 pub struct EndpointIndex(pub usize);
 
-// Guest handles name slots in the calling VM's namespace. Object references
-// in slots are written by the monitor and never decoded from guest arguments.
+// Guest handles name entries in the calling VM's namespace. Object references
+// in entries are written by the monitor and never decoded from guest arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapabilityRight {
-    Signal(usize),
-    Retire(usize),
-    Namespace(usize),
-    Page { vm: usize, index: usize },
-    RpcEndpoint(usize),
+    Signal(VmId),
+    Retire(VmId),
+    Namespace(VmId),
+    Page { vm: VmId, index: usize },
+    RpcEndpoint(EndpointIndex),
     Reply { endpoint_index: EndpointIndex, vcpu: VcpuId },
-    Schedule { vm: usize, vcpus: usize, cores: u32 },
+    Schedule { vm: VmId, vcpus: usize, cores: u32 },
     Wait,
-    DeviceGrant { vm: usize },
+    DeviceGrant { vm: VmId },
     MemoryBank(usize),
     Device,
 }
@@ -60,11 +60,11 @@ impl<const N: usize> CapabilityTable<N> {
         u32::try_from(entry).ok()
     }
 
-    pub fn endpoint_handles(&self, endpoint_index: usize) -> (u32, u32) {
+    pub fn endpoint_handles(&self, endpoint_index: EndpointIndex) -> (u32, u32) {
         let handle = |predicate: &dyn Fn(&Option<CapabilityRight>) -> bool|
             self.0.iter().position(predicate).and_then(|entry| u32::try_from(entry).ok()).unwrap_or(u32::MAX);
         (handle(&|entry| *entry == Some(CapabilityRight::RpcEndpoint(endpoint_index))),
-         handle(&|entry| matches!(entry, Some(CapabilityRight::Reply { endpoint_index: id, .. }) if id.0 == endpoint_index)))
+         handle(&|entry| matches!(entry, Some(CapabilityRight::Reply { endpoint_index: id, .. }) if *id == endpoint_index)))
     }
 
     fn handle(&self, right: CapabilityRight) -> Option<u32> {
@@ -99,7 +99,7 @@ impl<const N: usize> CapabilityTable<N> {
 
 // Move the one-shot assignment authority into the DMA owner's driver handle.
 pub fn assign_device<const S: usize, const D: usize>(
-    issuer: &mut CapabilityTable<S>, namespace: u64, source: usize, vm: usize, dest: &mut CapabilityTable<D>,
+    issuer: &mut CapabilityTable<S>, namespace: u64, source: usize, vm: VmId, dest: &mut CapabilityTable<D>,
 ) -> Option<()> {
     let grant = CapabilityRight::DeviceGrant { vm };
     if issuer.get(namespace) != Some(CapabilityRight::Namespace(vm)) || issuer.get(source as u64) != Some(grant) {
@@ -140,7 +140,7 @@ impl CapabilityTransfer {
             CapabilityRight::Wait | CapabilityRight::Retire(_) | CapabilityRight::Signal(_) | CapabilityRight::Reply { .. } => (),
             _ => return None,
         }
-        Some(Self { vm: VmId(vm), reservation: (operand & 255) as usize, right })
+        Some(Self { vm, reservation: (operand & 255) as usize, right })
     }
     pub fn is_page(&self) -> bool { matches!(self.right, CapabilityRight::Page { .. }) }
     pub fn grant<const N: usize>(&self, dest: &mut CapabilityTable<N>) -> Option<()> {
@@ -163,43 +163,43 @@ mod tests {
     #[test]
     fn control_discovery_returns_only_live_rights_for_the_scheduled_vm() {
         let mut caps = CapabilityTable::<16>::new();
-        caps.install(2, CapabilityRight::Schedule { vm: 3, vcpus: 1, cores: 1 }).unwrap();
-        caps.install(8, CapabilityRight::Retire(4)).unwrap();
-        caps.install(9, CapabilityRight::Signal(3)).unwrap();
+        caps.install(2, CapabilityRight::Schedule { vm: VmId(3), vcpus: 1, cores: 1 }).unwrap();
+        caps.install(8, CapabilityRight::Retire(VmId(4))).unwrap();
+        caps.install(9, CapabilityRight::Signal(VmId(3))).unwrap();
         assert_eq!(caps.control_handles(2), (9, u32::MAX));
         assert_eq!(caps.control_handles(9), (u32::MAX, u32::MAX));
-        caps.install(12, CapabilityRight::Retire(3)).unwrap();
-        caps.remove(9, CapabilityRight::Signal(3)).unwrap();
+        caps.install(12, CapabilityRight::Retire(VmId(3))).unwrap();
+        caps.remove(9, CapabilityRight::Signal(VmId(3))).unwrap();
         assert_eq!(caps.control_handles(2), (u32::MAX, 12));
     }
 
     #[test]
     fn discovering_a_namespace_requires_both_rights_for_the_same_vm() {
         let mut caps = CapabilityTable::<12>::new();
-        caps.install(3, CapabilityRight::Schedule { vm: 1, vcpus: 2, cores: 3 }).unwrap();
-        caps.install(4, CapabilityRight::Namespace(3)).unwrap();
+        caps.install(3, CapabilityRight::Schedule { vm: VmId(1), vcpus: 2, cores: 3 }).unwrap();
+        caps.install(4, CapabilityRight::Namespace(VmId(3))).unwrap();
         assert_eq!(caps.namespace_for_schedule(3), None);
-        caps.install(11, CapabilityRight::Namespace(1)).unwrap();
+        caps.install(11, CapabilityRight::Namespace(VmId(1))).unwrap();
         assert_eq!(caps.namespace_for_schedule(3), Some(11));
         assert_eq!(caps.namespace_for_schedule(11), None);
     }
     #[test]
     fn discover_endpoint_index_and_bound_reply_in_sparse_entries() {
         let mut caps = CapabilityTable::<12>::new();
-        caps.install(9, CapabilityRight::RpcEndpoint(2)).unwrap();
+        caps.install(9, CapabilityRight::RpcEndpoint(EndpointIndex(2))).unwrap();
         caps.install(1, CapabilityRight::Reply { endpoint_index: EndpointIndex(1), vcpu: VcpuId(2) }).unwrap();
-        assert_eq!(caps.endpoint_handles(2), (9, u32::MAX));
+        assert_eq!(caps.endpoint_handles(EndpointIndex(2)), (9, u32::MAX));
         let bound = CapabilityRight::Reply { endpoint_index: EndpointIndex(2), vcpu: VcpuId(4) };
         caps.install(6, bound).unwrap();
-        assert_eq!(caps.endpoint_handles(2), (9, 6));
+        assert_eq!(caps.endpoint_handles(EndpointIndex(2)), (9, 6));
         caps.remove(6, bound).unwrap();
-        assert_eq!(caps.endpoint_handles(2), (9, u32::MAX));
-        assert_eq!(caps.endpoint_handles(usize::MAX), (u32::MAX, u32::MAX));
+        assert_eq!(caps.endpoint_handles(EndpointIndex(2)), (9, u32::MAX));
+        assert_eq!(caps.endpoint_handles(EndpointIndex(usize::MAX)), (u32::MAX, u32::MAX));
     }
     #[test]
     fn bank_discovery_follows_live_handles_in_a_sparse_namespace() {
         let mut issuer = CapabilityTable::<9>::new();
-        issuer.install(1, CapabilityRight::Namespace(0)).unwrap();
+        issuer.install(1, CapabilityRight::Namespace(VmId(0))).unwrap();
         issuer.install(5, CapabilityRight::MemoryBank(1)).unwrap();
         issuer.install(8, CapabilityRight::MemoryBank(0)).unwrap();
         let (mut first, mut second) = (None, None);
@@ -229,19 +229,19 @@ mod tests {
     #[test]
     fn device_assignment_is_bound_to_the_dma_owner_and_consumed_on_success() {
         let mut issuer = CapabilityTable::<3>::new();
-        issuer.install(0, CapabilityRight::Namespace(0)).unwrap();
-        issuer.install(1, CapabilityRight::Namespace(1)).unwrap();
-        issuer.install(2, CapabilityRight::DeviceGrant { vm: 1 }).unwrap();
+        issuer.install(0, CapabilityRight::Namespace(VmId(0))).unwrap();
+        issuer.install(1, CapabilityRight::Namespace(VmId(1))).unwrap();
+        issuer.install(2, CapabilityRight::DeviceGrant { vm: VmId(1) }).unwrap();
         assert_eq!(issuer.device_grant(0), None);
         assert_eq!(issuer.device_grant(2), None);
         assert_eq!(issuer.device_grant(1), Some(2));
         let mut dest = CapabilityTable::<1>::new();
-        assert!(assign_device(&mut issuer, 0, 2, 0, &mut dest).is_none());
-        assert!(assign_device(&mut issuer, 0, 2, 1, &mut dest).is_none());
+        assert!(assign_device(&mut issuer, 0, 2, VmId(0), &mut dest).is_none());
+        assert!(assign_device(&mut issuer, 0, 2, VmId(1), &mut dest).is_none());
         dest.install(0, CapabilityRight::Wait).unwrap();
-        assert!(assign_device(&mut issuer, 1, 2, 1, &mut dest).is_none());
+        assert!(assign_device(&mut issuer, 1, 2, VmId(1), &mut dest).is_none());
         dest.remove(0, CapabilityRight::Wait).unwrap();
-        assign_device(&mut issuer, 1, 2, 1, &mut dest).unwrap();
+        assign_device(&mut issuer, 1, 2, VmId(1), &mut dest).unwrap();
         assert_eq!(dest.get(0), Some(CapabilityRight::Device));
         assert_eq!(issuer.get(2), None);
         assert_eq!(issuer.device_grant(1), None);
@@ -251,8 +251,8 @@ mod tests {
         // Every slot is empty or names one of two frames. Enumerating all 27
         // states also covers every successor, regardless of operation history.
         let mut issuer = CapabilityTable::<3>::new();
-        issuer.install(0, CapabilityRight::Namespace(0)).unwrap();
-        let page = |index| CapabilityRight::Page { vm: 0, index };
+        issuer.install(0, CapabilityRight::Namespace(VmId(0))).unwrap();
+        let page = |index| CapabilityRight::Page { vm: VmId(0), index };
         for frame in 0..2 { issuer.install(frame + 1, page(frame)).unwrap(); }
         for state in 0..27usize {
             let model: [usize; 3] = core::array::from_fn(|i| state / 3usize.pow(i as u32) % 3);
@@ -297,7 +297,7 @@ mod tests {
     fn a_reply_grant_preserves_the_endpoint_index_and_vcpu_selected_by_the_issuer() {
         let mut issuer = CapabilityTable::<3>::new();
         let mut receiver = CapabilityTable::<4>::new();
-        issuer.install(0, CapabilityRight::Namespace(1)).unwrap();
+        issuer.install(0, CapabilityRight::Namespace(VmId(1))).unwrap();
         issuer.install(1, CapabilityRight::Reply { endpoint_index: EndpointIndex(3), vcpu: VcpuId(5) }).unwrap();
         let transfer = CapabilityTransfer::resolve(&issuer, 0, 0x102).unwrap();
         transfer.grant(&mut receiver).unwrap();
@@ -309,8 +309,8 @@ mod tests {
     #[test]
     fn grants_require_both_handles_and_revocation_matches_the_installed_right() {
         let mut root = CapabilityTable::<4>::new();
-        root.install(0, CapabilityRight::Namespace(2)).unwrap();
-        root.install(1, CapabilityRight::Signal(3)).unwrap();
+        root.install(0, CapabilityRight::Namespace(VmId(2))).unwrap();
+        root.install(1, CapabilityRight::Signal(VmId(3))).unwrap();
         root.install(2, CapabilityRight::Device).unwrap();
         root.install(3, CapabilityRight::Wait).unwrap();
         let mut dest = CapabilityTable::<2>::new();
@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(grant.grant(&mut dest), Some(()));
         assert_eq!(grant.grant(&mut dest), None);
         assert_eq!(CapabilityTransfer::resolve(&root, 0, 0x301).unwrap().revoke(&mut dest, |_| unreachable!()), None);
-        assert_eq!(dest.get(1), Some(CapabilityRight::Signal(3)));
+        assert_eq!(dest.get(1), Some(CapabilityRight::Signal(VmId(3))));
         assert_eq!(grant.revoke(&mut dest, |_| unreachable!()), Some(()));
         assert_eq!(dest.get(1), None);
     }
@@ -330,12 +330,12 @@ mod tests {
     fn handles_resolve_only_in_the_callers_namespace() {
         let mut sender = CapabilityTable::<2>::new();
         let mut receiver = CapabilityTable::<2>::new();
-        sender.install(0, CapabilityRight::Signal(3)).unwrap();
+        sender.install(0, CapabilityRight::Signal(VmId(3))).unwrap();
         receiver.install(0, CapabilityRight::Wait).unwrap();
-        assert_eq!(sender.get(0), Some(CapabilityRight::Signal(3)));
+        assert_eq!(sender.get(0), Some(CapabilityRight::Signal(VmId(3))));
         assert_eq!(receiver.get(0), Some(CapabilityRight::Wait));
         assert_eq!(sender.install(0, CapabilityRight::Device), None);
-        assert_eq!(sender.get(0), Some(CapabilityRight::Signal(3)));
+        assert_eq!(sender.get(0), Some(CapabilityRight::Signal(VmId(3))));
         for handle in [1, 2, 1 << 32, u64::MAX] {
             assert_eq!(sender.get(handle), None);
         }

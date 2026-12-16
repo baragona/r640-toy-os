@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // VM slot lifecycle: decodes resource-manager runtime requests and tracks admission state (vacant, live, ready, retiring) per VM slot.
 use super::{
-    capabilities::{CapabilityRight, CapabilityTable, EndpointIndex, VcpuId},
+    capabilities::{CapabilityRight, CapabilityTable, EndpointIndex, VcpuId, VmId},
     resource_manager_calls::*,
 };
 
 use super::guest_memory_layout::EXTRA_REPLIES;
-fn reply_handle(endpoint_index: usize) -> Option<usize> {
+fn reply_handle(EndpointIndex(endpoint_index): EndpointIndex) -> Option<usize> {
     use super::guest_memory_layout::{PEER_ENDPOINTS, APPLICATION_ENDPOINTS, SOCKET_ENDPOINTS};
     // RpcEndpoint identities retain the bank stride, but only live endpoints
     // need a slot in the manager's capability namespace.
@@ -42,29 +42,29 @@ pub enum RuntimeRequest {
 impl RuntimeRequest {
     pub fn decode<const S: usize>(space: &CapabilityTable<S>, op: u32, value: u32) -> Option<Self> {
         if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
-            let CapabilityRight::Namespace(vm) = space.get(u64::from(op & 255))? else { return None };
-            let CapabilityRight::Page { vm: owner, index } = space.get(u64::from(value))? else { return None };
+            let CapabilityRight::Namespace(VmId(vm)) = space.get(u64::from(op & 255))? else { return None };
+            let CapabilityRight::Page { vm: VmId(owner), index } = space.get(u64::from(value))? else { return None };
             if vm != owner || index >= GRANT_PAGE_COUNT { return None; }
             return Some(Self::Page { vm, index, writable: match op & !255 {
                 MAP_READ => Some(false), MAP_WRITE => Some(true), _ => None,
             }});
         }
         match (op & !255, space.get(u64::from(op & 255))?) {
-            (CREATE_VM, CapabilityRight::Namespace(vm))
-                if value & !(CREATE_PARKED | 0x00ff_ffff) == 0 && matches!(space.get(u64::from(value as u8)), Some(CapabilityRight::Schedule { vm: owner, vcpus: 1.., .. }) if owner == vm) =>
+            (CREATE_VM, CapabilityRight::Namespace(VmId(vm)))
+                if value & !(CREATE_PARKED | 0x00ff_ffff) == 0 && matches!(space.get(u64::from(value as u8)), Some(CapabilityRight::Schedule { vm: VmId(owner), vcpus: 1.., .. }) if owner == vm) =>
                 Some(Self::Create { vm, vcpu_index: 0, argument: (value >> 8) as u16, parked: value & CREATE_PARKED != 0 }),
-            (CREATE_VCPU, CapabilityRight::Schedule { vm, vcpus, .. }) if value > 0 && (value as usize) < vcpus =>
+            (CREATE_VCPU, CapabilityRight::Schedule { vm: VmId(vm), vcpus, .. }) if value > 0 && (value as usize) < vcpus =>
                 Some(Self::Create { vm, vcpu_index: value as usize, argument: 0, parked: false }),
-            (SUSPEND | RESUME, CapabilityRight::Schedule { vm, vcpus, .. }) if (value as usize) < vcpus =>
+            (SUSPEND | RESUME, CapabilityRight::Schedule { vm: VmId(vm), vcpus, .. }) if (value as usize) < vcpus =>
                 Some(Self::Activate { vm, vcpu_index: value as usize, enabled: op & !255 == RESUME }),
             (WAIT, CapabilityRight::Wait) => Some(Self::Wait),
-            (EXIT_STATUS, CapabilityRight::Schedule { vm, .. }) => Some(Self::ExitStatus(vm)),
-            (REMAINING_COUNT, CapabilityRight::Schedule { vm, .. }) => Some(Self::Count(vm)),
-            (SET_HEAP_PAGES, CapabilityRight::Namespace(vm)) => Some(Self::HeapPages { vm, pages: value }),
+            (EXIT_STATUS, CapabilityRight::Schedule { vm: VmId(vm), .. }) => Some(Self::ExitStatus(vm)),
+            (REMAINING_COUNT, CapabilityRight::Schedule { vm: VmId(vm), .. }) => Some(Self::Count(vm)),
+            (SET_HEAP_PAGES, CapabilityRight::Namespace(VmId(vm))) => Some(Self::HeapPages { vm, pages: value }),
             (CAPACITY, CapabilityRight::Schedule { vcpus, cores, .. }) => Some(Self::Capacity { vcpus, cores }),
-            (SET_AFFINITY, CapabilityRight::Schedule { vm, cores, .. }) if value != 0 && value & !cores == 0 =>
+            (SET_AFFINITY, CapabilityRight::Schedule { vm: VmId(vm), cores, .. }) if value != 0 && value & !cores == 0 =>
                 Some(Self::Placement { vm, mask: value }),
-            (SET_QUANTUM, CapabilityRight::Schedule { vm, .. }) if value != 0 =>
+            (SET_QUANTUM, CapabilityRight::Schedule { vm: VmId(vm), .. }) if value != 0 =>
                 Some(Self::Quantum { vm, ticks: value }),
             _ => None,
         }
@@ -119,12 +119,12 @@ impl VcpuAdmission {
 pub fn bind_reply<const S: usize>(
     authority: &mut CapabilityTable<S>, schedule: u32, operand: u32, bases: &[usize], created: &[bool],
 ) -> Option<()> {
-    let CapabilityRight::Schedule { vm, vcpus, .. } = authority.get(u64::from(schedule))? else { return None };
+    let CapabilityRight::Schedule { vm: VmId(vm), vcpus, .. } = authority.get(u64::from(schedule))? else { return None };
     let CapabilityRight::RpcEndpoint(endpoint_index) = authority.get(u64::from(operand >> 8))? else { return None };
     let vcpu_index = (operand & 255) as usize;
     let id = bases.get(vm)?.checked_add(vcpu_index)?;
     if vcpu_index >= vcpus || !*created.get(id)? { return None; }
-    authority.install(reply_handle(endpoint_index)?, CapabilityRight::Reply { endpoint_index: EndpointIndex(endpoint_index), vcpu: VcpuId(id) })
+    authority.install(reply_handle(endpoint_index)?, CapabilityRight::Reply { endpoint_index, vcpu: VcpuId(id) })
 }
 
 // Only the manager grants capabilities into guest namespaces. Its single
@@ -135,7 +135,7 @@ pub fn unbind_reply<const S: usize>(
     let CapabilityRight::RpcEndpoint(endpoint_index) = authority.get(u64::from(endpoint_handle))? else { return None };
     let handle_index = reply_handle(endpoint_index)?;
     let right = authority.get(handle_index as u64)?;
-    if !matches!(right, CapabilityRight::Reply { endpoint_index: bound, .. } if bound.0 == endpoint_index) || delegated(right) {
+    if !matches!(right, CapabilityRight::Reply { endpoint_index: bound, .. } if bound == endpoint_index) || delegated(right) {
         return None;
     }
     authority.remove(handle_index, right)
@@ -147,9 +147,9 @@ mod tests {
     #[test]
     fn creating_a_vm_requires_its_namespace_and_matching_schedule() {
         let mut caps = CapabilityTable::<3>::new();
-        caps.install(0, CapabilityRight::Namespace(1)).unwrap();
-        caps.install(1, CapabilityRight::Schedule { vm: 1, vcpus: 1, cores: 1 }).unwrap();
-        caps.install(2, CapabilityRight::Schedule { vm: 2, vcpus: 1, cores: 1 }).unwrap();
+        caps.install(0, CapabilityRight::Namespace(VmId(1))).unwrap();
+        caps.install(1, CapabilityRight::Schedule { vm: VmId(1), vcpus: 1, cores: 1 }).unwrap();
+        caps.install(2, CapabilityRight::Schedule { vm: VmId(2), vcpus: 1, cores: 1 }).unwrap();
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, 1), Some(RuntimeRequest::Create { vm: 1, vcpu_index: 0, argument: 0, parked: false }));
         for (op, value) in [(CREATE_VM, 2), (CREATE_VM | 1, 1), (CREATE_VM, u32::MAX)] {
             assert_eq!(RuntimeRequest::decode(&caps, op, value), None);
@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn runtime_creation_requires_a_secondary_entry_in_the_scheduling_grant() {
         let mut caps = CapabilityTable::<2>::new();
-        caps.install(1, CapabilityRight::Schedule { vm: 4, vcpus: 3, cores: 1 }).unwrap();
+        caps.install(1, CapabilityRight::Schedule { vm: VmId(4), vcpus: 3, cores: 1 }).unwrap();
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VCPU | 1, 2),
             Some(RuntimeRequest::Create { vm: 4, vcpu_index: 2, argument: 0, parked: false }));
         for (op, vcpu_index) in [(CREATE_VCPU, 1), (CREATE_VCPU | 1, 0),
@@ -201,8 +201,8 @@ mod tests {
     #[test]
     fn creation_options_require_matching_grants_and_reject_reserved_bits() {
         let mut caps = CapabilityTable::<3>::new();
-        caps.install(0, CapabilityRight::Namespace(1)).unwrap();
-        caps.install(1, CapabilityRight::Schedule { vm: 1, vcpus: 1, cores: 1 }).unwrap();
+        caps.install(0, CapabilityRight::Namespace(VmId(1))).unwrap();
+        caps.install(1, CapabilityRight::Schedule { vm: VmId(1), vcpus: 1, cores: 1 }).unwrap();
         let operand = create_operand(1, u16::MAX, true);
         assert_eq!(RuntimeRequest::decode(&caps, CREATE_VM, operand),
             Some(RuntimeRequest::Create { vm: 1, vcpu_index: 0, argument: u16::MAX, parked: true }));
@@ -237,7 +237,7 @@ mod tests {
         assert_eq!(admission.activate(true), None);
         assert!(!admission.runnable());
         let mut caps = CapabilityTable::<2>::new();
-        caps.install(1, CapabilityRight::Schedule { vm: 4, vcpus: 2, cores: 1 }).unwrap();
+        caps.install(1, CapabilityRight::Schedule { vm: VmId(4), vcpus: 2, cores: 1 }).unwrap();
         assert_eq!(RuntimeRequest::decode(&caps, SUSPEND | 1, 1), Some(RuntimeRequest::Activate { vm: 4, vcpu_index: 1, enabled: false }));
         assert_eq!(RuntimeRequest::decode(&caps, RESUME | 1, 2), None);
         assert_eq!(RuntimeRequest::decode(&caps, SUSPEND, 0), None);
@@ -246,9 +246,9 @@ mod tests {
     #[test]
     fn a_mapping_requires_the_matching_namespace_and_owned_frame() {
         let mut caps = CapabilityTable::<4>::new();
-        caps.install(0, CapabilityRight::Namespace(3)).unwrap();
-        caps.install(1, CapabilityRight::Namespace(1)).unwrap();
-        caps.install(2, CapabilityRight::Page { vm: 3, index: 2 }).unwrap();
+        caps.install(0, CapabilityRight::Namespace(VmId(3))).unwrap();
+        caps.install(1, CapabilityRight::Namespace(VmId(1))).unwrap();
+        caps.install(2, CapabilityRight::Page { vm: VmId(3), index: 2 }).unwrap();
         for (op, writable) in [(MAP_READ, Some(false)), (MAP_WRITE, Some(true)), (UNMAP, None)] {
             assert_eq!(RuntimeRequest::decode(&caps, op, 2), Some(RuntimeRequest::Page { vm: 3, index: 2, writable }));
             assert_eq!(RuntimeRequest::decode(&caps, op | 1, 2), None);
@@ -258,8 +258,8 @@ mod tests {
     #[test]
     fn binding_requires_endpoint_index_and_schedule_rights_and_a_created_local_entry() {
         let mut caps = CapabilityTable::<48>::new();
-        caps.install(0, CapabilityRight::Schedule { vm: 1, vcpus: 2, cores: 1 }).unwrap();
-        caps.install(45, CapabilityRight::RpcEndpoint(0)).unwrap();
+        caps.install(0, CapabilityRight::Schedule { vm: VmId(1), vcpus: 2, cores: 1 }).unwrap();
+        caps.install(45, CapabilityRight::RpcEndpoint(EndpointIndex(0))).unwrap();
         let created = [true, false, true, true];
         for (schedule, operand) in [(1, 45 << 8), (0, 44 << 8), (0, 45 << 8), (0, 45 << 8 | 2)] {
             assert_eq!(bind_reply(&mut caps, schedule, operand, &[0, 1], &created), None);
@@ -272,9 +272,9 @@ mod tests {
     #[test]
     fn rebinding_requires_revocation_of_every_delegated_copy() {
         let mut issuer = CapabilityTable::<48>::new();
-        issuer.install(0, CapabilityRight::Schedule { vm: 0, vcpus: 2, cores: 1 }).unwrap();
-        issuer.install(6, CapabilityRight::Namespace(0)).unwrap();
-        issuer.install(45, CapabilityRight::RpcEndpoint(0)).unwrap();
+        issuer.install(0, CapabilityRight::Schedule { vm: VmId(0), vcpus: 2, cores: 1 }).unwrap();
+        issuer.install(6, CapabilityRight::Namespace(VmId(0))).unwrap();
+        issuer.install(45, CapabilityRight::RpcEndpoint(EndpointIndex(0))).unwrap();
         let mut receiver = CapabilityTable::<2>::new();
         bind_reply(&mut issuer, 0, 45 << 8, &[0], &[true; 2]).unwrap();
         let aliases = [0, 1].map(|handle_index|
@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn runtime_requests_resolve_the_object_from_the_capability() {
         let mut caps = CapabilityTable::<3>::new();
-        caps.install(2, CapabilityRight::Schedule { vm: 4, vcpus: 2, cores: 3 }).unwrap();
+        caps.install(2, CapabilityRight::Schedule { vm: VmId(4), vcpus: 2, cores: 3 }).unwrap();
         caps.install(0, CapabilityRight::Wait).unwrap();
         assert_eq!(RuntimeRequest::decode(&caps, WAIT, 0), Some(RuntimeRequest::Wait));
         assert_eq!(RuntimeRequest::decode(&caps, EXIT_STATUS | 2, 0), Some(RuntimeRequest::ExitStatus(4)));
@@ -312,7 +312,7 @@ mod tests {
         caps.install(
             2,
             CapabilityRight::Schedule {
-                vm: 0,
+                vm: VmId(0),
                 vcpus: 3,
                 cores: 0b101,
             },
@@ -374,11 +374,11 @@ fn manager_reply_entries_pack_only_configured_endpoints() {
     let expected = (16..20).chain(EXTRA_REPLIES..end);
     let rpc_endpoints = (0..APPLICATION_ENDPOINTS).chain(SOCKET_ENDPOINTS..SOCKET_ENDPOINTS + PEER_ENDPOINTS)
         .chain(UPSTREAM_RPC_ENDPOINT_BASE..UPSTREAM_RPC_ENDPOINT_BASE + ADDITIONAL_ENDPOINTS);
-    assert!(rpc_endpoints.map(reply_handle).eq(expected.map(Some)));
-    for gap in APPLICATION_ENDPOINTS..SOCKET_ENDPOINTS { assert_eq!(reply_handle(gap), None); }
-    for gap in SOCKET_ENDPOINTS + PEER_ENDPOINTS..UPSTREAM_RPC_ENDPOINT_BASE { assert_eq!(reply_handle(gap), None); }
-    assert_eq!(reply_handle(UPSTREAM_RPC_ENDPOINT_BASE + ADDITIONAL_ENDPOINTS), None);
-    assert_eq!(reply_handle(usize::MAX), None);
+    assert!(rpc_endpoints.map(EndpointIndex).map(reply_handle).eq(expected.map(Some)));
+    for gap in APPLICATION_ENDPOINTS..SOCKET_ENDPOINTS { assert_eq!(reply_handle(EndpointIndex(gap)), None); }
+    for gap in SOCKET_ENDPOINTS + PEER_ENDPOINTS..UPSTREAM_RPC_ENDPOINT_BASE { assert_eq!(reply_handle(EndpointIndex(gap)), None); }
+    assert_eq!(reply_handle(EndpointIndex(UPSTREAM_RPC_ENDPOINT_BASE + ADDITIONAL_ENDPOINTS)), None);
+    assert_eq!(reply_handle(EndpointIndex(usize::MAX)), None);
 }
 
 #[test]
@@ -386,10 +386,10 @@ fn reply_grants_keep_handle_bits_above_the_low_byte() {
     use super::capabilities::CapabilityTransfer;
     let mut issuer = CapabilityTable::<257>::new();
     let mut service = CapabilityTable::<8>::new();
-    issuer.install(0, CapabilityRight::Namespace(3)).unwrap();
+    issuer.install(0, CapabilityRight::Namespace(VmId(3))).unwrap();
     let right = CapabilityRight::Reply { endpoint_index: EndpointIndex(42), vcpu: VcpuId(5) };
     issuer.install(256, right).unwrap();
-    let (_, reply) = issuer.endpoint_handles(42);
+    let (_, reply) = issuer.endpoint_handles(EndpointIndex(42));
     assert_eq!(reply, 256);
     let transfer = CapabilityTransfer::resolve(&issuer, 0, reply << 8 | 7).unwrap();
     transfer.grant(&mut service).unwrap();

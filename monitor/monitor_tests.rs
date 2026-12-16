@@ -82,15 +82,15 @@ fn suspension_covers_a_core_that_observed_readiness_before_the_stop() {
 
 #[test]
 fn last_page_handle_revokes_the_live_ept_leaf() {
-    use capabilities::{CapabilityRight, CapabilityTable, CapabilityTransfer};
+    use capabilities::{CapabilityRight, CapabilityTable, CapabilityTransfer, VmId};
     use resource_manager_calls::PAGE_WINDOW;
     static RAM: GuestRam = GuestRam::new();
     let mut ept = ExtendedPageTable::new();
     let role = guest_memory_layout::ComponentKind::ResourceManager;
     ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf"))).unwrap();
     let mut issuer = CapabilityTable::<2>::new();
-    issuer.install(0, CapabilityRight::Namespace(1)).unwrap();
-    issuer.install(1, CapabilityRight::Page { vm: 1, index: 0 }).unwrap();
+    issuer.install(0, CapabilityRight::Namespace(VmId(1))).unwrap();
+    issuer.install(1, CapabilityRight::Page { vm: VmId(1), index: 0 }).unwrap();
     let mut dest = CapabilityTable::<2>::new();
     let first = CapabilityTransfer::resolve(&issuer, 0, 0x100).unwrap();
     let second = CapabilityTransfer::resolve(&issuer, 0, 0x101).unwrap();
