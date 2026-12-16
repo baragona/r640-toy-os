@@ -17,7 +17,7 @@ The firmware, PXE path, monitor, resource manager and shared network and file se
 ### Threat model
 
 - **Container workloads are hostile.** Containers may read or write only resources explicitly granted to them. Use resource budgets to bound interference between containers on shared hardware. No container may escalate to the monitor, a driver, a service or the control plane.
-- **Services are not trusted and not shared globally.** The network and file service is trusted and shared by all containers today. The goal is to stop trusting it and to stop sharing it. Each container, or a small set of containers, gets its own service instance, and a compromised service affects only the containers it serves.
+- **Isolate services by container.** Private deployments already run separate network and file service VMs with their own mailbox grants. Each still has the trust of its clients. Make this separation universal and treat service replies as untrusted.
 - **Isolate the control plane.** A container must not be able to reach or influence the container management API unless it has been granted access.
 - **Side channels are a lower priority.** Shared-cache and timing channels may leak data, which matters most for cryptography. They must not allow privilege escalation. Avoid relying on in-guest secrets for isolation.
 

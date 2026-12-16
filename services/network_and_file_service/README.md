@@ -2,7 +2,7 @@
 
 This service VM answers the Linux socket, file, pipe and epoll calls that a container's shim forwards to it. It owns the TCP/IP stack on top of the [I350 NIC driver](../../drivers/i350_nic/), the read-only files packaged in the container image, and writable tmpfs directories. Local socket traffic uses memory streams; external traffic uses the TCP stack.
 
-Current limitations: the service is trusted and shared by all containers, so a compromise affects every container it serves. Storage is diskless and in-memory only. Table sizes and quotas are fixed at build time. Cargo builds the guest from [main.rs](main.rs). The host test harness is [socket_fuzz.rs](socket_fuzz.rs).
+Current limitations: each service instance is trusted by the clients it serves. Private container deployments can run multiple instances. Storage is diskless and in-memory only. Table sizes and quotas are fixed at build time. Cargo builds the guest from [main.rs](main.rs). The host test harness is [socket_fuzz.rs](socket_fuzz.rs).
 
 - [file_storage_mappings.rs](file_storage_mappings.rs) — Linker-backed storage for the image index and writable files.
 - [descriptor_layout.rs](descriptor_layout.rs) — Descriptor ranges and stream slots.

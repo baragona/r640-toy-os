@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // Network and file service: the service VM's main loop. It routes frames between the NIC driver, its TCP and socket
-// stacks, the demo guests and the Linux workload. Today it is trusted and shared by all containers.
+// stacks, the demo guests and the Linux workload. Each instance serves the clients in its mailbox grant.
 use crate::shared_memory_mappings::{
     guest_memory_layout::{FRAME_CAPACITY, MAC_BYTES, PREFIX_BYTES, PREFIX_START, REQUEST_BYTES, TOKEN_BYTES},
     Link,
