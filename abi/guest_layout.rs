@@ -335,7 +335,8 @@ pub const REPORT_ALLOCATION_FAILURES: usize = REPORT_WORKER_CALLS + WORKER_VMS *
 pub const ALLOCATION_FAILURE_BYTES: usize = 64;
 pub const REPORT_CORE_CALLS: usize = REPORT_ALLOCATION_FAILURES + WORKER_VMS * ALLOCATION_FAILURE_BYTES;
 pub const CORE_CALL_BYTES: usize = CORE_THREADS * 16;
-pub const REPORT_BYTES: usize = REPORT_CORE_CALLS + CORE_CALL_BYTES;
+pub const REPORT_EPT: usize = REPORT_CORE_CALLS + CORE_CALL_BYTES;
+pub const REPORT_BYTES: usize = REPORT_EPT + 24;
 pub const DIAGNOSTIC: bool = matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
 const _: () = assert!(!DIAGNOSTIC || REPORT_BYTES <= 4096, "worker diagnostics exceed the report page");
 pub const RANDOM_WORD_LEAF: u32 = 0x4000_8400;

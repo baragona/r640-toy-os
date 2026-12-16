@@ -422,8 +422,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             ept.permissions(guest_memory_layout::TEST_REPORT),
             u64::from(
                 role == guest_memory_layout::Role::Kernel
-                    && (option_env!("APP_FAULT_TEST") == Some("1")
-                        || option_env!("LINUX_DIAGNOSTIC") == Some("1"))
+                    && guest_memory_layout::DIAGNOSTIC
             )
         );
         assert_eq!(ept.permissions(RAM[i].start(role).0 as usize), 5);

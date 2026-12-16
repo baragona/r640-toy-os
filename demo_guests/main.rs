@@ -15,3 +15,9 @@ include!("../guest_build/guest_entry.rs");
 use udp_ping::run;
 #[cfg(role = "web")]
 use http_service::run;
+
+#[cfg(all(role = "app", feature = "fault-probe"))]
+fn fault_probe() -> ! {
+    // SAFETY: CPL3 HLT deliberately faults. UD2 prevents a fallthrough.
+    unsafe { core::arch::asm!("hlt", "ud2", options(noreturn, nostack)) }
+}

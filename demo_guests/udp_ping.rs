@@ -38,13 +38,20 @@ pub fn run() -> ! {
             let Ok(message) = <&[u8; REQUEST_BYTES]>::try_from(message) else {
                 continue;
             };
-            #[cfg(app_fault_test)]
-            if &message[PREFIX_START..] == b"ept!" {
-                crate::shared_memory_mappings::check_readonly_page();
-            }
-            #[cfg(app_fault_test)]
-            if &message[PREFIX_START..] == b"test" {
-                crate::shared_memory_mappings::exercise_app_fault();
+            #[cfg(feature = "fault-probe")]
+            match &message[PREFIX_START..] {
+                b"addr" => {
+                    let target = &crate::shared_memory_mappings::REQUEST_PAGE.canary;
+                    let address = core::ptr::from_ref(target).addr() as u32;
+                    reply[..TOKEN_BYTES].copy_from_slice(&message[..TOKEN_BYTES]);
+                    reply[TOKEN_BYTES..].copy_from_slice(&address.to_le_bytes());
+                    kernel.send(&reply);
+                    continue;
+                }
+                b"ept!" => crate::shared_memory_mappings::REQUEST_PAGE.canary.store(
+                    0, core::sync::atomic::Ordering::Release),
+                b"test" => crate::fault_probe(),
+                _ => {}
             }
             if &message[PREFIX_START..] != b"ping" {
                 continue;

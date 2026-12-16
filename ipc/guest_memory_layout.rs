@@ -28,9 +28,6 @@ use toy_abi::guest_layout;
 pub use guest_layout::*;
 
 const _: () = assert!(core::mem::align_of::<Page>() == 4096);
-// Diagnostic builds use a reserved byte of the request page as a harmless canary.
-pub const TEST_WRITE: usize = Direction::Request.address() + core::mem::offset_of!(Page, canary);
-
 #[path = "package_table.rs"]
 mod package_table;
 pub use package_table::{PackageSlots, PackageTable};

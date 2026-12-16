@@ -53,11 +53,6 @@ pub static SOCKET_CALL: [Page; guest_memory_layout::SOCKET_ENDPOINTS] =
 #[cfg_attr(not(test), no_mangle)]
 pub static SOCKET_RETURN: [Page; guest_memory_layout::SOCKET_ENDPOINTS] =
     [const { Page::empty() }; guest_memory_layout::SOCKET_ENDPOINTS];
-#[cfg(all(role = "kernel", app_fault_test))]
-#[cfg_attr(not(test), link_section = ".ipc.report")]
-#[cfg_attr(not(test), no_mangle)]
-pub static FAULT_REPORT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-
 #[cfg(all(role = "kernel", linux_diagnostic))]
 #[cfg_attr(not(test), link_section = ".ipc.report")]
 #[cfg_attr(not(test), no_mangle)]
@@ -200,21 +195,6 @@ impl Link {
         Some(&self.scratch[..size])
     }
 }
-#[cfg(all(role = "app", app_fault_test))]
-pub fn check_readonly_page() {
-    REQUEST_PAGE
-        .canary
-        .store(0, core::sync::atomic::Ordering::Release);
-}
-#[cfg(all(role = "kernel", app_fault_test))]
-pub fn confirmed_ept_fault() -> bool {
-    FAULT_REPORT.load(core::sync::atomic::Ordering::Acquire) == 1
-}
-#[cfg(all(role = "app", app_fault_test))]
-pub fn exercise_app_fault() -> ! {
-    crate::die(true)
-}
-
 #[cfg(role = "kernel")]
 #[cfg_attr(not(test), link_section = ".python_library")]
 pub static LIBRARY: [u8; include_bytes!(env!("PYTHON_ZIP")).len()] =

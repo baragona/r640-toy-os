@@ -11,6 +11,9 @@ path = "main.rs"
 test = false
 bench = false
 
+[features]
+fault-probe = []
+
 [dependencies]
 toy-abi = { path = "../abi" }
 toy-ipc = { path = "../ipc" }

@@ -2422,16 +2422,15 @@ fn step(
             super::serial_progress_log::record(b"fault-page", vm_index(id), (vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)? >> 12) as u32);
         }
         super::serial_progress_log::record(b"fault", vm_index(id), reason as u32);
-        // A privilege failure or unsupported exit retires only this guest.
-        if option_env!("APP_FAULT_TEST") == Some("1") && role == Role::App && ring3 && reason == 48
-        {
-            let access = vmx::read(vmcs_fields::EXIT_QUALIFICATION)?;
-            if access & 0x3f == 0x0a
-                && vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)? == guest_memory_layout::TEST_WRITE as u64
-            {
-                RAM[1].write(guest_memory_layout::TEST_REPORT, &[1]);
-            }
+        if DIAGNOSTIC && reason == 48 {
+            // Last fatal EPT violation. Interpretation belongs to the diagnostic client.
+            let base = guest_memory_layout::TEST_REPORT + guest_memory_layout::REPORT_EPT;
+            let origin = ((vm_index(id) as u64) << 32) | u64::from(ring3);
+            RAM[1].write(base, &origin.to_le_bytes());
+            RAM[1].write(base + 8, &vmx::read(vmcs_fields::EXIT_QUALIFICATION)?.to_le_bytes());
+            RAM[1].write(base + 16, &vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)?.to_le_bytes());
         }
+        // A privilege failure or unsupported exit retires only this guest.
         cpu.alive = false;
         if role == Role::Nic {
             pci_configuration::command(pci_configuration::DeviceAccess::Disabled);

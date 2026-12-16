@@ -5,7 +5,15 @@ import http.client
 import ipaddress
 import secrets
 import socket
+import struct
 import subprocess
+
+
+def verify_ept_report(report, target):
+    origin, access, address = struct.unpack("<QQQ", report)
+    # The demo app is VM zero. Its CPL3 write must hit the exact peer byte.
+    if origin != 1 or access & 0x3f != 0x0a or address != target:
+        raise RuntimeError("VMM did not confirm the expected EPT write denial")
 
 
 def check_http(address, port=80, root=b"Hello from the R640 userspace HTTP task.\n"):
@@ -64,9 +72,11 @@ def check(address, fault_test=False, ept_test=False):
             raise RuntimeError("unexpected reply to unsupported application request")
         if fault_test or ept_test:
             if ept_test:
-                sock.send(b"stat")
-                if sock.recv(128) != b"none":
-                    raise RuntimeError("unexpected initial EPT verdict")
+                sock.send(b"ept-fault".ljust(24, b"\0"))
+                if sock.recv(128) != bytes(24):
+                    raise RuntimeError("unexpected initial EPT fault")
+                sock.send(b"addr")
+                target, = struct.unpack("<I", sock.recv(128))
             sock.send(b"ept!" if ept_test else b"test")
             sock.send(b"ping")
             try:
@@ -77,9 +87,8 @@ def check(address, fault_test=False, ept_test=False):
                 raise RuntimeError("application still answering after its fault")
             subprocess.run(["ping", "-n", "-c", "4", "-W", "2", str(address)], check=True)
             if ept_test:
-                sock.send(b"stat")
-                if sock.recv(128) != b"deny":
-                    raise RuntimeError("VMM did not confirm the expected EPT write denial")
+                sock.send(b"ept-fault".ljust(24, b"\0"))
+                verify_ept_report(sock.recv(128), target)
                 print("VMM confirmed CPL3 write denial at the read-only peer page")
             # Issue a second, fresh request after ICMP has established liveness.
             sock.send(b"ping" + secrets.token_bytes(16))

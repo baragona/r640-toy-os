@@ -2003,8 +2003,7 @@ impl Ept {
             }
         }
         if role == Role::Kernel
-            && (option_env!("APP_FAULT_TEST") == Some("1")
-                || option_env!("LINUX_DIAGNOSTIC") == Some("1"))
+            && super::guest_memory_layout::DIAGNOSTIC
         {
             let address = super::guest_memory_layout::TEST_REPORT;
             self.map(ram, address, address + PAGE, Perms::Read)?;

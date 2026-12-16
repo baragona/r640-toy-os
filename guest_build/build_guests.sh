@@ -209,7 +209,11 @@ PYMOUNT
     set --
     if [ "$large_stack" = 1 ] && [ "$role" = kernel ]; then set -- "$@" --cfg kernel_index; fi
     if [ "$storage_bytes" -gt 0 ]; then set -- "$@" --cfg large_tmpfs; fi
-    if [ "${APP_FAULT_TEST:-0}" = 1 ]; then set -- "$@" --cfg app_fault_test; fi
+    features=
+    if [ "$role" = app ] && [ "${APP_FAULT_TEST:-0}" = 1 ]; then
+        test "${LINUX_DIAGNOSTIC:-0}" = 1 || { echo "Fault probe requires LINUX_DIAGNOSTIC=1" >&2; exit 1; }
+        features=--features=fault-probe
+    fi
     if [ "${LINUX_DIAGNOSTIC:-0}" = 1 ]; then set -- "$@" --cfg linux_diagnostic; fi
     # guest_layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.
     case "$role" in
@@ -219,7 +223,7 @@ PYMOUNT
         app|web) package=demo-guests ;;
         *) exit 1 ;;
     esac
-    WORKLOAD_FILES="$files" LINUX_EXECUTABLE="$executable" cargo rustc --locked --profile guest -p "$package" --target x86_64-unknown-none -- "$@" \
+    WORKLOAD_FILES="$files" LINUX_EXECUTABLE="$executable" cargo rustc --locked --profile guest $features -p "$package" --target x86_64-unknown-none -- "$@" \
         --cfg "role=\"$role\"" \
         -C relocation-model=static -C no-redzone=yes -C link-arg=--nmagic -C link-arg=--defsym=library_base="$library_base" -C link-arg=--defsym=index_base="$index_base" -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=stack_bytes="$stack_bytes" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=report_base="$report_base" -C link-arg=--defsym=dma_base="$dma_base" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$(realpath "$out")" -C link-arg=-T"$PWD/guest_build/guest_layout.ld"
     cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-none/guest/$package" "$out/$image.elf"

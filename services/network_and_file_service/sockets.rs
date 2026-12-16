@@ -987,6 +987,13 @@ impl<'a> Sockets<'a> {
                 Err(errno) => return self.reject(errno),
             }
         } else { body };
+        #[cfg(linux_diagnostic)]
+        let diagnostic_path = if matches!(nr, OPENAT | NEWFSTATAT) {
+            let mut path = [0; 40];
+            let n = body.len().min(path.len());
+            path[..n].copy_from_slice(&body[..n]);
+            Some(path)
+        } else { None };
         // Shell process substitution passes an inherited pipe by pathname.
         let pipe = if matches!(nr, OPENAT | NEWFSTATAT) && !shell {
             body.strip_prefix(b"/dev/fd/")
@@ -2309,15 +2316,14 @@ impl<'a> Sockets<'a> {
             }
         }
         #[cfg(linux_diagnostic)]
-        if matches!(nr, OPENAT | NEWFSTATAT) {
+        if let Some(path) = diagnostic_path {
             let base = if nr == OPENAT { 0 } else { 64 };
             let row = &mut self.last_file[base..base + 64];
             row.fill(0);
             for (dst, arg) in row[..24].chunks_exact_mut(8).zip([fd, c, result as u64]) {
                 dst.copy_from_slice(&arg.to_le_bytes());
             }
-            let n = body.len().min(40);
-            row[24..24 + n].copy_from_slice(&body[..n]);
+            row[24..].copy_from_slice(&path);
         }
         if nr == OPENAT && result >= 0 && self.files.blocking_fifo(result as u64) {
             self.notified.fill(true);

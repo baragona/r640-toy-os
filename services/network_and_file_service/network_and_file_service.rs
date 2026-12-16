@@ -37,6 +37,7 @@ fn report(payload: &mut [u8]) -> bool {
         (b"linux-mappings", 128, 200),
         (b"linux-allocation", 32, 328),
         (b"run-time", 8, guest_memory_layout::REPORT_RUNTIME),
+        (b"ept-fault", 24, guest_memory_layout::REPORT_EPT),
         (b"vm-count", 8, guest_memory_layout::REPORT_VCPUS),
         (b"jit-counts-v1", 32, guest_memory_layout::REPORT_JIT),
         (b"scheduler-v1", 32, guest_memory_layout::REPORT_SCHEDULER),
@@ -130,18 +131,6 @@ fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
                     if udp && n >= UDP_DATA + PREFIX_BYTES {
                         #[cfg(linux_diagnostic)]
                         if report(&mut frame[UDP_DATA..n]) || sockets.console(&mut frame[UDP_DATA..n]) {
-                            driver.send(&frame[..n]);
-                            continue;
-                        }
-                        #[cfg(app_fault_test)]
-                        if &frame[UDP_DATA..n] == b"stat" {
-                            frame[UDP_DATA..n].copy_from_slice(
-                                if crate::shared_memory_mappings::confirmed_ept_fault() {
-                                    b"deny"
-                                } else {
-                                    b"none"
-                                },
-                            );
                             driver.send(&frame[..n]);
                             continue;
                         }
