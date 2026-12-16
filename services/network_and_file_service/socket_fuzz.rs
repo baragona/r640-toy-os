@@ -1052,6 +1052,13 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     let peer = remote_stream(0, 0);
     peer.set_listening(true);
     let fd = request(service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
+    if ethernet_ipv4_udp::LOOPBACK_CLIENT {
+        // Clients may allocate several sockets before connecting any of them.
+        let pending = request(service, 0, [SOCKET, 2, 1, 6], &[]).0;
+        assert!(pending >= 0, "second socket returned {pending}");
+        assert_ne!(fd, pending as u64);
+        assert_eq!(request(service, 0, [CLOSE, pending as u64, 0, 0], &[]).0, 0);
+    }
     let mut address = [0; 16];
     address[..2].copy_from_slice(&2u16.to_ne_bytes());
     address[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());

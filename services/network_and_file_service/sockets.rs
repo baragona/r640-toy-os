@@ -2056,7 +2056,8 @@ impl<'a> Sockets<'a> {
             {
                 -97
             }
-            SOCKET if matches!(self.listener, Listener::Listening | Listener::Dialing) => {
+            SOCKET if matches!(self.listener, Listener::Listening | Listener::Dialing)
+                || (crate::ethernet_ipv4_udp::LOOPBACK_CLIENT && self.listener == Listener::Created) => {
                 let slot = if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() {
                     self.stream_number_free(DIAL_SLOT).then_some(DIAL_SLOT)
                 } else if crate::event_loop_descriptors::PRIVATE_INET || crate::ethernet_ipv4_udp::LOOPBACK_CLIENT
