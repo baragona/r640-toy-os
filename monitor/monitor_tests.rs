@@ -13,6 +13,7 @@ use guest_memory::launch_packet_limits;
 #[path = "../linux_shim/initial_user_stack.rs"]
 mod initial_user_stack;
 mod capabilities;
+#[path = "../abi/resource_manager_calls.rs"]
 mod resource_manager_calls;
 mod vm_slot_lifecycle;
 mod syscall_exit_profile;
@@ -710,6 +711,7 @@ fn concurrent_mailbox_preserves_sequence_and_payload() {
 }
 
 #[allow(dead_code)]
+#[path = "../abi/nic_driver_calls.rs"]
 mod nic_driver_calls;
 #[test]
 fn nic_calls_only_select_existing_queue_tails() {

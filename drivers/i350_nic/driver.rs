@@ -11,7 +11,7 @@ use core::{
     sync::atomic::{fence, Ordering, Ordering::Relaxed},
 };
 
-#[path = "../../monitor/nic_driver_calls.rs"]
+#[path = "../../abi/nic_driver_calls.rs"]
 #[allow(dead_code)]
 mod nic_driver_calls;
 pub(crate) use nic_driver_calls::SLOTS;

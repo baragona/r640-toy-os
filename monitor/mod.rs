@@ -3,7 +3,7 @@
 #[path = "boot/acpi.rs"]
 mod acpi;
 mod capabilities;
-mod resource_manager_calls;
+use toy_abi::resource_manager_calls;
 mod vm_slot_lifecycle;
 mod syscall_exit_profile;
 #[allow(dead_code)] // The monitor uses the page layout; guests use the accessors.
@@ -23,9 +23,10 @@ mod exec_arguments;
 mod dma_grant;
 mod workload_package;
 mod i350_mmio_grant;
-mod nic_driver_calls;
+use toy_abi::nic_driver_calls;
 #[path = "boot/pcie.rs"]
 mod pcie;
+#[path = "../build_config/topology.rs"]
 mod topology;
 pub(crate) use topology::CORES;
 #[path = "boot/pci_configuration.rs"]

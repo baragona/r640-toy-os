@@ -2,6 +2,7 @@
 // Root of the in-guest CPL0 Linux syscall shim: wires the local handlers,
 // user-access helpers and monitor copy requests; built by build_shim.sh.
 #![no_std]
+#[path = "../abi/launch_packet_limits.rs"]
 mod launch_packet_limits;
 mod shim_local_syscalls;
 use shim_local_syscalls::futex_queue;

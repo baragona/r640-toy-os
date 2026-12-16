@@ -216,7 +216,7 @@ use super::guest_memory_layout::{LARGE_KERNEL_STACK, SERVICE_STACK_BYTES};
 #[allow(dead_code)]
 #[path = "../linux_shim/guest_page_tables.rs"]
 pub mod guest_page_tables;
-#[path = "../linux_shim/launch_packet_limits.rs"]
+#[path = "../abi/launch_packet_limits.rs"]
 pub mod launch_packet_limits;
 pub const BOOT_ROOT: usize = guest_page_tables::PROCESS_ROOT;
 use super::shim_local_syscalls;

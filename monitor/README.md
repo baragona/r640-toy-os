@@ -19,15 +19,15 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [mod.rs](mod.rs) — monitor crate root and module list.
 - [monitor_lock.rs](monitor_lock.rs) — closure-based spin lock for monitor-global state.
 - [monitor_tests.rs](monitor_tests.rs) — host test harness (`rustc --test`).
-- [nic_driver_calls.rs](nic_driver_calls.rs) — CPUID hypercall ABI for the NIC driver VM.
-- [resource_manager_calls.rs](resource_manager_calls.rs) — CPUID hypercall ABI for the resource manager.
+- [nic_driver_calls.rs](../abi/nic_driver_calls.rs) — CPUID hypercall ABI for the NIC driver VM.
+- [resource_manager_calls.rs](../abi/resource_manager_calls.rs) — CPUID hypercall ABI for the resource manager.
 - [run_queue.rs](run_queue.rs) — ready bits and claim/yield for vCPU scheduling.
 - [scheduler.rs](scheduler.rs) — per-core scheduling loop and VM-exit dispatch, fork/exec/exit.
 - [serial_progress_log.rs](serial_progress_log.rs) — optional COM1 progress records for diagnostic boots.
 - [signal_delivery.rs](signal_delivery.rs) — Linux signal frames, dispositions and alternate stacks.
 - [syscall_exit_profile.rs](syscall_exit_profile.rs) — per-vCPU VM-exit counters for diagnostics.
 - [syscall_fuzz.rs](syscall_fuzz.rs) — host fuzz test of the forwarded syscall path.
-- [topology.rs](topology.rs) — monitor core count and build-setting parser.
+- [topology.rs](../build_config/topology.rs) — monitor core count and build-setting parser.
 - [v8_code_range_reservation.rs](v8_code_range_reservation.rs) — partially backed V8 JIT code range.
 - [vcpu_doorbells.rs](vcpu_doorbells.rs) — lossless per-vCPU wake/sleep bits.
 - [vcpu_switch.S](vcpu_switch.S) — VM entry/exit assembly stub.

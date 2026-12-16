@@ -298,7 +298,7 @@ const TCP_KEEPIDLE: u64 = 4;
 const TCP_KEEPINTVL: u64 = 5;
 const SO_TYPE: u64 = 3;
 const SO_PASSCRED: u64 = 16;
-#[path = "../../ipc/unprivileged_identity.rs"]
+#[path = "../../abi/unprivileged_identity.rs"]
 mod unprivileged_identity;
 
 // SCM_CREDENTIALS carries Linux struct ucred. The sender PID comes from

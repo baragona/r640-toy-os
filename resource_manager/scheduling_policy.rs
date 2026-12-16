@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // Scheduling policy: build-time CPU masks, vCPU counts and time quanta for each VM slot, checked at compile time.
-#[path = "../monitor/topology.rs"]
+#[path = "../build_config/topology.rs"]
 mod topology;
 use topology::{settings, CORES};
 const ALL: u32 = u32::MAX >> (32 - CORES);

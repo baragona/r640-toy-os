@@ -441,7 +441,7 @@ fn local_dispatch_matches_monitor_routing() {
     }
 }
 
-#[path = "../ipc/unprivileged_identity.rs"]
+#[path = "../abi/unprivileged_identity.rs"]
 mod unprivileged_identity;
 pub use unprivileged_identity::USER_ID;
 #[cfg(test)]

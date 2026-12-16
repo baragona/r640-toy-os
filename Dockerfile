@@ -9,6 +9,8 @@ FROM --platform=$BUILDPLATFORM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd9
 RUN rustup component add clippy && rustup target add x86_64-unknown-uefi x86_64-unknown-none x86_64-unknown-linux-musl
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY abi ./abi
+COPY build_config ./build_config
 COPY src ./src
 COPY workloads ./workloads
 COPY linux_shim ./linux_shim

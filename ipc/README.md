@@ -193,5 +193,5 @@ The framing belongs to the test driver. The lane carries bytes.
 - [service_request_encoding.rs](service_request_encoding.rs): wire format for syscalls forwarded to the service.
 - [shared_memory_mappings.rs](shared_memory_mappings.rs): linker-placed statics naming the shared pages per role.
 - [shared_region.rs](shared_region.rs): membership/epoch control for static shared regions and broadcast lanes.
-- [unprivileged_identity.rs](unprivileged_identity.rs): the single unprivileged uid/gid used by shim and service.
+- [unprivileged_identity.rs](../abi/unprivileged_identity.rs): the single unprivileged uid/gid used by shim and service.
 - [loom_models/](loom_models/README.md): Loom ordering models and a record fuzzer for these files.

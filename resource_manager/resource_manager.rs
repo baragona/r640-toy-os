@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Resource manager guest: at boot, sets each VM's CPU affinity, quantum and vCPU count, and installs signal and
 // control grants between VMs through monitor calls. The monitor enforces the grants; this guest only chooses them.
-#[path = "../monitor/resource_manager_calls.rs"]
+#[path = "../abi/resource_manager_calls.rs"]
 mod resource_manager_calls;
 #[path = "scheduling_policy.rs"]
 mod scheduling_policy;
 #[allow(dead_code)]
-#[path = "../linux_shim/launch_packet_limits.rs"]
+#[path = "../abi/launch_packet_limits.rs"]
 mod launch_packet_limits;
 use core::arch::x86_64::__cpuid_count;
 

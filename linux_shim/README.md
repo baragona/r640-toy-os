@@ -17,12 +17,12 @@ also ships a minimal vDSO for clock reads. `build_shim.sh` produces
 - [shim_main.rs](shim_main.rs): crate root; local dispatch, user access and monitor copy requests.
 - [shim_local_syscalls.rs](shim_local_syscalls.rs): syscalls completed in-guest, plus shim memory constants.
 - [syscall_table.rs](syscall_table.rs): per-syscall route (shim, concurrent or exclusive forward).
-- [service_request_numbers.rs](service_request_numbers.rs): operation numbers for forwarded requests.
+- [service_request_numbers.rs](../abi/service_request_numbers.rs): operation numbers for forwarded requests.
 - [futex_queue.rs](futex_queue.rs): futex wait queue with buckets and timeouts.
 - [guest_page_tables.rs](guest_page_tables.rs): guest page-table layout and writable-range checks.
 - [initial_user_stack.rs](initial_user_stack.rs): initial user stack for the embedded workload.
 - [argv_environment_staging.rs](argv_environment_staging.rs): argc/argv/envp/auxv header construction.
-- [launch_packet_limits.rs](launch_packet_limits.rs): launch-packet ABI and stack address limits.
+- [launch_packet_limits.rs](../abi/launch_packet_limits.rs): launch-packet ABI and stack address limits.
 - [iovecs.rs](iovecs.rs): iovec validation and marshalling for vectored I/O.
 - [socket_control_messages.rs](socket_control_messages.rs): SCM_RIGHTS/ucred translation.
 - [clock_resolution.rs](clock_resolution.rs): locally served clock IDs and resolution.
