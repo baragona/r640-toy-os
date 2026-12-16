@@ -996,6 +996,13 @@ impl<'a> Sockets<'a> {
         } else { None };
         let alias = self.descriptors[process].alias_slot(fd).copied().flatten();
         let standard = self.descriptors[process].stdio.get(fd as usize);
+        // Console writes always accept the full buffer. Redirected descriptors
+        // get readiness from their backing object instead.
+        let console_output = |target: u64| {
+            matches!(target, 1 | 2) && !(SSH && !shell && target == 1)
+                && matches!(self.descriptors[process].stdio[target as usize],
+                    Some(Standard { backing: Backing::Console, .. }))
+        };
         let closed = standard.is_some_and(Option::is_none);
         let standard_file = matches!(standard, Some(Some(Standard { backing: Backing::File, .. })));
         // Duplicates share stream state. FD_CLOEXEC and close are descriptor-local.
@@ -1669,7 +1676,7 @@ impl<'a> Sockets<'a> {
                 b,
                 c,
                 body,
-                (c == listener_fd && owns_listener && self.listener != Listener::Closed)
+                console_output(c) || (c == listener_fd && owns_listener && self.listener != Listener::Closed)
                     || self.descriptors[process].stream(&self.streams, c).is_some(),
             ),
             EPOLL_PWAIT if !(1..=i32::MAX as u64).contains(&b) => -22,
@@ -1680,6 +1687,7 @@ impl<'a> Sockets<'a> {
                     fd,
                     &mut self.reply[8..8 + count * EPOLL_EVENT_BYTES],
                     |target| {
+                        if console_output(target) { return 4; } // EPOLLOUT
                         if target == listener_fd && owns_listener {
                             return if self.listener == Listener::Dialing { self.streams[DIAL_SLOT].readiness() } else { u32::from(accept_ready) };
                         }

@@ -1576,6 +1576,24 @@ fn stalled_reader_does_not_stop_other_callers(service: &mut sockets::Sockets) {
 
 // Keep sockets and TCP state between inputs. Cross the same bounded IPC pages
 // as a Linux process, then consume replies from the real kernel poll loop.
+fn console_epoll(service: &mut sockets::Sockets) {
+    use service_request_encoding::*;
+    let ep = u64::try_from(request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0).unwrap();
+    let mut interest = [0; EPOLL_EVENT_BYTES];
+    interest[..4].copy_from_slice(&4u32.to_le_bytes());
+    interest[4..].copy_from_slice(&91u64.to_le_bytes());
+    for fd in [1, 2] {
+        let add = [EPOLL_CTL, ep, 1, fd];
+        assert_eq!(request(service, 0, add, &interest).0, 0);
+        assert_eq!(request(service, 0, add, &interest).0, -17);
+        let wait = [EPOLL_PWAIT, ep, 1, 0];
+        assert_eq!(request(service, 0, wait, &[]), (1, interest.to_vec()));
+        assert_eq!(request(service, 0, [EPOLL_CTL, ep, 2, fd], &[]).0, 0);
+        assert_eq!(request(service, 0, wait, &[]).0, 0);
+    }
+    assert_eq!(request(service, 0, [CLOSE, ep, 0, 0], &[]).0, 0);
+}
+
 #[test]
 fn socket_packets_and_ethernet_frames() {
     let seed = std::env::var("SOCKET_FUZZ_SEED")
@@ -1595,6 +1613,7 @@ fn socket_packets_and_ethernet_frames() {
     let mut reply = [0; 8 + service_request_encoding::LIMIT];
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &shared_memory_mappings::SOCKET_CALL { page.file_table.store(0, Relaxed); }
+    if env!("LINUX_EXECUTABLE") != "dropbearmulti" { console_epoll(&mut service); }
     stalled_reader_does_not_stop_other_callers(&mut service);
     if event_loop_descriptors::PRIVATE_INET && ethernet_ipv4_udp::STREAM_PEER.is_some() && !ethernet_ipv4_udp::SHARED_LOOPBACK
         && shared_memory_mappings::guest_memory_layout::local_stream::Lane::COUNT >= 3 {
