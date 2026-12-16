@@ -255,11 +255,13 @@ impl Sparse {
             // contiguous and preserve the same rollback for every new run.
             let mut next = next;
             let allocation = self.allocate(ram, cursor, next, false).or_else(|error| {
-                if next - cursor > super::STACK_TOP || self.in_code(cursor) { return Err(error); }
+                if self.in_code(cursor) { return Err(error); }
+                let [_, _, free, largest] = ram.allocation_stats();
+                if next - cursor > free { return Err(error); }
                 // Retry once with the largest available block, reserving
                 // room for the missing levels on this first page's path.
                 let missing = LEVELS.into_iter().filter(|&shift| self.table(cursor, shift).is_none()).count();
-                let available = ram.allocation_stats()[3].saturating_sub(missing * PAGE);
+                let available = largest.saturating_sub(missing * PAGE);
                 let boundary = (cursor | (super::STACK_TOP - 1)) + 1;
                 let bytes = available.min(boundary - cursor);
                 if bytes == 0 || bytes >= next - cursor { return Err(error); }

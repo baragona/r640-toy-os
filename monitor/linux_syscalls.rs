@@ -102,11 +102,13 @@ fn anonymous_mapping(ram: &Ram, addr: usize, len: usize, prot: u64, flags: u64) 
     match ram.map_anonymous(len, prot as u8) {
         // A PROT_NONE reservation needs no physical pages.
         Err(12) if prot == 0 => ram.reserve_address_space(addr, len),
-        // Small private buffers must fit in the grant up front. Large
-        // scratch buffers can instead commit their pages on first touch.
+        // Use the whole grant before falling back to demand paging for
+        // large scratch buffers. Small buffers must fit up front.
         Err(12) if prot == 3 && flags == PRIVATE_ANON && addr == 0 => {
-            if len >= LARGE_BUFFER { ram.demand_buffer(len) }
-            else { ram.fragmented_buffer(len) }
+            match ram.fragmented_buffer(len) {
+                Err(12) if len >= LARGE_BUFFER => ram.demand_buffer(len),
+                result => result,
+            }
         }
         result => result,
     }
@@ -1498,6 +1500,36 @@ mod tests {
         assert!(RAM.read(guard, &mut buf[..1]));
         assert_eq!(buf[0], b'G');
         ept.check_isolation(&RAM, Role::Linux);
+    }
+
+    #[test]
+    fn large_private_buffer_uses_fragmented_grant_before_demand_paging() {
+        use super::super::{channel::Role, memory::{Ept, HeapBudget, LinuxPages, PAGE}};
+        static HIGH: LinuxPages = LinuxPages::new();
+        static RAM: Ram = Ram::with_linux_pages(&HIGH);
+        RAM.set_heap_budget(HeapBudget::pages(801).unwrap());
+        let mut ept = Ept::new();
+        ept.init(&RAM, Role::Linux, crate::TEST_PROGRAM).unwrap();
+        let top = RAM.map_anonymous(400 * PAGE, 3).unwrap();
+        let guard = RAM.map_anonymous(PAGE, 3).unwrap();
+        assert!(RAM.write(guard, b"g"));
+        RAM.change_anonymous(top, 400 * PAGE, None).unwrap();
+        let before = RAM.allocation_stats();
+        assert_eq!(&before[2..], &[800 * PAGE, 400 * PAGE]);
+        // Four page-table frames must fit in the same grant.
+        assert_eq!(RAM.fragmented_buffer(797 * PAGE), Err(12));
+        assert_eq!(RAM.allocation_stats(), before);
+        let len = 700 * PAGE;
+        let base = super::anonymous_mapping(&RAM, 0, len, 3, 0x22).unwrap();
+        assert!(RAM.user_range(base, len, true));
+        assert_eq!(RAM.allocation_stats()[2], 96 * PAGE);
+        assert!(RAM.write(base + 512 * PAGE - 2, b"data"));
+        ept.check_isolation(&RAM, Role::Linux);
+        RAM.change_anonymous(base, len, None).unwrap();
+        assert_eq!(RAM.allocation_stats(), before);
+        let mut byte = [0];
+        assert!(RAM.read(guard, &mut byte));
+        assert_eq!(byte, *b"g");
     }
 
     #[test]
