@@ -82,12 +82,49 @@ pub struct Progress {
     remote: u8,
 }
 
-pub struct Stream<'a> {
+/// A single duplex connection. No listener flags, sibling lanes or authority
+/// to reconnect. Only one actor per endpoint may advance its cursors.
+pub struct StreamData<'a> {
     own: &'a StreamPage,
     peer: &'a StreamPage,
+    control: Option<&'a super::shared_region::Control>,
+}
+
+impl<'a> StreamData<'a> {
+    pub fn granted(own: &'a StreamPage, peer: &'a StreamPage, control: &'a super::shared_region::Control) -> Self {
+        Self { own, peer, control: Some(control) }
+    }
+
+    fn revoked(&self) -> bool { self.control.is_some_and(|page| !page.pair_live()) }
+
+    fn outgoing(&self) -> Producer<'_, 1> {
+        Producer { bytes: &self.own.payload, head: &self.own.published, readers: [&self.peer.acknowledged] }
+    }
+
+    fn incoming(&self) -> Consumer<'_> {
+        Consumer { bytes: &self.peer.payload, head: &self.peer.published, cursor: &self.own.acknowledged }
+    }
+
+    pub fn write(&self, bytes: &[u8]) -> Result<usize, StreamError> {
+        if bytes.is_empty() { return Ok(0); }
+        let n = self.outgoing().write_checked(bytes, || !self.revoked())
+            .map_err(|_| StreamError::InvalidCursor)?.ok_or(StreamError::BrokenPipe)?;
+        if n == 0 { Err(StreamError::WouldBlock) } else { Ok(n) }
+    }
+
+    // Sample the peer's shutdown before checking for its final publication.
+    pub fn read(&self, out: &mut [u8], peek: bool, closed: bool) -> Result<usize, StreamError> {
+        if out.is_empty() { return Ok(0); }
+        let Some(n) = self.incoming().read_checked(out, peek, || !self.revoked())
+            .map_err(|_| StreamError::InvalidCursor)? else { return Ok(0) };
+        if n == 0 && !closed { Err(StreamError::WouldBlock) } else { Ok(n) }
+    }
+}
+
+pub struct Stream<'a> {
+    data: StreamData<'a>,
     local_state: &'a AtomicU8,
     remote_state: &'a AtomicU8,
-    control: Option<&'a super::shared_region::Control>,
 }
 impl<'a> Stream<'a> {
     #[cfg(test)]
@@ -97,24 +134,23 @@ impl<'a> Stream<'a> {
     pub fn on(own: &'a Endpoints, peer: &'a Endpoints, lane: Lane) -> Self {
         let i = lane.index();
         Self {
-            own: &own.data[i], peer: &peer.data[i],
+            data: StreamData { own: &own.data[i], peer: &peer.data[i], control: None },
             local_state: &own.flags.0[i], remote_state: &peer.flags.0[i],
-            control: None,
         }
     }
 
     pub fn with_control(mut self, control: &'a super::shared_region::Control) -> Self {
-        self.control = Some(control);
+        self.data = StreamData::granted(self.data.own, self.data.peer, control);
         self
     }
 
-    pub fn revoked(&self) -> bool { self.control.is_some_and(|page| !page.pair_live()) }
+    pub fn revoked(&self) -> bool { self.data.revoked() }
 
     pub fn progress(&self) -> Option<Progress> {
         if self.revoked() { return None; }
         Some(Progress {
-            published: self.peer.published.load(Acquire),
-            acknowledged: self.peer.acknowledged.load(Acquire),
+            published: self.data.peer.published.load(Acquire),
+            acknowledged: self.data.peer.acknowledged.load(Acquire),
             local: self.local_state.load(Relaxed),
             remote: self.remote_state.load(Acquire),
         })
@@ -144,7 +180,7 @@ impl<'a> Stream<'a> {
     }
 
     fn restart(&self, flags: u8) {
-        self.own.acknowledged.store(self.peer.published.load(Acquire), Relaxed);
+        self.data.own.acknowledged.store(self.data.peer.published.load(Acquire), Relaxed);
         self.local_state.store(flags, Release);
     }
 
@@ -182,16 +218,8 @@ impl<'a> Stream<'a> {
         else { self.remote_state.load(Acquire) }
     }
 
-    fn outgoing(&self) -> Producer<'_, 1> {
-        Producer { bytes: &self.own.payload, head: &self.own.published, readers: [&self.peer.acknowledged] }
-    }
-
-    fn incoming(&self) -> Consumer<'_> {
-        Consumer { bytes: &self.peer.payload, head: &self.peer.published, cursor: &self.own.acknowledged }
-    }
-
     pub(super) fn incoming_full(&self) -> bool {
-        self.incoming().available() == Ok(self.peer.payload.len())
+        self.data.incoming().available() == Ok(self.data.peer.payload.len())
     }
 
     /// Linux poll/epoll event bits for a connected stream. A peer's
@@ -208,8 +236,8 @@ impl<'a> Stream<'a> {
         let read_closed = self.local_state.load(Relaxed) & READ_CLOSED != 0;
         let write_closed = self.local_state.load(Relaxed) & WRITE_CLOSED != 0;
         let broken = peer & READ_CLOSED != 0;
-        let Ok(available) = self.incoming().available() else { return ERR; };
-        let Ok(room) = self.outgoing().room() else { return ERR; };
+        let Ok(available) = self.data.incoming().available() else { return ERR; };
+        let Ok(room) = self.data.outgoing().room() else { return ERR; };
         let mut events = 0;
         if available != 0 || eof || read_closed { events |= IN; }
         if eof { events |= RDHUP; }
@@ -226,18 +254,14 @@ impl<'a> Stream<'a> {
         if self.local_state.load(Relaxed) & WRITE_CLOSED != 0 || self.peer_flags() & READ_CLOSED != 0 {
             return Err(StreamError::BrokenPipe);
         }
-        let n = self.outgoing().write_checked(bytes, || !self.revoked())
-            .map_err(|_| StreamError::InvalidCursor)?.ok_or(StreamError::BrokenPipe)?;
-        if n == 0 { Err(StreamError::WouldBlock) } else { Ok(n) }
+        self.data.write(bytes)
     }
 
     pub fn read(&self, out: &mut [u8], peek: bool) -> Result<usize, StreamError> {
         if self.revoked() || out.is_empty() || self.local_state.load(Relaxed) & READ_CLOSED != 0 { return Ok(0); }
         // Observing shutdown must also make the final publication visible.
         let closed = self.peer_flags() & WRITE_CLOSED != 0;
-        let Some(n) = self.incoming().read_checked(out, peek, || !self.revoked())
-            .map_err(|_| StreamError::InvalidCursor)? else { return Ok(0) };
-        if n == 0 && !closed { Err(StreamError::WouldBlock) } else { Ok(n) }
+        self.data.read(out, peek, closed)
     }
 
     pub fn shutdown_write(&self) { self.local_state.fetch_or(WRITE_CLOSED, Release); }
@@ -247,6 +271,24 @@ impl<'a> Stream<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn data_pages_alone_carry_a_duplex_stream_until_revocation() {
+        let (a, b) = (StreamPage::empty(), StreamPage::empty());
+        let control = super::super::shared_region::Control::pair();
+        let left = StreamData::granted(&a, &b, &control);
+        let right = StreamData::granted(&b, &a, &control);
+        assert_eq!(left.write(b"abc"), Ok(3));
+        assert_eq!(right.write(b"x"), Ok(1));
+        let mut buf = [0; 3];
+        assert_eq!(right.read(&mut buf, true, false), Ok(3));
+        assert_eq!(&buf, b"abc");
+        assert_eq!(right.read(&mut buf, false, true), Ok(3));
+        assert_eq!(right.read(&mut buf, false, true), Ok(0));
+        control.depart(0);
+        assert_eq!(left.read(&mut buf, false, false), Ok(0));
+        assert_eq!(right.write(b"y"), Err(StreamError::BrokenPipe));
+    }
+
     #[test]
     fn primary_stream_accepts_crossed_bursts_with_all_lanes_configured() {
         let (a, b) = (Endpoints::empty(), Endpoints::empty());
