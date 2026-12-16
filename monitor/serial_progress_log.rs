@@ -4,6 +4,16 @@ use core::arch::asm;
 
 pub fn record(event: &[u8], vm: usize, value: u32) {
     if option_env!("MONITOR_SERIAL") != Some("1") { return; }
+    // COM1 is shared across cores. Only hold the port for one bounded
+    // record. Drop the diagnostic if the writer stops making progress.
+    static PORT: super::monitor_lock::Lock<()> = super::monitor_lock::Lock::new(());
+    for _ in 0..65_536 {
+        if PORT.with(|_| write_record(event, vm, value)).is_some() { return; }
+        core::hint::spin_loop();
+    }
+}
+
+fn write_record(event: &[u8], vm: usize, value: u32) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digits = (0..8).rev().map(|shift| HEX[((value >> (4 * shift)) & 15) as usize]);
     let width = (usize::BITS - vm.leading_zeros()).div_ceil(4).max(1);
