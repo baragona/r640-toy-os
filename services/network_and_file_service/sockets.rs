@@ -777,6 +777,27 @@ impl<'a> SocketService<'a> {
         self.local_mac = physical_mac;
         None
     }
+    // A pending dial reserves a place while the peer drains its old ring.
+    // It can move to any free connection within the same grant on retry.
+    fn connect_local(&self, grant: StreamGrant, dial: usize) -> LocalConnectionState {
+        use crate::shared_memory_mappings::guest_memory_layout::local_stream::ConnectError;
+        let mut pending = LocalConnectionState::Refused;
+        for link in grant.connections() {
+            if self.streams.iter().enumerate().any(|(index, stream)| index != dial
+                && matches!(stream.native, LocalConnectionState::Connected(active)
+                    | LocalConnectionState::Connecting(active) if active == link)) {
+                continue;
+            }
+            match link.stream().connect() {
+                Ok(()) => return LocalConnectionState::Connected(link),
+                Err(ConnectError::Closing) if matches!(pending, LocalConnectionState::Refused) =>
+                    pending = LocalConnectionState::Connecting(link),
+                Err(_) => {}
+            }
+        }
+        pending
+    }
+
     fn poll_socket(&mut self, out: &mut [u8], now: &mut impl FnMut() -> u64) -> Option<usize> {
         for grant in [StreamGrant::First, StreamGrant::Second, StreamGrant::LoopbackOperation] {
             if grant.endpoint().is_none() { continue; }
@@ -793,7 +814,8 @@ impl<'a> SocketService<'a> {
         }
         // Exec and exit release descriptors without an output frame. Send the
         // final FIN here, once every process has dropped its reference.
-        for (index, stream) in self.streams.iter_mut().enumerate() {
+        for index in 0..self.streams.len() {
+            let stream = &mut self.streams[index];
             if stream.client.is_some() && self.descriptors.iter().all(|d| !d.owns(index)) {
                 self.events.forget(stream.fd);
                 if let Some(n) = stream.release(out, false) { return Some(n); }
@@ -801,15 +823,12 @@ impl<'a> SocketService<'a> {
                 if stream.incoming.refill(&link.stream()) {
                     self.notified.fill(true);
                 }
-            } else if let LocalConnectionState::Connecting(grant) = stream.native {
-                // Only the accepting end can publish the new generation.
-                // A pending descriptor never owns the old ring.
-                stream.native = match grant.stream().connect() {
-                    Ok(()) => LocalConnectionState::Connected(grant),
-                    Err(crate::shared_memory_mappings::guest_memory_layout::local_stream::ConnectError::Closing) => continue,
-                    Err(_) => LocalConnectionState::Refused,
-                };
-                self.notified.fill(true);
+            } else if let LocalConnectionState::Connecting(link) = stream.native {
+                let state = self.connect_local(link.grant, index);
+                self.streams[index].native = state;
+                if !matches!(state, LocalConnectionState::Connecting(_)) {
+                    self.notified.fill(true);
+                }
             }
         }
         if SSH && !self.stream_bridge.output_closed() && SharedMappings::socket_endpoint(BASE_THREAD_CAPACITY - 1).peer.writer_closed.load(core::sync::atomic::Ordering::Acquire) != 0 {
@@ -1508,32 +1527,14 @@ impl<'a> SocketService<'a> {
                     i
                 } else { dial };
                 if let Some(grant) = route {
-                    use crate::shared_memory_mappings::guest_memory_layout::local_stream::ConnectError;
-                    // A closing connection may stay busy until its server consumes EOF.
-                    // Try every unreserved connection before waiting for that handoff.
-                    let mut closing = None;
-                    let connected = grant.connections().into_iter().find(|link| {
-                        if self.streams.iter().any(|s| matches!(s.native,
-                            LocalConnectionState::Connected(active) | LocalConnectionState::Connecting(active) if active == *link)) {
-                            return false;
-                        }
-                        match link.stream().connect() {
-                            Ok(()) => true,
-                            Err(ConnectError::Closing) => {
-                                closing.get_or_insert(*link);
-                                false
-                            }
-                            Err(_) => false,
-                        }
-                    });
-                    self.streams[dial].native = if let Some(route) = connected {
-                        LocalConnectionState::Connected(route)
-                    } else if let Some(route) = closing {
+                    let state = self.connect_local(grant, dial);
+                    if matches!(state, LocalConnectionState::Refused) { break 'connect -111; }
+                    if matches!(state, LocalConnectionState::Connecting(_)) {
                         let nonblocking = if fd == listener_fd { self.listener_nonblocking }
                             else { self.streams[dial].nonblocking };
                         if !nonblocking { return self.wait_or_again(false); }
-                        LocalConnectionState::Connecting(route)
-                    } else { break 'connect -111; };
+                    }
+                    self.streams[dial].native = state;
                 } else {
                     if extra { break 'connect -101; }
                     self.streams[dial].tcp.dial(ip, port, b);

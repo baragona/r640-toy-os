@@ -1339,6 +1339,24 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
     assert_eq!(peer.write(b"NEXT"), Ok(4));
     assert_eq!(request(service, 0, [READ, next, 0, 4], &[]), (4, b"NEXT".to_vec()));
     assert_eq!(request(service, 0, [CLOSE, next, 0, 0], &[]).0, 0);
+    // A nonblocking dial waiting for EOF on one connection can use another
+    // connection that starts listening later, without waiting for the old peer.
+    {
+        let spare = remote_stream(0, 1);
+        let fd = request(service, 0, [SOCKET, 2, 0x801, 6], &[]).0 as u64;
+        assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, -115);
+        assert_eq!(poll_one(service, 0, fd, 4).0, 0);
+        spare.set_listening(true);
+        assert_eq!(poll_one(service, 0, fd, 4), (1, 4u16.to_le_bytes().to_vec()));
+        assert!(spare.accept());
+        assert_eq!(request(service, 0, [WRITE, fd, 0, 1], b"z").0, 1);
+        assert_eq!(spare.read(&mut response, false), Ok(1));
+        assert_eq!(response[0], b'z');
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        spare.release();
+        spare.rearm();
+        spare.set_listening(false);
+    }
     // An asynchronous reconnect must wait for the old server descriptor
     // without returning EAGAIN or exposing the previous stream's EOF.
     let pending = request(service, 0, [SOCKET, 2, 0x801, 6], &[]).0 as u64;
