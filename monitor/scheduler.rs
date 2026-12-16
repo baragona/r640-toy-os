@@ -2790,6 +2790,10 @@ fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: us
         if ring3 && reason == 0 {
             let info = vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?;
             if let Some(signal) = thread_group::FatalSignal::from_exception(info) {
+                // A process signal consumes this exit before the VM fault log below.
+                // Report the exception vector and signal without exposing guest addresses.
+                let vector = u32::from(info as u8);
+                serial_progress_log::record(b"exception", vm_index(id), (vector << 16) | signal as u32);
                 // The translation stop excludes peer execution. Reuse only a
                 // lone leader with no outstanding IPC and no child workers.
                 // Otherwise retain its occupied thread slots until reset.
