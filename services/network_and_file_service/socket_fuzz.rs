@@ -1079,6 +1079,19 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
     assert!(peer.accept());
     if ethernet_ipv4_udp::LOOPBACK_CLIENT {
+        // A connected client has no accept queue. It can allocate one
+        // independent socket for each remaining lane before dialing them.
+        let mut pending = Vec::new();
+        for lane in guest_memory_layout::local_stream::Lane::all().into_iter().skip(1) {
+            let socket = request(service, 0, [SOCKET, 2, 1, 6], &[]).0;
+            assert!(socket >= 0, "lane {} returned {socket}", lane.index());
+            assert_ne!(socket as u64, fd);
+            assert!(!pending.contains(&(socket as u64)));
+            pending.push(socket as u64);
+        }
+        for socket in pending {
+            assert_eq!(request(service, 0, [CLOSE, socket, 0, 0], &[]).0, 0);
+        }
         // A second connection to the same grant can progress while the first is open.
         let spare = remote_stream(0, 1);
         spare.set_listening(true);
