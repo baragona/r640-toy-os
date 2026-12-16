@@ -52,7 +52,7 @@ entry. Copies outside the permanent stack also exit. A future SMAP-enabled shim
 will need a supervisor alias or guarded access to this user-readable page.
 
 To check symbol versions and timing conversions independently of the
-monitor, run `python3 linux_shim/tests/vdso.py /tmp/linux/shim.bin.vdso`
+monitor, run `python3 diagnostics/vdso_probe.py /tmp/linux/shim.bin.vdso`
 on x86-64 glibc with the built artifact. For a workload measurement, compare
 syscalls 228, 96, 201 and 229 and the shim clock row over equivalent intervals.
 Applications that issue raw syscalls bypass the vDSO.
@@ -188,7 +188,7 @@ checked monitor copies through a single assembly stub. The shim, monitor
 and profiler use the same `CopyOp` values for output and word exchange.
 The monitor checks the full leaf before touching guest memory. A stack-backed
 `uname` avoids service IPC and the copy exit. Local entry stays in the guest.
-Run `linux_shim/tests/stack_copy.py` with the shim build directory to
+Run `diagnostics/shim_stack_copy_probe.py` with the shim build directory to
 exercise the compiled handler without a monitor. This includes `times(2)`,
 which truncates published monotonic milliseconds to 100 Hz ticks and
 returns zero for the four untracked process and child CPU counters.
