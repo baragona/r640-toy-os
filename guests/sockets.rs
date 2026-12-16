@@ -2059,7 +2059,8 @@ impl<'a> Sockets<'a> {
             SOCKET if matches!(self.listener, Listener::Listening | Listener::Dialing) => {
                 let slot = if self.listener == Listener::Listening && self.streams[DIAL_SLOT].client.is_none() {
                     self.stream_number_free(DIAL_SLOT).then_some(DIAL_SLOT)
-                } else if crate::events::PRIVATE_INET || crate::net::SECOND_STREAM_PEER.is_some() {
+                } else if crate::events::PRIVATE_INET || crate::net::LOOPBACK_CLIENT
+                    || crate::net::SECOND_STREAM_PEER.is_some() {
                     self.spare_dial()
                 } else { None };
                 if let Some(slot) = slot {

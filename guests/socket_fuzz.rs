@@ -1066,6 +1066,21 @@ fn granted_byte_stream(service: &mut sockets::Sockets, ip: [u8; 4]) {
     address[2..4].copy_from_slice(&sockets::STREAM_PEER_PORT.to_be_bytes());
     assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
     assert!(peer.accept());
+    if net::LOOPBACK_CLIENT {
+        // A second connection to the same grant can progress while the first is open.
+        let spare = remote_stream(0, 1);
+        spare.set_listening(true);
+        let other = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+        assert_ne!(fd, other);
+        assert_eq!(request(service, 0, [CONNECT, other, 0, 16], &address).0, 0);
+        assert!(spare.accept());
+        assert_eq!(spare.write(b"B"), Ok(1));
+        assert_eq!(request(service, 0, [READ, other, 0, 1], &[]), (1, b"B".to_vec()));
+        assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
+        spare.release();
+        spare.rearm();
+        spare.set_listening(false);
+    }
     check_keepalive(service, fd);
     refill_between_sweeps(service, fd, &peer);
     if net::LOOPBACK_CLIENT {
