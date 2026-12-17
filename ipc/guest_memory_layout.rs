@@ -96,9 +96,9 @@ use process_state::PublishedValue;
 
 // File mappings use the first pages of a mounted tmpfs. Only the monitor
 // updates reference counts. Spread them over the existing control pages.
-// Allow up to 32 MiB per window. The RpcPage layout below and the monitor's
+// Allow up to 64 MiB per window. The RpcPage layout below and the monitor's
 // frame index checks still constrain which budgets can be combined.
-const MAX_SHARED_PAGES: usize = (32 << 20) / 4096;
+const MAX_SHARED_PAGES: usize = (64 << 20) / 4096;
 pub const SHARED_PAGES: usize = budget(option_env!("SHARED_MEMORY_PAGES"), 8, MAX_SHARED_PAGES);
 // A service can back different windows in multiple processes. Its aggregate
 // file pool is bounded by the frame index and control-page space, independently
