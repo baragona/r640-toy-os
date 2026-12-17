@@ -194,7 +194,7 @@ impl ProcessImage {
     ) -> Self {
         let threads = thread_group::ThreadGroup::with_rpc_endpoints(
             0,
-            guest_memory_layout::PROCESS_LAYOUTS[index].threads,
+            guest_memory_layout::PROCESS_LAYOUTS[index].contexts(),
             guest_memory::PROCESS_ENDPOINT_TABLES[index],
         );
         Self {

@@ -104,8 +104,9 @@ Set the additional processes’ thread budgets with `SECOND_STREAM_THREADS`
 and `LOOPBACK_THREADS`. Each defaults to four contexts on one vCPU.
 The allocator packs their reply slots and helper contexts in launch order.
 For example, `SECOND_STREAM_THREADS=3 LOOPBACK_THREADS=9` uses twelve reply
-slots and ten helpers. Each budget must fit the image’s per-process thread
-and socket capacity. The combined grants must fit the manager’s handle space.
+slots and ten helpers. With fork VMs the helpers are shared across processes.
+The pool can exceed 61 threads, while each process still has at most 61
+contexts including its leader. Each helper requires a distinct RPC endpoint. The combined grants must fit the manager’s handle space.
 The build rejects configurations that exceed those limits.
 
 Use `PRIMARY_FORK`, `PEER_FORK`, `SECOND_STREAM_FORK` and `LOOPBACK_FORK` to reserve child

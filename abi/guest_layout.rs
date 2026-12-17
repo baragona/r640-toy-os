@@ -33,11 +33,27 @@ const fn maximum(values: &[usize]) -> usize {
 // The monitor checks this ceiling against the TSS and selector layout.
 // RpcEndpoint numbers are independent of the local thread context index.
 pub const THREAD_CONTEXT_LIMIT: usize = 61;
+// The TSS layout limits one process. Helpers in a fork pool can instead
+// belong to different processes with independent TSS and thread indices.
+const fn process_contexts(threads: usize) -> usize {
+    if threads > THREAD_CONTEXT_LIMIT { THREAD_CONTEXT_LIMIT } else { threads }
+}
+
+const fn pool_capacity(fork_vms: usize) -> usize {
+    1 + (fork_vms + 1) * (THREAD_CONTEXT_LIMIT - 1)
+}
+
+const fn pool_budget(value: Option<&str>, fork_vms: usize) -> usize {
+    if fork_vms == 0 { return thread_budget(value); }
+    budget(value, BASE_THREAD_CAPACITY, pool_capacity(fork_vms))
+}
+
 pub const MAX_THREAD_CONTEXTS: usize = maximum(&[
-    BASE_THREAD_CAPACITY, APPLICATION_THREADS, PEER_THREAD_CAPACITY, UPSTREAM_ENDPOINTS, COMPANION_ENDPOINTS,
+    BASE_THREAD_CAPACITY, APPLICATION_THREADS, PEER_THREAD_CAPACITY,
+    process_contexts(UPSTREAM_ENDPOINTS), process_contexts(COMPANION_ENDPOINTS),
     CORE_THREADS, EXEC_THREADS,
     // The bank can grant more helpers than a single process can use.
-    if APPLICATION_HELPERS >= THREAD_CONTEXT_LIMIT { THREAD_CONTEXT_LIMIT } else { APPLICATION_HELPERS + 1 },
+    process_contexts(APPLICATION_HELPERS + 1),
     // A worker can lease all available helpers in addition to its leader.
     THREAD_POOL_LIMIT + 1,
 ]);
@@ -265,7 +281,7 @@ pub const fn budget(value: Option<&str>, default: usize, capacity: usize) -> usi
     count
 }
 pub const UPSTREAM_ENDPOINTS: usize = if UPSTREAM_SERVICE {
-    thread_budget(option_env!("SECOND_STREAM_THREADS"))
+    pool_budget(option_env!("SECOND_STREAM_THREADS"), UPSTREAM_CHILDREN)
 } else { 0 };
 pub const PAIR_COPY: bool = matches!(option_env!("PRIVATE_PAIR_COPY"), Some(mode) if matches!(mode.as_bytes(), b"1"));
 const _: () = assert!(!PAIR_COPY || UPSTREAM_SERVICE && FORK_VM_COUNT == 0);
@@ -274,7 +290,7 @@ const _: () = assert!(!LOOPBACK_SERVICE || UPSTREAM_SERVICE && !PAIR_COPY);
 pub const COMPANION_SERVICE: bool = PAIR_COPY || LOOPBACK_SERVICE;
 pub const ADDITIONAL_PROCESSES: usize = UPSTREAM_SERVICE as usize + COMPANION_SERVICE as usize;
 pub const COMPANION_ENDPOINTS: usize = if LOOPBACK_SERVICE {
-    thread_budget(option_env!("LOOPBACK_THREADS"))
+    pool_budget(option_env!("LOOPBACK_THREADS"), COMPANION_CHILDREN)
 } else if PAIR_COPY { BASE_THREAD_CAPACITY } else { 0 };
 // Each process has a leader on its scheduled vCPU. Additional contexts and
 // reply slots are packed independently, with no gaps between allocations.
@@ -288,6 +304,7 @@ pub struct ProcessLayout {
 }
 
 impl ProcessLayout {
+    pub const fn contexts(&self) -> usize { process_contexts(self.threads) }
     pub const fn endpoints(&self) -> usize { endpoints(self.threads, self.fork_vms) }
     pub fn local(&self, endpoint_index: usize) -> Option<usize> {
         endpoint_index.checked_sub(self.endpoint_index).filter(|&offset| offset < self.endpoints())
@@ -303,7 +320,8 @@ pub const fn process_layout<const N: usize>(base: usize, budgets: &[(usize, usiz
     let mut i = 0;
     while i < N {
         let (threads, fork_vms) = budgets[i];
-        assert!(threads != 0 && threads <= MAX_THREAD_CONTEXTS && threads <= SOCKET_ENDPOINTS);
+        assert!(threads <= pool_capacity(fork_vms));
+        assert!(threads != 0 && process_contexts(threads) <= MAX_THREAD_CONTEXTS && threads <= SOCKET_ENDPOINTS);
         layouts[i] = ProcessLayout { endpoint_index: next, threads, helpers, first_fork_vm, fork_vms };
         helpers += threads - 1;
         first_fork_vm += fork_vms;
@@ -412,7 +430,7 @@ impl ImageGrant {
         let layout = &layouts[index];
         Some(Self {
             layout_index: Some(index),
-            threads: layout.threads,
+            threads: layout.contexts(),
             can_exec: layout.fork_vms != 0,
             replies: layout.threads,
         })
