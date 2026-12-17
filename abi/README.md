@@ -9,3 +9,10 @@
 - [service_request_numbers.rs](service_request_numbers.rs) identifies service operations.
 - [topology.rs](topology.rs) defines processor counts and parses numeric settings.
 - [unprivileged_identity.rs](unprivileged_identity.rs) defines the common application identity.
+
+The build reads optional settings in `launch_config.rs`. The linker helper
+and Rust crates consume the same `LAUNCH` value for a given image. Different
+images can have different grants. Numeric budgets resolve against the
+capacity of the consuming table. The build still chooses image sizes and
+which diagnostic code to include before boot. The launch packet carries
+per-process data such as arguments and environment strings.

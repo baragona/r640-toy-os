@@ -13,7 +13,7 @@ pub(crate) mod tmpfs;
 pub(crate) use tmpfs::TEMP_BLOCKS;
 #[allow(dead_code)]
 pub(crate) mod package { include!(env!("WORKLOAD_FILES")); }
-pub(crate) const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
+pub(crate) const SQLITE_FILES: bool = matches!(LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required").as_bytes(), b"sqlite3")
     || LAUNCH.database_file;
 pub(crate) const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
 pub(crate) type DatabaseFile = in_memory_database_file::DatabaseStorage<RAM_FILE_CAPACITY>;

@@ -21,23 +21,63 @@ const fn child_budget(value: Option<&str>) -> usize {
         value => budget(value, 0, FORK_VM_CAPACITY),
     }
 }
-pub const fn budget(value: Option<&str>, default: usize, capacity: usize) -> usize {
-    let Some(value) = value else { return default; };
-    if value.is_empty() { return default; }
-    let mut count = 0;
-    let mut i = 0;
-    while i < value.len() {
-        let byte = value.as_bytes()[i];
-        assert!(byte.is_ascii_digit());
-        count = count * 10 + (byte - b'0') as usize;
-        assert!(count <= capacity, "requested resource exceeds capacity");
-        i += 1;
+/// Missing or empty inputs inherit the consumer's layout-dependent default.
+#[derive(Clone, Copy)]
+pub struct ResourceBudget(Option<usize>);
+
+impl ResourceBudget {
+    const fn parse(input: Option<&str>) -> Self {
+        let Some(text) = input else { return Self(None) };
+        if text.is_empty() { return Self(None); }
+        let mut count = 0usize;
+        let mut i = 0;
+        while i < text.len() {
+            let byte = text.as_bytes()[i];
+            assert!(byte.is_ascii_digit());
+            count = count * 10 + (byte - b'0') as usize;
+            i += 1;
+        }
+        assert!(count > 0);
+        Self(Some(count))
     }
-    assert!(count > 0);
-    count
+
+    pub const fn resolve(self, default: usize, capacity: usize) -> usize {
+        let Some(count) = self.0 else { return default };
+        assert!(count <= capacity, "requested resource exceeds capacity");
+        count
+    }
+}
+
+pub const fn budget(value: Option<&str>, default: usize, capacity: usize) -> usize {
+    ResourceBudget::parse(value).resolve(default, capacity)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NetworkGrant {
+    Lan,
+    Loopback,
+    Private,
+}
+
+impl NetworkGrant {
+    const fn parse(mode: Option<&str>) -> Self {
+        match mode {
+            None => Self::Lan,
+            Some(text) => match text.as_bytes() {
+                b"lan" => Self::Lan,
+                b"loopback" => Self::Loopback,
+                b"private" => Self::Private,
+                _ => panic!("unknown workload network grant"),
+            },
+        }
+    }
 }
 
 pub struct LaunchConfig {
+    pub container_tmpfs_mib: Option<&'static str>,
+    pub toy_gateway: Option<&'static str>,
+    pub toy_ipv4: Option<&'static str>,
+    pub linux_bind: Option<&'static str>,
     pub container: bool,
     pub application_fork_vms: usize,
     pub application_fork_threads: Option<&'static str>,
@@ -53,11 +93,11 @@ pub struct LaunchConfig {
     pub container_tmpfs_path_bytes: Option<&'static str>,
     pub container_wait_for_peer: bool,
     pub database_file: bool,
-    pub event_descriptors: Option<&'static str>,
-    pub event_objects: Option<&'static str>,
-    pub extra_stream_connections: Option<&'static str>,
+    pub event_descriptors: ResourceBudget,
+    pub event_objects: ResourceBudget,
+    pub extra_stream_connections: ResourceBudget,
     pub fork_vm_cpu_masks: Option<&'static str>,
-    pub initial_stack_pages: Option<&'static str>,
+    pub initial_stack_pages: ResourceBudget,
     pub launch_contention: bool,
     pub launch_exec: bool,
     pub launch_fork_group: bool,
@@ -71,9 +111,9 @@ pub struct LaunchConfig {
     pub linux_mode: Option<&'static str>,
     pub linux_restart_on_tempfail: bool,
     pub linux_runtime_file: Option<&'static str>,
-    pub linux_thread_pool: Option<&'static str>,
-    pub local_socket_bytes: Option<&'static str>,
-    pub local_stream_buffers: Option<&'static str>,
+    pub linux_thread_pool: ResourceBudget,
+    pub local_socket_bytes: ResourceBudget,
+    pub local_stream_buffers: ResourceBudget,
     pub loopback_client: bool,
     pub loopback_fork_vms: usize,
     pub loopback_image_files: Option<&'static str>,
@@ -83,27 +123,27 @@ pub struct LaunchConfig {
     pub loopback_tmpfs_path: Option<&'static str>,
     pub monitor_serial: bool,
     pub node_file_size: Option<&'static str>,
-    pub package_descriptions: Option<&'static str>,
+    pub package_descriptions: ResourceBudget,
     pub peer_fork_vms: usize,
     pub peer_threads: Option<&'static str>,
     pub peer_tmpfs_files: Option<&'static str>,
     pub peer_tmpfs_mib: Option<&'static str>,
     pub peer_tmpfs_path: Option<&'static str>,
-    pub pipe_buffers: Option<&'static str>,
+    pub pipe_buffers: ResourceBudget,
     pub private_pair_copy: bool,
     pub private_stream: Option<&'static str>,
     pub process_memory_mib: Option<&'static str>,
     pub reserve_jit_range: bool,
     pub shared_anon_frames: Option<&'static str>,
-    pub shared_file_pages: Option<&'static str>,
+    pub shared_file_pages: ResourceBudget,
     pub shared_loopback: bool,
-    pub shared_memory_pages: Option<&'static str>,
+    pub shared_memory_pages: ResourceBudget,
     pub smp_cores: Option<&'static str>,
-    pub sparse_runs: Option<&'static str>,
+    pub sparse_runs: ResourceBudget,
     pub stream_peer_ipv4: Option<&'static str>,
     pub stream_peer_port: Option<&'static str>,
     pub syscall_exits: bool,
-    pub unix_socket_names: Option<&'static str>,
+    pub unix_socket_names: ResourceBudget,
     pub upstream_fork_vms: usize,
     pub upstream_image_files: Option<&'static str>,
     pub upstream_ipv4: Option<&'static str>,
@@ -112,11 +152,11 @@ pub struct LaunchConfig {
     pub vm_cpu_masks: Option<&'static str>,
     pub vm_quanta: Option<&'static str>,
     pub vm_vcpus: Option<&'static str>,
-    pub workload_network: Option<&'static str>,
+    pub workload_network: NetworkGrant,
     pub workload_tmpfs_files: Option<&'static str>,
     pub workload_tmpfs_mib: Option<&'static str>,
     pub workload_tmpfs_path: Option<&'static str>,
-    pub workload_tmpfs_path_bytes: Option<&'static str>,
+    pub workload_tmpfs_path_bytes: ResourceBudget,
 }
 
 impl LaunchConfig {
@@ -127,6 +167,10 @@ impl LaunchConfig {
 
 const MODE: Option<&str> = option_env!("LINUX_MODE");
 pub const LAUNCH: LaunchConfig = LaunchConfig {
+    container_tmpfs_mib: option_env!("CONTAINER_TMPFS_MIB"),
+    toy_gateway: option_env!("TOY_GATEWAY"),
+    toy_ipv4: option_env!("TOY_IPV4"),
+    linux_bind: option_env!("LINUX_BIND"),
     container: matches!(MODE, Some(mode) if matches!(mode.as_bytes(), b"container")),
     application_fork_vms: child_budget(option_env!("PRIMARY_FORK")),
     application_fork_threads: option_env!("PRIMARY_FORK_THREADS"),
@@ -142,11 +186,11 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     container_tmpfs_path_bytes: option_env!("CONTAINER_TMPFS_PATH_BYTES"),
     container_wait_for_peer: enabled(option_env!("CONTAINER_WAIT_FOR_PEER")),
     database_file: enabled(option_env!("LINUX_SQLITE_FILE")),
-    event_descriptors: option_env!("EVENT_DESCRIPTORS"),
-    event_objects: option_env!("EVENT_OBJECTS"),
-    extra_stream_connections: option_env!("EXTRA_STREAM_CONNECTIONS"),
+    event_descriptors: ResourceBudget::parse(option_env!("EVENT_DESCRIPTORS")),
+    event_objects: ResourceBudget::parse(option_env!("EVENT_OBJECTS")),
+    extra_stream_connections: ResourceBudget::parse(option_env!("EXTRA_STREAM_CONNECTIONS")),
     fork_vm_cpu_masks: option_env!("WORKER_CPU_MASKS"),
-    initial_stack_pages: option_env!("INITIAL_STACK_PAGES"),
+    initial_stack_pages: ResourceBudget::parse(option_env!("INITIAL_STACK_PAGES")),
     launch_contention: option_env!("LAUNCH_CONTENTION").is_some(),
     launch_exec: option_env!("LAUNCH_EXEC").is_some(),
     launch_fork_group: option_env!("LAUNCH_FORK_GROUP").is_some(),
@@ -160,9 +204,9 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     linux_mode: MODE,
     linux_restart_on_tempfail: enabled(option_env!("LINUX_RESTART_ON_TEMPFAIL")),
     linux_runtime_file: option_env!("LINUX_RUNTIME_FILE"),
-    linux_thread_pool: option_env!("LINUX_THREAD_POOL"),
-    local_socket_bytes: option_env!("LOCAL_SOCKET_BYTES"),
-    local_stream_buffers: option_env!("LOCAL_STREAM_BUFFERS"),
+    linux_thread_pool: ResourceBudget::parse(option_env!("LINUX_THREAD_POOL")),
+    local_socket_bytes: ResourceBudget::parse(option_env!("LOCAL_SOCKET_BYTES")),
+    local_stream_buffers: ResourceBudget::parse(option_env!("LOCAL_STREAM_BUFFERS")),
     loopback_client: enabled(option_env!("LOOPBACK_CLIENT")),
     loopback_fork_vms: child_budget(option_env!("LOOPBACK_FORK")),
     loopback_image_files: option_env!("LOOPBACK_IMAGE_FILES"),
@@ -172,27 +216,27 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     loopback_tmpfs_path: option_env!("LOOPBACK_TMPFS_PATH"),
     monitor_serial: enabled(option_env!("MONITOR_SERIAL")),
     node_file_size: option_env!("NODE_FILE_SIZE"),
-    package_descriptions: option_env!("PACKAGE_DESCRIPTIONS"),
+    package_descriptions: ResourceBudget::parse(option_env!("PACKAGE_DESCRIPTIONS")),
     peer_fork_vms: child_budget(option_env!("PEER_FORK")),
     peer_threads: option_env!("PEER_THREADS"),
     peer_tmpfs_files: option_env!("PEER_TMPFS_SLOTS"),
     peer_tmpfs_mib: option_env!("PEER_TMPFS_MIB"),
     peer_tmpfs_path: option_env!("PEER_TMPFS_PATH"),
-    pipe_buffers: option_env!("PIPE_BUFFERS"),
+    pipe_buffers: ResourceBudget::parse(option_env!("PIPE_BUFFERS")),
     private_pair_copy: enabled(option_env!("PRIVATE_PAIR_COPY")),
     private_stream: option_env!("PRIVATE_STREAM"),
     process_memory_mib: option_env!("LINUX_PREFORK_MIB"),
     reserve_jit_range: option_env!("RESERVE_JIT_RANGE").is_some(),
     shared_anon_frames: option_env!("SHARED_ANON_FRAMES"),
-    shared_file_pages: option_env!("SHARED_FILE_PAGES"),
+    shared_file_pages: ResourceBudget::parse(option_env!("SHARED_FILE_PAGES")),
     shared_loopback: enabled(option_env!("SHARED_LOOPBACK")),
-    shared_memory_pages: option_env!("SHARED_MEMORY_PAGES"),
+    shared_memory_pages: ResourceBudget::parse(option_env!("SHARED_MEMORY_PAGES")),
     smp_cores: option_env!("SMP_CORES"),
-    sparse_runs: option_env!("SPARSE_RUNS"),
+    sparse_runs: ResourceBudget::parse(option_env!("SPARSE_RUNS")),
     stream_peer_ipv4: option_env!("STREAM_PEER_IPV4"),
     stream_peer_port: option_env!("STREAM_PEER_PORT"),
     syscall_exits: enabled(option_env!("SYSCALL_EXITS")),
-    unix_socket_names: option_env!("UNIX_SOCKET_NAMES"),
+    unix_socket_names: ResourceBudget::parse(option_env!("UNIX_SOCKET_NAMES")),
     upstream_fork_vms: child_budget(option_env!("SECOND_STREAM_FORK")),
     upstream_image_files: option_env!("SECOND_STREAM_IMAGE_FILES"),
     upstream_ipv4: option_env!("SECOND_STREAM_IPV4"),
@@ -201,11 +245,11 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     vm_cpu_masks: option_env!("VM_CPU_MASKS"),
     vm_quanta: option_env!("VM_QUANTA"),
     vm_vcpus: option_env!("VM_VCPUS"),
-    workload_network: option_env!("WORKLOAD_NETWORK"),
+    workload_network: NetworkGrant::parse(option_env!("WORKLOAD_NETWORK")),
     workload_tmpfs_files: option_env!("WORKLOAD_TMPFS_SLOTS"),
     workload_tmpfs_mib: option_env!("WORKLOAD_TMPFS_MIB"),
     workload_tmpfs_path: option_env!("WORKLOAD_TMPFS_PATH"),
-    workload_tmpfs_path_bytes: option_env!("WORKLOAD_TMPFS_PATH_BYTES"),
+    workload_tmpfs_path_bytes: ResourceBudget::parse(option_env!("WORKLOAD_TMPFS_PATH_BYTES")),
 };
 
 #[test]
@@ -221,4 +265,13 @@ fn any_process_budget_can_enable_the_pool() {
     launch.application_fork_vms = 0;
     launch.loopback_fork_vms = 1;
     assert!(launch.has_fork_pool());
+}
+
+#[test]
+fn network_grants_and_resource_defaults() {
+    assert!(matches!(NetworkGrant::parse(None), NetworkGrant::Lan));
+    assert!(matches!(NetworkGrant::parse(Some("private")), NetworkGrant::Private));
+    assert!(matches!(NetworkGrant::parse(Some("loopback")), NetworkGrant::Loopback));
+    assert_eq!(ResourceBudget::parse(Some("")).resolve(3, 4), 3);
+    assert_eq!(ResourceBudget::parse(Some("4")).resolve(3, 4), 4);
 }

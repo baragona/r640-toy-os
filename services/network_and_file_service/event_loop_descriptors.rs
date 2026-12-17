@@ -14,7 +14,7 @@ use crate::shared_memory_mappings::guest_memory_layout::LOCAL_SOCKET_BYTES as LO
 pub(super) const PIPE_BYTES: usize = crate::shared_memory_mappings::guest_memory_layout::SOCKET_PAYLOAD;
 // Each process has N descriptor slots. All processes draw pipe pairs from
 // the service's shared object pool, even when they reuse the same fd numbers.
-const PIPE_BUFFERS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.pipe_buffers, N / 2, OBJECTS / 2);
+const PIPE_BUFFERS: usize = LAUNCH.pipe_buffers.resolve(N / 2, OBJECTS / 2);
 struct PipeQueue<const BYTES: usize> {
     bytes: [AtomicU8; BYTES],
     head: AtomicU32,
@@ -59,7 +59,7 @@ const WATCHES: usize = {
 };
 // Closing a socket leaves its pathname behind until unlink. Budget these
 // directory entries independently of live descriptors and stream buffers.
-const UNIX_NAMES: usize = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.unix_socket_names, 5, 255);
+const UNIX_NAMES: usize = LAUNCH.unix_socket_names.resolve(5, 255);
 const NONBLOCK: u64 = 0x800;
 const ASYNC: u64 = 0x2000;
 const CLOEXEC: u64 = 0x80000;
@@ -129,9 +129,9 @@ struct UnixName {
 }
 // Open descriptions are shared across processes. Descriptor numbers are local.
 // Pending descriptor transfers use one discard bit per description.
-const OBJECTS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.event_objects, N, u8::MAX as usize);
+const OBJECTS: usize = LAUNCH.event_objects.resolve(N, u8::MAX as usize);
 // Both ends reserve receive space at connection time. Only streams consume it.
-const STREAM_BUFFERS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.local_stream_buffers, OBJECTS, OBJECTS);
+const STREAM_BUFFERS: usize = LAUNCH.local_stream_buffers.resolve(OBJECTS, OBJECTS);
 const _: () = assert!(STREAM_BUFFERS >= 2);
 const _: () = assert!(OBJECTS >= N && OBJECTS <= u8::MAX as usize);
 
@@ -1232,7 +1232,7 @@ fn closing_a_fork_vms_pipe_preserves_its_siblings_inherited_writer() {
 #[test]
 fn unix_names_outlive_descriptors_and_unlink_releases_capacity() {
     let mut events = EventDescriptors::new();
-    let names = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.unix_socket_names, UNIX_NAMES, 255);
+    let names = LAUNCH.unix_socket_names.resolve(UNIX_NAMES, 255);
     for i in 0..names {
         let fd = events.unix_socket(0);
         assert!(fd >= 0);

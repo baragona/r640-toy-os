@@ -39,8 +39,7 @@ const PACKAGE_HANDLES: usize = PACKAGE_HANDLE_COUNT + 1;
 // Fork copies handles and shares descriptions. Spread both across the
 // service's existing reply pages. No extra mappings or writers are needed.
 const TABLES_PER_PAGE: usize = PROCESS_TABLES.div_ceil(SOCKET_ENDPOINTS);
-const PACKAGE_DESCRIPTIONS: usize = budget(LAUNCH.package_descriptions,
-    PACKAGE_HANDLE_COUNT * PROCESS_TABLES, PACKAGE_HANDLE_COUNT * PROCESS_TABLES);
+const PACKAGE_DESCRIPTIONS: usize = LAUNCH.package_descriptions.resolve(PACKAGE_HANDLE_COUNT * PROCESS_TABLES, PACKAGE_HANDLE_COUNT * PROCESS_TABLES);
 const DESCRIPTIONS_PER_PAGE: usize = PACKAGE_DESCRIPTIONS.div_ceil(SOCKET_ENDPOINTS);
 const _: () = assert!(PACKAGE_DESCRIPTIONS >= PACKAGE_HANDLE_COUNT);
 // One atomic word publishes the one-based description and descriptor flag
@@ -99,11 +98,11 @@ use process_state::PublishedValue;
 // Allow up to 64 MiB per window. The RpcPage layout below and the monitor's
 // frame index checks still constrain which budgets can be combined.
 const MAX_SHARED_PAGES: usize = (64 << 20) / 4096;
-pub const SHARED_PAGES: usize = budget(LAUNCH.shared_memory_pages, 8, MAX_SHARED_PAGES);
+pub const SHARED_PAGES: usize = LAUNCH.shared_memory_pages.resolve(8, MAX_SHARED_PAGES);
 // A service can back different windows in multiple processes. Its aggregate
 // file pool is bounded by the frame index and control-page space, independently
 // of how many pages one process can map at once.
-pub const FILE_PAGES: usize = budget(LAUNCH.shared_file_pages, 0, u16::MAX as usize);
+pub const FILE_PAGES: usize = LAUNCH.shared_file_pages.resolve(0, u16::MAX as usize);
 // Internal MAP_TMPFS mode, distinct from shared permission bits.
 pub const PRIVATE_SNAPSHOT: u64 = 1 << 32;
 const PATH_BYTES: usize = 256;

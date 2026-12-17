@@ -3,7 +3,7 @@
 use core::mem::size_of;
 #[path = "launch_config.rs"]
 pub mod launch_config;
-pub use launch_config::{budget, BASE_THREAD_CAPACITY, THREAD_CONTEXT_LIMIT, LAUNCH};
+pub use launch_config::{budget, NetworkGrant, BASE_THREAD_CAPACITY, THREAD_CONTEXT_LIMIT, LAUNCH};
 
 pub const CORE_THREADS: usize = LAUNCH.linux_core_threads;
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD);
@@ -15,7 +15,7 @@ pub const DMA_BASE: usize = 0x180000;
 pub const DMA_BYTES: usize = 17 * 4096;
 // The service and driver use separate private memory at this address.
 pub const TEMP_BLOCK_BASE: usize = DMA_BASE;
-pub const PRIVATE_ETHERNET: bool = matches!(LAUNCH.workload_network, Some(mode) if matches!(mode.as_bytes(), b"private"));
+pub const PRIVATE_ETHERNET: bool = matches!(LAUNCH.workload_network, NetworkGrant::Private);
 pub const PEER_THREAD_CAPACITY: usize = if PRIVATE_ETHERNET {
     thread_budget(LAUNCH.peer_threads)
 } else { 0 };
@@ -142,7 +142,7 @@ pub const fn tmpfs_file_count(value: Option<&str>) -> usize {
 const EXPANDED_METADATA: bool = tmpfs_file_count(LAUNCH.workload_tmpfs_files) > DEFAULT_TMPFS_FILE_COUNT
     || tmpfs_file_count(LAUNCH.peer_tmpfs_files) > DEFAULT_TMPFS_FILE_COUNT
     || tmpfs_file_count(LAUNCH.loopback_tmpfs_files) > DEFAULT_TMPFS_FILE_COUNT
-    || budget(LAUNCH.workload_tmpfs_path_bytes, 112, 256) > 112;
+    || LAUNCH.workload_tmpfs_path_bytes.resolve(112, 256) > 112;
 // Wide records scale with endpoint count. Keep their backing storage out
 // of the fixed low image when the service has a guarded stack grant.
 pub const STACK_SOCKET_BUFFERS: bool = LARGE_SERVICE_STACK
@@ -199,7 +199,7 @@ const BASE_ENDPOINTS: usize = fork_vm_endpoint_index(MAX_FORK_VMS_PER_BANK);
 const RESERVED_HELPERS: usize = if LAUNCH.has_fork_pool() { PEER_THREAD_CAPACITY - 1 }
     else if FORK_VM_COUNT == 0 { 0 } else { EXEC_THREADS - 1 + CORE_THREADS - 1 };
 const BASE_HELPERS: usize = RESERVED_HELPERS + if CORE_THREADS > 1 { BASE_THREAD_CAPACITY - 1 } else { 0 };
-pub const THREAD_POOL_LIMIT: usize = budget(LAUNCH.linux_thread_pool, BASE_HELPERS, THREAD_CONTEXT_LIMIT - 1);
+pub const THREAD_POOL_LIMIT: usize = LAUNCH.linux_thread_pool.resolve(BASE_HELPERS, THREAD_CONTEXT_LIMIT - 1);
 const _: () = assert!(THREAD_POOL_LIMIT <= BASE_HELPERS || CORE_THREADS > 1);
 const _: () = assert!(MAX_THREAD_CONTEXTS <= THREAD_CONTEXT_LIMIT);
 // Execution capacity is independent of the maximum number of live threads.
@@ -354,7 +354,7 @@ pub const DOORBELL_LEAF: u32 = 0x40006402;
 pub const REGION_PAGES: usize = PRIVATE_ETHERNET as usize
     + (UPSTREAM_SERVICE && !PAIR_COPY) as usize + LOOPBACK_SERVICE as usize;
 pub const STREAM_BASE: usize = SOCKET_BASE + 2 * SOCKET_ENDPOINTS * 4096;
-pub const EXTRA_STREAM_CONNECTIONS: usize = budget(LAUNCH.extra_stream_connections, 2, 16);
+pub const EXTRA_STREAM_CONNECTIONS: usize = LAUNCH.extra_stream_connections.resolve(2, 16);
 const _: () = assert!(EXTRA_STREAM_CONNECTIONS >= 2);
 pub const STREAM_ENDPOINT_PAGES: usize = 2 + EXTRA_STREAM_CONNECTIONS;
 pub const STREAM_PAGES: usize = REGION_PAGES * 2 * STREAM_ENDPOINT_PAGES;
@@ -376,8 +376,7 @@ pub const REQUEST_LIMIT_BYTES: usize = 1024;
 // in one reply. The request header is larger and sets the frame ceiling.
 const CONTROL_RESERVE: usize = 12 + 4 * RIGHTS_LIMIT + 1;
 const MAX_SOCKET_PAYLOAD: usize = FRAME_CAPACITY - 32;
-pub const LOCAL_SOCKET_BYTES: usize = budget(LAUNCH.local_socket_bytes,
-    256, MAX_SOCKET_PAYLOAD - CONTROL_RESERVE);
+pub const LOCAL_SOCKET_BYTES: usize = LAUNCH.local_socket_bytes.resolve(256, MAX_SOCKET_PAYLOAD - CONTROL_RESERVE);
 pub const SOCKET_PAYLOAD: usize = maximum(&[1024, (LOCAL_SOCKET_BYTES + CONTROL_RESERVE).next_multiple_of(8)]);
 pub const REQUEST_BYTES: usize = PREFIX_START + PREFIX_BYTES;
 pub const RESPONSE_BYTES: usize = TOKEN_BYTES + PREFIX_BYTES;

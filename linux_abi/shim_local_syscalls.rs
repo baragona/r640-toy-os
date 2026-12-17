@@ -3,10 +3,7 @@
 // Syscalls the shim completes in-guest without a monitor exit (identity,
 // clocks, signal masks/actions, uname, ...) plus shim memory constants.
 
-#[cfg(test)]
-use crate::guest_memory_layout::LAUNCH;
-#[cfg(not(test))]
-use toy_abi::guest_layout::LAUNCH;
+use crate::LAUNCH;
 #[derive(Default)]
 #[repr(C, align(16))]
 pub struct ThreadContext {

@@ -32,7 +32,7 @@ const fn port(value: Option<&str>, default: u16) -> u16 {
 }
 pub(super) const LISTEN_PORT: u16 = port(LAUNCH.linux_listen_port, 8080);
 pub(super) const STREAM_PEER_PORT: u16 = port(LAUNCH.stream_peer_port, LISTEN_PORT);
-const TLS_CLIENT: bool = matches!(env!("LINUX_MODE").as_bytes(), b"tls-client" | b"tls-client-wrong");
+const TLS_CLIENT: bool = matches!(LAUNCH.linux_mode.expect("LINUX_MODE required").as_bytes(), b"tls-client" | b"tls-client-wrong");
 const TLS_REQUEST: &[u8] = b"GET /transfer.bin HTTP/1.0\r\n\r\n";
 // The single service vCPU appends to this diagnostic buffer. Keep it off
 // its fixed stack, which also holds the live descriptor and inode tables.
@@ -252,7 +252,7 @@ impl ListenerState {
         *self = Self::Closed;
     }
 }
-const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
+const SSH: bool = matches!(LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required").as_bytes(), b"dropbearmulti");
 const LISTENER: u64 = 3;
 use crate::event_loop_descriptors::{FIRST_STREAM as CLIENT, LOW_STREAMS};
 pub(crate) use crate::descriptor_layout::STREAM_COUNT;

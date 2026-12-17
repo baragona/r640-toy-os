@@ -10,7 +10,7 @@ pub(super) use super::reservations::START;
 pub(super) const HIDDEN: u8 = 32;
 // Each independent commitment needs one run, regardless of byte size.
 // This metadata budget never increases the process's physical heap grant.
-const RUNS: usize = super::super::guest_memory_layout::budget(LAUNCH.sparse_runs, 128, 2048);
+const RUNS: usize = LAUNCH.sparse_runs.resolve(128, 2048);
 // A 1 GiB window needs at most 512 leaf tables and two ancestors.
 // Keep the existing frame budget even when tracking more runs within it.
 const TABLES: usize = match RUNS + 2 { 0..64 => 64, 515.. => 514, n => n };

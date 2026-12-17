@@ -32,7 +32,7 @@ impl WritableStorage {
 const HELLO: &[u8] = include_bytes!("../../workloads/python/http_document_root/hello.txt");
 // Independent 4-byte words make skipped, reordered or duplicated chunks detectable.
 const TRANSFER: &[u8] = &{
-    const SIZE: usize = if matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"nginx") || matches!(env!("LINUX_MODE").as_bytes(), b"tls-server") { 128 * 1024 } else { 0 };
+    const SIZE: usize = if matches!(LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required").as_bytes(), b"nginx") || matches!(LAUNCH.linux_mode.expect("LINUX_MODE required").as_bytes(), b"tls-server") { 128 * 1024 } else { 0 };
     let mut bytes = [0; SIZE];
     let mut i = 0;
     while i < bytes.len() {

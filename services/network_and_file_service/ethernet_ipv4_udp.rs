@@ -21,7 +21,7 @@ const fn ipv4(hex: &str) -> [u8; 4] {
     }
     value.to_be_bytes()
 }
-pub(crate) const ADDRESS: [u8; 4] = ipv4(env!("TOY_IPV4"));
+pub(crate) const ADDRESS: [u8; 4] = ipv4(LAUNCH.toy_ipv4.expect("TOY_IPV4 required"));
 pub(crate) const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
 pub(crate) const SHARED_LOOPBACK: bool = LAUNCH.shared_loopback;
 pub(crate) const LOOPBACK_CLIENT: bool = SHARED_LOOPBACK && LAUNCH.loopback_client;
@@ -34,7 +34,7 @@ pub(crate) const UPSTREAM_STREAM_PEER: Option<[u8; 4]> = match (STREAM_PEER, LAU
     (Some(_), Some(ip)) if !crate::shared_memory_mappings::guest_memory_layout::PAIR_COPY && !ip.is_empty() => Some(ipv4(ip)),
     _ => None,
 };
-pub(crate) const GATEWAY: [u8; 4] = ipv4(env!("TOY_GATEWAY"));
+pub(crate) const GATEWAY: [u8; 4] = ipv4(LAUNCH.toy_gateway.expect("TOY_GATEWAY required"));
 fn word(p: &[u8], i: usize) -> u16 {
     u16::from_be_bytes([p[i], p[i + 1]])
 }

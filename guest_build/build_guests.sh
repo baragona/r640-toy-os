@@ -32,7 +32,7 @@ fi
 mkdir -p "$out"
 rustc --edition=2021 guest_build/print_guest_memory_layout.rs -o "$out/guest-memory-layout"
 layout=$("$out/guest-memory-layout")
-read -r ipc_base endpoints report_base large_stack library_base dma_base index_base service_stack <<EOF
+read -r ipc_base endpoints report_base large_stack library_base dma_base index_base service_stack diagnostic <<EOF
 $layout
 EOF
 rm "$out/guest-memory-layout"
@@ -211,10 +211,10 @@ PYMOUNT
     if [ "$storage_bytes" -gt 0 ]; then set -- "$@" --cfg large_tmpfs; fi
     features=
     if [ "$role" = app ] && [ "${APP_FAULT_TEST:-0}" = 1 ]; then
-        test "${LINUX_DIAGNOSTIC:-0}" = 1 || { echo "Fault probe requires LINUX_DIAGNOSTIC=1" >&2; exit 1; }
+        test "$diagnostic" = 1 || { echo "Fault probe requires LINUX_DIAGNOSTIC=1" >&2; exit 1; }
         features=--features=fault-probe
     fi
-    if [ "${LINUX_DIAGNOSTIC:-0}" = 1 ]; then set -- "$@" --cfg linux_diagnostic; fi
+    if [ "$diagnostic" = 1 ]; then set -- "$@" --cfg linux_diagnostic; fi
     # guest_layout.ld aligns guest addresses; --nmagic avoids padding the ELF file to match.
     case "$role" in
         driver) package=i350-driver ;;

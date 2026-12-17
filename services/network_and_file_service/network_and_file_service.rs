@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Network and file service: the service VM's main loop. It routes frames between the NIC driver, its TCP and socket
 // stacks, the demo guests and the Linux workload. Each instance serves the clients in its endpoint grant.
-use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
+use crate::shared_memory_mappings::guest_memory_layout::{NetworkGrant, LAUNCH};
 use crate::shared_memory_mappings::{
     guest_memory_layout::{FRAME_CAPACITY, MAC_BYTES, PREFIX_BYTES, PREFIX_START, REQUEST_BYTES, TOKEN_BYTES},
     SharedMappings,
@@ -11,14 +11,7 @@ use crate::shared_memory_mappings::{
 // Fixed Ethernet, IPv4 and UDP headers, as validated by ethernet_ipv4_udp::reply.
 // This grant covers the workload socket service. The service's diagnostic
 // endpoint and the independent demo web service have their own paths.
-const WORKLOAD_LAN: bool = match LAUNCH.workload_network {
-    Some(mode) => match mode.as_bytes() {
-        b"loopback" | b"private" => false,
-        b"lan" => true,
-        _ => panic!("unknown workload network grant"),
-    },
-    None => true,
-};
+const WORKLOAD_LAN: bool = matches!(LAUNCH.workload_network, NetworkGrant::Lan);
 
 const UDP_DATA: usize = 14 + 20 + 8;
 
@@ -105,7 +98,7 @@ fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
         let mut frame = [0; FRAME_CAPACITY];
         loop { sockets.poll(&mut frame); core::hint::spin_loop(); }
     }
-    if LAUNCH.workload_network == Some("private") { run_private(&mut sockets); }
+    if LAUNCH.workload_network == NetworkGrant::Private { run_private(&mut sockets); }
     let mut request_handler = SharedMappings::request_handler();
     let mut driver = SharedMappings::component_endpoint();
     let mut app = SharedMappings::application_requests();

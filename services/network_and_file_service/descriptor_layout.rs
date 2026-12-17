@@ -6,8 +6,7 @@ use crate::shared_memory_mappings::guest_memory_layout::local_stream::Connection
 pub const FILE_FD: u64 = 16;
 pub const BASE: u64 = 32;
 // Two descriptors per pipe. Keep the event range below the reserved socket numbers.
-pub(crate) const N: usize = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.event_descriptors,
-    if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 96 }
+pub(crate) const N: usize = LAUNCH.event_descriptors.resolve(if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 96 }
     else if crate::shared_memory_mappings::guest_memory_layout::EXEC_THREADS > 2 { 32 } else { 16 }, 96);
 const _: () = assert!(N >= 16 && N % 2 == 0);
 pub const FD_LIMIT: u64 = BASE + N as u64;

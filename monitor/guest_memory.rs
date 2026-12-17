@@ -179,8 +179,7 @@ const _: () = assert!(LINUX_USER_START == shim_local_syscalls::COPY_START
 // grant window and a guard page below even the largest requested stack.
 // The default reserves 16 pages for strings plus the original 26 pages for
 // the launch header, fixed ELF page and downward-growing runtime stack.
-pub(super) const LINUX_STACK_BYTES: usize = super::guest_memory_layout::budget(
-    LAUNCH.initial_stack_pages, 42, STACK_TOP / PAGE,
+pub(super) const LINUX_STACK_BYTES: usize = LAUNCH.initial_stack_pages.resolve(42, STACK_TOP / PAGE,
 ) * PAGE;
 const _: () = assert!(STACK_TOP - LINUX_STACK_BYTES <= launch_packet_limits::STACK_COPY_START
     && launch_packet_limits::STACK_COPY_START < launch_packet_limits::INITIAL_STACK_END && launch_packet_limits::INITIAL_STACK_END <= STACK_TOP &&
@@ -203,10 +202,10 @@ pub const LINUX_END: usize = if shim_local_syscalls::LARGE_PROCESS {
     assert!(super::guest_memory_layout::FORK_GROUP_ENABLED || super::guest_memory_layout::PRIVATE_ETHERNET);
     shim_local_syscalls::PROCESS_MEMORY_MIB << 20
 } else if HAS_JIT_RESERVATION || super::guest_memory_layout::FORK_GROUP_ENABLED || super::guest_memory_layout::PRIVATE_ETHERNET
-    || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
+    || matches!(LAUNCH.linux_mode.expect("LINUX_MODE required").as_bytes(), b"python-web") {
     // The second image has its own interpreter and imports, even when the primary is Redis.
     128 << 20
-} else if super::guest_memory_layout::LAUNCH.container || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
+} else if super::guest_memory_layout::LAUNCH.container || matches!(LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
     64 << 20
 } else if LIBRARY_BYTES == 0 {
     32 << 20
@@ -450,7 +449,7 @@ impl LinuxPages {
 }
 
 pub const MEMORY_BANKS: usize = super::guest_memory_layout::ADDITIONAL_PROCESSES + super::guest_memory_layout::FORK_VM_COUNT + super::guest_memory_layout::PRIVATE_ETHERNET as usize + 1 + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::EXEC_CHILD) as usize
-    + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::FORK_GROUP_ENABLED || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti")) as usize;
+    + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::FORK_GROUP_ENABLED || matches!(LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required").as_bytes(), b"dropbearmulti")) as usize;
 static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
 

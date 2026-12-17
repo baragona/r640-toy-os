@@ -78,7 +78,7 @@ const RESTART_ON_TEMPFAIL: bool =
     LAUNCH.linux_restart_on_tempfail;
 const _: () = assert!(!RESTART_ON_TEMPFAIL || FORK_GROUP_ENABLED);
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
-const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
+const SSH: bool = matches!(LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required").as_bytes(), b"dropbearmulti");
 const BASE_COMPONENTS: [ComponentKind; 5] = [
     if guest_memory_layout::EXEC_CHILD {
         ComponentKind::Process(ProcessGrants::EXEC_GROUP)

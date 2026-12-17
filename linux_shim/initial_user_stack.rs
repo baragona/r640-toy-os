@@ -11,6 +11,8 @@ mod workload {
     include!(env!("WORKLOAD_FILES"));
 }
 
+const LINUX_BIND: &str = LAUNCH.linux_bind.expect("LINUX_BIND required");
+const LINUX_EXECUTABLE: &str = LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required");
 const STRING_BYTES: usize = super::launch_packet_limits::LAUNCH_BYTES - super::launch_packet_limits::STRING_OFFSET;
 
 /// The initial userspace stack pages, laid out before entering CPL3.
@@ -68,14 +70,14 @@ pub fn prepare(
                     if LAUNCH.linux_mode == Some("tls-client-wrong") { b"wrong.test" } else { b"r640.test" },
                 ],
                 Some("memcached") => &[
-                    b"/memcached", b"-l", env!("LINUX_BIND").as_bytes(), b"-p", b"8080",
+                    b"/memcached", b"-l", LINUX_BIND.as_bytes(), b"-p", b"8080",
                     b"-m", b"4", b"-c", b"48", b"-o", b"no_modern,no_hashexpand", b"-t",
                     if LAUNCH.linux_mode == Some("memcached-two") { b"2" } else { b"1" },
                 ],
                 Some("haproxy") => &[b"/haproxy", b"-db", b"-f", b"/haproxy.cfg"],
                 Some("nginx") => &[b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf", b"-g", b"pid /nginx.pid;"],
                 Some("redis-server") => &[
-                    b"/redis-server", b"--port", b"8080", b"--bind", env!("LINUX_BIND").as_bytes(),
+                    b"/redis-server", b"--port", b"8080", b"--bind", LINUX_BIND.as_bytes(),
                     b"--save", b"", b"--appendonly", b"no", b"--maxclients", b"2",
                     b"--maxmemory", b"8mb",
                 ],
@@ -118,7 +120,7 @@ pub fn prepare(
                         b"-S",
                         b"-c",
                         include_bytes!("../workloads/python/single_http.py"),
-                        env!("LINUX_BIND").as_bytes(),
+                        LINUX_BIND.as_bytes(),
                     ],
                     Some("threaded") => &[
                         b"/python",
@@ -126,13 +128,13 @@ pub fn prepare(
                         b"http.server",
                         b"8080",
                         b"--bind",
-                        env!("LINUX_BIND").as_bytes(),
+                        LINUX_BIND.as_bytes(),
                         b"--directory",
                         b"/www",
                     ],
                     _ => &[b"/python", b"-I", b"-S", b"-c", b"print(6 * 7)"],
                 },
-                _ => &[env!("LINUX_EXECUTABLE").as_bytes()],
+                _ => &[LINUX_EXECUTABLE.as_bytes()],
             }
     };
 

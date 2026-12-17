@@ -1393,7 +1393,7 @@ fn seed_stream(service: &mut sockets::SocketService, mac: &[u8; 6]) {
     let [high, low] = sockets::LISTEN_PORT.to_be_bytes();
     let address = [2, 0, high, low, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let fd = request(service, 0, [service_request_encoding::SOCKET, 2, 0x801, 6], &[]).0 as u64;
-    if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
+    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") == "dropbearmulti" {
         // The shell descriptor follows the connection slots starting at fd 4.
         let streams = shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex::COUNT
             + if shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE { 2 } else { 0 };
@@ -1671,7 +1671,7 @@ fn socket_packets_and_ethernet_frames() {
     let mut reply = [0; 8 + service_request_encoding::LIMIT];
     let mac = [2, 1, 2, 3, 4, 5];
     for page in &shared_memory_mappings::SOCKET_CALL { page.file_table.store(0, Relaxed); }
-    if env!("LINUX_EXECUTABLE") != "dropbearmulti" { console_epoll(&mut service); }
+    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") != "dropbearmulti" { console_epoll(&mut service); }
     stalled_reader_does_not_stop_other_callers(&mut service);
     if event_loop_descriptors::PRIVATE_INET && ethernet_ipv4_udp::STREAM_PEER.is_some() && !ethernet_ipv4_udp::SHARED_LOOPBACK
         && shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex::COUNT >= 3 {
@@ -1992,7 +1992,7 @@ fn socket_packets_and_ethernet_frames() {
         }
         assert_eq!(request(&mut service, 0, [service_request_encoding::CHDIR, 0, 0, 0], b"/").0, 0);
     }
-    if env!("LINUX_EXECUTABLE") != "dropbearmulti" {
+    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") != "dropbearmulti" {
         let fd = request(&mut service, 2, [service_request_encoding::SOCKET, 2, 1, 6], &[]).0;
         assert!(fd >= 0);
         let mut address = [0; 16];
@@ -2131,7 +2131,7 @@ fn socket_packets_and_ethernet_frames() {
         subprocess_exit_wakes_pipe_poll(&mut service, 0);
         subprocess_exit_wakes_pipe_poll(&mut service, BASE_THREAD_CAPACITY - 1);
     }
-    if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
+    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") == "dropbearmulti" {
         shared_memory_mappings::SOCKET_CALL[BASE_THREAD_CAPACITY - 1].file_table.store((BASE_THREAD_CAPACITY - 1) as u8, Relaxed);
     }
     let dir = request(&mut service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0, 0x90000], b"/www").0;
@@ -2144,7 +2144,7 @@ fn socket_packets_and_ethernet_frames() {
     assert_eq!(request(&mut service, 2, [service_request_encoding::CLOSE, fd as u64, 0, 0], &[]).0, -9);
     // DescriptorEntry one belongs to another thread of the same Linux VM.
     assert_eq!(request(&mut service, 1, [service_request_encoding::READ, fd as u64, 0, 1], &[]), (1, b"H".to_vec()));
-    if env!("LINUX_EXECUTABLE") == "dropbearmulti" {
+    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") == "dropbearmulti" {
         // Bash owns the last endpoint and its own descriptor table.
         let stream_writer = BASE_THREAD_CAPACITY - 1;
         assert_eq!(request(&mut service, stream_writer, [service_request_encoding::CLOSE, fd as u64, 0, 0], &[]).0, -9);

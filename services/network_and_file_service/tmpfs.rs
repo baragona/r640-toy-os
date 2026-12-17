@@ -40,7 +40,7 @@ pub(crate) const TEMP_DIRS: usize = if LAUNCH.container_tmpfs_path.is_some() {
     file_count
 } else if TEMP_FILES == 0 { 4 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 40 } else { 16 };
 #[cfg(large_tmpfs)]
-pub(crate) const TEMP_BLOCKS: usize = match usize::from_str_radix(env!("CONTAINER_TMPFS_MIB"), 10) {
+pub(crate) const TEMP_BLOCKS: usize = match usize::from_str_radix(LAUNCH.container_tmpfs_mib.expect("CONTAINER_TMPFS_MIB required"), 10) {
     Ok(mib) => mib * 256,
     Err(_) => panic!("invalid tmpfs quota"),
 };

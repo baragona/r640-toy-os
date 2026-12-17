@@ -149,7 +149,7 @@ fn first_guest_has_private_code_stack_and_no_channel_grants() {
 
 #[test]
 fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
-    if env!("LINUX_EXECUTABLE") != "dropbearmulti" {
+    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") != "dropbearmulti" {
         return;
     }
     static SSH_PAGES: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
@@ -1167,7 +1167,7 @@ mod syscall_fuzz;
 
 #[test]
 fn sqlite_file_locks_conflict_and_close_releases_the_owner() {
-    if env!("LINUX_EXECUTABLE") != "sqlite3" { return; }
+    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") != "sqlite3" { return; }
     let mut files = open_files::OpenFiles::new();
     let fd = files.open((-100i64) as u64, b"/db", 0x42) as u64;
     let mut lock = [0; 32];
@@ -1676,7 +1676,7 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
 
 #[test]
 fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
-    if !matches!(env!("LINUX_MODE"), "python-web" | "python-prefork" | "container") { return; }
+    if !matches!(LAUNCH.linux_mode.expect("LINUX_MODE required"), "python-web" | "python-prefork" | "container") { return; }
     static SOURCE_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static TARGET_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static SOURCE: GuestRam = GuestRam::with_linux_pages(&SOURCE_BANK);

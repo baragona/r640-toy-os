@@ -6,7 +6,7 @@ mod guest_memory_layout;
 
 fn main() {
     println!(
-        "{} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {}",
         guest_memory_layout::BASE,
         guest_memory_layout::SOCKET_ENDPOINTS,
         guest_memory_layout::TEST_REPORT,
@@ -15,5 +15,6 @@ fn main() {
         guest_memory_layout::DMA_BASE,
         guest_memory_layout::SERVICE_INDEX_BASE,
         guest_memory_layout::SERVICE_STACK_BYTES,
+        guest_memory_layout::LAUNCH.linux_diagnostic as u8,
     );
 }
