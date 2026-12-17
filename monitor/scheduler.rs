@@ -663,19 +663,7 @@ fn deliver_fork_signal(cpu: &mut vmx::VirtualCpu, id: usize, partition: usize) -
                 }
             };
             let drained = FORK_VMS[index].threads.wait(|group| {
-                if !group.drain_on_exit() {
-                    return false;
-                }
-                for (_, endpoint) in group.live_endpoints() {
-                    RAM[vm_index(id)].rpc_endpoints().set_clock(endpoint, false);
-                    if let Some(mail) =
-                        RAM[vm_index(id)].rpc_endpoints().socket_endpoint(endpoint)
-                    {
-                        mail.own.waiting_for_reply.store(0, Ordering::Relaxed);
-                    }
-                }
-                group.retire_group();
-                true
+                group.try_retire_signalled_group(RAM[vm_index(id)].rpc_endpoints())
             });
             if drained {
                 cpu.spin_reply = None;
@@ -1649,7 +1637,7 @@ impl GuestExit {
 
     fn dispatch_instruction(self, cpu: &mut vmx::VirtualCpu, device: Option<&mut I350Device>,
         exclusive: Option<core_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
-        let Self { id, thread_index, reason, ring3, in_shim, .. } = self;
+        let Self { id, reason, ring3, in_shim, .. } = self;
         let role = COMPONENTS[vm_index(id)];
         let ram = &RAM[vm_index(id)];
         // A migrating vCPU must continue the same virtual clock.
@@ -1684,7 +1672,7 @@ impl GuestExit {
             return vmx::advance();
         }
         if reason != TIMER_EXIT || !ring3 {
-            return handle_unexpected_exit(cpu, id, thread_index, reason, ring3, exclusive);
+            return handle_unexpected_exit(cpu, id, reason, ring3, exclusive);
         }
         Some(())
     }
@@ -1835,7 +1823,7 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
     Some(true)
 }
 
-fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, reason: u64, ring3: bool, exclusive: Option<core_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
+fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, ring3: bool, exclusive: Option<core_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
     let role = COMPONENTS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     let threads = thread_group(vm_index(id));
@@ -1899,22 +1887,17 @@ fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: us
                 // Report the exception vector and signal without exposing guest addresses.
                 let vector = u32::from(info as u8);
                 serial_progress_log::record(b"exception", vm_index(id), (vector << 16) | signal as u32);
-                // The translation stop excludes peer execution. Reuse only a
-                // lone leader with no outstanding IPC and no child workers.
-                // Otherwise retain its occupied thread slots until reset.
-                let reusable = threads.wait(|group| {
-                    let reusable = thread_index == 0
-                        && group.live_mask() == 1
-                        && group.syscall().waiting_endpoint_index().is_none()
-                        && !(0..guest_memory_layout::FORK_VM_COUNT)
-                            .any(|n| fork_vm_parent(n) == Some(role));
-                    if reusable {
-                        cpu.spin_reply = None;
-                        group.retire_group();
-                        ram.release_shared();
-                    }
-                    reusable
+                // As for a fatal signal, sibling threads are stopped here.
+                // Keep the VM pinned if another process still names it as parent.
+                let has_children = (0..guest_memory_layout::FORK_VM_COUNT)
+                    .any(|n| fork_vm_parent_vm(n) == Some(vm_index(id)));
+                let reusable = !has_children && threads.wait(|group| {
+                    group.try_retire_signalled_group(ram.rpc_endpoints())
                 });
+                if reusable {
+                    cpu.spin_reply = None;
+                    ram.release_shared();
+                }
                 stop_fork_vm_vcpus(fork_vm);
                 drop(exclusive);
                 publish_fork_vm_termination(

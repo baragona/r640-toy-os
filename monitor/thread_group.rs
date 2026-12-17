@@ -522,6 +522,22 @@ impl ThreadGroup {
         drained
     }
 
+    // The caller has stopped sibling vCPUs. Keep endpoint ownership until
+    // the service has acknowledged every outstanding request.
+    pub fn try_retire_signalled_group(&mut self, endpoints: &super::guest_memory::RpcEndpointTable) -> bool {
+        if !self.drain_on_exit() {
+            return false;
+        }
+        for (_, index) in self.live_endpoints() {
+            endpoints.set_clock(index, false);
+            if let Some(endpoint) = endpoints.socket_endpoint(index) {
+                endpoint.own.waiting_for_reply.store(0, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.retire_group();
+        true
+    }
+
     pub fn retire_group(&mut self) {
         self.retire_from(0);
     }
@@ -1101,6 +1117,19 @@ fn exited_children_keep_their_status_without_occupying_the_execution_entry() {
     for (i, &pid) in pids.iter().enumerate().rev() {
         assert_eq!(fork_vm.children.try_wait(pid, |s| s == (i as i32) << 8), i64::from(pid));
     }
+}
+
+#[test]
+fn signalled_multithreaded_process_releases_all_contexts() {
+    static ENDPOINTS: super::guest_memory::RpcEndpointTable = super::guest_memory::RpcEndpointTable::new();
+    let mut group = ThreadGroup::with_rpc_endpoints(0, 2, &ENDPOINTS);
+    group.contexts[1].id = ThreadId(2);
+    group.next_id = 3;
+    assert_eq!(group.live_mask(), 3);
+    assert!(group.try_retire_signalled_group(&ENDPOINTS));
+    assert_eq!(group.live_mask(), 0);
+    assert_eq!(group.relaunch(), Some(3));
+    assert!(!group.select_live(1, ThreadId(2)));
 }
 
 #[test]
