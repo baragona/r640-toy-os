@@ -2,6 +2,7 @@
 
 Private submodules of [guest_memory.rs](../guest_memory.rs), which models each VM's RAM, its EPT and the guest page tables the monitor builds. Each guest owns its RAM; only RPC endpoints, shared regions and explicitly granted shared mappings may alias. The monitor's own records, never a guest page walk, decide which host page backs a guest address. Building guest page tables here is a current limitation: the plan is to move process page tables into the shim.
 
+- [initialize_guest.rs](initialize_guest.rs) builds the guest address space and loads its executable.
 - [page_table.rs](page_table.rs) — Page table storage and entry encoding.
 - [command_line.rs](command_line.rs) — Initial workload arguments.
 - [timed_endpoints.rs](timed_endpoints.rs) — bitmap of RPC endpoints with a pending timed request.
