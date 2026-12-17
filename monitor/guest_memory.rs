@@ -1039,6 +1039,11 @@ impl GuestRam {
         if len == 0 {
             return Ok(());
         }
+        if self.shared_range().contains(&addr) {
+            // Shared pages have no private copy to discard. Subsequent reads
+            // must still see the backing bytes, including writes by other VMs.
+            return self.shared().ok_or(12)?.mapped_pages(self, addr, len).map(|_| ());
+        }
         if addr >= sparse_pages::START {
             return self.11.wait(|s| s.discard(self, addr, end));
         }

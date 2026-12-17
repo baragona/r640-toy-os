@@ -169,11 +169,17 @@ impl SharedPageMappings {
         }
         Err(12)
     }
+    pub(super) fn mapped_pages(&self, ram: &GuestRam, addr: usize, len: usize) -> Result<core::ops::Range<usize>, i32> {
+        if addr % PAGE != 0 || len == 0 { return Err(22); }
+        let first = addr.checked_sub(ram.shared_range().start).ok_or(12)? / PAGE;
+        let end = first.checked_add(len.div_ceil(PAGE)).ok_or(12)?;
+        if end > FRAME_COUNT || (first..end).any(|i| self.frame(i).is_none()) { return Err(12); }
+        Ok(first..end)
+    }
+
     pub fn change(&self, ram: &GuestRam, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
-        if addr % PAGE != 0 || len == 0 || !matches!(prot, None | Some(0 | 1 | 3)) { return Err(22); }
-        let page_index = (addr - ram.shared_range().start) / PAGE;
-        let range = page_index..page_index + len.div_ceil(PAGE);
-        if range.end > FRAME_COUNT || range.clone().any(|i| self.frame(i).is_none()) { return Err(12); }
+        if !matches!(prot, None | Some(0 | 1 | 3)) { return Err(22); }
+        let range = self.mapped_pages(ram, addr, len)?;
         if prot == Some(3) && range.clone().any(|i| self.read_only[i].load(Relaxed)) { return Err(13); }
         for i in range {
             match prot { None => self.remove(ram, i), Some(p) => self.protect(ram, i, p) }

@@ -1648,6 +1648,10 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
     assert!(SOURCE.read(page, &mut seen));
     assert_eq!(seen, [19]);
     CHILD_RAM.change_anonymous(page, PAGE, Some(1)).unwrap();
+    assert_eq!(CHILD_RAM.discard(page, 1), Ok(()));
+    assert_eq!(CHILD_RAM.discard(page, PAGE + 1), Err(12));
+    assert!(SOURCE.read(page, &mut seen));
+    assert_eq!(seen, [19]);
     assert!(!CHILD_RAM.user_range(page, 1, true));
     assert_eq!(fork_ept.permissions(page), 1);
     assert_eq!(parent.permissions(page), 3);
@@ -1994,6 +1998,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     CLIENT.change_anonymous(start, span, None).unwrap();
     assert_eq!(ept.permissions(last), 0);
     let reused = CLIENT.map_tmpfs(first as usize, span, 1).unwrap();
+    assert_eq!(CLIENT.discard(reused, span), Ok(()));
     assert_eq!(reused, start);
     assert_eq!(ept.permissions(last), 1);
     CLIENT.release_shared();
