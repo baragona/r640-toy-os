@@ -648,8 +648,7 @@ fn mounted_cache_directories_are_bounded_and_reusable() {
     let mut files = OpenFiles::new();
     let events = NoSocketPaths;
     // The mount point itself occupies the first directory slot.
-    let limit = LAUNCH.container_tmpfs_dirs.filter(|s| !s.is_empty())
-        .map_or(MOUNTED_FILES / 2, |s| s.parse::<usize>().unwrap());
+    let limit = LAUNCH.container_tmpfs_dirs.resolve(MOUNTED_FILES / 2, 512);
     for index in 1..limit {
         assert_eq!(files.mkdir(format!("/tmp/{index:02x}").as_bytes(), 0o700), 0);
     }
@@ -973,8 +972,7 @@ fn mounted_tree_uses_configured_path_and_inode_budgets() {
     if extra_mount().is_none() { return; }
     let mut files = OpenFiles::new();
     let cwd = u64::from(AT_FDCWD);
-    let limit = LAUNCH.container_tmpfs_path_bytes.filter(|s| !s.is_empty())
-        .map_or(112, |s| s.parse::<usize>().unwrap());
+    let limit = LAUNCH.container_tmpfs_path_bytes.resolve(112, 256);
     let mut parent = b"/tmp/".to_vec();
     parent.resize(limit - 8, b'd');
     assert_eq!(files.mkdir(&parent, 0o700), 0);

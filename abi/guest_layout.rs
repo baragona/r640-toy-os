@@ -41,9 +41,9 @@ const fn pool_capacity(fork_vms: usize) -> usize {
     1 + (fork_vms + 1) * (THREAD_CONTEXT_LIMIT - 1)
 }
 
-const fn pool_budget(value: Option<&str>, fork_vms: usize) -> usize {
+const fn pool_budget(value: launch_config::ResourceBudget, fork_vms: usize) -> usize {
     if fork_vms == 0 { return thread_budget(value); }
-    budget(value, BASE_THREAD_CAPACITY, pool_capacity(fork_vms))
+    value.resolve(BASE_THREAD_CAPACITY, pool_capacity(fork_vms))
 }
 
 pub const MAX_THREAD_CONTEXTS: usize = maximum(&[
@@ -159,10 +159,7 @@ pub const MAX_FORK_VMS_PER_BANK: usize = if LAUNCH.has_fork_pool() {
 // Extra thread contexts for forked primary processes follow the dedicated
 // primary and exec endpoints. Worker leaders come after every bank's helpers.
 pub const APPLICATION_HELPERS: usize = if APPLICATION_CHILDREN == 0 { 0 } else {
-    match LAUNCH.application_fork_threads {
-        Some(value) if matches!(value.as_bytes(), b"0") => 0,
-        value => budget(value, 0, u8::MAX as usize),
-    }
+    LAUNCH.application_fork_threads
 };
 pub const APPLICATION_HELPER_BASE: usize = EXEC_ENDPOINTS;
 const FORK_VM_BASE: usize = if LAUNCH.has_fork_pool() {
@@ -252,8 +249,8 @@ pub const THREAD_POOL_ENDPOINTS: [usize; THREAD_POOL_LIMIT] = {
 // Each additional destination owns a distinct bank, even when it uses
 // the same local thread slots as another process.
 pub const UPSTREAM_SERVICE: bool = matches!(LAUNCH.upstream_image_files, Some(path) if !path.is_empty());
-const fn thread_budget(value: Option<&str>) -> usize {
-    budget(value, BASE_THREAD_CAPACITY, THREAD_CONTEXT_LIMIT)
+const fn thread_budget(value: launch_config::ResourceBudget) -> usize {
+    value.resolve(BASE_THREAD_CAPACITY, THREAD_CONTEXT_LIMIT)
 }
 pub const UPSTREAM_ENDPOINTS: usize = if UPSTREAM_SERVICE {
     pool_budget(LAUNCH.upstream_threads, UPSTREAM_CHILDREN)

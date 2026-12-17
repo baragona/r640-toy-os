@@ -14,58 +14,13 @@ pub(super) fn handle_image_call(
     thread_index: usize,
     rip: usize,
 ) -> Option<bool> {
-    let role = COMPONENTS[vm_index(id)];
+    let component = COMPONENTS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     let nr = cpu.regs.gpr[0];
     let arg = cpu.regs.gpr[5];
-    let image = match role {
-        ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) =>
-            Some(process_image(grant.layout_index)),
-        ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) if !is_application_fork_vm(index) =>
-            Some(process_image(guest_memory_layout::fork_vm_bank(index))),
-        _ => None,
-    };
-    let image_exec = match role {
-        // A manager-launched health check retains its fixed command.
-        ComponentKind::Process(ProcessGrants::EXEC_GROUP)
-            if guest_memory_layout::LAUNCH.container
-                && !FORK_GROUP_ENABLED
-                && guest_memory_layout::EXEC_THREADS == 1
-                && !guest_memory_layout::EXEC_AFTER_LISTEN
-                && group.syscall().file_table() == guest_memory_layout::SUBPROCESS_TABLE =>
-        {
-            Some((
-                &SUBPROCESS_EXECUTABLE,
-                &SUBPROCESS_EXEC_GENERATION,
-                guest_memory_layout::exec_thread_endpoint_index(0),
-            ))
-        }
-        ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) if grant.can_exec => {
-            let image = image?;
-            Some((&image.executable, &image.exec_pid, 0))
-        }
-        ComponentKind::Process(ProcessGrants { fork_vm: Some(fork_vm), .. }) if guest_memory_layout::LAUNCH.has_fork_pool() => Some((
-            &FORK_VMS[fork_vm].executable,
-            &FORK_VMS[fork_vm].exec_pid,
-            guest_memory_layout::fork_vm_endpoint_index(guest_memory_layout::local_fork_vm(fork_vm)),
-        )),
-        _ => None,
-    };
-    let (grants, initial) = match image {
-        Some(image) => (
-            image.programs,
-            image.launch.map_or(&[][..], |entry| entry.1),
-        ),
-        None if role == ComponentKind::Process(ProcessGrants::EXEC_GROUP) => (
-            guest_memory::workload::EXECUTABLES,
-            guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes(),
-        ),
-        None if role.fork_vm_index().is_some_and(is_application_fork_vm) => (
-            guest_memory::workload::EXECUTABLES,
-            guest_memory::workload::EXECUTABLE_PATH,
-        ),
-        None => (&[][..], &[][..]),
-    };
+    let image = resolve_image(component);
+    let image_exec = exec_target(component, image, group.syscall().file_table());
+    let (grants, initial) = executable_paths(component, image);
     if let (Some((executable, _, _)), 89) = (image_exec, nr) {
         let path = grants
             .get(executable.load(Ordering::Relaxed))
@@ -89,8 +44,74 @@ pub(super) fn handle_image_call(
     handle_fork_image(group, cpu, id)
 }
 
+fn resolve_image(component: ComponentKind) -> Option<&'static super::ProcessImage> {
+    match component {
+        ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) =>
+            Some(process_image(grant.layout_index)),
+        ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) if !is_application_fork_vm(index) =>
+            Some(process_image(guest_memory_layout::fork_vm_bank(index))),
+        _ => None,
+    }
+}
+
+type ExecTarget = (&'static AtomicUsize, &'static AtomicU32, usize);
+
+fn exec_target(
+    component: ComponentKind,
+    image: Option<&'static super::ProcessImage>,
+    file_table: usize,
+) -> Option<ExecTarget> {
+    match component {
+        // A manager-launched health check retains its fixed command.
+        ComponentKind::Process(ProcessGrants::EXEC_GROUP)
+            if guest_memory_layout::LAUNCH.container
+                && !FORK_GROUP_ENABLED
+                && guest_memory_layout::EXEC_THREADS == 1
+                && !guest_memory_layout::EXEC_AFTER_LISTEN
+                && file_table == guest_memory_layout::SUBPROCESS_TABLE =>
+        {
+            Some((
+                &SUBPROCESS_EXECUTABLE,
+                &SUBPROCESS_EXEC_GENERATION,
+                guest_memory_layout::exec_thread_endpoint_index(0),
+            ))
+        }
+        ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) if grant.can_exec => {
+            let image = image?;
+            Some((&image.executable, &image.exec_pid, 0))
+        }
+        ComponentKind::Process(ProcessGrants { fork_vm: Some(fork_vm), .. }) if guest_memory_layout::LAUNCH.has_fork_pool() => Some((
+            &FORK_VMS[fork_vm].executable,
+            &FORK_VMS[fork_vm].exec_pid,
+            guest_memory_layout::fork_vm_endpoint_index(guest_memory_layout::local_fork_vm(fork_vm)),
+        )),
+        _ => None,
+    }
+}
+
+fn executable_paths(
+    component: ComponentKind,
+    image: Option<&'static super::ProcessImage>,
+) -> (&'static [&'static str], &'static [u8]) {
+    match image {
+        Some(image) => (
+            image.programs,
+            image.launch.map_or(&[][..], |entry| entry.1),
+        ),
+        None if component == ComponentKind::Process(ProcessGrants::EXEC_GROUP) => (
+            guest_memory::workload::EXECUTABLES,
+            guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes(),
+        ),
+        None if component.fork_vm_index().is_some_and(is_application_fork_vm) => (
+            guest_memory::workload::EXECUTABLES,
+            guest_memory::workload::EXECUTABLE_PATH,
+        ),
+        None => (&[][..], &[][..]),
+    }
+}
+
 struct ImageExec {
-    target: (&'static AtomicUsize, &'static AtomicU32, usize),
+    target: ExecTarget,
     grants: &'static [&'static str],
     initial: &'static [u8],
 }
@@ -98,10 +119,10 @@ struct ImageExec {
 impl ImageExec {
     fn replace(self, group: &mut thread_group::ThreadGroup, cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, rip: usize) -> Option<bool> {
         let Self { target: (executable, exec_pid, endpoint_index), grants, initial } = self;
-        let role = COMPONENTS[vm_index(id)];
+        let component = COMPONENTS[vm_index(id)];
         let ram = &RAM[vm_index(id)];
         let arg = cpu.regs.gpr[5];
-        let fork_vm = role.fork_vm_index().is_some() && guest_memory_layout::FORK_VM_VCPU_COUNT == 1;
+        let fork_vm = component.fork_vm_index().is_some() && guest_memory_layout::FORK_VM_VCPU_COUNT == 1;
         if thread_index != 0 || (!fork_vm && group.live_mask() != 1) {
             cpu.regs.gpr[0] = (-11i64) as u64;
             return Some(true);
@@ -177,7 +198,7 @@ impl ImageExec {
                 .socket_endpoint(endpoint_index)?
                 .socket_control()
                 .fork_generation;
-            if let Some(fork_vm) = role.fork_vm_index() {
+            if let Some(fork_vm) = component.fork_vm_index() {
                 ram.rpc_endpoints()
                     .fork_vm_commands
                     .get(guest_memory_layout::local_fork_vm(fork_vm))?
@@ -206,11 +227,11 @@ impl ImageExec {
 }
 
 fn handle_fork_image(group: &mut thread_group::ThreadGroup, cpu: &mut vmx::VirtualCpu, id: usize) -> Option<bool> {
-    let role = COMPONENTS[vm_index(id)];
+    let component = COMPONENTS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     let nr = cpu.regs.gpr[0];
     let arg = cpu.regs.gpr[5];
-    if let Some(fork_vm) = role.fork_vm_index() {
+    if let Some(fork_vm) = component.fork_vm_index() {
         if nr == 89 {
             let kind = FORK_VMS[fork_vm].image.load(Ordering::Relaxed);
             if let Some(&(path, _)) = guest_memory::workload::FORK_PROGRAMS.iter().find(|(_, tag)| *tag == kind) {

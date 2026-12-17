@@ -35,7 +35,7 @@ pub(crate) fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
 }
 // A mounted tree can shard its files across many small cache directories.
 pub(crate) const TEMP_DIRS: usize = if LAUNCH.container_tmpfs_path.is_some() {
-    let file_count = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.container_tmpfs_dirs, MOUNTED_FILES / 2, 512);
+    let file_count = LAUNCH.container_tmpfs_dirs.resolve(MOUNTED_FILES / 2, 512);
     assert!(file_count >= 16);
     file_count
 } else if TEMP_FILES == 0 { 4 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 40 } else { 16 };

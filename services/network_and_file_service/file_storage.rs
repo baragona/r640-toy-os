@@ -26,8 +26,7 @@ pub(crate) type FileBacking<T> = Box<T>;
 
 // Store full paths up to the syscall copy limit. Smaller images keep their
 // original per-entry allocations unless the workload requests longer paths.
-pub(crate) const DIRECTORY_BYTES: usize = crate::shared_memory_mappings::guest_memory_layout::budget(
-    LAUNCH.container_tmpfs_path_bytes, 112, 256);
+pub(crate) const DIRECTORY_BYTES: usize = LAUNCH.container_tmpfs_path_bytes.resolve(112, 256);
 const _: () = assert!(DIRECTORY_BYTES >= 112);
 const FILE_PATH_BYTES: usize = if DIRECTORY_BYTES > 192 { DIRECTORY_BYTES } else { 192 };
 
