@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Resource manager guest: at boot, sets each VM's CPU affinity, quantum and vCPU count, and installs signal and
 // control grants between VMs through monitor calls. The monitor enforces the grants; this guest only chooses them.
+use toy_abi::guest_layout::LAUNCH;
 use crate::shared_memory_mappings::guest_memory_layout;
 use toy_abi::resource_manager_calls::{self, ContainerGrants, ContainerId};
 #[path = "scheduling_policy.rs"]
@@ -76,14 +77,14 @@ pub fn run() -> ! {
     let recovery_test = guest_memory_layout::FILE_RECOVERY_TEST;
     let exec = guest_memory_layout::EXEC_CHILD;
     let request = include_bytes!(env!("CONTAINER_EXEC_REQUEST"));
-    let together = option_env!("CONTAINER_START_TOGETHER") == Some("1");
-    let wait_for_peer = option_env!("CONTAINER_WAIT_FOR_PEER") == Some("1");
+    let together = LAUNCH.container_start_together;
+    let wait_for_peer = LAUNCH.container_wait_for_peer;
     assert!(!(together && wait_for_peer));
     assert!(!(together || wait_for_peer) || guest_memory_layout::PRIVATE_ETHERNET && request.is_empty());
     let after_listen = guest_memory_layout::EXEC_AFTER_LISTEN;
     assert!(!after_listen || exec && !recovery_test && !request.is_empty());
     let fork_child = guest_memory_layout::FORK_GROUP_ENABLED;
-    let stream_writer = option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti");
+    let stream_writer = LAUNCH.linux_executable == Some("dropbearmulti");
     assert!(!(recovery_test || exec) || scheduling_policy::VCPUS[0] > 0);
     assert!(!(recovery_test || stream_writer || fork_child || guest_memory_layout::PRIVATE_ETHERNET) || scheduling_policy::VCPUS[3] > 0);
     // Cancel before installing capabilities or starting any member. The
@@ -101,7 +102,7 @@ pub fn run() -> ! {
     for (vm_index, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {
         let grant = __cpuid_count(resource_manager_calls::CAPACITY + vm_index as u32, 0);
         assert!(grant.eax != u32::MAX && grant.ebx != 0);
-        let mask = if option_env!("VM_CPU_MASKS").unwrap_or("").is_empty() {
+        let mask = if LAUNCH.vm_cpu_masks.unwrap_or("").is_empty() {
             grant.ebx
         } else {
             scheduling_policy::MASKS[vm_index]
@@ -145,7 +146,7 @@ pub fn run() -> ! {
     }
     let container = create_container(4, ContainerGrants {
         attach_fork_vm: fork_child || (0..guest_memory_layout::FORK_VM_COUNT).any(|index|
-            !guest_memory_layout::PEER_FORK || guest_memory_layout::is_application_fork_vm(index)),
+            !guest_memory_layout::LAUNCH.has_fork_pool() || guest_memory_layout::is_application_fork_vm(index)),
         managed_exec: !request.is_empty(),
     });
     #[cfg(linux_diagnostic)]
@@ -160,7 +161,7 @@ pub fn run() -> ! {
     if recovery_test || exec { attach(0); }
     if stream_writer || recovery_test || fork_child { attach(3); }
     for fork_vm in 0..guest_memory_layout::FORK_VM_COUNT {
-        if !guest_memory_layout::PEER_FORK || guest_memory_layout::is_application_fork_vm(fork_vm) { attach(guest_memory_layout::FORK_VM_SCHEDULE as u32 + fork_vm as u32); }
+        if !guest_memory_layout::LAUNCH.has_fork_pool() || guest_memory_layout::is_application_fork_vm(fork_vm) { attach(guest_memory_layout::FORK_VM_SCHEDULE as u32 + fork_vm as u32); }
     }
     // Assign each Linux instance a distinct bank before creating any vCPUs.
     // All banks start unowned. A successful transfer consumes the bank handle.
@@ -187,7 +188,7 @@ pub fn run() -> ! {
         });
         assert_ne!(client, container);
         peer_container = Some(client);
-        if guest_memory_layout::PEER_FORK {
+        if guest_memory_layout::LAUNCH.has_fork_pool() {
             for fork_vm in 0..guest_memory_layout::PEER_CHILDREN {
                 assert_eq!(__cpuid_count(client.call_leaf(resource_manager_calls::ATTACH_PROCESS_VM), namespace(guest_memory_layout::FORK_VM_SCHEDULE as u32 + fork_vm as u32)).eax, 0);
             }
@@ -208,7 +209,7 @@ pub fn run() -> ! {
         assert!((after_listen || together || wait_for_peer) && counts[2] > 0);
         reserve_bank(2);
         create_suspended(2, launch_packet_limits::EXEC, false);
-        let dedicated = if guest_memory_layout::PEER_FORK { 1 } else { guest_memory_layout::PEER_THREAD_CAPACITY };
+        let dedicated = if guest_memory_layout::LAUNCH.has_fork_pool() { 1 } else { guest_memory_layout::PEER_THREAD_CAPACITY };
         for vcpu_index in 0..dedicated {
             grant_reply((guest_memory_layout::SOCKET_ENDPOINTS + vcpu_index) as u32, 2, 0);
         }
@@ -269,7 +270,7 @@ pub fn run() -> ! {
     if counts[0] != 0 && !reader_held {
         assert_eq!(__cpuid_count(resource_manager_calls::RESUME, 0).eax, 0);
     }
-    if option_env!("LINUX_EXECUTABLE") == Some("mawk") {
+    if LAUNCH.linux_executable == Some("mawk") {
         // The packaged awk workload gets 8 MiB for brk, mmap and its shared libraries.
         assert_eq!(__cpuid_count(resource_manager_calls::SET_HEAP_PAGES + namespace(4), 2048).eax, 0);
     }
@@ -310,7 +311,7 @@ pub fn run() -> ! {
         }
         let memory_bank_index = match guest_memory_layout::fork_vm_bank(fork_vm) {
             Some(index) => guest_memory_layout::PROCESS_LAYOUTS[index].endpoint_index,
-            None if guest_memory_layout::PEER_FORK && !guest_memory_layout::is_application_fork_vm(fork_vm) => guest_memory_layout::SOCKET_ENDPOINTS,
+            None if guest_memory_layout::LAUNCH.has_fork_pool() && !guest_memory_layout::is_application_fork_vm(fork_vm) => guest_memory_layout::SOCKET_ENDPOINTS,
             None => 0,
         };
         grant_reply((memory_bank_index + guest_memory_layout::fork_vm_endpoint_index(guest_memory_layout::local_fork_vm(fork_vm))) as u32, schedule, 0);

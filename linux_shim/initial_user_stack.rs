@@ -2,6 +2,10 @@
 #![forbid(unsafe_code)]
 // Lays out the initial userspace stack (argv, envp, auxv, strings, random
 // seed) for the embedded workload before the first CPL3 entry.
+#[cfg(test)]
+use crate::guest_memory_layout::LAUNCH;
+#[cfg(not(test))]
+use toy_abi::guest_layout::LAUNCH;
 #[allow(dead_code)]
 mod workload {
     include!(env!("WORKLOAD_FILES"));
@@ -51,22 +55,22 @@ pub fn prepare(
     let args: &[&[u8]] = if !configured.is_empty() {
         configured
     } else {
-        match option_env!("LINUX_EXECUTABLE") {
+        match LAUNCH.linux_executable {
                 Some("dropbearmulti") if role == STREAM_WRITER => &[b"/bin/bash", b"--noprofile", b"--norc", b"-s"],
                 Some("dropbearmulti") => &[b"dropbear", b"-i", b"-E", b"-m", b"-s", b"-w", b"-k", b"-z", b"-R", b"-D", b"/auth"],
-                Some("openssl") if option_env!("LINUX_MODE") == Some("tls-server") => &[
+                Some("openssl") if LAUNCH.linux_mode == Some("tls-server") => &[
                     b"/openssl", b"s_server", b"-4", b"-accept", b"8080", b"-cert", b"/identity.pem",
                     b"-key", b"/identity.pem", b"-WWW",
                 ],
                 Some("openssl") => &[
                     b"/openssl", b"s_client", b"-4", b"-quiet", b"-connect", b"192.168.1.9:8080",
                     b"-CAfile", b"/ca.pem", b"-verify_return_error", b"-verify_hostname",
-                    if option_env!("LINUX_MODE") == Some("tls-client-wrong") { b"wrong.test" } else { b"r640.test" },
+                    if LAUNCH.linux_mode == Some("tls-client-wrong") { b"wrong.test" } else { b"r640.test" },
                 ],
                 Some("memcached") => &[
                     b"/memcached", b"-l", env!("LINUX_BIND").as_bytes(), b"-p", b"8080",
                     b"-m", b"4", b"-c", b"48", b"-o", b"no_modern,no_hashexpand", b"-t",
-                    if option_env!("LINUX_MODE") == Some("memcached-two") { b"2" } else { b"1" },
+                    if LAUNCH.linux_mode == Some("memcached-two") { b"2" } else { b"1" },
                 ],
                 Some("haproxy") => &[b"/haproxy", b"-db", b"-f", b"/haproxy.cfg"],
                 Some("nginx") => &[b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf", b"-g", b"pid /nginx.pid;"],
@@ -79,7 +83,7 @@ pub fn prepare(
                     br#"for n in 6 7; do ((sum+=n)); done; printf 'bash %s sum=%d\n' "$BASH_VERSION" "$sum""#],
                 Some("node") => &[
                     b"/node",
-                    if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
+                    if LAUNCH.linux_diagnostic {
                         b"--allow-natives-syntax"
                     } else {
                         b"--no-concurrent-recompilation"
@@ -87,9 +91,9 @@ pub fn prepare(
                     b"--v8-pool-size=1",
                     b"--max-old-space-size=12",
                     b"-e",
-                    if option_env!("LINUX_DIAGNOSTIC") == Some("1") && option_env!("LINUX_MODE") == Some("jit-bench") {
+                    if LAUNCH.linux_diagnostic && LAUNCH.linux_mode == Some("jit-bench") {
                         include_bytes!("../workloads/node/jit_bench.js")
-                    } else if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
+                    } else if LAUNCH.linux_diagnostic {
                         concat!(
                             include_str!("../workloads/node/jit_check.js"),
                             "\n",
@@ -100,7 +104,7 @@ pub fn prepare(
                         include_bytes!("../workloads/node/http.js")
                     },
                 ],
-                Some("python") => match option_env!("LINUX_MODE") {
+                Some("python") => match LAUNCH.linux_mode {
                     Some("socket") => &[
                         b"/python",
                         b"-I",
@@ -132,7 +136,7 @@ pub fn prepare(
             }
     };
 
-    let env: Option<&[u8]> = match (option_env!("LINUX_EXECUTABLE"), option_env!("LINUX_MODE")) {
+    let env: Option<&[u8]> = match (LAUNCH.linux_executable, LAUNCH.linux_mode) {
         (Some("node"), _) => Some(b"PKG_EXECPATH=PKG_INVOKE_NODEJS"),
         (_, Some("threaded")) if include_bytes!(env!("PYTHON_ZIP")).is_empty() => {
             Some(b"GLIBC_TUNABLES=glibc.malloc.arena_max=1")

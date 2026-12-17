@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
+use crate::guest_memory_layout::LAUNCH;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use crate::{guest_memory_layout::{self, ComponentKind, RpcDirection, RpcPage, RPC_ENDPOINT_COUNT},
     monitor_lock::MonitorLock};
@@ -13,7 +14,7 @@ impl EthernetPair {
 }
 #[derive(Clone, Copy)]
 pub enum EthernetEnd { First, Second }
-const COMMAND_COUNT: usize = if guest_memory_layout::PEER_FORK { guest_memory_layout::MAX_FORK_VMS_PER_BANK } else { 0 };
+const COMMAND_COUNT: usize = if guest_memory_layout::LAUNCH.has_fork_pool() { guest_memory_layout::MAX_FORK_VMS_PER_BANK } else { 0 };
 pub struct RpcEndpointTable {
     pub(crate) fork_vm_commands: [MonitorLock<CommandLine>; COMMAND_COUNT],
     // Published once by the owning service before any client starts.
@@ -51,12 +52,12 @@ impl RpcEndpointTable {
     // A replica runs the primary image with fresh backing of its own.
     pub(crate) fn storage_budget(&self) -> (Option<&'static str>, Option<&'static str>) {
         if core::ptr::eq(self, &PEER_ENDPOINTS) {
-            (option_env!("PEER_TMPFS_PATH"), option_env!("PEER_TMPFS_MIB"))
+            (LAUNCH.peer_tmpfs_path, LAUNCH.peer_tmpfs_mib)
         } else if core::ptr::eq(self, &APPLICATION_ENDPOINTS)
             || guest_memory_layout::PAIR_COPY && core::ptr::eq(self, &COMPANION_ENDPOINTS) {
-            (option_env!("WORKLOAD_TMPFS_PATH"), option_env!("WORKLOAD_TMPFS_MIB"))
+            (LAUNCH.workload_tmpfs_path, LAUNCH.workload_tmpfs_mib)
         } else if guest_memory_layout::LOOPBACK_SERVICE && core::ptr::eq(self, &COMPANION_ENDPOINTS) {
-            (option_env!("LOOPBACK_TMPFS_PATH"), option_env!("LOOPBACK_TMPFS_MIB"))
+            (LAUNCH.loopback_tmpfs_path, LAUNCH.loopback_tmpfs_mib)
         } else { (None, None) }
     }
 

@@ -3,6 +3,7 @@
 // Guest memory model: per-VM RAM, EPT construction, guest page tables, RPC endpoint table and shared regions, and checked copies in and out of guest memory.
 // Note: the monitor still owns process page tables here; see the README for the plan to move them into the shim.
 // Each guest owns its RAM. StreamEndpoints and explicitly inherited shared mappings may alias.
+use crate::guest_memory_layout::LAUNCH;
 #[cfg(test)]
 use crate::guest_memory_layout::ProcessGrants;
 use super::{guest_memory_layout::ComponentKind, jit_reservation};
@@ -179,7 +180,7 @@ const _: () = assert!(LINUX_USER_START == shim_local_syscalls::COPY_START
 // The default reserves 16 pages for strings plus the original 26 pages for
 // the launch header, fixed ELF page and downward-growing runtime stack.
 pub(super) const LINUX_STACK_BYTES: usize = super::guest_memory_layout::budget(
-    option_env!("INITIAL_STACK_PAGES"), 42, STACK_TOP / PAGE,
+    LAUNCH.initial_stack_pages, 42, STACK_TOP / PAGE,
 ) * PAGE;
 const _: () = assert!(STACK_TOP - LINUX_STACK_BYTES <= launch_packet_limits::STACK_COPY_START
     && launch_packet_limits::STACK_COPY_START < launch_packet_limits::INITIAL_STACK_END && launch_packet_limits::INITIAL_STACK_END <= STACK_TOP &&
@@ -193,11 +194,11 @@ const _: () = assert!(launch_packet_limits::INITIAL_STACK_END >= super::guest_me
 const HIGH_BASE: usize = 4 << 20;
 // Passenger can start a fixed ELF whose PT_LOAD crosses the normal shared-mmap
 // window. Its own bank backs those pages exclusively for that executable.
-const MEMORY_BANK_BASE: usize = if super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::CONTAINER_PROCESS { STACK_TOP } else { HIGH_BASE };
+const MEMORY_BANK_BASE: usize = if super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::LAUNCH.container { STACK_TOP } else { HIGH_BASE };
 const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
-pub const HAS_JIT_RESERVATION: bool = option_env!("RESERVE_JIT_RANGE").is_some();
+pub const HAS_JIT_RESERVATION: bool = LAUNCH.reserve_jit_range;
 pub const LINUX_END: usize = if shim_local_syscalls::LARGE_PROCESS {
     assert!(super::guest_memory_layout::FORK_GROUP_ENABLED || super::guest_memory_layout::PRIVATE_ETHERNET);
     shim_local_syscalls::PROCESS_MEMORY_MIB << 20
@@ -205,7 +206,7 @@ pub const LINUX_END: usize = if shim_local_syscalls::LARGE_PROCESS {
     || matches!(env!("LINUX_MODE").as_bytes(), b"python-web") {
     // The second image has its own interpreter and imports, even when the primary is Redis.
     128 << 20
-} else if super::guest_memory_layout::CONTAINER_PROCESS || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
+} else if super::guest_memory_layout::LAUNCH.container || matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
     64 << 20
 } else if LIBRARY_BYTES == 0 {
     32 << 20
@@ -214,7 +215,7 @@ pub const LINUX_END: usize = if shim_local_syscalls::LARGE_PROCESS {
 };
 // A private primary (including its exec VM) can use a smaller slice of
 // its assigned bank. The guest page directories cover whole 2 MiB regions.
-pub(super) const APPLICATION_END: usize = match option_env!("PRIMARY_MEMORY_MIB") {
+pub(super) const APPLICATION_END: usize = match LAUNCH.application_memory_mib {
     None => 128 << 20,
     Some(value) if value.is_empty() => 128 << 20,
     Some(value) => {
@@ -678,7 +679,7 @@ impl GuestRam {
         let [data, exec] = high.4.as_slice() else { return };
         let Some(backing) = OwnedPage::jit(self, i) else { return };
         // All sibling vCPUs are stopped. Revoke both aliases before granting one.
-        if option_env!("LINUX_DIAGNOSTIC") == Some("1") {
+        if LAUNCH.linux_diagnostic {
             if state == jit_reservation::PageState::Executable && data.0[i].get() != EptLeaf::EMPTY {
                 JIT_PUBLISH.fetch_add(1, Relaxed);
             } else if matches!(state, jit_reservation::PageState::Staging | jit_reservation::PageState::Data)
@@ -1717,9 +1718,9 @@ impl ExtendedPageTable {
             ComponentKind::Service if LARGE_SERVICE_STACK => 0,
             // The mounted inode table and its constructor coexist during service startup.
             ComponentKind::Service if mount_path.is_some_and(|path| !path.is_empty()) => {
-                if super::guest_memory_layout::PEER_FORK { STACK_TOP - (super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::GRANT_PAGE_COUNT * PAGE) } else { 224 * 1024 }
+                if super::guest_memory_layout::LAUNCH.has_fork_pool() { STACK_TOP - (super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::GRANT_PAGE_COUNT * PAGE) } else { 224 * 1024 }
             }
-            ComponentKind::Service if super::guest_memory_layout::FORK_GROUP_ENABLED || super::guest_memory_layout::CONTAINER_PROCESS => 160 * 1024,
+            ComponentKind::Service if super::guest_memory_layout::FORK_GROUP_ENABLED || super::guest_memory_layout::LAUNCH.container => 160 * 1024,
             ComponentKind::Service => 96 * 1024, // network queues and per-thread pending I/O
             _ => 32 * 1024,
         };

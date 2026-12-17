@@ -3,6 +3,7 @@
 // Socket fuzz test: a host test crate that drives the real socket, file and TCP code with random syscall requests
 // and Ethernet frames, plus scripted scenarios for pipes, directories and local listeners.
 #![allow(dead_code)]
+use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 #[path = "../../ipc/service_request_encoding.rs"]
 mod service_request_encoding;
 mod event_loop_descriptors;
@@ -740,7 +741,7 @@ fn fork_vm_processes_share_inherited_pipe(service: &mut sockets::SocketService) 
     check_process_stat(service, b"/proc/206/stat", "206 (app) R 102");
     let open = [OPENAT, (-100i64) as u64, 0, 0];
     assert_eq!(request(service, 0, open, b"/proc/101/stat").0, -2);
-    if shared_memory_mappings::guest_memory_layout::PEER_FORK {
+    if shared_memory_mappings::guest_memory_layout::LAUNCH.has_fork_pool() {
         let exe = b"/proc/206/exe";
         let link = [READLINK, 0, 0, 256];
         assert_eq!(request(service, 0, link, exe).0, -2);
@@ -1156,7 +1157,7 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
     }
     assert_eq!(request(service, 0, [GETPEERNAME, fd, 0, 0], &[]), (0, address.to_vec()));
     // A child can replace an inherited connection without taking the parent's connection.
-    if fd == 3 && guest_memory_layout::MAX_FORK_VMS_PER_BANK > 0 && guest_memory_layout::CONTAINER_PROCESS && !ethernet_ipv4_udp::LOOPBACK_CLIENT {
+    if fd == 3 && guest_memory_layout::MAX_FORK_VMS_PER_BANK > 0 && guest_memory_layout::LAUNCH.container && !ethernet_ipv4_udp::LOOPBACK_CLIENT {
         let endpoint_index = guest_memory_layout::fork_vm_endpoint_index(0);
         let fork_endpoint = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
         let old = fork_endpoint.file_table.swap(guest_memory_layout::fork_vm_table(0) as u8, Relaxed);
@@ -1181,7 +1182,7 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
     }
     // A live connection to a sibling must not consume the ability to
     // create process-local listeners. Subsequent traffic still uses the peer.
-    if guest_memory_layout::CONTAINER_PROCESS && !ethernet_ipv4_udp::LOOPBACK_CLIENT {
+    if guest_memory_layout::LAUNCH.container && !ethernet_ipv4_udp::LOOPBACK_CLIENT {
         // A client without a listener can dial every granted connection at once.
         use shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex;
         let mut live = Vec::new();
@@ -1840,7 +1841,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(expected.0, 0);
         assert_eq!(stat(&mut service, flags | 0x800), expected);
     }
-    if shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS && !shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED {
+    if shared_memory_mappings::guest_memory_layout::LAUNCH.container && !shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED {
         subprocess_exit_wakes_pipe_poll(&mut service, 0);
         let open = |service: &mut sockets::SocketService<'_>, flags| {
             u64::try_from(request(service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0, flags], b"/tmp").0).unwrap()
@@ -1900,7 +1901,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, [service_request_encoding::CLOSE, cloexec, 0, 0], &[]).0, -9);
         assert_eq!(request(&mut service, 0, [service_request_encoding::CLOSE, inherited, 0, 0], &[]).0, 0);
     }
-    if shared_memory_mappings::guest_memory_layout::PEER_FORK {
+    if shared_memory_mappings::guest_memory_layout::LAUNCH.has_fork_pool() {
         let endpoint_index = shared_memory_mappings::guest_memory_layout::fork_vm_endpoint_index(0);
         let page = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
         let (result, ends) = request(&mut service, 0, [service_request_encoding::PIPE2, 0, 0, 0], &[]);
@@ -1916,7 +1917,7 @@ fn socket_packets_and_ethernet_frames() {
         page.fork_generation.store(0, std::sync::atomic::Ordering::Release);
         assert_eq!(request(&mut service, 0, [service_request_encoding::CLOSE, reader, 0, 0], &[]).0, 0);
     }
-    if let Some(root) = option_env!("CONTAINER_TMPFS_PATH") {
+    if let Some(root) = LAUNCH.container_tmpfs_path {
         let directory = [root.as_bytes(), b"/"].concat();
         let missing = [root.as_bytes(), b"/missing"].concat();
         let cwd = (-100i64) as u64;
@@ -2004,7 +2005,7 @@ fn socket_packets_and_ethernet_frames() {
         assert!(server >= 0);
         assert_eq!(request(&mut service, 0, [service_request_encoding::CLOSE, server as u64, 0, 0], &[]).0, 0);
     }
-    if shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS {
+    if shared_memory_mappings::guest_memory_layout::LAUNCH.container {
         let fd = u64::try_from(request(&mut service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0o600, 0o20200002 | 0x80000], b"/tmp/").0).unwrap();
         let copy = u64::try_from(request(&mut service, 0, [service_request_encoding::DUP, fd, 0, 0], &[]).0).unwrap();
         assert_ne!(fd, copy);
@@ -2060,10 +2061,10 @@ fn socket_packets_and_ethernet_frames() {
             }
         }
     }
-    if shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS && !shared_memory_mappings::guest_memory_layout::FILE_RECOVERY_TEST {
+    if shared_memory_mappings::guest_memory_layout::LAUNCH.container && !shared_memory_mappings::guest_memory_layout::FILE_RECOVERY_TEST {
         save_stdin_for_here_document(&mut service);
         scan_directory_by_descriptor(&mut service);
-        if option_env!("CONTAINER_TMPFS_PATH").is_some() {
+        if LAUNCH.container_tmpfs_path.is_some() {
             recursive_directory_cleanup(&mut service);
         }
     }
@@ -2081,10 +2082,10 @@ fn socket_packets_and_ethernet_frames() {
         service = sockets::SocketService::new(&buffers);
         fork_vm_processes_share_inherited_pipe(&mut service);
     }
-    if shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS {
+    if shared_memory_mappings::guest_memory_layout::LAUNCH.container {
         let mut address = vec![1, 0];
-        let root = option_env!("CONTAINER_RUNTIME_DIR").unwrap_or("/tmp");
-        if option_env!("CONTAINER_RUNTIME_DIR").is_some() {
+        let root = LAUNCH.container_runtime_dir.unwrap_or("/tmp");
+        if LAUNCH.container_runtime_dir.is_some() {
             let pid_path = format!("{root}/daemon.pid");
             let pid_fd = request(&mut service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0o600, 0x42], pid_path.as_bytes()).0;
             assert!(pid_fd >= 0);
@@ -2163,7 +2164,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!((ret, record.len()), (0, service_request_encoding::STAT_BYTES));
         assert_eq!(service_request_encoding::word(&record, 6), Some(data.len() as u64));
         assert_eq!(request(&mut service, 1, stat, b"x").0, -22);
-        if shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS {
+        if shared_memory_mappings::guest_memory_layout::LAUNCH.container {
             let saved = request(&mut service, 0, [service_request_encoding::FCNTL, 0, 0, 10], &[]).0;
             assert!(saved >= 10);
             assert_eq!(request(&mut service, 0, [service_request_encoding::DUP2, fd as u64, 0, 0], &[]).0, 0);

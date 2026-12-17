@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // StreamProgress records for a diagnostic boot with a firmware-initialized COM1.
+use crate::guest_memory_layout::LAUNCH;
 use core::arch::asm;
 
 pub fn record(event: &[u8], vm: usize, value: u32) {
-    if option_env!("MONITOR_SERIAL") != Some("1") { return; }
+    if !LAUNCH.monitor_serial { return; }
     // COM1 is shared across cores. Only hold the port for one bounded
     // record. Drop the diagnostic if the writer stops making progress.
     static PORT: super::monitor_lock::MonitorLock<()> = super::monitor_lock::MonitorLock::new(());

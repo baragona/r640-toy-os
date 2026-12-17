@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 // Storage types and sizing shared by the filesystem and guest linker mappings.
+use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 use crate::shared_memory_mappings::guest_memory_layout::PROCESS_TABLES;
 #[path = "in_memory_database_file.rs"]
 mod in_memory_database_file;
@@ -13,7 +14,7 @@ pub(crate) use tmpfs::TEMP_BLOCKS;
 #[allow(dead_code)]
 pub(crate) mod package { include!(env!("WORKLOAD_FILES")); }
 pub(crate) const SQLITE_FILES: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"sqlite3")
-    || matches!(option_env!("LINUX_SQLITE_FILE"), Some(flag) if matches!(flag.as_bytes(), b"1"));
+    || LAUNCH.database_file;
 pub(crate) const RAM_FILE_CAPACITY: usize = if SQLITE_FILES { 64 * 1024 } else { 0 };
 pub(crate) type DatabaseFile = in_memory_database_file::DatabaseStorage<RAM_FILE_CAPACITY>;
 // Hardware backing is in the owning service VM's private zero-filled ELF
@@ -26,7 +27,7 @@ pub(crate) type FileBacking<T> = Box<T>;
 // Store full paths up to the syscall copy limit. Smaller images keep their
 // original per-entry allocations unless the workload requests longer paths.
 pub(crate) const DIRECTORY_BYTES: usize = crate::shared_memory_mappings::guest_memory_layout::budget(
-    option_env!("CONTAINER_TMPFS_PATH_BYTES"), 112, 256);
+    LAUNCH.container_tmpfs_path_bytes, 112, 256);
 const _: () = assert!(DIRECTORY_BYTES >= 112);
 const FILE_PATH_BYTES: usize = if DIRECTORY_BYTES > 192 { DIRECTORY_BYTES } else { 192 };
 

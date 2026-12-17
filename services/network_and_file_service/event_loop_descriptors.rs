@@ -3,6 +3,7 @@
 // Event loop descriptors: per-process epoll, pipe and local Unix socket objects for Linux event loops.
 // Process-local descriptors for the Linux event loop. The bounded tables
 // belong to the service sibling, which already owns file and socket state.
+use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 #[path = "descriptor_passing_scm_rights.rs"]
 mod descriptor_passing_scm_rights;
 use crate::open_descriptions::{DescriptorClose, DescriptorPool, DescriptorFork, DescriptorEntry, DescriptorTables};
@@ -13,7 +14,7 @@ use crate::shared_memory_mappings::guest_memory_layout::LOCAL_SOCKET_BYTES as LO
 pub(super) const PIPE_BYTES: usize = crate::shared_memory_mappings::guest_memory_layout::SOCKET_PAYLOAD;
 // Each process has N descriptor slots. All processes draw pipe pairs from
 // the service's shared object pool, even when they reuse the same fd numbers.
-const PIPE_BUFFERS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("PIPE_BUFFERS"), N / 2, OBJECTS / 2);
+const PIPE_BUFFERS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.pipe_buffers, N / 2, OBJECTS / 2);
 struct PipeQueue<const BYTES: usize> {
     bytes: [AtomicU8; BYTES],
     head: AtomicU32,
@@ -58,7 +59,7 @@ const WATCHES: usize = {
 };
 // Closing a socket leaves its pathname behind until unlink. Budget these
 // directory entries independently of live descriptors and stream buffers.
-const UNIX_NAMES: usize = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("UNIX_SOCKET_NAMES"), 5, 255);
+const UNIX_NAMES: usize = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.unix_socket_names, 5, 255);
 const NONBLOCK: u64 = 0x800;
 const ASYNC: u64 = 0x2000;
 const CLOEXEC: u64 = 0x80000;
@@ -128,9 +129,9 @@ struct UnixName {
 }
 // Open descriptions are shared across processes. Descriptor numbers are local.
 // Pending descriptor transfers use one discard bit per description.
-const OBJECTS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("EVENT_OBJECTS"), N, u8::MAX as usize);
+const OBJECTS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.event_objects, N, u8::MAX as usize);
 // Both ends reserve receive space at connection time. Only streams consume it.
-const STREAM_BUFFERS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("LOCAL_STREAM_BUFFERS"), OBJECTS, OBJECTS);
+const STREAM_BUFFERS: usize = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.local_stream_buffers, OBJECTS, OBJECTS);
 const _: () = assert!(STREAM_BUFFERS >= 2);
 const _: () = assert!(OBJECTS >= N && OBJECTS <= u8::MAX as usize);
 
@@ -1231,7 +1232,7 @@ fn closing_a_fork_vms_pipe_preserves_its_siblings_inherited_writer() {
 #[test]
 fn unix_names_outlive_descriptors_and_unlink_releases_capacity() {
     let mut events = EventDescriptors::new();
-    let names = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("UNIX_SOCKET_NAMES"), UNIX_NAMES, 255);
+    let names = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.unix_socket_names, UNIX_NAMES, 255);
     for i in 0..names {
         let fd = events.unix_socket(0);
         assert!(fd >= 0);
@@ -1292,7 +1293,7 @@ fn separate_processes_can_watch_different_objects_at_the_same_number() {
 fn fork_vm_pipes_can_coexist_with_parent_descriptors() {
     if crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT == 0 { return; }
     let mut events = EventDescriptors::new();
-    let pairs = if crate::shared_memory_mappings::guest_memory_layout::PEER_FORK { 4 } else { 32 };
+    let pairs = if crate::shared_memory_mappings::guest_memory_layout::LAUNCH.has_fork_pool() { 4 } else { 32 };
     for _ in 0..pairs { events.pipe(0).unwrap(); }
     for process in [1, 2] {
         events.select_process(process).unwrap();

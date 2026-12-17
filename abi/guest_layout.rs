@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Guest addresses, role assignments and capacity budgets shared with the linker.
 use core::mem::size_of;
+#[path = "launch_config.rs"]
+pub mod launch_config;
+pub use launch_config::{budget, BASE_THREAD_CAPACITY, THREAD_CONTEXT_LIMIT, LAUNCH};
 
-pub const CORE_THREADS: usize = budget(option_env!("LINUX_CORE_THREADS"), 1, THREAD_CONTEXT_LIMIT);
+pub const CORE_THREADS: usize = LAUNCH.linux_core_threads;
 const _: () = assert!(CORE_THREADS == 1 || EXEC_CHILD);
 // Only the service maps socket RPC pages. Its second 2 MiB directory
 // slot is free between private low memory and the mounted storage grant.
@@ -12,13 +15,11 @@ pub const DMA_BASE: usize = 0x180000;
 pub const DMA_BYTES: usize = 17 * 4096;
 // The service and driver use separate private memory at this address.
 pub const TEMP_BLOCK_BASE: usize = DMA_BASE;
-pub const BASE_THREAD_CAPACITY: usize = 4;
-pub const PRIVATE_ETHERNET: bool = matches!(option_env!("WORKLOAD_NETWORK"), Some(mode) if matches!(mode.as_bytes(), b"private"));
+pub const PRIVATE_ETHERNET: bool = matches!(LAUNCH.workload_network, Some(mode) if matches!(mode.as_bytes(), b"private"));
 pub const PEER_THREAD_CAPACITY: usize = if PRIVATE_ETHERNET {
-    thread_budget(option_env!("PEER_THREADS"))
+    thread_budget(LAUNCH.peer_threads)
 } else { 0 };
-pub const CONTAINER_PROCESS: bool = matches!(option_env!("LINUX_MODE"), Some(mode) if matches!(mode.as_bytes(), b"container"));
-pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else if MAX_FORK_VMS_PER_BANK > 1 { BASE_THREAD_CAPACITY + MAX_FORK_VMS_PER_BANK } else { BASE_THREAD_CAPACITY + CONTAINER_PROCESS as usize };
+pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else if MAX_FORK_VMS_PER_BANK > 1 { BASE_THREAD_CAPACITY + MAX_FORK_VMS_PER_BANK } else { BASE_THREAD_CAPACITY + LAUNCH.container as usize };
 // The endpoint ABI reserves the largest table ID for an unbound endpoint.
 const _: () = assert!(PROCESS_TABLES <= u8::MAX as usize);
 const fn maximum(values: &[usize]) -> usize {
@@ -30,9 +31,6 @@ const fn maximum(values: &[usize]) -> usize {
     }
     largest
 }
-// The monitor checks this ceiling against the TSS and selector layout.
-// RpcEndpoint numbers are independent of the local thread context index.
-pub const THREAD_CONTEXT_LIMIT: usize = 61;
 // The TSS layout limits one process. Helpers in a fork pool can instead
 // belong to different processes with independent TSS and thread indices.
 const fn process_contexts(threads: usize) -> usize {
@@ -57,36 +55,28 @@ pub const MAX_THREAD_CONTEXTS: usize = maximum(&[
     // A worker can lease all available helpers in addition to its leader.
     THREAD_POOL_LIMIT + 1,
 ]);
-pub const APPLICATION_THREADS: usize = thread_budget(option_env!("PRIMARY_THREADS"));
-const _: () = assert!(APPLICATION_THREADS == BASE_THREAD_CAPACITY || (CONTAINER_PROCESS
+pub const APPLICATION_THREADS: usize = LAUNCH.application_threads;
+const _: () = assert!(APPLICATION_THREADS == BASE_THREAD_CAPACITY || (LAUNCH.container
     && APPLICATION_THREADS >= BASE_THREAD_CAPACITY && CORE_THREADS == 1 && EXEC_THREADS == 1));
 pub const fn application_thread_endpoint_index(thread_index: usize) -> usize {
-    if CONTAINER_PROCESS && thread_index >= BASE_THREAD_CAPACITY { thread_index + 1 } else { thread_index }
+    if LAUNCH.container && thread_index >= BASE_THREAD_CAPACITY { thread_index + 1 } else { thread_index }
 }
-const EXEC_ENDPOINTS: usize = if CONTAINER_PROCESS { APPLICATION_THREADS + 1 } else if EXEC_THREADS > 2 { BASE_THREAD_CAPACITY + EXEC_THREADS - 1 } else { BASE_THREAD_CAPACITY };
-const FORK_VM_CAPACITY: usize = u8::MAX as usize - BASE_THREAD_CAPACITY;
-const fn child_budget(value: Option<&str>) -> usize {
-    match value {
-        Some(s) if matches!(s.as_bytes(), b"0") => 0,
-        value => budget(value, 0, FORK_VM_CAPACITY),
-    }
-}
-pub const APPLICATION_CHILDREN: usize = child_budget(option_env!("PRIMARY_FORK"));
-pub const PEER_CHILDREN: usize = child_budget(option_env!("PEER_FORK"));
-const UPSTREAM_CHILDREN: usize = child_budget(option_env!("SECOND_STREAM_FORK"));
-const COMPANION_CHILDREN: usize = child_budget(option_env!("LOOPBACK_FORK"));
+const EXEC_ENDPOINTS: usize = if LAUNCH.container { APPLICATION_THREADS + 1 } else if EXEC_THREADS > 2 { BASE_THREAD_CAPACITY + EXEC_THREADS - 1 } else { BASE_THREAD_CAPACITY };
+pub const APPLICATION_CHILDREN: usize = LAUNCH.application_fork_vms;
+pub const PEER_CHILDREN: usize = LAUNCH.peer_fork_vms;
+const UPSTREAM_CHILDREN: usize = LAUNCH.upstream_fork_vms;
+const COMPANION_CHILDREN: usize = LAUNCH.loopback_fork_vms;
 const _: () = assert!(UPSTREAM_CHILDREN == 0 || UPSTREAM_SERVICE && !PAIR_COPY);
 const _: () = assert!(COMPANION_CHILDREN == 0 || LOOPBACK_SERVICE);
 // Append primary workers so adding them leaves the other banks' VM indices stable.
 const SERVICE_FORK_VMS: usize = PEER_CHILDREN + UPSTREAM_CHILDREN + COMPANION_CHILDREN;
-pub const PEER_FORK: bool = SERVICE_FORK_VMS + APPLICATION_CHILDREN != 0;
 // Helpers lease independent endpoints when fork VMs share the pool.
 // Resolve this once alongside the other image budgets.
 const POOLED_IMAGE: ImageGrant = ImageGrant {
     layout_index: None,
     threads: PEER_THREAD_CAPACITY,
-    can_exec: CONTAINER_PROCESS,
-    replies: if PEER_FORK { 1 } else { PEER_THREAD_CAPACITY },
+    can_exec: LAUNCH.container,
+    replies: if LAUNCH.has_fork_pool() { 1 } else { PEER_THREAD_CAPACITY },
 };
 
 pub const fn is_application_fork_vm(fork_vm: usize) -> bool {
@@ -134,9 +124,9 @@ const fn mounted(size: Option<&str>) -> bool {
     matches!(size, Some(value) if !value.is_empty())
 }
 pub const LARGE_SERVICE_STACK: bool = FORK_VM_COUNT != 0
-    || mounted(option_env!("WORKLOAD_TMPFS_MIB"))
-    || mounted(option_env!("PEER_TMPFS_MIB"))
-    || mounted(option_env!("LOOPBACK_TMPFS_MIB"));
+    || mounted(LAUNCH.workload_tmpfs_mib)
+    || mounted(LAUNCH.peer_tmpfs_mib)
+    || mounted(LAUNCH.loopback_tmpfs_mib);
 const DEFAULT_TMPFS_FILE_COUNT: usize = 192;
 pub const fn tmpfs_file_count(value: Option<&str>) -> usize {
     let count = budget(value, DEFAULT_TMPFS_FILE_COUNT, 384);
@@ -149,39 +139,39 @@ pub const fn tmpfs_file_count(value: Option<&str>) -> usize {
 // Large metadata arrays also have temporary copies during service startup.
 // The expanded file/path budgets can put the initial frame above 1 MiB.
 // Use the same workload options in the linker layout and the monitor.
-const EXPANDED_METADATA: bool = tmpfs_file_count(option_env!("WORKLOAD_TMPFS_SLOTS")) > DEFAULT_TMPFS_FILE_COUNT
-    || tmpfs_file_count(option_env!("PEER_TMPFS_SLOTS")) > DEFAULT_TMPFS_FILE_COUNT
-    || tmpfs_file_count(option_env!("LOOPBACK_TMPFS_SLOTS")) > DEFAULT_TMPFS_FILE_COUNT
-    || budget(option_env!("WORKLOAD_TMPFS_PATH_BYTES"), 112, 256) > 112;
+const EXPANDED_METADATA: bool = tmpfs_file_count(LAUNCH.workload_tmpfs_files) > DEFAULT_TMPFS_FILE_COUNT
+    || tmpfs_file_count(LAUNCH.peer_tmpfs_files) > DEFAULT_TMPFS_FILE_COUNT
+    || tmpfs_file_count(LAUNCH.loopback_tmpfs_files) > DEFAULT_TMPFS_FILE_COUNT
+    || budget(LAUNCH.workload_tmpfs_path_bytes, 112, 256) > 112;
 // Wide records scale with endpoint count. Keep their backing storage out
 // of the fixed low image when the service has a guarded stack grant.
 pub const STACK_SOCKET_BUFFERS: bool = LARGE_SERVICE_STACK
     && (SOCKET_PAYLOAD > 1024 || SOCKET_PAYLOAD * SOCKET_ENDPOINTS >= 48 * 1024);
 pub const SERVICE_STACK_BYTES: usize = if !LARGE_SERVICE_STACK { 0 }
     else if EXPANDED_METADATA || STACK_SOCKET_BUFFERS { 2 << 20 } else { 1 << 20 };
-const _: () = assert!(!PEER_FORK || PRIVATE_ETHERNET && CONTAINER_PROCESS && CORE_THREADS == 1);
+const _: () = assert!(!LAUNCH.has_fork_pool() || PRIVATE_ETHERNET && LAUNCH.container && CORE_THREADS == 1);
 pub const FORK_VM_COUNT: usize = if CORE_THREADS > 1 { 8 } else { SERVICE_FORK_VMS + APPLICATION_CHILDREN };
 // The monitor schedules global VM indices. A service sees only the local
 // indices in its own bank and can reuse the same layout as another service.
-pub const MAX_FORK_VMS_PER_BANK: usize = if PEER_FORK {
+pub const MAX_FORK_VMS_PER_BANK: usize = if LAUNCH.has_fork_pool() {
     maximum(&[APPLICATION_CHILDREN, PEER_CHILDREN, UPSTREAM_CHILDREN, COMPANION_CHILDREN])
 } else { FORK_VM_COUNT };
 // Extra thread contexts for forked primary processes follow the dedicated
 // primary and exec endpoints. Worker leaders come after every bank's helpers.
 pub const APPLICATION_HELPERS: usize = if APPLICATION_CHILDREN == 0 { 0 } else {
-    match option_env!("PRIMARY_FORK_THREADS") {
+    match LAUNCH.application_fork_threads {
         Some(value) if matches!(value.as_bytes(), b"0") => 0,
         value => budget(value, 0, u8::MAX as usize),
     }
 };
 pub const APPLICATION_HELPER_BASE: usize = EXEC_ENDPOINTS;
-const FORK_VM_BASE: usize = if PEER_FORK {
+const FORK_VM_BASE: usize = if LAUNCH.has_fork_pool() {
     maximum(&[EXEC_ENDPOINTS + APPLICATION_HELPERS, PEER_THREAD_CAPACITY,
         if UPSTREAM_CHILDREN > 0 { UPSTREAM_ENDPOINTS } else { 0 },
         if COMPANION_CHILDREN > 0 { COMPANION_ENDPOINTS } else { 0 }])
 } else { EXEC_ENDPOINTS + CORE_THREADS - 1 };
 pub const fn fork_vm_bank(fork_vm: usize) -> Option<usize> {
-    if !PEER_FORK || is_application_fork_vm(fork_vm) || fork_vm < PEER_CHILDREN { return None; }
+    if !LAUNCH.has_fork_pool() || is_application_fork_vm(fork_vm) || fork_vm < PEER_CHILDREN { return None; }
     let mut i = 0;
     let mut end = PEER_CHILDREN;
     while i < BUDGETS.len() {
@@ -199,26 +189,26 @@ pub const fn local_fork_vm(fork_vm: usize) -> usize {
     }
 }
 pub const fn fork_vm_endpoint_index(local: usize) -> usize { FORK_VM_BASE + local }
-pub const fn fork_vm_table(local: usize) -> usize { if local == 0 { 1 } else if PEER_FORK { BASE_THREAD_CAPACITY + local } else { local + 3 } }
+pub const fn fork_vm_table(local: usize) -> usize { if local == 0 { 1 } else if LAUNCH.has_fork_pool() { BASE_THREAD_CAPACITY + local } else { local + 3 } }
 const fn endpoints(threads: usize, children: usize) -> usize {
     if children == 0 { threads } else { fork_vm_endpoint_index(children) }
 }
 // Workers lease helpers from the same pool as the other prefork
 // processes. No helper endpoint is tied to a worker's ordinal.
 const BASE_ENDPOINTS: usize = fork_vm_endpoint_index(MAX_FORK_VMS_PER_BANK);
-const RESERVED_HELPERS: usize = if PEER_FORK { PEER_THREAD_CAPACITY - 1 }
+const RESERVED_HELPERS: usize = if LAUNCH.has_fork_pool() { PEER_THREAD_CAPACITY - 1 }
     else if FORK_VM_COUNT == 0 { 0 } else { EXEC_THREADS - 1 + CORE_THREADS - 1 };
 const BASE_HELPERS: usize = RESERVED_HELPERS + if CORE_THREADS > 1 { BASE_THREAD_CAPACITY - 1 } else { 0 };
-pub const THREAD_POOL_LIMIT: usize = budget(option_env!("LINUX_THREAD_POOL"), BASE_HELPERS, THREAD_CONTEXT_LIMIT - 1);
+pub const THREAD_POOL_LIMIT: usize = budget(LAUNCH.linux_thread_pool, BASE_HELPERS, THREAD_CONTEXT_LIMIT - 1);
 const _: () = assert!(THREAD_POOL_LIMIT <= BASE_HELPERS || CORE_THREADS > 1);
 const _: () = assert!(MAX_THREAD_CONTEXTS <= THREAD_CONTEXT_LIMIT);
 // Execution capacity is independent of the maximum number of live threads.
-pub const FORK_VM_VCPU_COUNT: usize = match option_env!("LINUX_WORKER_VCPUS") {
+pub const FORK_VM_VCPU_COUNT: usize = match LAUNCH.linux_fork_vm_vcpus {
     None => 1,
     Some(n) => match n.as_bytes() { b"" | b"1" => 1, b"2" => 2, _ => panic!("unsupported worker vCPU count") },
 };
 const _: () = assert!(FORK_VM_VCPU_COUNT == 1 || FORK_VM_COUNT != 0);
-pub const APPLICATION_ENDPOINTS: usize = if PEER_FORK { endpoints(EXEC_ENDPOINTS, APPLICATION_CHILDREN) } else { BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(RESERVED_HELPERS) };
+pub const APPLICATION_ENDPOINTS: usize = if LAUNCH.has_fork_pool() { endpoints(EXEC_ENDPOINTS, APPLICATION_CHILDREN) } else { BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(RESERVED_HELPERS) };
 pub const PEER_ENDPOINTS: usize = endpoints(PEER_THREAD_CAPACITY, PEER_CHILDREN);
 // Manager and monitor must assign identical handles for any launch plan.
 // The original namespaces end at 44. Reserve a device and up to three
@@ -251,7 +241,7 @@ pub const THREAD_POOL_ENDPOINTS: [usize; THREAD_POOL_LIMIT] = {
         // Prefer the last reserved helpers for smaller pools, then append
         // extra endpoints beyond the worker leaders.
         let helper_index = RESERVED_HELPERS.saturating_sub(THREAD_POOL_LIMIT) + i;
-        endpoints[i] = if PEER_FORK { i + 1 }
+        endpoints[i] = if LAUNCH.has_fork_pool() { i + 1 }
             else if helper_index >= RESERVED_HELPERS { BASE_ENDPOINTS + helper_index - RESERVED_HELPERS }
             else if helper_index < EXEC_THREADS - 1 { exec_thread_endpoint_index(helper_index + 1) }
             else { core_thread_endpoint_index(helper_index - (EXEC_THREADS - 1) + 1) };
@@ -261,36 +251,21 @@ pub const THREAD_POOL_ENDPOINTS: [usize; THREAD_POOL_LIMIT] = {
 };
 // Each additional destination owns a distinct bank, even when it uses
 // the same local thread slots as another process.
-pub const UPSTREAM_SERVICE: bool = matches!(option_env!("SECOND_STREAM_IMAGE_FILES"), Some(path) if !path.is_empty());
+pub const UPSTREAM_SERVICE: bool = matches!(LAUNCH.upstream_image_files, Some(path) if !path.is_empty());
 const fn thread_budget(value: Option<&str>) -> usize {
     budget(value, BASE_THREAD_CAPACITY, THREAD_CONTEXT_LIMIT)
 }
-pub const fn budget(value: Option<&str>, default: usize, capacity: usize) -> usize {
-    let Some(value) = value else { return default; };
-    if value.is_empty() { return default; }
-    let mut count = 0;
-    let mut i = 0;
-    while i < value.len() {
-        let byte = value.as_bytes()[i];
-        assert!(byte.is_ascii_digit());
-        count = count * 10 + (byte - b'0') as usize;
-        assert!(count <= capacity, "requested resource exceeds capacity");
-        i += 1;
-    }
-    assert!(count > 0);
-    count
-}
 pub const UPSTREAM_ENDPOINTS: usize = if UPSTREAM_SERVICE {
-    pool_budget(option_env!("SECOND_STREAM_THREADS"), UPSTREAM_CHILDREN)
+    pool_budget(LAUNCH.upstream_threads, UPSTREAM_CHILDREN)
 } else { 0 };
-pub const PAIR_COPY: bool = matches!(option_env!("PRIVATE_PAIR_COPY"), Some(mode) if matches!(mode.as_bytes(), b"1"));
+pub const PAIR_COPY: bool = LAUNCH.private_pair_copy;
 const _: () = assert!(!PAIR_COPY || UPSTREAM_SERVICE && FORK_VM_COUNT == 0);
-pub const LOOPBACK_SERVICE: bool = matches!(option_env!("LOOPBACK_IMAGE_FILES"), Some(path) if !path.is_empty());
+pub const LOOPBACK_SERVICE: bool = matches!(LAUNCH.loopback_image_files, Some(path) if !path.is_empty());
 const _: () = assert!(!LOOPBACK_SERVICE || UPSTREAM_SERVICE && !PAIR_COPY);
 pub const COMPANION_SERVICE: bool = PAIR_COPY || LOOPBACK_SERVICE;
 pub const ADDITIONAL_PROCESSES: usize = UPSTREAM_SERVICE as usize + COMPANION_SERVICE as usize;
 pub const COMPANION_ENDPOINTS: usize = if LOOPBACK_SERVICE {
-    pool_budget(option_env!("LOOPBACK_THREADS"), COMPANION_CHILDREN)
+    pool_budget(LAUNCH.loopback_threads, COMPANION_CHILDREN)
 } else if PAIR_COPY { BASE_THREAD_CAPACITY } else { 0 };
 // Each process has a leader on its scheduled vCPU. Additional contexts and
 // reply slots are packed independently, with no gaps between allocations.
@@ -340,11 +315,11 @@ pub const ADDITIONAL_ENDPOINTS: usize = match PROCESS_LAYOUTS.last() {
     Some(last) => last.endpoint_index - UPSTREAM_RPC_ENDPOINT_BASE + last.endpoints(),
     None => 0,
 };
-const _: () = assert!(!UPSTREAM_SERVICE || PRIVATE_ETHERNET && CONTAINER_PROCESS && FORK_VM_VCPU_COUNT == 1);
+const _: () = assert!(!UPSTREAM_SERVICE || PRIVATE_ETHERNET && LAUNCH.container && FORK_VM_VCPU_COUNT == 1);
 pub const RPC_ENDPOINT_COUNT: usize = 6 + 2 * SOCKET_ENDPOINTS;
 pub const fn exec_thread_endpoint_index(thread_index: usize) -> usize {
     assert!(thread_index < EXEC_THREADS);
-    if thread_index == 0 { if CONTAINER_PROCESS { BASE_THREAD_CAPACITY } else { RESERVED_EXEC_ENDPOINT } } else if EXEC_THREADS == 2 { 1 } else { BASE_THREAD_CAPACITY + thread_index - 1 }
+    if thread_index == 0 { if LAUNCH.container { BASE_THREAD_CAPACITY } else { RESERVED_EXEC_ENDPOINT } } else if EXEC_THREADS == 2 { 1 } else { BASE_THREAD_CAPACITY + thread_index - 1 }
 }
 pub const REPORT_RUNTIME: usize = 360;
 pub const REPORT_SCHEDULER: usize = REPORT_RUNTIME + size_of::<u64>();
@@ -364,7 +339,7 @@ pub const REPORT_CORE_CALLS: usize = REPORT_ALLOCATION_FAILURES + FORK_VM_COUNT 
 pub const CORE_CALL_BYTES: usize = CORE_THREADS * 16;
 pub const REPORT_EPT: usize = REPORT_CORE_CALLS + CORE_CALL_BYTES;
 pub const REPORT_BYTES: usize = REPORT_EPT + 24;
-pub const DIAGNOSTIC: bool = matches!(option_env!("LINUX_DIAGNOSTIC"), Some(v) if matches!(v.as_bytes(), b"1"));
+pub const DIAGNOSTIC: bool = LAUNCH.linux_diagnostic;
 const _: () = assert!(!DIAGNOSTIC || REPORT_BYTES <= 4096, "worker diagnostics exceed the report page");
 pub const RANDOM_WORD_LEAF: u32 = 0x4000_8400;
 pub const RETIRE_LEAF: u32 = 0x4000_8300;
@@ -373,13 +348,13 @@ pub const CONTENTION_READER_SIGNAL: u32 = 2;
 // This handle is free in the container-launch profile; the SQLite workload
 // uses it independently. Only the manager can install its target.
 pub const LISTENER_READY_SIGNAL: u32 = 2;
-pub const EXEC_AFTER_LISTEN: bool = matches!(option_env!("CONTAINER_EXEC_AFTER_LISTEN"), Some(s) if matches!(s.as_bytes(), b"1"));
+pub const EXEC_AFTER_LISTEN: bool = LAUNCH.container_exec_after_listen;
 pub const SOCKET_BELL_BASE: u32 = 4;
 pub const DOORBELL_LEAF: u32 = 0x40006402;
 pub const REGION_PAGES: usize = PRIVATE_ETHERNET as usize
     + (UPSTREAM_SERVICE && !PAIR_COPY) as usize + LOOPBACK_SERVICE as usize;
 pub const STREAM_BASE: usize = SOCKET_BASE + 2 * SOCKET_ENDPOINTS * 4096;
-pub const EXTRA_STREAM_CONNECTIONS: usize = budget(option_env!("EXTRA_STREAM_CONNECTIONS"), 2, 16);
+pub const EXTRA_STREAM_CONNECTIONS: usize = budget(LAUNCH.extra_stream_connections, 2, 16);
 const _: () = assert!(EXTRA_STREAM_CONNECTIONS >= 2);
 pub const STREAM_ENDPOINT_PAGES: usize = 2 + EXTRA_STREAM_CONNECTIONS;
 pub const STREAM_PAGES: usize = REGION_PAGES * 2 * STREAM_ENDPOINT_PAGES;
@@ -401,7 +376,7 @@ pub const REQUEST_LIMIT_BYTES: usize = 1024;
 // in one reply. The request header is larger and sets the frame ceiling.
 const CONTROL_RESERVE: usize = 12 + 4 * RIGHTS_LIMIT + 1;
 const MAX_SOCKET_PAYLOAD: usize = FRAME_CAPACITY - 32;
-pub const LOCAL_SOCKET_BYTES: usize = budget(option_env!("LOCAL_SOCKET_BYTES"),
+pub const LOCAL_SOCKET_BYTES: usize = budget(LAUNCH.local_socket_bytes,
     256, MAX_SOCKET_PAYLOAD - CONTROL_RESERVE);
 pub const SOCKET_PAYLOAD: usize = maximum(&[1024, (LOCAL_SOCKET_BYTES + CONTROL_RESERVE).next_multiple_of(8)]);
 pub const REQUEST_BYTES: usize = PREFIX_START + PREFIX_BYTES;
@@ -465,17 +440,17 @@ pub const RESERVED_EXEC_ENDPOINT: usize = 2;
 
 // The worker's vfork child uses a separate process table on the worker's endpoint.
 pub const SUBPROCESS_TABLE: usize = 2;
-pub const FORK_GROUP_ENABLED: bool = option_env!("LAUNCH_FORK_GROUP").is_some();
+pub const FORK_GROUP_ENABLED: bool = LAUNCH.launch_fork_group;
 pub const EXEC_GENERATION: u32 = 1 << 31;
-pub const EXEC_CHILD: bool = option_env!("LAUNCH_EXEC").is_some();
+pub const EXEC_CHILD: bool = LAUNCH.launch_exec;
 // All exec threads share one scheduling grant. Larger groups get separate
 // service request channels after the original four endpoints.
-pub const EXEC_THREADS: usize = budget(option_env!("LINUX_EXEC_THREADS"), 1, THREAD_CONTEXT_LIMIT);
+pub const EXEC_THREADS: usize = LAUNCH.linux_exec_threads;
 const _: () = assert!(EXEC_THREADS == 1 || EXEC_CHILD);
-const _: () = assert!(!EXEC_CHILD || FORK_GROUP_ENABLED || CONTAINER_PROCESS);
-const _: () = assert!(!CONTAINER_PROCESS || EXEC_CHILD && EXEC_THREADS == 1 && CORE_THREADS == 1);
-pub const FILE_LOCK_CONTENTION_TEST: bool = option_env!("LAUNCH_CONTENTION").is_some();
-pub const FILE_RECOVERY_TEST: bool = option_env!("LAUNCH_RECOVERY").is_some();
+const _: () = assert!(!EXEC_CHILD || FORK_GROUP_ENABLED || LAUNCH.container);
+const _: () = assert!(!LAUNCH.container || EXEC_CHILD && EXEC_THREADS == 1 && CORE_THREADS == 1);
+pub const FILE_LOCK_CONTENTION_TEST: bool = LAUNCH.launch_contention;
+pub const FILE_RECOVERY_TEST: bool = LAUNCH.launch_recovery;
 impl ComponentKind {
     pub const fn fork_vm_index(self) -> Option<usize> {
         match self {
@@ -522,7 +497,7 @@ impl ProcessGrants {
         replies: ReplyGrant::PerVcpu,
         contexts: APPLICATION_THREADS,
         can_exec: FORK_GROUP_ENABLED,
-        private_low_image: CONTAINER_PROCESS,
+        private_low_image: LAUNCH.container,
         ..Self::single(0)
     };
 
@@ -542,8 +517,8 @@ impl ProcessGrants {
             helpers: if EXEC_THREADS > 1 { exec_thread_endpoint_index(1) } else { 0 },
         },
         contexts: EXEC_THREADS,
-        can_exec: FORK_GROUP_ENABLED || CONTAINER_PROCESS,
-        private_low_image: CONTAINER_PROCESS,
+        can_exec: FORK_GROUP_ENABLED || LAUNCH.container,
+        private_low_image: LAUNCH.container,
         ..Self::single(0)
     };
 
@@ -568,7 +543,7 @@ impl ProcessGrants {
             replies: ReplyGrant::LeaderRange(image.replies),
             contexts: image.threads,
             can_exec: image.can_exec,
-            private_low_image: CONTAINER_PROCESS,
+            private_low_image: LAUNCH.container,
             ..Self::single(0)
         }
     }
@@ -577,7 +552,7 @@ impl ProcessGrants {
         Self {
             fork_vm: Some(index),
             contexts: MAX_THREAD_CONTEXTS,
-            can_exec: FORK_GROUP_ENABLED || PEER_FORK,
+            can_exec: FORK_GROUP_ENABLED || LAUNCH.has_fork_pool(),
             private_low_image: true,
             ..Self::single(fork_vm_endpoint_index(local_fork_vm(index)))
         }

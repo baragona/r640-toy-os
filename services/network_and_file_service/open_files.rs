@@ -3,6 +3,7 @@
 // Open files: Linux file calls served by the network and file service, over packaged image files, tmpfs, named pipes
 // and an optional in-memory database file. Tracks working directories, cursors and locks per process.
 // Each open has a cursor and lock shared by its duplicates and inherited handles.
+use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 pub(crate) use crate::file_storage::{package, ImageDirectory, IndexPart};
 use crate::file_storage::{DatabaseFile, FileBacking, LockOwners, WAL_LOCKS, DIRECTORY_BYTES,
     SQLITE_FILES, RAM_FILE_CAPACITY, tmpfs_file_storage, tmpfs::*};
@@ -124,7 +125,7 @@ fn process_stat(pid: u32, parent: u32, out: &mut [u8; STAT_BYTES]) -> &[u8] {
 impl FileNode {
     fn lookup(path: &[u8]) -> Option<Self> {
         if path == b"/etc/passwd" { return Some(Self::Passwd); }
-        if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") {
+        if LAUNCH.linux_executable == Some("dropbearmulti") {
             match path {
                 b"/auth" => return Some(Self::AuthDir),
                 b"/auth/authorized_keys" => return Some(Self::Authorized),
@@ -139,12 +140,12 @@ impl FileNode {
             }
         }
         match path {
-            b"/www/transfer.bin" if option_env!("LINUX_EXECUTABLE") == Some("nginx") => Some(Self::CapabilityTransfer),
-            b"/haproxy.cfg" if option_env!("LINUX_EXECUTABLE") == Some("haproxy") => Some(Self::ProxyConfig),
-            b"/identity.pem" if option_env!("LINUX_MODE") == Some("tls-server") => Some(Self::TlsIdentity),
-            b"/ca.pem" if option_env!("LINUX_EXECUTABLE") == Some("openssl") => Some(Self::TlsCa),
-            b"transfer.bin" | b"/transfer.bin" if option_env!("LINUX_MODE") == Some("tls-server") => Some(Self::CapabilityTransfer),
-            b"/contend.sql" if option_env!("LINUX_MODE") == Some("sqlite-contention") => Some(Self::ContentionScript),
+            b"/www/transfer.bin" if LAUNCH.linux_executable == Some("nginx") => Some(Self::CapabilityTransfer),
+            b"/haproxy.cfg" if LAUNCH.linux_executable == Some("haproxy") => Some(Self::ProxyConfig),
+            b"/identity.pem" if LAUNCH.linux_mode == Some("tls-server") => Some(Self::TlsIdentity),
+            b"/ca.pem" if LAUNCH.linux_executable == Some("openssl") => Some(Self::TlsCa),
+            b"transfer.bin" | b"/transfer.bin" if LAUNCH.linux_mode == Some("tls-server") => Some(Self::CapabilityTransfer),
+            b"/contend.sql" if LAUNCH.linux_mode == Some("sqlite-contention") => Some(Self::ContentionScript),
             b"/db" if SQLITE_FILES => Some(Self::Database),
             b"/db-journal" if SQLITE_FILES => Some(Self::Journal),
             b"/tmp" | b"/tmp/" if TEMP_FILES != 0 => Some(Self::TmpDir),
@@ -156,11 +157,11 @@ impl FileNode {
             b"/www" | b"/www/" => Some(Self::Www),
             b"/lib" | b"/lib/" if !LIBRARY.is_empty() => Some(Self::Lib),
             b"/lib/python312.zip" if !LIBRARY.is_empty() => Some(Self::Library),
-            b"/node" if option_env!("LINUX_EXECUTABLE") == Some("node") => Some(Self::Executable),
-            b"/nginx.conf" if option_env!("LINUX_EXECUTABLE") == Some("nginx") => {
+            b"/node" if LAUNCH.linux_executable == Some("node") => Some(Self::Executable),
+            b"/nginx.conf" if LAUNCH.linux_executable == Some("nginx") => {
                 Some(Self::NginxConfig)
             }
-            b"/nginx.pid" if option_env!("LINUX_EXECUTABLE") == Some("nginx") => Some(Self::Pid),
+            b"/nginx.pid" if LAUNCH.linux_executable == Some("nginx") => Some(Self::Pid),
             b"/www/hello.txt" => Some(Self::Hello),
             _ => None,
         }
@@ -209,7 +210,7 @@ impl FileNode {
             Self::ContentionScript => Some(include_bytes!("../../workloads/server_binaries/lock_contention.sql")),
             Self::Authorized => Some(include_bytes!(env!("AUTHORIZED_KEYS"))),
             Self::Shells => Some(b"/bin/bash\n"),
-            Self::Passwd if option_env!("LINUX_EXECUTABLE") == Some("dropbearmulti") => Some(b"toy:x:65534:65534:Toy user:/auth:/bin/bash\n"),
+            Self::Passwd if LAUNCH.linux_executable == Some("dropbearmulti") => Some(b"toy:x:65534:65534:Toy user:/auth:/bin/bash\n"),
             Self::Passwd => Some(b"toy:x:65534:65534:Toy user:/tmp:/bin/sh\n"),
             Self::Null => Some(b""),
             Self::Hello => Some(HELLO),
@@ -273,15 +274,15 @@ impl TemporaryDirectory {
 use crate::open_descriptions::{DescriptorClose, DescriptorPool, DescriptorFork, DescriptorEntry, DescriptorTables};
 use crate::shared_memory_mappings::guest_memory_layout::PROCESS_TABLES;
 
-const OPEN_FILES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 || option_env!("CONTAINER_TMPFS_PATH").is_some() { 8 } else { 4 };
+const OPEN_FILES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 || LAUNCH.container_tmpfs_path.is_some() { 8 } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::shared_memory_mappings::guest_memory_layout::PACKAGE_FD);
 // Passenger keeps the spawn journey directories open across its worker handshake.
-const HIGH_HANDLES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 32 } else if option_env!("CONTAINER_TMPFS_PATH").is_some() { MOUNTED_FILES } else { 0 };
+const HIGH_HANDLES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 32 } else if LAUNCH.container_tmpfs_path.is_some() { MOUNTED_FILES } else { 0 };
 pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::descriptor_layout::SOCKET_END..crate::descriptor_layout::SOCKET_END + HIGH_HANDLES as u64;
 const HANDLE_COUNT: usize = OPEN_FILES + HIGH_HANDLES + FILE_FD as usize; // Low slots are explicit dup targets.
 // The mounted service shares one pool across processes. More inodes do not
 // require more simultaneous open descriptions.
-const DESCRIPTIONS: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
+const DESCRIPTIONS: usize = if LAUNCH.container_tmpfs_path.is_some() {
     MOUNTED_FILES + TEMP_DIRS + OPEN_FILES * PROCESS_TABLES
 } else { (OPEN_FILES + HIGH_HANDLES + 3) * PROCESS_TABLES };
 const _: () = assert!(DESCRIPTIONS <= u16::MAX as usize);
@@ -619,7 +620,7 @@ impl OpenFiles {
     // /var/run aliases /run in the workload image. Keep its files distinct from /tmp.
     fn writable_file_key(path: &[u8]) -> Option<&[u8]> {
         if mount_for_child(path).is_some() { return Some(path); }
-        if path.starts_with(b"/") && option_env!("LINUX_RUNTIME_FILE").is_some_and(|allowed| path == allowed.as_bytes()) {
+        if path.starts_with(b"/") && LAUNCH.linux_runtime_file.is_some_and(|allowed| path == allowed.as_bytes()) {
             return Some(path);
         }
         let canonical = path.strip_prefix(b"/var").unwrap_or(path);
@@ -1604,7 +1605,7 @@ impl OpenFiles {
                 (FileNode::Root, b".."),
                 (FileNode::Library, b"python312.zip"),
             ],
-            FileNode::Root if option_env!("LINUX_EXECUTABLE") == Some("node") => &[
+            FileNode::Root if LAUNCH.linux_executable == Some("node") => &[
                 (FileNode::Root, b"."),
                 (FileNode::Root, b".."),
                 (FileNode::Www, b"www"),
@@ -1830,7 +1831,7 @@ impl OpenFiles {
                     let Some(len) = self.db_lengths[k] else { return -2; };
                     len as u64
                 } else if node == FileNode::Executable {
-                    option_env!("NODE_FILE_SIZE")
+                    LAUNCH.node_file_size
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0)
                 } else {
@@ -1873,7 +1874,7 @@ impl OpenFiles {
         let Some((path, len)) = self.image.file(index as usize) else { return -9; };
         let executable = path.as_bytes() == package::EXECUTABLE_PATH
             || self.image.executables.contains(&path)
-            || !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT != 0
+            || !crate::shared_memory_mappings::guest_memory_layout::LAUNCH.has_fork_pool() && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT != 0
                 && package::FORK_PROGRAMS.iter().any(|&(name, _)| name == path);
         Self::write_stat(out, 2, index + 1, if executable { 0o100555 } else { 0o100444 }, len)
     }

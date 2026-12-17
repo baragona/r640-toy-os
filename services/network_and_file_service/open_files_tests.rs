@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Host unit tests for open_files.rs: open, stat, directories, tmpfs, rename and descriptor behavior.
 #![forbid(unsafe_code)]
+use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 use super::*;
 use crate::file_storage::PackedIndex;
 
@@ -34,7 +35,7 @@ fn packaged_stat_preserves_the_linux_record_layout() {
         expected[16..24].copy_from_slice(&1u64.to_le_bytes());
         let mode = if name == package::EXECUTABLE_PATH
             || package::EXECUTABLES.iter().any(|path| path.as_bytes() == name)
-            || !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT != 0 && package::FORK_PROGRAMS.iter()
+            || !crate::shared_memory_mappings::guest_memory_layout::LAUNCH.has_fork_pool() && crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT != 0 && package::FORK_PROGRAMS.iter()
             .any(|&(path, _)| path.as_bytes() == name) { 0o100555u32 } else { 0o100444 };
         assert_eq!(files.access(u64::from(AT_FDCWD), name, 5), if mode == 0o100555 { 0 } else { -13 });
         assert_eq!(files.access(u64::from(AT_FDCWD), name, 2), 0);
@@ -428,7 +429,7 @@ fn urandom_reads_partial_words_and_reports_character_device() {
 fn concurrent_fork_vm_spawn_files_remain_readable_after_close() {
     if crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT == 0 { return; }
     let mut files = OpenFiles::new();
-    let (fork_vms, steps) = if crate::shared_memory_mappings::guest_memory_layout::PEER_FORK { (1, 16) } else { (2, 64) };
+    let (fork_vms, steps) = if crate::shared_memory_mappings::guest_memory_layout::LAUNCH.has_fork_pool() { (1, 16) } else { (2, 64) };
     for fork_vm in 0..fork_vms {
         for step in 0..steps {
             let path = format!("/tmp/worker-{fork_vm}-arg-{step}");
@@ -647,7 +648,7 @@ fn mounted_cache_directories_are_bounded_and_reusable() {
     let mut files = OpenFiles::new();
     let events = NoSocketPaths;
     // The mount point itself occupies the first directory slot.
-    let limit = option_env!("CONTAINER_TMPFS_DIRS").filter(|s| !s.is_empty())
+    let limit = LAUNCH.container_tmpfs_dirs.filter(|s| !s.is_empty())
         .map_or(MOUNTED_FILES / 2, |s| s.parse::<usize>().unwrap());
     for index in 1..limit {
         assert_eq!(files.mkdir(format!("/tmp/{index:02x}").as_bytes(), 0o700), 0);
@@ -764,7 +765,7 @@ fn empty_packaged_directory_lists_only_dot_entries() {
 
 #[test]
 fn mounted_peer_child_can_use_spare_handles_for_regular_files() {
-    if !crate::shared_memory_mappings::guest_memory_layout::PEER_FORK || extra_mount().is_none() { return; }
+    if !crate::shared_memory_mappings::guest_memory_layout::LAUNCH.has_fork_pool() || extra_mount().is_none() { return; }
     let mut files = OpenFiles::new();
     files.select_process(crate::shared_memory_mappings::guest_memory_layout::fork_vm_table(0)).unwrap();
     for i in 0..=OPEN_FILES {
@@ -972,7 +973,7 @@ fn mounted_tree_uses_configured_path_and_inode_budgets() {
     if extra_mount().is_none() { return; }
     let mut files = OpenFiles::new();
     let cwd = u64::from(AT_FDCWD);
-    let limit = option_env!("CONTAINER_TMPFS_PATH_BYTES").filter(|s| !s.is_empty())
+    let limit = LAUNCH.container_tmpfs_path_bytes.filter(|s| !s.is_empty())
         .map_or(112, |s| s.parse::<usize>().unwrap());
     let mut parent = b"/tmp/".to_vec();
     parent.resize(limit - 8, b'd');

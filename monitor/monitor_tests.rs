@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Host test harness: builds the monitor modules for `rustc --test` with test RAM backing and a packaged HTTP server workload.
 // Share large OCI executables across all host tests.
+use crate::guest_memory_layout::LAUNCH;
 use crate::guest_memory_layout::ProcessGrants;
 use guest_memory::GuestVirt;
 static TEST_PROGRAM: &[u8] = include_bytes!(env!("LINUX_HTTPD"));
@@ -202,7 +203,7 @@ fn service_initial_stack_has_private_writable_pages_and_a_guard() {
         assert_eq!(ept.permissions(high - PAGE), 0);
         assert_eq!(ept.permissions(ENTRY - PAGE), 0);
         for page in (high..sp).step_by(PAGE) { assert_eq!(ept.permissions(page), 3); }
-        if provisioned_storage(option_env!("WORKLOAD_TMPFS_MIB")).is_none() {
+        if provisioned_storage(LAUNCH.workload_tmpfs_mib).is_none() {
             assert_eq!(ept.permissions(sp + 8), 0);
             assert!(!RAM.write(sp + 8, &[1]));
         }
@@ -485,8 +486,8 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert!(!RAM[i].user_range(usize::MAX, 2, false));
             assert!(!RAM[i].user_range(STACK_TOP - 1, 2, true));
             assert!(RAM[i].user_range(STACK_TOP - 32, 32, true));
-            if option_env!("LINUX_EXECUTABLE") == Some("python")
-                && option_env!("LINUX_MODE") == Some("arithmetic")
+            if LAUNCH.linux_executable == Some("python")
+                && LAUNCH.linux_mode == Some("arithmetic")
             {
                 let sp = RAM[i].start(role).1 as usize;
             let low_table = std::array::from_fn(|n| entry(guest_memory::guest_page_tables::FIRST_USER_TABLE + n * 8));
@@ -641,7 +642,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         }
         assert_eq!(dma != 0, role == guest_memory_layout::ComponentKind::NicDriver);
         let (base, bytes) = if role == guest_memory_layout::ComponentKind::Service {
-            if let Some(region) = provisioned_storage(option_env!("WORKLOAD_TMPFS_MIB")) {
+            if let Some(region) = provisioned_storage(LAUNCH.workload_tmpfs_mib) {
                 assert_eq!(ept.permissions(guest_memory_layout::TEMP_BLOCK_BASE), 0);
                 region
             } else {
@@ -1281,7 +1282,7 @@ fn peer_service_writable_segments_have_private_backing() {
     check_private_service_grants(&tables);
     if guest_memory_layout::FORK_VM_COUNT == 0 {
         let probe = STACK_TOP - 224 * 1024;
-        for (table, mount) in tables.iter().zip([option_env!("WORKLOAD_TMPFS_PATH"), option_env!("PEER_TMPFS_PATH")]) {
+        for (table, mount) in tables.iter().zip([LAUNCH.workload_tmpfs_path, LAUNCH.peer_tmpfs_path]) {
             assert_eq!(table.permissions(probe), if mount.is_some_and(|p| !p.is_empty()) { 3 } else { 0 });
         }
     }
@@ -1322,7 +1323,7 @@ fn peer_service_writable_segments_have_private_backing() {
     assert_eq!(registers[0], 3);
     let temp = guest_memory_layout::TEMP_BLOCK_BASE;
     let mut starts = [temp; 2];
-    for (i, quota) in [option_env!("WORKLOAD_TMPFS_MIB"), option_env!("PEER_TMPFS_MIB")].into_iter().enumerate() {
+    for (i, quota) in [LAUNCH.workload_tmpfs_mib, LAUNCH.peer_tmpfs_mib].into_iter().enumerate() {
         if let Some((base, len)) = provisioned_storage(quota) {
             starts[i] = base;
             assert_eq!(tables[i].permissions(temp), 0);
@@ -1464,7 +1465,7 @@ fn both_image_executables_load_their_own_interpreter() {
         assert_eq!(value, *expected);
     }
     assert_ne!(MAIN.physical(guest_memory::BOOT_INFO), PEER.physical(guest_memory::BOOT_INFO));
-    if guest_memory_layout::CONTAINER_PROCESS {
+    if guest_memory_layout::LAUNCH.container {
         let address = PEER.map_anonymous(guest_memory::PAGE, 3).unwrap();
         assert!(PEER.write(address, b"old process"));
         let replacement = peer::FILES.iter().find(|(path, _)| *path == "/usr/bin/bash")
@@ -1586,7 +1587,7 @@ fn passenger_core_has_a_guarded_trap_stack_for_each_admitted_thread() {
 
 #[test]
 fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
-    if !guest_memory_layout::PEER_FORK && !guest_memory_layout::FORK_GROUP_ENABLED { return; }
+    if !guest_memory_layout::LAUNCH.has_fork_pool() && !guest_memory_layout::FORK_GROUP_ENABLED { return; }
     static SOURCE_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static CHILD_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     #[cfg(peer_image_test)]
@@ -1744,7 +1745,7 @@ fn fixed_fork_vm_elf_uses_private_pages_across_the_shared_mapping_window() {
     if guest_memory_layout::FORK_VM_COUNT == 0 { return; }
     static HIGH: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     const fn fork_vm(high: &'static guest_memory::LinuxPages) -> GuestRam {
-        if guest_memory_layout::PEER_FORK {
+        if guest_memory_layout::LAUNCH.has_fork_pool() {
             GuestRam::with_test_bank(high, guest_memory::workload::FILES, &guest_memory::PEER_ENDPOINTS)
         } else { GuestRam::with_linux_pages(high) }
     }
@@ -1902,7 +1903,7 @@ fn check_private_service_grants(service_tables: &[ExtendedPageTable; 2]) {
                 assert_eq!(ept.permissions(end - 1), 3);
             }
         } else if guest_memory_layout::LOOPBACK_SERVICE {
-            if let Some(mib) = option_env!("LOOPBACK_TMPFS_MIB").filter(|v| !v.is_empty()) {
+            if let Some(mib) = LAUNCH.loopback_tmpfs_mib.filter(|v| !v.is_empty()) {
                 let end = (4 << 20) + guest_memory_layout::SERVICE_STACK_BYTES + mib.parse::<usize>().unwrap() * 256 * 4112;
                 assert_eq!(ept.permissions(end - 1), 3);
                 assert_eq!(ept.permissions(end), 0);
@@ -2055,7 +2056,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     assert_eq!(ept.permissions(ro), 1);
     assert!(!CLIENT.user_range(ro, 4, true));
     CLIENT.change_anonymous(ro, PAGE, Some(0)).unwrap();
-    if guest_memory_layout::PEER_FORK {
+    if guest_memory_layout::LAUNCH.has_fork_pool() {
         static CHILD_HIGH: LinuxPages = LinuxPages::new();
         static CHILD_RAM: GuestRam = GuestRam::with_test_bank(&CHILD_HIGH, peer::FILES, &RPC_ENDPOINTS);
         let mut fork_ept = ExtendedPageTable::new();

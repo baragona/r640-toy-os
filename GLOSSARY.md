@@ -33,6 +33,7 @@ IA32_KERNEL_GS_BASE retain their vendor spelling in documentation.
 | memory_bank | Independently allocated group of memory pages or page tables | =bank =bankreservation =bank_base =bank_fork_vms |
 | image | Packaged executable content and its launch metadata | |
 | peer | The other endpoint of a grant, including a stream connection | |
+| second | Time unit or position in an ordered tuple such as syscall arguments. Name launch participants by their grants or function, never by launch order | |
 | rpc_endpoint_table | Per-domain RPC pages and their routing and timing state | |
 | region | Mapped range of pages | |
 | grant | Revocable right to a region or device | |

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Sockets: Linux socket calls served by the network and file service, over TCP for external peers and memory streams
 // for local ones. Also dispatches each process's file, pipe and epoll requests.
+use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 #[cfg(test)]
 #[path = "../../ipc/service_request_encoding.rs"]
 mod service_request_encoding;
@@ -29,8 +30,8 @@ const fn port(value: Option<&str>, default: u16) -> u16 {
         _ => default,
     }
 }
-pub(super) const LISTEN_PORT: u16 = port(option_env!("LINUX_LISTEN_PORT"), 8080);
-pub(super) const STREAM_PEER_PORT: u16 = port(option_env!("STREAM_PEER_PORT"), LISTEN_PORT);
+pub(super) const LISTEN_PORT: u16 = port(LAUNCH.linux_listen_port, 8080);
+pub(super) const STREAM_PEER_PORT: u16 = port(LAUNCH.stream_peer_port, LISTEN_PORT);
 const TLS_CLIENT: bool = matches!(env!("LINUX_MODE").as_bytes(), b"tls-client" | b"tls-client-wrong");
 const TLS_REQUEST: &[u8] = b"GET /transfer.bin HTTP/1.0\r\n\r\n";
 // The single service vCPU appends to this diagnostic buffer. Keep it off
@@ -127,7 +128,7 @@ enum StreamGrant { First, Second, LoopbackOperation }
 use crate::descriptor_layout::{SEPARATE_LISTENER, INDEPENDENT_DIALS};
 const INBOUND: StreamGrant = if SEPARATE_LISTENER { StreamGrant::LoopbackOperation } else { StreamGrant::First };
 
-pub(super) const UPSTREAM_STREAM_PORT: u16 = port(option_env!("SECOND_STREAM_PORT"), STREAM_PEER_PORT);
+pub(super) const UPSTREAM_STREAM_PORT: u16 = port(LAUNCH.upstream_port, STREAM_PEER_PORT);
 
 impl StreamGrant {
     fn endpoint(self) -> Option<([u8; 4], u16)> {
@@ -683,7 +684,7 @@ impl<'a> SocketService<'a> {
     }
 
     fn sync_process_descriptors(&mut self) -> Option<()> {
-        if crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS {
+        if crate::shared_memory_mappings::guest_memory_layout::LAUNCH.container {
             let generation = SharedMappings::socket_endpoint(0).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
             if !crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED && generation != self.fork_generation {
                 self.close_on_exec(0)?;
@@ -698,7 +699,7 @@ impl<'a> SocketService<'a> {
             }
         }
         if !crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED {
-            if crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS {
+            if crate::shared_memory_mappings::guest_memory_layout::LAUNCH.container {
                 self.sync_subprocess_descriptors(0)?;
                 // After the first vfork/exec, the child can exec again without
                 // changing PID. Never copy the parent table on a replacement.
@@ -1112,7 +1113,7 @@ impl<'a> SocketService<'a> {
             IOCTL if b == FIOASYNC => self.events.set_async(fd, c != 0),
             IOCTL => -25,
             FCNTL if b == F_SETOWN => self.events.set_async_owner(fd, c, self.process_id(process)),
-            SOCKET if (crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED || crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS) && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
+            SOCKET if (crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED || crate::shared_memory_mappings::guest_memory_layout::LAUNCH.container) && fd == 1 && c == 0 && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1 =>
                 self.events.unix_socket(b & !1),
             BIND | CONNECT if self.events.private_port(fd).is_some() => -22,
             BIND | CONNECT if is_local => {
@@ -1948,7 +1949,7 @@ impl<'a> SocketService<'a> {
                     None => -2,
                 }
             }
-            OPENAT if guest_memory_layout::PEER_FORK && body.starts_with(b"/proc/") && body.ends_with(b"/cmdline") => {
+            OPENAT if guest_memory_layout::LAUNCH.has_fork_pool() && body.starts_with(b"/proc/") && body.ends_with(b"/cmdline") => {
                 let index = body.strip_prefix(b"/proc/").and_then(|p| p.strip_suffix(b"/cmdline"))
                     .and_then(|name| self.proc_table(process, name))
                     .and_then(|table| Self::exec_fork_vm(&self.fork_vm_generations, table).map(|_| self.process_id(table)))

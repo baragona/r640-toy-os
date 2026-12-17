@@ -3,6 +3,7 @@
 // Ethernet, ARP, IPv4 and UDP: the service's address configuration, checksums and replies to ARP, ICMP echo and UDP frames.
 
 // All packet processing is safe Rust. The driver supplies a completed Ethernet frame.
+use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 const fn ipv4(hex: &str) -> [u8; 4] {
     let bytes = hex.as_bytes();
     assert!(bytes.len() == 10 && bytes[0] == b'0' && bytes[1] == b'x');
@@ -22,14 +23,14 @@ const fn ipv4(hex: &str) -> [u8; 4] {
 }
 pub(crate) const ADDRESS: [u8; 4] = ipv4(env!("TOY_IPV4"));
 pub(crate) const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
-pub(crate) const SHARED_LOOPBACK: bool = matches!(option_env!("SHARED_LOOPBACK"), Some(v) if matches!(v.as_bytes(), b"1"));
-pub(crate) const LOOPBACK_CLIENT: bool = SHARED_LOOPBACK && matches!(option_env!("LOOPBACK_CLIENT"), Some(v) if matches!(v.as_bytes(), b"1"));
+pub(crate) const SHARED_LOOPBACK: bool = LAUNCH.shared_loopback;
+pub(crate) const LOOPBACK_CLIENT: bool = SHARED_LOOPBACK && LAUNCH.loopback_client;
 pub(crate) const LOOPBACK_SERVER: bool = SHARED_LOOPBACK && !LOOPBACK_CLIENT;
-pub(crate) const STREAM_PEER: Option<[u8; 4]> = match (option_env!("PRIVATE_STREAM"), option_env!("STREAM_PEER_IPV4")) {
+pub(crate) const STREAM_PEER: Option<[u8; 4]> = match (LAUNCH.private_stream, LAUNCH.stream_peer_ipv4) {
     (Some(mode), Some(ip)) if matches!(mode.as_bytes(), b"1") => Some(if LOOPBACK_CLIENT { LOOPBACK } else { ipv4(ip) }),
     _ => None,
 };
-pub(crate) const UPSTREAM_STREAM_PEER: Option<[u8; 4]> = match (STREAM_PEER, option_env!("SECOND_STREAM_IPV4")) {
+pub(crate) const UPSTREAM_STREAM_PEER: Option<[u8; 4]> = match (STREAM_PEER, LAUNCH.upstream_ipv4) {
     (Some(_), Some(ip)) if !crate::shared_memory_mappings::guest_memory_layout::PAIR_COPY && !ip.is_empty() => Some(ipv4(ip)),
     _ => None,
 };

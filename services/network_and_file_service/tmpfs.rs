@@ -6,23 +6,24 @@
 // named files and four anonymous ones before most application tables existed.
 // A small writable directory can use a smaller metadata budget without
 // changing the byte quota or reserving database-sized tables on the stack.
-pub(crate) const MOUNTED_FILES: usize = crate::shared_memory_mappings::guest_memory_layout::tmpfs_file_count(option_env!("CONTAINER_TMPFS_SLOTS"));
-const IMAGE_TEMP_FILES: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
+use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
+pub(crate) const MOUNTED_FILES: usize = crate::shared_memory_mappings::guest_memory_layout::tmpfs_file_count(LAUNCH.container_tmpfs_files);
+const IMAGE_TEMP_FILES: usize = if LAUNCH.container_tmpfs_path.is_some() {
     if crate::shared_memory_mappings::guest_memory_layout::LARGE_SERVICE_STACK { 2 * MOUNTED_FILES } else { MOUNTED_FILES }
 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 {
     // Two overlapping Passenger worker handshakes, each with 72 temporary files.
     144
-} else if crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED || crate::shared_memory_mappings::guest_memory_layout::CONTAINER_PROCESS { 24 }
+} else if crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED || crate::shared_memory_mappings::guest_memory_layout::LAUNCH.container { 24 }
 else { 0 };
 // File-operation tests need temporary files even for a read-only guest.
 // Keep the image quotas unchanged for ELF layout and mapping checks.
 pub(crate) const TEMP_FILES: usize = if cfg!(test) && IMAGE_TEMP_FILES == 0 { 24 } else { IMAGE_TEMP_FILES };
 // The builder passes a mount only to its owning service.
 pub(crate) fn extra_mount() -> Option<&'static [u8]> {
-    option_env!("CONTAINER_TMPFS_PATH").map(str::as_bytes).filter(|p| !p.is_empty())
+    LAUNCH.container_tmpfs_path.map(str::as_bytes).filter(|p| !p.is_empty())
 }
 pub(crate) fn runtime_directory() -> Option<&'static [u8]> {
-    option_env!("CONTAINER_RUNTIME_DIR").map(str::as_bytes).filter(|path| !path.is_empty())
+    LAUNCH.container_runtime_dir.map(str::as_bytes).filter(|path| !path.is_empty())
 }
 pub(crate) fn directory_key(mut path: &[u8]) -> &[u8] {
     while path.len() > 1 && path.ends_with(b"/") { path = &path[..path.len() - 1]; }
@@ -33,8 +34,8 @@ pub(crate) fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
         .find(|root| path.strip_prefix(*root).is_some_and(|tail| tail.starts_with(b"/")))
 }
 // A mounted tree can shard its files across many small cache directories.
-pub(crate) const TEMP_DIRS: usize = if option_env!("CONTAINER_TMPFS_PATH").is_some() {
-    let file_count = crate::shared_memory_mappings::guest_memory_layout::budget(option_env!("CONTAINER_TMPFS_DIRS"), MOUNTED_FILES / 2, 512);
+pub(crate) const TEMP_DIRS: usize = if LAUNCH.container_tmpfs_path.is_some() {
+    let file_count = crate::shared_memory_mappings::guest_memory_layout::budget(LAUNCH.container_tmpfs_dirs, MOUNTED_FILES / 2, 512);
     assert!(file_count >= 16);
     file_count
 } else if TEMP_FILES == 0 { 4 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 40 } else { 16 };

@@ -9,13 +9,14 @@
 //! large tmpfs. The service tracks open files and pending replies, while the
 //! monitor counts live aliases (including inherited ones) on the control pages.
 //! A page is reusable only after all three kinds of references have gone.
+use crate::guest_memory_layout::LAUNCH;
 use super::{GuestPhys, GuestVirt, AtomicU8, EptLeaf, GuestPage, EptLeafTable, OwnedPage, GuestRam, PAGE, STACK_TOP};
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 use super::super::guest_memory_layout;
 use core::sync::atomic::{AtomicBool, AtomicU16};
 
-pub(super) const ENABLED: bool = guest_memory_layout::FORK_GROUP_ENABLED || guest_memory_layout::PEER_FORK || guest_memory_layout::FILE_PAGES != 0;
+pub(super) const ENABLED: bool = guest_memory_layout::FORK_GROUP_ENABLED || guest_memory_layout::LAUNCH.has_fork_pool() || guest_memory_layout::FILE_PAGES != 0;
 const FRAME_COUNT: usize = guest_memory_layout::SHARED_PAGES;
 const PAGES_PER_TABLE: usize = STACK_TOP / PAGE;
 pub(super) const TABLES: usize = FRAME_COUNT.div_ceil(PAGES_PER_TABLE);
@@ -28,7 +29,7 @@ const fn anonymous_frames(pages_per_table: usize, banks: usize, budget: Option<&
     frames
 }
 const FRAMES: usize = if ENABLED {
-    anonymous_frames(FRAME_COUNT, super::MEMORY_BANKS, option_env!("SHARED_ANON_FRAMES"))
+    anonymous_frames(FRAME_COUNT, super::MEMORY_BANKS, LAUNCH.shared_anon_frames)
 } else { 0 };
 
 #[test]

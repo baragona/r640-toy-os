@@ -155,6 +155,13 @@ class WorkspaceLayers(unittest.TestCase):
                 self.assertEqual(sorted(paths), shared.get(name), name)
         self.assertEqual(terms - used, set(), "unused glossary terms")
 
+    def test_launch_inputs_have_one_owner(self):
+        owner = self.root / "abi" / "launch_config.rs"
+        for path in self.root.rglob("*.rs"):
+            if path == owner or {"target", "out"} & set(path.relative_to(self.root).parts):
+                continue
+            self.assertNotRegex(self.rust_code(path.read_text()), r"\boption_env\s*!", str(path))
+
     def test_rust_source_whitespace(self):
         for path in self.root.rglob("*.rs"):
             if {"target", "out"} & set(path.relative_to(self.root).parts):

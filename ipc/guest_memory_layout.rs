@@ -39,7 +39,7 @@ const PACKAGE_HANDLES: usize = PACKAGE_HANDLE_COUNT + 1;
 // Fork copies handles and shares descriptions. Spread both across the
 // service's existing reply pages. No extra mappings or writers are needed.
 const TABLES_PER_PAGE: usize = PROCESS_TABLES.div_ceil(SOCKET_ENDPOINTS);
-const PACKAGE_DESCRIPTIONS: usize = budget(option_env!("PACKAGE_DESCRIPTIONS"),
+const PACKAGE_DESCRIPTIONS: usize = budget(LAUNCH.package_descriptions,
     PACKAGE_HANDLE_COUNT * PROCESS_TABLES, PACKAGE_HANDLE_COUNT * PROCESS_TABLES);
 const DESCRIPTIONS_PER_PAGE: usize = PACKAGE_DESCRIPTIONS.div_ceil(SOCKET_ENDPOINTS);
 const _: () = assert!(PACKAGE_DESCRIPTIONS >= PACKAGE_HANDLE_COUNT);
@@ -99,11 +99,11 @@ use process_state::PublishedValue;
 // Allow up to 64 MiB per window. The RpcPage layout below and the monitor's
 // frame index checks still constrain which budgets can be combined.
 const MAX_SHARED_PAGES: usize = (64 << 20) / 4096;
-pub const SHARED_PAGES: usize = budget(option_env!("SHARED_MEMORY_PAGES"), 8, MAX_SHARED_PAGES);
+pub const SHARED_PAGES: usize = budget(LAUNCH.shared_memory_pages, 8, MAX_SHARED_PAGES);
 // A service can back different windows in multiple processes. Its aggregate
 // file pool is bounded by the frame index and control-page space, independently
 // of how many pages one process can map at once.
-pub const FILE_PAGES: usize = budget(option_env!("SHARED_FILE_PAGES"), 0, u16::MAX as usize);
+pub const FILE_PAGES: usize = budget(LAUNCH.shared_file_pages, 0, u16::MAX as usize);
 // Internal MAP_TMPFS mode, distinct from shared permission bits.
 pub const PRIVATE_SNAPSHOT: u64 = 1 << 32;
 const PATH_BYTES: usize = 256;
@@ -293,7 +293,7 @@ fn reply_binding_rejects_another_process_endpoint_index_in_the_same_bank() {
 
 #[test]
 fn leased_peer_endpoint_bank_exclude_all_process_leaders() {
-    if !PEER_FORK { return; }
+    if !LAUNCH.has_fork_pool() { return; }
     assert!(THREAD_POOL_ENDPOINTS.iter().copied().eq(1..=THREAD_POOL_LIMIT));
     for leader in core::iter::once(0).chain((0..MAX_FORK_VMS_PER_BANK).map(fork_vm_endpoint_index)) {
         assert!(!THREAD_POOL_ENDPOINTS.contains(&leader));
@@ -306,7 +306,7 @@ fn leased_peer_endpoint_bank_exclude_all_process_leaders() {
 
 #[test]
 fn application_threads_never_receive_exec_replies() {
-    if !CONTAINER_PROCESS { return; }
+    if !LAUNCH.container { return; }
     let roles = [ComponentKind::Process(ProcessGrants::APPLICATION), ComponentKind::Process(ProcessGrants::EXEC_GROUP)];
     let mut used = [false; APPLICATION_ENDPOINTS];
     used[exec_thread_endpoint_index(0)] = true;

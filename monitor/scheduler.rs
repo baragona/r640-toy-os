@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Core scheduler and VM-exit loop: launches VMs, runs vCPUs on each core,
 // dispatches exits (syscalls, hypercalls, faults), and handles fork/exec/exit.
+use crate::guest_memory_layout::LAUNCH;
 use crate::guest_memory_layout::ProcessGrants;
 use super::{
     capabilities::{self, MemoryBankReservation, ContainerId, ContainerMembership, CapabilityRight, CapabilityTable, EndpointIndex, VmId},
@@ -60,7 +61,7 @@ static MANAGER_EXEC_STATUS: AtomicU32 = AtomicU32::new(u32::MAX);
 static FORK_GROUP: ForkGroupLifecycle = ForkGroupLifecycle::new();
 static FORK_GROUP_EXEC_PID: AtomicU32 = AtomicU32::new(0);
 const RESTART_ON_TEMPFAIL: bool =
-    matches!(option_env!("LINUX_RESTART_ON_TEMPFAIL"), Some(v) if matches!(v.as_bytes(), b"1"));
+    LAUNCH.linux_restart_on_tempfail;
 const _: () = assert!(!RESTART_ON_TEMPFAIL || FORK_GROUP_ENABLED);
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
 const SSH: bool = matches!(env!("LINUX_EXECUTABLE").as_bytes(), b"dropbearmulti");
@@ -135,9 +136,9 @@ const VCPUS: usize = FORK_VM_QUEUE_BASE
     + EXTRA_VMS
     + guest_memory_layout::FORK_VM_COUNT * guest_memory_layout::FORK_VM_VCPU_COUNT;
 const PROFILE: bool =
-    matches!(option_env!("SYSCALL_EXITS"), Some(s) if matches!(s.as_bytes(), b"1"));
+    LAUNCH.syscall_exits;
 const _: () = assert!(
-    !PROFILE || matches!(option_env!("MONITOR_SERIAL"), Some(s) if matches!(s.as_bytes(), b"1"))
+    !PROFILE || LAUNCH.monitor_serial
 );
 static EXIT_PAGES: [syscall_exit_profile::ExitProfilePage; VCPUS * PROFILE as usize] =
     [const { syscall_exit_profile::ExitProfilePage::new() }; VCPUS * PROFILE as usize];
@@ -293,7 +294,7 @@ static RAM: [GuestRam; VM_COUNT] = {
         guests[2] = GuestRam::with_rpc_endpoints(peer_image::FILES, &guest_memory::PEER_ENDPOINTS);
         guests[3] = GuestRam::with_rpc_endpoints(&[], &guest_memory::PEER_ENDPOINTS);
     }
-    if guest_memory_layout::PEER_FORK {
+    if guest_memory_layout::LAUNCH.has_fork_pool() {
         let mut vm = ORIGINAL_VMS;
         while vm < UPSTREAM_PROCESS {
             let fork_vm = vm - ORIGINAL_VMS;
@@ -333,7 +334,7 @@ pub(crate) fn reserve_guest_memory(
 const BELL_BANKS: usize = (VCPUS + 1).div_ceil(run_queue::DOORBELLS_PER_WORD);
 static BELLS: VcpuDoorbells<BELL_BANKS> = VcpuDoorbells::new();
 const CHECK_TABLES: bool =
-    matches!(option_env!("CHECK_GUEST_TABLES"), Some(v) if matches!(v.as_bytes(), b"1"));
+    LAUNCH.check_guest_tables;
 const _: () = assert!(!CHECK_TABLES || DIAGNOSTIC);
 static EPTS: [MonitorLock<ExtendedPageTable>; VM_COUNT] = [const { MonitorLock::new(ExtendedPageTable::new()) }; VM_COUNT];
 fn fork_vm_report(fork_vm: usize) -> usize {
@@ -541,7 +542,7 @@ fn publish_fork_vm_termination(fork_vm: usize, status: thread_group::ProcessTerm
             .fork_generation
             .swap(0, Ordering::AcqRel)
             & !guest_memory_layout::EXEC_GENERATION;
-        if guest_memory_layout::PEER_FORK {
+        if guest_memory_layout::LAUNCH.has_fork_pool() {
             RAM[ORIGINAL_VMS + fork_vm]
                 .rpc_endpoints()
                 .fork_vm_commands
@@ -792,7 +793,7 @@ fn run_core(
                     .is_some()
                 {
                     turn.yield_now();
-                } else if option_env!("MONITOR_SERIAL") == Some("1") {
+                } else if LAUNCH.monitor_serial {
                     serial_progress_log::record(
                         b"manager-stopped",
                         MANAGER_BANK,
@@ -859,7 +860,7 @@ fn affinity(id: usize) -> usize {
 // that claim can move to another physical core.
 static EXEC_PTHREADS: [MonitorLock<vmx::VirtualCpu>; guest_memory_layout::EXEC_THREADS - 1] =
     [const { MonitorLock::new(vmx::VirtualCpu::new()) }; guest_memory_layout::EXEC_THREADS - 1];
-const DEDICATED_PEER_HELPERS: usize = if guest_memory_layout::PEER_FORK {
+const DEDICATED_PEER_HELPERS: usize = if guest_memory_layout::LAUNCH.has_fork_pool() {
     0
 } else {
     guest_memory_layout::PEER_THREAD_CAPACITY.saturating_sub(1)
@@ -1047,7 +1048,7 @@ fn run_partition(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, pa
             } else if COMPONENTS[vm_index(id)].fork_vm_index().is_some_and(is_application_fork_vm) {
                 let (index, tid) = group.pooled_helper(thread_index)?;
                 Some((thread_index, APPLICATION_PTHREADS.get(index)?, Some(tid), threads))
-            } else if COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessGrants::SHARED_POOL) && !guest_memory_layout::PEER_FORK {
+            } else if COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessGrants::SHARED_POOL) && !guest_memory_layout::LAUNCH.has_fork_pool() {
                 Some((thread_index, PEER_PTHREADS.get(thread_index - 1)?, None, threads))
             } else if POOL_SIZE != 0 {
                 let (index, tid) = group.pooled_helper(thread_index)?;
@@ -1230,7 +1231,7 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
         }
         EXEC_LEASE.finish(clean_exit);
         if owner == ForkState::ExecutingManagedProcess {
-            if guest_memory_layout::CONTAINER_PROCESS {
+            if guest_memory_layout::LAUNCH.container {
                 let endpoint = guest_memory_layout::exec_thread_endpoint_index(0);
                 RAM[0]
                     .rpc_endpoints()
@@ -1954,7 +1955,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
         } else {
             IMAGES[LINUX_ID]
         }
-    } else if guest_memory_layout::PEER_FORK && role.fork_vm_index().is_some() {
+    } else if guest_memory_layout::LAUNCH.has_fork_pool() && role.fork_vm_index().is_some() {
         let fork_vm = i.checked_sub(ORIGINAL_VMS)?;
         let image = process_image(guest_memory_layout::fork_vm_bank(fork_vm));
         let (programs, initial, leader) = (image.programs, image.launch?.1, &image.executable);
@@ -2284,7 +2285,7 @@ fn record_vm_exit(id: usize, core: usize, reason: u64) -> Option<()> {
     if PROFILE && reason == CONTROL_REGISTER_EXIT {
         EXIT_PAGES[id].control_register(vmx::read(vmcs_fields::EXIT_QUALIFICATION)?);
     }
-    if option_env!("MONITOR_SERIAL") == Some("1") && role == ComponentKind::Process(ProcessGrants::SHARED_POOL) {
+    if LAUNCH.monitor_serial && role == ComponentKind::Process(ProcessGrants::SHARED_POOL) {
         static EXITS: AtomicU64 = AtomicU64::new(0);
         let sample = EXITS.fetch_add(1, Ordering::Relaxed) + 1;
         if sample <= 4 || sample.is_power_of_two() {
@@ -2821,7 +2822,7 @@ fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: us
             }
         }
     }
-    if reason == 48 && option_env!("MONITOR_SERIAL") == Some("1") {
+    if reason == 48 && LAUNCH.monitor_serial {
         serial_progress_log::record(
             b"fault-page",
             vm_index(id),
@@ -2884,7 +2885,7 @@ fn handle_image_call(
     let image_exec = match role {
         // A manager-launched health check retains its fixed command.
         ComponentKind::Process(ProcessGrants::EXEC_GROUP)
-            if guest_memory_layout::CONTAINER_PROCESS
+            if guest_memory_layout::LAUNCH.container
                 && !FORK_GROUP_ENABLED
                 && guest_memory_layout::EXEC_THREADS == 1
                 && !guest_memory_layout::EXEC_AFTER_LISTEN
@@ -2900,7 +2901,7 @@ fn handle_image_call(
             let image = image?;
             Some((&image.executable, &image.exec_pid, 0))
         }
-        ComponentKind::Process(ProcessGrants { fork_vm: Some(fork_vm), .. }) if guest_memory_layout::PEER_FORK => Some((
+        ComponentKind::Process(ProcessGrants { fork_vm: Some(fork_vm), .. }) if guest_memory_layout::LAUNCH.has_fork_pool() => Some((
             &FORK_VMS[fork_vm].executable,
             &FORK_VMS[fork_vm].exec_pid,
             guest_memory_layout::fork_vm_endpoint_index(guest_memory_layout::local_fork_vm(fork_vm)),
@@ -3138,7 +3139,7 @@ fn handle_process_call(
     // A private worker snapshots only the caller's thread context.
     // Other threads stay in the parent during the exec handoff.
     let fork_vm_vfork = nr == 58
-        && guest_memory_layout::PEER_FORK
+        && guest_memory_layout::LAUNCH.has_fork_pool()
         && (matches!(role, ComponentKind::Process(ProcessGrants::EXEC_GROUP) | ComponentKind::Process(ProcessGrants { fork_vm: Some(_), .. }))
             || role == ComponentKind::Process(ProcessGrants::APPLICATION) && guest_memory_layout::APPLICATION_CHILDREN != 0)
         && !group.vfork_active();
@@ -3148,7 +3149,7 @@ fn handle_process_call(
     let clone_process = nr == 56 && matches!(arg, 17 | 0x0120_0011) && cpu.regs.gpr[4] == 0;
     if guest_memory_layout::FORK_VM_COUNT != 0
         && (nr == 57 || clone_process || fork_vm_vfork)
-        && (guest_memory_layout::PEER_FORK
+        && (guest_memory_layout::LAUNCH.has_fork_pool()
             && role.image_grant().is_some()
             || role == ComponentKind::Process(ProcessGrants::APPLICATION)
                 && (guest_memory_layout::APPLICATION_CHILDREN != 0
@@ -3411,7 +3412,7 @@ fn handle_syscall_exit(
     cpu.regs.gpr[10] = vmx::read(vmcs_fields::GUEST_RFLAGS)?;
     vmx::resume_syscall(next)?;
     let nr = cpu.regs.gpr[0];
-    if option_env!("MONITOR_SERIAL") == Some("1") && role == ComponentKind::Process(ProcessGrants::SHARED_POOL) {
+    if LAUNCH.monitor_serial && role == ComponentKind::Process(ProcessGrants::SHARED_POOL) {
         static CALLS: AtomicU64 = AtomicU64::new(0);
         let sample = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         if sample <= 64 || sample.is_power_of_two() {
@@ -3668,7 +3669,7 @@ fn handle_vfork_exec(
     let ram = &RAM[vm_index(id)];
     // An independently started primary has an idle exec VM. The
     // manager owns that slot in health-gated deployments.
-    let is_application_exec = guest_memory_layout::CONTAINER_PROCESS
+    let is_application_exec = guest_memory_layout::LAUNCH.container
         && !guest_memory_layout::EXEC_AFTER_LISTEN
         && role == ComponentKind::Process(ProcessGrants::APPLICATION)
         && thread_index == 0;

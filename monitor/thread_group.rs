@@ -103,7 +103,7 @@ static PROCESS_POOLS: [helper_thread_pool::ThreadPool; super::guest_memory_layou
 
 fn helper_pool(ram: &GuestRam, leader: usize) -> Option<&'static helper_thread_pool::ThreadPool> {
     use super::guest_memory_layout;
-    if guest_memory_layout::PEER_FORK {
+    if guest_memory_layout::LAUNCH.has_fork_pool() {
         if guest_memory_layout::APPLICATION_CHILDREN != 0 && leader >= guest_memory_layout::fork_vm_endpoint_index(0)
             && core::ptr::eq(ram.rpc_endpoints(), &super::guest_memory::APPLICATION_ENDPOINTS) {
             return Some(&APPLICATION_HELPERS);

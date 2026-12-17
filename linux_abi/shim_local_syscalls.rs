@@ -3,6 +3,10 @@
 // Syscalls the shim completes in-guest without a monitor exit (identity,
 // clocks, signal masks/actions, uname, ...) plus shim memory constants.
 
+#[cfg(test)]
+use crate::guest_memory_layout::LAUNCH;
+#[cfg(not(test))]
+use toy_abi::guest_layout::LAUNCH;
 #[derive(Default)]
 #[repr(C, align(16))]
 pub struct ThreadContext {
@@ -30,7 +34,7 @@ pub fn sender_info(number: u64, code: i32, pid: u32) -> [u8; SIGINFO_BYTES] {
 pub type SignalAction = [u8; 32];
 pub const SIGNAL_COUNT: usize = 64;
 // Supervisor-only guest address, privately backed for each Linux VM.
-pub const PROCESS_MEMORY_MIB: usize = match option_env!("LINUX_PREFORK_MIB") {
+pub const PROCESS_MEMORY_MIB: usize = match LAUNCH.process_memory_mib {
     None => 128,
     Some(value) => match usize::from_str_radix(value, 10) {
         // Smaller layouts have fixed shim offsets. The split layout
