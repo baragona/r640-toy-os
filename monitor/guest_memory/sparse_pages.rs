@@ -314,11 +314,10 @@ impl SparsePages {
     pub fn discard(&self, ram: &GuestRam, start: usize, end: usize) -> Result<(), i32> {
         let mut ranges = self.ranges;
         ranges.change(start, end - start, Some(0))?;
-        // V8 discards the entire reservation before its first write. Check
-        // resident pages first so a published page rejects the whole request
-        // before any staging data is cleared.
+        // Preflight explicit RX mappings before changing any adjacent data.
+        // Only automatically published pages can return to staging here.
         if self.code.is_some_and(|(a, b)| a < end && start < b) {
-            for run in &self.runs {
+            for run in self.runs.iter().filter(|run| !run.auto_flip) {
                 for addr in (start.max(run.start)..end.min(run.end)).step_by(PAGE) {
                     let frame = run.frame + (addr - run.start);
                     if ram.1[frame / PAGE].load(Relaxed) == PUBLISHED { return Err(13); }
@@ -330,6 +329,16 @@ impl SparsePages {
             let last = end.min(run.end);
             if first >= last { continue; }
             let frame = run.frame + (first - run.start);
+            // The exclusive syscall route has stopped sibling vCPUs. Revoke
+            // execution and advance the EPT generation before clearing bytes.
+            if run.auto_flip {
+                for addr in (first..last).step_by(PAGE) {
+                    let backing = frame + (addr - first);
+                    if ram.1[backing / PAGE].load(Relaxed) == PUBLISHED {
+                        self.flip(ram, addr, backing, false).ok_or(ENOMEM)?;
+                    }
+                }
+            }
             ram.zero(frame, last - first).ok_or(ENOMEM)?;
         }
         Ok(())
@@ -593,7 +602,18 @@ fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
     assert!(RAM.executable_address(base as u64));
     assert!(!RAM.write(base, b"patch"));
     assert!(RAM.write(base + PAGE, b"data"));
-    assert_eq!(RAM.discard(base, size), Err(13));
+    let generation = RAM.ept_generation();
+    RAM.discard(base, PAGE).unwrap();
+    assert!(RAM.ept_generation() > generation);
+    assert_eq!(ept.permissions(frame + LINUX_END), 0);
+    assert_eq!(ept.permissions(frame), 3);
+    assert!(!RAM.executable_address(base as u64));
+    let mut cleared = [1; 4];
+    assert!(RAM.read(base, &mut cleared));
+    assert_eq!(cleared, [0; 4]);
+    ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
+    assert!(RAM.write(base, b"code"));
+    assert!(RAM.sparse_fetch(frame));
     let mut bytes = [0; 4];
     assert!(RAM.read(base + PAGE, &mut bytes));
     assert_eq!(&bytes, b"data");
@@ -621,6 +641,13 @@ fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
     assert!(RAM.write(builtins, b"code"));
     assert!(!RAM.sparse_fetch(code));
     RAM.change_anonymous(builtins, PAGE, Some(5)).unwrap();
+    assert!(RAM.sparse_page_fault(base, 6));
+    assert!(RAM.write(base, b"keep"));
+    assert_eq!(RAM.discard(base, size), Err(13));
+    assert!(RAM.read(base, &mut bytes));
+    assert_eq!(&bytes, b"keep");
+    assert!(RAM.read(builtins, &mut bytes));
+    assert_eq!(&bytes, b"code");
     assert!(!RAM.sparse_page_fault(builtins, 7));
     assert!(!RAM.write(builtins, b"patch"));
     assert!(RAM.executable_address(builtins as u64));
