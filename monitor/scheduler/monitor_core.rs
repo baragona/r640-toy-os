@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Core startup, scheduling loop and vCPU selection.
+use super::{
+    BELLS, COMPONENTS, ComponentKind, DIAGNOSTIC, EXIT_PAGES, I350Device, IDLE_RETURNS, LAUNCH,
+    MANAGER, MANAGER_BANK, MANAGER_VCPU, MemoryMap, NicAssignment, Ordering, PROFILE, PageTable,
+    QUEUE_BASES, QUEUE_MASKS, RAM, RUN_QUEUE, VCPUS, VCPU_SCHEDULES, VM_SCHEDULES, affinity,
+    apply_exec_generation, cpu_storage, cpu_tables_and_registers, deliver_fork_signal,
+    finish_exec_group, guest_memory, guest_memory_layout, pci_configuration, restart_application,
+    run_partition, run_queue, serial_progress_log, service_timers, start_application_processors,
+    thread_group, tsc_ticks, vm_index, vmcs_fields, vmx,
+};
+
+struct MonitorCore {
+    vmxon: PageTable,
+    tss: vmx::HostTss,
+}
+// Any core can run the deepest syscall and thread-group paths. The BSP
+// also keeps Monitor alive while reusing the retired EFI map as its stack.
+// Budget for thread-group temporaries as the image's thread limit grows.
+pub const CORE_STACK_BYTES: usize = (2 * core::mem::size_of::<MonitorCore>()
+    + 2 * core::mem::size_of::<thread_group::ThreadGroup>()
+    + 128 * 1024)
+    .next_power_of_two();
+const _: () = assert!(CORE_STACK_BYTES <= core::mem::size_of::<MemoryMap>());
+pub fn run() -> ! {
+    let mut monitor = MonitorCore {
+        vmxon: PageTable::empty(),
+        tss: vmx::HostTss::new(),
+    };
+    serial_progress_log::record(b"start", 0, 0);
+    monitor.start();
+    serial_progress_log::record(b"stopped", 0, 0);
+    pci_configuration::command(pci_configuration::DeviceAccess::Disabled);
+    // Hardware can still hold addresses into this frame after a failed start.
+    cpu_tables_and_registers::halt(&monitor)
+}
+impl MonitorCore {
+    fn start(&mut self) -> Option<()> {
+        if PROFILE {
+            for (id, page) in EXIT_PAGES.iter().enumerate() {
+                page.bind(vm_index(id));
+            }
+            serial_progress_log::record(
+                b"syscall-pages-v3",
+                EXIT_PAGES.as_ptr() as usize,
+                VCPUS as u32,
+            );
+        }
+        pci_configuration::command(pci_configuration::DeviceAccess::Disabled);
+        let bar = if guest_memory_layout::PRIVATE_ETHERNET && !pci_configuration::nic_present() {
+            None
+        } else {
+            pci_configuration::isolate_port()?;
+            Some(pci_configuration::aperture()?)
+        };
+        let hw = vmx::VmxHardware::enable(
+            &mut self.vmxon,
+            &mut self.tss,
+            &cpu_tables_and_registers::GDT,
+        )?;
+        // These images still reserve disjoint legacy socket endpoint bank. Limit
+        // the initial CPU grants to the backing each image actually owns.
+        let limit = guest_memory_layout::application_endpoint_capacity(&COMPONENTS);
+        MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
+        static STACKS: start_application_processors::ProcessorStacks<CORE_STACK_BYTES> =
+            start_application_processors::ProcessorStacks::new();
+        STACKS.launch_all()?;
+        serve_core(0, &hw, NicAssignment { bar, device: None })
+    }
+}
+
+pub fn ap(index: usize) -> ! {
+    let gdt = &cpu_tables_and_registers::AP_GDTS[index - 1];
+    cpu_tables_and_registers::load_gdt(gdt);
+    let mut vmxon = PageTable::empty();
+    let mut tss = vmx::HostTss::new();
+    if let Some(hw) = vmx::VmxHardware::enable(&mut vmxon, &mut tss, gdt) {
+        start_application_processors::ready(index);
+        let _ = serve_core(index, &hw, NicAssignment::default());
+    }
+    cpu_tables_and_registers::halt(&(&vmxon, &tss))
+}
+
+fn run_core(
+    hw: &vmx::VmxHardware,
+    core: usize,
+    mut nic: NicAssignment,
+    mut run: impl FnMut(usize, &mut Option<usize>, Option<&mut I350Device>) -> Option<bool>,
+) -> Option<()> {
+    let mut cursor = 0;
+    let mut previous = None;
+    let sleeper = (core != 0)
+        .then(cpu_tables_and_registers::MonitorSupported::detect)
+        .flatten();
+    let mut last_tick = 0;
+    loop {
+        let before = BELLS.epoch.load(Ordering::Acquire);
+        if core == 0 {
+            if let Some((seconds, nanos)) = tsc_ticks::clock(1) {
+                let ms = seconds * 1000 + nanos / 1_000_000;
+                if ms != last_tick {
+                    last_tick = ms;
+                    service_timers(ms);
+                }
+            }
+        }
+        let placed = |vm: usize| {
+            if vm == MANAGER_BANK {
+                return core == 0;
+            }
+            VM_SCHEDULES[vm].placement.load(Ordering::Acquire) as usize & (1 << core) != 0
+        };
+        let runnable = |vm, id: usize| {
+            if vm == MANAGER_BANK {
+                return !BELLS.is_sleeping(id);
+            }
+            VCPU_SCHEDULES[id].admission.retiring() || (VCPU_SCHEDULES[id].admission.runnable() && !BELLS.is_sleeping(id))
+        };
+        let ready = run_queue::eligible(&QUEUE_BASES, QUEUE_MASKS, placed, runnable);
+        if let Some(turn) = RUN_QUEUE.claim(ready, cursor) {
+            let banked = turn.id();
+            cursor = banked + 1;
+            let vm = banked / usize::BITS as usize;
+            let id = QUEUE_BASES[vm] + banked % usize::BITS as usize;
+            let Some(turn) = turn.recheck(|_| placed(vm) && runnable(vm, id)) else {
+                continue;
+            };
+            if vm == MANAGER_BANK {
+                if MANAGER
+                    .wait(|manager| manager.step(hw, previous != Some(MANAGER_BANK), &mut nic))
+                    .is_some()
+                {
+                    turn.yield_now();
+                } else if LAUNCH.monitor_serial {
+                    serial_progress_log::record(
+                        b"manager-stopped",
+                        MANAGER_BANK,
+                        vmx::read(vmcs_fields::EXIT_REASON).unwrap_or(u64::MAX) as u32,
+                    );
+                }
+                previous = Some(MANAGER_BANK);
+                continue;
+            }
+            match run(id, &mut previous, nic.device.as_mut()) {
+                Some(true) => turn.yield_now(),
+                retired => {
+                    serial_progress_log::record(b"retired", vm, u32::from(retired.is_none()));
+                    // The last queue claimant is the only possible hardware
+                    // owner. A failed clear must never publish completion.
+                    if guest_memory_layout::PRIVATE_ETHERNET {
+                        cpu_storage(id)?.wait(|cpu| cpu.detach())?;
+                    }
+                    VCPU_SCHEDULES[id].admission.retire();
+                    if COMPONENTS[vm] == ComponentKind::Service {
+                        RAM[vm].rpc_endpoints().close_ethernet();
+                    }
+                    let role = COMPONENTS[vm_index(id)];
+                    if let Some(endpoint) = role.stream_writer_endpoint() {
+                        // The vCPU owns the stream writer. Dropping
+                        // its final queue claim must publish EOF on every path.
+                        RAM[vm]
+                            .rpc_endpoints()
+                            .socket_endpoint(endpoint)?
+                            .own
+                            .writer_closed
+                            .store(1, Ordering::Release);
+                    }
+                    VM_SCHEDULES[vm].remaining.fetch_sub(1, Ordering::AcqRel);
+                    BELLS.ring(MANAGER_VCPU);
+                    if retired.is_none() {
+                        // Re-establish the domain after a failed run.
+                        previous = None;
+                        if role == ComponentKind::NicDriver {
+                            pci_configuration::command(pci_configuration::DeviceAccess::Disabled);
+                        }
+                    }
+                }
+            }
+        } else if let Some(sleeper) = &sleeper {
+            if sleeper.wait_for_store(&BELLS.epoch, before) && DIAGNOSTIC {
+                IDLE_RETURNS.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<()> {
+    // One generation per EPT on this logical processor. The cache stays
+    // on the core when a pooled VMCS moves to another processor.
+    let mut ept_seen = [guest_memory::EptGeneration::UNSEEN; COMPONENTS.len()];
+    run_core(hw, core, nic, |id, previous, device| {
+        cpu_storage(id)?.with(|cpu| {
+            // A queue claim grants execution time. The storage lock independently
+            // protects the VMCS and its registers from concurrent mutable access.
+            if VCPU_SCHEDULES[id].admission.retiring() {
+                cpu.alive = false;
+                return None;
+            }
+            if !cpu.alive {
+                return Some(false);
+            }
+            let partition = id - QUEUE_BASES[vm_index(id)];
+            if deliver_fork_signal(cpu, id, partition)? {
+                return Some(true);
+            }
+            let migrates = affinity(id).count_ones() > 1;
+            cpu.set_quantum(VM_SCHEDULES[vm_index(id)].quantum.load(Ordering::Acquire));
+            let result = run_partition(hw, cpu, id, partition, device, previous, core, &mut ept_seen);
+            apply_exec_generation(hw, cpu, id, result, partition)?;
+            finish_exec_group(hw, cpu, id, result)?;
+            restart_application(hw, cpu, id, result)?;
+            if migrates {
+                cpu.detach()?;
+            }
+            result?;
+            Some(cpu.alive)
+        })?
+    })
+}
