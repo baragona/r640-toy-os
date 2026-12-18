@@ -1104,7 +1104,7 @@ impl<'a> SocketService<'a> {
 
     fn finish_request(&mut self, p: &[u8], request: &DescriptorRequest, result: i64, effects: ReplyEffects) -> Option<usize> {
         let DescriptorRequest { nr, fd, b, process, .. } = *request;
-        let DescriptorTarget { is_local, pipe_inode, .. } = request.descriptor;
+        let DescriptorTarget { is_local, .. } = request.descriptor;
         let listener_fd = request.stream.listener_fd;
         let ReplyEffects { copied, frame, local_close } = effects;
         #[cfg(linux_diagnostic)]
@@ -1125,8 +1125,7 @@ impl<'a> SocketService<'a> {
         if matches!(nr, WRITE | SENDMSG) && result == -11 && b & MSG_DONTWAIT == 0 && self.events.waits_for_write(fd) {
             return self.park_request(p);
         }
-        if (nr == READ && result > 0 && b & MSG_PEEK == 0 && (is_local || pipe_inode.is_some()))
-            || (nr == SHUTDOWN && result == 0 && is_local) {
+        if nr == SHUTDOWN && result == 0 && is_local {
             self.notified.fill(true);
         }
         if nr == READ && result == -11 && b & MSG_DONTWAIT == 0 && self.events.waits_for_read(fd) {

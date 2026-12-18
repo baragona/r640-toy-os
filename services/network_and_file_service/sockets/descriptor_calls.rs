@@ -402,7 +402,8 @@ impl SocketService<'_> {
             fd, c, packages, ancillary, receive_cloexec, receive_message, ..
         } = *request;
         let result = {
-            let credentials = receive_message.then(|| self.events.packet_options(fd)).flatten();
+            let packet = self.events.packet_options(fd);
+            let credentials = packet.filter(|_| receive_message);
             let overhead = if matches!(credentials, Some((true, Some(_)))) { 32 } else { 0 };
             let mut rights = [0; crate::shared_memory_mappings::guest_memory_layout::RIGHTS_LIMIT];
             let room = if receive_message {
@@ -411,7 +412,7 @@ impl SocketService<'_> {
                 0
             };
             let count = room.min(rights.len());
-            let (used, truncated) = if c == 0 && self.events.packet_options(fd).is_none() {
+            let (used, truncated) = if c == 0 && packet.is_none() {
                 (0, false)
             } else {
                 self.events.take_rights(
@@ -423,6 +424,11 @@ impl SocketService<'_> {
                 )
             };
             let n = self.events.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
+            // A consumed record frees the sender even if it carried no bytes.
+            // EOF and empty stream reads release no capacity.
+            let consumed = matches!(packet, Some((_, Some(_)))) && n >= 0;
+            let drained = n > 0 && (request.descriptor.is_local || request.descriptor.pipe_inode.is_some());
+            if consumed || drained { self.notified.fill(true); }
             effects.copied = n.max(0) as usize;
             // The local queue reserves space for this trailer.
             if let (0.., Some((true, Some(pid)))) = (n, credentials) {
