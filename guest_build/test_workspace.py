@@ -235,14 +235,7 @@ class WorkspaceLayers(unittest.TestCase):
                     self.check_source_paths(package, target, target.read_text(), modules)
                 self.assertEqual(modules[target.stem], target)
                 continue
-            # Only the independently linked vDSO still shares a source
-            # module. All other runtime dependencies must go through Cargo.
-            self.assertEqual((path, target), (
-                self.root / "linux_shim/vdso.rs",
-                self.root / "linux_abi/clock_resolution.rs",
-            ))
-            owner = next((p for p in target.parents if p in self.packages), None)
-            self.assertIn(owner, {package, *self.allowed_dependencies(package)}, (path, target))
+            self.fail(f"{path} must use a Cargo dependency for {target}")
 
     def test_module_references_are_acyclic(self):
         # Source convention: each module has a unique file stem.

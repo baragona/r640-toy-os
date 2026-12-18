@@ -3,8 +3,6 @@
 #![deny(unsafe_code, unsafe_op_in_unsafe_fn)]
 // Minimal Linux vDSO (clock_gettime, gettimeofday, time, clock_getres)
 // reading the monitor-published clock page.
-#[path = "../linux_abi/clock_resolution.rs"]
-mod clock_resolution;
 // Linux x86-64 vDSO entry points. The linker places the monitor clock
 // one page before the ELF header. A single aligned load snapshots each
 // timestamp. Unsupported clocks keep the ordinary Linux syscall path.
@@ -12,7 +10,7 @@ mod clock_resolution;
 // clock mapping and write the caller's user buffers.
 #[allow(unsafe_code)]
 mod entry_points {
-    use super::clock_resolution;
+    use toy_linux_abi::clock_resolution;
 
     core::arch::global_asm!(r#"
 .text
