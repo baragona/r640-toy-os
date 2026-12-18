@@ -762,6 +762,8 @@ impl<'a> EventDescriptors<'a> {
                     return -11;
                 };
                 *n = sum;
+                // A write signals readers even if the previous value is unread.
+                self.drained(fd, if sum == u64::MAX - 1 { 1 | 4 } else { 1 });
                 8
             }
             EventObject::LocalStream { peer, write_closed, .. } => {
@@ -797,6 +799,7 @@ impl<'a> EventDescriptors<'a> {
                 let writer = pipes.0[*buffer].writer();
                 match writer.write_all(input) {
                     Ok(true) => {
+                        if !input.is_empty() { self.rearm_target(WatchTarget::Event(r), 1); }
                         // Clear the delivered edge while full, even if a reader
                         // makes space before the next epoll_wait.
                         if writer.room() == Ok(0) { self.drained(fd, 4); }
@@ -815,7 +818,7 @@ impl<'a> EventDescriptors<'a> {
     fn object_readiness(&self, index: usize) -> Option<u32> {
         Some(match &self.objects.get(index)?.as_ref()?.object {
             EventObject::LocalSocket { pending, .. } => u32::from(pending.is_some()),
-            EventObject::Counter(v) => u32::from(*v != 0) | 4,
+            EventObject::Counter(v) => u32::from(*v != 0) | (u32::from(*v < u64::MAX - 1) << 2),
             EventObject::Reader { buffer, eof } => {
                 let pending = self.pipes.0[*buffer].reader().available().ok()?;
                 u32::from(pending != 0) | (u32::from(*eof) << 4)
@@ -1960,4 +1963,37 @@ fn process_exit_returns_event_capacity_after_exhaustion() {
         events.close_all(process).unwrap();
     }
     assert!(events.objects.iter().all(Option::is_none));
+}
+
+#[test]
+fn edge_readers_observe_each_write_before_the_queue_drains() {
+    let mut e = EventDescriptors::new();
+    let ep = e.create(0) as u64;
+    let counter = e.counter(0, NONBLOCK) as u64;
+    let [reader, writer] = e.pipe(NONBLOCK).unwrap().map(|fd| fd as u64);
+    for (rx, tx) in [(reader, writer), (counter, counter)] {
+        let mut event = [0; 12];
+        event[..4].copy_from_slice(&(EDGE | 1).to_le_bytes());
+        assert_eq!(e.ctl(ep, 1, rx, &event, false), 0);
+        for _ in 0..2 {
+            assert_eq!(e.write(tx, &1u64.to_le_bytes()), 8);
+            assert_eq!(e.wait(ep, &mut event, |_| 0), 1);
+            assert_eq!(e.wait(ep, &mut event, |_| 0), 0);
+        }
+    }
+}
+
+#[test]
+fn saturated_counter_becomes_writable_after_read() {
+    let mut e = EventDescriptors::new();
+    let fd = e.counter(0, NONBLOCK) as u64;
+    let ep = e.create(0) as u64;
+    let mut event = [0; 12];
+    event[..4].copy_from_slice(&(EDGE | 4).to_le_bytes());
+    assert_eq!(e.ctl(ep, 1, fd, &event, false), 0);
+    assert_eq!(e.wait(ep, &mut event, |_| 0), 1);
+    assert_eq!(e.write(fd, &(u64::MAX - 1).to_le_bytes()), 8);
+    assert_eq!(e.readiness(fd), Some(1));
+    assert_eq!(e.read(fd, &mut [0; 8]), 8);
+    assert_eq!(e.wait(ep, &mut event, |_| 0), 1);
 }
