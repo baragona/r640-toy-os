@@ -143,7 +143,7 @@ pub const LARGE_SERVICE_STACK: bool = FORK_VM_COUNT != 0
     || mounted(LAUNCH.peer_tmpfs_mib)
     || mounted(LAUNCH.loopback_tmpfs_mib);
 const DEFAULT_TMPFS_FILE_COUNT: usize = 192;
-pub const MAX_TMPFS_DIRECTORIES: usize = 512;
+pub const MAX_TMPFS_DIRECTORIES: usize = 1024;
 pub const fn tmpfs_file_count(value: Option<&str>) -> usize {
     // The directory table reserves half the base file count by default.
     let count = budget(value, DEFAULT_TMPFS_FILE_COUNT, 2 * MAX_TMPFS_DIRECTORIES);
@@ -196,7 +196,7 @@ fn service_stack_scales_with_parked_requests_and_pipe_cursors() {
 
 #[test]
 fn metadata_stack_grows_with_the_mount_file_budget() {
-    for (count, mib) in [(32, 1), (192, 1), (193, 2), (384, 2), (385, 4), (768, 4), (1024, 8)] {
+    for (count, mib) in [(32, 1), (192, 1), (193, 2), (384, 2), (385, 4), (768, 4), (1024, 8), (1536, 8), (1537, 16), (2048, 16)] {
         assert_eq!(metadata_stack_bytes(count), mib << 20);
     }
 }

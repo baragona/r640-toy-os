@@ -162,7 +162,7 @@ impl SocketService<'_> {
                 effects.copied = STAT_BYTES;
                 crate::open_files::OpenFiles::owned_stat(
                     &mut self.reply[8..8 + effects.copied],
-                    0x800 + index as u64,
+                    crate::open_files::socket_inode(index),
                     0o140000 | mode,
                     0,
                 )

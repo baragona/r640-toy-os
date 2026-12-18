@@ -206,12 +206,13 @@ mod tests {
         assert_eq!(tmpfs_file_count(Some("384")), 384);
         assert_eq!(tmpfs_file_count(Some("385")), 385);
         assert_eq!(tmpfs_file_count(Some("1024")), 1024);
+        assert_eq!(tmpfs_file_count(Some("2048")), 2048);
     }
 
     #[test]
     #[should_panic(expected = "requested resource exceeds capacity")]
     fn mounted_file_budget_rejects_oversized_tables() {
-        tmpfs_file_count(Some("1025"));
+        tmpfs_file_count(Some("2049"));
     }
 
     #[test]

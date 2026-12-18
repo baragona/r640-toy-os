@@ -75,6 +75,15 @@ fn decimal(mut value: usize, digits: &mut [u8; 20]) -> &[u8] {
 // Preserve the Linux field positions and zero the unmodelled counters.
 const STAT_ZERO_FIELDS: usize = 52 - 4;
 const STAT_BYTES: usize = 20 + b" (app) R ".len() + 2 * STAT_ZERO_FIELDS + 1;
+// Derive disjoint inode ranges from the same budgets as the backing arrays.
+const FIRST_FILE_INODE: u64 = 32;
+const FIRST_DIRECTORY_INODE: u64 = FIRST_FILE_INODE + TEMP_FILES as u64;
+const FIRST_SOCKET_INODE: u64 = FIRST_DIRECTORY_INODE + TEMP_DIRS as u64;
+
+pub(crate) fn socket_inode(index: usize) -> u64 {
+    FIRST_SOCKET_INODE + index as u64
+}
+
 pub(crate) fn process_directory_inode(pid: u64) -> u64 {
     0x20000 + pid
 }
@@ -113,9 +122,9 @@ impl FileNode {
     }
     fn inode(self) -> u64 {
         match self {
-            Self::Temporary(i) => 32 + i as u64,
+            Self::Temporary(i) => FIRST_FILE_INODE + i as u64,
             Self::PackageDirectory(i, len) => ((i as u64 + 1) << 32) | len as u64,
-            Self::RuntimeDirectory(i) => 0x400 + i as u64,
+            Self::RuntimeDirectory(i) => FIRST_DIRECTORY_INODE + i as u64,
             Self::TmpDir => 31,
             Self::Database => 22,
             Self::Journal => 23,
@@ -1417,7 +1426,7 @@ impl OpenFiles {
         let files = self.temporary.iter().enumerate().map(|(i, f)|
             (2 + TEMP_DIRS + i, f.name(), FileNode::Temporary(i).inode(), if f.symlink {10} else if f.fifo.is_some() {1} else {8}));
         let sockets = sockets.map(|(i, name)|
-            (2 + TEMP_DIRS + TEMP_FILES + i, name, 0x800 + i as u64, 12));
+            (2 + TEMP_DIRS + TEMP_FILES + i, name, socket_inode(i), 12));
         let dots = [(0, b".".as_slice(), node.inode(), 4), (1, b"..".as_slice(), parent_node.inode(), 4)];
         for (entry_index, name, inode, kind) in dots.into_iter().chain(dirs.chain(files).chain(sockets).filter_map(|(entry_index, path, ino, kind)| {
             let name = path.strip_prefix(parent)?.strip_prefix(b"/")?;

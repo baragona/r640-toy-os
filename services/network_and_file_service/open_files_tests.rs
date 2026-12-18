@@ -656,7 +656,7 @@ fn mounted_cache_directories_are_bounded_and_reusable() {
     let mut files = OpenFiles::new();
     let events = NoSocketPaths;
     // The mount point itself occupies the first directory slot.
-    let limit = LAUNCH.container_tmpfs_dirs.resolve(MOUNTED_FILES / 2, 512);
+    let limit = LAUNCH.container_tmpfs_dirs.resolve(MOUNTED_FILES / 2, crate::shared_memory_mappings::guest_memory_layout::MAX_TMPFS_DIRECTORIES);
     for index in 1..limit {
         assert_eq!(files.mkdir(format!("/tmp/{index:02x}").as_bytes(), 0o700), 0);
     }
@@ -1169,4 +1169,11 @@ fn short_directory_reads_preserve_the_next_record_across_backends() {
             assert_eq!(&buf[19..19 + name.len()], name);
         }
     }
+}
+
+#[test]
+fn writable_inode_ranges_are_disjoint() {
+    assert!(FileNode::TmpDir.inode() < FileNode::Temporary(0).inode());
+    assert!(FileNode::Temporary(TEMP_FILES - 1).inode() < FileNode::RuntimeDirectory(0).inode());
+    assert!(FileNode::RuntimeDirectory(TEMP_DIRS - 1).inode() < socket_inode(0));
 }
