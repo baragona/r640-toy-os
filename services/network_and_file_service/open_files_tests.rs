@@ -1144,3 +1144,21 @@ fn fifo_names_outlive_buffers_and_unlinked_handles_keep_their_bytes() {
     assert_eq!(byte, *b"a");
     files.close(a);
 }
+
+#[test]
+fn short_directory_reads_preserve_the_next_record_across_backends() {
+    for path in [b"/tmp".as_slice(), b"/www", b"/proc/self/fd", b"/proc"] {
+        let mut files = OpenFiles::new();
+        let fd = u64::try_from(files.open(u64::from(AT_FDCWD), path, 0x10000)).unwrap();
+        let mut read = |out: &mut [u8]| {
+            files.directory_entries(fd, out, core::iter::empty(), [(7, true)].into_iter(), &[31])
+        };
+        let mut buf = [0; 47];
+        for (next, name) in [(1i64, b".\0".as_slice()), (2, b"..\0")] {
+            assert_eq!(read(&mut buf[..23]), Err(-22));
+            assert_eq!(read(&mut buf), Ok(24));
+            assert_eq!(&buf[8..16], &next.to_ne_bytes());
+            assert_eq!(&buf[19..19 + name.len()], name);
+        }
+    }
+}
