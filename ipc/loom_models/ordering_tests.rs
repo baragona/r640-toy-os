@@ -407,3 +407,20 @@ fn publication_cannot_strand_a_polling_guest() {
         assert!(!state.0.expire());
     });
 }
+
+#[test]
+fn idle_scan_observes_work_or_a_changed_epoch() {
+    use loom::sync::atomic::Ordering::Acquire;
+    loom::model(|| {
+        let bells = Arc::new(vcpu_doorbells::VcpuDoorbells::<2>::new());
+        bells.park_socket(33);
+        let sender = bells.clone();
+        let wake = thread::spawn(move || assert!(sender.wake_socket(33)));
+        let before = bells.epoch.load(Acquire);
+        let idle = bells.is_sleeping(33);
+        wake.join().unwrap();
+        // An epoch sampled after the wake must already expose the work.
+        // Otherwise MONITOR's recheck or the subsequent store wakes us.
+        assert!(!idle || bells.epoch.load(Acquire) != before);
+    });
+}

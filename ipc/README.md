@@ -92,6 +92,22 @@ closure, after a wake. A cursor wrapping to an earlier value cannot hide a
 full lap from a conforming paused reader because its acknowledgment bounds
 the producer.
 
+## Idle cores and polling guests
+
+The driver and service poll through 32 empty passes after progress. They then
+yield until a notification or the next millisecond tick. A quiet guest parks
+again after one rescan. This bounds the wait for another poll when DMA or
+a stream cursor advances without an explicit notification.
+
+Secondary cores sample the wake epoch before scanning runnable queues. On
+CPUs with MONITOR/MWAIT they arm the monitor and recheck the epoch before
+sleeping. The epoch occupies its own 128-byte block so parking one vCPU
+doesn't wake other cores just by changing a neighboring bit.
+
+Core zero still polls the clock and wakes the pool every millisecond.
+Cores without MONITOR/MWAIT still spin. Eliminating background CPU use
+requires a hardware wake source for incoming packets and timer deadlines.
+
 ## Socket reply recovery
 
 Before parking, the vCPU owner publishes its endpoint in a dedicated cache

@@ -9,25 +9,36 @@ use core::sync::atomic::{AtomicU64, Ordering};
 // Both bits for a vCPU live in one atomic word so a signal racing with
 // wait is either consumed immediately or leaves a wakeup pending.
 pub const DOORBELLS_PER_WORD: usize = u32::BITS as usize;
+// MONITOR watches a range, not just the epoch word. Keep ordinary park
+// and acknowledgement writes off the line that wakes every idle core.
 #[repr(align(128))]
+struct DoorbellStates<const BANKS: usize>([AtomicU64; BANKS]);
+
+#[repr(C)]
 pub struct VcpuDoorbells<const BANKS: usize> {
     pub epoch: AtomicU64,
-    states: [AtomicU64; BANKS],
+    states: DoorbellStates<BANKS>,
 }
 impl<const BANKS: usize> VcpuDoorbells<BANKS> {
     #[cfg(loom)]
     pub fn new() -> Self {
-        Self { epoch: AtomicU64::new(0), states: core::array::from_fn(|_| AtomicU64::new(0)) }
+        Self {
+            epoch: AtomicU64::new(0),
+            states: DoorbellStates(core::array::from_fn(|_| AtomicU64::new(0))),
+        }
     }
     #[cfg(not(loom))]
     pub const fn new() -> Self {
-        Self { epoch: AtomicU64::new(0), states: [const { AtomicU64::new(0) }; BANKS] }
+        Self {
+            epoch: AtomicU64::new(0),
+            states: DoorbellStates([const { AtomicU64::new(0) }; BANKS]),
+        }
     }
     fn bank_and_bit(&self, id: usize) -> (&AtomicU64, u64) {
-        (&self.states[id / DOORBELLS_PER_WORD], 1u64 << (id % DOORBELLS_PER_WORD))
+        (&self.states.0[id / DOORBELLS_PER_WORD], 1u64 << (id % DOORBELLS_PER_WORD))
     }
     pub fn sleeping(&self, word_index: usize) -> u32 {
-        self.states[word_index].load(Ordering::Acquire) as u32
+        self.states.0[word_index].load(Ordering::Acquire) as u32
     }
     pub fn is_sleeping(&self, id: usize) -> bool {
         self.sleeping(id / DOORBELLS_PER_WORD) & (1 << (id % DOORBELLS_PER_WORD)) != 0
@@ -62,3 +73,5 @@ impl<const BANKS: usize> VcpuDoorbells<BANKS> {
         parked
     }
 }
+
+const _: () = assert!(core::mem::offset_of!(VcpuDoorbells<1>, states) >= 128);
