@@ -50,6 +50,12 @@ fn handle_process_call(
             || role == ComponentKind::Process(ProcessGrants::FORK_GROUP) && FORK_GROUP.has_exec_parent()
             || role.fork_vm_index().is_some())
     {
+        // The parent lock keeps wait capacity stable across the entire search.
+        // A different destination VM cannot free an unreaped exit record.
+        if !group.can_track_child() {
+            cpu.regs.gpr[0] = (-11i64) as u64;
+            return Some(true);
+        }
         let mut result = (-11i64) as u64;
         // Exec changes the generation flag but preserves the process.
         let parent_pid = match role {

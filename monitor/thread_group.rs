@@ -239,6 +239,10 @@ impl ThreadGroup {
         group
     }
 
+    pub fn can_track_child(&self) -> bool {
+        self.children.has_capacity()
+    }
+
     /// Called after advancing the parent's syscall RIP, with its peers stopped
     /// and the destination group locked. Only publish the child after copying.
     pub fn fork_into(&mut self, source: &GuestRam, fork_group: &mut Self, dest: &GuestRam,

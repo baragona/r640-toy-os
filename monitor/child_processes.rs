@@ -58,6 +58,10 @@ pub struct ChildTable<const N: usize> {
 impl<const N: usize> ChildTable<N> {
     pub const fn new() -> Self { Self { children: [None; N] } }
 
+    pub fn has_capacity(&self) -> bool {
+        self.children.iter().any(Option::is_none)
+    }
+
     pub fn start(&mut self, wait_index: usize, pid: ProcessId) -> Option<()> {
         if wait_index >= N || pid.0 <= 0 || self.contains(pid) || self.running_pid(wait_index).is_some() { return None; }
         let entry = self.children.iter_mut().find(|entry| entry.is_none())?;
@@ -156,6 +160,20 @@ fn killed_child_is_visible_until_wait_collects_its_signal() {
     assert!(children.contains(ProcessId(19)));
     assert_eq!(children.try_wait(19, |status| status == 9), 19);
     assert!(!children.contains(ProcessId(19)));
+}
+
+#[test]
+fn exit_preserves_wait_capacity_until_successful_reap() {
+    let mut children = ChildTable::<1>::new();
+    assert!(children.has_capacity());
+    children.start(0, ProcessId(10)).unwrap();
+    assert!(!children.has_capacity());
+    children.exited(0, 7).unwrap();
+    assert!(!children.has_capacity());
+    assert_eq!(children.try_wait(10, |_| false), -14);
+    assert!(!children.has_capacity());
+    assert_eq!(children.try_wait(10, |status| status == 7 << 8), 10);
+    assert!(children.has_capacity());
 }
 
 #[test]
