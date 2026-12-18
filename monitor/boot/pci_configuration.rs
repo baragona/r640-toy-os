@@ -288,7 +288,7 @@ pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -
         .map(|device_number| device_number << 3)
         .find(|bdf| pci(*bdf, 0) == 0x15218086) else {
         // An offline deployment has no NIC guest or device grant.
-        return super::guest_memory_layout::PRIVATE_ETHERNET.then_some(());
+        return crate::guest_memory_layout::PRIVATE_ETHERNET.then_some(());
     };
     let dmar = root.table(b"DMAR")?;
     let mcfg = root.table(b"MCFG")?;

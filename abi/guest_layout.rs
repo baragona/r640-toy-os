@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Guest addresses, role assignments and capacity budgets shared with the linker.
 use core::mem::size_of;
-#[path = "launch_config.rs"]
-pub mod launch_config;
+pub use crate::launch_config;
 pub use launch_config::{budget, NetworkGrant, BASE_THREAD_CAPACITY, THREAD_CONTEXT_LIMIT, LAUNCH};
 
 pub const CORE_THREADS: usize = LAUNCH.linux_core_threads;

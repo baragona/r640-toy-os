@@ -14,4 +14,4 @@ manager's rights and an owner for its state across requests.
 
 - [main.rs](main.rs) — Resource manager entry point.
 - [resource_manager.rs](resource_manager.rs) — Launch and lifecycle notification handlers.
-- [scheduling_policy.rs](scheduling_policy.rs) — Build-time CPU masks, vCPU counts and quanta per VM ID.
+- [scheduling_policy.rs](resource_manager/scheduling_policy.rs) — Build-time CPU masks, vCPU counts and quanta per VM ID.

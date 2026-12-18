@@ -9,12 +9,8 @@
 )]
 #![deny(unsafe_op_in_unsafe_fn, static_mut_refs)]
 
-#[path = "boot/cpu_tables_and_registers.rs"]
-mod cpu_tables_and_registers;
-#[path = "boot/mmio.rs"]
-mod mmio;
-#[path = "boot/acpi.rs"]
-mod acpi;
+mod boot;
+use boot::*;
 mod capabilities;
 mod generation;
 mod fork_state;
@@ -37,11 +33,7 @@ mod dma_grant;
 mod workload_package;
 mod i350_mmio_grant;
 use toy_abi::nic_driver_calls;
-#[path = "boot/pcie.rs"]
-mod pcie;
 use toy_abi::topology::CORES;
-#[path = "boot/pci_configuration.rs"]
-mod pci_configuration;
 mod core_rendezvous;
 mod run_queue;
 use toy_ipc::service_request_encoding;
@@ -52,10 +44,6 @@ mod vtd_iommu;
 
 mod scheduler;
 mod serial_progress_log;
-#[path = "boot/start_application_processors.rs"]
-mod start_application_processors;
-#[path = "boot/tsc_ticks.rs"]
-mod tsc_ticks;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 

@@ -11,20 +11,13 @@ use core::sync::atomic::{
 
 use crate::{byte_ring, reply_wait, shared_region};
 pub use reply_wait::PollWait;
-#[path = "local_stream.rs"]
 pub mod local_stream;
-#[path = "stream_read_ahead.rs"]
 pub mod stream_read_ahead;
 
-#[cfg(test)]
-#[path = "../abi/guest_layout.rs"]
-mod guest_layout;
-#[cfg(not(test))]
 use toy_abi::guest_layout;
 pub use guest_layout::*;
 
 const _: () = assert!(core::mem::align_of::<RpcPage>() == 4096);
-#[path = "package_table.rs"]
 mod package_table;
 pub use package_table::{PackageDescriptorPool, PackageTable};
 
@@ -187,7 +180,6 @@ fn fork_vm_reply_replaces_the_entire_working_directory() {
     assert!(page.exec_cwd(&mut out).is_empty());
 }
 
-#[path = "rpc_endpoint.rs"]
 mod rpc_endpoint;
 pub use rpc_endpoint::{RpcEndpoint, ReceiveResult};
 #[cfg(test)]

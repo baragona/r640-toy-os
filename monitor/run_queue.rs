@@ -317,10 +317,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-#[path = "../ipc/vcpu_doorbells.rs"]
-mod vcpu_doorbells;
-#[cfg(not(test))]
 use toy_ipc::vcpu_doorbells;
 pub use vcpu_doorbells::{VcpuDoorbells, DOORBELLS_PER_WORD};
 

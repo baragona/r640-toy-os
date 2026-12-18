@@ -7,11 +7,8 @@ use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 pub(crate) use crate::file_storage::{package, ImageDirectory, IndexPart};
 use crate::file_storage::{DatabaseFile, FileBacking, DIRECTORY_BYTES,
     HAS_RAM_FILES, RAM_FILE_CAPACITY, tmpfs_file_storage, tmpfs::*};
-#[path = "record_locks.rs"]
 mod record_locks;
-#[path = "named_pipe.rs"]
 mod named_pipe;
-#[path = "directory_rename.rs"]
 mod directory_rename;
 const UNNAMED_FILE_BIT: u64 = 0o20000000;
 const O_TMPFILE: u64 = UNNAMED_FILE_BIT | 0o200000; // Linux also requires O_DIRECTORY.
@@ -1693,5 +1690,4 @@ impl OpenFiles {
 }
 
 #[cfg(test)]
-#[path = "open_files_tests.rs"]
 mod open_files_tests;

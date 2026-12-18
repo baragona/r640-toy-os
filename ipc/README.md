@@ -204,12 +204,12 @@ The framing belongs to the test driver. The byte ring carries bytes.
 - [guest_memory_layout.rs](guest_memory_layout.rs) defines the shared pages.
 - [vcpu_doorbells.rs](vcpu_doorbells.rs) tracks pending wakes and parked vCPUs.
 - [byte_ring.rs](byte_ring.rs): single-writer byte rings (writer and reader views, cursors, frames).
-- [byte_ring_fuzz.rs](byte_ring_fuzz.rs): randomised tests of byte rings against hostile cursors and peers.
-- [local_stream.rs](local_stream.rs): local stream sockets on per-connection page pairs.
-- [stream_read_ahead.rs](stream_read_ahead.rs): per-socket read-ahead buffer draining stream byte rings.
-- [package_table.rs](package_table.rs): per-process package-file descriptor tables in reply pages.
+- [byte_ring_fuzz.rs](byte_ring/byte_ring_fuzz.rs): randomised tests of byte rings against hostile cursors and peers.
+- [local_stream.rs](guest_memory_layout/local_stream.rs): local stream sockets on per-connection page pairs.
+- [stream_read_ahead.rs](guest_memory_layout/stream_read_ahead.rs): per-socket read-ahead buffer draining stream byte rings.
+- [package_table.rs](guest_memory_layout/package_table.rs): per-process package-file descriptor tables in reply pages.
 - [reply_wait.rs](reply_wait.rs): arm and recheck for RPC replies and bounded service waits.
-- [rpc_endpoint.rs](rpc_endpoint.rs): RPC endpoint over a byte ring pair.
+- [rpc_endpoint.rs](guest_memory_layout/rpc_endpoint.rs): RPC endpoint over a byte ring pair.
 - [service_request_encoding.rs](service_request_encoding.rs): wire format for syscalls forwarded to the service.
 - [shared_memory_mappings.rs](../guest_build/shared_memory_mappings.rs): linker-placed statics naming the shared pages per role.
 - [shared_region.rs](shared_region.rs): membership/epoch control for static shared regions and broadcast byte rings.

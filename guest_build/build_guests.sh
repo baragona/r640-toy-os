@@ -34,7 +34,8 @@ elif [ "${WORKLOAD_NETWORK:-}" = private ]; then
     fi
 fi
 mkdir -p "$out"
-rustc --edition=2021 guest_build/print_guest_memory_layout.rs -o "$out/guest-memory-layout"
+rustc --edition=2021 --crate-type rlib --crate-name toy_abi abi/lib.rs --out-dir "$out"
+rustc --edition=2021 --extern toy_abi="$out/libtoy_abi.rlib" guest_build/print_guest_memory_layout.rs -o "$out/guest-memory-layout"
 layout=$("$out/guest-memory-layout")
 read -r ipc_base endpoints report_base large_stack library_base dma_base index_base service_stack diagnostic max_tmpfs_mib bytes_per_mib <<EOF
 $layout

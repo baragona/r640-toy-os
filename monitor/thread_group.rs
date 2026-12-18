@@ -9,9 +9,7 @@ use super::{
 };
 
 use super::shim_local_syscalls::futex_queue;
-#[path = "helper_thread_pool.rs"]
 mod helper_thread_pool;
-#[path = "child_processes.rs"]
 mod child_processes;
 pub(super) use child_processes::{FatalSignal, ParentBinding, ProcessId, ProcessTermination};
 
@@ -50,7 +48,6 @@ const EINVAL: u64 = (-22i64) as u64;
 const EAGAIN: u64 = (-11i64) as u64;
 
 use futex_queue::ThreadWait;
-#[path = "signal_delivery.rs"]
 mod signal_delivery;
 use signal_delivery::{SignalDisposition, SignalDelivery, SignalInfo, SignalStack};
 pub(super) use child_processes::{SIGNAL_REQUEST, SIGNAL_DRAIN, SENDER_SHIFT, signal_tag, pending_signal};

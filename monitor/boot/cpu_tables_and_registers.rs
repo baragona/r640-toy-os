@@ -47,7 +47,7 @@ pub(crate) static AP_GDTS: [[AtomicU64; 5]; toy_abi::topology::CORES - 1] =
 /// # Safety
 /// Boot services must have exited, TABLES must be initialized, and the
 /// firmware memory map must be retired so the BSP can reuse it as its stack.
-pub(super) unsafe fn enter() -> ! {
+pub(crate) unsafe fn enter() -> ! {
     let root = crate::TABLES.root.as_ptr().cast();
     let top = crate::MAP.words.as_ptr_range().end.cast_mut().cast();
     // LGDT copies this operand before changing CR3; only GDT itself must persist.

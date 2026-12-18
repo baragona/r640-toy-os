@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Build-host helper: prints the monitor's guest memory layout constants so build_guests.sh can pass them to the guest linker.
 #![allow(dead_code)]
-#[path = "../abi/guest_layout.rs"]
-mod guest_memory_layout;
+use toy_abi::guest_layout as guest_memory_layout;
 
 fn main() {
     println!(

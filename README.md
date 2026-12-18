@@ -8,9 +8,9 @@ Can a small Rust microhypervisor and isolated services replace a conventional Li
 
 Diskless Dell PowerEdge R640 servers boot over UEFI PXE. The [workspace build](guest_build/README.md#workspace-layers) bundles the monitor, services and workload into one EFI image. CPython, Node.js, SQLite and Dropbear have run on real hardware. Use [Linux/amd64 OCI images](workloads/container_images/oci.md) for new workloads. The default demo is a [static HTTP server](workloads/musl_http_server/) on port 8080.
 
-The [resource manager](resource_manager/resource_manager.rs) assigns resources. The [monitor](monitor/) enforces grants, schedules vCPUs, isolates memory with EPT and confines Intel I350 DMA with VT-d. The [NIC driver](drivers/i350_nic/driver.rs) and [network and file service](services/network_and_file_service/network_and_file_service.rs) run in sibling VMs and communicate through [RPC endpoints](ipc/rpc_endpoint.rs).
+The [resource manager](resource_manager/resource_manager.rs) assigns resources. The [monitor](monitor/) enforces grants, schedules vCPUs, isolates memory with EPT and confines Intel I350 DMA with VT-d. The [NIC driver](drivers/i350_nic/driver.rs) and [network and file service](services/network_and_file_service/network_and_file_service.rs) run in sibling VMs and communicate through [RPC endpoints](ipc/guest_memory_layout/rpc_endpoint.rs).
 
-Applications run at guest ring 3. A [ring-0 shim](linux_shim/shim_entry.S) handles selected syscalls locally and forwards others to the monitor. They share a [dispatch table](linux_abi/syscall_table.rs). [LSTAR entry](diagnostics/syscall_exits.md#local-entry) requires SMEP and SMAP. The monitor installs page tables and per-thread stacks, traps CR3 changes and uses a fork VM for each ordinary fork.
+Applications run at guest ring 3. A [ring-0 shim](linux_shim/shim_entry.S) handles selected syscalls locally and forwards others to the monitor. They share a [dispatch table](linux_abi/shim_local_syscalls/syscall_table.rs). [LSTAR entry](diagnostics/syscall_exits.md#local-entry) requires SMEP and SMAP. The monitor installs page tables and per-thread stacks, traps CR3 changes and uses a fork VM for each ordinary fork.
 
 The firmware, PXE path, monitor, resource manager and shared network and file service are trusted. Shared-cache and timing side channels remain.
 

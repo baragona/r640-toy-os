@@ -3,12 +3,7 @@
 // Sockets: Linux socket calls served by the network and file service, over TCP for external peers and memory streams
 // for local ones. Also dispatches each process's file, pipe and epoll requests.
 use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
-#[cfg(test)]
-#[path = "../../ipc/service_request_encoding.rs"]
-mod service_request_encoding;
-#[cfg(not(test))]
 use toy_ipc::service_request_encoding;
-#[path = "process_descriptor_tables.rs"]
 mod process_descriptor_tables;
 use crate::shared_memory_mappings::guest_memory_layout::stream_read_ahead;
 use process_descriptor_tables::{DescriptorBacking, DescriptorTable, StandardDescriptor};
@@ -18,21 +13,14 @@ use crate::shared_memory_mappings::guest_memory_layout::local_stream::{Connectio
 use crate::shared_memory_mappings::guest_memory_layout::{self, ReceiveResult, PROCESS_TABLES, SOCKET_ENDPOINTS, BASE_THREAD_CAPACITY};
 use service_request_encoding::*;
 use core::sync::atomic::Ordering::Relaxed;
-#[path = "sockets/readiness_calls.rs"]
 mod readiness_calls;
-#[path = "sockets/connection_calls.rs"]
 mod connection_calls;
-#[path = "sockets/file_calls.rs"]
 mod file_calls;
-#[path = "sockets/descriptor_calls.rs"]
 mod descriptor_calls;
-#[path = "sockets/stream_calls.rs"]
 mod stream_calls;
-#[path = "sockets/request_dispatch.rs"]
 mod request_dispatch;
 use crate::event_loop_descriptors::EventKind;
 
-#[path = "sockets/request_decoding.rs"]
 mod request_decoding;
 use request_decoding::PathScratch;
 
@@ -393,10 +381,6 @@ const TCP_KEEPIDLE: u64 = 4;
 const TCP_KEEPINTVL: u64 = 5;
 const SO_TYPE: u64 = 3;
 const SO_PASSCRED: u64 = 16;
-#[cfg(test)]
-#[path = "../../abi/unprivileged_identity.rs"]
-mod unprivileged_identity;
-#[cfg(not(test))]
 use toy_abi::unprivileged_identity;
 
 // SCM_CREDENTIALS carries Linux struct ucred. The sender PID comes from

@@ -16,15 +16,15 @@ also ships a minimal vDSO for clock reads. `build_shim.sh` produces
 - [shim_layout.ld](shim_layout.ld): linker script fixing shim code and constants offsets.
 - [shim_main.rs](shim_main.rs): crate root; local dispatch, user access and monitor copy requests.
 - [shim_local_syscalls.rs](../linux_abi/shim_local_syscalls.rs): syscalls completed in-guest, plus shim memory constants.
-- [syscall_table.rs](../linux_abi/syscall_table.rs): per-syscall route (shim, concurrent or exclusive forward).
+- [syscall_table.rs](../linux_abi/shim_local_syscalls/syscall_table.rs): per-syscall route (shim, concurrent or exclusive forward).
 - [service_request_numbers.rs](../abi/service_request_numbers.rs): operation numbers for forwarded requests.
-- [futex_queue.rs](../linux_abi/futex_queue.rs): futex wait queue with buckets and timeouts.
+- [futex_queue.rs](../linux_abi/shim_local_syscalls/futex_queue.rs): futex wait queue with buckets and timeouts.
 - [guest_page_tables.rs](../linux_abi/guest_page_tables.rs): guest page-table layout and writable-range checks.
 - [initial_user_stack.rs](initial_user_stack.rs): initial user stack for the embedded workload.
 - [argv_environment_staging.rs](argv_environment_staging.rs): argc/argv/envp/auxv header construction.
 - [launch_packet_limits.rs](../abi/launch_packet_limits.rs): launch-packet ABI and stack address limits.
-- [iovecs.rs](../linux_abi/iovecs.rs): iovec validation and marshalling for vectored I/O.
-- [socket_control_messages.rs](../linux_abi/socket_control_messages.rs): SCM_RIGHTS/ucred translation.
+- [iovecs.rs](../linux_abi/shim_local_syscalls/iovecs.rs): iovec validation and marshalling for vectored I/O.
+- [socket_control_messages.rs](../linux_abi/shim_local_syscalls/socket_control_messages.rs): SCM_RIGHTS/ucred translation.
 - [clock_resolution.rs](../linux_abi/clock_resolution.rs): locally served clock IDs and resolution.
 - [vdso.rs](vdso.rs) / [vdso.ld](vdso.ld): the vDSO source and its linker script.
 

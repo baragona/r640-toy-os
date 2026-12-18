@@ -8,7 +8,7 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 
 - [capabilities.rs](capabilities.rs) — per-VM capability namespaces and grants.
 - [fork_state.rs](fork_state.rs) — ownership and lifecycle of a reserved exec image.
-- [child_processes.rs](child_processes.rs) — child process table and wait status for forked processes.
+- [child_processes.rs](thread_group/child_processes.rs) — child process table and wait status for forked processes.
 - [core_rendezvous.rs](core_rendezvous.rs) — tracks cores using a VM's translations so they can be revoked.
 - [dma_grant.rs](dma_grant.rs) — guest-RAM-to-frame conversion for DMA. The [page table](guest_memory/page_table.rs) type is shared with EPT.
 - [exec_arguments.rs](exec_arguments.rs) — execve argument capture, interpreter lookup, /proc/self/exe and cmdline.
@@ -17,7 +17,7 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) — slow path for Linux syscalls forwarded by the shim.
 - [generation.rs](generation.rs) — typed versions for reusable resources and cache refresh.
 - [guest_memory.rs](guest_memory.rs) — guest RAM, EPT, guest page tables, RPC endpoints and checked copies.
-- [helper_thread_pool.rs](helper_thread_pool.rs) — allocator for helper vCPUs and their RPC endpoints.
+- [helper_thread_pool.rs](thread_group/helper_thread_pool.rs) — allocator for helper vCPUs and their RPC endpoints.
 - [i350_mmio_grant.rs](i350_mmio_grant.rs) — monitor-side I350 queue register programming.
 - [main.rs](main.rs) — monitor crate root and module list.
 - [monitor_lock.rs](monitor_lock.rs) — closure-based spin lock for monitor-global state.
@@ -27,7 +27,7 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [run_queue.rs](run_queue.rs) — ready bits and claim/yield for vCPU scheduling.
 - [scheduler.rs](scheduler.rs) coordinates VM entry and exit. [Scheduler modules](scheduler/README.md) own core startup, scheduling state, manager calls, syscalls and fork signals.
 - [serial_progress_log.rs](serial_progress_log.rs) — optional COM1 progress records for diagnostic boots.
-- [signal_delivery.rs](signal_delivery.rs) — Linux signal frames, dispositions and alternate stacks.
+- [signal_delivery.rs](thread_group/signal_delivery.rs) — Linux signal frames, dispositions and alternate stacks.
 - [syscall_exit_profile.rs](syscall_exit_profile.rs) — per-vCPU VM-exit counters for diagnostics.
 - [syscall_fuzz.rs](syscall_fuzz.rs) — host fuzz test of the forwarded syscall path.
 - [topology.rs](../abi/topology.rs) — monitor core count and build-setting parser.
@@ -41,3 +41,5 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [vtd_iommu.rs](vtd_iommu.rs) — VT-d IOMMU driver confining NIC DMA.
 - [thread_group.rs](thread_group.rs) — Linux threads, futexes, clone/vfork/wait in fork VMs.
 - [workload_package.rs](workload_package.rs) — read/pread/mmap of files packaged in the image.
+
+- [boot.rs](boot.rs) groups firmware discovery and processor startup.

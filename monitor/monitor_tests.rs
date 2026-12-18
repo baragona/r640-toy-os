@@ -5,21 +5,18 @@ use crate::guest_memory_layout::LAUNCH;
 use crate::guest_memory_layout::ProcessGrants;
 use guest_memory::GuestVirt;
 static TEST_PROGRAM: &[u8] = include_bytes!(env!("LINUX_HTTPD"));
-#[allow(dead_code)] // The host tests supply safe byte slices in place of firmware.
-#[path = "boot/acpi.rs"]
-mod acpi;
 #[path = "../linux_shim/argv_environment_staging.rs"]
 mod argv_environment_staging;
-#[path = "../linux_abi/shim_local_syscalls.rs"]
-mod shim_local_syscalls;
+use toy_linux_abi::shim_local_syscalls;
 use guest_memory::launch_packet_limits;
 #[path = "../linux_shim/initial_user_stack.rs"]
 mod initial_user_stack;
+mod boot;
+use boot::*;
 mod capabilities;
 mod generation;
 mod fork_state;
-#[path = "../abi/resource_manager_calls.rs"]
-mod resource_manager_calls;
+use toy_abi::resource_manager_calls;
 mod vcpu_lifecycle;
 mod syscall_exit_profile;
 pub(crate) use toy_ipc::guest_memory_layout;
@@ -29,11 +26,6 @@ mod guest_memory;
 mod exec_arguments;
 mod dma_grant;
 mod workload_package;
-#[path = "boot/mmio.rs"]
-#[allow(dead_code)]
-mod mmio;
-#[path = "boot/pcie.rs"]
-mod pcie;
 mod core_rendezvous;
 mod run_queue;
 #[allow(dead_code)]
@@ -742,8 +734,7 @@ fn concurrent_endpoint_index_preserves_sequence_and_payload() {
 }
 
 #[allow(dead_code)]
-#[path = "../abi/nic_driver_calls.rs"]
-mod nic_driver_calls;
+use toy_abi::nic_driver_calls;
 #[test]
 fn nic_calls_only_select_existing_queue_tails() {
     use nic_driver_calls::*;
@@ -777,8 +768,7 @@ fn host_interrupts_are_distinguished_from_guest_faults() {
 }
 
 mod forwarded_linux_syscalls;
-#[path = "../ipc/service_request_encoding.rs"]
-mod service_request_encoding;
+use toy_ipc::service_request_encoding;
 // Host tests run the production syscall dispatcher without entering VMX.
 mod thread_group;
 mod virtual_tsc;
@@ -833,12 +823,6 @@ mod tsc_ticks {
     }
 }
 
-#[path = "../services/network_and_file_service/open_descriptions.rs"]
-mod open_descriptions;
-#[path = "../services/network_and_file_service/open_files.rs"]
-mod open_files;
-#[path = "../services/network_and_file_service/pipe_queue.rs"]
-mod pipe_queue;
 mod shared_memory_mappings {
     pub(crate) use crate::guest_memory_layout;
 }
@@ -1150,17 +1134,7 @@ fn readonly_file_supports_zip_style_end_relative_seeks() {
     assert_eq!(files.read(fd, &mut buf), Ok(0));
 }
 
-#[path = "../services/network_and_file_service/file_storage.rs"]
-mod file_storage;
-#[path = "../services/network_and_file_service/descriptor_layout.rs"]
-mod descriptor_layout;
-#[path = "../services/network_and_file_service/ethernet_ipv4_udp.rs"]
-#[allow(dead_code)]
-mod ethernet_ipv4_udp;
 
-#[path = "../services/network_and_file_service/event_loop_descriptors.rs"]
-#[allow(dead_code)]
-mod event_loop_descriptors;
 
 #[test]
 fn epoll_preserves_the_token_and_drops_watches_when_descriptors_are_reused() {
@@ -2129,3 +2103,17 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
         assert_eq!(refs.load(Acquire), 0);
     }
 }
+
+// Cross-component integration fixtures use normal service submodules.
+#[path = "../services/network_and_file_service"]
+#[allow(dead_code)]
+mod service_fixtures {
+    pub(crate) mod open_descriptions;
+    pub(crate) mod open_files;
+    pub(crate) mod pipe_queue;
+    pub(crate) mod file_storage;
+    pub(crate) mod descriptor_layout;
+    pub(crate) mod ethernet_ipv4_udp;
+    pub(crate) mod event_loop_descriptors;
+}
+use service_fixtures::*;

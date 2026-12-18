@@ -256,7 +256,7 @@ all participating vCPUs without racing registration. The counters alone
 cannot tell whether the timed waits expired or were woken.
 
 The monitor owns the live wait records. The shared
-[`FutexQueue`](../linux_abi/futex_queue.rs) applies a decoded request
+[`FutexQueue`](../linux_abi/shim_local_syscalls/futex_queue.rs) applies a decoded request
 while the monitor holds the thread-group lock across the word comparison
 and registration. A wake can only consume a futex wait. An interrupted
 wait returns EINTR without sampling the clock, even if the thread was
@@ -353,7 +353,7 @@ byte streams. A frame holds its buffer until acknowledged. There is no RPC
 pipelining on one endpoint.
 
 For a granted address and port, the two services exchange bytes through
-[local streams](../ipc/local_stream.rs) without building TCP segments.
+[local streams](../ipc/guest_memory_layout/local_stream.rs) without building TCP segments.
 The receiver's read-ahead buffer is private to the connection owner.
 The applications still issue forwarded syscalls on both ends. Moving those
 bytes directly between shims requires granting each endpoint its own

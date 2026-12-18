@@ -4,8 +4,7 @@
 // and Ethernet frames, plus scripted scenarios for pipes, directories and local listeners.
 #![allow(dead_code)]
 use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
-#[path = "../../ipc/service_request_encoding.rs"]
-mod service_request_encoding;
+use toy_ipc::service_request_encoding;
 mod pipe_queue;
 mod event_loop_descriptors;
 mod file_storage;

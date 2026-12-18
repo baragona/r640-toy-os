@@ -274,5 +274,4 @@ mod tests {
 }
 
 #[cfg(all(test, not(loom)))]
-#[path = "byte_ring_fuzz.rs"]
 mod byte_ring_fuzz;

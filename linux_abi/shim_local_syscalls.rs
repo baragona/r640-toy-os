@@ -166,8 +166,7 @@ pub const CLOCK_GETTIME: u64 = 228;
 pub const CLOCK_GETRES: u64 = 229;
 
 // The monitor quantizes all guest clock samples to whole milliseconds.
-#[path = "clock_resolution.rs"]
-mod clock_resolution;
+use crate::clock_resolution;
 
 pub fn clock_getres(id: u64, dst: u64, write: impl FnOnce(u64, u64, u64) -> bool) -> i64 {
     if id >= 32 || clock_resolution::SUPPORTED & (1 << id) == 0 { return -22; }
@@ -442,10 +441,6 @@ fn local_dispatch_matches_monitor_routing() {
     }
 }
 
-#[cfg(test)]
-#[path = "../abi/unprivileged_identity.rs"]
-mod unprivileged_identity;
-#[cfg(not(test))]
 use toy_abi::unprivileged_identity;
 pub use unprivileged_identity::USER_ID;
 #[cfg(test)]
@@ -678,7 +673,6 @@ fn futex_copy_faults_never_register_a_wait() {
         |_, _| panic!(), |_| panic!()), Some(Ok(FutexRequest::Wake { count: 1, bits: u32::MAX })));
 }
 
-#[path = "futex_queue.rs"]
 pub mod futex_queue;
 
 // Decode while the caller holds the wait queue lock. Never touch a timeout
@@ -757,12 +751,9 @@ fn expired_waits_never_join_the_wake_queue() {
     }
 }
 
-#[path = "syscall_table.rs"]
 pub mod syscall_table;
-#[path = "iovecs.rs"]
 pub mod iovecs;
 
-#[path = "socket_control_messages.rs"]
 pub mod socket_control_messages;
 
 // Both poll and epoll_wait take a signed millisecond timeout.

@@ -2,11 +2,8 @@
 #![forbid(unsafe_code)]
 // Storage types and sizing shared by the filesystem and guest linker mappings.
 use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
-#[path = "in_memory_database_file.rs"]
 mod in_memory_database_file;
-#[path = "tmpfs_file_storage.rs"]
 pub(crate) mod tmpfs_file_storage;
-#[path = "tmpfs.rs"]
 pub(crate) mod tmpfs;
 
 pub(crate) use tmpfs::TEMP_BLOCKS;
@@ -28,7 +25,6 @@ pub(crate) const DIRECTORY_BYTES: usize = LAUNCH.container_tmpfs_path_bytes.reso
 const _: () = assert!(DIRECTORY_BYTES >= 112);
 const FILE_PATH_BYTES: usize = if DIRECTORY_BYTES > 192 { DIRECTORY_BYTES } else { 192 };
 
-#[path = "image_filesystem.rs"]
 mod image_filesystem;
 pub use image_filesystem::{ImageDirectory, IndexPart};
 #[cfg(any(test, service_index))]

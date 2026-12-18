@@ -5,7 +5,6 @@
 use crate::shared_memory_mappings::guest_memory_layout;
 use toy_abi::guest_layout::LAUNCH;
 use toy_abi::resource_manager_calls::{self as calls, ContainerGrants, ContainerId};
-#[path = "scheduling_policy.rs"]
 mod scheduling_policy;
 use core::arch::x86_64::__cpuid_count;
 #[allow(dead_code)]

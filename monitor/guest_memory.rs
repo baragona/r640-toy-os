@@ -55,15 +55,7 @@ const _: () = assert!(super::guest_memory_layout::SOCKET_BASE == STACK_TOP
     && SOCKET_TABLE + PAGE < super::guest_memory_layout::SERVICE_LIBRARY_BASE);
 use super::guest_memory_layout::{LARGE_SERVICE_STACK, SERVICE_STACK_BYTES};
 #[allow(dead_code)]
-#[cfg(test)]
-#[path = "../linux_abi/guest_page_tables.rs"]
-pub mod guest_page_tables;
-#[cfg(not(test))]
 pub use toy_linux_abi::guest_page_tables;
-#[cfg(test)]
-#[path = "../abi/launch_packet_limits.rs"]
-pub mod launch_packet_limits;
-#[cfg(not(test))]
 pub use toy_abi::launch_packet_limits;
 pub const BOOT_ROOT: usize = guest_page_tables::PROCESS_ROOT;
 use super::shim_local_syscalls;
