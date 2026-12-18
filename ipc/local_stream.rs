@@ -167,16 +167,19 @@ impl<'a> LocalStream<'a> {
         self.local_state.fetch_or(READ_CLOSED | WRITE_CLOSED | RELEASED, Release);
     }
 
-    // The accepting service changes generation once both sides release. It
-    // cannot advance again until the client echoes that bit on a new connect.
-    // Each side discards unread input before publishing the new generation,
-    // keeping both cursors monotonic and writing only its own page.
+    // Only the accepting endpoint advances the generation after both releases.
+    // The former dialer echoes it even when idle so either listener can dial
+    // next. Drain each side's unread input before advertising it as reusable.
     pub fn rearm(&self) {
         let own = self.local_state.load(Relaxed);
-        if own & (ACCEPTED | RELEASED) != (ACCEPTED | RELEASED) { return; }
-        let peer = self.peer_flags();
-        if peer & RELEASED == 0 || (own ^ peer) & GENERATION != 0 { return; }
-        self.restart((own & (LISTENING | GENERATION)) ^ GENERATION);
+        if own & RELEASED == 0 || self.revoked() { return; }
+        let peer = self.remote_state.load(Acquire);
+        let advanced = (own ^ peer) & GENERATION != 0;
+        if own & ACCEPTED != 0 && peer & RELEASED != 0 && !advanced {
+            self.restart((own & (LISTENING | GENERATION)) ^ GENERATION);
+        } else if own & CONNECTING != 0 && advanced {
+            self.restart((own & LISTENING) | (peer & GENERATION));
+        }
     }
 
     fn restart(&self, flags: u8) {
@@ -474,6 +477,33 @@ mod tests {
             server.release();
             server.rearm();
             assert!(!server.accept_pending());
+        }
+    }
+
+    #[test]
+    fn either_listener_can_dial_after_both_descriptors_close() {
+        let (a, b) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let left = LocalStream::new(&a, &b);
+        let right = LocalStream::new(&b, &a);
+        left.set_listening(true);
+        right.set_listening(true);
+        for round in 0..8 {
+            let (dialer, listener) = if round % 2 == 0 { (&left, &right) } else { (&right, &left) };
+            dialer.connect().unwrap();
+            assert!(listener.accept());
+            for side in [dialer, listener] {
+                assert_eq!(side.read(&mut [0], false), Err(StreamError::WouldBlock));
+            }
+            for side in [dialer, listener] {
+                assert_eq!(side.write(&[round; CAPACITY]), Ok(CAPACITY));
+            }
+            for side in [dialer, listener] {
+                side.release();
+            }
+            dialer.rearm();
+            listener.rearm();
+            dialer.rearm();
+            assert!(!left.accept_pending() && !right.accept_pending());
         }
     }
 
