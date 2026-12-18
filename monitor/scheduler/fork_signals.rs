@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Resolve a signal under one parent lock and publish to a live fork VM.
 use super::{
-    BELLS, COMPONENTS, FORK_VMS, INTERRUPT_REQUEST, ORIGINAL_VMS, Ordering, QUEUE_BASES, RAM,
+    BELLS, COMPONENTS, FORK_VMS, ORIGINAL_VMS, Ordering, QUEUE_BASES, RAM,
     SENDER_SHIFT, SIGNAL_REQUEST, fork_vm_generation, fork_vm_parent_vm,
     guest_memory_layout, process_tree, same_container, thread_group,
 };
@@ -163,11 +163,7 @@ impl ForkSignal {
         if signal == 9 {
             FORK_VMS[index].signal.store(pid, Ordering::Release);
         } else {
-            let tag = if signal == thread_group::SIGINT {
-                INTERRUPT_REQUEST
-            } else {
-                0
-            };
+            let Some(tag) = thread_group::signal_tag(signal) else { return -22 };
             let mut sender = [0; 4];
             if !RAM[caller].read(RAM[caller].process_ids_address(0), &mut sender) {
                 return -3;
@@ -176,7 +172,7 @@ impl ForkSignal {
             if sender >= 1 << (64 - SENDER_SHIFT) {
                 return -22;
             }
-            let request = pid | SIGNAL_REQUEST | tag | (sender << SENDER_SHIFT);
+            let request = pid | tag | (sender << SENDER_SHIFT);
             // Coalesce duplicates. Never replace SIGKILL or a committed exit.
             if let Err(old) = FORK_VMS[index].signal.compare_exchange(
                 0,
@@ -184,7 +180,7 @@ impl ForkSignal {
                 Ordering::Release,
                 Ordering::Relaxed,
             ) {
-                if old & SIGNAL_REQUEST != 0 && (old ^ request) & INTERRUPT_REQUEST != 0 {
+                if old & SIGNAL_REQUEST != 0 && thread_group::pending_signal(old).map(|s| s as u64) != Some(signal) {
                     return -11;
                 }
             }

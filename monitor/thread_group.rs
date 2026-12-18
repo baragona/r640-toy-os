@@ -53,7 +53,7 @@ use futex_queue::ThreadWait;
 #[path = "signal_delivery.rs"]
 mod signal_delivery;
 use signal_delivery::{SignalDisposition, SignalDelivery, SignalInfo, SignalStack};
-pub(super) const SIGINT: u64 = FatalSignal::Interrupt as u64;
+pub(super) use child_processes::{SIGNAL_REQUEST, SIGNAL_DRAIN, SENDER_SHIFT, signal_tag, pending_signal};
 
 // kill takes a signed pid_t. libc can extend it with either zeros or ones.
 // The group form addresses a live setsid leader and its inherited group.
@@ -1145,7 +1145,7 @@ fn faulted_process_waits_for_service_ack_before_reuse() {
     assert_eq!(group.live_mask(), 0);
     assert_eq!(endpoint.try_receive(&mut []), ReceiveResult::Empty);
     for signal in [FatalSignal::Trap, FatalSignal::SegmentationFault, FatalSignal::Arithmetic,
-                   FatalSignal::IllegalInstruction, FatalSignal::Interrupt, FatalSignal::Terminated] {
+                   FatalSignal::IllegalInstruction, FatalSignal::Interrupt, FatalSignal::Quit, FatalSignal::Terminated] {
         assert_eq!(FatalSignal::from_drain_code(signal as u64).unwrap() as u64, signal as u64);
     }
     assert!(FatalSignal::from_drain_code(0).is_none());
@@ -1630,15 +1630,18 @@ fn fork_vm_interrupt_checks_inherited_session_and_uses_its_own_mask() {
     assert!(in_process_group(&RAM, 42));
     let mut group = ThreadGroup::new();
     let mask = RAM.signal_mask_address(0);
-    assert!(RAM.write(mask, &2u64.to_ne_bytes()));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt, 77), TermAction::Deferred);
-    assert!(RAM.write(mask, &TERM_MASK.to_ne_bytes()));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt, 77), TermAction::Terminate);
-    assert!(RAM.write(super::guest_memory::SIGNAL_ACTIONS + 32, &1u64.to_ne_bytes()));
-    assert_eq!(group.request_signal(&RAM, FatalSignal::Interrupt, 77), TermAction::Consumed);
-    group.children.start(0, ProcessId(42)).unwrap();
-    group.children.terminated(0, ProcessTermination::Signal(FatalSignal::Interrupt)).unwrap();
-    assert_eq!(group.children.try_wait(42, |status| status == 2), 42);
+    for signal in [FatalSignal::Interrupt, FatalSignal::Quit] {
+        let bit = 1u64 << (signal as u64 - 1);
+        assert!(RAM.write(mask, &bit.to_ne_bytes()));
+        assert_eq!(group.request_signal(&RAM, signal, 77), TermAction::Deferred);
+        assert!(RAM.write(mask, &TERM_MASK.to_ne_bytes()));
+        assert_eq!(group.request_signal(&RAM, signal, 77), TermAction::Terminate);
+        assert!(RAM.write(super::guest_memory::SIGNAL_ACTIONS + (signal as usize - 1) * 32, &1u64.to_ne_bytes()));
+        assert_eq!(group.request_signal(&RAM, signal, 77), TermAction::Consumed);
+        group.children.start(0, ProcessId(42)).unwrap();
+        group.children.terminated(0, ProcessTermination::Signal(signal)).unwrap();
+        assert_eq!(group.children.try_wait(42, |status| status == signal as i32), 42);
+    }
 }
 
 #[test]

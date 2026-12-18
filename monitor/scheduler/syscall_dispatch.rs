@@ -316,10 +316,7 @@ pub(super) fn handle_syscall_exit(
     let arg = cpu.regs.gpr[5];
     if nr == 62
         && guest_memory_layout::FORK_VM_COUNT != 0
-        && matches!(
-            cpu.regs.gpr[4],
-            0 | 9 | thread_group::SIGINT | thread_group::SIGTERM
-        )
+        && (matches!(cpu.regs.gpr[4], 0 | 9) || thread_group::signal_tag(cpu.regs.gpr[4]).is_some())
         && matches!(
             role,
             ComponentKind::Process(ProcessGrants::APPLICATION)

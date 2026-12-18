@@ -25,13 +25,13 @@ pub enum ProcessTermination {
     Signal(FatalSignal),
 }
 #[derive(Clone, Copy)]
-pub enum FatalSignal { Interrupt = 2, IllegalInstruction = 4, Trap = 5, Arithmetic = 8, Killed = 9, SegmentationFault = 11, Terminated = 15 }
+pub enum FatalSignal { Interrupt = 2, Quit = 3, IllegalInstruction = 4, Trap = 5, Arithmetic = 8, Killed = 9, SegmentationFault = 11, Terminated = 15 }
 impl FatalSignal {
     // Once termination is committed the sender is no longer needed. Keep the
     // fatal signal in its place until the service acknowledges cancellation.
     pub fn from_drain_code(code: u64) -> Option<Self> {
         use FatalSignal::*;
-        [Interrupt, IllegalInstruction, Trap, Arithmetic, Killed, SegmentationFault, Terminated]
+        [Interrupt, Quit, IllegalInstruction, Trap, Arithmetic, Killed, SegmentationFault, Terminated]
             .into_iter().find(|signal| *signal as u64 == code)
     }
 
@@ -50,6 +50,41 @@ impl FatalSignal {
             _ => None,
         }
     }
+}
+
+// The low 31 bits hold the target PID. The upper 30 bits carry either
+// the sender PID or the committed termination signal. A bare PID is SIGKILL.
+pub(crate) const SIGNAL_REQUEST: u64 = 1 << 33;
+pub(crate) const SIGNAL_DRAIN: u64 = 1 << 31;
+pub(crate) const SENDER_SHIFT: u32 = 34;
+const SIGNAL_KIND: u64 = 3 << 31;
+const CATCHABLE: [FatalSignal; 3] = [
+    FatalSignal::Terminated, FatalSignal::Interrupt, FatalSignal::Quit,
+];
+
+pub(crate) fn signal_tag(number: u64) -> Option<u64> {
+    let index = CATCHABLE.iter().position(|s| *s as u64 == number)?;
+    Some(SIGNAL_REQUEST | ((index as u64) << 31))
+}
+
+pub(crate) fn pending_signal(word: u64) -> Option<FatalSignal> {
+    if word & SIGNAL_REQUEST == 0 { return None; }
+    CATCHABLE.get(((word & SIGNAL_KIND) >> 31) as usize).copied()
+}
+
+#[test]
+fn pending_signals_preserve_both_pid_fields_and_exclude_committed_exits() {
+    let pid = i32::MAX as u64;
+    let sender = (1u64 << (64 - SENDER_SHIFT)) - 1;
+    for number in [2, 3, 15] {
+        let word = signal_tag(number).unwrap() | pid | (sender << SENDER_SHIFT);
+        assert_eq!(pending_signal(word).unwrap() as u64, number);
+        assert_eq!(word & pid, pid);
+        assert_eq!(word >> SENDER_SHIFT, sender);
+        assert!(pending_signal(pid | SIGNAL_DRAIN | (number << SENDER_SHIFT)).is_none());
+    }
+    assert!(pending_signal(pid).is_none());
+    assert!(signal_tag(9).is_none());
 }
 
 pub struct ChildTable<const N: usize> {

@@ -317,15 +317,7 @@ fn fork_vm_report(fork_vm: usize) -> usize {
         + guest_memory_layout::REPORT_FORK_VMS
         + fork_vm * guest_memory_layout::FORK_VM_REPORT_SIZE
 }
-// Keep the target PID in the low 31 bits and recheck the request after a stop.
-// An untagged PID means SIGKILL. A default SIGINT or SIGTERM becomes irreversible
-// before draining IPC, even if a second vCPU was about to change its mask.
-const SIGNAL_REQUEST: u64 = 1 << 32;
-const SIGNAL_DRAIN: u64 = 1 << 33;
-// Target PIDs are positive i32 values. The upper 30 bits carry
-// the sender, bounded by allocate_process_id().
-const INTERRUPT_REQUEST: u64 = 1 << 31;
-const SENDER_SHIFT: u32 = 34;
+use thread_group::{SIGNAL_REQUEST, SIGNAL_DRAIN, SENDER_SHIFT};
 
 fn drain_request(pid: u64, signal: FatalSignal) -> u64 {
     (pid & i32::MAX as u64) | SIGNAL_DRAIN | ((signal as u64) << SENDER_SHIFT)
@@ -636,16 +628,14 @@ fn deliver_fork_signal(cpu: &mut vmx::VirtualCpu, id: usize, partition: usize) -
             {
                 return Some(true);
             }
-            let requested = if request & INTERRUPT_REQUEST != 0 {
-                FatalSignal::Interrupt
+            let fatal = if request & SIGNAL_REQUEST == 0 {
+                if request & SIGNAL_DRAIN != 0 {
+                    FatalSignal::from_drain_code(request >> SENDER_SHIFT)?
+                } else {
+                    FatalSignal::Killed
+                }
             } else {
-                FatalSignal::Terminated
-            };
-            let fatal = if request & SIGNAL_DRAIN != 0 {
-                FatalSignal::from_drain_code(request >> SENDER_SHIFT)?
-            } else if request & SIGNAL_REQUEST == 0 {
-                FatalSignal::Killed
-            } else {
+                let requested = thread_group::pending_signal(request)?;
                 let sender = (request >> SENDER_SHIFT) as u32;
                 match FORK_VMS[index].threads.wait(|group| {
                     group.request_signal(&RAM[vm_index(id)], requested, sender)
