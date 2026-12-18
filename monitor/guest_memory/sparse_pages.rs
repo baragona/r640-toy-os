@@ -31,6 +31,9 @@ struct PageRun {
 }
 impl PageRun {
     const EMPTY: Self = Self { start: 0, end: 0, frame: 0, auto_flip: false };
+    fn suffix(self, start: usize) -> Self {
+        Self { start, frame: self.frame + (start - self.start), ..self }
+    }
     fn contains(self, address: usize) -> bool { self.start <= address && address < self.end }
 }
 
@@ -223,9 +226,7 @@ impl SparsePages {
         if revoke && (self.code != Some((start, end)) || !matches!(prot, None | Some(0))) {
             return Err(22);
         }
-        if prot.is_none() && self.runs.iter().filter(|r| overlaps(r)).any(|r| r.start < start || r.end > end) {
-            return Err(ENOMEM);
-        }
+        let split = if prot.is_none() { self.plan_split(start, end)? } else { None };
         if prot.is_some_and(|p| p != 0) {
             self.commit_gaps(ram, start, end)?;
         }
@@ -238,13 +239,32 @@ impl SparsePages {
             }
         }
         if prot.is_none() {
-            for run in &mut self.runs { if overlaps(run) { *run = PageRun::EMPTY; } }
+            for run in self.runs.iter_mut().filter(|r| overlaps(r)) {
+                if run.start < start {
+                    run.end = start;
+                } else if end < run.end {
+                    *run = run.suffix(end);
+                } else {
+                    *run = PageRun::EMPTY;
+                }
+            }
+            if let Some((index, suffix)) = split { self.runs[index] = suffix; }
             self.release_empty_tables(ram, start, end);
         }
         if revoke { self.code = None; }
         self.demand = demand;
         self.ranges = ranges;
         Ok(())
+    }
+
+    // A contiguous hole can split at most one non-overlapping run.
+    // Reserve its suffix record before clearing any PTE or releasing frames.
+    fn plan_split(&self, start: usize, end: usize) -> Result<Option<(usize, PageRun)>, i32> {
+        let Some(run) = self.runs.iter().find(|r| r.start < start && end < r.end) else {
+            return Ok(None);
+        };
+        let index = self.runs.iter().position(|r| r.frame == 0).ok_or(ENOMEM)?;
+        Ok(Some((index, run.suffix(end))))
     }
 
     // Ordinary mprotect may span existing runs and untouched holes.
@@ -736,4 +756,37 @@ fn sparse_unmap_returns_table_frames_to_the_private_heap() {
     assert!(!RAM.user_range(a, 1, true));
     assert!(!RAM.user_range(b, 1, true));
     ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
+}
+
+#[test]
+fn sparse_partial_unmap_preserves_neighbors_and_recycles_frames() {
+    use super::{ExtendedPageTable, HeapBudget, LinuxPages, ComponentKind};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
+    RAM.set_heap_budget(HeapBudget::pages(8).unwrap());
+    let mut ept = ExtendedPageTable::new();
+    let process = ComponentKind::Process(ProcessGrants::APPLICATION);
+    ept.init(&RAM, process, crate::TEST_PROGRAM).unwrap();
+    let base = RAM.reserve_address_space(START, 5 * PAGE).unwrap();
+    RAM.change_anonymous(base, 5 * PAGE, Some(3)).unwrap();
+    for i in 0..5 {
+        assert!(RAM.write(base + i * PAGE, &[i as u8 + 1]));
+    }
+    let middle = base + 2 * PAGE;
+    RAM.change_anonymous(middle, PAGE, None).unwrap();
+    assert!(!RAM.user_range(middle, 1, false));
+    assert_eq!(RAM.allocation_stats()[2], PAGE);
+    ept.check_isolation(&RAM, process);
+    assert_eq!(RAM.reserve_address_space(middle, PAGE), Ok(middle));
+    RAM.change_anonymous(middle, PAGE, Some(3)).unwrap();
+    RAM.change_anonymous(base, PAGE, None).unwrap();
+    RAM.change_anonymous(base + 4 * PAGE, PAGE, None).unwrap();
+    for (i, expected) in [(1, 2), (2, 0), (3, 4)] {
+        let mut byte = [9];
+        assert!(RAM.read(base + i * PAGE, &mut byte));
+        assert_eq!(byte, [expected]);
+        RAM.change_anonymous(base + i * PAGE, PAGE, None).unwrap();
+    }
+    assert_eq!(RAM.allocation_stats()[2], 8 * PAGE);
+    ept.check_isolation(&RAM, process);
 }
