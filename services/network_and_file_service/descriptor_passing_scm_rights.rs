@@ -69,7 +69,7 @@ impl TransferPool for EventDescriptors<'_> {
         *refs = refs.checked_add(1).ok_or(-24i64)?;
         Ok(Some(i as u16))
     }
-    fn install_held(&mut self, id: u16, cloexec: bool) -> Option<u64> { self.install(id.into(), cloexec) }
+    fn install_held(&mut self, id: u16, cloexec: bool) -> Option<u64> { self.install(id, cloexec) }
     fn release_held(&mut self, id: u16) { self.release(id.into()); }
 }
 

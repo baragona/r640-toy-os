@@ -6,8 +6,7 @@ use crate::shared_memory_mappings::guest_memory_layout::local_stream::Connection
 pub const FILE_FD: u64 = 16;
 pub const BASE: u64 = 32;
 // Two descriptors per pipe. Socket numbers follow the configured event range.
-// A handle stores a byte-sized description index. EventDescriptors also checks
-// that the service pool covers the requested per-process budget.
+// The per-process handle budget is independent of the service-wide pool.
 pub(crate) const N: usize = LAUNCH.event_descriptors.resolve(if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 96 }
     else if crate::shared_memory_mappings::guest_memory_layout::EXEC_THREADS > 2 { 32 } else { 16 }, u8::MAX as usize);
 const _: () = assert!(N >= 16 && N % 2 == 0);

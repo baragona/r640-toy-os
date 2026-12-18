@@ -187,7 +187,7 @@ RUN --mount=type=bind,target=/checkout cd /checkout && \
     TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null && \
     LOOPBACK_CLIENT=1 rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/loopback-check && /tmp/loopback-check --test-threads=1 && \
-    LOOPBACK_CLIENT=0 SECOND_STREAM_IPV4=0x0a4e0004 SECOND_STREAM_PORT=8001 \
+    EVENT_OBJECTS=258 LOCAL_STREAM_BUFFERS=16 LOOPBACK_CLIENT=0 SECOND_STREAM_IPV4=0x0a4e0004 SECOND_STREAM_PORT=8001 \
     SECOND_STREAM_IMAGE_FILES=/tmp/package.rs LOOPBACK_IMAGE_FILES=/tmp/package.rs \
     rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/listener-check && /tmp/listener-check --test-threads=1

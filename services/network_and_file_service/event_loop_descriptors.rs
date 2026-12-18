@@ -60,13 +60,16 @@ const CLOEXEC: u64 = 0x80000;
 #[derive(Clone, Copy, PartialEq)]
 enum WatchTarget { Event(usize), Socket(u64) }
 
+// Match the index width used for descriptions passed over SCM_RIGHTS.
+type EventIndex = u16;
+
 #[derive(Clone, Copy)]
 struct PollWatch {
-    owner: u8,
+    owner: EventIndex,
     // Socket watches need only the descriptor number. Aliased events
     // also retain the object index from their descriptor slot.
     fd: u16,
-    object: Option<u8>,
+    object: Option<EventIndex>,
     mask: u32,
     delivered: u32,
     data: [u8; 8],
@@ -93,7 +96,7 @@ impl WatchTable {
         len: 0,
     };
 
-    fn range(&self, owner: u8) -> core::ops::Range<usize> {
+    fn range(&self, owner: EventIndex) -> core::ops::Range<usize> {
         let active = &self.entries[..self.len];
         let start = active.partition_point(|w| w.owner < owner);
         let end = active.partition_point(|w| w.owner <= owner);
@@ -164,14 +167,14 @@ struct UnixName {
 }
 // Open descriptions are shared across processes. Descriptor numbers are local.
 // Pending descriptor transfers use one discard bit per description.
-const OBJECTS: usize = LAUNCH.event_objects.resolve(N, u8::MAX as usize);
+const OBJECTS: usize = LAUNCH.event_objects.resolve(N, EventIndex::MAX as usize);
 // Both ends reserve receive space at connection time. Only streams consume it.
 const STREAM_BUFFERS: usize = LAUNCH.local_stream_buffers.resolve(OBJECTS, OBJECTS);
 const _: () = assert!(STREAM_BUFFERS >= 2);
-const _: () = assert!(OBJECTS >= N && OBJECTS <= u8::MAX as usize);
+const _: () = assert!(OBJECTS >= N);
 
 pub struct EventDescriptors<'a> {
-    handles: DescriptorTables<u8, { SOCKET_END as usize }>,
+    handles: DescriptorTables<EventIndex, { SOCKET_END as usize }>,
     pipes: &'a PipeBuffers,
     watches: WatchTable,
     objects: [Option<EventDescriptor>; OBJECTS],
@@ -204,7 +207,7 @@ impl<'a> EventDescriptors<'a> {
     pub fn any_alias(&self, fd: u64) -> bool {
         (8..16).contains(&fd) && self.handles.iter().any(|table| table[fd as usize].is_some())
     }
-    fn description(&self, fd: u64) -> Option<u8> {
+    fn description(&self, fd: u64) -> Option<EventIndex> {
         self.handles[self.process].get(usize::try_from(fd).ok()?)?.map(|h| h.description)
     }
     fn index(&self, fd: u64) -> Option<usize> {
@@ -238,7 +241,8 @@ impl<'a> EventDescriptors<'a> {
     // Validate the source and destination before dropping the old slot.
     // Standard descriptors keep their flags in the service's stdio table.
     pub fn duplicate_at(&mut self, source: u64, target: u64, cloexec: bool) -> i64 {
-        let Some(index) = self.index(source) else { return -9; };
+        let Some(description) = self.description(source) else { return -9; };
+        let index = usize::from(description);
         let Some(object) = &self.objects[index] else { return -9; };
         match object.object {
             EventObject::LocalStream { .. } if target < BASE => {}
@@ -248,24 +252,26 @@ impl<'a> EventDescriptors<'a> {
         if source != target {
             self.close(target);
             self.handles[self.process][target as usize] = Some(DescriptorEntry {
-                description: index as u8, cloexec: target >= 3 && cloexec,
+                description, cloexec: target >= 3 && cloexec,
             });
             self.objects[index].as_mut().unwrap().references += 1;
         }
         target as i64
     }
-    fn install(&mut self, index: usize, cloexec: bool) -> Option<u64> {
+    fn install(&mut self, description: EventIndex, cloexec: bool) -> Option<u64> {
+        let index = usize::from(description);
         let handles = &mut self.handles[self.process][BASE as usize..FD_LIMIT as usize];
         // Prefer the corresponding slot when available, then reuse any hole.
         let handle_index = if handles.get(index).is_some_and(Option::is_none) { index }
             else { handles.iter().position(Option::is_none)? };
-        handles[handle_index] = Some(DescriptorEntry { description: index as u8, cloexec });
+        handles[handle_index] = Some(DescriptorEntry { description, cloexec });
         Some(BASE + handle_index as u64)
     }
-    fn allocate(&mut self, object: EventObject, flags: u64) -> Result<usize, i64> {
+    fn allocate(&mut self, object: EventObject, flags: u64) -> Result<EventIndex, i64> {
         let i = self.objects.iter().position(Option::is_none).ok_or(-23i64)?;
+        let description = EventIndex::try_from(i).map_err(|_| -23i64)?;
         self.objects[i] = Some(EventDescriptor { address: None, object, flags: flags & !CLOEXEC, pipe_inode: None, next_pending: None, async_owner: 0, references: 1 });
-        Ok(i)
+        Ok(description)
     }
     fn add(&mut self, object: EventObject, flags: u64) -> Result<u64, i64> {
         if self.handles[self.process][BASE as usize..FD_LIMIT as usize].iter().all(Option::is_some) { return Err(-24); }
@@ -427,7 +433,7 @@ impl<'a> EventDescriptors<'a> {
             LoopbackOperation::Bind(0) | LoopbackOperation::Connect(_) => {
                 // Each object can hold at most one port. Skip the published
                 // port and any explicit binds in the ephemeral range.
-                let Some(port) = (49152..=49152 + OBJECTS as u16 + 1).find(|&p| available(p))
+                let Some(port) = (49152..=u16::MAX).find(|&p| available(p))
                     else { return -98; };
                 port
             }
@@ -441,12 +447,13 @@ impl<'a> EventDescriptors<'a> {
                 else { return -111; };
             Some(index)
         } else { None };
-        let index = match self.allocate(EventObject::LocalSocket { backlog: 0, pending: None }, flags) {
+        let description = match self.allocate(EventObject::LocalSocket { backlog: 0, pending: None }, flags) {
             Ok(i) => i, Err(e) => return e,
         };
+        let index = usize::from(description);
         // Bind and connect already own this provisional descriptor.
         self.handles[self.process][fd as usize] = Some(DescriptorEntry {
-            description: index as u8, cloexec: flags & CLOEXEC != 0,
+            description, cloexec: flags & CLOEXEC != 0,
         });
         self.objects[index].as_mut().unwrap().address = Some(LocalAddress::LoopbackOperation(port));
         if let Some(server) = server {
@@ -490,6 +497,7 @@ impl<'a> EventDescriptors<'a> {
         let accepted = match self.allocate(Self::stream(right, Some(client), client_address, MessageDelivery::Stream), 0) {
             Ok(index) => index, Err(e) => return e,
         };
+        let accepted = usize::from(accepted);
         // The listener holds the new endpoint until accept transfers its reference.
         self.objects[accepted].as_mut().unwrap().address = server_address;
         self.objects[client].as_mut().unwrap().object = Self::stream(left, Some(accepted), server_address, MessageDelivery::Stream);
@@ -506,7 +514,8 @@ impl<'a> EventDescriptors<'a> {
         let Some(listener) = self.index(fd) else { return -22; };
         let EventObject::LocalSocket { backlog: backlog @ 1.., pending } = self.objects[listener].as_ref().unwrap().object else { return -22; };
         let Some(i) = pending else { return -11; };
-        let Some(number) = self.install(i, flags & CLOEXEC != 0) else { return -24; };
+        let Ok(description) = EventIndex::try_from(i) else { return -23; };
+        let Some(number) = self.install(description, flags & CLOEXEC != 0) else { return -24; };
         let pending = self.objects[i].as_mut().unwrap().next_pending.take();
         self.objects[listener].as_mut().unwrap().object = EventObject::LocalSocket { backlog, pending };
         self.objects[i].as_mut().unwrap().flags = flags & NONBLOCK;
@@ -862,7 +871,7 @@ impl<'a> EventDescriptors<'a> {
         }
     }
 
-    fn epoll_description(&self, fd: u64) -> Option<u8> {
+    fn epoll_description(&self, fd: u64) -> Option<EventIndex> {
         let owner = self.description(fd)?;
         matches!(self.objects[usize::from(owner)].as_ref()?.object, EventObject::Epoll).then_some(owner)
     }
@@ -1837,4 +1846,24 @@ fn epoll_pool_recovers_on_delete_and_final_close() {
     assert_eq!(events.close(ep), 0);
     assert_eq!(events.ctl(other, 1, 1000, &event, true), 0);
     assert_eq!(events.wait(other, &mut [0; 24], |_| 1), 2);
+}
+
+#[test]
+fn last_two_descriptions_keep_their_identity_through_epoll_and_close() {
+    let mut events = EventDescriptors::new();
+    for i in 0..OBJECTS - 2 {
+        assert_eq!(events.allocate(EventObject::Counter(0), 0).map(usize::from), Ok(i));
+    }
+    let ep = events.create(0) as u64;
+    let fd = events.counter(1, 0) as u64;
+    assert_eq!(events.index(ep), Some(OBJECTS - 2));
+    assert_eq!(events.index(fd), Some(OBJECTS - 1));
+    let mut event = [0; 12];
+    event[0] = 1;
+    assert_eq!(events.ctl(ep, 1, fd, &event, false), 0);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
+    assert_eq!(events.close(fd), 0);
+    assert_eq!(events.counter(1, 0), fd as i64);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
+    assert!(events.objects[0].is_some());
 }
