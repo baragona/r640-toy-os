@@ -363,6 +363,9 @@ pub(super) fn handle_syscall_exit(
         }
         let alive = group.forward_syscall(ram, &mut cpu.regs)?;
         cpu.spin_reply = group.syscall().waiting_endpoint_index();
+        if cpu.spin_reply.is_some() && ram.rpc_endpoints().service_wait.notify() {
+            BELLS.tick();
+        }
         if !alive {
             retire_process(group, id, nr, arg, is_auxiliary_process)?;
         }

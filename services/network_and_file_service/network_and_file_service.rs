@@ -5,7 +5,7 @@
 use crate::shared_memory_mappings::guest_memory_layout::{NetworkGrant, LAUNCH};
 use crate::shared_memory_mappings::{
     guest_memory_layout::{FRAME_CAPACITY, MAC_BYTES, PREFIX_BYTES, PREFIX_START, REQUEST_BYTES, TOKEN_BYTES},
-    SharedMappings,
+    IdlePoll, SharedMappings,
 };
 
 // Fixed Ethernet, IPv4 and UDP headers, as validated by ethernet_ipv4_udp::reply.
@@ -67,9 +67,13 @@ fn run_private(sockets: &mut crate::sockets::SocketService<'_>) -> ! {
     sockets.set_interface_mac(mac);
     let mut port = SharedMappings::component_endpoint();
     let mut out = [0; FRAME_CAPACITY];
+    let mut idle = IdlePoll::default();
     let mut pending = 0;
     loop {
+        let before = pending;
+        let mut received = false;
         if let Some(frame) = port.poll_ethernet_peer(&out, &mut pending) {
+            received = true;
             pending = sockets.receive(frame, &mac, &mut out).unwrap_or_else(|| {
                 if frame.get(12..14) != Some(&[8, 6]) { return 0; }
                 out[..frame.len()].copy_from_slice(frame);
@@ -77,7 +81,7 @@ fn run_private(sockets: &mut crate::sockets::SocketService<'_>) -> ! {
             });
         }
         if pending == 0 { pending = sockets.poll(&mut out).unwrap_or(0); }
-        core::hint::spin_loop();
+        idle.observe(sockets.take_progress() || received || pending != before);
     }
 }
 
@@ -92,11 +96,15 @@ pub fn run() -> ! {
 }
 
 fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
+    let mut idle = IdlePoll::default();
     let mut tcp = crate::tcp::TcpServer::new(80);
     let mut sockets = crate::sockets::SocketService::new(buffers);
     if crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
         let mut frame = [0; FRAME_CAPACITY];
-        loop { sockets.poll(&mut frame); core::hint::spin_loop(); }
+        loop {
+            sockets.poll(&mut frame);
+            idle.observe(sockets.take_progress());
+        }
     }
     if LAUNCH.workload_network == NetworkGrant::Private { run_private(&mut sockets); }
     let mut request_handler = SharedMappings::request_handler();
@@ -109,6 +117,7 @@ fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
     let mut sequence = 0u64;
     loop {
         if let Some(message) = driver.receive() {
+            idle.observe(true);
             if let Some((mac, data)) = message.split_first_chunk::<MAC_BYTES>() {
                 if let Some(n) = tcp
                     .receive(data, mac, &mut frame)
@@ -149,9 +158,11 @@ fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
             if WORKLOAD_LAN { driver.send(&frame[..n]); }
         }
         if let Some(n) = tcp.poll(&mut request_handler, &mut frame) {
+            idle.observe(true);
             driver.send(&frame[..n]);
         }
         if let Some(reply) = app.receive() {
+            idle.observe(true);
             if let Some((token, data)) = reply.split_first_chunk::<TOKEN_BYTES>() {
                 if pending_len >= UDP_DATA + PREFIX_BYTES
                     && data.len() == PREFIX_BYTES
@@ -163,6 +174,6 @@ fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
                 }
             }
         }
-        core::hint::spin_loop();
+        idle.observe(sockets.take_progress());
     }
 }

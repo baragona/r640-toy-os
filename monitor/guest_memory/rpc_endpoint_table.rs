@@ -16,6 +16,8 @@ impl EthernetPair {
 pub enum EthernetEnd { First, Second }
 const COMMAND_COUNT: usize = if guest_memory_layout::LAUNCH.has_fork_pool() { guest_memory_layout::MAX_FORK_VMS_PER_BANK } else { 0 };
 pub struct RpcEndpointTable {
+    pub(crate) service_wait: guest_memory_layout::PollWait,
+    driver_wait: guest_memory_layout::PollWait,
     pub(crate) fork_vm_commands: [MonitorLock<CommandLine>; COMMAND_COUNT],
     // Published once by the owning service before any client starts.
     pub(super) file_data: MonitorLock<Option<&'static [AtomicU8]>>,
@@ -65,6 +67,8 @@ impl RpcEndpointTable {
         Self {
             fork_vm_commands: [const { MonitorLock::new(CommandLine::new()) }; COMMAND_COUNT],
             file_data: MonitorLock::new(None),
+            service_wait: guest_memory_layout::PollWait::new(),
+            driver_wait: guest_memory_layout::PollWait::new(),
             ethernet: None, loopback: None, upstream_link: None,
             pages: [const { RpcPage::empty() }; RPC_ENDPOINT_COUNT],
             timed_endpoints: timed_endpoints::TimedEndpoints::new(),
@@ -176,6 +180,19 @@ impl RpcEndpointTable {
 
     pub fn packages(&self) -> guest_memory_layout::PackageDescriptorPool<'_> {
         guest_memory_layout::PackageDescriptorPool::replies(&self.pages[RpcDirection::SocketReturn.index()..])
+    }
+
+    pub(crate) fn poll_wait(&self, component: ComponentKind) -> Option<&guest_memory_layout::PollWait> {
+        match component {
+            ComponentKind::Service => Some(&self.service_wait),
+            ComponentKind::NicDriver => Some(&self.driver_wait),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_requests(&self) -> bool {
+        (0..guest_memory_layout::SOCKET_ENDPOINTS).any(|i|
+            self.socket_endpoint(i).is_some_and(|call| !call.has_send_credit()))
     }
 
     pub fn socket_endpoint(&self, endpoint_index: usize) -> Option<guest_memory_layout::RpcEndpoint<'_>> {

@@ -496,6 +496,11 @@ fn service_timers(ms: u64) {
         if role == ComponentKind::Service {
             ram.rpc_endpoints().advance_clocks(ms);
         }
+        // DMA, stream cursors and TCP deadlines can advance without an RPC.
+        // The tick below wakes idle cores after all poll waits are released.
+        if let Some(wait) = ram.rpc_endpoints().poll_wait(role) {
+            wait.expire();
+        }
     }
     for (id, state) in VCPU_SCHEDULES.iter().map(|vcpu| &vcpu.futex).enumerate() {
         // A published reply must eventually run its client even when the
@@ -1817,6 +1822,13 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
     let op = cpu.regs.gpr[0] as u32;
     if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
         handle_mapping_call(cpu, id, op)?;
+    } else if op == guest_memory_layout::IDLE_UNTIL_TICK_LEAF && !role.uses_linux_shim() {
+        let endpoints = RAM[vm_index(id)].rpc_endpoints();
+        let Some(wait) = endpoints.poll_wait(role) else { return Some(false) };
+        vmx::advance()?;
+        if tsc_ticks::clock(1).is_some() {
+            wait.park(|| role == ComponentKind::Service && endpoints.has_requests());
+        }
     } else if role == ComponentKind::Service && op == guest_memory_layout::RANDOM_WORD_LEAF {
         exit_dispatch::random_word(&mut cpu.regs)?;
     } else if op == guest_memory_layout::RETIRE_LEAF {
@@ -1826,7 +1838,13 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
     } else if role.uses_linux_shim() {
         exit_dispatch::linux_cpuid(&mut cpu.regs)?;
     } else if op == nic_driver_calls::LEAF && caps.wait(|space| space.get(0)) == Some(CapabilityRight::Device) {
-        let Some(result) = device.and_then(|d| d.call(cpu.regs.gpr[2] as u32)) else { return Some(false) };
+        let command = cpu.regs.gpr[2] as u32;
+        let Some(result) = device.and_then(|d| d.call(command)) else { return Some(false) };
+        if (nic_driver_calls::RX_TAIL..nic_driver_calls::TX_TAIL).contains(&command)
+            && RAM[vm_index(id)].rpc_endpoints().service_wait.notify()
+        {
+            BELLS.tick();
+        }
         cpu.regs.gpr[..4].copy_from_slice(&[u64::from(result as u32), 0, 0, result >> 32]);
         vmx::advance()?;
     } else {

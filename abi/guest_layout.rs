@@ -400,6 +400,7 @@ pub const LISTENER_READY_SIGNAL: u32 = 2;
 pub const EXEC_AFTER_LISTEN: bool = LAUNCH.container_exec_after_listen;
 pub const SOCKET_BELL_BASE: u32 = 4;
 pub const DOORBELL_LEAF: u32 = 0x40006402;
+pub const IDLE_UNTIL_TICK_LEAF: u32 = 0x4000_6403;
 pub const REGION_PAGES: usize = PRIVATE_ETHERNET as usize
     + (UPSTREAM_SERVICE && !PAIR_COPY) as usize + LOOPBACK_SERVICE as usize;
 pub const STREAM_BASE: usize = SOCKET_BASE + 2 * SOCKET_ENDPOINTS * 4096;

@@ -6,10 +6,7 @@ use crate::dma_descriptors::{RECEIVED, RX, SENDING, TX};
 // The boot CPU exclusively controls function zero. Descriptors and buffers have
 // identity DMA addresses; the NIC and CPU exchange ownership at the queue tails.
 
-use core::{
-    hint::spin_loop,
-    sync::atomic::{fence, Ordering, Ordering::Relaxed},
-};
+use core::sync::atomic::{fence, Ordering, Ordering::Relaxed};
 
 use toy_abi::nic_driver_calls;
 pub(crate) use nic_driver_calls::DESCRIPTOR_COUNT;
@@ -40,8 +37,10 @@ pub(super) fn run() -> ! {
     let mac = call(nic_driver_calls::START).to_le_bytes();
     scratch[..6].copy_from_slice(&mac[..6]);
     let (mut ri, mut ti) = (0, 0);
+    let mut idle = crate::shared_memory_mappings::IdlePoll::default();
     loop {
         if let Some(packet) = link.receive() {
+            idle.observe(true);
             if (14..=BUFFER).contains(&packet.len()) {
                 let t = &TX.0[ti];
                 if t.upper.load(Relaxed) & DONE != 0 {
@@ -60,9 +59,10 @@ pub(super) fn run() -> ! {
         let r = &RX.0[ri];
         let status = r.lower.load(Relaxed);
         if status & DONE == 0 {
-            spin_loop();
+            idle.observe(false);
             continue;
         }
+        idle.observe(true);
         fence(Ordering::SeqCst);
         let length = (r.upper.load(Relaxed) & 0xffff) as usize;
         // A completed, single-descriptor frame with no receive errors.
@@ -75,6 +75,7 @@ pub(super) fn run() -> ! {
         }
         // Restore the original DMA address after RX writeback, then release the slot.
         r.prepare_rx(&RECEIVED.0[ri]);
+        idle.observe(true);
         fence(Ordering::SeqCst);
         call(RX_TAIL + ri as u32);
         ri = (ri + 1) % DESCRIPTOR_COUNT;

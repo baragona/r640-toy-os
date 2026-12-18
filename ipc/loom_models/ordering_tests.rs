@@ -388,3 +388,22 @@ fn frame_length_and_payload_stay_together_until_acknowledged() {
             else if consumed { (None, [0, 0]) } else { (Some(2), [1, 2]) });
     });
 }
+
+#[test]
+fn publication_cannot_strand_a_polling_guest() {
+    use loom::sync::atomic::Ordering::{Acquire, Release};
+    loom::model(|| {
+        let state = Arc::new((reply_wait::PollWait::new(), AtomicU32::new(0)));
+        let sender = state.clone();
+        let publish = thread::spawn(move || {
+            sender.1.store(1, Release);
+            sender.0.notify();
+        });
+        state.0.park(|| state.1.load(Acquire) != 0);
+        publish.join().unwrap();
+        assert!(!state.0.is_parked());
+        state.0.park(|| false);
+        assert!(state.0.expire());
+        assert!(!state.0.expire());
+    });
+}

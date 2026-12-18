@@ -110,11 +110,13 @@ fn run_core(
             }
             VM_SCHEDULES[vm].placement.load(Ordering::Acquire) as usize & (1 << core) != 0
         };
-        let runnable = |vm, id: usize| {
+        let runnable = |vm: usize, id: usize| {
             if vm == MANAGER_BANK {
                 return !BELLS.is_sleeping(id);
             }
-            VCPU_SCHEDULES[id].admission.retiring() || (VCPU_SCHEDULES[id].admission.runnable() && !BELLS.is_sleeping(id))
+            VCPU_SCHEDULES[id].admission.retiring() || (VCPU_SCHEDULES[id].admission.runnable()
+                && !BELLS.is_sleeping(id)
+                && !RAM[vm].rpc_endpoints().poll_wait(COMPONENTS[vm]).is_some_and(|wait| wait.is_parked()))
         };
         let ready = run_queue::eligible(&QUEUE_BASES, QUEUE_MASKS, placed, runnable);
         if let Some(turn) = RUN_QUEUE.claim(ready, cursor) {

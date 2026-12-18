@@ -2,6 +2,8 @@
 
 This service VM answers the Linux socket, file, pipe and epoll calls that a container's shim forwards to it. It owns the TCP/IP stack on top of the [I350 NIC driver](../../drivers/i350_nic/), the read-only files packaged in the container image, and writable tmpfs directories. Local socket traffic uses memory streams; external traffic uses the TCP stack.
 
+After 32 quiet sweeps the service arms a wait and rechecks its request rings. An arriving RPC wakes the service. Each monitor tick releases any remaining waits so stream changes, DMA and deadlines can make progress without a notification. A quiet service checks again once per tick until work resumes. Processing a request counts as activity even when it produces no Ethernet frame.
+
 Current limitations: each service instance is trusted by the clients it serves. Private container deployments can run multiple instances. Storage is diskless and in-memory only. Table sizes and quotas are fixed at build time. Cargo builds the guest from [main.rs](main.rs). The host test harness is [socket_fuzz.rs](socket_fuzz.rs).
 
 - [file_storage_mappings.rs](file_storage_mappings.rs) — Linker-backed storage for the image index and writable files.

@@ -203,6 +203,7 @@ pub struct SocketService<'a> {
     native_progress: [[Option<StreamProgress>; ConnectionIndex::COUNT]; 3],
     dial_completion_pending: bool,
     endpoint_index: usize,
+    poll_progress: bool,
     waiting: [Option<PendingMessage>; SOCKET_ENDPOINTS],
     #[cfg(test)]
     pub retries: [usize; SOCKET_ENDPOINTS],
@@ -448,6 +449,7 @@ impl<'a> SocketService<'a> {
             dial_completion_pending: false,
             streams: core::array::from_fn(SocketStream::vacant),
             endpoint_index: 0,
+            poll_progress: false,
             waiting: [None; SOCKET_ENDPOINTS],
             #[cfg(test)]
             retries: [0; SOCKET_ENDPOINTS],
@@ -857,6 +859,12 @@ impl<'a> SocketService<'a> {
         Some(())
     }
 
+    // A completed RPC need not emit a packet. Keep its activity visible to
+    // the outer poll loop even when the packet result is None.
+    pub(crate) fn take_progress(&mut self) -> bool {
+        core::mem::take(&mut self.poll_progress)
+    }
+
     pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
         // Private streams need no TCP timer. Sample the endpoint clocks at
         // most once per poll, only for TCP dials, writes and retries.
@@ -877,6 +885,7 @@ impl<'a> SocketService<'a> {
             self.events.discard_rights(&mut self.files, pool.table(0)?);
         }
         let mut n = frame?;
+        self.poll_progress = true;
         if n < 34 || out[12..14] != [8, 0] || out[30..34] != crate::ethernet_ipv4_udp::ADDRESS { return Some(n); }
         // Deliver local TCP through the same receive path, without touching the NIC.
         let mac: [u8; 6] = out[..6].try_into().ok()?;
@@ -973,6 +982,7 @@ impl<'a> SocketService<'a> {
         self.select_endpoint(remaining)?;
         let mut call = [0; HEADER + LIMIT];
         let len = self.receive_request(&mut call)?;
+        self.poll_progress = true;
         self.handle_request(&call[..len], out, now)
     }
 
@@ -1000,6 +1010,7 @@ impl<'a> SocketService<'a> {
                 self.buffers.restore(self.endpoint_index, &mut self.reply[8..len]);
                 if SharedMappings::socket_reply(self.endpoint_index, &self.reply[..len]) {
                     self.waiting[self.endpoint_index] = None;
+                    self.poll_progress = true;
                 }
                 continue;
             }

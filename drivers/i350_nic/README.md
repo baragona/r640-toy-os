@@ -2,7 +2,7 @@
 
 This guest drives the R640's Intel I350 Ethernet controller. It fills the RX and TX descriptor rings, polls for completed frames and relays them to and from the [network and file service](../../services/network_and_file_service/) over an IPC link. Device start and queue-tail writes go through monitor calls, and VT-d limits the NIC's DMA to the driver's rings and buffers.
 
-Current limitations: the driver uses one RX and one TX queue on function zero, polls instead of using interrupts, and must run on the boot core. It handles single-descriptor frames only.
+The driver uses one RX and one TX queue on function zero and handles single-descriptor frames on the boot core. After 32 empty polls it yields until the next monitor tick. The first packet after a quiet period can therefore wait for a tick plus scheduling time. Hardware interrupts remain masked. Returning an RX descriptor also wakes the associated service if parked.
 
 - [main.rs](main.rs) — NIC driver entry point.
 - [driver.rs](driver.rs) — Driver main loop: ring setup, frame receive and transmit.

@@ -235,7 +235,10 @@ fn list_open_descriptors(service: &mut sockets::SocketService) {
     assert!(pids.contains(&1));
     let stat_pid = [NEWFSTATAT, (-100i64) as u64, 0, 0];
     for name in [b"/proc/1".as_slice(), b"/proc/1/"] {
+        service.take_progress();
         let (rc, metadata) = request(service, 0, stat_pid, name);
+        assert!(service.take_progress());
+        assert!(!service.take_progress());
         assert_eq!(rc, 0, "{name:?}");
         assert_eq!(u64::from_le_bytes(metadata[8..16].try_into().unwrap()), 0x20001);
         assert_eq!(u32::from_le_bytes(metadata[24..28].try_into().unwrap()), 0o40555);

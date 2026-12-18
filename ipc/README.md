@@ -191,7 +191,7 @@ The framing belongs to the test driver. The byte ring carries bytes.
 - [local_stream.rs](local_stream.rs): local stream sockets on per-connection page pairs.
 - [stream_read_ahead.rs](stream_read_ahead.rs): per-socket read-ahead buffer draining stream byte rings.
 - [package_table.rs](package_table.rs): per-process package-file descriptor tables in reply pages.
-- [reply_wait.rs](reply_wait.rs): park/wake handshake for RPC replies.
+- [reply_wait.rs](reply_wait.rs): arm and recheck for RPC replies and bounded service waits.
 - [rpc_endpoint.rs](rpc_endpoint.rs): RPC endpoint over a byte ring pair.
 - [service_request_encoding.rs](service_request_encoding.rs): wire format for syscalls forwarded to the service.
 - [shared_memory_mappings.rs](../guest_build/shared_memory_mappings.rs): linker-placed statics naming the shared pages per role.

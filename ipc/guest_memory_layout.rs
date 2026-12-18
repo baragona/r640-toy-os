@@ -11,6 +11,7 @@ use core::sync::atomic::{
 
 #[path = "reply_wait.rs"]
 mod reply_wait;
+pub use reply_wait::PollWait;
 #[path = "byte_ring.rs"]
 pub mod byte_ring;
 #[path = "shared_region.rs"]

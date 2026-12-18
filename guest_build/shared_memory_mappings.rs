@@ -227,3 +227,47 @@ fn peer_frames_survive_simultaneous_backpressure_in_order() {
     assert_eq!(frame, [3; 64]);
     assert_eq!(port.poll_ethernet_peer(&[], &mut pending).unwrap(), &[4; 64]);
 }
+
+// Poll through short gaps in a burst. After a quiet interval, yield until
+// a notification or the next scheduler tick. Every return requires a rescan.
+#[cfg(any(role = "service", role = "driver"))]
+#[derive(Default)]
+pub(crate) struct IdlePoll {
+    empty: u8,
+}
+
+#[cfg(any(role = "service", role = "driver"))]
+impl IdlePoll {
+    #[cfg(not(test))]
+    pub(crate) fn observe(&mut self, progress: bool) {
+        if self.should_park(progress) {
+            core::hint::black_box(core::arch::x86_64::__cpuid_count(
+                guest_memory_layout::IDLE_UNTIL_TICK_LEAF, 0));
+        } else if !progress {
+            core::hint::spin_loop();
+        }
+    }
+
+    fn should_park(&mut self, progress: bool) -> bool {
+        if progress {
+            self.empty = 0;
+        } else if self.empty < 32 {
+            self.empty += 1;
+        } else {
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(all(test, role = "service"))]
+#[test]
+fn quiet_pollers_repark_until_work_restarts_the_spin_budget() {
+    let mut poll = IdlePoll::default();
+    for _ in 0..2 {
+        assert!((0..32).all(|_| !poll.should_park(false)));
+        assert!(poll.should_park(false));
+        assert!(poll.should_park(false));
+        assert!(!poll.should_park(true));
+    }
+}

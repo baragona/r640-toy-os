@@ -6,3 +6,12 @@
 - [manager_dispatch.rs](manager_dispatch.rs) — Resource manager requests, container lifetime and hardware assignment.
 - [image_calls.rs](image_calls.rs) — Resolve process executable grants and install validated replacement images.
 - [syscall_dispatch.rs](syscall_dispatch.rs) — Dispatch syscall exits and publish the resulting process state.
+
+### Idle execution
+
+The scheduler skips a parked polling guest until its endpoint receives a wake or
+core 0 advances the millisecond clock. Retirement takes priority over parking.
+A poll wake cannot resume a suspended vCPU or satisfy a manager wait.
+Core 0 still polls the clock. Other idle cores use MONITOR/MWAIT where available
+and spin otherwise. If the clock is unavailable the monitor declines to park
+pollers because it cannot guarantee a rescan.
