@@ -346,7 +346,7 @@ fn sleeping_helper_becomes_eligible_on_wake_timeout_or_signal() {
     group.contexts[1].wait = None;
     group.contexts[1].term_wait = Some(0);
     assert!(group.helper_blocked(1));
-    group.contexts[1].pending_term = Some(1);
+    group.contexts[1].pending_term = Some(SignalInfo::Thread(1));
     assert!(!group.helper_blocked(1));
 }
 
@@ -905,4 +905,33 @@ fn private_futex_hint_survives_a_colliding_wake() {
     regs.gpr[5] = addr as u64;
     assert_eq!(group.call(&RAM, &mut regs), Some(1));
     assert_eq!(published(), 0);
+}
+
+#[test]
+fn process_term_wait_accepts_a_masked_parent_signal_once() {
+    use crate::guest_memory::{ExtendedPageTable, LinuxPages, STACK_TOP};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
+    let role = crate::guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION);
+    ExtendedPageTable::new().init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let mut group = ThreadGroup::new();
+    let set = STACK_TOP - 512;
+    let info = set + 16;
+    assert!(RAM.write(set, &TERM_MASK.to_le_bytes()));
+    assert!(RAM.write(RAM.signal_mask_address(0), &TERM_MASK.to_le_bytes()));
+    let mut regs = GuestRegisters::new();
+    regs.gpr[0] = 128;
+    regs.gpr[5] = set as u64;
+    regs.gpr[4] = info as u64;
+    regs.gpr[9] = 8;
+    assert_eq!(group.call(&RAM, &mut regs), Some(0));
+    let mut generation = 1;
+    assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(false));
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 77), TermAction::Consumed);
+    assert_eq!(group.prepare(0, &mut generation, &RAM, &mut regs), Some(true));
+    assert_eq!(regs.gpr[0], SIGTERM);
+    let mut bytes = [0; SIGINFO_BYTES];
+    assert!(RAM.read(info, &mut bytes));
+    assert_eq!(bytes, sender_info(SIGTERM, SI_USER, 77));
+    assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 78), TermAction::Deferred);
 }

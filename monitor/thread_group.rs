@@ -125,7 +125,7 @@ struct ScheduledThread {
     guest_ticks: u64,
     suspend_mask: Option<u64>,
     term_wait: Option<usize>, // Optional siginfo address, zero when the caller discards it.
-    pending_term: Option<u32>, // Sending process ID for SI_TKILL.
+    pending_term: Option<SignalInfo>,
     pending_signal: Option<SignalDelivery>,
     signal_return: Option<SignalReturn>,
     signal_stack: SignalStack,
@@ -501,6 +501,16 @@ impl ThreadGroup {
     // until a thread can take it, without overwriting another delivery.
     pub fn request_signal(&mut self, ram: &GuestRam, signal: FatalSignal, sender: u32) -> TermAction {
         let number = signal as u64;
+        // A synchronous waiter blocks SIGTERM for ordinary handler delivery.
+        // Complete one wait before consulting that mask or the disposition.
+        if matches!(signal, FatalSignal::Terminated) {
+            if let Some(waiter) = self.contexts.iter_mut().find(|t|
+                t.id != ThreadId::VACANT && t.term_wait.is_some() && t.pending_term.is_none())
+            {
+                waiter.pending_term = Some(SignalInfo::User(sender));
+                return TermAction::Consumed;
+            }
+        }
         let Some(action) = SignalDisposition::read(ram, number) else { return TermAction::Terminate };
         if action.signal.handler == 1 { return TermAction::Consumed; }
         let Some((_, t)) = self.contexts.iter_mut().enumerate().find(|(thread_index, t)| {
@@ -617,11 +627,11 @@ impl ThreadGroup {
             *generation = t.id.0;
         }
         if let Some(dst) = t.term_wait {
-            let Some(pid) = t.pending_term.take() else { return Some(false); };
+            let Some(sender) = t.pending_term.take() else { return Some(false); };
             t.term_wait = None;
             regs.gpr[0] = SIGTERM;
             if dst != 0 {
-                let info = sender_info(SIGTERM, SI_TKILL, pid);
+                let info = sender.record(SIGTERM);
                 if !ram.user_range(dst, info.len(), true) || !ram.write(dst, &info) { regs.gpr[0] = EFAULT; }
             }
         }
@@ -778,8 +788,8 @@ impl ThreadGroup {
                 thread.suspend_mask = Some(u64::from_ne_bytes(mask));
                 0
             }
-            // The database peer waits indefinitely for its own shutdown signal.
-            128 if core::ptr::eq(ram.rpc_endpoints(), &super::guest_memory::PEER_ENDPOINTS) => {
+            // Support indefinite SIGTERM waits in any process.
+            128 => {
                 if d != 8 { return Some(EINVAL); }
                 if !ram.user_range(a as usize, 8, false)
                     || b != 0 && !ram.user_range(b as usize, SIGINFO_BYTES, true) { return Some(EFAULT); }
@@ -787,14 +797,14 @@ impl ThreadGroup {
                 self.contexts[self.active].term_wait = Some(b as usize);
                 0
             }
-            234 if c == SIGTERM && core::ptr::eq(ram.rpc_endpoints(), &super::guest_memory::PEER_ENDPOINTS) => {
+            234 if c == SIGTERM => {
                 let pid = read64(ram, ram.process_ids_address(self.active)) as u32;
                 let Some(thread_index) = self.contexts.iter().position(|t| b != 0 && u64::from(t.id.0) == b && a == u64::from(pid))
                     else { return Some((-3i64) as u64); };
                 if self.contexts[thread_index].term_wait.is_none() && self.contexts[thread_index].temporary_mask().unwrap_or_else(|| read64(ram, ram.signal_mask_address(thread_index))) & TERM_MASK == 0 {
                     return Some((-95i64) as u64);
                 }
-                self.contexts[thread_index].pending_term = Some(pid);
+                self.contexts[thread_index].pending_term.get_or_insert(SignalInfo::Thread(pid));
                 0
             }
             // tgkill targets a live thread in this process. The endpoint

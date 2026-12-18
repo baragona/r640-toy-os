@@ -48,12 +48,14 @@ impl SignalStack {
 #[derive(Clone, Copy)]
 pub(super) enum SignalInfo {
     User(u32),
+    Thread(u32),
     ChildExit { pid: i32, status: i32 },
 }
 impl SignalInfo {
     pub(super) fn record(self, number: u64) -> [u8; SIGINFO_BYTES] {
         match self {
             Self::User(pid) => sender_info(number, SI_USER, pid),
+            Self::Thread(pid) => sender_info(number, SI_TKILL, pid),
             Self::ChildExit { pid, status } => {
                 let signal = status & 127;
                 // CLD_EXITED carries an exit code, CLD_KILLED a signal number.
