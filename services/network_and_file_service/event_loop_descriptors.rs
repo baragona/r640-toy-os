@@ -115,7 +115,7 @@ impl MessageDelivery {
 enum EventObject {
     Epoll,
     Counter(u64),
-    Reader { buffer: usize, eof: bool },
+    Reader { buffer: usize, writer: Option<usize> },
     Writer(Option<usize>),
     LocalSocket { backlog: usize, pending: Option<usize> },
     LocalStream { delivery: MessageDelivery, passcred: bool, peer: Option<usize>, peer_address: Option<LocalAddress>, read_closed: bool, write_closed: bool, buffer: Option<usize> },
@@ -287,7 +287,7 @@ impl<'a> EventDescriptors<'a> {
         // No reader owns this buffer. Discard any unread bytes before reuse.
         let pipe = &self.pipes.0[buffer];
         pipe.discard();
-        let r = self.add(EventObject::Reader { buffer, eof: false }, flags)?;
+        let r = self.add(EventObject::Reader { buffer, writer: None }, flags)?;
         let reader = self.index(r).unwrap();
         let w = match self.add(EventObject::Writer(Some(reader)), flags) {
             Ok(fd) => fd,
@@ -297,7 +297,9 @@ impl<'a> EventDescriptors<'a> {
             }
         };
         let writer = self.index(w).unwrap();
-        self.objects[reader].as_mut().unwrap().pipe_inode = Some(inode);
+        let input = self.objects[reader].as_mut().unwrap();
+        input.object = EventObject::Reader { buffer, writer: Some(writer) };
+        input.pipe_inode = Some(inode);
         self.objects[writer].as_mut().unwrap().pipe_inode = Some(inode);
         self.next_inode = next;
         Ok([r as i32, w as i32])
@@ -596,21 +598,18 @@ impl<'a> EventDescriptors<'a> {
                 }
             }
             EventObject::Writer(Some(reader)) => {
-                if let Some(EventDescriptor { object: EventObject::Reader { eof, .. }, .. }) = self.objects.get_mut(reader).and_then(Option::as_mut) {
-                    *eof = true;
+                if let Some(EventObject::Reader { writer, .. }) = self.objects[reader].as_mut().map(|d| &mut d.object) {
+                    *writer = None;
+                }
+            }
+            EventObject::Reader { writer: Some(writer), .. } => {
+                if let Some(EventObject::Writer(reader)) = self.objects[writer].as_mut().map(|d| &mut d.object) {
+                    *reader = None;
                 }
             }
             _ => {}
         }
         self.objects[index] = None;
-        // Disassociate a surviving writer before the reader number can be reused.
-        for d in self.objects.iter_mut().flatten() {
-            if let EventObject::Writer(r) = &mut d.object {
-                if *r == Some(index) {
-                    *r = None;
-                }
-            }
-        }
         self.watches.retain(|w| usize::from(w.owner) != index && w.target() != WatchTarget::Event(index));
     }
     pub fn forget(&mut self, fd: u64) {
@@ -717,12 +716,18 @@ impl<'a> EventDescriptors<'a> {
                 }
                 n as i64
             }
-            Some(EventObject::Reader { buffer, eof }) => {
+            Some(EventObject::Reader { buffer, writer }) => {
                 let queue = &pipes.0[*buffer];
-                let n = match queue.read_pipe(out, !*eof) {
+                let writer = *writer;
+                let n = match queue.read_pipe(out, writer.is_some()) {
                     Ok(n) => n,
                     Err(errno) => return errno,
                 };
+                // Atomic writes can block even when the ring is only partly full.
+                // Signal the open description, including watches in other processes.
+                if n != 0 {
+                    if let Some(i) = writer { self.rearm_target(WatchTarget::Event(i), 4); }
+                }
                 if queue.reader().available() == Ok(0) { self.drained(fd, 1); }
                 n as i64
             }
@@ -787,8 +792,6 @@ impl<'a> EventDescriptors<'a> {
                 let queue = &pipes.0[*buffer];
                 if let Err(errno) = queue.write_pipe(input) { return errno; }
                 if !input.is_empty() { self.rearm_target(WatchTarget::Event(r), 1); }
-                // Clear the edge before a reader makes room again.
-                if queue.writer().room() == Ok(0) { self.drained(fd, 4); }
                 input.len() as i64
             }
             _ => -22,
@@ -801,9 +804,9 @@ impl<'a> EventDescriptors<'a> {
         Some(match &self.objects.get(index)?.as_ref()?.object {
             EventObject::LocalSocket { pending, .. } => u32::from(pending.is_some()),
             EventObject::Counter(v) => u32::from(*v != 0) | (u32::from(*v < u64::MAX - 1) << 2),
-            EventObject::Reader { buffer, eof } => {
+            EventObject::Reader { buffer, writer } => {
                 let pending = self.pipes.0[*buffer].reader().available().ok()?;
-                u32::from(pending != 0) | (u32::from(*eof) << 4)
+                u32::from(pending != 0) | (u32::from(writer.is_none()) << 4)
             }
             EventObject::LocalStream { peer, buffer, read_closed, write_closed, delivery, .. } => {
                 let pending = buffer.is_some_and(|i| self.streams[i].reader().available() != Ok(0));
@@ -1997,4 +2000,45 @@ fn default_pool_covers_independent_process_tables() {
             assert_eq!(events.create(0), fd as i64);
         }
     }
+}
+
+#[test]
+fn partial_pipe_space_rearms_an_atomic_writer_after_a_read() {
+    let mut events = EventDescriptors::new();
+    let [reader, writer] = events.pipe(NONBLOCK).unwrap().map(|fd| fd as u64);
+    let ep = events.create(0) as u64;
+    let mut event = [0; 12];
+    event[..4].copy_from_slice(&(EDGE | 4).to_ne_bytes());
+    assert_eq!(events.ctl(ep, 1, writer, &event, false), 0);
+    assert_eq!(events.write(writer, &[1; PIPE_BYTES - 1]), PIPE_BYTES as i64 - 1);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
+    assert_eq!(events.write(writer, b"ab"), -11);
+    events.inherit(DescriptorFork::new(0, 1).unwrap()).unwrap();
+    assert_eq!(events.close(reader), 0);
+    events.select_process(1).unwrap();
+    assert_eq!(events.close(writer), 0);
+    assert_eq!(events.read(reader, &mut []), 0);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
+    assert_eq!(events.read(reader, &mut [0]), 1);
+    events.select_process(0).unwrap();
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
+    assert_eq!(events.write(writer, b"ab"), 2);
+}
+
+#[test]
+fn draining_a_closed_pipe_cannot_signal_a_reused_writer_index() {
+    let mut events = EventDescriptors::new();
+    let [reader, writer] = events.pipe(0).unwrap().map(|fd| fd as u64);
+    let ep = events.create(0) as u64;
+    assert_eq!(events.write(writer, b"x"), 1);
+    assert_eq!(events.close(writer), 0);
+    assert_eq!(events.counter(0, 0), writer as i64);
+    let mut event = [0; 12];
+    event[..4].copy_from_slice(&(EDGE | 4).to_ne_bytes());
+    assert_eq!(events.ctl(ep, 1, writer, &event, false), 0);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 1);
+    assert_eq!(events.read(reader, &mut [0]), 1);
+    assert_eq!(events.read(reader, &mut [0]), 0);
+    assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
 }
