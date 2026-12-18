@@ -176,17 +176,21 @@ RUN --mount=type=bind,target=/checkout cd /checkout && \
     python3 -B -m unittest discover -s diagnostics && \
     python3 -B -m unittest discover -s workloads
 
-# Exercise the client side of shared loopback even on a default image build.
+# Exercise the loopback client and the listener with two outbound grants.
 RUN --mount=type=bind,target=/checkout cd /checkout && \
     mkdir /tmp/empty && python3 workloads/embed_workload_files.py /tmp/empty /tmp/package.rs httpd && \
-    WORKLOAD_FILES=/tmp/package.rs LAUNCH_EXEC=1 LINUX_EXECUTABLE=httpd LINUX_EXEC_CHILD=/bin/true \
+    export WORKLOAD_FILES=/tmp/package.rs LAUNCH_EXEC=1 LINUX_EXECUTABLE=httpd LINUX_EXEC_CHILD=/bin/true \
     LINUX_MODE=container LINUX_WORKER_VCPUS=1 LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 \
     TOY_IPV4=0x0a4e0002 TOY_GATEWAY=0x0a4e0001 WORKLOAD_NETWORK=private \
     PRIVATE_STREAM=1 STREAM_PEER_IPV4=0x0a4e0003 STREAM_PEER_PORT=8000 \
-    SHARED_LOOPBACK=1 LOOPBACK_CLIENT=1 EXTRA_STREAM_CONNECTIONS=11 \
-    TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null \
+    SHARED_LOOPBACK=1 EXTRA_STREAM_CONNECTIONS=11 \
+    TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null && \
+    LOOPBACK_CLIENT=1 rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
+      -o /tmp/loopback-check && /tmp/loopback-check --test-threads=1 && \
+    LOOPBACK_CLIENT=0 SECOND_STREAM_IPV4=0x0a4e0004 SECOND_STREAM_PORT=8001 \
+    SECOND_STREAM_IMAGE_FILES=/tmp/package.rs LOOPBACK_IMAGE_FILES=/tmp/package.rs \
     rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
-      -o /tmp/loopback-check && /tmp/loopback-check --test-threads=1
+      -o /tmp/listener-check && /tmp/listener-check --test-threads=1
 
 FROM scratch AS production
 COPY --from=production-check /src/target/x86_64-unknown-uefi/release/toy.efi /

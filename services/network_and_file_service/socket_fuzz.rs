@@ -989,12 +989,12 @@ fn loopback_with_upstreams(service: &mut sockets::SocketService, listener: u64) 
     assert_ne!(addr, other_addr);
     assert_eq!(parallel.write(b"P"), Ok(1));
     assert_eq!(request(service, 0, [READ, other, 0, 1], &[]), (1, vec![b'P']));
-    assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
-    parallel.release();
     refill_between_sweeps(service, client, &browser);
     let mut dial = |peer: &LocalStream, ip: [u8; 4], port: u16| {
+        peer.rearm();
         peer.set_listening(true);
-        let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
+        let number = request(service, 0, [SOCKET, 2, 1, 6], &[]).0;
+        let fd = u64::try_from(number).unwrap_or_else(|_| panic!("upstream socket returned {number}"));
         let mut address = [0; 16];
         address[..2].copy_from_slice(&2u16.to_ne_bytes());
         address[2..4].copy_from_slice(&port.to_be_bytes());
@@ -1005,6 +1005,37 @@ fn loopback_with_upstreams(service: &mut sockets::SocketService, listener: u64) 
     };
     let first = dial(&db, ethernet_ipv4_udp::STREAM_PEER.unwrap(), sockets::STREAM_PEER_PORT);
     let second = dial(&cache, ethernet_ipv4_udp::UPSTREAM_STREAM_PEER.unwrap(), sockets::UPSTREAM_STREAM_PORT);
+    // An active listener and its client must leave both outbound grants usable.
+    let mut extra = Vec::new();
+    for (grant, ip, port) in [
+        (0, ethernet_ipv4_udp::STREAM_PEER.unwrap(), sockets::STREAM_PEER_PORT),
+        (1, ethernet_ipv4_udp::UPSTREAM_STREAM_PEER.unwrap(), sockets::UPSTREAM_STREAM_PORT),
+    ] {
+        for index in 1..guest_memory_layout::local_stream::ConnectionIndex::COUNT {
+            let peer = remote_stream(grant, index);
+            let fd = dial(&peer, ip, port);
+            let tag = [grant as u8, index as u8];
+            assert_eq!(peer.write(&tag), Ok(tag.len()));
+            extra.push((fd, peer, tag));
+        }
+    }
+    for index in 2..guest_memory_layout::local_stream::ConnectionIndex::COUNT {
+        let peer = remote_stream(2, index);
+        peer.connect().unwrap();
+        let accepted = request(service, 0, [ACCEPT, listener, 1, 0], &[]).0;
+        let fd = u64::try_from(accepted).unwrap_or_else(|_| panic!("accept {index} returned {accepted}"));
+        let tag = [2, index as u8];
+        assert_eq!(peer.write(&tag), Ok(tag.len()));
+        extra.push((fd, peer, tag));
+    }
+    assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
+    parallel.release();
+    for (fd, peer, tag) in extra {
+        assert_eq!(request(service, 0, [READ, fd, 0, 2], &[]), (2, tag.to_vec()));
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        peer.release();
+        peer.set_listening(false);
+    }
     assert_eq!(browser.write(b"H"), Ok(1));
     assert_eq!(db.write(b"D"), Ok(1));
     assert_eq!(cache.write(b"C"), Ok(1));
