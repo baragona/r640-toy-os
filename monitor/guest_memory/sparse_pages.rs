@@ -203,14 +203,18 @@ impl SparsePages {
         // transitions. A fault must never silently override RW or RX.
         if revoke && matches!(prot, Some(3 | 5)) {
             if !self.in_code(start) || !self.in_code(end - 1) { return Err(22); }
-            if !self.runs.iter().any(overlaps) {
-                if prot != Some(3) { return Err(ENOMEM); }
-                self.allocate(ram, start, end, false)?;
+            // Explicit transitions cannot claim fault-managed pages. Check the
+            // entire range before allocating gaps or changing any permissions.
+            if self.runs.iter().any(|r| overlaps(r) && r.auto_flip) { return Err(ENOMEM); }
+            if prot == Some(3) {
+                self.commit_gaps(ram, start, end)?;
+            } else if !self.permits(ram, start, end - start, 0) {
+                return Err(ENOMEM);
             }
-            let run = self.runs.iter().find(|r| !r.auto_flip && r.contains(start) && end <= r.end)
-                .ok_or(ENOMEM)?;
-            for addr in (start..end).step_by(PAGE) {
-                self.flip(ram, addr, run.frame + (addr - run.start), prot == Some(5)).ok_or(ENOMEM)?;
+            for run in self.runs.iter().filter(|r| overlaps(r)) {
+                for addr in (start.max(run.start)..end.min(run.end)).step_by(PAGE) {
+                    self.flip(ram, addr, run.frame + (addr - run.start), prot == Some(5)).ok_or(ENOMEM)?;
+                }
             }
             return Ok(());
         }
@@ -654,7 +658,33 @@ fn sparse_commit_code_changes_one_page_at_a_time_and_revokes_on_unmap() {
     ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
     RAM.change_anonymous(builtins, PAGE, Some(3)).unwrap();
     assert!(!RAM.executable_address(builtins as u64));
+    assert_eq!(RAM.change_anonymous(base, 2 * PAGE, Some(5)), Err(ENOMEM));
+    assert!(RAM.user_range(base, PAGE, true));
+    assert!(RAM.user_range(builtins, PAGE, true));
     assert!(RAM.write(builtins, b"patch"));
+    RAM.change_anonymous(base, size, None).unwrap();
+    // Allocate in reverse order so virtual neighbors have independent runs.
+    let base = RAM.reserve_address_space(START, size).unwrap();
+    RAM.change_anonymous(base, size, Some(7)).unwrap();
+    RAM.change_anonymous(base + PAGE, PAGE, Some(3)).unwrap();
+    assert!(RAM.write(base + PAGE, b"keep"));
+    assert_eq!(RAM.change_anonymous(base, 2 * PAGE, Some(5)), Err(ENOMEM));
+    assert!(RAM.user_range(base + PAGE, PAGE, true));
+    RAM.change_anonymous(base, 2 * PAGE, Some(3)).unwrap();
+    assert!(RAM.read(base + PAGE, &mut bytes));
+    assert_eq!(&bytes, b"keep");
+    assert_eq!(RAM.change_anonymous(base, 3 * PAGE, Some(3)), Err(ENOMEM));
+    RAM.change_anonymous(base, 2 * PAGE, Some(5)).unwrap();
+    for addr in [base, base + PAGE] {
+        assert!(RAM.executable_address(addr as u64));
+        assert!(!RAM.write(addr, b"patch"));
+    }
+    ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
+    RAM.change_anonymous(base, 2 * PAGE, Some(3)).unwrap();
+    for addr in [base, base + PAGE] {
+        assert!(!RAM.executable_address(addr as u64));
+        assert!(RAM.write(addr, b"patch"));
+    }
     RAM.change_anonymous(base, size, None).unwrap();
     ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
 }
