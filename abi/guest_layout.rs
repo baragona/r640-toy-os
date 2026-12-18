@@ -128,8 +128,10 @@ pub const LARGE_SERVICE_STACK: bool = FORK_VM_COUNT != 0
     || mounted(LAUNCH.peer_tmpfs_mib)
     || mounted(LAUNCH.loopback_tmpfs_mib);
 const DEFAULT_TMPFS_FILE_COUNT: usize = 192;
+pub const MAX_TMPFS_DIRECTORIES: usize = 512;
 pub const fn tmpfs_file_count(value: Option<&str>) -> usize {
-    let count = budget(value, DEFAULT_TMPFS_FILE_COUNT, 384);
+    // The directory table reserves half the base file count by default.
+    let count = budget(value, DEFAULT_TMPFS_FILE_COUNT, 2 * MAX_TMPFS_DIRECTORIES);
     assert!(count >= 32);
     count
 }
@@ -139,16 +141,35 @@ pub const fn tmpfs_file_count(value: Option<&str>) -> usize {
 // Large metadata arrays also have temporary copies during service startup.
 // The expanded file/path budgets can put the initial frame above 1 MiB.
 // Use the same workload options in the linker layout and the monitor.
-const EXPANDED_METADATA: bool = tmpfs_file_count(LAUNCH.workload_tmpfs_files) > DEFAULT_TMPFS_FILE_COUNT
-    || tmpfs_file_count(LAUNCH.peer_tmpfs_files) > DEFAULT_TMPFS_FILE_COUNT
-    || tmpfs_file_count(LAUNCH.loopback_tmpfs_files) > DEFAULT_TMPFS_FILE_COUNT
-    || LAUNCH.workload_tmpfs_path_bytes.resolve(112, 256) > 112;
+const MAX_MOUNT_FILES: usize = maximum(&[
+    tmpfs_file_count(LAUNCH.workload_tmpfs_files),
+    tmpfs_file_count(LAUNCH.peer_tmpfs_files),
+    tmpfs_file_count(LAUNCH.loopback_tmpfs_files),
+]);
+
+// All services and the monitor must agree on the offset of the first data
+// block, including services whose own mount is smaller than the largest.
+const fn metadata_stack_bytes(files: usize) -> usize {
+    let tiers = files.div_ceil(DEFAULT_TMPFS_FILE_COUNT);
+    tiers.next_power_of_two() << 20
+}
+
 // Wide records scale with endpoint count. Keep their backing storage out
 // of the fixed low image when the service has a guarded stack grant.
 pub const STACK_SOCKET_BUFFERS: bool = LARGE_SERVICE_STACK
     && (SOCKET_PAYLOAD > 1024 || SOCKET_PAYLOAD * SOCKET_ENDPOINTS >= 48 * 1024);
 pub const SERVICE_STACK_BYTES: usize = if !LARGE_SERVICE_STACK { 0 }
-    else if EXPANDED_METADATA || STACK_SOCKET_BUFFERS { 2 << 20 } else { 1 << 20 };
+    else {
+        let wide = LAUNCH.workload_tmpfs_path_bytes.resolve(112, 256) > 112 || STACK_SOCKET_BUFFERS;
+        maximum(&[metadata_stack_bytes(MAX_MOUNT_FILES), if wide { 2 << 20 } else { 1 << 20 }])
+    };
+
+#[test]
+fn metadata_stack_grows_with_the_mount_file_budget() {
+    for (count, mib) in [(32, 1), (192, 1), (193, 2), (384, 2), (385, 4), (768, 4), (1024, 8)] {
+        assert_eq!(metadata_stack_bytes(count), mib << 20);
+    }
+}
 const _: () = assert!(!LAUNCH.has_fork_pool() || PRIVATE_ETHERNET && LAUNCH.container && CORE_THREADS == 1);
 pub const FORK_VM_COUNT: usize = if CORE_THREADS > 1 { 8 } else { SERVICE_FORK_VMS + APPLICATION_CHILDREN };
 // The monitor schedules global VM indices. A service sees only the local

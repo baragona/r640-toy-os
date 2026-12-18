@@ -75,7 +75,7 @@ docker buildx build --build-context linux-payload="$stage/payload" \
 
 For a writable directory in the primary container, set
 `WORKLOAD_TMPFS_PATH=/data`. Its metadata shares the service stack.
-`WORKLOAD_TMPFS_SLOTS` sets the base file count from 32 to 384 (default 192).
+`WORKLOAD_TMPFS_SLOTS` sets the base file count from 32 to 1,024 (default 192).
 Set `PEER_TMPFS_SLOTS` and `LOOPBACK_TMPFS_SLOTS` independently for their
 respective mounts. Each service has its own file pool and byte quota.
 Large-stack builds double that count. The directory limit defaults to half
@@ -83,8 +83,10 @@ the base count. Set `WORKLOAD_TMPFS_DIRS` to reserve 16 to 512 directory
 slots, including the mount point. `WORKLOAD_TMPFS_PATH_BYTES` reserves 112 to
 256 bytes per full directory path (default 112). File paths reserve the larger
 of that setting and 192 bytes. Longer paths increase metadata storage even for
-unused slots. Requesting more than 192 base slots or more than 112 path bytes
-raises the shared service stack size setting from 1 MiB to 2 MiB per service VM.
+unused slots. The largest mount determines the stack reservation for each
+service VM. Up to 192, 384, 768 and 1,024 base files require 1, 2, 4 and 8 MiB
+respectively. Wide socket buffers or paths longer than 112 bytes require at
+least 2 MiB.
 Each large service gets a private guarded stack even without a mounted filesystem.
 Set the separate data quota with `WORKLOAD_TMPFS_MIB`.
 
