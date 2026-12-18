@@ -34,6 +34,7 @@ The firmware, PXE path, monitor, resource manager and shared network and file se
 ### Isolation and communication
 
 - **Keep the monitor small.** Retain EPT, DMA isolation, physical grants, revocation and vCPU lifecycle. [Move process page tables, CR3 switching, fork and mmap into each container’s shim](diagnostics/syscall_exits.md#process-boundary). Processes in one container share the fate of that shim. Isolate containers, drivers and services from one another.
+- **Run no daemons.** The OS is a library that each workload calls when it needs it, plus a monitor that multiplexes hardware. Nothing runs unless a workload request or hardware event needs it. Link per-container file and network stacks into the shim. Give each container its own hardware queues rather than a broker. Deliver timers and completions as events to the owning container. Run resource management and the control plane only in response to requests. Keep shared arbiters minimal and off steady-state paths.
 - **Communicate directly.** Use [byte rings](ipc/byte_ring.rs), [regions](ipc/shared_region.rs) and doorbells for pairs and groups. Share buffering and notification code across pipes, RPC, sockets and NIC queues. Local socket traffic should travel over memory streams. Use the TCP stack for external traffic.
 - **Give shared state one writer.** Each producer owns its byte ring and each reader owns its cursor. Snapshot peer indices, check bounds and copy bytes before parsing. Peer data cannot confer a grant or supply a trusted pointer. Withdraw mappings before reusing pages.
 
