@@ -781,11 +781,13 @@ impl GuestRam {
         self.high()?.clear_bytes(start, end)
     }
 
-    fn grant_heap_data(&self, start: usize, end: usize) -> Option<()> {
+    // The mapping stop covers the whole range. Pin the contiguous backing once
+    // and publish one generation after all changed leaves are installed.
+    fn set_heap_views(&self, start: usize, end: usize, execute: bool) -> Option<()> {
         let Some(views) = self.file_views() else { return Some(()); };
         let mut changed = false;
         OwnedPage::visit_heap(self, start, end, |page, frame| {
-            changed |= views.protect(page, frame, false);
+            changed |= views.protect(page, frame, execute);
             Some(())
         })?;
         if changed { self.mapping_changed(); }
@@ -924,7 +926,7 @@ impl GuestRam {
         {
             return old;
         }
-        if after > before && self.clear_private_heap(before, after).and_then(|()| self.grant_heap_data(before, after)).is_none() { return old; }
+        if after > before && self.clear_private_heap(before, after).and_then(|()| self.set_heap_views(before, after, false)).is_none() { return old; }
         for page in (before.min(after)..before.max(after)).step_by(PAGE) {
             if after > before {
                 self.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhys(page)));
@@ -1025,7 +1027,7 @@ impl GuestRam {
     pub fn map_anonymous(&self, len: usize, prot: u8) -> Result<usize, i32> {
         if !matches!(prot, 0 | 1 | 3) { return Err(22); }
         let (first, end) = self.allocate_heap(len)?;
-        self.grant_heap_data(first, end).ok_or(12)?;
+        self.set_heap_views(first, end, false).ok_or(12)?;
         for p in (first..end).step_by(PAGE) {
             self.anon_protection(p, prot);
         }
@@ -1057,11 +1059,9 @@ impl GuestRam {
         } else { self.map_anonymous(len, 0)? };
         let size = len.checked_next_multiple_of(PAGE).ok_or(22)?;
         let source = &data[offset..];
-        self.write(dest, &source[..source.len().min(size)]);
+        if !self.write(dest, &source[..source.len().min(size)]) { return Err(12); }
+        if prot == 5 { self.set_heap_views(dest, dest + size, true).ok_or(12)?; }
         for page in (dest..dest + size).step_by(PAGE) {
-            if prot == 5 {
-                if self.file_views().ok_or(22)?.protect(page, OwnedPage::ram(self, GuestPhys(page)).ok_or(12)?, true) { self.mapping_changed(); }
-            }
             self.anon_protection(page, prot);
         }
         Ok(dest)
@@ -1168,7 +1168,7 @@ impl GuestRam {
         if !zero && prot == Some(3) && pages.clone().any(|p| self.1[p / PAGE].load(Relaxed) & IMMUTABLE != 0) {
             return Err(13);
         }
-        for page in pages.clone() { self.revoke_file_exec(page); }
+        self.set_heap_views(addr, end, false).ok_or(12)?;
         if zero {
             self.clear_private_heap(addr, end).ok_or(12)?;
         }

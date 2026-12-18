@@ -2117,3 +2117,31 @@ mod service_fixtures {
     pub(crate) mod event_loop_descriptors;
 }
 use service_fixtures::*;
+
+#[test]
+fn contiguous_file_views_publish_one_generation_per_transition() {
+    if guest_memory::workload::FILES.is_empty() { return; }
+    static HEAP_PAGES: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HEAP_PAGES);
+    let role = guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION);
+    let mut ept = ExtendedPageTable::new();
+    ept.init(&RAM, role, crate::TEST_PROGRAM).unwrap();
+    let initial = RAM.ept_generation().value();
+    let length = 3 * PAGE;
+    let start = RAM.map_file(&[0xc3], 0, 0, length, 5, false).unwrap();
+    assert_eq!(RAM.ept_generation().value(), initial + 1);
+    for page in (start..start + length).step_by(PAGE) {
+        assert_eq!(ept.permissions(page), 1);
+        assert_eq!(ept.permissions(page + guest_memory::LINUX_END), 5);
+    }
+    ept.check_isolation(&RAM, role);
+    RAM.change_anonymous(start, length, Some(3)).unwrap();
+    assert_eq!(RAM.ept_generation().value(), initial + 2);
+    for page in (start..start + length).step_by(PAGE) {
+        assert_eq!(ept.permissions(page), 3);
+        assert_eq!(ept.permissions(page + guest_memory::LINUX_END), 0);
+    }
+    RAM.change_anonymous(start, length, None).unwrap();
+    assert_eq!(RAM.ept_generation().value(), initial + 2);
+    ept.check_isolation(&RAM, role);
+}
