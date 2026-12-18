@@ -14,7 +14,7 @@ case " $* " in
     *" monitor/monitor_tests.rs "*)
         host_rustc --test linux_abi/lib.rs -o "$dir/linux_abi_tests"
         "$dir/linux_abi_tests" --test-threads=1
-        host_rustc --crate-type rlib --crate-name toy_linux_abi linux_abi/lib.rs --out-dir "$dir"
+        host_rustc -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes --crate-type rlib --crate-name toy_linux_abi linux_abi/lib.rs --out-dir "$dir"
         set -- --extern toy_linux_abi="$dir/libtoy_linux_abi.rlib" "$@"
         ;;
 esac

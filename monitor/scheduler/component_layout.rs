@@ -22,8 +22,8 @@ const BASE_COMPONENTS: [ComponentKind; 5] = [
         ComponentKind::Process(match LAUNCH.auxiliary {
             AuxiliaryGrant::None => ProcessGrants::AUXILIARY_RESPONSE,
             AuxiliaryGrant::StoragePair { .. } => ProcessGrants::single(guest_memory_layout::AUXILIARY_ENDPOINT),
-            AuxiliaryGrant::StreamWriter => ProcessGrants::stream_writer(),
-            AuxiliaryGrant::ForkGroup => ProcessGrants::FORK_GROUP,
+            AuxiliaryGrant::StreamWriter { .. } => ProcessGrants::stream_writer(),
+            AuxiliaryGrant::ForkGroup { .. } => ProcessGrants::FORK_GROUP,
         })
     },
     ComponentKind::Process(ProcessGrants::APPLICATION),

@@ -18,6 +18,7 @@ Current limitations: each service instance is trusted by the clients it serves. 
 - [ethernet_ipv4_udp.rs](ethernet_ipv4_udp.rs) — Address configuration, checksums and ARP, ICMP echo and UDP replies.
 - [ipv4_route_config.rs](ipv4_route_config.rs) — Next-hop selection and ARP request building and parsing.
 - [event_loop_descriptors.rs](event_loop_descriptors.rs) — Per-process epoll, pipe and local Unix socket objects.
+- [event_loop_tests.rs](event_loop_descriptors/event_loop_tests.rs) — Pipe, socket and readiness tests.
 - [descriptor_passing_scm_rights.rs](event_loop_descriptors/descriptor_passing_scm_rights.rs) — Queues SCM_RIGHTS descriptors in flight between processes.
 - [open_descriptions.rs](open_descriptions.rs) — Per-process descriptor tables with fork and close-on-exec handling.
 - [process_descriptor_tables.rs](sockets/process_descriptor_tables.rs) — Per-process standard streams, console aliases and listener entries.

@@ -12,7 +12,10 @@ impl SocketService<'_> {
                 if LAUNCH.auxiliary.has_stream_writer()
                     && self.has_stream_bridge
                     && fd == STREAM_BRIDGE_FD
-                    && body.get(..8) == Some(&[2, 0, 0x1f, 0x91, 127, 0, 0, 1]) =>
+                    && body.get(..2) == Some(&[2, 0])
+                    && body.get(4..8) == Some(&LOOPBACK)
+                    && LAUNCH.auxiliary.bridge_port().is_some_and(|port|
+                        body[2..4] == port.to_be_bytes()) =>
             {
                 self.stream_bridge.attach()
             }

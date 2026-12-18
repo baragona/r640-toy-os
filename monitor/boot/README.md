@@ -1,6 +1,6 @@
 # Monitor boot
 
-Code that runs while taking the machine over from UEFI firmware and bringing up the hardware the monitor relies on. It reads ACPI tables while firmware memory is still mapped, selects and isolates the I350 NIC on PCIe, sets up CPU descriptor tables, calibrates the TSC and starts the application processors. These files are pulled into the [monitor](../) and [main.rs](../main.rs) via `#[path]`. Only the R640's hardware layout (one NIC function below a root port, one covering VT-d unit) is supported.
+Code that runs while taking the machine over from UEFI firmware and bringing up the hardware the monitor relies on. It reads ACPI tables while firmware memory is still mapped, selects and isolates the I350 NIC on PCIe, sets up CPU descriptor tables, calibrates the TSC and starts the application processors. The [boot module](../boot.rs) groups these files and exposes firmware parsers to host tests. Only the R640's hardware layout (one NIC function below a root port, one covering VT-d unit) is supported.
 
 - [acpi.rs](acpi.rs) — checked ACPI table lookup by signature.
 - [ap_trampoline.S](ap_trampoline.S) — real-mode SIPI trampoline into long mode.

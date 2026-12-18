@@ -1453,12 +1453,17 @@ fn seed_stream(service: &mut sockets::SocketService, mac: &[u8; 6]) {
         let streams = shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex::COUNT
             + if shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE { 2 } else { 0 };
         assert_eq!(fd, 4 + streams as u64);
+        let mut target = [2, 0, 0, 0, 127, 0, 0, 1];
+        let port = LAUNCH.auxiliary.bridge_port().unwrap();
+        target[2..4].copy_from_slice(&(port ^ 1).to_be_bytes());
+        assert_eq!(request(service, 0, [service_request_encoding::CONNECT, fd, 0, 0], &target).0, -13);
+        target[2..4].copy_from_slice(&port.to_be_bytes());
         assert_eq!(
             request(
                 service,
                 0,
                 [service_request_encoding::CONNECT, fd, 0, 0],
-                &[2, 0, 0x1f, 0x91, 127, 0, 0, 1]
+                &target
             )
             .0,
             0

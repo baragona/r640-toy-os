@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Source after resolving the image entry point and before building any guest.
+if [ "${LINUX_RESTART_ON_TEMPFAIL:-0}" = 1 ]; then export LAUNCH_RESTART_STATUS=75; fi
 if [ "${LINUX_MODE:-}" = python-prefork ]; then export AUXILIARY_GRANT=fork-group; fi
 if [ -n "${LINUX_EXEC_CHILD:-}" ]; then export LAUNCH_EXEC=1; fi
 case "${LINUX_MODE:-}" in
@@ -24,7 +25,7 @@ case "${LINUX_MODE:-}" in
 esac
 if [ "${LINUX_MODE:-}" != container ]; then
     case "${LINUX_EXECUTABLE:-}" in
-        dropbearmulti) export AUXILIARY_GRANT=stream-writer ;;
+        dropbearmulti) export AUXILIARY_GRANT=stream-writer LAUNCH_BRIDGE_PORT=8081 ;;
         mawk) export IMAGE_HEAP_PAGES=2048 ;;
         redis-server|haproxy|memcached) export IMAGE_MEMORY_MIB=64 ;;
     esac

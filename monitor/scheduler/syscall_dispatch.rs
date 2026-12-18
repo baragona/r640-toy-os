@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Dispatch syscall exits and publish the resulting process state.
+use super::fork_exec::{fork_child, handle_vfork_exec};
 use super::{
     AtomicU64, BELLS, COMPONENTS, ComponentKind, DIAGNOSTIC, EXEC_GROUP_THREADS, EXEC_LEASE,
     EXIT_PAGES, FORK_GROUP, FORK_THREADS, FORK_VMS, FORK_VM_QUEUE_BASE,
     ForkState, GuestRam, LAUNCH, LINUX_ID, ORIGINAL_VMS, Ordering, PROFILE, ProcessGrants,
-    QUEUE_BASES, RAM, RESTART_ON_TEMPFAIL, RESTART_REQUESTED, RUN_START, THREADS, VCPU_SCHEDULES,
-    VM_SCHEDULES, VmId, affinity, check_tables, core_rendezvous, elapsed_ms, fork_child,
+    QUEUE_BASES, RAM, RESTART_REQUESTED, RUN_START, THREADS, VCPU_SCHEDULES,
+    VM_SCHEDULES, VmId, affinity, check_tables, core_rendezvous, elapsed_ms,
     fork_vm_generation, fork_vm_report, forwarded_linux_syscalls, guest_memory,
-    guest_memory_layout, handle_image_call, handle_vfork_exec, initialize_image, process_tree,
+    guest_memory_layout, handle_image_call, initialize_image, process_tree,
     publish_fork_vm_helpers, publish_fork_vm_termination, publish_thread_contexts, report_exit,
     same_container, serial_progress_log, signal_fork_vm, start_application_processors,
     stop_fork_vm_vcpus, thread_group, vm_index, vmcs_fields, vmx, wake_finished_futex,
@@ -462,10 +463,9 @@ fn publish_syscall_effects(group: &thread_group::ThreadGroup, id: usize, nr: u64
 
 fn retire_process(group: &mut thread_group::ThreadGroup, id: usize, nr: u64, arg: u64, is_auxiliary_process: bool) -> Option<()> {
     let ram = &RAM[vm_index(id)];
-    if RESTART_ON_TEMPFAIL
+    if LAUNCH.auxiliary.restart_status().map(u64::from) == Some(arg)
         && id == LINUX_ID
         && nr == 231
-        && arg == 75
         && group.live_mask() == 1
         && EXEC_LEASE.state() == ForkState::Idle
         && FORK_THREADS.wait(|fork_vm| fork_vm.live_mask() == 0)

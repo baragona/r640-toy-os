@@ -57,7 +57,7 @@ class LaunchRecipeTests(unittest.TestCase):
         recipe = Path(__file__).with_name("launch_profile.sh").resolve()
         for mode, executable, diagnostic, entry, expected in [
             ("arithmetic", "httpd", "0", "", set()),
-            ("", "dropbearmulti", "0", "", {"AUXILIARY_GRANT=stream-writer"}),
+            ("", "dropbearmulti", "0", "", {"AUXILIARY_GRANT=stream-writer", "LAUNCH_BRIDGE_PORT=8081"}),
             ("sqlite-contention", "sqlite3", "0", "", set()),
             ("container", "app", "0", "/app", {"LAUNCH_EXEC=1"}),
             ("python-prefork", "python", "0", "/app", {"AUXILIARY_GRANT=fork-group", "LAUNCH_EXEC=1"}),

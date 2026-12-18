@@ -82,18 +82,31 @@ impl NetworkGrant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuxiliaryGrant {
     None,
-    ForkGroup,
-    StreamWriter,
+    ForkGroup { restart_status: Option<u8> },
+    StreamWriter { port: u16 },
     StoragePair { barrier: Option<&'static str> },
 }
 
 impl AuxiliaryGrant {
-    const fn parse(kind: Option<&str>, barrier: Option<&'static str>) -> Self {
+    const fn parse(kind: Option<&str>, barrier: Option<&'static str>,
+                   restart: Option<&str>, bridge: Option<&str>) -> Self {
         let name = match kind { Some(name) => name, None => "" };
+        assert!(restart.is_none() || matches!(name.as_bytes(), b"fork-group"));
+        assert!(bridge.is_none() || matches!(name.as_bytes(), b"stream-writer"));
         match (name.as_bytes(), barrier) {
             (b"", None) => Self::None,
-            (b"fork-group", None) => Self::ForkGroup,
-            (b"stream-writer", None) => Self::StreamWriter,
+            (b"fork-group", None) => Self::ForkGroup {
+                restart_status: match restart {
+                    Some(text) => match u8::from_str_radix(text, 10) { Ok(status) => Some(status), Err(_) => panic!("invalid restart status") },
+                    None => None,
+                },
+            },
+            (b"stream-writer", None) => {
+                let Some(text) = bridge else { panic!("missing bridge port") };
+                let Ok(port) = u16::from_str_radix(text, 10) else { panic!("invalid bridge port") };
+                assert!(port != 0);
+                Self::StreamWriter { port }
+            }
             (b"storage-pair", path) => {
                 if let Some(path) = path {
                     assert!(matches!(path.as_bytes(), [b'/', _, ..]));
@@ -104,8 +117,14 @@ impl AuxiliaryGrant {
         }
     }
 
-    pub const fn has_fork_group(self) -> bool { matches!(self, Self::ForkGroup) }
-    pub const fn has_stream_writer(self) -> bool { matches!(self, Self::StreamWriter) }
+    pub const fn has_fork_group(self) -> bool { matches!(self, Self::ForkGroup { .. }) }
+    pub const fn has_stream_writer(self) -> bool { matches!(self, Self::StreamWriter { .. }) }
+    pub const fn bridge_port(self) -> Option<u16> {
+        match self { Self::StreamWriter { port } => Some(port), _ => None }
+    }
+    pub const fn restart_status(self) -> Option<u8> {
+        match self { Self::ForkGroup { restart_status } => restart_status, _ => None }
+    }
     pub const fn has_storage_pair(self) -> bool { matches!(self, Self::StoragePair { .. }) }
     pub const fn storage_barrier(self) -> Option<&'static str> {
         match self {
@@ -148,7 +167,6 @@ pub struct LaunchConfig {
     pub linux_exec_threads: usize,
     pub linux_fork_vm_vcpus: Option<&'static str>,
     pub linux_listen_port: Option<&'static str>,
-    pub linux_restart_on_tempfail: bool,
     pub linux_runtime_file: Option<&'static str>,
     pub linux_thread_pool: ResourceBudget,
     pub local_socket_bytes: ResourceBudget,
@@ -210,7 +228,8 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     container_tmpfs_mib: option_env!("CONTAINER_TMPFS_MIB"),
     toy_gateway: option_env!("TOY_GATEWAY"),
     toy_ipv4: option_env!("TOY_IPV4"),
-    auxiliary: AuxiliaryGrant::parse(option_env!("AUXILIARY_GRANT"), option_env!("STORAGE_BARRIER")),
+    auxiliary: AuxiliaryGrant::parse(option_env!("AUXILIARY_GRANT"), option_env!("STORAGE_BARRIER"),
+        option_env!("LAUNCH_RESTART_STATUS"), option_env!("LAUNCH_BRIDGE_PORT")),
     image_memory_mib: optional_count(option_env!("IMAGE_MEMORY_MIB"), 128),
     image_heap_pages: optional_count(option_env!("IMAGE_HEAP_PAGES"), 32768),
     container: enabled(option_env!("IMAGE_CONTAINER")),
@@ -239,7 +258,6 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     linux_exec_threads: budget(option_env!("LINUX_EXEC_THREADS"), 1, THREAD_CONTEXT_LIMIT),
     linux_fork_vm_vcpus: option_env!("LINUX_WORKER_VCPUS"),
     linux_listen_port: option_env!("LINUX_LISTEN_PORT"),
-    linux_restart_on_tempfail: enabled(option_env!("LINUX_RESTART_ON_TEMPFAIL")),
     linux_runtime_file: option_env!("LINUX_RUNTIME_FILE"),
     linux_thread_pool: ResourceBudget::parse(option_env!("LINUX_THREAD_POOL")),
     local_socket_bytes: ResourceBudget::parse(option_env!("LOCAL_SOCKET_BYTES")),
@@ -318,17 +336,18 @@ fn network_grants_and_resource_defaults() {
 #[test]
 fn auxiliary_grants_select_one_owner() {
     use AuxiliaryGrant as Grant;
-    assert_eq!(Grant::parse(None, None), Grant::None);
-    assert!(Grant::parse(Some("fork-group"), None).has_fork_group());
-    assert!(Grant::parse(Some("stream-writer"), None).has_stream_writer());
-    let pair = Grant::parse(Some("storage-pair"), Some("/ready"));
+    assert_eq!(Grant::parse(None, None, None, None), Grant::None);
+    assert!(Grant::parse(Some("fork-group"), None, None, None).has_fork_group());
+    assert_eq!(Grant::parse(Some("fork-group"), None, Some("42"), None).restart_status(), Some(42));
+    assert_eq!(Grant::parse(Some("stream-writer"), None, None, Some("9123")).bridge_port(), Some(9123));
+    let pair = Grant::parse(Some("storage-pair"), Some("/ready"), None, None);
     assert!(pair.has_storage_pair());
     assert_eq!(pair.storage_barrier(), Some("/ready"));
-    assert_eq!(Grant::parse(Some("storage-pair"), None).storage_barrier(), None);
+    assert_eq!(Grant::parse(Some("storage-pair"), None, None, None).storage_barrier(), None);
 }
 
 #[test]
 #[should_panic]
 fn a_stream_writer_cannot_receive_a_storage_barrier() {
-    AuxiliaryGrant::parse(Some("stream-writer"), Some("/ready"));
+    AuxiliaryGrant::parse(Some("stream-writer"), Some("/ready"), None, Some("9123"));
 }

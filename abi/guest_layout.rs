@@ -610,6 +610,14 @@ impl ComponentKind {
 }
 
 impl ProcessGrants {
+    /// A reservation with singleton backing must have exactly one owner.
+    pub fn unique_vm(self, components: &[ComponentKind]) -> Option<usize> {
+        let mut owners = components.iter().enumerate()
+            .filter_map(|(vm, kind)| (*kind == ComponentKind::Process(self)).then_some(vm));
+        let vm = owners.next()?;
+        owners.next().is_none().then_some(vm)
+    }
+
     // Native processes publish directly to their granted RPC page.
     pub const RESPONSE: Self = Self { replies: ReplyGrant::Response, ..Self::single(0) };
     pub const AUXILIARY_RESPONSE: Self = Self { replies: ReplyGrant::AuxiliaryResponse, ..Self::single(0) };
@@ -950,3 +958,14 @@ pub fn command_index(pid: u32) -> Option<usize> {
     (pid != 0 && index < PROC_MAPS_INDEX).then_some(index)
 }
 pub const RIGHTS_LIMIT: usize = 8;
+
+#[test]
+fn reserved_process_lookup_requires_one_matching_grant_in_any_position() {
+    use ComponentKind::{Process, Service};
+    let grant = ProcessGrants::EXEC_GROUP;
+    let exec = Process(grant);
+    assert_eq!(grant.unique_vm(&[Service, exec]), Some(1));
+    assert_eq!(grant.unique_vm(&[exec, Service]), Some(0));
+    assert_eq!(grant.unique_vm(&[Service]), None);
+    assert_eq!(grant.unique_vm(&[exec, Service, exec]), None);
+}

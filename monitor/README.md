@@ -40,6 +40,7 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [vmx.rs](vmx.rs) — VMX enablement, VMCS setup and vCPU entry.
 - [vtd_iommu.rs](vtd_iommu.rs) — VT-d IOMMU driver confining NIC DMA.
 - [thread_group.rs](thread_group.rs) — Linux threads, futexes, clone/vfork/wait in fork VMs.
+- [thread_group_tests.rs](thread_group/thread_group_tests.rs) — Thread, signal and process lifetime tests.
 - [workload_package.rs](workload_package.rs) — read/pread/mmap of files packaged in the image.
 
 - [boot.rs](boot.rs) groups firmware discovery and processor startup.

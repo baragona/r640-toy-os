@@ -138,9 +138,11 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
     linux_shim/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guest_build/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     for auxiliary in "" stream-writer; do \
+        ( unset LAUNCH_BRIDGE_PORT LAUNCH_RESTART_STATUS; \
+        if [ -n "$auxiliary" ]; then export LAUNCH_BRIDGE_PORT=9123; fi; \
         env -u LAUNCH_EXEC -u STORAGE_BARRIER \
             -u PRIMARY_FORK -u PRIMARY_FORK_THREADS -u PEER_FORK -u SECOND_STREAM_FORK -u LOOPBACK_FORK \
-            -u LOOPBACK_IMAGE_FILES -u STREAM_CONNECT_IPV4 -u STREAM_LISTEN_IPV4 -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 IMAGE_CONTAINER=0 AUXILIARY_GRANT="$auxiliary" sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
+            -u LOOPBACK_IMAGE_FILES -u STREAM_CONNECT_IPV4 -u STREAM_LISTEN_IPV4 -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 IMAGE_CONTAINER=0 AUXILIARY_GRANT="$auxiliary" sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check ) || exit 1; \
     done && \
     if [ "$LINUX_MODE" = container ]; then \
         . ./workloads/stream_grants.sh && export STREAM_PEER_IPV4="${PEER_IPV4:-}" && \

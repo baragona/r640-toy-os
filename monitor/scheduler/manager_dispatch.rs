@@ -269,7 +269,9 @@ impl ResourceManagerState {
     fn stop_container(&mut self, op: u32) -> Option<u32> {
         let Some(id) = ContainerId::from_leaf(op) else { return Some(u32::MAX) };
         let Some(VmId(owner)) = self.containers.stop(id, |VmId(vm)| {
-            same_container(vm, 0) && MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
+            MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
+                && super::reserved_process(super::ProcessGrants::EXEC_GROUP)
+                    .is_none_or(|VmId(exec)| same_container(vm, exec))
         }) else { return Some(u32::MAX) };
         let mut live = 0;
         for (vm, count) in VM_SCHEDULES.iter().map(|vm| &vm.remaining).enumerate() {
@@ -290,15 +292,16 @@ impl ResourceManagerState {
     }
 
     fn exec_container(&mut self, op: u32, value: u32) -> Option<u32> {
+        let VmId(exec) = super::reserved_process(super::ProcessGrants::EXEC_GROUP)?;
         let right = ContainerId::from_leaf(op)
             .and_then(|id| self.containers.lookup(id))
             .and_then(|(owner, grants)| grants.managed_exec.then_some(owner));
         if !self.exec_receipt.available()
             || MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
             || !guest_memory_layout::EXEC_CHILD
-            || !self.created[0]
+            || !self.created[exec]
             || !matches!(right, Some(owner) if
-                CONTAINER_OWNER[0].owner() == Some(owner))
+                CONTAINER_OWNER[exec].owner() == Some(owner))
             || EXEC_LEASE.started()
             || !EXEC_LEASE.claim(ForkState::ExecutingManagedProcess)
         {
@@ -312,7 +315,7 @@ impl ResourceManagerState {
                 guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes(),
             )?;
             let pid = thread_group::allocate_process_id().ok_or(11)?;
-            args.install(&RAM[0], (1 << 32) | u64::from(pid))
+            args.install(&RAM[exec], (1 << 32) | u64::from(pid))
                 .map(|()| pid)
         })();
         let Ok(pid) = result else {
