@@ -9,6 +9,12 @@ use core::sync::atomic::{fence, AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed
 #[derive(Debug, PartialEq)]
 pub struct InvalidCursor;
 
+#[derive(Debug, PartialEq)]
+pub struct RingWrite {
+    pub bytes: usize,
+    pub exhausted_credit: bool,
+}
+
 // The cursor is the event word. Keep the writer separate from peer observers.
 #[derive(Clone, Copy)]
 struct RingEvent<'a>(&'a AtomicU32);
@@ -72,11 +78,11 @@ impl<const N: usize> RingWriter<'_, N> {
     }
 
     pub fn write(&self, src: &[u8]) -> Result<usize, InvalidCursor> {
-        self.push(src, false, || true).map(Option::unwrap_or_default)
+        self.write_checked(src, || true).map(Option::unwrap_or_default)
     }
 
     pub fn write_all(&self, src: &[u8]) -> Result<bool, InvalidCursor> {
-        Ok(self.push(src, true, || true)? == Some(src.len()))
+        Ok(self.push(src, true, || true)?.is_some_and(|w| w.bytes == src.len()))
     }
 
     // Like read_checked, the caller pins the backing for this operation.
@@ -84,16 +90,24 @@ impl<const N: usize> RingWriter<'_, N> {
     pub fn write_checked(&self, src: &[u8], live: impl Fn() -> bool)
         -> Result<Option<usize>, InvalidCursor>
     {
+        Ok(self.write_with_credit(src, live)?.map(|write| write.bytes))
+    }
+
+    pub(crate) fn write_with_credit(&self, src: &[u8], live: impl Fn() -> bool)
+        -> Result<Option<RingWrite>, InvalidCursor>
+    {
         self.push(src, false, live)
     }
 
     fn push(&self, src: &[u8], whole: bool, live: impl Fn() -> bool)
-        -> Result<Option<usize>, InvalidCursor>
+        -> Result<Option<RingWrite>, InvalidCursor>
     {
         if !live() { return Ok(None); }
         let head = self.head.load(Relaxed);
-        let n = src.len().min(self.space(head, self.bytes.len())?);
-        if whole && n < src.len() { return Ok(Some(0)); }
+        // Preserve this snapshot for edge-triggered writers. A concurrent
+        // reader can return credit before the caller observes readiness.
+        let room = self.space(head, self.bytes.len())?;
+        let n = if whole && room < src.len() { 0 } else { src.len().min(room) };
         // A detached reader can still be copying the previous lap. If it
         // sees any replacement byte it must also observe the departure,
         // even before this writer publishes the new head.
@@ -103,7 +117,7 @@ impl<const N: usize> RingWriter<'_, N> {
         }
         if !live() { return Ok(None); }
         if n > 0 { RingEvent(self.head).publish(advance(head, n, self.bytes.len())); }
-        Ok(Some(n))
+        Ok(Some(RingWrite { bytes: n, exhausted_credit: n == room }))
     }
 }
 
@@ -184,6 +198,30 @@ impl RingReader<'_> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn racing_read_cannot_hide_exhausted_write_credit() {
+        let bytes = [AtomicU8::new(0), AtomicU8::new(0)];
+        let head = AtomicU32::new(0);
+        let cursor = AtomicU32::new(0);
+        let tx = RingWriter { bytes: &bytes, head: &head, readers: [&cursor] };
+        let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursor };
+        for payload in [b"b".as_slice(), b"bc"] {
+            assert_eq!(tx.write(b"a"), Ok(1));
+            let staged = core::cell::Cell::new(false);
+            let result = tx.write_with_credit(payload, || {
+                if staged.replace(true) {
+                    // The reader consumes the old byte after the writer chose
+                    // its count and before publication of the replacement.
+                    assert_eq!(rx.read(&mut [0], false), Ok(1));
+                }
+                true
+            });
+            assert_eq!(tx.room(), Ok(1));
+            assert_eq!(result, Ok(Some(RingWrite { bytes: 1, exhausted_credit: true })));
+            assert_eq!(rx.read(&mut [0], false), Ok(1));
+        }
+    }
 
     #[test]
     fn closure_during_write_keeps_staged_bytes_unpublished() {

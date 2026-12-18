@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 // Local stream sockets over per-connection single-writer pages: connection
 // flags, connect/accept/close state machine and byte read/write on connections.
-use super::byte_ring::{RingWriter, RingReader};
+use super::byte_ring::{RingReader, RingWrite, RingWriter};
 use core::sync::atomic::{AtomicU8, AtomicU32};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
@@ -106,10 +106,14 @@ impl<'a> StreamData<'a> {
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<usize, StreamError> {
-        if bytes.is_empty() { return Ok(0); }
-        let n = self.outgoing().write_checked(bytes, || !self.revoked())
+        self.write_with_credit(bytes).map(|write| write.bytes)
+    }
+
+    pub fn write_with_credit(&self, bytes: &[u8]) -> Result<RingWrite, StreamError> {
+        if bytes.is_empty() { return Ok(RingWrite { bytes: 0, exhausted_credit: false }); }
+        let write = self.outgoing().write_with_credit(bytes, || !self.revoked())
             .map_err(|_| StreamError::InvalidCursor)?.ok_or(StreamError::BrokenPipe)?;
-        if n == 0 { Err(StreamError::WouldBlock) } else { Ok(n) }
+        if write.bytes == 0 { Err(StreamError::WouldBlock) } else { Ok(write) }
     }
 
     // Sample the peer's shutdown before checking for its final publication.
@@ -253,11 +257,15 @@ impl<'a> LocalStream<'a> {
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<usize, StreamError> {
-        if bytes.is_empty() { return Ok(0); }
+        self.write_with_credit(bytes).map(|write| write.bytes)
+    }
+
+    pub fn write_with_credit(&self, bytes: &[u8]) -> Result<RingWrite, StreamError> {
+        if bytes.is_empty() { return Ok(RingWrite { bytes: 0, exhausted_credit: false }); }
         if self.local_state.load(Relaxed) & WRITE_CLOSED != 0 || self.peer_flags() & READ_CLOSED != 0 {
             return Err(StreamError::BrokenPipe);
         }
-        self.data.write(bytes)
+        self.data.write_with_credit(bytes)
     }
 
     pub fn read(&self, out: &mut [u8], peek: bool) -> Result<usize, StreamError> {

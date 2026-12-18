@@ -1143,6 +1143,34 @@ fn recycle_busy_client(service: &mut sockets::SocketService, first: u64, address
     }
 }
 
+fn granted_stream_write_edges(
+    service: &mut sockets::SocketService, fd: u64,
+    peer: &guest_memory_layout::local_stream::LocalStream,
+) {
+    use service_request_encoding::*;
+    let ep = u64::try_from(request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0).unwrap();
+    let mut interest = [0; 12];
+    interest[..4].copy_from_slice(&(4u32 | (1 << 31)).to_le_bytes());
+    interest[4..].copy_from_slice(&fd.to_le_bytes());
+    assert_eq!(request(service, 0, [EPOLL_CTL, ep, 1, fd], &interest).0, 0);
+    let poll = [EPOLL_PWAIT, ep, 1, 0];
+    interest[..4].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(request(service, 0, poll, &[]), (1, interest.to_vec()));
+    // Do not poll the full ring. The next wait sees only the restored credit.
+    let mut total = 0;
+    for _ in 0..8 {
+        let n = request(service, 0, [WRITE, fd, 0, 700], &[42; 700]).0;
+        assert!(n > 0);
+        total += n as usize;
+        if n < 700 { break; }
+        assert_eq!(request(service, 0, poll, &[]).0, 0);
+    }
+    assert_eq!(peer.read(&mut vec![0; total], false), Ok(total));
+    assert_eq!(request(service, 0, poll, &[]), (1, interest.to_vec()));
+    assert_eq!(request(service, 0, poll, &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, ep, 0, 0], &[]).0, 0);
+}
+
 fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
     use service_request_encoding::*;
     let peer = remote_stream(0, 0);
@@ -1202,6 +1230,7 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
         spare.set_listening(false);
     }
     check_keepalive(service, fd);
+    granted_stream_write_edges(service, fd, &peer);
     refill_between_sweeps(service, fd, &peer);
     if ethernet_ipv4_udp::REACHABILITY.outbound_only() {
         let (ret, local) = request(service, 0, [GETSOCKNAME, fd, 0, 0], &[]);

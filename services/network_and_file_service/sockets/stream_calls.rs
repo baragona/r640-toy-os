@@ -139,22 +139,23 @@ impl SocketService<'_> {
                     let max = (c as usize).min(LIMIT);
                     socket.incoming.read(&stream, &mut self.reply[8..8 + max], b & MSG_PEEK != 0)
                 } else {
-                    stream.write(body)
+                    stream.write_with_credit(body).map(|write| {
+                        if write.exhausted_credit { self.events.drained(fd, 4); }
+                        write.bytes
+                    })
                 };
                 match result {
                     Ok(n) => {
-                        let event = if nr == READ {
+                        if nr == READ {
                             effects.copied = n;
-                            1
-                        } else {
-                            4
-                        };
-                        if socket.incoming.readiness(&stream) & event == 0 {
-                            self.events.drained(fd, event);
+                            if socket.incoming.readiness(&stream) & 1 == 0 {
+                                self.events.drained(fd, 1);
+                            }
                         }
                         n as i64
                     }
                     Err(StreamError::WouldBlock) => {
+                        self.events.drained(fd, if nr == READ { 1 } else { 4 });
                         let nonblocking = socket.nonblocking || b & MSG_DONTWAIT != 0;
                         return Some(CallOutcome::would_block(nonblocking));
                     }
