@@ -15,9 +15,6 @@ use crate::ethernet_ipv4_udp::REACHABILITY;
 pub const PRIVATE_INET: bool = REACHABILITY.listen.is_some()
     || LAUNCH.container && !REACHABILITY.outbound_only();
 const OUTBOUND_STREAMS: usize = 2 * ConnectionIndex::COUNT;
-const MAX_STREAMS: usize = OUTBOUND_STREAMS + if crate::shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE {
-    ConnectionIndex::COUNT
-} else { 0 };
 pub const FIRST_STREAM: u64 = 4;
 pub const LOW_STREAMS: usize = (FILE_FD - FIRST_STREAM - 2) as usize;
 pub const PROVISIONAL_END: u64 = FD_LIMIT + if PRIVATE_INET {
@@ -44,7 +41,7 @@ pub(crate) const INDEPENDENT_DIALS: bool = SEPARATE_LISTENER
 // A separate listener can accept a full grant while both outbound grants
 // are busy. Other service instances only need their own connections.
 pub(crate) const STREAM_COUNT: usize = if SEPARATE_LISTENER {
-    MAX_STREAMS
+    OUTBOUND_STREAMS + ConnectionIndex::COUNT
 } else if crate::shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE {
     ConnectionIndex::COUNT + 2
 } else if INDEPENDENT_DIALS && crate::ethernet_ipv4_udp::UPSTREAM_STREAM_PEER.is_some() {

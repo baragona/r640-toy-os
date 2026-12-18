@@ -346,7 +346,7 @@ impl<'a> EventDescriptors<'a> {
                 addr.fill(0);
                 addr[0] = 2;
                 addr[2..4].copy_from_slice(&port.to_be_bytes());
-                addr[4..8].copy_from_slice(&[127, 0, 0, 1]);
+                addr[4..8].copy_from_slice(&crate::ethernet_ipv4_udp::LOOPBACK);
                 return Ok(16);
             }
         };
