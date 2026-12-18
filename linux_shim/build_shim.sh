@@ -14,7 +14,7 @@ RUSTFLAGS="-C relocation-model=static" cargo clippy --message-format=short --loc
 RUSTFLAGS="-C relocation-model=static" cargo build --locked --profile shim -p linux-shim --target x86_64-unknown-none
 "$ld" -flavor gnu -m elf_x86_64 --oformat=binary -Map="$out/shim.map" --gc-sections -T linux_shim/shim_layout.ld -o "$out/shim.bin" -u shim_start "$target_dir/x86_64-unknown-none/shim/liblinux_shim.a" "$lib/libc.a"
 test "$(wc -c < "$out/shim.bin")" -eq 20480
-rustc linux_shim/vdso.rs --target x86_64-unknown-none --edition 2021 --crate-type lib --emit=obj -C panic=abort -o "$out/vdso.o"
+rustc linux_shim/vdso.rs --target x86_64-unknown-none --edition 2021 --crate-type lib --emit=obj -C panic=abort -C overflow-checks=yes -o "$out/vdso.o"
 "$ld" -flavor gnu -m elf_x86_64 -shared -s --hash-style=sysv --no-undefined -soname linux-vdso.so.1 -T linux_shim/vdso.ld -o "$out/shim.bin.vdso" "$out/vdso.o"
 test "$(wc -c < "$out/shim.bin.vdso")" -le 4096
 truncate -s 4096 "$out/shim.bin.vdso"

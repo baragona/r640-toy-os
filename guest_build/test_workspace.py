@@ -26,6 +26,22 @@ class WorkspaceLayers(unittest.TestCase):
 
     def test_workspace_safety_policy(self):
         workspace = tomllib.loads((self.root / "Cargo.toml").read_text())
+        lints = workspace["workspace"]["lints"]
+        for tool, required in {
+            "rust": ("unsafe_code", "unsafe_op_in_unsafe_fn"),
+            "clippy": ("undocumented_unsafe_blocks", "missing_safety_doc",
+                       "multiple_unsafe_ops_per_block"),
+        }.items():
+            for name in required:
+                self.assertIn(lints[tool][name], ("deny", "forbid"), name)
+        for tool, required in {
+            "rust": ("unreachable_pub", "missing_debug_implementations", "unused_qualifications"),
+            "clippy": ("arithmetic_side_effects", "indexing_slicing", "cast_possible_truncation",
+                       "unwrap_used", "panic", "as_conversions", "too_many_lines",
+                       "cognitive_complexity"),
+        }.items():
+            for name in required:
+                self.assertIn(lints[tool][name], ("warn", "deny", "forbid"), name)
         self.assertTrue(workspace["profile"]["release"]["overflow-checks"])
         for profile in ("guest", "shim"):
             settings = workspace["profile"][profile]
