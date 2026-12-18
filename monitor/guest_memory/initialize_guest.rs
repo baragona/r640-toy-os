@@ -13,6 +13,33 @@ struct LoadedImage {
     interpreter_base: usize,
 }
 
+// Resolve each table once while the image is stopped. Upper tables live in
+// locked private memory, so resolving every entry would take 512 locks per page.
+fn initialize_leaf_tables(ram: &GuestRam, shim: bool) -> Option<()> {
+    let stacks = ram.extra_stacks();
+    let user_start = if shim { LINUX_USER_START } else { ENTRY };
+    for base in (0..ram.limit()).step_by(STACK_TOP) {
+        ram.with_backing(guest_leaf_table(base / STACK_TOP), PAGE, |table| {
+            for (i, entry) in table.chunks_exact(size_of::<u64>()).enumerate() {
+                let addr = base + i * PAGE;
+                let access = if addr < user_start || shim && stacks.contains(&addr) {
+                    GuestPage::Supervisor
+                } else if shim && (addr < guest_memory_layout::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
+                    // ELF, stack and heap acquire user access only when backed.
+                    GuestPage::Absent
+                } else {
+                    GuestPage::Write
+                };
+                let word = access.encode(GuestPhys(addr));
+                for (byte, value) in entry.iter().zip(word.to_le_bytes()) {
+                    byte.store(value, Relaxed);
+                }
+            }
+        })?;
+    }
+    Some(())
+}
+
 impl ExtendedPageTable {
     pub fn init(&mut self, ram: &GuestRam, component: ComponentKind, elf: &[u8]) -> Option<usize> {
         self.prepare_backing(ram, component, elf)?;
@@ -85,23 +112,7 @@ impl ExtendedPageTable {
         guest_page_tables::install(BOOT_ROOT, &shape, |addr, word| {
             ram.write(addr, &word.to_le_bytes()).then_some(())
         })?;
-        // Only payload pages are user-accessible. Paging and descriptor tables
-        // remain supervisor-only, including in the service and driver guests.
-        let stacks = ram.extra_stacks();
-        for addr in (0..ram.limit()).step_by(PAGE) {
-            let user_start = if component.uses_linux_shim() { LINUX_USER_START } else { ENTRY };
-            // Every Linux ABI component can have contexts beyond the low prefix.
-            // The EPT below backs only the active stacks, leaving guards unmapped.
-            let access = if addr < user_start || component.uses_linux_shim() && stacks.contains(&addr) {
-                GuestPage::Supervisor
-            } else if component.uses_linux_shim() && (addr < guest_memory_layout::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
-                // ELF, stack and heap acquire user access only when backed.
-                GuestPage::Absent
-            } else {
-                GuestPage::Write
-            };
-            ram.word(guest_pte_address(GuestVirt(addr)), access.encode(GuestPhys(addr)));
-        }
+        initialize_leaf_tables(ram, component.uses_linux_shim())?;
         self.map(ram, BOOT_ROOT, low_leaf_end(banks), EptPermissions::Read)?;
         if banks > guest_page_tables::LOW_LEAF_BANKS {
             self.map(ram, guest_page_tables::UPPER_LEAF_BASE, guest_leaf_table(banks), EptPermissions::Read)?;
@@ -450,5 +461,27 @@ impl LoadedImage {
         }
         ram.2.store(entry, Relaxed);
         Some(())
+    }
+}
+
+#[test]
+fn rebuilding_leaf_tables_removes_old_user_permissions() {
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
+    let stacks = RAM.extra_stacks();
+    for base in (0..RAM.limit()).step_by(STACK_TOP) {
+        assert!(RAM.write(guest_leaf_table(base / STACK_TOP), &[0xff; PAGE]));
+    }
+    initialize_leaf_tables(&RAM, true).unwrap();
+    for addr in (0..RAM.limit()).step_by(PAGE) {
+        let entry = RAM.table_word(guest_pte_address(GuestVirt(addr)));
+        let expected = if addr < LINUX_USER_START || stacks.contains(&addr) {
+            GuestPage::Supervisor
+        } else if (guest_memory_layout::BASE..STACK_TOP - LINUX_STACK_BYTES).contains(&addr) {
+            GuestPage::Write
+        } else {
+            GuestPage::Absent
+        };
+        assert_eq!(entry, expected.encode(GuestPhys(addr)), "guest page {addr:#x}");
     }
 }
