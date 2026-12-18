@@ -233,6 +233,16 @@ fn list_open_descriptors(service: &mut sockets::SocketService) {
         }
     }
     assert!(pids.contains(&1));
+    let stat_pid = [NEWFSTATAT, (-100i64) as u64, 0, 0];
+    for name in [b"/proc/1".as_slice(), b"/proc/1/"] {
+        let (rc, metadata) = request(service, 0, stat_pid, name);
+        assert_eq!(rc, 0, "{name:?}");
+        assert_eq!(u64::from_le_bytes(metadata[8..16].try_into().unwrap()), 0x20001);
+        assert_eq!(u32::from_le_bytes(metadata[24..28].try_into().unwrap()), 0o40555);
+    }
+    for name in [b"/proc/0".as_slice(), b"/proc/01", b"/proc/4294967296"] {
+        assert_eq!(request(service, 0, stat_pid, name).0, -2);
+    }
     check_process_stat(service, b"/proc/self/stat", "1 (app) R 0");
     check_process_stat(service, b"/proc/1/stat", "1 (app) R 0");
     assert_eq!(request(service, 0, [OPENAT, (-100i64) as u64, 0, 0], b"/proc/0/stat").0, -2);
@@ -744,6 +754,9 @@ fn fork_vm_processes_share_inherited_pipe(service: &mut sockets::SocketService) 
     shared_memory_mappings::SOCKET_CALL[utility].file_table.store(fork_vm_table(1) as u8, Relaxed);
     shared_memory_mappings::SOCKET_CALL[utility].fork_generation.store(206, std::sync::atomic::Ordering::Release);
     assert_eq!(request(service, utility, [WRITE, 2, 0, 1], b"u").0, 1);
+    let stat_pid = [NEWFSTATAT, (-100i64) as u64, 0, 0x100];
+    assert_eq!(request(service, utility, stat_pid, b"/proc/206").0, 0);
+    assert_eq!(request(service, 0, stat_pid, b"/proc/101").0, -2);
     check_process_stat(service, b"/proc/206/stat", "206 (app) R 102");
     let open = [OPENAT, (-100i64) as u64, 0, 0];
     assert_eq!(request(service, 0, open, b"/proc/101/stat").0, -2);

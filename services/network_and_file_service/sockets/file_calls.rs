@@ -387,6 +387,11 @@ impl SocketService<'_> {
         let StreamTarget { listener_fd, .. } = request.stream;
         let DescriptorTarget { pipe, pipe_inode, .. } = request.descriptor;
         let pid = self.process_id(process);
+        let directory_pid = body.strip_prefix(b"/proc/")
+            .map(|name| name.strip_suffix(b"/").unwrap_or(name))
+            .filter(|name| matches!(c, 0 | 0x100) && name.first().is_some_and(u8::is_ascii_digit))
+            .and_then(|name| self.proc_table(process, name))
+            .map(|table| self.process_id(table));
         let out = &mut self.reply[8..8 + STAT_BYTES];
         use crate::open_descriptions::DescriptorPool;
         // Follow numeric proc links through the caller's live fd table.
@@ -411,6 +416,9 @@ impl SocketService<'_> {
             _ if target.is_some() && nofollow => {
                 crate::open_files::OpenFiles::write_stat(out, 5, 0x10000 + fd, 0o120700, 0)
             }
+            _ if let Some(id) = directory_pid => crate::open_files::OpenFiles::write_stat(
+                out, 5, crate::open_files::process_directory_inode(u64::from(id)), 0o40555, 0,
+            ),
             // A task directory has one subdirectory per live thread.
             _ if matches!(body, b"/proc/self/task" | b"/proc/self/task/")
                 && matches!(c, 0 | 0x100) =>

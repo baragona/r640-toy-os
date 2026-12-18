@@ -112,6 +112,10 @@ fn decimal(mut value: usize, digits: &mut [u8; 20]) -> &[u8] {
 // Preserve the Linux field positions and zero the unmodelled counters.
 const STAT_ZERO_FIELDS: usize = 52 - 4;
 const STAT_BYTES: usize = 20 + b" (app) R ".len() + 2 * STAT_ZERO_FIELDS + 1;
+pub(crate) fn process_directory_inode(pid: u64) -> u64 {
+    0x20000 + pid
+}
+
 fn process_stat(pid: u32, parent: u32, out: &mut [u8; STAT_BYTES]) -> &[u8] {
     let mut used = 0;
     for part in [decimal(pid as usize, &mut [0; 20]), b" (app) R ", decimal(parent as usize, &mut [0; 20])] {
@@ -1610,7 +1614,7 @@ impl OpenFiles {
                 1 => (b"..".as_slice(), if proc { FileNode::Root } else { FileNode::Proc }.inode(), 4),
                 _ => {
                     let name = decimal(value, &mut digits);
-                    if proc { (name, 0x20000 + value as u64, 4) }
+                    if proc { (name, process_directory_inode(value as u64), 4) }
                     else { (name, 0x10000 + value as u64, 10) }
                 }
             };
