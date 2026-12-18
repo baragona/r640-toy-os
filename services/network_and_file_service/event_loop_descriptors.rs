@@ -540,10 +540,21 @@ impl<'a> EventDescriptors<'a> {
         }
         Ok([left as i32, right as i32])
     }
+    // Only detach storage after the sender loses write access. A queued
+    // zero-length packet still owns its buffer until the receiver consumes it.
+    fn release_drained_stream(&mut self, index: usize) {
+        let Some(EventObject::LocalStream { peer, read_closed, buffer, delivery, .. }) =
+            self.objects[index].as_mut().map(|d| &mut d.object) else { return; };
+        if (*read_closed || peer.is_none()) && !delivery.queued()
+            && buffer.is_some_and(|b| self.streams[b].reader().available() == Ok(0)) {
+            *buffer = None;
+        }
+    }
     pub fn local_shutdown(&mut self, fd: u64, how: u64) -> i64 {
         if how > 2 { return -22; }
+        let Some(index) = self.index(fd) else { return -107; };
         let Some(EventObject::LocalStream { peer, read_closed, write_closed, .. }) =
-            self.entry_mut(fd).map(|d| &mut d.object) else { return -107; };
+            self.objects[index].as_mut().map(|d| &mut d.object) else { return -107; };
         *read_closed |= how != 1;
         *write_closed |= how != 0;
         if let Some(i) = *peer {
@@ -554,8 +565,10 @@ impl<'a> EventDescriptors<'a> {
                 *write_closed |= how != 1;
                 // EPOLLIN alone must signal EOF even before the last bytes drain.
                 if eof { self.rearm_target(WatchTarget::Event(i), 1); }
+                self.release_drained_stream(i);
             }
         }
+        self.release_drained_stream(index);
         0
     }
     pub fn waits_for_write(&self, fd: u64) -> bool {
@@ -591,11 +604,9 @@ impl<'a> EventDescriptors<'a> {
                 }
             }
             EventObject::LocalStream { peer: Some(i), .. } => {
-                if let Some(EventObject::LocalStream { peer, buffer, delivery, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) {
+                if let Some(EventObject::LocalStream { peer, .. }) = self.objects[i].as_mut().map(|d| &mut d.object) {
                     *peer = None;
-                    if !delivery.queued() && buffer.is_some_and(|b| self.streams[b].reader().available() == Ok(0)) {
-                        *buffer = None;
-                    }
+                    self.release_drained_stream(i);
                 }
             }
             EventObject::Writer(Some(reader)) => {
@@ -712,8 +723,8 @@ impl<'a> EventDescriptors<'a> {
                 }
                 let other = *peer;
                 if queue.reader().available() == Ok(0) {
-                    if other.is_none() { *buffer = None; }
-                    else if !*read_closed { self.drained(fd, 1); }
+                    if other.is_none() || *read_closed { *buffer = None; }
+                    else { self.drained(fd, 1); }
                 }
                 if consumed || n != 0 {
                     if let Some(i) = other { self.rearm_target(WatchTarget::Event(i), 4); }
@@ -1516,6 +1527,27 @@ fn stream_buffers_follow_the_last_alias_and_reuse_starts_empty() {
     events.close(8);
     let [_, fresh] = events.socket_pair(1).unwrap();
     assert_eq!(events.read(fresh as u64, &mut [0]), -11);
+}
+
+#[test]
+fn shutdown_reclaims_only_drained_directions_without_closing_handles() {
+    let mut events = EventDescriptors::new();
+    let [a, b] = events.socket_pair(1).unwrap().map(|fd| fd as u64);
+    assert_eq!(events.write(a, b"x"), 1);
+    assert_eq!(events.local_shutdown(a, 2), 0);
+    assert_ne!(events.stream_buffers().ok(), Some([0, 1]));
+    let mut byte = [0];
+    assert_eq!(events.read(b, &mut byte), 1);
+    assert_eq!(byte, [b'x']);
+    assert_eq!(events.stream_buffers(), Ok([0, 1]));
+    let [tx, rx] = events.socket_pair(1).unwrap().map(|fd| fd as u64);
+    assert_eq!(events.write(tx, b"y"), 1);
+    assert_eq!(events.read(b, &mut byte), 0);
+    assert_eq!(events.write(a, b"z"), -32);
+    assert_eq!(events.close(a), 0);
+    assert_eq!(events.close(b), 0);
+    assert_eq!(events.read(rx, &mut byte), 1);
+    assert_eq!(byte, [b'y']);
 }
 
 #[test]
