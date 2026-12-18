@@ -2,7 +2,7 @@
 //! Resolve a signal under one parent lock and publish to a live fork VM.
 use super::{
     BELLS, COMPONENTS, FORK_VMS, INTERRUPT_REQUEST, ORIGINAL_VMS, Ordering, QUEUE_BASES, RAM,
-    SENDER_SHIFT, SIGNAL_REQUEST, VmId, fork_vm_generation, fork_vm_parent_vm,
+    SENDER_SHIFT, SIGNAL_REQUEST, fork_vm_generation, fork_vm_parent_vm,
     guest_memory_layout, process_tree, same_container, thread_group,
 };
 
@@ -11,7 +11,12 @@ pub(super) fn signal_fork_vm(caller: usize, pid: u64, signal: u64) -> i64 {
         Ok(target) => target,
         Err(errno) => return errno,
     };
-    ForkSignal { caller, pid, group, signal }.deliver()
+    let request = ForkSignal { caller, pid, group, signal };
+    let result = request.deliver();
+    if result == 0 && group && signal != 0 {
+        request.signal_members();
+    }
+    result
 }
 
 struct ForkSignal {
@@ -121,17 +126,33 @@ impl ForkSignal {
         if generation & !guest_memory_layout::EXEC_GENERATION != pid as u32 {
             return -3;
         }
-        if group {
-            let has_children = FORK_VMS
-                .iter()
-                .any(|p| p.parent.belongs_to(VmId(target), thread_group::ProcessId(pid as i32)));
-            if let Err(errno) =
-                thread_group::check_fork_vm_group(&RAM[target], pid, has_children)
-            {
-                return errno;
-            }
+        if group && !thread_group::in_process_group(&RAM[target], pid) {
+            return -3;
         }
         self.publish(target, index)
+    }
+
+    // The leader already accepted the signal. Lock only one parent at a time,
+    // just as for positive PIDs. Its lock serializes publication with exit.
+    fn signal_members(&self) {
+        for index in 0..guest_memory_layout::FORK_VM_COUNT {
+            let target = ORIGINAL_VMS + index;
+            let Some(owner) = fork_vm_parent_vm(index) else { continue };
+            if target == self.caller || !same_container(self.caller, target) {
+                continue;
+            }
+            thread_group(owner).wait(|parent| {
+                let Some(pid) = parent.fork_vm_pid_at(index) else { return };
+                let member = Self { pid: pid.0 as u64, group: false, ..*self };
+                if member.pid != self.pid && member.in_tree(index)
+                    && thread_group::in_process_group(&RAM[target], self.pid)
+                {
+                    // A departing or already signalled member does not undo
+                    // successful delivery to the rest of the group.
+                    member.validate_target(owner, index);
+                }
+            });
+        }
     }
 
     fn publish(&self, target: usize, index: usize) -> i64 {

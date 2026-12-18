@@ -871,12 +871,16 @@ impl GuestRam {
         if self.limit() / STACK_TOP > 512 {
             self.copy_private_page(destination_ram, guest_page_tables::UPPER_PAGE_DIRECTORY)?;
         }
-        self.copy_private_page(destination_ram, SIGNAL_ACTIONS)?;
+        self.inherit_signal_page(destination_ram)?;
         let reservations = self.11.wait(|ranges| *ranges);
         destination_ram.11.wait(|ranges| *ranges = reservations);
         destination_ram.5.store(self.5.load(Relaxed), Relaxed);
         destination_ram.mapping_changed();
         Some(())
+    }
+
+    pub(super) fn inherit_signal_page(&self, destination: &Self) -> Option<()> {
+        self.copy_private_page(destination, SIGNAL_ACTIONS)
     }
 
     fn copy_private_page(&self, destination_ram: &Self, addr: usize) -> Option<()> {

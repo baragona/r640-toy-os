@@ -56,8 +56,8 @@ use signal_delivery::{SignalDisposition, SignalDelivery, SignalInfo, SignalStack
 pub(super) const SIGINT: u64 = FatalSignal::Interrupt as u64;
 
 // kill takes a signed pid_t. libc can extend it with either zeros or ones.
-// The supported group form addresses a child that called setsid and is
-// still the sole member. Never reinterpret kill(-1) as a signal to PID 1.
+// The group form addresses a live setsid leader and its inherited group.
+// Never reinterpret kill(-1) as a signal to PID 1.
 pub(super) fn fork_vm_target(raw: u64) -> Result<(u64, bool), i64> {
     match raw as i32 {
         i32::MIN | -1 | 0 => Err(-22),
@@ -65,10 +65,9 @@ pub(super) fn fork_vm_target(raw: u64) -> Result<(u64, bool), i64> {
     }
 }
 
-pub(super) fn check_fork_vm_group(ram: &GuestRam, pid: u64, has_children: bool) -> Result<(), i64> {
-    if read64(ram, super::guest_memory::SESSION_LEADER) != pid { return Err(-3); }
-    if has_children { return Err(-95); }
-    Ok(())
+// Without setpgid, fork and exec preserve the session as the process group.
+pub(super) fn in_process_group(ram: &GuestRam, leader: u64) -> bool {
+    leader > 1 && read64(ram, super::guest_memory::SESSION_LEADER) == leader
 }
 
 pub(super) const SIGTERM: u64 = FatalSignal::Terminated as u64;
@@ -1606,7 +1605,7 @@ fn fork_vm_term_respects_masks_dispositions_and_wait_status() {
 
 
 #[test]
-fn fork_vm_interrupt_requires_a_live_singleton_group_and_uses_its_own_mask() {
+fn fork_vm_interrupt_checks_inherited_session_and_uses_its_own_mask() {
     static RAM: GuestRam = GuestRam::new();
     for raw in [0, u64::MAX, u32::MAX as u64, i32::MIN as u64] {
         assert_eq!(fork_vm_target(raw), Err(-22));
@@ -1615,10 +1614,16 @@ fn fork_vm_interrupt_requires_a_live_singleton_group_and_uses_its_own_mask() {
     for raw in [(-42i32) as u64, (-42i32) as u32 as u64] {
         assert_eq!(fork_vm_target(raw), Ok((42, true)));
     }
-    assert_eq!(check_fork_vm_group(&RAM, 42, false), Err(-3));
+    static MEMBER: GuestRam = GuestRam::new();
+    assert!(!in_process_group(&RAM, 42));
+    assert!(!in_process_group(&RAM, 0));
     assert!(RAM.write(super::guest_memory::SESSION_LEADER, &42u64.to_ne_bytes()));
-    assert_eq!(check_fork_vm_group(&RAM, 42, true), Err(-95));
-    assert_eq!(check_fork_vm_group(&RAM, 42, false), Ok(()));
+    assert!(in_process_group(&RAM, 42));
+    RAM.inherit_signal_page(&MEMBER).unwrap();
+    assert!(in_process_group(&MEMBER, 42));
+    assert!(MEMBER.write(super::guest_memory::SESSION_LEADER, &43u64.to_ne_bytes()));
+    assert!(!in_process_group(&MEMBER, 42));
+    assert!(in_process_group(&RAM, 42));
     let mut group = ThreadGroup::new();
     let mask = RAM.signal_mask_address(0);
     assert!(RAM.write(mask, &2u64.to_ne_bytes()));
