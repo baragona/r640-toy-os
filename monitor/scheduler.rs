@@ -1768,6 +1768,40 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
     Some(true)
 }
 
+// The caller has stopped sibling vCPUs. A fault must follow the same
+// cancellation and wait-status protocol as a signal sent by another process.
+fn terminate_faulted_child(
+    cpu: &mut vmx::VirtualCpu,
+    id: usize,
+    fork_vm: usize,
+    signal: FatalSignal,
+    exclusive: Option<core_rendezvous::RendezvousPermit<'_>>,
+) -> Option<()> {
+    // Keep the VM pinned if another process still names it as parent.
+    let has_children = (0..guest_memory_layout::FORK_VM_COUNT)
+        .any(|n| fork_vm_parent_vm(n) == Some(vm_index(id)));
+    if !has_children {
+        // The leader drains outstanding RPCs on later turns. Preserve a racing SIGKILL.
+        let pid = fork_vm_generation(fork_vm)?;
+        let drain = drain_request(pid.into(), signal);
+        let _ = FORK_VMS[fork_vm].signal.fetch_update(
+            Ordering::Release,
+            Ordering::Relaxed,
+            |old| (old == 0 || old & SIGNAL_REQUEST != 0).then_some(drain),
+        );
+        BELLS.ring(QUEUE_BASES[vm_index(id)]);
+        return Some(());
+    }
+    stop_fork_vm_vcpus(fork_vm);
+    drop(exclusive);
+    publish_fork_vm_termination(
+        fork_vm,
+        thread_group::ProcessTermination::Signal(signal),
+    )?;
+    cpu.alive = false;
+    Some(())
+}
+
 fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, ring3: bool, exclusive: Option<core_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
     let role = COMPONENTS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
@@ -1823,42 +1857,6 @@ fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, rin
             &vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?.to_le_bytes(),
         );
     }
-    if let Some(fork_vm) = role.fork_vm_index() {
-        if ring3 && reason == 0 {
-            let info = vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)?;
-            if let Some(signal) = thread_group::FatalSignal::from_exception(info) {
-                // A process signal consumes this exit before the VM fault log below.
-                // Report the exception vector and signal without exposing guest addresses.
-                let vector = u32::from(info as u8);
-                serial_progress_log::record(b"exception", vm_index(id), (vector << 16) | signal as u32);
-                // As for a fatal signal, sibling threads are stopped here.
-                // Keep the VM pinned if another process still names it as parent.
-                let has_children = (0..guest_memory_layout::FORK_VM_COUNT)
-                    .any(|n| fork_vm_parent_vm(n) == Some(vm_index(id)));
-                if !has_children {
-                    // The leader drains outstanding RPCs on later turns, just
-                    // as for a fatal signal. Preserve a racing SIGKILL.
-                    let pid = fork_vm_generation(fork_vm)?;
-                    let drain = drain_request(pid.into(), signal);
-                    let _ = FORK_VMS[fork_vm].signal.fetch_update(
-                        Ordering::Release,
-                        Ordering::Relaxed,
-                        |old| (old == 0 || old & SIGNAL_REQUEST != 0).then_some(drain),
-                    );
-                    BELLS.ring(QUEUE_BASES[vm_index(id)]);
-                    return Some(());
-                }
-                stop_fork_vm_vcpus(fork_vm);
-                drop(exclusive);
-                publish_fork_vm_termination(
-                    fork_vm,
-                    thread_group::ProcessTermination::Signal(signal),
-                )?;
-                cpu.alive = false;
-                return Some(());
-            }
-        }
-    }
     if reason == 48 && LAUNCH.monitor_serial {
         serial_progress_log::record(
             b"fault-page",
@@ -1866,7 +1864,6 @@ fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, rin
             (vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)? >> 12) as u32,
         );
     }
-    serial_progress_log::record(b"fault", vm_index(id), reason as u32);
     if DIAGNOSTIC && reason == 48 {
         // Last fatal EPT violation. Interpretation belongs to the diagnostic client.
         let base = guest_memory_layout::TEST_REPORT + guest_memory_layout::REPORT_EPT;
@@ -1881,6 +1878,19 @@ fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, rin
             &vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)?.to_le_bytes(),
         );
     }
+    if let Some(fork_vm) = role.fork_vm_index() {
+        let info = if reason == 0 { vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? } else { 0 };
+        if let Some(signal) = FatalSignal::from_unhandled_exit(ring3, reason, info) {
+            if reason == 0 {
+                let vector = u32::from(info as u8);
+                serial_progress_log::record(b"exception", vm_index(id), (vector << 16) | signal as u32);
+            } else {
+                serial_progress_log::record(b"fault", vm_index(id), reason as u32);
+            }
+            return terminate_faulted_child(cpu, id, fork_vm, signal, exclusive);
+        }
+    }
+    serial_progress_log::record(b"fault", vm_index(id), reason as u32);
     // A privilege failure or unsupported exit retires only this guest.
     cpu.alive = false;
     if role == ComponentKind::NicDriver {

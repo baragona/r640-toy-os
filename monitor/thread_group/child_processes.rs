@@ -35,6 +35,16 @@ impl FatalSignal {
             .into_iter().find(|signal| *signal as u64 == code)
     }
 
+    // Called only after syscall emulation and demand paging declined the exit.
+    pub fn from_unhandled_exit(ring3: bool, reason: u64, info: u64) -> Option<Self> {
+        if !ring3 { return None; }
+        match reason {
+            0 => Self::from_exception(info),
+            48 => Some(Self::SegmentationFault), // Unresolved EPT access, never EPT misconfiguration (49).
+            _ => None,
+        }
+    }
+
     pub fn from_exception(info: u64) -> Option<Self> {
         // VM-exit interruption information includes the event type. INT3
         // is a software exception. Never interpret an interrupt as a trap.
@@ -184,6 +194,19 @@ fn parent_reaps_a_faulted_child_by_signal_and_can_reuse_the_entry() {
     assert_eq!(children.try_wait(11, |status| status == 11), 11);
     children.start(0, ProcessId(12)).unwrap();
     assert_eq!(children.try_wait(12, |_| false), 0);
+}
+
+#[test]
+fn denied_user_access_is_reapable_but_monitor_faults_are_not_process_signals() {
+    let mut children = ChildTable::<1>::new();
+    children.start(0, ProcessId(23)).unwrap();
+    let signal = FatalSignal::from_unhandled_exit(true, 48, 0).unwrap();
+    children.terminated(0, ProcessTermination::Signal(signal)).unwrap();
+    assert_eq!(children.try_wait(-1, |status| status == 11), 23);
+    children.start(0, ProcessId(24)).unwrap();
+    for (ring3, reason) in [(false, 48), (false, 0), (true, 49), (true, 1)] {
+        assert!(FatalSignal::from_unhandled_exit(ring3, reason, 0x8000_0b0d).is_none());
+    }
 }
 
 #[test]
