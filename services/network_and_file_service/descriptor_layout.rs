@@ -14,8 +14,6 @@ pub const FD_LIMIT: u64 = BASE + N as u64;
 pub const PRIVATE_INET: bool = (crate::shared_memory_mappings::guest_memory_layout::LAUNCH.container
     || LAUNCH.shared_loopback)
     && !LAUNCH.loopback_client;
-// Keep the descriptor ranges stable across clients and services regardless
-// of which grants are attached. Only the service assigns these numbers.
 const OUTBOUND_STREAMS: usize = 2 * ConnectionIndex::COUNT;
 const MAX_STREAMS: usize = OUTBOUND_STREAMS + if crate::shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE {
     ConnectionIndex::COUNT
@@ -30,7 +28,9 @@ pub const PROVISIONAL_END: u64 = FD_LIMIT + if PRIVATE_INET {
     // pipe may already occupy its preferred descriptor.
     1
 } else { 0 };
-pub const SOCKET_END: u64 = PROVISIONAL_END + MAX_STREAMS.saturating_sub(LOW_STREAMS) as u64;
+// Reserve only this service's streams. The next number must be available
+// for file aliases even when another service has more connections.
+pub const SOCKET_END: u64 = PROVISIONAL_END + STREAM_COUNT.saturating_sub(LOW_STREAMS) as u64;
 
 // A standalone pair shares the first stream. With two upstreams the
 // primary listener uses its own loopback grant.

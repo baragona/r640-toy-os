@@ -1705,6 +1705,20 @@ fn console_epoll(service: &mut sockets::SocketService) {
     assert_eq!(request(service, 0, [CLOSE, ep, 0, 0], &[]).0, 0);
 }
 
+fn image_alias_after_streams(service: &mut sockets::SocketService<'_>) {
+    use descriptor_layout::{LOW_STREAMS, PROVISIONAL_END, STREAM_COUNT};
+    use service_request_encoding::{CLOSE, DUP2};
+    if LAUNCH.stream_writer { return; }
+    let target = PROVISIONAL_END + STREAM_COUNT.saturating_sub(LOW_STREAMS) as u64;
+    let table = shared_memory_mappings::SharedMappings::packages().table(0).unwrap();
+    let source = table.open(0, false).unwrap();
+    assert_eq!(request(service, 0, [DUP2, source, target, 0], &[]).0, target as i64);
+    assert_eq!(request(service, 0, [CLOSE, source, 0, 0], &[]).0, 0);
+    assert_eq!(table.lookup(target), Some((0, 0)));
+    assert_eq!(request(service, 0, [CLOSE, target, 0, 0], &[]).0, 0);
+    assert_eq!(table.lookup(target), None);
+}
+
 #[test]
 fn socket_packets_and_ethernet_frames() {
     let seed = std::env::var("SOCKET_FUZZ_SEED")
@@ -1718,9 +1732,11 @@ fn socket_packets_and_ethernet_frames() {
     let mut random = PacketGenerator(seed);
     let buffers = sockets::SocketBuffers::new();
     let mut service = sockets::SocketService::new(&buffers);
+    for page in &shared_memory_mappings::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     // The cases share process tables and RPC pages. Preserve their order,
     // including the fresh services used by the process inheritance tests.
     let cases: &[fn(&mut sockets::SocketService<'_>)] = &[
+        image_alias_after_streams,
         preferred_socket_numbers,
         rpc_reply_backpressure,
         shared_file_mappings,
@@ -1769,7 +1785,6 @@ fn bind_during_listener_setup(service: &mut sockets::SocketService<'_>, listener
 }
 
 fn preferred_socket_numbers(service: &mut sockets::SocketService<'_>) {
-    for page in &shared_memory_mappings::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     if !LAUNCH.stream_writer { console_epoll(service); }
     stalled_reader_does_not_stop_other_callers(service);
     if event_loop_descriptors::PRIVATE_INET && ethernet_ipv4_udp::STREAM_PEER.is_some() && !ethernet_ipv4_udp::SHARED_LOOPBACK
