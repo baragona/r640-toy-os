@@ -128,7 +128,7 @@ pub fn run() -> ! {
 }
 
 fn validate_launch() {
-    let recovery_test = guest_memory_layout::FILE_RECOVERY_TEST;
+    let storage_pair = LAUNCH.auxiliary.has_storage_pair();
     let exec = guest_memory_layout::EXEC_CHILD;
     let request = EXEC_REQUEST;
     let together = LAUNCH.container_start_together;
@@ -138,12 +138,12 @@ fn validate_launch() {
         !(together || wait_for_peer) || guest_memory_layout::PRIVATE_ETHERNET && request.is_empty()
     );
     let after_listen = guest_memory_layout::EXEC_AFTER_LISTEN;
-    assert!(!after_listen || exec && !recovery_test && !request.is_empty());
-    let fork_child = guest_memory_layout::FORK_GROUP_ENABLED;
-    let stream_writer = LAUNCH.stream_writer;
-    assert!(!(recovery_test || exec) || scheduling_policy::VCPUS[0] > 0);
+    assert!(!after_listen || exec && !storage_pair && !request.is_empty());
+    let fork_child = LAUNCH.auxiliary.has_fork_group();
+    let stream_writer = LAUNCH.auxiliary.has_stream_writer();
+    assert!(!(storage_pair || exec) || scheduling_policy::VCPUS[0] > 0);
     assert!(
-        !(recovery_test || stream_writer || fork_child || guest_memory_layout::PRIVATE_ETHERNET)
+        !(storage_pair || stream_writer || fork_child || guest_memory_layout::PRIVATE_ETHERNET)
             || scheduling_policy::VCPUS[3] > 0
     );
     // Cancel before installing capabilities or starting any member. The
@@ -159,7 +159,7 @@ fn validate_launch() {
 }
 
 fn configure_cpus() -> (CpuCounts, u32) {
-    let recovery_test = guest_memory_layout::FILE_RECOVERY_TEST;
+    let storage_pair = LAUNCH.auxiliary.has_storage_pair();
     let mut counts = [0; scheduling_policy::QUANTA.len()];
     let mut linux_mask = 0;
     for (vm_index, &quantum) in scheduling_policy::QUANTA.iter().enumerate() {
@@ -173,7 +173,7 @@ fn configure_cpus() -> (CpuCounts, u32) {
         assert_eq!(mask & grant.ebx, mask);
         // The file contention and recovery workloads each run a single
         // thread per VM. Other workloads use the configured scheduling policy.
-        let count = if vm_index == 4 && recovery_test {
+        let count = if vm_index == 4 && storage_pair {
             1
         } else {
             grant.eax.min(scheduling_policy::VCPUS[vm_index])
@@ -190,29 +190,29 @@ fn configure_cpus() -> (CpuCounts, u32) {
 }
 
 fn install_signals(counts: &CpuCounts) -> PendingStart {
-    let recovery_test = guest_memory_layout::FILE_RECOVERY_TEST;
+    let storage_pair = LAUNCH.auxiliary.has_storage_pair();
     let exec = guest_memory_layout::EXEC_CHILD;
     let wait_for_peer = LAUNCH.container_wait_for_peer;
     let after_listen = guest_memory_layout::EXEC_AFTER_LISTEN;
-    let fork_child = guest_memory_layout::FORK_GROUP_ENABLED;
-    let stream_writer = LAUNCH.stream_writer;
+    let fork_child = LAUNCH.auxiliary.has_fork_group();
+    let stream_writer = LAUNCH.auxiliary.has_stream_writer();
     if after_listen || wait_for_peer {
         // Wake the primary client on peer listen, or the health process on primary listen.
         let (service, waiter) = if wait_for_peer { (3, 4) } else { (1, 0) };
         let signal = control_grant(waiter, false, guest_memory_layout::LISTENER_READY_SIGNAL);
         issue(calls::GRANT + namespace(service), signal);
     }
-    if recovery_test && guest_memory_layout::FILE_LOCK_CONTENTION_TEST {
+    if storage_pair && LAUNCH.auxiliary.storage_barrier().is_some() {
         let signal = control_grant(0, false, guest_memory_layout::CONTENTION_READER_SIGNAL);
         issue(calls::GRANT + namespace(1), signal);
     }
-    if recovery_test {
+    if storage_pair {
         let right = control_grant(3, true, guest_memory_layout::WRITER_RETIRE_HANDLE);
         issue(calls::GRANT + namespace(1), right);
     }
     for vm in [0, 3] {
         if counts[vm as usize] == 0
-            || recovery_test
+            || storage_pair
             || vm == 0 && exec
             || vm == 3 && (stream_writer || fork_child || guest_memory_layout::PRIVATE_ETHERNET)
         {
@@ -223,13 +223,13 @@ fn install_signals(counts: &CpuCounts) -> PendingStart {
         let signal = control_grant(vm, false, vm);
         issue(calls::GRANT + namespace(1), signal);
     }
-    if cfg!(linux_diagnostic) && !recovery_test && !exec && counts[0] != 0 {
+    if cfg!(linux_diagnostic) && !storage_pair && !exec && counts[0] != 0 {
         let operand = calls::PAGE_BASE << 8 | 1;
         issue(calls::GRANT + namespace(0), operand);
     }
-    if !recovery_test {
+    if !storage_pair {
         PendingStart::None
-    } else if guest_memory_layout::FILE_LOCK_CONTENTION_TEST {
+    } else if LAUNCH.auxiliary.storage_barrier().is_some() {
         PendingStart::Writer
     } else {
         PendingStart::WriterThenReader
@@ -237,10 +237,10 @@ fn install_signals(counts: &CpuCounts) -> PendingStart {
 }
 
 fn reserve_application() -> (ContainerId, u32) {
-    let recovery_test = guest_memory_layout::FILE_RECOVERY_TEST;
+    let storage_pair = LAUNCH.auxiliary.has_storage_pair();
     let exec = guest_memory_layout::EXEC_CHILD;
-    let fork_child = guest_memory_layout::FORK_GROUP_ENABLED;
-    let stream_writer = LAUNCH.stream_writer;
+    let fork_child = LAUNCH.auxiliary.has_fork_group();
+    let stream_writer = LAUNCH.auxiliary.has_stream_writer();
     let container = create_container(
         4,
         ContainerGrants {
@@ -260,10 +260,10 @@ fn reserve_application() -> (ContainerId, u32) {
     let attach = |schedule| {
         issue(container.call_leaf(calls::ATTACH_PROCESS_VM), namespace(schedule));
     };
-    if recovery_test || exec {
+    if storage_pair || exec {
         attach(0);
     }
-    if stream_writer || recovery_test || fork_child {
+    if stream_writer || storage_pair || fork_child {
         attach(3);
     }
     for fork_vm in 0..guest_memory_layout::FORK_VM_COUNT {
@@ -281,10 +281,10 @@ fn reserve_application() -> (ContainerId, u32) {
         issue(calls::CANCEL_MEMORY + ns, memory_bank_index);
         expect_rejection(calls::CREATE_VM + ns, 4);
     }
-    if recovery_test || exec {
+    if storage_pair || exec {
         reserve_bank(0);
     }
-    if stream_writer || recovery_test || fork_child {
+    if stream_writer || storage_pair || fork_child {
         reserve_bank(3);
     }
     let _main_bank = reserve_bank(4);
@@ -296,23 +296,23 @@ fn create_auxiliaries(
     container: ContainerId,
     reader_held: bool,
 ) -> Option<ContainerId> {
-    let recovery_test = guest_memory_layout::FILE_RECOVERY_TEST;
+    let storage_pair = LAUNCH.auxiliary.has_storage_pair();
     let exec = guest_memory_layout::EXEC_CHILD;
     let after_listen = guest_memory_layout::EXEC_AFTER_LISTEN;
-    let fork_child = guest_memory_layout::FORK_GROUP_ENABLED;
-    let stream_writer = LAUNCH.stream_writer;
+    let fork_child = LAUNCH.auxiliary.has_fork_group();
+    let stream_writer = LAUNCH.auxiliary.has_stream_writer();
     // Establish auxiliary VMs and their reply channels before any service runs.
     if counts[0] != 0 {
         create_suspended(
             0,
             if exec {
                 launch_packet_limits::EXEC
-            } else if recovery_test {
-                launch_packet_limits::RECOVERY_CLIENT
+            } else if storage_pair {
+                launch_packet_limits::STORAGE_READER
             } else {
                 launch_packet_limits::MAIN
             },
-            (recovery_test && !reader_held) || after_listen,
+            (storage_pair && !reader_held) || after_listen,
         );
     }
     let mut peer_container = None;
@@ -339,7 +339,7 @@ fn create_auxiliaries(
         issue(client.call_leaf(calls::ATTACH_SERVICE_VM), namespace(3));
     }
     if counts[3] != 0 {
-        let variant = if recovery_test {
+        let variant = if storage_pair {
             launch_packet_limits::STORAGE_WRITER
         } else if stream_writer {
             launch_packet_limits::STREAM_WRITER
@@ -348,7 +348,7 @@ fn create_auxiliaries(
         };
         create_suspended(3, variant, false);
     }
-    if recovery_test || exec {
+    if storage_pair || exec {
         grant_reply(guest_memory_layout::exec_thread_endpoint_index(0) as u32, 0, 0);
     }
     for vcpu_index in 1..guest_memory_layout::CORE_THREADS {
@@ -357,7 +357,7 @@ fn create_auxiliaries(
     for vcpu_index in 1..guest_memory_layout::EXEC_THREADS {
         grant_reply(guest_memory_layout::exec_thread_endpoint_index(vcpu_index) as u32, 0, 0);
     }
-    if recovery_test || stream_writer || fork_child {
+    if storage_pair || stream_writer || fork_child {
         grant_reply(guest_memory_layout::BASE_THREAD_CAPACITY as u32 - 1, 3, 0);
     }
     peer_container
@@ -545,7 +545,7 @@ impl ResourceManager {
         }
         let health_pid = (!EXEC_REQUEST.is_empty()).then(|| launch_health(container));
         #[cfg(linux_diagnostic)]
-        if !guest_memory_layout::FILE_RECOVERY_TEST && counts[0] != 0 {
+        if !LAUNCH.auxiliary.has_storage_pair() && counts[0] != 0 {
             // Exercise admission on a real provisioned vCPU before the manager parks.
             issue(calls::SUSPEND, 0);
             expect_rejection(calls::RESUME, 1);
