@@ -18,6 +18,14 @@ _start:
  syscall
  test %rax,%rax
  jne bad
+ # A mismatched wait must return immediately.
+ movl $0,(%rdi)
+ mov $128,%esi
+ xor %r10d,%r10d
+ mov $202,%eax
+ syscall
+ cmp $-11,%rax
+ jne bad
  mov $63,%eax
  syscall
  test %rax,%rax

@@ -313,8 +313,14 @@ the group lock when the queue proves absence. Fences on both sides prevent
 a waiter and waker from both missing each other. A collision or stale nonzero
 hint sends the wake through the normal syscall path.
 
+The shim also compares aligned private waits in the pinned stack range.
+A mismatch returns `EAGAIN` immediately, even for a timed wait. Equality must
+still go to the monitor because it owns waiter registration and scheduling.
+It registers before repeating the comparison. Heap addresses still require
+monitor validation against the current mappings.
+
 Use [local_syscall_entry_probe.S](local_syscall_entry_probe.S) as a static x86-64 ELF at 0x100000 with
-separate code pages and no mapping at 0x118000. Run it in two simultaneous private containers. Each process checks 1,000 getpid, private wake and uname results,
+separate code pages and no mapping at 0x118000. Run it in two simultaneous private containers. Each process checks 1,000 getpid, private wake, mismatched private wait and uname results,
 then expects EFAULT for an unmapped uname buffer. It also installs a signal
 mask from the ELF, attempts an invalid replacement and reads the mask back.
 Require a serial exit
@@ -322,7 +328,7 @@ status of zero before interpreting the counters. Status 77 means a check failed.
 
 Nested QEMU/KVM on an R640. Counts are QMP totals across both processes.
 The reflected column is a historical comparison from commit `12df318`.
-Both processes exited with status zero in each run.
+Both processes exited with status zero in each run. These measurements predate the mismatched wait check.
 
 | Counted exit | Reflected | LSTAR |
 | --- | ---: | ---: |

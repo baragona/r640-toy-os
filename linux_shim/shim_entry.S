@@ -47,7 +47,7 @@ shim_forward:
 .global shim_lstar
 shim_lstar:
     cmp $202, %rax
-    je .Lwake
+    je .Lfutex
     cmp $512, %rax
     jae shim_forward
     btq %rax, shim_local_bitmap(%rip)
@@ -71,20 +71,21 @@ shim_lstar:
     mov %cr2, %rax
     cmp $202, %rax
     jne .Lsave
-    xor %eax, %eax
-    jmp .Lreturn
+    jmp .Lfutex_result
 
-.Lwake:
-    /* Only FUTEX_WAKE_PRIVATE on permanently readable stack words.
-     * Pair with the registration fence before the expected-value read. */
-    cmp $129, %rsi
-    jne shim_forward
+.Lfutex:
+    /* An aligned word in this pinned range cannot straddle the end. */
     test $3, %dil
     jne shim_forward
     cmp ${stack_start}, %rdi
     jb shim_forward
     cmp ${stack_end}, %rdi
     jae shim_forward
+    cmp $128, %rsi /* FUTEX_WAIT_PRIVATE */
+    je .Lcompare
+    cmp $129, %rsi /* FUTEX_WAKE_PRIVATE */
+    jne shim_forward
+    /* Pair with the registration fence before the expected-value read. */
     mov %rcx, %cr2
     mov %rdi, %rax
     shr ${word_shift}, %rax
@@ -172,3 +173,20 @@ copy_load:
     mov $1, %al
     clac
     ret
+
+.Lcompare:
+    /* Only a mismatch completes locally. On equality the monitor must
+     * register and re-read before blocking to avoid missing a wake. */
+    stac
+    cmp %edx, (%rdi)
+    clac
+    jne .Lframe
+    jmp shim_forward
+
+.Lfutex_result:
+    /* Local WAIT always means EAGAIN. Local WAKE found no waiter. */
+    xor %eax, %eax
+    cmp $128, %esi
+    jne .Lreturn
+    mov $-11, %rax
+    jmp .Lreturn
