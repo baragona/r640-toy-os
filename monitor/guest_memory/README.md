@@ -8,6 +8,7 @@ Private submodules of [guest_memory.rs](../guest_memory.rs), which models each V
 - [timed_endpoints.rs](timed_endpoints.rs) — bitmap of RPC endpoints with a pending timed request.
 - [file_mappings.rs](file_mappings.rs) — file-backed mappings of packaged files and /proc/self/maps output.
 - [free_pages.rs](free_pages.rs) — highest-free-run search for the heap allocator.
+- [private_frames.rs](private_frames.rs) tracks every 2 MiB range exposed through a firmware allocation, including address lookups and fork copies. Exec clears exposed ranges while the VM is stopped. Reclaim always clears the entire allocation before reuse.
 - [isolation_checks.rs](isolation_checks.rs) — test-only walkers asserting EPT and page-table isolation.
 - [page_entries.rs](page_entries.rs) — typed constructors for EPT leaves and guest PTEs.
 - [reservations.rs](reservations.rs) — unbacked address-range reservations.

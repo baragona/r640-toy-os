@@ -10,6 +10,9 @@ use super::{guest_memory_layout::ComponentKind, jit_reservation};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 mod timed_endpoints;
+mod private_frames;
+#[cfg(not(test))]
+type FirmwareFrames = private_frames::PrivateFrames<'static, { (LINUX_END - MEMORY_BANK_BASE).div_ceil(STACK_TOP) }, STACK_TOP>;
 mod page_entries;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum EptDomain {}
@@ -325,7 +328,7 @@ pub(crate) fn reserve_fork_vm_banks(mut allocate: impl FnMut(usize) -> Option<&'
         for backing_pages in &BANKS {
             let bytes = allocate(LINUX_END - MEMORY_BANK_BASE)?;
             if bytes.len() != LINUX_END - MEMORY_BANK_BASE || bytes.as_ptr() as usize % PAGE != 0 { return None; }
-            backing_pages.8.wait(|backing| if backing.is_some() { None } else { *backing = Some(bytes); Some(()) })?;
+            backing_pages.8.wait(|backing| if backing.is_some() { None } else { *backing = Some(FirmwareFrames::new(bytes)?); Some(()) })?;
         }
     }
     Some(())
@@ -343,7 +346,7 @@ pub struct LinuxPages(
     file_mappings::FileMappings,
     [shared_mappings::SharedPageMappings; shared_mappings::ENABLED as usize],
     AtomicBool, // fixed executable owns the normally shared low range
-    #[cfg(not(test))] super::monitor_lock::MonitorLock<Option<&'static mut [AtomicU8]>>,
+    #[cfg(not(test))] super::monitor_lock::MonitorLock<Option<FirmwareFrames>>,
 );
 const _: () = assert!(core::mem::offset_of!(LinuxPages, 1) % PAGE == 0);
 fn clear_exclusive(bytes: &mut [AtomicU8]) {
@@ -409,22 +412,30 @@ fn stopped_page_transfer_checks_the_entire_bank_span() {
 
 impl LinuxPages {
     // Keep shared views scoped to the bank lock.
-    fn with_bytes<T>(&self, f: impl FnOnce(&[AtomicU8]) -> Option<T>) -> Option<T> {
+    fn with_bytes<T>(&self, range: core::ops::Range<usize>, f: impl FnOnce(&[AtomicU8]) -> T) -> Option<T> {
         #[cfg(not(test))]
-        if FIRMWARE_BANKS { return self.8.wait(|backing| f(backing.as_deref()?)); }
-        f(&self.0[..])
+        if FIRMWARE_BANKS { return self.8.wait(|backing| Some(f(backing.as_mut()?.expose(range)?))); }
+        Some(f(self.0.get(range)?))
     }
 
     // Only for stopped images or unmapped private pages. Validate the
     // entire span before clearing, then publish the PTEs after releasing it.
+    fn reset_bytes(&self, end: usize, reset: MemoryReset) -> Option<()> {
+        #[cfg(not(test))]
+        if FIRMWARE_BANKS {
+            return self.8.wait(|frames| frames.as_mut()?.reset(end.checked_sub(MEMORY_BANK_BASE)?, reset));
+        }
+        self.clear_bytes(MEMORY_BANK_BASE, match reset {
+            MemoryReset::Exec => end,
+            MemoryReset::Reclaim => LINUX_END,
+        })
+    }
+
     fn clear_bytes(&self, start: usize, end: usize) -> Option<()> {
         let range = start.checked_sub(MEMORY_BANK_BASE)?..end.checked_sub(MEMORY_BANK_BASE)?;
         #[cfg(not(test))]
         if FIRMWARE_BANKS {
-            return self.8.wait(|backing| {
-                clear_exclusive(backing.as_deref_mut()?.get_mut(range)?);
-                Some(())
-            });
+            return self.8.wait(|backing| backing.as_mut()?.clear(range));
         }
         for byte in self.0.get(range)? { byte.store(0, Relaxed); }
         Some(())
@@ -752,7 +763,7 @@ impl GuestRam {
         if addr < STACK_TOP { return self.low_bytes(addr, len).map(f); }
         if addr.checked_add(len)? > self.limit() { return None; }
         let start = addr.checked_sub(MEMORY_BANK_BASE)?;
-        self.high()?.with_bytes(|bytes| bytes.get(start..start.checked_add(len)?).map(f))
+        self.high()?.with_bytes(start..start.checked_add(len)?, f)
     }
     pub(super) fn low_bytes(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
         self.0.get(addr..addr.checked_add(len)?)
@@ -848,8 +859,8 @@ impl GuestRam {
         let mut page = [0; PAGE];
         #[cfg(not(test))]
         if FIRMWARE_BANKS && addr >= HIGH_BASE && addr < self.private_end() && addr < destination_ram.private_end() {
-            self.high()?.8.wait(|backing_pages| PageTransfer::Read(&mut page).apply(backing_pages.as_deref_mut()?, addr))?;
-            return destination_ram.high()?.8.wait(|backing_pages| PageTransfer::Write(&page).apply(backing_pages.as_deref_mut()?, addr));
+            self.high()?.8.wait(|backing_pages| backing_pages.as_mut()?.transfer(addr, PageTransfer::Read(&mut page)))?;
+            return destination_ram.high()?.8.wait(|backing_pages| backing_pages.as_mut()?.transfer(addr, PageTransfer::Write(&page)));
         }
         (self.read(addr, &mut page) && destination_ram.write(addr, &page)).then_some(())
     }
@@ -1277,6 +1288,7 @@ impl GuestRam {
     }
 }
 
+#[derive(Clone, Copy)]
 enum MemoryReset { Exec, Reclaim }
 
 #[repr(C)]
@@ -1435,7 +1447,7 @@ impl ExtendedPageTable {
         }
         let backing_pages = ram.high();
         if let Some(backing_pages) = backing_pages {
-            backing_pages.clear_bytes(MEMORY_BANK_BASE, end)?;
+            backing_pages.reset_bytes(end, reset)?;
             for byte in &backing_pages.1 { byte.store(0, Relaxed); }
             backing_pages.2.store(0, Relaxed);
             backing_pages.7.store(false, Relaxed);
