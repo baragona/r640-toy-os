@@ -964,13 +964,18 @@ impl<'a> SocketService<'a> {
         let (times, body) = if timed_path && body.len() >= 32 { body.split_at(32) } else { (&[][..], body) };
         // Linux ignores dirfd for an absolute path. For a relative path, resolve
         // the caller's own open directory before looking up the in-memory file.
-        let at_path = (timed_path || matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2)) && !body.is_empty();
+        let at_path = (timed_path || matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | CHMOD)) && !body.is_empty();
         let open_dir = (at_path && !body.starts_with(b"/")).then(|| self.files.directory_name(fd)).flatten();
         let fd = if at_path && (body.starts_with(b"/") || open_dir.is_some()) { (-100i64) as u64 } else { fd };
+        if nr == CHMOD {
+            if !matches!(c, 0 | 0x100) { return self.reject(22); }
+            if body.is_empty() { return self.reject(2); }
+            if fd as i32 != -100 { return self.reject(9); }
+        }
         let directory = self.files.directory();
         let base_path = open_dir.unwrap_or(directory);
         let mut absolute = [0; LIMIT];
-        let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, SCRIPT_HEADER | READLINK | MKDIR | CHMOD | CHOWN | UNLINK)
+        let relative = !body.is_empty() && !body.starts_with(b"/") && (matches!(nr, SCRIPT_HEADER | READLINK | MKDIR | CHOWN | UNLINK)
             || at_path && fd as i32 == -100);
         if relative && base_path.is_empty() { return self.reject(2); }
         // The selected base is already a directory. Consume leading "./"
@@ -1000,7 +1005,7 @@ impl<'a> SocketService<'a> {
         // Follow one final link inside the writable mount. Never redirect a
         // pathname into a device, proc descriptor or another mount.
         let mut target = [0; 256];
-        let follow = nr == OPENAT || nr == NEWFSTATAT && c == 0 || nr == FACCESSAT2;
+        let follow = nr == OPENAT || matches!(nr, NEWFSTATAT | CHMOD) && c == 0 || nr == FACCESSAT2;
         let body = if follow && !too_long && fd as i32 == -100 {
             match self.files.follow_link(body, nr == OPENAT, c, &mut target) {
                 Ok(path) => path,

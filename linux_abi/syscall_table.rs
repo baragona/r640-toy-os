@@ -28,7 +28,7 @@ pub enum SyscallRoute { Shim, Concurrent, Exclusive }
 #[derive(Clone, Copy)]
 pub enum SyscallArguments {
     Direct, One, Two, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathOnly, AtPathFlags, RemoveDirectory,
-    DupFlags, Owner, PathMode, Path, PathOutput, Statx, Task,
+    DupFlags, Owner, PathMode, AtMode, Path, PathOutput, Statx, Task,
 }
 
 // Scheduling applies to the original number, even when two ABI variants
@@ -36,7 +36,9 @@ pub enum SyscallArguments {
 #[derive(Clone, Copy)]
 struct SyscallSpec { route: SyscallRoute, op: u16, layout: SyscallArguments }
 
-const COUNT: usize = FACCESSAT2 as usize + 1;
+const FCHMODAT: u64 = 268;
+const FCHMODAT2: u64 = 452;
+const COUNT: usize = FCHMODAT2 as usize + 1;
 static CALLS: [Option<SyscallSpec>; COUNT] = {
     use super::{LOCAL_NUMBERS, RT_SIGACTION};
     use SyscallArguments::*;
@@ -85,6 +87,7 @@ static CALLS: [Option<SyscallSpec>; COUNT] = {
     register!(Exclusive, One, CLOSE, DUP, FSYNC, FDATASYNC, UMASK, 22 => PIPE2);
     register!(Exclusive, Owner, CHOWN, LCHOWN => CHOWN);
     register!(Exclusive, PathMode, MKDIR, CHMOD);
+    register!(Exclusive, AtMode, FCHMODAT => CHMOD, FCHMODAT2 => CHMOD);
     register!(Exclusive, Path, UNLINK, CHDIR);
     register!(Exclusive, PathOutput, READLINK);
     register!(Exclusive, AtPath, 21 => FACCESSAT2, 4 => NEWFSTATAT, 6 => NEWFSTATAT);
@@ -160,7 +163,8 @@ pub fn canonical_call(gpr: &[u64; 15], op: u64, layout: SyscallArguments) -> (u6
         Two => (op, a, b, 0, 0),
         DupFlags => (op, u64::from(a as u32), u64::from(b as u32), 0, DUP_DISTINCT | u64::from(c as u32)),
         Owner => (op, 0, a, c, b),
-        PathMode => (op, 0, a, 0, b),
+        PathMode => (op, AT_FDCWD, a, 0, b),
+        AtMode => (op, a, b, if nr == FCHMODAT2 { u64::from(d as u32) } else { 0 }, c),
         Path => (op, 0, a, 0, 0),
         PathOutput => (op, 0, a, b, c),
     }

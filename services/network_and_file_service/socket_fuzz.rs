@@ -439,6 +439,12 @@ fn response_file_under_directory_fd(service: &mut sockets::SocketService) {
     // then removes the children relative to that duplicate.
     let duplicate = request(service, 0, [FCNTL, fd, 1030, 3], &[]).0 as u64;
     assert!(open_files::HIGH_FILE_FDS.contains(&duplicate) && duplicate != fd);
+    assert_eq!(request(service, 0, [CHMOD, duplicate, 0o640, 0x100], b"properties").0, 0);
+    let (rc, record) = request(service, 0, [NEWFSTATAT, fd, 0, 0], b"properties");
+    assert_eq!(rc, 0);
+    assert_eq!(u32::from_ne_bytes(record[24..28].try_into().unwrap()) & 0o777, 0o640);
+    assert_eq!(request(service, 0, [CHMOD, u32::MAX.into(), 0o644, 0], b"properties").0, -9);
+    assert_eq!(request(service, 0, [CHMOD, duplicate, 0o644, 0x80], b"properties").0, -22);
     assert_eq!(request(service, 0, [NEWFSTATAT, cwd, 0, 0x100], b"/").0, 0);
     assert_eq!(request(service, 0, [UNLINKAT, cwd, 0, 0x200], dir).0, -39);
     let (bytes, contents) = request(service, 0, [GETDENTS64, fd, 0, 96], &[]);
@@ -1959,7 +1965,7 @@ fn socket_packets_and_ethernet_frames() {
         assert_eq!(request(&mut service, 0, open, b"missing/../probe").0, -2);
         assert_eq!(request(&mut service, 0, open, b"probe/../probe").0, -20);
         assert_eq!(request(&mut service, 0, open, b"/tmp/../www").0, -2);
-        assert_eq!(request(&mut service, 0, [service_request_encoding::CHMOD, 0, 0o644, 0], b"probe").0, 0);
+        assert_eq!(request(&mut service, 0, [service_request_encoding::CHMOD, cwd, 0o644, 0], b"probe").0, 0);
         let (status, stat) = request(&mut service, 0, [service_request_encoding::NEWFSTATAT, fd as u64, 0, 0x1000], &[]);
         assert_eq!(status, 0);
         assert_eq!(u32::from_le_bytes(stat[24..28].try_into().unwrap()) & 0o777, 0o644);
@@ -2366,6 +2372,8 @@ fn temporary_link_lifecycle(service: &mut sockets::SocketService) {
     assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()), 0o120777);
     assert_eq!(call([NEWFSTATAT, cwd, 0, 0], link).0, -2);
     assert_eq!(call([OPENAT, cwd, 0, 0x20000], link).0, -40);
+    assert_eq!(call([CHMOD, cwd, 0o640, 0x100], link).0, -95);
+    assert_eq!(call([CHMOD, cwd, 0o640, 0], link).0, -2);
     let fd = call([OPENAT, cwd, 0o600, 0x42], b"/tmp/target").0;
     assert!(fd >= 0);
     assert_eq!(call([CLOSE, fd as u64, 0, 0], b"").0, 0);

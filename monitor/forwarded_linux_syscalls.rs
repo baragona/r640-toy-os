@@ -1770,6 +1770,27 @@ mod tests {
             assert_eq!(word(&record, 5), Some(123));
             assert_eq!(record[255], 0);
         }
+        for nr in [90, 268, 452] {
+            let mut process = SyscallState::new(0);
+            assert!(MAPPED.write(dst, b"leaf\0"));
+            let mut regs = [0; 15];
+            regs[0] = nr;
+            regs[5] = if nr == 90 { dst as u64 } else { 37 };
+            regs[4] = if nr == 90 { 0o640 } else { dst as u64 };
+            regs[3] = 0o640;
+            regs[9] = 0x100;
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut msg = [0; HEADER + 4];
+            assert_eq!(service.receive(&mut msg), ReceiveResult::Message(msg.len()));
+            assert_eq!(word(&msg, 0), Some(CHMOD));
+            assert_eq!(word(&msg, 1), Some(if nr == 90 { -100i64 as u64 } else { 37 }));
+            assert_eq!(word(&msg, 2), Some(0o640));
+            assert_eq!(word(&msg, 3), Some(if nr == 452 { 0x100 } else { 0 }));
+            assert_eq!(&msg[HEADER..], b"leaf");
+            assert!(service.send(&0i64.to_ne_bytes()));
+            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert_eq!(regs[0], 0);
+        }
         // symlink(2) uses two NUL-terminated strings, like rename(2).
         let mut process = SyscallState::new(0);
         let paths = b"target\0/tmp/link\0";
@@ -2280,7 +2301,7 @@ mod tests {
                     assert_eq!(received, ReceiveResult::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 293 | 332 | 439 => {
+                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 268 | 293 | 332 | 439 | 452 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         9 | 10 | 11 | 42 => assert!(alive && regs[0] as i64 == -22),

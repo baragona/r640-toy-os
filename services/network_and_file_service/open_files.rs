@@ -1122,6 +1122,8 @@ impl OpenFiles {
     pub fn chmod_path(&mut self, path: &[u8], mode: u32) -> Option<i64> {
         let key = Self::writable_file_key(path)?;
         if let Some(index) = self.temporary_index(key) {
+            // The service has already followed links unless AT_SYMLINK_NOFOLLOW was set.
+            if self.temporary[index].symlink { return Some(-95); }
             self.temporary[index].mode = mode & 0o777;
         } else {
             let index = self.temporary_directory_index(key)?;
