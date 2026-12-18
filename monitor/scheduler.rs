@@ -1736,6 +1736,9 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
     let op = cpu.regs.gpr[0] as u32;
     if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
         handle_mapping_call(cpu, id, op)?;
+    } else if op == guest_memory_layout::WAIT_FOR_REQUEST_LEAF && role == ComponentKind::Service {
+        vmx::advance()?;
+        RAM[vm_index(id)].rpc_endpoints().wait_for_request();
     } else if op == guest_memory_layout::IDLE_UNTIL_TICK_LEAF && !role.uses_linux_shim() {
         let endpoints = RAM[vm_index(id)].rpc_endpoints();
         if endpoints.poll_wait(role).is_none() { return Some(false); }

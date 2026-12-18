@@ -97,16 +97,19 @@ pub fn run() -> ! {
 
 fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
     let mut idle = IdlePoll::default();
-    let mut tcp = crate::tcp::TcpServer::new(80);
     let mut sockets = crate::sockets::SocketService::new(buffers);
     if crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
         let mut frame = [0; FRAME_CAPACITY];
         loop {
             sockets.poll(&mut frame);
-            idle.observe(sockets.take_progress());
+            idle.observe_until(sockets.take_progress(), || sockets.can_wait_for_request());
         }
     }
     if LAUNCH.workload_network == NetworkGrant::Private { run_private(&mut sockets); }
+    // A granted workload listener takes precedence on its own port.
+    let mut tcp = LAUNCH.request_handler_port
+        .filter(|&port| !WORKLOAD_LAN || port != crate::sockets::LISTEN_PORT)
+        .map(crate::tcp::TcpServer::request_handler);
     let mut request_handler = SharedMappings::request_handler();
     let mut driver = SharedMappings::component_endpoint();
     let mut app = SharedMappings::application_requests();
@@ -119,8 +122,8 @@ fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
         if let Some(message) = driver.receive() {
             idle.observe(true);
             if let Some((mac, data)) = message.split_first_chunk::<MAC_BYTES>() {
-                if let Some(n) = tcp
-                    .receive(data, mac, &mut frame)
+                if let Some(n) = tcp.as_mut()
+                    .and_then(|server| server.receive(data, mac, &mut frame))
                     .or_else(|| if WORKLOAD_LAN { sockets.receive(data, mac, &mut frame) } else { None })
                 {
                     if n != 0 {
@@ -157,7 +160,7 @@ fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
         if let Some(n) = sockets.poll(&mut frame) {
             if WORKLOAD_LAN { driver.send(&frame[..n]); }
         }
-        if let Some(n) = tcp.poll(&mut request_handler, &mut frame) {
+        if let Some(n) = tcp.as_mut().and_then(|server| server.poll(&mut request_handler, &mut frame)) {
             idle.observe(true);
             driver.send(&frame[..n]);
         }

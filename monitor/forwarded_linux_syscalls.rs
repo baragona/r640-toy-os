@@ -493,7 +493,12 @@ impl SyscallState {
             };
             let reply = PendingReply::Buffer { layout, addr, capacity: count,
                 next: Some(TransferProgress { fd, offset, total, done }) };
-            return self.publish([op, fd.0, pos, count as u64], &mut packet[..length], reply) != Some(true);
+            if self.publish([op, fd.0, pos, count as u64], &mut packet[..length], reply) != Some(true) {
+                return true;
+            }
+            // Continuations publish while consuming a reply, outside syscall dispatch.
+            self.rpc_endpoints.service_wait.notify();
+            return false;
         }
         let valid = if ret < 0 {
             ret >= -4095 && data.is_empty()

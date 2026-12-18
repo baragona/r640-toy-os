@@ -449,6 +449,7 @@ pub const EXEC_AFTER_LISTEN: bool = LAUNCH.container_exec_after_listen;
 pub const SOCKET_BELL_BASE: u32 = 4;
 pub const DOORBELL_LEAF: u32 = 0x40006402;
 pub const IDLE_UNTIL_TICK_LEAF: u32 = 0x4000_6403;
+pub const WAIT_FOR_REQUEST_LEAF: u32 = 0x4000_6404;
 pub const REGION_PAGES: usize = PRIVATE_ETHERNET as usize
     + (UPSTREAM_SERVICE && !PAIR_COPY) as usize + LOOPBACK_SERVICE as usize;
 pub const STREAM_BASE: usize = SOCKET_BASE + 2 * SOCKET_ENDPOINTS * 4096;
@@ -507,6 +508,51 @@ pub enum ComponentKind {
     NicDriver,
     Process(ProcessGrants),
 }
+
+/// The monitor and manager resolve components and RPC ownership from one schedule.
+#[derive(Clone, Copy)]
+pub enum BaseVm {
+    Service(usize),
+    Process(ProcessGrants),
+    NicDriver,
+}
+
+impl BaseVm {
+    pub const fn component(self) -> ComponentKind {
+        match self {
+            Self::Service(_) => ComponentKind::Service,
+            Self::Process(grant) => ComponentKind::Process(grant),
+            Self::NicDriver => ComponentKind::NicDriver,
+        }
+    }
+}
+
+pub const BASE_COMPONENTS: [BaseVm; 5] = [
+    if EXEC_CHILD {
+        BaseVm::Process(ProcessGrants::EXEC_GROUP)
+    } else if LAUNCH.auxiliary.has_storage_pair() {
+        BaseVm::Process(ProcessGrants::RESERVED_EXEC)
+    } else {
+        BaseVm::Process(ProcessGrants::RESPONSE)
+    },
+    BaseVm::Service(0),
+    if PRIVATE_ETHERNET {
+        BaseVm::Process(ProcessGrants::SHARED_POOL)
+    } else {
+        BaseVm::NicDriver
+    },
+    if PRIVATE_ETHERNET {
+        BaseVm::Service(SOCKET_ENDPOINTS)
+    } else {
+        BaseVm::Process(match LAUNCH.auxiliary {
+            launch_config::AuxiliaryGrant::None => ProcessGrants::AUXILIARY_RESPONSE,
+            launch_config::AuxiliaryGrant::StoragePair { .. } => ProcessGrants::single(AUXILIARY_ENDPOINT),
+            launch_config::AuxiliaryGrant::StreamWriter { .. } => ProcessGrants::stream_writer(),
+            launch_config::AuxiliaryGrant::ForkGroup { .. } => ProcessGrants::FORK_GROUP,
+        })
+    },
+    BaseVm::Process(ProcessGrants::APPLICATION),
+];
 
 /// Resources assigned to an image. Pooled helpers have separate reply
 /// grants, so the image's thread and reply counts can differ.

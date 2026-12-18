@@ -174,6 +174,12 @@ impl<'a> LocalStream<'a> {
         self.local_state.fetch_or(READ_CLOSED | WRITE_CLOSED | RELEASED, Release);
     }
 
+    // A released endpoint still owes the peer a generation handshake.
+    // Only an unbound endpoint can sleep solely on its next local RPC.
+    pub fn needs_peer_progress(&self) -> bool {
+        !self.revoked() && self.local_state.load(Relaxed) & !GENERATION != 0
+    }
+
     // Only the accepting endpoint advances the generation after both releases.
     // The former dialer echoes it even when idle so either listener can dial
     // next. Drain each side's unread input before advertising it as reusable.
@@ -478,8 +484,11 @@ mod tests {
         let client = LocalStream::new(&first, &second);
         let server = LocalStream::new(&second, &first);
         server.set_listening(true);
+        assert!(server.needs_peer_progress());
+        assert!(!client.needs_peer_progress());
         for round in 0..8 {
             client.connect().unwrap();
+            assert!(client.needs_peer_progress());
             assert_eq!(client.write(&[round; CAPACITY]), Ok(CAPACITY));
             assert!(server.accept());
             assert_eq!(server.write(&[round; CAPACITY]), Ok(CAPACITY));
@@ -494,6 +503,7 @@ mod tests {
             server.rearm();
             assert_eq!(client.connect(), Err(ConnectError::Closing));
             server.release();
+            assert!(client.needs_peer_progress());
             server.rearm();
             assert!(!server.accept_pending());
         }

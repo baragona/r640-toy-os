@@ -304,6 +304,7 @@ impl ThreadGroup {
             self.pending_inheritance = fork_group.pending_inheritance;
         }
         generation.store(pid, core::sync::atomic::Ordering::Release);
+        source.rpc_endpoints().service_wait.notify();
         if !matches!(target, ForkTarget::ForkVm(_)) { self.next_id = next; }
         Some(u64::from(pid))
     }

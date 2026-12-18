@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-// TCP: a small TCP implementation for the service's listener and outbound connections, including the demo web guest's port 80.
+// TCP: a small TCP implementation for the service's listener and outbound connections, including the request handler.
 use crate::shared_memory_mappings::{
     guest_memory_layout::{TOKEN_BYTES, REQUEST_LIMIT_BYTES},
     SharedMappings,
@@ -44,9 +44,14 @@ enum TcpState {
     Closing,
 }
 
-// One bounded HTTP connection. A fresh SYN can replace an abandoned client.
-// HTTP bytes are the only network input delivered to the web task.
+#[derive(Clone, Copy, PartialEq)]
+enum TcpConsumer {
+    RequestHandler,
+    SocketListener,
+    OutboundSocket,
+}
 pub struct TcpServer {
+    consumer: TcpConsumer,
     phase: TcpState,
     local_port: u16,
     eof: bool,
@@ -67,8 +72,13 @@ pub struct TcpServer {
     unanswered_retries: u8,
 }
 impl TcpServer {
+    pub fn request_handler(port: u16) -> Self {
+        Self { consumer: TcpConsumer::RequestHandler, ..Self::new(port) }
+    }
+
     pub fn new(local_port: u16) -> Self {
         Self {
+            consumer: TcpConsumer::SocketListener,
             phase: TcpState::Idle,
             local_port,
             eof: false,
@@ -94,6 +104,7 @@ impl TcpServer {
     }
     pub fn dial(&mut self, ip: [u8; 4], port: u16, entropy: u64) {
         *self = Self::new(49152 | ((entropy >> 32) as u16 & 0x3fff));
+        self.consumer = TcpConsumer::OutboundSocket;
         self.token = 1;
         self.peer_ip = if Self::local_address(ip) { ADDRESS } else { ip };
         self.port = port;
@@ -143,7 +154,7 @@ impl TcpServer {
         t[8..12].copy_from_slice(&self.rx.to_be_bytes());
         t[12] = 5 << 4;
         t[13] = flags;
-        let window = if self.phase == TcpState::Reading && self.local_port != 80 {
+        let window = if self.phase == TcpState::Reading && self.consumer != TcpConsumer::RequestHandler {
             REQUEST_LIMIT_BYTES - self.used
         } else {
             REQUEST_LIMIT_BYTES
@@ -210,7 +221,7 @@ impl TcpServer {
             self.phase = TcpState::Reading;
             return self.emit(out, self.tx, ACK, &[]);
         }
-        if flags & (SYN | ACK | RST | FIN) == SYN && self.local_port < 49152 {
+        if flags & (SYN | ACK | RST | FIN) == SYN && self.consumer != TcpConsumer::OutboundSocket {
             if !(self.phase == TcpState::Handshake && peer && sequence == self.initial_rx) {
                 self.token = self.token.wrapping_add(1);
                 self.tx = (self.token as u32)
@@ -260,7 +271,7 @@ impl TcpServer {
             }
             return Some(0);
         }
-        if self.local_port != 80 && self.in_flight != 0 {
+        if self.consumer != TcpConsumer::RequestHandler && self.in_flight != 0 {
             let consumed = ack.wrapping_sub(self.tx) as usize;
             if consumed <= self.in_flight {
                 self.unacked.copy_within(consumed..self.in_flight, 0);
@@ -289,7 +300,7 @@ impl TcpServer {
             return Some(0);
         }
         if self.used + bytes.len() > REQUEST_LIMIT_BYTES {
-            if self.local_port != 80 {
+            if self.consumer != TcpConsumer::RequestHandler {
                 return self.emit(out, self.tx.wrapping_add(self.in_flight as u32), ACK, &[]);
             }
             self.phase = TcpState::Idle;
@@ -301,7 +312,7 @@ impl TcpServer {
         self.rx = self
             .rx
             .wrapping_add(bytes.len() as u32 + u32::from(flags & FIN != 0));
-        if self.local_port != 80 {
+        if self.consumer != TcpConsumer::RequestHandler {
             self.eof |= flags & FIN != 0;
             return self.emit(out, self.tx, ACK, &[]);
         }
@@ -326,6 +337,8 @@ impl TcpServer {
             && self.peer_ip == frame[IP + 12..IP + 16]
             && self.port == word(frame, TCP)
     }
+    pub fn is_idle(&self) -> bool { self.phase == TcpState::Idle }
+
     pub fn reusable(&self) -> bool {
         matches!(self.phase, TcpState::Idle | TcpState::Closing)
     }
@@ -459,4 +472,20 @@ fn only_pending_tcp_retries_read_the_clock() {
     tcp.peer_window = 0;
     assert_eq!(tcp.retransmit(|| 509, &mut out), None);
     assert_eq!(tcp.retransmit(|| 510, &mut out), Some(DATA));
+}
+
+#[test]
+fn tcp_receive_window_depends_on_consumer_not_port() {
+    for port in [80, 8080, 55000] {
+        for (mut connection, remaining) in [
+            (TcpServer::new(port), REQUEST_LIMIT_BYTES - 17),
+            (TcpServer::request_handler(port), REQUEST_LIMIT_BYTES),
+        ] {
+            connection.phase = TcpState::Reading;
+            connection.used = 17;
+            let mut out = [0; DATA];
+            assert_eq!(connection.emit(&mut out, 1, ACK, &[]), Some(DATA));
+            assert_eq!(usize::from(word(&out, TCP + 14)), remaining);
+        }
+    }
 }

@@ -379,3 +379,19 @@ then exit `00000025`. The parent made 13 fork and 13 wait4 calls and exited
 zero. Require all three observations. Helper RPC counts vary with scheduling.
 This exercises concurrent I/O without guaranteeing a pending reply at each
 trap. It does not exercise processes with live descendants.
+
+### Idle service wakeups
+
+A private memory-stream service with no pending work can park until the next
+request. The monitor arms the wait, then rechecks both the request rings and
+outstanding fork inheritance. A timer tick cannot clear this wait.
+Listeners, active streams, pending calls and hardware queues still need timed
+polling because those sources can change without publishing a request.
+
+This saves idle service dispatches. The park itself still exits, and the
+monitor still handles forwarded calls. Measure idle dispatches separately
+from syscall counts and host CPU usage.
+
+The Docker launch recipe assigns the built-in request handler port 80 by
+default. Set `REQUEST_HANDLER_PORT=0` to omit that listener. A workload
+granted the same LAN port takes precedence and receives a raw byte stream.

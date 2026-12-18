@@ -162,7 +162,10 @@ impl ImageExec {
                         .syscall()
                         .request_script(ram, arg as usize, rip as u64)
                     {
-                        Ok(()) => cpu.spin_reply = group.syscall().waiting_endpoint_index(),
+                        Ok(()) => {
+                            cpu.spin_reply = group.syscall().waiting_endpoint_index();
+                            if ram.rpc_endpoints().service_wait.notify() { super::BELLS.tick(); }
+                        }
                         Err(errno) => cpu.regs.gpr[0] = (-i64::from(errno)) as u64,
                     }
                     return Some(true);

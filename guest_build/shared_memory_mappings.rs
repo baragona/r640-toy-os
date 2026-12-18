@@ -232,9 +232,18 @@ pub struct IdlePoll {
 impl IdlePoll {
     #[cfg(not(test))]
     pub fn observe(&mut self, progress: bool) {
+        self.observe_until(progress, || false);
+    }
+
+    #[cfg(not(test))]
+    pub fn observe_until(&mut self, progress: bool, requests_only: impl FnOnce() -> bool) {
         if self.should_park(progress) {
-            core::hint::black_box(core::arch::x86_64::__cpuid_count(
-                guest_memory_layout::IDLE_UNTIL_TICK_LEAF, 0));
+            let leaf = if requests_only() {
+                guest_memory_layout::WAIT_FOR_REQUEST_LEAF
+            } else {
+                guest_memory_layout::IDLE_UNTIL_TICK_LEAF
+            };
+            core::hint::black_box(core::arch::x86_64::__cpuid_count(leaf, 0));
         } else if !progress {
             core::hint::spin_loop();
         }

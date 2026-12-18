@@ -417,3 +417,24 @@ fn idle_scan_observes_work_or_a_changed_epoch() {
         assert!(!idle || bells.epoch.load(Acquire) != before);
     });
 }
+
+#[test]
+fn request_only_parking_survives_ticks_but_never_loses_a_send() {
+    use loom::sync::atomic::Ordering::{Acquire, Release};
+    loom::model(|| {
+        let state = Arc::new((reply_wait::PollWait::new(), AtomicU32::new(0)));
+        let sender = state.clone();
+        let publish = thread::spawn(move || {
+            sender.1.store(1, Release);
+            sender.0.notify();
+        });
+        state.0.park_until_request(|| state.1.load(Acquire) != 0);
+        assert!(!state.0.expire());
+        publish.join().unwrap();
+        assert!(!state.0.is_parked());
+        state.0.park_until_request(|| false);
+        assert!(!state.0.expire());
+        assert!(state.0.is_parked());
+        assert!(state.0.notify());
+    });
+}

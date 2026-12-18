@@ -219,6 +219,21 @@ impl RpcEndpointTable {
         }
     }
 
+    pub(crate) fn wait_for_request(&self) {
+        use core::sync::atomic::Ordering::Acquire;
+        use guest_memory_layout::{EXEC_GENERATION, MAX_FORK_VMS_PER_BANK, fork_vm_endpoint_index};
+
+        // Fork inheritance is a request too. Both processes wait for this
+        // acknowledgment before either can publish a normal syscall.
+        self.service_wait.park_until_request(|| self.has_requests()
+            || (0..MAX_FORK_VMS_PER_BANK).any(|i| {
+                self.socket_endpoint(fork_vm_endpoint_index(i)).is_some_and(|call| {
+                    let pid = call.socket_control().fork_generation.load(Acquire) & !EXEC_GENERATION;
+                    pid != 0 && call.peer.inherited_pid.load(Acquire) != pid
+                })
+            }));
+    }
+
     fn has_requests(&self) -> bool {
         (0..guest_memory_layout::SOCKET_ENDPOINTS).any(|i|
             self.socket_endpoint(i).is_some_and(|call| !call.has_send_credit()))
@@ -250,5 +265,18 @@ fn tx_wakes_parked_driver_and_prevents_parking_before_consumption() {
     assert!(TABLE.driver_wait.is_parked());
     assert!(driver.send(&[1; 64]));
     TABLE.park_poller(ComponentKind::Service);
+    assert!(!TABLE.service_wait.is_parked());
+}
+
+#[test]
+fn request_only_service_wait_checks_both_sides_of_publication() {
+    static TABLE: RpcEndpointTable = RpcEndpointTable::new();
+    let call = TABLE.socket_endpoint(0).unwrap();
+    TABLE.wait_for_request();
+    assert!(!TABLE.service_wait.expire());
+    assert!(TABLE.service_wait.is_parked());
+    assert!(call.send(&[0; 32]));
+    assert!(TABLE.service_wait.notify());
+    TABLE.wait_for_request();
     assert!(!TABLE.service_wait.is_parked());
 }

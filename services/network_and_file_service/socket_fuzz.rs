@@ -1810,6 +1810,7 @@ fn socket_packets_and_ethernet_frames() {
     let mut random = PacketGenerator(seed);
     static BUFFERS: sockets::SocketBuffers = sockets::SocketBuffers::new();
     let mut service = sockets::SocketService::new(&BUFFERS);
+    assert!(service.can_wait_for_request());
     for page in &shared_memory_mappings::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     // The cases share process tables and RPC pages. Preserve their order,
     // including the fresh services used by the process inheritance tests.
@@ -1943,6 +1944,9 @@ fn rpc_reply_backpressure(service: &mut sockets::SocketService<'_>) {
     assert!(caller.unread());
     assert!(caller.send(&ioctl));
     service.poll(&mut output);
+    // Backpressure leaves the request published. The monitor rechecks
+    // this exact credit before allowing a request-only wait.
+    assert!(!caller.has_send_credit());
     assert_eq!(caller.receive(&mut reply), ReceiveResult::Message(8));
     assert_eq!(i64::from_le_bytes(reply[..8].try_into().unwrap()), -25);
     service.poll(&mut output);

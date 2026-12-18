@@ -316,7 +316,12 @@ fn io_preserves_send_flags_and_advances_only_acknowledged_bytes() {
             assert_eq!(word(&packet, 2), Some(regs[9] + done as u64));
             assert_eq!(&packet[HEADER..HEADER + count], &data[done..done + count]);
             assert!(service.send(&response.to_le_bytes()));
+            if done == 0 {
+                RPC_ENDPOINTS.wait_for_request();
+                assert!(RPC_ENDPOINTS.service_wait.is_parked());
+            }
             assert_eq!(process.ready(&MAPPED, &mut result), done != 0);
+            assert!(!RPC_ENDPOINTS.service_wait.is_parked());
         }
         assert_eq!(result, expected as u64);
     }
@@ -372,7 +377,12 @@ fn io_preserves_send_flags_and_advances_only_acknowledged_bytes() {
             let mut reply = [0x5a; 8 + LIMIT];
             reply[..8].copy_from_slice(&returned.to_le_bytes());
             assert!(service.send(&reply[..8 + supplied]));
+            if done == 0 {
+                RPC_ENDPOINTS.wait_for_request();
+                assert!(RPC_ENDPOINTS.service_wait.is_parked());
+            }
             assert_eq!(process.ready(&MAPPED, &mut result), done != 0);
+            assert!(!RPC_ENDPOINTS.service_wait.is_parked());
         }
         assert_eq!(result as i64, want);
         let mut copied = [0; LIMIT + 8];

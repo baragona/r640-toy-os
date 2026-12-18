@@ -166,6 +166,7 @@ pub struct LaunchConfig {
     pub linux_diagnostic: bool,
     pub linux_exec_threads: usize,
     pub linux_fork_vm_vcpus: Option<&'static str>,
+    pub request_handler_port: Option<u16>,
     pub linux_listen_port: Option<&'static str>,
     pub linux_runtime_file: Option<&'static str>,
     pub linux_thread_pool: ResourceBudget,
@@ -257,6 +258,10 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     linux_diagnostic: enabled(option_env!("LINUX_DIAGNOSTIC")),
     linux_exec_threads: budget(option_env!("LINUX_EXEC_THREADS"), 1, THREAD_CONTEXT_LIMIT),
     linux_fork_vm_vcpus: option_env!("LINUX_WORKER_VCPUS"),
+    request_handler_port: match optional_count(option_env!("REQUEST_HANDLER_PORT"), u16::MAX as usize) {
+        0 => None,
+        n => Some(n as u16),
+    },
     linux_listen_port: option_env!("LINUX_LISTEN_PORT"),
     linux_runtime_file: option_env!("LINUX_RUNTIME_FILE"),
     linux_thread_pool: ResourceBudget::parse(option_env!("LINUX_THREAD_POOL")),

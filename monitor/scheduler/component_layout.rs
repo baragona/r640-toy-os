@@ -1,33 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Resolve launch grants to VM identities and their boot images before scheduling.
-use crate::guest_memory_layout::{self, launch_config::AuxiliaryGrant, ComponentKind, ProcessGrants, LAUNCH};
+use crate::guest_memory_layout::{self, BASE_COMPONENTS, ComponentKind, ProcessGrants, LAUNCH};
 
-const BASE_COMPONENTS: [ComponentKind; 5] = [
-    if guest_memory_layout::EXEC_CHILD {
-        ComponentKind::Process(ProcessGrants::EXEC_GROUP)
-    } else if LAUNCH.auxiliary.has_storage_pair() {
-        ComponentKind::Process(ProcessGrants::RESERVED_EXEC)
-    } else {
-        ComponentKind::Process(ProcessGrants::RESPONSE)
-    },
-    ComponentKind::Service,
-    if guest_memory_layout::PRIVATE_ETHERNET {
-        ComponentKind::Process(ProcessGrants::SHARED_POOL)
-    } else {
-        ComponentKind::NicDriver
-    },
-    if guest_memory_layout::PRIVATE_ETHERNET {
-        ComponentKind::Service
-    } else {
-        ComponentKind::Process(match LAUNCH.auxiliary {
-            AuxiliaryGrant::None => ProcessGrants::AUXILIARY_RESPONSE,
-            AuxiliaryGrant::StoragePair { .. } => ProcessGrants::single(guest_memory_layout::AUXILIARY_ENDPOINT),
-            AuxiliaryGrant::StreamWriter { .. } => ProcessGrants::stream_writer(),
-            AuxiliaryGrant::ForkGroup { .. } => ProcessGrants::FORK_GROUP,
-        })
-    },
-    ComponentKind::Process(ProcessGrants::APPLICATION),
-];
 pub(super) const ORIGINAL_VMS: usize = BASE_COMPONENTS.len();
 pub(super) const UPSTREAM_PROCESS: usize = ORIGINAL_VMS + guest_memory_layout::FORK_VM_COUNT;
 pub(super) const COMPANION_PROCESS: usize = UPSTREAM_PROCESS + 2;
@@ -42,7 +16,7 @@ pub(super) const COMPONENTS: [ComponentKind; VM_COUNT] = {
                 guest_memory_layout::ImageGrant::from_layout(process_index(i), &guest_memory_layout::PROCESS_LAYOUTS).unwrap(),
             )),
             _ if i >= UPSTREAM_PROCESS => ComponentKind::Service,
-            _ if i < ORIGINAL_VMS => BASE_COMPONENTS[i],
+            _ if i < ORIGINAL_VMS => BASE_COMPONENTS[i].component(),
             _ => ComponentKind::Process(ProcessGrants::for_fork_vm(i - ORIGINAL_VMS)),
         };
         i += 1;

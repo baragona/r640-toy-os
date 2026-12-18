@@ -861,6 +861,20 @@ impl<'a> SocketService<'a> {
         Some(())
     }
 
+    // Only the private memory-stream loop may sleep without a timer. A
+    // retained request, TCP retry or peer handshake needs another sweep.
+    pub(crate) fn can_wait_for_request(&self) -> bool {
+        !self.has_stream_bridge
+            && !self.dial_completion_pending
+            && self.waiting.iter().all(Option::is_none)
+            && self.streams.iter().all(|s| s.client.is_none() && s.tcp.is_idle()
+                && !matches!(s.native, LocalConnectionState::Connecting(_) | LocalConnectionState::Connected(_)))
+            && StreamGrant::ALL.into_iter()
+                .filter(|g| g.accepts() || g.destination().is_some())
+                .flat_map(StreamGrant::connections)
+                .all(|link| !link.stream().needs_peer_progress())
+    }
+
     // A completed RPC need not emit a packet. Keep its activity visible to
     // the outer poll loop even when the packet result is None.
     pub(crate) fn take_progress(&mut self) -> bool {
