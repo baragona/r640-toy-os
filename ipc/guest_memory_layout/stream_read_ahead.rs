@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 // Private per-socket read-ahead buffer that drains stream connections so a blocked
 // peer can finish a full RPC write; plus tests for multi-connection writers.
-use super::{SOCKET_PAYLOAD, local_stream::{LocalStream, StreamError}};
+use super::{byte_ring::RingTransfer, SOCKET_PAYLOAD, local_stream::{LocalStream, StreamError}};
 
 // Each socket owns this storage privately. A blocked writer can make room
 // for one full peer RPC, even when the shared connection holds only a fraction
@@ -31,18 +31,25 @@ impl ReadAhead {
         self.len = 0;
     }
     pub fn read(&mut self, stream: &LocalStream<'_>, dst: &mut [u8], peek: bool) -> Result<usize, StreamError> {
-        if self.len == 0 { return stream.read(dst, peek); }
+        self.read_progress(stream, dst, peek).map(|read| read.bytes)
+    }
+
+    pub fn read_progress(&mut self, stream: &LocalStream<'_>, dst: &mut [u8], peek: bool)
+        -> Result<RingTransfer, StreamError>
+    {
+        if self.len == 0 { return stream.read_progress(dst, peek); }
         if stream.revoked() {
             self.clear();
-            return Ok(0);
+            return Ok(RingTransfer::default());
         }
         let n = dst.len().min(self.len);
+        let exhausted = !peek && n == self.len && stream.readiness() & 1 == 0;
         dst[..n].copy_from_slice(&self.bytes[..n]);
         if !peek {
             self.bytes.copy_within(n..self.len, 0);
             self.len -= n;
         }
-        Ok(n)
+        Ok(RingTransfer { bytes: n, exhausted })
     }
 }
 

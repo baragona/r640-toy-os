@@ -1143,7 +1143,7 @@ fn recycle_busy_client(service: &mut sockets::SocketService, first: u64, address
     }
 }
 
-fn granted_stream_write_edges(
+fn granted_stream_edges(
     service: &mut sockets::SocketService, fd: u64,
     peer: &guest_memory_layout::local_stream::LocalStream,
 ) {
@@ -1168,6 +1168,19 @@ fn granted_stream_write_edges(
     assert_eq!(peer.read(&mut vec![0; total], false), Ok(total));
     assert_eq!(request(service, 0, poll, &[]), (1, interest.to_vec()));
     assert_eq!(request(service, 0, poll, &[]).0, 0);
+
+    interest[..4].copy_from_slice(&(1u32 | (1 << 31)).to_le_bytes());
+    assert_eq!(request(service, 0, [EPOLL_CTL, ep, 3, fd], &interest).0, 0);
+    interest[..4].copy_from_slice(&1u32.to_le_bytes());
+    for _ in 0..2 {
+        assert_eq!(peer.write(b"xy"), Ok(2));
+        assert_eq!(request(service, 0, poll, &[]), (1, interest.to_vec()));
+        assert_eq!(request(service, 0, [READ, fd, MSG_PEEK, 2], &[]), (2, b"xy".to_vec()));
+        assert_eq!(request(service, 0, poll, &[]).0, 0);
+        assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]), (1, b"x".to_vec()));
+        assert_eq!(request(service, 0, poll, &[]).0, 0);
+        assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]), (1, b"y".to_vec()));
+    }
     assert_eq!(request(service, 0, [CLOSE, ep, 0, 0], &[]).0, 0);
 }
 
@@ -1230,7 +1243,7 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
         spare.set_listening(false);
     }
     check_keepalive(service, fd);
-    granted_stream_write_edges(service, fd, &peer);
+    granted_stream_edges(service, fd, &peer);
     refill_between_sweeps(service, fd, &peer);
     if ethernet_ipv4_udp::REACHABILITY.outbound_only() {
         let (ret, local) = request(service, 0, [GETSOCKNAME, fd, 0, 0], &[]);

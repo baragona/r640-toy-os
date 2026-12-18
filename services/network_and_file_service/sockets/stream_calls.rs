@@ -135,27 +135,21 @@ impl SocketService<'_> {
                 use crate::shared_memory_mappings::guest_memory_layout::local_stream::StreamError;
                 let stream = grant?.stream();
                 let socket = &mut self.streams[index];
+                let event = if nr == READ { 1 } else { 4 };
                 let result = if nr == READ {
                     let max = (c as usize).min(LIMIT);
-                    socket.incoming.read(&stream, &mut self.reply[8..8 + max], b & MSG_PEEK != 0)
+                    socket.incoming.read_progress(&stream, &mut self.reply[8..8 + max], b & MSG_PEEK != 0)
                 } else {
-                    stream.write_with_credit(body).map(|write| {
-                        if write.exhausted_credit { self.events.drained(fd, 4); }
-                        write.bytes
-                    })
+                    stream.write_progress(body)
                 };
                 match result {
-                    Ok(n) => {
-                        if nr == READ {
-                            effects.copied = n;
-                            if socket.incoming.readiness(&stream) & 1 == 0 {
-                                self.events.drained(fd, 1);
-                            }
-                        }
-                        n as i64
+                    Ok(transfer) => {
+                        if nr == READ { effects.copied = transfer.bytes; }
+                        if transfer.exhausted { self.events.drained(fd, event); }
+                        transfer.bytes as i64
                     }
                     Err(StreamError::WouldBlock) => {
-                        self.events.drained(fd, if nr == READ { 1 } else { 4 });
+                        self.events.drained(fd, event);
                         let nonblocking = socket.nonblocking || b & MSG_DONTWAIT != 0;
                         return Some(CallOutcome::would_block(nonblocking));
                     }

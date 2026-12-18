@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 // Local stream sockets over per-connection single-writer pages: connection
 // flags, connect/accept/close state machine and byte read/write on connections.
-use super::byte_ring::{RingReader, RingWrite, RingWriter};
+use super::byte_ring::{RingReader, RingTransfer, RingWriter};
 use core::sync::atomic::{AtomicU8, AtomicU32};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
@@ -106,22 +106,25 @@ impl<'a> StreamData<'a> {
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<usize, StreamError> {
-        self.write_with_credit(bytes).map(|write| write.bytes)
+        self.write_progress(bytes).map(|write| write.bytes)
     }
 
-    pub fn write_with_credit(&self, bytes: &[u8]) -> Result<RingWrite, StreamError> {
-        if bytes.is_empty() { return Ok(RingWrite { bytes: 0, exhausted_credit: false }); }
-        let write = self.outgoing().write_with_credit(bytes, || !self.revoked())
+    pub fn write_progress(&self, bytes: &[u8]) -> Result<RingTransfer, StreamError> {
+        if bytes.is_empty() { return Ok(RingTransfer::default()); }
+        let write = self.outgoing().write_progress(bytes, || !self.revoked())
             .map_err(|_| StreamError::InvalidCursor)?.ok_or(StreamError::BrokenPipe)?;
         if write.bytes == 0 { Err(StreamError::WouldBlock) } else { Ok(write) }
     }
 
-    // Sample the peer's shutdown before checking for its final publication.
     pub fn read(&self, out: &mut [u8], peek: bool, closed: bool) -> Result<usize, StreamError> {
-        if out.is_empty() { return Ok(0); }
-        let Some(n) = self.incoming().read_checked(out, peek, || !self.revoked())
-            .map_err(|_| StreamError::InvalidCursor)? else { return Ok(0) };
-        if n == 0 && !closed { Err(StreamError::WouldBlock) } else { Ok(n) }
+        self.read_progress(out, peek, closed).map(|read| read.bytes)
+    }
+
+    fn read_progress(&self, out: &mut [u8], peek: bool, closed: bool) -> Result<RingTransfer, StreamError> {
+        if out.is_empty() { return Ok(RingTransfer::default()); }
+        let Some(read) = self.incoming().read_progress(out, peek, || !self.revoked())
+            .map_err(|_| StreamError::InvalidCursor)? else { return Ok(RingTransfer::default()) };
+        if read.bytes == 0 && !closed { Err(StreamError::WouldBlock) } else { Ok(read) }
     }
 }
 
@@ -257,22 +260,28 @@ impl<'a> LocalStream<'a> {
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<usize, StreamError> {
-        self.write_with_credit(bytes).map(|write| write.bytes)
+        self.write_progress(bytes).map(|write| write.bytes)
     }
 
-    pub fn write_with_credit(&self, bytes: &[u8]) -> Result<RingWrite, StreamError> {
-        if bytes.is_empty() { return Ok(RingWrite { bytes: 0, exhausted_credit: false }); }
+    pub fn write_progress(&self, bytes: &[u8]) -> Result<RingTransfer, StreamError> {
+        if bytes.is_empty() { return Ok(RingTransfer::default()); }
         if self.local_state.load(Relaxed) & WRITE_CLOSED != 0 || self.peer_flags() & READ_CLOSED != 0 {
             return Err(StreamError::BrokenPipe);
         }
-        self.data.write_with_credit(bytes)
+        self.data.write_progress(bytes)
     }
 
     pub fn read(&self, out: &mut [u8], peek: bool) -> Result<usize, StreamError> {
-        if self.revoked() || out.is_empty() || self.local_state.load(Relaxed) & READ_CLOSED != 0 { return Ok(0); }
+        self.read_progress(out, peek).map(|read| read.bytes)
+    }
+
+    pub(super) fn read_progress(&self, out: &mut [u8], peek: bool) -> Result<RingTransfer, StreamError> {
+        if self.revoked() || out.is_empty() || self.local_state.load(Relaxed) & READ_CLOSED != 0 {
+            return Ok(RingTransfer::default());
+        }
         // Observing shutdown must also make the final publication visible.
         let closed = self.peer_flags() & WRITE_CLOSED != 0;
-        self.data.read(out, peek, closed)
+        self.data.read_progress(out, peek, closed)
     }
 
     pub fn shutdown_write(&self) { self.local_state.fetch_or(WRITE_CLOSED, Release); }

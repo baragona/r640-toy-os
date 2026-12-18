@@ -9,10 +9,12 @@ use core::sync::atomic::{fence, AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed
 #[derive(Debug, PartialEq)]
 pub struct InvalidCursor;
 
-#[derive(Debug, PartialEq)]
-pub struct RingWrite {
+/// Whether this operation consumed all observed bytes (read) or space (write).
+/// A peek never consumes bytes. Peers can change readiness immediately.
+#[derive(Debug, Default, PartialEq)]
+pub struct RingTransfer {
     pub bytes: usize,
-    pub exhausted_credit: bool,
+    pub exhausted: bool,
 }
 
 // The cursor is the event word. Keep the writer separate from peer observers.
@@ -90,17 +92,17 @@ impl<const N: usize> RingWriter<'_, N> {
     pub fn write_checked(&self, src: &[u8], live: impl Fn() -> bool)
         -> Result<Option<usize>, InvalidCursor>
     {
-        Ok(self.write_with_credit(src, live)?.map(|write| write.bytes))
+        Ok(self.write_progress(src, live)?.map(|write| write.bytes))
     }
 
-    pub(crate) fn write_with_credit(&self, src: &[u8], live: impl Fn() -> bool)
-        -> Result<Option<RingWrite>, InvalidCursor>
+    pub(crate) fn write_progress(&self, src: &[u8], live: impl Fn() -> bool)
+        -> Result<Option<RingTransfer>, InvalidCursor>
     {
         self.push(src, false, live)
     }
 
     fn push(&self, src: &[u8], whole: bool, live: impl Fn() -> bool)
-        -> Result<Option<RingWrite>, InvalidCursor>
+        -> Result<Option<RingTransfer>, InvalidCursor>
     {
         if !live() { return Ok(None); }
         let head = self.head.load(Relaxed);
@@ -117,7 +119,7 @@ impl<const N: usize> RingWriter<'_, N> {
         }
         if !live() { return Ok(None); }
         if n > 0 { RingEvent(self.head).publish(advance(head, n, self.bytes.len())); }
-        Ok(Some(RingWrite { bytes: n, exhausted_credit: n == room }))
+        Ok(Some(RingTransfer { bytes: n, exhausted: n == room }))
     }
 }
 
@@ -170,20 +172,27 @@ impl RingReader<'_> {
         self.read_checked(dst, peek, || true).map(Option::unwrap_or_default)
     }
 
-    // Pages remain pinned for the copy. Check membership again before
-    // acknowledging bytes so a discarded read cannot release any space.
     pub fn read_checked(&self, dst: &mut [u8], peek: bool, live: impl Fn() -> bool)
         -> Result<Option<usize>, InvalidCursor>
+    {
+        Ok(self.read_progress(dst, peek, live)?.map(|transfer| transfer.bytes))
+    }
+
+    // Pages remain pinned for the copy. Check membership again before
+    // acknowledging bytes so a discarded read cannot release any space.
+    pub(crate) fn read_progress(&self, dst: &mut [u8], peek: bool, live: impl Fn() -> bool)
+        -> Result<Option<RingTransfer>, InvalidCursor>
     {
         if !live() { return Ok(None); }
         let cursor = self.cursor.load(Relaxed);
         // An acquire load of a retired producer's head can reveal a
         // departure that raced the first membership check.
-        let n = match self.pending(cursor) {
-            Ok(pending) => dst.len().min(pending),
+        let pending = match self.pending(cursor) {
+            Ok(pending) => pending,
             Err(_) if !live() => return Ok(None),
             Err(error) => return Err(error),
         };
+        let n = dst.len().min(pending);
         for (cell, byte) in ring_bytes(self.bytes, cursor).zip(&mut dst[..n]) {
             *byte = cell.load(Relaxed);
         }
@@ -191,13 +200,38 @@ impl RingReader<'_> {
         if n != 0 { fence(Acquire); }
         if !live() { dst[..n].fill(0); return Ok(None); }
         if n > 0 && !peek { RingEvent(self.cursor).publish(advance(cursor, n, self.bytes.len())); }
-        Ok(Some(n))
+        Ok(Some(RingTransfer { bytes: n, exhausted: !peek && n != 0 && n == pending }))
     }
 }
 
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn racing_write_cannot_hide_a_drained_read() {
+        let bytes = [AtomicU8::new(0), AtomicU8::new(0)];
+        let head = AtomicU32::new(0);
+        let cursor = AtomicU32::new(0);
+        let tx = RingWriter { bytes: &bytes, head: &head, readers: [&cursor] };
+        let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursor };
+        let mut dst = [0; 2];
+        assert_eq!(tx.write(b"a"), Ok(1));
+        let staged = core::cell::Cell::new(false);
+        let result = rx.read_progress(&mut dst, false, || {
+            if staged.replace(true) {
+                assert_eq!(tx.write(b"b"), Ok(1));
+            }
+            true
+        });
+        assert_eq!(rx.available(), Ok(1));
+        assert_eq!(dst[0], b'a');
+        assert_eq!(result, Ok(Some(RingTransfer { bytes: 1, exhausted: true })));
+        let peek = rx.read_progress(&mut dst, true, || true).unwrap().unwrap();
+        assert_eq!(peek, RingTransfer { bytes: 1, exhausted: false });
+        assert_eq!(dst[0], b'b');
+        assert_eq!(rx.available(), Ok(1));
+    }
 
     #[test]
     fn racing_read_cannot_hide_exhausted_write_credit() {
@@ -209,7 +243,7 @@ mod tests {
         for payload in [b"b".as_slice(), b"bc"] {
             assert_eq!(tx.write(b"a"), Ok(1));
             let staged = core::cell::Cell::new(false);
-            let result = tx.write_with_credit(payload, || {
+            let result = tx.write_progress(payload, || {
                 if staged.replace(true) {
                     // The reader consumes the old byte after the writer chose
                     // its count and before publication of the replacement.
@@ -218,7 +252,7 @@ mod tests {
                 true
             });
             assert_eq!(tx.room(), Ok(1));
-            assert_eq!(result, Ok(Some(RingWrite { bytes: 1, exhausted_credit: true })));
+            assert_eq!(result, Ok(Some(RingTransfer { bytes: 1, exhausted: true })));
             assert_eq!(rx.read(&mut [0], false), Ok(1));
         }
     }
