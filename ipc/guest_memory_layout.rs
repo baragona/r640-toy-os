@@ -22,15 +22,23 @@ mod package_table;
 pub use package_table::{PackageDescriptorPool, PackageTable};
 
 pub const PACKAGE_FD: u64 = 24;
-pub const PACKAGE_HANDLE_COUNT: usize = 8;
+// Keep the default pool size independent of how its handles are distributed.
+// A busy process can use spare descriptions up to its descriptor budget.
+const PACKAGE_DESCRIPTIONS: usize = LAUNCH.package_descriptions.resolve(
+    8 * PROCESS_TABLES, EVENT_DESCRIPTORS * PROCESS_TABLES,
+);
+pub const PACKAGE_HANDLE_COUNT: usize = if PACKAGE_DESCRIPTIONS < EVENT_DESCRIPTORS {
+    PACKAGE_DESCRIPTIONS
+} else {
+    EVENT_DESCRIPTORS
+};
 // The final handle is reserved for stdin redirected from an image file.
 const PACKAGE_HANDLES: usize = PACKAGE_HANDLE_COUNT + 1;
 // Fork copies handles and shares descriptions. Spread both across the
 // service's existing reply pages. No extra mappings or writers are needed.
 const TABLES_PER_PAGE: usize = PROCESS_TABLES.div_ceil(SOCKET_ENDPOINTS);
-const PACKAGE_DESCRIPTIONS: usize = LAUNCH.package_descriptions.resolve(PACKAGE_HANDLE_COUNT * PROCESS_TABLES, PACKAGE_HANDLE_COUNT * PROCESS_TABLES);
 const DESCRIPTIONS_PER_PAGE: usize = PACKAGE_DESCRIPTIONS.div_ceil(SOCKET_ENDPOINTS);
-const _: () = assert!(PACKAGE_DESCRIPTIONS >= PACKAGE_HANDLE_COUNT);
+const _: () = assert!(PACKAGE_DESCRIPTIONS >= 8);
 // One atomic word publishes the one-based description and descriptor flag
 // together. Zero is vacant. Only the service mutates flags, the monitor
 // copies the whole word at fork and reads the description for mmap.

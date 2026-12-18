@@ -85,10 +85,11 @@ mod tests {
         let table = pool.table(0).unwrap();
         std::thread::scope(|scope| {
             let shared = &table;
-            let fork_vms: Vec<_> = (0..8)
+            use super::super::guest_memory_layout::PACKAGE_HANDLE_COUNT;
+            let fork_vms: Vec<_> = (0..PACKAGE_HANDLE_COUNT)
                 .map(|index| scope.spawn(move || shared.open(index as u64, false).unwrap()))
                 .collect();
-            let mut used = [false; 8];
+            let mut used = [false; PACKAGE_HANDLE_COUNT];
             for (index, fork_vm) in fork_vms.into_iter().enumerate() {
                 let entry = (fork_vm.join().unwrap() - super::super::guest_memory_layout::PACKAGE_FD) as usize;
                 assert!(!used[entry]);

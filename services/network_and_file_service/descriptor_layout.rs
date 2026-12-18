@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
 // Device-independent fd ranges and stream capacity for this service instance.
-use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
+use crate::shared_memory_mappings::guest_memory_layout::{LAUNCH, PACKAGE_FD, PACKAGE_HANDLE_COUNT};
 use crate::shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex;
 pub const FILE_FD: u64 = 16;
-pub const BASE: u64 = 32;
+pub const BASE: u64 = PACKAGE_FD + PACKAGE_HANDLE_COUNT as u64;
 // Two descriptors per pipe. Socket numbers follow the configured event range.
 // The per-process handle budget is independent of the service-wide pool.
 pub(crate) use crate::shared_memory_mappings::guest_memory_layout::EVENT_DESCRIPTORS as N;

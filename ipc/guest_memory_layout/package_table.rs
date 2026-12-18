@@ -225,3 +225,19 @@ fn package_page_lookup_handles_single_and_packed_entries() {
     assert!(pool.locate(pages.len(), 1).is_none());
     assert!(pool.locate(0, 0).is_none());
 }
+
+#[test]
+fn one_process_can_use_the_available_image_descriptor_budget() {
+    let pages = PackageDescriptorPool::test_pages();
+    let pool = PackageDescriptorPool::replies(&pages);
+    let parent = pool.table(0).unwrap();
+    let count = PACKAGE_DESCRIPTIONS.min(EVENT_DESCRIPTORS);
+    for index in 0..count {
+        assert_eq!(parent.open(index as u64, false), Some(PACKAGE_FD + index as u64));
+    }
+    assert_eq!(parent.open(0, false), None);
+    pool.inherit(0, 1).unwrap();
+    let last = PACKAGE_FD + count as u64 - 1;
+    assert!(parent.close(last));
+    assert_eq!(pool.table(1).unwrap().lookup(last), Some((count - 1, 0)));
+}
