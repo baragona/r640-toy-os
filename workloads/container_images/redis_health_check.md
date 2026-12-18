@@ -169,11 +169,19 @@ Each client has one private link to its own server. The first starts
 after redis-cli succeeds, the second on its own server's listen signal.
 Each client exit stops its own deployment.
 
-In an R640 QEMU boot, the toy monitor ran all four application VMs and
-their four service kernels. The clients wrote `a` and `b` to `same-key`
-and checked 201 and 12,001 GETs respectively. Both exited zero. Once the
-first deployment had zero live vCPUs, the second server's consumed byte
-count advanced from 175,809 to 324,174. All workload vCPUs retired.
+At `571d849`, an R640 QEMU boot ran four application VMs and four
+service VMs. The manager ran `redis-cli ping` through native exec on
+the first server. It exited zero. The clients wrote `a` and `b` to
+`same-key` and checked 201 and 12,001 GETs respectively. Both exited
+zero and the monitor reported reclaiming all four containers.
+
+Both links carried traffic while both regions had two members. After
+the first deployment was reclaimed, its region had zero members at
+epoch 3 and its counters stayed fixed. Across 101 samples the surviving
+region retained both members at epoch 1, and its two stream counters
+advanced from 17,778 and 4,739 to 324,066 and 84,147. Both regions
+ended with zero members at epoch 3.
+
 To repeat, run `check_redis_client.py a set --reads 201` and
 `check_redis_client.py b set --reads 12001` in the respective images.
 Check live counts and link counters during the run since iteration counts
