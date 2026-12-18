@@ -30,7 +30,7 @@ const fn optional_count(value: Option<&str>, capacity: usize) -> usize {
 pub struct ResourceBudget(Option<usize>);
 
 impl ResourceBudget {
-    const fn parse(input: Option<&str>) -> Self {
+    pub(crate) const fn parse(input: Option<&str>) -> Self {
         let Some(text) = input else { return Self(None) };
         if text.is_empty() { return Self(None); }
         let mut count = 0usize;
@@ -157,6 +157,7 @@ pub struct LaunchConfig {
     pub loopback_fork_vms: usize,
     pub loopback_image_files: Option<&'static str>,
     pub loopback_threads: ResourceBudget,
+    pub loopback_tmpfs_dirs: ResourceBudget,
     pub loopback_tmpfs_files: Option<&'static str>,
     pub loopback_tmpfs_mib: Option<&'static str>,
     pub loopback_tmpfs_path: Option<&'static str>,
@@ -164,6 +165,7 @@ pub struct LaunchConfig {
     pub package_descriptions: ResourceBudget,
     pub peer_fork_vms: usize,
     pub peer_threads: ResourceBudget,
+    pub peer_tmpfs_dirs: ResourceBudget,
     pub peer_tmpfs_files: Option<&'static str>,
     pub peer_tmpfs_mib: Option<&'static str>,
     pub peer_tmpfs_path: Option<&'static str>,
@@ -191,6 +193,7 @@ pub struct LaunchConfig {
     pub vm_quanta: Option<&'static str>,
     pub vm_vcpus: Option<&'static str>,
     pub workload_network: NetworkGrant,
+    pub workload_tmpfs_dirs: ResourceBudget,
     pub workload_tmpfs_files: Option<&'static str>,
     pub workload_tmpfs_mib: Option<&'static str>,
     pub workload_tmpfs_path: Option<&'static str>,
@@ -245,6 +248,7 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     loopback_fork_vms: child_budget(option_env!("LOOPBACK_FORK")),
     loopback_image_files: option_env!("LOOPBACK_IMAGE_FILES"),
     loopback_threads: ResourceBudget::parse(option_env!("LOOPBACK_THREADS")),
+    loopback_tmpfs_dirs: ResourceBudget::parse(option_env!("LOOPBACK_TMPFS_DIRS")),
     loopback_tmpfs_files: option_env!("LOOPBACK_TMPFS_SLOTS"),
     loopback_tmpfs_mib: option_env!("LOOPBACK_TMPFS_MIB"),
     loopback_tmpfs_path: option_env!("LOOPBACK_TMPFS_PATH"),
@@ -252,6 +256,7 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     package_descriptions: ResourceBudget::parse(option_env!("PACKAGE_DESCRIPTIONS")),
     peer_fork_vms: child_budget(option_env!("PEER_FORK")),
     peer_threads: ResourceBudget::parse(option_env!("PEER_THREADS")),
+    peer_tmpfs_dirs: ResourceBudget::parse(option_env!("PEER_TMPFS_DIRS")),
     peer_tmpfs_files: option_env!("PEER_TMPFS_SLOTS"),
     peer_tmpfs_mib: option_env!("PEER_TMPFS_MIB"),
     peer_tmpfs_path: option_env!("PEER_TMPFS_PATH"),
@@ -279,6 +284,7 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     vm_quanta: option_env!("VM_QUANTA"),
     vm_vcpus: option_env!("VM_VCPUS"),
     workload_network: NetworkGrant::parse(option_env!("WORKLOAD_NETWORK")),
+    workload_tmpfs_dirs: ResourceBudget::parse(option_env!("WORKLOAD_TMPFS_DIRS")),
     workload_tmpfs_files: option_env!("WORKLOAD_TMPFS_SLOTS"),
     workload_tmpfs_mib: option_env!("WORKLOAD_TMPFS_MIB"),
     workload_tmpfs_path: option_env!("WORKLOAD_TMPFS_PATH"),

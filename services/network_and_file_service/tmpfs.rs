@@ -6,7 +6,7 @@
 // named files and four anonymous ones before most application tables existed.
 // A small writable directory can use a smaller metadata budget without
 // changing the byte quota or reserving database-sized tables on the stack.
-use crate::shared_memory_mappings::guest_memory_layout::{LAUNCH, MAX_TMPFS_DIRECTORIES};
+use crate::shared_memory_mappings::guest_memory_layout::{LAUNCH, tmpfs_directory_count};
 pub(crate) const MOUNTED_FILES: usize = crate::shared_memory_mappings::guest_memory_layout::tmpfs_file_count(LAUNCH.container_tmpfs_files);
 const IMAGE_TEMP_FILES: usize = if LAUNCH.container_tmpfs_path.is_some() {
     if crate::shared_memory_mappings::guest_memory_layout::LARGE_SERVICE_STACK { 2 * MOUNTED_FILES } else { MOUNTED_FILES }
@@ -36,9 +36,7 @@ pub(crate) fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
 }
 // A mounted tree can shard its files across many small cache directories.
 pub(crate) const TEMP_DIRS: usize = if LAUNCH.container_tmpfs_path.is_some() {
-    let file_count = LAUNCH.container_tmpfs_dirs.resolve(MOUNTED_FILES / 2, MAX_TMPFS_DIRECTORIES);
-    assert!(file_count >= 16);
-    file_count
+    tmpfs_directory_count(MOUNTED_FILES, LAUNCH.container_tmpfs_dirs)
 } else if TEMP_FILES == 0 { 4 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 40 } else { 16 };
 #[cfg(large_tmpfs)]
 pub(crate) const TEMP_BLOCKS: usize = match usize::from_str_radix(LAUNCH.container_tmpfs_mib.expect("CONTAINER_TMPFS_MIB required"), 10) {

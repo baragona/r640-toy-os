@@ -75,12 +75,15 @@ docker buildx build --build-context linux-payload="$stage/payload" \
 
 For a writable directory in the primary container, set
 `WORKLOAD_TMPFS_PATH=/data`. Its metadata shares the service stack.
-`WORKLOAD_TMPFS_SLOTS` sets the base file count from 32 to 2,048 (default 192).
-Set `PEER_TMPFS_SLOTS` and `LOOPBACK_TMPFS_SLOTS` independently for their
-respective mounts. Each service has its own file pool and byte quota.
-Large-stack builds double that count. The directory limit defaults to half
-the base count. Set `WORKLOAD_TMPFS_DIRS` to reserve 16 to 1,024 directory
-slots, including the mount point. `WORKLOAD_TMPFS_PATH_BYTES` reserves 112 to
+`WORKLOAD_TMPFS_SLOTS` sets the base file count (minimum 32, default 192).
+Large-stack builds double that count. `WORKLOAD_TMPFS_DIRS` sets the directory
+count including the mount point (minimum 16, default half the base count).
+Use the same suffixes with `PEER_` and `LOOPBACK_` to size other mounts independently.
+Each service indexes open descriptions with 16 bits. The base file count,
+directory count and eight reserved handles per process table must fit together
+in 65,535 entries. Extra directories beyond the default count each cost one
+additional base file in the stack estimate.
+`WORKLOAD_TMPFS_PATH_BYTES` reserves 112 to
 256 bytes per full directory path (default 112). File paths reserve the larger
 of that setting and 192 bytes. Longer paths increase metadata storage even for
 unused slots. The largest mount determines the stack reservation for each
@@ -88,7 +91,9 @@ service VM. Up to 192, 384, 768 and 1,024 base files require 1, 2, 4 and 8 MiB
 respectively. Wide socket buffers or paths longer than 112 bytes require at
 least 2 MiB.
 Each large service gets a private guarded stack even without a mounted filesystem.
-Set the separate data quota with `WORKLOAD_TMPFS_MIB`.
+Set the separate data quota with `WORKLOAD_TMPFS_MIB`. The two service page
+directories cover 2 GiB. The first 4 MiB, service stack and two index words
+per 4 KiB data block reduce the space available for this quota.
 
 This is build-time import. The guest sees a read-only package with flattened
 links and one identity. OCI User, device nodes, volumes and runtime hooks

@@ -193,7 +193,7 @@ const _: () = assert!(super::guest_memory_layout::TEST_REPORT < super::resource_
      super::guest_memory_layout::TEST_REPORT + PAGE <= STACK_TOP - LINUX_STACK_BYTES));
 // The fixed-address ELF exception begins beyond the entire IPC window.
 const _: () = assert!(launch_packet_limits::INITIAL_STACK_END >= super::guest_memory_layout::RPC_ENDPOINT_END);
-const HIGH_BASE: usize = 4 << 20;
+const HIGH_BASE: usize = super::guest_memory_layout::SERVICE_STORAGE_BASE;
 // A process can start a fixed ELF whose PT_LOAD crosses the normal shared-mmap
 // window. Its own bank backs those pages exclusively for that executable.
 const MEMORY_BANK_BASE: usize = if super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::LAUNCH.container { STACK_TOP } else { HIGH_BASE };
@@ -550,13 +550,13 @@ impl GuestRam {
     }
     pub(super) fn reserve_storage(&self, mib: Option<&str>, allocate: impl FnOnce(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
         let mib = match mib {
-            Some(value) => value.parse::<usize>().ok().filter(|n| (1..=1500).contains(n))?,
+            Some(value) => value.parse::<usize>().ok().filter(|n| (1..=super::guest_memory_layout::MAX_TMPFS_MIB).contains(n))?,
             None if SERVICE_STACK_BYTES == 0 => return Some(()),
             None => 0,
         };
         // Each 4 KiB payload carries two index words. A whole MiB of payload
         // and its indexes together occupy a whole number of firmware pages.
-        let bytes = SERVICE_STACK_BYTES + mib * 256 * (PAGE + 2 * core::mem::size_of::<usize>());
+        let bytes = SERVICE_STACK_BYTES + mib * super::guest_memory_layout::TMPFS_BYTES_PER_MIB;
         self.10.wait(|storage| {
             if storage.is_some() { return None; }
             let total = bytes + bytes.div_ceil(STACK_TOP) * PAGE;
@@ -1715,7 +1715,12 @@ fn storage_grant_requires_exact_service_segment_and_unique_owner() {
     static OWNER: GuestRam = GuestRam::with_rpc_endpoints(&[], &RPC_ENDPOINTS);
     static OTHER: GuestRam = GuestRam::new();
     assert!(OWNER.reserve_storage(Some("0"), |_| panic!()).is_none());
-    assert!(OWNER.reserve_storage(Some("1501"), |_| panic!()).is_none());
+    let max = super::guest_memory_layout::MAX_TMPFS_MIB;
+    assert!(OWNER.reserve_storage(Some(&(max + 1).to_string()), |_| panic!()).is_none());
+    let mut requested = 0;
+    assert!(OWNER.reserve_storage(Some(&max.to_string()), |size| { requested = size; None }).is_none());
+    let largest = SERVICE_STACK_BYTES + max * 256 * (PAGE + 16);
+    assert_eq!(requested, largest + largest.div_ceil(STACK_TOP) * PAGE);
     let len = SERVICE_STACK_BYTES + 256 * (PAGE + 16);
     OWNER.reserve_storage(Some("1"), |size| {
         assert_eq!(size, len + len.div_ceil(STACK_TOP) * PAGE);
@@ -1740,6 +1745,16 @@ fn storage_grant_requires_exact_service_segment_and_unique_owner() {
     assert!(OWNER.storage_segment(ComponentKind::Service, HIGH_BASE, len, 0, 6).is_none());
     assert!(RPC_ENDPOINTS.file_data.wait(|view| view.is_none()));
     assert!(grant.data.iter().chain(grant.leaves).all(|byte| byte.load(Relaxed) == 0));
+}
+
+#[test]
+fn storage_guest_walk_fits_the_largest_grant() {
+    static RAM: GuestRam = GuestRam::new();
+    let mut ept = ExtendedPageTable::new();
+    let mib = 256 * (PAGE + 16);
+    let length = SERVICE_STACK_BYTES + super::guest_memory_layout::MAX_TMPFS_MIB * mib;
+    assert!(ept.storage_guest_pages(&RAM, length + mib).is_none());
+    ept.storage_guest_pages(&RAM, length).unwrap();
 }
 
 #[test]

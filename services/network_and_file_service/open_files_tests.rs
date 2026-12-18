@@ -656,7 +656,7 @@ fn mounted_cache_directories_are_bounded_and_reusable() {
     let mut files = OpenFiles::new();
     let events = NoSocketPaths;
     // The mount point itself occupies the first directory slot.
-    let limit = LAUNCH.container_tmpfs_dirs.resolve(MOUNTED_FILES / 2, crate::shared_memory_mappings::guest_memory_layout::MAX_TMPFS_DIRECTORIES);
+    let limit = LAUNCH.container_tmpfs_dirs.resolve(MOUNTED_FILES / 2, u16::MAX as usize);
     for index in 1..limit {
         assert_eq!(files.mkdir(format!("/tmp/{index:02x}").as_bytes(), 0o700), 0);
     }

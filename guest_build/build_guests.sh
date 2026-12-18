@@ -36,7 +36,7 @@ fi
 mkdir -p "$out"
 rustc --edition=2021 guest_build/print_guest_memory_layout.rs -o "$out/guest-memory-layout"
 layout=$("$out/guest-memory-layout")
-read -r ipc_base endpoints report_base large_stack library_base dma_base index_base service_stack diagnostic <<EOF
+read -r ipc_base endpoints report_base large_stack library_base dma_base index_base service_stack diagnostic max_tmpfs_mib bytes_per_mib <<EOF
 $layout
 EOF
 rm "$out/guest-memory-layout"
@@ -186,10 +186,10 @@ PYNET
     if [ -n "$mib" ]; then
         test -n "$mount"
         case "$mib" in 0*|*[!0-9]*) exit 1 ;; esac
-        test "$mib" -le 1500
+        test "$mib" -le "$max_tmpfs_mib"
         export CONTAINER_TMPFS_MIB=$mib
         # One 4 KiB payload and two x86-64 index words per block.
-        storage_bytes=$((mib * 256 * 4112))
+        storage_bytes=$((mib * bytes_per_mib))
     fi
     if [ -n "$mount" ]; then
         test "$LINUX_MODE" = container
@@ -204,8 +204,8 @@ PYMOUNT
         export CONTAINER_TMPFS_PATH=$mount
         case "$image" in
             service) export CONTAINER_TMPFS_SLOTS=${WORKLOAD_TMPFS_SLOTS:-} ;;
-            peer-service) export CONTAINER_TMPFS_SLOTS=${PEER_TMPFS_SLOTS:-} ;;
-            loopback-service) export CONTAINER_TMPFS_SLOTS=${LOOPBACK_TMPFS_SLOTS:-} ;;
+            peer-service) export CONTAINER_TMPFS_SLOTS=${PEER_TMPFS_SLOTS:-} CONTAINER_TMPFS_DIRS=${PEER_TMPFS_DIRS:-} ;;
+            loopback-service) export CONTAINER_TMPFS_SLOTS=${LOOPBACK_TMPFS_SLOTS:-} CONTAINER_TMPFS_DIRS=${LOOPBACK_TMPFS_DIRS:-} ;;
         esac
     fi
     # The service's packaged path index can exceed the space between code and

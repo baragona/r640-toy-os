@@ -195,7 +195,7 @@ impl TemporaryDirectory {
 use crate::open_descriptions::{DescriptorClose, DescriptorPool, DescriptorFork, DescriptorEntry, DescriptorTables};
 use crate::shared_memory_mappings::guest_memory_layout::PROCESS_TABLES;
 
-const OPEN_FILES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 || LAUNCH.container_tmpfs_path.is_some() { 8 } else { 4 };
+const OPEN_FILES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 || LAUNCH.container_tmpfs_path.is_some() { crate::shared_memory_mappings::guest_memory_layout::MOUNT_OPEN_FILES } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::shared_memory_mappings::guest_memory_layout::PACKAGE_FD);
 // Directory descriptors can remain open across a process handshake.
 const HIGH_HANDLES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 32 } else if LAUNCH.container_tmpfs_path.is_some() { MOUNTED_FILES } else { 0 };
