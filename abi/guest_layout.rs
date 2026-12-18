@@ -87,7 +87,22 @@ pub const fn is_application_fork_vm(fork_vm: usize) -> bool {
 pub const SERVICE_LIBRARY_BASE: usize = 0xb000;
 // Leave room for the service startup frame, nested calls and a guard below the stack.
 // Services without a mount share the same image and use the low stack.
-pub const SOCKET_STACK_RESERVE: usize = if STACK_SOCKET_BUFFERS { 256 * 1024 } else { 0 };
+pub const EVENT_DESCRIPTORS: usize = LAUNCH.event_descriptors.resolve(
+    if CORE_THREADS > 1 { 96 } else if EXEC_THREADS > 2 { 32 } else { 16 },
+    u8::MAX as usize,
+);
+pub const EVENT_OBJECTS: usize = LAUNCH.event_objects.resolve(EVENT_DESCRIPTORS, u16::MAX as usize);
+pub const PIPE_BUFFERS: usize = LAUNCH.pipe_buffers.resolve(EVENT_DESCRIPTORS / 2, EVENT_OBJECTS / 2);
+const _: () = assert!(EVENT_DESCRIPTORS >= 16 && EVENT_DESCRIPTORS % 2 == 0 && EVENT_OBJECTS >= EVENT_DESCRIPTORS);
+
+// One parked request per endpoint and one byte ring with two cursors per pipe.
+// The service checks this estimate against the compiled SocketBuffers layout.
+const fn socket_buffer_bytes(endpoints: usize, pipes: usize, payload: usize) -> usize {
+    endpoints * payload + pipes * (payload + 2 * core::mem::size_of::<u32>())
+}
+pub const SOCKET_STACK_RESERVE: usize = if STACK_SOCKET_BUFFERS {
+    socket_buffer_bytes(SOCKET_ENDPOINTS, PIPE_BUFFERS, SOCKET_PAYLOAD)
+} else { 0 };
 pub const MIN_SERVICE_STACK_BYTES: usize = 440 * 1024 + SOCKET_STACK_RESERVE;
 // With the stack below the entry point, the pages above the grant window
 // are free for the service's read-only array of file names and lengths.
@@ -161,8 +176,23 @@ pub const STACK_SOCKET_BUFFERS: bool = LARGE_SERVICE_STACK
 pub const SERVICE_STACK_BYTES: usize = if !LARGE_SERVICE_STACK { 0 }
     else {
         let wide = LAUNCH.workload_tmpfs_path_bytes.resolve(112, 256) > 112 || STACK_SOCKET_BUFFERS;
-        maximum(&[metadata_stack_bytes(MAX_MOUNT_FILES), if wide { 2 << 20 } else { 1 << 20 }])
+        let base = maximum(&[metadata_stack_bytes(MAX_MOUNT_FILES), if wide { 2 << 20 } else { 1 << 20 }]);
+        service_stack_bytes(base, SOCKET_STACK_RESERVE)
     };
+
+// Preserve the original stack headroom for descriptor tables and nested calls.
+const fn service_stack_bytes(base: usize, buffers: usize) -> usize {
+    const INCLUDED_BYTES: usize = 256 * 1024;
+    base + buffers.saturating_sub(INCLUDED_BYTES).next_multiple_of(1 << 20)
+}
+
+#[test]
+fn service_stack_scales_with_parked_requests_and_pipe_cursors() {
+    let base = 2 << 20;
+    assert_eq!(service_stack_bytes(base, socket_buffer_bytes(128, 0, 2048)), base);
+    assert_eq!(service_stack_bytes(base, socket_buffer_bytes(127, 1, 2048)), 3 << 20);
+    assert_eq!(service_stack_bytes(base, socket_buffer_bytes(140, 16, 2048)), 3 << 20);
+}
 
 #[test]
 fn metadata_stack_grows_with_the_mount_file_budget() {

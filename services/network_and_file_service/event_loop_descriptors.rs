@@ -14,7 +14,7 @@ use crate::shared_memory_mappings::guest_memory_layout::LOCAL_SOCKET_BYTES as LO
 pub(super) const PIPE_BYTES: usize = crate::shared_memory_mappings::guest_memory_layout::SOCKET_PAYLOAD;
 // Each process has N descriptor slots. All processes draw pipe pairs from
 // the service's shared object pool, even when they reuse the same fd numbers.
-const PIPE_BUFFERS: usize = LAUNCH.pipe_buffers.resolve(N / 2, OBJECTS / 2);
+use crate::shared_memory_mappings::guest_memory_layout::{PIPE_BUFFERS, EVENT_OBJECTS as OBJECTS};
 struct PipeQueue<const BYTES: usize> {
     bytes: [AtomicU8; BYTES],
     head: AtomicU32,
@@ -167,11 +167,9 @@ struct UnixName {
 }
 // Open descriptions are shared across processes. Descriptor numbers are local.
 // Pending descriptor transfers use one discard bit per description.
-const OBJECTS: usize = LAUNCH.event_objects.resolve(N, EventIndex::MAX as usize);
 // Both ends reserve receive space at connection time. Only streams consume it.
 const STREAM_BUFFERS: usize = LAUNCH.local_stream_buffers.resolve(OBJECTS, OBJECTS);
 const _: () = assert!(STREAM_BUFFERS >= 2);
-const _: () = assert!(OBJECTS >= N);
 
 pub struct EventDescriptors<'a> {
     handles: DescriptorTables<EventIndex, { SOCKET_END as usize }>,
