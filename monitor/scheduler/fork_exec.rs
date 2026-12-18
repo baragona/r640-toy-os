@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Fork and exec handoffs between reserved process groups.
 use super::{
-    BELLS, COMPONENTS, ComponentKind, EXEC_GROUP_THREADS, EXEC_LEASE, FORK_GROUP,
-    FORK_GROUP_EXEC_PID, FORK_THREADS, ForkState, LAUNCH, MonitorLock, Ordering, ProcessGrants,
+    BELLS, COMPONENTS, ComponentKind, EXEC_GROUP_THREADS, handoff,
+    FORK_THREADS, ForkState, LAUNCH, MonitorLock, Ordering, ProcessGrants,
     QUEUE_BASES, RAM, VM_SCHEDULES, VmId, exec_arguments, guest_memory, guest_memory_layout,
     initialize_image, reserved_process, same_container, start_application_processors, thread_group,
     vm_index, vmx,
@@ -16,14 +16,14 @@ pub(super) fn fork_child(
     let role = COMPONENTS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     let from_exec_group = role == ComponentKind::Process(ProcessGrants::EXEC_GROUP);
-    let owner = EXEC_LEASE.state();
-    let Some(VmId(fork)) = reserved_process(ProcessGrants::FORK_GROUP) else {
+    let owner = handoff(vm_index(id)).lease.state();
+    let Some(VmId(fork)) = reserved_process(vm_index(id), ProcessGrants::FORK_GROUP) else {
         return Some((-11i64) as u64);
     };
     let ret = if !same_container(vm_index(id), fork)
         || (from_exec_group && owner != ForkState::ExecutingChild)
         || (!from_exec_group && owner == ForkState::ExecutingChild)
-        || FORK_GROUP.has_exec_parent()
+        || handoff(vm_index(id)).group.has_exec_parent()
     {
         (-11i64) as u64
     } else {
@@ -32,8 +32,8 @@ pub(super) fn fork_child(
             if fork_group.live_mask() != 0 {
                 return Some((-11i64) as u64);
             }
-            if FORK_GROUP.uses_exec_image() != from_exec_group {
-                FORK_GROUP.select_image(from_exec_group);
+            if handoff(vm_index(id)).group.uses_exec_image() != from_exec_group {
+                handoff(vm_index(id)).group.select_image(from_exec_group);
                 initialize_image(fork, guest_memory::launch_packet_limits::MAIN, true)?;
             }
             let ret = group.fork_into(
@@ -49,7 +49,7 @@ pub(super) fn fork_child(
                 },
             )?;
             if (ret as i64) > 0 {
-                FORK_GROUP.publish();
+                handoff(vm_index(id)).group.publish();
                 BELLS.ring(QUEUE_BASES[fork]);
             }
             Some(ret)
@@ -83,7 +83,7 @@ pub(super) fn handle_vfork_exec(
             && role == ComponentKind::Process(ProcessGrants::FORK_GROUP)
             && !group.vfork_active()
         {
-            if FORK_GROUP.has_exec_parent() {
+            if handoff(vm_index(id)).group.has_exec_parent() {
                 return exec_from_fork_group(group, cpu, vm_index(id), thread_index, arg);
             }
             return exec_fork_child(group, cpu, id, started, arg);
@@ -97,18 +97,18 @@ pub(super) fn handle_vfork_exec(
         }
         if (nr == 58 && !fork_vm_vfork) || (nr == 56 && arg == 0x4111) {
             let stack = if nr == 58 { 0 } else { cpu.regs.gpr[4] };
-            if !EXEC_LEASE.claim(ForkState::Vforking(id)) {
+            if !handoff(vm_index(id)).lease.claim(ForkState::Vforking(id)) {
                 cpu.regs.gpr[0] = (-11i64) as u64;
             } else {
                 cpu.regs.gpr[0] = group.vfork(ram, &mut cpu.regs, stack)?;
                 if cpu.regs.gpr[0] != 0 {
-                    EXEC_LEASE.cancel();
+                    handoff(vm_index(id)).lease.cancel();
                 }
             }
             return Some(true);
         }
         if matches!(nr, 60 | 231) && group.exit_vfork(ram, &mut cpu.regs, arg as u8)? {
-            EXEC_LEASE.cancel();
+            handoff(vm_index(id)).lease.cancel();
             return Some(true);
         }
     }
@@ -157,7 +157,7 @@ fn exec_from_fork_group(
                 ids as u32 | guest_memory_layout::EXEC_GENERATION,
                 Ordering::Release,
             );
-        FORK_GROUP_EXEC_PID.store(ids as u32, Ordering::Release);
+        handoff(vm).exec_pid.store(ids as u32, Ordering::Release);
         Some(true)
     })
 }
@@ -169,12 +169,12 @@ fn exec_fork_child(
     started: bool,
     arg: u64,
 ) -> Option<bool> {
-    let Some(VmId(exec_vm)) = reserved_process(ProcessGrants::EXEC_GROUP) else {
+    let Some(VmId(exec_vm)) = reserved_process(vm_index(id), ProcessGrants::EXEC_GROUP) else {
         cpu.regs.gpr[0] = (-11i64) as u64;
         return Some(true);
     };
     let ram = &RAM[vm_index(id)];
-    if !same_container(vm_index(id), exec_vm) || started || !EXEC_LEASE.claim(ForkState::ExecutingChild) {
+    if !same_container(vm_index(id), exec_vm) || started || !handoff(vm_index(id)).lease.claim(ForkState::ExecutingChild) {
         cpu.regs.gpr[0] = (-11i64) as u64;
         return Some(true);
     }
@@ -189,7 +189,7 @@ fn exec_fork_child(
         [cpu.regs.gpr[4] as usize, cpu.regs.gpr[3] as usize],
         ids,
     ) {
-        EXEC_LEASE.cancel();
+        handoff(vm_index(id)).lease.cancel();
         cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
     } else {
         let table = group.syscall().endpoint_index();
@@ -204,7 +204,7 @@ fn exec_fork_child(
                 ids as u32 | guest_memory_layout::EXEC_GENERATION,
                 Ordering::Release,
             );
-        EXEC_LEASE.start();
+        handoff(vm_index(id)).lease.start();
         BELLS.tick();
     }
     Some(true)
@@ -218,7 +218,7 @@ fn exec_vfork_child(
     arg: u64,
     is_application_exec: bool,
 ) -> Option<bool> {
-    let Some(VmId(exec_vm)) = reserved_process(ProcessGrants::EXEC_GROUP) else {
+    let Some(VmId(exec_vm)) = reserved_process(vm_index(id), ProcessGrants::EXEC_GROUP) else {
         cpu.regs.gpr[0] = (-11i64) as u64;
         return Some(true);
     };
@@ -248,7 +248,7 @@ fn exec_vfork_child(
             })?;
         }
         group.begin_exec(ram, &mut cpu.regs)?;
-        EXEC_LEASE.start();
+        handoff(vm_index(id)).lease.start();
         BELLS.tick();
     }
     Some(true)

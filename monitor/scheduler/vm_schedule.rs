@@ -6,6 +6,8 @@ use super::{
 };
 
 pub(super) struct VmSchedule {
+    pub(super) executable: AtomicUsize,
+    pub(super) exec_generation: AtomicU32,
     pub(super) last_tsc: AtomicU64,
     pub(super) translations: core_rendezvous::CoreRendezvous,
     pub(super) placement: AtomicU32,
@@ -16,6 +18,8 @@ pub(super) struct VmSchedule {
     pub(super) exit_code: AtomicU32,
 }
 pub(super) static VM_SCHEDULES: [VmSchedule; VM_COUNT] = [const { VmSchedule {
+    executable: AtomicUsize::new(usize::MAX),
+    exec_generation: AtomicU32::new(0),
     last_tsc: AtomicU64::new(0),
     translations: core_rendezvous::CoreRendezvous::new(),
     placement: AtomicU32::new(0),

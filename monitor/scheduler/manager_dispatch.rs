@@ -5,7 +5,7 @@ use super::{
     CANCEL_MEMORY, CAPS, CHECK_TABLES, COMPANION_PROCESS, COMPONENTS, CONTAINER_EXEC_STATUS,
     CONTAINER_OWNER, CONTAINER_TOKEN, CORES, CPUID_EXIT, CREATE_CONTAINER, CapabilityRight,
     CapabilityTable, ComponentKind, ContainerGrants, ContainerId, DEVICE_HANDLE, DIAGNOSTIC, EPTS,
-    EXEC_CONTAINER, EXEC_LEASE, EXEC_RUNNING, EXTRA_VMS, EndpointIndex, ExtendedPageTable,
+    EXEC_CONTAINER, handoff, EXEC_RUNNING, EXTRA_VMS, EndpointIndex, ExtendedPageTable,
     FIND_CONTROL, FIND_DEVICE, FIND_NAMESPACE, FIND_RPC_ENDPOINT, FREE_MEMORY_BANK, ForkState,
     GRANT, GRANT_PAGE_COUNT, GuestRam, LINUX_ID, MANAGER_EXEC_STATUS, MANAGER_HANDLES,
     MANAGER_VCPU, MEMORY_BASE, MemoryBankReservation, MonitorLock, NAMESPACE_BASE, NicAssignment,
@@ -238,6 +238,8 @@ impl ResourceManagerState {
             let _closed =
                 VM_SCHEDULES[vm].translations.stop(start_application_processors::kick);
             caps.wait(|space| *space = CapabilityTable::new());
+            VM_SCHEDULES[vm].exec_generation.store(0, Ordering::Relaxed);
+            VM_SCHEDULES[vm].executable.store(usize::MAX, Ordering::Relaxed);
             if !self.created[QUEUE_BASES[vm]] {
                 continue;
             }
@@ -256,6 +258,7 @@ impl ResourceManagerState {
                 self.vmcs_assignments.release(id)?;
             }
         }
+        super::HANDOFFS[owner].reclaim();
         self.containers.finish_stop(
             VmId(owner),
             &CONTAINER_OWNER,
@@ -270,8 +273,7 @@ impl ResourceManagerState {
         let Some(id) = ContainerId::from_leaf(op) else { return Some(u32::MAX) };
         let Some(VmId(owner)) = self.containers.stop(id, |VmId(vm)| {
             MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
-                && super::reserved_process(super::ProcessGrants::EXEC_GROUP)
-                    .is_none_or(|VmId(exec)| same_container(vm, exec))
+                && super::reserved_process(vm, super::ProcessGrants::EXEC_GROUP).is_some()
         }) else { return Some(u32::MAX) };
         let mut live = 0;
         for (vm, count) in VM_SCHEDULES.iter().map(|vm| &vm.remaining).enumerate() {
@@ -292,18 +294,16 @@ impl ResourceManagerState {
     }
 
     fn exec_container(&mut self, op: u32, value: u32) -> Option<u32> {
-        let VmId(exec) = super::reserved_process(super::ProcessGrants::EXEC_GROUP)?;
-        let right = ContainerId::from_leaf(op)
+        let owner = ContainerId::from_leaf(op)
             .and_then(|id| self.containers.lookup(id))
-            .and_then(|(owner, grants)| grants.managed_exec.then_some(owner));
+            .and_then(|(owner, grants)| grants.managed_exec.then_some(owner))?;
+        let VmId(exec) = super::reserved_process(owner.0, super::ProcessGrants::EXEC_GROUP)?;
         if !self.exec_receipt.available()
             || MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
             || !guest_memory_layout::EXEC_CHILD
             || !self.created[exec]
-            || !matches!(right, Some(owner) if
-                CONTAINER_OWNER[exec].owner() == Some(owner))
-            || EXEC_LEASE.started()
-            || !EXEC_LEASE.claim(ForkState::ExecutingManagedProcess)
+            || handoff(exec).lease.started()
+            || !handoff(exec).lease.claim(ForkState::ExecutingManagedProcess)
         {
             return None;
         }
@@ -319,12 +319,12 @@ impl ResourceManagerState {
                 .map(|()| pid)
         })();
         let Ok(pid) = result else {
-            EXEC_LEASE.cancel();
+            handoff(exec).lease.cancel();
             return None;
         };
         self.exec_receipt.started(pid);
         MANAGER_EXEC_STATUS.store(EXEC_RUNNING, Ordering::Relaxed);
-        EXEC_LEASE.start();
+        handoff(exec).lease.start();
         BELLS.tick();
         Some(pid)
     }

@@ -8,7 +8,7 @@ use super::{
     capabilities::{self, MemoryBankReservation, ContainerId, ContainerMembership, CapabilityRight, CapabilityTable, EndpointIndex, VmId},
     core_rendezvous, exec_arguments,
     exit_dispatch::{self, CPUID_EXIT, PAUSE_EXIT, RDTSC_EXIT, TIMER_EXIT},
-    fork_state::{ForkGroupLifecycle, ForkLease, ForkState},
+    fork_state::{ForkState, ProcessHandoff},
     forwarded_linux_syscalls::{self, exit_route, SyscallRoute},
     guest_memory::{self, ExtendedPageTable, GuestRam, PageTable},
     guest_memory_layout::{
@@ -56,16 +56,15 @@ use image_calls::handle_image_call;
 mod shared_pool_image {
     include!(concat!(env!("GUEST_DIR"), "/shared-pool.rs"));
 }
-// Both prefork groups can launch a subprocess, but only one descriptor table and
-// one exec image are reserved. Hold ownership from vfork through child exit.
-// A forked worker can also replace its image in the dormant exec VM. It keeps
-// the worker's PID and descriptor table while the original vCPU is suspended.
-static EXEC_LEASE: ForkLease = ForkLease::new();
 static MANAGER_EXEC_STATUS: AtomicU32 = AtomicU32::new(u32::MAX);
+static HANDOFFS: [ProcessHandoff; VM_COUNT] = [const { ProcessHandoff::new() }; VM_COUNT];
 
-// Exec transfers the live thread out of the fork group.
-static FORK_GROUP: ForkGroupLifecycle = ForkGroupLifecycle::new();
-static FORK_GROUP_EXEC_PID: AtomicU32 = AtomicU32::new(0);
+// An unattached VM can only observe its own initial state. Cross-VM
+// handoffs require an explicit membership match in reserved_process.
+fn handoff(vm: usize) -> &'static ProcessHandoff {
+    &HANDOFFS[CONTAINER_OWNER[vm].owner().unwrap_or(VmId(vm)).0]
+}
+
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
 mod component_layout;
 use component_layout::{process_index, ORIGINAL_VMS, UPSTREAM_PROCESS, COMPANION_PROCESS, EXTRA_VMS, VM_COUNT, COMPONENTS, IMAGES};
@@ -483,10 +482,6 @@ static APPLICATION_PTHREADS: [MonitorLock<vmx::VirtualCpu>; guest_memory_layout:
     [const { MonitorLock::new(vmx::VirtualCpu::new()) }; guest_memory_layout::APPLICATION_HELPERS];
 static POOLED_PTHREADS: [MonitorLock<vmx::VirtualCpu>; POOL_SIZE] =
     [const { MonitorLock::new(vmx::VirtualCpu::new()) }; POOL_SIZE];
-// The primary's subprocess can replace itself while holding its single vCPU.
-static SUBPROCESS_EXEC_GENERATION: AtomicU32 = AtomicU32::new(0);
-static SUBPROCESS_EXECUTABLE: AtomicUsize = AtomicUsize::new(usize::MAX);
-
 fn publish_fork_vm_helpers(vm: usize, group: &thread_group::ThreadGroup) {
     if guest_memory_layout::FORK_VM_VCPU_COUNT == 2 {
         let partition = QUEUE_BASES[vm] + 1;
@@ -619,7 +614,7 @@ fn run_partition(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, pa
         Some((&EXEC_GROUP_THREADS, guest_memory_layout::EXEC_THREADS))
     } else if COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessGrants::FORK_GROUP)
         && guest_memory_layout::CORE_THREADS > 1
-        && FORK_GROUP.has_exec_parent()
+        && handoff(vm_index(id)).group.has_exec_parent()
     {
         Some((&FORK_THREADS, guest_memory_layout::CORE_THREADS))
     } else if let Some(index) = COMPONENTS[vm_index(id)].fork_vm_index() {
@@ -739,8 +734,8 @@ fn apply_exec_generation(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: u
     if result.is_some() {
         let vm = vm_index(id);
         let pid = match COMPONENTS[vm] {
-            ComponentKind::Process(ProcessGrants::EXEC_GROUP) => SUBPROCESS_EXEC_GENERATION.swap(0, Ordering::AcqRel),
-            ComponentKind::Process(ProcessGrants::FORK_GROUP) => FORK_GROUP_EXEC_PID.swap(0, Ordering::AcqRel),
+            ComponentKind::Process(ProcessGrants::EXEC_GROUP) => VM_SCHEDULES[vm].exec_generation.swap(0, Ordering::AcqRel),
+            ComponentKind::Process(ProcessGrants::FORK_GROUP) => handoff(vm).exec_pid.swap(0, Ordering::AcqRel),
             ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) if partition == 0 => process_image(grant.layout_index)
                 .exec_pid
                 .swap(0, Ordering::AcqRel),
@@ -803,7 +798,7 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
             )?;
             cpu.regs.gpr[5] = RAM[vm].shim_context(0) as u64;
             cpu.generation = 1;
-            SUBPROCESS_EXECUTABLE.store(usize::MAX, Ordering::Relaxed);
+            VM_SCHEDULES[vm].executable.store(usize::MAX, Ordering::Relaxed);
             let endpoint = ComponentKind::Process(ProcessGrants::EXEC_GROUP).application_endpoint_index()?;
             EXEC_GROUP_THREADS.wait(|g| {
                 *g = thread_group::ThreadGroup::with_rpc_endpoints(
@@ -815,17 +810,17 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
             })?;
             VM_SCHEDULES[vm].exit_code.store(u32::MAX, Ordering::Relaxed);
         }
-        let owner = EXEC_LEASE.state();
+        let owner = handoff(vm_index(id)).lease.state();
         let child_status = if status == u32::MAX {
             128
         } else {
             status as u8
         };
         if owner == ForkState::ExecutingChild {
-            let VmId(fork) = reserved_process(ProcessGrants::FORK_GROUP)?;
+            let VmId(fork) = reserved_process(vm_index(id), ProcessGrants::FORK_GROUP)?;
             cpu_storage(QUEUE_BASES[fork])?.wait(|_| {
                 FORK_THREADS.wait(|fork_vm| fork_vm.retire_group());
-                FORK_GROUP.retire();
+                handoff(vm_index(id)).group.retire();
                 RAM[fork]
                     .rpc_endpoints()
                     .socket_endpoint(guest_memory_layout::core_thread_endpoint_index(0))?
@@ -849,7 +844,7 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
             };
             parent.wait(|g| g.finish_exec(child_status))?;
         }
-        EXEC_LEASE.finish(clean_exit);
+        handoff(vm_index(id)).lease.finish(clean_exit);
         if owner == ForkState::ExecutingManagedProcess {
             if guest_memory_layout::LAUNCH.container {
                 let endpoint = guest_memory_layout::exec_thread_endpoint_index(0);
@@ -936,10 +931,8 @@ const MANAGER_HANDLES: usize =
 const _: () = assert!(MANAGER_HANDLES <= 1 << 24);
 // An assigned process VM keeps its owner across fork, exec and VM-slot reuse.
 static CONTAINER_OWNER: [ContainerMembership; VM_COUNT] = [const { ContainerMembership::empty() }; VM_COUNT];
-// The legacy fork/exec groups each have one reserved thread table.
-// Resolve their VM by the grant it received, independent of image order.
-fn reserved_process(grant: ProcessGrants) -> Option<VmId> {
-    grant.unique_vm(&COMPONENTS[..ORIGINAL_VMS]).map(VmId)
+fn reserved_process(source: usize, grant: ProcessGrants) -> Option<VmId> {
+    grant.unique_vm(&COMPONENTS, |vm| same_container(source, vm)).map(VmId)
 }
 
 fn same_container(source: usize, destination: usize) -> bool {
@@ -951,7 +944,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     let role = COMPONENTS[i];
     let kind = match role {
         ComponentKind::Process(ProcessGrants::EXEC_GROUP) => 2,
-        ComponentKind::Process(ProcessGrants::FORK_GROUP) if FORK_GROUP.uses_exec_image() => 2,
+        ComponentKind::Process(ProcessGrants::FORK_GROUP) if handoff(i).group.uses_exec_image() => 2,
         ComponentKind::Process(ProcessGrants { fork_vm: Some(fork_vm), .. }) => match fork_vm_parent(fork_vm) {
             Some(ComponentKind::Process(ProcessGrants::FORK_GROUP) | ComponentKind::Process(ProcessGrants::EXEC_GROUP)) => 2,
             Some(ComponentKind::Process(ProcessGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].image.load(Ordering::Relaxed).max(1),
@@ -983,7 +976,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
         let fork_vm = i.checked_sub(ORIGINAL_VMS)?;
         let inherited = match fork_vm_parent(fork_vm) {
             Some(ComponentKind::Process(ProcessGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].executable.load(Ordering::Relaxed),
-            Some(ComponentKind::Process(ProcessGrants::EXEC_GROUP)) => SUBPROCESS_EXECUTABLE.load(Ordering::Relaxed),
+            Some(ComponentKind::Process(ProcessGrants::EXEC_GROUP)) => VM_SCHEDULES[fork_vm_parent_vm(fork_vm)?].executable.load(Ordering::Relaxed),
             Some(ComponentKind::Process(ProcessGrants::APPLICATION)) | None => usize::MAX,
             _ => return None,
         };
@@ -1204,7 +1197,7 @@ fn prepare_thread(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, exp
     if thread_index != 0 && g.vfork_active() {
         return Some(ThreadEntry::Blocked);
     }
-    if role == ComponentKind::Process(ProcessGrants::FORK_GROUP) && FORK_GROUP.take_first_entry() {
+    if role == ComponentKind::Process(ProcessGrants::FORK_GROUP) && handoff(vm_index(id)).group.take_first_entry() {
         cpu.generation = 0;
     }
     // Under the group lock only prepare can consume a pending timeout.
@@ -1230,7 +1223,7 @@ fn prepare_thread(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, exp
         ) || role == ComponentKind::Process(ProcessGrants::EXEC_GROUP) && guest_memory_layout::EXEC_THREADS > 1
             || role == ComponentKind::Process(ProcessGrants::FORK_GROUP)
                 && guest_memory_layout::CORE_THREADS > 1
-                && FORK_GROUP.has_exec_parent())
+                && handoff(vm_index(id)).group.has_exec_parent())
     {
         // Several threads share this vCPU. Parking its queue claim
         // for one pending call would also park unrelated threads.
@@ -1408,13 +1401,13 @@ fn step(
     let (thread_index, expected_tid) = context;
     let ram = &RAM[vm_index(id)];
     let threads = thread_group(vm_index(id));
-    let started = guest_memory_layout::EXEC_CHILD && EXEC_LEASE.started();
+    let started = guest_memory_layout::EXEC_CHILD && handoff(vm_index(id)).lease.started();
     if role == ComponentKind::Process(ProcessGrants::EXEC_GROUP) && !started {
         return Some(());
     }
     if role == ComponentKind::Process(ProcessGrants::FORK_GROUP)
-        && EXEC_LEASE.state() == ForkState::ExecutingChild
-        && !FORK_GROUP.has_exec_parent()
+        && handoff(vm_index(id)).lease.state() == ForkState::ExecutingChild
+        && !handoff(vm_index(id)).group.has_exec_parent()
     {
         return Some(());
     }

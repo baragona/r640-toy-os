@@ -610,10 +610,10 @@ impl ComponentKind {
 }
 
 impl ProcessGrants {
-    /// A reservation with singleton backing must have exactly one owner.
-    pub fn unique_vm(self, components: &[ComponentKind]) -> Option<usize> {
+    /// A reserved process must be unique within the caller’s container.
+    pub fn unique_vm(self, components: &[ComponentKind], belongs: impl Fn(usize) -> bool) -> Option<usize> {
         let mut owners = components.iter().enumerate()
-            .filter_map(|(vm, kind)| (*kind == ComponentKind::Process(self)).then_some(vm));
+            .filter_map(|(vm, kind)| (*kind == ComponentKind::Process(self) && belongs(vm)).then_some(vm));
         let vm = owners.next()?;
         owners.next().is_none().then_some(vm)
     }
@@ -964,8 +964,12 @@ fn reserved_process_lookup_requires_one_matching_grant_in_any_position() {
     use ComponentKind::{Process, Service};
     let grant = ProcessGrants::EXEC_GROUP;
     let exec = Process(grant);
-    assert_eq!(grant.unique_vm(&[Service, exec]), Some(1));
-    assert_eq!(grant.unique_vm(&[exec, Service]), Some(0));
-    assert_eq!(grant.unique_vm(&[Service]), None);
-    assert_eq!(grant.unique_vm(&[exec, Service, exec]), None);
+    let components = [exec, Service, exec];
+    assert_eq!(grant.unique_vm(&components, |vm| vm == 2), Some(2));
+    assert_eq!(grant.unique_vm(&components, |vm| vm == 0), Some(0));
+    assert_eq!(grant.unique_vm(&components, |vm| vm == 1), None);
+    assert_eq!(grant.unique_vm(&[Service, exec], |_| true), Some(1));
+    assert_eq!(grant.unique_vm(&[exec, Service], |_| true), Some(0));
+    assert_eq!(grant.unique_vm(&[Service], |_| true), None);
+    assert_eq!(grant.unique_vm(&[exec, Service, exec], |_| true), None);
 }

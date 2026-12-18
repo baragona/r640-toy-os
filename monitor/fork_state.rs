@@ -202,3 +202,45 @@ fn fork_group_reloads_each_process_and_remembers_only_the_cached_image() {
         assert!(!group.take_first_entry());
     }
 }
+
+// One handoff per container owner. The lease covers vfork through exit.
+// Reclaim only after all of the owner's vCPUs have retired.
+pub struct ProcessHandoff {
+    pub lease: ForkLease,
+    pub group: ForkGroupLifecycle,
+    pub exec_pid: core::sync::atomic::AtomicU32,
+}
+
+impl ProcessHandoff {
+    pub const fn new() -> Self {
+        Self {
+            lease: ForkLease::new(),
+            group: ForkGroupLifecycle::new(),
+            exec_pid: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    pub fn reclaim(&self) {
+        self.group.select_image(false);
+        self.exec_pid.store(0, Ordering::Relaxed);
+        self.lease.finish(true);
+    }
+}
+
+#[test]
+fn independent_handoffs_survive_other_owner_reclamation() {
+    let owners = [const { ProcessHandoff::new() }; 2];
+    for (id, owner) in owners.iter().enumerate() {
+        assert!(owner.lease.claim(ForkState::Vforking(id)));
+        owner.group.select_image(true);
+        owner.group.publish();
+        owner.exec_pid.store(id as u32 + 1, Ordering::Release);
+    }
+    owners[0].reclaim();
+    assert!(owners[0].lease.claim(ForkState::ExecutingManagedProcess));
+    assert!(!owners[0].group.uses_exec_image());
+    assert_eq!(owners[0].exec_pid.load(Ordering::Acquire), 0);
+    assert_eq!(owners[1].lease.state(), ForkState::Vforking(1));
+    assert!(owners[1].group.has_exec_parent());
+    assert_eq!(owners[1].exec_pid.load(Ordering::Acquire), 2);
+}

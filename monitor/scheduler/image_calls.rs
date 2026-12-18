@@ -2,7 +2,7 @@
 //! Resolve process executable grants and install validated replacement images.
 use super::{
     AtomicU32, AtomicUsize, COMPONENTS, ComponentKind, DIAGNOSTIC, FORK_VMS,
-    MonitorLock, Ordering, ProcessGrants, RAM, SUBPROCESS_EXECUTABLE, SUBPROCESS_EXEC_GENERATION,
+    MonitorLock, Ordering, ProcessGrants, RAM, VM_SCHEDULES,
     exec_arguments, fork_vm_report, guest_memory, guest_memory_layout, initialize_elf,
     is_application_fork_vm, process_image, publish_fork_vm_helpers, thread_group, vm_index, vmx,
 };
@@ -24,7 +24,7 @@ pub(super) fn handle_image_call(
     let nr = cpu.regs.gpr[0];
     let arg = cpu.regs.gpr[5];
     let image = resolve_image(component);
-    let image_exec = exec_target(component, image, group.syscall().file_table());
+    let image_exec = exec_target(vm_index(id), image, group.syscall().file_table());
     let (grants, initial) = executable_paths(component, image);
     if let (Some((executable, _, _)), 89) = (image_exec, nr) {
         let path = grants
@@ -62,11 +62,11 @@ fn resolve_image(component: ComponentKind) -> Option<&'static super::ProcessImag
 type ExecTarget = (&'static AtomicUsize, &'static AtomicU32, usize);
 
 fn exec_target(
-    component: ComponentKind,
+    vm: usize,
     image: Option<&'static super::ProcessImage>,
     file_table: usize,
 ) -> Option<ExecTarget> {
-    match component {
+    match COMPONENTS[vm] {
         // A manager-launched health check retains its fixed command.
         ComponentKind::Process(ProcessGrants::EXEC_GROUP)
             if guest_memory_layout::LAUNCH.container
@@ -76,8 +76,8 @@ fn exec_target(
                 && file_table == guest_memory_layout::SUBPROCESS_TABLE =>
         {
             Some((
-                &SUBPROCESS_EXECUTABLE,
-                &SUBPROCESS_EXEC_GENERATION,
+                &VM_SCHEDULES[vm].executable,
+                &VM_SCHEDULES[vm].exec_generation,
                 guest_memory_layout::exec_thread_endpoint_index(0),
             ))
         }

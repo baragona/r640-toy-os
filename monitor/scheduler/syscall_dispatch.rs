@@ -2,8 +2,8 @@
 //! Dispatch syscall exits and publish the resulting process state.
 use super::fork_exec::{fork_child, handle_vfork_exec};
 use super::{
-    AtomicU64, BELLS, COMPONENTS, ComponentKind, DIAGNOSTIC, EXEC_GROUP_THREADS, EXEC_LEASE,
-    EXIT_PAGES, FORK_GROUP, FORK_THREADS, FORK_VMS, FORK_VM_QUEUE_BASE,
+    AtomicU64, BELLS, COMPONENTS, ComponentKind, DIAGNOSTIC, EXEC_GROUP_THREADS, handoff,
+    EXIT_PAGES, FORK_THREADS, FORK_VMS, FORK_VM_QUEUE_BASE,
     ForkState, GuestRam, LAUNCH, LINUX_ID, ORIGINAL_VMS, Ordering, PROFILE, ProcessGrants,
     QUEUE_BASES, RAM, RESTART_REQUESTED, RUN_START, THREADS, VCPU_SCHEDULES,
     VM_SCHEDULES, VmId, affinity, check_tables, core_rendezvous, elapsed_ms,
@@ -43,12 +43,12 @@ fn handle_process_call(
             || role == ComponentKind::Process(ProcessGrants::APPLICATION)
                 && (guest_memory_layout::APPLICATION_CHILDREN != 0
                     || nr == 57
-                    || EXEC_LEASE.state() == ForkState::ExecutingChild)
+                    || handoff(vm_index(id)).lease.state() == ForkState::ExecutingChild)
             || role == ComponentKind::Process(ProcessGrants::EXEC_GROUP)
                 && (guest_memory_layout::APPLICATION_CHILDREN != 0
                     || nr == 57
-                    || FORK_GROUP.has_exec_parent())
-            || role == ComponentKind::Process(ProcessGrants::FORK_GROUP) && FORK_GROUP.has_exec_parent()
+                    || handoff(vm_index(id)).group.has_exec_parent())
+            || role == ComponentKind::Process(ProcessGrants::FORK_GROUP) && handoff(vm_index(id)).group.has_exec_parent()
             || role.fork_vm_index().is_some())
     {
         // The parent lock keeps wait capacity stable across the entire search.
@@ -402,7 +402,7 @@ pub(super) fn handle_syscall_exit(
         page.exited_generation.store(pid, Ordering::Release);
     }
     if !alive && role == ComponentKind::Process(ProcessGrants::FORK_GROUP) {
-        if FORK_GROUP.has_exec_parent() {
+        if handoff(vm_index(id)).group.has_exec_parent() {
             EXEC_GROUP_THREADS.wait(|parent| {
                 ram.rpc_endpoints()
                     .socket_endpoint(3)?
@@ -410,11 +410,11 @@ pub(super) fn handle_syscall_exit(
                     .vfork_generation
                     .store(0, Ordering::Release);
                 parent.child_exited(arg as u8);
-                FORK_GROUP.retire();
+                handoff(vm_index(id)).group.retire();
                 Some(())
             })?;
         } else {
-            FORK_GROUP.retire();
+            handoff(vm_index(id)).group.retire();
             THREADS.wait(|parent| parent.child_exited(arg as u8));
         }
         return Some(());
@@ -467,7 +467,7 @@ fn retire_process(group: &mut thread_group::ThreadGroup, id: usize, nr: u64, arg
         && id == LINUX_ID
         && nr == 231
         && group.live_mask() == 1
-        && EXEC_LEASE.state() == ForkState::Idle
+        && handoff(vm_index(id)).lease.state() == ForkState::Idle
         && FORK_THREADS.wait(|fork_vm| fork_vm.live_mask() == 0)
     {
         RESTART_REQUESTED.store(true, Ordering::Release);
