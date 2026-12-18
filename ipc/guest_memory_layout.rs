@@ -44,19 +44,19 @@ const _: () = assert!(PACKAGE_DESCRIPTIONS >= PACKAGE_HANDLE_COUNT);
 const CLOSE_ON_EXEC: u16 = 1 << 15;
 const _: () = assert!(PACKAGE_DESCRIPTIONS < CLOSE_ON_EXEC as usize);
 // Each live handle or queued descriptor owns one reference. A service
-// queues at most one batch per event object, indexed by its u128 mask.
-const _: () = assert!(PACKAGE_HANDLES * PROCESS_TABLES + (u128::BITS as usize + 1) * RIGHTS_LIMIT < u16::MAX as usize);
+// queues one batch per event object and can be preparing one more.
+const _: () = assert!(PACKAGE_HANDLES * PROCESS_TABLES + (EVENT_OBJECTS + 1) * RIGHTS_LIMIT < u32::MAX as usize);
 struct PackageShard {
     handles: [[AtomicU32; PACKAGE_HANDLES]; TABLES_PER_PAGE],
     descriptions: [AtomicU64; DESCRIPTIONS_PER_PAGE],
-    references: [AtomicU16; DESCRIPTIONS_PER_PAGE],
+    references: [AtomicU32; DESCRIPTIONS_PER_PAGE],
 }
 impl PackageShard {
     const fn new() -> Self {
         Self {
             handles: [const { [const { AtomicU32::new(0) }; PACKAGE_HANDLES] }; TABLES_PER_PAGE],
             descriptions: [const { AtomicU64::new(0) }; DESCRIPTIONS_PER_PAGE],
-            references: [const { AtomicU16::new(0) }; DESCRIPTIONS_PER_PAGE],
+            references: [const { AtomicU32::new(0) }; DESCRIPTIONS_PER_PAGE],
         }
     }
 }

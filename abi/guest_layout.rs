@@ -91,7 +91,17 @@ pub const EVENT_DESCRIPTORS: usize = LAUNCH.event_descriptors.resolve(
     if CORE_THREADS > 1 { 96 } else if EXEC_THREADS > 2 { 32 } else { 16 },
     u8::MAX as usize,
 );
-pub const EVENT_OBJECTS: usize = LAUNCH.event_objects.resolve(EVENT_DESCRIPTORS, u16::MAX as usize);
+// Every process can allocate a distinct object for each event descriptor.
+// A recipe may explicitly share a smaller pool across those tables.
+pub const EVENT_OBJECTS: usize = LAUNCH.event_objects.resolve(
+    EVENT_DESCRIPTORS * (1 + MAX_FORK_VMS_PER_BANK), u16::MAX as usize,
+);
+pub const LOCAL_STREAM_BUFFERS: usize = LAUNCH.local_stream_buffers.resolve(EVENT_OBJECTS, EVENT_OBJECTS);
+// Includes each description, two watches, queued rights and discard tracking.
+// The service verifies the bound against the actual Rust types.
+pub const EVENT_METADATA_BYTES: usize = EVENT_OBJECTS * 512;
+const EVENT_STORAGE_BYTES: usize = EVENT_METADATA_BYTES
+    + LOCAL_STREAM_BUFFERS * (LOCAL_SOCKET_BYTES.next_multiple_of(4) + 8);
 pub const PIPE_BUFFERS: usize = LAUNCH.pipe_buffers.resolve(EVENT_DESCRIPTORS / 2, EVENT_OBJECTS / 2);
 const _: () = assert!(EVENT_DESCRIPTORS >= 16 && EVENT_DESCRIPTORS % 2 == 0 && EVENT_OBJECTS >= EVENT_DESCRIPTORS);
 
@@ -139,6 +149,7 @@ const fn mounted(size: Option<&str>) -> bool {
     matches!(size, Some(value) if !value.is_empty())
 }
 pub const LARGE_SERVICE_STACK: bool = FORK_VM_COUNT != 0
+    || EVENT_STORAGE_BYTES > 256 * 1024
     || mounted(LAUNCH.workload_tmpfs_path)
     || mounted(LAUNCH.peer_tmpfs_path)
     || mounted(LAUNCH.loopback_tmpfs_path)
@@ -191,7 +202,7 @@ pub const SERVICE_STACK_BYTES: usize = if !LARGE_SERVICE_STACK { 0 }
     else {
         let wide = LAUNCH.workload_tmpfs_path_bytes.resolve(112, 256) > 112 || STACK_SOCKET_BUFFERS;
         let base = maximum(&[metadata_stack_bytes(MAX_METADATA_UNITS), if wide { 2 << 20 } else { 1 << 20 }]);
-        service_stack_bytes(base, SOCKET_STACK_RESERVE)
+        service_stack_bytes(base, SOCKET_STACK_RESERVE + EVENT_STORAGE_BYTES)
     };
 
 // The two service page directories cover 2 GiB. Storage follows the

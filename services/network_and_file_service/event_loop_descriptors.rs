@@ -148,7 +148,13 @@ struct UnixName {
 // Open descriptions are shared across processes. Descriptor numbers are local.
 // Pending descriptor transfers use one discard bit per description.
 // Both ends reserve receive space at connection time. Only streams consume it.
-const STREAM_BUFFERS: usize = LAUNCH.local_stream_buffers.resolve(OBJECTS, OBJECTS);
+use crate::shared_memory_mappings::guest_memory_layout::{
+    EVENT_METADATA_BYTES, LOCAL_STREAM_BUFFERS as STREAM_BUFFERS,
+};
+const _: () = assert!(
+    OBJECTS * (size_of::<Option<EventDescriptor>>() + 2 * size_of::<PollWatch>())
+        + size_of::<descriptor_passing_scm_rights::DescriptorQueues>() <= EVENT_METADATA_BYTES
+);
 const _: () = assert!(STREAM_BUFFERS >= 2);
 
 pub struct EventDescriptors<'a> {
@@ -1972,4 +1978,23 @@ fn saturated_counter_becomes_writable_after_read() {
     assert_eq!(e.readiness(fd), Some(1));
     assert_eq!(e.read(fd, &mut [0; 8]), 8);
     assert_eq!(e.wait(ep, &mut event, |_| 0), 1);
+}
+
+#[test]
+fn default_pool_covers_independent_process_tables() {
+    use crate::shared_memory_mappings::guest_memory_layout::MAX_FORK_VMS_PER_BANK;
+    let demand = (1 + MAX_FORK_VMS_PER_BANK) * N;
+    let capacity = LAUNCH.event_objects.resolve(demand, u16::MAX as usize);
+    assert_eq!(OBJECTS, capacity);
+    let mut events = EventDescriptors::new();
+    for process in 0..=MAX_FORK_VMS_PER_BANK {
+        events.select_process(process).unwrap();
+        for fd in BASE..FD_LIMIT {
+            if process * N + (fd - BASE) as usize == capacity {
+                assert_eq!(events.create(0), -23);
+                return;
+            }
+            assert_eq!(events.create(0), fd as i64);
+        }
+    }
 }

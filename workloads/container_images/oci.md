@@ -73,6 +73,14 @@ docker buildx build --build-context linux-payload="$stage/payload" \
   --target production -o type=local,dest="$stage/efi" .
 ```
 
+`EVENT_DESCRIPTORS` sets the per-process range for epoll, eventfd, pipes
+and local sockets. Each service defaults to enough objects for the parent
+and every process in the largest fork grant to fill that range independently.
+For example, 48 descriptors with 12 fork VMs reserves 624 objects per service.
+Set `EVENT_OBJECTS` to share a smaller pool or reserve extra objects for
+pending connections and descriptor transfers. `LOCAL_STREAM_BUFFERS` and
+`PIPE_BUFFERS` budget the backing queues separately.
+
 For a writable directory in the primary container, set
 `WORKLOAD_TMPFS_PATH=/data`. Its metadata shares the service stack.
 `WORKLOAD_TMPFS_SLOTS` sets the base file count (minimum 32, default 192).

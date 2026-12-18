@@ -36,7 +36,7 @@ impl<'a> PackageDescriptorPool<'a> {
         Some(PackageTable { pool: self, handles: &page.packages.handles[offset] })
     }
 
-    fn entry(self, index: usize) -> Option<(&'a AtomicU64, &'a AtomicU16)> {
+    fn entry(self, index: usize) -> Option<(&'a AtomicU64, &'a AtomicU32)> {
         if index >= PACKAGE_DESCRIPTIONS { return None; }
         let (page, offset) = self.locate(index, DESCRIPTIONS_PER_PAGE)?;
         Some((&page.packages.descriptions[offset], &page.packages.references[offset]))
