@@ -28,7 +28,7 @@ pub enum SyscallRoute { Shim, Concurrent, Exclusive }
 #[derive(Clone, Copy)]
 pub enum SyscallArguments {
     Direct, One, Two, Three, ConnectedIo, EpollSize, SignalMask, AtPath, AtPathOnly, AtPathFlags, RemoveDirectory,
-    DupFlags, Owner, PathMode, AtMode, Path, PathOutput, Statx, Task,
+    DupFlags, Owner, PathMode, AtMode, Path, PathOutput, LinkAt, Statx, Task,
 }
 
 // Scheduling applies to the original number, even when two ABI variants
@@ -36,6 +36,7 @@ pub enum SyscallArguments {
 #[derive(Clone, Copy)]
 struct SyscallSpec { route: SyscallRoute, op: u16, layout: SyscallArguments }
 
+const SYMLINKAT: u64 = 266;
 const FCHMODAT: u64 = 268;
 const FCHMODAT2: u64 = 452;
 const COUNT: usize = FCHMODAT2 as usize + 1;
@@ -76,7 +77,7 @@ static CALLS: [Option<SyscallSpec>; COUNT] = {
     register!(Exclusive, Direct, IOCTL, FCNTL, PREAD, PWRITE, READV,
         SELECT, 270, PPOLL, CONNECT, SENDMSG, RECVMSG, BIND,
         SOCKETPAIR, SETSOCKOPT, GETSOCKOPT,
-        GETCWD, FCHDIR, RENAME, SYMLINK, GETDENTS64, OPENAT, MKNODAT, NEWFSTATAT,
+        GETCWD, FCHDIR, GETDENTS64, OPENAT, MKNODAT, NEWFSTATAT,
         UNLINKAT, UTIMENSAT, FALLOCATE, PIPE2, PRLIMIT64, FACCESSAT2, 5,
         ACCEPT4 => ACCEPT, PREADV => READV, PWRITEV => WRITEV,
         PREADV2 => READV, PWRITEV2 => WRITEV);
@@ -89,6 +90,8 @@ static CALLS: [Option<SyscallSpec>; COUNT] = {
     register!(Exclusive, PathMode, MKDIR, CHMOD);
     register!(Exclusive, AtMode, FCHMODAT => CHMOD, FCHMODAT2 => CHMOD);
     register!(Exclusive, Path, UNLINK, CHDIR);
+    register!(Exclusive, AtPathFlags, RENAME, SYMLINK);
+    register!(Exclusive, LinkAt, SYMLINKAT => SYMLINK);
     register!(Exclusive, PathOutput, READLINK);
     register!(Exclusive, AtPath, 21 => FACCESSAT2, 4 => NEWFSTATAT, 6 => NEWFSTATAT);
     // No extended attributes are stored. listxattr and llistxattr return
@@ -166,6 +169,7 @@ pub fn canonical_call(gpr: &[u64; 15], op: u64, layout: SyscallArguments) -> (u6
         PathMode => (op, AT_FDCWD, a, 0, b),
         AtMode => (op, a, b, if nr == FCHMODAT2 { u64::from(d as u32) } else { 0 }, c),
         Path => (op, 0, a, 0, 0),
+        LinkAt => (op, b, a, c, 0),
         PathOutput => (op, 0, a, b, c),
     }
 }

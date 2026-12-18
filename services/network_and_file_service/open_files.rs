@@ -426,19 +426,24 @@ impl OpenFiles {
 
     // Resolve components in order so missing/.. cannot bypass directory lookup.
     pub fn change_directory_fd(&mut self, fd: u64) -> i64 {
-        let node = match self.handle(fd) { Ok(h) => h.node, Err(e) => return e };
-        self.directories[self.process] = match node {
-            FileNode::RuntimeDirectory(i) if self.temporary_directories[i].length == 0 => return -2,
+        match self.directory_from_fd(fd) {
+            Ok(dir) => { self.directories[self.process] = dir; 0 }
+            Err(e) => e,
+        }
+    }
+
+    fn directory_from_fd(&self, fd: u64) -> Result<WorkingDirectory, i64> {
+        Ok(match self.handle(fd)?.node {
+            FileNode::RuntimeDirectory(i) if self.temporary_directories[i].length == 0 => return Err(-2),
             FileNode::RuntimeDirectory(i) => WorkingDirectory::Temporary(i),
             FileNode::PackageDirectory(i, len) => {
-                let Some(path) = self.image.entry(i).and_then(|(p, _)| p.as_bytes().get(..len)) else { return -2; };
+                let Some(path) = self.image.entry(i).and_then(|(p, _)| p.as_bytes().get(..len)) else { return Err(-2); };
                 WorkingDirectory::Image(path)
             }
             FileNode::Root => WorkingDirectory::Image(b"/"),
             FileNode::TmpDir => WorkingDirectory::Image(b"/tmp"),
-            _ => return -20,
-        };
-        0
+            _ => return Err(-20),
+        })
     }
 
     pub fn change_directory(&mut self, path: &[u8]) -> i64 {
@@ -1190,17 +1195,25 @@ impl OpenFiles {
     }
 
     pub fn rename(&mut self, packet: &[u8], events: &impl SocketPaths) -> i64 {
-        self.two_paths(packet, events, false)
+        self.two_paths(packet, events, None)
     }
 
-    pub fn symlink(&mut self, packet: &[u8], events: &impl SocketPaths) -> i64 {
-        self.two_paths(packet, events, true)
+    pub fn symlink(&mut self, dir: u64, packet: &[u8], events: &impl SocketPaths) -> i64 {
+        self.two_paths(packet, events, Some(dir))
     }
 
-    fn two_paths(&mut self, packet: &[u8], events: &impl SocketPaths, link: bool) -> i64 {
+    fn two_paths(&mut self, packet: &[u8], events: &impl SocketPaths, link_dir: Option<u64>) -> i64 {
         let Some(paths) = packet.strip_suffix(&[0]) else { return -22 };
         let Some(split) = paths.iter().position(|&b| b == 0) else { return -22 };
-        let cwd = self.directory();
+        let cwd = match link_dir {
+            Some(fd) if fd as u32 != AT_FDCWD && !paths[split+1..].starts_with(b"/") => {
+                match self.directory_from_fd(fd) {
+                    Ok(dir) => self.directory_path(dir),
+                    Err(e) => return e,
+                }
+            }
+            _ => self.directory(),
+        };
         fn resolve<'a>(cwd: &[u8], path: &'a [u8], scratch: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
             if path.is_empty() || path.contains(&0) { return Err(-2); }
             if path.starts_with(b"/") { return Ok(path); }
@@ -1224,7 +1237,7 @@ impl OpenFiles {
         if self.temporary_directory_index(dest).is_some() || self.package_directory(dest).is_some() { return -21; }
         if self.visible_file_index(dest).is_some() || events.named_paths().any(|(_, p)| p == dest) { return -30; }
         let replaced = self.temporary_index(dest);
-        if link {
+        if link_dir.is_some() {
             let target = &paths[..split];
             if target.is_empty() { return -2; }
             if target.len() > 256 { return -36; }

@@ -307,8 +307,8 @@ impl ServiceRequest {
     }
 
     fn marshal_path_pair(&mut self, ram: &GuestRam) -> Option<i32> {
-        let [nr, a, b, _] = self.args;
-        self.args = [nr, 0, 0, 0];
+        let [nr, dir, a, b] = self.args;
+        self.args = [nr, dir, 0, 0];
         [a, b].into_iter().try_for_each(|ptr| {
             self.size += copy_cstr(ram, ptr as usize, &mut self.packet[self.size..])?;
             Ok(())
@@ -1823,17 +1823,21 @@ mod tests {
         let paths = b"target\0/tmp/link\0";
         assert!(ram.write(dst, paths));
         let mut regs = [0; 15];
-        regs[0] = 88;
-        regs[5] = dst as u64;
-        regs[4] = (dst + 7) as u64;
-        assert_eq!(process.call(ram, &mut regs), Some(true));
-        let mut msg = [0; HEADER + 17];
-        assert_eq!(service.receive(&mut msg), ReceiveResult::Message(msg.len()));
-        assert_eq!(word(&msg, 0), Some(SYMLINK));
-        assert_eq!(&msg[HEADER..], paths);
-        assert!(service.send(&0i64.to_le_bytes()));
-        assert!(process.ready(ram, &mut regs[0]));
-        assert_eq!(regs[0], 0);
+        for (nr, dir) in [(SYMLINK, (-100i64) as u64), (266, 17)] {
+            regs[0] = nr;
+            regs[5] = dst as u64;
+            regs[4] = if nr == SYMLINK { (dst + 7) as u64 } else { dir };
+            regs[3] = (dst + 7) as u64;
+            assert_eq!(process.call(ram, &mut regs), Some(true));
+            let mut msg = [0; HEADER + 17];
+            assert_eq!(service.receive(&mut msg), ReceiveResult::Message(msg.len()));
+            assert_eq!(word(&msg, 0), Some(SYMLINK));
+            assert_eq!(word(&msg, 1), Some(dir));
+            assert_eq!(&msg[HEADER..], paths);
+            assert!(service.send(&0i64.to_le_bytes()));
+            assert!(process.ready(ram, &mut regs[0]));
+            assert_eq!(regs[0], 0);
+        }
         for (nr, now) in [(UTIMENSAT, false), (UTIMENSAT, true), (84, false)] {
             let mut process = SyscallState::new(0);
             let mut regs = [0; 15];
@@ -2353,7 +2357,7 @@ mod tests {
                     assert_eq!(received, ReceiveResult::Empty);
                     assert!(process.pending.is_none());
                     match nr {
-                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 268 | 293 | 332 | 439 | 452 => {
+                        2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 133 | 194 | 195 | 257 | MKNODAT | 262 | 263 | 266 | 268 | 293 | 332 | 439 | 452 => {
                             assert!(alive && regs[0] as i64 == -14)
                         }
                         9 | 10 | 11 | 42 => assert!(alive && regs[0] as i64 == -22),

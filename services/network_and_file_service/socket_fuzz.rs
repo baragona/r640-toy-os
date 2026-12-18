@@ -2544,6 +2544,14 @@ fn temporary_link_lifecycle(service: &mut sockets::SocketService) {
     let cwd = (-100i64) as u64;
     let mut call = |args, path: &[u8]| request(service, 0, args, path);
     let link = b"/tmp/link";
+    let relative = b"target\0link\0";
+    assert_eq!(call([SYMLINK, 99999, 0, 0], relative).0, -9);
+    let dir = call([OPENAT, cwd, 0, 0x10000], b"/tmp").0;
+    assert!(dir >= 0);
+    assert_eq!(call([SYMLINK, dir as u64, 0, 0], relative).0, 0);
+    assert_eq!(call([CLOSE, dir as u64, 0, 0], b"").0, 0);
+    assert_eq!(call([READLINK, 0, 0, 6], link), (6, b"target".to_vec()));
+    assert_eq!(call([UNLINKAT, cwd, 0, 0], link).0, 0);
     let pair = b"target\0/tmp/link\0";
     assert_eq!(call([SYMLINK, 0, 0, 0], pair).0, 0);
     assert_eq!(call([SYMLINK, 0, 0, 0], pair).0, -17);

@@ -112,7 +112,7 @@ impl SocketService<'_> {
     ) -> Option<CallOutcome> {
         let DescriptorRequest { nr, fd, b, c, process, body, .. } = *request;
         let result = match nr {
-            SYMLINK => self.files.symlink(body, &self.events),
+            SYMLINK => self.files.symlink(fd, body, &self.events),
             RENAME => self.files.rename(body, &self.events),
             UNLINKAT if fd as i32 != -100 => -9,
             UNLINKAT if c == 0x200 => {
