@@ -1729,9 +1729,10 @@ mod tests {
         assert_eq!(copy_cstr(&RAM, usize::MAX, &mut out), Err(14));
     }
 
+    use super::super::guest_memory_layout::{RpcDirection, RpcEndpoint};
+
     #[test]
     fn only_allowlisted_syscall_numbers_reach_ipc_or_local_handlers() {
-        use super::super::guest_memory_layout::{RpcDirection, RpcEndpoint};
         use super::super::{
             guest_memory_layout::ComponentKind,
             guest_memory::{ExtendedPageTable, STACK_TOP},
@@ -1748,6 +1749,29 @@ mod tests {
             own: endpoint.peer,
             peer: endpoint.own,
         };
+        // Each case uses the same real request/reply pair. Keep one owner
+        // so the tests cannot race one another for endpoint zero.
+        let cases: &[fn(&GuestRam, &RpcEndpoint<'_>, usize)] = &[
+            check_stat_and_mode,
+            check_path_updates,
+            check_socket_options_and_ioctl,
+            check_vector_reads_and_offsets,
+            check_gathered_writes,
+            check_message_vectors,
+            check_limits_and_identity,
+            check_file_mapping_replies,
+            check_wait_cancellation,
+            check_poll_buffers,
+            check_poll_masks,
+            check_duplicate_flags,
+            check_syscall_numbers,
+        ];
+        for check in cases {
+            check(&MAPPED, &service, dst);
+        }
+    }
+
+    fn check_stat_and_mode(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
         {
             let mut process = SyscallState::new(0);
             let mut regs = [0; 15];
@@ -1755,31 +1779,31 @@ mod tests {
             regs[4] = dst as u64;
             regs[3] = 0x1000;
             regs[7] = dst as u64;
-            assert!(MAPPED.write(dst, &[0]));
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert!(ram.write(dst, &[0]));
+            assert_eq!(process.call(ram, &mut regs), Some(true));
             let mut msg = [0; HEADER];
             assert_eq!(service.receive(&mut msg), ReceiveResult::Message(HEADER));
             assert_eq!((word(&msg, 0), word(&msg, 3)), (Some(NEWFSTATAT), Some(0x1000)));
             let mut reply = [0; 8 + STAT_BYTES];
             reply[56..64].copy_from_slice(&123u64.to_le_bytes());
             assert!(service.send(&reply));
-            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert!(process.ready(ram, &mut regs[0]));
             assert_eq!(regs[0], 0);
             let mut record = [0; 256];
-            assert!(MAPPED.read(dst, &mut record));
+            assert!(ram.read(dst, &mut record));
             assert_eq!(word(&record, 5), Some(123));
             assert_eq!(record[255], 0);
         }
         for nr in [90, 268, 452] {
             let mut process = SyscallState::new(0);
-            assert!(MAPPED.write(dst, b"leaf\0"));
+            assert!(ram.write(dst, b"leaf\0"));
             let mut regs = [0; 15];
             regs[0] = nr;
             regs[5] = if nr == 90 { dst as u64 } else { 37 };
             regs[4] = if nr == 90 { 0o640 } else { dst as u64 };
             regs[3] = 0o640;
             regs[9] = 0x100;
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(process.call(ram, &mut regs), Some(true));
             let mut msg = [0; HEADER + 4];
             assert_eq!(service.receive(&mut msg), ReceiveResult::Message(msg.len()));
             assert_eq!(word(&msg, 0), Some(CHMOD));
@@ -1788,36 +1812,39 @@ mod tests {
             assert_eq!(word(&msg, 3), Some(if nr == 452 { 0x100 } else { 0 }));
             assert_eq!(&msg[HEADER..], b"leaf");
             assert!(service.send(&0i64.to_ne_bytes()));
-            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert!(process.ready(ram, &mut regs[0]));
             assert_eq!(regs[0], 0);
         }
+    }
+
+    fn check_path_updates(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
         // symlink(2) uses two NUL-terminated strings, like rename(2).
         let mut process = SyscallState::new(0);
         let paths = b"target\0/tmp/link\0";
-        assert!(MAPPED.write(dst, paths));
+        assert!(ram.write(dst, paths));
         let mut regs = [0; 15];
         regs[0] = 88;
         regs[5] = dst as u64;
         regs[4] = (dst + 7) as u64;
-        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        assert_eq!(process.call(ram, &mut regs), Some(true));
         let mut msg = [0; HEADER + 17];
         assert_eq!(service.receive(&mut msg), ReceiveResult::Message(msg.len()));
         assert_eq!(word(&msg, 0), Some(SYMLINK));
         assert_eq!(&msg[HEADER..], paths);
         assert!(service.send(&0i64.to_le_bytes()));
-        assert!(process.ready(&MAPPED, &mut regs[0]));
+        assert!(process.ready(ram, &mut regs[0]));
         assert_eq!(regs[0], 0);
         for (nr, now) in [(UTIMENSAT, false), (UTIMENSAT, true), (84, false)] {
             let mut process = SyscallState::new(0);
             let mut regs = [0; 15];
             let path = b"/tmp/copy";
-            assert!(MAPPED.write(dst, b"/tmp/copy\0"));
-            assert!(MAPPED.write(dst + 32, &[7; 32]));
+            assert!(ram.write(dst, b"/tmp/copy\0"));
+            assert!(ram.write(dst + 32, &[7; 32]));
             regs[0] = nr;
             regs[5] = if nr == 84 { dst as u64 } else { -100i64 as u64 };
             regs[4] = dst as u64;
             regs[3] = if now { 0 } else { (dst + 32) as u64 };
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(process.call(ram, &mut regs), Some(true));
             let mut msg = [0; HEADER + 64];
             let start = HEADER + if nr == UTIMENSAT { 32 } else { 0 };
             assert_eq!(service.receive(&mut msg), ReceiveResult::Message(start + path.len()));
@@ -1836,8 +1863,11 @@ mod tests {
                 assert_eq!((word(&msg, 0), word(&msg, 3)), (Some(UNLINKAT), Some(0x200)));
             }
             assert!(service.send(&0u64.to_le_bytes()));
-            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert!(process.ready(ram, &mut regs[0]));
         }
+    }
+
+    fn check_socket_options_and_ioctl(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
         // The service decides which lengths it supports. A misbehaving
         // service still cannot return more than the caller offered.
         for len in [2u32, 4, 8] {
@@ -1846,17 +1876,17 @@ mod tests {
             regs[0] = GETSOCKOPT;
             regs[9] = dst as u64;
             regs[7] = (dst + 8) as u64;
-            assert!(MAPPED.write(dst, &[99; 4]));
-            assert!(MAPPED.write(dst + 8, &len.to_ne_bytes()));
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert!(ram.write(dst, &[99; 4]));
+            assert!(ram.write(dst + 8, &len.to_ne_bytes()));
+            assert_eq!(process.call(ram, &mut regs), Some(true));
             let mut msg = [0; HEADER + 4];
             assert_eq!(service.receive(&mut msg), ReceiveResult::Message(msg.len()));
             assert_eq!(&msg[HEADER..], &len.to_ne_bytes());
             assert!(service.send(&[0; 12]));
-            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert!(process.ready(ram, &mut regs[0]));
             assert_eq!(regs[0] as i64, if len < 4 { -5 } else { 0 });
             let mut value = [0; 4];
-            assert!(MAPPED.read(dst, &mut value));
+            assert!(ram.read(dst, &mut value));
             assert_eq!(value, if len < 4 { [99; 4] } else { [0; 4] });
         }
         // An unknown ioctl must not dereference or expose the third argument.
@@ -1867,46 +1897,49 @@ mod tests {
             regs[4] = command;
             regs[3] = u64::MAX;
             if command != u64::MAX {
-                assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+                assert_eq!(process.call(ram, &mut regs), Some(true));
                 assert_eq!(regs[0] as i64, -14);
                 assert!(process.pending.is_none());
-                assert!(MAPPED.write(dst, &42u32.to_ne_bytes()));
+                assert!(ram.write(dst, &42u32.to_ne_bytes()));
                 regs[0] = IOCTL;
                 regs[3] = dst as u64;
             }
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(process.call(ram, &mut regs), Some(true));
             let mut msg = [0; HEADER];
             assert_eq!(service.receive(&mut msg), ReceiveResult::Message(HEADER));
             assert_eq!(word(&msg, 2), Some(command));
             assert_eq!(word(&msg, 3), Some(if command == u64::MAX { 0 } else { 42 }));
             assert!(service.send(&(-25i64).to_ne_bytes()));
-            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert!(process.ready(ram, &mut regs[0]));
             assert_eq!(regs[0] as i64, -25);
         }
+    }
+
+    fn check_vector_reads_and_offsets(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
         // musl fread supplies a direct buffer followed by its stdio buffer.
         // A short first vector is a valid stream read. A zero-length leading
         // vector must be skipped without dereferencing its address.
         let vector = dst + 64;
-        MAPPED.write(vector, &u64::MAX.to_ne_bytes());
-        MAPPED.write(vector + 8, &0u64.to_ne_bytes());
-        MAPPED.write(vector + 16, &(dst as u64).to_ne_bytes());
-        MAPPED.write(vector + 24, &4u64.to_ne_bytes());
+        ram.write(vector, &u64::MAX.to_ne_bytes());
+        ram.write(vector + 8, &0u64.to_ne_bytes());
+        ram.write(vector + 16, &(dst as u64).to_ne_bytes());
+        ram.write(vector + 24, &4u64.to_ne_bytes());
         let mut process = SyscallState::new(0);
         for (address, expected) in [(dst, 100), (0, 100), (usize::MAX - 15, -14)] {
-            assert!(MAPPED.write(dst, &[0xab; 32]));
+            assert!(ram.write(dst, &[0xab; 32]));
             let clock = crate::tsc_ticks::clock(1).unwrap();
             let result = super::super::shim_local_syscalls::times(address as u64, (clock.0, clock.1 as u32),
-                |out, record| MAPPED.copy_out(out as usize, record));
+                |out, record| ram.copy_out(out as usize, record));
             assert_eq!(result, expected);
             let mut accounting = [0; 32];
-            assert!(MAPPED.read(dst, &mut accounting));
+            assert!(ram.read(dst, &mut accounting));
             assert_eq!(accounting, if address == dst { [0; 32] } else { [0xab; 32] });
         }
         let mut regs = [0; 15];
         regs[0] = READV;
         regs[4] = vector as u64;
         regs[3] = 2;
-        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        assert_eq!(process.call(ram, &mut regs), Some(true));
         let mut call = [0; HEADER];
         assert_eq!(service.receive(&mut call), ReceiveResult::Message(HEADER));
         assert_eq!((word(&call, 0), word(&call, 3)), (Some(READ), Some(4)));
@@ -1914,15 +1947,15 @@ mod tests {
         reply[..8].copy_from_slice(&4u64.to_ne_bytes());
         reply[8..].copy_from_slice(b"test");
         assert!(service.send(&reply));
-        assert!(process.ready(&MAPPED, &mut regs[0]));
+        assert!(process.ready(ram, &mut regs[0]));
         let mut out = [0; 4];
-        MAPPED.read(dst, &mut out);
+        ram.read(dst, &mut out);
         assert_eq!(&out, b"test");
         for (nr, offset, op) in [(295, 69, PREAD), (296, 70, PWRITE), (327, 71, PREAD), (328, 72, PWRITE), (327, u64::MAX, READ), (328, u64::MAX, WRITE)] {
             regs[0] = nr;
             regs[9] = offset;
             let mut process = SyscallState::new(0);
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(process.call(ram, &mut regs), Some(true));
             let mut msg = [0; HEADER + 4];
             let write = matches!(nr, 296 | 328);
             assert_eq!(service.receive(&mut msg), ReceiveResult::Message(HEADER + if write { 4 } else { 0 }));
@@ -1930,55 +1963,73 @@ mod tests {
             assert_eq!(word(&msg, 2), Some(if offset == u64::MAX { 0 } else { offset }));
             if write { assert_eq!(&msg[HEADER..], b"test"); }
             assert!(service.send(if write { &reply[..8] } else { &reply }));
-            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert!(process.ready(ram, &mut regs[0]));
             assert_eq!(regs[0], 4);
         }
         for nr in [295, 296] {
             regs[0] = nr;
             regs[9] = u64::MAX;
             let mut process = SyscallState::new(0);
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(process.call(ram, &mut regs), Some(true));
             assert_eq!(regs[0] as i64, -22);
             assert!(process.pending.is_none());
         }
-        regs[9] = 0;
-        // Passenger uses one iovec per response header before the body.
+    }
+
+    fn response_vectors(ram: &GuestRam, dst: usize) -> usize {
         let many = dst + 512;
         for i in 0..32 {
-            MAPPED.write(many + i * 16, &(dst as u64).to_ne_bytes());
-            MAPPED.write(many + i * 16 + 8, &4u64.to_ne_bytes());
+            ram.write(many + i * 16, &(dst as u64).to_ne_bytes());
+            ram.write(many + i * 16 + 8, &4u64.to_ne_bytes());
         }
+        many
+    }
+
+    fn check_gathered_writes(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
+        let mut process = SyscallState::new(0);
+        let mut regs = [0; 15];
+        let mut call = [0; HEADER];
+        assert!(ram.write(dst, b"test"));
+        // Passenger uses one iovec per response header before the body.
+        let many = response_vectors(ram, dst);
         regs[0] = WRITEV;
         regs[4] = many as u64;
         regs[3] = 32;
-        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        assert_eq!(process.call(ram, &mut regs), Some(true));
         let mut gathered = [0; HEADER + 128];
         assert_eq!(service.receive(&mut gathered), ReceiveResult::Message(gathered.len()));
         assert_eq!(word(&gathered, 3), Some(128));
         assert!(gathered[HEADER..].chunks_exact(4).all(|bytes| bytes == b"test"));
         assert!(service.send(&128u64.to_ne_bytes()));
-        assert!(process.ready(&MAPPED, &mut regs[0]));
+        assert!(process.ready(ram, &mut regs[0]));
 
         let mut regs = [0; 15];
         regs[0] = EPOLL_CREATE;
         regs[5] = 512;
-        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        assert_eq!(process.call(ram, &mut regs), Some(true));
         assert_eq!(service.receive(&mut call), ReceiveResult::Message(HEADER));
         assert_eq!((word(&call, 0), word(&call, 1)), (Some(EPOLL_CREATE1), Some(0)));
         assert!(service.send(&32u64.to_ne_bytes()));
-        assert!(process.ready(&MAPPED, &mut regs[0]));
+        assert!(process.ready(ram, &mut regs[0]));
         assert_eq!(regs[0], 32);
+    }
+
+    fn check_message_vectors(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
+        let mut process = SyscallState::new(0);
+        let vector = dst + 64;
+        assert!(ram.write(dst, b"test"));
+        let many = response_vectors(ram, dst);
         // One sendmsg must preserve the record across all nonempty vectors.
         let header = dst + 256;
-        MAPPED.write(header, &[0; 56]);
-        MAPPED.write(header + 16, &(many as u64).to_ne_bytes());
-        MAPPED.write(header + 24, &32u64.to_ne_bytes());
-        MAPPED.write(many + 8, &0u64.to_ne_bytes());
-        MAPPED.write(many + 16 + 8, &2u64.to_ne_bytes());
+        ram.write(header, &[0; 56]);
+        ram.write(header + 16, &(many as u64).to_ne_bytes());
+        ram.write(header + 24, &32u64.to_ne_bytes());
+        ram.write(many + 8, &0u64.to_ne_bytes());
+        ram.write(many + 16 + 8, &2u64.to_ne_bytes());
         let mut regs = [0; 15];
         regs[0] = SENDMSG;
         regs[4] = header as u64;
-        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        assert_eq!(process.call(ram, &mut regs), Some(true));
         let mut send = [0; HEADER + 122];
         assert_eq!(service.receive(&mut send), ReceiveResult::Message(send.len()));
         assert_eq!(word(&send, 0), Some(SENDMSG));
@@ -1986,27 +2037,27 @@ mod tests {
         assert_eq!(&send[HEADER..HEADER + 2], b"te");
         assert!(send[HEADER + 2..].chunks_exact(4).all(|part| part == b"test"));
         assert!(service.send(&122u64.to_ne_bytes()));
-        assert!(process.ready(&MAPPED, &mut regs[0]));
+        assert!(process.ready(ram, &mut regs[0]));
         assert_eq!(regs[0], 122);
-        MAPPED.write(header + 24, &1025u64.to_ne_bytes());
+        ram.write(header + 24, &1025u64.to_ne_bytes());
         regs[0] = SENDMSG;
-        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        assert_eq!(process.call(ram, &mut regs), Some(true));
         assert_eq!(regs[0] as i64, -90);
         assert_eq!(service.receive(&mut send), ReceiveResult::Empty);
         // A full-size stream write still carries its descriptor exactly once.
-        MAPPED.write(header + 16, &(vector as u64).to_ne_bytes());
+        ram.write(header + 16, &(vector as u64).to_ne_bytes());
         let control = dst + 640;
         let body = dst + 1024;
-        assert!(MAPPED.write(body, &[0x5a; LIMIT]));
-        assert!(MAPPED.write(vector, &(body as u64).to_ne_bytes()));
-        assert!(MAPPED.write(vector + 8, &(LIMIT as u64).to_ne_bytes()));
-        assert!(MAPPED.write(header + 24, &1u64.to_ne_bytes()));
-        assert!(MAPPED.write(header + 32, &(control as u64).to_ne_bytes()));
-        assert!(MAPPED.write(header + 40, &20u64.to_ne_bytes()));
-        assert!(MAPPED.write(control, &20u64.to_ne_bytes()));
-        assert!(MAPPED.write(control + 8, &[1u32, 1, 42].map(u32::to_ne_bytes).concat()));
+        assert!(ram.write(body, &[0x5a; LIMIT]));
+        assert!(ram.write(vector, &(body as u64).to_ne_bytes()));
+        assert!(ram.write(vector + 8, &(LIMIT as u64).to_ne_bytes()));
+        assert!(ram.write(header + 24, &1u64.to_ne_bytes()));
+        assert!(ram.write(header + 32, &(control as u64).to_ne_bytes()));
+        assert!(ram.write(header + 40, &20u64.to_ne_bytes()));
+        assert!(ram.write(control, &20u64.to_ne_bytes()));
+        assert!(ram.write(control + 8, &[1u32, 1, 42].map(u32::to_ne_bytes).concat()));
         regs[0] = SENDMSG;
-        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        assert_eq!(process.call(ram, &mut regs), Some(true));
         let mut batch = [0; HEADER + LIMIT];
         assert_eq!(service.receive(&mut batch), ReceiveResult::Message(batch.len()));
         assert_eq!(word(&batch, 0), Some(SENDMSG));
@@ -2015,18 +2066,22 @@ mod tests {
         assert_eq!(&batch[HEADER..HEADER + LIMIT - 4], &[0x5a; LIMIT - 4]);
         assert_eq!(&batch[HEADER + LIMIT - 4..], &42u32.to_ne_bytes());
         assert!(service.send(&960u64.to_ne_bytes()));
-        assert!(process.ready(&MAPPED, &mut regs[0]));
+        assert!(process.ready(ram, &mut regs[0]));
         assert_eq!(regs[0], 960);
+    }
+
+    fn check_limits_and_identity(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
+        let mut process = SyscallState::new(0);
         // The source and destination can alias. Snapshot the request before
         // sending, and retain the output pointer only in the monitor.
         let limits = [48u8; RLIMIT_BYTES];
-        MAPPED.write(dst, &limits);
+        ram.write(dst, &limits);
         let mut regs = [0; 15];
         regs[0] = PRLIMIT64;
         regs[4] = 7;
         regs[3] = dst as u64;
         regs[9] = dst as u64;
-        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+        assert_eq!(process.call(ram, &mut regs), Some(true));
         let mut request = [0; HEADER + RLIMIT_BYTES];
         assert_eq!(service.receive(&mut request), ReceiveResult::Message(request.len()));
         assert_eq!(word(&request, 3), Some(1));
@@ -2034,21 +2089,21 @@ mod tests {
         let mut reply = [0; 8 + RLIMIT_BYTES];
         reply[8..].fill(13);
         assert!(service.send(&reply));
-        assert!(process.ready(&MAPPED, &mut regs[0]));
+        assert!(process.ready(ram, &mut regs[0]));
         assert_eq!(regs[0], 0);
         let mut old = [0; RLIMIT_BYTES];
-        assert!(MAPPED.read(dst, &mut old));
+        assert!(ram.read(dst, &mut old));
         assert_eq!(old, [13; RLIMIT_BYTES]);
         for nr in [118, 120] {
             use super::super::shim_local_syscalls::{local_call, LocalCall, copy_identity};
             assert_eq!(route(nr), SyscallRoute::Shim);
             assert_eq!(local_call(nr), Some(LocalCall::SavedIdentity));
-            let copy = |p: u64, bytes: &[u8]| MAPPED.user_range(p as usize, bytes.len(), true)
-                && MAPPED.write(p as usize, bytes);
+            let copy = |p: u64, bytes: &[u8]| ram.user_range(p as usize, bytes.len(), true)
+                && ram.write(p as usize, bytes);
             let base = dst as u64;
             assert_eq!(copy_identity([base, base + 4, base + 8], copy), 0);
             let mut ids = [0; 12];
-            assert!(MAPPED.read(dst, &mut ids));
+            assert!(ram.read(dst, &mut ids));
             assert_eq!(ids.as_slice(), super::super::shim_local_syscalls::USER_ID.to_ne_bytes().repeat(3));
             for bad in 0..3 {
                 let mut out = [base; 3];
@@ -2058,6 +2113,10 @@ mod tests {
                 assert_eq!(calls, bad + 1);
             }
         }
+    }
+
+    fn check_file_mapping_replies(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
+        let mut process = SyscallState::new(0);
         for result in [-9i64, 2, 3] {
             let mut regs = [0; 15];
             regs[0] = MAP_TMPFS;
@@ -2065,7 +2124,7 @@ mod tests {
             regs[3] = 1;
             regs[9] = 2;
             regs[7] = 16;
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(process.call(ram, &mut regs), Some(true));
             let mut msg = [0; HEADER];
             assert_eq!(service.receive(&mut msg), ReceiveResult::Message(HEADER));
             assert_eq!(msg.as_slice(), [PREAD, 16, 0, 3].map(u64::to_le_bytes).concat());
@@ -2073,32 +2132,36 @@ mod tests {
             if result >= 0 { reply.extend_from_slice(b"abc"); }
             assert!(service.send(&reply));
             assert!(process.mapping_ready());
-            process.finish_mapping(&MAPPED);
-            assert!(process.ready(&MAPPED, &mut regs[0]));
+            process.finish_mapping(ram);
+            assert!(process.ready(ram, &mut regs[0]));
             if result != 3 {
                 assert_eq!(regs[0] as i64, if result < 0 { result } else { -5 });
                 continue;
             }
             let addr = regs[0] as usize;
-            assert!(MAPPED.user_range(addr, 3, false));
-            assert!(!MAPPED.user_range(addr, 3, true));
+            assert!(ram.user_range(addr, 3, false));
+            assert!(!ram.user_range(addr, 3, true));
             let mut data = [0; 3];
-            assert!(MAPPED.read(addr, &mut data));
+            assert!(ram.read(addr, &mut data));
             assert_eq!(&data, b"abc");
-            MAPPED.change_anonymous(addr, 3, None).unwrap();
+            ram.change_anonymous(addr, 3, None).unwrap();
         }
+    }
+
+    fn check_wait_cancellation(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
+        let mut process = SyscallState::new(0);
         // A zero-descriptor poll probes support or waits only for its deadline.
         for nr in [POLL, PPOLL] {
             let mut regs = [0; 15];
             regs[0] = nr;
             regs[5] = u64::MAX; // ignored even when unmapped
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(process.call(ram, &mut regs), Some(true));
             let mut wire = [0; HEADER];
             assert_eq!(service.receive(&mut wire), ReceiveResult::Message(HEADER));
             assert_eq!(word(&wire, 0), Some(POLL));
             assert_eq!(word(&wire, 3), Some(if nr == PPOLL { u64::MAX } else { now_ms() }));
             assert!(service.send(&0i64.to_le_bytes()));
-            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert!(process.ready(ram, &mut regs[0]));
             assert_eq!(regs[0], 0);
         }
         // Signals cancel each readiness wait through the same endpoint
@@ -2112,16 +2175,20 @@ mod tests {
                 regs[3] = 1;
                 regs[9] = u64::MAX;
             }
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(process.call(ram, &mut regs), Some(true));
             let mut wire = [0; HEADER];
             assert_eq!(service.receive(&mut wire), ReceiveResult::Message(HEADER));
             assert!(!service.call_cancelled());
             process.interrupt_wait();
             assert!(service.call_cancelled());
             assert!(service.send(&(-4i64).to_ne_bytes()));
-            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert!(process.ready(ram, &mut regs[0]));
             assert_eq!(regs[0] as i64, -4);
         }
+    }
+
+    fn check_poll_buffers(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
+        let mut process = SyscallState::new(0);
         // A subprocess may poll all three standard streams in one call.
         for count in [3, LIMIT / POLLFD_BYTES, LIMIT / POLLFD_BYTES + 1] {
             let mut regs = [0; 15];
@@ -2129,8 +2196,8 @@ mod tests {
             regs[5] = dst as u64;
             regs[4] = count as u64;
             let bytes = count * POLLFD_BYTES;
-            assert!(MAPPED.write(dst, &vec![0xaa; bytes]));
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert!(ram.write(dst, &vec![0xaa; bytes]));
+            assert_eq!(process.call(ram, &mut regs), Some(true));
             if bytes > LIMIT {
                 assert_eq!(regs[0] as i64, -22);
                 assert!(process.pending.is_none());
@@ -2143,25 +2210,29 @@ mod tests {
             reply[0] = 1;
             reply[8 + 2 * (count - 1)] = 4;
             assert!(service.send(&reply));
-            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert!(process.ready(ram, &mut regs[0]));
             assert_eq!(regs[0], 1);
             let mut result = vec![0; bytes];
-            assert!(MAPPED.read(dst, &mut result));
+            assert!(ram.read(dst, &mut result));
             for (index, record) in result.chunks_exact(8).enumerate() {
                 assert_eq!(record[..6], [0xaa; 6]);
                 assert_eq!(record[6..], [if index + 1 == count { 4 } else { 0 }, 0]);
             }
         }
+    }
+
+    fn check_poll_masks(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
+        let mut process = SyscallState::new(0);
         let mask_addr = dst + 16;
-        assert!(MAPPED.write(mask_addr, &1u64.to_ne_bytes()));
-        assert!(MAPPED.write(MAPPED.signal_mask_address(1), &2u64.to_ne_bytes()));
+        assert!(ram.write(mask_addr, &1u64.to_ne_bytes()));
+        assert!(ram.write(ram.signal_mask_address(1), &2u64.to_ne_bytes()));
         for (addr, size, errno) in [(mask_addr, 7, 22), (usize::MAX, 8, 14), (mask_addr, 8, 22)] {
             let mut regs = [0; 15];
             regs[0] = PPOLL;
             regs[9] = addr as u64;
             regs[7] = size;
             regs[4] = (LIMIT / POLLFD_BYTES + 1) as u64;
-            assert_eq!(process.call_for_thread(&MAPPED, &mut regs, 2), Some(true));
+            assert_eq!(process.call_for_thread(ram, &mut regs, 2), Some(true));
             assert_eq!(regs[0] as i64, -errno);
             assert!(process.pending.is_none());
         }
@@ -2173,9 +2244,9 @@ mod tests {
             regs[4] = 1;
             regs[9] = mask_addr as u64;
             regs[7] = 8;
-            assert!(MAPPED.write(mask_addr, &1u64.to_ne_bytes()));
-            assert_eq!(process.call_for_thread(&MAPPED, &mut regs, 2), Some(true));
-            assert!(MAPPED.write(mask_addr, &7u64.to_ne_bytes()));
+            assert!(ram.write(mask_addr, &1u64.to_ne_bytes()));
+            assert_eq!(process.call_for_thread(ram, &mut regs, 2), Some(true));
+            assert!(ram.write(mask_addr, &7u64.to_ne_bytes()));
             assert_eq!(process.poll_mask(), Some(1));
             let mut poll = [0; HEADER + POLLFD_BYTES];
             assert_eq!(service.receive(&mut poll), ReceiveResult::Message(poll.len()));
@@ -2187,57 +2258,38 @@ mod tests {
                 assert!(!service.call_cancelled());
                 assert!(service.send(&[0; 10]));
             }
-            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert!(process.ready(ram, &mut regs[0]));
             assert_eq!(regs[0] as i64, if interrupted { -4 } else { 0 });
             assert_eq!(process.poll_mask(), None);
         }
+    }
+
+    fn check_duplicate_flags(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
+        let mut process = SyscallState::new(0);
         for (source, target, flags, errno) in [(3, 3, 0, 22), (3, 2, 1, 22)] {
             let mut regs = [0; 15];
             regs[0] = 292;
             regs[5] = source;
             regs[4] = target;
             regs[3] = flags;
-            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            assert_eq!(process.call(ram, &mut regs), Some(true));
             let mut call = [0; HEADER];
             assert_eq!(service.receive(&mut call), ReceiveResult::Message(HEADER));
             assert_eq!(word(&call, 0), Some(DUP2));
             assert_eq!(word(&call, 3), Some(DUP_DISTINCT | flags));
             assert!(service.send(&(-i64::from(errno)).to_ne_bytes()));
-            assert!(process.ready(&MAPPED, &mut regs[0]));
+            assert!(process.ready(ram, &mut regs[0]));
             assert_eq!(regs[0] as i64, -i64::from(errno));
             assert!(process.pending.is_none());
         }
-        MAPPED.write(dst, &[0; 4]);
+    }
+
+    fn check_syscall_numbers(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
+        assert!(ram.write(dst, &[0; 4]));
         for nr in (0..=1024).chain([0x4000_0000, u64::MAX]) {
             let mut process = SyscallState::new(0);
-            let mut regs = [0; 15];
-            regs[0] = nr;
-            if matches!(nr, 33 | 292) { regs[5] = 3; regs[4] = 2; regs[3] = 0x80000; }
-            if nr == 271 {
-                let mask = 0x85807u64.to_ne_bytes();
-                assert!(MAPPED.write(dst + 16, &mask));
-                assert!(MAPPED.write(MAPPED.signal_mask_address(0), &mask));
-                regs[5] = dst as u64; regs[4] = 1; regs[9] = (dst + 16) as u64; regs[7] = 8;
-            }
-            if nr == 53 {
-                regs[5] = 1; // AF_UNIX
-                regs[4] = 1; // SOCK_STREAM
-                regs[9] = dst as u64;
-            }
-            if nr == 280 { regs[3] = dst as u64; }
-            if nr == 49 {
-                regs[4] = dst as u64;
-                regs[3] = 16;
-            }
-            if nr == 158 {
-                regs[5] = 0x1002;
-                regs[4] = dst as u64;
-            }
-            if nr == 0 {
-                regs[4] = dst as u64;
-                regs[3] = 4;
-            }
-            let alive = process.call(&MAPPED, &mut regs).unwrap();
+            let mut regs = syscall_registers(ram, dst, nr);
+            let alive = process.call(ram, &mut regs).unwrap();
             let mut wire = [0; HEADER + 32];
             let received = service.receive(&mut wire);
             // Use independent x86-64 ABI numbers as the allowlist oracle.
@@ -2269,7 +2321,7 @@ mod tests {
                     if matches!(nr, 232 | 281) {
                         assert_eq!(word(&wire, 2), Some(0));
                         assert!(service.send(&(-22i64).to_ne_bytes()));
-                        assert!(process.ready(&MAPPED, &mut regs[0]));
+                        assert!(process.ready(ram, &mut regs[0]));
                         assert_eq!(regs[0] as i64, -22);
                     }
                     if nr == 53 {
@@ -2279,21 +2331,21 @@ mod tests {
                         reply[8..12].copy_from_slice(&32i32.to_le_bytes());
                         reply[12..].copy_from_slice(&33i32.to_le_bytes());
                         assert!(service.send(&reply));
-                        assert!(process.ready(&MAPPED, &mut regs[0]));
+                        assert!(process.ready(ram, &mut regs[0]));
                         let mut descriptors = [0; 8];
-                        assert!(MAPPED.read(dst, &mut descriptors));
+                        assert!(ram.read(dst, &mut descriptors));
                         assert_eq!(descriptors, reply[8..]);
                     }
                     if nr == 0 {
-                        assert!(!process.ready(&MAPPED, &mut regs[0]));
+                        assert!(!process.ready(ram, &mut regs[0]));
                         let mut reply = [0; 10];
                         reply[..8].copy_from_slice(&2u64.to_le_bytes());
                         reply[8..].copy_from_slice(b"ok");
                         assert!(service.send(&reply));
-                        assert!(process.ready(&MAPPED, &mut regs[0]));
+                        assert!(process.ready(ram, &mut regs[0]));
                         assert_eq!(regs[0], 2);
                         let mut bytes = [0; 4];
-                        MAPPED.read(dst, &mut bytes);
+                        ram.read(dst, &mut bytes);
                         assert_eq!(&bytes, b"ok\0\0");
                     }
                 }
@@ -2318,5 +2370,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn syscall_registers(ram: &GuestRam, dst: usize, nr: u64) -> [u64; 15] {
+        let mut regs = [0; 15];
+        regs[0] = nr;
+        if matches!(nr, 33 | 292) { regs[5] = 3; regs[4] = 2; regs[3] = 0x80000; }
+        if nr == 271 {
+            let mask = 0x85807u64.to_ne_bytes();
+            assert!(ram.write(dst + 16, &mask));
+            assert!(ram.write(ram.signal_mask_address(0), &mask));
+            regs[5] = dst as u64; regs[4] = 1; regs[9] = (dst + 16) as u64; regs[7] = 8;
+        }
+        if nr == 53 {
+            regs[5] = 1; // AF_UNIX
+            regs[4] = 1; // SOCK_STREAM
+            regs[9] = dst as u64;
+        }
+        if nr == 280 { regs[3] = dst as u64; }
+        if nr == 49 {
+            regs[4] = dst as u64;
+            regs[3] = 16;
+        }
+        if nr == 158 {
+            regs[5] = 0x1002;
+            regs[4] = dst as u64;
+        }
+        if nr == 0 {
+            regs[4] = dst as u64;
+            regs[3] = 4;
+        }
+        regs
     }
 }

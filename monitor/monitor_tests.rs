@@ -292,41 +292,41 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         GuestRam::new(),
         GuestRam::with_linux_pages(&HIGH),
     ];
-    let images: [&[u8]; 5] = [
-        include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf")),
-        include_bytes!(concat!(env!("GUEST_DIR"), "/service.elf")),
-        include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
-        include_bytes!(concat!(env!("GUEST_DIR"), "/responder.elf")),
-        crate::TEST_PROGRAM,
+    use guest_memory_layout::ComponentKind;
+    // Each row pairs an image with its grants in RpcDirection::ALL order.
+    let cases: [(ComponentKind, &[u8], [u64; 8]); 5] = [
+        (
+            ComponentKind::Process(ProcessGrants::RESPONSE),
+            include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf")),
+            [0, 0, 1, 3, 0, 0, 0, 0],
+        ),
+        (
+            ComponentKind::Service,
+            include_bytes!(concat!(env!("GUEST_DIR"), "/service.elf")),
+            [1, 3, 3, 1, 3, 1, 1, 3],
+        ),
+        (
+            ComponentKind::NicDriver,
+            include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
+            [3, 1, 0, 0, 0, 0, 0, 0],
+        ),
+        (
+            ComponentKind::Process(ProcessGrants::AUXILIARY_RESPONSE),
+            include_bytes!(concat!(env!("GUEST_DIR"), "/responder.elf")),
+            [0, 0, 0, 0, 1, 3, 0, 0],
+        ),
+        (
+            ComponentKind::Process(ProcessGrants::APPLICATION),
+            crate::TEST_PROGRAM,
+            [0, 0, 0, 0, 0, 0, 0, 0],
+        ),
     ];
-    for (i, role) in [
-        guest_memory_layout::ComponentKind::Process(ProcessGrants::RESPONSE),
-        guest_memory_layout::ComponentKind::Service,
-        guest_memory_layout::ComponentKind::NicDriver,
-        guest_memory_layout::ComponentKind::Process(ProcessGrants::AUXILIARY_RESPONSE),
-        guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, (role, image, permissions)) in cases.into_iter().enumerate() {
         let mut ept = ExtendedPageTable::new();
         assert_eq!(RAM[i].physical(0).unwrap() % PAGE as u64, 0);
         if role == guest_memory_layout::ComponentKind::Service { reserve_service_storage(&RAM[i]); }
-        let dma = ept.init(&RAM[i], role, images[i]).unwrap();
-        for (dir, perms) in guest_memory_layout::RpcDirection::ALL.into_iter().zip([
-            [0, 1, 3, 0, 0],
-            [0, 3, 1, 0, 0],
-            [1, 3, 0, 0, 0],
-            [3, 1, 0, 0, 0],
-            [0, 3, 0, 1, 0],
-            [0, 1, 0, 3, 0],
-            [0, 1, 0, 0, 0],
-            [0, 3, 0, 0, 0],
-        ]) {
-            for page_index in 0..dir.pages() {
-                assert_eq!(ept.permissions(dir.address() + page_index * PAGE), perms[i]);
-            }
-        }
+        let dma = ept.init(&RAM[i], role, image).unwrap();
+        assert_rpc_permissions(&ept, permissions);
         if role == guest_memory_layout::ComponentKind::Service {
             for i in (0..include_bytes!(env!("PYTHON_ZIP")).len()).step_by(PAGE) {
                 assert_eq!(ept.permissions(guest_memory_layout::SERVICE_LIBRARY_BASE + i), 1);
@@ -467,7 +467,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             }
             // Fixed-address images can put their headers below the main
             // text segment. Only ET_DYN receives the loader's high bias.
-            let elf = images[i];
+            let elf = image;
             let bias = if elf[16..18] == 3u16.to_le_bytes() { 4 << 20 } else { 0 };
             let first = elf_headers(elf).find(|h| h[..4] == 1u32.to_le_bytes() && elf_word(h, 8) == 0).unwrap();
             let base = bias + elf_word(first, 16);
@@ -647,34 +647,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert!(!RAM[i].user_range(direction.address(), 1, false));
             }
         }
-        assert_eq!(dma != 0, role == guest_memory_layout::ComponentKind::NicDriver);
-        let (base, bytes) = if role == guest_memory_layout::ComponentKind::Service {
-            if let Some(region) = provisioned_storage(LAUNCH.workload_tmpfs_mib) {
-                assert_eq!(ept.permissions(guest_memory_layout::TEMP_BLOCK_BASE), 0);
-                region
-            } else {
-                (guest_memory_layout::TEMP_BLOCK_BASE, core::mem::size_of::<file_storage::tmpfs_file_storage::TmpfsStorage<{ file_storage::TEMP_BLOCKS }>>())
-            }
-        } else { (DMA, dma) };
-        if role == guest_memory_layout::ComponentKind::Service {
-            // Private temporary blocks can share the NIC ring's guest
-            // address, but must have distinct physical backing.
-            if (base..base + bytes).contains(&DMA) {
-                assert_eq!(ept.permissions(DMA), 3);
-                assert_ne!(RAM[i].physical(DMA).unwrap(), RAM[2].physical(DMA).unwrap());
-            } else {
-                assert_eq!(ept.permissions(DMA), 0);
-            }
-        }
-        for offset in (0..bytes).step_by(PAGE) {
-            assert_eq!(ept.permissions(base + offset), 3);
-            if role == guest_memory_layout::ComponentKind::Service {
-                assert_ne!(RAM[i].physical(base + offset), RAM[2].physical(DMA + offset));
-            } else {
-                assert!(role == guest_memory_layout::ComponentKind::NicDriver);
-            }
-        }
-        assert_eq!(ept.permissions(base + bytes.next_multiple_of(PAGE)), 0);
+        assert_device_storage(&ept, role, dma, &RAM[i], &RAM[2]);
         for j in 0..i {
             assert!(
                 RAM[i]
@@ -685,6 +658,53 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             );
         }
     }
+}
+
+fn assert_rpc_permissions(ept: &ExtendedPageTable, permissions: [u64; 8]) {
+    let directions = guest_memory_layout::RpcDirection::ALL;
+    assert_eq!(directions.len(), permissions.len());
+    for (dir, expected) in directions.into_iter().zip(permissions) {
+        for page_index in 0..dir.pages() {
+            assert_eq!(ept.permissions(dir.address() + page_index * PAGE), expected);
+        }
+    }
+}
+
+fn assert_device_storage(
+    ept: &ExtendedPageTable,
+    role: guest_memory_layout::ComponentKind,
+    dma: usize,
+    ram: &GuestRam,
+    driver: &GuestRam,
+) {
+    assert_eq!(dma != 0, role == guest_memory_layout::ComponentKind::NicDriver);
+    let (base, bytes) = if role == guest_memory_layout::ComponentKind::Service {
+        if let Some(region) = provisioned_storage(LAUNCH.workload_tmpfs_mib) {
+            assert_eq!(ept.permissions(guest_memory_layout::TEMP_BLOCK_BASE), 0);
+            region
+        } else {
+            (guest_memory_layout::TEMP_BLOCK_BASE, core::mem::size_of::<file_storage::tmpfs_file_storage::TmpfsStorage<{ file_storage::TEMP_BLOCKS }>>())
+        }
+    } else { (DMA, dma) };
+    if role == guest_memory_layout::ComponentKind::Service {
+        // Private temporary blocks can share the NIC ring's guest
+        // address, but must have distinct physical backing.
+        if (base..base + bytes).contains(&DMA) {
+            assert_eq!(ept.permissions(DMA), 3);
+            assert_ne!(ram.physical(DMA).unwrap(), driver.physical(DMA).unwrap());
+        } else {
+            assert_eq!(ept.permissions(DMA), 0);
+        }
+    }
+    for offset in (0..bytes).step_by(PAGE) {
+        assert_eq!(ept.permissions(base + offset), 3);
+        if role == guest_memory_layout::ComponentKind::Service {
+            assert_ne!(ram.physical(base + offset), driver.physical(DMA + offset));
+        } else {
+            assert!(role == guest_memory_layout::ComponentKind::NicDriver);
+        }
+    }
+    assert_eq!(ept.permissions(base + bytes.next_multiple_of(PAGE)), 0);
 }
 
 #[test]
