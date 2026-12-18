@@ -328,6 +328,18 @@ const SIGNAL_DRAIN: u64 = 1 << 33;
 const INTERRUPT_REQUEST: u64 = 1 << 31;
 const SENDER_SHIFT: u32 = 34;
 
+fn drain_request(pid: u64, signal: FatalSignal) -> u64 {
+    (pid & i32::MAX as u64) | SIGNAL_DRAIN | ((signal as u64) << SENDER_SHIFT)
+}
+
+// A helper can already hold a queue claim when its sibling starts teardown.
+fn fork_vm_draining(role: ComponentKind) -> bool {
+    role.fork_vm_index().is_some_and(|index| {
+        let request = FORK_VMS[index].signal.load(Ordering::Acquire);
+        request != 0 && request & SIGNAL_REQUEST == 0
+    })
+}
+
 fn process_tree(vm: usize) -> usize {
     match COMPONENTS[vm] {
         ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) => FORK_VMS[index].tree.load(Ordering::Acquire),
@@ -626,7 +638,7 @@ fn deliver_fork_signal(cpu: &mut vmx::VirtualCpu, id: usize, partition: usize) -
                 FatalSignal::Terminated
             };
             let fatal = if request & SIGNAL_DRAIN != 0 {
-                requested
+                FatalSignal::from_drain_code(request >> SENDER_SHIFT)?
             } else if request & SIGNAL_REQUEST == 0 {
                 FatalSignal::Killed
             } else {
@@ -646,7 +658,7 @@ fn deliver_fork_signal(cpu: &mut vmx::VirtualCpu, id: usize, partition: usize) -
                         break 'signal;
                     }
                     TermAction::Terminate => {
-                        let drain = (request & !SIGNAL_REQUEST) | SIGNAL_DRAIN;
+                        let drain = drain_request(request, requested);
                         if FORK_VMS[index].signal
                             .compare_exchange(
                                 request,
@@ -1500,7 +1512,7 @@ fn step(
     };
     // A core can claim a turn just before the manager suspends this slot.
     // Recheck under the same gate that serializes suspension with guest entry.
-    if !VCPU_SCHEDULES[id].admission.runnable() {
+    if !VCPU_SCHEDULES[id].admission.runnable() || fork_vm_draining(role) {
         return Some(());
     }
     if role.uses_linux_shim() {
@@ -1617,6 +1629,7 @@ impl GuestExit {
             });
         if stop_fork_vm
             && (!VCPU_SCHEDULES[id].admission.runnable()
+                || fork_vm_draining(role)
                 || !threads.wait(|group| group.select_live(thread_index, thread_group::ThreadId(cpu.generation))))
         {
             return Some(());
@@ -1825,7 +1838,6 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
 fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, ring3: bool, exclusive: Option<core_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
     let role = COMPONENTS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
-    let threads = thread_group(vm_index(id));
     if DIAGNOSTIC {
         if let Some(fork_vm) = role.fork_vm_index() {
             RAM[1].write(fork_vm_report(fork_vm) + 24, &(1 + reason).to_le_bytes());
@@ -1890,12 +1902,18 @@ fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, rin
                 // Keep the VM pinned if another process still names it as parent.
                 let has_children = (0..guest_memory_layout::FORK_VM_COUNT)
                     .any(|n| fork_vm_parent_vm(n) == Some(vm_index(id)));
-                let reusable = !has_children && threads.wait(|group| {
-                    group.try_retire_signalled_group(ram.rpc_endpoints())
-                });
-                if reusable {
-                    cpu.spin_reply = None;
-                    ram.release_shared();
+                if !has_children {
+                    // The leader drains outstanding RPCs on later turns, just
+                    // as for a fatal signal. Preserve a racing SIGKILL.
+                    let pid = fork_vm_generation(fork_vm)?;
+                    let drain = drain_request(pid.into(), signal);
+                    let _ = FORK_VMS[fork_vm].signal.fetch_update(
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                        |old| (old == 0 || old & SIGNAL_REQUEST != 0).then_some(drain),
+                    );
+                    BELLS.ring(QUEUE_BASES[vm_index(id)]);
+                    return Some(());
                 }
                 stop_fork_vm_vcpus(fork_vm);
                 drop(exclusive);
@@ -1903,7 +1921,7 @@ fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, rin
                     fork_vm,
                     thread_group::ProcessTermination::Signal(signal),
                 )?;
-                cpu.alive = reusable;
+                cpu.alive = false;
                 return Some(());
             }
         }

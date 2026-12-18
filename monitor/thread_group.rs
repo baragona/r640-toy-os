@@ -1120,6 +1120,35 @@ fn exited_children_keep_their_status_without_occupying_the_execution_entry() {
 }
 
 #[test]
+fn faulted_process_waits_for_service_ack_before_reuse() {
+    use super::guest_memory_layout::{RpcDirection, RpcEndpoint, ReceiveResult};
+    static RAM: GuestRam = GuestRam::new();
+    let endpoints = RAM.rpc_endpoints();
+    let mut group = ThreadGroup::with_rpc_endpoints(0, 2, endpoints);
+    group.contexts[1].id = ThreadId(7);
+    group.contexts[1].syscall = group.contexts[0].syscall.for_fork(1);
+    let mut regs = [0; 15];
+    regs[0] = 3; // close
+    assert_eq!(group.contexts[1].syscall.call(&RAM, &mut regs), Some(true));
+    let endpoint = endpoints.socket_endpoint(1).unwrap();
+    let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
+    assert!(matches!(service.receive(&mut [0; 64]), ReceiveResult::Message(_)));
+    for _ in 0..2 {
+        assert!(!group.try_retire_signalled_group(endpoints));
+        assert_eq!(group.live_mask(), 3);
+    }
+    assert!(service.send(&(-4i64).to_le_bytes()));
+    assert!(group.try_retire_signalled_group(endpoints));
+    assert_eq!(group.live_mask(), 0);
+    assert_eq!(endpoint.try_receive(&mut []), ReceiveResult::Empty);
+    for signal in [FatalSignal::Trap, FatalSignal::SegmentationFault, FatalSignal::Arithmetic,
+                   FatalSignal::IllegalInstruction, FatalSignal::Interrupt, FatalSignal::Terminated] {
+        assert_eq!(FatalSignal::from_drain_code(signal as u64).unwrap() as u64, signal as u64);
+    }
+    assert!(FatalSignal::from_drain_code(0).is_none());
+}
+
+#[test]
 fn signalled_multithreaded_process_releases_all_contexts() {
     static ENDPOINTS: super::guest_memory::RpcEndpointTable = super::guest_memory::RpcEndpointTable::new();
     let mut group = ThreadGroup::with_rpc_endpoints(0, 2, &ENDPOINTS);

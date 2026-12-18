@@ -27,6 +27,14 @@ pub enum ProcessTermination {
 #[derive(Clone, Copy)]
 pub enum FatalSignal { Interrupt = 2, IllegalInstruction = 4, Trap = 5, Arithmetic = 8, Killed = 9, SegmentationFault = 11, Terminated = 15 }
 impl FatalSignal {
+    // Once termination is committed the sender is no longer needed. Keep the
+    // fatal signal in its place until the service acknowledges cancellation.
+    pub fn from_drain_code(code: u64) -> Option<Self> {
+        use FatalSignal::*;
+        [Interrupt, IllegalInstruction, Trap, Arithmetic, Killed, SegmentationFault, Terminated]
+            .into_iter().find(|signal| *signal as u64 == code)
+    }
+
     pub fn from_exception(info: u64) -> Option<Self> {
         // VM-exit interruption information includes the event type. INT3
         // is a software exception. Never interpret an interrupt as a trap.
