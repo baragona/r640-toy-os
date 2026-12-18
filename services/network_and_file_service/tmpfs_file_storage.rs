@@ -31,6 +31,32 @@ impl<const N: usize> TmpfsStorage<N> {
     }
 }
 
+// Only consult outstanding replies once a complete run is available.
+// The service owns these ranges and cannot modify them during the scan.
+fn first_free_run(
+    capacity: usize,
+    pages: usize,
+    pending: &[core::ops::Range<usize>],
+    busy: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let mut start = 0;
+    for i in 0..capacity {
+        if i < start { continue; }
+        if busy(i) {
+            start = i + 1;
+        } else if i + 1 - start == pages {
+            // Every candidate starting before the last overlap ends would
+            // include a reserved page. Keep the already checked free suffix.
+            let overlap = pending.iter().filter(|r| r.start <= i && start < r.end && !r.is_empty());
+            match overlap.map(|r| r.end).max() {
+                Some(end) => start = end,
+                None => return Some(start),
+            }
+        }
+    }
+    None
+}
+
 // The service guest is single-threaded. Its fixed block pool lives in private
 // zero-filled RAM, so building the socket service never copies it on the stack.
 pub struct TmpfsBlocks<const N: usize> {
@@ -60,17 +86,9 @@ impl<const N: usize> TmpfsBlocks<N> {
         if let Some(range) = self.pending.get_mut(endpoint_index) { *range = 0..0; }
     }
     fn free_run(&self, pages: usize, pinned: impl Fn(usize) -> bool) -> Option<usize> {
-        let mut count = 0;
-        for i in 0..Self::RESERVED {
-            if self.data.links[i].next.load(Relaxed) != 0
-                || self.pending.iter().any(|r| r.contains(&i)) || pinned(i) {
-                count = 0;
-            } else {
-                count += 1;
-                if count == pages { return Some(i + 1 - pages); }
-            }
-        }
-        None
+        first_free_run(Self::RESERVED, pages, &self.pending, |i| {
+            self.data.links[i].next.load(Relaxed) != 0 || pinned(i)
+        })
     }
     // reserve checks the entire operation against available before taking blocks.
     fn take(&mut self, logical: usize, next: usize) -> usize {
@@ -537,5 +555,28 @@ fn empty_file_creation_and_reuse_start_with_current_mtime() {
         assert_eq!(file.modified, [second, 0]);
         assert_eq!(file.length, 0);
         file.unlink();
+    }
+}
+
+#[test]
+fn pending_replies_preserve_first_fit_across_fragmented_mappings() {
+    const PAGES: usize = 6;
+    let ranges = || (0..=PAGES).flat_map(|start| (start..=PAGES).map(move |end| start..end));
+    for a in ranges() {
+        for b in ranges() {
+            let pending = [a.clone(), b];
+            for mask in 0..1u32 << PAGES {
+                let busy = |page: usize| mask & (1 << page) != 0;
+                for pages in 1..=PAGES + 1 {
+                    let expected = (0..PAGES).find(|&start| {
+                        start + pages <= PAGES && (start..start + pages).all(|i| {
+                            !busy(i) && !pending.iter().any(|r| r.contains(&i))
+                        })
+                    });
+                    assert_eq!(first_free_run(PAGES, pages, &pending, busy), expected,
+                        "pending={pending:?} mask={mask:b} pages={pages}");
+                }
+            }
+        }
     }
 }
