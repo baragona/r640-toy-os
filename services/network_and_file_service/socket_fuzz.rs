@@ -1743,6 +1743,7 @@ fn socket_packets_and_ethernet_frames() {
         preferred_socket_numbers,
         rpc_reply_backpressure,
         shared_file_mappings,
+        epoll_registration_wakes_parked_waiter,
         empty_packet_releases_blocked_writer,
         packet_flags_and_descriptor_passing,
         inherited_directory_handles,
@@ -2621,4 +2622,36 @@ fn remote_stream(grant: usize, connection_index: usize) -> shared_memory_mapping
     let [local, remote] = &shared_memory_mappings::STREAMS[grant];
     use shared_memory_mappings::guest_memory_layout::local_stream::{ConnectionIndex, LocalStream};
     LocalStream::on(remote, local, ConnectionIndex::all()[connection_index])
+}
+
+fn epoll_registration_wakes_parked_waiter(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::*;
+    let ep = u64::try_from(request(service, 0, [EPOLL_CREATE1, 0, 0, 0], &[]).0).unwrap();
+    let fd = u64::try_from(request(service, 0, [EVENTFD2, 1, 0, 0], &[]).0).unwrap();
+    let waiter = RpcEndpoint {
+        outbound: RpcDirection::SocketCall,
+        own: &shared_memory_mappings::SOCKET_CALL[0],
+        peer: &shared_memory_mappings::SOCKET_RETURN[0],
+    };
+    let mut frame = [0; guest_memory_layout::FRAME_CAPACITY];
+    let mut reply = [0; 8 + EPOLL_EVENT_BYTES];
+    // Neither adding nor modifying a watch requires a new write to the counter.
+    for op in [1u64, 3] {
+        let wait = [EPOLL_PWAIT, ep, 1, u64::MAX].map(u64::to_le_bytes).concat();
+        assert!(waiter.send(&wait));
+        poll_rpc_endpoints(service, &mut frame);
+        assert_eq!(waiter.receive(&mut reply), ReceiveResult::Empty);
+        let mut event = [0; EPOLL_EVENT_BYTES];
+        event[..4].copy_from_slice(&((1u32 << 31) | 1).to_le_bytes());
+        event[4..].copy_from_slice(&op.to_le_bytes());
+        assert_eq!(request(service, 1, [EPOLL_CTL, ep, op, fd], &event).0, 0);
+        poll_rpc_endpoints(service, &mut frame);
+        assert_eq!(waiter.receive(&mut reply), ReceiveResult::Message(reply.len()));
+        assert_eq!(reply[..8], 1u64.to_le_bytes());
+        assert_eq!(reply[8..12], 1u32.to_le_bytes());
+        assert_eq!(reply[12..], op.to_le_bytes());
+    }
+    for target in [ep, fd] {
+        assert_eq!(request(service, 0, [CLOSE, target, 0, 0], &[]).0, 0);
+    }
 }

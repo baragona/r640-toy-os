@@ -191,8 +191,14 @@ impl<'a> EventDescriptors<'a> {
     pub fn any_alias(&self, fd: u64) -> bool {
         (8..16).contains(&fd) && self.handles.iter().any(|table| table[fd as usize].is_some())
     }
+    fn table_description(&self, process: usize, fd: u64) -> Option<EventIndex> {
+        self.handles.get(process)?.get(usize::try_from(fd).ok()?)?.map(|h| h.description)
+    }
     fn description(&self, fd: u64) -> Option<EventIndex> {
-        self.handles[self.process].get(usize::try_from(fd).ok()?)?.map(|h| h.description)
+        self.table_description(self.process, fd)
+    }
+    pub fn shares_description(&self, fd: u64, process: usize, other: u64) -> bool {
+        self.description(fd).is_some_and(|id| self.table_description(process, other) == Some(id))
     }
     fn index(&self, fd: u64) -> Option<usize> {
         self.description(fd).map(usize::from)
@@ -2041,4 +2047,20 @@ fn draining_a_closed_pipe_cannot_signal_a_reused_writer_index() {
     assert_eq!(events.read(reader, &mut [0]), 1);
     assert_eq!(events.read(reader, &mut [0]), 0);
     assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
+}
+
+#[test]
+fn epoll_waiters_follow_inherited_descriptions_not_reused_numbers() {
+    let mut events = EventDescriptors::new();
+    let ep = events.create(0) as u64;
+    events.inherit(DescriptorFork::new(0, 1).unwrap()).unwrap();
+    assert!(events.shares_description(ep, 1, ep));
+    events.select_process(1).unwrap();
+    assert_eq!(events.close(ep), 0);
+    events.select_process(0).unwrap();
+    assert_eq!(events.close(ep), 0);
+    events.select_process(1).unwrap();
+    assert_eq!(events.create(0), ep as i64);
+    events.select_process(0).unwrap();
+    assert!(!events.shares_description(ep, 1, ep));
 }

@@ -170,6 +170,21 @@ impl SocketService<'_> {
         Some(CallOutcome::Complete(result))
     }
 
+    // A ready target can be added or rearmed without another I/O event.
+    // The same epoll description can be inherited by a different process.
+    fn notify_epoll_waiters(&mut self, ep: u64) {
+        for (index, pending) in self.waiting.iter().enumerate() {
+            let Some(PendingMessage::Call(header, _)) = pending else { continue };
+            if self.notified[index] || word(header, 0) != Some(EPOLL_PWAIT) { continue; }
+            let Some(fd) = word(header, 1) else { continue };
+            let process = SharedMappings::socket_endpoint(index)
+                .socket_control().file_table.load(core::sync::atomic::Ordering::Acquire);
+            if self.events.shares_description(ep, usize::from(process), fd) {
+                self.notified[index] = true;
+            }
+        }
+    }
+
     pub(super) fn epoll_call(
         &mut self,
         request: &DescriptorRequest,
@@ -232,6 +247,9 @@ impl SocketService<'_> {
             }
             _ => -38,
         };
+        if nr == EPOLL_CTL && result == 0 && matches!(b, 1 | 3) {
+            self.notify_epoll_waiters(fd);
+        }
         Some(CallOutcome::Complete(result))
     }
 }
