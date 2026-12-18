@@ -13,7 +13,11 @@ mod named_pipe;
 mod directory_rename;
 const UNNAMED_FILE_BIT: u64 = 0o20000000;
 const O_TMPFILE: u64 = UNNAMED_FILE_BIT | 0o200000; // Linux also requires O_DIRECTORY.
-const NAMED_PIPES: usize = if crate::shared_memory_mappings::guest_memory_layout::FORK_VM_COUNT == 0 { 0 } else { 2 };
+use tmpfs_file_storage::FifoState;
+use crate::shared_memory_mappings::guest_memory_layout::MAX_FORK_VMS_PER_BANK;
+
+// Reserve payloads for concurrent opens. Closed FIFOs cost only an inode.
+const NAMED_PIPES: usize = if TEMP_FILES == 0 { 0 } else { 2 + MAX_FORK_VMS_PER_BANK };
 struct WritableStorage {
     blocks: FileBacking<tmpfs_file_storage::TmpfsStorage<BACKING_BLOCKS>>,
     databases: FileBacking<[DatabaseFile; 2]>,
@@ -637,9 +641,9 @@ impl OpenFiles {
         for (index, file) in self.temporary.iter_mut().enumerate() {
             if (file.fifo.is_some() || file.len() != 0 && file.name().is_empty()) &&
                 !self.descriptions.iter().flatten().any(|h| h.node == FileNode::Temporary(index)) {
-                if let Some(pipe) = file.fifo {
+                if let Some(FifoState::Open(pipe)) = file.fifo {
                     self.pipes[pipe].clear();
-                    if file.name().is_empty() { file.fifo = None; }
+                    file.fifo = Some(FifoState::Closed);
                 }
                 if file.name().is_empty() { file.clear_contents(&mut self.blocks); }
             }
@@ -666,22 +670,43 @@ impl OpenFiles {
         if mode & 0o170000 != 0o010000 { return -1; }
         if !path.starts_with(b"/tmp/") { return -30; }
         if self.temporary_index(path).is_some() { return -17; }
-        let Some(pipe) = (0..NAMED_PIPES).find(|&pipe|
-            !self.temporary.iter().enumerate().any(|(i, f)| f.fifo == Some(pipe)
-                && (!f.name().is_empty() || self.fifo_peers(i) != [false; 2]))) else { return -28; };
         let fd = self.create_temp(dir, path, 0xc1, mode).unwrap_or(-2);
         if fd < 0 { return fd; }
         self.close(fd as u64);
         let Some(inode) = self.temporary_index(path) else { return -2; };
-        self.temporary[inode].fifo = Some(pipe);
-        self.pipes[pipe] = named_pipe::NamedPipe::new();
+        self.temporary[inode].fifo = Some(FifoState::Closed);
         0
+    }
+
+    // The position on a FIFO records the opposite end's open generation.
+    fn open_fifo(&mut self, inode: usize, flags: u64) -> Result<usize, i64> {
+        let Some(state) = self.temporary[inode].fifo else { return Ok(0); };
+        let access = flags & 3;
+        let peers = self.fifo_peers(inode);
+        if access == 1 && flags & 0x800 != 0 && !peers[0] { return Err(-6); }
+        let pipe = match state {
+            FifoState::Open(pipe) => pipe,
+            FifoState::Closed => {
+                let pipe = (0..NAMED_PIPES).find(|&p|
+                    !self.temporary.iter().any(|f| f.fifo == Some(FifoState::Open(p))))
+                    .ok_or(-23i64)?;
+                self.temporary[inode].fifo = Some(FifoState::Open(pipe));
+                pipe
+            }
+        };
+        let opened = &mut self.pipes[pipe].opened;
+        let other = usize::from(access == 0);
+        let pos = opened[other].wrapping_sub(u64::from(peers[other])) as usize;
+        if access != 1 { opened[0] = opened[0].wrapping_add(1); }
+        if access != 0 { opened[1] = opened[1].wrapping_add(1); }
+        Ok(pos)
     }
 
     fn fifo_handle(&self, fd: u64) -> Option<(OpenDescription, usize, usize)> {
         let h = *self.handle(fd).ok()?;
         let FileNode::Temporary(inode) = h.node else { return None; };
-        Some((h, inode, self.temporary[inode].fifo?))
+        let FifoState::Open(pipe) = self.temporary[inode].fifo? else { return None; };
+        Some((h, inode, pipe))
     }
 
     pub fn is_fifo(&self, fd: u64) -> bool { self.fifo_handle(fd).is_some() }
@@ -774,17 +799,10 @@ impl OpenFiles {
             if let Err(e) = self.temporary[i].create(&mut self.blocks, key, mode) { return Some(e); }
             i
         };
-        let mut pos = 0;
-        if let Some(pipe) = self.temporary[index].fifo {
-            let access = flags & 3;
-            let peers = self.fifo_peers(index);
-            if access == 1 && flags & 0x800 != 0 && !peers[0] { return Some(-6); }
-            let opened = &mut self.pipes[pipe].opened;
-            let other = usize::from(access == 0);
-            pos = opened[other].wrapping_sub(u64::from(peers[other])) as usize;
-            if access != 1 { opened[0] = opened[0].wrapping_add(1); }
-            if access != 0 { opened[1] = opened[1].wrapping_add(1); }
-        }
+        let pos = match self.open_fifo(index, flags) {
+            Ok(pos) => pos,
+            Err(errno) => return Some(errno),
+        };
         self.install(fd, OpenDescription {
             flock: 0,
             description, node: FileNode::Temporary(index), pos, status_flags: OpenDescription::status_flags(flags),

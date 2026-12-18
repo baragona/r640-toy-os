@@ -99,13 +99,19 @@ impl<const N: usize> TmpfsBlocks<N> {
         next
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FifoState {
+    Closed,
+    Open(usize),
+}
+
 pub struct TemporaryFile {
     name: [u8; super::FILE_PATH_BYTES],
     name_len: usize,
     deleted: bool,
     pub mode: u32,
     pub symlink: bool,
-    pub fifo: Option<usize>,
+    pub fifo: Option<FifoState>,
     pub(crate) readers: [super::LockOwners; super::WAL_LOCKS + 3],
     pub(crate) writers: [super::LockOwners; super::WAL_LOCKS + 3],
     head: usize,

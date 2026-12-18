@@ -1118,3 +1118,29 @@ fn queued_and_inherited_file_references_survive_table_replacement() {
     assert!(files.descriptions[i].is_none());
     assert_eq!(files.references[i], 0);
 }
+
+#[test]
+fn fifo_names_outlive_buffers_and_unlinked_handles_keep_their_bytes() {
+    let mut files = OpenFiles::new();
+    let dir = u64::from(AT_FDCWD);
+    for name in [b"/tmp/a", b"/tmp/b", b"/tmp/c", b"/tmp/d"] {
+        assert_eq!(files.make_fifo(dir, name, 0o10600), 0);
+    }
+    let open = |files: &mut OpenFiles, path: &[u8]| {
+        let fd = files.create_temp(dir, path, 2 | 0x800, 0).unwrap();
+        u64::try_from(fd).unwrap()
+    };
+    let a = open(&mut files, b"/tmp/a");
+    assert_eq!(files.write(a, b"a"), Ok(1));
+    assert_eq!(files.unlink(b"/tmp/a"), 0);
+    for name in [b"/tmp/b", b"/tmp/c", b"/tmp/d", b"/tmp/b"] {
+        let fd = open(&mut files, name);
+        assert_eq!(files.read(fd, &mut [0]), Err(-11));
+        assert_eq!(files.write(fd, b"x"), Ok(1));
+        files.close(fd);
+    }
+    let mut byte = [0];
+    assert_eq!(files.read(a, &mut byte), Ok(1));
+    assert_eq!(byte, *b"a");
+    files.close(a);
+}
