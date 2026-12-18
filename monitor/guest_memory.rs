@@ -381,13 +381,33 @@ impl PageTransfer<'_> {
     fn apply(self, backing_pages: &mut [AtomicU8], addr: usize) -> Option<()> {
         if addr % PAGE != 0 { return None; }
         let offset = addr.checked_sub(MEMORY_BANK_BASE)?;
-        let bytes = backing_pages.get_mut(offset..offset.checked_add(PAGE)?)?;
+        let page: &mut [AtomicU8; PAGE] = backing_pages
+            .get_mut(offset..offset.checked_add(PAGE)?)?.try_into().ok()?;
+        // With exclusive access, eight adjacent byte operations compile into
+        // a word copy even on the size-optimized UEFI target. No casts or
+        // additional alignment requirements on the backing allocation.
+        const _: () = assert!(PAGE % 8 == 0);
+        let (words, _) = page.as_chunks_mut::<8>();
         match self {
             Self::Read(out) => {
-                for (dst, src) in out.iter_mut().zip(bytes) { *dst = *src.get_mut(); }
+                let (dst, _) = out.as_chunks_mut::<8>();
+                for i in 0..words.len() {
+                    let [a, b, c, d, e, f, g, h] = &mut words[i];
+                    dst[i] = [
+                        *a.get_mut(), *b.get_mut(), *c.get_mut(), *d.get_mut(),
+                        *e.get_mut(), *f.get_mut(), *g.get_mut(), *h.get_mut(),
+                    ];
+                }
             }
             Self::Write(input) => {
-                for (dst, src) in bytes.iter_mut().zip(input) { *dst.get_mut() = *src; }
+                let (src, _) = input.as_chunks::<8>();
+                for i in 0..words.len() {
+                    let [a, b, c, d, e, f, g, h] = &mut words[i];
+                    [
+                        *a.get_mut(), *b.get_mut(), *c.get_mut(), *d.get_mut(),
+                        *e.get_mut(), *f.get_mut(), *g.get_mut(), *h.get_mut(),
+                    ] = src[i];
+                }
             }
         }
         Some(())
@@ -404,6 +424,9 @@ fn stopped_page_transfer_checks_the_entire_bank_span() {
     }
     assert!(backing_pages.iter().all(|b| b.load(Relaxed) == 0x55));
     PageTransfer::Write(&page).apply(&mut backing_pages, MEMORY_BANK_BASE + PAGE).unwrap();
+    for (i, byte) in backing_pages[PAGE..2 * PAGE].iter().enumerate() {
+        assert_eq!(byte.load(Relaxed), page[i]);
+    }
     let mut copy = [0; PAGE];
     PageTransfer::Read(&mut copy).apply(&mut backing_pages, MEMORY_BANK_BASE + PAGE).unwrap();
     assert_eq!(copy, page);
