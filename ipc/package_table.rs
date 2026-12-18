@@ -24,18 +24,22 @@ impl<'a> PackageDescriptorPool<'a> {
         (0..SOCKET_ENDPOINTS).map(|_| RpcPage::empty()).collect()
     }
 
-    #[allow(clippy::modulo_one)] // A page may hold one or several tables depending on the image.
+    // Tables and descriptions are independently packed, sometimes one per page.
+    fn locate(self, index: usize, per_page: usize) -> Option<(&'a RpcPage, usize)> {
+        let page = self.0.get(index.checked_div(per_page)?)?;
+        Some((page, index % per_page))
+    }
+
     pub fn table(self, process: usize) -> Option<PackageTable<'a>> {
         if process >= PROCESS_TABLES { return None; }
-        let page = self.0.get(process / TABLES_PER_PAGE)?;
-        Some(PackageTable { pool: self, handles: &page.packages.handles[process % TABLES_PER_PAGE] })
+        let (page, offset) = self.locate(process, TABLES_PER_PAGE)?;
+        Some(PackageTable { pool: self, handles: &page.packages.handles[offset] })
     }
 
     fn entry(self, index: usize) -> Option<(&'a AtomicU64, &'a AtomicU16)> {
         if index >= PACKAGE_DESCRIPTIONS { return None; }
-        let shard = &self.0.get(index / DESCRIPTIONS_PER_PAGE)?.packages;
-        let description_index = index % DESCRIPTIONS_PER_PAGE;
-        Some((&shard.descriptions[description_index], &shard.references[description_index]))
+        let (page, offset) = self.locate(index, DESCRIPTIONS_PER_PAGE)?;
+        Some((&page.packages.descriptions[offset], &page.packages.references[offset]))
     }
     /// Called with the single-threaded parent stopped and the child unpublished.
     pub fn inherit(&self, parent: usize, child_table: usize) -> Option<()> {
@@ -201,4 +205,23 @@ fn shared_package_budget_reuses_only_released_descriptions() {
     assert_eq!(first.open(99, false), Some(PACKAGE_FD));
     assert_eq!(first.lookup(PACKAGE_FD), Some((99, 0)));
     assert_eq!(first.lookup(PACKAGE_FD + 1), Some((1, 0)));
+}
+
+#[test]
+fn package_page_lookup_handles_single_and_packed_entries() {
+    let pages = PackageDescriptorPool::test_pages();
+    let pool = PackageDescriptorPool::replies(&pages);
+    for (index, per_page, expected_page, expected_offset) in [
+        (0, 1, 0, 0),
+        (1, 1, 1, 0),
+        (2, 3, 0, 2),
+        (3, 3, 1, 0),
+        (4, 3, 1, 1),
+    ] {
+        let (page, offset) = pool.locate(index, per_page).unwrap();
+        assert!(core::ptr::eq(page, &pages[expected_page]));
+        assert_eq!(offset, expected_offset);
+    }
+    assert!(pool.locate(pages.len(), 1).is_none());
+    assert!(pool.locate(0, 0).is_none());
 }
