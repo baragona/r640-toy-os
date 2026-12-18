@@ -2,15 +2,15 @@
 //! Dispatch syscall exits and publish the resulting process state.
 use super::fork_exec::{fork_child, handle_vfork_exec};
 use super::{
-    AtomicU64, BELLS, COMPONENTS, ComponentKind, DIAGNOSTIC, EXEC_GROUP_THREADS, handoff,
-    EXIT_PAGES, FORK_THREADS, FORK_VMS, FORK_VM_QUEUE_BASE,
+    AtomicU64, BELLS, COMPONENTS, ComponentKind, DIAGNOSTIC, handoff,
+    EXIT_PAGES, FORK_VMS, FORK_VM_QUEUE_BASE,
     ForkState, GuestRam, LAUNCH, LINUX_ID, ORIGINAL_VMS, Ordering, PROFILE, ProcessGrants,
     QUEUE_BASES, RAM, RESTART_REQUESTED, RUN_START, THREADS, VCPU_SCHEDULES,
     VM_SCHEDULES, VmId, affinity, check_tables, core_rendezvous, elapsed_ms,
     fork_vm_generation, fork_vm_report, forwarded_linux_syscalls, guest_memory,
     guest_memory_layout, handle_image_call, initialize_image, process_tree,
     publish_fork_vm_helpers, publish_fork_vm_termination, publish_thread_contexts, report_exit,
-    same_container, serial_progress_log, signal_fork_vm, start_application_processors,
+    reserved_process, same_container, serial_progress_log, signal_fork_vm, start_application_processors,
     stop_fork_vm_vcpus, thread_group, vm_index, vmcs_fields, vmx, wake_finished_futex,
 };
 
@@ -403,7 +403,8 @@ pub(super) fn handle_syscall_exit(
     }
     if !alive && role == ComponentKind::Process(ProcessGrants::FORK_GROUP) {
         if handoff(vm_index(id)).group.has_exec_parent() {
-            EXEC_GROUP_THREADS.wait(|parent| {
+            let VmId(exec) = reserved_process(vm_index(id), ProcessGrants::EXEC_GROUP)?;
+            thread_group(exec).wait(|parent| {
                 ram.rpc_endpoints()
                     .socket_endpoint(3)?
                     .socket_control()
@@ -468,7 +469,8 @@ fn retire_process(group: &mut thread_group::ThreadGroup, id: usize, nr: u64, arg
         && nr == 231
         && group.live_mask() == 1
         && handoff(vm_index(id)).lease.state() == ForkState::Idle
-        && FORK_THREADS.wait(|fork_vm| fork_vm.live_mask() == 0)
+        && reserved_process(vm_index(id), ProcessGrants::FORK_GROUP)
+            .is_some_and(|VmId(fork)| thread_group(fork).wait(|g| g.live_mask() == 0))
     {
         RESTART_REQUESTED.store(true, Ordering::Release);
     }

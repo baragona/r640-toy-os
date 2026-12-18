@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Fork and exec handoffs between reserved process groups.
 use super::{
-    BELLS, COMPONENTS, ComponentKind, EXEC_GROUP_THREADS, handoff,
-    FORK_THREADS, ForkState, LAUNCH, MonitorLock, Ordering, ProcessGrants,
+    BELLS, COMPONENTS, ComponentKind, handoff,
+    ForkState, LAUNCH, MonitorLock, Ordering, ProcessGrants,
     QUEUE_BASES, RAM, VM_SCHEDULES, VmId, exec_arguments, guest_memory, guest_memory_layout,
     initialize_image, reserved_process, same_container, start_application_processors, thread_group,
     vm_index, vmx,
@@ -28,7 +28,7 @@ pub(super) fn fork_child(
         (-11i64) as u64
     } else {
         let _stopped = VM_SCHEDULES[fork].translations.stop(start_application_processors::kick);
-        FORK_THREADS.wait(|fork_group| {
+        thread_group(fork).wait(|fork_group| {
             if fork_group.live_mask() != 0 {
                 return Some((-11i64) as u64);
             }
@@ -193,7 +193,7 @@ fn exec_fork_child(
         cpu.regs.gpr[0] = (-i64::from(errno)) as u64;
     } else {
         let table = group.syscall().endpoint_index();
-        EXEC_GROUP_THREADS.wait(|exec| exec.syscall().select_file_table(table))?;
+        thread_group(exec_vm).wait(|exec| exec.syscall().select_file_table(table))?;
         ram.release_shared();
         group.retire_group();
         ram.rpc_endpoints()
@@ -242,7 +242,7 @@ fn exec_vfork_child(
     } else {
         if is_application_exec {
             // The exec endpoint is distinct from the inherited file table.
-            EXEC_GROUP_THREADS.wait(|exec| {
+            thread_group(exec_vm).wait(|exec| {
                 exec.syscall()
                     .select_file_table(guest_memory_layout::SUBPROCESS_TABLE)
             })?;

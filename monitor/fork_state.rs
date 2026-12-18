@@ -249,3 +249,77 @@ fn independent_handoffs_survive_other_owner_reclamation() {
     assert!(owners[1].group.has_exec_parent());
     assert_eq!(owners[1].exec_pid.load(Ordering::Acquire), 2);
 }
+
+use super::guest_memory_layout::{ComponentKind, ProcessGrants};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservedGroup {
+    Fork(usize),
+    Exec(usize),
+}
+
+/// Dense storage for reserved process VMs only. A service or ordinary process
+/// consumes no thread group here, even when it sits between two reservations.
+pub struct ReservedGroups<const N: usize> {
+    pub forks: usize,
+    pub execs: usize,
+    pub index: [Option<ReservedGroup>; N],
+    pub helpers: usize,
+    pub ranges: [core::ops::Range<usize>; N],
+}
+
+impl<const N: usize> ReservedGroups<N> {
+    pub const fn from_components(components: &[ComponentKind; N]) -> Self {
+        let mut groups = Self {
+            forks: 0,
+            execs: 0,
+            index: [None; N],
+            helpers: 0,
+            ranges: [const { 0..0 }; N],
+        };
+        let mut vm = 0;
+        while vm < N {
+            if let ComponentKind::Process(grant @ (
+                ProcessGrants::FORK_GROUP | ProcessGrants::EXEC_GROUP | ProcessGrants::RESERVED_EXEC
+            )) = components[vm] {
+                let start = groups.helpers;
+                groups.helpers += grant.contexts - 1;
+                groups.ranges[vm] = start..groups.helpers;
+                groups.index[vm] = Some(if matches!(grant, ProcessGrants::FORK_GROUP) {
+                    groups.forks += 1;
+                    ReservedGroup::Fork(groups.forks - 1)
+                } else {
+                    groups.execs += 1;
+                    ReservedGroup::Exec(groups.execs - 1)
+                });
+            }
+            vm += 1;
+        }
+        groups
+    }
+}
+
+#[test]
+fn repeated_process_grants_get_independent_thread_groups() {
+    use ComponentKind::{Process, Service};
+    let groups = ReservedGroups::from_components(&[
+        Service, Process(ProcessGrants::EXEC_GROUP), Process(ProcessGrants::FORK_GROUP),
+        Process(ProcessGrants::APPLICATION), Process(ProcessGrants::FORK_GROUP),
+        Service, Process(ProcessGrants::EXEC_GROUP), Process(ProcessGrants::RESERVED_EXEC),
+    ]);
+    assert_eq!((groups.forks, groups.execs), (2, 3));
+    let mut next = 0;
+    for vm in [1, 2, 4, 6, 7] {
+        assert_eq!(groups.ranges[vm].start, next);
+        next = groups.ranges[vm].end;
+    }
+    assert_eq!(next, groups.helpers);
+    assert_eq!(next, 2 * (ProcessGrants::EXEC_GROUP.contexts + ProcessGrants::FORK_GROUP.contexts - 2));
+    use ReservedGroup::{Exec, Fork};
+    assert_eq!(groups.index, [
+        None, Some(Exec(0)), Some(Fork(0)), None, Some(Fork(1)),
+        None, Some(Exec(1)), Some(Exec(2)),
+    ]);
+    let empty = ReservedGroups::from_components(&[Service]);
+    assert_eq!((empty.forks, empty.execs, empty.helpers), (0, 0, 0));
+}

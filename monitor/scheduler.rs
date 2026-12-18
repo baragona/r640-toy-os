@@ -8,7 +8,7 @@ use super::{
     capabilities::{self, MemoryBankReservation, ContainerId, ContainerMembership, CapabilityRight, CapabilityTable, EndpointIndex, VmId},
     core_rendezvous, exec_arguments,
     exit_dispatch::{self, CPUID_EXIT, PAUSE_EXIT, RDTSC_EXIT, TIMER_EXIT},
-    fork_state::{ForkState, ProcessHandoff},
+    fork_state::{ForkState, ProcessHandoff, ReservedGroup, ReservedGroups},
     forwarded_linux_syscalls::{self, exit_route, SyscallRoute},
     guest_memory::{self, ExtendedPageTable, GuestRam, PageTable},
     guest_memory_layout::{
@@ -151,14 +151,16 @@ static PROCESS_IMAGES: [ProcessImage; guest_memory_layout::ADDITIONAL_PROCESSES]
 static AUXILIARY_THREADS: MonitorLock<thread_group::ThreadGroup> = MonitorLock::new(
     thread_group::ThreadGroup::with_endpoint(guest_memory_layout::AUXILIARY_ENDPOINT, 1),
 );
-static FORK_THREADS: MonitorLock<thread_group::ThreadGroup> = MonitorLock::new(
-    thread_group::ThreadGroup::child_group(ComponentKind::Process(ProcessGrants::FORK_GROUP).application_endpoint_index().unwrap()),
-);
-static EXEC_GROUP_THREADS: MonitorLock<thread_group::ThreadGroup> =
-    MonitorLock::new(thread_group::ThreadGroup::with_endpoint(
+const RESERVED_GROUPS: ReservedGroups<VM_COUNT> = ReservedGroups::from_components(&COMPONENTS);
+static FORK_GROUPS: [MonitorLock<thread_group::ThreadGroup>; RESERVED_GROUPS.forks] =
+    [const { MonitorLock::new(thread_group::ThreadGroup::child_group(
+        ComponentKind::Process(ProcessGrants::FORK_GROUP).application_endpoint_index().unwrap(),
+    )) }; RESERVED_GROUPS.forks];
+static EXEC_GROUPS: [MonitorLock<thread_group::ThreadGroup>; RESERVED_GROUPS.execs] =
+    [const { MonitorLock::new(thread_group::ThreadGroup::with_endpoint(
         guest_memory_layout::exec_thread_endpoint_index(0),
         guest_memory_layout::EXEC_THREADS,
-    ));
+    )) }; RESERVED_GROUPS.execs];
 struct ForkVmState {
     trace_sequence: AtomicU64,
     signal: AtomicU64,
@@ -368,12 +370,16 @@ fn wake_finished_futex(group: &thread_group::ThreadGroup, id: usize) {
 }
 
 fn thread_group(vm: usize) -> &'static MonitorLock<thread_group::ThreadGroup> {
+    if let Some(index) = RESERVED_GROUPS.index[vm] {
+        return match index {
+            ReservedGroup::Fork(i) => &FORK_GROUPS[i],
+            ReservedGroup::Exec(i) => &EXEC_GROUPS[i],
+        };
+    }
     match COMPONENTS[vm] {
         ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) => &process_image(grant.layout_index).threads,
         ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) => &FORK_VMS[index].threads,
         ComponentKind::Process(ProcessGrants::APPLICATION) => &THREADS,
-        ComponentKind::Process(ProcessGrants::EXEC_GROUP) | ComponentKind::Process(ProcessGrants::RESERVED_EXEC) => &EXEC_GROUP_THREADS,
-        ComponentKind::Process(ProcessGrants::FORK_GROUP) => &FORK_THREADS,
         _ => &AUXILIARY_THREADS,
     }
 }
@@ -516,8 +522,8 @@ fn affinity(id: usize) -> usize {
 }
 // Each helper runs under its process's queue claim and detaches before
 // that claim can move to another physical core.
-static EXEC_PTHREADS: [MonitorLock<vmx::VirtualCpu>; guest_memory_layout::EXEC_THREADS - 1] =
-    [const { MonitorLock::new(vmx::VirtualCpu::new()) }; guest_memory_layout::EXEC_THREADS - 1];
+static RESERVED_HELPERS: [MonitorLock<vmx::VirtualCpu>; RESERVED_GROUPS.helpers] =
+    [const { MonitorLock::new(vmx::VirtualCpu::new()) }; RESERVED_GROUPS.helpers];
 const DEDICATED_PEER_HELPERS: usize = if guest_memory_layout::LAUNCH.has_fork_pool() {
     0
 } else {
@@ -610,12 +616,12 @@ fn run_partition(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, pa
     } else if COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessGrants::EXEC_GROUP)
         && guest_memory_layout::EXEC_THREADS > 1
     {
-        Some((&EXEC_GROUP_THREADS, guest_memory_layout::EXEC_THREADS))
+        Some((thread_group(vm_index(id)), guest_memory_layout::EXEC_THREADS))
     } else if COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessGrants::FORK_GROUP)
         && guest_memory_layout::CORE_THREADS > 1
         && handoff(vm_index(id)).group.has_exec_parent()
     {
-        Some((&FORK_THREADS, guest_memory_layout::CORE_THREADS))
+        Some((thread_group(vm_index(id)), guest_memory_layout::CORE_THREADS))
     } else if let Some(index) = COMPONENTS[vm_index(id)].fork_vm_index() {
         Some((
             &FORK_VMS[index].threads,
@@ -668,7 +674,7 @@ fn run_partition(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, pa
             } else {
                 (group.live_mask() & (1 << thread_index) != 0).then_some((
                     thread_index,
-                    &EXEC_PTHREADS[thread_index - 1],
+                    RESERVED_HELPERS.get(RESERVED_GROUPS.ranges[vm_index(id)].clone())?.get(thread_index - 1)?,
                     None,
                     threads,
                 ))
@@ -772,7 +778,7 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
         let status = VM_SCHEDULES[vm].exit_code.load(Ordering::Acquire);
         let clean_exit = result.is_some() && !cpu.alive && status <= u8::MAX.into();
         if guest_memory_layout::EXEC_THREADS > 1 {
-            for helper in &EXEC_PTHREADS {
+            for helper in &RESERVED_HELPERS[RESERVED_GROUPS.ranges[vm].clone()] {
                 helper.wait(|thread| thread.alive = false);
             }
             VCPU_SCHEDULES[id].cursor.store(0, Ordering::Relaxed);
@@ -799,7 +805,7 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
             cpu.generation = 1;
             VM_SCHEDULES[vm].executable.store(usize::MAX, Ordering::Relaxed);
             let endpoint = ComponentKind::Process(ProcessGrants::EXEC_GROUP).application_endpoint_index()?;
-            EXEC_GROUP_THREADS.wait(|g| {
+            thread_group(vm).wait(|g| {
                 *g = thread_group::ThreadGroup::with_rpc_endpoints(
                     endpoint,
                     guest_memory_layout::EXEC_THREADS,
@@ -818,7 +824,7 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
         if owner == ForkState::ExecutingChild {
             let VmId(fork) = reserved_process(vm_index(id), ProcessGrants::FORK_GROUP)?;
             cpu_storage(QUEUE_BASES[fork])?.wait(|_| {
-                FORK_THREADS.wait(|fork_vm| fork_vm.retire_group());
+                thread_group(fork).wait(|fork_vm| fork_vm.retire_group());
                 handoff(vm_index(id)).group.retire();
                 RAM[fork]
                     .rpc_endpoints()
@@ -838,7 +844,7 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
         } else if owner != ForkState::ExecutingManagedProcess {
             let parent = match owner {
                 ForkState::Vforking(LINUX_ID) => &THREADS,
-                ForkState::Vforking(parent) if COMPONENTS[vm_index(parent)] == ComponentKind::Process(ProcessGrants::FORK_GROUP) => &FORK_THREADS,
+                ForkState::Vforking(parent) if COMPONENTS[vm_index(parent)] == ComponentKind::Process(ProcessGrants::FORK_GROUP) => thread_group(vm_index(parent)),
                 _ => return None,
             };
             parent.wait(|g| g.finish_exec(child_status))?;
