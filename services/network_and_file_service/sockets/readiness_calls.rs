@@ -218,23 +218,23 @@ impl SocketService<'_> {
             EPOLL_PWAIT => {
                 let accept_ready = self.pending_accept().is_some();
                 let count = (b as usize).min(LIMIT / EPOLL_EVENT_BYTES);
-                let n = self.events.wait(
+                let n = self.events.wait_at_head(
                     fd,
                     &mut self.reply[8..8 + count * EPOLL_EVENT_BYTES],
                     |target| {
                         if console_output(target) {
-                            return 4;
+                            return (4, 0);
                         } // EPOLLOUT
                         if target == listener_fd && owns_listener {
                             return if self.listener == ListenerState::Dialing {
-                                self.streams[DIAL_STREAM_INDEX].readiness()
+                                self.streams[DIAL_STREAM_INDEX].readiness_at_head()
                             } else {
-                                u32::from(accept_ready)
+                                (u32::from(accept_ready), 0)
                             };
                         }
                         self.descriptors[process]
                             .stream(&self.streams, target)
-                            .map_or(0, SocketStream::readiness)
+                            .map_or((0, 0), SocketStream::readiness_at_head)
                     },
                 );
                 if n == 0 && !self.deadline_reached(c) {

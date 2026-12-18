@@ -165,7 +165,14 @@ impl RingReader<'_> {
     }
 
     pub fn available(&self) -> Result<usize, InvalidCursor> {
-        self.pending(self.cursor.load(Relaxed))
+        self.available_at_head().map(|(bytes, _)| bytes)
+    }
+
+    // Readiness and the publication that triggered it must come from one load.
+    pub(crate) fn available_at_head(&self) -> Result<(usize, u32), InvalidCursor> {
+        let cursor = self.cursor.load(Relaxed);
+        let head = RingEvent(self.head).observe();
+        Ok((distance(head, cursor, self.bytes.len())?, head))
     }
 
     pub fn read(&self, dst: &mut [u8], peek: bool) -> Result<usize, InvalidCursor> {

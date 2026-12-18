@@ -1181,6 +1181,16 @@ fn granted_stream_edges(
         assert_eq!(request(service, 0, poll, &[]).0, 0);
         assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]), (1, b"y".to_vec()));
     }
+    // A fresh publication must wake an edge-triggered reader even when
+    // its previous read left one byte queued.
+    assert_eq!(peer.write(b"xy"), Ok(2));
+    assert_eq!(request(service, 0, poll, &[]), (1, interest.to_vec()));
+    assert_eq!(request(service, 0, [READ, fd, 0, 1], &[]), (1, b"x".to_vec()));
+    assert_eq!(request(service, 0, poll, &[]).0, 0);
+    assert_eq!(peer.write(b"z"), Ok(1));
+    assert_eq!(request(service, 0, poll, &[]), (1, interest.to_vec()));
+    assert_eq!(request(service, 0, poll, &[]).0, 0);
+    assert_eq!(request(service, 0, [READ, fd, 0, 2], &[]), (2, b"yz".to_vec()));
     assert_eq!(request(service, 0, [CLOSE, ep, 0, 0], &[]).0, 0);
 }
 

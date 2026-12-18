@@ -234,20 +234,22 @@ impl<'a> LocalStream<'a> {
 
     /// Linux poll/epoll event bits for a connected stream. A peer's
     /// half-close wakes readers even after the final bytes have been drained.
-    pub fn readiness(&self) -> u32 {
+    pub fn readiness(&self) -> u32 { self.readiness_at_head().0 }
+
+    pub(super) fn readiness_at_head(&self) -> (u32, u32) {
         const IN: u32 = 1;
         const OUT: u32 = 4;
         const ERR: u32 = 8;
         const HUP: u32 = 16;
         const RDHUP: u32 = 0x2000;
-        if self.revoked() { return IN | ERR | HUP | RDHUP; }
+        if self.revoked() { return (IN | ERR | HUP | RDHUP, 0); }
         let peer = self.peer_flags();
         let eof = peer & WRITE_CLOSED != 0;
         let read_closed = self.local_state.load(Relaxed) & READ_CLOSED != 0;
         let write_closed = self.local_state.load(Relaxed) & WRITE_CLOSED != 0;
         let broken = peer & READ_CLOSED != 0;
-        let Ok(available) = self.data.incoming().available() else { return ERR; };
-        let Ok(room) = self.data.outgoing().room() else { return ERR; };
+        let Ok((available, head)) = self.data.incoming().available_at_head() else { return (ERR, 0); };
+        let Ok(room) = self.data.outgoing().room() else { return (ERR, 0); };
         let mut events = 0;
         if available != 0 || eof || read_closed { events |= IN; }
         if eof { events |= RDHUP; }
@@ -256,7 +258,7 @@ impl<'a> LocalStream<'a> {
         // as well makes clients discard a valid response before reading it.
         if broken && !write_closed && peer & RELEASED == 0 { events |= ERR; }
         if (eof || read_closed) && (write_closed || broken) { events |= HUP; }
-        events
+        (events, head)
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<usize, StreamError> {

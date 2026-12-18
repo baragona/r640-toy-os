@@ -51,6 +51,7 @@ struct PollWatch {
     object: Option<EventIndex>,
     mask: u32,
     delivered: u32,
+    read_head: u32,
     data: [u8; 8],
 }
 impl PollWatch {
@@ -71,7 +72,7 @@ struct WatchTable {
 
 impl WatchTable {
     const EMPTY: Self = Self {
-        entries: [PollWatch { owner: 0, fd: 0, object: None, mask: 0, delivered: 0, data: [0; 8] }; WATCH_CAPACITY],
+        entries: [PollWatch { owner: 0, fd: 0, object: None, mask: 0, delivered: 0, read_head: 0, data: [0; 8] }; WATCH_CAPACITY],
         len: 0,
     };
 
@@ -862,7 +863,7 @@ impl<'a> EventDescriptors<'a> {
             return -22;
         }
         let watch = PollWatch {
-            owner, fd, object, mask, delivered: 0,
+            owner, fd, object, mask, delivered: 0, read_head: 0,
             data: bytes[4..].try_into().unwrap(),
         };
         if let Some(i) = old {
@@ -900,19 +901,26 @@ impl<'a> EventDescriptors<'a> {
             }
         }
     }
+    #[cfg(test)]
     pub fn wait(&mut self, ep: u64, out: &mut [u8], socket: impl Fn(u64) -> u32) -> i64 {
+        self.wait_at_head(ep, out, |fd| (socket(fd), 0))
+    }
+    pub fn wait_at_head(&mut self, ep: u64, out: &mut [u8], socket: impl Fn(u64) -> (u32, u32)) -> i64 {
         let Some(owner) = self.epoll_description(ep) else { return -9; };
         let range = self.watches.range(owner);
         let mut dest = out.chunks_exact_mut(12);
         let mut n = 0;
         for index in range.clone() {
             let mut watch = self.watches.entries[index];
-            let state = match watch.target() {
-                WatchTarget::Event(index) => self.object_readiness(index).unwrap_or(0),
+            let (state, head) = match watch.target() {
+                WatchTarget::Event(index) => (self.object_readiness(index).unwrap_or(0), 0),
                 WatchTarget::Socket(fd) => socket(fd),
             };
             let ready = state & (watch.mask | 8 | 16);
             watch.delivered &= ready;
+            // A new publication is a read edge even if the previous bytes
+            // remain readable. Each watcher consumes the edge independently.
+            if watch.read_head != head { watch.delivered &= !1; }
             // An edge determines when to notify. The event reports every
             // requested bit that is ready at delivery, including older ones.
             if ready != 0 && (watch.mask & EDGE == 0 || ready != watch.delivered) {
@@ -927,6 +935,7 @@ impl<'a> EventDescriptors<'a> {
                 entry[4..].copy_from_slice(&watch.data);
                 n += 1;
             }
+            self.watches.entries[index].read_head = head;
             self.watches.entries[index].delivered = watch.delivered;
         }
         n
