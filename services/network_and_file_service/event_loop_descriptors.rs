@@ -1897,3 +1897,67 @@ fn last_two_descriptions_keep_their_identity_through_epoll_and_close() {
     assert_eq!(events.wait(ep, &mut event, |_| 0), 0);
     assert!(events.objects[0].is_some());
 }
+
+#[test]
+fn repeated_fork_exec_and_exit_release_unread_rights_and_event_objects() {
+    use crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool;
+    let pages = PackageDescriptorPool::test_pages();
+    let pool = PackageDescriptorPool::replies(&pages);
+    let packages = pool.table(1).unwrap();
+    let mut files = crate::open_files::OpenFiles::new();
+    let mut events = EventDescriptors::new();
+    let parent = events.counter(0, 0);
+    assert!(parent >= 0);
+    let mut watch = [0; 12];
+    watch[0] = 1;
+
+    // Reuse one process table for more lifetimes than there are descriptions.
+    for round in 0..=OBJECTS {
+        events.inherit(DescriptorFork::new(0, 1).unwrap()).unwrap();
+        events.select_process(1).unwrap();
+        let ep = events.create(CLOEXEC);
+        assert!(ep >= 0);
+        let [tx, rx] = events.socket_pair(5 | CLOEXEC).unwrap();
+        assert_eq!(events.ctl(ep as u64, 1, rx as u64, &watch, false), 0);
+        // The unread packet holds the last reference to its sender after close.
+        assert_eq!(events.send_rights(&mut files, packages, tx as u64, b"x", 1, &tx.to_le_bytes()), 1);
+        assert_eq!(events.close(tx as u64), 0);
+        if round % 2 == 0 {
+            events.close_on_exec(1).unwrap();
+            assert!(events.entry(parent as u64).is_some());
+        }
+        events.close_all(1).unwrap();
+        events.discard_rights(&mut files, packages);
+        events.select_process(0).unwrap();
+        assert_eq!(events.entry(parent as u64).unwrap().references, 1);
+        assert_eq!(events.objects.iter().flatten().count(), 1);
+    }
+    assert_eq!(events.close(parent as u64), 0);
+    assert!(events.objects.iter().all(Option::is_none));
+}
+
+#[test]
+fn process_exit_returns_event_capacity_after_exhaustion() {
+    let mut events = EventDescriptors::new();
+    let per_process = (FD_LIMIT - BASE) as usize;
+    let capacity = OBJECTS.min(per_process * PROCESS_TABLES);
+    for index in 0..capacity {
+        events.select_process(index / per_process).unwrap();
+        assert!(events.counter(0, 0) >= 0);
+    }
+    // A full local table takes precedence over global exhaustion. Probe
+    // from a table with room whenever the configuration permits it.
+    let target = (capacity / per_process).min(PROCESS_TABLES - 1);
+    events.select_process(target).unwrap();
+    let full = capacity == per_process * PROCESS_TABLES;
+    assert_eq!(events.create(0), if full { -24 } else { -23 });
+    events.close_all(0).unwrap();
+    if full {
+        events.select_process(0).unwrap();
+    }
+    assert!(events.create(0) >= 0);
+    for process in 0..PROCESS_TABLES {
+        events.close_all(process).unwrap();
+    }
+    assert!(events.objects.iter().all(Option::is_none));
+}
