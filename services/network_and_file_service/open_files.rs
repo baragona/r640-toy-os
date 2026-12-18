@@ -201,6 +201,9 @@ const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::shared_memory_mappin
 const HIGH_HANDLES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 32 } else if LAUNCH.container_tmpfs_path.is_some() { MOUNTED_FILES } else { 0 };
 pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::descriptor_layout::SOCKET_END..crate::descriptor_layout::SOCKET_END + HIGH_HANDLES as u64;
 const HANDLE_COUNT: usize = OPEN_FILES + HIGH_HANDLES + FILE_FD as usize; // Low slots are explicit dup targets.
+// Allow a process to lock each open file. Small tables still need room
+// for multiple disjoint byte ranges on the same file.
+const LOCK_RANGES: usize = if HANDLE_COUNT > 128 { HANDLE_COUNT } else { 128 };
 // The mounted service shares one pool across processes. More inodes do not
 // require more simultaneous open descriptions.
 const DESCRIPTIONS: usize = if LAUNCH.container_tmpfs_path.is_some() {
@@ -243,7 +246,7 @@ pub struct OpenFiles {
     directories: [WorkingDirectory; PROCESS_TABLES],
     databases: FileBacking<[DatabaseFile; 2]>,
     db_lengths: [Option<usize>; 2],
-    locks: record_locks::RecordLocks,
+    locks: record_locks::RecordLocks<LOCK_RANGES>,
 }
 #[cfg(not(test))]
 fn random_word() -> Option<[u8; 8]> {

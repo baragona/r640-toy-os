@@ -26,10 +26,10 @@ impl RecordLock {
 }
 
 // Shared storage budget across inodes. Exhaustion returns ENOLCK before any edit.
-pub(super) struct RecordLocks([Option<RecordLock>; 128]);
+pub(super) struct RecordLocks<const N: usize>([Option<RecordLock>; N]);
 
-impl RecordLocks {
-    pub(super) const EMPTY: Self = Self([None; 128]);
+impl<const N: usize> RecordLocks<N> {
+    pub(super) const EMPTY: Self = Self([None; N]);
 
     pub(super) fn release(&mut self, owner: usize, inode: Option<u64>) {
         for entry in &mut self.0 {
@@ -101,11 +101,27 @@ mod tests {
     }
 
     #[test]
+    fn whole_file_locks_scale_with_the_handle_budget() {
+        const HANDLES: usize = 192;
+        let mut locks = RecordLocks::<HANDLES>::EMPTY;
+        let mut exclusive = [0; 32];
+        exclusive[..2].copy_from_slice(&1i16.to_ne_bytes());
+        for inode in 1..=HANDLES as u64 {
+            assert_eq!(locks.apply(inode, 0, false, &mut exclusive), 0);
+        }
+        assert_eq!(locks.apply(1, 1, false, &mut exclusive), -11);
+        assert_eq!(locks.apply(0, 1, false, &mut exclusive), -37);
+        locks.release(0, Some(1));
+        assert_eq!(locks.apply(1, 1, false, &mut exclusive), 0);
+        assert_eq!(locks.apply(2, 1, false, &mut exclusive), -11);
+    }
+
+    #[test]
     fn middle_unlock_splits_and_relocking_coalesces() {
-        let mut locks = RecordLocks::EMPTY;
+        let mut locks = RecordLocks::<128>::EMPTY;
         assert_eq!(locks.replace(range(1, 5, 70), false), 0);
         assert_eq!(locks.replace(range(1, 8, 16), true), 0);
-        let spans = |locks: &RecordLocks| locks.0.iter().flatten()
+        let spans = |locks: &RecordLocks<128>| locks.0.iter().flatten()
             .map(|r| (r.start, r.end)).collect::<Vec<_>>();
         assert_eq!(spans(&locks), [(5, 8), (16, 70)]);
         assert_eq!(locks.replace(range(1, 8, 16), false), 0);
@@ -114,7 +130,7 @@ mod tests {
 
     #[test]
     fn exhausted_table_preserves_the_original_lock_on_split() {
-        let mut locks = RecordLocks::EMPTY;
+        let mut locks = RecordLocks::<128>::EMPTY;
         for i in 0..locks.0.len() {
             locks.0[i] = Some(range(i, 5, 70));
         }
