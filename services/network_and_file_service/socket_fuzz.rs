@@ -1685,6 +1685,18 @@ fn socket_packets_and_ethernet_frames() {
         addr[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
         assert_eq!(request(&mut service, 0, [BIND, request_handler, 0, 16], &addr).0, 0);
         assert_eq!(request(&mut service, 0, [LISTEN, request_handler, 1, 0], &[]).0, 0);
+        // A redirected file can occupy the preferred outbound number.
+        let null = request(&mut service, 0, [OPENAT, (-100i64) as u64, 0, 2], b"/dev/null").0;
+        assert!(null >= 0);
+        assert_eq!(request(&mut service, 0, [DUP2, null as u64, 6, 0], &[]).0, 6);
+        let flags = request(&mut service, 0, [FCNTL, null as u64, 3, 0], &[]).0;
+        assert!(flags >= 0);
+        let alternate = request(&mut service, 0, open, &[]).0;
+        assert!(alternate >= 0 && alternate != 6, "alternate socket: {alternate}");
+        assert_eq!(request(&mut service, 0, [FCNTL, 6, 3, 0], &[]).0, flags);
+        for fd in [alternate as u64, 6, null as u64] {
+            assert_eq!(request(&mut service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        }
         let outbound = u64::try_from(request(&mut service, 0, open, &[]).0).unwrap();
         let local = u64::try_from(request(&mut service, 0, open, &[]).0).unwrap();
         assert_ne!(local, outbound);

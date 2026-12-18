@@ -2075,8 +2075,11 @@ impl<'a> SocketService<'a> {
             }
             SOCKET if matches!(self.listener, ListenerState::Listening | ListenerState::Dialing)
                 || (crate::ethernet_ipv4_udp::LOOPBACK_CLIENT && self.listener == ListenerState::Created) => {
-                let stream_index = if self.listener == ListenerState::Listening && self.streams[DIAL_STREAM_INDEX].client.is_none() {
-                    self.stream_number_free(DIAL_STREAM_INDEX).then_some(DIAL_STREAM_INDEX)
+                let stream_index = if self.listener == ListenerState::Listening
+                    && self.streams[DIAL_STREAM_INDEX].client.is_none()
+                    && self.stream_number_free(DIAL_STREAM_INDEX)
+                {
+                    Some(DIAL_STREAM_INDEX)
                 } else if crate::event_loop_descriptors::PRIVATE_INET || crate::ethernet_ipv4_udp::LOOPBACK_CLIENT
                     || crate::ethernet_ipv4_udp::UPSTREAM_STREAM_PEER.is_some() {
                     self.spare_dial()
