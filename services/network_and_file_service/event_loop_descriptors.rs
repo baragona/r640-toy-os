@@ -1107,6 +1107,35 @@ fn unix_half_close_delivers_queued_data_then_eof_without_closing_reverse_path() 
 }
 
 #[test]
+fn accept_retries_pending_connection_after_descriptor_exhaustion() {
+    let mut events = EventDescriptors::new();
+    let path = b"/tmp/waiting";
+    let listener = events.unix_socket(0) as u64;
+    assert_eq!(events.unix_bind(listener, path, 0o600), 0);
+    assert_eq!(events.local_listen(listener, 1), 0);
+    let [reader, _] = events.pipe(0).unwrap();
+    for fd in BASE..FD_LIMIT {
+        if events.index(fd).is_none() {
+            assert_eq!(events.duplicate_at(reader as u64, fd, false), fd as i64);
+        }
+    }
+    events.select_process(1).unwrap();
+    let client = events.unix_socket(0) as u64;
+    assert_eq!(events.unix_connect(client, path), 0);
+    assert_eq!(events.write(client, b"x"), 1);
+    events.select_process(0).unwrap();
+    assert_eq!(events.local_accept(listener, 0), -24);
+    let last = FD_LIMIT - 1;
+    assert_eq!(events.close(last), 0);
+    assert_eq!(events.local_accept(listener, CLOEXEC), last as i64);
+    assert_eq!(events.descriptor_flag(last), Some(true));
+    let mut byte = [0];
+    assert_eq!(events.read(last, &mut byte), 1);
+    assert_eq!(byte, *b"x");
+    assert_eq!(events.local_accept(listener, 0), -11);
+}
+
+#[test]
 fn pathname_connection_moves_accepted_descriptor_to_server() {
     let mut events = EventDescriptors::new();
     let path = b"/tmp/service";
