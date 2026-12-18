@@ -15,5 +15,5 @@ uefi-raw = "=0.13.0"
 name = "toy"
 path = "main.rs"
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+[lints]
+workspace = true

@@ -107,6 +107,8 @@ static MAP: MemoryMap = MemoryMap {
 
 /// # Safety
 /// Firmware must supply the current image handle and live UEFI system and service tables.
+// SAFETY: The UEFI loader and monitor_entry.S each have a unique entry symbol with a fixed ABI.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable) -> Status {
     // SAFETY: UEFI supplies a live, aligned system table and boot services
@@ -199,6 +201,8 @@ struct FirmwareBoot<'a> {
     services: &'a uefi_raw::table::boot::BootServices,
     runtime: &'a uefi_raw::table::runtime::RuntimeServices,
 }
+// SAFETY: Only efi_main constructs this token and exit consumes it before firmware mappings change.
+#[allow(unsafe_code)]
 impl FirmwareBoot<'_> {
     fn image(&self) -> Result<(u64, u64), Status> {
         let mut ptr = null_mut();
@@ -281,6 +285,8 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     cpu_tables_and_registers::halt(&())
 }
 
+// SAFETY: The UEFI loader and monitor_entry.S each have a unique entry symbol with a fixed ABI.
+#[allow(unsafe_code)]
 #[no_mangle]
 extern "win64" fn monitor_main() -> ! {
     cpu_tables_and_registers::initialize_idt();

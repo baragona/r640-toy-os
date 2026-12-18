@@ -222,7 +222,9 @@ pub(super) const APPLICATION_END: usize = match LAUNCH.application_memory_mib {
     Some(value) if value.is_empty() => 128 << 20,
     Some(value) => {
         let Ok(mib) = usize::from_str_radix(value, 10) else { panic!("invalid PRIMARY_MEMORY_MIB") };
-        assert!(mib >= 128 && mib <= LINUX_END >> 20 && mib % 2 == 0);
+        assert!(mib >= 128, "PRIMARY_MEMORY_MIB must be at least 128");
+        assert!(mib <= LINUX_END >> 20, "PRIMARY_MEMORY_MIB exceeds the memory bank");
+        assert!(mib % 2 == 0, "PRIMARY_MEMORY_MIB must cover whole 2 MiB regions");
         mib << 20
     }
 };

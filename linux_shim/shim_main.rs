@@ -3,6 +3,8 @@
 // user-access helpers and monitor copy requests; built by build_shim.sh.
 #![no_std]
 #[panic_handler]
+// SAFETY: UD2 terminates this guest.
+#[allow(unsafe_code)]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     // SAFETY: UD2 retires the current guest without touching memory.
     unsafe { core::arch::asm!("ud2", options(noreturn, nostack)) }
@@ -10,31 +12,40 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 use toy_abi::launch_packet_limits;
 use toy_linux_abi::shim_local_syscalls;
 use shim_local_syscalls::futex_queue;
-core::arch::global_asm!(
-    include_str!("shim_entry.S"),
-    stack_start = const launch_packet_limits::STACK_COPY_START,
-    stack_end = const launch_packet_limits::INITIAL_STACK_END,
-    hints = const shim_local_syscalls::FUTEX_HINTS,
-    word_shift = const futex_queue::WORD_SHIFT,
-    page_delta = const futex_queue::PAGE_SHIFT - futex_queue::WORD_SHIFT,
-    bucket_mask = const futex_queue::BUCKETS - 1,
-    load_base = const shim_local_syscalls::SHIM_ENTRY,
-    signal_actions = const shim_local_syscalls::SIGNAL_ACTIONS,
-    user_sp = const launch_packet_limits::INITIAL_SP,
-    first_table = const guest_page_tables::FIRST_USER_TABLE,
-    options(att_syntax)
-);
+// SAFETY: The entry stub uses the same stack, page table and thread offsets as Rust.
+#[allow(unsafe_code)]
+mod entry_assembly {
+    use super::{futex_queue, guest_page_tables, launch_packet_limits, shim_local_syscalls};
+    core::arch::global_asm!(
+        include_str!("shim_entry.S"),
+        stack_start = const launch_packet_limits::STACK_COPY_START,
+        stack_end = const launch_packet_limits::INITIAL_STACK_END,
+        hints = const shim_local_syscalls::FUTEX_HINTS,
+        word_shift = const futex_queue::WORD_SHIFT,
+        page_delta = const futex_queue::PAGE_SHIFT - futex_queue::WORD_SHIFT,
+        bucket_mask = const futex_queue::BUCKETS - 1,
+        load_base = const shim_local_syscalls::SHIM_ENTRY,
+        signal_actions = const shim_local_syscalls::SIGNAL_ACTIONS,
+        user_sp = const launch_packet_limits::INITIAL_SP,
+        first_table = const guest_page_tables::FIRST_USER_TABLE,
+        options(att_syntax)
+    );
+}
 
 use toy_linux_abi::guest_page_tables;
 mod argv_environment_staging;
 
 mod initial_user_stack;
 
+// SAFETY: The shim assembly imports this unique symbol with the matching layout and ABI.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn startup_stack_writable(table: &guest_page_tables::LeafTable) -> bool {
     guest_page_tables::writable_identity_range(table, launch_packet_limits::INITIAL_SP, core::mem::size_of::<initial_user_stack::InitialStack>())
 }
 
+// SAFETY: The shim assembly imports this unique symbol with the matching layout and ABI.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn initial_stack(out: &mut initial_user_stack::InitialStack, boot: &launch_packet_limits::LaunchPacket, dispositions: &mut shim_local_syscalls::SignalDispositions, first: &mut shim_local_syscalls::ThreadContext) -> u64 {
     let ids = if boot.exec_pid != 0 { boot.exec_pid } else { 1 };
@@ -44,6 +55,8 @@ pub extern "C" fn initial_stack(out: &mut initial_user_stack::InitialStack, boot
     out.initialize(boot).and_then(|()| boot.first_pc()).unwrap_or(0)
 }
 
+// SAFETY: The shim assembly imports this unique symbol with the matching layout and ABI.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u64, thread: &mut shim_local_syscalls::ThreadContext, fourth: u64, fifth: u64) -> i64 {
     use shim_local_syscalls::LocalCall::*;
@@ -80,6 +93,8 @@ pub extern "C" fn dispatch_shim_syscall(arg: u64, second: u64, third: u64, nr: u
     }
 }
 
+// SAFETY: The assembly copy primitive handles user faults.
+#[allow(unsafe_code)]
 fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
     if (input == 0 || local_buffer(input, 8))
         && (output == 0 || local_buffer(output, 8)) {
@@ -97,6 +112,8 @@ fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
 #[repr(C)]
 struct CopyReply { status: u64, value: u64 }
 
+// SAFETY: The stub implements the SysV copy ABI.
+#[allow(unsafe_code)]
 fn monitor_copy_request(a: u64, b: u64, c: u64, operation: shim_local_syscalls::CopyOp) -> Option<u64> {
     unsafe extern "C" { fn monitor_copy(a: u64, b: u64, c: u64, operation: u32) -> CopyReply; }
     // SAFETY: the SysV stub preserves RBX and returns the two integer words
@@ -105,6 +122,8 @@ fn monitor_copy_request(a: u64, b: u64, c: u64, operation: shim_local_syscalls::
     (reply.status == 0).then_some(reply.value)
 }
 
+// SAFETY: The monitor pins the clock page read-only.
+#[allow(unsafe_code)]
 fn clock_sample(source: u32) -> (u64, u32) {
     if source != 3 {
         // SAFETY: EPT pins the aligned clock page read-only for this VM.
@@ -119,6 +138,8 @@ fn clock_sample(source: u32) -> (u64, u32) {
 }
 
 // Only infallible accesses to pinned mappings use this window.
+// SAFETY: Only the CPL0 shim opens and closes the SMAP window.
+#[allow(unsafe_code)]
 fn user_access<T>(access: impl FnOnce() -> T) -> T {
     // SAFETY: the local entry contract requires SMAP and CPL0.
     unsafe { core::arch::asm!("stac", options(nostack)); }
@@ -132,6 +153,8 @@ fn local_buffer(addr: u64, len: usize) -> bool {
     shim_local_syscalls::low_buffer(addr as usize, len) || launch_packet_limits::stack_buffer(addr, len)
 }
 
+// SAFETY: The assembly copy primitive handles user faults.
+#[allow(unsafe_code)]
 fn copy_to_user(dst: u64, bytes: &[u8]) -> bool {
     if local_buffer(dst, bytes.len()) {
         unsafe extern "C" { fn copy_output(dst: u64, src: *const u8, len: usize) -> bool; }
@@ -142,6 +165,8 @@ fn copy_to_user(dst: u64, bytes: &[u8]) -> bool {
     monitor_copy_request(dst, bytes.as_ptr() as u64, bytes.len() as u64, shim_local_syscalls::CopyOp::Output).is_some()
 }
 
+// SAFETY: The shim assembly imports this unique symbol with the matching layout and ABI.
+#[allow(unsafe_code)]
 #[no_mangle]
 static shim_local_bitmap: [u64; 8] = {
     let mut map = [0; 8];

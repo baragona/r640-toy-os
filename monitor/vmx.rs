@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// SAFETY: VMX instructions require the owning CPU and the pinned VMCS and exit frame.
+#![allow(unsafe_code)]
 // VMX setup and control: enables VMX, builds VMCS host/guest state, reads VMCS fields, invalidates EPT, and runs a vCPU via vcpu_switch.S.
 use super::vmcs_fields::*;
 use crate::cpu_tables_and_registers::{cr0, cr3, cr4, fixed, msr, write_msr, MsrRead, MsrWrite};

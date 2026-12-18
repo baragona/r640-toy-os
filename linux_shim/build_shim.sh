@@ -10,6 +10,7 @@ lib=$(rustc --print target-libdir --target "$target")/self-contained
 host=$(rustc -vV | sed -n 's/^host: //p')
 ld=$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld
 target_dir=${CARGO_TARGET_DIR:-target}
+RUSTFLAGS="-C relocation-model=static" cargo clippy --message-format=short --locked --profile shim -p linux-shim --target x86_64-unknown-none
 RUSTFLAGS="-C relocation-model=static" cargo build --locked --profile shim -p linux-shim --target x86_64-unknown-none
 "$ld" -flavor gnu -m elf_x86_64 --oformat=binary -Map="$out/shim.map" --gc-sections -T linux_shim/shim_layout.ld -o "$out/shim.bin" -u shim_start "$target_dir/x86_64-unknown-none/shim/liblinux_shim.a" "$lib/libc.a"
 test "$(wc -c < "$out/shim.bin")" -eq 20480

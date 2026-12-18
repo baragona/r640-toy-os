@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// SAFETY: guest_layout.ld reserves the storage sections and their aligned symbols.
+#![cfg_attr(not(test), allow(unsafe_code))]
 // Use spare index space for path bytes at link time, leaving more room
 // below the service entry point for the service stack and its guard page.
 #[cfg(service_index)]

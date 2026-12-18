@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// SAFETY: The monitor reads the timestamp counter at CPL0 on x86-64.
+#![allow(unsafe_code)]
 // Host time source: reads the TSC, calibrates ticks per millisecond, and converts to monotonic and wall-clock time for guests.
 // Only the monitor reads the hardware time-stamp counter.
 pub fn read() -> u64 {

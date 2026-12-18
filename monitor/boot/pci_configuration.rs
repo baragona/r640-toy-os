@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// SAFETY: The monitor owns PCI configuration ports during device discovery.
+#![allow(unsafe_code)]
 // PCI discovery and setup: finds the I350 NIC and its root port via ACPI MCFG/DMAR, enables ACS isolation, and records the BAR and VT-d unit.
 // acpi.rs validates firmware table ranges. This module selects the NIC and configures PCI access.
 // Firmware-owned ACPI bytes are read before ExitBootServices. Keep only the

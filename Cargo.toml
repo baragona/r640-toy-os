@@ -4,7 +4,28 @@ members = ["monitor", "abi", "ipc", "linux_abi", "linux_shim", "services/network
 exclude = ["ipc/loom_models"]
 default-members = ["monitor"]
 
+[workspace.lints.clippy]
+# Deployment-dependent constants can be zero in a single-process image.
+absurd_extreme_comparisons = "warn"
+reversed_empty_ranges = "warn"
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+multiple_unsafe_ops_per_block = "deny"
+arithmetic_side_effects = "warn"
+indexing_slicing = "warn"
+cast_possible_truncation = "warn"
+unwrap_used = "warn"
+panic = "warn"
+as_conversions = "warn"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+
 [workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+unused_qualifications = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(role, values("service","driver","app","responder","manager"))', 'cfg(large_tmpfs)', 'cfg(service_index)', 'cfg(linux_diagnostic)'] }
 
 [profile.guest]
@@ -21,6 +42,7 @@ opt-level = "s"
 strip = false
 
 [profile.release]
+overflow-checks = true
 opt-level = "z"
 lto = true
 codegen-units = 1

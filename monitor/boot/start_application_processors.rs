@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// SAFETY: Firmware reserves the trampoline pages before AP startup.
+#![allow(unsafe_code)]
 // Brings up application processors after ExitBootServices: reserves the SIPI page, fills the trampoline, and sends INIT/SIPI.
 // Start the monitor and application cores after firmware exit; the UDP app may use the other socket.
 use core::arch::{global_asm, x86_64::__cpuid_count};

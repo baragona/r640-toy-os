@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// SAFETY: Only the monitor accesses the firmware-configured COM1 ports.
+#![allow(unsafe_code)]
 // StreamProgress records for a diagnostic boot with a firmware-initialized COM1.
 use crate::guest_memory_layout::LAUNCH;
 use core::arch::asm;

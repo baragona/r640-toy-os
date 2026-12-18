@@ -23,3 +23,9 @@ The default package in [monitor](../monitor/) builds the UEFI monitor. Cargo sel
 Keep orchestration at the top of each component. Boot code accepts the AP entry point and stack size from its caller. File operations receive a view of socket paths. This lets lower modules work without importing the scheduler or socket dispatcher.
 
 Run `python3 guest_build/test_workspace.py` to check the Cargo dependency direction. Cargo rejects crate cycles. The test also checks literal Rust source includes against the layer rules and scans qualified paths and imports for cycles within each package, including test modules and fuzz harnesses. It assumes unique file stems within each component and cannot resolve macro-generated references or aliases like the Rust compiler. The host integration harness in [monitor_tests.rs](../monitor/monitor_tests.rs) compiles several components together for tests. The [Loom models](../ipc/loom_models/) use a separate workspace and lockfile.
+
+## Rust safety checks
+
+Run `./check.sh` from the repository root. The image build runs Clippy for the shim, each selected guest role and the UEFI monitor with their respective targets. All nine packages inherit the lint policy in [Cargo.toml](../Cargo.toml). Unsafe code requires a local exception with a safety rationale. Clippy rejects undocumented unsafe blocks, missing safety documentation and multiple unsafe operations in one block.
+
+Arithmetic, indexing, casts, panic paths and function complexity produce review warnings. Deployment constants can make a range empty or a comparison constant in one image and meaningful in another, so these warnings remain visible without failing that image. Release, guest and shim builds check integer overflow. Use checked arithmetic for fallible inputs and explicit wrapping arithmetic for modular counters.

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// SAFETY: The exclusive guard serializes access to the protected UnsafeCell.
+#![allow(unsafe_code)]
 // Spin lock for monitor-global state; access goes through a closure so no reference escapes the lock.
 // Exclusive access to permanent monitor-owned state.
 use core::cell::UnsafeCell;

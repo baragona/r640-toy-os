@@ -17,6 +17,8 @@ use udp_ping::run;
 use http_service::run;
 
 #[cfg(all(role = "app", feature = "fault-probe"))]
+// SAFETY: Only the diagnostic probe intentionally faults at CPL3.
+#[allow(unsafe_code)]
 fn fault_probe() -> ! {
     // SAFETY: CPL3 HLT deliberately faults. UD2 prevents a fallthrough.
     unsafe { core::arch::asm!("hlt", "ud2", options(noreturn, nostack)) }

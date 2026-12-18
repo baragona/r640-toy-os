@@ -35,13 +35,21 @@ type PacketBuffer = [AtomicU8; BUFFER];
 pub(crate) struct DescriptorRing(pub(crate) [DmaDescriptor; DESCRIPTOR_COUNT]);
 #[repr(align(4096))]
 pub(crate) struct PacketBuffers(pub(crate) [PacketBuffer; DESCRIPTOR_COUNT]);
+// SAFETY: guest_layout.ld places this DMA object in its own reserved range.
+#[allow(unsafe_code)]
 #[link_section = ".dma.rx_ring"]
 pub(crate) static RX: DescriptorRing = DescriptorRing([const { DmaDescriptor::empty() }; DESCRIPTOR_COUNT]);
+// SAFETY: guest_layout.ld places this DMA object in its own reserved range.
+#[allow(unsafe_code)]
 #[link_section = ".dma.tx_ring"]
 pub(crate) static TX: DescriptorRing = DescriptorRing([const { DmaDescriptor::empty() }; DESCRIPTOR_COUNT]);
+// SAFETY: guest_layout.ld places this DMA object in its own reserved range.
+#[allow(unsafe_code)]
 #[link_section = ".dma.rx"]
 pub(crate) static RECEIVED: PacketBuffers =
     PacketBuffers([const { [const { AtomicU8::new(0) }; BUFFER] }; DESCRIPTOR_COUNT]);
+// SAFETY: guest_layout.ld places this DMA object in its own reserved range.
+#[allow(unsafe_code)]
 #[link_section = ".dma.tx"]
 pub(crate) static SENDING: PacketBuffers =
     PacketBuffers([const { [const { AtomicU8::new(0) }; BUFFER] }; DESCRIPTOR_COUNT]);

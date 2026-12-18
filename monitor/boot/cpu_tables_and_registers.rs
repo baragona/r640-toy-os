@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// SAFETY: Privileged register operations and descriptor loads run on the current monitor CPU.
+#![allow(unsafe_code)]
 // Boot-time CPU setup: GDT/IDT, control-register and MSR accessors, IPIs, RDRAND, MONITOR/MWAIT, and the switch onto the monitor's page tables.
 use core::arch::{asm, global_asm};
 use core::mem::{size_of, size_of_val};

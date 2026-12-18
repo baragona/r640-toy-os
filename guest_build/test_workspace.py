@@ -4,6 +4,7 @@ from graphlib import TopologicalSorter
 from collections import defaultdict
 import io
 import tokenize
+import tomllib
 import json
 import re
 from pathlib import Path
@@ -22,6 +23,18 @@ class WorkspaceLayers(unittest.TestCase):
         packages = {Path(p["manifest_path"]).parent: p for p in metadata["packages"]}
         cls.root = root
         cls.packages = packages
+
+    def test_workspace_safety_policy(self):
+        workspace = tomllib.loads((self.root / "Cargo.toml").read_text())
+        self.assertTrue(workspace["profile"]["release"]["overflow-checks"])
+        for profile in ("guest", "shim"):
+            settings = workspace["profile"][profile]
+            self.assertEqual(settings["inherits"], "release")
+            self.assertNotIn("overflow-checks", settings)
+        for package in self.packages:
+            with self.subTest(package=package):
+                manifest = tomllib.loads((package / "Cargo.toml").read_text())
+                self.assertEqual(manifest["lints"], {"workspace": True})
 
     def test_documented_sources_and_local_links(self):
         for doc in self.root.rglob("README.md"):

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// SAFETY: Device mappings are established by the caller and accesses checked against the window.
+#![allow(unsafe_code)]
 // Bounds- and alignment-checked volatile register access to a device MMIO aperture (used for the NIC BAR and VT-d unit).
 // Checked accesses to a device aperture. The scalar types accepted by the
 // public methods fix the transaction width and accept every possible bit pattern.

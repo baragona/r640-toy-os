@@ -24,6 +24,7 @@ impl<'a> PackageDescriptorPool<'a> {
         (0..SOCKET_ENDPOINTS).map(|_| RpcPage::empty()).collect()
     }
 
+    #[allow(clippy::modulo_one)] // A page may hold one or several tables depending on the image.
     pub fn table(self, process: usize) -> Option<PackageTable<'a>> {
         if process >= PROCESS_TABLES { return None; }
         let page = self.0.get(process / TABLES_PER_PAGE)?;

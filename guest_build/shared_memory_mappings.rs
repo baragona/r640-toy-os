@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// SAFETY: guest_layout.ld assigns distinct sections to the monitor-mapped guest buffers.
+#![cfg_attr(not(test), allow(unsafe_code))]
 // Linker-placed statics naming the shared IPC pages (regions, streams, NIC,
 // socket call pages); the VMM backs them per role's EPT.
 
