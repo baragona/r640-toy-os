@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Resolve process executable grants and install validated replacement images.
 use super::{
-    AtomicU32, AtomicUsize, COMPONENTS, ComponentKind, DIAGNOSTIC, FORK_GROUP_ENABLED, FORK_VMS,
+    AtomicU32, AtomicUsize, COMPONENTS, ComponentKind, DIAGNOSTIC, FORK_VMS,
     MonitorLock, Ordering, ProcessGrants, RAM, SUBPROCESS_EXECUTABLE, SUBPROCESS_EXEC_GENERATION,
     exec_arguments, fork_vm_report, guest_memory, guest_memory_layout, initialize_elf,
     is_application_fork_vm, process_image, publish_fork_vm_helpers, thread_group, vm_index, vmx,
@@ -70,7 +70,7 @@ fn exec_target(
         // A manager-launched health check retains its fixed command.
         ComponentKind::Process(ProcessGrants::EXEC_GROUP)
             if guest_memory_layout::LAUNCH.container
-                && !FORK_GROUP_ENABLED
+                && !guest_memory_layout::LAUNCH.auxiliary.has_fork_group()
                 && guest_memory_layout::EXEC_THREADS == 1
                 && !guest_memory_layout::EXEC_AFTER_LISTEN
                 && file_table == guest_memory_layout::SUBPROCESS_TABLE =>

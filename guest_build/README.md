@@ -29,3 +29,5 @@ Run `python3 guest_build/test_workspace.py` to check the Cargo dependency direct
 Run `./check.sh` from the repository root. The image build runs Clippy for the shim, each selected guest role and the UEFI monitor with their respective targets. All nine packages inherit the lint policy in [Cargo.toml](../Cargo.toml). Unsafe code requires a local exception with a safety rationale. Clippy rejects undocumented unsafe blocks, missing safety documentation and multiple unsafe operations in one block.
 
 Arithmetic, indexing, casts, panic paths and function complexity produce review warnings. Deployment constants can make a range empty or a comparison constant in one image and meaningful in another, so these warnings remain visible without failing that image. Release, guest and shim builds check integer overflow. Use checked arithmetic for fallible inputs and explicit wrapping arithmetic for modular counters.
+
+- [host_test.sh](host_test.sh) builds and tests IPC with each host harness’s launch budgets.

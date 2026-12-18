@@ -13,7 +13,7 @@ const IMAGE_TEMP_FILES: usize = if LAUNCH.container_tmpfs_path.is_some() {
 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 {
     // Writable metadata capacity for concurrent startup handshakes.
     144
-} else if crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED || crate::shared_memory_mappings::guest_memory_layout::LAUNCH.container { 24 }
+} else if crate::shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_fork_group() || crate::shared_memory_mappings::guest_memory_layout::LAUNCH.container { 24 }
 else if LAUNCH.container_runtime_dir.is_some() { 24 }
 else { 0 };
 // File-operation tests need temporary files even for a read-only guest.

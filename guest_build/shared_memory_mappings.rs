@@ -4,18 +4,13 @@
 // Linker-placed statics naming the shared IPC pages (regions, streams, NIC,
 // socket call pages); the VMM backs them per role's EPT.
 
-#[cfg(test)]
-#[path = "../ipc/guest_memory_layout.rs"]
-#[allow(dead_code)]
-pub(crate) mod guest_memory_layout;
-#[cfg(not(test))]
 pub(crate) use toy_ipc::guest_memory_layout;
 use guest_memory_layout::{RpcDirection, RpcEndpoint, RpcPage, MAX_FRAME};
 
 #[cfg_attr(not(test), link_section = ".regions")]
 #[used]
-pub static REGIONS: [guest_memory_layout::shared_region::RegionControl; guest_memory_layout::REGION_PAGES] =
-    [const { guest_memory_layout::shared_region::RegionControl::pair() }; guest_memory_layout::REGION_PAGES];
+pub static REGIONS: [toy_ipc::shared_region::RegionControl; guest_memory_layout::REGION_PAGES] =
+    [const { toy_ipc::shared_region::RegionControl::pair() }; guest_memory_layout::REGION_PAGES];
 
 // The monitor maps the first array writable and the second read-only.
 // Absent grants leave the corresponding addresses unmapped.

@@ -30,19 +30,21 @@ class LaunchRecipeTests(unittest.TestCase):
         recipe = Path(__file__).with_name("launch_profile.sh").resolve()
         for mode, executable, diagnostic, entry, expected in [
             ("arithmetic", "httpd", "0", "", set()),
-            ("container", "app", "0", "/app", {"EXEC"}),
-            ("python-prefork", "python", "0", "/app", {"FORK_GROUP", "EXEC"}),
+            ("", "dropbearmulti", "0", "", {"AUXILIARY_GRANT=stream-writer"}),
+            ("sqlite-contention", "sqlite3", "0", "", set()),
+            ("container", "app", "0", "/app", {"LAUNCH_EXEC=1"}),
+            ("python-prefork", "python", "0", "/app", {"AUXILIARY_GRANT=fork-group", "LAUNCH_EXEC=1"}),
             ("sqlite-file", "sqlite3", "0", "", set()),
-            ("sqlite-file", "sqlite3", "1", "", {"RECOVERY"}),
-            ("sqlite-contention", "sqlite3", "1", "", {"RECOVERY", "CONTENTION"}),
+            ("sqlite-file", "sqlite3", "1", "", {"AUXILIARY_GRANT=storage-pair"}),
+            ("sqlite-contention", "sqlite3", "1", "", {"AUXILIARY_GRANT=storage-pair", "STORAGE_BARRIER=/hold"}),
         ]:
             with self.subTest(mode=mode, diagnostic=diagnostic):
                 output = subprocess.check_output(
                     ["sh", "-ec", '. "$1"; env', "sh", str(recipe)], text=True,
                     env=dict(PATH=os.defpath, LINUX_MODE=mode, LINUX_EXECUTABLE=executable,
                              LINUX_DIAGNOSTIC=diagnostic, LINUX_EXEC_CHILD=entry))
-                self.assertEqual({line.split("=")[0][7:] for line in output.splitlines()
-                                  if line.startswith("LAUNCH_")}, expected)
+                self.assertEqual({line for line in output.splitlines()
+                                  if line.startswith(("LAUNCH_", "AUXILIARY_GRANT=", "STORAGE_BARRIER="))}, expected)
 
     def test_static_recipe_supplies_command_and_environment(self):
         from launch_programs import standalone_command

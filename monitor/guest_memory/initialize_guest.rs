@@ -332,7 +332,7 @@ impl ExtendedPageTable {
             ComponentKind::Service if mount_path.is_some_and(|path| !path.is_empty()) => {
                 if guest_memory_layout::LAUNCH.has_fork_pool() { STACK_TOP - (resource_manager_calls::PAGE_WINDOW + resource_manager_calls::GRANT_PAGE_COUNT * PAGE) } else { 224 * 1024 }
             }
-            ComponentKind::Service if guest_memory_layout::FORK_GROUP_ENABLED || guest_memory_layout::LAUNCH.container => 160 * 1024,
+            ComponentKind::Service if guest_memory_layout::LAUNCH.auxiliary.has_fork_group() || guest_memory_layout::LAUNCH.container => 160 * 1024,
             ComponentKind::Service => 96 * 1024, // network queues and per-thread pending I/O
             _ => 32 * 1024,
         };

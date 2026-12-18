@@ -6,6 +6,7 @@
 use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 #[path = "../../ipc/service_request_encoding.rs"]
 mod service_request_encoding;
+mod pipe_queue;
 mod event_loop_descriptors;
 mod file_storage;
 mod descriptor_layout;
@@ -1447,7 +1448,7 @@ fn seed_stream(service: &mut sockets::SocketService, mac: &[u8; 6]) {
     let [high, low] = sockets::LISTEN_PORT.to_be_bytes();
     let address = [2, 0, high, low, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let fd = request(service, 0, [service_request_encoding::SOCKET, 2, 0x801, 6], &[]).0 as u64;
-    if LAUNCH.stream_writer {
+    if LAUNCH.auxiliary.has_stream_writer() {
         // The shell descriptor follows the connection slots starting at fd 4.
         let streams = shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex::COUNT
             + if shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE { 2 } else { 0 };
@@ -1709,7 +1710,7 @@ fn console_epoll(service: &mut sockets::SocketService) {
 fn image_alias_after_streams(service: &mut sockets::SocketService<'_>) {
     use descriptor_layout::{LOW_STREAMS, PROVISIONAL_END, STREAM_COUNT};
     use service_request_encoding::{CLOSE, DUP2};
-    if LAUNCH.stream_writer { return; }
+    if LAUNCH.auxiliary.has_stream_writer() { return; }
     let target = PROVISIONAL_END + STREAM_COUNT.saturating_sub(LOW_STREAMS) as u64;
     let table = shared_memory_mappings::SharedMappings::packages().table(0).unwrap();
     let source = table.open(0, false).unwrap();
@@ -1731,8 +1732,8 @@ fn socket_packets_and_ethernet_frames() {
         .unwrap_or(16_000);
     assert!(rounds >= 256);
     let mut random = PacketGenerator(seed);
-    let buffers = sockets::SocketBuffers::new();
-    let mut service = sockets::SocketService::new(&buffers);
+    static BUFFERS: sockets::SocketBuffers = sockets::SocketBuffers::new();
+    let mut service = sockets::SocketService::new(&BUFFERS);
     for page in &shared_memory_mappings::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     // The cases share process tables and RPC pages. Preserve their order,
     // including the fresh services used by the process inheritance tests.
@@ -1753,20 +1754,20 @@ fn socket_packets_and_ethernet_frames() {
     for case in cases {
         case(&mut service);
     }
-    if shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED && shared_memory_mappings::guest_memory_layout::MAX_FORK_VMS_PER_BANK >= 3 {
+    if shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_fork_group() && shared_memory_mappings::guest_memory_layout::MAX_FORK_VMS_PER_BANK >= 3 {
         response_file_under_directory_fd(&mut service);
         daemon_parent_exit_releases_its_pipe_writer(&mut service);
-        service = sockets::SocketService::new(&buffers);
+        service = sockets::SocketService::new(&BUFFERS);
         daemon_can_redirect_its_standard_streams(&mut service);
     }
     if shared_memory_mappings::guest_memory_layout::MAX_FORK_VMS_PER_BANK >= 3 {
-        service = sockets::SocketService::new(&buffers);
+        service = sockets::SocketService::new(&BUFFERS);
         fork_vm_processes_share_inherited_pipe(&mut service);
     }
     runtime_socket_paths(&mut service);
     fork_group_requests(&mut service);
     image_descriptor_scope(&mut service);
-    fuzz_traffic(service, &buffers, &mut random, rounds);
+    fuzz_traffic(&mut service, &BUFFERS, &mut random, rounds);
 }
 
 // A second caller can bind an ephemeral socket while another caller is
@@ -1786,7 +1787,7 @@ fn bind_during_listener_setup(service: &mut sockets::SocketService<'_>, listener
 }
 
 fn preferred_socket_numbers(service: &mut sockets::SocketService<'_>) {
-    if !LAUNCH.stream_writer { console_epoll(service); }
+    if !LAUNCH.auxiliary.has_stream_writer() { console_epoll(service); }
     stalled_reader_does_not_stop_other_callers(service);
     if event_loop_descriptors::PRIVATE_INET && ethernet_ipv4_udp::STREAM_PEER.is_some() && !ethernet_ipv4_udp::SHARED_LOOPBACK
         && shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex::COUNT >= 3 {
@@ -2019,7 +2020,7 @@ fn inherited_directory_handles(service: &mut sockets::SocketService<'_>) {
         assert_eq!(expected.0, 0);
         assert_eq!(stat(service, flags | 0x800), expected);
     }
-    if shared_memory_mappings::guest_memory_layout::LAUNCH.container && !shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED {
+    if shared_memory_mappings::guest_memory_layout::LAUNCH.container && !shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_fork_group() {
         subprocess_exit_wakes_pipe_poll(service, 0);
         let open = |service: &mut sockets::SocketService<'_>, flags| {
             u64::try_from(request(service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0, flags], b"/tmp").0).unwrap()
@@ -2179,7 +2180,7 @@ fn mounted_directory_operations(service: &mut sockets::SocketService<'_>) {
 }
 
 fn socket_ownership_on_exit(service: &mut sockets::SocketService<'_>) {
-    if !LAUNCH.stream_writer {
+    if !LAUNCH.auxiliary.has_stream_writer() {
         let fd = request(service, 2, [service_request_encoding::SOCKET, 2, 1, 6], &[]).0;
         assert!(fd >= 0);
         let mut address = [0; 16];
@@ -2254,7 +2255,7 @@ fn loopback_connections(service: &mut sockets::SocketService<'_>) {
 }
 
 fn directory_and_pipe_operations(service: &mut sockets::SocketService<'_>) {
-    if shared_memory_mappings::guest_memory_layout::LAUNCH.container && !shared_memory_mappings::guest_memory_layout::FILE_RECOVERY_TEST {
+    if shared_memory_mappings::guest_memory_layout::LAUNCH.container && !shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_storage_pair() {
         save_stdin_for_here_document(service);
         scan_directory_by_descriptor(service);
         if LAUNCH.container_tmpfs_path.is_some() {
@@ -2300,7 +2301,7 @@ fn runtime_socket_paths(service: &mut sockets::SocketService<'_>) {
 }
 
 fn fork_group_requests(service: &mut sockets::SocketService<'_>) {
-    if shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED {
+    if shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_fork_group() {
         for (call, errno) in [
             ([service_request_encoding::DUP2, 3, 3, service_request_encoding::DUP_DISTINCT], -22),
             ([service_request_encoding::DUP2, 3, 2, service_request_encoding::DUP_DISTINCT | 1], -22),
@@ -2323,7 +2324,7 @@ fn fork_group_requests(service: &mut sockets::SocketService<'_>) {
 }
 
 fn image_descriptor_scope(service: &mut sockets::SocketService<'_>) {
-    if LAUNCH.stream_writer {
+    if LAUNCH.auxiliary.has_stream_writer() {
         shared_memory_mappings::SOCKET_CALL[BASE_THREAD_CAPACITY - 1].file_table.store((BASE_THREAD_CAPACITY - 1) as u8, Relaxed);
     }
     let dir = request(service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0, 0x90000], b"/proc").0;
@@ -2336,7 +2337,7 @@ fn image_descriptor_scope(service: &mut sockets::SocketService<'_>) {
     assert_eq!(request(service, 2, [service_request_encoding::CLOSE, fd as u64, 0, 0], &[]).0, -9);
     // DescriptorEntry one belongs to another thread of the same Linux VM.
     assert_eq!(request(service, 1, [service_request_encoding::READ, fd as u64, 0, 1], &[]), (1, b"1".to_vec()));
-    if LAUNCH.stream_writer {
+    if LAUNCH.auxiliary.has_stream_writer() {
         // Bash owns the last endpoint and its own descriptor table.
         let stream_writer = BASE_THREAD_CAPACITY - 1;
         assert_eq!(request(service, stream_writer, [service_request_encoding::CLOSE, fd as u64, 0, 0], &[]).0, -9);
@@ -2371,7 +2372,7 @@ fn image_descriptor_scope(service: &mut sockets::SocketService<'_>) {
 }
 
 fn fuzz_traffic<'a>(
-    mut service: sockets::SocketService<'a>,
+    service: &mut sockets::SocketService<'a>,
     buffers: &'a sockets::SocketBuffers,
     random: &mut PacketGenerator,
     rounds: usize,
@@ -2381,7 +2382,7 @@ fn fuzz_traffic<'a>(
     let mut packet = [0; service_request_encoding::HEADER + service_request_encoding::LIMIT];
     let mut reply = [0; 8 + service_request_encoding::LIMIT];
     let mac = [2, 1, 2, 3, 4, 5];
-    seed_stream(&mut service, &mac);
+    seed_stream(service, &mac);
     let mut replies = 0;
     for round in 0..rounds {
         // All four callers may legitimately block indefinitely. Start a fresh
@@ -2398,8 +2399,8 @@ fn fuzz_traffic<'a>(
                 client.receive(&mut reply);
                 client.socket_control().monotonic_ms.store(0, Relaxed);
             }
-            service = sockets::SocketService::new(buffers);
-            seed_stream(&mut service, &mac);
+            *service = sockets::SocketService::new(buffers);
+            seed_stream(service, &mac);
         }
         let endpoint_index = round % BASE_THREAD_CAPACITY;
         let endpoint = RpcEndpoint {

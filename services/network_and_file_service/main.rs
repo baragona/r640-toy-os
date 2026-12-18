@@ -8,6 +8,7 @@ mod descriptor_layout;
 mod open_descriptions;
 mod open_files;
 mod file_storage_mappings;
+mod pipe_queue;
 mod event_loop_descriptors;
 mod sockets;
 mod stream_bridge;

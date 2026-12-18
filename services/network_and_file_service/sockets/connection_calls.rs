@@ -9,14 +9,14 @@ impl SocketService<'_> {
         let native = matches!(state, LocalConnectionState::Connected(_));
         let result = match nr {
             CONNECT
-                if LAUNCH.stream_writer
+                if LAUNCH.auxiliary.has_stream_writer()
                     && self.has_stream_bridge
                     && fd == STREAM_BRIDGE_FD
                     && body.get(..8) == Some(&[2, 0, 0x1f, 0x91, 127, 0, 0, 1]) =>
             {
                 self.stream_bridge.attach()
             }
-            CONNECT if LAUNCH.stream_writer => -13,
+            CONNECT if LAUNCH.auxiliary.has_stream_writer() => -13,
             CONNECT
                 if (fd == listener_fd && !outbound && !extra && !owns_listener)
                     || ((fd == DIAL_FD || extra) && !self.descriptors[process].owns(dial)) =>
@@ -174,7 +174,7 @@ impl SocketService<'_> {
         let DescriptorRequest { nr, fd, b, c, process, .. } = *request;
         let result = match nr {
             SOCKET
-                if LAUNCH.stream_writer
+                if LAUNCH.auxiliary.has_stream_writer()
                     && fd == 2
                     && b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 1
                     && matches!(c, 0 | 6)
@@ -183,7 +183,7 @@ impl SocketService<'_> {
                 self.has_stream_bridge = true;
                 STREAM_BRIDGE_FD as i64
             }
-            SOCKET if LAUNCH.stream_writer => -24,
+            SOCKET if LAUNCH.auxiliary.has_stream_writer() => -24,
             SOCKET
                 if fd != 2 || b & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 1 || !matches!(c, 0 | 6) =>
             {

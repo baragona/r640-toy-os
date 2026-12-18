@@ -1,5 +1,6 @@
 # Scheduler modules
 
+- [component_layout.rs](component_layout.rs) — Resolve auxiliary grants, VM identities and boot images.
 - [vm_schedule.rs](vm_schedule.rs) — Placement, admission, translation and wake state for VMs and vCPUs.
 - [monitor_core.rs](monitor_core.rs) — Core startup, scheduling loop and vCPU selection.
 - [fork_signals.rs](fork_signals.rs) — Resolve a signal under one parent lock and publish to a live fork VM.

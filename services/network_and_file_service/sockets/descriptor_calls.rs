@@ -20,8 +20,8 @@ impl SocketService<'_> {
             }
             DUP if self.files.status_flags(fd).is_some() => self.files.duplicate(fd, 0, false),
             DUP | FCNTL
-                if (!LAUNCH.stream_writer || fd == 2)
-                    && !crate::shared_memory_mappings::guest_memory_layout::FILE_RECOVERY_TEST
+                if (!LAUNCH.auxiliary.has_stream_writer() || fd == 2)
+                    && !crate::shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_storage_pair()
                     && (matches!(fd, 1 | 2)
                         || (fd == 0
                             && !HAS_INPUT
@@ -106,7 +106,7 @@ impl SocketService<'_> {
         let mut lock = <[u8; FLOCK_BYTES]>::try_from(body).ok()?;
         let ret = self.files.record_lock(fd, b == 5, &mut lock);
         #[cfg(linux_diagnostic)]
-        if crate::shared_memory_mappings::guest_memory_layout::FILE_LOCK_CONTENTION_TEST
+        if crate::shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.storage_barrier().is_some()
             && self.endpoint_index == 2
             && b == 6
             && ret == -11
@@ -278,7 +278,7 @@ impl SocketService<'_> {
             // Only a stream bridge may use its reserved descriptor.
             DUP2 if !stream_writer
                 && (STREAM_FDS.contains(&b)
-                    || (!LAUNCH.stream_writer && b == STREAM_BRIDGE_FD)
+                    || (!LAUNCH.auxiliary.has_stream_writer() && b == STREAM_BRIDGE_FD)
                     || (CONSOLE_ALIAS_BASE..crate::open_files::FILE_FD).contains(&b))
                 && SocketStream::index(&self.streams, b).is_none()
                 && self.events.kind(b) == EventKind::Other

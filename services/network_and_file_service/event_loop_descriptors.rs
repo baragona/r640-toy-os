@@ -8,32 +8,12 @@ use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 mod descriptor_passing_scm_rights;
 use crate::open_descriptions::{DescriptorClose, DescriptorPool, DescriptorFork, DescriptorEntry, DescriptorTables};
 use crate::shared_memory_mappings::guest_memory_layout::PROCESS_TABLES;
-use crate::shared_memory_mappings::guest_memory_layout::byte_ring::{RingReader, RingWriter};
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
+use crate::pipe_queue::PipeQueue;
 use crate::shared_memory_mappings::guest_memory_layout::LOCAL_SOCKET_BYTES as LOCAL_BYTES;
 pub(super) const PIPE_BYTES: usize = crate::shared_memory_mappings::guest_memory_layout::SOCKET_PAYLOAD;
 // Each process has N descriptor slots. All processes draw pipe pairs from
 // the service's shared object pool, even when they reuse the same fd numbers.
 use crate::shared_memory_mappings::guest_memory_layout::{PIPE_BUFFERS, EVENT_OBJECTS as OBJECTS};
-struct PipeQueue<const BYTES: usize> {
-    bytes: [AtomicU8; BYTES],
-    head: AtomicU32,
-    cursor: AtomicU32,
-}
-impl<const BYTES: usize> PipeQueue<BYTES> {
-    const EMPTY: Self = Self {
-        bytes: [const { AtomicU8::new(0) }; BYTES],
-        head: AtomicU32::new(0), cursor: AtomicU32::new(0),
-    };
-    fn discard(&self) { self.cursor.store(self.head.load(Relaxed), Relaxed); }
-    fn reader(&self) -> RingReader<'_> {
-        RingReader { bytes: &self.bytes, head: &self.head, cursor: &self.cursor }
-    }
-    fn writer(&self) -> RingWriter<'_, 1> {
-        RingWriter { bytes: &self.bytes, head: &self.head, readers: [&self.cursor] }
-    }
-}
-
 pub struct PipeBuffers([PipeQueue<PIPE_BYTES>; PIPE_BUFFERS]);
 impl PipeBuffers {
     pub const fn new() -> Self { Self([const { PipeQueue::EMPTY }; PIPE_BUFFERS]) }
@@ -732,10 +712,12 @@ impl<'a> EventDescriptors<'a> {
                 n as i64
             }
             Some(EventObject::Reader { buffer, eof }) => {
-                let reader = pipes.0[*buffer].reader();
-                let Ok(n) = reader.read(out, false) else { return -5 };
-                if n == 0 && !*eof && !out.is_empty() { return -11; }
-                if reader.available() == Ok(0) { self.drained(fd, 1); }
+                let queue = &pipes.0[*buffer];
+                let n = match queue.read_pipe(out, !*eof) {
+                    Ok(n) => n,
+                    Err(errno) => return errno,
+                };
+                if queue.reader().available() == Ok(0) { self.drained(fd, 1); }
                 n as i64
             }
             Some(_) => -22,
@@ -796,18 +778,12 @@ impl<'a> EventDescriptors<'a> {
                 else {
                     return -32;
                 };
-                let writer = pipes.0[*buffer].writer();
-                match writer.write_all(input) {
-                    Ok(true) => {
-                        if !input.is_empty() { self.rearm_target(WatchTarget::Event(r), 1); }
-                        // Clear the delivered edge while full, even if a reader
-                        // makes space before the next epoll_wait.
-                        if writer.room() == Ok(0) { self.drained(fd, 4); }
-                        input.len() as i64
-                    }
-                    Ok(false) => -11,
-                    Err(_) => -5,
-                }
+                let queue = &pipes.0[*buffer];
+                if let Err(errno) = queue.write_pipe(input) { return errno; }
+                if !input.is_empty() { self.rearm_target(WatchTarget::Event(r), 1); }
+                // Clear the edge before a reader makes room again.
+                if queue.writer().room() == Ok(0) { self.drained(fd, 4); }
+                input.len() as i64
             }
             _ => -22,
         }

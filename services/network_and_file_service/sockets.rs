@@ -437,7 +437,7 @@ impl<'a> SocketService<'a> {
             has_stream_bridge: false,
             local_mac: None,
             listener_fd: LISTENER,
-            listener: if LAUNCH.stream_writer {
+            listener: if LAUNCH.auxiliary.has_stream_writer() {
                 ListenerState::Listening
             } else {
                 ListenerState::Closed
@@ -548,7 +548,7 @@ impl<'a> SocketService<'a> {
                     .position(|s| s.client.is_none() && s.tcp.reusable())
             })?;
         let result = self.streams[i].tcp.receive(frame, mac, out);
-        if LAUNCH.stream_writer && i == 0 && self.streams[i].client.is_none() {
+        if LAUNCH.auxiliary.has_stream_writer() && i == 0 && self.streams[i].client.is_none() {
             self.streams[i].client = self.streams[i].tcp.stream_id();
         }
         self.notified.fill(true);
@@ -798,7 +798,7 @@ impl<'a> SocketService<'a> {
     fn sync_process_descriptors(&mut self) -> Option<()> {
         if crate::shared_memory_mappings::guest_memory_layout::LAUNCH.container {
             let generation = SharedMappings::socket_endpoint(0).socket_control().fork_generation.load(core::sync::atomic::Ordering::Acquire);
-            if !crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED && generation != self.fork_generation {
+            if !crate::shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_fork_group() && generation != self.fork_generation {
                 self.close_on_exec(0)?;
                 self.fork_generation = generation;
             }
@@ -810,7 +810,7 @@ impl<'a> SocketService<'a> {
                 self.manager_exec_exits = exits;
             }
         }
-        if !crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED {
+        if !crate::shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_fork_group() {
             if crate::shared_memory_mappings::guest_memory_layout::LAUNCH.container {
                 self.sync_subprocess_descriptors(0)?;
                 // After the first vfork/exec, the child can exec again without
@@ -951,7 +951,7 @@ impl<'a> SocketService<'a> {
                 }
             }
         }
-        if LAUNCH.stream_writer && !self.stream_bridge.output_closed() && SharedMappings::socket_endpoint(BASE_THREAD_CAPACITY - 1).peer.writer_closed.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        if LAUNCH.auxiliary.has_stream_writer() && !self.stream_bridge.output_closed() && SharedMappings::socket_endpoint(BASE_THREAD_CAPACITY - 1).peer.writer_closed.load(core::sync::atomic::Ordering::Acquire) != 0 {
             self.stream_bridge.half_close(true);
             self.notified.fill(true);
         }
@@ -1206,8 +1206,8 @@ fn positive_decimal(name: &[u8]) -> Option<u32> {
 }
 
 fn process_maps_open(pid: u32, dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
-    use crate::shared_memory_mappings::guest_memory_layout::{FORK_GROUP_ENABLED, PROC_MAPS_INDEX};
-    if !FORK_GROUP_ENABLED || pid == 0 || dir as i32 != -100 { return None; }
+    use crate::shared_memory_mappings::guest_memory_layout::{LAUNCH, PROC_MAPS_INDEX};
+    if !LAUNCH.auxiliary.has_fork_group() || pid == 0 || dir as i32 != -100 { return None; }
     if path != b"/proc/self/maps" {
         let name = path.strip_prefix(b"/proc/")?.strip_suffix(b"/maps")?;
         if positive_decimal(name)? != pid {
@@ -1219,16 +1219,16 @@ fn process_maps_open(pid: u32, dir: u64, path: &[u8], flags: u64) -> Option<Resu
 
 #[test]
 fn prefork_maps_descriptors_are_read_only_and_scoped_to_the_caller() {
-    use crate::shared_memory_mappings::guest_memory_layout::{FORK_GROUP_ENABLED, PROC_MAPS_INDEX};
+    use crate::shared_memory_mappings::guest_memory_layout::{LAUNCH, PROC_MAPS_INDEX};
     let cwd = -100i64 as u64;
     for (process, own, peer) in [(1, b"/proc/1/maps".as_slice(), b"/proc/2/maps".as_slice()),
         (2, b"/proc/2/maps", b"/proc/1/maps"), (4, b"/proc/4/maps", b"/proc/1/maps"),
         (5, b"/proc/5/maps", b"/proc/2/maps"), (65536, b"/proc/65536/maps", b"/proc/5/maps")] {
-        let expected = FORK_GROUP_ENABLED.then_some(Ok(PROC_MAPS_INDEX as u64));
+        let expected = LAUNCH.auxiliary.has_fork_group().then_some(Ok(PROC_MAPS_INDEX as u64));
         assert_eq!(process_maps_open(process, cwd, own, 0), expected);
         assert_eq!(process_maps_open(process, cwd, b"/proc/self/maps", 0x80000), expected);
         assert_eq!(process_maps_open(process, cwd, peer, 0), None);
-        assert_eq!(process_maps_open(process, cwd, own, 2), FORK_GROUP_ENABLED.then_some(Err(-13)));
+        assert_eq!(process_maps_open(process, cwd, own, 2), LAUNCH.auxiliary.has_fork_group().then_some(Err(-13)));
         assert_eq!(process_maps_open(process, 3, own, 0), None);
     }
 }

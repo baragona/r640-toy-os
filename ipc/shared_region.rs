@@ -63,7 +63,7 @@ impl RegionControl {
 // racing publication can delay this attempt, never the next one.
 impl<const N: usize> super::byte_ring::RingWriter<'_, N> {
     #[allow(dead_code)]
-    pub(crate) fn broadcast(&self, control: &RegionControl, src: &[u8])
+    pub fn broadcast(&self, control: &RegionControl, src: &[u8])
         -> Result<Option<usize>, super::byte_ring::InvalidCursor>
     {
         let state = control.snapshot();
@@ -146,7 +146,7 @@ fn a_departure_invalidates_the_snapshot_without_closing_surviving_peers() {
 // this copy. The grant supplies the reader number and its private cursor.
 impl super::byte_ring::RingReader<'_> {
     #[allow(dead_code)]
-    pub(crate) fn receive_broadcast(&self, control: &RegionControl, member: u32, dst: &mut [u8])
+    pub fn receive_broadcast(&self, control: &RegionControl, member: u32, dst: &mut [u8])
         -> Result<Option<usize>, super::byte_ring::InvalidCursor>
     {
         if !(1..32).contains(&member) { return Err(super::byte_ring::InvalidCursor); }

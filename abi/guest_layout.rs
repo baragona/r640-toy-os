@@ -511,17 +511,19 @@ pub const RESERVED_EXEC_ENDPOINT: usize = 2;
 
 // The worker's vfork child uses a separate process table on the worker's endpoint.
 pub const SUBPROCESS_TABLE: usize = 2;
-pub const FORK_GROUP_ENABLED: bool = LAUNCH.launch_fork_group;
 pub const EXEC_GENERATION: u32 = 1 << 31;
 pub const EXEC_CHILD: bool = LAUNCH.launch_exec;
 // All exec threads share one scheduling grant. Larger groups get separate
 // service request channels after the original four endpoints.
 pub const EXEC_THREADS: usize = LAUNCH.linux_exec_threads;
 const _: () = assert!(EXEC_THREADS == 1 || EXEC_CHILD);
-const _: () = assert!(!EXEC_CHILD || FORK_GROUP_ENABLED || LAUNCH.container);
+const _: () = assert!(!EXEC_CHILD || LAUNCH.auxiliary.has_fork_group() || LAUNCH.container);
 const _: () = assert!(!LAUNCH.container || EXEC_CHILD && EXEC_THREADS == 1 && CORE_THREADS == 1);
-pub const FILE_LOCK_CONTENTION_TEST: bool = LAUNCH.launch_contention;
-pub const FILE_RECOVERY_TEST: bool = LAUNCH.launch_recovery;
+// A storage pair owns both auxiliary endpoints. Its retirement hooks
+// are available only to diagnostic builds.
+const _: () = assert!(!LAUNCH.auxiliary.has_storage_pair()
+    || LAUNCH.linux_diagnostic && !EXEC_CHILD && !PRIVATE_ETHERNET);
+const _: () = assert!(!PRIVATE_ETHERNET || matches!(LAUNCH.auxiliary, launch_config::AuxiliaryGrant::None));
 impl ComponentKind {
     pub const fn fork_vm_index(self) -> Option<usize> {
         match self {
@@ -567,7 +569,7 @@ impl ProcessGrants {
     pub const APPLICATION: Self = Self {
         replies: ReplyGrant::PerVcpu,
         contexts: APPLICATION_THREADS,
-        can_exec: FORK_GROUP_ENABLED,
+        can_exec: LAUNCH.auxiliary.has_fork_group(),
         private_low_image: LAUNCH.container,
         ..Self::single(0)
     };
@@ -578,7 +580,7 @@ impl ProcessGrants {
             helpers: if CORE_THREADS > 1 { core_thread_endpoint_index(1) } else { 0 },
         },
         contexts: CORE_THREADS,
-        can_exec: FORK_GROUP_ENABLED,
+        can_exec: LAUNCH.auxiliary.has_fork_group(),
         ..Self::single(0)
     };
 
@@ -588,7 +590,7 @@ impl ProcessGrants {
             helpers: if EXEC_THREADS > 1 { exec_thread_endpoint_index(1) } else { 0 },
         },
         contexts: EXEC_THREADS,
-        can_exec: FORK_GROUP_ENABLED || LAUNCH.container,
+        can_exec: LAUNCH.auxiliary.has_fork_group() || LAUNCH.container,
         private_low_image: LAUNCH.container,
         ..Self::single(0)
     };
@@ -623,7 +625,7 @@ impl ProcessGrants {
         Self {
             fork_vm: Some(index),
             contexts: MAX_THREAD_CONTEXTS,
-            can_exec: FORK_GROUP_ENABLED || LAUNCH.has_fork_pool(),
+            can_exec: LAUNCH.auxiliary.has_fork_group() || LAUNCH.has_fork_pool(),
             private_low_image: true,
             ..Self::single(fork_vm_endpoint_index(local_fork_vm(index)))
         }

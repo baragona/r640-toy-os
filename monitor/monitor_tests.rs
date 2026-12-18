@@ -22,9 +22,7 @@ mod fork_state;
 mod resource_manager_calls;
 mod vcpu_lifecycle;
 mod syscall_exit_profile;
-#[allow(dead_code)]
-#[path = "../ipc/guest_memory_layout.rs"]
-mod guest_memory_layout;
+pub(crate) use toy_ipc::guest_memory_layout;
 mod monitor_lock;
 #[allow(dead_code)]
 mod guest_memory;
@@ -149,7 +147,7 @@ fn first_guest_has_private_code_stack_and_no_channel_grants() {
 
 #[test]
 fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
-    if !LAUNCH.stream_writer {
+    if !LAUNCH.auxiliary.has_stream_writer() {
         return;
     }
     static SSH_PAGES: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
@@ -839,6 +837,8 @@ mod tsc_ticks {
 mod open_descriptions;
 #[path = "../services/network_and_file_service/open_files.rs"]
 mod open_files;
+#[path = "../services/network_and_file_service/pipe_queue.rs"]
+mod pipe_queue;
 mod shared_memory_mappings {
     pub(crate) use crate::guest_memory_layout;
 }
@@ -1445,7 +1445,7 @@ fn both_image_executables_load_their_own_interpreter() {
         assert_eq!(code, loader[offset..][..code.len()]);
         table.check_isolation(ram, role);
     }
-    if guest_memory_layout::PRIVATE_ETHERNET && !guest_memory_layout::FORK_GROUP_ENABLED && guest_memory::LINUX_END > 128 << 20 {
+    if guest_memory_layout::PRIVATE_ETHERNET && !guest_memory_layout::LAUNCH.auxiliary.has_fork_group() && guest_memory::LINUX_END > 128 << 20 {
         let allocation = 131 << 20;
         assert!(MAIN.physical(guest_memory::APPLICATION_END).is_none());
         assert_eq!(MAIN.map_anonymous(guest_memory::APPLICATION_END, 3), Err(12));
@@ -1621,7 +1621,7 @@ fn passenger_core_has_a_guarded_trap_stack_for_each_admitted_thread() {
 
 #[test]
 fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
-    if !guest_memory_layout::LAUNCH.has_fork_pool() && !guest_memory_layout::FORK_GROUP_ENABLED { return; }
+    if !guest_memory_layout::LAUNCH.has_fork_pool() && !guest_memory_layout::LAUNCH.auxiliary.has_fork_group() { return; }
     static SOURCE_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static CHILD_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     #[cfg(peer_image_test)]
@@ -1710,7 +1710,7 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
 
 #[test]
 fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
-    if !(LAUNCH.container || LAUNCH.launch_fork_group || LAUNCH.image_memory_mib > 64) { return; }
+    if !(LAUNCH.container || LAUNCH.auxiliary.has_fork_group() || LAUNCH.image_memory_mib > 64) { return; }
     static SOURCE_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static TARGET_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static SOURCE: GuestRam = GuestRam::with_linux_pages(&SOURCE_BANK);
@@ -1753,7 +1753,7 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     assert_eq!(fork_ept.permissions(code), 1);
     assert_eq!(fork_ept.permissions(code + guest_memory::LINUX_END), 5);
     assert!(!TARGET.user_range(code, 1, true));
-    if guest_memory_layout::FORK_GROUP_ENABLED {
+    if guest_memory_layout::LAUNCH.auxiliary.has_fork_group() {
         let old_generation = TARGET.ept_generation();
         let grant = resource_manager_calls::PAGE_WINDOW;
         fork_ept.set_grant(&TARGET, 0, Some(true)).unwrap();

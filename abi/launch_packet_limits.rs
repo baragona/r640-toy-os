@@ -6,7 +6,7 @@
 pub const MAIN: u64 = 0;
 pub const STREAM_WRITER: u64 = 1;
 pub const STORAGE_WRITER: u64 = 2;
-pub const RECOVERY_CLIENT: u64 = 3;
+pub const STORAGE_READER: u64 = 3;
 pub const EXEC: u64 = 4;
 // Launch packet limits shared with workloads/embed_workload_files.py.
 // argv and envp share 479 slots. Adding auxiliary entries grows the

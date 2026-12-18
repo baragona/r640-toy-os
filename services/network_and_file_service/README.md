@@ -28,6 +28,7 @@ Current limitations: each service instance is trusted by the clients it serves. 
 - [tmpfs.rs](tmpfs.rs) — Build-time tmpfs budgets and mount paths.
 - [tmpfs_file_storage.rs](tmpfs_file_storage.rs) — Block allocator for tmpfs file contents.
 - [directory_rename.rs](directory_rename.rs) — Renames a tmpfs directory subtree.
+- [pipe_queue.rs](pipe_queue.rs) — Shared ring storage and pipe read/write rules.
 - [named_pipe.rs](named_pipe.rs) — Bounded FIFO buffer for named pipes.
 - [in_memory_database_file.rs](in_memory_database_file.rs) — Fixed-size writable file for SQLite workloads.
 - [stream_bridge.rs](stream_bridge.rs) — Duplex channel between an SSH session and the shell VM.

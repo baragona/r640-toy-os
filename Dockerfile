@@ -135,18 +135,18 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
     if [ "$LINUX_EXECUTABLE" = node ] || [ "$LINUX_MODE" = jit ]; then export RESERVE_JIT_RANGE=1; fi && \
     linux_shim/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guest_build/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
-    for stream_writer in 0 1; do \
-        env -u LAUNCH_FORK_GROUP -u LAUNCH_EXEC -u LAUNCH_RECOVERY -u LAUNCH_CONTENTION \
+    for auxiliary in "" stream-writer; do \
+        env -u LAUNCH_EXEC -u STORAGE_BARRIER \
             -u PRIMARY_FORK -u PRIMARY_FORK_THREADS -u PEER_FORK -u SECOND_STREAM_FORK -u LOOPBACK_FORK \
-            -u LOOPBACK_IMAGE_FILES -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 IMAGE_CONTAINER=0 STREAM_WRITER_GRANTED="$stream_writer" rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
+            -u LOOPBACK_IMAGE_FILES -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 IMAGE_CONTAINER=0 AUXILIARY_GRANT="$auxiliary" sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
     if [ "$LINUX_MODE" = container ]; then \
         for client in 0 $(if [ "$SHARED_LOOPBACK" = 1 ]; then echo 1; fi); do \
             port=$PEER_LISTEN_PORT; if [ "$client" = 1 ]; then port=$LINUX_LISTEN_PORT; fi; \
-            LOOPBACK_CLIENT="$client" STREAM_PEER_IPV4="$PEER_IPV4" STREAM_PEER_PORT="$port" rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \
+            LOOPBACK_CLIENT="$client" STREAM_PEER_IPV4="$PEER_IPV4" STREAM_PEER_PORT="$port" sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \
         done; \
     fi && \
-    TMPDIR=/run/monitor-tests rustc --edition=2021 -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes $peer_test --test monitor/monitor_tests.rs -o /run/monitor-tests/check && RUST_MIN_STACK=16777216 /run/monitor-tests/check && rm /run/monitor-tests/check && \
+    TMPDIR=/run/monitor-tests sh guest_build/host_test.sh -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes $peer_test --test monitor/monitor_tests.rs -o /run/monitor-tests/check && RUST_MIN_STACK=16777216 /run/monitor-tests/check && rm /run/monitor-tests/check && \
     cargo clippy --locked --release --target x86_64-unknown-uefi --message-format=short && \
     cargo build --locked --release --target x86_64-unknown-uefi && \
     mkdir /tmp/selected-linux && cp "$LINUX_HTTPD" /tmp/selected-linux/
@@ -182,15 +182,15 @@ RUN --mount=type=bind,target=/checkout cd /checkout && \
     PRIVATE_STREAM=1 STREAM_PEER_IPV4=0x0a4e0003 STREAM_PEER_PORT=8000 \
     SHARED_LOOPBACK=1 EXTRA_STREAM_CONNECTIONS=11 \
     TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null && \
-    LOOPBACK_CLIENT=1 rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
+    LOOPBACK_CLIENT=1 sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/loopback-check && /tmp/loopback-check --test-threads=1 && \
     EVENT_DESCRIPTORS=48 EVENT_OBJECTS=128 LOOPBACK_CLIENT=1 SECOND_STREAM_IPV4=0x0a4e0004 SECOND_STREAM_PORT=8001 \
     SECOND_STREAM_IMAGE_FILES=/tmp/package.rs LOOPBACK_IMAGE_FILES=/tmp/package.rs \
-    rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
+    sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/client-check && /tmp/client-check --test-threads=1 && \
     EVENT_OBJECTS=258 LOCAL_STREAM_BUFFERS=16 LOOPBACK_CLIENT=0 SECOND_STREAM_IPV4=0x0a4e0004 SECOND_STREAM_PORT=8001 \
     SECOND_STREAM_IMAGE_FILES=/tmp/package.rs LOOPBACK_IMAGE_FILES=/tmp/package.rs \
-    rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
+    sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/listener-check && /tmp/listener-check --test-threads=1
 
 FROM scratch AS production

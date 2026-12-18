@@ -201,9 +201,9 @@ pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
 pub const HAS_JIT_RESERVATION: bool = LAUNCH.reserve_jit_range;
 pub const LINUX_END: usize = if shim_local_syscalls::LARGE_PROCESS {
-    assert!(super::guest_memory_layout::FORK_GROUP_ENABLED || super::guest_memory_layout::PRIVATE_ETHERNET);
+    assert!(LAUNCH.auxiliary.has_fork_group() || super::guest_memory_layout::PRIVATE_ETHERNET);
     shim_local_syscalls::PROCESS_MEMORY_MIB << 20
-} else if HAS_JIT_RESERVATION || super::guest_memory_layout::FORK_GROUP_ENABLED || super::guest_memory_layout::PRIVATE_ETHERNET
+} else if HAS_JIT_RESERVATION || LAUNCH.auxiliary.has_fork_group() || super::guest_memory_layout::PRIVATE_ETHERNET
     || LAUNCH.image_memory_mib > 64 {
     // The second image has its own interpreter and imports, even when the primary is Redis.
     128 << 20
@@ -473,8 +473,8 @@ impl LinuxPages {
     }
 }
 
-pub const MEMORY_BANKS: usize = super::guest_memory_layout::ADDITIONAL_PROCESSES + super::guest_memory_layout::FORK_VM_COUNT + super::guest_memory_layout::PRIVATE_ETHERNET as usize + 1 + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::EXEC_CHILD) as usize
-    + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::FORK_GROUP_ENABLED || LAUNCH.stream_writer) as usize;
+pub const MEMORY_BANKS: usize = super::guest_memory_layout::ADDITIONAL_PROCESSES + super::guest_memory_layout::FORK_VM_COUNT + super::guest_memory_layout::PRIVATE_ETHERNET as usize + 1 + (LAUNCH.auxiliary.has_storage_pair() || super::guest_memory_layout::EXEC_CHILD) as usize
+    + (LAUNCH.auxiliary.has_storage_pair() || LAUNCH.auxiliary.has_fork_group() || LAUNCH.auxiliary.has_stream_writer()) as usize;
 static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
 
@@ -801,7 +801,7 @@ impl GuestRam {
     }
     fn limit(&self) -> usize {
         if self.high().is_none() { return STACK_TOP; }
-        if super::guest_memory_layout::PRIVATE_ETHERNET && !super::guest_memory_layout::FORK_GROUP_ENABLED
+        if super::guest_memory_layout::PRIVATE_ETHERNET && !LAUNCH.auxiliary.has_fork_group()
             && !core::ptr::eq(self.rpc_endpoints(), &PEER_ENDPOINTS) {
             return LINUX_END.min(APPLICATION_END);
         }

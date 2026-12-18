@@ -1,9 +1,9 @@
 # IPC Loom and fuzz checks
 
 This standalone Cargo crate (`byte-ring-checks`) model-checks the memory ordering
-of the shared IPC code in [`ipc/`](../README.md). It includes `byte_ring.rs`,
-`shared_region.rs`, `reply_wait.rs` and related files via `#[path]`, so the
-tested code is exactly what the monitor and guests build.
+of the shared IPC code in [`ipc/`](../README.md). Its manifest builds the [IPC library](../lib.rs)
+with Loom atomics for ordering tests and ordinary atomics for the record fuzzer.
+The freestanding build has no model-checker dependencies.
 
 Run the Loom models with `RUSTFLAGS='--cfg loom' cargo test --release`. The
 fuzz target needs cargo-fuzz and the optional `libfuzzer-sys` feature.

@@ -119,7 +119,7 @@ impl SocketService<'_> {
             IOCTL => -25,
             FCNTL if b == F_SETOWN => self.events.set_async_owner(fd, c, self.process_id(process)),
             SOCKET
-                if (crate::shared_memory_mappings::guest_memory_layout::FORK_GROUP_ENABLED
+                if (crate::shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_fork_group()
                     || crate::shared_memory_mappings::guest_memory_layout::LAUNCH.container)
                     && fd == 1
                     && c == 0

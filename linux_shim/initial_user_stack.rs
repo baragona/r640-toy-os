@@ -37,7 +37,7 @@ pub fn prepare(
     header: &mut [u64; super::argv_environment_staging::STACK_WORDS],
 ) -> Option<()> {
     // The shim chooses argv and envp for the supplied executable variant.
-    use super::launch_packet_limits::{MAIN, STREAM_WRITER, RECOVERY_CLIENT, STORAGE_WRITER};
+    use super::launch_packet_limits::{MAIN, STREAM_WRITER, STORAGE_READER, STORAGE_WRITER};
     let role = boot.variant;
     if role == super::launch_packet_limits::EXEC {
         return super::argv_environment_staging::initialize(header, boot.aux_image()?, random, boot.exec_counts, boot.exec_filename);
@@ -46,7 +46,7 @@ pub fn prepare(
         STREAM_WRITER => workload::STREAM_ARGS,
         MAIN => workload::ARGS,
         STORAGE_WRITER => workload::WRITER_ARGS,
-        RECOVERY_CLIENT => workload::READER_ARGS,
+        STORAGE_READER => workload::READER_ARGS,
         _ => return None,
     };
     if args.is_empty() { return None; }

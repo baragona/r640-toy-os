@@ -3,12 +3,8 @@
 // broadcast byte_rings and compares against independent byte queues.
 #![no_main]
 
-#[allow(dead_code)]
-#[path = "../byte_ring.rs"]
-mod byte_ring;
-#[allow(dead_code)]
-#[path = "../shared_region.rs"]
-mod shared_region;
+use toy_ipc::byte_ring;
+use toy_ipc::shared_region;
 use std::{collections::VecDeque, sync::atomic::{AtomicU8, AtomicU32}};
 use libfuzzer_sys::fuzz_target;
 

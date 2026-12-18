@@ -12,8 +12,7 @@ use super::{
     forwarded_linux_syscalls::{self, exit_route, SyscallRoute},
     guest_memory::{self, ExtendedPageTable, GuestRam, PageTable},
     guest_memory_layout::{
-        self, is_application_fork_vm, ComponentKind, DEVICE_HANDLE, DIAGNOSTIC, RPC_ENDPOINT_BASE, PEER_RPC_ENDPOINT_HANDLE, FORK_GROUP_ENABLED,
-        FILE_RECOVERY_TEST,
+        self, is_application_fork_vm, ComponentKind, DEVICE_HANDLE, DIAGNOSTIC, RPC_ENDPOINT_BASE, PEER_RPC_ENDPOINT_HANDLE,
     },
     i350_mmio_grant::I350Device,
     monitor_lock::MonitorLock,
@@ -76,73 +75,10 @@ static FORK_GROUP: ForkGroupLifecycle = ForkGroupLifecycle::new();
 static FORK_GROUP_EXEC_PID: AtomicU32 = AtomicU32::new(0);
 const RESTART_ON_TEMPFAIL: bool =
     LAUNCH.linux_restart_on_tempfail;
-const _: () = assert!(!RESTART_ON_TEMPFAIL || FORK_GROUP_ENABLED);
+const _: () = assert!(!RESTART_ON_TEMPFAIL || LAUNCH.auxiliary.has_fork_group());
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
-const BASE_COMPONENTS: [ComponentKind; 5] = [
-    if guest_memory_layout::EXEC_CHILD {
-        ComponentKind::Process(ProcessGrants::EXEC_GROUP)
-    } else if FILE_RECOVERY_TEST {
-        ComponentKind::Process(ProcessGrants::RESERVED_EXEC)
-    } else {
-        ComponentKind::Process(ProcessGrants::RESPONSE)
-    },
-    ComponentKind::Service,
-    if guest_memory_layout::PRIVATE_ETHERNET {
-        ComponentKind::Process(ProcessGrants::SHARED_POOL)
-    } else {
-        ComponentKind::NicDriver
-    },
-    if guest_memory_layout::PRIVATE_ETHERNET {
-        ComponentKind::Service
-    } else if FORK_GROUP_ENABLED {
-        ComponentKind::Process(ProcessGrants::FORK_GROUP)
-    } else if LAUNCH.stream_writer {
-        ComponentKind::Process(ProcessGrants::stream_writer())
-    } else if FILE_RECOVERY_TEST {
-        ComponentKind::Process(ProcessGrants::single(crate::guest_memory_layout::AUXILIARY_ENDPOINT))
-    } else {
-        ComponentKind::Process(ProcessGrants::AUXILIARY_RESPONSE)
-    },
-    ComponentKind::Process(ProcessGrants::APPLICATION),
-];
-const ORIGINAL_VMS: usize = BASE_COMPONENTS.len();
-const UPSTREAM_PROCESS: usize = ORIGINAL_VMS + guest_memory_layout::FORK_VM_COUNT;
-const COMPANION_PROCESS: usize = UPSTREAM_PROCESS + 2;
-const EXTRA_VMS: usize = 2 * guest_memory_layout::ADDITIONAL_PROCESSES;
-const VM_COUNT: usize = UPSTREAM_PROCESS + EXTRA_VMS;
-const COMPONENTS: [ComponentKind; VM_COUNT] = {
-    let mut components = [ComponentKind::Process(ProcessGrants::APPLICATION); VM_COUNT];
-    let mut i = 0;
-    while i < VM_COUNT {
-        components[i] = match i {
-            _ if i >= UPSTREAM_PROCESS && (i - UPSTREAM_PROCESS) % 2 == 0 => ComponentKind::Process(ProcessGrants::from_image(
-                guest_memory_layout::ImageGrant::from_layout(process_index(i), &guest_memory_layout::PROCESS_LAYOUTS).unwrap(),
-            )),
-            _ if i >= UPSTREAM_PROCESS => ComponentKind::Service,
-            _ if i < ORIGINAL_VMS => BASE_COMPONENTS[i],
-            _ => ComponentKind::Process(ProcessGrants::for_fork_vm(i - ORIGINAL_VMS)),
-        };
-        i += 1;
-    }
-    components
-};
-const IMAGES: [&[u8]; 5] = [
-    if FILE_RECOVERY_TEST {
-        include_bytes!(env!("LINUX_HTTPD"))
-    } else {
-        include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf"))
-    },
-    include_bytes!(concat!(env!("GUEST_DIR"), "/service.elf")),
-    include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
-    if LAUNCH.stream_writer {
-        include_bytes!(env!("SHELL_ELF"))
-    } else if FILE_RECOVERY_TEST || FORK_GROUP_ENABLED {
-        include_bytes!(env!("LINUX_HTTPD"))
-    } else {
-        include_bytes!(concat!(env!("GUEST_DIR"), "/auxiliary.elf"))
-    },
-    include_bytes!(env!("LINUX_HTTPD")),
-];
+mod component_layout;
+use component_layout::{process_index, ORIGINAL_VMS, UPSTREAM_PROCESS, COMPANION_PROCESS, EXTRA_VMS, VM_COUNT, COMPONENTS, IMAGES};
 const LINUX_ID: usize = 4;
 const FORK_VM_QUEUE_BASE: usize = LINUX_ID + guest_memory_layout::APPLICATION_THREADS;
 const VCPUS: usize = FORK_VM_QUEUE_BASE
@@ -224,9 +160,6 @@ impl ProcessImage {
 }
 static PROCESS_IMAGES: [ProcessImage; guest_memory_layout::ADDITIONAL_PROCESSES] =
     include!(concat!(env!("GUEST_DIR"), "/process-images.rs"));
-const fn process_index(vm: usize) -> usize {
-    (vm - UPSTREAM_PROCESS) / 2
-}
 static AUXILIARY_THREADS: MonitorLock<thread_group::ThreadGroup> = MonitorLock::new(
     thread_group::ThreadGroup::with_endpoint(guest_memory_layout::AUXILIARY_ENDPOINT, 1),
 );
@@ -2029,7 +1962,7 @@ fn handle_vfork_exec(
         && !guest_memory_layout::EXEC_AFTER_LISTEN
         && role == ComponentKind::Process(ProcessGrants::APPLICATION)
         && thread_index == 0;
-    if is_application_exec || FORK_GROUP_ENABLED && matches!(role, ComponentKind::Process(ProcessGrants::FORK_GROUP) | ComponentKind::Process(ProcessGrants::APPLICATION)) {
+    if is_application_exec || LAUNCH.auxiliary.has_fork_group() && matches!(role, ComponentKind::Process(ProcessGrants::FORK_GROUP) | ComponentKind::Process(ProcessGrants::APPLICATION)) {
         if nr == 59
             && guest_memory_layout::EXEC_CHILD
             && role == ComponentKind::Process(ProcessGrants::FORK_GROUP)

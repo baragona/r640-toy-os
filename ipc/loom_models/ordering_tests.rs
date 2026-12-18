@@ -4,9 +4,7 @@
 #[cfg(not(loom))]
 compile_error!("run with RUSTFLAGS='--cfg loom'");
 
-#[allow(dead_code)]
-#[path = "../byte_ring.rs"]
-mod byte_ring;
+use toy_ipc::byte_ring;
 use loom::{sync::{Arc, atomic::{AtomicU8, AtomicU32}}, thread};
 
 #[test]
@@ -69,9 +67,7 @@ fn fast_reader_cannot_release_a_slow_readers_entry() {
     });
 }
 
-#[allow(dead_code)]
-#[path = "../shared_region.rs"]
-mod shared_region;
+use toy_ipc::shared_region;
 
 #[test]
 fn departing_reader_can_delay_only_the_racing_publication() {
@@ -213,9 +209,7 @@ fn broadcast_checks_both_endpoints_even_when_the_region_stays_open() {
     }
 }
 
-#[allow(dead_code)]
-#[path = "../vcpu_doorbells.rs"]
-mod vcpu_doorbells;
+use toy_ipc::vcpu_doorbells;
 
 #[test]
 fn notification_racing_park_publishes_data_without_disturbing_neighbors() {
@@ -289,8 +283,7 @@ fn a_retired_writer_cannot_turn_closure_into_a_cursor_error() {
     });
 }
 
-#[path = "../reply_wait.rs"]
-mod reply_wait;
+use toy_ipc::reply_wait;
 
 #[test]
 fn racing_reply_cannot_leave_a_socket_parked() {

@@ -9,13 +9,8 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
-#[path = "reply_wait.rs"]
-mod reply_wait;
+use crate::{byte_ring, reply_wait, shared_region};
 pub use reply_wait::PollWait;
-#[path = "byte_ring.rs"]
-pub mod byte_ring;
-#[path = "shared_region.rs"]
-pub mod shared_region;
 #[path = "local_stream.rs"]
 pub mod local_stream;
 #[path = "stream_read_ahead.rs"]

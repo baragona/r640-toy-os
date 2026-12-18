@@ -8,9 +8,9 @@ use super::{CLOCK, CommandLine, StreamEndpoints, timed_endpoints};
 
 /// A point-to-point Ethernet grant. Each service writes its transmit page and
 /// reads the other end's transmit page. Neither end receives a physical NIC.
-pub struct EthernetPair(pub(super) [RpcPage; 2], pub(super) guest_memory_layout::shared_region::RegionControl, pub(super) [StreamEndpoints; 2]);
+pub struct EthernetPair(pub(super) [RpcPage; 2], pub(super) toy_ipc::shared_region::RegionControl, pub(super) [StreamEndpoints; 2]);
 impl EthernetPair {
-    pub const fn new() -> Self { Self([const { RpcPage::empty() }; 2], guest_memory_layout::shared_region::RegionControl::pair(), [const { StreamEndpoints::empty() }; 2]) }
+    pub const fn new() -> Self { Self([const { RpcPage::empty() }; 2], toy_ipc::shared_region::RegionControl::pair(), [const { StreamEndpoints::empty() }; 2]) }
 }
 #[derive(Clone, Copy)]
 pub enum EthernetEnd { First, Second }

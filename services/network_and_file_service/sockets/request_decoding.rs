@@ -215,7 +215,7 @@ impl SocketService<'_> {
         let outbound = (self.listener == ListenerState::Dialing && fd == listener_fd)
             || (fd == self.streams[DIAL_STREAM_INDEX].fd
                 && self.streams[DIAL_STREAM_INDEX].client.is_some());
-        let stream_writer = LAUNCH.stream_writer && self.endpoint_index == BASE_THREAD_CAPACITY - 1;
+        let stream_writer = LAUNCH.auxiliary.has_stream_writer() && self.endpoint_index == BASE_THREAD_CAPACITY - 1;
         let process = usize::from(
             SharedMappings::socket_endpoint(self.endpoint_index)
                 .socket_control()
@@ -296,7 +296,7 @@ impl SocketService<'_> {
         } else {
             fd
         };
-        let inetd_fd = LAUNCH.stream_writer
+        let inetd_fd = LAUNCH.auxiliary.has_stream_writer()
             && !stream_writer
             && matches!(fd, 0 | 1)
             && matches!(

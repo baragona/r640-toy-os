@@ -190,7 +190,7 @@ impl SocketService<'_> {
             PWRITE if c == body.len() as u64 => {
                 #[cfg(linux_diagnostic)]
                 let interrupt =
-                    crate::shared_memory_mappings::guest_memory_layout::FILE_RECOVERY_TEST
+                    crate::shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_storage_pair()
                         && self.endpoint_index == 3
                         && self.files.journaled_overwrite(fd, b, body);
                 let result = self.files.pwrite(fd, b, body);
@@ -313,8 +313,8 @@ impl SocketService<'_> {
         let result = match nr {
             #[cfg(linux_diagnostic)]
             OPENAT | NEWFSTATAT
-                if crate::shared_memory_mappings::guest_memory_layout::FILE_LOCK_CONTENTION_TEST
-                    && self.endpoint_index == 3 && body == b"/hold" =>
+                if crate::shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.storage_barrier().map(str::as_bytes) == Some(body)
+                    && self.endpoint_index == 3 =>
             {
                 // Withhold this reply so the writer stays alive holding its transaction.
                 self.writer_holds_lock = true;

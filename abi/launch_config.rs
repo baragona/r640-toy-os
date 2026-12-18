@@ -77,11 +77,49 @@ impl NetworkGrant {
     }
 }
 
+/// The auxiliary VM has one owner. Storage clients also reserve the exec
+/// endpoint for a reader, released on writer exit or at a path barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuxiliaryGrant {
+    None,
+    ForkGroup,
+    StreamWriter,
+    StoragePair { barrier: Option<&'static str> },
+}
+
+impl AuxiliaryGrant {
+    const fn parse(kind: Option<&str>, barrier: Option<&'static str>) -> Self {
+        let name = match kind { Some(name) => name, None => "" };
+        match (name.as_bytes(), barrier) {
+            (b"", None) => Self::None,
+            (b"fork-group", None) => Self::ForkGroup,
+            (b"stream-writer", None) => Self::StreamWriter,
+            (b"storage-pair", path) => {
+                if let Some(path) = path {
+                    assert!(matches!(path.as_bytes(), [b'/', _, ..]));
+                }
+                Self::StoragePair { barrier: path }
+            }
+            _ => panic!("incompatible auxiliary grant and storage barrier"),
+        }
+    }
+
+    pub const fn has_fork_group(self) -> bool { matches!(self, Self::ForkGroup) }
+    pub const fn has_stream_writer(self) -> bool { matches!(self, Self::StreamWriter) }
+    pub const fn has_storage_pair(self) -> bool { matches!(self, Self::StoragePair { .. }) }
+    pub const fn storage_barrier(self) -> Option<&'static str> {
+        match self {
+            Self::StoragePair { barrier } => barrier,
+            _ => None,
+        }
+    }
+}
+
 pub struct LaunchConfig {
     pub container_tmpfs_mib: Option<&'static str>,
     pub toy_gateway: Option<&'static str>,
     pub toy_ipv4: Option<&'static str>,
-    pub stream_writer: bool,
+    pub auxiliary: AuxiliaryGrant,
     pub image_memory_mib: usize,
     pub image_heap_pages: usize,
     pub container: bool,
@@ -104,10 +142,7 @@ pub struct LaunchConfig {
     pub extra_stream_connections: ResourceBudget,
     pub fork_vm_cpu_masks: Option<&'static str>,
     pub initial_stack_pages: ResourceBudget,
-    pub launch_contention: bool,
     pub launch_exec: bool,
-    pub launch_fork_group: bool,
-    pub launch_recovery: bool,
     pub linux_core_threads: usize,
     pub linux_diagnostic: bool,
     pub linux_exec_threads: usize,
@@ -172,7 +207,7 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     container_tmpfs_mib: option_env!("CONTAINER_TMPFS_MIB"),
     toy_gateway: option_env!("TOY_GATEWAY"),
     toy_ipv4: option_env!("TOY_IPV4"),
-    stream_writer: enabled(option_env!("STREAM_WRITER_GRANTED")),
+    auxiliary: AuxiliaryGrant::parse(option_env!("AUXILIARY_GRANT"), option_env!("STORAGE_BARRIER")),
     image_memory_mib: optional_count(option_env!("IMAGE_MEMORY_MIB"), 128),
     image_heap_pages: optional_count(option_env!("IMAGE_HEAP_PAGES"), 32768),
     container: enabled(option_env!("IMAGE_CONTAINER")),
@@ -195,10 +230,7 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     extra_stream_connections: ResourceBudget::parse(option_env!("EXTRA_STREAM_CONNECTIONS")),
     fork_vm_cpu_masks: option_env!("WORKER_CPU_MASKS"),
     initial_stack_pages: ResourceBudget::parse(option_env!("INITIAL_STACK_PAGES")),
-    launch_contention: option_env!("LAUNCH_CONTENTION").is_some(),
     launch_exec: option_env!("LAUNCH_EXEC").is_some(),
-    launch_fork_group: option_env!("LAUNCH_FORK_GROUP").is_some(),
-    launch_recovery: option_env!("LAUNCH_RECOVERY").is_some(),
     linux_core_threads: budget(option_env!("LINUX_CORE_THREADS"), 1, THREAD_CONTEXT_LIMIT),
     linux_diagnostic: enabled(option_env!("LINUX_DIAGNOSTIC")),
     linux_exec_threads: budget(option_env!("LINUX_EXEC_THREADS"), 1, THREAD_CONTEXT_LIMIT),
@@ -275,4 +307,22 @@ fn network_grants_and_resource_defaults() {
     assert!(matches!(NetworkGrant::parse(Some("loopback")), NetworkGrant::Loopback));
     assert_eq!(ResourceBudget::parse(Some("")).resolve(3, 4), 3);
     assert_eq!(ResourceBudget::parse(Some("4")).resolve(3, 4), 4);
+}
+
+#[test]
+fn auxiliary_grants_select_one_owner() {
+    use AuxiliaryGrant as Grant;
+    assert_eq!(Grant::parse(None, None), Grant::None);
+    assert!(Grant::parse(Some("fork-group"), None).has_fork_group());
+    assert!(Grant::parse(Some("stream-writer"), None).has_stream_writer());
+    let pair = Grant::parse(Some("storage-pair"), Some("/ready"));
+    assert!(pair.has_storage_pair());
+    assert_eq!(pair.storage_barrier(), Some("/ready"));
+    assert_eq!(Grant::parse(Some("storage-pair"), None).storage_barrier(), None);
+}
+
+#[test]
+#[should_panic]
+fn a_stream_writer_cannot_receive_a_storage_barrier() {
+    AuxiliaryGrant::parse(Some("stream-writer"), Some("/ready"));
 }

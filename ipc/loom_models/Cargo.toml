@@ -9,10 +9,19 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
+# Compile the same library root with instrumented atomics. The standalone
+# manifest keeps model dependencies out of the freestanding lockfile.
+[lib]
+name = "toy_ipc"
+path = "../lib.rs"
+test = false
+doctest = false
+
 [dependencies]
+toy-abi = { path = "../../abi" }
 libfuzzer-sys = { version = "0.4", optional = true }
 
-[dev-dependencies]
+[target.'cfg(loom)'.dependencies]
 loom = "0.7"
 
 [lints.rust]

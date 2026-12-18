@@ -2,7 +2,7 @@
 //! Dispatch syscall exits and publish the resulting process state.
 use super::{
     AtomicU64, BELLS, COMPONENTS, ComponentKind, DIAGNOSTIC, EXEC_GROUP_THREADS, EXEC_LEASE,
-    EXIT_PAGES, FORK_GROUP, FORK_GROUP_ENABLED, FORK_THREADS, FORK_VMS, FORK_VM_QUEUE_BASE,
+    EXIT_PAGES, FORK_GROUP, FORK_THREADS, FORK_VMS, FORK_VM_QUEUE_BASE,
     ForkState, GuestRam, LAUNCH, LINUX_ID, ORIGINAL_VMS, Ordering, PROFILE, ProcessGrants,
     QUEUE_BASES, RAM, RESTART_ON_TEMPFAIL, RESTART_REQUESTED, RUN_START, THREADS, VCPU_SCHEDULES,
     VM_SCHEDULES, VmId, affinity, check_tables, core_rendezvous, elapsed_ms, fork_child,
@@ -114,7 +114,7 @@ fn handle_process_call(
         cpu.regs.gpr[0] = result;
         return Some(true);
     }
-    if FORK_GROUP_ENABLED
+    if LAUNCH.auxiliary.has_fork_group()
         && matches!(role, ComponentKind::Process(ProcessGrants::APPLICATION) | ComponentKind::Process(ProcessGrants::EXEC_GROUP))
         && nr == 56
         && arg == 0x0120_0011
