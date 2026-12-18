@@ -149,7 +149,7 @@ struct UnixName {
 // Pending descriptor transfers use one discard bit per description.
 // Both ends reserve receive space at connection time. Only streams consume it.
 use crate::shared_memory_mappings::guest_memory_layout::{
-    EVENT_METADATA_BYTES, LOCAL_STREAM_BUFFERS as STREAM_BUFFERS,
+    PackageDescriptorPool, EVENT_METADATA_BYTES, LOCAL_STREAM_BUFFERS as STREAM_BUFFERS,
 };
 const _: () = assert!(
     OBJECTS * (size_of::<Option<EventDescriptor>>() + 2 * size_of::<PollWatch>())
@@ -160,6 +160,7 @@ const _: () = assert!(STREAM_BUFFERS >= 2);
 pub struct EventDescriptors<'a> {
     handles: DescriptorTables<EventIndex, { SOCKET_END as usize }>,
     pipes: &'a PipeBuffers,
+    packages: PackageDescriptorPool<'a>,
     watches: WatchTable,
     objects: [Option<EventDescriptor>; OBJECTS],
     streams: [PipeQueue<LOCAL_BYTES>; STREAM_BUFFERS],
@@ -178,9 +179,9 @@ impl DescriptorPool for EventDescriptors<'_> {
 
 impl<'a> EventDescriptors<'a> {
     #[cfg(test)]
-    pub fn new() -> Self { Self::with_buffers(Box::leak(Box::new(PipeBuffers::new()))) }
-    pub const fn with_buffers(pipes: &'a PipeBuffers) -> Self {
-        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, watches: WatchTable::EMPTY, objects: [None; OBJECTS], streams: [const { PipeQueue::EMPTY }; STREAM_BUFFERS], rights: descriptor_passing_scm_rights::DescriptorQueues::EMPTY, names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
+    pub fn new() -> Self { Self::with_buffers(Box::leak(Box::new(PipeBuffers::new())), PackageDescriptorPool::replies(&[])) }
+    pub const fn with_buffers(pipes: &'a PipeBuffers, packages: PackageDescriptorPool<'a>) -> Self {
+        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, packages, watches: WatchTable::EMPTY, objects: [None; OBJECTS], streams: [const { PipeQueue::EMPTY }; STREAM_BUFFERS], rights: descriptor_passing_scm_rights::DescriptorQueues::EMPTY, names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         if process >= PROCESS_TABLES { return None; }
@@ -200,6 +201,7 @@ impl<'a> EventDescriptors<'a> {
     pub fn shares_description(&self, fd: u64, process: usize, other: u64) -> bool {
         self.description(fd).is_some_and(|id| self.table_description(process, other) == Some(id))
     }
+    pub fn contains(&self, fd: u64) -> bool { self.description(fd).is_some() }
     fn index(&self, fd: u64) -> Option<usize> {
         self.description(fd).map(usize::from)
     }
@@ -251,9 +253,13 @@ impl<'a> EventDescriptors<'a> {
     fn install(&mut self, description: EventIndex, cloexec: bool) -> Option<u64> {
         let index = usize::from(description);
         let handles = &mut self.handles[self.process][BASE as usize..FD_LIMIT as usize];
-        // Prefer the corresponding slot when available, then reuse any hole.
-        let handle_index = if handles.get(index).is_some_and(Option::is_none) { index }
-            else { handles.iter().position(Option::is_none)? };
+        // Explicit dup2 targets can put an image handle in the event range.
+        // Consult the same table that fork, exec and close already update.
+        let packages = self.packages.table(self.process);
+        let free = |&i: &usize| handles[i].is_none()
+            && packages.is_none_or(|table| table.lookup(BASE + i as u64).is_none());
+        let handle_index = Some(index).filter(|&i| i < handles.len()).filter(free)
+            .or_else(|| (0..handles.len()).find(free))?;
         handles[handle_index] = Some(DescriptorEntry { description, cloexec });
         Some(BASE + handle_index as u64)
     }
@@ -266,7 +272,10 @@ impl<'a> EventDescriptors<'a> {
     fn add(&mut self, object: EventObject, flags: u64) -> Result<u64, i64> {
         if self.handles[self.process][BASE as usize..FD_LIMIT as usize].iter().all(Option::is_some) { return Err(-24); }
         let index = self.allocate(object, flags)?;
-        Ok(self.install(index, flags & CLOEXEC != 0).unwrap())
+        self.install(index, flags & CLOEXEC != 0).ok_or_else(|| {
+            self.objects[usize::from(index)] = None;
+            -24
+        })
     }
     pub fn create(&mut self, flags: u64) -> i64 {
         if flags & !CLOEXEC != 0 {

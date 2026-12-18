@@ -1763,6 +1763,26 @@ fn console_epoll(service: &mut sockets::SocketService) {
     assert_eq!(request(service, 0, [CLOSE, ep, 0, 0], &[]).0, 0);
 }
 
+fn image_alias_replaces_event(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::{CLOSE, DUP2, EVENTFD2};
+    if LAUNCH.auxiliary.has_stream_writer() { return; }
+    let table = shared_memory_mappings::SharedMappings::packages().table(0).unwrap();
+    let source = table.open(0, false).unwrap();
+    let event = [EVENTFD2, 0, 0, 0];
+    let target = u64::try_from(request(service, 0, event, &[]).0).unwrap();
+    assert_eq!(target, descriptor_layout::BASE);
+    assert_eq!(request(service, 0, [DUP2, source, target, 0], &[]).0, target as i64);
+    assert_eq!(request(service, 0, [CLOSE, source, 0, 0], &[]).0, 0);
+    let other = u64::try_from(request(service, 0, event, &[]).0).unwrap();
+    assert_ne!(target, other);
+    assert_eq!(table.lookup(target), Some((0, 0)));
+    for fd in [target, other] {
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    }
+    assert_eq!(request(service, 0, event, &[]).0, target as i64);
+    assert_eq!(request(service, 0, [CLOSE, target, 0, 0], &[]).0, 0);
+}
+
 fn image_alias_after_streams(service: &mut sockets::SocketService<'_>) {
     use descriptor_layout::{LOW_STREAMS, PROVISIONAL_END, STREAM_COUNT};
     use service_request_encoding::{CLOSE, DUP2};
@@ -1795,6 +1815,7 @@ fn socket_packets_and_ethernet_frames() {
     // including the fresh services used by the process inheritance tests.
     let cases: &[fn(&mut sockets::SocketService<'_>)] = &[
         image_alias_after_streams,
+        image_alias_replaces_event,
         preferred_socket_numbers,
         rpc_reply_backpressure,
         shared_file_mappings,

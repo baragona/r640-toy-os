@@ -332,8 +332,7 @@ impl SocketService<'_> {
             _ => None,
         };
         let event_fd = is_local
-            || (crate::event_loop_descriptors::BASE..crate::event_loop_descriptors::FD_LIMIT)
-                .contains(&fd);
+            || fd >= crate::event_loop_descriptors::BASE && self.events.contains(fd);
         let redirected_pipe = fd < crate::event_loop_descriptors::BASE && pipe_inode.is_some();
         let owns_listener = self.descriptors[process].listener.is_some();
         let duplicable =

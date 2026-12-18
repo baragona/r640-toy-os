@@ -426,7 +426,7 @@ impl<'a> SocketService<'a> {
             #[cfg(linux_diagnostic)]
             last_file: [0; 128],
             files: crate::open_files::OpenFiles::with_packages(SharedMappings::packages()),
-            events: crate::event_loop_descriptors::EventDescriptors::with_buffers(&buffers.pipes),
+            events: crate::event_loop_descriptors::EventDescriptors::with_buffers(&buffers.pipes, SharedMappings::packages()),
             descriptors: [DescriptorTable::INITIAL; PROCESS_TABLES],
             service_generation: 0,
             exited_generation: 0,
