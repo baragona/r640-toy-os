@@ -34,7 +34,7 @@ impl<'a, const COUNT: usize, const BYTES: usize> PrivateFrames<'a, COUNT, BYTES>
         transfer.apply(self.bytes, addr)
     }
 
-    // Clearing unmapped heap pages cannot make adjacent pages clean.
+    // Clearing a partial range cannot make adjacent pages clean.
     pub(super) fn clear(&mut self, range: Range<usize>) -> Option<()> {
         super::clear_exclusive(self.bytes.get_mut(range)?);
         Some(())
@@ -131,4 +131,23 @@ fn stopped_page_copy_marks_the_destination_for_exec() {
     let mut out = [1; PAGE];
     frames.transfer(MEMORY_BANK_BASE + PAGE, PageTransfer::Read(&mut out)).unwrap();
     assert_eq!(out, [0; PAGE]);
+}
+
+#[test]
+fn discard_preserves_neighbors_and_future_scrub_obligations() {
+    use super::{MemoryReset::Exec, PAGE};
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut bytes = [const { AtomicU8::new(0) }; PAGE * 3];
+    let mut frames = PrivateFrames::<1, { PAGE * 3 }>::new(&mut bytes).unwrap();
+    for byte in frames.expose(0..3 * PAGE).unwrap() {
+        byte.store(7, Relaxed);
+    }
+    assert!(frames.clear(PAGE..3 * PAGE + 1).is_none());
+    assert!(frames.bytes.iter().all(|b| b.load(Relaxed) == 7));
+    frames.clear(PAGE..2 * PAGE).unwrap();
+    for (page, expected) in frames.bytes.chunks_exact(PAGE).zip([7, 0, 7]) {
+        assert!(page.iter().all(|b| b.load(Relaxed) == expected));
+    }
+    frames.reset(3 * PAGE, Exec).unwrap();
+    assert!(frames.bytes.iter().all(|b| b.load(Relaxed) == 0));
 }

@@ -783,12 +783,9 @@ impl GuestRam {
     pub(super) fn low_bytes(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
         self.0.get(addr..addr.checked_add(len)?)
     }
-    fn zero(&self, addr: usize, len: usize) -> Option<()> {
-        self.with_backing(addr, len, |bytes| {
-            for byte in bytes { byte.store(0, Relaxed); }
-        })
-    }
-    fn clear_new_heap_pages(&self, start: usize, end: usize) -> Option<()> {
+    // Only unmapped pages or private mappings under the exclusive syscall
+    // route. All sibling vCPUs must be stopped before replacing live data.
+    fn clear_private_heap(&self, start: usize, end: usize) -> Option<()> {
         if start < HIGH_BASE || end > self.heap_end() || end > self.limit() { return None; }
         self.high()?.clear_bytes(start, end)
     }
@@ -936,7 +933,7 @@ impl GuestRam {
         {
             return old;
         }
-        if after > before && self.clear_new_heap_pages(before, after).and_then(|()| self.grant_heap_data(before, after)).is_none() { return old; }
+        if after > before && self.clear_private_heap(before, after).and_then(|()| self.grant_heap_data(before, after)).is_none() { return old; }
         for page in (before.min(after)..before.max(after)).step_by(PAGE) {
             if after > before {
                 self.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhys(page)));
@@ -1054,7 +1051,7 @@ impl GuestRam {
         let pages = floor / PAGE..self.heap_end() / PAGE;
         let first = free_pages::highest_run(pages, size / PAGE, |i| self.1[i].load(Relaxed) != 0)
             .ok_or(12)? * PAGE;
-        self.clear_new_heap_pages(first, first + size).ok_or(12)?;
+        self.clear_private_heap(first, first + size).ok_or(12)?;
         Ok((first, first + size))
     }
     pub fn map_file(&self, data: &[u8], offset: usize, addr: usize, len: usize, prot: u8, fixed: bool) -> Result<usize, i32> {
@@ -1124,7 +1121,7 @@ impl GuestRam {
         {
             return Err(12);
         }
-        self.zero(addr, end - addr).ok_or(12)?;
+        self.clear_private_heap(addr, end).ok_or(12)?;
         Ok(())
     }
     pub fn change_anonymous(&self, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
@@ -1182,7 +1179,7 @@ impl GuestRam {
         }
         for page in pages.clone() { self.revoke_file_exec(page); }
         if zero {
-            self.zero(addr, end - addr).ok_or(12)?;
+            self.clear_private_heap(addr, end).ok_or(12)?;
         }
         for page in pages {
             if zero || prot.is_none() {

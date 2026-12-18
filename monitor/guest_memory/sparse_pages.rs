@@ -343,7 +343,8 @@ impl SparsePages {
                     }
                 }
             }
-            ram.zero(frame, last - first).ok_or(ENOMEM)?;
+            let limit = frame.checked_add(last - first).ok_or(ENOMEM)?;
+            ram.clear_private_heap(frame, limit).ok_or(ENOMEM)?;
         }
         Ok(())
     }
