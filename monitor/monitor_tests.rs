@@ -1781,7 +1781,7 @@ fn fixed_fork_vm_elf_uses_private_pages_across_the_shared_mapping_window() {
     }
     elf[PAGE] = 0xc3;
     let mut ept = ExtendedPageTable::new();
-    let role = guest_memory_layout::ComponentKind::Process(ProcessGrants::for_fork_vm(2));
+    let role = guest_memory_layout::ComponentKind::Process(ProcessGrants::for_fork_vm(0));
     ept.init(&RAM, role, &elf).unwrap();
     for field in 0..guest_memory_layout::MAX_THREAD_CONTEXTS {
         let header = RAM.shim_context(field);

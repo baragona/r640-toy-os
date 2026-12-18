@@ -364,3 +364,18 @@ dedicated data pages. The services keep handshake flags on separate pages.
 Measure connected reads and writes separately from socket setup and close.
 Count syscall and copy-helper exits at both ends after connect and accept,
 and verify the bytes received in each direction before reporting a result.
+
+### Reuse after a process fault
+
+Build [fork_reuse_probe.S](fork_reuse_probe.S) as an x86-64 PIE with a packaged
+interpreter. Run it as the application in a private container pair with
+`PRIMARY_FORK=1 PRIMARY_FORK_THREADS=1 MONITOR_SERIAL=1 SYSCALL_EXITS=1`.
+Each child starts a helper that repeatedly opens and closes a socket. After
+the first completed pair the leader executes INT3. The parent checks the
+returned PID and SIGTRAP status before forking again. A final child exits 37.
+
+On nested QEMU/KVM on the R640, VM 5 reported twelve `00030005` exceptions
+then exit `00000025`. The parent made 13 fork and 13 wait4 calls and exited
+zero. Require all three observations. Helper RPC counts vary with scheduling.
+This exercises concurrent I/O without guaranteeing a pending reply at each
+trap. It does not exercise processes with live descendants.
