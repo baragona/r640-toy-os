@@ -7,7 +7,11 @@ Current limitations: each service instance is trusted by the clients it serves. 
 - [file_storage_mappings.rs](file_storage_mappings.rs) — Linker-backed storage for the image index and writable files.
 - [descriptor_layout.rs](descriptor_layout.rs) — Descriptor ranges and stream capacity.
 - [network_and_file_service.rs](network_and_file_service.rs) — Main loop: routes frames between the NIC driver, the TCP and socket stacks, demo guests and the workload.
-- [sockets.rs](sockets.rs) — Linux socket calls over TCP and local memory streams; dispatches per-process requests.
+- [sockets.rs](sockets.rs) selects an endpoint, restores parked calls, and completes or parks each request.
+- [request_decoding.rs](sockets/request_decoding.rs) resolves paths and captures the caller’s descriptor and stream state for one attempt. A retry resolves the original request again.
+- [request_dispatch.rs](sockets/request_dispatch.rs) checks local operations, redirected descriptors and standard streams in order before dispatching by operation.
+- [connection_calls.rs](sockets/connection_calls.rs) handles socket setup and options. [stream_calls.rs](sockets/stream_calls.rs) handles established streams and TCP output.
+- [descriptor_calls.rs](sockets/descriptor_calls.rs) handles duplication, flags and descriptor passing. [file_calls.rs](sockets/file_calls.rs) handles paths and file operations. [readiness_calls.rs](sockets/readiness_calls.rs) handles select, poll and epoll.
 - [tcp.rs](tcp.rs) — Small TCP implementation for listeners and outbound connections.
 - [ethernet_ipv4_udp.rs](ethernet_ipv4_udp.rs) — Address configuration, checksums and ARP, ICMP echo and UDP replies.
 - [ipv4_route_config.rs](ipv4_route_config.rs) — Next-hop selection and ARP request building and parsing.
