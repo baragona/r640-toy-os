@@ -27,6 +27,8 @@ class WorkspaceLayers(unittest.TestCase):
     def test_workspace_safety_policy(self):
         workspace = tomllib.loads((self.root / "Cargo.toml").read_text())
         lints = workspace["workspace"]["lints"]
+        clippy = tomllib.loads((self.root / "clippy.toml").read_text())
+        self.assertEqual(clippy["too-many-lines-threshold"], 80)
         for tool, required in {
             "rust": ("unsafe_code", "unsafe_op_in_unsafe_fn"),
             "clippy": ("undocumented_unsafe_blocks", "missing_safety_doc",

@@ -27,3 +27,18 @@ also ships a minimal vDSO for clock reads. `build_shim.sh` produces
 - [socket_control_messages.rs](../linux_abi/socket_control_messages.rs): SCM_RIGHTS/ucred translation.
 - [clock_resolution.rs](../linux_abi/clock_resolution.rs): locally served clock IDs and resolution.
 - [vdso.rs](vdso.rs) / [vdso.ld](vdso.ld): the vDSO source and its linker script.
+
+## First filesystem move
+
+Start with private tmpfs file contents. Keep path lookup, open descriptions
+and shared offsets in the service while forked processes still occupy separate
+VMs. A per-process copy of that state would let a child miss a parent's write
+or keep using blocks after another process truncates the file.
+
+The first target is repeated positional reads from a private file. Grant
+the shim a read-only view of the file's pages and length, tied to its open
+description. Revoke the view before changing the layout, recycling blocks
+or reusing the descriptor. Keep the existing service path for shared mounts
+and files without a valid view. Check short reads, holes, EOF, truncate and
+descriptor reuse against Linux, then measure VM exits per read. Today all
+of these reads still go through the service.

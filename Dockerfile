@@ -8,7 +8,7 @@ FROM scratch AS linux-payload
 FROM --platform=$BUILDPLATFORM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS http-build
 RUN rustup component add clippy && rustup target add x86_64-unknown-uefi x86_64-unknown-none x86_64-unknown-linux-musl
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock clippy.toml ./
 COPY abi ./abi
 COPY workloads ./workloads
 COPY linux_shim ./linux_shim
