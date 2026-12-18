@@ -39,7 +39,7 @@ impl PipeBuffers {
     pub const fn new() -> Self { Self([const { PipeQueue::EMPTY }; PIPE_BUFFERS]) }
 }
 pub use crate::descriptor_layout::{BASE, FD_LIMIT, PRIVATE_INET, FIRST_STREAM, LOW_STREAMS, PROVISIONAL_END, SOCKET_END};
-use crate::descriptor_layout::{N, STREAM_COUNT};
+use crate::descriptor_layout::N;
 
 impl crate::open_files::SocketPaths for EventDescriptors<'_> {
     fn named_paths(&self) -> impl Iterator<Item = (usize, &[u8])> {
@@ -51,12 +51,6 @@ impl crate::open_files::SocketPaths for EventDescriptors<'_> {
 pub enum EventKind { Pipe(u64), Local, Other }
 
 const EDGE: u32 = 1 << 31;
-// Keep room for the listener and a wakeup descriptor even when every
-// stream is live. Small images retain their existing event budget.
-const WATCHES: usize = {
-    let streams = STREAM_COUNT + 2;
-    if streams > 12 { streams } else { 12 }
-};
 // Closing a socket leaves its pathname behind until unlink. Budget these
 // directory entries independently of live descriptors and stream buffers.
 const UNIX_NAMES: usize = LAUNCH.unix_socket_names.resolve(5, 255);
@@ -68,6 +62,7 @@ enum WatchTarget { Event(usize), Socket(u64) }
 
 #[derive(Clone, Copy)]
 struct PollWatch {
+    owner: u8,
     // Socket watches need only the descriptor number. Aliased events
     // also retain the object index from their descriptor slot.
     fd: u16,
@@ -81,9 +76,49 @@ impl PollWatch {
         self.object.map_or(WatchTarget::Socket(u64::from(self.fd)), |i| WatchTarget::Event(usize::from(i)))
     }
 }
-// The largest watch array sets the size of every event object on the service stack.
-const _: () = assert!(core::mem::size_of::<Option<PollWatch>>() <= 20);
 const _: () = assert!(SOCKET_END <= u16::MAX as u64);
+
+// Reserve one descriptor namespace plus two registrations per event object.
+// Keep each epoll description's watches contiguous. Only ctl and final close
+// shift other lists. No persistent indices survive a change to the table.
+const WATCH_CAPACITY: usize = SOCKET_END as usize + 2 * OBJECTS;
+struct WatchTable {
+    entries: [PollWatch; WATCH_CAPACITY],
+    len: usize,
+}
+
+impl WatchTable {
+    const EMPTY: Self = Self {
+        entries: [PollWatch { owner: 0, fd: 0, object: None, mask: 0, delivered: 0, data: [0; 8] }; WATCH_CAPACITY],
+        len: 0,
+    };
+
+    fn range(&self, owner: u8) -> core::ops::Range<usize> {
+        let active = &self.entries[..self.len];
+        let start = active.partition_point(|w| w.owner < owner);
+        let end = active.partition_point(|w| w.owner <= owner);
+        start..end
+    }
+
+    fn insert(&mut self, index: usize, watch: PollWatch) -> i64 {
+        if self.len == WATCH_CAPACITY { return -28; }
+        self.entries.copy_within(index..self.len, index + 1);
+        self.entries[index] = watch;
+        self.len += 1;
+        0
+    }
+
+    fn retain(&mut self, keep: impl Fn(&PollWatch) -> bool) {
+        let mut next = 0;
+        for i in 0..self.len {
+            if keep(&self.entries[i]) {
+                if i != next { self.entries[next] = self.entries[i]; }
+                next += 1;
+            }
+        }
+        self.len = next;
+    }
+}
 
 // A sequenced pair uses the existing receive buffer as a one-record queue.
 // Occupancy is separate from length so empty records survive a round trip.
@@ -95,7 +130,7 @@ impl MessageDelivery {
 
 #[derive(Clone, Copy)]
 enum EventObject {
-    Epoll([Option<PollWatch>; WATCHES]),
+    Epoll,
     Counter(u64),
     Reader { buffer: usize, eof: bool },
     Writer(Option<usize>),
@@ -138,6 +173,7 @@ const _: () = assert!(OBJECTS >= N && OBJECTS <= u8::MAX as usize);
 pub struct EventDescriptors<'a> {
     handles: DescriptorTables<u8, { SOCKET_END as usize }>,
     pipes: &'a PipeBuffers,
+    watches: WatchTable,
     objects: [Option<EventDescriptor>; OBJECTS],
     streams: [PipeQueue<LOCAL_BYTES>; STREAM_BUFFERS],
     rights: descriptor_passing_scm_rights::DescriptorQueues,
@@ -157,7 +193,7 @@ impl<'a> EventDescriptors<'a> {
     #[cfg(test)]
     pub fn new() -> Self { Self::with_buffers(Box::leak(Box::new(PipeBuffers::new()))) }
     pub const fn with_buffers(pipes: &'a PipeBuffers) -> Self {
-        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, objects: [None; OBJECTS], streams: [const { PipeQueue::EMPTY }; STREAM_BUFFERS], rights: descriptor_passing_scm_rights::DescriptorQueues::EMPTY, names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
+        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, watches: WatchTable::EMPTY, objects: [None; OBJECTS], streams: [const { PipeQueue::EMPTY }; STREAM_BUFFERS], rights: descriptor_passing_scm_rights::DescriptorQueues::EMPTY, names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         if process >= PROCESS_TABLES { return None; }
@@ -240,7 +276,7 @@ impl<'a> EventDescriptors<'a> {
         if flags & !CLOEXEC != 0 {
             return -22;
         }
-        self.add(EventObject::Epoll([None; WATCHES]), flags)
+        self.add(EventObject::Epoll, flags)
             .map_or_else(|e| e, |fd| fd as i64)
     }
     pub fn counter(&mut self, value: u64, flags: u64) -> i64 {
@@ -571,19 +607,10 @@ impl<'a> EventDescriptors<'a> {
                 }
             }
         }
-        self.forget_target(WatchTarget::Event(index));
+        self.watches.retain(|w| usize::from(w.owner) != index && w.target() != WatchTarget::Event(index));
     }
-    pub fn forget(&mut self, fd: u64) { self.forget_target(WatchTarget::Socket(fd)); }
-    fn forget_target(&mut self, target: WatchTarget) {
-        for d in self.objects.iter_mut().flatten() {
-            if let EventObject::Epoll(w) = &mut d.object {
-                for watch_entry in w {
-                    if watch_entry.is_some_and(|v| v.target() == target) {
-                        *watch_entry = None
-                    }
-                }
-            }
-        }
+    pub fn forget(&mut self, fd: u64) {
+        self.watches.retain(|w| w.target() != WatchTarget::Socket(fd));
     }
     pub fn packet_options(&self, fd: u64) -> Option<(bool, Option<u32>)> {
         match self.entry(fd)?.object {
@@ -787,7 +814,7 @@ impl<'a> EventDescriptors<'a> {
                 let EventObject::Reader { buffer, .. } = &self.objects.get(*reader)?.as_ref()?.object else { return None };
                 u32::from(self.pipes.0[*buffer].writer().room().ok()? != 0) << 2
             }
-            EventObject::Epoll(_) => 0,
+            EventObject::Epoll => 0,
         })
     }
     pub fn ctl(&mut self, ep: u64, op: u64, fd: u64, event: &[u8], socket: bool) -> i64 {
@@ -795,32 +822,27 @@ impl<'a> EventDescriptors<'a> {
         if !socket && self.entry(fd).is_none() {
             return -9;
         }
-        if fd == ep || matches!(self.entry(fd).map(|d| &d.object), Some(EventObject::Epoll(_))) {
+        if fd == ep || matches!(self.entry(fd).map(|d| &d.object), Some(EventObject::Epoll)) {
             return -22;
         }
-        let Some(EventDescriptor {
-            object: EventObject::Epoll(w),
-            ..
-        }) = self.entry_mut(ep)
-        else {
-            return -9;
-        };
+        let Some(owner) = self.epoll_description(ep) else { return -9; };
         let Ok(fd) = u16::try_from(fd) else { return -9; };
-        let old = w.iter().position(|s| s.is_some_and(|v| v.fd == fd && v.object == object));
-        let watch_index = match (op, old) {
-            (1, None) => match w.iter().position(Option::is_none) {
-                Some(n) => n,
-                None => return -28,
-            },
+        let range = self.watches.range(owner);
+        let old = range.clone().find(|&i| {
+            let w = &self.watches.entries[i];
+            w.fd == fd && w.object == object
+        });
+        match (op, old) {
             (1, Some(_)) => return -17,
             (2, Some(i)) => {
-                w[i] = None;
+                self.watches.entries.copy_within(i + 1..self.watches.len, i);
+                self.watches.len -= 1;
                 return 0;
             }
-            (3, Some(i)) => i,
             (2 | 3, None) => return -2,
+            (1 | 3, _) => {}
             _ => return -22,
-        };
+        }
         let Ok(bytes) = <&[u8; 12]>::try_from(event) else {
             return -22;
         };
@@ -828,13 +850,21 @@ impl<'a> EventDescriptors<'a> {
         if mask & !(EDGE | 1 | 2 | 4 | 8 | 16 | 0x2000) != 0 {
             return -22;
         }
-        w[watch_index] = Some(PollWatch {
-            fd, object,
-            mask,
-            delivered: 0,
+        let watch = PollWatch {
+            owner, fd, object, mask, delivered: 0,
             data: bytes[4..].try_into().unwrap(),
-        });
-        0
+        };
+        if let Some(i) = old {
+            self.watches.entries[i] = watch;
+            0
+        } else {
+            self.watches.insert(range.end, watch)
+        }
+    }
+
+    fn epoll_description(&self, fd: u64) -> Option<u8> {
+        let owner = self.description(fd)?;
+        matches!(self.objects[usize::from(owner)].as_ref()?.object, EventObject::Epoll).then_some(owner)
     }
     // An edge becomes eligible again when the underlying queue drains.
     pub fn drained(&mut self, fd: u64, bits: u32) {
@@ -842,20 +872,17 @@ impl<'a> EventDescriptors<'a> {
         self.rearm_target(target, bits);
     }
     fn rearm_target(&mut self, target: WatchTarget, bits: u32) {
-        for descriptor in self.objects.iter_mut().flatten() {
-            if let EventObject::Epoll(watches) = &mut descriptor.object {
-                for watch in watches.iter_mut().flatten().filter(|w| w.target() == target) {
-                    watch.delivered &= !bits;
-                }
-            }
+        for watch in &mut self.watches.entries[..self.watches.len] {
+            if watch.target() == target { watch.delivered &= !bits; }
         }
     }
     #[cfg(linux_diagnostic)]
     pub fn describe_epoll(&self, process: usize, ep: u64, out: &mut [u8]) {
         let Some(descriptor) = self.handles.get(process).and_then(|table| table.get(ep as usize)).copied().flatten() else { return; };
         let Some(d) = self.objects[descriptor.description as usize].as_ref() else { return; };
-        if let EventObject::Epoll(watches) = &d.object {
-            for (record, watch) in out.chunks_exact_mut(16).zip(watches.iter().flatten()) {
+        if let EventObject::Epoll = &d.object {
+            let watches = &self.watches.entries[self.watches.range(descriptor.description)];
+            for (record, watch) in out.chunks_exact_mut(16).zip(watches) {
                 record[..8].copy_from_slice(&u64::from(watch.fd).to_le_bytes());
                 record[8..12].copy_from_slice(&watch.mask.to_le_bytes());
                 record[12..].copy_from_slice(&watch.delivered.to_le_bytes());
@@ -863,18 +890,12 @@ impl<'a> EventDescriptors<'a> {
         }
     }
     pub fn wait(&mut self, ep: u64, out: &mut [u8], socket: impl Fn(u64) -> u32) -> i64 {
-        let Some(EventDescriptor {
-            object: EventObject::Epoll(w),
-            ..
-        }) = self.entry(ep)
-        else {
-            return -9;
-        };
+        let Some(owner) = self.epoll_description(ep) else { return -9; };
+        let range = self.watches.range(owner);
         let mut dest = out.chunks_exact_mut(12);
         let mut n = 0;
-        let mut watches = *w;
-        for (index, watch_entry) in watches.iter_mut().enumerate() {
-            let Some(watch) = watch_entry else { continue };
+        for index in range.clone() {
+            let mut watch = self.watches.entries[index];
             let state = match watch.target() {
                 WatchTarget::Event(index) => self.object_readiness(index).unwrap_or(0),
                 WatchTarget::Socket(fd) => socket(fd),
@@ -887,7 +908,7 @@ impl<'a> EventDescriptors<'a> {
                 let Some(entry) = dest.next() else {
                     // Resume at the first undelivered event. Keep edge history
                     // with each watch as level-triggered sockets take turns.
-                    watches.rotate_left(index);
+                    self.watches.entries[range.clone()].rotate_left(index - range.start);
                     break;
                 };
                 entry[..4].copy_from_slice(&ready.to_le_bytes());
@@ -895,13 +916,7 @@ impl<'a> EventDescriptors<'a> {
                 entry[4..].copy_from_slice(&watch.data);
                 n += 1;
             }
-        }
-        if let Some(EventDescriptor {
-            object: EventObject::Epoll(w),
-            ..
-        }) = self.entry_mut(ep)
-        {
-            *w = watches;
+            self.watches.entries[index].delivered = watch.delivered;
         }
         n
     }
@@ -1778,4 +1793,48 @@ fn stream_edge_reports_all_currently_ready_interests() {
     expect(&mut e, input | output | half_closed);
     assert_eq!(e.read(rx, &mut [0]), 1);
     assert_eq!(e.wait(ep, &mut event, |_| 0), 0);
+}
+
+#[test]
+fn epoll_capacity_follows_live_watches_instead_of_stream_count() {
+    let mut events = EventDescriptors::new();
+    let busy = events.create(0) as u64;
+    let quiet = events.create(0) as u64;
+    let mut event = [0; 12];
+    event[0] = 1;
+    assert_eq!(events.ctl(quiet, 1, 1000, &event, true), 0);
+    let count = (crate::descriptor_layout::STREAM_COUNT + 3).max(32);
+    for i in 0..count {
+        assert_eq!(events.ctl(busy, 1, 1000 + i as u64, &event, true), 0);
+    }
+    let mut out = vec![0; 12 * count];
+    assert_eq!(events.wait(busy, &mut out, |_| 1), count as i64);
+    assert_eq!(events.wait(quiet, &mut out, |_| 1), 1);
+    assert_eq!(events.close(busy), 0);
+    let reused = events.create(0) as u64;
+    assert_eq!(reused, busy);
+    assert_eq!(events.wait(reused, &mut out, |_| 1), 0);
+    assert_eq!(events.wait(quiet, &mut out, |_| 1), 1);
+}
+
+#[test]
+fn epoll_pool_recovers_on_delete_and_final_close() {
+    let mut events = EventDescriptors::new();
+    let ep = events.create(0) as u64;
+    let other = events.create(0) as u64;
+    let mut event = [0; 12];
+    event[0] = 1;
+    for i in 0..WATCH_CAPACITY {
+        assert_eq!(events.ctl(ep, 1, 1000 + i as u64, &event, true), 0);
+    }
+    events.inherit(DescriptorFork::new(0, 1).unwrap()).unwrap();
+    assert_eq!(events.close(ep), 0);
+    events.select_process(1).unwrap();
+    assert_eq!(events.ctl(other, 1, 999, &event, true), -28);
+    assert_eq!(events.ctl(ep, 3, 1000, &event, true), 0);
+    assert_eq!(events.ctl(ep, 2, 1000, &[], true), 0);
+    assert_eq!(events.ctl(other, 1, 999, &event, true), 0);
+    assert_eq!(events.close(ep), 0);
+    assert_eq!(events.ctl(other, 1, 1000, &event, true), 0);
+    assert_eq!(events.wait(other, &mut [0; 24], |_| 1), 2);
 }
