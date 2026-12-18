@@ -1345,6 +1345,7 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
         assert_eq!(&response, b"C");
         assert_eq!(request(service, 0, [CLOSE, other, 0, 0], &[]).0, 0);
         second.release();
+        second.rearm();
         second.set_listening(false);
     }
     assert_eq!(peer.write(b"PING"), Ok(4));
