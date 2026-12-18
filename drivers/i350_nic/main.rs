@@ -6,7 +6,6 @@
 mod dma_descriptors;
 mod driver;
 
-#[path = "../../guest_build/shared_memory_mappings.rs"]
-mod shared_memory_mappings;
+use shared_memory_mappings;
 include!("../../guest_build/guest_entry.rs");
 use driver::run;

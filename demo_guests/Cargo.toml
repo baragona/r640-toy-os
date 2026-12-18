@@ -15,6 +15,7 @@ bench = false
 fault-probe = []
 
 [dependencies]
+shared-memory-mappings = { path = "../guest_build" }
 toy-abi = { path = "../abi" }
 toy-ipc = { path = "../ipc" }
 

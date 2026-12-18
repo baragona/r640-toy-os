@@ -33,9 +33,12 @@ mod entry_assembly {
 }
 
 use toy_linux_abi::guest_page_tables;
-mod argv_environment_staging;
+#[allow(dead_code)]
+mod workload {
+    include!(env!("WORKLOAD_FILES"));
+}
 
-mod initial_user_stack;
+use toy_linux_abi::initial_user_stack;
 
 // SAFETY: The shim assembly imports this unique symbol with the matching layout and ABI.
 #[allow(unsafe_code)]
@@ -52,7 +55,13 @@ pub extern "C" fn initial_stack(out: &mut initial_user_stack::InitialStack, boot
     *first = shim_local_syscalls::ThreadContext { tid: u64::from(ids as u32), pid: ids as u32,
         parent_pid: (ids >> 32) as u32, ..Default::default() };
     dispositions.fill(shim_local_syscalls::SignalAction::default());
-    out.initialize(boot).and_then(|()| boot.first_pc()).unwrap_or(0)
+    out.initialize(boot, initial_user_stack::LaunchArguments {
+        main: workload::ARGS,
+        stream_writer: workload::STREAM_ARGS,
+        storage_writer: workload::WRITER_ARGS,
+        storage_reader: workload::READER_ARGS,
+        environment: workload::ENVIRONMENT,
+    }).and_then(|()| boot.first_pc()).unwrap_or(0)
 }
 
 // SAFETY: The shim assembly imports this unique symbol with the matching layout and ABI.

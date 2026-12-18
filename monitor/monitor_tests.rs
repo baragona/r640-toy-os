@@ -5,12 +5,10 @@ use crate::guest_memory_layout::LAUNCH;
 use crate::guest_memory_layout::ProcessGrants;
 use guest_memory::GuestVirt;
 static TEST_PROGRAM: &[u8] = include_bytes!(env!("LINUX_HTTPD"));
-#[path = "../linux_shim/argv_environment_staging.rs"]
-mod argv_environment_staging;
+use toy_linux_abi::argv_environment_staging;
 use toy_linux_abi::shim_local_syscalls;
 use guest_memory::launch_packet_limits;
-#[path = "../linux_shim/initial_user_stack.rs"]
-mod initial_user_stack;
+use toy_linux_abi::initial_user_stack;
 mod boot;
 use boot::*;
 mod capabilities;
@@ -390,7 +388,15 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 &low_table, sp, core::mem::size_of::<initial_user_stack::InitialStack>()
             ));
             let mut strings = [0; launch_packet_limits::LAUNCH_BYTES - launch_packet_limits::STRING_OFFSET];
-            initial_user_stack::prepare(&boot, sp + launch_packet_limits::STRING_OFFSET, (sp + argv_environment_staging::STACK_WORDS * 8) as u64, &mut strings, &mut words).expect("guest initial stack");
+            use guest_memory::workload;
+            let arguments = initial_user_stack::LaunchArguments {
+                main: workload::ARGS,
+                stream_writer: workload::STREAM_ARGS,
+                storage_writer: workload::WRITER_ARGS,
+                storage_reader: workload::READER_ARGS,
+                environment: workload::ENVIRONMENT,
+            };
+            initial_user_stack::prepare(&boot, arguments, sp + launch_packet_limits::STRING_OFFSET, (sp + argv_environment_staging::STACK_WORDS * 8) as u64, &mut strings, &mut words).expect("guest initial stack");
             assert!(RAM[i].write(sp + launch_packet_limits::STRING_OFFSET, &strings));
             for (n, value) in words.into_iter().enumerate() {
                 assert!(RAM[i].write(sp + 8 * n, &value.to_le_bytes()));
@@ -675,7 +681,7 @@ fn assert_device_storage(
             assert_eq!(ept.permissions(guest_memory_layout::TEMP_BLOCK_BASE), 0);
             region
         } else {
-            (guest_memory_layout::TEMP_BLOCK_BASE, core::mem::size_of::<file_storage::tmpfs_file_storage::TmpfsStorage<{ file_storage::TEMP_BLOCKS }>>())
+            (guest_memory_layout::TEMP_BLOCK_BASE, service_tests::TEMP_STORAGE_BYTES)
         }
     } else { (DMA, dma) };
     if role == guest_memory_layout::ComponentKind::Service {
@@ -821,30 +827,6 @@ mod tsc_ticks {
     pub fn clock(_: u64) -> Option<(u64, u64)> {
         Some((1, 0))
     }
-}
-
-mod shared_memory_mappings {
-    pub(crate) use crate::guest_memory_layout;
-}
-#[test]
-fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
-    let mut files = open_files::OpenFiles::new();
-    let cwd = (-100_i64) as u64;
-    let path = b"/etc/passwd";
-    assert_eq!(files.open(cwd, path, 1), -30);
-    assert_eq!(files.open(cwd, b"/www/missing.txt", 0), -2);
-    assert_eq!(files.open(cwd, path, 0x80000), open_files::FILE_FD as i64);
-    let mut st = [0xff; service_request_encoding::STAT_BYTES];
-    assert_eq!(files.stat(open_files::FILE_FD, b"", 0x1000, &mut st), 0);
-    assert_eq!(u32::from_le_bytes(st[24..28].try_into().unwrap()), 0o100444);
-    let mut bytes = [0; 64];
-    assert_eq!(files.read(open_files::FILE_FD, &mut bytes[..5]), Ok(5));
-    let n = files.read(open_files::FILE_FD, &mut bytes[5..]).unwrap() + 5;
-    assert_eq!(u64::from_le_bytes(st[48..56].try_into().unwrap()), n as u64);
-    assert_eq!(&bytes[..n], b"toy:x:65534:65534:Toy user:/tmp:/bin/sh\n");
-    assert_eq!(files.read(open_files::FILE_FD, &mut bytes), Ok(0));
-    assert_eq!(files.close(open_files::FILE_FD), 0);
-    assert_eq!(files.read(open_files::FILE_FD, &mut bytes), Err(-9));
 }
 
 #[test]
@@ -1065,26 +1047,6 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
 }
 
 #[test]
-fn directory_records_fit_entirely_and_eof_is_stable() {
-    let mut files = open_files::OpenFiles::with_test_entries(&[("/www/hello.txt", 35)]);
-    let fd = files.open((-100i64) as u64, b"/www", 0x10000) as u64;
-    let mut buf = [0; 128];
-    assert_eq!(files.entries(fd, &mut buf[..8]), Err(-22));
-    let n = files.entries(fd, &mut buf).unwrap();
-    let mut names = Vec::new();
-    let mut pos = 0;
-    while pos < n {
-        let size = u16::from_ne_bytes(buf[pos + 16..pos + 18].try_into().unwrap()) as usize;
-        assert!(size >= 24 && size % 8 == 0 && pos + size <= n);
-        names.push(buf[pos + 19..pos + size].split(|&c| c == 0).next().unwrap());
-        pos += size;
-    }
-    assert_eq!(names, [b".".as_slice(), b"..", b"hello.txt"]);
-    assert_eq!(files.entries(fd, &mut buf), Ok(0));
-    assert_eq!(files.read(fd, &mut buf), Err(-21));
-}
-
-#[test]
 fn guest_memory_copies_require_contiguous_backing() {
     static RAM: GuestRam = GuestRam::new();
     let mut out = [3; 2];
@@ -1120,85 +1082,8 @@ fn unanswered_linux_thread_does_not_occupy_another_threads_endpoint_index() {
     assert_eq!(u64::from_le_bytes(bytes), 42);
 }
 
-#[test]
-fn readonly_file_supports_zip_style_end_relative_seeks() {
-    let mut files = open_files::OpenFiles::new();
-    let fd = files.open((-100i64) as u64, b"/etc/passwd", 0) as u64;
-    let len = b"toy:x:65534:65534:Toy user:/tmp:/bin/sh\n".len() as i64;
-    assert_eq!(files.seek(fd, -2, 2), len - 2);
-    let mut buf = [0; 2];
-    assert_eq!(files.read(fd, &mut buf), Ok(2));
-    assert_eq!(&buf, b"h\n");
-    assert_eq!(files.seek(fd, -len - 1, 1), -22);
-    assert_eq!(files.seek(fd, 100, 0), 100);
-    assert_eq!(files.read(fd, &mut buf), Ok(0));
-}
-
-
-
-#[test]
-fn epoll_preserves_the_token_and_drops_watches_when_descriptors_are_reused() {
-    let mut events = event_loop_descriptors::EventDescriptors::new();
-    let ep = events.create(0) as u64;
-    let [reader, writer] = events.pipe(0).unwrap().map(|fd| fd as u64);
-    let mut request = [0u8; 12];
-    request[..4].copy_from_slice(&1u32.to_le_bytes());
-    request[4..].copy_from_slice(&0x123456789abcdef0u64.to_le_bytes());
-    assert_eq!(events.ctl(ep, 1, reader, &request, false), 0);
-    let mut reply = [0u8; 12];
-    assert_eq!(events.wait(ep, &mut reply, |_| 0), 0);
-    assert_eq!(events.write(writer, b"x"), 1);
-    assert_eq!(events.wait(ep, &mut reply, |_| 0), 1);
-    assert_eq!(reply, request);
-    assert_eq!(events.close(reader), 0);
-    assert_eq!(events.counter(1, 0), reader as i64);
-    assert_eq!(events.wait(ep, &mut reply, |_| 0), 0);
-    assert_eq!(events.write(writer, b"x"), -32);
-}
-
-#[test]
-fn edge_triggered_socket_is_rearmed_after_drain() {
-    let mut e = event_loop_descriptors::EventDescriptors::new();
-    let ep = e.create(0) as u64;
-    let mut event = [0; 12];
-    event[..4].copy_from_slice(&0x80000001u32.to_le_bytes());
-    assert_eq!(e.ctl(ep, 1, 4, &event, true), 0);
-    let mut out = [0; 12];
-    assert_eq!(e.wait(ep, &mut out, |_| 1), 1);
-    assert_eq!(e.wait(ep, &mut out, |_| 1), 0);
-    e.drained(4, 1);
-    assert_eq!(e.wait(ep, &mut out, |_| 1), 1);
-}
-
 mod jit_reservation;
 mod syscall_fuzz;
-
-#[test]
-fn record_locks_conflict_and_close_releases_the_owner() {
-    if !LAUNCH.database_file { return; }
-    let mut files = open_files::OpenFiles::new();
-    let fd = files.open((-100i64) as u64, b"/db", 0x42) as u64;
-    let mut lock = [0; 32];
-    lock[..2].copy_from_slice(&1i16.to_ne_bytes());
-    lock[8..16].copy_from_slice(&0x40000001i64.to_ne_bytes());
-    lock[16..24].copy_from_slice(&1i64.to_ne_bytes());
-    assert_eq!(files.record_lock(fd, false, &mut lock), 0);
-    files.select_process(1).unwrap();
-    let second = files.open((-100i64) as u64, b"/db", 2) as u64;
-    assert_eq!(files.record_lock(second, false, &mut lock), -11);
-    let mut unlock = [0; 32];
-    unlock[..2].copy_from_slice(&2i16.to_ne_bytes());
-    files.select_process(0).unwrap();
-    assert_eq!(files.record_lock(fd, false, &mut unlock), 0);
-    files.select_process(1).unwrap();
-    assert_eq!(files.record_lock(second, false, &mut lock), 0);
-    assert_eq!(files.record_lock(second, false, &mut unlock), 0);
-    files.select_process(0).unwrap();
-    assert_eq!(files.record_lock(fd, false, &mut lock), 0);
-    assert_eq!(files.close(fd), 0);
-    files.select_process(1).unwrap();
-    assert_eq!(files.record_lock(second, false, &mut lock), 0);
-}
 
 #[test]
 fn parked_socket_recovers_an_unread_reply_without_a_doorbell() {
@@ -2103,20 +1988,6 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
         assert_eq!(refs.load(Acquire), 0);
     }
 }
-
-// Cross-component integration fixtures use normal service submodules.
-#[path = "../services/network_and_file_service"]
-#[allow(dead_code)]
-mod service_fixtures {
-    pub(crate) mod open_descriptions;
-    pub(crate) mod open_files;
-    pub(crate) mod pipe_queue;
-    pub(crate) mod file_storage;
-    pub(crate) mod descriptor_layout;
-    pub(crate) mod ethernet_ipv4_udp;
-    pub(crate) mod event_loop_descriptors;
-}
-use service_fixtures::*;
 
 #[test]
 fn contiguous_file_views_publish_one_generation_per_transition() {

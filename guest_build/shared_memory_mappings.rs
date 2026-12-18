@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#![cfg_attr(not(test), no_std)]
 // SAFETY: guest_layout.ld assigns distinct sections to the monitor-mapped guest buffers.
 #![cfg_attr(not(test), allow(unsafe_code))]
 // Linker-placed statics naming the shared IPC pages (regions, streams, NIC,
 // socket call pages); the VMM backs them per role's EPT.
 
-pub(crate) use toy_ipc::guest_memory_layout;
+pub use toy_ipc::guest_memory_layout;
 use guest_memory_layout::{RpcDirection, RpcEndpoint, RpcPage, MAX_FRAME};
 
 #[cfg_attr(not(test), link_section = ".regions")]
@@ -91,7 +92,7 @@ impl SharedMappings {
             queued: 0,
         }
     }
-    #[cfg(not(role = "manager"))]
+    #[cfg(any(role = "service", role = "driver", role = "app", role = "responder"))]
     pub fn component_endpoint() -> Self {
         #[cfg(role = "responder")]
         let dir = RpcDirection::AuxiliaryResponse;
@@ -223,14 +224,14 @@ fn peer_frames_survive_simultaneous_backpressure_in_order() {
 // a notification or the next scheduler tick. Every return requires a rescan.
 #[cfg(any(role = "service", role = "driver"))]
 #[derive(Default)]
-pub(crate) struct IdlePoll {
+pub struct IdlePoll {
     empty: u8,
 }
 
 #[cfg(any(role = "service", role = "driver"))]
 impl IdlePoll {
     #[cfg(not(test))]
-    pub(crate) fn observe(&mut self, progress: bool) {
+    pub fn observe(&mut self, progress: bool) {
         if self.should_park(progress) {
             core::hint::black_box(core::arch::x86_64::__cpuid_count(
                 guest_memory_layout::IDLE_UNTIL_TICK_LEAF, 0));

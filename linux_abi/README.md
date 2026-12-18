@@ -7,3 +7,4 @@
 - [futex_queue.rs](shim_local_syscalls/futex_queue.rs) tracks waiters and deadlines.
 - [guest_page_tables.rs](guest_page_tables.rs) defines guest page table layout.
 - [iovecs.rs](shim_local_syscalls/iovecs.rs) and [socket_control_messages.rs](shim_local_syscalls/socket_control_messages.rs) handle scatter/gather buffers and ancillary data.
+- [initial_user_stack.rs](initial_user_stack.rs) and [argv_environment_staging.rs](argv_environment_staging.rs) build the initial stack and auxiliary vector.

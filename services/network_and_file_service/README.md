@@ -34,3 +34,4 @@ Current limitations: each service instance is trusted by the clients it serves. 
 - [in_memory_database_file.rs](file_storage/in_memory_database_file.rs) — Fixed-size writable file for SQLite workloads.
 - [stream_bridge.rs](stream_bridge.rs) — Duplex channel between an SSH session and the shell VM.
 - [socket_fuzz.rs](socket_fuzz.rs) — Host fuzz test driving the socket, file and TCP code with random requests and frames.
+- [service_tests.rs](service_tests.rs) checks file and event descriptors and exports the storage size used in monitor mapping tests.

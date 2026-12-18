@@ -205,6 +205,12 @@ class WorkspaceLayers(unittest.TestCase):
                 continue
             self.assertNotRegex(self.rust_code(path.read_text()), r"\boption_env\s*!", str(path))
 
+    def test_no_path_modules(self):
+        for path in self.root.rglob("*.rs"):
+            if {"target", "out"} & set(path.relative_to(self.root).parts):
+                continue
+            self.assertNotRegex(path.read_text(), r"(?m)^\s*#\s*\[\s*path\s*=", str(path))
+
     def test_rust_source_whitespace(self):
         for path in self.root.rglob("*.rs"):
             if {"target", "out"} & set(path.relative_to(self.root).parts):
@@ -219,17 +225,25 @@ class WorkspaceLayers(unittest.TestCase):
         primitives = {self.root / "ipc", self.root / "linux_abi"}
         if package == abi:
             return set()
-        return {abi} if package in primitives else {abi, *primitives}
+        mappings = self.root / "guest_build"
+        if package == mappings:
+            return {self.root / "ipc"}
+        if package in primitives:
+            return {abi}
+        allowed = {abi, *primitives}
+        if package.name in {"demo_guests", "resource_manager", "network_and_file_service", "i350_nic"}:
+            allowed.add(mappings)
+        return allowed
 
     def check_source_paths(self, package, path, source, modules):
-        # Literal source includes bypass Cargo. Guest entry and linker mappings
-        # are compiled into each guest, so check them in that guest's graph.
+        # Literal source includes bypass Cargo. Check the shared entry point
+        # in the graph of each guest that compiles it.
         source = re.sub(r"//[^\n]*", "", source)
         for relative in re.findall(r'(?:#\[path\s*=\s*|include!\(\s*)"([^"]+)"', source):
             target = (path.parent / relative).resolve()
             if target.parent == self.root / "guest_build":
                 self.assertNotIn(package, {self.root, *self.allowed_dependencies(self.root)})
-                self.assertIn(target.name, {"shared_memory_mappings.rs", "guest_entry.rs"})
+                self.assertEqual(target.name, "guest_entry.rs")
                 if target.stem not in modules:
                     modules[target.stem] = target
                     self.check_source_paths(package, target, target.read_text(), modules)

@@ -4,7 +4,7 @@ Each guest binary has its own Cargo package and crate root. The build script sel
 
 The Dockerfile runs [build_guests.sh](build_guests.sh), which reads its deployment options from environment variables.
 
-- [shared_memory_mappings.rs](shared_memory_mappings.rs) — Shared page declarations linked into guest binaries.
+- [shared_memory_mappings.rs](shared_memory_mappings.rs) — The shared-memory-mappings crate links page declarations into each guest with the same role flags as its binary.
 - [build_guests.sh](build_guests.sh) — Validates deployment options and builds every guest ELF image.
 - [guest_entry.rs](guest_entry.rs) — shared entry point and panic handler for all guest roles.
 - [guest_layout.ld](guest_layout.ld) — Linker script for the guest memory layout.
@@ -22,7 +22,7 @@ The default package in [monitor](../monitor/) builds the UEFI monitor. Cargo sel
 
 Keep orchestration at the top of each component. Boot code accepts the AP entry point and stack size from its caller. File operations receive a view of socket paths. This lets lower modules work without importing the scheduler or socket dispatcher.
 
-Run `python3 guest_build/test_workspace.py` to check the Cargo dependency direction. Cargo rejects crate cycles. The test also checks literal Rust source includes against the layer rules and scans qualified paths and imports for cycles within each package, including test modules and fuzz harnesses. It assumes unique file stems within each component and cannot resolve macro-generated references or aliases like the Rust compiler. The host integration harness in [monitor_tests.rs](../monitor/monitor_tests.rs) compiles several components together for tests. The [Loom models](../ipc/loom_models/) use a separate workspace and lockfile.
+Run `python3 guest_build/test_workspace.py` to check the Cargo dependency direction. Cargo rejects crate cycles. The test also checks literal Rust source includes against the layer rules and scans qualified paths and imports for cycles within each package, including test modules and fuzz harnesses. It assumes unique file stems within each component and cannot resolve macro-generated references or aliases like the Rust compiler. The host integration harness in [monitor_tests.rs](../monitor/monitor_tests.rs) checks guest memory against the [service test crate](../services/network_and_file_service/service_tests.rs) and the shared Linux ABI. Service tests run separately with the same launch budget. The [Loom models](../ipc/loom_models/) use a separate workspace and lockfile.
 
 ## Rust safety checks
 

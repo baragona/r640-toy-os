@@ -1,0 +1,17 @@
+[package]
+name = "shared-memory-mappings"
+version = "0.3.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+[lib]
+path = "shared_memory_mappings.rs"
+bench = false
+doctest = false
+
+[dependencies]
+toy-ipc = { path = "../ipc" }
+
+[lints]
+workspace = true

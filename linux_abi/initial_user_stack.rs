@@ -2,9 +2,13 @@
 #![forbid(unsafe_code)]
 // Lays out the initial userspace stack (argv, envp, auxv, strings, random
 // seed) for the embedded workload before the first CPL3 entry.
-#[allow(dead_code)]
-mod workload {
-    include!(env!("WORKLOAD_FILES"));
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LaunchArguments {
+    pub main: &'static [&'static [u8]],
+    pub stream_writer: &'static [&'static [u8]],
+    pub storage_writer: &'static [&'static [u8]],
+    pub storage_reader: &'static [&'static [u8]],
+    pub environment: &'static [&'static [u8]],
 }
 
 const STRING_BYTES: usize = super::launch_packet_limits::LAUNCH_BYTES - super::launch_packet_limits::STRING_OFFSET;
@@ -20,10 +24,10 @@ const _: () = assert!(core::mem::size_of::<InitialStack>() == super::launch_pack
 const _: () = assert!(core::mem::offset_of!(InitialStack, strings) == super::launch_packet_limits::STRING_OFFSET);
 
 impl InitialStack {
-    pub fn initialize(&mut self, boot: &super::launch_packet_limits::LaunchPacket) -> Option<()> {
+    pub fn initialize(&mut self, boot: &super::launch_packet_limits::LaunchPacket, arguments: LaunchArguments) -> Option<()> {
         let strings = self.strings.as_ptr() as usize;
         let random = self.seed.as_ptr() as u64;
-        prepare(boot, strings, random, &mut self.strings, &mut self.header)?;
+        prepare(boot, arguments, strings, random, &mut self.strings, &mut self.header)?;
         self.seed = boot.entropy;
         Some(())
     }
@@ -31,6 +35,7 @@ impl InitialStack {
 
 pub fn prepare(
     boot: &super::launch_packet_limits::LaunchPacket,
+    arguments: LaunchArguments,
     strings_base: usize,
     random: u64,
     strings: &mut [u8],
@@ -43,10 +48,10 @@ pub fn prepare(
         return super::argv_environment_staging::initialize(header, boot.aux_image()?, random, boot.exec_counts, boot.exec_filename);
     }
     let args = match role {
-        STREAM_WRITER => workload::STREAM_ARGS,
-        MAIN => workload::ARGS,
-        STORAGE_WRITER => workload::WRITER_ARGS,
-        STORAGE_READER => workload::READER_ARGS,
+        STREAM_WRITER => arguments.stream_writer,
+        MAIN => arguments.main,
+        STORAGE_WRITER => arguments.storage_writer,
+        STORAGE_READER => arguments.storage_reader,
         _ => return None,
     };
     if args.is_empty() { return None; }
@@ -66,7 +71,7 @@ pub fn prepare(
     for (i, arg) in args.iter().enumerate() {
         *pointers.get_mut(i)? = copy(arg)?;
     }
-    let environment = workload::ENVIRONMENT.iter().copied().filter(|_| role == MAIN);
+    let environment = arguments.environment.iter().copied().filter(|_| role == MAIN);
     for (index, value) in environment.enumerate() {
         *pointers.get_mut(args.len() + index)? = copy(value)?;
         envc += 1;
@@ -82,7 +87,7 @@ fn auxiliary_vector_points_to_this_process_entropy() {
         strings: [0; STRING_BYTES] };
     let mut boot = super::launch_packet_limits::LaunchPacket { entropy: [0x1234, 0x5678], ..Default::default() };
     boot.header.0.copy_from_slice(&include_bytes!(env!("LINUX_HTTPD"))[..64]);
-    stack.initialize(&boot).unwrap();
+    stack.initialize(&boot, LaunchArguments { main: &[b"/app"], ..Default::default() }).unwrap();
     let argc = stack.header[0] as usize;
     let env = &stack.header[argc + 2..];
     let aux = &env[env.iter().position(|&value| value == 0).unwrap() + 1..];

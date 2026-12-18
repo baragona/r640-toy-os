@@ -338,7 +338,7 @@ fn exec_installs_long_vectors_on_the_child_stack_without_packet_count_limits() {
     };
     info.header.0.copy_from_slice(&crate::TEST_PROGRAM[..64]);
     let mut words = core::array::from_fn(|i| word(base + i * 8));
-    crate::initial_user_stack::prepare(&info, STRINGS, 0, &mut [], &mut words).unwrap();
+    crate::initial_user_stack::prepare(&info, Default::default(), STRINGS, 0, &mut [], &mut words).unwrap();
     assert_eq!(words[0], argc as u64);
     for i in 0..argc { assert_eq!(words[i + 1], (STRINGS + 6 * i) as u64); }
     assert_eq!(&words[argc + 1..argc + 4], &[0, (STRINGS + 6 * argc) as u64, 0]);

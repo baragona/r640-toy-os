@@ -11,8 +11,7 @@ mod file_storage;
 mod descriptor_layout;
 mod open_descriptions;
 mod open_files;
-#[path = "../../guest_build/shared_memory_mappings.rs"]
-mod shared_memory_mappings;
+use shared_memory_mappings;
 mod ethernet_ipv4_udp;
 mod ipv4_route_config;
 mod stream_bridge;

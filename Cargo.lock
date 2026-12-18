@@ -12,6 +12,7 @@ checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 name = "demo-guests"
 version = "0.3.0"
 dependencies = [
+ "shared-memory-mappings",
  "toy-abi",
  "toy-ipc",
 ]
@@ -20,6 +21,7 @@ dependencies = [
 name = "i350-driver"
 version = "0.3.0"
 dependencies = [
+ "shared-memory-mappings",
  "toy-abi",
  "toy-ipc",
 ]
@@ -36,6 +38,7 @@ dependencies = [
 name = "network-and-file-service"
 version = "0.3.0"
 dependencies = [
+ "shared-memory-mappings",
  "toy-abi",
  "toy-ipc",
 ]
@@ -44,7 +47,15 @@ dependencies = [
 name = "resource-manager"
 version = "0.3.0"
 dependencies = [
+ "shared-memory-mappings",
  "toy-abi",
+ "toy-ipc",
+]
+
+[[package]]
+name = "shared-memory-mappings"
+version = "0.3.0"
+dependencies = [
  "toy-ipc",
 ]
 

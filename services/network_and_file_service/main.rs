@@ -17,7 +17,6 @@ mod network_and_file_service;
 mod ethernet_ipv4_udp;
 mod ipv4_route_config;
 
-#[path = "../../guest_build/shared_memory_mappings.rs"]
-mod shared_memory_mappings;
+use shared_memory_mappings;
 include!("../../guest_build/guest_entry.rs");
 use network_and_file_service::run;
