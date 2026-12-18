@@ -251,3 +251,59 @@ fn discard_releases_every_queued_batch_once_across_the_object_pool() {
     }
     assert!(queues.pop_discarded().is_none());
 }
+
+#[test]
+fn passed_image_handles_fill_the_budget_without_displacing_sockets() {
+    use crate::shared_memory_mappings::guest_memory_layout::{
+        PackageDescriptorPool, EVENT_DESCRIPTORS, PACKAGE_FD, PROCESS_TABLES,
+    };
+    let pages = PackageDescriptorPool::test_pages();
+    let pool = PackageDescriptorPool::replies(&pages);
+    let sender = pool.table(0).unwrap();
+    let receiver = pool.table(1).unwrap();
+    let mut events = EventDescriptors::new();
+    let mut files = OpenFiles::new();
+    let [tx, rx] = events.socket_pair(5).unwrap().map(|fd| fd as u64);
+    events.inherit(crate::open_descriptions::DescriptorFork::new(0, 1).unwrap()).unwrap();
+    let fill_pool = || {
+        let mut count = 0;
+        for process in 0..PROCESS_TABLES {
+            let table = pool.table(process).unwrap();
+            while table.open(count, false).is_some() { count += 1; }
+        }
+        count as usize
+    };
+    let budget = fill_pool();
+    for process in 0..PROCESS_TABLES {
+        let table = pool.table(process).unwrap();
+        for fd in table.descriptor_numbers() { table.close(fd); }
+    }
+    let capacity = budget.min(EVENT_DESCRIPTORS);
+    let source = sender.open(42, false).unwrap();
+    let rights = (source as u32).to_le_bytes();
+    let mut received = [-1];
+    for index in 0..=capacity {
+        events.select_process(0).unwrap();
+        assert_eq!(events.send_rights(&mut files, sender, tx, b"x", 1, &rights), 1);
+        events.select_process(1).unwrap();
+        let result = events.take_rights(&mut files, receiver, rx, true, &mut received);
+        assert_eq!(events.read(rx, &mut [0]), 1);
+        if index == capacity {
+            assert_eq!(result, (0, true));
+            break;
+        }
+        assert_eq!(result, (1, false));
+        let fd = received[0] as u64;
+        assert_eq!(fd, PACKAGE_FD + index as u64);
+        assert!(fd < tx && fd < rx);
+        assert_eq!(receiver.cloexec(fd), Some(true));
+    }
+    assert!(sender.close(source));
+    let last = PACKAGE_FD + capacity as u64 - 1;
+    assert_eq!(receiver.lookup(last), Some((42, 0)));
+    for fd in PACKAGE_FD..=last {
+        assert!(receiver.close(fd));
+    }
+    // A truncated transfer must release its queued reference too.
+    assert_eq!(fill_pool(), budget);
+}
