@@ -1704,6 +1704,22 @@ fn socket_packets_and_ethernet_frames() {
     fuzz_traffic(service, &buffers, &mut random, rounds);
 }
 
+// A second caller can bind an ephemeral socket while another caller is
+// still preparing the published listener. Neither owns the other's port.
+fn bind_during_listener_setup(service: &mut sockets::SocketService<'_>, listener: u64) {
+    use service_request_encoding::*;
+    let local = request(service, 0, [SOCKET, 2, 1, 0], &[]).0;
+    assert!(local >= 0, "concurrent socket returned {local}");
+    let local = local as u64;
+    assert_ne!(local, listener);
+    let mut address = [0; 16];
+    address[0] = 2;
+    address[4..8].copy_from_slice(&ethernet_ipv4_udp::LOOPBACK);
+    assert_eq!(request(service, 0, [BIND, local, 0, 16], &address).0, 0);
+    assert_eq!(request(service, 0, [LISTEN, local, 1, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, local, 0, 0], &[]).0, 0);
+}
+
 fn preferred_socket_numbers(service: &mut sockets::SocketService<'_>) {
     for page in &shared_memory_mappings::SOCKET_CALL { page.file_table.store(0, Relaxed); }
     if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") != "dropbearmulti" { console_epoll(service); }
@@ -1715,10 +1731,12 @@ fn preferred_socket_numbers(service: &mut sockets::SocketService<'_>) {
         // private listener even when there is only one upstream grant.
         let open = [SOCKET, 2, 1, 0];
         let request_handler = request(service, 0, open, &[]).0 as u64;
+        bind_during_listener_setup(service, request_handler);
         let mut addr = [0; 16];
         addr[0] = 2;
         addr[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
         assert_eq!(request(service, 0, [BIND, request_handler, 0, 16], &addr).0, 0);
+        bind_during_listener_setup(service, request_handler);
         assert_eq!(request(service, 0, [LISTEN, request_handler, 1, 0], &[]).0, 0);
         // A redirected file can occupy the preferred outbound number.
         let null = request(service, 0, [OPENAT, (-100i64) as u64, 0, 2], b"/dev/null").0;

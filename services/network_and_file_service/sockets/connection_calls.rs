@@ -191,6 +191,8 @@ impl SocketService<'_> {
             }
             SOCKET
                 if matches!(self.listener, ListenerState::Listening | ListenerState::Dialing)
+                    || (crate::event_loop_descriptors::PRIVATE_INET
+                        && matches!(self.listener, ListenerState::Created | ListenerState::Bound))
                     || (crate::ethernet_ipv4_udp::LOOPBACK_CLIENT
                         && self.listener == ListenerState::Created) =>
             {
