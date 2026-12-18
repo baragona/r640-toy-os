@@ -17,3 +17,12 @@ Private submodules of [guest_memory.rs](../guest_memory.rs), which models each V
 - [test_backing.rs](test_backing.rs) — lazily allocated RAM backing for host tests.
 
 - [rpc_endpoint_table.rs](rpc_endpoint_table.rs) — endpoint pages, connection grants and per-process routing.
+
+### Heap grants
+
+Images with mutable data and executable views start with no EPT leaves for the
+unused heap. Allocation clears the requested pages and grants backing before
+publishing user PTEs. Fork installs grants for inherited mappings, including
+hidden sparse backing and PROT_NONE pages. Fixed EPTs still grant the bounded
+heap at load time. A page once exposed counts toward the next exec scrub even
+after munmap. Returning a memory allocation to the pool clears it in full.

@@ -569,9 +569,16 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert_eq!(ept.permissions(alias), 0);
             }
             let floor = RAM[i].program_break(0);
+            if RAM[i].has_file_views() {
+                assert_eq!(ept.permissions(floor), 0, "unallocated heap must have no EPT grant");
+            }
             assert!(!RAM[i].user_range(floor, 1, true));
             assert_eq!(RAM[i].program_break(floor + PAGE), floor + PAGE);
             assert!(RAM[i].user_range(floor, PAGE, true));
+            assert_eq!(ept.permissions(floor), 3);
+            if RAM[i].has_file_views() {
+                assert_eq!(ept.permissions(floor + PAGE), 0);
+            }
             RAM[i].write(floor, &[99]);
             assert!(RAM[i].read_only(floor, 2 * PAGE).is_err());
             assert!(RAM[i].user_range(floor, 1, true));
@@ -879,11 +886,15 @@ fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
         assert!(RAM.read(guest_memory::guest_pte_address(GuestVirt(addr)), &mut entry));
         assert_eq!(entry, [0; 8]);
         assert!(!RAM.user_range(addr, 1, false));
-        assert_eq!(ept.permissions(addr), 3);
+        assert_eq!(ept.permissions(addr), if RAM.has_file_views() { 0 } else { 3 });
     }
     assert_eq!(RAM.program_break(end + 1), start);
     assert_eq!(RAM.map_anonymous(4 * guest_memory::PAGE, 3), Err(12));
     assert_eq!(RAM.map_anonymous(3 * guest_memory::PAGE, 3), Ok(start));
+    for addr in (start..end).step_by(guest_memory::PAGE) {
+        assert_eq!(ept.permissions(addr), 3);
+    }
+    assert_eq!(ept.permissions(end), 0);
     // Recycle the same two pages through both allocators. The live top
     // page immediately after the range must survive both clears.
     let len = 2 * guest_memory::PAGE;

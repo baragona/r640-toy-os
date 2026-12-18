@@ -357,22 +357,15 @@ impl ExtendedPageTable {
             ram.5.store(heap, Relaxed);
             let end = ram.heap_end();
             if heap < end {
-                // The initial user PTEs above are absent throughout this
-                // range. Install only RW/NX backing until brk or mmap
-                // publishes a page. Do not reenter the bank lock here.
-                OwnedPage::visit_heap(ram, heap, end, |page, frame| {
-                    let leaf = &self.ram[page / STACK_TOP].0[(page % STACK_TOP) / PAGE];
-                    if leaf.get() != EptLeaf::EMPTY { return None; }
-                    leaf.set(frame.leaf(EptPermissions::Write));
-                    ram.1[page / PAGE].store(0, Relaxed);
-                    Some(())
-                })?;
                 if image.interpreter.is_some() || (FILE_BANKS != 0 && !ram.image_files().is_empty()) {
+                    // Heap leaves in the live views stay absent until allocation.
+                    // Copy only the image prefix sharing the first heap table.
                     let views = &ram.high()?.3;
                     for table_index in heap / STACK_TOP..end.div_ceil(STACK_TOP) {
                         let data = views.data.get(table_index)?;
                         let exec = views.exec.get(table_index)?;
-                        for (leaf, initial) in data.0.iter().zip(&self.ram[table_index].0) {
+                        let prefix = heap.saturating_sub(table_index * STACK_TOP) / PAGE;
+                        for (leaf, initial) in data.0.iter().zip(&self.ram[table_index].0).take(prefix) {
                             leaf.set(initial.get());
                         }
                         self.directories[table_index / 512].link_leaves(table_index % 512, data);
@@ -384,6 +377,15 @@ impl ExtendedPageTable {
                     views.active.store(true, Relaxed);
                     #[cfg(test)]
                     { self.views = Some(views); }
+                } else {
+                    // Fixed tables cannot be edited by the running process.
+                    OwnedPage::visit_heap(ram, heap, end, |page, frame| {
+                        let leaf = &self.ram[page / STACK_TOP].0[(page % STACK_TOP) / PAGE];
+                        if leaf.get() != EptLeaf::EMPTY { return None; }
+                        leaf.set(frame.leaf(EptPermissions::Write));
+                        ram.1[page / PAGE].store(0, Relaxed);
+                        Some(())
+                    })?;
                 }
             }
         }

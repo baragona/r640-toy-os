@@ -292,16 +292,6 @@ impl FileViews {
         }
     }
 
-    fn inherit(&self, destination_ram: &GuestRam, page: usize, execute: bool) -> Option<()> {
-        // Most of the heap has no executable alias in either process. Avoid
-        // resolving (and locking) its backing bank just to store EMPTY again.
-        if !execute && self.exec[page / STACK_TOP].0[page % STACK_TOP / PAGE].get() == EptLeaf::EMPTY {
-            return Some(());
-        }
-        self.protect(page, OwnedPage::ram(destination_ram, GuestPhys(page))?, execute);
-        Some(())
-    }
-
     fn protect(&self, page: usize, physical: OwnedPage, execute: bool) -> bool {
         let table_index = page / STACK_TOP;
         let page_index = page % STACK_TOP / PAGE;
@@ -309,7 +299,7 @@ impl FileViews {
         let exec = &self.exec[table_index].0[page_index];
 
         let alias = if execute { physical.leaf(EptPermissions::Execute) } else { EptLeaf::EMPTY };
-        if exec.get() == alias { return false; }
+        if exec.get() == alias && data.get() != EptLeaf::EMPTY { return false; }
         if execute {
             data.set(physical.leaf(EptPermissions::Read));
             exec.set(physical.leaf(EptPermissions::Execute));
@@ -802,6 +792,17 @@ impl GuestRam {
         if start < HIGH_BASE || end > self.heap_end() || end > self.limit() { return None; }
         self.high()?.clear_bytes(start, end)
     }
+
+    fn grant_heap_data(&self, start: usize, end: usize) -> Option<()> {
+        let Some(views) = self.file_views() else { return Some(()); };
+        let mut changed = false;
+        OwnedPage::visit_heap(self, start, end, |page, frame| {
+            changed |= views.protect(page, frame, false);
+            Some(())
+        })?;
+        if changed { self.mapping_changed(); }
+        Some(())
+    }
     fn limit(&self) -> usize {
         if self.high().is_none() { return STACK_TOP; }
         if super::guest_memory_layout::PRIVATE_ETHERNET && !super::guest_memory_layout::FORK_GROUP_ENABLED
@@ -843,7 +844,6 @@ impl GuestRam {
                 _ => return None,
             };
             if addr >= floor && addr < end {
-                if let Some(views) = child_views { views.inherit(destination_ram, addr, file_exec)?; }
                 // Both images are stopped. In the private heap, zero flags mean
                 // no PTE or file tag. Hidden sparse frames and PROT_NONE have
                 // nonzero flags. Never skip a mapping left by an earlier child.
@@ -854,6 +854,9 @@ impl GuestRam {
                             && child_bank.5.get(index) == 0 && source_bank.5.get(index) == 0
                     });
                     continue;
+                }
+                if let Some(views) = child_views {
+                    views.protect(addr, OwnedPage::ram(destination_ram, GuestPhys(addr))?, file_exec);
                 }
             }
             // PROT_NONE mappings still contain data visible after mprotect.
@@ -933,7 +936,7 @@ impl GuestRam {
         {
             return old;
         }
-        if after > before && self.clear_new_heap_pages(before, after).is_none() { return old; }
+        if after > before && self.clear_new_heap_pages(before, after).and_then(|()| self.grant_heap_data(before, after)).is_none() { return old; }
         for page in (before.min(after)..before.max(after)).step_by(PAGE) {
             if after > before {
                 self.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhys(page)));
@@ -1033,6 +1036,15 @@ impl GuestRam {
 
     pub fn map_anonymous(&self, len: usize, prot: u8) -> Result<usize, i32> {
         if !matches!(prot, 0 | 1 | 3) { return Err(22); }
+        let (first, end) = self.allocate_heap(len)?;
+        self.grant_heap_data(first, end).ok_or(12)?;
+        for p in (first..end).step_by(PAGE) {
+            self.anon_protection(p, prot);
+        }
+        Ok(first)
+    }
+
+    fn allocate_heap(&self, len: usize) -> Result<(usize, usize), i32> {
         let floor = self.5.load(Relaxed).next_multiple_of(PAGE);
         let size = len
             .checked_next_multiple_of(PAGE)
@@ -1043,10 +1055,7 @@ impl GuestRam {
         let first = free_pages::highest_run(pages, size / PAGE, |i| self.1[i].load(Relaxed) != 0)
             .ok_or(12)? * PAGE;
         self.clear_new_heap_pages(first, first + size).ok_or(12)?;
-        for p in (first..first + size).step_by(PAGE) {
-            self.anon_protection(p, prot);
-        }
-        Ok(first)
+        Ok((first, first + size))
     }
     pub fn map_file(&self, data: &[u8], offset: usize, addr: usize, len: usize, prot: u8, fixed: bool) -> Result<usize, i32> {
         if !self.has_file_views() || !matches!(prot, 1 | 3 | 5) || offset % PAGE != 0 || offset >= data.len() { return Err(22); }
@@ -1054,6 +1063,9 @@ impl GuestRam {
             // File mappings require a contiguous low view for anon_protection.
             self.update_anonymous(addr, len, Some(0), true)?;
             addr
+        } else if prot == 5 {
+            // Install only the final RX view, never an intermediate RW grant.
+            self.allocate_heap(len)?.0
         } else { self.map_anonymous(len, 0)? };
         let size = len.checked_next_multiple_of(PAGE).ok_or(22)?;
         let source = &data[offset..];
