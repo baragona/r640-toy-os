@@ -150,11 +150,8 @@ impl ResourceManagerState {
         )
     }
     fn reply_binding(&mut self, op: u32, value: u32) -> Option<u32> {
-        if op & !255 == UNBIND_REPLY {
-            if value != 0 {
-                return None;
-            }
-            vcpu_lifecycle::unbind_reply(&mut self.authority, op & 255, |right| {
+        if op == UNBIND_REPLY {
+            vcpu_lifecycle::unbind_reply(&mut self.authority, value, |right| {
                 CAPS.iter()
                     .any(|caps| caps.wait(|space| space.contains(right)))
             })?;
@@ -571,7 +568,7 @@ impl ResourceManagerState {
                 .device_grant(u64::from(op & 255))
                 .unwrap_or(u32::MAX),
             _ if op & !255 == ASSIGN_DEVICE => self.assign_device(nic, op, value),
-            _ if matches!(op & !255, BIND_REPLY | UNBIND_REPLY) => {
+            _ if op & !255 == BIND_REPLY || op == UNBIND_REPLY => {
                 self.reply_binding(op, value).unwrap_or(u32::MAX)
             }
             _ if matches!(op & !255, GRANT | REVOKE) => {

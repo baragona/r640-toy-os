@@ -12,7 +12,7 @@ use super::{
     forwarded_linux_syscalls::{self, exit_route, SyscallRoute},
     guest_memory::{self, ExtendedPageTable, GuestRam, PageTable},
     guest_memory_layout::{
-        self, is_application_fork_vm, ComponentKind, DIAGNOSTIC, RPC_ENDPOINT_BASE, PEER_RPC_ENDPOINT_HANDLE, FORK_GROUP_ENABLED,
+        self, is_application_fork_vm, ComponentKind, DEVICE_HANDLE, DIAGNOSTIC, RPC_ENDPOINT_BASE, PEER_RPC_ENDPOINT_HANDLE, FORK_GROUP_ENABLED,
         FILE_RECOVERY_TEST,
     },
     i350_mmio_grant::I350Device,
@@ -994,7 +994,6 @@ fn restart_application(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usi
 }
 
 const NAMESPACE_BASE: usize = 6;
-const DEVICE_HANDLE: usize = RPC_ENDPOINT_BASE + guest_memory_layout::APPLICATION_ENDPOINTS;
 const MEMORY_BASE: usize = DEVICE_HANDLE + 1;
 const _: () =
     assert!(MEMORY_BASE + guest_memory::MEMORY_BANKS <= guest_memory_layout::FORK_VM_SCHEDULE);

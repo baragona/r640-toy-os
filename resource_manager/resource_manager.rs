@@ -279,14 +279,13 @@ pub fn run() -> ! {
     assert_eq!(__cpuid_count(resource_manager_calls::CANCEL_MEMORY + namespace(4), _main_bank).eax, u32::MAX);
     #[cfg(linux_diagnostic)]
     assert_eq!(__cpuid_count(resource_manager_calls::SET_HEAP_PAGES + namespace(4), 0).eax, u32::MAX);
-    let (_endpoint_index, _grant) = grant_reply(0, 4, 0);
+    let (_endpoint_handle, _grant) = grant_reply(0, 4, 0);
     #[cfg(linux_diagnostic)]
     {
         // Slot zero is suspended until these initial bindings are complete.
-        let unbind = resource_manager_calls::UNBIND_REPLY + _endpoint_index;
-        assert_eq!(__cpuid_count(unbind, 0).eax, u32::MAX);
+        assert_eq!(__cpuid_count(resource_manager_calls::UNBIND_REPLY, _endpoint_handle).eax, u32::MAX);
         assert_eq!(__cpuid_count(resource_manager_calls::REVOKE + namespace(1), _grant).eax, 0);
-        assert_eq!(__cpuid_count(unbind, 0).eax, 0);
+        assert_eq!(__cpuid_count(resource_manager_calls::UNBIND_REPLY, _endpoint_handle).eax, 0);
         grant_reply(0, 4, 0);
     }
     for vcpu_index in (1..counts[4]).rev() {

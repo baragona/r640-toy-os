@@ -302,22 +302,23 @@ mod tests {
     }
     #[test]
     fn rebinding_requires_revocation_of_every_delegated_copy() {
-        let mut issuer = CapabilityTable::<48>::new();
+        const ENDPOINT: u32 = 300;
+        let mut issuer = CapabilityTable::<301>::new();
         issuer.install(0, CapabilityRight::Schedule { vm: VmId(0), vcpus: 2, cores: 1 }).unwrap();
         issuer.install(6, CapabilityRight::Namespace(VmId(0))).unwrap();
-        issuer.install(45, CapabilityRight::RpcEndpoint(EndpointIndex(0))).unwrap();
+        issuer.install(ENDPOINT as usize, CapabilityRight::RpcEndpoint(EndpointIndex(0))).unwrap();
         let mut receiver = CapabilityTable::<2>::new();
-        bind_reply(&mut issuer, 0, 45 << 8, &[0], &[true; 2]).unwrap();
+        bind_reply(&mut issuer, 0, ENDPOINT << 8, &[0], &[true; 2]).unwrap();
         let aliases = [0, 1].map(|handle_index|
             super::super::capabilities::CapabilityTransfer::resolve(&issuer, 6, 16 << 8 | handle_index).unwrap());
         for alias in &aliases { alias.grant(&mut receiver).unwrap(); }
         for alias in &aliases {
-            assert!(unbind_reply(&mut issuer, 45, |r| receiver.contains(r)).is_none());
+            assert!(unbind_reply(&mut issuer, ENDPOINT, |r| receiver.contains(r)).is_none());
             alias.revoke(&mut receiver, |_| unreachable!()).unwrap();
         }
         assert!(unbind_reply(&mut issuer, 16, |_| false).is_none());
-        unbind_reply(&mut issuer, 45, |r| receiver.contains(r)).unwrap();
-        bind_reply(&mut issuer, 0, 45 << 8 | 1, &[0], &[true; 2]).unwrap();
+        unbind_reply(&mut issuer, ENDPOINT, |r| receiver.contains(r)).unwrap();
+        bind_reply(&mut issuer, 0, ENDPOINT << 8 | 1, &[0], &[true; 2]).unwrap();
         assert_eq!(issuer.get(16), Some(CapabilityRight::Reply { endpoint_index: EndpointIndex(0), vcpu: VcpuId(1) }));
         assert_eq!(receiver.get(0), None);
         assert_eq!(receiver.get(1), None);

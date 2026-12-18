@@ -32,6 +32,7 @@ pub const BIND_REPLY: u32 = 0x4000_8500;
 // ECX selects the logical endpoint. EAX is its handle, EBX the bound reply
 // handle. A missing right is reported as u32::MAX.
 pub const FIND_RPC_ENDPOINT: u32 = 0x4000_8e00;
+// ECX carries the endpoint handle returned by FIND_RPC_ENDPOINT.
 pub const UNBIND_REPLY: u32 = 0x4000_8600;
 pub const CREATE_VM: u32 = 0x4000_8700;
 pub const ASSIGN_DEVICE: u32 = 0x4000_8800;

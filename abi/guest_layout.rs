@@ -210,17 +210,18 @@ pub const PEER_ENDPOINTS: usize = endpoints(PEER_THREAD_CAPACITY, PEER_CHILDREN)
 // Manager and monitor must assign identical handles for any launch plan.
 // The original namespaces end at 44. Reserve a device and up to three
 // system banks (initial process, exec and fork), then the requested banks.
-pub const RPC_ENDPOINT_BASE: usize = 45;
+pub const DEVICE_HANDLE: usize = 45;
 const BANK_CAPACITY: usize = 3 + ADDITIONAL_PROCESSES + FORK_VM_COUNT + PRIVATE_ETHERNET as usize;
-// Scheduling, namespace and unbind operations use the low byte of the
-// CPUID leaf. Put those handles first. Reply grants use a 24-bit operand.
-pub const FORK_VM_SCHEDULE: usize = RPC_ENDPOINT_BASE + APPLICATION_ENDPOINTS + 1 + BANK_CAPACITY;
+// Scheduling and namespace operations use the low byte of the
+// CPUID leaf. Keep endpoint handles outside that range.
+pub const FORK_VM_SCHEDULE: usize = DEVICE_HANDLE + 1 + BANK_CAPACITY;
 pub const ADDITIONAL_SCHEDULE: usize = FORK_VM_SCHEDULE + 2 * FORK_VM_COUNT;
 // Each additional process has a service, each with a schedule and namespace.
-pub const PEER_RPC_ENDPOINT_HANDLE: usize = ADDITIONAL_SCHEDULE + 4 * ADDITIONAL_PROCESSES;
+pub const RPC_ENDPOINT_BASE: usize = ADDITIONAL_SCHEDULE + 4 * ADDITIONAL_PROCESSES;
+pub const PEER_RPC_ENDPOINT_HANDLE: usize = RPC_ENDPOINT_BASE + APPLICATION_ENDPOINTS;
 pub const EXTRA_REPLIES: usize = PEER_RPC_ENDPOINT_HANDLE + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS;
 // FIND_RPC_ENDPOINT returns a 24-bit binding handle. Only schedules and namespaces use the low byte.
-const _: () = assert!(PEER_RPC_ENDPOINT_HANDLE <= 256 && REPLY_END <= 1 << 24);
+const _: () = assert!(RPC_ENDPOINT_BASE <= 256 && REPLY_END <= 1 << 24);
 // The first four replies already have handles 16..20.
 pub const REPLY_END: usize = EXTRA_REPLIES + APPLICATION_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
 pub const SOCKET_ENDPOINTS: usize = maximum(&[APPLICATION_ENDPOINTS, PEER_ENDPOINTS, endpoints(UPSTREAM_ENDPOINTS, UPSTREAM_CHILDREN), endpoints(COMPANION_ENDPOINTS, COMPANION_CHILDREN)]);
