@@ -21,3 +21,5 @@ runs or packages. Some files here are embedded into the EFI image with
 requirements before the guest build. `launch_programs.py` supplies executable
 tags and per-process command lines to `embed_workload_files.py`.
 `test_launch_programs.py` checks these defaults and explicit argument overrides.
+
+[stream_grants.sh](stream_grants.sh) assigns connect and listen rights to private stream endpoints.

@@ -26,6 +26,33 @@ class LaunchRecipeTests(unittest.TestCase):
         self.assertIn(b"fresh=", writer[-1])
         self.assertIn(b"recovered=", reader[-1])
 
+    def test_stream_grants(self):
+        recipe = Path(__file__).with_name("stream_grants.sh").resolve()
+        local, remote = "0x0a000002", "0x0a000003"
+        for grant, destination, additional, expected in [
+            ("pair", "", "", (remote, local)),
+            ("accept", local, "", ("", local)),
+            ("connect", remote, "", (remote, "")),
+            ("accept", "0x7f000001", "image", (remote, "0x7f000001")),
+        ]:
+            with self.subTest(grant=grant, destination=destination):
+                output = subprocess.check_output(
+                    ["sh", "-ec", '. "$1"; grant_streams "$2"; echo "${STREAM_CONNECT_IPV4-}:${STREAM_LISTEN_IPV4-}"',
+                     "sh", str(recipe), grant], text=True,
+                    env=dict(PATH=os.defpath, PRIVATE_STREAM="1", TOY_IPV4=local,
+                             STREAM_PEER_IPV4=remote, STREAM_TARGET_IPV4=destination,
+                             LOOPBACK_IMAGE_FILES=additional, STREAM_CONNECT_IPV4="stale",
+                             STREAM_LISTEN_IPV4="stale"))
+                self.assertEqual(output.strip(), ":".join(expected))
+
+        for grant in ("accept", "connect"):
+            result = subprocess.run(
+                ["sh", "-ec", '. "$1"; grant_streams "$2"', "sh", str(recipe), grant],
+                env=dict(PATH=os.defpath, PRIVATE_STREAM="1", TOY_IPV4=local,
+                         STREAM_PEER_IPV4=remote, STREAM_TARGET_IPV4="0x0a000004"),
+                capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+
     def test_launch_flags(self):
         recipe = Path(__file__).with_name("launch_profile.sh").resolve()
         for mode, executable, diagnostic, entry, expected in [

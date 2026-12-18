@@ -126,9 +126,7 @@ impl SocketService<'_> {
                 effects.copied = SOCKADDR_BYTES;
                 self.reply[8..8 + effects.copied]
                     .copy_from_slice(&self.streams[0].tcp.address(false));
-                if self.bound_loopback {
-                    self.reply[12..16].copy_from_slice(&crate::ethernet_ipv4_udp::LOOPBACK);
-                }
+                self.reply[12..16].copy_from_slice(&self.bound_address);
                 0
             }
             READ | WRITE if matches!(state, LocalConnectionState::Connecting(_)) => -11,

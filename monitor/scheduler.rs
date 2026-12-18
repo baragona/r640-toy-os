@@ -52,16 +52,8 @@ use fork_signals::signal_fork_vm;
 use image_calls::handle_image_call;
 
 #[allow(dead_code)]
-mod peer_image {
-    include!(concat!(env!("GUEST_DIR"), "/peer-process.rs"));
-}
-#[allow(dead_code)]
-mod loopback_image {
-    include!(concat!(env!("GUEST_DIR"), "/loopback-process.rs"));
-}
-#[allow(dead_code)]
-mod upstream_image {
-    include!(concat!(env!("GUEST_DIR"), "/second-process.rs"));
+mod shared_pool_image {
+    include!(concat!(env!("GUEST_DIR"), "/shared-pool.rs"));
 }
 // Both prefork groups can launch a subprocess, but only one descriptor table and
 // one exec image are reserved. Hold ownership from vfork through child exit.
@@ -101,11 +93,11 @@ fn vm_index(id: usize) -> usize {
 }
 static THREADS: MonitorLock<thread_group::ThreadGroup> = MonitorLock::new(thread_group::ThreadGroup::new());
 static SHARED_POOL_IMAGE: ProcessImage = ProcessImage {
-    files: peer_image::FILES,
-    programs: peer_image::EXECUTABLES,
+    files: shared_pool_image::FILES,
+    programs: shared_pool_image::EXECUTABLES,
     executable: AtomicUsize::new(usize::MAX),
     exec_pid: AtomicU32::new(0),
-    launch: Some((peer_image::LAUNCH_PACKET, peer_image::EXECUTABLE_PATH)),
+    launch: Some((shared_pool_image::LAUNCH_PACKET, shared_pool_image::EXECUTABLE_PATH)),
     service: &[],
     threads: MonitorLock::new(thread_group::ThreadGroup::with_rpc_endpoints(
         0, guest_memory_layout::PEER_THREAD_CAPACITY, &guest_memory::PEER_ENDPOINTS,
@@ -199,7 +191,7 @@ static FORK_VMS: [ForkVmState; guest_memory_layout::FORK_VM_COUNT] = [const { Fo
 static RAM: [GuestRam; VM_COUNT] = {
     let mut guests = [const { GuestRam::new() }; VM_COUNT];
     if guest_memory_layout::PRIVATE_ETHERNET {
-        guests[2] = GuestRam::with_rpc_endpoints(peer_image::FILES, &guest_memory::PEER_ENDPOINTS);
+        guests[2] = GuestRam::with_rpc_endpoints(shared_pool_image::FILES, &guest_memory::PEER_ENDPOINTS);
         guests[3] = GuestRam::with_rpc_endpoints(&[], &guest_memory::PEER_ENDPOINTS);
     }
     if guest_memory_layout::LAUNCH.has_fork_pool() {
@@ -212,7 +204,7 @@ static RAM: [GuestRam; VM_COUNT] = {
                     PROCESS_IMAGES[process_index].files,
                     guest_memory::PROCESS_ENDPOINT_TABLES[process_index],
                 ),
-                None => GuestRam::with_rpc_endpoints(peer_image::FILES, &guest_memory::PEER_ENDPOINTS),
+                None => GuestRam::with_rpc_endpoints(shared_pool_image::FILES, &guest_memory::PEER_ENDPOINTS),
             };
             vm += 1;
         }

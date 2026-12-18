@@ -80,7 +80,7 @@ ARG SECOND_STREAM_PORT
 ARG PEER_IPV4
 ARG WORKLOAD_NETWORK=lan
 ARG PRIVATE_STREAM=0
-ARG SHARED_LOOPBACK=0
+ARG STREAM_TARGET_IPV4
 ARG LOOPBACK_EXECUTABLE
 ARG SECOND_STREAM_THREADS=4
 ARG LOOPBACK_THREADS=4
@@ -138,12 +138,15 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
     for auxiliary in "" stream-writer; do \
         env -u LAUNCH_EXEC -u STORAGE_BARRIER \
             -u PRIMARY_FORK -u PRIMARY_FORK_THREADS -u PEER_FORK -u SECOND_STREAM_FORK -u LOOPBACK_FORK \
-            -u LOOPBACK_IMAGE_FILES -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 IMAGE_CONTAINER=0 AUXILIARY_GRANT="$auxiliary" sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
+            -u LOOPBACK_IMAGE_FILES -u STREAM_CONNECT_IPV4 -u STREAM_LISTEN_IPV4 -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 IMAGE_CONTAINER=0 AUXILIARY_GRANT="$auxiliary" sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
     if [ "$LINUX_MODE" = container ]; then \
-        for client in 0 $(if [ "$SHARED_LOOPBACK" = 1 ]; then echo 1; fi); do \
-            port=$PEER_LISTEN_PORT; if [ "$client" = 1 ]; then port=$LINUX_LISTEN_PORT; fi; \
-            LOOPBACK_CLIENT="$client" STREAM_PEER_IPV4="$PEER_IPV4" STREAM_PEER_PORT="$port" sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \
+        . ./workloads/stream_grants.sh && export STREAM_PEER_IPV4="${PEER_IPV4:-}" && \
+        for grant in $(if [ -n "${STREAM_TARGET_IPV4:-}" ]; then echo accept connect; else echo pair; fi); do \
+            if [ "$grant" = connect ]; then export STREAM_PEER_IPV4="$TOY_IPV4" TOY_IPV4="$PEER_IPV4"; unset SECOND_STREAM_IPV4 SECOND_STREAM_PORT; fi; \
+            grant_streams "$grant" || exit 1; \
+            port=$PEER_LISTEN_PORT; if [ "$grant" = connect ]; then port=$LINUX_LISTEN_PORT; fi; \
+            STREAM_PEER_PORT="$port" sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/container-socket-check && /tmp/container-socket-check || exit 1; \
         done; \
     fi && \
     TMPDIR=/run/monitor-tests sh guest_build/host_test.sh -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes $peer_test --test monitor/monitor_tests.rs -o /run/monitor-tests/check && RUST_MIN_STACK=16777216 /run/monitor-tests/check && rm /run/monitor-tests/check && \
@@ -180,15 +183,21 @@ RUN --mount=type=bind,target=/checkout cd /checkout && \
     IMAGE_CONTAINER=1 LINUX_MODE=container LINUX_WORKER_VCPUS=1 LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 \
     TOY_IPV4=0x0a4e0002 TOY_GATEWAY=0x0a4e0001 WORKLOAD_NETWORK=private \
     PRIVATE_STREAM=1 STREAM_PEER_IPV4=0x0a4e0003 STREAM_PEER_PORT=8000 \
-    SHARED_LOOPBACK=1 EXTRA_STREAM_CONNECTIONS=11 \
+    EXTRA_STREAM_CONNECTIONS=11 \
     TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null && \
-    LOOPBACK_CLIENT=1 sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
+    STREAM_CONNECT_IPV4=0x7f000001 sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/loopback-check && /tmp/loopback-check --test-threads=1 && \
-    EVENT_DESCRIPTORS=48 EVENT_OBJECTS=128 LOOPBACK_CLIENT=1 SECOND_STREAM_IPV4=0x0a4e0004 SECOND_STREAM_PORT=8001 \
+    STREAM_LISTEN_IPV4=0x0a4e0002 sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
+      -o /tmp/bind-check && /tmp/bind-check --test-threads=1 && \
+    STREAM_LISTEN_IPV4=0x0a4e0002 STREAM_CONNECT_IPV4=0x0a4e0003 sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
+      -o /tmp/pair-check && /tmp/pair-check --test-threads=1 && \
+    STREAM_CONNECT_IPV4=0x0a4e0003 sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
+      -o /tmp/address-check && /tmp/address-check --test-threads=1 && \
+    EVENT_DESCRIPTORS=48 EVENT_OBJECTS=128 STREAM_CONNECT_IPV4=0x7f000001 SECOND_STREAM_IPV4=0x0a4e0004 SECOND_STREAM_PORT=8001 \
     SECOND_STREAM_IMAGE_FILES=/tmp/package.rs LOOPBACK_IMAGE_FILES=/tmp/package.rs \
     sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/client-check && /tmp/client-check --test-threads=1 && \
-    EVENT_OBJECTS=258 LOCAL_STREAM_BUFFERS=16 LOOPBACK_CLIENT=0 SECOND_STREAM_IPV4=0x0a4e0004 SECOND_STREAM_PORT=8001 \
+    EVENT_OBJECTS=258 LOCAL_STREAM_BUFFERS=16 STREAM_LISTEN_IPV4=0x7f000001 STREAM_CONNECT_IPV4=0x0a4e0003 SECOND_STREAM_IPV4=0x0a4e0004 SECOND_STREAM_PORT=8001 \
     SECOND_STREAM_IMAGE_FILES=/tmp/package.rs LOOPBACK_IMAGE_FILES=/tmp/package.rs \
     sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/listener-check && /tmp/listener-check --test-threads=1

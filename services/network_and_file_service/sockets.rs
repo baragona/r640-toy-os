@@ -198,7 +198,7 @@ pub struct SocketService<'a> {
     listener: ListenerState,
     listener_fd: u64,
     listener_nonblocking: bool,
-    bound_loopback: bool,
+    bound_address: [u8; 4],
     streams: [SocketStream; STREAM_COUNT],
     native_progress: [[Option<StreamProgress>; ConnectionIndex::COUNT]; 3],
     dial_completion_pending: bool,
@@ -215,20 +215,31 @@ pub struct SocketService<'a> {
 }
 // Grant order matches the region control and endpoint page arrays.
 #[derive(Clone, Copy, PartialEq)]
-enum StreamGrant { First, Second, LoopbackOperation }
+enum StreamGrant { First, Second, Listener }
 
 use crate::descriptor_layout::{SEPARATE_LISTENER, INDEPENDENT_DIALS};
-const INBOUND: StreamGrant = if SEPARATE_LISTENER { StreamGrant::LoopbackOperation } else { StreamGrant::First };
+use crate::ethernet_ipv4_udp::{ADDRESS, LOOPBACK, REACHABILITY};
+const INBOUND: StreamGrant = if SEPARATE_LISTENER { StreamGrant::Listener } else { StreamGrant::First };
 
 pub(super) const UPSTREAM_STREAM_PORT: u16 = port(LAUNCH.upstream_port, STREAM_PEER_PORT);
 
 impl StreamGrant {
-    fn endpoint(self) -> Option<([u8; 4], u16)> {
+    fn destination(self) -> Option<([u8; 4], u16)> {
         match self {
-            Self::LoopbackOperation => SEPARATE_LISTENER.then_some((crate::ethernet_ipv4_udp::LOOPBACK, LISTEN_PORT)),
-            Self::First => Some((crate::ethernet_ipv4_udp::STREAM_PEER?, STREAM_PEER_PORT)),
+            Self::First => Some((REACHABILITY.connect?, STREAM_PEER_PORT)),
             Self::Second => Some((crate::ethernet_ipv4_udp::UPSTREAM_STREAM_PEER?, UPSTREAM_STREAM_PORT)),
+            Self::Listener => None,
         }
+    }
+
+    fn route(ip: [u8; 4], port: u16) -> Option<Self> {
+        Self::ALL.into_iter().find(|grant| grant.destination() == Some((ip, port)))
+    }
+
+    const ALL: [Self; 3] = [Self::First, Self::Second, Self::Listener];
+
+    fn accepts(self) -> bool {
+        self == INBOUND && REACHABILITY.listen.is_some()
     }
 
     fn connections(self) -> [StreamConnection; ConnectionIndex::COUNT] {
@@ -252,7 +263,14 @@ impl StreamConnection {
     }
 
     fn address(self, outbound: bool, peer: bool) -> Option<[u8; SOCKADDR_BYTES]> {
-        let (ip, port) = self.grant.endpoint()?;
+        let (local, remote, port) = if outbound {
+            let (ip, port) = self.grant.destination()?;
+            (if ip == LOOPBACK { LOOPBACK } else { ADDRESS }, ip, port)
+        } else {
+            let local = REACHABILITY.listen?;
+            let remote = if local == LOOPBACK { LOOPBACK } else { crate::ethernet_ipv4_udp::STREAM_PEER? };
+            (local, remote, LISTEN_PORT)
+        };
         let mut address = [0; SOCKADDR_BYTES];
         let port = match (outbound, peer) {
             (true, true) => port,
@@ -261,8 +279,7 @@ impl StreamConnection {
         };
         address[..2].copy_from_slice(&2u16.to_ne_bytes());
         address[2..4].copy_from_slice(&port.to_be_bytes());
-        let loopback = matches!(self.grant, StreamGrant::LoopbackOperation) || crate::ethernet_ipv4_udp::SHARED_LOOPBACK && !SEPARATE_LISTENER && matches!(self.grant, StreamGrant::First);
-        let host = if loopback { crate::ethernet_ipv4_udp::LOOPBACK } else if peer { ip } else { crate::ethernet_ipv4_udp::ADDRESS };
+        let host = if peer { remote } else { local };
         address[4..8].copy_from_slice(&host);
         Some(address)
     }
@@ -338,7 +355,7 @@ enum ListenerState {
 }
 impl ListenerState {
     fn close(&mut self) {
-        if *self == Self::Listening && crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
+        if *self == Self::Listening && INBOUND.accepts() {
             INBOUND.set_listening(false);
         }
         *self = Self::Closed;
@@ -443,7 +460,7 @@ impl<'a> SocketService<'a> {
                 ListenerState::Closed
             },
             listener_nonblocking: false,
-            bound_loopback: false,
+            bound_address: [0; 4],
             native_progress: [[None; ConnectionIndex::COUNT]; 3],
             dial_completion_pending: false,
             streams: core::array::from_fn(SocketStream::vacant),
@@ -567,7 +584,7 @@ impl<'a> SocketService<'a> {
                 && (if tcp { s.tcp.stream_id().is_some() } else { s.tcp.reusable() })
                 && self.stream_number_free(i));
         if let Some(i) = find_stream(true) { return Some((i, None)); }
-        crate::ethernet_ipv4_udp::STREAM_PEER?;
+        REACHABILITY.listen?;
         let link = INBOUND.connections().into_iter().find(|link| link.stream().accept_pending())?;
         Some((find_stream(false)?, Some(link)))
     }
@@ -592,7 +609,7 @@ impl<'a> SocketService<'a> {
         {
             return Some((DIAL_STREAM_INDEX, DIAL_FD));
         }
-        if !crate::event_loop_descriptors::PRIVATE_INET && !crate::ethernet_ipv4_udp::LOOPBACK_CLIENT
+        if !crate::event_loop_descriptors::PRIVATE_INET && REACHABILITY.connect.is_none()
             && crate::ethernet_ipv4_udp::UPSTREAM_STREAM_PEER.is_none() { return None; }
         if let Some(i) = self.spare_dial() { return Some((i, STREAM_FDS[i])); }
         if !crate::event_loop_descriptors::PRIVATE_INET { return None; }
@@ -919,8 +936,8 @@ impl<'a> SocketService<'a> {
     }
 
     fn poll_socket(&mut self, out: &mut [u8], now: &mut impl FnMut() -> u64) -> Option<usize> {
-        for grant in [StreamGrant::First, StreamGrant::Second, StreamGrant::LoopbackOperation] {
-            if grant.endpoint().is_none() { continue; }
+        for grant in StreamGrant::ALL {
+            if !grant.accepts() && grant.destination().is_none() { continue; }
             for link in grant.connections() {
                 let stream = link.stream();
                 stream.rearm();
@@ -1230,5 +1247,23 @@ fn prefork_maps_descriptors_are_read_only_and_scoped_to_the_caller() {
         assert_eq!(process_maps_open(process, cwd, peer, 0), None);
         assert_eq!(process_maps_open(process, cwd, own, 2), LAUNCH.auxiliary.has_fork_group().then_some(Err(-13)));
         assert_eq!(process_maps_open(process, 3, own, 0), None);
+    }
+}
+
+#[test]
+fn private_stream_routes_require_an_exact_destination() {
+    for grant in StreamGrant::ALL {
+        if let Some((ip, port)) = grant.destination() {
+            assert!(StreamGrant::route(ip, port) == Some(grant));
+            assert!(StreamGrant::route(ip, 0).is_none());
+        }
+        if grant.accepts() {
+            assert!(REACHABILITY.permits_bind(&[0; 4]));
+            assert!(REACHABILITY.permits_bind(&REACHABILITY.listen.unwrap()));
+        }
+    }
+    assert!(StreamGrant::route([0; 4], 0).is_none());
+    if REACHABILITY.connect.is_none() {
+        assert!(StreamGrant::First.destination().is_none());
     }
 }

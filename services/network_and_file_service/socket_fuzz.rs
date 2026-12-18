@@ -1149,7 +1149,7 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
     let peer = remote_stream(0, 0);
     peer.set_listening(true);
     let fd = request(service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
-    if ethernet_ipv4_udp::LOOPBACK_CLIENT {
+    if ethernet_ipv4_udp::REACHABILITY.outbound_only() {
         // Clients may allocate several sockets before connecting any of them.
         let pending = request(service, 0, [SOCKET, 2, 1, 6], &[]).0;
         assert!(pending >= 0, "second socket returned {pending}");
@@ -1165,15 +1165,15 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
     if sockets::LISTEN_PORT != sockets::STREAM_PEER_PORT {
         assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, -111);
     }
-    if ethernet_ipv4_udp::LOOPBACK_CLIENT {
-        assert_eq!(ip, ethernet_ipv4_udp::LOOPBACK);
+    if ethernet_ipv4_udp::REACHABILITY.outbound_only() {
+        assert!(ip == ethernet_ipv4_udp::LOOPBACK || Some(ip) == ethernet_ipv4_udp::STREAM_PEER);
         address[2..4].copy_from_slice(&(sockets::STREAM_PEER_PORT ^ 1).to_be_bytes());
         assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, -111);
     }
     address[2..4].copy_from_slice(&sockets::STREAM_PEER_PORT.to_be_bytes());
     assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, 0);
     assert!(peer.accept());
-    if ethernet_ipv4_udp::LOOPBACK_CLIENT {
+    if ethernet_ipv4_udp::REACHABILITY.outbound_only() {
         // A connected client has no accept queue. It can allocate one
         // independent socket for each remaining connection before dialing them.
         let mut pending = Vec::new();
@@ -1204,14 +1204,15 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
     }
     check_keepalive(service, fd);
     refill_between_sweeps(service, fd, &peer);
-    if ethernet_ipv4_udp::LOOPBACK_CLIENT {
+    if ethernet_ipv4_udp::REACHABILITY.outbound_only() {
         let (ret, local) = request(service, 0, [GETSOCKNAME, fd, 0, 0], &[]);
         assert_eq!(ret, 0);
-        assert_eq!(&local[4..8], &ip);
+        let expected = if ip == ethernet_ipv4_udp::LOOPBACK { ip } else { ethernet_ipv4_udp::ADDRESS };
+        assert_eq!(&local[4..8], &expected);
     }
     assert_eq!(request(service, 0, [GETPEERNAME, fd, 0, 0], &[]), (0, address.to_vec()));
     // A child can replace an inherited connection without taking the parent's connection.
-    if fd == 3 && guest_memory_layout::MAX_FORK_VMS_PER_BANK > 0 && guest_memory_layout::LAUNCH.container && !ethernet_ipv4_udp::LOOPBACK_CLIENT {
+    if fd == 3 && guest_memory_layout::MAX_FORK_VMS_PER_BANK > 0 && guest_memory_layout::LAUNCH.container && !ethernet_ipv4_udp::REACHABILITY.outbound_only() {
         let endpoint_index = guest_memory_layout::fork_vm_endpoint_index(0);
         let fork_endpoint = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
         let old = fork_endpoint.file_table.swap(guest_memory_layout::fork_vm_table(0) as u8, Relaxed);
@@ -1236,7 +1237,7 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
     }
     // A live connection to a sibling must not consume the ability to
     // create process-local listeners. Subsequent traffic still uses the peer.
-    if guest_memory_layout::LAUNCH.container && !ethernet_ipv4_udp::LOOPBACK_CLIENT {
+    if guest_memory_layout::LAUNCH.container && !ethernet_ipv4_udp::REACHABILITY.outbound_only() {
         // A client without a listener can dial every granted connection at once.
         use shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex;
         let mut live = Vec::new();
@@ -1789,7 +1790,7 @@ fn bind_during_listener_setup(service: &mut sockets::SocketService<'_>, listener
 fn preferred_socket_numbers(service: &mut sockets::SocketService<'_>) {
     if !LAUNCH.auxiliary.has_stream_writer() { console_epoll(service); }
     stalled_reader_does_not_stop_other_callers(service);
-    if event_loop_descriptors::PRIVATE_INET && ethernet_ipv4_udp::STREAM_PEER.is_some() && !ethernet_ipv4_udp::SHARED_LOOPBACK
+    if event_loop_descriptors::PRIVATE_INET && ethernet_ipv4_udp::REACHABILITY.connect.is_some() && ethernet_ipv4_udp::REACHABILITY.listen == Some(ethernet_ipv4_udp::ADDRESS)
         && shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex::COUNT >= 3 {
         use service_request_encoding::*;
         // A published listener and an outbound socket can coexist with a
@@ -2216,9 +2217,26 @@ fn socket_ownership_on_exit(service: &mut sockets::SocketService<'_>) {
     }
 }
 
+fn check_inbound_grant(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::*;
+    let fd = request(service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
+    let mut address = [0; 16];
+    address[..2].copy_from_slice(&2u16.to_ne_bytes());
+    address[2..4].copy_from_slice(&sockets::STREAM_PEER_PORT.to_be_bytes());
+    address[4..8].copy_from_slice(&ethernet_ipv4_udp::STREAM_PEER.unwrap());
+    assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &address).0, -111);
+    address[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+    assert_eq!(request(service, 0, [BIND, fd, 0, 16], &address).0, -99);
+    address[4..8].copy_from_slice(&ethernet_ipv4_udp::ADDRESS);
+    assert_eq!(request(service, 0, [BIND, fd, 0, 16], &address).0, 0);
+    assert_eq!(request(service, 0, [GETSOCKNAME, fd, 0, 0], &[]), (0, address.to_vec()));
+    assert_eq!(request(service, 0, [LISTEN, fd, 1, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+}
+
 fn loopback_connections(service: &mut sockets::SocketService<'_>) {
     if event_loop_descriptors::PRIVATE_INET { loopback_upload(service); }
-    if ethernet_ipv4_udp::LOOPBACK_SERVER {
+    if ethernet_ipv4_udp::REACHABILITY.listen == Some(ethernet_ipv4_udp::LOOPBACK) {
         use service_request_encoding::*;
         let private = private_loopback_listeners(service);
         let fd = request(service, 0, [SOCKET, 2, 1, 6], &[]).0 as u64;
@@ -2233,9 +2251,11 @@ fn loopback_connections(service: &mut sockets::SocketService<'_>) {
         if shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE { loopback_with_upstreams(service, fd); }
         for local in private { assert_eq!(request(service, 0, [CLOSE, local, 0, 0], &[]).0, 0); }
         assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
-    } else if let Some(ip) = ethernet_ipv4_udp::STREAM_PEER {
+    } else if ethernet_ipv4_udp::REACHABILITY.listen.is_some() && ethernet_ipv4_udp::REACHABILITY.connect.is_none() {
+        check_inbound_grant(service);
+    } else if let Some(ip) = ethernet_ipv4_udp::REACHABILITY.connect {
         granted_byte_stream(service, ip);
-        if ethernet_ipv4_udp::LOOPBACK_CLIENT {
+        if ethernet_ipv4_udp::REACHABILITY.outbound_only() {
             use service_request_encoding::*;
             // A child process may already have a Unix control channel on fd 3.
             let (rc, pair) = request(service, 0, [SOCKETPAIR, 1, 1, 0], &[]);

@@ -73,12 +73,7 @@ impl SocketService<'_> {
         let StreamTarget { listener_fd, dial, extra, .. } = request.stream;
         let ip: [u8; 4] = body[4..8].try_into().ok()?;
         let port = u16::from_be_bytes([body[2], body[3]]);
-        let route = [StreamGrant::First, StreamGrant::Second].into_iter().find(|g| {
-            !(crate::ethernet_ipv4_udp::LOOPBACK_SERVER
-                && !SEPARATE_LISTENER
-                && matches!(g, StreamGrant::First))
-                && g.endpoint() == Some((ip, port))
-        });
+        let route = StreamGrant::route(ip, port);
         // An exact peer grant takes precedence over service-local listeners.
         let direct = route.is_some();
         if !direct {
@@ -193,7 +188,7 @@ impl SocketService<'_> {
                 if matches!(self.listener, ListenerState::Listening | ListenerState::Dialing)
                     || (crate::event_loop_descriptors::PRIVATE_INET
                         && matches!(self.listener, ListenerState::Created | ListenerState::Bound))
-                    || (crate::ethernet_ipv4_udp::LOOPBACK_CLIENT
+                    || (REACHABILITY.connect.is_some()
                         && self.listener == ListenerState::Created) =>
             {
                 if let Some((stream_index, number)) = self.outbound_socket() {
@@ -229,7 +224,7 @@ impl SocketService<'_> {
                 self.listener_fd = listener_fd;
                 self.events.forget(listener_fd);
                 self.listener = ListenerState::Created;
-                self.bound_loopback = false;
+                self.bound_address = [0; 4];
                 self.listener_nonblocking = b & SOCK_NONBLOCK != 0;
                 self.descriptors[process].listener = Some(b & SOCK_CLOEXEC != 0);
                 listener_fd as i64
@@ -266,16 +261,12 @@ impl SocketService<'_> {
             BIND if self.listener != ListenerState::Created || c != 16 || body.len() != 16 => -22,
             BIND if body[..2] != [2, 0]
                 || body[2..4] != LISTEN_PORT.to_be_bytes()
-                || !(body[4..8] == [0; 4]
-                    || !crate::ethernet_ipv4_udp::LOOPBACK_SERVER
-                        && body[4..8] == crate::ethernet_ipv4_udp::ADDRESS
-                    || crate::ethernet_ipv4_udp::SHARED_LOOPBACK
-                        && body[4..8] == crate::ethernet_ipv4_udp::LOOPBACK) =>
+                || !REACHABILITY.permits_bind(&body[4..8]) =>
             {
                 -99
             }
             BIND => {
-                self.bound_loopback = body[4..8] == crate::ethernet_ipv4_udp::LOOPBACK;
+                self.bound_address.copy_from_slice(&body[4..8]);
                 self.listener = ListenerState::Bound;
                 0
             }
@@ -286,9 +277,7 @@ impl SocketService<'_> {
                 #[cfg(not(test))]
                 let first = self.listener == ListenerState::Bound;
                 self.listener = ListenerState::Listening;
-                if crate::ethernet_ipv4_udp::STREAM_PEER.is_some()
-                    && !crate::ethernet_ipv4_udp::LOOPBACK_CLIENT
-                {
+                if INBOUND.accepts() {
                     INBOUND.set_listening(true);
                 }
                 #[cfg(not(test))]
@@ -438,14 +427,12 @@ impl SocketService<'_> {
                     (SOL_SOCKET, SO_KEEPALIVE) | (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL)
                 ) =>
             {
-                let pending = crate::ethernet_ipv4_udp::LOOPBACK_CLIENT
-                    && crate::ethernet_ipv4_udp::STREAM_PEER.is_some()
-                    && ((fd == listener_fd
+                let pending = (fd == listener_fd
                         && owns_listener
                         && self.listener == ListenerState::Created)
                         || self.streams.get(index).is_some_and(|s| {
                             s.client == Some(0) && self.descriptors[process].owns(index)
-                        }));
+                        });
                 if !pending
                     && !native
                     && !matches!(state, LocalConnectionState::Connecting(_))

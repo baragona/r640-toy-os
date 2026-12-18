@@ -4,11 +4,15 @@
 # (app, service, driver, responder, manager and optional peer services) into ELF images under the output directory.
 set -eu
 out=$1
-unset LOOPBACK_CLIENT
+. ./workloads/stream_grants.sh
 if [ -n "${LOOPBACK_TMPFS_PATH:-}${LOOPBACK_TMPFS_MIB:-}" ]; then
     test -n "${LOOPBACK_IMAGE_FILES:-}" || { echo "loopback storage needs a loopback image" >&2; exit 1; }
 fi
-if [ "${SHARED_LOOPBACK:-0}" = 1 ]; then
+if [ -n "${STREAM_TARGET_IPV4:-}" ]; then
+    case "$STREAM_TARGET_IPV4" in
+        0x7f000001|"$TOY_IPV4") ;;
+        *) echo "stream target must be the listening image address or localhost" >&2; exit 1 ;;
+    esac
     test "${PRIVATE_STREAM:-0}" = 1 && test -n "${PEER_IMAGE_FILES:-}" || exit 1
     if [ -n "${SECOND_STREAM_IMAGE_FILES:-}" ] && [ "${PRIVATE_PAIR_COPY:-0}" != 1 ]; then
         test -s "${LOOPBACK_IMAGE_FILES:-}" || exit 1
@@ -36,13 +40,18 @@ read -r ipc_base endpoints report_base large_stack library_base dma_base index_b
 $layout
 EOF
 rm "$out/guest-memory-layout"
-empty_service_image() {
-    : > "$out/$1-service.elf"
-    cat > "$out/$1-process.rs" <<'EMPTY_IMAGE'
-pub const FILES: &[(&str, &[u8])] = &[];
-pub const EXECUTABLE_PATH: &[u8] = &[];
-pub const LAUNCH_PACKET: &[u8] = &[];
-EMPTY_IMAGE
+# Each expression scopes the generated package to its own grant. The
+# scheduler consumes the resulting array without naming the topology.
+emit_image() {
+    cat <<RUST
+{
+    #[allow(dead_code)]
+    mod package { include!(concat!(env!("GUEST_DIR"), "/$2-process.rs")); }
+    ProcessImage::new($1, package::FILES, package::EXECUTABLES,
+        Some((package::LAUNCH_PACKET, package::EXECUTABLE_PATH)),
+        include_bytes!(concat!(env!("GUEST_DIR"), "/$2-service.elf")))
+},
+RUST
 }
 images="app service driver responder manager"
 if [ -n "${PEER_IMAGE_FILES:-}" ]; then images="$images peer-service"; fi
@@ -63,26 +72,26 @@ PYNET
     images="$images second-service"
     cp "$SECOND_STREAM_IMAGE_FILES" "$out/second-process.rs"
 else
-    empty_service_image second
+    : > "$out/second-service.elf"
 fi
 if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
-    test "${SHARED_LOOPBACK:-0}" = 1 && test -s "${SECOND_STREAM_IMAGE_FILES:-}" &&
+    test -n "${STREAM_TARGET_IPV4:-}" && test -s "${SECOND_STREAM_IMAGE_FILES:-}" &&
         test "${PRIVATE_PAIR_COPY:-0}" = 0 && test "${CONTAINER_EXEC_AFTER_LISTEN:-0}" = 0 &&
         test -s "${LOOPBACK_PROGRAM:-}" || exit 1
     images="$images loopback-service"
     cp "$LOOPBACK_IMAGE_FILES" "$out/loopback-process.rs"
 else
-    empty_service_image loopback
+    : > "$out/loopback-service.elf"
 fi
 # Emit the deployment's image list. The monitor allocates one thread group
 # and one service VM for each entry, in the manager's grant order.
 {
     echo '['
     if [ -n "${SECOND_STREAM_IMAGE_FILES:-}" ]; then
-        echo 'ProcessImage::new(0, upstream_image::FILES, upstream_image::EXECUTABLES, Some((upstream_image::LAUNCH_PACKET, upstream_image::EXECUTABLE_PATH)), include_bytes!(concat!(env!("GUEST_DIR"), "/second-service.elf"))),'
+        emit_image 0 second
     fi
     if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
-        echo 'ProcessImage::new(1, loopback_image::FILES, loopback_image::EXECUTABLES, Some((loopback_image::LAUNCH_PACKET, loopback_image::EXECUTABLE_PATH)), include_bytes!(concat!(env!("GUEST_DIR"), "/loopback-service.elf"))),'
+        emit_image 1 loopback
     elif [ "${PRIVATE_PAIR_COPY:-0}" = 1 ]; then
         echo 'ProcessImage::new(1, guest_memory::workload::FILES, &[], None, IMAGES[1]),'
     fi
@@ -99,6 +108,11 @@ for image in $images; do (
     unset CONTAINER_TMPFS_PATH CONTAINER_TMPFS_MIB CONTAINER_RUNTIME_DIR CONTAINER_TMPFS_SLOTS CONTAINER_TMPFS_DIRS CONTAINER_TMPFS_PATH_BYTES
     mount=
     mib=
+    if [ "$image" = service ] && [ -n "${STREAM_TARGET_IPV4:-}" ]; then
+        grant_streams accept
+    else
+        grant_streams pair
+    fi
     if [ "$image" = service ]; then
         if [ -n "${WORKLOAD_RUNTIME_DIR:-}" ]; then export CONTAINER_RUNTIME_DIR=$WORKLOAD_RUNTIME_DIR; fi
         mount=${WORKLOAD_TMPFS_PATH:-}
@@ -114,7 +128,7 @@ for image in $images; do (
     if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
         case "$image" in
             service) export CONTAINER_EXEC_AFTER_LISTEN=1 ;;
-            peer-service|second-service) unset SHARED_LOOPBACK ;;
+            peer-service|second-service) unset STREAM_TARGET_IPV4 ;;
             loopback-service)
                 PEER_IMAGE_FILES=$LOOPBACK_IMAGE_FILES
                 PEER_PROGRAM=$LOOPBACK_PROGRAM
@@ -136,13 +150,13 @@ for image in $images; do (
         export LINUX_LISTEN_PORT=${PEER_LISTEN_PORT:-$primary_port}
         unset SECOND_STREAM_IPV4 SECOND_STREAM_PORT
         export STREAM_PEER_PORT=$primary_port
-        export LOOPBACK_CLIENT=${SHARED_LOOPBACK:-0}
         unset LINUX_RUNTIME_FILE
         # Only the service holding the listener signal grant may send it.
         export CONTAINER_EXEC_AFTER_LISTEN=${CONTAINER_WAIT_FOR_PEER:-0}
         if [ "${WORKLOAD_NETWORK:-}" = private ]; then
             export STREAM_PEER_IPV4=$primary_ipv4
             export TOY_IPV4=${PEER_IPV4:?private peer needs an IPv4 address}
+            if [ -n "${STREAM_TARGET_IPV4:-}" ]; then grant_streams connect; else grant_streams pair; fi
             python3 - "$primary_ipv4" "$TOY_IPV4" <<'PYNET'
 import sys
 a, b = (int(ip, 16) for ip in sys.argv[1:])
@@ -236,9 +250,9 @@ auxiliary=responder
 if [ "${WORKLOAD_NETWORK:-}" = private ]; then
     test "${LINUX_MODE:-}" = container && test -n "${PEER_IMAGE_FILES:-}" || exit 1
     auxiliary=peer-service
-    cp "$PEER_IMAGE_FILES" "$out/peer-process.rs"
+    cp "$PEER_IMAGE_FILES" "$out/shared-pool.rs"
 else
-    cat > "$out/peer-process.rs" <<'EMPTY_IMAGE'
+    cat > "$out/shared-pool.rs" <<'EMPTY_IMAGE'
 pub const FILES: &[(&str, &[u8])] = &[];
 pub const EXECUTABLES: &[&str] = &[];
 pub const EXECUTABLE_PATH: &[u8] = &[];

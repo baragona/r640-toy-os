@@ -64,9 +64,18 @@ descriptor, the client can reconnect to the same listener. The services
 discard unread bytes before reusing the rings. A half-close keeps the
 connection allocated.
 
+### Grant a destination
+
+By default a private stream pair uses each image’s own IPv4 address and
+listening port. Set `STREAM_TARGET_IPV4` to `TOY_IPV4` to grant the peer
+a connection to that address at `LINUX_LISTEN_PORT` without also granting a
+reverse dial on the same region. The recipe installs the two endpoint
+rights when building the service images. Connections still run through the
+two services. Replacing a grant requires rebuilding the deployment.
+
 ### Share one loopback port
 
-With a private stream pair, set `SHARED_LOOPBACK=1` and
+With a private stream pair, set `STREAM_TARGET_IPV4=0x7f000001` and
 `LINUX_LISTEN_PORT=80` to let the peer connect to the primary at
 `127.0.0.1:80`. The primary can bind loopback or the wildcard address.
 The peer sees a loopback source address. Other loopback ports stay local
@@ -96,7 +105,7 @@ This does not return the memory bank or VMCS slots for reuse.
 
 Start with the two upstreams above. Supply a fourth image as the
 `loopback-payload` build context. Set `LOOPBACK_EXECUTABLE` to its
-packaged executable basename and `SHARED_LOOPBACK=1`. Use
+packaged executable basename and `STREAM_TARGET_IPV4=0x7f000001`. Use
 `CONTAINER_WAIT_FOR_PEER=1` or `CONTAINER_START_TOGETHER=1`, with no exec
 request. Leave `PRIVATE_PAIR_COPY` and `CONTAINER_EXEC_AFTER_LISTEN` off.
 

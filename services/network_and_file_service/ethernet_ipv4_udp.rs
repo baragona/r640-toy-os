@@ -23,15 +23,45 @@ const fn ipv4(hex: &str) -> [u8; 4] {
 }
 pub(crate) const ADDRESS: [u8; 4] = ipv4(LAUNCH.toy_ipv4.expect("TOY_IPV4 required"));
 pub(crate) const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
-pub(crate) const SHARED_LOOPBACK: bool = LAUNCH.shared_loopback;
-pub(crate) const LOOPBACK_CLIENT: bool = SHARED_LOOPBACK && LAUNCH.loopback_client;
-pub(crate) const LOOPBACK_SERVER: bool = SHARED_LOOPBACK && !LOOPBACK_CLIENT;
-pub(crate) const STREAM_PEER: Option<[u8; 4]> = match (LAUNCH.private_stream, LAUNCH.stream_peer_ipv4) {
-    (Some(mode), Some(ip)) if matches!(mode.as_bytes(), b"1") => Some(if LOOPBACK_CLIENT { LOOPBACK } else { ipv4(ip) }),
+// These are independent rights. The listening endpoint can still dial
+// a different destination over another mapped stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamReachability {
+    pub connect: Option<[u8; 4]>,
+    pub listen: Option<[u8; 4]>,
+}
+
+impl StreamReachability {
+    pub const fn outbound_only(self) -> bool {
+        self.connect.is_some() && self.listen.is_none()
+    }
+
+    pub fn permits_bind(self, addr: &[u8]) -> bool {
+        addr == [0; 4] || addr == self.listen.unwrap_or(ADDRESS)
+    }
+}
+
+const fn grant_address(text: Option<&str>) -> Option<[u8; 4]> {
+    match text {
+        Some(ip) if !ip.is_empty() => Some(ipv4(ip)),
+        _ => None,
+    }
+}
+
+pub(crate) const STREAM_PEER: Option<[u8; 4]> = match LAUNCH.private_stream {
+    Some(mode) if matches!(mode.as_bytes(), b"1") => grant_address(LAUNCH.stream_peer_ipv4),
     _ => None,
 };
-pub(crate) const UPSTREAM_STREAM_PEER: Option<[u8; 4]> = match (STREAM_PEER, LAUNCH.upstream_ipv4) {
-    (Some(_), Some(ip)) if !crate::shared_memory_mappings::guest_memory_layout::PAIR_COPY && !ip.is_empty() => Some(ipv4(ip)),
+pub(crate) const REACHABILITY: StreamReachability = if STREAM_PEER.is_some() {
+    StreamReachability {
+        connect: grant_address(LAUNCH.stream_connect_ipv4),
+        listen: grant_address(LAUNCH.stream_listen_ipv4),
+    }
+} else {
+    StreamReachability { connect: None, listen: None }
+};
+pub(crate) const UPSTREAM_STREAM_PEER: Option<[u8; 4]> = match STREAM_PEER {
+    Some(_) if !crate::shared_memory_mappings::guest_memory_layout::PAIR_COPY => grant_address(LAUNCH.upstream_ipv4),
     _ => None,
 };
 pub(crate) const GATEWAY: [u8; 4] = ipv4(LAUNCH.toy_gateway.expect("TOY_GATEWAY required"));
