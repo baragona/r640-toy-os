@@ -11,7 +11,12 @@ pub(super) const HIDDEN: u8 = 32;
 // Each independent commitment needs one run, regardless of byte size.
 // This metadata budget never increases the process's physical heap grant.
 const MAX_RUN_BYTES: usize = 128 * 1024;
-const RUNS: usize = LAUNCH.sparse_runs.resolve(128, MAX_RUN_BYTES / size_of::<PageRun>());
+const MAX_RUNS: usize = MAX_RUN_BYTES / size_of::<PageRun>();
+// Budget one record per 32 heap pages, up to the monitor's metadata budget.
+const DEFAULT_RUNS: usize = super::LINUX_END / (32 * PAGE);
+const RUNS: usize = LAUNCH.sparse_runs.resolve(
+    if DEFAULT_RUNS < MAX_RUNS { DEFAULT_RUNS } else { MAX_RUNS }, MAX_RUNS,
+);
 // A 1 GiB window needs at most 512 leaf tables and two ancestors.
 // Keep the existing frame budget even when tracking more runs within it.
 const TABLES: usize = match RUNS + 2 { 0..64 => 64, 515.. => 514, n => n };
@@ -22,19 +27,38 @@ pub(super) const PUBLISHED: u8 = HIDDEN | (1 << 6) | 16;
 const LINK: u64 = 0x27;
 const LEVELS: [usize; 3] = [39, 30, 21];
 
+// Only the virtual start can exceed 32 bits. Backing and length are
+// bounded by the private heap. Page alignment leaves bit zero for policy.
+const _: () = assert!(super::LINUX_END <= u32::MAX as usize);
 #[derive(Clone, Copy)]
 struct PageRun {
     start: usize,
-    end: usize,
-    frame: usize,
-    auto_flip: bool,
+    bytes: u32,
+    frame_and_policy: u32,
 }
+
 impl PageRun {
-    const EMPTY: Self = Self { start: 0, end: 0, frame: 0, auto_flip: false };
-    fn suffix(self, start: usize) -> Self {
-        Self { start, frame: self.frame + (start - self.start), ..self }
+    const AUTO_FLIP: u32 = 1;
+    const EMPTY: Self = Self { start: 0, bytes: 0, frame_and_policy: 0 };
+
+    // Construct only after allocating the backing or trimming an existing run.
+    fn new(start: usize, end: usize, frame: usize, auto_flip: bool) -> Self {
+        debug_assert!(start < end && end - start <= super::LINUX_END);
+        debug_assert!(frame.is_multiple_of(PAGE) && frame <= super::LINUX_END - (end - start));
+        Self {
+            start,
+            bytes: (end - start) as u32,
+            frame_and_policy: frame as u32 | if auto_flip { Self::AUTO_FLIP } else { 0 },
+        }
     }
-    fn contains(self, address: usize) -> bool { self.start <= address && address < self.end }
+
+    fn frame(self) -> usize { (self.frame_and_policy & !Self::AUTO_FLIP) as usize }
+    fn auto_flip(self) -> bool { self.frame_and_policy & Self::AUTO_FLIP != 0 }
+    fn end(self) -> usize { self.start + self.bytes as usize }
+    fn suffix(self, start: usize) -> Self {
+        Self::new(start, self.end(), self.frame() + (start - self.start), self.auto_flip())
+    }
+    fn contains(self, address: usize) -> bool { self.start <= address && address < self.end() }
 }
 
 #[derive(Clone, Copy)]
@@ -72,8 +96,8 @@ impl SparsePages {
 
     pub fn translate(&self, ram: &GuestRam, addr: usize, len: usize, access: u8) -> Option<usize> {
         let run = self.runs.iter().find(|r| r.contains(addr))?;
-        if addr.checked_add(len)? > run.end { return None; }
-        let frame = run.frame + (addr - run.start);
+        if addr.checked_add(len)? > run.end() { return None; }
+        let frame = run.frame() + (addr - run.start);
         let last = (frame + len.saturating_sub(1)) / PAGE;
         (frame / PAGE..=last).all(|i| {
             let flags = ram.1[i].load(Relaxed);
@@ -89,7 +113,7 @@ impl SparsePages {
         let mut addr = start;
         while addr < end {
             let Some(run) = self.runs.iter().find(|r| r.contains(addr)) else { return false };
-            let next = end.min(run.end);
+            let next = end.min(run.end());
             if self.translate(ram, addr, next - addr, access).is_none() { return false; }
             addr = next;
         }
@@ -99,7 +123,7 @@ impl SparsePages {
     // Allocate every missing level and the data in a single transaction.
     // The ordinary allocator zeroes the frames and leaves the low PTEs absent.
     fn allocate(&mut self, ram: &GuestRam, start: usize, end: usize, auto_flip: bool) -> Result<usize, i32> {
-        let index = self.runs.iter().position(|r| r.frame == 0).ok_or(ENOMEM)?;
+        let index = self.runs.iter().position(|r| r.frame() == 0).ok_or(ENOMEM)?;
         let mut missing = 0;
         let free = self.tables.iter().filter(|t| t.frame == 0).count();
         for shift in LEVELS {
@@ -124,7 +148,7 @@ impl SparsePages {
                 frame += PAGE;
             }
         }
-        self.runs[index] = PageRun { start, end, frame, auto_flip };
+        self.runs[index] = PageRun::new(start, end, frame, auto_flip);
         Ok(index)
     }
 
@@ -148,9 +172,9 @@ impl SparsePages {
     fn publish(&self, ram: &GuestRam, physical: usize) -> Option<()> {
         let frame = physical & !(PAGE - 1);
         if ram.1.get(frame / PAGE)?.load(Relaxed) != STAGING { return None; }
-        let run = self.runs.iter().find(|r| frame >= r.frame && frame - r.frame < r.end - r.start)?;
-        let addr = run.start + (frame - run.frame);
-        (run.auto_flip && self.in_code(addr)).then_some(())?;
+        let run = self.runs.iter().find(|r| frame >= r.frame() && frame - r.frame() < r.end() - r.start)?;
+        let addr = run.start + (frame - run.frame());
+        (run.auto_flip() && self.in_code(addr)).then_some(())?;
         self.flip(ram, addr, frame, true)
     }
 
@@ -165,7 +189,7 @@ impl SparsePages {
         }
         const USER_WRITE_PROTECTION: u32 = 7;
         if error == USER_WRITE_PROTECTION {
-            self.runs.iter().find(|r| r.auto_flip && r.contains(addr))?;
+            self.runs.iter().find(|r| r.auto_flip() && r.contains(addr))?;
             let frame = self.translate(ram, addr, PAGE, 4)?;
             return self.flip(ram, addr, frame, false);
         }
@@ -188,7 +212,7 @@ impl SparsePages {
         let mut ranges = self.ranges;
         ranges.change(start, size, prot.map(|_| 0))?;
         let end = (start + size).next_multiple_of(PAGE);
-        let overlaps = |r: &PageRun| r.start < end && start < r.end;
+        let overlaps = |r: &PageRun| r.start < end && start < r.end();
         let demand = if matches!(prot, None | Some(0)) {
             self.demand.excluding(start, end)?
         } else {
@@ -209,15 +233,15 @@ impl SparsePages {
             if !self.in_code(start) || !self.in_code(end - 1) { return Err(22); }
             // Explicit transitions cannot claim fault-managed pages. Check the
             // entire range before allocating gaps or changing any permissions.
-            if self.runs.iter().any(|r| overlaps(r) && r.auto_flip) { return Err(ENOMEM); }
+            if self.runs.iter().any(|r| overlaps(r) && r.auto_flip()) { return Err(ENOMEM); }
             if prot == Some(3) {
                 self.commit_gaps(ram, start, end)?;
             } else if !self.permits(ram, start, end - start, 0) {
                 return Err(ENOMEM);
             }
             for run in self.runs.iter().filter(|r| overlaps(r)) {
-                for addr in (start.max(run.start)..end.min(run.end)).step_by(PAGE) {
-                    self.flip(ram, addr, run.frame + (addr - run.start), prot == Some(5)).ok_or(ENOMEM)?;
+                for addr in (start.max(run.start)..end.min(run.end())).step_by(PAGE) {
+                    self.flip(ram, addr, run.frame() + (addr - run.start), prot == Some(5)).ok_or(ENOMEM)?;
                 }
             }
             return Ok(());
@@ -231,8 +255,8 @@ impl SparsePages {
             self.commit_gaps(ram, start, end)?;
         }
         for run in self.runs.iter().copied().filter(overlaps) {
-            for addr in (start.max(run.start)..end.min(run.end)).step_by(PAGE) {
-                let frame = run.frame + (addr - run.start);
+            for addr in (start.max(run.start)..end.min(run.end())).step_by(PAGE) {
+                let frame = run.frame() + (addr - run.start);
                 if revoke { ram.revoke_file_exec(frame); }
                 ram.word(self.entry(addr, 12).ok_or(ENOMEM)?, page.encode(GuestPhys(frame)));
                 ram.1[frame / PAGE].store(prot.map_or(0, |p| HIDDEN | (p << 6)), Relaxed);
@@ -241,8 +265,8 @@ impl SparsePages {
         if prot.is_none() {
             for run in self.runs.iter_mut().filter(|r| overlaps(r)) {
                 if run.start < start {
-                    run.end = start;
-                } else if end < run.end {
+                    *run = PageRun::new(run.start, start, run.frame(), run.auto_flip());
+                } else if end < run.end() {
                     *run = run.suffix(end);
                 } else {
                     *run = PageRun::EMPTY;
@@ -260,10 +284,10 @@ impl SparsePages {
     // A contiguous hole can split at most one non-overlapping run.
     // Reserve its suffix record before clearing any PTE or releasing frames.
     fn plan_split(&self, start: usize, end: usize) -> Result<Option<(usize, PageRun)>, i32> {
-        let Some(run) = self.runs.iter().find(|r| r.start < start && end < r.end) else {
+        let Some(run) = self.runs.iter().find(|r| r.start < start && end < r.end()) else {
             return Ok(None);
         };
-        let index = self.runs.iter().position(|r| r.frame == 0).ok_or(ENOMEM)?;
+        let index = self.runs.iter().position(|r| r.frame() == 0).ok_or(ENOMEM)?;
         Ok(Some((index, run.suffix(end))))
     }
 
@@ -274,7 +298,7 @@ impl SparsePages {
         let mut cursor = start;
         while cursor < end {
             if let Some(run) = self.runs.iter().find(|r| r.contains(cursor)) {
-                cursor = run.end;
+                cursor = run.end();
                 continue;
             }
             let next = self.runs.iter().filter(|r| r.start > cursor)
@@ -301,8 +325,8 @@ impl SparsePages {
                 Err(error) => {
                     for (run, new) in self.runs.iter_mut().zip(added) {
                         if !new { continue; }
-                        for offset in (0..run.end - run.start).step_by(PAGE) {
-                            ram.1[(run.frame + offset) / PAGE].store(0, Relaxed);
+                        for offset in (0..run.end() - run.start).step_by(PAGE) {
+                            ram.1[(run.frame() + offset) / PAGE].store(0, Relaxed);
                         }
                         *run = PageRun::EMPTY;
                     }
@@ -325,7 +349,7 @@ impl SparsePages {
                 let base = table.prefix << shift;
                 let limit = base + (1 << shift);
                 if base >= end || start >= limit { continue; }
-                if self.runs.iter().any(|r| r.start < limit && r.end > base) { continue; }
+                if self.runs.iter().any(|r| r.start < limit && r.end() > base) { continue; }
                 let Some(parent) = self.entry(base, shift) else { continue; };
                 ram.word(parent, 0);
                 self.tables[i] = SparseTableRecord { shift: 0, prefix: 0, frame: 0 };
@@ -342,21 +366,21 @@ impl SparsePages {
         // Preflight explicit RX mappings before changing any adjacent data.
         // Only automatically published pages can return to staging here.
         if self.code.is_some_and(|(a, b)| a < end && start < b) {
-            for run in self.runs.iter().filter(|run| !run.auto_flip) {
-                for addr in (start.max(run.start)..end.min(run.end)).step_by(PAGE) {
-                    let frame = run.frame + (addr - run.start);
+            for run in self.runs.iter().filter(|run| !run.auto_flip()) {
+                for addr in (start.max(run.start)..end.min(run.end())).step_by(PAGE) {
+                    let frame = run.frame() + (addr - run.start);
                     if ram.1[frame / PAGE].load(Relaxed) == PUBLISHED { return Err(13); }
                 }
             }
         }
         for run in &self.runs {
             let first = start.max(run.start);
-            let last = end.min(run.end);
+            let last = end.min(run.end());
             if first >= last { continue; }
-            let frame = run.frame + (first - run.start);
+            let frame = run.frame() + (first - run.start);
             // The exclusive syscall route has stopped sibling vCPUs. Revoke
             // execution and advance the EPT generation before clearing bytes.
-            if run.auto_flip {
+            if run.auto_flip() {
                 for addr in (first..last).step_by(PAGE) {
                     let backing = frame + (addr - first);
                     if ram.1[backing / PAGE].load(Relaxed) == PUBLISHED {
@@ -386,7 +410,7 @@ impl SparsePages {
                 let expected = if shift != 12 {
                     self.table(address, shift).map_or(0, |frame| frame as u64 | LINK)
                 } else if let Some(run) = self.runs.iter().find(|run| run.contains(address)) {
-                    let frame = run.frame + (address - run.start);
+                    let frame = run.frame() + (address - run.start);
                     assert!(frame < ram.heap_end());
                     assert_eq!(ram.table_word(super::guest_pte_address(GuestVirt(frame))), 0);
                     let flags = ram.1[frame / PAGE].load(Relaxed);
@@ -575,8 +599,11 @@ fn sparse_commit_budget_is_reusable() {
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     let mut ept = ExtendedPageTable::new();
     let mut data = [0; 4];
-    // Leave spare heap pages so only the run budget limits these commitments.
-    RAM.set_heap_budget(HeapBudget::pages((RUNS + 16) as u32).unwrap());
+    // Fund the next commitment and every table on its path. Only the
+    // record budget should prevent it, even at the largest launch grant.
+    let pages = RUNS + 1;
+    let tables: usize = LEVELS.iter().map(|shift| (pages * PAGE).div_ceil(1 << shift)).sum();
+    RAM.set_heap_budget(HeapBudget::pages((pages + tables) as u32).unwrap());
     ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let region = RAM.reserve_address_space(START, (RUNS + 1) * PAGE).unwrap();
     for i in 0..RUNS {
@@ -584,6 +611,7 @@ fn sparse_commit_budget_is_reusable() {
     }
     let next = region + RUNS * PAGE;
     assert!(RAM.write(region, b"keep"));
+    assert!(RAM.allocation_stats()[2] >= PAGE);
     assert_eq!(RAM.change_anonymous(next, PAGE, Some(3)), Err(ENOMEM));
     assert!(!RAM.user_range(next, PAGE, false));
     assert!(RAM.read(region, &mut data));
@@ -789,4 +817,20 @@ fn sparse_partial_unmap_preserves_neighbors_and_recycles_frames() {
     }
     assert_eq!(RAM.allocation_stats()[2], 8 * PAGE);
     ept.check_isolation(&RAM, process);
+}
+
+#[test]
+fn sparse_metadata_covers_high_addresses_and_full_heap_offsets() {
+    // A full record budget must fit even when every page is committed separately.
+    assert!(8192 * size_of::<PageRun>() <= MAX_RUN_BYTES);
+    let end = 1usize << 47;
+    let frame = super::LINUX_END - 2 * PAGE;
+    for auto_flip in [false, true] {
+        let run = PageRun::new(end - 2 * PAGE, end, frame, auto_flip);
+        let tail = run.suffix(end - PAGE);
+        assert_eq!(tail.start, end - PAGE);
+        assert_eq!(tail.end(), end);
+        assert_eq!(tail.frame(), frame + PAGE);
+        assert_eq!(tail.auto_flip(), auto_flip);
+    }
 }
