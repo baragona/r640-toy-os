@@ -7,7 +7,7 @@ use super::{
     CapabilityTable, ComponentKind, ContainerGrants, ContainerId, DEVICE_HANDLE, DIAGNOSTIC, EPTS,
     EXEC_CONTAINER, handoff, EXEC_RUNNING, EXTRA_VMS, EndpointIndex, ExtendedPageTable,
     FIND_CONTROL, FIND_DEVICE, FIND_NAMESPACE, FIND_RPC_ENDPOINT, FREE_MEMORY_BANK, ForkState,
-    GRANT, GRANT_PAGE_COUNT, GuestRam, LINUX_ID, MANAGER_EXEC_STATUS, MANAGER_HANDLES,
+    GRANT, GRANT_PAGE_COUNT, GuestRam, LINUX_ID, MANAGER_HANDLES,
     MANAGER_VCPU, MEMORY_BASE, MemoryBankReservation, MonitorLock, NAMESPACE_BASE, NicAssignment,
     ORIGINAL_VMS, Ordering, PAGE_BASE, PEER_ENDPOINTS, PEER_RPC_ENDPOINT_HANDLE, QUEUE_BASES, RAM,
     REMAINING_COUNT, REVOKE, RPC_ENDPOINT_BASE, RuntimeRequest, SET_QUANTUM, STOP_CONTAINER,
@@ -22,7 +22,7 @@ pub(super) struct ResourceManagerState {
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments<VCPUS>,
     containers: capabilities::ContainerTable<VM_COUNT>,
     exec_request: exec_arguments::ExecArguments,
-    exec_receipt: vcpu_lifecycle::ExecReceipt,
+    exec_receipts: [vcpu_lifecycle::ExecReceipt; VM_COUNT],
     banks: [Option<MemoryBankReservation>; COMPONENTS.len()],
     dma_size: usize,
     created: [bool; VCPUS],
@@ -34,7 +34,7 @@ pub(super) static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments::new(),
     containers: capabilities::ContainerTable::new(),
     exec_request: exec_arguments::ExecArguments::new(),
-    exec_receipt: vcpu_lifecycle::ExecReceipt::new(),
+    exec_receipts: [const { vcpu_lifecycle::ExecReceipt::new() }; VM_COUNT],
     banks: [None; COMPONENTS.len()],
     dma_size: 0,
     created: [false; VCPUS],
@@ -259,6 +259,7 @@ impl ResourceManagerState {
             }
         }
         super::HANDOFFS[owner].reclaim();
+        self.exec_receipts[owner] = vcpu_lifecycle::ExecReceipt::new();
         self.containers.finish_stop(
             VmId(owner),
             &CONTAINER_OWNER,
@@ -272,8 +273,7 @@ impl ResourceManagerState {
     fn stop_container(&mut self, op: u32) -> Option<u32> {
         let Some(id) = ContainerId::from_leaf(op) else { return Some(u32::MAX) };
         let Some(VmId(owner)) = self.containers.stop(id, |VmId(vm)| {
-            MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
-                && super::reserved_process(vm, super::ProcessGrants::EXEC_GROUP).is_some()
+            handoff(vm).managed_status.load(Ordering::Acquire) == EXEC_RUNNING
         }) else { return Some(u32::MAX) };
         let mut live = 0;
         for (vm, count) in VM_SCHEDULES.iter().map(|vm| &vm.remaining).enumerate() {
@@ -295,13 +295,11 @@ impl ResourceManagerState {
 
     fn exec_container(&mut self, op: u32, value: u32) -> Option<u32> {
         let owner = ContainerId::from_leaf(op)
-            .and_then(|id| self.containers.lookup(id))
-            .and_then(|(owner, grants)| grants.managed_exec.then_some(owner))?;
+            .and_then(|id| self.containers.managed_exec_owner(id))?;
         let VmId(exec) = super::reserved_process(owner.0, super::ProcessGrants::EXEC_GROUP)?;
-        if !self.exec_receipt.available()
-            || MANAGER_EXEC_STATUS.load(Ordering::Acquire) == EXEC_RUNNING
+        if !self.exec_receipts[owner.0].available()
             || !guest_memory_layout::EXEC_CHILD
-            || !self.created[exec]
+            || !self.created[QUEUE_BASES[exec]]
             || handoff(exec).lease.started()
             || !handoff(exec).lease.claim(ForkState::ExecutingManagedProcess)
         {
@@ -322,8 +320,8 @@ impl ResourceManagerState {
             handoff(exec).lease.cancel();
             return None;
         };
-        self.exec_receipt.started(pid);
-        MANAGER_EXEC_STATUS.store(EXEC_RUNNING, Ordering::Relaxed);
+        self.exec_receipts[owner.0].started(pid);
+        handoff(owner.0).managed_status.store(EXEC_RUNNING, Ordering::Relaxed);
         handoff(exec).lease.start();
         BELLS.tick();
         Some(pid)
@@ -531,13 +529,13 @@ impl ResourceManagerState {
                 })
             }
             _ if op & !CONTAINER_TOKEN == CONTAINER_EXEC_STATUS => {
-                match ContainerId::from_leaf(op).and_then(|id| self.containers.active(id)) {
-                    Some(owner) if CONTAINER_OWNER[0].owner() == Some(owner) => self
-                        .exec_receipt
-                        .status(value, MANAGER_EXEC_STATUS.load(Ordering::Acquire))
-                        .unwrap_or(u32::MAX),
-                    _ => u32::MAX,
-                }
+                ContainerId::from_leaf(op)
+                    .and_then(|id| self.containers.managed_exec_owner(id))
+                    .and_then(|VmId(owner)| {
+                        let result = handoff(owner).managed_status.load(Ordering::Acquire);
+                        self.exec_receipts[owner].status(value, result)
+                    })
+                    .unwrap_or(u32::MAX)
             }
             _ if op == FREE_MEMORY_BANK && value == 0 => {
                 self.authority.free_bank().unwrap_or(u32::MAX)

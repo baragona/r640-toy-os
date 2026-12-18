@@ -361,22 +361,55 @@ mod tests {
     }
 }
 
-/// The manager has one exec VM. Keep its last completion readable until the
-/// owner observes it, then allow that VM to accept a replacement launch.
-pub struct ExecReceipt {
-    pid: Option<u32>,
-    observed: bool,
+/// One receipt per owner. Observing a terminal status frees the lease for
+/// another managed launch without invalidating repeated reads of this PID.
+pub enum ExecReceipt {
+    Empty,
+    Pending(u32),
+    Observed(u32, u32),
 }
 
 impl ExecReceipt {
-    pub const fn new() -> Self { Self { pid: None, observed: true } }
-    pub fn available(&self) -> bool { self.observed }
-    pub fn started(&mut self, pid: u32) { self.pid = Some(pid); self.observed = false; }
+    pub const fn new() -> Self { Self::Empty }
+    pub fn available(&self) -> bool { !matches!(self, Self::Pending(_)) }
+    pub fn started(&mut self, pid: u32) { *self = Self::Pending(pid); }
     pub fn status(&mut self, pid: u32, status: u32) -> Option<u32> {
-        if self.pid != Some(pid) { return None; }
-        if status != EXEC_RUNNING { self.observed = true; }
-        Some(status)
+        match *self {
+            Self::Pending(current) if current == pid => {
+                if status != EXEC_RUNNING { *self = Self::Observed(pid, status); }
+                Some(status)
+            }
+            Self::Observed(current, result) if current == pid => Some(result),
+            _ => None,
+        }
     }
+}
+
+#[test]
+fn managed_exec_is_independent_across_container_owners() {
+    use super::fork_state::ProcessHandoff;
+    let owners = [const { ProcessHandoff::new() }; 2];
+    let mut receipts = [const { ExecReceipt::new() }; 2];
+    for (i, owner) in owners.iter().enumerate() {
+        receipts[i].started(40 + i as u32);
+        owner.managed_status.store(EXEC_RUNNING, core::sync::atomic::Ordering::Relaxed);
+    }
+    let read = |receipts: &mut [ExecReceipt; 2], i: usize, pid| {
+        receipts[i].status(pid, owners[i].managed_status.load(core::sync::atomic::Ordering::Acquire))
+    };
+    owners[1].managed_status.store(7, core::sync::atomic::Ordering::Release);
+    assert_eq!(read(&mut receipts, 0, 41), None);
+    assert_eq!(read(&mut receipts, 1, 40), None);
+    assert!(!receipts[1].available());
+    assert_eq!(read(&mut receipts, 1, 41), Some(7));
+    assert!(receipts[1].available());
+    owners[1].reclaim();
+    receipts[1] = ExecReceipt::new();
+    assert_eq!(read(&mut receipts, 1, 41), None);
+    assert_eq!(read(&mut receipts, 0, 40), Some(EXEC_RUNNING));
+    assert!(!receipts[0].available());
+    owners[0].managed_status.store(EXEC_FAULTED, core::sync::atomic::Ordering::Release);
+    assert_eq!(read(&mut receipts, 0, 40), Some(EXEC_FAULTED));
 }
 
 #[test]

@@ -56,7 +56,6 @@ use image_calls::handle_image_call;
 mod shared_pool_image {
     include!(concat!(env!("GUEST_DIR"), "/shared-pool.rs"));
 }
-static MANAGER_EXEC_STATUS: AtomicU32 = AtomicU32::new(u32::MAX);
 static HANDOFFS: [ProcessHandoff; VM_COUNT] = [const { ProcessHandoff::new() }; VM_COUNT];
 
 // An unattached VM can only observe its own initial state. Cross-VM
@@ -855,15 +854,9 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
                     .exited_generation
                     .fetch_add(1, Ordering::Release);
             }
-            MANAGER_EXEC_STATUS.store(
-                if clean_exit { status } else { EXEC_FAULTED },
-                Ordering::Release,
-            );
-            serial_progress_log::record(
-                b"health",
-                0,
-                MANAGER_EXEC_STATUS.load(Ordering::Relaxed),
-            );
+            let result = if clean_exit { status } else { EXEC_FAULTED };
+            handoff(vm).managed_status.store(result, Ordering::Release);
+            serial_progress_log::record(b"health", vm, result);
             BELLS.ring(MANAGER_VCPU);
         }
     }

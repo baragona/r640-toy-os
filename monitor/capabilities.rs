@@ -417,6 +417,12 @@ impl<const N: usize> ContainerTable<N> {
         Some(token)
     }
 
+    pub fn managed_exec_owner(&self, token: ContainerId) -> Option<VmId> {
+        let (owner, grants) = self.lookup(token)?;
+        grants.managed_exec.then_some(owner)
+    }
+
+    #[cfg(test)]
     pub fn active(&self, token: ContainerId) -> Option<VmId> {
         self.lookup(token).map(|(owner, _)| owner)
     }
@@ -484,8 +490,10 @@ fn cancelling_before_launch_returns_only_the_groups_reservations() {
     let grants = ContainerGrants { attach_fork_vm: true, managed_exec: true };
     let token = containers.create_with_grants(VmId(1), &owners[1], grants).unwrap();
     assert_eq!(containers.lookup(token), Some((VmId(1), grants)));
+    assert_eq!(containers.managed_exec_owner(token), Some(VmId(1)));
     assert!(containers.finish_stop(VmId(1), &owners, &mut banks, &mut issuer, |_| false).is_none());
     assert_eq!(containers.stop(token, |_| false), Some(VmId(1)));
+    assert_eq!(containers.managed_exec_owner(token), None);
     containers.finish_stop(VmId(1), &owners, &mut banks, &mut issuer, |_| false).unwrap();
     for i in 0..2 {
         assert_eq!(owners[i].owner(), None);
@@ -501,6 +509,7 @@ fn cancelling_before_launch_returns_only_the_groups_reservations() {
     assert_eq!(containers.lookup(fresh), Some((VmId(1), ContainerGrants::default())));
     assert_eq!(containers.stop(token, |_| false), None);
     assert_eq!(containers.active(fresh), Some(VmId(1)));
+    assert_eq!(containers.managed_exec_owner(fresh), None);
 }
 
 #[test]

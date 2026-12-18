@@ -209,6 +209,9 @@ pub struct ProcessHandoff {
     pub lease: ForkLease,
     pub group: ForkGroupLifecycle,
     pub exec_pid: core::sync::atomic::AtomicU32,
+    // The manager publishes RUNNING before starting the lease. Only the
+    // granted exec VM may publish its completion, before waking the manager.
+    pub managed_status: core::sync::atomic::AtomicU32,
 }
 
 impl ProcessHandoff {
@@ -217,12 +220,14 @@ impl ProcessHandoff {
             lease: ForkLease::new(),
             group: ForkGroupLifecycle::new(),
             exec_pid: core::sync::atomic::AtomicU32::new(0),
+            managed_status: core::sync::atomic::AtomicU32::new(u32::MAX),
         }
     }
 
     pub fn reclaim(&self) {
         self.group.select_image(false);
         self.exec_pid.store(0, Ordering::Relaxed);
+        self.managed_status.store(u32::MAX, Ordering::Relaxed);
         self.lease.finish(true);
     }
 }
