@@ -404,11 +404,33 @@ pub const IDLE_UNTIL_TICK_LEAF: u32 = 0x4000_6403;
 pub const REGION_PAGES: usize = PRIVATE_ETHERNET as usize
     + (UPSTREAM_SERVICE && !PAIR_COPY) as usize + LOOPBACK_SERVICE as usize;
 pub const STREAM_BASE: usize = SOCKET_BASE + 2 * SOCKET_ENDPOINTS * 4096;
-pub const EXTRA_STREAM_CONNECTIONS: usize = LAUNCH.extra_stream_connections.resolve(2, 16);
+// Each grant has two endpoints. Each endpoint needs a control page
+// and one data page per connection, including the initial connection.
+const STREAM_LIMIT: usize = 0x400000;
+const FIXED_ENDPOINT_PAGES: usize = 2;
+const fn extra_stream_capacity(base: usize, grants: usize) -> usize {
+    let pages = STREAM_LIMIT.saturating_sub(base) / 4096;
+    let pairs = if grants == 0 { 1 } else { grants };
+    (pages / 2 / pairs).saturating_sub(FIXED_ENDPOINT_PAGES)
+}
+pub const EXTRA_STREAM_CONNECTIONS: usize = LAUNCH.extra_stream_connections.resolve(
+    2, extra_stream_capacity(STREAM_BASE, REGION_PAGES),
+);
 const _: () = assert!(EXTRA_STREAM_CONNECTIONS >= 2);
-pub const STREAM_ENDPOINT_PAGES: usize = 2 + EXTRA_STREAM_CONNECTIONS;
+pub const STREAM_ENDPOINT_PAGES: usize = FIXED_ENDPOINT_PAGES + EXTRA_STREAM_CONNECTIONS;
 pub const STREAM_PAGES: usize = REGION_PAGES * 2 * STREAM_ENDPOINT_PAGES;
-const _: () = assert!(STREAM_BASE + STREAM_PAGES * 4096 <= 0x400000);
+const _: () = assert!(STREAM_BASE + STREAM_PAGES * 4096 <= STREAM_LIMIT);
+
+#[test]
+fn stream_capacity_counts_both_directions_and_all_grants() {
+    for grants in 1..=3 {
+        let base = STREAM_LIMIT - (26 * 2 * grants) * 4096;
+        assert_eq!(extra_stream_capacity(base, grants), 24);
+        assert_eq!(extra_stream_capacity(base + 4096, grants), 23);
+    }
+    assert_eq!(extra_stream_capacity(STREAM_LIMIT, 1), 0);
+}
+
 pub const REGION_BASE: usize = BASE + RpcDirection::SocketCall.index() * 4096;
 pub const RPC_ENDPOINT_END: usize = REGION_BASE + REGION_PAGES * 4096;
 pub const TEST_REPORT: usize = RPC_ENDPOINT_END;
