@@ -190,7 +190,36 @@ impl RpcEndpointTable {
         }
     }
 
-    pub(crate) fn has_requests(&self) -> bool {
+    // Only bare endpoint tables connect to the physical driver. Private
+    // deployments overlay these addresses with independent stream grants.
+    fn nic_endpoint(&self, outbound: RpcDirection) -> Option<guest_memory_layout::RpcEndpoint<'_>> {
+        if self.ethernet.is_some() { return None; }
+        Some(guest_memory_layout::RpcEndpoint {
+            outbound, own: self.page(outbound, 0)?, peer: self.page(outbound.reverse(), 0)?,
+        })
+    }
+
+    pub(crate) fn park_poller(&self, component: ComponentKind) -> bool {
+        match component {
+            ComponentKind::Service => {
+                // Batch TX notifications at the existing yield, without a
+                // hypercall per packet. The driver also rechecks after arming.
+                let woke = self.nic_endpoint(RpcDirection::Rx).is_some_and(|driver|
+                    driver.unread() && self.driver_wait.notify());
+                self.service_wait.park(|| self.has_requests()
+                    || self.nic_endpoint(RpcDirection::Tx).is_some_and(|service| service.unread()));
+                woke
+            }
+            ComponentKind::NicDriver => {
+                self.driver_wait.park(|| self.nic_endpoint(RpcDirection::Rx)
+                    .is_some_and(|driver| driver.unread()));
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn has_requests(&self) -> bool {
         (0..guest_memory_layout::SOCKET_ENDPOINTS).any(|i|
             self.socket_endpoint(i).is_some_and(|call| !call.has_send_credit()))
     }
@@ -202,4 +231,24 @@ impl RpcEndpointTable {
             peer: self.page(RpcDirection::SocketReturn, endpoint_index)?,
         })
     }
+}
+
+#[test]
+fn tx_wakes_parked_driver_and_prevents_parking_before_consumption() {
+    static TABLE: RpcEndpointTable = RpcEndpointTable::new();
+    let service = TABLE.nic_endpoint(RpcDirection::Tx).unwrap();
+    let driver = TABLE.nic_endpoint(RpcDirection::Rx).unwrap();
+    assert!(!TABLE.park_poller(ComponentKind::NicDriver));
+    assert!(TABLE.driver_wait.is_parked());
+    assert!(service.send(&[0; 64]));
+    assert!(TABLE.park_poller(ComponentKind::Service));
+    assert!(!TABLE.driver_wait.is_parked());
+    TABLE.park_poller(ComponentKind::NicDriver);
+    assert!(!TABLE.driver_wait.is_parked());
+    driver.receive(&mut [0; 64]);
+    TABLE.park_poller(ComponentKind::NicDriver);
+    assert!(TABLE.driver_wait.is_parked());
+    assert!(driver.send(&[1; 64]));
+    TABLE.park_poller(ComponentKind::Service);
+    assert!(!TABLE.service_wait.is_parked());
 }

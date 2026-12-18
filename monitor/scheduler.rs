@@ -1824,10 +1824,10 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
         handle_mapping_call(cpu, id, op)?;
     } else if op == guest_memory_layout::IDLE_UNTIL_TICK_LEAF && !role.uses_linux_shim() {
         let endpoints = RAM[vm_index(id)].rpc_endpoints();
-        let Some(wait) = endpoints.poll_wait(role) else { return Some(false) };
+        if endpoints.poll_wait(role).is_none() { return Some(false); }
         vmx::advance()?;
-        if tsc_ticks::clock(1).is_some() {
-            wait.park(|| role == ComponentKind::Service && endpoints.has_requests());
+        if tsc_ticks::clock(1).is_some() && endpoints.park_poller(role) {
+            BELLS.tick();
         }
     } else if role == ComponentKind::Service && op == guest_memory_layout::RANDOM_WORD_LEAF {
         exit_dispatch::random_word(&mut cpu.regs)?;
