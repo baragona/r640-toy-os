@@ -1703,6 +1703,11 @@ fn socket_packets_and_ethernet_frames() {
         for fd in [alternate as u64, 6, null as u64] {
             assert_eq!(request(&mut service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
         }
+        // Local listeners own their descriptor numbers after binding, but
+        // no longer need the provisional network stream behind each one.
+        for fd in exercise_private_listeners(&mut service) {
+            assert_eq!(request(&mut service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        }
         let outbound = u64::try_from(request(&mut service, 0, open, &[]).0).unwrap();
         let local = u64::try_from(request(&mut service, 0, open, &[]).0).unwrap();
         assert_ne!(local, outbound);

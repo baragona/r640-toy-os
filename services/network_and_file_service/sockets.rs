@@ -481,12 +481,37 @@ impl<'a> SocketService<'a> {
         let link = INBOUND.connections().into_iter().find(|link| link.stream().accept_pending())?;
         Some((find_stream(false)?, Some(link)))
     }
-    fn spare_dial(&self) -> Option<usize> {
+    fn dial_candidates(&self) -> impl Iterator<Item = usize> + '_ {
         // Reserve an accept slot while listening. A provisional socket
         // becoming an outbound stream needs no such reservation.
         let first = usize::from(self.listener == ListenerState::Listening);
-        (first..DIAL_STREAM_INDEX).rev().find(|&i| self.streams[i].client.is_none()
-            && self.streams[i].tcp.reusable() && self.stream_number_free(i))
+        (first..DIAL_STREAM_INDEX).rev().filter(|&i| self.streams[i].client.is_none()
+            && self.streams[i].tcp.reusable())
+    }
+    fn spare_dial(&self) -> Option<usize> {
+        self.dial_candidates().find(|&i| self.stream_number_free(i))
+    }
+
+    // A loopback bind transfers its number to the event table. Once all
+    // preferred numbers are occupied, reuse a free stream with a provisional
+    // number instead. Keep the dedicated dial and accept streams reserved.
+    fn outbound_socket(&self) -> Option<(usize, u64)> {
+        if self.listener == ListenerState::Listening
+            && self.streams[DIAL_STREAM_INDEX].client.is_none()
+            && self.stream_number_free(DIAL_STREAM_INDEX)
+        {
+            return Some((DIAL_STREAM_INDEX, DIAL_FD));
+        }
+        if !crate::event_loop_descriptors::PRIVATE_INET && !crate::ethernet_ipv4_udp::LOOPBACK_CLIENT
+            && crate::ethernet_ipv4_udp::UPSTREAM_STREAM_PEER.is_none() { return None; }
+        if let Some(i) = self.spare_dial() { return Some((i, STREAM_FDS[i])); }
+        if !crate::event_loop_descriptors::PRIVATE_INET { return None; }
+        let i = self.dial_candidates().next()?;
+        let number = self.events.free_socket_number(|fd| {
+            fd == self.listener_fd || SocketStream::index(&self.streams, fd).is_some()
+                || self.files.status_flags(fd).is_some()
+        })?;
+        Some((i, number))
     }
 
     fn loopback_socket(&mut self, process: usize, fd: u64, operation: crate::event_loop_descriptors::LoopbackOperation) -> i64 {
@@ -2080,17 +2105,7 @@ impl<'a> SocketService<'a> {
             }
             SOCKET if matches!(self.listener, ListenerState::Listening | ListenerState::Dialing)
                 || (crate::ethernet_ipv4_udp::LOOPBACK_CLIENT && self.listener == ListenerState::Created) => {
-                let stream_index = if self.listener == ListenerState::Listening
-                    && self.streams[DIAL_STREAM_INDEX].client.is_none()
-                    && self.stream_number_free(DIAL_STREAM_INDEX)
-                {
-                    Some(DIAL_STREAM_INDEX)
-                } else if crate::event_loop_descriptors::PRIVATE_INET || crate::ethernet_ipv4_udp::LOOPBACK_CLIENT
-                    || crate::ethernet_ipv4_udp::UPSTREAM_STREAM_PEER.is_some() {
-                    self.spare_dial()
-                } else { None };
-                if let Some(stream_index) = stream_index {
-                    let number = STREAM_FDS[stream_index];
+                if let Some((stream_index, number)) = self.outbound_socket() {
                     if stream_index != DIAL_STREAM_INDEX { self.events.forget(number); }
                     let stream = &mut self.streams[stream_index];
                     stream.fd = number;
