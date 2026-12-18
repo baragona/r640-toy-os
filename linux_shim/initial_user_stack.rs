@@ -2,17 +2,11 @@
 #![forbid(unsafe_code)]
 // Lays out the initial userspace stack (argv, envp, auxv, strings, random
 // seed) for the embedded workload before the first CPL3 entry.
-#[cfg(test)]
-use crate::guest_memory_layout::LAUNCH;
-#[cfg(not(test))]
-use toy_abi::guest_layout::LAUNCH;
 #[allow(dead_code)]
 mod workload {
     include!(env!("WORKLOAD_FILES"));
 }
 
-const LINUX_BIND: &str = LAUNCH.linux_bind.expect("LINUX_BIND required");
-const LINUX_EXECUTABLE: &str = LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required");
 const STRING_BYTES: usize = super::launch_packet_limits::LAUNCH_BYTES - super::launch_packet_limits::STRING_OFFSET;
 
 /// The initial userspace stack pages, laid out before entering CPL3.
@@ -48,104 +42,14 @@ pub fn prepare(
     if role == super::launch_packet_limits::EXEC {
         return super::argv_environment_staging::initialize(header, boot.aux_image()?, random, boot.exec_counts, boot.exec_filename);
     }
-    let configured = match role {
+    let args = match role {
+        STREAM_WRITER => workload::STREAM_ARGS,
         MAIN => workload::ARGS,
         STORAGE_WRITER => workload::WRITER_ARGS,
         RECOVERY_CLIENT => workload::READER_ARGS,
-        _ => &[],
+        _ => return None,
     };
-    let args: &[&[u8]] = if !configured.is_empty() {
-        configured
-    } else {
-        match LAUNCH.linux_executable {
-                Some("dropbearmulti") if role == STREAM_WRITER => &[b"/bin/bash", b"--noprofile", b"--norc", b"-s"],
-                Some("dropbearmulti") => &[b"dropbear", b"-i", b"-E", b"-m", b"-s", b"-w", b"-k", b"-z", b"-R", b"-D", b"/auth"],
-                Some("openssl") if LAUNCH.linux_mode == Some("tls-server") => &[
-                    b"/openssl", b"s_server", b"-4", b"-accept", b"8080", b"-cert", b"/identity.pem",
-                    b"-key", b"/identity.pem", b"-WWW",
-                ],
-                Some("openssl") => &[
-                    b"/openssl", b"s_client", b"-4", b"-quiet", b"-connect", b"192.168.1.9:8080",
-                    b"-CAfile", b"/ca.pem", b"-verify_return_error", b"-verify_hostname",
-                    if LAUNCH.linux_mode == Some("tls-client-wrong") { b"wrong.test" } else { b"r640.test" },
-                ],
-                Some("memcached") => &[
-                    b"/memcached", b"-l", LINUX_BIND.as_bytes(), b"-p", b"8080",
-                    b"-m", b"4", b"-c", b"48", b"-o", b"no_modern,no_hashexpand", b"-t",
-                    if LAUNCH.linux_mode == Some("memcached-two") { b"2" } else { b"1" },
-                ],
-                Some("haproxy") => &[b"/haproxy", b"-db", b"-f", b"/haproxy.cfg"],
-                Some("nginx") => &[b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf", b"-g", b"pid /nginx.pid;"],
-                Some("redis-server") => &[
-                    b"/redis-server", b"--port", b"8080", b"--bind", LINUX_BIND.as_bytes(),
-                    b"--save", b"", b"--appendonly", b"no", b"--maxclients", b"2",
-                    b"--maxmemory", b"8mb",
-                ],
-                Some("bash") => &[b"/bin/bash", b"--noprofile", b"--norc", b"-c",
-                    br#"for n in 6 7; do ((sum+=n)); done; printf 'bash %s sum=%d\n' "$BASH_VERSION" "$sum""#],
-                Some("node") => &[
-                    b"/node",
-                    if LAUNCH.linux_diagnostic {
-                        b"--allow-natives-syntax"
-                    } else {
-                        b"--no-concurrent-recompilation"
-                    },
-                    b"--v8-pool-size=1",
-                    b"--max-old-space-size=12",
-                    b"-e",
-                    if LAUNCH.linux_diagnostic && LAUNCH.linux_mode == Some("jit-bench") {
-                        include_bytes!("../workloads/node/jit_bench.js")
-                    } else if LAUNCH.linux_diagnostic {
-                        concat!(
-                            include_str!("../workloads/node/jit_check.js"),
-                            "\n",
-                            include_str!("../workloads/node/http.js")
-                        )
-                        .as_bytes()
-                    } else {
-                        include_bytes!("../workloads/node/http.js")
-                    },
-                ],
-                Some("python") => match LAUNCH.linux_mode {
-                    Some("socket") => &[
-                        b"/python",
-                        b"-I",
-                        b"-S",
-                        b"-c",
-                        include_bytes!("../workloads/python/socket_http.py"),
-                    ],
-                    Some("file") => &[
-                        b"/python",
-                        b"-I",
-                        b"-S",
-                        b"-c",
-                        include_bytes!("../workloads/python/single_http.py"),
-                        LINUX_BIND.as_bytes(),
-                    ],
-                    Some("threaded") => &[
-                        b"/python",
-                        b"-m",
-                        b"http.server",
-                        b"8080",
-                        b"--bind",
-                        LINUX_BIND.as_bytes(),
-                        b"--directory",
-                        b"/www",
-                    ],
-                    _ => &[b"/python", b"-I", b"-S", b"-c", b"print(6 * 7)"],
-                },
-                _ => &[LINUX_EXECUTABLE.as_bytes()],
-            }
-    };
-
-    let env: Option<&[u8]> = match (LAUNCH.linux_executable, LAUNCH.linux_mode) {
-        (Some("node"), _) => Some(b"PKG_EXECPATH=PKG_INVOKE_NODEJS"),
-        (_, Some("threaded")) if include_bytes!(env!("PYTHON_ZIP")).is_empty() => {
-            Some(b"GLIBC_TUNABLES=glibc.malloc.arena_max=1")
-        }
-        (_, Some("threaded")) => Some(b"PYTHONHOME=/"),
-        _ => None,
-    };
+    if args.is_empty() { return None; }
     let mut cursor = 0usize;
     let mut copy = |arg: &[u8]| {
         let start = cursor;
@@ -162,9 +66,7 @@ pub fn prepare(
     for (i, arg) in args.iter().enumerate() {
         *pointers.get_mut(i)? = copy(arg)?;
     }
-    let default = env.into_iter();
-    let custom = workload::ENVIRONMENT.iter().copied().filter(|_| role == MAIN);
-    let environment = custom.chain(default.filter(|_| role != MAIN || workload::ENVIRONMENT.is_empty()));
+    let environment = workload::ENVIRONMENT.iter().copied().filter(|_| role == MAIN);
     for (index, value) in environment.enumerate() {
         *pointers.get_mut(args.len() + index)? = copy(value)?;
         envc += 1;

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-// In-memory database file: a fixed-size writable file backing, used when the workload is SQLite.
+// In-memory database file: a fixed-size writable file backing.
 
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 

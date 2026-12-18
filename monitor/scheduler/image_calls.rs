@@ -253,7 +253,7 @@ fn handle_fork_image(group: &mut thread_group::ThreadGroup, cpu: &mut vmx::Virtu
         if nr == 59 {
             // Only named executables from the immutable package may replace a worker.
             return EXEC_ARGUMENTS[vm_index(id)].wait(|args| {
-                // Passenger may re-exec its own helper before replacing it with Python.
+                // An image may re-exec its helper before replacing it with the target.
                 for (path, image_kind) in guest_memory::workload::FORK_PROGRAMS {
                     let Some((_, image)) =
                         ram.image_files().iter().find(|(name, _)| *name == path)

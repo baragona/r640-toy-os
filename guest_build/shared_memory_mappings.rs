@@ -197,10 +197,6 @@ impl SharedMappings {
         Some(&self.scratch[..size])
     }
 }
-#[cfg(role = "service")]
-#[cfg_attr(not(test), link_section = ".python_library")]
-pub static LIBRARY: [u8; include_bytes!(env!("PYTHON_ZIP")).len()] =
-    *include_bytes!(env!("PYTHON_ZIP"));
 
 #[cfg(all(test, role = "service"))]
 #[test]

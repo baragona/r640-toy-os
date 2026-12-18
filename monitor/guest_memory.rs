@@ -194,10 +194,9 @@ const _: () = assert!(super::guest_memory_layout::TEST_REPORT < super::resource_
 // The fixed-address ELF exception begins beyond the entire IPC window.
 const _: () = assert!(launch_packet_limits::INITIAL_STACK_END >= super::guest_memory_layout::RPC_ENDPOINT_END);
 const HIGH_BASE: usize = 4 << 20;
-// Passenger can start a fixed ELF whose PT_LOAD crosses the normal shared-mmap
+// A process can start a fixed ELF whose PT_LOAD crosses the normal shared-mmap
 // window. Its own bank backs those pages exclusively for that executable.
 const MEMORY_BANK_BASE: usize = if super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::LAUNCH.container { STACK_TOP } else { HIGH_BASE };
-const LIBRARY_BYTES: usize = include_bytes!(env!("PYTHON_ZIP")).len();
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
 pub const HAS_JIT_RESERVATION: bool = LAUNCH.reserve_jit_range;
@@ -205,15 +204,15 @@ pub const LINUX_END: usize = if shim_local_syscalls::LARGE_PROCESS {
     assert!(super::guest_memory_layout::FORK_GROUP_ENABLED || super::guest_memory_layout::PRIVATE_ETHERNET);
     shim_local_syscalls::PROCESS_MEMORY_MIB << 20
 } else if HAS_JIT_RESERVATION || super::guest_memory_layout::FORK_GROUP_ENABLED || super::guest_memory_layout::PRIVATE_ETHERNET
-    || matches!(LAUNCH.linux_mode.expect("LINUX_MODE required").as_bytes(), b"python-web") {
+    || LAUNCH.image_memory_mib > 64 {
     // The second image has its own interpreter and imports, even when the primary is Redis.
     128 << 20
-} else if super::guest_memory_layout::LAUNCH.container || matches!(LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required").as_bytes(), b"redis-server" | b"haproxy" | b"memcached") {
+} else if super::guest_memory_layout::LAUNCH.container || LAUNCH.image_memory_mib > 48 {
     64 << 20
-} else if LIBRARY_BYTES == 0 {
-    32 << 20
-} else {
+} else if LAUNCH.image_memory_mib > 32 {
     48 << 20
+} else {
+    32 << 20
 };
 // A private primary (including its exec VM) can use a smaller slice of
 // its assigned bank. The guest page directories cover whole 2 MiB regions.
@@ -475,7 +474,7 @@ impl LinuxPages {
 }
 
 pub const MEMORY_BANKS: usize = super::guest_memory_layout::ADDITIONAL_PROCESSES + super::guest_memory_layout::FORK_VM_COUNT + super::guest_memory_layout::PRIVATE_ETHERNET as usize + 1 + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::EXEC_CHILD) as usize
-    + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::FORK_GROUP_ENABLED || matches!(LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required").as_bytes(), b"dropbearmulti")) as usize;
+    + (super::guest_memory_layout::FILE_RECOVERY_TEST || super::guest_memory_layout::FORK_GROUP_ENABLED || LAUNCH.stream_writer) as usize;
 static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
 

@@ -138,6 +138,17 @@ class WorkspaceLayers(unittest.TestCase):
                           "WorkerQueues", "slots", "PackageSlots",
                           "PrimaryProcess", "SECOND_SERVICE", "nested_exec", "V8Reservation"})
 
+    def check_workload_references(self, relative, text):
+        # "node" is also a filesystem term. Match the executable literal only.
+        pattern = r'nginx|haproxy|openssl|dropbear|crosware|sqlite|python312|tls-server|"(?:/)?node"'
+        pattern += r'|LAUNCH\s*\.\s*linux_(?:executable|mode)'
+        hits = defaultdict(set)
+        for match in re.finditer(pattern, text, re.I):
+            hits[match.group().lower()].add(text.count("\n", 0, match.start()) + 1)
+        for term, lines in hits.items():
+            locations = ",".join(map(str, sorted(lines)))
+            self.fail(f"workload reference {term} in {relative}:{locations}")
+
     def test_project_vocabulary(self):
         terms, rules = self.vocabulary()
         used = set()
@@ -152,6 +163,7 @@ class WorkspaceLayers(unittest.TestCase):
                 self.assertEqual(self.retired([path.stem], rules), set())
                 text = path.read_text()
                 if path.suffix == ".rs":
+                    self.check_workload_references(relative, text)
                     self.assertEqual(self.naming_errors(text, rules), set())
                     code = self.rust_code(text)
                     for name in re.findall(r'(?m)^\s*(?:pub(?:\([^)]*\))? )?(?:struct|enum|trait|union|type) (\w+)', code):

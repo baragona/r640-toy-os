@@ -43,3 +43,34 @@ class LaunchRecipeTests(unittest.TestCase):
                              LINUX_DIAGNOSTIC=diagnostic, LINUX_EXEC_CHILD=entry))
                 self.assertEqual({line.split("=")[0][7:] for line in output.splitlines()
                                   if line.startswith("LAUNCH_")}, expected)
+
+    def test_static_recipe_supplies_command_and_environment(self):
+        from launch_programs import standalone_command
+        root = Path(__file__).parent
+        env = {"LINUX_BIND": "127.0.0.1", "LINUX_LISTEN_PORT": "9300"}
+        command, environment, producer = standalone_command("python", "threaded", root, env)
+        self.assertEqual(command, b"/python -m http.server 9300 --bind 127.0.0.1 --directory /www".split())
+        self.assertEqual(environment, [b"GLIBC_TUNABLES=glibc.malloc.arena_max=1"])
+        self.assertEqual(producer, [])
+        command, _, producer = standalone_command("dropbearmulti", "", root, env)
+        self.assertEqual(command[-1], b"/auth")
+        self.assertEqual(producer, b"/bin/bash --noprofile --norc -s".split())
+
+    def test_static_server_files(self):
+        import tempfile
+        from launch_programs import static_files, console_files
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "image.rs"
+            env = {"TLS_IDENTITY": "/run/secrets/identity", "TLS_CA": "/run/secrets/ca"}
+            files = dict(static_files("nginx", "", out, env))
+            self.assertEqual(set(files), {"/nginx.conf", "/www/transfer.bin"})
+            payload = Path(files["/www/transfer.bin"]).read_bytes()
+            self.assertEqual(len(payload), 128 * 1024)
+            self.assertEqual(payload[4:8], bytes.fromhex("b179379e"))
+            server = dict(static_files("openssl", "tls-server", out, env))
+            self.assertEqual(server["/identity.pem"], env["TLS_IDENTITY"])
+            client = dict(static_files("openssl", "tls-client", out, env))
+            self.assertEqual(client, {"/ca.pem": env["TLS_CA"]})
+            stdin, stdout = console_files("openssl", "tls-client", out)
+            self.assertIn(b"/transfer.bin", stdin.read_bytes())
+            self.assertTrue(stdout.read_bytes().endswith(payload))

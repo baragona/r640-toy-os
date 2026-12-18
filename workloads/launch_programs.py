@@ -11,6 +11,16 @@ def fork_programs(entry):
 
 def launch_arguments(executable, mode, args):
     """Return the main, writer and reader argv, preserving explicit main argv."""
+    if not args and mode != "container":
+        if executable == "nginx":
+            args = [b"/nginx", b"-p", b"/", b"-e", b"stderr", b"-c", b"/nginx.conf", b"-g", b"pid /tmp/nginx.pid;"]
+        elif executable == "haproxy":
+            args = [b"/haproxy", b"-db", b"-f", b"/haproxy.cfg"]
+        elif executable == "openssl" and mode == "tls-server":
+            args = b"/openssl s_server -4 -accept 8080 -cert /identity.pem -key /identity.pem -WWW".split()
+        elif executable == "openssl":
+            args = b"/openssl s_client -4 -quiet -connect 192.168.1.9:8080 -CAfile /ca.pem -verify_return_error -verify_hostname".split()
+            args.append(b"wrong.test" if mode == "tls-client-wrong" else b"r640.test")
     if executable != "sqlite3":
         return args, [], []
     if mode == "sqlite-contention":
@@ -25,3 +35,95 @@ def launch_arguments(executable, mode, args):
         else:
             main = [b'/sqlite3', b'-batch', b':memory:', b'CREATE TABLE t(x); INSERT INTO t VALUES(6),(7); BEGIN; INSERT INTO t VALUES(100); ROLLBACK; SELECT min(x)*max(x) FROM t;']
     return args or main, writer, reader
+
+
+def static_files(executable, mode, output, env):
+    """Supply image entries only for standalone server binaries."""
+    from pathlib import Path
+    recipes = Path(__file__).parent.resolve() / "server_binaries"
+    files = {}
+    if executable == "nginx":
+        files["/nginx.conf"] = recipes / "nginx.conf"
+    elif executable == "haproxy":
+        files["/haproxy.cfg"] = recipes / "haproxy.cfg"
+    elif executable == "dropbearmulti":
+        files["/auth/authorized_keys"] = env["AUTHORIZED_KEYS"]
+        for name, data in (("shells", b"/bin/bash\n"),
+                           ("passwd", b"toy:x:65534:65534:Toy user:/auth:/bin/bash\n")):
+            source = output.with_suffix("." + name)
+            source.write_bytes(data)
+            files["/etc/" + name] = source
+    elif executable == "sqlite3" and mode == "sqlite-contention":
+        files["/contend.sql"] = recipes / "lock_contention.sql"
+    elif executable == "openssl":
+        if mode == "tls-server":
+            files["/identity.pem"] = env["TLS_IDENTITY"]
+        elif mode and mode.startswith("tls-client"):
+            files["/ca.pem"] = env["TLS_CA"]
+    if executable == "nginx" or (executable == "openssl" and mode == "tls-server"):
+        transfer = output.with_suffix(".transfer")
+        transfer.write_bytes(transfer_bytes())
+        files["/www/transfer.bin" if executable == "nginx" else "/transfer.bin"] = transfer
+    return [(name, str(path)) for name, path in files.items()]
+
+
+def standalone_command(name, mode, root, env):
+    """The command, environment and optional stream producer for a bare ELF."""
+    from pathlib import Path
+    sources = Path(__file__).resolve().parent
+    bind = env.get("LINUX_BIND", "10.0.2.15").encode()
+    port = env.get("LINUX_LISTEN_PORT", "8080").encode()
+    args, environment, producer = [], [], []
+    if name == "dropbearmulti":
+        args = b"dropbear -i -E -m -s -w -k -z -R -D /auth".split()
+        producer = b"/bin/bash --noprofile --norc -s".split()
+    elif name == "memcached":
+        args = [b"/memcached", b"-l", bind, b"-p", port,
+                *b"-m 4 -c 48 -o no_modern,no_hashexpand -t".split(),
+                b"2" if mode == "memcached-two" else b"1"]
+    elif name == "redis-server":
+        args = [b"/redis-server", b"--port", port, b"--bind", bind, b"--save", b"",
+                *b"--appendonly no --maxclients 2 --maxmemory 8mb".split()]
+    elif name == "bash":
+        args = [b"/bin/bash", b"--noprofile", b"--norc", b"-c",
+                b'for n in 6 7; do ((sum+=n)); done; printf \'bash %s sum=%d\\n\' "$BASH_VERSION" "$sum"']
+    elif name == "node":
+        diagnostic = env.get("LINUX_DIAGNOSTIC") == "1"
+        scripts = sources / "node"
+        script = (scripts / "http.js").read_bytes()
+        if diagnostic and mode == "jit-bench":
+            script = (scripts / "jit_bench.js").read_bytes()
+        elif diagnostic:
+            script = (scripts / "jit_check.js").read_bytes() + b"\n" + script
+        args = [b"/node", b"--allow-natives-syntax" if diagnostic else b"--no-concurrent-recompilation",
+                b"--v8-pool-size=1", b"--max-old-space-size=12", b"-e", script]
+        environment = [b"PKG_EXECPATH=PKG_INVOKE_NODEJS"]
+    elif name == "python":
+        args = b"/python -I -S -c".split()
+        if mode == "socket":
+            args.append((sources / "python/socket_http.py").read_bytes())
+        elif mode == "file":
+            args.extend([(sources / "python/single_http.py").read_bytes(), bind])
+        elif mode == "threaded":
+            args = [b"/python", b"-m", b"http.server", port, b"--bind", bind, b"--directory", b"/www"]
+        else:
+            args.append(b"print(6 * 7)")
+    if mode == "threaded" and not environment:
+        library = root / "python312.zip"
+        environment = [b"PYTHONHOME=/" if library.exists() and library.stat().st_size
+                       else b"GLIBC_TUNABLES=glibc.malloc.arena_max=1"]
+    return args, environment, producer
+
+
+def transfer_bytes():
+    return b"".join((i * 0x9e3779b1 & 0xffffffff).to_bytes(4, "little")
+                    for i in range(128 * 1024 // 4))
+
+
+def console_files(name, mode, output):
+    if name != "openssl" or mode not in ("tls-client", "tls-client-wrong"):
+        return None
+    stdin, stdout = output.with_suffix(".stdin"), output.with_suffix(".stdout")
+    stdin.write_bytes(b"GET /transfer.bin HTTP/1.0\r\n\r\n")
+    stdout.write_bytes(b"HTTP/1.0 200 ok\r\nContent-type: text/plain\r\n\r\n" + transfer_bytes())
+    return stdin, stdout

@@ -20,11 +20,11 @@ impl SocketService<'_> {
             }
             DUP if self.files.status_flags(fd).is_some() => self.files.duplicate(fd, 0, false),
             DUP | FCNTL
-                if (!SSH || fd == 2)
+                if (!LAUNCH.stream_writer || fd == 2)
                     && !crate::shared_memory_mappings::guest_memory_layout::FILE_RECOVERY_TEST
                     && (matches!(fd, 1 | 2)
                         || (fd == 0
-                            && !TLS_CLIENT
+                            && !HAS_INPUT
                             && packages.lookup(fd).is_none()
                             && pipe_inode.is_none()
                             && self.files.status_flags(fd).is_none()))
@@ -222,20 +222,12 @@ impl SocketService<'_> {
         let result = {
             #[cfg(linux_diagnostic)]
             {
-                if TLS_CLIENT && fd == 1 {
-                    // Compare the complete s_client stdout, including its HTTP header.
-                    const HEADER: &[u8] = b"HTTP/1.0 200 ok\r\nContent-type: text/plain\r\n\r\n";
-                    for &byte in body {
-                        let offset = self.tls_output.0;
-                        let expected = HEADER.get(offset).copied().or_else(|| {
-                            let i = offset.checked_sub(HEADER.len())?;
-                            (i < 128 * 1024).then(|| {
-                                ((i / 4) as u32).wrapping_mul(0x9e3779b1).to_le_bytes()[i % 4]
-                            })
-                        });
-                        self.tls_output.1 &= expected == Some(byte);
-                        self.tls_output.0 = offset.saturating_add(1);
-                    }
+                let expected = crate::file_storage::package::EXPECTED_STDOUT;
+                if !expected.is_empty() && fd == 1 {
+                    let start = self.stdout_check.0;
+                    let end = start.saturating_add(body.len());
+                    self.stdout_check.1 &= expected.get(start..end) == Some(body);
+                    self.stdout_check.0 = end;
                 }
                 if fd == 2 {
                     let available = &STARTUP_STDERR[self.startup_stderr_len..];
@@ -283,10 +275,10 @@ impl SocketService<'_> {
                     result
                 }
             }
-            // Only the SSH service can allocate the reserved shell socket.
+            // Only a stream bridge may use its reserved descriptor.
             DUP2 if !stream_writer
                 && (STREAM_FDS.contains(&b)
-                    || (!SSH && b == STREAM_BRIDGE_FD)
+                    || (!LAUNCH.stream_writer && b == STREAM_BRIDGE_FD)
                     || (CONSOLE_ALIAS_BASE..crate::open_files::FILE_FD).contains(&b))
                 && SocketStream::index(&self.streams, b).is_none()
                 && self.events.kind(b) == EventKind::Other
@@ -488,8 +480,8 @@ impl SocketService<'_> {
             GETPEERNAME | GETSOCKNAME if inetd_fd && self.streams[0].client.is_none() => {
                 return Some(CallOutcome::Park)
             }
-            READ if TLS_CLIENT && fd == 0 => {
-                let remaining = &TLS_REQUEST[self.stdin_position..];
+            READ if HAS_INPUT && fd == 0 => {
+                let remaining = &STDIN[self.stdin_position..];
                 effects.copied = remaining.len().min(c as usize);
                 self.reply[8..8 + effects.copied].copy_from_slice(&remaining[..effects.copied]);
                 self.stdin_position += effects.copied;

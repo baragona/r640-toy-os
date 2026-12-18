@@ -125,8 +125,8 @@ const fn port(value: Option<&str>, default: u16) -> u16 {
 }
 pub(super) const LISTEN_PORT: u16 = port(LAUNCH.linux_listen_port, 8080);
 pub(super) const STREAM_PEER_PORT: u16 = port(LAUNCH.stream_peer_port, LISTEN_PORT);
-const TLS_CLIENT: bool = matches!(LAUNCH.linux_mode.expect("LINUX_MODE required").as_bytes(), b"tls-client" | b"tls-client-wrong");
-const TLS_REQUEST: &[u8] = b"GET /transfer.bin HTTP/1.0\r\n\r\n";
+use crate::file_storage::package::STDIN;
+const HAS_INPUT: bool = !STDIN.is_empty();
 // The single service vCPU appends to this diagnostic buffer. Keep it off
 // its fixed stack, which also holds the live descriptor and inode tables.
 #[cfg(linux_diagnostic)]
@@ -167,7 +167,7 @@ enum PendingMessage {
 pub struct SocketService<'a> {
     stdin_position: usize,
     #[cfg(linux_diagnostic)]
-    tls_output: (usize, bool),
+    stdout_check: (usize, bool),
     #[cfg(linux_diagnostic)]
     history_cursor: [usize; SOCKET_ENDPOINTS],
     #[cfg(linux_diagnostic)]
@@ -344,7 +344,6 @@ impl ListenerState {
         *self = Self::Closed;
     }
 }
-const SSH: bool = matches!(LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required").as_bytes(), b"dropbearmulti");
 const LISTENER: u64 = 3;
 use crate::event_loop_descriptors::{FIRST_STREAM as CLIENT, LOW_STREAMS};
 pub(crate) use crate::descriptor_layout::STREAM_COUNT;
@@ -411,7 +410,7 @@ impl<'a> SocketService<'a> {
             console: [[0; 256]; 2],
             stdin_position: 0,
             #[cfg(linux_diagnostic)]
-            tls_output: (0, true),
+            stdout_check: (0, true),
             #[cfg(linux_diagnostic)]
             history_cursor: [0; SOCKET_ENDPOINTS],
             #[cfg(linux_diagnostic)]
@@ -438,7 +437,7 @@ impl<'a> SocketService<'a> {
             has_stream_bridge: false,
             local_mac: None,
             listener_fd: LISTENER,
-            listener: if SSH {
+            listener: if LAUNCH.stream_writer {
                 ListenerState::Listening
             } else {
                 ListenerState::Closed
@@ -462,9 +461,9 @@ impl<'a> SocketService<'a> {
     }
     #[cfg(linux_diagnostic)]
     pub fn console(&self, request: &mut [u8]) -> bool {
-        if TLS_CLIENT && request.len() == 16 && request.starts_with(b"tls-result") {
-            request[..8].copy_from_slice(&(self.tls_output.0 as u64).to_le_bytes());
-            request[8..].copy_from_slice(&u64::from(self.tls_output.1).to_le_bytes());
+        if HAS_INPUT && request.len() == 16 && request.starts_with(b"stdout-check") {
+            request[..8].copy_from_slice(&(self.stdout_check.0 as u64).to_le_bytes());
+            request[8..].copy_from_slice(&u64::from(self.stdout_check.1).to_le_bytes());
             return true;
         }
         if request.len() == 192 && request.starts_with(b"socket-counts") {
@@ -549,7 +548,7 @@ impl<'a> SocketService<'a> {
                     .position(|s| s.client.is_none() && s.tcp.reusable())
             })?;
         let result = self.streams[i].tcp.receive(frame, mac, out);
-        if SSH && i == 0 && self.streams[i].client.is_none() {
+        if LAUNCH.stream_writer && i == 0 && self.streams[i].client.is_none() {
             self.streams[i].client = self.streams[i].tcp.stream_id();
         }
         self.notified.fill(true);
@@ -952,7 +951,7 @@ impl<'a> SocketService<'a> {
                 }
             }
         }
-        if SSH && !self.stream_bridge.output_closed() && SharedMappings::socket_endpoint(BASE_THREAD_CAPACITY - 1).peer.writer_closed.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        if LAUNCH.stream_writer && !self.stream_bridge.output_closed() && SharedMappings::socket_endpoint(BASE_THREAD_CAPACITY - 1).peer.writer_closed.load(core::sync::atomic::Ordering::Acquire) != 0 {
             self.stream_bridge.half_close(true);
             self.notified.fill(true);
         }

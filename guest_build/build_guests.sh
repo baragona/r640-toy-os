@@ -100,6 +100,7 @@ for image in $images; do (
     mount=
     mib=
     if [ "$image" = service ]; then
+        if [ -n "${WORKLOAD_RUNTIME_DIR:-}" ]; then export CONTAINER_RUNTIME_DIR=$WORKLOAD_RUNTIME_DIR; fi
         mount=${WORKLOAD_TMPFS_PATH:-}
         mib=${WORKLOAD_TMPFS_MIB:-}
         if [ -n "$mount" ]; then
@@ -136,7 +137,6 @@ for image in $images; do (
         unset SECOND_STREAM_IPV4 SECOND_STREAM_PORT
         export STREAM_PEER_PORT=$primary_port
         export LOOPBACK_CLIENT=${SHARED_LOOPBACK:-0}
-        export TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null
         unset LINUX_RUNTIME_FILE
         # Only the service holding the listener signal grant may send it.
         export CONTAINER_EXEC_AFTER_LISTEN=${CONTAINER_WAIT_FOR_PEER:-0}

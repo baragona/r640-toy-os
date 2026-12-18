@@ -197,7 +197,7 @@ impl SocketService<'_> {
                 #[cfg(linux_diagnostic)]
                 if interrupt && result == Ok(body.len()) {
                     // The first changed existing database page reached RAM with
-                    // a hot journal. Model process death before returning to SQLite.
+                    // a hot journal. Model process death before returning to the writer.
                     self.files.drop_process_files();
                     Self::retire_writer();
                     return None;

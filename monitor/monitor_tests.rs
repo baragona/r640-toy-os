@@ -149,7 +149,7 @@ fn first_guest_has_private_code_stack_and_no_channel_grants() {
 
 #[test]
 fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
-    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") != "dropbearmulti" {
+    if !LAUNCH.stream_writer {
         return;
     }
     static SSH_PAGES: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
@@ -328,8 +328,11 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         let dma = ept.init(&RAM[i], role, image).unwrap();
         assert_rpc_permissions(&ept, permissions);
         if role == guest_memory_layout::ComponentKind::Service {
-            for i in (0..include_bytes!(env!("PYTHON_ZIP")).len()).step_by(PAGE) {
-                assert_eq!(ept.permissions(guest_memory_layout::SERVICE_LIBRARY_BASE + i), 1);
+            let base = guest_memory_layout::SERVICE_LIBRARY_BASE;
+            for segment in elf_headers(image).filter(|h| elf_word(h, 16) == base) {
+                for offset in (0..elf_word(segment, 40)).step_by(PAGE) {
+                    assert_eq!(ept.permissions(base + offset), 1);
+                }
             }
         }
         let entry = |address| {
@@ -486,8 +489,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert!(!RAM[i].user_range(usize::MAX, 2, false));
             assert!(!RAM[i].user_range(STACK_TOP - 1, 2, true));
             assert!(RAM[i].user_range(STACK_TOP - 32, 32, true));
-            if LAUNCH.linux_executable == Some("python")
-                && LAUNCH.linux_mode == Some("arithmetic")
+            if guest_memory::workload::ARGS == [b"/python".as_slice(), b"-I", b"-S", b"-c", b"print(6 * 7)"]
             {
                 let sp = RAM[i].start(role).1 as usize;
             let low_table = std::array::from_fn(|n| entry(guest_memory::guest_page_tables::FIRST_USER_TABLE + n * 8));
@@ -844,7 +846,7 @@ mod shared_memory_mappings {
 fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
     let mut files = open_files::OpenFiles::new();
     let cwd = (-100_i64) as u64;
-    let path = b"/www/hello.txt";
+    let path = b"/etc/passwd";
     assert_eq!(files.open(cwd, path, 1), -30);
     assert_eq!(files.open(cwd, b"/www/missing.txt", 0), -2);
     assert_eq!(files.open(cwd, path, 0x80000), open_files::FILE_FD as i64);
@@ -855,7 +857,7 @@ fn immutable_file_checks_access_mode_offset_eof_and_missing_paths() {
     assert_eq!(files.read(open_files::FILE_FD, &mut bytes[..5]), Ok(5));
     let n = files.read(open_files::FILE_FD, &mut bytes[5..]).unwrap() + 5;
     assert_eq!(u64::from_le_bytes(st[48..56].try_into().unwrap()), n as u64);
-    assert_eq!(&bytes[..n], include_bytes!("../workloads/python/http_document_root/hello.txt"));
+    assert_eq!(&bytes[..n], b"toy:x:65534:65534:Toy user:/tmp:/bin/sh\n");
     assert_eq!(files.read(open_files::FILE_FD, &mut bytes), Ok(0));
     assert_eq!(files.close(open_files::FILE_FD), 0);
     assert_eq!(files.read(open_files::FILE_FD, &mut bytes), Err(-9));
@@ -1080,7 +1082,7 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
 
 #[test]
 fn directory_records_fit_entirely_and_eof_is_stable() {
-    let mut files = open_files::OpenFiles::new();
+    let mut files = open_files::OpenFiles::with_test_entries(&[("/www/hello.txt", 35)]);
     let fd = files.open((-100i64) as u64, b"/www", 0x10000) as u64;
     let mut buf = [0; 128];
     assert_eq!(files.entries(fd, &mut buf[..8]), Err(-22));
@@ -1137,12 +1139,13 @@ fn unanswered_linux_thread_does_not_occupy_another_threads_endpoint_index() {
 #[test]
 fn readonly_file_supports_zip_style_end_relative_seeks() {
     let mut files = open_files::OpenFiles::new();
-    let fd = files.open((-100i64) as u64, b"/www/hello.txt", 0) as u64;
-    assert_eq!(files.seek(fd, -2, 2), 33);
+    let fd = files.open((-100i64) as u64, b"/etc/passwd", 0) as u64;
+    let len = b"toy:x:65534:65534:Toy user:/tmp:/bin/sh\n".len() as i64;
+    assert_eq!(files.seek(fd, -2, 2), len - 2);
     let mut buf = [0; 2];
     assert_eq!(files.read(fd, &mut buf), Ok(2));
-    assert_eq!(&buf, b".\n");
-    assert_eq!(files.seek(fd, -36, 1), -22);
+    assert_eq!(&buf, b"h\n");
+    assert_eq!(files.seek(fd, -len - 1, 1), -22);
     assert_eq!(files.seek(fd, 100, 0), 100);
     assert_eq!(files.read(fd, &mut buf), Ok(0));
 }
@@ -1197,8 +1200,8 @@ mod jit_reservation;
 mod syscall_fuzz;
 
 #[test]
-fn sqlite_file_locks_conflict_and_close_releases_the_owner() {
-    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") != "sqlite3" { return; }
+fn record_locks_conflict_and_close_releases_the_owner() {
+    if !LAUNCH.database_file { return; }
     let mut files = open_files::OpenFiles::new();
     let fd = files.open((-100i64) as u64, b"/db", 0x42) as u64;
     let mut lock = [0; 32];
@@ -1707,7 +1710,7 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
 
 #[test]
 fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
-    if !matches!(LAUNCH.linux_mode.expect("LINUX_MODE required"), "python-web" | "python-prefork" | "container") { return; }
+    if !(LAUNCH.container || LAUNCH.launch_fork_group || LAUNCH.image_memory_mib > 64) { return; }
     static SOURCE_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static TARGET_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static SOURCE: GuestRam = GuestRam::with_linux_pages(&SOURCE_BANK);

@@ -111,7 +111,7 @@ fn independent_append_descriptors_write_at_the_current_end() {
 }
 
 #[test]
-fn nginx_can_reopen_a_runtime_file_for_nonblocking_reads() {
+fn client_can_reopen_a_runtime_file_for_nonblocking_reads() {
     if TEMP_FILES == 0 { return; }
     let mut files = OpenFiles::new();
     let cwd = u64::from(AT_FDCWD);
@@ -148,7 +148,7 @@ fn configuration_in_subdirectory_can_be_created_truncated_and_reopened() {
     if TEMP_FILES == 0 { return; }
     let mut files = OpenFiles::new();
     let cwd = u64::from(AT_FDCWD);
-    let path = b"/tmp/server/nginx.conf";
+    let path = b"/tmp/server/runtime.conf";
     let flags = 0x80241; // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC
     assert_eq!(files.mkdir(b"/tmp/server", 0o700), 0);
     let fd = files.create_temp(cwd, path, flags, 0o644).unwrap();
@@ -278,7 +278,7 @@ fn service_restart_restores_the_image_working_directory() {
     assert_eq!(files.directory(), cwd);
     assert_eq!(files.change_directory(b"/"), 0);
     assert_eq!(files.change_directory(cwd), 0);
-    assert_eq!(files.change_directory(b"/www"), 0);
+    assert_eq!(files.change_directory(b"/tmp"), 0);
     files.reset_process(0).unwrap();
     assert_eq!(files.directory(), cwd);
 }
@@ -309,7 +309,7 @@ fn removed_child_cwd_cannot_follow_reused_directory_entry() {
 
 #[test]
 fn child_inherits_directory_and_can_change_it_independently() {
-    let mut files = OpenFiles::new();
+    let mut files = OpenFiles::with_test_entries(&[("/www/hello.txt", 35)]);
     assert_eq!(files.change_directory(b"/www"), 0);
     assert_eq!(files.change_directory(b"hello.txt/.."), -20);
     assert_eq!(files.change_directory(b"missing/.."), -2);
@@ -378,18 +378,26 @@ fn replacing_a_fork_vm_releases_only_that_fork_vms_database_locks() {
     let mut files = OpenFiles::new();
     let parent = 0;
     let fork_vm = PROCESS_TABLES - 1;
-    let mut parent_only = LockOwners::EMPTY;
-    parent_only.set(parent, true);
-    files.db_readers[2] = parent_only;
-    files.db_readers[2].set(fork_vm, true);
-    files.db_writers[3].set(fork_vm, true);
-    files.db_writers[4] = parent_only;
-    assert_eq!(files.db_readers[2].other(parent), Some(fork_vm as u32));
-    assert_eq!(files.db_readers[2].other(fork_vm), Some(parent as u32));
+    let inode = FileNode::Database.inode();
+    let check = |files: &mut OpenFiles, owner, start: u64, query| {
+        let mut bytes = [0; 32];
+        bytes[0] = u8::from(query || start != 2);
+        bytes[8..16].copy_from_slice(&start.to_ne_bytes());
+        bytes[16] = 1;
+        assert_eq!(files.locks.apply(inode, owner, query, &mut bytes), 0);
+        (bytes[0], u32::from_ne_bytes(bytes[24..28].try_into().unwrap()))
+    };
+    check(&mut files, parent, 2, false);
+    check(&mut files, fork_vm, 2, false);
+    check(&mut files, fork_vm, 3, false);
+    check(&mut files, parent, 4, false);
+    assert_eq!(check(&mut files, parent, 2, true), (0, fork_vm as u32 + 1));
+    assert_eq!(check(&mut files, fork_vm, 2, true), (0, 1));
     files.inherit(DescriptorFork::new(parent, fork_vm).unwrap());
-    assert_eq!(files.db_readers[2], parent_only);
-    assert_eq!(files.db_writers[3], LockOwners::EMPTY);
-    assert_eq!(files.db_writers[4], parent_only);
+    assert_eq!(check(&mut files, parent, 2, true).0, 2);
+    assert_eq!(check(&mut files, fork_vm, 2, true), (0, 1));
+    assert_eq!(check(&mut files, parent, 3, true).0, 2);
+    assert_eq!(check(&mut files, fork_vm, 4, true), (1, 1));
 }
 
 #[test]
@@ -397,7 +405,7 @@ fn configured_database_survives_closing_all_process_descriptors() {
     let mut files = OpenFiles::new();
     let cwd = u64::from(AT_FDCWD);
     let fd = files.open(cwd, b"/db", 0x42);
-    if !SQLITE_FILES {
+    if !HAS_RAM_FILES {
         assert_eq!(fd, -2);
         return;
     }
@@ -524,7 +532,7 @@ fn two_filesystems_can_write_the_same_path_independently() {
     let mut surviving = Vec::new();
     for path in [b"/db".as_slice(), b"/db-journal", b"/tmp/same"] {
         let temporary = path.starts_with(b"/tmp/");
-        if (temporary && TEMP_FILES == 0) || (!temporary && !SQLITE_FILES) { continue; }
+        if (temporary && TEMP_FILES == 0) || (!temporary && !HAS_RAM_FILES) { continue; }
         let open = |files: &mut OpenFiles| -> u64 {
             let fd = if temporary { files.create_temp(cwd, path, 0x42, 0o600).unwrap() }
                      else { files.open(cwd, path, 0x42) };
@@ -986,7 +994,7 @@ fn mounted_tree_uses_configured_path_and_inode_budgets() {
 }
 
 #[test]
-fn tmpfs_sqlite_shared_and_reserved_locks_are_independent() {
+fn tmpfs_shared_and_reserved_locks_are_independent() {
     if TEMP_FILES == 0 { return; }
     let mut files = OpenFiles::new();
     let fd = files.create_temp(u64::from(AT_FDCWD), b"/tmp/cache.db", 0x42, 0o600).unwrap() as u64;
@@ -1003,7 +1011,7 @@ fn tmpfs_sqlite_shared_and_reserved_locks_are_independent() {
     files.inherit(DescriptorFork::new(0, 1).unwrap());
     files.select_process(1).unwrap();
     assert_eq!(files.record_lock(fd, false, &mut lock(1, -0x40000000, 0)), -11);
-    assert_eq!(files.record_lock(fd, false, &mut lock(1, 2, 1)), -22);
+    assert_eq!(files.record_lock(fd, false, &mut lock(1, 2, 1)), -11);
     let mut shared = lock(1, 2, 510);
     assert_eq!(files.record_lock(fd, true, &mut shared), 0);
     assert_eq!(shared[0], 0);
@@ -1020,7 +1028,7 @@ fn tmpfs_sqlite_shared_and_reserved_locks_are_independent() {
 }
 
 #[test]
-fn tmpfs_wal_index_locks_report_the_conflicting_byte() {
+fn tmpfs_wal_index_locks_report_the_conflicting_range() {
     if TEMP_FILES == 0 { return; }
     let mut files = OpenFiles::new();
     let fd = files.create_temp(u64::from(AT_FDCWD), b"/tmp/cache.db-shm", 0x42, 0o600).unwrap() as u64;
@@ -1043,7 +1051,7 @@ fn tmpfs_wal_index_locks_report_the_conflicting_byte() {
     let mut query = lock(0, 121, 1);
     assert_eq!(files.record_lock(fd, true, &mut query), 0);
     assert_eq!(query[0], 1);
-    assert_eq!(query[8..16], 121i64.to_ne_bytes());
+    assert_eq!(query[8..16], 120i64.to_ne_bytes());
     files.select_process(0).unwrap();
     assert_eq!(files.record_lock(fd, false, &mut lock(2, 0, 0)), 0);
     files.select_process(1).unwrap();
@@ -1148,7 +1156,7 @@ fn fifo_names_outlive_buffers_and_unlinked_handles_keep_their_bytes() {
 #[test]
 fn short_directory_reads_preserve_the_next_record_across_backends() {
     for path in [b"/tmp".as_slice(), b"/www", b"/proc/self/fd", b"/proc"] {
-        let mut files = OpenFiles::new();
+        let mut files = OpenFiles::with_test_entries(&[("/www/hello.txt", 35)]);
         let fd = u64::try_from(files.open(u64::from(AT_FDCWD), path, 0x10000)).unwrap();
         let mut read = |out: &mut [u8]| {
             files.directory_entries(fd, out, core::iter::empty(), [(7, true)].into_iter(), &[31])

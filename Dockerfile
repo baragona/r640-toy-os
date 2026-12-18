@@ -108,6 +108,10 @@ ENV SHIM_IMAGE=/tmp/linux/shim.bin
 ENV CARGO_TARGET_X86_64_UNKNOWN_UEFI_RUSTFLAGS="-C link-arg=/timestamp:0"
 RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     if [ "$LINUX_MODE" = container ] && [ -z "$LINUX_EXEC_CHILD" ] && [ -s "/tmp/extra-linux/$LINUX_EXECUTABLE.path" ]; then export LINUX_EXEC_CHILD="$(cat "/tmp/extra-linux/$LINUX_EXECUTABLE.path")"; fi && \
+    export SHELL_ELF=/tmp/shell.elf AUTHORIZED_KEYS=/tmp/authorized_keys && touch "$SHELL_ELF" "$AUTHORIZED_KEYS" && \
+    if [ "$LINUX_EXECUTABLE" = dropbearmulti ]; then cp /tmp/extra-linux/bash "$SHELL_ELF" && cp /tmp/extra-linux/authorized_keys "$AUTHORIZED_KEYS" && test -s "$AUTHORIZED_KEYS"; fi && \
+    export TLS_IDENTITY=/dev/null TLS_CA=/dev/null && \
+    case "$LINUX_MODE" in tls-server) export TLS_IDENTITY=/run/secrets/tls_identity && test -s "$TLS_IDENTITY";; tls-client*) export TLS_CA=/run/secrets/tls_ca && test -s "$TLS_CA";; esac && \
     . ./workloads/launch_profile.sh && \
     export CONTAINER_EXEC_REQUEST=/tmp/container-exec-request WORKLOAD_FILES=/tmp/workload-files.rs && python3 workloads/embed_workload_files.py /tmp/extra-linux "$WORKLOAD_FILES" "$LINUX_EXECUTABLE" && \
     peer_test= && if [ -n "$PEER_EXECUTABLE" ]; then \
@@ -128,20 +132,13 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
         env -u CONTAINER_EXEC_REQUEST -u LINUX_EXEC_CHILD IMAGE_LAUNCH_REQUEST=/tmp/loopback-launch python3 workloads/embed_workload_files.py /tmp/loopback-payload /tmp/loopback-files.rs "$LOOPBACK_EXECUTABLE" && \
         export LOOPBACK_IMAGE_FILES=/tmp/loopback-files.rs LOOPBACK_PROGRAM="/tmp/loopback-payload/$LOOPBACK_EXECUTABLE"; \
     fi && \
-    export TLS_IDENTITY=/dev/null TLS_CA=/dev/null && \
-    case "$LINUX_MODE" in tls-server) export TLS_IDENTITY=/run/secrets/tls_identity && test -s "$TLS_IDENTITY";; tls-client*) export TLS_CA=/run/secrets/tls_ca && test -s "$TLS_CA";; esac && \
-    export SHELL_ELF=/tmp/shell.elf AUTHORIZED_KEYS=/tmp/authorized_keys && touch "$SHELL_ELF" "$AUTHORIZED_KEYS" && \
-    if [ "$LINUX_EXECUTABLE" = dropbearmulti ]; then cp /tmp/extra-linux/bash "$SHELL_ELF" && cp /tmp/extra-linux/authorized_keys "$AUTHORIZED_KEYS" && test -s "$AUTHORIZED_KEYS"; fi && \
-    export PYTHON_ZIP=/tmp/extra-linux/python312.zip && \
-    if [ ! -f "$PYTHON_ZIP" ]; then touch "$PYTHON_ZIP"; fi && \
     if [ "$LINUX_EXECUTABLE" = node ] || [ "$LINUX_MODE" = jit ]; then export RESERVE_JIT_RANGE=1; fi && \
-    if [ "$LINUX_EXECUTABLE" = node ]; then export NODE_FILE_SIZE=$(wc -c </tmp/extra-linux/node); fi && \
     linux_shim/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guest_build/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
-    for socket_mode in httpd dropbearmulti; do \
+    for stream_writer in 0 1; do \
         env -u LAUNCH_FORK_GROUP -u LAUNCH_EXEC -u LAUNCH_RECOVERY -u LAUNCH_CONTENTION \
             -u PRIMARY_FORK -u PRIMARY_FORK_THREADS -u PEER_FORK -u SECOND_STREAM_FORK -u LOOPBACK_FORK \
-            -u LOOPBACK_IMAGE_FILES -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 LINUX_MODE=arithmetic LINUX_EXECUTABLE="$socket_mode" rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
+            -u LOOPBACK_IMAGE_FILES -u SHARED_LOOPBACK -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 IMAGE_CONTAINER=0 STREAM_WRITER_GRANTED="$stream_writer" rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check || exit 1; \
     done && \
     if [ "$LINUX_MODE" = container ]; then \
         for client in 0 $(if [ "$SHARED_LOOPBACK" = 1 ]; then echo 1; fi); do \
@@ -180,11 +177,11 @@ RUN --mount=type=bind,target=/checkout cd /checkout && \
 RUN --mount=type=bind,target=/checkout cd /checkout && \
     mkdir /tmp/empty && python3 workloads/embed_workload_files.py /tmp/empty /tmp/package.rs httpd && \
     export WORKLOAD_FILES=/tmp/package.rs LAUNCH_EXEC=1 LINUX_EXECUTABLE=httpd LINUX_EXEC_CHILD=/bin/true \
-    LINUX_MODE=container LINUX_WORKER_VCPUS=1 LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 \
+    IMAGE_CONTAINER=1 LINUX_MODE=container LINUX_WORKER_VCPUS=1 LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 \
     TOY_IPV4=0x0a4e0002 TOY_GATEWAY=0x0a4e0001 WORKLOAD_NETWORK=private \
     PRIVATE_STREAM=1 STREAM_PEER_IPV4=0x0a4e0003 STREAM_PEER_PORT=8000 \
     SHARED_LOOPBACK=1 EXTRA_STREAM_CONNECTIONS=11 \
-    TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null PYTHON_ZIP=/dev/null && \
+    TLS_IDENTITY=/dev/null TLS_CA=/dev/null AUTHORIZED_KEYS=/dev/null && \
     LOOPBACK_CLIENT=1 rustc --edition=2021 --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/loopback-check && /tmp/loopback-check --test-threads=1 && \
     EVENT_OBJECTS=258 LOCAL_STREAM_BUFFERS=16 LOOPBACK_CLIENT=0 SECOND_STREAM_IPV4=0x0a4e0004 SECOND_STREAM_PORT=8001 \

@@ -8,13 +8,16 @@ import pathlib
 import sys
 import struct
 
-from launch_programs import fork_programs, launch_arguments
+from launch_programs import fork_programs, launch_arguments, static_files, standalone_command, console_files
 from container_images.service_hosts import add_service_hosts
 
 root, output = map(pathlib.Path, sys.argv[1:3])
 program = root / sys.argv[3]
 manifest = root / "files.list"
 rows = []
+producer = []
+console = None
+writer_args = reader_args = []
 args = []
 environment = []
 # Launch packet limits shared with abi/launch_packet_limits.rs. The monitor
@@ -51,6 +54,23 @@ if image_request or (root / (program.name + ".path")).exists() or needs_interpre
         if not guest.startswith("/") or pathlib.Path(source).name != source:
             raise ValueError(line)
         rows.append((guest, str(root / source)))
+elif os.environ.get("LINUX_MODE") != "container":
+    mode = os.environ.get("LINUX_MODE")
+    console = console_files(program.name, mode, output)
+    rows = static_files(program.name, mode, output, os.environ)
+    if program.name == "python":
+        archive = root / "python312.zip"
+        if archive.exists() and archive.stat().st_size:
+            rows.append(("/lib/python312.zip", str(archive)))
+        if mode in ("file", "threaded"):
+            document = pathlib.Path(__file__).resolve().parent / "python/http_document_root/hello.txt"
+            rows.append(("/www/hello.txt", str(document)))
+    if program.name == "node":
+        rows.append(("/node", str(program)))
+    args, environment, producer = standalone_command(program.name, mode, root, os.environ)
+    args, writer_args, reader_args = launch_arguments(program.name, mode, args)
+if not args and not image_request:
+    args = [program.name.encode()]
 
 
 def stack_strings(items, extra_bytes=0):
@@ -149,8 +169,14 @@ def encode_args(name, items):
 
 entry = os.environ.get("LINUX_EXEC_CHILD", "")
 fork_images = fork_programs(entry)
-args, writer_args, reader_args = launch_arguments(program.name, os.environ.get("LINUX_MODE"), args)
-output.write_text("".join(
+def console_data(index):
+    return f"include_bytes!({literal(str(console[index]))})" if console else "&[]"
+
+
+output.write_text(
+    f"pub const STDIN: &[u8] = {console_data(0)};\n" +
+    f"pub const EXPECTED_STDOUT: &[u8] = {console_data(1)};\n" +
+    "".join(
     f"static CONTENT_{i}: &[u8] = include_bytes!({literal(path)});\n" for path, i in blobs.items()) +
     "pub const LAUNCH_PACKET: &[u8] = &[" + ",".join(map(str, launch_packet)) + "];\n" +
     "pub const EXECUTABLES: &[&str] = &[" + ",".join(map(literal, programs)) + "];\n" +
@@ -168,5 +194,6 @@ output.write_text("".join(
     f"pub const EXEC_PROGRAM_PATH: &str = {literal(entry)};\n" +
     f"pub const FORK_PROGRAMS: [(&str, u32); {len(fork_images)}] = [" +
     ", ".join(f"({literal(path)}, {tag})" for path, tag in fork_images) + "];\n" +
+    encode_args("STREAM_ARGS", producer) +
     encode_args("ARGS", args) + encode_args("WRITER_ARGS", writer_args) +
     encode_args("READER_ARGS", reader_args))

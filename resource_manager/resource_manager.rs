@@ -140,7 +140,7 @@ fn validate_launch() {
     let after_listen = guest_memory_layout::EXEC_AFTER_LISTEN;
     assert!(!after_listen || exec && !recovery_test && !request.is_empty());
     let fork_child = guest_memory_layout::FORK_GROUP_ENABLED;
-    let stream_writer = LAUNCH.linux_executable == Some("dropbearmulti");
+    let stream_writer = LAUNCH.stream_writer;
     assert!(!(recovery_test || exec) || scheduling_policy::VCPUS[0] > 0);
     assert!(
         !(recovery_test || stream_writer || fork_child || guest_memory_layout::PRIVATE_ETHERNET)
@@ -195,7 +195,7 @@ fn install_signals(counts: &CpuCounts) -> PendingStart {
     let wait_for_peer = LAUNCH.container_wait_for_peer;
     let after_listen = guest_memory_layout::EXEC_AFTER_LISTEN;
     let fork_child = guest_memory_layout::FORK_GROUP_ENABLED;
-    let stream_writer = LAUNCH.linux_executable == Some("dropbearmulti");
+    let stream_writer = LAUNCH.stream_writer;
     if after_listen || wait_for_peer {
         // Wake the primary client on peer listen, or the health process on primary listen.
         let (service, waiter) = if wait_for_peer { (3, 4) } else { (1, 0) };
@@ -240,7 +240,7 @@ fn reserve_application() -> (ContainerId, u32) {
     let recovery_test = guest_memory_layout::FILE_RECOVERY_TEST;
     let exec = guest_memory_layout::EXEC_CHILD;
     let fork_child = guest_memory_layout::FORK_GROUP_ENABLED;
-    let stream_writer = LAUNCH.linux_executable == Some("dropbearmulti");
+    let stream_writer = LAUNCH.stream_writer;
     let container = create_container(
         4,
         ContainerGrants {
@@ -300,7 +300,7 @@ fn create_auxiliaries(
     let exec = guest_memory_layout::EXEC_CHILD;
     let after_listen = guest_memory_layout::EXEC_AFTER_LISTEN;
     let fork_child = guest_memory_layout::FORK_GROUP_ENABLED;
-    let stream_writer = LAUNCH.linux_executable == Some("dropbearmulti");
+    let stream_writer = LAUNCH.stream_writer;
     // Establish auxiliary VMs and their reply channels before any service runs.
     if counts[0] != 0 {
         create_suspended(
@@ -446,9 +446,8 @@ fn launch_services(linux_mask: u32) -> (Option<ManagedProcess>, Option<ManagedPr
 
 fn start_application(counts: &CpuCounts, _main_bank: u32) {
     let wait_for_peer = LAUNCH.container_wait_for_peer;
-    if LAUNCH.linux_executable == Some("mawk") {
-        // The packaged awk workload gets 8 MiB for brk, mmap and its shared libraries.
-        issue(calls::SET_HEAP_PAGES + namespace(4), 2048);
+    if LAUNCH.image_heap_pages != 0 {
+        issue(calls::SET_HEAP_PAGES + namespace(4), LAUNCH.image_heap_pages as u32);
     }
     create_suspended(4, launch_packet_limits::MAIN, wait_for_peer);
     #[cfg(linux_diagnostic)]

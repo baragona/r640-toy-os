@@ -161,7 +161,7 @@ fn local_listener_round_trip(service: &mut sockets::SocketService) {
         assert!(flags >= 0);
         assert_eq!(flags as u64 & SOCK_NONBLOCK, enabled * SOCK_NONBLOCK);
     }
-    // Nginx uses an edge-triggered, nonblocking upstream. A short write
+    // The proxy uses an edge-triggered, nonblocking upstream. A short write
     // must produce a new writable edge once Passenger consumes some bytes.
     assert_eq!(request(service, 2, [FCNTL, client, 4, SOCK_NONBLOCK], &[]).0, 0);
     let upstream_ep = request(service, 2, [EPOLL_CREATE1, 0, 0, 0], &[]).0 as u64;
@@ -1446,7 +1446,7 @@ fn seed_stream(service: &mut sockets::SocketService, mac: &[u8; 6]) {
     let [high, low] = sockets::LISTEN_PORT.to_be_bytes();
     let address = [2, 0, high, low, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let fd = request(service, 0, [service_request_encoding::SOCKET, 2, 0x801, 6], &[]).0 as u64;
-    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") == "dropbearmulti" {
+    if LAUNCH.stream_writer {
         // The shell descriptor follows the connection slots starting at fd 4.
         let streams = shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex::COUNT
             + if shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE { 2 } else { 0 };
@@ -1511,7 +1511,7 @@ fn seed_stream(service: &mut sockets::SocketService, mac: &[u8; 6]) {
     service.receive(&frame[..54], mac, &mut out);
     if shared_memory_mappings::guest_memory_layout::MAX_FORK_VMS_PER_BANK >= 4 {
         // Passenger's feedback socket is fd 3 in a different process. Connecting
-        // to Nginx must never look like the watchdog has written to that socket.
+        // to the proxy must never look like the watchdog has written to that socket.
         let (ok, pair) = request(service, 2, [service_request_encoding::SOCKETPAIR, 1, 1, 0], &[]);
         assert_eq!(ok, 0);
         let end = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
@@ -1594,7 +1594,7 @@ fn seed_stream(service: &mut sockets::SocketService, mac: &[u8; 6]) {
     let stream = request(service, 0, [service_request_encoding::ACCEPT, fd, 0, 0x800], &[]).0 as u64;
     assert_eq!(stream, 4);
     if shared_memory_mappings::guest_memory_layout::MAX_FORK_VMS_PER_BANK != 0 {
-        // A spawn helper closes fd 4 during redirection while Nginx owns this connection.
+        // A spawn helper closes fd 4 during redirection while the proxy owns this connection.
         assert_eq!(request(service, 2, [service_request_encoding::CLOSE, stream, 0, 0], &[]).0, -9);
         let endpoint_index = shared_memory_mappings::guest_memory_layout::fork_vm_endpoint_index(0);
         let page = &shared_memory_mappings::SOCKET_CALL[endpoint_index];
@@ -1770,7 +1770,7 @@ fn bind_during_listener_setup(service: &mut sockets::SocketService<'_>, listener
 
 fn preferred_socket_numbers(service: &mut sockets::SocketService<'_>) {
     for page in &shared_memory_mappings::SOCKET_CALL { page.file_table.store(0, Relaxed); }
-    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") != "dropbearmulti" { console_epoll(service); }
+    if !LAUNCH.stream_writer { console_epoll(service); }
     stalled_reader_does_not_stop_other_callers(service);
     if event_loop_descriptors::PRIVATE_INET && ethernet_ipv4_udp::STREAM_PEER.is_some() && !ethernet_ipv4_udp::SHARED_LOOPBACK
         && shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex::COUNT >= 3 {
@@ -2163,7 +2163,7 @@ fn mounted_directory_operations(service: &mut sockets::SocketService<'_>) {
 }
 
 fn socket_ownership_on_exit(service: &mut sockets::SocketService<'_>) {
-    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") != "dropbearmulti" {
+    if !LAUNCH.stream_writer {
         let fd = request(service, 2, [service_request_encoding::SOCKET, 2, 1, 6], &[]).0;
         assert!(fd >= 0);
         let mut address = [0; 16];
@@ -2307,27 +2307,27 @@ fn fork_group_requests(service: &mut sockets::SocketService<'_>) {
 }
 
 fn image_descriptor_scope(service: &mut sockets::SocketService<'_>) {
-    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") == "dropbearmulti" {
+    if LAUNCH.stream_writer {
         shared_memory_mappings::SOCKET_CALL[BASE_THREAD_CAPACITY - 1].file_table.store((BASE_THREAD_CAPACITY - 1) as u8, Relaxed);
     }
-    let dir = request(service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0, 0x90000], b"/www").0;
+    let dir = request(service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0, 0x90000], b"/proc").0;
     assert_eq!(dir as u64, open_files::FILE_FD);
     assert_eq!(request(service, 0, [service_request_encoding::FCNTL, dir as u64, 3, 0], &[]).0, 0x18000);
     assert_eq!(request(service, 0, [service_request_encoding::CLOSE, dir as u64, 0, 0], &[]).0, 0);
-    let fd = request(service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0, 0], b"/www/hello.txt").0;
+    let fd = request(service, 0, [service_request_encoding::OPENAT, (-100i64) as u64, 0, 0], b"/proc/self/stat").0;
     assert_eq!(fd as u64, open_files::FILE_FD);
     // A separately provisioned caller cannot close the primary process's descriptor.
     assert_eq!(request(service, 2, [service_request_encoding::CLOSE, fd as u64, 0, 0], &[]).0, -9);
     // DescriptorEntry one belongs to another thread of the same Linux VM.
-    assert_eq!(request(service, 1, [service_request_encoding::READ, fd as u64, 0, 1], &[]), (1, b"H".to_vec()));
-    if LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required") == "dropbearmulti" {
+    assert_eq!(request(service, 1, [service_request_encoding::READ, fd as u64, 0, 1], &[]), (1, b"1".to_vec()));
+    if LAUNCH.stream_writer {
         // Bash owns the last endpoint and its own descriptor table.
         let stream_writer = BASE_THREAD_CAPACITY - 1;
         assert_eq!(request(service, stream_writer, [service_request_encoding::CLOSE, fd as u64, 0, 0], &[]).0, -9);
-        assert_eq!(request(service, stream_writer, [service_request_encoding::OPENAT, (-100i64) as u64, 0, 0], b"/www/hello.txt").0, -9);
+        assert_eq!(request(service, stream_writer, [service_request_encoding::OPENAT, (-100i64) as u64, 0, 0], b"/proc/self/stat").0, -9);
         assert_eq!(request(service, stream_writer, [service_request_encoding::READ, fd as u64, 0, 1], &[]).0, -9);
     }
-    assert_eq!(request(service, 0, [service_request_encoding::READ, fd as u64, 0, 1], &[]), (1, b"e".to_vec()));
+    assert_eq!(request(service, 0, [service_request_encoding::READ, fd as u64, 0, 1], &[]), (1, b" ".to_vec()));
     assert_eq!(request(service, 0, [service_request_encoding::CLOSE, fd as u64, 0, 0], &[]).0, 0);
     #[allow(dead_code)]
     mod package { include!(env!("WORKLOAD_FILES")); }

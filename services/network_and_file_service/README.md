@@ -23,6 +23,7 @@ Current limitations: each service instance is trusted by the clients it serves. 
 - [process_descriptor_tables.rs](process_descriptor_tables.rs) — Per-process standard streams, console aliases and listener entries.
 - [open_files.rs](open_files.rs) — Linux file calls over image files, tmpfs, named pipes and an optional database file.
 - [open_files_tests.rs](open_files_tests.rs) — Host unit tests for `open_files.rs`.
+- [record_locks.rs](record_locks.rs) — Process-owned byte ranges for regular files.
 - [image_filesystem.rs](image_filesystem.rs) — Compact sorted index of the read-only image files.
 - [tmpfs.rs](tmpfs.rs) — Build-time tmpfs budgets and mount paths.
 - [tmpfs_file_storage.rs](tmpfs_file_storage.rs) — Block allocator for tmpfs file contents.

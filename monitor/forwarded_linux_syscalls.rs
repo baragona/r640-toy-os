@@ -66,7 +66,7 @@ fn anonymous_mapping(ram: &GuestRam, addr: usize, len: usize, prot: u64, flags: 
     if flags & !(MAP_NORESERVE | MAP_STACK | MAP_FIXED | MAP_DENYWRITE) != PRIVATE_ANON {
         return Err(22);
     }
-    // V8 reserves its sparse code range separately from the heap.
+    // A JIT can reserve a sparse code range separately from the heap.
     if super::guest_memory::HAS_JIT_RESERVATION && prot == 0 && flags == (PRIVATE_ANON | MAP_NORESERVE) && len >= 512 << 20 {
         return ram.reserve_code_range(len);
     }
@@ -1990,7 +1990,7 @@ mod tests {
         let mut regs = [0; 15];
         let mut call = [0; HEADER];
         assert!(ram.write(dst, b"test"));
-        // Passenger uses one iovec per response header before the body.
+        // A caller may use one iovec per response header before the body.
         let many = response_vectors(ram, dst);
         regs[0] = WRITEV;
         regs[4] = many as u64;

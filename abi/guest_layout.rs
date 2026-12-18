@@ -394,7 +394,7 @@ pub const RANDOM_WORD_LEAF: u32 = 0x4000_8400;
 pub const RETIRE_LEAF: u32 = 0x4000_8300;
 pub const WRITER_RETIRE_HANDLE: u32 = 1;
 pub const CONTENTION_READER_SIGNAL: u32 = 2;
-// This handle is free in the container-launch profile; the SQLite workload
+// This handle is free in the container-launch profile; the contention recipe
 // uses it independently. Only the manager can install its target.
 pub const LISTENER_READY_SIGNAL: u32 = 2;
 pub const EXEC_AFTER_LISTEN: bool = LAUNCH.container_exec_after_listen;

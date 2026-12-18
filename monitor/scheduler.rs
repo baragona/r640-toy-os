@@ -78,7 +78,6 @@ const RESTART_ON_TEMPFAIL: bool =
     LAUNCH.linux_restart_on_tempfail;
 const _: () = assert!(!RESTART_ON_TEMPFAIL || FORK_GROUP_ENABLED);
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
-const SSH: bool = matches!(LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required").as_bytes(), b"dropbearmulti");
 const BASE_COMPONENTS: [ComponentKind; 5] = [
     if guest_memory_layout::EXEC_CHILD {
         ComponentKind::Process(ProcessGrants::EXEC_GROUP)
@@ -97,7 +96,7 @@ const BASE_COMPONENTS: [ComponentKind; 5] = [
         ComponentKind::Service
     } else if FORK_GROUP_ENABLED {
         ComponentKind::Process(ProcessGrants::FORK_GROUP)
-    } else if SSH {
+    } else if LAUNCH.stream_writer {
         ComponentKind::Process(ProcessGrants::stream_writer())
     } else if FILE_RECOVERY_TEST {
         ComponentKind::Process(ProcessGrants::single(crate::guest_memory_layout::AUXILIARY_ENDPOINT))
@@ -135,7 +134,7 @@ const IMAGES: [&[u8]; 5] = [
     },
     include_bytes!(concat!(env!("GUEST_DIR"), "/service.elf")),
     include_bytes!(concat!(env!("GUEST_DIR"), "/driver.elf")),
-    if SSH {
+    if LAUNCH.stream_writer {
         include_bytes!(env!("SHELL_ELF"))
     } else if FILE_RECOVERY_TEST || FORK_GROUP_ENABLED {
         include_bytes!(env!("LINUX_HTTPD"))

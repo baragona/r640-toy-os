@@ -17,7 +17,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         return client.recv(len(request) + 1)
 
     _, _, _, exited, status, reason = struct.unpack("<BIiBIH", query(b"linux-status-v01"))
-    count, matched = struct.unpack("<QQ", query(b"tls-result".ljust(16, b"\0")))
+    count, matched = struct.unpack("<QQ", query(b"stdout-check".ljust(16, b"\0")))
     errors = query(b"stderr".ljust(256, b"\0")).rstrip(b"\0")
 if not exited or reason:
     raise SystemExit(f"guest has no clean process exit: exited={exited}, VM exit={reason}")

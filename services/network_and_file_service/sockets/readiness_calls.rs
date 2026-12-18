@@ -36,9 +36,9 @@ impl SocketService<'_> {
                             self.files.fifo_readiness(i).or_else(|| self.events.readiness(i))
                         {
                             state
-                        } else if !SSH && matches!(i, 1 | 2) {
+                        } else if !LAUNCH.stream_writer && matches!(i, 1 | 2) {
                             4 // Console output is always writable.
-                        } else if TLS_CLIENT && i == 0 {
+                        } else if HAS_INPUT && i == 0 {
                             1
                         } else if i == listener_fd
                             && owns_listener
@@ -63,7 +63,7 @@ impl SocketService<'_> {
                             self.descriptors[process].stream(&self.streams, i)
                         {
                             stream.readiness()
-                        } else if SSH && i <= 1 {
+                        } else if LAUNCH.stream_writer && i <= 1 {
                             let tcp = &self.streams[0].tcp;
                             u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
                         } else if self.has_stream_bridge && i == STREAM_BRIDGE_FD {
@@ -181,7 +181,7 @@ impl SocketService<'_> {
         // get readiness from their backing object instead.
         let console_output = |target: u64| {
             matches!(target, 1 | 2)
-                && !(SSH && !stream_writer && target == 1)
+                && !(LAUNCH.stream_writer && !stream_writer && target == 1)
                 && matches!(
                     self.descriptors[process].stdio[target as usize],
                     Some(StandardDescriptor { backing: DescriptorBacking::Console, .. })

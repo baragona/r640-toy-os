@@ -5,8 +5,10 @@
 // Each open has a cursor and lock shared by its duplicates and inherited handles.
 use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 pub(crate) use crate::file_storage::{package, ImageDirectory, IndexPart};
-use crate::file_storage::{DatabaseFile, FileBacking, LockOwners, WAL_LOCKS, DIRECTORY_BYTES,
-    SQLITE_FILES, RAM_FILE_CAPACITY, tmpfs_file_storage, tmpfs::*};
+use crate::file_storage::{DatabaseFile, FileBacking, DIRECTORY_BYTES,
+    HAS_RAM_FILES, RAM_FILE_CAPACITY, tmpfs_file_storage, tmpfs::*};
+#[path = "record_locks.rs"]
+mod record_locks;
 #[path = "named_pipe.rs"]
 mod named_pipe;
 #[path = "directory_rename.rs"]
@@ -33,28 +35,6 @@ impl WritableStorage {
         } }
     }
 }
-const HELLO: &[u8] = include_bytes!("../../workloads/python/http_document_root/hello.txt");
-// Independent 4-byte words make skipped, reordered or duplicated chunks detectable.
-const TRANSFER: &[u8] = &{
-    const SIZE: usize = if matches!(LAUNCH.linux_executable.expect("LINUX_EXECUTABLE required").as_bytes(), b"nginx") || matches!(LAUNCH.linux_mode.expect("LINUX_MODE required").as_bytes(), b"tls-server") { 128 * 1024 } else { 0 };
-    let mut bytes = [0; SIZE];
-    let mut i = 0;
-    while i < bytes.len() {
-        let word = ((i / 4) as u32).wrapping_mul(0x9e3779b1).to_le_bytes();
-        let mut j = 0;
-        while j < 4 {
-            bytes[i+j] = word[j];
-            j += 1;
-        }
-        i += 4;
-    }
-    bytes
-};
-#[cfg(not(test))]
-use crate::shared_memory_mappings::LIBRARY;
-#[cfg(test)]
-static LIBRARY: [u8; include_bytes!(env!("PYTHON_ZIP")).len()] =
-    *include_bytes!(env!("PYTHON_ZIP"));
 pub use crate::descriptor_layout::FILE_FD;
 
 // Directory mutations need only the names occupied by local sockets.
@@ -77,26 +57,9 @@ enum FileNode {
     ProcessStat(u32, u32),
     Database,
     Journal,
-    ContentionScript,
-    TlsIdentity,
-    TlsCa,
     Null,
     Urandom,
-    Www,
-    Hello,
-    CapabilityTransfer,
-    ProxyConfig,
-    Library,
-    Executable,
-    NginxConfig,
-    Pid,
-    AuthDir,
-    Authorized,
     Passwd,
-    Shells,
-    Host,
-    TempHost,
-    Lib,
 }
 fn decimal(mut value: usize, digits: &mut [u8; 20]) -> &[u8] {
     let mut start = digits.len();
@@ -133,44 +96,15 @@ fn process_stat(pid: u32, parent: u32, out: &mut [u8; STAT_BYTES]) -> &[u8] {
 impl FileNode {
     fn lookup(path: &[u8]) -> Option<Self> {
         if path == b"/etc/passwd" { return Some(Self::Passwd); }
-        if LAUNCH.linux_executable == Some("dropbearmulti") {
-            match path {
-                b"/auth" => return Some(Self::AuthDir),
-                b"/auth/authorized_keys" => return Some(Self::Authorized),
-                b"/etc/shells" => return Some(Self::Shells),
-                b"/usr/local/crosware/etc/dropbear/dropbear_ed25519_host_key" => {
-                    return Some(Self::Host)
-                }
-                b"/usr/local/crosware/etc/dropbear/dropbear_ed25519_host_key.tmp1" => {
-                    return Some(Self::TempHost)
-                }
-                _ => (),
-            }
-        }
         match path {
-            b"/www/transfer.bin" if LAUNCH.linux_executable == Some("nginx") => Some(Self::CapabilityTransfer),
-            b"/haproxy.cfg" if LAUNCH.linux_executable == Some("haproxy") => Some(Self::ProxyConfig),
-            b"/identity.pem" if LAUNCH.linux_mode == Some("tls-server") => Some(Self::TlsIdentity),
-            b"/ca.pem" if LAUNCH.linux_executable == Some("openssl") => Some(Self::TlsCa),
-            b"transfer.bin" | b"/transfer.bin" if LAUNCH.linux_mode == Some("tls-server") => Some(Self::CapabilityTransfer),
-            b"/contend.sql" if LAUNCH.linux_mode == Some("sqlite-contention") => Some(Self::ContentionScript),
-            b"/db" if SQLITE_FILES => Some(Self::Database),
-            b"/db-journal" if SQLITE_FILES => Some(Self::Journal),
+            b"/db" if HAS_RAM_FILES => Some(Self::Database),
+            b"/db-journal" if HAS_RAM_FILES => Some(Self::Journal),
             b"/tmp" | b"/tmp/" if TEMP_FILES != 0 => Some(Self::TmpDir),
             b"/dev/urandom" => Some(Self::Urandom),
             b"/dev/null" => Some(Self::Null),
             b"/" => Some(Self::Root),
             b"/proc" | b"/proc/" => Some(Self::Proc),
             b"/proc/self/fd" | b"/proc/self/fd/" => Some(Self::ProcFds),
-            b"/www" | b"/www/" => Some(Self::Www),
-            b"/lib" | b"/lib/" if !LIBRARY.is_empty() => Some(Self::Lib),
-            b"/lib/python312.zip" if !LIBRARY.is_empty() => Some(Self::Library),
-            b"/node" if LAUNCH.linux_executable == Some("node") => Some(Self::Executable),
-            b"/nginx.conf" if LAUNCH.linux_executable == Some("nginx") => {
-                Some(Self::NginxConfig)
-            }
-            b"/nginx.pid" if LAUNCH.linux_executable == Some("nginx") => Some(Self::Pid),
-            b"/www/hello.txt" => Some(Self::Hello),
             _ => None,
         }
     }
@@ -183,49 +117,21 @@ impl FileNode {
             Self::PackageDirectory(i, len) => ((i as u64 + 1) << 32) | len as u64,
             Self::RuntimeDirectory(i) => 0x400 + i as u64,
             Self::TmpDir => 31,
-            Self::ContentionScript => 24,
-            Self::TlsIdentity => 25,
-            Self::TlsCa => 26,
             Self::Database => 22,
             Self::Journal => 23,
-            Self::Executable => 10,
-            Self::NginxConfig => 11,
-            Self::Pid => 12,
-            Self::AuthDir => 13,
-            Self::Authorized => 14,
             Self::Passwd => 15,
-            Self::Shells => 16,
-            Self::Host => 17,
-            Self::TempHost => 18,
             Self::Root => 1,
             Self::Proc => 28,
             Self::ProcFds => 29,
             Self::ProcessStat(pid, _) => (1 << 32) + u64::from(pid),
             Self::Null => 19,
             Self::Urandom => 27,
-            Self::Www => 2,
-            Self::Hello => 3,
-            Self::CapabilityTransfer => 20,
-            Self::ProxyConfig => 21,
-            Self::Library => 8,
-            Self::Lib => 9,
         }
     }
     fn contents(self) -> Option<&'static [u8]> {
         match self {
-            Self::TlsIdentity => Some(include_bytes!(env!("TLS_IDENTITY"))),
-            Self::TlsCa => Some(include_bytes!(env!("TLS_CA"))),
-            Self::ContentionScript => Some(include_bytes!("../../workloads/server_binaries/lock_contention.sql")),
-            Self::Authorized => Some(include_bytes!(env!("AUTHORIZED_KEYS"))),
-            Self::Shells => Some(b"/bin/bash\n"),
-            Self::Passwd if LAUNCH.linux_executable == Some("dropbearmulti") => Some(b"toy:x:65534:65534:Toy user:/auth:/bin/bash\n"),
             Self::Passwd => Some(b"toy:x:65534:65534:Toy user:/tmp:/bin/sh\n"),
             Self::Null => Some(b""),
-            Self::Hello => Some(HELLO),
-            Self::ProxyConfig => Some(include_bytes!("../../workloads/server_binaries/haproxy.cfg")),
-            Self::CapabilityTransfer => Some(TRANSFER),
-            Self::NginxConfig => Some(include_bytes!("../../workloads/server_binaries/nginx.conf")),
-            Self::Library => Some(&LIBRARY),
             _ => None,
         }
     }
@@ -236,10 +142,8 @@ impl FileNode {
             0o20444
         } else if self == Self::Null {
             0o20666
-        } else if self.db_index().is_some() || matches!(self, Self::Pid | Self::Host | Self::TempHost) {
+        } else if self.db_index().is_some() {
             0o100600
-        } else if self == Self::Executable {
-            0o100555
         } else if matches!(self, Self::ProcessStat(..)) || self.contents().is_some() {
             0o100444
         } else {
@@ -284,7 +188,7 @@ use crate::shared_memory_mappings::guest_memory_layout::PROCESS_TABLES;
 
 const OPEN_FILES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 || LAUNCH.container_tmpfs_path.is_some() { 8 } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::shared_memory_mappings::guest_memory_layout::PACKAGE_FD);
-// Passenger keeps the spawn journey directories open across its worker handshake.
+// Directory descriptors can remain open across a process handshake.
 const HIGH_HANDLES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 32 } else if LAUNCH.container_tmpfs_path.is_some() { MOUNTED_FILES } else { 0 };
 pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::descriptor_layout::SOCKET_END..crate::descriptor_layout::SOCKET_END + HIGH_HANDLES as u64;
 const HANDLE_COUNT: usize = OPEN_FILES + HIGH_HANDLES + FILE_FD as usize; // Low slots are explicit dup targets.
@@ -328,14 +232,9 @@ pub struct OpenFiles {
     // umask affects the mode returned by stat. It never authorizes file access.
     masks: [u32; PROCESS_TABLES],
     directories: [WorkingDirectory; PROCESS_TABLES],
-    pid: [u8; 32],
-    pid_len: usize,
     databases: FileBacking<[DatabaseFile; 2]>,
     db_lengths: [Option<usize>; 2],
-    db_readers: [LockOwners; 512],
-    db_writers: [LockOwners; 512],
-    keys: [[u8; 256]; 2],
-    key_lengths: [Option<usize>; 2],
+    locks: record_locks::RecordLocks,
 }
 #[cfg(not(test))]
 fn random_word() -> Option<[u8; 8]> {
@@ -388,6 +287,15 @@ impl DirectoryOutput<'_> {
 }
 
 impl OpenFiles {
+    #[cfg(test)]
+    pub fn with_test_entries(entries: &'static [(&'static str, u64)]) -> Self {
+        let mut files = Self::new();
+        files.image.files = entries;
+        files.image.empty_dirs = &[];
+        files.image.packed = [IndexPart::EMPTY; 2];
+        files
+    }
+
     pub fn new() -> Self {
         Self::for_image(ImageDirectory {
             executables: package::EXECUTABLES,
@@ -432,13 +340,8 @@ impl OpenFiles {
             temporary: [const { tmpfs_file_storage::TemporaryFile::empty() }; TEMP_FILES],
             masks: [0o022; PROCESS_TABLES],
             directories: [WorkingDirectory::Image(image.cwd); PROCESS_TABLES],
-            pid: [0; 32],
-            pid_len: 0,
             db_lengths: [None; 2],
-            db_readers: [LockOwners::EMPTY; 512],
-            db_writers: [LockOwners::EMPTY; 512],
-            keys: [[0; 256]; 2],
-            key_lengths: [None; 2],
+            locks: record_locks::RecordLocks::EMPTY,
         }
     }
     pub fn inherit(&mut self, fork: DescriptorFork) {
@@ -510,9 +413,6 @@ impl OpenFiles {
         match FileNode::lookup(path) {
             Some(FileNode::Root) => Ok(b"/"),
             Some(FileNode::TmpDir) => Ok(b"/tmp"),
-            Some(FileNode::Www) => Ok(b"/www"),
-            Some(FileNode::AuthDir) => Ok(b"/auth"),
-            Some(FileNode::Lib) => Ok(b"/lib"),
             Some(_) => Err(-20), // ENOTDIR
             None => {
                 if let Some(i) = self.image.first_child(path) {
@@ -536,9 +436,6 @@ impl OpenFiles {
             }
             FileNode::Root => WorkingDirectory::Image(b"/"),
             FileNode::TmpDir => WorkingDirectory::Image(b"/tmp"),
-            FileNode::Www => WorkingDirectory::Image(b"/www"),
-            FileNode::Lib => WorkingDirectory::Image(b"/lib"),
-            FileNode::AuthDir => WorkingDirectory::Image(b"/auth"),
             _ => return -20,
         };
         0
@@ -613,7 +510,7 @@ impl OpenFiles {
     }
 
     fn available_fd(&self, minimum: u64, directory: bool) -> Option<u64> {
-        // Passenger reserves the upper range for directory handles. A standalone
+        // A caller may reserve the upper range for directory handles. A standalone
         // tmpfs workload can use it for ordinary files once the low range fills.
         let directory_only = crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1;
         (FILE_FD..FILE_FD + OPEN_FILES as u64).filter(|_| !(directory_only && directory))
@@ -885,18 +782,6 @@ impl OpenFiles {
     fn open_node(&mut self, node: FileNode, flags: u64) -> i64 {
         // These virtual files cannot become a controlling terminal, so O_NOCTTY is a no-op.
         const O_NOCTTY: u64 = 0x100;
-        let key = match node {
-            FileNode::Host => Some(0),
-            FileNode::TempHost => Some(1),
-            _ => None,
-        };
-        if let Some(k) = key {
-            match (self.key_lengths[k], flags & 0xc0) {
-                (None, 0) => return -2,
-                (Some(_), 0xc0) => return -17,
-                _ => (),
-            }
-        }
         let writable = if let Some(k) = node.db_index() {
             match (self.db_lengths[k], flags & 0xc0) {
                 (None, 0) => return -2,
@@ -908,10 +793,6 @@ impl OpenFiles {
             3 | 0x40 | 0x200 | 0x400 // O_APPEND has no offset effect on /dev/null.
         } else if matches!(node, FileNode::RuntimeDirectory(_)) {
             0x20000 // O_NOFOLLOW on a directory we created.
-        } else if key.is_some() {
-            2 | 0xc0
-        } else if node == FileNode::Pid {
-            2 | 0x40 | 0x200
         } else {
             0
         };
@@ -923,13 +804,6 @@ impl OpenFiles {
         }
         let Some(fd) = self.available_fd(0, matches!(node, FileNode::RuntimeDirectory(_))) else { return -24; };
         let Some(description) = self.free_description() else { return -24; };
-        if node == FileNode::Pid && flags & 0x200 != 0 {
-            self.pid_len = 0;
-            self.pid.fill(0);
-        }
-        if let Some(k) = key {
-            self.key_lengths[k].get_or_insert(0);
-        }
         if let Some(k) = node.db_index() {
             let len = self.db_lengths[k].get_or_insert(0);
             if flags & 0x200 != 0 { *len = 0; }
@@ -977,16 +851,8 @@ impl OpenFiles {
         let index = usize::from(entry.description);
         let Some(handle) = self.descriptions[index] else { return -9; };
         self.release_reference(entry.description);
-        if let FileNode::Temporary(index) = handle.node {
-            let file = &mut self.temporary[index];
-            Self::release_locks(self.process, &mut file.readers, &mut file.writers);
-            self.reclaim_unlinked();
-        }
-        if handle.node == FileNode::Database {
-            // POSIX record locks are released when this process closes any
-            // descriptor referring to the inode.
-            self.release_database_locks(self.process);
-        }
+        self.locks.release(self.process, Some(handle.node.inode()));
+        if matches!(handle.node, FileNode::Temporary(_)) { self.reclaim_unlinked(); }
         0
     }
     fn descriptor(&self, fd: u64) -> Option<DescriptorEntry<u16>> {
@@ -1058,22 +924,7 @@ impl OpenFiles {
         if h.node == FileNode::Null {
             return Ok(bytes.len());
         }
-        let k = match h.node {
-            FileNode::Host => 0,
-            FileNode::TempHost => 1,
-            _ => return Err(-9),
-        };
-        if !h.writable() {
-            return Err(-9);
-        }
-        let end = h.pos.checked_add(bytes.len()).ok_or(-27)?;
-        self.keys[k]
-            .get_mut(h.pos..end)
-            .ok_or(-27)?
-            .copy_from_slice(bytes);
-        self.key_lengths[k] = Some(self.key_lengths[k].unwrap_or(0).max(end));
-        self.position(h.description, end);
-        Ok(bytes.len())
+        Err(-9)
     }
     pub fn regular_tmpfs_handle(&self, fd: u64) -> bool {
         self.handle(fd).is_ok_and(|h|
@@ -1094,13 +945,6 @@ impl OpenFiles {
         let mut status = [0; STAT_BYTES];
         let bytes = if let FileNode::ProcessStat(pid, parent) = node {
             process_stat(pid, parent, &mut status)
-        } else if matches!(node, FileNode::Host | FileNode::TempHost) {
-            let k = usize::from(node == FileNode::TempHost);
-            &self.keys[k][..self.key_lengths[k].ok_or(-2)?]
-        } else if node == FileNode::Executable {
-            return Err(-95);
-        } else if node == FileNode::Pid {
-            &self.pid[..self.pid_len]
         } else {
             node.contents().ok_or(-21)?
         };
@@ -1121,17 +965,7 @@ impl OpenFiles {
             self.temporary[index].write(&mut self.blocks, offset as usize, data)?;
             return Ok(data.len());
         }
-        if h.node != FileNode::Pid || !h.writable() {
-            return Err(-9);
-        }
-        let start = offset as usize;
-        let end = start.checked_add(data.len()).ok_or(-27)?;
-        self.pid
-            .get_mut(start..end)
-            .ok_or(-27)?
-            .copy_from_slice(data);
-        self.pid_len = self.pid_len.max(end);
-        Ok(data.len())
+        Err(-9)
     }
     pub fn unix_socket_mode(&self, path: &[u8]) -> Result<u32, i64> {
         let name = path.rsplit(|&b| b == b'/').next().ok_or(-2i64)?;
@@ -1240,74 +1074,11 @@ impl OpenFiles {
             -2
         }
     }
-    // SQLite's Unix VFS uses a pending byte, a reserved byte and 510 shared
-    // lock bytes. Validate the complete requested interval before modifying it.
     pub fn record_lock(&mut self, fd: u64, query: bool, lock: &mut [u8; 32]) -> i64 {
         let Ok(h) = self.handle(fd).copied() else { return -9 };
-        let kind = i16::from_ne_bytes([lock[0],lock[1]]);
-        let start = i64::from_ne_bytes(lock[8..16].try_into().unwrap());
-        let len = i64::from_ne_bytes(lock[16..24].try_into().unwrap());
-        const LOCK_BASE: i64 = 0x40000000;
-        const LOCK_END: i64 = LOCK_BASE + 512;
-        if lock[2..4] != [0, 0] || !(0..=2).contains(&kind) || start < 0 || len < 0 {
-            return -22;
-        }
-        // The WAL index uses eight lock bytes followed by the dead-man switch.
-        const WAL: i64 = 120;
-        const WAL_END: i64 = WAL + WAL_LOCKS as i64;
-        let end = if len == 0 { i64::MAX } else if let Some(end) = start.checked_add(len) {
-            end
-        } else { return -22; };
-        let db_range = start >= LOCK_BASE && end <= LOCK_END;
-        let db_byte = |pos: i64| (pos.clamp(LOCK_BASE, LOCK_END) - LOCK_BASE) as usize;
-        let (read, write, range): (&mut [LockOwners], &mut [LockOwners], _) = match h.node {
-            FileNode::Database if db_range || kind == 2 =>
-                (&mut self.db_readers, &mut self.db_writers, db_byte(start)..db_byte(end)),
-            FileNode::Temporary(index) => {
-                let file = &mut self.temporary[index];
-                if file.fifo.is_some() { return -22; }
-                if !query && kind == 1 && !h.writable() { return -9; }
-                // Store WAL bytes individually, then pending, reserved and the
-                // shared range. A whole-file unlock must cover both groups.
-                if !db_range && kind != 2 && !(start == 0 && len == 0)
-                    && !(start >= WAL && end <= WAL_END) { return -22; }
-                let directory_entry = |pos: i64| {
-                    let wal = (pos.clamp(WAL, WAL_END) - WAL) as usize;
-                    match db_byte(pos) {
-                        0..=2 => Some(wal + db_byte(pos)),
-                        512 => Some(wal + 3),
-                        _ => None, // never widen a partial shared lock
-                    }
-                };
-                let (Some(first), Some(last)) = (directory_entry(start), directory_entry(end)) else { return -22 };
-                (&mut file.readers, &mut file.writers, first..last)
-            }
-            _ => return -22,
-        };
-        for i in range.clone() {
-            if kind == 2 { break; }
-            let writer = write[i].other(self.process);
-            let conflict = writer.or_else(|| if kind == 1 { read[i].other(self.process) } else { None });
-            if let Some(owner) = conflict {
-                if !query { return -11; }
-                lock[..2].copy_from_slice(&i16::from(writer.is_some()).to_ne_bytes());
-                let (offset, length): (i64, i64) = match h.node {
-                    FileNode::Temporary(_) if i < WAL_LOCKS => (WAL + i as i64, 1),
-                    FileNode::Temporary(_) => (LOCK_BASE + (i - WAL_LOCKS) as i64, if i == WAL_LOCKS + 2 { 510 } else { 1 }),
-                    _ => (LOCK_BASE + i as i64, 1),
-                };
-                lock[8..16].copy_from_slice(&offset.to_ne_bytes());
-                lock[16..24].copy_from_slice(&length.to_ne_bytes());
-                lock[24..28].copy_from_slice(&(owner + 1).to_ne_bytes());
-                return 0;
-            }
-        }
-        if query { lock[..2].copy_from_slice(&2i16.to_ne_bytes()); return 0; }
-        for i in range {
-            read[i].set(self.process, kind == 0);
-            write[i].set(self.process, kind == 1);
-        }
-        0
+        if !self.regular_tmpfs_handle(fd) && h.node.db_index().is_none() { return -22; }
+        if !query && lock[..2] == 1i16.to_ne_bytes() && !h.writable() { return -9; }
+        self.locks.apply(h.node.inode(), self.process, query, lock)
     }
     pub fn sync(&mut self, fd: u64) -> i64 {
         match self.handle(fd).map(|h| h.node) {
@@ -1348,19 +1119,7 @@ impl OpenFiles {
         Some(())
     }
     fn release_process_locks(&mut self, process: usize) {
-        for file in &mut self.temporary {
-            Self::release_locks(process, &mut file.readers, &mut file.writers);
-        }
-        self.release_database_locks(process);
-    }
-    fn release_database_locks(&mut self, process: usize) {
-        Self::release_locks(process, &mut self.db_readers, &mut self.db_writers);
-    }
-    fn release_locks(process: usize, read: &mut [LockOwners], write: &mut [LockOwners]) {
-        for (reader, writer) in read.iter_mut().zip(write) {
-            reader.set(process, false);
-            writer.set(process, false);
-        }
+        self.locks.release(process, None);
     }
     pub fn allocate(&mut self, fd: u64, offset: i64, length: i64) -> i64 {
         if offset < 0 || length <= 0 { return -22; }
@@ -1659,49 +1418,14 @@ impl OpenFiles {
 
     fn builtin_entries(node: FileNode) -> Result<&'static [(FileNode, &'static [u8])], i64> {
         let children: &[(FileNode, &[u8])] = match node {
-            FileNode::Lib => &[
-                (FileNode::Lib, b"."),
-                (FileNode::Root, b".."),
-                (FileNode::Library, b"python312.zip"),
-            ],
-            FileNode::Root if LAUNCH.linux_executable == Some("node") => &[
-                (FileNode::Root, b"."),
-                (FileNode::Root, b".."),
-                (FileNode::Www, b"www"),
-                (FileNode::Executable, b"node"),
-            ],
-            FileNode::Root if !LIBRARY.is_empty() => &[
-                (FileNode::Root, b"."),
-                (FileNode::Root, b".."),
-                (FileNode::Www, b"www"),
-                (FileNode::Lib, b"lib"),
-            ],
-            FileNode::Root => &[(FileNode::Root, b"."), (FileNode::Root, b".."), (FileNode::Www, b"www")],
-            FileNode::Www => &[
-                (FileNode::Www, b"."),
-                (FileNode::Root, b".."),
-                (FileNode::Hello, b"hello.txt"),
-            ],
+            FileNode::Root => &[(FileNode::Root, b"."), (FileNode::Root, b"..")],
             FileNode::PackageDirectory(..) | FileNode::Proc | FileNode::ProcFds => &[],
             FileNode::TmpDir | FileNode::RuntimeDirectory(_) => return Err(-95),
             FileNode::Temporary(_) | FileNode::Null | FileNode::Urandom
-            | FileNode::TlsIdentity | FileNode::TlsCa | FileNode::ContentionScript
-            | FileNode::AuthDir
-            | FileNode::Authorized
             | FileNode::Passwd
-            | FileNode::Shells
-            | FileNode::Host
-            | FileNode::TempHost
-            | FileNode::NginxConfig
-            | FileNode::Pid
             | FileNode::ProcessStat(..)
             | FileNode::Database
-            | FileNode::Journal
-            | FileNode::CapabilityTransfer
-            | FileNode::ProxyConfig
-            | FileNode::Hello
-            | FileNode::Library
-            | FileNode::Executable => return Err(-20),
+            | FileNode::Journal => return Err(-20),
         };
         Ok(children)
     }
@@ -1710,7 +1434,7 @@ impl OpenFiles {
         let children = Self::builtin_entries(node)?;
         let directory: Option<&[u8]> = match node {
             FileNode::PackageDirectory(i, len) => Some(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..len]),
-            FileNode::Proc => Some(b"/proc"), FileNode::Root => Some(b""), FileNode::Www => Some(b"/www"), FileNode::Lib => Some(b"/lib"),
+            FileNode::Proc => Some(b"/proc"), FileNode::Root => Some(b""),
             _ => None,
         };
         // After built-ins and dot entries, d_off indexes the sorted image.
@@ -1879,10 +1603,6 @@ impl OpenFiles {
                 if let Some(k) = node.db_index() {
                     let Some(len) = self.db_lengths[k] else { return -2; };
                     len as u64
-                } else if node == FileNode::Executable {
-                    LAUNCH.node_file_size
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0)
                 } else {
                     node.contents().map_or(0, |v| v.len() as u64)
                 },
