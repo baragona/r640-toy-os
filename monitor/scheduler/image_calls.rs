@@ -7,6 +7,11 @@ use super::{
     is_application_fork_vm, process_image, publish_fork_vm_helpers, thread_group, vm_index, vmx,
 };
 
+// Staging spans replacement of the entire address space. Serialize only
+// callers replacing the same VM, even when several VMs exec concurrently.
+static EXEC_ARGUMENTS: [MonitorLock<exec_arguments::ExecArguments>; super::VM_COUNT] =
+    [const { MonitorLock::new(exec_arguments::ExecArguments::new()) }; super::VM_COUNT];
+
 pub(super) fn handle_image_call(
     group: &mut thread_group::ThreadGroup,
     cpu: &mut vmx::VirtualCpu,
@@ -127,9 +132,7 @@ impl ImageExec {
             cpu.regs.gpr[0] = (-11i64) as u64;
             return Some(true);
         }
-        static CAPTURE: MonitorLock<exec_arguments::ExecArguments> =
-            MonitorLock::new(exec_arguments::ExecArguments::new());
-        CAPTURE.wait(|args| {
+        EXEC_ARGUMENTS[vm_index(id)].wait(|args| {
             let current = grants
                 .get(executable.load(Ordering::Relaxed))
                 .map(|s| s.as_bytes())
@@ -249,9 +252,7 @@ fn handle_fork_image(group: &mut thread_group::ThreadGroup, cpu: &mut vmx::Virtu
         }
         if nr == 59 {
             // Only named executables from the immutable package may replace a worker.
-            static CAPTURE: MonitorLock<exec_arguments::ExecArguments> =
-                MonitorLock::new(exec_arguments::ExecArguments::new());
-            return CAPTURE.wait(|args| {
+            return EXEC_ARGUMENTS[vm_index(id)].wait(|args| {
                 // Passenger may re-exec its own helper before replacing it with Python.
                 for (path, image_kind) in guest_memory::workload::FORK_PROGRAMS {
                     let Some((_, image)) =
