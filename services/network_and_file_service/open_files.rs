@@ -1112,6 +1112,17 @@ impl OpenFiles {
                 len = next + (len - end);
                 continue 'expand;
             }
+            // Relative link targets can introduce '..' even when the caller's
+            // path was canonical. Use the same key for lookups and new files.
+            // Leave mounted paths to the mount's own directory walker.
+            if depth != 0 && mount_for_child(&out[..len]).is_none() {
+                if let Some(key) = self.package_path(&out[..len], &mut scratch) {
+                    if key.len() != len {
+                        len = key.len();
+                        out[..len].copy_from_slice(&scratch[..len]);
+                    }
+                }
+            }
             return Ok(&out[..len]);
         }
         Err(40)

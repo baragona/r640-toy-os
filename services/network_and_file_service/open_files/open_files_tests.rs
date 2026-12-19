@@ -1316,3 +1316,17 @@ fn pathname_socket_can_bind_in_existing_runtime_directory() {
     assert_eq!(files.unix_socket_mode(b"/run/missing/server.sock"), Err(-2));
     assert_eq!(files.unix_socket_mode(b"/run/service/.."), Err(-22));
 }
+
+#[test]
+fn relative_parent_link_resolves_before_exclusive_creation() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = OpenFiles::with_test_entries(&[("/var/data", 0)]);
+    files.image.empty_dirs = &[(0, "/run/service/")];
+    files.image.links = &[(b"/var/run", b"../run")];
+    let mut out = [0; 256];
+    let path = files.resolve_image_links(b"/var/run/service/socket.lock", false, &mut out).unwrap();
+    assert_eq!(path, b"/run/service/socket.lock");
+    let cwd = u64::from(AT_FDCWD);
+    assert!(files.create_temp(cwd, path, 0xc2, 0o600).is_some_and(|fd| fd >= 0));
+    assert_eq!(files.create_temp(cwd, b"/run/service/socket.lock", 0xc2, 0o600), Some(-17));
+}
