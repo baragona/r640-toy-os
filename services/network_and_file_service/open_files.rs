@@ -3,6 +3,7 @@
 // Open files: Linux file calls served by the network and file service, over packaged image files, tmpfs, named pipes
 // and an optional in-memory database file. Tracks working directories, cursors and locks per process.
 // Each open has a cursor and lock shared by its duplicates and inherited handles.
+use toy_ipc::service_request_encoding::{STAT_BYTES, STATX_BYTES};
 use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 pub(crate) use crate::file_storage::{package, ImageDirectory};
 use crate::file_storage::{DatabaseFile, FileBacking, DIRECTORY_BYTES,
@@ -71,7 +72,7 @@ fn decimal(mut value: usize, digits: &mut [u8; 20]) -> &[u8] {
 // Readers index fields such as starttime (22) even without accounting.
 // Preserve the Linux field positions and zero the unmodelled counters.
 const STAT_ZERO_FIELDS: usize = 52 - 4;
-const STAT_BYTES: usize = 20 + b" (app) R ".len() + 2 * STAT_ZERO_FIELDS + 1;
+const PROCESS_STAT_BYTES: usize = 20 + b" (app) R ".len() + 2 * STAT_ZERO_FIELDS + 1;
 // Derive disjoint inode ranges from the same budgets as the backing arrays.
 const FIRST_FILE_INODE: u64 = 32;
 const FIRST_DIRECTORY_INODE: u64 = FIRST_FILE_INODE + TEMP_FILES as u64;
@@ -85,7 +86,7 @@ pub(crate) fn process_directory_inode(pid: u64) -> u64 {
     0x20000 + pid
 }
 
-fn process_stat(pid: u32, parent: u32, out: &mut [u8; STAT_BYTES]) -> &[u8] {
+fn process_stat(pid: u32, parent: u32, out: &mut [u8; PROCESS_STAT_BYTES]) -> &[u8] {
     let mut used = 0;
     for part in [decimal(pid as usize, &mut [0; 20]), b" (app) R ", decimal(parent as usize, &mut [0; 20])] {
         out[used..used + part.len()].copy_from_slice(part);
@@ -489,6 +490,15 @@ impl OpenFiles {
             }
         }
         Ok(cwd)
+    }
+
+    // stat may inspect a mount's parent. Never use the parent to resolve
+    // a further component or to authorize a mutation outside the mount.
+    pub fn metadata_path<'a>(&self, path: &'a [u8]) -> &'a [u8] {
+        let Some(dir) = path.strip_suffix(b"/..") else { return path; };
+        if dir != b"/tmp" && Some(dir) != extra_mount() { return path; }
+        let end = dir.iter().rposition(|&byte| byte == b'/').unwrap_or(0);
+        &dir[..end.max(1)]
     }
 
     // Resolve dot components before looking up a writable file. Check each
@@ -991,7 +1001,7 @@ impl OpenFiles {
             return Ok(self.databases[k].read(self.db_lengths[k].ok_or(-2)?, offset as usize, out));
         }
         if let FileNode::Temporary(i) = node { return Ok(self.temporary[i].read(&self.blocks, offset as usize, out)); }
-        let mut status = [0; STAT_BYTES];
+        let mut status = [0; PROCESS_STAT_BYTES];
         let bytes = if let FileNode::ProcessStat(pid, parent) = node {
             process_stat(pid, parent, &mut status)
         } else {
@@ -1450,7 +1460,7 @@ impl OpenFiles {
         }
         let length = match h.node {
             FileNode::Temporary(i) => self.temporary[i].len(),
-            FileNode::ProcessStat(pid, parent) => process_stat(pid, parent, &mut [0; STAT_BYTES]).len(),
+            FileNode::ProcessStat(pid, parent) => process_stat(pid, parent, &mut [0; PROCESS_STAT_BYTES]).len(),
             other => match other.contents() { Some(bytes) => bytes.len(), None => return -22 },
         };
         let base = match whence {
@@ -1855,6 +1865,30 @@ impl OpenFiles {
         out[56..64].copy_from_slice(&4096u64.to_ne_bytes());
         0
     }
+}
+
+pub(crate) fn statx(stat: &[u8; STAT_BYTES]) -> [u8; STATX_BYTES] {
+    const MOUNT_ROOT: u64 = 0x2000;
+    let inode = u64::from_le_bytes(stat[8..16].try_into().unwrap());
+    let directory = stat[25] & 0xf0 == 0x40;
+    // The configured tmpfs root owns the first runtime directory entry.
+    let root = directory && ([FileNode::Root, FileNode::TmpDir, FileNode::Proc]
+        .iter().any(|node| inode == node.inode())
+        || extra_mount().is_some() && inode == FileNode::RuntimeDirectory(0).inode());
+    let mut out = [0; STATX_BYTES];
+    out[56..64].copy_from_slice(&MOUNT_ROOT.to_le_bytes());
+    if root { out[8..16].copy_from_slice(&MOUNT_ROOT.to_le_bytes()); }
+    out[..4].copy_from_slice(&0x31fu32.to_le_bytes());
+    for (dst, src, n) in [(4, 56, 4), (16, 16, 4), (20, 28, 8), (28, 24, 2), (32, 8, 8), (40, 48, 8)] {
+        out[dst..dst+n].copy_from_slice(&stat[src..src+n]);
+    }
+    for (dst, src) in [(128, 40), (136, 0)] {
+        let dev = u64::from_le_bytes(stat[src..src+8].try_into().unwrap());
+        let major = (dev >> 8 & 0xfff) | (dev >> 32 & 0xfffff000);
+        let minor = (dev & 255) | (dev >> 12 & 0xffffff00);
+        out[dst..dst+8].copy_from_slice(&(major | minor << 32).to_le_bytes());
+    }
+    out
 }
 
 #[cfg(test)]

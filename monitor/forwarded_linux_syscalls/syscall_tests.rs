@@ -711,8 +711,9 @@ fn check_stat_and_mode(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
         let mut msg = [0; HEADER];
         assert_eq!(service.receive(&mut msg), ReceiveResult::Message(HEADER));
         assert_eq!((word(&msg, 0), word(&msg, 3)), (Some(NEWFSTATAT), Some(0x1000)));
-        let mut reply = [0; 8 + STAT_BYTES];
-        reply[56..64].copy_from_slice(&123u64.to_le_bytes());
+        assert_ne!(word(&msg, 2).unwrap() & STAT_EXTENDED, 0);
+        let mut reply = [0; 8 + STATX_BYTES];
+        reply[48..56].copy_from_slice(&123u64.to_le_bytes());
         assert!(service.send(&reply));
         assert!(process.ready(ram, &mut regs[0]));
         assert_eq!(regs[0], 0);

@@ -104,6 +104,7 @@ impl PathScratch {
                 READLINK | UNLINK | UNLINKAT => false,
                 _ => true,
             };
+            let body = if nr == NEWFSTATAT { files.metadata_path(body) } else { body };
             files.resolve_path(body, follow_final, &mut self.image, &mut self.resolved)?
         } else {
             body

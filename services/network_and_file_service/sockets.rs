@@ -1122,7 +1122,13 @@ impl<'a> SocketService<'a> {
         let DescriptorRequest { nr, fd, b, process, .. } = *request;
         let DescriptorTarget { is_local, .. } = request.descriptor;
         let listener_fd = request.stream.listener_fd;
-        let ReplyEffects { copied, frame, local_close } = effects;
+        let ReplyEffects { mut copied, frame, local_close } = effects;
+        if nr == NEWFSTATAT && result == 0 && b & STAT_EXTENDED != 0 {
+            if copied != STAT_BYTES { return self.reject(5); }
+            let record = crate::open_files::statx(self.reply[8..8 + STAT_BYTES].try_into().ok()?);
+            self.reply[8..8 + STATX_BYTES].copy_from_slice(&record);
+            copied = STATX_BYTES;
+        }
         #[cfg(linux_diagnostic)]
         self.record_request(request, result);
         if nr == OPENAT && result >= 0 && self.files.blocking_fifo(result as u64) {

@@ -1291,7 +1291,7 @@ fn runtime_devices_shadow_image_placeholders() {
 }
 
 #[test]
-fn nested_runtime_lock_uses_the_same_inode_through_both_aliases() {
+fn runtime_subdirectory_lock_uses_the_same_inode_through_both_aliases() {
     if TEMP_FILES == 0 { return; }
     let mut files = OpenFiles::with_test_entries(&[]);
     files.image.empty_dirs = &[(0, "/run/service/")];

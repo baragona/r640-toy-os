@@ -57,6 +57,9 @@ fn socket_address_lengths_follow_the_address_family() {
     assert!(valid_socket_address(&address[..SOCKADDR_BYTES]));
     assert!(!valid_socket_address(&address[..SOCKADDR_BYTES+1]));
 }
+// NEWFSTATAT uses the low 32 bits of word two for the thread count.
+pub const STAT_EXTENDED: u64 = 1 << 32;
+pub const STATX_BYTES: usize = 256;
 pub const STAT_BYTES: usize = 144;
 pub const HEADER: usize = 32;
 pub const LIMIT: usize = super::guest_memory_layout::SOCKET_PAYLOAD;

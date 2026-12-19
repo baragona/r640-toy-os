@@ -157,31 +157,13 @@ enum OutputLayout {
     Bytes,
     EpollEvents,
     Fixed,
-    Statx,
     WriteCount,
-}
-
-// Translate the service's x86-64 stat record. Report only populated
-// fields (type, mode, links, uid, gid, inode and size), leaving times unset.
-fn statx(stat: &[u8; STAT_BYTES]) -> [u8; 256] {
-    let mut out = [0; 256];
-    out[..4].copy_from_slice(&0x31fu32.to_le_bytes());
-    for (dst, src, n) in [(4, 56, 4), (16, 16, 4), (20, 28, 8), (28, 24, 2), (32, 8, 8), (40, 48, 8)] {
-        out[dst..dst+n].copy_from_slice(&stat[src..src+n]);
-    }
-    for (dst, src) in [(128, 40), (136, 0)] {
-        let dev = u64::from_le_bytes(stat[src..src+8].try_into().unwrap());
-        let major = (dev >> 8 & 0xfff) | (dev >> 32 & 0xfffff000);
-        let minor = (dev & 255) | (dev >> 12 & 0xffffff00);
-        out[dst..dst+8].copy_from_slice(&(major | minor << 32).to_le_bytes());
-    }
-    out
 }
 
 impl OutputLayout {
     fn size(self, ret: usize, capacity: usize) -> Option<usize> {
         match self {
-            Self::Fixed | Self::Statx => (ret == 0).then_some(capacity),
+            Self::Fixed => (ret == 0).then_some(capacity),
             _ if ret > capacity => None,
             Self::Bytes => Some(ret),
             Self::EpollEvents => ret.checked_mul(EPOLL_EVENT_BYTES),
@@ -462,12 +444,6 @@ impl SyscallState {
                 return true;
             }
             if layout.size(ret as usize, capacity) != Some(data.len()) { return true; }
-            let converted;
-            let data = if matches!(layout, OutputLayout::Statx) {
-                let Ok(record) = data.try_into() else { return true; };
-                converted = statx(record);
-                &converted[..]
-            } else { data };
             if !ram.copy_out(dst, data) {
                 return true;
             }

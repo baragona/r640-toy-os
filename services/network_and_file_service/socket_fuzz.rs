@@ -1815,6 +1815,7 @@ fn socket_packets_and_ethernet_frames() {
     // The cases share process tables and RPC pages. Preserve their order,
     // including the fresh services used by the process inheritance tests.
     let cases: &[fn(&mut sockets::SocketService<'_>)] = &[
+        mount_attributes,
         image_alias_after_streams,
         image_alias_replaces_event,
         preferred_socket_numbers,
@@ -2761,5 +2762,30 @@ fn epoll_registration_wakes_parked_waiter(service: &mut sockets::SocketService<'
     }
     for target in [ep, fd] {
         assert_eq!(request(service, 0, [CLOSE, target, 0, 0], &[]).0, 0);
+    }
+}
+
+
+fn mount_attributes(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::{NEWFSTATAT, STAT_EXTENDED, STATX_BYTES};
+    let args = [NEWFSTATAT, (-100i64) as u64, STAT_EXTENDED, 0];
+    let mut check = |path: &[u8], root: bool| {
+        let (ret, stat) = request(service, 0, [args[0], args[1], 0, 0], path);
+        assert_eq!(ret, 0);
+        let (ret, record) = request(service, 0, args, path);
+        assert_eq!((ret, record.len()), (0, STATX_BYTES));
+        let field = |i| u64::from_le_bytes(record[i..i+8].try_into().unwrap());
+        assert_eq!(record[28..30], stat[24..26]); // mode
+        assert_eq!(record[32..40], stat[8..16]); // inode
+        assert_eq!(record[40..48], stat[48..56]); // size
+        assert_eq!(field(56) & 0x2000, 0x2000);
+        assert_eq!(field(8) & 0x2000 != 0, root);
+    };
+    check(b"/", true);
+    check(b"/tmp", true);
+    check(b"/tmp/..", true);
+    check(b"/dev/null", false);
+    if let Some(path) = LAUNCH.container_tmpfs_path.filter(|s| !s.is_empty()) {
+        check(path.as_bytes(), true);
     }
 }
