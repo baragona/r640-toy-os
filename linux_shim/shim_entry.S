@@ -84,7 +84,8 @@ shim_lstar:
     cmp $128, %rsi /* FUTEX_WAIT_PRIVATE */
     je .Lcompare
     cmp $129, %rsi /* FUTEX_WAKE_PRIVATE */
-    jne shim_forward
+    jne .Lprivate_bitset
+.Lwake:
     /* Pair with the registration fence before the expected-value read. */
     mov %rcx, %cr2
     mov %rdi, %rax
@@ -174,6 +175,17 @@ copy_load:
     clac
     ret
 
+.Lprivate_bitset:
+    /* Only a nonempty mask can complete locally. The monitor owns the
+     * waiter set, timeouts and any nonempty bucket (including collisions). */
+    test %r9d, %r9d
+    jz shim_forward
+    cmp $138, %rsi /* FUTEX_WAKE_BITSET_PRIVATE */
+    je .Lwake
+    cmp $137, %rsi /* FUTEX_WAIT_BITSET_PRIVATE, monotonic */
+    je .Lcompare
+    cmp $393, %rsi /* FUTEX_WAIT_BITSET_PRIVATE | FUTEX_CLOCK_REALTIME */
+    jne shim_forward
 .Lcompare:
     /* Only a mismatch completes locally. On equality the monitor must
      * register and re-read before blocking to avoid missing a wake. */
@@ -186,7 +198,9 @@ copy_load:
 .Lfutex_result:
     /* Local WAIT always means EAGAIN. Local WAKE found no waiter. */
     xor %eax, %eax
-    cmp $128, %esi
-    jne .Lreturn
+    cmp $129, %esi
+    je .Lreturn
+    cmp $138, %esi
+    je .Lreturn
     mov $-11, %rax
     jmp .Lreturn

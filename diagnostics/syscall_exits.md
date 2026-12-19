@@ -313,6 +313,8 @@ the group lock when the queue proves absence. Fences on both sides prevent
 a waiter and waker from both missing each other. A collision or stale nonzero
 hint sends the wake through the normal syscall path.
 
+The pinned stack path includes private bitset waits on either clock and
+private bitset wakes. A zero bitset goes to the monitor for validation.
 The shim also compares aligned private waits in the pinned stack range.
 A mismatch returns `EAGAIN` immediately, even for a timed wait. Equality must
 still go to the monitor because it owns waiter registration and scheduling.

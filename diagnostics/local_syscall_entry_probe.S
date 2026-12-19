@@ -26,6 +26,23 @@ _start:
  syscall
  cmp $-11,%rax
  jne bad
+ # Exercise both private bitset clocks and an empty wake bucket.
+ mov $1,%r9d
+ mov $137,%esi
+ mov $202,%eax
+ syscall
+ cmp $-11,%rax
+ jne bad
+ mov $393,%esi
+ mov $202,%eax
+ syscall
+ cmp $-11,%rax
+ jne bad
+ mov $138,%esi
+ mov $202,%eax
+ syscall
+ test %rax,%rax
+ jne bad
  mov $63,%eax
  syscall
  test %rax,%rax
