@@ -1,15 +1,20 @@
 # Native Redis health check
 
-In an earlier reduced-image test on the R640, Redis 5.0.14 logged `Ready to accept connections`. The resource
-manager launched the image's `redis-cli ping` in another process VM in the
-same container. The client printed `PONG` and exited with status 0. Both
-binaries used the kernel guest's loopback path. Redis used four available
-thread slots and the client had a separate socket RPC endpoint.
+On December 19, 2026, the full published Linux/amd64 Redis image passed
+the native exec check in nested QEMU/KVM on an R640. In a private network
+with a second container, the observed sequence was
 
-The following recipe uses the full published Linux/amd64 image. Its entrypoint
-script is part of the launch. The deployment disables persistence and requests
-a separate health check. Packaging has been verified. The earlier hardware
-result does not validate this launch.
+1. The image's `/bin/sh` ran `/usr/local/bin/docker-entrypoint.sh` and
+   replaced itself with `redis-server --save '' --appendonly no`.
+2. Redis logged `Ready to accept connections`. The manager started the
+   image's `redis-cli ping` as a separate process in the same container.
+3. The client printed `PONG`, exited 0 and the manager reported health
+   status 0. The second container then began its startup script.
+
+The boot used diagnostic markers for stdout and process exits. Packaging
+still resolves the initial script interpreter before boot. The shell's
+subsequent `execve` runs inside the toy OS. The check below uses the same
+server command and health check with loopback alone.
 
 ```bash
 stage=$(mktemp -d)
