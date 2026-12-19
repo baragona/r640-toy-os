@@ -6,7 +6,7 @@ use super::{
     QUEUE_BASES, QUEUE_MASKS, RAM, CPU_RUN_QUEUE, VCPUS, VCPU_SCHEDULES, VM_SCHEDULES, affinity,
     apply_exec_generation, cpu_storage, cpu_tables_and_registers, deliver_fork_signal,
     finish_exec_group, guest_memory, guest_memory_layout, pci_configuration, restart_application,
-    run_partition, cpu_run_queue, serial_progress_log, service_timers, start_application_processors,
+    run_cpu_assignment, cpu_run_queue, serial_progress_log, service_timers, start_application_processors,
     thread_group, tsc_ticks, vm_index, vmcs_fields, vmx,
 };
 
@@ -205,14 +205,14 @@ fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<
             if !cpu.alive {
                 return Some(false);
             }
-            let partition = id - QUEUE_BASES[vm_index(id)];
-            if deliver_fork_signal(cpu, id, partition)? {
+            let cpu_assignment = id - QUEUE_BASES[vm_index(id)];
+            if deliver_fork_signal(cpu, id, cpu_assignment)? {
                 return Some(true);
             }
             let migrates = affinity(id).count_ones() > 1;
             cpu.set_quantum(VM_SCHEDULES[vm_index(id)].quantum.load(Ordering::Acquire));
-            let result = run_partition(hw, cpu, id, partition, device, previous, core, &mut ept_seen);
-            apply_exec_generation(hw, cpu, id, result, partition)?;
+            let result = run_cpu_assignment(hw, cpu, id, cpu_assignment, device, previous, core, &mut ept_seen);
+            apply_exec_generation(hw, cpu, id, result, cpu_assignment)?;
             finish_exec_group(hw, cpu, id, result)?;
             restart_application(hw, cpu, id, result)?;
             if migrates {

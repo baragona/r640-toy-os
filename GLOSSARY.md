@@ -45,7 +45,7 @@ the old one.
 | resource_manager | Allocator of budgets and grants, run on request | | |
 | control_plane | Docker-compatible management API | | |
 | cpu_run_queue | Runnable vCPUs on one core | =run_queue =runqueue | |
-| partition | vCPUs a core may run | | cpu_assignment |
+| cpu_assignment | Subset of a thread group a vCPU may run | =run_partition =partition_threads | |
 | region | Contiguous range of guest pages covered by one grant | | |
 | memory_bank | Pages or page tables reserved for one owner | =bank =bankreservation =bank_base =bank_fork_vms | page_pool |
 | image | OCI image, used byte for byte as an immutable input | | |

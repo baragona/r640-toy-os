@@ -307,7 +307,7 @@ fn fork_vm_generation(index: usize) -> Option<u32> {
     )
 }
 
-// Close both partitions before releasing the translation stop or reporting the
+// Close both CPU assignments before releasing the translation stop or reporting the
 // PID to its parent. An older exit waiting for that stop must be discarded.
 fn stop_fork_vm_vcpus(fork_vm: usize) {
     let base = QUEUE_BASES[ORIGINAL_VMS + fork_vm];
@@ -517,16 +517,16 @@ static POOLED_PTHREADS: [MonitorLock<vmx::VirtualCpu>; POOL_SIZE] =
     [const { MonitorLock::new(vmx::VirtualCpu::new()) }; POOL_SIZE];
 fn publish_fork_vm_helpers(vm: usize, group: &thread_group::ThreadGroup) {
     if guest_memory_layout::FORK_VM_VCPU_COUNT == 2 {
-        let partition = QUEUE_BASES[vm] + 1;
-        let ready = cpu_run_queue::partition_threads(
+        let helper_vcpu = QUEUE_BASES[vm] + 1;
+        let ready = cpu_run_queue::assigned_threads(
             group.live_mask(),
             guest_memory_layout::MAX_THREAD_CONTEXTS,
             1,
             2,
         ) != 0;
-        VCPU_SCHEDULES[partition].admission.set_context_ready(ready);
+        VCPU_SCHEDULES[helper_vcpu].admission.set_context_ready(ready);
         if ready {
-            BELLS.ring(partition);
+            BELLS.ring(helper_vcpu);
         }
     }
 }
@@ -559,14 +559,14 @@ const DEDICATED_PEER_HELPERS: usize = if guest_memory_layout::LAUNCH.has_fork_po
 };
 static PEER_PTHREADS: [MonitorLock<vmx::VirtualCpu>; DEDICATED_PEER_HELPERS] =
     [const { MonitorLock::new(vmx::VirtualCpu::new()) }; DEDICATED_PEER_HELPERS];
-fn deliver_fork_signal(cpu: &mut vmx::VirtualCpu, id: usize, partition: usize) -> Option<bool> {
+fn deliver_fork_signal(cpu: &mut vmx::VirtualCpu, id: usize, cpu_assignment: usize) -> Option<bool> {
     if let Some(index) = COMPONENTS[vm_index(id)].fork_vm_index() {
         let request = FORK_VMS[index].signal.load(Ordering::Acquire);
         'signal: {
             if request == 0 {
                 break 'signal;
             }
-            if partition != 0 {
+            if cpu_assignment != 0 {
                 if request & SIGNAL_REQUEST != 0 {
                     break 'signal;
                 }
@@ -638,7 +638,7 @@ fn deliver_fork_signal(cpu: &mut vmx::VirtualCpu, id: usize, partition: usize) -
     Some(false)
 }
 
-fn run_partition(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, partition: usize, device: Option<&mut I350Device>, previous: &mut Option<usize>, core: usize, ept_seen: &mut [guest_memory::EptGeneration]) -> Option<()> {
+fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, cpu_assignment: usize, device: Option<&mut I350Device>, previous: &mut Option<usize>, core: usize, ept_seen: &mut [guest_memory::EptGeneration]) -> Option<()> {
     let helpers = if let Some(grant) = COMPONENTS[vm_index(id)].image_grant() {
         Some((thread_group(vm_index(id)), grant.threads))
     } else if COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessGrants::EXEC_GROUP)
@@ -660,12 +660,12 @@ fn run_partition(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, pa
     };
     let helper = helpers.and_then(|(threads, limit)| {
         threads.wait(|group| {
-            let partitions = if COMPONENTS[vm_index(id)].fork_vm_index().is_some() {
+            let cpu_assignments = if COMPONENTS[vm_index(id)].fork_vm_index().is_some() {
                 guest_memory_layout::FORK_VM_VCPU_COUNT
             } else {
                 1
             };
-            let live = cpu_run_queue::partition_threads(group.live_mask(), limit, partition, partitions);
+            let live = cpu_run_queue::assigned_threads(group.live_mask(), limit, cpu_assignment, cpu_assignments);
             // The queue claim owns the cursor until yield, even after migration.
             let turn = &VCPU_SCHEDULES[id].cursor;
             let mut cursor = turn.load(Ordering::Relaxed);
@@ -747,14 +747,14 @@ fn run_partition(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, pa
             }
             result
         })
-    } else if partition != 0 && COMPONENTS[vm_index(id)].fork_vm_index().is_some() {
+    } else if cpu_assignment != 0 && COMPONENTS[vm_index(id)].fork_vm_index().is_some() {
         Some(())
     } else {
         step(
             hw,
             cpu,
             id,
-            (partition, None),
+            (cpu_assignment, None),
             device,
             previous,
             core,
@@ -763,17 +763,17 @@ fn run_partition(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, pa
     }
 }
 
-fn apply_exec_generation(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, result: Option<()>, partition: usize) -> Option<()> {
+fn apply_exec_generation(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, result: Option<()>, cpu_assignment: usize) -> Option<()> {
     if result.is_some() {
         let vm = vm_index(id);
         let pid = match COMPONENTS[vm] {
             ComponentKind::Process(ProcessGrants::APPLICATION | ProcessGrants::EXEC_GROUP)
-                if partition == 0 => VM_SCHEDULES[vm].exec_generation.swap(0, Ordering::AcqRel),
+                if cpu_assignment == 0 => VM_SCHEDULES[vm].exec_generation.swap(0, Ordering::AcqRel),
             ComponentKind::Process(ProcessGrants::FORK_GROUP) => handoff(vm).exec_pid.swap(0, Ordering::AcqRel),
-            ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) if partition == 0 => process_image(grant.layout_index)
+            ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) if cpu_assignment == 0 => process_image(grant.layout_index)
                 .exec_pid
                 .swap(0, Ordering::AcqRel),
-            ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) if partition == 0 => {
+            ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) if cpu_assignment == 0 => {
                 FORK_VMS[index].exec_pid.swap(0, Ordering::AcqRel)
             }
             _ => 0,

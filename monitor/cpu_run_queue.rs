@@ -90,14 +90,14 @@ pub fn eligible<const N: usize>(
     candidates
 }
 
-/// A slot stays on one partition across exits. Limit the live set before
+/// A thread keeps its CPU assignment across exits. Limit the live set before
 /// scheduling so a borrowed helper outside this process cannot be selected.
-pub fn partition_threads(live: usize, limit: usize, partition: usize, partitions: usize) -> usize {
+pub fn assigned_threads(live: usize, limit: usize, cpu_assignment: usize, cpu_assignments: usize) -> usize {
     let Some(shift) = (usize::BITS as usize).checked_sub(limit) else { return 0 };
     let bounded = live & usize::MAX.checked_shr(shift as u32).unwrap_or(0);
-    match (partition, partitions) {
+    match (cpu_assignment, cpu_assignments) {
         (0, 1) => bounded,
-        (0..=1, 2) => bounded & ((usize::MAX / 3) << partition),
+        (0..=1, 2) => bounded & ((usize::MAX / 3) << cpu_assignment),
         _ => 0,
     }
 }
@@ -177,14 +177,14 @@ mod tests {
     }
 
     #[test]
-    fn blocked_helpers_yield_to_a_ready_sibling_on_the_same_partition() {
-        for partitions in [1, 2] {
-            for partition in 0..partitions {
+    fn blocked_helpers_yield_to_a_ready_sibling_on_the_same_cpu_assignment() {
+        for cpu_assignments in [1, 2] {
+            for cpu_assignment in 0..cpu_assignments {
                 let mut cursor = 0;
-                let live = partition_threads(usize::MAX, 6, partition, partitions);
-                let ready = partition + 2 * partitions;
+                let live = assigned_threads(usize::MAX, 6, cpu_assignment, cpu_assignments);
+                let ready = cpu_assignment + 2 * cpu_assignments;
                 assert_eq!(next_runnable(live, &mut cursor, |thread_index| {
-                    assert_eq!(thread_index % partitions, partition);
+                    assert_eq!(thread_index % cpu_assignments, cpu_assignment);
                     assert!(thread_index < 6);
                     thread_index != ready
                 }), Some(ready));
@@ -192,11 +192,11 @@ mod tests {
             }
         }
         let width = usize::BITS as usize;
-        assert_eq!(partition_threads(usize::MAX, width, 0, 1), usize::MAX);
+        assert_eq!(assigned_threads(usize::MAX, width, 0, 1), usize::MAX);
         for limit in [0, width + 1] {
-            assert_eq!(partition_threads(usize::MAX, limit, 0, 1), 0);
+            assert_eq!(assigned_threads(usize::MAX, limit, 0, 1), 0);
         }
-        assert_eq!(partition_threads(usize::MAX, width, 1, 1), 0);
+        assert_eq!(assigned_threads(usize::MAX, width, 1, 1), 0);
     }
 
     #[test]
@@ -246,15 +246,15 @@ mod tests {
     }
 
     #[test]
-    fn twenty_threads_rotate_on_two_disjoint_partitions() {
+    fn twenty_threads_rotate_on_two_disjoint_cpu_assignments() {
         let live = (1 << 20) - 1;
-        for partition in 0..2 {
+        for cpu_assignment in 0..2 {
             for turn in 0..20 {
-                assert_eq!(thread_for_turn(partition_threads(live, 20, partition, 2), turn), Some(2 * (turn % 10) + partition));
+                assert_eq!(thread_for_turn(assigned_threads(live, 20, cpu_assignment, 2), turn), Some(2 * (turn % 10) + cpu_assignment));
             }
         }
-        assert_eq!(thread_for_turn(partition_threads(0b10100, 5, 1, 2), 0), None);
-        assert_eq!(thread_for_turn(partition_threads(0b10100, 5, 0, 2), 1), Some(4));
+        assert_eq!(thread_for_turn(assigned_threads(0b10100, 5, 1, 2), 0), None);
+        assert_eq!(thread_for_turn(assigned_threads(0b10100, 5, 0, 2), 1), Some(4));
     }
 
     #[test]
