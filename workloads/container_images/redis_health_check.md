@@ -1,22 +1,24 @@
 # Native Redis health check
 
-On the R640, Redis 5.0.14 logged `Ready to accept connections`. The resource
+In an earlier reduced-image test on the R640, Redis 5.0.14 logged `Ready to accept connections`. The resource
 manager launched the image's `redis-cli ping` in another process VM in the
 same container. The client printed `PONG` and exited with status 0. Both
 binaries used the kernel guest's loopback path. Redis used four available
 thread slots and the client had a separate socket RPC endpoint.
 
-The [OCI recipe](oci.md) packages the pinned Redis binaries and their
-libraries. The image launches Redis directly and the deployment specifies
-the independent health check. Run from the repository root.
+The following recipe uses the full published Linux/amd64 image. Its entrypoint
+script is part of the launch. The deployment disables persistence and requests
+a separate health check. Packaging has been verified. The earlier hardware
+result does not validate this launch.
 
 ```bash
 stage=$(mktemp -d)
 tools=workloads/container_images
-docker buildx build --platform linux/amd64 --load -t toy-redis:5.0 \
-  -f "$tools/redis.Dockerfile" "$tools"
-skopeo copy docker-daemon:toy-redis:5.0 "oci:$stage/image:latest"
-python3 "$tools/package_oci.py" "$stage/image" "$stage/payload" --tag latest
+skopeo --override-os linux --override-arch amd64 copy \
+  docker://docker.io/library/redis@sha256:fc5ecd863862f89f04334b7cbb57e93c9790478ea8188a49f6e57b0967d38c75 \
+  "oci:$stage/image:5.0"
+python3 "$tools/package_oci.py" "$stage/image" "$stage/payload" --tag 5.0 \
+  --cmd redis-server --save '' --appendonly no
 printf '%s\n' redis-cli ping > "$stage/payload/container-exec.argv"
 docker buildx build --build-context linux-payload="$stage/payload" \
   --build-arg LINUX_MODE=container --build-arg LINUX_EXECUTABLE=image-init \
@@ -31,8 +33,7 @@ diagnostics report the console (`stdout`, padded to 256 bytes) and exit
 records (`process-exits`, padded to 128 bytes). Check for both the client's
 reply and its exit record. Build artifacts contain the selected image files.
 
-This recipe selects the Redis executable directly and tests native exec inside
-one container. The R640 also passed Python SET/GET across one pair of native
+The earlier reduced-image run also passed Python SET/GET across one pair of native
 containers. The paired deployment below runs both copies inside one toy monitor.
 
 For a client image, put one IPv4 address and service name per line in a

@@ -18,11 +18,11 @@ def import_image(source, destination, tag=None, command=None):
     transport = "oci" if source.is_dir() else "oci-archive"
     selected = f"{transport}:{source.resolve()}" + (f":{tag}" if tag else "")
     # Stage one immutable copy. Neither tool starts the image or contacts a daemon.
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory(dir=destination.parent) as work:
         root = Path(work)
         image = f"{root}/image:payload"
         subprocess.run(["skopeo", "--override-os", "linux", "--override-arch", "amd64",
-                        "copy", selected, "oci:" + image], check=True)
+                        "copy", "--preserve-digests", selected, "oci:" + image], check=True)
         raw = json.loads(subprocess.check_output(["skopeo", "inspect", "--config", "oci:" + image]))
         if (raw["os"], raw["architecture"]) != ("linux", "amd64"):
             raise ValueError("expected a linux/amd64 image")
@@ -32,7 +32,13 @@ def import_image(source, destination, tag=None, command=None):
         with tarfile.open(root / "rootfs.tar", "w", dereference=False) as archive:
             archive.add(root / "bundle/rootfs", arcname=".")
         (root / "launch.json").write_text(json.dumps(launch))
-        package(root, destination, None)
+        payload = root / "payload"
+        package(root, payload, None)
+        # Keep original layers and config separate from deployment overrides
+        # and the current EFI loader's flattened compatibility files.
+        (root / "image").rename(payload / "oci")
+        (root / "launch.json").rename(payload / "launch.json")
+        payload.rename(destination)
 
 
 if __name__ == "__main__":

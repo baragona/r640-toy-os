@@ -1,16 +1,20 @@
 # Ubuntu dynamic-linking workloads
 
-The fixture extracts Ubuntu 24.04's amd64 grep and sed, their ELF interpreter
-and their shared objects. The binaries are copied directly from the pinned
-Ubuntu image. Build from the repository root:
+Use the complete pinned Ubuntu image and select a command at deployment.
+All three commands read the distribution's own release information.
 
 ```sh
 stage=$(mktemp -d)
+skopeo --override-os linux --override-arch amd64 copy \
+  docker://docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 \
+  "oci:$stage/image:24.04"
 target=grep
-docker buildx build --platform linux/amd64 --target "$target" --load \
-  -t "toy-ubuntu:$target" -f workloads/ubuntu_binaries/Dockerfile workloads
-skopeo copy "docker-daemon:toy-ubuntu:$target" "oci:$stage/image:latest"
-python3 workloads/container_images/package_oci.py "$stage/image" "$stage/payload" --tag latest
+case "$target" in
+  grep) set -- /usr/bin/grep -oP '(?<=^ID=)ubuntu$' /etc/os-release ;;
+  sed) set -- /usr/bin/sed -n 's/^ID=ubuntu$/Ubuntu/p' /etc/os-release ;;
+  syscall-benchmark) set -- /usr/bin/mawk 'BEGIN { p="/etc/os-release"; for(i=0;i<20000;i++){ if ((getline row <p)!=1 || row !~ /^PRETTY_NAME=/) exit 3; close(p) } print i }' ;;
+esac
+python3 workloads/container_images/package_oci.py "$stage/image" "$stage/payload" --tag 24.04 --cmd "$@"
 docker buildx build --build-context linux-payload="$stage/payload" \
   --build-arg LINUX_EXECUTABLE=image-init --build-arg LINUX_DIAGNOSTIC=1 \
   --target test-image --output "type=local,dest=$stage/efi" .
@@ -20,7 +24,7 @@ Repeat with `target=sed` for sed. See the [OCI prerequisites](../container_image
 Set the usual network build arguments for a physical R640.
 Read the process output and exit status with `diagnostics/guest_status.py HOST`.
 
-The OCI image contains the command, sample file and libraries at their guest paths.
+The deployment changes only Cmd.
 The executable supplies its interpreter path in
 `PT_INTERP`. The monitor maps both ELFs into the process and enters the
 interpreter, passing the main program's headers and entry point and the
@@ -28,6 +32,16 @@ interpreter's base in the Linux auxiliary vector. Ubuntu's loader opens the
 shared objects by pathname, maps their segments, resolves symbols and applies
 relocations inside the guest. Private writable mappings have non-executable
 backing. Executable file mappings are populated from the read-only package.
+
+As with the other diskless demos, the build embeds the selected workload bytes
+in the boot image. The normal build has an empty package and uses no Ubuntu
+loader or libraries.
+
+Save the status report and run
+`python3 workloads/ubuntu_binaries/verify_ubuntu_binaries.py grep REPORT`
+(or `sed REPORT`) to check exact stdout, stderr and process exit status.
+
+Executable file mappings are populated from the read-only package.
 
 As with the other diskless demos, the build embeds the selected workload bytes
 in the boot image. The normal build has an empty package and uses no Ubuntu
@@ -53,6 +67,11 @@ the same short file 20,000 times. Check stdout for 20000 and exit status 0.
 `diagnostics/guest_status.py HOST --scheduler --sockets` reports first Linux entry
 to process exit in milliseconds, plus kernel call counts. This excludes PXE
 and firmware boot time.
+
+## Historical results with reduced images
+
+These measurements used the earlier sample file and extracted binaries.
+They do not verify a boot of the complete Ubuntu image.
 
 On DV768M2 with the five-core pool, the original unconditional INVEPT build
 finished in 3,629 and 3,618 ms. Tracking generations in physical-core-local
@@ -95,5 +114,4 @@ These measurements include both ends of the RPC and scheduler time.
 
 ## Files
 
-- [Dockerfile](Dockerfile): extracts Ubuntu grep, sed and mawk with their loader and libraries into scratch images.
 - [verify_ubuntu_binaries.py](verify_ubuntu_binaries.py): check a `diagnostics/guest_status.py` report for an Ubuntu workload.

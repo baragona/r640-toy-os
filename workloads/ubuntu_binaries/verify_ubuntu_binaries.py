@@ -17,7 +17,7 @@ status = int(fields["process exit"])
 if args.workload == "missing-pcre2":
     passed = status == 127 and not stdout and b"libpcre2-8.so.0" in stderr
 else:
-    expected = {"grep": b"R640\n", "sed": b"Hello from the R640 Ubuntu server.\n"}
+    expected = {"grep": b"ubuntu\n", "sed": b"Ubuntu\n"}
     passed = status == 0 and stdout == expected[args.workload] and not stderr
 if not passed:
     raise SystemExit(f"{args.workload}: exit {status}, stdout {stdout!r}, stderr {stderr!r}")

@@ -3,7 +3,12 @@
 OCI is the preferred distribution format for containers and application VMs.
 Keep the application filesystem, Entrypoint, Cmd, Env and WorkingDir in the
 image. Keep network bindings, resource grants and startup order in deployment
-configuration. The generated `files.list` and `image-init` are build artifacts.
+configuration. The package retains the selected manifest, configuration and layers in
+`oci/` with their original digests. The outer index can have a different tag.
+`launch.json` records the effective command before script resolution, including
+any deployment override. The EFI loader still consumes generated `files.list`
+and `image-init` files. Only the retained OCI layers preserve the full metadata,
+link targets and special files.
 The default EFI embeds the HTTP binary directly so it can build without
 an importer. Keep raw binaries for probes that depend on
 special VM roles, injected test material or instrumentation.

@@ -44,7 +44,7 @@ def layout(root, arch="amd64", command="start"):
         {"app/old": b"old", "app/start": b"old"},
         {"app/.wh.old": b"", "app/start": b"#!/bin/run -q\n",
          "usr/bin/run": elf, "usr/bin/tool": (tarfile.LNKTYPE, "usr/bin/run"),
-         "bin": (tarfile.SYMTYPE, "usr/bin"), "app/café file": b"data",
+         "bin": (tarfile.SYMTYPE, "usr/bin"), "dangling": (tarfile.SYMTYPE, "missing"), "app/café file": b"data",
          "empty": (tarfile.DIRTYPE, "")},
     ]]
     config = blob("config.v1+json", dict(
@@ -77,6 +77,20 @@ class ImageImport(unittest.TestCase):
             self.assertIn("/app/café file", contents)
             self.assertIn("/empty/", contents)
             self.assertEqual(contents.count("include_bytes!"), 3)
+
+    def test_preserves_original_layers_and_launch_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, out = root / "image", root / "out"
+            layout(source)
+            original = {p.name: p.read_bytes() for p in (source / "blobs/sha256").iterdir()}
+            import_image(source, out, "test", ["override"])
+            retained = out / "oci"
+            for folder in (source, retained):
+                blobs = folder / "blobs/sha256"
+                self.assertEqual({p.name: p.read_bytes() for p in blobs.iterdir()}, original)
+            self.assertEqual(json.loads((out / "launch.json").read_text())["argv"],
+                             ["start", "override"])
 
     def test_archive_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
