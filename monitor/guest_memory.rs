@@ -472,15 +472,30 @@ static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
 
 pub type ImageFiles = &'static [(&'static str, &'static [u8])];
-static BOOT_FILES: super::monitor_lock::MonitorLock<ImageFiles> =
-    super::monitor_lock::MonitorLock::new(&[]);
-
-#[cfg(not(test))]
-pub(crate) fn install_boot_files(files: ImageFiles) {
-    BOOT_FILES.wait(|target| *target = files);
+// A process and every fork using its grant share one boot allocation.
+pub(crate) struct BootFilesystem {
+    pub name: &'static str,
+    pub index: &'static [(&'static str, u64)],
+    pub bytes: usize,
+    files: super::monitor_lock::MonitorLock<ImageFiles>,
+}
+impl BootFilesystem {
+    pub const fn new(name: &'static str, index: &'static [(&'static str, u64)], bytes: usize, files: ImageFiles) -> Self {
+        Self { name, index, bytes, files: super::monitor_lock::MonitorLock::new(files) }
+    }
+    pub fn install(&self, files: ImageFiles) {
+        self.files.wait(|target| *target = files);
+    }
 }
 
-static APPLICATION_FILES: ImageFiles = workload::FILES;
+pub(crate) static APPLICATION_FILESYSTEM: BootFilesystem = BootFilesystem::new(
+    "toy.bin", workload::PACKAGE_META, workload::PAYLOAD_BYTES, workload::FILES,
+);
+
+enum FileSource {
+    Boot(&'static BootFilesystem),
+    Embedded(ImageFiles),
+}
 
 #[derive(Clone, Copy)]
 struct StorageGrant {
@@ -512,7 +527,7 @@ pub struct GuestRam(
     AtomicUsize, // current process break
     AtomicU64, // EPT generation for this VM, including native images
     AtomicUsize, // maximum heap bytes above the loaded image
-    Option<ImageFiles>, // None inherits the boot filesystem, Some binds a separate grant
+    FileSource,
     &'static RpcEndpointTable, // IPC backing granted to this address space
     super::monitor_lock::MonitorLock<Option<StorageGrant>>, // private service filesystem grant
     super::monitor_lock::MonitorLock<SparsePages>,
@@ -526,12 +541,12 @@ pub fn socket_endpoint(endpoint_index: usize) -> Option<super::guest_memory_layo
 }
 impl GuestRam {
     pub const fn new() -> Self {
-        let mut ram = Self::with_image_files(APPLICATION_FILES);
-        ram.8 = None;
-        ram
+        Self::with_filesystem(&APPLICATION_FILESYSTEM, &APPLICATION_ENDPOINTS)
     }
-    pub const fn with_image_files(files: ImageFiles) -> Self {
-        Self::with_rpc_endpoints(files, &APPLICATION_ENDPOINTS)
+    pub(crate) const fn with_filesystem(files: &'static BootFilesystem, endpoints: &'static RpcEndpointTable) -> Self {
+        let mut ram = Self::with_rpc_endpoints(&[], endpoints);
+        ram.8 = FileSource::Boot(files);
+        ram
     }
     pub const fn with_rpc_endpoints(files: ImageFiles, rpc_endpoints: &'static RpcEndpointTable) -> Self {
         Self(
@@ -543,7 +558,7 @@ impl GuestRam {
             AtomicUsize::new(0),
             AtomicU64::new(0),
             AtomicUsize::new(LINUX_END),
-            Some(files),
+            FileSource::Embedded(files),
             rpc_endpoints,
             super::monitor_lock::MonitorLock::new(None),
             super::monitor_lock::MonitorLock::new(SparsePages::EMPTY),
@@ -630,10 +645,10 @@ impl GuestRam {
     }
     pub fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.9 }
     pub fn image_files(&self) -> ImageFiles {
-        self.8.unwrap_or_else(|| {
-            if cfg!(test) || workload::PAYLOAD_BYTES == 0 { APPLICATION_FILES }
-            else { BOOT_FILES.wait(|files| *files) }
-        })
+        match self.8 {
+            FileSource::Boot(source) => source.files.wait(|files| *files),
+            FileSource::Embedded(files) => files,
+        }
     }
     pub fn same_container_resources(&self, other: &Self) -> bool {
         core::ptr::eq(self.rpc_endpoints(), other.rpc_endpoints()) && core::ptr::eq(self.image_files(), other.image_files())
@@ -658,7 +673,7 @@ impl GuestRam {
     }
     #[cfg(test)]
     pub const fn with_linux_pages(high: &'static LinuxPages) -> Self {
-        Self::with_test_image(high, APPLICATION_FILES)
+        Self::with_test_image(high, workload::FILES)
     }
     #[cfg(test)]
     pub const fn with_test_image(high: &'static LinuxPages, files: ImageFiles) -> Self {
@@ -1755,6 +1770,23 @@ mod private_ethernet_tests {
         assert!(SECOND.1.pair_live());
         assert_eq!(a.peer.writer_closed.load(Relaxed), 0);
     }
+}
+
+#[test]
+fn fork_inherits_only_its_image_grant() {
+    const INDEX: &[(&str, u64)] = &[("/same", 1)];
+    static A: BootFilesystem = BootFilesystem::new("toy.bin", INDEX, 17, &[]);
+    static B: BootFilesystem = BootFilesystem::new("peer.bin", INDEX, 17, &[]);
+    static PARENT: GuestRam = GuestRam::with_filesystem(&A, &APPLICATION_ENDPOINTS);
+    static FORK: GuestRam = GuestRam::with_filesystem(&A, &APPLICATION_ENDPOINTS);
+    static OTHER: GuestRam = GuestRam::with_filesystem(&B, &PEER_ENDPOINTS);
+    A.install(&[("/same", b"a")]);
+    assert!(OTHER.image_files().is_empty());
+    B.install(&[("/same", b"b")]);
+    assert_eq!(FORK.image_files()[0].1, b"a");
+    assert_eq!(OTHER.image_files()[0].1, b"b");
+    assert!(PARENT.same_container_resources(&FORK));
+    assert!(!PARENT.same_container_resources(&OTHER));
 }
 
 #[test]

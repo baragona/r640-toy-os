@@ -16,9 +16,10 @@ OCI blobs and unpacked contents, plus space for the largest individual file.
 The source layout can be mounted read-only. The bare-metal guests compile
 the index and launch data.
 
-For a primary OCI package the build exports both `toy.efi` and `toy.bin`.
-Place the matching `toy.bin` at the root of the EFI boot volume. The monitor
-opens it through the loaded image's device, reads it into reserved RAM,
+The build exports `toy.efi` and one companion per distinct OCI image grant
+(`toy.bin`, `peer.bin`, `second.bin` or `loopback.bin`). Place all emitted
+companions together at the root of the EFI boot volume. Forks inherit their
+parent's filesystem. The monitor opens each companion through the loaded image's device, reads it into reserved RAM,
 and binds the files before leaving boot services. A missing file, wrong
 length or invalid range stops boot. The volume must be trusted. A same-size
 substitution is not authenticated. Network boot without an EFI filesystem

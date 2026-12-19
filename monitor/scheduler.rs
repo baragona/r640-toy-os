@@ -88,8 +88,21 @@ fn vm_index(id: usize) -> usize {
     }
 }
 static THREADS: MonitorLock<thread_group::ThreadGroup> = MonitorLock::new(thread_group::ThreadGroup::new());
+static PEER_FILESYSTEM: guest_memory::BootFilesystem = guest_memory::BootFilesystem::new(
+    "peer.bin", shared_pool_image::PACKAGE_META, shared_pool_image::PAYLOAD_BYTES, shared_pool_image::FILES,
+);
+
+pub(crate) fn boot_filesystems() -> impl Iterator<Item = &'static guest_memory::BootFilesystem> {
+    let primary = &guest_memory::APPLICATION_FILESYSTEM;
+    // A replicated process reuses the primary image without reloading it.
+    [primary, &PEER_FILESYSTEM].into_iter().chain(
+        PROCESS_IMAGES.iter().map(|image| image.files)
+            .filter(move |files| !core::ptr::eq(*files, primary)),
+    )
+}
+
 static SHARED_POOL_IMAGE: ProcessImage = ProcessImage {
-    files: shared_pool_image::FILES,
+    files: &PEER_FILESYSTEM,
     programs: shared_pool_image::EXECUTABLES,
     executable: AtomicUsize::new(usize::MAX),
     exec_pid: AtomicU32::new(0),
@@ -114,7 +127,7 @@ const HELPER_COUNT: usize = match guest_memory_layout::PROCESS_LAYOUTS.last() {
 static PROCESS_HELPERS: [MonitorLock<vmx::VirtualCpu>; HELPER_COUNT] =
     [const { MonitorLock::new(vmx::VirtualCpu::new()) }; HELPER_COUNT];
 struct ProcessImage {
-    files: guest_memory::ImageFiles,
+    files: &'static guest_memory::BootFilesystem,
     programs: &'static [&'static str],
     executable: AtomicUsize,
     exec_pid: AtomicU32,
@@ -125,7 +138,7 @@ struct ProcessImage {
 impl ProcessImage {
     const fn new(
         index: usize,
-        files: guest_memory::ImageFiles,
+        files: &'static guest_memory::BootFilesystem,
         programs: &'static [&'static str],
         launch: Option<(&'static [u8], &'static [u8])>,
         service: &'static [u8],
@@ -189,7 +202,7 @@ static FORK_VMS: [ForkVmState; guest_memory_layout::FORK_VM_COUNT] = [const { Fo
 static RAM: [GuestRam; VM_COUNT] = {
     let mut guests = [const { GuestRam::new() }; VM_COUNT];
     if guest_memory_layout::PRIVATE_ETHERNET {
-        guests[2] = GuestRam::with_rpc_endpoints(shared_pool_image::FILES, &guest_memory::PEER_ENDPOINTS);
+        guests[2] = GuestRam::with_filesystem(&PEER_FILESYSTEM, &guest_memory::PEER_ENDPOINTS);
         guests[3] = GuestRam::with_rpc_endpoints(&[], &guest_memory::PEER_ENDPOINTS);
     }
     if guest_memory_layout::LAUNCH.has_fork_pool() {
@@ -198,11 +211,11 @@ static RAM: [GuestRam; VM_COUNT] = {
             let fork_vm = vm - ORIGINAL_VMS;
             guests[vm] = match guest_memory_layout::fork_vm_bank(fork_vm) {
                 None if is_application_fork_vm(fork_vm) => GuestRam::new(),
-                Some(process_index) => GuestRam::with_rpc_endpoints(
+                Some(process_index) => GuestRam::with_filesystem(
                     PROCESS_IMAGES[process_index].files,
                     guest_memory::PROCESS_ENDPOINT_TABLES[process_index],
                 ),
-                None => GuestRam::with_rpc_endpoints(shared_pool_image::FILES, &guest_memory::PEER_ENDPOINTS),
+                None => GuestRam::with_filesystem(&PEER_FILESYSTEM, &guest_memory::PEER_ENDPOINTS),
             };
             vm += 1;
         }
@@ -211,7 +224,7 @@ static RAM: [GuestRam; VM_COUNT] = {
     while index < PROCESS_IMAGES.len() {
         let vm = UPSTREAM_PROCESS + 2 * index;
         let endpoints = guest_memory::PROCESS_ENDPOINT_TABLES[index];
-        guests[vm] = GuestRam::with_rpc_endpoints(PROCESS_IMAGES[index].files, endpoints);
+        guests[vm] = GuestRam::with_filesystem(PROCESS_IMAGES[index].files, endpoints);
         guests[vm + 1] = GuestRam::with_rpc_endpoints(&[], endpoints);
         index += 1;
     }

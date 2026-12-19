@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -85,6 +86,12 @@ class ImageImport(unittest.TestCase):
             self.assertEqual(contents.count("include_bytes!"), 3)
             companion = root / "files.bin"
             self.assertIn(f"PAYLOAD_BYTES: usize = {companion.stat().st_size};", contents)
+            subprocess.run(
+                [sys.executable, "-B", embed, out, root / "peer-files.rs", "image-init"],
+                env=dict(os.environ, IMAGE_LAUNCH_REQUEST=str(root / "peer-launch")), check=True,
+            )
+            self.assertEqual((root / "peer-files.bin").read_bytes(), companion.read_bytes())
+            self.assertTrue((root / "peer-launch").read_bytes())
             write_payload(package_rows(out), root / "expected.bin")
             self.assertEqual(companion.read_bytes(), (root / "expected.bin").read_bytes())
 

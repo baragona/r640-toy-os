@@ -211,14 +211,14 @@ impl FirmwareBoot<'_> {
         Ok((image.image_base as u64, image.image_size, image.device_handle))
     }
     fn load_files(&self, device: Handle) -> Result<(), Status> {
-        use guest_memory::workload::{PACKAGE_META, PAYLOAD_BYTES};
-        if PAYLOAD_BYTES == 0 { return Ok(()); }
-        let bytes = self.reserve_slice(PAYLOAD_BYTES, 0u8)?;
-        boot_volume::read_payload(self.services, device, bytes)?;
-        let storage = self.reserve_slice(PACKAGE_META.len(), ("", &[][..]))?;
-        let files = guest_memory::file_payload::bind_files(PACKAGE_META, bytes, storage)
-            .ok_or(Status::LOAD_ERROR)?;
-        guest_memory::install_boot_files(files);
+        for image in scheduler::boot_filesystems().filter(|image| image.bytes != 0) {
+            let bytes = self.reserve_slice(image.bytes, 0u8)?;
+            boot_volume::read_payload(self.services, device, image.name, bytes)?;
+            let storage = self.reserve_slice(image.index.len(), ("", &[][..]))?;
+            let files = guest_memory::file_payload::bind_files(image.index, bytes, storage)
+                .ok_or(Status::LOAD_ERROR)?;
+            image.install(files);
+        }
         Ok(())
     }
 

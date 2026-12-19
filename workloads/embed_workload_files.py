@@ -193,7 +193,7 @@ def console_data(index):
 # Primary OCI content travels on the boot volume. The host tests still
 # consume the same rows directly, including any deployment hosts overlay.
 payload_bytes = 0
-if not image_request and (root / "oci").is_dir():
+if (root / "oci").is_dir():
     from container_images.file_payload import write_payload
     payload = output.with_suffix(".bin")
     write_payload([(name, pathlib.Path(source)) for name, source in rows], payload)

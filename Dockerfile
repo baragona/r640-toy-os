@@ -158,7 +158,10 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
     cargo clippy --locked --release --target x86_64-unknown-uefi --message-format=short && \
     cargo build --locked --release --target x86_64-unknown-uefi && \
     mkdir /tmp/selected-linux && cp "$LINUX_HTTPD" /tmp/selected-linux/ && \
-    if [ -f /tmp/workload-files.bin ]; then mv /tmp/workload-files.bin /tmp/selected-linux/toy.bin; fi
+    for image in workload peer second loopback; do \
+        name="$image"; if [ "$name" = workload ]; then name=toy; fi; \
+        if [ -f "/tmp/$image-files.bin" ]; then mv "/tmp/$image-files.bin" "/tmp/selected-linux/$name.bin" || exit 1; fi; \
+    done
 
 FROM scratch AS test-image
 COPY --from=build /src/target/x86_64-unknown-uefi/release/toy.efi /

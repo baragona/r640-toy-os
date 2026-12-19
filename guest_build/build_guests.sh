@@ -48,7 +48,10 @@ emit_image() {
 {
     #[allow(dead_code)]
     mod package { include!(concat!(env!("GUEST_DIR"), "/$2-process.rs")); }
-    ProcessImage::new($1, package::FILES, package::EXECUTABLES,
+    static FILESYSTEM: guest_memory::BootFilesystem = guest_memory::BootFilesystem::new(
+        "$2.bin", package::PACKAGE_META, package::PAYLOAD_BYTES, package::FILES,
+    );
+    ProcessImage::new($1, &FILESYSTEM, package::EXECUTABLES,
         Some((package::LAUNCH_PACKET, package::EXECUTABLE_PATH)),
         include_bytes!(concat!(env!("GUEST_DIR"), "/$2-service.elf")))
 },
@@ -94,7 +97,7 @@ fi
     if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
         emit_image 1 loopback
     elif [ "${PRIVATE_PAIR_COPY:-0}" = 1 ]; then
-        echo 'ProcessImage::new(1, guest_memory::workload::FILES, &[], None, IMAGES[1]),'
+        echo 'ProcessImage::new(1, &guest_memory::APPLICATION_FILESYSTEM, &[], None, IMAGES[1]),'
     fi
     echo ']'
 } > "$out/process-images.rs"
@@ -259,6 +262,8 @@ if [ "${WORKLOAD_NETWORK:-}" = private ]; then
     cp "$PEER_IMAGE_FILES" "$out/shared-pool.rs"
 else
     cat > "$out/shared-pool.rs" <<'EMPTY_IMAGE'
+pub const PAYLOAD_BYTES: usize = 0;
+pub const PACKAGE_META: &[(&str, u64)] = &[];
 pub const FILES: &[(&str, &[u8])] = &[];
 pub const EXECUTABLES: &[&str] = &[];
 pub const EXECUTABLE_PATH: &[u8] = &[];

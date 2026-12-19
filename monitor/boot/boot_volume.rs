@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Read the primary image from the volume that supplied the EFI executable.
+//! Read image companions from the volume that supplied the EFI executable.
 // SAFETY: File handles are local to a synchronous read before ExitBootServices.
 #![allow(unsafe_code)]
 
@@ -41,8 +41,19 @@ impl OpenFile {
         if handle.is_null() { Err(Status::DEVICE_ERROR) } else { Ok(Self(handle)) }
     }
 
-    fn payload(&self) -> Result<Self, Status> {
-        let path = (*b"\\toy.bin\0").map(u16::from);
+    fn payload(&self, name: &str) -> Result<Self, Status> {
+        // Generated companion names are root-relative FAT 8.3 basenames.
+        let mut path = [0u16; 14];
+        path[0] = u16::from(b'\\');
+        if name.is_empty() || name.len() > path.len() - 2 {
+            return Err(Status::INVALID_PARAMETER);
+        }
+        for (unit, byte) in path[1..].iter_mut().zip(name.bytes()) {
+            if !byte.is_ascii_alphanumeric() && byte != b'.' {
+                return Err(Status::INVALID_PARAMETER);
+            }
+            *unit = u16::from(byte);
+        }
         let mut file = null_mut();
         // SAFETY: self owns an open root directory.
         let open = unsafe { (*self.0).open };
@@ -61,9 +72,9 @@ impl OpenFile {
     }
 }
 
-pub(crate) fn read_payload(services: &BootServices, device: Handle, mut out: &mut [u8]) -> Result<(), Status> {
+pub(crate) fn read_payload(services: &BootServices, device: Handle, name: &str, mut out: &mut [u8]) -> Result<(), Status> {
     let root = OpenFile::root(services, device)?;
-    let mut file = root.payload()?;
+    let mut file = root.payload(name)?;
     while !out.is_empty() {
         let chunk = out.len().min(1024 * 1024);
         let count = file.read(&mut out[..chunk])?;
