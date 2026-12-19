@@ -1826,12 +1826,12 @@ fn check_private_service_grants(service_tables: &[ExtendedPageTable; 2]) {
 
 #[test]
 fn pooled_threads_span_processes_without_growing_local_contexts() {
-    use guest_memory_layout::{ImageGrant, ProcessLayout, THREAD_CONTEXT_LIMIT};
+    use guest_memory_layout::{ImageBudget, ProcessLayout, THREAD_CONTEXT_LIMIT};
     let layout = ProcessLayout {
         endpoint_index: 0, threads: THREAD_CONTEXT_LIMIT + 9, helpers: 0,
         first_fork_vm: 0, fork_vms: 1,
     };
-    let grant = ImageGrant::from_layout(0, &[layout]).unwrap();
+    let grant = ImageBudget::from_layout(0, &[layout]).unwrap();
     assert_eq!(grant.threads, THREAD_CONTEXT_LIMIT);
     let process = guest_memory_layout::ComponentKind::Process(ProcessGrants::from_image(grant));
     assert!(process.accepts_reply(layout.threads - 1, 0, &[]));

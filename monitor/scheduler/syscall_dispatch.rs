@@ -39,7 +39,7 @@ fn handle_process_call(
     if guest_memory_layout::FORK_VM_COUNT != 0
         && (nr == 57 || clone_process || fork_vm_vfork)
         && (guest_memory_layout::LAUNCH.has_fork_pool()
-            && role.image_grant().is_some()
+            && role.image_budget().is_some()
             || role == ComponentKind::Process(ProcessGrants::APPLICATION)
                 && (guest_memory_layout::APPLICATION_CHILDREN != 0
                     || nr == 57

@@ -639,7 +639,7 @@ fn deliver_fork_signal(cpu: &mut vmx::VirtualCpu, id: usize, cpu_assignment: usi
 }
 
 fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, cpu_assignment: usize, device: Option<&mut I350Device>, previous: &mut Option<usize>, core: usize, ept_seen: &mut [guest_memory::EptGeneration]) -> Option<()> {
-    let helpers = if let Some(grant) = COMPONENTS[vm_index(id)].image_grant() {
+    let helpers = if let Some(grant) = COMPONENTS[vm_index(id)].image_budget() {
         Some((thread_group(vm_index(id)), grant.threads))
     } else if COMPONENTS[vm_index(id)] == ComponentKind::Process(ProcessGrants::EXEC_GROUP)
         && guest_memory_layout::EXEC_THREADS > 1
@@ -995,7 +995,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
             .1
     } else if i >= UPSTREAM_PROCESS && role == ComponentKind::Service {
         service_image(i)?
-    } else if role.image_grant().is_some() {
+    } else if role.image_budget().is_some() {
         if argument != guest_memory::launch_packet_limits::MAIN {
             return None;
         }
@@ -1148,7 +1148,7 @@ fn init_vcpu(hw: &vmx::VmxHardware, i: usize, id: usize, pointer: u64, quantum: 
         {
             cpu.regs.gpr[5] = RAM[i].shim_context(0) as u64;
         }
-        cpu.generation = if role.image_grant().is_some()
+        cpu.generation = if role.image_budget().is_some()
             || id == LINUX_ID
             || role.uses_linux_shim()
                 && !matches!(role, ComponentKind::Process(ProcessGrants::FORK_GROUP) | ComponentKind::Process(ProcessGrants { fork_vm: Some(_), .. }))

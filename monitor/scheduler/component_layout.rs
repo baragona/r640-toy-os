@@ -13,7 +13,7 @@ pub(super) const COMPONENTS: [ComponentKind; VM_COUNT] = {
     while i < VM_COUNT {
         components[i] = match i {
             _ if i >= UPSTREAM_PROCESS && (i - UPSTREAM_PROCESS) % 2 == 0 => ComponentKind::Process(ProcessGrants::from_image(
-                guest_memory_layout::ImageGrant::from_layout(process_index(i), &guest_memory_layout::PROCESS_LAYOUTS).unwrap(),
+                guest_memory_layout::ImageBudget::from_layout(process_index(i), &guest_memory_layout::PROCESS_LAYOUTS).unwrap(),
             )),
             _ if i >= UPSTREAM_PROCESS => ComponentKind::Service,
             _ if i < ORIGINAL_VMS => BASE_COMPONENTS[i].component(),

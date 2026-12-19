@@ -1773,7 +1773,7 @@ mod private_ethernet_tests {
 }
 
 #[test]
-fn fork_inherits_only_its_image_grant() {
+fn fork_inherits_only_its_image_budget() {
     const INDEX: &[(&str, u64)] = &[("/same", 1)];
     static A: BootFilesystem = BootFilesystem::new("toy.bin", INDEX, 17, &[]);
     static B: BootFilesystem = BootFilesystem::new("peer.bin", INDEX, 17, &[]);
@@ -1877,7 +1877,7 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
         assert_eq!(call.bits() & 7, READ);
     }
     let layouts = crate::guest_memory_layout::process_layout::<1>(0, &[(1, 0)]);
-    let grant = crate::guest_memory_layout::ImageGrant::from_layout(0, &layouts).unwrap();
+    let grant = crate::guest_memory_layout::ImageBudget::from_layout(0, &layouts).unwrap();
     for component in [ComponentKind::ResourceManager, ComponentKind::Process(ProcessGrants::RESPONSE), ComponentKind::Process(ProcessGrants::AUXILIARY_RESPONSE), ComponentKind::NicDriver, ComponentKind::Process(ProcessGrants::APPLICATION), ComponentKind::Process(ProcessGrants::SHARED_POOL), ComponentKind::Process(ProcessGrants::from_image(grant)), ComponentKind::Process(ProcessGrants::for_fork_vm(0)), ComponentKind::Process(ProcessGrants::FORK_GROUP),
         ComponentKind::Process(ProcessGrants::EXEC_GROUP), ComponentKind::Process(ProcessGrants::single(crate::guest_memory_layout::AUXILIARY_ENDPOINT)), ComponentKind::Process(ProcessGrants::RESERVED_EXEC), ComponentKind::Process(ProcessGrants::stream_writer())] {
         for direction in [RpcDirection::SocketCall, RpcDirection::SocketReturn] {

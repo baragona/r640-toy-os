@@ -72,7 +72,7 @@ const _: () = assert!(LAUNCH.loopback_fork_vms == 0 || LOOPBACK_SERVICE);
 const SERVICE_FORK_VMS: usize = PEER_CHILDREN + UPSTREAM_CHILDREN + COMPANION_CHILDREN;
 // Helpers lease independent endpoints when fork VMs share the pool.
 // Resolve this once alongside the other image budgets.
-const POOLED_IMAGE: ImageGrant = ImageGrant {
+const POOLED_IMAGE: ImageBudget = ImageBudget {
     layout_index: None,
     threads: PEER_THREAD_CAPACITY,
     can_exec: LAUNCH.container,
@@ -529,14 +529,14 @@ pub const BASE_COMPONENTS: [BaseVm; 5] = [
 /// Resources assigned to an image. Pooled helpers have separate reply
 /// grants, so the image's thread and reply counts can differ.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ImageGrant {
+pub struct ImageBudget {
     pub layout_index: Option<usize>,
     pub threads: usize,
     pub can_exec: bool,
     replies: usize,
 }
 
-impl ImageGrant {
+impl ImageBudget {
     pub const fn from_layout(index: usize, layouts: &[ProcessLayout]) -> Option<Self> {
         if index >= layouts.len() { return None; }
         let layout = &layouts[index];
@@ -553,7 +553,7 @@ impl ImageGrant {
 /// are independent of the lifecycle tracked by the scheduler.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ProcessGrants {
-    pub image: Option<ImageGrant>,
+    pub image: Option<ImageBudget>,
     pub fork_vm: Option<usize>,
     replies: ReplyGrant,
     pub contexts: usize,
@@ -598,7 +598,7 @@ impl ComponentKind {
         }
     }
 
-    pub const fn image_grant(self) -> Option<ImageGrant> {
+    pub const fn image_budget(self) -> Option<ImageBudget> {
         match self {
             Self::Process(grants) => grants.image,
             _ => None,
@@ -684,7 +684,7 @@ impl ProcessGrants {
         }
     }
 
-    pub const fn from_image(image: ImageGrant) -> Self {
+    pub const fn from_image(image: ImageBudget) -> Self {
         Self {
             image: Some(image),
             replies: ReplyGrant::LeaderRange(image.replies),
@@ -756,7 +756,7 @@ fn thread_groups_route_exactly_the_configured_replies() {
 fn replies_are_bounded_by_the_granted_image() {
     let layouts = process_layout::<2>(0, &[(1, 0), (2, 0)]);
     let accepts = |image, endpoint, vcpu| {
-        ImageGrant::from_layout(image, &layouts).is_some_and(|grant|
+        ImageBudget::from_layout(image, &layouts).is_some_and(|grant|
             ProcessGrants::from_image(grant).accepts_reply(endpoint, vcpu, &[]))
     };
     assert!(accepts(0, 0, 0));
