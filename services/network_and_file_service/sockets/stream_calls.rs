@@ -23,7 +23,7 @@ impl SocketService<'_> {
                 let s = &mut self.streams[index];
                 if s.tcp.closing() {
                     0
-                } else if s.client != s.tcp.stream_id() {
+                } else if s.client != s.tcp.connection_token() {
                     -107
                 } else {
                     effects.frame = s.tcp.stream_close(out);
@@ -51,7 +51,7 @@ impl SocketService<'_> {
                 0
             }
             READ | WRITE if outbound && self.streams[index].tcp.connecting() => -11,
-            READ | WRITE if self.streams[index].client != self.streams[index].tcp.stream_id() => {
+            READ | WRITE if self.streams[index].client != self.streams[index].tcp.connection_token() => {
                 -104
             }
             READ if c == 0 => 0,

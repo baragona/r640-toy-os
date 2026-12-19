@@ -957,13 +957,13 @@ fn private_loopback_listeners(service: &mut sockets::SocketService) -> Vec<u64> 
             assert_eq!(last.write(b"3"), Ok(1));
             assert_eq!(request(service, 0, [READ, third, 0, 1], &[]), (1, vec![b'3']));
             let mut extra = Vec::new();
-            for connection_index in shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex::all().into_iter().skip(3) {
-                let remote = remote_stream(1, connection_index.index());
+            for stream_id in shared_memory_mappings::guest_memory_layout::local_stream::StreamId::all().into_iter().skip(3) {
+                let remote = remote_stream(1, stream_id.index());
                 remote.set_listening(true);
                 let socket = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
                 assert_eq!(request(service, 0, [CONNECT, socket, 0, 16], &any).0, 0);
                 assert!(remote.accept());
-                let tag = connection_index.index() as u8;
+                let tag = stream_id.index() as u8;
                 assert_eq!(remote.write(&[tag]), Ok(1));
                 extra.push((socket, remote, tag));
             }
@@ -1034,7 +1034,7 @@ fn loopback_with_upstreams(service: &mut sockets::SocketService, listener: u64) 
         (0, ethernet_ipv4_udp::STREAM_PEER.unwrap(), sockets::STREAM_PEER_PORT),
         (1, ethernet_ipv4_udp::UPSTREAM_STREAM_PEER.unwrap(), sockets::UPSTREAM_STREAM_PORT),
     ] {
-        for index in 1..guest_memory_layout::local_stream::ConnectionIndex::COUNT {
+        for index in 1..guest_memory_layout::local_stream::StreamId::COUNT {
             let peer = remote_stream(grant, index);
             let fd = dial(&peer, ip, port);
             let tag = [grant as u8, index as u8];
@@ -1042,7 +1042,7 @@ fn loopback_with_upstreams(service: &mut sockets::SocketService, listener: u64) 
             extra.push((fd, peer, tag));
         }
     }
-    for index in 2..guest_memory_layout::local_stream::ConnectionIndex::COUNT {
+    for index in 2..guest_memory_layout::local_stream::StreamId::COUNT {
         let peer = remote_stream(2, index);
         peer.connect().unwrap();
         let accepted = request(service, 0, [ACCEPT, listener, 1, 0], &[]).0;
@@ -1117,18 +1117,18 @@ fn refill_between_sweeps(service: &mut sockets::SocketService, fd: u64, peer: &g
 // Exercise a full set of connections, then replace the first while replies
 // remain queued on every other connection. Each reply identifies its own connection.
 fn recycle_busy_client(service: &mut sockets::SocketService, first: u64, address: &[u8]) {
-    use guest_memory_layout::local_stream::ConnectionIndex;
+    use guest_memory_layout::local_stream::StreamId;
     use service_request_encoding::*;
 
     let mut pending = Vec::new();
-    for connection_index in ConnectionIndex::all().into_iter().skip(1) {
+    for stream_id in StreamId::all().into_iter().skip(1) {
         let fd = request(service, 0, [SOCKET, 2, 1, 6], &[]).0;
         let socket = u64::try_from(fd).unwrap();
-        let remote = remote_stream(0, connection_index.index());
+        let remote = remote_stream(0, stream_id.index());
         remote.set_listening(true);
         assert_eq!(request(service, 0, [CONNECT, socket, 0, 16], address).0, 0);
         assert!(remote.accept());
-        let byte = connection_index.index() as u8;
+        let byte = stream_id.index() as u8;
         assert_eq!(remote.write(&[byte]), Ok(1));
         pending.push((socket, remote, byte));
     }
@@ -1234,9 +1234,9 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
         // A connected client has no accept queue. It can allocate one
         // independent socket for each remaining connection before dialing them.
         let mut pending = Vec::new();
-        for connection_index in guest_memory_layout::local_stream::ConnectionIndex::all().into_iter().skip(1) {
+        for stream_id in guest_memory_layout::local_stream::StreamId::all().into_iter().skip(1) {
             let socket = request(service, 0, [SOCKET, 2, 1, 6], &[]).0;
-            assert!(socket >= 0, "connection_index {} returned {socket}", connection_index.index());
+            assert!(socket >= 0, "stream_id {} returned {socket}", stream_id.index());
             assert_ne!(socket as u64, fd);
             assert!(!pending.contains(&(socket as u64)));
             pending.push(socket as u64);
@@ -1297,15 +1297,15 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
     // create process-local listeners. Subsequent traffic still uses the peer.
     if guest_memory_layout::LAUNCH.container && !ethernet_ipv4_udp::REACHABILITY.outbound_only() {
         // A client without a listener can dial every granted connection at once.
-        use shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex;
+        use shared_memory_mappings::guest_memory_layout::local_stream::StreamId;
         let mut live = Vec::new();
-        for connection_index in ConnectionIndex::all().into_iter().skip(1) {
-            let remote = remote_stream(0, connection_index.index());
+        for stream_id in StreamId::all().into_iter().skip(1) {
+            let remote = remote_stream(0, stream_id.index());
             remote.set_listening(true);
             let socket = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
             assert_eq!(request(service, 0, [CONNECT, socket, 0, 16], &address).0, 0);
             assert!(remote.accept());
-            let tag = connection_index.index() as u8;
+            let tag = stream_id.index() as u8;
             assert_eq!(remote.write(&[tag]), Ok(1));
             live.push((socket, remote, tag));
         }
@@ -1314,15 +1314,15 @@ fn granted_byte_stream(service: &mut sockets::SocketService, ip: [u8; 4]) {
             let mut target = address;
             target[4..8].copy_from_slice(&ip);
             target[2..4].copy_from_slice(&sockets::UPSTREAM_STREAM_PORT.to_be_bytes());
-            for connection_index in ConnectionIndex::all() {
-                let remote = remote_stream(1, connection_index.index());
+            for stream_id in StreamId::all() {
+                let remote = remote_stream(1, stream_id.index());
                 remote.set_listening(true);
                 let socket = u64::try_from(request(service, 0, [SOCKET, 2, 1, 6], &[]).0).unwrap();
                 assert_ne!(socket, fd);
                 assert!(live.iter().all(|(open, _, _)| *open != socket));
                 assert_eq!(request(service, 0, [CONNECT, socket, 0, 16], &target).0, 0);
                 assert!(remote.accept());
-                let tag = (ConnectionIndex::COUNT + connection_index.index()) as u8;
+                let tag = (StreamId::COUNT + stream_id.index()) as u8;
                 assert_eq!(remote.write(&[tag]), Ok(1));
                 live.push((socket, remote, tag));
             }
@@ -1509,7 +1509,7 @@ fn seed_stream(service: &mut sockets::SocketService, mac: &[u8; 6]) {
     let fd = request(service, 0, [service_request_encoding::SOCKET, 2, 0x801, 6], &[]).0 as u64;
     if LAUNCH.auxiliary.has_stream_writer() {
         // The shell descriptor follows the connection slots starting at fd 4.
-        let streams = shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex::COUNT
+        let streams = shared_memory_mappings::guest_memory_layout::local_stream::StreamId::COUNT
             + if shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE { 2 } else { 0 };
         assert_eq!(fd, 4 + streams as u64);
         let mut target = [2, 0, 0, 0, 127, 0, 0, 1];
@@ -1879,7 +1879,7 @@ fn preferred_socket_numbers(service: &mut sockets::SocketService<'_>) {
     if !LAUNCH.auxiliary.has_stream_writer() { console_epoll(service); }
     stalled_reader_does_not_stop_other_callers(service);
     if event_loop_descriptors::PRIVATE_INET && ethernet_ipv4_udp::REACHABILITY.connect.is_some() && ethernet_ipv4_udp::REACHABILITY.listen == Some(ethernet_ipv4_udp::ADDRESS)
-        && shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex::COUNT >= 3 {
+        && shared_memory_mappings::guest_memory_layout::local_stream::StreamId::COUNT >= 3 {
         use service_request_encoding::*;
         // A published listener and an outbound socket can coexist with a
         // private listener even when there is only one upstream grant.
@@ -2767,10 +2767,10 @@ fn temporary_link_lifecycle(service: &mut sockets::SocketService) {
     assert_eq!(call([UNLINKAT, cwd, 0, 0], link).0, 0);
 }
 
-fn remote_stream(grant: usize, connection_index: usize) -> shared_memory_mappings::guest_memory_layout::local_stream::LocalStream<'static> {
+fn remote_stream(grant: usize, stream_id: usize) -> shared_memory_mappings::guest_memory_layout::local_stream::LocalStream<'static> {
     let [local, remote] = &shared_memory_mappings::STREAMS[grant];
-    use shared_memory_mappings::guest_memory_layout::local_stream::{ConnectionIndex, LocalStream};
-    LocalStream::on(remote, local, ConnectionIndex::all()[connection_index])
+    use shared_memory_mappings::guest_memory_layout::local_stream::{StreamId, LocalStream};
+    LocalStream::on(remote, local, StreamId::all()[stream_id])
 }
 
 fn epoll_registration_wakes_parked_waiter(service: &mut sockets::SocketService<'_>) {

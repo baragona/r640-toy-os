@@ -57,7 +57,7 @@ the old one.
 | doorbell | Wakeup hint. Readiness always comes from shared state | | |
 | rpc_endpoint | One side of a request and reply exchange, with one request outstanding per direction | mailbox mailboxes | |
 | stream | Duplex byte connection over two rings | | |
-| connection_index | Identifies one of several parallel streams between two peers | | stream_id |
+| stream_id | Identifies one of several parallel streams between two peers | =connection_index =connectionindex | |
 | message | Framed unit on a ring. Prefer request, reply or frame where one applies | | |
 | index | Position in a named collection. Name the collection or the entry | slot* | |
 

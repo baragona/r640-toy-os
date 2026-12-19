@@ -9,7 +9,7 @@ use crate::shared_memory_mappings::guest_memory_layout::stream_read_ahead;
 use process_descriptor_tables::{DescriptorBacking, DescriptorTable, StandardDescriptor};
 use super::{shared_memory_mappings::SharedMappings, tcp::TcpServer};
 use crate::open_descriptions::{DescriptorFork, DescriptorEntry};
-use crate::shared_memory_mappings::guest_memory_layout::local_stream::{ConnectionIndex, StreamProgress};
+use crate::shared_memory_mappings::guest_memory_layout::local_stream::{StreamId, StreamProgress};
 use crate::shared_memory_mappings::guest_memory_layout::{self, ReceiveResult, PROCESS_TABLES, SOCKET_ENDPOINTS, BASE_THREAD_CAPACITY};
 use service_request_encoding::*;
 use core::sync::atomic::Ordering::Relaxed;
@@ -188,7 +188,7 @@ pub struct SocketService<'a> {
     listener_nonblocking: bool,
     bound_address: [u8; 4],
     streams: [SocketStream; STREAM_COUNT],
-    native_progress: [[Option<StreamProgress>; ConnectionIndex::COUNT]; 3],
+    native_progress: [[Option<StreamProgress>; StreamId::COUNT]; 3],
     dial_completion_pending: bool,
     endpoint_index: usize,
     poll_progress: bool,
@@ -230,8 +230,8 @@ impl StreamGrant {
         self == INBOUND && REACHABILITY.listen.is_some()
     }
 
-    fn connections(self) -> [StreamConnection; ConnectionIndex::COUNT] {
-        ConnectionIndex::all().map(|connection_index| StreamConnection { grant: self, connection_index })
+    fn connections(self) -> [StreamConnection; StreamId::COUNT] {
+        StreamId::all().map(|stream_id| StreamConnection { grant: self, stream_id })
     }
 
     fn set_listening(self, listening: bool) {
@@ -240,14 +240,14 @@ impl StreamGrant {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct StreamConnection { grant: StreamGrant, connection_index: ConnectionIndex }
+struct StreamConnection { grant: StreamGrant, stream_id: StreamId }
 
 impl StreamConnection {
     fn stream(self) -> crate::shared_memory_mappings::guest_memory_layout::local_stream::LocalStream<'static> {
         use crate::shared_memory_mappings::{guest_memory_layout::local_stream::LocalStream, REGIONS, STREAMS};
         let grant = self.grant as usize;
         let [own, peer] = &STREAMS[grant];
-        LocalStream::on(own, peer, self.connection_index).with_control(&REGIONS[grant])
+        LocalStream::on(own, peer, self.stream_id).with_control(&REGIONS[grant])
     }
 
     fn address(self, outbound: bool, peer: bool) -> Option<[u8; SOCKADDR_BYTES]> {
@@ -263,7 +263,7 @@ impl StreamConnection {
         let port = match (outbound, peer) {
             (true, true) => port,
             (false, false) => LISTEN_PORT,
-            _ => 49152 + self.connection_index.index() as u16,
+            _ => 49152 + self.stream_id.index() as u16,
         };
         address[..2].copy_from_slice(&2u16.to_ne_bytes());
         address[2..4].copy_from_slice(&port.to_be_bytes());
@@ -311,7 +311,7 @@ impl SocketStream {
     // the same open description only after the final owner disappears.
     fn release(&mut self, out: &mut [u8], outbound: bool) -> Option<usize> {
         let tcp = matches!(self.native, LocalConnectionState::Inactive)
-            && (self.client == self.tcp.stream_id() || outbound && self.tcp.stream_id().is_some());
+            && (self.client == self.tcp.connection_token() || outbound && self.tcp.connection_token().is_some());
         self.incoming.clear();
         self.native.release();
         self.outgoing = false;
@@ -447,7 +447,7 @@ impl<'a> SocketService<'a> {
             },
             listener_nonblocking: false,
             bound_address: [0; 4],
-            native_progress: [[None; ConnectionIndex::COUNT]; 3],
+            native_progress: [[None; StreamId::COUNT]; 3],
             dial_completion_pending: false,
             streams: core::array::from_fn(SocketStream::vacant),
             endpoint_index: 0,
@@ -507,7 +507,7 @@ impl<'a> SocketService<'a> {
                 if d.listener.is_some() && byte < 64 { request[byte] |= 1 << (i % 8); }
             }
             request[35] = (self.listener == ListenerState::Listening) as u8;
-            request[36] = self.streams[..DIAL_STREAM_INDEX].iter().filter(|s| s.client.is_none() && s.tcp.stream_id().is_some()).count() as u8;
+            request[36] = self.streams[..DIAL_STREAM_INDEX].iter().filter(|s| s.client.is_none() && s.tcp.connection_token().is_some()).count() as u8;
             if let Some(PendingMessage::Call(header, _)) = wait {
                 request[..HEADER].copy_from_slice(header);
                 if word(header, 0) == Some(EPOLL_PWAIT) {
@@ -552,7 +552,7 @@ impl<'a> SocketService<'a> {
             })?;
         let result = self.streams[i].tcp.receive(frame, mac, out);
         if LAUNCH.auxiliary.has_stream_writer() && i == 0 && self.streams[i].client.is_none() {
-            self.streams[i].client = self.streams[i].tcp.stream_id();
+            self.streams[i].client = self.streams[i].tcp.connection_token();
         }
         self.notified.fill(true);
         result
@@ -567,7 +567,7 @@ impl<'a> SocketService<'a> {
         if self.listener != ListenerState::Listening { return None; }
         let find_stream = |tcp: bool| self.streams[..DIAL_STREAM_INDEX].iter().enumerate()
             .position(|(i, s)| s.client.is_none()
-                && (if tcp { s.tcp.stream_id().is_some() } else { s.tcp.reusable() })
+                && (if tcp { s.tcp.connection_token().is_some() } else { s.tcp.reusable() })
                 && self.stream_number_free(i));
         if let Some(i) = find_stream(true) { return Some((i, None)); }
         REACHABILITY.listen?;
@@ -944,7 +944,7 @@ impl<'a> SocketService<'a> {
                 let stream = link.stream();
                 stream.rearm();
                 let current = stream.progress();
-                let previous = &mut self.native_progress[grant as usize][link.connection_index.index()];
+                let previous = &mut self.native_progress[grant as usize][link.stream_id.index()];
                 if *previous != current {
                     *previous = current;
                     self.notified.fill(true);

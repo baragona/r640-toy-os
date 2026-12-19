@@ -59,11 +59,11 @@ impl ReadAhead {
 }
 
 #[test]
-fn concurrent_writers_can_finish_records_on_every_connection_index() {
-    use super::local_stream::{StreamEndpoints as RpcPage, ConnectionIndex};
-    for connection_index in ConnectionIndex::all() {
+fn concurrent_writers_can_finish_records_on_every_stream_id() {
+    use super::local_stream::{StreamEndpoints as RpcPage, StreamId};
+    for stream_id in StreamId::all() {
         let (a, b) = (RpcPage::empty(), RpcPage::empty());
-        let (x, y) = (LocalStream::on(&a,&b,connection_index), LocalStream::on(&b,&a,connection_index));
+        let (x, y) = (LocalStream::on(&a,&b,stream_id), LocalStream::on(&b,&a,stream_id));
         y.set_listening(true);
         x.connect().unwrap();
         assert!(y.accept());
@@ -111,11 +111,11 @@ fn region_close_discards_pending_bytes_before_reuse() {
 
 #[test]
 fn simultaneous_full_rpc_writes_finish_before_either_application_reads() {
-    use super::local_stream::{StreamEndpoints as RpcPage, ConnectionIndex};
-    for connection_index in ConnectionIndex::all() {
+    use super::local_stream::{StreamEndpoints as RpcPage, StreamId};
+    for stream_id in StreamId::all() {
         let (a, b) = (RpcPage::empty(), RpcPage::empty());
-        let x = LocalStream::on(&a, &b, connection_index);
-        let y = LocalStream::on(&b, &a, connection_index);
+        let x = LocalStream::on(&a, &b, stream_id);
+        let y = LocalStream::on(&b, &a, stream_id);
         y.set_listening(true);
         x.connect().unwrap();
         assert!(y.accept());

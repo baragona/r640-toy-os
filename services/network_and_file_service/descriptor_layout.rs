@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 // Device-independent fd ranges and stream capacity for this service instance.
 use crate::shared_memory_mappings::guest_memory_layout::{LAUNCH, PACKAGE_FD, PACKAGE_HANDLE_COUNT};
-use crate::shared_memory_mappings::guest_memory_layout::local_stream::ConnectionIndex;
+use crate::shared_memory_mappings::guest_memory_layout::local_stream::StreamId;
 pub const FILE_FD: u64 = 16;
 pub const BASE: u64 = PACKAGE_FD + PACKAGE_HANDLE_COUNT as u64;
 // Two descriptors per pipe. Socket numbers follow the configured event range.
@@ -14,7 +14,7 @@ pub const FD_LIMIT: u64 = BASE + N as u64;
 use crate::ethernet_ipv4_udp::REACHABILITY;
 pub const PRIVATE_INET: bool = REACHABILITY.listen.is_some()
     || LAUNCH.container && !REACHABILITY.outbound_only();
-const OUTBOUND_STREAMS: usize = 2 * ConnectionIndex::COUNT;
+const OUTBOUND_STREAMS: usize = 2 * StreamId::COUNT;
 pub const FIRST_STREAM: u64 = 4;
 pub const LOW_STREAMS: usize = (FILE_FD - FIRST_STREAM - 2) as usize;
 pub const PROVISIONAL_END: u64 = FD_LIMIT + if PRIVATE_INET {
@@ -41,14 +41,14 @@ pub(crate) const INDEPENDENT_DIALS: bool = SEPARATE_LISTENER
 // A separate listener can accept a full grant while both outbound grants
 // are busy. Other service instances only need their own connections.
 pub(crate) const STREAM_COUNT: usize = if SEPARATE_LISTENER {
-    OUTBOUND_STREAMS + ConnectionIndex::COUNT
+    OUTBOUND_STREAMS + StreamId::COUNT
 } else if crate::shared_memory_mappings::guest_memory_layout::LOOPBACK_SERVICE {
-    ConnectionIndex::COUNT + 2
+    StreamId::COUNT + 2
 } else if INDEPENDENT_DIALS && crate::ethernet_ipv4_udp::UPSTREAM_STREAM_PEER.is_some() {
     OUTBOUND_STREAMS
 } else if INDEPENDENT_DIALS && crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
     // Accept uses all but the reserved outbound slot.
-    ConnectionIndex::COUNT + 1
+    StreamId::COUNT + 1
 } else {
-    ConnectionIndex::COUNT
+    StreamId::COUNT
 };

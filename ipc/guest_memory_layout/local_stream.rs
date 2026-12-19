@@ -44,27 +44,27 @@ impl StreamPage {
 // Only services negotiate reuse. Keep their control words off the
 // individually mappable pages containing data and connection cursors.
 #[repr(C, align(4096))]
-pub struct StreamFlags([AtomicU8; ConnectionIndex::COUNT]);
+pub struct StreamFlags([AtomicU8; StreamId::COUNT]);
 
 #[repr(C)]
 pub struct StreamEndpoints {
-    pub data: [StreamPage; ConnectionIndex::COUNT],
+    pub data: [StreamPage; StreamId::COUNT],
     pub flags: StreamFlags,
 }
 impl StreamEndpoints {
     pub const PAGES: usize = super::STREAM_ENDPOINT_PAGES;
     pub const fn empty() -> Self {
         Self {
-            data: [const { StreamPage::empty() }; ConnectionIndex::COUNT],
-            flags: StreamFlags([const { AtomicU8::new(0) }; ConnectionIndex::COUNT]),
+            data: [const { StreamPage::empty() }; StreamId::COUNT],
+            flags: StreamFlags([const { AtomicU8::new(0) }; StreamId::COUNT]),
         }
     }
 }
 const _: () = assert!(size_of::<StreamEndpoints>() == StreamEndpoints::PAGES * 4096);
 
 #[derive(Clone, Copy, PartialEq)]
-pub struct ConnectionIndex(usize);
-impl ConnectionIndex {
+pub struct StreamId(usize);
+impl StreamId {
     pub const COUNT: usize = 1 + EXTRA_CONNECTIONS;
     pub fn all() -> [Self; Self::COUNT] { core::array::from_fn(Self) }
     pub fn index(self) -> usize { self.0 }
@@ -136,10 +136,10 @@ pub struct LocalStream<'a> {
 impl<'a> LocalStream<'a> {
     #[cfg(test)]
     pub fn new(own: &'a StreamEndpoints, peer: &'a StreamEndpoints) -> Self {
-        Self::on(own, peer, ConnectionIndex(0))
+        Self::on(own, peer, StreamId(0))
     }
-    pub fn on(own: &'a StreamEndpoints, peer: &'a StreamEndpoints, connection_index: ConnectionIndex) -> Self {
-        let i = connection_index.index();
+    pub fn on(own: &'a StreamEndpoints, peer: &'a StreamEndpoints, stream_id: StreamId) -> Self {
+        let i = stream_id.index();
         Self {
             data: StreamData { own: &own.data[i], peer: &peer.data[i], control: None },
             local_state: &own.flags.0[i], remote_state: &peer.flags.0[i],
@@ -340,22 +340,22 @@ mod tests {
     #[test]
     fn every_connection_can_exchange_a_burst_before_either_side_reads() {
         let (a, b) = (StreamEndpoints::empty(), StreamEndpoints::empty());
-        for connection_index in ConnectionIndex::all() {
-            let byte = connection_index.index() as u8 + 1;
-            let client = LocalStream::on(&a, &b, connection_index);
-            let server = LocalStream::on(&b, &a, connection_index);
+        for stream_id in StreamId::all() {
+            let byte = stream_id.index() as u8 + 1;
+            let client = LocalStream::on(&a, &b, stream_id);
+            let server = LocalStream::on(&b, &a, stream_id);
             server.set_listening(true);
             client.connect().unwrap();
             assert!(server.accept());
             assert_eq!(client.write(&[byte; CAPACITY]), Ok(CAPACITY));
             assert_eq!(server.write(&[!byte; CAPACITY]), Ok(CAPACITY));
         }
-        for connection_index in ConnectionIndex::all() {
-            let byte = connection_index.index() as u8 + 1;
+        for stream_id in StreamId::all() {
+            let byte = stream_id.index() as u8 + 1;
             let mut buf = [0; CAPACITY];
-            assert_eq!(LocalStream::on(&b, &a, connection_index).read(&mut buf, false), Ok(CAPACITY));
+            assert_eq!(LocalStream::on(&b, &a, stream_id).read(&mut buf, false), Ok(CAPACITY));
             assert_eq!(buf, [byte; CAPACITY]);
-            assert_eq!(LocalStream::on(&a, &b, connection_index).read(&mut buf, false), Ok(CAPACITY));
+            assert_eq!(LocalStream::on(&a, &b, stream_id).read(&mut buf, false), Ok(CAPACITY));
             assert_eq!(buf, [!byte; CAPACITY]);
         }
     }
@@ -364,7 +364,7 @@ mod tests {
     fn two_connections_share_only_the_service_lifetime() {
         let (a, b) = (StreamEndpoints::empty(), StreamEndpoints::empty());
         let (client, server) = (LocalStream::new(&a, &b), LocalStream::new(&b, &a));
-        let (other, accepted) = (LocalStream::on(&a, &b, ConnectionIndex::all()[1]), LocalStream::on(&b, &a, ConnectionIndex::all()[1]));
+        let (other, accepted) = (LocalStream::on(&a, &b, StreamId::all()[1]), LocalStream::on(&b, &a, StreamId::all()[1]));
         let control = super::super::shared_region::RegionControl::pair();
         let client = client.with_control(&control);
         let other = other.with_control(&control);

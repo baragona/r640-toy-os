@@ -141,7 +141,7 @@ impl SocketService<'_> {
                             LocalConnectionState::Inactive
                         ) {
                             self.streams[DIAL_STREAM_INDEX].readiness()
-                        } else if tcp.stream_id().is_some() {
+                        } else if tcp.connection_token().is_some() {
                             u32::from(tcp.readable()) | (u32::from(tcp.writable() != 0) * 4)
                         } else if tcp.reusable() {
                             8 | 16

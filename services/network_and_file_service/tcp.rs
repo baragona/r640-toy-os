@@ -354,7 +354,7 @@ impl TcpServer {
         addr[4..8].copy_from_slice(&ip);
         addr
     }
-    pub fn stream_id(&self) -> Option<u64> {
+    pub fn connection_token(&self) -> Option<u64> {
         (self.phase == TcpState::Reading).then_some(self.token)
     }
     pub fn closing(&self) -> bool {

@@ -1643,7 +1643,7 @@ mod private_ethernet_tests {
 
     #[test]
     fn separate_server_grants_have_independent_data_and_lifetimes() {
-        use super::super::guest_memory_layout::local_stream::{ConnectionIndex, LocalStream};
+        use super::super::guest_memory_layout::local_stream::{StreamId, LocalStream};
         static FIRST: EthernetPair = EthernetPair::new();
         static SECOND: EthernetPair = EthernetPair::new();
         static CLIENT: RpcEndpointTable = RpcEndpointTable::with_streams(&FIRST, &SECOND);
@@ -1652,13 +1652,13 @@ mod private_ethernet_tests {
         // No endpoint overlaps another connection, direction or upstream.
         let mut pages = std::collections::BTreeSet::new();
         for (grant, server) in [&A, &B].into_iter().enumerate() {
-            for connection_index in ConnectionIndex::all() {
+            for stream_id in StreamId::all() {
                 for peer in [false, true] {
-                    let page = &CLIENT.stream_endpoints(grant, peer).unwrap().data[connection_index.index()];
+                    let page = &CLIENT.stream_endpoints(grant, peer).unwrap().data[stream_id.index()];
                     let addr = core::ptr::from_ref(page) as usize;
                     assert_eq!(addr % PAGE, 0);
                     assert!(pages.insert(addr));
-                    assert!(core::ptr::eq(page, &server.stream_endpoints(0, !peer).unwrap().data[connection_index.index()]));
+                    assert!(core::ptr::eq(page, &server.stream_endpoints(0, !peer).unwrap().data[stream_id.index()]));
                 }
             }
         }

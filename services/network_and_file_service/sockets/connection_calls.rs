@@ -41,7 +41,7 @@ impl SocketService<'_> {
                 if outbound && !self.streams[DIAL_STREAM_INDEX].nonblocking && body.is_empty() =>
             {
                 let tcp = &self.streams[DIAL_STREAM_INDEX].tcp;
-                if tcp.stream_id().is_some() {
+                if tcp.connection_token().is_some() {
                     0
                 } else if tcp.reusable() {
                     -111
@@ -55,7 +55,7 @@ impl SocketService<'_> {
                     -114
                 }
                 // EALREADY
-                else if tcp.stream_id().is_some() {
+                else if tcp.connection_token().is_some() {
                     if core::mem::take(&mut self.dial_completion_pending) {
                         0
                     } else {
@@ -337,7 +337,7 @@ impl SocketService<'_> {
                     stream.native = LocalConnectionState::Connected(link);
                     stream.client = Some(1);
                 } else {
-                    stream.client = stream.tcp.stream_id();
+                    stream.client = stream.tcp.connection_token();
                 }
                 stream.nonblocking = c & SOCK_NONBLOCK != 0;
                 self.descriptors[process].streams[i] = Some(c & SOCK_CLOEXEC != 0);
@@ -351,7 +351,7 @@ impl SocketService<'_> {
                     };
                     self.reply[8..8 + effects.copied].copy_from_slice(&address);
                 }
-                if self.streams.iter().all(|s| s.client.is_some() || s.tcp.stream_id().is_none()) {
+                if self.streams.iter().all(|s| s.client.is_some() || s.tcp.connection_token().is_none()) {
                     self.events.drained(listener_fd, 1);
                 }
                 STREAM_FDS[i] as i64
