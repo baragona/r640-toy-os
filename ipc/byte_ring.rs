@@ -58,10 +58,11 @@ fn advance(pos: u32, n: usize, capacity: usize) -> u32 {
 }
 
 // distance has validated a nonempty ring and bounded the transfer to one
-// lap. Split once so neither copy loop needs a division per byte.
-fn ring_bytes(bytes: &[AtomicU8], position: u32) -> impl Iterator<Item = &AtomicU8> {
+// lap. Keep the wrap branch outside the per-byte atomic copy loops.
+fn ring_segments(bytes: &[AtomicU8], position: u32, n: usize) -> [&[AtomicU8]; 2] {
     let (prefix, suffix) = bytes.split_at(position as usize % bytes.len());
-    suffix.iter().chain(prefix)
+    let first = n.min(suffix.len());
+    [&suffix[..first], &prefix[..n - first]]
 }
 
 impl<const N: usize> RingWriter<'_, N> {
@@ -114,8 +115,12 @@ impl<const N: usize> RingWriter<'_, N> {
         // sees any replacement byte it must also observe the departure,
         // even before this writer publishes the new head.
         if n != 0 { fence(Release); }
-        for (cell, &byte) in ring_bytes(self.bytes, head).zip(&src[..n]) {
-            cell.store(byte, Relaxed);
+        let [tail, wrap] = ring_segments(self.bytes, head, n);
+        let (first, rest) = src[..n].split_at(tail.len());
+        for (cells, data) in [(tail, first), (wrap, rest)] {
+            for (cell, &byte) in cells.iter().zip(data) {
+                cell.store(byte, Relaxed);
+            }
         }
         if !live() { return Ok(None); }
         if n > 0 { RingEvent(self.head).publish(advance(head, n, self.bytes.len())); }
@@ -200,8 +205,12 @@ impl RingReader<'_> {
             Err(error) => return Err(error),
         };
         let n = dst.len().min(pending);
-        for (cell, byte) in ring_bytes(self.bytes, cursor).zip(&mut dst[..n]) {
-            *byte = cell.load(Relaxed);
+        let [tail, wrap] = ring_segments(self.bytes, cursor, n);
+        let (first, rest) = dst[..n].split_at_mut(tail.len());
+        for (cells, data) in [(tail, first), (wrap, rest)] {
+            for (cell, byte) in cells.iter().zip(data) {
+                *byte = cell.load(Relaxed);
+            }
         }
         // Pair with the staging fence through any reused cell we read.
         if n != 0 { fence(Acquire); }
@@ -214,6 +223,24 @@ impl RingReader<'_> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_transfer_touches_only_the_requested_bytes() {
+        let bytes = [const { AtomicU8::new(0) }; 5];
+        let head = AtomicU32::new(9);
+        let cursor = AtomicU32::new(9);
+        let tx = RingWriter { bytes: &bytes, head: &head, readers: [&cursor] };
+        let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursor };
+        assert_eq!(tx.write(b"abc"), Ok(3));
+        assert_eq!(bytes.each_ref().map(|b| b.load(Relaxed)), *b"bc\0\0a");
+        let mut dst = *b".....";
+        assert_eq!(rx.read(&mut dst, true), Ok(3));
+        assert_eq!(dst, *b"abc..");
+        assert_eq!(cursor.load(Relaxed), 9);
+        assert_eq!(rx.read(&mut dst[..2], false), Ok(2));
+        assert_eq!(cursor.load(Relaxed), 1);
+        assert_eq!(rx.available(), Ok(1));
+    }
 
     #[test]
     fn racing_write_cannot_hide_a_drained_read() {
