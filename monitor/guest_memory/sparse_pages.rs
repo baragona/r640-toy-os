@@ -4,7 +4,7 @@
 use crate::guest_memory_layout::LAUNCH;
 #[cfg(test)]
 use crate::guest_memory_layout::ProcessGrants;
-use super::{GuestPhys, GuestVirt, GuestPage, OwnedPage, PAGE, GuestRam, Relaxed, reservations::AddressReservations, guest_page_tables};
+use super::{GuestPhysAddr, GuestVirt, GuestPage, OwnedPage, PAGE, GuestRam, Relaxed, reservations::AddressReservations, guest_page_tables};
 
 pub(super) use super::reservations::START;
 pub(super) const HIDDEN: u8 = 32;
@@ -160,11 +160,11 @@ impl SparsePages {
     // both EPT views before exposing the new translation to the guest.
     fn flip(&self, ram: &GuestRam, addr: usize, frame: usize, publish: bool) -> Option<()> {
         let entry = self.entry(addr, 12)?;
-        let page = OwnedPage::ram(ram, GuestPhys(frame))?;
+        let page = OwnedPage::ram(ram, GuestPhysAddr(frame))?;
         if ram.file_views()?.protect(frame, page, publish) { ram.mapping_changed(); }
         let (pte, state) = if publish { (GuestPage::FileExec, PUBLISHED) }
             else { (GuestPage::Write, STAGING) };
-        ram.word(entry, pte.encode(GuestPhys(frame)));
+        ram.word(entry, pte.encode(GuestPhysAddr(frame)));
         ram.1[frame / PAGE].store(state, Relaxed);
         Some(())
     }
@@ -258,7 +258,7 @@ impl SparsePages {
             for addr in (start.max(run.start)..end.min(run.end())).step_by(PAGE) {
                 let frame = run.frame() + (addr - run.start);
                 if revoke { ram.revoke_file_exec(frame); }
-                ram.word(self.entry(addr, 12).ok_or(ENOMEM)?, page.encode(GuestPhys(frame)));
+                ram.word(self.entry(addr, 12).ok_or(ENOMEM)?, page.encode(GuestPhysAddr(frame)));
                 ram.1[frame / PAGE].store(prot.map_or(0, |p| HIDDEN | (p << 6)), Relaxed);
             }
         }
@@ -423,13 +423,13 @@ impl SparsePages {
                     }
                     if flags == PUBLISHED {
                         assert!(self.in_code(address) && ram.has_file_views());
-                        GuestPage::FileExec.encode(GuestPhys(frame))
+                        GuestPage::FileExec.encode(GuestPhysAddr(frame))
                     } else {
                         assert_eq!(flags & 0x3f, HIDDEN);
                         match flags >> 6 {
                             0 => 0,
-                            1 => GuestPage::Read.encode(GuestPhys(frame)),
-                            3 => GuestPage::Write.encode(GuestPhys(frame)),
+                            1 => GuestPage::Read.encode(GuestPhysAddr(frame)),
+                            3 => GuestPage::Write.encode(GuestPhysAddr(frame)),
                             _ => panic!("invalid sparse page permissions"),
                         }
                     }
@@ -526,10 +526,10 @@ fn sparse_commit_uses_only_the_private_heap() {
     assert_eq!(RAM.physical(entry), RAM.physical(addr));
     ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
     let pte = RAM.11.wait(|s| s.entry(addr, 12)).unwrap();
-    RAM.word(pte, GuestPage::Write.encode(GuestPhys(floor)));
+    RAM.word(pte, GuestPage::Write.encode(GuestPhysAddr(floor)));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
         ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION)))).is_err());
-    RAM.word(pte, GuestPage::Write.encode(GuestPhys(entry)));
+    RAM.word(pte, GuestPage::Write.encode(GuestPhysAddr(entry)));
     RAM.change_anonymous(addr, PAGE, Some(0)).unwrap();
     assert!(!RAM.user_range(addr, 1, false));
     RAM.read_only(addr, PAGE).unwrap();

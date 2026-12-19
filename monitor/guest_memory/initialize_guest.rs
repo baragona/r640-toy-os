@@ -30,7 +30,7 @@ fn initialize_leaf_tables(ram: &GuestRam, shim: bool) -> Option<()> {
                 } else {
                     GuestPage::Write
                 };
-                let word = access.encode(GuestPhys(addr));
+                let word = access.encode(GuestPhysAddr(addr));
                 for (byte, value) in entry.iter().zip(word.to_le_bytes()) {
                     byte.store(value, Relaxed);
                 }
@@ -135,7 +135,7 @@ impl ExtendedPageTable {
             self.ram[0].0[CLOCK_PAGE / PAGE].set(OwnedPage::clock());
             self.ram[0].0[VDSO / PAGE].set(OwnedPage::vdso());
             for addr in [CLOCK_PAGE, VDSO] {
-                ram.word(guest_pte_address(GuestVirt(addr)), GuestPage::Read.encode(GuestPhys(addr)));
+                ram.word(guest_pte_address(GuestVirt(addr)), GuestPage::Read.encode(GuestPhysAddr(addr)));
             }
             self.ram[0].0[SHIM_ENTRY / PAGE].set(OwnedPage::shim_code());
             for index in 2..5 {
@@ -276,7 +276,7 @@ impl ExtendedPageTable {
                 {
                     // Read-only library segment inside the service sibling's own low memory.
                     for p in (addr..end).step_by(PAGE) {
-                        ram.word(guest_pte_address(GuestVirt(p)), GuestPage::Read.encode(GuestPhys(p)));
+                        ram.word(guest_pte_address(GuestVirt(p)), GuestPage::Read.encode(GuestPhysAddr(p)));
                     }
                 } else if addr < (if component.uses_linux_shim() { LINUX_USER_START } else { ENTRY })
                     || (end > guest_memory_layout::BASE
@@ -303,7 +303,7 @@ impl ExtendedPageTable {
                 if component.uses_linux_shim() {
                     for addr in (page..end).step_by(PAGE) {
                         let access = if matches!(perms, EptPermissions::Write) { GuestPage::Write } else { GuestPage::Read };
-                        ram.word(guest_pte_address(GuestVirt(addr)), access.encode(GuestPhys(addr)));
+                        ram.word(guest_pte_address(GuestVirt(addr)), access.encode(GuestPhysAddr(addr)));
                     }
                 }
                 if size != 0 { ram.write(addr, elf.get(file..file.checked_add(size)?)?).then_some(())?; }
@@ -359,7 +359,7 @@ impl ExtendedPageTable {
         }
         if component.uses_linux_shim() {
             for page in (top - stack_size..stack_end).step_by(PAGE) {
-                ram.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhys(page)));
+                ram.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhysAddr(page)));
             }
         }
         Some(())
@@ -425,7 +425,7 @@ impl ExtendedPageTable {
                 let access = if i < guest_memory_layout::SOCKET_ENDPOINTS { GuestPage::Read }
                     else if i < 2 * guest_memory_layout::SOCKET_ENDPOINTS { GuestPage::Write }
                     else { GuestPage::Absent };
-                ram.word(SOCKET_TABLE + i * 8, access.encode(GuestPhys(STACK_TOP + i * PAGE)));
+                ram.word(SOCKET_TABLE + i * 8, access.encode(GuestPhysAddr(STACK_TOP + i * PAGE)));
             }
             for grant in 0..guest_memory_layout::REGION_PAGES {
                 for peer in [false, true] {
@@ -436,7 +436,7 @@ impl ExtendedPageTable {
                         let page_index = (address - STACK_TOP) / PAGE;
                         let access = if peer { GuestPage::Read } else { GuestPage::Write };
                         self.ram[1].0[page_index].set(leaf);
-                        ram.word(SOCKET_TABLE + page_index * 8, access.encode(GuestPhys(address)));
+                        ram.word(SOCKET_TABLE + page_index * 8, access.encode(GuestPhysAddr(address)));
                     }
                 }
             }
@@ -500,6 +500,6 @@ fn rebuilding_leaf_tables_removes_old_user_permissions() {
         } else {
             GuestPage::Absent
         };
-        assert_eq!(entry, expected.encode(GuestPhys(addr)), "guest page {addr:#x}");
+        assert_eq!(entry, expected.encode(GuestPhysAddr(addr)), "guest page {addr:#x}");
     }
 }

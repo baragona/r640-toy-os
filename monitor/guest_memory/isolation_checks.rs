@@ -249,7 +249,7 @@ impl ExtendedPageTable {
         let pte = ram.table_word(guest_pte_address(GuestVirt(page)));
         // Direct shim copies rely on these pages remaining private and RW.
         if component.uses_linux_shim() && launch_packet_limits::stack_buffer(gpa as u64, PAGE) {
-            assert_eq!(pte, GuestPage::Write.encode(GuestPhys(gpa)));
+            assert_eq!(pte, GuestPage::Write.encode(GuestPhysAddr(gpa)));
             assert_eq!(self.ram[table_index].0[i].get().bits(), ram.physical(gpa).unwrap() | WB | READ | WRITE);
         }
         if component.uses_linux_shim() && matches!(gpa, CLOCK_PAGE | VDSO) {
@@ -355,9 +355,9 @@ fn walker_rejects_foreign_backing_and_ungranted_executable_view() {
     .unwrap();
     let leaf = &ept.ram[0].0[ENTRY / PAGE];
     let original = leaf.get();
-    leaf.set(OwnedPage::ram(&OTHER, GuestPhys(ENTRY)).unwrap().leaf(EptPermissions::Execute));
+    leaf.set(OwnedPage::ram(&OTHER, GuestPhysAddr(ENTRY)).unwrap().leaf(EptPermissions::Execute));
     assert!(std::panic::catch_unwind(|| ept.check_isolation(&RAM, component)).is_err());
     leaf.set(original);
-    RAM.word(guest_pte_address(GuestVirt(ENTRY)), GuestPage::FileExec.encode(GuestPhys(ENTRY)));
+    RAM.word(guest_pte_address(GuestVirt(ENTRY)), GuestPage::FileExec.encode(GuestPhysAddr(ENTRY)));
     assert!(std::panic::catch_unwind(|| ept.check_isolation(&RAM, component)).is_err());
 }

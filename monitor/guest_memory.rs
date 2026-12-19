@@ -18,7 +18,7 @@ mod page_entries;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum EptDomain {}
 pub(super) type EptGeneration = super::generation::Generation<EptDomain>;
-pub(crate) use page_entries::{GuestPhys, GuestVirt};
+pub(crate) use page_entries::{GuestPhysAddr, GuestVirt};
 mod file_mappings;
 mod free_pages;
 mod shared_mappings;
@@ -900,14 +900,14 @@ impl GuestRam {
                     continue;
                 }
                 if let Some(views) = child_views {
-                    views.protect(addr, OwnedPage::ram(destination_ram, GuestPhys(addr))?, file_exec);
+                    views.protect(addr, OwnedPage::ram(destination_ram, GuestPhysAddr(addr))?, file_exec);
                 }
             }
             // PROT_NONE mappings still contain data visible after mprotect.
             if flags != 0 {
                 self.copy_private_page(destination_ram, addr)?;
             }
-            destination_ram.word(guest_pte_address(GuestVirt(addr)), pte.encode(GuestPhys(addr)));
+            destination_ram.word(guest_pte_address(GuestVirt(addr)), pte.encode(GuestPhysAddr(addr)));
             destination_ram.1[index].store(flags, Relaxed);
             child_bank.5.set(index, source_bank.5.get(index));
         }
@@ -983,7 +983,7 @@ impl GuestRam {
         if after > before && self.clear_private_heap(before, after).and_then(|()| self.set_heap_views(before, after, false)).is_none() { return old; }
         for page in (before.min(after)..before.max(after)).step_by(PAGE) {
             if after > before {
-                self.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhys(page)));
+                self.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhysAddr(page)));
                 self.1[page / PAGE].store((READ | WRITE) as u8, Relaxed);
             } else {
                 self.word(guest_pte_address(GuestVirt(page)), 0);
@@ -1009,7 +1009,7 @@ impl GuestRam {
     pub fn has_file_views(&self) -> bool { self.file_views().is_some() }
 
     fn revoke_file_exec(&self, page: usize) {
-        if let (Some(views), Some(physical)) = (self.file_views(), OwnedPage::ram(self, GuestPhys(page))) {
+        if let (Some(views), Some(physical)) = (self.file_views(), OwnedPage::ram(self, GuestPhysAddr(page))) {
             if views.protect(page, physical, false) { self.mapping_changed(); }
         }
     }
@@ -1022,7 +1022,7 @@ impl GuestRam {
             5 => GuestPage::FileExec,
             _ => return,
         };
-        self.word(guest_pte_address(GuestVirt(page)), pte.encode(GuestPhys(page)));
+        self.word(guest_pte_address(GuestVirt(page)), pte.encode(GuestPhysAddr(page)));
         self.1[page / PAGE].store(ANONYMOUS | prot, Relaxed);
     }
     pub fn allocation_stats(&self) -> [usize; 4] {
@@ -1068,7 +1068,7 @@ impl GuestRam {
         if access & 7 != 4 { return false; }
         let page = physical & !(PAGE - 1);
         if self.1.get(page / PAGE).map(|flags| flags.load(Relaxed)) != Some(ANONYMOUS | CALLBACK_STAGING | 3) { return false; }
-        let (Some(views), Some(frame)) = (self.file_views(), OwnedPage::ram(self, GuestPhys(page))) else { return false };
+        let (Some(views), Some(frame)) = (self.file_views(), OwnedPage::ram(self, GuestPhysAddr(page))) else { return false };
         views.protect(page, frame, true);
         self.anon_protection(page, 5);
         self.mapping_changed();
@@ -1208,7 +1208,7 @@ impl GuestRam {
             self.1[p / PAGE].load(Relaxed) & !(WRITE as u8) == (RESTORABLE | READ as u8))
         {
             for page in pages {
-                self.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhys(page)));
+                self.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhysAddr(page)));
                 self.1[page / PAGE].fetch_or(WRITE as u8, Relaxed);
             }
             return Ok(());
@@ -1260,7 +1260,7 @@ impl GuestRam {
             return Err(13);
         }
         for page in pages {
-            self.word(guest_pte_address(GuestVirt(page)), GuestPage::Read.encode(GuestPhys(page)));
+            self.word(guest_pte_address(GuestVirt(page)), GuestPage::Read.encode(GuestPhysAddr(page)));
             let flags = &self.1[page / PAGE];
             let old = flags.fetch_and(!(WRITE as u8), Relaxed);
             if page >= HIGH_BASE && old == (READ | WRITE) as u8 {
@@ -1420,7 +1420,7 @@ impl ExtendedPageTable {
         let page = address / PAGE;
         let leaf = &self.ram[0].0[page];
         let next = match writable {
-            Some(write) => OwnedPage::ram(ram, GuestPhys(address))?.leaf(if write { EptPermissions::Write } else { EptPermissions::Read }),
+            Some(write) => OwnedPage::ram(ram, GuestPhysAddr(address))?.leaf(if write { EptPermissions::Write } else { EptPermissions::Read }),
             None => EptLeaf::EMPTY,
         };
         if next == leaf.get() { return Some(()); }
@@ -1444,7 +1444,7 @@ impl ExtendedPageTable {
             if leaf.get() != EptLeaf::EMPTY {
                 return None;
             }
-            leaf.set(OwnedPage::ram(ram, GuestPhys(page))?.leaf(perms));
+            leaf.set(OwnedPage::ram(ram, GuestPhysAddr(page))?.leaf(perms));
             ram.1[page / PAGE].store(perms as u8, Relaxed);
         }
         Some(())
@@ -1470,11 +1470,11 @@ impl ExtendedPageTable {
             let directory = if base < DIRECTORY_BYTES { 0x3000 } else { UPPER_DIRECTORY };
             let entry_address = directory + ((base / STACK_TOP) % 512) * 8;
             if end - base >= STACK_TOP {
-                ram.word(entry_address, GuestPage::Write.encode(GuestPhys(base)) | LARGE_PAGE);
+                ram.word(entry_address, GuestPage::Write.encode(GuestPhysAddr(base)) | LARGE_PAGE);
             } else {
                 self.map(ram, TAIL_TABLE, TAIL_TABLE + PAGE, EptPermissions::Read)?;
                 for page in (base..end).step_by(PAGE) {
-                    ram.word(TAIL_TABLE + (page - base) / PAGE * 8, GuestPage::Write.encode(GuestPhys(page)));
+                    ram.word(TAIL_TABLE + (page - base) / PAGE * 8, GuestPage::Write.encode(GuestPhysAddr(page)));
                 }
                 ram.word(entry_address, TAIL_TABLE as u64 | TABLE_FLAGS);
             }

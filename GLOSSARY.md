@@ -18,7 +18,7 @@ the old one.
 | core | One logical processor, meaning one hardware thread. It hosts vCPUs | | cpu |
 | page | 4096 bytes of address space | | |
 | frame | 4096 bytes of physical host memory | | host_frame |
-| guest_phys | Physical address interpreted by a guest or EPT | | GuestPhysAddr |
+| guest_phys_addr | Physical address interpreted by a guest or EPT | =guest_phys =guestphys | |
 | host_phys | Physical address of backing memory on the host | | HostPhysAddr |
 | guest_virt | Address translated by a guest page table | | GuestVirtAddr |
 | monitor | Hypervisor in VMX root mode. It enforces EPT, VT-d and grants and is not a domain | | |
@@ -80,7 +80,7 @@ grant/revoke, park/wake and open/close. Name syscall arguments arg0 to arg5.
 Put units last, as in RING_BYTES, TIMEOUT_NS or INTERVAL_S.
 
 Use distinct types at boundaries. DomainId, VmId, VcpuId, ProcessId, ThreadId,
-StreamId, GrantId and Fd name different identities. GuestPhys, HostPhys and
+StreamId, GrantId and Fd name different identities. GuestPhysAddr, HostPhys and
 GuestVirt distinguish address spaces. A Generation<T> belongs to one kind of
 identity. These are naming conventions while conversion of older integer APIs
 continues.

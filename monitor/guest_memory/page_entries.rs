@@ -18,7 +18,7 @@ struct HostPhys(u64);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(crate) struct GuestPhys(pub usize);
+pub(crate) struct GuestPhysAddr(pub usize);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -27,7 +27,7 @@ pub(crate) struct GuestVirt(pub usize);
 #[derive(Clone, Copy)]
 pub(super) struct OwnedPage(HostPhys);
 impl OwnedPage {
-    pub fn ram(ram: &GuestRam, GuestPhys(page): GuestPhys) -> Option<Self> {
+    pub fn ram(ram: &GuestRam, GuestPhysAddr(page): GuestPhysAddr) -> Option<Self> {
         if page % PAGE != 0 {
             return None;
         }
@@ -109,7 +109,7 @@ pub(super) enum GuestPage {
     FileExec,
 }
 impl GuestPage {
-    pub fn encode(self, GuestPhys(page): GuestPhys) -> u64 {
+    pub fn encode(self, GuestPhysAddr(page): GuestPhysAddr) -> u64 {
         match self {
             Self::Supervisor => page as u64 | 0x63,
             Self::Absent => 0,
