@@ -54,13 +54,13 @@ fn grant_reply(endpoint_index: u32, vm: u32, vcpu_index: u32) -> (u32, u32) {
     let (service, base) = if guest_memory_layout::UPSTREAM_SERVICE
         && endpoint_index >= guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE as u32
     {
-        let (memory_bank_index, layout) = guest_memory_layout::PROCESS_LAYOUTS
+        let (page_pool_index, layout) = guest_memory_layout::PROCESS_LAYOUTS
             .iter()
             .enumerate()
             .find(|(_, layout)| layout.local(endpoint_index as usize).is_some())
             .expect("unallocated reply");
         (
-            guest_memory_layout::ADDITIONAL_SCHEDULE as u32 + 2 * memory_bank_index as u32 + 1,
+            guest_memory_layout::ADDITIONAL_SCHEDULE as u32 + 2 * page_pool_index as u32 + 1,
             layout.endpoint_index,
         )
     } else if guest_memory_layout::PRIVATE_ETHERNET
@@ -88,16 +88,16 @@ fn create_suspended(vm: u8, argument: u64, parked: bool) {
     expect_rejection(create, operand);
 }
 
-fn reserve_bank(vm: u32) -> u32 {
-    let memory_bank_index = __cpuid_count(calls::FREE_MEMORY_BANK, 0).eax;
-    assert_ne!(memory_bank_index, u32::MAX);
+fn reserve_page_pool(vm: u32) -> u32 {
+    let page_pool_index = __cpuid_count(calls::FREE_PAGE_POOL, 0).eax;
+    assert_ne!(page_pool_index, u32::MAX);
     let ns = namespace(vm);
     #[cfg(linux_diagnostic)]
     expect_rejection(calls::CREATE_VM + ns, vm);
-    issue(calls::ASSIGN_MEMORY + ns, memory_bank_index);
+    issue(calls::ASSIGN_MEMORY + ns, page_pool_index);
     #[cfg(linux_diagnostic)]
-    expect_rejection(calls::ASSIGN_MEMORY + namespace(4), memory_bank_index);
-    memory_bank_index
+    expect_rejection(calls::ASSIGN_MEMORY + namespace(4), page_pool_index);
+    page_pool_index
 }
 
 type CpuCounts = [u32; scheduling_policy::QUANTA.len()];
@@ -155,9 +155,9 @@ fn validate_launch() {
     #[cfg(linux_diagnostic)]
     if guest_memory_layout::PRIVATE_ETHERNET {
         let token = create_container(4, ContainerGrants::default());
-        let memory_bank_index = reserve_bank(4);
+        let page_pool_index = reserve_page_pool(4);
         issue(token.call_leaf(calls::STOP_CONTAINER), 0);
-        assert_eq!(__cpuid_count(calls::FREE_MEMORY_BANK, 0).eax, memory_bank_index);
+        assert_eq!(__cpuid_count(calls::FREE_PAGE_POOL, 0).eax, page_pool_index);
         expect_rejection(token.call_leaf(calls::STOP_CONTAINER), 0);
     }
 }
@@ -287,19 +287,19 @@ fn reserve_application() -> (ContainerId, u32) {
     #[cfg(linux_diagnostic)]
     {
         let ns = namespace(4);
-        let memory_bank_index = reserve_bank(4);
-        expect_rejection(calls::CANCEL_MEMORY + ns, memory_bank_index + 1);
-        issue(calls::CANCEL_MEMORY + ns, memory_bank_index);
+        let page_pool_index = reserve_page_pool(4);
+        expect_rejection(calls::CANCEL_MEMORY + ns, page_pool_index + 1);
+        issue(calls::CANCEL_MEMORY + ns, page_pool_index);
         expect_rejection(calls::CREATE_VM + ns, 4);
     }
     if storage_pair || exec {
-        reserve_bank(0);
+        reserve_page_pool(0);
     }
     if stream_writer || storage_pair || fork_child {
-        reserve_bank(3);
+        reserve_page_pool(3);
     }
-    let _main_bank = reserve_bank(4);
-    (container, _main_bank)
+    let _main_page_pool = reserve_page_pool(4);
+    (container, _main_page_pool)
 }
 
 fn create_auxiliaries(
@@ -380,7 +380,7 @@ fn create_network_vm(counts: &CpuCounts) {
     let after_listen = guest_memory_layout::EXEC_AFTER_LISTEN;
     if guest_memory_layout::PRIVATE_ETHERNET {
         assert!((after_listen || together || wait_for_peer) && counts[2] > 0);
-        reserve_bank(2);
+        reserve_page_pool(2);
         create_suspended(2, launch_packet_limits::EXEC, false);
         let dedicated =
             if LAUNCH.has_fork_pool() { 1 } else { guest_memory_layout::PEER_THREAD_CAPACITY };
@@ -405,9 +405,9 @@ fn create_network_vm(counts: &CpuCounts) {
 fn launch_services(linux_mask: u32) -> (Option<ManagedProcess>, Option<ManagedProcess>) {
     let mut upstream_container = None;
     let mut companion_container = None;
-    for (memory_bank_index, layout) in guest_memory_layout::PROCESS_LAYOUTS.iter().enumerate() {
+    for (page_pool_index, layout) in guest_memory_layout::PROCESS_LAYOUTS.iter().enumerate() {
         let process =
-            guest_memory_layout::ADDITIONAL_SCHEDULE as u32 + 2 * memory_bank_index as u32;
+            guest_memory_layout::ADDITIONAL_SCHEDULE as u32 + 2 * page_pool_index as u32;
         let service = process + 1;
         for (schedule, quantum) in
             [(process, scheduling_policy::QUANTA[4]), (service, scheduling_policy::QUANTA[1])]
@@ -423,7 +423,7 @@ fn launch_services(linux_mask: u32) -> (Option<ManagedProcess>, Option<ManagedPr
             let schedule = (guest_memory_layout::FORK_VM_SCHEDULE + fork_vm) as u32;
             issue(owner.call_leaf(calls::ATTACH_PROCESS_VM), namespace(schedule));
         }
-        if memory_bank_index == 0 {
+        if page_pool_index == 0 {
             upstream_container = Some((owner, process));
         } else {
             companion_container = Some((owner, process));
@@ -433,10 +433,10 @@ fn launch_services(linux_mask: u32) -> (Option<ManagedProcess>, Option<ManagedPr
             issue(calls::GRANT + namespace(service), signal);
         }
         issue(owner.call_leaf(calls::ATTACH_SERVICE_VM), namespace(service));
-        reserve_bank(process);
+        reserve_page_pool(process);
         create_suspended(service as u8, launch_packet_limits::MAIN, false);
-        let replica = memory_bank_index == 1 && guest_memory_layout::PAIR_COPY;
-        let parked = if memory_bank_index == 0 {
+        let replica = page_pool_index == 1 && guest_memory_layout::PAIR_COPY;
+        let parked = if page_pool_index == 0 {
             guest_memory_layout::PAIR_COPY
         } else {
             guest_memory_layout::LOOPBACK_SERVICE
@@ -454,14 +454,14 @@ fn launch_services(linux_mask: u32) -> (Option<ManagedProcess>, Option<ManagedPr
     (upstream_container, companion_container)
 }
 
-fn start_application(counts: &CpuCounts, _main_bank: u32) {
+fn start_application(counts: &CpuCounts, _main_page_pool: u32) {
     let wait_for_peer = LAUNCH.container_wait_for_peer;
     if LAUNCH.image_heap_pages != 0 {
         issue(calls::SET_HEAP_PAGES + namespace(4), LAUNCH.image_heap_pages as u32);
     }
     create_suspended(4, launch_packet_limits::MAIN, wait_for_peer);
     #[cfg(linux_diagnostic)]
-    expect_rejection(calls::CANCEL_MEMORY + namespace(4), _main_bank);
+    expect_rejection(calls::CANCEL_MEMORY + namespace(4), _main_page_pool);
     #[cfg(linux_diagnostic)]
     expect_rejection(calls::SET_HEAP_PAGES + namespace(4), 0);
     let (_endpoint_handle, _grant) = grant_reply(0, 4, 0);
@@ -494,13 +494,13 @@ fn start_fork_pool(linux_mask: u32) {
         let schedule = guest_memory_layout::FORK_VM_SCHEDULE as u32 + fork_vm as u32;
         issue(calls::SET_AFFINITY + schedule, mask);
         issue(calls::SET_QUANTUM + schedule, scheduling_policy::QUANTA[4]);
-        reserve_bank(schedule);
+        reserve_page_pool(schedule);
         create_suspended(schedule as u8, launch_packet_limits::MAIN, false);
         for vcpu_index in 1..guest_memory_layout::FORK_VM_VCPU_COUNT as u32 {
             issue(calls::CREATE_VCPU + schedule, vcpu_index);
             issue(calls::RESUME + schedule, vcpu_index);
         }
-        let memory_bank_index = match guest_memory_layout::fork_vm_bank(fork_vm) {
+        let page_pool_index = match guest_memory_layout::fork_vm_bank(fork_vm) {
             Some(index) => guest_memory_layout::PROCESS_LAYOUTS[index].endpoint_index,
             None if LAUNCH.has_fork_pool()
                 && !guest_memory_layout::is_application_fork_vm(fork_vm) =>
@@ -510,7 +510,7 @@ fn start_fork_pool(linux_mask: u32) {
             None => 0,
         };
         grant_reply(
-            (memory_bank_index
+            (page_pool_index
                 + guest_memory_layout::fork_vm_endpoint_index(guest_memory_layout::local_fork_vm(
                     fork_vm,
                 ))) as u32,
@@ -534,7 +534,7 @@ impl ResourceManager {
         let (counts, linux_mask) = configure_cpus();
         let pending = install_signals(&counts);
         let reader_held = pending == PendingStart::WriterThenReader;
-        let (container, main_bank) = reserve_application();
+        let (container, main_page_pool) = reserve_application();
         let peer_container = create_auxiliaries(&counts, container, reader_held);
         create_network_vm(&counts);
         let (upstream_container, companion_container) = launch_services(linux_mask);
@@ -546,7 +546,7 @@ impl ResourceManager {
         if counts[0] != 0 && !reader_held {
             issue(calls::RESUME, 0);
         }
-        start_application(&counts, main_bank);
+        start_application(&counts, main_page_pool);
         start_fork_pool(linux_mask);
         // An entrypoint can fork on its first timeslice. Bind every child VM
         // and its reply endpoint before any additional process can run.

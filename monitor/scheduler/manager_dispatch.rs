@@ -6,9 +6,9 @@ use super::{
     CONTAINER_OWNER, CONTAINER_TOKEN, CORES, CPUID_EXIT, CREATE_CONTAINER, CapabilityRight,
     CapabilityTable, ComponentKind, ContainerGrants, ContainerId, DEVICE_HANDLE, DIAGNOSTIC, EPTS,
     EXEC_CONTAINER, handoff, EXEC_RUNNING, EXTRA_VMS, EndpointIndex, ExtendedPageTable,
-    FIND_CONTROL, FIND_DEVICE, FIND_NAMESPACE, FIND_RPC_ENDPOINT, FREE_MEMORY_BANK, ForkState,
+    FIND_CONTROL, FIND_DEVICE, FIND_NAMESPACE, FIND_RPC_ENDPOINT, FREE_PAGE_POOL, ForkState,
     GRANT, GRANT_PAGE_COUNT, GuestRam, LINUX_ID, MANAGER_HANDLES,
-    MANAGER_VCPU, MEMORY_BASE, MemoryBankReservation, MonitorLock, NAMESPACE_BASE, NicAssignment,
+    MANAGER_VCPU, MEMORY_BASE, PagePoolReservation, MonitorLock, NAMESPACE_BASE, NicAssignment,
     ORIGINAL_VMS, Ordering, PAGE_BASE, PEER_ENDPOINTS, PEER_RPC_ENDPOINT_HANDLE, QUEUE_BASES, RAM,
     REMAINING_COUNT, REVOKE, RPC_ENDPOINT_BASE, RuntimeRequest, SET_QUANTUM, STOP_CONTAINER,
     THREADS, TIMER_EXIT, UNBIND_REPLY, UPSTREAM_PROCESS, VCPUS, VCPU_SCHEDULES, VM_COUNT,
@@ -23,7 +23,7 @@ pub(super) struct ResourceManagerState {
     containers: capabilities::ContainerTable<VM_COUNT>,
     exec_request: exec_arguments::ExecArguments,
     exec_receipts: [vcpu_lifecycle::ExecReceipt; VM_COUNT],
-    banks: [Option<MemoryBankReservation>; COMPONENTS.len()],
+    page_pools: [Option<PagePoolReservation>; COMPONENTS.len()],
     dma_size: usize,
     created: [bool; VCPUS],
     cpu: vmx::VirtualCpu,
@@ -35,7 +35,7 @@ pub(super) static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(
     containers: capabilities::ContainerTable::new(),
     exec_request: exec_arguments::ExecArguments::new(),
     exec_receipts: [const { vcpu_lifecycle::ExecReceipt::new() }; VM_COUNT],
-    banks: [None; COMPONENTS.len()],
+    page_pools: [None; COMPONENTS.len()],
     dma_size: 0,
     created: [false; VCPUS],
     cpu: vmx::VirtualCpu::new(),
@@ -111,9 +111,9 @@ impl ResourceManagerState {
                 CapabilityRight::RpcEndpoint(EndpointIndex(guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE + endpoint_offset)),
             )?;
         }
-        for memory_bank_index in 0..guest_memory::MEMORY_BANKS {
+        for page_pool_index in 0..guest_memory::PAGE_POOLS {
             self.authority
-                .install(MEMORY_BASE + memory_bank_index, CapabilityRight::MemoryBank(memory_bank_index))?;
+                .install(MEMORY_BASE + page_pool_index, CapabilityRight::PagePool(page_pool_index))?;
         }
         for endpoint_index in 0..guest_memory_layout::APPLICATION_ENDPOINTS {
             self.authority
@@ -246,8 +246,8 @@ impl ResourceManagerState {
             if COMPONENTS[vm].uses_linux_shim() {
                 thread_group(vm).wait(|group| group.retire_group());
             }
-            let memory_bank_index = self.banks[vm].map(|lease| lease.memory_bank_index);
-            EPTS[vm].wait(|ept| ept.reclaim(&RAM[vm], memory_bank_index))?;
+            let page_pool_index = self.page_pools[vm].map(|lease| lease.page_pool_index);
+            EPTS[vm].wait(|ept| ept.reclaim(&RAM[vm], page_pool_index))?;
             for id in QUEUE_BASES[vm]..QUEUE_BASES[vm + 1] {
                 if !self.created[id] {
                     continue;
@@ -263,7 +263,7 @@ impl ResourceManagerState {
         self.containers.finish_stop(
             VmId(owner),
             &CONTAINER_OWNER,
-            &mut self.banks,
+            &mut self.page_pools,
             &mut self.authority,
             |VmId(vm)| self.created[QUEUE_BASES[vm]],
         )?;
@@ -381,7 +381,7 @@ impl ResourceManagerState {
             RuntimeRequest::ExitStatus(VmId(vm)) => VM_SCHEDULES[vm].exit_code.load(Ordering::Acquire),
             RuntimeRequest::Count(VmId(vm)) => VM_SCHEDULES.get(vm)?.remaining.load(Ordering::Acquire),
             RuntimeRequest::HeapPages { vm: VmId(vm), pages } => match (
-                self.banks[vm].as_mut(),
+                self.page_pools[vm].as_mut(),
                 guest_memory::HeapBudget::pages(pages),
             ) {
                 (Some(reservation), Some(budget)) if !self.created[QUEUE_BASES[vm]] => {
@@ -415,7 +415,7 @@ impl ResourceManagerState {
         let is_leader = target.is_leader();
         let eligible = if is_leader {
             (!COMPONENTS[vm].uses_linux_shim()
-                || (self.banks[vm].is_some()
+                || (self.page_pools[vm].is_some()
                     && CONTAINER_OWNER[vm].owner().is_some()))
                 && affinity(id) != 0
                 && VM_SCHEDULES[vm].quantum.load(Ordering::Relaxed) != 0
@@ -432,8 +432,8 @@ impl ResourceManagerState {
         }
         let _closed = VM_SCHEDULES[vm].translations.stop(start_application_processors::kick);
         let pointer = if is_leader {
-            if let Some(reservation) = self.banks[vm] {
-                RAM[vm].assign_bank(reservation.memory_bank_index)?;
+            if let Some(reservation) = self.page_pools[vm] {
+                RAM[vm].assign_page_pool(reservation.page_pool_index)?;
                 RAM[vm].set_heap_budget(reservation.heap);
             }
             let (size, pointer) = initialize_image(vm, u64::from(argument), false)?;
@@ -537,23 +537,23 @@ impl ResourceManagerState {
                     })
                     .unwrap_or(u32::MAX)
             }
-            _ if op == FREE_MEMORY_BANK && value == 0 => {
-                self.authority.free_bank().unwrap_or(u32::MAX)
+            _ if op == FREE_PAGE_POOL && value == 0 => {
+                self.authority.free_page_pool().unwrap_or(u32::MAX)
             }
             _ if matches!(op & !255, ASSIGN_MEMORY | CANCEL_MEMORY) => {
                 match self.authority.get(u64::from(op & 255)) {
                     Some(CapabilityRight::Namespace(VmId(vm)))
                         if COMPONENTS[vm].uses_linux_shim() && !self.created[QUEUE_BASES[vm]] =>
                     {
-                        let reservation = &mut self.banks[vm];
+                        let reservation = &mut self.page_pools[vm];
                         if op & !255 == ASSIGN_MEMORY {
-                            MemoryBankReservation::reserve(
+                            PagePoolReservation::reserve(
                                 reservation,
                                 &mut self.authority,
                                 value as usize,
                             )
                         } else {
-                            MemoryBankReservation::cancel(
+                            PagePoolReservation::cancel(
                                 reservation,
                                 &mut self.authority,
                                 value as usize,

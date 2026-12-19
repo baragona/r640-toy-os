@@ -5,7 +5,7 @@
 use crate::guest_memory_layout::LAUNCH;
 use crate::guest_memory_layout::ProcessGrants;
 use super::{
-    capabilities::{self, MemoryBankReservation, ContainerId, ContainerMembership, CapabilityRight, CapabilityTable, EndpointIndex, VmId},
+    capabilities::{self, PagePoolReservation, ContainerId, ContainerMembership, CapabilityRight, CapabilityTable, EndpointIndex, VmId},
     core_rendezvous, exec_arguments,
     exit_dispatch::{self, CPUID_EXIT, PAUSE_EXIT, RDTSC_EXIT, TIMER_EXIT},
     fork_state::{ForkState, ProcessHandoff, ReservedGroup, ReservedGroups},
@@ -22,7 +22,7 @@ use super::{
         ASSIGN_DEVICE, ASSIGN_MEMORY, ATTACH_PROCESS_VM, ATTACH_SERVICE_VM, BIND_REPLY,
         CANCEL_MEMORY, CONTAINER_EXEC_STATUS, CONTAINER_TOKEN, CREATE_CONTAINER, EXEC_CONTAINER,
         EXEC_FAULTED, EXEC_RUNNING, FIND_CONTROL, FIND_DEVICE, FIND_RPC_ENDPOINT, FIND_NAMESPACE,
-        FREE_MEMORY_BANK, GRANT, MAP_READ, MAP_WRITE, PAGE_BASE, GRANT_PAGE_COUNT, REMAINING_COUNT,
+        FREE_PAGE_POOL, GRANT, MAP_READ, MAP_WRITE, PAGE_BASE, GRANT_PAGE_COUNT, REMAINING_COUNT,
         REVOKE, SET_QUANTUM, STOP_CONTAINER, UNBIND_REPLY, UNMAP, WAIT, WAIT_HANDLE,
     },
     cpu_run_queue::{self, VcpuDoorbells, ReplyHint, WaitHint},
@@ -246,7 +246,7 @@ fn service_image(vm: usize) -> Option<&'static [u8]> {
 pub(crate) fn reserve_guest_memory(
     mut allocate: impl FnMut(usize) -> Option<&'static mut [AtomicU8]>,
 ) -> Option<()> {
-    guest_memory::reserve_fork_vm_banks(&mut allocate)?;
+    guest_memory::reserve_fork_vm_page_pools(&mut allocate)?;
     for (vm, (role, ram)) in COMPONENTS.iter().zip(&RAM).enumerate() {
         if *role != ComponentKind::Service {
             continue;
@@ -676,13 +676,13 @@ fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usiz
             if thread_index == 0 {
                 return None;
             }
-            let memory_bank_index = match COMPONENTS[vm_index(id)] {
+            let page_pool_index = match COMPONENTS[vm_index(id)] {
                 ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) => grant.layout_index,
                 ComponentKind::Process(ProcessGrants { fork_vm: Some(fork_vm), .. }) => guest_memory_layout::fork_vm_bank(fork_vm),
                 _ => None,
             };
-            if let Some(memory_bank_index) = memory_bank_index {
-                let layout = guest_memory_layout::PROCESS_LAYOUTS[memory_bank_index];
+            if let Some(page_pool_index) = page_pool_index {
+                let layout = guest_memory_layout::PROCESS_LAYOUTS[page_pool_index];
                 let helpers = PROCESS_HELPERS
                     .get(layout.helpers..layout.helpers + layout.threads - 1)?;
                 if layout.fork_vms != 0 {
@@ -952,7 +952,7 @@ fn restart_application(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usi
 const NAMESPACE_BASE: usize = 6;
 const MEMORY_BASE: usize = DEVICE_HANDLE + 1;
 const _: () =
-    assert!(MEMORY_BASE + guest_memory::MEMORY_BANKS <= guest_memory_layout::FORK_VM_SCHEDULE);
+    assert!(MEMORY_BASE + guest_memory::PAGE_POOLS <= guest_memory_layout::FORK_VM_SCHEDULE);
 const PEER_ENDPOINTS: usize = guest_memory_layout::PEER_ENDPOINTS;
 const MANAGER_HANDLES: usize =
     guest_memory_layout::REPLY_END + guest_memory_layout::COMPANION_SERVICE as usize;

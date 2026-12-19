@@ -27,7 +27,7 @@ pub enum CapabilityRight {
     Schedule { vm: VmId, vcpus: usize, cores: u32 },
     Wait,
     DeviceGrant { vm: VmId },
-    MemoryBank(usize),
+    PagePool(usize),
     Device,
 }
 
@@ -55,8 +55,8 @@ impl<const N: usize> CapabilityTable<N> {
         Some(())
     }
 
-    pub fn free_bank(&self) -> Option<u32> {
-        let entry = self.0.iter().position(|entry| matches!(entry, Some(CapabilityRight::MemoryBank(_))))?;
+    pub fn free_page_pool(&self) -> Option<u32> {
+        let entry = self.0.iter().position(|entry| matches!(entry, Some(CapabilityRight::PagePool(_))))?;
         u32::try_from(entry).ok()
     }
 
@@ -112,19 +112,19 @@ pub fn assign_device<const S: usize, const D: usize>(
 // Preserve the original handle through launch so stop can return the bank
 // after the scheduler clears every VMCS and scrubs the backing.
 #[derive(Clone, Copy)]
-pub struct MemoryBankReservation { pub memory_bank_index: usize, handle: usize, pub heap: super::guest_memory::HeapBudget }
-impl MemoryBankReservation {
+pub struct PagePoolReservation { pub page_pool_index: usize, handle: usize, pub heap: super::guest_memory::HeapBudget }
+impl PagePoolReservation {
     pub fn reserve<const N: usize>(reservation: &mut Option<Self>, issuer: &mut CapabilityTable<N>, handle: usize) -> Option<()> {
         if reservation.is_some() { return None; }
-        let right @ CapabilityRight::MemoryBank(memory_bank_index) = issuer.get(handle as u64)? else { return None };
+        let right @ CapabilityRight::PagePool(page_pool_index) = issuer.get(handle as u64)? else { return None };
         issuer.remove(handle, right)?;
-        *reservation = Some(Self { memory_bank_index, handle, heap: super::guest_memory::HeapBudget::FULL });
+        *reservation = Some(Self { page_pool_index, handle, heap: super::guest_memory::HeapBudget::FULL });
         Some(())
     }
     pub fn cancel<const N: usize>(reservation: &mut Option<Self>, issuer: &mut CapabilityTable<N>, handle: usize) -> Option<()> {
         let current = reservation.as_ref()?;
         if current.handle != handle { return None; }
-        issuer.install(handle, CapabilityRight::MemoryBank(current.memory_bank_index))?;
+        issuer.install(handle, CapabilityRight::PagePool(current.page_pool_index))?;
         *reservation = None;
         Some(())
     }
@@ -200,30 +200,30 @@ mod tests {
     fn bank_discovery_follows_live_handles_in_a_sparse_namespace() {
         let mut issuer = CapabilityTable::<9>::new();
         issuer.install(1, CapabilityRight::Namespace(VmId(0))).unwrap();
-        issuer.install(5, CapabilityRight::MemoryBank(1)).unwrap();
-        issuer.install(8, CapabilityRight::MemoryBank(0)).unwrap();
+        issuer.install(5, CapabilityRight::PagePool(1)).unwrap();
+        issuer.install(8, CapabilityRight::PagePool(0)).unwrap();
         let (mut first, mut second) = (None, None);
-        assert_eq!(issuer.free_bank(), Some(5));
-        MemoryBankReservation::reserve(&mut first, &mut issuer, 5).unwrap();
-        assert_eq!(issuer.free_bank(), Some(8));
-        MemoryBankReservation::reserve(&mut second, &mut issuer, 8).unwrap();
-        assert_eq!(issuer.free_bank(), None);
-        MemoryBankReservation::cancel(&mut first, &mut issuer, 5).unwrap();
-        assert_eq!(issuer.free_bank(), Some(5));
+        assert_eq!(issuer.free_page_pool(), Some(5));
+        PagePoolReservation::reserve(&mut first, &mut issuer, 5).unwrap();
+        assert_eq!(issuer.free_page_pool(), Some(8));
+        PagePoolReservation::reserve(&mut second, &mut issuer, 8).unwrap();
+        assert_eq!(issuer.free_page_pool(), None);
+        PagePoolReservation::cancel(&mut first, &mut issuer, 5).unwrap();
+        assert_eq!(issuer.free_page_pool(), Some(5));
     }
     #[test]
     fn cancelling_a_bank_discards_its_heap_budget_only_on_success() {
         use super::super::guest_memory::HeapBudget;
         let mut issuer = CapabilityTable::<2>::new();
-        issuer.install(1, CapabilityRight::MemoryBank(0)).unwrap();
+        issuer.install(1, CapabilityRight::PagePool(0)).unwrap();
         let mut reservation = None;
-        MemoryBankReservation::reserve(&mut reservation, &mut issuer, 1).unwrap();
+        PagePoolReservation::reserve(&mut reservation, &mut issuer, 1).unwrap();
         let small = HeapBudget::pages(1).unwrap();
         reservation.as_mut().unwrap().heap = small;
-        assert!(MemoryBankReservation::cancel(&mut reservation, &mut issuer, 0).is_none());
+        assert!(PagePoolReservation::cancel(&mut reservation, &mut issuer, 0).is_none());
         assert_eq!(reservation.unwrap().heap, small);
-        MemoryBankReservation::cancel(&mut reservation, &mut issuer, 1).unwrap();
-        MemoryBankReservation::reserve(&mut reservation, &mut issuer, 1).unwrap();
+        PagePoolReservation::cancel(&mut reservation, &mut issuer, 1).unwrap();
+        PagePoolReservation::reserve(&mut reservation, &mut issuer, 1).unwrap();
         assert_eq!(reservation.unwrap().heap, HeapBudget::FULL);
     }
     #[test]
@@ -449,17 +449,17 @@ impl<const N: usize> ContainerTable<N> {
     // Called under the manager lock after every member has quiesced and
     // its capability space was cleared. Only unbound banks are refundable.
     pub fn finish_stop<const H: usize>(&mut self, leader: VmId,
-        owners: &[ContainerMembership; N], banks: &mut [Option<MemoryBankReservation>; N],
+        owners: &[ContainerMembership; N], banks: &mut [Option<PagePoolReservation>; N],
         issuer: &mut CapabilityTable<H>, created: impl Fn(VmId) -> bool) -> Option<()> {
         let state_entry @ ContainerState::Stopping(_) = self.leaders.get_mut(leader.0)? else { return None; };
         let owner = Some(leader);
         if owners[leader.0].owner() != owner { return None; }
         let mut launched = false;
-        for (vm, memory_bank_index) in banks.iter_mut().enumerate() {
+        for (vm, page_pool_index) in banks.iter_mut().enumerate() {
             if owners[vm].owner() != owner { continue; }
             launched |= created(VmId(vm));
-            if let Some(reservation) = *memory_bank_index {
-                MemoryBankReservation::cancel(memory_bank_index, issuer, reservation.handle)?;
+            if let Some(reservation) = *page_pool_index {
+                PagePoolReservation::cancel(page_pool_index, issuer, reservation.handle)?;
             }
         }
         if launched {
@@ -483,9 +483,9 @@ fn cancelling_before_launch_returns_only_the_groups_reservations() {
     owners[2].claim(VmId(2), false, false).unwrap();
     let mut banks = [None; 3];
     let mut issuer = CapabilityTable::<3>::new();
-    for (i, memory_bank_index) in banks.iter_mut().enumerate() {
-        issuer.install(i, CapabilityRight::MemoryBank(i)).unwrap();
-        MemoryBankReservation::reserve(memory_bank_index, &mut issuer, i).unwrap();
+    for (i, page_pool_index) in banks.iter_mut().enumerate() {
+        issuer.install(i, CapabilityRight::PagePool(i)).unwrap();
+        PagePoolReservation::reserve(page_pool_index, &mut issuer, i).unwrap();
     }
     let grants = ContainerGrants { attach_fork_vm: true, managed_exec: true };
     let token = containers.create_with_grants(VmId(1), &owners[1], grants).unwrap();
@@ -497,7 +497,7 @@ fn cancelling_before_launch_returns_only_the_groups_reservations() {
     containers.finish_stop(VmId(1), &owners, &mut banks, &mut issuer, |_| false).unwrap();
     for i in 0..2 {
         assert_eq!(owners[i].owner(), None);
-        assert_eq!(issuer.get(i as u64), Some(CapabilityRight::MemoryBank(i)));
+        assert_eq!(issuer.get(i as u64), Some(CapabilityRight::PagePool(i)));
         assert!(banks[i].is_none());
     }
     assert_eq!(owners[2].owner(), Some(VmId(2)));

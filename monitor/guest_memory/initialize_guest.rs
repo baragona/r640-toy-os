@@ -67,7 +67,7 @@ impl ExtendedPageTable {
         if let Some(backing_pages) = ram.high() {
             let mut low = false;
             let private_low_image = matches!(component, ComponentKind::Process(grants) if grants.private_low_image);
-            if MEMORY_BANK_BASE == STACK_TOP && private_low_image && u16_at(elf, 16)? == 2 {
+            if PAGE_POOL_BASE == STACK_TOP && private_low_image && u16_at(elf, 16)? == 2 {
                 let ph = usize::try_from(u64_at(elf, 32)?).ok()?;
                 for i in 0..usize::from(u16_at(elf, 56)?) {
                     let h = elf.get(ph.checked_add(i * 56)?..)?.get(..56)?;

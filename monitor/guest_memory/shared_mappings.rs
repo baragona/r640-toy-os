@@ -29,7 +29,7 @@ const fn anonymous_frames(pages_per_table: usize, banks: usize, budget: Option<&
     frames
 }
 const FRAMES: usize = if ENABLED {
-    anonymous_frames(FRAME_COUNT, super::MEMORY_BANKS, LAUNCH.shared_anon_frames)
+    anonymous_frames(FRAME_COUNT, super::PAGE_POOLS, LAUNCH.shared_anon_frames)
 } else { 0 };
 
 #[test]
@@ -41,7 +41,7 @@ fn shared_frame_budget_is_independent_of_file_alias_entries() {
     assert!(frames + 4096 <= u16::MAX as usize);
 }
 
-const _: () = assert!(FRAMES + guest_memory_layout::FILE_PAGES <= u16::MAX as usize && super::MEMORY_BANKS <= u8::MAX as usize);
+const _: () = assert!(FRAMES + guest_memory_layout::FILE_PAGES <= u16::MAX as usize && super::PAGE_POOLS <= u8::MAX as usize);
 
 #[repr(C, align(4096))]
 struct FramePool([[AtomicU8; PAGE]; FRAMES]);

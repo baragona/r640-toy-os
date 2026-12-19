@@ -846,12 +846,12 @@ mod tsc_ticks {
 fn physical_bank_assignment_has_one_owner() {
     static FIRST: GuestRam = GuestRam::new();
     static SECOND: GuestRam = GuestRam::new();
-    assert!(FIRST.assign_bank(guest_memory::MEMORY_BANKS).is_none());
+    assert!(FIRST.assign_page_pool(guest_memory::PAGE_POOLS).is_none());
     assert!(FIRST.high().is_none());
-    FIRST.assign_bank(0).unwrap();
+    FIRST.assign_page_pool(0).unwrap();
     assert!(FIRST.high().is_some());
-    assert!(FIRST.assign_bank(0).is_none());
-    assert!(SECOND.assign_bank(0).is_none());
+    assert!(FIRST.assign_page_pool(0).is_none());
+    assert!(SECOND.assign_page_pool(0).is_none());
     assert!(SECOND.high().is_none());
     let mut ept = ExtendedPageTable::new();
     ept.init(&FIRST, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
@@ -861,10 +861,10 @@ fn physical_bank_assignment_has_one_owner() {
     assert!(address >= guest_memory::STACK_TOP);
     assert!(FIRST.write(address, &[77]));
     assert!(ept.reclaim(&FIRST, Some(1)).is_none());
-    assert!(SECOND.assign_bank(0).is_none());
+    assert!(SECOND.assign_page_pool(0).is_none());
     ept.reclaim(&FIRST, Some(0)).unwrap();
     assert!(FIRST.high().is_none());
-    SECOND.assign_bank(0).unwrap();
+    SECOND.assign_page_pool(0).unwrap();
     let mut byte = [1];
     assert!(SECOND.read(address, &mut byte));
     assert_eq!(byte, [0]);

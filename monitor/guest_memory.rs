@@ -13,7 +13,7 @@ mod timed_endpoints;
 mod private_frames;
 pub mod file_payload;
 #[cfg(not(test))]
-type FirmwareFrames = private_frames::PrivateFrames<'static, { (LINUX_END - MEMORY_BANK_BASE).div_ceil(STACK_TOP) }, STACK_TOP>;
+type FirmwareFrames = private_frames::PrivateFrames<'static, { (LINUX_END - PAGE_POOL_BASE).div_ceil(STACK_TOP) }, STACK_TOP>;
 mod page_entries;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum EptDomain {}
@@ -189,7 +189,7 @@ const _: () = assert!(launch_packet_limits::INITIAL_STACK_END >= super::guest_me
 const HIGH_BASE: usize = super::guest_memory_layout::SERVICE_STORAGE_BASE;
 // A process can start a fixed ELF whose PT_LOAD crosses the normal shared-mmap
 // window. Its own bank backs those pages exclusively for that executable.
-const MEMORY_BANK_BASE: usize = if super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::LAUNCH.container { STACK_TOP } else { HIGH_BASE };
+const PAGE_POOL_BASE: usize = if super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::LAUNCH.container { STACK_TOP } else { HIGH_BASE };
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
 pub const HAS_JIT_RESERVATION: bool = LAUNCH.reserve_jit_range;
@@ -304,14 +304,14 @@ impl FileViews {
 }
 // Reserve multi-process banks through UEFI. Even small banks exceed the
 // EFI image size limit when multiplied by enough workers.
-const FIRMWARE_BANKS: bool = super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::PRIVATE_ETHERNET;
-const STATIC_BANK_BYTES: usize = if FIRMWARE_BANKS { 0 } else { LINUX_END - MEMORY_BANK_BASE };
+const FIRMWARE_PAGE_POOLS: bool = super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::PRIVATE_ETHERNET;
+const STATIC_PAGE_POOL_BYTES: usize = if FIRMWARE_PAGE_POOLS { 0 } else { LINUX_END - PAGE_POOL_BASE };
 #[cfg(not(test))]
-pub(crate) fn reserve_fork_vm_banks(mut allocate: impl FnMut(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
-    if FIRMWARE_BANKS {
-        for backing_pages in &BANKS {
-            let bytes = allocate(LINUX_END - MEMORY_BANK_BASE)?;
-            if bytes.len() != LINUX_END - MEMORY_BANK_BASE || bytes.as_ptr() as usize % PAGE != 0 { return None; }
+pub(crate) fn reserve_fork_vm_page_pools(mut allocate: impl FnMut(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
+    if FIRMWARE_PAGE_POOLS {
+        for backing_pages in &PAGE_POOL_STORAGE {
+            let bytes = allocate(LINUX_END - PAGE_POOL_BASE)?;
+            if bytes.len() != LINUX_END - PAGE_POOL_BASE || bytes.as_ptr() as usize % PAGE != 0 { return None; }
             backing_pages.8.wait(|backing| if backing.is_some() { None } else { *backing = Some(FirmwareFrames::new(bytes)?); Some(()) })?;
         }
     }
@@ -321,7 +321,7 @@ pub(crate) fn reserve_fork_vm_banks(mut allocate: impl FnMut(usize) -> Option<&'
 mod test_backing;
 #[repr(C, align(4096))]
 pub struct LinuxPages(
-    #[cfg(not(test))] [AtomicU8; STATIC_BANK_BYTES],
+    #[cfg(not(test))] [AtomicU8; STATIC_PAGE_POOL_BYTES],
     #[cfg(test)] test_backing::TestBacking,
     [AtomicU8; JIT_BYTES],
     AtomicUsize,
@@ -364,7 +364,7 @@ enum PageTransfer<'a> {
 impl PageTransfer<'_> {
     fn apply(self, backing_pages: &mut [AtomicU8], addr: usize) -> Option<()> {
         if addr % PAGE != 0 { return None; }
-        let offset = addr.checked_sub(MEMORY_BANK_BASE)?;
+        let offset = addr.checked_sub(PAGE_POOL_BASE)?;
         let page: &mut [AtomicU8; PAGE] = backing_pages
             .get_mut(offset..offset.checked_add(PAGE)?)?.try_into().ok()?;
         // With exclusive access, eight adjacent byte operations compile into
@@ -403,16 +403,16 @@ fn stopped_page_transfer_checks_the_entire_bank_span() {
     let mut backing_pages = [const { AtomicU8::new(0x55) }; 3 * PAGE - 1];
     let mut page = [0; PAGE];
     for (i, b) in page.iter_mut().enumerate() { *b = i as u8; }
-    for bad in [MEMORY_BANK_BASE - PAGE, MEMORY_BANK_BASE + 1, MEMORY_BANK_BASE + 2 * PAGE, usize::MAX & !(PAGE - 1)] {
+    for bad in [PAGE_POOL_BASE - PAGE, PAGE_POOL_BASE + 1, PAGE_POOL_BASE + 2 * PAGE, usize::MAX & !(PAGE - 1)] {
         assert!(PageTransfer::Write(&page).apply(&mut backing_pages, bad).is_none());
     }
     assert!(backing_pages.iter().all(|b| b.load(Relaxed) == 0x55));
-    PageTransfer::Write(&page).apply(&mut backing_pages, MEMORY_BANK_BASE + PAGE).unwrap();
+    PageTransfer::Write(&page).apply(&mut backing_pages, PAGE_POOL_BASE + PAGE).unwrap();
     for (i, byte) in backing_pages[PAGE..2 * PAGE].iter().enumerate() {
         assert_eq!(byte.load(Relaxed), page[i]);
     }
     let mut copy = [0; PAGE];
-    PageTransfer::Read(&mut copy).apply(&mut backing_pages, MEMORY_BANK_BASE + PAGE).unwrap();
+    PageTransfer::Read(&mut copy).apply(&mut backing_pages, PAGE_POOL_BASE + PAGE).unwrap();
     assert_eq!(copy, page);
     assert!(backing_pages[..PAGE].iter().chain(&backing_pages[2 * PAGE..]).all(|b| b.load(Relaxed) == 0x55));
 }
@@ -421,7 +421,7 @@ impl LinuxPages {
     // Keep shared views scoped to the bank lock.
     fn with_bytes<T>(&self, range: core::ops::Range<usize>, f: impl FnOnce(&[AtomicU8]) -> T) -> Option<T> {
         #[cfg(not(test))]
-        if FIRMWARE_BANKS { return self.8.wait(|backing| Some(f(backing.as_mut()?.expose(range)?))); }
+        if FIRMWARE_PAGE_POOLS { return self.8.wait(|backing| Some(f(backing.as_mut()?.expose(range)?))); }
         Some(f(self.0.get(range)?))
     }
 
@@ -429,19 +429,19 @@ impl LinuxPages {
     // entire span before clearing, then publish the PTEs after releasing it.
     fn reset_bytes(&self, end: usize, reset: MemoryReset) -> Option<()> {
         #[cfg(not(test))]
-        if FIRMWARE_BANKS {
-            return self.8.wait(|frames| frames.as_mut()?.reset(end.checked_sub(MEMORY_BANK_BASE)?, reset));
+        if FIRMWARE_PAGE_POOLS {
+            return self.8.wait(|frames| frames.as_mut()?.reset(end.checked_sub(PAGE_POOL_BASE)?, reset));
         }
-        self.clear_bytes(MEMORY_BANK_BASE, match reset {
+        self.clear_bytes(PAGE_POOL_BASE, match reset {
             MemoryReset::Exec => end,
             MemoryReset::Reclaim => LINUX_END,
         })
     }
 
     fn clear_bytes(&self, start: usize, end: usize) -> Option<()> {
-        let range = start.checked_sub(MEMORY_BANK_BASE)?..end.checked_sub(MEMORY_BANK_BASE)?;
+        let range = start.checked_sub(PAGE_POOL_BASE)?..end.checked_sub(PAGE_POOL_BASE)?;
         #[cfg(not(test))]
-        if FIRMWARE_BANKS {
+        if FIRMWARE_PAGE_POOLS {
             return self.8.wait(|backing| backing.as_mut()?.clear(range));
         }
         for byte in self.0.get(range)? { byte.store(0, Relaxed); }
@@ -451,7 +451,7 @@ impl LinuxPages {
     pub const fn new() -> Self {
         Self(
             #[cfg(not(test))]
-            [const { AtomicU8::new(0) }; STATIC_BANK_BYTES],
+            [const { AtomicU8::new(0) }; STATIC_PAGE_POOL_BYTES],
             #[cfg(test)]
             test_backing::TestBacking::new(),
             [const { AtomicU8::new(0) }; JIT_BYTES],
@@ -466,10 +466,10 @@ impl LinuxPages {
     }
 }
 
-pub const MEMORY_BANKS: usize = super::guest_memory_layout::ADDITIONAL_PROCESSES + super::guest_memory_layout::FORK_VM_COUNT + super::guest_memory_layout::PRIVATE_ETHERNET as usize + 1 + (LAUNCH.auxiliary.has_storage_pair() || super::guest_memory_layout::EXEC_CHILD) as usize
+pub const PAGE_POOLS: usize = super::guest_memory_layout::ADDITIONAL_PROCESSES + super::guest_memory_layout::FORK_VM_COUNT + super::guest_memory_layout::PRIVATE_ETHERNET as usize + 1 + (LAUNCH.auxiliary.has_storage_pair() || super::guest_memory_layout::EXEC_CHILD) as usize
     + (LAUNCH.auxiliary.has_storage_pair() || LAUNCH.auxiliary.has_fork_group() || LAUNCH.auxiliary.has_stream_writer()) as usize;
-static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false) }; MEMORY_BANKS];
-static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
+static BANK_CLAIMED: [AtomicBool; PAGE_POOLS] = [const { AtomicBool::new(false) }; PAGE_POOLS];
+static PAGE_POOL_STORAGE: [LinuxPages; PAGE_POOLS] = [const { LinuxPages::new() }; PAGE_POOLS];
 
 pub type ImageFiles = &'static [(&'static str, &'static [u8])];
 // A process and every fork using its grant share one boot allocation.
@@ -656,15 +656,15 @@ impl GuestRam {
     pub fn high(&self) -> Option<&'static LinuxPages> {
         #[cfg(test)]
         if self.12.is_some() { return self.12; }
-        BANKS.get(self.3.load(core::sync::atomic::Ordering::Acquire))
+        PAGE_POOL_STORAGE.get(self.3.load(core::sync::atomic::Ordering::Acquire))
     }
     // The manager consumes the bank's unique grant on successful assignment.
-    pub fn assign_bank(&self, memory_bank_index: usize) -> Option<()> {
+    pub fn assign_page_pool(&self, page_pool_index: usize) -> Option<()> {
         use core::sync::atomic::Ordering::{Acquire, Release};
         if self.high().is_some() { return None; }
-        let claim = BANK_CLAIMED.get(memory_bank_index)?;
+        let claim = BANK_CLAIMED.get(page_pool_index)?;
         claim.compare_exchange(false, true, Acquire, Relaxed).ok()?;
-        if self.3.compare_exchange(usize::MAX, memory_bank_index, Release, Relaxed).is_err() {
+        if self.3.compare_exchange(usize::MAX, page_pool_index, Release, Relaxed).is_err() {
             // Another grant won this VM. No mapping has exposed our bank.
             claim.store(false, Release);
             return None;
@@ -822,7 +822,7 @@ impl GuestRam {
         if (STACK_TOP..HIGH_BASE).contains(&addr) && !self.low_elf() { return None; }
         if addr < STACK_TOP { return self.low_bytes(addr, len).map(f); }
         if addr.checked_add(len)? > self.limit() { return None; }
-        let start = addr.checked_sub(MEMORY_BANK_BASE)?;
+        let start = addr.checked_sub(PAGE_POOL_BASE)?;
         self.high()?.with_bytes(start..start.checked_add(len)?, f)
     }
     pub(super) fn low_bytes(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
@@ -873,7 +873,7 @@ impl GuestRam {
         // each VM's own supervisor structures, resource grants and EPT pointers.
         let pages = (LINUX_USER_START..super::guest_memory_layout::BASE).step_by(PAGE)
             .chain((STACK_TOP - LINUX_STACK_BYTES..STACK_TOP).step_by(PAGE))
-            .chain(((if self.low_elf() { MEMORY_BANK_BASE } else { HIGH_BASE })..self.private_end()).step_by(PAGE));
+            .chain(((if self.low_elf() { PAGE_POOL_BASE } else { HIGH_BASE })..self.private_end()).step_by(PAGE));
         for addr in pages {
             let index = addr / PAGE;
             let flags = self.1[index].load(Relaxed);
@@ -934,7 +934,7 @@ impl GuestRam {
         // Never nest the source and destination bank locks.
         let mut page = [0; PAGE];
         #[cfg(not(test))]
-        if FIRMWARE_BANKS && addr >= HIGH_BASE && addr < self.private_end() && addr < destination_ram.private_end() {
+        if FIRMWARE_PAGE_POOLS && addr >= HIGH_BASE && addr < self.private_end() && addr < destination_ram.private_end() {
             self.high()?.8.wait(|backing_pages| backing_pages.as_mut()?.transfer(addr, PageTransfer::Read(&mut page)))?;
             return destination_ram.high()?.8.wait(|backing_pages| backing_pages.as_mut()?.transfer(addr, PageTransfer::Write(&page)));
         }
@@ -1042,7 +1042,7 @@ impl GuestRam {
         [self.4.load(Relaxed), floor, free, largest]
     }
     fn low_elf(&self) -> bool {
-        MEMORY_BANK_BASE == STACK_TOP && self.high().is_some_and(|backing_pages| backing_pages.7.load(Relaxed))
+        PAGE_POOL_BASE == STACK_TOP && self.high().is_some_and(|backing_pages| backing_pages.7.load(Relaxed))
     }
     fn shared(&self) -> Option<&'static shared_mappings::SharedPageMappings> {
         // Only the single-table window competes with a low ET_EXEC segment.
@@ -1504,8 +1504,8 @@ impl ExtendedPageTable {
         self.storage = None;
         ram.revoke_storage();
         ram.11.wait(|ranges| *ranges = SparsePages::EMPTY);
-        if let Some(memory_bank_index) = expected {
-            let claimed = BANK_CLAIMED.get(memory_bank_index)?;
+        if let Some(page_pool_index) = expected {
+            let claimed = BANK_CLAIMED.get(page_pool_index)?;
             ram.3.store(usize::MAX, Release);
             claimed.store(false, Release);
         }
@@ -1894,17 +1894,17 @@ fn exec_clears_the_addressable_bank_and_reclaim_clears_the_tail() {
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     let end = RAM.limit();
     let mut ept = ExtendedPageTable::new();
-    let last = end - MEMORY_BANK_BASE - 1;
+    let last = end - PAGE_POOL_BASE - 1;
     HIGH.0[last].store(1, Relaxed);
-    HIGH.0[LINUX_END - MEMORY_BANK_BASE - 1].store(2, Relaxed);
+    HIGH.0[LINUX_END - PAGE_POOL_BASE - 1].store(2, Relaxed);
     ept.scrub(&RAM, MemoryReset::Exec).unwrap();
     assert_eq!(HIGH.0[last].load(Relaxed), 0);
     if end < LINUX_END {
         assert!(RAM.physical(end).is_none());
-        assert_eq!(HIGH.0[LINUX_END - MEMORY_BANK_BASE - 1].load(Relaxed), 2);
+        assert_eq!(HIGH.0[LINUX_END - PAGE_POOL_BASE - 1].load(Relaxed), 2);
     }
     ept.reclaim(&RAM, None).unwrap();
-    assert_eq!(HIGH.0[LINUX_END - MEMORY_BANK_BASE - 1].load(Relaxed), 0);
+    assert_eq!(HIGH.0[LINUX_END - PAGE_POOL_BASE - 1].load(Relaxed), 0);
 }
 
 // Return the length including the terminator so two pathnames can be packed

@@ -47,7 +47,7 @@ the old one.
 | cpu_run_queue | Runnable vCPUs on one core | =run_queue =runqueue | |
 | cpu_assignment | Subset of a thread group a vCPU may run | =run_partition =partition_threads | |
 | region | Contiguous range of guest pages covered by one grant | | |
-| memory_bank | Pages or page tables reserved for one owner | =bank =bankreservation =bank_base =bank_fork_vms | page_pool |
+| page_pool | Pages or page tables reserved for one owner | =bank =bankreservation =bank_base =bank_fork_vms =memory_bank =memorybank | |
 | image | OCI image, used byte for byte as an immutable input | | |
 | peer | The other domain on a grant or stream | | |
 | rpc_endpoint_table | A domain's RPC endpoint pages and their routing and timing state | | |

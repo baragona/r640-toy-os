@@ -51,7 +51,7 @@ pub const SET_HEAP_PAGES: u32 = 0x4000_8900;
 
 pub const ASSIGN_MEMORY: u32 = 0x4000_8a00;
 // Return a currently available memory-bank handle in the manager namespace.
-pub const FREE_MEMORY_BANK: u32 = 0x4000_8c00;
+pub const FREE_PAGE_POOL: u32 = 0x4000_8c00;
 pub const CANCEL_MEMORY: u32 = 0x4000_8b00;
 
 // CREATE_CONTAINER takes a namespace and grants; ATTACH_PROCESS_VM takes

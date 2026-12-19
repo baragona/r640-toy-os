@@ -29,7 +29,7 @@ impl<'a, const COUNT: usize, const BYTES: usize> PrivateFrames<'a, COUNT, BYTES>
     }
 
     pub(super) fn transfer(&mut self, addr: usize, transfer: super::PageTransfer<'_>) -> Option<()> {
-        let start = addr.checked_sub(super::MEMORY_BANK_BASE)?;
+        let start = addr.checked_sub(super::PAGE_POOL_BASE)?;
         self.expose(start..start.checked_add(super::PAGE)?)?;
         transfer.apply(self.bytes, addr)
     }
@@ -121,15 +121,15 @@ fn selective_resets_match_full_clears_across_reuse() {
 
 #[test]
 fn stopped_page_copy_marks_the_destination_for_exec() {
-    use super::{MemoryReset, PageTransfer, MEMORY_BANK_BASE, PAGE};
+    use super::{MemoryReset, PageTransfer, PAGE_POOL_BASE, PAGE};
     let mut bytes = [const { AtomicU8::new(0) }; 2 * PAGE];
     let mut frames = PrivateFrames::<2, PAGE>::new(&mut bytes).unwrap();
     frames.reset(2 * PAGE, MemoryReset::Exec).unwrap();
-    frames.transfer(MEMORY_BANK_BASE + PAGE, PageTransfer::Write(&[1; PAGE])).unwrap();
+    frames.transfer(PAGE_POOL_BASE + PAGE, PageTransfer::Write(&[1; PAGE])).unwrap();
     assert_eq!(frames.exposed, [0, 1]);
     frames.reset(2 * PAGE, MemoryReset::Exec).unwrap();
     let mut out = [1; PAGE];
-    frames.transfer(MEMORY_BANK_BASE + PAGE, PageTransfer::Read(&mut out)).unwrap();
+    frames.transfer(PAGE_POOL_BASE + PAGE, PageTransfer::Read(&mut out)).unwrap();
     assert_eq!(out, [0; PAGE]);
 }
 
