@@ -561,9 +561,14 @@ impl OpenFiles {
         if path.starts_with(b"/") && LAUNCH.linux_runtime_file.is_some_and(|allowed| path == allowed.as_bytes()) {
             return Some(path);
         }
-        let canonical = path.strip_prefix(b"/var").unwrap_or(path);
-        if let Some(name) = canonical.strip_prefix(b"/run/") {
-            return (!matches!(name, b"" | b"." | b"..") && !name.contains(&b'/')).then_some(canonical);
+        let path = if path.starts_with(b"/var/run/") { &path[4..] } else { path };
+        if let Some(name) = path.strip_prefix(b"/run/") {
+            // The runtime root always exists. Nested files follow the same
+            // parent-directory checks as other private image writes.
+            if !name.contains(&b'/') {
+                return (!matches!(name, b"" | b"." | b"..") && !self.image_directory_exists(path))
+                    .then_some(path);
+            }
         }
         // Container writes use the service's private tmpfs. Never shadow
         // system namespaces, virtual nodes, image links or directories.

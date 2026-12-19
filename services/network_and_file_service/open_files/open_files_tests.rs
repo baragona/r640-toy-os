@@ -1289,3 +1289,21 @@ fn runtime_devices_shadow_image_placeholders() {
     let fd = u64::try_from(files.open(cwd, b"/dev/null", redirect)).unwrap();
     assert_eq!(files.write(fd, b"discard me"), Ok(10));
 }
+
+#[test]
+fn nested_runtime_lock_uses_the_same_inode_through_both_aliases() {
+    if TEMP_FILES == 0 { return; }
+    let mut files = OpenFiles::with_test_entries(&[]);
+    files.image.empty_dirs = &[(0, "/run/service/")];
+    let cwd = u64::from(AT_FDCWD);
+    let lock = b"/run/service/socket.lock";
+    let alias = b"/var/run/service/socket.lock";
+    let exclusive = 0xc1; // O_WRONLY | O_CREAT | O_EXCL
+    let fd = files.create_temp(cwd, alias, exclusive, 0o600).unwrap();
+    assert!(fd >= 0);
+    assert_eq!(files.write(fd as u64, b"42"), Ok(2));
+    assert_eq!(files.create_temp(cwd, lock, exclusive, 0o600), Some(-17));
+    assert_eq!(files.unlink(lock), 0);
+    assert_eq!(files.create_temp(cwd, alias, 0, 0), None);
+    assert!(files.create_temp(cwd, b"/run/missing/socket.lock", exclusive, 0o600).is_none());
+}
