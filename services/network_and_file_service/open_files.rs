@@ -305,6 +305,13 @@ impl OpenFiles {
         files
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_links(links: &'static [(&'static [u8], &'static [u8])]) -> Self {
+        let mut files = Self::with_test_entries(&[]);
+        files.image.links = links;
+        files
+    }
+
     pub fn new() -> Self {
         Self::for_image(ImageDirectory {
             links: package::IMAGE_LINKS,
@@ -486,7 +493,15 @@ impl OpenFiles {
 
     // Resolve dot components before looking up a writable file. Check each
     // directory on the way so a missing prefix cannot be erased by "..".
-    pub fn mounted_path<'a>(&self, path: &'a [u8], out: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
+    pub fn resolve_path<'a>(
+        &self, path: &'a [u8], follow_final: bool,
+        image: &'a mut [u8; 256], mounted: &'a mut [u8; 256],
+    ) -> Result<&'a [u8], i64> {
+        let path = self.resolve_image_links(path, follow_final, image)?;
+        self.mounted_path(path, mounted).map_err(|errno| -errno)
+    }
+
+    fn mounted_path<'a>(&self, path: &'a [u8], out: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
         let Some(root) = mount_for_child(path) else { return Ok(path); };
         if !path.split(|&c| c == b'/').any(|part| matches!(part, b".." | b".")) { return Ok(path); }
         let slash = path.iter().rposition(|&c| c == b'/').ok_or(-2)?;

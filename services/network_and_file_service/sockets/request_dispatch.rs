@@ -187,19 +187,37 @@ impl SocketService<'_> {
             let end = p.iter().position(|&byte| byte == 0).unwrap_or(p.len());
             p.starts_with(b"/").then_some(&p[..end])
         });
-        match path {
-            None => -22,
-            Some(p) if nr == CONNECT => {
-                let result = self.events.unix_connect(fd, p);
-                if result == 0 {
-                    self.notified.fill(true);
-                }
-                result
+        let Some(path) = path else { return -22 };
+        let mut image = [0; 256];
+        let mut mounted = [0; 256];
+        let path = match self.files.resolve_path(path, nr == CONNECT, &mut image, &mut mounted) {
+            Ok(path) => path,
+            Err(errno) => return -errno,
+        };
+        if nr == CONNECT {
+            let result = self.events.unix_connect(fd, path);
+            if result == 0 {
+                self.notified.fill(true);
             }
-            Some(p) => match self.files.unix_socket_mode(p) {
-                Ok(mode) => self.events.unix_bind(fd, p, mode),
+            result
+        } else {
+            match self.files.unix_socket_mode(path) {
+                Ok(mode) => self.events.unix_bind(fd, path, mode),
                 Err(e) => e,
-            },
+            }
         }
     }
+}
+
+#[test]
+fn unix_socket_uses_the_same_name_for_bind_connect_and_unlink() {
+    static BUFFERS: SocketBuffers = SocketBuffers::new();
+    let mut service = SocketService::new(&BUFFERS);
+    service.files = crate::open_files::OpenFiles::with_test_links(&[(b"/alias", b"/tmp")]);
+    let listener = service.events.unix_socket(0) as u64;
+    let client = service.events.unix_socket(0) as u64;
+    assert_eq!(service.unix_address_call(BIND, listener, b"\x01\0/alias/test.sock"), 0);
+    assert_eq!(service.events.local_listen(listener, 1), 0);
+    assert_eq!(service.unix_address_call(CONNECT, client, b"\x01\0/tmp/test.sock"), 0);
+    assert_eq!(service.events.unix_unlink(b"/tmp/test.sock"), Some(0));
 }

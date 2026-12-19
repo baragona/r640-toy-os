@@ -104,11 +104,7 @@ impl PathScratch {
                 READLINK | UNLINK | UNLINKAT => false,
                 _ => true,
             };
-            let body = files.resolve_image_links(body, follow_final, &mut self.image)?;
-            match files.mounted_path(body, &mut self.resolved) {
-                Ok(path) => path,
-                Err(errno) => return Err(-errno),
-            }
+            files.resolve_path(body, follow_final, &mut self.image, &mut self.resolved)?
         } else {
             body
         };
