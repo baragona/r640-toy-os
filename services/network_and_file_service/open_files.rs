@@ -402,7 +402,6 @@ impl OpenFiles {
     // Only the configured mount itself and mkdir's mounted children can
     // occupy these slots. Image imports need no scan of the writable tree.
     fn temporary_directory_index(&self, path: &[u8]) -> Option<usize> {
-        if Some(path) != extra_mount() { mount_for_child(path)?; }
         self.temporary_directories.iter().position(|d| d.matches(path))
     }
 
@@ -602,7 +601,8 @@ impl OpenFiles {
             || FileNode::lookup(path).is_some() || self.image_link(path).is_some()
             || self.image_directory_exists(path) { return None; }
         let end = path.iter().rposition(|&b| b == b'/')?;
-        (end > 0 && self.image_directory_exists(&path[..end])).then_some(path)
+        (end > 0 && (self.image_directory_exists(&path[..end])
+            || self.temporary_directory_index(&path[..end]).is_some())).then_some(path)
     }
 
     fn temporary_index(&self, name: &[u8]) -> Option<usize> {
@@ -761,7 +761,7 @@ impl OpenFiles {
             if self.hidden == self.whiteouts.len() { return Some(-28); }
         }
         if mount_for_child(key).is_some() && !self.temporary_parent_exists(path) { return Some(-2); }
-        if mount_for_child(key).is_some() && self.temporary_directory_index(key).is_some() { return Some(-17); }
+        if self.temporary_directory_index(key).is_some() { return Some(-17); }
         if existing.is_some() && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return Some(-17); }
         if flags & !(O_CREAT | O_EXCL | O_TRUNC | O_NOCTTY | O_NONBLOCK | 0x400 | 0x80000 | 0x20000 | 0x8000 | 3) != 0
             || flags & 3 == 3 || flags & O_TRUNC != 0 && flags & 3 == 0 { return Some(-22); }
@@ -1077,12 +1077,17 @@ impl OpenFiles {
     pub fn mkdir(&mut self, path: &[u8], mode: u32) -> i64 {
         let path = directory_key(path);
         if FileNode::lookup(path).is_some() || self.image.first_child(path).is_some() { return -17; }
-        if Some(path) == extra_mount() { return -17; }
-        let Some(root) = mount_for_child(path) else { return -30; };
-        let name = &path[root.len()+1..];
+        if Some(path) == extra_mount() || self.visible_file_index(path).is_some()
+            || self.image_link(path).is_some() { return -17; }
+        let name = match mount_for_child(path) {
+            Some(root) if self.temporary_parent_exists(path) => &path[root.len()+1..],
+            Some(_) => return -2,
+            None if self.writable_file_key(path) == Some(path) => &path[1..],
+            None => return -30,
+        };
         if name.is_empty() || matches!(name, b"." | b"..") { return -17; }
         if name.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b".."))
-            || !self.temporary_parent_exists(path) { return -2; }
+        { return -2; }
         if self.temporary_index(path).is_some() || self.temporary_directory_index(path).is_some() {
             return -17;
         }
@@ -1301,8 +1306,8 @@ impl OpenFiles {
     pub fn remove_directory(&mut self, path: &[u8], events: &impl SocketPaths) -> i64 {
         let path = directory_key(path);
         if Some(path) == extra_mount() { return -16; }
-        if mount_for_child(path).is_none() { return -30; }
         let Some(index) = self.temporary_directory_index(path) else {
+            if mount_for_child(path).is_none() { return -30; }
             return if self.temporary_index(path).is_some() { -20 } else { -2 };
         };
         let below = |path: &[u8], parent: &[u8]| path.strip_prefix(parent).is_some_and(|rest| rest.starts_with(b"/"));
@@ -1674,7 +1679,15 @@ impl OpenFiles {
                 }
                 Some((private_base + i + 1, name, FileNode::Temporary(i).inode(), 8))
             });
-        for (next, name, inode, kind) in private {
+        let dir_base = private_base + self.temporary.len();
+        let dirs = self.temporary_directories.iter().enumerate().skip(output.pos.saturating_sub(dir_base))
+            .filter_map(|(i, dir)| {
+                let path = &dir.name[..dir.length];
+                let name = path.strip_prefix(directory?)?.strip_prefix(b"/")?;
+                if name.is_empty() || name.contains(&b'/') || Some(path) == extra_mount() { return None; }
+                Some((dir_base + i + 1, name, FileNode::RuntimeDirectory(i).inode(), 4))
+            });
+        for (next, name, inode, kind) in private.chain(dirs) {
             if !output.push(next, name, inode, kind)? { break; }
         }
         Ok(())

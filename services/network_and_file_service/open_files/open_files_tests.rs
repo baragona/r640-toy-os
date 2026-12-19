@@ -1351,3 +1351,29 @@ fn private_image_output_can_be_published_by_rename() {
     assert_eq!(files.unlink(b"/settings/default"), 0);
     assert_eq!(files.access(cwd, b"/settings/default", 0), -2);
 }
+
+#[test]
+fn private_directories_extend_the_image_without_changing_it() {
+    let mut files = OpenFiles::for_image(ImageDirectory {
+        links: &[], executables: &[], empty_dirs: &[], cwd: b"/",
+        files: &[("/assets/index", 17)],
+    }, WritableStorage::new());
+    let cwd = u64::from(AT_FDCWD);
+    assert_eq!(files.mkdir(b"/proc/hidden", 0o755), -30);
+    assert_eq!(files.mkdir(b"/assets/index", 0o755), -17);
+    assert_eq!(files.mkdir(b"/assets/cache", 0o755), 0);
+    assert_eq!(files.mkdir(b"/assets/cache/items", 0o755), 0);
+    let dir = files.open(cwd, b"/assets", 0x10000) as u64;
+    let mut data = [0; 256];
+    let n = files.entries(dir, &mut data).unwrap();
+    assert_eq!(data[..n].windows(5).filter(|s| *s == b"cache").count(), 1);
+    let path = b"/assets/cache/items/item";
+    let fd = files.create_temp(cwd, path, 0x42, 0o644).unwrap();
+    assert_eq!(files.write(fd as u64, b"abc"), Ok(3));
+    assert_eq!(files.close(fd as u64), 0);
+    assert_eq!(files.remove_directory(b"/assets/cache/items", &NoSocketPaths), -39);
+    assert_eq!(files.unlink(path), 0);
+    assert_eq!(files.remove_directory(b"/assets/cache/items", &NoSocketPaths), 0);
+    assert_eq!(files.remove_directory(b"/assets/cache", &NoSocketPaths), 0);
+    assert_eq!(files.access(cwd, b"/assets/cache", 0), -2);
+}
