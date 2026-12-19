@@ -14,7 +14,7 @@ pub(super) enum EptPermissions {
 // a host address to an owned page, after resolving the backing object.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-struct HostPhys(u64);
+struct HostPhysAddr(u64);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -25,13 +25,13 @@ pub(crate) struct GuestPhysAddr(pub usize);
 pub(crate) struct GuestVirt(pub usize);
 
 #[derive(Clone, Copy)]
-pub(super) struct OwnedPage(HostPhys);
+pub(super) struct OwnedPage(HostPhysAddr);
 impl OwnedPage {
     pub fn ram(ram: &GuestRam, GuestPhysAddr(page): GuestPhysAddr) -> Option<Self> {
         if page % PAGE != 0 {
             return None;
         }
-        ram.with_backing(page, PAGE, |bytes| Self(HostPhys(bytes.as_ptr() as u64)))
+        ram.with_backing(page, PAGE, |bytes| Self(HostPhysAddr(bytes.as_ptr() as u64)))
     }
     // The private heap is one contiguous bank. Keep the bank pinned while
     // installing its leaves, and derive every frame from the checked slice.
@@ -41,29 +41,29 @@ impl OwnedPage {
             || start >= end || end > ram.heap_end() { return None; }
         ram.with_backing(start, end - start, |bytes| {
             for (index, frame) in bytes.chunks_exact(PAGE).enumerate() {
-                install(start + index * PAGE, Self(HostPhys(frame.as_ptr() as u64)))?;
+                install(start + index * PAGE, Self(HostPhysAddr(frame.as_ptr() as u64)))?;
             }
             Some(())
         })?
     }
     pub fn jit(ram: &GuestRam, index: usize) -> Option<Self> {
-        Some(Self(HostPhys(ram.high()?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64)))
+        Some(Self(HostPhysAddr(ram.high()?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64)))
     }
     pub(super) fn shared_data(frame: &super::shared_mappings::SharedFrame, writable: bool) -> EptLeaf {
-        Self(HostPhys(frame.address())).leaf(if writable { EptPermissions::Write } else { EptPermissions::Read })
+        Self(HostPhysAddr(frame.address())).leaf(if writable { EptPermissions::Write } else { EptPermissions::Read })
     }
     pub fn clock() -> EptLeaf {
-        Self(HostPhys(core::ptr::from_ref(&super::CLOCK) as u64)).leaf(EptPermissions::Read)
+        Self(HostPhysAddr(core::ptr::from_ref(&super::CLOCK) as u64)).leaf(EptPermissions::Read)
     }
     pub fn vdso() -> EptLeaf {
-        Self(HostPhys(super::VDSO_CODE.0.as_ptr() as u64)).leaf(EptPermissions::Execute)
+        Self(HostPhysAddr(super::VDSO_CODE.0.as_ptr() as u64)).leaf(EptPermissions::Execute)
     }
     pub fn shim_code() -> EptLeaf {
-        Self(HostPhys(super::SHIM.0.as_ptr() as u64)).leaf(EptPermissions::Execute)
+        Self(HostPhysAddr(super::SHIM.0.as_ptr() as u64)).leaf(EptPermissions::Execute)
     }
     pub fn shim_data(index: usize) -> Option<EptLeaf> {
         let page = super::SHIM.0.chunks_exact(PAGE).nth(index)?;
-        (index >= 2).then(|| Self(HostPhys(page.as_ptr() as u64)).leaf(EptPermissions::Read))
+        (index >= 2).then(|| Self(HostPhysAddr(page.as_ptr() as u64)).leaf(EptPermissions::Read))
     }
     pub fn rpc_page(ram: &GuestRam, role: ComponentKind, direction: RpcDirection, page_index: usize) -> Option<EptLeaf> {
         if role.uses_linux_shim() || page_index >= direction.pages() {
@@ -77,7 +77,7 @@ impl OwnedPage {
             return None;
         };
         let page = ram.rpc_endpoints().guest_page(role, direction, page_index)?;
-        Some(Self(HostPhys(core::ptr::from_ref(page) as u64)).leaf(perms))
+        Some(Self(HostPhysAddr(core::ptr::from_ref(page) as u64)).leaf(perms))
     }
     pub fn stream(ram: &GuestRam, role: ComponentKind, grant: usize, index: usize, peer: bool) -> Option<EptLeaf> {
         if role != ComponentKind::Service { return None; }
@@ -87,15 +87,15 @@ impl OwnedPage {
         } else {
             core::ptr::from_ref(pages.data.get(index)?) as u64
         };
-        Some(Self(HostPhys(address)).leaf(if peer { EptPermissions::Read } else { EptPermissions::Write }))
+        Some(Self(HostPhysAddr(address)).leaf(if peer { EptPermissions::Read } else { EptPermissions::Write }))
     }
     pub fn control(ram: &GuestRam, role: ComponentKind, page_index: usize) -> Option<EptLeaf> {
         if role != ComponentKind::Service { return None; }
         let (pair, _) = ram.rpc_endpoints().grant(page_index)?;
-        Some(Self(HostPhys(core::ptr::from_ref(&pair.1) as u64)).leaf(EptPermissions::Read))
+        Some(Self(HostPhysAddr(core::ptr::from_ref(&pair.1) as u64)).leaf(EptPermissions::Read))
     }
     pub fn leaf(self, perms: EptPermissions) -> EptLeaf {
-        let HostPhys(address) = self.0;
+        let HostPhysAddr(address) = self.0;
         EptLeaf(address | WB | perms as u64)
     }
 }
