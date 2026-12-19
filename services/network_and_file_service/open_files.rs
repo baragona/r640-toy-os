@@ -564,14 +564,23 @@ impl OpenFiles {
         }
     }
     // /var/run aliases /run in the workload image. Keep its files distinct from /tmp.
-    fn writable_file_key(path: &[u8]) -> Option<&[u8]> {
+    fn writable_file_key<'a>(&self, path: &'a [u8]) -> Option<&'a [u8]> {
         if mount_for_child(path).is_some() { return Some(path); }
         if path.starts_with(b"/") && LAUNCH.linux_runtime_file.is_some_and(|allowed| path == allowed.as_bytes()) {
             return Some(path);
         }
         let canonical = path.strip_prefix(b"/var").unwrap_or(path);
-        let name = canonical.strip_prefix(b"/run/")?;
-        (!matches!(name, b"" | b"." | b"..") && !name.contains(&b'/')).then_some(canonical)
+        if let Some(name) = canonical.strip_prefix(b"/run/") {
+            return (!matches!(name, b"" | b"." | b"..") && !name.contains(&b'/')).then_some(canonical);
+        }
+        // Container writes use the service's private tmpfs. Never shadow
+        // system namespaces, virtual nodes, image links or directories.
+        let relative = path.strip_prefix(b"/")?;
+        if matches!(relative.split(|&b| b == b'/').next()?, b"dev" | b"proc" | b"sys")
+            || FileNode::lookup(path).is_some() || self.image_link(path).is_some()
+            || self.image_directory_exists(path) { return None; }
+        let end = path.iter().rposition(|&b| b == b'/')?;
+        (end > 0 && self.image_directory_exists(&path[..end])).then_some(path)
     }
 
     fn temporary_index(&self, name: &[u8]) -> Option<usize> {
@@ -712,7 +721,7 @@ impl OpenFiles {
         // confer no access rights and must not survive in F_GETFL.
         let flags = flags & !0x28;
         if flags & UNNAMED_FILE_BIT != 0 { return Some(self.open_unnamed(path, flags, mode)); }
-        let key = Self::writable_file_key(path)?;
+        let key = self.writable_file_key(path)?;
         let name = key.strip_prefix(b"/tmp/").or_else(|| key.strip_prefix(b"/run/")).unwrap_or(&key[1..]);
         if name.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b"..")) { return None; }
         const O_CREAT: u64 = 0x40;
@@ -723,6 +732,12 @@ impl OpenFiles {
         let existing = self.temporary_index(key);
         if existing.is_some_and(|i| self.temporary[i].symlink) { return Some(-40); }
         if flags & O_CREAT == 0 && existing.is_none() { return None; }
+        let replace = self.visible_file_index(key);
+        if replace.is_some() {
+            if flags & O_EXCL != 0 { return Some(-17); }
+            if flags & O_TRUNC == 0 { return Some(-13); }
+            if self.hidden == self.whiteouts.len() { return Some(-28); }
+        }
         if mount_for_child(key).is_some() && !self.temporary_parent_exists(path) { return Some(-2); }
         if mount_for_child(key).is_some() && self.temporary_directory_index(key).is_some() { return Some(-17); }
         if existing.is_some() && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return Some(-17); }
@@ -739,6 +754,12 @@ impl OpenFiles {
             let Some(i) = self.free_inode() else { return Some(-28) };
             let mode = self.creation_mode(mode);
             if let Err(e) = self.temporary[i].create(&mut self.blocks, key, mode) { return Some(e); }
+            // Commit the replacement only after allocation succeeds. Existing
+            // descriptions retain their immutable package index.
+            if let Some(index) = replace {
+                self.whiteouts[self.hidden] = index;
+                self.hidden += 1;
+            }
             i
         };
         let pos = match self.open_fifo(index, flags) {
@@ -1017,7 +1038,7 @@ impl OpenFiles {
         Self::retain_owner(uid, gid)
     }
     pub fn chmod_path(&mut self, path: &[u8], mode: u32) -> Option<i64> {
-        let key = Self::writable_file_key(path)?;
+        let key = self.writable_file_key(path)?;
         if let Some(index) = self.temporary_index(key) {
             // The service has already followed links unless AT_SYMLINK_NOFOLLOW was set.
             if self.temporary[index].symlink { return Some(-95); }
@@ -1133,7 +1154,7 @@ impl OpenFiles {
             out[..n].copy_from_slice(&target[..n]);
             return Some(n);
         }
-        let i = self.temporary_index(Self::writable_file_key(path)?)?;
+        let i = self.temporary_index(self.writable_file_key(path)?)?;
         let file = &mut self.temporary[i];
         file.symlink.then(|| file.read(&self.blocks, 0, out))
     }
@@ -1348,7 +1369,7 @@ impl OpenFiles {
     }
 
     pub fn unlink(&mut self, path: &[u8]) -> i64 {
-        if let Some(i) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)) {
+        if let Some(i) = self.writable_file_key(path).and_then(|key| self.temporary_index(key)) {
             self.temporary[i].unlink();
             self.reclaim_unlinked();
             return 0;
@@ -1371,7 +1392,7 @@ impl OpenFiles {
         let node = if let Some(path) = path {
             if let Some(i) = self.temporary_directory_index(path) {
                 FileNode::RuntimeDirectory(i)
-            } else if let Some(i) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)) {
+            } else if let Some(i) = self.writable_file_key(path).and_then(|key| self.temporary_index(key)) {
                 FileNode::Temporary(i)
             } else { return -2; }
         } else {
@@ -1585,6 +1606,20 @@ impl OpenFiles {
         let link_base = base + self.image.file_count() + self.image.empty_dirs.len();
         let links = self.directory_links(directory, link_base, output.pos);
         for (next, name, inode, kind) in fixed.chain(packaged).chain(links) {
+            if !output.push(next, name, inode, kind)? { return Ok(()); }
+        }
+        let private_base = link_base + self.image.links.len();
+        let private = self.temporary.iter().enumerate().skip(output.pos.saturating_sub(private_base))
+            .filter_map(|(i, file)| {
+                let path = file.name();
+                let name = path.strip_prefix(directory?)?.strip_prefix(b"/")?;
+                // Replaced entries already have a cookie in the image list.
+                if name.is_empty() || name.contains(&b'/') || self.image.search_file(path).is_ok() {
+                    return None;
+                }
+                Some((private_base + i + 1, name, FileNode::Temporary(i).inode(), 8))
+            });
+        for (next, name, inode, kind) in private {
             if !output.push(next, name, inode, kind)? { break; }
         }
         Ok(())
@@ -1695,7 +1730,7 @@ impl OpenFiles {
                 };
                 h.node
             } else if dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100) {
-                let Some(n) = Self::writable_file_key(path).and_then(|key| self.temporary_index(key)).map(FileNode::Temporary).or_else(|| FileNode::lookup(path)) else {
+                let Some(n) = self.writable_file_key(path).and_then(|key| self.temporary_index(key)).map(FileNode::Temporary).or_else(|| FileNode::lookup(path)) else {
                     return -2;
                 };
                 n
@@ -1737,6 +1772,11 @@ impl OpenFiles {
         let path = self.package_path(path, &mut scratch)?;
         if flags & 0x20000 != 0 && self.image_link(path).is_some() { return Some(Err(-40)); }
         let index = self.visible_file_index(path)?;
+        // O_CREAT | O_TRUNC needs no copy of the old contents.
+        if flags & 0x240 == 0x240 && self.writable_file_key(path).is_some() {
+            if flags & 0x80 != 0 { return Some(Err(-17)); }
+            return None;
+        }
         const READ_ONLY_FLAGS: u64 = 0x80000 | 0x20000 | 0x8000 | 0x800; // CLOEXEC | NOFOLLOW | LARGEFILE | NONBLOCK
         Some(if flags & !READ_ONLY_FLAGS == 0 { Ok(index as u64) } else { Err(-13) })
     }

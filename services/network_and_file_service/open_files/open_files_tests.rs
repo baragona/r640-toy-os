@@ -1244,3 +1244,36 @@ fn image_link_walk_resolves_parents_before_dotdot_and_preserves_final_nofollow()
     assert_eq!(files.resolve_image_links(b"/cycle/", false, &mut out), Err(40));
     assert_eq!(files.resolve_image_links(b"/cycle", false, &mut out), Ok(&b"/cycle"[..]));
 }
+
+#[test]
+fn image_directory_retains_private_writes_without_changing_package_bytes() {
+    let mut files = OpenFiles::for_image(ImageDirectory {
+        links: &[], packed: [IndexPart::EMPTY; 2], executables: &[], empty_dirs: &[], cwd: b"/",
+        files: &[("/settings/default", 17)],
+    }, WritableStorage::new());
+    let cwd = u64::from(AT_FDCWD);
+    let new = b"/settings/local";
+    let original = b"/settings/default";
+    let flags = 0x80241;
+    let fd = files.create_temp(cwd, new, flags, 0o644).unwrap();
+    assert!(fd >= 0);
+    assert_eq!(files.close(fd as u64), 0);
+    assert_eq!(files.access(cwd, new, 0), 0);
+    assert_eq!(files.package_open(cwd, original, flags | 0x80), Some(Err(-17)));
+    assert_eq!(files.package_open(cwd, original, flags), None);
+    let fd = files.create_temp(cwd, original, flags, 0o644).unwrap();
+    assert!(fd >= 0);
+    assert_eq!(files.close(fd as u64), 0);
+    assert_eq!(files.package_open(cwd, original, 0), None);
+    assert_eq!(files.package_seek_position(0, 0, 0, 2), Ok(17));
+    let dir = files.open(cwd, b"/settings", 0x10000) as u64;
+    let mut data = [0; 256];
+    let n = files.entries(dir, &mut data).unwrap();
+    for name in [b"local".as_slice(), b"default"] {
+        assert_eq!(data[..n].windows(name.len()).filter(|s| *s == name).count(), 1);
+    }
+    assert_eq!(files.entries(dir, &mut data), Ok(0));
+    assert_eq!(files.unlink(new), 0);
+    assert_eq!(files.access(cwd, new, 0), -2);
+    assert!(files.create_temp(cwd, b"/absent/local", flags, 0o644).is_none());
+}
