@@ -299,6 +299,7 @@ impl OpenFiles {
     #[cfg(test)]
     pub fn with_test_entries(entries: &'static [(&'static str, u64)]) -> Self {
         let mut files = Self::new();
+        files.image.links = &[];
         files.image.files = entries;
         files.image.empty_dirs = &[];
         files.image.packed = [IndexPart::EMPTY; 2];
@@ -307,6 +308,7 @@ impl OpenFiles {
 
     pub fn new() -> Self {
         Self::for_image(ImageDirectory {
+            links: package::IMAGE_LINKS,
             executables: package::EXECUTABLES,
             #[cfg(service_index)]
             files: &[],
@@ -1049,7 +1051,24 @@ impl OpenFiles {
         d.modified = [0; 2];
         0
     }
+    fn image_link(&self, path: &[u8]) -> Option<(u64, &'static [u8])> {
+        let links = self.image.links;
+        let i = links.binary_search_by(|(name, _)| name.cmp(&path)).ok()?;
+        if self.temporary_index(path).is_some() || self.temporary_directory_index(path).is_some()
+            || self.image.search_file(path).is_ok_and(|n| self.whiteouts[..self.hidden].contains(&n)) {
+            return None;
+        }
+        Some(((1 << 63) | i as u64, links[i].1))
+    }
+
     pub fn follow_link<'a>(&mut self, path: &'a [u8], opening: bool, flags: u64, out: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
+        // The package already indexes readable targets. Never redirect an
+        // image link into a writable mount or a synthetic /proc entry.
+        if self.image_link(path).is_some() {
+            if opening && flags & 0xc0 == 0xc0 { return Err(17); }
+            if opening && flags & 0x20000 != 0 { return Err(40); }
+            return Ok(path);
+        }
         let Some(root) = mount_for_child(path) else { return Ok(path); };
         let Some(n) = self.link_target(path, out) else { return Ok(path); };
         if opening && flags & 0xc0 == 0xc0 { return Err(17); } // O_CREAT | O_EXCL
@@ -1071,6 +1090,12 @@ impl OpenFiles {
     }
 
     pub fn link_target(&mut self, path: &[u8], out: &mut [u8]) -> Option<usize> {
+        let mut scratch = [0; 256];
+        if let Some((_, target)) = self.package_path(path, &mut scratch).and_then(|p| self.image_link(p)) {
+            let n = out.len().min(target.len());
+            out[..n].copy_from_slice(&target[..n]);
+            return Some(n);
+        }
         let i = self.temporary_index(Self::writable_file_key(path)?)?;
         let file = &mut self.temporary[i];
         file.symlink.then(|| file.read(&self.blocks, 0, out))
@@ -1452,6 +1477,18 @@ impl OpenFiles {
         Ok(children)
     }
 
+    fn directory_links<'a>(&'a self, directory: Option<&'a [u8]>, base: usize, pos: usize)
+        -> impl Iterator<Item = (usize, &'static [u8], u64, u8)> + 'a
+    {
+        self.image.links.iter().enumerate().skip(pos.saturating_sub(base))
+            .filter_map(move |(i, &(path, _))| {
+                let name = path.strip_prefix(directory?)?.strip_prefix(b"/")?;
+                if name.contains(&b'/') { return None; }
+                let (inode, _) = self.image_link(path)?;
+                Some((base + i + 1, name, inode, 10))
+            })
+    }
+
     fn list_image_entries(&self, node: FileNode, prefix: usize, output: &mut DirectoryOutput<'_>) -> Result<(), i64> {
         let children = Self::builtin_entries(node)?;
         let directory: Option<&[u8]> = match node {
@@ -1490,6 +1527,13 @@ impl OpenFiles {
                 (rest, FileNode::Temporary(index).inode(), if file.symlink { 10 } else if file.fifo.is_some() { 1 } else { 8 })
             } else { (rest, file_index as u64 + 1, 8) };
             if children.iter().any(|(_, n)| *n == name) { return None; }
+            // Resolved aliases are listed once, alongside dangling links.
+            if !self.image.links.is_empty() {
+                let full = self.image.entry(i)?.0.as_bytes();
+                if self.image_link(&full[..directory?.len() + 1 + name.len()]).is_some() {
+                    return None;
+                }
+            }
             Some((base + next, name, inode, kind))
         });
         let dots = directory.into_iter().filter(|_| matches!(node, FileNode::PackageDirectory(..)))
@@ -1501,7 +1545,9 @@ impl OpenFiles {
             if node.mode() & 0o170000 == 0o040000 { 4 } else { 8 }));
         let fixed = entries.chain(dots).enumerate().skip(output.pos)
             .map(|(i, (name, inode, kind))| (i + 1, name, inode, kind));
-        for (next, name, inode, kind) in fixed.chain(packaged) {
+        let link_base = base + self.image.file_count() + self.image.empty_dirs.len();
+        let links = self.directory_links(directory, link_base, output.pos);
+        for (next, name, inode, kind) in fixed.chain(packaged).chain(links) {
             if !output.push(next, name, inode, kind)? { break; }
         }
         Ok(())
@@ -1576,6 +1622,9 @@ impl OpenFiles {
             if let Some(index) = self.temporary_directory_index(directory_key(path)) {
                 return self.directory_stat(index, out);
             }
+            if let Some((inode, target)) = self.image_link(path).filter(|_| flags == 0x100) {
+                return Self::write_stat(out, 0, inode, 0o120777, target.len() as u64);
+            }
             let start = match self.search_visible_file(path) {
                 Ok(i) => return self.package_stat(i as u64, out),
                 Err(i) => i,
@@ -1637,8 +1686,8 @@ impl OpenFiles {
         if dir as u32 != AT_FDCWD { return None; }
         let mut scratch = [0; 256];
         let path = self.package_path(path, &mut scratch)?;
+        if flags & 0x20000 != 0 && self.image_link(path).is_some() { return Some(Err(-40)); }
         let index = self.visible_file_index(path)?;
-        // Every packaged entry is a regular file, so O_NOFOLLOW is satisfied.
         const READ_ONLY_FLAGS: u64 = 0x80000 | 0x20000 | 0x8000 | 0x800; // CLOEXEC | NOFOLLOW | LARGEFILE | NONBLOCK
         Some(if flags & !READ_ONLY_FLAGS == 0 { Ok(index as u64) } else { Err(-13) })
     }

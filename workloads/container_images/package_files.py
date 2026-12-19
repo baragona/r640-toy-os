@@ -30,7 +30,9 @@ def package(bundle, destination, paths, executable=None, argv=None):
         whole_image = paths is None
         if whole_image:
             executable = fs.entrypoint(config)
-            paths = set(fs.paths())
+            symlinks = {}
+            paths = set(fs.paths(symlinks))
+            (out / "symlinks.json").write_text(json.dumps(symlinks, sort_keys=True))
         if executable is not None:
             if executable not in paths or not Path(executable).is_absolute():
                 raise ValueError("executable must be an absolute guest path included in the package")

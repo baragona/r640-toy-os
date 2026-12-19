@@ -64,6 +64,8 @@ class ImageImport(unittest.TestCase):
             layout(root / "image")
             out = root / "payload"
             import_image(root / "image", out, "test", ["override"])
+            self.assertEqual(json.loads((out / "symlinks.json").read_text()),
+                             {"/bin": "usr/bin", "/dangling": "missing"})
             files = dict(line.rsplit(" ", 1) for line in (out / "files.list").read_text().splitlines())
             self.assertNotIn("/app/old", files)
             self.assertEqual(files["/bin/run"], files["/usr/bin/tool"])
@@ -76,6 +78,7 @@ class ImageImport(unittest.TestCase):
             contents = (root / "files.rs").read_text()
             self.assertIn("/app/café file", contents)
             self.assertIn("/empty/", contents)
+            self.assertIn("(&[47,98,105,110], &[117,115,114,47,98,105,110])", contents)
             self.assertEqual(contents.count("include_bytes!"), 3)
 
     def test_preserves_original_layers_and_launch_config(self):

@@ -54,7 +54,7 @@ class ImageFiles:
             raise ValueError(f"expected a regular image file at {path}")
         return self.archive.extractfile(member)
 
-    def paths(self):
+    def paths(self, symlinks=None):
         """Expose directory aliases such as /bin -> usr/bin in the flat image."""
         children = defaultdict(list)
         for key in self.members:
@@ -65,6 +65,9 @@ class ImageFiles:
             prefix, parent, ancestors = pending.pop()
             for name in children[parent]:
                 path = prefix + name
+                entry = self.members[parent + (name,)]
+                if symlinks is not None and entry.issym():
+                    symlinks[path] = entry.linkname
                 try:
                     member = self.resolve(path)
                 except (FileNotFoundError, NotADirectoryError):

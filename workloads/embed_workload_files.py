@@ -150,6 +150,23 @@ for directory in sorted(directories - {"/"}):
     index = bisect_left(names, directory + "/")
     if index == len(names) or not names[index].startswith(directory + "/"):
         empty_dirs.append(directory + "/")
+link_file = root / "symlinks.json"
+links = json.loads(link_file.read_text()) if link_file.exists() else {}
+
+
+def byte_literal(value):
+    return "&[" + ",".join(map(str, os.fsencode(value))) + "]"
+
+
+def image_links():
+    for path, target in sorted(links.items(), key=lambda pair: os.fsencode(pair[0])):
+        if not path.startswith("/") or any(p in ("", ".", "..") for p in path[1:].split("/")):
+            raise ValueError("invalid image link path")
+        if not target or "\0" in path or "\0" in target:
+            raise ValueError("invalid image link")
+        yield f"    ({byte_literal(path)}, {byte_literal(target)}),\n"
+
+
 executable_list = root / "executables.list"
 programs = executable_list.read_text().splitlines() if executable_list.exists() else []
 if image_request and not file_names.issuperset(programs):
@@ -182,6 +199,7 @@ output.write_text(
     "pub const EXECUTABLES: &[&str] = &[" + ",".join(map(literal, programs)) + "];\n" +
     "pub const EXECUTABLE_PATH: &[u8] = &[" + ",".join(map(str, executable_path)) + "];\n" +
     "pub const WORKING_DIRECTORY: &[u8] = &[" + ",".join(map(str, cwd.encode())) + "];\n" +
+    "pub const IMAGE_LINKS: &[(&[u8], &[u8])] = &[\n" + "".join(image_links()) + "];\n" +
     "pub const EMPTY_DIRECTORIES: &[(usize, &str)] = &[\n" + "".join(
         f"    ({bisect_left(names, name) + index}, {literal(name)}),\n" for index, name in enumerate(sorted(empty_dirs))) + "];\n" +
     "pub const ENVIRONMENT: &[&[u8]] = &[" + ", ".join(

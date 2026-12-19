@@ -108,8 +108,13 @@ Set the separate data quota with `WORKLOAD_TMPFS_MIB`. The two service page
 directories cover 2 GiB. The first 4 MiB, service stack and two index words
 per 4 KiB data block reduce the space available for this quota.
 
-This is build-time import. The guest sees a read-only package with flattened
-links and one identity. OCI User, device nodes, volumes and runtime hooks
+This is build-time import. The file service uses `symlinks.json` to report
+the original target bytes for `readlink`, return link information for
+`lstat` and directory listings, and reject `O_NOFOLLOW` on a final link.
+Dangling names remain visible to these operations. Ordinary reads still
+use aliases resolved at build time. Changing a link target through a mount
+does not redirect these reads. The guest uses one identity.
+OCI User, device nodes, volumes and runtime hooks
 are unsupported. Commands must resolve to an x86-64 ELF or a script with
 an absolute interpreter. The shim's syscall coverage, launch argument limits
 and available memory still determine whether a packaged program runs.

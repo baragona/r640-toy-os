@@ -55,6 +55,7 @@ impl<const N: usize, const B: usize> PackedIndex<N, B> {
 
 #[derive(Clone, Copy)]
 pub struct ImageDirectory {
+    pub links: &'static [(&'static [u8], &'static [u8])],
     pub executables: &'static [&'static str],
     pub files: &'static [(&'static str, u64)],
     pub packed: [IndexPart; 2],
