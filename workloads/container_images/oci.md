@@ -15,6 +15,16 @@ staged file as its bytes enter the loader package. Budget disk for the retained
 OCI blobs and unpacked contents, plus space for the largest individual file.
 The source layout can be mounted read-only. The bare-metal guests compile
 the index and launch data. The monitor still embeds all payload bytes.
+
+For offline validation, run `python3 workloads/container_images/file_payload.py PACKAGE OUTPUT`
+on a package before applying deployment overrides. This emits one little-endian
+u64 offset and u64 length per sorted manifest path, followed by the unique
+file contents. Offsets are relative to the end of the records. The writer
+verifies content digests. The monitor's `file_payload::bind_files` checks
+ranges and lengths against the corresponding file index and borrows the
+bytes in place. It assumes trusted boot storage and a matching index.
+Firmware startup does not load this file yet.
+
 The default EFI embeds the HTTP binary directly so it can build without
 an importer. Keep raw binaries for probes that depend on
 special VM roles, injected test material or instrumentation.

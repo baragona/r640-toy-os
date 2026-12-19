@@ -16,3 +16,5 @@ launch configuration, files.list), plus the Redis checks.
 - [test_package_oci.py](test_package_oci.py): offline integration tests (needs skopeo and umoci).
 - [check_redis_client.py](check_redis_client.py): Redis client using the service name and a shared key.
 - [check_redis_pairs.sh](check_redis_pairs.sh): reference native run of identical service names in isolated networks.
+
+- [file_payload.py](file_payload.py) writes a separate, deduplicated file payload for the monitor reader.

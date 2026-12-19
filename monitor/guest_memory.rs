@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering:
 
 mod timed_endpoints;
 mod private_frames;
+pub mod file_payload;
 #[cfg(not(test))]
 type FirmwareFrames = private_frames::PrivateFrames<'static, { (LINUX_END - MEMORY_BANK_BASE).div_ceil(STACK_TOP) }, STACK_TOP>;
 mod page_entries;

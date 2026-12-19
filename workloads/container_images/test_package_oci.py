@@ -12,6 +12,7 @@ import unittest
 
 from package_oci import import_image
 from package_files import package
+from file_payload import package_rows, write_payload
 
 
 def layer(entries):
@@ -112,6 +113,27 @@ class ImageImport(unittest.TestCase):
             self.assertEqual({p.name: p.read_bytes() for p in legacy.iterdir()},
                              {p.name: p.read_bytes() for p in direct.iterdir()
                               if p.name not in {"launch.json", "oci"}})
+
+    def test_external_payload_preserves_aliases_and_rejects_changed_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layout(root / "image")
+            import_image(root / "image", root / "out", "test")
+            rows = package_rows(root / "out")
+            write_payload(rows, root / "payload")
+            packed = (root / "payload").read_bytes()
+            data = packed[16 * len(rows):]
+            offsets = {}
+            for i, (_, source) in enumerate(rows):
+                offset = int.from_bytes(packed[i * 16:i * 16 + 8], "little")
+                length = int.from_bytes(packed[i * 16 + 8:i * 16 + 16], "little")
+                self.assertEqual(offset, offsets.setdefault(source, offset))
+                self.assertEqual(data[offset:offset + length], source.read_bytes())
+            self.assertEqual(len(data), sum(p.stat().st_size for p in offsets))
+            rows[0][1].write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                write_payload(rows, root / "invalid")
+            self.assertFalse((root / "invalid").exists())
 
     def test_archive_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
