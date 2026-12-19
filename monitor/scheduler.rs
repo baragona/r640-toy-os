@@ -405,6 +405,23 @@ fn thread_group(vm: usize) -> &'static MonitorLock<thread_group::ThreadGroup> {
     }
 }
 
+// A stale hint can prompt a check, never deliver data or wake a futex.
+// A busy group is retried on the next scan without holding the run queue.
+fn poll_socket_reply(id: usize) {
+    let vm = vm_index(id);
+    if COMPONENTS[vm].uses_linux_shim()
+        && VCPU_SCHEDULES[id].reply.ready(|endpoint| {
+            RAM[vm].rpc_endpoints().socket_endpoint(endpoint).is_some_and(|m| m.unread())
+        })
+    {
+        thread_group(vm).with(|group| {
+            if group.has_socket_reply(id - QUEUE_BASES[vm]) {
+                BELLS.wake_socket(id);
+            }
+        });
+    }
+}
+
 fn service_timers(ms: u64) {
     guest_memory::publish_clock(ms);
     if DIAGNOSTIC {
@@ -442,24 +459,9 @@ fn service_timers(ms: u64) {
         }
     }
     for (id, state) in VCPU_SCHEDULES.iter().map(|vcpu| &vcpu.futex).enumerate() {
-        // A published reply must eventually run its client even when the
-        // notification was missed. Never consume the reply on the timer core.
+        // Also recover a missed hardware wake or a change of placement.
         if BELLS.is_sleeping(id) {
-            let vm = vm_index(id);
-            if COMPONENTS[vm].uses_linux_shim()
-                && VCPU_SCHEDULES[id].reply.ready(|endpoint| {
-                    RAM[vm]
-                        .rpc_endpoints()
-                        .socket_endpoint(endpoint)
-                        .is_some_and(|m| m.unread())
-                })
-            {
-                thread_group(vm).with(|group| {
-                    if group.has_socket_reply(id - QUEUE_BASES[vm]) {
-                        BELLS.wake_socket(id);
-                    }
-                });
-            }
+            poll_socket_reply(id);
         }
         if !state.due(ms) {
             continue;
@@ -1260,7 +1262,9 @@ fn prepare_thread(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, exp
             let rpc_endpoint = ram.rpc_endpoints().socket_endpoint(endpoint)?;
             VCPU_SCHEDULES[id].reply.publish(endpoint);
             BELLS.park_socket(id);
-            if rpc_endpoint.arm_for_reply() {
+            // The boot core keeps scanning. Only placements that may
+            // sleep through publication need a doorbell from the sender.
+            if rpc_endpoint.park_for_reply(affinity(id) & 1 != 0) {
                 if DIAGNOSTIC {
                     PARKS.fetch_add(1, Ordering::Relaxed);
                 }

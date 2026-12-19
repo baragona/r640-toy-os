@@ -114,6 +114,9 @@ fn run_core(
             if vm == MANAGER_BANK {
                 return !BELLS.is_sleeping(id);
             }
+            if core == 0 && BELLS.is_sleeping(id) {
+                super::poll_socket_reply(id);
+            }
             VCPU_SCHEDULES[id].admission.retiring() || (VCPU_SCHEDULES[id].admission.runnable()
                 && !BELLS.is_sleeping(id)
                 && !RAM[vm].rpc_endpoints().poll_wait(COMPONENTS[vm]).is_some_and(|wait| wait.is_parked()))

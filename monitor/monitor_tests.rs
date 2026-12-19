@@ -1116,12 +1116,14 @@ fn parked_socket_recovers_an_unread_reply_without_a_doorbell() {
     hint.publish(group.syscall().waiting_endpoint_index().unwrap());
     let ready = || hint.ready(|endpoint_index| RPC_ENDPOINTS.socket_endpoint(endpoint_index).is_some_and(|m| m.unread()));
     bells.park_socket(0);
+    assert!(client.park_for_reply(true));
     assert!(!ready());
     assert!(!group.has_socket_reply(0));
     assert_eq!(service.receive(&mut [0; 32]), ReceiveResult::Message(32));
     assert!(service.send(&42u64.to_le_bytes()));
     assert!(!service.peer_armed());
     assert!(ready());
+    assert!(!client.park_for_reply(true));
     assert!(!group.has_socket_reply(1));
     assert!(group.has_socket_reply(0));
     assert!(bells.wake_socket(0));

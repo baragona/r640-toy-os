@@ -32,6 +32,13 @@ impl<'a> RpcEndpoint<'a> {
     pub fn arm_for_reply(&self) -> bool {
         reply_wait::arm(&self.own.waiting_for_reply, || self.unread())
     }
+    /// The caller has parked the queue claim. A continuously scanning
+    /// scheduler observes the cursor directly, even after this recheck.
+    pub fn park_for_reply(&self, polled: bool) -> bool {
+        if !polled { return self.arm_for_reply(); }
+        self.own.waiting_for_reply.store(0, core::sync::atomic::Ordering::Release);
+        !self.unread()
+    }
     pub fn peer_armed(&self) -> bool {
         reply_wait::needs_wake(&self.peer.waiting_for_reply)
     }

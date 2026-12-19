@@ -112,7 +112,10 @@ requires a hardware wake source for incoming packets and timer deadlines.
 ## Socket reply recovery
 
 Before parking, the vCPU owner publishes its endpoint in a dedicated cache
-line. The timer checks the reply cursor without locking the thread group.
+line. When the boot core can run that vCPU, it checks the reply cursor
+during queue selection. The service publishes the reply without a CPUID
+exit. Other placements arm a doorbell because their cores can enter MWAIT.
+The timer also checks each parked cursor without locking the thread group.
 Only an unread reply warrants taking the lock to confirm the thread still
 owns the pending request. A stale hint cannot authorize delivery. The timer
 never consumes a reply, and the next tick retries a missed notification.
@@ -203,7 +206,7 @@ The framing belongs to the test driver. The byte ring carries bytes.
 - [guest_layout.rs](../abi/guest_layout.rs) defines guest addresses, role assignments and IPC budgets.
 - [guest_memory_layout.rs](guest_memory_layout.rs) defines the shared pages.
 - [vcpu_doorbells.rs](vcpu_doorbells.rs) tracks pending wakes and parked vCPUs.
-- [byte_ring.rs](byte_ring.rs): single-writer byte rings (writer and reader views, cursors, frames).
+- [byte_ring.rs](byte_ring.rs): owned ByteRing storage for pipes and borrowed ring views for shared pages.
 - [byte_ring_fuzz.rs](byte_ring/byte_ring_fuzz.rs): randomised tests of byte rings against hostile cursors and peers.
 - [local_stream.rs](guest_memory_layout/local_stream.rs): local stream sockets on per-connection page pairs.
 - [stream_read_ahead.rs](guest_memory_layout/stream_read_ahead.rs): per-socket read-ahead buffer draining stream byte rings.
