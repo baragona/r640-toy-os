@@ -1285,7 +1285,7 @@ fn check_syscall_numbers(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) 
                 assert_eq!(received, ReceiveResult::Empty);
                 assert!(process.pending.is_none());
                 match nr {
-                    2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 133 | 194 | 195 | 257 | 258 | MKNODAT | 262 | 263 | 266 | 268 | 293 | 332 | 439 | 452 => {
+                    2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 133 | 194 | 195 | 257 | 258 | MKNODAT | 260 | 262 | 263 | 266 | 268 | 293 | 332 | 439 | 452 => {
                         assert!(alive && regs[0] as i64 == -14)
                     }
                     9 | 10 | 11 | 42 => assert!(alive && regs[0] as i64 == -22),

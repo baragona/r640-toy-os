@@ -44,8 +44,9 @@ impl PathScratch {
             if timed_path && body.len() >= 32 { body.split_at(32) } else { (&[][..], body) };
         // Linux ignores dirfd for an absolute path. For a relative path, resolve
         // the caller's own open directory before looking up the in-memory file.
+        let c = if nr == CHOWN { c >> 32 } else { c };
         let at_path = (timed_path
-            || matches!(nr, OPENAT | MKDIR | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | CHMOD))
+            || matches!(nr, OPENAT | MKDIR | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | CHMOD | CHOWN))
             && !body.is_empty();
         let open_dir =
             (at_path && !body.starts_with(b"/")).then(|| files.directory_name(fd)).flatten();
@@ -54,7 +55,7 @@ impl PathScratch {
         } else {
             fd
         };
-        if matches!(nr, CHMOD | MKDIR) {
+        if matches!(nr, CHMOD | MKDIR | CHOWN) {
             if !matches!(c, 0 | 0x100) {
                 return Err(22);
             }
@@ -69,7 +70,7 @@ impl PathScratch {
         let base_path = open_dir.unwrap_or(directory);
         let relative = !body.is_empty()
             && !body.starts_with(b"/")
-            && (matches!(nr, SCRIPT_HEADER | READLINK | CHOWN | UNLINK)
+            && (matches!(nr, SCRIPT_HEADER | READLINK | UNLINK)
                 || at_path && fd as i32 == -100);
         if relative && base_path.is_empty() {
             return Err(2);
@@ -93,14 +94,14 @@ impl PathScratch {
             body
         };
         let body = if !too_long
-            && (matches!(nr, SCRIPT_HEADER | READLINK | CHMOD | CHOWN)
+            && (timed_path || matches!(nr, SCRIPT_HEADER | READLINK | CHMOD | CHOWN)
                 || nr == UNLINK
                 || (nr == UNLINKAT && fd as i32 == -100 && c == 0)
                 || matches!(nr, OPENAT | NEWFSTATAT | FACCESSAT2) && fd as i32 == -100)
         {
             let follow_final = match nr {
                 OPENAT => c & 0x20000 == 0 && c & 0xc0 != 0xc0,
-                NEWFSTATAT | FACCESSAT2 => c & 0x100 == 0,
+                NEWFSTATAT | FACCESSAT2 | CHOWN | UTIMENSAT => c & 0x100 == 0,
                 READLINK | UNLINK | UNLINKAT => false,
                 _ => true,
             };

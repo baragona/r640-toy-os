@@ -33,6 +33,7 @@ pub enum SyscallArguments {
 struct SyscallSpec { route: SyscallRoute, op: u16, layout: SyscallArguments }
 
 const SYMLINKAT: u64 = 266;
+const FCHOWNAT: u64 = 260;
 const MKDIRAT: u64 = 258;
 const FCHMODAT: u64 = 268;
 const FCHMODAT2: u64 = 452;
@@ -83,7 +84,7 @@ static CALLS: [Option<SyscallSpec>; COUNT] = {
     register!(Exclusive, Two, DUP2, EVENTFD2, LISTEN, SHUTDOWN, FLOCK, FCHMOD, FTRUNCATE);
     register!(Exclusive, DupFlags, DUP3 => DUP2);
     register!(Exclusive, One, CLOSE, DUP, FSYNC, FDATASYNC, UMASK, 22 => PIPE2);
-    register!(Exclusive, Owner, CHOWN, LCHOWN => CHOWN);
+    register!(Exclusive, Owner, CHOWN, LCHOWN => CHOWN, FCHOWNAT => CHOWN);
     register!(Exclusive, PathMode, MKDIR, CHMOD);
     register!(Exclusive, AtMode, MKDIRAT => MKDIR, FCHMODAT => CHMOD, FCHMODAT2 => CHMOD);
     register!(Exclusive, Path, UNLINK, CHDIR);
@@ -162,7 +163,15 @@ pub fn canonical_call(gpr: &[u64; 15], op: u64, layout: SyscallArguments) -> (u6
         One => (op, a, 0, 0, 0),
         Two => (op, a, b, 0, 0),
         DupFlags => (op, u64::from(a as u32), u64::from(b as u32), 0, DUP_DISTINCT | u64::from(c as u32)),
-        Owner => (op, 0, a, c, b),
+        // Pack the path flags above the 32-bit gid in the existing RPC word.
+        Owner => {
+            let (dir, path, uid, gid, flags) = match nr {
+                FCHOWNAT => (a, b, c, d, gpr[7]),
+                LCHOWN => (AT_FDCWD, a, b, c, 0x100),
+                _ => (AT_FDCWD, a, b, c, 0),
+            };
+            (op, dir, path, (flags << 32) | u64::from(gid as u32), uid)
+        },
         PathMode => (op, AT_FDCWD, a, 0, b),
         AtMode => (op, a, b, if nr == FCHMODAT2 { u64::from(d as u32) } else { 0 }, c),
         Path => (op, 0, a, 0, 0),
@@ -224,4 +233,17 @@ fn mkdirat_preserves_directory_and_mode() {
     regs[3] = 0o750;
     let (_, op, layout) = syscall_spec(MKDIRAT).unwrap();
     assert_eq!(canonical_call(&regs, op, layout), (MKDIR, 17, 0x1234, 0, 0o750));
+}
+
+#[test]
+fn ownership_preserves_flags_and_unsigned_gid() {
+    let mut regs = [0; 15];
+    regs[0] = FCHOWNAT;
+    regs[5] = 17;
+    regs[4] = 0x1234;
+    regs[3] = 42;
+    regs[9] = u64::MAX;
+    regs[7] = 0x100;
+    let (_, op, layout) = syscall_spec(FCHOWNAT).unwrap();
+    assert_eq!(canonical_call(&regs, op, layout), (CHOWN, 17, 0x1234, 0x100_ffff_ffff, 42));
 }

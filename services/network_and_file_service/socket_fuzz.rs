@@ -358,6 +358,12 @@ fn scan_directory_by_descriptor(service: &mut sockets::SocketService) {
     assert!(fd >= 0);
     let fd = fd as u64;
     assert_eq!(request(service, 0, [MKDIR, fd, 0o750, 0], b"subdir").0, 0);
+    assert_eq!(request(service, 0, [CHOWN, fd, 65534, (0x100 << 32) | 65534], b"subdir").0, 0);
+    assert_eq!(request(service, 0, [CHOWN, fd, 0, 65534], b"subdir").0, -1);
+    assert_eq!(request(service, 0, [CHMOD, fd, 0o750, 0], b"subdir/./").0, 0);
+    let mut times = [0; 41];
+    times[32..].copy_from_slice(b"subdir/./");
+    assert_eq!(request(service, 0, [UTIMENSAT, fd, 1, 0], &times).0, 0);
     assert_eq!(request(service, 0, [UNLINKAT, cwd, 0, 0x200], b"/tmp/scan/subdir").0, 0);
     assert_eq!(request(service, 0, [MKDIR, u64::MAX, 0o750, 0], b"invalid").0, -9);
     let copy = request(service, 0, [FCNTL, fd, 1030, 0], &[]).0;

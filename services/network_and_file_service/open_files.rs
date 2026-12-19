@@ -1056,19 +1056,21 @@ impl OpenFiles {
         }
     }
     pub fn chown_directory(&self, path: &[u8], uid: u32, gid: u32) -> i64 {
-        if mount_for_child(path).is_none() { return -30; }
-        if self.temporary_index(path).is_none() && self.temporary_directory_index(path).is_none() { return -2; }
+        let path = directory_key(path);
+        if self.temporary_directory_index(path).is_none() {
+            if mount_for_child(path).is_none() { return -30; }
+            if self.temporary_index(path).is_none() { return -2; }
+        }
         Self::retain_owner(uid, gid)
     }
     pub fn chmod_path(&mut self, path: &[u8], mode: u32) -> Option<i64> {
-        let key = self.writable_file_key(path)?;
-        if let Some(index) = self.temporary_index(key) {
+        if let Some(index) = self.temporary_directory_index(directory_key(path)) {
+            self.temporary_directories[index].mode = mode & 0o777;
+        } else {
+            let index = self.temporary_index(self.writable_file_key(path)?)?;
             // The service has already followed links unless AT_SYMLINK_NOFOLLOW was set.
             if self.temporary[index].symlink { return Some(-95); }
             self.temporary[index].mode = mode & 0o777;
-        } else {
-            let index = self.temporary_directory_index(key)?;
-            self.temporary_directories[index].mode = mode & 0o777;
         }
         Some(0)
     }
@@ -1430,7 +1432,7 @@ impl OpenFiles {
     pub fn update_file_time(&mut self, fd: u64, path: Option<&[u8]>, times: &[u8]) -> i64 {
         let Ok(times) = <&[u8; 32]>::try_from(times) else { return -22 };
         let node = if let Some(path) = path {
-            if let Some(i) = self.temporary_directory_index(path) {
+            if let Some(i) = self.temporary_directory_index(directory_key(path)) {
                 FileNode::RuntimeDirectory(i)
             } else if let Some(i) = self.writable_file_key(path).and_then(|key| self.temporary_index(key)) {
                 FileNode::Temporary(i)
