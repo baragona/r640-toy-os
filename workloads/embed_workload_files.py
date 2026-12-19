@@ -141,13 +141,13 @@ if request_path:
 
 # The manager starts a peer from its own image configuration. Keep this
 # independent of the health-check command in the primary container.
-executable_path = b""
+path_file = root / (program.name + ".path")
+configured = path_file.read_text() if path_file.exists() else None
+executable_path = (configured or "").encode()
 launch_packet = b""
 if image_request:
     if not args:
         raise ValueError("container image has no initial command")
-    path_file = root / (program.name + ".path")
-    configured = path_file.read_text() if path_file.exists() else None
     # Older packages record only the executable basename. Infer the guest path
     # only if exactly one matching manifest entry contains this executable.
     candidates = [guest for guest, source in rows

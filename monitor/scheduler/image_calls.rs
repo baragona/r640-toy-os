@@ -23,6 +23,11 @@ pub(super) fn handle_image_call(
     let ram = &RAM[vm_index(id)];
     let nr = cpu.regs.gpr[0];
     let arg = cpu.regs.gpr[5];
+    // A vfork child borrows its parent's memory until the handoff.
+    // Replacing that address space in place would destroy the parent.
+    if component == ComponentKind::Process(ProcessGrants::APPLICATION) && group.vfork_active() {
+        return Some(false);
+    }
     let image = resolve_image(component);
     let image_exec = exec_target(vm_index(id), image, group.syscall().file_table());
     let (grants, initial) = executable_paths(component, image);
@@ -67,6 +72,13 @@ fn exec_target(
     file_table: usize,
 ) -> Option<ExecTarget> {
     match COMPONENTS[vm] {
+        ComponentKind::Process(ProcessGrants::APPLICATION)
+            if guest_memory_layout::LAUNCH.container
+                && !guest_memory_layout::LAUNCH.auxiliary.has_fork_group()
+                && file_table == 0 =>
+        {
+            Some((&VM_SCHEDULES[vm].executable, &VM_SCHEDULES[vm].exec_generation, 0))
+        }
         // A manager-launched health check retains its fixed command.
         ComponentKind::Process(ProcessGrants::EXEC_GROUP)
             if guest_memory_layout::LAUNCH.container
@@ -107,7 +119,8 @@ fn executable_paths(
             guest_memory::workload::EXECUTABLES,
             guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes(),
         ),
-        None if component.fork_vm_index().is_some_and(is_application_fork_vm) => (
+        None if component == ComponentKind::Process(ProcessGrants::APPLICATION)
+            || component.fork_vm_index().is_some_and(is_application_fork_vm) => (
             guest_memory::workload::EXECUTABLES,
             guest_memory::workload::EXECUTABLE_PATH,
         ),

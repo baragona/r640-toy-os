@@ -760,7 +760,8 @@ fn apply_exec_generation(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: u
     if result.is_some() {
         let vm = vm_index(id);
         let pid = match COMPONENTS[vm] {
-            ComponentKind::Process(ProcessGrants::EXEC_GROUP) => VM_SCHEDULES[vm].exec_generation.swap(0, Ordering::AcqRel),
+            ComponentKind::Process(ProcessGrants::APPLICATION | ProcessGrants::EXEC_GROUP)
+                if partition == 0 => VM_SCHEDULES[vm].exec_generation.swap(0, Ordering::AcqRel),
             ComponentKind::Process(ProcessGrants::FORK_GROUP) => handoff(vm).exec_pid.swap(0, Ordering::AcqRel),
             ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) if partition == 0 => process_image(grant.layout_index)
                 .exec_pid
@@ -996,8 +997,9 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
         let fork_vm = i.checked_sub(ORIGINAL_VMS)?;
         let inherited = match fork_vm_parent(fork_vm) {
             Some(ComponentKind::Process(ProcessGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].executable.load(Ordering::Relaxed),
-            Some(ComponentKind::Process(ProcessGrants::EXEC_GROUP)) => VM_SCHEDULES[fork_vm_parent_vm(fork_vm)?].executable.load(Ordering::Relaxed),
-            Some(ComponentKind::Process(ProcessGrants::APPLICATION)) | None => usize::MAX,
+            Some(ComponentKind::Process(ProcessGrants::APPLICATION | ProcessGrants::EXEC_GROUP)) =>
+                VM_SCHEDULES[fork_vm_parent_vm(fork_vm)?].executable.load(Ordering::Relaxed),
+            None => usize::MAX,
             _ => return None,
         };
         FORK_VMS[fork_vm].executable.store(inherited, Ordering::Relaxed);

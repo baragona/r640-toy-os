@@ -125,6 +125,7 @@ class ImageImport(unittest.TestCase):
             embed = Path(__file__).resolve().parents[1] / "embed_workload_files.py"
             subprocess.run([sys.executable, "-B", embed, out, root / "files.rs", "image-init"], check=True)
             contents = (root / "files.rs").read_text()
+            self.assertIn("pub const EXECUTABLE_PATH: &[u8] = &[47,98,105,110,47,114,117,110];", contents)
             self.assertIn("/app/café file", contents)
             self.assertIn("/empty/", contents)
             self.assertIn("(&[47,98,105,110], &[117,115,114,47,98,105,110])", contents)

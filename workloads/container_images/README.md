@@ -5,6 +5,7 @@ launch configuration, files.list), plus the Redis checks.
 
 ## Files
 
+- [deployment.py](deployment.py) applies runtime mounts and launch overrides to a private view of the image.
 - [oci.md](oci.md): how to package an OCI image for the toy OS.
 - [redis_health_check.md](redis_health_check.md): native Redis health-check results and procedure.
 - [package_oci.py](package_oci.py): convert an OCI layout or archive into a native Linux/amd64 payload.

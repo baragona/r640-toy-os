@@ -1625,7 +1625,7 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     assert_eq!(fork_ept.permissions(code), 1);
     assert_eq!(fork_ept.permissions(code + guest_memory::LINUX_END), 5);
     assert!(!TARGET.user_range(code, 1, true));
-    if guest_memory_layout::LAUNCH.auxiliary.has_fork_group() {
+    if LAUNCH.container || LAUNCH.auxiliary.has_fork_group() {
         let old_generation = TARGET.ept_generation();
         let grant = resource_manager_calls::PAGE_WINDOW;
         fork_ept.set_grant(&TARGET, 0, Some(true)).unwrap();

@@ -642,7 +642,7 @@ impl ProcessGrants {
     pub const APPLICATION: Self = Self {
         replies: ReplyGrant::PerVcpu,
         contexts: APPLICATION_THREADS,
-        can_exec: LAUNCH.auxiliary.has_fork_group(),
+        can_exec: LAUNCH.container || LAUNCH.auxiliary.has_fork_group(),
         private_low_image: LAUNCH.container,
         ..Self::single(0)
     };
