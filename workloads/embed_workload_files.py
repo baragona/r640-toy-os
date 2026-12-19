@@ -1,18 +1,26 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Embed optional read-only workload files listed as guest-path / payload-filename."""
 from bisect import bisect_left
+import argparse
 import filecmp
 import json
 import os
 import pathlib
-import sys
 import struct
 
 from launch_programs import fork_programs, launch_arguments, static_files, standalone_command, console_files
 from container_images.service_hosts import add_service_hosts
 
-root, output = map(pathlib.Path, sys.argv[1:3])
-program = root / sys.argv[3]
+parser = argparse.ArgumentParser()
+parser.add_argument("root", type=pathlib.Path)
+parser.add_argument("output", type=pathlib.Path)
+parser.add_argument("program")
+parser.add_argument("--mount", nargs=2, action="append", metavar=("SOURCE", "TARGET"))
+parser.add_argument("--env-json", type=pathlib.Path)
+parser.add_argument("--working-directory")
+options = parser.parse_args()
+root, output = options.root, options.output
+program = root / options.program
 manifest = root / "files.list"
 rows = []
 producer = []
@@ -73,6 +81,32 @@ if not args and not image_request:
     args = [program.name.encode()]
 
 
+if len(dict(rows)) != len(rows):
+    raise ValueError("duplicate guest path")
+link_file = root / "symlinks.json"
+links = json.loads(link_file.read_text()) if link_file.exists() else {}
+
+executable_list = root / "executables.list"
+programs = executable_list.read_text().splitlines() if executable_list.exists() else []
+directory_file = root / "directories.list"
+directories = set(directory_file.read_text().splitlines()) if directory_file.exists() else set()
+cwd_file = root / "working-directory"
+cwd = cwd_file.read_text() if cwd_file.is_file() else "/"
+if options.mount or options.env_json or options.working_directory is not None:
+    from container_images.deployment import merge_environment, snapshot_mounts
+    if not (root / "oci").is_dir():
+        parser.error("deployment overrides require an OCI package")
+    if options.mount:
+        rows, directories, links, programs = snapshot_mounts(
+            options.mount, rows, directories, links, programs,
+            (root / (program.name + ".path")).read_text(),
+        )
+    if options.env_json:
+        environment = merge_environment(environment, json.loads(options.env_json.read_text()))
+    if options.working_directory is not None:
+        cwd = options.working_directory
+
+
 def stack_strings(items, extra_bytes=0):
     if len(items) > EXEC_POINTERS or any(b"\0" in item for item in items):
         raise ValueError("invalid container launch arguments")
@@ -125,21 +159,15 @@ if image_request:
     launch_packet = launch_request(args, environment, candidates[0])
     pathlib.Path(image_request).write_bytes(launch_packet)
 
-if len(dict(rows)) != len(rows):
-    raise ValueError("duplicate guest path")
 rows = add_service_hosts(rows, root / "service-hosts", output.with_suffix(".hosts"))
 # Keep descendants contiguous so getdents64 can group direct subdirectories.
 rows.sort()
-cwd_file = root / "working-directory"
-cwd = cwd_file.read_text() if cwd_file.is_file() else "/"
 if not cwd.startswith("/") or "\0" in cwd or len(cwd.encode()) >= 256 or ".." in cwd.split("/"):
     raise ValueError("invalid image working directory")
 cwd = "/" + "/".join(part for part in cwd.split("/") if part not in ("", "."))
 names = [name for name, _ in rows]
 file_names = set(names)
 empty_dirs = []
-directory_file = root / "directories.list"
-directories = set(directory_file.read_text().splitlines()) if directory_file.exists() else set()
 directories.add(cwd)
 for directory in sorted(directories - {"/"}):
     if not directory.startswith("/") or any(part in ("", ".", "..") for part in directory[1:].split("/")):
@@ -150,8 +178,6 @@ for directory in sorted(directories - {"/"}):
     index = bisect_left(names, directory + "/")
     if index == len(names) or not names[index].startswith(directory + "/"):
         empty_dirs.append(directory + "/")
-link_file = root / "symlinks.json"
-links = json.loads(link_file.read_text()) if link_file.exists() else {}
 
 
 def byte_literal(value):
@@ -167,8 +193,6 @@ def image_links():
         yield f"    ({byte_literal(path)}, {byte_literal(target)}),\n"
 
 
-executable_list = root / "executables.list"
-programs = executable_list.read_text().splitlines() if executable_list.exists() else []
 if image_request and not file_names.issuperset(programs):
     raise ValueError("executable absent from image manifest")
 # Emit one byte array per payload, including hard-linked applets.

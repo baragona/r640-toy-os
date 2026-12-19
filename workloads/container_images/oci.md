@@ -23,8 +23,27 @@ parent's filesystem. The monitor opens each companion through the loaded image's
 and binds the files before leaving boot services. A missing file, wrong
 length or invalid range stops boot. The volume must be trusted. A same-size
 substitution is not authenticated. Network boot without an EFI filesystem
-cannot supply the companion file yet. Peer images, the initial executable
-and host tests still use embedded bytes.
+cannot supply the companion file yet. The initial executable and host tests still use embedded bytes.
+
+## Deployment snapshots
+
+Pass a replacement command to the importer with `--cmd` to retain the image
+entrypoint. The embed step accepts deployment settings separately for each
+imported package. For example, inside the build container run
+
+```sh
+IMAGE_LAUNCH_REQUEST=/tmp/peer-launch python3 workloads/embed_workload_files.py \
+  /tmp/peer-payload /tmp/peer-files.rs image-init \
+  --mount /checkout /app --working-directory /app --env-json /run/env.json
+```
+
+Use a trusted, stable read-only source tree. The entire tree, including
+hidden files, goes into the private boot artifacts. The JSON file maps
+environment names to string values. Keep secrets out of these inputs.
+Each `--mount` shadows a disjoint image subtree for this build. Links retain
+their guest targets. Mounting over the executable or through an image link
+is unsupported. The mount is a snapshot with no host writeback. Rebuild
+after changes. The source package and OCI blobs remain unchanged.
 
 For offline validation, run `python3 workloads/container_images/file_payload.py PACKAGE OUTPUT`
 on a package before applying deployment overrides. This emits one little-endian

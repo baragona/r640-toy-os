@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import unittest
 
+from deployment import snapshot_mounts, merge_environment
 from package_oci import import_image
 from package_files import package
 from file_payload import package_rows, write_payload
@@ -62,6 +63,50 @@ def layout(root, arch="amd64", command="start"):
 
 
 class ImageImport(unittest.TestCase):
+    def test_deployment_snapshot_keeps_source_and_image_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layout(root / "image", command="/usr/bin/run")
+            out = root / "payload"
+            import_image(root / "image", out, "test")
+            before = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+            source = root / "checkout"
+            source.mkdir()
+            (source / "sub").mkdir()
+            tool = source / "tool"
+            tool.write_bytes(b"mounted")
+            tool.chmod(0o755)
+            (source / "link").symlink_to("/outside")
+            env = root / "env.json"
+            env.write_text(json.dumps({"PATH": "/bin", "NEW": "yes"}))
+            embed = Path(__file__).resolve().parents[1] / "embed_workload_files.py"
+            packet = root / "launch"
+            subprocess.run([
+                sys.executable, "-B", embed, out, root / "peer.rs", "image-init",
+                "--mount", source, "/app", "--env-json", env, "--working-directory", "/app/sub",
+            ], env=dict(os.environ, IMAGE_LAUNCH_REQUEST=str(packet)), check=True)
+            contents = (root / "peer.rs").read_text()
+            self.assertNotIn("/app/start", contents)
+            self.assertNotIn("/app/café file", contents)
+            self.assertIn('"/app/tool"', contents)
+            self.assertIn('"/app/sub/"', contents)
+            self.assertIn("&[47,111,117,116,115,105,100,101]", contents)
+            self.assertIn(b"mounted", (root / "peer.bin").read_bytes())
+            self.assertIn(b"PATH=/bin", packet.read_bytes())
+            self.assertIn(b"NEW=yes", packet.read_bytes())
+            self.assertNotIn(b"PATH=.:/bin", packet.read_bytes())
+            self.assertEqual(before, {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()})
+            self.assertEqual(tool.read_bytes(), b"mounted")
+
+    def test_mount_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for targets in [("/run/../etc",), ("/",), ("/bin/sub",), ("/app", "/app/sub"), ("/usr",)]:
+                with self.subTest(targets=targets), self.assertRaises(ValueError):
+                    snapshot_mounts([(tmp, t) for t in targets], [], set(), {"/bin": "/usr/bin"},
+                                    [], "/usr/bin/run")
+            with self.assertRaises(ValueError):
+                merge_environment([], {"bad=name": "value"})
+
     def test_layers_and_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
