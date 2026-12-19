@@ -1357,7 +1357,13 @@ impl OpenFiles {
 
     fn search_visible_file(&self, path: &[u8]) -> Result<usize, usize> {
         let i = self.image.search_file(path)?;
-        if self.whiteouts[..self.hidden].contains(&i) { Err(i) } else { Ok(i) }
+        // Runtime devices cover image placeholders for both open and stat.
+        if matches!(FileNode::lookup(path), Some(FileNode::Null | FileNode::Urandom))
+            || self.whiteouts[..self.hidden].contains(&i)
+        {
+            return Err(i);
+        }
+        Ok(i)
     }
 
     pub fn unlink(&mut self, path: &[u8]) -> i64 {

@@ -1273,3 +1273,19 @@ fn image_directory_retains_private_writes_without_changing_package_bytes() {
     assert_eq!(files.access(cwd, new, 0), -2);
     assert!(files.create_temp(cwd, b"/absent/local", flags, 0o644).is_none());
 }
+
+#[test]
+fn runtime_devices_shadow_image_placeholders() {
+    let mut files = OpenFiles::with_test_entries(&[("/dev/null", 0), ("/dev/urandom", 0)]);
+    let cwd = u64::from(AT_FDCWD);
+    let redirect = 0x241; // O_WRONLY | O_CREAT | O_TRUNC
+    for path in [b"/dev/null".as_slice(), b"/dev/urandom"] {
+        assert_eq!(files.package_open(cwd, path, 0), None);
+        let mut stat = [0; 144];
+        assert_eq!(files.stat(cwd, path, 0, &mut stat), 0);
+        assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()) & 0o170000, 0o020000);
+    }
+    assert_eq!(files.package_open(cwd, b"/dev/null", redirect), None);
+    let fd = u64::try_from(files.open(cwd, b"/dev/null", redirect)).unwrap();
+    assert_eq!(files.write(fd, b"discard me"), Ok(10));
+}
