@@ -33,6 +33,7 @@ pub enum SyscallArguments {
 struct SyscallSpec { route: SyscallRoute, op: u16, layout: SyscallArguments }
 
 const SYMLINKAT: u64 = 266;
+const MKDIRAT: u64 = 258;
 const FCHMODAT: u64 = 268;
 const FCHMODAT2: u64 = 452;
 const COUNT: usize = FCHMODAT2 as usize + 1;
@@ -84,7 +85,7 @@ static CALLS: [Option<SyscallSpec>; COUNT] = {
     register!(Exclusive, One, CLOSE, DUP, FSYNC, FDATASYNC, UMASK, 22 => PIPE2);
     register!(Exclusive, Owner, CHOWN, LCHOWN => CHOWN);
     register!(Exclusive, PathMode, MKDIR, CHMOD);
-    register!(Exclusive, AtMode, FCHMODAT => CHMOD, FCHMODAT2 => CHMOD);
+    register!(Exclusive, AtMode, MKDIRAT => MKDIR, FCHMODAT => CHMOD, FCHMODAT2 => CHMOD);
     register!(Exclusive, Path, UNLINK, CHDIR);
     register!(Exclusive, AtPathFlags, RENAME, SYMLINK);
     register!(Exclusive, LinkAt, SYMLINKAT => SYMLINK);
@@ -212,4 +213,15 @@ pub fn task_call(g: &[u64; 15], copy_in: impl FnOnce(usize, &mut [u8]) -> Result
         }
         _ => Err(38),
     }
+}
+
+#[test]
+fn mkdirat_preserves_directory_and_mode() {
+    let mut regs = [u64::MAX; 15];
+    regs[0] = MKDIRAT;
+    regs[5] = 17;
+    regs[4] = 0x1234;
+    regs[3] = 0o750;
+    let (_, op, layout) = syscall_spec(MKDIRAT).unwrap();
+    assert_eq!(canonical_call(&regs, op, layout), (MKDIR, 17, 0x1234, 0, 0o750));
 }

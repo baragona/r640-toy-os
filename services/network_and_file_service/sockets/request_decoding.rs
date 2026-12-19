@@ -45,7 +45,7 @@ impl PathScratch {
         // Linux ignores dirfd for an absolute path. For a relative path, resolve
         // the caller's own open directory before looking up the in-memory file.
         let at_path = (timed_path
-            || matches!(nr, OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | CHMOD))
+            || matches!(nr, OPENAT | MKDIR | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | CHMOD))
             && !body.is_empty();
         let open_dir =
             (at_path && !body.starts_with(b"/")).then(|| files.directory_name(fd)).flatten();
@@ -54,7 +54,7 @@ impl PathScratch {
         } else {
             fd
         };
-        if nr == CHMOD {
+        if matches!(nr, CHMOD | MKDIR) {
             if !matches!(c, 0 | 0x100) {
                 return Err(22);
             }
@@ -69,7 +69,7 @@ impl PathScratch {
         let base_path = open_dir.unwrap_or(directory);
         let relative = !body.is_empty()
             && !body.starts_with(b"/")
-            && (matches!(nr, SCRIPT_HEADER | READLINK | MKDIR | CHOWN | UNLINK)
+            && (matches!(nr, SCRIPT_HEADER | READLINK | CHOWN | UNLINK)
                 || at_path && fd as i32 == -100);
         if relative && base_path.is_empty() {
             return Err(2);

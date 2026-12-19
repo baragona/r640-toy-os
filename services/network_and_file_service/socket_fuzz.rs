@@ -357,6 +357,9 @@ fn scan_directory_by_descriptor(service: &mut sockets::SocketService) {
     let fd = request(service, 0, [OPENAT, cwd, 0, 0x90000], dir).0;
     assert!(fd >= 0);
     let fd = fd as u64;
+    assert_eq!(request(service, 0, [MKDIR, fd, 0o750, 0], b"subdir").0, 0);
+    assert_eq!(request(service, 0, [UNLINKAT, cwd, 0, 0x200], b"/tmp/scan/subdir").0, 0);
+    assert_eq!(request(service, 0, [MKDIR, u64::MAX, 0o750, 0], b"invalid").0, -9);
     let copy = request(service, 0, [FCNTL, fd, 1030, 0], &[]).0;
     assert!(copy >= 0, "F_DUPFD_CLOEXEC returned {copy}");
     let copy = copy as u64;
@@ -2220,8 +2223,8 @@ fn mounted_directory_operations(service: &mut sockets::SocketService<'_>) {
         assert_eq!(request(service, 0, [service_request_encoding::FACCESSAT2, cwd, 0, 0], &directory).0, 0);
         assert_eq!(request(service, 0, [service_request_encoding::FACCESSAT2, cwd, 0, 0], &missing).0, -2);
         assert_eq!(request(service, 0, [service_request_encoding::CHDIR, 0, 0, 0], root.as_bytes()).0, 0);
-        assert_eq!(request(service, 0, [service_request_encoding::MKDIR, 0, 0o750, 0], b"./logs/").0, 0);
-        assert_eq!(request(service, 0, [service_request_encoding::MKDIR, 0, 0o750, 0], b"./logs").0, -17);
+        assert_eq!(request(service, 0, [service_request_encoding::MKDIR, cwd, 0o750, 0], b"./logs/").0, 0);
+        assert_eq!(request(service, 0, [service_request_encoding::MKDIR, cwd, 0o750, 0], b"./logs").0, -17);
         // Keep data files open while syncing their parent directory.
         let held = [(); 4].map(|_| {
             u64::try_from(request(service, 0, [service_request_encoding::OPENAT, cwd, 0o600, 0o20200002], b"/tmp").0).unwrap()
