@@ -7,7 +7,7 @@ use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 mod descriptor_passing_scm_rights;
 use crate::open_descriptions::{DescriptorClose, DescriptorPool, DescriptorFork, DescriptorEntry, DescriptorTables};
 use crate::shared_memory_mappings::guest_memory_layout::PROCESS_TABLES;
-use crate::pipe_queue::PipeQueue;
+use toy_ipc::{byte_ring::ByteRing, pipe_queue::PipeQueue};
 use crate::shared_memory_mappings::guest_memory_layout::LOCAL_SOCKET_BYTES as LOCAL_BYTES;
 pub(super) const PIPE_BYTES: usize = crate::shared_memory_mappings::guest_memory_layout::SOCKET_PAYLOAD;
 // Each process has N descriptor slots. All processes draw pipe pairs from
@@ -163,7 +163,7 @@ pub struct EventDescriptors<'a> {
     packages: PackageDescriptorPool<'a>,
     watches: WatchTable,
     objects: [Option<EventDescriptor>; OBJECTS],
-    streams: [PipeQueue<LOCAL_BYTES>; STREAM_BUFFERS],
+    streams: [ByteRing<LOCAL_BYTES>; STREAM_BUFFERS],
     rights: descriptor_passing_scm_rights::DescriptorQueues,
     names: [Option<UnixName>; UNIX_NAMES],
     // The network listener owns this queue until its final descriptor closes.
@@ -183,7 +183,7 @@ impl<'a> EventDescriptors<'a> {
     #[cfg(test)]
     pub fn new() -> Self { Self::with_buffers(Box::leak(Box::new(PipeBuffers::new())), PackageDescriptorPool::replies(&[])) }
     pub const fn with_buffers(pipes: &'a PipeBuffers, packages: PackageDescriptorPool<'a>) -> Self {
-        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, packages, watches: WatchTable::EMPTY, objects: [None; OBJECTS], streams: [const { PipeQueue::EMPTY }; STREAM_BUFFERS], rights: descriptor_passing_scm_rights::DescriptorQueues::EMPTY, names: [None; UNIX_NAMES], published_listener: None, next_inode: 1, process: 0 }
+        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, packages, watches: WatchTable::EMPTY, objects: [None; OBJECTS], streams: [const { ByteRing::EMPTY }; STREAM_BUFFERS], rights: descriptor_passing_scm_rights::DescriptorQueues::EMPTY, names: [None; UNIX_NAMES], published_listener: None, next_inode: 1, process: 0 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         if process >= PROCESS_TABLES { return None; }
@@ -776,7 +776,7 @@ impl<'a> EventDescriptors<'a> {
                 if n != 0 {
                     if let Some(i) = writer { self.rearm_target(WatchTarget::Event(i), 4); }
                 }
-                if queue.reader().available() == Ok(0) { self.drained(fd, 1); }
+                if queue.is_readable() == Some(false) { self.drained(fd, 1); }
                 n as i64
             }
             Some(_) => -22,
@@ -853,8 +853,7 @@ impl<'a> EventDescriptors<'a> {
             EventObject::LocalSocket { pending, .. } => u32::from(pending.is_some()),
             EventObject::Counter(v) => u32::from(*v != 0) | (u32::from(*v < u64::MAX - 1) << 2),
             EventObject::Reader { buffer, writer } => {
-                let pending = self.pipes.0[*buffer].reader().available().ok()?;
-                u32::from(pending != 0) | (u32::from(writer.is_none()) << 4)
+                self.pipes.0[*buffer].poll_reader(writer.is_some())?
             }
             EventObject::LocalStream { peer, buffer, read_closed, write_closed, delivery, .. } => {
                 let pending = buffer.is_some_and(|i| self.streams[i].reader().available() != Ok(0));
@@ -866,7 +865,7 @@ impl<'a> EventDescriptors<'a> {
             EventObject::Writer(None) => 4 | 8, // POLLOUT | POLLERR, write returns EPIPE
             EventObject::Writer(Some(reader)) => {
                 let EventObject::Reader { buffer, .. } = &self.objects.get(*reader)?.as_ref()?.object else { return None };
-                u32::from(self.pipes.0[*buffer].writer().room().ok()? != 0) << 2
+                self.pipes.0[*buffer].poll_writer()?
             }
             EventObject::Epoll => 0,
         })

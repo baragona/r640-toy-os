@@ -5,7 +5,6 @@
 #![allow(dead_code)]
 use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 use toy_ipc::service_request_encoding;
-mod pipe_queue;
 mod event_loop_descriptors;
 mod file_storage;
 mod descriptor_layout;

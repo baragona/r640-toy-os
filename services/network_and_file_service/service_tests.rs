@@ -7,7 +7,6 @@ use shared_memory_mappings;
 use guest_memory_layout::LAUNCH;
 mod open_descriptions;
 mod open_files;
-mod pipe_queue;
 mod file_storage;
 mod descriptor_layout;
 mod ethernet_ipv4_udp;

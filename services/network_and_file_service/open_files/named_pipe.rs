@@ -5,12 +5,12 @@
 // Each request fits in the pipe, so a single service endpoint write stays atomic.
 const CAPACITY: usize = 4096; // Linux PIPE_BUF
 pub(super) struct NamedPipe {
-    queue: crate::pipe_queue::PipeQueue<CAPACITY>,
+    queue: toy_ipc::pipe_queue::PipeQueue<CAPACITY>,
     pub opened: [u64; 2],
 }
 
 impl NamedPipe {
-    pub const fn new() -> Self { Self { queue: crate::pipe_queue::PipeQueue::EMPTY, opened: [0; 2] } }
+    pub const fn new() -> Self { Self { queue: toy_ipc::pipe_queue::PipeQueue::EMPTY, opened: [0; 2] } }
 
     pub fn read(&mut self, dst: &mut [u8], has_writer: bool) -> Result<usize, i64> {
         self.queue.read_pipe(dst, has_writer)
@@ -21,8 +21,8 @@ impl NamedPipe {
         self.queue.write_pipe(bytes)
     }
 
-    pub fn readable(&self) -> bool { self.queue.reader().available().is_ok_and(|n| n != 0) }
-    pub fn writable(&self) -> bool { self.queue.writer().room().is_ok_and(|n| n != 0) }
+    pub fn readable(&self) -> bool { self.queue.is_readable() == Some(true) }
+    pub fn writable(&self) -> bool { self.queue.is_writable() == Some(true) }
     pub fn clear(&mut self) { self.queue.discard(); }
 }
 
