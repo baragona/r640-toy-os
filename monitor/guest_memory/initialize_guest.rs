@@ -135,7 +135,7 @@ impl ExtendedPageTable {
             self.ram[0].0[CLOCK_PAGE / PAGE].set(OwnedPage::clock());
             self.ram[0].0[VDSO / PAGE].set(OwnedPage::vdso());
             for addr in [CLOCK_PAGE, VDSO] {
-                ram.word(guest_pte_address(GuestVirt(addr)), GuestPage::Read.encode(GuestPhysAddr(addr)));
+                ram.word(guest_pte_address(GuestVirtAddr(addr)), GuestPage::Read.encode(GuestPhysAddr(addr)));
             }
             self.ram[0].0[SHIM_ENTRY / PAGE].set(OwnedPage::shim_code());
             for index in 2..5 {
@@ -276,7 +276,7 @@ impl ExtendedPageTable {
                 {
                     // Read-only library segment inside the service sibling's own low memory.
                     for p in (addr..end).step_by(PAGE) {
-                        ram.word(guest_pte_address(GuestVirt(p)), GuestPage::Read.encode(GuestPhysAddr(p)));
+                        ram.word(guest_pte_address(GuestVirtAddr(p)), GuestPage::Read.encode(GuestPhysAddr(p)));
                     }
                 } else if addr < (if component.uses_linux_shim() { LINUX_USER_START } else { ENTRY })
                     || (end > guest_memory_layout::BASE
@@ -303,7 +303,7 @@ impl ExtendedPageTable {
                 if component.uses_linux_shim() {
                     for addr in (page..end).step_by(PAGE) {
                         let access = if matches!(perms, EptPermissions::Write) { GuestPage::Write } else { GuestPage::Read };
-                        ram.word(guest_pte_address(GuestVirt(addr)), access.encode(GuestPhysAddr(addr)));
+                        ram.word(guest_pte_address(GuestVirtAddr(addr)), access.encode(GuestPhysAddr(addr)));
                     }
                 }
                 if size != 0 { ram.write(addr, elf.get(file..file.checked_add(size)?)?).then_some(())?; }
@@ -359,7 +359,7 @@ impl ExtendedPageTable {
         }
         if component.uses_linux_shim() {
             for page in (top - stack_size..stack_end).step_by(PAGE) {
-                ram.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhysAddr(page)));
+                ram.word(guest_pte_address(GuestVirtAddr(page)), GuestPage::Write.encode(GuestPhysAddr(page)));
             }
         }
         Some(())
@@ -492,7 +492,7 @@ fn rebuilding_leaf_tables_removes_old_user_permissions() {
     }
     initialize_leaf_tables(&RAM, true).unwrap();
     for addr in (0..RAM.limit()).step_by(PAGE) {
-        let entry = RAM.table_word(guest_pte_address(GuestVirt(addr)));
+        let entry = RAM.table_word(guest_pte_address(GuestVirtAddr(addr)));
         let expected = if addr < LINUX_USER_START || stacks.contains(&addr) {
             GuestPage::Supervisor
         } else if (guest_memory_layout::BASE..STACK_TOP - LINUX_STACK_BYTES).contains(&addr) {

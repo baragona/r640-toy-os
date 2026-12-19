@@ -16,7 +16,7 @@ impl ExtendedPageTable {
             // The service's socket page table lives in its private low RAM.
             let leaf = self.ram[SOCKET_TABLE / STACK_TOP].0[SOCKET_TABLE % STACK_TOP / PAGE].get();
             assert_eq!(leaf.bits(), ram.physical(SOCKET_TABLE).unwrap() | WB | READ);
-            assert_eq!(ram.table_word(guest_pte_address(GuestVirt(SOCKET_TABLE))), SOCKET_TABLE as u64 | 0x63);
+            assert_eq!(ram.table_word(guest_pte_address(GuestVirtAddr(SOCKET_TABLE))), SOCKET_TABLE as u64 | 0x63);
         }
         let storage = self.storage;
         let end = storage.map_or(0, |grant| HIGH_BASE + grant.mapped_bytes());
@@ -246,7 +246,7 @@ impl ExtendedPageTable {
     fn check_user_translation(&self, ram: &GuestRam, component: ComponentKind, gpa: usize, table_index: usize, i: usize, file_bank: bool) -> bool {
         let views = ram.file_views();
         let page = gpa % LINUX_END;
-        let pte = ram.table_word(guest_pte_address(GuestVirt(page)));
+        let pte = ram.table_word(guest_pte_address(GuestVirtAddr(page)));
         // Direct shim copies rely on these pages remaining private and RW.
         if component.uses_linux_shim() && launch_packet_limits::stack_buffer(gpa as u64, PAGE) {
             assert_eq!(pte, GuestPage::Write.encode(GuestPhysAddr(gpa)));
@@ -293,7 +293,7 @@ impl ExtendedPageTable {
             let rsp0 = ram.table_word(tss_address(thread_index) + 4) as usize;
             assert_eq!(rsp0 % 16, 0);
             assert_eq!(rsp0.checked_add(size_of::<super::super::shim_local_syscalls::ThreadContext>()), Some(top));
-            assert_eq!(ram.table_word(guest_pte_address(GuestVirt(gpa))), gpa as u64 | 0x63);
+            assert_eq!(ram.table_word(guest_pte_address(GuestVirtAddr(gpa))), gpa as u64 | 0x63);
             let expected = if gpa == top - PAGE { ram.physical(gpa).unwrap() | WB | 3 } else { 0 };
             assert_eq!(leaf, expected);
             return;
@@ -308,18 +308,18 @@ impl ExtendedPageTable {
             assert_eq!(leaf, 0, "ordinary RAM beyond manager heap grant");
         }
         if component.uses_linux_shim() && (gpa == SIGNAL_ACTIONS || gpa == SHIM_STACK_TOP - PAGE) {
-            assert_eq!(ram.table_word(guest_pte_address(GuestVirt(gpa))), gpa as u64 | 0x63);
+            assert_eq!(ram.table_word(guest_pte_address(GuestVirtAddr(gpa))), gpa as u64 | 0x63);
             assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | 3);
             return;
         }
         if component.uses_linux_shim() && (SHIM_STACK_TOP..SHIM_STACK_TOP + 3 * PAGE).contains(&gpa) {
             let offset = gpa - SHIM_ENTRY;
             assert_eq!(leaf, SHIM.0[offset..].as_ptr() as u64 | WB | READ);
-            assert_eq!(ram.table_word(guest_pte_address(GuestVirt(gpa))), gpa as u64 | 0x63);
+            assert_eq!(ram.table_word(guest_pte_address(GuestVirtAddr(gpa))), gpa as u64 | 0x63);
             return;
         }
         if component.uses_linux_shim() && gpa == SHIM_ENTRY {
-            assert_eq!(ram.table_word(guest_pte_address(GuestVirt(gpa))), gpa as u64 | 0x63);
+            assert_eq!(ram.table_word(guest_pte_address(GuestVirtAddr(gpa))), gpa as u64 | 0x63);
             assert_eq!(leaf, SHIM.0.as_ptr() as u64 | WB | READ | EXEC);
             return;
         }
@@ -358,6 +358,6 @@ fn walker_rejects_foreign_backing_and_ungranted_executable_view() {
     leaf.set(OwnedPage::ram(&OTHER, GuestPhysAddr(ENTRY)).unwrap().leaf(EptPermissions::Execute));
     assert!(std::panic::catch_unwind(|| ept.check_isolation(&RAM, component)).is_err());
     leaf.set(original);
-    RAM.word(guest_pte_address(GuestVirt(ENTRY)), GuestPage::FileExec.encode(GuestPhysAddr(ENTRY)));
+    RAM.word(guest_pte_address(GuestVirtAddr(ENTRY)), GuestPage::FileExec.encode(GuestPhysAddr(ENTRY)));
     assert!(std::panic::catch_unwind(|| ept.check_isolation(&RAM, component)).is_err());
 }

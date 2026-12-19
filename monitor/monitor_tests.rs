@@ -3,7 +3,7 @@
 // Share large OCI executables across all host tests.
 use crate::guest_memory_layout::LAUNCH;
 use crate::guest_memory_layout::ProcessGrants;
-use guest_memory::GuestVirt;
+use guest_memory::GuestVirtAddr;
 static TEST_PROGRAM: &[u8] = include_bytes!(env!("LINUX_HTTPD"));
 use toy_linux_abi::argv_environment_staging;
 use toy_linux_abi::shim_local_syscalls;
@@ -346,7 +346,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_eq!(ept.permissions(vdso), 5);
             assert_eq!(ept.permissions(vdso - PAGE), 1);
             for addr in [vdso, vdso - PAGE] {
-                assert_eq!(entry(guest_memory::guest_pte_address(GuestVirt(addr))), addr as u64 | 0x65);
+                assert_eq!(entry(guest_memory::guest_pte_address(GuestVirtAddr(addr))), addr as u64 | 0x65);
                 assert!(!RAM[i].user_range(addr, 8, true));
             }
             let source = RAM[i].shim_context(0) - 16;
@@ -394,7 +394,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert_eq!(ept.permissions(stack_base - PAGE), 0);
             for page in (stack_base..sp).step_by(PAGE) {
                 assert_eq!(ept.permissions(page), 3);
-                assert_eq!(entry(guest_memory::guest_pte_address(GuestVirt(page))) & 7, 7);
+                assert_eq!(entry(guest_memory::guest_pte_address(GuestVirtAddr(page))) & 7, 7);
             }
             let low_table = std::array::from_fn(|n| entry(guest_memory::guest_page_tables::FIRST_USER_TABLE + n * 8));
             assert!(guest_memory::guest_page_tables::writable_identity_range(
@@ -420,7 +420,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         }
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_eq!(
-                entry(guest_memory::guest_pte_address(GuestVirt(addr))) & 4 != 0,
+                entry(guest_memory::guest_pte_address(GuestVirtAddr(addr))) & 4 != 0,
                 (role.uses_linux_shim() && [shim_local_syscalls::VDSO - PAGE, shim_local_syscalls::VDSO].contains(&addr))
                     || (addr >= (if role.uses_linux_shim() { guest_memory::LINUX_USER_START } else { ENTRY }) && (!role.uses_linux_shim()
                     || !RAM[i].extra_stacks().contains(&addr)
@@ -551,7 +551,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 assert!(ram.read(addr, &mut first));
                 assert_eq!(first, loader[PAGE..PAGE + 8]);
                 assert!(!ram.user_range(addr, PAGE, true));
-                assert_eq!(entry(guest_memory::guest_pte_address(GuestVirt(addr))) & !4095, (addr + guest_memory::LINUX_END) as u64);
+                assert_eq!(entry(guest_memory::guest_pte_address(GuestVirtAddr(addr))) & !4095, (addr + guest_memory::LINUX_END) as u64);
                 assert!(ram.map_file(loader, 0, addr, PAGE, 7, true).is_err());
                 assert!(ram.map_file(loader, 0, values[9] as usize & !(PAGE - 1), PAGE, 3, true).is_err());
                 let alias = addr + guest_memory::LINUX_END;
@@ -568,7 +568,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 ept.check_isolation(ram, role);
                 ram.change_anonymous(addr, PAGE, Some(1)).unwrap();
                 assert_eq!(ram.ept_generation().value(), initial + 2);
-                assert_eq!(entry(guest_memory::guest_pte_address(GuestVirt(addr))) & !4095, addr as u64);
+                assert_eq!(entry(guest_memory::guest_pte_address(GuestVirtAddr(addr))) & !4095, addr as u64);
                 assert_eq!(ept.permissions(alias), 0);
                 assert!(!ram.user_range(addr, 1, true));
                 assert_eq!(ram.map_packaged_file(index, PAGE, addr, PAGE, 5, true), Ok(addr));
@@ -595,13 +595,13 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             assert!(RAM[i].user_range(floor, 1, true));
             RAM[i].read_only(floor, PAGE).unwrap();
             assert!(!RAM[i].user_range(floor, 1, true));
-            assert_eq!(entry(guest_memory::guest_pte_address(GuestVirt(floor))) & 7, 5);
+            assert_eq!(entry(guest_memory::guest_pte_address(GuestVirtAddr(floor))) & 7, 5);
             assert!(RAM[i].change_anonymous(floor, 2 * PAGE, Some(3)).is_err());
             assert!(!RAM[i].user_range(floor, PAGE, true));
             RAM[i].change_anonymous(floor, 8, Some(3)).unwrap();
             RAM[i].change_anonymous(floor, 12, Some(3)).unwrap();
             assert!(RAM[i].user_range(floor, PAGE, true));
-            assert_eq!(entry(guest_memory::guest_pte_address(GuestVirt(floor))) & 7, 7);
+            assert_eq!(entry(guest_memory::guest_pte_address(GuestVirtAddr(floor))) & 7, 7);
             assert_eq!(RAM[i].program_break(usize::MAX), floor + PAGE);
             assert_eq!(RAM[i].program_break(floor), floor);
             assert!(!RAM[i].user_range(floor, 1, false));
@@ -884,7 +884,7 @@ fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
     let end = start + 3 * guest_memory::PAGE;
     for addr in (start..end).step_by(guest_memory::PAGE) {
         let mut entry = [0xff; 8];
-        assert!(RAM.read(guest_memory::guest_pte_address(GuestVirt(addr)), &mut entry));
+        assert!(RAM.read(guest_memory::guest_pte_address(GuestVirtAddr(addr)), &mut entry));
         assert_eq!(entry, [0; 8]);
         assert!(!RAM.user_range(addr, 1, false));
         assert_eq!(ept.permissions(addr), if RAM.has_file_views() { 0 } else { 3 });
@@ -1295,7 +1295,7 @@ fn both_image_executables_load_their_own_interpreter() {
             assert_eq!(table.permissions(stack - 8), 3);
             assert_eq!(table.permissions(stack - PAGE), 0);
             let mut pte = [0; 8];
-            assert!(ram.read(guest_memory::guest_pte_address(GuestVirt(stack)), &mut pte));
+            assert!(ram.read(guest_memory::guest_pte_address(GuestVirtAddr(stack)), &mut pte));
             // Present and writable in the shim, inaccessible to user mode.
             assert_eq!(u64::from_le_bytes(pte) & 7, 3, "trap stack {thread_index} of {contexts}");
         }
@@ -1614,7 +1614,7 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
         assert!(!TARGET.user_range(orphan, 1, false));
         assert_eq!(fork_ept.permissions(orphan + guest_memory::LINUX_END), 0);
         let mut entry = [0xff; 8];
-        assert!(TARGET.read(guest_memory::guest_pte_address(GuestVirt(orphan)), &mut entry));
+        assert!(TARGET.read(guest_memory::guest_pte_address(GuestVirtAddr(orphan)), &mut entry));
         assert_eq!(entry, [0; 8]);
     }
     let mut bytes = [0; 6];

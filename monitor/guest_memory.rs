@@ -18,7 +18,7 @@ mod page_entries;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum EptDomain {}
 pub(super) type EptGeneration = super::generation::Generation<EptDomain>;
-pub(crate) use page_entries::{GuestPhysAddr, GuestVirt};
+pub(crate) use page_entries::{GuestPhysAddr, GuestVirtAddr};
 mod file_mappings;
 mod free_pages;
 mod shared_mappings;
@@ -237,7 +237,7 @@ const JIT_PT: usize = 0x50000;
 const USER_PTE: u64 = 0x67; // present, writable, user, accessed, dirty
 const STAGING_PTE: u64 = USER_PTE | (1 << 9); // software-owned marker
 
-pub(super) fn guest_pte_address(GuestVirt(addr): GuestVirt) -> usize {
+pub(super) fn guest_pte_address(GuestVirtAddr(addr): GuestVirtAddr) -> usize {
     guest_leaf_table(addr / STACK_TOP) + (addr % STACK_TOP / PAGE) * size_of::<u64>()
 }
 const fn guest_leaf_table(table_index: usize) -> usize {
@@ -894,7 +894,7 @@ impl GuestRam {
                 if flags == 0 && destination_ram.1[index].load(Relaxed) == 0 {
                     debug_assert!({
                         let mut entry = [0; 8];
-                        destination_ram.read(guest_pte_address(GuestVirt(addr)), &mut entry) && entry == [0; 8]
+                        destination_ram.read(guest_pte_address(GuestVirtAddr(addr)), &mut entry) && entry == [0; 8]
                             && child_bank.5.get(index) == 0 && source_bank.5.get(index) == 0
                     });
                     continue;
@@ -907,7 +907,7 @@ impl GuestRam {
             if flags != 0 {
                 self.copy_private_page(destination_ram, addr)?;
             }
-            destination_ram.word(guest_pte_address(GuestVirt(addr)), pte.encode(GuestPhysAddr(addr)));
+            destination_ram.word(guest_pte_address(GuestVirtAddr(addr)), pte.encode(GuestPhysAddr(addr)));
             destination_ram.1[index].store(flags, Relaxed);
             child_bank.5.set(index, source_bank.5.get(index));
         }
@@ -983,10 +983,10 @@ impl GuestRam {
         if after > before && self.clear_private_heap(before, after).and_then(|()| self.set_heap_views(before, after, false)).is_none() { return old; }
         for page in (before.min(after)..before.max(after)).step_by(PAGE) {
             if after > before {
-                self.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhysAddr(page)));
+                self.word(guest_pte_address(GuestVirtAddr(page)), GuestPage::Write.encode(GuestPhysAddr(page)));
                 self.1[page / PAGE].store((READ | WRITE) as u8, Relaxed);
             } else {
-                self.word(guest_pte_address(GuestVirt(page)), 0);
+                self.word(guest_pte_address(GuestVirtAddr(page)), 0);
                 self.1[page / PAGE].store(0, Relaxed);
             }
         }
@@ -1022,7 +1022,7 @@ impl GuestRam {
             5 => GuestPage::FileExec,
             _ => return,
         };
-        self.word(guest_pte_address(GuestVirt(page)), pte.encode(GuestPhysAddr(page)));
+        self.word(guest_pte_address(GuestVirtAddr(page)), pte.encode(GuestPhysAddr(page)));
         self.1[page / PAGE].store(ANONYMOUS | prot, Relaxed);
     }
     pub fn allocation_stats(&self) -> [usize; 4] {
@@ -1208,7 +1208,7 @@ impl GuestRam {
             self.1[p / PAGE].load(Relaxed) & !(WRITE as u8) == (RESTORABLE | READ as u8))
         {
             for page in pages {
-                self.word(guest_pte_address(GuestVirt(page)), GuestPage::Write.encode(GuestPhysAddr(page)));
+                self.word(guest_pte_address(GuestVirtAddr(page)), GuestPage::Write.encode(GuestPhysAddr(page)));
                 self.1[page / PAGE].fetch_or(WRITE as u8, Relaxed);
             }
             return Ok(());
@@ -1260,7 +1260,7 @@ impl GuestRam {
             return Err(13);
         }
         for page in pages {
-            self.word(guest_pte_address(GuestVirt(page)), GuestPage::Read.encode(GuestPhysAddr(page)));
+            self.word(guest_pte_address(GuestVirtAddr(page)), GuestPage::Read.encode(GuestPhysAddr(page)));
             let flags = &self.1[page / PAGE];
             let old = flags.fetch_and(!(WRITE as u8), Relaxed);
             if page >= HIGH_BASE && old == (READ | WRITE) as u8 {

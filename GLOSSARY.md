@@ -20,7 +20,7 @@ the old one.
 | frame | 4096 bytes of physical host memory | | host_frame |
 | guest_phys_addr | Physical address interpreted by a guest or EPT | =guest_phys =guestphys | |
 | host_phys_addr | Physical address of backing memory on the host | =host_phys =hostphys | |
-| guest_virt | Address translated by a guest page table | | GuestVirtAddr |
+| guest_virt_addr | Address translated by a guest page table | =guest_virt =guestvirt | |
 | monitor | Hypervisor in VMX root mode. It enforces EPT, VT-d and grants and is not a domain | | |
 | domain | Unit of isolation and accounting. It holds grants and a budget, and is a container, service or driver | | |
 | component_kind | Whether a domain is a container, service or driver. Never derived from launch order | =vmrole primary_* second_* third_* fourth_* nested_* sql web shell =v8* | domain_kind |
@@ -81,6 +81,6 @@ Put units last, as in RING_BYTES, TIMEOUT_NS or INTERVAL_S.
 
 Use distinct types at boundaries. DomainId, VmId, VcpuId, ProcessId, ThreadId,
 StreamId, GrantId and Fd name different identities. GuestPhysAddr, HostPhysAddr and
-GuestVirt distinguish address spaces. A Generation<T> belongs to one kind of
+GuestVirtAddr distinguish address spaces. A Generation<T> belongs to one kind of
 identity. These are naming conventions while conversion of older integer APIs
 continues.

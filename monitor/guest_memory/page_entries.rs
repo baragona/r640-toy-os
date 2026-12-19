@@ -22,7 +22,7 @@ pub(crate) struct GuestPhysAddr(pub usize);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(crate) struct GuestVirt(pub usize);
+pub(crate) struct GuestVirtAddr(pub usize);
 
 #[derive(Clone, Copy)]
 pub(super) struct OwnedPage(HostPhysAddr);

@@ -4,7 +4,7 @@
 use crate::guest_memory_layout::LAUNCH;
 #[cfg(test)]
 use crate::guest_memory_layout::ProcessGrants;
-use super::{GuestPhysAddr, GuestVirt, GuestPage, OwnedPage, PAGE, GuestRam, Relaxed, reservations::AddressReservations, guest_page_tables};
+use super::{GuestPhysAddr, GuestVirtAddr, GuestPage, OwnedPage, PAGE, GuestRam, Relaxed, reservations::AddressReservations, guest_page_tables};
 
 pub(super) use super::reservations::START;
 pub(super) const HIDDEN: u8 = 32;
@@ -401,7 +401,7 @@ impl SparsePages {
             let base = table.prefix << table.shift;
             assert!(base >= START && table.frame < ram.heap_end());
             assert_eq!(ram.1[table.frame / PAGE].load(Relaxed), HIDDEN);
-            assert_eq!(ram.table_word(super::guest_pte_address(GuestVirt(table.frame))), 0);
+            assert_eq!(ram.table_word(super::guest_pte_address(GuestVirtAddr(table.frame))), 0);
             let parent = self.entry(base, table.shift).unwrap();
             assert_eq!(ram.table_word(parent), table.frame as u64 | LINK);
             let shift = table.shift - 9;
@@ -412,7 +412,7 @@ impl SparsePages {
                 } else if let Some(run) = self.runs.iter().find(|run| run.contains(address)) {
                     let frame = run.frame() + (address - run.start);
                     assert!(frame < ram.heap_end());
-                    assert_eq!(ram.table_word(super::guest_pte_address(GuestVirt(frame))), 0);
+                    assert_eq!(ram.table_word(super::guest_pte_address(GuestVirtAddr(frame))), 0);
                     let flags = ram.1[frame / PAGE].load(Relaxed);
                     if let Some(views) = ram.file_views() {
                         let leaf = (frame / PAGE) % 512;
@@ -511,7 +511,7 @@ fn sparse_commit_uses_only_the_private_heap() {
         assert!(!RAM.user_range(p, PAGE, false));
         assert!(RAM.replace_anonymous(p, PAGE, 3).is_err());
         let mut low = [0;8];
-        assert!(RAM.read(guest_pte_address(GuestVirt(p)), &mut low));
+        assert!(RAM.read(guest_pte_address(GuestVirtAddr(p)), &mut low));
         assert_eq!(low, [0;8]);
     }
     let mut entry = guest_page_tables::PROCESS_ROOT;
