@@ -1358,12 +1358,18 @@ impl OpenFiles {
         let mut source_buf = [0; 256];
         let mut dest_buf = [0; 256];
         let dest = match resolve(cwd, &paths[split+1..], &mut dest_buf) { Ok(p) => p, Err(e) => return e };
-        let Some(root) = mount_for_child(dest) else { return -30; };
-        let name = &dest[root.len()+1..];
+        let mount = mount_for_child(dest);
+        let name = &dest[mount.map_or(1, |root| root.len() + 1)..];
         if name.split(|&b| b == b'/').any(|p| matches!(p, b"" | b"." | b"..")) { return -22; }
-        if !self.temporary_parent_exists(dest) { return -2; }
+        if mount.is_some() {
+            if !self.temporary_parent_exists(dest) { return -2; }
+        } else if link_dir.is_some() || self.writable_file_key(dest) != Some(dest) {
+            return -30;
+        }
         if self.temporary_directory_index(dest).is_some() || self.package_directory(dest).is_some() { return -21; }
-        if self.visible_file_index(dest).is_some() || events.named_paths().any(|(_, p)| p == dest) { return -30; }
+        let image = self.visible_file_index(dest);
+        if image.is_some() && (mount.is_some() || link_dir.is_some())
+            || events.named_paths().any(|(_, p)| p == dest) { return -30; }
         let replaced = self.temporary_index(dest);
         if link_dir.is_some() {
             let target = &paths[..split];
@@ -1386,9 +1392,16 @@ impl OpenFiles {
             return self.rename_tree(source, dest, events);
         }
         let Some(index) = self.temporary_index(source) else { return -2 };
-        if mount_for_child(source) != Some(root) { return -18; }
+        if mount_for_child(source) != mount { return -18; }
         if replaced == Some(index) { return 0; }
+        // Reserve the whiteout before publishing. An open image handle still
+        // refers to its original bytes, even after the new name is removed.
+        if image.is_some() && self.hidden == self.whiteouts.len() { return -28; }
         if let Err(e) = self.temporary[index].rename(dest) { return e; }
+        if let Some(entry) = image {
+            self.whiteouts[self.hidden] = entry;
+            self.hidden += 1;
+        }
         if let Some(i) = replaced {
             self.temporary[i].unlink();
             self.reclaim_unlinked();

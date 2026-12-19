@@ -1330,3 +1330,24 @@ fn relative_parent_link_resolves_before_exclusive_creation() {
     assert!(files.create_temp(cwd, path, 0xc2, 0o600).is_some_and(|fd| fd >= 0));
     assert_eq!(files.create_temp(cwd, b"/run/service/socket.lock", 0xc2, 0o600), Some(-17));
 }
+
+#[test]
+fn private_image_output_can_be_published_by_rename() {
+    let mut files = OpenFiles::for_image(ImageDirectory {
+        links: &[], executables: &[], empty_dirs: &[], cwd: b"/",
+        files: &[("/settings/default", 17)],
+    }, WritableStorage::new());
+    let cwd = u64::from(AT_FDCWD);
+    let fd = files.create_temp(cwd, b"/settings/output.tmp", 0x42, 0o600).unwrap();
+    assert_eq!(files.write(fd as u64, b"new"), Ok(3));
+    assert_eq!(files.rename(b"/settings/output.tmp\0/tmp/output\0", &NoSocketPaths), -18);
+    assert_eq!(files.rename(b"/settings/output.tmp\0/proc/output\0", &NoSocketPaths), -30);
+    assert_eq!(files.rename(b"/settings/output.tmp\0/settings/output\0", &NoSocketPaths), 0);
+    assert_eq!(files.access(cwd, b"/settings/output.tmp", 0), -2);
+    assert_eq!(files.access(cwd, b"/settings/output", 0), 0);
+    assert_eq!(files.rename(b"/settings/output\0/settings/default\0", &NoSocketPaths), 0);
+    assert_eq!(files.package_open(cwd, b"/settings/default", 0), None);
+    assert_eq!(files.package_seek_position(0, 0, 0, 2), Ok(17));
+    assert_eq!(files.unlink(b"/settings/default"), 0);
+    assert_eq!(files.access(cwd, b"/settings/default", 0), -2);
+}
