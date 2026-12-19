@@ -1061,6 +1061,43 @@ impl OpenFiles {
         Some(((1 << 63) | i as u64, links[i].1))
     }
 
+    // Expand one image component at a time so ".." following a directory
+    // link applies to its target. Writable mounts have their own walker.
+    pub fn resolve_image_links<'a>(
+        &self, path: &'a [u8], follow_final: bool, out: &'a mut [u8; 256],
+    ) -> Result<&'a [u8], i64> {
+        if self.image.links.is_empty() || !path.starts_with(b"/") { return Ok(path); }
+        if path.len() > out.len() { return Err(36); }
+        let mut len = path.len();
+        out[..len].copy_from_slice(path);
+        let mut scratch = [0; 256];
+        'expand: for depth in 0..=40 {
+            for end in 1..=len {
+                if end == len && !follow_final { break; }
+                if end < len && out[end] != b'/' { continue; }
+                let Some(prefix) = self.package_path(&out[..end], &mut scratch) else { continue; };
+                if mount_for_child(prefix).is_some() { break; }
+                let Some((_, target)) = self.image_link(prefix) else { continue; };
+                if depth == 40 { return Err(40); }
+                if target.is_empty() { return Err(2); }
+                let parent = if target.starts_with(b"/") { 0 } else {
+                    prefix.iter().rposition(|&c| c == b'/').ok_or(2)? + 1
+                };
+                let next = parent + target.len();
+                if next + (len - end) > out.len() { return Err(36); }
+                // prefix can borrow out or the normalized scratch buffer.
+                let normalized = parent != 0 && prefix[..parent] != out[..parent];
+                out.copy_within(end..len, next);
+                if normalized { out[..parent].copy_from_slice(&scratch[..parent]); }
+                out[parent..next].copy_from_slice(target);
+                len = next + (len - end);
+                continue 'expand;
+            }
+            return Ok(&out[..len]);
+        }
+        Err(40)
+    }
+
     pub fn follow_link<'a>(&mut self, path: &'a [u8], opening: bool, flags: u64, out: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
         // The package already indexes readable targets. Never redirect an
         // image link into a writable mount or a synthetic /proc entry.
@@ -1561,6 +1598,18 @@ impl OpenFiles {
 
     // ELF libraries frequently use $ORIGIN/../lib. Walk only the immutable
     // package namespace; an absent component or regular file cannot be traversed.
+    fn image_directory_exists(&self, path: &[u8]) -> bool {
+        if self.image.first_child(path).is_some() { return true; }
+        // A directory may contain only links, with no indexed payloads.
+        let links = self.image.links;
+        let i = links.partition_point(|(name, _)| {
+            name.strip_prefix(path).map_or(*name < path, |rest| rest < b"/".as_slice())
+        });
+        links.get(i).is_some_and(|(name, _)| {
+            name.strip_prefix(path).is_some_and(|rest| rest.starts_with(b"/"))
+        })
+    }
+
     fn package_path<'a>(&self, path: &'a [u8], scratch: &'a mut [u8; 256]) -> Option<&'a [u8]> {
         if !path.starts_with(b"/") || path.len() >= scratch.len() { return None; }
         if !path.windows(2).any(|w| matches!(w, b"/." | b"//")) { return Some(path); }
@@ -1568,7 +1617,7 @@ impl OpenFiles {
         for component in path.split(|&c| c == b'/').filter(|part| !part.is_empty()) {
             match component {
                 b"." | b".." => {
-                    if end != 0 && self.image.first_child(&scratch[..end]).is_none() { return None; }
+                    if end != 0 && !self.image_directory_exists(&scratch[..end]) { return None; }
                     if component == b".." {
                         end = scratch[..end].iter().rposition(|&c| c == b'/').unwrap_or(0);
                     }

@@ -44,6 +44,7 @@ def layout(root, arch="amd64", command="start"):
         {"app/old": b"old", "app/start": b"old"},
         {"app/.wh.old": b"", "app/start": b"#!/bin/run -q\n",
          "usr/bin/run": elf, "usr/bin/tool": (tarfile.LNKTYPE, "usr/bin/run"),
+         "cycle": (tarfile.SYMTYPE, "cycle"),
          "bin": (tarfile.SYMTYPE, "usr/bin"), "dangling": (tarfile.SYMTYPE, "missing"), "app/café file": b"data",
          "empty": (tarfile.DIRTYPE, "")},
     ]]
@@ -65,7 +66,7 @@ class ImageImport(unittest.TestCase):
             out = root / "payload"
             import_image(root / "image", out, "test", ["override"])
             self.assertEqual(json.loads((out / "symlinks.json").read_text()),
-                             {"/bin": "usr/bin", "/dangling": "missing"})
+                             {"/cycle": "cycle", "/bin": "usr/bin", "/dangling": "missing"})
             files = dict(line.rsplit(" ", 1) for line in (out / "files.list").read_text().splitlines())
             self.assertNotIn("/app/old", files)
             self.assertEqual(files["/bin/run"], files["/usr/bin/tool"])

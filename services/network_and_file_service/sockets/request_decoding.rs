@@ -18,13 +18,14 @@ pub(super) struct RequestHeader {
 
 pub(super) struct PathScratch {
     absolute: [u8; LIMIT],
+    image: [u8; 256],
     resolved: [u8; 256],
     target: [u8; 256],
 }
 
 impl Default for PathScratch {
     fn default() -> Self {
-        Self { absolute: [0; LIMIT], resolved: [0; 256], target: [0; 256] }
+        Self { image: [0; 256], absolute: [0; LIMIT], resolved: [0; 256], target: [0; 256] }
     }
 }
 
@@ -97,6 +98,13 @@ impl PathScratch {
                 || (nr == UNLINKAT && fd as i32 == -100 && c == 0)
                 || matches!(nr, OPENAT | NEWFSTATAT | FACCESSAT2) && fd as i32 == -100)
         {
+            let follow_final = match nr {
+                OPENAT => c & 0x20000 == 0 && c & 0xc0 != 0xc0,
+                NEWFSTATAT | FACCESSAT2 => c & 0x100 == 0,
+                READLINK | UNLINK | UNLINKAT => false,
+                _ => true,
+            };
+            let body = files.resolve_image_links(body, follow_final, &mut self.image)?;
             match files.mounted_path(body, &mut self.resolved) {
                 Ok(path) => path,
                 Err(errno) => return Err(-errno),

@@ -1219,3 +1219,17 @@ fn image_directory_lists_each_link_once_even_when_dangling() {
     }
     assert_eq!(read(&mut buf), Ok(0));
 }
+
+#[test]
+fn image_link_walk_resolves_parents_before_dotdot_and_preserves_final_nofollow() {
+    let mut files = OpenFiles::with_test_entries(&[("/usr/lib/file", 2)]);
+    files.image.links = &[(b"/bin", b"usr/bin"), (b"/cycle", b"/cycle"),
+                          (b"/usr/bin/app", b"../lib/file")];
+    let mut out = [0; 256];
+    assert_eq!(files.resolve_image_links(b"/bin/app", false, &mut out), Ok(&b"/usr/bin/app"[..]));
+    let path = files.resolve_image_links(b"/bin/app", true, &mut out).unwrap();
+    assert_eq!(files.package_open(u64::from(AT_FDCWD), path, 0), Some(Ok(0)));
+    assert_eq!(files.resolve_image_links(b"/cycle", true, &mut out), Err(40));
+    assert_eq!(files.resolve_image_links(b"/cycle/", false, &mut out), Err(40));
+    assert_eq!(files.resolve_image_links(b"/cycle", false, &mut out), Ok(&b"/cycle"[..]));
+}

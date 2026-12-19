@@ -111,9 +111,11 @@ per 4 KiB data block reduce the space available for this quota.
 This is build-time import. The file service uses `symlinks.json` to report
 the original target bytes for `readlink`, return link information for
 `lstat` and directory listings, and reject `O_NOFOLLOW` on a final link.
-Dangling names remain visible to these operations. Ordinary reads still
-use aliases resolved at build time. Changing a link target through a mount
-does not redirect these reads. The guest uses one identity.
+Dangling and cyclic names remain visible to these operations. The service
+walks image links at request time for absolute and working-directory lookups,
+following up to 40 links before reporting ELOOP. Writable mounts keep their
+own traversal rules. The package still includes resolved aliases for the
+loader and lookups outside this request path. The guest uses one identity.
 OCI User, device nodes, volumes and runtime hooks
 are unsupported. Commands must resolve to an x86-64 ELF or a script with
 an absolute interpreter. The shim's syscall coverage, launch argument limits

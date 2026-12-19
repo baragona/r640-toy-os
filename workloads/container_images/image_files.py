@@ -5,6 +5,10 @@ from pathlib import PurePosixPath
 import posixpath
 
 
+class SymlinkLoop(ValueError):
+    pass
+
+
 class ImageFiles:
     def __init__(self, archive):
         self.archive = archive
@@ -35,7 +39,7 @@ class ImageFiles:
             if member.issym() or member.islnk():
                 links += 1
                 if links > 40:
-                    raise ValueError(f"too many links resolving {path}")
+                    raise SymlinkLoop(f"too many links resolving {path}")
                 target = PurePosixPath(member.linkname)
                 resolved.pop()
                 if target.is_absolute() or member.islnk():
@@ -70,7 +74,7 @@ class ImageFiles:
                     symlinks[path] = entry.linkname
                 try:
                     member = self.resolve(path)
-                except (FileNotFoundError, NotADirectoryError):
+                except (FileNotFoundError, NotADirectoryError, SymlinkLoop):
                     continue  # A dangling link has no readable payload.
                 if member.isfile():
                     yield path
@@ -88,7 +92,7 @@ class ImageFiles:
             path = posixpath.normpath(posixpath.join(config["cwd"], directory, name))
             try:
                 member = self.resolve(path)
-            except (FileNotFoundError, NotADirectoryError):
+            except (FileNotFoundError, NotADirectoryError, SymlinkLoop):
                 continue
             if member.isfile() and member.mode & 0o111:
                 return path
