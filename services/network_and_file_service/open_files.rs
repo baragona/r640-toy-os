@@ -1004,8 +1004,9 @@ impl OpenFiles {
     pub fn unix_socket_mode(&self, path: &[u8]) -> Result<u32, i64> {
         let name = path.rsplit(|&b| b == b'/').next().ok_or(-2i64)?;
         if matches!(name, b"" | b"." | b"..") { return Err(-22); }
-        if !self.temporary_parent_exists(path) { return Err(-2); }
-        mount_for_child(path).ok_or(-2i64)?;
+        if mount_for_child(path).is_some() && !self.temporary_parent_exists(path) { return Err(-2); }
+        let path = self.writable_file_key(path).ok_or(-2i64)?;
+        if self.image.search_file(path).is_ok() { return Err(-98); }
         if FileNode::lookup(path).is_some() || self.temporary_index(path).is_some()
             || self.temporary_directory_index(path).is_some() { return Err(-98); }
         Ok(self.creation_mode(0o777))

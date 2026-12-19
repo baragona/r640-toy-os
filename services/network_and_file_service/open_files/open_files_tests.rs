@@ -1307,3 +1307,12 @@ fn nested_runtime_lock_uses_the_same_inode_through_both_aliases() {
     assert_eq!(files.create_temp(cwd, alias, 0, 0), None);
     assert!(files.create_temp(cwd, b"/run/missing/socket.lock", exclusive, 0o600).is_none());
 }
+
+#[test]
+fn pathname_socket_can_bind_in_existing_runtime_directory() {
+    let mut files = OpenFiles::with_test_entries(&[]);
+    files.image.empty_dirs = &[(0, "/run/service/")];
+    assert!(files.unix_socket_mode(b"/var/run/service/server.sock").is_ok());
+    assert_eq!(files.unix_socket_mode(b"/run/missing/server.sock"), Err(-2));
+    assert_eq!(files.unix_socket_mode(b"/run/service/.."), Err(-22));
+}
