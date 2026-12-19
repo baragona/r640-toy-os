@@ -167,7 +167,7 @@ impl SocketService<'_> {
                     0,
                 )
             }
-            CHOWN => self.files.chown_directory(body, b as u32, c as u32),
+            CHOWN => self.files.chown_path(body, b as u32, c as u32),
             CHMOD => self
                 .files
                 .chmod_path(body, b as u32)

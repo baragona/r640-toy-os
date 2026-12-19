@@ -1055,11 +1055,12 @@ impl OpenFiles {
             Err(errno) => errno,
         }
     }
-    pub fn chown_directory(&self, path: &[u8], uid: u32, gid: u32) -> i64 {
+    pub fn chown_path(&self, path: &[u8], uid: u32, gid: u32) -> i64 {
         let path = directory_key(path);
-        if self.temporary_directory_index(path).is_none() {
-            if mount_for_child(path).is_none() { return -30; }
-            if self.temporary_index(path).is_none() { return -2; }
+        if self.temporary_directory_index(path).is_none()
+            && self.writable_file_key(path).and_then(|key| self.temporary_index(key)).is_none()
+        {
+            return if mount_for_child(path).is_some() { -2 } else { -30 };
         }
         Self::retain_owner(uid, gid)
     }

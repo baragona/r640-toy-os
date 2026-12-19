@@ -371,9 +371,9 @@ fn temporary_working_directory_supports_chmod_and_nested_logs() {
     assert_eq!(files.mkdir(b"/tmp/service/logs", 0o755), -2);
     assert_eq!(files.mkdir(b"/tmp/service", 0o700), 0);
     assert_eq!(files.chmod_path(b"/tmp/service", 0o755), Some(0));
-    assert_eq!(files.chown_directory(b"/tmp/service", 65534, u32::MAX), 0);
-    assert_eq!(files.chown_directory(b"/tmp/service", 0, 65534), -1);
-    assert_eq!(files.chown_directory(b"/tmp/missing", 65534, 65534), -2);
+    assert_eq!(files.chown_path(b"/tmp/service", 65534, u32::MAX), 0);
+    assert_eq!(files.chown_path(b"/tmp/service", 0, 65534), -1);
+    assert_eq!(files.chown_path(b"/tmp/missing", 65534, 65534), -2);
     assert_eq!(files.mkdir(b"/tmp/service/logs", 0o700), 0);
     assert_eq!(files.mkdir(b"/tmp/service/../outside", 0o700), -2);
     let mut stat = [0; 144];
@@ -1252,6 +1252,8 @@ fn image_directory_retains_private_writes_without_changing_package_bytes() {
     let original = b"/settings/default";
     let flags = 0x80241;
     let fd = files.create_temp(cwd, new, flags, 0o644).unwrap();
+    assert_eq!(files.chown_path(new, u32::MAX, 0), -1);
+    assert_eq!(files.chown_path(new, u32::MAX, 65534), 0);
     assert!(fd >= 0);
     assert_eq!(files.close(fd as u64), 0);
     assert_eq!(files.access(cwd, new, 0), 0);
