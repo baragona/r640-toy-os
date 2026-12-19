@@ -4,7 +4,7 @@
 // and an optional in-memory database file. Tracks working directories, cursors and locks per process.
 // Each open has a cursor and lock shared by its duplicates and inherited handles.
 use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
-pub(crate) use crate::file_storage::{package, ImageDirectory, IndexPart};
+pub(crate) use crate::file_storage::{package, ImageDirectory};
 use crate::file_storage::{DatabaseFile, FileBacking, DIRECTORY_BYTES,
     HAS_RAM_FILES, RAM_FILE_CAPACITY, tmpfs_file_storage, tmpfs::*};
 mod record_locks;
@@ -302,7 +302,6 @@ impl OpenFiles {
         files.image.links = &[];
         files.image.files = entries;
         files.image.empty_dirs = &[];
-        files.image.packed = [IndexPart::EMPTY; 2];
         files
     }
 
@@ -310,13 +309,6 @@ impl OpenFiles {
         Self::for_image(ImageDirectory {
             links: package::IMAGE_LINKS,
             executables: package::EXECUTABLES,
-            #[cfg(service_index)]
-            files: &[],
-            #[cfg(service_index)]
-            packed: crate::file_storage_mappings::INDEX,
-            #[cfg(not(service_index))]
-            packed: [IndexPart::EMPTY; 2],
-            #[cfg(not(service_index))]
             files: package::PACKAGE_META,
             empty_dirs: package::EMPTY_DIRECTORIES, cwd: package::WORKING_DIRECTORY,
         }, WritableStorage::new())

@@ -26,7 +26,7 @@ unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "warn"
 missing_debug_implementations = "warn"
 unused_qualifications = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(role, values("service","driver","app","responder","manager"))', 'cfg(large_tmpfs)', 'cfg(service_index)', 'cfg(linux_diagnostic)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(role, values("service","driver","app","responder","manager"))', 'cfg(large_tmpfs)', 'cfg(linux_diagnostic)'] }
 
 [profile.guest]
 lto = true

@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 use super::*;
-use crate::file_storage::PackedIndex;
 
 struct NoSocketPaths;
 
@@ -522,8 +521,8 @@ fn flock_follows_open_file_descriptions_through_fork_and_last_close() {
 
 #[test]
 fn separate_image_roots_have_their_own_names_lengths_and_working_directory() {
-    let a = OpenFiles::for_image(ImageDirectory { links: &[], packed: [IndexPart::EMPTY; 2], executables: &[], files: &[("/first/file", 7)], empty_dirs: &[], cwd: b"/first" }, WritableStorage::new());
-    let b = OpenFiles::for_image(ImageDirectory { links: &[], packed: [IndexPart::EMPTY; 2], executables: &[], files: &[("/second/file", 19)], empty_dirs: &[], cwd: b"/second" }, WritableStorage::new());
+    let a = OpenFiles::for_image(ImageDirectory { links: &[], executables: &[], files: &[("/first/file", 7)], empty_dirs: &[], cwd: b"/first" }, WritableStorage::new());
+    let b = OpenFiles::for_image(ImageDirectory { links: &[], executables: &[], files: &[("/second/file", 19)], empty_dirs: &[], cwd: b"/second" }, WritableStorage::new());
     for (root, own, other, directory, length) in [
         (&a, b"/first/file".as_slice(), b"/second/file".as_slice(), b"/first".as_slice(), 7),
         (&b, b"/second/file".as_slice(), b"/first/file".as_slice(), b"/second".as_slice(), 19),
@@ -755,7 +754,6 @@ fn mounted_directory_supports_startup_writability_probe() {
 fn merged_directory_order_preserves_file_indexes() {
     let image = ImageDirectory {
         links: &[],
-        packed: [IndexPart::EMPTY; 2],
         executables: &[],
         files: &[("/b", 7), ("/e", 9)],
         empty_dirs: &[(0, "/a/"), (2, "/c/"), (3, "/d/"), (5, "/f/")],
@@ -768,7 +766,7 @@ fn merged_directory_order_preserves_file_indexes() {
 #[test]
 fn empty_packaged_directory_lists_only_dot_entries() {
     let mut files = OpenFiles::for_image(
-        ImageDirectory { links: &[], packed: [IndexPart::EMPTY; 2], executables: &[], files: &[], empty_dirs: &[(0, "/etc/service.d/")], cwd: b"/" },
+        ImageDirectory { links: &[], executables: &[], files: &[], empty_dirs: &[(0, "/etc/service.d/")], cwd: b"/" },
         WritableStorage::new(),
     );
     let fd = u64::try_from(files.open(u64::from(AT_FDCWD), b"/etc/service.d", 0x10000)).unwrap();
@@ -902,7 +900,6 @@ fn file_allocation_respects_image_aliases_in_the_same_process() {
 fn executable_discovery_uses_the_image_manifest() {
     let files = OpenFiles::for_image(ImageDirectory {
         links: &[],
-        packed: [IndexPart::EMPTY; 2],
         files: &[("/bin/helper", 7), ("/bin/input", 7)],
         executables: &["/bin/helper"],
         empty_dirs: &[],
@@ -916,22 +913,19 @@ fn executable_discovery_uses_the_image_manifest() {
 
 #[test]
 fn sorted_image_lookup_matches_merged_directory_order() {
-    const FRONT: IndexPart = PackedIndex::<1, 6>::new(&[("/lib/b", 2)]).view();
-    const BACK: IndexPart = PackedIndex::<1, 7>::new(&[("/lib2/c", 3)]).view();
     let image = ImageDirectory {
         links: &[],
-        files: &[("/lib-old", 0), ("/lib/a", 1)],
-        packed: [FRONT, BACK],
+        files: &[("/lib-old", 0), ("/lib/a", 1), ("/lib/b", 2), ("/lib2/c", 3)],
         executables: &[],
         empty_dirs: &[(0, "/empty/"), (2, "/lib/0/"), (6, "/z/")],
         cwd: b"/",
     };
-    // The merged range spans empty directories, plain and packed files.
+    // The merged range spans empty directories, files and subtrees.
     assert_eq!(image.after_subtree(3, b"/lib/"), 5);
     assert_eq!(image.entry(5).unwrap().0, "/lib2/c");
     for name in ["/", "/empty", "/lib", "/lib/0", "/lib-old", "/lib/a", "/lib/b", "/lib2/c", "/lib2", "/z", "/zz"] {
         let path = name.as_bytes();
-        assert_eq!(image.search_file(path).ok(), image.files.iter().chain(&[("/lib/b", 2), ("/lib2/c", 3)]).position(|(p, _)| *p == name));
+        assert_eq!(image.search_file(path).ok(), image.files.iter().position(|(p, _)| *p == name));
         for query in [name.to_string(), format!("{name}/")] {
             let start = image.search_file(query.as_bytes()).unwrap_or_else(|i| i);
             assert_eq!(image.first_child_from(path, start), image.first_child(path), "{query}");
@@ -945,7 +939,6 @@ fn sorted_image_lookup_matches_merged_directory_order() {
 fn packaged_directory_cursor_skips_subtrees_across_duplicate_handles() {
     let mut files = OpenFiles::for_image(ImageDirectory {
         links: &[],
-        packed: [IndexPart::EMPTY; 2],
         executables: &[],
         files: &[("/a", 1), ("/dir-old", 1), ("/dir/a/1", 1), ("/dir/a/2", 1),
             ("/dir/a/3", 1), ("/dir/b", 1), ("/dir/d", 1), ("/dir2/e", 1)],
@@ -1077,7 +1070,7 @@ fn tmpfs_wal_index_locks_report_the_conflicting_range() {
 fn mounted_image_unlink_hides_name_across_recreation_but_preserves_open_index() {
     let mut files = OpenFiles::for_image(ImageDirectory {
         links: &[],
-        packed: [IndexPart::EMPTY; 2], executables: &[], empty_dirs: &[], cwd: b"/",
+        executables: &[], empty_dirs: &[], cwd: b"/",
         files: &[("/etc/static", 1), ("/tmp/sub/generated", 17)],
     }, WritableStorage::new());
     let cwd = u64::from(AT_FDCWD);
@@ -1107,12 +1100,15 @@ fn mounted_image_unlink_hides_name_across_recreation_but_preserves_open_index() 
 }
 
 #[test]
-fn packed_paths_preserve_byte_boundaries_and_sizes() {
-    const TAIL: IndexPart = PackedIndex::<2, 5>::new(&[("/é", 0), ("/z", u32::MAX as u64)]).view();
-    assert_eq!(TAIL.file(0), Some(("/é", 0)));
-    assert_eq!(TAIL.file(1), Some(("/z", u32::MAX as u64)));
-    assert_eq!(TAIL.file(2), None);
-    assert_eq!(IndexPart::EMPTY.file(0), None);
+fn image_paths_preserve_byte_boundaries_and_sizes() {
+    let image = ImageDirectory {
+        links: &[], executables: &[], empty_dirs: &[], cwd: b"/",
+        files: &[("/é", 0), ("/z", u32::MAX as u64)],
+    };
+    assert_eq!(image.file(0), Some(("/é", 0)));
+    assert_eq!(image.file(1), Some(("/z", u32::MAX as u64)));
+    assert_eq!(image.file(2), None);
+    assert_eq!(ImageDirectory { files: &[], ..image }.file(0), None);
 }
 
 #[test]
@@ -1248,7 +1244,7 @@ fn image_link_walk_resolves_parents_before_dotdot_and_preserves_final_nofollow()
 #[test]
 fn image_directory_retains_private_writes_without_changing_package_bytes() {
     let mut files = OpenFiles::for_image(ImageDirectory {
-        links: &[], packed: [IndexPart::EMPTY; 2], executables: &[], empty_dirs: &[], cwd: b"/",
+        links: &[], executables: &[], empty_dirs: &[], cwd: b"/",
         files: &[("/settings/default", 17)],
     }, WritableStorage::new());
     let cwd = u64::from(AT_FDCWD);

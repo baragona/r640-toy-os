@@ -267,14 +267,6 @@ impl ExtendedPageTable {
                     && end <= resource_manager_calls::PAGE_WINDOW && matches!(perms, EptPermissions::Write);
                 if addr == DMA && component == ComponentKind::NicDriver && end <= DMA + guest_memory_layout::DMA_BYTES && size == 0 && perms as u64 == 3 {
                     dma_len = mem;
-                } else if component == ComponentKind::Service && LARGE_SERVICE_STACK
-                    && addr == guest_memory_layout::SERVICE_INDEX_BASE && end <= STACK_TOP
-                    && perms as u64 == READ && size == mem
-                {
-                    // map() also excludes grant slots and previously occupied pages.
-                    for p in (addr..end).step_by(PAGE) {
-                        ram.word(guest_pte_address(GuestVirt(p)), GuestPage::Read.encode(GuestPhys(p)));
-                    }
                 } else if component == ComponentKind::Service
                     && addr == guest_memory_layout::SERVICE_LIBRARY_BASE
                     && addr >= low_leaf_end(banks)

@@ -46,7 +46,7 @@ pub(super) use rpc_endpoint_table::{EthernetEnd, EthernetPair, UPSTREAM_ENDPOINT
 const SERVICE_FILE_STORAGE: usize = 0x1a_0000;
 const _: () = {
     use super::resource_manager_calls::{GRANT_PAGE_COUNT, PAGE_WINDOW};
-    assert!(super::guest_memory_layout::SERVICE_INDEX_BASE == PAGE_WINDOW + GRANT_PAGE_COUNT * PAGE);
+    assert!(PAGE_WINDOW + GRANT_PAGE_COUNT * PAGE <= STACK_TOP);
 };
 pub const DMA: usize = super::guest_memory_layout::DMA_BASE;
 pub const STACK_TOP: usize = 0x20_0000;

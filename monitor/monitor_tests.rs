@@ -225,24 +225,7 @@ fn service_initial_stack_has_private_writable_pages_and_a_guard() {
             assert_eq!(ept.permissions(sp + 8), 0);
             assert!(!RAM.write(sp + 8, &[1]));
         }
-        let index = guest_memory_layout::SERVICE_INDEX_BASE;
-        for page_index in 0..resource_manager_calls::GRANT_PAGE_COUNT {
-            assert_eq!(ept.permissions(resource_manager_calls::PAGE_WINDOW + page_index * PAGE), 0);
-        }
-        let files = guest_memory::workload::PACKAGE_META;
-        let count = guest_memory_layout::index_entries(files);
-        let bytes = count * size_of::<guest_memory_layout::IndexRecord>() + guest_memory_layout::index_path_bytes(&files[..count]);
-        let end = index + bytes.next_multiple_of(PAGE);
-        assert!(end <= STACK_TOP);
-        for page in (index..end).step_by(PAGE) {
-            assert_eq!(ept.permissions(page), 1);
-            let mut pte = [0; 8];
-            assert!(RAM.read(guest_memory::guest_pte_address(GuestVirt(page)), &mut pte));
-            let entry = u64::from_le_bytes(pte) as usize;
-            assert_eq!(entry & 7, 5);
-            assert_eq!(entry & !(PAGE - 1), page);
-        }
-        for page in (end..STACK_TOP).step_by(PAGE) {
+        for page in (resource_manager_calls::PAGE_WINDOW..STACK_TOP).step_by(PAGE) {
             assert_eq!(ept.permissions(page), 0);
         }
     }

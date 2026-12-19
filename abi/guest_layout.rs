@@ -113,35 +113,6 @@ pub const SOCKET_STACK_RESERVE: usize = if STACK_SOCKET_BUFFERS {
     socket_buffer_bytes(SOCKET_ENDPOINTS, PIPE_BUFFERS, SOCKET_PAYLOAD)
 } else { 0 };
 pub const MIN_SERVICE_STACK_BYTES: usize = 440 * 1024 + SOCKET_STACK_RESERVE;
-// With the stack below the entry point, the pages above the grant window
-// are free for the service's read-only array of file names and lengths.
-pub const SERVICE_INDEX_BASE: usize = 0x1c4000;
-
-// Each record stores a cumulative path end and byte length. Split only
-// between files so both read-only ELF segments can be searched directly.
-pub type IndexRecord = (u32, u32);
-pub const fn index_entries(files: &[(&str, u64)]) -> usize {
-    let mut remaining = (2usize << 20) - SERVICE_INDEX_BASE;
-    let mut i = 0;
-    while i < files.len() {
-        let bytes = core::mem::size_of::<IndexRecord>() + files[i].0.len();
-        if bytes > remaining { break; }
-        remaining -= bytes;
-        i += 1;
-    }
-    i
-}
-
-pub const fn index_path_bytes(files: &[(&str, u64)]) -> usize {
-    let mut used = 0;
-    let mut i = 0;
-    while i < files.len() {
-        used += files[i].0.len();
-        i += 1;
-    }
-    used
-}
-
 // Mounted services keep inode and descriptor metadata on the stack even
 // without fork workers. Decide the layout before per-service mount selection.
 const fn mounted(size: Option<&str>) -> bool {
@@ -840,7 +811,7 @@ fn expanded_endpoint_bank_never_cover_grants_or_the_driver_stack() {
     let bytes = SOCKET_ENDPOINTS * 4096;
     assert_eq!(RpcDirection::SocketReturn.address(), SOCKET_BASE + bytes);
     assert!(SOCKET_BASE + 2 * bytes <= 0x400000);
-    assert!(SOCKET_BASE >= SERVICE_INDEX_BASE && SOCKET_BASE >= DMA_BASE + DMA_BYTES);
+    assert!(SOCKET_BASE >= DMA_BASE + DMA_BYTES);
 }
 
 #[test]

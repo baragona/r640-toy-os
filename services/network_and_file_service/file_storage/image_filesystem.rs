@@ -2,78 +2,20 @@
 // Image filesystem index: a compact, sorted index of the read-only files packaged in the container image.
 #![forbid(unsafe_code)]
 
-// The part that spills out of .image_index competes with the service
-// stack. Store cumulative UTF-8 ends and file sizes instead of fat pointers.
-#[derive(Clone, Copy)]
-pub struct IndexPart {
-    paths: &'static str,
-    records: &'static [(u32, u32)],
-}
-
-impl IndexPart {
-    pub(crate) const EMPTY: Self = Self { paths: "", records: &[] };
-
-    pub(crate) fn file(self, i: usize) -> Option<(&'static str, u64)> {
-        let &(end, size) = self.records.get(i)?;
-        let start = if i == 0 { 0 } else { self.records[i - 1].0 };
-        Some((self.paths.get(start as usize..end as usize)?, u64::from(size)))
-    }
-}
-
-#[cfg(any(test, service_index))]
-#[repr(C)]
-pub struct PackedIndex<const N: usize, const B: usize> {
-    records: [crate::shared_memory_mappings::guest_memory_layout::IndexRecord; N],
-    paths: [u8; B],
-}
-
-#[cfg(any(test, service_index))]
-impl<const N: usize, const B: usize> PackedIndex<N, B> {
-    pub const fn new(files: &[(&str, u64)]) -> Self {
-        assert!(files.len() == N && B <= u32::MAX as usize);
-        let mut index = Self { records: [(0, 0); N], paths: [0; B] };
-        let mut rest = index.paths.as_mut_slice();
-        let mut i = 0;
-        while i < N {
-            let (path, size) = files[i];
-            assert!(size <= u32::MAX as u64);
-            let (dest, tail) = rest.split_at_mut(path.len());
-            dest.copy_from_slice(path.as_bytes());
-            rest = tail;
-            index.records[i] = ((B - rest.len()) as u32, size as u32);
-            i += 1;
-        }
-        assert!(rest.is_empty());
-        index
-    }
-
-    pub const fn view(&'static self) -> IndexPart {
-        let Ok(paths) = core::str::from_utf8(&self.paths) else { panic!("invalid image paths") };
-        IndexPart { paths, records: &self.records }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct ImageDirectory {
     pub links: &'static [(&'static [u8], &'static [u8])],
     pub executables: &'static [&'static str],
     pub files: &'static [(&'static str, u64)],
-    pub packed: [IndexPart; 2],
     pub empty_dirs: &'static [(usize, &'static str)],
     pub cwd: &'static [u8],
 }
 
 impl ImageDirectory {
-    pub(crate) fn file_count(self) -> usize { self.files.len() + self.packed[0].records.len() + self.packed[1].records.len() }
+    pub(crate) fn file_count(self) -> usize { self.files.len() }
 
     pub(crate) fn file(self, index: usize) -> Option<(&'static str, u64)> {
-        if index < self.files.len() { self.files.get(index).copied() }
-        else {
-            let i = index - self.files.len();
-            let [front, back] = self.packed;
-            if i < front.records.len() { front.file(i) }
-            else { back.file(i - front.records.len()) }
-        }
+        self.files.get(index).copied()
     }
 
     fn partition(mut lo: usize, mut hi: usize, before: impl Fn(usize) -> bool) -> usize {
