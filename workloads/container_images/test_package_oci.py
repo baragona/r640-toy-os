@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 from package_oci import import_image
+from package_files import package
 
 
 def layer(entries):
@@ -95,6 +96,22 @@ class ImageImport(unittest.TestCase):
                 self.assertEqual({p.name: p.read_bytes() for p in blobs.iterdir()}, original)
             self.assertEqual(json.loads((out / "launch.json").read_text())["argv"],
                              ["start", "override"])
+
+    def test_direct_import_matches_archive_loader_view(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layout(root / "image")
+            direct, legacy = root / "direct", root / "legacy"
+            import_image(root / "image", direct, "test")
+            subprocess.run(["umoci", "unpack", "--rootless", "--image",
+                            f"{root}/image:test", root / "bundle"], check=True)
+            with tarfile.open(root / "rootfs.tar", "w", dereference=False) as archive:
+                archive.add(root / "bundle/rootfs", arcname=".")
+            (root / "launch.json").write_bytes((direct / "launch.json").read_bytes())
+            package(root, legacy, None)
+            self.assertEqual({p.name: p.read_bytes() for p in legacy.iterdir()},
+                             {p.name: p.read_bytes() for p in direct.iterdir()
+                              if p.name not in {"launch.json", "oci"}})
 
     def test_archive_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -193,8 +193,15 @@ def console_data(index):
 output.write_text(
     f"pub const STDIN: &[u8] = {console_data(0)};\n" +
     f"pub const EXPECTED_STDOUT: &[u8] = {console_data(1)};\n" +
+    # Only the UEFI monitor and host tests consume file bytes. Bare-metal
+    # guests need the index and launch data, even for multi-GiB images.
+    '#[cfg(not(target_os = "none"))]\nmod payload {\n' +
     "".join(
     f"static CONTENT_{i}: &[u8] = include_bytes!({literal(path)});\n" for path, i in blobs.items()) +
+    "pub const FILES: &[(&str, &[u8])] = &[\n" + "".join(
+    f"    ({literal(name)}, CONTENT_{blobs[path]}),\n"
+    for name, path in rows) + "];\n" +
+    '}\n#[cfg(not(target_os = "none"))]\npub use self::payload::FILES;\n' +
     "pub const LAUNCH_PACKET: &[u8] = &[" + ",".join(map(str, launch_packet)) + "];\n" +
     "pub const EXECUTABLES: &[&str] = &[" + ",".join(map(literal, programs)) + "];\n" +
     "pub const EXECUTABLE_PATH: &[u8] = &[" + ",".join(map(str, executable_path)) + "];\n" +
@@ -204,9 +211,6 @@ output.write_text(
         f"    ({bisect_left(names, name) + index}, {literal(name)}),\n" for index, name in enumerate(sorted(empty_dirs))) + "];\n" +
     "pub const ENVIRONMENT: &[&[u8]] = &[" + ", ".join(
     "&[" + ",".join(map(str, item)) + "]" for item in environment) + "];\n" +
-    "pub const FILES: &[(&str, &[u8])] = &[\n" + "".join(
-    f"    ({literal(name)}, CONTENT_{blobs[path]}),\n"
-    for name, path in rows) + "];\n" +
     "pub const PACKAGE_META: &[(&str, u64)] = &[" + ", ".join(
         f"({literal(name)}, {pathlib.Path(path).stat().st_size})" for name, path in rows) + "];\n" +
     f"pub const EXEC_PROGRAM_PATH: &str = {literal(entry)};\n" +

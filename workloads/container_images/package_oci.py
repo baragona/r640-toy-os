@@ -5,11 +5,10 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
-import tarfile
 import tempfile
 
 from launch_config import image_defaults
-from package_files import package
+from package_files import consume_staging_tree
 
 
 def import_image(source, destination, tag=None, command=None):
@@ -29,11 +28,9 @@ def import_image(source, destination, tag=None, command=None):
         launch = image_defaults(raw.get("config") or {}, command)
         # umoci applies whiteouts, opaque directories and layer ordering.
         subprocess.run(["umoci", "unpack", "--rootless", "--image", image, root / "bundle"], check=True)
-        with tarfile.open(root / "rootfs.tar", "w", dereference=False) as archive:
-            archive.add(root / "bundle/rootfs", arcname=".")
         (root / "launch.json").write_text(json.dumps(launch))
         payload = root / "payload"
-        package(root, payload, None)
+        consume_staging_tree(root, payload)
         # Keep original layers and config separate from deployment overrides
         # and the current EFI loader's flattened compatibility files.
         (root / "image").rename(payload / "oci")

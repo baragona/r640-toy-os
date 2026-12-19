@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 import shutil
@@ -19,11 +20,48 @@ def write_launch_vector(path, items):
     path.write_bytes(b"".join(item.encode() + b"\n" for item in items))
 
 
+class UnpackedImage:
+    """Consume a disposable umoci staging tree without a second tar."""
+    def __init__(self, root):
+        self.root = root
+
+    def __iter__(self):
+        def failed(error):
+            raise error
+
+        # gettarinfo uses lstat and records hard links without reading payloads.
+        with tarfile.open(os.devnull, "w", dereference=False) as metadata:
+            for directory, dirs, files in os.walk(self.root, onerror=failed, followlinks=False):
+                if Path(directory) == self.root:
+                    yield metadata.gettarinfo(directory, ".")
+                for name in dirs + files:
+                    path = Path(directory) / name
+                    entry = metadata.gettarinfo(path, str(path.relative_to(self.root)))
+                    if entry is not None:
+                        yield entry
+
+    def extractfile(self, member):
+        # ImageFiles resolves links in the guest namespace first.
+        if not member.isfile():
+            raise ValueError("expected regular image file")
+        return (self.root / member.name).open("rb")
+
+
 def package(bundle, destination, paths, executable=None, argv=None):
+    with tarfile.open(bundle / "rootfs.tar") as tar:
+        write_package(bundle, destination, paths, executable, argv, ImageFiles(tar))
+
+
+def consume_staging_tree(bundle, destination):
+    """Release each staged file after copying it into the payload."""
+    source = UnpackedImage(bundle / "bundle/rootfs")
+    write_package(bundle, destination, None, None, None, ImageFiles(source))
+
+
+def write_package(bundle, destination, paths, executable, argv, fs):
     if destination.exists():
         raise FileExistsError(destination)
-    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp, tarfile.open(bundle / "rootfs.tar") as tar:
-        fs = ImageFiles(tar)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         out = Path(tmp) / "payload"
         out.mkdir(mode=0o700)
         config = json.loads((bundle / "launch.json").read_text())
@@ -87,6 +125,10 @@ def package(bundle, destination, paths, executable=None, argv=None):
                         digest = hashlib.file_digest(content, "sha256").hexdigest()
                     (out / "content.tmp").replace(out / digest)
                     digests[member.name] = digest
+                    # Subsequent aliases use the digest. Release staging space
+                    # only for the disposable tree owned by import_image.
+                    if isinstance(fs.archive, UnpackedImage):
+                        (fs.archive.root / member.name).unlink()
                 digest = digests[member.name]
                 if path == executable:
                     program_digest = digest

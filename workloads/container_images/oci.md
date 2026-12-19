@@ -9,6 +9,12 @@ configuration. The package retains the selected manifest, configuration and laye
 any deployment override. The EFI loader still consumes generated `files.list`
 and `image-init` files. Only the retained OCI layers preserve the full metadata,
 link targets and special files.
+
+The importer indexes the disposable unpacked tree directly. It releases each
+staged file as its bytes enter the loader package. Budget disk for the retained
+OCI blobs and unpacked contents, plus space for the largest individual file.
+The source layout can be mounted read-only. The bare-metal guests compile
+the index and launch data. The monitor still embeds all payload bytes.
 The default EFI embeds the HTTP binary directly so it can build without
 an importer. Keep raw binaries for probes that depend on
 special VM roles, injected test material or instrumentation.
