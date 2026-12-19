@@ -1,68 +1,86 @@
 # Project vocabulary
 
-Use the same noun in Rust, file names and documentation. The workspace
-test reads the last column as forbidden identifier components. An equals
-sign restricts a rule to a whole identifier. A trailing star matches the start of a component. Use _* for a leading word and =prefix* for a literal prefix. Architecture names such as
+The [naming principle](README.md#code-quality-principles) explains why these
+names were chosen. Use the same noun in Rust, file names and documentation.
+
+The workspace test reads the third column as forbidden identifier components.
+An equals sign restricts a rule to a whole identifier. A trailing star matches
+the start of a component. Use _* for a leading word and =prefix* for a literal
+prefix. Every term must appear in code. Architecture names such as
 IA32_KERNEL_GS_BASE retain their vendor spelling in documentation.
 
-| Term | Meaning | Retired identifiers |
-| --- | --- | --- |
-| component_kind | What runs in a VM. Only a process has process grants | =vmrole primary_* second_* third_* fourth_* nested_* sql web shell =v8* |
-| process_grants | Endpoints, memory rights and execution resources assigned to an address space | =processbinding |
-| image_grant | Thread budget, reply endpoints and exec permission assigned to an image | |
-| process_state | Runtime lifecycle of a process, maintained separately from its grants | |
-| monitor | Hypervisor that enforces isolation and grants | |
-| vm | Guest isolated by EPT | |
-| container | OCI workload running in one or more VMs | |
-| shim | Ring-0 Linux compatibility layer in an application VM | |
-| service | VM serving requests from other VMs | kernel kernels |
-| driver | VM with authority over a device | |
-| resource_manager | Allocator of resources and capabilities | |
-| control_plane | Docker-compatible management API | |
-| vcpu | Schedulable virtual CPU context | |
-| vcpu_target | VM identity and a vCPU index within its scheduling grant. Resolves to a global VcpuId | |
-| core | Physical execution resource hosting vCPUs | |
-| process | Linux application address space and process state | |
-| thread | Schedulable execution context within a process | |
-| child_process | A process in relation to its parent. Use wait_index for a wait-table key and ProcessTermination for exit status | =child =child_index =childtermination |
-| fork_vm | VM currently used to run a forked child | worker* |
-| run_queue | Work eligible to run on a core | |
-| partition | Threads assigned to a core | |
-| page | 4096 bytes of mapped memory | |
-| frame | Physical page | |
-| memory_bank | Independently allocated group of memory pages or page tables | =bank =bankreservation =bank_base =bank_fork_vms |
-| image | Packaged executable content and its launch metadata | |
-| peer | The other endpoint of a grant, including a stream connection | |
-| second | Time unit or position in an ordered tuple such as syscall arguments. Name launch participants by their grants or function, never by launch order | |
-| rpc_endpoint_table | Per-domain RPC pages and their routing and timing state | |
-| region | Mapped range of pages | |
-| grant | Revocable right to a region or device | |
-| capability | Authority to perform an operation | |
-| epoch | Counter invalidating earlier grants or memberships | |
-| generation | Counter distinguishing successive uses of an ID | |
-| byte_ring | Byte buffer with one RingWriter and one or more RingReader views | lane lanes |
-| head | Position through which the writer has published bytes | |
-| cursor | Reader's acknowledged position | |
-| doorbell | Wakeup hint. Readiness comes from the shared state | |
-| rpc_endpoint | One side of a request/reply exchange with one message outstanding per direction | mailbox mailboxes |
-| stream | Duplex byte connection over two rings | |
-| connection_index | Selects a parallel stream between two peers | |
-| message | Framed unit on a ring | |
-| guest_phys | Physical address interpreted by a guest or EPT | |
-| host_phys | Physical address of backing memory on the host | |
-| guest_virt | Address translated by a guest page table | |
-| index | Position in a named collection. Name the collection or the entry | slot* |
+The fourth column gives the name a term takes when the code is renamed. Rename
+one term per commit, then move the new name into the first column and retire
+the old one.
+
+| Term | Meaning | Retired identifiers | Planned name |
+| --- | --- | --- | --- |
+| core | One logical processor, meaning one hardware thread. It hosts vCPUs | | cpu |
+| page | 4096 bytes of address space | | |
+| frame | 4096 bytes of physical host memory | | host_frame |
+| guest_phys | Physical address interpreted by a guest or EPT | | GuestPhysAddr |
+| host_phys | Physical address of backing memory on the host | | HostPhysAddr |
+| guest_virt | Address translated by a guest page table | | GuestVirtAddr |
+| monitor | Hypervisor in VMX root mode. It enforces EPT, VT-d and grants and is not a domain | | |
+| domain | Unit of isolation and accounting. It holds grants and a budget, and is a container, service or driver | | |
+| component_kind | Whether a domain is a container, service or driver. Never derived from launch order | =vmrole primary_* second_* third_* fourth_* nested_* sql web shell =v8* | domain_kind |
+| vm | One EPT address space and its vCPUs. A domain has one or more VMs | | |
+| vcpu | Schedulable virtual CPU context | | |
+| vcpu_target | A domain and a vCPU number within it. Resolves to a global VcpuId | | vcpu_ref |
+| capability | One permitted operation, such as read, write, map, execute or notify | | right |
+| grant | A domain's revocable capabilities over one region, device or endpoint | | |
+| process_grants | Grants a process receives at launch: endpoints, memory, thread budget and exec permission | =processbinding | launch_grants |
+| image_grant | The launch grants recorded with an image. Merges into process_grants | | launch_grants |
+| process_state | Runtime lifecycle of a process, kept separate from its grants | | |
+| generation | Counter that makes stale IDs and grants detectable | | |
+| epoch | Counter invalidating earlier grants or memberships. Merges into generation | | generation |
+| container | Domain running one OCI workload | | |
+| shim | Ring-0 Linux ABI layer inside a container: the container's library OS | | guest_kernel |
+| process | Linux address space and its process state | | |
+| thread | Schedulable execution context within a process | | |
+| child_process | A process in relation to its parent. Use wait_index for a wait-table key and ProcessTermination for exit status | =child =child_index =childtermination | |
+| fork_vm | VM hosting one forked process. Disappears when fork moves into the shim | worker* | process_vm |
+| service | Domain holding state that mutually distrusting domains share | kernel kernels | |
+| driver | Domain holding a device grant | | |
+| resource_manager | Allocator of budgets and grants, run on request | | |
+| control_plane | Docker-compatible management API | | |
+| run_queue | Runnable vCPUs on one core | | cpu_run_queue |
+| partition | vCPUs a core may run | | cpu_assignment |
+| region | Contiguous range of guest pages covered by one grant | | |
+| memory_bank | Pages or page tables reserved for one owner | =bank =bankreservation =bank_base =bank_fork_vms | page_pool |
+| image | OCI image, used byte for byte as an immutable input | | |
+| peer | The other domain on a grant or stream | | |
+| rpc_endpoint_table | A domain's RPC endpoint pages and their routing and timing state | | |
+| byte_ring | Byte buffer with one RingWriter and one or more RingReader views | lane lanes | |
+| head | Position through which the writer has published bytes | | published |
+| cursor | Position through which a reader has acknowledged bytes | | acknowledged |
+| doorbell | Wakeup hint. Readiness always comes from shared state | | |
+| rpc_endpoint | One side of a request and reply exchange, with one request outstanding per direction | mailbox mailboxes | |
+| stream | Duplex byte connection over two rings | | |
+| connection_index | Identifies one of several parallel streams between two peers | | stream_id |
+| message | Framed unit on a ring. Prefer request, reply or frame where one applies | | |
+| index | Position in a named collection. Name the collection or the entry | slot* | |
+
+Planned terms not yet in code: launch_recipe (deployment overrides such as
+argv, environment, mounts and budgets, kept in workloads/), image_index (the
+read-only map from image paths to file contents, replacing package_table),
+park and wake (stopping a vCPU until an event arrives, and the event that
+resumes it). The kernel rule becomes =kernel when shim is renamed to
+guest_kernel.
 
 Use singular noun phrases for public types and plural names or Table or Set
-for collections. Name a file for its main type or job in snake_case. Keep
-workload names in workload recipes. Describe roles by capability, independent
-of launch order. Use lifecycle enums for mutually exclusive states.
+for collections. Put the owner first, then the thing, then any qualifier, as
+in cpu_run_queue. Name a file for its main type or job in snake_case. Keep
+workload names in launch recipes. Name domains by kind and grants, never by
+launch order. Use lifecycle enums for mutually exclusive states.
 
 Start functions with verbs, predicates with is_, has_ or can_, and conversions
 with to_, from_ or as_. Pair publish/observe, reserve/commit, map/unmap,
-grant/revoke and open/close. Put units last, as in RING_BYTES or TIMEOUT_NS.
+grant/revoke, park/wake and open/close. Name syscall arguments arg0 to arg5.
+Put units last, as in RING_BYTES, TIMEOUT_NS or INTERVAL_S.
 
-Use distinct types at boundaries. VmId, VcpuId, ContainerId, ProcessId,
-ThreadId and Fd name different identities. GuestPhys, HostPhys and GuestVirt
-distinguish address spaces. A Generation<T> belongs to one kind of identity.
-These are naming conventions while conversion of older integer APIs continues.
+Use distinct types at boundaries. DomainId, VmId, VcpuId, ProcessId, ThreadId,
+StreamId, GrantId and Fd name different identities. GuestPhys, HostPhys and
+GuestVirt distinguish address spaces. A Generation<T> belongs to one kind of
+identity. These are naming conventions while conversion of older integer APIs
+continues.
