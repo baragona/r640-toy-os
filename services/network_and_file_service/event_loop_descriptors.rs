@@ -166,6 +166,8 @@ pub struct EventDescriptors<'a> {
     streams: [PipeQueue<LOCAL_BYTES>; STREAM_BUFFERS],
     rights: descriptor_passing_scm_rights::DescriptorQueues,
     names: [Option<UnixName>; UNIX_NAMES],
+    // The network listener owns this queue until its final descriptor closes.
+    published_listener: Option<usize>,
     next_inode: u64,
     process: usize,
 }
@@ -181,7 +183,7 @@ impl<'a> EventDescriptors<'a> {
     #[cfg(test)]
     pub fn new() -> Self { Self::with_buffers(Box::leak(Box::new(PipeBuffers::new())), PackageDescriptorPool::replies(&[])) }
     pub const fn with_buffers(pipes: &'a PipeBuffers, packages: PackageDescriptorPool<'a>) -> Self {
-        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, packages, watches: WatchTable::EMPTY, objects: [None; OBJECTS], streams: [const { PipeQueue::EMPTY }; STREAM_BUFFERS], rights: descriptor_passing_scm_rights::DescriptorQueues::EMPTY, names: [None; UNIX_NAMES], next_inode: 1, process: 0 }
+        Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, packages, watches: WatchTable::EMPTY, objects: [None; OBJECTS], streams: [const { PipeQueue::EMPTY }; STREAM_BUFFERS], rights: descriptor_passing_scm_rights::DescriptorQueues::EMPTY, names: [None; UNIX_NAMES], published_listener: None, next_inode: 1, process: 0 }
     }
     pub fn select_process(&mut self, process: usize) -> Option<()> {
         if process >= PROCESS_TABLES { return None; }
@@ -397,6 +399,34 @@ impl<'a> EventDescriptors<'a> {
         self.names[i].as_mut().unwrap().mode = mode & 0o777;
         0
     }
+    pub fn listen_on_loopback(&mut self, port: u16, limit: u64) -> Result<(), i64> {
+        let backlog = (limit as u32 as usize).clamp(1, OBJECTS);
+        if let Some(index) = self.published_listener {
+            let Some(EventDescriptor { object: EventObject::LocalSocket { backlog: current, .. }, .. })
+                = &mut self.objects[index] else { return Err(-22); };
+            *current = backlog;
+            return Ok(());
+        }
+        let index = usize::from(self.allocate(EventObject::LocalSocket { backlog, pending: None }, 0)?);
+        self.objects[index].as_mut().unwrap().address = Some(LocalAddress::LoopbackOperation(port));
+        self.published_listener = Some(index);
+        Ok(())
+    }
+
+    pub fn close_loopback_listener(&mut self) {
+        if let Some(index) = self.published_listener.take() { self.release(index); }
+    }
+
+    pub fn loopback_pending(&self) -> bool {
+        self.published_listener.is_some_and(|i| matches!(self.objects[i],
+            Some(EventDescriptor { object: EventObject::LocalSocket { pending: Some(_), .. }, .. })))
+    }
+
+    pub fn accept_loopback(&mut self, fd: u64, flags: u64) -> i64 {
+        let Some(index) = self.published_listener else { return -11; };
+        self.accept_stream(index, fd, flags)
+    }
+
     pub fn local_listen(&mut self, fd: u64, limit: u64) -> i64 {
         let Some(i) = self.index(fd) else { return -9; };
         if self.entry(fd).and_then(|d| d.address).is_none() { return -22; }
@@ -513,6 +543,9 @@ impl<'a> EventDescriptors<'a> {
     }
     pub fn local_accept(&mut self, fd: u64, flags: u64) -> i64 {
         let Some(listener) = self.index(fd) else { return -22; };
+        self.accept_stream(listener, fd, flags)
+    }
+    fn accept_stream(&mut self, listener: usize, fd: u64, flags: u64) -> i64 {
         let EventObject::LocalSocket { backlog: backlog @ 1.., pending } = self.objects[listener].as_ref().unwrap().object else { return -22; };
         let Some(i) = pending else { return -11; };
         let Ok(description) = EventIndex::try_from(i) else { return -23; };

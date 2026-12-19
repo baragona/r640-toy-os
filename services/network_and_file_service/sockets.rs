@@ -623,7 +623,7 @@ impl<'a> SocketService<'a> {
         let rc = self.events.loopback_socket(fd, flags, LISTEN_PORT, operation);
         if rc == 0 {
             if listener {
-                Self::release_listener(&mut self.descriptors, &mut self.listener, process);
+                self.release_listener(process);
             } else {
                 self.descriptors[process].streams[dial] = None;
                 self.streams[dial].client = None;
@@ -669,6 +669,7 @@ impl<'a> SocketService<'a> {
             self.files.reset_process(process)?;
         }
         self.descriptors.fill(DescriptorTable::INITIAL);
+        self.events.close_loopback_listener();
         self.listener = ListenerState::Closed;
         self.listener_nonblocking = false;
         for (stream_index, stream) in self.streams.iter_mut().enumerate() { *stream = SocketStream::vacant(stream_index); }
@@ -689,14 +690,14 @@ impl<'a> SocketService<'a> {
         self.files.close_on_exec();
         self.descriptors[process].close_on_exec(packages, &mut self.files, &mut self.events);
         if self.descriptors[process].listener == Some(true) {
-            Self::release_listener(&mut self.descriptors, &mut self.listener, process);
+            self.release_listener(process);
         }
         Some(())
     }
 
     fn inherit_process_descriptors(&mut self, parent: usize, child_table: usize) -> Option<()> {
         let fork = DescriptorFork::new(parent, child_table)?;
-        Self::release_listener(&mut self.descriptors, &mut self.listener, child_table);
+        self.release_listener(child_table);
         self.files.inherit(fork);
         self.events.inherit(fork)?;
         fork.copy(&mut self.descriptors);
@@ -704,10 +705,11 @@ impl<'a> SocketService<'a> {
         Some(())
     }
 
-    fn release_listener(tables: &mut [DescriptorTable], listener: &mut ListenerState, process: usize) {
-        if tables[process].listener.take().is_some()
-            && tables.iter().all(|d| d.listener.is_none()) {
-            listener.close();
+    fn release_listener(&mut self, process: usize) {
+        if self.descriptors[process].listener.take().is_some()
+            && self.descriptors.iter().all(|d| d.listener.is_none()) {
+            self.events.close_loopback_listener();
+            self.listener.close();
         }
     }
 
@@ -716,7 +718,7 @@ impl<'a> SocketService<'a> {
     fn release_descriptors(&mut self, process: usize) -> Option<()> {
         self.files.reset_process(process)?;
         self.events.close_all(process)?;
-        Self::release_listener(&mut self.descriptors, &mut self.listener, process);
+        self.release_listener(process);
         self.descriptors[process] = DescriptorTable::INITIAL;
         SharedMappings::packages().table(process)?.close_all();
         Some(())

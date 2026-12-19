@@ -2353,8 +2353,40 @@ fn check_inbound_grant(service: &mut sockets::SocketService<'_>) {
     assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
 }
 
+fn concurrent_local_clients(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::*;
+    let socket = [SOCKET, 2, 1 | SOCK_NONBLOCK, 6];
+    let listener = request(service, 0, socket, &[]).0 as u64;
+    let mut addr = [0; 16];
+    addr[0] = 2;
+    addr[2..4].copy_from_slice(&sockets::LISTEN_PORT.to_be_bytes());
+    assert_eq!(request(service, 0, [BIND, listener, 0, 16], &addr).0, 0);
+    assert_eq!(request(service, 0, [LISTEN, listener, 3, 0], &[]).0, 0);
+    addr[4..8].copy_from_slice(&ethernet_ipv4_udp::LOOPBACK);
+    let clients = [b'A', b'B'].map(|byte| {
+        let fd = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
+        assert_eq!(request(service, 0, [CONNECT, fd, 0, 16], &addr).0, 0);
+        assert_eq!(request(service, 0, [WRITE, fd, 0, 1], &[byte]).0, 1);
+        fd
+    });
+    for (client, byte) in clients.into_iter().zip(b"AB") {
+        assert_eq!(poll_one(service, 0, listener, 1).0, 1);
+        let (fd, address) = request(service, 0, [ACCEPT, listener, 1, 0], &[]);
+        assert_eq!(&address[4..8], &ethernet_ipv4_udp::LOOPBACK);
+        assert_eq!(request(service, 0, [READ, fd as u64, 0, 1], &[]), (1, vec![*byte]));
+        for n in [fd as u64, client] { assert_eq!(request(service, 0, [CLOSE, n, 0, 0], &[]).0, 0); }
+    }
+    assert_eq!(request(service, 0, [ACCEPT, listener, 0, 0], &[]).0, -11);
+    assert_eq!(request(service, 0, [CLOSE, listener, 0, 0], &[]).0, 0);
+}
+
 fn loopback_connections(service: &mut sockets::SocketService<'_>) {
-    if event_loop_descriptors::PRIVATE_INET { loopback_upload(service); }
+    if event_loop_descriptors::PRIVATE_INET {
+        loopback_upload(service);
+        if ethernet_ipv4_udp::REACHABILITY.connect != Some(ethernet_ipv4_udp::LOOPBACK) {
+            concurrent_local_clients(service);
+        }
+    }
     if ethernet_ipv4_udp::REACHABILITY.listen == Some(ethernet_ipv4_udp::LOOPBACK) {
         use service_request_encoding::*;
         let private = private_loopback_listeners(service);

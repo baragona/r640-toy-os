@@ -82,7 +82,6 @@ impl SocketService<'_> {
         if !direct {
             if crate::event_loop_descriptors::PRIVATE_INET
                 && ip == crate::ethernet_ipv4_udp::LOOPBACK
-                && port != LISTEN_PORT
             {
                 return Some(CallOutcome::Complete(self.loopback_socket(
                     process,
@@ -145,7 +144,7 @@ impl SocketService<'_> {
                 // published port remains available for a later bind.
                 self.streams[dial].fd = fd;
                 self.streams[dial].outgoing = true;
-                Self::release_listener(&mut self.descriptors, &mut self.listener, process);
+                self.release_listener(process);
                 self.listener_fd = LISTENER;
             } else {
                 self.listener = ListenerState::Dialing;
@@ -277,6 +276,13 @@ impl SocketService<'_> {
                 -22
             }
             LISTEN => {
+                if crate::event_loop_descriptors::PRIVATE_INET
+                    && (self.bound_address == [0; 4] || self.bound_address == LOOPBACK)
+                {
+                    if let Err(error) = self.events.listen_on_loopback(LISTEN_PORT, request.b) {
+                        return Some(CallOutcome::Complete(error));
+                    }
+                }
                 #[cfg(not(test))]
                 let first = self.listener == ListenerState::Bound;
                 self.listener = ListenerState::Listening;
@@ -309,6 +315,13 @@ impl SocketService<'_> {
         let result = match nr {
             ACCEPT if fd != listener_fd || self.listener == ListenerState::Closed => -9,
             ACCEPT if self.listener != ListenerState::Listening => -22,
+            ACCEPT if self.events.loopback_pending() => {
+                let accepted = self.events.accept_loopback(fd, c);
+                if accepted >= 0 && b != 0 {
+                    effects.copied = self.events.local_address(accepted as u64, true, &mut self.reply[8..]).ok()?;
+                }
+                accepted
+            }
             ACCEPT => {
                 let Some((i, incoming_native)) = self.pending_accept() else {
                     return Some(CallOutcome::would_block(self.listener_nonblocking));

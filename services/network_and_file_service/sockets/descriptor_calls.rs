@@ -320,7 +320,7 @@ impl SocketService<'_> {
                         break 'duplicate result;
                     }
                     if b == listener_fd {
-                        Self::release_listener(&mut self.descriptors, &mut self.listener, process);
+                        self.release_listener(process);
                     }
                     if let Some(index) = SocketStream::index(&self.streams, b) {
                         self.descriptors[process].streams[index] = None;

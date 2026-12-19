@@ -12,7 +12,7 @@ impl SocketService<'_> {
         let result = match nr {
             SELECT if body.len() % 16 != 0 || body.len() > 2 * (FD_SET_BYTES - 8) => -22,
             SELECT => {
-                let accept_ready = self.pending_accept().is_some();
+                let accept_ready = self.events.loopback_pending() || self.pending_accept().is_some();
                 let tail = body.len() / 2;
                 let width = (8 + tail).max(SELECT_MIN_BYTES);
                 let mut requested: SelectSets = [[0; FD_SET_BYTES]; 2];
@@ -107,7 +107,7 @@ impl SocketService<'_> {
         let result = match nr {
             POLL if body.len() % POLLFD_BYTES != 0 => -22,
             POLL => {
-                let accept_ready = self.pending_accept().is_some();
+                let accept_ready = self.events.loopback_pending() || self.pending_accept().is_some();
                 let count = body.len() / POLLFD_BYTES;
                 let mut hits = 0;
                 for (i, entry) in body.as_chunks::<POLLFD_BYTES>().0.iter().enumerate() {
@@ -216,7 +216,7 @@ impl SocketService<'_> {
             ),
             EPOLL_PWAIT if !(1..=i32::MAX as u64).contains(&b) => -22,
             EPOLL_PWAIT => {
-                let accept_ready = self.pending_accept().is_some();
+                let accept_ready = self.events.loopback_pending() || self.pending_accept().is_some();
                 let count = (b as usize).min(LIMIT / EPOLL_EVENT_BYTES);
                 let n = self.events.wait_at_head(
                     fd,

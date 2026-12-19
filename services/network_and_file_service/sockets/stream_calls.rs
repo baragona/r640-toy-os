@@ -42,7 +42,7 @@ impl SocketService<'_> {
             CLOSE => {
                 self.descriptors[process].streams[index] = None;
                 if fd == listener_fd {
-                    Self::release_listener(&mut self.descriptors, &mut self.listener, process);
+                    self.release_listener(process);
                 }
                 if self.descriptors.iter().all(|d| !d.owns(index)) {
                     self.events.forget(fd);
@@ -168,7 +168,7 @@ impl SocketService<'_> {
                 0
             }
             CLOSE if fd == listener_fd && !outbound && owns_listener => {
-                Self::release_listener(&mut self.descriptors, &mut self.listener, process);
+                self.release_listener(process);
                 0
             }
             GETPEERNAME | GETSOCKNAME | CLOSE | READ | WRITE | SHUTDOWN
