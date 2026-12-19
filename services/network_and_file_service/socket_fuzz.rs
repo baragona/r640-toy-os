@@ -1821,6 +1821,7 @@ fn socket_packets_and_ethernet_frames() {
         rpc_reply_backpressure,
         shared_file_mappings,
         epoll_registration_wakes_parked_waiter,
+        zero_length_socket_reads,
         empty_packet_releases_blocked_writer,
         packet_flags_and_descriptor_passing,
         inherited_directory_handles,
@@ -1981,6 +1982,33 @@ fn shared_file_mappings(service: &mut sockets::SocketService<'_>) {
             assert_eq!(request(service, 0, [service_request_encoding::CLOSE, fd, 0, 0], &[]).0, 0);
         }
         assert_eq!(request(service, 0, map(rw), &[]).0, -9);
+    }
+}
+
+fn zero_length_socket_reads(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::{CLOSE, READ, RECVMSG, SENDMSG, SOCKETPAIR, SOCK_NONBLOCK};
+    for kind in [1, 5] {
+        let mut pair = |kind| {
+            let (rc, bytes) = request(service, 0, [SOCKETPAIR, 1, kind | SOCK_NONBLOCK, 0], &[]);
+            assert_eq!(rc, 0);
+            [0, 4].map(|i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as u64)
+        };
+        let [tx, rx] = pair(kind);
+        let [source, peer] = pair(1);
+        let body = [b"x".as_slice(), &(source as u32).to_le_bytes()].concat();
+        assert_eq!(request(service, 0, [SENDMSG, tx, 0, 1], &body).0, 1);
+        assert_eq!(request(service, 0, [CLOSE, source, 0, 0], &[]).0, 0);
+        assert_eq!(request(service, 0, [READ, rx, 0, 0], &[]), (0, vec![]));
+        let (n, control) = request(service, 0, [RECVMSG, rx, 24 << 32, 0], &[]);
+        assert_eq!(n, 0);
+        assert_eq!(control.len(), 5);
+        assert_eq!(control[4], 1);
+        let received = u32::from_le_bytes(control[..4].try_into().unwrap()) as u64;
+        let remaining = if kind == 1 { (1, vec![b'x']) } else { (-11, vec![]) };
+        assert_eq!(request(service, 0, [READ, rx, 0, 1], &[]), remaining);
+        for fd in [received, peer, tx, rx] {
+            assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+        }
     }
 }
 

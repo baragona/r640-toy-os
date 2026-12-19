@@ -396,6 +396,11 @@ impl SocketService<'_> {
         let DescriptorRequest {
             fd, c, packages, ancillary, receive_cloexec, receive_message, ..
         } = *request;
+        // Plain read(0) leaves both bytes and rights queued. recvmsg can
+        // collect control data even when its payload buffer is empty.
+        if c == 0 && !receive_message && request.descriptor.is_local {
+            return Some(CallOutcome::Complete(0));
+        }
         let result = {
             let packet = self.events.packet_options(fd);
             let credentials = packet.filter(|_| receive_message);
@@ -407,17 +412,13 @@ impl SocketService<'_> {
                 0
             };
             let count = room.min(rights.len());
-            let (used, truncated) = if c == 0 && packet.is_none() {
-                (0, false)
-            } else {
-                self.events.take_rights(
-                    &mut self.files,
-                    packages,
-                    fd,
-                    receive_cloexec,
-                    &mut rights[..count],
-                )
-            };
+            let (used, truncated) = self.events.take_rights(
+                &mut self.files,
+                packages,
+                fd,
+                receive_cloexec,
+                &mut rights[..count],
+            );
             let n = self.events.read(fd, &mut self.reply[8..8 + (c as usize).min(LIMIT)]);
             // A consumed record frees the sender even if it carried no bytes.
             // EOF and empty stream reads release no capacity.
