@@ -19,7 +19,7 @@ global_asm!(include_str!("vcpu_switch.S"),
     gpr=const core::mem::offset_of!(GuestRegisters,gpr), cr2=const core::mem::offset_of!(GuestRegisters,cr2),
     fx=const core::mem::offset_of!(GuestRegisters,fx), word=const size_of::<u64>(),
     gpr_bytes=const size_of::<GeneralRegisters>(), gpr_count=const size_of::<GeneralRegisters>()/size_of::<u64>(),
-    fx_bytes=const size_of::<FloatingPointState>(), host_frame=const size_of::<FloatingPointState>() + size_of::<u64>(),
+    fx_bytes=const size_of::<FloatingPointState>(), host_stack_bytes=const size_of::<FloatingPointState>() + size_of::<u64>(),
     options(att_syntax));
 extern "win64" {
     fn vm_exit();

@@ -4,7 +4,7 @@
 use crate::guest_memory_layout::LAUNCH;
 #[cfg(test)]
 use crate::guest_memory_layout::ProcessGrants;
-use super::{GuestPhysAddr, GuestVirtAddr, GuestPage, OwnedPage, PAGE, GuestRam, Relaxed, reservations::AddressReservations, guest_page_tables};
+use super::{GuestPhysAddr, GuestVirtAddr, GuestPage, HostFrame, PAGE, GuestRam, Relaxed, reservations::AddressReservations, guest_page_tables};
 
 pub(super) use super::reservations::START;
 pub(super) const HIDDEN: u8 = 32;
@@ -160,7 +160,7 @@ impl SparsePages {
     // both EPT views before exposing the new translation to the guest.
     fn flip(&self, ram: &GuestRam, addr: usize, frame: usize, publish: bool) -> Option<()> {
         let entry = self.entry(addr, 12)?;
-        let page = OwnedPage::ram(ram, GuestPhysAddr(frame))?;
+        let page = HostFrame::ram(ram, GuestPhysAddr(frame))?;
         if ram.file_views()?.protect(frame, page, publish) { ram.mapping_changed(); }
         let (pte, state) = if publish { (GuestPage::FileExec, PUBLISHED) }
             else { (GuestPage::Write, STAGING) };

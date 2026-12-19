@@ -17,7 +17,7 @@ the old one.
 | --- | --- | --- | --- |
 | core | One logical processor, meaning one hardware thread. It hosts vCPUs | | cpu |
 | page | 4096 bytes of address space | | |
-| frame | 4096 bytes of physical host memory | | host_frame |
+| host_frame | A 4096-byte host page checked for use in an EPT mapping | =ownedpage | |
 | guest_phys_addr | Physical address interpreted by a guest or EPT | =guest_phys =guestphys | |
 | host_phys_addr | Physical address of backing memory on the host | =host_phys =hostphys | |
 | guest_virt_addr | Address translated by a guest page table | =guest_virt =guestvirt | |

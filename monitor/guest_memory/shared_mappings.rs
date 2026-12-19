@@ -10,7 +10,7 @@
 //! monitor counts live aliases (including inherited ones) on the control pages.
 //! A page is reusable only after all three kinds of references have gone.
 use crate::guest_memory_layout::LAUNCH;
-use super::{GuestPhysAddr, GuestVirtAddr, AtomicU8, EptLeaf, GuestPage, EptLeafTable, OwnedPage, GuestRam, PAGE, STACK_TOP};
+use super::{GuestPhysAddr, GuestVirtAddr, AtomicU8, EptLeaf, GuestPage, EptLeafTable, HostFrame, GuestRam, PAGE, STACK_TOP};
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 use super::super::guest_memory_layout;
@@ -98,7 +98,7 @@ impl SharedPageMappings {
         let page = ram.shared_range().start + page_index * PAGE;
         let pte = match prot { 1 => GuestPage::Read, 3 => GuestPage::Write, _ => GuestPage::Absent };
         let leaf = match (self.bytes(ram, page, PAGE), prot) {
-            (Some(bytes), 1 | 3) => OwnedPage::shared_data(&SharedFrame(bytes), prot == 3),
+            (Some(bytes), 1 | 3) => HostFrame::shared_data(&SharedFrame(bytes), prot == 3),
             _ => EptLeaf::EMPTY,
         };
         self.tables[page_index / PAGES_PER_TABLE].0[page_index % PAGES_PER_TABLE].set(leaf);

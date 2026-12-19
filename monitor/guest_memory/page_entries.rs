@@ -25,8 +25,8 @@ pub(crate) struct GuestPhysAddr(pub usize);
 pub(crate) struct GuestVirtAddr(pub usize);
 
 #[derive(Clone, Copy)]
-pub(super) struct OwnedPage(HostPhysAddr);
-impl OwnedPage {
+pub(super) struct HostFrame(HostPhysAddr);
+impl HostFrame {
     pub fn ram(ram: &GuestRam, GuestPhysAddr(page): GuestPhysAddr) -> Option<Self> {
         if page % PAGE != 0 {
             return None;
@@ -34,14 +34,14 @@ impl OwnedPage {
         ram.with_backing(page, PAGE, |bytes| Self(HostPhysAddr(bytes.as_ptr() as u64)))
     }
     // The private heap is one contiguous bank. Keep the bank pinned while
-    // installing its leaves, and derive every frame from the checked slice.
+    // installing its leaves, and derive every host frame from the checked slice.
     pub fn visit_heap(ram: &GuestRam, start: usize, end: usize,
         mut install: impl FnMut(usize, Self) -> Option<()>) -> Option<()> {
         if start < super::HIGH_BASE || start % PAGE != 0 || end % PAGE != 0
             || start >= end || end > ram.heap_end() { return None; }
         ram.with_backing(start, end - start, |bytes| {
-            for (index, frame) in bytes.chunks_exact(PAGE).enumerate() {
-                install(start + index * PAGE, Self(HostPhysAddr(frame.as_ptr() as u64)))?;
+            for (index, host_frame) in bytes.chunks_exact(PAGE).enumerate() {
+                install(start + index * PAGE, Self(HostPhysAddr(host_frame.as_ptr() as u64)))?;
             }
             Some(())
         })?
@@ -49,8 +49,8 @@ impl OwnedPage {
     pub fn jit(ram: &GuestRam, index: usize) -> Option<Self> {
         Some(Self(HostPhysAddr(ram.high()?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64)))
     }
-    pub(super) fn shared_data(frame: &super::shared_mappings::SharedFrame, writable: bool) -> EptLeaf {
-        Self(HostPhysAddr(frame.address())).leaf(if writable { EptPermissions::Write } else { EptPermissions::Read })
+    pub(super) fn shared_data(host_frame: &super::shared_mappings::SharedFrame, writable: bool) -> EptLeaf {
+        Self(HostPhysAddr(host_frame.address())).leaf(if writable { EptPermissions::Write } else { EptPermissions::Read })
     }
     pub fn clock() -> EptLeaf {
         Self(HostPhysAddr(core::ptr::from_ref(&super::CLOCK) as u64)).leaf(EptPermissions::Read)

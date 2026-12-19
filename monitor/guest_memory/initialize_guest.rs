@@ -132,14 +132,14 @@ impl ExtendedPageTable {
 
     fn install_shim_pages(&mut self, ram: &GuestRam, component: ComponentKind) -> Option<()> {
         if component.uses_linux_shim() {
-            self.ram[0].0[CLOCK_PAGE / PAGE].set(OwnedPage::clock());
-            self.ram[0].0[VDSO / PAGE].set(OwnedPage::vdso());
+            self.ram[0].0[CLOCK_PAGE / PAGE].set(HostFrame::clock());
+            self.ram[0].0[VDSO / PAGE].set(HostFrame::vdso());
             for addr in [CLOCK_PAGE, VDSO] {
                 ram.word(guest_pte_address(GuestVirtAddr(addr)), GuestPage::Read.encode(GuestPhysAddr(addr)));
             }
-            self.ram[0].0[SHIM_ENTRY / PAGE].set(OwnedPage::shim_code());
+            self.ram[0].0[SHIM_ENTRY / PAGE].set(HostFrame::shim_code());
             for index in 2..5 {
-                self.ram[0].0[SHIM_ENTRY / PAGE + index].set(OwnedPage::shim_data(index)?);
+                self.ram[0].0[SHIM_ENTRY / PAGE + index].set(HostFrame::shim_data(index)?);
             }
             self.map(ram, SHIM_ENTRY + PAGE, SHIM_STACK_TOP, EptPermissions::Write)?;
             self.map(ram, SIGNAL_ACTIONS, SIGNAL_ACTIONS + PAGE, EptPermissions::Write)?;
@@ -395,10 +395,10 @@ impl ExtendedPageTable {
                     { self.views = Some(views); }
                 } else {
                     // Fixed tables cannot be edited by the running process.
-                    OwnedPage::visit_heap(ram, heap, end, |page, frame| {
+                    HostFrame::visit_heap(ram, heap, end, |page, host_frame| {
                         let leaf = &self.ram[page / STACK_TOP].0[(page % STACK_TOP) / PAGE];
                         if leaf.get() != EptLeaf::EMPTY { return None; }
-                        leaf.set(frame.leaf(EptPermissions::Write));
+                        leaf.set(host_frame.leaf(EptPermissions::Write));
                         ram.1[page / PAGE].store(0, Relaxed);
                         Some(())
                     })?;
@@ -410,7 +410,7 @@ impl ExtendedPageTable {
 
     fn install_shared_grants(&mut self, ram: &GuestRam, component: ComponentKind) -> Option<()> {
         for region_index in 0..guest_memory_layout::REGION_PAGES {
-            if let Some(leaf) = OwnedPage::control(ram, component, region_index) {
+            if let Some(leaf) = HostFrame::control(ram, component, region_index) {
                 let entry = &self.ram[0].0[guest_memory_layout::REGION_BASE / PAGE + region_index];
                 entry.set(leaf);
                 debug_assert_eq!(entry.get().bits() & 7, EptPermissions::Read as u64);
@@ -430,7 +430,7 @@ impl ExtendedPageTable {
             for grant in 0..guest_memory_layout::REGION_PAGES {
                 for peer in [false, true] {
                     for index in 0..StreamEndpoints::PAGES {
-                        let Some(leaf) = OwnedPage::stream(ram, component, grant, index, peer) else { continue };
+                        let Some(leaf) = HostFrame::stream(ram, component, grant, index, peer) else { continue };
                         let page = (grant * 2 + peer as usize) * StreamEndpoints::PAGES + index;
                         let address = guest_memory_layout::STREAM_BASE + page * PAGE;
                         let page_index = (address - STACK_TOP) / PAGE;
@@ -443,7 +443,7 @@ impl ExtendedPageTable {
         }
         for direction in RpcDirection::ALL {
             for page_index in 0..direction.pages() {
-                if let Some(leaf) = OwnedPage::rpc_page(ram, component, direction, page_index) {
+                if let Some(leaf) = HostFrame::rpc_page(ram, component, direction, page_index) {
                     let address = direction.address() + page_index * PAGE;
                     let entry = &self.ram[address / STACK_TOP].0[address % STACK_TOP / PAGE];
                     entry.set(leaf);

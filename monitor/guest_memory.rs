@@ -25,7 +25,7 @@ mod shared_mappings;
 mod reservations;
 mod sparse_pages;
 use sparse_pages::SparsePages;
-use page_entries::{AtomicLeaf, EptDirectory, EptLeaf, GuestPage, OwnedPage, EptPermissions};
+use page_entries::{AtomicLeaf, EptDirectory, EptLeaf, GuestPage, HostFrame, EptPermissions};
 
 pub mod workload { include!(env!("WORKLOAD_FILES")); }
 mod command_line;
@@ -284,7 +284,7 @@ impl FileViews {
         }
     }
 
-    fn protect(&self, page: usize, physical: OwnedPage, execute: bool) -> bool {
+    fn protect(&self, page: usize, physical: HostFrame, execute: bool) -> bool {
         let table_index = page / STACK_TOP;
         let page_index = page % STACK_TOP / PAGE;
         let data = &self.data[table_index].0[page_index];
@@ -747,7 +747,7 @@ impl GuestRam {
         let Some(high) = self.high() else { return };
         if pte == self.code_pte(i) { return; }
         let [data, exec] = high.4.as_slice() else { return };
-        let Some(backing) = OwnedPage::jit(self, i) else { return };
+        let Some(backing) = HostFrame::jit(self, i) else { return };
         // All sibling vCPUs are stopped. Revoke both aliases before granting one.
         if LAUNCH.linux_diagnostic {
             if state == jit_reservation::PageState::Executable && data.0[i].get() != EptLeaf::EMPTY {
@@ -840,8 +840,8 @@ impl GuestRam {
     fn set_heap_views(&self, start: usize, end: usize, execute: bool) -> Option<()> {
         let Some(views) = self.file_views() else { return Some(()); };
         let mut changed = false;
-        OwnedPage::visit_heap(self, start, end, |page, frame| {
-            changed |= views.protect(page, frame, execute);
+        HostFrame::visit_heap(self, start, end, |page, host_frame| {
+            changed |= views.protect(page, host_frame, execute);
             Some(())
         })?;
         if changed { self.mapping_changed(); }
@@ -900,7 +900,7 @@ impl GuestRam {
                     continue;
                 }
                 if let Some(views) = child_views {
-                    views.protect(addr, OwnedPage::ram(destination_ram, GuestPhysAddr(addr))?, file_exec);
+                    views.protect(addr, HostFrame::ram(destination_ram, GuestPhysAddr(addr))?, file_exec);
                 }
             }
             // PROT_NONE mappings still contain data visible after mprotect.
@@ -1009,7 +1009,7 @@ impl GuestRam {
     pub fn has_file_views(&self) -> bool { self.file_views().is_some() }
 
     fn revoke_file_exec(&self, page: usize) {
-        if let (Some(views), Some(physical)) = (self.file_views(), OwnedPage::ram(self, GuestPhysAddr(page))) {
+        if let (Some(views), Some(physical)) = (self.file_views(), HostFrame::ram(self, GuestPhysAddr(page))) {
             if views.protect(page, physical, false) { self.mapping_changed(); }
         }
     }
@@ -1068,8 +1068,8 @@ impl GuestRam {
         if access & 7 != 4 { return false; }
         let page = physical & !(PAGE - 1);
         if self.1.get(page / PAGE).map(|flags| flags.load(Relaxed)) != Some(ANONYMOUS | CALLBACK_STAGING | 3) { return false; }
-        let (Some(views), Some(frame)) = (self.file_views(), OwnedPage::ram(self, GuestPhysAddr(page))) else { return false };
-        views.protect(page, frame, true);
+        let (Some(views), Some(host_frame)) = (self.file_views(), HostFrame::ram(self, GuestPhysAddr(page))) else { return false };
+        views.protect(page, host_frame, true);
         self.anon_protection(page, 5);
         self.mapping_changed();
         true
@@ -1420,7 +1420,7 @@ impl ExtendedPageTable {
         let page = address / PAGE;
         let leaf = &self.ram[0].0[page];
         let next = match writable {
-            Some(write) => OwnedPage::ram(ram, GuestPhysAddr(address))?.leaf(if write { EptPermissions::Write } else { EptPermissions::Read }),
+            Some(write) => HostFrame::ram(ram, GuestPhysAddr(address))?.leaf(if write { EptPermissions::Write } else { EptPermissions::Read }),
             None => EptLeaf::EMPTY,
         };
         if next == leaf.get() { return Some(()); }
@@ -1444,7 +1444,7 @@ impl ExtendedPageTable {
             if leaf.get() != EptLeaf::EMPTY {
                 return None;
             }
-            leaf.set(OwnedPage::ram(ram, GuestPhysAddr(page))?.leaf(perms));
+            leaf.set(HostFrame::ram(ram, GuestPhysAddr(page))?.leaf(perms));
             ram.1[page / PAGE].store(perms as u8, Relaxed);
         }
         Some(())
@@ -1870,7 +1870,7 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
     static CLIENT: GuestRam = GuestRam::new();
     assert!(RpcDirection::SocketCall.guest_writer().is_none());
     for page_index in 0..RpcDirection::SocketCall.pages() {
-        let call = OwnedPage::rpc_page(&CLIENT, ComponentKind::Service, RpcDirection::SocketCall, page_index).unwrap();
+        let call = HostFrame::rpc_page(&CLIENT, ComponentKind::Service, RpcDirection::SocketCall, page_index).unwrap();
         let client = CLIENT.rpc_endpoints().socket_endpoint(page_index).unwrap();
         let control = core::ptr::from_ref(client.socket_control()) as u64;
         assert_eq!(call.bits() & !(PAGE as u64 - 1), control);
@@ -1882,7 +1882,7 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
         ComponentKind::Process(ProcessGrants::EXEC_GROUP), ComponentKind::Process(ProcessGrants::single(crate::guest_memory_layout::AUXILIARY_ENDPOINT)), ComponentKind::Process(ProcessGrants::RESERVED_EXEC), ComponentKind::Process(ProcessGrants::stream_writer())] {
         for direction in [RpcDirection::SocketCall, RpcDirection::SocketReturn] {
             for page_index in 0..direction.pages() {
-                assert!(OwnedPage::rpc_page(&CLIENT, component, direction, page_index).is_none());
+                assert!(HostFrame::rpc_page(&CLIENT, component, direction, page_index).is_none());
             }
         }
     }

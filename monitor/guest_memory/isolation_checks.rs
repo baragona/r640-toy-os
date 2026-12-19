@@ -355,7 +355,7 @@ fn walker_rejects_foreign_backing_and_ungranted_executable_view() {
     .unwrap();
     let leaf = &ept.ram[0].0[ENTRY / PAGE];
     let original = leaf.get();
-    leaf.set(OwnedPage::ram(&OTHER, GuestPhysAddr(ENTRY)).unwrap().leaf(EptPermissions::Execute));
+    leaf.set(HostFrame::ram(&OTHER, GuestPhysAddr(ENTRY)).unwrap().leaf(EptPermissions::Execute));
     assert!(std::panic::catch_unwind(|| ept.check_isolation(&RAM, component)).is_err());
     leaf.set(original);
     RAM.word(guest_pte_address(GuestVirtAddr(ENTRY)), GuestPage::FileExec.encode(GuestPhysAddr(ENTRY)));

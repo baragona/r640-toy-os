@@ -13,7 +13,7 @@ run_vcpu:
     push %r13
     push %r14
     push %r15
-    sub ${host_frame}, %rsp
+    sub ${host_stack_bytes}, %rsp
     fxsave64 (%rsp)
     mov %cr2, %rax
     mov %rax, {fx_bytes}(%rsp)
@@ -83,7 +83,7 @@ restore_host:
     mov {fx_bytes}(%rsp), %r8
     mov %r8, %cr2
     fxrstor64 (%rsp)
-    add ${host_frame}, %rsp
+    add ${host_stack_bytes}, %rsp
     pop %r15
     pop %r14
     pop %r13
