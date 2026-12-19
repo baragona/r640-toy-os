@@ -44,7 +44,7 @@ the old one.
 | driver | Domain holding a device grant | | |
 | resource_manager | Allocator of budgets and grants, run on request | | |
 | control_plane | Docker-compatible management API | | |
-| run_queue | Runnable vCPUs on one core | | cpu_run_queue |
+| cpu_run_queue | Runnable vCPUs on one core | =run_queue =runqueue | |
 | partition | vCPUs a core may run | | cpu_assignment |
 | region | Contiguous range of guest pages covered by one grant | | |
 | memory_bank | Pages or page tables reserved for one owner | =bank =bankreservation =bank_base =bank_fork_vms | page_pool |

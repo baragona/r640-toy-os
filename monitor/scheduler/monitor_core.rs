@@ -3,10 +3,10 @@
 use super::{
     BELLS, COMPONENTS, ComponentKind, DIAGNOSTIC, EXIT_PAGES, I350Device, IDLE_RETURNS, LAUNCH,
     MANAGER, MANAGER_BANK, MANAGER_VCPU, MemoryMap, NicAssignment, Ordering, PROFILE, PageTable,
-    QUEUE_BASES, QUEUE_MASKS, RAM, RUN_QUEUE, VCPUS, VCPU_SCHEDULES, VM_SCHEDULES, affinity,
+    QUEUE_BASES, QUEUE_MASKS, RAM, CPU_RUN_QUEUE, VCPUS, VCPU_SCHEDULES, VM_SCHEDULES, affinity,
     apply_exec_generation, cpu_storage, cpu_tables_and_registers, deliver_fork_signal,
     finish_exec_group, guest_memory, guest_memory_layout, pci_configuration, restart_application,
-    run_partition, run_queue, serial_progress_log, service_timers, start_application_processors,
+    run_partition, cpu_run_queue, serial_progress_log, service_timers, start_application_processors,
     thread_group, tsc_ticks, vm_index, vmcs_fields, vmx,
 };
 
@@ -121,8 +121,8 @@ fn run_core(
                 && !BELLS.is_sleeping(id)
                 && !RAM[vm].rpc_endpoints().poll_wait(COMPONENTS[vm]).is_some_and(|wait| wait.is_parked()))
         };
-        let ready = run_queue::eligible(&QUEUE_BASES, QUEUE_MASKS, placed, runnable);
-        if let Some(turn) = RUN_QUEUE.claim(ready, cursor) {
+        let ready = cpu_run_queue::eligible(&QUEUE_BASES, QUEUE_MASKS, placed, runnable);
+        if let Some(turn) = CPU_RUN_QUEUE.claim(ready, cursor) {
             let banked = turn.id();
             cursor = banked + 1;
             let vm = banked / usize::BITS as usize;

@@ -25,7 +25,7 @@ use super::{
         FREE_MEMORY_BANK, GRANT, MAP_READ, MAP_WRITE, PAGE_BASE, GRANT_PAGE_COUNT, REMAINING_COUNT,
         REVOKE, SET_QUANTUM, STOP_CONTAINER, UNBIND_REPLY, UNMAP, WAIT, WAIT_HANDLE,
     },
-    run_queue::{self, VcpuDoorbells, ReplyHint, WaitHint},
+    cpu_run_queue::{self, VcpuDoorbells, ReplyHint, WaitHint},
     serial_progress_log,
     shim_local_syscalls::{self, CopyOp},
     syscall_exit_profile,
@@ -255,7 +255,7 @@ pub(crate) fn reserve_guest_memory(
     }
     Some(())
 }
-const BELL_BANKS: usize = (VCPUS + 1).div_ceil(run_queue::DOORBELLS_PER_WORD);
+const BELL_BANKS: usize = (VCPUS + 1).div_ceil(cpu_run_queue::DOORBELLS_PER_WORD);
 static BELLS: VcpuDoorbells<BELL_BANKS> = VcpuDoorbells::new();
 const CHECK_TABLES: bool =
     LAUNCH.check_guest_tables;
@@ -494,7 +494,7 @@ const QUEUE_MASKS: [usize; VM_COUNT + 1] = {
     queue_masks[LINUX_ID] = (1 << guest_memory_layout::APPLICATION_THREADS) - 1;
     queue_masks
 };
-static RUN_QUEUE: run_queue::RunQueue<{ VM_COUNT + 1 }> = run_queue::RunQueue::new(QUEUE_MASKS);
+static CPU_RUN_QUEUE: cpu_run_queue::CpuRunQueue<{ VM_COUNT + 1 }> = cpu_run_queue::CpuRunQueue::new(QUEUE_MASKS);
 const MANAGER_BANK: usize = VM_COUNT;
 const MANAGER_VCPU: usize = VCPUS;
 const QUEUE_BASES: [usize; VM_COUNT + 1] = {
@@ -518,7 +518,7 @@ static POOLED_PTHREADS: [MonitorLock<vmx::VirtualCpu>; POOL_SIZE] =
 fn publish_fork_vm_helpers(vm: usize, group: &thread_group::ThreadGroup) {
     if guest_memory_layout::FORK_VM_VCPU_COUNT == 2 {
         let partition = QUEUE_BASES[vm] + 1;
-        let ready = run_queue::partition_threads(
+        let ready = cpu_run_queue::partition_threads(
             group.live_mask(),
             guest_memory_layout::MAX_THREAD_CONTEXTS,
             1,
@@ -665,12 +665,12 @@ fn run_partition(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, pa
             } else {
                 1
             };
-            let live = run_queue::partition_threads(group.live_mask(), limit, partition, partitions);
+            let live = cpu_run_queue::partition_threads(group.live_mask(), limit, partition, partitions);
             // The queue claim owns the cursor until yield, even after migration.
             let turn = &VCPU_SCHEDULES[id].cursor;
             let mut cursor = turn.load(Ordering::Relaxed);
             let next =
-                run_queue::next_runnable(live, &mut cursor, |s| group.helper_blocked(s));
+                cpu_run_queue::next_runnable(live, &mut cursor, |s| group.helper_blocked(s));
             turn.store(cursor, Ordering::Relaxed);
             let thread_index = next?;
             if thread_index == 0 {

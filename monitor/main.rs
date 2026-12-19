@@ -35,7 +35,7 @@ mod i350_mmio_grant;
 use toy_abi::nic_driver_calls;
 use toy_abi::topology::CORES;
 mod core_rendezvous;
-mod run_queue;
+mod cpu_run_queue;
 use toy_ipc::service_request_encoding;
 mod thread_group;
 mod virtual_tsc;

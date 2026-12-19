@@ -5,9 +5,9 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Ready bits are vCPU identifiers. A successful claim removes one bit until
 /// the owner yields. Dropping a claim retires that vCPU.
-pub struct RunQueue<const WORDS: usize>([AtomicUsize; WORDS]);
+pub struct CpuRunQueue<const WORDS: usize>([AtomicUsize; WORDS]);
 
-impl<const WORDS: usize> RunQueue<WORDS> {
+impl<const WORDS: usize> CpuRunQueue<WORDS> {
     pub const fn new(ready: [usize; WORDS]) -> Self {
         assert!(WORDS > 0);
         let mut words = [const { AtomicUsize::new(0) }; WORDS];
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn a_stale_ready_mask_cannot_claim_a_newly_parked_thread() {
-        let queue = RunQueue::new([1]);
+        let queue = CpuRunQueue::new([1]);
         let bells = VcpuDoorbells::<1>::new();
         let owner = queue.claim([1], 0).unwrap();
         let stale = [usize::from(!bells.is_sleeping(0))];
@@ -259,7 +259,7 @@ mod tests {
 
     #[test]
     fn round_robin_crosses_word_boundaries_and_wraps() {
-        let queue = RunQueue::new([1, 2, 4]);
+        let queue = CpuRunQueue::new([1, 2, 4]);
         let width = usize::BITS as usize;
         for (cursor, expected) in [
             (1, width + 1),
@@ -274,7 +274,7 @@ mod tests {
     }
     #[test]
     fn an_owned_vcpu_is_unavailable_on_every_other_core() {
-        let queue = RunQueue::new([0b111]);
+        let queue = CpuRunQueue::new([0b111]);
         let a = queue.claim([0b011], 1).unwrap();
         assert_eq!(a.id(), 1);
         assert!(queue.claim([0b010], 0).is_none());
@@ -288,7 +288,7 @@ mod tests {
     }
     #[test]
     fn concurrent_cores_never_claim_the_same_vcpu() {
-        let queue = RunQueue::new([0b111]);
+        let queue = CpuRunQueue::new([0b111]);
         let running = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for core in 0..4 {
@@ -341,7 +341,7 @@ fn independent_parked_entries_and_early_notifications() {
 fn wake_selects_the_correct_vcpu_above_the_first_word() {
     let bases = [0, 64];
     let candidates = [2, 2];
-    let queue = RunQueue::new(candidates);
+    let queue = CpuRunQueue::new(candidates);
     let bells = VcpuDoorbells::<3>::new();
     let claim = || queue.claim(eligible(&bases, candidates, |_| true, |_, id| !bells.is_sleeping(id)), 0);
     bells.wait(1);

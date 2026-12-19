@@ -25,7 +25,7 @@ mod exec_arguments;
 mod dma_grant;
 mod workload_package;
 mod core_rendezvous;
-mod run_queue;
+mod cpu_run_queue;
 #[allow(dead_code)]
 mod vtd_iommu;
 use guest_memory::{ExtendedPageTable, GuestRam, DMA, ENTRY, PAGE, STACK_TOP};
@@ -1111,8 +1111,8 @@ fn parked_socket_recovers_an_unread_reply_without_a_doorbell() {
     assert_eq!(group.forward_syscall(&CLIENT, &mut regs), Some(true));
     let client = RPC_ENDPOINTS.socket_endpoint(0).unwrap();
     let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: client.peer, peer: client.own };
-    let bells = run_queue::VcpuDoorbells::<1>::new();
-    let hint = run_queue::ReplyHint::new();
+    let bells = cpu_run_queue::VcpuDoorbells::<1>::new();
+    let hint = cpu_run_queue::ReplyHint::new();
     hint.publish(group.syscall().waiting_endpoint_index().unwrap());
     let ready = || hint.ready(|endpoint_index| RPC_ENDPOINTS.socket_endpoint(endpoint_index).is_some_and(|m| m.unread()));
     bells.park_socket(0);
@@ -1140,7 +1140,7 @@ fn publication_between_scheduler_park_and_endpoint_index_arm_cancels_sleep() {
     let (call, reply) = (RpcPage::empty(), RpcPage::empty());
     let client = RpcEndpoint { outbound: RpcDirection::SocketCall, own: &call, peer: &reply };
     let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: &reply, peer: &call };
-    let state = run_queue::VcpuDoorbells::<1>::new();
+    let state = cpu_run_queue::VcpuDoorbells::<1>::new();
     state.park_socket(4);
     assert!(service.send(&[7; 8]));
     assert!(!service.peer_armed());

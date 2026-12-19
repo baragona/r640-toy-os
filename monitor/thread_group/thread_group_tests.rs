@@ -677,7 +677,7 @@ fn fork_vm_interrupt_checks_inherited_session_and_uses_its_own_mask() {
 #[test]
 fn futex_signal_interrupt_supersedes_the_published_deadline() {
     let mut group = ThreadGroup::new();
-    let hint = crate::run_queue::WaitHint::new();
+    let hint = crate::cpu_run_queue::WaitHint::new();
     for deadline in [None, Some((1, 5000))] {
         group.wait_on_futex(4096, 1, deadline);
         hint.publish(group.wait_deadline(0));

@@ -24,7 +24,7 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [monitor_tests.rs](monitor_tests.rs) — host test harness (`rustc --test`).
 - [nic_driver_calls.rs](../abi/nic_driver_calls.rs) — CPUID hypercall ABI for the NIC driver VM.
 - [resource_manager_calls.rs](../abi/resource_manager_calls.rs) — CPUID hypercall ABI for the resource manager.
-- [run_queue.rs](run_queue.rs) — ready bits and claim/yield for vCPU scheduling.
+- [cpu_run_queue.rs](cpu_run_queue.rs) — ready bits and claim/yield for vCPU scheduling.
 - [scheduler.rs](scheduler.rs) coordinates VM entry and exit. [Scheduler modules](scheduler/README.md) own core startup, scheduling state, manager calls, syscalls and fork signals.
 - [serial_progress_log.rs](serial_progress_log.rs) — optional COM1 progress records for diagnostic boots.
 - [signal_delivery.rs](thread_group/signal_delivery.rs) — Linux signal frames, dispositions and alternate stacks.
