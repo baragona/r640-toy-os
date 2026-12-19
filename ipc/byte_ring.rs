@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-//! Borrowed views over single-writer pages. The grant fixes the participants.
+//! Owned byte storage and borrowed views over single-writer pages. The grant fixes the participants.
 #[cfg(loom)]
 use loom::sync::atomic::{fence, AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 #[cfg(not(loom))]
@@ -23,6 +23,30 @@ struct RingEvent<'a>(&'a AtomicU32);
 impl RingEvent<'_> {
     fn observe(self) -> u32 { self.0.load(Acquire) }
     fn publish(self, value: u32) { self.0.store(value, Release); }
+}
+
+/// A single-reader ring owned by one protection domain. Cross-domain
+/// grants place the writer and reader words on separate pages instead.
+#[cfg(not(loom))]
+pub struct ByteRing<const BYTES: usize> {
+    bytes: [AtomicU8; BYTES],
+    head: AtomicU32,
+    cursor: AtomicU32,
+}
+#[cfg(not(loom))]
+impl<const BYTES: usize> ByteRing<BYTES> {
+    pub const EMPTY: Self = Self {
+        bytes: [const { AtomicU8::new(0) }; BYTES],
+        head: AtomicU32::new(0), cursor: AtomicU32::new(0),
+    };
+    pub fn discard(&self) { self.cursor.store(self.head.load(Acquire), Release); }
+    pub fn reader(&self) -> RingReader<'_> {
+        RingReader { bytes: &self.bytes, head: &self.head, cursor: &self.cursor }
+    }
+    pub fn writer(&self) -> RingWriter<'_, 1> {
+        RingWriter { bytes: &self.bytes, head: &self.head, readers: [&self.cursor] }
+    }
+
 }
 
 pub struct RingWriter<'a, const N: usize> {
@@ -223,6 +247,19 @@ impl RingReader<'_> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discard_preserves_the_writer_position_across_wrap() {
+        let ring = ByteRing::<5>::EMPTY;
+        assert_eq!(ring.writer().write_all(b"abcd"), Ok(true));
+        ring.discard();
+        assert_eq!(ring.reader().available(), Ok(0));
+        assert_eq!(ring.writer().write_all(b"12345"), Ok(true));
+        assert_eq!(ring.writer().write_all(b"!"), Ok(false));
+        let mut out = [0; 5];
+        assert_eq!(ring.reader().read(&mut out, false), Ok(5));
+        assert_eq!(&out, b"12345");
+    }
 
     #[test]
     fn wrapped_transfer_touches_only_the_requested_bytes() {

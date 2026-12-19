@@ -1,25 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-//! Service-owned byte storage for pipes and local socket descriptions.
-use toy_ipc::byte_ring::{RingReader, RingWriter};
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
-pub(crate) struct PipeQueue<const BYTES: usize> {
-    bytes: [AtomicU8; BYTES],
-    head: AtomicU32,
-    cursor: AtomicU32,
-}
+//! Pipe EOF and nonblocking semantics over an owned byte ring.
+use toy_ipc::byte_ring::{ByteRing, RingReader, RingWriter};
+
+pub(crate) struct PipeQueue<const BYTES: usize>(ByteRing<BYTES>);
+
 impl<const BYTES: usize> PipeQueue<BYTES> {
-    pub(crate) const EMPTY: Self = Self {
-        bytes: [const { AtomicU8::new(0) }; BYTES],
-        head: AtomicU32::new(0), cursor: AtomicU32::new(0),
-    };
-    pub(crate) fn discard(&self) { self.cursor.store(self.head.load(Relaxed), Relaxed); }
-    pub(crate) fn reader(&self) -> RingReader<'_> {
-        RingReader { bytes: &self.bytes, head: &self.head, cursor: &self.cursor }
-    }
-    pub(crate) fn writer(&self) -> RingWriter<'_, 1> {
-        RingWriter { bytes: &self.bytes, head: &self.head, readers: [&self.cursor] }
-    }
+    pub(crate) const EMPTY: Self = Self(ByteRing::EMPTY);
+    pub(crate) fn discard(&self) { self.0.discard(); }
+    pub(crate) fn reader(&self) -> RingReader<'_> { self.0.reader() }
+    pub(crate) fn writer(&self) -> RingWriter<'_, 1> { self.0.writer() }
 
     pub(crate) fn read_pipe(&self, dst: &mut [u8], has_writer: bool) -> Result<usize, i64> {
         let n = self.reader().read(dst, false).map_err(|_| -5i64)?;
