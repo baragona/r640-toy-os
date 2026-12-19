@@ -409,7 +409,7 @@ impl ResourceManagerState {
         Some((result, secondary_result))
     }
 
-    fn create_vcpu(&mut self, hw: &vmx::VmxHardware, target: vcpu_lifecycle::VcpuTarget, argument: u16, parked: bool) -> Option<u32> {
+    fn create_vcpu(&mut self, hw: &vmx::VmxHardware, target: vcpu_lifecycle::VcpuRef, argument: u16, parked: bool) -> Option<u32> {
         let VmId(vm) = target.vm();
         let id = target.resolve(&QUEUE_BASES)?.0;
         let is_leader = target.is_leader();
@@ -471,7 +471,7 @@ impl ResourceManagerState {
         Some(0)
     }
 
-    fn activate_vcpu(&mut self, target: vcpu_lifecycle::VcpuTarget, enabled: bool) -> Option<u32> {
+    fn activate_vcpu(&mut self, target: vcpu_lifecycle::VcpuRef, enabled: bool) -> Option<u32> {
         let VmId(vm) = target.vm();
         let id = target.resolve(&QUEUE_BASES)?.0;
         if vm == 2 && target.is_leader() && enabled {

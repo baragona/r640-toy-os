@@ -26,7 +26,7 @@ the old one.
 | component_kind | Whether a domain is a container, service or driver. Never derived from launch order | =vmrole primary_* second_* third_* fourth_* nested_* sql web shell =v8* | domain_kind |
 | vm | One EPT address space and its vCPUs. A domain has one or more VMs | | |
 | vcpu | Schedulable virtual CPU context | | |
-| vcpu_target | A domain and a vCPU number within it. Resolves to a global VcpuId | | vcpu_ref |
+| vcpu_ref | A domain and a vCPU number within it. Resolves to a global VcpuId | =vcpu_target =vcputarget | |
 | capability | One permitted operation, such as read, write, map, execute or notify | | right |
 | grant | A domain's revocable capabilities over one region, device or endpoint | | |
 | process_grants | Grants a process receives at launch: endpoints, memory, thread budget and exec permission | =processbinding | launch_grants |
