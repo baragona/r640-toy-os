@@ -217,15 +217,23 @@ static RAM: [GuestRam; VM_COUNT] = {
     }
     guests
 };
+fn service_image(vm: usize) -> Option<&'static [u8]> {
+    if vm >= UPSTREAM_PROCESS {
+        Some(PROCESS_IMAGES.get(process_index(vm))?.service)
+    } else {
+        IMAGES.get(vm).copied()
+    }
+}
+
 pub(crate) fn reserve_guest_memory(
     mut allocate: impl FnMut(usize) -> Option<&'static mut [AtomicU8]>,
 ) -> Option<()> {
     guest_memory::reserve_fork_vm_banks(&mut allocate)?;
-    for (role, ram) in COMPONENTS.iter().zip(&RAM) {
+    for (vm, (role, ram)) in COMPONENTS.iter().zip(&RAM).enumerate() {
         if *role != ComponentKind::Service {
             continue;
         }
-        ram.reserve_service_memory(&mut allocate)?;
+        ram.reserve_service_memory(service_image(vm)?, &mut allocate)?;
     }
     Some(())
 }
@@ -965,7 +973,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
             .find(|(name, _)| name.as_bytes() == path)?
             .1
     } else if i >= UPSTREAM_PROCESS && role == ComponentKind::Service {
-        PROCESS_IMAGES.get(process_index(i))?.service
+        service_image(i)?
     } else if role.image_grant().is_some() {
         if argument != guest_memory::launch_packet_limits::MAIN {
             return None;

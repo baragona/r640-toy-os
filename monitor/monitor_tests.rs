@@ -173,11 +173,41 @@ fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
 }
 
 #[test]
+fn service_metadata_is_read_only_beyond_the_storage_guard() {
+    static MAIN: GuestRam = GuestRam::new();
+    static PEER: GuestRam = GuestRam::with_rpc_endpoints(&[], &guest_memory::PEER_ENDPOINTS);
+    let images = [
+        include_bytes!(concat!(env!("GUEST_DIR"), "/service.elf")).as_slice(),
+        include_bytes!(concat!(env!("GUEST_DIR"), "/auxiliary.elf")).as_slice(),
+    ];
+    let count = 1 + usize::from(guest_memory_layout::PRIVATE_ETHERNET);
+    for (ram, image) in [&MAIN, &PEER].into_iter().zip(images).take(count) {
+        let role = guest_memory_layout::ComponentKind::Service;
+        reserve_service_storage(ram, image);
+        let mut ept = ExtendedPageTable::new();
+        ept.init(ram, role, image).unwrap();
+        ept.check_isolation(ram, role);
+        let header = elf_headers(image).find(|h| {
+            elf_word(h, 16) > 4 << 20 && h[4..8] == 4u32.to_le_bytes()
+        }).unwrap();
+        let start = elf_word(header, 16);
+        let end = start + elf_word(header, 40);
+        assert!(end > start);
+        assert_eq!(ept.permissions(start - PAGE), 0);
+        for page in (start..end).step_by(PAGE) {
+            assert_eq!(ept.permissions(page), 1);
+            assert!(!ram.write(page, &[1]));
+        }
+        assert_eq!(ept.permissions(end.next_multiple_of(PAGE)), 0);
+    }
+}
+
+#[test]
 fn service_initial_stack_has_private_writable_pages_and_a_guard() {
     static RAM: GuestRam = GuestRam::new();
     let role = guest_memory_layout::ComponentKind::Service;
     let mut ept = ExtendedPageTable::new();
-    reserve_service_storage(&RAM);
+    reserve_service_storage(&RAM, include_bytes!(concat!(env!("GUEST_DIR"), "/service.elf")));
     ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/service.elf"))).unwrap();
     let sp = RAM.start(role).1 as usize;
     assert_eq!(sp % 16, 8);
@@ -230,7 +260,7 @@ fn elf_headers(elf: &[u8]) -> impl Iterator<Item=&[u8]> {
 fn large_service_requires_its_stack_segment() {
     if !guest_memory_layout::LARGE_SERVICE_STACK { return; }
     static RAM: GuestRam = GuestRam::new();
-    reserve_service_storage(&RAM);
+    reserve_service_storage(&RAM, include_bytes!(concat!(env!("GUEST_DIR"), "/service.elf")));
     let mut elf = include_bytes!(concat!(env!("GUEST_DIR"), "/service.elf")).to_vec();
     let index = elf_headers(&elf).position(|h| elf_word(h, 16) == 4 << 20).unwrap();
     let header = elf_word(&elf, 32) + index * 56;
@@ -242,7 +272,7 @@ fn large_service_requires_its_stack_segment() {
 fn service_library_stops_at_the_guard_for_its_stack_layout() {
     if !guest_memory_layout::LARGE_SERVICE_STACK { return; }
     static RAM: GuestRam = GuestRam::new();
-    reserve_service_storage(&RAM);
+    reserve_service_storage(&RAM, include_bytes!(concat!(env!("GUEST_DIR"), "/service.elf")));
     let role = guest_memory_layout::ComponentKind::Service;
     let guard = ENTRY - PAGE;
     let mut elf = include_bytes!(concat!(env!("GUEST_DIR"), "/service.elf")).to_vec();
@@ -312,7 +342,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
     for (i, (role, image, permissions)) in cases.into_iter().enumerate() {
         let mut ept = ExtendedPageTable::new();
         assert_eq!(RAM[i].physical(0).unwrap() % PAGE as u64, 0);
-        if role == guest_memory_layout::ComponentKind::Service { reserve_service_storage(&RAM[i]); }
+        if role == guest_memory_layout::ComponentKind::Service { reserve_service_storage(&RAM[i], image); }
         let dma = ept.init(&RAM[i], role, image).unwrap();
         assert_rpc_permissions(&ept, permissions);
         if role == guest_memory_layout::ComponentKind::Service {
@@ -1145,8 +1175,8 @@ fn provisioned_storage(quota: Option<&str>) -> Option<(usize, usize)> {
     Some(((4 << 20) + guest_memory_layout::SERVICE_STACK_BYTES, mib * 256 * 4112))
 }
 
-fn reserve_service_storage(ram: &GuestRam) {
-    ram.reserve_service_memory(|size| {
+fn reserve_service_storage(ram: &GuestRam, image: &[u8]) {
+    ram.reserve_service_memory(image, |size| {
         let bytes = Box::leak((0..size+PAGE).map(|_| core::sync::atomic::AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
         let start = bytes.as_ptr().align_offset(PAGE);
         bytes.get_mut(start..start+size)
@@ -1165,9 +1195,9 @@ fn peer_service_writable_segments_have_private_backing() {
         include_bytes!(concat!(env!("GUEST_DIR"), "/service.elf")).as_slice(),
         include_bytes!(concat!(env!("GUEST_DIR"), "/peer-service.elf")).as_slice(),
     ];
-    for ram in [&MAIN, &PEER] { reserve_service_storage(ram); }
     let mut tables = [ExtendedPageTable::new(), ExtendedPageTable::new()];
     for ((ram, image), table) in [&MAIN, &PEER].into_iter().zip(images).zip(&mut tables) {
+        reserve_service_storage(ram, image);
         table.init(ram, role, image).expect("service ELF load");
         table.check_isolation(ram, role);
     }
@@ -1786,7 +1816,7 @@ fn check_private_service_grants(service_tables: &[ExtendedPageTable; 2]) {
     } else { None };
     for (ram, image) in SERVICES.iter().zip([additional].into_iter().chain(fourth)) {
         let mut ept = ExtendedPageTable::new();
-        reserve_service_storage(ram);
+        reserve_service_storage(ram, image);
         ept.init(ram, ComponentKind::Service, image).expect("additional service ELF load");
         if core::ptr::eq(ram, &SERVICES[0]) {
             let end = (4 << 20) + guest_memory_layout::SERVICE_STACK_BYTES;

@@ -484,11 +484,16 @@ static APPLICATION_FILES: ImageFiles = workload::FILES;
 
 #[derive(Clone, Copy)]
 struct StorageGrant {
+    metadata: &'static [AtomicU8],
     data: &'static [AtomicU8],
     // Hardware leaf tables are built before publication and never guest-mapped.
     leaves: &'static [AtomicU8],
 }
 impl StorageGrant {
+    fn mapped_bytes(self) -> usize {
+        self.data.len() + if self.metadata.is_empty() { 0 } else { PAGE + self.metadata.len().next_multiple_of(PAGE) }
+    }
+
     fn filesystem(self) -> &'static [AtomicU8] {
         &self.data[SERVICE_STACK_BYTES..]
     }
@@ -546,17 +551,21 @@ impl GuestRam {
         )
     }
     // A service with no filesystem quota still needs its own guarded stack.
-    pub(super) fn reserve_service_memory(&self, allocate: impl FnOnce(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
+    pub(super) fn reserve_service_memory(&self, elf: &[u8], allocate: impl FnOnce(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
         let (_, quota) = self.rpc_endpoints().storage_budget();
         let quota = quota.filter(|s| !s.is_empty());
-        self.reserve_storage(quota, allocate)?;
+        let metadata = service_metadata(elf)?;
+        self.reserve_service_pages(quota, metadata, allocate)?;
         if quota.is_some() { self.publish_file_data()?; }
         Some(())
     }
     pub(super) fn reserve_storage(&self, mib: Option<&str>, allocate: impl FnOnce(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
+        self.reserve_service_pages(mib, &[], allocate)
+    }
+    fn reserve_service_pages(&self, mib: Option<&str>, metadata: &[u8], allocate: impl FnOnce(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
         let mib = match mib {
             Some(value) => value.parse::<usize>().ok().filter(|n| (1..=super::guest_memory_layout::MAX_TMPFS_MIB).contains(n))?,
-            None if SERVICE_STACK_BYTES == 0 => return Some(()),
+            None if SERVICE_STACK_BYTES == 0 && metadata.is_empty() => return Some(()),
             None => 0,
         };
         // Each 4 KiB payload carries two index words. A whole MiB of payload
@@ -564,16 +573,28 @@ impl GuestRam {
         let bytes = SERVICE_STACK_BYTES + mib * super::guest_memory_layout::TMPFS_BYTES_PER_MIB;
         self.10.wait(|storage| {
             if storage.is_some() { return None; }
-            let total = bytes + bytes.div_ceil(STACK_TOP) * PAGE;
+            let extra = if metadata.is_empty() { 0 } else { PAGE + metadata.len().checked_next_multiple_of(PAGE)? };
+            let mapped = bytes.checked_add(extra)?;
+            if mapped > (2 << 30) - HIGH_BASE { return None; }
+            let total = mapped + mapped.div_ceil(STACK_TOP) * PAGE;
             let pages = allocate(total)?;
             if pages.len() != total || pages.as_ptr() as usize % PAGE != 0 { return None; }
-            let (data, leaves) = pages.split_at_mut(bytes);
-            for (page, entry) in data.chunks_exact(PAGE).zip(leaves.chunks_exact_mut(8)) {
-                let bits = page.as_ptr() as u64 | WB | EptPermissions::Write as u64;
-                for (dst, byte) in entry.iter_mut().zip(bits.to_le_bytes()) { *dst.get_mut() = byte; }
+            let (frames, leaves) = pages.split_at_mut(mapped);
+            for byte in leaves.iter_mut() { *byte.get_mut() = 0; }
+            for (i, page) in frames.chunks_exact(PAGE).enumerate() {
+                let perms = match (i * PAGE).cmp(&bytes) {
+                    core::cmp::Ordering::Less => EptPermissions::Write,
+                    core::cmp::Ordering::Equal => continue, // unmapped guard
+                    core::cmp::Ordering::Greater => EptPermissions::Read,
+                };
+                let bits = page.as_ptr() as u64 | WB | perms as u64;
+                for (dst, byte) in leaves[i*8..][..8].iter_mut().zip(bits.to_le_bytes()) { *dst.get_mut() = byte; }
             }
-            for byte in &mut leaves[data.len() / PAGE * 8..] { *byte.get_mut() = 0; }
-            *storage = Some(StorageGrant { data, leaves });
+            let (data, tail) = frames.split_at_mut(bytes);
+            for byte in tail.iter_mut() { *byte.get_mut() = 0; }
+            let target = if tail.is_empty() { tail } else { &mut tail[PAGE..] };
+            for (dst, byte) in target.iter_mut().zip(metadata) { *dst.get_mut() = *byte; }
+            *storage = Some(StorageGrant { data, leaves, metadata: &target[..metadata.len()] });
             Some(())
         })
     }
@@ -586,7 +607,7 @@ impl GuestRam {
                 *data = None;
             }
         });
-        for byte in grant.leaves.iter().chain(grant.data) { byte.store(0, Relaxed); }
+        for byte in grant.leaves.iter().chain(grant.data).chain(grant.metadata) { byte.store(0, Relaxed); }
     }
 
     pub(super) fn publish_file_data(&self) -> Option<()> {
@@ -1520,6 +1541,23 @@ impl ExtendedPageTable {
 }
 
 mod initialize_guest;
+
+// The linked service owns at most one high read-only segment. Its address
+// is checked against the writable grant again when installing the image.
+fn service_metadata(elf: &[u8]) -> Option<&[u8]> {
+    let start = usize::try_from(u64_at(elf, 32)?).ok()?;
+    let count = usize::from(u16_at(elf, 56)?);
+    let mut metadata = None;
+    for h in elf.get(start..)?.get(..count * 56)?.chunks_exact(56) {
+        if u32_at(h, 0)? != 1 || u32_at(h, 4)? != 4 || u64_at(h, 16)? < HIGH_BASE as u64 { continue; }
+        let size = usize::try_from(u64_at(h, 32)?).ok()?;
+        if size == 0 { continue; }
+        let offset = usize::try_from(u64_at(h, 8)?).ok()?;
+        if metadata.is_some() || u64_at(h, 40)? != size as u64 { return None; }
+        metadata = Some(elf.get(offset..)?.get(..size)?);
+    }
+    Some(metadata.unwrap_or_default())
+}
 
 fn u16_at(b: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?))

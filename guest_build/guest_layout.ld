@@ -11,6 +11,7 @@ PHDRS {
     files PT_LOAD FLAGS(6);
     index PT_LOAD FLAGS(4);
     storage PT_LOAD FLAGS(6);
+    metadata PT_LOAD FLAGS(4);
 }
 SECTIONS {
     .library library_base : { INCLUDE early_rodata.ld } :library
@@ -21,7 +22,7 @@ SECTIONS {
         park_until_request = .; BYTE(0xf4) BYTE(0xc3)
     } :code
     . = ALIGN(4096);
-    .rodata : { *(.rodata .rodata.*) } :ro
+    .rodata : { INCLUDE local_rodata.ld } :ro
     . = ALIGN(4096);
     .data : { *(.data .data.* .got .got.*) } :data
     .bss (NOLOAD) : { *(.bss .bss.* COMMON) } :data
@@ -65,5 +66,8 @@ SECTIONS {
         container_storage = .;
         . += storage_bytes;
     } :storage
+    /* Private read-only data follows the exact writable grant and an unmapped page. */
+    .service_rodata ALIGN(4096) + 4096 : { INCLUDE service_rodata.ld } :metadata
+    ASSERT(. <= 0x80000000, "service storage and metadata exceed the address space")
     /DISCARD/ : { *(.eh_frame*) *(.comment*) *(.note*) }
 }

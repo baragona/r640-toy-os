@@ -210,6 +210,8 @@ impl ExtendedPageTable {
             }
             let image_entry = usize::try_from(u64_at(elf, 24)?).ok()?.checked_add(bias)?;
             let mut executable_entry = false;
+            let mut writable = false;
+            let mut metadata = false;
             for i in 0..usize::from(u16_at(elf, 56)?) {
                 let h = elf.get(ph.checked_add(i * 56)?..)?.get(..56)?;
                 if u32_at(h, 0)? == 3 {
@@ -239,16 +241,17 @@ impl ExtendedPageTable {
                     return None;
                 }
                 if component == ComponentKind::Service && addr >= HIGH_BASE {
-                    let grant = ram.storage_segment(component, addr, mem, size, flags)?;
-                    if self.storage.is_some() { return None; }
-                    self.storage_guest_pages(ram, mem)?;
-                    for (i, table) in grant.leaves.chunks_exact(PAGE).enumerate() {
-                        let table_index = HIGH_BASE / STACK_TOP + i;
-                        let directory = self.directories.get_mut(table_index / 512)?;
-                        directory.link_storage(table_index % 512, table)?;
-                    }
-                    if end > 512 * STACK_TOP { self.pointers.link(1, &self.directories[1]); }
-                    self.storage = Some(grant);
+                    let grant = ram.10.wait(|owner| *owner)?;
+                    if flags == 6 && !writable {
+                        ram.storage_segment(component, addr, mem, size, flags)?;
+                        writable = true;
+                    } else if flags == 4 && !metadata {
+                        if addr != HIGH_BASE + grant.data.len() + PAGE || size != mem
+                            || mem != grant.metadata.len() { return None; }
+                        let bytes = elf.get(file..)?.get(..mem)?;
+                        if !grant.metadata.iter().map(|b| b.load(Relaxed)).eq(bytes.iter().copied()) { return None; }
+                        metadata = true;
+                    } else { return None; }
                     continue;
                 }
                 let perms = match flags {
@@ -313,11 +316,32 @@ impl ExtendedPageTable {
                 }
                 if size != 0 { ram.write(addr, elf.get(file..file.checked_add(size)?)?).then_some(())?; }
             }
+            if component == ComponentKind::Service {
+                if let Some(grant) = ram.10.wait(|owner| *owner) {
+                    if writable != !grant.data.is_empty() || metadata != !grant.metadata.is_empty() { return None; }
+                    self.install_service_pages(ram, grant)?;
+                }
+            }
             if !executable_entry { return None; }
             entry = image_entry;
             if !is_interpreter { program_bias = bias; }
         }
         Some(LoadedImage { entry, dma_len, image_end, header_segment, program_bias, interpreter, interpreter_base })
+    }
+
+    fn install_service_pages(&mut self, ram: &GuestRam, grant: StorageGrant) -> Option<()> {
+        if self.storage.is_some() { return None; }
+        self.storage_guest_pages(ram, grant.mapped_bytes())?;
+        for (i, table) in grant.leaves.chunks_exact(PAGE).enumerate() {
+            let table_index = HIGH_BASE / STACK_TOP + i;
+            let directory = self.directories.get_mut(table_index / 512)?;
+            directory.link_storage(table_index % 512, table)?;
+        }
+        if HIGH_BASE + grant.mapped_bytes() > 512 * STACK_TOP {
+            self.pointers.link(1, &self.directories[1]);
+        }
+        self.storage = Some(grant);
+        Some(())
     }
 
     fn install_initial_stack(&mut self, ram: &GuestRam, component: ComponentKind) -> Option<()> {

@@ -19,7 +19,7 @@ impl ExtendedPageTable {
             assert_eq!(ram.table_word(guest_pte_address(GuestVirt(SOCKET_TABLE))), SOCKET_TABLE as u64 | 0x63);
         }
         let storage = self.storage;
-        let end = storage.map_or(0, |grant| HIGH_BASE + grant.data.len());
+        let end = storage.map_or(0, |grant| HIGH_BASE + grant.mapped_bytes());
         if let Some(grant) = storage {
             let owner = ram.storage_segment(component, HIGH_BASE, grant.data.len(), 0, 6).unwrap();
             assert!(core::ptr::eq(owner.data, grant.data) && core::ptr::eq(owner.leaves, grant.leaves));
@@ -122,7 +122,12 @@ impl ExtendedPageTable {
                 for (i, entry) in table.chunks_exact(8).enumerate() {
                     let offset = base - HIGH_BASE + i * PAGE;
                     let actual = u64::from_le_bytes(core::array::from_fn(|j| entry[j].load(Relaxed)));
-                    assert_eq!(actual, if offset < grant.data.len() { grant.data[offset..].as_ptr() as u64 | WB | 3 } else { 0 });
+                    let expected = if offset < grant.data.len() {
+                        grant.data[offset..].as_ptr() as u64 | WB | 3
+                    } else if offset > grant.data.len() && offset < grant.mapped_bytes() {
+                        grant.metadata[offset - grant.data.len() - PAGE..].as_ptr() as u64 | WB | READ
+                    } else { 0 };
+                    assert_eq!(actual, expected);
                 }
                 continue;
             }

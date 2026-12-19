@@ -217,9 +217,13 @@ PYMOUNT
             # Reserve a guard below the service entry point.
             library_limit=$((0x100000 - 4096))
         fi
-        echo '*(.rodata .rodata.*)' > "$out/early_rodata.ld"
+        echo '*(.rodata.cst*)' > "$out/early_rodata.ld"
+        : > "$out/local_rodata.ld"
+        echo '*(.rodata .rodata.*)' > "$out/service_rodata.ld"
     else
         : > "$out/early_rodata.ld"
+        echo '*(.rodata .rodata.*)' > "$out/local_rodata.ld"
+        : > "$out/service_rodata.ld"
     fi
     set --
     if [ "$large_stack" = 1 ] && [ "$role" = service ]; then set -- "$@" --cfg service_index; fi

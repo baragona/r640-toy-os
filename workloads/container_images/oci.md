@@ -131,8 +131,12 @@ respectively. Wide socket buffers or paths longer than 112 bytes require at
 least 2 MiB.
 Each large service gets a private guarded stack even without a mounted filesystem.
 Set the separate data quota with `WORKLOAD_TMPFS_MIB`. The two service page
-directories cover 2 GiB. The first 4 MiB, service stack and two index words
-per 4 KiB data block reduce the space available for this quota.
+directories cover 2 GiB. Budget for the first 4 MiB, service stack, two index
+words per 4 KiB data block, a guard page and the service ELF's read-only
+data. The linker places the image metadata above the writable allocation.
+The monitor reserves pages for each service independently and enforces
+read-only access through EPT. Only the writable filesystem portion is
+eligible for sharing with clients.
 
 This is build-time import. The file service uses `symlinks.json` to report
 the original target bytes for `readlink`, return link information for
