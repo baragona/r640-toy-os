@@ -136,6 +136,11 @@ struct ProcessImage {
     threads: MonitorLock<thread_group::ThreadGroup>,
 }
 impl ProcessImage {
+    // A replica starts from the application image without a separate packet.
+    fn initial_path(&self) -> &'static [u8] {
+        self.launch.map_or(guest_memory::workload::EXECUTABLE_PATH, |(_, path)| path)
+    }
+
     const fn new(
         index: usize,
         files: &'static guest_memory::BootFilesystem,
@@ -1023,7 +1028,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     } else if guest_memory_layout::LAUNCH.has_fork_pool() && role.fork_vm_index().is_some() {
         let fork_vm = i.checked_sub(ORIGINAL_VMS)?;
         let image = process_image(guest_memory_layout::fork_vm_bank(fork_vm));
-        let (programs, initial, leader) = (image.programs, image.launch?.1, &image.executable);
+        let (programs, initial, leader) = (image.programs, image.initial_path(), &image.executable);
         let inherited = match fork_vm_parent(fork_vm) {
             Some(ComponentKind::Process(ProcessGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].executable.load(Ordering::Relaxed),
             Some(ComponentKind::Process(ProcessGrants { image: Some(_), .. })) | None => leader.load(Ordering::Relaxed),

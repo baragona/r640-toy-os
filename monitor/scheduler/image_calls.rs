@@ -113,7 +113,7 @@ fn executable_paths(
     match image {
         Some(image) => (
             image.programs,
-            image.launch.map_or(&[][..], |entry| entry.1),
+            image.initial_path(),
         ),
         None if component == ComponentKind::Process(ProcessGrants::EXEC_GROUP) => (
             guest_memory::workload::EXECUTABLES,

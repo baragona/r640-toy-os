@@ -165,7 +165,11 @@ retires and the upstream services stay available.
 ### Two independent deployments
 
 Set `PRIVATE_PAIR_COPY=1` with private networking, `PRIVATE_STREAM=1`,
-`CONTAINER_EXEC_AFTER_LISTEN=1`, one worker vCPU and no fork workers.
+`CONTAINER_EXEC_AFTER_LISTEN=1` and one vCPU per fork VM. Set
+`PRIMARY_FORK=2` to give each server two independent fork VMs for its
+entrypoint. The replica inherits the primary executable list and thread
+budget. The clients can request their own fork VMs with `PEER_FORK=1`
+and `SECOND_STREAM_FORK=1`.
 Use the Redis payload as primary and package two Python clients as
 `peer-payload` and `second-payload`. Set both client addresses to
 `0x0a4e0003`, both peer ports to `6379` and both service-hosts files to
@@ -174,6 +178,15 @@ The manager launches a second instance from the same Redis image.
 Each client has one private link to its own server. The first starts
 after redis-cli succeeds, the second on its own server's listen signal.
 Each client exit stops its own deployment.
+
+On December 19, 2026, nested QEMU/KVM on the R640 ran this deployment
+with the full published Redis image and two Python clients using the same
+amd64 application filesystem. Each client resolved `redis` to the same
+address and used port 6379. Both SETs of distinct values to the same key
+were acknowledged before either GET. The first client checked its value
+and exited 0. The monitor reclaimed that client and its server before the
+second client checked its own value, exited 0 and triggered the last two
+reclaims. The serial trace established the order independently of timing.
 
 At `571d849`, an R640 QEMU boot ran four application VMs and four
 service VMs. The manager ran `redis-cli ping` through native exec on

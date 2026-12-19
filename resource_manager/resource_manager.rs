@@ -607,7 +607,11 @@ impl ResourceManager {
         if let Some((owner, process)) = self.upstream_container {
             if __cpuid_count(calls::REMAINING_COUNT + process, 0).eax == 0 {
                 let live = __cpuid_count(owner.call_leaf(calls::STOP_CONTAINER), 0).eax;
-                assert!(live <= 1);
+                // The leader exited, but the service and its reserved fork vCPUs
+                // may still be retiring independently.
+                let layout = guest_memory_layout::PROCESS_LAYOUTS.first().unwrap();
+                let children = layout.fork_vms * guest_memory_layout::FORK_VM_VCPU_COUNT;
+                assert!(live <= 1 + children as u32);
                 if live == 0 {
                     self.upstream_container = None;
                 }

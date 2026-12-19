@@ -64,9 +64,10 @@ const EXEC_ENDPOINTS: usize = if LAUNCH.container { APPLICATION_THREADS + 1 } el
 pub const APPLICATION_CHILDREN: usize = LAUNCH.application_fork_vms;
 pub const PEER_CHILDREN: usize = LAUNCH.peer_fork_vms;
 const UPSTREAM_CHILDREN: usize = LAUNCH.upstream_fork_vms;
-const COMPANION_CHILDREN: usize = LAUNCH.loopback_fork_vms;
-const _: () = assert!(UPSTREAM_CHILDREN == 0 || UPSTREAM_SERVICE && !PAIR_COPY);
-const _: () = assert!(COMPANION_CHILDREN == 0 || LOOPBACK_SERVICE);
+// Replicas get independent process tables sized from the same launch budget.
+const COMPANION_CHILDREN: usize = if PAIR_COPY { APPLICATION_CHILDREN } else { LAUNCH.loopback_fork_vms };
+const _: () = assert!(UPSTREAM_CHILDREN == 0 || UPSTREAM_SERVICE);
+const _: () = assert!(LAUNCH.loopback_fork_vms == 0 || LOOPBACK_SERVICE);
 // Append primary workers so adding them leaves the other banks' VM indices stable.
 const SERVICE_FORK_VMS: usize = PEER_CHILDREN + UPSTREAM_CHILDREN + COMPANION_CHILDREN;
 // Helpers lease independent endpoints when fork VMs share the pool.
@@ -327,14 +328,14 @@ pub const UPSTREAM_ENDPOINTS: usize = if UPSTREAM_SERVICE {
     pool_budget(LAUNCH.upstream_threads, UPSTREAM_CHILDREN)
 } else { 0 };
 pub const PAIR_COPY: bool = LAUNCH.private_pair_copy;
-const _: () = assert!(!PAIR_COPY || UPSTREAM_SERVICE && FORK_VM_COUNT == 0);
+const _: () = assert!(!PAIR_COPY || UPSTREAM_SERVICE);
 pub const LOOPBACK_SERVICE: bool = matches!(LAUNCH.loopback_image_files, Some(path) if !path.is_empty());
 const _: () = assert!(!LOOPBACK_SERVICE || UPSTREAM_SERVICE && !PAIR_COPY);
 pub const COMPANION_SERVICE: bool = PAIR_COPY || LOOPBACK_SERVICE;
 pub const ADDITIONAL_PROCESSES: usize = UPSTREAM_SERVICE as usize + COMPANION_SERVICE as usize;
 pub const COMPANION_ENDPOINTS: usize = if LOOPBACK_SERVICE {
     pool_budget(LAUNCH.loopback_threads, COMPANION_CHILDREN)
-} else if PAIR_COPY { BASE_THREAD_CAPACITY } else { 0 };
+} else if PAIR_COPY { APPLICATION_THREADS } else { 0 };
 // Each process has a leader on its scheduled vCPU. Additional contexts and
 // reply slots are packed independently, with no gaps between allocations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -819,6 +820,33 @@ fn application_socket_grant_excludes_sibling_endpoints() {
     assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(ProcessGrants::RESPONSE), ComponentKind::Process(ProcessGrants::APPLICATION)]), BASE_THREAD_CAPACITY);
     assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(ProcessGrants::stream_writer()), ComponentKind::Process(ProcessGrants::APPLICATION)]), BASE_THREAD_CAPACITY - 1);
     assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(ProcessGrants::single(AUXILIARY_ENDPOINT)), ComponentKind::Process(ProcessGrants::APPLICATION), ComponentKind::Process(ProcessGrants::RESERVED_EXEC)]), 2);
+}
+
+#[test]
+fn process_fork_ranges_have_independent_owners_and_local_endpoints() {
+    if !LAUNCH.has_fork_pool() { return; }
+    let mut next = PEER_CHILDREN;
+    for (index, layout) in PROCESS_LAYOUTS.iter().enumerate() {
+        assert_eq!(layout.first_fork_vm, next);
+        for local in 0..layout.fork_vms {
+            assert_eq!(fork_vm_bank(next), Some(index));
+            assert!(!is_application_fork_vm(next));
+            assert_eq!(local_fork_vm(next), local);
+            assert!(fork_vm_endpoint_index(local) < layout.endpoints());
+            next += 1;
+        }
+    }
+    if PAIR_COPY {
+        let replica = PROCESS_LAYOUTS.last().unwrap();
+        assert_eq!(replica.fork_vms, APPLICATION_CHILDREN);
+        assert_eq!(replica.threads, APPLICATION_THREADS);
+    }
+    for local in 0..APPLICATION_CHILDREN {
+        assert!(is_application_fork_vm(next));
+        assert_eq!(local_fork_vm(next), local);
+        next += 1;
+    }
+    assert_eq!(next, FORK_VM_COUNT);
 }
 
 #[test]

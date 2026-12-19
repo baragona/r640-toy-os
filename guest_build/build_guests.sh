@@ -97,7 +97,7 @@ fi
     if [ -n "${LOOPBACK_IMAGE_FILES:-}" ]; then
         emit_image 1 loopback
     elif [ "${PRIVATE_PAIR_COPY:-0}" = 1 ]; then
-        echo 'ProcessImage::new(1, &guest_memory::APPLICATION_FILESYSTEM, &[], None, IMAGES[1]),'
+        echo 'ProcessImage::new(1, &guest_memory::APPLICATION_FILESYSTEM, guest_memory::workload::EXECUTABLES, None, IMAGES[1]),'
     fi
     echo ']'
 } > "$out/process-images.rs"
