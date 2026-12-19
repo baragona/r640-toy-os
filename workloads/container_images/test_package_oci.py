@@ -83,6 +83,10 @@ class ImageImport(unittest.TestCase):
             self.assertIn("/empty/", contents)
             self.assertIn("(&[47,98,105,110], &[117,115,114,47,98,105,110])", contents)
             self.assertEqual(contents.count("include_bytes!"), 3)
+            companion = root / "files.bin"
+            self.assertIn(f"PAYLOAD_BYTES: usize = {companion.stat().st_size};", contents)
+            write_payload(package_rows(out), root / "expected.bin")
+            self.assertEqual(companion.read_bytes(), (root / "expected.bin").read_bytes())
 
     def test_preserves_original_layers_and_launch_config(self):
         with tempfile.TemporaryDirectory() as tmp:

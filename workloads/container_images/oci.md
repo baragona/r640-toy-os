@@ -14,7 +14,16 @@ The importer indexes the disposable unpacked tree directly. It releases each
 staged file as its bytes enter the loader package. Budget disk for the retained
 OCI blobs and unpacked contents, plus space for the largest individual file.
 The source layout can be mounted read-only. The bare-metal guests compile
-the index and launch data. The monitor still embeds all payload bytes.
+the index and launch data.
+
+For a primary OCI package the build exports both `toy.efi` and `toy.bin`.
+Place the matching `toy.bin` at the root of the EFI boot volume. The monitor
+opens it through the loaded image's device, reads it into reserved RAM,
+and binds the files before leaving boot services. A missing file, wrong
+length or invalid range stops boot. The volume must be trusted. A same-size
+substitution is not authenticated. Network boot without an EFI filesystem
+cannot supply the companion file yet. Peer images, the initial executable
+and host tests still use embedded bytes.
 
 For offline validation, run `python3 workloads/container_images/file_payload.py PACKAGE OUTPUT`
 on a package before applying deployment overrides. This emits one little-endian
@@ -23,7 +32,8 @@ file contents. Offsets are relative to the end of the records. The writer
 verifies content digests. The monitor's `file_payload::bind_files` checks
 ranges and lengths against the corresponding file index and borrows the
 bytes in place. It assumes trusted boot storage and a matching index.
-Firmware startup does not load this file yet.
+Use the build output for boot because deployment overlays can change
+the index and byte layout.
 
 The default EFI embeds the HTTP binary directly so it can build without
 an importer. Keep raw binaries for probes that depend on
@@ -55,7 +65,7 @@ replace Cmd while keeping Entrypoint. The importer applies layers and
 whiteouts, resolves the command using WorkingDir and PATH, and packages
 regular files, directory names and readable aliases. Hard links share data.
 It never runs the image during import. Allow scratch space for the selected
-image, expanded filesystem, temporary tar and payload.
+image and expanded filesystem.
 
 Pass the result as a Docker build context. The same payload format works
 for primary and peer containers. For a private two-container smoke test,

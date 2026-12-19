@@ -125,7 +125,7 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
         services,
         runtime,
     };
-    let (start, size) = match boot.image() {
+    let (start, size, device) = match boot.image() {
         Ok(bounds) => bounds,
         Err(status) => return status,
     };
@@ -166,6 +166,9 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
     if let Err(status) = boot.prepare() {
         return status;
     }
+    if let Err(status) = boot.load_files(device) {
+        return status;
+    }
     loop {
         let key = match boot.discover() {
             Ok(key) => key,
@@ -192,7 +195,7 @@ struct FirmwareBoot<'a> {
 // SAFETY: Only efi_main constructs this token and exit consumes it before firmware mappings change.
 #[allow(unsafe_code)]
 impl FirmwareBoot<'_> {
-    fn image(&self) -> Result<(u64, u64), Status> {
+    fn image(&self) -> Result<(u64, u64, Handle), Status> {
         let mut ptr = null_mut();
         // SAFETY: use the current image handle and the matching protocol GUID.
         // Success gives a live interface; copy the bounds before leaving boot services.
@@ -205,8 +208,42 @@ impl FirmwareBoot<'_> {
         // SAFETY: firmware returned the interface for this exact protocol GUID.
         let image =
             unsafe { ptr.cast::<LoadedImageProtocol>().as_ref() }.ok_or(Status::UNSUPPORTED)?;
-        Ok((image.image_base as u64, image.image_size))
+        Ok((image.image_base as u64, image.image_size, image.device_handle))
     }
+    fn load_files(&self, device: Handle) -> Result<(), Status> {
+        use guest_memory::workload::{PACKAGE_META, PAYLOAD_BYTES};
+        if PAYLOAD_BYTES == 0 { return Ok(()); }
+        let bytes = self.reserve_slice(PAYLOAD_BYTES, 0u8)?;
+        boot_volume::read_payload(self.services, device, bytes)?;
+        let storage = self.reserve_slice(PACKAGE_META.len(), ("", &[][..]))?;
+        let files = guest_memory::file_payload::bind_files(PACKAGE_META, bytes, storage)
+            .ok_or(Status::LOAD_ERROR)?;
+        guest_memory::install_boot_files(files);
+        Ok(())
+    }
+
+    fn reserve_slice<T: Copy>(&self, count: usize, initial: T) -> Result<&'static mut [T], Status> {
+        use uefi_raw::table::boot::{AllocateType, MemoryType};
+        let layout = core::alloc::Layout::array::<T>(count).map_err(|_| Status::OUT_OF_RESOURCES)?;
+        if layout.size() == 0 || layout.align() > 4096 { return Err(Status::LOAD_ERROR); }
+        let mut address = (1u64 << 39) - 1;
+        let pages = layout.size().div_ceil(4096);
+        // SAFETY: firmware returns an exclusive, page-aligned loader allocation.
+        let status = unsafe { (self.services.allocate_pages)(AllocateType::MAX_ADDRESS, MemoryType::LOADER_DATA, pages, &mut address) };
+        if status != Status::SUCCESS { return Err(status); }
+        let end = address.checked_add(layout.size() as u64).ok_or(Status::OUT_OF_RESOURCES)?;
+        if address == 0 || address % 4096 != 0 || end > 1 << 39 { return Err(Status::UNSUPPORTED); }
+        for i in (address as usize >> 30)..=((end as usize - 1) >> 30) {
+            TABLES.map_gib(i).ok_or(Status::UNSUPPORTED)?;
+        }
+        let ptr = address as *mut core::mem::MaybeUninit<T>;
+        // SAFETY: the allocation covers the checked layout and stays identity mapped.
+        let storage = unsafe { core::slice::from_raw_parts_mut(ptr, count) };
+        storage.fill(core::mem::MaybeUninit::new(initial));
+        // SAFETY: every element was initialized above. Ownership passes to the monitor.
+        Ok(unsafe { storage.assume_init_mut() })
+    }
+
     fn prepare(&mut self) -> Result<(), Status> {
         // SAFETY: disabling the live boot watchdog requires no data buffer.
         let status = unsafe { (self.services.set_watchdog_timer)(0, 0, 0, null()) };

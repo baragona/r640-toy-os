@@ -135,7 +135,7 @@ impl VmxHardware {
             return None;
         }
         const SINGLE_CONTEXT_INVEPT: u64 = (1 << 20) | (1 << 25);
-        if (super::guest_memory::HAS_JIT_RESERVATION || !super::guest_memory::workload::FILES.is_empty()) && ept & SINGLE_CONTEXT_INVEPT != SINGLE_CONTEXT_INVEPT {
+        if (super::guest_memory::HAS_JIT_RESERVATION || !super::guest_memory::workload::PACKAGE_META.is_empty()) && ept & SINGLE_CONTEXT_INVEPT != SINGLE_CONTEXT_INVEPT {
             return None;
         }
         let features = core::arch::x86_64::__cpuid_count(7, 0).edx;

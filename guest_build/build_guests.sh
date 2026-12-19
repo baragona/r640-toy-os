@@ -212,7 +212,7 @@ PYMOUNT
     # The service's packaged path index can exceed the space between code and
     # RPC endpoints. Place its constants in the existing read-only library segment.
     library_limit=0x100000
-    if [ "$role" = service ] && { [ "${LINUX_MODE:-}" = container ] || [ -n "${PEER_IMAGE_FILES:-}" ] || [ "${LINUX_CORE_THREADS:-1}" -gt 1 ]; }; then
+    if [ "$role" = service ]; then
         if [ "$large_stack" = 1 ]; then
             # Reserve a guard below the service entry point.
             library_limit=$((0x100000 - 4096))

@@ -15,19 +15,28 @@ impl SocketPaths for NoSocketPaths {
 
 #[test]
 fn packaged_stat_preserves_the_linux_record_layout() {
-    let files = OpenFiles::new();
+    let mut files = OpenFiles::new();
     let mut record = [0xff; 144];
     assert_eq!(files.readlink(b""), -2);
     for (index, (_, data)) in package::FILES.iter().enumerate() {
         let name = package::FILES[index].0.as_bytes();
         assert_eq!(files.package_open(u64::from(AT_FDCWD), name, 0x80000), Some(Ok(index as u64)));
         // Ruby opens its script with O_RDONLY | O_CLOEXEC | O_NONBLOCK.
-        assert_eq!(files.package_open(u64::from(AT_FDCWD), name, 0xa0000), Some(Ok(index as u64)));
+        let link = package::IMAGE_LINKS.binary_search_by_key(&name, |&(path, _)| path);
+        let nofollow = if link.is_ok() { Err(-40) } else { Ok(index as u64) };
+        assert_eq!(files.package_open(u64::from(AT_FDCWD), name, 0xa0000), Some(nofollow));
         assert_eq!(files.package_open(u64::from(AT_FDCWD), name, 0x80800), Some(Ok(index as u64)));
         assert_eq!(files.package_open(u64::from(AT_FDCWD), name, 0x80802), Some(Err(-13)));
         assert_eq!(files.package_open(u64::from(AT_FDCWD), name, 2), Some(Err(-13)));
         assert_eq!(files.package_open(3, name, 0), None);
-        assert_eq!(files.readlink(name), -22);
+        if let Ok(i) = link {
+            let target = package::IMAGE_LINKS[i].1;
+            let mut out = vec![0; target.len()];
+            assert_eq!(files.link_target(name, &mut out), Some(target.len()));
+            assert_eq!(out, target);
+        } else {
+            assert_eq!(files.readlink(name), -22);
+        }
         assert_eq!(files.package_stat(index as u64, &mut record), 0);
         let mut expected = [0u8; 144];
         expected[..8].copy_from_slice(&2u64.to_le_bytes());
@@ -88,7 +97,9 @@ fn stat_reports_implicit_packaged_directories_at_component_boundaries() {
     let mut stat = [0; 144];
     for name in [parent.to_string(), format!("{parent}/")] {
         assert_eq!(files.stat(u64::from(AT_FDCWD), name.as_bytes(), 0x100, &mut stat), 0);
-        assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()), 0o40555);
+        let link = package::IMAGE_LINKS.iter().any(|&(path, _)| path == name.as_bytes());
+        let mode = if link { 0o120777 } else { 0o40555 };
+        assert_eq!(u32::from_ne_bytes(stat[24..28].try_into().unwrap()), mode);
     }
     let absent = format!("{parent}-absent");
     assert_eq!(files.stat(u64::from(AT_FDCWD), absent.as_bytes(), 0, &mut stat), -2);

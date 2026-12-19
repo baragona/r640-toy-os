@@ -33,26 +33,13 @@ shared objects by pathname, maps their segments, resolves symbols and applies
 relocations inside the guest. Private writable mappings have non-executable
 backing. Executable file mappings are populated from the read-only package.
 
-As with the other diskless demos, the build embeds the selected workload bytes
-in the boot image. The normal build has an empty package and uses no Ubuntu
-loader or libraries.
+Copy `toy.efi` and its matching `toy.bin` to the boot volume. UEFI reads
+`toy.bin` from the volume root before starting the monitor. Keep the pair
+together when switching workloads.
 
 Save the status report and run
 `python3 workloads/ubuntu_binaries/verify_ubuntu_binaries.py grep REPORT`
 (or `sed REPORT`) to check exact stdout, stderr and process exit status.
-
-Executable file mappings are populated from the read-only package.
-
-As with the other diskless demos, the build embeds the selected workload bytes
-in the boot image. The normal build has an empty package and uses no Ubuntu
-loader or libraries.
-
-The grep fixture uses a PCRE2 lookbehind to extract `R640` from the kernel
-guest's sample file. The sed fixture replaces `Python` with `Ubuntu` in that
-file. Save the status report and run `python3 workloads/ubuntu_binaries/verify_ubuntu_binaries.py grep REPORT`
-(or `sed REPORT`) to check exact stdout, stderr and process exit status. For
-the negative control, remove the libpcre2 row from the staged payload's
-`files.list`, rebuild the grep image and run the verifier with `missing-pcre2`.
 
 Executable file mappings have per-page EPT permissions. While a page is
 executable, its ordinary EPT mapping is read-only and its executable alias is

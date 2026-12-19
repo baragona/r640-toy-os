@@ -190,18 +190,30 @@ def console_data(index):
     return f"include_bytes!({literal(str(console[index]))})" if console else "&[]"
 
 
+# Primary OCI content travels on the boot volume. The host tests still
+# consume the same rows directly, including any deployment hosts overlay.
+payload_bytes = 0
+if not image_request and (root / "oci").is_dir():
+    from container_images.file_payload import write_payload
+    payload = output.with_suffix(".bin")
+    write_payload([(name, pathlib.Path(source)) for name, source in rows], payload)
+    payload_bytes = payload.stat().st_size
+embed = 'not(any(target_os = "none", target_os = "uefi"))' if payload_bytes else 'not(target_os = "none")'
+
 output.write_text(
     f"pub const STDIN: &[u8] = {console_data(0)};\n" +
     f"pub const EXPECTED_STDOUT: &[u8] = {console_data(1)};\n" +
     # Only the UEFI monitor and host tests consume file bytes. Bare-metal
     # guests need the index and launch data, even for multi-GiB images.
-    '#[cfg(not(target_os = "none"))]\nmod payload {\n' +
+    f"pub const PAYLOAD_BYTES: usize = {payload_bytes};\n" +
+    f"#[cfg({embed})]\nmod payload {{\n" +
     "".join(
     f"static CONTENT_{i}: &[u8] = include_bytes!({literal(path)});\n" for path, i in blobs.items()) +
     "pub const FILES: &[(&str, &[u8])] = &[\n" + "".join(
     f"    ({literal(name)}, CONTENT_{blobs[path]}),\n"
     for name, path in rows) + "];\n" +
-    '}\n#[cfg(not(target_os = "none"))]\npub use self::payload::FILES;\n' +
+    f"}}\n#[cfg({embed})]\npub use self::payload::FILES;\n" +
+    ('#[cfg(target_os = "uefi")]\npub const FILES: &[(&str, &[u8])] = &[];\n' if payload_bytes else '') +
     "pub const LAUNCH_PACKET: &[u8] = &[" + ",".join(map(str, launch_packet)) + "];\n" +
     "pub const EXECUTABLES: &[&str] = &[" + ",".join(map(literal, programs)) + "];\n" +
     "pub const EXECUTABLE_PATH: &[u8] = &[" + ",".join(map(str, executable_path)) + "];\n" +

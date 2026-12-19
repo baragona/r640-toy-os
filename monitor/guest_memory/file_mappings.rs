@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! File-backed guest virtual mappings for the process's own proc maps file.
-use super::{workload::FILES, GuestRam, LINUX_END, PAGE};
+use super::{workload::PACKAGE_META, GuestRam, LINUX_END, PAGE};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-const PAGES: usize = if FILES.is_empty() { 0 } else { LINUX_END / PAGE };
+const PAGES: usize = if PACKAGE_META.is_empty() { 0 } else { LINUX_END / PAGE };
 pub(super) struct FileMappings([AtomicU64; PAGES]);
 
 impl FileMappings {

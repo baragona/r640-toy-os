@@ -13,3 +13,6 @@ pub(crate) mod pci_configuration;
 pub(crate) mod start_application_processors;
 #[cfg(not(test))]
 pub(crate) mod tsc_ticks;
+
+#[cfg(not(test))]
+pub(crate) mod boot_volume;

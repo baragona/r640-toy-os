@@ -253,7 +253,7 @@ const _: () = if LINUX_END / STACK_TOP > guest_page_tables::LOW_LEAF_BANKS {
     assert!(upper_end <= LINUX_END && (!HIGH_TRAP_STACKS || upper_end <= extra_stacks(LINUX_END).start));
 };
 const _: () = assert!(LEAF_TABLE_END <= SHIM_ENTRY && (!HAS_JIT_RESERVATION || LEAF_TABLE_END <= JIT_PT));
-const FILE_BANKS: usize = if workload::FILES.is_empty() { 0 } else { LINUX_END / STACK_TOP };
+const FILE_BANKS: usize = if workload::PACKAGE_META.is_empty() { 0 } else { LINUX_END / STACK_TOP };
 // Storage grants can span two GiB. The executable aliases for a large
 // process may require a third directory even though its own RAM fits in two.
 const EPT_DIRECTORIES: usize = {
@@ -472,6 +472,14 @@ static BANK_CLAIMED: [AtomicBool; MEMORY_BANKS] = [const { AtomicBool::new(false
 static BANKS: [LinuxPages; MEMORY_BANKS] = [const { LinuxPages::new() }; MEMORY_BANKS];
 
 pub type ImageFiles = &'static [(&'static str, &'static [u8])];
+static BOOT_FILES: super::monitor_lock::MonitorLock<ImageFiles> =
+    super::monitor_lock::MonitorLock::new(&[]);
+
+#[cfg(not(test))]
+pub(crate) fn install_boot_files(files: ImageFiles) {
+    BOOT_FILES.wait(|target| *target = files);
+}
+
 static APPLICATION_FILES: ImageFiles = workload::FILES;
 
 #[derive(Clone, Copy)]
@@ -499,7 +507,7 @@ pub struct GuestRam(
     AtomicUsize, // current process break
     AtomicU64, // EPT generation for this VM, including native images
     AtomicUsize, // maximum heap bytes above the loaded image
-    ImageFiles, // immutable filesystem assigned to this address space
+    Option<ImageFiles>, // None inherits the boot filesystem, Some binds a separate grant
     &'static RpcEndpointTable, // IPC backing granted to this address space
     super::monitor_lock::MonitorLock<Option<StorageGrant>>, // private service filesystem grant
     super::monitor_lock::MonitorLock<SparsePages>,
@@ -512,7 +520,11 @@ pub fn socket_endpoint(endpoint_index: usize) -> Option<super::guest_memory_layo
     APPLICATION_ENDPOINTS.socket_endpoint(endpoint_index)
 }
 impl GuestRam {
-    pub const fn new() -> Self { Self::with_image_files(APPLICATION_FILES) }
+    pub const fn new() -> Self {
+        let mut ram = Self::with_image_files(APPLICATION_FILES);
+        ram.8 = None;
+        ram
+    }
     pub const fn with_image_files(files: ImageFiles) -> Self {
         Self::with_rpc_endpoints(files, &APPLICATION_ENDPOINTS)
     }
@@ -526,7 +538,7 @@ impl GuestRam {
             AtomicUsize::new(0),
             AtomicU64::new(0),
             AtomicUsize::new(LINUX_END),
-            files,
+            Some(files),
             rpc_endpoints,
             super::monitor_lock::MonitorLock::new(None),
             super::monitor_lock::MonitorLock::new(SparsePages::EMPTY),
@@ -596,7 +608,12 @@ impl GuestRam {
         self.10.wait(|storage| storage.filter(|grant| grant.data.len() == mem))
     }
     pub fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.9 }
-    pub fn image_files(&self) -> ImageFiles { self.8 }
+    pub fn image_files(&self) -> ImageFiles {
+        self.8.unwrap_or_else(|| {
+            if cfg!(test) || workload::PAYLOAD_BYTES == 0 { APPLICATION_FILES }
+            else { BOOT_FILES.wait(|files| *files) }
+        })
+    }
     pub fn same_container_resources(&self, other: &Self) -> bool {
         core::ptr::eq(self.rpc_endpoints(), other.rpc_endpoints()) && core::ptr::eq(self.image_files(), other.image_files())
     }
