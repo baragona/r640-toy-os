@@ -450,7 +450,6 @@ fn launch_services(linux_mask: u32) -> (Option<ManagedProcess>, Option<ManagedPr
             grant_reply((layout.endpoint_index + vcpu_index) as u32, process, 0);
         }
         issue(calls::RESUME + service, 0);
-        issue(calls::RESUME + process, 0);
     }
     (upstream_container, companion_container)
 }
@@ -549,6 +548,11 @@ impl ResourceManager {
         }
         start_application(&counts, main_bank);
         start_fork_pool(linux_mask);
+        // An entrypoint can fork on its first timeslice. Bind every child VM
+        // and its reply endpoint before any additional process can run.
+        for (_, process) in [upstream_container, companion_container].into_iter().flatten() {
+            issue(calls::RESUME + process, 0);
+        }
         issue(calls::RESUME + 4, 0);
         // Start the peer only after the primary has installed its wait.
         if LAUNCH.container_start_together || LAUNCH.container_wait_for_peer {
