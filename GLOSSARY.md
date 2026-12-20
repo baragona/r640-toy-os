@@ -11,7 +11,8 @@ IA32_KERNEL_GS_BASE retain their vendor spelling in documentation.
 
 The fourth column gives the name a term takes when the code is renamed. Rename
 one term per commit, then move the new name into the first column and retire
-the old one.
+the old one. The check rejects a planned name that is already in use alongside
+the current term.
 
 | Term | Meaning | Retired identifiers | Planned name |
 | --- | --- | --- | --- |

@@ -75,7 +75,7 @@ pub(super) struct SignalDelivery {
     pub(super) restorer: u64,
     pub(super) mask: u64,
 }
-// Keep the disposition layout shared with the guest_kernel. Snapshot the record
+// Keep the disposition layout shared with the guest kernel. Snapshot the record
 // under the thread-group lock before checking either instruction pointer.
 pub(super) struct SignalDisposition {
     pub(super) signal: SignalDelivery,

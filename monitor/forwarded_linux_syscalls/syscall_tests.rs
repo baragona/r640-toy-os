@@ -1168,7 +1168,7 @@ fn check_poll_masks(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
         assert_eq!(regs[0] as i64, -errno);
         assert!(process.pending.is_none());
     }
-    // A different mask is snapshotted, never installed in the guest_kernel.
+    // A different mask is snapshotted, never installed in the guest kernel.
     for interrupted in [false, true] {
         let mut regs = [0; 15];
         regs[0] = PPOLL;

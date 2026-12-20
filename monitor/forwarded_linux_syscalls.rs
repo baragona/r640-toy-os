@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // Slow path for Linux syscalls the guest kernel forwards to the monitor (mmap, futex deadlines, socket rights, stat, cpuid, ...).
-// Encodes requests to the network and file service; the goal is to shrink this file as work moves into guest_kernels and services.
+// Encodes requests to the network and file service; the goal is to shrink this file as work moves into guest kernels and services.
 const MAP_FIXED: u64 = 0x10;
 // Linux ignores this historical loader flag on both private file and anonymous maps.
 pub(super) use super::workload_package::MAP_DENYWRITE;

@@ -7,7 +7,7 @@
 pub const PROCESS_ROOT: usize = PAGE;
 
 pub const FIRST_USER_TABLE: usize = 0x6000;
-// The first 256 leaf tables fit below the guest_kernel. A larger bank puts
+// The first 256 leaf tables fit below the guest kernel. A larger bank puts
 // the remaining tables above the workload heap, below the trap stacks.
 pub const LOW_LEAF_BANKS: usize = 256;
 // Allow one page for the second directory and two pages per trap

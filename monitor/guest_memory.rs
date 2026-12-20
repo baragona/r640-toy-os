@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // Guest memory model: per-VM RAM, EPT construction, guest page tables, RPC endpoint table and shared regions, and checked copies in and out of guest memory.
-// Note: the monitor still owns process page tables here; see the README for the plan to move them into the guest_kernel.
+// Note: the monitor still owns process page tables here; see the README for the plan to move them into the guest kernel.
 // Each guest owns its RAM. StreamEndpoints and explicitly inherited shared mappings may alias.
 use crate::guest_memory_layout::LAUNCH;
 #[cfg(test)]

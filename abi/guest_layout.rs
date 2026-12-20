@@ -481,7 +481,7 @@ pub enum DomainKind {
     Process(LaunchGrants),
 }
 
-/// The monitor and manager resolve domain_kinds and RPC ownership from one schedule.
+/// The monitor and manager resolve domain kinds and RPC ownership from one schedule.
 #[derive(Clone, Copy)]
 pub enum BaseVm {
     Service(usize),

@@ -77,7 +77,33 @@ class WorkspaceLayers(unittest.TestCase):
         self.assertEqual(len(terms), len(set(terms)), "duplicate glossary term")
         rules = {word for row in rows for word in row[3].split()}
         self.assertTrue({"mailbox", "lane", "=kernel", "shim", "slot*", "worker*"} <= rules)
-        return set(terms), rules
+        planned = {row[1].strip(): row[4].strip() for row in rows if row[4].strip()}
+        return set(terms), rules, planned
+
+    def mixed_names(self, used, planned):
+        conflicts = {}
+        for old, new in planned.items():
+            target = "_".join(part.lower() for part in self.parts(new))
+            if old in used and target in used and old != target:
+                conflicts[old] = new
+        return conflicts
+
+    def test_planned_renames_cannot_coexist(self):
+        planned = {"old_name": "NewName", "old_field": "new_field"}
+        self.assertEqual(self.mixed_names({"old_name", "new_field"}, planned), {})
+        names = {"old_name", "new_name", "old_field", "new_field"}
+        self.assertEqual(self.mixed_names(names, planned), planned)
+
+    def test_ring_fields_are_scoped_to_ring_types(self):
+        _, rules, _ = self.vocabulary()
+        source = """
+            struct RingReader<'a> { pub cursor: &'a AtomicU32, pub head: &'a AtomicU32 }
+            struct FileList { head: usize, cursor: usize }
+            mod guest_kernel;
+            mod kernel;
+        """
+        self.assertEqual(self.naming_errors(source, rules),
+                         {"RingReader.cursor", "RingReader.head", "kernel"})
 
     @staticmethod
     def parts(name):
@@ -156,7 +182,8 @@ class WorkspaceLayers(unittest.TestCase):
             self.fail(f"workload reference {term} in {relative}:{locations}")
 
     def test_project_vocabulary(self):
-        terms, rules = self.vocabulary()
+        terms, rules, planned = self.vocabulary()
+        width = max(len(self.parts(term)) for term in [*terms, *planned.values()])
         used = set()
         declarations = defaultdict(list)
         for path in self.root.rglob("*"):
@@ -190,7 +217,7 @@ class WorkspaceLayers(unittest.TestCase):
                 for name in names:
                     words = [part.lower() for part in self.parts(name)]
                     for start in range(len(words)):
-                        for end in range(start + 1, min(start + 3, len(words)) + 1):
+                        for end in range(start + 1, min(start + width, len(words)) + 1):
                             used.add("_".join(words[start:end]))
         # Associated types, VMX test doubles and host/guest aliases share one contract.
         shared = {
@@ -202,6 +229,7 @@ class WorkspaceLayers(unittest.TestCase):
         for name, paths in declarations.items():
             if len(paths) > 1:
                 self.assertEqual(sorted(paths), shared.get(name), name)
+        self.assertEqual(self.mixed_names(used, planned), {}, "unfinished glossary rename")
         self.assertEqual(terms - used, set(), "unused glossary terms")
 
     def test_launch_inputs_have_one_owner(self):

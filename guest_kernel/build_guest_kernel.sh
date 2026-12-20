@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Builds guest_kernel.bin (flat 20 KiB in-guest guest kernel) and guest_kernel.bin.vdso (4 KiB vDSO)
+# Builds guest_kernel.bin (flat 20 KiB guest kernel) and guest_kernel.bin.vdso (4 KiB vDSO)
 # into the output directory given as $1, using rustc and rust-lld.
 set -eu
 out=$1

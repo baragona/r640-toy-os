@@ -42,7 +42,7 @@ pub const PROCESS_MEMORY_MIB: usize = match LAUNCH.process_memory_mib {
     }
 };
 pub const LARGE_PROCESS: bool = PROCESS_MEMORY_MIB > 128;
-// At most 256 leaf tables live below the guest_kernel. Larger banks split the tables.
+// At most 256 leaf tables live below the guest kernel. Larger banks split the tables.
 pub const GUEST_KERNEL_ENTRY: usize = match PROCESS_MEMORY_MIB {
     128 => 0x80000,
     384 => 0xc8000,
@@ -290,7 +290,7 @@ pub fn signal_mask(how: u64, input: u64, output: u64, size: u64, thread: &mut Th
     0
 }
 
-// x86-64 Linux syscall numbers handled inside the guest guest_kernel.
+// x86-64 Linux syscall numbers handled inside the guest kernel.
 pub const RT_SIGACTION: u64 = 13;
 pub const RT_SIGPROCMASK: u64 = 14;
 pub(super) const GETPID: u64 = 39;
