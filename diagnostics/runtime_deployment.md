@@ -15,6 +15,13 @@ builds workload data into the boot configuration.
 3. Run two deployments with identical internal names and ports. Check that
    writes and lookups stay local. Stop one with a pending request and a
    parked vCPU. The survivor must continue serving its own data.
+   Launch at least three containers from one digest using ordinary run
+   requests. Share the immutable image bytes. Give each launch a separate
+   writable layer, network grant and storage budget. Write different data to
+   the same path in each, including a copy of an image file. Fill one
+   container's quota and confirm the others can still write. Recreate it
+   and check that the original image file is intact and temporary files
+   are gone. Repeat with a shared network and verify the same isolation.
 4. Reuse the released capacity for the other image. Repeat beyond the
    number of simultaneously available VM identities. Check that old handles
    fail, stale notifications cannot wake a new occupant, and a new occupant
@@ -34,6 +41,10 @@ hardware and QEMU launchers, demos, benchmarks, test fixtures and docs.
 - Replace per-program launch generators and compiled deployment settings
   with one request decoder. Remove build arguments for workload selection,
   budgets, network identity, topology and launch order.
+- Delete PRIVATE_PAIR_COPY and PAIR_COPY across packaging, resource
+  management, RPC mappings and networking. Repeated launches of a digest
+  must require no replica-specific code. Remove build-time tmpfs sizing and
+  the dependency of writable storage isolation on WORKLOAD_NETWORK.
 - Remove compile-time deployment fallback branches and their tests. Carry
   their behavior checks forward against the runtime interface. A missing
   request leaves an idle base system.

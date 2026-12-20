@@ -222,13 +222,16 @@ repeat within a boot. Scheduling and memory grants still use eight-bit
 handles, and the boot image still limits the number of provisioned VMs.
 
 In this profile the manager uses ATTACH_SERVICE_VM with a container handle
-and an unstarted kernel namespace. The monitor checks that both use the same
+and an unstarted service namespace. The monitor checks that both use the same
 endpoint bank. STOP_CONTAINER requests retirement of every vCPU owned by that
 container and returns the number still live. A stopping container rejects
 new attachments and execs. Once stop returns zero the token expires and none of
 those vCPUs can run again. The monitor returns cleared VMCS slots and scrubbed
-high-memory banks to their pools. Queue IDs, low-memory storage and IPC
-endpoints remain dedicated to the retired namespace until reboot.
+high-memory banks to their pools. A private group can reuse its VM and
+queue IDs with a fresh token after its endpoint mappings are withdrawn
+and its RPC pages cleared. A shared stream becomes available again only
+after both peers withdraw and the monitor scrubs its pages. Groups with
+outstanding shared bindings keep their identities reserved.
 An outstanding manager exec must finish before stopping its container.
 
 The socket ABI was exercised under QEMU with two simultaneous deployment
