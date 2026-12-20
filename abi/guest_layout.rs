@@ -120,6 +120,7 @@ const fn mounted(size: Option<&str>) -> bool {
     matches!(size, Some(value) if !value.is_empty())
 }
 pub const LARGE_SERVICE_STACK: bool = FORK_VM_COUNT != 0
+    || RUNTIME_TMPFS_PAGES != 0
     || EVENT_STORAGE_BYTES > 256 * 1024
     || mounted(LAUNCH.workload_tmpfs_path)
     || mounted(LAUNCH.peer_tmpfs_path)
@@ -181,7 +182,13 @@ pub const SERVICE_STACK_BYTES: usize = if !LARGE_SERVICE_STACK { 0 }
 // A private directory workspace precedes the optional high stack. Neither
 // region belongs to the tmpfs grant shared with application VMs.
 pub const SERVICE_DIRECTORY_BYTES: usize = 4 * crate::resource_manager_calls::IMPORT_BYTES;
-pub const SERVICE_PRIVATE_BYTES: usize = SERVICE_DIRECTORY_BYTES + SERVICE_STACK_BYTES;
+// Runtime pairs lease a private file pool alongside the directory. Charge
+// only payload pages to the launch, keeping allocator links private.
+pub const RUNTIME_TMPFS_PAGES: usize = if PRIVATE_ETHERNET && !LAUNCH.container {
+    SERVICE_DIRECTORY_BYTES / 4096
+} else { 0 };
+const RUNTIME_TMPFS_BYTES: usize = RUNTIME_TMPFS_PAGES * (4096 + 8 * 2 * size_of::<usize>());
+pub const SERVICE_PRIVATE_BYTES: usize = SERVICE_DIRECTORY_BYTES + RUNTIME_TMPFS_BYTES.next_multiple_of(4096) + SERVICE_STACK_BYTES;
 pub const SERVICE_STORAGE_BASE: usize = 4 << 20;
 pub const TMPFS_BYTES_PER_MIB: usize = 256 * (4096 + 2 * size_of::<usize>());
 pub const MAX_TMPFS_MIB: usize =

@@ -192,8 +192,10 @@ buffer. The monitor retains the checked directory and payload until private
 service retirement. The service receives the directory in a private workspace
 outside the tmpfs grant. It assigns regular file IDs in the same order used
 for monitor reads and mappings. End-to-end shared library loading still
-needs a dynamic workload. The service still uses compiled storage capacity and gateway settings. The requested writable page
-limit is not enforced. Cloning remains open.
+needs a dynamic workload. The gateway and pool capacity remain build settings.
+The monitor rejects requests exceeding the private file pool. Each service
+limits tmpfs data to the accepted writable page budget. Metadata and
+allocator links are separate. Cloning remains open.
 
 ## Stop and reuse
 
@@ -274,3 +276,18 @@ was free. After replacement at the same address, the stale stop failed
 and the surviving server still returned its own file. Two further
 simultaneous launches omitted `network` and published no Ethernet pages.
 All five accepted launches were reclaimed on that boot.
+
+## Writable file budgets
+
+On December 20, QEMU booted base SHA-256
+`8f58a0233f27f2ea399b17f01fd7058fb1fca1b4963313009fde3467c01acbf7`.
+Two concurrent HTTP probes opened the same path `/tmp/data` with create
+and truncate. Each returned its expected HTTP body only after filling its
+own allowance in 512-byte writes and getting ENOSPC on the next byte.
+One requested a single 4 KiB page and the other requested two. Replacement
+and survivor checks passed. The same boot rejected 129 pages, reclaimed
+that reservation, then accepted and reclaimed 128 pages.
+
+The private base reserves 512 KiB per service for file contents. Lower
+budgets limit allocations within that pool. They do not reduce the RAM
+reservation. Larger database workloads still need a scalable backing pool.

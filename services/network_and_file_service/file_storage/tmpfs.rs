@@ -8,12 +8,14 @@
 // changing the byte quota or reserving database-sized tables on the stack.
 use crate::shared_memory_mappings::guest_memory_layout::{LAUNCH, tmpfs_directory_count};
 pub(crate) const MOUNTED_FILES: usize = crate::shared_memory_mappings::guest_memory_layout::tmpfs_file_count(LAUNCH.container_tmpfs_files);
+use toy_abi::guest_layout::RUNTIME_TMPFS_PAGES;
 const IMAGE_TEMP_FILES: usize = if LAUNCH.container_tmpfs_path.is_some() {
     if crate::shared_memory_mappings::guest_memory_layout::LARGE_SERVICE_STACK { 2 * MOUNTED_FILES } else { MOUNTED_FILES }
 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 {
     // Writable metadata capacity for concurrent startup handshakes.
     144
 } else if crate::shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_fork_group() || crate::shared_memory_mappings::guest_memory_layout::LAUNCH.container { 24 }
+else if RUNTIME_TMPFS_PAGES != 0 { RUNTIME_TMPFS_PAGES }
 else if LAUNCH.container_runtime_dir.is_some() { 24 }
 else { 0 };
 // File-operation tests need temporary files even for a read-only guest.
@@ -44,5 +46,5 @@ pub(crate) const TEMP_BLOCKS: usize = match usize::from_str_radix(LAUNCH.contain
     Err(_) => panic!("invalid tmpfs quota"),
 };
 #[cfg(not(large_tmpfs))]
-pub(crate) const TEMP_BLOCKS: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 192 } else if IMAGE_TEMP_FILES == 0 { 0 } else { 64 };
-pub(crate) const BACKING_BLOCKS: usize = if cfg!(test) && TEMP_BLOCKS == 0 { 64 } else { TEMP_BLOCKS };
+pub(crate) const TEMP_BLOCKS: usize = if RUNTIME_TMPFS_PAGES != 0 { 0 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 192 } else if IMAGE_TEMP_FILES == 0 { 0 } else { 64 };
+pub(crate) const BACKING_BLOCKS: usize = if RUNTIME_TMPFS_PAGES != 0 && !cfg!(large_tmpfs) { RUNTIME_TMPFS_PAGES * 8 } else if cfg!(test) && TEMP_BLOCKS == 0 { 64 } else { TEMP_BLOCKS };

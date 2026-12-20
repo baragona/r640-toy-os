@@ -76,6 +76,14 @@ impl<const N: usize> TmpfsBlocks<N> {
         Self { data, modification_ns: 0, pending: [const { 0..0 }; PENDING],
             released: NONE, unused: reserved, available: N - reserved }
     }
+    // Apply once before the first allocation. Runtime pools are private
+    // and have no separately mapped file pages.
+    pub(crate) fn limit_pages(&mut self, pages: u64) -> Option<()> {
+        let blocks = usize::try_from(pages).ok()?.checked_mul(4096 / BLOCK)?;
+        if Self::RESERVED != 0 || self.unused != 0 || blocks > self.available { return None; }
+        self.available = blocks;
+        Some(())
+    }
     const RESERVED: usize = if BLOCK == 4096 && N > FILE_PAGES { FILE_PAGES } else { 0 };
     pub fn sample_clock(&mut self, wall_ms: u64) {
         if let Some(ns) = wall_ms.checked_mul(1_000_000) {
@@ -577,4 +585,24 @@ fn pending_replies_preserve_first_fit_across_fragmented_mappings() {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_budget_is_shared_by_files_and_recovered_on_truncate() {
+    const PER_PAGE: usize = 4096 / BLOCK;
+    let mut pool = TmpfsBlocks::<{ 2 * PER_PAGE }>::new(Box::new(TmpfsStorage::empty()));
+    assert!(pool.limit_pages(u64::MAX).is_none());
+    assert!(pool.limit_pages(3).is_none());
+    pool.limit_pages(1).unwrap();
+    let mut a = TemporaryFile::empty();
+    let mut b = TemporaryFile::empty();
+    a.write(&mut pool, 0, &[1; 4096]).unwrap();
+    assert_eq!(b.write(&mut pool, 0, &[2]), Err(-28));
+    a.resize(&mut pool, 0).unwrap();
+    b.write(&mut pool, 0, &[2; 4096]).unwrap();
+    assert_eq!(a.write(&mut pool, 0, &[3]), Err(-28));
+    let mut empty = TmpfsBlocks::<1>::new(Box::new(TmpfsStorage::empty()));
+    empty.limit_pages(0).unwrap();
+    assert_eq!(a.write(&mut empty, 0, &[4]), Err(-28));
 }

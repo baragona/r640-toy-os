@@ -12,9 +12,24 @@ pub(crate) static TEMPORARY_BLOCKS: crate::file_storage::tmpfs_file_storage::Tmp
     crate::file_storage::tmpfs_file_storage::TmpfsStorage::empty();
 
 #[cfg(all(role = "service", not(test)))]
-pub(crate) fn temporary_blocks() -> &'static crate::file_storage::tmpfs_file_storage::TmpfsStorage<{ crate::file_storage::TEMP_BLOCKS }> {
+pub(crate) fn temporary_blocks() -> &'static crate::file_storage::tmpfs_file_storage::TmpfsStorage<{ crate::file_storage::tmpfs::BACKING_BLOCKS }> {
     #[cfg(not(large_tmpfs))]
-    { &TEMPORARY_BLOCKS }
+    {
+        use toy_abi::guest_layout::{RUNTIME_TMPFS_PAGES, SERVICE_DIRECTORY_BYTES};
+        use crate::file_storage::{tmpfs::BACKING_BLOCKS, tmpfs_file_storage::TmpfsStorage};
+
+        const _: () = assert!(RUNTIME_TMPFS_PAGES == 0 ||
+            size_of::<TmpfsStorage<BACKING_BLOCKS>>() == RUNTIME_TMPFS_PAGES * (4096 + 128));
+        let base = if RUNTIME_TMPFS_PAGES != 0 {
+            core::ptr::addr_of!(service_directory).cast::<u8>().wrapping_add(SERVICE_DIRECTORY_BYTES)
+        } else {
+            core::ptr::addr_of!(TEMPORARY_BLOCKS).cast()
+        };
+        // SAFETY: the runtime pool follows the directory in page-aligned
+        // private storage. Otherwise BACKING_BLOCKS equals TEMP_BLOCKS.
+        // Both ranges are zeroed before entry and contain only atomics.
+        unsafe { &*base.cast::<TmpfsStorage<BACKING_BLOCKS>>() }
+    }
     #[cfg(large_tmpfs)]
     {
         unsafe extern "C" {
@@ -24,6 +39,11 @@ pub(crate) fn temporary_blocks() -> &'static crate::file_storage::tmpfs_file_sto
         // for this service. Block contains only zero-valid atomics.
         unsafe { &container_storage }
     }
+}
+
+#[cfg(not(test))]
+unsafe extern "C" {
+    static mut service_directory: [u8; toy_abi::guest_layout::SERVICE_PRIVATE_BYTES];
 }
 
 // Service-private scratch has the same lifetime as this guest. The monitor
@@ -42,6 +62,7 @@ mod runtime_directory {
     struct DirectoryWorkspace {
         length: usize,
         payload_bytes: u64,
+        writable_pages: u64,
         ipv4: [u8; 4],
         directory: [u8; IMPORT_BYTES],
         paths: [u8; IMPORT_BYTES + 2 * ENTRIES],
@@ -60,13 +81,10 @@ mod runtime_directory {
         unsafe { items.assume_init_mut() }
     }
 
-    pub(crate) fn take_directory() -> Option<ImageDirectory> {
+    pub(crate) fn take_directory() -> Option<(ImageDirectory, u64)> {
         static TAKEN: AtomicBool = AtomicBool::new(false);
-        unsafe extern "C" {
-            static mut service_directory: DirectoryWorkspace;
-        }
         assert!(!TAKEN.swap(true, Ordering::Relaxed));
-        let location = core::ptr::addr_of_mut!(service_directory);
+        let location = core::ptr::addr_of_mut!(super::service_directory).cast::<DirectoryWorkspace>();
         // SAFETY: the linker reserves this aligned workspace at the beginning
         // of private service storage, below the stack. Only integers and bytes
         // need initialization at entry. TAKEN makes this borrow unique.
@@ -84,7 +102,7 @@ mod runtime_directory {
             directories: initialize(&mut workspace.directories, (0, "")),
             executables: initialize(&mut workspace.executables, ""),
         };
-        Some(storage.mount(&directory, b"/").expect("invalid image metadata"))
+        Some((storage.mount(&directory, b"/").expect("invalid image metadata"), workspace.writable_pages))
     }
 }
 

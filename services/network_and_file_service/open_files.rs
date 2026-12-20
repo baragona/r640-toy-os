@@ -325,7 +325,11 @@ impl OpenFiles {
     pub fn with_packages(packages: crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool<'static>) -> Self {
         #[cfg(not(test))]
         let mut files = match crate::file_storage_mappings::take_directory() {
-            Some(image) => Self::for_image(image, WritableStorage::new()),
+            Some((image, pages)) => {
+                let mut files = Self::for_image(image, WritableStorage::new());
+                files.blocks.limit_pages(pages).expect("invalid runtime storage grant");
+                files
+            }
             None => Self::new(),
         };
         #[cfg(test)]
