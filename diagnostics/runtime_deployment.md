@@ -154,7 +154,7 @@ mkdir layout
 tar -xf http.tar -C layout
 ```
 
-Boot only `base/toy.efi` as described above. Wait for `toy control` and
+Boot only `base/toy.efi` as described above. Wait for `toy control-v2` and
 check that there are no `toy created` records. Put the selected amd64
 manifest digest from the layout in `request.json` in place of the placeholder.
 
@@ -167,7 +167,7 @@ python3 diagnostics/qemu_control.py ram serial.log request.json layout
 python3 diagnostics/qemu_http.py ram serial.log 10.0.2.15 8080
 ```
 
-Require `started` and then HTTP 200 with `Hello from the static Linux HTTP server.`
+Require `started TOKEN` and then HTTP 200 with `Hello from the static Linux HTTP server.`
 The HTTP client owns the unused Ethernet peer on this isolated boot. Never
 run it on a paired link. It checks the IPv4 and TCP checksums and validates
 overlapping retransmissions before assembling the response.
@@ -185,4 +185,35 @@ directory and enough memory for the configured address space. It loads the
 ELF and arguments. The image filesystem is not mounted yet, so dynamic
 interpreters and image file access remain pending. The service still uses
 its compiled storage and network settings. The requested writable page
-limit is not enforced. Runtime stop, replacement and cloning remain open.
+limit is not enforced. Concurrent launches and cloning remain open.
+
+## Stop and reuse
+
+The v2 ring header is 20 bytes. Byte 3 records the accepted wake generation
+so a long-running stop can park until a vCPU retires. The manager publishes
+the returned u32 token at offset 16 before completing the request. A token
+identifies one launch on the current boot. Keep the RAM file and serial log
+paired with that boot.
+
+After the HTTP client exits, use the decimal token from `started TOKEN` with
+`python3 diagnostics/qemu_control.py ram serial.log --stop TOKEN`.
+The client sends a length-prefixed `{"stop":TOKEN}` without image bytes.
+Only `stopped` confirms reclamation. A later stop with that token returns
+`unknown container`. A replacement receives a fresh token.
+
+On a fresh private base boot, exercise the same lifecycle repeatedly with
+the original HTTP layout and request above. The final argument includes
+the newline in the expected response body.
+
+```bash
+python3 diagnostics/qemu_restart.py ram serial.log request.json layout \
+  10.0.2.15 8080 $'Hello from the static Linux HTTP server.\n' --count 300
+```
+
+R640 QEMU/KVM result for base SHA-256
+`4f9b019202ac4dd8658a54352ff079cc2847766535b1351f9e06c1001b20806f`
+was 300 distinct starts, 300 successful HTTP exchanges and 300 matching
+reclamation records in one boot. All 300 duplicate stops and 299 stops
+using the previous token after replacement were rejected. This exercises
+sequential reuse of one namespace. Simultaneous deployments and isolation
+of overlapping service names still need separate evidence.

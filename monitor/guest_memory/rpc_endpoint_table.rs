@@ -163,6 +163,25 @@ impl RpcEndpointTable {
         Some(())
     }
 
+    pub(crate) fn maps_pair(&self, pair: &EthernetPair) -> bool {
+        (0..3).filter_map(|i| self.grant(i)).any(|(other, _)| core::ptr::eq(pair, other))
+    }
+
+    // Called under the manager lock after withdrawing this service's EPT.
+    // A peer that never started has no vCPU to announce its departure.
+    pub(crate) fn release_unmapped_peers(&self, mapped: impl Fn(&EthernetPair) -> bool) -> Option<()> {
+        for (pair, end) in (0..3).filter_map(|i| self.grant(i)) {
+            if pair.1.pair_live() || mapped(pair) { continue; }
+            let peer = match end {
+                EthernetEnd::First => EthernetEnd::Second,
+                EthernetEnd::Second => EthernetEnd::First,
+            };
+            pair.1.depart(peer as u32);
+            pair.withdraw(peer)?;
+        }
+        Some(())
+    }
+
     pub fn close_ethernet(&self) {
         for grant_index in 0..3 {
             if let Some((pair, end)) = self.grant(grant_index) {
@@ -381,5 +400,25 @@ fn stream_pages_are_reusable_only_after_both_services_are_fenced() {
         assert_eq!(current.write(b"x"), Err(StreamError::BrokenPipe));
         let fresh = StreamData::granted(&LINK.2[1].data[0], &LINK.2[0].data[0], &LINK.1);
         assert_eq!(fresh.read(&mut [0; 3], false, false), Err(StreamError::WouldBlock));
+    }
+}
+
+#[test]
+fn unpaired_service_reclaims_both_pages_only_without_a_peer_mapping() {
+    static LINK: EthernetPair = EthernetPair::new();
+    static A: RpcEndpointTable = RpcEndpointTable::with_ethernet(&LINK, EthernetEnd::First);
+    static B: RpcEndpointTable = RpcEndpointTable::with_ethernet(&LINK, EthernetEnd::Second);
+    for service in [&A, &B] {
+        LINK.0[0].canary.store(22, Relaxed);
+        LINK.0[1].canary.store(23, Relaxed);
+        service.close_ethernet();
+        service.withdraw_ethernet().unwrap();
+        service.release_unmapped_peers(|pair| B.maps_pair(pair)).unwrap();
+        assert!(!service.can_attach_service());
+        assert_eq!(LINK.0[0].canary.load(Relaxed), 22);
+        assert_eq!(LINK.0[1].canary.load(Relaxed), 23);
+        service.release_unmapped_peers(|_| false).unwrap();
+        assert!(service.can_attach_service());
+        assert!(LINK.0.iter().all(|page| page.canary.load(Relaxed) == 0));
     }
 }

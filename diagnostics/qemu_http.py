@@ -24,6 +24,8 @@ class EthernetPeer:
 
     def __init__(self, memory, log):
         self.memory = memory
+        # Read only the current launch. Reject missing or ambiguous page records.
+        log = log.rsplit(b"toy staged ", 1)[-1]
         self.rx, owner = record(log, b"rx")
         self.tx, other = record(log, b"tx")
         self.published, self.ack = record(log, b"counters")
@@ -57,9 +59,11 @@ class EthernetPeer:
         self.write(self.length, len(frame))
         self.write(self.published, (position + 1) & 0xffffffff)
 
-    def receive(self):
+    def receive(self, until=None):
         cursor = self.read(self.rx + self.ack)
         while cursor == (position := self.read(self.tx + self.published)):
+            if until is not None and time.monotonic() >= until:
+                return None
             self.wait()
         size = self.read(self.tx + self.length)
         if not 14 <= size <= 2048 or position != (cursor + 1) & 0xffffffff:
@@ -94,10 +98,21 @@ def request(peer, target, port):
         peer.send(remote + mac + b"\x08\0" + ip + tcp)
         seq += len(body) + bool(flags & 3)
 
+    # VM start can precede listen(). Retransmit only the SYN, with the
+    # original sequence number, within the same exchange deadline.
+    initial = seq
     send(2)
+    interval = 0.1
+    syn_deadline = time.monotonic() + interval
     response = bytearray()
     while True:
-        frame = peer.receive()
+        frame = peer.receive(syn_deadline)
+        if frame is None:
+            seq = initial
+            send(2)
+            interval *= 2
+            syn_deadline = time.monotonic() + interval
+            continue
         if frame[:14] != mac + remote + b"\x08\0" or frame[26:34] != target + client:
             raise ValueError("unexpected Ethernet peer")
         ip = frame[14:34]
@@ -110,6 +125,9 @@ def request(peer, target, port):
         if flags & 2:
             if not flags & 16 or end != seq:
                 raise ValueError("invalid SYN-ACK")
+            if syn_deadline is None:
+                raise ValueError("unexpected SYN after handshake")
+            syn_deadline = None
             ack = (start + 1) & 0xffffffff
             send(16)
             send(24, b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")

@@ -61,14 +61,14 @@ fn register_control(addr: usize) -> Option<()> {
     CONTROL.compare_exchange(0, addr, Ordering::Release, Ordering::Relaxed).ok()?;
     // Serial output is visible only to the host. No physical address is
     // returned to the guest or published in the container's memory.
-    serial_progress_log::record(b"control", bytes.as_ptr() as usize, CONTROL_BYTES as u32);
+    serial_progress_log::record(b"control-v2", bytes.as_ptr() as usize, CONTROL_BYTES as u32);
     Some(())
 }
 
 pub(super) fn control_pending() -> bool {
     let addr = CONTROL.load(Ordering::Acquire);
-    addr != 0 && MANAGER_RAM.low_bytes(addr, 2).is_some_and(|bytes|
-        bytes[0].load(Ordering::Acquire) != bytes[1].load(Ordering::Acquire))
+    addr != 0 && MANAGER_RAM.low_bytes(addr, 4).is_some_and(|bytes|
+        bytes[0].load(Ordering::Acquire) != bytes[3].load(Ordering::Acquire))
 }
 
 impl ResourceManagerState {
@@ -333,7 +333,17 @@ impl ResourceManagerState {
             if !shared {
                 endpoints.reset_retired();
                 thread_group::release_deferred_helpers(endpoints);
-                if self.created[QUEUE_BASES[vm]] { endpoints.withdraw_ethernet()?; }
+                if self.created[QUEUE_BASES[vm]] {
+                    endpoints.withdraw_ethernet()?;
+                    endpoints.release_unmapped_peers(|pair| {
+                        RAM.iter().enumerate().any(|(other, guest)| {
+                            DOMAIN_KINDS[other] == DomainKind::Service
+                                && self.created[QUEUE_BASES[other]]
+                                && !same_container(other, owner)
+                                && guest.rpc_endpoints().maps_pair(pair)
+                        })
+                    })?;
+                }
                 reusable = guest_memory_layout::PRIVATE_ETHERNET;
 
             }

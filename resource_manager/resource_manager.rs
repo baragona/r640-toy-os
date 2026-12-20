@@ -126,14 +126,24 @@ struct ResourceManager {
 static CONTROL: ::resource_manager::control_port::ControlPort = ::resource_manager::control_port::ControlPort::EMPTY;
 
 pub fn run(buffer: &mut [u8]) -> ! {
-    use ::resource_manager::control_port::ControlResult;
+    use ::resource_manager::control_port::{ControlRequest, ControlResult};
     let boot = __cpuid_count(calls::REGISTER_CONTROL, core::ptr::addr_of!(CONTROL) as usize as u32);
     assert_eq!(boot.eax, 0);
     let mut manager = (boot.ebx != 0).then(ResourceManager::launch);
     let mut running = None;
     loop {
         issue(calls::WAIT + calls::WAIT_HANDLE, 0);
-        CONTROL.receive(buffer, |bytes| {
+        CONTROL.receive(buffer, |request| {
+            let bytes = match request {
+                ControlRequest::Stop(id) => {
+                    if running != Some(id) || !stop_runtime(id) {
+                        return ControlResult::UnknownContainer;
+                    }
+                    running = None;
+                    return ControlResult::Stopped;
+                }
+                ControlRequest::Run(bytes) => bytes,
+            };
             if running.is_some() { return ControlResult::Unsupported; }
             let Ok(address) = u32::try_from(bytes.as_ptr() as usize) else { return ControlResult::Unsupported };
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
@@ -142,9 +152,23 @@ pub fn run(buffer: &mut [u8]) -> ! {
             if result.eax != 0 { return ControlResult::Unsupported; }
             if manager.is_some() { return ControlResult::Verified; }
             running = start_staged();
-            if running.is_some() { ControlResult::Started } else { ControlResult::Unsupported }
+            let Some(id) = running else { return ControlResult::Unsupported };
+            CONTROL.token.store(id.token(), core::sync::atomic::Ordering::Relaxed);
+            ControlResult::Started
         });
         if let Some(manager) = &mut manager { manager.handle_notification(); }
+    }
+}
+
+// Retirement rings the manager doorbell after the last queue claim drops.
+// WAIT consumes a pending notification if retirement won the race.
+fn stop_runtime(owner: ContainerId) -> bool {
+    loop {
+        match __cpuid_count(owner.call_leaf(calls::STOP_CONTAINER), 0).eax {
+            0 => return true,
+            u32::MAX => return false,
+            _ => issue(calls::WAIT + calls::WAIT_HANDLE, 0),
+        }
     }
 }
 

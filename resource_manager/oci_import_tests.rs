@@ -444,7 +444,8 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
     let send = |seq, packet: &[u8], expected: ControlResult| {
         assert!(writer.write_frame(packet, &port.length, || {}));
         port.wake.store(seq, Release);
-        port.receive(&mut [0; toy_abi::resource_manager_calls::CONTROL_BYTES], |bytes| {
+        port.receive(&mut [0; toy_abi::resource_manager_calls::CONTROL_BYTES], |request| {
+            let control_port::ControlRequest::Run(bytes) = request else { panic!() };
             use toy_abi::image_handoff::ImageHandoff;
             let image = ImageHandoff::parse(bytes).unwrap();
             assert_eq!(image.executable, b"program");
@@ -508,5 +509,36 @@ fn image_command_orders_fields_and_decodes_strings() {
     assert_eq!(cmd.cwd, b"/");
     for bad in [r#"{}"#,r#"{"Cmd":[""]}"#,r#"{"Cmd":["a\u0000b"]}"#,r#"{"Cmd":["x"],"Cmd":["y"]}"#,r#"{"Cmd":["x"],"WorkingDir":"rel"}"#] {
         assert!(encode(format!(r#"{{"config":{bad}}}"#).as_bytes(), &mut storage).is_none());
+    }
+}
+
+#[test]
+fn stop_requires_one_exact_token_and_no_image() {
+    use control_port::{ControlPort, ControlRequest, ControlResult};
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    let port = ControlPort::EMPTY;
+    let writer = toy_ipc::byte_ring::RingWriter {
+        bytes: &port.bytes, published: &port.published, readers: [&port.acknowledged],
+    };
+    for (seq, json, extra) in [
+        (1, r#"{"stop":0}"#, false), (2, r#"{"stop":16777216}"#, false),
+        (3, r#"{"stop":7,"other":0}"#, false), (4, r#"{"stop":7}"#, true),
+        (5, r#"{"stop":7}"#, false),
+    ] {
+        let mut frame = Vec::from((json.len() as u64).to_le_bytes());
+        frame.extend_from_slice(json.as_bytes());
+        if extra { frame.push(0); }
+        assert!(writer.write_frame(&frame, &port.length, || {}));
+        port.wake.store(seq, Release);
+        port.receive(&mut [0; 256], |request| {
+            assert_eq!(seq, 5);
+            assert_eq!(port.accepted.load(Acquire), seq);
+            assert_eq!(port.completed.load(Acquire), seq - 1);
+            assert!(matches!(request, ControlRequest::Stop(id) if id.token() == 7));
+            ControlResult::Stopped
+        });
+        assert_eq!(port.completed.load(Acquire), seq);
+        let expected = if seq == 5 { ControlResult::Stopped } else { ControlResult::InvalidRequest };
+        assert_eq!(port.result.load(Acquire), expected as u8);
     }
 }
