@@ -87,7 +87,7 @@ static CLOCK: ClockPage = ClockPage::new();
 struct ClockVdso([u8; PAGE]);
 static VDSO_CODE: ClockVdso = ClockVdso(*include_bytes!(concat!(env!("GUEST_KERNEL_IMAGE"), ".vdso")));
 
-// Only core zero publishes. Each clock is a complete aligned snapshot.
+// Only CPU zero publishes. Each clock is a complete aligned snapshot.
 pub(super) fn publish_clock(ms: u64) {
     CLOCK.monotonic_ms.store(ms, Relaxed);
     if let Some((seconds, ns)) = crate::tsc_ticks::clock(0) {
@@ -780,7 +780,7 @@ impl GuestRam {
         }
         let i = (offset % jit_reservation::BACKED) / PAGE;
         let pte = self.code_pte(i);
-        // A sibling may have handled the same fault while this core was
+        // A sibling may have handled the same fault while this CPU was
         // waiting for the VM-wide rendezvous. Retry its current mapping.
         let writable = (jit_reservation::BASE + i * PAGE) as u64;
         if (access & 7 == 4

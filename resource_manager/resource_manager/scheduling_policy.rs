@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Scheduling policy: build-time CPU masks, vCPU counts and time quanta for each VM slot, checked at compile time.
 use toy_abi::guest_layout::LAUNCH;
-use toy_abi::topology::{settings, CORES};
-const ALL: u32 = u32::MAX >> (32 - CORES);
+use toy_abi::topology::{settings, CPU_COUNT};
+const ALL: u32 = u32::MAX >> (32 - CPU_COUNT);
 pub const MASKS: [u32; 5] = settings(LAUNCH.vm_cpu_masks, [ALL, ALL, 1, ALL, ALL]);
 // Requests apply to advertised capacity; the monitor enforces each grant's bound.
 pub const VCPUS: [u32; 5] = settings(LAUNCH.vm_vcpus, [u32::MAX; 5]);
@@ -16,7 +16,7 @@ const _: () = {
     }
     // The packaged Linux service needs the service, NIC and main workload.
     assert!(VCPUS[1] > 0 && VCPUS[2] > 0 && VCPUS[4] > 0);
-    assert!(MASKS[2] == 1); // NIC MMIO handle belongs to the boot core.
+    assert!(MASKS[2] == 1); // NIC MMIO handle belongs to the boot cpu_index.
 };
 
 // A missing override inherits the grant actually selected by the manager.

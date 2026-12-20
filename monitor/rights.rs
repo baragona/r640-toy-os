@@ -24,7 +24,7 @@ pub enum GrantRight {
     Page { vm: VmId, index: usize },
     RpcEndpoint(EndpointIndex),
     Reply { endpoint_index: EndpointIndex, vcpu: VcpuId },
-    Schedule { vm: VmId, vcpus: usize, cores: u32 },
+    Schedule { vm: VmId, vcpus: usize, cpu_mask: u32 },
     Wait,
     DeviceGrant { vm: VmId },
     PagePool(usize),
@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn control_discovery_returns_only_live_rights_for_the_scheduled_vm() {
         let mut right_table = RightTable::<16>::new();
-        right_table.install(2, GrantRight::Schedule { vm: VmId(3), vcpus: 1, cores: 1 }).unwrap();
+        right_table.install(2, GrantRight::Schedule { vm: VmId(3), vcpus: 1, cpu_mask: 1 }).unwrap();
         right_table.install(8, GrantRight::Retire(VmId(4))).unwrap();
         right_table.install(9, GrantRight::Signal(VmId(3))).unwrap();
         assert_eq!(right_table.control_handles(2), (9, u32::MAX));
@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn discovering_a_namespace_requires_both_rights_for_the_same_vm() {
         let mut right_table = RightTable::<12>::new();
-        right_table.install(3, GrantRight::Schedule { vm: VmId(1), vcpus: 2, cores: 3 }).unwrap();
+        right_table.install(3, GrantRight::Schedule { vm: VmId(1), vcpus: 2, cpu_mask: 3 }).unwrap();
         right_table.install(4, GrantRight::Namespace(VmId(3))).unwrap();
         assert_eq!(right_table.namespace_for_schedule(3), None);
         right_table.install(11, GrantRight::Namespace(VmId(1))).unwrap();

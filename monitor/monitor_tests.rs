@@ -24,7 +24,7 @@ mod guest_memory;
 mod exec_arguments;
 mod dma_grant;
 mod workload_package;
-mod core_rendezvous;
+mod cpu_rendezvous;
 mod cpu_run_queue;
 #[allow(dead_code)]
 mod vtd_iommu;
@@ -42,9 +42,9 @@ fn additional_thread_entries_can_be_admitted_in_any_order() {
 }
 
 #[test]
-fn suspension_covers_a_core_that_observed_readiness_before_the_stop() {
+fn suspension_covers_a_cpu_that_observed_readiness_before_the_stop() {
     let admission = vcpu_lifecycle::VcpuAdmission::new();
-    let gate = core_rendezvous::CoreRendezvous::new();
+    let gate = cpu_rendezvous::CpuRendezvous::new();
     admission.provision(true, true).unwrap();
     let (claimed, observed) = std::sync::mpsc::channel();
     let (resume_check, recheck) = std::sync::mpsc::channel();

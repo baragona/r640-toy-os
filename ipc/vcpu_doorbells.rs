@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 // wait is either consumed immediately or leaves a wakeup pending.
 pub const DOORBELLS_PER_WORD: usize = u32::BITS as usize;
 // MONITOR watches a range, not just the generation word. Keep ordinary park
-// and acknowledgement writes off the line that wakes every idle core.
+// and acknowledgement writes off the line that wakes every idle CPU.
 #[repr(align(128))]
 struct DoorbellStates<const BANKS: usize>([AtomicU64; BANKS]);
 
@@ -43,7 +43,7 @@ impl<const BANKS: usize> VcpuDoorbells<BANKS> {
     pub fn is_sleeping(&self, id: usize) -> bool {
         self.sleeping(id / DOORBELLS_PER_WORD) & (1 << (id % DOORBELLS_PER_WORD)) != 0
     }
-    // Idle cores sample generation before scanning all banks. A waker publishes
+    // Idle CPUs sample generation before scanning all banks. A waker publishes
     // its state first and then changes the line observed by MONITOR/MWAIT.
     pub fn tick(&self) {
         self.generation.fetch_add(1, Ordering::Release);

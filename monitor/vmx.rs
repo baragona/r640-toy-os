@@ -56,12 +56,12 @@ macro_rules! checked_vmx {
 }
 pub fn read(field: u64) -> Option<u64> {
     let val: u64;
-    // Current VMCS belongs to this core. VMfail discards the output.
+    // Current VMCS belongs to this CPU. VMfail discards the output.
     checked_vmx!("vmread {v}, {f}", v = out(reg) val, f = in(reg) field,)?;
     Some(val)
 }
 // Called on the entering logical CPU with the translation rendezvous held.
-// A core returning after a permission change may still cache the old leaves.
+// A CPU returning after a permission change may still cache the old leaves.
 pub fn invalidate_current_ept() -> Option<()> {
     let descriptor = [read(EPT_POINTER)?, 0u64];
     // Checked single-context support, current EPTP and a live 128-bit descriptor.
@@ -149,8 +149,8 @@ impl VmxHardware {
         }
         // All domains use the same restrictive speculation policy. The guests
         // cannot write MSRs. Preserve additional restrictions set by firmware.
-        static ENABLED: [core::sync::atomic::AtomicBool; super::CORES] =
-            [const { core::sync::atomic::AtomicBool::new(false) }; super::CORES];
+        static ENABLED: [core::sync::atomic::AtomicBool; super::CPU_COUNT] =
+            [const { core::sync::atomic::AtomicBool::new(false) }; super::CPU_COUNT];
         // Claim before the first hardware mutation. A partial setup cannot be retried.
         if ENABLED[crate::start_application_processors::current_index()?].swap(true, Relaxed) { return None; }
         write_msr(MsrWrite::RestrictSpeculation);
@@ -173,7 +173,7 @@ impl VmxHardware {
         );
         gdt[4].store(tr >> 32, Relaxed);
         let mut idt = DescriptorReg::default();
-        // SAFETY: GDT slot 3 describes this core’s live TSS; SIDT writes the packed 10-byte operand.
+        // SAFETY: GDT slot 3 describes this CPU’s live TSS; SIDT writes the packed 10-byte operand.
         unsafe {
             asm!("ltr ax","sidt [{p}]",p=in(reg)&mut idt,in("ax")24u16,options(nostack));
         }
@@ -244,7 +244,7 @@ impl VirtualCpu {
     pub fn run(&mut self, hw: &VmxHardware, changed_vm: bool) -> Option<(u64, bool)> {
         self.select()?;
         // VMCLEAR is mandatory before migration and resets launched. Only a
-        // VMLAUNCH needs core-local host fields. A blocked turn never gets here.
+        // VMLAUNCH needs CPU-local host fields. A blocked turn never gets here.
         if !self.launched { self.load_host_state(hw)?; }
         vmcs::reload_timer(self.quantum)?;
         // SWAPGS accesses an MSR outside the VMCS. No guest inherits another

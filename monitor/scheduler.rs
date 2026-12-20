@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-// Core scheduler and VM-exit loop: launches VMs, runs vCPUs on each core,
+// CPU scheduler and VM-exit loop: launches VMs, runs vCPUs on each CPU,
 // dispatches exits (syscalls, hypercalls, faults), and handles fork/exec/exit.
 use crate::guest_memory_layout::LAUNCH;
 use crate::guest_memory_layout::LaunchGrants;
 use super::{
     rights::{self, PagePoolReservation, ContainerId, ContainerMembership, GrantRight, RightTable, EndpointIndex, VmId},
-    core_rendezvous, exec_arguments,
+    cpu_rendezvous, exec_arguments,
     exit_dispatch::{self, CPUID_EXIT, PAUSE_EXIT, RDTSC_EXIT, TIMER_EXIT},
     fork_state::{ForkState, ProcessHandoff, ReservedGroup, ReservedGroups},
     forwarded_linux_syscalls::{self, exit_route, SyscallRoute},
@@ -32,13 +32,13 @@ use super::{
     vcpu_lifecycle::{self, RuntimeRequest},
     vmcs_fields, vmx, vtd_iommu,
     thread_group::{self, FatalSignal, ParentBinding, TermAction},
-    CORES,
+    CPU_COUNT,
 };
 use crate::{cpu_tables_and_registers, mmio, start_application_processors, tsc_ticks, MemoryMap};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 mod vm_schedule;
-mod monitor_core;
+mod monitor_cpu;
 mod manager_dispatch;
 mod image_calls;
 mod fork_exec;
@@ -46,7 +46,7 @@ mod syscall_dispatch;
 mod fork_signals;
 
 use vm_schedule::{VM_SCHEDULES, VCPU_SCHEDULES};
-pub use monitor_core::{run, ap, CORE_STACK_BYTES};
+pub use monitor_cpu::{run, ap, CPU_STACK_BYTES};
 use manager_dispatch::MANAGER;
 use syscall_dispatch::handle_syscall_exit;
 use fork_signals::signal_fork_vm;
@@ -458,7 +458,7 @@ fn service_timers(ms: u64) {
             ram.rpc_endpoints().advance_clocks(ms);
         }
         // DMA, stream cursors and TCP deadlines can advance without an RPC.
-        // The tick below wakes idle cores after all poll waits are released.
+        // The tick below wakes idle CPUs after all poll waits are released.
         if let Some(wait) = ram.rpc_endpoints().poll_wait(role) {
             wait.expire();
         }
@@ -474,7 +474,7 @@ fn service_timers(ms: u64) {
         let group = thread_group(vm_index(id));
         group.with(|group| wake_finished_futex(group, id));
     }
-    // Also release idle pool cores to reconsider affinity and queue transfers.
+    // Also release idle pool CPUs to reconsider affinity and queue transfers.
     BELLS.tick();
 }
 
@@ -543,13 +543,13 @@ fn cpu_storage(id: usize) -> Option<&'static MonitorLock<vmx::VirtualCpu>> {
     CPUS.get(VCPU_SCHEDULES.get(id)?.vmcs_index.load(Ordering::Acquire))
 }
 static CPUS: [MonitorLock<vmx::VirtualCpu>; VCPUS] = [const { MonitorLock::new(vmx::VirtualCpu::new()) }; VCPUS];
-// Bit N permits execution on logical monitor core N. The NIC is served
-// by a core-local MMIO handle on the boot core.
+// Bit N permits execution on logical monitor CPU N. The NIC is served
+// by a CPU-local MMIO handle on the boot CPU.
 fn affinity(id: usize) -> usize {
     VM_SCHEDULES[vm_index(id)].placement.load(Ordering::Acquire) as usize
 }
 // Each helper runs under its process's queue claim and detaches before
-// that claim can move to another physical core.
+// that claim can move to another physical CPU.
 static RESERVED_HELPERS: [MonitorLock<vmx::VirtualCpu>; RESERVED_GROUPS.helpers] =
     [const { MonitorLock::new(vmx::VirtualCpu::new()) }; RESERVED_GROUPS.helpers];
 const DEDICATED_PEER_HELPERS: usize = if guest_memory_layout::LAUNCH.has_fork_pool() {
@@ -638,7 +638,7 @@ fn deliver_fork_signal(cpu: &mut vmx::VirtualCpu, id: usize, cpu_assignment: usi
     Some(false)
 }
 
-fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, cpu_assignment: usize, device: Option<&mut I350Device>, previous: &mut Option<usize>, core: usize, ept_seen: &mut [guest_memory::EptGeneration]) -> Option<()> {
+fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, cpu_assignment: usize, device: Option<&mut I350Device>, previous: &mut Option<usize>, cpu_index: usize, ept_seen: &mut [guest_memory::EptGeneration]) -> Option<()> {
     let helpers = if let Some(grant) = DOMAIN_KINDS[vm_index(id)].image_budget() {
         Some((thread_group(vm_index(id)), grant.threads))
     } else if DOMAIN_KINDS[vm_index(id)] == DomainKind::Process(LaunchGrants::EXEC_GROUP)
@@ -738,7 +738,7 @@ fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usiz
                 (thread_index, tid),
                 device,
                 previous,
-                core,
+                cpu_index,
                 &mut ept_seen[vm],
             );
             thread.detach()?;
@@ -757,7 +757,7 @@ fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usiz
             (cpu_assignment, None),
             device,
             previous,
-            core,
+            cpu_index,
             &mut ept_seen[vm_index(id)],
         )
     }
@@ -1164,7 +1164,7 @@ fn init_vcpu(hw: &vmx::VmxHardware, i: usize, id: usize, pointer: u64, quantum: 
         Some(())
     })?
 }
-// Only the boot core receives the BAR. Keep the DMA tables permanently pinned,
+// Only the boot CPU receives the BAR. Keep the DMA tables permanently pinned,
 // including after a partially completed VT-d activation.
 static NIC_DOMAIN: MonitorLock<vtd_iommu::DmaDomain> = MonitorLock::new(vtd_iommu::DmaDomain::new());
 #[derive(Default)]
@@ -1267,7 +1267,7 @@ fn prepare_thread(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, exp
             let rpc_endpoint = ram.rpc_endpoints().socket_endpoint(endpoint)?;
             VCPU_SCHEDULES[id].reply.publish(endpoint);
             BELLS.park_socket(id);
-            // The boot core keeps scanning. Only placements that may
+            // The boot CPU keeps scanning. Only placements that may
             // sleep through publication need a doorbell from the sender.
             if rpc_endpoint.park_for_reply(affinity(id) & 1 != 0) {
                 if DIAGNOSTIC {
@@ -1291,7 +1291,7 @@ fn prepare_thread(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, exp
     Some(if ready { ThreadEntry::Ready } else { ThreadEntry::Blocked })
 }
 
-fn record_vm_exit(id: usize, core: usize, reason: u64) -> Option<()> {
+fn record_vm_exit(id: usize, cpu_index: usize, reason: u64) -> Option<()> {
     let current_vm = vm_index(id);
     let role = DOMAIN_KINDS[vm_index(id)];
     const CONTROL_REGISTER_EXIT: u64 = 28;
@@ -1311,9 +1311,9 @@ fn record_vm_exit(id: usize, core: usize, reason: u64) -> Option<()> {
         let mut bytes = [0; 4];
         RAM[1].read(addr, &mut bytes);
         let seen = u32::from_le_bytes(bytes);
-        if seen & (1 << core) == 0 {
+        if seen & (1 << cpu_index) == 0 {
             if id < FORK_VM_QUEUE_BASE {
-                RAM[1].write(addr, &(seen | (1 << core)).to_le_bytes());
+                RAM[1].write(addr, &(seen | (1 << cpu_index)).to_le_bytes());
             }
         }
     }
@@ -1425,7 +1425,7 @@ fn step(
     context: (usize, Option<u32>),
     device: Option<&mut I350Device>,
     previous: &mut Option<usize>,
-    core: usize,
+    cpu_index: usize,
     ept_seen: &mut guest_memory::EptGeneration,
 ) -> Option<()> {
     let role = DOMAIN_KINDS[vm_index(id)];
@@ -1448,7 +1448,7 @@ fn step(
     // Spin at most once per submitted syscall. This queue claim owns the
     // vCPU, but holds neither the thread-group lock nor a translation permit.
     if let Some(endpoint) = cpu.spin_reply.take() {
-        if affinity(1) & !(1 << core) != 0 {
+        if affinity(1) & !(1 << cpu_index) != 0 {
             let rpc_endpoint = ram.rpc_endpoints().socket_endpoint(endpoint)?;
             let start = tsc_ticks::read();
             let budget = tsc_ticks::ticks_for_us(40);
@@ -1458,10 +1458,10 @@ fn step(
         }
     }
     let translations = &VM_SCHEDULES[vm_index(id)].translations;
-    let Some(permit) = translations.enter(core) else {
+    let Some(permit) = translations.enter(cpu_index) else {
         return Some(());
     };
-    // A core can claim a turn just before the manager suspends this slot.
+    // A CPU can claim a turn just before the manager suspends this slot.
     // Recheck under the same gate that serializes suspension with guest entry.
     if !VCPU_SCHEDULES[id].admission.runnable() || fork_vm_draining(role) {
         return Some(());
@@ -1507,7 +1507,7 @@ fn step(
     let guest_ticks = elapsed
         .and_then(|ticks| threads.wait(|group| group.charge_guest(thread_index, thread_group::ThreadId(cpu.generation), ticks)));
     *previous = Some(current_vm);
-    record_vm_exit(id, core, reason)?;
+    record_vm_exit(id, cpu_index, reason)?;
     // Host interrupts and preemption may interrupt the initial guest IRET frame.
     let in_guest_kernel = !ring3 && role.uses_guest_kernel() && {
         let rip = usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?;
@@ -1599,7 +1599,7 @@ impl GuestExit {
     }
 
     fn dispatch_instruction(self, cpu: &mut vmx::VirtualCpu, device: Option<&mut I350Device>,
-        exclusive: Option<core_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
+        exclusive: Option<cpu_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
         let Self { id, reason, ring3, in_guest_kernel, .. } = self;
         let role = DOMAIN_KINDS[vm_index(id)];
         let ram = &RAM[vm_index(id)];
@@ -1809,7 +1809,7 @@ fn terminate_faulted_child(
     id: usize,
     fork_vm: usize,
     signal: FatalSignal,
-    exclusive: Option<core_rendezvous::RendezvousPermit<'_>>,
+    exclusive: Option<cpu_rendezvous::RendezvousPermit<'_>>,
 ) -> Option<()> {
     // Keep the VM pinned if another process still names it as parent.
     let has_children = (0..guest_memory_layout::FORK_VM_COUNT)
@@ -1836,7 +1836,7 @@ fn terminate_faulted_child(
     Some(())
 }
 
-fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, ring3: bool, exclusive: Option<core_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
+fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, ring3: bool, exclusive: Option<cpu_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
     let role = DOMAIN_KINDS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     if DIAGNOSTIC {

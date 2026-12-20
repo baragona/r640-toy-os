@@ -42,8 +42,8 @@ const fn initial_gdt() -> [AtomicU64; 5] {
 }
 pub(crate) static GDT: [AtomicU64; 5] = initial_gdt();
 // GDTR retains a pointer after LGDT returns. Each AP owns a permanent table.
-pub(crate) static AP_GDTS: [[AtomicU64; 5]; toy_abi::topology::CORES - 1] =
-    [const { initial_gdt() }; toy_abi::topology::CORES - 1];
+pub(crate) static AP_GDTS: [[AtomicU64; 5]; toy_abi::topology::CPU_COUNT - 1] =
+    [const { initial_gdt() }; toy_abi::topology::CPU_COUNT - 1];
 /// # Safety
 /// Boot services must have exited, TABLES must be initialized, and the
 /// firmware memory map must be retired so the BSP can reuse it as its stack.
@@ -122,7 +122,7 @@ pub(crate) fn load_gdt(gdt: &'static [AtomicU64; 5]) {
         limit: (size_of_val(gdt) - 1) as u16,
         base: gdt.as_ptr() as u64,
     };
-    // SAFETY: the permanent per-core GDT is initialized and the descriptor spans it exactly.
+    // SAFETY: the permanent per-CPU GDT is initialized and the descriptor spans it exactly.
     unsafe {
         asm!("lgdt [{}]",in(reg)&register, options(readonly,nostack,preserves_flags));
     }

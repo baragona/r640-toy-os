@@ -273,7 +273,7 @@ mod tests {
         assert!(queue.claim([0, 1, 1], 0).is_none());
     }
     #[test]
-    fn an_owned_vcpu_is_unavailable_on_every_other_core() {
+    fn an_owned_vcpu_is_unavailable_on_every_other_cpu() {
         let queue = CpuRunQueue::new([0b111]);
         let a = queue.claim([0b011], 1).unwrap();
         assert_eq!(a.id(), 1);
@@ -287,15 +287,15 @@ mod tests {
         assert!(queue.claim([0b110], 0).is_none());
     }
     #[test]
-    fn concurrent_cores_never_claim_the_same_vcpu() {
+    fn concurrent_cpus_never_claim_the_same_vcpu() {
         let queue = CpuRunQueue::new([0b111]);
         let running = AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            for core in 0..4 {
+            for cpu_index in 0..4 {
                 let queue = &queue;
                 let running = &running;
                 scope.spawn(move || {
-                    let mut cursor = core;
+                    let mut cursor = cpu_index;
                     for _ in 0..2000 {
                         let turn = loop {
                             if let Some(t) = queue.claim([0b111], cursor) {

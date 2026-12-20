@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Core startup, scheduling loop and vCPU selection.
+//! CPU startup, scheduling loop and vCPU selection.
 use super::{
     BELLS, DOMAIN_KINDS, DomainKind, DIAGNOSTIC, EXIT_PAGES, I350Device, IDLE_RETURNS, LAUNCH,
     MANAGER, MANAGER_BANK, MANAGER_VCPU, MemoryMap, NicAssignment, Ordering, PROFILE, PageTable,
@@ -10,20 +10,20 @@ use super::{
     thread_group, tsc_ticks, vm_index, vmcs_fields, vmx,
 };
 
-struct MonitorCore {
+struct MonitorCpu {
     vmxon: PageTable,
     tss: vmx::HostTss,
 }
-// Any core can run the deepest syscall and thread-group paths. The BSP
+// Any CPU can run the deepest syscall and thread-group paths. The BSP
 // also keeps Monitor alive while reusing the retired EFI map as its stack.
 // Budget for thread-group temporaries as the image's thread limit grows.
-pub const CORE_STACK_BYTES: usize = (2 * core::mem::size_of::<MonitorCore>()
+pub const CPU_STACK_BYTES: usize = (2 * core::mem::size_of::<MonitorCpu>()
     + 2 * core::mem::size_of::<thread_group::ThreadGroup>()
     + 128 * 1024)
     .next_power_of_two();
-const _: () = assert!(CORE_STACK_BYTES <= core::mem::size_of::<MemoryMap>());
+const _: () = assert!(CPU_STACK_BYTES <= core::mem::size_of::<MemoryMap>());
 pub fn run() -> ! {
-    let mut monitor = MonitorCore {
+    let mut monitor = MonitorCpu {
         vmxon: PageTable::empty(),
         tss: vmx::HostTss::new(),
     };
@@ -34,7 +34,7 @@ pub fn run() -> ! {
     // Hardware can still hold addresses into this frame after a failed start.
     cpu_tables_and_registers::halt(&monitor)
 }
-impl MonitorCore {
+impl MonitorCpu {
     fn start(&mut self) -> Option<()> {
         if PROFILE {
             for (id, page) in EXIT_PAGES.iter().enumerate() {
@@ -62,10 +62,10 @@ impl MonitorCore {
         // the initial CPU grants to the backing each image actually owns.
         let limit = guest_memory_layout::application_endpoint_capacity(&DOMAIN_KINDS);
         MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
-        static STACKS: start_application_processors::ProcessorStacks<CORE_STACK_BYTES> =
+        static STACKS: start_application_processors::ProcessorStacks<CPU_STACK_BYTES> =
             start_application_processors::ProcessorStacks::new();
         STACKS.launch_all()?;
-        serve_core(0, &hw, NicAssignment { bar, device: None })
+        serve_cpu(0, &hw, NicAssignment { bar, device: None })
     }
 }
 
@@ -76,26 +76,26 @@ pub fn ap(index: usize) -> ! {
     let mut tss = vmx::HostTss::new();
     if let Some(hw) = vmx::VmxHardware::enable(&mut vmxon, &mut tss, gdt) {
         start_application_processors::ready(index);
-        let _ = serve_core(index, &hw, NicAssignment::default());
+        let _ = serve_cpu(index, &hw, NicAssignment::default());
     }
     cpu_tables_and_registers::halt(&(&vmxon, &tss))
 }
 
-fn run_core(
+fn run_cpu(
     hw: &vmx::VmxHardware,
-    core: usize,
+    cpu_index: usize,
     mut nic: NicAssignment,
     mut run: impl FnMut(usize, &mut Option<usize>, Option<&mut I350Device>) -> Option<bool>,
 ) -> Option<()> {
     let mut cursor = 0;
     let mut previous = None;
-    let sleeper = (core != 0)
+    let sleeper = (cpu_index != 0)
         .then(cpu_tables_and_registers::MonitorSupported::detect)
         .flatten();
     let mut last_tick = 0;
     loop {
         let before = BELLS.generation.load(Ordering::Acquire);
-        if core == 0 {
+        if cpu_index == 0 {
             if let Some((seconds, nanos)) = tsc_ticks::clock(1) {
                 let ms = seconds * 1000 + nanos / 1_000_000;
                 if ms != last_tick {
@@ -106,15 +106,15 @@ fn run_core(
         }
         let placed = |vm: usize| {
             if vm == MANAGER_BANK {
-                return core == 0;
+                return cpu_index == 0;
             }
-            VM_SCHEDULES[vm].placement.load(Ordering::Acquire) as usize & (1 << core) != 0
+            VM_SCHEDULES[vm].placement.load(Ordering::Acquire) as usize & (1 << cpu_index) != 0
         };
         let runnable = |vm: usize, id: usize| {
             if vm == MANAGER_BANK {
                 return !BELLS.is_sleeping(id);
             }
-            if core == 0 && BELLS.is_sleeping(id) {
+            if cpu_index == 0 && BELLS.is_sleeping(id) {
                 super::poll_socket_reply(id);
             }
             VCPU_SCHEDULES[id].admission.retiring() || (VCPU_SCHEDULES[id].admission.runnable()
@@ -190,11 +190,11 @@ fn run_core(
         }
     }
 }
-fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<()> {
+fn serve_cpu(cpu_index: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<()> {
     // One generation per EPT on this logical processor. The cache stays
-    // on the core when a pooled VMCS moves to another processor.
+    // on the CPU when a pooled VMCS moves to another processor.
     let mut ept_seen = [guest_memory::EptGeneration::UNSEEN; DOMAIN_KINDS.len()];
-    run_core(hw, core, nic, |id, previous, device| {
+    run_cpu(hw, cpu_index, nic, |id, previous, device| {
         cpu_storage(id)?.with(|cpu| {
             // A queue claim grants execution time. The storage lock independently
             // protects the VMCS and its registers from concurrent mutable access.
@@ -211,7 +211,7 @@ fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<
             }
             let migrates = affinity(id).count_ones() > 1;
             cpu.set_quantum(VM_SCHEDULES[vm_index(id)].quantum.load(Ordering::Acquire));
-            let result = run_cpu_assignment(hw, cpu, id, cpu_assignment, device, previous, core, &mut ept_seen);
+            let result = run_cpu_assignment(hw, cpu, id, cpu_assignment, device, previous, cpu_index, &mut ept_seen);
             apply_exec_generation(hw, cpu, id, result, cpu_assignment)?;
             finish_exec_group(hw, cpu, id, result)?;
             restart_application(hw, cpu, id, result)?;

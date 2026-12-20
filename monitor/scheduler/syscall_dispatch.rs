@@ -6,7 +6,7 @@ use super::{
     EXIT_PAGES, FORK_VMS, FORK_VM_QUEUE_BASE,
     ForkState, GuestRam, LAUNCH, LINUX_ID, ORIGINAL_VMS, Ordering, PROFILE, LaunchGrants,
     QUEUE_BASES, RAM, RESTART_REQUESTED, RUN_START, THREADS, VCPU_SCHEDULES,
-    VM_SCHEDULES, VmId, affinity, check_tables, core_rendezvous, elapsed_ms,
+    VM_SCHEDULES, VmId, affinity, check_tables, cpu_rendezvous, elapsed_ms,
     fork_vm_generation, fork_vm_report, forwarded_linux_syscalls, guest_memory,
     guest_memory_layout, handle_image_call, initialize_image, process_tree,
     publish_fork_vm_helpers, publish_fork_vm_termination, publish_thread_contexts, report_exit,
@@ -292,7 +292,7 @@ pub(super) fn handle_syscall_exit(
     thread_index: usize,
     rip: usize,
     started: bool,
-    exclusive: Option<core_rendezvous::RendezvousPermit<'_>>,
+    exclusive: Option<cpu_rendezvous::RendezvousPermit<'_>>,
 ) -> Option<()> {
     let current_vm = vm_index(id);
     let role = DOMAIN_KINDS[current_vm];

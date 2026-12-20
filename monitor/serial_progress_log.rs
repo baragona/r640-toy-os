@@ -7,7 +7,7 @@ use core::arch::asm;
 
 pub fn record(event: &[u8], vm: usize, value: u32) {
     if !LAUNCH.monitor_serial { return; }
-    // COM1 is shared across cores. Only hold the port for one bounded
+    // COM1 is shared across CPUs. Only hold the port for one bounded
     // record. Drop the diagnostic if the writer stops making progress.
     static PORT: super::monitor_lock::MonitorLock<()> = super::monitor_lock::MonitorLock::new(());
     for _ in 0..65_536 {

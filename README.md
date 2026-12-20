@@ -45,9 +45,9 @@ The firmware, PXE path, monitor, resource manager and shared network and file se
 A slow or stalled peer should block only the work that depends on it. If one client stops reading, the service should still answer other clients, accept incoming data and release resources.
 
 - Give runnable endpoints fair turns. Reserve reply space before accepting work. Never wait for a peer while holding a lock or the only thread that can unblock it.
-- For independent workloads, aim for near-linear throughput scaling across cores and sockets until a shared resource saturates. Data paths should take no global locks. No monitor, service or scheduler structure should become something every core must pass through. Schedule per core and send wakeups between cores as messages.
-- Waking a peer on another core should not require a VM exit on either side. Use polled cursors or posted interrupts.
-- Keep frequent operations local to a core or endpoint. Shard busy services. Centralize resource allocation where useful and keep intermediaries off steady-state paths whenever peers can communicate directly.
+- For independent workloads, aim for near-linear throughput scaling across CPUs and sockets until a shared resource saturates. Data paths should take no global locks. No monitor, service or scheduler structure should become something every CPU must pass through. Schedule per CPU and send wakeups between CPUs as messages.
+- Waking a peer on another CPU should not require a VM exit on either side. Use polled cursors or posted interrupts.
+- Keep frequent operations local to a CPU or endpoint. Shard busy services. Centralize resource allocation where useful and keep intermediaries off steady-state paths whenever peers can communicate directly.
 - Treat wakeups as hints. Recheck [published queue state](ipc/README.md#progress-under-backpressure) before sleeping. Idle workloads should consume negligible CPU.
 - Contain failures to the failed component and its dependents. Allow applications, containers, drivers and services to restart independently.
 

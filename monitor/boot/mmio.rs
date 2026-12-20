@@ -13,8 +13,8 @@ impl RegisterWord for u32 {}
 impl RegisterWord for u64 {}
 
 pub(crate) struct MmioWindow {
-    // Device handles stay on the acquiring core: neither Send nor Sync.
-    core_local: PhantomData<*mut ()>,
+    // Device handles stay on the acquiring CPU: neither Send nor Sync.
+    cpu_local: PhantomData<*mut ()>,
     base: usize,
     len: usize,
 }
@@ -30,7 +30,7 @@ impl MmioWindow {
         (base != 0 && len != 0).then_some(Self {
             base,
             len,
-            core_local: PhantomData,
+            cpu_local: PhantomData,
         })
     }
 
@@ -82,7 +82,7 @@ mod tests {
     #[test]
     fn checks_whole_access_and_absolute_alignment_without_touching_hardware() {
         let window = MmioWindow {
-            core_local: PhantomData,
+            cpu_local: PhantomData,
             base: 0x1000,
             len: 16,
         };

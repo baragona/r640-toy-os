@@ -65,7 +65,7 @@ pub enum RuntimeRequest {
     Activate { target: VcpuRef, enabled: bool },
     Page { vm: VmId, index: usize, writable: Option<bool> },
     HeapPages { vm: VmId, pages: u32 },
-    Capacity { vcpus: usize, cores: u32 },
+    Capacity { vcpus: usize, cpu_mask: u32 },
     Placement { vm: VmId, mask: u32 },
     Quantum { vm: VmId, ticks: u32 },
 }
@@ -92,8 +92,8 @@ impl RuntimeRequest {
             (EXIT_STATUS, GrantRight::Schedule { vm, .. }) => Some(Self::ExitStatus(vm)),
             (REMAINING_COUNT, GrantRight::Schedule { vm, .. }) => Some(Self::Count(vm)),
             (SET_HEAP_PAGES, GrantRight::Namespace(vm)) => Some(Self::HeapPages { vm, pages: value }),
-            (CAPACITY, GrantRight::Schedule { vcpus, cores, .. }) => Some(Self::Capacity { vcpus, cores }),
-            (SET_AFFINITY, GrantRight::Schedule { vm, cores, .. }) if value != 0 && value & !cores == 0 =>
+            (CAPACITY, GrantRight::Schedule { vcpus, cpu_mask, .. }) => Some(Self::Capacity { vcpus, cpu_mask }),
+            (SET_AFFINITY, GrantRight::Schedule { vm, cpu_mask, .. }) if value != 0 && value & !cpu_mask == 0 =>
                 Some(Self::Placement { vm, mask: value }),
             (SET_QUANTUM, GrantRight::Schedule { vm, .. }) if value != 0 =>
                 Some(Self::Quantum { vm, ticks: value }),
@@ -179,8 +179,8 @@ mod tests {
     fn creating_a_vm_requires_its_namespace_and_matching_schedule() {
         let mut right_table = RightTable::<3>::new();
         right_table.install(0, GrantRight::Namespace(VmId(1))).unwrap();
-        right_table.install(1, GrantRight::Schedule { vm: VmId(1), vcpus: 1, cores: 1 }).unwrap();
-        right_table.install(2, GrantRight::Schedule { vm: VmId(2), vcpus: 1, cores: 1 }).unwrap();
+        right_table.install(1, GrantRight::Schedule { vm: VmId(1), vcpus: 1, cpu_mask: 1 }).unwrap();
+        right_table.install(2, GrantRight::Schedule { vm: VmId(2), vcpus: 1, cpu_mask: 1 }).unwrap();
         assert_eq!(RuntimeRequest::decode(&right_table, CREATE_VM, 1), Some(RuntimeRequest::Create { target: VcpuRef { vm: VmId(1), index: 0 }, argument: 0, parked: false }));
         for (op, value) in [(CREATE_VM, 2), (CREATE_VM | 1, 1), (CREATE_VM, u32::MAX)] {
             assert_eq!(RuntimeRequest::decode(&right_table, op, value), None);
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn runtime_creation_requires_a_secondary_entry_in_the_scheduling_grant() {
         let mut right_table = RightTable::<2>::new();
-        right_table.install(1, GrantRight::Schedule { vm: VmId(4), vcpus: 3, cores: 1 }).unwrap();
+        right_table.install(1, GrantRight::Schedule { vm: VmId(4), vcpus: 3, cpu_mask: 1 }).unwrap();
         assert_eq!(RuntimeRequest::decode(&right_table, CREATE_VCPU | 1, 2),
             Some(RuntimeRequest::Create { target: VcpuRef { vm: VmId(4), index: 2 }, argument: 0, parked: false }));
         for (op, vcpu_index) in [(CREATE_VCPU, 1), (CREATE_VCPU | 1, 0),
@@ -233,7 +233,7 @@ mod tests {
     fn creation_options_require_matching_grants_and_reject_reserved_bits() {
         let mut right_table = RightTable::<3>::new();
         right_table.install(0, GrantRight::Namespace(VmId(1))).unwrap();
-        right_table.install(1, GrantRight::Schedule { vm: VmId(1), vcpus: 1, cores: 1 }).unwrap();
+        right_table.install(1, GrantRight::Schedule { vm: VmId(1), vcpus: 1, cpu_mask: 1 }).unwrap();
         let operand = create_operand(1, u16::MAX, true);
         assert_eq!(RuntimeRequest::decode(&right_table, CREATE_VM, operand),
             Some(RuntimeRequest::Create { target: VcpuRef { vm: VmId(1), index: 0 }, argument: u16::MAX, parked: true }));
@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(admission.activate(true), None);
         assert!(!admission.runnable());
         let mut right_table = RightTable::<2>::new();
-        right_table.install(1, GrantRight::Schedule { vm: VmId(4), vcpus: 2, cores: 1 }).unwrap();
+        right_table.install(1, GrantRight::Schedule { vm: VmId(4), vcpus: 2, cpu_mask: 1 }).unwrap();
         assert_eq!(RuntimeRequest::decode(&right_table, SUSPEND | 1, 1), Some(RuntimeRequest::Activate { target: VcpuRef { vm: VmId(4), index: 1 }, enabled: false }));
         assert_eq!(RuntimeRequest::decode(&right_table, RESUME | 1, 2), None);
         assert_eq!(RuntimeRequest::decode(&right_table, SUSPEND, 0), None);
@@ -289,7 +289,7 @@ mod tests {
     #[test]
     fn binding_requires_endpoint_index_and_schedule_rights_and_a_created_local_entry() {
         let mut right_table = RightTable::<48>::new();
-        right_table.install(0, GrantRight::Schedule { vm: VmId(1), vcpus: 2, cores: 1 }).unwrap();
+        right_table.install(0, GrantRight::Schedule { vm: VmId(1), vcpus: 2, cpu_mask: 1 }).unwrap();
         right_table.install(45, GrantRight::RpcEndpoint(EndpointIndex(0))).unwrap();
         let created = [true, false, true, true];
         for (schedule, operand) in [(1, 45 << 8), (0, 44 << 8), (0, 45 << 8), (0, 45 << 8 | 2)] {
@@ -304,7 +304,7 @@ mod tests {
     fn rebinding_requires_revocation_of_every_delegated_copy() {
         const ENDPOINT: u32 = 300;
         let mut issuer = RightTable::<301>::new();
-        issuer.install(0, GrantRight::Schedule { vm: VmId(0), vcpus: 2, cores: 1 }).unwrap();
+        issuer.install(0, GrantRight::Schedule { vm: VmId(0), vcpus: 2, cpu_mask: 1 }).unwrap();
         issuer.install(6, GrantRight::Namespace(VmId(0))).unwrap();
         issuer.install(ENDPOINT as usize, GrantRight::RpcEndpoint(EndpointIndex(0))).unwrap();
         let mut receiver = RightTable::<2>::new();
@@ -326,7 +326,7 @@ mod tests {
     #[test]
     fn runtime_requests_resolve_the_object_from_the_right() {
         let mut right_table = RightTable::<3>::new();
-        right_table.install(2, GrantRight::Schedule { vm: VmId(4), vcpus: 2, cores: 3 }).unwrap();
+        right_table.install(2, GrantRight::Schedule { vm: VmId(4), vcpus: 2, cpu_mask: 3 }).unwrap();
         right_table.install(0, GrantRight::Wait).unwrap();
         assert_eq!(RuntimeRequest::decode(&right_table, WAIT, 0), Some(RuntimeRequest::Wait));
         assert_eq!(RuntimeRequest::decode(&right_table, EXIT_STATUS | 2, 0), Some(RuntimeRequest::ExitStatus(VmId(4))));
@@ -346,12 +346,12 @@ mod tests {
             GrantRight::Schedule {
                 vm: VmId(0),
                 vcpus: 3,
-                cores: 0b101,
+                cpu_mask: 0b101,
             },
         )
         .unwrap();
         right_table.install(0, GrantRight::Wait).unwrap();
-        assert_eq!(RuntimeRequest::decode(&right_table, CAPACITY | 2, 0), Some(RuntimeRequest::Capacity { vcpus: 3, cores: 0b101 }));
+        assert_eq!(RuntimeRequest::decode(&right_table, CAPACITY | 2, 0), Some(RuntimeRequest::Capacity { vcpus: 3, cpu_mask: 0b101 }));
         assert_eq!(RuntimeRequest::decode(&right_table, CAPACITY, 0), None);
         for mask in 0..8 {
             let expected = matches!(mask, 1 | 4 | 5).then_some(RuntimeRequest::Placement { vm: VmId(0), mask });

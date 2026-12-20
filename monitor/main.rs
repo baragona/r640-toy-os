@@ -1,6 +1,6 @@
 #![no_std]
 // SPDX-License-Identifier: GPL-2.0-only
-// UEFI entry point (efi_main): maps memory, reads the memory map, exits boot services, starts cores, and hands off to the monitor.
+// UEFI entry point (efi_main): maps memory, reads the memory map, exits boot services, starts CPUs, and hands off to the monitor.
 #![no_main]
 #![deny(
     clippy::undocumented_unsafe_blocks,
@@ -33,8 +33,8 @@ mod dma_grant;
 mod workload_package;
 mod i350_mmio_grant;
 use toy_abi::nic_driver_calls;
-use toy_abi::topology::CORES;
-mod core_rendezvous;
+use toy_abi::topology::CPU_COUNT;
+mod cpu_rendezvous;
 mod cpu_run_queue;
 use toy_ipc::service_request_encoding;
 mod thread_group;
@@ -84,7 +84,7 @@ impl BootPageTables {
     }
 }
 
-const MAP_WORDS: usize = scheduler::CORE_STACK_BYTES / size_of::<AtomicU32>();
+const MAP_WORDS: usize = scheduler::CPU_STACK_BYTES / size_of::<AtomicU32>();
 #[repr(align(16))]
 struct MemoryMap {
     words: [AtomicU32; MAP_WORDS],

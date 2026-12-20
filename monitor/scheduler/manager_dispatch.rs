@@ -3,7 +3,7 @@
 use super::{
     ASSIGN_DEVICE, ASSIGN_MEMORY, ATTACH_PROCESS_VM, ATTACH_SERVICE_VM, BELLS, BIND_REPLY,
     CANCEL_MEMORY, RIGHT_TABLES, CHECK_TABLES, COMPANION_PROCESS, DOMAIN_KINDS, CONTAINER_EXEC_STATUS,
-    CONTAINER_OWNER, CONTAINER_TOKEN, CORES, CPUID_EXIT, CREATE_CONTAINER, GrantRight,
+    CONTAINER_OWNER, CONTAINER_TOKEN, CPU_COUNT, CPUID_EXIT, CREATE_CONTAINER, GrantRight,
     RightTable, DomainKind, ContainerGrants, ContainerId, DEVICE_HANDLE, DIAGNOSTIC, EPTS,
     EXEC_CONTAINER, handoff, EXEC_RUNNING, EXTRA_VMS, EndpointIndex, ExtendedPageTable,
     FIND_CONTROL, FIND_DEVICE, FIND_NAMESPACE, FIND_RPC_ENDPOINT, FREE_PAGE_POOL, ForkState,
@@ -46,14 +46,14 @@ static MANAGER_RAM: GuestRam = GuestRam::new();
 impl ResourceManagerState {
     pub(super) fn configure(&mut self, hw: &vmx::VmxHardware, capacities: [usize; ORIGINAL_VMS]) -> Option<()> {
         self.authority.install(WAIT_HANDLE as usize, GrantRight::Wait)?;
-        let all_cores = u32::MAX >> (32 - CORES);
+        let all_cpus = u32::MAX >> (32 - CPU_COUNT);
         for (vm, vcpus) in capacities.into_iter().enumerate() {
-            let cores = if DOMAIN_KINDS[vm] == DomainKind::NicDriver {
+            let cpu_mask = if DOMAIN_KINDS[vm] == DomainKind::NicDriver {
                 self.authority
                     .install(DEVICE_HANDLE, GrantRight::DeviceGrant { vm: VmId(vm) })?;
                 1
             } else {
-                all_cores
+                all_cpus
             };
             for index in 0..GRANT_PAGE_COUNT {
                 self.authority.install(
@@ -64,7 +64,7 @@ impl ResourceManagerState {
             self.authority
                 .install(NAMESPACE_BASE + vm, GrantRight::Namespace(VmId(vm)))?;
             self.authority
-                .install(vm, GrantRight::Schedule { vm: VmId(vm), vcpus, cores })?;
+                .install(vm, GrantRight::Schedule { vm: VmId(vm), vcpus, cpu_mask })?;
         }
         for fork_vm in 0..guest_memory_layout::FORK_VM_COUNT {
             let vm = ORIGINAL_VMS + fork_vm;
@@ -74,7 +74,7 @@ impl ResourceManagerState {
                 GrantRight::Schedule {
                     vm: VmId(vm),
                     vcpus: guest_memory_layout::FORK_VM_VCPU_COUNT,
-                    cores: all_cores,
+                    cpu_mask: all_cpus,
                 },
             )?;
             self.authority.install(
@@ -90,7 +90,7 @@ impl ResourceManagerState {
                 GrantRight::Schedule {
                     vm: VmId(vm),
                     vcpus: 1,
-                    cores: all_cores,
+                    cpu_mask: all_cpus,
                 },
             )?;
             self.authority
@@ -201,8 +201,8 @@ impl ResourceManagerState {
         }
         Some(0)
     }
-    // The manager stays on the boot core. Its VMCS remains active on that
-    // core and run() selects it again after other vCPUs have used the CPU.
+    // The manager stays on the boot CPU. Its VMCS remains active on that
+    // CPU and run() selects it again after other vCPUs have used the CPU.
     fn create_container(&mut self, packet: u32) -> Option<ContainerId> {
         let (namespace, grants) = ContainerGrants::decode_launch(packet)?;
         let GrantRight::Namespace(owner @ VmId(vm)) = self.authority.get(namespace.into())? else {
@@ -390,12 +390,12 @@ impl ResourceManagerState {
                 }
                 _ => u32::MAX,
             },
-            RuntimeRequest::Capacity { vcpus, cores } => {
-                secondary_result = cores;
+            RuntimeRequest::Capacity { vcpus, cpu_mask } => {
+                secondary_result = cpu_mask;
                 u32::try_from(vcpus).ok()?
             }
-            // Once a VMCS is attached to a core, changing its affinity requires
-            // an explicit detach on that core. Placement is fixed at creation.
+            // Once a VMCS is attached to a CPU, changing its affinity requires
+            // an explicit detach on that CPU. Placement is fixed at creation.
             RuntimeRequest::Placement { vm: VmId(vm), mask } if !self.created[QUEUE_BASES[vm]] => {
                 VM_SCHEDULES[vm].placement.store(mask, Ordering::Release);
                 0

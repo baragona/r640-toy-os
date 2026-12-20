@@ -15,7 +15,7 @@ the old one.
 
 | Term | Meaning | Retired identifiers | Planned name |
 | --- | --- | --- | --- |
-| core | One logical processor, meaning one hardware thread. It hosts vCPUs | | cpu |
+| cpu | One logical processor, meaning one hardware thread. It hosts vCPUs | =monitorcore =corerendezvous =run_core =serve_core | |
 | page | 4096 bytes of address space | | |
 | host_frame | A 4096-byte host page checked for use in an EPT mapping | =ownedpage | |
 | guest_phys_addr | Physical address interpreted by a guest or EPT | =guest_phys =guestphys | |
@@ -43,7 +43,7 @@ the old one.
 | driver | Domain holding a device grant | | |
 | resource_manager | Allocator of budgets and grants, run on request | | |
 | control_plane | Docker-compatible management API | | |
-| cpu_run_queue | Runnable vCPUs on one core | =run_queue =runqueue | |
+| cpu_run_queue | Runnable vCPUs on one CPU | =run_queue =runqueue | |
 | cpu_assignment | Subset of a thread group a vCPU may run | =run_partition =partition_threads | |
 | region | Contiguous range of guest pages covered by one grant | | |
 | page_pool | Pages or page tables reserved for one owner | =bank =bankreservation =bank_base =bank_fork_vms =memory_bank =memorybank | |

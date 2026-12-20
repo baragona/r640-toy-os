@@ -1,6 +1,6 @@
 # Monitor
 
-The monitor is the microhypervisor: the only code that runs in VMX root mode after boot. It enforces the grants the [resource manager](../resource_manager/) assigns, isolates guest memory with EPT, confines Intel I350 DMA with VT-d, schedules vCPUs across cores and handles every VM exit. Drivers, services and container workloads run in sibling VMs above it.
+The monitor is the microhypervisor: the only code that runs in VMX root mode after boot. It enforces the grants the [resource manager](../resource_manager/) assigns, isolates guest memory with EPT, confines Intel I350 DMA with VT-d, schedules vCPUs across CPUs and handles every VM exit. Drivers, services and container workloads run in sibling VMs above it.
 
 Current limitations: the monitor still builds and owns process page tables, traps CR3 changes and runs a fork VM per ordinary fork; the plan is to move these into each container's guest kernel. [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) is the slow path for syscalls the guest kernel cannot handle locally and is meant to shrink over time. The monitor and the shared network and file service are trusted.
 
@@ -9,7 +9,7 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [rights.rs](rights.rs) — per-VM right namespaces and grants.
 - [fork_state.rs](fork_state.rs) — ownership and lifecycle of a reserved exec image.
 - [child_processes.rs](thread_group/child_processes.rs) — child process table and wait status for forked processes.
-- [core_rendezvous.rs](core_rendezvous.rs) — tracks cores using a VM's translations so they can be revoked.
+- [cpu_rendezvous.rs](cpu_rendezvous.rs) — tracks CPUs using a VM's translations so they can be revoked.
 - [dma_grant.rs](dma_grant.rs) — guest-RAM-to-frame conversion for DMA. The [page table](guest_memory/page_table.rs) type is shared with EPT.
 - [exec_arguments.rs](exec_arguments.rs) — execve argument capture, interpreter lookup, /proc/self/exe and cmdline.
 - [exit_dispatch.rs](exit_dispatch.rs) — interrupt handling and emulated clock, CPU and random-word exits.
@@ -25,12 +25,12 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [nic_driver_calls.rs](../abi/nic_driver_calls.rs) — CPUID hypercall ABI for the NIC driver VM.
 - [resource_manager_calls.rs](../abi/resource_manager_calls.rs) — CPUID hypercall ABI for the resource manager.
 - [cpu_run_queue.rs](cpu_run_queue.rs) — ready bits and claim/yield for vCPU scheduling.
-- [scheduler.rs](scheduler.rs) coordinates VM entry and exit. [Scheduler modules](scheduler/README.md) own core startup, scheduling state, manager calls, syscalls and fork signals.
+- [scheduler.rs](scheduler.rs) coordinates VM entry and exit. [Scheduler modules](scheduler/README.md) own CPU startup, scheduling state, manager calls, syscalls and fork signals.
 - [serial_progress_log.rs](serial_progress_log.rs) — optional COM1 progress records for diagnostic boots.
 - [signal_delivery.rs](thread_group/signal_delivery.rs) — Linux signal frames, dispositions and alternate stacks.
 - [syscall_exit_profile.rs](syscall_exit_profile.rs) — per-vCPU VM-exit counters for diagnostics.
 - [syscall_fuzz.rs](syscall_fuzz.rs) — host fuzz test of the forwarded syscall path.
-- [topology.rs](../abi/topology.rs) — monitor core count and build-setting parser.
+- [topology.rs](../abi/topology.rs) — monitor CPU count and build-setting parser.
 - [jit_reservation.rs](jit_reservation.rs) — partially backed executable address range.
 - [vcpu_doorbells.rs](../ipc/vcpu_doorbells.rs) — lossless per-vCPU wake/sleep bits.
 - [vcpu_switch.S](vcpu_switch.S) — VM entry/exit assembly stub.

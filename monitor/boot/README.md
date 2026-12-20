@@ -9,6 +9,6 @@ Code that runs while taking the machine over from UEFI firmware and bringing up 
 - [monitor_entry.S](monitor_entry.S) — switch onto the monitor's GDT, stack and page tables; minimal fault handlers.
 - [pci_configuration.rs](pci_configuration.rs) — NIC discovery, ACS isolation, BAR and DRHD selection.
 - [pcie.rs](pcie.rs) — pure root-port and ACS capability checks.
-- [start_application_processors.rs](start_application_processors.rs) — INIT/SIPI bring-up of the other cores.
+- [start_application_processors.rs](start_application_processors.rs) — INIT/SIPI bring-up of the other CPUs.
 - [tsc_ticks.rs](tsc_ticks.rs) — TSC reading, calibration and guest clocks.
 - [boot_volume.rs](boot_volume.rs) reads a bounded file from the EFI boot volume.

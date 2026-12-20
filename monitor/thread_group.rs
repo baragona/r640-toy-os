@@ -437,14 +437,14 @@ impl ThreadGroup {
         tid == 0 || tid > 0 && self.contexts.iter().any(|thread| thread.id == ThreadId(tid as u32))
     }
     /// Linux CPU numbers are local to this workload. Each admitted vCPU may
-    /// run on any core in its group's placement mask.
-    pub fn get_affinity(&self, ram: &GuestRam, tid: i32, size: usize, dst: usize, cores: usize) -> u64 {
+    /// run on any CPU in its group's placement mask.
+    pub fn get_affinity(&self, ram: &GuestRam, tid: i32, size: usize, dst: usize, cpu_mask: usize) -> u64 {
         if !self.known_tid(tid) {
             return (-3i64) as u64; // ESRCH
         }
         let word = size_of::<u64>();
         if size < word || !size.is_multiple_of(word) { return EINVAL; }
-        let count = self.admitted.iter().filter(|&&v| v).count().min(cores.count_ones() as usize);
+        let count = self.admitted.iter().filter(|&&v| v).count().min(cpu_mask.count_ones() as usize);
         let mask = u64::MAX.checked_shl(count as u32).map_or(u64::MAX, |bits| !bits);
         if !ram.copy_out(dst, &mask.to_le_bytes()) { return EFAULT; }
         word as u64

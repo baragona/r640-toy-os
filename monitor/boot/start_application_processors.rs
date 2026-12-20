@@ -2,7 +2,7 @@
 // SAFETY: Firmware reserves the trampoline pages before AP startup.
 #![allow(unsafe_code)]
 // Brings up application processors after ExitBootServices: reserves the SIPI page, fills the trampoline, and sends INIT/SIPI.
-// Start the monitor and application cores after firmware exit; the UDP app may use the other socket.
+// Start the monitor and application CPUs after firmware exit; the UDP app may use the other socket.
 use core::arch::{global_asm, x86_64::__cpuid_count};
 use core::sync::atomic::{
     AtomicU32, AtomicU64, AtomicU8,
@@ -34,13 +34,13 @@ unsafe extern "C" {
     safe static ap_blob: [u8; TRAMPOLINE_BYTES];
 }
 pub fn enabled() -> bool {
-    CORES > 1
+    CPU_COUNT > 1
 }
 static LAUNCH_STACK: AtomicU64 = AtomicU64::new(0);
 static LAUNCH_INDEX: AtomicU64 = AtomicU64::new(0);
 static LOW: AtomicU64 = AtomicU64::new(0);
-use toy_abi::topology::CORES;
-static IDS: [AtomicU32; CORES] = [const { AtomicU32::new(u32::MAX) }; CORES];
+use toy_abi::topology::CPU_COUNT;
+static IDS: [AtomicU32; CPU_COUNT] = [const { AtomicU32::new(u32::MAX) }; CPU_COUNT];
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
 pub fn current_index() -> Option<usize> {
     if !enabled() { return Some(0); }
@@ -54,7 +54,7 @@ pub fn choose(madt: &[u8]) -> Option<()> {
         return None;
     }
     let bsp = smt.edx;
-    let mut ids = [bsp; CORES];
+    let mut ids = [bsp; CPU_COUNT];
     for n in 1..ids.len() {
         let mut entries = madt.get(44..)?;
         while !entries.is_empty() {
@@ -147,11 +147,11 @@ fn apic() -> Option<LocalApic> {
     // base, and the host identity maps this page uncached.
     Some(LocalApic::Local(unsafe { crate::mmio::MmioWindow::new(base, PAGE) }?))
 }
-// Request a VM exit from the selected online cores. The VMX preemption
+// Request a VM exit from the selected online CPUs. The VMX preemption
 // timer also guarantees an exit if an IPI arrives just before guest entry.
 pub fn kick(mask: usize) {
-    for (core, id) in IDS.iter().enumerate() {
-        if mask & (1 << core) != 0 {
+    for (cpu_index, id) in IDS.iter().enumerate() {
+        if mask & (1 << cpu_index) != 0 {
             let _ = ipi(id.load(Relaxed), crate::cpu_tables_and_registers::InterprocessorInterrupt::Nmi);
         }
     }
@@ -185,11 +185,11 @@ fn delay(ticks: u64) {
 struct ProcessorStack<const N: usize>([AtomicU8; N]);
 
 // Boot owns the permanent stacks. The scheduler supplies their size.
-pub struct ProcessorStacks<const N: usize>([ProcessorStack<N>; CORES - 1]);
+pub struct ProcessorStacks<const N: usize>([ProcessorStack<N>; CPU_COUNT - 1]);
 impl<const N: usize> ProcessorStacks<N> {
     pub const fn new() -> Self {
         assert!(N >= 128 * 1024 && N % PAGE == 0);
-        Self([const { ProcessorStack([const { AtomicU8::new(0) }; N]) }; CORES - 1])
+        Self([const { ProcessorStack([const { AtomicU8::new(0) }; N]) }; CPU_COUNT - 1])
     }
 
     pub fn launch_all(&'static self) -> Option<()> {

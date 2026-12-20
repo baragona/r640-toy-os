@@ -93,28 +93,28 @@ closure, after a wake. A position wrapping to an earlier value cannot hide a
 full lap from a conforming paused reader because its acknowledgment bounds
 the producer.
 
-## Idle cores and polling guests
+## Idle CPUs and polling guests
 
 The driver and service poll through 32 empty passes after progress. They then
 yield until a notification or the next millisecond tick. A quiet guest parks
 again after one rescan. This bounds the wait for another poll when DMA or
 a stream position advances without an explicit notification.
 
-Secondary cores sample the wake generation before scanning runnable queues. On
+Secondary CPUs sample the wake generation before scanning runnable queues. On
 CPUs with MONITOR/MWAIT they arm the monitor and recheck the generation before
 sleeping. The generation occupies its own 128-byte block so parking one vCPU
-doesn't wake other cores just by changing a neighboring bit.
+doesn't wake other CPUs just by changing a neighboring bit.
 
-Core zero still polls the clock and wakes the pool every millisecond.
-Cores without MONITOR/MWAIT still spin. Eliminating background CPU use
+CPU zero still polls the clock and wakes the pool every millisecond.
+CPUs without MONITOR/MWAIT still spin. Eliminating background CPU use
 requires a hardware wake source for incoming packets and timer deadlines.
 
 ## Socket reply recovery
 
 Before parking, the vCPU owner publishes its endpoint in a dedicated cache
-line. When the boot core can run that vCPU, it checks the reply position
+line. When the boot CPU can run that vCPU, it checks the reply position
 during queue selection. The service publishes the reply without a CPUID
-exit. Other placements arm a doorbell because their cores can enter MWAIT.
+exit. Other placements arm a doorbell because their CPUs can enter MWAIT.
 The timer also checks each parked position without locking the thread group.
 Only an unread reply warrants taking the lock to confirm the thread still
 owns the pending request. A stale hint cannot authorize delivery. The timer
@@ -145,7 +145,7 @@ The monitor owns a separate read-only-to-members control page with membership,
 a nonrepeating generation and terminal state. Bind rights to region, generation, member
 identity and page set. Validate the grant and its rights on join, leave,
 transfer and revoke. Serialize changes, quiesce affected peers, withdraw stale
-translations on every relevant core, then release-publish the next generation
+translations on every relevant CPU, then release-publish the next generation
 and notify waiters. Reject stale handles and retire on generation exhaustion.
 A device grant also requires DMA quiescence and VT-d invalidation before
 reassignment. Never repurpose a page until access has ended and it is scrubbed.
