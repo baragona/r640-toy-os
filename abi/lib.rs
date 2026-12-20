@@ -10,3 +10,4 @@ pub mod service_request_numbers;
 pub mod unprivileged_identity;
 pub mod guest_layout;
 pub mod topology;
+pub mod image_directory;

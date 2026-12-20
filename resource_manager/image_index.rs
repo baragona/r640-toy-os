@@ -19,25 +19,7 @@ impl ByteSpan {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ImageKind {
-    #[default]
-    Directory,
-    Regular {
-        offset: u64,
-        size: u64,
-    },
-    Symlink,
-    Fifo,
-    Character {
-        major: u64,
-        minor: u64,
-    },
-    Block {
-        major: u64,
-        minor: u64,
-    },
-}
+pub use toy_abi::image_directory::{ImageDirectoryView, ImageEntry, ImageKind};
 
 /// Offset-only records. A hard link keeps the original inode and payload
 /// even if a subsequent layer removes or replaces its name.
@@ -53,19 +35,6 @@ pub struct ImageRecord {
     gid: u64,
     mtime: u64,
     hidden: bool,
-}
-
-#[derive(Debug)]
-pub struct ImageEntry<'a> {
-    pub path: &'a [u8],
-    pub link: &'a [u8],
-    pub pax: &'a [u8],
-    pub inode: usize,
-    pub kind: ImageKind,
-    pub mode: u64,
-    pub uid: u64,
-    pub gid: u64,
-    pub mtime: u64,
 }
 
 impl ImageRecord {
@@ -92,6 +61,9 @@ pub struct ImageIndex<'a> {
 }
 
 impl<'a> ImageIndex<'a> {
+    pub fn write_directory(&self, out: &mut [u8]) -> Option<usize> {
+        toy_abi::image_directory::write_directory(self.entries(), out)
+    }
     pub fn entries(&self) -> impl ExactSizeIterator<Item = ImageEntry<'a>> + '_ {
         self.records.iter().map(|record| record.entry(self.names))
     }

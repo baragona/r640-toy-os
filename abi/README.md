@@ -16,3 +16,4 @@ images can have different grants. Numeric budgets resolve against the
 capacity of the consuming table. The build still chooses image sizes and
 which diagnostic code to include before boot. The launch packet carries
 per-process data such as arguments and environment strings.
+- [image_directory.rs](image_directory.rs) defines the checked read-only image directory shared across address spaces.

@@ -324,6 +324,29 @@ sys.stdout.buffer.write(layer({
     .unwrap();
     assert_eq!(index.payload_bytes, payload.len() as u64);
     assert_eq!(index.entries().len(), 7);
+    let mut directory = [0; 1024];
+    let len = index.write_directory(&mut directory).unwrap();
+    let parse =
+        |bytes: &[u8]| image_index::ImageDirectoryView::parse(bytes, index.payload_bytes).is_some();
+    let view =
+        image_index::ImageDirectoryView::parse(&directory[..len], index.payload_bytes).unwrap();
+    assert!(view.entries().eq(index.entries()));
+    for entry in index.entries() {
+        assert_eq!(view.lookup(entry.path), Some(entry));
+    }
+    assert!(view.lookup(b"d/old").is_none());
+    assert!(image_index::ImageDirectoryView::parse(&directory[..len], 0).is_none());
+    assert!(!parse(&directory[..len + 1]));
+    for end in 0..len {
+        assert!(!parse(&directory[..end]));
+    }
+    let mut corrupt = directory;
+    corrupt[..8].fill(255);
+    assert!(!parse(&corrupt[..len]));
+    let start = directory.windows(6).position(|w| w == b"d/file").unwrap();
+    directory[start] = b'/';
+    assert!(!parse(&directory[..len]));
+    assert!(index.write_directory(&mut directory[..len - 1]).is_none());
     for path in [
         b"d/old".as_slice(),
         b"gone/deep/path",
