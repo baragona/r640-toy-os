@@ -838,6 +838,32 @@ fn check_socket_options_and_ioctl(ram: &GuestRam, service: &RpcEndpoint<'_>, dst
         assert!(ram.read(dst, &mut value));
         assert_eq!(value, if len < 4 { [99; 4] } else { [0; 4] });
     }
+    for n in [3, 4, 5] {
+        let mut process = SyscallState::new(0);
+        let mut regs = [0; 15];
+        regs[0] = IOCTL;
+        regs[4] = FIONREAD;
+        regs[3] = u64::MAX;
+        assert_eq!(process.call(ram, &mut regs), Some(true));
+        assert_eq!(regs[0] as i64, -14);
+        assert!(process.pending.is_none());
+        assert!(ram.write(dst, &[99; 4]));
+        regs[0] = IOCTL;
+        regs[3] = dst as u64;
+        assert_eq!(process.call(ram, &mut regs), Some(true));
+        let mut msg = [0; HEADER];
+        assert_eq!(service.receive(&mut msg), ReceiveResult::Message(HEADER));
+        assert_eq!(word(&msg, 2), Some(FIONREAD));
+        assert_eq!(word(&msg, 3), Some(0));
+        let mut reply = [0; 13];
+        reply[8..12].copy_from_slice(&60i32.to_ne_bytes());
+        assert!(service.send(&reply[..8 + n]));
+        assert!(process.ready(ram, &mut regs[0]));
+        assert_eq!(regs[0] as i64, if n == 4 { 0 } else { -5 });
+        let mut value = [0; 4];
+        assert!(ram.read(dst, &mut value));
+        assert_eq!(value, if n == 4 { 60i32.to_ne_bytes() } else { [99; 4] });
+    }
     // An unknown ioctl must not dereference or expose the third argument.
     for command in [FIONBIO, FIOASYNC, u64::MAX] {
         let mut process = SyscallState::new(0);

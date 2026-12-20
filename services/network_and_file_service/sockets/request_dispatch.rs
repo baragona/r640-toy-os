@@ -116,6 +116,17 @@ impl SocketService<'_> {
             {
                 -88
             }
+            IOCTL if b == FIONREAD => match request.stream.state {
+                LocalConnectionState::Connected(link) => {
+                    let count = self.streams.get(index)?.incoming.unread_bytes(&link.stream());
+                    let Some(n) = count else { return Some(CallOutcome::Complete(-5)); };
+                    self.reply.get_mut(8..12)?.copy_from_slice(&n.to_ne_bytes());
+                    effects.copied = size_of::<i32>();
+                    0
+                }
+                LocalConnectionState::Inactive | LocalConnectionState::Connecting(_)
+                | LocalConnectionState::Refused => -25,
+            },
             IOCTL if b == FIOASYNC => self.events.set_async(fd, c != 0),
             IOCTL => -25,
             FCNTL if b == F_SETOWN => self.events.set_async_owner(fd, c, self.process_id(process)),

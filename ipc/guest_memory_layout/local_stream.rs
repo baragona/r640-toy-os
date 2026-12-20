@@ -253,6 +253,13 @@ impl<'a> LocalStream<'a> {
         else { self.remote_state.load(Acquire) }
     }
 
+    pub(super) fn unread_bytes(&self, buffered: usize) -> Option<usize> {
+        if self.revoked() || self.local_state.load(Relaxed) & READ_CLOSED != 0 {
+            return Some(0);
+        }
+        buffered.checked_add(self.data.incoming().available().ok()?)
+    }
+
     pub(super) fn incoming_full(&self) -> bool {
         self.data.incoming().available() == Ok(self.data.peer.payload.len())
     }

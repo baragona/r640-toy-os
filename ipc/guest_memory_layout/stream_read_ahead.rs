@@ -23,6 +23,11 @@ impl ReadAhead {
         n != 0
     }
 
+    /// Count privately buffered bytes and the peer's validated publication once.
+    pub fn unread_bytes(&self, stream: &LocalStream<'_>) -> Option<i32> {
+        i32::try_from(stream.unread_bytes(self.len)?).ok()
+    }
+
     pub fn readiness(&self, stream: &LocalStream<'_>) -> u32 {
         self.readiness_with_position(stream).0
     }

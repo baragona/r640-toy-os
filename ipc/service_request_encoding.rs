@@ -11,6 +11,7 @@ pub use service_request_numbers::*;
 // Internal lookup only. The service returns bytes, never an executable grant.
 pub const SCRIPT_HEADER: u64 = 59;
 pub const SCRIPT_BYTES: usize = 256;
+pub const FIONREAD: u64 = 0x541b;
 pub const FIONBIO: u64 = 0x5421;
 pub const FIOASYNC: u64 = 0x5452;
 // Only these requests have a known input pointer. No guest address is

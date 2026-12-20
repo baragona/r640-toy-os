@@ -30,6 +30,13 @@ impl ServiceRequest {
     fn marshal_ioctl(&mut self, ram: &GuestRam) -> Option<i32> {
         let [_, _, b, c] = self.args;
         self.args[3] = 0;
+        if b == FIONREAD {
+            let Ok(dst) = usize::try_from(c) else { return Some(14); };
+            let len = size_of::<i32>();
+            if !ram.user_range(dst, len, true) { return Some(14); }
+            self.expected = PendingReply::buffer(OutputLayout::Fixed, dst, len);
+            return None;
+        }
         if ioctl_reads_int(b) {
             let mut input = [0; size_of::<u32>()];
             ram.copy_in(c as usize, &mut input).map(|()| {

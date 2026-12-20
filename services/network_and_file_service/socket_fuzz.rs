@@ -1163,6 +1163,12 @@ fn granted_stream_edges(
     let poll = [EPOLL_PWAIT, ep, 1, 0];
     interest[..4].copy_from_slice(&4u32.to_le_bytes());
     assert_eq!(request(service, 0, poll, &[]), (1, interest.to_vec()));
+    let available = [IOCTL, fd, FIONREAD, 0];
+    assert_eq!(peer.write(&[5; 1084]), Ok(1084));
+    assert_eq!(request(service, 0, [READ, fd, 0, 1024], &[]), (1024, vec![5; 1024]));
+    assert_eq!(request(service, 0, available, &[]), (0, 60i32.to_ne_bytes().to_vec()));
+    assert_eq!(request(service, 0, [READ, fd, 0, 60], &[]), (60, vec![5; 60]));
+    assert_eq!(request(service, 0, available, &[]), (0, 0i32.to_ne_bytes().to_vec()));
     // Do not poll the full ring. The next wait sees only the restored credit.
     let mut total = 0;
     for _ in 0..8 {
