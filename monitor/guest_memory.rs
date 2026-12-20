@@ -1521,7 +1521,7 @@ impl ExtendedPageTable {
             MemoryReset::Reclaim => (0..0, LINUX_END),
         };
         ram.release_shared();
-        // The capability manager owns the optional grant window across exec.
+        // The right manager owns the optional grant window across exec.
         // RpcPage frames live outside Ram and keep their own lifetime.
         for (index, page) in ram.0.chunks_exact(PAGE).enumerate() {
             if !grants.contains(&index) {

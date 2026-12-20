@@ -2,9 +2,9 @@
 //! Resource manager requests, container lifetime and hardware assignment.
 use super::{
     ASSIGN_DEVICE, ASSIGN_MEMORY, ATTACH_PROCESS_VM, ATTACH_SERVICE_VM, BELLS, BIND_REPLY,
-    CANCEL_MEMORY, CAPS, CHECK_TABLES, COMPANION_PROCESS, COMPONENTS, CONTAINER_EXEC_STATUS,
-    CONTAINER_OWNER, CONTAINER_TOKEN, CORES, CPUID_EXIT, CREATE_CONTAINER, CapabilityRight,
-    CapabilityTable, ComponentKind, ContainerGrants, ContainerId, DEVICE_HANDLE, DIAGNOSTIC, EPTS,
+    CANCEL_MEMORY, RIGHT_TABLES, CHECK_TABLES, COMPANION_PROCESS, COMPONENTS, CONTAINER_EXEC_STATUS,
+    CONTAINER_OWNER, CONTAINER_TOKEN, CORES, CPUID_EXIT, CREATE_CONTAINER, GrantRight,
+    RightTable, ComponentKind, ContainerGrants, ContainerId, DEVICE_HANDLE, DIAGNOSTIC, EPTS,
     EXEC_CONTAINER, handoff, EXEC_RUNNING, EXTRA_VMS, EndpointIndex, ExtendedPageTable,
     FIND_CONTROL, FIND_DEVICE, FIND_NAMESPACE, FIND_RPC_ENDPOINT, FREE_PAGE_POOL, ForkState,
     GRANT, GRANT_PAGE_COUNT, GuestRam, LINUX_ID, MANAGER_HANDLES,
@@ -12,7 +12,7 @@ use super::{
     ORIGINAL_VMS, Ordering, PAGE_BASE, PEER_ENDPOINTS, PEER_RPC_ENDPOINT_HANDLE, QUEUE_BASES, RAM,
     REMAINING_COUNT, REVOKE, RPC_ENDPOINT_BASE, RuntimeRequest, SET_QUANTUM, STOP_CONTAINER,
     THREADS, TIMER_EXIT, UNBIND_REPLY, UPSTREAM_PROCESS, VCPUS, VCPU_SCHEDULES, VM_COUNT,
-    VM_SCHEDULES, VmId, WAIT, WAIT_HANDLE, affinity, capabilities, change_grant, cpu_storage,
+    VM_SCHEDULES, VmId, WAIT, WAIT_HANDLE, affinity, rights, change_grant, cpu_storage,
     exec_arguments, exit_dispatch, guest_memory, guest_memory_layout, init_vcpu, initialize_image,
     pci_configuration, same_container, serial_progress_log, start_application_processors,
     thread_group, vcpu_lifecycle, vmx,
@@ -20,7 +20,7 @@ use super::{
 
 pub(super) struct ResourceManagerState {
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments<VCPUS>,
-    containers: capabilities::ContainerTable<VM_COUNT>,
+    containers: rights::ContainerTable<VM_COUNT>,
     exec_request: exec_arguments::ExecArguments,
     exec_receipts: [vcpu_lifecycle::ExecReceipt; VM_COUNT],
     page_pools: [Option<PagePoolReservation>; COMPONENTS.len()],
@@ -28,11 +28,11 @@ pub(super) struct ResourceManagerState {
     created: [bool; VCPUS],
     cpu: vmx::VirtualCpu,
     ept: ExtendedPageTable,
-    authority: CapabilityTable<{ MANAGER_HANDLES }>,
+    authority: RightTable<{ MANAGER_HANDLES }>,
 }
 pub(super) static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(ResourceManagerState {
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments::new(),
-    containers: capabilities::ContainerTable::new(),
+    containers: rights::ContainerTable::new(),
     exec_request: exec_arguments::ExecArguments::new(),
     exec_receipts: [const { vcpu_lifecycle::ExecReceipt::new() }; VM_COUNT],
     page_pools: [None; COMPONENTS.len()],
@@ -40,17 +40,17 @@ pub(super) static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(
     created: [false; VCPUS],
     cpu: vmx::VirtualCpu::new(),
     ept: ExtendedPageTable::new(),
-    authority: CapabilityTable::new(),
+    authority: RightTable::new(),
 });
 static MANAGER_RAM: GuestRam = GuestRam::new();
 impl ResourceManagerState {
     pub(super) fn configure(&mut self, hw: &vmx::VmxHardware, capacities: [usize; ORIGINAL_VMS]) -> Option<()> {
-        self.authority.install(WAIT_HANDLE as usize, CapabilityRight::Wait)?;
+        self.authority.install(WAIT_HANDLE as usize, GrantRight::Wait)?;
         let all_cores = u32::MAX >> (32 - CORES);
         for (vm, vcpus) in capacities.into_iter().enumerate() {
             let cores = if COMPONENTS[vm] == ComponentKind::NicDriver {
                 self.authority
-                    .install(DEVICE_HANDLE, CapabilityRight::DeviceGrant { vm: VmId(vm) })?;
+                    .install(DEVICE_HANDLE, GrantRight::DeviceGrant { vm: VmId(vm) })?;
                 1
             } else {
                 all_cores
@@ -58,20 +58,20 @@ impl ResourceManagerState {
             for index in 0..GRANT_PAGE_COUNT {
                 self.authority.install(
                     PAGE_BASE as usize + vm * GRANT_PAGE_COUNT + index,
-                    CapabilityRight::Page { vm: VmId(vm), index },
+                    GrantRight::Page { vm: VmId(vm), index },
                 )?;
             }
             self.authority
-                .install(NAMESPACE_BASE + vm, CapabilityRight::Namespace(VmId(vm)))?;
+                .install(NAMESPACE_BASE + vm, GrantRight::Namespace(VmId(vm)))?;
             self.authority
-                .install(vm, CapabilityRight::Schedule { vm: VmId(vm), vcpus, cores })?;
+                .install(vm, GrantRight::Schedule { vm: VmId(vm), vcpus, cores })?;
         }
         for fork_vm in 0..guest_memory_layout::FORK_VM_COUNT {
             let vm = ORIGINAL_VMS + fork_vm;
             let handle = guest_memory_layout::FORK_VM_SCHEDULE + fork_vm;
             self.authority.install(
                 handle,
-                CapabilityRight::Schedule {
+                GrantRight::Schedule {
                     vm: VmId(vm),
                     vcpus: guest_memory_layout::FORK_VM_VCPU_COUNT,
                     cores: all_cores,
@@ -79,7 +79,7 @@ impl ResourceManagerState {
             )?;
             self.authority.install(
                 handle + guest_memory_layout::FORK_VM_COUNT,
-                CapabilityRight::Namespace(VmId(vm)),
+                GrantRight::Namespace(VmId(vm)),
             )?;
         }
         for n in 0..EXTRA_VMS {
@@ -87,14 +87,14 @@ impl ResourceManagerState {
             let handle = guest_memory_layout::ADDITIONAL_SCHEDULE + n;
             self.authority.install(
                 handle,
-                CapabilityRight::Schedule {
+                GrantRight::Schedule {
                     vm: VmId(vm),
                     vcpus: 1,
                     cores: all_cores,
                 },
             )?;
             self.authority
-                .install(handle + EXTRA_VMS, CapabilityRight::Namespace(VmId(vm)))?;
+                .install(handle + EXTRA_VMS, GrantRight::Namespace(VmId(vm)))?;
         }
         if guest_memory_layout::COMPANION_SERVICE {
             let client = if guest_memory_layout::PAIR_COPY {
@@ -103,35 +103,35 @@ impl ResourceManagerState {
                 COMPANION_PROCESS
             };
             self.authority
-                .install(MANAGER_HANDLES - 1, CapabilityRight::Signal(VmId(client)))?;
+                .install(MANAGER_HANDLES - 1, GrantRight::Signal(VmId(client)))?;
         }
         for endpoint_offset in 0..guest_memory_layout::ADDITIONAL_ENDPOINTS {
             self.authority.install(
                 PEER_RPC_ENDPOINT_HANDLE + PEER_ENDPOINTS + endpoint_offset,
-                CapabilityRight::RpcEndpoint(EndpointIndex(guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE + endpoint_offset)),
+                GrantRight::RpcEndpoint(EndpointIndex(guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE + endpoint_offset)),
             )?;
         }
         for page_pool_index in 0..guest_memory::PAGE_POOLS {
             self.authority
-                .install(MEMORY_BASE + page_pool_index, CapabilityRight::PagePool(page_pool_index))?;
+                .install(MEMORY_BASE + page_pool_index, GrantRight::PagePool(page_pool_index))?;
         }
         for endpoint_index in 0..guest_memory_layout::APPLICATION_ENDPOINTS {
             self.authority
-                .install(RPC_ENDPOINT_BASE + endpoint_index, CapabilityRight::RpcEndpoint(EndpointIndex(endpoint_index)))?;
+                .install(RPC_ENDPOINT_BASE + endpoint_index, GrantRight::RpcEndpoint(EndpointIndex(endpoint_index)))?;
         }
         for endpoint_offset in 0..PEER_ENDPOINTS {
             self.authority.install(
                 PEER_RPC_ENDPOINT_HANDLE + endpoint_offset,
-                CapabilityRight::RpcEndpoint(EndpointIndex(guest_memory_layout::SOCKET_ENDPOINTS + endpoint_offset)),
+                GrantRight::RpcEndpoint(EndpointIndex(guest_memory_layout::SOCKET_ENDPOINTS + endpoint_offset)),
             )?;
         }
         for id in 0..ORIGINAL_VMS {
             const RETIRE_BASE: usize = 40;
             const SIGNAL_BASE: usize = 11;
             self.authority
-                .install(RETIRE_BASE + id, CapabilityRight::Retire(VmId(id)))?;
+                .install(RETIRE_BASE + id, GrantRight::Retire(VmId(id)))?;
             self.authority
-                .install(SIGNAL_BASE + id, CapabilityRight::Signal(VmId(id)))?;
+                .install(SIGNAL_BASE + id, GrantRight::Signal(VmId(id)))?;
         }
         self.ept.init(
             &MANAGER_RAM,
@@ -152,16 +152,16 @@ impl ResourceManagerState {
     fn reply_binding(&mut self, op: u32, value: u32) -> Option<u32> {
         if op == UNBIND_REPLY {
             vcpu_lifecycle::unbind_reply(&mut self.authority, value, |right| {
-                CAPS.iter()
-                    .any(|caps| caps.wait(|space| space.contains(right)))
+                RIGHT_TABLES.iter()
+                    .any(|right_table| right_table.wait(|space| space.contains(right)))
             })?;
             return Some(0);
         }
         {
-            let CapabilityRight::Schedule { vm: VmId(vm), .. } = self.authority.get(u64::from(op & 255))? else {
+            let GrantRight::Schedule { vm: VmId(vm), .. } = self.authority.get(u64::from(op & 255))? else {
                 return None;
             };
-            let CapabilityRight::RpcEndpoint(EndpointIndex(endpoint_index)) = self.authority.get(u64::from(value >> 8))? else {
+            let GrantRight::RpcEndpoint(EndpointIndex(endpoint_index)) = self.authority.get(u64::from(value >> 8))? else {
                 return None;
             };
             let local_endpoint = RAM[vm].rpc_endpoints().local_reply_index(endpoint_index)?;
@@ -179,14 +179,14 @@ impl ResourceManagerState {
         Some(0)
     }
     fn transfer(&self, op: u32, operand: u32) -> Option<u32> {
-        let t = capabilities::CapabilityTransfer::resolve(&self.authority, u64::from(op & 255), operand)?;
+        let t = rights::RightTransfer::resolve(&self.authority, u64::from(op & 255), operand)?;
         let vm = t.vm.0;
-        let caps = CAPS.get(vm)?;
+        let right_table = RIGHT_TABLES.get(vm)?;
         if op & !255 == REVOKE {
             let _closed = t
                 .is_page()
                 .then(|| VM_SCHEDULES[vm].translations.stop(start_application_processors::kick));
-            caps.wait(|space| {
+            right_table.wait(|space| {
                 t.revoke(space, |index| {
                     EPTS[vm].wait(|ept| ept.set_grant(&RAM[vm], index, None))
                 })
@@ -197,7 +197,7 @@ impl ResourceManagerState {
             {
                 return None;
             }
-            caps.wait(|space| t.grant(space))?;
+            right_table.wait(|space| t.grant(space))?;
         }
         Some(0)
     }
@@ -205,7 +205,7 @@ impl ResourceManagerState {
     // core and run() selects it again after other vCPUs have used the CPU.
     fn create_container(&mut self, packet: u32) -> Option<ContainerId> {
         let (namespace, grants) = ContainerGrants::decode_launch(packet)?;
-        let CapabilityRight::Namespace(owner @ VmId(vm)) = self.authority.get(namespace.into())? else {
+        let GrantRight::Namespace(owner @ VmId(vm)) = self.authority.get(namespace.into())? else {
             return None;
         };
         if !COMPONENTS[vm].uses_linux_shim() || self.created[QUEUE_BASES[vm]]
@@ -217,7 +217,7 @@ impl ResourceManagerState {
 
     fn attach_container_vm(&self, op: u32, namespace: u32) -> Option<()> {
         let (owner, grants) = self.containers.lookup(ContainerId::from_leaf(op)?)?;
-        let CapabilityRight::Namespace(VmId(vm)) = self.authority.get(namespace.into())? else {
+        let GrantRight::Namespace(VmId(vm)) = self.authority.get(namespace.into())? else {
             return None;
         };
         let component = COMPONENTS[vm];
@@ -233,11 +233,11 @@ impl ResourceManagerState {
     }
 
     fn reclaim_container(&mut self, owner: usize) -> Option<()> {
-        for (vm, caps) in CAPS.iter().enumerate() {
+        for (vm, right_table) in RIGHT_TABLES.iter().enumerate() {
             if !same_container(vm, owner) { continue; }
             let _closed =
                 VM_SCHEDULES[vm].translations.stop(start_application_processors::kick);
-            caps.wait(|space| *space = CapabilityTable::new());
+            right_table.wait(|space| *space = RightTable::new());
             VM_SCHEDULES[vm].exec_generation.store(0, Ordering::Relaxed);
             VM_SCHEDULES[vm].executable.store(usize::MAX, Ordering::Relaxed);
             if !self.created[QUEUE_BASES[vm]] {
@@ -338,7 +338,7 @@ impl ResourceManagerState {
         let value = self.cpu.regs.gpr[2] as u32;
         let (result, secondary_result) = match RuntimeRequest::decode(&self.authority, op, value) {
             Some(request) => self.runtime_call(hw, request)?,
-            None => self.capability_call(nic, op, value)?,
+            None => self.handle_right_call(nic, op, value)?,
         };
         if DIAGNOSTIC && result != u32::MAX {
             let offset = match op & !255 {
@@ -495,7 +495,7 @@ impl ResourceManagerState {
         })
     }
 
-    fn capability_call(&mut self, nic: &mut NicAssignment, op: u32, value: u32) -> Option<(u32, u32)> {
+    fn handle_right_call(&mut self, nic: &mut NicAssignment, op: u32, value: u32) -> Option<(u32, u32)> {
         let mut secondary_result = 0;
         let result = match op {
             _ if op & !255 == FIND_CONTROL && value == 0 => {
@@ -542,7 +542,7 @@ impl ResourceManagerState {
             }
             _ if matches!(op & !255, ASSIGN_MEMORY | CANCEL_MEMORY) => {
                 match self.authority.get(u64::from(op & 255)) {
-                    Some(CapabilityRight::Namespace(VmId(vm)))
+                    Some(GrantRight::Namespace(VmId(vm)))
                         if COMPONENTS[vm].uses_linux_shim() && !self.created[QUEUE_BASES[vm]] =>
                     {
                         let reservation = &mut self.page_pools[vm];
@@ -583,14 +583,14 @@ impl ResourceManagerState {
     fn assign_device(&mut self, nic: &mut NicAssignment, op: u32, value: u32) -> u32 {
         let ns = u64::from(op & 255);
         match self.authority.get(ns) {
-            Some(CapabilityRight::Namespace(VmId(vm)))
+            Some(GrantRight::Namespace(VmId(vm)))
                 if COMPONENTS[vm] == ComponentKind::NicDriver && VM_SCHEDULES[vm].remaining.load(Ordering::Relaxed) != 0 =>
             {
-                CAPS[vm]
+                RIGHT_TABLES[vm]
                     .wait(|dest| {
                         let mut issuer = self.authority;
                         let mut target = *dest;
-                        capabilities::assign_device(
+                        rights::assign_device(
                             &mut issuer,
                             ns,
                             value as usize,

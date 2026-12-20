@@ -143,7 +143,7 @@ pinned pages and does not provide dynamic revocation.
 
 The monitor owns a separate read-only-to-members control page with membership,
 a nonrepeating generation and terminal state. Bind rights to region, generation, member
-identity and page set. Validate capability and rights on join, leave,
+identity and page set. Validate the grant and its rights on join, leave,
 transfer and revoke. Serialize changes, quiesce affected peers, withdraw stale
 translations on every relevant core, then release-publish the next generation
 and notify waiters. Reject stale handles and retire on generation exhaustion.

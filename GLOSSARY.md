@@ -27,8 +27,8 @@ the old one.
 | vm | One EPT address space and its vCPUs. A domain has one or more VMs | | |
 | vcpu | Schedulable virtual CPU context | | |
 | vcpu_ref | A VM and a vCPU number within it. The monitor resolves this pair to a host-local VcpuId | =vcpu_target =vcputarget | |
-| capability | One permitted operation, such as read, write, map, execute or notify | | right |
-| grant | A domain's revocable capabilities over one region, device or endpoint | | |
+| right | One permitted operation, such as read, write, map, execute or notify | =capabilities =capabilityright =capabilitytable =capabilitytransfer =capability_call | |
+| grant | A domain's revocable rights over one region, device or endpoint | | |
 | launch_grants | Grants a process receives at launch: endpoints, memory, thread budget and exec permission | =processbinding =process_grants =processgrants | |
 | image_budget | Image layout selection, thread and reply budgets and exec permission used to derive process grants | =image_grant =imagegrant | |
 | process_state | Runtime lifecycle of a process, kept separate from its grants | | |

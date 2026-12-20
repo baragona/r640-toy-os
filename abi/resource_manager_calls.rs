@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Private CPUID hypercall ABI for the resource manager: quanta, affinity, grants, revocation, page maps and waits.
 // Subleaf is the requested value. The low byte of each leaf selects a
-// scheduling capability in the manager's private namespace.
+// scheduling right in the manager's private namespace.
 pub const SET_QUANTUM: u32 = 0x4000_7100;
 pub const SET_AFFINITY: u32 = 0x4000_7200;
 // EAX returns the vCPU limit and EBX the allowed logical-core mask.
@@ -12,7 +12,7 @@ pub const WAIT_HANDLE: u32 = 5;
 pub const REMAINING_COUNT: u32 = 0x4000_7700;
 pub const GRANT: u32 = 0x4000_7800;
 pub const REVOKE: u32 = 0x4000_7900;
-// The selected scheduling capability identifies the VM. Return the handle of
+// The selected scheduling right identifies the VM. Return the handle of
 // its namespace if the caller holds one.
 pub const FIND_NAMESPACE: u32 = 0x4000_8f00;
 // Select a scheduling handle. EAX and EBX return the signal and retire
@@ -73,7 +73,7 @@ pub const EXEC_FAULTED: u32 = 257;
 // Bind a dedicated service namespace before provisioning its first vCPU.
 pub const ATTACH_SERVICE_VM: u32 = 0x4400_0000;
 // Repeat while the return value counts live vCPUs. Zero completes teardown:
-// revoke capabilities and storage, release threads, scrub RAM and return
+// revoke rights and storage, release threads, scrub RAM and return
 // memory banks and VMCS slots. A group that never created a VM can be
 // created again with a fresh token. Launched groups keep their VM identities,
 // queue IDs and IPC endpoints sealed until reboot.

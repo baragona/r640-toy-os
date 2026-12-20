@@ -5,7 +5,7 @@
 use crate::guest_memory_layout::LAUNCH;
 use crate::guest_memory_layout::LaunchGrants;
 use super::{
-    capabilities::{self, PagePoolReservation, ContainerId, ContainerMembership, CapabilityRight, CapabilityTable, EndpointIndex, VmId},
+    rights::{self, PagePoolReservation, ContainerId, ContainerMembership, GrantRight, RightTable, EndpointIndex, VmId},
     core_rendezvous, exec_arguments,
     exit_dispatch::{self, CPUID_EXIT, PAUSE_EXIT, RDTSC_EXIT, TIMER_EXIT},
     fork_state::{ForkState, ProcessHandoff, ReservedGroup, ReservedGroups},
@@ -478,9 +478,9 @@ fn service_timers(ms: u64) {
     BELLS.tick();
 }
 
-const CAPABILITY_COUNT: usize =
+const RIGHT_COUNT: usize =
     guest_memory_layout::SOCKET_BELL_BASE as usize + guest_memory_layout::SOCKET_ENDPOINTS;
-static CAPS: [MonitorLock<CapabilityTable<CAPABILITY_COUNT>>; VM_COUNT] = [const { MonitorLock::new(CapabilityTable::new()) }; VM_COUNT];
+static RIGHT_TABLES: [MonitorLock<RightTable<RIGHT_COUNT>>; VM_COUNT] = [const { MonitorLock::new(RightTable::new()) }; VM_COUNT];
 
 // A queue bank is a VM namespace. The current images retain their original
 // external vCPU numbers for the guest ABI and hardware diagnostics.
@@ -1659,7 +1659,7 @@ fn record_peer_stop(peers: usize) {
 }
 
 fn handle_mapping_call(cpu: &mut vmx::VirtualCpu, id: usize, op: u32) -> Option<()> {
-    let caps = &CAPS[vm_index(id)];
+    let right_table = &RIGHT_TABLES[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     let vm = vm_index(id);
     let access = match op & !255 {
@@ -1668,19 +1668,19 @@ fn handle_mapping_call(cpu: &mut vmx::VirtualCpu, id: usize, op: u32) -> Option<
         _ => None,
     };
     // Close admission before checking the handle. An authorized call
-    // and its EPT update are serialized against capability revocation.
+    // and its EPT update are serialized against right revocation.
     let handle = u64::from(op & 255);
     if cpu.regs.gpr[2] != 0
-        || !caps.wait(
-            |s| matches!(s.get(handle), Some(CapabilityRight::Page { vm: VmId(owner), .. }) if owner == vm),
+        || !right_table.wait(
+            |s| matches!(s.get(handle), Some(GrantRight::Page { vm: VmId(owner), .. }) if owner == vm),
         )
     {
         cpu.regs.gpr[..4].copy_from_slice(&[u64::from(u32::MAX), 0, 0, 0]);
         return vmx::advance();
     }
     let _closed = VM_SCHEDULES[vm].translations.stop(start_application_processors::kick);
-    let ok = caps.wait(|s| match s.get(handle) {
-        Some(CapabilityRight::Page { vm: VmId(owner), index }) if owner == vm => {
+    let ok = right_table.wait(|s| match s.get(handle) {
+        Some(GrantRight::Page { vm: VmId(owner), index }) if owner == vm => {
             EPTS[vm].wait(|ept| ept.set_grant(ram, index, access))
         }
         _ => None,
@@ -1698,10 +1698,10 @@ fn handle_mapping_call(cpu: &mut vmx::VirtualCpu, id: usize, op: u32) -> Option<
 }
 
 fn handle_retirement_call(cpu: &mut vmx::VirtualCpu, id: usize) -> Option<()> {
-    let caps = &CAPS[vm_index(id)];
-    let accepted = caps
+    let right_table = &RIGHT_TABLES[vm_index(id)];
+    let accepted = right_table
         .wait(|space| {
-            let CapabilityRight::Retire(VmId(target)) = space.get(cpu.regs.gpr[2])? else {
+            let GrantRight::Retire(VmId(target)) = space.get(cpu.regs.gpr[2])? else {
                 return None;
             };
             VCPU_SCHEDULES.get(*QUEUE_BASES.get(target)?)?.admission
@@ -1716,12 +1716,12 @@ fn handle_retirement_call(cpu: &mut vmx::VirtualCpu, id: usize) -> Option<()> {
 }
 
 fn ring_doorbell(cpu: &mut vmx::VirtualCpu, id: usize) -> Option<bool> {
-    let caps = &CAPS[vm_index(id)];
+    let right_table = &RIGHT_TABLES[vm_index(id)];
     let ram = &RAM[vm_index(id)];
-    let handled = caps.wait(|space| {
+    let handled = right_table.wait(|space| {
         match space.get(cpu.regs.gpr[2]) {
-            Some(CapabilityRight::Signal(VmId(target))) => BELLS.ring(*QUEUE_BASES.get(target)?),
-            Some(CapabilityRight::Reply { endpoint_index, vcpu }) => {
+            Some(GrantRight::Signal(VmId(target))) => BELLS.ring(*QUEUE_BASES.get(target)?),
+            Some(GrantRight::Reply { endpoint_index, vcpu }) => {
                 let vcpu = vcpu.0;
                 if !core::ptr::eq(ram.rpc_endpoints(), RAM.get(vm_index(vcpu))?.rpc_endpoints()) {
                     return None;
@@ -1745,10 +1745,10 @@ fn ring_doorbell(cpu: &mut vmx::VirtualCpu, id: usize) -> Option<bool> {
 }
 
 fn park_waiter(id: usize) -> Option<bool> {
-    let caps = &CAPS[vm_index(id)];
+    let right_table = &RIGHT_TABLES[vm_index(id)];
     let ram = &RAM[vm_index(id)];
-    let parked = caps.wait(|space| {
-        if space.get(0) != Some(CapabilityRight::Wait) {
+    let parked = right_table.wait(|space| {
+        if space.get(0) != Some(GrantRight::Wait) {
             return Some(false);
         }
         let rip = vmx::read(vmcs_fields::GUEST_RIP)? as usize;
@@ -1764,7 +1764,7 @@ fn park_waiter(id: usize) -> Option<bool> {
 
 fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I350Device>) -> Option<bool> {
     let role = COMPONENTS[vm_index(id)];
-    let caps = &CAPS[vm_index(id)];
+    let right_table = &RIGHT_TABLES[vm_index(id)];
     let op = cpu.regs.gpr[0] as u32;
     if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
         handle_mapping_call(cpu, id, op)?;
@@ -1786,7 +1786,7 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
         vmx::advance()?;
     } else if role.uses_linux_shim() {
         exit_dispatch::linux_cpuid(&mut cpu.regs)?;
-    } else if op == nic_driver_calls::LEAF && caps.wait(|space| space.get(0)) == Some(CapabilityRight::Device) {
+    } else if op == nic_driver_calls::LEAF && right_table.wait(|space| space.get(0)) == Some(GrantRight::Device) {
         let command = cpu.regs.gpr[2] as u32;
         let Some(result) = device.and_then(|d| d.call(command)) else { return Some(false) };
         if (nic_driver_calls::RX_TAIL..nic_driver_calls::TX_TAIL).contains(&command)

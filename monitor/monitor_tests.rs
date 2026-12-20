@@ -11,7 +11,7 @@ use guest_memory::launch_packet_limits;
 use toy_linux_abi::initial_user_stack;
 mod boot;
 use boot::*;
-mod capabilities;
+mod rights;
 mod generation;
 mod fork_state;
 use toy_abi::resource_manager_calls;
@@ -71,18 +71,18 @@ fn suspension_covers_a_core_that_observed_readiness_before_the_stop() {
 
 #[test]
 fn last_page_handle_revokes_the_live_ept_leaf() {
-    use capabilities::{CapabilityRight, CapabilityTable, CapabilityTransfer, VmId};
+    use rights::{GrantRight, RightTable, RightTransfer, VmId};
     use resource_manager_calls::PAGE_WINDOW;
     static RAM: GuestRam = GuestRam::new();
     let mut ept = ExtendedPageTable::new();
     let role = guest_memory_layout::ComponentKind::ResourceManager;
     ept.init(&RAM, role, include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf"))).unwrap();
-    let mut issuer = CapabilityTable::<2>::new();
-    issuer.install(0, CapabilityRight::Namespace(VmId(1))).unwrap();
-    issuer.install(1, CapabilityRight::Page { vm: VmId(1), index: 0 }).unwrap();
-    let mut dest = CapabilityTable::<2>::new();
-    let first = CapabilityTransfer::resolve(&issuer, 0, 0x100).unwrap();
-    let second = CapabilityTransfer::resolve(&issuer, 0, 0x101).unwrap();
+    let mut issuer = RightTable::<2>::new();
+    issuer.install(0, GrantRight::Namespace(VmId(1))).unwrap();
+    issuer.install(1, GrantRight::Page { vm: VmId(1), index: 0 }).unwrap();
+    let mut dest = RightTable::<2>::new();
+    let first = RightTransfer::resolve(&issuer, 0, 0x100).unwrap();
+    let second = RightTransfer::resolve(&issuer, 0, 0x101).unwrap();
     first.grant(&mut dest).unwrap();
     second.grant(&mut dest).unwrap();
     ept.set_grant(&RAM, 0, Some(true)).unwrap();

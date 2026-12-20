@@ -11,7 +11,7 @@
 
 mod boot;
 use boot::*;
-mod capabilities;
+mod rights;
 mod generation;
 mod fork_state;
 use toy_abi::resource_manager_calls;

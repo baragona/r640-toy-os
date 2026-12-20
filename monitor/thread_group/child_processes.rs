@@ -261,7 +261,7 @@ fn breakpoint_terminates_the_fork_vm_and_delivers_sigtrap_once() {
     }
 }
 
-use super::super::capabilities::VmId;
+use super::super::rights::VmId;
 
 // A child can outlive its parent's VM assignment. Keep the VM index for
 // routing exit reports, but compare both fields for process membership.

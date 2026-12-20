@@ -150,7 +150,7 @@ fn validate_launch() {
         !(storage_pair || stream_writer || fork_child || guest_memory_layout::PRIVATE_ETHERNET)
             || scheduling_policy::VCPUS[3] > 0
     );
-    // Cancel before installing capabilities or starting any member. The
+    // Cancel before installing rights or starting any member. The
     // normal boot below must be able to reclaim the same namespace and bank.
     #[cfg(linux_diagnostic)]
     if guest_memory_layout::PRIVATE_ETHERNET {
