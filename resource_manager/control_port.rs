@@ -42,7 +42,10 @@ impl ControlPort {
             bytes: &self.bytes, published: &self.published, acknowledged: &self.acknowledged,
         };
         let result = match reader.read_frame(buffer, &self.length, |_| true) {
-            Ok(Some(len)) => verify_request(&buffer[..len]),
+            Ok(Some(len)) => {
+                let (frame, scratch) = buffer.split_at_mut(len);
+                verify_request(frame, scratch)
+            }
             _ => ControlResult::InvalidRequest,
         };
         self.result.store(result as u8, Relaxed);
@@ -50,7 +53,7 @@ impl ControlPort {
     }
 }
 
-fn verify_request(frame: &[u8]) -> ControlResult {
+fn verify_request(frame: &[u8], scratch: &mut [u8]) -> ControlResult {
     let mut image = frame;
     let Some(request) = super::take_blob(&mut image).and_then(decode_launch) else {
         return ControlResult::InvalidRequest;
@@ -58,7 +61,8 @@ fn verify_request(frame: &[u8]) -> ControlResult {
     match request.source {
         LaunchSource::Run(digest) | LaunchSource::FreezeWhenReady(digest) => {
             match super::import_image(digest, image) {
-                Ok(_) => ControlResult::Verified,
+                Ok(verified) if verified.command(scratch).is_some() => ControlResult::Verified,
+                Ok(_) => ControlResult::Unsupported,
                 Err(_) => ControlResult::InvalidImage,
             }
         }

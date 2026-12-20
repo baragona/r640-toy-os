@@ -439,15 +439,41 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
         assert_eq!(port.completed.load(Acquire), seq);
         assert_eq!(port.result.load(Acquire), expected as u8);
     };
-    let doc = manifest(CONFIG, &[b"layer"]);
-    let request = format!(r#"{{"source":{{"run":"{}"}},"budget":{{"memory_pages":256,"writable_pages":0,"vcpus":1}}}}"#, digest(doc.as_bytes()));
-    let mut packet = Vec::from((request.len() as u64).to_le_bytes());
-    packet.extend_from_slice(request.as_bytes());
-    packet.extend(frame(doc.as_bytes(), CONFIG, &[b"layer"]));
+    let deployment = |config: &[u8]| {
+        let doc = manifest(config, &[b"layer"]);
+        let request = format!(r#"{{"source":{{"run":"{}"}},"budget":{{"memory_pages":256,"writable_pages":0,"vcpus":1}}}}"#, digest(doc.as_bytes()));
+        let mut packet = Vec::from((request.len() as u64).to_le_bytes());
+        packet.extend_from_slice(request.as_bytes());
+        packet.extend(frame(doc.as_bytes(), config, &[b"layer"]));
+        packet
+    };
+    let mut packet = deployment(br#"{"os":"linux","architecture":"amd64","config":{"Cmd":["/program"]}}"#);
     send(1, &[], ControlResult::InvalidRequest);
     send(2, &packet, ControlResult::Verified);
     *packet.last_mut().unwrap() ^= 1;
     send(3, &packet, ControlResult::InvalidImage);
     *packet.last_mut().unwrap() ^= 1;
     send(4, &packet, ControlResult::Verified);
+    send(5, &deployment(CONFIG), ControlResult::Unsupported);
+    send(6, &packet, ControlResult::Verified);
+}
+
+#[test]
+fn image_command_orders_fields_and_decodes_strings() {
+    fn encode<'a>(config: &[u8], out: &'a mut [u8]) -> Option<image_command::ImageCommand<'a>> {
+        VerifiedImage { manifest: &[], config, layers: &[] }.command(out)
+    }
+    let mut storage = [0; 128];
+    let config = br#"{"config":{"Env":["A=x\\y","B=\u03bb"],"Cmd":["","x\ny"],"WorkingDir":"/work","Entrypoint":["/bin/tool","-c"]}}"#;
+    let cmd = encode(config, &mut storage).unwrap();
+    assert_eq!(cmd.packet, b"\x04\x02/bin/tool\0-c\0\0x\ny\0A=x\\y\0B=\xce\xbb\0");
+    assert_eq!(cmd.program(), Some(&b"/bin/tool"[..]));
+    assert_eq!(cmd.cwd, b"/work");
+    assert!(encode(config, &mut [0; 8]).is_none());
+    let cmd = encode(br#"{"config":{"Cmd":["bin"],"Env":null,"Entrypoint":null}}"#, &mut storage).unwrap();
+    assert_eq!(cmd.packet, b"\x01\0bin\0");
+    assert_eq!(cmd.cwd, b"/");
+    for bad in [r#"{}"#,r#"{"Cmd":[""]}"#,r#"{"Cmd":["a\u0000b"]}"#,r#"{"Cmd":["x"],"Cmd":["y"]}"#,r#"{"Cmd":["x"],"WorkingDir":"rel"}"#] {
+        assert!(encode(format!(r#"{{"config":{bad}}}"#).as_bytes(), &mut storage).is_none());
+    }
 }

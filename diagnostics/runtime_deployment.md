@@ -103,7 +103,10 @@ byte. The manager snapshots the frame, acknowledges it and publishes a
 separate completion byte after storing the result.
 
 A verified reply only confirms receipt, request decoding and verification
-of the manifest, configuration and compressed layer digests. It does not
+of the manifest, configuration and compressed layer digests, plus encoding
+the OCI command, environment and working directory. The decoded command
+must fit in the unused part of the receive window. Missing or unsupported
+commands return `unsupported` without starting a process. Verification does not
 claim unpacking, reservation, execution or cloning. A base boot still
 starts the build-time workload. Large images still need streaming into
 storage sized by the import budget.
