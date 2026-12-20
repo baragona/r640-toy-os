@@ -284,7 +284,8 @@ fn fork_vm_draining(role: DomainKind) -> bool {
 fn process_tree(vm: usize) -> usize {
     match DOMAIN_KINDS[vm] {
         DomainKind::Process(LaunchGrants { fork_vm: Some(index), .. }) => FORK_VMS[index].tree.load(Ordering::Acquire),
-        _ => vm + 1,
+        DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver
+            | DomainKind::Process(_) => vm + 1,
     }
 }
 
@@ -357,7 +358,8 @@ fn report_exit(role: DomainKind, fault: bool, code: u32, rip: u64) {
         DomainKind::Process(LaunchGrants::EXEC_GROUP) => 1,
         DomainKind::Process(LaunchGrants::FORK_GROUP) => 2,
         DomainKind::Process(LaunchGrants { fork_vm: Some(fork_vm_index), .. }) => 3 + fork_vm_index,
-        _ => return,
+        DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver
+            | DomainKind::Process(_) => return,
     };
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -407,7 +409,8 @@ fn thread_group(vm: usize) -> &'static MonitorLock<thread_group::ThreadGroup> {
         DomainKind::Process(LaunchGrants { image: Some(grant), .. }) => &process_image(grant.layout_index).threads,
         DomainKind::Process(LaunchGrants { fork_vm: Some(index), .. }) => &FORK_VMS[index].threads,
         DomainKind::Process(LaunchGrants::APPLICATION) => &THREADS,
-        _ => &AUXILIARY_THREADS,
+        DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver
+            | DomainKind::Process(_) => &AUXILIARY_THREADS,
     }
 }
 
@@ -680,7 +683,8 @@ fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usiz
             let page_pool_index = match DOMAIN_KINDS[vm_index(id)] {
                 DomainKind::Process(LaunchGrants { image: Some(grant), .. }) => grant.layout_index,
                 DomainKind::Process(LaunchGrants { fork_vm: Some(fork_vm), .. }) => guest_memory_layout::fork_vm_bank(fork_vm),
-                _ => None,
+                DomainKind::ResourceManager | DomainKind::Service
+                    | DomainKind::NicDriver | DomainKind::Process(_) => None,
             };
             if let Some(page_pool_index) = page_pool_index {
                 let layout = guest_memory_layout::PROCESS_LAYOUTS[page_pool_index];
@@ -777,7 +781,8 @@ fn apply_exec_generation(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: u
             DomainKind::Process(LaunchGrants { fork_vm: Some(index), .. }) if cpu_assignment == 0 => {
                 FORK_VMS[index].exec_pid.swap(0, Ordering::AcqRel)
             }
-            _ => 0,
+            DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver
+                | DomainKind::Process(_) => 0,
         };
         if pid != 0 {
             if DOMAIN_KINDS[vm] == DomainKind::Process(LaunchGrants::FORK_GROUP) {
@@ -875,7 +880,8 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
             let parent = match owner {
                 ForkState::Vforking(LINUX_ID) => &THREADS,
                 ForkState::Vforking(parent) if DOMAIN_KINDS[vm_index(parent)] == DomainKind::Process(LaunchGrants::FORK_GROUP) => thread_group(vm_index(parent)),
-                _ => return None,
+                ForkState::Idle | ForkState::Vforking(_) | ForkState::ExecutingChild
+                    | ForkState::ExecutingManagedProcess => return None,
             };
             parent.wait(|g| g.finish_exec(child_status))?;
         }
@@ -979,11 +985,13 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
             Some(DomainKind::Process(LaunchGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].image.load(Ordering::Relaxed).max(1),
             _ => 1,
         },
-        _ => 1,
+        DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver
+            | DomainKind::Process(_) => 1,
     };
     let launch = match role {
         DomainKind::Process(LaunchGrants { image: Some(grant), .. }) => process_image(grant.layout_index).launch,
-        _ => None,
+        DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver
+            | DomainKind::Process(_) => None,
     };
     let image = if let Some((_, path)) = launch {
         if argument != guest_memory::launch_packet_limits::EXEC {
@@ -1395,7 +1403,8 @@ fn resolve_memory_fault(id: usize, page_fault: bool, ring3: bool, reason: u64) -
                 || match role {
                     DomainKind::Process(LaunchGrants::APPLICATION) => ram.code_fault(address, access),
                     DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }) => ram.seal_callback(address, access),
-                    _ => false,
+                    DomainKind::ResourceManager | DomainKind::Service
+                        | DomainKind::NicDriver | DomainKind::Process(_) => false,
                 };
             if handled {
                 check_tables(vm_index(id));

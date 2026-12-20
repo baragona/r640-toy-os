@@ -120,16 +120,20 @@ impl AuxiliaryGrant {
     pub const fn has_fork_group(self) -> bool { matches!(self, Self::ForkGroup { .. }) }
     pub const fn has_stream_writer(self) -> bool { matches!(self, Self::StreamWriter { .. }) }
     pub const fn bridge_port(self) -> Option<u16> {
-        match self { Self::StreamWriter { port } => Some(port), _ => None }
+        match self { Self::StreamWriter { port } => Some(port), Self::None
+                                                                    | Self::ForkGroup { .. }
+                                                                    | Self::StoragePair { .. } => None }
     }
     pub const fn restart_status(self) -> Option<u8> {
-        match self { Self::ForkGroup { restart_status } => restart_status, _ => None }
+        match self { Self::ForkGroup { restart_status } => restart_status, Self::None
+                                                                               | Self::StreamWriter { .. }
+                                                                               | Self::StoragePair { .. } => None }
     }
     pub const fn has_storage_pair(self) -> bool { matches!(self, Self::StoragePair { .. }) }
     pub const fn storage_barrier(self) -> Option<&'static str> {
         match self {
             Self::StoragePair { barrier } => barrier,
-            _ => None,
+            Self::None | Self::ForkGroup { .. } | Self::StreamWriter { .. } => None,
         }
     }
 }

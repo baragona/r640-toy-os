@@ -152,7 +152,9 @@ impl SharedMappings {
             let target = match self.endpoint.outbound {
                 RpcDirection::Request => Some(0),
                 RpcDirection::AuxiliaryRequest => Some(3),
-                _ => None,
+                RpcDirection::Rx | RpcDirection::Tx | RpcDirection::Response
+                    | RpcDirection::AuxiliaryResponse | RpcDirection::SocketCall
+                    | RpcDirection::SocketReturn => None,
             };
             if let Some(target) = target {
                 Self::signal(target);

@@ -300,7 +300,8 @@ impl<'a> ImageDirectoryView<'a> {
                     scratch[start..next].copy_from_slice(target);
                     len = new_len;
                 }
-                _ => return None,
+                ImageKind::Regular { .. } | ImageKind::Symlink | ImageKind::Fifo
+                    | ImageKind::Character { .. } | ImageKind::Block { .. } => return None,
             }
         }
         None

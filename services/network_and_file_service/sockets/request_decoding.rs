@@ -335,7 +335,7 @@ impl SocketService<'_> {
         let is_local = kind == EventKind::Local;
         let pipe_inode = match kind {
             EventKind::Pipe(inode) => Some(inode),
-            _ => None,
+            EventKind::Local | EventKind::Other => None,
         };
         let event_fd = is_local
             || fd >= crate::event_loop_descriptors::BASE && self.events.contains(fd);

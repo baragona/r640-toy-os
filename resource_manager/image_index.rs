@@ -184,7 +184,7 @@ impl IndexBuilder<'_> {
             EntryKind::Fifo => ImageKind::Fifo,
             EntryKind::Character { major, minor } => ImageKind::Character { major, minor },
             EntryKind::Block { major, minor } => ImageKind::Block { major, minor },
-            _ => return Err(InvalidArchive),
+            EntryKind::Remove | EntryKind::Opaque => return Err(InvalidArchive),
         };
         *self.records.get_mut(self.count).ok_or(StorageFull)? = record;
         self.count += 1;

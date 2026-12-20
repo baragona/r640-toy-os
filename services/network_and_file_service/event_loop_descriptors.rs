@@ -241,7 +241,9 @@ impl<'a> EventDescriptors<'a> {
         match object.object {
             EventObject::LocalStream { .. } if target < BASE => {}
             _ if object.pipe_inode.is_some() && (matches!(target, 0..=4 | 8..=15) || (BASE..FD_LIMIT).contains(&target)) => {}
-            _ => return -9,
+            EventObject::Epoll | EventObject::Counter(_) | EventObject::Reader { .. }
+                | EventObject::Writer(_) | EventObject::LocalSocket { .. }
+                | EventObject::LocalStream { .. } => return -9,
         }
         if source != target {
             self.close(target);
@@ -335,7 +337,8 @@ impl<'a> EventDescriptors<'a> {
         let Some(entry) = self.entry(fd) else { return EventKind::Other; };
         match entry.object {
             EventObject::LocalSocket { .. } | EventObject::LocalStream { .. } => EventKind::Local,
-            _ => entry.pipe_inode.map_or(EventKind::Other, EventKind::Pipe),
+            EventObject::Epoll | EventObject::Counter(_) | EventObject::Reader { .. }
+                | EventObject::Writer(_) => entry.pipe_inode.map_or(EventKind::Other, EventKind::Pipe),
         }
     }
     fn name_index(&self, path: &[u8]) -> Option<usize> {
@@ -432,7 +435,8 @@ impl<'a> EventDescriptors<'a> {
         if self.entry(fd).and_then(|d| d.address).is_none() { return -22; }
         match &mut self.objects[i].as_mut().unwrap().object {
             EventObject::LocalSocket { backlog, .. } => { *backlog = (limit as u32 as usize).clamp(1, OBJECTS); 0 }
-            _ => -22,
+            EventObject::Epoll | EventObject::Counter(_) | EventObject::Reader { .. }
+                | EventObject::Writer(_) | EventObject::LocalStream { .. } => -22,
         }
     }
     pub fn unix_connect(&mut self, fd: u64, path: &[u8]) -> i64 {
@@ -655,7 +659,8 @@ impl<'a> EventDescriptors<'a> {
                     *reader = None;
                 }
             }
-            _ => {}
+            EventObject::Epoll | EventObject::Counter(_) | EventObject::Reader { .. }
+                | EventObject::Writer(_) | EventObject::LocalStream { .. } => {}
         }
         self.objects[index] = None;
         self.watches.retain(|w| usize::from(w.owner) != index && w.target() != WatchTarget::Event(index));
@@ -667,7 +672,9 @@ impl<'a> EventDescriptors<'a> {
         match self.entry(fd)?.object {
             EventObject::LocalStream { delivery: MessageDelivery::Queued(pid), passcred, .. } => Some((passcred, Some(pid))),
             EventObject::LocalStream { delivery: MessageDelivery::Empty, passcred, .. } => Some((passcred, None)),
-            _ => None,
+            EventObject::Epoll | EventObject::Counter(_) | EventObject::Reader { .. }
+                | EventObject::Writer(_) | EventObject::LocalSocket { .. }
+                | EventObject::LocalStream { .. } => None,
         }
     }
     pub fn set_passcred(&mut self, fd: u64, enabled: bool) -> i64 {
@@ -677,7 +684,9 @@ impl<'a> EventDescriptors<'a> {
                 *passcred = enabled;
                 0
             }
-            _ => -92,
+            EventObject::Epoll | EventObject::Counter(_) | EventObject::Reader { .. }
+                | EventObject::Writer(_) | EventObject::LocalSocket { .. }
+                | EventObject::LocalStream { .. } => -92,
         }
     }
     pub fn set_async(&mut self, fd: u64, enabled: bool) -> i64 {
@@ -708,7 +717,9 @@ impl<'a> EventDescriptors<'a> {
                     | match d.object {
                         EventObject::Writer(_) => 1,
                         EventObject::Reader { .. } => 0,
-                        _ => 2,
+                        EventObject::Epoll | EventObject::Counter(_)
+                            | EventObject::LocalSocket { .. }
+                            | EventObject::LocalStream { .. } => 2,
                     }
             }
             4 => {
@@ -842,7 +853,8 @@ impl<'a> EventDescriptors<'a> {
                 if !input.is_empty() { self.rearm_target(WatchTarget::Event(r), 1); }
                 input.len() as i64
             }
-            _ => -22,
+            EventObject::Epoll | EventObject::Reader { .. }
+                | EventObject::LocalSocket { .. } => -22,
         }
     }
     pub fn readiness(&self, fd: u64) -> Option<u32> {

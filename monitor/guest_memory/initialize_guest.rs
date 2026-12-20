@@ -355,7 +355,7 @@ impl ExtendedPageTable {
         if domain_kind == DomainKind::Service && LARGE_SERVICE_STACK && self.storage.is_none() { return None; }
         let (mount_path, _) = ram.rpc_endpoints().storage_budget();
         let stack_size = match domain_kind {
-            domain_kind if domain_kind.uses_guest_kernel() => LINUX_STACK_BYTES,
+            DomainKind::Process(_) if domain_kind.uses_guest_kernel() => LINUX_STACK_BYTES,
             // The storage segment already maps the stack and its guard gap.
             DomainKind::Service if LARGE_SERVICE_STACK => 0,
             // The mounted inode table and its constructor coexist during service startup.
@@ -366,7 +366,7 @@ impl ExtendedPageTable {
             DomainKind::Service => 96 * 1024, // network queues and per-thread pending I/O
             // Use the space above the grants for the tar index and decompression window.
             DomainKind::ResourceManager => STACK_TOP - (resource_manager_calls::PAGE_WINDOW + resource_manager_calls::GRANT_PAGE_COUNT * PAGE),
-            _ => 32 * 1024,
+            domain_kind @ DomainKind::NicDriver | domain_kind @ DomainKind::Process(_) => 32 * 1024,
         };
         let top = STACK_TOP;
         let stack_end = if ram.low_elf() { launch_packet_limits::INITIAL_STACK_END } else { top };

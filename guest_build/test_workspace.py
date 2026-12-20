@@ -30,9 +30,9 @@ class WorkspaceLayers(unittest.TestCase):
         clippy = tomllib.loads((self.root / "clippy.toml").read_text())
         self.assertEqual(clippy["too-many-lines-threshold"], 80)
         for tool, required in {
-            "rust": ("unsafe_code", "unsafe_op_in_unsafe_fn"),
+            "rust": ("unsafe_code", "unsafe_op_in_unsafe_fn", "unused_must_use"),
             "clippy": ("undocumented_unsafe_blocks", "missing_safety_doc",
-                       "multiple_unsafe_ops_per_block"),
+                       "multiple_unsafe_ops_per_block", "large_stack_frames", "wildcard_enum_match_arm"),
         }.items():
             for name in required:
                 self.assertIn(lints[tool][name], ("deny", "forbid"), name)
@@ -44,7 +44,17 @@ class WorkspaceLayers(unittest.TestCase):
         }.items():
             for name in required:
                 self.assertIn(lints[tool][name], ("warn", "deny", "forbid"), name)
-        self.assertTrue(workspace["profile"]["release"]["overflow-checks"])
+        profiles = workspace["profile"]
+        self.assertEqual(profiles["release"]["panic"], "abort")
+        self.assertTrue(profiles["release"]["overflow-checks"])
+        for name, profile in profiles.items():
+            with self.subTest(profile=name):
+                self.assertTrue(profile.get("overflow-checks", True))
+                if name not in ("dev", "test", "bench", "release"):
+                    self.assertEqual(profile["inherits"], "release")
+                    self.assertEqual(profile.get("panic", "abort"), "abort")
+                for override in [profile.get("build-override", {}), *profile.get("package", {}).values()]:
+                    self.assertTrue(override.get("overflow-checks", True))
         for profile in ("guest", "guest_kernel"):
             settings = workspace["profile"][profile]
             self.assertEqual(settings["inherits"], "release")
@@ -53,6 +63,17 @@ class WorkspaceLayers(unittest.TestCase):
             with self.subTest(package=package):
                 manifest = tomllib.loads((package / "Cargo.toml").read_text())
                 self.assertEqual(manifest["lints"], {"workspace": True})
+
+    def test_warning_budget_is_per_target_and_lint(self):
+        from lint_budget import regressions
+        previous = {"app/a": {"one": 1}, "app/b": {}}
+        self.assertEqual(list(regressions(previous, previous)), [])
+        changed = {"app/a": {"two": 1}, "app/b": {"one": 1}}
+        messages = list(regressions(previous, changed))
+        self.assertIn("app/a two increased from 0 to 1", messages)
+        self.assertIn("app/b one increased from 0 to 1", messages)
+        self.assertIn("Lower app/a one budget from 1 to 0", messages)
+        self.assertEqual(len(list(regressions(previous, {}))), 2)
 
     def test_documented_sources_and_local_links(self):
         for doc in self.root.rglob("README.md"):

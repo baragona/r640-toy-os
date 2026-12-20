@@ -23,7 +23,9 @@ impl<'a> RpcEndpoint<'a> {
         match self.outbound {
             RpcDirection::SocketCall => self.own,
             RpcDirection::SocketReturn => self.peer,
-            _ => unreachable!("socket metadata requires a socket endpoint"),
+            RpcDirection::Rx | RpcDirection::Tx | RpcDirection::Request
+                | RpcDirection::Response | RpcDirection::AuxiliaryRequest
+                | RpcDirection::AuxiliaryResponse => unreachable!("socket metadata requires a socket endpoint"),
         }
     }
 

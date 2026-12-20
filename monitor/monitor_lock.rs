@@ -15,6 +15,7 @@ pub struct MonitorLock<T> {
 // closure cannot return a reference borrowed from the protected value.
 unsafe impl<T: Send> Sync for MonitorLock<T> {}
 
+#[must_use]
 struct LockGuard<'a, T>(&'a MonitorLock<T>);
 impl<T> LockGuard<'_, T> {
     fn apply<R>(self, f: impl FnOnce(&mut T) -> R) -> R {

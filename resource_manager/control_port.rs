@@ -66,9 +66,11 @@ impl<'a> ControlUpload<'a> {
     }
 
     fn append(&mut self, frame: &[u8]) -> Option<()> {
-        let (header, bytes) = frame.split_first_chunk::<16>()?;
-        let offset = usize::try_from(u64::from_le_bytes(header[..8].try_into().ok()?)).ok()?;
-        let total = usize::try_from(u64::from_le_bytes(header[8..].try_into().ok()?)).ok()?;
+        use zerocopy::{byteorder::little_endian::U64, FromBytes};
+        // Only borrow the private snapshot, never the live peer page.
+        let ([offset, total], bytes) = <[U64; 2]>::ref_from_prefix(frame).ok()?;
+        let offset = usize::try_from(offset.get()).ok()?;
+        let total = usize::try_from(total.get()).ok()?;
         if offset == 0 {
             self.reset();
             self.total = total;

@@ -380,7 +380,7 @@ impl ExecReceipt {
                 Some(status)
             }
             Self::Observed(current, result) if current == pid => Some(result),
-            _ => None,
+            Self::Empty | Self::Pending(_) | Self::Observed(..) => None,
         }
     }
 }

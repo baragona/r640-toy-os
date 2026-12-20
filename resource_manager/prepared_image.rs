@@ -8,6 +8,7 @@ use super::{
 use LayerError::{InvalidArchive, StorageFull};
 
 #[derive(Debug)]
+#[must_use]
 pub struct PreparedImage<'a> {
     pub command: ImageCommand<'a>,
     pub directory: &'a [u8],

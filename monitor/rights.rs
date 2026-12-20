@@ -174,6 +174,7 @@ pub fn assign_device<const S: usize, const D: usize>(
 // Preserve the original handle through launch so stop can return the bank
 // after the scheduler clears every VMCS and scrubs the backing.
 #[derive(Clone, Copy)]
+#[must_use]
 pub struct PagePoolReservation { pub page_pool_index: usize, handle: usize, pub heap: super::guest_memory::HeapBudget }
 impl PagePoolReservation {
     pub fn reserve<const N: usize>(reservation: &mut Option<Self>, issuer: &mut RightTable<N>, handle: usize) -> Option<()> {
@@ -192,6 +193,7 @@ impl PagePoolReservation {
     }
 }
 // A caller must hold both the destination namespace and the exact right.
+#[must_use]
 pub struct RightTransfer { pub vm: VmId, reservation: usize, right: GrantRight }
 impl RightTransfer {
     pub fn resolve<const N: usize>(caller: &RightTable<N>, namespace: u64, operand: u32) -> Option<Self> {
@@ -200,14 +202,21 @@ impl RightTransfer {
         match right {
             GrantRight::Page { vm: owner, .. } if owner == vm => (),
             GrantRight::Wait | GrantRight::Retire(_) | GrantRight::Signal(_) | GrantRight::Reply { .. } => (),
-            _ => return None,
+            GrantRight::Namespace(_) | GrantRight::Page { .. }
+                | GrantRight::RpcEndpoint(_) | GrantRight::Schedule { .. }
+                | GrantRight::DeviceGrant { .. } | GrantRight::PagePool(_)
+                | GrantRight::Device => return None,
         }
         Some(Self { vm, reservation: (operand & 255) as usize, right })
     }
     pub fn control_target(&self) -> Option<VmId> {
         match self.right {
             GrantRight::Signal(vm) | GrantRight::Retire(vm) => Some(vm),
-            _ => None,
+            GrantRight::Namespace(_) | GrantRight::Page { .. }
+                | GrantRight::RpcEndpoint(_) | GrantRight::Reply { .. }
+                | GrantRight::Schedule { .. } | GrantRight::Wait
+                | GrantRight::DeviceGrant { .. } | GrantRight::PagePool(_)
+                | GrantRight::Device => None,
         }
     }
     pub fn is_page(&self) -> bool { matches!(self.right, GrantRight::Page { .. }) }
@@ -498,7 +507,8 @@ impl<const N: usize> ContainerTable<N> {
     pub fn lookup(&self, token: ContainerId) -> Option<(VmId, ContainerGrants)> {
         self.leaders.iter().enumerate().find_map(|(vm, state)| match *state {
             ContainerState::Active(id, grants) if id == token => Some((VmId(vm), grants)),
-            _ => None,
+            ContainerState::Free | ContainerState::Active(..)
+                | ContainerState::Stopping(_) | ContainerState::Retired => None,
         })
     }
 

@@ -5,7 +5,7 @@
 #[panic_handler]
 // SAFETY: UD2 terminates this guest.
 #[allow(unsafe_code)]
-fn panic(_: &core::panic::PanicInfo) -> ! {
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     // SAFETY: UD2 retires the current guest without touching memory.
     unsafe { core::arch::asm!("ud2", options(noreturn, nostack)) }
 }

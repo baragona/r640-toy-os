@@ -108,7 +108,7 @@ ARG APP_FAULT_TEST=0
 ARG TOY_GATEWAY=0x0a000202
 ARG TOY_IPV4=0x0a00020f
 ENV GUEST_KERNEL_IMAGE=/tmp/linux/guest_kernel.bin
-ENV CARGO_TARGET_X86_64_UNKNOWN_UEFI_RUSTFLAGS="-C link-arg=/timestamp:0"
+ENV CARGO_TARGET_X86_64_UNKNOWN_UEFI_RUSTFLAGS="-C force-frame-pointers=yes -C link-arg=/timestamp:0"
 RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     if [ -z "$LINUX_EXECUTABLE" ] && [ "$WORKLOAD_NETWORK" != private ]; then export LINUX_EXECUTABLE=httpd; fi && \
     if [ "$LINUX_MODE" = container ] && [ -z "$LINUX_EXEC_CHILD" ] && [ -s "/tmp/extra-linux/$LINUX_EXECUTABLE.path" ]; then export LINUX_EXEC_CHILD="$(cat "/tmp/extra-linux/$LINUX_EXECUTABLE.path")"; fi && \
@@ -157,7 +157,7 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
     fi && \
     TMPDIR=/run/monitor-tests sh guest_build/host_test.sh -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes $peer_test --test monitor/monitor_tests.rs -o /run/monitor-tests/check && RUST_MIN_STACK=16777216 /run/monitor-tests/check && rm /run/monitor-tests/check && \
     if [ -z "$LINUX_EXECUTABLE" ]; then export LINUX_HTTPD=/tmp/no-application && touch "$LINUX_HTTPD"; fi && \
-    cargo clippy --locked --release --target x86_64-unknown-uefi --message-format=short && \
+    python3 guest_build/lint_budget.py monitor --locked --release --target x86_64-unknown-uefi && \
     cargo build --locked --release --target x86_64-unknown-uefi && \
     mkdir /tmp/selected-linux && if [ -s "$LINUX_HTTPD" ]; then cp "$LINUX_HTTPD" /tmp/selected-linux/; fi && \
     for image in workload peer second loopback; do \
@@ -170,7 +170,14 @@ COPY --from=build /src/target/x86_64-unknown-uefi/release/toy.efi /
 COPY --from=build /tmp/selected-linux/ /
 
 FROM build AS production-check
-RUN test "$SYSCALL_EXITS" = 0 && test "$MONITOR_SERIAL" = 0 && test "$CHECK_GUEST_TABLES" = 0 && test "$LINUX_DIAGNOSTIC" = 0 && test "$APP_FAULT_TEST" = 0
+RUN python3 guest_build/lint_budget.py report >/tmp/lint-report.json && test "$SYSCALL_EXITS" = 0 && test "$MONITOR_SERIAL" = 0 && test "$CHECK_GUEST_TABLES" = 0 && test "$LINUX_DIAGNOSTIC" = 0 && test "$APP_FAULT_TEST" = 0
+
+# Compare like-for-like deployments. Custom image budgets change generated code.
+FROM production-check AS lint-check
+RUN --mount=type=bind,source=guest_build/lint_budget.json,target=/tmp/budget.json python3 guest_build/lint_budget.py check /tmp/budget.json
+
+FROM scratch AS lint-report
+COPY --from=production-check /tmp/lint-report.json /
 
 # Independent of the deployment image. Keep model-checker dependencies out of it.
 FROM http-build AS local-check

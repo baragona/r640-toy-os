@@ -364,7 +364,7 @@ impl SyscallState {
                 };
                 mapped.map_or_else(|e| (-i64::from(e)) as u64, |addr| addr as u64)
             }
-            _ => (-5i64) as u64,
+            ReceiveResult::Invalid | ReceiveResult::Message(_) => (-5i64) as u64,
         };
         self.pending = Some(PendingReply::Mapped(result));
     }

@@ -141,13 +141,15 @@ impl DirectoryStorage {
                     *self.links.get_mut(links)? = (path, entry.link);
                     links += 1;
                 }
-                kind => {
+                kind @ (ImageKind::Regular { .. } | ImageKind::Fifo
+                    | ImageKind::Character { .. } | ImageKind::Block { .. }) => {
                     // Metadata cannot grant access to a physical device.
                     let (file_type, major, minor) = match kind {
                         ImageKind::Fifo => (0o010000, 0, 0),
                         ImageKind::Character { major, minor } => (0o020000, major, minor),
                         ImageKind::Block { major, minor } => (0o060000, major, minor),
-                        _ => return None,
+                        ImageKind::Directory | ImageKind::Regular { .. }
+                            | ImageKind::Symlink => return None,
                     };
                     if major > u32::MAX as u64 || minor > u32::MAX as u64 { return None; }
                     *self.special.get_mut(special)? = SpecialEntry {

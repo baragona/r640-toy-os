@@ -112,7 +112,8 @@ impl SocketService<'_> {
             request.stream;
         let grant = match state {
             LocalConnectionState::Connected(g) => Some(g),
-            _ => None,
+            LocalConnectionState::Inactive | LocalConnectionState::Connecting(_)
+                | LocalConnectionState::Refused => None,
         };
         let native = grant.is_some();
         let result = match nr {

@@ -12,6 +12,7 @@ pub enum ForkState {
 
 // One lease per reserved exec image. A fault can leave the image busy even
 // after the descriptor lease is returned for a vfork that won't exec.
+#[must_use]
 pub struct ForkLease(AtomicUsize);
 const STARTED: usize = 1 << (usize::BITS - 1);
 const FIRST_PARENT: usize = 3;
@@ -164,7 +165,7 @@ impl ForkGroupLifecycle {
         let running = match current {
             ApplicationStarting => ApplicationRunning,
             ExecStarting => ExecRunning,
-            _ => return false,
+            ApplicationCached | ApplicationRunning | ExecCached | ExecRunning => return false,
         };
         self.0.compare_exchange(current as u8, running as u8, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }

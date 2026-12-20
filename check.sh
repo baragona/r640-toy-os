@@ -3,6 +3,6 @@
 # Run sequentially to keep peak memory down. BuildKit reuses unchanged checks.
 set -eu
 cd "$(dirname "$0")"
-for target in local-check production-check; do
+for target in local-check lint-check; do
     docker buildx build --progress=plain --target "$target" .
 done

@@ -154,7 +154,9 @@ impl LayerDecoder {
             match status {
                 TINFLStatus::HasMoreOutput if written == WINDOW_BYTES => continue,
                 TINFLStatus::Done => break,
-                _ => return Err(LayerError::InvalidGzip),
+                TINFLStatus::FailedCannotMakeProgress | TINFLStatus::BadParam
+                    | TINFLStatus::Adler32Mismatch | TINFLStatus::Failed
+                    | TINFLStatus::NeedsMoreInput | TINFLStatus::HasMoreOutput => return Err(LayerError::InvalidGzip),
             }
         }
         if input.len() != 8

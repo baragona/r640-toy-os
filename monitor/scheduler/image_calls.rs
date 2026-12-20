@@ -60,7 +60,8 @@ fn resolve_image(domain_kind: DomainKind) -> Option<&'static super::ProcessImage
             Some(process_image(grant.layout_index)),
         DomainKind::Process(LaunchGrants { fork_vm: Some(index), .. }) if !is_application_fork_vm(index) =>
             Some(process_image(guest_memory_layout::fork_vm_bank(index))),
-        _ => None,
+        DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver
+            | DomainKind::Process(_) => None,
     }
 }
 
@@ -102,7 +103,8 @@ fn exec_target(
             &FORK_VMS[fork_vm].exec_pid,
             guest_memory_layout::fork_vm_endpoint_index(guest_memory_layout::local_fork_vm(fork_vm)),
         )),
-        _ => None,
+        DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver
+            | DomainKind::Process(_) => None,
     }
 }
 

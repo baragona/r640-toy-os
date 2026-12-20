@@ -116,7 +116,17 @@ impl FileNode {
         }
     }
     fn db_index(self) -> Option<usize> {
-        match self { Self::Database => Some(0), Self::Journal => Some(1), _ => None }
+        match self { Self::Database => Some(0), Self::Journal => Some(1), Self::PackageDirectory(..)
+                                                                              | Self::RuntimeDirectory(_)
+                                                                              | Self::Temporary(_)
+                                                                              | Self::TmpDir
+                                                                              | Self::Root
+                                                                              | Self::Proc
+                                                                              | Self::ProcFds
+                                                                              | Self::ProcessStat(..)
+                                                                              | Self::Null
+                                                                              | Self::Urandom
+                                                                              | Self::Passwd => None }
     }
     fn inode(self) -> u64 {
         match self {
@@ -139,7 +149,10 @@ impl FileNode {
         match self {
             Self::Passwd => Some(b"toy:x:65534:65534:Toy user:/tmp:/bin/sh\n"),
             Self::Null => Some(b""),
-            _ => None,
+            Self::PackageDirectory(..) | Self::RuntimeDirectory(_)
+                | Self::Temporary(_) | Self::TmpDir | Self::Root | Self::Proc
+                | Self::ProcFds | Self::ProcessStat(..) | Self::Database | Self::Journal
+                | Self::Urandom => None,
         }
     }
     fn mode(self) -> u32 {
@@ -396,7 +409,7 @@ impl OpenFiles {
     pub fn cwd_link(&self, table: usize) -> Option<(&[u8], bool)> {
         match self.directories.get(table)? {
             WorkingDirectory::Detached { name, length } => Some((&name[..*length], true)),
-            dir => Some((self.directory_path(*dir), false)),
+            dir @ (WorkingDirectory::Image(_) | WorkingDirectory::Temporary(_)) => Some((self.directory_path(*dir), false)),
         }
     }
 
@@ -462,7 +475,9 @@ impl OpenFiles {
             }
             FileNode::Root => WorkingDirectory::Image(b"/"),
             FileNode::TmpDir => WorkingDirectory::Image(b"/tmp"),
-            _ => return Err(-20),
+            FileNode::Temporary(_) | FileNode::Proc | FileNode::ProcFds
+                | FileNode::ProcessStat(..) | FileNode::Database | FileNode::Journal
+                | FileNode::Null | FileNode::Urandom | FileNode::Passwd => return Err(-20),
         })
     }
 
@@ -813,7 +828,10 @@ impl OpenFiles {
         match open.node {
             FileNode::Temporary(i) => self.temporary.get(i)?.proc_link(),
             FileNode::Null => Some((b"/dev/null", false)),
-            _ => None,
+            FileNode::PackageDirectory(..) | FileNode::RuntimeDirectory(_)
+                | FileNode::TmpDir | FileNode::Root | FileNode::Proc | FileNode::ProcFds
+                | FileNode::ProcessStat(..) | FileNode::Database | FileNode::Journal
+                | FileNode::Urandom | FileNode::Passwd => None,
         }
     }
 
@@ -1476,7 +1494,10 @@ impl OpenFiles {
         match node {
             FileNode::Temporary(i) => self.temporary[i].modified = [seconds, nanos],
             FileNode::RuntimeDirectory(i) => self.temporary_directories[i].modified = [seconds, nanos],
-            _ => return -95,
+            FileNode::PackageDirectory(..) | FileNode::TmpDir | FileNode::Root
+                | FileNode::Proc | FileNode::ProcFds | FileNode::ProcessStat(..)
+                | FileNode::Database | FileNode::Journal | FileNode::Null
+                | FileNode::Urandom | FileNode::Passwd => return -95,
         }
         0
     }
@@ -1492,7 +1513,10 @@ impl OpenFiles {
         let length = match h.node {
             FileNode::Temporary(i) => self.temporary[i].len(),
             FileNode::ProcessStat(pid, parent) => process_stat(pid, parent, &mut [0; PROCESS_STAT_BYTES]).len(),
-            other => match other.contents() { Some(bytes) => bytes.len(), None => return -22 },
+            other @ (FileNode::PackageDirectory(..) | FileNode::RuntimeDirectory(_)
+                | FileNode::TmpDir | FileNode::Root | FileNode::Proc | FileNode::ProcFds
+                | FileNode::Database | FileNode::Journal | FileNode::Null
+                | FileNode::Urandom | FileNode::Passwd) => match other.contents() { Some(bytes) => bytes.len(), None => return -22 },
         };
         let base = match whence {
             0 => 0,
@@ -1523,7 +1547,10 @@ impl OpenFiles {
             FileNode::TmpDir | FileNode::RuntimeDirectory(_) => {
                 self.list_writable_entries(node, sockets, &mut output)?;
             }
-            node => self.list_image_entries(node, 0, &mut output)?,
+            node @ (FileNode::PackageDirectory(..) | FileNode::Temporary(_)
+                | FileNode::Root | FileNode::ProcessStat(..) | FileNode::Database
+                | FileNode::Journal | FileNode::Null | FileNode::Urandom
+                | FileNode::Passwd) => self.list_image_entries(node, 0, &mut output)?,
         }
         self.position(h.description, output.pos);
         Ok(output.used)
@@ -1573,7 +1600,10 @@ impl OpenFiles {
                     .or_else(|| self.package_directory(ancestor)).unwrap_or(FileNode::Root);
                 (parent, parent_node)
             }
-            _ => return Err(-95),
+            FileNode::PackageDirectory(..) | FileNode::Temporary(_) | FileNode::Root
+                | FileNode::Proc | FileNode::ProcFds | FileNode::ProcessStat(..)
+                | FileNode::Database | FileNode::Journal | FileNode::Null
+                | FileNode::Urandom | FileNode::Passwd => return Err(-95),
         };
         let dirs = self.temporary_directories.iter().enumerate().map(|(i, d)|
             (2 + i, &d.name[..d.length], FileNode::RuntimeDirectory(i).inode(), 4));
@@ -1623,14 +1653,20 @@ impl OpenFiles {
         let directory: Option<&[u8]> = match node {
             FileNode::PackageDirectory(i, len) => Some(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..len]),
             FileNode::Proc => Some(b"/proc"), FileNode::Root => Some(b""),
-            _ => None,
+            FileNode::RuntimeDirectory(_) | FileNode::Temporary(_) | FileNode::TmpDir
+                | FileNode::ProcFds | FileNode::ProcessStat(..) | FileNode::Database
+                | FileNode::Journal | FileNode::Null | FileNode::Urandom
+                | FileNode::Passwd => None,
         };
         // After built-ins and dot entries, d_off indexes the sorted image.
         // Resume at the next raw entry even when a directory spans many files.
         let base = children.len() + prefix + if matches!(node, FileNode::PackageDirectory(..)) { 2 } else { 0 };
         let first = match node {
             FileNode::PackageDirectory(i, _) => i,
-            _ => directory.and_then(|path| self.image.first_child(path)).unwrap_or(self.image.file_count() + self.image.empty_dirs.len()),
+            FileNode::RuntimeDirectory(_) | FileNode::Temporary(_) | FileNode::TmpDir
+                | FileNode::Root | FileNode::Proc | FileNode::ProcFds
+                | FileNode::ProcessStat(..) | FileNode::Database | FileNode::Journal
+                | FileNode::Null | FileNode::Urandom | FileNode::Passwd => directory.and_then(|path| self.image.first_child(path)).unwrap_or(self.image.file_count() + self.image.empty_dirs.len()),
         };
         let start = first.max(output.pos.saturating_sub(base));
         let mut next = start;

@@ -19,8 +19,12 @@ pub(super) struct ThreadPool {
     words: [ThreadBitmapWord; WORDS],
 }
 
+enum LeaseReturn { Available, Draining }
+
+#[must_use]
 pub(super) struct ThreadLease<'a> {
     pool: &'a ThreadPool,
+    on_drop: LeaseReturn,
     index: usize,
 }
 
@@ -66,7 +70,7 @@ impl ThreadPool {
             let previous = word.available.fetch_update(Ordering::Acquire, Ordering::Relaxed, |bits| {
                 bits.checked_sub(1).map(|remaining| bits & remaining)
             }).ok()?;
-            Some(ThreadLease { pool: self, index: i * BITS + previous.trailing_zeros() as usize })
+            Some(ThreadLease { pool: self, on_drop: LeaseReturn::Available, index: i * BITS + previous.trailing_zeros() as usize })
         })
     }
 }
@@ -74,9 +78,8 @@ impl ThreadPool {
 impl ThreadLease<'_> {
     fn word(&self) -> &ThreadBitmapWord { &self.pool.words[self.index / BITS] }
     fn bit(&self) -> u64 { 1 << (self.index % BITS) }
-    pub(super) fn defer(self) {
-        self.word().draining.fetch_or(self.bit(), Ordering::Release);
-        core::mem::forget(self);
+    pub(super) fn defer(mut self) {
+        self.on_drop = LeaseReturn::Draining;
     }
 
     pub(super) fn ordinal(&self) -> usize { self.index }
@@ -85,7 +88,11 @@ impl ThreadLease<'_> {
 
 impl Drop for ThreadLease<'_> {
     fn drop(&mut self) {
-        self.word().available.fetch_or(self.bit(), Ordering::Release);
+        let target = match self.on_drop {
+            LeaseReturn::Available => &self.word().available,
+            LeaseReturn::Draining => &self.word().draining,
+        };
+        target.fetch_or(self.bit(), Ordering::Release);
     }
 }
 

@@ -63,7 +63,8 @@ fn handle_process_call(
             DomainKind::Process(LaunchGrants { fork_vm: Some(index), .. }) => {
                 fork_vm_generation(index)? & !guest_memory_layout::EXEC_GENERATION
             }
-            _ => 0,
+            DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver
+                | DomainKind::Process(_) => 0,
         };
         for (fork_vm, destination) in FORK_VMS.iter().map(|vm| &vm.threads).enumerate() {
             if !same_container(vm_index(id), ORIGINAL_VMS + fork_vm) {
@@ -215,7 +216,8 @@ fn trace_process_syscall(role: DomainKind, nr: u64, result: u64) {
         let process = match role {
             DomainKind::Process(LaunchGrants::EXEC_GROUP) => 1,
             DomainKind::Process(LaunchGrants { fork_vm: Some(index), .. }) => 2 + index as u64,
-            _ => 0,
+            DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver
+                | DomainKind::Process(_) => 0,
         };
         let label = ((sequence + 1) << 32) | (process << 16) | (nr & 0xffff);
         RAM[1].write(start, &label.to_le_bytes());

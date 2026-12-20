@@ -48,7 +48,8 @@ pub(super) fn discard(vm: usize) {
             clear_helpers(&APPLICATION_PTHREADS);
             if !layout::LAUNCH.has_fork_pool() { clear_helpers(&POOLED_PTHREADS); }
         }
-        _ => {}
+        DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver
+            | DomainKind::Process(_) => {}
     }
 }
 
@@ -62,7 +63,8 @@ pub(super) fn prepare(vm: usize) {
                 0, grant.layout_index.map_or(layout::PEER_THREAD_CAPACITY, |i| layout::PROCESS_LAYOUTS[i].contexts()), false),
             DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }) => (0, 1, true),
             DomainKind::Process(LaunchGrants::APPLICATION) => (0, layout::APPLICATION_THREADS, false),
-            _ => (layout::AUXILIARY_ENDPOINT, 1, false),
+            DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver
+                | DomainKind::Process(_) => (layout::AUXILIARY_ENDPOINT, 1, false),
         },
     };
     thread_group(vm).wait(|group| group.prepare_process(endpoint, capacity, super::RAM[vm].rpc_endpoints(), awaits_fork));

@@ -605,14 +605,14 @@ impl DomainKind {
     pub const fn fork_vm_index(self) -> Option<usize> {
         match self {
             Self::Process(grants) => grants.fork_vm,
-            _ => None,
+            Self::ResourceManager | Self::Service | Self::NicDriver => None,
         }
     }
 
     pub const fn image_budget(self) -> Option<ImageBudget> {
         match self {
             Self::Process(grants) => grants.image,
-            _ => None,
+            Self::ResourceManager | Self::Service | Self::NicDriver => None,
         }
     }
 
@@ -633,7 +633,7 @@ impl DomainKind {
     pub const fn stream_writer_endpoint(self) -> Option<usize> {
         match self {
             Self::Process(grants) if grants.closes_stream => grants.application_endpoint_index(),
-            _ => None,
+            Self::ResourceManager | Self::Service | Self::NicDriver | Self::Process(_) => None,
         }
     }
 }
@@ -950,19 +950,22 @@ impl RpcDirection {
         match self {
             Self::SocketCall => SOCKET_BASE,
             Self::SocketReturn => SOCKET_BASE + SOCKET_ENDPOINTS * 4096,
-            _ => BASE + self.index() * 4096,
+            Self::Rx | Self::Tx | Self::Request | Self::Response
+                | Self::AuxiliaryRequest | Self::AuxiliaryResponse => BASE + self.index() * 4096,
         }
     }
     pub const fn index(self) -> usize {
         match self {
             Self::SocketReturn => Self::SocketCall as usize + SOCKET_ENDPOINTS,
-            _ => self as usize,
+            Self::Rx | Self::Tx | Self::Request | Self::Response
+                | Self::AuxiliaryRequest | Self::AuxiliaryResponse | Self::SocketCall => self as usize,
         }
     }
     pub const fn pages(self) -> usize {
         match self {
             Self::SocketCall | Self::SocketReturn => SOCKET_ENDPOINTS,
-            _ => 1,
+            Self::Rx | Self::Tx | Self::Request | Self::Response
+                | Self::AuxiliaryRequest | Self::AuxiliaryResponse => 1,
         }
     }
     // Socket requests are copied by the monitor. No guest owns the call page.

@@ -36,6 +36,7 @@ impl ImageLimits {
 }
 
 #[derive(Debug)]
+#[must_use]
 pub struct ImageHandoff<'a> {
     pub limits: ImageLimits,
     pub packet: &'a [u8],

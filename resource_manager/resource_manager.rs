@@ -187,7 +187,7 @@ fn stop_runtime(owner: ContainerId) -> bool {
 fn runtime_process(running: &[Option<(ContainerId, [u8; 4])>]) -> Option<(usize, usize)> {
     BASE_VMS.iter().filter_map(|vm| match vm {
         BaseVm::Service(base) => Some(*base),
-        _ => None,
+        BaseVm::Process(_) | BaseVm::NicDriver => None,
     }).find_map(|base| {
         BASE_VMS.iter().enumerate().find_map(|(index, vm)| {
             let BaseVm::Process(grants) = vm else { return None };

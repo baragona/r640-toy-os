@@ -126,7 +126,8 @@ impl TcpServer {
         let n = match self.phase {
             TcpState::Resolving => crate::ipv4_route_config::who_has(out, mac, self.next_hop()),
             TcpState::Connecting => self.emit(out, self.tx.wrapping_sub(1), SYN, &[]),
-            _ => None,
+            TcpState::Idle | TcpState::Handshake | TcpState::Reading
+                | TcpState::Dispatch | TcpState::Waiting | TcpState::Closing => None,
         }?;
         self.local_mac = mac;
         self.retry_at = now.saturating_add(500);

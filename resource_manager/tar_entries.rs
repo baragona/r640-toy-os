@@ -247,7 +247,7 @@ impl<'a> TarReader<'a> {
                 }
             }
             RecordState::Header if self.zero_blocks == 0 => self.header(emit)?,
-            _ => return Err(INVALID),
+            RecordState::Header | RecordState::End => return Err(INVALID),
         }
         Ok(())
     }

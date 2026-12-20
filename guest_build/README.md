@@ -31,3 +31,19 @@ Run `./check.sh` from the repository root. The image build runs Clippy for the g
 Arithmetic, indexing, casts, panic paths and function complexity produce review warnings. Deployment constants can make a range empty or a comparison constant in one image and meaningful in another, so these warnings remain visible without failing that image. Release, guest and guest kernel builds check integer overflow. Use checked arithmetic for fallible inputs and explicit wrapping arithmetic for modular counters.
 
 - [host_test.sh](host_test.sh) builds and tests IPC with each host harness’s launch budgets.
+
+## Warning budget
+
+`./check.sh` runs [lint_budget.py](lint_budget.py) on Cargo JSON diagnostics
+from the actual guest and UEFI builds. [lint_budget.json](lint_budget.json)
+records counts by build role, crate and lint for the default deployment.
+Missing counts mean zero. A new warning fails the check even if another
+crate improved. A decrease requires lowering the corresponding count, so
+the next build cannot spend the savings. Missing build targets fail too.
+
+To inspect a fresh report, run
+`docker buildx build --target lint-report -o type=local,dest=/tmp/toy-lints .`
+and compare `/tmp/toy-lints/lint-report.json` with the tracked budget.
+Review changes individually. Remove entries that reach zero.
+Custom deployments share the workspace deny rules. Their generated inputs
+can change warning counts, so the numeric comparison uses the standard build.

@@ -20,6 +20,7 @@ serde-json-core = { version = "0.6", default-features = false }
 shared-memory-mappings = { path = "../guest_build" }
 toy-abi = { path = "../abi" }
 toy-ipc = { path = "../ipc" }
+zerocopy = { version = "0.8", default-features = false }
 
 [lints]
 workspace = true

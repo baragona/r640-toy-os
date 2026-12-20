@@ -197,7 +197,8 @@ pub(super) fn allocate_process_id() -> Option<u32> {
 #[derive(Clone, Copy)]
 pub enum ForkTarget { Fork, Vfork, ForkVm(usize) }
 impl ForkTarget {
-    fn wait_index(self) -> usize { match self { Self::ForkVm(index) => 1 + index, _ => 0 } }
+    fn wait_index(self) -> usize { match self { Self::ForkVm(index) => 1 + index, Self::Fork
+                                                                                      | Self::Vfork => 0 } }
 }
 
 #[derive(Clone, Copy)]
@@ -271,7 +272,7 @@ impl ThreadGroup {
             ForkTarget::ForkVm(_) => {
                 allocate_process_id()?
             }
-            _ => self.next_id.max(parent_pid.checked_add(1)?),
+            ForkTarget::Fork | ForkTarget::Vfork => self.next_id.max(parent_pid.checked_add(1)?),
         };
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
         let parent_table = self.contexts[self.active].syscall.file_table();
@@ -291,7 +292,7 @@ impl ThreadGroup {
         fork_group.admitted[1..].fill(matches!(target, ForkTarget::ForkVm(_)));
         let endpoint = match target {
             ForkTarget::ForkVm(index) => super::guest_memory_layout::fork_vm_endpoint_index(super::guest_memory_layout::local_fork_vm(index)),
-            _ => fork_group.contexts[0].syscall.endpoint_index(),
+            ForkTarget::Fork | ForkTarget::Vfork => fork_group.contexts[0].syscall.endpoint_index(),
         };
         let table = match target {
             ForkTarget::ForkVm(index) => super::guest_memory_layout::fork_vm_table(super::guest_memory_layout::local_fork_vm(index)),

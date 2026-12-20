@@ -162,7 +162,7 @@ impl GuestRam {
 fn context_count(domain_kind: DomainKind) -> usize {
     match domain_kind {
         DomainKind::Process(grants) => grants.contexts,
-        _ => 1,
+        DomainKind::ResourceManager | DomainKind::Service | DomainKind::NicDriver => 1,
     }
 }
 
@@ -452,6 +452,7 @@ impl LinuxPages {
         Some(())
     }
 
+    #[expect(clippy::large_stack_frames, reason = "const initializer for static guest RAM, never called on a monitor stack")]
     pub const fn new() -> Self {
         Self(
             #[cfg(not(test))]
@@ -569,14 +570,17 @@ pub fn socket_endpoint(endpoint_index: usize) -> Option<super::guest_memory_layo
     APPLICATION_ENDPOINTS.socket_endpoint(endpoint_index)
 }
 impl GuestRam {
+    #[expect(clippy::large_stack_frames, reason = "const initializer for static guest RAM, never called on a monitor stack")]
     pub const fn new() -> Self {
         Self::with_filesystem(&APPLICATION_FILESYSTEM, &APPLICATION_ENDPOINTS)
     }
+    #[expect(clippy::large_stack_frames, reason = "const initializer for static guest RAM, never called on a monitor stack")]
     pub(crate) const fn with_filesystem(files: &'static BootFilesystem, endpoints: &'static RpcEndpointTable) -> Self {
         let mut ram = Self::with_rpc_endpoints(&[], endpoints);
         ram.8 = FileSource::Boot(files);
         ram
     }
+    #[expect(clippy::large_stack_frames, reason = "const initializer for static guest RAM, never called on a monitor stack")]
     pub const fn with_rpc_endpoints(files: ImageFiles, rpc_endpoints: &'static RpcEndpointTable) -> Self {
         Self(
             [const { AtomicU8::new(0) }; STACK_TOP],
@@ -770,7 +774,7 @@ impl GuestRam {
         match state {
             jit_reservation::PageState::Uncommitted => (),
             jit_reservation::PageState::Executable => exec.0[i].set(backing.leaf(EptPermissions::Execute)),
-            _ => data.0[i].set(backing.leaf(EptPermissions::Write)),
+            jit_reservation::PageState::Data | jit_reservation::PageState::Staging => data.0[i].set(backing.leaf(EptPermissions::Write)),
         }
         self.word(JIT_PT + i * 8, pte);
         self.mapping_changed();

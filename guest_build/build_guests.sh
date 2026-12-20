@@ -246,8 +246,8 @@ PYMOUNT
     esac
     export WORKLOAD_FILES="$files" LINUX_EXECUTABLE="$executable"
     # Linker sections and the guest must agree on the same role and diagnostics.
-    guest_flags="${RUSTFLAGS:-} $* --cfg role=\"$role\" -C relocation-model=static -C no-redzone=yes"
-    RUSTFLAGS="$guest_flags" cargo clippy --locked --profile guest $features -p "$package" --target x86_64-unknown-none --message-format=short
+    guest_flags="${RUSTFLAGS:-} $* --cfg role=\"$role\" -C force-frame-pointers=yes -C relocation-model=static -C no-redzone=yes"
+    RUSTFLAGS="$guest_flags" python3 guest_build/lint_budget.py "$image" --locked --profile guest $features -p "$package" --target x86_64-unknown-none
     RUSTFLAGS="$guest_flags" cargo rustc --locked --profile guest $features -p "$package" --bin "$package" --target x86_64-unknown-none -- \
         -C link-arg=--nmagic -C link-arg=--defsym=library_base="$library_base" -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=private_bytes="$private_bytes" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=report_base="$report_base" -C link-arg=--defsym=dma_base="$dma_base" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$(realpath "$out")" -C link-arg=-T"$PWD/guest_build/guest_layout.ld"
     cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-none/guest/$package" "$out/$image.elf"

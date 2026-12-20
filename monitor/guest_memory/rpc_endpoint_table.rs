@@ -220,7 +220,8 @@ impl RpcEndpointTable {
             let grant = match direction {
                 RpcDirection::Request | RpcDirection::Response => self.loopback,
                 RpcDirection::AuxiliaryRequest | RpcDirection::AuxiliaryResponse => self.upstream_link,
-                _ => None,
+                RpcDirection::Rx | RpcDirection::Tx | RpcDirection::SocketCall
+                    | RpcDirection::SocketReturn => None,
             };
             if let Some(pair) = grant {
                 if page_index != 0 { return None; }
@@ -275,7 +276,7 @@ impl RpcEndpointTable {
         match domain_kind {
             DomainKind::Service => Some(&self.service_wait),
             DomainKind::NicDriver => Some(&self.driver_wait),
-            _ => None,
+            DomainKind::ResourceManager | DomainKind::Process(_) => None,
         }
     }
 
@@ -304,7 +305,7 @@ impl RpcEndpointTable {
                     .is_some_and(|driver| driver.unread()));
                 false
             }
-            _ => false,
+            DomainKind::ResourceManager | DomainKind::Process(_) => false,
         }
     }
 

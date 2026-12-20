@@ -14,7 +14,8 @@ impl SocketService<'_> {
         for dispatch in [Self::dispatch_local, Self::dispatch_descriptor, Self::dispatch_stdio] {
             match dispatch(self, request, effects)? {
                 CallOutcome::Unhandled => {}
-                result => return Some(result),
+                result @ (CallOutcome::Complete(_) | CallOutcome::Park
+                    | CallOutcome::AwaitTcpConnect | CallOutcome::Again) => return Some(result),
             }
         }
         let DescriptorRequest { nr, fd, c, process, body, packages, .. } = *request;
