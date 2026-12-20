@@ -164,6 +164,9 @@ impl ResourceManagerState {
             let GrantRight::RpcEndpoint(EndpointIndex(endpoint_index)) = self.authority.get(u64::from(value >> 8))? else {
                 return None;
             };
+            if CONTAINER_OWNER[vm].owner().is_some_and(|owner| self.containers.sealed(owner)) {
+                return None;
+            }
             let local_endpoint = RAM[vm].rpc_endpoints().local_reply_index(endpoint_index)?;
             if !DOMAIN_KINDS[vm].accepts_reply(local_endpoint, (value & 255) as usize, &DOMAIN_KINDS) {
                 return None;
@@ -232,7 +235,21 @@ impl ResourceManagerState {
         CONTAINER_OWNER[vm].claim(owner, self.containers.sealed(owner), self.created[QUEUE_BASES[vm]])
     }
 
+    // The manager serializes grants. Taking each namespace lock also waits
+    // for ring_doorbell to finish using any previously delegated binding.
+    fn revoke_container_replies(&mut self, owner: usize) {
+        for vm in 0..VM_COUNT {
+            if !same_container(vm, owner) { continue; }
+            let queues = QUEUE_BASES[vm]..QUEUE_BASES[vm + 1];
+            for table in &RIGHT_TABLES {
+                table.wait(|space| space.revoke_replies_to(queues.clone()));
+            }
+            self.authority.revoke_replies_to(queues);
+        }
+    }
+
     fn reclaim_container(&mut self, owner: usize) -> Option<()> {
+        self.revoke_container_replies(owner);
         for (vm, right_table) in RIGHT_TABLES.iter().enumerate() {
             if !same_container(vm, owner) { continue; }
             let _closed =

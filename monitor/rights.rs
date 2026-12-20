@@ -55,6 +55,16 @@ impl<const N: usize> RightTable<N> {
         Some(())
     }
 
+    // A reply refers to a queue by index. Remove every alias before its
+    // target can lose its backing, preserving the endpoint for a new binding.
+    pub fn revoke_replies_to(&mut self, queues: core::ops::Range<usize>) {
+        for entry in &mut self.0 {
+            if matches!(entry, Some(GrantRight::Reply { vcpu, .. }) if queues.contains(&vcpu.0)) {
+                *entry = None;
+            }
+        }
+    }
+
     pub fn free_page_pool(&self) -> Option<u32> {
         let entry = self.0.iter().position(|entry| matches!(entry, Some(GrantRight::PagePool(_))))?;
         u32::try_from(entry).ok()
@@ -94,6 +104,26 @@ impl<const N: usize> RightTable<N> {
 
     pub fn get(&self, handle: u64) -> Option<GrantRight> {
         *self.0.get(usize::try_from(handle).ok()?)?
+    }
+}
+
+#[test]
+fn retiring_queues_release_only_their_reply_bindings() {
+    let mut table = RightTable::<6>::new();
+    let endpoint = EndpointIndex(1);
+    let reply = |id| GrantRight::Reply { endpoint_index: endpoint, vcpu: VcpuId(id) };
+    table.install(0, GrantRight::RpcEndpoint(endpoint)).unwrap();
+    for (handle, id) in [3, 4, 5, 4, 6].into_iter().enumerate() {
+        table.install(handle + 1, reply(id)).unwrap();
+    }
+    for _ in 0..2 {
+        table.revoke_replies_to(4..6);
+    }
+    assert_eq!(table.get(0), Some(GrantRight::RpcEndpoint(endpoint)));
+    assert_eq!(table.get(1), Some(reply(3)));
+    assert_eq!(table.get(5), Some(reply(6)));
+    for handle in 2..=4 {
+        table.install(handle, reply(7)).unwrap();
     }
 }
 
