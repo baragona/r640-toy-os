@@ -65,6 +65,16 @@ impl<const N: usize> RightTable<N> {
         }
     }
 
+    // A manager keeps the authority to configure future occupants. Guests
+    // must lose every delegated control handle to the previous occupant.
+    pub fn revoke_control_of(&mut self, target: VmId) {
+        for entry in &mut self.0 {
+            if matches!(entry, Some(GrantRight::Signal(vm) | GrantRight::Retire(vm)) if *vm == target) {
+                *entry = None;
+            }
+        }
+    }
+
     pub fn free_page_pool(&self) -> Option<u32> {
         let entry = self.0.iter().position(|entry| matches!(entry, Some(GrantRight::PagePool(_))))?;
         u32::try_from(entry).ok()
@@ -105,6 +115,28 @@ impl<const N: usize> RightTable<N> {
     pub fn get(&self, handle: u64) -> Option<GrantRight> {
         *self.0.get(usize::try_from(handle).ok()?)?
     }
+}
+
+#[test]
+fn retiring_vm_revokes_guest_control_aliases_but_preserves_manager_authority() {
+    let mut manager = RightTable::<5>::new();
+    let mut guest = RightTable::<5>::new();
+    manager.install(0, GrantRight::Namespace(VmId(1))).unwrap();
+    let target = VmId(3);
+    for (i, right) in [GrantRight::Signal(target), GrantRight::Retire(target),
+                       GrantRight::Signal(VmId(2)), GrantRight::Wait].into_iter().enumerate() {
+        manager.install(i + 1, right).unwrap();
+        let transfer = RightTransfer::resolve(&manager, 0, ((i + 1) * 256 + i) as u32).unwrap();
+        assert_eq!(transfer.control_target() == Some(target), i < 2);
+        transfer.grant(&mut guest).unwrap();
+    }
+    guest.install(4, GrantRight::Retire(target)).unwrap();
+    guest.revoke_control_of(target);
+    for handle in [0, 1, 4] { assert_eq!(guest.get(handle), None); }
+    assert_eq!(guest.get(2), Some(GrantRight::Signal(VmId(2))));
+    assert_eq!(guest.get(3), Some(GrantRight::Wait));
+    assert_eq!(manager.get(1), Some(GrantRight::Signal(target)));
+    assert_eq!(manager.get(2), Some(GrantRight::Retire(target)));
 }
 
 #[test]
@@ -171,6 +203,12 @@ impl RightTransfer {
             _ => return None,
         }
         Some(Self { vm, reservation: (operand & 255) as usize, right })
+    }
+    pub fn control_target(&self) -> Option<VmId> {
+        match self.right {
+            GrantRight::Signal(vm) | GrantRight::Retire(vm) => Some(vm),
+            _ => None,
+        }
     }
     pub fn is_page(&self) -> bool { matches!(self.right, GrantRight::Page { .. }) }
     pub fn grant<const N: usize>(&self, dest: &mut RightTable<N>) -> Option<()> {

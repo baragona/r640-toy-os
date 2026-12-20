@@ -195,8 +195,9 @@ impl ResourceManagerState {
                 })
             })?;
         } else {
-            if CONTAINER_OWNER[vm].owner()
-                .is_some_and(|owner| self.containers.sealed(owner))
+            let stopped = |VmId(target): VmId| CONTAINER_OWNER[target].owner()
+                .is_some_and(|owner| self.containers.sealed(owner));
+            if stopped(t.vm) || t.control_target().is_some_and(stopped)
             {
                 return None;
             }
@@ -237,19 +238,22 @@ impl ResourceManagerState {
 
     // The manager serializes grants. Taking each namespace lock also waits
     // for ring_doorbell to finish using any previously delegated binding.
-    fn revoke_container_replies(&mut self, owner: usize) {
+    fn revoke_inbound_rights(&mut self, owner: usize) {
         for vm in 0..VM_COUNT {
             if !same_container(vm, owner) { continue; }
             let queues = QUEUE_BASES[vm]..QUEUE_BASES[vm + 1];
             for table in &RIGHT_TABLES {
-                table.wait(|space| space.revoke_replies_to(queues.clone()));
+                table.wait(|space| {
+                    space.revoke_control_of(VmId(vm));
+                    space.revoke_replies_to(queues.clone());
+                });
             }
             self.authority.revoke_replies_to(queues);
         }
     }
 
     fn reclaim_container(&mut self, owner: usize) -> Option<()> {
-        self.revoke_container_replies(owner);
+        self.revoke_inbound_rights(owner);
         for (vm, right_table) in RIGHT_TABLES.iter().enumerate() {
             if !same_container(vm, owner) { continue; }
             let _closed =
