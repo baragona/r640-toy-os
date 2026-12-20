@@ -474,14 +474,14 @@ pub const SOCKET_PAYLOAD: usize = maximum(&[1024, (LOCAL_SOCKET_BYTES + CONTROL_
 pub const REQUEST_BYTES: usize = PREFIX_START + PREFIX_BYTES;
 pub const RESPONSE_BYTES: usize = TOKEN_BYTES + PREFIX_BYTES;
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ComponentKind {
+pub enum DomainKind {
     ResourceManager,
     Service,
     NicDriver,
     Process(LaunchGrants),
 }
 
-/// The monitor and manager resolve components and RPC ownership from one schedule.
+/// The monitor and manager resolve domain_kinds and RPC ownership from one schedule.
 #[derive(Clone, Copy)]
 pub enum BaseVm {
     Service(usize),
@@ -490,16 +490,16 @@ pub enum BaseVm {
 }
 
 impl BaseVm {
-    pub const fn component(self) -> ComponentKind {
+    pub const fn domain_kind(self) -> DomainKind {
         match self {
-            Self::Service(_) => ComponentKind::Service,
-            Self::Process(grant) => ComponentKind::Process(grant),
-            Self::NicDriver => ComponentKind::NicDriver,
+            Self::Service(_) => DomainKind::Service,
+            Self::Process(grant) => DomainKind::Process(grant),
+            Self::NicDriver => DomainKind::NicDriver,
         }
     }
 }
 
-pub const BASE_COMPONENTS: [BaseVm; 5] = [
+pub const BASE_VMS: [BaseVm; 5] = [
     if EXEC_CHILD {
         BaseVm::Process(LaunchGrants::EXEC_GROUP)
     } else if LAUNCH.auxiliary.has_storage_pair() {
@@ -590,7 +590,7 @@ const _: () = assert!(!LAUNCH.container || EXEC_CHILD && EXEC_THREADS == 1 && CO
 const _: () = assert!(!LAUNCH.auxiliary.has_storage_pair()
     || LAUNCH.linux_diagnostic && !EXEC_CHILD && !PRIVATE_ETHERNET);
 const _: () = assert!(!PRIVATE_ETHERNET || matches!(LAUNCH.auxiliary, launch_config::AuxiliaryGrant::None));
-impl ComponentKind {
+impl DomainKind {
     pub const fn fork_vm_index(self) -> Option<usize> {
         match self {
             Self::Process(grants) => grants.fork_vm,
@@ -629,9 +629,9 @@ impl ComponentKind {
 
 impl LaunchGrants {
     /// A reserved process must be unique within the caller’s container.
-    pub fn unique_vm(self, components: &[ComponentKind], belongs: impl Fn(usize) -> bool) -> Option<usize> {
-        let mut owners = components.iter().enumerate()
-            .filter_map(|(vm, kind)| (*kind == ComponentKind::Process(self) && belongs(vm)).then_some(vm));
+    pub fn unique_vm(self, domain_kinds: &[DomainKind], belongs: impl Fn(usize) -> bool) -> Option<usize> {
+        let mut owners = domain_kinds.iter().enumerate()
+            .filter_map(|(vm, kind)| (*kind == DomainKind::Process(self) && belongs(vm)).then_some(vm));
         let vm = owners.next()?;
         owners.next().is_none().then_some(vm)
     }
@@ -717,10 +717,10 @@ impl LaunchGrants {
         })
     }
 
-    fn accepts_reply(self, endpoint: usize, vcpu: usize, components: &[ComponentKind]) -> bool {
+    fn accepts_reply(self, endpoint: usize, vcpu: usize, domain_kinds: &[DomainKind]) -> bool {
         match self.replies {
             ReplyGrant::Response | ReplyGrant::AuxiliaryResponse => false,
-            ReplyGrant::PerVcpu => vcpu < application_endpoint_capacity(components)
+            ReplyGrant::PerVcpu => vcpu < application_endpoint_capacity(domain_kinds)
                 && endpoint == application_thread_endpoint_index(vcpu),
             ReplyGrant::LeaderRange(count) => vcpu == 0 && endpoint < count,
             ReplyGrant::ThreadGroup { leader, helpers } => endpoint == leader ||
@@ -730,9 +730,9 @@ impl LaunchGrants {
     }
 }
 
-pub fn application_endpoint_capacity(roles: &[ComponentKind]) -> usize {
-    if EXEC_THREADS == 2 && roles.contains(&ComponentKind::Process(LaunchGrants::EXEC_GROUP)) { return 1; }
-    if APPLICATION_THREADS > BASE_THREAD_CAPACITY && roles.contains(&ComponentKind::Process(LaunchGrants::EXEC_GROUP))
+pub fn application_endpoint_capacity(roles: &[DomainKind]) -> usize {
+    if EXEC_THREADS == 2 && roles.contains(&DomainKind::Process(LaunchGrants::EXEC_GROUP)) { return 1; }
+    if APPLICATION_THREADS > BASE_THREAD_CAPACITY && roles.contains(&DomainKind::Process(LaunchGrants::EXEC_GROUP))
         && roles.iter().filter_map(|role| role.application_endpoint_index()).all(|i| i == 0 || i >= BASE_THREAD_CAPACITY) {
         return APPLICATION_THREADS;
     }
@@ -743,8 +743,8 @@ pub fn application_endpoint_capacity(roles: &[ComponentKind]) -> usize {
 #[test]
 fn thread_groups_route_exactly_the_configured_replies() {
     for endpoint in (0..SOCKET_ENDPOINTS).chain([usize::MAX]) {
-        let exec = ComponentKind::Process(LaunchGrants::EXEC_GROUP);
-        let fork = ComponentKind::Process(LaunchGrants::FORK_GROUP);
+        let exec = DomainKind::Process(LaunchGrants::EXEC_GROUP);
+        let fork = DomainKind::Process(LaunchGrants::FORK_GROUP);
         assert_eq!(exec.accepts_reply(endpoint, 0, &[]),
             (0..EXEC_THREADS).any(|i| exec_thread_endpoint_index(i) == endpoint));
         assert_eq!(fork.accepts_reply(endpoint, 0, &[]),
@@ -773,7 +773,7 @@ fn native_processes_publish_only_to_their_granted_response_page() {
         (LaunchGrants::RESPONSE, RpcDirection::Response),
         (LaunchGrants::AUXILIARY_RESPONSE, RpcDirection::AuxiliaryResponse),
     ] {
-        let process = ComponentKind::Process(grant);
+        let process = DomainKind::Process(grant);
         assert!(!process.uses_linux_shim());
         assert!(!process.accepts_reply(0, 0, &[process]));
         for direction in RpcDirection::ALL {
@@ -784,18 +784,18 @@ fn native_processes_publish_only_to_their_granted_response_page() {
 
 #[test]
 fn stream_close_authority_is_independent_of_endpoint_number() {
-    use ComponentKind::Process;
+    use DomainKind::Process;
     let writer = Process(LaunchGrants::stream_writer());
     let client = Process(LaunchGrants::single(AUXILIARY_ENDPOINT));
     assert_eq!(writer.application_endpoint_index(), client.application_endpoint_index());
     assert_eq!(writer.stream_writer_endpoint(), Some(AUXILIARY_ENDPOINT));
     assert_eq!(client.stream_writer_endpoint(), None);
-    for component in [ComponentKind::ResourceManager, ComponentKind::NicDriver,
-        ComponentKind::Service, ComponentKind::Process(LaunchGrants::RESPONSE), ComponentKind::Process(LaunchGrants::AUXILIARY_RESPONSE)] {
-        assert!(!component.uses_linux_shim());
-        assert_eq!(component.application_endpoint_index(), None);
-        assert!(!component.accepts_reply(AUXILIARY_ENDPOINT, 0, &[component]));
-        assert_eq!(component.stream_writer_endpoint(), None);
+    for domain_kind in [DomainKind::ResourceManager, DomainKind::NicDriver,
+        DomainKind::Service, DomainKind::Process(LaunchGrants::RESPONSE), DomainKind::Process(LaunchGrants::AUXILIARY_RESPONSE)] {
+        assert!(!domain_kind.uses_linux_shim());
+        assert_eq!(domain_kind.application_endpoint_index(), None);
+        assert!(!domain_kind.accepts_reply(AUXILIARY_ENDPOINT, 0, &[domain_kind]));
+        assert_eq!(domain_kind.stream_writer_endpoint(), None);
     }
 }
 
@@ -817,9 +817,9 @@ fn expanded_endpoint_bank_never_cover_grants_or_the_driver_stack() {
 
 #[test]
 fn application_socket_grant_excludes_sibling_endpoints() {
-    assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(LaunchGrants::RESPONSE), ComponentKind::Process(LaunchGrants::APPLICATION)]), BASE_THREAD_CAPACITY);
-    assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(LaunchGrants::stream_writer()), ComponentKind::Process(LaunchGrants::APPLICATION)]), BASE_THREAD_CAPACITY - 1);
-    assert_eq!(application_endpoint_capacity(&[ComponentKind::Process(LaunchGrants::single(AUXILIARY_ENDPOINT)), ComponentKind::Process(LaunchGrants::APPLICATION), ComponentKind::Process(LaunchGrants::RESERVED_EXEC)]), 2);
+    assert_eq!(application_endpoint_capacity(&[DomainKind::Process(LaunchGrants::RESPONSE), DomainKind::Process(LaunchGrants::APPLICATION)]), BASE_THREAD_CAPACITY);
+    assert_eq!(application_endpoint_capacity(&[DomainKind::Process(LaunchGrants::stream_writer()), DomainKind::Process(LaunchGrants::APPLICATION)]), BASE_THREAD_CAPACITY - 1);
+    assert_eq!(application_endpoint_capacity(&[DomainKind::Process(LaunchGrants::single(AUXILIARY_ENDPOINT)), DomainKind::Process(LaunchGrants::APPLICATION), DomainKind::Process(LaunchGrants::RESERVED_EXEC)]), 2);
 }
 
 #[test]
@@ -852,9 +852,9 @@ fn process_fork_ranges_have_independent_owners_and_local_endpoints() {
 #[test]
 fn exec_thread_endpoint_bank_fit_the_image_and_do_not_overlap_other_processes() {
     let mut used = [false; SOCKET_ENDPOINTS];
-    let main = application_endpoint_capacity(&[ComponentKind::Process(LaunchGrants::EXEC_GROUP), ComponentKind::Process(LaunchGrants::APPLICATION), ComponentKind::Process(LaunchGrants::FORK_GROUP)]);
+    let main = application_endpoint_capacity(&[DomainKind::Process(LaunchGrants::EXEC_GROUP), DomainKind::Process(LaunchGrants::APPLICATION), DomainKind::Process(LaunchGrants::FORK_GROUP)]);
     used[..main].fill(true);
-    used[ComponentKind::Process(LaunchGrants::FORK_GROUP).application_endpoint_index().unwrap()] = true;
+    used[DomainKind::Process(LaunchGrants::FORK_GROUP).application_endpoint_index().unwrap()] = true;
     for thread_index in 0..EXEC_THREADS {
         let endpoint_index = exec_thread_endpoint_index(thread_index);
         assert!(!used[endpoint_index]);
@@ -875,7 +875,7 @@ fn exec_thread_endpoint_bank_fit_the_image_and_do_not_overlap_other_processes() 
     for fork_vm in 0..FORK_VM_COUNT {
         let fork_vm_endpoint = fork_vm_endpoint_index(local_fork_vm(fork_vm));
         for endpoint_index in 0..SOCKET_ENDPOINTS {
-            assert_eq!(ComponentKind::Process(LaunchGrants::for_fork_vm(fork_vm)).accepts_reply(endpoint_index, 0, &[]), endpoint_index == fork_vm_endpoint);
+            assert_eq!(DomainKind::Process(LaunchGrants::for_fork_vm(fork_vm)).accepts_reply(endpoint_index, 0, &[]), endpoint_index == fork_vm_endpoint);
         }
     }
     for (i, &endpoint) in THREAD_POOL_ENDPOINTS.iter().enumerate() {
@@ -955,14 +955,14 @@ impl RpcDirection {
         }
     }
     // Socket requests are copied by the monitor. No guest owns the call page.
-    pub const fn guest_writer(self) -> Option<ComponentKind> {
+    pub const fn guest_writer(self) -> Option<DomainKind> {
         Some(match self {
-            Self::Rx => ComponentKind::NicDriver,
-            Self::Tx | Self::Request | Self::AuxiliaryRequest => ComponentKind::Service,
-            Self::Response => ComponentKind::Process(LaunchGrants::RESPONSE),
-            Self::AuxiliaryResponse => ComponentKind::Process(LaunchGrants::AUXILIARY_RESPONSE),
+            Self::Rx => DomainKind::NicDriver,
+            Self::Tx | Self::Request | Self::AuxiliaryRequest => DomainKind::Service,
+            Self::Response => DomainKind::Process(LaunchGrants::RESPONSE),
+            Self::AuxiliaryResponse => DomainKind::Process(LaunchGrants::AUXILIARY_RESPONSE),
             Self::SocketCall => return None,
-            Self::SocketReturn => ComponentKind::Service,
+            Self::SocketReturn => DomainKind::Service,
         })
     }
     pub const fn reverse(self) -> Self {
@@ -1006,13 +1006,13 @@ pub const RIGHTS_LIMIT: usize = 8;
 
 #[test]
 fn reserved_process_lookup_requires_one_matching_grant_in_any_position() {
-    use ComponentKind::{Process, Service};
+    use DomainKind::{Process, Service};
     let grant = LaunchGrants::EXEC_GROUP;
     let exec = Process(grant);
-    let components = [exec, Service, exec];
-    assert_eq!(grant.unique_vm(&components, |vm| vm == 2), Some(2));
-    assert_eq!(grant.unique_vm(&components, |vm| vm == 0), Some(0));
-    assert_eq!(grant.unique_vm(&components, |vm| vm == 1), None);
+    let domain_kinds = [exec, Service, exec];
+    assert_eq!(grant.unique_vm(&domain_kinds, |vm| vm == 2), Some(2));
+    assert_eq!(grant.unique_vm(&domain_kinds, |vm| vm == 0), Some(0));
+    assert_eq!(grant.unique_vm(&domain_kinds, |vm| vm == 1), None);
     assert_eq!(grant.unique_vm(&[Service, exec], |_| true), Some(1));
     assert_eq!(grant.unique_vm(&[exec, Service], |_| true), Some(0));
     assert_eq!(grant.unique_vm(&[Service], |_| true), None);

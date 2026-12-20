@@ -2,7 +2,7 @@
 //! Dispatch syscall exits and publish the resulting process state.
 use super::fork_exec::{fork_child, handle_vfork_exec};
 use super::{
-    AtomicU64, BELLS, COMPONENTS, ComponentKind, DIAGNOSTIC, handoff,
+    AtomicU64, BELLS, DOMAIN_KINDS, DomainKind, DIAGNOSTIC, handoff,
     EXIT_PAGES, FORK_VMS, FORK_VM_QUEUE_BASE,
     ForkState, GuestRam, LAUNCH, LINUX_ID, ORIGINAL_VMS, Ordering, PROFILE, LaunchGrants,
     QUEUE_BASES, RAM, RESTART_REQUESTED, RUN_START, THREADS, VCPU_SCHEDULES,
@@ -21,7 +21,7 @@ fn handle_process_call(
     thread_index: usize,
     started: bool,
 ) -> Option<bool> {
-    let role = COMPONENTS[vm_index(id)];
+    let role = DOMAIN_KINDS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     let nr = cpu.regs.gpr[0];
     let arg = cpu.regs.gpr[5];
@@ -29,8 +29,8 @@ fn handle_process_call(
     // Other threads stay in the parent during the exec handoff.
     let fork_vm_vfork = nr == 58
         && guest_memory_layout::LAUNCH.has_fork_pool()
-        && (matches!(role, ComponentKind::Process(LaunchGrants::EXEC_GROUP) | ComponentKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
-            || role == ComponentKind::Process(LaunchGrants::APPLICATION) && guest_memory_layout::APPLICATION_CHILDREN != 0)
+        && (matches!(role, DomainKind::Process(LaunchGrants::EXEC_GROUP) | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
+            || role == DomainKind::Process(LaunchGrants::APPLICATION) && guest_memory_layout::APPLICATION_CHILDREN != 0)
         && !group.vfork_active();
     if handle_vfork_exec(group, cpu, id, thread_index, (nr, arg), started, fork_vm_vfork)? {
         return Some(true);
@@ -40,15 +40,15 @@ fn handle_process_call(
         && (nr == 57 || clone_process || fork_vm_vfork)
         && (guest_memory_layout::LAUNCH.has_fork_pool()
             && role.image_budget().is_some()
-            || role == ComponentKind::Process(LaunchGrants::APPLICATION)
+            || role == DomainKind::Process(LaunchGrants::APPLICATION)
                 && (guest_memory_layout::APPLICATION_CHILDREN != 0
                     || nr == 57
                     || handoff(vm_index(id)).lease.state() == ForkState::ExecutingChild)
-            || role == ComponentKind::Process(LaunchGrants::EXEC_GROUP)
+            || role == DomainKind::Process(LaunchGrants::EXEC_GROUP)
                 && (guest_memory_layout::APPLICATION_CHILDREN != 0
                     || nr == 57
                     || handoff(vm_index(id)).group.has_exec_parent())
-            || role == ComponentKind::Process(LaunchGrants::FORK_GROUP) && handoff(vm_index(id)).group.has_exec_parent()
+            || role == DomainKind::Process(LaunchGrants::FORK_GROUP) && handoff(vm_index(id)).group.has_exec_parent()
             || role.fork_vm_index().is_some())
     {
         // The parent lock keeps wait capacity stable across the entire search.
@@ -60,7 +60,7 @@ fn handle_process_call(
         let mut result = (-11i64) as u64;
         // Exec changes the generation flag but preserves the process.
         let parent_pid = match role {
-            ComponentKind::Process(LaunchGrants { fork_vm: Some(index), .. }) => {
+            DomainKind::Process(LaunchGrants { fork_vm: Some(index), .. }) => {
                 fork_vm_generation(index)? & !guest_memory_layout::EXEC_GENERATION
             }
             _ => 0,
@@ -116,7 +116,7 @@ fn handle_process_call(
         return Some(true);
     }
     if LAUNCH.auxiliary.has_fork_group()
-        && matches!(role, ComponentKind::Process(LaunchGrants::APPLICATION) | ComponentKind::Process(LaunchGrants::EXEC_GROUP))
+        && matches!(role, DomainKind::Process(LaunchGrants::APPLICATION) | DomainKind::Process(LaunchGrants::EXEC_GROUP))
         && nr == 56
         && arg == 0x0120_0011
         && cpu.regs.gpr[4] == 0
@@ -133,7 +133,7 @@ fn handle_placement_call(
     cpu: &mut vmx::VirtualCpu,
     id: usize,
 ) -> Option<bool> {
-    let role = COMPONENTS[vm_index(id)];
+    let role = DOMAIN_KINDS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     let nr = cpu.regs.gpr[0];
     let arg = cpu.regs.gpr[5];
@@ -156,7 +156,7 @@ fn handle_placement_call(
                 (1 << guest_memory_layout::FORK_VM_VCPU_COUNT) - 1
             } else if matches!(
                 role,
-                ComponentKind::Process(LaunchGrants::EXEC_GROUP) | ComponentKind::Process(LaunchGrants::FORK_GROUP) | ComponentKind::Process(LaunchGrants { image: Some(_), .. })
+                DomainKind::Process(LaunchGrants::EXEC_GROUP) | DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants { image: Some(_), .. })
             ) {
                 1
             } else {
@@ -203,8 +203,8 @@ fn trace_fork_syscall(fork_vm: usize, nr: u64, result: u64) {
     RAM[1].write(fork_vm_report(fork_vm) + 16, &result.to_le_bytes());
 }
 
-fn trace_process_syscall(role: ComponentKind, nr: u64, result: u64) {
-    if matches!(role, ComponentKind::Process(LaunchGrants::EXEC_GROUP) | ComponentKind::Process(LaunchGrants::FORK_GROUP) | ComponentKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
+fn trace_process_syscall(role: DomainKind, nr: u64, result: u64) {
+    if matches!(role, DomainKind::Process(LaunchGrants::EXEC_GROUP) | DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
         && matches!(nr, 33 | 56 | 58 | 59 | 60 | 61 | 80 | 231 | 247 | 293 | 435)
     {
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -213,8 +213,8 @@ fn trace_process_syscall(role: ComponentKind, nr: u64, result: u64) {
             + guest_memory_layout::REPORT_PROCESS
             + (sequence as usize % 16) * 16;
         let process = match role {
-            ComponentKind::Process(LaunchGrants::EXEC_GROUP) => 1,
-            ComponentKind::Process(LaunchGrants { fork_vm: Some(index), .. }) => 2 + index as u64,
+            DomainKind::Process(LaunchGrants::EXEC_GROUP) => 1,
+            DomainKind::Process(LaunchGrants { fork_vm: Some(index), .. }) => 2 + index as u64,
             _ => 0,
         };
         let label = ((sequence + 1) << 32) | (process << 16) | (nr & 0xffff);
@@ -223,7 +223,7 @@ fn trace_process_syscall(role: ComponentKind, nr: u64, result: u64) {
     }
 }
 
-fn trace_allocation(ram: &GuestRam, role: ComponentKind, nr: u64, diagnostic_args: [u64; 3], result: u64) {
+fn trace_allocation(ram: &GuestRam, role: DomainKind, nr: u64, diagnostic_args: [u64; 3], result: u64) {
     let arg = diagnostic_args[0];
     let report = guest_memory_layout::TEST_REPORT;
     if let Some(fork_vm) = role.fork_vm_index() {
@@ -295,8 +295,8 @@ pub(super) fn handle_syscall_exit(
     exclusive: Option<core_rendezvous::RendezvousPermit<'_>>,
 ) -> Option<()> {
     let current_vm = vm_index(id);
-    let role = COMPONENTS[current_vm];
-    let is_auxiliary_process = role.uses_linux_shim() && role != ComponentKind::Process(LaunchGrants::APPLICATION);
+    let role = DOMAIN_KINDS[current_vm];
+    let is_auxiliary_process = role.uses_linux_shim() && role != DomainKind::Process(LaunchGrants::APPLICATION);
     let ram = &RAM[current_vm];
     let threads = thread_group(current_vm);
     if PROFILE {
@@ -307,7 +307,7 @@ pub(super) fn handle_syscall_exit(
     cpu.regs.gpr[10] = vmx::read(vmcs_fields::GUEST_RFLAGS)?;
     vmx::resume_syscall(next)?;
     let nr = cpu.regs.gpr[0];
-    if LAUNCH.monitor_serial && role == ComponentKind::Process(LaunchGrants::SHARED_POOL) {
+    if LAUNCH.monitor_serial && role == DomainKind::Process(LaunchGrants::SHARED_POOL) {
         static CALLS: AtomicU64 = AtomicU64::new(0);
         let sample = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         if sample <= 64 || sample.is_power_of_two() {
@@ -320,11 +320,11 @@ pub(super) fn handle_syscall_exit(
         && (matches!(cpu.regs.gpr[4], 0 | 9) || thread_group::signal_tag(cpu.regs.gpr[4]).is_some())
         && matches!(
             role,
-            ComponentKind::Process(LaunchGrants::APPLICATION)
-                | ComponentKind::Process(LaunchGrants::EXEC_GROUP)
-                | ComponentKind::Process(LaunchGrants::FORK_GROUP)
-                | ComponentKind::Process(LaunchGrants { fork_vm: Some(_), .. })
-                | ComponentKind::Process(LaunchGrants { image: Some(_), .. })
+            DomainKind::Process(LaunchGrants::APPLICATION)
+                | DomainKind::Process(LaunchGrants::EXEC_GROUP)
+                | DomainKind::Process(LaunchGrants::FORK_GROUP)
+                | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. })
+                | DomainKind::Process(LaunchGrants { image: Some(_), .. })
         )
     {
         cpu.regs.gpr[0] = signal_fork_vm(vm_index(id), arg, cpu.regs.gpr[4]) as u64;
@@ -372,7 +372,7 @@ pub(super) fn handle_syscall_exit(
     if stale {
         return Some(());
     }
-    if DIAGNOSTIC && role == ComponentKind::Process(LaunchGrants::FORK_GROUP) {
+    if DIAGNOSTIC && role == DomainKind::Process(LaunchGrants::FORK_GROUP) {
         trace_group_syscall(thread_index, rip, nr, diagnostic_args, cpu.regs.gpr[0]);
     }
     if !alive {
@@ -396,12 +396,12 @@ pub(super) fn handle_syscall_exit(
             return Some(());
         }
     }
-    if !alive && role == ComponentKind::Process(LaunchGrants::APPLICATION) && guest_memory_layout::FORK_VM_COUNT != 0 {
+    if !alive && role == DomainKind::Process(LaunchGrants::APPLICATION) && guest_memory_layout::FORK_VM_COUNT != 0 {
         let page = ram.rpc_endpoints().socket_endpoint(0)?.socket_control();
         let pid = page.service_generation.load(Ordering::Acquire).max(1);
         page.exited_generation.store(pid, Ordering::Release);
     }
-    if !alive && role == ComponentKind::Process(LaunchGrants::FORK_GROUP) {
+    if !alive && role == DomainKind::Process(LaunchGrants::FORK_GROUP) {
         if handoff(vm_index(id)).group.has_exec_parent() {
             let VmId(exec) = reserved_process(vm_index(id), LaunchGrants::EXEC_GROUP)?;
             thread_group(exec).wait(|parent| {
@@ -430,7 +430,7 @@ pub(super) fn handle_syscall_exit(
 }
 
 fn publish_syscall_effects(group: &thread_group::ThreadGroup, id: usize, nr: u64, ret: u64, is_auxiliary_process: bool) {
-    let role = COMPONENTS[vm_index(id)];
+    let role = DOMAIN_KINDS[vm_index(id)];
     // WAIT returns zero when queued. Only a positive WAKE
     // result changed another slot. Exit may clear a child TID.
     // A successful tgkill may replace even an indefinite
@@ -494,10 +494,10 @@ fn retire_process(group: &mut thread_group::ThreadGroup, id: usize, nr: u64, arg
 }
 
 fn trace_completion(cpu: &vmx::VirtualCpu, id: usize, thread_index: usize, nr: u64, diagnostic_args: [u64; 3], alive: bool) -> Option<()> {
-    let role = COMPONENTS[vm_index(id)];
+    let role = DOMAIN_KINDS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     let arg = diagnostic_args[0];
-    let is_auxiliary_process = role.uses_linux_shim() && role != ComponentKind::Process(LaunchGrants::APPLICATION);
+    let is_auxiliary_process = role.uses_linux_shim() && role != DomainKind::Process(LaunchGrants::APPLICATION);
     let result = cpu.regs.gpr[0];
     trace_allocation(ram, role, nr, diagnostic_args, result);
     let index = if is_auxiliary_process {
@@ -508,7 +508,7 @@ fn trace_completion(cpu: &vmx::VirtualCpu, id: usize, thread_index: usize, nr: u
     trace_thread_syscall(index, nr, result);
     let report = guest_memory_layout::TEST_REPORT;
     if !alive {
-        if role == ComponentKind::Process(LaunchGrants::APPLICATION) {
+        if role == DomainKind::Process(LaunchGrants::APPLICATION) {
             let ms = elapsed_ms()?
                 .saturating_add(1)
                 .saturating_sub(RUN_START.load(Ordering::Relaxed));

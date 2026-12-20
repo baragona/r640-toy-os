@@ -250,7 +250,7 @@ fn independent_handoffs_survive_other_owner_reclamation() {
     assert_eq!(owners[1].exec_pid.load(Ordering::Acquire), 2);
 }
 
-use super::guest_memory_layout::{ComponentKind, LaunchGrants};
+use super::guest_memory_layout::{DomainKind, LaunchGrants};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReservedGroup {
@@ -269,7 +269,7 @@ pub struct ReservedGroups<const N: usize> {
 }
 
 impl<const N: usize> ReservedGroups<N> {
-    pub const fn from_components(components: &[ComponentKind; N]) -> Self {
+    pub const fn from_components(domain_kinds: &[DomainKind; N]) -> Self {
         let mut groups = Self {
             forks: 0,
             execs: 0,
@@ -279,9 +279,9 @@ impl<const N: usize> ReservedGroups<N> {
         };
         let mut vm = 0;
         while vm < N {
-            if let ComponentKind::Process(grant @ (
+            if let DomainKind::Process(grant @ (
                 LaunchGrants::FORK_GROUP | LaunchGrants::EXEC_GROUP | LaunchGrants::RESERVED_EXEC
-            )) = components[vm] {
+            )) = domain_kinds[vm] {
                 let start = groups.helpers;
                 groups.helpers += grant.contexts - 1;
                 groups.ranges[vm] = start..groups.helpers;
@@ -301,7 +301,7 @@ impl<const N: usize> ReservedGroups<N> {
 
 #[test]
 fn repeated_launch_grants_get_independent_thread_groups() {
-    use ComponentKind::{Process, Service};
+    use DomainKind::{Process, Service};
     let groups = ReservedGroups::from_components(&[
         Service, Process(LaunchGrants::EXEC_GROUP), Process(LaunchGrants::FORK_GROUP),
         Process(LaunchGrants::APPLICATION), Process(LaunchGrants::FORK_GROUP),

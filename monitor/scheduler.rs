@@ -12,7 +12,7 @@ use super::{
     forwarded_linux_syscalls::{self, exit_route, SyscallRoute},
     guest_memory::{self, ExtendedPageTable, GuestRam, PageTable},
     guest_memory_layout::{
-        self, is_application_fork_vm, ComponentKind, DEVICE_HANDLE, DIAGNOSTIC, RPC_ENDPOINT_BASE, PEER_RPC_ENDPOINT_HANDLE,
+        self, is_application_fork_vm, DomainKind, DEVICE_HANDLE, DIAGNOSTIC, RPC_ENDPOINT_BASE, PEER_RPC_ENDPOINT_HANDLE,
     },
     i350_mmio_grant::I350Device,
     monitor_lock::MonitorLock,
@@ -65,8 +65,8 @@ fn handoff(vm: usize) -> &'static ProcessHandoff {
 }
 
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
-mod component_layout;
-use component_layout::{process_index, ORIGINAL_VMS, UPSTREAM_PROCESS, COMPANION_PROCESS, EXTRA_VMS, VM_COUNT, COMPONENTS, IMAGES};
+mod domain_layout;
+use domain_layout::{process_index, ORIGINAL_VMS, UPSTREAM_PROCESS, COMPANION_PROCESS, EXTRA_VMS, VM_COUNT, DOMAIN_KINDS, IMAGES};
 const LINUX_ID: usize = 4;
 const FORK_VM_QUEUE_BASE: usize = LINUX_ID + guest_memory_layout::APPLICATION_THREADS;
 const VCPUS: usize = FORK_VM_QUEUE_BASE
@@ -169,10 +169,10 @@ static PROCESS_IMAGES: [ProcessImage; guest_memory_layout::ADDITIONAL_PROCESSES]
 static AUXILIARY_THREADS: MonitorLock<thread_group::ThreadGroup> = MonitorLock::new(
     thread_group::ThreadGroup::with_endpoint(guest_memory_layout::AUXILIARY_ENDPOINT, 1),
 );
-const RESERVED_GROUPS: ReservedGroups<VM_COUNT> = ReservedGroups::from_components(&COMPONENTS);
+const RESERVED_GROUPS: ReservedGroups<VM_COUNT> = ReservedGroups::from_components(&DOMAIN_KINDS);
 static FORK_GROUPS: [MonitorLock<thread_group::ThreadGroup>; RESERVED_GROUPS.forks] =
     [const { MonitorLock::new(thread_group::ThreadGroup::child_group(
-        ComponentKind::Process(LaunchGrants::FORK_GROUP).application_endpoint_index().unwrap(),
+        DomainKind::Process(LaunchGrants::FORK_GROUP).application_endpoint_index().unwrap(),
     )) }; RESERVED_GROUPS.forks];
 static EXEC_GROUPS: [MonitorLock<thread_group::ThreadGroup>; RESERVED_GROUPS.execs] =
     [const { MonitorLock::new(thread_group::ThreadGroup::with_endpoint(
@@ -247,8 +247,8 @@ pub(crate) fn reserve_guest_memory(
     mut allocate: impl FnMut(usize) -> Option<&'static mut [AtomicU8]>,
 ) -> Option<()> {
     guest_memory::reserve_fork_vm_page_pools(&mut allocate)?;
-    for (vm, (role, ram)) in COMPONENTS.iter().zip(&RAM).enumerate() {
-        if *role != ComponentKind::Service {
+    for (vm, (role, ram)) in DOMAIN_KINDS.iter().zip(&RAM).enumerate() {
+        if *role != DomainKind::Service {
             continue;
         }
         ram.reserve_service_memory(service_image(vm)?, &mut allocate)?;
@@ -273,7 +273,7 @@ fn drain_request(pid: u64, signal: FatalSignal) -> u64 {
 }
 
 // A helper can already hold a queue claim when its sibling starts teardown.
-fn fork_vm_draining(role: ComponentKind) -> bool {
+fn fork_vm_draining(role: DomainKind) -> bool {
     role.fork_vm_index().is_some_and(|index| {
         let request = FORK_VMS[index].signal.load(Ordering::Acquire);
         request != 0 && request & SIGNAL_REQUEST == 0
@@ -281,18 +281,18 @@ fn fork_vm_draining(role: ComponentKind) -> bool {
 }
 
 fn process_tree(vm: usize) -> usize {
-    match COMPONENTS[vm] {
-        ComponentKind::Process(LaunchGrants { fork_vm: Some(index), .. }) => FORK_VMS[index].tree.load(Ordering::Acquire),
+    match DOMAIN_KINDS[vm] {
+        DomainKind::Process(LaunchGrants { fork_vm: Some(index), .. }) => FORK_VMS[index].tree.load(Ordering::Acquire),
         _ => vm + 1,
     }
 }
 
 fn fork_vm_parent_vm(index: usize) -> Option<usize> {
-    FORK_VMS[index].parent.vm().map(|vm| vm.0).filter(|&vm| vm < COMPONENTS.len())
+    FORK_VMS[index].parent.vm().map(|vm| vm.0).filter(|&vm| vm < DOMAIN_KINDS.len())
 }
 
-fn fork_vm_parent(index: usize) -> Option<ComponentKind> {
-    fork_vm_parent_vm(index).map(|vm| COMPONENTS[vm])
+fn fork_vm_parent(index: usize) -> Option<DomainKind> {
+    fork_vm_parent_vm(index).map(|vm| DOMAIN_KINDS[vm])
 }
 
 fn fork_vm_generation(index: usize) -> Option<u32> {
@@ -347,15 +347,15 @@ fn publish_fork_vm_termination(fork_vm: usize, status: thread_group::ProcessTerm
     })
 }
 
-fn report_exit(role: ComponentKind, fault: bool, code: u32, rip: u64) {
+fn report_exit(role: DomainKind, fault: bool, code: u32, rip: u64) {
     if !DIAGNOSTIC {
         return;
     }
     let source = match role {
-        ComponentKind::Process(LaunchGrants::APPLICATION) => 0,
-        ComponentKind::Process(LaunchGrants::EXEC_GROUP) => 1,
-        ComponentKind::Process(LaunchGrants::FORK_GROUP) => 2,
-        ComponentKind::Process(LaunchGrants { fork_vm: Some(fork_vm_index), .. }) => 3 + fork_vm_index,
+        DomainKind::Process(LaunchGrants::APPLICATION) => 0,
+        DomainKind::Process(LaunchGrants::EXEC_GROUP) => 1,
+        DomainKind::Process(LaunchGrants::FORK_GROUP) => 2,
+        DomainKind::Process(LaunchGrants { fork_vm: Some(fork_vm_index), .. }) => 3 + fork_vm_index,
         _ => return,
     };
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -370,7 +370,7 @@ fn report_exit(role: ComponentKind, fault: bool, code: u32, rip: u64) {
 }
 fn check_tables(index: usize) {
     if CHECK_TABLES {
-        EPTS[index].wait(|ept| ept.check_isolation(&RAM[index], COMPONENTS[index]));
+        EPTS[index].wait(|ept| ept.check_isolation(&RAM[index], DOMAIN_KINDS[index]));
         TABLE_CHECKS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -402,10 +402,10 @@ fn thread_group(vm: usize) -> &'static MonitorLock<thread_group::ThreadGroup> {
             ReservedGroup::Exec(i) => &EXEC_GROUPS[i],
         };
     }
-    match COMPONENTS[vm] {
-        ComponentKind::Process(LaunchGrants { image: Some(grant), .. }) => &process_image(grant.layout_index).threads,
-        ComponentKind::Process(LaunchGrants { fork_vm: Some(index), .. }) => &FORK_VMS[index].threads,
-        ComponentKind::Process(LaunchGrants::APPLICATION) => &THREADS,
+    match DOMAIN_KINDS[vm] {
+        DomainKind::Process(LaunchGrants { image: Some(grant), .. }) => &process_image(grant.layout_index).threads,
+        DomainKind::Process(LaunchGrants { fork_vm: Some(index), .. }) => &FORK_VMS[index].threads,
+        DomainKind::Process(LaunchGrants::APPLICATION) => &THREADS,
         _ => &AUXILIARY_THREADS,
     }
 }
@@ -414,7 +414,7 @@ fn thread_group(vm: usize) -> &'static MonitorLock<thread_group::ThreadGroup> {
 // A busy group is retried on the next scan without holding the run queue.
 fn poll_socket_reply(id: usize) {
     let vm = vm_index(id);
-    if COMPONENTS[vm].uses_linux_shim()
+    if DOMAIN_KINDS[vm].uses_linux_shim()
         && VCPU_SCHEDULES[id].reply.ready(|endpoint| {
             RAM[vm].rpc_endpoints().socket_endpoint(endpoint).is_some_and(|m| m.unread())
         })
@@ -453,8 +453,8 @@ fn service_timers(ms: u64) {
             );
         }
     }
-    for (ram, role) in RAM.iter().zip(COMPONENTS) {
-        if role == ComponentKind::Service {
+    for (ram, role) in RAM.iter().zip(DOMAIN_KINDS) {
+        if role == DomainKind::Service {
             ram.rpc_endpoints().advance_clocks(ms);
         }
         // DMA, stream cursors and TCP deadlines can advance without an RPC.
@@ -560,7 +560,7 @@ const DEDICATED_PEER_HELPERS: usize = if guest_memory_layout::LAUNCH.has_fork_po
 static PEER_PTHREADS: [MonitorLock<vmx::VirtualCpu>; DEDICATED_PEER_HELPERS] =
     [const { MonitorLock::new(vmx::VirtualCpu::new()) }; DEDICATED_PEER_HELPERS];
 fn deliver_fork_signal(cpu: &mut vmx::VirtualCpu, id: usize, cpu_assignment: usize) -> Option<bool> {
-    if let Some(index) = COMPONENTS[vm_index(id)].fork_vm_index() {
+    if let Some(index) = DOMAIN_KINDS[vm_index(id)].fork_vm_index() {
         let request = FORK_VMS[index].signal.load(Ordering::Acquire);
         'signal: {
             if request == 0 {
@@ -639,18 +639,18 @@ fn deliver_fork_signal(cpu: &mut vmx::VirtualCpu, id: usize, cpu_assignment: usi
 }
 
 fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, cpu_assignment: usize, device: Option<&mut I350Device>, previous: &mut Option<usize>, core: usize, ept_seen: &mut [guest_memory::EptGeneration]) -> Option<()> {
-    let helpers = if let Some(grant) = COMPONENTS[vm_index(id)].image_budget() {
+    let helpers = if let Some(grant) = DOMAIN_KINDS[vm_index(id)].image_budget() {
         Some((thread_group(vm_index(id)), grant.threads))
-    } else if COMPONENTS[vm_index(id)] == ComponentKind::Process(LaunchGrants::EXEC_GROUP)
+    } else if DOMAIN_KINDS[vm_index(id)] == DomainKind::Process(LaunchGrants::EXEC_GROUP)
         && guest_memory_layout::EXEC_THREADS > 1
     {
         Some((thread_group(vm_index(id)), guest_memory_layout::EXEC_THREADS))
-    } else if COMPONENTS[vm_index(id)] == ComponentKind::Process(LaunchGrants::FORK_GROUP)
+    } else if DOMAIN_KINDS[vm_index(id)] == DomainKind::Process(LaunchGrants::FORK_GROUP)
         && guest_memory_layout::CORE_THREADS > 1
         && handoff(vm_index(id)).group.has_exec_parent()
     {
         Some((thread_group(vm_index(id)), guest_memory_layout::CORE_THREADS))
-    } else if let Some(index) = COMPONENTS[vm_index(id)].fork_vm_index() {
+    } else if let Some(index) = DOMAIN_KINDS[vm_index(id)].fork_vm_index() {
         Some((
             &FORK_VMS[index].threads,
             guest_memory_layout::MAX_THREAD_CONTEXTS,
@@ -660,7 +660,7 @@ fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usiz
     };
     let helper = helpers.and_then(|(threads, limit)| {
         threads.wait(|group| {
-            let cpu_assignments = if COMPONENTS[vm_index(id)].fork_vm_index().is_some() {
+            let cpu_assignments = if DOMAIN_KINDS[vm_index(id)].fork_vm_index().is_some() {
                 guest_memory_layout::FORK_VM_VCPU_COUNT
             } else {
                 1
@@ -676,9 +676,9 @@ fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usiz
             if thread_index == 0 {
                 return None;
             }
-            let page_pool_index = match COMPONENTS[vm_index(id)] {
-                ComponentKind::Process(LaunchGrants { image: Some(grant), .. }) => grant.layout_index,
-                ComponentKind::Process(LaunchGrants { fork_vm: Some(fork_vm), .. }) => guest_memory_layout::fork_vm_bank(fork_vm),
+            let page_pool_index = match DOMAIN_KINDS[vm_index(id)] {
+                DomainKind::Process(LaunchGrants { image: Some(grant), .. }) => grant.layout_index,
+                DomainKind::Process(LaunchGrants { fork_vm: Some(fork_vm), .. }) => guest_memory_layout::fork_vm_bank(fork_vm),
                 _ => None,
             };
             if let Some(page_pool_index) = page_pool_index {
@@ -691,10 +691,10 @@ fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usiz
                 } else {
                     Some((thread_index, helpers.get(thread_index - 1)?, None, threads))
                 }
-            } else if COMPONENTS[vm_index(id)].fork_vm_index().is_some_and(is_application_fork_vm) {
+            } else if DOMAIN_KINDS[vm_index(id)].fork_vm_index().is_some_and(is_application_fork_vm) {
                 let (index, tid) = group.pooled_helper(thread_index)?;
                 Some((thread_index, APPLICATION_PTHREADS.get(index)?, Some(tid), threads))
-            } else if COMPONENTS[vm_index(id)] == ComponentKind::Process(LaunchGrants::SHARED_POOL) && !guest_memory_layout::LAUNCH.has_fork_pool() {
+            } else if DOMAIN_KINDS[vm_index(id)] == DomainKind::Process(LaunchGrants::SHARED_POOL) && !guest_memory_layout::LAUNCH.has_fork_pool() {
                 Some((thread_index, PEER_PTHREADS.get(thread_index - 1)?, None, threads))
             } else if POOL_SIZE != 0 {
                 let (index, tid) = group.pooled_helper(thread_index)?;
@@ -725,7 +725,7 @@ fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usiz
                     hw,
                     pointer,
                     Some(thread_index),
-                    vmx::VmEntry::User(RAM[vm].start(COMPONENTS[vm])),
+                    vmx::VmEntry::User(RAM[vm].start(DOMAIN_KINDS[vm])),
                     VM_SCHEDULES[vm].quantum.load(Ordering::Relaxed),
                 )?;
                 thread.generation = 0;
@@ -747,7 +747,7 @@ fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usiz
             }
             result
         })
-    } else if cpu_assignment != 0 && COMPONENTS[vm_index(id)].fork_vm_index().is_some() {
+    } else if cpu_assignment != 0 && DOMAIN_KINDS[vm_index(id)].fork_vm_index().is_some() {
         Some(())
     } else {
         step(
@@ -766,20 +766,20 @@ fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usiz
 fn apply_exec_generation(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, result: Option<()>, cpu_assignment: usize) -> Option<()> {
     if result.is_some() {
         let vm = vm_index(id);
-        let pid = match COMPONENTS[vm] {
-            ComponentKind::Process(LaunchGrants::APPLICATION | LaunchGrants::EXEC_GROUP)
+        let pid = match DOMAIN_KINDS[vm] {
+            DomainKind::Process(LaunchGrants::APPLICATION | LaunchGrants::EXEC_GROUP)
                 if cpu_assignment == 0 => VM_SCHEDULES[vm].exec_generation.swap(0, Ordering::AcqRel),
-            ComponentKind::Process(LaunchGrants::FORK_GROUP) => handoff(vm).exec_pid.swap(0, Ordering::AcqRel),
-            ComponentKind::Process(LaunchGrants { image: Some(grant), .. }) if cpu_assignment == 0 => process_image(grant.layout_index)
+            DomainKind::Process(LaunchGrants::FORK_GROUP) => handoff(vm).exec_pid.swap(0, Ordering::AcqRel),
+            DomainKind::Process(LaunchGrants { image: Some(grant), .. }) if cpu_assignment == 0 => process_image(grant.layout_index)
                 .exec_pid
                 .swap(0, Ordering::AcqRel),
-            ComponentKind::Process(LaunchGrants { fork_vm: Some(index), .. }) if cpu_assignment == 0 => {
+            DomainKind::Process(LaunchGrants { fork_vm: Some(index), .. }) if cpu_assignment == 0 => {
                 FORK_VMS[index].exec_pid.swap(0, Ordering::AcqRel)
             }
             _ => 0,
         };
         if pid != 0 {
-            if COMPONENTS[vm] == ComponentKind::Process(LaunchGrants::FORK_GROUP) {
+            if DOMAIN_KINDS[vm] == DomainKind::Process(LaunchGrants::FORK_GROUP) {
                 VCPU_SCHEDULES[id].cursor.store(0, Ordering::Relaxed);
             }
             let pointer = EPTS[vm].wait(|table| table.pointer());
@@ -801,7 +801,7 @@ fn apply_exec_generation(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: u
 }
 
 fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize, result: Option<()>) -> Option<()> {
-    if COMPONENTS[vm_index(id)] == ComponentKind::Process(LaunchGrants::EXEC_GROUP) && (!cpu.alive || result.is_none()) {
+    if DOMAIN_KINDS[vm_index(id)] == DomainKind::Process(LaunchGrants::EXEC_GROUP) && (!cpu.alive || result.is_none()) {
         // The worker may already be reading the pipes or waiting for this PID.
         let vm = vm_index(id);
         let status = VM_SCHEDULES[vm].exit_code.load(Ordering::Acquire);
@@ -833,7 +833,7 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
             cpu.regs.gpr[5] = RAM[vm].shim_context(0) as u64;
             cpu.generation = 1;
             VM_SCHEDULES[vm].executable.store(usize::MAX, Ordering::Relaxed);
-            let endpoint = ComponentKind::Process(LaunchGrants::EXEC_GROUP).application_endpoint_index()?;
+            let endpoint = DomainKind::Process(LaunchGrants::EXEC_GROUP).application_endpoint_index()?;
             thread_group(vm).wait(|g| {
                 *g = thread_group::ThreadGroup::with_rpc_endpoints(
                     endpoint,
@@ -873,7 +873,7 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
         } else if owner != ForkState::ExecutingManagedProcess {
             let parent = match owner {
                 ForkState::Vforking(LINUX_ID) => &THREADS,
-                ForkState::Vforking(parent) if COMPONENTS[vm_index(parent)] == ComponentKind::Process(LaunchGrants::FORK_GROUP) => thread_group(vm_index(parent)),
+                ForkState::Vforking(parent) if DOMAIN_KINDS[vm_index(parent)] == DomainKind::Process(LaunchGrants::FORK_GROUP) => thread_group(vm_index(parent)),
                 _ => return None,
             };
             parent.wait(|g| g.finish_exec(child_status))?;
@@ -960,7 +960,7 @@ const _: () = assert!(MANAGER_HANDLES <= 1 << 24);
 // An assigned process VM keeps its owner across fork, exec and VM-slot reuse.
 static CONTAINER_OWNER: [ContainerMembership; VM_COUNT] = [const { ContainerMembership::empty() }; VM_COUNT];
 fn reserved_process(source: usize, grant: LaunchGrants) -> Option<VmId> {
-    grant.unique_vm(&COMPONENTS, |vm| same_container(source, vm)).map(VmId)
+    grant.unique_vm(&DOMAIN_KINDS, |vm| same_container(source, vm)).map(VmId)
 }
 
 fn same_container(source: usize, destination: usize) -> bool {
@@ -969,19 +969,19 @@ fn same_container(source: usize, destination: usize) -> bool {
 }
 
 fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64)> {
-    let role = COMPONENTS[i];
+    let role = DOMAIN_KINDS[i];
     let kind = match role {
-        ComponentKind::Process(LaunchGrants::EXEC_GROUP) => 2,
-        ComponentKind::Process(LaunchGrants::FORK_GROUP) if handoff(i).group.uses_exec_image() => 2,
-        ComponentKind::Process(LaunchGrants { fork_vm: Some(fork_vm), .. }) => match fork_vm_parent(fork_vm) {
-            Some(ComponentKind::Process(LaunchGrants::FORK_GROUP) | ComponentKind::Process(LaunchGrants::EXEC_GROUP)) => 2,
-            Some(ComponentKind::Process(LaunchGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].image.load(Ordering::Relaxed).max(1),
+        DomainKind::Process(LaunchGrants::EXEC_GROUP) => 2,
+        DomainKind::Process(LaunchGrants::FORK_GROUP) if handoff(i).group.uses_exec_image() => 2,
+        DomainKind::Process(LaunchGrants { fork_vm: Some(fork_vm), .. }) => match fork_vm_parent(fork_vm) {
+            Some(DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants::EXEC_GROUP)) => 2,
+            Some(DomainKind::Process(LaunchGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].image.load(Ordering::Relaxed).max(1),
             _ => 1,
         },
         _ => 1,
     };
     let launch = match role {
-        ComponentKind::Process(LaunchGrants { image: Some(grant), .. }) => process_image(grant.layout_index).launch,
+        DomainKind::Process(LaunchGrants { image: Some(grant), .. }) => process_image(grant.layout_index).launch,
         _ => None,
     };
     let image = if let Some((_, path)) = launch {
@@ -993,7 +993,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
             .iter()
             .find(|(name, _)| name.as_bytes() == path)?
             .1
-    } else if i >= UPSTREAM_PROCESS && role == ComponentKind::Service {
+    } else if i >= UPSTREAM_PROCESS && role == DomainKind::Service {
         service_image(i)?
     } else if role.image_budget().is_some() {
         if argument != guest_memory::launch_packet_limits::MAIN {
@@ -1003,8 +1003,8 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
     } else if role.fork_vm_index().is_some_and(is_application_fork_vm) {
         let fork_vm = i.checked_sub(ORIGINAL_VMS)?;
         let inherited = match fork_vm_parent(fork_vm) {
-            Some(ComponentKind::Process(LaunchGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].executable.load(Ordering::Relaxed),
-            Some(ComponentKind::Process(LaunchGrants::APPLICATION | LaunchGrants::EXEC_GROUP)) =>
+            Some(DomainKind::Process(LaunchGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].executable.load(Ordering::Relaxed),
+            Some(DomainKind::Process(LaunchGrants::APPLICATION | LaunchGrants::EXEC_GROUP)) =>
                 VM_SCHEDULES[fork_vm_parent_vm(fork_vm)?].executable.load(Ordering::Relaxed),
             None => usize::MAX,
             _ => return None,
@@ -1030,8 +1030,8 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
         let image = process_image(guest_memory_layout::fork_vm_bank(fork_vm));
         let (programs, initial, leader) = (image.programs, image.initial_path(), &image.executable);
         let inherited = match fork_vm_parent(fork_vm) {
-            Some(ComponentKind::Process(LaunchGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].executable.load(Ordering::Relaxed),
-            Some(ComponentKind::Process(LaunchGrants { image: Some(_), .. })) | None => leader.load(Ordering::Relaxed),
+            Some(DomainKind::Process(LaunchGrants { fork_vm: Some(parent), .. })) => FORK_VMS[parent].executable.load(Ordering::Relaxed),
+            Some(DomainKind::Process(LaunchGrants { image: Some(_), .. })) | None => leader.load(Ordering::Relaxed),
             _ => return None,
         };
         FORK_VMS[fork_vm].executable.store(inherited, Ordering::Relaxed);
@@ -1072,7 +1072,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
 }
 
 fn initialize_elf(i: usize, argument: u64, reload: bool, image: &[u8]) -> Option<(usize, u64)> {
-    let role = COMPONENTS[i];
+    let role = DOMAIN_KINDS[i];
     let initialize = |ept: &mut ExtendedPageTable| {
         let size = if reload {
             ept.reload_process(&RAM[i], role, image)?
@@ -1106,14 +1106,14 @@ fn initialize_elf(i: usize, argument: u64, reload: bool, image: &[u8]) -> Option
 }
 
 fn init_vcpu(hw: &vmx::VmxHardware, i: usize, id: usize, pointer: u64, quantum: u32) -> Option<()> {
-    let role = COMPONENTS[i];
+    let role = DOMAIN_KINDS[i];
     cpu_storage(id)?.with(|cpu| {
         cpu.init(
             hw,
             pointer,
             role.uses_linux_shim().then_some(id - QUEUE_BASES[i]),
             if role.uses_linux_shim()
-                && !matches!(role, ComponentKind::Process(LaunchGrants::FORK_GROUP) | ComponentKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
+                && !matches!(role, DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
                 && id == QUEUE_BASES[i]
             {
                 vmx::VmEntry::Supervisor((
@@ -1143,7 +1143,7 @@ fn init_vcpu(hw: &vmx::VmxHardware, i: usize, id: usize, pointer: u64, quantum: 
                 .store(table as u8, Ordering::Release);
         }
         if role.uses_linux_shim()
-            && !matches!(role, ComponentKind::Process(LaunchGrants::FORK_GROUP) | ComponentKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
+            && !matches!(role, DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
             && id == QUEUE_BASES[i]
         {
             cpu.regs.gpr[5] = RAM[i].shim_context(0) as u64;
@@ -1151,7 +1151,7 @@ fn init_vcpu(hw: &vmx::VmxHardware, i: usize, id: usize, pointer: u64, quantum: 
         cpu.generation = if role.image_budget().is_some()
             || id == LINUX_ID
             || role.uses_linux_shim()
-                && !matches!(role, ComponentKind::Process(LaunchGrants::FORK_GROUP) | ComponentKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
+                && !matches!(role, DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
                 && id < LINUX_ID
         {
             1
@@ -1215,7 +1215,7 @@ const USER_PAGE_FAULT: u64 = 0x8000_0b0e;
 enum ThreadEntry { Ready, Blocked, Mapping }
 
 fn prepare_thread(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, expected_tid: Option<u32>, g: &mut thread_group::ThreadGroup) -> Option<ThreadEntry> {
-    let role = COMPONENTS[vm_index(id)];
+    let role = DOMAIN_KINDS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     // A pooled VMCS belongs to the selected thread incarnation. The
     // slot may have been recycled while the scheduler took its lock.
@@ -1226,7 +1226,7 @@ fn prepare_thread(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, exp
     if thread_index != 0 && g.vfork_active() {
         return Some(ThreadEntry::Blocked);
     }
-    if role == ComponentKind::Process(LaunchGrants::FORK_GROUP) && handoff(vm_index(id)).group.take_first_entry() {
+    if role == DomainKind::Process(LaunchGrants::FORK_GROUP) && handoff(vm_index(id)).group.take_first_entry() {
         cpu.generation = 0;
     }
     // Under the group lock only prepare can consume a pending timeout.
@@ -1248,9 +1248,9 @@ fn prepare_thread(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, exp
     if !ready
         && (matches!(
             role,
-            ComponentKind::Process(LaunchGrants { image: Some(_), .. }) | ComponentKind::Process(LaunchGrants { fork_vm: Some(_), .. })
-        ) || role == ComponentKind::Process(LaunchGrants::EXEC_GROUP) && guest_memory_layout::EXEC_THREADS > 1
-            || role == ComponentKind::Process(LaunchGrants::FORK_GROUP)
+            DomainKind::Process(LaunchGrants { image: Some(_), .. }) | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. })
+        ) || role == DomainKind::Process(LaunchGrants::EXEC_GROUP) && guest_memory_layout::EXEC_THREADS > 1
+            || role == DomainKind::Process(LaunchGrants::FORK_GROUP)
                 && guest_memory_layout::CORE_THREADS > 1
                 && handoff(vm_index(id)).group.has_exec_parent())
     {
@@ -1293,12 +1293,12 @@ fn prepare_thread(cpu: &mut vmx::VirtualCpu, id: usize, thread_index: usize, exp
 
 fn record_vm_exit(id: usize, core: usize, reason: u64) -> Option<()> {
     let current_vm = vm_index(id);
-    let role = COMPONENTS[vm_index(id)];
+    let role = DOMAIN_KINDS[vm_index(id)];
     const CONTROL_REGISTER_EXIT: u64 = 28;
     if PROFILE && reason == CONTROL_REGISTER_EXIT {
         EXIT_PAGES[id].control_register(vmx::read(vmcs_fields::EXIT_QUALIFICATION)?);
     }
-    if LAUNCH.monitor_serial && role == ComponentKind::Process(LaunchGrants::SHARED_POOL) {
+    if LAUNCH.monitor_serial && role == DomainKind::Process(LaunchGrants::SHARED_POOL) {
         static EXITS: AtomicU64 = AtomicU64::new(0);
         let sample = EXITS.fetch_add(1, Ordering::Relaxed) + 1;
         if sample <= 4 || sample.is_power_of_two() {
@@ -1386,7 +1386,7 @@ fn handle_shim_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, thread_in
 }
 
 fn resolve_memory_fault(id: usize, page_fault: bool, ring3: bool, reason: u64) -> Option<bool> {
-    let role = COMPONENTS[vm_index(id)];
+    let role = DOMAIN_KINDS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     let threads = thread_group(vm_index(id));
     if page_fault {
@@ -1403,8 +1403,8 @@ fn resolve_memory_fault(id: usize, page_fault: bool, ring3: bool, reason: u64) -
         threads.wait(|_| {
             let handled = (access & 7 == 4 && ram.sparse_fetch(address))
                 || match role {
-                    ComponentKind::Process(LaunchGrants::APPLICATION) => ram.code_fault(address, access),
-                    ComponentKind::Process(LaunchGrants { fork_vm: Some(_), .. }) => ram.seal_callback(address, access),
+                    DomainKind::Process(LaunchGrants::APPLICATION) => ram.code_fault(address, access),
+                    DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }) => ram.seal_callback(address, access),
                     _ => false,
                 };
             if handled {
@@ -1428,15 +1428,15 @@ fn step(
     core: usize,
     ept_seen: &mut guest_memory::EptGeneration,
 ) -> Option<()> {
-    let role = COMPONENTS[vm_index(id)];
+    let role = DOMAIN_KINDS[vm_index(id)];
     let (thread_index, expected_tid) = context;
     let ram = &RAM[vm_index(id)];
     let threads = thread_group(vm_index(id));
     let started = guest_memory_layout::EXEC_CHILD && handoff(vm_index(id)).lease.started();
-    if role == ComponentKind::Process(LaunchGrants::EXEC_GROUP) && !started {
+    if role == DomainKind::Process(LaunchGrants::EXEC_GROUP) && !started {
         return Some(());
     }
-    if role == ComponentKind::Process(LaunchGrants::FORK_GROUP)
+    if role == DomainKind::Process(LaunchGrants::FORK_GROUP)
         && handoff(vm_index(id)).lease.state() == ForkState::ExecutingChild
         && !handoff(vm_index(id)).group.has_exec_parent()
     {
@@ -1482,7 +1482,7 @@ fn step(
             }
         }
         if DIAGNOSTIC
-            && role == ComponentKind::Process(LaunchGrants::APPLICATION)
+            && role == DomainKind::Process(LaunchGrants::APPLICATION)
             && id == LINUX_ID
             && RUN_START.load(Ordering::Relaxed) == 0
         {
@@ -1553,7 +1553,7 @@ impl GuestExit {
     // The entry permit has been dropped before this method can stop peers.
     fn dispatch(self, cpu: &mut vmx::VirtualCpu, device: Option<&mut I350Device>) -> Option<()> {
         let Self { id, thread_index, reason, ring3, syscall_route, started, .. } = self;
-        let role = COMPONENTS[vm_index(id)];
+        let role = DOMAIN_KINDS[vm_index(id)];
         let ram = &RAM[vm_index(id)];
         let threads = thread_group(vm_index(id));
         let translations = &VM_SCHEDULES[vm_index(id)].translations;
@@ -1601,17 +1601,17 @@ impl GuestExit {
     fn dispatch_instruction(self, cpu: &mut vmx::VirtualCpu, device: Option<&mut I350Device>,
         exclusive: Option<core_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
         let Self { id, reason, ring3, in_shim, .. } = self;
-        let role = COMPONENTS[vm_index(id)];
+        let role = DOMAIN_KINDS[vm_index(id)];
         let ram = &RAM[vm_index(id)];
         // A migrating vCPU must continue the same virtual clock.
         if ring3
             && matches!(
                 role,
-                ComponentKind::Process(LaunchGrants::APPLICATION)
-                    | ComponentKind::Process(LaunchGrants { fork_vm: Some(_), .. })
-                    | ComponentKind::Process(LaunchGrants::FORK_GROUP)
-                    | ComponentKind::Process(LaunchGrants::EXEC_GROUP)
-                    | ComponentKind::Process(LaunchGrants { image: Some(_), .. })
+                DomainKind::Process(LaunchGrants::APPLICATION)
+                    | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. })
+                    | DomainKind::Process(LaunchGrants::FORK_GROUP)
+                    | DomainKind::Process(LaunchGrants::EXEC_GROUP)
+                    | DomainKind::Process(LaunchGrants { image: Some(_), .. })
             )
             && reason == RDTSC_EXIT
             && !ram.image_files().is_empty()
@@ -1763,12 +1763,12 @@ fn park_waiter(id: usize) -> Option<bool> {
 }
 
 fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I350Device>) -> Option<bool> {
-    let role = COMPONENTS[vm_index(id)];
+    let role = DOMAIN_KINDS[vm_index(id)];
     let right_table = &RIGHT_TABLES[vm_index(id)];
     let op = cpu.regs.gpr[0] as u32;
     if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
         handle_mapping_call(cpu, id, op)?;
-    } else if op == guest_memory_layout::WAIT_FOR_REQUEST_LEAF && role == ComponentKind::Service {
+    } else if op == guest_memory_layout::WAIT_FOR_REQUEST_LEAF && role == DomainKind::Service {
         vmx::advance()?;
         RAM[vm_index(id)].rpc_endpoints().wait_for_request();
     } else if op == guest_memory_layout::IDLE_UNTIL_TICK_LEAF && !role.uses_linux_shim() {
@@ -1778,7 +1778,7 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
         if tsc_ticks::clock(1).is_some() && endpoints.park_poller(role) {
             BELLS.tick();
         }
-    } else if role == ComponentKind::Service && op == guest_memory_layout::RANDOM_WORD_LEAF {
+    } else if role == DomainKind::Service && op == guest_memory_layout::RANDOM_WORD_LEAF {
         exit_dispatch::random_word(&mut cpu.regs)?;
     } else if op == guest_memory_layout::RETIRE_LEAF {
         handle_retirement_call(cpu, id)?;
@@ -1837,7 +1837,7 @@ fn terminate_faulted_child(
 }
 
 fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, ring3: bool, exclusive: Option<core_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
-    let role = COMPONENTS[vm_index(id)];
+    let role = DOMAIN_KINDS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     if DIAGNOSTIC {
         if let Some(fork_vm) = role.fork_vm_index() {
@@ -1847,7 +1847,7 @@ fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, rin
     if DIAGNOSTIC
         && matches!(
             role,
-            ComponentKind::Process(LaunchGrants::APPLICATION) | ComponentKind::Process(LaunchGrants { fork_vm: Some(_), .. }) | ComponentKind::Process(LaunchGrants::FORK_GROUP) | ComponentKind::Process(LaunchGrants::EXEC_GROUP)
+            DomainKind::Process(LaunchGrants::APPLICATION) | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }) | DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants::EXEC_GROUP)
         )
     {
         report_exit(
@@ -1927,7 +1927,7 @@ fn handle_unexpected_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, rin
     serial_progress_log::record(b"fault", vm_index(id), reason as u32);
     // A privilege failure or unsupported exit retires only this guest.
     cpu.alive = false;
-    if role == ComponentKind::NicDriver {
+    if role == DomainKind::NicDriver {
         pci_configuration::command(pci_configuration::DeviceAccess::Disabled);
     }
     Some(())

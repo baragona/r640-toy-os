@@ -1,6 +1,6 @@
 # Scheduler modules
 
-- [component_layout.rs](component_layout.rs) — Resolve auxiliary grants, VM identities and boot images.
+- [domain_layout.rs](domain_layout.rs) — Resolve auxiliary grants, VM identities and boot images.
 - [vm_schedule.rs](vm_schedule.rs) — Placement, admission, translation and wake state for VMs and vCPUs.
 - [monitor_core.rs](monitor_core.rs) — Core startup, scheduling loop and vCPU selection.
 - [fork_exec.rs](fork_exec.rs) — Fork and exec handoffs between reserved process groups. The launch grants select the VMs. Groups still share one exec lease and its backing descriptor table.

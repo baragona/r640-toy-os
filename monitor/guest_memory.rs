@@ -6,7 +6,7 @@
 use crate::guest_memory_layout::LAUNCH;
 #[cfg(test)]
 use crate::guest_memory_layout::LaunchGrants;
-use super::{guest_memory_layout::ComponentKind, jit_reservation};
+use super::{guest_memory_layout::DomainKind, jit_reservation};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 mod timed_endpoints;
@@ -156,9 +156,9 @@ impl GuestRam {
         else { self.extra_stacks().start + (thread_index - PREFIX_STACKS + 1) * 2 * PAGE }
     }
 }
-fn context_count(component: ComponentKind) -> usize {
-    match component {
-        ComponentKind::Process(grants) => grants.contexts,
+fn context_count(domain_kind: DomainKind) -> usize {
+    match domain_kind {
+        DomainKind::Process(grants) => grants.contexts,
         _ => 1,
     }
 }
@@ -639,8 +639,8 @@ impl GuestRam {
     pub(super) fn map_tmpfs(&self, first: usize, len: usize, prot: u8) -> Result<usize, i32> {
         self.shared().ok_or(19)?.map_file(self, first, len, prot)
     }
-    fn storage_segment(&self, component: ComponentKind, addr: usize, mem: usize, file_size: usize, flags: u32) -> Option<StorageGrant> {
-        if component != ComponentKind::Service || addr != HIGH_BASE || file_size != 0 || flags != 6 { return None; }
+    fn storage_segment(&self, domain_kind: DomainKind, addr: usize, mem: usize, file_size: usize, flags: u32) -> Option<StorageGrant> {
+        if domain_kind != DomainKind::Service || addr != HIGH_BASE || file_size != 0 || flags != 6 { return None; }
         self.10.wait(|storage| storage.filter(|grant| grant.data.len() == mem))
     }
     pub fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.9 }
@@ -1304,10 +1304,10 @@ impl GuestRam {
             for (cell, b) in range.iter().zip(&bytes[offset..]) { cell.store(*b, Relaxed); }
         })
     }
-    pub fn start(&self, component: ComponentKind) -> (u64, u64) {
-        if component.uses_linux_shim() {
+    pub fn start(&self, domain_kind: DomainKind) -> (u64, u64) {
+        if domain_kind.uses_linux_shim() {
             (self.2.load(Relaxed) as u64, LINUX_SP as u64)
-        } else if component == ComponentKind::Service && LARGE_SERVICE_STACK {
+        } else if domain_kind == DomainKind::Service && LARGE_SERVICE_STACK {
             (ENTRY as u64, (HIGH_BASE + SERVICE_STACK_BYTES - 8) as u64)
         } else {
             (ENTRY as u64, (STACK_TOP - 8) as u64)
@@ -1484,14 +1484,14 @@ impl ExtendedPageTable {
     /// Replace a stopped prefork process image in its current bank.
     /// The caller must exclude guest entry through the complete reload. A failed
     /// reload leaves the process stopped. Device and service images are ineligible.
-    pub(super) fn reload_process(&mut self, ram: &GuestRam, component: ComponentKind, elf: &[u8]) -> Option<usize> {
-        let reloadable = matches!(component, ComponentKind::Process(grants) if grants.can_exec);
+    pub(super) fn reload_process(&mut self, ram: &GuestRam, domain_kind: DomainKind, elf: &[u8]) -> Option<usize> {
+        let reloadable = matches!(domain_kind, DomainKind::Process(grants) if grants.can_exec);
         if !reloadable {
             return None;
         }
         ram.high()?;
         self.scrub(ram, MemoryReset::Exec)?;
-        self.init(ram, component, elf)
+        self.init(ram, domain_kind, elf)
     }
 
     // The scheduler holds the translation gate after all vCPUs have detached.
@@ -1672,10 +1672,10 @@ mod private_ethernet_tests {
         let first = link(&CLIENT, RpcDirection::Tx);
         let second = link(&CLIENT, RpcDirection::AuxiliaryRequest);
         for dir in [RpcDirection::AuxiliaryRequest, RpcDirection::AuxiliaryResponse] {
-            let granted = CLIENT.guest_page(ComponentKind::Service, dir, 0).unwrap();
-            assert!(CLIENT.guest_page(ComponentKind::Service, dir, 1).is_none());
-            assert!(!core::ptr::eq(granted, CLIENT.guest_page(ComponentKind::Process(LaunchGrants::AUXILIARY_RESPONSE), dir, 0).unwrap()));
-            assert!(!core::ptr::eq(granted, A.guest_page(ComponentKind::Service, dir, 0).unwrap()));
+            let granted = CLIENT.guest_page(DomainKind::Service, dir, 0).unwrap();
+            assert!(CLIENT.guest_page(DomainKind::Service, dir, 1).is_none());
+            assert!(!core::ptr::eq(granted, CLIENT.guest_page(DomainKind::Process(LaunchGrants::AUXILIARY_RESPONSE), dir, 0).unwrap()));
+            assert!(!core::ptr::eq(granted, A.guest_page(DomainKind::Service, dir, 0).unwrap()));
         }
         a.set_listening(true);
         b.set_listening(true);
@@ -1708,12 +1708,12 @@ mod private_ethernet_tests {
         let mut pages = Vec::new();
         for (dir, remote) in [(Tx, &PEER_ENDPOINTS), (AuxiliaryRequest, &UPSTREAM_ENDPOINTS), (Request, &COMPANION_ENDPOINTS)] {
             for (local, peer) in [(dir, Rx), (dir.reverse(), Tx)] {
-                let page = APPLICATION_ENDPOINTS.guest_page(ComponentKind::Service, local, 0).unwrap();
-                assert!(core::ptr::eq(page, remote.guest_page(ComponentKind::Service, peer, 0).unwrap()));
+                let page = APPLICATION_ENDPOINTS.guest_page(DomainKind::Service, local, 0).unwrap();
+                assert!(core::ptr::eq(page, remote.guest_page(DomainKind::Service, peer, 0).unwrap()));
                 assert!(!pages.contains(&core::ptr::from_ref(page)));
                 pages.push(core::ptr::from_ref(page));
-                assert!(APPLICATION_ENDPOINTS.guest_page(ComponentKind::Service, local, 1).is_none());
-                assert!(!core::ptr::eq(page, APPLICATION_ENDPOINTS.guest_page(ComponentKind::Process(LaunchGrants::APPLICATION), local, 0).unwrap()));
+                assert!(APPLICATION_ENDPOINTS.guest_page(DomainKind::Service, local, 1).is_none());
+                assert!(!core::ptr::eq(page, APPLICATION_ENDPOINTS.guest_page(DomainKind::Process(LaunchGrants::APPLICATION), local, 0).unwrap()));
             }
         }
     }
@@ -1721,7 +1721,7 @@ mod private_ethernet_tests {
     #[test]
     fn replicated_services_only_share_pages_with_their_own_partner() {
         if !super::super::guest_memory_layout::PAIR_COPY { return; }
-        let page = |endpoints: &'static RpcEndpointTable, dir| endpoints.guest_page(ComponentKind::Service, dir, 0).unwrap();
+        let page = |endpoints: &'static RpcEndpointTable, dir| endpoints.guest_page(DomainKind::Service, dir, 0).unwrap();
         for dir in [RpcDirection::Tx, RpcDirection::Rx] {
             let a = page(&APPLICATION_ENDPOINTS, dir);
             let b = page(&COMPANION_ENDPOINTS, dir);
@@ -1745,13 +1745,13 @@ mod private_ethernet_tests {
         static C: RpcEndpointTable = RpcEndpointTable::with_ethernet(&SECOND, EthernetEnd::First);
         let port = |endpoints: &'static RpcEndpointTable| RpcEndpoint {
             outbound: RpcDirection::Tx,
-            own: endpoints.guest_page(ComponentKind::Service, RpcDirection::Tx, 0).unwrap(),
-            peer: endpoints.guest_page(ComponentKind::Service, RpcDirection::Rx, 0).unwrap(),
+            own: endpoints.guest_page(DomainKind::Service, RpcDirection::Tx, 0).unwrap(),
+            peer: endpoints.guest_page(DomainKind::Service, RpcDirection::Rx, 0).unwrap(),
         };
         let (a, b, c) = (port(&A), port(&B), port(&C));
         assert!(core::ptr::eq(a.own, b.peer) && core::ptr::eq(a.peer, b.own));
         for dir in [RpcDirection::Tx, RpcDirection::Rx] {
-            let nic = A.guest_page(ComponentKind::NicDriver, dir, 0).unwrap();
+            let nic = A.guest_page(DomainKind::NicDriver, dir, 0).unwrap();
             assert!(!core::ptr::eq(nic, a.own) && !core::ptr::eq(nic, a.peer));
         }
         let short = [1; 14];
@@ -1809,20 +1809,20 @@ fn storage_grant_requires_exact_service_segment_and_unique_owner() {
         bytes.get_mut(start..start+size)
     }).unwrap();
     assert!(OWNER.reserve_storage(Some("1"), |_| panic!()).is_none());
-    assert!(OWNER.storage_segment(ComponentKind::Service, HIGH_BASE, len, 0, 6).is_some());
-    assert!(OTHER.storage_segment(ComponentKind::Service, HIGH_BASE, len, 0, 6).is_none());
-    for (component, address, bytes, file, flags) in [
-        (ComponentKind::Process(LaunchGrants::APPLICATION), HIGH_BASE, len, 0, 6), (ComponentKind::Service, HIGH_BASE+PAGE, len, 0, 6),
-        (ComponentKind::Service, HIGH_BASE, len-PAGE, 0, 6), (ComponentKind::Service, HIGH_BASE, len, 1, 6),
-        (ComponentKind::Service, HIGH_BASE, len, 0, 7),
+    assert!(OWNER.storage_segment(DomainKind::Service, HIGH_BASE, len, 0, 6).is_some());
+    assert!(OTHER.storage_segment(DomainKind::Service, HIGH_BASE, len, 0, 6).is_none());
+    for (domain_kind, address, bytes, file, flags) in [
+        (DomainKind::Process(LaunchGrants::APPLICATION), HIGH_BASE, len, 0, 6), (DomainKind::Service, HIGH_BASE+PAGE, len, 0, 6),
+        (DomainKind::Service, HIGH_BASE, len-PAGE, 0, 6), (DomainKind::Service, HIGH_BASE, len, 1, 6),
+        (DomainKind::Service, HIGH_BASE, len, 0, 7),
     ] {
-        assert!(OWNER.storage_segment(component, address, bytes, file, flags).is_none());
+        assert!(OWNER.storage_segment(domain_kind, address, bytes, file, flags).is_none());
     }
-    let grant = OWNER.storage_segment(ComponentKind::Service, HIGH_BASE, len, 0, 6).unwrap();
+    let grant = OWNER.storage_segment(DomainKind::Service, HIGH_BASE, len, 0, 6).unwrap();
     grant.data[0].store(77, Relaxed);
     RPC_ENDPOINTS.file_data.wait(|data| *data = Some(&grant.filesystem()[..PAGE]));
     ExtendedPageTable::new().reclaim(&OWNER, None).unwrap();
-    assert!(OWNER.storage_segment(ComponentKind::Service, HIGH_BASE, len, 0, 6).is_none());
+    assert!(OWNER.storage_segment(DomainKind::Service, HIGH_BASE, len, 0, 6).is_none());
     assert!(RPC_ENDPOINTS.file_data.wait(|view| view.is_none()));
     assert!(grant.data.iter().chain(grant.leaves).all(|byte| byte.load(Relaxed) == 0));
 }
@@ -1870,7 +1870,7 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
     static CLIENT: GuestRam = GuestRam::new();
     assert!(RpcDirection::SocketCall.guest_writer().is_none());
     for page_index in 0..RpcDirection::SocketCall.pages() {
-        let call = HostFrame::rpc_page(&CLIENT, ComponentKind::Service, RpcDirection::SocketCall, page_index).unwrap();
+        let call = HostFrame::rpc_page(&CLIENT, DomainKind::Service, RpcDirection::SocketCall, page_index).unwrap();
         let client = CLIENT.rpc_endpoints().socket_endpoint(page_index).unwrap();
         let control = core::ptr::from_ref(client.socket_control()) as u64;
         assert_eq!(call.bits() & !(PAGE as u64 - 1), control);
@@ -1878,11 +1878,11 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
     }
     let layouts = crate::guest_memory_layout::process_layout::<1>(0, &[(1, 0)]);
     let grant = crate::guest_memory_layout::ImageBudget::from_layout(0, &layouts).unwrap();
-    for component in [ComponentKind::ResourceManager, ComponentKind::Process(LaunchGrants::RESPONSE), ComponentKind::Process(LaunchGrants::AUXILIARY_RESPONSE), ComponentKind::NicDriver, ComponentKind::Process(LaunchGrants::APPLICATION), ComponentKind::Process(LaunchGrants::SHARED_POOL), ComponentKind::Process(LaunchGrants::from_image(grant)), ComponentKind::Process(LaunchGrants::for_fork_vm(0)), ComponentKind::Process(LaunchGrants::FORK_GROUP),
-        ComponentKind::Process(LaunchGrants::EXEC_GROUP), ComponentKind::Process(LaunchGrants::single(crate::guest_memory_layout::AUXILIARY_ENDPOINT)), ComponentKind::Process(LaunchGrants::RESERVED_EXEC), ComponentKind::Process(LaunchGrants::stream_writer())] {
+    for domain_kind in [DomainKind::ResourceManager, DomainKind::Process(LaunchGrants::RESPONSE), DomainKind::Process(LaunchGrants::AUXILIARY_RESPONSE), DomainKind::NicDriver, DomainKind::Process(LaunchGrants::APPLICATION), DomainKind::Process(LaunchGrants::SHARED_POOL), DomainKind::Process(LaunchGrants::from_image(grant)), DomainKind::Process(LaunchGrants::for_fork_vm(0)), DomainKind::Process(LaunchGrants::FORK_GROUP),
+        DomainKind::Process(LaunchGrants::EXEC_GROUP), DomainKind::Process(LaunchGrants::single(crate::guest_memory_layout::AUXILIARY_ENDPOINT)), DomainKind::Process(LaunchGrants::RESERVED_EXEC), DomainKind::Process(LaunchGrants::stream_writer())] {
         for direction in [RpcDirection::SocketCall, RpcDirection::SocketReturn] {
             for page_index in 0..direction.pages() {
-                assert!(HostFrame::rpc_page(&CLIENT, component, direction, page_index).is_none());
+                assert!(HostFrame::rpc_page(&CLIENT, domain_kind, direction, page_index).is_none());
             }
         }
     }

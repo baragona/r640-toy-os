@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Typed constructors for EPT leaves and guest PTEs; the only code allowed to put a host physical address into a mapping.
 // Only these constructors can produce the address part of a leaf.
-use super::{RpcDirection, GuestRam, ComponentKind, PAGE, WB};
+use super::{RpcDirection, GuestRam, DomainKind, PAGE, WB};
 
 #[derive(Clone, Copy)]
 pub(super) enum EptPermissions {
@@ -65,7 +65,7 @@ impl HostFrame {
         let page = super::SHIM.0.chunks_exact(PAGE).nth(index)?;
         (index >= 2).then(|| Self(HostPhysAddr(page.as_ptr() as u64)).leaf(EptPermissions::Read))
     }
-    pub fn rpc_page(ram: &GuestRam, role: ComponentKind, direction: RpcDirection, page_index: usize) -> Option<EptLeaf> {
+    pub fn rpc_page(ram: &GuestRam, role: DomainKind, direction: RpcDirection, page_index: usize) -> Option<EptLeaf> {
         if role.uses_linux_shim() || page_index >= direction.pages() {
             return None;
         }
@@ -79,8 +79,8 @@ impl HostFrame {
         let page = ram.rpc_endpoints().guest_page(role, direction, page_index)?;
         Some(Self(HostPhysAddr(core::ptr::from_ref(page) as u64)).leaf(perms))
     }
-    pub fn stream(ram: &GuestRam, role: ComponentKind, grant: usize, index: usize, peer: bool) -> Option<EptLeaf> {
-        if role != ComponentKind::Service { return None; }
+    pub fn stream(ram: &GuestRam, role: DomainKind, grant: usize, index: usize, peer: bool) -> Option<EptLeaf> {
+        if role != DomainKind::Service { return None; }
         let pages = ram.rpc_endpoints().stream_endpoints(grant, peer)?;
         let address = if index == pages.data.len() {
             core::ptr::from_ref(&pages.flags) as u64
@@ -89,8 +89,8 @@ impl HostFrame {
         };
         Some(Self(HostPhysAddr(address)).leaf(if peer { EptPermissions::Read } else { EptPermissions::Write }))
     }
-    pub fn control(ram: &GuestRam, role: ComponentKind, page_index: usize) -> Option<EptLeaf> {
-        if role != ComponentKind::Service { return None; }
+    pub fn control(ram: &GuestRam, role: DomainKind, page_index: usize) -> Option<EptLeaf> {
+        if role != DomainKind::Service { return None; }
         let (pair, _) = ram.rpc_endpoints().grant(page_index)?;
         Some(Self(HostPhysAddr(core::ptr::from_ref(&pair.1) as u64)).leaf(EptPermissions::Read))
     }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Resolve a signal under one parent lock and publish to a live fork VM.
 use super::{
-    BELLS, COMPONENTS, FORK_VMS, ORIGINAL_VMS, Ordering, QUEUE_BASES, RAM,
+    BELLS, DOMAIN_KINDS, FORK_VMS, ORIGINAL_VMS, Ordering, QUEUE_BASES, RAM,
     SENDER_SHIFT, SIGNAL_REQUEST, fork_vm_generation, fork_vm_parent_vm,
     guest_memory_layout, process_tree, same_container, thread_group,
 };
@@ -48,7 +48,7 @@ impl ForkSignal {
         if direct != -3 {
             return direct;
         }
-        let Some(source) = COMPONENTS[caller].fork_vm_index() else {
+        let Some(source) = DOMAIN_KINDS[caller].fork_vm_index() else {
             return direct;
         };
         let Some(parent) = fork_vm_parent_vm(source) else {
@@ -66,7 +66,7 @@ impl ForkSignal {
             };
             if owner != caller
                 && owner != parent
-                && COMPONENTS[owner].fork_vm_index().is_some()
+                && DOMAIN_KINDS[owner].fork_vm_index().is_some()
                 && self.in_tree(index)
             {
                 return self.deliver_via(owner, Some(index));
@@ -88,7 +88,7 @@ impl ForkSignal {
             } else if caller == parent_vm {
                 parent.signal_target(pid as i32, signal == 0 && !group)
             } else {
-                let Some(source) = COMPONENTS[caller].fork_vm_index() else {
+                let Some(source) = DOMAIN_KINDS[caller].fork_vm_index() else {
                     return -3;
                 };
                 if fork_vm_parent_vm(source) != Some(parent_vm) || !same_container(caller, parent_vm)

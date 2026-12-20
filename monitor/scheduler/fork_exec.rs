@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Fork and exec handoffs between reserved process groups.
 use super::{
-    BELLS, COMPONENTS, ComponentKind, handoff,
+    BELLS, DOMAIN_KINDS, DomainKind, handoff,
     ForkState, LAUNCH, MonitorLock, Ordering, LaunchGrants,
     QUEUE_BASES, RAM, VM_SCHEDULES, VmId, exec_arguments, guest_memory, guest_memory_layout,
     initialize_image, reserved_process, same_container, start_application_processors, thread_group,
@@ -13,9 +13,9 @@ pub(super) fn fork_child(
     id: usize,
     regs: &vmx::GuestRegisters,
 ) -> Option<u64> {
-    let role = COMPONENTS[vm_index(id)];
+    let role = DOMAIN_KINDS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
-    let from_exec_group = role == ComponentKind::Process(LaunchGrants::EXEC_GROUP);
+    let from_exec_group = role == DomainKind::Process(LaunchGrants::EXEC_GROUP);
     let owner = handoff(vm_index(id)).lease.state();
     let Some(VmId(fork)) = reserved_process(vm_index(id), LaunchGrants::FORK_GROUP) else {
         return Some((-11i64) as u64);
@@ -69,18 +69,18 @@ pub(super) fn handle_vfork_exec(
     fork_vm_vfork: bool,
 ) -> Option<bool> {
     let (nr, arg) = call;
-    let role = COMPONENTS[vm_index(id)];
+    let role = DOMAIN_KINDS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     // An independently started primary has an idle exec VM. The
     // manager owns that slot in health-gated deployments.
     let is_application_exec = LAUNCH.container
         && !guest_memory_layout::EXEC_AFTER_LISTEN
-        && role == ComponentKind::Process(LaunchGrants::APPLICATION)
+        && role == DomainKind::Process(LaunchGrants::APPLICATION)
         && thread_index == 0;
-    if is_application_exec || LAUNCH.auxiliary.has_fork_group() && matches!(role, ComponentKind::Process(LaunchGrants::FORK_GROUP) | ComponentKind::Process(LaunchGrants::APPLICATION)) {
+    if is_application_exec || LAUNCH.auxiliary.has_fork_group() && matches!(role, DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants::APPLICATION)) {
         if nr == 59
             && guest_memory_layout::EXEC_CHILD
-            && role == ComponentKind::Process(LaunchGrants::FORK_GROUP)
+            && role == DomainKind::Process(LaunchGrants::FORK_GROUP)
             && !group.vfork_active()
         {
             if handoff(vm_index(id)).group.has_exec_parent() {

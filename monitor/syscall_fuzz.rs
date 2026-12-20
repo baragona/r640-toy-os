@@ -3,7 +3,7 @@
 // Host fuzz test: feeds generated Linux syscalls through the forwarding path and checks private memory and IPC bounds hold.
 use crate::guest_memory_layout::LaunchGrants;
 use super::{
-    guest_memory_layout::{RpcDirection, RpcEndpoint, ReceiveResult, ComponentKind},
+    guest_memory_layout::{RpcDirection, RpcEndpoint, ReceiveResult, DomainKind},
     forwarded_linux_syscalls::SyscallState,
     guest_memory::{self, ExtendedPageTable, GuestRam, PAGE, STACK_TOP},
     service_request_encoding::{HEADER, LIMIT},
@@ -38,7 +38,7 @@ fn generated_linux_syscalls_preserve_private_memory_and_bound_ipc() {
     static HIGH: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     let mut ept = ExtendedPageTable::new();
-    ept.init(&RAM, ComponentKind::Process(LaunchGrants::APPLICATION), crate::TEST_PROGRAM)
+    ept.init(&RAM, DomainKind::Process(LaunchGrants::APPLICATION), crate::TEST_PROGRAM)
         .unwrap();
     let mut protected = [0; 32];
     assert!(RAM.read(guest_memory::GDT, &mut protected));
@@ -143,7 +143,7 @@ fn generated_linux_syscalls_preserve_private_memory_and_bound_ipc() {
                 }
                 ReceiveResult::Invalid => panic!("invalid outgoing IPC: {context:?}"),
             }
-            ept.check_isolation(&RAM, ComponentKind::Process(LaunchGrants::APPLICATION));
+            ept.check_isolation(&RAM, DomainKind::Process(LaunchGrants::APPLICATION));
             let mut after = [0; 32];
             assert!(RAM.read(guest_memory::GDT, &mut after));
             assert_eq!(after, protected, "{context:?}");

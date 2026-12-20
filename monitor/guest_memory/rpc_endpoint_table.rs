@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use crate::guest_memory_layout::LAUNCH;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
-use crate::{guest_memory_layout::{self, ComponentKind, RpcDirection, RpcPage, RPC_ENDPOINT_COUNT},
+use crate::{guest_memory_layout::{self, DomainKind, RpcDirection, RpcPage, RPC_ENDPOINT_COUNT},
     monitor_lock::MonitorLock};
 use super::{CLOCK, CommandLine, StreamEndpoints, timed_endpoints};
 
@@ -124,10 +124,10 @@ impl RpcEndpointTable {
         }
     }
 
-    pub(super) fn guest_page(&self, role: ComponentKind, direction: RpcDirection, page_index: usize) -> Option<&RpcPage> {
+    pub(super) fn guest_page(&self, role: DomainKind, direction: RpcDirection, page_index: usize) -> Option<&RpcPage> {
         // Private services never use the demo app/web protocol. Only the primary
         // service can substitute granted streams at these virtual addresses.
-        if role == ComponentKind::Service {
+        if role == DomainKind::Service {
             let grant = match direction {
                 RpcDirection::Request | RpcDirection::Response => self.loopback,
                 RpcDirection::AuxiliaryRequest | RpcDirection::AuxiliaryResponse => self.upstream_link,
@@ -139,7 +139,7 @@ impl RpcEndpointTable {
             }
         }
         if let Some((pair, end)) = self.ethernet {
-            if role == ComponentKind::Service && matches!(direction, RpcDirection::Tx | RpcDirection::Rx) {
+            if role == DomainKind::Service && matches!(direction, RpcDirection::Tx | RpcDirection::Rx) {
                 if page_index != 0 { return None; }
                 let transmit = matches!(end, EthernetEnd::Second) as usize;
                 return pair.0.get(transmit ^ matches!(direction, RpcDirection::Rx) as usize);
@@ -182,10 +182,10 @@ impl RpcEndpointTable {
         guest_memory_layout::PackageDescriptorPool::replies(&self.pages[RpcDirection::SocketReturn.index()..])
     }
 
-    pub(crate) fn poll_wait(&self, component: ComponentKind) -> Option<&guest_memory_layout::PollWait> {
-        match component {
-            ComponentKind::Service => Some(&self.service_wait),
-            ComponentKind::NicDriver => Some(&self.driver_wait),
+    pub(crate) fn poll_wait(&self, domain_kind: DomainKind) -> Option<&guest_memory_layout::PollWait> {
+        match domain_kind {
+            DomainKind::Service => Some(&self.service_wait),
+            DomainKind::NicDriver => Some(&self.driver_wait),
             _ => None,
         }
     }
@@ -199,9 +199,9 @@ impl RpcEndpointTable {
         })
     }
 
-    pub(crate) fn park_poller(&self, component: ComponentKind) -> bool {
-        match component {
-            ComponentKind::Service => {
+    pub(crate) fn park_poller(&self, domain_kind: DomainKind) -> bool {
+        match domain_kind {
+            DomainKind::Service => {
                 // Batch TX notifications at the existing yield, without a
                 // hypercall per packet. The driver also rechecks after arming.
                 let woke = self.nic_endpoint(RpcDirection::Rx).is_some_and(|driver|
@@ -210,7 +210,7 @@ impl RpcEndpointTable {
                     || self.nic_endpoint(RpcDirection::Tx).is_some_and(|service| service.unread()));
                 woke
             }
-            ComponentKind::NicDriver => {
+            DomainKind::NicDriver => {
                 self.driver_wait.park(|| self.nic_endpoint(RpcDirection::Rx)
                     .is_some_and(|driver| driver.unread()));
                 false
@@ -253,18 +253,18 @@ fn tx_wakes_parked_driver_and_prevents_parking_before_consumption() {
     static TABLE: RpcEndpointTable = RpcEndpointTable::new();
     let service = TABLE.nic_endpoint(RpcDirection::Tx).unwrap();
     let driver = TABLE.nic_endpoint(RpcDirection::Rx).unwrap();
-    assert!(!TABLE.park_poller(ComponentKind::NicDriver));
+    assert!(!TABLE.park_poller(DomainKind::NicDriver));
     assert!(TABLE.driver_wait.is_parked());
     assert!(service.send(&[0; 64]));
-    assert!(TABLE.park_poller(ComponentKind::Service));
+    assert!(TABLE.park_poller(DomainKind::Service));
     assert!(!TABLE.driver_wait.is_parked());
-    TABLE.park_poller(ComponentKind::NicDriver);
+    TABLE.park_poller(DomainKind::NicDriver);
     assert!(!TABLE.driver_wait.is_parked());
     driver.receive(&mut [0; 64]);
-    TABLE.park_poller(ComponentKind::NicDriver);
+    TABLE.park_poller(DomainKind::NicDriver);
     assert!(TABLE.driver_wait.is_parked());
     assert!(driver.send(&[1; 64]));
-    TABLE.park_poller(ComponentKind::Service);
+    TABLE.park_poller(DomainKind::Service);
     assert!(!TABLE.service_wait.is_parked());
 }
 

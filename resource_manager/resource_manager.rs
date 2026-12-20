@@ -3,7 +3,7 @@
 // Resource manager guest: at boot, sets each VM's CPU affinity, quantum and vCPU count, and installs signal and
 // control grants between VMs through monitor calls. The monitor enforces the grants; this guest only chooses them.
 use crate::shared_memory_mappings::guest_memory_layout;
-use toy_abi::guest_layout::{BASE_COMPONENTS, BaseVm, LAUNCH, LaunchGrants};
+use toy_abi::guest_layout::{BASE_VMS, BaseVm, LAUNCH, LaunchGrants};
 use toy_abi::resource_manager_calls::{self as calls, ContainerGrants, ContainerId};
 mod scheduling_policy;
 use core::arch::x86_64::__cpuid_count;
@@ -41,7 +41,7 @@ fn control_grant(schedule: u32, retiring: bool, destination: u32) -> u32 {
 }
 
 fn service_schedule(base: usize) -> u32 {
-    BASE_COMPONENTS.iter().position(|vm| matches!(vm, BaseVm::Service(start) if *start == base))
+    BASE_VMS.iter().position(|vm| matches!(vm, BaseVm::Service(start) if *start == base))
         .expect("no service owns this endpoint range") as u32
 }
 
@@ -208,7 +208,7 @@ fn install_signals(counts: &CpuCounts) -> PendingStart {
             (0, LaunchGrants::EXEC_GROUP)
         };
         let service = service_schedule(base);
-        let waiter = target.unique_vm(&BASE_COMPONENTS.map(BaseVm::component), |_| true)
+        let waiter = target.unique_vm(&BASE_VMS.map(BaseVm::domain_kind), |_| true)
             .expect("listener must have one waiting process") as u32;
         let signal = control_grant(waiter, false, guest_memory_layout::LISTENER_READY_SIGNAL);
         issue(calls::GRANT + namespace(service), signal);

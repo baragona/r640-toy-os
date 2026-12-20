@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Core startup, scheduling loop and vCPU selection.
 use super::{
-    BELLS, COMPONENTS, ComponentKind, DIAGNOSTIC, EXIT_PAGES, I350Device, IDLE_RETURNS, LAUNCH,
+    BELLS, DOMAIN_KINDS, DomainKind, DIAGNOSTIC, EXIT_PAGES, I350Device, IDLE_RETURNS, LAUNCH,
     MANAGER, MANAGER_BANK, MANAGER_VCPU, MemoryMap, NicAssignment, Ordering, PROFILE, PageTable,
     QUEUE_BASES, QUEUE_MASKS, RAM, CPU_RUN_QUEUE, VCPUS, VCPU_SCHEDULES, VM_SCHEDULES, affinity,
     apply_exec_generation, cpu_storage, cpu_tables_and_registers, deliver_fork_signal,
@@ -60,7 +60,7 @@ impl MonitorCore {
         )?;
         // These images still reserve disjoint legacy socket endpoint bank. Limit
         // the initial CPU grants to the backing each image actually owns.
-        let limit = guest_memory_layout::application_endpoint_capacity(&COMPONENTS);
+        let limit = guest_memory_layout::application_endpoint_capacity(&DOMAIN_KINDS);
         MANAGER.wait(|manager| manager.configure(&hw, [1, 1, 1, 1, limit]))?;
         static STACKS: start_application_processors::ProcessorStacks<CORE_STACK_BYTES> =
             start_application_processors::ProcessorStacks::new();
@@ -119,7 +119,7 @@ fn run_core(
             }
             VCPU_SCHEDULES[id].admission.retiring() || (VCPU_SCHEDULES[id].admission.runnable()
                 && !BELLS.is_sleeping(id)
-                && !RAM[vm].rpc_endpoints().poll_wait(COMPONENTS[vm]).is_some_and(|wait| wait.is_parked()))
+                && !RAM[vm].rpc_endpoints().poll_wait(DOMAIN_KINDS[vm]).is_some_and(|wait| wait.is_parked()))
         };
         let ready = cpu_run_queue::eligible(&QUEUE_BASES, QUEUE_MASKS, placed, runnable);
         if let Some(turn) = CPU_RUN_QUEUE.claim(ready, cursor) {
@@ -156,10 +156,10 @@ fn run_core(
                         cpu_storage(id)?.wait(|cpu| cpu.detach())?;
                     }
                     VCPU_SCHEDULES[id].admission.retire();
-                    if COMPONENTS[vm] == ComponentKind::Service {
+                    if DOMAIN_KINDS[vm] == DomainKind::Service {
                         RAM[vm].rpc_endpoints().close_ethernet();
                     }
-                    let role = COMPONENTS[vm_index(id)];
+                    let role = DOMAIN_KINDS[vm_index(id)];
                     if let Some(endpoint) = role.stream_writer_endpoint() {
                         // The vCPU owns the stream writer. Dropping
                         // its final queue claim must publish EOF on every path.
@@ -175,7 +175,7 @@ fn run_core(
                     if retired.is_none() {
                         // Re-establish the domain after a failed run.
                         previous = None;
-                        if role == ComponentKind::NicDriver {
+                        if role == DomainKind::NicDriver {
                             pci_configuration::command(pci_configuration::DeviceAccess::Disabled);
                         }
                     }
@@ -193,7 +193,7 @@ fn run_core(
 fn serve_core(core: usize, hw: &vmx::VmxHardware, nic: NicAssignment) -> Option<()> {
     // One generation per EPT on this logical processor. The cache stays
     // on the core when a pooled VMCS moves to another processor.
-    let mut ept_seen = [guest_memory::EptGeneration::UNSEEN; COMPONENTS.len()];
+    let mut ept_seen = [guest_memory::EptGeneration::UNSEEN; DOMAIN_KINDS.len()];
     run_core(hw, core, nic, |id, previous, device| {
         cpu_storage(id)?.with(|cpu| {
             // A queue claim grants execution time. The storage lock independently

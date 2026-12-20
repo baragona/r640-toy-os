@@ -23,7 +23,7 @@ the old one.
 | guest_virt_addr | Address translated by a guest page table | =guest_virt =guestvirt | |
 | monitor | Hypervisor in VMX root mode. It enforces EPT, VT-d and grants and is not a domain | | |
 | domain | Unit of isolation and accounting. It holds grants and a budget, and is a container, service or driver | | |
-| component_kind | Whether a domain is a container, service or driver. Never derived from launch order | =vmrole primary_* second_* third_* fourth_* nested_* sql web shell =v8* | domain_kind |
+| domain_kind | VM purpose within the deployment, one of process, service, NIC driver or resource manager. Independent of launch order | =vmrole primary_* second_* third_* fourth_* nested_* sql web shell =v8* =component_kind =componentkind | |
 | vm | One EPT address space and its vCPUs. A domain has one or more VMs | | |
 | vcpu | Schedulable virtual CPU context | | |
 | vcpu_ref | A VM and a vCPU number within it. The monitor resolves this pair to a host-local VcpuId | =vcpu_target =vcputarget | |

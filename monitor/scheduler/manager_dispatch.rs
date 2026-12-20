@@ -2,9 +2,9 @@
 //! Resource manager requests, container lifetime and hardware assignment.
 use super::{
     ASSIGN_DEVICE, ASSIGN_MEMORY, ATTACH_PROCESS_VM, ATTACH_SERVICE_VM, BELLS, BIND_REPLY,
-    CANCEL_MEMORY, RIGHT_TABLES, CHECK_TABLES, COMPANION_PROCESS, COMPONENTS, CONTAINER_EXEC_STATUS,
+    CANCEL_MEMORY, RIGHT_TABLES, CHECK_TABLES, COMPANION_PROCESS, DOMAIN_KINDS, CONTAINER_EXEC_STATUS,
     CONTAINER_OWNER, CONTAINER_TOKEN, CORES, CPUID_EXIT, CREATE_CONTAINER, GrantRight,
-    RightTable, ComponentKind, ContainerGrants, ContainerId, DEVICE_HANDLE, DIAGNOSTIC, EPTS,
+    RightTable, DomainKind, ContainerGrants, ContainerId, DEVICE_HANDLE, DIAGNOSTIC, EPTS,
     EXEC_CONTAINER, handoff, EXEC_RUNNING, EXTRA_VMS, EndpointIndex, ExtendedPageTable,
     FIND_CONTROL, FIND_DEVICE, FIND_NAMESPACE, FIND_RPC_ENDPOINT, FREE_PAGE_POOL, ForkState,
     GRANT, GRANT_PAGE_COUNT, GuestRam, LINUX_ID, MANAGER_HANDLES,
@@ -23,7 +23,7 @@ pub(super) struct ResourceManagerState {
     containers: rights::ContainerTable<VM_COUNT>,
     exec_request: exec_arguments::ExecArguments,
     exec_receipts: [vcpu_lifecycle::ExecReceipt; VM_COUNT],
-    page_pools: [Option<PagePoolReservation>; COMPONENTS.len()],
+    page_pools: [Option<PagePoolReservation>; DOMAIN_KINDS.len()],
     dma_size: usize,
     created: [bool; VCPUS],
     cpu: vmx::VirtualCpu,
@@ -35,7 +35,7 @@ pub(super) static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(
     containers: rights::ContainerTable::new(),
     exec_request: exec_arguments::ExecArguments::new(),
     exec_receipts: [const { vcpu_lifecycle::ExecReceipt::new() }; VM_COUNT],
-    page_pools: [None; COMPONENTS.len()],
+    page_pools: [None; DOMAIN_KINDS.len()],
     dma_size: 0,
     created: [false; VCPUS],
     cpu: vmx::VirtualCpu::new(),
@@ -48,7 +48,7 @@ impl ResourceManagerState {
         self.authority.install(WAIT_HANDLE as usize, GrantRight::Wait)?;
         let all_cores = u32::MAX >> (32 - CORES);
         for (vm, vcpus) in capacities.into_iter().enumerate() {
-            let cores = if COMPONENTS[vm] == ComponentKind::NicDriver {
+            let cores = if DOMAIN_KINDS[vm] == DomainKind::NicDriver {
                 self.authority
                     .install(DEVICE_HANDLE, GrantRight::DeviceGrant { vm: VmId(vm) })?;
                 1
@@ -135,17 +135,17 @@ impl ResourceManagerState {
         }
         self.ept.init(
             &MANAGER_RAM,
-            ComponentKind::ResourceManager,
+            DomainKind::ResourceManager,
             include_bytes!(concat!(env!("GUEST_DIR"), "/manager.elf")),
         )?;
         if CHECK_TABLES {
-            self.ept.check_isolation(&MANAGER_RAM, ComponentKind::ResourceManager);
+            self.ept.check_isolation(&MANAGER_RAM, DomainKind::ResourceManager);
         }
         self.cpu.init(
             hw,
             self.ept.pointer(),
             None,
-            vmx::VmEntry::User(MANAGER_RAM.start(ComponentKind::ResourceManager)),
+            vmx::VmEntry::User(MANAGER_RAM.start(DomainKind::ResourceManager)),
             64000,
         )
     }
@@ -165,7 +165,7 @@ impl ResourceManagerState {
                 return None;
             };
             let local_endpoint = RAM[vm].rpc_endpoints().local_reply_index(endpoint_index)?;
-            if !COMPONENTS[vm].accepts_reply(local_endpoint, (value & 255) as usize, &COMPONENTS) {
+            if !DOMAIN_KINDS[vm].accepts_reply(local_endpoint, (value & 255) as usize, &DOMAIN_KINDS) {
                 return None;
             }
         }
@@ -208,7 +208,7 @@ impl ResourceManagerState {
         let GrantRight::Namespace(owner @ VmId(vm)) = self.authority.get(namespace.into())? else {
             return None;
         };
-        if !COMPONENTS[vm].uses_linux_shim() || self.created[QUEUE_BASES[vm]]
+        if !DOMAIN_KINDS[vm].uses_linux_shim() || self.created[QUEUE_BASES[vm]]
             || CONTAINER_OWNER[vm].owner().is_some() {
             return None;
         }
@@ -220,13 +220,13 @@ impl ResourceManagerState {
         let GrantRight::Namespace(VmId(vm)) = self.authority.get(namespace.into())? else {
             return None;
         };
-        let component = COMPONENTS[vm];
+        let domain_kind = DOMAIN_KINDS[vm];
         let allowed = if op & !CONTAINER_TOKEN == ATTACH_SERVICE_VM {
-            guest_memory_layout::PRIVATE_ETHERNET && component == ComponentKind::Service
+            guest_memory_layout::PRIVATE_ETHERNET && domain_kind == DomainKind::Service
                 && core::ptr::eq(RAM[vm].rpc_endpoints(), RAM[owner.0].rpc_endpoints())
         } else {
-            component.uses_linux_shim() && RAM[vm].same_container_resources(&RAM[owner.0])
-                && (component.fork_vm_index().is_none() || grants.attach_fork_vm)
+            domain_kind.uses_linux_shim() && RAM[vm].same_container_resources(&RAM[owner.0])
+                && (domain_kind.fork_vm_index().is_none() || grants.attach_fork_vm)
         };
         if !allowed { return None; }
         CONTAINER_OWNER[vm].claim(owner, self.containers.sealed(owner), self.created[QUEUE_BASES[vm]])
@@ -243,7 +243,7 @@ impl ResourceManagerState {
             if !self.created[QUEUE_BASES[vm]] {
                 continue;
             }
-            if COMPONENTS[vm].uses_linux_shim() {
+            if DOMAIN_KINDS[vm].uses_linux_shim() {
                 thread_group(vm).wait(|group| group.retire_group());
             }
             let page_pool_index = self.page_pools[vm].map(|lease| lease.page_pool_index);
@@ -414,7 +414,7 @@ impl ResourceManagerState {
         let id = target.resolve(&QUEUE_BASES)?.0;
         let is_leader = target.is_leader();
         let eligible = if is_leader {
-            (!COMPONENTS[vm].uses_linux_shim()
+            (!DOMAIN_KINDS[vm].uses_linux_shim()
                 || (self.page_pools[vm].is_some()
                     && CONTAINER_OWNER[vm].owner().is_some()))
                 && affinity(id) != 0
@@ -423,7 +423,7 @@ impl ResourceManagerState {
             self.created[QUEUE_BASES[vm]]
         };
         let service_unowned = guest_memory_layout::PRIVATE_ETHERNET
-            && COMPONENTS[vm] == ComponentKind::Service
+            && DOMAIN_KINDS[vm] == DomainKind::Service
             && CONTAINER_OWNER[vm].owner().is_none();
         let stopped = CONTAINER_OWNER[vm].owner()
             .is_some_and(|owner| self.containers.sealed(owner));
@@ -437,7 +437,7 @@ impl ResourceManagerState {
                 RAM[vm].set_heap_budget(reservation.heap);
             }
             let (size, pointer) = initialize_image(vm, u64::from(argument), false)?;
-            if COMPONENTS[vm] == ComponentKind::NicDriver {
+            if DOMAIN_KINDS[vm] == DomainKind::NicDriver {
                 self.dma_size = size;
             }
             if vm == LINUX_ID {
@@ -454,7 +454,7 @@ impl ResourceManagerState {
             BELLS.wait(id);
         }
         VCPU_SCHEDULES[id].admission
-            .provision(false, is_leader && COMPONENTS[vm].fork_vm_index().is_none())?;
+            .provision(false, is_leader && DOMAIN_KINDS[vm].fork_vm_index().is_none())?;
         self.created[id] = true;
         if is_leader {
             serial_progress_log::record(b"created", vm, id as u32);
@@ -543,7 +543,7 @@ impl ResourceManagerState {
             _ if matches!(op & !255, ASSIGN_MEMORY | CANCEL_MEMORY) => {
                 match self.authority.get(u64::from(op & 255)) {
                     Some(GrantRight::Namespace(VmId(vm)))
-                        if COMPONENTS[vm].uses_linux_shim() && !self.created[QUEUE_BASES[vm]] =>
+                        if DOMAIN_KINDS[vm].uses_linux_shim() && !self.created[QUEUE_BASES[vm]] =>
                     {
                         let reservation = &mut self.page_pools[vm];
                         if op & !255 == ASSIGN_MEMORY {
@@ -584,7 +584,7 @@ impl ResourceManagerState {
         let ns = u64::from(op & 255);
         match self.authority.get(ns) {
             Some(GrantRight::Namespace(VmId(vm)))
-                if COMPONENTS[vm] == ComponentKind::NicDriver && VM_SCHEDULES[vm].remaining.load(Ordering::Relaxed) != 0 =>
+                if DOMAIN_KINDS[vm] == DomainKind::NicDriver && VM_SCHEDULES[vm].remaining.load(Ordering::Relaxed) != 0 =>
             {
                 RIGHT_TABLES[vm]
                     .wait(|dest| {
