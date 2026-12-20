@@ -18,3 +18,5 @@ options; production images reject them.
 - [process_identity_probe.rs](process_identity_probe.rs): static probe of identity syscalls and register preservation.
 
 [Live migration](live_migration.md) describes what a future restore test must preserve across hosts.
+
+[Runtime deployment](runtime_deployment.md) defines the single-boot acceptance test and removal checklist.
