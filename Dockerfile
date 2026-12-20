@@ -212,6 +212,9 @@ RUN --mount=type=bind,target=/checkout cd /checkout && \
       -o /tmp/pair-check && /tmp/pair-check --test-threads=1 && \
     STREAM_CONNECT_IPV4=0x0a4e0003 sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/address-check && /tmp/address-check --test-threads=1 && \
+    EVENT_DESCRIPTORS=1024 LOCAL_STREAM_BUFFERS=16 PIPE_BUFFERS=16 \
+    sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
+      -o /tmp/descriptor-check && RUST_MIN_STACK=16777216 /tmp/descriptor-check default_pool_covers_independent_process_tables open_description_pool_recycles_after_a_child_drops_its_table && \
     PRIMARY_FORK=12 EVENT_DESCRIPTORS=48 LOCAL_STREAM_BUFFERS=96 PIPE_BUFFERS=16 LOCAL_SOCKET_BYTES=1968 \
     sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/process-check && RUST_MIN_STACK=16777216 /tmp/process-check default_pool_covers_independent_process_tables && \

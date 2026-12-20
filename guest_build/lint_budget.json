@@ -289,7 +289,7 @@
     "dead_code": 2,
     "elided_lifetimes_in_paths": 34,
     "unused_imports": 2,
-    "unused_qualifications": 57
+    "unused_qualifications": 56
   },
   "service/shared_memory_mappings": {
     "clippy::arithmetic_side_effects": 2,

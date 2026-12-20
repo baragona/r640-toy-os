@@ -208,8 +208,14 @@ use crate::shared_memory_mappings::guest_memory_layout::PROCESS_TABLES;
 
 const OPEN_FILES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 || LAUNCH.container_tmpfs_path.is_some() { crate::shared_memory_mappings::guest_memory_layout::MOUNT_OPEN_FILES } else { 4 };
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::shared_memory_mappings::guest_memory_layout::PACKAGE_FD);
-// Directory descriptors can remain open across a process handshake.
-const HIGH_HANDLES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 32 } else if LAUNCH.container_tmpfs_path.is_some() { MOUNTED_FILES } else { 0 };
+// Keep low file numbers available and grow the overflow range with the
+// descriptor budget. Mounted trees can request more simultaneous handles.
+const HIGH_HANDLES: usize = {
+    let handles = crate::descriptor_layout::N.saturating_sub(OPEN_FILES);
+    if LAUNCH.container_tmpfs_path.is_some() && MOUNTED_FILES > handles {
+        MOUNTED_FILES
+    } else { handles }
+};
 pub(crate) const HIGH_FILE_FDS: core::ops::Range<u64> = crate::descriptor_layout::SOCKET_END..crate::descriptor_layout::SOCKET_END + HIGH_HANDLES as u64;
 const HANDLE_COUNT: usize = OPEN_FILES + HIGH_HANDLES + FILE_FD as usize; // Low slots are explicit dup targets.
 // Allow a process to lock each open file. Small tables still need room
@@ -218,7 +224,7 @@ const LOCK_RANGES: usize = if HANDLE_COUNT > 128 { HANDLE_COUNT } else { 128 };
 // The mounted service shares one pool across processes. More inodes do not
 // require more simultaneous open descriptions.
 const DESCRIPTIONS: usize = if LAUNCH.container_tmpfs_path.is_some() {
-    MOUNTED_FILES + TEMP_DIRS + OPEN_FILES * PROCESS_TABLES
+    HIGH_HANDLES + TEMP_DIRS + OPEN_FILES * PROCESS_TABLES
 } else { (OPEN_FILES + HIGH_HANDLES + 3) * PROCESS_TABLES };
 const _: () = assert!(DESCRIPTIONS <= u16::MAX as usize);
 
@@ -567,11 +573,9 @@ impl OpenFiles {
     }
 
     fn available_fd(&self, minimum: u64, directory: bool) -> Option<u64> {
-        // A caller may reserve the upper range for directory handles. A standalone
-        // tmpfs workload can use it for ordinary files once the low range fills.
-        let directory_only = crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1;
-        (FILE_FD..FILE_FD + OPEN_FILES as u64).filter(|_| !(directory_only && directory))
-            .chain(HIGH_FILE_FDS.filter(|_| !directory_only || directory))
+        let prefer_high = directory && crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1;
+        (FILE_FD..FILE_FD + OPEN_FILES as u64).filter(|_| !prefer_high)
+            .chain(HIGH_FILE_FDS)
             .find(|&fd| fd >= minimum && self.handles[self.process][Self::index(fd)].is_none()
                 && (!HIGH_FILE_FDS.contains(&fd) || self.packages.and_then(|pool| pool.table(self.process))
                     .is_none_or(|table| table.lookup(fd).is_none())))

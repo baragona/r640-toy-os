@@ -838,7 +838,7 @@ fn open_description_pool_recycles_after_a_child_drops_its_table() {
         assert!(fd >= 0 && count < HANDLE_COUNT);
         count += 1;
     }
-    assert!(count >= OPEN_FILES);
+    assert!(count >= crate::descriptor_layout::N);
     files.inherit(DescriptorFork::new(0, 1).unwrap());
     files.reset_process(0).unwrap();
     assert_eq!(files.descriptions.iter().flatten().count(), count);

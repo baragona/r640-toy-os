@@ -89,7 +89,7 @@ pub const SERVICE_LIBRARY_BASE: usize = 0xb000;
 // Services without a mount share the same image and use the low stack.
 pub const EVENT_DESCRIPTORS: usize = LAUNCH.event_descriptors.resolve(
     if CORE_THREADS > 1 { 96 } else if EXEC_THREADS > 2 { 32 } else { 16 },
-    u8::MAX as usize,
+    u16::MAX as usize,
 );
 // Every process can allocate a distinct object for each event descriptor.
 // A recipe may explicitly share a smaller pool across those tables.
