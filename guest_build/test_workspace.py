@@ -64,6 +64,29 @@ class WorkspaceLayers(unittest.TestCase):
                 manifest = tomllib.loads((package / "Cargo.toml").read_text())
                 self.assertEqual(manifest["lints"], {"workspace": True})
 
+    def test_clean_lints_are_denied_at_crate_roots(self):
+        workspace = tomllib.loads((self.root / "Cargo.toml").read_text())["workspace"]
+        budget = json.loads((self.root / "guest_build/lint_budget.json").read_text())
+        # These two depend on which capacities the launch configuration sets to zero.
+        variable = {"absurd_extreme_comparisons", "reversed_empty_ranges"}
+        warned = {
+            ("clippy::" if tool == "clippy" else "") + name
+            for tool, rules in workspace["lints"].items()
+            for name, level in rules.items() if level == "warn" and name not in variable
+        }
+        for package in self.packages.values():
+            for target in package["targets"]:
+                if not {"lib", "bin"}.intersection(target["kind"]):
+                    continue
+                crate = target["name"]
+                runs = [counts for key, counts in budget.items() if key.endswith("/" + crate)]
+                self.assertTrue(runs, f"Missing lint budget for {crate}")
+                source = Path(target["src_path"]).read_text()
+                rules = re.findall(r"#!\[(?:cfg_attr\(not\(test\),\s*)?(?:deny|forbid)\(([^)]*)\)", source)
+                denied = {name.strip() for rule in rules for name in rule.split(",")}
+                missing = warned.difference(denied, *runs)
+                self.assertFalse(missing, f"Promote clean lints in {crate} to deny: {sorted(missing)}")
+
     def test_warning_budget_is_per_target_and_lint(self):
         from lint_budget import regressions
         previous = {"app/a": {"one": 1}, "app/b": {}}

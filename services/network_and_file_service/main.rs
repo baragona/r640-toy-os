@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#![cfg_attr(not(test), deny(
+    clippy::let_underscore_must_use,
+    clippy::large_stack_arrays,
+    clippy::fn_to_numeric_cast_any,
+    trivial_casts,
+    missing_debug_implementations,
+))]
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]

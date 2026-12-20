@@ -1,5 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Verify immutable OCI blobs before assigning any launch resources.
+#![cfg_attr(not(test), deny(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::let_underscore_must_use,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_lossless,
+    clippy::fn_to_numeric_cast_any,
+    trivial_casts,
+    unreachable_pub,
+    unused_qualifications,
+))]
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -132,8 +146,9 @@ struct ImagePlatform<'a> {
 // Every record, including the outer frame, carries its byte size as a
 // little-endian u64. Advance only after checking the complete extent.
 fn take_blob<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let (header, payload) = input.split_first_chunk::<8>()?;
-    let size = usize::try_from(u64::from_le_bytes(*header)).ok()?;
+    use zerocopy::{byteorder::little_endian::U64, FromBytes};
+    let (header, payload) = U64::ref_from_prefix(input).ok()?;
+    let size = usize::try_from(header.get()).ok()?;
     let (data, remaining) = payload.split_at_checked(size)?;
     *input = remaining;
     Some(data)

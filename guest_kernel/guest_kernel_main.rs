@@ -1,6 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Root of the in-guest CPL0 Linux syscall guest kernel: wires the local handlers,
 // user-access helpers and monitor copy requests; built by build_guest_kernel.sh.
+#![cfg_attr(not(test), deny(
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::let_underscore_must_use,
+    clippy::large_stack_arrays,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_lossless,
+    clippy::fn_to_numeric_cast_any,
+    trivial_casts,
+    elided_lifetimes_in_paths,
+    missing_debug_implementations,
+))]
 #![no_std]
 #[panic_handler]
 // SAFETY: UD2 terminates this guest.

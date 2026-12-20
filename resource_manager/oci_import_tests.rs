@@ -606,3 +606,17 @@ fn stop_requires_one_exact_token_and_no_image() {
         assert_eq!(port.result.load(Acquire), expected as u8);
     }
 }
+
+#[test]
+fn blob_headers_allow_unaligned_records_and_preserve_input_on_failure() {
+    let mut records = &b"\x01\0\0\0\0\0\0\0a\x02\0\0\0\0\0\0\0bc"[..];
+    assert_eq!(take_blob(&mut records), Some(&b"a"[..]));
+    assert_eq!(take_blob(&mut records), Some(&b"bc"[..]));
+    assert!(records.is_empty());
+
+    for invalid in [&[0_u8; 7][..], &[255; 8], &[1, 0, 0, 0, 0, 0, 0, 0]] {
+        let mut input = invalid;
+        assert_eq!(take_blob(&mut input), None);
+        assert_eq!(input, invalid);
+    }
+}

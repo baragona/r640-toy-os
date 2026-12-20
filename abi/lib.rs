@@ -1,4 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#![cfg_attr(not(test), deny(
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::let_underscore_must_use,
+    clippy::large_stack_arrays,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::fn_to_numeric_cast_any,
+    trivial_casts,
+    elided_lifetimes_in_paths,
+    unreachable_pub,
+    unused_qualifications,
+))]
 #![no_std]
 #![forbid(unsafe_code)]
 // Wire constants shared by the monitor and freestanding guests.

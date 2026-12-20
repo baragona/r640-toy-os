@@ -1,3 +1,6 @@
+#![cfg_attr(not(test), deny(
+    missing_debug_implementations,
+))]
 #![no_std]
 // SPDX-License-Identifier: GPL-2.0-only
 // UEFI entry point (efi_main): maps memory, reads the memory map, exits boot services, starts CPUs, and hands off to the monitor.
