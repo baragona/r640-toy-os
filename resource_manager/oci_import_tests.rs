@@ -159,6 +159,24 @@ with tempfile.TemporaryDirectory() as tmp:
     let mut packet = parts.next().unwrap().to_vec();
     let verified = import_image(id, &packet).unwrap();
     assert_eq!(verified.layers().count(), 2);
+    use tar_entries::{EntryKind, TarEvent};
+    let mut markers = Vec::new();
+    let mut links = Vec::new();
+    let mut decoder = layer_decoder::LayerDecoder::default();
+    decoder
+        .visit_entries(&verified, 20480, &mut [0; 512], |layer, event| {
+            if let TarEvent::Entry(entry) = event {
+                match entry.kind {
+                    EntryKind::Remove => markers.push((layer, entry.path.to_vec())),
+                    EntryKind::HardLink(link) => links.push((entry.path.to_vec(), link.to_vec())),
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(markers, [(1, b"app/.wh.old".to_vec())]);
+    assert_eq!(links, [(b"usr/bin/tool".to_vec(), b"usr/bin/run".to_vec())]);
     *packet.last_mut().unwrap() ^= 1;
     assert!(import_image(id, &packet).is_err());
 }
@@ -207,4 +225,58 @@ fn layer_decode_checks_budget_checksum_and_uncompressed_identity() {
         run(&[&corrupt, &original], 240000, &id),
         Err(LayerError::InvalidGzip)
     );
+}
+
+#[test]
+fn split_tar_records_preserve_long_paths_and_exclude_padding() {
+    use tar_entries::{EntryKind, TarEvent, TarReader};
+    let output = std::process::Command::new("python3")
+        .current_dir("../workloads/container_images")
+        .args([
+            "-B",
+            "-c",
+            r#"
+import sys
+from test_package_oci import layer
+sys.stdout.buffer.write(layer({"a"*170: b"x"*513, "d/.wh..wh..opq": b""}))
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let mut scratch = [0; 512];
+    let mut reader = TarReader::new(&mut scratch);
+    let mut events = 0;
+    let mut bytes = Vec::new();
+    for chunk in output.stdout.chunks(37) {
+        reader
+            .push(chunk, |event| {
+                match event {
+                    TarEvent::Entry(entry) => {
+                        if events == 0 {
+                            assert_eq!(entry.path, &[b'a'; 170]);
+                            assert_eq!(entry.size, 513);
+                            assert_eq!(entry.mode, 0o755);
+                        } else {
+                            assert_eq!(entry.kind, EntryKind::Opaque);
+                        }
+                        events += 1;
+                    }
+                    TarEvent::Data(data) => bytes.extend_from_slice(data),
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    reader.finish().unwrap();
+    assert_eq!(events, 2);
+    assert_eq!(bytes, [b'x'; 513]);
+    let mut bad = output.stdout;
+    bad[0] ^= 1;
+    assert!(TarReader::new(&mut scratch).push(&bad, |_| Ok(())).is_err());
+    bad[0] ^= 1;
+    let mut partial = TarReader::new(&mut scratch);
+    partial.push(&bad[..1025], |_| Ok(())).unwrap();
+    assert!(partial.finish().is_err());
+    assert!(TarReader::new(&mut []).push(&bad, |_| Ok(())).is_err());
 }

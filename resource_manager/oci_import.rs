@@ -3,7 +3,18 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum LayerError {
+    InvalidRootfs,
+    InvalidArchive,
+    InvalidGzip,
+    DigestMismatch,
+    BudgetExceeded,
+    StorageFull,
+}
+
 pub mod layer_decoder;
+pub mod tar_entries;
 use core::fmt;
 use serde::{
     de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},

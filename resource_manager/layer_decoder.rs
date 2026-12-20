@@ -13,14 +13,7 @@ use serde::{
 };
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum LayerError {
-    InvalidRootfs,
-    InvalidGzip,
-    DigestMismatch,
-    BudgetExceeded,
-    StorageFull,
-}
+pub use super::LayerError;
 
 /// DEFLATE's maximum backward distance. Reuse this scratch space across layers.
 const WINDOW_BYTES: usize = 32 * 1024;
@@ -45,6 +38,39 @@ impl fmt::Debug for LayerDecoder {
 }
 
 impl LayerDecoder {
+    /// Emit entries by layer into a private staging area. Publish only after
+    /// success, as a layer checksum can fail after its last entry.
+    pub fn visit_entries(
+        &mut self,
+        image: &VerifiedImage<'_>,
+        budget: u64,
+        pax_scratch: &mut [u8],
+        mut stage: impl FnMut(usize, super::tar_entries::TarEvent<'_>) -> Result<(), LayerError>,
+    ) -> Result<u64, LayerError> {
+        use super::tar_entries::TarReader;
+        let mut reader = TarReader::new(pax_scratch);
+        let mut current = 0;
+        let bytes = self.unpack(image, budget, |layer, chunk| {
+            if layer != current {
+                reader.finish()?;
+                if layer != current + 1 {
+                    return Err(LayerError::InvalidArchive);
+                }
+                reader.reset();
+                current = layer;
+            }
+            reader.push(chunk, |event| stage(layer, event))
+        })?;
+        let count = image.layers().count();
+        if count != 0 {
+            if current + 1 != count {
+                return Err(LayerError::InvalidArchive);
+            }
+            reader.finish()?;
+        }
+        Ok(bytes)
+    }
+
     /// The sink must discard the entire staged index on any error. It receives
     /// (layer ordinal, tar chunk) in order and never sees compressed bytes.
     pub fn unpack(
