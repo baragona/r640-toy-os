@@ -1302,7 +1302,7 @@ fn peer_service_writable_segments_have_private_backing() {
 // Exercise real independently packaged ELF roots while both address spaces are live.
 #[cfg(peer_image_test)]
 #[test]
-fn both_image_executables_load_their_own_interpreter() {
+fn both_images_enter_their_own_executable_or_interpreter() {
     #[allow(dead_code)]
     mod peer { include!(env!("PEER_IMAGE_FILES")); }
     static MAIN_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
@@ -1333,13 +1333,18 @@ fn both_image_executables_load_their_own_interpreter() {
         let mut base = [0; 8];
         assert!(ram.read(guest_memory::BOOT_INFO + core::mem::offset_of!(launch_packet_limits::LaunchPacket, interpreter_bias), &mut base));
         let base = usize::from_le_bytes(base);
-        assert_ne!(base, 0, "expected a dynamically linked test workload");
         let start = ram.start(role).0 as usize;
         let mut code = [0; 16];
         assert!(ram.read(start, &mut code));
-        let header = elf_headers(elf).find(|h| h[..4] == 3u32.to_le_bytes()).unwrap();
-        let path = elf[elf_word(header, 8)..][..elf_word(header, 32)].strip_suffix(&[0]).unwrap();
-        let loader = ram.image_files().iter().find(|(name, _)| name.as_bytes() == path).unwrap().1;
+        let (loader, base) = if let Some(header) = elf_headers(elf).find(|h| h[..4] == 3u32.to_le_bytes()) {
+            assert_ne!(base, 0, "dynamic image requires an interpreter");
+            let path = elf[elf_word(header, 8)..][..elf_word(header, 32)].strip_suffix(&[0]).unwrap();
+            (ram.image_executable(path).unwrap(), base)
+        } else {
+            assert_eq!(base, 0, "static image must not have an interpreter");
+            let pie = elf[16..18] == 3u16.to_le_bytes();
+            (elf, if pie { guest_memory_layout::SERVICE_STORAGE_BASE } else { 0 })
+        };
         let entry = elf_word(loader, 24);
         assert_eq!(start, base + entry);
         let segment = elf_headers(loader).find(|h| {

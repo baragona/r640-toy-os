@@ -141,7 +141,7 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
     for auxiliary in "" stream-writer; do \
         ( unset LAUNCH_BRIDGE_PORT LAUNCH_RESTART_STATUS; \
         if [ -n "$auxiliary" ]; then export LAUNCH_BRIDGE_PORT=9123; fi; \
-        env -u LAUNCH_EXEC -u STORAGE_BARRIER \
+        env -u LAUNCH_EXEC -u STORAGE_BARRIER -u WORKLOAD_NETWORK \
             -u PRIMARY_FORK -u PRIMARY_FORK_THREADS -u PEER_FORK -u SECOND_STREAM_FORK -u LOOPBACK_FORK \
             -u LOOPBACK_IMAGE_FILES -u STREAM_CONNECT_IPV4 -u STREAM_LISTEN_IPV4 -u PRIVATE_PAIR_COPY -u SECOND_STREAM_IMAGE_FILES -u SECOND_STREAM_IPV4 LINUX_WORKER_VCPUS=1 LINUX_THREAD_POOL= LINUX_EXEC_CHILD= LINUX_EXEC_THREADS=1 LINUX_CORE_THREADS=1 IMAGE_CONTAINER=0 AUXILIARY_GRANT="$auxiliary" sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs -o /tmp/socket-check && /tmp/socket-check ) || exit 1; \
     done && \
