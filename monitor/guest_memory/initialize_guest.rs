@@ -219,7 +219,7 @@ impl ExtendedPageTable {
                     let pos = usize::try_from(u64_at(h, 8)?).ok()?;
                     let len = usize::try_from(u64_at(h, 32)?).ok()?;
                     let path = elf.get(pos..pos.checked_add(len)?)?.strip_suffix(&[0])?;
-                    interpreter = Some(ram.image_files().iter().find(|(name, _)| name.as_bytes() == path)?.1);
+                    interpreter = Some(ram.image_executable(path)?);
                 }
                 if !domain_kind.uses_guest_kernel() && !pie && u32_at(h, 0)? == 2 {
                     return None;

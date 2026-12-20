@@ -93,7 +93,7 @@ pub fn write_directory<'a>(
     Some(8 + table_bytes + used)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct ImageDirectoryView<'a> {
     rows: &'a [u8],
     tail: &'a [u8],
@@ -238,5 +238,71 @@ impl RegularFile<'_> {
         path[0] = b'/';
         path[1..].copy_from_slice(self.path);
         core::str::from_utf8(path).ok()
+    }
+}
+
+impl<'a> ImageDirectoryView<'a> {
+    // Tar archives can omit directory headers. A child under "name/" still
+    // establishes that directory even if a sibling like "name-old" sorts first.
+    fn has_descendant(&self, prefix: &[u8]) -> bool {
+        let (mut lo, mut hi) = (0, self.rows.len() / ROW_BYTES);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some((_, entry)) = self.decode(mid) else { return false };
+            if entry.path.starts_with(prefix) { return true; }
+            if entry.path < prefix { lo = mid + 1; } else { hi = mid; }
+        }
+        false
+    }
+
+    /// Resolve an absolute executable or interpreter name within this image.
+    /// The resolved prefix and remaining components share the caller's buffer.
+    pub fn resolve_regular(&self, path: &[u8], scratch: &mut [u8]) -> Option<ImageEntry<'a>> {
+        let path = path.strip_prefix(b"/")?;
+        let mut len = path.len();
+        scratch.get_mut(..len)?.copy_from_slice(path);
+        let mut start = 0;
+        let mut links = 0;
+        while start < len {
+            let end = scratch[start..len].iter().position(|&b| b == b'/')
+                .map_or(len, |i| start + i);
+            match &scratch[start..end] {
+                b"" | b"." | b".." => {
+                    let parent = if start > 0 && &scratch[start..end] == b".." {
+                        scratch[..start - 1].iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1)
+                    } else { start };
+                    let rest = (end + 1).min(len);
+                    scratch.copy_within(rest..len, parent);
+                    len -= rest - parent;
+                    start = parent;
+                    continue;
+                }
+                _ => {}
+            }
+            let Some(entry) = self.lookup(&scratch[..end]) else {
+                if end == len || !self.has_descendant(&scratch[..=end]) { return None; }
+                start = end + 1;
+                continue;
+            };
+            match entry.kind {
+                ImageKind::Regular { .. } if end == len => return Some(entry),
+                ImageKind::Directory => start = end + 1,
+                ImageKind::Symlink if links < 40 => {
+                    links += 1;
+                    let target = if let Some(absolute) = entry.link.strip_prefix(b"/") {
+                        start = 0;
+                        absolute
+                    } else { entry.link };
+                    let next = start.checked_add(target.len())?;
+                    let new_len = next.checked_add(len - end)?;
+                    if new_len > scratch.len() { return None; }
+                    scratch.copy_within(end..len, next);
+                    scratch[start..next].copy_from_slice(target);
+                    len = new_len;
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 }

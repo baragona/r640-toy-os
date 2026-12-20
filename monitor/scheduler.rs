@@ -989,11 +989,7 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
         if argument != guest_memory::launch_packet_limits::EXEC {
             return None;
         }
-        RAM[i]
-            .image_files()
-            .iter()
-            .find(|(name, _)| name.as_bytes() == path)?
-            .1
+        RAM[i].image_executable(path)?
     } else if i >= UPSTREAM_PROCESS && role == DomainKind::Service {
         service_image(i)?
     } else if role.image_budget().is_some() {
@@ -1012,17 +1008,9 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
         };
         FORK_VMS[fork_vm].executable.store(inherited, Ordering::Relaxed);
         if let Some(path) = guest_memory::workload::EXECUTABLES.get(inherited) {
-            RAM[i]
-                .image_files()
-                .iter()
-                .find(|(name, _)| name == path)?
-                .1
+            RAM[i].image_executable(path.as_bytes())?
         } else if kind == 2 {
-            RAM[i]
-                .image_files()
-                .iter()
-                .find(|(name, _)| *name == guest_memory::workload::EXEC_PROGRAM_PATH)?
-                .1
+            RAM[i].image_executable(guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes())?
         } else {
             IMAGES[LINUX_ID]
         }
@@ -1040,20 +1028,12 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
             .get(inherited)
             .map(|s| s.as_bytes())
             .unwrap_or(initial);
-        RAM[i]
-            .image_files()
-            .iter()
-            .find(|(name, _)| name.as_bytes() == path)?
-            .1
+        RAM[i].image_executable(path)?
     } else if kind == 1 {
         IMAGES[i.min(LINUX_ID)]
     } else {
         let path = guest_memory::workload::FORK_PROGRAMS.iter().find(|(_, tag)| *tag == kind)?.0;
-        RAM[i]
-            .image_files()
-            .iter()
-            .find(|(name, _)| *name == path)?
-            .1
+        RAM[i].image_executable(path.as_bytes())?
     };
     if let Some(fork_vm) = role.fork_vm_index() {
         FORK_VMS[fork_vm].image.store(kind, Ordering::Relaxed);

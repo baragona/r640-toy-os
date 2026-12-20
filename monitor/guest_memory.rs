@@ -480,20 +480,44 @@ pub(crate) struct BootFilesystem {
     pub name: &'static str,
     pub index: &'static [(&'static str, u64)],
     pub bytes: usize,
-    files: super::monitor_lock::MonitorLock<ImageFiles>,
+    files: super::monitor_lock::MonitorLock<MountedImage>,
 }
 impl BootFilesystem {
     pub const fn new(name: &'static str, index: &'static [(&'static str, u64)], bytes: usize, files: ImageFiles) -> Self {
-        Self { name, index, bytes, files: super::monitor_lock::MonitorLock::new(files) }
+        Self { name, index, bytes, files: super::monitor_lock::MonitorLock::new(MountedImage::flat(files)) }
     }
     pub fn install(&self, files: ImageFiles) {
-        self.files.wait(|target| *target = files);
+        self.files.wait(|target| *target = MountedImage::flat(files));
+    }
+    pub fn install_directory(&self, directory: toy_abi::image_directory::ImageDirectoryView<'static>,
+        payload: &'static [u8], paths: &'static mut [u8], storage: &'static mut [(&'static str, &'static [u8])]) -> Option<()> {
+        let files = file_payload::bind_directory(&directory, payload, paths, storage)?;
+        self.files.wait(|target| *target = MountedImage { files, directory: Some(directory) });
+        Some(())
     }
 }
 
 pub(crate) static APPLICATION_FILESYSTEM: BootFilesystem = BootFilesystem::new(
     "toy.bin", workload::PACKAGE_META, workload::PAYLOAD_BYTES, workload::FILES,
 );
+
+#[derive(Clone, Copy)]
+struct MountedImage {
+    files: ImageFiles,
+    directory: Option<toy_abi::image_directory::ImageDirectoryView<'static>>,
+}
+impl MountedImage {
+    const fn flat(files: ImageFiles) -> Self { Self { files, directory: None } }
+
+    fn executable(self, path: &[u8]) -> Option<&'static [u8]> {
+        let Some(directory) = self.directory else {
+            return self.files.iter().find(|(name, _)| name.as_bytes() == path).map(|f| f.1);
+        };
+        let entry = directory.resolve_regular(path, &mut [0; 4096])?;
+        let index = self.files.binary_search_by(|(name, _)| name.as_bytes()[1..].cmp(entry.path)).ok()?;
+        Some(self.files[index].1)
+    }
+}
 
 enum FileSource {
     Boot(&'static BootFilesystem),
@@ -601,10 +625,14 @@ impl GuestRam {
         self.10.wait(|storage| storage.filter(|grant| grant.data.len() == mem))
     }
     pub fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.9 }
-    pub fn image_files(&self) -> ImageFiles {
+    pub fn image_files(&self) -> ImageFiles { self.mounted_image().files }
+    pub fn image_executable(&self, path: &[u8]) -> Option<&'static [u8]> {
+        self.mounted_image().executable(path)
+    }
+    fn mounted_image(&self) -> MountedImage {
         match self.8 {
             FileSource::Boot(source) => source.files.wait(|files| *files),
-            FileSource::Embedded(files) => files,
+            FileSource::Embedded(files) => MountedImage::flat(files),
         }
     }
     pub fn same_container_resources(&self, other: &Self) -> bool {
@@ -1883,4 +1911,33 @@ pub(super) fn copy_cstr(ram: &GuestRam, start: usize, out: &mut [u8]) -> Result<
         }).ok_or(14)? { return Ok(copied); }
     }
     Err(36)
+}
+
+#[test]
+fn imported_interpreter_follows_links_only_inside_the_image() {
+    use toy_abi::image_directory::{write_directory, ImageDirectoryView, ImageEntry, ImageKind};
+    static IMAGE: BootFilesystem = BootFilesystem::new("", &[], 0, &[]);
+    static RAM: GuestRam = GuestRam::with_filesystem(&IMAGE, &APPLICATION_ENDPOINTS);
+    let link = |path: &'static [u8], target: &'static [u8]| ImageEntry {
+        path, link: target, pax: &[], kind: ImageKind::Symlink, uid: 0, gid: 0,
+        inode: 1, mode: 0o755, mtime: 0,
+    };
+    let entries = [
+        link(b"cycle", b"/cycle"),
+        link(b"lib64", b"usr/lib"),
+        link(b"usr/lib/loader", b"../bin/loader"),
+    ];
+    let [cycle, dir, loader] = entries;
+    let file = ImageEntry { kind: ImageKind::Regular { offset: 0, size: 3 },
+        ..link(b"usr/bin/loader", b"") };
+    let bytes = Box::leak(Box::new([0; 512]));
+    let len = write_directory([cycle, dir, file, loader].into_iter(), bytes).unwrap();
+    let view = ImageDirectoryView::parse(&bytes[..len], 3).unwrap();
+    IMAGE.install_directory(view, b"elf", Box::leak(Box::new([0; 32])),
+        Box::leak(Box::new([("", &[][..]); 1]))).unwrap();
+    assert_eq!(RAM.image_executable(b"/lib64/loader"), Some(b"elf".as_slice()));
+    for path in [b"/cycle".as_slice(), b"/missing/../lib64/loader",
+                 b"/usr/bin/loader/..", b"lib64/loader", b"/lib64/loader/"] {
+        assert!(RAM.image_executable(path).is_none());
+    }
 }
