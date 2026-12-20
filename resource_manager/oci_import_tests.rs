@@ -162,3 +162,49 @@ with tempfile.TemporaryDirectory() as tmp:
     *packet.last_mut().unwrap() ^= 1;
     assert!(import_image(id, &packet).is_err());
 }
+
+#[test]
+fn layer_decode_checks_budget_checksum_and_uncompressed_identity() {
+    use crate::layer_decoder::{LayerDecoder, LayerError};
+    let original = b"abc".repeat(40000);
+    let compressed = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import gzip,sys;sys.stdout.buffer.write(gzip.compress(b'abc'*40000))",
+        ])
+        .output()
+        .unwrap();
+    assert!(compressed.status.success());
+    let mut decoder = LayerDecoder::default();
+    let mut run = |layers: &[&[u8]], limit, id: &str| {
+        let config = format!(
+            r#"{{"os":"linux","architecture":"amd64","rootfs":{{"type":"layers","diff_ids":["{id}","{id}"]}}}}"#
+        );
+        let document = manifest(config.as_bytes(), layers);
+        let packet = frame(document.as_bytes(), config.as_bytes(), layers);
+        let image = import_image(&digest(document.as_bytes()), &packet).unwrap();
+        let mut received = [Vec::new(), Vec::new()];
+        let total = decoder.unpack(&image, limit, |index, chunk| {
+            received[index].extend_from_slice(chunk);
+            Ok(())
+        })?;
+        assert_eq!(received[0], original);
+        assert_eq!(received[1], original);
+        Ok(total)
+    };
+    let layers = &[compressed.stdout.as_slice(), original.as_slice()];
+    let id = digest(&original);
+    assert_eq!(run(layers, 240000, &id), Ok(240000));
+    assert_eq!(run(layers, 239999, &id), Err(LayerError::BudgetExceeded));
+    assert_eq!(
+        run(layers, 240000, &digest(b"other")),
+        Err(LayerError::DigestMismatch)
+    );
+    let mut corrupt = compressed.stdout;
+    let crc = corrupt.len() - 8;
+    corrupt[crc] ^= 1;
+    assert_eq!(
+        run(&[&corrupt, &original], 240000, &id),
+        Err(LayerError::InvalidGzip)
+    );
+}

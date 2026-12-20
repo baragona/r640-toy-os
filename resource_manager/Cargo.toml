@@ -12,6 +12,8 @@ test = false
 bench = false
 
 [dependencies]
+miniz_oxide = { version = "0.8", default-features = false }
+crc32fast = { version = "1", default-features = false }
 sha2 = { version = "0.10.9", default-features = false, features = ["force-soft"] }
 serde = { version = "1", default-features = false, features = ["derive"] }
 serde-json-core = { version = "0.6", default-features = false }

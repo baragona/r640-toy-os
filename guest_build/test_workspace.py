@@ -88,6 +88,12 @@ class WorkspaceLayers(unittest.TestCase):
                 conflicts[old] = new
         return conflicts
 
+    def test_serde_name_exception_is_local_to_trait_impl(self):
+        _, rules, _ = self.vocabulary()
+        source = "impl<'de> Visitor<'de> for LayerVisitor { type Value = (); }"
+        self.assertEqual(self.naming_errors(source, rules), set())
+        self.assertEqual(self.naming_errors(source + """ b'"' ; type Value = ();""", rules), {"Value"})
+
     def test_planned_renames_cannot_coexist(self):
         planned = {"old_name": "NewName", "old_field": "new_field"}
         self.assertEqual(self.mixed_names({"old_name", "new_field"}, planned), {})
@@ -125,6 +131,12 @@ class WorkspaceLayers(unittest.TestCase):
     @staticmethod
     def rust_code(source):
         # External wire spellings and vendor names can appear in strings and comments.
+        # A byte literal containing a quote must not hide later declarations.
+        source = source.replace("""b'"'""", " ")
+        source = re.sub(r'\b(?:br|r)(#+)".*?"\1', " ", source, flags=re.S)
+        # Serde prescribes the associated type name on these two traits.
+        source = re.sub(r"(impl[^{};]*\b(?:Visitor|DeserializeSeed)<'de> for [^{};]+\{\s*)type Value =",
+                        r"\1", source)
         return re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', ' ', source, flags=re.S)
 
     def naming_errors(self, source, rules):

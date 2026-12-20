@@ -25,3 +25,4 @@ manifest order. Every length is a little-endian u64 counting payload bytes
 only. The receiver must bound the frame by the import budget before buffering
 it and keep the verified bytes immutable. The decoder borrows the original
 bytes. Host tests exercise this interface before guest transport is connected.
+- [layer_decoder.rs](layer_decoder.rs) expands tar or gzip layers under a shared byte budget and checks their uncompressed digests before publication.

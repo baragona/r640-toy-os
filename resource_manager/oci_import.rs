@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod layer_decoder;
 use core::fmt;
 use serde::{
     de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},
@@ -54,12 +55,16 @@ impl BlobDescriptor<'_> {
 }
 
 fn matches_digest(digest: &str, data: &[u8]) -> bool {
+    digest_equals(digest, &Sha256::digest(data).into())
+}
+
+fn digest_equals(digest: &str, bytes: &[u8; 32]) -> bool {
     let Some(hex) = digest.strip_prefix("sha256:") else {
         return false;
     };
     const DIGITS: &[u8] = b"0123456789abcdef";
     hex.len() == 64
-        && Sha256::digest(data)
+        && bytes
             .iter()
             .zip(hex.as_bytes().chunks_exact(2))
             .all(|(&byte, pair)| {
