@@ -3,7 +3,7 @@
 // Resource manager guest: at boot, sets each VM's CPU affinity, quantum and vCPU count, and installs signal and
 // control grants between VMs through monitor calls. The monitor enforces the grants; this guest only chooses them.
 use crate::shared_memory_mappings::guest_memory_layout;
-use toy_abi::guest_layout::{BASE_COMPONENTS, BaseVm, LAUNCH, ProcessGrants};
+use toy_abi::guest_layout::{BASE_COMPONENTS, BaseVm, LAUNCH, LaunchGrants};
 use toy_abi::resource_manager_calls::{self as calls, ContainerGrants, ContainerId};
 mod scheduling_policy;
 use core::arch::x86_64::__cpuid_count;
@@ -203,9 +203,9 @@ fn install_signals(counts: &CpuCounts) -> PendingStart {
     if after_listen || wait_for_peer {
         // Wake the primary client on peer listen, or the health process on primary listen.
         let (base, target) = if wait_for_peer {
-            (guest_memory_layout::SOCKET_ENDPOINTS, ProcessGrants::APPLICATION)
+            (guest_memory_layout::SOCKET_ENDPOINTS, LaunchGrants::APPLICATION)
         } else {
-            (0, ProcessGrants::EXEC_GROUP)
+            (0, LaunchGrants::EXEC_GROUP)
         };
         let service = service_schedule(base);
         let waiter = target.unique_vm(&BASE_COMPONENTS.map(BaseVm::component), |_| true)

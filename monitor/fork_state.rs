@@ -250,7 +250,7 @@ fn independent_handoffs_survive_other_owner_reclamation() {
     assert_eq!(owners[1].exec_pid.load(Ordering::Acquire), 2);
 }
 
-use super::guest_memory_layout::{ComponentKind, ProcessGrants};
+use super::guest_memory_layout::{ComponentKind, LaunchGrants};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReservedGroup {
@@ -280,12 +280,12 @@ impl<const N: usize> ReservedGroups<N> {
         let mut vm = 0;
         while vm < N {
             if let ComponentKind::Process(grant @ (
-                ProcessGrants::FORK_GROUP | ProcessGrants::EXEC_GROUP | ProcessGrants::RESERVED_EXEC
+                LaunchGrants::FORK_GROUP | LaunchGrants::EXEC_GROUP | LaunchGrants::RESERVED_EXEC
             )) = components[vm] {
                 let start = groups.helpers;
                 groups.helpers += grant.contexts - 1;
                 groups.ranges[vm] = start..groups.helpers;
-                groups.index[vm] = Some(if matches!(grant, ProcessGrants::FORK_GROUP) {
+                groups.index[vm] = Some(if matches!(grant, LaunchGrants::FORK_GROUP) {
                     groups.forks += 1;
                     ReservedGroup::Fork(groups.forks - 1)
                 } else {
@@ -300,12 +300,12 @@ impl<const N: usize> ReservedGroups<N> {
 }
 
 #[test]
-fn repeated_process_grants_get_independent_thread_groups() {
+fn repeated_launch_grants_get_independent_thread_groups() {
     use ComponentKind::{Process, Service};
     let groups = ReservedGroups::from_components(&[
-        Service, Process(ProcessGrants::EXEC_GROUP), Process(ProcessGrants::FORK_GROUP),
-        Process(ProcessGrants::APPLICATION), Process(ProcessGrants::FORK_GROUP),
-        Service, Process(ProcessGrants::EXEC_GROUP), Process(ProcessGrants::RESERVED_EXEC),
+        Service, Process(LaunchGrants::EXEC_GROUP), Process(LaunchGrants::FORK_GROUP),
+        Process(LaunchGrants::APPLICATION), Process(LaunchGrants::FORK_GROUP),
+        Service, Process(LaunchGrants::EXEC_GROUP), Process(LaunchGrants::RESERVED_EXEC),
     ]);
     assert_eq!((groups.forks, groups.execs), (2, 3));
     let mut next = 0;
@@ -314,7 +314,7 @@ fn repeated_process_grants_get_independent_thread_groups() {
         next = groups.ranges[vm].end;
     }
     assert_eq!(next, groups.helpers);
-    assert_eq!(next, 2 * (ProcessGrants::EXEC_GROUP.contexts + ProcessGrants::FORK_GROUP.contexts - 2));
+    assert_eq!(next, 2 * (LaunchGrants::EXEC_GROUP.contexts + LaunchGrants::FORK_GROUP.contexts - 2));
     use ReservedGroup::{Exec, Fork};
     assert_eq!(groups.index, [
         None, Some(Exec(0)), Some(Fork(0)), None, Some(Fork(1)),

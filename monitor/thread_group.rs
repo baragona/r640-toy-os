@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Linux threads and processes in worker VMs: thread table, futexes, clone/vfork/wait, signals, and helper-thread pools.
 #[cfg(test)]
-use crate::guest_memory_layout::ProcessGrants;
+use crate::guest_memory_layout::LaunchGrants;
 use super::{
     guest_memory::GuestRam,
     vmx::{self, GuestRegisters, UserState},

@@ -2,7 +2,7 @@
 // Host test harness: builds the monitor modules for `rustc --test` with test RAM backing and a packaged HTTP server workload.
 // Share large OCI executables across all host tests.
 use crate::guest_memory_layout::LAUNCH;
-use crate::guest_memory_layout::ProcessGrants;
+use crate::guest_memory_layout::LaunchGrants;
 use guest_memory::GuestVirtAddr;
 static TEST_PROGRAM: &[u8] = include_bytes!(env!("LINUX_HTTPD"));
 use toy_linux_abi::argv_environment_staging;
@@ -149,14 +149,14 @@ fn ssh_and_bash_have_private_ept_backing_and_no_raw_ipc_pages() {
     server
         .init(
             &SSH_RAM,
-            guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION),
+            guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION),
             crate::TEST_PROGRAM,
         )
         .unwrap();
     stream_writer
         .init(
             &BASH_RAM,
-            guest_memory_layout::ComponentKind::Process(ProcessGrants::stream_writer()),
+            guest_memory_layout::ComponentKind::Process(LaunchGrants::stream_writer()),
             include_bytes!(env!("SHELL_ELF")),
         )
         .unwrap();
@@ -297,7 +297,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
     // Each row pairs an image with its grants in RpcDirection::ALL order.
     let cases: [(ComponentKind, &[u8], [u64; 8]); 5] = [
         (
-            ComponentKind::Process(ProcessGrants::RESPONSE),
+            ComponentKind::Process(LaunchGrants::RESPONSE),
             include_bytes!(concat!(env!("GUEST_DIR"), "/app.elf")),
             [0, 0, 1, 3, 0, 0, 0, 0],
         ),
@@ -312,12 +312,12 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             [3, 1, 0, 0, 0, 0, 0, 0],
         ),
         (
-            ComponentKind::Process(ProcessGrants::AUXILIARY_RESPONSE),
+            ComponentKind::Process(LaunchGrants::AUXILIARY_RESPONSE),
             include_bytes!(concat!(env!("GUEST_DIR"), "/responder.elf")),
             [0, 0, 0, 0, 1, 3, 0, 0],
         ),
         (
-            ComponentKind::Process(ProcessGrants::APPLICATION),
+            ComponentKind::Process(LaunchGrants::APPLICATION),
             crate::TEST_PROGRAM,
             [0, 0, 0, 0, 0, 0, 0, 0],
         ),
@@ -448,7 +448,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         for addr in (0..guest_memory::LINUX_END).step_by(PAGE) {
             assert_ne!(ept.permissions(addr) & 6, 6, "writable executable page");
         }
-        if role == guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION) {
+        if role == guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION) {
             if guest_memory::HAS_JIT_RESERVATION {
                 let ram = &RAM[i];
                 let addr = jit_reservation::BASE;
@@ -854,7 +854,7 @@ fn physical_bank_assignment_has_one_owner() {
     assert!(SECOND.assign_page_pool(0).is_none());
     assert!(SECOND.high().is_none());
     let mut ept = ExtendedPageTable::new();
-    ept.init(&FIRST, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
+    ept.init(&FIRST, guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     // A static ELF can end in read-only code or have no high data segment.
     // Write to an explicitly allocated page in the bank being reclaimed.
     let address = FIRST.map_anonymous(PAGE, 3).unwrap();
@@ -879,7 +879,7 @@ fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
     assert!(guest_memory::HeapBudget::pages(u32::MAX).is_none());
     RAM.set_heap_budget(guest_memory::HeapBudget::pages(3).unwrap());
     let mut ept = ExtendedPageTable::new();
-    ept.init(&RAM, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
+    ept.init(&RAM, guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let start = RAM.program_break(0);
     let end = start + 3 * guest_memory::PAGE;
     for addr in (start..end).step_by(guest_memory::PAGE) {
@@ -915,7 +915,7 @@ fn workload_heap_grant_bounds_both_linux_allocations_and_ept_backing() {
     assert!(bytes[..len].iter().all(|&b| b == 0));
     assert_eq!(ept.permissions(end - guest_memory::PAGE), 3);
     assert_eq!(ept.permissions(end), 0);
-    ept.check_isolation(&RAM, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION));
+    ept.check_isolation(&RAM, guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION));
 }
 
 #[test]
@@ -923,7 +923,7 @@ fn alternate_stack_registration_preserves_previous_state_on_error() {
     static HIGH: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     let mut ept = ExtendedPageTable::new();
-    ept.init(&RAM, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
+    ept.init(&RAM, guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let mut threads = thread_group::ThreadGroup::new();
     let input = STACK_TOP - 256;
     let output = input + 24;
@@ -964,7 +964,7 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     let mut ept = ExtendedPageTable::new();
     ept.init(
         &RAM,
-        guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION),
+        guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION),
         crate::TEST_PROGRAM,
     )
     .unwrap();
@@ -1280,11 +1280,11 @@ fn both_image_executables_load_their_own_interpreter() {
     static PEER: GuestRam = GuestRam::with_test_bank(&PEER_BANK, peer::FILES, &guest_memory::PEER_ENDPOINTS);
     let mut tables = [ExtendedPageTable::new(), ExtendedPageTable::new()];
     for ((ram, role, elf), table) in [
-        (&MAIN, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM),
-        (&PEER, guest_memory_layout::ComponentKind::Process(ProcessGrants::SHARED_POOL), include_bytes!(env!("PEER_PROGRAM")).as_slice()),
+        (&MAIN, guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION), crate::TEST_PROGRAM),
+        (&PEER, guest_memory_layout::ComponentKind::Process(LaunchGrants::SHARED_POOL), include_bytes!(env!("PEER_PROGRAM")).as_slice()),
     ].into_iter().zip(&mut tables) {
         table.init(ram, role, elf).expect("load ELF with its image interpreter");
-        let contexts = if role == guest_memory_layout::ComponentKind::Process(ProcessGrants::SHARED_POOL) {
+        let contexts = if role == guest_memory_layout::ComponentKind::Process(LaunchGrants::SHARED_POOL) {
             guest_memory_layout::PEER_THREAD_CAPACITY
         } else { guest_memory_layout::APPLICATION_THREADS };
         for thread_index in 0..contexts {
@@ -1329,7 +1329,7 @@ fn both_image_executables_load_their_own_interpreter() {
             let page = MAIN.map_anonymous(PAGE, 3).unwrap();
             assert!(page >= 128 << 20 && page < guest_memory::APPLICATION_END);
             assert!(MAIN.user_range(page, PAGE, true));
-            tables[0].check_isolation(&MAIN, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION));
+            tables[0].check_isolation(&MAIN, guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION));
             MAIN.change_anonymous(page, PAGE, None).unwrap();
         }
         let address = PEER.map_anonymous(allocation, 3).expect("large peer heap grant");
@@ -1340,11 +1340,11 @@ fn both_image_executables_load_their_own_interpreter() {
             let alias = code + guest_memory::LINUX_END;
             assert!(alias >= 1 << 30);
             assert_eq!((tables[1].permissions(code), tables[1].permissions(alias)), (1, 5));
-            tables[1].check_isolation(&PEER, guest_memory_layout::ComponentKind::Process(ProcessGrants::SHARED_POOL));
+            tables[1].check_isolation(&PEER, guest_memory_layout::ComponentKind::Process(LaunchGrants::SHARED_POOL));
             PEER.change_anonymous(code, PAGE, None).unwrap();
             assert_eq!(tables[1].permissions(alias), 0);
         }
-        tables[1].check_isolation(&PEER, guest_memory_layout::ComponentKind::Process(ProcessGrants::SHARED_POOL));
+        tables[1].check_isolation(&PEER, guest_memory_layout::ComponentKind::Process(LaunchGrants::SHARED_POOL));
     }
     let request = include_bytes!(env!("PEER_LAUNCH"));
     let mut launch = exec_arguments::ExecArguments::new();
@@ -1378,13 +1378,13 @@ fn both_image_executables_load_their_own_interpreter() {
         assert!(PEER.write(address, b"old process"));
         let replacement = peer::FILES.iter().find(|(path, _)| *path == "/usr/bin/bash")
             .map_or(include_bytes!(env!("PEER_PROGRAM")).as_slice(), |(_, image)| *image);
-        tables[1].reload_process(&PEER, guest_memory_layout::ComponentKind::Process(ProcessGrants::SHARED_POOL), replacement).unwrap();
+        tables[1].reload_process(&PEER, guest_memory_layout::ComponentKind::Process(LaunchGrants::SHARED_POOL), replacement).unwrap();
         assert!(!PEER.user_range(address, guest_memory::PAGE, true));
         // A shell which replaced its image forks from that new executable.
         static CHILD_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
         static CHILD_RAM: GuestRam = GuestRam::with_test_bank(&CHILD_BANK, peer::FILES, &guest_memory::PEER_ENDPOINTS);
         let mut child_ept = ExtendedPageTable::new();
-        child_ept.init(&CHILD_RAM, guest_memory_layout::ComponentKind::Process(ProcessGrants::SHARED_POOL), replacement).unwrap();
+        child_ept.init(&CHILD_RAM, guest_memory_layout::ComponentKind::Process(LaunchGrants::SHARED_POOL), replacement).unwrap();
         let page = PEER.map_anonymous(guest_memory::PAGE, 3).unwrap();
         assert!(PEER.write(page, b"parent"));
         assert!(PEER.copy_process_image(&MAIN).is_none());
@@ -1396,9 +1396,9 @@ fn both_image_executables_load_their_own_interpreter() {
         assert!(CHILD_RAM.write(page, b"child!"));
         assert!(PEER.read(page, &mut data));
         assert_eq!(&data, b"parent");
-        child_ept.check_isolation(&CHILD_RAM, guest_memory_layout::ComponentKind::Process(ProcessGrants::SHARED_POOL));
-        tables[1].check_isolation(&PEER, guest_memory_layout::ComponentKind::Process(ProcessGrants::SHARED_POOL));
-        tables[0].check_isolation(&MAIN, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION));
+        child_ept.check_isolation(&CHILD_RAM, guest_memory_layout::ComponentKind::Process(LaunchGrants::SHARED_POOL));
+        tables[1].check_isolation(&PEER, guest_memory_layout::ComponentKind::Process(LaunchGrants::SHARED_POOL));
+        tables[0].check_isolation(&MAIN, guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION));
     }
 }
 
@@ -1410,7 +1410,7 @@ fn dynamic_program_requires_its_interpreter_in_the_selected_image() {
     if !(0..count).any(|i| program[ph + i * 56..][..4] == 3u32.to_le_bytes()) { return; }
     static HIGH_PAGES: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static CHILD_RAM: GuestRam = GuestRam::with_linux_pages(&HIGH_PAGES);
-    let role = guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION);
+    let role = guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION);
     static EMPTY: GuestRam = {
         static EMPTY_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
         GuestRam::with_test_image(&EMPTY_BANK, &[])
@@ -1434,7 +1434,7 @@ fn same_packaged_file_index_reads_and_maps_only_the_process_image() {
         image.extend_from_slice(guest_memory::workload::FILES);
         let ram = GuestRam::with_test_image(image_pages, image.leak());
         let mut ept = ExtendedPageTable::new();
-        ept.init(&ram, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
+        ept.init(&ram, guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
         let shared = |prot| workload_package::syscall(&ram, &table, 9, [0, PAGE as u64, prot, 1, fd, 0]).unwrap();
         assert_eq!(shared(3), Err(13));
         let view = shared(1).unwrap();
@@ -1467,7 +1467,7 @@ fn configured_exec_program_loads_in_its_own_vm() {
     let (_, elf) = guest_memory::workload::FILES.iter()
         .find(|(name, _)| *name == guest_memory::workload::EXEC_PROGRAM_PATH)
         .expect("configured exec program must be packaged");
-    let role = guest_memory_layout::ComponentKind::Process(ProcessGrants::EXEC_GROUP);
+    let role = guest_memory_layout::ComponentKind::Process(LaunchGrants::EXEC_GROUP);
     let mut ept = ExtendedPageTable::new();
     ept.init(&CHILD_RAM, role, elf).expect("load configured exec program");
     ept.check_isolation(&CHILD_RAM, role);
@@ -1480,7 +1480,7 @@ fn passenger_core_has_a_guarded_trap_stack_for_each_admitted_thread() {
     static CHILD_RAM: GuestRam = GuestRam::with_linux_pages(&HIGH_PAGES);
     let mut ept = ExtendedPageTable::new();
     let elf = guest_memory::workload::FILES.iter().find(|(name, _)| *name == guest_memory::workload::EXEC_PROGRAM_PATH).unwrap().1;
-    ept.init(&CHILD_RAM, guest_memory_layout::ComponentKind::Process(ProcessGrants::FORK_GROUP), elf).unwrap();
+    ept.init(&CHILD_RAM, guest_memory_layout::ComponentKind::Process(LaunchGrants::FORK_GROUP), elf).unwrap();
     for thread_index in 0..guest_memory_layout::CORE_THREADS {
         let context = CHILD_RAM.shim_context(thread_index);
         assert_eq!(ept.permissions(context), 3);
@@ -1490,7 +1490,7 @@ fn passenger_core_has_a_guarded_trap_stack_for_each_admitted_thread() {
         assert!(CHILD_RAM.read(guest_memory::tss_address(thread_index) + 4, &mut rsp));
         assert_eq!(u64::from_le_bytes(rsp), context as u64);
     }
-    ept.check_isolation(&CHILD_RAM, guest_memory_layout::ComponentKind::Process(ProcessGrants::FORK_GROUP));
+    ept.check_isolation(&CHILD_RAM, guest_memory_layout::ComponentKind::Process(LaunchGrants::FORK_GROUP));
 }
 
 #[test]
@@ -1510,9 +1510,9 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
     static SOURCE: GuestRam = test_ram(&SOURCE_BANK);
     static CHILD_RAM: GuestRam = test_ram(&CHILD_BANK);
     #[cfg(peer_image_test)]
-    let (elf, source_role, child_role) = (include_bytes!(env!("PEER_PROGRAM")), guest_memory_layout::ComponentKind::Process(ProcessGrants::SHARED_POOL), guest_memory_layout::ComponentKind::Process(ProcessGrants::for_fork_vm(0)));
+    let (elf, source_role, child_role) = (include_bytes!(env!("PEER_PROGRAM")), guest_memory_layout::ComponentKind::Process(LaunchGrants::SHARED_POOL), guest_memory_layout::ComponentKind::Process(LaunchGrants::for_fork_vm(0)));
     #[cfg(not(peer_image_test))]
-    let (elf, source_role, child_role) = (crate::TEST_PROGRAM, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), guest_memory_layout::ComponentKind::Process(ProcessGrants::FORK_GROUP));
+    let (elf, source_role, child_role) = (crate::TEST_PROGRAM, guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION), guest_memory_layout::ComponentKind::Process(LaunchGrants::FORK_GROUP));
     let mut parent = ExtendedPageTable::new();
     let mut fork_ept = ExtendedPageTable::new();
     parent.init(&SOURCE, source_role, elf).unwrap();
@@ -1592,8 +1592,8 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     let elf = crate::TEST_PROGRAM;
     let mut parent = ExtendedPageTable::new();
     let mut fork_ept = ExtendedPageTable::new();
-    parent.init(&SOURCE, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), elf).unwrap();
-    fork_ept.init(&TARGET, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), elf).unwrap();
+    parent.init(&SOURCE, guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION), elf).unwrap();
+    fork_ept.init(&TARGET, guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION), elf).unwrap();
     let code = SOURCE.map_file(&[0xc3], 0, 0, PAGE, 5, false).unwrap();
     let data = SOURCE.map_anonymous(PAGE, 3).unwrap();
     assert!(SOURCE.write(data, b"parent"));
@@ -1632,7 +1632,7 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
         let grant = resource_manager_calls::PAGE_WINDOW;
         fork_ept.set_grant(&TARGET, 0, Some(true)).unwrap();
         TARGET.write(grant, b"keep");
-        fork_ept.reload_process(&TARGET, guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION), elf).unwrap();
+        fork_ept.reload_process(&TARGET, guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION), elf).unwrap();
         assert!(TARGET.ept_generation() > old_generation);
         assert!(!TARGET.user_range(data, 1, true));
         assert_eq!(fork_ept.permissions(code + guest_memory::LINUX_END), 0);
@@ -1678,7 +1678,7 @@ fn fixed_fork_vm_elf_uses_private_pages_across_the_shared_mapping_window() {
     }
     elf[PAGE] = 0xc3;
     let mut ept = ExtendedPageTable::new();
-    let role = guest_memory_layout::ComponentKind::Process(ProcessGrants::for_fork_vm(0));
+    let role = guest_memory_layout::ComponentKind::Process(LaunchGrants::for_fork_vm(0));
     ept.init(&RAM, role, &elf).unwrap();
     for field in 0..guest_memory_layout::MAX_THREAD_CONTEXTS {
         let header = RAM.shim_context(field);
@@ -1833,7 +1833,7 @@ fn pooled_threads_span_processes_without_growing_local_contexts() {
     };
     let grant = ImageBudget::from_layout(0, &[layout]).unwrap();
     assert_eq!(grant.threads, THREAD_CONTEXT_LIMIT);
-    let process = guest_memory_layout::ComponentKind::Process(ProcessGrants::from_image(grant));
+    let process = guest_memory_layout::ComponentKind::Process(LaunchGrants::from_image(grant));
     assert!(process.accepts_reply(layout.threads - 1, 0, &[]));
     assert!(!process.accepts_reply(layout.threads, 0, &[]));
 }
@@ -1883,7 +1883,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     SERVICE.publish_file_data().unwrap();
     assert!(SERVICE.publish_file_data().is_none());
     let mut ept = ExtendedPageTable::new();
-    ept.init(&CLIENT, ComponentKind::Process(ProcessGrants::SHARED_POOL), include_bytes!(env!("PEER_PROGRAM"))).unwrap();
+    ept.init(&CLIENT, ComponentKind::Process(LaunchGrants::SHARED_POOL), include_bytes!(env!("PEER_PROGRAM"))).unwrap();
     assert_eq!(FOREIGN.map_tmpfs(0, PAGE, 3), Err(19));
     let endpoint = RPC_ENDPOINTS.socket_endpoint(0).unwrap();
     let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: endpoint.peer, peer: endpoint.own };
@@ -1954,7 +1954,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     assert!(CLIENT.read(alias + PAGE - 1, &mut data));
     assert_eq!(&data, b"ab");
     assert_eq!(CLIENT.change_anonymous(addr, PAGE, Some(5)), Err(22));
-    ept.check_isolation(&CLIENT, ComponentKind::Process(ProcessGrants::SHARED_POOL));
+    ept.check_isolation(&CLIENT, ComponentKind::Process(LaunchGrants::SHARED_POOL));
     CLIENT.change_anonymous(addr, 2 * PAGE, None).unwrap();
     assert_eq!(refs.load(Acquire), 1);
     CLIENT.release_shared();
@@ -1968,7 +1968,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
         static CHILD_HIGH: LinuxPages = LinuxPages::new();
         static CHILD_RAM: GuestRam = GuestRam::with_test_bank(&CHILD_HIGH, peer::FILES, &RPC_ENDPOINTS);
         let mut fork_ept = ExtendedPageTable::new();
-        fork_ept.init(&CHILD_RAM, ComponentKind::Process(ProcessGrants::for_fork_vm(0)), include_bytes!(env!("PEER_PROGRAM"))).unwrap();
+        fork_ept.init(&CHILD_RAM, ComponentKind::Process(LaunchGrants::for_fork_vm(0)), include_bytes!(env!("PEER_PROGRAM"))).unwrap();
         CLIENT.copy_process_image(&CHILD_RAM).unwrap();
         assert_eq!(refs.load(Acquire), 2);
         assert_eq!(CHILD_RAM.change_anonymous(ro, PAGE, Some(3)), Err(13));
@@ -1980,7 +1980,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     assert_eq!(ept.permissions(ro), 0);
     CLIENT.change_anonymous(ro, PAGE, Some(1)).unwrap();
     assert_eq!(ept.permissions(ro), 1);
-    ept.check_isolation(&CLIENT, ComponentKind::Process(ProcessGrants::SHARED_POOL));
+    ept.check_isolation(&CLIENT, ComponentKind::Process(LaunchGrants::SHARED_POOL));
     CLIENT.release_shared();
     assert_eq!(refs.load(Acquire), 0);
     // Keep a small mapping live so the file crosses a leaf-table boundary.
@@ -1998,7 +1998,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
         CLIENT.change_anonymous(first, STACK_TOP, None).unwrap();
         assert_eq!(ept.permissions(first + offset + 1), 0);
         assert_eq!(ept.permissions(second + offset + 1), 1);
-        ept.check_isolation(&CLIENT, ComponentKind::Process(ProcessGrants::SHARED_POOL));
+        ept.check_isolation(&CLIENT, ComponentKind::Process(LaunchGrants::SHARED_POOL));
         CLIENT.release_shared();
         assert_eq!(refs.load(Acquire), 0);
     }
@@ -2009,7 +2009,7 @@ fn contiguous_file_views_publish_one_generation_per_transition() {
     if guest_memory::workload::FILES.is_empty() { return; }
     static HEAP_PAGES: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HEAP_PAGES);
-    let role = guest_memory_layout::ComponentKind::Process(ProcessGrants::APPLICATION);
+    let role = guest_memory_layout::ComponentKind::Process(LaunchGrants::APPLICATION);
     let mut ept = ExtendedPageTable::new();
     ept.init(&RAM, role, crate::TEST_PROGRAM).unwrap();
     let initial = RAM.ept_generation().value();

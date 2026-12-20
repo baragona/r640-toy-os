@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // Host fuzz test: feeds generated Linux syscalls through the forwarding path and checks private memory and IPC bounds hold.
-use crate::guest_memory_layout::ProcessGrants;
+use crate::guest_memory_layout::LaunchGrants;
 use super::{
     guest_memory_layout::{RpcDirection, RpcEndpoint, ReceiveResult, ComponentKind},
     forwarded_linux_syscalls::SyscallState,
@@ -38,7 +38,7 @@ fn generated_linux_syscalls_preserve_private_memory_and_bound_ipc() {
     static HIGH: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     let mut ept = ExtendedPageTable::new();
-    ept.init(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION), crate::TEST_PROGRAM)
+    ept.init(&RAM, ComponentKind::Process(LaunchGrants::APPLICATION), crate::TEST_PROGRAM)
         .unwrap();
     let mut protected = [0; 32];
     assert!(RAM.read(guest_memory::GDT, &mut protected));
@@ -143,7 +143,7 @@ fn generated_linux_syscalls_preserve_private_memory_and_bound_ipc() {
                 }
                 ReceiveResult::Invalid => panic!("invalid outgoing IPC: {context:?}"),
             }
-            ept.check_isolation(&RAM, ComponentKind::Process(ProcessGrants::APPLICATION));
+            ept.check_isolation(&RAM, ComponentKind::Process(LaunchGrants::APPLICATION));
             let mut after = [0; 32];
             assert!(RAM.read(guest_memory::GDT, &mut after));
             assert_eq!(after, protected, "{context:?}");

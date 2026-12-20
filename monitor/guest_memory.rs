@@ -5,7 +5,7 @@
 // Each guest owns its RAM. StreamEndpoints and explicitly inherited shared mappings may alias.
 use crate::guest_memory_layout::LAUNCH;
 #[cfg(test)]
-use crate::guest_memory_layout::ProcessGrants;
+use crate::guest_memory_layout::LaunchGrants;
 use super::{guest_memory_layout::ComponentKind, jit_reservation};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
@@ -1674,7 +1674,7 @@ mod private_ethernet_tests {
         for dir in [RpcDirection::AuxiliaryRequest, RpcDirection::AuxiliaryResponse] {
             let granted = CLIENT.guest_page(ComponentKind::Service, dir, 0).unwrap();
             assert!(CLIENT.guest_page(ComponentKind::Service, dir, 1).is_none());
-            assert!(!core::ptr::eq(granted, CLIENT.guest_page(ComponentKind::Process(ProcessGrants::AUXILIARY_RESPONSE), dir, 0).unwrap()));
+            assert!(!core::ptr::eq(granted, CLIENT.guest_page(ComponentKind::Process(LaunchGrants::AUXILIARY_RESPONSE), dir, 0).unwrap()));
             assert!(!core::ptr::eq(granted, A.guest_page(ComponentKind::Service, dir, 0).unwrap()));
         }
         a.set_listening(true);
@@ -1713,7 +1713,7 @@ mod private_ethernet_tests {
                 assert!(!pages.contains(&core::ptr::from_ref(page)));
                 pages.push(core::ptr::from_ref(page));
                 assert!(APPLICATION_ENDPOINTS.guest_page(ComponentKind::Service, local, 1).is_none());
-                assert!(!core::ptr::eq(page, APPLICATION_ENDPOINTS.guest_page(ComponentKind::Process(ProcessGrants::APPLICATION), local, 0).unwrap()));
+                assert!(!core::ptr::eq(page, APPLICATION_ENDPOINTS.guest_page(ComponentKind::Process(LaunchGrants::APPLICATION), local, 0).unwrap()));
             }
         }
     }
@@ -1812,7 +1812,7 @@ fn storage_grant_requires_exact_service_segment_and_unique_owner() {
     assert!(OWNER.storage_segment(ComponentKind::Service, HIGH_BASE, len, 0, 6).is_some());
     assert!(OTHER.storage_segment(ComponentKind::Service, HIGH_BASE, len, 0, 6).is_none());
     for (component, address, bytes, file, flags) in [
-        (ComponentKind::Process(ProcessGrants::APPLICATION), HIGH_BASE, len, 0, 6), (ComponentKind::Service, HIGH_BASE+PAGE, len, 0, 6),
+        (ComponentKind::Process(LaunchGrants::APPLICATION), HIGH_BASE, len, 0, 6), (ComponentKind::Service, HIGH_BASE+PAGE, len, 0, 6),
         (ComponentKind::Service, HIGH_BASE, len-PAGE, 0, 6), (ComponentKind::Service, HIGH_BASE, len, 1, 6),
         (ComponentKind::Service, HIGH_BASE, len, 0, 7),
     ] {
@@ -1878,8 +1878,8 @@ fn linux_clients_have_no_shared_socket_page_in_their_ept() {
     }
     let layouts = crate::guest_memory_layout::process_layout::<1>(0, &[(1, 0)]);
     let grant = crate::guest_memory_layout::ImageBudget::from_layout(0, &layouts).unwrap();
-    for component in [ComponentKind::ResourceManager, ComponentKind::Process(ProcessGrants::RESPONSE), ComponentKind::Process(ProcessGrants::AUXILIARY_RESPONSE), ComponentKind::NicDriver, ComponentKind::Process(ProcessGrants::APPLICATION), ComponentKind::Process(ProcessGrants::SHARED_POOL), ComponentKind::Process(ProcessGrants::from_image(grant)), ComponentKind::Process(ProcessGrants::for_fork_vm(0)), ComponentKind::Process(ProcessGrants::FORK_GROUP),
-        ComponentKind::Process(ProcessGrants::EXEC_GROUP), ComponentKind::Process(ProcessGrants::single(crate::guest_memory_layout::AUXILIARY_ENDPOINT)), ComponentKind::Process(ProcessGrants::RESERVED_EXEC), ComponentKind::Process(ProcessGrants::stream_writer())] {
+    for component in [ComponentKind::ResourceManager, ComponentKind::Process(LaunchGrants::RESPONSE), ComponentKind::Process(LaunchGrants::AUXILIARY_RESPONSE), ComponentKind::NicDriver, ComponentKind::Process(LaunchGrants::APPLICATION), ComponentKind::Process(LaunchGrants::SHARED_POOL), ComponentKind::Process(LaunchGrants::from_image(grant)), ComponentKind::Process(LaunchGrants::for_fork_vm(0)), ComponentKind::Process(LaunchGrants::FORK_GROUP),
+        ComponentKind::Process(LaunchGrants::EXEC_GROUP), ComponentKind::Process(LaunchGrants::single(crate::guest_memory_layout::AUXILIARY_ENDPOINT)), ComponentKind::Process(LaunchGrants::RESERVED_EXEC), ComponentKind::Process(LaunchGrants::stream_writer())] {
         for direction in [RpcDirection::SocketCall, RpcDirection::SocketReturn] {
             for page_index in 0..direction.pages() {
                 assert!(HostFrame::rpc_page(&CLIENT, component, direction, page_index).is_none());

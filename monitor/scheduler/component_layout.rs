@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Resolve launch grants to VM identities and their boot images before scheduling.
-use crate::guest_memory_layout::{self, BASE_COMPONENTS, ComponentKind, ProcessGrants, LAUNCH};
+use crate::guest_memory_layout::{self, BASE_COMPONENTS, ComponentKind, LaunchGrants, LAUNCH};
 
 pub(super) const ORIGINAL_VMS: usize = BASE_COMPONENTS.len();
 pub(super) const UPSTREAM_PROCESS: usize = ORIGINAL_VMS + guest_memory_layout::FORK_VM_COUNT;
@@ -8,16 +8,16 @@ pub(super) const COMPANION_PROCESS: usize = UPSTREAM_PROCESS + 2;
 pub(super) const EXTRA_VMS: usize = 2 * guest_memory_layout::ADDITIONAL_PROCESSES;
 pub(super) const VM_COUNT: usize = UPSTREAM_PROCESS + EXTRA_VMS;
 pub(super) const COMPONENTS: [ComponentKind; VM_COUNT] = {
-    let mut components = [ComponentKind::Process(ProcessGrants::APPLICATION); VM_COUNT];
+    let mut components = [ComponentKind::Process(LaunchGrants::APPLICATION); VM_COUNT];
     let mut i = 0;
     while i < VM_COUNT {
         components[i] = match i {
-            _ if i >= UPSTREAM_PROCESS && (i - UPSTREAM_PROCESS) % 2 == 0 => ComponentKind::Process(ProcessGrants::from_image(
+            _ if i >= UPSTREAM_PROCESS && (i - UPSTREAM_PROCESS) % 2 == 0 => ComponentKind::Process(LaunchGrants::from_image(
                 guest_memory_layout::ImageBudget::from_layout(process_index(i), &guest_memory_layout::PROCESS_LAYOUTS).unwrap(),
             )),
             _ if i >= UPSTREAM_PROCESS => ComponentKind::Service,
             _ if i < ORIGINAL_VMS => BASE_COMPONENTS[i].component(),
-            _ => ComponentKind::Process(ProcessGrants::for_fork_vm(i - ORIGINAL_VMS)),
+            _ => ComponentKind::Process(LaunchGrants::for_fork_vm(i - ORIGINAL_VMS)),
         };
         i += 1;
     }

@@ -2,7 +2,7 @@
 //! Fork and exec handoffs between reserved process groups.
 use super::{
     BELLS, COMPONENTS, ComponentKind, handoff,
-    ForkState, LAUNCH, MonitorLock, Ordering, ProcessGrants,
+    ForkState, LAUNCH, MonitorLock, Ordering, LaunchGrants,
     QUEUE_BASES, RAM, VM_SCHEDULES, VmId, exec_arguments, guest_memory, guest_memory_layout,
     initialize_image, reserved_process, same_container, start_application_processors, thread_group,
     vm_index, vmx,
@@ -15,9 +15,9 @@ pub(super) fn fork_child(
 ) -> Option<u64> {
     let role = COMPONENTS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
-    let from_exec_group = role == ComponentKind::Process(ProcessGrants::EXEC_GROUP);
+    let from_exec_group = role == ComponentKind::Process(LaunchGrants::EXEC_GROUP);
     let owner = handoff(vm_index(id)).lease.state();
-    let Some(VmId(fork)) = reserved_process(vm_index(id), ProcessGrants::FORK_GROUP) else {
+    let Some(VmId(fork)) = reserved_process(vm_index(id), LaunchGrants::FORK_GROUP) else {
         return Some((-11i64) as u64);
     };
     let ret = if !same_container(vm_index(id), fork)
@@ -75,12 +75,12 @@ pub(super) fn handle_vfork_exec(
     // manager owns that slot in health-gated deployments.
     let is_application_exec = LAUNCH.container
         && !guest_memory_layout::EXEC_AFTER_LISTEN
-        && role == ComponentKind::Process(ProcessGrants::APPLICATION)
+        && role == ComponentKind::Process(LaunchGrants::APPLICATION)
         && thread_index == 0;
-    if is_application_exec || LAUNCH.auxiliary.has_fork_group() && matches!(role, ComponentKind::Process(ProcessGrants::FORK_GROUP) | ComponentKind::Process(ProcessGrants::APPLICATION)) {
+    if is_application_exec || LAUNCH.auxiliary.has_fork_group() && matches!(role, ComponentKind::Process(LaunchGrants::FORK_GROUP) | ComponentKind::Process(LaunchGrants::APPLICATION)) {
         if nr == 59
             && guest_memory_layout::EXEC_CHILD
-            && role == ComponentKind::Process(ProcessGrants::FORK_GROUP)
+            && role == ComponentKind::Process(LaunchGrants::FORK_GROUP)
             && !group.vfork_active()
         {
             if handoff(vm_index(id)).group.has_exec_parent() {
@@ -169,7 +169,7 @@ fn exec_fork_child(
     started: bool,
     arg: u64,
 ) -> Option<bool> {
-    let Some(VmId(exec_vm)) = reserved_process(vm_index(id), ProcessGrants::EXEC_GROUP) else {
+    let Some(VmId(exec_vm)) = reserved_process(vm_index(id), LaunchGrants::EXEC_GROUP) else {
         cpu.regs.gpr[0] = (-11i64) as u64;
         return Some(true);
     };
@@ -218,7 +218,7 @@ fn exec_vfork_child(
     arg: u64,
     is_application_exec: bool,
 ) -> Option<bool> {
-    let Some(VmId(exec_vm)) = reserved_process(vm_index(id), ProcessGrants::EXEC_GROUP) else {
+    let Some(VmId(exec_vm)) = reserved_process(vm_index(id), LaunchGrants::EXEC_GROUP) else {
         cpu.regs.gpr[0] = (-11i64) as u64;
         return Some(true);
     };

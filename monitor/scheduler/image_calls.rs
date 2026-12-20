@@ -2,7 +2,7 @@
 //! Resolve process executable grants and install validated replacement images.
 use super::{
     AtomicU32, AtomicUsize, COMPONENTS, ComponentKind, DIAGNOSTIC, FORK_VMS,
-    MonitorLock, Ordering, ProcessGrants, RAM, VM_SCHEDULES,
+    MonitorLock, Ordering, LaunchGrants, RAM, VM_SCHEDULES,
     exec_arguments, fork_vm_report, guest_memory, guest_memory_layout, initialize_elf,
     is_application_fork_vm, process_image, publish_fork_vm_helpers, thread_group, vm_index, vmx,
 };
@@ -25,7 +25,7 @@ pub(super) fn handle_image_call(
     let arg = cpu.regs.gpr[5];
     // A vfork child borrows its parent's memory until the handoff.
     // Replacing that address space in place would destroy the parent.
-    if component == ComponentKind::Process(ProcessGrants::APPLICATION) && group.vfork_active() {
+    if component == ComponentKind::Process(LaunchGrants::APPLICATION) && group.vfork_active() {
         return Some(false);
     }
     let image = resolve_image(component);
@@ -56,9 +56,9 @@ pub(super) fn handle_image_call(
 
 fn resolve_image(component: ComponentKind) -> Option<&'static super::ProcessImage> {
     match component {
-        ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) =>
+        ComponentKind::Process(LaunchGrants { image: Some(grant), .. }) =>
             Some(process_image(grant.layout_index)),
-        ComponentKind::Process(ProcessGrants { fork_vm: Some(index), .. }) if !is_application_fork_vm(index) =>
+        ComponentKind::Process(LaunchGrants { fork_vm: Some(index), .. }) if !is_application_fork_vm(index) =>
             Some(process_image(guest_memory_layout::fork_vm_bank(index))),
         _ => None,
     }
@@ -72,7 +72,7 @@ fn exec_target(
     file_table: usize,
 ) -> Option<ExecTarget> {
     match COMPONENTS[vm] {
-        ComponentKind::Process(ProcessGrants::APPLICATION)
+        ComponentKind::Process(LaunchGrants::APPLICATION)
             if guest_memory_layout::LAUNCH.container
                 && !guest_memory_layout::LAUNCH.auxiliary.has_fork_group()
                 && file_table == 0 =>
@@ -80,7 +80,7 @@ fn exec_target(
             Some((&VM_SCHEDULES[vm].executable, &VM_SCHEDULES[vm].exec_generation, 0))
         }
         // A manager-launched health check retains its fixed command.
-        ComponentKind::Process(ProcessGrants::EXEC_GROUP)
+        ComponentKind::Process(LaunchGrants::EXEC_GROUP)
             if guest_memory_layout::LAUNCH.container
                 && !guest_memory_layout::LAUNCH.auxiliary.has_fork_group()
                 && guest_memory_layout::EXEC_THREADS == 1
@@ -93,11 +93,11 @@ fn exec_target(
                 guest_memory_layout::exec_thread_endpoint_index(0),
             ))
         }
-        ComponentKind::Process(ProcessGrants { image: Some(grant), .. }) if grant.can_exec => {
+        ComponentKind::Process(LaunchGrants { image: Some(grant), .. }) if grant.can_exec => {
             let image = image?;
             Some((&image.executable, &image.exec_pid, 0))
         }
-        ComponentKind::Process(ProcessGrants { fork_vm: Some(fork_vm), .. }) if guest_memory_layout::LAUNCH.has_fork_pool() => Some((
+        ComponentKind::Process(LaunchGrants { fork_vm: Some(fork_vm), .. }) if guest_memory_layout::LAUNCH.has_fork_pool() => Some((
             &FORK_VMS[fork_vm].executable,
             &FORK_VMS[fork_vm].exec_pid,
             guest_memory_layout::fork_vm_endpoint_index(guest_memory_layout::local_fork_vm(fork_vm)),
@@ -115,11 +115,11 @@ fn executable_paths(
             image.programs,
             image.initial_path(),
         ),
-        None if component == ComponentKind::Process(ProcessGrants::EXEC_GROUP) => (
+        None if component == ComponentKind::Process(LaunchGrants::EXEC_GROUP) => (
             guest_memory::workload::EXECUTABLES,
             guest_memory::workload::EXEC_PROGRAM_PATH.as_bytes(),
         ),
-        None if component == ComponentKind::Process(ProcessGrants::APPLICATION)
+        None if component == ComponentKind::Process(LaunchGrants::APPLICATION)
             || component.fork_vm_index().is_some_and(is_application_fork_vm) => (
             guest_memory::workload::EXECUTABLES,
             guest_memory::workload::EXECUTABLE_PATH,

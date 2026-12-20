@@ -296,7 +296,7 @@ impl ResourceManagerState {
     fn exec_container(&mut self, op: u32, value: u32) -> Option<u32> {
         let owner = ContainerId::from_leaf(op)
             .and_then(|id| self.containers.managed_exec_owner(id))?;
-        let VmId(exec) = super::reserved_process(owner.0, super::ProcessGrants::EXEC_GROUP)?;
+        let VmId(exec) = super::reserved_process(owner.0, super::LaunchGrants::EXEC_GROUP)?;
         if !self.exec_receipts[owner.0].available()
             || !guest_memory_layout::EXEC_CHILD
             || !self.created[QUEUE_BASES[exec]]
