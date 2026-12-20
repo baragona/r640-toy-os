@@ -1,6 +1,6 @@
 # Runtime deployment acceptance test
 
-This is the completion criterion for **Boot once**. The private QEMU base can launch one container at a time with its own image filesystem.
+This is the completion criterion for **Boot once**. The private QEMU base can launch concurrent containers with independent image filesystems.
 Other deployments still bundle workload data.
 
 1. Build a single base image without an application, application filesystem,
@@ -163,7 +163,7 @@ check that there are no `toy created` records. Put the selected amd64
 manifest digest from the layout in `request.json` in place of the placeholder.
 
 ```json
-{"source":{"run":"sha256:<manifest hex>"},"budget":{"memory_pages":32768,"writable_pages":32,"vcpus":1}}
+{"source":{"run":"sha256:<manifest hex>"},"network":{"ipv4":"10.0.2.15"},"budget":{"memory_pages":32768,"writable_pages":32,"vcpus":1}}
 ```
 
 ```sh
@@ -184,7 +184,7 @@ A 4,096-page launch was rejected and reclaimed. On the same boot the
 HTTP 200 and the expected 41-byte body. A separate run confirmed that a
 second launch was rejected while the first continued to answer.
 
-This path currently admits one application with one vCPU, a root working
+Each application currently gets one vCPU, a root working
 directory and enough memory for the configured address space. It loads the
 ELF and arguments. The monitor resolves PT_INTERP and its symlinks within
 the same staged image and copies the loader before releasing the staging
@@ -192,9 +192,8 @@ buffer. The monitor retains the checked directory and payload until private
 service retirement. The service receives the directory in a private workspace
 outside the tmpfs grant. It assigns regular file IDs in the same order used
 for monitor reads and mappings. End-to-end shared library loading still
-needs a dynamic workload. The service still uses
-its compiled storage and network settings. The requested writable page
-limit is not enforced. Concurrent launches and cloning remain open.
+needs a dynamic workload. The service still uses compiled storage capacity and gateway settings. The requested writable page
+limit is not enforced. Cloning remains open.
 
 ## Stop and reuse
 
@@ -224,8 +223,7 @@ R640 QEMU/KVM result for base SHA-256
 was 300 distinct starts, 300 successful HTTP exchanges and 300 matching
 reclamation records in one boot. All 300 duplicate stops and 299 stops
 using the previous token after replacement were rejected. This exercises
-sequential reuse of one namespace. Simultaneous deployments and isolation
-of overlapping service names still need separate evidence.
+sequential reuse of one namespace. The concurrent test below checks separate links. Overlapping service names still need separate evidence.
 
 ## Alternate runtime filesystems
 
@@ -248,3 +246,31 @@ Only the image file supplied the expected six bytes. The monitor tests
 separately check private mmap, reads after staging is cleared and reuse
 of the same file ID. The retained directory plus payload still has a 128 KiB capacity.
 Larger images need budgeted storage in the guest and monitor.
+
+## Concurrent runtime launches
+
+The private base currently provides two independent process and service
+pairs. The manager leases a free pair by its RPC endpoint range, tracks its
+token and IPv4 grant, and releases both on stop. Omit `network` for local
+I/O only. With `network.ipv4` the service uses the requested address on an
+isolated link with a derived locally administered MAC. The QEMU host can
+drive the unused end of that link. This does not publish a port on the
+host. Shared-address port grants, explicit MAC grants and connecting
+these deployments to each other remain open.
+
+On a fresh boot, give each image from the alternating test a different
+`network.ipv4` value. Both servers listen on the same port.
+
+```bash
+python3 diagnostics/qemu_concurrent.py ram serial.log 8080 \
+  --image first/request first $'first\n' --image fresh/request fresh $'fresh\n'
+```
+
+On December 20, QEMU booted base SHA-256
+`9f05b529c542739fb6dd60d2b7ce3b1ee51575d72d8133e810de73f1e2408722`.
+Both containers served distinct files on port 8080 at 10.0.2.25 and
+10.0.2.35. The manager rejected a duplicate address while the other pair
+was free. After replacement at the same address, the stale stop failed
+and the surviving server still returned its own file. Two further
+simultaneous launches omitted `network` and published no Ethernet pages.
+All five accepted launches were reclaimed on that boot.

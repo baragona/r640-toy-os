@@ -206,7 +206,7 @@ pub struct SocketService<'a> {
 enum StreamGrant { First, Second, Listener }
 
 use crate::descriptor_layout::{SEPARATE_LISTENER, INDEPENDENT_DIALS};
-use crate::ethernet_ipv4_udp::{ADDRESS, LOOPBACK, REACHABILITY};
+use crate::ethernet_ipv4_udp::{local_ipv4, LOOPBACK, REACHABILITY};
 const INBOUND: StreamGrant = if SEPARATE_LISTENER { StreamGrant::Listener } else { StreamGrant::First };
 
 pub(super) const UPSTREAM_STREAM_PORT: u16 = port(LAUNCH.upstream_port, STREAM_PEER_PORT);
@@ -253,7 +253,7 @@ impl StreamConnection {
     fn address(self, outbound: bool, peer: bool) -> Option<[u8; SOCKADDR_BYTES]> {
         let (local, remote, port) = if outbound {
             let (ip, port) = self.grant.destination()?;
-            (if ip == LOOPBACK { LOOPBACK } else { ADDRESS }, ip, port)
+            (if ip == LOOPBACK { LOOPBACK } else { local_ipv4() }, ip, port)
         } else {
             let local = REACHABILITY.listen?;
             let remote = if local == LOOPBACK { LOOPBACK } else { crate::ethernet_ipv4_udp::STREAM_PEER? };
@@ -904,7 +904,7 @@ impl<'a> SocketService<'a> {
         }
         let mut n = frame?;
         self.poll_progress = true;
-        if n < 34 || out[12..14] != [8, 0] || out[30..34] != crate::ethernet_ipv4_udp::ADDRESS { return Some(n); }
+        if n < 34 || out[12..14] != [8, 0] || out[30..34] != crate::ethernet_ipv4_udp::local_ipv4() { return Some(n); }
         // Deliver local TCP through the same receive path, without touching the NIC.
         let mac: [u8; 6] = out[..6].try_into().ok()?;
         let physical_mac = self.local_mac;

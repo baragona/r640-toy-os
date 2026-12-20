@@ -33,6 +33,7 @@ The firmware, PXE path, monitor, resource manager and shared network and file se
 - **Familiar control plane.** Manage containers through an interface compatible with most of the Docker CLI or the Docker Engine socket, whichever is simpler. Kubernetes is out of scope for now.
 - **Scale with resources.** Available capacity and explicit budgets should determine how many containers, VMs, processes, threads, connections and open files can coexist. Keep image dependencies, topology, startup order and sizing in the workload. Give no special meaning to an application name or index.
 - **Implement just enough Unix.** Add Linux ABI behavior when real programs need it. Present one identity and preserve mode metadata for compatibility. Enforce access through rights, mount boundaries and hardware grants. Leave out Unix account and group management.
+- **Stay ready for live migration.** Keep container state free of host identity so containers can later migrate live between servers. Make network identity a revocable grant. A container can publish ports on a shared address, use its own IP, or keep its own IP and MAC when moving between servers. Containers that only use peer streams need no external network. Keep per-container state in container memory, guest time behind a monitor-controlled offset, and shared-ring streams replaceable by network transport.
 
 ### Isolation and communication
 

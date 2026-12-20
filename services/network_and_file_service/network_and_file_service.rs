@@ -62,7 +62,7 @@ fn report(payload: &mut [u8]) -> bool {
 // Private pairs carry raw Ethernet frames. Backpressure on the peer's page
 // retains the frame until acknowledged, without needing a host-side queue.
 fn run_private(sockets: &mut crate::sockets::SocketService<'_>) -> ! {
-    let ip = crate::ethernet_ipv4_udp::ADDRESS;
+    let ip = crate::ethernet_ipv4_udp::local_ipv4();
     let mac = [2, 0, ip[0], ip[1], ip[2], ip[3]];
     sockets.set_interface_mac(mac);
     let mut port = SharedMappings::component_endpoint();
@@ -98,7 +98,7 @@ pub fn run() -> ! {
 fn serve(buffers: &crate::sockets::SocketBuffers) -> ! {
     let mut idle = IdlePoll::default();
     let mut sockets = crate::sockets::SocketService::new(buffers);
-    if crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
+    if crate::ethernet_ipv4_udp::has_only_local_routes() {
         let mut frame = [0; FRAME_CAPACITY];
         loop {
             sockets.poll(&mut frame);

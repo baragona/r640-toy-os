@@ -147,6 +147,7 @@ fn verify_request(frame: &[u8], scratch: &mut [u8], dispatch: impl FnOnce(Contro
                         memory_pages: request.budget.memory_pages.get(),
                         writable_pages: request.budget.writable_pages,
                         vcpus: request.budget.vcpus.get(),
+                        ipv4: request.network.map_or([0; 4], |link| link.ipv4),
                     };
                     match verified.handoff(limits, &mut records, scratch) {
                         Ok(bytes) => dispatch(ControlRequest::Run(bytes)),

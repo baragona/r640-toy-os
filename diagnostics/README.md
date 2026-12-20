@@ -26,4 +26,5 @@ options; production images reject them.
 - [test_qemu_control.py](test_qemu_control.py) checks transfer boundaries and partial uploads.
 - [qemu_control.py](qemu_control.py) sends a request through a private QEMU shared RAM file. See [runtime deployment](runtime_deployment.md).
 - [qemu_http.py](qemu_http.py) sends a TCP request over an unpaired private service Ethernet link in an isolated QEMU test.
+- [qemu_concurrent.py](qemu_concurrent.py) checks concurrent deployment, replacement and independent private HTTP links.
 - [qemu_restart.py](qemu_restart.py) checks repeated runtime launch, HTTP, teardown and stale container tokens on a single boot.

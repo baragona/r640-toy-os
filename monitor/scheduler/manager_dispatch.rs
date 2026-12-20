@@ -545,7 +545,7 @@ impl ResourceManagerState {
             return None;
         }
         self.exec_request.capture_image_launch(image.packet, image.path).ok()?;
-        RAM[vm].mount_runtime_files(image.directory, image.payload)?;
+        RAM[vm].mount_runtime_files(image.directory, image.payload, image.limits.ipv4)?;
         let loaded = super::initialize_address_space(vm, u64::from(argument), |ept, ram, kind| {
             ept.init_with_loader(ram, kind, image.executable, |path| image.resolve_executable(path))
         }).filter(|_| self.exec_request.install(&RAM[vm], 1).is_ok());
@@ -590,7 +590,7 @@ impl ResourceManagerState {
             if DOMAIN_KINDS[vm] == DomainKind::Service {
                 self.storage.assign(&RAM[vm], super::service_image(vm)?)?;
             }
-            let (size, pointer) = if vm == LINUX_ID && super::IMAGES[vm].is_empty() {
+            let (size, pointer) = if DOMAIN_KINDS[vm].uses_guest_kernel() && super::IMAGES[LINUX_ID].is_empty() {
                 let loaded = self.load_staged(vm, argument);
                 self.staged[..self.staged_len].fill(0);
                 self.staged_len = 0;
@@ -625,7 +625,7 @@ impl ResourceManagerState {
         if is_leader {
             serial_progress_log::record(b"created", vm, id as u32);
             if guest_memory_layout::LAUNCH.monitor_serial && DOMAIN_KINDS[vm] == DomainKind::Service
-                && guest_memory_layout::PRIVATE_ETHERNET && super::IMAGES[LINUX_ID].is_empty()
+                && guest_memory_layout::PRIVATE_ETHERNET && RAM[vm].rpc_endpoints().has_runtime_link()
             {
                 let [rx, tx] = RAM[vm].rpc_endpoints().ethernet_pages()?;
                 let [published, acknowledged, length, payload] = guest_memory_layout::RpcPage::FRAME_OFFSETS;

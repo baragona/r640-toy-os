@@ -5,7 +5,7 @@ use crate::shared_memory_mappings::{
     guest_memory_layout::{TOKEN_BYTES, REQUEST_LIMIT_BYTES},
     SharedMappings,
 };
-use crate::ethernet_ipv4_udp::{checksum, ADDRESS};
+use crate::ethernet_ipv4_udp::{checksum, local_ipv4};
 
 const IP: usize = 14;
 const TCP: usize = IP + 20;
@@ -100,18 +100,18 @@ impl TcpServer {
         }
     }
     pub fn local_address(ip: [u8; 4]) -> bool {
-        ip == [0; 4] || ip[0] == 127 || ip == ADDRESS
+        ip == [0; 4] || ip[0] == 127 || ip == local_ipv4()
     }
     pub fn dial(&mut self, ip: [u8; 4], port: u16, entropy: u64) {
         *self = Self::new(49152 | ((entropy >> 32) as u16 & 0x3fff));
         self.consumer = TcpConsumer::OutboundSocket;
         self.token = 1;
-        self.peer_ip = if Self::local_address(ip) { ADDRESS } else { ip };
+        self.peer_ip = if Self::local_address(ip) { local_ipv4() } else { ip };
         self.port = port;
         self.tx = entropy as u32;
-        self.phase = if self.peer_ip == ADDRESS { TcpState::Connecting } else { TcpState::Resolving };
+        self.phase = if self.peer_ip == local_ipv4() { TcpState::Connecting } else { TcpState::Resolving };
     }
-    pub fn local_dial(&self) -> bool { self.peer_ip == ADDRESS }
+    pub fn local_dial(&self) -> bool { self.peer_ip == local_ipv4() }
     fn next_hop(&self) -> [u8; 4] {
         crate::ipv4_route_config::next_hop(self.peer_ip, crate::ethernet_ipv4_udp::GATEWAY, 24)
     }
@@ -143,7 +143,7 @@ impl TcpServer {
         p[IP + 2..IP + 4].copy_from_slice(&((n - IP) as u16).to_be_bytes());
         p[IP + 8] = 64;
         p[IP + 9] = 6;
-        p[IP + 12..IP + 16].copy_from_slice(&ADDRESS);
+        p[IP + 12..IP + 16].copy_from_slice(&local_ipv4());
         p[IP + 16..TCP].copy_from_slice(&self.peer_ip);
         let sum = checksum(&p[IP..TCP]);
         p[IP + 10..IP + 12].copy_from_slice(&sum.to_be_bytes());
@@ -161,7 +161,7 @@ impl TcpServer {
         };
         t[14..16].copy_from_slice(&(window as u16).to_be_bytes());
         t[20..].copy_from_slice(body);
-        let sum = tcp_sum(&ADDRESS, &self.peer_ip, t);
+        let sum = tcp_sum(&local_ipv4(), &self.peer_ip, t);
         t[16..18].copy_from_slice(&sum.to_be_bytes());
         Some(n)
     }
@@ -185,7 +185,7 @@ impl TcpServer {
             || word(p, 12) != 0x0800
             || p[IP] != 0x45
             || p[IP + 9] != 6
-            || p[IP + 16..TCP] != ADDRESS
+            || p[IP + 16..TCP] != local_ipv4()
             || word(p, IP + 6) & 0x3fff != 0
             || checksum(&p[IP..TCP]) != 0
         {
@@ -196,7 +196,7 @@ impl TcpServer {
             return None;
         }
         let hdr = usize::from(t[12] >> 4) * 4;
-        if hdr < 20 || tcp_sum(&p[IP + 12..IP + 16], &ADDRESS, t) != 0 {
+        if hdr < 20 || tcp_sum(&p[IP + 12..IP + 16], &local_ipv4(), t) != 0 {
             return None;
         }
         let bytes = t.get(hdr..)?;
@@ -346,7 +346,7 @@ impl TcpServer {
         let (ip, port) = if peer {
             (self.peer_ip, self.port)
         } else {
-            (ADDRESS, self.local_port)
+            (local_ipv4(), self.local_port)
         };
         let mut addr = [0; 16];
         addr[..2].copy_from_slice(&2u16.to_ne_bytes());

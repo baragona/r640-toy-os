@@ -22,6 +22,23 @@ const fn ipv4(hex: &str) -> [u8; 4] {
     value.to_be_bytes()
 }
 pub(crate) const ADDRESS: [u8; 4] = ipv4(LAUNCH.toy_ipv4.expect("TOY_IPV4 required"));
+// Each service VM has private data pages. The one-time mount runs before
+// any packet or application request can be processed.
+static LOCAL_IPV4: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(u32::from_be_bytes(ADDRESS));
+
+pub(crate) fn set_local_ipv4(address: [u8; 4]) {
+    LOCAL_IPV4.store(u32::from_be_bytes(address), core::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn local_ipv4() -> [u8; 4] {
+    LOCAL_IPV4.load(core::sync::atomic::Ordering::Relaxed).to_be_bytes()
+}
+
+pub(crate) fn has_only_local_routes() -> bool {
+    STREAM_PEER.is_some() || local_ipv4() == [0; 4]
+}
+
 pub(crate) const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
 // These are independent rights. The listening endpoint can still dial
 // a different destination over another mapped stream.
@@ -37,7 +54,7 @@ impl StreamReachability {
     }
 
     pub fn permits_bind(self, addr: &[u8]) -> bool {
-        addr == [0; 4] || addr == self.listen.unwrap_or(ADDRESS)
+        addr == [0; 4] || addr == self.listen.unwrap_or(local_ipv4())
     }
 }
 
@@ -88,21 +105,21 @@ const ETH_HEADER: usize = 14;
 const TOY_PORT: u16 = 6400;
 
 fn arp(p: &mut [u8], mac: &[u8; 6]) -> Option<usize> {
-    if p.len() < 28 || p[..8] != ARP_REQUEST || p[24..28] != ADDRESS {
+    if p.len() < 28 || p[..8] != ARP_REQUEST || p[24..28] != local_ipv4() {
         return None;
     }
     // Copy the sender MAC and IP into the target fields before replacing them.
     p.copy_within(8..18, 18);
     put(p, 6, 2);
     p[8..14].copy_from_slice(mac);
-    p[14..18].copy_from_slice(&ADDRESS);
+    p[14..18].copy_from_slice(&local_ipv4());
     Some(28)
 }
 fn ip_reply(p: &mut [u8], udp: &mut bool) -> Option<usize> {
     // Require a plain 20-byte IPv4 header and a complete, unfragmented packet.
     if p.len() < 28
         || p[0] != 0x45
-        || p[16..20] != ADDRESS
+        || p[16..20] != local_ipv4()
         || word(p, 6) & 0x3fff != 0
         || checksum(&p[..20]) != 0
     {
@@ -136,7 +153,7 @@ fn ip_reply(p: &mut [u8], udp: &mut bool) -> Option<usize> {
         _ => return None,
     }
     p.copy_within(12..16, 16);
-    p[12..16].copy_from_slice(&ADDRESS);
+    p[12..16].copy_from_slice(&local_ipv4());
     p[8] = 64;
     put(p, 10, 0);
     let sum = checksum(&p[..20]);

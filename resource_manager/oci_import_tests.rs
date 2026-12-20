@@ -404,7 +404,7 @@ fn launch_sources_are_exclusive_and_budgets_are_required() {
     let id = digest(b"image");
     let request = |source: &str| {
         format!(
-            r#"{{"source":{{{source}}},"budget":{{"memory_pages":4096,"writable_pages":64,"vcpus":2}}}}"#
+            r#"{{"source":{{{source}}},"network":{{"ipv4":"10.0.2.15"}},"budget":{{"memory_pages":4096,"writable_pages":64,"vcpus":2}}}}"#
         )
     };
     for (op, source) in [
@@ -418,12 +418,17 @@ fn launch_sources_are_exclusive_and_budgets_are_required() {
     assert!(
         matches!(decode_launch(clone.as_bytes()).unwrap().source, LaunchSource::Clone(t) if t.generation.get() == 7)
     );
+    let offline = clone.replace(r#""network":{"ipv4":"10.0.2.15"},"#, "");
+    assert!(decode_launch(offline.as_bytes()).unwrap().network.is_none());
     for invalid in [
         request(r#""run":"tag""#),
         request(r#""clone":{"id":0,"generation":0}"#),
         request(&format!(
             r#""run":"{id}","clone":{{"id":0,"generation":7}}"#
         )),
+        clone.replace("10.0.2.15", "0.0.0.0"),
+        clone.replace("10.0.2.15", "127.0.0.1"),
+        clone.replace("10.0.2.15", "10.0.2.256"),
         clone.replace("4096", "0"),
         clone.replace("vcpus", "unknown"),
         clone + "{}",
@@ -504,8 +509,9 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
                 assert_eq!(image.packet, b"\x01\0/program\0");
                 assert_eq!(image.cwd, b"/");
                 assert_eq!(image.limits.memory_pages, 256);
+                    assert_eq!(image.limits.ipv4, [10, 0, 2, 15]);
                 assert!(ImageHandoff::parse(&bytes[..bytes.len()-1]).is_none());
-                for word in [0, 4, 5, 6, 7, 8] {
+                for word in [0, 4, 5, 6, 7, 8, 9] {
                     let mut damaged = bytes.to_vec();
                     damaged[word*8..word*8+8].fill(255);
                     assert!(ImageHandoff::parse(&damaged).is_none());
@@ -529,7 +535,7 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
     let layer = tar.stdout.as_slice();
     let deployment = |config: &[u8]| {
         let doc = manifest(config, &[layer]);
-        let request = format!(r#"{{"source":{{"run":"{}"}},"budget":{{"memory_pages":256,"writable_pages":0,"vcpus":1}}}}"#, digest(doc.as_bytes()));
+        let request = format!(r#"{{"source":{{"run":"{}"}},"network":{{"ipv4":"10.0.2.15"}},"budget":{{"memory_pages":256,"writable_pages":0,"vcpus":1}}}}"#, digest(doc.as_bytes()));
         let mut packet = Vec::from((request.len() as u64).to_le_bytes());
         packet.extend_from_slice(request.as_bytes());
         packet.extend(frame(doc.as_bytes(), config, &[layer]));

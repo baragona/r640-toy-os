@@ -626,8 +626,8 @@ impl GuestRam {
         self.10.wait(|storage| storage.filter(|grant| grant.data.len() == mem))
     }
     pub fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.9 }
-    pub fn mount_runtime_files(&self, directory: &[u8], payload: &[u8]) -> Option<()> {
-        self.rpc_endpoints().runtime_files.wait(|files| files.install(directory, payload))
+    pub fn mount_runtime_files(&self, directory: &[u8], payload: &[u8], ipv4: [u8; 4]) -> Option<()> {
+        self.rpc_endpoints().runtime_files.wait(|files| files.install(directory, payload, ipv4))
     }
 
     pub fn has_image_files(&self) -> bool {

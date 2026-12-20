@@ -32,6 +32,7 @@ pub enum LaunchSource<'a> {
 pub struct LaunchRequest<'a> {
     pub source: LaunchSource<'a>,
     pub budget: LaunchBudget,
+    pub network: Option<PrivateLink>,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +41,19 @@ struct RequestFields<'a> {
     #[serde(borrow)]
     source: LaunchSource<'a>,
     budget: LaunchBudget,
+    #[serde(borrow)]
+    network: Option<NetworkRequest<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkRequest<'a> {
+    ipv4: &'a str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrivateLink {
+    pub ipv4: [u8; 4],
 }
 
 fn manifest_digest(value: &str) -> Option<&str> {
@@ -61,7 +75,15 @@ pub fn decode_launch(bytes: &[u8]) -> Option<LaunchRequest<'_>> {
     if let LaunchSource::Run(id) | LaunchSource::FreezeWhenReady(id) = &fields.source {
         manifest_digest(id)?;
     }
+    let network = if let Some(grant) = fields.network {
+        let address: core::net::Ipv4Addr = grant.ipv4.parse().ok()?;
+        if address.is_unspecified() || address.is_loopback() || address.is_multicast() || address.is_broadcast() {
+            return None;
+        }
+        Some(PrivateLink { ipv4: address.octets() })
+    } else { None };
     Some(LaunchRequest {
+        network,
         source: fields.source,
         budget: fields.budget,
     })

@@ -1516,9 +1516,9 @@ fn runtime_file_read_and_mapping_survive_staging_and_retire_with_private_service
     };
     let len = write_directory([entry].into_iter(), &mut directory).unwrap();
     let mut payload = *b"-first";
-    RAM.mount_runtime_files(&directory[..len], &payload).unwrap();
+    RAM.mount_runtime_files(&directory[..len], &payload, [10, 0, 2, 15]).unwrap();
     payload.fill(0);
-    assert!(RAM.mount_runtime_files(&directory[..len], &payload).is_none());
+    assert!(RAM.mount_runtime_files(&directory[..len], &payload, [10, 0, 2, 15]).is_none());
     let mut ept = ExtendedPageTable::new();
     let kind = guest_memory_layout::DomainKind::Process(LaunchGrants::APPLICATION);
     ept.init_with_loader(&RAM, kind, crate::TEST_PROGRAM, |path| {
@@ -1540,7 +1540,7 @@ fn runtime_file_read_and_mapping_survive_staging_and_retire_with_private_service
     assert!(RAM.with_image_file(1, |_, _| ()).is_none());
     ENDPOINTS.reset_retired();
     assert!(!RAM.has_image_files());
-    RAM.mount_runtime_files(&directory[..len], b"-fresh").unwrap();
+    RAM.mount_runtime_files(&directory[..len], b"-fresh", [10, 0, 2, 16]).unwrap();
     assert_eq!(RAM.with_image_file(0, |_, data| data == b"fresh"), Some(true));
     ENDPOINTS.reset_retired();
 }

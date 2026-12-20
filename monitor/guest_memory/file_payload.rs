@@ -121,6 +121,7 @@ fn runtime_file_ids_exclude_hidden_extents_and_non_files() {
 /// File IDs follow the same visible regular-file order as the service.
 pub(super) struct RuntimeFiles {
     bytes: [u8; toy_abi::resource_manager_calls::IMPORT_BYTES],
+    ipv4: [u8; 4],
     directory_len: usize,
     used: usize,
 }
@@ -128,11 +129,12 @@ pub(super) struct RuntimeFiles {
 impl RuntimeFiles {
     pub(super) const EMPTY: Self = Self {
         bytes: [0; toy_abi::resource_manager_calls::IMPORT_BYTES],
+        ipv4: [0; 4],
         directory_len: 0,
         used: 0,
     };
 
-    pub(super) fn install(&mut self, directory: &[u8], payload: &[u8]) -> Option<()> {
+    pub(super) fn install(&mut self, directory: &[u8], payload: &[u8], ipv4: [u8; 4]) -> Option<()> {
         if self.is_mounted() { return None; }
         let view = toy_abi::image_directory::ImageDirectoryView::parse(directory, payload.len() as u64)?;
         if view.regular_files().count() > toy_abi::guest_layout::CMDLINE_BASE { return None; }
@@ -141,9 +143,12 @@ impl RuntimeFiles {
         index.copy_from_slice(directory);
         contents.copy_from_slice(payload);
         self.directory_len = directory.len();
+        self.ipv4 = ipv4;
         self.used = used;
         Some(())
     }
+
+    pub(super) fn has_link(&self) -> bool { self.is_mounted() && self.ipv4 != [0; 4] }
 
     pub(super) fn is_mounted(&self) -> bool { self.used != 0 }
 
@@ -161,6 +166,7 @@ impl RuntimeFiles {
         use core::sync::atomic::Ordering::Relaxed;
         let bytes = self.directory_len.to_le_bytes().into_iter()
             .chain((self.used - self.directory_len).to_le_bytes())
+            .chain(self.ipv4)
             .chain(self.bytes[..self.directory_len].iter().copied());
         for (target, value) in workspace.iter().zip(bytes) { target.store(value, Relaxed); }
     }
@@ -168,6 +174,7 @@ impl RuntimeFiles {
     pub(super) fn clear(&mut self) {
         self.bytes[..self.used].fill(0);
         self.used = 0;
+        self.ipv4 = [0; 4];
         self.directory_len = 0;
     }
 }

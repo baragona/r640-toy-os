@@ -130,30 +130,40 @@ pub fn run(buffer: &mut [u8]) -> ! {
     let boot = __cpuid_count(calls::REGISTER_CONTROL, core::ptr::addr_of!(CONTROL) as usize as u32);
     assert_eq!(boot.eax, 0);
     let mut manager = (boot.ebx != 0).then(ResourceManager::launch);
-    let mut running = None;
+    let mut running: [Option<(ContainerId, [u8; 4])>; BASE_VMS.len()] = [None; BASE_VMS.len()];
     let mut upload = ::resource_manager::control_port::ControlUpload::new(buffer);
     loop {
         issue(calls::WAIT + calls::WAIT_HANDLE, 0);
         CONTROL.receive(&mut upload, |request| {
             let bytes = match request {
                 ControlRequest::Stop(id) => {
-                    if running != Some(id) || !stop_runtime(id) {
+                    let Some(owner) = running.iter_mut().find(|entry| entry.is_some_and(|(live, _)| live == id)) else {
                         return ControlResult::UnknownContainer;
-                    }
-                    running = None;
+                    };
+                    if !stop_runtime(id) { return ControlResult::UnknownContainer; }
+                    *owner = None;
                     return ControlResult::Stopped;
                 }
                 ControlRequest::Run(bytes) => bytes,
             };
-            if running.is_some() { return ControlResult::Unsupported; }
+            let Some(image) = toy_abi::image_handoff::ImageHandoff::parse(bytes) else {
+                return ControlResult::InvalidImage;
+            };
+            let ipv4 = image.limits.ipv4;
+            if ipv4 != [0; 4] && running.iter().flatten().any(|&(_, active)| active == ipv4) {
+                return ControlResult::Unsupported;
+            }
+            let placement = runtime_process(&running);
+            if manager.is_none() && placement.is_none() { return ControlResult::Unsupported; }
             let Ok(address) = u32::try_from(bytes.as_ptr() as usize) else { return ControlResult::Unsupported };
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
             let result = __cpuid_count(calls::STAGE_IMAGE, address);
             core::hint::black_box(bytes);
             if result.eax != 0 { return ControlResult::Unsupported; }
             if manager.is_some() { return ControlResult::Verified; }
-            running = start_staged();
-            let Some(id) = running else { return ControlResult::Unsupported };
+            let Some((index, base)) = placement else { return ControlResult::Unsupported };
+            let Some(id) = start_staged(index as u32, base) else { return ControlResult::Unsupported };
+            running[index] = Some((id, ipv4));
             CONTROL.token.store(id.token(), core::sync::atomic::Ordering::Relaxed);
             ControlResult::Started
         });
@@ -173,13 +183,32 @@ fn stop_runtime(owner: ContainerId) -> bool {
     }
 }
 
-// The base has one application namespace with a private service. Start
-// the service only after the monitor has accepted the executable.
-fn start_staged() -> Option<ContainerId> {
-    let application = BASE_VMS.iter().position(|vm|
-        matches!(vm, BaseVm::Process(grants) if *grants == LaunchGrants::APPLICATION))? as u32;
-    let service = service_schedule(0);
-    configure_cpus();
+// Each independent service range can be leased to one live process group.
+fn runtime_process(running: &[Option<(ContainerId, [u8; 4])>]) -> Option<(usize, usize)> {
+    BASE_VMS.iter().filter_map(|vm| match vm {
+        BaseVm::Service(base) => Some(*base),
+        _ => None,
+    }).find_map(|base| {
+        BASE_VMS.iter().enumerate().find_map(|(index, vm)| {
+            let BaseVm::Process(grants) = vm else { return None };
+            let owned = match *grants {
+                LaunchGrants::APPLICATION => 0,
+                LaunchGrants::SHARED_POOL => guest_memory_layout::SOCKET_ENDPOINTS,
+                _ => return None,
+            };
+            (owned == base && running[index].is_none()).then_some((index, base))
+        })
+    })
+}
+
+fn start_staged(application: u32, base: usize) -> Option<ContainerId> {
+    let service = service_schedule(base);
+    for schedule in [application, service] {
+        let capacity = __cpuid_count(calls::CAPACITY + schedule, 0);
+        if capacity.eax == 0 || capacity.eax == u32::MAX || capacity.ebx == 0 { return None; }
+        issue(calls::SET_AFFINITY + schedule, capacity.ebx);
+        issue(calls::SET_QUANTUM + schedule, scheduling_policy::QUANTA[schedule as usize]);
+    }
     let owner = create_container(application, ContainerGrants::default());
     reserve_page_pool(application);
     let operand = calls::create_operand(application as u8, launch_packet_limits::EXEC as u16, false);
@@ -189,7 +218,7 @@ fn start_staged() -> Option<ContainerId> {
     }
     issue(owner.call_leaf(calls::ATTACH_SERVICE_VM), namespace(service));
     create_suspended(service as u8, launch_packet_limits::MAIN, false);
-    grant_reply(0, application, 0);
+    grant_reply(base as u32, application, 0);
     issue(calls::RESUME + service, 0);
     issue(calls::RESUME + application, 0);
     Some(owner)

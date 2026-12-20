@@ -49,7 +49,13 @@ pub struct RpcEndpointTable {
     timed_endpoints: timed_endpoints::TimedEndpoints<{ timed_endpoints::words(guest_memory_layout::SOCKET_ENDPOINTS) }>,
 }
 static DEPLOYMENT_ETHERNET: EthernetPair = EthernetPair::new();
-pub(crate) static PEER_ENDPOINTS: RpcEndpointTable = RpcEndpointTable::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::Second);
+// A bundled pair has an explicit link. Runtime namespaces start unpaired.
+pub(crate) static PEER_ENDPOINTS: RpcEndpointTable = if LAUNCH.container {
+    RpcEndpointTable::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::Second)
+} else {
+    static UPLINK: EthernetPair = EthernetPair::new();
+    RpcEndpointTable::with_ethernet(&UPLINK, EthernetEnd::First)
+};
 static UPSTREAM_LINK: EthernetPair = EthernetPair::new();
 pub(crate) static UPSTREAM_ENDPOINTS: RpcEndpointTable = RpcEndpointTable::with_ethernet(&UPSTREAM_LINK, EthernetEnd::Second);
 static LOOPBACK_LINK: EthernetPair = EthernetPair::new();
@@ -195,6 +201,10 @@ impl RpcEndpointTable {
                 pair.1.depart(end as u32);
             }
         }
+    }
+
+    pub(crate) fn has_runtime_link(&self) -> bool {
+        self.runtime_files.wait(|files| files.has_link())
     }
 
     pub(crate) fn ethernet_pages(&self) -> Option<[usize; 2]> {

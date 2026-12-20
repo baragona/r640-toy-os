@@ -100,7 +100,7 @@ impl SocketService<'_> {
             .contains(&Some(ip))
             {
                 return Some(CallOutcome::Complete(-111));
-            } else if crate::ethernet_ipv4_udp::STREAM_PEER.is_some() {
+            } else if crate::ethernet_ipv4_udp::has_only_local_routes() {
                 return Some(CallOutcome::Complete(-101));
             }
         }
