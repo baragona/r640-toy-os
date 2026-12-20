@@ -315,7 +315,7 @@ impl OpenFiles {
 
     pub fn new() -> Self {
         Self::for_image(ImageDirectory {
-            links: package::IMAGE_LINKS,
+            special: &[], links: package::IMAGE_LINKS,
             executables: package::EXECUTABLES,
             files: package::PACKAGE_META,
             empty_dirs: package::EMPTY_DIRECTORIES, cwd: package::WORKING_DIRECTORY,
@@ -1669,7 +1669,17 @@ impl OpenFiles {
         for (next, name, inode, kind) in fixed.chain(packaged).chain(links) {
             if !output.push(next, name, inode, kind)? { return Ok(()); }
         }
-        let private_base = link_base + self.image.links.len();
+        let special_base = link_base + self.image.links.len();
+        for (i, entry) in self.image.special.iter().enumerate().skip(output.pos.saturating_sub(special_base)) {
+            let Some(name) = directory.and_then(|parent| entry.path.strip_prefix(parent))
+                .and_then(|rest| rest.strip_prefix(b"/")) else { continue; };
+            if name.contains(&b'/') || children.iter().any(|(_, n)| *n == name)
+                || self.temporary_index(entry.path).is_some() { continue; }
+            if !output.push(special_base + i + 1, name, entry.inode, (entry.mode >> 12) as u8)? {
+                return Ok(());
+            }
+        }
+        let private_base = special_base + self.image.special.len();
         let private = self.temporary.iter().enumerate().skip(output.pos.saturating_sub(private_base))
             .filter_map(|(i, file)| {
                 let path = file.name();
@@ -1777,6 +1787,14 @@ impl OpenFiles {
             }
             if let Some((inode, target)) = self.image_link(path).filter(|_| flags == 0x100) {
                 return Self::write_stat(out, 0, inode, 0o120777, target.len() as u64);
+            }
+            if let Ok(i) = self.image.special.binary_search_by_key(&path, |entry| entry.path) {
+                if FileNode::lookup(path).is_none() && self.temporary_index(path).is_none() {
+                    let entry = self.image.special[i];
+                    let result = Self::write_stat(out, 2, entry.inode, entry.mode, 0);
+                    out[40..48].copy_from_slice(&entry.device.to_ne_bytes());
+                    return result;
+                }
             }
             let start = match self.search_visible_file(path) {
                 Ok(i) => return self.package_stat(i as u64, out),

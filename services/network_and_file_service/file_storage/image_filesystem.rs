@@ -2,8 +2,17 @@
 // Image filesystem index: a compact, sorted index of the read-only files packaged in the container image.
 #![forbid(unsafe_code)]
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SpecialEntry {
+    pub path: &'static [u8],
+    pub inode: u64,
+    pub mode: u32,
+    pub device: u64,
+}
+
 #[derive(Clone, Copy)]
 pub struct ImageDirectory {
+    pub special: &'static [SpecialEntry],
     pub links: &'static [(&'static [u8], &'static [u8])],
     pub executables: &'static [&'static str],
     pub files: &'static [(&'static str, u64)],
@@ -81,5 +90,89 @@ impl ImageDirectory {
 
     pub(crate) fn entries(self) -> impl Iterator<Item = (&'static str, usize)> {
         (0..self.file_count() + self.empty_dirs.len()).map_while(move |i| self.entry(i))
+    }
+}
+
+// One immutable directory per imported image, shared by its launches.
+// The owner supplies storage for the mapping lifetime. Only regular files
+// consume payload IDs, in path order, including separate names for hard links.
+pub struct DirectoryStorage {
+    pub special: &'static mut [SpecialEntry],
+    pub paths: &'static mut [u8],
+    pub files: &'static mut [(&'static str, u64)],
+    pub directories: &'static mut [(usize, &'static str)],
+    pub links: &'static mut [(&'static [u8], &'static [u8])],
+    pub executables: &'static mut [&'static str],
+    pub payloads: &'static mut [&'static [u8]],
+}
+
+impl DirectoryStorage {
+    pub fn mount(self, directory: &toy_abi::image_directory::ImageDirectoryView<'static>,
+                 payload: &'static [u8], cwd: &'static [u8])
+        -> Option<(ImageDirectory, &'static [&'static [u8]])>
+    {
+        use toy_abi::image_directory::ImageKind;
+        let mut paths = self.paths;
+        let mut special = 0;
+        let (mut files, mut dirs, mut links, mut programs) = (0, 0, 0, 0);
+        for entry in directory.entries().filter(|entry| !entry.path.is_empty()) {
+            let is_dir = entry.kind == ImageKind::Directory;
+            let length = entry.path.len().checked_add(if is_dir { 2 } else { 1 })?;
+            let (path, rest) = paths.split_at_mut_checked(length)?;
+            paths = rest;
+            path[0] = b'/';
+            path[1..=entry.path.len()].copy_from_slice(entry.path);
+            match entry.kind {
+                ImageKind::Directory => {
+                    path[length - 1] = b'/';
+                    *self.directories.get_mut(dirs)? = (0, core::str::from_utf8(path).ok()?);
+                    dirs += 1;
+                }
+                ImageKind::Regular { offset, size } => {
+                    let name = core::str::from_utf8(path).ok()?;
+                    let start = usize::try_from(offset).ok()?;
+                    let end = usize::try_from(offset.checked_add(size)?).ok()?;
+                    *self.payloads.get_mut(files)? = payload.get(start..end)?;
+                    *self.files.get_mut(files)? = (name, size);
+                    files += 1;
+                    if entry.mode & 0o111 != 0 {
+                        *self.executables.get_mut(programs)? = name;
+                        programs += 1;
+                    }
+                }
+                ImageKind::Symlink => {
+                    *self.links.get_mut(links)? = (path, entry.link);
+                    links += 1;
+                }
+                kind => {
+                    // Metadata cannot grant access to a physical device.
+                    let (file_type, major, minor) = match kind {
+                        ImageKind::Fifo => (0o010000, 0, 0),
+                        ImageKind::Character { major, minor } => (0o020000, major, minor),
+                        ImageKind::Block { major, minor } => (0o060000, major, minor),
+                        _ => return None,
+                    };
+                    if major > u32::MAX as u64 || minor > u32::MAX as u64 { return None; }
+                    *self.special.get_mut(special)? = SpecialEntry {
+                        path, inode: (1 << 62) | entry.inode as u64,
+                        mode: file_type | (entry.mode & 0o7777) as u32,
+                        device: (minor & 255) | ((major & 4095) << 8)
+                            | ((minor & !255) << 12) | ((major & !4095) << 32),
+                    };
+                    special += 1;
+                }
+            }
+        }
+        let files = &self.files[..files];
+        let directories = &mut self.directories[..dirs];
+        // Appending '/' changes the sort order relative to names like lib-old.
+        directories.sort_unstable_by_key(|&(_, path)| path);
+        for (i, (position, path)) in directories.iter_mut().enumerate() {
+            *position = i + files.partition_point(|&(name, _)| name < *path);
+        }
+        Some((ImageDirectory {
+            special: &self.special[..special], files, empty_dirs: directories, links: &self.links[..links],
+            executables: &self.executables[..programs], cwd,
+        }, &self.payloads[..files.len()]))
     }
 }

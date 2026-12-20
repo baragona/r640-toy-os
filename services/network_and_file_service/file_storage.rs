@@ -26,7 +26,7 @@ const _: () = assert!(DIRECTORY_BYTES >= 112);
 const FILE_PATH_BYTES: usize = if DIRECTORY_BYTES > 192 { DIRECTORY_BYTES } else { 192 };
 
 mod image_filesystem;
-pub use image_filesystem::ImageDirectory;
+pub use image_filesystem::{DirectoryStorage, ImageDirectory};
 
 pub(crate) fn in_tree(path: &[u8], root: &[u8]) -> bool {
     path.strip_prefix(root).is_some_and(|tail| tail.is_empty() || tail.starts_with(b"/"))
