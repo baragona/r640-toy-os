@@ -14,6 +14,7 @@ pub enum LayerError {
 }
 
 pub mod image_index;
+pub mod launch_request;
 pub mod layer_decoder;
 pub mod tar_entries;
 use core::fmt;

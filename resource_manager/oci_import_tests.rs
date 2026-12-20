@@ -365,3 +365,37 @@ sys.stdout.buffer.write(layer({
         LayerError::StorageFull
     );
 }
+
+#[test]
+fn launch_sources_are_exclusive_and_budgets_are_required() {
+    use crate::launch_request::{decode_launch, LaunchSource};
+    let id = digest(b"image");
+    let request = |source: &str| {
+        format!(
+            r#"{{"source":{{{source}}},"budget":{{"memory_pages":4096,"writable_pages":64,"vcpus":2}}}}"#
+        )
+    };
+    for (op, source) in [
+        ("run", LaunchSource::Run(&id)),
+        ("freeze_when_ready", LaunchSource::FreezeWhenReady(&id)),
+    ] {
+        let packet = request(&format!(r#""{op}":"{id}""#));
+        assert_eq!(decode_launch(packet.as_bytes()).unwrap().source, source);
+    }
+    let clone = request(r#""clone":{"id":0,"generation":7}"#);
+    assert!(
+        matches!(decode_launch(clone.as_bytes()).unwrap().source, LaunchSource::Clone(t) if t.generation.get() == 7)
+    );
+    for invalid in [
+        request(r#""run":"tag""#),
+        request(r#""clone":{"id":0,"generation":0}"#),
+        request(&format!(
+            r#""run":"{id}","clone":{{"id":0,"generation":7}}"#
+        )),
+        clone.replace("4096", "0"),
+        clone.replace("vcpus", "unknown"),
+        clone + "{}",
+    ] {
+        assert!(decode_launch(invalid.as_bytes()).is_none(), "{invalid}");
+    }
+}

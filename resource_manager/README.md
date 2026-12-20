@@ -28,3 +28,4 @@ bytes. Host tests exercise this interface before guest transport is connected.
 - [layer_decoder.rs](layer_decoder.rs) expands tar or gzip layers under a shared byte budget and checks their uncompressed digests before publication.
 - [tar_entries.rs](tar_entries.rs) reads original OCI tar records incrementally, preserving links, whiteouts, device metadata and extended headers.
 - [image_index.rs](image_index.rs) merges layers and indexes immutable file contents by their offsets in staged storage.
+- [launch_request.rs](launch_request.rs) decodes run and freeze requests by immutable manifest digest and clone requests by template ID and generation. All three require a fresh budget. Runtime resolution and VM launch are pending.

@@ -39,3 +39,24 @@ Run `python3 diagnostics/container_clone.py samples.jsonl --expected 101`.
 Run each workload separately. The checker verifies sample completeness,
 ordering and the latency budget. Isolation and resume checks require the
 live workload.
+
+## Request boundary
+
+The [resource manager decoder](../resource_manager/launch_request.rs) accepts
+a single JSON object. To prepare a template, send the same request as for
+an ordinary run with the source key changed from `run` to `freeze_when_ready`.
+The digest below illustrates the format.
+
+    {"source":{"freeze_when_ready":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"budget":{"memory_pages":4096,"writable_pages":64,"vcpus":1}}
+
+Only after the freeze and translation fences succeed may the manager publish
+a template reference. A clone request using an example reference looks like
+
+    {"source":{"clone":{"id":0,"generation":7}},"budget":{"memory_pages":4096,"writable_pages":64,"vcpus":1}}
+
+The decoder checks structure only. Before admitting a clone, resolve the
+reference in the caller's namespace, check the generation and frozen state,
+and pin the template until the last shared page is released. Reject stale
+references and insufficient budgets before dispatch. Charge writable storage
+separately from guest RAM. Replenish clean VM resources during teardown,
+after revocation and scrubbing. Never assign a partially scrubbed resource.
