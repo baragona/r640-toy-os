@@ -289,11 +289,10 @@ impl SocketService<'_> {
                 if INBOUND.accepts() {
                     INBOUND.set_listening(true);
                 }
+                // The grant follows the published listener. A forked process
+                // can bind it or finish listening on an inherited descriptor.
                 #[cfg(not(test))]
-                if first
-                    && process == 0
-                    && crate::shared_memory_mappings::guest_memory_layout::EXEC_AFTER_LISTEN
-                {
+                if first && crate::shared_memory_mappings::guest_memory_layout::EXEC_AFTER_LISTEN {
                     SharedMappings::signal(
                         crate::shared_memory_mappings::guest_memory_layout::LISTENER_READY_SIGNAL,
                     );
