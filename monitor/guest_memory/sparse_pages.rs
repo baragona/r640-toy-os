@@ -8,15 +8,10 @@ use super::{GuestPhysAddr, GuestVirtAddr, GuestPage, HostFrame, PAGE, GuestRam, 
 
 pub(super) use super::reservations::START;
 pub(super) const HIDDEN: u8 = 32;
-// Each independent commitment needs one run, regardless of byte size.
-// This metadata budget never increases the process's physical heap grant.
-const MAX_RUN_BYTES: usize = 128 * 1024;
-const MAX_RUNS: usize = MAX_RUN_BYTES / size_of::<PageRun>();
-// Budget one record per 32 heap pages, up to the monitor's metadata budget.
-const DEFAULT_RUNS: usize = super::LINUX_END / (32 * PAGE);
-const RUNS: usize = LAUNCH.sparse_runs.resolve(
-    if DEFAULT_RUNS < MAX_RUNS { DEFAULT_RUNS } else { MAX_RUNS }, MAX_RUNS,
-);
+// Each nonempty run owns at least one heap page. Reserve metadata for
+// one run per 32 pages by default, or up to one per page for fragmented heaps.
+const MAX_RUNS: usize = super::HeapBudget::FULL.0 / PAGE;
+const RUNS: usize = LAUNCH.sparse_runs.resolve(MAX_RUNS / 32, MAX_RUNS);
 // A 1 GiB window needs at most 512 leaf tables and two ancestors.
 // Keep the existing frame budget even when tracking more runs within it.
 const TABLES: usize = match RUNS + 2 { 0..64 => 64, 515.. => 514, n => n };
@@ -38,6 +33,9 @@ struct PageRun {
 }
 
 impl PageRun {
+    // The address-space lock covers the entire commit. Track rollback in
+    // the aligned frame itself so larger heaps never grow the monitor stack.
+    const PENDING: u32 = 2;
     const AUTO_FLIP: u32 = 1;
     const EMPTY: Self = Self { start: 0, bytes: 0, frame_and_policy: 0 };
 
@@ -52,7 +50,7 @@ impl PageRun {
         }
     }
 
-    fn frame(self) -> usize { (self.frame_and_policy & !Self::AUTO_FLIP) as usize }
+    fn frame(self) -> usize { (self.frame_and_policy & !(Self::AUTO_FLIP | Self::PENDING)) as usize }
     fn auto_flip(self) -> bool { self.frame_and_policy & Self::AUTO_FLIP != 0 }
     fn end(self) -> usize { self.start + self.bytes as usize }
     fn suffix(self, start: usize) -> Self {
@@ -64,7 +62,6 @@ impl PageRun {
 #[derive(Clone, Copy)]
 struct SparseTableRecord { shift: usize, prefix: usize, frame: usize }
 
-#[derive(Clone, Copy)]
 pub(super) struct SparsePages {
     pub ranges: AddressReservations,
     // Only these private data ranges can acquire new RW pages on user faults.
@@ -84,6 +81,22 @@ impl SparsePages {
         tables: [SparseTableRecord { shift: 0, prefix: 0, frame: 0 }; TABLES],
         runs: [PageRun::EMPTY; RUNS],
     };
+
+    pub(super) fn inherit(&mut self, source: &Self) {
+        self.ranges = source.ranges;
+        self.demand = source.demand;
+        self.code = source.code;
+        self.tables.copy_from_slice(&source.tables);
+        self.runs.copy_from_slice(&source.runs);
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.ranges = AddressReservations::EMPTY;
+        self.demand = AddressReservations::EMPTY;
+        self.code = None;
+        self.tables.fill(SparseTableRecord { shift: 0, prefix: 0, frame: 0 });
+        self.runs.fill(PageRun::EMPTY);
+    }
 
     fn table(&self, addr: usize, shift: usize) -> Option<usize> {
         self.tables.iter().find(|t| t.shift == shift && t.prefix == addr >> shift).map(|t| t.frame)
@@ -294,7 +307,6 @@ impl SparsePages {
     // Ordinary mprotect may span existing runs and untouched holes.
     // Publish permissions only after every hole has backing.
     fn commit_gaps(&mut self, ram: &GuestRam, start: usize, end: usize) -> Result<(), i32> {
-        let mut added = [false; RUNS];
         let mut cursor = start;
         while cursor < end {
             if let Some(run) = self.runs.iter().find(|r| r.contains(cursor)) {
@@ -321,10 +333,10 @@ impl SparsePages {
                 self.allocate(ram, cursor, next, false)
             });
             match allocation {
-                Ok(index) => added[index] = true,
+                Ok(index) => self.runs[index].frame_and_policy |= PageRun::PENDING,
                 Err(error) => {
-                    for (run, new) in self.runs.iter_mut().zip(added) {
-                        if !new { continue; }
+                    for run in &mut self.runs {
+                        if run.frame_and_policy & PageRun::PENDING == 0 { continue; }
                         for offset in (0..run.end() - run.start).step_by(PAGE) {
                             ram.1[(run.frame() + offset) / PAGE].store(0, Relaxed);
                         }
@@ -336,6 +348,7 @@ impl SparsePages {
             }
             cursor = next;
         }
+        for run in &mut self.runs { run.frame_and_policy &= !PageRun::PENDING; }
         Ok(())
     }
 
@@ -593,25 +606,57 @@ fn sparse_commit_spans_more_than_64_leaf_tables() {
 }
 
 #[test]
+fn failed_gap_commit_returns_only_new_frames() {
+    use super::{ExtendedPageTable, HeapBudget, LinuxPages, DomainKind};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
+    let mut ept = ExtendedPageTable::new();
+    // Three table frames and two data frames. The second gap cannot fit.
+    RAM.set_heap_budget(HeapBudget::pages(5).unwrap());
+    let domain = DomainKind::Process(LaunchGrants::APPLICATION);
+    ept.init(&RAM, domain, crate::TEST_PROGRAM).unwrap();
+    let base = RAM.reserve_address_space(START, 3 * PAGE).unwrap();
+    RAM.change_anonymous(base + PAGE, PAGE, Some(3)).unwrap();
+    assert!(RAM.write(base + PAGE, b"keep"));
+    let free = RAM.allocation_stats()[2];
+    assert_eq!(RAM.change_anonymous(base, 3 * PAGE, Some(3)), Err(ENOMEM));
+    assert_eq!(RAM.allocation_stats()[2], free);
+    assert!(!RAM.user_range(base, PAGE, false));
+    assert!(!RAM.user_range(base + 2 * PAGE, PAGE, false));
+    let mut data = [0; 4];
+    assert!(RAM.read(base + PAGE, &mut data));
+    assert_eq!(&data, b"keep");
+    RAM.change_anonymous(base, PAGE, Some(3)).unwrap();
+    ept.check_isolation(&RAM, domain);
+}
+
+#[test]
 fn sparse_commit_budget_is_reusable() {
     use super::{ExtendedPageTable, HeapBudget, LinuxPages, DomainKind};
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     let mut ept = ExtendedPageTable::new();
     let mut data = [0; 4];
-    // Fund the next commitment and every table on its path. Only the
-    // record budget should prevent it, even at the largest launch grant.
+    // At full metadata capacity the heap itself runs out first. Restrict
+    // that case to one leaf table and fund exactly its data and ancestors.
     let pages = RUNS + 1;
     let tables: usize = LEVELS.iter().map(|shift| (pages * PAGE).div_ceil(1 << shift)).sum();
-    RAM.set_heap_budget(HeapBudget::pages((pages + tables) as u32).unwrap());
+    let (runs, budget) = match HeapBudget::pages((pages + tables) as u32) {
+        Some(budget) if tables <= TABLES => (RUNS, budget),
+        _ => {
+            let data = (1usize << LEVELS[2]) / PAGE - 1;
+            (data, HeapBudget::pages((data + LEVELS.len()) as u32).unwrap())
+        }
+    };
+    RAM.set_heap_budget(budget);
     ept.init(&RAM, DomainKind::Process(LaunchGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
-    let region = RAM.reserve_address_space(START, (RUNS + 1) * PAGE).unwrap();
-    for i in 0..RUNS {
+    let region = RAM.reserve_address_space(START, (runs + 1) * PAGE).unwrap();
+    for i in 0..runs {
         RAM.change_anonymous(region + i * PAGE, PAGE, Some(3)).unwrap();
     }
-    let next = region + RUNS * PAGE;
+    let next = region + runs * PAGE;
     assert!(RAM.write(region, b"keep"));
-    assert!(RAM.allocation_stats()[2] >= PAGE);
+    if runs == RUNS { assert!(RAM.allocation_stats()[2] >= PAGE); }
     assert_eq!(RAM.change_anonymous(next, PAGE, Some(3)), Err(ENOMEM));
     assert!(!RAM.user_range(next, PAGE, false));
     assert!(RAM.read(region, &mut data));
@@ -822,11 +867,14 @@ fn sparse_partial_unmap_preserves_neighbors_and_recycles_frames() {
 #[test]
 fn sparse_metadata_covers_high_addresses_and_full_heap_offsets() {
     // A full record budget must fit even when every page is committed separately.
-    assert!(8192 * size_of::<PageRun>() <= MAX_RUN_BYTES);
+    assert_eq!(MAX_RUNS * PAGE, super::HeapBudget::FULL.0);
     let end = 1usize << 47;
     let frame = super::LINUX_END - 2 * PAGE;
     for auto_flip in [false, true] {
-        let run = PageRun::new(end - 2 * PAGE, end, frame, auto_flip);
+        let mut run = PageRun::new(end - 2 * PAGE, end, frame, auto_flip);
+        run.frame_and_policy |= PageRun::PENDING;
+        assert_eq!(run.frame(), frame);
+        assert_eq!(run.auto_flip(), auto_flip);
         let tail = run.suffix(end - PAGE);
         assert_eq!(tail.start, end - PAGE);
         assert_eq!(tail.end(), end);

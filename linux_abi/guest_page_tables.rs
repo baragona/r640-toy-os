@@ -6,6 +6,9 @@
 // Guest physical address. Each workload EPT backs this page with its own RAM.
 pub const PROCESS_ROOT: usize = PAGE;
 
+// The first PML4 entry contains the low mappings and the reserved code view.
+pub const SPARSE_START: usize = 1 << 39;
+
 pub const FIRST_USER_TABLE: usize = 0x6000;
 // The first 256 leaf tables fit below the guest kernel. A larger bank puts
 // the remaining tables above the workload heap, below the trap stacks.

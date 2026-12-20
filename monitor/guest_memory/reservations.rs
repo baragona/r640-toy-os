@@ -3,7 +3,7 @@
 //! IPC, and code views. Nothing here installs a guest PTE or an EPT grant.
 use super::PAGE;
 
-pub(super) const START: usize = 1 << 39; // First address above PML4 slot zero.
+pub(super) const START: usize = super::guest_page_tables::SPARSE_START;
 const END: usize = 1 << 47; // lower canonical half with four-level paging
 const ENOMEM: i32 = 12;
 const EINVAL: i32 = 22;

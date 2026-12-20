@@ -180,11 +180,15 @@ Explicit PROT_NONE reservations still defer allocation.
 
 ### Shared file capacity
 
-`SHARED_MEMORY_PAGES` limits the mapping window in each process.
+`SHARED_MEMORY_PAGES` sizes the mapping window in each process. The default
+fills one 2 MiB page table below the image. Larger windows use whole page
+tables from the top of the process memory budget. Leave space for the
+executable, private heap and supervisor mappings.
 `SHARED_FILE_PAGES` reserves backing in each sufficiently large tmpfs.
 The backing can be larger than one window when several processes map
 different files. Leave room in the tmpfs for ordinary files as well.
 
-The file pool and `SHARED_ANON_FRAMES` share a 16-bit frame index.
-Their sum must fit in 65,535 entries. File reference counts must also
-fit in the service's existing control pages. The build checks both limits.
+The monitor uses native-width indexes for anonymous frames and file
+aliases. `SHARED_ANON_FRAMES` defaults to one full window per page pool.
+File alias reference counts use four bytes per file page and must fit
+in the service's control pages.

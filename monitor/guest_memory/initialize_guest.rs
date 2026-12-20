@@ -70,7 +70,7 @@ impl ExtendedPageTable {
     }
 
     fn prepare_backing(&mut self, ram: &GuestRam, domain_kind: DomainKind, elf: &[u8]) -> Option<()> {
-        ram.11.wait(|ranges| *ranges = SparsePages::EMPTY);
+        ram.11.wait(SparsePages::reset);
         if let Some(backing_pages) = ram.high() {
             let mut low = false;
             let private_low_image = matches!(domain_kind, DomainKind::Process(grants) if grants.private_low_image);

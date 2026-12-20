@@ -25,6 +25,8 @@ pub(crate) use page_entries::{GuestPhysAddr, GuestVirtAddr};
 mod file_mappings;
 mod free_pages;
 mod shared_mappings;
+#[cfg(test)]
+pub(crate) use shared_mappings::FRAME_COUNT as SHARED_PAGES;
 mod reservations;
 mod sparse_pages;
 use sparse_pages::SparsePages;
@@ -945,8 +947,9 @@ impl GuestRam {
             self.copy_private_page(destination_ram, guest_page_tables::UPPER_PAGE_DIRECTORY)?;
         }
         self.inherit_signal_page(destination_ram)?;
-        let reservations = self.11.wait(|ranges| *ranges);
-        destination_ram.11.wait(|ranges| *ranges = reservations);
+        // Copy directly into the stopped destination. Never wait on a
+        // second lock while holding the source address space.
+        self.11.wait(|source| destination_ram.11.with(|dest| dest.inherit(source)))?;
         destination_ram.5.store(self.5.load(Relaxed), Relaxed);
         destination_ram.mapping_changed();
         Some(())
@@ -1529,7 +1532,7 @@ impl ExtendedPageTable {
         self.root = EptDirectory::empty();
         self.storage = None;
         let storage = ram.revoke_storage();
-        ram.11.wait(|ranges| *ranges = SparsePages::EMPTY);
+        ram.11.wait(SparsePages::reset);
         if let Some(page_pool_index) = expected {
             let claimed = BANK_CLAIMED.get(page_pool_index)?;
             ram.3.store(usize::MAX, Release);

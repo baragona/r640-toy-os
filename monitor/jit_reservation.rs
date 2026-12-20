@@ -6,7 +6,7 @@
 // the runtime releases immediately after reserving the range.
 pub(crate) const BASE: usize = 256 << 20;
 pub(crate) const BACKED: usize = 2 << 20;
-pub(crate) const MAX_RESERVATION: usize = 513 << 20;
+pub(crate) const MAX_RESERVATION: usize = toy_linux_abi::guest_page_tables::SPARSE_START - BASE;
 pub(crate) const PAGE: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

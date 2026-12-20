@@ -76,10 +76,6 @@ use process_state::PublishedValue;
 
 // File mappings use the first pages of a mounted tmpfs. Only the monitor
 // updates reference counts. Spread them over the existing control pages.
-// Allow up to 64 MiB per window. The RpcPage layout below and the monitor's
-// frame index checks still constrain which budgets can be combined.
-const MAX_SHARED_PAGES: usize = (64 << 20) / 4096;
-pub const SHARED_PAGES: usize = LAUNCH.shared_memory_pages.resolve(8, MAX_SHARED_PAGES);
 // A service can back different windows in multiple processes. Its aggregate
 // file pool is bounded by the frame index and control-page space, independently
 // of how many pages one process can map at once.
@@ -93,7 +89,7 @@ const FILE_REFS: usize = FILE_PAGES.div_ceil(SOCKET_ENDPOINTS);
 const RPC_RESERVED_BYTES: usize = 4096
     - 8 * (3 + DESCRIPTIONS_PER_PAGE)
     - 4 * (9 + DESCRIPTIONS_PER_PAGE + PACKAGE_HANDLES * TABLES_PER_PAGE)
-    - 2 * FILE_REFS
+    - size_of::<AtomicU32>() * FILE_REFS
     - MAX_FRAME - PATH_BYTES - 7;
 #[repr(C, align(4096))]
 pub struct RpcPage {
@@ -114,7 +110,7 @@ pub struct RpcPage {
     pub vfork_generation: PublishedValue<AtomicU32>, // child borrowing this process address space, including its exec phase
     pub file_table: PublishedValue<AtomicU16>,
     pub fork_parent_table: PublishedValue<AtomicU16>,
-    pub mapped_files: [AtomicU16; FILE_REFS],
+    pub mapped_files: [AtomicU32; FILE_REFS],
     payload: [AtomicU8; MAX_FRAME],
     pub canary: AtomicU8,
     pub writer_closed: AtomicU8,
@@ -177,7 +173,7 @@ impl RpcPage {
     pub const fn empty() -> Self {
         Self {
             working_directory: [const { AtomicU8::new(0) }; PATH_BYTES],
-            mapped_files: [const { AtomicU16::new(0) }; FILE_REFS],
+            mapped_files: [const { AtomicU32::new(0) }; FILE_REFS],
             published: AtomicU32::new(0),
             acknowledged: AtomicU32::new(0),
             interrupted: AtomicU64::new(0),

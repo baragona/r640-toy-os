@@ -484,6 +484,11 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 let ram = &RAM[i];
                 let addr = jit_reservation::BASE;
                 let size = 512 << 20;
+                let limit = guest_memory::guest_page_tables::SPARSE_START - addr;
+                assert_eq!(ram.reserve_code_range(limit + 1), Err(12));
+                assert_eq!(ram.reserve_code_range(limit), Ok(addr));
+                assert_eq!(ram.prepare_code(addr + limit - PAGE, PAGE, 7), Err(12));
+                assert_eq!(ram.release_code_range(addr, limit), Ok(()));
                 assert_eq!(ram.prepare_code(addr, PAGE, 7), Err(12));
                 assert_eq!(ram.reserve_code_range(size), Ok(addr));
                 assert_eq!(ram.reserve_code_range(size), Err(12));
@@ -1642,7 +1647,7 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
     let mut fork_ept = ExtendedPageTable::new();
     parent.init(&SOURCE, source_role, elf).unwrap();
     fork_ept.init(&CHILD_RAM, child_role, elf).unwrap();
-    let pages = guest_memory_layout::SHARED_PAGES;
+    let pages = guest_memory::SHARED_PAGES;
     assert_eq!(SOURCE.map_shared(usize::MAX, 3), Err(12));
     assert_eq!(SOURCE.map_shared(PAGE, 7), Err(22));
     if pages >= 3 {
@@ -1836,7 +1841,7 @@ fn fixed_fork_vm_elf_uses_private_pages_across_the_shared_mapping_window() {
     assert_eq!(before, after);
     assert_eq!(RAM.copy_in(usize::MAX, &mut after), Err(14));
     assert!(!RAM.copy_out(usize::MAX, &before));
-    if guest_memory_layout::SHARED_PAGES * PAGE > STACK_TOP {
+    if guest_memory::SHARED_PAGES * PAGE > STACK_TOP {
         let shared = RAM.map_shared(PAGE, 3).unwrap();
         assert!(shared >= 2 * STACK_TOP);
         assert!(RAM.write(shared, b"shared"));
@@ -2040,13 +2045,13 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     };
     // Fill the window through the final file page, including every EPT
     // table boundary. Releasing it must make the whole range reusable.
-    let pages = guest_memory_layout::SHARED_PAGES.min(guest_memory_layout::FILE_PAGES);
+    let pages = guest_memory::SHARED_PAGES.min(guest_memory_layout::FILE_PAGES);
     let first = (guest_memory_layout::FILE_PAGES - pages) as i64;
     let span = pages * PAGE;
     let start = usize::try_from(file_map(first, span as u64, 3, 1)).unwrap();
     let last = start + span - PAGE;
     assert_eq!(ept.permissions(last), 3);
-    if pages == guest_memory_layout::SHARED_PAGES {
+    if pages == guest_memory::SHARED_PAGES {
         assert_eq!(CLIENT.map_tmpfs(0, PAGE, 1), Err(12));
     }
     CLIENT.change_anonymous(start, span, None).unwrap();
@@ -2115,7 +2120,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     CLIENT.release_shared();
     assert_eq!(refs.load(Acquire), 0);
     // Keep a small mapping live so the file crosses a leaf-table boundary.
-    if guest_memory_layout::SHARED_PAGES > 2 * STACK_TOP / PAGE && guest_memory_layout::FILE_PAGES >= STACK_TOP / PAGE {
+    if guest_memory::SHARED_PAGES > 2 * STACK_TOP / PAGE && guest_memory_layout::FILE_PAGES >= STACK_TOP / PAGE {
         let small = CLIENT.map_shared(PAGE, 3).unwrap();
         let first = usize::try_from(map(0, STACK_TOP as u64, 3)).unwrap();
         let second = usize::try_from(map(0, STACK_TOP as u64, 1)).unwrap();

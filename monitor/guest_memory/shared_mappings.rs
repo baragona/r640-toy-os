@@ -14,10 +14,15 @@ use super::{GuestPhysAddr, GuestVirtAddr, AtomicU8, EptLeaf, GuestPage, EptLeafT
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 use super::super::guest_memory_layout;
-use core::sync::atomic::{AtomicBool, AtomicU16};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 
 pub(super) const ENABLED: bool = guest_memory_layout::LAUNCH.auxiliary.has_fork_group() || guest_memory_layout::LAUNCH.has_fork_pool() || guest_memory_layout::FILE_PAGES != 0;
-const FRAME_COUNT: usize = guest_memory_layout::SHARED_PAGES;
+// One leaf table fills the existing gap below the image without taking
+// private heap space. Larger requests borrow whole tables from the heap.
+// Initialization checks the actual image and per-process memory grant.
+pub(crate) const FRAME_COUNT: usize = LAUNCH.shared_memory_pages.resolve(
+    PAGES_PER_TABLE, super::HeapBudget::FULL.0 / PAGE,
+);
 const PAGES_PER_TABLE: usize = STACK_TOP / PAGE;
 pub(super) const TABLES: usize = FRAME_COUNT.div_ceil(PAGES_PER_TABLE);
 // Preserve the original full-backing default. A smaller explicit pool
@@ -39,16 +44,23 @@ fn shared_frame_budget_is_independent_of_file_alias_entries() {
     let frames = anonymous_frames(4096, 20, Some("51200"));
     assert_eq!(frames, 51200);
     assert!(frames + 4096 <= u16::MAX as usize);
+    let frames = anonymous_frames(32768, 3, None);
+    assert_eq!(frames, 98304);
+    static WINDOW: SharedPageMappings = SharedPageMappings::empty();
+    assert_eq!(WINDOW.frame(0), None);
+    WINDOW.frames[0].store(frames, Release);
+    assert_eq!(WINDOW.frame(0), Some(frames - 1));
 }
 
-const _: () = assert!(FRAMES + guest_memory_layout::FILE_PAGES <= u16::MAX as usize && super::PAGE_POOLS <= u8::MAX as usize);
+// Every mapping in every process may alias the same file page.
+const _: () = assert!(super::PAGE_POOLS * FRAME_COUNT <= u32::MAX as usize);
 
 #[repr(C, align(4096))]
 struct FramePool([[AtomicU8; PAGE]; FRAMES]);
 static DATA: FramePool = FramePool([const { [const { AtomicU8::new(0) }; PAGE] }; FRAMES]);
 pub(super) struct SharedFrame(&'static [AtomicU8]);
 impl SharedFrame { pub(super) fn address(&self) -> u64 { self.0.as_ptr() as u64 } }
-static REFERENCES: [AtomicU16; FRAMES] = [const { AtomicU16::new(0) }; FRAMES];
+static REFERENCES: [AtomicU32; FRAMES] = [const { AtomicU32::new(0) }; FRAMES];
 
 // The stored index selects either an anonymous frame or a page relative
 // to this bank's own grant. A service never supplies a physical address.
@@ -56,7 +68,7 @@ fn backing(ram: &GuestRam, index: usize) -> Option<(&'static [AtomicU8], usize)>
     if index < FRAMES { return Some((DATA.0.as_flattened(), index)); }
     Some((ram.rpc_endpoints().file_data.wait(|data| *data)?, index - FRAMES))
 }
-fn references(ram: &GuestRam, index: usize) -> &AtomicU16 {
+fn references(ram: &GuestRam, index: usize) -> &AtomicU32 {
     if index < FRAMES { return &REFERENCES[index]; }
     let page = index - FRAMES;
     let endpoint_index = page % guest_memory_layout::SOCKET_ENDPOINTS;
@@ -67,7 +79,7 @@ fn references(ram: &GuestRam, index: usize) -> &AtomicU16 {
 pub(super) struct SharedPageMappings {
     pub tables: [EptLeafTable; TABLES],
     // Zero means absent. Live values are one-based frame indexes.
-    frames: [AtomicU16; FRAME_COUNT],
+    frames: [AtomicUsize; FRAME_COUNT],
     // A read-only file grant stays read-only through PROT_NONE and fork.
     read_only: [AtomicBool; FRAME_COUNT],
 }
@@ -75,12 +87,12 @@ impl SharedPageMappings {
     pub(crate) const fn empty() -> Self {
         Self {
             tables: [const { EptLeafTable::empty() }; TABLES],
-            frames: [const { AtomicU16::new(0) }; FRAME_COUNT],
+            frames: [const { AtomicUsize::new(0) }; FRAME_COUNT],
             read_only: [const { AtomicBool::new(false) }; FRAME_COUNT],
         }
     }
     fn frame(&self, page_index: usize) -> Option<usize> {
-        usize::from(self.frames.get(page_index)?.load(Acquire)).checked_sub(1)
+        self.frames.get(page_index)?.load(Acquire).checked_sub(1)
     }
     pub(crate) fn bytes(&self, ram: &GuestRam, addr: usize, len: usize) -> Option<&'static [AtomicU8]> {
         let offset = addr.checked_sub(ram.shared_range().start)?;
@@ -108,7 +120,7 @@ impl SharedPageMappings {
     }
     fn install(&self, ram: &GuestRam, page_index: usize, frame: usize, prot: u8, read_only: bool) {
         self.read_only[page_index].store(read_only, Relaxed);
-        self.frames[page_index].store((frame + 1) as u16, Release);
+        self.frames[page_index].store(frame + 1, Release);
         self.protect(ram, page_index, prot);
     }
     fn remove(&self, ram: &GuestRam, page_index: usize) {
