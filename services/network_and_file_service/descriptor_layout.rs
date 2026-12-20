@@ -18,8 +18,9 @@ const OUTBOUND_STREAMS: usize = 2 * StreamId::COUNT;
 pub(crate) const FIRST_STREAM: u64 = 4;
 pub(crate) const LOW_STREAMS: usize = (FILE_FD - FIRST_STREAM - 2) as usize;
 pub(crate) const PROVISIONAL_END: u64 = FD_LIMIT + if PRIVATE_INET {
-    // Keep one provisional socket number available per independent connection.
-    if OUTBOUND_STREAMS > 16 { OUTBOUND_STREAMS as u64 } else { 16 }
+    // A bind transfers the number to a local listener. Budget those numbers
+    // independently of the streams used for connections between services.
+    (if OUTBOUND_STREAMS > N { OUTBOUND_STREAMS } else { N }) as u64
 } else if REACHABILITY.outbound_only() {
     // The client has one primary dial slot. An inherited Unix socket or
     // pipe may already occupy its preferred descriptor.

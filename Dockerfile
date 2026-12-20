@@ -219,7 +219,7 @@ RUN --mount=type=bind,target=/checkout cd /checkout && \
     SECOND_STREAM_IMAGE_FILES=/tmp/package.rs LOOPBACK_IMAGE_FILES=/tmp/package.rs \
     sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/client-check && /tmp/client-check --test-threads=1 && \
-    EVENT_OBJECTS=258 LOCAL_STREAM_BUFFERS=16 STREAM_LISTEN_IPV4=0x7f000001 STREAM_CONNECT_IPV4=0x0a4e0003 SECOND_STREAM_IPV4=0x0a4e0004 SECOND_STREAM_PORT=8001 \
+    EVENT_DESCRIPTORS=96 EVENT_OBJECTS=258 LOCAL_STREAM_BUFFERS=16 STREAM_LISTEN_IPV4=0x7f000001 STREAM_CONNECT_IPV4=0x0a4e0003 SECOND_STREAM_IPV4=0x0a4e0004 SECOND_STREAM_PORT=8001 \
     SECOND_STREAM_IMAGE_FILES=/tmp/package.rs LOOPBACK_IMAGE_FILES=/tmp/package.rs \
     sh guest_build/host_test.sh --cfg 'role="service"' --test services/network_and_file_service/socket_fuzz.rs \
       -o /tmp/listener-check && /tmp/listener-check --test-threads=1

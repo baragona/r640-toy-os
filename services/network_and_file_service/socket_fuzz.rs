@@ -873,7 +873,8 @@ fn exercise_private_listeners(service: &mut sockets::SocketService) -> Vec<u64> 
     let mut any = [0; 16];
     any[0] = 2;
     any[4..8].copy_from_slice(&ethernet_ipv4_udp::LOOPBACK);
-    for _ in 0..12 {
+    // Leave four event objects for the existing fixture and the connected pair.
+    for _ in 0..descriptor_layout::N - 4 {
         let fd = u64::try_from(request(service, 0, [SOCKET, 2, 1, 0], &[]).0).unwrap();
         // Python's socketserver requests SO_REUSEADDR before bind.
         assert_eq!(request(service, 0, [SETSOCKOPT, fd, 1, 2], &1u32.to_ne_bytes()).0, 0);
