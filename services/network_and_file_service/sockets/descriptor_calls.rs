@@ -252,6 +252,20 @@ impl SocketService<'_> {
         Some(CallOutcome::Complete(result))
     }
 
+    // Only drop the caller's ownership after installing the replacement.
+    // Poll releases the connection once its last owner has gone.
+    fn release_socket_number(&mut self, process: usize, fd: u64, listener_fd: u64) {
+        if fd == listener_fd {
+            self.release_listener(process);
+        }
+        if let Some(index) = SocketStream::index(&self.streams, fd) {
+            self.descriptors[process].streams[index] = None;
+        }
+        if let Some(alias) = self.descriptors[process].alias_entry(fd) {
+            *alias = None;
+        }
+    }
+
     pub(super) fn replace_descriptor(
         &mut self,
         request: &DescriptorRequest,
@@ -283,20 +297,17 @@ impl SocketService<'_> {
                 && (STREAM_FDS.contains(&b)
                     || (!LAUNCH.auxiliary.has_stream_writer() && b == STREAM_BRIDGE_FD)
                     || (CONSOLE_ALIAS_BASE..crate::open_files::FILE_FD).contains(&b))
-                && SocketStream::index(&self.streams, b).is_none()
-                && self.events.kind(b) == EventKind::Other
                 && self.files.status_flags(fd).is_some() =>
             {
                 let result = self.files.redirect_low(fd, b, c != 0)?;
-                if let Some(alias_entry) = self.descriptors[process].alias_entry(b) {
-                    *alias_entry = None;
+                if fd != b {
+                    self.events.close(b);
+                    self.release_socket_number(process, b, listener_fd);
                 }
                 result
             }
             DUP2 => 'duplicate: {
                 let pipe = !stream_writer && pipe_inode.is_some();
-                // The stream pool is shared, but replacement affects only the
-                // caller's descriptor. Poll releases the connection after its last owner.
                 let unix = !stream_writer
                     && is_local
                     && self.events.private_port(fd).is_none()
@@ -320,13 +331,8 @@ impl SocketService<'_> {
                     if result < 0 || fd == b {
                         break 'duplicate result;
                     }
-                    if b == listener_fd {
-                        self.release_listener(process);
-                    }
-                    if let Some(index) = SocketStream::index(&self.streams, b) {
-                        self.descriptors[process].streams[index] = None;
-                    }
                     if b >= 3 {
+                        self.release_socket_number(process, b, listener_fd);
                         packages.close(b);
                         self.files.close(b);
                         break 'duplicate result;

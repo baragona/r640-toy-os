@@ -1771,6 +1771,25 @@ fn console_epoll(service: &mut sockets::SocketService) {
     assert_eq!(request(service, 0, [CLOSE, ep, 0, 0], &[]).0, 0);
 }
 
+fn file_replaces_socket_alias(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::{CLOSE, DUP2, OPENAT, READ, SOCKETPAIR};
+    if LAUNCH.auxiliary.has_stream_writer() { return; }
+    let (rc, pair) = request(service, 0, [SOCKETPAIR, 1, 1, 0], &[]);
+    assert_eq!(rc, 0);
+    let source = u64::from(u32::from_le_bytes(pair[..4].try_into().unwrap()));
+    let peer = u64::from(u32::from_le_bytes(pair[4..].try_into().unwrap()));
+    let file = request(service, 0, [OPENAT, (-100i64) as u64, 0, 0], b"/proc/self/stat").0;
+    assert!(file >= 0);
+    assert_eq!(request(service, 0, [DUP2, source, 6, 0], &[]).0, 6);
+    assert_eq!(request(service, 0, [CLOSE, source, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [DUP2, file as u64, 6, 0], &[]).0, 6);
+    assert_eq!(request(service, 0, [READ, peer, 0, 1], &[]).0, 0);
+    assert_eq!(request(service, 0, [READ, 6, 0, 1], &[]).1, b"1");
+    for fd in [file as u64, 6, peer] {
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    }
+}
+
 fn image_alias_inside_package_table(service: &mut sockets::SocketService<'_>) {
     use service_request_encoding::{CLOSE, DUP2, SOCK_CLOEXEC};
     let table = shared_memory_mappings::SharedMappings::packages().table(0).unwrap();
@@ -1843,6 +1862,7 @@ fn socket_packets_and_ethernet_frames() {
     let cases: &[fn(&mut sockets::SocketService<'_>)] = &[
         mount_attributes,
         image_alias_after_streams,
+        file_replaces_socket_alias,
         image_alias_inside_package_table,
         image_alias_replaces_event,
         preferred_socket_numbers,
