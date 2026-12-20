@@ -171,25 +171,25 @@ impl ExecArguments {
         source.read(super::guest_memory::SESSION_LEADER, &mut self.session).then_some(()).ok_or(14)
     }
 
-    /// Decode a manager-owned request: argc and envc bytes followed by
-    /// NUL-terminated argv and envp strings. The container grant chooses the
-    /// child image; argv[0] never participates in executable lookup.
+    /// Snapshot the frame length once. The grant selects the executable.
     pub fn capture_launch(&mut self, source: &GuestRam, at: usize, executable: &[u8]) -> Result<(), i32> {
-        self.decode_launch(executable, |offset| {
+        let mut header = [0; 4];
+        let payload = at.checked_add(header.len()).ok_or(14)?;
+        if !source.read(at, &mut header) { return Err(14); }
+        self.decode_launch(executable, u32::from_le_bytes(header) as usize, |offset| {
             let mut byte = [0];
-            source.read(at.checked_add(offset)?, &mut byte).then_some(byte[0])
-        }).map(|_| ())
+            source.read(payload.checked_add(offset)?, &mut byte).then_some(byte[0])
+        })
     }
 
-    /// A packaged launch has an exact boundary. An image cannot append
-    /// uncounted arguments or consume adjacent data when its packet is short.
     pub fn capture_image_launch(&mut self, packet: &[u8], executable: &[u8]) -> Result<(), i32> {
-        let consumed = self.decode_launch(executable, |offset| packet.get(offset).copied())?;
-        if consumed != packet.len() { return Err(22); }
-        Ok(())
+        self.decode_launch(executable, packet.len(), |offset| packet.get(offset).copied())
     }
 
-    fn decode_launch(&mut self, executable: &[u8], read: impl Fn(usize) -> Option<u8>) -> Result<usize, i32> {
+    fn decode_launch(&mut self, executable: &[u8], length: usize,
+        fetch: impl Fn(usize) -> Option<u8>) -> Result<(), i32> {
+        if length > 2 + self.strings.len() { return Err(7); }
+        let read = |offset| if offset < length { fetch(offset) } else { None };
         let counts = [read(0).ok_or(14)?, read(1).ok_or(14)?];
         let [argc, envc] = counts.map(usize::from);
         if argc == 0 || argc + envc > self.offsets.len() { return Err(7); }
@@ -203,7 +203,7 @@ impl ExecArguments {
                 if *byte == 0 { break; }
             }
         }
-        let consumed = 2 + self.used;
+        if length != 2 + self.used { return Err(22); }
         self.filename_offset = self.used;
         let end = self.used.checked_add(executable.len()).ok_or(7)?;
         self.strings.get_mut(self.used..end).ok_or(7)?.copy_from_slice(executable);
@@ -211,7 +211,7 @@ impl ExecArguments {
         self.used = end + 1;
         self.counts = [argc, envc];
         self.session = [0; 8];
-        Ok(consumed)
+        Ok(())
     }
 
     pub fn install(&self, dest: &GuestRam, ids: u64) -> Result<(), i32> {
@@ -407,13 +407,19 @@ fn manager_launch_copies_empty_arguments_and_rejects_invalid_vectors() {
     let source = &SOURCE;
     let mut args = ExecArguments::new();
     let blob = b"\x03\x01tool\0\0ping\0K=V\0";
-    assert!(source.write(0, blob));
+    let length = blob.len() as u32;
+    assert!(source.write(4, blob));
+    for (size, expected) in [(length - 1, 14), (length + 1, 22), (u32::MAX, 7)] {
+        assert!(source.write(0, &size.to_le_bytes()));
+        assert_eq!(args.capture_launch(source, 0, b"/tool"), Err(expected));
+    }
+    assert!(source.write(0, &length.to_le_bytes()));
     args.capture_launch(source, 0, b"/tool").unwrap();
     assert_eq!(args.counts, [3, 1]);
     assert_eq!(&args.offsets[..4], &[0, 5, 6, 11]);
     assert_eq!(&args.strings[..args.used], b"tool\0\0ping\0K=V\0/tool\0");
     for header in [[0, 1], [255, 255]] {
-        assert!(source.write(0, &header));
+        assert!(source.write(4, &header));
         assert_eq!(args.capture_launch(source, 0, b"/tool"), Err(7));
     }
     assert_eq!(args.capture_launch(source, usize::MAX, b"/tool"), Err(14));

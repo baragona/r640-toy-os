@@ -137,6 +137,7 @@ if request_path:
         if not executable or executable not in dict(rows):
             raise ValueError("container exec requires a packaged secondary executable")
         request = launch_request(command_file.read_bytes().splitlines(), environment, executable)
+        request = len(request).to_bytes(4, "little") + request
     pathlib.Path(request_path).write_bytes(request)
 
 # The manager starts a peer from its own image configuration. Keep this

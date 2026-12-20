@@ -9,7 +9,7 @@ import unittest
 
 
 class LaunchPacket(unittest.TestCase):
-    def package(self, args, env, primary=False):
+    def package(self, args, env, primary=False, command=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "files.list").write_text("/bin/tool tool\n")
@@ -18,6 +18,9 @@ class LaunchPacket(unittest.TestCase):
             (root / "tool.env").write_text("\n".join(env))
             packet = root / "launch"
             settings = {"LINUX_EXEC_CHILD": "/bin/sh"} if primary else {"IMAGE_LAUNCH_REQUEST": str(packet)}
+            if command is not None:
+                (root / "container-exec.argv").write_bytes(command)
+                settings = {"LINUX_EXEC_CHILD": "/bin/tool", "CONTAINER_EXEC_REQUEST": str(packet)}
             subprocess.run(
                 [sys.executable, Path(__file__).with_name("embed_workload_files.py"),
                  root, root / "image.rs", "tool"],
@@ -50,3 +53,8 @@ class LaunchPacket(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError) as error:
             self.package(args + ["extra"], env)
         self.assertIn(b"invalid container launch arguments", error.exception.stderr)
+
+    def test_manager_exec_bounds_the_complete_argument_packet(self):
+        packet = self.package(["tool"], ["K=V"], command=b"tool\n\nping\n")
+        payload = b"\x03\x01tool\0\0ping\0K=V\0"
+        self.assertEqual(packet, len(payload).to_bytes(4, "little") + payload)

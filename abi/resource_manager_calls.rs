@@ -61,8 +61,9 @@ pub const CREATE_CONTAINER: u32 = 0x4000_9100;
 // 24 bits for a manager-local token. ECX remains available for the operand.
 pub const CONTAINER_TOKEN: u32 = 0x00ff_ffff;
 pub const ATTACH_PROCESS_VM: u32 = 0x4100_0000;
-// ECX: address in manager RAM of two
-// counts (argc, envc) followed by that many NUL-terminated byte strings.
+// ECX points into manager RAM at a little-endian u32 payload length,
+// followed by argc and envc bytes and exactly that many NUL-terminated
+// strings. The payload length includes both counts but excludes itself.
 pub const EXEC_CONTAINER: u32 = 0x4200_0000;
 // Successful EXEC_CONTAINER also returns its PID in EBX. Query the latest
 // accepted launch with its container handle and PID. Normal exit codes fit u8.
