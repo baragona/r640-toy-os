@@ -263,13 +263,14 @@ impl SocketService<'_> {
             DUP2 if standard != StandardTarget::Closed && fd == b && fd < 3 => fd as i64,
             DUP2 if !stream_writer
                 && (b >= crate::event_loop_descriptors::SOCKET_END
-                    || (crate::event_loop_descriptors::BASE..crate::event_loop_descriptors::FD_LIMIT).contains(&b))
+                    || (guest_memory_layout::PACKAGE_FD
+                        ..crate::event_loop_descriptors::FD_LIMIT).contains(&b))
                 && packages.lookup(fd).is_some() =>
             {
                 if fd == b {
                     fd as i64
                 } else {
-                    let result = packages.duplicate_high(fd, b, c != 0).unwrap_or(-9);
+                    let result = packages.duplicate_at(fd, b, c != 0).unwrap_or(-9);
                     if result >= 0 {
                         self.events.close(b);
                         self.files.close(b);

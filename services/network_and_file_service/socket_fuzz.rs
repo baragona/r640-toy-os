@@ -1771,6 +1771,24 @@ fn console_epoll(service: &mut sockets::SocketService) {
     assert_eq!(request(service, 0, [CLOSE, ep, 0, 0], &[]).0, 0);
 }
 
+fn image_alias_inside_package_table(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::{CLOSE, DUP2, SOCK_CLOEXEC};
+    let table = shared_memory_mappings::SharedMappings::packages().table(0).unwrap();
+    let source = table.open(3, true).unwrap();
+    let target = table.open(4, true).unwrap();
+    assert_eq!(request(service, 0, [DUP2, source, target, 0], &[]).0, target as i64);
+    assert_eq!(table.cloexec(target), Some(false));
+    table.advance(target, 3, 0, 7).unwrap();
+    assert_eq!(table.lookup(source), Some((3, 7)));
+    assert_eq!(request(service, 0, [CLOSE, target, 0, 0], &[]).0, 0);
+    let last = descriptor_layout::BASE - 1;
+    assert_eq!(request(service, 0, [DUP2, source, last, SOCK_CLOEXEC], &[]).0, last as i64);
+    assert_eq!(table.cloexec(last), Some(true));
+    assert_eq!(request(service, 0, [CLOSE, source, 0, 0], &[]).0, 0);
+    assert_eq!(table.lookup(last), Some((3, 7)));
+    assert_eq!(request(service, 0, [CLOSE, last, 0, 0], &[]).0, 0);
+}
+
 fn image_alias_replaces_event(service: &mut sockets::SocketService<'_>) {
     use service_request_encoding::{CLOSE, DUP2, EVENTFD2};
     if LAUNCH.auxiliary.has_stream_writer() { return; }
@@ -1825,6 +1843,7 @@ fn socket_packets_and_ethernet_frames() {
     let cases: &[fn(&mut sockets::SocketService<'_>)] = &[
         mount_attributes,
         image_alias_after_streams,
+        image_alias_inside_package_table,
         image_alias_replaces_event,
         preferred_socket_numbers,
         rpc_reply_backpressure,

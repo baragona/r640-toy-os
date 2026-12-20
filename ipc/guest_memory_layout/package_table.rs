@@ -80,16 +80,37 @@ impl PackageTable<'_> {
             alias => u64::from(alias),
         })
     }
-    pub fn duplicate_high(&self, source: u64, target: u64, cloexec: bool) -> Option<i64> {
-        if target < PACKAGE_FD + PACKAGE_HANDLE_COUNT as u64 || target > u16::MAX as u64 { return None; }
+    // The file service serializes descriptor replacement. A sparse alias
+    // may occupy the storage for an otherwise unused direct descriptor.
+    fn duplicate_target(&self, target: u16) -> Option<(&AtomicU32, u32)> {
+        let handles = &self.handles[..PACKAGE_HANDLE_COUNT];
+        let index = usize::from(target.checked_sub(u16::try_from(PACKAGE_FD).ok()?)?);
+        if let Some(dest) = handles.get(index) {
+            let alias = dest.load(Acquire);
+            if alias >> 16 != 0 {
+                // Move the alias without dropping its reference.
+                handles.iter().find(|entry| entry.compare_exchange(0, alias, Release, Relaxed).is_ok())?;
+                dest.store(0, Release);
+            }
+            return Some((dest, 0));
+        }
+        let dest = self.handle(u64::from(target)).map(|(entry, _)| entry)
+            .or_else(|| handles.iter().find(|entry| entry.load(Acquire) == 0))?;
+        Some((dest, u32::from(target) << 16))
+    }
+
+    pub fn duplicate_at(&self, source: u64, target: u64, cloexec: bool) -> Option<i64> {
+        if target < PACKAGE_FD { return None; }
+        let target = u16::try_from(target).ok()?;
         let id = self.hold_package(source)?;
-        let dest = self.handle(target).map(|(handle_word, _)| handle_word)
-            .or_else(|| self.handles[..PACKAGE_HANDLE_COUNT].iter().find(|handle_word| handle_word.load(Acquire) == 0));
-        let Some(dest) = dest else { self.drop_package(id); return Some(-24); };
-        let word = ((target as u32) << 16) | u32::from(id | if cloexec { CLOSE_ON_EXEC } else { 0 });
+        let Some((dest, tag)) = self.duplicate_target(target) else {
+            self.drop_package(id);
+            return Some(-24);
+        };
+        let word = tag | u32::from(id | if cloexec { CLOSE_ON_EXEC } else { 0 });
         let old = dest.swap(word, core::sync::atomic::Ordering::AcqRel);
         self.drop_package(old as u16);
-        Some(target as i64)
+        Some(i64::from(target))
     }
     // The service holds the same description and cursor while SCM_RIGHTS
     // is queued. A receiver gets a fresh descriptor in its own table.
@@ -240,4 +261,23 @@ fn one_process_can_use_the_available_image_descriptor_budget() {
     let last = PACKAGE_FD + count as u64 - 1;
     assert!(parent.close(last));
     assert_eq!(pool.table(1).unwrap().lookup(last), Some((count - 1, 0)));
+}
+
+#[test]
+fn direct_replacement_preserves_an_unrelated_sparse_alias() {
+    let pages = PackageDescriptorPool::test_pages();
+    let pool = PackageDescriptorPool::replies(&pages);
+    let table = pool.table(0).unwrap();
+    let source = table.open(7, false).unwrap();
+    let high = PACKAGE_FD + PACKAGE_HANDLE_COUNT as u64;
+    let direct = source + 1;
+    assert_eq!(table.duplicate_at(source, high, true), Some(high as i64));
+    assert_eq!(table.duplicate_at(source, direct, false), Some(direct as i64));
+    assert!(table.close(source));
+    table.advance(direct, 7, 0, 4).unwrap();
+    assert_eq!(table.lookup(high), Some((7, 4)));
+    assert_eq!(table.cloexec(high), Some(true));
+    assert!(table.close(high));
+    assert_eq!(table.lookup(direct), Some((7, 4)));
+    assert!(table.close(direct));
 }

@@ -887,7 +887,7 @@ fn file_allocation_respects_image_aliases_in_the_same_process() {
     let source = table.open(1, false).unwrap();
     let fd = HIGH_FILE_FDS.start;
     assert_eq!(files.available_fd(fd, true), Some(fd));
-    assert_eq!(table.duplicate_high(source, fd, false), Some(fd as i64));
+    assert_eq!(table.duplicate_at(source, fd, false), Some(fd as i64));
     assert_ne!(files.available_fd(fd, true), Some(fd));
     files.select_process(1).unwrap();
     assert_eq!(files.available_fd(fd, true), Some(fd));
