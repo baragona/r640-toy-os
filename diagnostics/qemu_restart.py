@@ -12,14 +12,14 @@ from qemu_control import control_ring, packet, stop_packet, submit
 from qemu_http import EthernetPeer, request
 
 
-def check_http(args):
+def check_http(args, expected):
     with args.ram.open("r+b") as file:
         fcntl.flock(file, fcntl.LOCK_EX)
         with mmap.mmap(file.fileno(), 0) as memory:
             peer = EthernetPeer(memory, args.serial.read_bytes())
             response = request(peer, args.address.packed, args.port)
     header, _, body = response.partition(b"\r\n\r\n")
-    if not header.startswith(b"HTTP/1.1 200 OK\r\n") or body != args.body.encode():
+    if not header.startswith(b"HTTP/1.1 200 OK\r\n") or body != expected:
         raise RuntimeError("unexpected HTTP response")
 
 
@@ -28,7 +28,9 @@ def restart(args):
     if b"toy created " in log:
         raise RuntimeError("start with a fresh boot")
     address, capacity = control_ring(log)
-    image = packet(args.request, args.layout, capacity)
+    sources = [(args.request, args.layout, args.body), *args.also]
+    images = [(packet(Path(request_path), Path(layout), capacity), body.encode())
+              for request_path, layout, body in sources]
 
     def expect(frame, status):
         result, token = submit(args.ram, address, capacity, frame)
@@ -38,14 +40,15 @@ def restart(args):
 
     previous = None
     seen = set()
-    for _ in range(args.count):
+    for attempt in range(args.count):
+        image, expected = images[attempt % len(images)]
         token = expect(image, 5)
         if token in seen:
             raise RuntimeError("container token was reused")
         seen.add(token)
         if previous is not None:
             expect(stop_packet(previous), 7)
-        check_http(args)
+        check_http(args, expected)
         expect(stop_packet(token), 6)
         expect(stop_packet(token), 7)
         previous = token
@@ -63,7 +66,10 @@ if __name__ == "__main__":
     parser.add_argument("port", type=int)
     parser.add_argument("body")
     parser.add_argument("--count", type=int, default=8)
+    parser.add_argument("--also", nargs=3, action="append", default=[],
+                        metavar=("REQUEST", "LAYOUT", "BODY"),
+                        help="cycle through additional deployments on the same boot")
     options = parser.parse_args()
-    if options.count < 2:
-        parser.error("at least two launches required")
+    if options.count < max(2, len(options.also) + 1):
+        parser.error("at least two launches and one per image required")
     restart(options)

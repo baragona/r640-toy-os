@@ -35,7 +35,7 @@ pub struct ImageEntry<'a> {
 
 // A count followed by fixed-size rows and a packed variable-length tail.
 // Every integer is little endian. The three variable fields share one start.
-const ROW_BYTES: usize = 12 * 8;
+pub const ROW_BYTES: usize = 12 * 8;
 
 impl ImageEntry<'_> {
     fn encode(&self, start: usize, row: &mut [u8]) {

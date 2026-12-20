@@ -60,7 +60,8 @@ SECTIONS {
     .stream_ipc (NOLOAD) : { KEEP(*(.stream_ipc)) } :NONE
     ASSERT(ADDR(.stream_ipc) == SOCKET_RETURN + socket_endpoints * 4096 && . <= 0x400000, "stream page layout mismatch")
     .container_storage 0x400000 (NOLOAD) : {
-        . += stack_bytes;
+        service_directory = .;
+        . += private_bytes;
         container_storage = .;
         . += storage_bytes;
     } :storage

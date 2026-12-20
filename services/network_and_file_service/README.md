@@ -26,7 +26,7 @@ Current limitations: each service instance is trusted by the clients it serves. 
 - [open_files_tests.rs](open_files/open_files_tests.rs) — Host unit tests for `open_files.rs`.
 - [record_locks.rs](open_files/record_locks.rs) — Process-owned byte ranges for regular files.
 - [image_filesystem.rs](file_storage/image_filesystem.rs) — Compact sorted index of the read-only image files.
-  DirectoryStorage mounts the checked OCI directory into caller-owned tables without mapping the file payload into the service. File and directory names must currently be UTF-8. Device entries supply metadata only. Host tests exercise this interface while the booted service still uses generated tables.
+  DirectoryStorage mounts the checked OCI directory into caller-owned tables without mapping the file payload into the service. File and directory names must currently be UTF-8. Device entries supply metadata only. The private runtime service takes the directory from its own storage grant once, before handling requests. Deployments with no runtime directory still use generated tables.
 - [tmpfs.rs](file_storage/tmpfs.rs) — Build-time tmpfs budgets and mount paths.
 - [tmpfs_file_storage.rs](file_storage/tmpfs_file_storage.rs) — Block allocator for tmpfs file contents.
 - [directory_rename.rs](open_files/directory_rename.rs) — Renames a tmpfs directory subtree.

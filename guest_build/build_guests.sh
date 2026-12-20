@@ -37,7 +37,7 @@ mkdir -p "$out"
 rustc --edition=2021 --crate-type rlib --crate-name toy_abi abi/lib.rs --out-dir "$out"
 rustc --edition=2021 --extern toy_abi="$out/libtoy_abi.rlib" guest_build/print_guest_memory_layout.rs -o "$out/guest-memory-layout"
 layout=$("$out/guest-memory-layout")
-read -r ipc_base endpoints report_base large_stack library_base dma_base service_stack diagnostic max_tmpfs_mib bytes_per_mib <<EOF
+read -r ipc_base endpoints report_base large_stack library_base dma_base service_private diagnostic max_tmpfs_mib bytes_per_mib <<EOF
 $layout
 EOF
 rm "$out/guest-memory-layout"
@@ -185,8 +185,8 @@ PYNET
         executable=${PEER_PROGRAM##*/}
     fi
     storage_bytes=0
-    stack_bytes=0
-    if [ "$role" = service ]; then stack_bytes=$service_stack; fi
+    private_bytes=0
+    if [ "$role" = service ]; then private_bytes=$service_private; fi
     if [ -n "$mib" ]; then
         test -n "$mount"
         case "$mib" in 0*|*[!0-9]*) exit 1 ;; esac
@@ -249,7 +249,7 @@ PYMOUNT
     guest_flags="${RUSTFLAGS:-} $* --cfg role=\"$role\" -C relocation-model=static -C no-redzone=yes"
     RUSTFLAGS="$guest_flags" cargo clippy --locked --profile guest $features -p "$package" --target x86_64-unknown-none --message-format=short
     RUSTFLAGS="$guest_flags" cargo rustc --locked --profile guest $features -p "$package" --bin "$package" --target x86_64-unknown-none -- \
-        -C link-arg=--nmagic -C link-arg=--defsym=library_base="$library_base" -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=stack_bytes="$stack_bytes" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=report_base="$report_base" -C link-arg=--defsym=dma_base="$dma_base" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$(realpath "$out")" -C link-arg=-T"$PWD/guest_build/guest_layout.ld"
+        -C link-arg=--nmagic -C link-arg=--defsym=library_base="$library_base" -C link-arg=--defsym=library_limit="$library_limit" -C link-arg=--defsym=private_bytes="$private_bytes" -C link-arg=--defsym=storage_bytes="$storage_bytes" -C link-arg=--defsym=report_base="$report_base" -C link-arg=--defsym=dma_base="$dma_base" -C link-arg=--defsym=ipc_base="$ipc_base" -C link-arg=--defsym=socket_endpoints="$endpoints" -C link-arg=-L"$(realpath "$out")" -C link-arg=-T"$PWD/guest_build/guest_layout.ld"
     cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-none/guest/$package" "$out/$image.elf"
 ); done
 # The scheduler's auxiliary VM normally hosts the demo responder guest.

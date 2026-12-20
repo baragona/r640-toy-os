@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Firmware supplies storage once. The manager leases it only when a service starts.
 #![forbid(unsafe_code)]
-use super::{AtomicU8, EptPermissions, GuestRam, HIGH_BASE, PAGE, Relaxed, SERVICE_STACK_BYTES,
+use super::{AtomicU8, EptPermissions, GuestRam, HIGH_BASE, PAGE, Relaxed, SERVICE_PRIVATE_BYTES,
     STACK_TOP, StorageGrant, WB, service_metadata};
 use crate::guest_memory_layout::{MAX_TMPFS_MIB, TMPFS_BYTES_PER_MIB};
 
@@ -35,10 +35,13 @@ impl<const N: usize> ServiceStoragePool<N> {
             entry.as_ref().is_some_and(|pages| pages.0.len() == layout.total))?;
         ram.10.wait(|owner| {
             if owner.is_some() { return None; }
-            *owner = Some(layout.bind(entry.take()?));
+            let grant = layout.bind(entry.take()?);
+            let workspace = &grant.data[..crate::guest_memory_layout::SERVICE_DIRECTORY_BYTES];
+            ram.rpc_endpoints().runtime_files.wait(|files| files.publish_directory(workspace));
+            *owner = Some(grant);
             Some(())
         })?;
-        if layout.data_bytes > SERVICE_STACK_BYTES && ram.publish_file_data().is_none() {
+        if layout.data_bytes > SERVICE_PRIVATE_BYTES && ram.publish_file_data().is_none() {
             self.release(ram.revoke_storage()?)?;
             return None;
         }
@@ -64,7 +67,7 @@ impl<'a> StorageLayout<'a> {
             Some(value) => value.parse::<usize>().ok().filter(|n| (1..=MAX_TMPFS_MIB).contains(n))?,
             None => 0,
         };
-        let data_bytes = SERVICE_STACK_BYTES + mib * TMPFS_BYTES_PER_MIB;
+        let data_bytes = SERVICE_PRIVATE_BYTES + mib * TMPFS_BYTES_PER_MIB;
         let extra = if metadata.is_empty() { 0 } else {
             PAGE.checked_add(metadata.len().checked_next_multiple_of(PAGE)?)?
         };
@@ -160,6 +163,6 @@ fn released_storage_moves_between_services_without_firmware_or_stale_data() {
     assert!(core::ptr::eq(original.backing, fresh.backing));
     assert!(fresh.data.iter().all(|byte| byte.load(Relaxed) == 0));
     assert_eq!(fresh.metadata[0].load(Relaxed), 67);
-    assert!(fresh.leaves[SERVICE_STACK_BYTES / PAGE * 8..][..8].iter()
+    assert!(fresh.leaves[SERVICE_PRIVATE_BYTES / PAGE * 8..][..8].iter()
         .all(|byte| byte.load(Relaxed) == 0));
 }

@@ -57,7 +57,7 @@ const SOCKET_TABLE: usize = 0x9000;
 const _: () = assert!(super::guest_memory_layout::SOCKET_BASE == STACK_TOP
     && STACK_TOP + 2 * super::guest_memory_layout::SOCKET_ENDPOINTS * PAGE <= HIGH_BASE
     && SOCKET_TABLE + PAGE < super::guest_memory_layout::SERVICE_LIBRARY_BASE);
-use super::guest_memory_layout::{LARGE_SERVICE_STACK, SERVICE_STACK_BYTES};
+use super::guest_memory_layout::{LARGE_SERVICE_STACK, SERVICE_PRIVATE_BYTES};
 #[allow(dead_code)]
 pub use toy_linux_abi::guest_page_tables;
 pub use toy_abi::launch_packet_limits;
@@ -539,7 +539,7 @@ impl StorageGrant {
     }
 
     fn filesystem(self) -> &'static [AtomicU8] {
-        &self.data[SERVICE_STACK_BYTES..]
+        &self.data[SERVICE_PRIVATE_BYTES..]
     }
     fn table(self, table_index: usize) -> Option<&'static [AtomicU8]> {
         self.leaves.chunks_exact(PAGE).nth(table_index.checked_sub(HIGH_BASE / STACK_TOP)?)
@@ -1316,7 +1316,7 @@ impl GuestRam {
         if domain_kind.uses_guest_kernel() {
             (self.2.load(Relaxed) as u64, LINUX_SP as u64)
         } else if domain_kind == DomainKind::Service && LARGE_SERVICE_STACK {
-            (ENTRY as u64, (HIGH_BASE + SERVICE_STACK_BYTES - 8) as u64)
+            (ENTRY as u64, (HIGH_BASE + SERVICE_PRIVATE_BYTES - 8) as u64)
         } else {
             (ENTRY as u64, (STACK_TOP - 8) as u64)
         }
@@ -1807,9 +1807,9 @@ fn storage_grant_requires_exact_service_segment_and_unique_owner() {
     assert!(OWNER.reserve_storage(Some(&(max + 1).to_string()), |_| panic!()).is_none());
     let mut requested = 0;
     assert!(OWNER.reserve_storage(Some(&max.to_string()), |size| { requested = size; None }).is_none());
-    let largest = SERVICE_STACK_BYTES + max * 256 * (PAGE + 16);
+    let largest = SERVICE_PRIVATE_BYTES + max * 256 * (PAGE + 16);
     assert_eq!(requested, largest + largest.div_ceil(STACK_TOP) * PAGE);
-    let len = SERVICE_STACK_BYTES + 256 * (PAGE + 16);
+    let len = SERVICE_PRIVATE_BYTES + 256 * (PAGE + 16);
     OWNER.reserve_storage(Some("1"), |size| {
         assert_eq!(size, len + len.div_ceil(STACK_TOP) * PAGE);
         let bytes = Box::leak((0..size+PAGE).map(|_| AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
@@ -1840,7 +1840,7 @@ fn storage_guest_walk_fits_the_largest_grant() {
     static RAM: GuestRam = GuestRam::new();
     let mut ept = ExtendedPageTable::new();
     let mib = 256 * (PAGE + 16);
-    let length = SERVICE_STACK_BYTES + super::guest_memory_layout::MAX_TMPFS_MIB * mib;
+    let length = SERVICE_PRIVATE_BYTES + super::guest_memory_layout::MAX_TMPFS_MIB * mib;
     assert!(ept.storage_guest_pages(&RAM, length + mib).is_none());
     ept.storage_guest_pages(&RAM, length).unwrap();
 }

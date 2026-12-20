@@ -1,6 +1,6 @@
 # Runtime deployment acceptance test
 
-This is the completion criterion for **Boot once**. The private QEMU base can start one static executable after boot.
+This is the completion criterion for **Boot once**. The private QEMU base can launch one container at a time with its own image filesystem.
 Other deployments still bundle workload data.
 
 1. Build a single base image without an application, application filesystem,
@@ -184,8 +184,11 @@ This path currently admits one application with one vCPU, a root working
 directory and enough memory for the configured address space. It loads the
 ELF and arguments. The monitor resolves PT_INTERP and its symlinks within
 the same staged image and copies the loader before releasing the staging
-buffer. The image filesystem is not mounted yet, so loading shared
-libraries and other image file access remain pending. The service still uses
+buffer. The monitor retains the checked directory and payload until private
+service retirement. The service receives the directory in a private workspace
+outside the tmpfs grant. It assigns regular file IDs in the same order used
+for monitor reads and mappings. End-to-end shared library loading still
+needs a dynamic workload. The service still uses
 its compiled storage and network settings. The requested writable page
 limit is not enforced. Concurrent launches and cloning remain open.
 
@@ -219,3 +222,26 @@ reclamation records in one boot. All 300 duplicate stops and 299 stops
 using the previous token after replacement were rejected. This exercises
 sequential reuse of one namespace. Simultaneous deployments and isolation
 of overlapping service names still need separate evidence.
+
+## Alternate runtime filesystems
+
+Use two OCI layouts whose HTTP servers read different bytes at the same
+path. Supply each expected body exactly, including its final newline.
+Repeat `--also` to cycle through more deployments.
+
+```bash
+python3 diagnostics/qemu_restart.py ram serial.log first/request first \
+  10.0.2.15 8080 $'first\n' --also fresh/request fresh $'fresh\n' --count 72
+```
+
+R640 QEMU/KVM base SHA-256
+`e14bb35247d43ebd49a48c9380a3bfce52a9314af1ced26dcab00c2b542faa40`
+passed 72 alternating launches, HTTP body checks and stops on one boot.
+Both diagnostic images contained the same static executable (SHA-256
+`72c244fba2f9374471e92fdc0a27c52a1fd56bcd09a74a82c754093a4568c9ef`).
+It opened `/message`, a relative symlink to `files/body`, on each request.
+Only the image file supplied the expected six bytes. The monitor tests
+separately check private mmap, reads after staging is cleared and reuse
+of the same file ID. Both the control frame and the retained directory
+plus payload currently have a 128 KiB capacity. Larger images need streaming
+into budgeted storage.

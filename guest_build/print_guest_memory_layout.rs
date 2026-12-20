@@ -12,7 +12,7 @@ fn main() {
         guest_memory_layout::LARGE_SERVICE_STACK as u8,
         guest_memory_layout::SERVICE_LIBRARY_BASE,
         guest_memory_layout::DMA_BASE,
-        guest_memory_layout::SERVICE_STACK_BYTES,
+        guest_memory_layout::SERVICE_PRIVATE_BYTES,
         guest_memory_layout::LAUNCH.linux_diagnostic as u8,
         guest_memory_layout::MAX_TMPFS_MIB,
         guest_memory_layout::TMPFS_BYTES_PER_MIB,

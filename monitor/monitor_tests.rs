@@ -248,7 +248,7 @@ fn service_initial_stack_has_private_writable_pages_and_a_guard() {
     if guest_memory_layout::LARGE_SERVICE_STACK {
         assert!(guest_memory_layout::SERVICE_STACK_BYTES >= guest_memory_layout::MIN_SERVICE_STACK_BYTES);
         let high = 4 << 20;
-        assert_eq!(sp + 8, high + guest_memory_layout::SERVICE_STACK_BYTES);
+        assert_eq!(sp + 8, high + guest_memory_layout::SERVICE_PRIVATE_BYTES);
         assert_eq!(ept.permissions(high - PAGE), 0);
         assert_eq!(ept.permissions(ENTRY - PAGE), 0);
         for page in (high..sp).step_by(PAGE) { assert_eq!(ept.permissions(page), 3); }
@@ -1188,7 +1188,7 @@ fn publication_between_scheduler_park_and_endpoint_index_arm_cancels_sleep() {
 // data block also carries 16 bytes of allocation metadata.
 fn provisioned_storage(quota: Option<&str>) -> Option<(usize, usize)> {
     let mib = quota.filter(|q| !q.is_empty())?.parse::<usize>().unwrap();
-    Some(((4 << 20) + guest_memory_layout::SERVICE_STACK_BYTES, mib * 256 * 4112))
+    Some(((4 << 20) + guest_memory_layout::SERVICE_PRIVATE_BYTES, mib * 256 * 4112))
 }
 
 fn reserve_service_storage(ram: &GuestRam, image: &[u8]) {
@@ -1287,7 +1287,7 @@ fn peer_service_writable_segments_have_private_backing() {
         }
     }
     let high = 4 << 20;
-    for page in (high..high + guest_memory_layout::SERVICE_STACK_BYTES).step_by(PAGE) {
+    for page in (high..high + guest_memory_layout::SERVICE_PRIVATE_BYTES).step_by(PAGE) {
         assert_eq!(tables[0].permissions(page), 3);
         assert_eq!(tables[1].permissions(page), 3);
         assert_ne!(MAIN.physical(page).unwrap(), PEER.physical(page).unwrap());
@@ -1928,7 +1928,7 @@ fn check_private_service_grants(service_tables: &[ExtendedPageTable; 2]) {
         reserve_service_storage(ram, image);
         ept.init(ram, DomainKind::Service, image).expect("additional service ELF load");
         if core::ptr::eq(ram, &SERVICES[0]) {
-            let end = (4 << 20) + guest_memory_layout::SERVICE_STACK_BYTES;
+            let end = (4 << 20) + guest_memory_layout::SERVICE_PRIVATE_BYTES;
             assert_eq!(ept.permissions(end), 0);
             if guest_memory_layout::LARGE_SERVICE_STACK {
                 assert_eq!(ram.start(DomainKind::Service).1 as usize + 8, end);
@@ -1936,7 +1936,7 @@ fn check_private_service_grants(service_tables: &[ExtendedPageTable; 2]) {
             }
         } else if guest_memory_layout::LOOPBACK_SERVICE {
             if let Some(mib) = LAUNCH.loopback_tmpfs_mib.filter(|v| !v.is_empty()) {
-                let end = (4 << 20) + guest_memory_layout::SERVICE_STACK_BYTES + mib.parse::<usize>().unwrap() * 256 * 4112;
+                let end = (4 << 20) + guest_memory_layout::SERVICE_PRIVATE_BYTES + mib.parse::<usize>().unwrap() * 256 * 4112;
                 assert_eq!(ept.permissions(end - 1), 3);
                 assert_eq!(ept.permissions(end), 0);
                 assert!(ram.write(end - 1, &[1]));
@@ -2064,16 +2064,16 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     let refs = endpoint.socket_control().mapped_files.first().unwrap();
     assert_eq!(refs.load(Acquire), 2);
     assert_eq!(ept.permissions(addr), 3);
-    if guest_memory_layout::SERVICE_STACK_BYTES != 0 {
+    if guest_memory_layout::SERVICE_PRIVATE_BYTES != 0 {
         assert!(SERVICE.write((4 << 20) + PAGE - 1, b"xy"));
     }
     assert!(CLIENT.write(addr + PAGE - 1, b"ab"));
     let mut data = [0; 2];
-    if guest_memory_layout::SERVICE_STACK_BYTES != 0 {
+    if guest_memory_layout::SERVICE_PRIVATE_BYTES != 0 {
         assert!(SERVICE.read((4 << 20) + PAGE - 1, &mut data));
         assert_eq!(&data, b"xy");
     }
-    assert!(SERVICE.read((4 << 20) + guest_memory_layout::SERVICE_STACK_BYTES + PAGE - 1, &mut data));
+    assert!(SERVICE.read((4 << 20) + guest_memory_layout::SERVICE_PRIVATE_BYTES + PAGE - 1, &mut data));
     assert_eq!(&data, b"ab");
     assert!(CLIENT.read(alias + PAGE - 1, &mut data));
     assert_eq!(&data, b"ab");

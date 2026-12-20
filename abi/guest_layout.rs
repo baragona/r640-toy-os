@@ -178,10 +178,14 @@ pub const SERVICE_STACK_BYTES: usize = if !LARGE_SERVICE_STACK { 0 }
 
 // The two service page directories cover 2 GiB. Storage follows the
 // guarded stack at 4 MiB and uses two index words per 4 KiB data block.
+// A private directory workspace precedes the optional high stack. Neither
+// region belongs to the tmpfs grant shared with application VMs.
+pub const SERVICE_DIRECTORY_BYTES: usize = 4 * crate::resource_manager_calls::CONTROL_BYTES;
+pub const SERVICE_PRIVATE_BYTES: usize = SERVICE_DIRECTORY_BYTES + SERVICE_STACK_BYTES;
 pub const SERVICE_STORAGE_BASE: usize = 4 << 20;
 pub const TMPFS_BYTES_PER_MIB: usize = 256 * (4096 + 2 * size_of::<usize>());
 pub const MAX_TMPFS_MIB: usize =
-    ((2usize << 30) - SERVICE_STORAGE_BASE - SERVICE_STACK_BYTES) / TMPFS_BYTES_PER_MIB;
+    ((2usize << 30) - SERVICE_STORAGE_BASE - SERVICE_PRIVATE_BYTES) / TMPFS_BYTES_PER_MIB;
 
 #[test]
 fn metadata_accounts_for_large_directory_grants() {
@@ -190,7 +194,7 @@ fn metadata_accounts_for_large_directory_grants() {
     assert_eq!(tmpfs_directory_count(8192, dirs), 4096);
     assert_eq!(metadata_units(Some("8192"), dirs), 8192);
     assert_eq!(metadata_units(Some("192"), dirs), 4192);
-    let end = SERVICE_STORAGE_BASE + SERVICE_STACK_BYTES + MAX_TMPFS_MIB * TMPFS_BYTES_PER_MIB;
+    let end = SERVICE_STORAGE_BASE + SERVICE_PRIVATE_BYTES + MAX_TMPFS_MIB * TMPFS_BYTES_PER_MIB;
     assert!(end <= 2usize << 30 && end + TMPFS_BYTES_PER_MIB > 2usize << 30);
 }
 

@@ -25,3 +25,66 @@ pub(crate) fn temporary_blocks() -> &'static crate::file_storage::tmpfs_file_sto
         unsafe { &container_storage }
     }
 }
+
+// Service-private scratch has the same lifetime as this guest. The monitor
+// fills the header and directory before entry and never maps the payload here.
+#[cfg(not(test))]
+mod runtime_directory {
+    use core::mem::{MaybeUninit, size_of};
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use crate::file_storage::{DirectoryStorage, ImageDirectory, SpecialEntry};
+    use toy_abi::{guest_layout::SERVICE_DIRECTORY_BYTES, image_directory::{ImageDirectoryView, ROW_BYTES},
+        resource_manager_calls::CONTROL_BYTES};
+
+    const ENTRIES: usize = CONTROL_BYTES / ROW_BYTES;
+
+    #[repr(C)]
+    struct DirectoryWorkspace {
+        length: usize,
+        payload_bytes: u64,
+        directory: [u8; CONTROL_BYTES],
+        paths: [u8; CONTROL_BYTES + 2 * ENTRIES],
+        special: [MaybeUninit<SpecialEntry>; ENTRIES],
+        links: [MaybeUninit<(&'static [u8], &'static [u8])>; ENTRIES],
+        files: [MaybeUninit<(&'static str, u64)>; ENTRIES],
+        directories: [MaybeUninit<(usize, &'static str)>; ENTRIES],
+        executables: [MaybeUninit<&'static str>; ENTRIES],
+    }
+
+    const _: () = assert!(size_of::<DirectoryWorkspace>() <= SERVICE_DIRECTORY_BYTES);
+
+    fn initialize<T: Copy>(items: &mut [MaybeUninit<T>], value: T) -> &mut [T] {
+        for item in &mut *items { item.write(value); }
+        // SAFETY: every element was initialized above with a valid T.
+        unsafe { items.assume_init_mut() }
+    }
+
+    pub(crate) fn take_directory() -> Option<ImageDirectory> {
+        static TAKEN: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" {
+            static mut service_directory: DirectoryWorkspace;
+        }
+        assert!(!TAKEN.swap(true, Ordering::Relaxed));
+        let location = core::ptr::addr_of_mut!(service_directory);
+        // SAFETY: the linker reserves this aligned workspace at the beginning
+        // of private service storage, below the stack. Only integers and bytes
+        // need initialization at entry. TAKEN makes this borrow unique.
+        let workspace = unsafe { &mut *location };
+        if workspace.length == 0 { return None; }
+        let directory = ImageDirectoryView::parse(
+            &workspace.directory[..workspace.length], workspace.payload_bytes,
+        ).expect("invalid service directory");
+        let storage = DirectoryStorage {
+            paths: &mut workspace.paths,
+            special: initialize(&mut workspace.special, SpecialEntry::default()),
+            links: initialize(&mut workspace.links, (b"", b"")),
+            files: initialize(&mut workspace.files, ("", 0)),
+            directories: initialize(&mut workspace.directories, (0, "")),
+            executables: initialize(&mut workspace.executables, ""),
+        };
+        Some(storage.mount(&directory, b"/").expect("invalid image metadata"))
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) use runtime_directory::take_directory;

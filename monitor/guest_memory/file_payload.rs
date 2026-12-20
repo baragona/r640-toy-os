@@ -156,6 +156,15 @@ impl RuntimeFiles {
         Some((core::str::from_utf8(file.path).ok()?, payload.get(start..end)?))
     }
 
+    // Copy only directory metadata into the service before VM entry.
+    pub(super) fn publish_directory(&self, workspace: &[core::sync::atomic::AtomicU8]) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let bytes = self.directory_len.to_le_bytes().into_iter()
+            .chain((self.used - self.directory_len).to_le_bytes())
+            .chain(self.bytes[..self.directory_len].iter().copied());
+        for (target, value) in workspace.iter().zip(bytes) { target.store(value, Relaxed); }
+    }
+
     pub(super) fn clear(&mut self) {
         self.bytes[..self.used].fill(0);
         self.used = 0;
