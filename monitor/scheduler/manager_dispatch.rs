@@ -268,7 +268,7 @@ impl ResourceManagerState {
                 continue;
             }
             if DOMAIN_KINDS[vm].uses_guest_kernel() {
-                thread_group(vm).wait(|group| group.retire_group());
+                thread_group(vm).wait(|group| group.discard_process());
             }
             let page_pool_index = self.page_pools[vm].map(|lease| lease.page_pool_index);
             if let Some(pages) = EPTS[vm].wait(|ept| ept.reclaim(&RAM[vm], page_pool_index))? {
@@ -300,6 +300,7 @@ impl ResourceManagerState {
             });
             if !shared {
                 endpoints.reset_retired();
+                thread_group::release_deferred_helpers(endpoints);
                 if self.created[QUEUE_BASES[vm]] { endpoints.withdraw_ethernet()?; }
             }
         }

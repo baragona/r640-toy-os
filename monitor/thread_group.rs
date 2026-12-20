@@ -97,19 +97,36 @@ static PROCESS_POOLS: [helper_thread_pool::ThreadPool; super::guest_memory_layou
     pools
 };
 
-fn helper_pool(ram: &GuestRam, leader: usize) -> Option<&'static helper_thread_pool::ThreadPool> {
-    use super::guest_memory_layout;
-    if guest_memory_layout::LAUNCH.has_fork_pool() {
-        if guest_memory_layout::APPLICATION_CHILDREN != 0 && leader >= guest_memory_layout::fork_vm_endpoint_index(0)
-            && core::ptr::eq(ram.rpc_endpoints(), &super::guest_memory::APPLICATION_ENDPOINTS) {
-            return Some(&APPLICATION_HELPERS);
-        }
-        if core::ptr::eq(ram.rpc_endpoints(), &super::guest_memory::PEER_ENDPOINTS) { return Some(&HELPERS); }
-        let process_index = super::guest_memory::PROCESS_ENDPOINT_TABLES.iter().position(|&b| core::ptr::eq(b, ram.rpc_endpoints()))?;
-        return (guest_memory_layout::PROCESS_LAYOUTS[process_index].fork_vms != 0).then_some(&PROCESS_POOLS[process_index]);
+// Resolve the pool by the private RPC table, both when lending helpers and
+// when cancelling replies that can never arrive after service teardown.
+fn endpoint_pool(table: &super::guest_memory::RpcEndpointTable) -> Option<&'static helper_thread_pool::ThreadPool> {
+    use super::{guest_memory, guest_memory_layout as layout};
+    if !layout::LAUNCH.has_fork_pool() {
+        return (layout::FORK_VM_COUNT != 0 && core::ptr::eq(table, &guest_memory::APPLICATION_ENDPOINTS))
+            .then_some(&HELPERS);
     }
-    (guest_memory_layout::FORK_VM_COUNT != 0 && (leader == 2 || leader == guest_memory_layout::core_thread_endpoint_index(0)
-        || leader >= guest_memory_layout::fork_vm_endpoint_index(0))).then_some(&HELPERS)
+    if core::ptr::eq(table, &guest_memory::APPLICATION_ENDPOINTS) {
+        return (layout::APPLICATION_CHILDREN != 0).then_some(&APPLICATION_HELPERS);
+    }
+    if core::ptr::eq(table, &guest_memory::PEER_ENDPOINTS) { return Some(&HELPERS); }
+    let index = guest_memory::PROCESS_ENDPOINT_TABLES.iter().position(|&other| core::ptr::eq(table, other))?;
+    (layout::PROCESS_LAYOUTS[index].fork_vms != 0).then_some(&PROCESS_POOLS[index])
+}
+
+fn helper_pool(ram: &GuestRam, leader: usize) -> Option<&'static helper_thread_pool::ThreadPool> {
+    use super::guest_memory_layout as layout;
+    let pool = endpoint_pool(ram.rpc_endpoints())?;
+    let fork = leader >= layout::fork_vm_endpoint_index(0);
+    if layout::LAUNCH.has_fork_pool() {
+        return (fork || !core::ptr::eq(pool, &APPLICATION_HELPERS)).then_some(pool);
+    }
+    (fork || leader == 2 || leader == layout::core_thread_endpoint_index(0)).then_some(pool)
+}
+
+/// Called only after all clients and the service have lost their mappings
+/// and the manager has cleared the private request and reply pages.
+pub(super) fn release_deferred_helpers(table: &super::guest_memory::RpcEndpointTable) {
+    if let Some(pool) = endpoint_pool(table) { pool.reclaim(|_| true); }
 }
 
 
@@ -547,6 +564,23 @@ impl ThreadGroup {
         }
         self.retire_group();
         true
+    }
+
+    // Final container teardown differs from exec and supervised relaunch.
+    // Keep cancelled RPCs quarantined until the service is fenced. Clear
+    // contexts in place to avoid a full thread group on the monitor stack.
+    pub fn discard_process(&mut self) {
+        self.retire_group();
+        for context in &mut self.contexts { *context = ScheduledThread::empty(); }
+        self.admitted.fill(false);
+        self.active = 0;
+        self.next_id = 2;
+        self.parent = None;
+        self.running_subprocess = None;
+        self.pending_inheritance = None;
+        self.children = child_processes::ChildTable::new();
+        self.child_notice = None;
+        self.futexes = futex_queue::FutexQueue::new();
     }
 
     pub fn retire_group(&mut self) {

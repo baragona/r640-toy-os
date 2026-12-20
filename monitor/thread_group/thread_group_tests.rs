@@ -935,3 +935,20 @@ fn process_term_wait_accepts_a_masked_parent_signal_once() {
     assert_eq!(bytes, sender_info(SIGTERM, SI_USER, 77));
     assert_eq!(group.request_signal(&RAM, FatalSignal::Terminated, 78), TermAction::Deferred);
 }
+
+#[test]
+fn container_stop_discards_thread_state_and_admission() {
+    let mut group = ThreadGroup::with_endpoint(0, 2);
+    group.next_id = 91;
+    group.running_subprocess = Some(4);
+    group.contexts[1].id = ThreadId(90);
+    group.contexts[1].guest_ticks = 999;
+    assert!(group.select_live(1, ThreadId(90)));
+    group.discard_process();
+    assert_eq!(group.live_mask(), 0);
+    assert_eq!(group.active, 0);
+    assert_eq!(group.next_id, 2);
+    assert_eq!(group.running_subprocess, None);
+    assert!(group.admitted.iter().all(|&enabled| !enabled));
+    assert!(group.contexts.iter().all(|thread| thread.guest_ticks == 0));
+}
