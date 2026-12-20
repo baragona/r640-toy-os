@@ -19,6 +19,7 @@ use super::{
 };
 
 pub(super) struct ResourceManagerState {
+    pub(super) storage: guest_memory::ServiceStoragePool<VM_COUNT>,
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments<VCPUS>,
     containers: rights::ContainerTable<VM_COUNT>,
     exec_request: exec_arguments::ExecArguments,
@@ -31,6 +32,7 @@ pub(super) struct ResourceManagerState {
     authority: RightTable<{ MANAGER_HANDLES }>,
 }
 pub(super) static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(ResourceManagerState {
+    storage: guest_memory::ServiceStoragePool::new(),
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments::new(),
     containers: rights::ContainerTable::new(),
     exec_request: exec_arguments::ExecArguments::new(),
@@ -268,7 +270,9 @@ impl ResourceManagerState {
                 thread_group(vm).wait(|group| group.retire_group());
             }
             let page_pool_index = self.page_pools[vm].map(|lease| lease.page_pool_index);
-            EPTS[vm].wait(|ept| ept.reclaim(&RAM[vm], page_pool_index))?;
+            if let Some(pages) = EPTS[vm].wait(|ept| ept.reclaim(&RAM[vm], page_pool_index))? {
+                self.storage.release(pages)?;
+            }
             for id in QUEUE_BASES[vm]..QUEUE_BASES[vm + 1] {
                 if !self.created[id] {
                     continue;
@@ -472,6 +476,9 @@ impl ResourceManagerState {
             if let Some(reservation) = self.page_pools[vm] {
                 RAM[vm].assign_page_pool(reservation.page_pool_index)?;
                 RAM[vm].set_heap_budget(reservation.heap);
+            }
+            if DOMAIN_KINDS[vm] == DomainKind::Service {
+                self.storage.assign(&RAM[vm], super::service_image(vm)?)?;
             }
             let (size, pointer) = initialize_image(vm, u64::from(argument), false)?;
             if DOMAIN_KINDS[vm] == DomainKind::NicDriver {

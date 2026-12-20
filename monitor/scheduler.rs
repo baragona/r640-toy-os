@@ -251,7 +251,7 @@ pub(crate) fn reserve_guest_memory(
         if *role != DomainKind::Service {
             continue;
         }
-        ram.reserve_service_memory(service_image(vm)?, &mut allocate)?;
+        MANAGER.wait(|manager| manager.storage.provision(ram, service_image(vm)?, &mut allocate))?;
     }
     Some(())
 }

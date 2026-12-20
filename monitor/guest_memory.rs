@@ -10,6 +10,9 @@ use super::{guest_memory_layout::DomainKind, jit_reservation};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 mod timed_endpoints;
+mod service_storage;
+pub(super) use service_storage::ServiceStoragePool;
+use service_storage::FreeServicePages;
 mod private_frames;
 pub mod file_payload;
 #[cfg(not(test))]
@@ -499,6 +502,7 @@ enum FileSource {
 
 #[derive(Clone, Copy)]
 struct StorageGrant {
+    backing: &'static [AtomicU8],
     metadata: &'static [AtomicU8],
     data: &'static [AtomicU8],
     // Hardware leaf tables are built before publication and never guest-mapped.
@@ -565,64 +569,17 @@ impl GuestRam {
             #[cfg(test)] None,
         )
     }
-    // A service with no filesystem quota still needs its own guarded stack.
-    pub(super) fn reserve_service_memory(&self, elf: &[u8], allocate: impl FnOnce(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
-        let (_, quota) = self.rpc_endpoints().storage_budget();
-        let quota = quota.filter(|s| !s.is_empty());
-        let metadata = service_metadata(elf)?;
-        self.reserve_service_pages(quota, metadata, allocate)?;
-        if quota.is_some() { self.publish_file_data()?; }
-        Some(())
-    }
-    pub(super) fn reserve_storage(&self, mib: Option<&str>, allocate: impl FnOnce(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
-        self.reserve_service_pages(mib, &[], allocate)
-    }
-    fn reserve_service_pages(&self, mib: Option<&str>, metadata: &[u8], allocate: impl FnOnce(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
-        let mib = match mib {
-            Some(value) => value.parse::<usize>().ok().filter(|n| (1..=super::guest_memory_layout::MAX_TMPFS_MIB).contains(n))?,
-            None if SERVICE_STACK_BYTES == 0 && metadata.is_empty() => return Some(()),
-            None => 0,
-        };
-        // Each 4 KiB payload carries two index words. A whole MiB of payload
-        // and its indexes together occupy a whole number of firmware pages.
-        let bytes = SERVICE_STACK_BYTES + mib * super::guest_memory_layout::TMPFS_BYTES_PER_MIB;
-        self.10.wait(|storage| {
-            if storage.is_some() { return None; }
-            let extra = if metadata.is_empty() { 0 } else { PAGE + metadata.len().checked_next_multiple_of(PAGE)? };
-            let mapped = bytes.checked_add(extra)?;
-            if mapped > (2 << 30) - HIGH_BASE { return None; }
-            let total = mapped + mapped.div_ceil(STACK_TOP) * PAGE;
-            let pages = allocate(total)?;
-            if pages.len() != total || pages.as_ptr() as usize % PAGE != 0 { return None; }
-            let (frames, leaves) = pages.split_at_mut(mapped);
-            for byte in leaves.iter_mut() { *byte.get_mut() = 0; }
-            for (i, page) in frames.chunks_exact(PAGE).enumerate() {
-                let perms = match (i * PAGE).cmp(&bytes) {
-                    core::cmp::Ordering::Less => EptPermissions::Write,
-                    core::cmp::Ordering::Equal => continue, // unmapped guard
-                    core::cmp::Ordering::Greater => EptPermissions::Read,
-                };
-                let bits = page.as_ptr() as u64 | WB | perms as u64;
-                for (dst, byte) in leaves[i*8..][..8].iter_mut().zip(bits.to_le_bytes()) { *dst.get_mut() = byte; }
-            }
-            let (data, tail) = frames.split_at_mut(bytes);
-            for byte in tail.iter_mut() { *byte.get_mut() = 0; }
-            let target = if tail.is_empty() { tail } else { &mut tail[PAGE..] };
-            for (dst, byte) in target.iter_mut().zip(metadata) { *dst.get_mut() = *byte; }
-            *storage = Some(StorageGrant { data, leaves, metadata: &target[..metadata.len()] });
-            Some(())
-        })
-    }
     // Called after the service and its clients have all detached. The
     // published tmpfs view excludes the private service stack.
-    fn revoke_storage(&self) {
-        let Some(grant) = self.10.wait(|storage| storage.take()) else { return; };
+    fn revoke_storage(&self) -> Option<FreeServicePages> {
+        let grant = self.10.wait(|storage| storage.take())?;
         self.rpc_endpoints().file_data.wait(|data| {
             if data.is_some_and(|view| view.as_ptr() == grant.filesystem().as_ptr()) {
                 *data = None;
             }
         });
-        for byte in grant.leaves.iter().chain(grant.data).chain(grant.metadata) { byte.store(0, Relaxed); }
+        for byte in grant.backing { byte.store(0, Relaxed); }
+        Some(FreeServicePages(grant.backing))
     }
 
     pub(super) fn publish_file_data(&self) -> Option<()> {
@@ -1496,20 +1453,20 @@ impl ExtendedPageTable {
 
     // The scheduler holds the translation gate after all vCPUs have detached.
     // Revoke every leaf before publishing the bank to another address space.
-    pub(super) fn reclaim(&mut self, ram: &GuestRam, expected: Option<usize>) -> Option<()> {
+    pub(super) fn reclaim(&mut self, ram: &GuestRam, expected: Option<usize>) -> Option<Option<FreeServicePages>> {
         use core::sync::atomic::Ordering::{Acquire, Release};
         if ram.3.load(Acquire) != expected.unwrap_or(usize::MAX) { return None; }
         self.scrub(ram, MemoryReset::Reclaim)?;
         self.root = EptDirectory::empty();
         self.storage = None;
-        ram.revoke_storage();
+        let storage = ram.revoke_storage();
         ram.11.wait(|ranges| *ranges = SparsePages::EMPTY);
         if let Some(page_pool_index) = expected {
             let claimed = BANK_CLAIMED.get(page_pool_index)?;
             ram.3.store(usize::MAX, Release);
             claimed.store(false, Release);
         }
-        Some(())
+        Some(storage)
     }
 
     fn scrub(&mut self, ram: &GuestRam, reset: MemoryReset) -> Option<()> {

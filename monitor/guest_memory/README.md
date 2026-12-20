@@ -27,3 +27,5 @@ publishing user PTEs. Fork installs grants for inherited mappings, including
 hidden sparse backing and PROT_NONE pages. Fixed EPTs still grant the bounded
 heap at load time. A page once exposed counts toward the next exec scrub even
 after munmap. Returning a memory allocation to the pool clears it in full.
+
+- [service_storage.rs](service_storage.rs) leases zeroed service stacks and tmpfs storage from the manager’s pool. Each lease rebuilds the EPT leaves and read-only metadata for its image.
