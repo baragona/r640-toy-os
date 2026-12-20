@@ -181,6 +181,7 @@ RUN cd ipc/loom_models && RUSTFLAGS='--cfg loom' cargo test --locked --release &
       -Cllvm-args=-sanitizer-coverage-pc-table && \
     target/debug/records -seed=1 -runs=100000 -max_len=512
 RUN --mount=type=bind,target=/checkout cd /checkout && \
+    CARGO_TARGET_DIR=/tmp/import-check cargo test --locked -p resource-manager --lib && \
     python3 -B guest_build/test_workspace.py && \
     python3 -B -m unittest discover -s diagnostics && \
     python3 -B -m unittest discover -s workloads
