@@ -29,6 +29,7 @@ pub struct StreamPage {
     published: AtomicU32,
     acknowledged: AtomicU32,
     payload: [AtomicU8; CAPACITY],
+    reserved: [AtomicU8; 4096 - CAPACITY - 8],
 }
 const _: () = assert!(size_of::<StreamPage>() == 4096 && CAPACITY.is_power_of_two());
 
@@ -37,6 +38,7 @@ impl StreamPage {
         Self {
             published: AtomicU32::new(0), acknowledged: AtomicU32::new(0),
             payload: [const { AtomicU8::new(0) }; CAPACITY],
+            reserved: [const { AtomicU8::new(0) }; 4096 - CAPACITY - 8],
         }
     }
 }
@@ -44,7 +46,7 @@ impl StreamPage {
 // Only services negotiate reuse. Keep their control words off the
 // individually mappable pages containing data and connection positions.
 #[repr(C, align(4096))]
-pub struct StreamFlags([AtomicU8; StreamId::COUNT]);
+pub struct StreamFlags([AtomicU8; 4096]);
 
 #[repr(C)]
 pub struct StreamEndpoints {
@@ -53,13 +55,26 @@ pub struct StreamEndpoints {
 }
 impl StreamEndpoints {
     pub const PAGES: usize = super::STREAM_ENDPOINT_PAGES;
+    /// Both services have lost their mappings. Clear even the unused bytes
+    /// of guest-writable pages before handing them to a different pair.
+    #[cfg(not(target_os = "none"))]
+    pub fn reset_retired(&self) {
+        for page in &self.data {
+            page.published.store(0, Relaxed);
+            page.acknowledged.store(0, Relaxed);
+            for byte in page.payload.iter().chain(&page.reserved) { byte.store(0, Relaxed); }
+        }
+        for byte in &self.flags.0 { byte.store(0, Relaxed); }
+    }
+
     pub const fn empty() -> Self {
         Self {
             data: [const { StreamPage::empty() }; StreamId::COUNT],
-            flags: StreamFlags([const { AtomicU8::new(0) }; StreamId::COUNT]),
+            flags: StreamFlags([const { AtomicU8::new(0) }; 4096]),
         }
     }
 }
+const _: () = assert!(StreamId::COUNT <= 4096);
 const _: () = assert!(size_of::<StreamEndpoints>() == StreamEndpoints::PAGES * 4096);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -87,15 +102,15 @@ pub struct StreamProgress {
 pub struct StreamData<'a> {
     own: &'a StreamPage,
     peer: &'a StreamPage,
-    control: Option<&'a super::shared_region::RegionControl>,
+    control: Option<(&'a super::shared_region::RegionControl, u32)>,
 }
 
 impl<'a> StreamData<'a> {
     pub fn granted(own: &'a StreamPage, peer: &'a StreamPage, control: &'a super::shared_region::RegionControl) -> Self {
-        Self { own, peer, control: Some(control) }
+        Self { own, peer, control: Some((control, control.snapshot().generation)) }
     }
 
-    fn revoked(&self) -> bool { self.control.is_some_and(|page| !page.pair_live()) }
+    fn revoked(&self) -> bool { self.control.is_some_and(|(page, generation)| page.pair_generation() != Some(generation)) }
 
     fn outgoing(&self) -> RingWriter<'_, 1> {
         RingWriter { bytes: &self.own.payload, published: &self.own.published, readers: [&self.peer.acknowledged] }
@@ -111,6 +126,7 @@ impl<'a> StreamData<'a> {
 
     pub fn write_progress(&self, bytes: &[u8]) -> Result<RingTransfer, StreamError> {
         if bytes.is_empty() { return Ok(RingTransfer::default()); }
+        if self.revoked() { return Err(StreamError::BrokenPipe); }
         let write = self.outgoing().write_progress(bytes, || !self.revoked())
             .map_err(|_| StreamError::InvalidRingPosition)?.ok_or(StreamError::BrokenPipe)?;
         if write.bytes == 0 { Err(StreamError::WouldBlock) } else { Ok(write) }
@@ -122,6 +138,7 @@ impl<'a> StreamData<'a> {
 
     fn read_progress(&self, out: &mut [u8], peek: bool, closed: bool) -> Result<RingTransfer, StreamError> {
         if out.is_empty() { return Ok(RingTransfer::default()); }
+        if self.revoked() { return Ok(RingTransfer::default()); }
         let Some(read) = self.incoming().read_progress(out, peek, || !self.revoked())
             .map_err(|_| StreamError::InvalidRingPosition)? else { return Ok(RingTransfer::default()) };
         if read.bytes == 0 && !closed { Err(StreamError::WouldBlock) } else { Ok(read) }
@@ -164,6 +181,7 @@ impl<'a> LocalStream<'a> {
     }
 
     pub fn set_listening(&self, listening: bool) {
+        if self.revoked() { return; }
         if listening { self.local_state.fetch_or(LISTENING, Release); }
         else { self.local_state.fetch_and(!LISTENING, Release); }
     }
@@ -171,6 +189,7 @@ impl<'a> LocalStream<'a> {
     // Only the final descriptor close releases an endpoint. A half-close or
     // shutdown(SHUT_RDWR) still leaves the application holding its descriptor.
     pub fn release(&self) {
+        if self.revoked() { return; }
         self.local_state.fetch_or(READ_CLOSED | WRITE_CLOSED | RELEASED, Release);
     }
 
@@ -292,8 +311,8 @@ impl<'a> LocalStream<'a> {
         self.data.read_progress(out, peek, closed)
     }
 
-    pub fn shutdown_write(&self) { self.local_state.fetch_or(WRITE_CLOSED, Release); }
-    pub fn shutdown_read(&self) { self.local_state.fetch_or(READ_CLOSED, Release); }
+    pub fn shutdown_write(&self) { if self.revoked() { return; } self.local_state.fetch_or(WRITE_CLOSED, Release); }
+    pub fn shutdown_read(&self) { if self.revoked() { return; } self.local_state.fetch_or(READ_CLOSED, Release); }
 }
 
 #[cfg(test)]

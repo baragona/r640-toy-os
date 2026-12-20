@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-// Membership/generation control word for static shared regions and broadcast byte_rings;
+// Membership/generation control word for shared regions and broadcast byte_rings;
 // the monitor records departures so survivors stop waiting on them.
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
@@ -8,10 +8,11 @@ use loom::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
 use core::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
 
 // One atomic snapshot prevents mixing an old membership with a new generation.
-// Static grants only lose members, so at most 32 increments are possible.
+// Only original two-party grants can be renewed. Remember the original
+// membership so a shrinking broadcast never becomes a duplex stream.
 // Loom models ordering only. Its coroutine stack cannot hold page-aligned values.
 #[cfg_attr(not(loom), repr(C, align(4096)))]
-pub struct RegionControl(AtomicU64);
+pub struct RegionControl(AtomicU64, u32);
 const GENERATION_STEP: u64 = 1 << 32;
 const PAIR: u32 = 0b11;
 #[cfg(not(loom))]
@@ -33,11 +34,11 @@ impl RegionControl {
     #[cfg(not(loom))]
     pub const fn new(members: u32) -> Self {
         assert!(members.count_ones() >= 2);
-        Self(AtomicU64::new(GENERATION_STEP | members as u64))
+        Self(AtomicU64::new(GENERATION_STEP | members as u64), members)
     }
 
     #[cfg(loom)]
-    pub fn new(members: u32) -> Self { Self(AtomicU64::new(GENERATION_STEP | members as u64)) }
+    pub fn new(members: u32) -> Self { Self(AtomicU64::new(GENERATION_STEP | members as u64), members) }
 
     #[cfg(not(loom))]
     pub const fn pair() -> Self { Self::new(PAIR) }
@@ -47,7 +48,23 @@ impl RegionControl {
         RegionSnapshot { members: word as u32, generation: (word >> 32) as u32 }
     }
 
-    pub fn pair_live(&self) -> bool { self.snapshot() == (RegionSnapshot { members: PAIR, generation: 1 }) }
+    pub fn pair_generation(&self) -> Option<u32> {
+        let state = self.snapshot();
+        (self.1 == PAIR && state.members == PAIR).then_some(state.generation)
+    }
+
+    pub fn pair_live(&self) -> bool { self.pair_generation().is_some() }
+
+    /// Manager only, after both address spaces are withdrawn and all pages
+    /// scrubbed. Leave room for two more departures without wrapping.
+    #[cfg(not(target_os = "none"))]
+    pub fn renew_pair(&self, retired: RegionSnapshot) -> Option<()> {
+        if self.1 != PAIR || retired.members != 0 { return None; }
+        retired.generation.checked_add(3)?;
+        let old = u64::from(retired.generation) << 32;
+        let new = (old + GENERATION_STEP) | u64::from(PAIR);
+        self.0.compare_exchange(old, new, AcqRel, Acquire).ok().map(|_| ())
+    }
 
     // Monitor only. Simultaneous exits may arrive on different cores.
     pub fn depart(&self, member: u32) {
@@ -178,4 +195,24 @@ fn retired_endpoints_cannot_drain_a_queued_record() {
         assert_eq!(other.receive_broadcast(&control, 2, &mut out), Ok(live.then_some(1)));
         assert_eq!(out, [if live { 42 } else { 99 }]);
     }
+}
+
+#[cfg(all(test, not(loom)))]
+#[test]
+fn renewal_requires_the_current_empty_pair_and_space_for_both_departures() {
+    let pair = RegionControl::pair();
+    pair.depart(0);
+    assert_eq!(pair.renew_pair(pair.snapshot()), None);
+    pair.depart(1);
+    let retired = pair.snapshot();
+    pair.renew_pair(retired).unwrap();
+    assert_eq!(pair.pair_generation(), Some(retired.generation + 1));
+    pair.depart(1);
+    pair.depart(0);
+    assert_eq!(pair.renew_pair(retired), None);
+    let broadcast = RegionControl::new(7);
+    for member in 0..3 { broadcast.depart(member); }
+    assert_eq!(broadcast.renew_pair(broadcast.snapshot()), None);
+    let exhausted = RegionControl(AtomicU64::new(u64::from(u32::MAX - 2) << 32), PAIR);
+    assert_eq!(exhausted.renew_pair(exhausted.snapshot()), None);
 }

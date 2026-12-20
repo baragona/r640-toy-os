@@ -8,9 +8,29 @@ use super::{CLOCK, CommandLine, StreamEndpoints, timed_endpoints};
 
 /// A point-to-point Ethernet grant. Each service writes its transmit page and
 /// reads the other end's transmit page. Neither end receives a physical NIC.
-pub struct EthernetPair(pub(super) [RpcPage; 2], pub(super) toy_ipc::shared_region::RegionControl, pub(super) [StreamEndpoints; 2]);
+pub struct EthernetPair(pub(super) [RpcPage; 2], pub(super) toy_ipc::shared_region::RegionControl, pub(super) [StreamEndpoints; 2],
+    // Private to the monitor. A departed service may still have live
+    // translations until its last vCPU and EPT have been reclaimed.
+    AtomicU8);
 impl EthernetPair {
-    pub const fn new() -> Self { Self([const { RpcPage::empty() }; 2], toy_ipc::shared_region::RegionControl::pair(), [const { StreamEndpoints::empty() }; 2]) }
+    pub const fn new() -> Self { Self([const { RpcPage::empty() }; 2], toy_ipc::shared_region::RegionControl::pair(), [const { StreamEndpoints::empty() }; 2], AtomicU8::new(0)) }
+
+    // Called serially by the manager. Neither a departure nor one fenced
+    // mapping alone authorizes writes to the surviving peer's pages.
+    fn withdraw(&self, end: EthernetEnd) -> Option<()> {
+        let bit = 1 << end as u8;
+        let retired = self.1.snapshot();
+        if retired.members & u32::from(bit) != 0 { return None; }
+        let previous = self.3.fetch_or(bit, Relaxed);
+        if previous & bit != 0 { return None; }
+        if previous == 0 { return Some(()); }
+        if retired.members != 0 { return None; }
+        for page in &self.0 { page.reset_retired(); }
+        for streams in &self.2 { streams.reset_retired(); }
+        self.1.renew_pair(retired)?;
+        self.3.store(0, Relaxed);
+        Some(())
+    }
 }
 #[derive(Clone, Copy)]
 pub enum EthernetEnd { First, Second }
@@ -126,6 +146,15 @@ impl RpcEndpointTable {
             command.wait(|line| *line = CommandLine::new());
         }
         for page in &self.pages { page.reset_retired(); }
+    }
+
+    pub(crate) fn withdraw_ethernet(&self) -> Option<()> {
+        for grant_index in 0..3 {
+            if let Some((pair, end)) = self.grant(grant_index) {
+                pair.withdraw(end)?;
+            }
+        }
+        Some(())
     }
 
     pub fn close_ethernet(&self) {
@@ -308,4 +337,33 @@ fn service_retirement_scrubs_local_rpc_without_resetting_shared_ethernet() {
     assert!(!TABLE.service_wait.is_parked());
     TABLE.timed_endpoints.visit(|_| panic!("retired timer"));
     assert_eq!(PAIR.0[0].canary.load(Relaxed), 42);
+}
+
+#[test]
+fn stream_pages_are_reusable_only_after_both_services_are_fenced() {
+    use guest_memory_layout::local_stream::{StreamData, StreamError};
+    static LINK: EthernetPair = EthernetPair::new();
+    static A: RpcEndpointTable = RpcEndpointTable::with_ethernet(&LINK, EthernetEnd::First);
+    static B: RpcEndpointTable = RpcEndpointTable::with_ethernet(&LINK, EthernetEnd::Second);
+    let stream = || StreamData::granted(&LINK.2[0].data[0], &LINK.2[1].data[0], &LINK.1);
+    let stale = stream();
+    for _ in 0..8 {
+        let current = stream();
+        assert_eq!(current.write(b"old"), Ok(3));
+        LINK.0[0].canary.store(73, Relaxed);
+        assert!(A.withdraw_ethernet().is_none());
+        A.close_ethernet();
+        B.close_ethernet();
+        B.withdraw_ethernet().unwrap();
+        assert!(B.withdraw_ethernet().is_none());
+        assert_eq!(LINK.0[0].canary.load(Relaxed), 73);
+        assert!(!LINK.1.pair_live());
+        A.withdraw_ethernet().unwrap();
+        assert!(LINK.1.pair_live());
+        assert_eq!(LINK.0[0].canary.load(Relaxed), 0);
+        assert_eq!(stale.write(b"x"), Err(StreamError::BrokenPipe));
+        assert_eq!(current.write(b"x"), Err(StreamError::BrokenPipe));
+        let fresh = StreamData::granted(&LINK.2[1].data[0], &LINK.2[0].data[0], &LINK.1);
+        assert_eq!(fresh.read(&mut [0; 3], false, false), Err(StreamError::WouldBlock));
+    }
 }

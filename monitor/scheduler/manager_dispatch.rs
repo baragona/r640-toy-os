@@ -297,7 +297,10 @@ impl ResourceManagerState {
                 self.created[QUEUE_BASES[other]] && !same_container(other, owner)
                     && core::ptr::eq(guest.rpc_endpoints(), endpoints)
             });
-            if !shared { endpoints.reset_retired(); }
+            if !shared {
+                endpoints.reset_retired();
+                if self.created[QUEUE_BASES[vm]] { endpoints.withdraw_ethernet()?; }
+            }
         }
         super::HANDOFFS[owner].reclaim();
         self.exec_receipts[owner] = vcpu_lifecycle::ExecReceipt::new();
