@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Randomised tests for byte_ring.rs: hostile cursors, a concurrently mutating peer
+// Randomised tests for byte_ring.rs: hostile positions, a concurrently mutating peer
 // and untrusted frame headers must keep bounds and local progress intact.
 use super::*;
 use std::{sync::mpsc::sync_channel, thread};
@@ -22,9 +22,9 @@ fn hostile_positions_preserve_bounds_and_failed_operations() {
             let pos = if seed & 1 == 0 { pos % 66 } else { pos };
             let delta = [0, 1, capacity, capacity+1, u32::MAX as usize, next(&mut seed) as usize][seed as usize % 6];
             let published = AtomicU32::new(pos.wrapping_add(delta as u32));
-            let cursor = AtomicU32::new(pos);
-            let tx = RingWriter { bytes, published: &published, readers: [&cursor] };
-            let rx = RingReader { bytes, published: &published, cursor: &cursor };
+            let acknowledged = AtomicU32::new(pos);
+            let tx = RingWriter { bytes, published: &published, readers: [&acknowledged] };
+            let rx = RingReader { bytes, published: &published, acknowledged: &acknowledged };
             let before = data.each_ref().map(|v| v.load(Relaxed));
             let mut out = [0xab; 40];
             let start = published.load(Relaxed);
@@ -43,10 +43,10 @@ fn hostile_positions_preserve_bounds_and_failed_operations() {
                 }
                 Err(_) => {
                     assert_eq!(out, [0xab; 40]);
-                    assert_eq!(tx.write(&[1]), Err(InvalidCursor));
+                    assert_eq!(tx.write(&[1]), Err(InvalidRingPosition));
                 }
             }
-            assert_eq!(cursor.load(Relaxed), pos);
+            assert_eq!(acknowledged.load(Relaxed), pos);
             assert_eq!(published.load(Relaxed), start);
             assert_eq!(before, data.each_ref().map(|v| v.load(Relaxed)));
         }
@@ -56,13 +56,13 @@ fn hostile_positions_preserve_bounds_and_failed_operations() {
 #[test]
 fn concurrent_peer_mutates_payload_and_positions() {
     // The remote writer controls the incoming bytes and the acknowledgment
-    // of the opposite byte ring. Only bounds and local cursor progress are trusted.
+    // of the opposite byte ring. Only bounds and local progress are trusted.
     let incoming = [const { AtomicU8::new(0) }; 32];
     let outgoing = [const { AtomicU8::new(0) }; 32];
     let (published, ack) = (AtomicU32::new(0), AtomicU32::new(0));
     let (sent, read) = (AtomicU32::new(0), AtomicU32::new(0));
     let tx = RingWriter { bytes: &outgoing, published: &sent, readers: [&ack] };
-    let rx = RingReader { bytes: &incoming, published: &published, cursor: &read };
+    let rx = RingReader { bytes: &incoming, published: &published, acknowledged: &read };
     let (start, batch) = sync_channel(0);
     thread::scope(|scope| {
         let (incoming, published, ack, sent, read) = (&incoming, &published, &ack, &sent, &read);
@@ -106,11 +106,11 @@ fn frame_entry_bounds_and_recovers_from_untrusted_headers() {
         let delta = [0, 1, 1, next(&mut seed)][i % 4];
         let expected_position = seen.wrapping_add(delta);
         let published = AtomicU32::new(expected_position);
-        let cursor = AtomicU32::new(seen);
+        let acknowledged = AtomicU32::new(seen);
         let n = [0, 1, 8, 12, 16, 17, u32::MAX, next(&mut seed)][next(&mut seed) as usize % 8];
         let length = AtomicU32::new(n);
-        let tx = RingWriter { bytes: &bytes, published: &published, readers: [&cursor] };
-        let rx = RingReader { bytes: &bytes, published: &published, cursor: &cursor };
+        let tx = RingWriter { bytes: &bytes, published: &published, readers: [&acknowledged] };
+        let rx = RingReader { bytes: &bytes, published: &published, acknowledged: &acknowledged };
         if delta != 0 {
             assert!(!tx.write_frame(&[2], &length, || panic!()));
             assert_eq!(length.load(Relaxed), n);
@@ -123,9 +123,9 @@ fn frame_entry_bounds_and_recovers_from_untrusted_headers() {
         else if delta == 1 && (8..=16).contains(&n) && n as usize <= limit {
             expected[..n as usize].fill(7);
             assert_eq!(result, Ok(Some(n as usize)));
-        } else { assert_eq!(result, Err(InvalidCursor)); }
+        } else { assert_eq!(result, Err(InvalidRingPosition)); }
         assert_eq!(out, expected);
-        assert_eq!(cursor.load(Relaxed), expected_position);
+        assert_eq!(acknowledged.load(Relaxed), expected_position);
         assert!(!rx.frame_pending());
         assert!(!tx.write_frame(&[1; 17], &length, || panic!()));
         assert!(tx.write_frame(&[3], &length, || {}));

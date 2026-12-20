@@ -16,8 +16,8 @@ fuzz_target!(|input: &[u8]| {
     let bytes = &storage[..1 + usize::from(size % 64)];
     let start = if bytes.len().is_power_of_two() { u32::MAX } else { 0 };
     let published = AtomicU32::new(start);
-    let cursors = [AtomicU32::new(start), AtomicU32::new(start)];
-    let tx = byte_ring::RingWriter { bytes, published: &published, readers: cursors.each_ref() };
+    let positions = [AtomicU32::new(start), AtomicU32::new(start)];
+    let tx = byte_ring::RingWriter { bytes, published: &published, readers: positions.each_ref() };
     let control = shared_region::RegionControl::new(0b111);
     let mut writer = true;
     let mut live = [true; 2];
@@ -56,17 +56,17 @@ fuzz_target!(|input: &[u8]| {
             }
         } else {
             let i = usize::from(op >> 6) & 1;
-            let rx = byte_ring::RingReader { bytes, published: &published, cursor: &cursors[i] };
+            let rx = byte_ring::RingReader { bytes, published: &published, acknowledged: &positions[i] };
             let q = &mut queues[i];
             let mut out = [0; 64];
             let n = len.min(q.len());
-            let before = cursors[i].load(std::sync::atomic::Ordering::Relaxed);
+            let before = positions[i].load(std::sync::atomic::Ordering::Relaxed);
             let result = rx.receive_broadcast(&control, 1 + i as u32, &mut out[..len]);
             if !writer || !live[i] {
                 // Revoked endpoints cannot drain queued bytes or release space.
                 assert_eq!(result, Ok(None));
                 assert_eq!(out, [0; 64]);
-                assert_eq!(cursors[i].load(std::sync::atomic::Ordering::Relaxed), before);
+                assert_eq!(positions[i].load(std::sync::atomic::Ordering::Relaxed), before);
             } else {
                 assert_eq!(result, Ok(Some(n)));
                 assert!(out[..n].iter().copied().eq(q.drain(..n)));
@@ -77,9 +77,9 @@ fuzz_target!(|input: &[u8]| {
         if live == [true, true] {
             assert_eq!(tx.room(), Ok(bytes.len() - queues[0].len().max(queues[1].len())));
         }
-        for (i, cursor) in cursors.iter().enumerate() {
+        for (i, acknowledged) in positions.iter().enumerate() {
             if live[i] {
-                let rx = byte_ring::RingReader { bytes, published: &published, cursor };
+                let rx = byte_ring::RingReader { bytes, published: &published, acknowledged };
                 assert_eq!(rx.available(), Ok(queues[i].len()));
             }
         }

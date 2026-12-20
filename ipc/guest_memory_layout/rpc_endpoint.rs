@@ -33,7 +33,7 @@ impl<'a> RpcEndpoint<'a> {
         reply_wait::arm(&self.own.waiting_for_reply, || self.unread())
     }
     /// The caller has parked the queue claim. A continuously scanning
-    /// scheduler observes the cursor directly, even after this recheck.
+    /// scheduler observes the position directly, even after this recheck.
     pub fn park_for_reply(&self, polled: bool) -> bool {
         if !polled { return self.arm_for_reply(); }
         self.own.waiting_for_reply.store(0, core::sync::atomic::Ordering::Release);
@@ -43,7 +43,7 @@ impl<'a> RpcEndpoint<'a> {
         reply_wait::needs_wake(&self.peer.waiting_for_reply)
     }
     fn incoming(&self) -> byte_ring::RingReader<'_> {
-        byte_ring::RingReader { bytes: &self.peer.payload, published: &self.peer.published, cursor: &self.own.acknowledged }
+        byte_ring::RingReader { bytes: &self.peer.payload, published: &self.peer.published, acknowledged: &self.own.acknowledged }
     }
     pub fn unread(&self) -> bool { self.incoming().frame_pending() }
 

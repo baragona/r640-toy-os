@@ -8,14 +8,14 @@ stream byte rings, grants and the source files that implement them.
 For control words and byte ring payloads, exactly one protection domain can write
 each byte. A writer serializes all its own vCPUs. Readers get read-only EPT
 mappings, including through aliases. Group fields by writer on 4 KiB pages.
-A cache line per hot cursor reduces contention but cannot enforce ownership.
+A cache line per hot position reduces contention but cannot enforce ownership.
 Two VMs may share a page for reading. They cannot each own writable fields
 on that page. Explicit application data shared writable by several processes
 (e.g. MAP_SHARED) carries no trusted IPC metadata.
 
 Each local stream connection has two dedicated 4 KiB pages. Each service
 writes one page and reads the other. Its page holds 2 KiB of outgoing
-bytes, the publication cursor and the acknowledgment for incoming bytes.
+bytes, the publication position and the acknowledgment for incoming bytes.
 Each service has a separate control page for its connection flags.
 A generation bit coordinates reuse within the service grant. It cannot authorize a new grant.
 
@@ -87,9 +87,9 @@ acknowledgments before reuse. Parse only the private copy. A compromised
 writer can change payload bytes during a copy, so even a bounded copy has
 no integrity guarantee. No peer value supplies a pointer or a grant.
 
-The cursor itself is a single-writer event. A running peer polls it without
+The position itself is a single-writer event. A running peer polls it without
 an exit. Notifications are hints. Always recheck the predicate, including
-closure, after a wake. A cursor wrapping to an earlier value cannot hide a
+closure, after a wake. A position wrapping to an earlier value cannot hide a
 full lap from a conforming paused reader because its acknowledgment bounds
 the producer.
 
@@ -98,7 +98,7 @@ the producer.
 The driver and service poll through 32 empty passes after progress. They then
 yield until a notification or the next millisecond tick. A quiet guest parks
 again after one rescan. This bounds the wait for another poll when DMA or
-a stream cursor advances without an explicit notification.
+a stream position advances without an explicit notification.
 
 Secondary cores sample the wake generation before scanning runnable queues. On
 CPUs with MONITOR/MWAIT they arm the monitor and recheck the generation before
@@ -112,10 +112,10 @@ requires a hardware wake source for incoming packets and timer deadlines.
 ## Socket reply recovery
 
 Before parking, the vCPU owner publishes its endpoint in a dedicated cache
-line. When the boot core can run that vCPU, it checks the reply cursor
+line. When the boot core can run that vCPU, it checks the reply position
 during queue selection. The service publishes the reply without a CPUID
 exit. Other placements arm a doorbell because their cores can enter MWAIT.
-The timer also checks each parked cursor without locking the thread group.
+The timer also checks each parked position without locking the thread group.
 Only an unread reply warrants taking the lock to confirm the thread still
 owns the pending request. A stale hint cannot authorize delivery. The timer
 never consumes a reply, and the next tick retries a missed notification.
@@ -129,12 +129,12 @@ start live at generation one. A service retirement clears its bit and increments
 the generation in one operation. Duplicate exits do nothing. Membership can only
 shrink, so the generation cannot wrap. Local streams check for the original pair
 before and after copying. A reader that observes closure discards the copy
-without advancing its cursor. Departure ends every byte ring, even with unread data.
+without advancing its position. Departure ends every byte ring, even with unread data.
 An ordinary stream shutdown still allows draining. These pages stay reserved
 for the boot. Closing a pair does not withdraw its translations.
 
 For static broadcasts, member zero writes and member i+1 owns reader
-cursor i. Each publish snapshots membership once and computes free space
+position i. Each publish snapshots membership once and computes free space
 from surviving readers. Departure can delay a racing write by one attempt.
 A missing producer or last reader closes publication. This helper assumes
 pinned pages and does not provide dynamic revocation.
@@ -181,7 +181,7 @@ Timeouts continue to use the separate monotonic clock.
 
 From `ipc/loom_models` inside the build container, run
 `RUSTFLAGS="--cfg loom" cargo test --locked --test ordering` to model
-byte and frame publication, cursor wrap, buffer reuse and parking races. Mount
+byte and frame publication, position wrap, buffer reuse and parking races. Mount
 `monitor` alongside `ipc` for the doorbell model. Only the models use Loom
 atomics. The OS has no dependency on the checks crate.
 
@@ -208,7 +208,7 @@ The framing belongs to the test driver. The byte ring carries bytes.
 - [vcpu_doorbells.rs](vcpu_doorbells.rs) tracks pending wakes and parked vCPUs.
 - [byte_ring.rs](byte_ring.rs): owned ByteRing storage for pipes and borrowed ring views for shared pages.
 - [pipe_queue.rs](pipe_queue.rs) implements pipe reads, atomic writes and poll readiness. The service still owns descriptor lifetimes across processes in separate VMs.
-- [byte_ring_fuzz.rs](byte_ring/byte_ring_fuzz.rs): randomised tests of byte rings against hostile cursors and peers.
+- [byte_ring_fuzz.rs](byte_ring/byte_ring_fuzz.rs): randomised tests of byte rings against hostile positions and peers.
 - [local_stream.rs](guest_memory_layout/local_stream.rs): local stream sockets on per-connection page pairs.
 - [stream_read_ahead.rs](guest_memory_layout/stream_read_ahead.rs): per-socket read-ahead buffer draining stream byte rings.
 - [package_table.rs](guest_memory_layout/package_table.rs): per-process package-file descriptor tables in reply pages.

@@ -19,7 +19,7 @@ const RELEASED: u8 = 32;
 const GENERATION: u8 = 64;
 
 #[derive(Debug, PartialEq)]
-pub enum StreamError { WouldBlock, BrokenPipe, InvalidCursor }
+pub enum StreamError { WouldBlock, BrokenPipe, InvalidRingPosition }
 
 #[derive(Debug, PartialEq)]
 pub enum ConnectError { Refused, AlreadyConnected, Closing }
@@ -42,7 +42,7 @@ impl StreamPage {
 }
 
 // Only services negotiate reuse. Keep their control words off the
-// individually mappable pages containing data and connection cursors.
+// individually mappable pages containing data and connection positions.
 #[repr(C, align(4096))]
 pub struct StreamFlags([AtomicU8; StreamId::COUNT]);
 
@@ -72,7 +72,7 @@ impl StreamId {
 
 // A readiness bit can be identical before and after a drain/refill.
 // Track the peer's actual publications and returned credit instead. A
-// single bounded ring cannot wrap a cursor between service sweeps without
+// single bounded ring cannot wrap a position between service sweeps without
 // the local endpoint also moving. This snapshot is only a wakeup hint.
 #[derive(Clone, Copy, PartialEq)]
 pub struct StreamProgress {
@@ -83,7 +83,7 @@ pub struct StreamProgress {
 }
 
 /// A single duplex connection. No listener flags, sibling connections or authority
-/// to reconnect. Only one actor per endpoint may advance its cursors.
+/// to reconnect. Only one actor per endpoint may advance its positions.
 pub struct StreamData<'a> {
     own: &'a StreamPage,
     peer: &'a StreamPage,
@@ -102,7 +102,7 @@ impl<'a> StreamData<'a> {
     }
 
     fn incoming(&self) -> RingReader<'_> {
-        RingReader { bytes: &self.peer.payload, published: &self.peer.published, cursor: &self.own.acknowledged }
+        RingReader { bytes: &self.peer.payload, published: &self.peer.published, acknowledged: &self.own.acknowledged }
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<usize, StreamError> {
@@ -112,7 +112,7 @@ impl<'a> StreamData<'a> {
     pub fn write_progress(&self, bytes: &[u8]) -> Result<RingTransfer, StreamError> {
         if bytes.is_empty() { return Ok(RingTransfer::default()); }
         let write = self.outgoing().write_progress(bytes, || !self.revoked())
-            .map_err(|_| StreamError::InvalidCursor)?.ok_or(StreamError::BrokenPipe)?;
+            .map_err(|_| StreamError::InvalidRingPosition)?.ok_or(StreamError::BrokenPipe)?;
         if write.bytes == 0 { Err(StreamError::WouldBlock) } else { Ok(write) }
     }
 
@@ -123,7 +123,7 @@ impl<'a> StreamData<'a> {
     fn read_progress(&self, out: &mut [u8], peek: bool, closed: bool) -> Result<RingTransfer, StreamError> {
         if out.is_empty() { return Ok(RingTransfer::default()); }
         let Some(read) = self.incoming().read_progress(out, peek, || !self.revoked())
-            .map_err(|_| StreamError::InvalidCursor)? else { return Ok(RingTransfer::default()) };
+            .map_err(|_| StreamError::InvalidRingPosition)? else { return Ok(RingTransfer::default()) };
         if read.bytes == 0 && !closed { Err(StreamError::WouldBlock) } else { Ok(read) }
     }
 }
@@ -601,12 +601,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_out_of_range_peer_cursors() {
+    fn rejects_out_of_range_peer_positions() {
         let (own, peer) = (StreamEndpoints::empty(), StreamEndpoints::empty());
         let stream = LocalStream::new(&own, &peer);
         peer.data[0].published.store(CAPACITY as u32 + 1, Relaxed);
         peer.data[0].acknowledged.store(1, Relaxed);
-        assert_eq!(stream.read(&mut [0], false), Err(StreamError::InvalidCursor));
-        assert_eq!(stream.write(b"x"), Err(StreamError::InvalidCursor));
+        assert_eq!(stream.read(&mut [0], false), Err(StreamError::InvalidRingPosition));
+        assert_eq!(stream.write(b"x"), Err(StreamError::InvalidRingPosition));
     }
 }

@@ -52,7 +52,7 @@ the old one.
 | rpc_endpoint_table | A domain's RPC endpoint pages and their routing and timing state | | |
 | byte_ring | Byte buffer with one RingWriter and one or more RingReader views | lane lanes | |
 | published | Position through which the writer has published bytes | ByteRing.head RingReader.head RingWriter.head | |
-| cursor | Position through which a reader has acknowledged bytes | | acknowledged |
+| acknowledged | Position through which a reader has acknowledged bytes | ByteRing.cursor RingReader.cursor | |
 | doorbell | Wakeup hint. Readiness always comes from shared state | | |
 | rpc_endpoint | One side of a request and reply exchange, with one request outstanding per direction | mailbox mailboxes | |
 | stream | Duplex byte connection over two rings | | |

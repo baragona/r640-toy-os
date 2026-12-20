@@ -64,24 +64,24 @@ impl RegionControl {
 impl<const N: usize> super::byte_ring::RingWriter<'_, N> {
     #[allow(dead_code)]
     pub fn broadcast(&self, control: &RegionControl, src: &[u8])
-        -> Result<Option<usize>, super::byte_ring::InvalidCursor>
+        -> Result<Option<usize>, super::byte_ring::InvalidRingPosition>
     {
         let state = control.snapshot();
         if state.closed() || state.members & 1 == 0 { return Ok(None); }
         let readers = state.members >> 1;
-        if N > 31 || readers >> N != 0 { return Err(super::byte_ring::InvalidCursor); }
+        if N > 31 || readers >> N != 0 { return Err(super::byte_ring::InvalidRingPosition); }
         // A detached reader contributes zero backlog. Only this producer
         // advances the published position, so it stays fixed throughout the space calculation.
         let active = core::array::from_fn(|i| {
             if readers & (1 << i) == 0 { self.published } else { self.readers[i] }
         });
         let byte_ring = Self { bytes: self.bytes, published: self.published, readers: active };
-        // Membership only shrinks. Retry with fresh cursors if a reader
+        // Membership only shrinks. Retry with fresh positions if a reader
         // departed during staging, unless the writer or last reader left.
         let result = byte_ring.write_checked(src, || control.snapshot() == state);
         if let Ok(Some(_)) = result { return result; }
-        // A cursor may already be retired by the time space() samples it.
-        // Only report a malformed cursor against the same membership.
+        // A position may already be retired by the time space() samples it.
+        // Only report a malformed position against the same membership.
         let current = control.snapshot();
         if current == state { return result; }
         Ok((!current.closed() && current.members & 1 != 0).then_some(0))
@@ -95,14 +95,14 @@ fn broadcast_detaches_only_departed_readers() {
     let control = RegionControl::new(0b1111);
     let bytes = [const { AtomicU8::new(0) }; 3];
     let published = AtomicU32::new(0);
-    let cursors = [const { AtomicU32::new(0) }; 3];
-    let tx = super::byte_ring::RingWriter { bytes: &bytes, published: &published, readers: cursors.each_ref() };
+    let positions = [const { AtomicU32::new(0) }; 3];
+    let tx = super::byte_ring::RingWriter { bytes: &bytes, published: &published, readers: positions.each_ref() };
     assert_eq!(tx.broadcast(&control, b"abc"), Ok(Some(3)));
-    cursors[0].store(3, Relaxed);
-    cursors[2].store(1, Relaxed);
+    positions[0].store(3, Relaxed);
+    positions[2].store(1, Relaxed);
     assert_eq!(tx.broadcast(&control, b"x"), Ok(Some(0)));
-    cursors[1].store(u32::MAX, Relaxed);
-    assert_eq!(tx.broadcast(&control, b"x"), Err(super::byte_ring::InvalidCursor));
+    positions[1].store(u32::MAX, Relaxed);
+    assert_eq!(tx.broadcast(&control, b"x"), Err(super::byte_ring::InvalidRingPosition));
     control.depart(2);
     assert_eq!(tx.broadcast(&control, b"xy"), Ok(Some(1)));
     assert_eq!(bytes.each_ref().map(|b| b.load(Relaxed)), *b"xbc");
@@ -143,13 +143,13 @@ fn a_departure_invalidates_the_snapshot_without_closing_surviving_peers() {
 }
 
 // Membership only shrinks. A different reader leaving cannot invalidate
-// this copy. The grant supplies the reader number and its private cursor.
+// this copy. The grant supplies the reader number and its private position.
 impl super::byte_ring::RingReader<'_> {
     #[allow(dead_code)]
     pub fn receive_broadcast(&self, control: &RegionControl, member: u32, dst: &mut [u8])
-        -> Result<Option<usize>, super::byte_ring::InvalidCursor>
+        -> Result<Option<usize>, super::byte_ring::InvalidRingPosition>
     {
-        if !(1..32).contains(&member) { return Err(super::byte_ring::InvalidCursor); }
+        if !(1..32).contains(&member) { return Err(super::byte_ring::InvalidRingPosition); }
         let required = 1 | (1 << member);
         self.read_checked(dst, false, || control.snapshot().members & required == required)
     }
@@ -164,16 +164,16 @@ fn retired_endpoints_cannot_drain_a_queued_record() {
         let control = RegionControl::new(0b111);
         let bytes = [AtomicU8::new(0)];
         let published = AtomicU32::new(u32::MAX);
-        let cursors = [AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)];
-        let tx = RingWriter { bytes: &bytes, published: &published, readers: cursors.each_ref() };
+        let positions = [AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)];
+        let tx = RingWriter { bytes: &bytes, published: &published, readers: positions.each_ref() };
         assert_eq!(tx.broadcast(&control, &[42]), Ok(Some(1)));
         control.depart(member);
         let mut out = [99];
-        let rx = RingReader { bytes: &bytes, published: &published, cursor: &cursors[0] };
+        let rx = RingReader { bytes: &bytes, published: &published, acknowledged: &positions[0] };
         assert_eq!(rx.receive_broadcast(&control, 1, &mut out), Ok(None));
         assert_eq!(out, [99]);
-        assert_eq!(cursors[0].load(Acquire), u32::MAX);
-        let other = RingReader { cursor: &cursors[1], ..rx };
+        assert_eq!(positions[0].load(Acquire), u32::MAX);
+        let other = RingReader { acknowledged: &positions[1], ..rx };
         let live = member != 0;
         assert_eq!(other.receive_broadcast(&control, 2, &mut out), Ok(live.then_some(1)));
         assert_eq!(out, [if live { 42 } else { 99 }]);

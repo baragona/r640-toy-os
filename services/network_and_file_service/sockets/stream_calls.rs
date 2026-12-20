@@ -154,7 +154,7 @@ impl SocketService<'_> {
                         return Some(CallOutcome::would_block(nonblocking));
                     }
                     Err(StreamError::BrokenPipe) => -32,
-                    Err(StreamError::InvalidCursor) => -5,
+                    Err(StreamError::InvalidRingPosition) => -5,
                 }
             }
             SHUTDOWN if native && b <= 2 => {
