@@ -592,24 +592,41 @@ fn demand_pages_stop_at_the_grant_and_release_on_unmap() {
 }
 
 #[test]
-fn noreserve_defers_backing_even_when_the_range_fits() {
+fn explicit_and_large_hinted_reservations_defer_backing_even_when_the_range_fits() {
     use super::super::{guest_memory_layout::DomainKind, guest_memory::{ExtendedPageTable, LinuxPages, PAGE}};
     static HIGH: LinuxPages = LinuxPages::new();
     static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
     let mut ept = ExtendedPageTable::new();
     ept.init(&RAM, DomainKind::Process(LaunchGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
     let before = RAM.allocation_stats();
-    let len = 8 << 20;
-    assert!(before[3] >= len);
-    let base = super::anonymous_mapping(&RAM, 0, len, 0, 0x4022).unwrap();
-    assert_eq!(RAM.allocation_stats(), before);
-    assert!(!RAM.user_range(base, PAGE, false));
-    RAM.change_anonymous(base + PAGE, PAGE, Some(3)).unwrap();
-    assert!(RAM.write(base + PAGE, b"data"));
-    assert!(!RAM.user_range(base, PAGE, false));
-    assert!(RAM.allocation_stats()[2] < before[2]);
-    RAM.change_anonymous(base, len, None).unwrap();
-    assert_eq!(RAM.allocation_stats(), before);
+    // Unhinted heap reservations must still support fixed replacements.
+    let heap = super::anonymous_mapping(&RAM, 0, 8 << 20, 0, 0x22).unwrap();
+    assert_eq!(RAM.replace_anonymous(heap, PAGE, 3), Ok(heap));
+    RAM.change_anonymous(heap, 8 << 20, None).unwrap();
+    for (hint, len, flags) in [(PAGE, 8 << 20, 0x22), (0, 16 * PAGE, 0x4022), (0, 8 << 20, 0x4022)] {
+        assert!(before[3] >= len);
+        let base = super::anonymous_mapping(&RAM, hint, len, 0, flags).unwrap();
+        assert_eq!(RAM.allocation_stats(), before);
+        assert!(!RAM.user_range(base, PAGE, false));
+        RAM.change_anonymous(base + PAGE, PAGE, Some(3)).unwrap();
+        assert!(RAM.write(base + PAGE, b"data"));
+        assert!(!RAM.user_range(base, PAGE, false));
+        assert!(RAM.allocation_stats()[2] < before[2]);
+        RAM.change_anonymous(base, len, None).unwrap();
+        assert_eq!(RAM.allocation_stats(), before);
+    }
+    if RAM.has_file_views() {
+        let len = 8 << 20;
+        let base = super::anonymous_mapping(&RAM, PAGE, len, 0, 0x22).unwrap();
+        let code = base + PAGE;
+        RAM.change_anonymous(code, len - 2 * PAGE, Some(7)).unwrap();
+        assert!(!RAM.sparse_page_fault(base, 6));
+        assert!(RAM.sparse_page_fault(code, 6));
+        assert!(RAM.user_range(code, PAGE, true));
+        assert!(!RAM.executable_address(code as u64));
+        RAM.change_anonymous(base, len, None).unwrap();
+        ept.check_isolation(&RAM, DomainKind::Process(LaunchGrants::APPLICATION));
+    }
 }
 
 #[test]

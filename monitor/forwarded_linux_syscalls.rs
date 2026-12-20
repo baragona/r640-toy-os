@@ -77,7 +77,9 @@ fn anonymous_mapping(ram: &GuestRam, addr: usize, len: usize, prot: u64, flags: 
     if flags & MAP_FIXED != 0 { return ram.replace_anonymous(addr, len, prot as u8); }
     // Keep inaccessible reservations out of the heap until mprotect.
     // Fall back to ordinary backing if the sparse range table is full.
-    if prot == 0 && flags & MAP_NORESERVE != 0 {
+    // Large hinted reservations can later become fault-managed code even when
+    // ordinary heap backing would fit. Only sparse pages support that W^X path.
+    if prot == 0 && (flags & MAP_NORESERVE != 0 || (addr != 0 && len >= LARGE_BUFFER)) {
         if let Ok(base) = ram.reserve_address_space(addr, len) { return Ok(base); }
     }
     match ram.map_anonymous(len, prot as u8) {
