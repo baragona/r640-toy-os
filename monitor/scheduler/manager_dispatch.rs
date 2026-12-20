@@ -448,6 +448,9 @@ impl ResourceManagerState {
                 _ => self.stage_image(value as usize),
             };
             self.cpu.regs.gpr[..4].fill(0);
+            if op == REGISTER_CONTROL {
+                self.cpu.regs.gpr[1] = u64::from(!super::IMAGES[LINUX_ID].is_empty());
+            }
             if result.is_none() { self.cpu.regs.gpr[0] = u64::from(u32::MAX); }
             return vmx::advance();
         }
@@ -524,6 +527,19 @@ impl ResourceManagerState {
         Some((result, secondary_result))
     }
 
+    fn load_staged(&mut self, vm: usize, argument: u16) -> Option<(usize, u64)> {
+        let image = toy_abi::image_handoff::ImageHandoff::parse(&self.staged[..self.staged_len])?;
+        if u64::from(argument) != guest_memory::launch_packet_limits::EXEC
+            || image.limits.vcpus != 1 || image.cwd != b"/"
+            || image.limits.memory_pages < (guest_memory::LINUX_END / 4096) as u64 {
+            return None;
+        }
+        self.exec_request.capture_image_launch(image.packet, image.path).ok()?;
+        let loaded = super::initialize_elf(vm, u64::from(argument), false, image.executable)?;
+        self.exec_request.install(&RAM[vm], 1).ok()?;
+        Some(loaded)
+    }
+
     fn create_vcpu(&mut self, hw: &vmx::VmxHardware, target: vcpu_lifecycle::VcpuRef, argument: u16, parked: bool) -> Option<u32> {
         let VmId(vm) = target.vm();
         let id = target.resolve(&QUEUE_BASES)?.0;
@@ -558,7 +574,19 @@ impl ResourceManagerState {
             if DOMAIN_KINDS[vm] == DomainKind::Service {
                 self.storage.assign(&RAM[vm], super::service_image(vm)?)?;
             }
-            let (size, pointer) = initialize_image(vm, u64::from(argument), false)?;
+            let (size, pointer) = if vm == LINUX_ID && super::IMAGES[vm].is_empty() {
+                let loaded = self.load_staged(vm, argument);
+                self.staged[..self.staged_len].fill(0);
+                self.staged_len = 0;
+                let Some(loaded) = loaded else {
+                    let pool = self.page_pools[vm]?.page_pool_index;
+                    EPTS[vm].wait(|ept| ept.reclaim(&RAM[vm], Some(pool)))?;
+                    return Some(u32::MAX);
+                };
+                loaded
+            } else {
+                initialize_image(vm, u64::from(argument), false)?
+            };
             if DOMAIN_KINDS[vm] == DomainKind::NicDriver {
                 self.dma_size = size;
             }
@@ -580,6 +608,16 @@ impl ResourceManagerState {
         self.created[id] = true;
         if is_leader {
             serial_progress_log::record(b"created", vm, id as u32);
+            if guest_memory_layout::LAUNCH.monitor_serial && DOMAIN_KINDS[vm] == DomainKind::Service
+                && guest_memory_layout::PRIVATE_ETHERNET && super::IMAGES[LINUX_ID].is_empty()
+            {
+                let [rx, tx] = RAM[vm].rpc_endpoints().ethernet_pages()?;
+                let [published, acknowledged, length, payload] = guest_memory_layout::RpcPage::FRAME_OFFSETS;
+                serial_progress_log::record(b"ethernet-rx", rx, vm as u32);
+                serial_progress_log::record(b"ethernet-tx", tx, vm as u32);
+                serial_progress_log::record(b"ethernet-counters", published, acknowledged as u32);
+                serial_progress_log::record(b"ethernet-frame", length, payload as u32);
+            }
         }
         let count = VM_SCHEDULES[vm].remaining.fetch_add(1, Ordering::AcqRel) + 1;
         if DIAGNOSTIC && vm < ORIGINAL_VMS {

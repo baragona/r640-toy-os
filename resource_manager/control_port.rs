@@ -27,6 +27,7 @@ pub enum ControlResult {
     InvalidImage,
     Verified,
     Unsupported,
+    Started,
 }
 
 impl ControlPort {
@@ -36,7 +37,7 @@ impl ControlPort {
         length: AtomicU32::new(0), bytes: [const { AtomicU8::new(0) }; CONTROL_BYTES],
     };
 
-    pub fn receive(&self, buffer: &mut [u8], stage: impl FnOnce(&[u8]) -> bool) {
+    pub fn receive(&self, buffer: &mut [u8], stage: impl FnOnce(&[u8]) -> ControlResult) {
         let wake = self.wake.load(Acquire);
         if wake == self.completed.load(Relaxed) { return; }
         let reader = RingReader {
@@ -54,13 +55,14 @@ impl ControlPort {
     }
 }
 
-fn verify_request(frame: &[u8], scratch: &mut [u8], stage: impl FnOnce(&[u8]) -> bool) -> ControlResult {
+fn verify_request(frame: &[u8], scratch: &mut [u8], stage: impl FnOnce(&[u8]) -> ControlResult) -> ControlResult {
     let mut image = frame;
     let Some(request) = super::take_blob(&mut image).and_then(decode_launch) else {
         return ControlResult::InvalidRequest;
     };
     match request.source {
-        LaunchSource::Run(digest) | LaunchSource::FreezeWhenReady(digest) => {
+        LaunchSource::FreezeWhenReady(_) => ControlResult::Unsupported,
+        LaunchSource::Run(digest) => {
             match super::import_image(digest, image) {
                 Ok(verified) => {
                     // One tar header occupies at least one 512-byte block.
@@ -71,8 +73,7 @@ fn verify_request(frame: &[u8], scratch: &mut [u8], stage: impl FnOnce(&[u8]) ->
                         vcpus: request.budget.vcpus.get(),
                     };
                     match verified.handoff(limits, &mut records, scratch) {
-                        Ok(bytes) if stage(bytes) => ControlResult::Verified,
-                        Ok(_) => ControlResult::Unsupported,
+                        Ok(bytes) => stage(bytes),
                         Err(LayerError::InvalidRootfs | LayerError::StorageFull | LayerError::BudgetExceeded) => ControlResult::Unsupported,
                         Err(_) => ControlResult::InvalidImage,
                     }

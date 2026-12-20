@@ -126,19 +126,48 @@ struct ResourceManager {
 static CONTROL: ::resource_manager::control_port::ControlPort = ::resource_manager::control_port::ControlPort::EMPTY;
 
 pub fn run(buffer: &mut [u8]) -> ! {
-    issue(calls::REGISTER_CONTROL, core::ptr::addr_of!(CONTROL) as usize as u32);
-    let mut manager = ResourceManager::launch();
+    use ::resource_manager::control_port::ControlResult;
+    let boot = __cpuid_count(calls::REGISTER_CONTROL, core::ptr::addr_of!(CONTROL) as usize as u32);
+    assert_eq!(boot.eax, 0);
+    let mut manager = (boot.ebx != 0).then(ResourceManager::launch);
+    let mut running = None;
     loop {
         issue(calls::WAIT + calls::WAIT_HANDLE, 0);
         CONTROL.receive(buffer, |bytes| {
-            let Ok(address) = u32::try_from(bytes.as_ptr() as usize) else { return false };
+            if running.is_some() { return ControlResult::Unsupported; }
+            let Ok(address) = u32::try_from(bytes.as_ptr() as usize) else { return ControlResult::Unsupported };
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
             let result = __cpuid_count(calls::STAGE_IMAGE, address);
             core::hint::black_box(bytes);
-            result.eax == 0
+            if result.eax != 0 { return ControlResult::Unsupported; }
+            if manager.is_some() { return ControlResult::Verified; }
+            running = start_staged();
+            if running.is_some() { ControlResult::Started } else { ControlResult::Unsupported }
         });
-        manager.handle_notification();
+        if let Some(manager) = &mut manager { manager.handle_notification(); }
     }
+}
+
+// The base has one application namespace with a private service. Start
+// the service only after the monitor has accepted the executable.
+fn start_staged() -> Option<ContainerId> {
+    let application = BASE_VMS.iter().position(|vm|
+        matches!(vm, BaseVm::Process(grants) if *grants == LaunchGrants::APPLICATION))? as u32;
+    let service = service_schedule(0);
+    configure_cpus();
+    let owner = create_container(application, ContainerGrants::default());
+    reserve_page_pool(application);
+    let operand = calls::create_operand(application as u8, launch_packet_limits::EXEC as u16, false);
+    if __cpuid_count(calls::CREATE_VM + namespace(application), operand).eax != 0 {
+        issue(owner.call_leaf(calls::STOP_CONTAINER), 0);
+        return None;
+    }
+    issue(owner.call_leaf(calls::ATTACH_SERVICE_VM), namespace(service));
+    create_suspended(service as u8, launch_packet_limits::MAIN, false);
+    grant_reply(0, application, 0);
+    issue(calls::RESUME + service, 0);
+    issue(calls::RESUME + application, 0);
+    Some(owner)
 }
 
 fn validate_launch() {

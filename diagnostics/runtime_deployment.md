@@ -1,7 +1,7 @@
 # Runtime deployment acceptance test
 
-This is the completion criterion for **Boot once**. The current system still
-builds workload data into the boot configuration.
+This is the completion criterion for **Boot once**. The private QEMU base can start one static executable after boot.
+Other deployments still bundle workload data.
 
 1. Build a single base image without an application, application filesystem,
    deployment configuration or access to an OCI registry. Record its digest
@@ -108,8 +108,8 @@ encoding the command, unpacking the layers, checking their diff IDs and
 resolving the executable through the merged directory. The command,
 directory and payload must fit in the unused receive window. The manager
 uses the launch memory budget to bound expansion. Staging ends with the
-request. Verification does not claim reservation, execution or cloning. A base boot still
-starts the build-time workload. Large images still need streaming into
+request. Verification does not claim reservation, execution or cloning.
+Boots with a bundled application only return `verified` for an accepted import. Large images still need streaming into
 storage sized by the import budget.
 
 On an isolated QEMU/KVM boot on the R640, the running manager verified a
@@ -132,11 +132,57 @@ The manager-only `STAGE_IMAGE` call copies it into monitor scratch, checks
 the directory and executable extent there and decodes the exec packet.
 Only then does the host receive `verified`. The scratch holds the most recent
 handoff until the next staging attempt. No live VM may borrow it. The
-launch limits travel with the snapshot and still require admission when
-creating the process.
+launch limits travel with the snapshot.
 
 On the R640 under QEMU/KVM the monitor reported a 9,535-byte snapshot
 with a 9,272-byte executable, matching the HTTP image. After the first
 submission, 130 alternating pairs of damaged and intact frames produced
 130 invalid-image replies and 130 more staging records. No damaged frame
 reached the monitor.
+
+## First post-boot HTTP launch
+
+Build the base with no application context or executable argument. Build
+the HTTP OCI image separately. Use a fresh output directory for each.
+
+```sh
+docker buildx build --target test-image --build-arg WORKLOAD_NETWORK=private \
+  --build-arg MONITOR_SERIAL=1 -o type=local,dest=base .
+docker buildx build --platform linux/amd64 --target musl-http \
+  --provenance=false -o type=oci,dest=http.tar .
+mkdir layout
+tar -xf http.tar -C layout
+```
+
+Boot only `base/toy.efi` as described above. Wait for `toy control` and
+check that there are no `toy created` records. Put the selected amd64
+manifest digest from the layout in `request.json` in place of the placeholder.
+
+```json
+{"source":{"run":"sha256:<manifest hex>"},"budget":{"memory_pages":32768,"writable_pages":32,"vcpus":1}}
+```
+
+```sh
+python3 diagnostics/qemu_control.py ram serial.log request.json layout
+python3 diagnostics/qemu_http.py ram serial.log 10.0.2.15 8080
+```
+
+Require `started` and then HTTP 200 with `Hello from the static Linux HTTP server.`
+The HTTP client owns the unused Ethernet peer on this isolated boot. Never
+run it on a paired link. It checks the IPv4 and TCP checksums and validates
+overlapping retransmissions before assembling the response.
+
+The R640 QEMU/KVM test used base SHA-256
+`8e4ba35c58e86a291daa122c955253dceeab92280a77d9f3fbdd805a36a93960`.
+Neither the 9,272-byte ELF nor the response string was present in the EFI.
+A 4,096-page launch was rejected and reclaimed. On the same boot the
+32,768-page launch created the application and its service, then returned
+HTTP 200 and the expected 41-byte body. A separate run confirmed that a
+second launch was rejected while the first continued to answer.
+
+This path currently admits one application with one vCPU, a root working
+directory and enough memory for the configured address space. It loads the
+ELF and arguments. The image filesystem is not mounted yet, so dynamic
+interpreters and image file access remain pending. The service still uses
+its compiled storage and network settings. The requested writable page
+limit is not enforced. Runtime stop, replacement and cloning remain open.

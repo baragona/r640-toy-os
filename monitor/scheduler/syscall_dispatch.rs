@@ -307,7 +307,7 @@ pub(super) fn handle_syscall_exit(
     cpu.regs.gpr[10] = vmx::read(vmcs_fields::GUEST_RFLAGS)?;
     vmx::resume_syscall(next)?;
     let nr = cpu.regs.gpr[0];
-    if LAUNCH.monitor_serial && role == DomainKind::Process(LaunchGrants::SHARED_POOL) {
+    if LAUNCH.monitor_serial && role.uses_guest_kernel() {
         static CALLS: AtomicU64 = AtomicU64::new(0);
         let sample = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         if sample <= 64 || sample.is_power_of_two() {

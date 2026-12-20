@@ -27,7 +27,7 @@ if [ "${CONTAINER_START_TOGETHER:-0}" = 1 ] || [ "${CONTAINER_WAIT_FOR_PEER:-0}"
         echo "client startup requires a private pair without an exec health check" >&2
         exit 1
     fi
-elif [ "${WORKLOAD_NETWORK:-}" = private ]; then
+elif [ "${WORKLOAD_NETWORK:-}" = private ] && [ -n "$LINUX_EXECUTABLE" ]; then
     if [ "${CONTAINER_EXEC_AFTER_LISTEN:-0}" != 1 ] || [ ! -s "${CONTAINER_EXEC_REQUEST:-/dev/null}" ]; then
         echo "private deployment requires a health check, concurrent startup or waiting for the peer" >&2
         exit 1
@@ -255,7 +255,8 @@ PYMOUNT
 # The scheduler's auxiliary VM normally hosts the demo responder guest.
 # A private deployment starts the second service there with its own image root.
 auxiliary=responder
-if [ "${WORKLOAD_NETWORK:-}" = private ]; then
+if [ "${WORKLOAD_NETWORK:-}" = private ]; then auxiliary=service; fi
+if [ "${WORKLOAD_NETWORK:-}" = private ] && [ -n "$LINUX_EXECUTABLE" ]; then
     test "${LINUX_MODE:-}" = container && test -n "${PEER_IMAGE_FILES:-}" || exit 1
     auxiliary=peer-service
     cp "$PEER_IMAGE_FILES" "$out/shared-pool.rs"

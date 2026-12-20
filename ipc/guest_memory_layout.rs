@@ -125,6 +125,11 @@ pub struct RpcPage {
 const _: () = assert!(core::mem::size_of::<RpcPage>() == 4096);
 const _: () = assert!(core::mem::offset_of!(RpcPage, reserved) + RPC_RESERVED_BYTES == 4096);
 impl RpcPage {
+    // Host diagnostics consume the existing frame fields in a private VM.
+    pub const FRAME_OFFSETS: [usize; 4] = [
+        core::mem::offset_of!(Self, published), core::mem::offset_of!(Self, acknowledged),
+        core::mem::offset_of!(Self, length), core::mem::offset_of!(Self, payload),
+    ];
     /// The monitor has withdrawn all guest mappings of this private page.
     /// Reinitialize before publishing a new owner through admission.
     #[cfg(not(target_os = "none"))]

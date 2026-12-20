@@ -28,7 +28,7 @@ bytes. The QEMU control ring exercises this interface after boot.
 - [layer_decoder.rs](layer_decoder.rs) expands tar or gzip layers under a shared byte budget and checks their uncompressed digests before publication.
 - [tar_entries.rs](tar_entries.rs) reads original OCI tar records incrementally, preserving links, whiteouts, device metadata and extended headers.
 - [image_index.rs](image_index.rs) merges layers and indexes immutable file contents by their offsets in staged storage.
-- [launch_request.rs](launch_request.rs) decodes run and freeze requests by immutable manifest digest and clone requests by template ID and generation. All three require a fresh budget. Runtime resolution and VM launch are pending.
+- [launch_request.rs](launch_request.rs) decodes run and freeze requests by immutable manifest digest and clone requests by template ID and generation. All three require a fresh budget. The private base starts a static executable for run requests. Freeze and clone return unsupported.
 - [control_port.rs](control_port.rs) receives a launch request followed by an OCI import frame on the manager's private control ring. The monitor acknowledges a checked private snapshot before the manager reports verification.
 - [image_command.rs](image_command.rs) converts image process defaults to a checked exec packet and working directory.
 - [prepared_image.rs](prepared_image.rs) stages a checked image directory, payload and command and resolves the executable inside the image.

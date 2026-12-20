@@ -72,5 +72,5 @@ if __name__ == "__main__":
         parser.error("expected one control announcement from this boot")
     address, capacity = (int(word, 16) for word in records[0])
     result = submit(args.ram, address, capacity, packet(args.request, args.layout, capacity))
-    print({1: "invalid request", 2: "invalid image", 3: "verified", 4: "unsupported"}.get(result, "unknown reply"))
-    sys.exit(0 if result == 3 else 1)
+    print({1: "invalid request", 2: "invalid image", 3: "verified", 4: "unsupported", 5: "started"}.get(result, "unknown reply"))
+    sys.exit(0 if result in (3, 5) else 1)

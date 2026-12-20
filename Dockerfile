@@ -29,7 +29,7 @@ COPY resource_manager ./resource_manager
 COPY monitor ./monitor
 COPY --from=linux-payload / /tmp/extra-linux/
 ARG PEER_EXECUTABLE
-ARG LINUX_EXECUTABLE=httpd
+ARG LINUX_EXECUTABLE=
 ARG LINUX_MODE=arithmetic
 ARG LINUX_PREFORK_MIB=128
 ARG PRIMARY_MEMORY_MIB
@@ -110,6 +110,7 @@ ARG TOY_IPV4=0x0a00020f
 ENV GUEST_KERNEL_IMAGE=/tmp/linux/guest_kernel.bin
 ENV CARGO_TARGET_X86_64_UNKNOWN_UEFI_RUSTFLAGS="-C link-arg=/timestamp:0"
 RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
+    if [ -z "$LINUX_EXECUTABLE" ] && [ "$WORKLOAD_NETWORK" != private ]; then export LINUX_EXECUTABLE=httpd; fi && \
     if [ "$LINUX_MODE" = container ] && [ -z "$LINUX_EXEC_CHILD" ] && [ -s "/tmp/extra-linux/$LINUX_EXECUTABLE.path" ]; then export LINUX_EXEC_CHILD="$(cat "/tmp/extra-linux/$LINUX_EXECUTABLE.path")"; fi && \
     export SHELL_ELF=/tmp/shell.elf AUTHORIZED_KEYS=/tmp/authorized_keys && touch "$SHELL_ELF" "$AUTHORIZED_KEYS" && \
     if [ "$LINUX_EXECUTABLE" = dropbearmulti ]; then cp /tmp/extra-linux/bash "$SHELL_ELF" && cp /tmp/extra-linux/authorized_keys "$AUTHORIZED_KEYS" && test -s "$AUTHORIZED_KEYS"; fi && \
@@ -137,7 +138,7 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
     fi && \
     if [ "$LINUX_EXECUTABLE" = node ] || [ "$LINUX_MODE" = jit ]; then export RESERVE_JIT_RANGE=1; fi && \
     guest_kernel/build_guest_kernel.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guest_build/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
-    if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
+    if [ -n "$LINUX_EXECUTABLE" ] && [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     for auxiliary in "" stream-writer; do \
         ( unset LAUNCH_BRIDGE_PORT LAUNCH_RESTART_STATUS; \
         if [ -n "$auxiliary" ]; then export LAUNCH_BRIDGE_PORT=9123; fi; \
@@ -155,9 +156,10 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
         done; \
     fi && \
     TMPDIR=/run/monitor-tests sh guest_build/host_test.sh -C opt-level=2 -C debug-assertions=yes -C overflow-checks=yes $peer_test --test monitor/monitor_tests.rs -o /run/monitor-tests/check && RUST_MIN_STACK=16777216 /run/monitor-tests/check && rm /run/monitor-tests/check && \
+    if [ -z "$LINUX_EXECUTABLE" ]; then export LINUX_HTTPD=/tmp/no-application && touch "$LINUX_HTTPD"; fi && \
     cargo clippy --locked --release --target x86_64-unknown-uefi --message-format=short && \
     cargo build --locked --release --target x86_64-unknown-uefi && \
-    mkdir /tmp/selected-linux && cp "$LINUX_HTTPD" /tmp/selected-linux/ && \
+    mkdir /tmp/selected-linux && if [ -s "$LINUX_HTTPD" ]; then cp "$LINUX_HTTPD" /tmp/selected-linux/; fi && \
     for image in workload peer second loopback; do \
         name="$image"; if [ "$name" = workload ]; then name=toy; fi; \
         if [ -f "/tmp/$image-files.bin" ]; then mv "/tmp/$image-files.bin" "/tmp/selected-linux/$name.bin" || exit 1; fi; \

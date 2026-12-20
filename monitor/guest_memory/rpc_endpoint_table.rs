@@ -171,6 +171,12 @@ impl RpcEndpointTable {
         }
     }
 
+    pub(crate) fn ethernet_pages(&self) -> Option<[usize; 2]> {
+        let address = |dir| self.guest_page(DomainKind::Service, dir, 0)
+            .map(|page| core::ptr::from_ref(page) as usize);
+        Some([address(RpcDirection::Rx)?, address(RpcDirection::Tx)?])
+    }
+
     pub(super) fn guest_page(&self, role: DomainKind, direction: RpcDirection, page_index: usize) -> Option<&RpcPage> {
         // Private services never use the demo app/web protocol. Only the primary
         // service can substitute granted streams at these virtual addresses.

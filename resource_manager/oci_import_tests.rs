@@ -458,7 +458,7 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
                 damaged[word*8..word*8+8].fill(255);
                 assert!(ImageHandoff::parse(&damaged).is_none());
             }
-            true
+            ControlResult::Verified
         });
         assert_eq!(port.completed.load(Acquire), seq);
         assert_eq!(port.result.load(Acquire), expected as u8);
