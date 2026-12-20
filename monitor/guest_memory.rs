@@ -626,6 +626,28 @@ impl GuestRam {
         self.10.wait(|storage| storage.filter(|grant| grant.data.len() == mem))
     }
     pub fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.9 }
+    pub fn mount_runtime_files(&self, directory: &[u8], payload: &[u8]) -> Option<()> {
+        self.rpc_endpoints().runtime_files.wait(|files| files.install(directory, payload))
+    }
+
+    pub fn has_image_files(&self) -> bool {
+        self.rpc_endpoints().runtime_files.wait(|files| files.is_mounted()) || !self.image_files().is_empty()
+    }
+
+    // A borrow must end before reclamation. Never fall through to a boot file
+    // when a mounted image lacks the requested index.
+    pub fn with_image_file<R>(&self, index: usize, use_file: impl FnOnce(&str, &[u8]) -> R) -> Option<R> {
+        let boot = self.image_files();
+        self.rpc_endpoints().runtime_files.wait(|files| {
+            let (path, data) = if files.is_mounted() {
+                files.file(index)?
+            } else {
+                *boot.get(index)?
+            };
+            Some(use_file(path.trim_start_matches('/'), data))
+        })
+    }
+
     pub fn image_files(&self) -> ImageFiles { self.mounted_image().files }
     pub fn image_executable(&self, path: &[u8]) -> Option<&'static [u8]> {
         self.mounted_image().executable(path)

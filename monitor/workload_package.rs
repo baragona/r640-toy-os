@@ -7,8 +7,7 @@ use super::service_request_encoding::{PREAD, READ};
 use super::guest_memory_layout::{PackageTable, PROC_MAPS_INDEX};
 
 pub fn syscall(ram: &GuestRam, descriptors: &PackageTable, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
-    let files = ram.image_files();
-    if files.is_empty() || !matches!(nr, READ | PREAD | 9) {
+    if !matches!(nr, READ | PREAD | 9) || !ram.has_image_files() {
         return None;
     }
     let [a, b, c, d, e, f] = args;
@@ -17,21 +16,8 @@ pub fn syscall(ram: &GuestRam, descriptors: &PackageTable, nr: u64, args: [u64; 
     let mut maps = [0u8; 1024];
     let proc_file = index >= super::guest_memory_layout::CMDLINE_BASE;
     let offset = if nr == READ { pos as usize } else { d as usize };
-    let data = if proc_file {
-        if nr == 9 { return Some(Err(19)); }
-        let cap = maps.len().min(c as usize);
-        let n = if index == PROC_MAPS_INDEX {
-            ram.read_file_mappings(offset, &mut maps[..cap])
-        } else {
-            let pid = (index - super::guest_memory_layout::CMDLINE_BASE) as u32;
-            let Some(n) = ram.rpc_endpoints().read_command(pid, offset, &mut maps[..cap]) else { return Some(Err(3)); };
-            n
-        };
-        &maps[..n]
-    } else { files.get(index)?.1 };
-    Some(match nr {
-        READ | PREAD => {
-            let bytes = if proc_file { data } else { data.get(offset..).unwrap_or(&[]) };
+    if nr != 9 {
+        let copy = |bytes: &[u8]| {
             let n = bytes.len().min(c as usize);
             if !ram.user_range(b as usize, n, true) {
                 Err(14)
@@ -41,7 +27,22 @@ pub fn syscall(ram: &GuestRam, descriptors: &PackageTable, nr: u64, args: [u64; 
                 ram.write(b as usize, &bytes[..n]);
                 Ok(n)
             }
+        };
+        if !proc_file {
+            return ram.with_image_file(index, |_, data| copy(data.get(offset..).unwrap_or(&[])));
         }
+        let cap = maps.len().min(c as usize);
+        let n = if index == PROC_MAPS_INDEX {
+            ram.read_file_mappings(offset, &mut maps[..cap])
+        } else {
+            let pid = (index - super::guest_memory_layout::CMDLINE_BASE) as u32;
+            let Some(n) = ram.rpc_endpoints().read_command(pid, offset, &mut maps[..cap]) else { return Some(Err(3)); };
+            n
+        };
+        return Some(copy(&maps[..n]));
+    }
+    if proc_file { return Some(Err(19)); }
+    Some(match nr {
         // Immutable image bytes can be shared by value. Never grant a writable
         // alias or turn a shared mapping into a private writable one.
         9 if d == 1 && c == 1 => ram.map_shared_package(index, f as usize, b as usize),

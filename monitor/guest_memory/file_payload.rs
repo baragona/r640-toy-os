@@ -116,3 +116,49 @@ fn runtime_file_ids_exclude_hidden_extents_and_non_files() {
     assert!(bind_directory(&view, payload, &mut [0; 5], &mut [("", &[][..]); 3]).is_none());
     assert!(bind_directory(&view, payload, &mut [0; 6], &mut [("", &[][..]); 2]).is_none());
 }
+
+/// Owned by a private service namespace until its last mapping is withdrawn.
+/// File IDs follow the same visible regular-file order as the service.
+pub(super) struct RuntimeFiles {
+    bytes: [u8; toy_abi::resource_manager_calls::CONTROL_BYTES],
+    directory_len: usize,
+    used: usize,
+}
+
+impl RuntimeFiles {
+    pub(super) const EMPTY: Self = Self {
+        bytes: [0; toy_abi::resource_manager_calls::CONTROL_BYTES],
+        directory_len: 0,
+        used: 0,
+    };
+
+    pub(super) fn install(&mut self, directory: &[u8], payload: &[u8]) -> Option<()> {
+        if self.is_mounted() { return None; }
+        let view = toy_abi::image_directory::ImageDirectoryView::parse(directory, payload.len() as u64)?;
+        if view.regular_files().count() > toy_abi::guest_layout::CMDLINE_BASE { return None; }
+        let used = directory.len().checked_add(payload.len())?;
+        let (index, contents) = self.bytes.get_mut(..used)?.split_at_mut(directory.len());
+        index.copy_from_slice(directory);
+        contents.copy_from_slice(payload);
+        self.directory_len = directory.len();
+        self.used = used;
+        Some(())
+    }
+
+    pub(super) fn is_mounted(&self) -> bool { self.used != 0 }
+
+    pub(super) fn file(&self, index: usize) -> Option<ImageFile<'_>> {
+        let (directory, payload) = self.bytes[..self.used].split_at(self.directory_len);
+        let view = toy_abi::image_directory::ImageDirectoryView::parse(directory, payload.len() as u64)?;
+        let file = view.regular_files().nth(index)?;
+        let start = usize::try_from(file.offset).ok()?;
+        let end = usize::try_from(file.offset.checked_add(file.size)?).ok()?;
+        Some((core::str::from_utf8(file.path).ok()?, payload.get(start..end)?))
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.bytes[..self.used].fill(0);
+        self.used = 0;
+        self.directory_len = 0;
+    }
+}

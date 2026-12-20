@@ -389,7 +389,7 @@ impl ExtendedPageTable {
             ram.5.store(heap, Relaxed);
             let end = ram.heap_end();
             if heap < end {
-                if image.interpreter_entry.is_some() || !ram.image_files().is_empty() {
+                if image.interpreter_entry.is_some() || ram.has_image_files() {
                     // Heap leaves in the live views stay absent until allocation.
                     // Copy only the image prefix sharing the first heap table.
                     let views = &ram.high()?.3;

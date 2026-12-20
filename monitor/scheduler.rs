@@ -1604,7 +1604,7 @@ impl GuestExit {
                     | DomainKind::Process(LaunchGrants { image: Some(_), .. })
             )
             && reason == RDTSC_EXIT
-            && !ram.image_files().is_empty()
+            && ram.has_image_files()
         {
             return exit_dispatch::rdtsc(&mut cpu.regs, &VM_SCHEDULES[vm_index(id)].last_tsc);
         }

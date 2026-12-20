@@ -40,6 +40,7 @@ pub struct RpcEndpointTable {
     driver_wait: guest_memory_layout::PollWait,
     pub(crate) fork_vm_commands: [MonitorLock<CommandLine>; COMMAND_COUNT],
     // Published once by the owning service before any client starts.
+    pub(super) runtime_files: MonitorLock<super::file_payload::RuntimeFiles>,
     pub(super) file_data: MonitorLock<Option<&'static [AtomicU8]>>,
     ethernet: Option<(&'static EthernetPair, EthernetEnd)>,
     loopback: Option<&'static EthernetPair>,
@@ -86,6 +87,7 @@ impl RpcEndpointTable {
     pub const fn new() -> Self {
         Self {
             fork_vm_commands: [const { MonitorLock::new(CommandLine::new()) }; COMMAND_COUNT],
+            runtime_files: MonitorLock::new(super::file_payload::RuntimeFiles::EMPTY),
             file_data: MonitorLock::new(None),
             service_wait: guest_memory_layout::PollWait::new(),
             driver_wait: guest_memory_layout::PollWait::new(),
@@ -138,7 +140,12 @@ impl RpcEndpointTable {
 
     // Only the local RPC pages belong to the service. The EthernetPair
     // pages have an independent lifetime and may still have a live reader.
+    pub(crate) fn release_runtime_files(&self) {
+        self.runtime_files.wait(|files| files.clear());
+    }
+
     pub(crate) fn reset_retired(&self) {
+        self.release_runtime_files();
         self.service_wait.notify();
         self.driver_wait.notify();
         self.timed_endpoints.visit(|index| self.timed_endpoints.set(index, false));

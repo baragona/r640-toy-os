@@ -1504,6 +1504,48 @@ fn dynamic_program_requires_its_interpreter_in_the_selected_image() {
 }
 
 #[test]
+fn runtime_file_read_and_mapping_survive_staging_and_retire_with_private_service() {
+    use toy_abi::image_directory::{write_directory, ImageEntry, ImageKind};
+    static HIGH: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
+    static ENDPOINTS: guest_memory::RpcEndpointTable = guest_memory::RpcEndpointTable::new();
+    static RAM: GuestRam = GuestRam::with_test_bank(&HIGH, &[], &ENDPOINTS);
+    let mut directory = [0; 512];
+    let entry = ImageEntry {
+        path: b"lib/test.so", kind: ImageKind::Regular { offset: 1, size: 5 },
+        mode: 0o644, uid: 0, gid: 0, inode: 1, mtime: 0, link: b"", pax: b"",
+    };
+    let len = write_directory([entry].into_iter(), &mut directory).unwrap();
+    let mut payload = *b"-first";
+    RAM.mount_runtime_files(&directory[..len], &payload).unwrap();
+    payload.fill(0);
+    assert!(RAM.mount_runtime_files(&directory[..len], &payload).is_none());
+    let mut ept = ExtendedPageTable::new();
+    let kind = guest_memory_layout::DomainKind::Process(LaunchGrants::APPLICATION);
+    ept.init_with_loader(&RAM, kind, crate::TEST_PROGRAM, |path| {
+        guest_memory::workload::FILES.iter().find(|(name, _)| name.as_bytes() == path).map(|f| f.1)
+    }).unwrap();
+    let pages = guest_memory_layout::PackageDescriptorPool::test_pages();
+    let pool = guest_memory_layout::PackageDescriptorPool::replies(&pages);
+    let table = pool.table(0).unwrap();
+    let fd = table.open(0, false).unwrap();
+    let addr = RAM.map_packaged_file(0, 0, 0, PAGE, 3, false).unwrap();
+    let mut bytes = [0; 5];
+    assert!(RAM.read(addr, &mut bytes));
+    assert_eq!(&bytes, b"first");
+    assert!(RAM.write(addr, &[0; 5]));
+    let args = [fd, addr as u64, 5, 0, 0, 0];
+    assert_eq!(workload_package::syscall(&RAM, &table, service_request_encoding::READ, args), Some(Ok(5)));
+    assert!(RAM.read(addr, &mut bytes));
+    assert_eq!(&bytes, b"first");
+    assert!(RAM.with_image_file(1, |_, _| ()).is_none());
+    ENDPOINTS.reset_retired();
+    assert!(!RAM.has_image_files());
+    RAM.mount_runtime_files(&directory[..len], b"-fresh").unwrap();
+    assert_eq!(RAM.with_image_file(0, |_, data| data == b"fresh"), Some(true));
+    ENDPOINTS.reset_retired();
+}
+
+#[test]
 fn same_packaged_file_index_reads_and_maps_only_the_process_image() {
     if guest_memory::workload::FILES.is_empty() { return; }
     static BANKS: [guest_memory::LinuxPages; 2] = [const { guest_memory::LinuxPages::new() }; 2];
