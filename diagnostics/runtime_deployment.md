@@ -75,3 +75,12 @@ current entry points and their replacements.
 A base build may still embed the guest kernel and other trusted components.
 A client may prepare OCI data offline. Neither operation may select which
 applications the running system starts.
+
+## Runtime templates
+
+Use the same runtime launch request for an image digest or an immutable
+template handle with a generation. Freeze a ready domain by explicit request.
+Reserve the complete budget and fresh grants before publishing a clone.
+Return a capacity error if the clean pool is empty. Charge scrubbing to
+teardown and return resources to the pool only after fencing and clearing
+them. See the [clone acceptance test](container_clone.md).

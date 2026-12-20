@@ -29,6 +29,7 @@ The firmware, PXE path, monitor, resource manager and shared network and file se
 ### Native containers
 
 - **Boot once.** Load, start, replace and destroy OCI workloads at runtime without rebuilding the monitor or rebooting. Each container owns its memory and CPU budget, storage and network identity. Reclaim all grants and resources on teardown.
+- **Clone a warm container in under 1 ms.** Target p99 from request receipt to the first user instruction with a frozen template and clean resources ready. Track first response and copy-on-write faults separately. See the [clone acceptance test](diagnostics/container_clone.md).
 - **Familiar control plane.** Manage containers through an interface compatible with most of the Docker CLI or the Docker Engine socket, whichever is simpler. Kubernetes is out of scope for now.
 - **Scale with resources.** Available capacity and explicit budgets should determine how many containers, VMs, processes, threads, connections and open files can coexist. Keep image dependencies, topology, startup order and sizing in the workload. Give no special meaning to an application name or index.
 - **Implement just enough Unix.** Add Linux ABI behavior when real programs need it. Present one identity and preserve mode metadata for compatibility. Enforce access through rights, mount boundaries and hardware grants. Leave out Unix account and group management.
