@@ -24,6 +24,7 @@ pub(super) struct ResourceManagerState {
     // One serialized control request. No running domain borrows this scratch.
     staged: [u8; IMPORT_BYTES],
     staged_len: usize,
+    pub(super) runtime_pairs: usize,
     pub(super) storage: guest_memory::ServiceStoragePool<VM_COUNT>,
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments<VCPUS>,
     containers: rights::ContainerTable<VM_COUNT>,
@@ -39,6 +40,7 @@ pub(super) struct ResourceManagerState {
 pub(super) static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(ResourceManagerState {
     staged: [0; IMPORT_BYTES],
     staged_len: 0,
+    runtime_pairs: 0,
     storage: guest_memory::ServiceStoragePool::new(),
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments::new(),
     containers: rights::ContainerTable::new(),
@@ -51,7 +53,7 @@ pub(super) static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(
     ept: ExtendedPageTable::new(),
     authority: RightTable::new(),
 });
-static MANAGER_RAM: GuestRam = GuestRam::new();
+pub(super) static MANAGER_RAM: GuestRam = GuestRam::new();
 static CONTROL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 fn register_control(addr: usize) -> Option<()> {
@@ -110,7 +112,10 @@ impl ResourceManagerState {
                 GrantRight::Namespace(VmId(vm)),
             )?;
         }
-        for n in 0..EXTRA_VMS {
+        // A missing final allocation must never leave partial launch authority.
+        let unavailable = guest_memory_layout::RUNTIME_EXTRA_PAIRS.checked_sub(self.runtime_pairs)?;
+        let extra_vms = EXTRA_VMS.checked_sub(unavailable.checked_mul(2)?)?;
+        for n in 0..extra_vms {
             let vm = UPSTREAM_PROCESS + n;
             let handle = guest_memory_layout::ADDITIONAL_SCHEDULE + n;
             self.authority.install(
@@ -133,13 +138,13 @@ impl ResourceManagerState {
             self.authority
                 .install(MANAGER_HANDLES - 1, GrantRight::Signal(VmId(client)))?;
         }
-        for endpoint_offset in 0..guest_memory_layout::ADDITIONAL_ENDPOINTS {
+        for endpoint_offset in 0..guest_memory_layout::ADDITIONAL_ENDPOINTS.checked_sub(unavailable)? {
             self.authority.install(
                 PEER_RPC_ENDPOINT_HANDLE + PEER_ENDPOINTS + endpoint_offset,
                 GrantRight::RpcEndpoint(EndpointIndex(guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE + endpoint_offset)),
             )?;
         }
-        for page_pool_index in 0..guest_memory::PAGE_POOLS {
+        for page_pool_index in 0..guest_memory::PAGE_POOLS.checked_sub(unavailable)? {
             self.authority
                 .install(MEMORY_BASE + page_pool_index, GrantRight::PagePool(page_pool_index))?;
         }

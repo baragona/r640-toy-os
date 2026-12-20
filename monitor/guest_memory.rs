@@ -304,13 +304,12 @@ impl FileViews {
 const FIRMWARE_PAGE_POOLS: bool = super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::PRIVATE_ETHERNET;
 const STATIC_PAGE_POOL_BYTES: usize = if FIRMWARE_PAGE_POOLS { 0 } else { LINUX_END - PAGE_POOL_BASE };
 #[cfg(not(test))]
-pub(crate) fn reserve_fork_vm_page_pools(mut allocate: impl FnMut(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
+pub(crate) fn reserve_page_pool(index: usize, allocate: impl FnOnce(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
     if FIRMWARE_PAGE_POOLS {
-        for backing_pages in &PAGE_POOL_STORAGE {
-            let bytes = allocate(LINUX_END - PAGE_POOL_BASE)?;
-            if bytes.len() != LINUX_END - PAGE_POOL_BASE || bytes.as_ptr() as usize % PAGE != 0 { return None; }
-            backing_pages.8.wait(|backing| if backing.is_some() { None } else { *backing = Some(FirmwareFrames::new(bytes)?); Some(()) })?;
-        }
+        let backing_pages = PAGE_POOL_STORAGE.get(index)?;
+        let bytes = allocate(LINUX_END - PAGE_POOL_BASE)?;
+        if bytes.len() != LINUX_END - PAGE_POOL_BASE || bytes.as_ptr() as usize % PAGE != 0 { return None; }
+        backing_pages.8.wait(|backing| if backing.is_some() { None } else { *backing = Some(FirmwareFrames::new(bytes)?); Some(()) })?;
     }
     Some(())
 }
@@ -546,7 +545,8 @@ impl StorageGrant {
 
 #[repr(C, align(4096))]
 pub(crate) struct GuestRam(
-    [AtomicU8; STACK_TOP],
+    #[cfg(test)] [AtomicU8; STACK_TOP],
+    #[cfg(not(test))] super::monitor_lock::MonitorLock<Option<&'static [AtomicU8]>>,
     [AtomicU8; LINUX_END / PAGE],
     AtomicUsize,
     AtomicUsize, // leased high-memory bank or usize::MAX
@@ -567,20 +567,21 @@ pub fn socket_endpoint(endpoint_index: usize) -> Option<super::guest_memory_layo
     APPLICATION_ENDPOINTS.socket_endpoint(endpoint_index)
 }
 impl GuestRam {
-    #[expect(clippy::large_stack_frames, reason = "const initializer for static guest RAM, never called on a monitor stack")]
+    #[cfg_attr(test, expect(clippy::large_stack_frames, reason = "static test RAM includes low frames"))]
     pub(crate) const fn new() -> Self {
         Self::with_filesystem(&APPLICATION_FILESYSTEM, &APPLICATION_ENDPOINTS)
     }
-    #[expect(clippy::large_stack_frames, reason = "const initializer for static guest RAM, never called on a monitor stack")]
+    #[cfg_attr(test, expect(clippy::large_stack_frames, reason = "static test RAM includes low frames"))]
     pub(crate) const fn with_filesystem(files: &'static BootFilesystem, endpoints: &'static RpcEndpointTable) -> Self {
         let mut ram = Self::with_rpc_endpoints(&[], endpoints);
         ram.8 = FileSource::Boot(files);
         ram
     }
-    #[expect(clippy::large_stack_frames, reason = "const initializer for static guest RAM, never called on a monitor stack")]
+    #[cfg_attr(test, expect(clippy::large_stack_frames, reason = "static test RAM includes low frames"))]
     pub(crate) const fn with_rpc_endpoints(files: ImageFiles, rpc_endpoints: &'static RpcEndpointTable) -> Self {
         Self(
-            [const { AtomicU8::new(0) }; STACK_TOP],
+            #[cfg(test)] [const { AtomicU8::new(0) }; STACK_TOP],
+            #[cfg(not(test))] super::monitor_lock::MonitorLock::new(None),
             [const { AtomicU8::new(0) }; LINUX_END / PAGE],
             AtomicUsize::new(0),
             AtomicUsize::new(usize::MAX),
@@ -834,8 +835,24 @@ impl GuestRam {
         let start = addr.checked_sub(PAGE_POOL_BASE)?;
         self.high()?.with_bytes(start..start.checked_add(len)?, f)
     }
+    // Firmware supplies the low frames only for admitted VMs. Once
+    // installed they stay private to this VM through scrub and reuse.
+    #[cfg(not(test))]
+    pub(crate) fn bind_low_memory(&self, bytes: &'static mut [AtomicU8]) -> Option<()> {
+        if bytes.len() != STACK_TOP || bytes.as_ptr().align_offset(PAGE) != 0 { return None; }
+        self.0.wait(|memory| {
+            if memory.is_some() { return None; }
+            *memory = Some(bytes);
+            Some(())
+        })
+    }
+
     pub(super) fn low_bytes(&self, addr: usize, len: usize) -> Option<&[AtomicU8]> {
-        self.0.get(addr..addr.checked_add(len)?)
+        #[cfg(test)]
+        let memory = &self.0;
+        #[cfg(not(test))]
+        let memory = self.0.wait(|memory| *memory)?;
+        memory.get(addr..addr.checked_add(len)?)
     }
     // Only unmapped pages or private mappings under the exclusive syscall
     // route. All sibling vCPUs must be stopped before replacing live data.
@@ -1532,7 +1549,7 @@ impl ExtendedPageTable {
         ram.release_shared();
         // The right manager owns the optional grant window across exec.
         // RpcPage frames live outside Ram and keep their own lifetime.
-        for (index, page) in ram.0.chunks_exact(PAGE).enumerate() {
+        for (index, page) in ram.low_bytes(0, STACK_TOP)?.chunks_exact(PAGE).enumerate() {
             if !grants.contains(&index) {
                 for byte in page { byte.store(0, Relaxed); }
             }

@@ -247,14 +247,38 @@ fn service_image(vm: usize) -> Option<&'static [u8]> {
 pub(crate) fn reserve_guest_memory(
     mut allocate: impl FnMut(usize) -> Option<&'static mut [AtomicU8]>,
 ) -> Option<()> {
-    guest_memory::reserve_fork_vm_page_pools(&mut allocate)?;
+    manager_dispatch::MANAGER_RAM.bind_low_memory(allocate(guest_memory::STACK_TOP)?)?;
+    let required = guest_memory::PAGE_POOLS.checked_sub(guest_memory_layout::RUNTIME_EXTRA_PAIRS)?;
+    for index in 0..required {
+        guest_memory::reserve_page_pool(index, &mut allocate)?;
+    }
     for (vm, (role, ram)) in DOMAIN_KINDS.iter().zip(&RAM).enumerate() {
+        if vm >= UPSTREAM_PROCESS && guest_memory_layout::RUNTIME_EXTRA_PAIRS != 0 { break; }
+        ram.bind_low_memory(allocate(guest_memory::STACK_TOP)?)?;
         if *role != DomainKind::Service {
             continue;
         }
         MANAGER.wait(|manager| manager.storage.provision(ram, service_image(vm)?, &mut allocate))?;
     }
-    Some(())
+    MANAGER.wait(|manager| {
+        for (pair, index) in (required..guest_memory::PAGE_POOLS).enumerate() {
+            let app = UPSTREAM_PROCESS.checked_add(pair.checked_mul(2)?)?;
+            let service = app.checked_add(1)?;
+            let ram = RAM.get(service)?;
+            let image = service_image(service)?;
+            let Some(frames) = allocate(2 * guest_memory::STACK_TOP) else { break };
+            let (process_low, service_low) = frames.split_at_mut_checked(guest_memory::STACK_TOP)?;
+            RAM.get(app)?.bind_low_memory(process_low)?;
+            ram.bind_low_memory(service_low)?;
+            if manager.storage.provision(ram, image, &mut allocate).is_none()
+                || guest_memory::reserve_page_pool(index, &mut allocate).is_none()
+            {
+                break;
+            }
+            manager.runtime_pairs = pair.checked_add(1)?;
+        }
+        Some(())
+    })
 }
 const BELL_BANKS: usize = (VCPUS + 1).div_ceil(cpu_run_queue::DOORBELLS_PER_WORD);
 static BELLS: VcpuDoorbells<BELL_BANKS> = VcpuDoorbells::new();

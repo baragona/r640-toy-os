@@ -81,6 +81,24 @@ def exercise(args):
             tokens.append(expect(packet(offline, Path(layout)), 5))
         if len(set(tokens)) != len(tokens) or seen.intersection(tokens):
             raise RuntimeError("offline launch reused a token")
+        # Exhaust the same pool with one immutable image. Each packet has a
+        # streaming body, so construct it again on every submission.
+        while True:
+            status, token = submit(args.ram, address, capacity, packet(offline, Path(layout)))
+            if (status, token) == (4, 0):
+                break
+            if status != 5 or not token or token in seen or token in tokens:
+                raise RuntimeError(f"invalid capacity response {status}, token {token}")
+            tokens.append(token)
+        print(f"Simultaneous offline containers: {len(tokens)}")
+        retired = tokens.pop()
+        expect(stop_packet(retired), 6)
+        replacement = expect(packet(offline, Path(layout)), 5)
+        if replacement == retired or replacement in tokens or replacement in seen:
+            raise RuntimeError("capacity recovery reused a token")
+        tokens.append(replacement)
+        expect(stop_packet(retired), 7)
+        expect(packet(offline, Path(layout)), 4)
         for token in reversed(tokens):
             expect(stop_packet(token), 6)
     if b"toy ethernet-" in args.serial.read_bytes()[before:]:

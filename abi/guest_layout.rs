@@ -300,7 +300,8 @@ pub const PEER_ENDPOINTS: usize = endpoints(PEER_THREAD_CAPACITY, PEER_CHILDREN)
 // The original namespaces end at 44. Reserve a device and up to three
 // system banks (initial process, exec and fork), then the requested banks.
 pub const DEVICE_HANDLE: usize = 45;
-const BANK_CAPACITY: usize = 3 + ADDITIONAL_PROCESSES + FORK_VM_COUNT + PRIVATE_ETHERNET as usize;
+const BASE_BANKS: usize = 3 + PRIVATE_ETHERNET as usize;
+const BANK_CAPACITY: usize = BASE_BANKS + ADDITIONAL_PROCESSES + FORK_VM_COUNT;
 // Scheduling and namespace operations use the low byte of the
 // CPUID leaf. Keep endpoint handles outside that range.
 pub const FORK_VM_SCHEDULE: usize = DEVICE_HANDLE + 1 + BANK_CAPACITY;
@@ -350,11 +351,11 @@ const _: () = assert!(!PAIR_COPY || UPSTREAM_SERVICE);
 pub const LOOPBACK_SERVICE: bool = matches!(LAUNCH.loopback_image_files, Some(path) if !path.is_empty());
 const _: () = assert!(!LOOPBACK_SERVICE || UPSTREAM_SERVICE && !PAIR_COPY);
 pub const COMPANION_SERVICE: bool = PAIR_COPY || LOOPBACK_SERVICE;
-// The private base already reserves two independent service ranges. Budget
-// one runnable application per configured CPU, with a service scheduled
-// alongside it. Bundled images have their own explicit layout instead.
+// Only reserve metadata here. Each extra pair needs one pool handle and
+// two schedules with matching namespaces in the low byte of a manager call.
+// Firmware determines how many of these names get backing and launch rights.
 pub const RUNTIME_EXTRA_PAIRS: usize = if PRIVATE_ETHERNET && !LAUNCH.container {
-    crate::topology::CPU_COUNT.saturating_sub(2)
+    (256 - (DEVICE_HANDLE + 1 + BASE_BANKS + 3 * FORK_VM_COUNT)) / 5
 } else { 0 };
 pub const ADDITIONAL_PROCESSES: usize = UPSTREAM_SERVICE as usize + COMPANION_SERVICE as usize + RUNTIME_EXTRA_PAIRS;
 pub const COMPANION_ENDPOINTS: usize = if LOOPBACK_SERVICE {
