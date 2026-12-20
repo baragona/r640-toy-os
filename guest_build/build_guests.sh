@@ -37,7 +37,7 @@ mkdir -p "$out"
 rustc --edition=2021 --crate-type rlib --crate-name toy_abi abi/lib.rs --out-dir "$out"
 rustc --edition=2021 --extern toy_abi="$out/libtoy_abi.rlib" guest_build/print_guest_memory_layout.rs -o "$out/guest-memory-layout"
 layout=$("$out/guest-memory-layout")
-read -r ipc_base endpoints report_base large_stack library_base dma_base service_private diagnostic max_tmpfs_mib bytes_per_mib service_stack_bytes <<EOF
+read -r ipc_base endpoints report_base large_stack library_base dma_base service_private diagnostic max_tmpfs_mib bytes_per_mib service_stack_bytes runtime_pairs <<EOF
 $layout
 EOF
 rm "$out/guest-memory-layout"
@@ -91,6 +91,11 @@ fi
 # and one service VM for each entry, in the manager's grant order.
 {
     echo '['
+    index=0
+    while [ "$index" -lt "$runtime_pairs" ]; do
+        echo "ProcessImage::new($index, &guest_memory::APPLICATION_FILESYSTEM, &[], None, IMAGES[1]),"
+        index=$((index + 1))
+    done
     if [ -n "${SECOND_STREAM_IMAGE_FILES:-}" ]; then
         emit_image 0 second
     fi

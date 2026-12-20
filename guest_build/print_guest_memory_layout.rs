@@ -5,7 +5,7 @@ use toy_abi::guest_layout as guest_memory_layout;
 
 fn main() {
     println!(
-        "{} {} {} {} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {} {} {}",
         guest_memory_layout::BASE,
         guest_memory_layout::SOCKET_ENDPOINTS,
         guest_memory_layout::TEST_REPORT,
@@ -17,5 +17,6 @@ fn main() {
         guest_memory_layout::MAX_TMPFS_MIB,
         guest_memory_layout::TMPFS_BYTES_PER_MIB,
         guest_memory_layout::SERVICE_STACK_BYTES,
+        guest_memory_layout::RUNTIME_EXTRA_PAIRS,
     );
 }

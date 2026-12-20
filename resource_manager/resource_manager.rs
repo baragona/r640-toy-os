@@ -6,6 +6,7 @@ use crate::shared_memory_mappings::guest_memory_layout;
 use toy_abi::guest_layout::{BASE_VMS, BaseVm, LAUNCH, LaunchGrants};
 use toy_abi::resource_manager_calls::{self as calls, ContainerGrants, ContainerId};
 mod scheduling_policy;
+use ::resource_manager::placement::{self, RuntimePair};
 use core::arch::x86_64::__cpuid_count;
 #[allow(dead_code)]
 use toy_abi::launch_packet_limits;
@@ -51,8 +52,7 @@ fn grant_reply(endpoint_index: u32, vm: u32, vcpu_index: u32) -> (u32, u32) {
     assert_eq!(available.ebx, u32::MAX);
     let binding = available.eax << 8 | vcpu_index;
     issue(calls::BIND_REPLY + vm, binding);
-    let (service, base) = if guest_memory_layout::UPSTREAM_SERVICE
-        && endpoint_index >= guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE as u32
+    let (service, base) = if endpoint_index >= guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE as u32
     {
         let (page_pool_index, layout) = guest_memory_layout::PROCESS_LAYOUTS
             .iter()
@@ -91,13 +91,17 @@ fn create_suspended(vm: u8, argument: u64, parked: bool) {
 fn reserve_page_pool(vm: u32) -> u32 {
     let page_pool_index = __cpuid_count(calls::FREE_PAGE_POOL, 0).eax;
     assert_ne!(page_pool_index, u32::MAX);
+    assign_page_pool(vm, page_pool_index);
+    page_pool_index
+}
+
+fn assign_page_pool(vm: u32, page_pool_index: u32) {
     let ns = namespace(vm);
     #[cfg(linux_diagnostic)]
     expect_rejection(calls::CREATE_VM + ns, vm);
     issue(calls::ASSIGN_MEMORY + ns, page_pool_index);
     #[cfg(linux_diagnostic)]
     expect_rejection(calls::ASSIGN_MEMORY + namespace(4), page_pool_index);
-    page_pool_index
 }
 
 type CpuCounts = [u32; scheduling_policy::QUANTA.len()];
@@ -130,40 +134,39 @@ pub(crate) fn run(buffer: &mut [u8]) -> ! {
     let boot = __cpuid_count(calls::REGISTER_CONTROL, core::ptr::addr_of!(CONTROL) as usize as u32);
     assert_eq!(boot.eax, 0);
     let mut manager = (boot.ebx != 0).then(ResourceManager::launch);
-    let mut running: [Option<(ContainerId, [u8; 4])>; BASE_VMS.len()] = [None; BASE_VMS.len()];
+    let mut running = [None; BASE_VMS.len() + guest_memory_layout::ADDITIONAL_PROCESSES];
     let mut upload = ::resource_manager::control_port::ControlUpload::new(buffer);
     loop {
         issue(calls::WAIT + calls::WAIT_HANDLE, 0);
         CONTROL.receive(&mut upload, |request| {
             let bytes = match request {
                 ControlRequest::Stop(id) => {
-                    let Some(owner) = running.iter_mut().find(|entry| entry.is_some_and(|(live, _)| live == id)) else {
-                        return ControlResult::UnknownContainer;
-                    };
-                    if !stop_runtime(id) { return ControlResult::UnknownContainer; }
-                    *owner = None;
-                    return ControlResult::Stopped;
+                    return if placement::stop(&mut running, id, stop_runtime) {
+                        ControlResult::Stopped
+                    } else { ControlResult::UnknownContainer };
                 }
                 ControlRequest::Run(bytes) => bytes,
             };
             let Some(image) = toy_abi::image_handoff::ImageHandoff::parse(bytes) else {
                 return ControlResult::InvalidImage;
             };
-            let ipv4 = image.limits.ipv4;
-            if ipv4 != [0; 4] && running.iter().flatten().any(|&(_, active)| active == ipv4) {
-                return ControlResult::Unsupported;
-            }
-            let placement = runtime_process(&running);
-            if manager.is_none() && placement.is_none() { return ControlResult::Unsupported; }
             let Ok(address) = u32::try_from(bytes.as_ptr() as usize) else { return ControlResult::Unsupported };
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
-            let result = __cpuid_count(calls::STAGE_IMAGE, address);
-            core::hint::black_box(bytes);
-            if result.eax != 0 { return ControlResult::Unsupported; }
-            if manager.is_some() { return ControlResult::Verified; }
-            let Some((index, base)) = placement else { return ControlResult::Unsupported };
-            let Some(id) = start_staged(index as u32, base) else { return ControlResult::Unsupported };
-            running[index] = Some((id, ipv4));
+            let stage = || {
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+                let result = __cpuid_count(calls::STAGE_IMAGE, address);
+                core::hint::black_box(bytes);
+                result.eax == 0
+            };
+            if manager.is_some() {
+                return if stage() { ControlResult::Verified } else { ControlResult::Unsupported };
+            }
+            let pool = __cpuid_count(calls::FREE_PAGE_POOL, 0).eax;
+            if pool == u32::MAX { return ControlResult::Unsupported; }
+            let Some(id) = placement::launch(&mut running, runtime_pairs(), image.limits.ipv4,
+                pair_available, |pair| {
+                    if !stage() { return None; }
+                    start_staged(pair, pool)
+                }) else { return ControlResult::Unsupported };
             CONTROL.token.store(id.token(), core::sync::atomic::Ordering::Relaxed);
             ControlResult::Started
         });
@@ -183,34 +186,48 @@ fn stop_runtime(owner: ContainerId) -> bool {
     }
 }
 
-// Each independent service range can be leased to one live process group.
-fn runtime_process(running: &[Option<(ContainerId, [u8; 4])>]) -> Option<(usize, usize)> {
-    BASE_VMS.iter().filter_map(|vm| match vm {
-        BaseVm::Service(base) => Some(*base),
-        BaseVm::Process(_) | BaseVm::NicDriver => None,
-    }).find_map(|base| {
-        BASE_VMS.iter().enumerate().find_map(|(index, vm)| {
-            let BaseVm::Process(grants) = vm else { return None };
-            let owned = match *grants {
-                LaunchGrants::APPLICATION => 0,
-                LaunchGrants::SHARED_POOL => guest_memory_layout::SOCKET_ENDPOINTS,
-                _ => return None,
-            };
-            (owned == base && running[index].is_none()).then_some((index, base))
+fn runtime_pairs() -> impl Iterator<Item = RuntimePair> {
+    let base = BASE_VMS.iter().enumerate().filter_map(|(service, vm)| {
+        let BaseVm::Service(endpoint) = *vm else { return None };
+        let application = BASE_VMS.iter().position(|vm| match vm {
+            BaseVm::Process(grant) if grant.image.is_some() => endpoint == guest_memory_layout::SOCKET_ENDPOINTS,
+            BaseVm::Process(LaunchGrants::APPLICATION) => endpoint == 0,
+            BaseVm::Process(_) | BaseVm::NicDriver | BaseVm::Service(_) => false,
+        })?;
+        Some(RuntimePair {
+            application: application.try_into().ok()?,
+            service: service.try_into().ok()?,
+            endpoint: endpoint.try_into().ok()?,
         })
+    });
+    base.chain(guest_memory_layout::PROCESS_LAYOUTS.iter().enumerate().filter_map(|(index, layout)| {
+        let schedule = guest_memory_layout::ADDITIONAL_SCHEDULE.checked_add(index.checked_mul(2)?)?;
+        Some(RuntimePair {
+            application: schedule.try_into().ok()?,
+            service: schedule.checked_add(1)?.try_into().ok()?,
+            endpoint: layout.endpoint_index.try_into().ok()?,
+        })
+    }))
+}
+
+fn pair_available(pair: RuntimePair) -> bool {
+    [pair.application, pair.service].into_iter().all(|schedule| {
+        let capacity = __cpuid_count(calls::CAPACITY + schedule, 0);
+        capacity.eax != 0 && capacity.eax != u32::MAX && capacity.ebx != 0
     })
 }
 
-fn start_staged(application: u32, base: usize) -> Option<ContainerId> {
-    let service = service_schedule(base);
-    for schedule in [application, service] {
-        let capacity = __cpuid_count(calls::CAPACITY + schedule, 0);
-        if capacity.eax == 0 || capacity.eax == u32::MAX || capacity.ebx == 0 { return None; }
-        issue(calls::SET_AFFINITY + schedule, capacity.ebx);
-        issue(calls::SET_QUANTUM + schedule, scheduling_policy::QUANTA[schedule as usize]);
+fn start_staged(pair: RuntimePair, pool: u32) -> Option<ContainerId> {
+    let RuntimePair { application, service, endpoint } = pair;
+    for (schedule, default) in [(application, 4), (service, 1)] {
+        let affinity = __cpuid_count(calls::CAPACITY.checked_add(schedule)?, 0).ebx;
+        let quantum = scheduling_policy::QUANTA.get(usize::try_from(schedule).ok()?)
+            .unwrap_or(scheduling_policy::QUANTA.get(default)?);
+        issue(calls::SET_AFFINITY + schedule, affinity);
+        issue(calls::SET_QUANTUM + schedule, *quantum);
     }
     let owner = create_container(application, ContainerGrants::default());
-    reserve_page_pool(application);
+    assign_page_pool(application, pool);
     let operand = calls::create_operand(application as u8, launch_packet_limits::EXEC as u16, false);
     if __cpuid_count(calls::CREATE_VM + namespace(application), operand).eax != 0 {
         issue(owner.call_leaf(calls::STOP_CONTAINER), 0);
@@ -218,7 +235,7 @@ fn start_staged(application: u32, base: usize) -> Option<ContainerId> {
     }
     issue(owner.call_leaf(calls::ATTACH_SERVICE_VM), namespace(service));
     create_suspended(service as u8, launch_packet_limits::MAIN, false);
-    grant_reply(base as u32, application, 0);
+    grant_reply(endpoint, application, 0);
     issue(calls::RESUME + service, 0);
     issue(calls::RESUME + application, 0);
     Some(owner)

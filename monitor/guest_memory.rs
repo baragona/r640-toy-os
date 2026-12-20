@@ -281,14 +281,6 @@ struct FileViews {
     active: AtomicBool,
 }
 impl FileViews {
-    const fn new() -> Self {
-        Self {
-            data: [const { EptLeafTable::empty() }; FILE_BANKS],
-            exec: [const { EptLeafTable::empty() }; FILE_BANKS],
-            active: AtomicBool::new(false),
-        }
-    }
-
     fn protect(&self, page: usize, physical: HostFrame, execute: bool) -> bool {
         let table_index = page / STACK_TOP;
         let page_index = page % STACK_TOP / PAGE;
@@ -462,7 +454,11 @@ impl LinuxPages {
             test_backing::TestBacking::new(),
             [const { AtomicU8::new(0) }; JIT_BYTES],
             AtomicUsize::new(0),
-            FileViews::new(),
+            FileViews {
+                data: [const { EptLeafTable::empty() }; FILE_BANKS],
+                exec: [const { EptLeafTable::empty() }; FILE_BANKS],
+                active: AtomicBool::new(false),
+            },
             [const { EptLeafTable::empty() }; if HAS_JIT_RESERVATION { 2 } else { 0 }],
             file_mappings::FileMappings::new(),
             [const { shared_mappings::SharedPageMappings::empty() }; shared_mappings::ENABLED as usize],
@@ -1409,7 +1405,7 @@ const EXEC: u64 = 4;
 const WB: u64 = 6 << 3;
 impl ExtendedPageTable {
     pub(crate) const fn new() -> Self {
-        Self {
+        const { Self {
             root: EptDirectory::empty(),
             pointers: EptDirectory::empty(),
             directories: [const { EptDirectory::empty() }; EPT_DIRECTORIES],
@@ -1419,7 +1415,7 @@ impl ExtendedPageTable {
             views: None,
             #[cfg(test)]
             shared_bank: None,
-        }
+        } }
     }
     pub(crate) fn pointer(&self) -> u64 {
         self.root.addr() | (3 << 3) | 6

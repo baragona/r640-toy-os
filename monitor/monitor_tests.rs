@@ -1893,12 +1893,18 @@ fn reply_handles_select_only_their_container_endpoint_bank() {
         let peer = (guest_memory_layout::SOCKET_ENDPOINTS..guest_memory_layout::SOCKET_ENDPOINTS + guest_memory_layout::PEER_ENDPOINTS)
             .position(|id| id == endpoint_index);
         assert_eq!(guest_memory::PEER_ENDPOINTS.local_reply_index(endpoint_index), peer);
-        let second = (guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE..guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE + guest_memory_layout::PROCESS_LAYOUTS.first().map_or(0, |s| s.endpoints()))
-            .position(|id| id == endpoint_index);
-        assert_eq!(guest_memory::UPSTREAM_ENDPOINTS.local_reply_index(endpoint_index), second);
-        let copy = (guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE + guest_memory_layout::PROCESS_LAYOUTS.first().map_or(0, |s| s.endpoints())
-            ..guest_memory_layout::UPSTREAM_RPC_ENDPOINT_BASE + guest_memory_layout::ADDITIONAL_ENDPOINTS).position(|id| id == endpoint_index);
-        assert_eq!(guest_memory::COMPANION_ENDPOINTS.local_reply_index(endpoint_index), copy);
+        assert_eq!(guest_memory::PROCESS_ENDPOINT_TABLES.len(), guest_memory_layout::PROCESS_LAYOUTS.len());
+        for (table, layout) in guest_memory::PROCESS_ENDPOINT_TABLES.iter().zip(guest_memory_layout::PROCESS_LAYOUTS) {
+            let expected = (layout.endpoint_index..layout.endpoint_index + layout.endpoints())
+                .position(|id| id == endpoint_index);
+            assert_eq!(table.local_reply_index(endpoint_index), expected);
+        }
+        if !guest_memory_layout::UPSTREAM_SERVICE {
+            assert_eq!(guest_memory::UPSTREAM_ENDPOINTS.local_reply_index(endpoint_index), None);
+        }
+        if !guest_memory_layout::COMPANION_SERVICE {
+            assert_eq!(guest_memory::COMPANION_ENDPOINTS.local_reply_index(endpoint_index), None);
+        }
     }
 }
 

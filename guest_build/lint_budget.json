@@ -105,9 +105,9 @@
   },
   "manager/resource-manager": {
     "clippy::arithmetic_side_effects": 55,
-    "clippy::as_conversions": 49,
-    "clippy::cast_possible_truncation": 42,
-    "clippy::indexing_slicing": 15,
+    "clippy::as_conversions": 46,
+    "clippy::cast_possible_truncation": 40,
+    "clippy::indexing_slicing": 12,
     "clippy::reversed_empty_ranges": 4,
     "clippy::single_component_path_imports": 1,
     "clippy::unwrap_used": 2

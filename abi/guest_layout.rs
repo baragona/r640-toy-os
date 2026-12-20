@@ -343,7 +343,13 @@ const _: () = assert!(!PAIR_COPY || UPSTREAM_SERVICE);
 pub const LOOPBACK_SERVICE: bool = matches!(LAUNCH.loopback_image_files, Some(path) if !path.is_empty());
 const _: () = assert!(!LOOPBACK_SERVICE || UPSTREAM_SERVICE && !PAIR_COPY);
 pub const COMPANION_SERVICE: bool = PAIR_COPY || LOOPBACK_SERVICE;
-pub const ADDITIONAL_PROCESSES: usize = UPSTREAM_SERVICE as usize + COMPANION_SERVICE as usize;
+// The private base already reserves two independent service ranges. Budget
+// one runnable application per configured CPU, with a service scheduled
+// alongside it. Bundled images have their own explicit layout instead.
+pub const RUNTIME_EXTRA_PAIRS: usize = if PRIVATE_ETHERNET && !LAUNCH.container {
+    crate::topology::CPU_COUNT.saturating_sub(2)
+} else { 0 };
+pub const ADDITIONAL_PROCESSES: usize = UPSTREAM_SERVICE as usize + COMPANION_SERVICE as usize + RUNTIME_EXTRA_PAIRS;
 pub const COMPANION_ENDPOINTS: usize = if LOOPBACK_SERVICE {
     pool_budget(LAUNCH.loopback_threads, COMPANION_CHILDREN)
 } else if PAIR_COPY { APPLICATION_THREADS } else { 0 };
@@ -387,7 +393,8 @@ pub const fn process_layout<const N: usize>(base: usize, budgets: &[(usize, usiz
 }
 
 pub const UPSTREAM_RPC_ENDPOINT_BASE: usize = 2 * SOCKET_ENDPOINTS;
-const BUDGETS: &[(usize, usize)] = if COMPANION_SERVICE { &[(UPSTREAM_ENDPOINTS, UPSTREAM_CHILDREN), (COMPANION_ENDPOINTS, COMPANION_CHILDREN)] }
+const BUDGETS: &[(usize, usize)] = if RUNTIME_EXTRA_PAIRS != 0 { &[(1, 0); RUNTIME_EXTRA_PAIRS] }
+    else if COMPANION_SERVICE { &[(UPSTREAM_ENDPOINTS, UPSTREAM_CHILDREN), (COMPANION_ENDPOINTS, COMPANION_CHILDREN)] }
     else if UPSTREAM_SERVICE { &[(UPSTREAM_ENDPOINTS, UPSTREAM_CHILDREN)] } else { &[] };
 pub const PROCESS_LAYOUTS: [ProcessLayout; ADDITIONAL_PROCESSES] =
     process_layout(UPSTREAM_RPC_ENDPOINT_BASE, BUDGETS);

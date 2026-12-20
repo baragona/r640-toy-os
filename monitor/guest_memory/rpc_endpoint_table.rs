@@ -62,7 +62,33 @@ static LOOPBACK_LINK: EthernetPair = EthernetPair::new();
 pub(crate) static COMPANION_ENDPOINTS: RpcEndpointTable = if guest_memory_layout::LOOPBACK_SERVICE {
     RpcEndpointTable::with_ethernet(&LOOPBACK_LINK, EthernetEnd::Second)
 } else { RpcEndpointTable::with_ethernet(&UPSTREAM_LINK, EthernetEnd::First) };
-pub(crate) const PROCESS_ENDPOINT_TABLES: &[&RpcEndpointTable] = if guest_memory_layout::COMPANION_SERVICE {
+const EXTRA: usize = guest_memory_layout::RUNTIME_EXTRA_PAIRS;
+static LINKS: [EthernetPair; EXTRA] = [const { EthernetPair::new() }; EXTRA];
+static TABLES: [RpcEndpointTable; EXTRA] = {
+    let mut tables = [const { RpcEndpointTable::new() }; EXTRA];
+    let mut links = LINKS.as_slice();
+    let mut remaining = tables.as_mut_slice();
+    while let ([table, rest @ ..], [link, tail @ ..]) = (remaining, links) {
+        *table = RpcEndpointTable::with_ethernet(link, EthernetEnd::First);
+        remaining = rest;
+        links = tail;
+    }
+    tables
+};
+const RUNTIME_TABLES: [&RpcEndpointTable; EXTRA] = {
+    let mut tables = [&APPLICATION_ENDPOINTS; EXTRA];
+    let mut sources = TABLES.as_slice();
+    let mut remaining = tables.as_mut_slice();
+    while let ([table, rest @ ..], [source, tail @ ..]) = (remaining, sources) {
+        *table = source;
+        remaining = rest;
+        sources = tail;
+    }
+    tables
+};
+pub(crate) const PROCESS_ENDPOINT_TABLES: &[&RpcEndpointTable] = if EXTRA != 0 {
+    &RUNTIME_TABLES
+} else if guest_memory_layout::COMPANION_SERVICE {
     &[&UPSTREAM_ENDPOINTS, &COMPANION_ENDPOINTS]
 } else if guest_memory_layout::UPSTREAM_SERVICE { &[&UPSTREAM_ENDPOINTS] } else { &[] };
 const _: () = assert!(PROCESS_ENDPOINT_TABLES.len() == guest_memory_layout::PROCESS_LAYOUTS.len());

@@ -27,6 +27,7 @@ pub enum LayerError {
 }
 
 pub mod control_port;
+pub mod placement;
 pub mod image_index;
 pub mod image_command;
 pub mod prepared_image;

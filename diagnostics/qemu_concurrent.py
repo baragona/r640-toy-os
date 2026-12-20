@@ -50,17 +50,25 @@ def exercise(args):
 
     first = start(args.image[0])
     expect(packet(Path(args.image[0][0]), Path(args.image[0][1])), 4)
-    second = start(args.image[1])
-    if check(first) & check(second):
-        raise RuntimeError("independent services share an Ethernet page")
+    survivors = [start(source) for source in args.image[1:]]
+    def check_all(containers):
+        pages = set()
+        for container in containers:
+            grant = check(container)
+            if len(grant) != 2 or pages.intersection(grant):
+                raise RuntimeError("independent services share an Ethernet page")
+            pages.update(grant)
+
+    check_all([first, *survivors])
     expect(stop_packet(first[0]), 6)
     replacement = start(args.image[0])
     expect(stop_packet(first[0]), 7)
-    check(replacement)
+    check_all([replacement, *survivors])
     expect(stop_packet(replacement[0]), 6)
-    check(second)
-    expect(stop_packet(second[0]), 6)
-    # Reuse the same services without network grants. Both may coexist
+    for survivor in survivors:
+        check(survivor)
+        expect(stop_packet(survivor[0]), 6)
+    # Reuse the same services without network grants. All may coexist
     # without reserving addresses or publishing host-visible Ethernet pages.
     before = args.serial.stat().st_size
     with TemporaryDirectory() as root:
@@ -71,7 +79,7 @@ def exercise(args):
             offline = Path(root) / "request.json"
             offline.write_text(json.dumps(config))
             tokens.append(expect(packet(offline, Path(layout)), 5))
-        if tokens[0] == tokens[1] or seen.intersection(tokens):
+        if len(set(tokens)) != len(tokens) or seen.intersection(tokens):
             raise RuntimeError("offline launch reused a token")
         for token in reversed(tokens):
             expect(stop_packet(token), 6)
@@ -88,6 +96,6 @@ if __name__ == "__main__":
     parser.add_argument("--image", nargs=3, action="append", required=True,
                         metavar=("REQUEST", "LAYOUT", "BODY"))
     options = parser.parse_args()
-    if len(options.image) != 2:
-        parser.error("supply two --image groups with different IPv4 addresses")
+    if len(options.image) < 2:
+        parser.error("supply at least two --image groups with different IPv4 addresses")
     exercise(options)

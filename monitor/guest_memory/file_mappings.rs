@@ -8,7 +8,7 @@ const PAGES: usize = LINUX_END / PAGE;
 pub(super) struct FileMappings([AtomicU64; PAGES]);
 
 impl FileMappings {
-    pub(super) const fn new() -> Self { Self([const { AtomicU64::new(0) }; PAGES]) }
+    pub(super) const fn new() -> Self { const { Self([const { AtomicU64::new(0) }; PAGES]) } }
     pub(super) fn get(&self, page: usize) -> u64 {
         self.0.get(page).map_or(0, |v| v.load(Relaxed))
     }

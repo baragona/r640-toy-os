@@ -251,8 +251,11 @@ Larger images need budgeted storage in the guest and monitor.
 
 ## Concurrent runtime launches
 
-The private base currently provides two independent process and service
-pairs. The manager leases a free pair by its RPC endpoint range, tracks its
+The private base reserves one process and service pair per configured CPU,
+with a minimum of two from the base layout. Each extra pair has its own
+page pool, scheduling rights, endpoint table, service storage and link.
+This is a boot capacity estimate. Changing the CPU budget still requires
+a rebuild, and the pool cannot yet expand from unused RAM after boot. The manager leases a free pair by its RPC endpoint range, tracks its
 token and IPv4 grant, and releases both on stop. Omit `network` for local
 I/O only. With `network.ipv4` the service uses the requested address on an
 isolated link with a derived locally administered MAC. The QEMU host can
@@ -261,12 +264,23 @@ host. Shared-address port grants, explicit MAC grants and connecting
 these deployments to each other remain open.
 
 On a fresh boot, give each image from the alternating test a different
-`network.ipv4` value. Both servers listen on the same port.
+`network.ipv4` value. All servers listen on the same port. Repeat the `--image` group for
+each additional launch, using a fresh address even for the same digest.
 
 ```bash
 python3 diagnostics/qemu_concurrent.py ram serial.log 8080 \
   --image first/request first $'first\n' --image fresh/request fresh $'fresh\n'
 ```
+
+R640 QEMU/KVM, December 20. The five-CPU base
+`10eaf78a6b6b5ea9bbc7ee54fe402a6545316e4e056a9c6614b7d02c4b215000`
+served five HTTP containers on port 8080 at once. Four used the same
+digest. The probe checked all ten Ethernet pages were distinct, replaced
+one container, rejected the stale token and checked each survivor. Five
+offline launches then ran without Ethernet grants. On the same boot,
+five syscall probes exited zero. A sixth launch was rejected until
+capacity was returned. Two further launches tested a full-width signal
+mask through the monitor. All 18 leases were reclaimed.
 
 On December 20, QEMU booted base SHA-256
 `9f05b529c542739fb6dd60d2b7ce3b1ee51575d72d8133e810de73f1e2408722`.
