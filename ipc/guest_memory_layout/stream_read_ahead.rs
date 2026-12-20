@@ -24,12 +24,12 @@ impl ReadAhead {
     }
 
     pub fn readiness(&self, stream: &LocalStream<'_>) -> u32 {
-        self.readiness_at_head(stream).0
+        self.readiness_with_position(stream).0
     }
 
-    pub fn readiness_at_head(&self, stream: &LocalStream<'_>) -> (u32, u32) {
-        let (ready, head) = stream.readiness_at_head();
-        (ready | u32::from(self.len != 0), head)
+    pub fn readiness_with_position(&self, stream: &LocalStream<'_>) -> (u32, u32) {
+        let (ready, published) = stream.readiness_with_position();
+        (ready | u32::from(self.len != 0), published)
     }
 
     pub fn clear(&mut self) {

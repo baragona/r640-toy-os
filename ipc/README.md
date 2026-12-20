@@ -58,7 +58,7 @@ They have no direct mapping of the other container’s stream pages.
 ## Byte rings and doorbells
 
 One writer publishes bytes to a fixed, nonempty set of readers. Each
-reader publishes its own acknowledgment. The writer snapshots its head
+reader publishes its own acknowledgment. The writer snapshots its published position
 and each acknowledgment once and uses the least remaining room. A slow or
 dishonest reader can stall that byte ring. An independent byte ring per writer
 keeps other senders independent. Request and reply use opposite byte rings.
@@ -80,8 +80,8 @@ where descriptor operations serialize access. For a non-power-of-two pipe
 capacity, positions wrap at twice the capacity and larger positions are invalid.
 Pipe writes publish the entire request or leave the ring untouched.
 Reject a wrapping distance greater than capacity before indexing. A producer
-writes atomic bytes relaxed, then publishes its head with release ordering.
-A consumer acquires that head, copies bytes into private storage, then
+writes atomic bytes relaxed, then publishes its published position with release ordering.
+A consumer acquires that position, copies bytes into private storage, then
 acknowledges with release ordering unless peeking. The producer acquires
 acknowledgments before reuse. Parse only the private copy. A compromised
 writer can change payload bytes during a copy, so even a bounded copy has

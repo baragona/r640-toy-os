@@ -323,11 +323,11 @@ impl SocketStream {
         streams.iter().position(|s| s.fd == fd && s.client.is_some())
     }
 
-    fn readiness(&self) -> u32 { self.readiness_at_head().0 }
+    fn readiness(&self) -> u32 { self.readiness_with_position().0 }
 
-    fn readiness_at_head(&self) -> (u32, u32) {
+    fn readiness_with_position(&self) -> (u32, u32) {
         match self.native {
-            LocalConnectionState::Connected(grant) => self.incoming.readiness_at_head(&grant.stream()),
+            LocalConnectionState::Connected(grant) => self.incoming.readiness_with_position(&grant.stream()),
             LocalConnectionState::Connecting(_) => (0, 0),
             LocalConnectionState::Refused => (8 | 16, 0),
             LocalConnectionState::Inactive => (self.tcp.readiness(), 0),

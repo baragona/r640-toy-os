@@ -30,47 +30,47 @@ impl RingEvent<'_> {
 #[cfg(not(loom))]
 pub struct ByteRing<const BYTES: usize> {
     bytes: [AtomicU8; BYTES],
-    head: AtomicU32,
+    published: AtomicU32,
     cursor: AtomicU32,
 }
 #[cfg(not(loom))]
 impl<const BYTES: usize> ByteRing<BYTES> {
     pub const EMPTY: Self = Self {
         bytes: [const { AtomicU8::new(0) }; BYTES],
-        head: AtomicU32::new(0), cursor: AtomicU32::new(0),
+        published: AtomicU32::new(0), cursor: AtomicU32::new(0),
     };
-    pub fn discard(&self) { self.cursor.store(self.head.load(Acquire), Release); }
+    pub fn discard(&self) { self.cursor.store(self.published.load(Acquire), Release); }
     pub fn reader(&self) -> RingReader<'_> {
-        RingReader { bytes: &self.bytes, head: &self.head, cursor: &self.cursor }
+        RingReader { bytes: &self.bytes, published: &self.published, cursor: &self.cursor }
     }
     pub fn writer(&self) -> RingWriter<'_, 1> {
-        RingWriter { bytes: &self.bytes, head: &self.head, readers: [&self.cursor] }
+        RingWriter { bytes: &self.bytes, published: &self.published, readers: [&self.cursor] }
     }
 
 }
 
 pub struct RingWriter<'a, const N: usize> {
     pub bytes: &'a [AtomicU8],
-    pub head: &'a AtomicU32,
+    pub published: &'a AtomicU32,
     pub readers: [&'a AtomicU32; N],
 }
 
 pub struct RingReader<'a> {
     pub bytes: &'a [AtomicU8],
-    pub head: &'a AtomicU32,
+    pub published: &'a AtomicU32,
     pub cursor: &'a AtomicU32,
 }
 
-fn distance(head: u32, cursor: u32, capacity: usize) -> Result<usize, InvalidCursor> {
+fn distance(published: u32, cursor: u32, capacity: usize) -> Result<usize, InvalidCursor> {
     if capacity == 0 || capacity >= 1 << 31 { return Err(InvalidCursor); }
     let used = if capacity.is_power_of_two() {
-        head.wrapping_sub(cursor) as usize
+        published.wrapping_sub(cursor) as usize
     } else {
         // Pipe sizes follow the syscall payload. Wrap on two complete laps
         // so the byte index stays continuous even when capacity doesn't divide 2^32.
         let limit = 2 * capacity as u64;
-        if head as u64 >= limit || cursor as u64 >= limit { return Err(InvalidCursor); }
-        ((head as u64 + limit - cursor as u64) % limit) as usize
+        if published as u64 >= limit || cursor as u64 >= limit { return Err(InvalidCursor); }
+        ((published as u64 + limit - cursor as u64) % limit) as usize
     };
     if used > capacity { return Err(InvalidCursor); }
     Ok(used)
@@ -90,18 +90,18 @@ fn ring_segments(bytes: &[AtomicU8], position: u32, n: usize) -> [&[AtomicU8]; 2
 }
 
 impl<const N: usize> RingWriter<'_, N> {
-    fn space(&self, head: u32, capacity: usize) -> Result<usize, InvalidCursor> {
+    fn space(&self, published: u32, capacity: usize) -> Result<usize, InvalidCursor> {
         if N == 0 { return Err(InvalidCursor); }
         let mut room = capacity;
         for cursor in self.readers {
-            let used = distance(head, RingEvent(cursor).observe(), capacity)?;
+            let used = distance(published, RingEvent(cursor).observe(), capacity)?;
             room = room.min(capacity - used);
         }
         Ok(room)
     }
 
     pub fn room(&self) -> Result<usize, InvalidCursor> {
-        self.space(self.head.load(Relaxed), self.bytes.len())
+        self.space(self.published.load(Relaxed), self.bytes.len())
     }
 
     pub fn write(&self, src: &[u8]) -> Result<usize, InvalidCursor> {
@@ -130,16 +130,16 @@ impl<const N: usize> RingWriter<'_, N> {
         -> Result<Option<RingTransfer>, InvalidCursor>
     {
         if !live() { return Ok(None); }
-        let head = self.head.load(Relaxed);
+        let published = self.published.load(Relaxed);
         // Preserve this snapshot for edge-triggered writers. A concurrent
         // reader can return credit before the caller observes readiness.
-        let room = self.space(head, self.bytes.len())?;
+        let room = self.space(published, self.bytes.len())?;
         let n = if whole && room < src.len() { 0 } else { src.len().min(room) };
         // A detached reader can still be copying the previous lap. If it
         // sees any replacement byte it must also observe the departure,
-        // even before this writer publishes the new head.
+        // even before this writer publishes the new position.
         if n != 0 { fence(Release); }
-        let [tail, wrap] = ring_segments(self.bytes, head, n);
+        let [tail, wrap] = ring_segments(self.bytes, published, n);
         let (first, rest) = src[..n].split_at(tail.len());
         for (cells, data) in [(tail, first), (wrap, rest)] {
             for (cell, &byte) in cells.iter().zip(data) {
@@ -147,7 +147,7 @@ impl<const N: usize> RingWriter<'_, N> {
             }
         }
         if !live() { return Ok(None); }
-        if n > 0 { RingEvent(self.head).publish(advance(head, n, self.bytes.len())); }
+        if n > 0 { RingEvent(self.published).publish(advance(published, n, self.bytes.len())); }
         Ok(Some(RingTransfer { bytes: n, exhausted: n == room }))
     }
 }
@@ -156,19 +156,19 @@ impl<const N: usize> RingWriter<'_, N> {
 // the entire slot until acknowledged, even for a short payload.
 impl RingWriter<'_, 1> {
     pub fn write_frame(&self, src: &[u8], length: &AtomicU32, prepare: impl FnOnce()) -> bool {
-        let head = self.head.load(Relaxed);
-        if src.len() > self.bytes.len() || self.space(head, 1) != Ok(1) { return false; }
+        let published = self.published.load(Relaxed);
+        if src.len() > self.bytes.len() || self.space(published, 1) != Ok(1) { return false; }
         for (cell, &byte) in self.bytes.iter().zip(src) { cell.store(byte, Relaxed); }
         prepare();
         length.store(src.len() as u32, Relaxed);
-        RingEvent(self.head).publish(advance(head, 1, 1));
+        RingEvent(self.published).publish(advance(published, 1, 1));
         true
     }
 }
 
 impl RingReader<'_> {
     pub fn frame_pending(&self) -> bool {
-        RingEvent(self.head).observe() != self.cursor.load(Relaxed)
+        RingEvent(self.published).observe() != self.cursor.load(Relaxed)
     }
 
     // Consume invalid frames once so a bad peer cannot wedge the next
@@ -177,31 +177,31 @@ impl RingReader<'_> {
         -> Result<Option<usize>, InvalidCursor>
     {
         let cursor = self.cursor.load(Relaxed);
-        let head = RingEvent(self.head).observe();
-        if head == cursor { return Ok(None); }
+        let published = RingEvent(self.published).observe();
+        if published == cursor { return Ok(None); }
         let n = length.load(Relaxed) as usize;
-        let valid = distance(head, cursor, 1) == Ok(1)
+        let valid = distance(published, cursor, 1) == Ok(1)
             && n <= self.bytes.len() && n <= dst.len() && permits(n);
         if valid {
             for (out, cell) in dst[..n].iter_mut().zip(self.bytes) { *out = cell.load(Relaxed); }
         }
-        RingEvent(self.cursor).publish(head);
+        RingEvent(self.cursor).publish(published);
         if valid { Ok(Some(n)) } else { Err(InvalidCursor) }
     }
 
     fn pending(&self, cursor: u32) -> Result<usize, InvalidCursor> {
-        distance(RingEvent(self.head).observe(), cursor, self.bytes.len())
+        distance(RingEvent(self.published).observe(), cursor, self.bytes.len())
     }
 
     pub fn available(&self) -> Result<usize, InvalidCursor> {
-        self.available_at_head().map(|(bytes, _)| bytes)
+        self.available_with_position().map(|(bytes, _)| bytes)
     }
 
     // Readiness and the publication that triggered it must come from one load.
-    pub(crate) fn available_at_head(&self) -> Result<(usize, u32), InvalidCursor> {
+    pub(crate) fn available_with_position(&self) -> Result<(usize, u32), InvalidCursor> {
         let cursor = self.cursor.load(Relaxed);
-        let head = RingEvent(self.head).observe();
-        Ok((distance(head, cursor, self.bytes.len())?, head))
+        let published = RingEvent(self.published).observe();
+        Ok((distance(published, cursor, self.bytes.len())?, published))
     }
 
     pub fn read(&self, dst: &mut [u8], peek: bool) -> Result<usize, InvalidCursor> {
@@ -221,7 +221,7 @@ impl RingReader<'_> {
     {
         if !live() { return Ok(None); }
         let cursor = self.cursor.load(Relaxed);
-        // An acquire load of a retired producer's head can reveal a
+        // An acquire load of a retired producer's published position can reveal a
         // departure that raced the first membership check.
         let pending = match self.pending(cursor) {
             Ok(pending) => pending,
@@ -264,10 +264,10 @@ mod tests {
     #[test]
     fn wrapped_transfer_touches_only_the_requested_bytes() {
         let bytes = [const { AtomicU8::new(0) }; 5];
-        let head = AtomicU32::new(9);
+        let published = AtomicU32::new(9);
         let cursor = AtomicU32::new(9);
-        let tx = RingWriter { bytes: &bytes, head: &head, readers: [&cursor] };
-        let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursor };
+        let tx = RingWriter { bytes: &bytes, published: &published, readers: [&cursor] };
+        let rx = RingReader { bytes: &bytes, published: &published, cursor: &cursor };
         assert_eq!(tx.write(b"abc"), Ok(3));
         assert_eq!(bytes.each_ref().map(|b| b.load(Relaxed)), *b"bc\0\0a");
         let mut dst = *b".....";
@@ -282,10 +282,10 @@ mod tests {
     #[test]
     fn racing_write_cannot_hide_a_drained_read() {
         let bytes = [AtomicU8::new(0), AtomicU8::new(0)];
-        let head = AtomicU32::new(0);
+        let published = AtomicU32::new(0);
         let cursor = AtomicU32::new(0);
-        let tx = RingWriter { bytes: &bytes, head: &head, readers: [&cursor] };
-        let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursor };
+        let tx = RingWriter { bytes: &bytes, published: &published, readers: [&cursor] };
+        let rx = RingReader { bytes: &bytes, published: &published, cursor: &cursor };
         let mut dst = [0; 2];
         assert_eq!(tx.write(b"a"), Ok(1));
         let staged = core::cell::Cell::new(false);
@@ -307,10 +307,10 @@ mod tests {
     #[test]
     fn racing_read_cannot_hide_exhausted_write_credit() {
         let bytes = [AtomicU8::new(0), AtomicU8::new(0)];
-        let head = AtomicU32::new(0);
+        let published = AtomicU32::new(0);
         let cursor = AtomicU32::new(0);
-        let tx = RingWriter { bytes: &bytes, head: &head, readers: [&cursor] };
-        let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursor };
+        let tx = RingWriter { bytes: &bytes, published: &published, readers: [&cursor] };
+        let rx = RingReader { bytes: &bytes, published: &published, cursor: &cursor };
         for payload in [b"b".as_slice(), b"bc"] {
             assert_eq!(tx.write(b"a"), Ok(1));
             let staged = core::cell::Cell::new(false);
@@ -331,12 +331,12 @@ mod tests {
     #[test]
     fn closure_during_write_keeps_staged_bytes_unpublished() {
         let bytes = [AtomicU8::new(0)];
-        let head = AtomicU32::new(0);
+        let published = AtomicU32::new(0);
         let cursor = AtomicU32::new(0);
-        let tx = RingWriter { bytes: &bytes, head: &head, readers: [&cursor] };
+        let tx = RingWriter { bytes: &bytes, published: &published, readers: [&cursor] };
         let live = core::cell::Cell::new(true);
         assert_eq!(tx.write_checked(b"x", || live.replace(false)), Ok(None));
-        assert_eq!(head.load(Relaxed), 0);
+        assert_eq!(published.load(Relaxed), 0);
         assert_eq!(tx.write_checked(b"y", || false), Ok(None));
         assert_eq!(bytes[0].load(Relaxed), b'x');
         assert_eq!(tx.write(b"z"), Ok(1));
@@ -346,24 +346,24 @@ mod tests {
     #[test]
     fn closure_during_copy_discards_bytes_without_acknowledging() {
         let bytes = [AtomicU8::new(42)];
-        let head = AtomicU32::new(1);
+        let published = AtomicU32::new(1);
         let cursor = AtomicU32::new(0);
-        let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursor };
+        let rx = RingReader { bytes: &bytes, published: &published, cursor: &cursor };
         let live = core::cell::Cell::new(true);
         let mut out = [7, 8];
         assert_eq!(rx.read_checked(&mut out, false, || live.replace(false)), Ok(None));
         assert_eq!(out, [0, 8]);
         assert_eq!(cursor.load(Relaxed), 0);
-        head.store(99, Relaxed);
+        published.store(99, Relaxed);
         assert_eq!(rx.read_checked(&mut out, false, || false), Ok(None));
     }
 
     #[test]
     fn broadcast_matches_independent_readers_across_wrap() {
         let bytes = [const { AtomicU8::new(0) }; 16];
-        let head = AtomicU32::new(u32::MAX - 7);
+        let published = AtomicU32::new(u32::MAX - 7);
         let cursors = [const { AtomicU32::new(u32::MAX - 7) }; 3];
-        let tx = RingWriter { bytes: &bytes, head: &head, readers: cursors.each_ref() };
+        let tx = RingWriter { bytes: &bytes, published: &published, readers: cursors.each_ref() };
         let mut sent = 0usize;
         let mut received = [0usize; 3];
         let mut seed = 0x3154_ef29u32;
@@ -380,7 +380,7 @@ mod tests {
                 assert_eq!(tx.write(&src[..len]), Ok(room.min(len)));
                 sent += room.min(len);
             } else {
-                let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursors[i] };
+                let rx = RingReader { bytes: &bytes, published: &published, cursor: &cursors[i] };
                 let peek = seed & 4 != 0;
                 let mut dst = [0xaa; 24];
                 let n = (sent - received[i]).min(len);
@@ -398,18 +398,18 @@ mod tests {
     #[test]
     fn invalid_peer_cursor_cannot_publish_or_change_output() {
         let bytes = [const { AtomicU8::new(8) }; 8];
-        let head = AtomicU32::new(0);
+        let published = AtomicU32::new(0);
         let good = AtomicU32::new(0);
         let bad = AtomicU32::new(0);
-        let tx = RingWriter { bytes: &bytes, head: &head, readers: [&good, &bad] };
-        let rx = RingReader { bytes: &bytes, head: &bad, cursor: &good };
+        let tx = RingWriter { bytes: &bytes, published: &published, readers: [&good, &bad] };
+        let rx = RingReader { bytes: &bytes, published: &bad, cursor: &good };
         for value in [9, 257, 1 << 31, u32::MAX - 8] {
             bad.store(value, Relaxed);
             let mut out = [3; 8];
             assert_eq!(tx.write(b"x"), Err(InvalidCursor));
             assert_eq!(rx.read(&mut out, false), Err(InvalidCursor));
             assert_eq!(out, [3; 8]);
-            assert_eq!(head.load(Relaxed), 0);
+            assert_eq!(published.load(Relaxed), 0);
             assert_eq!(good.load(Relaxed), 0);
             assert!(bytes.iter().all(|v| v.load(Relaxed) == 8));
         }

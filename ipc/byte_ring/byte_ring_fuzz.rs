@@ -21,13 +21,13 @@ fn hostile_positions_preserve_bounds_and_failed_operations() {
             let pos = next(&mut seed);
             let pos = if seed & 1 == 0 { pos % 66 } else { pos };
             let delta = [0, 1, capacity, capacity+1, u32::MAX as usize, next(&mut seed) as usize][seed as usize % 6];
-            let head = AtomicU32::new(pos.wrapping_add(delta as u32));
+            let published = AtomicU32::new(pos.wrapping_add(delta as u32));
             let cursor = AtomicU32::new(pos);
-            let tx = RingWriter { bytes, head: &head, readers: [&cursor] };
-            let rx = RingReader { bytes, head: &head, cursor: &cursor };
+            let tx = RingWriter { bytes, published: &published, readers: [&cursor] };
+            let rx = RingReader { bytes, published: &published, cursor: &cursor };
             let before = data.each_ref().map(|v| v.load(Relaxed));
             let mut out = [0xab; 40];
-            let start = head.load(Relaxed);
+            let start = published.load(Relaxed);
             // Model valid positions by walking forward at most one lap.
             let limit = if capacity.is_power_of_two() { 1u64 << 32 } else { 2 * capacity as u64 };
             let expected = (0..=capacity).find(|&n| (pos as u64) < limit
@@ -47,25 +47,25 @@ fn hostile_positions_preserve_bounds_and_failed_operations() {
                 }
             }
             assert_eq!(cursor.load(Relaxed), pos);
-            assert_eq!(head.load(Relaxed), start);
+            assert_eq!(published.load(Relaxed), start);
             assert_eq!(before, data.each_ref().map(|v| v.load(Relaxed)));
         }
     }
 }
 
 #[test]
-fn concurrent_peer_mutates_payload_head_and_acknowledgment() {
+fn concurrent_peer_mutates_payload_and_positions() {
     // The remote writer controls the incoming bytes and the acknowledgment
     // of the opposite byte ring. Only bounds and local cursor progress are trusted.
     let incoming = [const { AtomicU8::new(0) }; 32];
     let outgoing = [const { AtomicU8::new(0) }; 32];
-    let (head, ack) = (AtomicU32::new(0), AtomicU32::new(0));
+    let (published, ack) = (AtomicU32::new(0), AtomicU32::new(0));
     let (sent, read) = (AtomicU32::new(0), AtomicU32::new(0));
-    let tx = RingWriter { bytes: &outgoing, head: &sent, readers: [&ack] };
-    let rx = RingReader { bytes: &incoming, head: &head, cursor: &read };
+    let tx = RingWriter { bytes: &outgoing, published: &sent, readers: [&ack] };
+    let rx = RingReader { bytes: &incoming, published: &published, cursor: &read };
     let (start, batch) = sync_channel(0);
     thread::scope(|scope| {
-        let (incoming, head, ack, sent, read) = (&incoming, &head, &ack, &sent, &read);
+        let (incoming, published, ack, sent, read) = (&incoming, &published, &ack, &sent, &read);
         scope.spawn(move || {
             let mut seed = 0x45a1_d70c;
             for _ in 0..128 {
@@ -74,7 +74,7 @@ fn concurrent_peer_mutates_payload_head_and_acknowledgment() {
                     let v = next(&mut seed);
                     incoming[v as usize % 32].store(v as u8, Relaxed);
                     let step = if v & 4 == 0 { v } else { v % 34 };
-                    head.store(read.load(Relaxed).wrapping_add(step), Release);
+                    published.store(read.load(Relaxed).wrapping_add(step), Release);
                     ack.store(sent.load(Relaxed).wrapping_sub(step), Release);
                 }
             }
@@ -104,13 +104,13 @@ fn frame_entry_bounds_and_recovers_from_untrusted_headers() {
         let bytes = [const { AtomicU8::new(7) }; 16];
         let seen = if i % 8 == 0 { u32::MAX } else { next(&mut seed) };
         let delta = [0, 1, 1, next(&mut seed)][i % 4];
-        let published = seen.wrapping_add(delta);
-        let head = AtomicU32::new(published);
+        let expected_position = seen.wrapping_add(delta);
+        let published = AtomicU32::new(expected_position);
         let cursor = AtomicU32::new(seen);
         let n = [0, 1, 8, 12, 16, 17, u32::MAX, next(&mut seed)][next(&mut seed) as usize % 8];
         let length = AtomicU32::new(n);
-        let tx = RingWriter { bytes: &bytes, head: &head, readers: [&cursor] };
-        let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursor };
+        let tx = RingWriter { bytes: &bytes, published: &published, readers: [&cursor] };
+        let rx = RingReader { bytes: &bytes, published: &published, cursor: &cursor };
         if delta != 0 {
             assert!(!tx.write_frame(&[2], &length, || panic!()));
             assert_eq!(length.load(Relaxed), n);
@@ -125,7 +125,7 @@ fn frame_entry_bounds_and_recovers_from_untrusted_headers() {
             assert_eq!(result, Ok(Some(n as usize)));
         } else { assert_eq!(result, Err(InvalidCursor)); }
         assert_eq!(out, expected);
-        assert_eq!(cursor.load(Relaxed), published);
+        assert_eq!(cursor.load(Relaxed), expected_position);
         assert!(!rx.frame_pending());
         assert!(!tx.write_frame(&[1; 17], &length, || panic!()));
         assert!(tx.write_frame(&[3], &length, || {}));

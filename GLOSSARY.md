@@ -4,7 +4,7 @@ The [naming principle](README.md#code-quality-principles) explains why these
 names were chosen. Use the same noun in Rust, file names and documentation.
 
 The workspace test reads the third column as forbidden identifier components.
-An equals sign restricts a rule to a whole identifier. A trailing star matches
+A Type.field rule applies only to that struct. An equals sign restricts a rule to a whole identifier. A trailing star matches
 the start of a component. Use _* for a leading word and =prefix* for a literal
 prefix. Every term must appear in code. Architecture names such as
 IA32_KERNEL_GS_BASE retain their vendor spelling in documentation.
@@ -51,7 +51,7 @@ the old one.
 | peer | The other domain on a grant or stream | | |
 | rpc_endpoint_table | A domain's RPC endpoint pages and their routing and timing state | | |
 | byte_ring | Byte buffer with one RingWriter and one or more RingReader views | lane lanes | |
-| head | Position through which the writer has published bytes | | published |
+| published | Position through which the writer has published bytes | ByteRing.head RingReader.head RingWriter.head | |
 | cursor | Position through which a reader has acknowledged bytes | | acknowledged |
 | doorbell | Wakeup hint. Readiness always comes from shared state | | |
 | rpc_endpoint | One side of a request and reply exchange, with one request outstanding per direction | mailbox mailboxes | |

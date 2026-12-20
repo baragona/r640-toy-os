@@ -227,14 +227,14 @@ impl SocketService<'_> {
                         } // EPOLLOUT
                         if target == listener_fd && owns_listener {
                             return if self.listener == ListenerState::Dialing {
-                                self.streams[DIAL_STREAM_INDEX].readiness_at_head()
+                                self.streams[DIAL_STREAM_INDEX].readiness_with_position()
                             } else {
                                 (u32::from(accept_ready), 0)
                             };
                         }
                         self.descriptors[process]
                             .stream(&self.streams, target)
-                            .map_or((0, 0), SocketStream::readiness_at_head)
+                            .map_or((0, 0), SocketStream::readiness_with_position)
                     },
                 );
                 if n == 0 && !self.deadline_reached(c) {

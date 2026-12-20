@@ -71,11 +71,11 @@ impl<const N: usize> super::byte_ring::RingWriter<'_, N> {
         let readers = state.members >> 1;
         if N > 31 || readers >> N != 0 { return Err(super::byte_ring::InvalidCursor); }
         // A detached reader contributes zero backlog. Only this producer
-        // advances head, so it stays fixed throughout the space calculation.
+        // advances the published position, so it stays fixed throughout the space calculation.
         let active = core::array::from_fn(|i| {
-            if readers & (1 << i) == 0 { self.head } else { self.readers[i] }
+            if readers & (1 << i) == 0 { self.published } else { self.readers[i] }
         });
-        let byte_ring = Self { bytes: self.bytes, head: self.head, readers: active };
+        let byte_ring = Self { bytes: self.bytes, published: self.published, readers: active };
         // Membership only shrinks. Retry with fresh cursors if a reader
         // departed during staging, unless the writer or last reader left.
         let result = byte_ring.write_checked(src, || control.snapshot() == state);
@@ -94,9 +94,9 @@ fn broadcast_detaches_only_departed_readers() {
     use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
     let control = RegionControl::new(0b1111);
     let bytes = [const { AtomicU8::new(0) }; 3];
-    let head = AtomicU32::new(0);
+    let published = AtomicU32::new(0);
     let cursors = [const { AtomicU32::new(0) }; 3];
-    let tx = super::byte_ring::RingWriter { bytes: &bytes, head: &head, readers: cursors.each_ref() };
+    let tx = super::byte_ring::RingWriter { bytes: &bytes, published: &published, readers: cursors.each_ref() };
     assert_eq!(tx.broadcast(&control, b"abc"), Ok(Some(3)));
     cursors[0].store(3, Relaxed);
     cursors[2].store(1, Relaxed);
@@ -109,7 +109,7 @@ fn broadcast_detaches_only_departed_readers() {
     control.depart(0);
     assert!(!control.snapshot().closed());
     assert_eq!(tx.broadcast(&control, b"y"), Ok(None));
-    assert_eq!(head.load(Relaxed), 4);
+    assert_eq!(published.load(Relaxed), 4);
 }
 
 #[cfg(not(loom))]
@@ -163,13 +163,13 @@ fn retired_endpoints_cannot_drain_a_queued_record() {
     for member in [0, 1] {
         let control = RegionControl::new(0b111);
         let bytes = [AtomicU8::new(0)];
-        let head = AtomicU32::new(u32::MAX);
+        let published = AtomicU32::new(u32::MAX);
         let cursors = [AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)];
-        let tx = RingWriter { bytes: &bytes, head: &head, readers: cursors.each_ref() };
+        let tx = RingWriter { bytes: &bytes, published: &published, readers: cursors.each_ref() };
         assert_eq!(tx.broadcast(&control, &[42]), Ok(Some(1)));
         control.depart(member);
         let mut out = [99];
-        let rx = RingReader { bytes: &bytes, head: &head, cursor: &cursors[0] };
+        let rx = RingReader { bytes: &bytes, published: &published, cursor: &cursors[0] };
         assert_eq!(rx.receive_broadcast(&control, 1, &mut out), Ok(None));
         assert_eq!(out, [99]);
         assert_eq!(cursors[0].load(Acquire), u32::MAX);

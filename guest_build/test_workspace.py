@@ -104,6 +104,12 @@ class WorkspaceLayers(unittest.TestCase):
     def naming_errors(self, source, rules):
         code = self.rust_code(source)
         errors = self.retired(re.findall(r'\b[A-Za-z_]\w*', code), rules)
+        # Field rules apply to the named struct only. A filesystem list head
+        # and a scheduler cursor remain valid outside byte rings.
+        for owner, body in re.findall(r'\bstruct\s+(\w+)[^{;]*\{([^}]*)}', code):
+            for field in re.findall(r'\b(\w+)\s*:(?!:)', body):
+                if f"{owner}.{field}" in rules:
+                    errors.add(f"{owner}.{field}")
         for kind, name in re.findall(r'\b(struct|enum|trait|union|type)\s+(\w+)', code):
             # Deref::Target has a name prescribed by Rust. Fd and Generation<T> are canonical glossary types.
             if (kind, name) in {("type", "Target"), ("struct", "Fd"), ("struct", "Generation")}:

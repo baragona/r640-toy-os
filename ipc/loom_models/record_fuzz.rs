@@ -15,9 +15,9 @@ fuzz_target!(|input: &[u8]| {
     let storage = [const { AtomicU8::new(0) }; 64];
     let bytes = &storage[..1 + usize::from(size % 64)];
     let start = if bytes.len().is_power_of_two() { u32::MAX } else { 0 };
-    let head = AtomicU32::new(start);
+    let published = AtomicU32::new(start);
     let cursors = [AtomicU32::new(start), AtomicU32::new(start)];
-    let tx = byte_ring::RingWriter { bytes, head: &head, readers: cursors.each_ref() };
+    let tx = byte_ring::RingWriter { bytes, published: &published, readers: cursors.each_ref() };
     let control = shared_region::RegionControl::new(0b111);
     let mut writer = true;
     let mut live = [true; 2];
@@ -56,7 +56,7 @@ fuzz_target!(|input: &[u8]| {
             }
         } else {
             let i = usize::from(op >> 6) & 1;
-            let rx = byte_ring::RingReader { bytes, head: &head, cursor: &cursors[i] };
+            let rx = byte_ring::RingReader { bytes, published: &published, cursor: &cursors[i] };
             let q = &mut queues[i];
             let mut out = [0; 64];
             let n = len.min(q.len());
@@ -79,7 +79,7 @@ fuzz_target!(|input: &[u8]| {
         }
         for (i, cursor) in cursors.iter().enumerate() {
             if live[i] {
-                let rx = byte_ring::RingReader { bytes, head: &head, cursor };
+                let rx = byte_ring::RingReader { bytes, published: &published, cursor };
                 assert_eq!(rx.available(), Ok(queues[i].len()));
             }
         }

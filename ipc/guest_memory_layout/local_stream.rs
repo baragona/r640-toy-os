@@ -98,11 +98,11 @@ impl<'a> StreamData<'a> {
     fn revoked(&self) -> bool { self.control.is_some_and(|page| !page.pair_live()) }
 
     fn outgoing(&self) -> RingWriter<'_, 1> {
-        RingWriter { bytes: &self.own.payload, head: &self.own.published, readers: [&self.peer.acknowledged] }
+        RingWriter { bytes: &self.own.payload, published: &self.own.published, readers: [&self.peer.acknowledged] }
     }
 
     fn incoming(&self) -> RingReader<'_> {
-        RingReader { bytes: &self.peer.payload, head: &self.peer.published, cursor: &self.own.acknowledged }
+        RingReader { bytes: &self.peer.payload, published: &self.peer.published, cursor: &self.own.acknowledged }
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<usize, StreamError> {
@@ -240,9 +240,9 @@ impl<'a> LocalStream<'a> {
 
     /// Linux poll/epoll event bits for a connected stream. A peer's
     /// half-close wakes readers even after the final bytes have been drained.
-    pub fn readiness(&self) -> u32 { self.readiness_at_head().0 }
+    pub fn readiness(&self) -> u32 { self.readiness_with_position().0 }
 
-    pub(super) fn readiness_at_head(&self) -> (u32, u32) {
+    pub(super) fn readiness_with_position(&self) -> (u32, u32) {
         const IN: u32 = 1;
         const OUT: u32 = 4;
         const ERR: u32 = 8;
@@ -254,7 +254,7 @@ impl<'a> LocalStream<'a> {
         let read_closed = self.local_state.load(Relaxed) & READ_CLOSED != 0;
         let write_closed = self.local_state.load(Relaxed) & WRITE_CLOSED != 0;
         let broken = peer & READ_CLOSED != 0;
-        let Ok((available, head)) = self.data.incoming().available_at_head() else { return (ERR, 0); };
+        let Ok((available, published)) = self.data.incoming().available_with_position() else { return (ERR, 0); };
         let Ok(room) = self.data.outgoing().room() else { return (ERR, 0); };
         let mut events = 0;
         if available != 0 || eof || read_closed { events |= IN; }
@@ -264,7 +264,7 @@ impl<'a> LocalStream<'a> {
         // as well makes clients discard a valid response before reading it.
         if broken && !write_closed && peer & RELEASED == 0 { events |= ERR; }
         if (eof || read_closed) && (write_closed || broken) { events |= HUP; }
-        (events, head)
+        (events, published)
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<usize, StreamError> {

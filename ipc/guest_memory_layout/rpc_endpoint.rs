@@ -43,7 +43,7 @@ impl<'a> RpcEndpoint<'a> {
         reply_wait::needs_wake(&self.peer.waiting_for_reply)
     }
     fn incoming(&self) -> byte_ring::RingReader<'_> {
-        byte_ring::RingReader { bytes: &self.peer.payload, head: &self.peer.published, cursor: &self.own.acknowledged }
+        byte_ring::RingReader { bytes: &self.peer.payload, published: &self.peer.published, cursor: &self.own.acknowledged }
     }
     pub fn unread(&self) -> bool { self.incoming().frame_pending() }
 
@@ -69,7 +69,7 @@ impl<'a> RpcEndpoint<'a> {
             return false;
         }
         let tx = byte_ring::RingWriter {
-            bytes: &self.own.payload, head: &self.own.published, readers: [&self.peer.acknowledged],
+            bytes: &self.own.payload, published: &self.own.published, readers: [&self.peer.acknowledged],
         };
         let sent = tx.write_frame(bytes, &self.own.length, || self.own.interrupted.store(0, Relaxed));
         if !sent { core::hint::spin_loop(); }
