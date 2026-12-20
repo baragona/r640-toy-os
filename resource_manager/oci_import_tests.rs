@@ -280,3 +280,88 @@ sys.stdout.buffer.write(layer({"a"*170: b"x"*513, "d/.wh..wh..opq": b""}))
     assert!(partial.finish().is_err());
     assert!(TarReader::new(&mut []).push(&bad, |_| Ok(())).is_err());
 }
+
+#[test]
+fn merged_index_preserves_hard_links_and_hides_only_lower_entries() {
+    use image_index::{build_index, ImageKind, ImageRecord};
+    let output = std::process::Command::new("python3")
+        .current_dir("../workloads/container_images")
+        .args([
+            "-B",
+            "-c",
+            r#"
+import sys,tarfile
+from test_package_oci import layer
+sys.stdout.buffer.write(layer({
+    "d": (tarfile.DIRTYPE, ""), "d/old": b"old", "d/file": b"previous",
+    "keep": (tarfile.LNKTYPE,"d/file"), "alias": (tarfile.LNKTYPE,"keep"),
+    "gone/deep/path": b"gone", "gone2": b"sibling", "tree/x": b"x"}))
+sys.stdout.buffer.write(layer({
+    "d/file": b"new", "d/.wh..wh..opq": b"", "gone/live": b"live",
+    ".wh.gone": b"", "tree": (tarfile.SYMTYPE,"d")}))
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let layers = output.stdout.chunks_exact(10240).collect::<Vec<_>>();
+    assert_eq!(layers.len(), 2);
+    let config = format!(
+        r#"{{"os":"linux","architecture":"amd64","rootfs":{{"type":"layers","diff_ids":["{}","{}"]}}}}"#,
+        digest(layers[0]),
+        digest(layers[1])
+    );
+    let document = manifest(config.as_bytes(), &layers);
+    let packet = frame(document.as_bytes(), config.as_bytes(), &layers);
+    let image = import_image(&digest(document.as_bytes()), &packet).unwrap();
+    let mut records = [ImageRecord::default(); 16];
+    let mut names = [0; 512];
+    let mut payload = Vec::new();
+    let index = build_index(&image, 20480, &mut records, &mut names, &mut [], |chunk| {
+        payload.extend_from_slice(chunk);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(index.payload_bytes, payload.len() as u64);
+    assert_eq!(index.entries().len(), 7);
+    for path in [
+        b"d/old".as_slice(),
+        b"gone/deep/path",
+        b"tree/x",
+        b"d/.wh..wh..opq",
+        b".wh.gone",
+    ] {
+        assert!(index.lookup(path).is_none());
+    }
+    let read = |path: &[u8]| {
+        let ImageKind::Regular { offset, size } = index.lookup(path).unwrap().kind else {
+            panic!()
+        };
+        &payload[offset as usize..(offset + size) as usize]
+    };
+    assert_eq!(read(b"gone/live"), b"live");
+    assert_eq!(read(b"gone2"), b"sibling");
+    assert_eq!(read(b"d/file"), b"new");
+    assert_eq!(read(b"keep"), b"previous");
+    assert_eq!(
+        index.lookup(b"keep").unwrap().inode,
+        index.lookup(b"alias").unwrap().inode
+    );
+    assert_eq!(index.lookup(b"tree").unwrap().link, b"d");
+    assert_eq!(index.lookup(b"d").unwrap().kind, ImageKind::Directory);
+    assert_eq!(
+        build_index(&image, 20480, &mut [], &mut names, &mut [], |_| Ok(())).unwrap_err(),
+        LayerError::StorageFull
+    );
+    assert_eq!(
+        build_index(&image, 20480, &mut records, &mut [], &mut [], |_| Ok(())).unwrap_err(),
+        LayerError::StorageFull
+    );
+    assert_eq!(
+        build_index(&image, 20480, &mut records, &mut names, &mut [], |_| Err(
+            LayerError::StorageFull
+        ))
+        .unwrap_err(),
+        LayerError::StorageFull
+    );
+}

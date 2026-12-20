@@ -15,7 +15,7 @@ manager's rights and an owner for its state across requests.
 - [main.rs](main.rs) — Resource manager entry point.
 - [resource_manager.rs](resource_manager.rs) — Launch and lifecycle notification handlers.
 - [scheduling_policy.rs](resource_manager/scheduling_policy.rs) — Build-time CPU masks, vCPU counts and quanta per VM ID.
-- [oci_import.rs](oci_import.rs) verifies borrowed manifest, configuration and layer bytes against a requested OCI digest. The runtime transport and filesystem index are still pending.
+- [oci_import.rs](oci_import.rs) verifies borrowed manifest, configuration and layer bytes against a requested OCI digest. Guest transport is still pending.
 - [oci_import_tests.rs](oci_import_tests.rs) exercises the verifier with complete and corrupt image inputs.
 
 The import client takes a layout directory and a canonical manifest digest.
@@ -27,3 +27,4 @@ it and keep the verified bytes immutable. The decoder borrows the original
 bytes. Host tests exercise this interface before guest transport is connected.
 - [layer_decoder.rs](layer_decoder.rs) expands tar or gzip layers under a shared byte budget and checks their uncompressed digests before publication.
 - [tar_entries.rs](tar_entries.rs) reads original OCI tar records incrementally, preserving links, whiteouts, device metadata and extended headers.
+- [image_index.rs](image_index.rs) merges layers and indexes immutable file contents by their offsets in staged storage.

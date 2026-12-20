@@ -13,6 +13,7 @@ pub enum LayerError {
     StorageFull,
 }
 
+pub mod image_index;
 pub mod layer_decoder;
 pub mod tar_entries;
 use core::fmt;
