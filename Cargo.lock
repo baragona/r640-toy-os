@@ -27,7 +27,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "linux-shim"
+name = "guest-kernel"
 version = "0.3.0"
 dependencies = [
  "toy-abi",

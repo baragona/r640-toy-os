@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-// Slow path for Linux syscalls the shim forwards to the monitor (mmap, futex deadlines, socket rights, stat, cpuid, ...).
-// Encodes requests to the network and file service; the goal is to shrink this file as work moves into shims and services.
+// Slow path for Linux syscalls the guest kernel forwards to the monitor (mmap, futex deadlines, socket rights, stat, cpuid, ...).
+// Encodes requests to the network and file service; the goal is to shrink this file as work moves into guest_kernels and services.
 const MAP_FIXED: u64 = 0x10;
 // Linux ignores this historical loader flag on both private file and anonymous maps.
 pub(super) use super::workload_package::MAP_DENYWRITE;
@@ -23,7 +23,7 @@ pub fn getcpu(ram: &GuestRam, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64
     0
 }
 
-use super::shim_local_syscalls::socket_control_messages::{self, CONTROL_BYTES, RIGHTS_BYTES};
+use super::guest_kernel_local_syscalls::socket_control_messages::{self, CONTROL_BYTES, RIGHTS_BYTES};
 const _: () = assert!(socket_control_messages::RIGHTS_LIMIT == super::guest_memory_layout::RIGHTS_LIMIT);
 
 fn send_rights(ram: &GuestRam, src: usize, len: u64, rights: &mut [u8; RIGHTS_BYTES]) -> Result<usize, i32> {
@@ -35,18 +35,18 @@ fn receive_control(ram: &GuestRam, control: (usize, usize), trailer: &[u8]) -> O
 }
 
 pub(super) fn read_time_pair(ram: &GuestRam, ptr: usize) -> Result<(u64, u64), i32> {
-    super::shim_local_syscalls::read_time_pair(ptr, |addr, bytes| ram.copy_in(addr, bytes))
+    super::guest_kernel_local_syscalls::read_time_pair(ptr, |addr, bytes| ram.copy_in(addr, bytes))
 }
 
 fn wait_deadline(ram: &GuestRam, ptr: usize, units_per_second: u64) -> Result<u64, i32> {
     if ptr == 0 { return Ok(u64::MAX); }
     let (seconds, fraction) = read_time_pair(ram, ptr)?;
-    let duration = super::shim_local_syscalls::timeout_ms(seconds, fraction, units_per_second).ok_or(22)?;
+    let duration = super::guest_kernel_local_syscalls::timeout_ms(seconds, fraction, units_per_second).ok_or(22)?;
     Ok(now_ms().saturating_add(duration))
 }
 
 use super::guest_memory::copy_cstr;
-use super::shim_local_syscalls::syscall_table;
+use super::guest_kernel_local_syscalls::syscall_table;
 pub use syscall_table::{exit_route, route, SyscallRoute, SCHED_GETPARAM, SCHED_GETSCHEDULER, SCHED_GETAFFINITY, GETCPU};
 use syscall_table::{syscall_spec, canonical_call, WRITEV, PREADV, PWRITEV, PREADV2, PWRITEV2, PPOLL};
 

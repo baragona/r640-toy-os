@@ -208,7 +208,7 @@ impl ResourceManagerState {
         let GrantRight::Namespace(owner @ VmId(vm)) = self.authority.get(namespace.into())? else {
             return None;
         };
-        if !DOMAIN_KINDS[vm].uses_linux_shim() || self.created[QUEUE_BASES[vm]]
+        if !DOMAIN_KINDS[vm].uses_guest_kernel() || self.created[QUEUE_BASES[vm]]
             || CONTAINER_OWNER[vm].owner().is_some() {
             return None;
         }
@@ -225,7 +225,7 @@ impl ResourceManagerState {
             guest_memory_layout::PRIVATE_ETHERNET && domain_kind == DomainKind::Service
                 && core::ptr::eq(RAM[vm].rpc_endpoints(), RAM[owner.0].rpc_endpoints())
         } else {
-            domain_kind.uses_linux_shim() && RAM[vm].same_container_resources(&RAM[owner.0])
+            domain_kind.uses_guest_kernel() && RAM[vm].same_container_resources(&RAM[owner.0])
                 && (domain_kind.fork_vm_index().is_none() || grants.attach_fork_vm)
         };
         if !allowed { return None; }
@@ -243,7 +243,7 @@ impl ResourceManagerState {
             if !self.created[QUEUE_BASES[vm]] {
                 continue;
             }
-            if DOMAIN_KINDS[vm].uses_linux_shim() {
+            if DOMAIN_KINDS[vm].uses_guest_kernel() {
                 thread_group(vm).wait(|group| group.retire_group());
             }
             let page_pool_index = self.page_pools[vm].map(|lease| lease.page_pool_index);
@@ -414,7 +414,7 @@ impl ResourceManagerState {
         let id = target.resolve(&QUEUE_BASES)?.0;
         let is_leader = target.is_leader();
         let eligible = if is_leader {
-            (!DOMAIN_KINDS[vm].uses_linux_shim()
+            (!DOMAIN_KINDS[vm].uses_guest_kernel()
                 || (self.page_pools[vm].is_some()
                     && CONTAINER_OWNER[vm].owner().is_some()))
                 && affinity(id) != 0
@@ -543,7 +543,7 @@ impl ResourceManagerState {
             _ if matches!(op & !255, ASSIGN_MEMORY | CANCEL_MEMORY) => {
                 match self.authority.get(u64::from(op & 255)) {
                     Some(GrantRight::Namespace(VmId(vm)))
-                        if DOMAIN_KINDS[vm].uses_linux_shim() && !self.created[QUEUE_BASES[vm]] =>
+                        if DOMAIN_KINDS[vm].uses_guest_kernel() && !self.created[QUEUE_BASES[vm]] =>
                     {
                         let reservation = &mut self.page_pools[vm];
                         if op & !255 == ASSIGN_MEMORY {

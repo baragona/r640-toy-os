@@ -6,7 +6,7 @@ use crate::guest_memory_layout::LaunchGrants;
 use guest_memory::GuestVirtAddr;
 static TEST_PROGRAM: &[u8] = include_bytes!(env!("LINUX_HTTPD"));
 use toy_linux_abi::argv_environment_staging;
-use toy_linux_abi::shim_local_syscalls;
+use toy_linux_abi::guest_kernel_local_syscalls;
 use guest_memory::launch_packet_limits;
 use toy_linux_abi::initial_user_stack;
 mod boot;
@@ -341,36 +341,36 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             RAM[i].read(address, &mut bytes);
             u64::from_le_bytes(bytes)
         };
-        if role.uses_linux_shim() {
-            let vdso = shim_local_syscalls::VDSO;
+        if role.uses_guest_kernel() {
+            let vdso = guest_kernel_local_syscalls::VDSO;
             assert_eq!(ept.permissions(vdso), 5);
             assert_eq!(ept.permissions(vdso - PAGE), 1);
             for addr in [vdso, vdso - PAGE] {
                 assert_eq!(entry(guest_memory::guest_pte_address(GuestVirtAddr(addr))), addr as u64 | 0x65);
                 assert!(!RAM[i].user_range(addr, 8, true));
             }
-            let source = RAM[i].shim_context(0) - 16;
+            let source = RAM[i].guest_kernel_context(0) - 16;
             let dst = RAM[i].start(role).1 as usize - 64;
             assert!(RAM[i].write(source, &[0x5a; 16]));
             for (vector_index, ptr, len) in [(1, source, 16), (0, source + 1, 16),
                 (0, source - PAGE, 16), (0, usize::MAX, 16), (0, source, 257)] {
-                assert!(!RAM[i].copy_shim_output(vector_index, dst, ptr, len));
+                assert!(!RAM[i].copy_guest_kernel_output(vector_index, dst, ptr, len));
             }
-            assert!(!RAM[i].copy_shim_output(0, guest_memory::SHIM_ENTRY, source, 16));
-            assert!(RAM[i].copy_shim_output(0, dst, source, 16));
+            assert!(!RAM[i].copy_guest_kernel_output(0, guest_memory::GUEST_KERNEL_ENTRY, source, 16));
+            assert!(RAM[i].copy_guest_kernel_output(0, dst, source, 16));
             let mut copied = [0; 16];
             assert!(RAM[i].read(dst, &mut copied));
             assert_eq!(copied, [0x5a; 16]);
-            let len = shim_local_syscalls::UTS_BYTES;
-            let source = RAM[i].shim_context(0) - len;
+            let len = guest_kernel_local_syscalls::UTS_BYTES;
+            let source = RAM[i].guest_kernel_context(0) - len;
             let dst = dst - len;
-            assert!(RAM[i].write(source, &shim_local_syscalls::UTS));
-            assert!(!RAM[i].copy_shim_output(0, dst, source - 1, len + 1));
-            assert!(RAM[i].copy_shim_output(0, dst, source, len));
-            let mut uts = [0; shim_local_syscalls::UTS_BYTES];
+            assert!(RAM[i].write(source, &guest_kernel_local_syscalls::UTS));
+            assert!(!RAM[i].copy_guest_kernel_output(0, dst, source - 1, len + 1));
+            assert!(RAM[i].copy_guest_kernel_output(0, dst, source, len));
+            let mut uts = [0; guest_kernel_local_syscalls::UTS_BYTES];
             assert!(RAM[i].read(dst, &mut uts));
-            assert_eq!(uts, shim_local_syscalls::UTS);
-            let handoff = guest_memory::SHIM_STACK_TOP - PAGE;
+            assert_eq!(uts, guest_kernel_local_syscalls::UTS);
+            let handoff = guest_memory::GUEST_KERNEL_STACK_TOP - PAGE;
             // The monitor installs all three directory levels before first entry.
             let root = guest_memory::guest_page_tables::PROCESS_ROOT;
             for level in 0..guest_memory::guest_page_tables::DIRECTORY_PAGES {
@@ -421,8 +421,8 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
         for addr in (0..STACK_TOP).step_by(PAGE) {
             assert_eq!(
                 entry(guest_memory::guest_pte_address(GuestVirtAddr(addr))) & 4 != 0,
-                (role.uses_linux_shim() && [shim_local_syscalls::VDSO - PAGE, shim_local_syscalls::VDSO].contains(&addr))
-                    || (addr >= (if role.uses_linux_shim() { guest_memory::LINUX_USER_START } else { ENTRY }) && (!role.uses_linux_shim()
+                (role.uses_guest_kernel() && [guest_kernel_local_syscalls::VDSO - PAGE, guest_kernel_local_syscalls::VDSO].contains(&addr))
+                    || (addr >= (if role.uses_guest_kernel() { guest_memory::LINUX_USER_START } else { ENTRY }) && (!role.uses_guest_kernel()
                     || !RAM[i].extra_stacks().contains(&addr)
                         && ((guest_memory_layout::BASE..STACK_TOP - guest_memory::LINUX_STACK_BYTES).contains(&addr)
                             || ept.permissions(addr) & 1 != 0)))
@@ -1040,7 +1040,7 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
         Some(true)
     );
     let mut tid = [0; 4];
-    assert!(RAM.read(RAM.shim_context(2), &mut tid));
+    assert!(RAM.read(RAM.guest_kernel_context(2), &mut tid));
     assert_eq!(u32::from_le_bytes(tid), child_generation);
     regs.gpr[0] = 202;
     regs.gpr[5] = sp - 16;
@@ -1290,13 +1290,13 @@ fn both_image_executables_load_their_own_interpreter() {
         for thread_index in 0..contexts {
             let mut rsp0 = [0; 8];
             assert!(ram.read(guest_memory::tss_address(thread_index) + 4, &mut rsp0));
-            let stack = ram.shim_context(thread_index);
+            let stack = ram.guest_kernel_context(thread_index);
             assert_eq!(usize::from_le_bytes(rsp0), stack);
             assert_eq!(table.permissions(stack - 8), 3);
             assert_eq!(table.permissions(stack - PAGE), 0);
             let mut pte = [0; 8];
             assert!(ram.read(guest_memory::guest_pte_address(GuestVirtAddr(stack)), &mut pte));
-            // Present and writable in the shim, inaccessible to user mode.
+            // Present and writable in the guest kernel, inaccessible to user mode.
             assert_eq!(u64::from_le_bytes(pte) & 7, 3, "trap stack {thread_index} of {contexts}");
         }
         let mut base = [0; 8];
@@ -1482,7 +1482,7 @@ fn passenger_core_has_a_guarded_trap_stack_for_each_admitted_thread() {
     let elf = guest_memory::workload::FILES.iter().find(|(name, _)| *name == guest_memory::workload::EXEC_PROGRAM_PATH).unwrap().1;
     ept.init(&CHILD_RAM, guest_memory_layout::DomainKind::Process(LaunchGrants::FORK_GROUP), elf).unwrap();
     for thread_index in 0..guest_memory_layout::CORE_THREADS {
-        let context = CHILD_RAM.shim_context(thread_index);
+        let context = CHILD_RAM.guest_kernel_context(thread_index);
         assert_eq!(ept.permissions(context), 3);
         assert_eq!(ept.permissions(context - PAGE), 0);
         assert!(!CHILD_RAM.user_range(context, 8, true));
@@ -1681,7 +1681,7 @@ fn fixed_fork_vm_elf_uses_private_pages_across_the_shared_mapping_window() {
     let role = guest_memory_layout::DomainKind::Process(LaunchGrants::for_fork_vm(0));
     ept.init(&RAM, role, &elf).unwrap();
     for field in 0..guest_memory_layout::MAX_THREAD_CONTEXTS {
-        let header = RAM.shim_context(field);
+        let header = RAM.guest_kernel_context(field);
         assert_eq!(ept.permissions(header), 3);
         assert_eq!(ept.permissions(header - PAGE), 0);
         assert!(!RAM.user_range(header, 8, false));
@@ -1695,7 +1695,7 @@ fn fixed_fork_vm_elf_uses_private_pages_across_the_shared_mapping_window() {
     assert_eq!(u32::from_le_bytes(out), 1);
     assert!(RAM.read(node_out, &mut out));
     assert_eq!(u32::from_le_bytes(out), 0);
-    assert_eq!(forwarded_linux_syscalls::getcpu(&RAM, cpu_out, RAM.shim_context(0), 0) as i64, -14);
+    assert_eq!(forwarded_linux_syscalls::getcpu(&RAM, cpu_out, RAM.guest_kernel_context(0), 0) as i64, -14);
     assert!(RAM.read(cpu_out, &mut out));
     assert_eq!(u32::from_le_bytes(out), 1);
     assert_eq!(forwarded_linux_syscalls::getcpu(&RAM, 0, 0, 1), 0);
@@ -1743,7 +1743,7 @@ fn fixed_fork_vm_elf_uses_private_pages_across_the_shared_mapping_window() {
     interp[32..40].copy_from_slice(&(loader.len() as u64 + 1).to_le_bytes());
     elf[256..256 + loader.len()].copy_from_slice(loader);
     ept.reload_process(&RAM, role, &elf).unwrap();
-    for supervisor in [guest_memory::SHIM_ENTRY, guest_memory::SIGNAL_ACTIONS, guest_memory::LINUX_USER_START - PAGE] {
+    for supervisor in [guest_memory::GUEST_KERNEL_ENTRY, guest_memory::SIGNAL_ACTIONS, guest_memory::LINUX_USER_START - PAGE] {
         assert!(!RAM.user_range(supervisor, 1, false));
         assert!(!RAM.user_range(supervisor, 1, true));
     }

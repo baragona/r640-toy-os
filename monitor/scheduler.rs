@@ -27,7 +27,7 @@ use super::{
     },
     cpu_run_queue::{self, VcpuDoorbells, ReplyHint, WaitHint},
     serial_progress_log,
-    shim_local_syscalls::{self, CopyOp},
+    guest_kernel_local_syscalls::{self, CopyOp},
     syscall_exit_profile,
     vcpu_lifecycle::{self, RuntimeRequest},
     vmcs_fields, vmx, vtd_iommu,
@@ -414,7 +414,7 @@ fn thread_group(vm: usize) -> &'static MonitorLock<thread_group::ThreadGroup> {
 // A busy group is retried on the next scan without holding the run queue.
 fn poll_socket_reply(id: usize) {
     let vm = vm_index(id);
-    if DOMAIN_KINDS[vm].uses_linux_shim()
+    if DOMAIN_KINDS[vm].uses_guest_kernel()
         && VCPU_SCHEDULES[id].reply.ready(|endpoint| {
             RAM[vm].rpc_endpoints().socket_endpoint(endpoint).is_some_and(|m| m.unread())
         })
@@ -788,12 +788,12 @@ fn apply_exec_generation(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: u
                 pointer,
                 Some(0),
                 vmx::VmEntry::Supervisor((
-                    guest_memory::SHIM_ENTRY as u64,
-                    guest_memory::SHIM_STACK_TOP as u64,
+                    guest_memory::GUEST_KERNEL_ENTRY as u64,
+                    guest_memory::GUEST_KERNEL_STACK_TOP as u64,
                 )),
                 VM_SCHEDULES[vm].quantum.load(Ordering::Relaxed),
             )?;
-            cpu.regs.gpr[5] = RAM[vm].shim_context(0) as u64;
+            cpu.regs.gpr[5] = RAM[vm].guest_kernel_context(0) as u64;
             cpu.generation = pid;
         }
     }
@@ -825,12 +825,12 @@ fn finish_exec_group(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usize
                 pointer,
                 Some(0),
                 vmx::VmEntry::Supervisor((
-                    guest_memory::SHIM_ENTRY as u64,
-                    guest_memory::SHIM_STACK_TOP as u64,
+                    guest_memory::GUEST_KERNEL_ENTRY as u64,
+                    guest_memory::GUEST_KERNEL_STACK_TOP as u64,
                 )),
                 quantum,
             )?;
-            cpu.regs.gpr[5] = RAM[vm].shim_context(0) as u64;
+            cpu.regs.gpr[5] = RAM[vm].guest_kernel_context(0) as u64;
             cpu.generation = 1;
             VM_SCHEDULES[vm].executable.store(usize::MAX, Ordering::Relaxed);
             let endpoint = DomainKind::Process(LaunchGrants::EXEC_GROUP).application_endpoint_index()?;
@@ -936,12 +936,12 @@ fn restart_application(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usi
             pointer,
             Some(0),
             vmx::VmEntry::Supervisor((
-                guest_memory::SHIM_ENTRY as u64,
-                guest_memory::SHIM_STACK_TOP as u64,
+                guest_memory::GUEST_KERNEL_ENTRY as u64,
+                guest_memory::GUEST_KERNEL_STACK_TOP as u64,
             )),
             VM_SCHEDULES[id].quantum.load(Ordering::Relaxed),
         )?;
-        cpu.regs.gpr[5] = RAM[id].shim_context(0) as u64;
+        cpu.regs.gpr[5] = RAM[id].guest_kernel_context(0) as u64;
         cpu.generation = pid;
         VM_SCHEDULES[id].exit_code.store(u32::MAX, Ordering::Relaxed);
         THREADS.wait(|group| publish_thread_contexts(group));
@@ -1083,7 +1083,7 @@ fn initialize_elf(i: usize, argument: u64, reload: bool, image: &[u8]) -> Option
     };
     let (size, pointer) = EPTS[i].wait(initialize)?;
     check_tables(i);
-    if role.uses_linux_shim() {
+    if role.uses_guest_kernel() {
         RAM[i]
             .write(
                 guest_memory::BOOT_INFO
@@ -1111,14 +1111,14 @@ fn init_vcpu(hw: &vmx::VmxHardware, i: usize, id: usize, pointer: u64, quantum: 
         cpu.init(
             hw,
             pointer,
-            role.uses_linux_shim().then_some(id - QUEUE_BASES[i]),
-            if role.uses_linux_shim()
+            role.uses_guest_kernel().then_some(id - QUEUE_BASES[i]),
+            if role.uses_guest_kernel()
                 && !matches!(role, DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
                 && id == QUEUE_BASES[i]
             {
                 vmx::VmEntry::Supervisor((
-                    guest_memory::SHIM_ENTRY as u64,
-                    guest_memory::SHIM_STACK_TOP as u64,
+                    guest_memory::GUEST_KERNEL_ENTRY as u64,
+                    guest_memory::GUEST_KERNEL_STACK_TOP as u64,
                 ))
             } else {
                 vmx::VmEntry::User(RAM[i].start(role))
@@ -1142,15 +1142,15 @@ fn init_vcpu(hw: &vmx::VmxHardware, i: usize, id: usize, pointer: u64, quantum: 
                 .file_table
                 .store(table as u8, Ordering::Release);
         }
-        if role.uses_linux_shim()
+        if role.uses_guest_kernel()
             && !matches!(role, DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
             && id == QUEUE_BASES[i]
         {
-            cpu.regs.gpr[5] = RAM[i].shim_context(0) as u64;
+            cpu.regs.gpr[5] = RAM[i].guest_kernel_context(0) as u64;
         }
         cpu.generation = if role.image_budget().is_some()
             || id == LINUX_ID
-            || role.uses_linux_shim()
+            || role.uses_guest_kernel()
                 && !matches!(role, DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }))
                 && id < LINUX_ID
         {
@@ -1320,14 +1320,14 @@ fn record_vm_exit(id: usize, core: usize, reason: u64) -> Option<()> {
     Some(())
 }
 
-fn handle_shim_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, thread_index: usize, guest_ticks: Option<u64>) -> Option<bool> {
+fn handle_guest_kernel_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, thread_index: usize, guest_ticks: Option<u64>) -> Option<bool> {
     let ram = &RAM[vm_index(id)];
     let threads = thread_group(vm_index(id));
     if PROFILE && reason == CPUID_EXIT {
         EXIT_PAGES[id].helper(cpu.regs.gpr[0]);
     }
     if reason == CPUID_EXIT
-        && cpu.regs.gpr[0] == u64::from(shim_local_syscalls::CLOCK_SAMPLE)
+        && cpu.regs.gpr[0] == u64::from(guest_kernel_local_syscalls::CLOCK_SAMPLE)
     {
         let (seconds, nanos) = match cpu.regs.gpr[2] {
             3 => guest_ticks.and_then(|ticks| {
@@ -1351,8 +1351,8 @@ fn handle_shim_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, thread_in
                 cpu.regs.gpr[3],
             );
             let value = threads.wait(|_| match op {
-                CopyOp::Output => ram.copy_shim_output(thread_index, a, b, arg as usize).then_some(0),
-                CopyOp::ExchangeWord => shim_local_syscalls::exchange_user(
+                CopyOp::Output => ram.copy_guest_kernel_output(thread_index, a, b, arg as usize).then_some(0),
+                CopyOp::ExchangeWord => guest_kernel_local_syscalls::exchange_user(
                     a,
                     b,
                     arg.to_le_bytes(),
@@ -1369,7 +1369,7 @@ fn handle_shim_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, thread_in
     }
     if reason == 0 && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == USER_PAGE_FAULT
     {
-        if let Some(fix) = shim_local_syscalls::copy_fixup(
+        if let Some(fix) = guest_kernel_local_syscalls::copy_fixup(
             vmx::read(vmcs_fields::GUEST_RIP)? as usize,
             vmx::read(vmcs_fields::EXIT_QUALIFICATION)? as usize,
             cpu.regs.gpr[5] as usize,
@@ -1397,7 +1397,7 @@ fn resolve_memory_fault(id: usize, page_fault: bool, ring3: bool, reason: u64) -
             return Some(true);
         }
     }
-    if ring3 && role.uses_linux_shim() && reason == 48 && {
+    if ring3 && role.uses_guest_kernel() && reason == 48 && {
         let address = vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS)? as usize;
         let access = vmx::read(vmcs_fields::EXIT_QUALIFICATION)?;
         threads.wait(|_| {
@@ -1466,7 +1466,7 @@ fn step(
     if !VCPU_SCHEDULES[id].admission.runnable() || fork_vm_draining(role) {
         return Some(());
     }
-    if role.uses_linux_shim() {
+    if role.uses_guest_kernel() {
         match threads.wait(|group| prepare_thread(cpu, id, thread_index, expected_tid, group))? {
             ThreadEntry::Ready => {}
             ThreadEntry::Blocked => return Some(()),
@@ -1492,13 +1492,13 @@ fn step(
         cpu.select()?;
     }
     refresh_translations(ram, ept_seen)?;
-    let guest_start = role.uses_linux_shim().then(tsc_ticks::read);
+    let guest_start = role.uses_guest_kernel().then(tsc_ticks::read);
     let (reason, ring3) = cpu.run(hw, changed_vm)?;
     let elapsed = guest_start.map(|start| tsc_ticks::read().saturating_sub(start));
-    let forwarded = role.uses_linux_shim()
+    let forwarded = role.uses_guest_kernel()
         && !ring3
         && reason == CPUID_EXIT
-        && vmx::read(vmcs_fields::GUEST_RIP)? == guest_memory::SHIM_ENTRY as u64 + 144;
+        && vmx::read(vmcs_fields::GUEST_RIP)? == guest_memory::GUEST_KERNEL_ENTRY as u64 + 144;
     if forwarded {
         vmx::forward_syscall(cpu.regs.gpr[2], cpu.regs.gpr[10])?;
     }
@@ -1509,21 +1509,21 @@ fn step(
     *previous = Some(current_vm);
     record_vm_exit(id, core, reason)?;
     // Host interrupts and preemption may interrupt the initial guest IRET frame.
-    let in_shim = !ring3 && role.uses_linux_shim() && {
+    let in_guest_kernel = !ring3 && role.uses_guest_kernel() && {
         let rip = usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?;
-        (guest_memory::SHIM_ENTRY..guest_memory::SHIM_ENTRY + guest_memory::PAGE).contains(&rip)
+        (guest_memory::GUEST_KERNEL_ENTRY..guest_memory::GUEST_KERNEL_ENTRY + guest_memory::PAGE).contains(&rip)
     };
-    if in_shim && handle_shim_exit(cpu, id, reason, thread_index, guest_ticks)? {
+    if in_guest_kernel && handle_guest_kernel_exit(cpu, id, reason, thread_index, guest_ticks)? {
         return Some(());
     }
-    if CHECK_TABLES && ring3 && role.uses_linux_shim() {
+    if CHECK_TABLES && ring3 && role.uses_guest_kernel() {
         assert_eq!(
             vmx::read(vmcs_fields::GUEST_CR3)?,
             guest_memory::guest_page_tables::PROCESS_ROOT as u64
         );
     }
     drop(permit);
-    let exit = GuestExit { id, thread_index, reason, ring3, in_shim, syscall_route, started };
+    let exit = GuestExit { id, thread_index, reason, ring3, in_guest_kernel, syscall_route, started };
     exit.dispatch(cpu, device)
 }
 
@@ -1544,7 +1544,7 @@ struct GuestExit {
     thread_index: usize,
     reason: u64,
     ring3: bool,
-    in_shim: bool,
+    in_guest_kernel: bool,
     syscall_route: Option<SyscallRoute>,
     started: bool,
 }
@@ -1565,12 +1565,12 @@ impl GuestExit {
         let stop_fork_vm = concurrent_fork_vm && (forwarded || reason == 0 || reason == 48);
         let stop_for_syscall = syscall_route.is_some_and(|r| r != SyscallRoute::Concurrent);
         // VMX reports the faulting linear address in EXIT_QUALIFICATION for #PF.
-        let page_fault = role.uses_linux_shim()
+        let page_fault = role.uses_guest_kernel()
             && ring3
             && reason == 0
             && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == USER_PAGE_FAULT;
         let mut peers = 0;
-        let _exclusive = (role.uses_linux_shim()
+        let _exclusive = (role.uses_guest_kernel()
             && (stop_fork_vm || stop_for_syscall || page_fault || reason == 48))
             .then(|| {
                 translations.stop(|mask| {
@@ -1586,7 +1586,7 @@ impl GuestExit {
             return Some(());
         }
         record_peer_stop(peers);
-        if forwarded && syscall_route != Some(SyscallRoute::Shim) {
+        if forwarded && syscall_route != Some(SyscallRoute::GuestKernel) {
             let rip = usize::try_from(vmx::read(vmcs_fields::GUEST_RIP)?).ok()?;
             if threads.wait(|_| ram.is_syscall(rip)) {
                 return handle_syscall_exit(cpu, id, thread_index, rip, started, _exclusive);
@@ -1600,7 +1600,7 @@ impl GuestExit {
 
     fn dispatch_instruction(self, cpu: &mut vmx::VirtualCpu, device: Option<&mut I350Device>,
         exclusive: Option<core_rendezvous::RendezvousPermit<'_>>) -> Option<()> {
-        let Self { id, reason, ring3, in_shim, .. } = self;
+        let Self { id, reason, ring3, in_guest_kernel, .. } = self;
         let role = DOMAIN_KINDS[vm_index(id)];
         let ram = &RAM[vm_index(id)];
         // A migrating vCPU must continue the same virtual clock.
@@ -1628,7 +1628,7 @@ impl GuestExit {
         {
             return Some(());
         }
-        if (ring3 || in_shim) && exit_dispatch::interrupt(reason)? {
+        if (ring3 || in_guest_kernel) && exit_dispatch::interrupt(reason)? {
             return Some(());
         }
         if ring3 && reason == PAUSE_EXIT {
@@ -1771,7 +1771,7 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
     } else if op == guest_memory_layout::WAIT_FOR_REQUEST_LEAF && role == DomainKind::Service {
         vmx::advance()?;
         RAM[vm_index(id)].rpc_endpoints().wait_for_request();
-    } else if op == guest_memory_layout::IDLE_UNTIL_TICK_LEAF && !role.uses_linux_shim() {
+    } else if op == guest_memory_layout::IDLE_UNTIL_TICK_LEAF && !role.uses_guest_kernel() {
         let endpoints = RAM[vm_index(id)].rpc_endpoints();
         if endpoints.poll_wait(role).is_none() { return Some(false); }
         vmx::advance()?;
@@ -1784,7 +1784,7 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
         handle_retirement_call(cpu, id)?;
     } else if op == guest_memory_layout::DOORBELL_LEAF && ring_doorbell(cpu, id)? {
         vmx::advance()?;
-    } else if role.uses_linux_shim() {
+    } else if role.uses_guest_kernel() {
         exit_dispatch::linux_cpuid(&mut cpu.regs)?;
     } else if op == nic_driver_calls::LEAF && right_table.wait(|space| space.get(0)) == Some(GrantRight::Device) {
         let command = cpu.regs.gpr[2] as u32;

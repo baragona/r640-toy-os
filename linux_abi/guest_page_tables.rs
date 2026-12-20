@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-// Guest page-table layout the shim relies on (root, leaf tables, upper
+// Guest page-table layout the guest kernel relies on (root, leaf tables, upper
 // banks) and checks that user ranges are present, writable identity maps.
 
 // Guest physical address. Each workload EPT backs this page with its own RAM.
 pub const PROCESS_ROOT: usize = PAGE;
 
 pub const FIRST_USER_TABLE: usize = 0x6000;
-// The first 256 leaf tables fit below the shim. A larger bank puts
+// The first 256 leaf tables fit below the guest_kernel. A larger bank puts
 // the remaining tables above the workload heap, below the trap stacks.
 pub const LOW_LEAF_BANKS: usize = 256;
 // Allow one page for the second directory and two pages per trap
@@ -15,7 +15,7 @@ pub const LOW_LEAF_BANKS: usize = 256;
 const UPPER_TABLE_PAGES: usize = MAX_BANKS - LOW_LEAF_BANKS + 1;
 const STACK_PAGES: usize = 2 * 64;
 const RESERVED_BYTES: usize = ((UPPER_TABLE_PAGES + STACK_PAGES) * PAGE).next_multiple_of(BANK_MIB << 20);
-const MEMORY_END: usize = super::shim_local_syscalls::PROCESS_MEMORY_MIB << 20;
+const MEMORY_END: usize = super::guest_kernel_local_syscalls::PROCESS_MEMORY_MIB << 20;
 pub const UPPER_LEAF_BASE: usize = MEMORY_END - RESERVED_BYTES;
 pub const fn leaf_table(first: usize, table_index: usize) -> usize {
     if table_index < LOW_LEAF_BANKS { first + table_index * PAGE }
@@ -24,8 +24,8 @@ pub const fn leaf_table(first: usize, table_index: usize) -> usize {
 // Reserve one supervisor page after the split leaf tables for the second GiB.
 const BANKS_PER_DIRECTORY: usize = PAGE / size_of::<u64>();
 const BANK_MIB: usize = BANKS_PER_DIRECTORY * PAGE >> 20;
-const MAX_BANKS: usize = if super::shim_local_syscalls::PROCESS_MEMORY_MIB > 1024 {
-    super::shim_local_syscalls::PROCESS_MEMORY_MIB / BANK_MIB
+const MAX_BANKS: usize = if super::guest_kernel_local_syscalls::PROCESS_MEMORY_MIB > 1024 {
+    super::guest_kernel_local_syscalls::PROCESS_MEMORY_MIB / BANK_MIB
 } else { BANKS_PER_DIRECTORY };
 const _: () = assert!(MAX_BANKS <= 2 * BANKS_PER_DIRECTORY);
 pub const UPPER_PAGE_DIRECTORY: usize = leaf_table(FIRST_USER_TABLE, MAX_BANKS);
@@ -146,7 +146,7 @@ fn startup_buffer_requires_every_page_to_be_writable_user_memory() {
 }
 
 #[test]
-fn large_process_keeps_its_shim_outside_both_leaf_table_ranges() {
+fn large_process_keeps_its_guest_kernel_outside_both_leaf_table_ranges() {
     let mut dirs = [[0; 512]; DIRECTORY_PAGES];
     let root = 0x10b000;
     assert_eq!(initialize(&mut dirs, root, &[FIRST_USER_TABLE, 384, 0, 0]), Some(root));

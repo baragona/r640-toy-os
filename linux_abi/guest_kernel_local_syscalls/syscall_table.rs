@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-// Per-syscall routing table: handle in the shim, forward concurrently, or
+// Per-syscall routing table: handle in the guest kernel, forward concurrently, or
 // forward exclusively, with the service op and argument layout.
 pub(super) use toy_abi::service_request_numbers;
 use service_request_numbers::*;
@@ -19,7 +19,7 @@ pub const PPOLL: u64 = 271;
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SyscallRoute { Shim, Concurrent, Exclusive }
+pub enum SyscallRoute { GuestKernel, Concurrent, Exclusive }
 
 #[derive(Clone, Copy)]
 pub enum SyscallArguments {
@@ -56,7 +56,7 @@ static CALLS: [Option<SyscallSpec>; COUNT] = {
 
     let mut i = 0;
     while i < LOCAL_NUMBERS.len() {
-        register!(Shim, Direct, LOCAL_NUMBERS[i]);
+        register!(GuestKernel, Direct, LOCAL_NUMBERS[i]);
         i += 1;
     }
     register!(Concurrent, Direct, READ, WRITE, WRITEV, POLL, EPOLL_CTL, RT_SIGACTION);

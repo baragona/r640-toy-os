@@ -48,10 +48,10 @@ fn cloned_threads_keep_the_process_file_table() {
 }
 
 #[test]
-fn only_shim_handlers_have_the_local_route() {
-    let shim = [14, 39, 40, 63, 96, 100, 102, 104, 107, 108, 110, 115, 117, 118, 119, 120, 126, 157, 186, 201, 218, 228, 229];
+fn only_guest_kernel_handlers_have_the_local_route() {
+    let guest_kernel = [14, 39, 40, 63, 96, 100, 102, 104, 107, 108, 110, 115, 117, 118, 119, 120, 126, 157, 186, 201, 218, 228, 229];
     for nr in (0..=1024).chain([1 << 30, 1 << 32, u64::MAX]) {
-        assert_eq!(route(nr) == SyscallRoute::Shim, shim.contains(&nr), "syscall {nr}");
+        assert_eq!(route(nr) == SyscallRoute::GuestKernel, guest_kernel.contains(&nr), "syscall {nr}");
     }
 }
 
@@ -860,7 +860,7 @@ fn check_vector_reads_and_offsets(ram: &GuestRam, service: &RpcEndpoint<'_>, dst
     for (address, expected) in [(dst, 100), (0, 100), (usize::MAX - 15, -14)] {
         assert!(ram.write(dst, &[0xab; 32]));
         let clock = crate::tsc_ticks::clock(1).unwrap();
-        let result = super::super::shim_local_syscalls::times(address as u64, (clock.0, clock.1 as u32),
+        let result = super::super::guest_kernel_local_syscalls::times(address as u64, (clock.0, clock.1 as u32),
             |out, record| ram.copy_out(out as usize, record));
         assert_eq!(result, expected);
         let mut accounting = [0; 32];
@@ -1027,8 +1027,8 @@ fn check_limits_and_identity(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usi
     assert!(ram.read(dst, &mut old));
     assert_eq!(old, [13; RLIMIT_BYTES]);
     for nr in [118, 120] {
-        use super::super::shim_local_syscalls::{local_call, LocalCall, copy_identity};
-        assert_eq!(route(nr), SyscallRoute::Shim);
+        use super::super::guest_kernel_local_syscalls::{local_call, LocalCall, copy_identity};
+        assert_eq!(route(nr), SyscallRoute::GuestKernel);
         assert_eq!(local_call(nr), Some(LocalCall::SavedIdentity));
         let copy = |p: u64, bytes: &[u8]| ram.user_range(p as usize, bytes.len(), true)
             && ram.write(p as usize, bytes);
@@ -1036,7 +1036,7 @@ fn check_limits_and_identity(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usi
         assert_eq!(copy_identity([base, base + 4, base + 8], copy), 0);
         let mut ids = [0; 12];
         assert!(ram.read(dst, &mut ids));
-        assert_eq!(ids.as_slice(), super::super::shim_local_syscalls::USER_ID.to_ne_bytes().repeat(3));
+        assert_eq!(ids.as_slice(), super::super::guest_kernel_local_syscalls::USER_ID.to_ne_bytes().repeat(3));
         for bad in 0..3 {
             let mut out = [base; 3];
             out[bad] = u64::MAX;
@@ -1168,7 +1168,7 @@ fn check_poll_masks(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
         assert_eq!(regs[0] as i64, -errno);
         assert!(process.pending.is_none());
     }
-    // A different mask is snapshotted, never installed in the shim.
+    // A different mask is snapshotted, never installed in the guest_kernel.
     for interrupted in [false, true] {
         let mut regs = [0; 15];
         regs[0] = PPOLL;
@@ -1292,7 +1292,7 @@ fn check_syscall_numbers(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) 
                     12 => assert!(alive && regs[0] >= (4 << 20)),
                     158 => assert!(alive && regs[0] == 0),
                     100 | 118 | 120 => {
-                        assert_eq!(route(nr), SyscallRoute::Shim);
+                        assert_eq!(route(nr), SyscallRoute::GuestKernel);
                         assert!(alive && regs[0] as i64 == -38);
                     }
                     318 => assert!(alive && regs[0] == 0),

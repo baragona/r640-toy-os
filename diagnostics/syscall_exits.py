@@ -88,7 +88,7 @@ def main():
     scope.add_argument("--vm", type=int, help="decimal VM index, default all VMs")
     parser.add_argument("--seconds", type=float, help="sample interval, default since boot")
     parser.add_argument("--max-exits", type=int,
-                        help="fail above this total of syscall, shim and CR3 exits in the sample")
+                        help="fail above this total of syscall, guest_kernel and CR3 exits in the sample")
     args = parser.parse_args()
     if args.max_exits is not None and args.max_exits < 0:
         parser.error("--max-exits must be nonnegative")
@@ -113,7 +113,7 @@ def main():
             if args.by_vm:
                 vm, key = key
                 print(vm, end=" ")
-            kind = "syscall" if isinstance(key, int) or key == "other-nr" else "shim"
+            kind = "syscall" if isinstance(key, int) or key == "other-nr" else "guest_kernel"
             if key in FUTEX:
                 kind = "futex"
             print(value, "vmexit" if key == "cr3" else kind, key)

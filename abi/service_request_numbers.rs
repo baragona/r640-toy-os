@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Operation numbers for requests the shim forwards to the service VM
+// Operation numbers for requests the guest kernel forwards to the service VM
 // (mostly Linux syscall numbers plus private extensions).
 pub const READ: u64 = 0;
 pub const WRITE: u64 = 1;

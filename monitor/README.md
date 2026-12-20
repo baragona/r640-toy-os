@@ -2,7 +2,7 @@
 
 The monitor is the microhypervisor: the only code that runs in VMX root mode after boot. It enforces the grants the [resource manager](../resource_manager/) assigns, isolates guest memory with EPT, confines Intel I350 DMA with VT-d, schedules vCPUs across cores and handles every VM exit. Drivers, services and container workloads run in sibling VMs above it.
 
-Current limitations: the monitor still builds and owns process page tables, traps CR3 changes and runs a fork VM per ordinary fork; the plan is to move these into each container's shim. [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) is the slow path for syscalls the shim cannot handle locally and is meant to shrink over time. The monitor and the shared network and file service are trusted.
+Current limitations: the monitor still builds and owns process page tables, traps CR3 changes and runs a fork VM per ordinary fork; the plan is to move these into each container's guest kernel. [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) is the slow path for syscalls the guest kernel cannot handle locally and is meant to shrink over time. The monitor and the shared network and file service are trusted.
 
 Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memory/](guest_memory/) (submodules of `guest_memory.rs`).
 
@@ -14,7 +14,7 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [exec_arguments.rs](exec_arguments.rs) — execve argument capture, interpreter lookup, /proc/self/exe and cmdline.
 - [exit_dispatch.rs](exit_dispatch.rs) — interrupt handling and emulated clock, CPU and random-word exits.
 - [exit_interruption_info.rs](exit_interruption_info.rs) — decodes VM-exit interruption info (NMI vs external).
-- [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) — slow path for Linux syscalls forwarded by the shim.
+- [forwarded_linux_syscalls.rs](forwarded_linux_syscalls.rs) — slow path for Linux syscalls forwarded by the guest kernel.
 - [generation.rs](generation.rs) — typed versions for reusable resources and cache refresh.
 - [guest_memory.rs](guest_memory.rs) — guest RAM, EPT, guest page tables, RPC endpoints and checked copies.
 - [helper_thread_pool.rs](thread_group/helper_thread_pool.rs) — allocator for helper vCPUs and their RPC endpoints.

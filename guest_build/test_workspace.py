@@ -45,7 +45,7 @@ class WorkspaceLayers(unittest.TestCase):
             for name in required:
                 self.assertIn(lints[tool][name], ("warn", "deny", "forbid"), name)
         self.assertTrue(workspace["profile"]["release"]["overflow-checks"])
-        for profile in ("guest", "shim"):
+        for profile in ("guest", "guest_kernel"):
             settings = workspace["profile"][profile]
             self.assertEqual(settings["inherits"], "release")
             self.assertNotIn("overflow-checks", settings)
@@ -76,7 +76,7 @@ class WorkspaceLayers(unittest.TestCase):
         terms = [row[1].strip() for row in rows]
         self.assertEqual(len(terms), len(set(terms)), "duplicate glossary term")
         rules = {word for row in rows for word in row[3].split()}
-        self.assertTrue({"mailbox", "lane", "kernel", "slot*", "worker*"} <= rules)
+        self.assertTrue({"mailbox", "lane", "=kernel", "shim", "slot*", "worker*"} <= rules)
         return set(terms), rules
 
     @staticmethod

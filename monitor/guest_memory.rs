@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // Guest memory model: per-VM RAM, EPT construction, guest page tables, RPC endpoint table and shared regions, and checked copies in and out of guest memory.
-// Note: the monitor still owns process page tables here; see the README for the plan to move them into the shim.
+// Note: the monitor still owns process page tables here; see the README for the plan to move them into the guest_kernel.
 // Each guest owns its RAM. StreamEndpoints and explicitly inherited shared mappings may alias.
 use crate::guest_memory_layout::LAUNCH;
 #[cfg(test)]
@@ -59,12 +59,12 @@ use super::guest_memory_layout::{LARGE_SERVICE_STACK, SERVICE_STACK_BYTES};
 pub use toy_linux_abi::guest_page_tables;
 pub use toy_abi::launch_packet_limits;
 pub const BOOT_ROOT: usize = guest_page_tables::PROCESS_ROOT;
-use super::shim_local_syscalls;
-pub use shim_local_syscalls::SHIM_ENTRY;
-pub const SHIM_STACK_TOP: usize = SHIM_ENTRY + 2 * PAGE;
+use super::guest_kernel_local_syscalls;
+pub use guest_kernel_local_syscalls::GUEST_KERNEL_ENTRY;
+pub const GUEST_KERNEL_STACK_TOP: usize = GUEST_KERNEL_ENTRY + 2 * PAGE;
 #[repr(C, align(4096))]
 struct SharedCode([u8; 5 * PAGE]);
-static SHIM: SharedCode = SharedCode(*include_bytes!(env!("SHIM_IMAGE")));
+static GUEST_KERNEL: SharedCode = SharedCode(*include_bytes!(env!("GUEST_KERNEL_IMAGE")));
 
 pub const GDT: usize = 0x4000;
 const TSS: usize = 0x5000;
@@ -77,15 +77,15 @@ const TSS_RECORDS_PER_PAGE: usize = PAGE / TSS_STRIDE;
 const TSS_CAPACITY: usize = TSS_RECORDS_PER_PAGE + (TSS - EXTRA_TSS) / TSS_STRIDE;
 const _: () = assert!(EXTRA_TSS % 16 == 0 && super::guest_memory_layout::THREAD_CONTEXT_LIMIT <= TSS_CAPACITY);
 const FIRST_TSS_SELECTOR: usize = 5 * 8;
-use shim_local_syscalls::VDSO;
-use super::shim_local_syscalls::{ClockPage, CLOCK_PAGE};
-const _: () = assert!(CLOCK_PAGE == SHIM_ENTRY + size_of::<SharedCode>());
+use guest_kernel_local_syscalls::VDSO;
+use super::guest_kernel_local_syscalls::{ClockPage, CLOCK_PAGE};
+const _: () = assert!(CLOCK_PAGE == GUEST_KERNEL_ENTRY + size_of::<SharedCode>());
 const TRAP_STACK_BASE: usize = VDSO + PAGE;
 
 static CLOCK: ClockPage = ClockPage::new();
 #[repr(C, align(4096))]
 struct ClockVdso([u8; PAGE]);
-static VDSO_CODE: ClockVdso = ClockVdso(*include_bytes!(concat!(env!("SHIM_IMAGE"), ".vdso")));
+static VDSO_CODE: ClockVdso = ClockVdso(*include_bytes!(concat!(env!("GUEST_KERNEL_IMAGE"), ".vdso")));
 
 // Only core zero publishes. Each clock is a complete aligned snapshot.
 pub(super) fn publish_clock(ms: u64) {
@@ -95,11 +95,11 @@ pub(super) fn publish_clock(ms: u64) {
     }
 }
 
-pub use super::shim_local_syscalls::SIGNAL_ACTIONS;
+pub use super::guest_kernel_local_syscalls::SIGNAL_ACTIONS;
 // Process-wide supervisor state, copied along with signal dispositions on fork.
-pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<shim_local_syscalls::SignalDispositions>();
+pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<guest_kernel_local_syscalls::SignalDispositions>();
 const _: () = assert!(SESSION_LEADER + 8 <= SIGNAL_ACTIONS + PAGE);
-// Worker contexts beyond the shim prefix use a separate supervisor-only bank.
+// Worker contexts beyond the guest kernel prefix use a separate supervisor-only bank.
 const PREFIX_STACKS: usize = (SIGNAL_ACTIONS - TRAP_STACK_BASE) / (2 * PAGE);
 // A large peer uses the top of its private bank for trap stacks. Exclude
 // these supervisor pages from ELF loading, heap grants and fork copies.
@@ -117,7 +117,7 @@ const _: () = assert!(super::guest_memory_layout::MAX_THREAD_CONTEXTS <= TSS_CAP
     && (EXTRA_STACK_BYTES == 0 || super::guest_memory_layout::RPC_ENDPOINT_END <= extra_stacks(LINUX_END).start)
     && (HIGH_TRAP_STACKS || extra_stacks(LINUX_END).end <= super::resource_manager_calls::PAGE_WINDOW)
     && SIGNAL_ACTIONS + PAGE <= LINUX_USER_START
-    && size_of::<super::shim_local_syscalls::SignalAction>() * super::shim_local_syscalls::SIGNAL_COUNT <= PAGE);
+    && size_of::<super::guest_kernel_local_syscalls::SignalAction>() * super::guest_kernel_local_syscalls::SIGNAL_COUNT <= PAGE);
 pub fn tss_address(thread_index: usize) -> usize {
     if thread_index < TSS_RECORDS_PER_PAGE { TSS + thread_index * TSS_STRIDE }
     else { EXTRA_TSS + (thread_index - TSS_RECORDS_PER_PAGE) * TSS_STRIDE }
@@ -141,15 +141,15 @@ impl GuestRam {
         extra_stacks(self.limit())
     }
     // Reserve a 16-byte aligned header above the hardware interrupt frame.
-    pub fn shim_context(&self, thread_index: usize) -> usize { self.trap_stack_top(thread_index) - core::mem::size_of::<super::shim_local_syscalls::ThreadContext>() }
+    pub fn guest_kernel_context(&self, thread_index: usize) -> usize { self.trap_stack_top(thread_index) - core::mem::size_of::<super::guest_kernel_local_syscalls::ThreadContext>() }
     pub fn process_ids_address(&self, thread_index: usize) -> usize {
-        self.shim_context(thread_index) + core::mem::offset_of!(super::shim_local_syscalls::ThreadContext, pid)
+        self.guest_kernel_context(thread_index) + core::mem::offset_of!(super::guest_kernel_local_syscalls::ThreadContext, pid)
     }
     pub fn clear_tid_address(&self, thread_index: usize) -> usize {
-        self.shim_context(thread_index) + core::mem::offset_of!(super::shim_local_syscalls::ThreadContext, clear_tid)
+        self.guest_kernel_context(thread_index) + core::mem::offset_of!(super::guest_kernel_local_syscalls::ThreadContext, clear_tid)
     }
     pub fn signal_mask_address(&self, thread_index: usize) -> usize {
-        self.shim_context(thread_index) + core::mem::offset_of!(super::shim_local_syscalls::ThreadContext, signal_mask)
+        self.guest_kernel_context(thread_index) + core::mem::offset_of!(super::guest_kernel_local_syscalls::ThreadContext, signal_mask)
     }
     fn trap_stack_top(&self, thread_index: usize) -> usize {
         if thread_index < PREFIX_STACKS { TRAP_STACK_BASE + (thread_index + 1) * 2 * PAGE }
@@ -165,11 +165,11 @@ fn context_count(domain_kind: DomainKind) -> usize {
 
 // The low 2 MiB retain the original layout. Only the Linux task gets private
 // backing above 4 MiB for conventional static x86-64 Linux executables.
-// Large process page tables and shim stacks can extend past the native
+// Large process page tables and guest kernel stacks can extend past the native
 // guest entry point. Keep the whole prefix supervisor-only for Linux.
-pub const LINUX_USER_START: usize = if shim_local_syscalls::PROCESS_MEMORY_MIB >= 512 { SIGNAL_ACTIONS + PAGE } else { ENTRY };
-const _: () = assert!(LINUX_USER_START == shim_local_syscalls::COPY_START
-    && LINUX_USER_START <= super::guest_memory_layout::BASE && shim_local_syscalls::COPY_END <= super::guest_memory_layout::BASE
+pub const LINUX_USER_START: usize = if guest_kernel_local_syscalls::PROCESS_MEMORY_MIB >= 512 { SIGNAL_ACTIONS + PAGE } else { ENTRY };
+const _: () = assert!(LINUX_USER_START == guest_kernel_local_syscalls::COPY_START
+    && LINUX_USER_START <= super::guest_memory_layout::BASE && guest_kernel_local_syscalls::COPY_END <= super::guest_memory_layout::BASE
     && GDT == 0x4000 && TSS + PAGE <= 1 << 16);
 // The initial stack grows down within the private low bank. Keep the
 // grant window and a guard page below even the largest requested stack.
@@ -193,9 +193,9 @@ const PAGE_POOL_BASE: usize = if super::guest_memory_layout::FORK_VM_COUNT != 0 
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
 pub const HAS_JIT_RESERVATION: bool = LAUNCH.reserve_jit_range;
-pub const LINUX_END: usize = if shim_local_syscalls::LARGE_PROCESS {
+pub const LINUX_END: usize = if guest_kernel_local_syscalls::LARGE_PROCESS {
     assert!(LAUNCH.auxiliary.has_fork_group() || super::guest_memory_layout::PRIVATE_ETHERNET);
-    shim_local_syscalls::PROCESS_MEMORY_MIB << 20
+    guest_kernel_local_syscalls::PROCESS_MEMORY_MIB << 20
 } else if HAS_JIT_RESERVATION || LAUNCH.auxiliary.has_fork_group() || super::guest_memory_layout::PRIVATE_ETHERNET
     || LAUNCH.image_memory_mib > 64 {
     // The second image has its own interpreter and imports, even when the primary is Redis.
@@ -252,7 +252,7 @@ const _: () = if LINUX_END / STACK_TOP > guest_page_tables::LOW_LEAF_BANKS {
     let upper_end = if LINUX_END / STACK_TOP > 512 { guest_page_tables::UPPER_PAGE_DIRECTORY + PAGE } else { guest_leaf_table(LINUX_END / STACK_TOP) };
     assert!(upper_end <= LINUX_END && (!HIGH_TRAP_STACKS || upper_end <= extra_stacks(LINUX_END).start));
 };
-const _: () = assert!(LEAF_TABLE_END <= SHIM_ENTRY && (!HAS_JIT_RESERVATION || LEAF_TABLE_END <= JIT_PT));
+const _: () = assert!(LEAF_TABLE_END <= GUEST_KERNEL_ENTRY && (!HAS_JIT_RESERVATION || LEAF_TABLE_END <= JIT_PT));
 const FILE_BANKS: usize = if workload::PACKAGE_META.is_empty() { 0 } else { LINUX_END / STACK_TOP };
 // Storage grants can span two GiB. The executable aliases for a large
 // process may require a third directory even though its own RAM fits in two.
@@ -534,7 +534,7 @@ pub struct GuestRam(
     #[cfg(test)] Option<&'static LinuxPages>, // independent backing for parallel test fixtures
 );
 const LINUX_SP: usize = launch_packet_limits::INITIAL_SP;
-pub const BOOT_INFO: usize = SHIM_STACK_TOP - PAGE;
+pub const BOOT_INFO: usize = GUEST_KERNEL_STACK_TOP - PAGE;
 #[cfg(test)]
 pub fn socket_endpoint(endpoint_index: usize) -> Option<super::guest_memory_layout::RpcEndpoint<'static>> {
     APPLICATION_ENDPOINTS.socket_endpoint(endpoint_index)
@@ -945,7 +945,7 @@ impl GuestRam {
     }
     fn user_memory_end(&self) -> usize {
         let limit = if HIGH_TRAP_STACKS && self.high().is_some() { self.extra_stacks().start } else { self.limit() };
-        if shim_local_syscalls::PROCESS_MEMORY_MIB > 512 { limit.min(guest_page_tables::UPPER_LEAF_BASE) } else { limit }
+        if guest_kernel_local_syscalls::PROCESS_MEMORY_MIB > 512 { limit.min(guest_page_tables::UPPER_LEAF_BASE) } else { limit }
     }
     // One table fits in the gap below fixed-address executables. Larger
     // windows occupy whole banks below the supervisor reservations instead.
@@ -1305,7 +1305,7 @@ impl GuestRam {
         })
     }
     pub fn start(&self, domain_kind: DomainKind) -> (u64, u64) {
-        if domain_kind.uses_linux_shim() {
+        if domain_kind.uses_guest_kernel() {
             (self.2.load(Relaxed) as u64, LINUX_SP as u64)
         } else if domain_kind == DomainKind::Service && LARGE_SERVICE_STACK {
             (ENTRY as u64, (HIGH_BASE + SERVICE_STACK_BYTES - 8) as u64)
@@ -1315,11 +1315,11 @@ impl GuestRam {
     }
     // Called under the VM's mapping lock. The interrupt stack has a guard
     // page below it and private thread state above RSP0.
-    pub fn copy_shim_output(&self, thread_index: usize, dst: usize, source: usize, len: usize) -> bool {
-        let mut scratch = [0; shim_local_syscalls::UTS_BYTES];
+    pub fn copy_guest_kernel_output(&self, thread_index: usize, dst: usize, source: usize, len: usize) -> bool {
+        let mut scratch = [0; guest_kernel_local_syscalls::UTS_BYTES];
         let Some(bytes) = scratch.get_mut(..len) else { return false };
         thread_index < super::guest_memory_layout::MAX_THREAD_CONTEXTS && source >= self.trap_stack_top(thread_index) - PAGE
-            && source.checked_add(len).is_some_and(|end| end <= self.shim_context(thread_index))
+            && source.checked_add(len).is_some_and(|end| end <= self.guest_kernel_context(thread_index))
             && self.user_range(dst, len, true) && self.read(source, bytes) && self.write(dst, bytes)
     }
     // Callers hold the address space stable for the duration of the copy.

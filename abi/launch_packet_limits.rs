@@ -18,7 +18,7 @@ pub const SEED_WORDS: usize = 2;
 pub const STRING_OFFSET: usize =
     (EXEC_POINTERS + STACK_FIXED_WORDS + SEED_WORDS) * size_of::<u64>();
 
-/// Read-only inputs consumed by the shim before it starts userspace.
+/// Read-only inputs consumed by the guest kernel before it starts userspace.
 #[repr(C)]
 pub struct LaunchPacket {
     pub header: LaunchHeader,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-// Syscalls the shim completes in-guest without a monitor exit (identity,
-// clocks, signal masks/actions, uname, ...) plus shim memory constants.
+// Syscalls the guest kernel completes in-guest without a monitor exit (identity,
+// clocks, signal masks/actions, uname, ...) plus guest kernel memory constants.
 
 use crate::LAUNCH;
 #[derive(Default)]
@@ -34,7 +34,7 @@ pub const SIGNAL_COUNT: usize = 64;
 pub const PROCESS_MEMORY_MIB: usize = match LAUNCH.process_memory_mib {
     None => 128,
     Some(value) => match usize::from_str_radix(value, 10) {
-        // Smaller layouts have fixed shim offsets. The split layout
+        // Smaller layouts have fixed guest kernel offsets. The split layout
         // covers up to two page directories in whole 2 MiB banks.
         Ok(mib @ (128 | 384 | 448)) => mib,
         Ok(mib @ 512..=2048) if mib % 2 == 0 => mib,
@@ -42,18 +42,18 @@ pub const PROCESS_MEMORY_MIB: usize = match LAUNCH.process_memory_mib {
     }
 };
 pub const LARGE_PROCESS: bool = PROCESS_MEMORY_MIB > 128;
-// At most 256 leaf tables live below the shim. Larger banks split the tables.
-pub const SHIM_ENTRY: usize = match PROCESS_MEMORY_MIB {
+// At most 256 leaf tables live below the guest_kernel. Larger banks split the tables.
+pub const GUEST_KERNEL_ENTRY: usize = match PROCESS_MEMORY_MIB {
     128 => 0x80000,
     384 => 0xc8000,
     448 => 0xe8000,
     _ => 0x106000,
 };
-// The vDSO follows the monitor clock page after the five shim pages.
-pub const VDSO: usize = SHIM_ENTRY + 6 * 4096;
+// The vDSO follows the monitor clock page after the five guest kernel pages.
+pub const VDSO: usize = GUEST_KERNEL_ENTRY + 6 * 4096;
 // Keep a fixed prefix. The monitor places additional guarded trap stacks
 // outside it, independently of the process's thread budget.
-pub const SIGNAL_ACTIONS: usize = SHIM_ENTRY + 17 * 4096;
+pub const SIGNAL_ACTIONS: usize = GUEST_KERNEL_ENTRY + 17 * 4096;
 pub type SignalDispositions = [SignalAction; SIGNAL_COUNT];
 pub fn action_offset(signal: u64, installing: bool) -> Option<usize> {
     if installing && matches!(signal, 9 | 19) { return None; }
@@ -90,7 +90,7 @@ fn signal_action_dispatch_checks_before_requesting_a_copy() {
     }
 }
 
-// Shared by the shim entry stub, monitor dispatch and exit profiler.
+// Shared by the guest kernel entry stub, monitor dispatch and exit profiler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum CopyOp {
@@ -198,7 +198,7 @@ pub fn gettimeofday(tv: u64, tz: u64, sample: impl FnOnce(u32) -> (u64, u32),
     }
     // Linux struct timezone is two signed 32-bit fields. The guest uses UTC.
     if tz != 0 {
-        // The checked copy accepts sources on the current shim stack.
+        // The checked copy accepts sources on the current guest kernel stack.
         let mut timezone = [0; 8];
         if !copy(tz, core::hint::black_box(&mut timezone)) { return -14; }
     }
@@ -290,7 +290,7 @@ pub fn signal_mask(how: u64, input: u64, output: u64, size: u64, thread: &mut Th
     0
 }
 
-// x86-64 Linux syscall numbers handled inside the guest shim.
+// x86-64 Linux syscall numbers handled inside the guest guest_kernel.
 pub const RT_SIGACTION: u64 = 13;
 pub const RT_SIGPROCMASK: u64 = 14;
 pub(super) const GETPID: u64 = 39;
@@ -367,7 +367,7 @@ fn no_new_privileges_is_permanent() {
 pub(super) const GETTID: u64 = 186;
 pub(super) const SET_TID_ADDRESS: u64 = 218;
 
-// Both the freestanding shim and monitor compile this inventory. The monitor
+// Both the freestanding guest kernel and monitor compile this inventory. The monitor
 // checks each number against the rest of the ABI during const evaluation.
 macro_rules! local_calls {
     ($($handler:ident => [$($nr:ident),+]),+ $(,)?) => {
@@ -445,7 +445,7 @@ use toy_abi::unprivileged_identity;
 pub use unprivileged_identity::USER_ID;
 #[cfg(test)]
 fn handles_syscall(nr: u64) -> bool {
-    syscall_table::route(nr) == syscall_table::SyscallRoute::Shim
+    syscall_table::route(nr) == syscall_table::SyscallRoute::GuestKernel
 }
 
 pub fn process_identity(arg: u64, effective: u32, saved: u32, nr: u64, thread: &mut ThreadContext) -> i64 {
@@ -785,12 +785,12 @@ pub fn low_buffer(addr: usize, len: usize) -> bool {
 
 // The linker checks both REP sites. Only the user operand may fault.
 pub fn copy_fixup(rip: usize, fault: usize, dst: usize, src: usize) -> Option<usize> {
-    let user = match rip.checked_sub(SHIM_ENTRY)? {
+    let user = match rip.checked_sub(GUEST_KERNEL_ENTRY)? {
         448 => dst,
         472 => src,
         _ => return None,
     };
-    (fault == user && low_buffer(user, 1)).then_some(SHIM_ENTRY + 456)
+    (fault == user && low_buffer(user, 1)).then_some(GUEST_KERNEL_ENTRY + 456)
 }
 
 #[test]
@@ -798,7 +798,7 @@ fn copy_fault_requires_exact_instruction_and_user_operand() {
     for (site, input) in [(448, false), (472, true)] {
         let fix = |off, fault, user| {
             let (dst, src) = if input { (COPY_START + 1, user) } else { (user, COPY_START + 1) };
-            copy_fixup(SHIM_ENTRY + off, fault, dst, src)
+            copy_fixup(GUEST_KERNEL_ENTRY + off, fault, dst, src)
         };
         for addr in [0, COPY_START - 1, COPY_END, usize::MAX] {
             assert_eq!(fix(site, addr, addr), None);
@@ -806,7 +806,7 @@ fn copy_fault_requires_exact_instruction_and_user_operand() {
         assert_eq!(fix(site + 1, COPY_START, COPY_START), None);
         assert_eq!(fix(site, COPY_START + 1, COPY_START), None);
         assert_eq!(fix(site, COPY_START, COPY_START),
-            (COPY_START < COPY_END).then_some(SHIM_ENTRY + 456));
+            (COPY_START < COPY_END).then_some(GUEST_KERNEL_ENTRY + 456));
     }
     assert!(!low_buffer(COPY_END - 1, 2));
 }

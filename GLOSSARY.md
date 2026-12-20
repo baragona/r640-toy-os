@@ -34,12 +34,12 @@ the old one.
 | process_state | Runtime lifecycle of a process, kept separate from its grants | | |
 | generation | Counter detecting stale IDs, changed membership or a wake since a queue scan | =epoch | |
 | container | Domain running one OCI workload | | |
-| shim | Ring-0 Linux ABI layer inside a container: the container's library OS | | guest_kernel |
+| guest_kernel | Ring-0 Linux ABI layer inside a container: the container's library OS | shim shims | |
 | process | Linux address space and its process state | | |
 | thread | Schedulable execution context within a process | | |
 | child_process | A process in relation to its parent. Use wait_index for a wait-table key and ProcessTermination for exit status | =child =child_index =childtermination | |
-| fork_vm | VM hosting one forked process. Disappears when fork moves into the shim | worker* | process_vm |
-| service | Domain holding state that mutually distrusting domains share | kernel kernels | |
+| fork_vm | VM hosting one forked process. Disappears when fork moves into the guest kernel. Retire this term with that implementation | worker* | |
+| service | Domain holding state that mutually distrusting domains share | =kernel =kernel_service kernels | |
 | driver | Domain holding a device grant | | |
 | resource_manager | Allocator of budgets and grants, run on request | | |
 | control_plane | Docker-compatible management API | | |
@@ -64,8 +64,7 @@ Planned terms not yet in code: launch_recipe (deployment overrides such as
 argv, environment, mounts and budgets, kept in workloads/), image_index (the
 read-only map from image paths to file contents, replacing package_table),
 park and wake (stopping a vCPU until an event arrives, and the event that
-resumes it). The kernel rule becomes =kernel when shim is renamed to
-guest_kernel.
+resumes it).
 
 Use singular noun phrases for public types and plural names or Table or Set
 for collections. Put the owner first, then the thing, then any qualifier, as

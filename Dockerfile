@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Multi-stage build of the bootable toy image: compiles the monitor, shim and
+# Multi-stage build of the bootable toy image: compiles the monitor, guest kernel and
 # workload payloads, with test-image, production-check and production targets.
 FROM scratch AS loopback-payload
 FROM scratch AS second-payload
@@ -11,7 +11,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock clippy.toml ./
 COPY abi ./abi
 COPY workloads ./workloads
-COPY linux_shim ./linux_shim
+COPY guest_kernel ./guest_kernel
 COPY linux_abi ./linux_abi
 RUN workloads/musl_http_server/build_musl_http_server.sh /tmp/linux
 
@@ -107,7 +107,7 @@ ARG VM_QUANTA
 ARG APP_FAULT_TEST=0
 ARG TOY_GATEWAY=0x0a000202
 ARG TOY_IPV4=0x0a00020f
-ENV SHIM_IMAGE=/tmp/linux/shim.bin
+ENV GUEST_KERNEL_IMAGE=/tmp/linux/guest_kernel.bin
 ENV CARGO_TARGET_X86_64_UNKNOWN_UEFI_RUSTFLAGS="-C link-arg=/timestamp:0"
 RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=second-payload,target=/tmp/second-payload --mount=from=peer-payload,target=/tmp/peer-payload --mount=type=tmpfs,target=/run/monitor-tests --mount=type=secret,id=tls_identity --mount=type=secret,id=tls_ca \
     if [ "$LINUX_MODE" = container ] && [ -z "$LINUX_EXEC_CHILD" ] && [ -s "/tmp/extra-linux/$LINUX_EXECUTABLE.path" ]; then export LINUX_EXEC_CHILD="$(cat "/tmp/extra-linux/$LINUX_EXECUTABLE.path")"; fi && \
@@ -136,7 +136,7 @@ RUN --mount=from=loopback-payload,target=/tmp/loopback-payload --mount=from=seco
         export LOOPBACK_IMAGE_FILES=/tmp/loopback-files.rs LOOPBACK_PROGRAM="/tmp/loopback-payload/$LOOPBACK_EXECUTABLE"; \
     fi && \
     if [ "$LINUX_EXECUTABLE" = node ] || [ "$LINUX_MODE" = jit ]; then export RESERVE_JIT_RANGE=1; fi && \
-    linux_shim/build_shim.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guest_build/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
+    guest_kernel/build_guest_kernel.sh /tmp/linux && TOY_IPV4=$TOY_IPV4 guest_build/build_guests.sh /tmp/guests && export GUEST_DIR=/tmp/guests LINUX_HTTPD=/tmp/linux/httpd && \
     if [ "$LINUX_EXECUTABLE" != httpd ]; then export LINUX_HTTPD="/tmp/extra-linux/$LINUX_EXECUTABLE"; fi && \
     for auxiliary in "" stream-writer; do \
         ( unset LAUNCH_BRIDGE_PORT LAUNCH_RESTART_STATUS; \

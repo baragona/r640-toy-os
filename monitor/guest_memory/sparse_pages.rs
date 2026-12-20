@@ -395,7 +395,7 @@ impl SparsePages {
     }
 
     // Validate every link against monitor records before inspecting its target.
-    // This also covers a process whose shim has not populated its low root yet.
+    // This also covers a process whose guest kernel has not populated its low root yet.
     pub fn check_tables(&self, ram: &GuestRam) {
         for table in self.tables.iter().filter(|t| t.frame != 0) {
             let base = table.prefix << table.shift;

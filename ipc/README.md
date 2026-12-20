@@ -46,7 +46,7 @@ They have no direct mapping of the other container’s stream pages.
   or supply the bytes needed to unblock a read.
 * Receive progress must be independent of send progress. Services drain
   full incoming byte rings into private socket storage even while local writers
-  are blocked. A direct shim implementation must preserve this property
+  are blocked. A direct guest kernel implementation must preserve this property
   when a thread sleeps. Never hold a lock, queue claim or sole service
   thread across a wait for another peer.
 * Finite storage cannot guarantee that two applications can both finish
@@ -217,5 +217,5 @@ The framing belongs to the test driver. The byte ring carries bytes.
 - [service_request_encoding.rs](service_request_encoding.rs): wire format for syscalls forwarded to the service.
 - [shared_memory_mappings.rs](../guest_build/shared_memory_mappings.rs): linker-placed statics naming the shared pages per role.
 - [shared_region.rs](shared_region.rs): membership/generation control for static shared regions and broadcast byte rings.
-- [unprivileged_identity.rs](../abi/unprivileged_identity.rs): the single unprivileged uid/gid used by shim and service.
+- [unprivileged_identity.rs](../abi/unprivileged_identity.rs): the single unprivileged uid/gid used by guest kernel and service.
 - [loom_models/](loom_models/README.md): Loom ordering models and a record fuzzer for these files.

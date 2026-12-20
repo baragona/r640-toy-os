@@ -170,7 +170,7 @@ impl ServiceRequest {
                         Err(errno) => return Some(errno),
                     }
                 } else {
-                    super::super::shim_local_syscalls::poll_deadline(c as i32, now_ms)
+                    super::super::guest_kernel_local_syscalls::poll_deadline(c as i32, now_ms)
                 },
             ];
             self.size += b as usize * POLLFD_BYTES;
@@ -239,7 +239,7 @@ impl ServiceRequest {
         // Reserve the descriptor trailer before choosing a short
         // stream write. Only payload bytes count toward the result.
         let payload = &mut self.packet[HEADER..HEADER + LIMIT - rights_len];
-        match vectors.and_then(|(ptr, count)| super::super::shim_local_syscalls::iovecs::marshal_iovecs(
+        match vectors.and_then(|(ptr, count)| super::super::guest_kernel_local_syscalls::iovecs::marshal_iovecs(
             ptr, count, nr, payload, |p, n, w| ram.user_range(p, n, w), |p, dst| ram.read(p, dst))) {
             Err(errno) => Some(errno),
             Ok((dst, capacity, truncated)) => {
@@ -284,7 +284,7 @@ impl ServiceRequest {
                 EPOLL_PWAIT,
                 a,
                 u64::from(c as u32),
-                super::super::shim_local_syscalls::poll_deadline(timeout, now_ms),
+                super::super::guest_kernel_local_syscalls::poll_deadline(timeout, now_ms),
             ];
             self.expected = PendingReply::buffer(OutputLayout::EpollEvents, b as usize, capacity);
             None

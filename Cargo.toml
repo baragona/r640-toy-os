@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["monitor", "guest_build", "abi", "ipc", "linux_abi", "linux_shim", "services/network_and_file_service", "drivers/i350_nic", "resource_manager", "demo_guests"]
+members = ["monitor", "guest_build", "abi", "ipc", "linux_abi", "guest_kernel", "services/network_and_file_service", "drivers/i350_nic", "resource_manager", "demo_guests"]
 exclude = ["ipc/loom_models"]
 default-members = ["monitor"]
 
@@ -34,7 +34,7 @@ codegen-units = 1
 opt-level = "z"
 inherits = "release"
 
-[profile.shim]
+[profile.guest_kernel]
 lto = true
 codegen-units = 1
 inherits = "release"

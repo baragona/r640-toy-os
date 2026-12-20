@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Loads the built shim on the host and calls its local syscall handler
+# Loads the built guest kernel on the host and calls its local syscall handler
 # directly to test stack-backed copies (uname, times, sigprocmask, ...).
-"""Run with x86-64 Python and the output directory of build_shim.sh."""
+"""Run with x86-64 Python and the output directory of build_guest_kernel.sh."""
 import ctypes as c
 from pathlib import Path
 import platform
@@ -11,7 +11,7 @@ import sys
 
 assert platform.machine() == "x86_64"
 build = Path(sys.argv[1])
-symbols = (build / "shim.map").read_text().splitlines()
+symbols = (build / "guest_kernel.map").read_text().splitlines()
 
 
 def address(name):
@@ -27,7 +27,7 @@ def reserve(base, size):
     assert libc.mmap(base, size, 3, 0x100022, -1, 0) == base
 
 
-image = (build / "shim.bin").read_bytes()
+image = (build / "guest_kernel.bin").read_bytes()
 # A userspace process cannot execute STAC/CLAC. Emulate these two SMAP
 # instructions as no-ops in the test copy of the code page only. The QEMU
 # entry probe runs the pristine image with hardware access checks enabled.
@@ -36,7 +36,7 @@ for instruction in (bytes.fromhex("0f 01 cb"), bytes.fromhex("0f 01 ca")):
     assert instruction in code
     code = code.replace(instruction, b"\x90" * 3)
 image = code + image[4096:]
-base = address("shim_start")
+base = address("guest_kernel_start")
 reserve(base, len(image) + 4096)
 c.memmove(base, image, len(image))
 assert libc.mprotect(base, len(image), 5) == 0
@@ -46,7 +46,7 @@ assert libc.mprotect(clock, 4096, 1) == 0
 
 word = c.c_uint64
 thread = (word * 4)()
-dispatch = c.CFUNCTYPE(c.c_int64, *([word] * 7))(address("dispatch_shim_syscall"))
+dispatch = c.CFUNCTYPE(c.c_int64, *([word] * 7))(address("dispatch_guest_kernel_syscall"))
 context = c.addressof(thread)
 start, end = 0x1e0000, 0x1ff000
 reserve(start, end - start)

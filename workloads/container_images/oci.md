@@ -168,7 +168,7 @@ own traversal rules. The package still includes resolved aliases for the
 loader and lookups outside this request path. The guest uses one identity.
 OCI User, device nodes, volumes and runtime hooks
 are unsupported. Commands must resolve to an x86-64 ELF or a script with
-an absolute interpreter. The shim's syscall coverage, launch argument limits
+an absolute interpreter. The guest kernel's syscall coverage, launch argument limits
 and available memory still determine whether a packaged program runs.
 
 ### Private buffer allocation

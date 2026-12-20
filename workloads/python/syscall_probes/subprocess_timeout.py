@@ -18,7 +18,7 @@ for attempt in range(3):
     subprocess.run([sys.executable, "-c", "pass"], check=True)
     print(f"timeout and restart {attempt + 1} passed", flush=True)
 
-# A worker may be preempted inside the syscall shim when killed. Make sure
+# A worker may be preempted inside the syscall guest kernel when killed. Make sure
 # it has reached user code before terminating it and reusing its VMCS.
 busy = "import os\nos.write(1, b'!')\nwhile True: os.getpid()"
 for attempt in range(3):

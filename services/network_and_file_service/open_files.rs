@@ -41,7 +41,7 @@ pub trait SocketPaths {
 }
 const AT_FDCWD: u32 = (-100i32) as u32;
 const AT_EMPTY_PATH: u64 = 0x1000;
-// The Linux shim reports this identity for both effective user and group.
+// The Linux guest kernel reports this identity for both effective user and group.
 const TEMP_OWNER: u32 = 65534;
 #[derive(Clone, Copy, PartialEq)]
 enum FileNode {

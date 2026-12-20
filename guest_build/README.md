@@ -18,7 +18,7 @@ The default package in [monitor](../monitor/) builds the UEFI monitor. Cargo sel
 |---|---|---|
 | Shared numbers, layout and budgets | `toy-abi` | None |
 | Transport and Linux compatibility | `toy-ipc`, `toy-linux-abi` | `toy-abi` |
-| Runtime components | `toy`, `linux-shim`, `network-and-file-service`, `i350-driver`, `resource-manager`, `demo-guests` | Either shared layer |
+| Runtime components | `toy`, `guest-kernel`, `network-and-file-service`, `i350-driver`, `resource-manager`, `demo-guests` | Either shared layer |
 
 Keep orchestration at the top of each component. Boot code accepts the AP entry point and stack size from its caller. File operations receive a view of socket paths. This lets lower modules work without importing the scheduler or socket dispatcher.
 
@@ -26,8 +26,8 @@ Run `python3 guest_build/test_workspace.py` to check the Cargo dependency direct
 
 ## Rust safety checks
 
-Run `./check.sh` from the repository root. The image build runs Clippy for the shim, each selected guest role and the UEFI monitor with their respective targets. All nine packages inherit the lint policy in [Cargo.toml](../Cargo.toml). Unsafe code requires a local exception with a safety rationale. Clippy rejects undocumented unsafe blocks, missing safety documentation and multiple unsafe operations in one block.
+Run `./check.sh` from the repository root. The image build runs Clippy for the guest kernel, each selected guest role and the UEFI monitor with their respective targets. All nine packages inherit the lint policy in [Cargo.toml](../Cargo.toml). Unsafe code requires a local exception with a safety rationale. Clippy rejects undocumented unsafe blocks, missing safety documentation and multiple unsafe operations in one block.
 
-Arithmetic, indexing, casts, panic paths and function complexity produce review warnings. Deployment constants can make a range empty or a comparison constant in one image and meaningful in another, so these warnings remain visible without failing that image. Release, guest and shim builds check integer overflow. Use checked arithmetic for fallible inputs and explicit wrapping arithmetic for modular counters.
+Arithmetic, indexing, casts, panic paths and function complexity produce review warnings. Deployment constants can make a range empty or a comparison constant in one image and meaningful in another, so these warnings remain visible without failing that image. Release, guest and guest kernel builds check integer overflow. Use checked arithmetic for fallible inputs and explicit wrapping arithmetic for modular counters.
 
 - [host_test.sh](host_test.sh) builds and tests IPC with each host harness’s launch budgets.

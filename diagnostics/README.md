@@ -2,17 +2,17 @@
 
 Tools for inspecting and testing a running or locally built toy image:
 host-side Python readers and smoke tests, plus small static probes run as
-guest workloads or against the built shim. Most require diagnostic build
+guest workloads or against the built guest kernel. Most require diagnostic build
 options; production images reject them.
 
 - [test_network_smoke.py](test_network_smoke.py) — Checks the EPT diagnostic report decoder.
-- [syscall_exits.md](syscall_exits.md): how to rank syscall exits in QEMU and use the shim probes.
+- [syscall_exits.md](syscall_exits.md): how to rank syscall exits in QEMU and use the guest kernel probes.
 - [syscall_exits.py](syscall_exits.py): reads monitor-owned syscall counters from a local QEMU diagnostic boot.
 - [test_syscall_exits.py](test_syscall_exits.py): unit tests for syscall_exits.py.
 - [guest_status.py](guest_status.py): reads the Linux task report from a `LINUX_DIAGNOSTIC=1` image.
 - [network_smoke_test.py](network_smoke_test.py): probes the monitor's UDP and HTTP services from another machine. The optional fault probe belongs to the demo guest. Build the diagnostic image with `LINUX_DIAGNOSTIC=1 APP_FAULT_TEST=1` on an isolated network. The smoke test compares the guest’s requested address with the monitor’s fatal EPT record. The production target rejects both flags.
-- [shim_stack_copy_probe.py](shim_stack_copy_probe.py): calls the built shim's local handler on the host.
-- [vdso_probe.py](vdso_probe.py): checks a built `shim.bin.vdso` against a synthetic clock page.
+- [guest_kernel_stack_copy_probe.py](guest_kernel_stack_copy_probe.py): calls the built guest kernel's local handler on the host.
+- [vdso_probe.py](vdso_probe.py): checks a built `guest_kernel.bin.vdso` against a synthetic clock page.
 - [fork_reuse_probe.S](fork_reuse_probe.S) — reap faulted multithreaded children and reuse a single fork VM.
-- [local_syscall_entry_probe.S](local_syscall_entry_probe.S): static ELF exercising the shim's local syscall entry.
+- [local_syscall_entry_probe.S](local_syscall_entry_probe.S): static ELF exercising the guest kernel's local syscall entry.
 - [process_identity_probe.rs](process_identity_probe.rs): static probe of identity syscalls and register preservation.

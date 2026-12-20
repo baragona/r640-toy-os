@@ -15,16 +15,16 @@ struct LoadedImage {
 
 // Resolve each table once while the image is stopped. Upper tables live in
 // locked private memory, so resolving every entry would take 512 locks per page.
-fn initialize_leaf_tables(ram: &GuestRam, shim: bool) -> Option<()> {
+fn initialize_leaf_tables(ram: &GuestRam, guest_kernel: bool) -> Option<()> {
     let stacks = ram.extra_stacks();
-    let user_start = if shim { LINUX_USER_START } else { ENTRY };
+    let user_start = if guest_kernel { LINUX_USER_START } else { ENTRY };
     for base in (0..ram.limit()).step_by(STACK_TOP) {
         ram.with_backing(guest_leaf_table(base / STACK_TOP), PAGE, |table| {
             for (i, entry) in table.chunks_exact(size_of::<u64>()).enumerate() {
                 let addr = base + i * PAGE;
-                let access = if addr < user_start || shim && stacks.contains(&addr) {
+                let access = if addr < user_start || guest_kernel && stacks.contains(&addr) {
                     GuestPage::Supervisor
-                } else if shim && (addr < guest_memory_layout::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
+                } else if guest_kernel && (addr < guest_memory_layout::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
                     // ELF, stack and heap acquire user access only when backed.
                     GuestPage::Absent
                 } else {
@@ -45,11 +45,11 @@ impl ExtendedPageTable {
         self.prepare_backing(ram, domain_kind, elf)?;
         self.link_guest_memory(ram, domain_kind)?;
         self.install_guest_paging(ram, domain_kind)?;
-        self.install_shim_pages(ram, domain_kind)?;
+        self.install_guest_kernel_pages(ram, domain_kind)?;
         self.install_task_segments(ram, domain_kind)?;
         let image = self.load_image(ram, domain_kind, elf)?;
         self.install_initial_stack(ram, domain_kind)?;
-        if domain_kind.uses_linux_shim() {
+        if domain_kind.uses_guest_kernel() {
             self.prepare_heap(ram, &image)?;
             image.publish_launch_info(ram, elf)?;
         }
@@ -89,7 +89,7 @@ impl ExtendedPageTable {
         for n in 0..ram.limit() / STACK_TOP {
             self.directories[n / 512].link_leaves(n % 512, &self.ram[n]);
         }
-        if let Some(mappings) = ram.shared().filter(|_| domain_kind.uses_linux_shim()) {
+        if let Some(mappings) = ram.shared().filter(|_| domain_kind.uses_guest_kernel()) {
             let window = ram.shared_range();
             if window.start < STACK_TOP || window.len() != mappings.tables.len() * STACK_TOP { return None; }
             for (i, table) in mappings.tables.iter().enumerate() {
@@ -106,13 +106,13 @@ impl ExtendedPageTable {
         // Guest CR3, PDPT and PD. Pre-set accessed/dirty bits so the processor
         // need not write the read-only stage-one tables. EPT sets final rights.
         let banks = ram.limit() / STACK_TOP;
-        let jit = HAS_JIT_RESERVATION && domain_kind.uses_linux_shim();
+        let jit = HAS_JIT_RESERVATION && domain_kind.uses_guest_kernel();
         let shape = [guest_page_tables::FIRST_USER_TABLE, banks,
             if jit { JIT_PT } else { 0 }, if jit { jit_reservation::BASE / STACK_TOP } else { 0 }];
         guest_page_tables::install(BOOT_ROOT, &shape, |addr, word| {
             ram.write(addr, &word.to_le_bytes()).then_some(())
         })?;
-        initialize_leaf_tables(ram, domain_kind.uses_linux_shim())?;
+        initialize_leaf_tables(ram, domain_kind.uses_guest_kernel())?;
         self.map(ram, BOOT_ROOT, low_leaf_end(banks), EptPermissions::Read)?;
         if banks > guest_page_tables::LOW_LEAF_BANKS {
             self.map(ram, guest_page_tables::UPPER_LEAF_BASE, guest_leaf_table(banks), EptPermissions::Read)?;
@@ -120,7 +120,7 @@ impl ExtendedPageTable {
                 self.map(ram, guest_page_tables::UPPER_PAGE_DIRECTORY, guest_page_tables::UPPER_PAGE_DIRECTORY + PAGE, EptPermissions::Read)?;
             }
         }
-        if HAS_JIT_RESERVATION && domain_kind.uses_linux_shim() {
+        if HAS_JIT_RESERVATION && domain_kind.uses_guest_kernel() {
             let high = ram.high()?;
             self.map(ram, JIT_PT, JIT_PT + PAGE, EptPermissions::Read)?;
             for (alias, table) in high.4.iter().enumerate() {
@@ -130,18 +130,18 @@ impl ExtendedPageTable {
         Some(())
     }
 
-    fn install_shim_pages(&mut self, ram: &GuestRam, domain_kind: DomainKind) -> Option<()> {
-        if domain_kind.uses_linux_shim() {
+    fn install_guest_kernel_pages(&mut self, ram: &GuestRam, domain_kind: DomainKind) -> Option<()> {
+        if domain_kind.uses_guest_kernel() {
             self.ram[0].0[CLOCK_PAGE / PAGE].set(HostFrame::clock());
             self.ram[0].0[VDSO / PAGE].set(HostFrame::vdso());
             for addr in [CLOCK_PAGE, VDSO] {
                 ram.word(guest_pte_address(GuestVirtAddr(addr)), GuestPage::Read.encode(GuestPhysAddr(addr)));
             }
-            self.ram[0].0[SHIM_ENTRY / PAGE].set(HostFrame::shim_code());
+            self.ram[0].0[GUEST_KERNEL_ENTRY / PAGE].set(HostFrame::guest_kernel_code());
             for index in 2..5 {
-                self.ram[0].0[SHIM_ENTRY / PAGE + index].set(HostFrame::shim_data(index)?);
+                self.ram[0].0[GUEST_KERNEL_ENTRY / PAGE + index].set(HostFrame::guest_kernel_data(index)?);
             }
-            self.map(ram, SHIM_ENTRY + PAGE, SHIM_STACK_TOP, EptPermissions::Write)?;
+            self.map(ram, GUEST_KERNEL_ENTRY + PAGE, GUEST_KERNEL_STACK_TOP, EptPermissions::Write)?;
             self.map(ram, SIGNAL_ACTIONS, SIGNAL_ACTIONS + PAGE, EptPermissions::Write)?;
             ram.word(SESSION_LEADER, 1);
         }
@@ -151,8 +151,8 @@ impl ExtendedPageTable {
     fn install_task_segments(&mut self, ram: &GuestRam, domain_kind: DomainKind) -> Option<()> {
         for (i, desc) in [
             0,
-            if domain_kind.uses_linux_shim() { 0x00af9b000000ffff } else { 0 },
-            if domain_kind.uses_linux_shim() { 0x00cf93000000ffff } else { 0 },
+            if domain_kind.uses_guest_kernel() { 0x00af9b000000ffff } else { 0 },
+            if domain_kind.uses_guest_kernel() { 0x00cf93000000ffff } else { 0 },
             0x00cff3000000ffff,
             0x00affb000000ffff,
         ]
@@ -167,11 +167,11 @@ impl ExtendedPageTable {
             ram.word(GDT + tss_selector(thread_index), descriptor);
             ram.word(GDT + tss_selector(thread_index) + 8, 0);
             ram.write(base + 102, &(TSS_BYTES as u16).to_le_bytes()).then_some(())?;
-            if domain_kind.uses_linux_shim() {
+            if domain_kind.uses_guest_kernel() {
                 let top = ram.trap_stack_top(thread_index);
                 self.map(ram, top - PAGE, top, EptPermissions::Write)?;
                 // RSP0 follows the reserved first four bytes of a 64-bit TSS.
-                let context = ram.shim_context(thread_index);
+                let context = ram.guest_kernel_context(thread_index);
                 ram.write(base + 4, &(context as u64).to_le_bytes()).then_some(())?;
             }
         }
@@ -194,13 +194,13 @@ impl ExtendedPageTable {
                 interpreter_base = image_end.max(HIGH_BASE).checked_next_multiple_of(PAGE)?;
                 loader
             } else { elf };
-            let pie = domain_kind.uses_linux_shim() && u16_at(elf, 16)? == 3;
+            let pie = domain_kind.uses_guest_kernel() && u16_at(elf, 16)? == 3;
             let bias = if is_interpreter { interpreter_base } else if pie { HIGH_BASE } else { 0 };
             if is_interpreter && !pie { return None; }
             if elf.get(..7)? != b"\x7fELF\x02\x01\x01"
                 || u16_at(elf, 18)? != 62
                 || (!pie && u16_at(elf, 16)? != 2)
-                || (!domain_kind.uses_linux_shim() && u64_at(elf, 24)? != ENTRY as u64)
+                || (!domain_kind.uses_guest_kernel() && u64_at(elf, 24)? != ENTRY as u64)
             {
                 return None;
             }
@@ -215,13 +215,13 @@ impl ExtendedPageTable {
             for i in 0..usize::from(u16_at(elf, 56)?) {
                 let h = elf.get(ph.checked_add(i * 56)?..)?.get(..56)?;
                 if u32_at(h, 0)? == 3 {
-                    if !domain_kind.uses_linux_shim() || interpreter.is_some() || is_interpreter { return None; }
+                    if !domain_kind.uses_guest_kernel() || interpreter.is_some() || is_interpreter { return None; }
                     let pos = usize::try_from(u64_at(h, 8)?).ok()?;
                     let len = usize::try_from(u64_at(h, 32)?).ok()?;
                     let path = elf.get(pos..pos.checked_add(len)?)?.strip_suffix(&[0])?;
                     interpreter = Some(ram.image_files().iter().find(|(name, _)| name.as_bytes() == path)?.1);
                 }
-                if !domain_kind.uses_linux_shim() && !pie && u32_at(h, 0)? == 2 {
+                if !domain_kind.uses_guest_kernel() && !pie && u32_at(h, 0)? == 2 {
                     return None;
                 }
                 if u32_at(h, 0)? != 1 {
@@ -278,9 +278,9 @@ impl ExtendedPageTable {
                     for p in (addr..end).step_by(PAGE) {
                         ram.word(guest_pte_address(GuestVirtAddr(p)), GuestPage::Read.encode(GuestPhysAddr(p)));
                     }
-                } else if addr < (if domain_kind.uses_linux_shim() { LINUX_USER_START } else { ENTRY })
+                } else if addr < (if domain_kind.uses_guest_kernel() { LINUX_USER_START } else { ENTRY })
                     || (end > guest_memory_layout::BASE
-                        && !service_files && !temp_blocks && !(domain_kind.uses_linux_shim() && end <= ram.private_end()
+                        && !service_files && !temp_blocks && !(domain_kind.uses_guest_kernel() && end <= ram.private_end()
                             && (addr >= HIGH_BASE || ram.low_elf() && addr >= launch_packet_limits::INITIAL_STACK_END)))
                 {
                     return None;
@@ -288,7 +288,7 @@ impl ExtendedPageTable {
                 executable_entry |= perms as u64 & EXEC != 0 && (addr..end).contains(&image_entry);
                 image_end = image_end.max(end);
                 let page = addr & !(PAGE - 1);
-                if domain_kind.uses_linux_shim() {
+                if domain_kind.uses_guest_kernel() {
                     if addr % PAGE != file % PAGE {
                         return None;
                     }
@@ -300,7 +300,7 @@ impl ExtendedPageTable {
                     return None;
                 }
                 self.map(ram, page, end, perms)?;
-                if domain_kind.uses_linux_shim() {
+                if domain_kind.uses_guest_kernel() {
                     for addr in (page..end).step_by(PAGE) {
                         let access = if matches!(perms, EptPermissions::Write) { GuestPage::Write } else { GuestPage::Read };
                         ram.word(guest_pte_address(GuestVirtAddr(addr)), access.encode(GuestPhysAddr(addr)));
@@ -341,7 +341,7 @@ impl ExtendedPageTable {
         if domain_kind == DomainKind::Service && LARGE_SERVICE_STACK && self.storage.is_none() { return None; }
         let (mount_path, _) = ram.rpc_endpoints().storage_budget();
         let stack_size = match domain_kind {
-            domain_kind if domain_kind.uses_linux_shim() => LINUX_STACK_BYTES,
+            domain_kind if domain_kind.uses_guest_kernel() => LINUX_STACK_BYTES,
             // The storage segment already maps the stack and its guard gap.
             DomainKind::Service if LARGE_SERVICE_STACK => 0,
             // The mounted inode table and its constructor coexist during service startup.
@@ -357,7 +357,7 @@ impl ExtendedPageTable {
         if stack_size != 0 {
             self.map(ram, top - stack_size, stack_end, EptPermissions::Write)?;
         }
-        if domain_kind.uses_linux_shim() {
+        if domain_kind.uses_guest_kernel() {
             for page in (top - stack_size..stack_end).step_by(PAGE) {
                 ram.word(guest_pte_address(GuestVirtAddr(page)), GuestPage::Write.encode(GuestPhysAddr(page)));
             }

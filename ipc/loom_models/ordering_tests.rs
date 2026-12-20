@@ -343,7 +343,7 @@ fn empty_futex_wake_cannot_miss_registration() {
             fence(SeqCst);
             waiter.0.load(Relaxed) == 0
         });
-        // User store followed by the shim's MFENCE and bucket load.
+        // User store followed by the guest kernel's MFENCE and bucket load.
         pair.0.store(1, Relaxed);
         fence(SeqCst);
         let skipped = pair.1.load(Relaxed) == 0;

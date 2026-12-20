@@ -58,15 +58,15 @@ impl HostFrame {
     pub fn vdso() -> EptLeaf {
         Self(HostPhysAddr(super::VDSO_CODE.0.as_ptr() as u64)).leaf(EptPermissions::Execute)
     }
-    pub fn shim_code() -> EptLeaf {
-        Self(HostPhysAddr(super::SHIM.0.as_ptr() as u64)).leaf(EptPermissions::Execute)
+    pub fn guest_kernel_code() -> EptLeaf {
+        Self(HostPhysAddr(super::GUEST_KERNEL.0.as_ptr() as u64)).leaf(EptPermissions::Execute)
     }
-    pub fn shim_data(index: usize) -> Option<EptLeaf> {
-        let page = super::SHIM.0.chunks_exact(PAGE).nth(index)?;
+    pub fn guest_kernel_data(index: usize) -> Option<EptLeaf> {
+        let page = super::GUEST_KERNEL.0.chunks_exact(PAGE).nth(index)?;
         (index >= 2).then(|| Self(HostPhysAddr(page.as_ptr() as u64)).leaf(EptPermissions::Read))
     }
     pub fn rpc_page(ram: &GuestRam, role: DomainKind, direction: RpcDirection, page_index: usize) -> Option<EptLeaf> {
-        if role.uses_linux_shim() || page_index >= direction.pages() {
+        if role.uses_guest_kernel() || page_index >= direction.pages() {
             return None;
         }
         let perms = if Some(role) == direction.guest_writer() {

@@ -40,7 +40,7 @@ impl ExitProfilePage {
 
     // Subcounts of syscall 202. A queued wait can still time out later.
     pub fn futex_result(&self, flags: u64, timed: bool, result: u64) {
-        let bucket = match (super::shim_local_syscalls::futex_op(flags), result as i64) {
+        let bucket = match (super::guest_kernel_local_syscalls::futex_op(flags), result as i64) {
             (0 | 9, 0) => usize::from(timed),
             (0 | 9, -11) => 2,
             (1 | 10, 0) => 3,
@@ -60,7 +60,7 @@ impl ExitProfilePage {
     }
 
     pub fn helper(&self, leaf: u64) {
-        use super::shim_local_syscalls::{CLOCK_SAMPLE, CopyOp};
+        use super::guest_kernel_local_syscalls::{CLOCK_SAMPLE, CopyOp};
         let index = match CopyOp::decode(leaf) {
             None if leaf == u64::from(CLOCK_SAMPLE) => 0,
             Some(CopyOp::Output) => 1,
@@ -86,7 +86,7 @@ fn independent_vcpus_count_original_numbers_and_helper_exits_separately() {
     assert_eq!(p.cr3.load(Relaxed), 2);
     assert_eq!(core::mem::offset_of!(ExitProfilePage, cr3), 56);
     for nr in [0, 0, 496, 497, u64::MAX] { p.syscall(nr); }
-    p.helper(u64::from(super::shim_local_syscalls::CLOCK_SAMPLE));
+    p.helper(u64::from(super::guest_kernel_local_syscalls::CLOCK_SAMPLE));
     p.helper(u64::MAX);
     assert_eq!(p.vm.load(Relaxed), 4);
     assert_eq!(p.calls[0].load(Relaxed), 2);

@@ -75,7 +75,7 @@ pub(super) struct SignalDelivery {
     pub(super) restorer: u64,
     pub(super) mask: u64,
 }
-// Keep the disposition layout shared with the shim. Snapshot the record
+// Keep the disposition layout shared with the guest_kernel. Snapshot the record
 // under the thread-group lock before checking either instruction pointer.
 pub(super) struct SignalDisposition {
     pub(super) signal: SignalDelivery,
@@ -83,8 +83,8 @@ pub(super) struct SignalDisposition {
 }
 impl SignalDisposition {
     pub(super) fn read(ram: &GuestRam, number: u64) -> Option<Self> {
-        let base = super::super::guest_memory::SIGNAL_ACTIONS + super::super::shim_local_syscalls::action_offset(number, false)?;
-        let mut record = super::super::shim_local_syscalls::SignalAction::default();
+        let base = super::super::guest_memory::SIGNAL_ACTIONS + super::super::guest_kernel_local_syscalls::action_offset(number, false)?;
+        let mut record = super::super::guest_kernel_local_syscalls::SignalAction::default();
         ram.read(base, &mut record).then_some(())?;
         let [handler, flags, restorer, mask] = record.as_chunks::<8>().0 else { return None };
         let signal = SignalDelivery { alternate: false, info: None, number, handler: u64::from_le_bytes(*handler),

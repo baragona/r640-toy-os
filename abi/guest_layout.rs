@@ -615,7 +615,7 @@ impl DomainKind {
         grants.accepts_reply(endpoint_index, vcpu_index, roles)
     }
 
-    pub const fn uses_linux_shim(self) -> bool {
+    pub const fn uses_guest_kernel(self) -> bool {
         self.application_endpoint_index().is_some()
     }
 
@@ -774,7 +774,7 @@ fn native_processes_publish_only_to_their_granted_response_page() {
         (LaunchGrants::AUXILIARY_RESPONSE, RpcDirection::AuxiliaryResponse),
     ] {
         let process = DomainKind::Process(grant);
-        assert!(!process.uses_linux_shim());
+        assert!(!process.uses_guest_kernel());
         assert!(!process.accepts_reply(0, 0, &[process]));
         for direction in RpcDirection::ALL {
             assert_eq!(direction.guest_writer() == Some(process), direction.index() == response.index());
@@ -792,7 +792,7 @@ fn stream_close_authority_is_independent_of_endpoint_number() {
     assert_eq!(client.stream_writer_endpoint(), None);
     for domain_kind in [DomainKind::ResourceManager, DomainKind::NicDriver,
         DomainKind::Service, DomainKind::Process(LaunchGrants::RESPONSE), DomainKind::Process(LaunchGrants::AUXILIARY_RESPONSE)] {
-        assert!(!domain_kind.uses_linux_shim());
+        assert!(!domain_kind.uses_guest_kernel());
         assert_eq!(domain_kind.application_endpoint_index(), None);
         assert!(!domain_kind.accepts_reply(AUXILIARY_ENDPOINT, 0, &[domain_kind]));
         assert_eq!(domain_kind.stream_writer_endpoint(), None);

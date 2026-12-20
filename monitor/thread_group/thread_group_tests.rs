@@ -258,7 +258,7 @@ fn signal_action_preserves_overlapping_input_and_rejects_bad_output() {
     let mut group = ThreadGroup::with_rpc_endpoints(0, 1, &crate::guest_memory::PEER_ENDPOINTS);
     let mut call = |input, output| {
         let mut regs = GuestRegisters::new();
-        regs.gpr[0] = crate::shim_local_syscalls::RT_SIGACTION;
+        regs.gpr[0] = crate::guest_kernel_local_syscalls::RT_SIGACTION;
         regs.gpr[5] = 10;
         regs.gpr[4] = input;
         regs.gpr[3] = output;
@@ -319,7 +319,7 @@ fn peer_wait_consumes_only_its_targeted_shutdown_signal() {
         assert_eq!(&bytes[0..4], &(SIGTERM as u32).to_le_bytes());
         assert_eq!(&bytes[8..12], &(-6i32).to_le_bytes());
         assert_eq!(&bytes[16..20], &1u32.to_le_bytes());
-        assert_eq!(&bytes[20..24], &crate::shim_local_syscalls::USER_ID.to_le_bytes());
+        assert_eq!(&bytes[20..24], &crate::guest_kernel_local_syscalls::USER_ID.to_le_bytes());
     }
 }
 
@@ -490,7 +490,7 @@ fn task_variants_preserve_arguments_and_copy_child_info_before_reaping() {
     // si_pid and si_uid are adjacent 32-bit fields in siginfo_t.
     let sender = read64(&RAM, dst + 16);
     assert_eq!(sender as u32, 42);
-    assert_eq!(sender >> 32, u64::from(crate::shim_local_syscalls::USER_ID));
+    assert_eq!(sender >> 32, u64::from(crate::guest_kernel_local_syscalls::USER_ID));
     assert_eq!(read64(&RAM, dst + 24), 13);
     assert_eq!(group.call(&RAM, &mut regs), Some((-10i64) as u64));
     let base = STACK_TOP as u64 - 8192;
@@ -700,7 +700,7 @@ fn fork_vm_usr1_interrupts_only_the_addressed_live_thread() {
     let mut group = ThreadGroup::with_endpoint(crate::guest_memory_layout::fork_vm_endpoint_index(0), 2);
     group.contexts[1].id = ThreadId(99);
     assert!(RAM.write(RAM.process_ids_address(0), &42u64.to_le_bytes()));
-    let base = crate::guest_memory::SIGNAL_ACTIONS + crate::shim_local_syscalls::action_offset(SIGUSR1, true).unwrap();
+    let base = crate::guest_memory::SIGNAL_ACTIONS + crate::guest_kernel_local_syscalls::action_offset(SIGUSR1, true).unwrap();
     let entry = RAM.start(role).0.to_le_bytes();
     assert!(RAM.write(base, &entry));
     assert!(RAM.write(base + 8, &0x04000000u64.to_le_bytes()));
@@ -794,7 +794,7 @@ fn fork_vm_term_siginfo_preserves_red_zone_and_restores_argument_registers() {
     assert!(RAM.read(regs.gpr[4] as usize, &mut info));
     assert_eq!(&info[..4], &(SIGTERM as u32).to_le_bytes());
     assert_eq!(&info[8..12], &[0; 4]); // SI_USER
-    assert_eq!(&info[20..24], &crate::shim_local_syscalls::USER_ID.to_le_bytes());
+    assert_eq!(&info[20..24], &crate::guest_kernel_local_syscalls::USER_ID.to_le_bytes());
     assert_eq!(&info[16..20], &77u32.to_ne_bytes());
     let mut red_zone = [0; 128];
     assert!(RAM.read(sp - 128, &mut red_zone));
@@ -883,7 +883,7 @@ fn private_futex_hint_survives_a_colliding_wake() {
     let addr = crate::guest_memory::launch_packet_limits::STACK_COPY_START;
     let collision = addr + 256;
     assert_eq!(futex_queue::bucket(addr), futex_queue::bucket(collision));
-    let hint = crate::shim_local_syscalls::FUTEX_HINTS + usize::from(futex_queue::bucket(addr));
+    let hint = crate::guest_kernel_local_syscalls::FUTEX_HINTS + usize::from(futex_queue::bucket(addr));
     let published = || {
         let mut byte = [0];
         assert!(RAM.read(hint, &mut byte));

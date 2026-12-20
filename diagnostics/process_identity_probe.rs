@@ -150,5 +150,5 @@ finish:
     mov $231, %eax
     syscall
     ud2
-message: .ascii "shim identity pass\n"
+message: .ascii "guest_kernel identity pass\n"
 "#,options(att_syntax));

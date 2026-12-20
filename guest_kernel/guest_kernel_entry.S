@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Initial non-root CPL0 entry on the private shim stack. The boot
+/* Initial non-root CPL0 entry on the private guest_kernel stack. The boot
  * record starts one page below RSP. */
 .section .text.entry,"ax"
-.global shim_load_base
-.set shim_load_base, {load_base}
-.global shim_start
-shim_start:
+.global guest_kernel_load_base
+.set guest_kernel_load_base, {load_base}
+.global guest_kernel_start
+guest_kernel_start:
     mov %rdi, %r12 /* private first-thread context supplied at VM creation */
     mov ${first_table}, %edi
     call startup_stack_writable
@@ -39,19 +39,19 @@ shim_start:
     ud2
 
 .org 144
-.global shim_forward
-shim_forward:
+.global guest_kernel_forward
+guest_kernel_forward:
     cpuid
     ud2
 .org 160
-.global shim_lstar
-shim_lstar:
+.global guest_kernel_lstar
+guest_kernel_lstar:
     cmp $202, %rax
     je .Lfutex
     cmp $512, %rax
-    jae shim_forward
-    btq %rax, shim_local_bitmap(%rip)
-    jnc shim_forward
+    jae guest_kernel_forward
+    btq %rax, guest_kernel_local_bitmap(%rip)
+    jnc guest_kernel_forward
 .Lframe:
     /* No use of the user stack or user GS. TR indexes the fixed GDT.
      * TSS bases fit in 16 bits. CR2 is saved across VM exits and is
@@ -76,11 +76,11 @@ shim_lstar:
 .Lfutex:
     /* An aligned word in this pinned range cannot straddle the end. */
     test $3, %dil
-    jne shim_forward
+    jne guest_kernel_forward
     cmp ${stack_start}, %rdi
-    jb shim_forward
+    jb guest_kernel_forward
     cmp ${stack_end}, %rdi
-    jae shim_forward
+    jae guest_kernel_forward
     cmp $128, %rsi /* FUTEX_WAIT_PRIVATE */
     je .Lcompare
     cmp $129, %rsi /* FUTEX_WAKE_PRIVATE */
@@ -98,7 +98,7 @@ shim_lstar:
     cmpb $0, {hints}(%rax)
     mov %cr2, %rcx
     mov $202, %eax
-    jne shim_forward
+    jne guest_kernel_forward
     jmp .Lframe
 .Lsave:
     /* Preserve syscall arguments across the SysV Rust call. We pushed
@@ -115,7 +115,7 @@ shim_lstar:
     lea 12*8(%rsp), %r8
     mov %r10, %r9
     mov %rax, %rcx
-    call dispatch_shim_syscall
+    call dispatch_guest_kernel_syscall
     add $8, %rsp
     pop %r10
     pop %r9
@@ -179,13 +179,13 @@ copy_load:
     /* Only a nonempty mask can complete locally. The monitor owns the
      * waiter set, timeouts and any nonempty bucket (including collisions). */
     test %r9d, %r9d
-    jz shim_forward
+    jz guest_kernel_forward
     cmp $138, %rsi /* FUTEX_WAKE_BITSET_PRIVATE */
     je .Lwake
     cmp $137, %rsi /* FUTEX_WAIT_BITSET_PRIVATE, monotonic */
     je .Lcompare
     cmp $393, %rsi /* FUTEX_WAIT_BITSET_PRIVATE | FUTEX_CLOCK_REALTIME */
-    jne shim_forward
+    jne guest_kernel_forward
 .Lcompare:
     /* Only a mismatch completes locally. On equality the monitor must
      * register and re-read before blocking to avoid missing a wake. */
@@ -193,7 +193,7 @@ copy_load:
     cmp %edx, (%rdi)
     clac
     jne .Lframe
-    jmp shim_forward
+    jmp guest_kernel_forward
 
 .Lfutex_result:
     /* Local WAIT always means EAGAIN. Local WAKE found no waiter. */

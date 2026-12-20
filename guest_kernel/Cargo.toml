@@ -1,5 +1,5 @@
 [package]
-name = "linux-shim"
+name = "guest-kernel"
 version = "0.3.0"
 edition = "2021"
 license = "GPL-2.0-only"
@@ -7,7 +7,7 @@ publish = false
 
 [lib]
 crate-type = ["staticlib"]
-path = "shim_main.rs"
+path = "guest_kernel_main.rs"
 test = false
 bench = false
 doctest = false

@@ -20,7 +20,7 @@ mod syscall_exit_profile;
 use toy_ipc::guest_memory_layout;
 mod vmcs_fields;
 #[allow(dead_code)]
-use toy_linux_abi::shim_local_syscalls;
+use toy_linux_abi::guest_kernel_local_syscalls;
 mod exit_dispatch;
 mod exit_interruption_info;
 mod jit_reservation;

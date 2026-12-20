@@ -1,7 +1,7 @@
 # Ranking syscall exits in QEMU
 
 This guide explains how to count and rank the syscalls that leave a Linux
-guest in a QEMU diagnostic boot, and how to run the related shim probes.
+guest in a QEMU diagnostic boot, and how to run the related guest kernel probes.
 
 Build the Docker `test-image` target with `--build-arg MONITOR_SERIAL=1`
 and `--build-arg SYSCALL_EXITS=1` alongside the workload options. The
@@ -19,7 +19,7 @@ python3 diagnostics/syscall_exits.py --by-vm --seconds 10
 
 The first command ranks all vCPUs since boot. The second samples one VM
 during a workload. Each row shows a count, the exit type and the original
-x86-64 syscall number or shim helper. Numbers above 496 share `other-nr` (497 on v2, 503 on v1).
+x86-64 syscall number or guest kernel helper. Numbers above 496 share `other-nr` (497 on v2, 503 on v1).
 On v2 and v3 boots, rows marked `futex` break down syscall 202. Exclude them from
 exit totals. Queued waits may later expire or be interrupted. A wait
 returning EAGAIN observed a changed word. Wake hits count calls that woke
@@ -29,7 +29,7 @@ The third samples all VMs in one pass per snapshot. Each output row starts
 with the decimal VM index. Reused fork VM IDs accumulate counts across
 executables, so correlate the interval with fork VM start and exit events.
 Only syscalls forwarded to the monitor count as syscall exits.
-Additional shim CPUID exits are separate rows. Timer exits, page faults,
+Additional guest kernel CPUID exits are separate rows. Timer exits, page faults,
 invalid instructions and calls completed without exits are outside this
 profile. Counts measure exits, not successful calls or elapsed CPU time.
 
@@ -46,21 +46,21 @@ The loader advertises a Linux 2.6 vDSO through `AT_SYSINFO_EHDR`. Its
 `clock_gettime`, `gettimeofday` and `time` functions read one aligned
 timestamp from the preceding read-only page. Core zero publishes milliseconds
 on scheduler ticks. A delayed tick can leave a sample stale. If wall time
-is unavailable, `time` falls back to syscall 201. The vDSO and shim use the
+is unavailable, `time` falls back to syscall 201. The vDSO and guest kernel use the
 same clock IDs and millisecond precision for `clock_getres`.
 
-On direct syscalls the shim reads the same page. Only thread CPU time
+On direct syscalls the guest kernel reads the same page. Only thread CPU time
 uses the scheduler's clock helper. Direct calls still exit for syscall
-entry. Copies outside the permanent stack also exit. A future SMAP-enabled shim
+entry. Copies outside the permanent stack also exit. A future SMAP-enabled guest kernel
 will need a supervisor alias or guarded access to this user-readable page.
 
 To check symbol versions and timing conversions independently of the
-monitor, run `python3 diagnostics/vdso_probe.py /tmp/linux/shim.bin.vdso`
+monitor, run `python3 diagnostics/vdso_probe.py /tmp/linux/guest_kernel.bin.vdso`
 on x86-64 glibc with the built artifact. For a workload measurement, compare
-syscalls 228, 96, 201 and 229 and the shim clock row over equivalent intervals.
+syscalls 228, 96, 201 and 229 and the guest kernel clock row over equivalent intervals.
 Applications that issue raw syscalls bypass the vDSO.
 
-## A clock-heavy Python comparison before direct shim clock reads
+## A clock-heavy Python comparison before direct guest kernel clock reads
 
 On nested x86-64 QEMU/KVM, use the same CPython 3.14.9 image and
 arguments on both builds. Collect VM 4 from boot through a zero process
@@ -74,23 +74,23 @@ python3.14 -S -c 'import time; a=time.monotonic_ns(); t=[(time.monotonic_ns(),ti
 | Profile row | Before (4f7e2f4) | With vDSO (9433a8c) |
 | --- | ---: | ---: |
 | clock_gettime (228) | 30,029 | 0 |
-| Shim clock | 30,030 | 1 |
-| Shim copy-out | 30,029 | 0 |
+| GuestKernel clock | 30,030 | 1 |
+| GuestKernel copy-out | 30,029 | 0 |
 | All other profiled exits | 354 | 354 |
 | Total | 90,442 | 355 |
 
 The program requests 30,001 timestamps. Startup and shutdown account for
 the remaining clock traffic. Each eliminated syscall also avoided two
-shim exits. The 99.6% reduction applies to profiled exits in this loop.
+guest kernel exits. The 99.6% reduction applies to profiled exits in this loop.
 It does not measure wall time or include scheduling and fault exits.
 
 ## Startup-inclusive profiles with the vDSO
 
 Each row covers one successful application VM through exit status zero.
-Shim exits are additional to syscall exits. The last column ranks only
+GuestKernel exits are additional to syscall exits. The last column ranks only
 syscall numbers.
 
-| Workload | Syscall exits | Shim exits | Most frequent syscalls |
+| Workload | Syscall exits | GuestKernel exits | Most frequent syscalls |
 | --- | ---: | ---: | --- |
 | Python clock loop | 286 | 69 | rt_sigaction 66, openat 38, mmap 35 |
 | Python SQLite, 1,000 in-memory inserts and sum check | 451 | 69 | stat 76, rt_sigaction 66, openat 62 |
@@ -159,8 +159,8 @@ entry and a guest timer with readiness notification, even for an idle fd.
 ## Process boundary
 
 The target isolation boundary is the container application VM. Its ring-0
-shim will own process page tables and switch CR3 locally. Treat all processes
-inside that VM as sharing the fate of its shim. Keep service and driver VMs
+guest kernel will own process page tables and switch CR3 locally. Treat all processes
+inside that VM as sharing the fate of its guest kernel. Keep service and driver VMs
 separate. The monitor retains EPT, physical grants, revocation and vCPU
 lifecycle. Guest page tables cannot grant access beyond EPT.
 
@@ -180,29 +180,29 @@ two processes see different data at the same virtual address, share only
 intentional mappings and switch without CR3 exits. Recheck grant revocation
 on every core before reusing backing pages.
 
-The monitor and the freestanding shim compile the same local syscall list
-in `linux_abi/shim_local_syscalls.rs`. Each number selects one shim handler.
+The monitor and the freestanding guest kernel compile the same local syscall list
+in `linux_abi/guest_kernel_local_syscalls.rs`. Each number selects one guest kernel handler.
 The monitor rejects conflicting registrations at compile time. Local entry costs no VM exit. Explicit copy hypercalls still exit.
 
-The shim copies clock results, the 390-byte `uname` record, and signal-mask
+The guest kernel copies clock results, the 390-byte `uname` record, and signal-mask
 words directly within the permanently mapped initial stack. The loader
 guarantees the full interval for every Linux role. Other buffers still use
-checked monitor copies through a single assembly stub. The shim, monitor
+checked monitor copies through a single assembly stub. The guest kernel, monitor
 and profiler use the same `CopyOp` values for output and word exchange.
 The monitor checks the full leaf before touching guest memory. A stack-backed
 `uname` avoids service IPC and the copy exit. Local entry stays in the guest.
-Run `diagnostics/shim_stack_copy_probe.py` with the shim build directory to
+Run `diagnostics/guest_kernel_stack_copy_probe.py` with the guest kernel build directory to
 exercise the compiled handler without a monitor. This includes `times(2)`,
 which truncates published monotonic milliseconds to 100 Hz ticks and
 returns zero for the four untracked process and child CPU counters.
 The test also checks `getresuid` and `getresgid` against the scalar calls.
-The shim stores each ID in order. Destinations outside the permanent
+The guest kernel stores each ID in order. Destinations outside the permanent
 stack and low ELF window require a copy hypercall. A fault ends the sequence immediately.
 The userspace test substitutes NOPs for privileged STAC and CLAC in its
 private code copy. Use the QEMU probe below to exercise SMAP and count exits.
 
 The monitor now completes rt_sigaction on the original SYSCALL exit under
-the same thread-group lock used for delivery. It uses the shared shim
+the same thread-group lock used for delivery. It uses the shared guest kernel
 validator and snapshots overlapping input before copying out. No helper
 exit is needed. Profile index 2 stays reserved for historical samples.
 Local disposition changes still require synchronization with signal delivery.
@@ -251,12 +251,12 @@ traffic and do not characterize the parent poll loop.
 
 The outcome deltas sum to 40,089 because the live reads can straddle a
 call. Empty wakes and queued timed waits account for about 96% of calls.
-A shim could skip an empty wake only if it can rule out waiters across
+A guest kernel could skip an empty wake only if it can rule out waiters across
 all participating vCPUs without racing registration. The counters alone
 cannot tell whether the timed waits expired or were woken.
 
 The monitor owns the live wait records. The shared
-[`FutexQueue`](../linux_abi/shim_local_syscalls/futex_queue.rs) applies a decoded request
+[`FutexQueue`](../linux_abi/guest_kernel_local_syscalls/futex_queue.rs) applies a decoded request
 while the monitor holds the thread-group lock across the word comparison
 and registration. A wake can only consume a futex wait. An interrupted
 wait returns EINTR without sampling the clock, even if the thread was
@@ -286,7 +286,7 @@ and interval, allowing for waits outstanding at either boundary.
 ### Checking an exit budget
 
 Add `--max-exits N` to a QMP sample to fail above N profiled exits.
-This sums syscall, shim helper and CR3 exits across the selected VMs.
+This sums syscall, guest kernel helper and CR3 exits across the selected VMs.
 Futex outcomes describe exits already counted under syscall 202.
 Use the same operation count or idle interval for both runs. Verify the
 workload completed independently, since a stalled workload can emit zero
@@ -295,12 +295,12 @@ exits. Timer and other unprofiled exits remain outside this budget.
 ## Local entry
 
 Linux guests use a single syscall entry path. VMX switches STAR, LSTAR
-and FMASK. The shim requires SMEP and SMAP. It finds its supervisor stack
+and FMASK. The guest kernel requires SMEP and SMAP. It finds its supervisor stack
 via TR and the pinned GDT, then builds an IRET frame. For nonlocal calls
 the forwarding stub exits via CPUID with the original syscall arguments.
 The monitor restores user state and reuses its existing dispatcher.
 
-The shim copies output and exchanges signal-mask words directly in the
+The guest kernel copies output and exchanges signal-mask words directly in the
 permanent user stack and low ELF window. CR0.WP enforces read-only mappings.
 The fault fixup checks both the instruction address and the current user
 operand (RSI on input, RDI on output). An input fault returns EFAULT before
@@ -315,7 +315,7 @@ hint sends the wake through the normal syscall path.
 
 The pinned stack path includes private bitset waits on either clock and
 private bitset wakes. A zero bitset goes to the monitor for validation.
-The shim also compares aligned private waits in the pinned stack range.
+The guest kernel also compares aligned private waits in the pinned stack range.
 A mismatch returns `EAGAIN` immediately, even for a timed wait. Equality must
 still go to the monitor because it owns waiter registration and scheduling.
 It registers before repeating the comparison. Heap addresses still require
@@ -364,7 +364,7 @@ For a granted address and port, the two services exchange bytes through
 [local streams](../ipc/guest_memory_layout/local_stream.rs) without building TCP segments.
 The receiver's read-ahead buffer is private to the connection owner.
 The applications still issue forwarded syscalls on both ends. Moving those
-bytes directly between shims requires granting each endpoint its own
+bytes directly between guest kernels requires granting each endpoint its own
 writable pages, binding the grant to the open description across dup and
 fork, and withdrawing access before reusing a byte ring. Each connection has
 dedicated data pages. The services keep handshake flags on separate pages.

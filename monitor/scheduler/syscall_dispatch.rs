@@ -296,7 +296,7 @@ pub(super) fn handle_syscall_exit(
 ) -> Option<()> {
     let current_vm = vm_index(id);
     let role = DOMAIN_KINDS[current_vm];
-    let is_auxiliary_process = role.uses_linux_shim() && role != DomainKind::Process(LaunchGrants::APPLICATION);
+    let is_auxiliary_process = role.uses_guest_kernel() && role != DomainKind::Process(LaunchGrants::APPLICATION);
     let ram = &RAM[current_vm];
     let threads = thread_group(current_vm);
     if PROFILE {
@@ -497,7 +497,7 @@ fn trace_completion(cpu: &vmx::VirtualCpu, id: usize, thread_index: usize, nr: u
     let role = DOMAIN_KINDS[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     let arg = diagnostic_args[0];
-    let is_auxiliary_process = role.uses_linux_shim() && role != DomainKind::Process(LaunchGrants::APPLICATION);
+    let is_auxiliary_process = role.uses_guest_kernel() && role != DomainKind::Process(LaunchGrants::APPLICATION);
     let result = cpu.regs.gpr[0];
     trace_allocation(ram, role, nr, diagnostic_args, result);
     let index = if is_auxiliary_process {

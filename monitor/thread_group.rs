@@ -8,7 +8,7 @@ use super::{
     vmx::{self, GuestRegisters, UserState},
 };
 
-use super::shim_local_syscalls::futex_queue;
+use super::guest_kernel_local_syscalls::futex_queue;
 mod helper_thread_pool;
 mod child_processes;
 pub(super) use child_processes::{FatalSignal, ParentBinding, ProcessId, ProcessTermination};
@@ -72,7 +72,7 @@ pub(super) const SIGTERM: u64 = FatalSignal::Terminated as u64;
 #[derive(Debug, PartialEq)]
 pub(super) enum TermAction { Deferred, Consumed, Terminate }
 const TERM_MASK: u64 = 1 << (SIGTERM - 1);
-use super::shim_local_syscalls::{sender_info, SIGINFO_BYTES, SI_USER, SI_TKILL};
+use super::guest_kernel_local_syscalls::{sender_info, SIGINFO_BYTES, SI_USER, SI_TKILL};
 const SIGCHLD: u64 = 17;
 const SIGUSR1: u64 = 10;
 const USR1_MASK: u64 = 1 << (SIGUSR1 - 1);
@@ -165,8 +165,8 @@ struct SuspendedParent {
     signal_stack: SignalStack,
     regs: GuestRegisters,
     state: UserState,
-    context: [u8; core::mem::size_of::<super::shim_local_syscalls::ThreadContext>()],
-    actions: [u8; core::mem::size_of::<super::shim_local_syscalls::SignalDispositions>()],
+    context: [u8; core::mem::size_of::<super::guest_kernel_local_syscalls::ThreadContext>()],
+    actions: [u8; core::mem::size_of::<super::guest_kernel_local_syscalls::SignalDispositions>()],
     session_leader: u64,
     pid: u32,
 }
@@ -261,7 +261,7 @@ impl ThreadGroup {
         let rpc_endpoint = source.rpc_endpoints().socket_endpoint(parent_table)?;
         let state = vmx::user_state()?;
         source.copy_process_image(dest)?;
-        let context = dest.shim_context(0);
+        let context = dest.guest_kernel_context(0);
         let ids = u64::from(pid) | (u64::from(parent_pid) << 32);
         let mask = read64(source, source.signal_mask_address(self.active));
         for (addr, value) in [(context, u64::from(pid)), (dest.process_ids_address(0), ids),
@@ -315,7 +315,7 @@ impl ThreadGroup {
     }
 
     /// The calling thread lends its address space and vCPU to the child
-    /// until exit or exec. Only the shim's process-owned signal state is saved.
+    /// until exit or exec. Only the guest kernel's process-owned signal state is saved.
     pub fn vfork(&mut self, ram: &GuestRam, regs: &mut GuestRegisters, stack: u64) -> Option<u64> {
         if self.running_subprocess.is_some() || self.active != 0 || self.contexts[1..].iter().any(|t|
             t.id != ThreadId::VACANT && t.wait.is_none() && t.wait_child.is_none() && t.syscall.waiting_endpoint_index().is_none()) {
@@ -327,15 +327,15 @@ impl ThreadGroup {
         let pid = self.next_id.max(65536);
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
         let mut parent = SuspendedParent { guest_ticks: self.contexts[0].guest_ticks, signal_stack: self.contexts[0].signal_stack, regs: regs.clone(), state: vmx::user_state()?,
-            context: [0; size_of::<super::shim_local_syscalls::ThreadContext>()],
-            actions: [0; size_of::<super::shim_local_syscalls::SignalDispositions>()],
+            context: [0; size_of::<super::guest_kernel_local_syscalls::ThreadContext>()],
+            actions: [0; size_of::<super::guest_kernel_local_syscalls::SignalDispositions>()],
             session_leader: read64(ram, super::guest_memory::SESSION_LEADER), pid };
-        ram.read(ram.shim_context(0), &mut parent.context).then_some(())?;
+        ram.read(ram.guest_kernel_context(0), &mut parent.context).then_some(())?;
         ram.read(super::guest_memory::SIGNAL_ACTIONS, &mut parent.actions).then_some(())?;
         let Some(wait_index) = self.children.start_available(ProcessId(pid as i32)) else { return Some(EAGAIN); };
         self.running_subprocess = Some(wait_index);
         let parent_pid = read64(ram, ram.process_ids_address(0)) as u32;
-        for (addr, value) in [(ram.shim_context(0), u64::from(pid)),
+        for (addr, value) in [(ram.guest_kernel_context(0), u64::from(pid)),
             (ram.process_ids_address(0), u64::from(pid) | (u64::from(parent_pid) << 32)),
             (ram.clear_tid_address(0), 0)] {
             ram.write(addr, &value.to_ne_bytes()).then_some(())?;
@@ -377,7 +377,7 @@ impl ThreadGroup {
         let parent = self.parent.take()?;
         let endpoint = self.contexts[0].syscall.endpoint_index();
         self.contexts[0].syscall.select_file_table(endpoint)?;
-        ram.write(ram.shim_context(0), &parent.context).then_some(())?;
+        ram.write(ram.guest_kernel_context(0), &parent.context).then_some(())?;
         ram.write(super::guest_memory::SIGNAL_ACTIONS, &parent.actions).then_some(())?;
         ram.write(super::guest_memory::SESSION_LEADER, &parent.session_leader.to_le_bytes()).then_some(())?;
         self.contexts[0].signal_stack = parent.signal_stack;
@@ -749,7 +749,7 @@ impl ThreadGroup {
     }
     #[cfg(test)]
     fn wait_on_futex(&mut self, addr: usize, bits: u32, deadline: Option<(u64, u64)>) {
-        let request = super::shim_local_syscalls::FutexRequest::Wait { bits, deadline };
+        let request = super::guest_kernel_local_syscalls::FutexRequest::Wait { bits, deadline };
         assert_eq!(self.futexes.apply(self.active, addr, request, &mut self.contexts, |t| &mut t.wait), Some(0));
     }
 
@@ -774,8 +774,8 @@ impl ThreadGroup {
                 0
             }
             // Disposition reads and updates share the group lock. No translation changes.
-            super::shim_local_syscalls::RT_SIGACTION => super::shim_local_syscalls::signal_action(a, b, c, d, |offset| {
-                super::shim_local_syscalls::exchange_action(b as usize, c as usize, offset,
+            super::guest_kernel_local_syscalls::RT_SIGACTION => super::guest_kernel_local_syscalls::signal_action(a, b, c, d, |offset| {
+                super::guest_kernel_local_syscalls::exchange_action(b as usize, c as usize, offset,
                     |src, dst| ram.copy_in(src, dst).is_ok(), |dst, src| ram.copy_out(dst, src),
                     |address, old| ram.read(address, old), |address, new| ram.write(address, new)).is_some()
             }) as u64,
@@ -886,7 +886,7 @@ impl ThreadGroup {
                 state.fs = e;
                 let mut fork_regs = regs.clone();
                 fork_regs.gpr[0] = 0;
-                ram.write(ram.shim_context(i), &u64::from(id).to_le_bytes()).then_some(())?;
+                ram.write(ram.guest_kernel_context(i), &u64::from(id).to_le_bytes()).then_some(())?;
                 ram.write(ram.clear_tid_address(i), &d.to_le_bytes()).then_some(())?;
                 let mut ids = [0; 8];
                 ram.read(ram.process_ids_address(self.active), &mut ids).then_some(())?;
@@ -918,7 +918,7 @@ impl ThreadGroup {
             }
             230 => {
                 let time = || super::forwarded_linux_syscalls::read_time_pair(ram, c as usize);
-                match super::shim_local_syscalls::sleep_deadline(a, b, time, millis)? {
+                match super::guest_kernel_local_syscalls::sleep_deadline(a, b, time, millis)? {
                     Err(errno) => return Some(errno as u64),
                     Ok(None) => return Some(0),
                     Ok(Some(end)) => {
@@ -929,11 +929,11 @@ impl ThreadGroup {
             }
             202 => {
                 let key = futex_queue::bucket(a as usize);
-                let hint = super::shim_local_syscalls::FUTEX_HINTS + usize::from(key);
+                let hint = super::guest_kernel_local_syscalls::FUTEX_HINTS + usize::from(key);
                 // Group lock serializes writers. A stale one only forces an exit.
                 ram.write(hint, &[1]).then_some(())?;
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                let request = super::shim_local_syscalls::futex_request([a, b, c, d, 0, f],
+                let request = super::guest_kernel_local_syscalls::futex_request([a, b, c, d, 0, f],
                     |ptr, len| ram.user_range(ptr, len, false), |ptr, bytes| ram.copy_in(ptr, bytes), millis)?;
                 let result = match request {
                     Err(errno) => errno as u64,

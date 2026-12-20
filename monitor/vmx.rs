@@ -94,9 +94,9 @@ struct MsrEntry { index: u32, reserved: u32, value: u64 }
 const fn entry(index: MsrRead, value: u64) -> MsrEntry {
     MsrEntry { index: index as u32, reserved: 0, value }
 }
-static SHIM_MSRS: [MsrEntry; 3] = [
+static GUEST_KERNEL_MSRS: [MsrEntry; 3] = [
     entry(MsrRead::Star, (8 << 32) | (19 << 48)),
-    entry(MsrRead::Lstar, super::guest_memory::SHIM_ENTRY as u64 + 160),
+    entry(MsrRead::Lstar, super::guest_memory::GUEST_KERNEL_ENTRY as u64 + 160),
     entry(MsrRead::Fmask, u32::MAX as u64),
 ];
 
@@ -295,13 +295,13 @@ mod vmcs {
             &mut self,
             hw: &VmxHardware,
             ept: u64,
-            shim_thread_index: Option<usize>,
+            guest_kernel_thread_index: Option<usize>,
             entry: VmEntry,
             quantum: u32,
         ) -> Option<()> {
-            let thread_index = shim_thread_index.unwrap_or(0);
-            let local = shim_thread_index.is_some();
-            let count = if local { SHIM_MSRS.len() as u64 } else { 0 };
+            let thread_index = guest_kernel_thread_index.unwrap_or(0);
+            let local = guest_kernel_thread_index.is_some();
+            let count = if local { GUEST_KERNEL_MSRS.len() as u64 } else { 0 };
             let supervisor = matches!(entry, VmEntry::Supervisor(_));
             let start = match entry {
                 VmEntry::User(pc_sp) | VmEntry::Supervisor(pc_sp) => pc_sp,
@@ -372,7 +372,7 @@ mod vmcs {
                 (GUEST_PAT, 0x0007_0406_0007_0406), // architectural reset PAT
                 (HOST_PERF_GLOBAL_CTRL, 0), // monitor uses no performance counters
                 (GUEST_EFER, (hw.efer & !1) | u64::from(local)),
-                (ENTRY_MSR_LOAD_ADDR, SHIM_MSRS.as_ptr() as u64),
+                (ENTRY_MSR_LOAD_ADDR, GUEST_KERNEL_MSRS.as_ptr() as u64),
                 (ENTRY_MSR_LOAD_COUNT, count),
                 (EXIT_MSR_LOAD_COUNT, count),
                 (CR0_MASK, u64::MAX),
@@ -478,7 +478,7 @@ mod vmcs {
                 interruptibility: 0,
             }
         }
-        // Never redirect a thread inside the shim or with an event pending.
+        // Never redirect a thread inside the guest kernel or with an event pending.
         pub fn can_deliver_signal() -> Option<bool> {
             const VALID: u64 = 1 << 31;
             Some(read(GUEST_CS_SELECTOR)? & 3 == 3 && read(ENTRY_INTERRUPTION_INFO)? & VALID == 0)
@@ -491,7 +491,7 @@ mod vmcs {
             self.restore()
         }
         pub fn restore(&self) -> Option<()> {
-            // A killed worker can leave its VMCS inside the syscall shim or
+            // A killed worker can leave its VMCS inside the syscall guest kernel or
             // queued to enter it. Neither state belongs to the new user RIP.
             load_segments(false, None)?;
             write(ENTRY_INTERRUPTION_INFO, 0)?;
