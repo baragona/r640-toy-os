@@ -53,3 +53,17 @@ assert libc.mprotect(c.c_void_p(base), 4096, mmap.PROT_READ | mmap.PROT_WRITE) =
 pages[8:16] = struct.pack("Q", 5000000000999)
 assert libc.mprotect(c.c_void_p(base), 4096, mmap.PROT_READ) == 0
 assert now(out) == out[0] == 5000000000
+
+# Linux accepts unaligned output buffers on x86-64. Preserve adjacent bytes.
+raw = (c.c_ubyte * 18)(*([0xa5] * 18))
+assert clock(0, c.byref(raw, 1)) == 0
+assert bytes(raw) == b"\xa5" + struct.pack("QQ", 5000000000, 999000000) + b"\xa5"
+assert resolution(32, out) == -22
+# Without a wall-clock sample, use the host syscall instead of reporting zero.
+assert libc.mprotect(c.c_void_p(base), 4096, mmap.PROT_READ | mmap.PROT_WRITE) == 0
+pages[8:16] = bytes(8)
+assert libc.mprotect(c.c_void_p(base), 4096, mmap.PROT_READ) == 0
+assert clock(0, out) == 0 and out[0] > 0
+assert timeofday(out, None) == 0 and out[0] > 0
+assert now(out) == out[0] > 0
+assert clock(1, out) == 0 and list(out) == [23, 456000000]

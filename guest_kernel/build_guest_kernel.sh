@@ -15,7 +15,8 @@ RUSTFLAGS="-C force-frame-pointers=yes -C relocation-model=static" cargo build -
 "$ld" -flavor gnu -m elf_x86_64 --oformat=binary -Map="$out/guest_kernel.map" --gc-sections -T guest_kernel/guest_kernel_layout.ld -o "$out/guest_kernel.bin" -u guest_kernel_start "$target_dir/x86_64-unknown-none/guest_kernel/libguest_kernel.a" "$lib/libc.a"
 test "$(wc -c < "$out/guest_kernel.bin")" -eq 20480
 guest_kernel_dir="$target_dir/x86_64-unknown-none/guest_kernel"
-rustc guest_kernel/vdso.rs --target x86_64-unknown-none --edition 2021 -L "dependency=$guest_kernel_dir/deps" --extern "toy_linux_abi=$guest_kernel_dir/libtoy_linux_abi.rlib" --crate-type lib --emit=obj -C force-frame-pointers=yes -C panic=abort -C overflow-checks=yes -o "$out/vdso.o"
+rustc guest_kernel/vdso.rs --target x86_64-unknown-none --edition 2021 -L "dependency=$guest_kernel_dir/deps" --extern "toy_linux_abi=$guest_kernel_dir/libtoy_linux_abi.rlib" --crate-type lib --emit=obj -C opt-level=s -C relocation-model=pic -C force-frame-pointers=yes -C panic=abort -C overflow-checks=yes -o "$out/vdso.o"
 "$ld" -flavor gnu -m elf_x86_64 -shared -s --hash-style=sysv --no-undefined -soname linux-vdso.so.1 -T guest_kernel/vdso.ld -o "$out/guest_kernel.bin.vdso" "$out/vdso.o"
+readelf -r "$out/guest_kernel.bin.vdso" | grep -q "There are no relocations"
 test "$(wc -c < "$out/guest_kernel.bin.vdso")" -le 4096
 truncate -s 4096 "$out/guest_kernel.bin.vdso"

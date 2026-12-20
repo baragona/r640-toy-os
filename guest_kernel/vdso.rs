@@ -1,108 +1,94 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![no_std]
 #![deny(unsafe_code, unsafe_op_in_unsafe_fn)]
-// Minimal Linux vDSO (clock_gettime, gettimeofday, time, clock_getres)
-// reading the monitor-published clock page.
-// Linux x86-64 vDSO entry points. The linker places the monitor clock
-// one page before the ELF header. A single aligned load snapshots each
-// timestamp. Unsupported clocks keep the ordinary Linux syscall path.
-// SAFETY: These unique SysV exports run in user mode and only read the
-// clock mapping and write the caller's user buffers.
+
+// SAFETY: The linker exports only these Linux x86-64 user-mode entry points.
+// All output pointers follow the caller's Linux time_t or two-word time ABI.
 #[allow(unsafe_code)]
 mod entry_points {
+    use core::sync::atomic::Ordering;
     use toy_linux_abi::clock_resolution;
 
-    core::arch::global_asm!(r#"
-.text
-.globl __vdso_clock_gettime
-.type __vdso_clock_gettime,@function
-__vdso_clock_gettime:
-    test %rsi,%rsi
-    jz 4f
-    test %edi,%edi
-    jz 1f
-    cmp $1,%edi
-    je 2f
-    cmp $4,%edi
-    je 2f
-    cmp $6,%edi
-    jne 4f
-2:  mov clock_page(%rip),%rax
-    jmp 3f
-1:  mov clock_page+8(%rip),%rax
-    test %rax,%rax
-    jz 4f
-3:  xor %edx,%edx
-    mov $1000,%ecx
-    div %rcx
-    imul $1000000,%rdx,%rdx
-    mov %rax,(%rsi)
-    mov %rdx,8(%rsi)
-    xor %eax,%eax
-    ret
-4:  mov $228,%eax
-    syscall
-    ret
-.size __vdso_clock_gettime,.-__vdso_clock_gettime
+    use toy_linux_abi::guest_kernel_local_syscalls::ClockPage;
 
-.globl __vdso_gettimeofday
-.type __vdso_gettimeofday,@function
-__vdso_gettimeofday:
-    test %rsi,%rsi
-    jnz 1f
-    test %rdi,%rdi
-    jz 1f
-    mov clock_page+8(%rip),%rax
-    test %rax,%rax
-    jz 1f
-    xor %edx,%edx
-    mov $1000,%ecx
-    div %rcx
-    imul $1000,%rdx,%rdx
-    mov %rax,(%rdi)
-    mov %rdx,8(%rdi)
-    xor %eax,%eax
-    ret
-1:  mov $96,%eax
-    syscall
-    ret
-.size __vdso_gettimeofday,.-__vdso_gettimeofday
+    fn clock() -> &'static ClockPage {
+        let page: *const ClockPage;
+        // SAFETY: vdso.ld locates this aligned, read-only page immediately
+        // before the ELF image. Use RIP-relative addressing without a GOT.
+        unsafe {
+            core::arch::asm!("lea {}, [rip + clock_page]", out(reg) page,
+                options(nostack, nomem, preserves_flags));
+            &*page
+        }
+    }
 
-.globl __vdso_time
-.type __vdso_time,@function
-__vdso_time:
-    mov clock_page+8(%rip),%rax
-    test %rax,%rax
-    jz 1f
-    xor %edx,%edx
-    mov $1000,%ecx
-    div %rcx
-    test %rdi,%rdi
-    jz 2f
-    mov %rax,(%rdi)
-2:  ret
-1:  mov $201,%eax
-    syscall
-    ret
-.size __vdso_time,.-__vdso_time
+    fn realtime() -> Option<u64> {
+        let ms = clock().realtime_ms.load(Ordering::Relaxed);
+        (ms != 0).then_some(ms)
+    }
 
-.globl __vdso_clock_getres
-.type __vdso_clock_getres,@function
-__vdso_clock_getres:
-    cmp $32,%edi
-    jae 1f
-    mov ${supported},%eax
-    bt %edi,%eax
-    jnc 1f
-    test %rsi,%rsi
-    jz 2f
-    movq $0,(%rsi)
-    movq ${nanos},8(%rsi)
-2:  xor %eax,%eax
-    ret
-1:  mov $-22,%eax
-    ret
-.size __vdso_clock_getres,.-__vdso_clock_getres
-"#, supported = const clock_resolution::SUPPORTED, nanos = const clock_resolution::NANOS,
-    options(att_syntax));
+    unsafe fn fallback(number: i64, first: usize, second: usize) -> i64 {
+        let result;
+        // SAFETY: Forward the original user arguments with the Linux
+        // SYSCALL register convention. The syscall may modify user memory.
+        unsafe {
+            core::arch::asm!("syscall", inlateout("rax") number => result,
+                in("rdi") first, in("rsi") second, lateout("rcx") _, lateout("r11") _,
+                options(nostack));
+        }
+        result
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn __vdso_clock_gettime(id: u32, out: *mut [u64; 2]) -> i32 {
+        let ms = match id {
+            0 => realtime(),
+            1 | 4 | 6 => Some(clock().monotonic_ms.load(Ordering::Relaxed)),
+            _ => None,
+        };
+        let Some(ms) = ms.filter(|_| !out.is_null()) else {
+            // SAFETY: Pass through clock_gettime's clock ID and timespec.
+            return unsafe { fallback(228, id as usize, out.addr()) } as i32;
+        };
+        // SAFETY: The caller supplies writable timespec storage, possibly unaligned.
+        unsafe { out.write_unaligned([ms / 1000, (ms % 1000) * 1_000_000]) };
+        0
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn __vdso_gettimeofday(out: *mut [u64; 2], zone: usize) -> i32 {
+        let Some(ms) = realtime().filter(|_| zone == 0 && !out.is_null()) else {
+            // SAFETY: Preserve both gettimeofday arguments for the kernel.
+            return unsafe { fallback(96, out.addr(), zone) } as i32;
+        };
+        // SAFETY: The caller supplies writable timeval storage.
+        unsafe { out.write_unaligned([ms / 1000, (ms % 1000) * 1000]) };
+        0
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn __vdso_time(out: *mut u64) -> i64 {
+        let Some(ms) = realtime() else {
+            // SAFETY: time accepts an optional time_t pointer.
+            return unsafe { fallback(201, out.addr(), 0) };
+        };
+        let seconds = ms / 1000;
+        if !out.is_null() {
+            // SAFETY: A non-null pointer designates writable time_t storage.
+            unsafe { out.write_unaligned(seconds) };
+        }
+        seconds as i64
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn __vdso_clock_getres(id: u32, out: *mut [u64; 2]) -> i32 {
+        if id >= u32::BITS || clock_resolution::SUPPORTED & (1u32 << id) == 0 {
+            return -22;
+        }
+        if !out.is_null() {
+            // SAFETY: A non-null pointer designates writable timespec storage.
+            unsafe { out.write_unaligned([0, clock_resolution::NANOS]) };
+        }
+        0
+    }
 }
