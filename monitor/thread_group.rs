@@ -308,7 +308,7 @@ impl ThreadGroup {
             ForkTarget::ForkVm(_) => {
                 let page = source.rpc_endpoints().socket_endpoint(endpoint)?.socket_control();
                 page.fork_vm_program.store(0, core::sync::atomic::Ordering::Relaxed);
-                page.fork_parent_table.store(parent_table as u8, core::sync::atomic::Ordering::Relaxed);
+                page.fork_parent_table.store(u16::try_from(parent_table).ok()?, core::sync::atomic::Ordering::Relaxed);
                 &page.fork_generation
             }
             ForkTarget::Vfork => &rpc_endpoint.socket_control().vfork_generation,

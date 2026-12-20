@@ -1139,7 +1139,7 @@ fn init_vcpu(hw: &vmx::VmxHardware, i: usize, id: usize, pointer: u64, quantum: 
             endpoint
                 .socket_control()
                 .file_table
-                .store(table as u8, Ordering::Release);
+                .store(u16::try_from(table).ok()?, Ordering::Release);
         }
         if role.uses_guest_kernel()
             && !matches!(role, DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants { fork_vm: Some(_), .. }))

@@ -257,7 +257,7 @@ impl SyscallState {
         if table >= super::guest_memory_layout::PROCESS_TABLES { return None; }
         if self.pending.is_some() { return None; }
         self.file_table = table;
-        rpc_endpoint.socket_control().file_table.store(table as u8, core::sync::atomic::Ordering::Release);
+        rpc_endpoint.socket_control().file_table.store(u16::try_from(table).ok()?, core::sync::atomic::Ordering::Release);
         Some(())
     }
     pub(crate) fn publish_file_table(&mut self) -> Option<()> { self.select_file_table(self.file_table) }

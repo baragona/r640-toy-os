@@ -18,9 +18,9 @@ pub const PRIVATE_ETHERNET: bool = matches!(LAUNCH.workload_network, NetworkGran
 pub const PEER_THREAD_CAPACITY: usize = if PRIVATE_ETHERNET {
     thread_budget(LAUNCH.peer_threads)
 } else { 0 };
-pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { 11 } else if MAX_FORK_VMS_PER_BANK > 1 { BASE_THREAD_CAPACITY + MAX_FORK_VMS_PER_BANK } else { BASE_THREAD_CAPACITY + LAUNCH.container as usize };
+pub const PROCESS_TABLES: usize = if CORE_THREADS > 1 { fork_vm_table(MAX_FORK_VMS_PER_BANK) } else if MAX_FORK_VMS_PER_BANK > 1 { BASE_THREAD_CAPACITY + MAX_FORK_VMS_PER_BANK } else { BASE_THREAD_CAPACITY + LAUNCH.container as usize };
 // The endpoint ABI reserves the largest table ID for an unbound endpoint.
-const _: () = assert!(PROCESS_TABLES <= u8::MAX as usize);
+const _: () = assert!(PROCESS_TABLES <= u16::MAX as usize);
 const fn maximum(values: &[usize]) -> usize {
     let mut largest = 0;
     let mut i = 0;
@@ -61,7 +61,7 @@ pub const fn application_thread_endpoint_index(thread_index: usize) -> usize {
     if LAUNCH.container && thread_index >= BASE_THREAD_CAPACITY { thread_index + 1 } else { thread_index }
 }
 const EXEC_ENDPOINTS: usize = if LAUNCH.container { APPLICATION_THREADS + 1 } else if EXEC_THREADS > 2 { BASE_THREAD_CAPACITY + EXEC_THREADS - 1 } else { BASE_THREAD_CAPACITY };
-pub const APPLICATION_CHILDREN: usize = LAUNCH.application_fork_vms;
+pub const APPLICATION_CHILDREN: usize = if CORE_THREADS == 1 { LAUNCH.application_fork_vms } else { 0 };
 pub const PEER_CHILDREN: usize = LAUNCH.peer_fork_vms;
 const UPSTREAM_CHILDREN: usize = LAUNCH.upstream_fork_vms;
 // Replicas get independent process tables sized from the same launch budget.
@@ -232,7 +232,17 @@ fn metadata_stack_grows_with_the_mount_file_budget() {
     }
 }
 const _: () = assert!(!LAUNCH.has_fork_pool() || PRIVATE_ETHERNET && LAUNCH.container && CORE_THREADS == 1);
-pub const FORK_VM_COUNT: usize = if CORE_THREADS > 1 { 8 } else { SERVICE_FORK_VMS + APPLICATION_CHILDREN };
+pub const FORK_VM_COUNT: usize = if CORE_THREADS == 1 {
+    SERVICE_FORK_VMS + APPLICATION_CHILDREN
+} else if LAUNCH.application_fork_vms != 0 {
+    LAUNCH.application_fork_vms
+} else {
+    // Default to one child per execution context. Diagnostic builds also
+    // need a record for each child in their single report page.
+    let available = 4096 - REPORT_FORK_VMS - EXIT_BYTES - CORE_CALL_BYTES - 24;
+    let records = available / (FORK_VM_REPORT_SIZE + FORK_VM_CALL_BYTES + ALLOCATION_FAILURE_BYTES);
+    if DIAGNOSTIC && records < CORE_THREADS { records } else { CORE_THREADS }
+};
 // The monitor schedules global VM indices. A service sees only the local
 // indices in its own bank and can reuse the same layout as another service.
 pub const MAX_FORK_VMS_PER_BANK: usize = if LAUNCH.has_fork_pool() {

@@ -242,6 +242,9 @@ and at least one primary worker (`PRIMARY_FORK=1`). Include the interpreter
 path in the OCI image's executable list.
 
 In the prefork profile, `LINUX_THREAD_POOL` sets the shared helper budget.
+`PRIMARY_FORK` sets the child budget for a threaded exec group. With no
+explicit budget, each core thread gets capacity for one child, subject to
+space in the report page when diagnostics are enabled.
 The core and exec thread counts accept integer budgets instead of presets.
 A worker may lease available helpers up to its process limit. The current
 per-process ceiling is 61 contexts including the leader, subject to the

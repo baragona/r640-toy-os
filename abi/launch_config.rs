@@ -14,7 +14,7 @@ const fn enabled(value: Option<&str>) -> bool {
     matches!(value, Some(text) if matches!(text.as_bytes(), b"1"))
 }
 
-const FORK_VM_CAPACITY: usize = u8::MAX as usize - BASE_THREAD_CAPACITY;
+const FORK_VM_CAPACITY: usize = u16::MAX as usize - BASE_THREAD_CAPACITY;
 const fn child_budget(value: Option<&str>) -> usize {
     optional_count(value, FORK_VM_CAPACITY)
 }
@@ -225,7 +225,10 @@ pub struct LaunchConfig {
 
 impl LaunchConfig {
     pub const fn has_fork_pool(&self) -> bool {
-        self.application_fork_vms + self.peer_fork_vms + self.upstream_fork_vms + self.loopback_fork_vms != 0
+        // A threaded exec group owns its children directly. Independent
+        // image banks share a pool only in the multi-service layout.
+        (self.linux_core_threads == 1 && self.application_fork_vms != 0)
+            || self.peer_fork_vms + self.upstream_fork_vms + self.loopback_fork_vms != 0
     }
 }
 
@@ -327,6 +330,9 @@ fn any_process_budget_can_enable_the_pool() {
     launch.loopback_fork_vms = 0;
     assert!(!launch.has_fork_pool());
     launch.application_fork_vms = 1;
+    launch.linux_core_threads = 3;
+    assert!(!launch.has_fork_pool());
+    launch.linux_core_threads = 1;
     assert!(launch.has_fork_pool());
     launch.application_fork_vms = 0;
     launch.loopback_fork_vms = 1;

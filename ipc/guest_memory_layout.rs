@@ -51,7 +51,7 @@ const _: () = assert!(PACKAGE_HANDLES * PROCESS_TABLES + (EVENT_OBJECTS + 1) * R
 // this even for raw guest stores. Host tests also simulate the monitor.
 mod process_state {
     #[cfg(target_os = "none")]
-    use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
     #[repr(transparent)]
     pub struct PublishedValue<T>(T);
@@ -64,8 +64,8 @@ mod process_state {
         fn deref(&self) -> &T { &self.0 }
     }
     #[cfg(target_os = "none")]
-    impl PublishedValue<AtomicU8> {
-        pub fn load(&self, order: Ordering) -> u8 { self.0.load(order) }
+    impl PublishedValue<AtomicU16> {
+        pub fn load(&self, order: Ordering) -> u16 { self.0.load(order) }
     }
     #[cfg(target_os = "none")]
     impl PublishedValue<AtomicU32> {
@@ -94,7 +94,7 @@ const RPC_RESERVED_BYTES: usize = 4096
     - 8 * (3 + DESCRIPTIONS_PER_PAGE)
     - 4 * (9 + DESCRIPTIONS_PER_PAGE + PACKAGE_HANDLES * TABLES_PER_PAGE)
     - 2 * FILE_REFS
-    - MAX_FRAME - PATH_BYTES - 5;
+    - MAX_FRAME - PATH_BYTES - 7;
 #[repr(C, align(4096))]
 pub struct RpcPage {
     published: AtomicU32,
@@ -112,13 +112,13 @@ pub struct RpcPage {
     pub exited_generation: PublishedValue<AtomicU32>, // primary call page: release this process's file table after fork inheritance
     pub fork_generation: PublishedValue<AtomicU32>, // published before parent or child returns to userspace
     pub vfork_generation: PublishedValue<AtomicU32>, // child borrowing this process address space, including its exec phase
+    pub file_table: PublishedValue<AtomicU16>,
+    pub fork_parent_table: PublishedValue<AtomicU16>,
     pub mapped_files: [AtomicU16; FILE_REFS],
     payload: [AtomicU8; MAX_FRAME],
     pub canary: AtomicU8,
     pub writer_closed: AtomicU8,
     pub waiting_for_reply: AtomicU8,
-    pub file_table: PublishedValue<AtomicU8>,
-    pub fork_parent_table: PublishedValue<AtomicU8>,
     working_directory: [AtomicU8; PATH_BYTES],
     reserved: [AtomicU8; RPC_RESERVED_BYTES],
 }
@@ -147,12 +147,13 @@ impl RpcPage {
             word.store(0, Relaxed);
         }
         for word in &self.mapped_files { word.store(0, Relaxed); }
-        for byte in [&self.canary, &self.writer_closed, &self.waiting_for_reply, &*self.fork_parent_table]
+        for byte in [&self.canary, &self.writer_closed, &self.waiting_for_reply]
             .into_iter().chain(&self.payload).chain(&self.working_directory).chain(&self.reserved)
         {
             byte.store(0, Relaxed);
         }
-        self.file_table.store(u8::MAX, Relaxed);
+        self.fork_parent_table.store(0, Relaxed);
+        self.file_table.store(u16::MAX, Relaxed);
     }
 
     // The service publishes the worker cwd before acknowledging inheritance
@@ -185,10 +186,10 @@ impl RpcPage {
             canary: AtomicU8::new(0),
             writer_closed: AtomicU8::new(0),
             waiting_for_reply: AtomicU8::new(0),
-            file_table: PublishedValue::new(AtomicU8::new(u8::MAX)),
+            file_table: PublishedValue::new(AtomicU16::new(u16::MAX)),
             inherited_pid: AtomicU32::new(0),
             fork_vm_program: PublishedValue::new(AtomicU32::new(0)),
-            fork_parent_table: PublishedValue::new(AtomicU8::new(0)),
+            fork_parent_table: PublishedValue::new(AtomicU16::new(0)),
             service_generation: PublishedValue::new(AtomicU32::new(0)),
             exited_generation: PublishedValue::new(AtomicU32::new(0)),
             fork_generation: PublishedValue::new(AtomicU32::new(0)),
@@ -208,13 +209,17 @@ fn retired_page_discards_messages_and_process_metadata() {
     page.published.store(1, Relaxed);
     page.payload[MAX_FRAME - 1].store(42, Relaxed);
     page.package_handles[0][0].store(5, Relaxed);
-    page.file_table.store(2, Relaxed);
+    page.file_table.store(513, Relaxed);
+    page.fork_parent_table.store(257, Relaxed);
+    assert_eq!(page.file_table.load(Relaxed), 513);
+    assert_eq!(page.fork_parent_table.load(Relaxed), 257);
     page.fork_generation.store(12, Relaxed);
     page.publish_exec_cwd(b"/private");
     for byte in &page.reserved { byte.store(1, Relaxed); }
     page.reset_retired();
     assert_eq!(page.published.load(Relaxed), 0);
-    assert_eq!(page.file_table.load(Relaxed), u8::MAX);
+    assert_eq!(page.file_table.load(Relaxed), u16::MAX);
+    assert_eq!(page.fork_parent_table.load(Relaxed), 0);
     assert_eq!(page.fork_generation.load(Relaxed), 0);
     assert_eq!(page.package_handles[0][0].load(Relaxed), 0);
     assert!(page.payload.iter().chain(&page.working_directory).chain(&page.reserved)
