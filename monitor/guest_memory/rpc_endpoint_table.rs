@@ -148,6 +148,12 @@ impl RpcEndpointTable {
         for page in &self.pages { page.reset_retired(); }
     }
 
+    // A departing peer may still have translations for the old stream.
+    // Only the manager renews a pair, after both withdrawals and scrubbing.
+    pub(crate) fn can_attach_service(&self) -> bool {
+        (0..3).filter_map(|index| self.grant(index)).all(|(pair, _)| pair.1.pair_live())
+    }
+
     pub(crate) fn withdraw_ethernet(&self) -> Option<()> {
         for grant_index in 0..3 {
             if let Some((pair, end)) = self.grant(grant_index) {
@@ -353,13 +359,17 @@ fn stream_pages_are_reusable_only_after_both_services_are_fenced() {
         LINK.0[0].canary.store(73, Relaxed);
         assert!(A.withdraw_ethernet().is_none());
         A.close_ethernet();
+        assert!(!A.can_attach_service());
+        assert!(!B.can_attach_service());
         B.close_ethernet();
         B.withdraw_ethernet().unwrap();
         assert!(B.withdraw_ethernet().is_none());
+        assert!(!B.can_attach_service());
         assert_eq!(LINK.0[0].canary.load(Relaxed), 73);
         assert!(!LINK.1.pair_live());
         A.withdraw_ethernet().unwrap();
         assert!(LINK.1.pair_live());
+        assert!(A.can_attach_service() && B.can_attach_service());
         assert_eq!(LINK.0[0].canary.load(Relaxed), 0);
         assert_eq!(stale.write(b"x"), Err(StreamError::BrokenPipe));
         assert_eq!(current.write(b"x"), Err(StreamError::BrokenPipe));

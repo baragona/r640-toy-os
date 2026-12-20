@@ -229,6 +229,7 @@ impl ResourceManagerState {
         let domain_kind = DOMAIN_KINDS[vm];
         let allowed = if op & !CONTAINER_TOKEN == ATTACH_SERVICE_VM {
             guest_memory_layout::PRIVATE_ETHERNET && domain_kind == DomainKind::Service
+                && RAM[vm].rpc_endpoints().can_attach_service()
                 && core::ptr::eq(RAM[vm].rpc_endpoints(), RAM[owner.0].rpc_endpoints())
         } else {
             domain_kind.uses_guest_kernel() && RAM[vm].same_container_resources(&RAM[owner.0])

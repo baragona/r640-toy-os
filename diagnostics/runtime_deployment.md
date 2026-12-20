@@ -40,3 +40,27 @@ hardware and QEMU launchers, demos, benchmarks, test fixtures and docs.
 - Keep compilation of the trusted base and its hardware interfaces separate
   from deployment. No demo or diagnostic should require a workload-specific
   monitor rebuild.
+
+## Prove the old path is gone
+
+Before declaring the migration complete, build from a clean checkout with
+the workload directory absent from the base build context. Boot with only
+the base artifact on the boot medium. Verify that no application starts
+until a request arrives. Run the HTTP demo and a multi-container deployment
+against that same boot from a client without a compiler or Docker daemon.
+Stop them, restart the base without requests and verify it stays idle.
+
+Review the entire tracked tree, including test-only builds, for these
+current entry points and their replacements.
+
+| Current dependency | Removal criterion |
+| --- | --- |
+| Dockerfile and guest_build/build_guests.sh | No application arguments, generated application sources or per-peer service builds |
+| workloads/embed_workload_files.py and workloads/launch_programs.py | No build-time launch generator or program selection, including default demos |
+| abi/launch_config.rs and monitor/scheduler/domain_layout.rs | No compiled deployment settings or embedded application executables |
+| Boot media and launch scripts | No automatic discovery of files.list, image-init or companion data at boot |
+| Monitor tests, diagnostics and workload guides | Fixtures exercise runtime requests and all examples use the same deployment interface |
+
+A base build may still embed the guest kernel and other trusted components.
+A client may prepare OCI data offline. Neither operation may select which
+applications the running system starts.
