@@ -17,3 +17,11 @@ manager's rights and an owner for its state across requests.
 - [scheduling_policy.rs](resource_manager/scheduling_policy.rs) — Build-time CPU masks, vCPU counts and quanta per VM ID.
 - [oci_import.rs](oci_import.rs) verifies borrowed manifest, configuration and layer bytes against a requested OCI digest. The runtime transport and filesystem index are still pending.
 - [oci_import_tests.rs](oci_import_tests.rs) exercises the verifier with complete and corrupt image inputs.
+
+The import client takes a layout directory and a canonical manifest digest.
+The request supplies the expected digest independently. The transport sends
+one length-prefixed frame containing the manifest, config and each layer in
+manifest order. Every length is a little-endian u64 counting payload bytes
+only. The receiver must bound the frame by the import budget before buffering
+it and keep the verified bytes immutable. The decoder borrows the original
+bytes. Host tests exercise this interface before guest transport is connected.

@@ -19,3 +19,4 @@ launch configuration, files.list), plus the Redis checks.
 - [check_redis_pairs.sh](check_redis_pairs.sh): reference native run of identical service names in isolated networks.
 
 - [file_payload.py](file_payload.py) writes a separate, deduplicated file payload for the monitor reader.
+- [stream_oci.py](stream_oci.py) streams an OCI layout by manifest digest to the resource manager import decoder. It needs neither Docker nor a build directory.

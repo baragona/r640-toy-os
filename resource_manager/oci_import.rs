@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 pub struct VerifiedImage<'a> {
     manifest: &'a [u8],
     config: &'a [u8],
-    layers: &'a [&'a [u8]],
+    layers: &'a [u8],
 }
 
 impl<'a> VerifiedImage<'a> {
@@ -25,13 +25,16 @@ impl<'a> VerifiedImage<'a> {
     pub fn config(&self) -> &'a [u8] {
         self.config
     }
-    pub fn layers(&self) -> &'a [&'a [u8]] {
-        self.layers
+    pub fn layers(&self) -> impl Iterator<Item = &'a [u8]> {
+        // Construction verified every length and the exact frame boundary.
+        let mut rest = self.layers;
+        core::iter::from_fn(move || take_blob(&mut rest))
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ImportError {
+    InvalidFrame,
     ManifestDigest,
     InvalidManifest,
     InvalidConfig,
@@ -105,12 +108,28 @@ struct ImagePlatform<'a> {
     architecture: &'a str,
 }
 
-pub fn verify_image<'a>(
+// Every record, including the outer frame, carries its byte size as a
+// little-endian u64. Advance only after checking the complete extent.
+fn take_blob<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (header, payload) = input.split_first_chunk::<8>()?;
+    let size = usize::try_from(u64::from_le_bytes(*header)).ok()?;
+    let (data, remaining) = payload.split_at_checked(size)?;
+    *input = remaining;
+    Some(data)
+}
+
+/// The expected digest comes from the launch request, independently of
+/// the image stream. The caller bounds the receive buffer by its budget.
+pub fn import_image<'a>(
     digest: &str,
-    manifest: &'a [u8],
-    config: &'a [u8],
-    layers: &'a [&'a [u8]],
+    mut input: &'a [u8],
 ) -> Result<VerifiedImage<'a>, ImportError> {
+    let mut layers = take_blob(&mut input).ok_or(ImportError::InvalidFrame)?;
+    if !input.is_empty() {
+        return Err(ImportError::InvalidFrame);
+    }
+    let manifest = take_blob(&mut layers).ok_or(ImportError::InvalidFrame)?;
+    let config = take_blob(&mut layers).ok_or(ImportError::InvalidFrame)?;
     if !matches_digest(digest, manifest) {
         return Err(ImportError::ManifestDigest);
     }
@@ -137,7 +156,7 @@ pub fn verify_image<'a>(
     })
 }
 
-struct ManifestVisitor<'a>(&'a [&'a [u8]]);
+struct ManifestVisitor<'a>(&'a [u8]);
 impl<'de> Visitor<'de> for ManifestVisitor<'_> {
     type Value = BlobDescriptor<'de>;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -170,7 +189,7 @@ impl<'de> Visitor<'de> for ManifestVisitor<'_> {
     }
 }
 
-struct LayerVisitor<'a>(&'a [&'a [u8]]);
+struct LayerVisitor<'a>(&'a [u8]);
 impl<'de> DeserializeSeed<'de> for LayerVisitor<'_> {
     type Value = ();
     fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
@@ -184,7 +203,9 @@ impl<'de> Visitor<'de> for LayerVisitor<'_> {
         f.write_str("ordered layer descriptors")
     }
     fn visit_seq<S: SeqAccess<'de>>(self, mut descriptors: S) -> Result<(), S::Error> {
-        for layer in self.0 {
+        let mut remaining = self.0;
+        while !remaining.is_empty() {
+            let layer = take_blob(&mut remaining).ok_or_else(|| S::Error::custom("short layer"))?;
             let descriptor = descriptors
                 .next_element::<BlobDescriptor>()?
                 .ok_or_else(|| S::Error::custom("extra layer"))?;

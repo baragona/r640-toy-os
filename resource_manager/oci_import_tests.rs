@@ -25,16 +25,37 @@ fn manifest(config: &[u8], layers: &[&[u8]]) -> String {
 
 const CONFIG: &[u8] = br#"{"os":"linux","architecture":"amd64","config":{"Env":["K=[{"]}}"#;
 
+fn frame(manifest: &[u8], config: &[u8], layers: &[&[u8]]) -> Vec<u8> {
+    let mut packet = Vec::from([0; 8]);
+    for data in [manifest, config].into_iter().chain(layers.iter().copied()) {
+        packet.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        packet.extend_from_slice(data);
+    }
+    let size = packet.len() as u64 - 8;
+    packet[..8].copy_from_slice(&size.to_le_bytes());
+    packet
+}
+
+fn verify_image(
+    id: &str,
+    document: &[u8],
+    config: &[u8],
+    layers: &[&[u8]],
+) -> Result<(), ImportError> {
+    import_image(id, &frame(document, config, layers)).map(|_| ())
+}
+
 #[test]
 fn only_exact_ordered_blobs_are_accepted() {
     let layers: &[&[u8]] = &[b"lower", b"upper"];
     let document = manifest(CONFIG, layers);
     let bytes = document.as_bytes();
     let id = digest(bytes);
-    let verified = verify_image(&id, bytes, CONFIG, layers).unwrap();
+    let packet = frame(bytes, CONFIG, layers);
+    let verified = import_image(&id, &packet).unwrap();
     assert_eq!(verified.manifest(), bytes);
     assert_eq!(verified.config(), CONFIG);
-    assert_eq!(verified.layers(), layers);
+    assert!(verified.layers().eq(layers.iter().copied()));
     assert_eq!(
         verify_image(&digest(CONFIG), bytes, CONFIG, layers).unwrap_err(),
         ImportError::ManifestDigest
@@ -81,4 +102,63 @@ fn reject_bad_descriptors_and_wrong_platform() {
         .unwrap_err(),
         ImportError::UnsupportedPlatform
     );
+}
+
+#[test]
+fn frame_boundaries_cannot_consume_the_next_request() {
+    let layers: &[&[u8]] = &[b"abc"];
+    let document = manifest(CONFIG, layers);
+    let id = digest(document.as_bytes());
+    let mut bytes = frame(document.as_bytes(), CONFIG, layers);
+    for end in 0..bytes.len() {
+        assert!(import_image(&id, &bytes[..end]).is_err());
+    }
+    bytes.push(0);
+    assert_eq!(
+        import_image(&id, &bytes).unwrap_err(),
+        ImportError::InvalidFrame
+    );
+    bytes.pop();
+    for offset in [
+        0,
+        8,
+        16 + document.len(),
+        24 + document.len() + CONFIG.len(),
+    ] {
+        let mut invalid = bytes.clone();
+        invalid[offset..offset + 8].fill(255);
+        assert!(import_image(&id, &invalid).is_err());
+    }
+}
+
+#[test]
+fn client_stream_imports_original_oci_layers() {
+    let output = std::process::Command::new("python3")
+        .current_dir("../workloads/container_images")
+        .args([
+            "-B",
+            "-c",
+            r#"
+from test_package_oci import layout
+from stream_oci import send_image
+from pathlib import Path
+import json, sys, tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    layout(root)
+    digest = json.loads((root / "index.json").read_bytes())["manifests"][0]["digest"]
+    print(digest, flush=True)
+    send_image(root, digest, sys.stdout.buffer)
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let mut parts = output.stdout.splitn(2, |&b| b == b'\n');
+    let id = core::str::from_utf8(parts.next().unwrap()).unwrap();
+    let mut packet = parts.next().unwrap().to_vec();
+    let verified = import_image(id, &packet).unwrap();
+    assert_eq!(verified.layers().count(), 2);
+    *packet.last_mut().unwrap() ^= 1;
+    assert!(import_image(id, &packet).is_err());
 }
