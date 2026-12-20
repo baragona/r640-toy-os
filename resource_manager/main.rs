@@ -12,9 +12,9 @@ include!("../guest_build/guest_entry.rs");
 #[allow(unsafe_code)]
 fn run() -> ! {
     use core::sync::atomic::{AtomicBool, Ordering};
-    use toy_abi::resource_manager_calls::CONTROL_BYTES;
+    use toy_abi::resource_manager_calls::IMPORT_BYTES;
     static TAKEN: AtomicBool = AtomicBool::new(false);
-    static mut SNAPSHOT: [u8; CONTROL_BYTES] = [0; CONTROL_BYTES];
+    static mut SNAPSHOT: [u8; IMPORT_BYTES] = [0; IMPORT_BYTES];
     assert!(!TAKEN.swap(true, Ordering::Relaxed));
     let snapshot = core::ptr::addr_of_mut!(SNAPSHOT);
     // SAFETY: Only the first caller can reach this expression. SNAPSHOT is

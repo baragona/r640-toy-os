@@ -34,16 +34,16 @@ mod runtime_directory {
     use core::sync::atomic::{AtomicBool, Ordering};
     use crate::file_storage::{DirectoryStorage, ImageDirectory, SpecialEntry};
     use toy_abi::{guest_layout::SERVICE_DIRECTORY_BYTES, image_directory::{ImageDirectoryView, ROW_BYTES},
-        resource_manager_calls::CONTROL_BYTES};
+        resource_manager_calls::IMPORT_BYTES};
 
-    const ENTRIES: usize = CONTROL_BYTES / ROW_BYTES;
+    const ENTRIES: usize = IMPORT_BYTES / ROW_BYTES;
 
     #[repr(C)]
     struct DirectoryWorkspace {
         length: usize,
         payload_bytes: u64,
-        directory: [u8; CONTROL_BYTES],
-        paths: [u8; CONTROL_BYTES + 2 * ENTRIES],
+        directory: [u8; IMPORT_BYTES],
+        paths: [u8; IMPORT_BYTES + 2 * ENTRIES],
         special: [MaybeUninit<SpecialEntry>; ENTRIES],
         links: [MaybeUninit<(&'static [u8], &'static [u8])>; ENTRIES],
         files: [MaybeUninit<(&'static str, u64)>; ENTRIES],

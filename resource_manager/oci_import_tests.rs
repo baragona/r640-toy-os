@@ -432,6 +432,46 @@ fn launch_sources_are_exclusive_and_budgets_are_required() {
     }
 }
 
+fn fragment(offset: usize, total: usize, bytes: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::from((offset as u64).to_le_bytes());
+    packet.extend_from_slice(&(total as u64).to_le_bytes());
+    packet.extend_from_slice(bytes);
+    packet
+}
+
+#[test]
+fn interrupted_upload_never_dispatches_partial_or_spliced_requests() {
+    use control_port::{ControlPort, ControlResult, ControlUpload};
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    let port = ControlPort::EMPTY;
+    let writer = toy_ipc::byte_ring::RingWriter {
+        bytes: &port.bytes, published: &port.published, readers: [&port.acknowledged],
+    };
+    let mut storage = [0; 128];
+    let mut upload = ControlUpload::new(&mut storage);
+    let mut seq = 254u8;
+    for (offset, total, data, expected) in [
+        (0, 5, b"abc".as_slice(), ControlResult::Continue),
+        (2, 5, b"x", ControlResult::InvalidRequest),
+        (3, 5, b"yz", ControlResult::InvalidRequest),
+        (0, 5, b"abc", ControlResult::Continue),
+        (3, 4, b"x", ControlResult::InvalidRequest),
+        (0, 129, b"x", ControlResult::InvalidRequest),
+        (0, 5, b"abc", ControlResult::Continue),
+        (0, 3, b"a", ControlResult::Continue),
+        (2, 3, b"x", ControlResult::InvalidRequest),
+        (usize::MAX, 5, b"abc", ControlResult::InvalidRequest),
+    ] {
+        seq = seq.wrapping_add(1);
+        assert!(writer.write_frame(&fragment(offset, total, data), &port.length, || {}));
+        port.wake.store(seq, Release);
+        port.receive(&mut upload, |_| panic!("unexpected dispatch"));
+        assert_eq!(port.completed.load(Acquire), seq);
+        assert_eq!(port.result.load(Acquire), expected as u8);
+    }
+    assert_eq!(storage, [0; 128]);
+}
+
 #[test]
 fn control_ring_validates_deployment_and_recovers_after_bad_input() {
     use control_port::{ControlPort, ControlResult};
@@ -441,35 +481,49 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
     let writer = RingWriter {
         bytes: &port.bytes, published: &port.published, readers: [&port.acknowledged],
     };
-    let send = |seq, packet: &[u8], expected: ControlResult| {
-        assert!(writer.write_frame(packet, &port.length, || {}));
-        port.wake.store(seq, Release);
-        port.receive(&mut [0; toy_abi::resource_manager_calls::CONTROL_BYTES], |request| {
-            let control_port::ControlRequest::Run(bytes) = request else { panic!() };
-            use toy_abi::image_handoff::ImageHandoff;
-            let image = ImageHandoff::parse(bytes).unwrap();
-            assert_eq!(image.executable, b"program");
-            assert_eq!(image.resolve_executable(b"/lib/ld"), Some(b"loader".as_slice()));
-            assert_eq!(image.resolve_executable(b"/lib/missing"), None);
-            assert_eq!(image.resolve_executable(b"lib/ld"), None);
-            assert_eq!(image.path, b"/program");
-            assert_eq!(image.packet, b"\x01\0/program\0");
-            assert_eq!(image.cwd, b"/");
-            assert_eq!(image.limits.memory_pages, 256);
-            assert!(ImageHandoff::parse(&bytes[..bytes.len()-1]).is_none());
-            for word in [0, 4, 5, 6, 7, 8] {
-                let mut damaged = bytes.to_vec();
-                damaged[word*8..word*8+8].fill(255);
-                assert!(ImageHandoff::parse(&damaged).is_none());
+    let mut scratch = std::vec![0; 1024 * 1024];
+    let mut upload = control_port::ControlUpload::new(&mut scratch);
+    let mut send = |packet: &[u8], expected: ControlResult| {
+        let mut offset = 0;
+        loop {
+            let seq = port.completed.load(Acquire).wrapping_add(1);
+            let end = (offset + port.bytes.len() - 16).min(packet.len());
+            let part = fragment(offset, packet.len(), &packet[offset..end]);
+            assert!(writer.write_frame(&part, &port.length, || {}));
+            port.wake.store(seq, Release);
+            port.receive(&mut upload, |request| {
+                let control_port::ControlRequest::Run(bytes) = request else { panic!() };
+                use toy_abi::image_handoff::ImageHandoff;
+                let image = ImageHandoff::parse(bytes).unwrap();
+                assert_eq!(image.executable, b"program");
+                assert_eq!(image.resolve_executable(b"/large").unwrap(), &[b'x'; 200000]);
+                assert_eq!(image.resolve_executable(b"/lib/ld"), Some(b"loader".as_slice()));
+                assert_eq!(image.resolve_executable(b"/lib/missing"), None);
+                assert_eq!(image.resolve_executable(b"lib/ld"), None);
+                assert_eq!(image.path, b"/program");
+                assert_eq!(image.packet, b"\x01\0/program\0");
+                assert_eq!(image.cwd, b"/");
+                assert_eq!(image.limits.memory_pages, 256);
+                assert!(ImageHandoff::parse(&bytes[..bytes.len()-1]).is_none());
+                for word in [0, 4, 5, 6, 7, 8] {
+                    let mut damaged = bytes.to_vec();
+                    damaged[word*8..word*8+8].fill(255);
+                    assert!(ImageHandoff::parse(&damaged).is_none());
+                }
+                ControlResult::Verified
+            });
+            assert_eq!(port.completed.load(Acquire), seq);
+            if end == packet.len() {
+                assert_eq!(port.result.load(Acquire), expected as u8);
+                break;
             }
-            ControlResult::Verified
-        });
-        assert_eq!(port.completed.load(Acquire), seq);
-        assert_eq!(port.result.load(Acquire), expected as u8);
+            assert_eq!(port.result.load(Acquire), ControlResult::Continue as u8);
+            offset = end;
+        }
     };
     let tar = std::process::Command::new("python3")
         .current_dir("../workloads/container_images")
-        .args(["-B", "-c", "import sys; from test_package_oci import layer; sys.stdout.buffer.write(layer({'program': b'program', 'lib/ld': (b'2', '../loader'), 'loader': b'loader'}))"])
+        .args(["-B", "-c", "import sys; from test_package_oci import layer; sys.stdout.buffer.write(layer({'program': b'program', 'lib/ld': (b'2', '../loader'), 'loader': b'loader', 'large': b'x' * 200000}))"])
         .output().unwrap();
     assert!(tar.status.success());
     let layer = tar.stdout.as_slice();
@@ -483,16 +537,17 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
     };
     let config = format!(r#"{{"os":"linux","architecture":"amd64","config":{{"Cmd":["/program"]}},"rootfs":{{"type":"layers","diff_ids":["{}"]}}}}"#, digest(layer));
     let mut packet = deployment(config.as_bytes());
-    send(1, &[], ControlResult::InvalidRequest);
-    send(2, &packet, ControlResult::Verified);
+    send(&[], ControlResult::InvalidRequest);
+    send(&packet, ControlResult::Verified);
     *packet.last_mut().unwrap() ^= 1;
-    send(3, &packet, ControlResult::InvalidImage);
+    send(&packet, ControlResult::InvalidImage);
     *packet.last_mut().unwrap() ^= 1;
-    send(4, &packet, ControlResult::Verified);
-    send(5, &deployment(CONFIG), ControlResult::Unsupported);
-    send(6, &deployment(config.replace("/program", "/absent").as_bytes()), ControlResult::Unsupported);
-    send(7, &deployment(config.replace(&digest(layer), &digest(b"wrong")).as_bytes()), ControlResult::InvalidImage);
-    send(8, &packet, ControlResult::Verified);
+    send(&packet, ControlResult::Verified);
+    send(&deployment(CONFIG), ControlResult::Unsupported);
+    send(&deployment(config.replace("/program", "/absent").as_bytes()), ControlResult::Unsupported);
+    send(&deployment(config.replace(&digest(layer), &digest(b"wrong")).as_bytes()), ControlResult::InvalidImage);
+    send(&packet, ControlResult::Verified);
+    assert!(scratch.iter().all(|&b| b == 0));
 }
 
 #[test]
@@ -531,9 +586,9 @@ fn stop_requires_one_exact_token_and_no_image() {
         let mut frame = Vec::from((json.len() as u64).to_le_bytes());
         frame.extend_from_slice(json.as_bytes());
         if extra { frame.push(0); }
-        assert!(writer.write_frame(&frame, &port.length, || {}));
+        assert!(writer.write_frame(&fragment(0, frame.len(), &frame), &port.length, || {}));
         port.wake.store(seq, Release);
-        port.receive(&mut [0; 256], |request| {
+        port.receive(&mut control_port::ControlUpload::new(&mut [0; 256]), |request| {
             assert_eq!(seq, 5);
             assert_eq!(port.accepted.load(Acquire), seq);
             assert_eq!(port.completed.load(Acquire), seq - 1);

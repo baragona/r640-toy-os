@@ -120,14 +120,14 @@ fn runtime_file_ids_exclude_hidden_extents_and_non_files() {
 /// Owned by a private service namespace until its last mapping is withdrawn.
 /// File IDs follow the same visible regular-file order as the service.
 pub(super) struct RuntimeFiles {
-    bytes: [u8; toy_abi::resource_manager_calls::CONTROL_BYTES],
+    bytes: [u8; toy_abi::resource_manager_calls::IMPORT_BYTES],
     directory_len: usize,
     used: usize,
 }
 
 impl RuntimeFiles {
     pub(super) const EMPTY: Self = Self {
-        bytes: [0; toy_abi::resource_manager_calls::CONTROL_BYTES],
+        bytes: [0; toy_abi::resource_manager_calls::IMPORT_BYTES],
         directory_len: 0,
         used: 0,
     };

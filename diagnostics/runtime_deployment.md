@@ -96,11 +96,15 @@ control over the VM. Never expose the file or use a log from another boot.
 Once the manager announces its control ring, run
 `python3 diagnostics/qemu_control.py ram serial.log request.json layout`
 on that host with a [launch request](container_clone.md) and an OCI
-layout. The current receive window is 128 KiB including the request. The
-client sends a little-endian u64 JSON byte count, the JSON and the original
-OCI frame. The host publishes the ring position before changing the wake
-byte. The manager snapshots the frame, acknowledges it and publishes a
-separate completion byte after storing the result.
+layout. A message contains the little-endian u64 JSON length, JSON and
+the original OCI frame. The client streams it through a one-page ring.
+Each fragment carries a little-endian u64 byte offset and total message
+size, then up to 4,060 bytes. Offset zero replaces an unfinished upload.
+The manager accepts only contiguous bytes with an unchanged total.
+It replies with code 8 after each intermediate fragment and dispatches
+only the complete message. The client holds the RAM file lock throughout.
+The manager currently reserves 128 KiB for the assembled message and
+unpacking scratch together. Oversized messages fail on the first fragment.
 
 A verified reply only confirms receipt, request decoding and verification
 of the manifest, configuration and compressed layer digests, plus
@@ -154,7 +158,7 @@ mkdir layout
 tar -xf http.tar -C layout
 ```
 
-Boot only `base/toy.efi` as described above. Wait for `toy control-v2` and
+Boot only `base/toy.efi` as described above. Wait for `toy control-v3` and
 check that there are no `toy created` records. Put the selected amd64
 manifest digest from the layout in `request.json` in place of the placeholder.
 
@@ -194,7 +198,7 @@ limit is not enforced. Concurrent launches and cloning remain open.
 
 ## Stop and reuse
 
-The v2 ring header is 20 bytes. Byte 3 records the accepted wake generation
+The v3 ring header is 20 bytes. Byte 3 records the accepted wake generation
 so a long-running stop can park until a vCPU retires. The manager publishes
 the returned u32 token at offset 16 before completing the request. A token
 identifies one launch on the current boot. Keep the RAM file and serial log
@@ -242,6 +246,5 @@ Both diagnostic images contained the same static executable (SHA-256
 It opened `/message`, a relative symlink to `files/body`, on each request.
 Only the image file supplied the expected six bytes. The monitor tests
 separately check private mmap, reads after staging is cleared and reuse
-of the same file ID. Both the control frame and the retained directory
-plus payload currently have a 128 KiB capacity. Larger images need streaming
-into budgeted storage.
+of the same file ID. The retained directory plus payload still has a 128 KiB capacity.
+Larger images need budgeted storage in the guest and monitor.

@@ -25,6 +25,11 @@ def blob(directory, digest):
 
 
 def send_image(layout, digest, output):
+    for part in image_chunks(layout, digest):
+        output.write(part)
+
+
+def image_chunks(layout, digest):
     directory = os.open(Path(layout) / "blobs/sha256", os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         with blob(directory, digest) as source:
@@ -37,19 +42,19 @@ def send_image(layout, digest, output):
         if any(type(size) is not int or size < 0 for size in sizes):
             raise ValueError("invalid blob size")
         length = 8 + len(manifest) + sum(8 + n for n in sizes)
-        output.write(struct.pack("<QQ", length, len(manifest)))
-        output.write(manifest)
+        yield struct.pack("<QQ", length, len(manifest))
+        yield manifest
         for entry in descriptors:
             with blob(directory, entry["digest"]) as source:
                 remaining = entry["size"]
                 if os.fstat(source.fileno()).st_size != remaining:
                     raise ValueError("blob size mismatch")
-                output.write(struct.pack("<Q", remaining))
+                yield struct.pack("<Q", remaining)
                 while remaining:
                     block = source.read(min(remaining, 1024 * 1024))
                     if not block:
                         raise ValueError("truncated OCI blob")
-                    output.write(block)
+                    yield block
                     remaining -= len(block)
     finally:
         os.close(directory)

@@ -29,7 +29,7 @@ def restart(args):
         raise RuntimeError("start with a fresh boot")
     address, capacity = control_ring(log)
     sources = [(args.request, args.layout, args.body), *args.also]
-    images = [(packet(Path(request_path), Path(layout), capacity), body.encode())
+    images = [(Path(request_path), Path(layout), body.encode())
               for request_path, layout, body in sources]
 
     def expect(frame, status):
@@ -41,8 +41,8 @@ def restart(args):
     previous = None
     seen = set()
     for attempt in range(args.count):
-        image, expected = images[attempt % len(images)]
-        token = expect(image, 5)
+        request_path, layout, expected = images[attempt % len(images)]
+        token = expect(packet(request_path, layout), 5)
         if token in seen:
             raise RuntimeError("container token was reused")
         seen.add(token)

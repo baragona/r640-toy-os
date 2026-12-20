@@ -162,6 +162,7 @@ fn launch_grants_are_independent_of_namespace_bits() {
 // Byte 3 acknowledges dispatch so an in-flight stop can sleep on retirement
 // events. The host reads the returned container token only at completion.
 pub const REGISTER_CONTROL: u32 = 0x4000_9200;
-pub const CONTROL_BYTES: usize = 128 * 1024;
+pub const CONTROL_BYTES: usize = 4096 - CONTROL_HEADER;
+pub const IMPORT_BYTES: usize = 128 * 1024;
 pub const CONTROL_HEADER: usize = 20;
 pub const STAGE_IMAGE: u32 = 0x4000_9300;

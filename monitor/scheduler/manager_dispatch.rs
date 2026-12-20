@@ -18,11 +18,11 @@ use super::{
     thread_group, vcpu_lifecycle, vmx,
 };
 
-use toy_abi::resource_manager_calls::{CONTROL_BYTES, REGISTER_CONTROL, STAGE_IMAGE};
+use toy_abi::resource_manager_calls::{IMPORT_BYTES, REGISTER_CONTROL, STAGE_IMAGE};
 
 pub(super) struct ResourceManagerState {
     // One serialized control request. No running domain borrows this scratch.
-    staged: [u8; CONTROL_BYTES],
+    staged: [u8; IMPORT_BYTES],
     staged_len: usize,
     pub(super) storage: guest_memory::ServiceStoragePool<VM_COUNT>,
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments<VCPUS>,
@@ -37,7 +37,7 @@ pub(super) struct ResourceManagerState {
     authority: RightTable<{ MANAGER_HANDLES }>,
 }
 pub(super) static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(ResourceManagerState {
-    staged: [0; CONTROL_BYTES],
+    staged: [0; IMPORT_BYTES],
     staged_len: 0,
     storage: guest_memory::ServiceStoragePool::new(),
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments::new(),
@@ -61,7 +61,7 @@ fn register_control(addr: usize) -> Option<()> {
     CONTROL.compare_exchange(0, addr, Ordering::Release, Ordering::Relaxed).ok()?;
     // Serial output is visible only to the host. No physical address is
     // returned to the guest or published in the container's memory.
-    serial_progress_log::record(b"control-v2", bytes.as_ptr() as usize, CONTROL_BYTES as u32);
+    serial_progress_log::record(b"control-v3", bytes.as_ptr() as usize, CONTROL_BYTES as u32);
     Some(())
 }
 

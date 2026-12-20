@@ -131,9 +131,10 @@ pub fn run(buffer: &mut [u8]) -> ! {
     assert_eq!(boot.eax, 0);
     let mut manager = (boot.ebx != 0).then(ResourceManager::launch);
     let mut running = None;
+    let mut upload = ::resource_manager::control_port::ControlUpload::new(buffer);
     loop {
         issue(calls::WAIT + calls::WAIT_HANDLE, 0);
-        CONTROL.receive(buffer, |request| {
+        CONTROL.receive(&mut upload, |request| {
             let bytes = match request {
                 ControlRequest::Stop(id) => {
                     if running != Some(id) || !stop_runtime(id) {

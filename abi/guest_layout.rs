@@ -180,7 +180,7 @@ pub const SERVICE_STACK_BYTES: usize = if !LARGE_SERVICE_STACK { 0 }
 // guarded stack at 4 MiB and uses two index words per 4 KiB data block.
 // A private directory workspace precedes the optional high stack. Neither
 // region belongs to the tmpfs grant shared with application VMs.
-pub const SERVICE_DIRECTORY_BYTES: usize = 4 * crate::resource_manager_calls::CONTROL_BYTES;
+pub const SERVICE_DIRECTORY_BYTES: usize = 4 * crate::resource_manager_calls::IMPORT_BYTES;
 pub const SERVICE_PRIVATE_BYTES: usize = SERVICE_DIRECTORY_BYTES + SERVICE_STACK_BYTES;
 pub const SERVICE_STORAGE_BASE: usize = 4 << 20;
 pub const TMPFS_BYTES_PER_MIB: usize = 256 * (4096 + 2 * size_of::<usize>());

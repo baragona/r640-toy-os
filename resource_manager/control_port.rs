@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Single-producer deployment port. Process a private snapshot of each frame.
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::{Acquire, Release, Relaxed}};
-use toy_abi::resource_manager_calls::{ContainerId, CONTROL_BYTES, CONTROL_HEADER};
+use toy_abi::resource_manager_calls::{ContainerId, CONTROL_BYTES, CONTROL_HEADER, IMPORT_BYTES};
 use toy_ipc::byte_ring::RingReader;
 use super::{image_index::ImageRecord, LayerError};
 use super::launch_request::{LaunchSource, decode_launch};
@@ -31,6 +31,7 @@ pub enum ControlResult {
     Started,
     Stopped,
     UnknownContainer,
+    Continue,
 }
 
 #[derive(Debug)]
@@ -45,6 +46,58 @@ struct StopRequest {
     stop: u32,
 }
 
+/// A producer can abandon a transfer. Only offset zero starts a new one.
+/// All partially received bytes are private to the manager.
+pub struct ControlUpload<'a> {
+    storage: &'a mut [u8],
+    received: usize,
+    total: usize,
+}
+
+impl<'a> ControlUpload<'a> {
+    pub fn new(storage: &'a mut [u8]) -> Self {
+        Self { storage, received: 0, total: 0 }
+    }
+
+    fn reset(&mut self) {
+        self.storage[..self.received].fill(0);
+        self.received = 0;
+        self.total = 0;
+    }
+
+    fn append(&mut self, frame: &[u8]) -> Option<()> {
+        let (header, bytes) = frame.split_first_chunk::<16>()?;
+        let offset = usize::try_from(u64::from_le_bytes(header[..8].try_into().ok()?)).ok()?;
+        let total = usize::try_from(u64::from_le_bytes(header[8..].try_into().ok()?)).ok()?;
+        if offset == 0 {
+            self.reset();
+            self.total = total;
+        }
+        let end = offset.checked_add(bytes.len())?;
+        if bytes.is_empty() || offset != self.received || total != self.total
+            || end > total || total > self.storage.len() {
+            return None;
+        }
+        self.storage.get_mut(offset..end)?.copy_from_slice(bytes);
+        self.received = end;
+        Some(())
+    }
+
+    fn accept(&mut self, frame: &[u8], dispatch: impl FnOnce(ControlRequest<'_>) -> ControlResult) -> ControlResult {
+        if self.append(frame).is_none() {
+            self.reset();
+            return ControlResult::InvalidRequest;
+        }
+        if self.received < self.total { return ControlResult::Continue; }
+        let (message, scratch) = self.storage.split_at_mut(self.total);
+        let result = verify_request(message, scratch, dispatch);
+        self.storage.fill(0);
+        self.received = 0;
+        self.total = 0;
+        result
+    }
+}
+
 impl ControlPort {
     pub const EMPTY: Self = Self {
         wake: AtomicU8::new(0), completed: AtomicU8::new(0), result: AtomicU8::new(0),
@@ -52,7 +105,7 @@ impl ControlPort {
         length: AtomicU32::new(0), bytes: [const { AtomicU8::new(0) }; CONTROL_BYTES],
     };
 
-    pub fn receive(&self, buffer: &mut [u8], dispatch: impl FnOnce(ControlRequest<'_>) -> ControlResult) {
+    pub fn receive(&self, upload: &mut ControlUpload<'_>, dispatch: impl FnOnce(ControlRequest<'_>) -> ControlResult) {
         let wake = self.wake.load(Acquire);
         if wake == self.completed.load(Relaxed) { return; }
         self.accepted.store(wake, Release);
@@ -60,13 +113,10 @@ impl ControlPort {
         let reader = RingReader {
             bytes: &self.bytes, published: &self.published, acknowledged: &self.acknowledged,
         };
-        let result = match reader.read_frame(buffer, &self.length, |_| true) {
-            Ok(Some(len)) => {
-                let (frame, scratch) = buffer.split_at_mut(len);
-                verify_request(frame, scratch, dispatch)
-            }
-            _ => ControlResult::InvalidRequest,
-        };
+        let mut frame = [0; CONTROL_BYTES];
+        let len = reader.read_frame(&mut frame, &self.length, |_| true)
+            .ok().flatten().unwrap_or(0);
+        let result = upload.accept(&frame[..len], dispatch);
         self.result.store(result as u8, Relaxed);
         self.completed.store(wake, Release);
     }
@@ -92,7 +142,7 @@ fn verify_request(frame: &[u8], scratch: &mut [u8], dispatch: impl FnOnce(Contro
             match super::import_image(digest, image) {
                 Ok(verified) => {
                     // One tar header occupies at least one 512-byte block.
-                    let mut records = [ImageRecord::default(); CONTROL_BYTES / 512];
+                    let mut records = [ImageRecord::default(); IMPORT_BYTES / 512];
                     let limits = toy_abi::image_handoff::ImageLimits {
                         memory_pages: request.budget.memory_pages.get(),
                         writable_pages: request.budget.writable_pages,
