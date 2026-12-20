@@ -452,9 +452,19 @@ const fn extra_stream_capacity(base: usize, grants: usize) -> usize {
     let pairs = if grants == 0 { 1 } else { grants };
     (pages / 2 / pairs).saturating_sub(FIXED_ENDPOINT_PAGES)
 }
-pub const EXTRA_STREAM_CONNECTIONS: usize = LAUNCH.extra_stream_connections.resolve(
-    2, extra_stream_capacity(STREAM_BASE, REGION_PAGES),
-);
+// Each private connection needs one descriptor and a page in each direction.
+// Without peer grants the service only needs its local TCP plumbing.
+const fn default_extra_streams(descriptors: usize, grants: usize, capacity: usize) -> usize {
+    if grants == 0 { return 2; }
+    let extra = descriptors.saturating_sub(1);
+    if extra < capacity { extra } else { capacity }
+}
+pub const EXTRA_STREAM_CONNECTIONS: usize = {
+    let capacity = extra_stream_capacity(STREAM_BASE, REGION_PAGES);
+    LAUNCH.extra_stream_connections.resolve(
+        default_extra_streams(EVENT_DESCRIPTORS, REGION_PAGES, capacity), capacity,
+    )
+};
 const _: () = assert!(EXTRA_STREAM_CONNECTIONS >= 2);
 pub const STREAM_ENDPOINT_PAGES: usize = FIXED_ENDPOINT_PAGES + EXTRA_STREAM_CONNECTIONS;
 pub const STREAM_PAGES: usize = REGION_PAGES * 2 * STREAM_ENDPOINT_PAGES;
@@ -468,6 +478,9 @@ fn stream_capacity_counts_both_directions_and_all_grants() {
         assert_eq!(extra_stream_capacity(base + 4096, grants), 23);
     }
     assert_eq!(extra_stream_capacity(STREAM_LIMIT, 1), 0);
+    assert_eq!(default_extra_streams(96, 3, 24), 24);
+    assert_eq!(default_extra_streams(96, 1, 200), 95);
+    assert_eq!(default_extra_streams(16, 1, 200), 15);
 }
 
 pub const REGION_BASE: usize = BASE + RpcDirection::SocketCall.index() * 4096;

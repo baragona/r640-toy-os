@@ -19,9 +19,9 @@ bytes, the publication position and the acknowledgment for incoming bytes.
 Each service has a separate control page for its connection flags.
 A generation bit coordinates reuse within the service grant. It cannot authorize a new grant.
 
-`EXTRA_STREAM_CONNECTIONS` defaults to two extra connections per
-service pair. The remaining shared pages after RPC allocation set the upper
-bound across all grants. Both endpoints must use the same layout.
+Each service pair defaults to one connection per event descriptor, bounded
+by the shared pages left after RPC allocation divided across all grants.
+`EXTRA_STREAM_CONNECTIONS` explicitly budgets connections beyond the first. Both endpoints must use the same layout.
 Writes can return partial progress. A private client with two upstreams
 can use every byte ring on both grants concurrently.
 
