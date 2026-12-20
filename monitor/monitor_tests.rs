@@ -1439,6 +1439,46 @@ fn both_images_enter_their_own_executable_or_interpreter() {
 }
 
 #[test]
+fn runtime_interpreter_is_loaded_from_borrowed_bytes_on_an_empty_boot() {
+    // A position-independent ELF with one RX segment and optional PT_INTERP.
+    fn pie(program: bool) -> [u8; 256] {
+        let mut elf = [0; 256];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16] = 3;
+        elf[18] = 62;
+        elf[24] = 224;
+        elf[32] = 64;
+        elf[54] = 56;
+        elf[56] = if program { 2 } else { 1 };
+        elf[64] = 1;
+        elf[68] = 5;
+        elf[96..104].copy_from_slice(&256u64.to_le_bytes());
+        elf[104..112].copy_from_slice(&256u64.to_le_bytes());
+        if program {
+            elf[120] = 3;
+            elf[128] = 192;
+            elf[152] = 4;
+            elf[192..196].copy_from_slice(b"/ld\0");
+        }
+        elf
+    }
+    static HIGH: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
+    static RAM: GuestRam = GuestRam::with_test_image(&HIGH, &[]);
+    let kind = guest_memory_layout::DomainKind::Process(LaunchGrants::APPLICATION);
+    let mut ept = ExtendedPageTable::new();
+    let mut loader = pie(false);
+    loader[224] = 0xcc;
+    ept.init_with_loader(&RAM, kind, &pie(true), |path| {
+        (path == b"/ld").then_some(loader.as_slice())
+    }).unwrap();
+    loader.fill(0);
+    let mut instruction = [0];
+    assert!(RAM.read(guest_memory_layout::SERVICE_STORAGE_BASE + PAGE + 224, &mut instruction));
+    assert_eq!(instruction, [0xcc]);
+    ept.check_isolation(&RAM, kind);
+}
+
+#[test]
 fn dynamic_program_requires_its_interpreter_in_the_selected_image() {
     let program = crate::TEST_PROGRAM;
     let ph = usize::try_from(u64::from_le_bytes(program[32..40].try_into().unwrap())).unwrap();
@@ -1452,6 +1492,12 @@ fn dynamic_program_requires_its_interpreter_in_the_selected_image() {
         GuestRam::with_test_image(&EMPTY_BANK, &[])
     };
     assert!(ExtendedPageTable::new().init(&EMPTY, role, program).is_none());
+    let mut ept = ExtendedPageTable::new();
+    // Runtime launches must never fall back to files from the boot volume.
+    assert!(ept.init_with_loader(&CHILD_RAM, role, program, |_| None).is_none());
+    let mut staged = ExtendedPageTable::new();
+    staged.init_with_loader(&EMPTY, role, program, |path| CHILD_RAM.image_executable(path)).unwrap();
+    staged.check_isolation(&EMPTY, role);
     let mut ept = ExtendedPageTable::new();
     ept.init(&CHILD_RAM, role, program).unwrap();
     ept.check_isolation(&CHILD_RAM, role);

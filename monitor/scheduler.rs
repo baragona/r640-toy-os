@@ -1053,16 +1053,25 @@ fn initialize_image(i: usize, argument: u64, reload: bool) -> Option<(usize, u64
 }
 
 fn initialize_elf(i: usize, argument: u64, reload: bool, image: &[u8]) -> Option<(usize, u64)> {
-    let role = DOMAIN_KINDS[i];
-    let initialize = |ept: &mut ExtendedPageTable| {
-        let size = if reload {
-            ept.reload_process(&RAM[i], role, image)?
+    initialize_address_space(i, argument, |ept, ram, role| {
+        if reload {
+            ept.reload_process(ram, role, image)
         } else {
-            ept.init(&RAM[i], role, image)?
-        };
+            ept.init(ram, role, image)
+        }
+    })
+}
+
+fn initialize_address_space(
+    i: usize,
+    argument: u64,
+    load: impl FnOnce(&mut ExtendedPageTable, &guest_memory::GuestRam, DomainKind) -> Option<usize>,
+) -> Option<(usize, u64)> {
+    let role = DOMAIN_KINDS[i];
+    let (size, pointer) = EPTS[i].wait(|ept| {
+        let size = load(ept, &RAM[i], role)?;
         Some((size, ept.pointer()))
-    };
-    let (size, pointer) = EPTS[i].wait(initialize)?;
+    })?;
     check_tables(i);
     if role.uses_guest_kernel() {
         RAM[i]

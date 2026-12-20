@@ -9,7 +9,7 @@ struct LoadedImage {
     image_end: usize,
     header_segment: Option<(usize, usize)>,
     program_bias: usize,
-    interpreter: Option<&'static [u8]>,
+    interpreter_entry: Option<u64>,
     interpreter_base: usize,
 }
 
@@ -42,12 +42,19 @@ fn initialize_leaf_tables(ram: &GuestRam, guest_kernel: bool) -> Option<()> {
 
 impl ExtendedPageTable {
     pub fn init(&mut self, ram: &GuestRam, domain_kind: DomainKind, elf: &[u8]) -> Option<usize> {
+        self.init_with_loader(ram, domain_kind, elf, |path| ram.image_executable(path))
+    }
+
+    pub fn init_with_loader<'a>(
+        &mut self, ram: &GuestRam, domain_kind: DomainKind, elf: &[u8],
+        resolve: impl Fn(&[u8]) -> Option<&'a [u8]>,
+    ) -> Option<usize> {
         self.prepare_backing(ram, domain_kind, elf)?;
         self.link_guest_memory(ram, domain_kind)?;
         self.install_guest_paging(ram, domain_kind)?;
         self.install_guest_kernel_pages(ram, domain_kind)?;
         self.install_task_segments(ram, domain_kind)?;
-        let image = self.load_image(ram, domain_kind, elf)?;
+        let image = self.load_image(ram, domain_kind, elf, resolve)?;
         self.install_initial_stack(ram, domain_kind)?;
         if domain_kind.uses_guest_kernel() {
             self.prepare_heap(ram, &image)?;
@@ -178,7 +185,10 @@ impl ExtendedPageTable {
         Some(())
     }
 
-    fn load_image(&mut self, ram: &GuestRam, domain_kind: DomainKind, elf: &[u8]) -> Option<LoadedImage> {
+    fn load_image<'a>(
+        &mut self, ram: &GuestRam, domain_kind: DomainKind, elf: &[u8],
+        resolve: impl Fn(&[u8]) -> Option<&'a [u8]>,
+    ) -> Option<LoadedImage> {
         let banks = ram.limit() / STACK_TOP;
         let library_limit = if LARGE_SERVICE_STACK { ENTRY - PAGE } else { ENTRY };
         let mut interpreter = None;
@@ -219,7 +229,7 @@ impl ExtendedPageTable {
                     let pos = usize::try_from(u64_at(h, 8)?).ok()?;
                     let len = usize::try_from(u64_at(h, 32)?).ok()?;
                     let path = elf.get(pos..pos.checked_add(len)?)?.strip_suffix(&[0])?;
-                    interpreter = Some(ram.image_executable(path)?);
+                    interpreter = Some(resolve(path)?);
                 }
                 if !domain_kind.uses_guest_kernel() && !pie && u32_at(h, 0)? == 2 {
                     return None;
@@ -318,7 +328,11 @@ impl ExtendedPageTable {
             entry = image_entry;
             if !is_interpreter { program_bias = bias; }
         }
-        Some(LoadedImage { entry, dma_len, image_end, header_segment, program_bias, interpreter, interpreter_base })
+        let interpreter_entry = match interpreter {
+            Some(loader) => Some(u64_at(loader, 24)?),
+            None => None,
+        };
+        Some(LoadedImage { entry, dma_len, image_end, header_segment, program_bias, interpreter_entry, interpreter_base })
     }
 
     fn install_service_pages(&mut self, ram: &GuestRam, grant: StorageGrant) -> Option<()> {
@@ -375,7 +389,7 @@ impl ExtendedPageTable {
             ram.5.store(heap, Relaxed);
             let end = ram.heap_end();
             if heap < end {
-                if image.interpreter.is_some() || (FILE_BANKS != 0 && !ram.image_files().is_empty()) {
+                if image.interpreter_entry.is_some() || !ram.image_files().is_empty() {
                     // Heap leaves in the live views stay absent until allocation.
                     // Copy only the image prefix sharing the first heap table.
                     let views = &ram.high()?.3;
@@ -467,7 +481,7 @@ impl ExtendedPageTable {
 
 impl LoadedImage {
     fn publish_launch_info(&self, ram: &GuestRam, elf: &[u8]) -> Option<()> {
-        let Self { header_segment, program_bias, interpreter_base, interpreter, entry, .. } = *self;
+        let Self { header_segment, program_bias, interpreter_base, interpreter_entry, entry, .. } = *self;
         let (mapped, offset) = header_segment?;
         ram.write(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::LaunchPacket, header), elf.get(..64)?).then_some(())?;
         for (field, value) in [
@@ -476,8 +490,8 @@ impl LoadedImage {
             (core::mem::offset_of!(launch_packet_limits::LaunchPacket, program_bias), program_bias),
             (core::mem::offset_of!(launch_packet_limits::LaunchPacket, interpreter_bias), interpreter_base),
         ] { ram.word(BOOT_INFO + field, value as u64); }
-        if let Some(loader) = interpreter {
-            ram.word(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::LaunchPacket, interpreter_entry), u64_at(loader, 24)?);
+        if let Some(loader_entry) = interpreter_entry {
+            ram.word(BOOT_INFO + core::mem::offset_of!(launch_packet_limits::LaunchPacket, interpreter_entry), loader_entry);
         }
         ram.2.store(entry, Relaxed);
         Some(())

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! A manager publishes one compact snapshot. All lengths count bytes.
-use crate::image_directory::{ImageDirectoryView, ImageKind};
+use crate::image_directory::{ImageDirectoryView, ImageEntry, ImageKind};
 
 pub const HEADER_BYTES: usize = 9 * 8;
 
@@ -75,14 +75,7 @@ impl<'a> ImageHandoff<'a> {
         }
         let view = ImageDirectoryView::parse(directory, payload.len() as u64)?;
         let entry = view.lookup(path.strip_prefix(b"/")?)?;
-        let ImageKind::Regular { offset, size } = entry.kind else {
-            return None;
-        };
-        if entry.mode & 0o111 == 0 || size == 0 {
-            return None;
-        }
-        let executable = payload
-            .get(usize::try_from(offset).ok()?..usize::try_from(offset.checked_add(size)?).ok()?)?;
+        let executable = Self::file_bytes(payload, entry)?;
         Some(Self {
             limits,
             packet,
@@ -92,5 +85,22 @@ impl<'a> ImageHandoff<'a> {
             path,
             executable,
         })
+    }
+
+    pub fn resolve_executable(&self, path: &[u8]) -> Option<&'a [u8]> {
+        let view = ImageDirectoryView::parse(self.directory, self.payload.len() as u64)?;
+        let entry = view.resolve_regular(path, &mut [0; 4096])?;
+        Self::file_bytes(self.payload, entry)
+    }
+
+    fn file_bytes(payload: &'a [u8], entry: ImageEntry<'_>) -> Option<&'a [u8]> {
+        let ImageKind::Regular { offset, size } = entry.kind else {
+            return None;
+        };
+        if entry.mode & 0o111 == 0 || size == 0 {
+            return None;
+        }
+        payload
+            .get(usize::try_from(offset).ok()?..usize::try_from(offset.checked_add(size)?).ok()?)
     }
 }

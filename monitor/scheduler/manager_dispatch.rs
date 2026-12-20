@@ -545,7 +545,9 @@ impl ResourceManagerState {
             return None;
         }
         self.exec_request.capture_image_launch(image.packet, image.path).ok()?;
-        let loaded = super::initialize_elf(vm, u64::from(argument), false, image.executable)?;
+        let loaded = super::initialize_address_space(vm, u64::from(argument), |ept, ram, kind| {
+            ept.init_with_loader(ram, kind, image.executable, |path| image.resolve_executable(path))
+        })?;
         self.exec_request.install(&RAM[vm], 1).ok()?;
         Some(loaded)
     }

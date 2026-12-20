@@ -449,6 +449,9 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
             use toy_abi::image_handoff::ImageHandoff;
             let image = ImageHandoff::parse(bytes).unwrap();
             assert_eq!(image.executable, b"program");
+            assert_eq!(image.resolve_executable(b"/lib/ld"), Some(b"loader".as_slice()));
+            assert_eq!(image.resolve_executable(b"/lib/missing"), None);
+            assert_eq!(image.resolve_executable(b"lib/ld"), None);
             assert_eq!(image.path, b"/program");
             assert_eq!(image.packet, b"\x01\0/program\0");
             assert_eq!(image.cwd, b"/");
@@ -466,7 +469,7 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
     };
     let tar = std::process::Command::new("python3")
         .current_dir("../workloads/container_images")
-        .args(["-B", "-c", "import sys; from test_package_oci import layer; sys.stdout.buffer.write(layer({'program': b'program'}))"])
+        .args(["-B", "-c", "import sys; from test_package_oci import layer; sys.stdout.buffer.write(layer({'program': b'program', 'lib/ld': (b'2', '../loader'), 'loader': b'loader'}))"])
         .output().unwrap();
     assert!(tar.status.success());
     let layer = tar.stdout.as_slice();

@@ -182,8 +182,10 @@ second launch was rejected while the first continued to answer.
 
 This path currently admits one application with one vCPU, a root working
 directory and enough memory for the configured address space. It loads the
-ELF and arguments. The image filesystem is not mounted yet, so dynamic
-interpreters and image file access remain pending. The service still uses
+ELF and arguments. The monitor resolves PT_INTERP and its symlinks within
+the same staged image and copies the loader before releasing the staging
+buffer. The image filesystem is not mounted yet, so loading shared
+libraries and other image file access remain pending. The service still uses
 its compiled storage and network settings. The requested writable page
 limit is not enforced. Concurrent launches and cloning remain open.
 

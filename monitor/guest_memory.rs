@@ -256,7 +256,8 @@ const _: () = if LINUX_END / STACK_TOP > guest_page_tables::LOW_LEAF_BANKS {
     assert!(upper_end <= LINUX_END && (!HIGH_TRAP_STACKS || upper_end <= extra_stacks(LINUX_END).start));
 };
 const _: () = assert!(LEAF_TABLE_END <= GUEST_KERNEL_ENTRY && (!HAS_JIT_RESERVATION || LEAF_TABLE_END <= JIT_PT));
-const FILE_BANKS: usize = if workload::PACKAGE_META.is_empty() { 0 } else { LINUX_END / STACK_TOP };
+// Runtime images can need an interpreter even on a boot with no packaged files.
+const FILE_BANKS: usize = LINUX_END / STACK_TOP;
 // Storage grants can span two GiB. The executable aliases for a large
 // process may require a third directory even though its own RAM fits in two.
 const EPT_DIRECTORIES: usize = {
