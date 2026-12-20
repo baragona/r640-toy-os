@@ -125,13 +125,12 @@ struct ResourceManager {
 
 static CONTROL: ::resource_manager::control_port::ControlPort = ::resource_manager::control_port::ControlPort::EMPTY;
 
-pub fn run() -> ! {
+pub fn run(buffer: &mut [u8]) -> ! {
     issue(calls::REGISTER_CONTROL, core::ptr::addr_of!(CONTROL) as usize as u32);
-    let mut buffer = [0; calls::CONTROL_BYTES];
     let mut manager = ResourceManager::launch();
     loop {
         issue(calls::WAIT + calls::WAIT_HANDLE, 0);
-        CONTROL.receive(&mut buffer);
+        CONTROL.receive(buffer);
         manager.handle_notification();
     }
 }

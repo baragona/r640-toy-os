@@ -103,11 +103,12 @@ byte. The manager snapshots the frame, acknowledges it and publishes a
 separate completion byte after storing the result.
 
 A verified reply only confirms receipt, request decoding and verification
-of the manifest, configuration and compressed layer digests, plus encoding
-the OCI command, environment and working directory. The decoded command
-must fit in the unused part of the receive window. Missing or unsupported
-commands return `unsupported` without starting a process. Verification does not
-claim unpacking, reservation, execution or cloning. A base boot still
+of the manifest, configuration and compressed layer digests, plus
+encoding the command, unpacking the layers, checking their diff IDs and
+resolving the executable through the merged directory. The command,
+directory and payload must fit in the unused receive window. The manager
+uses the launch memory budget to bound expansion. Staging ends with the
+request. Verification does not claim reservation, execution or cloning. A base boot still
 starts the build-time workload. Large images still need streaming into
 storage sized by the import budget.
 
@@ -117,3 +118,10 @@ five-byte request and a changed final layer byte, then verified the intact
 request and 260 consecutive repeats across wake-byte rollover. The private
 network boot already had its own workloads. This covers the control channel
 and blob verification only.
+
+A subsequent R640 QEMU/KVM run exercised staging on the same HTTP image.
+Keeping the 128 KiB snapshot on the manager stack caused an EPT fault.
+With the snapshot in private BSS the manager accepted the original image,
+rejected a rehashed config naming a missing executable, accepted the
+original, rejected a one-page expansion budget, then staged 260 more
+requests across counter rollover. No process started from these requests.

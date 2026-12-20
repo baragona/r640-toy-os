@@ -3,6 +3,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::{Acquire, Release, Relaxed}};
 use toy_abi::resource_manager_calls::{CONTROL_BYTES, CONTROL_HEADER};
 use toy_ipc::byte_ring::RingReader;
+use super::{image_index::ImageRecord, LayerError};
 use super::launch_request::{LaunchSource, decode_launch};
 
 #[repr(C)]
@@ -61,8 +62,18 @@ fn verify_request(frame: &[u8], scratch: &mut [u8]) -> ControlResult {
     match request.source {
         LaunchSource::Run(digest) | LaunchSource::FreezeWhenReady(digest) => {
             match super::import_image(digest, image) {
-                Ok(verified) if verified.command(scratch).is_some() => ControlResult::Verified,
-                Ok(_) => ControlResult::Unsupported,
+                Ok(verified) => {
+                    // One tar header occupies at least one 512-byte block.
+                    let mut records = [ImageRecord::default(); CONTROL_BYTES / 512];
+                    let Some(budget) = request.budget.memory_pages.get().checked_mul(4096) else {
+                        return ControlResult::InvalidRequest;
+                    };
+                    match verified.prepare(budget, &mut records, scratch) {
+                        Ok(_) => ControlResult::Verified,
+                        Err(LayerError::InvalidRootfs | LayerError::StorageFull | LayerError::BudgetExceeded) => ControlResult::Unsupported,
+                        Err(_) => ControlResult::InvalidImage,
+                    }
+                }
                 Err(_) => ControlResult::InvalidImage,
             }
         }

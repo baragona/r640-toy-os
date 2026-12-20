@@ -140,6 +140,13 @@ fn run_cpu(
                 {
                     turn.yield_now();
                 } else if LAUNCH.monitor_serial {
+                    if vmx::read(vmcs_fields::EXIT_REASON) == Some(48) {
+                        serial_progress_log::record(
+                            b"manager-ept",
+                            vmx::read(vmcs_fields::GUEST_PHYSICAL_ADDRESS).unwrap_or(u64::MAX) as usize,
+                            vmx::read(vmcs_fields::GUEST_RSP).unwrap_or(u64::MAX) as u32,
+                        );
+                    }
                     serial_progress_log::record(
                         b"manager-stopped",
                         MANAGER_BANK,

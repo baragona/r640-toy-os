@@ -16,6 +16,7 @@ pub enum LayerError {
 pub mod control_port;
 pub mod image_index;
 pub mod image_command;
+pub mod prepared_image;
 pub mod launch_request;
 pub mod layer_decoder;
 pub mod tar_entries;

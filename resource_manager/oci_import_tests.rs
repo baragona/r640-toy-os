@@ -159,6 +159,15 @@ with tempfile.TemporaryDirectory() as tmp:
     let mut packet = parts.next().unwrap().to_vec();
     let verified = import_image(id, &packet).unwrap();
     assert_eq!(verified.layers().count(), 2);
+    let mut storage = [0; 32768];
+    let mut records = [image_index::ImageRecord::default(); 32];
+    assert!(verified.prepare(20479, &mut records, &mut storage).is_err());
+    let staged = verified.prepare(20480, &mut records, &mut storage).unwrap();
+    assert_eq!(staged.executable, b"app/start");
+    assert_eq!(staged.command.program(), Some(b"start".as_slice()));
+    let view = image_index::ImageDirectoryView::parse(staged.directory, staged.payload.len() as u64).unwrap();
+    let file = view.regular_files().find(|file| file.path == staged.executable).unwrap();
+    assert_eq!(&staged.payload[file.offset as usize..(file.offset + file.size) as usize], b"#!/bin/run -q\n");
     use tar_entries::{EntryKind, TarEvent};
     let mut markers = Vec::new();
     let mut links = Vec::new();
@@ -435,19 +444,26 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
     let send = |seq, packet: &[u8], expected: ControlResult| {
         assert!(writer.write_frame(packet, &port.length, || {}));
         port.wake.store(seq, Release);
-        port.receive(&mut [0; 4096]);
+        port.receive(&mut [0; toy_abi::resource_manager_calls::CONTROL_BYTES]);
         assert_eq!(port.completed.load(Acquire), seq);
         assert_eq!(port.result.load(Acquire), expected as u8);
     };
+    let tar = std::process::Command::new("python3")
+        .current_dir("../workloads/container_images")
+        .args(["-B", "-c", "import sys; from test_package_oci import layer; sys.stdout.buffer.write(layer({'program': b'program'}))"])
+        .output().unwrap();
+    assert!(tar.status.success());
+    let layer = tar.stdout.as_slice();
     let deployment = |config: &[u8]| {
-        let doc = manifest(config, &[b"layer"]);
+        let doc = manifest(config, &[layer]);
         let request = format!(r#"{{"source":{{"run":"{}"}},"budget":{{"memory_pages":256,"writable_pages":0,"vcpus":1}}}}"#, digest(doc.as_bytes()));
         let mut packet = Vec::from((request.len() as u64).to_le_bytes());
         packet.extend_from_slice(request.as_bytes());
-        packet.extend(frame(doc.as_bytes(), config, &[b"layer"]));
+        packet.extend(frame(doc.as_bytes(), config, &[layer]));
         packet
     };
-    let mut packet = deployment(br#"{"os":"linux","architecture":"amd64","config":{"Cmd":["/program"]}}"#);
+    let config = format!(r#"{{"os":"linux","architecture":"amd64","config":{{"Cmd":["/program"]}},"rootfs":{{"type":"layers","diff_ids":["{}"]}}}}"#, digest(layer));
+    let mut packet = deployment(config.as_bytes());
     send(1, &[], ControlResult::InvalidRequest);
     send(2, &packet, ControlResult::Verified);
     *packet.last_mut().unwrap() ^= 1;
@@ -455,7 +471,9 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
     *packet.last_mut().unwrap() ^= 1;
     send(4, &packet, ControlResult::Verified);
     send(5, &deployment(CONFIG), ControlResult::Unsupported);
-    send(6, &packet, ControlResult::Verified);
+    send(6, &deployment(config.replace("/program", "/absent").as_bytes()), ControlResult::Unsupported);
+    send(7, &deployment(config.replace(&digest(layer), &digest(b"wrong")).as_bytes()), ControlResult::InvalidImage);
+    send(8, &packet, ControlResult::Verified);
 }
 
 #[test]
