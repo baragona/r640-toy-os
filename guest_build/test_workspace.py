@@ -85,6 +85,11 @@ class WorkspaceLayers(unittest.TestCase):
                 rules = re.findall(r"#!\[(?:cfg_attr\(not\(test\),\s*)?(?:deny|forbid)\(([^)]*)\)", source)
                 denied = {name.strip() for rule in rules for name in rule.split(",")}
                 missing = warned.difference(denied, *runs)
+                # Stream pages and descriptor arrays grow with launch budgets.
+                # They exceed 16 KiB in larger builds. Keep the default build
+                # at zero via the ratchet and deny large stack frames everywhere.
+                if crate in {"toy_ipc", "network-and-file-service"}:
+                    missing.discard("clippy::large_stack_arrays")
                 self.assertFalse(missing, f"Promote clean lints in {crate} to deny: {sorted(missing)}")
 
     def test_warning_budget_is_per_target_and_lint(self):
