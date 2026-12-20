@@ -16,3 +16,5 @@ options; production images reject them.
 - [fork_reuse_probe.S](fork_reuse_probe.S) — reap faulted multithreaded children and reuse a single fork VM.
 - [local_syscall_entry_probe.S](local_syscall_entry_probe.S): static ELF exercising the guest kernel's local syscall entry.
 - [process_identity_probe.rs](process_identity_probe.rs): static probe of identity syscalls and register preservation.
+
+[Live migration](live_migration.md) describes what a future restore test must preserve across hosts.
