@@ -206,3 +206,37 @@ impl ImageEntry<'_> {
             .any(|part| matches!(part, b"" | b"." | b".."))
     }
 }
+
+/// Position in this iterator is the file ID shared by the service and monitor.
+/// Hard links have separate IDs but can borrow the same extent.
+#[derive(Debug)]
+pub struct RegularFile<'a> {
+    pub path: &'a [u8],
+    pub offset: u64,
+    pub size: u64,
+    pub executable: bool,
+}
+
+impl<'a> ImageDirectoryView<'a> {
+    pub fn regular_files(&self) -> impl Iterator<Item = RegularFile<'a>> + '_ {
+        self.entries().filter_map(|entry| {
+            let ImageKind::Regular { offset, size } = entry.kind else { return None };
+            Some(RegularFile {
+                path: entry.path,
+                offset,
+                size,
+                executable: entry.mode & 0o111 != 0,
+            })
+        })
+    }
+}
+
+impl RegularFile<'_> {
+    pub fn absolute_path<'a>(&self, paths: &mut &'a mut [u8]) -> Option<&'a str> {
+        let (path, rest) = core::mem::take(paths).split_at_mut_checked(self.path.len().checked_add(1)?)?;
+        *paths = rest;
+        path[0] = b'/';
+        path[1..].copy_from_slice(self.path);
+        core::str::from_utf8(path).ok()
+    }
+}

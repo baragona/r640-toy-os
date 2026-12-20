@@ -103,19 +103,28 @@ pub struct DirectoryStorage {
     pub directories: &'static mut [(usize, &'static str)],
     pub links: &'static mut [(&'static [u8], &'static [u8])],
     pub executables: &'static mut [&'static str],
-    pub payloads: &'static mut [&'static [u8]],
 }
 
 impl DirectoryStorage {
     pub fn mount(self, directory: &toy_abi::image_directory::ImageDirectoryView<'static>,
-                 payload: &'static [u8], cwd: &'static [u8])
-        -> Option<(ImageDirectory, &'static [&'static [u8]])>
+                 cwd: &'static [u8])
+        -> Option<ImageDirectory>
     {
         use toy_abi::image_directory::ImageKind;
         let mut paths = self.paths;
         let mut special = 0;
         let (mut files, mut dirs, mut links, mut programs) = (0, 0, 0, 0);
+        for file in directory.regular_files() {
+            let name = file.absolute_path(&mut paths)?;
+            *self.files.get_mut(files)? = (name, file.size);
+            files += 1;
+            if file.executable {
+                *self.executables.get_mut(programs)? = name;
+                programs += 1;
+            }
+        }
         for entry in directory.entries().filter(|entry| !entry.path.is_empty()) {
+            if matches!(entry.kind, ImageKind::Regular { .. }) { continue; }
             let is_dir = entry.kind == ImageKind::Directory;
             let length = entry.path.len().checked_add(if is_dir { 2 } else { 1 })?;
             let (path, rest) = paths.split_at_mut_checked(length)?;
@@ -127,18 +136,6 @@ impl DirectoryStorage {
                     path[length - 1] = b'/';
                     *self.directories.get_mut(dirs)? = (0, core::str::from_utf8(path).ok()?);
                     dirs += 1;
-                }
-                ImageKind::Regular { offset, size } => {
-                    let name = core::str::from_utf8(path).ok()?;
-                    let start = usize::try_from(offset).ok()?;
-                    let end = usize::try_from(offset.checked_add(size)?).ok()?;
-                    *self.payloads.get_mut(files)? = payload.get(start..end)?;
-                    *self.files.get_mut(files)? = (name, size);
-                    files += 1;
-                    if entry.mode & 0o111 != 0 {
-                        *self.executables.get_mut(programs)? = name;
-                        programs += 1;
-                    }
                 }
                 ImageKind::Symlink => {
                     *self.links.get_mut(links)? = (path, entry.link);
@@ -170,9 +167,9 @@ impl DirectoryStorage {
         for (i, (position, path)) in directories.iter_mut().enumerate() {
             *position = i + files.partition_point(|&(name, _)| name < *path);
         }
-        Some((ImageDirectory {
+        Some(ImageDirectory {
             special: &self.special[..special], files, empty_dirs: directories, links: &self.links[..links],
             executables: &self.executables[..programs], cwd,
-        }, &self.payloads[..files.len()]))
+        })
     }
 }

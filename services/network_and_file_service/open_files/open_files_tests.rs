@@ -1408,10 +1408,18 @@ fn mounted_directory_keeps_payload_ids_across_links_and_directories() {
         directories: Box::leak(Box::new([(0, ""); 2])),
         links: Box::leak(Box::new([(b"".as_slice(), b"".as_slice()); 1])),
         executables: Box::leak(Box::new([""; 2])),
-        payloads: Box::leak(Box::new([b"".as_slice(); 3])),
     };
-    assert!(storage().mount(&view, b"old", b"/").is_none());
-    let (image, data) = storage().mount(&view, b"oldtool", b"/").unwrap();
+    let image = storage().mount(&view, b"/").unwrap();
+    let mut short = storage();
+    short.files = &mut [];
+    assert!(short.mount(&view, b"/").is_none());
+    let mut paths = [0; 64];
+    let (mut remaining, mut data) = (paths.as_mut_slice(), Vec::new());
+    for file in view.regular_files() {
+        let name = file.absolute_path(&mut remaining).unwrap();
+        assert_eq!(image.search_file(name.as_bytes()), Ok(data.len()));
+        data.push(&b"oldtool"[file.offset as usize..(file.offset + file.size) as usize]);
+    }
     assert_eq!(data[image.search_file(b"/lib-old").unwrap()], b"old");
     assert_eq!(data[image.search_file(b"/lib/tool").unwrap()], b"tool");
     assert!(core::ptr::eq(data[1], data[2]));

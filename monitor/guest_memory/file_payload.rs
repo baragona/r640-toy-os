@@ -69,3 +69,50 @@ mod tests {
         assert!(bind_files(&index, &[0; 18], &mut []).is_none());
     }
 }
+
+/// Keep raw layer storage in the monitor. Only visible regular files receive
+/// IDs, so a replaced or deleted extent cannot be requested by its old index.
+pub fn bind_directory<'data, 'table>(
+    directory: &toy_abi::image_directory::ImageDirectoryView<'_>,
+    payload: &'data [u8],
+    mut paths: &'data mut [u8],
+    storage: &'table mut [ImageFile<'data>],
+) -> Option<&'table [ImageFile<'data>]> {
+    let mut count = 0;
+    for file in directory.regular_files() {
+        if count >= toy_abi::guest_layout::CMDLINE_BASE { return None; }
+        let start = usize::try_from(file.offset).ok()?;
+        let end = usize::try_from(file.offset.checked_add(file.size)?).ok()?;
+        *storage.get_mut(count)? = (file.absolute_path(&mut paths)?, payload.get(start..end)?);
+        count += 1;
+    }
+    storage.get(..count)
+}
+
+#[test]
+fn runtime_file_ids_exclude_hidden_extents_and_non_files() {
+    use toy_abi::image_directory::{write_directory, ImageDirectoryView, ImageEntry, ImageKind};
+    let entry = |path: &'static [u8], kind| ImageEntry {
+        path, kind, mode: 0o644, uid: 0, gid: 0, inode: 1, mtime: 0, link: b"", pax: b"",
+    };
+    let alias = ImageKind::Regular { offset: 6, size: 2 };
+    let entries = [
+        entry(b"a", alias),
+        entry(b"b", ImageKind::Directory),
+        entry(b"c", ImageKind::Fifo),
+        entry(b"d", alias),
+        entry(b"e", ImageKind::Regular { offset: 8, size: 0 }),
+    ];
+    let mut directory = [0; 512];
+    let len = write_directory(entries.into_iter(), &mut directory).unwrap();
+    let view = ImageDirectoryView::parse(&directory[..len], 8).unwrap();
+    let payload = b"hiddenok";
+    let mut names = [0; 6];
+    let mut storage = [("", &[][..]); 4];
+    let files = bind_directory(&view, payload, &mut names, &mut storage).unwrap();
+    assert_eq!(files, &[("/a", &b"ok"[..]), ("/d", b"ok"), ("/e", b"")]);
+    assert!(core::ptr::eq(files[0].1, files[1].1));
+    assert!(bind_directory(&view, b"short", &mut [0; 6], &mut [("", &[][..]); 3]).is_none());
+    assert!(bind_directory(&view, payload, &mut [0; 5], &mut [("", &[][..]); 3]).is_none());
+    assert!(bind_directory(&view, payload, &mut [0; 6], &mut [("", &[][..]); 2]).is_none());
+}
