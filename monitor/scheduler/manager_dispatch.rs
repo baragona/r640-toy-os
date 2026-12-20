@@ -18,7 +18,12 @@ use super::{
     thread_group, vcpu_lifecycle, vmx,
 };
 
+use toy_abi::resource_manager_calls::{CONTROL_BYTES, REGISTER_CONTROL, STAGE_IMAGE};
+
 pub(super) struct ResourceManagerState {
+    // One serialized control request. No running domain borrows this scratch.
+    staged: [u8; CONTROL_BYTES],
+    staged_len: usize,
     pub(super) storage: guest_memory::ServiceStoragePool<VM_COUNT>,
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments<VCPUS>,
     containers: rights::ContainerTable<VM_COUNT>,
@@ -32,6 +37,8 @@ pub(super) struct ResourceManagerState {
     authority: RightTable<{ MANAGER_HANDLES }>,
 }
 pub(super) static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(ResourceManagerState {
+    staged: [0; CONTROL_BYTES],
+    staged_len: 0,
     storage: guest_memory::ServiceStoragePool::new(),
     vmcs_assignments: vcpu_lifecycle::VmcsAssignments::new(),
     containers: rights::ContainerTable::new(),
@@ -409,6 +416,23 @@ impl ResourceManagerState {
         Some(pid)
     }
 
+    fn stage_image(&mut self, addr: usize) -> Option<()> {
+        self.staged_len = 0;
+        let prefix = MANAGER_RAM.low_bytes(addr, 8)?;
+        let len = usize::from_le_bytes(core::array::from_fn(|i| prefix[i].load(Ordering::Relaxed)));
+        let target = self.staged.get_mut(..len)?;
+        for (out, byte) in target.iter_mut().zip(MANAGER_RAM.low_bytes(addr, len)?) {
+            *out = byte.load(Ordering::Relaxed);
+        }
+        // Treat all offsets, lengths and the executable choice as untrusted.
+        // Parse only the private copy, including a recheck of its total length.
+        let image = toy_abi::image_handoff::ImageHandoff::parse(target)?;
+        self.exec_request.capture_image_launch(image.packet, image.path).ok()?;
+        self.staged_len = len;
+        serial_progress_log::record(b"staged", self.staged_len, image.executable.len() as u32);
+        Some(())
+    }
+
     pub(super) fn step(&mut self, hw: &vmx::VmxHardware, changed: bool, nic: &mut NicAssignment) -> Option<()> {
         match self.cpu.run(hw, changed)? {
             (TIMER_EXIT, true) => return Some(()),
@@ -418,9 +442,13 @@ impl ResourceManagerState {
         }
         let op = self.cpu.regs.gpr[0] as u32;
         let value = self.cpu.regs.gpr[2] as u32;
-        if op == toy_abi::resource_manager_calls::REGISTER_CONTROL {
+        if matches!(op, REGISTER_CONTROL | STAGE_IMAGE) {
+            let result = match op {
+                REGISTER_CONTROL => register_control(value as usize),
+                _ => self.stage_image(value as usize),
+            };
             self.cpu.regs.gpr[..4].fill(0);
-            if register_control(value as usize).is_none() { self.cpu.regs.gpr[0] = u64::from(u32::MAX); }
+            if result.is_none() { self.cpu.regs.gpr[0] = u64::from(u32::MAX); }
             return vmx::advance();
         }
         let (result, secondary_result) = match RuntimeRequest::decode(&self.authority, op, value) {

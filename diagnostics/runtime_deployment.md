@@ -125,3 +125,18 @@ With the snapshot in private BSS the manager accepted the original image,
 rejected a rehashed config naming a missing executable, accepted the
 original, rejected a one-page expansion budget, then staged 260 more
 requests across counter rollover. No process started from these requests.
+
+The manager now compacts the command, working directory, directory index,
+payload and absolute executable path into a length-prefixed snapshot.
+The manager-only `STAGE_IMAGE` call copies it into monitor scratch, checks
+the directory and executable extent there and decodes the exec packet.
+Only then does the host receive `verified`. The scratch holds the most recent
+handoff until the next staging attempt. No live VM may borrow it. The
+launch limits travel with the snapshot and still require admission when
+creating the process.
+
+On the R640 under QEMU/KVM the monitor reported a 9,535-byte snapshot
+with a 9,272-byte executable, matching the HTTP image. After the first
+submission, 130 alternating pairs of damaged and intact frames produced
+130 invalid-image replies and 130 more staging records. No damaged frame
+reached the monitor.

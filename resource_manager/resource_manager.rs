@@ -130,7 +130,13 @@ pub fn run(buffer: &mut [u8]) -> ! {
     let mut manager = ResourceManager::launch();
     loop {
         issue(calls::WAIT + calls::WAIT_HANDLE, 0);
-        CONTROL.receive(buffer);
+        CONTROL.receive(buffer, |bytes| {
+            let Ok(address) = u32::try_from(bytes.as_ptr() as usize) else { return false };
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+            let result = __cpuid_count(calls::STAGE_IMAGE, address);
+            core::hint::black_box(bytes);
+            result.eax == 0
+        });
         manager.handle_notification();
     }
 }

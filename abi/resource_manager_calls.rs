@@ -163,3 +163,4 @@ fn launch_grants_are_independent_of_namespace_bits() {
 pub const REGISTER_CONTROL: u32 = 0x4000_9200;
 pub const CONTROL_BYTES: usize = 128 * 1024;
 pub const CONTROL_HEADER: usize = 16;
+pub const STAGE_IMAGE: u32 = 0x4000_9300;

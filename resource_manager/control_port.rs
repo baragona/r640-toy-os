@@ -36,7 +36,7 @@ impl ControlPort {
         length: AtomicU32::new(0), bytes: [const { AtomicU8::new(0) }; CONTROL_BYTES],
     };
 
-    pub fn receive(&self, buffer: &mut [u8]) {
+    pub fn receive(&self, buffer: &mut [u8], stage: impl FnOnce(&[u8]) -> bool) {
         let wake = self.wake.load(Acquire);
         if wake == self.completed.load(Relaxed) { return; }
         let reader = RingReader {
@@ -45,7 +45,7 @@ impl ControlPort {
         let result = match reader.read_frame(buffer, &self.length, |_| true) {
             Ok(Some(len)) => {
                 let (frame, scratch) = buffer.split_at_mut(len);
-                verify_request(frame, scratch)
+                verify_request(frame, scratch, stage)
             }
             _ => ControlResult::InvalidRequest,
         };
@@ -54,7 +54,7 @@ impl ControlPort {
     }
 }
 
-fn verify_request(frame: &[u8], scratch: &mut [u8]) -> ControlResult {
+fn verify_request(frame: &[u8], scratch: &mut [u8], stage: impl FnOnce(&[u8]) -> bool) -> ControlResult {
     let mut image = frame;
     let Some(request) = super::take_blob(&mut image).and_then(decode_launch) else {
         return ControlResult::InvalidRequest;
@@ -65,11 +65,14 @@ fn verify_request(frame: &[u8], scratch: &mut [u8]) -> ControlResult {
                 Ok(verified) => {
                     // One tar header occupies at least one 512-byte block.
                     let mut records = [ImageRecord::default(); CONTROL_BYTES / 512];
-                    let Some(budget) = request.budget.memory_pages.get().checked_mul(4096) else {
-                        return ControlResult::InvalidRequest;
+                    let limits = toy_abi::image_handoff::ImageLimits {
+                        memory_pages: request.budget.memory_pages.get(),
+                        writable_pages: request.budget.writable_pages,
+                        vcpus: request.budget.vcpus.get(),
                     };
-                    match verified.prepare(budget, &mut records, scratch) {
-                        Ok(_) => ControlResult::Verified,
+                    match verified.handoff(limits, &mut records, scratch) {
+                        Ok(bytes) if stage(bytes) => ControlResult::Verified,
+                        Ok(_) => ControlResult::Unsupported,
                         Err(LayerError::InvalidRootfs | LayerError::StorageFull | LayerError::BudgetExceeded) => ControlResult::Unsupported,
                         Err(_) => ControlResult::InvalidImage,
                     }

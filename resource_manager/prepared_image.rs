@@ -100,3 +100,59 @@ fn resolve_program<'a>(
         .find_map(|field| field.strip_prefix(b"PATH="))?;
     path.split(|&b| b == b':').find_map(lookup)
 }
+
+impl VerifiedImage<'_> {
+    /// Compact the disjoint staging areas in place before leaving the VM.
+    pub fn handoff<'a>(
+        &self,
+        limits: toy_abi::image_handoff::ImageLimits,
+        records: &mut [ImageRecord],
+        buffer: &'a mut [u8],
+    ) -> Result<&'a [u8], LayerError> {
+        use toy_abi::image_handoff::HEADER_BYTES;
+        let budget = limits
+            .memory_pages
+            .checked_mul(4096)
+            .ok_or(LayerError::BudgetExceeded)?;
+        let (header, storage) = buffer
+            .split_at_mut_checked(HEADER_BYTES)
+            .ok_or(StorageFull)?;
+        let base = storage.as_ptr() as usize;
+        let staged = self.prepare(budget, records, storage)?;
+        let offset = |slice: &[u8]| {
+            (slice.as_ptr() as usize)
+                .checked_sub(base)
+                .ok_or(StorageFull)
+        };
+        let dir = offset(staged.directory)?;
+        let payload = offset(staged.payload)?;
+        let name = offset(staged.executable)?
+            .checked_sub(dir)
+            .ok_or(StorageFull)?;
+        let packet = staged.command.packet.len();
+        let cwd = staged.command.cwd.len();
+        let dir_len = staged.directory.len();
+        let file_bytes = staged.payload.len();
+        let path_len = staged.executable.len() + 1;
+        let dir_start = packet + cwd;
+        let data_start = dir_start + dir_len;
+        let path_start = data_start + file_bytes;
+        let end = path_start
+            .checked_add(path_len)
+            .filter(|&n| n <= storage.len())
+            .ok_or(StorageFull)?;
+        header.copy_from_slice(
+            &limits
+                .header([packet, cwd, dir_len, file_bytes, path_len])
+                .ok_or(StorageFull)?,
+        );
+        // Only move ranges toward the front. The executable name is a
+        // subslice of the directory, so read it from the relocated copy.
+        storage.copy_within(dir..dir + dir_len, dir_start);
+        storage.copy_within(payload..payload + file_bytes, data_start);
+        storage[path_start] = b'/';
+        let start = dir_start + name;
+        storage.copy_within(start..start + path_len - 1, path_start + 1);
+        Ok(&buffer[..HEADER_BYTES + end])
+    }
+}

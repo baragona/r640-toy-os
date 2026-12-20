@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! A manager publishes one compact snapshot. All lengths count bytes.
+use crate::image_directory::{ImageDirectoryView, ImageKind};
+
+pub const HEADER_BYTES: usize = 9 * 8;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ImageLimits {
+    pub memory_pages: u64,
+    pub writable_pages: u64,
+    pub vcpus: u64,
+}
+
+impl ImageLimits {
+    pub fn header(self, lengths: [usize; 5]) -> Option<[u8; HEADER_BYTES]> {
+        let total = lengths
+            .iter()
+            .try_fold(HEADER_BYTES, |n, &len| n.checked_add(len))?;
+        let mut header = [0; HEADER_BYTES];
+        let values = [
+            total as u64,
+            self.memory_pages,
+            self.writable_pages,
+            self.vcpus,
+        ];
+        for (word, value) in header
+            .chunks_exact_mut(8)
+            .zip(values.into_iter().chain(lengths.map(|n| n as u64)))
+        {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        Some(header)
+    }
+}
+
+#[derive(Debug)]
+pub struct ImageHandoff<'a> {
+    pub limits: ImageLimits,
+    pub packet: &'a [u8],
+    pub cwd: &'a [u8],
+    pub directory: &'a [u8],
+    pub payload: &'a [u8],
+    pub path: &'a [u8],
+    pub executable: &'a [u8],
+}
+
+impl<'a> ImageHandoff<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let (header, mut data) = bytes.split_at_checked(HEADER_BYTES)?;
+        let mut words = header.chunks_exact(8);
+        let mut next = || Some(u64::from_le_bytes(words.next()?.try_into().ok()?));
+        if usize::try_from(next()?).ok()? != bytes.len() {
+            return None;
+        }
+        let limits = ImageLimits {
+            memory_pages: next()?,
+            writable_pages: next()?,
+            vcpus: next()?,
+        };
+        if limits.memory_pages == 0 || limits.vcpus == 0 {
+            return None;
+        }
+        let mut field = || {
+            let (part, rest) = data.split_at_checked(usize::try_from(next()?).ok()?)?;
+            data = rest;
+            Some(part)
+        };
+        let packet = field()?;
+        let cwd = field()?;
+        let directory = field()?;
+        let payload = field()?;
+        let path = field()?;
+        if !data.is_empty() || !cwd.starts_with(b"/") || cwd.contains(&0) {
+            return None;
+        }
+        let view = ImageDirectoryView::parse(directory, payload.len() as u64)?;
+        let entry = view.lookup(path.strip_prefix(b"/")?)?;
+        let ImageKind::Regular { offset, size } = entry.kind else {
+            return None;
+        };
+        if entry.mode & 0o111 == 0 || size == 0 {
+            return None;
+        }
+        let executable = payload
+            .get(usize::try_from(offset).ok()?..usize::try_from(offset.checked_add(size)?).ok()?)?;
+        Some(Self {
+            limits,
+            packet,
+            cwd,
+            directory,
+            payload,
+            path,
+            executable,
+        })
+    }
+}

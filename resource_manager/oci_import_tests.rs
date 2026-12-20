@@ -444,7 +444,22 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
     let send = |seq, packet: &[u8], expected: ControlResult| {
         assert!(writer.write_frame(packet, &port.length, || {}));
         port.wake.store(seq, Release);
-        port.receive(&mut [0; toy_abi::resource_manager_calls::CONTROL_BYTES]);
+        port.receive(&mut [0; toy_abi::resource_manager_calls::CONTROL_BYTES], |bytes| {
+            use toy_abi::image_handoff::ImageHandoff;
+            let image = ImageHandoff::parse(bytes).unwrap();
+            assert_eq!(image.executable, b"program");
+            assert_eq!(image.path, b"/program");
+            assert_eq!(image.packet, b"\x01\0/program\0");
+            assert_eq!(image.cwd, b"/");
+            assert_eq!(image.limits.memory_pages, 256);
+            assert!(ImageHandoff::parse(&bytes[..bytes.len()-1]).is_none());
+            for word in [0, 4, 5, 6, 7, 8] {
+                let mut damaged = bytes.to_vec();
+                damaged[word*8..word*8+8].fill(255);
+                assert!(ImageHandoff::parse(&damaged).is_none());
+            }
+            true
+        });
         assert_eq!(port.completed.load(Acquire), seq);
         assert_eq!(port.result.load(Acquire), expected as u8);
     };

@@ -11,3 +11,4 @@ pub mod unprivileged_identity;
 pub mod guest_layout;
 pub mod topology;
 pub mod image_directory;
+pub mod image_handoff;
