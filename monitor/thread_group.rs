@@ -583,6 +583,13 @@ impl ThreadGroup {
         self.futexes = futex_queue::FutexQueue::new();
     }
 
+    pub fn prepare_process(&mut self, endpoint: usize, capacity: usize,
+        endpoints: &'static super::guest_memory::RpcEndpointTable, awaits_fork: bool) {
+        self.contexts[0].syscall = super::forwarded_linux_syscalls::SyscallState::with_rpc_endpoints(endpoint, endpoints);
+        self.contexts[0].id = if awaits_fork { ThreadId::VACANT } else { ThreadId(1) };
+        self.admitted[..capacity].fill(true);
+    }
+
     pub fn retire_group(&mut self) {
         self.retire_from(0);
     }

@@ -40,6 +40,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize
 mod vm_schedule;
 mod monitor_cpu;
 mod manager_dispatch;
+mod process_reclaim;
 mod image_calls;
 mod fork_exec;
 mod syscall_dispatch;

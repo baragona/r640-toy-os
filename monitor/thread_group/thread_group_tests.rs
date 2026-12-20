@@ -951,4 +951,11 @@ fn container_stop_discards_thread_state_and_admission() {
     assert_eq!(group.running_subprocess, None);
     assert!(group.admitted.iter().all(|&enabled| !enabled));
     assert!(group.contexts.iter().all(|thread| thread.guest_ticks == 0));
+    group.prepare_process(0, 1, &crate::guest_memory::PEER_ENDPOINTS, false);
+    assert_eq!(group.live_mask(), 1);
+    assert_eq!(group.admitted.iter().filter(|&&active| active).count(), 1);
+    assert!(core::ptr::eq(group.contexts[0].syscall.rpc_endpoints(), &crate::guest_memory::PEER_ENDPOINTS));
+    group.discard_process();
+    group.prepare_process(0, 1, &crate::guest_memory::APPLICATION_ENDPOINTS, true);
+    assert_eq!(group.live_mask(), 0);
 }

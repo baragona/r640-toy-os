@@ -448,7 +448,7 @@ pub(super) use super::resource_manager_calls::{ContainerGrants, ContainerId};
 
 // Container tokens never enter guest right spaces. Only the manager
 // can issue these calls. Stopping invalidates the token for new work.
-// Retired identities stay sealed even after their backing has been returned.
+// Only identities with outstanding queue or service bindings stay sealed.
 pub(super) struct ContainerTable<const N: usize> {
     leaders: [ContainerState; N],
     next: u32,
@@ -522,15 +522,15 @@ impl<const N: usize> ContainerTable<N> {
         let state_entry @ ContainerState::Stopping(_) = self.leaders.get_mut(leader.0)? else { return None; };
         let owner = Some(leader);
         if owners[leader.0].owner() != owner { return None; }
-        let mut launched = false;
+        let mut pinned = false;
         for (vm, page_pool_index) in banks.iter_mut().enumerate() {
             if owners[vm].owner() != owner { continue; }
-            launched |= created(VmId(vm));
+            pinned |= created(VmId(vm));
             if let Some(reservation) = *page_pool_index {
                 PagePoolReservation::cancel(page_pool_index, issuer, reservation.handle)?;
             }
         }
-        if launched {
+        if pinned {
             // Queue ids and IPC endpoints stay sealed even after backing is returned.
             *state_entry = ContainerState::Retired;
         } else {
@@ -612,4 +612,23 @@ fn exhausted_container_tokens_never_wrap() {
     let last = table.create(VmId(0), &ContainerMembership::empty()).unwrap();
     assert_eq!(table.create(VmId(1), &ContainerMembership::empty()), None);
     assert_eq!(table.active(last), Some(VmId(0)));
+}
+
+#[test]
+fn released_private_members_reuse_the_same_namespaces_with_fresh_tokens() {
+    let mut table = ContainerTable::<2>::new();
+    let owners = [const { ContainerMembership::empty() }; 2];
+    let mut prior = None;
+    for _ in 0..1024 {
+        let token = table.create(VmId(0), &owners[0]).unwrap();
+        owners[1].claim(VmId(0), false, false).unwrap();
+        if let Some(old) = prior {
+            assert_eq!(table.stop(old, |_| false), None);
+        }
+        assert_eq!(table.active(token), Some(VmId(0)));
+        assert_eq!(table.stop(token, |_| false), Some(VmId(0)));
+        table.finish_stop(VmId(0), &owners, &mut [None; 2], &mut RightTable::<1>::new(), |_| false).unwrap();
+        assert!(owners.iter().all(|member| member.owner().is_none()));
+        prior = Some(token);
+    }
 }

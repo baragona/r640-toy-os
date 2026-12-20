@@ -218,6 +218,11 @@ impl ResourceManagerState {
             || CONTAINER_OWNER[vm].owner().is_some() {
             return None;
         }
+        if guest_memory_layout::PRIVATE_ETHERNET && RAM.iter().enumerate().any(|(other, ram)|
+            CONTAINER_OWNER[other].owner().is_some()
+                && core::ptr::eq(ram.rpc_endpoints(), RAM[vm].rpc_endpoints())) {
+            return None;
+        }
         self.containers.create_with_grants(owner, &CONTAINER_OWNER[vm], grants)
     }
 
@@ -268,7 +273,7 @@ impl ResourceManagerState {
                 continue;
             }
             if DOMAIN_KINDS[vm].uses_guest_kernel() {
-                thread_group(vm).wait(|group| group.discard_process());
+                super::process_reclaim::discard(vm);
             }
             let page_pool_index = self.page_pools[vm].map(|lease| lease.page_pool_index);
             if let Some(pages) = EPTS[vm].wait(|ept| ept.reclaim(&RAM[vm], page_pool_index))? {
@@ -287,6 +292,7 @@ impl ResourceManagerState {
                 self.vmcs_assignments.release(id)?;
             }
         }
+        let mut reusable = false;
         // All member EPTs are gone. A service table may only be scrubbed
         // when no other container has a mapping into its private pages.
         for (vm, ram) in RAM.iter().enumerate() {
@@ -302,6 +308,17 @@ impl ResourceManagerState {
                 endpoints.reset_retired();
                 thread_group::release_deferred_helpers(endpoints);
                 if self.created[QUEUE_BASES[vm]] { endpoints.withdraw_ethernet()?; }
+                reusable = guest_memory_layout::PRIVATE_ETHERNET;
+
+            }
+        }
+        if reusable {
+            for vm in 0..VM_COUNT {
+                if !same_container(vm, owner) { continue; }
+                self.created[QUEUE_BASES[vm]..QUEUE_BASES[vm + 1]].fill(false);
+                VM_SCHEDULES[vm].last_tsc.store(0, Ordering::Relaxed);
+                VM_SCHEDULES[vm].placement.store(0, Ordering::Release);
+                VM_SCHEDULES[vm].quantum.store(0, Ordering::Release);
             }
         }
         super::HANDOFFS[owner].reclaim();
@@ -478,6 +495,10 @@ impl ResourceManagerState {
         }
         let _closed = VM_SCHEDULES[vm].translations.stop(start_application_processors::kick);
         let pointer = if is_leader {
+            VM_SCHEDULES[vm].exit_code.store(u32::MAX, Ordering::Relaxed);
+            if DOMAIN_KINDS[vm].uses_guest_kernel() {
+                super::process_reclaim::prepare(vm);
+            }
             if let Some(reservation) = self.page_pools[vm] {
                 RAM[vm].assign_page_pool(reservation.page_pool_index)?;
                 RAM[vm].set_heap_budget(reservation.heap);

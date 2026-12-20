@@ -74,9 +74,10 @@ pub const EXEC_FAULTED: u32 = 257;
 pub const ATTACH_SERVICE_VM: u32 = 0x4400_0000;
 // Repeat while the return value counts live vCPUs. Zero completes teardown:
 // revoke rights and storage, release threads, scrub RAM and return
-// memory banks and VMCS slots. A group that never created a VM can be
-// created again with a fresh token. Launched groups keep their VM identities,
-// queue IDs and IPC endpoints sealed until reboot.
+// memory banks and VMCS storage. Only groups with fully withdrawn private
+// endpoints can reuse launched VM identities. Recreating a group issues
+// a fresh token. A service cannot remap a withdrawn stream until the old
+// peer also withdraws and the monitor scrubs both ends.
 pub const STOP_CONTAINER: u32 = 0x4500_0000;
 
 /// Manager-issued identity. Zero and error replies are never valid IDs.
