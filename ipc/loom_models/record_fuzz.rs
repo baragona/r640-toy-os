@@ -73,7 +73,7 @@ fuzz_target!(|input: &[u8]| {
             }
         }
         let members = u32::from(writer) | (u32::from(live[0]) << 1) | (u32::from(live[1]) << 2);
-        assert_eq!(control.snapshot(), shared_region::RegionSnapshot { members, epoch: 4 - members.count_ones() });
+        assert_eq!(control.snapshot(), shared_region::RegionSnapshot { members, generation: 4 - members.count_ones() });
         if live == [true, true] {
             assert_eq!(tx.room(), Ok(bytes.len() - queues[0].len().max(queues[1].len())));
         }

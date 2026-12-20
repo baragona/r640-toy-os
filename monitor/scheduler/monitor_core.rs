@@ -94,7 +94,7 @@ fn run_core(
         .flatten();
     let mut last_tick = 0;
     loop {
-        let before = BELLS.epoch.load(Ordering::Acquire);
+        let before = BELLS.generation.load(Ordering::Acquire);
         if core == 0 {
             if let Some((seconds, nanos)) = tsc_ticks::clock(1) {
                 let ms = seconds * 1000 + nanos / 1_000_000;
@@ -182,7 +182,7 @@ fn run_core(
                 }
             }
         } else if let Some(sleeper) = &sleeper {
-            if sleeper.wait_for_store(&BELLS.epoch, before) && DIAGNOSTIC {
+            if sleeper.wait_for_store(&BELLS.generation, before) && DIAGNOSTIC {
                 IDLE_RETURNS.fetch_add(1, Ordering::Relaxed);
             }
         } else {

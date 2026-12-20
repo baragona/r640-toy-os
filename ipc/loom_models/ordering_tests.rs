@@ -82,7 +82,7 @@ fn departing_reader_can_delay_only_the_racing_publication() {
         let exit = thread::spawn(move || peer.depart(2));
         let first = tx.broadcast(&control, &[2]).unwrap().unwrap();
         exit.join().unwrap();
-        assert_eq!(control.snapshot(), shared_region::RegionSnapshot { members: 3, epoch: 2 });
+        assert_eq!(control.snapshot(), shared_region::RegionSnapshot { members: 3, generation: 2 });
         assert_eq!(tx.broadcast(&control, &[2]), Ok(Some(1 - first)));
         let rx = byte_ring::RingReader { bytes: &bytes, head: &head, cursor: &live };
         let mut out = [0];
@@ -92,7 +92,7 @@ fn departing_reader_can_delay_only_the_racing_publication() {
 }
 
 #[test]
-fn simultaneous_departures_advance_epoch_once_per_member() {
+fn simultaneous_departures_advance_generation_once_per_member() {
     loom::model(|| {
         let control = Arc::new(shared_region::RegionControl::new(0b111));
         let peer = control.clone();
@@ -101,9 +101,9 @@ fn simultaneous_departures_advance_epoch_once_per_member() {
         control.depart(0);
         let state = control.snapshot();
         assert_eq!(state.members & 1, 0);
-        assert_eq!(state.epoch, 4 - state.members.count_ones());
+        assert_eq!(state.generation, 4 - state.members.count_ones());
         exit.join().unwrap();
-        assert_eq!(control.snapshot(), shared_region::RegionSnapshot { members: 4, epoch: 3 });
+        assert_eq!(control.snapshot(), shared_region::RegionSnapshot { members: 4, generation: 3 });
     });
 }
 
@@ -402,19 +402,19 @@ fn publication_cannot_strand_a_polling_guest() {
 }
 
 #[test]
-fn idle_scan_observes_work_or_a_changed_epoch() {
+fn idle_scan_observes_work_or_a_changed_generation() {
     use loom::sync::atomic::Ordering::Acquire;
     loom::model(|| {
         let bells = Arc::new(vcpu_doorbells::VcpuDoorbells::<2>::new());
         bells.park_socket(33);
         let sender = bells.clone();
         let wake = thread::spawn(move || assert!(sender.wake_socket(33)));
-        let before = bells.epoch.load(Acquire);
+        let before = bells.generation.load(Acquire);
         let idle = bells.is_sleeping(33);
         wake.join().unwrap();
-        // An epoch sampled after the wake must already expose the work.
+        // A generation sampled after the wake must already expose the work.
         // Otherwise MONITOR's recheck or the subsequent store wakes us.
-        assert!(!idle || bells.epoch.load(Acquire) != before);
+        assert!(!idle || bells.generation.load(Acquire) != before);
     });
 }
 

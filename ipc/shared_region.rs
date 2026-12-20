@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![forbid(unsafe_code)]
-// Membership/epoch control word for static shared regions and broadcast byte_rings;
+// Membership/generation control word for static shared regions and broadcast byte_rings;
 // the monitor records departures so survivors stop waiting on them.
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
 #[cfg(not(loom))]
 use core::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
 
-// One atomic snapshot prevents mixing an old membership with a new epoch.
+// One atomic snapshot prevents mixing an old membership with a new generation.
 // Static grants only lose members, so at most 32 increments are possible.
 // Loom models ordering only. Its coroutine stack cannot hold page-aligned values.
 #[cfg_attr(not(loom), repr(C, align(4096)))]
 pub struct RegionControl(AtomicU64);
-const EPOCH: u64 = 1 << 32;
+const GENERATION_STEP: u64 = 1 << 32;
 const PAIR: u32 = 0b11;
 #[cfg(not(loom))]
 const _: () = assert!(core::mem::size_of::<RegionControl>() == 4096
@@ -21,7 +21,7 @@ const _: () = assert!(core::mem::size_of::<RegionControl>() == 4096
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RegionSnapshot {
     pub members: u32,
-    pub epoch: u32,
+    pub generation: u32,
 }
 
 impl RegionSnapshot {
@@ -33,27 +33,27 @@ impl RegionControl {
     #[cfg(not(loom))]
     pub const fn new(members: u32) -> Self {
         assert!(members.count_ones() >= 2);
-        Self(AtomicU64::new(EPOCH | members as u64))
+        Self(AtomicU64::new(GENERATION_STEP | members as u64))
     }
 
     #[cfg(loom)]
-    pub fn new(members: u32) -> Self { Self(AtomicU64::new(EPOCH | members as u64)) }
+    pub fn new(members: u32) -> Self { Self(AtomicU64::new(GENERATION_STEP | members as u64)) }
 
     #[cfg(not(loom))]
     pub const fn pair() -> Self { Self::new(PAIR) }
 
     pub fn snapshot(&self) -> RegionSnapshot {
         let word = self.0.load(Acquire);
-        RegionSnapshot { members: word as u32, epoch: (word >> 32) as u32 }
+        RegionSnapshot { members: word as u32, generation: (word >> 32) as u32 }
     }
 
-    pub fn pair_live(&self) -> bool { self.snapshot() == (RegionSnapshot { members: PAIR, epoch: 1 }) }
+    pub fn pair_live(&self) -> bool { self.snapshot() == (RegionSnapshot { members: PAIR, generation: 1 }) }
 
     // Monitor only. Simultaneous exits may arrive on different cores.
     pub fn depart(&self, member: u32) {
         let Some(bit) = 1u32.checked_shl(member) else { return };
         let _ = self.0.fetch_update(AcqRel, Acquire, |old| {
-            (old & bit as u64 != 0).then(|| (old & !(bit as u64)) + EPOCH)
+            (old & bit as u64 != 0).then(|| (old & !(bit as u64)) + GENERATION_STEP)
         });
     }
 }
@@ -114,12 +114,12 @@ fn broadcast_detaches_only_departed_readers() {
 
 #[cfg(not(loom))]
 #[test]
-fn concurrent_departures_change_epoch_once_per_member() {
+fn concurrent_departures_change_generation_once_per_member() {
     let page = RegionControl::new(0b111);
     std::thread::scope(|s| {
         for i in [0, 2, 0, 32, 2] { let p = &page; s.spawn(move || p.depart(i)); }
     });
-    assert_eq!(page.0.load(Acquire), 3 * EPOCH | 2);
+    assert_eq!(page.0.load(Acquire), 3 * GENERATION_STEP | 2);
     assert!(page.snapshot().closed());
     assert!(!page.pair_live());
 }
@@ -131,7 +131,7 @@ fn a_departure_invalidates_the_snapshot_without_closing_surviving_peers() {
     let initial = page.snapshot();
     page.depart(2);
     let remaining = page.snapshot();
-    assert_eq!(remaining, RegionSnapshot { members: PAIR, epoch: initial.epoch + 1 });
+    assert_eq!(remaining, RegionSnapshot { members: PAIR, generation: initial.generation + 1 });
     assert!(!remaining.closed());
     assert!(!page.pair_live()); // A three-party region cannot become a fresh pair.
     page.depart(2);
@@ -139,7 +139,7 @@ fn a_departure_invalidates_the_snapshot_without_closing_surviving_peers() {
     page.depart(0);
     assert!(page.snapshot().closed());
     page.depart(1);
-    assert_eq!(page.snapshot(), RegionSnapshot { members: 0, epoch: 4 });
+    assert_eq!(page.snapshot(), RegionSnapshot { members: 0, generation: 4 });
 }
 
 // Membership only shrinks. A different reader leaving cannot invalidate

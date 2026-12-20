@@ -17,9 +17,9 @@ pub fn ticks_for_us(us: u64) -> u64 {
     PER_MS.load(Relaxed).saturating_mul(us) / 1000
 }
 
-pub fn initialize(start: u64, end: u64, epoch: Option<u64>) {
+pub fn initialize(start: u64, end: u64, boot_unix_seconds: Option<u64>) {
     BASE.store(start, Relaxed);
-    UNIX_SECONDS.store(epoch.unwrap_or(0), Relaxed);
+    UNIX_SECONDS.store(boot_unix_seconds.unwrap_or(0), Relaxed);
     PER_MS.store(end.saturating_sub(start) / 20, Relaxed);
 }
 
@@ -35,7 +35,7 @@ pub fn clock(id: u64) -> Option<(u64, u64)> {
     Some((base + ms / 1000, (ms % 1000) * 1_000_000))
 }
 
-pub fn epoch(t: &uefi_raw::time::Time) -> Option<u64> {
+pub fn unix_seconds(t: &uefi_raw::time::Time) -> Option<u64> {
     // The lab RTC uses UTC. Decline other firmware time zones.
     if !matches!(t.time_zone, 0 | 2047)
         || !(1970..=9999).contains(&t.year)

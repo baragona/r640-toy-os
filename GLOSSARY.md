@@ -32,8 +32,7 @@ the old one.
 | launch_grants | Grants a process receives at launch: endpoints, memory, thread budget and exec permission | =processbinding =process_grants =processgrants | |
 | image_budget | Image layout selection, thread and reply budgets and exec permission used to derive process grants | =image_grant =imagegrant | |
 | process_state | Runtime lifecycle of a process, kept separate from its grants | | |
-| generation | Counter that makes stale IDs and grants detectable | | |
-| epoch | Counter invalidating earlier grants or memberships. Merges into generation | | generation |
+| generation | Counter detecting stale IDs, changed membership or a wake since a queue scan | =epoch | |
 | container | Domain running one OCI workload | | |
 | shim | Ring-0 Linux ABI layer inside a container: the container's library OS | | guest_kernel |
 | process | Linux address space and its process state | | |

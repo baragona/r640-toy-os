@@ -268,7 +268,7 @@ pub fn time(dst: u64, seconds: u64, write: impl FnOnce(u64, u64) -> bool) -> i64
 }
 
 #[test]
-fn time_optionally_copies_the_same_epoch_it_returns() {
+fn time_optionally_copies_the_same_unix_time_it_returns() {
     assert!(handles_syscall(TIME));
     assert_eq!(time(0, 1, |_, _| panic!()), 1);
     assert_eq!(time(42, 1, |dst, sec| (dst, sec) == (42, 1)), 1);

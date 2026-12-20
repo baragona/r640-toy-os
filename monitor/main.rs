@@ -258,10 +258,10 @@ impl FirmwareBoot<'_> {
         let delay_status = unsafe { (self.services.stall)(20_000) };
         let end = tsc_ticks::read();
         if delay_status == Status::SUCCESS {
-            let epoch = (time_status == Status::SUCCESS)
-                .then(|| tsc_ticks::epoch(&time))
+            let boot_unix_seconds = (time_status == Status::SUCCESS)
+                .then(|| tsc_ticks::unix_seconds(&time))
                 .flatten();
-            tsc_ticks::initialize(start, end, epoch);
+            tsc_ticks::initialize(start, end, boot_unix_seconds);
         }
         if start_application_processors::enabled() {
             start_application_processors::reserve(self.services, ap_entry).ok_or(Status::OUT_OF_RESOURCES)?;

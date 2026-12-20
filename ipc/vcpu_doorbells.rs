@@ -9,28 +9,28 @@ use core::sync::atomic::{AtomicU64, Ordering};
 // Both bits for a vCPU live in one atomic word so a signal racing with
 // wait is either consumed immediately or leaves a wakeup pending.
 pub const DOORBELLS_PER_WORD: usize = u32::BITS as usize;
-// MONITOR watches a range, not just the epoch word. Keep ordinary park
+// MONITOR watches a range, not just the generation word. Keep ordinary park
 // and acknowledgement writes off the line that wakes every idle core.
 #[repr(align(128))]
 struct DoorbellStates<const BANKS: usize>([AtomicU64; BANKS]);
 
 #[repr(C)]
 pub struct VcpuDoorbells<const BANKS: usize> {
-    pub epoch: AtomicU64,
+    pub generation: AtomicU64,
     states: DoorbellStates<BANKS>,
 }
 impl<const BANKS: usize> VcpuDoorbells<BANKS> {
     #[cfg(loom)]
     pub fn new() -> Self {
         Self {
-            epoch: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
             states: DoorbellStates(core::array::from_fn(|_| AtomicU64::new(0))),
         }
     }
     #[cfg(not(loom))]
     pub const fn new() -> Self {
         Self {
-            epoch: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
             states: DoorbellStates([const { AtomicU64::new(0) }; BANKS]),
         }
     }
@@ -43,10 +43,10 @@ impl<const BANKS: usize> VcpuDoorbells<BANKS> {
     pub fn is_sleeping(&self, id: usize) -> bool {
         self.sleeping(id / DOORBELLS_PER_WORD) & (1 << (id % DOORBELLS_PER_WORD)) != 0
     }
-    // Idle cores sample epoch before scanning all banks. A waker publishes
+    // Idle cores sample generation before scanning all banks. A waker publishes
     // its state first and then changes the line observed by MONITOR/MWAIT.
     pub fn tick(&self) {
-        self.epoch.fetch_add(1, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
     }
     pub fn ring(&self, id: usize) {
         let (state, bit) = self.bank_and_bit(id);

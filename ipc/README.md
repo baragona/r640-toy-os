@@ -100,9 +100,9 @@ yield until a notification or the next millisecond tick. A quiet guest parks
 again after one rescan. This bounds the wait for another poll when DMA or
 a stream cursor advances without an explicit notification.
 
-Secondary cores sample the wake epoch before scanning runnable queues. On
-CPUs with MONITOR/MWAIT they arm the monitor and recheck the epoch before
-sleeping. The epoch occupies its own 128-byte block so parking one vCPU
+Secondary cores sample the wake generation before scanning runnable queues. On
+CPUs with MONITOR/MWAIT they arm the monitor and recheck the generation before
+sleeping. The generation occupies its own 128-byte block so parking one vCPU
 doesn't wake other cores just by changing a neighboring bit.
 
 Core zero still polls the clock and wakes the pool every millisecond.
@@ -124,10 +124,10 @@ never consumes a reply, and the next tick retries a missed notification.
 
 Each private pair also shares one monitor-owned control page. Only the
 participating network and file services map it, read-only through EPT. The low 32 bits
-of one atomic word hold membership, the high 32 bits the epoch. Both members
-start live at epoch one. A service retirement clears its bit and increments
-the epoch in one operation. Duplicate exits do nothing. Membership can only
-shrink, so the epoch cannot wrap. Local streams check for the original pair
+of one atomic word hold membership, the high 32 bits the generation. Both members
+start live at generation one. A service retirement clears its bit and increments
+the generation in one operation. Duplicate exits do nothing. Membership can only
+shrink, so the generation cannot wrap. Local streams check for the original pair
 before and after copying. A reader that observes closure discards the copy
 without advancing its cursor. Departure ends every byte ring, even with unread data.
 An ordinary stream shutdown still allows draining. These pages stay reserved
@@ -142,22 +142,22 @@ pinned pages and does not provide dynamic revocation.
 ## Dynamic membership and parking (target contract)
 
 The monitor owns a separate read-only-to-members control page with membership,
-a nonrepeating epoch and terminal state. Bind rights to region, epoch, member
+a nonrepeating generation and terminal state. Bind rights to region, generation, member
 identity and page set. Validate capability and rights on join, leave,
 transfer and revoke. Serialize changes, quiesce affected peers, withdraw stale
-translations on every relevant core, then release-publish the next epoch
-and notify waiters. Reject stale handles and retire on epoch exhaustion.
+translations on every relevant core, then release-publish the next generation
+and notify waiters. Reject stale handles and retire on generation exhaustion.
 A device grant also requires DMA quiescence and VT-d invalidation before
 reassignment. Never repurpose a page until access has ended and it is scrubbed.
 
 On member death, revoke its grant and close affected byte rings from the monitor
-control page. Readers acquire the epoch and closure before and after copying,
+control page. Readers acquire the generation and closure before and after copying,
 discard on change, and never consult a dead peer for a final length. Graceful
 stream shutdown instead release-publishes EOF after the last data, which
 readers can drain. Do not infer death from a peer-written shutdown flag.
 
 For parking, spin briefly, arm a receiver-owned wait word, then recheck the
-event and epoch before sleeping. The sender publishes before checking the
+event and generation before sleeping. The sender publishes before checking the
 wait word. Use a sequentially consistent store/load handshake on both sides
 or an equivalent full barrier. Release/acquire on different words alone
 does not prevent a lost wake. The monitor must serialize queueing with wake
@@ -216,6 +216,6 @@ The framing belongs to the test driver. The byte ring carries bytes.
 - [rpc_endpoint.rs](guest_memory_layout/rpc_endpoint.rs): RPC endpoint over a byte ring pair.
 - [service_request_encoding.rs](service_request_encoding.rs): wire format for syscalls forwarded to the service.
 - [shared_memory_mappings.rs](../guest_build/shared_memory_mappings.rs): linker-placed statics naming the shared pages per role.
-- [shared_region.rs](shared_region.rs): membership/epoch control for static shared regions and broadcast byte rings.
+- [shared_region.rs](shared_region.rs): membership/generation control for static shared regions and broadcast byte rings.
 - [unprivileged_identity.rs](../abi/unprivileged_identity.rs): the single unprivileged uid/gid used by shim and service.
 - [loom_models/](loom_models/README.md): Loom ordering models and a record fuzzer for these files.

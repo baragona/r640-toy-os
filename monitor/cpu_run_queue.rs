@@ -329,9 +329,9 @@ fn independent_parked_entries_and_early_notifications() {
     bells.wait(65);
     assert_eq!([0, 1, 2, 3].map(|vm_index| bells.sleeping(vm_index)), [2, 1, 0, 1 << 31]);
     bells.park_socket(67);
-    let before = bells.epoch.load(Ordering::Acquire);
+    let before = bells.generation.load(Ordering::Acquire);
     assert!(bells.wake_socket(67));
-    assert_ne!(bells.epoch.load(Ordering::Acquire), before);
+    assert_ne!(bells.generation.load(Ordering::Acquire), before);
     assert!(!bells.wake_socket(67));
     assert_eq!(bells.sleeping(2), 0);
 }
