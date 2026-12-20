@@ -84,3 +84,33 @@ Reserve the complete budget and fresh grants before publishing a clone.
 Return a capacity error if the clean pool is empty. Charge scrubbing to
 teardown and return resources to the pool only after fencing and clearing
 them. See the [clone acceptance test](container_clone.md).
+
+## QEMU request channel
+
+For a private x86-64 QEMU test, give the machine a fresh owner-only 2 GiB
+RAM file with `-m 2G -object memory-backend-file,id=mem,mem-path=ram,share=on,size=2G -numa node,memdev=mem`.
+Capture COM1 in a fresh `serial.log` with monitor serial diagnostics enabled.
+Keep both files on the trusted host. Access to the RAM file gives full
+control over the VM. Never expose the file or use a log from another boot.
+
+Once the manager announces its control ring, run
+`python3 diagnostics/qemu_control.py ram serial.log request.json layout`
+on that host with a [launch request](container_clone.md) and an OCI
+layout. The current receive window is 128 KiB including the request. The
+client sends a little-endian u64 JSON byte count, the JSON and the original
+OCI frame. The host publishes the ring position before changing the wake
+byte. The manager snapshots the frame, acknowledges it and publishes a
+separate completion byte after storing the result.
+
+A verified reply only confirms receipt, request decoding and verification
+of the manifest, configuration and compressed layer digests. It does not
+claim unpacking, reservation, execution or cloning. A base boot still
+starts the build-time workload. Large images still need streaming into
+storage sized by the import budget.
+
+On an isolated QEMU/KVM boot on the R640, the running manager verified a
+12,471-byte request carrying the amd64 musl HTTP OCI image. It rejected a
+five-byte request and a changed final layer byte, then verified the intact
+request and 260 consecutive repeats across wake-byte rollover. The private
+network boot already had its own workloads. This covers the control channel
+and blob verification only.

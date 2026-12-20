@@ -13,6 +13,7 @@ pub enum LayerError {
     StorageFull,
 }
 
+pub mod control_port;
 pub mod image_index;
 pub mod launch_request;
 pub mod layer_decoder;

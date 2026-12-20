@@ -156,3 +156,10 @@ fn launch_grants_are_independent_of_namespace_bits() {
     }
     assert_eq!(ContainerGrants::decode_launch(1 << 26), None);
 }
+
+// The trusted host publishes one request at a time to manager-private RAM.
+// The first two bytes are the host wake generation and manager completion.
+// They are separate from the ring counters so the monitor observes only u8s.
+pub const REGISTER_CONTROL: u32 = 0x4000_9200;
+pub const CONTROL_BYTES: usize = 128 * 1024;
+pub const CONTROL_HEADER: usize = 16;

@@ -45,6 +45,25 @@ pub(super) static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(
     authority: RightTable::new(),
 });
 static MANAGER_RAM: GuestRam = GuestRam::new();
+static CONTROL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn register_control(addr: usize) -> Option<()> {
+    use toy_abi::resource_manager_calls::{CONTROL_BYTES, CONTROL_HEADER};
+    if addr == 0 || addr % 4 != 0 { return None; }
+    let bytes = MANAGER_RAM.low_bytes(addr, CONTROL_HEADER + CONTROL_BYTES)?;
+    CONTROL.compare_exchange(0, addr, Ordering::Release, Ordering::Relaxed).ok()?;
+    // Serial output is visible only to the host. No physical address is
+    // returned to the guest or published in the container's memory.
+    serial_progress_log::record(b"control", bytes.as_ptr() as usize, CONTROL_BYTES as u32);
+    Some(())
+}
+
+pub(super) fn control_pending() -> bool {
+    let addr = CONTROL.load(Ordering::Acquire);
+    addr != 0 && MANAGER_RAM.low_bytes(addr, 2).is_some_and(|bytes|
+        bytes[0].load(Ordering::Acquire) != bytes[1].load(Ordering::Acquire))
+}
+
 impl ResourceManagerState {
     pub(super) fn configure(&mut self, hw: &vmx::VmxHardware, capacities: [usize; ORIGINAL_VMS]) -> Option<()> {
         self.authority.install(WAIT_HANDLE as usize, GrantRight::Wait)?;
@@ -399,6 +418,11 @@ impl ResourceManagerState {
         }
         let op = self.cpu.regs.gpr[0] as u32;
         let value = self.cpu.regs.gpr[2] as u32;
+        if op == toy_abi::resource_manager_calls::REGISTER_CONTROL {
+            self.cpu.regs.gpr[..4].fill(0);
+            if register_control(value as usize).is_none() { self.cpu.regs.gpr[0] = u64::from(u32::MAX); }
+            return vmx::advance();
+        }
         let (result, secondary_result) = match RuntimeRequest::decode(&self.authority, op, value) {
             Some(request) => self.runtime_call(hw, request)?,
             None => self.handle_right_call(nic, op, value)?,

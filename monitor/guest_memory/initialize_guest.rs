@@ -350,6 +350,7 @@ impl ExtendedPageTable {
             }
             DomainKind::Service if guest_memory_layout::LAUNCH.auxiliary.has_fork_group() || guest_memory_layout::LAUNCH.container => 160 * 1024,
             DomainKind::Service => 96 * 1024, // network queues and per-thread pending I/O
+            DomainKind::ResourceManager => resource_manager_calls::CONTROL_BYTES + 80 * 1024,
             _ => 32 * 1024,
         };
         let top = STACK_TOP;

@@ -23,3 +23,4 @@ options; production images reject them.
 - [container_clone.md](container_clone.md) defines cold and warm clone measurements.
 - [container_clone.py](container_clone.py) checks latency samples against the warm target.
 - [test_container_clone.py](test_container_clone.py) checks percentile boundaries and incomplete samples.
+- [qemu_control.py](qemu_control.py) sends a request through a private QEMU shared RAM file. See [runtime deployment](runtime_deployment.md).

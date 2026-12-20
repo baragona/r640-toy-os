@@ -112,6 +112,9 @@ fn run_cpu(
         };
         let runnable = |vm: usize, id: usize| {
             if vm == MANAGER_BANK {
+                if BELLS.is_sleeping(id) && super::manager_dispatch::control_pending() {
+                    BELLS.ring(id);
+                }
                 return !BELLS.is_sleeping(id);
             }
             if cpu_index == 0 && BELLS.is_sleeping(id) {

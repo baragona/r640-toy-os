@@ -422,3 +422,32 @@ fn launch_sources_are_exclusive_and_budgets_are_required() {
         assert!(decode_launch(invalid.as_bytes()).is_none(), "{invalid}");
     }
 }
+
+#[test]
+fn control_ring_validates_deployment_and_recovers_after_bad_input() {
+    use control_port::{ControlPort, ControlResult};
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    use toy_ipc::byte_ring::RingWriter;
+    let port = ControlPort::EMPTY;
+    let writer = RingWriter {
+        bytes: &port.bytes, published: &port.published, readers: [&port.acknowledged],
+    };
+    let send = |seq, packet: &[u8], expected: ControlResult| {
+        assert!(writer.write_frame(packet, &port.length, || {}));
+        port.wake.store(seq, Release);
+        port.receive(&mut [0; 4096]);
+        assert_eq!(port.completed.load(Acquire), seq);
+        assert_eq!(port.result.load(Acquire), expected as u8);
+    };
+    let doc = manifest(CONFIG, &[b"layer"]);
+    let request = format!(r#"{{"source":{{"run":"{}"}},"budget":{{"memory_pages":256,"writable_pages":0,"vcpus":1}}}}"#, digest(doc.as_bytes()));
+    let mut packet = Vec::from((request.len() as u64).to_le_bytes());
+    packet.extend_from_slice(request.as_bytes());
+    packet.extend(frame(doc.as_bytes(), CONFIG, &[b"layer"]));
+    send(1, &[], ControlResult::InvalidRequest);
+    send(2, &packet, ControlResult::Verified);
+    *packet.last_mut().unwrap() ^= 1;
+    send(3, &packet, ControlResult::InvalidImage);
+    *packet.last_mut().unwrap() ^= 1;
+    send(4, &packet, ControlResult::Verified);
+}
