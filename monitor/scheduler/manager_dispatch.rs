@@ -282,6 +282,19 @@ impl ResourceManagerState {
                 self.vmcs_assignments.release(id)?;
             }
         }
+        // All member EPTs are gone. A service table may only be scrubbed
+        // when no other container has a mapping into its private pages.
+        for (vm, ram) in RAM.iter().enumerate() {
+            if DOMAIN_KINDS[vm] != DomainKind::Service || !same_container(vm, owner) {
+                continue;
+            }
+            let endpoints = ram.rpc_endpoints();
+            let shared = RAM.iter().enumerate().any(|(other, guest)| {
+                self.created[QUEUE_BASES[other]] && !same_container(other, owner)
+                    && core::ptr::eq(guest.rpc_endpoints(), endpoints)
+            });
+            if !shared { endpoints.reset_retired(); }
+        }
         super::HANDOFFS[owner].reclaim();
         self.exec_receipts[owner] = vcpu_lifecycle::ExecReceipt::new();
         self.containers.finish_stop(

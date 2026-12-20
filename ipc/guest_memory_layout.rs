@@ -47,22 +47,6 @@ const _: () = assert!(PACKAGE_DESCRIPTIONS < CLOSE_ON_EXEC as usize);
 // Each live handle or queued descriptor owns one reference. A service
 // queues one batch per event object and can be preparing one more.
 const _: () = assert!(PACKAGE_HANDLES * PROCESS_TABLES + (EVENT_OBJECTS + 1) * RIGHTS_LIMIT < u32::MAX as usize);
-struct PackageShard {
-    handles: [[AtomicU32; PACKAGE_HANDLES]; TABLES_PER_PAGE],
-    descriptions: [AtomicU64; DESCRIPTIONS_PER_PAGE],
-    references: [AtomicU32; DESCRIPTIONS_PER_PAGE],
-}
-impl PackageShard {
-    const fn new() -> Self {
-        Self {
-            handles: [const { [const { AtomicU32::new(0) }; PACKAGE_HANDLES] }; TABLES_PER_PAGE],
-            descriptions: [const { AtomicU64::new(0) }; DESCRIPTIONS_PER_PAGE],
-            references: [const { AtomicU32::new(0) }; DESCRIPTIONS_PER_PAGE],
-        }
-    }
-}
-
-
 // Guests may observe process state but cannot publish it. EPT enforces
 // this even for raw guest stores. Host tests also simulate the monitor.
 mod process_state {
@@ -104,34 +88,68 @@ pub const FILE_PAGES: usize = LAUNCH.shared_file_pages.resolve(0, u16::MAX as us
 pub const PRIVATE_SNAPSHOT: u64 = 1 << 32;
 const PATH_BYTES: usize = 256;
 const FILE_REFS: usize = FILE_PAGES.div_ceil(SOCKET_ENDPOINTS);
+// Keep every byte addressable, including the unused tail. Guest writers
+// can fill padding too. Group fields by alignment and reject any hidden gap.
+const RPC_RESERVED_BYTES: usize = 4096
+    - 8 * (3 + DESCRIPTIONS_PER_PAGE)
+    - 4 * (9 + DESCRIPTIONS_PER_PAGE + PACKAGE_HANDLES * TABLES_PER_PAGE)
+    - 2 * FILE_REFS
+    - MAX_FRAME - PATH_BYTES - 5;
 #[repr(C, align(4096))]
 pub struct RpcPage {
     published: AtomicU32,
     acknowledged: AtomicU32,
     interrupted: AtomicU64, // valid bit and generation of one interrupted blocking read
+    pub realtime_ms: AtomicU64, // Service wall clock, published on endpoint zero.
+    pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
+    package_descriptions: [AtomicU64; DESCRIPTIONS_PER_PAGE],
+    package_references: [AtomicU32; DESCRIPTIONS_PER_PAGE],
+    package_handles: [[AtomicU32; PACKAGE_HANDLES]; TABLES_PER_PAGE],
     length: AtomicU32,
-    payload: [AtomicU8; MAX_FRAME],
-    pub canary: AtomicU8,
-    pub writer_closed: AtomicU8,
-    pub waiting_for_reply: AtomicU8,
-    // Only the monitor writes these fields on the socket call page.
-    pub file_table: PublishedValue<AtomicU8>,
     pub inherited_pid: AtomicU32, // reply page: file descriptors installed by the service
     pub fork_vm_program: PublishedValue<AtomicU32>, // one-based executable grant, zero before exec
     pub service_generation: PublishedValue<AtomicU32>, // primary call page: new supervised prefork process
     pub exited_generation: PublishedValue<AtomicU32>, // primary call page: release this process's file table after fork inheritance
     pub fork_generation: PublishedValue<AtomicU32>, // published before parent or child returns to userspace
     pub vfork_generation: PublishedValue<AtomicU32>, // child borrowing this process address space, including its exec phase
-    packages: PackageShard,
-    pub fork_parent_table: PublishedValue<AtomicU8>,
-    // Length-prefixed working directory on worker replies.
-    working_directory: [AtomicU8; PATH_BYTES],
     pub mapped_files: [AtomicU16; FILE_REFS],
-    pub realtime_ms: AtomicU64, // Service wall clock, published on endpoint zero.
-    pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
+    payload: [AtomicU8; MAX_FRAME],
+    pub canary: AtomicU8,
+    pub writer_closed: AtomicU8,
+    pub waiting_for_reply: AtomicU8,
+    pub file_table: PublishedValue<AtomicU8>,
+    pub fork_parent_table: PublishedValue<AtomicU8>,
+    working_directory: [AtomicU8; PATH_BYTES],
+    reserved: [AtomicU8; RPC_RESERVED_BYTES],
 }
 const _: () = assert!(core::mem::size_of::<RpcPage>() == 4096);
+const _: () = assert!(core::mem::offset_of!(RpcPage, reserved) + RPC_RESERVED_BYTES == 4096);
 impl RpcPage {
+    /// The monitor has withdrawn all guest mappings of this private page.
+    /// Reinitialize before publishing a new owner through admission.
+    #[cfg(not(target_os = "none"))]
+    pub fn reset_retired(&self) {
+        for word in [&self.interrupted, &self.realtime_ms, &self.monotonic_ms]
+            .into_iter().chain(&self.package_descriptions)
+        {
+            word.store(0, Relaxed);
+        }
+        for word in [&self.published, &self.acknowledged, &self.length, &self.inherited_pid,
+                     &*self.fork_vm_program, &*self.service_generation, &*self.exited_generation,
+                     &*self.fork_generation, &*self.vfork_generation]
+            .into_iter().chain(&self.package_references).chain(self.package_handles.iter().flatten())
+        {
+            word.store(0, Relaxed);
+        }
+        for word in &self.mapped_files { word.store(0, Relaxed); }
+        for byte in [&self.canary, &self.writer_closed, &self.waiting_for_reply, &*self.fork_parent_table]
+            .into_iter().chain(&self.payload).chain(&self.working_directory).chain(&self.reserved)
+        {
+            byte.store(0, Relaxed);
+        }
+        self.file_table.store(u8::MAX, Relaxed);
+    }
+
     // The service publishes the worker cwd before acknowledging inheritance
     // or a directory change. Workers run a single thread during exec.
     pub fn publish_exec_cwd(&self, path: &[u8]) {
@@ -170,12 +188,34 @@ impl RpcPage {
             exited_generation: PublishedValue::new(AtomicU32::new(0)),
             fork_generation: PublishedValue::new(AtomicU32::new(0)),
             vfork_generation: PublishedValue::new(AtomicU32::new(0)),
-            packages: PackageShard::new(),
+            package_handles: [const { [const { AtomicU32::new(0) }; PACKAGE_HANDLES] }; TABLES_PER_PAGE],
+            package_descriptions: [const { AtomicU64::new(0) }; DESCRIPTIONS_PER_PAGE],
+            package_references: [const { AtomicU32::new(0) }; DESCRIPTIONS_PER_PAGE],
+            reserved: [const { AtomicU8::new(0) }; RPC_RESERVED_BYTES],
             realtime_ms: AtomicU64::new(0),
             monotonic_ms: AtomicU64::new(0),
         }
     }
 }
+#[test]
+fn retired_page_discards_messages_and_process_metadata() {
+    let page = RpcPage::empty();
+    page.published.store(1, Relaxed);
+    page.payload[MAX_FRAME - 1].store(42, Relaxed);
+    page.package_handles[0][0].store(5, Relaxed);
+    page.file_table.store(2, Relaxed);
+    page.fork_generation.store(12, Relaxed);
+    page.publish_exec_cwd(b"/private");
+    for byte in &page.reserved { byte.store(1, Relaxed); }
+    page.reset_retired();
+    assert_eq!(page.published.load(Relaxed), 0);
+    assert_eq!(page.file_table.load(Relaxed), u8::MAX);
+    assert_eq!(page.fork_generation.load(Relaxed), 0);
+    assert_eq!(page.package_handles[0][0].load(Relaxed), 0);
+    assert!(page.payload.iter().chain(&page.working_directory).chain(&page.reserved)
+        .all(|byte| byte.load(Relaxed) == 0));
+}
+
 #[test]
 fn fork_vm_reply_replaces_the_entire_working_directory() {
     let page = RpcPage::empty();

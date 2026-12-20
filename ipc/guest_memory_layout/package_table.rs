@@ -33,13 +33,13 @@ impl<'a> PackageDescriptorPool<'a> {
     pub fn table(self, process: usize) -> Option<PackageTable<'a>> {
         if process >= PROCESS_TABLES { return None; }
         let (page, offset) = self.locate(process, TABLES_PER_PAGE)?;
-        Some(PackageTable { pool: self, handles: &page.packages.handles[offset] })
+        Some(PackageTable { pool: self, handles: &page.package_handles[offset] })
     }
 
     fn entry(self, index: usize) -> Option<(&'a AtomicU64, &'a AtomicU32)> {
         if index >= PACKAGE_DESCRIPTIONS { return None; }
         let (page, offset) = self.locate(index, DESCRIPTIONS_PER_PAGE)?;
-        Some((&page.packages.descriptions[offset], &page.packages.references[offset]))
+        Some((&page.package_descriptions[offset], &page.package_references[offset]))
     }
     /// Called with the single-threaded parent stopped and the child unpublished.
     pub fn inherit(&self, parent: usize, child_table: usize) -> Option<()> {

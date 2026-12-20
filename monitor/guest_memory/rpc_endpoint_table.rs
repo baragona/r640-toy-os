@@ -116,6 +116,18 @@ impl RpcEndpointTable {
         Some(&pair.2[end as usize ^ peer as usize])
     }
 
+    // Only the local RPC pages belong to the service. The EthernetPair
+    // pages have an independent lifetime and may still have a live reader.
+    pub(crate) fn reset_retired(&self) {
+        self.service_wait.notify();
+        self.driver_wait.notify();
+        self.timed_endpoints.visit(|index| self.timed_endpoints.set(index, false));
+        for command in &self.fork_vm_commands {
+            command.wait(|line| *line = CommandLine::new());
+        }
+        for page in &self.pages { page.reset_retired(); }
+    }
+
     pub fn close_ethernet(&self) {
         for grant_index in 0..3 {
             if let Some((pair, end)) = self.grant(grant_index) {
@@ -279,4 +291,21 @@ fn request_only_service_wait_checks_both_sides_of_publication() {
     assert!(TABLE.service_wait.notify());
     TABLE.wait_for_request();
     assert!(!TABLE.service_wait.is_parked());
+}
+
+#[test]
+fn service_retirement_scrubs_local_rpc_without_resetting_shared_ethernet() {
+    static PAIR: EthernetPair = EthernetPair::new();
+    static TABLE: RpcEndpointTable = RpcEndpointTable::with_ethernet(&PAIR, EthernetEnd::First);
+    let call = TABLE.socket_endpoint(0).unwrap();
+    assert!(call.send(&[42; 32]));
+    assert!(!call.has_send_credit());
+    TABLE.set_clock(0, true);
+    TABLE.service_wait.park_until_request(|| false);
+    PAIR.0[0].canary.store(42, Relaxed);
+    TABLE.reset_retired();
+    assert!(call.has_send_credit());
+    assert!(!TABLE.service_wait.is_parked());
+    TABLE.timed_endpoints.visit(|_| panic!("retired timer"));
+    assert_eq!(PAIR.0[0].canary.load(Relaxed), 42);
 }
