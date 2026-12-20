@@ -80,6 +80,38 @@ _start:
  jne bad
  cmpq $512,(%rsp)
  jne bad
+ # Exchange a full-width signal mask outside the direct-copy window.
+ # The monitor returns the new mask in RDX. A 32-bit CPUID wrapper
+ # would truncate it before the next read.
+ mov $9,%eax
+ xor %edi,%edi
+ mov $4096,%esi
+ mov $3,%edx
+ mov $34,%r10d
+ mov $-1,%r8
+ xor %r9d,%r9d
+ syscall
+ test %rax,%rax
+ js bad
+ mov %rax,%rsi
+ movabs $0x1000000000200,%r12
+ mov %r12,(%rsi)
+ mov $2,%edi
+ mov %rsp,%rdx
+ mov $8,%r10d
+ mov $14,%eax
+ syscall
+ test %rax,%rax
+ jne bad
+ cmpq $512,(%rsp)
+ jne bad
+ xor %esi,%esi
+ mov $14,%eax
+ syscall
+ test %rax,%rax
+ jne bad
+ cmp %r12,(%rsp)
+ jne bad
  # Reuse the service request and reply slots for socket(AF_INET, SOCK_STREAM) and close.
  mov $128,%ebp
 2:

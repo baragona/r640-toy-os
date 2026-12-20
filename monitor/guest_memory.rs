@@ -67,7 +67,8 @@ pub(crate) use guest_kernel_local_syscalls::GUEST_KERNEL_ENTRY;
 pub(crate) const GUEST_KERNEL_STACK_TOP: usize = GUEST_KERNEL_ENTRY + 2 * PAGE;
 #[repr(C, align(4096))]
 struct SharedCode([u8; 5 * PAGE]);
-static GUEST_KERNEL: SharedCode = SharedCode(*include_bytes!(env!("GUEST_KERNEL_IMAGE")));
+pub(super) const GUEST_KERNEL_IMAGE: &[u8; 5 * PAGE] = include_bytes!(env!("GUEST_KERNEL_IMAGE"));
+static GUEST_KERNEL: SharedCode = SharedCode(*GUEST_KERNEL_IMAGE);
 
 pub(crate) const GDT: usize = 0x4000;
 const TSS: usize = 0x5000;

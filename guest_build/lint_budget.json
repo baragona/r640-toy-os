@@ -71,9 +71,8 @@
     "unused_qualifications": 5
   },
   "guest-kernel/guest_kernel": {
-    "clippy::as_conversions": 14,
-    "clippy::cast_possible_truncation": 8,
-    "clippy::indexing_slicing": 2,
+    "clippy::as_conversions": 13,
+    "clippy::cast_possible_truncation": 7,
     "unused_qualifications": 1
   },
   "guest-kernel/toy_abi": {

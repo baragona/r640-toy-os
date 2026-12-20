@@ -296,13 +296,16 @@ exits. Timer and other unprofiled exits remain outside this budget.
 
 Linux guests use a single syscall entry path. VMX switches STAR, LSTAR
 and FMASK. The guest kernel requires SMEP and SMAP. It finds its supervisor stack
-via TR and the pinned GDT, then builds an IRET frame. For nonlocal calls
+via TR and the pinned GDT, then builds an IRET frame. Rust dispatches the
+local calls, including private futex decisions. For nonlocal calls
 the forwarding stub exits via CPUID with the original syscall arguments.
 The monitor restores user state and reuses its existing dispatcher.
 
 The guest kernel copies output and exchanges signal-mask words directly in the
 permanent user stack and low ELF window. CR0.WP enforces read-only mappings.
-The fault fixup checks both the instruction address and the current user
+The linker records the two REP instruction offsets and their recovery
+offset in the final six bytes of the guest kernel image. The monitor reads
+its own immutable copy. The fault fixup checks both the instruction address and the current user
 operand (RSI on input, RDI on output). An input fault returns EFAULT before
 writing the old mask. The thread mask changes only on success. Other pointers
 still use the monitor. Page faults are separate from syscall exit counters.
@@ -325,6 +328,8 @@ Use [local_syscall_entry_probe.S](local_syscall_entry_probe.S) as a static x86-6
 separate code pages and no mapping at 0x118000. Run it in two simultaneous private containers. Each process checks 1,000 getpid, private wake, mismatched private wait and uname results,
 then expects EFAULT for an unmapped uname buffer. It also installs a signal
 mask from the ELF, attempts an invalid replacement and reads the mask back.
+A heap-backed exchange then tests a mask with bit 48 set. The copy hypercall
+must return all 64 bits of RDX.
 Require a serial exit
 status of zero before interpreting the counters. Status 77 means a check failed.
 

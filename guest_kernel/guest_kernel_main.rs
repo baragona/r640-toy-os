@@ -31,15 +31,9 @@ use guest_kernel_local_syscalls::futex_queue;
 // SAFETY: The entry stub uses the same stack, page table and thread offsets as Rust.
 #[allow(unsafe_code)]
 mod entry_assembly {
-    use super::{futex_queue, guest_page_tables, launch_packet_limits, guest_kernel_local_syscalls};
+    use super::{guest_page_tables, launch_packet_limits, guest_kernel_local_syscalls};
     core::arch::global_asm!(
         include_str!("guest_kernel_entry.S"),
-        stack_start = const launch_packet_limits::STACK_COPY_START,
-        stack_end = const launch_packet_limits::INITIAL_STACK_END,
-        hints = const guest_kernel_local_syscalls::FUTEX_HINTS,
-        word_shift = const futex_queue::WORD_SHIFT,
-        page_delta = const futex_queue::PAGE_SHIFT - futex_queue::WORD_SHIFT,
-        bucket_mask = const futex_queue::BUCKETS - 1,
         load_base = const guest_kernel_local_syscalls::GUEST_KERNEL_ENTRY,
         signal_actions = const guest_kernel_local_syscalls::SIGNAL_ACTIONS,
         user_sp = const launch_packet_limits::INITIAL_SP,
@@ -83,10 +77,20 @@ pub extern "C" fn initial_stack(out: &mut initial_user_stack::InitialStack, boot
 // SAFETY: The guest kernel assembly imports this unique symbol with the matching layout and ABI.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn dispatch_guest_kernel_syscall(arg: u64, second: u64, third: u64, nr: u64, thread: &mut guest_kernel_local_syscalls::ThreadContext, fourth: u64, fifth: u64) -> i64 {
+extern "C" fn dispatch_guest_kernel_syscall(
+    arg: u64, second: u64, third: u64, nr: u64,
+    thread: &mut guest_kernel_local_syscalls::ThreadContext,
+    fourth: u64, fifth: u64, sixth: u64,
+) -> DispatchResult {
+    if nr == 202 {
+        return match private_futex(arg, second, third, sixth) {
+            Some(value) => DispatchResult { value, forward: 0 },
+            None => DispatchResult::forward(nr),
+        };
+    }
     use guest_kernel_local_syscalls::LocalCall::*;
-    let Some(call) = guest_kernel_local_syscalls::local_call(nr) else { return -38 };
-    match call {
+    let Some(call) = guest_kernel_local_syscalls::local_call(nr) else { return DispatchResult::forward(nr) };
+    let value = match call {
         // EINVAL lets libuv fall back to ordinary reads and writes.
         Sendfile => -22,
         Uname => {
@@ -115,7 +119,8 @@ pub extern "C" fn dispatch_guest_kernel_syscall(arg: u64, second: u64, third: u6
             if nr == guest_kernel_local_syscalls::CLOCK_GETRES { guest_kernel_local_syscalls::clock_getres(arg, second, write) }
             else { guest_kernel_local_syscalls::clock_gettime(arg, second, clock_sample, write) }
         }
-    }
+    };
+    DispatchResult { value, forward: 0 }
 }
 
 // SAFETY: The assembly copy primitive handles user faults.
@@ -134,17 +139,22 @@ fn exchange_user_word(input: u64, output: u64, old: u64) -> Option<u64> {
     monitor_copy_request(input, output, old, guest_kernel_local_syscalls::CopyOp::ExchangeWord)
 }
 
-#[repr(C)]
-struct CopyReply { status: u64, value: u64 }
-
-// SAFETY: The stub implements the SysV copy ABI.
+// SAFETY: This is the guest's synchronous monitor copy ABI.
 #[allow(unsafe_code)]
 fn monitor_copy_request(a: u64, b: u64, c: u64, operation: guest_kernel_local_syscalls::CopyOp) -> Option<u64> {
-    unsafe extern "C" { fn monitor_copy(a: u64, b: u64, c: u64, operation: u32) -> CopyReply; }
-    // SAFETY: the SysV stub preserves RBX and returns the two integer words
-    // in RAX/RDX. The monitor checks all spans and offsets synchronously.
-    let reply = unsafe { monitor_copy(a, b, c, operation as u32) };
-    (reply.status == 0).then_some(reply.value)
+    let status: u64;
+    let value: u64;
+    // SAFETY: Preserve RBX across CPUID. The monitor validates spans before
+    // access and returns a full 64-bit word in RDX, unlike __cpuid_count.
+    unsafe {
+        core::arch::asm!(
+            "push rbx", "cpuid", "pop rbx",
+            inlateout("rax") u64::from(operation as u32) => status,
+            in("rdi") a, in("rsi") b, inlateout("rdx") c => value,
+            out("rcx") _,
+        );
+    }
+    (status == 0).then_some(value)
 }
 
 // SAFETY: The monitor pins the clock page read-only.
@@ -190,16 +200,32 @@ fn copy_to_user(dst: u64, bytes: &[u8]) -> bool {
     monitor_copy_request(dst, bytes.as_ptr() as u64, bytes.len() as u64, guest_kernel_local_syscalls::CopyOp::Output).is_some()
 }
 
-// SAFETY: The guest kernel assembly imports this unique symbol with the matching layout and ABI.
-#[allow(unsafe_code)]
-#[no_mangle]
-static guest_kernel_local_bitmap: [u64; 8] = {
-    let mut map = [0; 8];
-    let mut i = 0;
-    while i < guest_kernel_local_syscalls::LOCAL_NUMBERS.len() {
-        let n = guest_kernel_local_syscalls::LOCAL_NUMBERS[i] as usize;
-        map[n / 64] |= 1 << (n % 64);
-        i += 1;
+// SysV returns these words in RAX and RDX. Preserve even unknown high
+// syscall numbers bit-for-bit when sending the request to the monitor.
+#[repr(C)]
+struct DispatchResult { value: i64, forward: u64 }
+
+impl DispatchResult {
+    fn forward(nr: u64) -> Self {
+        Self { value: i64::from_ne_bytes(nr.to_ne_bytes()), forward: 1 }
     }
-    map
-};
+}
+
+// SAFETY: Only the pinned user stack and the supervisor hint bytes are read.
+#[allow(unsafe_code)]
+fn private_futex(addr: u64, flags: u64, expected: u64, mask: u64) -> Option<i64> {
+    use core::sync::atomic::{AtomicU32, AtomicU8, Ordering, fence};
+    if addr & 3 != 0 || !launch_packet_limits::stack_buffer(addr, 4) { return None; }
+    let address = usize::try_from(addr).ok()?;
+    futex_queue::private_result(flags, expected, mask, || {
+        let ptr = core::ptr::with_exposed_provenance_mut(address);
+        // SAFETY: The aligned 32-bit word is wholly within the pinned stack.
+        user_access(|| unsafe { AtomicU32::from_ptr(ptr).load(Ordering::Relaxed) })
+    }, || fence(Ordering::SeqCst), || {
+        let index = usize::from(futex_queue::bucket(address));
+        let hints = guest_kernel_local_syscalls::FUTEX_HINTS;
+        let ptr = core::ptr::with_exposed_provenance_mut(hints.wrapping_add(index));
+        // SAFETY: bucket is bounded by BUCKETS and the hint array is pinned.
+        unsafe { AtomicU8::from_ptr(ptr).load(Ordering::Relaxed) }
+    })
+}

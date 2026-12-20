@@ -1368,6 +1368,7 @@ fn handle_guest_kernel_exit(cpu: &mut vmx::VirtualCpu, id: usize, reason: u64, t
     if reason == 0 && vmx::read(vmcs_fields::EXIT_INTERRUPTION_INFO)? == USER_PAGE_FAULT
     {
         if let Some(fix) = guest_kernel_local_syscalls::copy_fixup(
+            guest_memory::GUEST_KERNEL_IMAGE,
             vmx::read(vmcs_fields::GUEST_RIP)? as usize,
             vmx::read(vmcs_fields::EXIT_QUALIFICATION)? as usize,
             cpu.regs.gpr[5] as usize,

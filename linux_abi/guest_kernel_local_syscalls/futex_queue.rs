@@ -224,3 +224,37 @@ fn replacing_waiter_keeps_only_occupied_buckets() {
     assert_eq!(queue.buckets, 1 << bucket(b));
     assert_eq!(queue.wake(a, 1, 1, &mut [None::<ThreadWait>; 2], |_| panic!("stale bucket scanned")), 0);
 }
+
+/// A matching wait needs registration and a second read in the monitor.
+/// On wake the fence pairs with registration before consulting the hint.
+#[inline]
+pub fn private_result(
+    flags: u64, expected: u64, mask: u64,
+    word: impl FnOnce() -> u32, barrier: impl FnOnce(), hint: impl FnOnce() -> u8,
+) -> Option<i64> {
+    match flags {
+        137 | 138 | 393 if mask & 0xffff_ffff == 0 => None,
+        128 | 137 | 393 => (u64::from(word()) != expected & 0xffff_ffff).then_some(-11),
+        129 | 138 => {
+            barrier();
+            (hint() == 0).then_some(0)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn only_unambiguous_private_futex_results_complete_locally() {
+    let result = |op, bits, word, hint| private_result(op, 7, bits, || word, || {}, || hint);
+    for op in [128, 137, 393] {
+        assert_eq!(result(op, 1, 8, 0), Some(-11));
+        assert_eq!(result(op, 1, 7, 0), None);
+    }
+    for op in [129, 138] {
+        assert_eq!(result(op, 1, 0, 0), Some(0));
+        assert_eq!(result(op, 1, 0, 1), None);
+    }
+    for op in [0, 1, 137, 138, 393, 394] {
+        assert_eq!(result(op, 1 << 32, 8, 0), None);
+    }
+}

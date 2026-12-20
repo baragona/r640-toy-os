@@ -783,22 +783,29 @@ pub fn low_buffer(addr: usize, len: usize) -> bool {
     addr >= COPY_START && addr.checked_add(len).is_some_and(|end| end <= COPY_END)
 }
 
-// The linker checks both REP sites. Only the user operand may fault.
-pub fn copy_fixup(rip: usize, fault: usize, dst: usize, src: usize) -> Option<usize> {
-    let user = match rip.checked_sub(GUEST_KERNEL_ENTRY)? {
-        448 => dst,
-        472 => src,
-        _ => return None,
-    };
-    (fault == user && low_buffer(user, 1)).then_some(GUEST_KERNEL_ENTRY + 456)
+// The linker emits offsets for REP store, REP load and their recovery
+// path at the tail of the trusted image. Only the user operand may fault.
+pub fn copy_fixup(image: &[u8], rip: usize, fault: usize, dst: usize, src: usize) -> Option<usize> {
+    let [.., a, b, c, d, e, f] = image else { return None };
+    let offset = |lo: &u8, hi: &u8| usize::from(u16::from_le_bytes([*lo, *hi]));
+    let (store, load, recovery) = (offset(a, b), offset(c, d), offset(e, f));
+    if store == load || store >= 4096 || load >= 4096 || recovery >= 4096 { return None; }
+    let site = rip.checked_sub(GUEST_KERNEL_ENTRY)?;
+    let user = if site == store { dst } else if site == load { src } else { return None };
+    if fault != user || !low_buffer(user, 1) { return None; }
+    GUEST_KERNEL_ENTRY.checked_add(recovery)
 }
 
 #[test]
 fn copy_fault_requires_exact_instruction_and_user_operand() {
-    for (site, input) in [(448, false), (472, true)] {
+    for malformed in [&[0; 5][..], &[0; 6], &[17, 1, 33, 1, 0, 16]] {
+        assert_eq!(copy_fixup(malformed, GUEST_KERNEL_ENTRY + 273, COPY_START, COPY_START, 0), None);
+    }
+    let image = [0, 0, 17, 1, 33, 1, 49, 1];
+    for (site, input) in [(273, false), (289, true)] {
         let fix = |off, fault, user| {
             let (dst, src) = if input { (COPY_START + 1, user) } else { (user, COPY_START + 1) };
-            copy_fixup(GUEST_KERNEL_ENTRY + off, fault, dst, src)
+            copy_fixup(&image, GUEST_KERNEL_ENTRY + off, fault, dst, src)
         };
         for addr in [0, COPY_START - 1, COPY_END, usize::MAX] {
             assert_eq!(fix(site, addr, addr), None);
@@ -806,7 +813,7 @@ fn copy_fault_requires_exact_instruction_and_user_operand() {
         assert_eq!(fix(site + 1, COPY_START, COPY_START), None);
         assert_eq!(fix(site, COPY_START + 1, COPY_START), None);
         assert_eq!(fix(site, COPY_START, COPY_START),
-            (COPY_START < COPY_END).then_some(GUEST_KERNEL_ENTRY + 456));
+            (COPY_START < COPY_END).then_some(GUEST_KERNEL_ENTRY + 305));
     }
     assert!(!low_buffer(COPY_END - 1, 2));
 }

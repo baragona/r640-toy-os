@@ -80,6 +80,7 @@ dependencies = [
  "libfuzzer-sys",
  "loom",
  "toy-abi",
+ "toy-linux-abi",
 ]
 
 [[package]]
@@ -221,6 +222,13 @@ dependencies = [
 [[package]]
 name = "toy-abi"
 version = "0.3.0"
+
+[[package]]
+name = "toy-linux-abi"
+version = "0.3.0"
+dependencies = [
+ "toy-abi",
+]
 
 [[package]]
 name = "tracing"

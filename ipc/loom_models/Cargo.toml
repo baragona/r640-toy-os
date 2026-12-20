@@ -19,6 +19,7 @@ doctest = false
 
 [dependencies]
 toy-abi = { path = "../../abi" }
+toy-linux-abi = { path = "../../linux_abi" }
 libfuzzer-sys = { version = "0.4", optional = true }
 
 [target.'cfg(loom)'.dependencies]

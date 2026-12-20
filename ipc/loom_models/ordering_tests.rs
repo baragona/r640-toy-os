@@ -345,8 +345,9 @@ fn empty_futex_wake_cannot_miss_registration() {
         });
         // User store followed by the guest kernel's MFENCE and bucket load.
         pair.0.store(1, Relaxed);
-        fence(SeqCst);
-        let skipped = pair.1.load(Relaxed) == 0;
+        let skipped = toy_linux_abi::guest_kernel_local_syscalls::futex_queue::private_result(
+            129, 1, 0, || unreachable!(), || fence(SeqCst), || pair.1.load(Relaxed),
+        ) == Some(0);
         assert!(!(registered.join().unwrap() && skipped));
     });
 }
