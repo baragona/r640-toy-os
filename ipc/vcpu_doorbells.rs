@@ -55,6 +55,12 @@ impl<const BANKS: usize> VcpuDoorbells<BANKS> {
         });
         self.tick();
     }
+    /// After all senders have been fenced, discard both a parked wait and
+    /// any pending notification without touching neighboring queues.
+    pub fn reset_retired(&self, id: usize) {
+        let (state, bit) = self.bank_and_bit(id);
+        state.fetch_and(!(bit | (bit << DOORBELLS_PER_WORD)), Ordering::AcqRel);
+    }
     pub fn wait(&self, id: usize) {
         let (state, bit) = self.bank_and_bit(id);
         let notified = bit << DOORBELLS_PER_WORD;

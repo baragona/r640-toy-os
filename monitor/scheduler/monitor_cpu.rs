@@ -170,11 +170,13 @@ fn run_cpu(
                             .writer_closed
                             .store(1, Ordering::Release);
                     }
+                    // Vacant admission rejects stale scans in turn.recheck.
+                    // Return the claim before the manager sees the last exit.
+                    previous = None;
+                    turn.yield_now();
                     VM_SCHEDULES[vm].remaining.fetch_sub(1, Ordering::AcqRel);
                     BELLS.ring(MANAGER_VCPU);
                     if retired.is_none() {
-                        // Re-establish the domain after a failed run.
-                        previous = None;
                         if role == DomainKind::NicDriver {
                             pci_configuration::command(pci_configuration::DeviceAccess::Disabled);
                         }

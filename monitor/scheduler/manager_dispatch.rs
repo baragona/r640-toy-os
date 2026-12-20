@@ -269,6 +269,9 @@ impl ResourceManagerState {
                 if !self.created[id] {
                     continue;
                 }
+                BELLS.reset_retired(id);
+                VCPU_SCHEDULES[id].reply.clear();
+                VCPU_SCHEDULES[id].cursor.store(0, Ordering::Relaxed);
                 VCPU_SCHEDULES[id].futex.clear();
                 cpu_storage(id)?.wait(|cpu| *cpu = vmx::VirtualCpu::new());
                 VCPU_SCHEDULES[id].vmcs_index.store(VCPUS, Ordering::Release);

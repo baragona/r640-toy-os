@@ -42,6 +42,37 @@ fn additional_thread_entries_can_be_admitted_in_any_order() {
 }
 
 #[test]
+fn retired_queue_rejects_stale_scans_and_restarts_without_old_wakes() {
+    let queue = cpu_run_queue::CpuRunQueue::new([1]);
+    let admission = vcpu_lifecycle::VcpuAdmission::new();
+    let bells = cpu_run_queue::VcpuDoorbells::<2>::new();
+    let hint = cpu_run_queue::ReplyHint::new();
+    bells.wait(31);
+    bells.ring(33);
+    for _ in 0..128 {
+        admission.provision(true, true).unwrap();
+        let turn = queue.claim([1], 0).unwrap().recheck(|_| admission.runnable()).unwrap();
+        assert!(!bells.is_sleeping(32));
+        assert!(!hint.ready(|_| true));
+        bells.wait(32);
+        assert!(bells.is_sleeping(32));
+        bells.ring(32);
+        bells.park_socket(32);
+        hint.publish(3);
+        admission.request_retirement().unwrap();
+        admission.retire();
+        turn.yield_now();
+        let stale = queue.claim([1], 0).unwrap();
+        assert!(stale.recheck(|_| admission.runnable() || admission.retiring()).is_none());
+        bells.reset_retired(32);
+        hint.clear();
+    }
+    assert!(bells.is_sleeping(31));
+    bells.wait(33);
+    assert!(!bells.is_sleeping(33));
+}
+
+#[test]
 fn suspension_covers_a_cpu_that_observed_readiness_before_the_stop() {
     let admission = vcpu_lifecycle::VcpuAdmission::new();
     let gate = cpu_rendezvous::CpuRendezvous::new();

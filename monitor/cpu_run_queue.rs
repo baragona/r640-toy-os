@@ -362,6 +362,10 @@ pub struct ReplyHint(AtomicUsize);
 impl ReplyHint {
     pub const fn new() -> Self { Self(AtomicUsize::new(usize::MAX)) }
 
+    pub fn clear(&self) {
+        self.0.store(usize::MAX, Ordering::Release);
+    }
+
     pub fn publish(&self, endpoint: usize) {
         self.0.store(endpoint, Ordering::Release);
     }
