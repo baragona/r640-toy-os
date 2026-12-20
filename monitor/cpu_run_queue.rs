@@ -97,7 +97,9 @@ pub(crate) fn assigned_threads(live: usize, limit: usize, cpu_assignment: usize,
     let bounded = live & usize::MAX.checked_shr(shift as u32).unwrap_or(0);
     match (cpu_assignment, cpu_assignments) {
         (0, 1) => bounded,
-        (0..=1, 2) => bounded & ((usize::MAX / 3) << cpu_assignment),
+        (index, count) if index < count => (index..limit)
+            .step_by(count)
+            .fold(0, |mask, thread| mask | (bounded & (1 << thread))),
         _ => 0,
     }
 }
@@ -155,6 +157,21 @@ impl<'a> QueueTurn<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assignments_partition_every_live_thread_once() {
+        let width = usize::BITS as usize;
+        for count in 1..=width {
+            let mut seen = 0;
+            for index in 0..count {
+                let owned = assigned_threads(usize::MAX, width, index, count);
+                assert_eq!(owned & seen, 0);
+                assert_eq!(owned.trailing_zeros() as usize, index);
+                seen |= owned;
+            }
+            assert_eq!(seen, usize::MAX);
+        }
+    }
+
     #[test]
     fn placement_is_checked_once_per_bank_before_inspecting_vcpus() {
         let mut checked = [0; 3];

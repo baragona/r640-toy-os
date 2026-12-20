@@ -520,13 +520,14 @@ static APPLICATION_PTHREADS: [MonitorLock<vmx::VirtualCpu>; guest_memory_layout:
 static POOLED_PTHREADS: [MonitorLock<vmx::VirtualCpu>; POOL_SIZE] =
     [const { MonitorLock::new(vmx::VirtualCpu::new()) }; POOL_SIZE];
 fn publish_fork_vm_helpers(vm: usize, group: &thread_group::ThreadGroup) {
-    if guest_memory_layout::FORK_VM_VCPU_COUNT == 2 {
-        let helper_vcpu = QUEUE_BASES[vm] + 1;
+    let count = guest_memory_layout::FORK_VM_VCPU_COUNT;
+    for assignment in 1..count {
+        let helper_vcpu = QUEUE_BASES[vm] + assignment;
         let ready = cpu_run_queue::assigned_threads(
             group.live_mask(),
             guest_memory_layout::MAX_THREAD_CONTEXTS,
-            1,
-            2,
+            assignment,
+            count,
         ) != 0;
         VCPU_SCHEDULES[helper_vcpu].admission.set_context_ready(ready);
         if ready {

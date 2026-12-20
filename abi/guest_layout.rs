@@ -282,10 +282,7 @@ pub const THREAD_POOL_LIMIT: usize = LAUNCH.linux_thread_pool.resolve(BASE_HELPE
 const _: () = assert!(THREAD_POOL_LIMIT <= BASE_HELPERS || CORE_THREADS > 1);
 const _: () = assert!(MAX_THREAD_CONTEXTS <= THREAD_CONTEXT_LIMIT);
 // Execution capacity is independent of the maximum number of live threads.
-pub const FORK_VM_VCPU_COUNT: usize = match LAUNCH.linux_fork_vm_vcpus {
-    None => 1,
-    Some(n) => match n.as_bytes() { b"" | b"1" => 1, b"2" => 2, _ => panic!("unsupported worker vCPU count") },
-};
+pub const FORK_VM_VCPU_COUNT: usize = LAUNCH.linux_fork_vm_vcpus.resolve(1, MAX_THREAD_CONTEXTS);
 const _: () = assert!(FORK_VM_VCPU_COUNT == 1 || FORK_VM_COUNT != 0);
 pub const APPLICATION_ENDPOINTS: usize = if LAUNCH.has_fork_pool() { endpoints(EXEC_ENDPOINTS, APPLICATION_CHILDREN) } else { BASE_ENDPOINTS + THREAD_POOL_LIMIT.saturating_sub(RESERVED_HELPERS) };
 pub const PEER_ENDPOINTS: usize = endpoints(PEER_THREAD_CAPACITY, PEER_CHILDREN);

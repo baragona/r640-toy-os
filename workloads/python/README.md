@@ -246,7 +246,7 @@ The core and exec thread counts accept integer budgets instead of presets.
 A worker may lease available helpers up to its process limit. The current
 per-process ceiling is 61 contexts including the leader, subject to the
 image's RPC endpoint and stack layout. `LINUX_WORKER_VCPUS` controls how many
-of those threads can run simultaneously (one or two).
+of those threads can run simultaneously, up to the thread context budget.
 
 Private container images allocate `PRIMARY_FORK_THREADS` helpers separately
 from the primary process and its exec slot. The shared pool can span
