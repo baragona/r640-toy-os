@@ -14,7 +14,7 @@ use toy_abi::resource_manager_calls;
 #[cfg(linux_diagnostic)]
 use crate::shared_memory_mappings::PROBE;
 
-pub fn run() -> ! {
+pub(crate) fn run() -> ! {
     #[cfg(linux_diagnostic)]
     {
         use core::arch::x86_64::__cpuid_count;

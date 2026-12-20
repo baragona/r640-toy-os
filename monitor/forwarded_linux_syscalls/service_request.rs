@@ -362,7 +362,7 @@ impl SyscallState {
     pub fn call(&mut self, ram: &GuestRam, gpr: &mut [u64; 15]) -> Option<bool> {
         self.call_for_thread(ram, gpr, 1)
     }
-    pub fn call_for_thread(&mut self, ram: &GuestRam, gpr: &mut [u64; 15], threads: u32) -> Option<bool> {
+    pub(crate) fn call_for_thread(&mut self, ram: &GuestRam, gpr: &mut [u64; 15], threads: u32) -> Option<bool> {
         if !core::ptr::eq(self.rpc_endpoints, ram.rpc_endpoints()) { return None; }
         let Some((_, op, layout)) = syscall_spec(gpr[0]) else {
             gpr[0] = (-38i64) as u64;

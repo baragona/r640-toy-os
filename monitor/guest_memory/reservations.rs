@@ -12,9 +12,9 @@ const EINVAL: i32 = 22;
 pub(super) struct AddressReservations([(usize, usize); 16]);
 
 impl AddressReservations {
-    pub const EMPTY: Self = Self([(0, 0); 16]);
+    pub(crate) const EMPTY: Self = Self([(0, 0); 16]);
 
-    pub fn reserve(&mut self, hint: usize, size: usize) -> Result<usize, i32> {
+    pub(crate) fn reserve(&mut self, hint: usize, size: usize) -> Result<usize, i32> {
         let size = size.checked_next_multiple_of(PAGE).filter(|&n| n != 0).ok_or(EINVAL)?;
         let last = END.checked_sub(size).ok_or(ENOMEM)?;
         let hint = hint.max(START) & !(PAGE - 1);
@@ -33,13 +33,13 @@ impl AddressReservations {
         Err(ENOMEM)
     }
 
-    pub fn overlaps(&self, start: usize, end: usize) -> bool {
+    pub(crate) fn overlaps(&self, start: usize, end: usize) -> bool {
         self.0.iter().any(|&(a, b)| a < end && start < b)
     }
 
     // Remove demand permissions from every affected fragment. Work on a
     // copy so running out of split slots leaves the original grant intact.
-    pub fn excluding(self, start: usize, end: usize) -> Result<Self, i32> {
+    pub(crate) fn excluding(self, start: usize, end: usize) -> Result<Self, i32> {
         let mut next = self;
         for (a, b) in self.0 {
             let lo = start.max(a);
@@ -49,7 +49,7 @@ impl AddressReservations {
         Ok(next)
     }
 
-    pub fn change(&mut self, start: usize, size: usize, prot: Option<u8>) -> Result<(), i32> {
+    pub(crate) fn change(&mut self, start: usize, size: usize, prot: Option<u8>) -> Result<(), i32> {
         if start % PAGE != 0 || size == 0 { return Err(EINVAL); }
         let end = start.checked_add(size).and_then(|n| n.checked_next_multiple_of(PAGE))
             .filter(|&n| n <= END).ok_or(EINVAL)?;

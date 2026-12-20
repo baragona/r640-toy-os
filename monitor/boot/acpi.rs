@@ -67,7 +67,7 @@ impl<'a, F: Fn(u64, usize) -> Option<&'a [u8]>> AcpiRoot<'a, F> {
         let table = bytes(address, len)?;
         (sum(table) == 0).then_some(table)
     }
-    pub fn table(&self, signature: &[u8; 4]) -> Option<&'a [u8]> {
+    pub(crate) fn table(&self, signature: &[u8; 4]) -> Option<&'a [u8]> {
         self.entries
             .chunks_exact(8)
             .filter_map(|p| Self::sdt(&self.bytes, u64::from_le_bytes(p.try_into().ok()?)))

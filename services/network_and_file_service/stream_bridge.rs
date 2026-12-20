@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // SSH shell channel: one private duplex channel between the SSH session and the shell VM.
-pub struct StreamBridge {
+pub(crate) struct StreamBridge {
     input: StreamBuffer,
     output: StreamBuffer,
     attached: bool,
@@ -40,7 +40,7 @@ impl StreamBuffer {
     }
 }
 impl StreamBridge {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             input: StreamBuffer::new(),
             output: StreamBuffer::new(),
@@ -49,21 +49,21 @@ impl StreamBridge {
             output_closed: false,
         }
     }
-    pub fn attach(&mut self) -> i64 {
+    pub(crate) fn attach(&mut self) -> i64 {
         if self.attached {
             return -106;
         }
         self.attached = true;
         0
     }
-    pub fn read(&mut self, stream_writer: bool, buf: &mut [u8]) -> i64 {
+    pub(crate) fn read(&mut self, stream_writer: bool, buf: &mut [u8]) -> i64 {
         if stream_writer {
             self.input.read(buf, self.input_closed)
         } else {
             self.output.read(buf, self.output_closed)
         }
     }
-    pub fn write(&mut self, stream_writer: bool, bytes: &[u8]) -> i64 {
+    pub(crate) fn write(&mut self, stream_writer: bool, bytes: &[u8]) -> i64 {
         if stream_writer {
             self.output.write(bytes)
         } else if self.input_closed {
@@ -72,17 +72,17 @@ impl StreamBridge {
             self.input.write(bytes)
         }
     }
-    pub fn half_close(&mut self, stream_writer: bool) {
+    pub(crate) fn half_close(&mut self, stream_writer: bool) {
         if stream_writer {
             self.output_closed = true
         } else {
             self.input_closed = true
         }
     }
-    pub fn output_closed(&self) -> bool {
+    pub(crate) fn output_closed(&self) -> bool {
         self.output_closed
     }
-    pub fn ready(&self) -> u32 {
+    pub(crate) fn ready(&self) -> u32 {
         u32::from(self.output.used != 0 || self.output_closed)
             | 4 * u32::from(self.input.used < self.input.bytes.len() && !self.input_closed)
     }

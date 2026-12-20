@@ -58,7 +58,7 @@ fn respond(request: &[u8], out: &mut [u8]) -> Option<usize> {
     }
     Some(used)
 }
-pub fn run() -> ! {
+pub(crate) fn run() -> ! {
     let mut service = SharedMappings::component_endpoint();
     let mut reply = [0; TOKEN_BYTES + REQUEST_LIMIT_BYTES];
     loop {

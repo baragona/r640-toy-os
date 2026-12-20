@@ -6,7 +6,7 @@ use super::guest_memory::GuestRam;
 use super::service_request_encoding::{PREAD, READ};
 use super::guest_memory_layout::{PackageTable, PROC_MAPS_INDEX};
 
-pub fn syscall(ram: &GuestRam, descriptors: &PackageTable, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
+pub(crate) fn syscall(ram: &GuestRam, descriptors: &PackageTable, nr: u64, args: [u64; 6]) -> Option<Result<usize, i32>> {
     if !matches!(nr, READ | PREAD | 9) || !ram.has_image_files() {
         return None;
     }

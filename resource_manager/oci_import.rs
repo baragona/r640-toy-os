@@ -11,7 +11,6 @@
     clippy::cast_lossless,
     clippy::fn_to_numeric_cast_any,
     trivial_casts,
-    unreachable_pub,
     unused_qualifications,
 ))]
 #![no_std]

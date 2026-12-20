@@ -107,13 +107,13 @@ impl EventDescriptors<'_> {
 
     // Closing the last alias (including at exec) can discard a packet.
     // Drain before the next service request, while all three pools are available.
-    pub fn discard_rights(&mut self, files: &mut OpenFiles, packages: PackageTable<'_>) {
+    pub(crate) fn discard_rights(&mut self, files: &mut OpenFiles, packages: PackageTable<'_>) {
         while let Some(batch) = self.rights.pop_discarded() {
             for right in batch.0.into_iter().flatten() { self.finish_right(files, packages, right, None); }
         }
     }
 
-    pub fn send_rights(&mut self, files: &mut OpenFiles, mut packages: PackageTable<'_>, fd: u64,
+    pub(crate) fn send_rights(&mut self, files: &mut OpenFiles, mut packages: PackageTable<'_>, fd: u64,
         input: &[u8], sender: u32, rights: &[u8]) -> i64 {
         if rights.is_empty() || rights.len() % 4 != 0 || rights.len() > RIGHTS_LIMIT * 4 { return -22; }
         let Some(EventObject::LocalStream { peer: Some(to), delivery, .. }) =
@@ -146,7 +146,7 @@ impl EventDescriptors<'_> {
         result
     }
 
-    pub fn take_rights(&mut self, files: &mut OpenFiles, packages: PackageTable<'_>, fd: u64,
+    pub(crate) fn take_rights(&mut self, files: &mut OpenFiles, packages: PackageTable<'_>, fd: u64,
         cloexec: bool, output: &mut [i32]) -> (usize, bool) {
         let Some(i) = self.index(fd) else { return (0, false); };
         let batch = core::mem::replace(&mut self.rights.packets[i], DescriptorBatch::EMPTY);

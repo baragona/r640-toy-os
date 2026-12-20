@@ -72,7 +72,7 @@ pub(super) struct SharedPageMappings {
     read_only: [AtomicBool; FRAME_COUNT],
 }
 impl SharedPageMappings {
-    pub const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self {
             tables: [const { EptLeafTable::empty() }; TABLES],
             frames: [const { AtomicU16::new(0) }; FRAME_COUNT],
@@ -82,7 +82,7 @@ impl SharedPageMappings {
     fn frame(&self, page_index: usize) -> Option<usize> {
         usize::from(self.frames.get(page_index)?.load(Acquire)).checked_sub(1)
     }
-    pub fn bytes(&self, ram: &GuestRam, addr: usize, len: usize) -> Option<&'static [AtomicU8]> {
+    pub(crate) fn bytes(&self, ram: &GuestRam, addr: usize, len: usize) -> Option<&'static [AtomicU8]> {
         let offset = addr.checked_sub(ram.shared_range().start)?;
         let page_index = offset / PAGE;
         let frame = self.frame(page_index)?;
@@ -118,10 +118,10 @@ impl SharedPageMappings {
             references(ram, frame).fetch_sub(1, AcqRel);
         }
     }
-    pub fn clear(&self, ram: &GuestRam) {
+    pub(crate) fn clear(&self, ram: &GuestRam) {
         for page_index in 0..FRAME_COUNT { self.remove(ram, page_index); }
     }
-    pub fn inherit(&self, ram: &GuestRam, destination_ram: &GuestRam, target: &Self) {
+    pub(crate) fn inherit(&self, ram: &GuestRam, destination_ram: &GuestRam, target: &Self) {
         target.clear(destination_ram);
         for page_index in 0..FRAME_COUNT {
             if let Some(frame) = self.frame(page_index) {
@@ -136,7 +136,7 @@ impl SharedPageMappings {
         self.frames.windows(pages)
             .position(|run| run.iter().all(|f| f.load(Acquire) == 0)).ok_or(12)
     }
-    pub fn map_file(&self, ram: &GuestRam, first: usize, len: usize, prot: u8) -> Result<usize, i32> {
+    pub(crate) fn map_file(&self, ram: &GuestRam, first: usize, len: usize, prot: u8) -> Result<usize, i32> {
         if !matches!(prot, 1 | 3) { return Err(22); }
         let pages = len.div_ceil(PAGE);
         let end = first.checked_add(pages).ok_or(22)?;
@@ -150,7 +150,7 @@ impl SharedPageMappings {
         }
         Ok(ram.shared_range().start + page_index * PAGE)
     }
-    pub fn allocate(&self, ram: &GuestRam, len: usize, prot: u64) -> Result<usize, i32> {
+    pub(crate) fn allocate(&self, ram: &GuestRam, len: usize, prot: u64) -> Result<usize, i32> {
         if len == 0 || !matches!(prot, 0 | 1 | 3) { return Err(22); }
         let pages = len.div_ceil(PAGE);
         let page_index = self.vacant(pages)?;
@@ -178,7 +178,7 @@ impl SharedPageMappings {
         Ok(first..end)
     }
 
-    pub fn change(&self, ram: &GuestRam, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
+    pub(crate) fn change(&self, ram: &GuestRam, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
         if !matches!(prot, None | Some(0 | 1 | 3)) { return Err(22); }
         let range = self.mapped_pages(ram, addr, len)?;
         if prot == Some(3) && range.clone().any(|i| self.read_only[i].load(Relaxed)) { return Err(13); }

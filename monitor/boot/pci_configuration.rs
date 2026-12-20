@@ -11,7 +11,7 @@ use uefi_raw::table::system::SystemTable;
 
 static NIC: AtomicU64 = AtomicU64::new(0);
 static FUNCTIONS: AtomicU32 = AtomicU32::new(0);
-pub fn nic_bdf() -> u16 {
+pub(crate) fn nic_bdf() -> u16 {
     NIC.load(Relaxed) as u16
 }
 static DRHD: AtomicU64 = AtomicU64::new(0);
@@ -73,8 +73,8 @@ fn find_port(nic: u16, mcfg: &[u8]) -> Option<u64> {
     let offset = super::pcie::acs_offset(|off| page.r32(off))?;
     Some(address + offset as u64)
 }
-pub fn nic_present() -> bool { FUNCTIONS.load(Relaxed) != 0 }
-pub fn isolate_port() -> Option<()> {
+pub(crate) fn nic_present() -> bool { FUNCTIONS.load(Relaxed) != 0 }
+pub(crate) fn isolate_port() -> Option<()> {
     // Firmware discovery verified a dedicated root port and ACS v1 register.
     // After firmware exit the NIC has bus mastering disabled. Program only
     // its upstream ACS control halfword and verify the enforced policy.
@@ -183,14 +183,14 @@ mod config {
 }
 use config::{pci, NicFunction};
 #[derive(Clone, Copy)]
-pub enum DeviceAccess { Disabled, MmioOnly, Dma }
-pub fn command(mode: DeviceAccess) {
+pub(crate) enum DeviceAccess { Disabled, MmioOnly, Dma }
+pub(crate) fn command(mode: DeviceAccess) {
     for function in (0..4).filter_map(NicFunction::discovered) {
         function.command(mode);
     }
 }
 // Called after firmware exit with I/O, memory decoding and bus mastering disabled.
-pub fn aperture() -> Option<crate::mmio::MmioWindow> {
+pub(crate) fn aperture() -> Option<crate::mmio::MmioWindow> {
     let mut primary = None;
     for function in 0..4 {
         let Some(nic) = NicFunction::discovered(function) else {
@@ -213,10 +213,10 @@ pub fn aperture() -> Option<crate::mmio::MmioWindow> {
     }
     primary
 }
-pub fn word(bytes: &[u8], i: usize) -> Option<u16> {
+pub(crate) fn word(bytes: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_le_bytes(bytes.get(i..i + 2)?.try_into().ok()?))
 }
-pub fn quad(bytes: &[u8], i: usize) -> Option<u64> {
+pub(crate) fn quad(bytes: &[u8], i: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(i..i + 8)?.try_into().ok()?))
 }
 fn scope_bdf(scope: &[u8]) -> Option<u16> {
@@ -261,7 +261,7 @@ fn scope_matches(mut bytes: &[u8], nic: u16) -> Option<bool> {
 /// # Safety
 /// The UEFI system table, its configuration entries and the firmware memory map
 /// must remain valid throughout discovery, before ExitBootServices.
-pub unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -> Option<()> {
+pub(crate) unsafe fn discover(system: &SystemTable, map: &[AtomicU32], stride: usize) -> Option<()> {
     let count = system.number_of_configuration_table_entries;
     if count == 0
         || system.configuration_table.is_null()
@@ -375,7 +375,7 @@ fn check_reserved_regions(dmar: &[u8], unit: u64) -> Option<()> {
     Some(())
 }
 
-pub fn remapping_registers() -> Option<crate::mmio::MmioWindow> {
+pub(crate) fn remapping_registers() -> Option<crate::mmio::MmioWindow> {
     // Only fixed registers in the first page are used. Before using fault
     // records or IOTLB registers, derive the full extent from CAP.FRO/NFR
     // or ECAP.IRO, then validate the whole range against the UC device window.

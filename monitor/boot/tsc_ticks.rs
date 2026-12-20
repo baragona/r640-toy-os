@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 // Host time source: reads the TSC, calibrates ticks per millisecond, and converts to monotonic and wall-clock time for guests.
 // Only the monitor reads the hardware time-stamp counter.
-pub fn read() -> u64 {
+pub(crate) fn read() -> u64 {
     // SAFETY: RDTSC is available on the target x86-64 host and runs at CPL0.
     unsafe { core::arch::x86_64::_rdtsc() }
 }
@@ -13,17 +13,17 @@ static BASE: AtomicU64 = AtomicU64::new(0);
 static PER_MS: AtomicU64 = AtomicU64::new(0);
 static UNIX_SECONDS: AtomicU64 = AtomicU64::new(0);
 
-pub fn ticks_for_us(us: u64) -> u64 {
+pub(crate) fn ticks_for_us(us: u64) -> u64 {
     PER_MS.load(Relaxed).saturating_mul(us) / 1000
 }
 
-pub fn initialize(start: u64, end: u64, boot_unix_seconds: Option<u64>) {
+pub(crate) fn initialize(start: u64, end: u64, boot_unix_seconds: Option<u64>) {
     BASE.store(start, Relaxed);
     UNIX_SECONDS.store(boot_unix_seconds.unwrap_or(0), Relaxed);
     PER_MS.store(end.saturating_sub(start) / 20, Relaxed);
 }
 
-pub fn clock(id: u64) -> Option<(u64, u64)> {
+pub(crate) fn clock(id: u64) -> Option<(u64, u64)> {
     let ms = read()
         .saturating_sub(BASE.load(Relaxed))
         .checked_div(PER_MS.load(Relaxed))?;
@@ -35,7 +35,7 @@ pub fn clock(id: u64) -> Option<(u64, u64)> {
     Some((base + ms / 1000, (ms % 1000) * 1_000_000))
 }
 
-pub fn unix_seconds(t: &uefi_raw::time::Time) -> Option<u64> {
+pub(crate) fn unix_seconds(t: &uefi_raw::time::Time) -> Option<u64> {
     // The lab RTC uses UTC. Decline other firmware time zones.
     if !matches!(t.time_zone, 0 | 2047)
         || !(1970..=9999).contains(&t.year)

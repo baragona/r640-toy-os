@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct SpecialEntry {
+pub(crate) struct SpecialEntry {
     pub path: &'static [u8],
     pub inode: u64,
     pub mode: u32,
@@ -11,7 +11,7 @@ pub struct SpecialEntry {
 }
 
 #[derive(Clone, Copy)]
-pub struct ImageDirectory {
+pub(crate) struct ImageDirectory {
     pub special: &'static [SpecialEntry],
     pub links: &'static [(&'static [u8], &'static [u8])],
     pub executables: &'static [&'static str],
@@ -96,7 +96,7 @@ impl ImageDirectory {
 // One immutable directory per imported image, shared by its launches.
 // The owner supplies storage for the mapping lifetime. Only regular files
 // consume payload IDs, in path order, including separate names for hard links.
-pub struct DirectoryStorage {
+pub(crate) struct DirectoryStorage {
     pub special: &'static mut [SpecialEntry],
     pub paths: &'static mut [u8],
     pub files: &'static mut [(&'static str, u64)],
@@ -106,7 +106,7 @@ pub struct DirectoryStorage {
 }
 
 impl DirectoryStorage {
-    pub fn mount(self, directory: &toy_abi::image_directory::ImageDirectoryView<'static>,
+    pub(crate) fn mount(self, directory: &toy_abi::image_directory::ImageDirectoryView<'static>,
                  cwd: &'static [u8])
         -> Option<ImageDirectory>
     {

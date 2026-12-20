@@ -10,20 +10,20 @@ pub(super) struct NamedPipe {
 }
 
 impl NamedPipe {
-    pub const fn new() -> Self { Self { queue: toy_ipc::pipe_queue::PipeQueue::EMPTY, opened: [0; 2] } }
+    pub(crate) const fn new() -> Self { Self { queue: toy_ipc::pipe_queue::PipeQueue::EMPTY, opened: [0; 2] } }
 
-    pub fn read(&mut self, dst: &mut [u8], has_writer: bool) -> Result<usize, i64> {
+    pub(crate) fn read(&mut self, dst: &mut [u8], has_writer: bool) -> Result<usize, i64> {
         self.queue.read_pipe(dst, has_writer)
     }
 
-    pub fn write(&mut self, bytes: &[u8], has_reader: bool) -> Result<usize, i64> {
+    pub(crate) fn write(&mut self, bytes: &[u8], has_reader: bool) -> Result<usize, i64> {
         if !bytes.is_empty() && !has_reader { return Err(-32); }
         self.queue.write_pipe(bytes)
     }
 
-    pub fn readable(&self) -> bool { self.queue.is_readable() == Some(true) }
-    pub fn writable(&self) -> bool { self.queue.is_writable() == Some(true) }
-    pub fn clear(&mut self) { self.queue.discard(); }
+    pub(crate) fn readable(&self) -> bool { self.queue.is_readable() == Some(true) }
+    pub(crate) fn writable(&self) -> bool { self.queue.is_writable() == Some(true) }
+    pub(crate) fn clear(&mut self) { self.queue.discard(); }
 }
 
 #[test]

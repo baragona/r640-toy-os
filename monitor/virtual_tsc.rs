@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// Give each VM a strictly advancing counter across its vCPUs. Guests that
 /// calibrate timers divide by the difference between consecutive samples.
 /// Within a millisecond expose only read order, never the host TSC.
-pub fn sample(last: &AtomicU64, coarse_ns: u64) -> u64 {
+pub(crate) fn sample(last: &AtomicU64, coarse_ns: u64) -> u64 {
     let mut prior = last.load(Relaxed);
     loop {
         let next = coarse_ns.max(prior.saturating_add(1));

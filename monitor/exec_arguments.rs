@@ -18,7 +18,7 @@ fn matches_path(ram: &GuestRam, path: usize, expected: &[u8]) -> Result<bool, i3
 
 /// Read the immutable exec path recorded by the monitor. Ordinary filesystem
 /// symlinks continue through the service guest's pathname handling.
-pub fn read_exe_link(ram: &GuestRam, path: usize, dst: usize, capacity: usize, executable: &str) -> Option<i64> {
+pub(crate) fn read_exe_link(ram: &GuestRam, path: usize, dst: usize, capacity: usize, executable: &str) -> Option<i64> {
     match matches_path(ram, path, SELF_EXE) {
         Ok(true) => {}
         Ok(false) => return None,
@@ -33,7 +33,7 @@ pub fn read_exe_link(ram: &GuestRam, path: usize, dst: usize, capacity: usize, e
 const STRINGS: usize = launch_packet_limits::INITIAL_SP + launch_packet_limits::STRING_OFFSET;
 
 /// Copy every user pointer before replacing the old address space.
-pub struct ExecArguments {
+pub(crate) struct ExecArguments {
     counts: [usize; 2],
     offsets: [usize; launch_packet_limits::EXEC_POINTERS],
     strings: [u8; launch_packet_limits::INITIAL_STACK_END - STRINGS],
@@ -43,17 +43,17 @@ pub struct ExecArguments {
 }
 
 impl ExecArguments {
-    pub fn publish(&self, pid: u32, cmd: &mut super::guest_memory::CommandLine) {
+    pub(crate) fn publish(&self, pid: u32, cmd: &mut super::guest_memory::CommandLine) {
         cmd.replace(pid, &self.offsets[..self.counts[0]], &self.strings[..self.used]);
     }
 
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { counts: [0; 2], offsets: [0; launch_packet_limits::EXEC_POINTERS], strings: [0; launch_packet_limits::INITIAL_STACK_END - STRINGS],
             used: 0, filename_offset: 0, session: [0; 8] }
     }
 
     /// Resolve immutable script headers entirely within the selected container image.
-    pub fn executable<'a>(&mut self, paths: &[&str], files: &[(&str, &'a [u8])], mut index: usize)
+    pub(crate) fn executable<'a>(&mut self, paths: &[&str], files: &[(&str, &'a [u8])], mut index: usize)
         -> Result<(usize, &'a [u8]), i32>
     {
         for depth in 0..=4 {
@@ -66,7 +66,7 @@ impl ExecArguments {
         Err(40)
     }
 
-    pub fn capture_script(&mut self, source: &GuestRam, grants: &[&str], path: &[u8],
+    pub(crate) fn capture_script(&mut self, source: &GuestRam, grants: &[&str], path: &[u8],
         header: &[u8], vectors: [usize; 2]) -> Result<usize, i32> {
         self.capture_vectors(source, path, vectors)?;
         self.interpreter(grants, core::str::from_utf8(path).map_err(|_| 8)?, header)
@@ -101,14 +101,14 @@ impl ExecArguments {
         Ok(index)
     }
 
-    pub fn capture(&mut self, source: &GuestRam, allowed: &[u8], path: usize, vectors: [usize; 2]) -> Result<(), i32> {
+    pub(crate) fn capture(&mut self, source: &GuestRam, allowed: &[u8], path: usize, vectors: [usize; 2]) -> Result<(), i32> {
         if !matches_path(source, path, allowed)? { return Err(2); }
         self.capture_vectors(source, allowed, vectors)
     }
 
     /// A proc link can select only the current executable, and only when that
     /// executable is also in this image's explicit exec grants.
-    pub fn capture_program(&mut self, source: &GuestRam, grants: &[&str], current: &[u8], cwd: &[u8],
+    pub(crate) fn capture_program(&mut self, source: &GuestRam, grants: &[&str], current: &[u8], cwd: &[u8],
         path: usize, vectors: [usize; 2]) -> Result<usize, i32> {
         let mut first = [0];
         source.copy_in(path, &mut first)?;
@@ -172,7 +172,7 @@ impl ExecArguments {
     }
 
     /// Snapshot the frame length once. The grant selects the executable.
-    pub fn capture_launch(&mut self, source: &GuestRam, at: usize, executable: &[u8]) -> Result<(), i32> {
+    pub(crate) fn capture_launch(&mut self, source: &GuestRam, at: usize, executable: &[u8]) -> Result<(), i32> {
         let mut header = [0; 4];
         let payload = at.checked_add(header.len()).ok_or(14)?;
         if !source.read(at, &mut header) { return Err(14); }
@@ -182,7 +182,7 @@ impl ExecArguments {
         })
     }
 
-    pub fn capture_image_launch(&mut self, packet: &[u8], executable: &[u8]) -> Result<(), i32> {
+    pub(crate) fn capture_image_launch(&mut self, packet: &[u8], executable: &[u8]) -> Result<(), i32> {
         self.decode_launch(executable, packet.len(), |offset| packet.get(offset).copied())
     }
 
@@ -214,7 +214,7 @@ impl ExecArguments {
         Ok(())
     }
 
-    pub fn install(&self, dest: &GuestRam, ids: u64) -> Result<(), i32> {
+    pub(crate) fn install(&self, dest: &GuestRam, ids: u64) -> Result<(), i32> {
         let record = |offset, value: u64| dest.write(BOOT_INFO + offset, &value.to_ne_bytes()).then_some(()).ok_or(14);
         for (index, &offset) in self.offsets[..self.counts.iter().sum()].iter().enumerate() {
             dest.write(launch_packet_limits::INITIAL_SP + index * 8, &(STRINGS + offset).to_ne_bytes()).then_some(()).ok_or(14)?;
@@ -229,7 +229,7 @@ impl ExecArguments {
     }
 }
 
-pub fn prepare(source: &GuestRam, dest: &GuestRam, allowed: &[u8], path: usize, vectors: [usize; 2], ids: u64) -> Result<(), i32> {
+pub(crate) fn prepare(source: &GuestRam, dest: &GuestRam, allowed: &[u8], path: usize, vectors: [usize; 2], ids: u64) -> Result<(), i32> {
     static CAPTURE: super::monitor_lock::MonitorLock<ExecArguments> = super::monitor_lock::MonitorLock::new(ExecArguments::new());
     CAPTURE.wait(|args| {
         args.capture(source, allowed, path, vectors)?;

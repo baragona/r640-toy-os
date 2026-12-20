@@ -1,7 +1,6 @@
 {
   "app/demo-guests": {
     "clippy::single_component_path_imports": 1,
-    "unreachable_pub": 1,
     "unused_qualifications": 1
   },
   "app/shared_memory_mappings": {
@@ -39,7 +38,6 @@
     "clippy::cast_possible_truncation": 4,
     "clippy::indexing_slicing": 12,
     "clippy::single_component_path_imports": 1,
-    "unreachable_pub": 1,
     "unused_qualifications": 2
   },
   "driver/shared_memory_mappings": {
@@ -76,7 +74,6 @@
     "clippy::as_conversions": 14,
     "clippy::cast_possible_truncation": 8,
     "clippy::indexing_slicing": 2,
-    "unreachable_pub": 17,
     "unused_qualifications": 1
   },
   "guest-kernel/toy_abi": {
@@ -114,8 +111,7 @@
     "clippy::indexing_slicing": 15,
     "clippy::reversed_empty_ranges": 4,
     "clippy::single_component_path_imports": 1,
-    "clippy::unwrap_used": 2,
-    "unreachable_pub": 5
+    "clippy::unwrap_used": 2
   },
   "manager/resource_manager": {
     "clippy::arithmetic_side_effects": 42,
@@ -189,7 +185,6 @@
     "dead_code": 15,
     "elided_lifetimes_in_paths": 3,
     "trivial_casts": 2,
-    "unreachable_pub": 598,
     "unused_imports": 1,
     "unused_qualifications": 33,
     "unused_variables": 1
@@ -241,7 +236,6 @@
     "clippy::cast_possible_truncation": 1,
     "clippy::indexing_slicing": 3,
     "clippy::single_component_path_imports": 1,
-    "unreachable_pub": 1,
     "unused_qualifications": 1
   },
   "responder/shared_memory_mappings": {
@@ -295,7 +289,6 @@
     "clippy::unwrap_used": 37,
     "dead_code": 2,
     "elided_lifetimes_in_paths": 34,
-    "unreachable_pub": 263,
     "unused_imports": 2,
     "unused_qualifications": 57
   },

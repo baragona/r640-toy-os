@@ -7,18 +7,18 @@ use crate::shared_memory_mappings::guest_memory_layout::{PackageTable, PROCESS_T
 // Fork copies slots, not the open descriptions they refer to. Each object
 // pool keeps its own compact index width and last-close cleanup.
 #[derive(Clone, Copy)]
-pub struct DescriptorEntry<Index> {
+pub(crate) struct DescriptorEntry<Index> {
     pub description: Index,
     pub cloexec: bool,
 }
 
-pub type DescriptorTables<Index, const N: usize> = [[Option<DescriptorEntry<Index>>; N]; PROCESS_TABLES];
+pub(crate) type DescriptorTables<Index, const N: usize> = [[Option<DescriptorEntry<Index>>; N]; PROCESS_TABLES];
 
 // Handle ownership is process-local. Each pool releases its own description
 // (including last-close side effects), but all use the same selection rule.
-pub enum DescriptorClose { All, OnExec }
+pub(crate) enum DescriptorClose { All, OnExec }
 
-pub trait DescriptorPool {
+pub(crate) trait DescriptorPool {
     fn descriptors(&self) -> impl Iterator<Item = u64> + 'static;
     fn descriptor_flag(&self, fd: u64) -> Option<bool>;
     fn release_descriptor(&mut self, fd: u64);
@@ -48,20 +48,20 @@ impl<T, const N: usize> DescriptorPool for [Option<DescriptorEntry<T>>; N] {
 
 // Validate both ends before releasing anything from the destination.
 #[derive(Clone, Copy)]
-pub struct DescriptorFork {
+pub(crate) struct DescriptorFork {
     parent: usize,
     child_table: usize,
 }
 
 impl DescriptorFork {
-    pub fn new(parent: usize, child_table: usize) -> Option<Self> {
+    pub(crate) fn new(parent: usize, child_table: usize) -> Option<Self> {
         (parent != child_table && parent < PROCESS_TABLES && child_table < PROCESS_TABLES)
             .then_some(Self { parent, child_table })
     }
 
-    pub fn child_table(self) -> usize { self.child_table }
+    pub(crate) fn child_table(self) -> usize { self.child_table }
 
-    pub fn copy<T: Copy>(self, tables: &mut [T; PROCESS_TABLES]) {
+    pub(crate) fn copy<T: Copy>(self, tables: &mut [T; PROCESS_TABLES]) {
         tables[self.child_table] = tables[self.parent];
     }
 }

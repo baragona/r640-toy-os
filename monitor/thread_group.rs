@@ -195,7 +195,7 @@ pub(super) fn allocate_process_id() -> Option<u32> {
 }
 
 #[derive(Clone, Copy)]
-pub enum ForkTarget { Fork, Vfork, ForkVm(usize) }
+pub(crate) enum ForkTarget { Fork, Vfork, ForkVm(usize) }
 impl ForkTarget {
     fn wait_index(self) -> usize { match self { Self::ForkVm(index) => 1 + index, Self::Fork
                                                                                       | Self::Vfork => 0 } }
@@ -208,7 +208,7 @@ struct PendingFork {
     wait_for_exec: bool,
 }
 
-pub struct ThreadGroup {
+pub(crate) struct ThreadGroup {
     parent: Option<SuspendedParent>,
     running_subprocess: Option<usize>,
     pending_inheritance: Option<PendingFork>,
@@ -222,13 +222,13 @@ pub struct ThreadGroup {
     futexes: futex_queue::FutexQueue<MAX_THREADS>,
 }
 impl ThreadGroup {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self::with_endpoint(0, super::guest_memory_layout::APPLICATION_THREADS)
     }
-    pub const fn with_endpoint(endpoint: usize, thread_limit: usize) -> Self {
+    pub(crate) const fn with_endpoint(endpoint: usize, thread_limit: usize) -> Self {
         Self::with_rpc_endpoints(endpoint, thread_limit, &super::guest_memory::APPLICATION_ENDPOINTS)
     }
-    pub const fn with_rpc_endpoints(endpoint: usize, thread_limit: usize, endpoints: &'static super::guest_memory::RpcEndpointTable) -> Self {
+    pub(crate) const fn with_rpc_endpoints(endpoint: usize, thread_limit: usize, endpoints: &'static super::guest_memory::RpcEndpointTable) -> Self {
         let mut contexts = [const { ScheduledThread::empty() }; MAX_THREADS];
         contexts[0].syscall = super::forwarded_linux_syscalls::SyscallState::with_rpc_endpoints(endpoint, endpoints);
         contexts[0].id = ThreadId(1);
@@ -248,19 +248,19 @@ impl ThreadGroup {
             admitted, futexes: futex_queue::FutexQueue::new(),
         }
     }
-    pub const fn child_group(endpoint: usize) -> Self {
+    pub(crate) const fn child_group(endpoint: usize) -> Self {
         let mut group = Self::with_endpoint(endpoint, 1);
         group.contexts[0].id = ThreadId::VACANT;
         group
     }
 
-    pub fn can_track_child(&self) -> bool {
+    pub(crate) fn can_track_child(&self) -> bool {
         self.children.has_capacity()
     }
 
     /// Called after advancing the parent's syscall RIP, with its peers stopped
     /// and the destination group locked. Only publish the child after copying.
-    pub fn fork_into(&mut self, source: &GuestRam, fork_group: &mut Self, dest: &GuestRam,
+    pub(crate) fn fork_into(&mut self, source: &GuestRam, fork_group: &mut Self, dest: &GuestRam,
                      regs: &GuestRegisters, child_tid: Option<usize>, target: ForkTarget) -> Option<u64> {
         // The translation rendezvous has stopped all parent vCPUs. The child
         // inherits the calling thread alone, even when another thread owns slot 0.
@@ -327,14 +327,14 @@ impl ThreadGroup {
         Some(u64::from(pid))
     }
 
-    pub fn wait_for_fork_vm_exec(&mut self) -> Option<()> {
+    pub(crate) fn wait_for_fork_vm_exec(&mut self) -> Option<()> {
         self.pending_inheritance.as_mut()?.wait_for_exec = true;
         Some(())
     }
 
     /// The calling thread lends its address space and vCPU to the child
     /// until exit or exec. Only the guest kernel's process-owned signal state is saved.
-    pub fn vfork(&mut self, ram: &GuestRam, regs: &mut GuestRegisters, stack: u64) -> Option<u64> {
+    pub(crate) fn vfork(&mut self, ram: &GuestRam, regs: &mut GuestRegisters, stack: u64) -> Option<u64> {
         if self.running_subprocess.is_some() || self.active != 0 || self.contexts[1..].iter().any(|t|
             t.id != ThreadId::VACANT && t.wait.is_none() && t.wait_child.is_none() && t.syscall.waiting_endpoint_index().is_none()) {
             return Some(EAGAIN);
@@ -372,20 +372,20 @@ impl ThreadGroup {
         Some(0)
     }
 
-    pub fn vfork_active(&self) -> bool { self.parent.is_some() }
-    pub fn begin_exec(&mut self, ram: &GuestRam, regs: &mut GuestRegisters) -> Option<()> {
+    pub(crate) fn vfork_active(&self) -> bool { self.parent.is_some() }
+    pub(crate) fn begin_exec(&mut self, ram: &GuestRam, regs: &mut GuestRegisters) -> Option<()> {
         let pid = self.restore_parent(ram, regs)?;
         let rpc_endpoint = self.contexts[0].syscall.rpc_endpoints().socket_endpoint(self.contexts[0].syscall.endpoint_index())?;
         rpc_endpoint.socket_control().vfork_generation.store(pid | super::guest_memory_layout::EXEC_GENERATION,
             core::sync::atomic::Ordering::Release);
         Some(())
     }
-    pub fn finish_exec(&mut self, status: u8) -> Option<()> {
+    pub(crate) fn finish_exec(&mut self, status: u8) -> Option<()> {
         let rpc_endpoint = self.contexts[0].syscall.rpc_endpoints().socket_endpoint(self.contexts[0].syscall.endpoint_index())?;
         rpc_endpoint.socket_control().vfork_generation.store(0, core::sync::atomic::Ordering::Release);
         self.children.exited(self.running_subprocess.take()?, status)
     }
-    pub fn exit_vfork(&mut self, ram: &GuestRam, regs: &mut GuestRegisters, status: u8) -> Option<bool> {
+    pub(crate) fn exit_vfork(&mut self, ram: &GuestRam, regs: &mut GuestRegisters, status: u8) -> Option<bool> {
         if self.parent.is_none() { return Some(false); }
         self.restore_parent(ram, regs)?;
         self.finish_exec(status)?;
@@ -408,7 +408,7 @@ impl ThreadGroup {
 
     // Resolve under the parent's lock. An unreaped exit can still be
     // probed, but must never target a new occupant of the same VM slot.
-    pub fn signal_target(&self, pid: i32, probe: bool) -> Result<Option<usize>, i64> {
+    pub(crate) fn signal_target(&self, pid: i32, probe: bool) -> Result<Option<usize>, i64> {
         if !self.children.contains(ProcessId(pid)) { return Err(-3); }
         if probe { return Ok(None); }
         (0..super::guest_memory_layout::FORK_VM_COUNT)
@@ -419,7 +419,7 @@ impl ThreadGroup {
     // A supervisor worker can address a sibling only while the same
     // parent still has both live children. Reaping or reusing either slot
     // invalidates the old PID pair, including for signal-zero probes.
-    pub fn sibling_target(&self, caller: usize, generation: u32, pid: i32) -> Result<usize, i64> {
+    pub(crate) fn sibling_target(&self, caller: usize, generation: u32, pid: i32) -> Result<usize, i64> {
         let source = generation & !super::guest_memory_layout::EXEC_GENERATION;
         if source == 0 || source == pid as u32 || self.fork_vm_pid_at(caller) != Some(ProcessId(source as i32)) {
             return Err(-3);
@@ -427,27 +427,27 @@ impl ThreadGroup {
         self.signal_target(pid, false)?.ok_or(-3)
     }
 
-    pub fn fork_vm_pid_at(&self, index: usize) -> Option<ProcessId> {
+    pub(crate) fn fork_vm_pid_at(&self, index: usize) -> Option<ProcessId> {
         self.children.running_pid(ForkTarget::ForkVm(index).wait_index())
     }
 
-    pub fn fork_vm_terminated(&mut self, index: usize, status: ProcessTermination) -> Option<()> {
+    pub(crate) fn fork_vm_terminated(&mut self, index: usize, status: ProcessTermination) -> Option<()> {
         let (pid, status) = self.children.terminated(ForkTarget::ForkVm(index).wait_index(), status)?;
         // Coalesce notifications. The exit statuses remain available to wait4.
         self.child_notice.get_or_insert(SignalInfo::ChildExit { pid, status });
         Some(())
     }
 
-    pub fn child_exited(&mut self, status: u8) {
+    pub(crate) fn child_exited(&mut self, status: u8) {
         self.children.exited(0, status);
     }
 
-    pub fn limit_before_start(&mut self, count: usize) -> Option<()> {
+    pub(crate) fn limit_before_start(&mut self, count: usize) -> Option<()> {
         if !(1..=self.admitted.iter().take_while(|&&v| v).count()).contains(&count) || self.live_mask() != 1 { return None; }
         self.admitted[count..].fill(false);
         Some(())
     }
-    pub fn admit_thread(&mut self, thread_index: usize) -> Option<()> {
+    pub(crate) fn admit_thread(&mut self, thread_index: usize) -> Option<()> {
         *self.admitted.get_mut(thread_index)? = true;
         Some(())
     }
@@ -456,7 +456,7 @@ impl ThreadGroup {
     }
     /// Linux CPU numbers are local to this workload. Each admitted vCPU may
     /// run on any CPU in its group's placement mask.
-    pub fn get_affinity(&self, ram: &GuestRam, tid: i32, size: usize, dst: usize, cpu_mask: usize) -> u64 {
+    pub(crate) fn get_affinity(&self, ram: &GuestRam, tid: i32, size: usize, dst: usize, cpu_mask: usize) -> u64 {
         if !self.known_tid(tid) {
             return (-3i64) as u64; // ESRCH
         }
@@ -467,23 +467,23 @@ impl ThreadGroup {
         if !ram.copy_out(dst, &mask.to_le_bytes()) { return EFAULT; }
         word as u64
     }
-    pub fn live_endpoints(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+    pub(crate) fn live_endpoints(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.contexts.iter().enumerate().filter(|(_, t)| t.id != ThreadId::VACANT)
             .map(|(thread_index, t)| (thread_index, t.syscall.endpoint_index()))
     }
-    pub fn pooled_helper(&self, thread_index: usize) -> Option<(usize, u32)> {
+    pub(crate) fn pooled_helper(&self, thread_index: usize) -> Option<(usize, u32)> {
         let lease = self.leases.get(thread_index)?.as_ref()?;
         let tid = self.contexts[thread_index].id.0;
         (tid != 0).then_some((lease.ordinal(), tid))
     }
 
-    pub fn live_mask(&self) -> usize {
+    pub(crate) fn live_mask(&self) -> usize {
         self.contexts
             .iter()
             .enumerate()
             .fold(0, |mask, (thread_index, t)| mask | (usize::from(t.id != ThreadId::VACANT) << thread_index))
     }
-    pub fn relaunch(&mut self) -> Option<u32> {
+    pub(crate) fn relaunch(&mut self) -> Option<u32> {
         if self.live_mask() != 0 { return None; }
         let pid = self.next_id;
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
@@ -497,7 +497,7 @@ impl ThreadGroup {
 
     // Called by the leader under the worker queue claim and translation stop.
     // An outstanding service RPC still owns its reply endpoint until consumption.
-    pub fn retire_exec_siblings(&mut self) -> bool {
+    pub(crate) fn retire_exec_siblings(&mut self) -> bool {
         if self.active != 0 || self.contexts[1..].iter().zip(&self.leases[1..]).any(|(t, lease)|
             lease.is_none() && t.syscall.waiting_endpoint_index().is_some()) {
             return false;
@@ -507,7 +507,7 @@ impl ThreadGroup {
         true
     }
 
-    pub fn reset_exec_signal_stack(&mut self) {
+    pub(crate) fn reset_exec_signal_stack(&mut self) {
         self.child_notice = None;
         let thread = &mut self.contexts[self.active];
         thread.signal_stack = SignalStack::DISABLED;
@@ -518,7 +518,7 @@ impl ThreadGroup {
 
     // Called under the worker translation stop. Keep a masked request pending
     // until a thread can take it, without overwriting another delivery.
-    pub fn request_signal(&mut self, ram: &GuestRam, signal: FatalSignal, sender: u32) -> TermAction {
+    pub(crate) fn request_signal(&mut self, ram: &GuestRam, signal: FatalSignal, sender: u32) -> TermAction {
         let number = signal as u64;
         // A synchronous waiter blocks SIGTERM for ordinary handler delivery.
         // Complete one wait before consulting that mask or the disposition.
@@ -543,7 +543,7 @@ impl ThreadGroup {
         TermAction::Consumed
     }
 
-    pub fn drain_on_exit(&mut self) -> bool {
+    pub(crate) fn drain_on_exit(&mut self) -> bool {
         let mut drained = true;
         for thread in self.contexts.iter_mut().filter(|t| t.id != ThreadId::VACANT) {
             drained &= thread.syscall.drain_on_exit();
@@ -553,7 +553,7 @@ impl ThreadGroup {
 
     // The caller has stopped sibling vCPUs. Keep endpoint ownership until
     // the service has acknowledged every outstanding request.
-    pub fn try_retire_signalled_group(&mut self, endpoints: &super::guest_memory::RpcEndpointTable) -> bool {
+    pub(crate) fn try_retire_signalled_group(&mut self, endpoints: &super::guest_memory::RpcEndpointTable) -> bool {
         if !self.drain_on_exit() {
             return false;
         }
@@ -570,7 +570,7 @@ impl ThreadGroup {
     // Final container teardown differs from exec and supervised relaunch.
     // Keep cancelled RPCs quarantined until the service is fenced. Clear
     // contexts in place to avoid a full thread group on the monitor stack.
-    pub fn discard_process(&mut self) {
+    pub(crate) fn discard_process(&mut self) {
         self.retire_group();
         for context in &mut self.contexts { *context = ScheduledThread::empty(); }
         self.admitted.fill(false);
@@ -584,14 +584,14 @@ impl ThreadGroup {
         self.futexes = futex_queue::FutexQueue::new();
     }
 
-    pub fn prepare_process(&mut self, endpoint: usize, capacity: usize,
+    pub(crate) fn prepare_process(&mut self, endpoint: usize, capacity: usize,
         endpoints: &'static super::guest_memory::RpcEndpointTable, awaits_fork: bool) {
         self.contexts[0].syscall = super::forwarded_linux_syscalls::SyscallState::with_rpc_endpoints(endpoint, endpoints);
         self.contexts[0].id = if awaits_fork { ThreadId::VACANT } else { ThreadId(1) };
         self.admitted[..capacity].fill(true);
     }
 
-    pub fn retire_group(&mut self) {
+    pub(crate) fn retire_group(&mut self) {
         self.retire_from(0);
     }
 
@@ -611,14 +611,14 @@ impl ThreadGroup {
     }
     // Charge only the thread incarnation that entered the guest. A sibling
     // may have retired the slot while this vCPU was returning to the monitor.
-    pub fn charge_guest(&mut self, thread_index: usize, tid: ThreadId, ticks: u64) -> Option<u64> {
+    pub(crate) fn charge_guest(&mut self, thread_index: usize, tid: ThreadId, ticks: u64) -> Option<u64> {
         let t = self.contexts.get_mut(thread_index)?;
         if tid == ThreadId::VACANT || t.id != tid { return None; }
         t.guest_ticks = t.guest_ticks.saturating_add(ticks);
         Some(t.guest_ticks)
     }
 
-    pub fn select_live(&mut self, thread_index: usize, tid: ThreadId) -> bool {
+    pub(crate) fn select_live(&mut self, thread_index: usize, tid: ThreadId) -> bool {
         if tid == ThreadId::VACANT || self.contexts.get(thread_index).map(|s| s.id) != Some(tid) {
             return false;
         }
@@ -636,7 +636,7 @@ impl ThreadGroup {
         self.prepare_for_entry(thread_index, generation, ram, regs, || Some(()))
     }
 
-    pub fn prepare_for_entry(
+    pub(crate) fn prepare_for_entry(
         &mut self,
         thread_index: usize,
         generation: &mut u32,
@@ -751,7 +751,7 @@ impl ThreadGroup {
     }
     // The thread group lock keeps this slot bound to the same request
     // until the scheduler finishes waking it. A doorbell is only a hint.
-    pub fn has_socket_reply(&self, thread_index: usize) -> bool {
+    pub(crate) fn has_socket_reply(&self, thread_index: usize) -> bool {
         let Some(thread) = self.contexts.get(thread_index).filter(|t| t.id != ThreadId::VACANT) else { return false; };
         let call = &thread.syscall;
         call.waiting_endpoint_index()
@@ -762,31 +762,31 @@ impl ThreadGroup {
     // A helper that cannot yet complete its wait needs no VMCS load. This
     // is only a scheduling hint. prepare() still validates the incarnation
     // and consumes the wake or timeout after selection.
-    pub fn helper_blocked(&self, thread_index: usize) -> bool {
+    pub(crate) fn helper_blocked(&self, thread_index: usize) -> bool {
         let t = &self.contexts[thread_index];
         (t.term_wait.is_some() && t.pending_term.is_none()) || self.futex_waiting(thread_index)
             // Signal delivery can interrupt a pending read or poll.
             || (t.pending_signal.is_none() && t.pending_term.is_none() && t.syscall.waiting_for_service())
     }
 
-    pub fn pending_futex_timeout(&self, thread_index: usize) -> bool {
+    pub(crate) fn pending_futex_timeout(&self, thread_index: usize) -> bool {
         matches!(self.contexts[thread_index].wait, Some(ThreadWait::Futex { deadline: Some(_), .. }))
     }
 
-    pub fn wait_deadline(&self, thread_index: usize) -> Option<(u64, u64)> {
+    pub(crate) fn wait_deadline(&self, thread_index: usize) -> Option<(u64, u64)> {
         self.contexts[thread_index].wait?.deadline()
     }
 
-    pub fn futex_waiting(&self, thread_index: usize) -> bool {
+    pub(crate) fn futex_waiting(&self, thread_index: usize) -> bool {
         self.contexts[thread_index].wait.is_some_and(|w| w.expired(millis).flatten().is_none())
     }
 
-    pub fn forward_syscall(&mut self, ram: &GuestRam, regs: &mut GuestRegisters) -> Option<bool> {
+    pub(crate) fn forward_syscall(&mut self, ram: &GuestRam, regs: &mut GuestRegisters) -> Option<bool> {
         let thread_index = self.active;
         let threads = self.live_mask().count_ones();
         self.contexts[thread_index].syscall.call_for_thread(ram, &mut regs.gpr, threads)
     }
-    pub fn syscall(&mut self) -> &mut super::forwarded_linux_syscalls::SyscallState {
+    pub(crate) fn syscall(&mut self) -> &mut super::forwarded_linux_syscalls::SyscallState {
         &mut self.contexts[self.active].syscall
     }
     #[cfg(test)]
@@ -795,13 +795,13 @@ impl ThreadGroup {
         assert_eq!(self.futexes.apply(self.active, addr, request, &mut self.contexts, |t| &mut t.wait), Some(0));
     }
 
-    pub fn last_futex_wake(&self) -> usize { self.futexes.last_wake() }
+    pub(crate) fn last_futex_wake(&self) -> usize { self.futexes.last_wake() }
 
     fn wake(&mut self, addr: usize, max: u32, bits: u32) -> u64 {
         self.futexes.wake(addr, max, bits, &mut self.contexts, |thread_index| &mut thread_index.wait)
     }
     // None means the ordinary Linux dispatcher owns this syscall.
-    pub fn call(&mut self, ram: &GuestRam, regs: &mut GuestRegisters) -> Option<u64> {
+    pub(crate) fn call(&mut self, ram: &GuestRam, regs: &mut GuestRegisters) -> Option<u64> {
         use super::forwarded_linux_syscalls::{SCHED_GETPARAM, SCHED_GETSCHEDULER};
         let g = &regs.gpr;
         let (nr, [a, b, c, d, e, f]) = match super::forwarded_linux_syscalls::task_call(ram, g) {

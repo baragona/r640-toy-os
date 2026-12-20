@@ -13,11 +13,11 @@ pub(super) const PIPE_BYTES: usize = crate::shared_memory_mappings::guest_memory
 // Each process has N descriptor slots. All processes draw pipe pairs from
 // the service's shared object pool, even when they reuse the same fd numbers.
 use crate::shared_memory_mappings::guest_memory_layout::{PIPE_BUFFERS, EVENT_OBJECTS as OBJECTS};
-pub struct PipeBuffers([PipeQueue<PIPE_BYTES>; PIPE_BUFFERS]);
+pub(crate) struct PipeBuffers([PipeQueue<PIPE_BYTES>; PIPE_BUFFERS]);
 impl PipeBuffers {
-    pub const fn new() -> Self { Self([const { PipeQueue::EMPTY }; PIPE_BUFFERS]) }
+    pub(crate) const fn new() -> Self { Self([const { PipeQueue::EMPTY }; PIPE_BUFFERS]) }
 }
-pub use crate::descriptor_layout::{BASE, FD_LIMIT, PRIVATE_INET, FIRST_STREAM, LOW_STREAMS, PROVISIONAL_END, SOCKET_END};
+pub(crate) use crate::descriptor_layout::{BASE, FD_LIMIT, PRIVATE_INET, FIRST_STREAM, LOW_STREAMS, PROVISIONAL_END, SOCKET_END};
 use crate::descriptor_layout::N;
 
 impl crate::open_files::SocketPaths for EventDescriptors<'_> {
@@ -27,7 +27,7 @@ impl crate::open_files::SocketPaths for EventDescriptors<'_> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum EventKind { Pipe(u64), Local, Other }
+pub(crate) enum EventKind { Pipe(u64), Local, Other }
 
 const EDGE: u32 = 1 << 31;
 // Closing a socket leaves its pathname behind until unlink. Budget these
@@ -130,7 +130,7 @@ struct EventDescriptor {
     async_owner: u32,
     references: usize,
 }
-pub enum LoopbackOperation { Bind(u16), Connect(u16) }
+pub(crate) enum LoopbackOperation { Bind(u16), Connect(u16) }
 
 #[derive(Clone, Copy)]
 enum LocalAddress { Path(UnixAddress), LoopbackOperation(u16) }
@@ -157,7 +157,7 @@ const _: () = assert!(
 );
 const _: () = assert!(STREAM_BUFFERS >= 2);
 
-pub struct EventDescriptors<'a> {
+pub(crate) struct EventDescriptors<'a> {
     handles: DescriptorTables<EventIndex, { SOCKET_END as usize }>,
     pipes: &'a PipeBuffers,
     packages: PackageDescriptorPool<'a>,
@@ -182,10 +182,10 @@ impl DescriptorPool for EventDescriptors<'_> {
 impl<'a> EventDescriptors<'a> {
     #[cfg(test)]
     pub fn new() -> Self { Self::with_buffers(Box::leak(Box::new(PipeBuffers::new())), PackageDescriptorPool::replies(&[])) }
-    pub const fn with_buffers(pipes: &'a PipeBuffers, packages: PackageDescriptorPool<'a>) -> Self {
+    pub(crate) const fn with_buffers(pipes: &'a PipeBuffers, packages: PackageDescriptorPool<'a>) -> Self {
         Self { handles: [[None; SOCKET_END as usize]; PROCESS_TABLES], pipes, packages, watches: WatchTable::EMPTY, objects: [None; OBJECTS], streams: [const { ByteRing::EMPTY }; STREAM_BUFFERS], rights: descriptor_passing_scm_rights::DescriptorQueues::EMPTY, names: [None; UNIX_NAMES], published_listener: None, next_inode: 1, process: 0 }
     }
-    pub fn select_process(&mut self, process: usize) -> Option<()> {
+    pub(crate) fn select_process(&mut self, process: usize) -> Option<()> {
         if process >= PROCESS_TABLES { return None; }
         self.process = process;
         Some(())
@@ -200,14 +200,14 @@ impl<'a> EventDescriptors<'a> {
     fn description(&self, fd: u64) -> Option<EventIndex> {
         self.table_description(self.process, fd)
     }
-    pub fn shares_description(&self, fd: u64, process: usize, other: u64) -> bool {
+    pub(crate) fn shares_description(&self, fd: u64, process: usize, other: u64) -> bool {
         self.description(fd).is_some_and(|id| self.table_description(process, other) == Some(id))
     }
-    pub fn contains(&self, fd: u64) -> bool { self.description(fd).is_some() }
+    pub(crate) fn contains(&self, fd: u64) -> bool { self.description(fd).is_some() }
     fn index(&self, fd: u64) -> Option<usize> {
         self.description(fd).map(usize::from)
     }
-    pub fn inherit(&mut self, fork: DescriptorFork) -> Option<()> {
+    pub(crate) fn inherit(&mut self, fork: DescriptorFork) -> Option<()> {
         let child_table = fork.child_table();
         self.close_all(child_table)?;
         fork.copy(&mut self.handles);
@@ -223,8 +223,8 @@ impl<'a> EventDescriptors<'a> {
         self.process = saved;
         Some(())
     }
-    pub fn close_all(&mut self, process: usize) -> Option<()> { self.close_matching(process, DescriptorClose::All) }
-    pub fn close_on_exec(&mut self, process: usize) -> Option<()> { self.close_matching(process, DescriptorClose::OnExec) }
+    pub(crate) fn close_all(&mut self, process: usize) -> Option<()> { self.close_matching(process, DescriptorClose::All) }
+    pub(crate) fn close_on_exec(&mut self, process: usize) -> Option<()> { self.close_matching(process, DescriptorClose::OnExec) }
     fn entry(&self, fd: u64) -> Option<&EventDescriptor> {
         self.objects[self.index(fd)?].as_ref()
     }
@@ -234,7 +234,7 @@ impl<'a> EventDescriptors<'a> {
     }
     // Validate the source and destination before dropping the old slot.
     // Standard descriptors keep their flags in the service's stdio table.
-    pub fn duplicate_at(&mut self, source: u64, target: u64, cloexec: bool) -> i64 {
+    pub(crate) fn duplicate_at(&mut self, source: u64, target: u64, cloexec: bool) -> i64 {
         let Some(description) = self.description(source) else { return -9; };
         let index = usize::from(description);
         let Some(object) = &self.objects[index] else { return -9; };
@@ -281,21 +281,21 @@ impl<'a> EventDescriptors<'a> {
             -24
         })
     }
-    pub fn create(&mut self, flags: u64) -> i64 {
+    pub(crate) fn create(&mut self, flags: u64) -> i64 {
         if flags & !CLOEXEC != 0 {
             return -22;
         }
         self.add(EventObject::Epoll, flags)
             .map_or_else(|e| e, |fd| fd as i64)
     }
-    pub fn counter(&mut self, value: u64, flags: u64) -> i64 {
+    pub(crate) fn counter(&mut self, value: u64, flags: u64) -> i64 {
         if flags & !(CLOEXEC | NONBLOCK) != 0 {
             return -22;
         }
         self.add(EventObject::Counter(value as u32 as u64), flags)
             .map_or_else(|e| e, |fd| fd as i64)
     }
-    pub fn pipe(&mut self, flags: u64) -> Result<[i32; 2], i64> {
+    pub(crate) fn pipe(&mut self, flags: u64) -> Result<[i32; 2], i64> {
         if flags & !(CLOEXEC | NONBLOCK) != 0 {
             return Err(-22);
         }
@@ -323,17 +323,17 @@ impl<'a> EventDescriptors<'a> {
         self.next_inode = next;
         Ok([r as i32, w as i32])
     }
-    pub fn unix_socket(&mut self, flags: u64) -> i64 {
+    pub(crate) fn unix_socket(&mut self, flags: u64) -> i64 {
         self.add(EventObject::LocalSocket { backlog: 0, pending: None }, flags)
             .map_or_else(|e| e, |fd| fd as i64)
     }
-    pub fn nonblocking(&self, fd: u64) -> bool {
+    pub(crate) fn nonblocking(&self, fd: u64) -> bool {
         self.entry(fd).is_some_and(|d| d.flags & NONBLOCK != 0)
     }
-    pub fn local_listening(&self, fd: u64) -> bool {
+    pub(crate) fn local_listening(&self, fd: u64) -> bool {
         matches!(self.entry(fd).map(|d| &d.object), Some(EventObject::LocalSocket { backlog: 1.., .. }))
     }
-    pub fn kind(&self, fd: u64) -> EventKind {
+    pub(crate) fn kind(&self, fd: u64) -> EventKind {
         let Some(entry) = self.entry(fd) else { return EventKind::Other; };
         match entry.object {
             EventObject::LocalSocket { .. } | EventObject::LocalStream { .. } => EventKind::Local,
@@ -344,7 +344,7 @@ impl<'a> EventDescriptors<'a> {
     fn name_index(&self, path: &[u8]) -> Option<usize> {
         self.names.iter().position(|entry| entry.is_some_and(|name| &name.address.path[..name.address.len] == path))
     }
-    pub fn local_address(&self, fd: u64, peer_name: bool, out: &mut [u8]) -> Result<usize, i64> {
+    pub(crate) fn local_address(&self, fd: u64, peer_name: bool, out: &mut [u8]) -> Result<usize, i64> {
         let descriptor = self.entry(fd).ok_or(-9i64)?;
         let address = if peer_name {
             // A peer can close before accept. Its object slot may already be reused.
@@ -370,7 +370,7 @@ impl<'a> EventDescriptors<'a> {
         *out.get_mut(2+len).ok_or(-22i64)? = 0;
         Ok(3+len)
     }
-    pub fn unix_bind(&mut self, fd: u64, path: &[u8], mode: u32) -> i64 {
+    pub(crate) fn unix_bind(&mut self, fd: u64, path: &[u8], mode: u32) -> i64 {
         let Some(i) = self.index(fd) else { return -9; };
         if !matches!(self.entry(fd), Some(EventDescriptor { object: EventObject::LocalSocket { .. }, address: None, .. })) { return -22; }
         if self.name_index(path).is_some() { return -98; }
@@ -382,27 +382,27 @@ impl<'a> EventDescriptors<'a> {
         self.objects[i].as_mut().unwrap().address = Some(LocalAddress::Path(address));
         0
     }
-    pub fn named_paths(&self) -> impl Iterator<Item = (usize, &[u8])> {
+    pub(crate) fn named_paths(&self) -> impl Iterator<Item = (usize, &[u8])> {
         self.names.iter().enumerate().filter_map(|(index, name_entry)| {
             let address = &name_entry.as_ref()?.address;
             Some((index, &address.path[..address.len]))
         })
     }
-    pub fn unix_unlink(&mut self, path: &[u8]) -> Option<i64> {
+    pub(crate) fn unix_unlink(&mut self, path: &[u8]) -> Option<i64> {
         let index = self.name_index(path)?;
         self.names[index] = None;
         Some(0)
     }
-    pub fn unix_mode(&self, path: &[u8]) -> Option<(usize, u32)> {
+    pub(crate) fn unix_mode(&self, path: &[u8]) -> Option<(usize, u32)> {
         let i = self.name_index(path)?;
         Some((i, self.names[i]?.mode))
     }
-    pub fn unix_chmod(&mut self, path: &[u8], mode: u32) -> i64 {
+    pub(crate) fn unix_chmod(&mut self, path: &[u8], mode: u32) -> i64 {
         let Some(i) = self.name_index(path) else { return -2; };
         self.names[i].as_mut().unwrap().mode = mode & 0o777;
         0
     }
-    pub fn listen_on_loopback(&mut self, port: u16, limit: u64) -> Result<(), i64> {
+    pub(crate) fn listen_on_loopback(&mut self, port: u16, limit: u64) -> Result<(), i64> {
         let backlog = (limit as u32 as usize).clamp(1, OBJECTS);
         if let Some(index) = self.published_listener {
             let Some(EventDescriptor { object: EventObject::LocalSocket { backlog: current, .. }, .. })
@@ -416,21 +416,21 @@ impl<'a> EventDescriptors<'a> {
         Ok(())
     }
 
-    pub fn close_loopback_listener(&mut self) {
+    pub(crate) fn close_loopback_listener(&mut self) {
         if let Some(index) = self.published_listener.take() { self.release(index); }
     }
 
-    pub fn loopback_pending(&self) -> bool {
+    pub(crate) fn loopback_pending(&self) -> bool {
         self.published_listener.is_some_and(|i| matches!(self.objects[i],
             Some(EventDescriptor { object: EventObject::LocalSocket { pending: Some(_), .. }, .. })))
     }
 
-    pub fn accept_loopback(&mut self, fd: u64, flags: u64) -> i64 {
+    pub(crate) fn accept_loopback(&mut self, fd: u64, flags: u64) -> i64 {
         let Some(index) = self.published_listener else { return -11; };
         self.accept_stream(index, fd, flags)
     }
 
-    pub fn local_listen(&mut self, fd: u64, limit: u64) -> i64 {
+    pub(crate) fn local_listen(&mut self, fd: u64, limit: u64) -> i64 {
         let Some(i) = self.index(fd) else { return -9; };
         if self.entry(fd).and_then(|d| d.address).is_none() { return -22; }
         match &mut self.objects[i].as_mut().unwrap().object {
@@ -439,7 +439,7 @@ impl<'a> EventDescriptors<'a> {
                 | EventObject::Writer(_) | EventObject::LocalStream { .. } => -22,
         }
     }
-    pub fn unix_connect(&mut self, fd: u64, path: &[u8]) -> i64 {
+    pub(crate) fn unix_connect(&mut self, fd: u64, path: &[u8]) -> i64 {
         let Some(client) = self.index(fd) else { return -9; };
         if !matches!(self.objects[client].as_ref().map(|d| &d.object), Some(EventObject::LocalSocket { backlog: 0, .. })) { return -106; }
         let Some(name) = self.name_index(path).and_then(|i| self.names[i]) else { return -2; };
@@ -447,18 +447,18 @@ impl<'a> EventDescriptors<'a> {
         let Some(server) = name.socket else { return -111; };
         self.connect_stream(client, server)
     }
-    pub fn private_port(&self, fd: u64) -> Option<u16> {
+    pub(crate) fn private_port(&self, fd: u64) -> Option<u16> {
         match self.entry(fd)?.address? {
             LocalAddress::LoopbackOperation(port) => Some(port),
             LocalAddress::Path(_) => None,
         }
     }
-    pub fn free_socket_number(&self, occupied: impl Fn(u64) -> bool) -> Option<u64> {
+    pub(crate) fn free_socket_number(&self, occupied: impl Fn(u64) -> bool) -> Option<u64> {
         (FD_LIMIT..PROVISIONAL_END).find(|&fd| !occupied(fd) && self.index(fd).is_none())
     }
     // A local port is scoped to this service VM. No network grant or path
     // entry is involved. Reserve the published port even if it is ephemeral.
-    pub fn loopback_socket(&mut self, fd: u64, flags: u64, published: u16, operation: LoopbackOperation) -> i64 {
+    pub(crate) fn loopback_socket(&mut self, fd: u64, flags: u64, published: u16, operation: LoopbackOperation) -> i64 {
         if !PRIVATE_INET || fd >= SOCKET_END || (BASE..FD_LIMIT).contains(&fd) || self.index(fd).is_some() {
             return -22;
         }
@@ -545,7 +545,7 @@ impl<'a> EventDescriptors<'a> {
         }
         0
     }
-    pub fn local_accept(&mut self, fd: u64, flags: u64) -> i64 {
+    pub(crate) fn local_accept(&mut self, fd: u64, flags: u64) -> i64 {
         let Some(listener) = self.index(fd) else { return -22; };
         self.accept_stream(listener, fd, flags)
     }
@@ -560,7 +560,7 @@ impl<'a> EventDescriptors<'a> {
         if pending.is_none() { self.drained(fd, 1); }
         number as i64
     }
-    pub fn socket_pair(&mut self, flags: u64) -> Result<[i32; 2], i64> {
+    pub(crate) fn socket_pair(&mut self, flags: u64) -> Result<[i32; 2], i64> {
         let delivery = match flags & !(CLOEXEC | NONBLOCK) {
             1 => MessageDelivery::Stream,
             5 => MessageDelivery::Empty, // SOCK_SEQPACKET
@@ -590,7 +590,7 @@ impl<'a> EventDescriptors<'a> {
             *buffer = None;
         }
     }
-    pub fn local_shutdown(&mut self, fd: u64, how: u64) -> i64 {
+    pub(crate) fn local_shutdown(&mut self, fd: u64, how: u64) -> i64 {
         if how > 2 { return -22; }
         let Some(index) = self.index(fd) else { return -107; };
         let Some(EventObject::LocalStream { peer, read_closed, write_closed, .. }) =
@@ -611,17 +611,17 @@ impl<'a> EventDescriptors<'a> {
         self.release_drained_stream(index);
         0
     }
-    pub fn waits_for_write(&self, fd: u64) -> bool {
+    pub(crate) fn waits_for_write(&self, fd: u64) -> bool {
         self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, EventObject::Writer(_) | EventObject::LocalStream { .. }))
     }
-    pub fn waits_for_read(&self, fd: u64) -> bool {
+    pub(crate) fn waits_for_read(&self, fd: u64) -> bool {
         self.entry(fd).is_some_and(|d| d.flags & NONBLOCK == 0 && matches!(d.object, EventObject::Reader { .. } | EventObject::LocalStream { .. }))
     }
-    pub fn pipe_reader(&self, fd: u64) -> bool {
+    pub(crate) fn pipe_reader(&self, fd: u64) -> bool {
         matches!(self.entry(fd).map(|d| &d.object), Some(EventObject::Reader { .. }))
     }
-    pub fn pipe_inode(&self, fd: u64) -> Option<u64> { self.entry(fd)?.pipe_inode }
-    pub fn close(&mut self, fd: u64) -> i64 {
+    pub(crate) fn pipe_inode(&self, fd: u64) -> Option<u64> { self.entry(fd)?.pipe_inode }
+    pub(crate) fn close(&mut self, fd: u64) -> i64 {
         let Some(index) = self.index(fd) else { return -9; };
         self.handles[self.process][fd as usize] = None;
         self.release(index);
@@ -665,10 +665,10 @@ impl<'a> EventDescriptors<'a> {
         self.objects[index] = None;
         self.watches.retain(|w| usize::from(w.owner) != index && w.target() != WatchTarget::Event(index));
     }
-    pub fn forget(&mut self, fd: u64) {
+    pub(crate) fn forget(&mut self, fd: u64) {
         self.watches.retain(|w| w.target() != WatchTarget::Socket(fd));
     }
-    pub fn packet_options(&self, fd: u64) -> Option<(bool, Option<u32>)> {
+    pub(crate) fn packet_options(&self, fd: u64) -> Option<(bool, Option<u32>)> {
         match self.entry(fd)?.object {
             EventObject::LocalStream { delivery: MessageDelivery::Queued(pid), passcred, .. } => Some((passcred, Some(pid))),
             EventObject::LocalStream { delivery: MessageDelivery::Empty, passcred, .. } => Some((passcred, None)),
@@ -677,7 +677,7 @@ impl<'a> EventDescriptors<'a> {
                 | EventObject::LocalStream { .. } => None,
         }
     }
-    pub fn set_passcred(&mut self, fd: u64, enabled: bool) -> i64 {
+    pub(crate) fn set_passcred(&mut self, fd: u64, enabled: bool) -> i64 {
         let Some(d) = self.entry_mut(fd) else { return -9; };
         match &mut d.object {
             EventObject::LocalStream { delivery, passcred, .. } if *delivery != MessageDelivery::Stream => {
@@ -689,20 +689,20 @@ impl<'a> EventDescriptors<'a> {
                 | EventObject::LocalStream { .. } => -92,
         }
     }
-    pub fn set_async(&mut self, fd: u64, enabled: bool) -> i64 {
+    pub(crate) fn set_async(&mut self, fd: u64, enabled: bool) -> i64 {
         let Some(d) = self.entry_mut(fd) else { return -9; };
         if !matches!(d.object, EventObject::LocalStream { .. }) { return -25; }
         if enabled { d.flags |= ASYNC; } else { d.flags &= !ASYNC; }
         0
     }
-    pub fn set_async_owner(&mut self, fd: u64, owner: u64, caller: u32) -> i64 {
+    pub(crate) fn set_async_owner(&mut self, fd: u64, owner: u64, caller: u32) -> i64 {
         let Some(d) = self.entry_mut(fd) else { return -9; };
         if !matches!(d.object, EventObject::LocalStream { .. }) { return -22; }
         if owner != 0 && owner != u64::from(caller) { return -3; }
         d.async_owner = owner as u32;
         0
     }
-    pub fn fcntl(&mut self, fd: u64, op: u64, value: u64) -> i64 {
+    pub(crate) fn fcntl(&mut self, fd: u64, op: u64, value: u64) -> i64 {
         let Some(descriptor) = self.handles[self.process].get_mut(fd as usize).and_then(Option::as_mut) else { return -9; };
         match op {
             1 => return i64::from(descriptor.cloexec),
@@ -729,7 +729,7 @@ impl<'a> EventDescriptors<'a> {
             _ => -22,
         }
     }
-    pub fn peek(&self, fd: u64, out: &mut [u8]) -> i64 {
+    pub(crate) fn peek(&self, fd: u64, out: &mut [u8]) -> i64 {
         match self.entry(fd).map(|d| &d.object) {
             Some(EventObject::LocalStream { buffer, peer, read_closed, delivery, .. }) => {
                 let Some(i) = *buffer else { return 0; };
@@ -741,7 +741,7 @@ impl<'a> EventDescriptors<'a> {
             _ => -88,
         }
     }
-    pub fn read(&mut self, fd: u64, out: &mut [u8]) -> i64 {
+    pub(crate) fn read(&mut self, fd: u64, out: &mut [u8]) -> i64 {
         let Some(index) = self.index(fd) else { return -9; };
         self.rights.discard(index);
         let pipes = self.pipes;
@@ -796,7 +796,7 @@ impl<'a> EventDescriptors<'a> {
     }
     #[cfg(test)]
     pub fn write(&mut self, fd: u64, input: &[u8]) -> i64 { self.write_from(fd, input, 1) }
-    pub fn write_from(&mut self, fd: u64, input: &[u8], sender: u32) -> i64 {
+    pub(crate) fn write_from(&mut self, fd: u64, input: &[u8], sender: u32) -> i64 {
         let pipes = self.pipes;
         let Some(d) = self.entry_mut(fd) else {
             return -9;
@@ -857,7 +857,7 @@ impl<'a> EventDescriptors<'a> {
                 | EventObject::LocalSocket { .. } => -22,
         }
     }
-    pub fn readiness(&self, fd: u64) -> Option<u32> {
+    pub(crate) fn readiness(&self, fd: u64) -> Option<u32> {
         self.object_readiness(self.index(fd)?)
     }
     fn object_readiness(&self, index: usize) -> Option<u32> {
@@ -882,7 +882,7 @@ impl<'a> EventDescriptors<'a> {
             EventObject::Epoll => 0,
         })
     }
-    pub fn ctl(&mut self, ep: u64, op: u64, fd: u64, event: &[u8], socket: bool) -> i64 {
+    pub(crate) fn ctl(&mut self, ep: u64, op: u64, fd: u64, event: &[u8], socket: bool) -> i64 {
         let object = self.description(fd);
         if !socket && self.entry(fd).is_none() {
             return -9;
@@ -932,7 +932,7 @@ impl<'a> EventDescriptors<'a> {
         matches!(self.objects[usize::from(owner)].as_ref()?.object, EventObject::Epoll).then_some(owner)
     }
     // An edge becomes eligible again when the underlying queue drains.
-    pub fn drained(&mut self, fd: u64, bits: u32) {
+    pub(crate) fn drained(&mut self, fd: u64, bits: u32) {
         let target = self.index(fd).map_or(WatchTarget::Socket(fd), WatchTarget::Event);
         self.rearm_target(target, bits);
     }
@@ -958,7 +958,7 @@ impl<'a> EventDescriptors<'a> {
     pub fn wait(&mut self, ep: u64, out: &mut [u8], socket: impl Fn(u64) -> u32) -> i64 {
         self.wait_at_head(ep, out, |fd| (socket(fd), 0))
     }
-    pub fn wait_at_head(&mut self, ep: u64, out: &mut [u8], socket: impl Fn(u64) -> (u32, u32)) -> i64 {
+    pub(crate) fn wait_at_head(&mut self, ep: u64, out: &mut [u8], socket: impl Fn(u64) -> (u32, u32)) -> i64 {
         let Some(owner) = self.epoll_description(ep) else { return -9; };
         let range = self.watches.range(owner);
         let mut dest = out.chunks_exact_mut(12);

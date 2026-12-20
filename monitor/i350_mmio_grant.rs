@@ -91,13 +91,13 @@ impl NicPort {
     }
 }
 
-pub struct I350Device {
+pub(crate) struct I350Device {
     port: NicPort,
     mac: u64,
     started: bool,
 }
 impl I350Device {
-    pub fn open(bar: MmioWindow) -> Option<Self> {
+    pub(crate) fn open(bar: MmioWindow) -> Option<Self> {
         let (port, bytes) = NicPort::open(bar)?;
         let mut mac = [0; 8];
         mac[..6].copy_from_slice(&bytes);
@@ -107,7 +107,7 @@ impl I350Device {
             started: false,
         })
     }
-    pub fn call(&mut self, op: u32) -> Option<u64> {
+    pub(crate) fn call(&mut self, op: u32) -> Option<u64> {
         use super::nic_driver_calls::*;
         if op == START && !self.started {
             let port = &self.port;

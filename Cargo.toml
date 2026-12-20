@@ -44,7 +44,7 @@ trivial_casts = "warn"
 elided_lifetimes_in_paths = "warn"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
-unreachable_pub = "warn"
+unreachable_pub = "deny"
 missing_debug_implementations = "warn"
 unused_qualifications = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(role, values("service","driver","app","responder","manager"))', 'cfg(large_tmpfs)', 'cfg(linux_diagnostic)'] }

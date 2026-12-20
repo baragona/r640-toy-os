@@ -10,7 +10,6 @@
     clippy::fn_to_numeric_cast_any,
     trivial_casts,
     elided_lifetimes_in_paths,
-    unreachable_pub,
     unused_qualifications,
 ))]
 #![no_std]

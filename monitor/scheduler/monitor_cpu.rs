@@ -17,12 +17,12 @@ struct MonitorCpu {
 // Any CPU can run the deepest syscall and thread-group paths. The BSP
 // also keeps Monitor alive while reusing the retired EFI map as its stack.
 // Budget for thread-group temporaries as the image's thread limit grows.
-pub const CPU_STACK_BYTES: usize = (2 * core::mem::size_of::<MonitorCpu>()
+pub(crate) const CPU_STACK_BYTES: usize = (2 * core::mem::size_of::<MonitorCpu>()
     + 2 * core::mem::size_of::<thread_group::ThreadGroup>()
     + 128 * 1024)
     .next_power_of_two();
 const _: () = assert!(CPU_STACK_BYTES <= core::mem::size_of::<MemoryMap>());
-pub fn run() -> ! {
+pub(crate) fn run() -> ! {
     let mut monitor = MonitorCpu {
         vmxon: PageTable::empty(),
         tss: vmx::HostTss::new(),
@@ -69,7 +69,7 @@ impl MonitorCpu {
     }
 }
 
-pub fn ap(index: usize) -> ! {
+pub(crate) fn ap(index: usize) -> ! {
     let gdt = &cpu_tables_and_registers::AP_GDTS[index - 1];
     cpu_tables_and_registers::load_gdt(gdt);
     let mut vmxon = PageTable::empty();

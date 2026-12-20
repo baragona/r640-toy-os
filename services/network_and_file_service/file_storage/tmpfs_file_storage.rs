@@ -59,7 +59,7 @@ fn first_free_run(
 
 // The service guest is single-threaded. Its fixed block pool lives in private
 // zero-filled RAM, so building the socket service never copies it on the stack.
-pub struct TmpfsBlocks<const N: usize> {
+pub(crate) struct TmpfsBlocks<const N: usize> {
     data: super::FileBacking<TmpfsStorage<N>>,
     // Pages in an outstanding reply cannot be recycled before
     // the client receives it. A new request on that endpoint proves receipt.
@@ -71,7 +71,7 @@ pub struct TmpfsBlocks<const N: usize> {
     modification_ns: u64,
 }
 impl<const N: usize> TmpfsBlocks<N> {
-    pub fn new(data: super::FileBacking<TmpfsStorage<N>>) -> Self {
+    pub(crate) fn new(data: super::FileBacking<TmpfsStorage<N>>) -> Self {
         let reserved = Self::RESERVED;
         Self { data, modification_ns: 0, pending: [const { 0..0 }; PENDING],
             released: NONE, unused: reserved, available: N - reserved }
@@ -85,12 +85,12 @@ impl<const N: usize> TmpfsBlocks<N> {
         Some(())
     }
     const RESERVED: usize = if BLOCK == 4096 && N > FILE_PAGES { FILE_PAGES } else { 0 };
-    pub fn sample_clock(&mut self, wall_ms: u64) {
+    pub(crate) fn sample_clock(&mut self, wall_ms: u64) {
         if let Some(ns) = wall_ms.checked_mul(1_000_000) {
             self.modification_ns = self.modification_ns.max(ns);
         }
     }
-    pub fn received_next(&mut self, endpoint_index: usize) {
+    pub(crate) fn received_next(&mut self, endpoint_index: usize) {
         if let Some(range) = self.pending.get_mut(endpoint_index) { *range = 0..0; }
     }
     fn free_run(&self, pages: usize, pinned: impl Fn(usize) -> bool) -> Option<usize> {
@@ -126,12 +126,12 @@ impl<const N: usize> TmpfsBlocks<N> {
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum FifoState {
+pub(crate) enum FifoState {
     Closed,
     Open(usize),
 }
 
-pub struct TemporaryFile {
+pub(crate) struct TemporaryFile {
     name: [u8; super::FILE_PATH_BYTES],
     name_len: usize,
     deleted: bool,
@@ -144,10 +144,10 @@ pub struct TemporaryFile {
     pub modified: [i64; 2],
 }
 impl TemporaryFile {
-    pub const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self { name: [0; super::FILE_PATH_BYTES], name_len: 0, deleted: false, mode: 0, symlink: false, fifo: None, head: NONE, cursor: NONE, length: 0, modified: [0; 2] }
     }
-    pub fn create<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, name: &[u8], mode: u32) -> Result<(), i64> {
+    pub(crate) fn create<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, name: &[u8], mode: u32) -> Result<(), i64> {
         if name.is_empty() || name.len() > self.name.len() { return Err(-36); }
         self.clear_contents(pool);
         *self = Self::empty();
@@ -157,22 +157,22 @@ impl TemporaryFile {
         self.touch(pool);
         Ok(())
     }
-    pub fn name(&self) -> &[u8] {
+    pub(crate) fn name(&self) -> &[u8] {
         if self.deleted { b"" } else { &self.name[..self.name_len] }
     }
-    pub fn proc_link(&self) -> Option<(&[u8], bool)> {
+    pub(crate) fn proc_link(&self) -> Option<(&[u8], bool)> {
         (self.name_len != 0).then_some((&self.name[..self.name_len], self.deleted))
     }
     pub(crate) fn rebase(&mut self, source: &[u8], dest: &[u8], apply: bool) -> bool {
         self.deleted || super::rebase(&mut self.name, &mut self.name_len, source, dest, apply)
     }
-    pub fn rename(&mut self, name: &[u8]) -> Result<(), i64> {
+    pub(crate) fn rename(&mut self, name: &[u8]) -> Result<(), i64> {
         let dest = self.name.get_mut(..name.len()).ok_or(-36)?;
         dest.copy_from_slice(name);
         self.name_len = name.len();
         Ok(())
     }
-    pub fn unlink(&mut self) { self.deleted = true; }
+    pub(crate) fn unlink(&mut self) { self.deleted = true; }
     // Keep successive edits distinct within one coarse clock tick. An
     // explicit utimensat on this file must not advance other files' clocks.
     fn touch<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>) {
@@ -183,7 +183,7 @@ impl TemporaryFile {
         self.modified = stamp(pool.modification_ns);
         pool.modification_ns = pool.modification_ns.saturating_add(1);
     }
-    pub fn clear_contents<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>) {
+    pub(crate) fn clear_contents<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>) {
         self.release_from(pool, 0);
         if self.length != 0 { self.touch(pool); }
         self.length = 0;
@@ -204,7 +204,7 @@ impl TemporaryFile {
     }
     // A pending reply reserves the copy until the monitor pins it. The
     // source stays on its original blocks and can still grow or shrink.
-    pub fn snapshot<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, endpoint_index: usize, len: usize,
+    pub(crate) fn snapshot<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, endpoint_index: usize, len: usize,
         pinned: impl Fn(usize) -> bool) -> Result<usize, i64> {
         if self.fifo.is_some() || len == 0 || len > self.length || endpoint_index >= PENDING { return Err(-22); }
         let pages = len.div_ceil(BLOCK);
@@ -223,7 +223,7 @@ impl TemporaryFile {
     // Promote whole files only. A name may remain visible so another
     // process can open and map the same inode. Once mapped,
     // the descriptor and the mapping access the same contiguous blocks.
-    pub fn map<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, endpoint_index: usize, len: usize,
+    pub(crate) fn map<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, endpoint_index: usize, len: usize,
         pinned: impl Fn(usize) -> bool) -> Result<usize, i64> {
         if self.fifo.is_some() || self.length != len || len == 0
             || endpoint_index >= PENDING { return Err(-22); }
@@ -251,7 +251,7 @@ impl TemporaryFile {
         pool.pending[endpoint_index] = self.head..self.head + pages;
         Ok(self.head)
     }
-    pub fn resize<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, length: usize) -> Result<(), i64> {
+    pub(crate) fn resize<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, length: usize) -> Result<(), i64> {
         if self.head < TmpfsBlocks::<N>::RESERVED && length != self.length { return Err(-16); }
         if length > i64::MAX as usize { return Err(-27); }
         if length < self.length {
@@ -272,7 +272,7 @@ impl TemporaryFile {
         self.length = length;
         Ok(())
     }
-    pub fn len(&self) -> usize { self.length }
+    pub(crate) fn len(&self) -> usize { self.length }
     // Return the first block at or after target, and its predecessor
     // when insertion is needed. Truncation and remapping clear the cursor.
     fn seek<const N: usize>(&self, pool: &TmpfsBlocks<N>, target: usize) -> (usize, usize) {
@@ -288,7 +288,7 @@ impl TemporaryFile {
         }
         (previous, current)
     }
-    pub fn read<const N: usize>(&mut self, pool: &TmpfsBlocks<N>, offset: usize, out: &mut [u8]) -> usize {
+    pub(crate) fn read<const N: usize>(&mut self, pool: &TmpfsBlocks<N>, offset: usize, out: &mut [u8]) -> usize {
         let count = self.length.saturating_sub(offset).min(out.len());
         if count == 0 { return 0; }
         let (_, mut index) = self.seek(pool, offset / BLOCK);
@@ -308,7 +308,7 @@ impl TemporaryFile {
         }
         count
     }
-    pub fn write<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, start: usize, data: &[u8]) -> Result<(), i64> {
+    pub(crate) fn write<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, start: usize, data: &[u8]) -> Result<(), i64> {
         if data.is_empty() { return Ok(()); }
         let end = start.checked_add(data.len()).filter(|&n| n <= i64::MAX as usize).ok_or(-27)?;
         self.reserve(pool, start, end, |logical, block| {
@@ -323,7 +323,7 @@ impl TemporaryFile {
         Ok(())
     }
 
-    pub fn allocate<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, start: usize, length: usize) -> Result<(), i64> {
+    pub(crate) fn allocate<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, start: usize, length: usize) -> Result<(), i64> {
         if length == 0 { return Err(-22); }
         let end = start.checked_add(length).filter(|&n| n <= i64::MAX as usize).ok_or(-27)?;
         self.reserve(pool, start, end, |_, _| {})

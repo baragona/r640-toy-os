@@ -77,7 +77,7 @@ pub(super) struct SparsePages {
 }
 
 impl SparsePages {
-    pub const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         ranges: AddressReservations::EMPTY,
         demand: AddressReservations::EMPTY,
         code: None,
@@ -94,7 +94,7 @@ impl SparsePages {
         Some(base + ((addr >> shift) & 511) * 8)
     }
 
-    pub fn translate(&self, ram: &GuestRam, addr: usize, len: usize, access: u8) -> Option<usize> {
+    pub(crate) fn translate(&self, ram: &GuestRam, addr: usize, len: usize, access: u8) -> Option<usize> {
         let run = self.runs.iter().find(|r| r.contains(addr))?;
         if addr.checked_add(len)? > run.end() { return None; }
         let frame = run.frame() + (addr - run.start);
@@ -108,7 +108,7 @@ impl SparsePages {
 
     // Validate the entire interval before copying. A short final run or a
     // read-only page must never leave a partially written syscall result.
-    pub fn permits(&self, ram: &GuestRam, start: usize, len: usize, access: u8) -> bool {
+    pub(crate) fn permits(&self, ram: &GuestRam, start: usize, len: usize, access: u8) -> bool {
         let Some(end) = start.checked_add(len) else { return false };
         let mut addr = start;
         while addr < end {
@@ -201,7 +201,7 @@ impl SparsePages {
         self.flip(ram, addr, frame, false)
     }
 
-    pub fn change(&mut self, ram: &GuestRam, start: usize, size: usize, prot: Option<u8>) -> Result<(), i32> {
+    pub(crate) fn change(&mut self, ram: &GuestRam, start: usize, size: usize, prot: Option<u8>) -> Result<(), i32> {
         let page = match prot {
             None | Some(0) => GuestPage::Absent,
             Some(1) => GuestPage::Read,
@@ -360,7 +360,7 @@ impl SparsePages {
 
     // DONTNEED preserves protections. Untouched holes already read as zero
     // on first commitment, so work is bounded by resident data.
-    pub fn discard(&self, ram: &GuestRam, start: usize, end: usize) -> Result<(), i32> {
+    pub(crate) fn discard(&self, ram: &GuestRam, start: usize, end: usize) -> Result<(), i32> {
         let mut ranges = self.ranges;
         ranges.change(start, end - start, Some(0))?;
         // Preflight explicit RX mappings before changing any adjacent data.
@@ -396,7 +396,7 @@ impl SparsePages {
 
     // Validate every link against monitor records before inspecting its target.
     // This also covers a process whose guest kernel has not populated its low root yet.
-    pub fn check_tables(&self, ram: &GuestRam) {
+    pub(crate) fn check_tables(&self, ram: &GuestRam) {
         for table in self.tables.iter().filter(|t| t.frame != 0) {
             let base = table.prefix << table.shift;
             assert!(base >= START && table.frame < ram.heap_end());
@@ -439,7 +439,7 @@ impl SparsePages {
         }
     }
 
-    pub fn root_link(&self, page_index: usize) -> u64 {
+    pub(crate) fn root_link(&self, page_index: usize) -> u64 {
         self.table(page_index << 39, 39).map_or(0, |frame| frame as u64 | LINK)
     }
 }

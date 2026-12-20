@@ -4,20 +4,20 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct VmId(pub usize);
+pub(crate) struct VmId(pub usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct VcpuId(pub usize);
+pub(crate) struct VcpuId(pub usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct EndpointIndex(pub usize);
+pub(crate) struct EndpointIndex(pub usize);
 
 // Guest handles name entries in the calling VM's namespace. Object references
 // in entries are written by the monitor and never decoded from guest arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GrantRight {
+pub(crate) enum GrantRight {
     Signal(VmId),
     Retire(VmId),
     Namespace(VmId),
@@ -32,14 +32,14 @@ pub enum GrantRight {
 }
 
 #[derive(Clone, Copy)]
-pub struct RightTable<const N: usize>([Option<GrantRight>; N]);
+pub(crate) struct RightTable<const N: usize>([Option<GrantRight>; N]);
 
 impl<const N: usize> RightTable<N> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self([None; N])
     }
 
-    pub fn install(&mut self, handle: usize, right: GrantRight) -> Option<()> {
+    pub(crate) fn install(&mut self, handle: usize, right: GrantRight) -> Option<()> {
         let entry = self.0.get_mut(handle)?;
         if entry.is_some() {
             return None;
@@ -57,7 +57,7 @@ impl<const N: usize> RightTable<N> {
 
     // A reply refers to a queue by index. Remove every alias before its
     // target can lose its backing, preserving the endpoint for a new binding.
-    pub fn revoke_replies_to(&mut self, queues: core::ops::Range<usize>) {
+    pub(crate) fn revoke_replies_to(&mut self, queues: core::ops::Range<usize>) {
         for entry in &mut self.0 {
             if matches!(entry, Some(GrantRight::Reply { vcpu, .. }) if queues.contains(&vcpu.0)) {
                 *entry = None;
@@ -67,7 +67,7 @@ impl<const N: usize> RightTable<N> {
 
     // A manager keeps the authority to configure future occupants. Guests
     // must lose every delegated control handle to the previous occupant.
-    pub fn revoke_control_of(&mut self, target: VmId) {
+    pub(crate) fn revoke_control_of(&mut self, target: VmId) {
         for entry in &mut self.0 {
             if matches!(entry, Some(GrantRight::Signal(vm) | GrantRight::Retire(vm)) if *vm == target) {
                 *entry = None;
@@ -75,12 +75,12 @@ impl<const N: usize> RightTable<N> {
         }
     }
 
-    pub fn free_page_pool(&self) -> Option<u32> {
+    pub(crate) fn free_page_pool(&self) -> Option<u32> {
         let entry = self.0.iter().position(|entry| matches!(entry, Some(GrantRight::PagePool(_))))?;
         u32::try_from(entry).ok()
     }
 
-    pub fn endpoint_handles(&self, endpoint_index: EndpointIndex) -> (u32, u32) {
+    pub(crate) fn endpoint_handles(&self, endpoint_index: EndpointIndex) -> (u32, u32) {
         let handle = |predicate: &dyn Fn(&Option<GrantRight>) -> bool|
             self.0.iter().position(predicate).and_then(|entry| u32::try_from(entry).ok()).unwrap_or(u32::MAX);
         (handle(&|entry| *entry == Some(GrantRight::RpcEndpoint(endpoint_index))),
@@ -92,7 +92,7 @@ impl<const N: usize> RightTable<N> {
         u32::try_from(entry).ok()
     }
 
-    pub fn control_handles(&self, schedule: u64) -> (u32, u32) {
+    pub(crate) fn control_handles(&self, schedule: u64) -> (u32, u32) {
         let Some(GrantRight::Schedule { vm, .. }) = self.get(schedule) else {
             return (u32::MAX, u32::MAX);
         };
@@ -100,19 +100,19 @@ impl<const N: usize> RightTable<N> {
          self.handle(GrantRight::Retire(vm)).unwrap_or(u32::MAX))
     }
 
-    pub fn namespace_for_schedule(&self, schedule: u64) -> Option<u32> {
+    pub(crate) fn namespace_for_schedule(&self, schedule: u64) -> Option<u32> {
         let GrantRight::Schedule { vm, .. } = self.get(schedule)? else { return None };
         self.handle(GrantRight::Namespace(vm))
     }
 
-    pub fn device_grant(&self, namespace: u64) -> Option<u32> {
+    pub(crate) fn device_grant(&self, namespace: u64) -> Option<u32> {
         let GrantRight::Namespace(vm) = self.get(namespace)? else { return None };
         self.handle(GrantRight::DeviceGrant { vm })
     }
 
-    pub fn contains(&self, right: GrantRight) -> bool { self.0.contains(&Some(right)) }
+    pub(crate) fn contains(&self, right: GrantRight) -> bool { self.0.contains(&Some(right)) }
 
-    pub fn get(&self, handle: u64) -> Option<GrantRight> {
+    pub(crate) fn get(&self, handle: u64) -> Option<GrantRight> {
         *self.0.get(usize::try_from(handle).ok()?)?
     }
 }
@@ -160,7 +160,7 @@ fn retiring_queues_release_only_their_reply_bindings() {
 }
 
 // Move the one-shot assignment authority into the DMA owner's driver handle.
-pub fn assign_device<const S: usize, const D: usize>(
+pub(crate) fn assign_device<const S: usize, const D: usize>(
     issuer: &mut RightTable<S>, namespace: u64, source: usize, vm: VmId, dest: &mut RightTable<D>,
 ) -> Option<()> {
     let grant = GrantRight::DeviceGrant { vm };
@@ -175,16 +175,16 @@ pub fn assign_device<const S: usize, const D: usize>(
 // after the scheduler clears every VMCS and scrubs the backing.
 #[derive(Clone, Copy)]
 #[must_use]
-pub struct PagePoolReservation { pub page_pool_index: usize, handle: usize, pub heap: super::guest_memory::HeapBudget }
+pub(crate) struct PagePoolReservation { pub page_pool_index: usize, handle: usize, pub heap: super::guest_memory::HeapBudget }
 impl PagePoolReservation {
-    pub fn reserve<const N: usize>(reservation: &mut Option<Self>, issuer: &mut RightTable<N>, handle: usize) -> Option<()> {
+    pub(crate) fn reserve<const N: usize>(reservation: &mut Option<Self>, issuer: &mut RightTable<N>, handle: usize) -> Option<()> {
         if reservation.is_some() { return None; }
         let right @ GrantRight::PagePool(page_pool_index) = issuer.get(handle as u64)? else { return None };
         issuer.remove(handle, right)?;
         *reservation = Some(Self { page_pool_index, handle, heap: super::guest_memory::HeapBudget::FULL });
         Some(())
     }
-    pub fn cancel<const N: usize>(reservation: &mut Option<Self>, issuer: &mut RightTable<N>, handle: usize) -> Option<()> {
+    pub(crate) fn cancel<const N: usize>(reservation: &mut Option<Self>, issuer: &mut RightTable<N>, handle: usize) -> Option<()> {
         let current = reservation.as_ref()?;
         if current.handle != handle { return None; }
         issuer.install(handle, GrantRight::PagePool(current.page_pool_index))?;
@@ -194,9 +194,9 @@ impl PagePoolReservation {
 }
 // A caller must hold both the destination namespace and the exact right.
 #[must_use]
-pub struct RightTransfer { pub vm: VmId, reservation: usize, right: GrantRight }
+pub(crate) struct RightTransfer { pub vm: VmId, reservation: usize, right: GrantRight }
 impl RightTransfer {
-    pub fn resolve<const N: usize>(caller: &RightTable<N>, namespace: u64, operand: u32) -> Option<Self> {
+    pub(crate) fn resolve<const N: usize>(caller: &RightTable<N>, namespace: u64, operand: u32) -> Option<Self> {
         let GrantRight::Namespace(vm) = caller.get(namespace)? else { return None };
         let right = caller.get(u64::from(operand >> 8))?;
         match right {
@@ -209,7 +209,7 @@ impl RightTransfer {
         }
         Some(Self { vm, reservation: (operand & 255) as usize, right })
     }
-    pub fn control_target(&self) -> Option<VmId> {
+    pub(crate) fn control_target(&self) -> Option<VmId> {
         match self.right {
             GrantRight::Signal(vm) | GrantRight::Retire(vm) => Some(vm),
             GrantRight::Namespace(_) | GrantRight::Page { .. }
@@ -219,11 +219,11 @@ impl RightTransfer {
                 | GrantRight::Device => None,
         }
     }
-    pub fn is_page(&self) -> bool { matches!(self.right, GrantRight::Page { .. }) }
-    pub fn grant<const N: usize>(&self, dest: &mut RightTable<N>) -> Option<()> {
+    pub(crate) fn is_page(&self) -> bool { matches!(self.right, GrantRight::Page { .. }) }
+    pub(crate) fn grant<const N: usize>(&self, dest: &mut RightTable<N>) -> Option<()> {
         dest.install(self.reservation, self.right)
     }
-    pub fn revoke<const N: usize>(&self, dest: &mut RightTable<N>, unmap: impl FnOnce(usize) -> Option<()>) -> Option<()> {
+    pub(crate) fn revoke<const N: usize>(&self, dest: &mut RightTable<N>, unmap: impl FnOnce(usize) -> Option<()>) -> Option<()> {
         let mut next = *dest;
         next.remove(self.reservation, self.right)?;
         if let GrantRight::Page { index, .. } = self.right {
@@ -427,13 +427,13 @@ use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, AcqRel, Relaxed, Relea
 pub(super) struct ContainerMembership(AtomicUsize);
 
 impl ContainerMembership {
-    pub const fn empty() -> Self { Self(AtomicUsize::new(0)) }
+    pub(crate) const fn empty() -> Self { Self(AtomicUsize::new(0)) }
 
-    pub fn owner(&self) -> Option<VmId> {
+    pub(crate) fn owner(&self) -> Option<VmId> {
         self.0.load(Acquire).checked_sub(1).map(VmId)
     }
 
-    pub fn claim(&self, leader: VmId, stopping: bool, created: bool) -> Option<()> {
+    pub(crate) fn claim(&self, leader: VmId, stopping: bool, created: bool) -> Option<()> {
         if stopping || created { return None; }
         self.0.compare_exchange(0, leader.0.checked_add(1)?, AcqRel, Relaxed).ok().map(|_| ())
     }
@@ -472,7 +472,7 @@ enum ContainerState {
 }
 
 impl<const N: usize> ContainerTable<N> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { leaders: [ContainerState::Free; N], next: 1 }
     }
 
@@ -481,7 +481,7 @@ impl<const N: usize> ContainerTable<N> {
         self.create_with_grants(leader, membership, ContainerGrants::default())
     }
 
-    pub fn create_with_grants(&mut self, leader: VmId, membership: &ContainerMembership,
+    pub(crate) fn create_with_grants(&mut self, leader: VmId, membership: &ContainerMembership,
         grants: ContainerGrants) -> Option<ContainerId> {
         let state_entry = self.leaders.get_mut(leader.0)?;
         if *state_entry != ContainerState::Free || self.next > super::resource_manager_calls::CONTAINER_TOKEN {
@@ -494,7 +494,7 @@ impl<const N: usize> ContainerTable<N> {
         Some(token)
     }
 
-    pub fn managed_exec_owner(&self, token: ContainerId) -> Option<VmId> {
+    pub(crate) fn managed_exec_owner(&self, token: ContainerId) -> Option<VmId> {
         let (owner, grants) = self.lookup(token)?;
         grants.managed_exec.then_some(owner)
     }
@@ -504,7 +504,7 @@ impl<const N: usize> ContainerTable<N> {
         self.lookup(token).map(|(owner, _)| owner)
     }
 
-    pub fn lookup(&self, token: ContainerId) -> Option<(VmId, ContainerGrants)> {
+    pub(crate) fn lookup(&self, token: ContainerId) -> Option<(VmId, ContainerGrants)> {
         self.leaders.iter().enumerate().find_map(|(vm, state)| match *state {
             ContainerState::Active(id, grants) if id == token => Some((VmId(vm), grants)),
             ContainerState::Free | ContainerState::Active(..)
@@ -512,11 +512,11 @@ impl<const N: usize> ContainerTable<N> {
         })
     }
 
-    pub fn sealed(&self, leader: VmId) -> bool {
+    pub(crate) fn sealed(&self, leader: VmId) -> bool {
         !matches!(self.leaders.get(leader.0), Some(ContainerState::Active(..)))
     }
 
-    pub fn stop(&mut self, token: ContainerId, busy: impl FnOnce(VmId) -> bool) -> Option<VmId> {
+    pub(crate) fn stop(&mut self, token: ContainerId, busy: impl FnOnce(VmId) -> bool) -> Option<VmId> {
         let i = self.leaders.iter().position(|s| matches!(*s,
             ContainerState::Active(t, _) | ContainerState::Stopping(t) if token == t))?;
         if busy(VmId(i)) { return None; }
@@ -526,7 +526,7 @@ impl<const N: usize> ContainerTable<N> {
 
     // Called under the manager lock after every member has quiesced and
     // its right space was cleared. Only unbound banks are refundable.
-    pub fn finish_stop<const H: usize>(&mut self, leader: VmId,
+    pub(crate) fn finish_stop<const H: usize>(&mut self, leader: VmId,
         owners: &[ContainerMembership; N], banks: &mut [Option<PagePoolReservation>; N],
         issuer: &mut RightTable<H>, created: impl Fn(VmId) -> bool) -> Option<()> {
         let state_entry @ ContainerState::Stopping(_) = self.leaders.get_mut(leader.0)? else { return None; };

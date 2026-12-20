@@ -50,7 +50,7 @@ enum TcpConsumer {
     SocketListener,
     OutboundSocket,
 }
-pub struct TcpServer {
+pub(crate) struct TcpServer {
     consumer: TcpConsumer,
     phase: TcpState,
     local_port: u16,
@@ -72,11 +72,11 @@ pub struct TcpServer {
     unanswered_retries: u8,
 }
 impl TcpServer {
-    pub fn request_handler(port: u16) -> Self {
+    pub(crate) fn request_handler(port: u16) -> Self {
         Self { consumer: TcpConsumer::RequestHandler, ..Self::new(port) }
     }
 
-    pub fn new(local_port: u16) -> Self {
+    pub(crate) fn new(local_port: u16) -> Self {
         Self {
             consumer: TcpConsumer::SocketListener,
             phase: TcpState::Idle,
@@ -99,10 +99,10 @@ impl TcpServer {
             unanswered_retries: 0,
         }
     }
-    pub fn local_address(ip: [u8; 4]) -> bool {
+    pub(crate) fn local_address(ip: [u8; 4]) -> bool {
         ip == [0; 4] || ip[0] == 127 || ip == local_ipv4()
     }
-    pub fn dial(&mut self, ip: [u8; 4], port: u16, entropy: u64) {
+    pub(crate) fn dial(&mut self, ip: [u8; 4], port: u16, entropy: u64) {
         *self = Self::new(49152 | ((entropy >> 32) as u16 & 0x3fff));
         self.consumer = TcpConsumer::OutboundSocket;
         self.token = 1;
@@ -111,11 +111,11 @@ impl TcpServer {
         self.tx = entropy as u32;
         self.phase = if self.peer_ip == local_ipv4() { TcpState::Connecting } else { TcpState::Resolving };
     }
-    pub fn local_dial(&self) -> bool { self.peer_ip == local_ipv4() }
+    pub(crate) fn local_dial(&self) -> bool { self.peer_ip == local_ipv4() }
     fn next_hop(&self) -> [u8; 4] {
         crate::ipv4_route_config::next_hop(self.peer_ip, crate::ethernet_ipv4_udp::GATEWAY, 24)
     }
-    pub fn dial_packet(&mut self, mac: [u8; 6], now: u64, out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn dial_packet(&mut self, mac: [u8; 6], now: u64, out: &mut [u8]) -> Option<usize> {
         if now < self.retry_at {
             return None;
         }
@@ -174,7 +174,7 @@ impl TcpServer {
             &self.message[TOKEN_BYTES..TOKEN_BYTES + self.used],
         )
     }
-    pub fn receive(&mut self, p: &[u8], mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn receive(&mut self, p: &[u8], mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
         if self.phase == TcpState::Resolving {
             self.peer_mac = crate::ipv4_route_config::resolved(p, *mac, self.next_hop())?;
             self.phase = TcpState::Connecting;
@@ -332,18 +332,18 @@ impl TcpServer {
         }
         self.emit(out, self.tx, ACK, &[])
     }
-    pub fn matches_peer(&self, frame: &[u8]) -> bool {
+    pub(crate) fn matches_peer(&self, frame: &[u8]) -> bool {
         frame.len() >= DATA
             && self.phase != TcpState::Idle
             && self.peer_ip == frame[IP + 12..IP + 16]
             && self.port == word(frame, TCP)
     }
-    pub fn is_idle(&self) -> bool { self.phase == TcpState::Idle }
+    pub(crate) fn is_idle(&self) -> bool { self.phase == TcpState::Idle }
 
-    pub fn reusable(&self) -> bool {
+    pub(crate) fn reusable(&self) -> bool {
         matches!(self.phase, TcpState::Idle | TcpState::Closing)
     }
-    pub fn address(&self, peer: bool) -> [u8; 16] {
+    pub(crate) fn address(&self, peer: bool) -> [u8; 16] {
         let (ip, port) = if peer {
             (self.peer_ip, self.port)
         } else {
@@ -355,22 +355,22 @@ impl TcpServer {
         addr[4..8].copy_from_slice(&ip);
         addr
     }
-    pub fn connection_token(&self) -> Option<u64> {
+    pub(crate) fn connection_token(&self) -> Option<u64> {
         (self.phase == TcpState::Reading).then_some(self.token)
     }
-    pub fn closing(&self) -> bool {
+    pub(crate) fn closing(&self) -> bool {
         self.phase == TcpState::Closing
     }
-    pub fn readable(&self) -> bool {
+    pub(crate) fn readable(&self) -> bool {
         (self.phase == TcpState::Reading && self.used != 0) || self.eof || self.phase == TcpState::Idle
     }
-    pub fn readiness(&self) -> u32 {
+    pub(crate) fn readiness(&self) -> u32 {
         if self.phase == TcpState::Idle {
             return 1 | 8 | 16; // EOF, POLLERR and POLLHUP also wake writers after reset.
         }
         u32::from(self.readable()) | (u32::from(self.writable() != 0) * 4)
     }
-    pub fn stream_peek(&self, out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn stream_peek(&self, out: &mut [u8]) -> Option<usize> {
         if self.used == 0 && !self.eof && !out.is_empty() {
             return None;
         }
@@ -378,24 +378,24 @@ impl TcpServer {
         out[..n].copy_from_slice(&self.message[TOKEN_BYTES..TOKEN_BYTES + n]);
         Some(n)
     }
-    pub fn stream_read(&mut self, out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn stream_read(&mut self, out: &mut [u8]) -> Option<usize> {
         let n = self.stream_peek(out)?;
         self.message
             .copy_within(TOKEN_BYTES + n..TOKEN_BYTES + self.used, TOKEN_BYTES);
         self.used -= n;
         Some(n)
     }
-    pub fn window_update(&self, out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn window_update(&self, out: &mut [u8]) -> Option<usize> {
         self.emit(out, self.tx.wrapping_add(self.in_flight as u32), ACK, &[])
     }
-    pub fn connecting(&self) -> bool {
+    pub(crate) fn connecting(&self) -> bool {
         matches!(self.phase, TcpState::Resolving | TcpState::Connecting)
     }
-    pub fn writable(&self) -> usize {
+    pub(crate) fn writable(&self) -> usize {
         if self.phase != TcpState::Reading { return 0; }
         REQUEST_LIMIT_BYTES.min(self.peer_window).saturating_sub(self.in_flight)
     }
-    pub fn stream_write(&mut self, body: &[u8], now: u64, out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn stream_write(&mut self, body: &[u8], now: u64, out: &mut [u8]) -> Option<usize> {
         let end = self.in_flight.checked_add(body.len())?;
         let packet = self.emit(
             out,
@@ -410,7 +410,7 @@ impl TcpServer {
         self.retry_at = now.saturating_add(250);
         Some(packet)
     }
-    pub fn retransmit(&mut self, clock: impl FnOnce() -> u64, out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn retransmit(&mut self, clock: impl FnOnce() -> u64, out: &mut [u8]) -> Option<usize> {
         if self.phase != TcpState::Reading || (self.in_flight == 0 && self.peer_window != 0) {
             return None;
         }
@@ -431,7 +431,7 @@ impl TcpServer {
         }
         self.emit(out, self.tx, PSH | ACK, &self.unacked[..self.in_flight])
     }
-    pub fn stream_close(&mut self, out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn stream_close(&mut self, out: &mut [u8]) -> Option<usize> {
         let body = &self.unacked[..self.in_flight];
         self.message
             .get_mut(TOKEN_BYTES..TOKEN_BYTES + body.len())?
@@ -440,7 +440,7 @@ impl TcpServer {
         self.phase = TcpState::Closing;
         self.response(out)
     }
-    pub fn poll(&mut self, request_handler: &mut SharedMappings, out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn poll(&mut self, request_handler: &mut SharedMappings, out: &mut [u8]) -> Option<usize> {
         if self.phase == TcpState::Dispatch && request_handler.send(&self.message[..TOKEN_BYTES + self.used]) {
             self.phase = TcpState::Waiting;
         }

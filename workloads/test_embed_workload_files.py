@@ -40,7 +40,7 @@ class LaunchPacket(unittest.TestCase):
     def test_primary_uses_the_same_pointer_and_string_storage(self):
         args = ["tool"] + ["arg"] * 459
         env = [f"K{i}=x" for i in range(19)]
-        self.assertIn(b"pub const ARGS", self.package(args, env, primary=True))
+        self.assertIn(b"pub(crate) const ARGS", self.package(args, env, primary=True))
         for invalid in (args + ["extra"], ["tool", "x" * (64 * 1024)]):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.package(invalid, env, primary=True)

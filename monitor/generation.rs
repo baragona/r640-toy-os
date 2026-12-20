@@ -6,16 +6,16 @@ use core::marker::PhantomData;
 /// forever because subsequent changes can no longer increment the counter.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Generation<T>(u64, PhantomData<T>);
+pub(crate) struct Generation<T>(u64, PhantomData<T>);
 
 impl<T> Generation<T> {
-    pub const UNSEEN: Self = Self::new(u64::MAX);
+    pub(crate) const UNSEEN: Self = Self::new(u64::MAX);
 
-    pub const fn new(value: u64) -> Self {
+    pub(crate) const fn new(value: u64) -> Self {
         Self(value, PhantomData)
     }
 
-    pub fn needs_refresh(&self, previous: &Self) -> bool {
+    pub(crate) fn needs_refresh(&self, previous: &Self) -> bool {
         self.0 == u64::MAX || self.0 != previous.0
     }
 

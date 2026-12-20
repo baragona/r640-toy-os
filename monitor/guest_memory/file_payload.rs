@@ -5,7 +5,7 @@
 
 type ImageFile<'a> = (&'a str, &'a [u8]);
 
-pub fn bind_files<'data, 'table>(
+pub(crate) fn bind_files<'data, 'table>(
     index: &[(&'data str, u64)],
     payload: &'data [u8],
     storage: &'table mut [ImageFile<'data>],
@@ -72,7 +72,7 @@ mod tests {
 
 /// Keep raw layer storage in the monitor. Only visible regular files receive
 /// IDs, so a replaced or deleted extent cannot be requested by its old index.
-pub fn bind_directory<'data, 'table>(
+pub(crate) fn bind_directory<'data, 'table>(
     directory: &toy_abi::image_directory::ImageDirectoryView<'_>,
     payload: &'data [u8],
     mut paths: &'data mut [u8],

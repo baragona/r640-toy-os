@@ -27,7 +27,7 @@ pub(crate) struct GuestVirtAddr(pub usize);
 #[derive(Clone, Copy)]
 pub(super) struct HostFrame(HostPhysAddr);
 impl HostFrame {
-    pub fn ram(ram: &GuestRam, GuestPhysAddr(page): GuestPhysAddr) -> Option<Self> {
+    pub(crate) fn ram(ram: &GuestRam, GuestPhysAddr(page): GuestPhysAddr) -> Option<Self> {
         if page % PAGE != 0 {
             return None;
         }
@@ -35,7 +35,7 @@ impl HostFrame {
     }
     // The private heap is one contiguous bank. Keep the bank pinned while
     // installing its leaves, and derive every host frame from the checked slice.
-    pub fn visit_heap(ram: &GuestRam, start: usize, end: usize,
+    pub(crate) fn visit_heap(ram: &GuestRam, start: usize, end: usize,
         mut install: impl FnMut(usize, Self) -> Option<()>) -> Option<()> {
         if start < super::HIGH_BASE || start % PAGE != 0 || end % PAGE != 0
             || start >= end || end > ram.heap_end() { return None; }
@@ -46,26 +46,26 @@ impl HostFrame {
             Some(())
         })?
     }
-    pub fn jit(ram: &GuestRam, index: usize) -> Option<Self> {
+    pub(crate) fn jit(ram: &GuestRam, index: usize) -> Option<Self> {
         Some(Self(HostPhysAddr(ram.high()?.1.chunks_exact(PAGE).nth(index)?.as_ptr() as u64)))
     }
     pub(super) fn shared_data(host_frame: &super::shared_mappings::SharedFrame, writable: bool) -> EptLeaf {
         Self(HostPhysAddr(host_frame.address())).leaf(if writable { EptPermissions::Write } else { EptPermissions::Read })
     }
-    pub fn clock() -> EptLeaf {
+    pub(crate) fn clock() -> EptLeaf {
         Self(HostPhysAddr(core::ptr::from_ref(&super::CLOCK) as u64)).leaf(EptPermissions::Read)
     }
-    pub fn vdso() -> EptLeaf {
+    pub(crate) fn vdso() -> EptLeaf {
         Self(HostPhysAddr(super::VDSO_CODE.0.as_ptr() as u64)).leaf(EptPermissions::Execute)
     }
-    pub fn guest_kernel_code() -> EptLeaf {
+    pub(crate) fn guest_kernel_code() -> EptLeaf {
         Self(HostPhysAddr(super::GUEST_KERNEL.0.as_ptr() as u64)).leaf(EptPermissions::Execute)
     }
-    pub fn guest_kernel_data(index: usize) -> Option<EptLeaf> {
+    pub(crate) fn guest_kernel_data(index: usize) -> Option<EptLeaf> {
         let page = super::GUEST_KERNEL.0.chunks_exact(PAGE).nth(index)?;
         (index >= 2).then(|| Self(HostPhysAddr(page.as_ptr() as u64)).leaf(EptPermissions::Read))
     }
-    pub fn rpc_page(ram: &GuestRam, role: DomainKind, direction: RpcDirection, page_index: usize) -> Option<EptLeaf> {
+    pub(crate) fn rpc_page(ram: &GuestRam, role: DomainKind, direction: RpcDirection, page_index: usize) -> Option<EptLeaf> {
         if role.uses_guest_kernel() || page_index >= direction.pages() {
             return None;
         }
@@ -79,7 +79,7 @@ impl HostFrame {
         let page = ram.rpc_endpoints().guest_page(role, direction, page_index)?;
         Some(Self(HostPhysAddr(core::ptr::from_ref(page) as u64)).leaf(perms))
     }
-    pub fn stream(ram: &GuestRam, role: DomainKind, grant: usize, index: usize, peer: bool) -> Option<EptLeaf> {
+    pub(crate) fn stream(ram: &GuestRam, role: DomainKind, grant: usize, index: usize, peer: bool) -> Option<EptLeaf> {
         if role != DomainKind::Service { return None; }
         let pages = ram.rpc_endpoints().stream_endpoints(grant, peer)?;
         let address = if index == pages.data.len() {
@@ -89,12 +89,12 @@ impl HostFrame {
         };
         Some(Self(HostPhysAddr(address)).leaf(if peer { EptPermissions::Read } else { EptPermissions::Write }))
     }
-    pub fn control(ram: &GuestRam, role: DomainKind, page_index: usize) -> Option<EptLeaf> {
+    pub(crate) fn control(ram: &GuestRam, role: DomainKind, page_index: usize) -> Option<EptLeaf> {
         if role != DomainKind::Service { return None; }
         let (pair, _) = ram.rpc_endpoints().grant(page_index)?;
         Some(Self(HostPhysAddr(core::ptr::from_ref(&pair.1) as u64)).leaf(EptPermissions::Read))
     }
-    pub fn leaf(self, perms: EptPermissions) -> EptLeaf {
+    pub(crate) fn leaf(self, perms: EptPermissions) -> EptLeaf {
         let HostPhysAddr(address) = self.0;
         EptLeaf(address | WB | perms as u64)
     }
@@ -109,7 +109,7 @@ pub(super) enum GuestPage {
     FileExec,
 }
 impl GuestPage {
-    pub fn encode(self, GuestPhysAddr(page): GuestPhysAddr) -> u64 {
+    pub(crate) fn encode(self, GuestPhysAddr(page): GuestPhysAddr) -> u64 {
         match self {
             Self::Supervisor => page as u64 | 0x63,
             Self::Absent => 0,
@@ -124,21 +124,21 @@ impl GuestPage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct EptLeaf(u64);
 impl EptLeaf {
-    pub const EMPTY: Self = Self(0);
-    pub fn bits(self) -> u64 {
+    pub(crate) const EMPTY: Self = Self(0);
+    pub(crate) fn bits(self) -> u64 {
         self.0
     }
 }
 #[repr(transparent)]
 pub(super) struct AtomicLeaf(core::sync::atomic::AtomicU64);
 impl AtomicLeaf {
-    pub const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self(core::sync::atomic::AtomicU64::new(0))
     }
-    pub fn get(&self) -> EptLeaf {
+    pub(crate) fn get(&self) -> EptLeaf {
         EptLeaf(self.0.load(super::Relaxed))
     }
-    pub fn set(&self, leaf: EptLeaf) {
+    pub(crate) fn set(&self, leaf: EptLeaf) {
         self.0.store(leaf.0, super::Relaxed);
     }
 }
@@ -150,16 +150,16 @@ pub(super) struct DirectoryEntry(u64);
 #[repr(C, align(4096))]
 pub(super) struct EptDirectory([DirectoryEntry; 512]);
 impl EptDirectory {
-    pub const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self([DirectoryEntry(0); 512])
     }
-    pub fn addr(&self) -> u64 {
+    pub(crate) fn addr(&self) -> u64 {
         self.0.as_ptr() as u64
     }
-    pub fn link(&mut self, entry_index: usize, target_table: &Self) {
+    pub(crate) fn link(&mut self, entry_index: usize, target_table: &Self) {
         self.0[entry_index] = DirectoryEntry(target_table.addr() | 7);
     }
-    pub fn link_leaves(&mut self, entry_index: usize, target_table: &super::EptLeafTable) {
+    pub(crate) fn link_leaves(&mut self, entry_index: usize, target_table: &super::EptLeafTable) {
         self.0[entry_index] = DirectoryEntry(target_table.0.as_ptr() as u64 | 7);
     }
     pub(super) fn link_storage(&mut self, entry_index: usize, table: &[core::sync::atomic::AtomicU8]) -> Option<()> {
@@ -168,7 +168,7 @@ impl EptDirectory {
         self.0[entry_index] = DirectoryEntry(address | 7);
         Some(())
     }
-    pub fn entries(&self) -> impl Iterator<Item = u64> + '_ {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = u64> + '_ {
         self.0.iter().map(|entry| entry.0)
     }
 }

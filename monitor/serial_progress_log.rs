@@ -5,7 +5,7 @@
 use crate::guest_memory_layout::LAUNCH;
 use core::arch::asm;
 
-pub fn record(event: &[u8], vm: usize, value: u32) {
+pub(crate) fn record(event: &[u8], vm: usize, value: u32) {
     if !LAUNCH.monitor_serial { return; }
     // COM1 is shared across CPUs. Only hold the port for one bounded
     // record. Drop the diagnostic if the writer stops making progress.

@@ -7,13 +7,13 @@ use super::dma_grant::DmaPages;
 use super::guest_memory::{PageTable, PAGE};
 
 #[derive(Clone, Copy)]
-pub enum DmaAccess {
+pub(crate) enum DmaAccess {
     Read,
     Write,
     ReadWrite,
 }
 const ZERO_LENGTH_READ: u64 = 1 << 22;
-pub fn supports_write_only(regs: &MmioWindow) -> Option<bool> {
+pub(crate) fn supports_write_only(regs: &MmioWindow) -> Option<bool> {
     Some(regs.r64(CAP)? & ZERO_LENGTH_READ != 0)
 }
 use crate::mmio::MmioWindow;
@@ -42,7 +42,7 @@ fn cmd(regs: &MmioWindow, value: u32, bit: u32) -> Option<()> {
     regs.w32(GCMD, value)?;
     wait(regs, bit, true)
 }
-pub struct DmaDomain {
+pub(crate) struct DmaDomain {
     root: PageTable,
     context: PageTable,
     l4: PageTable,
@@ -54,7 +54,7 @@ pub struct DmaDomain {
     complete: AtomicU32,
 }
 impl DmaDomain {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             root: PageTable::empty(),
             context: PageTable::empty(),
@@ -107,7 +107,7 @@ impl DmaDomain {
         }
         Some(())
     }
-    pub fn install(
+    pub(crate) fn install(
         &mut self,
         r: MmioWindow,
         bdf: u16,

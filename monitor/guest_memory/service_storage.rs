@@ -12,9 +12,9 @@ pub(crate) struct FreeServicePages(pub(super) &'static [AtomicU8]);
 pub(crate) struct ServiceStoragePool<const N: usize>([Option<FreeServicePages>; N]);
 
 impl<const N: usize> ServiceStoragePool<N> {
-    pub const fn new() -> Self { Self([const { None }; N]) }
+    pub(crate) const fn new() -> Self { Self([const { None }; N]) }
 
-    pub fn provision(&mut self, ram: &GuestRam, elf: &[u8],
+    pub(crate) fn provision(&mut self, ram: &GuestRam, elf: &[u8],
         allocate: impl FnOnce(usize) -> Option<&'static mut [AtomicU8]>) -> Option<()> {
         let bytes = StorageLayout::for_image(ram, elf)?.total;
         if bytes == 0 { return Some(()); }
@@ -23,12 +23,12 @@ impl<const N: usize> ServiceStoragePool<N> {
         self.release(FreeServicePages(pages))
     }
 
-    pub fn release(&mut self, pages: FreeServicePages) -> Option<()> {
+    pub(crate) fn release(&mut self, pages: FreeServicePages) -> Option<()> {
         *self.0.iter_mut().find(|entry| entry.is_none())? = Some(pages);
         Some(())
     }
 
-    pub fn assign(&mut self, ram: &GuestRam, elf: &[u8]) -> Option<()> {
+    pub(crate) fn assign(&mut self, ram: &GuestRam, elf: &[u8]) -> Option<()> {
         let layout = StorageLayout::for_image(ram, elf)?;
         if layout.total == 0 { return Some(()); }
         let entry = self.0.iter_mut().find(|entry|

@@ -5,13 +5,13 @@
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 // The service vCPU serializes filesystem calls. Keep file contents off its stack.
-pub struct DatabaseStorage<const N: usize>([AtomicU8; N]);
+pub(crate) struct DatabaseStorage<const N: usize>([AtomicU8; N]);
 
 impl<const N: usize> DatabaseStorage<N> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self([const { AtomicU8::new(0) }; N])
     }
-    pub fn read(&self, length: usize, offset: usize, out: &mut [u8]) -> usize {
+    pub(crate) fn read(&self, length: usize, offset: usize, out: &mut [u8]) -> usize {
         let count = length.saturating_sub(offset).min(out.len());
         if count != 0 {
             for (dest, src) in out.iter_mut().zip(&self.0[offset..offset + count]) {
@@ -20,7 +20,7 @@ impl<const N: usize> DatabaseStorage<N> {
         }
         count
     }
-    pub fn resize(&self, length: &mut usize, next: usize) -> Result<(), i64> {
+    pub(crate) fn resize(&self, length: &mut usize, next: usize) -> Result<(), i64> {
         if next > N {
             return Err(-28);
         }
@@ -32,7 +32,7 @@ impl<const N: usize> DatabaseStorage<N> {
         *length = next;
         Ok(())
     }
-    pub fn write(&self, length: &mut usize, offset: usize, data: &[u8]) -> Result<usize, i64> {
+    pub(crate) fn write(&self, length: &mut usize, offset: usize, data: &[u8]) -> Result<usize, i64> {
         if data.is_empty() {
             return Ok(0);
         }

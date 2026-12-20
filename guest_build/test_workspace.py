@@ -30,14 +30,14 @@ class WorkspaceLayers(unittest.TestCase):
         clippy = tomllib.loads((self.root / "clippy.toml").read_text())
         self.assertEqual(clippy["too-many-lines-threshold"], 80)
         for tool, required in {
-            "rust": ("unsafe_code", "unsafe_op_in_unsafe_fn", "unused_must_use"),
+            "rust": ("unsafe_code", "unsafe_op_in_unsafe_fn", "unused_must_use", "unreachable_pub"),
             "clippy": ("undocumented_unsafe_blocks", "missing_safety_doc",
                        "multiple_unsafe_ops_per_block", "large_stack_frames", "wildcard_enum_match_arm"),
         }.items():
             for name in required:
                 self.assertIn(lints[tool][name], ("deny", "forbid"), name)
         for tool, required in {
-            "rust": ("unreachable_pub", "missing_debug_implementations", "unused_qualifications"),
+            "rust": ("missing_debug_implementations", "unused_qualifications"),
             "clippy": ("arithmetic_side_effects", "indexing_slicing", "cast_possible_truncation",
                        "unwrap_used", "panic", "as_conversions", "too_many_lines",
                        "cognitive_complexity"),

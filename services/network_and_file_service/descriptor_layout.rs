@@ -3,21 +3,21 @@
 // Device-independent fd ranges and stream capacity for this service instance.
 use crate::shared_memory_mappings::guest_memory_layout::{LAUNCH, PACKAGE_FD, PACKAGE_HANDLE_COUNT};
 use crate::shared_memory_mappings::guest_memory_layout::local_stream::StreamId;
-pub const FILE_FD: u64 = 16;
-pub const BASE: u64 = PACKAGE_FD + PACKAGE_HANDLE_COUNT as u64;
+pub(crate) const FILE_FD: u64 = 16;
+pub(crate) const BASE: u64 = PACKAGE_FD + PACKAGE_HANDLE_COUNT as u64;
 // Two descriptors per pipe. Socket numbers follow the configured event range.
 // The per-process handle budget is independent of the service-wide pool.
 pub(crate) use crate::shared_memory_mappings::guest_memory_layout::EVENT_DESCRIPTORS as N;
-pub const FD_LIMIT: u64 = BASE + N as u64;
+pub(crate) const FD_LIMIT: u64 = BASE + N as u64;
 // Reserve numbers for sockets that may become local listeners at bind.
 // Their descriptions still come from the same bounded object pool.
 use crate::ethernet_ipv4_udp::REACHABILITY;
-pub const PRIVATE_INET: bool = REACHABILITY.listen.is_some()
+pub(crate) const PRIVATE_INET: bool = REACHABILITY.listen.is_some()
     || LAUNCH.container && !REACHABILITY.outbound_only();
 const OUTBOUND_STREAMS: usize = 2 * StreamId::COUNT;
-pub const FIRST_STREAM: u64 = 4;
-pub const LOW_STREAMS: usize = (FILE_FD - FIRST_STREAM - 2) as usize;
-pub const PROVISIONAL_END: u64 = FD_LIMIT + if PRIVATE_INET {
+pub(crate) const FIRST_STREAM: u64 = 4;
+pub(crate) const LOW_STREAMS: usize = (FILE_FD - FIRST_STREAM - 2) as usize;
+pub(crate) const PROVISIONAL_END: u64 = FD_LIMIT + if PRIVATE_INET {
     // Keep one provisional socket number available per independent connection.
     if OUTBOUND_STREAMS > 16 { OUTBOUND_STREAMS as u64 } else { 16 }
 } else if REACHABILITY.outbound_only() {
@@ -27,7 +27,7 @@ pub const PROVISIONAL_END: u64 = FD_LIMIT + if PRIVATE_INET {
 } else { 0 };
 // Reserve only this service's streams. The next number must be available
 // for file aliases even when another service has more connections.
-pub const SOCKET_END: u64 = PROVISIONAL_END + STREAM_COUNT.saturating_sub(LOW_STREAMS) as u64;
+pub(crate) const SOCKET_END: u64 = PROVISIONAL_END + STREAM_COUNT.saturating_sub(LOW_STREAMS) as u64;
 
 // A standalone pair shares the first stream. With two upstreams the
 // primary listener uses its own loopback grant.

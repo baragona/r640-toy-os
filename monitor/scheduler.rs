@@ -47,7 +47,7 @@ mod syscall_dispatch;
 mod fork_signals;
 
 use vm_schedule::{VM_SCHEDULES, VCPU_SCHEDULES};
-pub use monitor_cpu::{run, ap, CPU_STACK_BYTES};
+pub(crate) use monitor_cpu::{run, ap, CPU_STACK_BYTES};
 use manager_dispatch::MANAGER;
 use syscall_dispatch::handle_syscall_exit;
 use fork_signals::signal_fork_vm;

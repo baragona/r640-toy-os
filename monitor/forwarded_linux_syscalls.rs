@@ -13,7 +13,7 @@ use super::{
 };
 
 
-pub fn getcpu(ram: &GuestRam, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64 {
+pub(crate) fn getcpu(ram: &GuestRam, cpu_ptr: usize, node_ptr: usize, vcpu: u32) -> u64 {
     for ptr in [cpu_ptr, node_ptr] {
         if ptr != 0 && !ram.user_range(ptr, size_of::<u32>(), true) { return (-14i64) as u64; }
     }
@@ -47,7 +47,7 @@ fn wait_deadline(ram: &GuestRam, ptr: usize, units_per_second: u64) -> Result<u6
 
 use super::guest_memory::copy_cstr;
 use super::guest_kernel_local_syscalls::syscall_table;
-pub use syscall_table::{exit_route, route, SyscallRoute, SCHED_GETPARAM, SCHED_GETSCHEDULER, SCHED_GETAFFINITY, GETCPU};
+pub(crate) use syscall_table::{exit_route, route, SyscallRoute, SCHED_GETPARAM, SCHED_GETSCHEDULER, SCHED_GETAFFINITY, GETCPU};
 use syscall_table::{syscall_spec, canonical_call, WRITEV, PREADV, PWRITEV, PREADV2, PWRITEV2, PPOLL};
 
 pub(super) fn task_call(ram: &GuestRam, g: &[u64; 15]) -> Result<(u64, [u64; 6]), i32> {
@@ -108,7 +108,7 @@ const V2_FEATURES: u32 = SSE3 | SSSE3 | CMPXCHG16B | SSE41 | SSE42 | POPCNT;
 const LAHF_SAHF: u32 = 1;
 
 // Only feature leaves use host bits. AVX and extended register state stay hidden.
-pub fn cpuid(leaf: u32, host_ecx: u32) -> [u32; 4] {
+pub(crate) fn cpuid(leaf: u32, host_ecx: u32) -> [u32; 4] {
     match leaf {
         0 => [
             2,
@@ -227,7 +227,7 @@ impl PendingReply {
 
 mod service_request;
 
-pub struct SyscallState {
+pub(crate) struct SyscallState {
     rpc_endpoints: &'static RpcEndpointTable,
     endpoint_index: usize,
     file_table: usize,
@@ -238,10 +238,10 @@ fn now_ms() -> u64 {
     crate::tsc_ticks::clock(1).map_or(0, |(s, n)| s * 1000 + n / 1_000_000)
 }
 impl SyscallState {
-    pub const fn new(endpoint_index: usize) -> Self {
+    pub(crate) const fn new(endpoint_index: usize) -> Self {
         Self::with_rpc_endpoints(endpoint_index, &APPLICATION_ENDPOINTS)
     }
-    pub const fn with_rpc_endpoints(endpoint_index: usize, rpc_endpoints: &'static RpcEndpointTable) -> Self {
+    pub(crate) const fn with_rpc_endpoints(endpoint_index: usize, rpc_endpoints: &'static RpcEndpointTable) -> Self {
         Self {
             rpc_endpoints,
             endpoint_index,
@@ -249,10 +249,10 @@ impl SyscallState {
             pending: None,
         }
     }
-    pub fn for_fork(&self, endpoint_index: usize) -> Self {
+    pub(crate) fn for_fork(&self, endpoint_index: usize) -> Self {
         Self { file_table: self.file_table, ..Self::with_rpc_endpoints(endpoint_index, self.rpc_endpoints) }
     }
-    pub fn select_file_table(&mut self, table: usize) -> Option<()> {
+    pub(crate) fn select_file_table(&mut self, table: usize) -> Option<()> {
         let rpc_endpoint = self.rpc_endpoints.socket_endpoint(self.endpoint_index)?;
         if table >= super::guest_memory_layout::PROCESS_TABLES { return None; }
         if self.pending.is_some() { return None; }
@@ -260,14 +260,14 @@ impl SyscallState {
         rpc_endpoint.socket_control().file_table.store(table as u8, core::sync::atomic::Ordering::Release);
         Some(())
     }
-    pub fn publish_file_table(&mut self) -> Option<()> { self.select_file_table(self.file_table) }
-    pub fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.rpc_endpoints }
-    pub fn endpoint_index(&self) -> usize { self.endpoint_index }
-    pub fn file_table(&self) -> usize { self.file_table }
+    pub(crate) fn publish_file_table(&mut self) -> Option<()> { self.select_file_table(self.file_table) }
+    pub(crate) fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.rpc_endpoints }
+    pub(crate) fn endpoint_index(&self) -> usize { self.endpoint_index }
+    pub(crate) fn file_table(&self) -> usize { self.file_table }
 
     // A helper can yield before loading its VMCS. Keep its timeout running
     // even if it never enters ready() before the service sends its reply.
-    pub fn waiting_for_service(&self) -> bool {
+    pub(crate) fn waiting_for_service(&self) -> bool {
         if matches!(self.pending, None | Some(PendingReply::Mapped(_) | PendingReply::ScriptReady { .. })) { return false; }
         let Some(mail) = self.rpc_endpoints.socket_endpoint(self.endpoint_index) else { return false; };
         if mail.unread() { return false; }
@@ -275,11 +275,11 @@ impl SyscallState {
         true
     }
 
-    pub fn waiting_endpoint_index(&self) -> Option<usize> {
+    pub(crate) fn waiting_endpoint_index(&self) -> Option<usize> {
         self.pending.filter(|r| !matches!(r, PendingReply::ScriptReady { .. })).map(|_| self.endpoint_index)
     }
 
-    pub fn request_script(&mut self, ram: &GuestRam, address: usize, rip: u64) -> Result<(), i32> {
+    pub(crate) fn request_script(&mut self, ram: &GuestRam, address: usize, rip: u64) -> Result<(), i32> {
         let mut path = [0; SCRIPT_BYTES];
         let len = copy_cstr(ram, address, &mut path)? - 1;
         if len == 0 { return Err(2); }
@@ -291,17 +291,17 @@ impl SyscallState {
         }
     }
 
-    pub fn script_retry(&self) -> Option<u64> {
+    pub(crate) fn script_retry(&self) -> Option<u64> {
         match self.pending { Some(PendingReply::ScriptReady { rip, .. }) => Some(rip), _ => None }
     }
 
-    pub fn take_script(&mut self, f: impl FnOnce(&[u8], &[u8]) -> Result<usize, i32>) -> Option<Result<usize, i32>> {
+    pub(crate) fn take_script(&mut self, f: impl FnOnce(&[u8], &[u8]) -> Result<usize, i32>) -> Option<Result<usize, i32>> {
         let Some(PendingReply::ScriptReady { path, len, header, size, .. }) = self.pending else { return None };
         self.pending = None;
         Some(f(&path[..len], &header[..size]))
     }
 
-    pub fn drain_on_exit(&mut self) -> bool {
+    pub(crate) fn drain_on_exit(&mut self) -> bool {
         if matches!(self.pending, None | Some(PendingReply::Mapped(_) | PendingReply::ScriptReady { .. })) { self.pending = None; return true; }
         let Some(endpoint) = self.rpc_endpoints.socket_endpoint(self.endpoint_index) else { return false };
         endpoint.cancel_call();
@@ -312,11 +312,11 @@ impl SyscallState {
 
     // The overlay exists exactly while this thread owns its pending poll.
     // Completion, cancellation and invalid replies all drop it with the request.
-    pub fn poll_mask(&self) -> Option<u64> {
+    pub(crate) fn poll_mask(&self) -> Option<u64> {
         match self.pending { Some(PendingReply::Poll { mask, .. }) => mask, _ => None }
     }
 
-    pub fn interrupt_wait(&self) {
+    pub(crate) fn interrupt_wait(&self) {
         if matches!(self.pending, Some(PendingReply::Poll { .. } | PendingReply::Select { .. }
             | PendingReply::Buffer { layout: OutputLayout::EpollEvents, .. })) {
             if let Some(endpoint) = self.rpc_endpoints.socket_endpoint(self.endpoint_index) { endpoint.cancel_call(); }
@@ -326,7 +326,7 @@ impl SyscallState {
         }
     }
 
-    pub fn needs_clock(&self) -> bool {
+    pub(crate) fn needs_clock(&self) -> bool {
         // Any descriptor can alias a stream. Let the service decide whether
         // the operation actually needs a timer, including after dup or fork.
         matches!(self.pending, Some(
@@ -335,13 +335,13 @@ impl SyscallState {
         ))
     }
 
-    pub fn mapping_ready(&self) -> bool {
+    pub(crate) fn mapping_ready(&self) -> bool {
         matches!(self.pending, Some(PendingReply::MapFile { .. }))
             && self.rpc_endpoints.socket_endpoint(self.endpoint_index).is_some_and(|endpoint| endpoint.unread())
     }
     // Called only after stopping the address space and checking the thread
     // incarnation. Keep the result with this thread until its next entry.
-    pub fn finish_mapping(&mut self, ram: &GuestRam) {
+    pub(crate) fn finish_mapping(&mut self, ram: &GuestRam) {
         let Some(PendingReply::MapFile { len, mapping }) = self.pending else { return };
         if !core::ptr::eq(self.rpc_endpoints, ram.rpc_endpoints()) { return; }
         let Some(endpoint) = self.rpc_endpoints.socket_endpoint(self.endpoint_index) else { return };
@@ -370,7 +370,7 @@ impl SyscallState {
         };
         self.pending = Some(PendingReply::Mapped(result));
     }
-    pub fn ready(&mut self, ram: &GuestRam, result: &mut u64) -> bool {
+    pub(crate) fn ready(&mut self, ram: &GuestRam, result: &mut u64) -> bool {
         let Some(expected) = self.pending else {
             return true;
         };

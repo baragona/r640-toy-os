@@ -125,7 +125,7 @@ struct ResourceManager {
 
 static CONTROL: ::resource_manager::control_port::ControlPort = ::resource_manager::control_port::ControlPort::EMPTY;
 
-pub fn run(buffer: &mut [u8]) -> ! {
+pub(crate) fn run(buffer: &mut [u8]) -> ! {
     use ::resource_manager::control_port::{ControlRequest, ControlResult};
     let boot = __cpuid_count(calls::REGISTER_CONTROL, core::ptr::addr_of!(CONTROL) as usize as u32);
     assert_eq!(boot.eax, 0);

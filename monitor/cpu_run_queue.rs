@@ -5,10 +5,10 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Ready bits are vCPU identifiers. A successful claim removes one bit until
 /// the owner yields. Dropping a claim retires that vCPU.
-pub struct CpuRunQueue<const WORDS: usize>([AtomicUsize; WORDS]);
+pub(crate) struct CpuRunQueue<const WORDS: usize>([AtomicUsize; WORDS]);
 
 impl<const WORDS: usize> CpuRunQueue<WORDS> {
-    pub const fn new(ready: [usize; WORDS]) -> Self {
+    pub(crate) const fn new(ready: [usize; WORDS]) -> Self {
         assert!(WORDS > 0);
         let mut words = [const { AtomicUsize::new(0) }; WORDS];
         let mut i = 0;
@@ -19,7 +19,7 @@ impl<const WORDS: usize> CpuRunQueue<WORDS> {
         Self(words)
     }
 
-    pub fn claim(&self, eligible: [usize; WORDS], cursor: usize) -> Option<QueueTurn<'_>> {
+    pub(crate) fn claim(&self, eligible: [usize; WORDS], cursor: usize) -> Option<QueueTurn<'_>> {
         let width = usize::BITS as usize;
         let first = (cursor / width) % WORDS;
         let upper = usize::MAX << (cursor % width);
@@ -66,7 +66,7 @@ impl<const WORDS: usize> CpuRunQueue<WORDS> {
 
 /// Filter VM-local queue words using the corresponding global vCPU IDs.
 /// A bank may begin at any ID, including one beyond the first machine word.
-pub fn eligible<const N: usize>(
+pub(crate) fn eligible<const N: usize>(
     bases: &[usize; N],
     mut candidates: [usize; N],
     mut placed: impl FnMut(usize) -> bool,
@@ -92,7 +92,7 @@ pub fn eligible<const N: usize>(
 
 /// A thread keeps its CPU assignment across exits. Limit the live set before
 /// scheduling so a borrowed helper outside this process cannot be selected.
-pub fn assigned_threads(live: usize, limit: usize, cpu_assignment: usize, cpu_assignments: usize) -> usize {
+pub(crate) fn assigned_threads(live: usize, limit: usize, cpu_assignment: usize, cpu_assignments: usize) -> usize {
     let Some(shift) = (usize::BITS as usize).checked_sub(limit) else { return 0 };
     let bounded = live & usize::MAX.checked_shr(shift as u32).unwrap_or(0);
     match (cpu_assignment, cpu_assignments) {
@@ -113,7 +113,7 @@ fn thread_for_turn(mut eligible: usize, turn: usize) -> Option<usize> {
 // Keep a short run of turns on one thread, giving up the rest on a wait.
 // The outer run queue still arbitrates between VMs on every exit.
 const THREAD_TURNS: usize = 16;
-pub fn next_runnable(live: usize, cursor: &mut usize, blocked: impl Fn(usize) -> bool) -> Option<usize> {
+pub(crate) fn next_runnable(live: usize, cursor: &mut usize, blocked: impl Fn(usize) -> bool) -> Option<usize> {
     // Resolve the starting rank once. Walk the remaining bits in circular
     // order so a bank of sleeping helpers takes one linear scan under lock.
     let first = thread_for_turn(live, *cursor / THREAD_TURNS)?;
@@ -130,7 +130,7 @@ pub fn next_runnable(live: usize, cursor: &mut usize, blocked: impl Fn(usize) ->
     None
 }
 
-pub struct QueueTurn<'a> {
+pub(crate) struct QueueTurn<'a> {
     ready: &'a AtomicUsize,
     bit: usize,
     id: usize,
@@ -138,16 +138,16 @@ pub struct QueueTurn<'a> {
 impl<'a> QueueTurn<'a> {
     // The acquire on claim sees the previous owner's release on yield.
     // An earlier eligibility scan can predate that owner's decision to park.
-    pub fn recheck(self, runnable: impl FnOnce(usize) -> bool) -> Option<Self> {
+    pub(crate) fn recheck(self, runnable: impl FnOnce(usize) -> bool) -> Option<Self> {
         if runnable(self.id) { return Some(self); }
         self.yield_now();
         None
     }
 
-    pub fn id(&self) -> usize {
+    pub(crate) fn id(&self) -> usize {
         self.id
     }
-    pub fn yield_now(self) {
+    pub(crate) fn yield_now(self) {
         self.ready.fetch_or(self.bit, Ordering::Release);
     }
 }
@@ -318,7 +318,7 @@ mod tests {
 }
 
 use toy_ipc::vcpu_doorbells;
-pub use vcpu_doorbells::{VcpuDoorbells, DOORBELLS_PER_WORD};
+pub(crate) use vcpu_doorbells::{VcpuDoorbells, DOORBELLS_PER_WORD};
 
 #[cfg(test)]
 #[test]
@@ -357,20 +357,20 @@ fn wake_selects_the_correct_vcpu_above_the_first_word() {
 // may observe a previous lease, so this can only filter expensive checks.
 // The thread group still validates the current request before a wake.
 #[repr(align(64))]
-pub struct ReplyHint(AtomicUsize);
+pub(crate) struct ReplyHint(AtomicUsize);
 
 impl ReplyHint {
-    pub const fn new() -> Self { Self(AtomicUsize::new(usize::MAX)) }
+    pub(crate) const fn new() -> Self { Self(AtomicUsize::new(usize::MAX)) }
 
-    pub fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.0.store(usize::MAX, Ordering::Release);
     }
 
-    pub fn publish(&self, endpoint: usize) {
+    pub(crate) fn publish(&self, endpoint: usize) {
         self.0.store(endpoint, Ordering::Release);
     }
 
-    pub fn ready(&self, unread: impl FnOnce(usize) -> bool) -> bool {
+    pub(crate) fn ready(&self, unread: impl FnOnce(usize) -> bool) -> bool {
         let endpoint = self.0.load(Ordering::Acquire);
         endpoint != usize::MAX && unread(endpoint)
     }
@@ -391,15 +391,15 @@ fn reply_hint_tracks_the_last_parked_endpoint_index() {
 // One published word per vCPU. Only the thread group decides whether a
 // wait actually expired. Other clocks cannot be compared with the timer's
 // monotonic sample, so visit them on every tick.
-pub struct WaitHint(AtomicU64);
+pub(crate) struct WaitHint(AtomicU64);
 
 impl WaitHint {
     const IDLE: u64 = 0;
     const UNTIL_WAKE: u64 = u64::MAX;
 
-    pub const fn new() -> Self { Self(AtomicU64::new(Self::IDLE)) }
+    pub(crate) const fn new() -> Self { Self(AtomicU64::new(Self::IDLE)) }
 
-    pub fn publish(&self, deadline: Option<(u64, u64)>) {
+    pub(crate) fn publish(&self, deadline: Option<(u64, u64)>) {
         let tick = match deadline {
             None => Self::UNTIL_WAKE,
             Some((1 | 6, end)) => end.clamp(1, Self::UNTIL_WAKE - 1),
@@ -408,13 +408,13 @@ impl WaitHint {
         self.0.store(tick, Ordering::Release);
     }
 
-    pub fn due(&self, ms: u64) -> bool {
+    pub(crate) fn due(&self, ms: u64) -> bool {
         let tick = self.0.load(Ordering::Acquire);
         tick != Self::IDLE && tick != Self::UNTIL_WAKE && ms >= tick
     }
 
-    pub fn parked(&self) -> bool { self.0.load(Ordering::Relaxed) != Self::IDLE }
-    pub fn clear(&self) { self.0.store(Self::IDLE, Ordering::Relaxed); }
+    pub(crate) fn parked(&self) -> bool { self.0.load(Ordering::Relaxed) != Self::IDLE }
+    pub(crate) fn clear(&self) { self.0.store(Self::IDLE, Ordering::Relaxed); }
 }
 
 #[test]

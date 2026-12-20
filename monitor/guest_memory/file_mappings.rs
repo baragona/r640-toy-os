@@ -32,7 +32,7 @@ impl Write for ReadWindow<'_> {
 }
 
 impl GuestRam {
-    pub fn map_shared_package(&self, index: usize, offset: usize, len: usize) -> Result<usize, i32> {
+    pub(crate) fn map_shared_package(&self, index: usize, offset: usize, len: usize) -> Result<usize, i32> {
         let start = self.map_packaged_file(index, offset, 0, len, 1, false)?;
         for page in start / PAGE..start / PAGE + len.div_ceil(PAGE) {
             self.1[page].fetch_or(super::IMMUTABLE, Relaxed);
@@ -40,7 +40,7 @@ impl GuestRam {
         Ok(start)
     }
 
-    pub fn map_packaged_file(&self, index: usize, offset: usize, addr: usize, len: usize, prot: u8, fixed: bool) -> Result<usize,i32> {
+    pub(crate) fn map_packaged_file(&self, index: usize, offset: usize, addr: usize, len: usize, prot: u8, fixed: bool) -> Result<usize,i32> {
         let maps = &self.high().ok_or(12)?.5;
         let start = self.with_image_file(index, |_, data| {
             self.map_file(data, offset, addr, len, prot, fixed)
@@ -51,7 +51,7 @@ impl GuestRam {
         Ok(start)
     }
 
-    pub fn read_file_mappings(&self, offset: usize, out: &mut [u8]) -> usize {
+    pub(crate) fn read_file_mappings(&self, offset: usize, out: &mut [u8]) -> usize {
         let Some(high) = self.high() else { return 0 };
         let mut window = ReadWindow { skip: offset, used: 0, out };
         let mut page = 0;

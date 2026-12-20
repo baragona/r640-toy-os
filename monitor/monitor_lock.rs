@@ -6,7 +6,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub struct MonitorLock<T> {
+pub(crate) struct MonitorLock<T> {
     held: AtomicBool,
     value: UnsafeCell<T>,
 }
@@ -30,7 +30,7 @@ impl<T> Drop for LockGuard<'_, T> {
     }
 }
 impl<T> MonitorLock<T> {
-    pub const fn new(value: T) -> Self {
+    pub(crate) const fn new(value: T) -> Self {
         Self {
             held: AtomicBool::new(false),
             value: UnsafeCell::new(value),
@@ -42,7 +42,7 @@ impl<T> MonitorLock<T> {
             .ok()?;
         Some(LockGuard(self))
     }
-    pub fn wait<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+    pub(crate) fn wait<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         loop {
             if let Some(guard) = self.try_lock() {
                 return guard.apply(f);
@@ -50,7 +50,7 @@ impl<T> MonitorLock<T> {
             core::hint::spin_loop();
         }
     }
-    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         Some(self.try_lock()?.apply(f))
     }
 }

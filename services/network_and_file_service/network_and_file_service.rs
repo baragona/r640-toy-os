@@ -85,7 +85,7 @@ fn run_private(sockets: &mut crate::sockets::SocketService<'_>) -> ! {
     }
 }
 
-pub fn run() -> ! {
+pub(crate) fn run() -> ! {
     use crate::sockets::SocketBuffers;
     if crate::shared_memory_mappings::guest_memory_layout::STACK_SOCKET_BUFFERS {
         serve(&SocketBuffers::new())

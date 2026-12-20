@@ -20,23 +20,23 @@ struct ChildProcess {
 }
 
 #[derive(Clone, Copy)]
-pub enum ProcessTermination {
+pub(crate) enum ProcessTermination {
     Exit(u8),
     Signal(FatalSignal),
 }
 #[derive(Clone, Copy)]
-pub enum FatalSignal { Interrupt = 2, Quit = 3, IllegalInstruction = 4, Trap = 5, Arithmetic = 8, Killed = 9, SegmentationFault = 11, Terminated = 15 }
+pub(crate) enum FatalSignal { Interrupt = 2, Quit = 3, IllegalInstruction = 4, Trap = 5, Arithmetic = 8, Killed = 9, SegmentationFault = 11, Terminated = 15 }
 impl FatalSignal {
     // Once termination is committed the sender is no longer needed. Keep the
     // fatal signal in its place until the service acknowledges cancellation.
-    pub fn from_drain_code(code: u64) -> Option<Self> {
+    pub(crate) fn from_drain_code(code: u64) -> Option<Self> {
         use FatalSignal::*;
         [Interrupt, Quit, IllegalInstruction, Trap, Arithmetic, Killed, SegmentationFault, Terminated]
             .into_iter().find(|signal| *signal as u64 == code)
     }
 
     // Called only after syscall emulation and demand paging declined the exit.
-    pub fn from_unhandled_exit(ring3: bool, reason: u64, info: u64) -> Option<Self> {
+    pub(crate) fn from_unhandled_exit(ring3: bool, reason: u64, info: u64) -> Option<Self> {
         if !ring3 { return None; }
         match reason {
             0 => Self::from_exception(info),
@@ -45,7 +45,7 @@ impl FatalSignal {
         }
     }
 
-    pub fn from_exception(info: u64) -> Option<Self> {
+    pub(crate) fn from_exception(info: u64) -> Option<Self> {
         // VM-exit interruption information includes the event type. INT3
         // is a software exception. Never interpret an interrupt as a trap.
         const VALID: u64 = 1 << 31;
@@ -97,44 +97,44 @@ fn pending_signals_preserve_both_pid_fields_and_exclude_committed_exits() {
     assert!(signal_tag(9).is_none());
 }
 
-pub struct ChildTable<const N: usize> {
+pub(crate) struct ChildTable<const N: usize> {
     children: [Option<ChildProcess>; N],
 }
 impl<const N: usize> ChildTable<N> {
-    pub const fn new() -> Self { Self { children: [None; N] } }
+    pub(crate) const fn new() -> Self { Self { children: [None; N] } }
 
-    pub fn has_capacity(&self) -> bool {
+    pub(crate) fn has_capacity(&self) -> bool {
         self.children.iter().any(Option::is_none)
     }
 
-    pub fn start(&mut self, wait_index: usize, pid: ProcessId) -> Option<()> {
+    pub(crate) fn start(&mut self, wait_index: usize, pid: ProcessId) -> Option<()> {
         if wait_index >= N || pid.0 <= 0 || self.contains(pid) || self.running_pid(wait_index).is_some() { return None; }
         let entry = self.children.iter_mut().find(|entry| entry.is_none())?;
         *entry = Some(ChildProcess { wait_index, pid, state: ProcessState::Running });
         Some(())
     }
 
-    pub fn contains(&self, pid: ProcessId) -> bool {
+    pub(crate) fn contains(&self, pid: ProcessId) -> bool {
         self.children.iter().flatten().any(|process| process.pid == pid)
     }
 
-    pub fn running_pid(&self, wait_index: usize) -> Option<ProcessId> {
+    pub(crate) fn running_pid(&self, wait_index: usize) -> Option<ProcessId> {
         self.children.iter().flatten()
             .find(|process| process.wait_index == wait_index && process.state == ProcessState::Running)
             .map(|process| process.pid)
     }
 
-    pub fn start_available(&mut self, pid: ProcessId) -> Option<usize> {
+    pub(crate) fn start_available(&mut self, pid: ProcessId) -> Option<usize> {
         let wait_index = (0..N).find(|&wait_index| self.running_pid(wait_index).is_none())?;
         self.start(wait_index, pid)?;
         Some(wait_index)
     }
 
-    pub fn exited(&mut self, wait_index: usize, status: u8) -> Option<()> {
+    pub(crate) fn exited(&mut self, wait_index: usize, status: u8) -> Option<()> {
         self.terminated(wait_index, ProcessTermination::Exit(status)).map(|_| ())
     }
 
-    pub fn terminated(&mut self, wait_index: usize, termination: ProcessTermination) -> Option<(i32, i32)> {
+    pub(crate) fn terminated(&mut self, wait_index: usize, termination: ProcessTermination) -> Option<(i32, i32)> {
         let process = self.children.iter_mut().flatten().find(|c| c.wait_index == wait_index && c.state == ProcessState::Running)?;
         let status = match termination {
             ProcessTermination::Exit(code) => i32::from(code) << 8,
@@ -151,7 +151,7 @@ impl<const N: usize> ChildTable<N> {
         self.collect(pid, |_, status| copy_status(status))
     }
 
-    pub fn collect(&mut self, pid: i32, mut copy_status: impl FnMut(i32, i32) -> bool) -> i64 {
+    pub(crate) fn collect(&mut self, pid: i32, mut copy_status: impl FnMut(i32, i32) -> bool) -> i64 {
         let mut running = false;
         for entry in &mut self.children {
             let Some(process) = *entry else { continue };
@@ -268,27 +268,27 @@ use super::super::rights::VmId;
 pub(crate) struct ParentBinding(core::sync::atomic::AtomicU64);
 
 impl ParentBinding {
-    pub const fn new() -> Self { Self(core::sync::atomic::AtomicU64::new(0)) }
+    pub(crate) const fn new() -> Self { Self(core::sync::atomic::AtomicU64::new(0)) }
 
     fn encode(vm: VmId, pid: ProcessId) -> u64 {
         (u64::from(pid.0 as u32) << 32) | (vm.0 as u64 + 1)
     }
 
-    pub fn claim(&self, vm: VmId, pid: ProcessId) -> bool {
+    pub(crate) fn claim(&self, vm: VmId, pid: ProcessId) -> bool {
         use core::sync::atomic::Ordering::{AcqRel, Relaxed};
         vm.0 < u32::MAX as usize && self.0.compare_exchange(0, Self::encode(vm, pid), AcqRel, Relaxed).is_ok()
     }
 
-    pub fn vm(&self) -> Option<VmId> {
+    pub(crate) fn vm(&self) -> Option<VmId> {
         let word = self.0.load(core::sync::atomic::Ordering::Acquire);
         (word as u32).checked_sub(1).map(|vm| VmId(vm as usize))
     }
 
-    pub fn belongs_to(&self, vm: VmId, pid: ProcessId) -> bool {
+    pub(crate) fn belongs_to(&self, vm: VmId, pid: ProcessId) -> bool {
         vm.0 < u32::MAX as usize && self.0.load(core::sync::atomic::Ordering::Acquire) == Self::encode(vm, pid)
     }
 
-    pub fn release(&self) { self.0.store(0, core::sync::atomic::Ordering::Release); }
+    pub(crate) fn release(&self) { self.0.store(0, core::sync::atomic::Ordering::Release); }
 }
 
 #[test]

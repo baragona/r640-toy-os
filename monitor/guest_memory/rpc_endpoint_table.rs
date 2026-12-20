@@ -8,12 +8,12 @@ use super::{CLOCK, CommandLine, StreamEndpoints, timed_endpoints};
 
 /// A point-to-point Ethernet grant. Each service writes its transmit page and
 /// reads the other end's transmit page. Neither end receives a physical NIC.
-pub struct EthernetPair(pub(super) [RpcPage; 2], pub(super) toy_ipc::shared_region::RegionControl, pub(super) [StreamEndpoints; 2],
+pub(crate) struct EthernetPair(pub(super) [RpcPage; 2], pub(super) toy_ipc::shared_region::RegionControl, pub(super) [StreamEndpoints; 2],
     // Private to the monitor. A departed service may still have live
     // translations until its last vCPU and EPT have been reclaimed.
     AtomicU8);
 impl EthernetPair {
-    pub const fn new() -> Self { Self([const { RpcPage::empty() }; 2], toy_ipc::shared_region::RegionControl::pair(), [const { StreamEndpoints::empty() }; 2], AtomicU8::new(0)) }
+    pub(crate) const fn new() -> Self { Self([const { RpcPage::empty() }; 2], toy_ipc::shared_region::RegionControl::pair(), [const { StreamEndpoints::empty() }; 2], AtomicU8::new(0)) }
 
     // Called serially by the manager. Neither a departure nor one fenced
     // mapping alone authorizes writes to the surviving peer's pages.
@@ -33,9 +33,9 @@ impl EthernetPair {
     }
 }
 #[derive(Clone, Copy)]
-pub enum EthernetEnd { First, Second }
+pub(crate) enum EthernetEnd { First, Second }
 const COMMAND_COUNT: usize = if guest_memory_layout::LAUNCH.has_fork_pool() { guest_memory_layout::MAX_FORK_VMS_PER_BANK } else { 0 };
-pub struct RpcEndpointTable {
+pub(crate) struct RpcEndpointTable {
     pub(crate) service_wait: guest_memory_layout::PollWait,
     driver_wait: guest_memory_layout::PollWait,
     pub(crate) fork_vm_commands: [MonitorLock<CommandLine>; COMMAND_COUNT],
@@ -90,7 +90,7 @@ impl RpcEndpointTable {
         } else { (None, None) }
     }
 
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             fork_vm_commands: [const { MonitorLock::new(CommandLine::new()) }; COMMAND_COUNT],
             runtime_files: MonitorLock::new(super::file_payload::RuntimeFiles::EMPTY),
@@ -103,13 +103,13 @@ impl RpcEndpointTable {
         }
     }
 
-    pub const fn with_ethernet(pair: &'static EthernetPair, end: EthernetEnd) -> Self {
+    pub(crate) const fn with_ethernet(pair: &'static EthernetPair, end: EthernetEnd) -> Self {
         Self { ethernet: Some((pair, end)), ..Self::new() }
     }
 
     // Only the client receives two grants. Both servers use their ordinary
     // Tx/Rx pages, and neither can map the other server's connection.
-    pub const fn with_streams(first: &'static EthernetPair, second: &'static EthernetPair) -> Self {
+    pub(crate) const fn with_streams(first: &'static EthernetPair, second: &'static EthernetPair) -> Self {
         Self { upstream_link: Some(second), ..Self::with_ethernet(first, EthernetEnd::First) }
     }
 
@@ -119,7 +119,7 @@ impl RpcEndpointTable {
     }
 
     /// Translate a manager endpoint number only within the receiving container's grant.
-    pub fn local_reply_index(&self, endpoint_index: usize) -> Option<usize> {
+    pub(crate) fn local_reply_index(&self, endpoint_index: usize) -> Option<usize> {
         if let Some(layout) = self.process_layout() {
             layout.local(endpoint_index)
         } else if core::ptr::eq(self, &PEER_ENDPOINTS) {
@@ -195,7 +195,7 @@ impl RpcEndpointTable {
         Some(())
     }
 
-    pub fn close_ethernet(&self) {
+    pub(crate) fn close_ethernet(&self) {
         for grant_index in 0..3 {
             if let Some((pair, end)) = self.grant(grant_index) {
                 pair.1.depart(end as u32);
@@ -243,12 +243,12 @@ impl RpcEndpointTable {
         self.pages.get(direction.index() + page_index)
     }
 
-    pub fn set_clock(&self, endpoint_index: usize, enabled: bool) {
+    pub(crate) fn set_clock(&self, endpoint_index: usize, enabled: bool) {
         if endpoint_index >= guest_memory_layout::SOCKET_ENDPOINTS { return; }
         self.timed_endpoints.set(endpoint_index, enabled);
     }
 
-    pub fn advance_clocks(&self, ms: u64) {
+    pub(crate) fn advance_clocks(&self, ms: u64) {
         // Reuse the vDSO sample. No timestamp work on the syscall path.
         if let Some(endpoint) = self.socket_endpoint(0) {
             endpoint.socket_control().realtime_ms.store(CLOCK.realtime_ms.load(Relaxed), Relaxed);
@@ -258,7 +258,7 @@ impl RpcEndpointTable {
         });
     }
 
-    pub fn read_command(&self, pid: u32, offset: usize, out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn read_command(&self, pid: u32, offset: usize, out: &mut [u8]) -> Option<usize> {
         use guest_memory_layout::{EXEC_GENERATION, fork_vm_endpoint_index};
         guest_memory_layout::command_index(pid)?;
         self.fork_vm_commands.iter().enumerate().find_map(|(fork_vm, command_lock)| {
@@ -268,7 +268,7 @@ impl RpcEndpointTable {
         })
     }
 
-    pub fn packages(&self) -> guest_memory_layout::PackageDescriptorPool<'_> {
+    pub(crate) fn packages(&self) -> guest_memory_layout::PackageDescriptorPool<'_> {
         guest_memory_layout::PackageDescriptorPool::replies(&self.pages[RpcDirection::SocketReturn.index()..])
     }
 
@@ -329,7 +329,7 @@ impl RpcEndpointTable {
             self.socket_endpoint(i).is_some_and(|call| !call.has_send_credit()))
     }
 
-    pub fn socket_endpoint(&self, endpoint_index: usize) -> Option<guest_memory_layout::RpcEndpoint<'_>> {
+    pub(crate) fn socket_endpoint(&self, endpoint_index: usize) -> Option<guest_memory_layout::RpcEndpoint<'_>> {
         Some(guest_memory_layout::RpcEndpoint {
             outbound: RpcDirection::SocketCall,
             own: self.page(RpcDirection::SocketCall, endpoint_index)?,

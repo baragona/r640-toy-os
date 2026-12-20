@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 // only. Each vCPU owns one page for the boot, even if its process changes.
 const NUMBERS: usize = 497;
 #[repr(C, align(4096))]
-pub struct ExitProfilePage {
+pub(crate) struct ExitProfilePage {
     vm: AtomicU64,
     other: AtomicU64,
     helpers: [AtomicU64; 5],
@@ -19,7 +19,7 @@ pub struct ExitProfilePage {
 const _: () = assert!(core::mem::size_of::<ExitProfilePage>() == 4096);
 
 impl ExitProfilePage {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             vm: AtomicU64::new(0),
             other: AtomicU64::new(0),
@@ -31,15 +31,15 @@ impl ExitProfilePage {
         }
     }
 
-    pub fn bind(&self, vm: usize) { self.vm.store(vm as u64, Relaxed); }
+    pub(crate) fn bind(&self, vm: usize) { self.vm.store(vm as u64, Relaxed); }
 
-    pub fn syscall(&self, nr: u64) {
+    pub(crate) fn syscall(&self, nr: u64) {
         let counter = self.calls.get(nr as usize).unwrap_or(&self.other);
         Self::increment(counter);
     }
 
     // Subcounts of syscall 202. A queued wait can still time out later.
-    pub fn futex_result(&self, flags: u64, timed: bool, result: u64) {
+    pub(crate) fn futex_result(&self, flags: u64, timed: bool, result: u64) {
         let bucket = match (super::guest_kernel_local_syscalls::futex_op(flags), result as i64) {
             (0 | 9, 0) => usize::from(timed),
             (0 | 9, -11) => 2,
@@ -50,16 +50,16 @@ impl ExitProfilePage {
         Self::increment(&self.futex[bucket]);
     }
 
-    pub fn futex_timeout(&self) { Self::increment(&self.expired); }
+    pub(crate) fn futex_timeout(&self) { Self::increment(&self.expired); }
 
-    pub fn control_register(&self, qualification: u64) {
+    pub(crate) fn control_register(&self, qualification: u64) {
         // Bits 3:0 identify the CR. Bits 5:4 distinguish MOV to/from CR from CLTS/LMSW.
         if qualification & 0xf == 3 && qualification & 0x30 <= 0x10 {
             Self::increment(&self.cr3);
         }
     }
 
-    pub fn helper(&self, leaf: u64) {
+    pub(crate) fn helper(&self, leaf: u64) {
         use super::guest_kernel_local_syscalls::{CLOCK_SAMPLE, CopyOp};
         let index = match CopyOp::decode(leaf) {
             None if leaf == u64::from(CLOCK_SAMPLE) => 0,

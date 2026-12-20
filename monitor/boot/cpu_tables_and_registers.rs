@@ -19,7 +19,7 @@ unsafe extern "win64" {
     fn ignore_nmi();
 }
 
-pub fn halt<T>(keep_live: &T) -> ! {
+pub(crate) fn halt<T>(keep_live: &T) -> ! {
     fault_halt(core::ptr::from_ref(keep_live).cast())
 }
 
@@ -177,7 +177,7 @@ pub(crate) enum InterprocessorInterrupt {
     Startup(u8),
 }
 impl InterprocessorInterrupt {
-    pub fn bits(self) -> u32 {
+    pub(crate) fn bits(self) -> u32 {
         match self {
             Self::Nmi => 0x4400, // physical destination, assert, NMI delivery
             Self::InitAssert => 0xc500,
@@ -214,7 +214,7 @@ pub(crate) fn write_msr(operation: MsrWrite) {
     }
 }
 
-pub fn random_word() -> Option<u64> {
+pub(crate) fn random_word() -> Option<u64> {
     use core::arch::x86_64::{__cpuid, _rdrand64_step};
     if __cpuid(1).ecx & (1 << 30) == 0 {
         return None;
@@ -231,13 +231,13 @@ pub fn random_word() -> Option<u64> {
 
 // MONITOR arms a store-triggered wakeup with interrupts still masked. Rechecking
 // after MONITOR covers a notification between the queue scan and going idle.
-pub struct MonitorSupported(core::marker::PhantomData<*mut ()>);
+pub(crate) struct MonitorSupported(core::marker::PhantomData<*mut ()>);
 impl MonitorSupported {
-    pub fn detect() -> Option<Self> {
+    pub(crate) fn detect() -> Option<Self> {
         (core::arch::x86_64::__cpuid(1).ecx & (1 << 3) != 0)
             .then_some(Self(core::marker::PhantomData))
     }
-    pub fn wait_for_store(&self, signal: &'static AtomicU64, before: u64) -> bool {
+    pub(crate) fn wait_for_store(&self, signal: &'static AtomicU64, before: u64) -> bool {
         // SAFETY: the scheduler obtained this token on this CPU by checking CPUID.MONITOR. The monitored address is permanent
         // write-back host memory. Zero hints request the lightest idle state.
         unsafe {

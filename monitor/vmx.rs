@@ -28,13 +28,13 @@ extern "win64" {
 
 #[repr(C, align(16))]
 #[derive(Clone)]
-pub struct GuestRegisters {
+pub(crate) struct GuestRegisters {
     pub gpr: GeneralRegisters,
     cr2: u64,
     fx: FloatingPointState,
 }
 impl GuestRegisters {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             gpr: [0; 15],
             cr2: 0,
@@ -54,7 +54,7 @@ macro_rules! checked_vmx {
         (failed == 0).then_some(())
     }};
 }
-pub fn read(field: u64) -> Option<u64> {
+pub(crate) fn read(field: u64) -> Option<u64> {
     let val: u64;
     // Current VMCS belongs to this CPU. VMfail discards the output.
     checked_vmx!("vmread {v}, {f}", v = out(reg) val, f = in(reg) field,)?;
@@ -62,7 +62,7 @@ pub fn read(field: u64) -> Option<u64> {
 }
 // Called on the entering logical CPU with the translation rendezvous held.
 // A CPU returning after a permission change may still cache the old leaves.
-pub fn invalidate_current_ept() -> Option<()> {
+pub(crate) fn invalidate_current_ept() -> Option<()> {
     let descriptor = [read(EPT_POINTER)?, 0u64];
     // Checked single-context support, current EPTP and a live 128-bit descriptor.
     checked_vmx!("invept {kind}, [{desc}]", kind = in(reg) 1usize, desc = in(reg) descriptor.as_ptr(),)
@@ -79,9 +79,9 @@ struct DescriptorReg {
     base: u64,
 }
 #[repr(C, align(16))]
-pub struct HostTss([u8; 104]);
+pub(crate) struct HostTss([u8; 104]);
 impl HostTss {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self([0; 104])
     }
 }
@@ -100,7 +100,7 @@ static GUEST_KERNEL_MSRS: [MsrEntry; 3] = [
     entry(MsrRead::Fmask, u32::MAX as u64),
 ];
 
-pub struct VmxHardware {
+pub(crate) struct VmxHardware {
     host_msrs: [MsrEntry; 3],
     revision: u32,
     efer: u64,
@@ -109,7 +109,7 @@ pub struct VmxHardware {
     tr: u64,
 }
 impl VmxHardware {
-    pub fn enable(
+    pub(crate) fn enable(
         region: &mut PageTable,
         tss: &mut HostTss,
         gdt: &[core::sync::atomic::AtomicU64; 5],
@@ -192,12 +192,12 @@ impl VmxHardware {
         })
     }
 }
-pub enum VmEntry {
+pub(crate) enum VmEntry {
     User((u64, u64)),
     Supervisor((u64, u64)),
 }
 
-pub struct VirtualCpu {
+pub(crate) struct VirtualCpu {
     pub regs: GuestRegisters,
     pub generation: u32,
     pub spin_reply: Option<usize>,
@@ -207,7 +207,7 @@ pub struct VirtualCpu {
     pub alive: bool,
 }
 impl VirtualCpu {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             regs: GuestRegisters::new(),
             generation: 0,
@@ -220,7 +220,7 @@ impl VirtualCpu {
     }
     // VMCLEAR writes cached guest state back and leaves the VMCS inactive.
     // The current owner must complete this operation before another loads it.
-    pub fn detach(&mut self) -> Option<()> {
+    pub(crate) fn detach(&mut self) -> Option<()> {
         let addr = self.vmcs.addr();
         // Exclusive vCPU ownership pins its VMCS until VMCLEAR completes.
         checked_vmx!("vmclear [{p}]", p = in(reg) &addr,)?;
@@ -229,19 +229,19 @@ impl VirtualCpu {
     }
     // The scheduler can inspect waits using software state alone. Keep the
     // selection operation borrowed from the same CPU as the saved registers.
-    pub fn preparation(&mut self) -> (&mut u32, &mut GuestRegisters, impl Fn() -> Option<()> + '_) {
+    pub(crate) fn preparation(&mut self) -> (&mut u32, &mut GuestRegisters, impl Fn() -> Option<()> + '_) {
         let table = &self.vmcs;
         (&mut self.generation, &mut self.regs, move || Self::select_table(table))
     }
-    pub fn select(&self) -> Option<()> { Self::select_table(&self.vmcs) }
+    pub(crate) fn select(&self) -> Option<()> { Self::select_table(&self.vmcs) }
     fn select_table(table: &PageTable) -> Option<()> {
         let addr = table.addr();
         // The queue claim excludes another CPU loading this VMCS.
         checked_vmx!("vmptrld [{p}]", p = in(reg) &addr,)
 
     }
-    pub fn set_quantum(&mut self, ticks: u32) { self.quantum = ticks; }
-    pub fn run(&mut self, hw: &VmxHardware, changed_vm: bool) -> Option<(u64, bool)> {
+    pub(crate) fn set_quantum(&mut self, ticks: u32) { self.quantum = ticks; }
+    pub(crate) fn run(&mut self, hw: &VmxHardware, changed_vm: bool) -> Option<(u64, bool)> {
         self.select()?;
         // VMCLEAR is mandatory before migration and resets launched. Only a
         // VMLAUNCH needs CPU-local host fields. A blocked turn never gets here.
@@ -266,7 +266,7 @@ impl VirtualCpu {
     }
 }
 
-pub use vmcs::{forward_syscall, advance, linux_fs, resume_syscall, user_state, UserState};
+pub(crate) use vmcs::{forward_syscall, advance, linux_fs, resume_syscall, user_state, UserState};
 mod vmcs {
     use super::*;
     fn write(field: u64, val: u64) -> Option<()> {
@@ -291,7 +291,7 @@ mod vmcs {
             }
             Some(())
         }
-        pub fn init(
+        pub(crate) fn init(
             &mut self,
             hw: &VmxHardware,
             ept: u64,
@@ -446,7 +446,7 @@ mod vmcs {
     }
     // The forward stub has touched neither RSP nor the syscall arguments.
     // Restore the same user state as a trapped SYSCALL before dispatch.
-    pub fn forward_syscall(next: u64, flags: u64) -> Option<()> {
+    pub(crate) fn forward_syscall(next: u64, flags: u64) -> Option<()> {
         let mut state = user_state()?;
         state.rip = next.checked_sub(2)?;
         state.flags = (flags & 0x24_0fd5) | 2;
@@ -457,7 +457,7 @@ mod vmcs {
         write(PREEMPTION_TIMER, u64::from(quantum))
     }
     #[derive(Clone, Copy)]
-    pub struct UserState {
+    pub(crate) struct UserState {
         cr3: u64,
         rip: u64,
         pub rsp: u64,
@@ -467,7 +467,7 @@ mod vmcs {
         interruptibility: u64,
     }
     impl UserState {
-        pub const fn new() -> Self {
+        pub(crate) const fn new() -> Self {
             Self {
                 cr3: 0,
                 rip: 0,
@@ -479,18 +479,18 @@ mod vmcs {
             }
         }
         // Never redirect a thread inside the guest kernel or with an event pending.
-        pub fn can_deliver_signal() -> Option<bool> {
+        pub(crate) fn can_deliver_signal() -> Option<bool> {
             const VALID: u64 = 1 << 31;
             Some(read(GUEST_CS_SELECTOR)? & 3 == 3 && read(ENTRY_INTERRUPTION_INFO)? & VALID == 0)
         }
-        pub fn enter_signal(mut self, handler: u64, stack: u64) -> Option<()> {
+        pub(crate) fn enter_signal(mut self, handler: u64, stack: u64) -> Option<()> {
             if !Self::can_deliver_signal()? { return None; }
             self.rip = handler;
             self.rsp = stack;
             self.flags &= !((1 << 8) | (1 << 10) | (1 << 16));
             self.restore()
         }
-        pub fn restore(&self) -> Option<()> {
+        pub(crate) fn restore(&self) -> Option<()> {
             // A killed worker can leave its VMCS inside the syscall guest kernel or
             // queued to enter it. Neither state belongs to the new user RIP.
             load_segments(false, None)?;
@@ -509,7 +509,7 @@ mod vmcs {
             Some(())
         }
     }
-    pub fn user_state() -> Option<UserState> {
+    pub(crate) fn user_state() -> Option<UserState> {
         Some(UserState {
             cr3: read(GUEST_CR3)?,
             rip: read(GUEST_RIP)?,
@@ -520,13 +520,13 @@ mod vmcs {
             interruptibility: read(GUEST_INTERRUPTIBILITY)?,
         })
     }
-    pub fn linux_fs(base: u64) -> Option<()> {
+    pub(crate) fn linux_fs(base: u64) -> Option<()> {
         write(GUEST_ES_BASE + 2 * 4, base)
     }
-    pub fn resume_syscall(next: u64) -> Option<()> {
+    pub(crate) fn resume_syscall(next: u64) -> Option<()> {
         write(GUEST_RIP, next)
     }
-    pub fn advance() -> Option<()> {
+    pub(crate) fn advance() -> Option<()> {
         write(
             GUEST_RIP,
             read(GUEST_RIP)?.checked_add(read(EXIT_INSTRUCTION_LENGTH)?)?,

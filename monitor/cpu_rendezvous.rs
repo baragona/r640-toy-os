@@ -9,18 +9,18 @@ use core::sync::atomic::{
 // The high bit closes admission. Other bits name CPUs which may currently
 // use this VM's translations. One atomic word orders entry against revocation.
 const CLOSED: usize = 1 << (usize::BITS - 1);
-pub struct CpuRendezvous(AtomicUsize);
-pub struct RendezvousPermit<'a>(&'a AtomicUsize, usize);
+pub(crate) struct CpuRendezvous(AtomicUsize);
+pub(crate) struct RendezvousPermit<'a>(&'a AtomicUsize, usize);
 impl Drop for RendezvousPermit<'_> {
     fn drop(&mut self) {
         self.0.fetch_and(!self.1, Release);
     }
 }
 impl CpuRendezvous {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(AtomicUsize::new(0))
     }
-    pub fn enter(&self, cpu_index: usize) -> Option<RendezvousPermit<'_>> {
+    pub(crate) fn enter(&self, cpu_index: usize) -> Option<RendezvousPermit<'_>> {
         if cpu_index >= (usize::BITS - 1) as usize {
             return None;
         }
@@ -32,7 +32,7 @@ impl CpuRendezvous {
             .ok()?;
         Some(RendezvousPermit(&self.0, bit))
     }
-    pub fn stop(&self, kick: impl FnOnce(usize)) -> RendezvousPermit<'_> {
+    pub(crate) fn stop(&self, kick: impl FnOnce(usize)) -> RendezvousPermit<'_> {
         let peers = loop {
             if let Ok(bits) = self.0.fetch_update(AcqRel, Acquire, |old| {
                 (old & CLOSED == 0).then_some(old | CLOSED)

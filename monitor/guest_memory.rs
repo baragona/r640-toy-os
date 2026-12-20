@@ -14,7 +14,7 @@ mod service_storage;
 pub(super) use service_storage::ServiceStoragePool;
 use service_storage::FreeServicePages;
 mod private_frames;
-pub mod file_payload;
+pub(crate) mod file_payload;
 #[cfg(not(test))]
 type FirmwareFrames = private_frames::PrivateFrames<'static, { (LINUX_END - PAGE_POOL_BASE).div_ceil(STACK_TOP) }, STACK_TOP>;
 mod page_entries;
@@ -30,16 +30,16 @@ mod sparse_pages;
 use sparse_pages::SparsePages;
 use page_entries::{AtomicLeaf, EptDirectory, EptLeaf, GuestPage, HostFrame, EptPermissions};
 
-pub mod workload { include!(env!("WORKLOAD_FILES")); }
+pub(crate) mod workload { include!(env!("WORKLOAD_FILES")); }
 mod command_line;
 pub(super) use command_line::CommandLine;
 mod page_table;
-pub use page_table::{PageTable, PAGE};
-pub const ENTRY: usize = 0x10_0000;
+pub(crate) use page_table::{PageTable, PAGE};
+pub(crate) const ENTRY: usize = 0x10_0000;
 use super::guest_memory_layout::RpcDirection;
 use super::guest_memory_layout::local_stream::StreamEndpoints;
 mod rpc_endpoint_table;
-pub use rpc_endpoint_table::RpcEndpointTable;
+pub(crate) use rpc_endpoint_table::RpcEndpointTable;
 pub(super) use rpc_endpoint_table::{
     APPLICATION_ENDPOINTS, PEER_ENDPOINTS, PROCESS_ENDPOINT_TABLES,
 };
@@ -51,25 +51,25 @@ const _: () = {
     use super::resource_manager_calls::{GRANT_PAGE_COUNT, PAGE_WINDOW};
     assert!(PAGE_WINDOW + GRANT_PAGE_COUNT * PAGE <= STACK_TOP);
 };
-pub const DMA: usize = super::guest_memory_layout::DMA_BASE;
-pub const STACK_TOP: usize = 0x20_0000;
+pub(crate) const DMA: usize = super::guest_memory_layout::DMA_BASE;
+pub(crate) const STACK_TOP: usize = 0x20_0000;
 const SOCKET_TABLE: usize = 0x9000;
 const _: () = assert!(super::guest_memory_layout::SOCKET_BASE == STACK_TOP
     && STACK_TOP + 2 * super::guest_memory_layout::SOCKET_ENDPOINTS * PAGE <= HIGH_BASE
     && SOCKET_TABLE + PAGE < super::guest_memory_layout::SERVICE_LIBRARY_BASE);
 use super::guest_memory_layout::{LARGE_SERVICE_STACK, SERVICE_PRIVATE_BYTES};
 #[allow(dead_code)]
-pub use toy_linux_abi::guest_page_tables;
-pub use toy_abi::launch_packet_limits;
-pub const BOOT_ROOT: usize = guest_page_tables::PROCESS_ROOT;
+pub(crate) use toy_linux_abi::guest_page_tables;
+pub(crate) use toy_abi::launch_packet_limits;
+pub(crate) const BOOT_ROOT: usize = guest_page_tables::PROCESS_ROOT;
 use super::guest_kernel_local_syscalls;
-pub use guest_kernel_local_syscalls::GUEST_KERNEL_ENTRY;
-pub const GUEST_KERNEL_STACK_TOP: usize = GUEST_KERNEL_ENTRY + 2 * PAGE;
+pub(crate) use guest_kernel_local_syscalls::GUEST_KERNEL_ENTRY;
+pub(crate) const GUEST_KERNEL_STACK_TOP: usize = GUEST_KERNEL_ENTRY + 2 * PAGE;
 #[repr(C, align(4096))]
 struct SharedCode([u8; 5 * PAGE]);
 static GUEST_KERNEL: SharedCode = SharedCode(*include_bytes!(env!("GUEST_KERNEL_IMAGE")));
 
-pub const GDT: usize = 0x4000;
+pub(crate) const GDT: usize = 0x4000;
 const TSS: usize = 0x5000;
 const TSS_BYTES: usize = 104;
 // Keep each hardware task-state segment 16-byte aligned.
@@ -98,9 +98,9 @@ pub(super) fn publish_clock(ms: u64) {
     }
 }
 
-pub use super::guest_kernel_local_syscalls::SIGNAL_ACTIONS;
+pub(crate) use super::guest_kernel_local_syscalls::SIGNAL_ACTIONS;
 // Process-wide supervisor state, copied along with signal dispositions on fork.
-pub const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<guest_kernel_local_syscalls::SignalDispositions>();
+pub(crate) const SESSION_LEADER: usize = SIGNAL_ACTIONS + size_of::<guest_kernel_local_syscalls::SignalDispositions>();
 const _: () = assert!(SESSION_LEADER + 8 <= SIGNAL_ACTIONS + PAGE);
 // Worker contexts beyond the guest kernel prefix use a separate supervisor-only bank.
 const PREFIX_STACKS: usize = (SIGNAL_ACTIONS - TRAP_STACK_BASE) / (2 * PAGE);
@@ -121,7 +121,7 @@ const _: () = assert!(super::guest_memory_layout::MAX_THREAD_CONTEXTS <= TSS_CAP
     && (HIGH_TRAP_STACKS || extra_stacks(LINUX_END).end <= super::resource_manager_calls::PAGE_WINDOW)
     && SIGNAL_ACTIONS + PAGE <= LINUX_USER_START
     && size_of::<super::guest_kernel_local_syscalls::SignalAction>() * super::guest_kernel_local_syscalls::SIGNAL_COUNT <= PAGE);
-pub fn tss_address(thread_index: usize) -> usize {
+pub(crate) fn tss_address(thread_index: usize) -> usize {
     if thread_index < TSS_RECORDS_PER_PAGE { TSS + thread_index * TSS_STRIDE }
     else { EXTRA_TSS + (thread_index - TSS_RECORDS_PER_PAGE) * TSS_STRIDE }
 }
@@ -138,20 +138,20 @@ fn thread_task_segments_fit_between_descriptor_and_leaf_tables() {
     assert!(segments.last().unwrap().end <= guest_page_tables::FIRST_USER_TABLE);
     assert!(segments.windows(2).all(|pair| pair[0].end <= pair[1].start));
 }
-pub fn tss_selector(thread_index: usize) -> usize { FIRST_TSS_SELECTOR + thread_index * 16 }
+pub(crate) fn tss_selector(thread_index: usize) -> usize { FIRST_TSS_SELECTOR + thread_index * 16 }
 impl GuestRam {
     pub(super) fn extra_stacks(&self) -> core::ops::Range<usize> {
         extra_stacks(self.limit())
     }
     // Reserve a 16-byte aligned header above the hardware interrupt frame.
-    pub fn guest_kernel_context(&self, thread_index: usize) -> usize { self.trap_stack_top(thread_index) - core::mem::size_of::<super::guest_kernel_local_syscalls::ThreadContext>() }
-    pub fn process_ids_address(&self, thread_index: usize) -> usize {
+    pub(crate) fn guest_kernel_context(&self, thread_index: usize) -> usize { self.trap_stack_top(thread_index) - core::mem::size_of::<super::guest_kernel_local_syscalls::ThreadContext>() }
+    pub(crate) fn process_ids_address(&self, thread_index: usize) -> usize {
         self.guest_kernel_context(thread_index) + core::mem::offset_of!(super::guest_kernel_local_syscalls::ThreadContext, pid)
     }
-    pub fn clear_tid_address(&self, thread_index: usize) -> usize {
+    pub(crate) fn clear_tid_address(&self, thread_index: usize) -> usize {
         self.guest_kernel_context(thread_index) + core::mem::offset_of!(super::guest_kernel_local_syscalls::ThreadContext, clear_tid)
     }
-    pub fn signal_mask_address(&self, thread_index: usize) -> usize {
+    pub(crate) fn signal_mask_address(&self, thread_index: usize) -> usize {
         self.guest_kernel_context(thread_index) + core::mem::offset_of!(super::guest_kernel_local_syscalls::ThreadContext, signal_mask)
     }
     fn trap_stack_top(&self, thread_index: usize) -> usize {
@@ -170,7 +170,7 @@ fn context_count(domain_kind: DomainKind) -> usize {
 // backing above 4 MiB for conventional static x86-64 Linux executables.
 // Large process page tables and guest kernel stacks can extend past the native
 // guest entry point. Keep the whole prefix supervisor-only for Linux.
-pub const LINUX_USER_START: usize = if guest_kernel_local_syscalls::PROCESS_MEMORY_MIB >= 512 { SIGNAL_ACTIONS + PAGE } else { ENTRY };
+pub(crate) const LINUX_USER_START: usize = if guest_kernel_local_syscalls::PROCESS_MEMORY_MIB >= 512 { SIGNAL_ACTIONS + PAGE } else { ENTRY };
 const _: () = assert!(LINUX_USER_START == guest_kernel_local_syscalls::COPY_START
     && LINUX_USER_START <= super::guest_memory_layout::BASE && guest_kernel_local_syscalls::COPY_END <= super::guest_memory_layout::BASE
     && GDT == 0x4000 && TSS + PAGE <= 1 << 16);
@@ -195,8 +195,8 @@ const HIGH_BASE: usize = super::guest_memory_layout::SERVICE_STORAGE_BASE;
 const PAGE_POOL_BASE: usize = if super::guest_memory_layout::FORK_VM_COUNT != 0 || super::guest_memory_layout::LAUNCH.container { STACK_TOP } else { HIGH_BASE };
 pub(super) static JIT_PUBLISH: AtomicU64 = AtomicU64::new(0);
 pub(super) static JIT_REOPEN: AtomicU64 = AtomicU64::new(0);
-pub const HAS_JIT_RESERVATION: bool = LAUNCH.reserve_jit_range;
-pub const LINUX_END: usize = if guest_kernel_local_syscalls::LARGE_PROCESS {
+pub(crate) const HAS_JIT_RESERVATION: bool = LAUNCH.reserve_jit_range;
+pub(crate) const LINUX_END: usize = if guest_kernel_local_syscalls::LARGE_PROCESS {
     assert!(LAUNCH.auxiliary.has_fork_group() || super::guest_memory_layout::PRIVATE_ETHERNET);
     guest_kernel_local_syscalls::PROCESS_MEMORY_MIB << 20
 } else if HAS_JIT_RESERVATION || LAUNCH.auxiliary.has_fork_group() || super::guest_memory_layout::PRIVATE_ETHERNET
@@ -225,10 +225,10 @@ pub(super) const APPLICATION_END: usize = match LAUNCH.application_memory_mib {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HeapBudget(usize);
+pub(crate) struct HeapBudget(usize);
 impl HeapBudget {
-    pub const FULL: Self = Self(LINUX_END - HIGH_BASE);
-    pub fn pages(count: u32) -> Option<Self> {
+    pub(crate) const FULL: Self = Self(LINUX_END - HIGH_BASE);
+    pub(crate) fn pages(count: u32) -> Option<Self> {
         let bytes = (count as usize).checked_mul(PAGE)?;
         (bytes <= Self::FULL.0).then_some(Self(bytes))
     }
@@ -324,7 +324,7 @@ pub(crate) fn reserve_fork_vm_page_pools(mut allocate: impl FnMut(usize) -> Opti
 #[cfg(test)]
 mod test_backing;
 #[repr(C, align(4096))]
-pub struct LinuxPages(
+pub(crate) struct LinuxPages(
     #[cfg(not(test))] [AtomicU8; STATIC_PAGE_POOL_BYTES],
     #[cfg(test)] test_backing::TestBacking,
     [AtomicU8; JIT_BYTES],
@@ -453,7 +453,7 @@ impl LinuxPages {
     }
 
     #[expect(clippy::large_stack_frames, reason = "const initializer for static guest RAM, never called on a monitor stack")]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(
             #[cfg(not(test))]
             [const { AtomicU8::new(0) }; STATIC_PAGE_POOL_BYTES],
@@ -471,12 +471,12 @@ impl LinuxPages {
     }
 }
 
-pub const PAGE_POOLS: usize = super::guest_memory_layout::ADDITIONAL_PROCESSES + super::guest_memory_layout::FORK_VM_COUNT + super::guest_memory_layout::PRIVATE_ETHERNET as usize + 1 + (LAUNCH.auxiliary.has_storage_pair() || super::guest_memory_layout::EXEC_CHILD) as usize
+pub(crate) const PAGE_POOLS: usize = super::guest_memory_layout::ADDITIONAL_PROCESSES + super::guest_memory_layout::FORK_VM_COUNT + super::guest_memory_layout::PRIVATE_ETHERNET as usize + 1 + (LAUNCH.auxiliary.has_storage_pair() || super::guest_memory_layout::EXEC_CHILD) as usize
     + (LAUNCH.auxiliary.has_storage_pair() || LAUNCH.auxiliary.has_fork_group() || LAUNCH.auxiliary.has_stream_writer()) as usize;
 static BANK_CLAIMED: [AtomicBool; PAGE_POOLS] = [const { AtomicBool::new(false) }; PAGE_POOLS];
 static PAGE_POOL_STORAGE: [LinuxPages; PAGE_POOLS] = [const { LinuxPages::new() }; PAGE_POOLS];
 
-pub type ImageFiles = &'static [(&'static str, &'static [u8])];
+pub(crate) type ImageFiles = &'static [(&'static str, &'static [u8])];
 // A process and every fork using its grant share one boot allocation.
 pub(crate) struct BootFilesystem {
     pub name: &'static str,
@@ -485,13 +485,13 @@ pub(crate) struct BootFilesystem {
     files: super::monitor_lock::MonitorLock<MountedImage>,
 }
 impl BootFilesystem {
-    pub const fn new(name: &'static str, index: &'static [(&'static str, u64)], bytes: usize, files: ImageFiles) -> Self {
+    pub(crate) const fn new(name: &'static str, index: &'static [(&'static str, u64)], bytes: usize, files: ImageFiles) -> Self {
         Self { name, index, bytes, files: super::monitor_lock::MonitorLock::new(MountedImage::flat(files)) }
     }
-    pub fn install(&self, files: ImageFiles) {
+    pub(crate) fn install(&self, files: ImageFiles) {
         self.files.wait(|target| *target = MountedImage::flat(files));
     }
-    pub fn install_directory(&self, directory: toy_abi::image_directory::ImageDirectoryView<'static>,
+    pub(crate) fn install_directory(&self, directory: toy_abi::image_directory::ImageDirectoryView<'static>,
         payload: &'static [u8], paths: &'static mut [u8], storage: &'static mut [(&'static str, &'static [u8])]) -> Option<()> {
         let files = file_payload::bind_directory(&directory, payload, paths, storage)?;
         self.files.wait(|target| *target = MountedImage { files, directory: Some(directory) });
@@ -548,7 +548,7 @@ impl StorageGrant {
 }
 
 #[repr(C, align(4096))]
-pub struct GuestRam(
+pub(crate) struct GuestRam(
     [AtomicU8; STACK_TOP],
     [AtomicU8; LINUX_END / PAGE],
     AtomicUsize,
@@ -564,14 +564,14 @@ pub struct GuestRam(
     #[cfg(test)] Option<&'static LinuxPages>, // independent backing for parallel test fixtures
 );
 const LINUX_SP: usize = launch_packet_limits::INITIAL_SP;
-pub const BOOT_INFO: usize = GUEST_KERNEL_STACK_TOP - PAGE;
+pub(crate) const BOOT_INFO: usize = GUEST_KERNEL_STACK_TOP - PAGE;
 #[cfg(test)]
 pub fn socket_endpoint(endpoint_index: usize) -> Option<super::guest_memory_layout::RpcEndpoint<'static>> {
     APPLICATION_ENDPOINTS.socket_endpoint(endpoint_index)
 }
 impl GuestRam {
     #[expect(clippy::large_stack_frames, reason = "const initializer for static guest RAM, never called on a monitor stack")]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self::with_filesystem(&APPLICATION_FILESYSTEM, &APPLICATION_ENDPOINTS)
     }
     #[expect(clippy::large_stack_frames, reason = "const initializer for static guest RAM, never called on a monitor stack")]
@@ -581,7 +581,7 @@ impl GuestRam {
         ram
     }
     #[expect(clippy::large_stack_frames, reason = "const initializer for static guest RAM, never called on a monitor stack")]
-    pub const fn with_rpc_endpoints(files: ImageFiles, rpc_endpoints: &'static RpcEndpointTable) -> Self {
+    pub(crate) const fn with_rpc_endpoints(files: ImageFiles, rpc_endpoints: &'static RpcEndpointTable) -> Self {
         Self(
             [const { AtomicU8::new(0) }; STACK_TOP],
             [const { AtomicU8::new(0) }; LINUX_END / PAGE],
@@ -629,18 +629,18 @@ impl GuestRam {
         if domain_kind != DomainKind::Service || addr != HIGH_BASE || file_size != 0 || flags != 6 { return None; }
         self.10.wait(|storage| storage.filter(|grant| grant.data.len() == mem))
     }
-    pub fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.9 }
-    pub fn mount_runtime_files(&self, directory: &[u8], payload: &[u8], ipv4: [u8; 4], writable_pages: u64) -> Option<()> {
+    pub(crate) fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.9 }
+    pub(crate) fn mount_runtime_files(&self, directory: &[u8], payload: &[u8], ipv4: [u8; 4], writable_pages: u64) -> Option<()> {
         self.rpc_endpoints().runtime_files.wait(|files| files.install(directory, payload, ipv4, writable_pages))
     }
 
-    pub fn has_image_files(&self) -> bool {
+    pub(crate) fn has_image_files(&self) -> bool {
         self.rpc_endpoints().runtime_files.wait(|files| files.is_mounted()) || !self.image_files().is_empty()
     }
 
     // A borrow must end before reclamation. Never fall through to a boot file
     // when a mounted image lacks the requested index.
-    pub fn with_image_file<R>(&self, index: usize, use_file: impl FnOnce(&str, &[u8]) -> R) -> Option<R> {
+    pub(crate) fn with_image_file<R>(&self, index: usize, use_file: impl FnOnce(&str, &[u8]) -> R) -> Option<R> {
         let boot = self.image_files();
         self.rpc_endpoints().runtime_files.wait(|files| {
             let (path, data) = if files.is_mounted() {
@@ -652,8 +652,8 @@ impl GuestRam {
         })
     }
 
-    pub fn image_files(&self) -> ImageFiles { self.mounted_image().files }
-    pub fn image_executable(&self, path: &[u8]) -> Option<&'static [u8]> {
+    pub(crate) fn image_files(&self) -> ImageFiles { self.mounted_image().files }
+    pub(crate) fn image_executable(&self, path: &[u8]) -> Option<&'static [u8]> {
         self.mounted_image().executable(path)
     }
     fn mounted_image(&self) -> MountedImage {
@@ -662,16 +662,16 @@ impl GuestRam {
             FileSource::Embedded(files) => MountedImage::flat(files),
         }
     }
-    pub fn same_container_resources(&self, other: &Self) -> bool {
+    pub(crate) fn same_container_resources(&self, other: &Self) -> bool {
         core::ptr::eq(self.rpc_endpoints(), other.rpc_endpoints()) && core::ptr::eq(self.image_files(), other.image_files())
     }
-    pub fn high(&self) -> Option<&'static LinuxPages> {
+    pub(crate) fn high(&self) -> Option<&'static LinuxPages> {
         #[cfg(test)]
         if self.12.is_some() { return self.12; }
         PAGE_POOL_STORAGE.get(self.3.load(core::sync::atomic::Ordering::Acquire))
     }
     // The manager consumes the bank's unique grant on successful assignment.
-    pub fn assign_page_pool(&self, page_pool_index: usize) -> Option<()> {
+    pub(crate) fn assign_page_pool(&self, page_pool_index: usize) -> Option<()> {
         use core::sync::atomic::Ordering::{Acquire, Release};
         if self.high().is_some() { return None; }
         let claim = BANK_CLAIMED.get(page_pool_index)?;
@@ -697,7 +697,7 @@ impl GuestRam {
         ram.12 = Some(high);
         ram
     }
-    pub fn reserve_code_range(&self, len: usize) -> Result<usize, i32> {
+    pub(crate) fn reserve_code_range(&self, len: usize) -> Result<usize, i32> {
         let high = self.high().filter(|_| HAS_JIT_RESERVATION).ok_or(12)?;
         let size = len.checked_next_multiple_of(PAGE).ok_or(12)?;
         if !(jit_reservation::BACKED..=jit_reservation::MAX_RESERVATION).contains(&size) {
@@ -708,7 +708,7 @@ impl GuestRam {
             .map_err(|_| 12)?;
         Ok(jit_reservation::BASE)
     }
-    pub fn release_code_range(&self, address: usize, len: usize) -> Result<(), i32> {
+    pub(crate) fn release_code_range(&self, address: usize, len: usize) -> Result<(), i32> {
         let high = self.high().filter(|_| HAS_JIT_RESERVATION).ok_or(22)?;
         let offset = address.checked_sub(jit_reservation::BASE).ok_or(22)?;
         let end = offset
@@ -728,7 +728,7 @@ impl GuestRam {
         self.read(JIT_PT + index * 8, &mut bytes);
         u64::from_le_bytes(bytes)
     }
-    pub fn prepare_code(&self, address: usize, len: usize, protection: u64) -> Result<(), i32> {
+    pub(crate) fn prepare_code(&self, address: usize, len: usize, protection: u64) -> Result<(), i32> {
         let high = self.high().filter(|_| HAS_JIT_RESERVATION).ok_or(22)?;
         let pages = jit_reservation::backed_pages(address, len).ok_or(12)?;
         if pages.end * PAGE > high.2.load(Relaxed) {
@@ -779,7 +779,7 @@ impl GuestRam {
         self.word(JIT_PT + i * 8, pte);
         self.mapping_changed();
     }
-    pub fn code_fault(&self, physical: usize, access: u64) -> bool {
+    pub(crate) fn code_fault(&self, physical: usize, access: u64) -> bool {
         if !HAS_JIT_RESERVATION || self.high().is_none() {
             return false;
         }
@@ -952,7 +952,7 @@ impl GuestRam {
         }
         (self.read(addr, &mut page) && destination_ram.write(addr, &page)).then_some(())
     }
-    pub fn set_heap_budget(&self, budget: HeapBudget) {
+    pub(crate) fn set_heap_budget(&self, budget: HeapBudget) {
         self.7.store(budget.0, Relaxed);
     }
     fn user_memory_end(&self) -> usize {
@@ -977,7 +977,7 @@ impl GuestRam {
     // The heap belongs to this process. EPT grants RW/NX only to its bounded
     // backing. Guest PTEs control presence. VPID and global pages are disabled,
     // so the next VM entry starts with fresh guest linear translations.
-    pub fn program_break(&self, requested: usize) -> usize {
+    pub(crate) fn program_break(&self, requested: usize) -> usize {
         let old = self.5.load(Relaxed);
         let floor = self.4.load(Relaxed);
         if floor == 0 || requested < floor || requested > self.heap_end() {
@@ -1009,7 +1009,7 @@ impl GuestRam {
         self.high().map(|high| &high.3).filter(|v| v.active.load(Relaxed))
     }
 
-    pub fn ept_generation(&self) -> EptGeneration {
+    pub(crate) fn ept_generation(&self) -> EptGeneration {
         EptGeneration::new(self.6.load(core::sync::atomic::Ordering::Acquire))
     }
     fn mapping_changed(&self) {
@@ -1018,7 +1018,7 @@ impl GuestRam {
         self.6.store(self.6.load(Relaxed).saturating_add(1), core::sync::atomic::Ordering::Release);
     }
 
-    pub fn has_file_views(&self) -> bool { self.file_views().is_some() }
+    pub(crate) fn has_file_views(&self) -> bool { self.file_views().is_some() }
 
     fn revoke_file_exec(&self, page: usize) {
         if let (Some(views), Some(physical)) = (self.file_views(), HostFrame::ram(self, GuestPhysAddr(page))) {
@@ -1037,7 +1037,7 @@ impl GuestRam {
         self.word(guest_pte_address(GuestVirtAddr(page)), pte.encode(GuestPhysAddr(page)));
         self.1[page / PAGE].store(ANONYMOUS | prot, Relaxed);
     }
-    pub fn allocation_stats(&self) -> [usize; 4] {
+    pub(crate) fn allocation_stats(&self) -> [usize; 4] {
         let floor = self.5.load(Relaxed).next_multiple_of(PAGE);
         let mut free = 0;
         let mut run = 0;
@@ -1065,12 +1065,12 @@ impl GuestRam {
     pub(super) fn release_shared(&self) {
         if let Some(mappings) = self.shared() { mappings.clear(self); }
     }
-    pub fn map_shared(&self, len: usize, prot: u64) -> Result<usize, i32> {
+    pub(crate) fn map_shared(&self, len: usize, prot: u64) -> Result<usize, i32> {
         self.shared().ok_or(22)?.allocate(self, len, prot)
     }
     // A private foreign-function callback is initialized as data. Its first
     // instruction fetch seals that page through the same EPT views as ELF code.
-    pub fn stage_callback(&self) -> Result<usize, i32> {
+    pub(crate) fn stage_callback(&self) -> Result<usize, i32> {
         if !self.low_elf() || !self.has_file_views() { return Err(22); }
         let page = self.map_anonymous(PAGE, 3)?;
         self.1[page / PAGE].fetch_or(CALLBACK_STAGING, Relaxed);
@@ -1086,11 +1086,11 @@ impl GuestRam {
         self.mapping_changed();
         true
     }
-    pub fn reserve_address_space(&self, hint: usize, len: usize) -> Result<usize, i32> {
+    pub(crate) fn reserve_address_space(&self, hint: usize, len: usize) -> Result<usize, i32> {
         self.11.wait(|s| s.ranges.reserve(hint, len))
     }
 
-    pub fn map_anonymous(&self, len: usize, prot: u8) -> Result<usize, i32> {
+    pub(crate) fn map_anonymous(&self, len: usize, prot: u8) -> Result<usize, i32> {
         if !matches!(prot, 0 | 1 | 3) { return Err(22); }
         let (first, end) = self.allocate_heap(len)?;
         self.set_heap_views(first, end, false).ok_or(12)?;
@@ -1113,7 +1113,7 @@ impl GuestRam {
         self.clear_private_heap(first, first + size).ok_or(12)?;
         Ok((first, first + size))
     }
-    pub fn map_file(&self, data: &[u8], offset: usize, addr: usize, len: usize, prot: u8, fixed: bool) -> Result<usize, i32> {
+    pub(crate) fn map_file(&self, data: &[u8], offset: usize, addr: usize, len: usize, prot: u8, fixed: bool) -> Result<usize, i32> {
         if !self.has_file_views() || !matches!(prot, 1 | 3 | 5) || offset % PAGE != 0 || offset >= data.len() { return Err(22); }
         let dest = if fixed {
             // File mappings require a contiguous low view for anon_protection.
@@ -1134,7 +1134,7 @@ impl GuestRam {
     }
     // Linux MADV_DONTNEED on private anonymous pages discards their contents.
     // Validate the whole range before zeroing even when it is currently PROT_NONE.
-    pub fn discard(&self, addr: usize, len: usize) -> Result<(), i32> {
+    pub(crate) fn discard(&self, addr: usize, len: usize) -> Result<(), i32> {
         if !addr.is_multiple_of(PAGE) {
             return Err(22);
         }
@@ -1181,13 +1181,13 @@ impl GuestRam {
         self.clear_private_heap(addr, end).ok_or(12)?;
         Ok(())
     }
-    pub fn change_anonymous(&self, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
+    pub(crate) fn change_anonymous(&self, addr: usize, len: usize, prot: Option<u8>) -> Result<(), i32> {
         if self.shared_range().contains(&addr) { return self.shared().ok_or(12)?.change(self, addr, len, prot); }
         if addr >= sparse_pages::START { return self.11.wait(|s| s.change(self, addr, len, prot)); }
         self.update_anonymous(addr, len, prot, false)
     }
     // MAP_FIXED can replace only data pages already reserved by this process.
-    pub fn replace_anonymous(&self, addr: usize, len: usize, prot: u8) -> Result<usize, i32> {
+    pub(crate) fn replace_anonymous(&self, addr: usize, len: usize, prot: u8) -> Result<usize, i32> {
         if !matches!(prot, 0 | 1 | 3) {
             return Err(22);
         }
@@ -1253,7 +1253,7 @@ impl GuestRam {
     }
     // Remember the original write grant on private data only. Validate before
     // changing any PTE. The read-only paging structures are monitor-owned.
-    pub fn read_only(&self, addr: usize, len: usize) -> Result<(), i32> {
+    pub(crate) fn read_only(&self, addr: usize, len: usize) -> Result<(), i32> {
         if addr >= sparse_pages::START { return self.change_anonymous(addr, len, Some(1)); }
         if addr % PAGE != 0 {
             return Err(22);
@@ -1281,7 +1281,7 @@ impl GuestRam {
         }
         Ok(())
     }
-    pub fn physical(&self, guest: usize) -> Option<u64> {
+    pub(crate) fn physical(&self, guest: usize) -> Option<u64> {
         self.with_backing(guest, 1, |bytes| bytes.as_ptr() as u64)
     }
     fn copy_chunks(&self, addr: usize, len: usize, write: bool, mut copy: impl FnMut(usize, &[AtomicU8])) -> bool {
@@ -1311,12 +1311,12 @@ impl GuestRam {
             true
         })
     }
-    pub fn write(&self, addr: usize, bytes: &[u8]) -> bool {
+    pub(crate) fn write(&self, addr: usize, bytes: &[u8]) -> bool {
         self.copy_chunks(addr, bytes.len(), true, |offset, range| {
             for (cell, b) in range.iter().zip(&bytes[offset..]) { cell.store(*b, Relaxed); }
         })
     }
-    pub fn start(&self, domain_kind: DomainKind) -> (u64, u64) {
+    pub(crate) fn start(&self, domain_kind: DomainKind) -> (u64, u64) {
         if domain_kind.uses_guest_kernel() {
             (self.2.load(Relaxed) as u64, LINUX_SP as u64)
         } else if domain_kind == DomainKind::Service && LARGE_SERVICE_STACK {
@@ -1327,7 +1327,7 @@ impl GuestRam {
     }
     // Called under the VM's mapping lock. The interrupt stack has a guard
     // page below it and private thread state above RSP0.
-    pub fn copy_guest_kernel_output(&self, thread_index: usize, dst: usize, source: usize, len: usize) -> bool {
+    pub(crate) fn copy_guest_kernel_output(&self, thread_index: usize, dst: usize, source: usize, len: usize) -> bool {
         let mut scratch = [0; guest_kernel_local_syscalls::UTS_BYTES];
         let Some(bytes) = scratch.get_mut(..len) else { return false };
         thread_index < super::guest_memory_layout::MAX_THREAD_CONTEXTS && source >= self.trap_stack_top(thread_index) - PAGE
@@ -1342,7 +1342,7 @@ impl GuestRam {
     pub(super) fn copy_out(&self, dst: usize, data: &[u8]) -> bool {
         data.is_empty() || (self.user_range(dst, data.len(), true) && self.write(dst, data))
     }
-    pub fn user_range(&self, addr: usize, size: usize, write: bool) -> bool {
+    pub(crate) fn user_range(&self, addr: usize, size: usize, write: bool) -> bool {
         self.permitted(addr, size, if write { WRITE } else { READ })
     }
     fn permitted(&self, addr: usize, len: usize, perm: u64) -> bool {
@@ -1360,20 +1360,20 @@ impl GuestRam {
             && !(self.high().is_some() && EXTRA_STACK_BYTES != 0 && addr < self.extra_stacks().end && end >= self.extra_stacks().start)
             && (addr / PAGE..=end / PAGE).all(|p| self.1[p].load(Relaxed) & perm as u8 != 0)
     }
-    pub fn executable_address(&self, addr: u64) -> bool { self.permitted(addr as usize, 1, EXEC) }
-    pub fn is_syscall(&self, rip: usize) -> bool {
+    pub(crate) fn executable_address(&self, addr: u64) -> bool { self.permitted(addr as usize, 1, EXEC) }
+    pub(crate) fn is_syscall(&self, rip: usize) -> bool {
         if (VDSO..VDSO + PAGE - 1).contains(&rip) {
             return VDSO_CODE.0[rip - VDSO..][..2] == [0x0f, 0x05];
         }
         self.code_pair(rip, [0x0f, 0x05])
     }
-    pub fn code_pair(&self, rip: usize, bytes: [u8; 2]) -> bool {
+    pub(crate) fn code_pair(&self, rip: usize, bytes: [u8; 2]) -> bool {
         self.permitted(rip, 2, EXEC)
             && self.with_backing(rip, 2, |v| {
                 v[0].load(Relaxed) == bytes[0] && v[1].load(Relaxed) == bytes[1]
             }).unwrap_or(false)
     }
-    pub fn read(&self, addr: usize, dst: &mut [u8]) -> bool {
+    pub(crate) fn read(&self, addr: usize, dst: &mut [u8]) -> bool {
         self.copy_chunks(addr, dst.len(), false, |offset, range| {
             for (b, cell) in dst[offset..].iter_mut().zip(range) { *b = cell.load(Relaxed); }
         })
@@ -1387,7 +1387,7 @@ impl GuestRam {
 enum MemoryReset { Exec, Reclaim }
 
 #[repr(C)]
-pub struct ExtendedPageTable {
+pub(crate) struct ExtendedPageTable {
     root: EptDirectory,
     pointers: EptDirectory,
     directories: [EptDirectory; EPT_DIRECTORIES],
@@ -1407,7 +1407,7 @@ const WRITE: u64 = 2;
 const EXEC: u64 = 4;
 const WB: u64 = 6 << 3;
 impl ExtendedPageTable {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             root: EptDirectory::empty(),
             pointers: EptDirectory::empty(),
@@ -1420,12 +1420,12 @@ impl ExtendedPageTable {
             shared_bank: None,
         }
     }
-    pub fn pointer(&self) -> u64 {
+    pub(crate) fn pointer(&self) -> u64 {
         self.root.addr() | (3 << 3) | 6
     }
     // The caller holds this VM's translation rendezvous. The reserved frame
     // remains owned by this RAM even while unmapped, and has no DMA grant.
-    pub fn set_grant(&self, ram: &GuestRam, index: usize, writable: Option<bool>) -> Option<()> {
+    pub(crate) fn set_grant(&self, ram: &GuestRam, index: usize, writable: Option<bool>) -> Option<()> {
         use super::resource_manager_calls::{GRANT_PAGE_COUNT, PAGE_WINDOW};
         if index >= GRANT_PAGE_COUNT { return None; }
         let address = PAGE_WINDOW + index * PAGE;

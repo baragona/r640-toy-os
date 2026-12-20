@@ -4,14 +4,14 @@
 use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 const BITS: usize = usize::BITS as usize;
-pub const fn words(count: usize) -> usize { count.div_ceil(BITS) }
+pub(crate) const fn words(count: usize) -> usize { count.div_ceil(BITS) }
 
-pub struct TimedEndpoints<const WORDS: usize>([AtomicUsize; WORDS]);
+pub(crate) struct TimedEndpoints<const WORDS: usize>([AtomicUsize; WORDS]);
 
 impl<const WORDS: usize> TimedEndpoints<WORDS> {
-    pub const fn new() -> Self { Self([const { AtomicUsize::new(0) }; WORDS]) }
+    pub(crate) const fn new() -> Self { Self([const { AtomicUsize::new(0) }; WORDS]) }
 
-    pub fn set(&self, endpoint_index: usize, enabled: bool) {
+    pub(crate) fn set(&self, endpoint_index: usize, enabled: bool) {
         let Some(word) = self.0.get(endpoint_index / BITS) else { return };
         let bit = 1usize << (endpoint_index % BITS);
         if enabled {
@@ -21,7 +21,7 @@ impl<const WORDS: usize> TimedEndpoints<WORDS> {
         }
     }
 
-    pub fn visit(&self, mut tick: impl FnMut(usize)) {
+    pub(crate) fn visit(&self, mut tick: impl FnMut(usize)) {
         for (index, word) in self.0.iter().enumerate() {
             let mut pending = word.load(Acquire);
             while pending != 0 {

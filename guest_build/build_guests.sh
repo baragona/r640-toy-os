@@ -270,12 +270,12 @@ if [ "${WORKLOAD_NETWORK:-}" = private ] && [ -n "$LINUX_EXECUTABLE" ]; then
     cp "$PEER_IMAGE_FILES" "$out/shared-pool.rs"
 else
     cat > "$out/shared-pool.rs" <<'EMPTY_IMAGE'
-pub const PAYLOAD_BYTES: usize = 0;
-pub const PACKAGE_META: &[(&str, u64)] = &[];
-pub const FILES: &[(&str, &[u8])] = &[];
-pub const EXECUTABLES: &[&str] = &[];
-pub const EXECUTABLE_PATH: &[u8] = &[];
-pub const LAUNCH_PACKET: &[u8] = &[];
+pub(crate) const PAYLOAD_BYTES: usize = 0;
+pub(crate) const PACKAGE_META: &[(&str, u64)] = &[];
+pub(crate) const FILES: &[(&str, &[u8])] = &[];
+pub(crate) const EXECUTABLES: &[&str] = &[];
+pub(crate) const EXECUTABLE_PATH: &[u8] = &[];
+pub(crate) const LAUNCH_PACKET: &[u8] = &[];
 EMPTY_IMAGE
 fi
 ln -f "$out/$auxiliary.elf" "$out/auxiliary.elf"

@@ -28,7 +28,7 @@ fn reply_handle(EndpointIndex(endpoint_index): EndpointIndex) -> Option<usize> {
 /// A VM-local vCPU number paired with the VM that granted it.
 /// Only a schedule right can authorize a target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VcpuRef {
+pub(crate) struct VcpuRef {
     vm: VmId,
     index: usize,
 }
@@ -38,11 +38,11 @@ impl VcpuRef {
         (index < count).then_some(Self { vm, index })
     }
 
-    pub fn vm(self) -> VmId { self.vm }
-    pub fn local_index(self) -> usize { self.index }
-    pub fn is_leader(self) -> bool { self.index == 0 }
+    pub(crate) fn vm(self) -> VmId { self.vm }
+    pub(crate) fn local_index(self) -> usize { self.index }
+    pub(crate) fn is_leader(self) -> bool { self.index == 0 }
 
-    pub fn resolve(self, bases: &[usize]) -> Option<VcpuId> {
+    pub(crate) fn resolve(self, bases: &[usize]) -> Option<VcpuId> {
         bases.get(self.vm.0)?.checked_add(self.index).map(VcpuId)
     }
 }
@@ -57,7 +57,7 @@ fn vcpu_ref_resolves_relative_to_its_vm() {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum RuntimeRequest {
+pub(crate) enum RuntimeRequest {
     Wait,
     Count(VmId),
     ExitStatus(VmId),
@@ -71,7 +71,7 @@ pub enum RuntimeRequest {
 }
 
 impl RuntimeRequest {
-    pub fn decode<const S: usize>(space: &RightTable<S>, op: u32, value: u32) -> Option<Self> {
+    pub(crate) fn decode<const S: usize>(space: &RightTable<S>, op: u32, value: u32) -> Option<Self> {
         if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
             let GrantRight::Namespace(vm) = space.get(u64::from(op & 255))? else { return None };
             let GrantRight::Page { vm: owner, index } = space.get(u64::from(value))? else { return None };
@@ -104,7 +104,7 @@ impl RuntimeRequest {
 
 // A slot starts vacant. Retirement is terminal until its VMCS is explicitly
 // provisioned again. Each transition is atomic with a simultaneous retirement.
-pub struct VcpuAdmission(core::sync::atomic::AtomicU8);
+pub(crate) struct VcpuAdmission(core::sync::atomic::AtomicU8);
 impl VcpuAdmission {
     // A live slot may independently be enabled by its manager and have a
     // context ready to execute. Vacant and retiring slots carry neither bit.
@@ -114,23 +114,23 @@ impl VcpuAdmission {
     const READY: u8 = 4;
     const RETIRING: u8 = 8;
 
-    pub const fn new() -> Self { Self(core::sync::atomic::AtomicU8::new(Self::VACANT)) }
+    pub(crate) const fn new() -> Self { Self(core::sync::atomic::AtomicU8::new(Self::VACANT)) }
 
-    pub fn provision(&self, enabled: bool, ready: bool) -> Option<()> {
+    pub(crate) fn provision(&self, enabled: bool, ready: bool) -> Option<()> {
         use core::sync::atomic::Ordering::*;
         let initial = Self::LIVE | u8::from(enabled) * Self::ENABLED | u8::from(ready) * Self::READY;
         self.0.compare_exchange(Self::VACANT, initial, AcqRel, Acquire).ok().map(|_| ())
     }
-    pub fn request_retirement(&self) -> Option<()> {
+    pub(crate) fn request_retirement(&self) -> Option<()> {
         use core::sync::atomic::Ordering::*;
         self.0.fetch_update(AcqRel, Acquire, |state| {
             (state != Self::VACANT).then_some(Self::RETIRING)
         }).ok().map(|_| ())
     }
-    pub fn retiring(&self) -> bool {
+    pub(crate) fn retiring(&self) -> bool {
         self.0.load(core::sync::atomic::Ordering::Acquire) == Self::RETIRING
     }
-    pub fn retire(&self) { self.0.store(Self::VACANT, core::sync::atomic::Ordering::Release); }
+    pub(crate) fn retire(&self) { self.0.store(Self::VACANT, core::sync::atomic::Ordering::Release); }
 
     fn update_live(&self, flag: u8, set: bool) -> Option<()> {
         use core::sync::atomic::Ordering::*;
@@ -138,16 +138,16 @@ impl VcpuAdmission {
             (state & Self::LIVE != 0).then_some(if set { state | flag } else { state & !flag })
         }).ok().map(|_| ())
     }
-    pub fn set_context_ready(&self, ready: bool) { let _ = self.update_live(Self::READY, ready); }
-    pub fn runnable(&self) -> bool {
+    pub(crate) fn set_context_ready(&self, ready: bool) { let _ = self.update_live(Self::READY, ready); }
+    pub(crate) fn runnable(&self) -> bool {
         self.0.load(core::sync::atomic::Ordering::Acquire) == (Self::LIVE | Self::ENABLED | Self::READY)
     }
-    pub fn activate(&self, enabled: bool) -> Option<()> { self.update_live(Self::ENABLED, enabled) }
+    pub(crate) fn activate(&self, enabled: bool) -> Option<()> { self.update_live(Self::ENABLED, enabled) }
 }
 
 // Both object identities come from manager rights. The operand names
 // an endpoint handle and a VM-local vCPU slot, never a global vCPU number.
-pub fn bind_reply<const S: usize>(
+pub(crate) fn bind_reply<const S: usize>(
     authority: &mut RightTable<S>, schedule: u32, operand: u32, bases: &[usize], created: &[bool],
 ) -> Option<()> {
     let GrantRight::Schedule { vm, vcpus, .. } = authority.get(u64::from(schedule))? else { return None };
@@ -160,7 +160,7 @@ pub fn bind_reply<const S: usize>(
 
 // Only the manager grants rights into guest namespaces. Its single
 // command stream serializes the delegated-copy check with grants and revokes.
-pub fn unbind_reply<const S: usize>(
+pub(crate) fn unbind_reply<const S: usize>(
     authority: &mut RightTable<S>, endpoint_handle: u32, delegated: impl FnOnce(GrantRight) -> bool,
 ) -> Option<()> {
     let GrantRight::RpcEndpoint(endpoint_index) = authority.get(u64::from(endpoint_handle))? else { return None };
@@ -363,17 +363,17 @@ mod tests {
 
 /// One receipt per owner. Observing a terminal status frees the lease for
 /// another managed launch without invalidating repeated reads of this PID.
-pub enum ExecReceipt {
+pub(crate) enum ExecReceipt {
     Empty,
     Pending(u32),
     Observed(u32, u32),
 }
 
 impl ExecReceipt {
-    pub const fn new() -> Self { Self::Empty }
-    pub fn available(&self) -> bool { !matches!(self, Self::Pending(_)) }
-    pub fn started(&mut self, pid: u32) { *self = Self::Pending(pid); }
-    pub fn status(&mut self, pid: u32, status: u32) -> Option<u32> {
+    pub(crate) const fn new() -> Self { Self::Empty }
+    pub(crate) fn available(&self) -> bool { !matches!(self, Self::Pending(_)) }
+    pub(crate) fn started(&mut self, pid: u32) { *self = Self::Pending(pid); }
+    pub(crate) fn status(&mut self, pid: u32, status: u32) -> Option<u32> {
         match *self {
             Self::Pending(current) if current == pid => {
                 if status != EXEC_RUNNING { *self = Self::Observed(pid, status); }
@@ -465,19 +465,19 @@ fn reply_grants_keep_handle_bits_above_the_low_byte() {
 
 // One manager allocates and returns slots. A queue id stays stable even when
 // a different vCPU later receives the same physical VMCS page.
-pub struct VmcsAssignments<const N: usize>([usize; N]);
+pub(crate) struct VmcsAssignments<const N: usize>([usize; N]);
 
 impl<const N: usize> VmcsAssignments<N> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self([N; N])
     }
 
-    pub fn lookup(&self, id: usize) -> Option<usize> {
+    pub(crate) fn lookup(&self, id: usize) -> Option<usize> {
         let vmcs_index = *self.0.get(id)?;
         (vmcs_index < N).then_some(vmcs_index)
     }
 
-    pub fn allocate(&mut self, id: usize) -> Option<usize> {
+    pub(crate) fn allocate(&mut self, id: usize) -> Option<usize> {
         if self.lookup(id).is_some() { return None; }
         let mut used = [false; N];
         for i in 0..N {
@@ -488,7 +488,7 @@ impl<const N: usize> VmcsAssignments<N> {
         Some(vmcs_index)
     }
 
-    pub fn release(&mut self, id: usize) -> Option<()> {
+    pub(crate) fn release(&mut self, id: usize) -> Option<()> {
         self.lookup(id)?;
         *self.0.get_mut(id)? = N;
         Some(())

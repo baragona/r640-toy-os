@@ -41,11 +41,11 @@ fn initialize_leaf_tables(ram: &GuestRam, guest_kernel: bool) -> Option<()> {
 }
 
 impl ExtendedPageTable {
-    pub fn init(&mut self, ram: &GuestRam, domain_kind: DomainKind, elf: &[u8]) -> Option<usize> {
+    pub(crate) fn init(&mut self, ram: &GuestRam, domain_kind: DomainKind, elf: &[u8]) -> Option<usize> {
         self.init_with_loader(ram, domain_kind, elf, |path| ram.image_executable(path))
     }
 
-    pub fn init_with_loader<'a>(
+    pub(crate) fn init_with_loader<'a>(
         &mut self, ram: &GuestRam, domain_kind: DomainKind, elf: &[u8],
         resolve: impl Fn(&[u8]) -> Option<&'a [u8]>,
     ) -> Option<usize> {

@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForkState {
+pub(crate) enum ForkState {
     Idle,
     Vforking(usize),
     ExecutingChild,
@@ -13,16 +13,16 @@ pub enum ForkState {
 // One lease per reserved exec image. A fault can leave the image busy even
 // after the descriptor lease is returned for a vfork that won't exec.
 #[must_use]
-pub struct ForkLease(AtomicUsize);
+pub(crate) struct ForkLease(AtomicUsize);
 const STARTED: usize = 1 << (usize::BITS - 1);
 const FIRST_PARENT: usize = 3;
 
 impl ForkLease {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(AtomicUsize::new(0))
     }
 
-    pub fn state(&self) -> ForkState {
+    pub(crate) fn state(&self) -> ForkState {
         match self.0.load(Ordering::Acquire) & !STARTED {
             0 => ForkState::Idle,
             1 => ForkState::ExecutingChild,
@@ -31,7 +31,7 @@ impl ForkLease {
         }
     }
 
-    pub fn claim(&self, owner: ForkState) -> bool {
+    pub(crate) fn claim(&self, owner: ForkState) -> bool {
         let code = match owner {
             ForkState::Idle => return false,
             ForkState::ExecutingChild => 1,
@@ -48,17 +48,17 @@ impl ForkLease {
             .is_ok()
     }
 
-    pub fn started(&self) -> bool {
+    pub(crate) fn started(&self) -> bool {
         self.0.load(Ordering::Acquire) & STARTED != 0
     }
-    pub fn start(&self) {
+    pub(crate) fn start(&self) {
         self.0.fetch_or(STARTED, Ordering::Release);
     }
-    pub fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.0.fetch_and(STARTED, Ordering::Release);
     }
 
-    pub fn finish(&self, clean: bool) {
+    pub(crate) fn finish(&self, clean: bool) {
         if clean {
             self.0.store(0, Ordering::Release);
         } else if matches!(self.state(), ForkState::ExecutingChild | ForkState::ExecutingManagedProcess) {
@@ -117,10 +117,10 @@ enum ForkGroupState {
     ExecRunning,
 }
 
-pub struct ForkGroupLifecycle(core::sync::atomic::AtomicU8);
+pub(crate) struct ForkGroupLifecycle(core::sync::atomic::AtomicU8);
 
 impl ForkGroupLifecycle {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(core::sync::atomic::AtomicU8::new(ForkGroupState::ApplicationCached as u8))
     }
 
@@ -136,30 +136,30 @@ impl ForkGroupLifecycle {
         }
     }
 
-    pub fn uses_exec_image(&self) -> bool {
+    pub(crate) fn uses_exec_image(&self) -> bool {
         use ForkGroupState::*;
         matches!(self.state(), ExecCached | ExecStarting | ExecRunning)
     }
 
-    pub fn has_exec_parent(&self) -> bool {
+    pub(crate) fn has_exec_parent(&self) -> bool {
         use ForkGroupState::*;
         matches!(self.state(), ExecStarting | ExecRunning)
     }
 
     // Image replacement and publication run under the thread group lock.
-    pub fn select_image(&self, exec: bool) {
+    pub(crate) fn select_image(&self, exec: bool) {
         use ForkGroupState::*;
         let state = if exec { ExecCached } else { ApplicationCached };
         self.0.store(state as u8, Ordering::Release);
     }
 
-    pub fn publish(&self) {
+    pub(crate) fn publish(&self) {
         use ForkGroupState::*;
         let state = if self.uses_exec_image() { ExecStarting } else { ApplicationStarting };
         self.0.store(state as u8, Ordering::Release);
     }
 
-    pub fn take_first_entry(&self) -> bool {
+    pub(crate) fn take_first_entry(&self) -> bool {
         use ForkGroupState::*;
         let current = self.state();
         let running = match current {
@@ -170,7 +170,7 @@ impl ForkGroupLifecycle {
         self.0.compare_exchange(current as u8, running as u8, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
-    pub fn retire(&self) {
+    pub(crate) fn retire(&self) {
         use ForkGroupState::*;
         self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             match n {
@@ -206,7 +206,7 @@ fn fork_group_reloads_each_process_and_remembers_only_the_cached_image() {
 
 // One handoff per container owner. The lease covers vfork through exit.
 // Reclaim only after all of the owner's vCPUs have retired.
-pub struct ProcessHandoff {
+pub(crate) struct ProcessHandoff {
     pub lease: ForkLease,
     pub group: ForkGroupLifecycle,
     pub exec_pid: core::sync::atomic::AtomicU32,
@@ -216,7 +216,7 @@ pub struct ProcessHandoff {
 }
 
 impl ProcessHandoff {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             lease: ForkLease::new(),
             group: ForkGroupLifecycle::new(),
@@ -225,7 +225,7 @@ impl ProcessHandoff {
         }
     }
 
-    pub fn reclaim(&self) {
+    pub(crate) fn reclaim(&self) {
         self.group.select_image(false);
         self.exec_pid.store(0, Ordering::Relaxed);
         self.managed_status.store(u32::MAX, Ordering::Relaxed);
@@ -254,14 +254,14 @@ fn independent_handoffs_survive_other_owner_reclamation() {
 use super::guest_memory_layout::{DomainKind, LaunchGrants};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReservedGroup {
+pub(crate) enum ReservedGroup {
     Fork(usize),
     Exec(usize),
 }
 
 /// Dense storage for reserved process VMs only. A service or ordinary process
 /// consumes no thread group here, even when it sits between two reservations.
-pub struct ReservedGroups<const N: usize> {
+pub(crate) struct ReservedGroups<const N: usize> {
     pub forks: usize,
     pub execs: usize,
     pub index: [Option<ReservedGroup>; N],
@@ -270,7 +270,7 @@ pub struct ReservedGroups<const N: usize> {
 }
 
 impl<const N: usize> ReservedGroups<N> {
-    pub const fn from_components(domain_kinds: &[DomainKind; N]) -> Self {
+    pub(crate) const fn from_components(domain_kinds: &[DomainKind; N]) -> Self {
         let mut groups = Self {
             forks: 0,
             execs: 0,

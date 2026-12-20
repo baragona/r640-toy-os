@@ -123,14 +123,14 @@ static STARTUP_STDERR: [core::sync::atomic::AtomicU8; 4096] =
 // A blocked write retains its bytes until the pipe or stream becomes writable.
 // Each service owns one pool for its entire lifetime.
 const _: () = assert!(crate::event_loop_descriptors::PIPE_BYTES >= LIMIT);
-pub struct SocketBuffers {
+pub(crate) struct SocketBuffers {
     pending: [[core::sync::atomic::AtomicU8; LIMIT]; SOCKET_ENDPOINTS],
     pipes: crate::event_loop_descriptors::PipeBuffers,
 }
 const _: () = assert!(!guest_memory_layout::STACK_SOCKET_BUFFERS
     || size_of::<SocketBuffers>() <= guest_memory_layout::SOCKET_STACK_RESERVE);
 impl SocketBuffers {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { pending: [const { [const { core::sync::atomic::AtomicU8::new(0) }; LIMIT] }; SOCKET_ENDPOINTS], pipes: crate::event_loop_descriptors::PipeBuffers::new() }
     }
     fn save(&self, endpoint_index: usize, bytes: &[u8]) {
@@ -152,7 +152,7 @@ enum PendingMessage {
     Reply([u8; 8], usize),
 }
 
-pub struct SocketService<'a> {
+pub(crate) struct SocketService<'a> {
     stdin_position: usize,
     #[cfg(linux_diagnostic)]
     stdout_check: (usize, bool),
@@ -407,7 +407,7 @@ impl<'a> SocketService<'a> {
         assert_eq!(core::arch::x86_64::__cpuid_count(crate::shared_memory_mappings::guest_memory_layout::RETIRE_LEAF,
             crate::shared_memory_mappings::guest_memory_layout::WRITER_RETIRE_HANDLE).eax, 0);
     }
-    pub fn new(buffers: &'a SocketBuffers) -> Self {
+    pub(crate) fn new(buffers: &'a SocketBuffers) -> Self {
         Self {
             #[cfg(linux_diagnostic)]
             console: [[0; 256]; 2],
@@ -530,8 +530,8 @@ impl<'a> SocketService<'a> {
         request.copy_from_slice(&self.console[stream]);
         true
     }
-    pub fn set_interface_mac(&mut self, mac: [u8; 6]) { self.local_mac = Some(mac); }
-    pub fn receive(&mut self, frame: &[u8], mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn set_interface_mac(&mut self, mac: [u8; 6]) { self.local_mac = Some(mac); }
+    pub(crate) fn receive(&mut self, frame: &[u8], mac: &[u8; 6], out: &mut [u8]) -> Option<usize> {
         self.local_mac = Some(*mac);
         if self.streams[DIAL_STREAM_INDEX].client.is_some() {
             if let Some(n) = self.streams[DIAL_STREAM_INDEX].tcp.receive(frame, mac, out) {
@@ -883,7 +883,7 @@ impl<'a> SocketService<'a> {
         core::mem::take(&mut self.poll_progress)
     }
 
-    pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
         // Private streams need no TCP timer. Sample the endpoint clocks at
         // most once per poll, only for TCP dials, writes and retries.
         let mut timestamp = None;

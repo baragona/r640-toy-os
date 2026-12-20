@@ -206,7 +206,7 @@ def literal(text):
 
 def encode_args(name, items):
     values = ", ".join("&[" + ",".join(map(str, arg)) + "]" for arg in items)
-    return f"pub const {name}: &[&[u8]] = &[{values}];\n"
+    return f"pub(crate) const {name}: &[&[u8]] = &[{values}];\n"
 
 
 entry = os.environ.get("LINUX_EXEC_CHILD", "")
@@ -226,32 +226,32 @@ if (root / "oci").is_dir():
 embed = 'not(any(target_os = "none", target_os = "uefi"))' if payload_bytes else 'not(target_os = "none")'
 
 output.write_text(
-    f"pub const STDIN: &[u8] = {console_data(0)};\n" +
-    f"pub const EXPECTED_STDOUT: &[u8] = {console_data(1)};\n" +
+    f"pub(crate) const STDIN: &[u8] = {console_data(0)};\n" +
+    f"pub(crate) const EXPECTED_STDOUT: &[u8] = {console_data(1)};\n" +
     # Only the UEFI monitor and host tests consume file bytes. Bare-metal
     # guests need the index and launch data, even for multi-GiB images.
-    f"pub const PAYLOAD_BYTES: usize = {payload_bytes};\n" +
+    f"pub(crate) const PAYLOAD_BYTES: usize = {payload_bytes};\n" +
     f"#[cfg({embed})]\nmod payload {{\n" +
     "".join(
     f"static CONTENT_{i}: &[u8] = include_bytes!({literal(path)});\n" for path, i in blobs.items()) +
-    "pub const FILES: &[(&str, &[u8])] = &[\n" + "".join(
+    "pub(crate) const FILES: &[(&str, &[u8])] = &[\n" + "".join(
     f"    ({literal(name)}, CONTENT_{blobs[path]}),\n"
     for name, path in rows) + "];\n" +
-    f"}}\n#[cfg({embed})]\npub use self::payload::FILES;\n" +
-    ('#[cfg(target_os = "uefi")]\npub const FILES: &[(&str, &[u8])] = &[];\n' if payload_bytes else '') +
-    "pub const LAUNCH_PACKET: &[u8] = &[" + ",".join(map(str, launch_packet)) + "];\n" +
-    "pub const EXECUTABLES: &[&str] = &[" + ",".join(map(literal, programs)) + "];\n" +
-    "pub const EXECUTABLE_PATH: &[u8] = &[" + ",".join(map(str, executable_path)) + "];\n" +
-    "pub const WORKING_DIRECTORY: &[u8] = &[" + ",".join(map(str, cwd.encode())) + "];\n" +
-    "pub const IMAGE_LINKS: &[(&[u8], &[u8])] = &[\n" + "".join(image_links()) + "];\n" +
-    "pub const EMPTY_DIRECTORIES: &[(usize, &str)] = &[\n" + "".join(
+    f"}}\n#[cfg({embed})]\npub(crate) use self::payload::FILES;\n" +
+    ('#[cfg(target_os = "uefi")]\npub(crate) const FILES: &[(&str, &[u8])] = &[];\n' if payload_bytes else '') +
+    "pub(crate) const LAUNCH_PACKET: &[u8] = &[" + ",".join(map(str, launch_packet)) + "];\n" +
+    "pub(crate) const EXECUTABLES: &[&str] = &[" + ",".join(map(literal, programs)) + "];\n" +
+    "pub(crate) const EXECUTABLE_PATH: &[u8] = &[" + ",".join(map(str, executable_path)) + "];\n" +
+    "pub(crate) const WORKING_DIRECTORY: &[u8] = &[" + ",".join(map(str, cwd.encode())) + "];\n" +
+    "pub(crate) const IMAGE_LINKS: &[(&[u8], &[u8])] = &[\n" + "".join(image_links()) + "];\n" +
+    "pub(crate) const EMPTY_DIRECTORIES: &[(usize, &str)] = &[\n" + "".join(
         f"    ({bisect_left(names, name) + index}, {literal(name)}),\n" for index, name in enumerate(sorted(empty_dirs))) + "];\n" +
-    "pub const ENVIRONMENT: &[&[u8]] = &[" + ", ".join(
+    "pub(crate) const ENVIRONMENT: &[&[u8]] = &[" + ", ".join(
     "&[" + ",".join(map(str, item)) + "]" for item in environment) + "];\n" +
-    "pub const PACKAGE_META: &[(&str, u64)] = &[" + ", ".join(
+    "pub(crate) const PACKAGE_META: &[(&str, u64)] = &[" + ", ".join(
         f"({literal(name)}, {pathlib.Path(path).stat().st_size})" for name, path in rows) + "];\n" +
-    f"pub const EXEC_PROGRAM_PATH: &str = {literal(entry)};\n" +
-    f"pub const FORK_PROGRAMS: [(&str, u32); {len(fork_images)}] = [" +
+    f"pub(crate) const EXEC_PROGRAM_PATH: &str = {literal(entry)};\n" +
+    f"pub(crate) const FORK_PROGRAMS: [(&str, u32); {len(fork_images)}] = [" +
     ", ".join(f"({literal(path)}, {tag})" for path, tag in fork_images) + "];\n" +
     encode_args("STREAM_ARGS", producer) +
     encode_args("ARGS", args) + encode_args("WRITER_ARGS", writer_args) +

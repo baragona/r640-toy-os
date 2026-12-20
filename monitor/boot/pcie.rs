@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Pure PCIe capability checks: confirms the NIC sits directly below a root port and computes the ACS control bits to enforce.
 // The supported assignment is one controller directly below a PCIe root port.
-pub fn root_port(mut config: impl FnMut(u8) -> u32) -> bool {
+pub(crate) fn root_port(mut config: impl FnMut(u8) -> u32) -> bool {
     if config(8) >> 16 != 0x0604 || (config(12) >> 16) & 0x7f != 1 || config(4) & (1 << 20) == 0 {
         return false;
     }
@@ -19,7 +19,7 @@ pub fn root_port(mut config: impl FnMut(u8) -> u32) -> bool {
     }
     false
 }
-pub fn acs_offset(mut read: impl FnMut(usize) -> Option<u32>) -> Option<usize> {
+pub(crate) fn acs_offset(mut read: impl FnMut(usize) -> Option<u32>) -> Option<usize> {
     let mut offset = 0x100;
     for _ in 0..960 {
         if !(0x100..=0xffc).contains(&offset) || offset % 4 != 0 {
@@ -40,7 +40,7 @@ pub fn acs_offset(mut read: impl FnMut(usize) -> Option<u32>) -> Option<usize> {
 // upstream forwarding. Never allow direct translated P2P on this port.
 const REQUIRED: u16 = 0x1f;
 const DIRECT_TRANSLATED: u16 = 1 << 6;
-pub fn control(capability: u16, current: u16) -> Option<u16> {
+pub(crate) fn control(capability: u16, current: u16) -> Option<u16> {
     (capability & REQUIRED == REQUIRED).then_some((current | REQUIRED) & !DIRECT_TRANSLATED)
 }
 #[cfg(test)]

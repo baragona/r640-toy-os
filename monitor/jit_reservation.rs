@@ -4,13 +4,13 @@
 // One executable code-range reservation. Only its first two MiB have physical backing.
 // Remaining addresses stay non-present, including the alignment tail that
 // the runtime releases immediately after reserving the range.
-pub const BASE: usize = 256 << 20;
-pub const BACKED: usize = 2 << 20;
-pub const MAX_RESERVATION: usize = 513 << 20;
-pub const PAGE: usize = 4096;
+pub(crate) const BASE: usize = 256 << 20;
+pub(crate) const BACKED: usize = 2 << 20;
+pub(crate) const MAX_RESERVATION: usize = 513 << 20;
+pub(crate) const PAGE: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PageState {
+pub(crate) enum PageState {
     Uncommitted,
     Data,
     Staging,
@@ -20,7 +20,7 @@ pub enum PageState {
 impl PageState {
     // Permission requests from the runtime can prepare storage for code.
     // Publication requires a separate instruction-fetch transition.
-    pub fn prepare(protection: u64) -> Option<Self> {
+    pub(crate) fn prepare(protection: u64) -> Option<Self> {
         match protection {
             0 => Some(Self::Uncommitted),
             3 => Some(Self::Data),
@@ -29,16 +29,16 @@ impl PageState {
         }
     }
 
-    pub fn publish(self) -> Option<Self> {
+    pub(crate) fn publish(self) -> Option<Self> {
         (self == Self::Staging).then_some(Self::Executable)
     }
 
-    pub fn reopen(self) -> Option<Self> {
+    pub(crate) fn reopen(self) -> Option<Self> {
         (self == Self::Executable).then_some(Self::Staging)
     }
 }
 
-pub fn backed_pages(address: usize, len: usize) -> Option<core::ops::Range<usize>> {
+pub(crate) fn backed_pages(address: usize, len: usize) -> Option<core::ops::Range<usize>> {
     let offset = address.checked_sub(BASE)?;
     if offset % PAGE != 0 || len == 0 {
         return None;

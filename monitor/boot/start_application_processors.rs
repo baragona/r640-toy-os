@@ -33,7 +33,7 @@ unsafe extern "C" {
     // The assembly emits an immutable byte array and enforces its extent with .org.
     safe static ap_blob: [u8; TRAMPOLINE_BYTES];
 }
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     CPU_COUNT > 1
 }
 static LAUNCH_STACK: AtomicU64 = AtomicU64::new(0);
@@ -42,12 +42,12 @@ static LOW: AtomicU64 = AtomicU64::new(0);
 use toy_abi::topology::CPU_COUNT;
 static IDS: [AtomicU32; CPU_COUNT] = [const { AtomicU32::new(u32::MAX) }; CPU_COUNT];
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
-pub fn current_index() -> Option<usize> {
+pub(crate) fn current_index() -> Option<usize> {
     if !enabled() { return Some(0); }
     let apic = __cpuid_count(0xb, 0).edx;
     IDS.iter().position(|id| id.load(Relaxed) == apic)
 }
-pub fn choose(madt: &[u8]) -> Option<()> {
+pub(crate) fn choose(madt: &[u8]) -> Option<()> {
     let smt = __cpuid_count(0xb, 0);
     let package = __cpuid_count(0xb, 1);
     if smt.ebx == 0 || package.ebx == 0 || smt.eax >= 32 || package.eax >= 32 {
@@ -88,7 +88,7 @@ pub fn choose(madt: &[u8]) -> Option<()> {
     }
     Some(())
 }
-pub fn reserve(boot: &BootServices, ap_entry: extern "win64" fn(usize) -> !) -> Option<()> {
+pub(crate) fn reserve(boot: &BootServices, ap_entry: extern "win64" fn(usize) -> !) -> Option<()> {
     let mut addr = 0xfffff;
     // SAFETY: the live boot service receives a writable address and a bounded page count.
     if unsafe {
@@ -149,7 +149,7 @@ fn apic() -> Option<LocalApic> {
 }
 // Request a VM exit from the selected online CPUs. The VMX preemption
 // timer also guarantees an exit if an IPI arrives just before guest entry.
-pub fn kick(mask: usize) {
+pub(crate) fn kick(mask: usize) {
     for (cpu_index, id) in IDS.iter().enumerate() {
         if mask & (1 << cpu_index) != 0 {
             let _ = ipi(id.load(Relaxed), crate::cpu_tables_and_registers::InterprocessorInterrupt::Nmi);
@@ -185,14 +185,14 @@ fn delay(ticks: u64) {
 struct ProcessorStack<const N: usize>([AtomicU8; N]);
 
 // Boot owns the permanent stacks. The scheduler supplies their size.
-pub struct ProcessorStacks<const N: usize>([ProcessorStack<N>; CPU_COUNT - 1]);
+pub(crate) struct ProcessorStacks<const N: usize>([ProcessorStack<N>; CPU_COUNT - 1]);
 impl<const N: usize> ProcessorStacks<N> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         assert!(N >= 128 * 1024 && N % PAGE == 0);
         Self([const { ProcessorStack([const { AtomicU8::new(0) }; N]) }; CPU_COUNT - 1])
     }
 
-    pub fn launch_all(&'static self) -> Option<()> {
+    pub(crate) fn launch_all(&'static self) -> Option<()> {
         static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         if STARTED.swap(true, Relaxed) { return None; }
         for (entry, stack) in self.0.iter().enumerate() {
@@ -230,20 +230,20 @@ fn launch(index: usize, stack: &'static [AtomicU8]) -> Option<()> {
     }
     None
 }
-pub fn initialize_ap(index: usize) {
+pub(crate) fn initialize_ap(index: usize) {
     if index >= IDS.len() || index == 0 || __cpuid_count(0xb, 0).edx != IDS[index].load(Relaxed) {
         crate::cpu_tables_and_registers::halt(&());
     }
     crate::cpu_tables_and_registers::load_idt();
 }
 
-pub fn ready(index: usize) {
+pub(crate) fn ready(index: usize) {
     ARRIVED.store(index as u32, Release);
 }
 
 // VM exit has acknowledged this vector. An APIC spurious vector has no
 // in-service bit and takes no EOI. Only dismiss the highest in-service vector.
-pub fn finish_interrupt(vector: u8) -> Option<()> {
+pub(crate) fn finish_interrupt(vector: u8) -> Option<()> {
     let apic = apic()?;
     use crate::cpu_tables_and_registers::MsrRead::*;
     const ISR: [crate::cpu_tables_and_registers::MsrRead; 8] = [

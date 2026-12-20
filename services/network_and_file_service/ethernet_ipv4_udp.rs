@@ -49,11 +49,11 @@ pub(crate) struct StreamReachability {
 }
 
 impl StreamReachability {
-    pub const fn outbound_only(self) -> bool {
+    pub(crate) const fn outbound_only(self) -> bool {
         self.connect.is_some() && self.listen.is_none()
     }
 
-    pub fn permits_bind(self, addr: &[u8]) -> bool {
+    pub(crate) fn permits_bind(self, addr: &[u8]) -> bool {
         addr == [0; 4] || addr == self.listen.unwrap_or(local_ipv4())
     }
 }
@@ -160,7 +160,7 @@ fn ip_reply(p: &mut [u8], udp: &mut bool) -> Option<usize> {
     put(p, 10, sum);
     Some(len)
 }
-pub fn reply(frame: &mut [u8], mac: &[u8; 6], udp: &mut bool) -> Option<usize> {
+pub(crate) fn reply(frame: &mut [u8], mac: &[u8; 6], udp: &mut bool) -> Option<usize> {
     if frame.len() < ETH_HEADER {
         return None;
     }

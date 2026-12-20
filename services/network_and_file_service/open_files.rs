@@ -33,10 +33,10 @@ impl WritableStorage {
         } }
     }
 }
-pub use crate::descriptor_layout::FILE_FD;
+pub(crate) use crate::descriptor_layout::FILE_FD;
 
 // Directory mutations need only the names occupied by local sockets.
-pub trait SocketPaths {
+pub(crate) trait SocketPaths {
     fn named_paths(&self) -> impl Iterator<Item = (usize, &[u8])>;
 }
 const AT_FDCWD: u32 = (-100i32) as u32;
@@ -210,7 +210,7 @@ const OPEN_FILES: usize = if crate::shared_memory_mappings::guest_memory_layout:
 const _: () = assert!(FILE_FD + OPEN_FILES as u64 <= crate::shared_memory_mappings::guest_memory_layout::PACKAGE_FD);
 // Directory descriptors can remain open across a process handshake.
 const HIGH_HANDLES: usize = if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 32 } else if LAUNCH.container_tmpfs_path.is_some() { MOUNTED_FILES } else { 0 };
-pub const HIGH_FILE_FDS: core::ops::Range<u64> = crate::descriptor_layout::SOCKET_END..crate::descriptor_layout::SOCKET_END + HIGH_HANDLES as u64;
+pub(crate) const HIGH_FILE_FDS: core::ops::Range<u64> = crate::descriptor_layout::SOCKET_END..crate::descriptor_layout::SOCKET_END + HIGH_HANDLES as u64;
 const HANDLE_COUNT: usize = OPEN_FILES + HIGH_HANDLES + FILE_FD as usize; // Low slots are explicit dup targets.
 // Allow a process to lock each open file. Small tables still need room
 // for multiple disjoint byte ranges on the same file.
@@ -222,7 +222,7 @@ const DESCRIPTIONS: usize = if LAUNCH.container_tmpfs_path.is_some() {
 } else { (OPEN_FILES + HIGH_HANDLES + 3) * PROCESS_TABLES };
 const _: () = assert!(DESCRIPTIONS <= u16::MAX as usize);
 
-pub fn strip_current_directory(mut path: &[u8]) -> &[u8] {
+pub(crate) fn strip_current_directory(mut path: &[u8]) -> &[u8] {
     while let Some(rest) = path.strip_prefix(b"./") {
         path = rest;
         while let Some(rest) = path.strip_prefix(b"/") { path = rest; }
@@ -237,7 +237,7 @@ enum WorkingDirectory {
     Detached { name: [u8; DIRECTORY_BYTES], length: usize },
 }
 
-pub struct OpenFiles {
+pub(crate) struct OpenFiles {
     packages: Option<crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool<'static>>,
     image: ImageDirectory,
     // Unlink hides a lower-layer name for this mount's lifetime. Existing
@@ -326,7 +326,7 @@ impl OpenFiles {
         files
     }
 
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::for_image(ImageDirectory {
             special: &[], links: package::IMAGE_LINKS,
             executables: package::EXECUTABLES,
@@ -335,7 +335,7 @@ impl OpenFiles {
         }, WritableStorage::new())
     }
 
-    pub fn with_packages(packages: crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool<'static>) -> Self {
+    pub(crate) fn with_packages(packages: crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool<'static>) -> Self {
         #[cfg(not(test))]
         let mut files = match crate::file_storage_mappings::take_directory() {
             Some((image, pages)) => {
@@ -378,7 +378,7 @@ impl OpenFiles {
             locks: record_locks::RecordLocks::EMPTY,
         }
     }
-    pub fn inherit(&mut self, fork: DescriptorFork) {
+    pub(crate) fn inherit(&mut self, fork: DescriptorFork) {
         let child_table = fork.child_table();
         self.release_process_locks(child_table);
         self.clear_handles(child_table);
@@ -390,7 +390,7 @@ impl OpenFiles {
         fork.copy(&mut self.masks);
         fork.copy(&mut self.directories);
     }
-    pub fn select_process(&mut self, process: usize) -> Option<()> {
+    pub(crate) fn select_process(&mut self, process: usize) -> Option<()> {
         self.handles.get(process)?;
         self.process = process;
         Some(())
@@ -406,19 +406,19 @@ impl OpenFiles {
         }
     }
 
-    pub fn cwd_link(&self, table: usize) -> Option<(&[u8], bool)> {
+    pub(crate) fn cwd_link(&self, table: usize) -> Option<(&[u8], bool)> {
         match self.directories.get(table)? {
             WorkingDirectory::Detached { name, length } => Some((&name[..*length], true)),
             dir @ (WorkingDirectory::Image(_) | WorkingDirectory::Temporary(_)) => Some((self.directory_path(*dir), false)),
         }
     }
 
-    pub fn process_directory(&self, table: usize) -> Option<&[u8]> {
+    pub(crate) fn process_directory(&self, table: usize) -> Option<&[u8]> {
         let path = self.directory_path(*self.directories.get(table)?);
         (!path.is_empty()).then_some(path)
     }
 
-    pub fn directory(&self) -> &[u8] {
+    pub(crate) fn directory(&self) -> &[u8] {
         self.directory_path(self.directories[self.process])
     }
 
@@ -458,7 +458,7 @@ impl OpenFiles {
     }
 
     // Resolve components in order so missing/.. cannot bypass directory lookup.
-    pub fn change_directory_fd(&mut self, fd: u64) -> i64 {
+    pub(crate) fn change_directory_fd(&mut self, fd: u64) -> i64 {
         match self.directory_from_fd(fd) {
             Ok(dir) => { self.directories[self.process] = dir; 0 }
             Err(e) => e,
@@ -481,7 +481,7 @@ impl OpenFiles {
         })
     }
 
-    pub fn change_directory(&mut self, path: &[u8]) -> i64 {
+    pub(crate) fn change_directory(&mut self, path: &[u8]) -> i64 {
         match self.walk_directory(path, None) {
             Ok(dir) => { self.directories[self.process] = dir; 0 }
             Err(errno) => errno,
@@ -518,7 +518,7 @@ impl OpenFiles {
 
     // stat may inspect a mount's parent. Never use the parent to resolve
     // a further component or to authorize a mutation outside the mount.
-    pub fn metadata_path<'a>(&self, path: &'a [u8]) -> &'a [u8] {
+    pub(crate) fn metadata_path<'a>(&self, path: &'a [u8]) -> &'a [u8] {
         let Some(dir) = path.strip_suffix(b"/..") else { return path; };
         if dir != b"/tmp" && Some(dir) != extra_mount() { return path; }
         let end = dir.iter().rposition(|&byte| byte == b'/').unwrap_or(0);
@@ -527,7 +527,7 @@ impl OpenFiles {
 
     // Resolve dot components before looking up a writable file. Check each
     // directory on the way so a missing prefix cannot be erased by "..".
-    pub fn resolve_path<'a>(
+    pub(crate) fn resolve_path<'a>(
         &self, path: &'a [u8], follow_final: bool,
         image: &'a mut [u8; 256], mounted: &'a mut [u8; 256],
     ) -> Result<&'a [u8], i64> {
@@ -562,7 +562,7 @@ impl OpenFiles {
         mode & !self.masks[self.process] & 0o777
     }
 
-    pub fn umask(&mut self, value: u32) -> i64 {
+    pub(crate) fn umask(&mut self, value: u32) -> i64 {
         core::mem::replace(&mut self.masks[self.process], value & 0o777) as i64
     }
 
@@ -663,7 +663,7 @@ impl OpenFiles {
         peers
     }
 
-    pub fn make_fifo(&mut self, dir: u64, path: &[u8], mode: u32) -> i64 {
+    pub(crate) fn make_fifo(&mut self, dir: u64, path: &[u8], mode: u32) -> i64 {
         // Only a FIFO can be created. Device nodes have no guest representation.
         if mode & 0o170000 != 0o010000 { return -1; }
         if !path.starts_with(b"/tmp/") { return -30; }
@@ -707,13 +707,13 @@ impl OpenFiles {
         Some((h, inode, pipe))
     }
 
-    pub fn is_fifo(&self, fd: u64) -> bool { self.fifo_handle(fd).is_some() }
+    pub(crate) fn is_fifo(&self, fd: u64) -> bool { self.fifo_handle(fd).is_some() }
 
-    pub fn blocking_fifo(&self, fd: u64) -> bool {
+    pub(crate) fn blocking_fifo(&self, fd: u64) -> bool {
         self.fifo_handle(fd).is_some_and(|(h, _, _)| h.status_flags & 0x800 == 0)
     }
 
-    pub fn fifo_readiness(&self, fd: u64) -> Option<u32> {
+    pub(crate) fn fifo_readiness(&self, fd: u64) -> Option<u32> {
         let (h, inode, pipe) = self.fifo_handle(fd)?;
         let peers = self.fifo_peers(inode);
         let pipe = &self.pipes[pipe];
@@ -729,7 +729,7 @@ impl OpenFiles {
         Some(mask)
     }
 
-    pub fn fifo_open_ready(&self, fd: u64) -> bool {
+    pub(crate) fn fifo_open_ready(&self, fd: u64) -> bool {
         let Some((h, inode, pipe)) = self.fifo_handle(fd) else { return false; };
         let peer = usize::from(h.status_flags & 3 == 0);
         h.status_flags & 0x800 != 0 || h.status_flags & 3 == 2 ||
@@ -762,7 +762,7 @@ impl OpenFiles {
         fd as i64
     }
 
-    pub fn create_temp(&mut self, dir: u64, path: &[u8], flags: u64, mode: u32) -> Option<i64> {
+    pub(crate) fn create_temp(&mut self, dir: u64, path: &[u8], flags: u64, mode: u32) -> Option<i64> {
         if TEMP_FILES == 0 || dir as u32 != AT_FDCWD { return None; }
         // Legacy x86-64 open/openat ignores these unassigned bits. They
         // confer no access rights and must not survive in F_GETFL.
@@ -822,7 +822,7 @@ impl OpenFiles {
 
     // Resolve a redirected descriptor in its owner's table without switching
     // the current process or granting access to the open description.
-    pub fn descriptor_path(&self, table: usize, fd: u64) -> Option<(&[u8], bool)> {
+    pub(crate) fn descriptor_path(&self, table: usize, fd: u64) -> Option<(&[u8], bool)> {
         let descriptor = self.handles.get(table)?.get(Self::index(fd))?.as_ref()?;
         let open = self.descriptions.get(usize::from(descriptor.description))?.as_ref()?;
         match open.node {
@@ -835,11 +835,11 @@ impl OpenFiles {
         }
     }
 
-    pub fn program_path(&self, program: u32) -> Option<&'static [u8]> {
+    pub(crate) fn program_path(&self, program: u32) -> Option<&'static [u8]> {
         Some(self.image.executables.get(program.checked_sub(1)? as usize)?.as_bytes())
     }
 
-    pub fn directory_name(&self, fd: u64) -> Option<&[u8]> {
+    pub(crate) fn directory_name(&self, fd: u64) -> Option<&[u8]> {
         let h = self.handle(fd).ok()?;
         if h.node == FileNode::Proc { return Some(b"/proc"); }
         if h.node == FileNode::ProcFds { return Some(b"/proc/self/fd"); }
@@ -851,7 +851,7 @@ impl OpenFiles {
         (d.length != 0).then_some(&d.name[..d.length])
     }
 
-    pub fn open(&mut self, dir: u64, path: &[u8], flags: u64) -> i64 {
+    pub(crate) fn open(&mut self, dir: u64, path: &[u8], flags: u64) -> i64 {
         if dir as u32 != AT_FDCWD {
             return -2;
         }
@@ -863,7 +863,7 @@ impl OpenFiles {
         };
         self.open_node(node, flags)
     }
-    pub fn open_process_stat(&mut self, pid: u32, parent: u32, flags: u64) -> i64 {
+    pub(crate) fn open_process_stat(&mut self, pid: u32, parent: u32, flags: u64) -> i64 {
         self.open_node(FileNode::ProcessStat(pid, parent), flags)
     }
     fn open_node(&mut self, node: FileNode, flags: u64) -> i64 {
@@ -903,24 +903,24 @@ impl OpenFiles {
         }, flags);
         fd as i64
     }
-    pub fn hold_file(&mut self, fd: u64) -> Option<u16> {
+    pub(crate) fn hold_file(&mut self, fd: u64) -> Option<u16> {
         let id = self.descriptor(fd)?.description;
         let count = &mut self.references[usize::from(id)];
         *count = count.checked_add(1)?;
         Some(id)
     }
-    pub fn install_file(&mut self, id: u16, cloexec: bool) -> Option<u64> {
+    pub(crate) fn install_file(&mut self, id: u16, cloexec: bool) -> Option<u64> {
         let fd = self.available_fd(FILE_FD, false)?;
         self.handles[self.process][Self::index(fd)] = Some(DescriptorEntry { description: id, cloexec });
         // Transfer the queued reference to the receiver.
         Some(fd)
     }
-    pub fn drop_file(&mut self, id: u16) {
+    pub(crate) fn drop_file(&mut self, id: u16) {
         self.release_reference(id);
         self.reclaim_unlinked();
     }
 
-    pub fn redirect_low(&mut self, source: u64, destination: u64, cloexec: bool) -> Option<i64> {
+    pub(crate) fn redirect_low(&mut self, source: u64, destination: u64, cloexec: bool) -> Option<i64> {
         if destination >= FILE_FD { return None; }
         let mut open = self.descriptor(source)?;
         if source != destination {
@@ -931,7 +931,7 @@ impl OpenFiles {
         }
         Some(destination as i64)
     }
-    pub fn close(&mut self, fd: u64) -> i64 {
+    pub(crate) fn close(&mut self, fd: u64) -> i64 {
         let Some(entry) = self.handles[self.process].get_mut(Self::index(fd)).and_then(Option::take) else {
             return -9;
         };
@@ -951,7 +951,7 @@ impl OpenFiles {
     }
     // Linux flock locks belong to the open file description, including
     // references inherited across fork. Independent opens can conflict.
-    pub fn flock(&mut self, fd: u64, operation: u64) -> (i64, bool) {
+    pub(crate) fn flock(&mut self, fd: u64, operation: u64) -> (i64, bool) {
         let handle = match self.handle(fd) { Ok(h) => *h, Err(e) => return (e, false) };
         if !matches!(handle.node, FileNode::Temporary(_)) { return (-95, false); }
         let requested = match operation & !4 { 1 => 1, 2 => 2, 8 => 0, _ => return (-22, false) };
@@ -965,13 +965,13 @@ impl OpenFiles {
         }
         (if conflict { -11 } else { 0 }, handle.flock != 0)
     }
-    pub fn status_flags(&self, fd: u64) -> Option<u32> {
+    pub(crate) fn status_flags(&self, fd: u64) -> Option<u32> {
         Some(self.handle(fd).ok()?.status_flags)
     }
-    pub fn cloexec(&mut self, fd: u64) -> Option<&mut bool> {
+    pub(crate) fn cloexec(&mut self, fd: u64) -> Option<&mut bool> {
         Some(&mut self.handles[self.process].get_mut(Self::index(fd))?.as_mut()?.cloexec)
     }
-    pub fn read(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
+    pub(crate) fn read(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
         let h = *self.handle(fd)?;
         if let Some((_, inode, pipe)) = self.fifo_handle(fd) {
             if h.status_flags & 3 == 1 { return Err(-9); }
@@ -993,7 +993,7 @@ impl OpenFiles {
         self.position(h.description, h.pos + n);
         Ok(n)
     }
-    pub fn write(&mut self, fd: u64, bytes: &[u8]) -> Result<usize, i64> {
+    pub(crate) fn write(&mut self, fd: u64, bytes: &[u8]) -> Result<usize, i64> {
         let h = *self.handle(fd)?;
         if !h.writable() {
             return Err(-9);
@@ -1013,11 +1013,11 @@ impl OpenFiles {
         }
         Err(-9)
     }
-    pub fn regular_tmpfs_handle(&self, fd: u64) -> bool {
+    pub(crate) fn regular_tmpfs_handle(&self, fd: u64) -> bool {
         self.handle(fd).is_ok_and(|h|
             matches!(h.node, FileNode::Temporary(i) if self.temporary[i].fifo.is_none()))
     }
-    pub fn pread(&mut self, fd: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
+    pub(crate) fn pread(&mut self, fd: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
         if self.fifo_handle(fd).is_some() { return Err(-29); }
         let handle = self.handle(fd)?;
         if handle.status_flags & 3 == 1 { return Err(-9); }
@@ -1040,7 +1040,7 @@ impl OpenFiles {
         out[..n].copy_from_slice(&rest[..n]);
         Ok(n)
     }
-    pub fn pwrite(&mut self, fd: u64, offset: u64, data: &[u8]) -> Result<usize, i64> {
+    pub(crate) fn pwrite(&mut self, fd: u64, offset: u64, data: &[u8]) -> Result<usize, i64> {
         let h = self.handle(fd)?;
         if let Some(k) = h.node.db_index() {
             if !h.writable() { return Err(-9); }
@@ -1054,7 +1054,7 @@ impl OpenFiles {
         }
         Err(-9)
     }
-    pub fn unix_socket_mode(&self, path: &[u8]) -> Result<u32, i64> {
+    pub(crate) fn unix_socket_mode(&self, path: &[u8]) -> Result<u32, i64> {
         let name = path.rsplit(|&b| b == b'/').next().ok_or(-2i64)?;
         if matches!(name, b"" | b"." | b"..") { return Err(-22); }
         if mount_for_child(path).is_some() && !self.temporary_parent_exists(path) { return Err(-2); }
@@ -1064,7 +1064,7 @@ impl OpenFiles {
             || self.temporary_directory_index(path).is_some() { return Err(-98); }
         Ok(self.creation_mode(0o777))
     }
-    pub fn fchmod(&mut self, fd: u64, mode: u32) -> i64 {
+    pub(crate) fn fchmod(&mut self, fd: u64, mode: u32) -> i64 {
         match self.handle(fd).map(|h| h.node) {
             Ok(FileNode::Temporary(i)) => { self.temporary[i].mode = mode & 0o777; 0 }
             Ok(_) => -30,
@@ -1076,14 +1076,14 @@ impl OpenFiles {
     fn retain_owner(uid: u32, gid: u32) -> i64 {
         if [uid, gid].into_iter().all(|id| matches!(id, TEMP_OWNER | u32::MAX)) { 0 } else { -1 }
     }
-    pub fn fchown(&mut self, fd: u64, uid: u32, gid: u32) -> i64 {
+    pub(crate) fn fchown(&mut self, fd: u64, uid: u32, gid: u32) -> i64 {
         match self.handle(fd).map(|h| h.node) {
             Ok(FileNode::Temporary(_) | FileNode::RuntimeDirectory(_)) => Self::retain_owner(uid, gid),
             Ok(_) => -30,
             Err(errno) => errno,
         }
     }
-    pub fn chown_path(&self, path: &[u8], uid: u32, gid: u32) -> i64 {
+    pub(crate) fn chown_path(&self, path: &[u8], uid: u32, gid: u32) -> i64 {
         let path = directory_key(path);
         if self.temporary_directory_index(path).is_none()
             && self.writable_file_key(path).and_then(|key| self.temporary_index(key)).is_none()
@@ -1092,7 +1092,7 @@ impl OpenFiles {
         }
         Self::retain_owner(uid, gid)
     }
-    pub fn chmod_path(&mut self, path: &[u8], mode: u32) -> Option<i64> {
+    pub(crate) fn chmod_path(&mut self, path: &[u8], mode: u32) -> Option<i64> {
         if let Some(index) = self.temporary_directory_index(directory_key(path)) {
             self.temporary_directories[index].mode = mode & 0o777;
         } else {
@@ -1103,7 +1103,7 @@ impl OpenFiles {
         }
         Some(0)
     }
-    pub fn mkdir(&mut self, path: &[u8], mode: u32) -> i64 {
+    pub(crate) fn mkdir(&mut self, path: &[u8], mode: u32) -> i64 {
         let path = directory_key(path);
         if FileNode::lookup(path).is_some() || self.image.first_child(path).is_some() { return -17; }
         if Some(path) == extra_mount() || self.visible_file_index(path).is_some()
@@ -1143,7 +1143,7 @@ impl OpenFiles {
 
     // Expand one image component at a time so ".." following a directory
     // link applies to its target. Writable mounts have their own walker.
-    pub fn resolve_image_links<'a>(
+    pub(crate) fn resolve_image_links<'a>(
         &self, path: &'a [u8], follow_final: bool, out: &'a mut [u8; 256],
     ) -> Result<&'a [u8], i64> {
         if self.image.links.is_empty() || !path.starts_with(b"/") { return Ok(path); }
@@ -1189,7 +1189,7 @@ impl OpenFiles {
         Err(40)
     }
 
-    pub fn follow_link<'a>(&mut self, path: &'a [u8], opening: bool, flags: u64, out: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
+    pub(crate) fn follow_link<'a>(&mut self, path: &'a [u8], opening: bool, flags: u64, out: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
         // The package already indexes readable targets. Never redirect an
         // image link into a writable mount or a synthetic /proc entry.
         if self.image_link(path).is_some() {
@@ -1217,7 +1217,7 @@ impl OpenFiles {
         Ok(next)
     }
 
-    pub fn link_target(&mut self, path: &[u8], out: &mut [u8]) -> Option<usize> {
+    pub(crate) fn link_target(&mut self, path: &[u8], out: &mut [u8]) -> Option<usize> {
         let mut scratch = [0; 256];
         if let Some((_, target)) = self.package_path(path, &mut scratch).and_then(|p| self.image_link(p)) {
             let n = out.len().min(target.len());
@@ -1229,7 +1229,7 @@ impl OpenFiles {
         file.symlink.then(|| file.read(&self.blocks, 0, out))
     }
 
-    pub fn readlink(&self, path: &[u8]) -> i64 {
+    pub(crate) fn readlink(&self, path: &[u8]) -> i64 {
         // A packaged executable is a regular file even when several names
         // refer to the same bytes. CPython checks this while resolving argv[0].
         if self.temporary_index(path).is_some() || self.temporary_directory_index(path).is_some()
@@ -1241,13 +1241,13 @@ impl OpenFiles {
             -2
         }
     }
-    pub fn record_lock(&mut self, fd: u64, query: bool, lock: &mut [u8; 32]) -> i64 {
+    pub(crate) fn record_lock(&mut self, fd: u64, query: bool, lock: &mut [u8; 32]) -> i64 {
         let Ok(h) = self.handle(fd).copied() else { return -9 };
         if !self.regular_tmpfs_handle(fd) && h.node.db_index().is_none() { return -22; }
         if !query && lock[..2] == 1i16.to_ne_bytes() && !h.writable() { return -9; }
         self.locks.apply(h.node.inode(), self.process, query, lock)
     }
-    pub fn sync(&mut self, fd: u64) -> i64 {
+    pub(crate) fn sync(&mut self, fd: u64) -> i64 {
         match self.handle(fd).map(|h| h.node) {
             Ok(FileNode::Root | FileNode::TmpDir | FileNode::RuntimeDirectory(_)) => 0,
             Ok(node) if node.db_index().is_some() => 0,
@@ -1270,15 +1270,15 @@ impl OpenFiles {
         n == data.len() && old[..n] != *data
     }
     // Redirected stdio has its own descriptor flags in the service.
-    pub fn close_on_exec(&mut self) {
+    pub(crate) fn close_on_exec(&mut self) {
         self.close_descriptors(DescriptorClose::OnExec);
     }
-    pub fn drop_process_files(&mut self) {
+    pub(crate) fn drop_process_files(&mut self) {
         self.clear_handles(self.process);
         self.reclaim_unlinked();
         self.release_process_locks(self.process);
     }
-    pub fn reset_process(&mut self, process: usize) -> Option<()> {
+    pub(crate) fn reset_process(&mut self, process: usize) -> Option<()> {
         self.select_process(process)?;
         self.drop_process_files();
         self.masks[process] = 0o022;
@@ -1288,7 +1288,7 @@ impl OpenFiles {
     fn release_process_locks(&mut self, process: usize) {
         self.locks.release(process, None);
     }
-    pub fn allocate(&mut self, fd: u64, offset: i64, length: i64) -> i64 {
+    pub(crate) fn allocate(&mut self, fd: u64, offset: i64, length: i64) -> i64 {
         if offset < 0 || length <= 0 { return -22; }
         let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
         if !h.writable() { return -9; }
@@ -1296,11 +1296,11 @@ impl OpenFiles {
         if self.temporary[i].fifo.is_some() { return -29; }
         self.temporary[i].allocate(&mut self.blocks, offset as usize, length as usize).err().unwrap_or(0)
     }
-    pub fn next_request(&mut self, endpoint_index: usize, wall_ms: u64) {
+    pub(crate) fn next_request(&mut self, endpoint_index: usize, wall_ms: u64) {
         self.blocks.received_next(endpoint_index);
         self.blocks.sample_clock(wall_ms);
     }
-    pub fn map_file(&mut self, endpoint_index: usize, fd: u64, len: usize, prot: u64, pinned: impl Fn(usize) -> bool) -> i64 {
+    pub(crate) fn map_file(&mut self, endpoint_index: usize, fd: u64, len: usize, prot: u64, pinned: impl Fn(usize) -> bool) -> i64 {
         let handle = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
         let FileNode::Temporary(index) = handle.node else { return -19 };
         if prot == crate::shared_memory_mappings::guest_memory_layout::PRIVATE_SNAPSHOT {
@@ -1310,7 +1310,7 @@ impl OpenFiles {
         if !matches!((handle.status_flags & 3, prot), (0, 1) | (2, 1 | 3)) { return -13; }
         self.temporary[index].map(&mut self.blocks, endpoint_index, len, pinned).map_or_else(|e| e, |i| i as i64)
     }
-    pub fn truncate(&mut self, fd: u64, len: u64) -> i64 {
+    pub(crate) fn truncate(&mut self, fd: u64, len: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
         if let FileNode::Temporary(index) = h.node {
             if !h.writable() { return -9; }
@@ -1322,7 +1322,7 @@ impl OpenFiles {
         let Some(length) = self.db_lengths[k].as_mut() else { return -2 };
         self.databases[k].resize(length, len as usize).err().unwrap_or(0)
     }
-    pub fn duplicate(&mut self, fd: u64, minimum: u64, cloexec: bool) -> i64 {
+    pub(crate) fn duplicate(&mut self, fd: u64, minimum: u64, cloexec: bool) -> i64 {
         let Some(mut open) = self.descriptor(fd) else { return -9; };
         if minimum >= HIGH_FILE_FDS.end { return -22; }
         let Some(dest) = self.available_fd(minimum, HIGH_FILE_FDS.contains(&fd)) else { return -24; };
@@ -1332,7 +1332,7 @@ impl OpenFiles {
         dest as i64
     }
 
-    pub fn remove_directory(&mut self, path: &[u8], events: &impl SocketPaths) -> i64 {
+    pub(crate) fn remove_directory(&mut self, path: &[u8], events: &impl SocketPaths) -> i64 {
         let path = directory_key(path);
         if Some(path) == extra_mount() { return -16; }
         let Some(index) = self.temporary_directory_index(path) else {
@@ -1356,11 +1356,11 @@ impl OpenFiles {
         0
     }
 
-    pub fn rename(&mut self, packet: &[u8], events: &impl SocketPaths) -> i64 {
+    pub(crate) fn rename(&mut self, packet: &[u8], events: &impl SocketPaths) -> i64 {
         self.two_paths(packet, events, None)
     }
 
-    pub fn symlink(&mut self, dir: u64, packet: &[u8], events: &impl SocketPaths) -> i64 {
+    pub(crate) fn symlink(&mut self, dir: u64, packet: &[u8], events: &impl SocketPaths) -> i64 {
         self.two_paths(packet, events, Some(dir))
     }
 
@@ -1457,7 +1457,7 @@ impl OpenFiles {
         Ok(i)
     }
 
-    pub fn unlink(&mut self, path: &[u8]) -> i64 {
+    pub(crate) fn unlink(&mut self, path: &[u8]) -> i64 {
         if let Some(i) = self.writable_file_key(path).and_then(|key| self.temporary_index(key)) {
             self.temporary[i].unlink();
             self.reclaim_unlinked();
@@ -1476,7 +1476,7 @@ impl OpenFiles {
         if self.descriptions.iter().flatten().any(|h| h.node == node) { return -16; }
         if self.db_lengths[k].take().is_some() { 0 } else { -2 }
     }
-    pub fn update_file_time(&mut self, fd: u64, path: Option<&[u8]>, times: &[u8]) -> i64 {
+    pub(crate) fn update_file_time(&mut self, fd: u64, path: Option<&[u8]>, times: &[u8]) -> i64 {
         let Ok(times) = <&[u8; 32]>::try_from(times) else { return -22 };
         let node = if let Some(path) = path {
             if let Some(i) = self.temporary_directory_index(directory_key(path)) {
@@ -1502,7 +1502,7 @@ impl OpenFiles {
         0
     }
 
-    pub fn seek(&mut self, fd: u64, offset: i64, whence: u64) -> i64 {
+    pub(crate) fn seek(&mut self, fd: u64, offset: i64, whence: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
         if self.fifo_handle(fd).is_some() { return -29; }
         // rewinddir resets the position shared by every duplicate.
@@ -1530,10 +1530,10 @@ impl OpenFiles {
         self.position(h.description, pos as usize);
         pos
     }
-    pub fn entries(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
+    pub(crate) fn entries(&mut self, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
         self.directory_entries(fd, out, core::iter::empty(), core::iter::empty(), &[])
     }
-    pub fn directory_entries<'a>(&mut self, fd: u64, out: &mut [u8], sockets: impl Iterator<Item=(usize, &'a [u8])>,
+    pub(crate) fn directory_entries<'a>(&mut self, fd: u64, out: &mut [u8], sockets: impl Iterator<Item=(usize, &'a [u8])>,
         descriptors: impl Iterator<Item=(u64, bool)>, pids: &[u32]) -> Result<usize, i64> {
         let h = *self.handle(fd)?;
         let mut output = DirectoryOutput { bytes: out, used: 0, pos: h.pos };
@@ -1797,14 +1797,14 @@ impl OpenFiles {
         Some(&scratch[..end])
     }
 
-    pub fn script_header(&mut self, path: &[u8], out: &mut [u8]) -> Result<usize, i64> {
+    pub(crate) fn script_header(&mut self, path: &[u8], out: &mut [u8]) -> Result<usize, i64> {
         let i = self.temporary_index(path).ok_or(-2)?;
         let file = &mut self.temporary[i];
         if file.fifo.is_some() || file.symlink || file.mode & 0o111 == 0 { return Err(-13); }
         Ok(file.read(&self.blocks, 0, out))
     }
 
-    pub fn access(&self, dir: u64, path: &[u8], mode: u64) -> i64 {
+    pub(crate) fn access(&self, dir: u64, path: &[u8], mode: u64) -> i64 {
         if mode & !7 != 0 { return -22; }
         let mut record = [0; 144];
         let result = self.stat(dir, path, 0, &mut record);
@@ -1824,7 +1824,7 @@ impl OpenFiles {
         result
     }
 
-    pub fn stat(&self, dir: u64, path: &[u8], flags: u64, out: &mut [u8]) -> i64 {
+    pub(crate) fn stat(&self, dir: u64, path: &[u8], flags: u64, out: &mut [u8]) -> i64 {
         let mut scratch = [0; 256];
         if let Some(path) = (dir as u32 == AT_FDCWD && matches!(flags, 0 | 0x100))
             .then(|| self.package_path(path, &mut scratch)).flatten() {
@@ -1899,7 +1899,7 @@ impl OpenFiles {
         Self::write_stat(out, 0, inode, mode, len)
     }
 
-    pub fn package_open(&self, dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
+    pub(crate) fn package_open(&self, dir: u64, path: &[u8], flags: u64) -> Option<Result<u64, i64>> {
         if dir as u32 != AT_FDCWD { return None; }
         let mut scratch = [0; 256];
         let path = self.package_path(path, &mut scratch)?;
@@ -1914,7 +1914,7 @@ impl OpenFiles {
         Some(if flags & !READ_ONLY_FLAGS == 0 { Ok(index as u64) } else { Err(-13) })
     }
 
-    pub fn package_seek_position(&self, index: usize, pos: u32, offset: i64, whence: u64) -> Result<u32, i64> {
+    pub(crate) fn package_seek_position(&self, index: usize, pos: u32, offset: i64, whence: u64) -> Result<u32, i64> {
         let base = match whence {
             0 => 0,
             1 => i64::from(pos),
@@ -1926,13 +1926,13 @@ impl OpenFiles {
         u32::try_from(next).map_err(|_| -75)
     }
 
-    pub fn pipe_stat(inode: u64, out: &mut [u8]) -> i64 {
+    pub(crate) fn pipe_stat(inode: u64, out: &mut [u8]) -> i64 {
         Self::write_stat(out, 3, inode, 0o010600, 0)
     }
 
-    pub fn process_maps_stat(out: &mut [u8]) -> i64 { Self::write_stat(out, 5, 1, 0o100444, 0) }
+    pub(crate) fn process_maps_stat(out: &mut [u8]) -> i64 { Self::write_stat(out, 5, 1, 0o100444, 0) }
 
-    pub fn package_stat(&self, index: u64, out: &mut [u8]) -> i64 {
+    pub(crate) fn package_stat(&self, index: u64, out: &mut [u8]) -> i64 {
         let Some((path, len)) = self.image.file(index as usize) else { return -9; };
         let executable = path.as_bytes() == package::EXECUTABLE_PATH
             || self.image.executables.contains(&path)
@@ -1941,14 +1941,14 @@ impl OpenFiles {
         Self::write_stat(out, 2, index + 1, if executable { 0o100555 } else { 0o100444 }, len)
     }
 
-    pub fn owned_stat(out: &mut [u8], inode: u64, mode: u32, len: u64) -> i64 {
+    pub(crate) fn owned_stat(out: &mut [u8], inode: u64, mode: u32, len: u64) -> i64 {
         let result = Self::write_stat(out, 0, inode, mode, len);
         out[28..32].copy_from_slice(&TEMP_OWNER.to_ne_bytes());
         out[32..36].copy_from_slice(&TEMP_OWNER.to_ne_bytes());
         result
     }
 
-    pub fn write_stat(out: &mut [u8], device: u64, inode: u64, mode: u32, len: u64) -> i64 {
+    pub(crate) fn write_stat(out: &mut [u8], device: u64, inode: u64, mode: u32, len: u64) -> i64 {
         out.fill(0);
         out[..8].copy_from_slice(&device.to_ne_bytes());
         out[8..16].copy_from_slice(&inode.to_ne_bytes());

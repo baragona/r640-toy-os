@@ -56,22 +56,22 @@ impl MmioWindow {
         Some(())
     }
 
-    pub fn r16(&self, off: usize) -> Option<u16> {
+    pub(crate) fn r16(&self, off: usize) -> Option<u16> {
         self.read(off)
     }
-    pub fn w16(&self, off: usize, val: u16) -> Option<()> {
+    pub(crate) fn w16(&self, off: usize, val: u16) -> Option<()> {
         self.write(off, val)
     }
-    pub fn r32(&self, off: usize) -> Option<u32> {
+    pub(crate) fn r32(&self, off: usize) -> Option<u32> {
         self.read(off)
     }
-    pub fn w32(&self, off: usize, val: u32) -> Option<()> {
+    pub(crate) fn w32(&self, off: usize, val: u32) -> Option<()> {
         self.write(off, val)
     }
-    pub fn r64(&self, off: usize) -> Option<u64> {
+    pub(crate) fn r64(&self, off: usize) -> Option<u64> {
         self.read(off)
     }
-    pub fn w64(&self, off: usize, val: u64) -> Option<()> {
+    pub(crate) fn w64(&self, off: usize, val: u64) -> Option<()> {
         self.write(off, val)
     }
 }
