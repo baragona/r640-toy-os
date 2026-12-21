@@ -1874,6 +1874,7 @@ fn socket_packets_and_ethernet_frames() {
         image_alias_replaces_event,
         preferred_socket_numbers,
         rpc_reply_backpressure,
+        local_stream_unread_count,
         shared_file_mappings,
         epoll_registration_wakes_parked_waiter,
         zero_length_socket_reads,
@@ -2767,6 +2768,24 @@ fn random_frame(random: &mut PacketGenerator, round: usize, input: &mut [u8], ma
         checksums(&mut input[..len]);
     }
     len
+}
+
+fn local_stream_unread_count(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::{CLOSE, FIONREAD, IOCTL, READ, SOCKETPAIR, WRITE};
+    let (rc, pair) = request(service, 0, [SOCKETPAIR, 1, 1, 0], &[]);
+    assert_eq!(rc, 0);
+    let tx = u64::from(u32::from_le_bytes(pair[..4].try_into().unwrap()));
+    let rx = u64::from(u32::from_le_bytes(pair[4..].try_into().unwrap()));
+    let count = [IOCTL, rx, FIONREAD, 0];
+    assert_eq!(request(service, 0, count, &[]), (0, 0i32.to_ne_bytes().to_vec()));
+    assert_eq!(request(service, 0, [WRITE, tx, 0, 3], b"abc").0, 3);
+    assert_eq!(request(service, 0, count, &[]), (0, 3i32.to_ne_bytes().to_vec()));
+    assert_eq!(request(service, 0, [READ, rx, 0, 1], &[]).1, b"a");
+    assert_eq!(request(service, 0, [CLOSE, tx, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, count, &[]), (0, 2i32.to_ne_bytes().to_vec()));
+    assert_eq!(request(service, 0, [READ, rx, 0, 2], &[]).1, b"bc");
+    assert_eq!(request(service, 0, count, &[]), (0, 0i32.to_ne_bytes().to_vec()));
+    assert_eq!(request(service, 0, [CLOSE, rx, 0, 0], &[]).0, 0);
 }
 
 fn spawn_can_redirect_a_stream_socket_to_standard_output() {

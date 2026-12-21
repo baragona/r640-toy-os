@@ -729,6 +729,16 @@ impl<'a> EventDescriptors<'a> {
             _ => -22,
         }
     }
+    pub(crate) fn unread_bytes(&self, fd: u64) -> Result<i32, i64> {
+        let Some(EventObject::LocalStream { buffer, .. }) = self.entry(fd).map(|d| &d.object) else {
+            return Err(-25);
+        };
+        // A closed peer can leave queued bytes until the final read.
+        let Some(index) = *buffer else { return Ok(0); };
+        let queue = self.streams.get(index).ok_or(-5i64)?;
+        let count = queue.reader().available().map_err(|_| -5i64)?;
+        i32::try_from(count).map_err(|_| -75)
+    }
     pub(crate) fn peek(&self, fd: u64, out: &mut [u8]) -> i64 {
         match self.entry(fd).map(|d| &d.object) {
             Some(EventObject::LocalStream { buffer, peer, read_closed, delivery, .. }) => {

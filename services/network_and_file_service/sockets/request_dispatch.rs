@@ -116,17 +116,15 @@ impl SocketService<'_> {
             {
                 -88
             }
-            IOCTL if b == FIONREAD => match request.stream.state {
-                LocalConnectionState::Connected(link) => {
-                    let count = self.streams.get(index)?.incoming.unread_bytes(&link.stream());
-                    let Some(n) = count else { return Some(CallOutcome::Complete(-5)); };
-                    self.reply.get_mut(8..12)?.copy_from_slice(&n.to_ne_bytes());
-                    effects.copied = size_of::<i32>();
-                    0
-                }
-                LocalConnectionState::Inactive | LocalConnectionState::Connecting(_)
-                | LocalConnectionState::Refused => -25,
-            },
+            IOCTL if b == FIONREAD => {
+                let n = match self.unread_bytes(request) {
+                    Ok(n) => n,
+                    Err(errno) => return Some(CallOutcome::Complete(errno)),
+                };
+                self.reply.get_mut(8..12)?.copy_from_slice(&n.to_ne_bytes());
+                effects.copied = size_of::<i32>();
+                0
+            }
             IOCTL if b == FIOASYNC => self.events.set_async(fd, c != 0),
             IOCTL => -25,
             FCNTL if b == F_SETOWN => self.events.set_async_owner(fd, c, self.process_id(process)),
@@ -187,6 +185,15 @@ impl SocketService<'_> {
             _ => return Some(CallOutcome::Unhandled),
         };
         Some(CallOutcome::Complete(result))
+    }
+
+    fn unread_bytes(&self, request: &DescriptorRequest<'_>) -> Result<i32, i64> {
+        if request.descriptor.is_local {
+            return self.events.unread_bytes(request.fd);
+        }
+        let LocalConnectionState::Connected(link) = request.stream.state else { return Err(-25); };
+        let stream = self.streams.get(request.stream.index).ok_or(-9i64)?;
+        stream.incoming.unread_bytes(&link.stream()).ok_or(-5)
     }
 
     fn unix_address_call(&mut self, nr: u64, fd: u64, body: &[u8]) -> i64 {
