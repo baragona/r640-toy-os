@@ -104,10 +104,10 @@
     "unused_qualifications": 1
   },
   "manager/resource-manager": {
-    "clippy::arithmetic_side_effects": 55,
+    "clippy::arithmetic_side_effects": 54,
     "clippy::as_conversions": 41,
     "clippy::cast_possible_truncation": 35,
-    "clippy::indexing_slicing": 12,
+    "clippy::indexing_slicing": 10,
     "clippy::reversed_empty_ranges": 4,
     "clippy::single_component_path_imports": 1,
     "clippy::unwrap_used": 2
@@ -154,9 +154,9 @@
   },
   "monitor/toy": {
     "clippy::absurd_extreme_comparisons": 8,
-    "clippy::arithmetic_side_effects": 497,
-    "clippy::as_conversions": 757,
-    "clippy::cast_lossless": 11,
+    "clippy::arithmetic_side_effects": 496,
+    "clippy::as_conversions": 754,
+    "clippy::cast_lossless": 10,
     "clippy::cast_possible_truncation": 314,
     "clippy::cast_possible_wrap": 21,
     "clippy::cast_sign_loss": 82,
@@ -164,7 +164,7 @@
     "clippy::collapsible_if": 4,
     "clippy::fn_to_numeric_cast_any": 4,
     "clippy::if_same_then_else": 1,
-    "clippy::indexing_slicing": 702,
+    "clippy::indexing_slicing": 698,
     "clippy::large_enum_variant": 1,
     "clippy::large_stack_arrays": 9,
     "clippy::let_underscore_must_use": 4,

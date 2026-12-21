@@ -65,6 +65,7 @@ impl MonitorCpu {
         static STACKS: start_application_processors::ProcessorStacks<CPU_STACK_BYTES> =
             start_application_processors::ProcessorStacks::new();
         STACKS.launch_all()?;
+        serial_progress_log::record(b"cpus", 0, start_application_processors::cpu_mask().count_ones());
         serve_cpu(0, &hw, NicAssignment { bar, device: None })
     }
 }
@@ -108,7 +109,7 @@ fn run_cpu(
             if vm == MANAGER_BANK {
                 return cpu_index == 0;
             }
-            VM_SCHEDULES[vm].placement.load(Ordering::Acquire) as usize & (1 << cpu_index) != 0
+            VM_SCHEDULES[vm].placement.load(Ordering::Acquire) & (1 << cpu_index) != 0
         };
         let runnable = |vm: usize, id: usize| {
             if vm == MANAGER_BANK {

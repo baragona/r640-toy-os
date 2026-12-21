@@ -33,7 +33,6 @@ use super::{
     vcpu_lifecycle::{self, RuntimeRequest},
     vmcs_fields, vmx, vtd_iommu,
     thread_group::{self, FatalSignal, ParentBinding, TermAction},
-    CPU_COUNT,
 };
 use crate::{cpu_tables_and_registers, mmio, start_application_processors, tsc_ticks, MemoryMap};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -594,7 +593,7 @@ static CPUS: [MonitorLock<vmx::VirtualCpu>; VCPUS] = [const { MonitorLock::new(v
 // Bit N permits execution on logical monitor CPU N. The NIC is served
 // by a CPU-local MMIO handle on the boot CPU.
 fn affinity(id: usize) -> usize {
-    VM_SCHEDULES[vm_index(id)].placement.load(Ordering::Acquire) as usize
+    VM_SCHEDULES[vm_index(id)].placement.load(Ordering::Acquire)
 }
 // Each helper runs under its process's queue claim and detaches before
 // that claim can move to another physical CPU.
@@ -1348,6 +1347,7 @@ fn record_vm_exit(id: usize, cpu_index: usize, reason: u64) -> Option<()> {
         }
     }
     if DIAGNOSTIC {
+        if cpu_index >= u32::BITS as usize { return Some(()); } // Legacy diagnostic records only the low word.
         // CPU lock covers this vCPU’s mask. Record an actual VM run, after exit.
         let addr = guest_memory_layout::TEST_REPORT + 160 + id * 4;
         let mut bytes = [0; 4];

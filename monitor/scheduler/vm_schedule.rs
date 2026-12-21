@@ -10,7 +10,7 @@ pub(super) struct VmSchedule {
     pub(super) exec_generation: AtomicU32,
     pub(super) last_tsc: AtomicU64,
     pub(super) translations: cpu_rendezvous::CpuRendezvous,
-    pub(super) placement: AtomicU32,
+    pub(super) placement: AtomicUsize,
     pub(super) quantum: AtomicU32,
     // Reclamation waits for all admitted vCPUs to retire.
     pub(super) remaining: AtomicU32,
@@ -22,7 +22,7 @@ pub(super) static VM_SCHEDULES: [VmSchedule; VM_COUNT] = [const { VmSchedule {
     exec_generation: AtomicU32::new(0),
     last_tsc: AtomicU64::new(0),
     translations: cpu_rendezvous::CpuRendezvous::new(),
-    placement: AtomicU32::new(0),
+    placement: AtomicUsize::new(0),
     quantum: AtomicU32::new(0),
     remaining: AtomicU32::new(0),
     exit_code: AtomicU32::new(u32::MAX),

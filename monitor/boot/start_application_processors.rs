@@ -34,13 +34,17 @@ unsafe extern "C" {
     safe static ap_blob: [u8; TRAMPOLINE_BYTES];
 }
 pub(crate) fn enabled() -> bool {
-    CPU_COUNT > 1
+    CPU_CAPACITY > 1
 }
 static LAUNCH_STACK: AtomicU64 = AtomicU64::new(0);
 static LAUNCH_INDEX: AtomicU64 = AtomicU64::new(0);
 static LOW: AtomicU64 = AtomicU64::new(0);
-use toy_abi::topology::CPU_COUNT;
-static IDS: [AtomicU32; CPU_COUNT] = [const { AtomicU32::new(u32::MAX) }; CPU_COUNT];
+use toy_abi::topology::CPU_CAPACITY;
+static ONLINE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+pub(crate) fn cpu_mask() -> usize {
+    (1usize << ONLINE.load(Acquire)).wrapping_sub(1)
+}
+static IDS: [AtomicU32; CPU_CAPACITY] = [const { AtomicU32::new(u32::MAX) }; CPU_CAPACITY];
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn current_index() -> Option<usize> {
     if !enabled() { return Some(0); }
@@ -54,38 +58,12 @@ pub(crate) fn choose(madt: &[u8]) -> Option<()> {
         return None;
     }
     let bsp = smt.edx;
-    let mut ids = [bsp; CPU_COUNT];
-    for n in 1..ids.len() {
-        let mut entries = madt.get(44..)?;
-        while !entries.is_empty() {
-            let len = *entries.get(1)? as usize;
-            if len < 2 {
-                return None;
-            }
-            let (e, rest) = entries.split_at_checked(len)?;
-            entries = rest;
-            let u32at = |i| Some(u32::from_le_bytes(e.get(i..i + 4)?.try_into().ok()?));
-            let (id, flags) = match e[0] {
-                0 => (*e.get(3)? as u32, u32at(4)?),
-                9 => (u32at(4)?, u32at(8)?),
-                _ => continue,
-            };
-            if flags & 1 != 0
-                && !ids[..n]
-                    .iter()
-                    .any(|other| other >> smt.eax == id >> smt.eax)
-            {
-                ids[n] = id;
-                break;
-            }
-        }
-        if ids[n] == bsp {
-            return None;
-        }
-    }
-    for (dst, id) in IDS.iter().zip(ids) {
+    let mut ids = [bsp; CPU_CAPACITY];
+    let count = crate::processor_discovery::choose(madt, bsp, smt.eax, &mut ids)?;
+    for (dst, id) in IDS.iter().zip(ids).take(count) {
         dst.store(id, Relaxed);
     }
+    ONLINE.store(count, Release);
     Some(())
 }
 pub(crate) fn reserve(boot: &BootServices, ap_entry: extern "win64" fn(usize) -> !) -> Option<()> {
@@ -185,17 +163,17 @@ fn delay(ticks: u64) {
 struct ProcessorStack<const N: usize>([AtomicU8; N]);
 
 // Boot owns the permanent stacks. The scheduler supplies their size.
-pub(crate) struct ProcessorStacks<const N: usize>([ProcessorStack<N>; CPU_COUNT - 1]);
+pub(crate) struct ProcessorStacks<const N: usize>([ProcessorStack<N>; CPU_CAPACITY - 1]);
 impl<const N: usize> ProcessorStacks<N> {
     pub(crate) const fn new() -> Self {
         assert!(N >= 128 * 1024 && N % PAGE == 0);
-        Self([const { ProcessorStack([const { AtomicU8::new(0) }; N]) }; CPU_COUNT - 1])
+        Self([const { ProcessorStack([const { AtomicU8::new(0) }; N]) }; CPU_CAPACITY - 1])
     }
 
     pub(crate) fn launch_all(&'static self) -> Option<()> {
         static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         if STARTED.swap(true, Relaxed) { return None; }
-        for (entry, stack) in self.0.iter().enumerate() {
+        for (entry, stack) in self.0.iter().take(ONLINE.load(Acquire).saturating_sub(1)).enumerate() {
             launch(entry + 1, &stack.0)?;
         }
         Some(())

@@ -65,8 +65,8 @@ pub(crate) enum RuntimeRequest {
     Activate { target: VcpuRef, enabled: bool },
     Page { vm: VmId, index: usize, writable: Option<bool> },
     HeapPages { vm: VmId, pages: u32 },
-    Capacity { vcpus: usize, cpu_mask: u32 },
-    Placement { vm: VmId, mask: u32 },
+    Capacity { vcpus: usize, cpu_mask: usize },
+    Placement { vm: VmId, mask: usize },
     Quantum { vm: VmId, ticks: u32 },
 }
 
@@ -93,8 +93,10 @@ impl RuntimeRequest {
             (REMAINING_COUNT, GrantRight::Schedule { vm, .. }) => Some(Self::Count(vm)),
             (SET_HEAP_PAGES, GrantRight::Namespace(vm)) => Some(Self::HeapPages { vm, pages: value }),
             (CAPACITY, GrantRight::Schedule { vcpus, cpu_mask, .. }) => Some(Self::Capacity { vcpus, cpu_mask }),
-            (SET_AFFINITY, GrantRight::Schedule { vm, cpu_mask, .. }) if value != 0 && value & !cpu_mask == 0 =>
-                Some(Self::Placement { vm, mask: value }),
+            (USE_GRANTED_CPUS, GrantRight::Schedule { vm, cpu_mask, .. }) if value == 0 && cpu_mask != 0 =>
+                Some(Self::Placement { vm, mask: cpu_mask }),
+            (SET_AFFINITY, GrantRight::Schedule { vm, cpu_mask, .. }) if value != 0 && usize::try_from(value).ok()? & !cpu_mask == 0 =>
+                Some(Self::Placement { vm, mask: usize::try_from(value).ok()? }),
             (SET_QUANTUM, GrantRight::Schedule { vm, .. }) if value != 0 =>
                 Some(Self::Quantum { vm, ticks: value }),
             _ => None,
@@ -352,6 +354,21 @@ mod tests {
         }
     }
     #[test]
+    fn grant_placement_includes_high_cpus_without_widening_a_subset() {
+        let mut table = RightTable::<2>::new();
+        let vm = VmId(0);
+        let cpu_mask = (1usize << 62) | 1;
+        table.install(1, GrantRight::Schedule { vm, vcpus: 1, cpu_mask }).unwrap();
+        assert_eq!(RuntimeRequest::decode(&table, USE_GRANTED_CPUS | 1, 0),
+            Some(RuntimeRequest::Placement { vm, mask: cpu_mask }));
+        assert_eq!(RuntimeRequest::decode(&table, USE_GRANTED_CPUS | 1, 1), None);
+        assert_eq!(RuntimeRequest::decode(&table, USE_GRANTED_CPUS, 0), None);
+        assert_eq!(RuntimeRequest::decode(&table, SET_AFFINITY | 1, 1),
+            Some(RuntimeRequest::Placement { vm, mask: 1 }));
+        assert_eq!(RuntimeRequest::decode(&table, SET_AFFINITY | 1, 2), None);
+    }
+
+    #[test]
     fn runtime_placement_and_capacity_require_the_referenced_scheduling_grant() {
         let mut right_table = RightTable::<4>::new();
         right_table.install(
@@ -367,7 +384,7 @@ mod tests {
         assert_eq!(RuntimeRequest::decode(&right_table, CAPACITY | 2, 0), Some(RuntimeRequest::Capacity { vcpus: 3, cpu_mask: 0b101 }));
         assert_eq!(RuntimeRequest::decode(&right_table, CAPACITY, 0), None);
         for mask in 0..8 {
-            let expected = matches!(mask, 1 | 4 | 5).then_some(RuntimeRequest::Placement { vm: VmId(0), mask });
+            let expected = matches!(mask, 1 | 4 | 5).then_some(RuntimeRequest::Placement { vm: VmId(0), mask: mask as usize });
             assert_eq!(RuntimeRequest::decode(&right_table, SET_AFFINITY | 2, mask), expected);
             assert_eq!(RuntimeRequest::decode(&right_table, SET_AFFINITY, mask), None);
         }

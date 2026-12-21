@@ -25,6 +25,7 @@ mod exec_arguments;
 mod dma_grant;
 mod workload_package;
 mod cpu_rendezvous;
+mod processor_discovery;
 mod cpu_run_queue;
 #[allow(dead_code)]
 mod vtd_iommu;

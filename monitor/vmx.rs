@@ -149,8 +149,8 @@ impl VmxHardware {
         }
         // All domains use the same restrictive speculation policy. The guests
         // cannot write MSRs. Preserve additional restrictions set by firmware.
-        static ENABLED: [core::sync::atomic::AtomicBool; super::CPU_COUNT] =
-            [const { core::sync::atomic::AtomicBool::new(false) }; super::CPU_COUNT];
+        static ENABLED: [core::sync::atomic::AtomicBool; super::CPU_CAPACITY] =
+            [const { core::sync::atomic::AtomicBool::new(false) }; super::CPU_CAPACITY];
         // Claim before the first hardware mutation. A partial setup cannot be retried.
         if ENABLED[crate::start_application_processors::current_index()?].swap(true, Relaxed) { return None; }
         write_msr(MsrWrite::RestrictSpeculation);

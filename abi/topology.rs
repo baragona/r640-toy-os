@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
-// Build-time CPU topology: number of monitor CPUs (SMP_CORES) and a const parser for numeric build settings.
-// Number of logical processors reserved for the monitor.
+// CPU storage capacity and numeric launch settings. Firmware selects the online CPUs.
+// The translation rendezvous reserves the top bit for closed admission.
 use crate::launch_config::LAUNCH;
-pub const CPU_COUNT: usize = settings(LAUNCH.smp_cores, [5])[0] as usize;
-const _: () = assert!(CPU_COUNT > 0 && CPU_COUNT <= 32);
+const CPU_LIMIT: u32 = settings(LAUNCH.smp_cores, [usize::BITS - 1])[0];
+pub const CPU_CAPACITY: usize = CPU_LIMIT as usize;
+const _: () = assert!(CPU_LIMIT > 0 && CPU_LIMIT < usize::BITS);
 pub const fn settings<const N: usize>(text: Option<&str>, default: [u32; N]) -> [u32; N] {
     let Some(text) = text else {
         return default;

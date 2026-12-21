@@ -24,7 +24,7 @@ pub(crate) enum GrantRight {
     Page { vm: VmId, index: usize },
     RpcEndpoint(EndpointIndex),
     Reply { endpoint_index: EndpointIndex, vcpu: VcpuId },
-    Schedule { vm: VmId, vcpus: usize, cpu_mask: u32 },
+    Schedule { vm: VmId, vcpus: usize, cpu_mask: usize },
     Wait,
     DeviceGrant { vm: VmId },
     PagePool(usize),

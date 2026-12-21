@@ -3,7 +3,7 @@
 use super::{
     ASSIGN_DEVICE, ASSIGN_MEMORY, ATTACH_PROCESS_VM, ATTACH_SERVICE_VM, BELLS, BIND_REPLY,
     CANCEL_MEMORY, RIGHT_TABLES, CHECK_TABLES, COMPANION_PROCESS, DOMAIN_KINDS, CONTAINER_EXEC_STATUS,
-    CONTAINER_OWNER, CONTAINER_TOKEN, CPU_COUNT, CPUID_EXIT, CREATE_CONTAINER, GrantRight,
+    CONTAINER_OWNER, CONTAINER_TOKEN, CPUID_EXIT, CREATE_CONTAINER, GrantRight,
     RightTable, DomainKind, ContainerGrants, ContainerId, DEVICE_HANDLE, DIAGNOSTIC, EPTS,
     EXEC_CONTAINER, handoff, EXEC_RUNNING, EXTRA_VMS, EndpointIndex, ExtendedPageTable,
     FIND_CONTROL, FIND_DEVICE, FIND_NAMESPACE, FIND_RPC_ENDPOINT, FREE_PAGE_POOL, ForkState,
@@ -76,7 +76,7 @@ pub(super) fn control_pending() -> bool {
 impl ResourceManagerState {
     pub(super) fn configure(&mut self, hw: &vmx::VmxHardware, capacities: [usize; ORIGINAL_VMS]) -> Option<()> {
         self.authority.install(WAIT_HANDLE as usize, GrantRight::Wait)?;
-        let all_cpus = u32::MAX >> (32 - CPU_COUNT);
+        let all_cpus = start_application_processors::cpu_mask();
         for (vm, vcpus) in capacities.into_iter().enumerate() {
             let cpu_mask = if DOMAIN_KINDS[vm] == DomainKind::NicDriver {
                 self.authority
@@ -524,7 +524,7 @@ impl ResourceManagerState {
                 _ => u32::MAX,
             },
             RuntimeRequest::Capacity { vcpus, cpu_mask } => {
-                secondary_result = cpu_mask;
+                secondary_result = u32::try_from(cpu_mask & 0xffff_ffff).ok()?;
                 u32::try_from(vcpus).ok()?
             }
             // Once a VMCS is attached to a CPU, changing its affinity requires

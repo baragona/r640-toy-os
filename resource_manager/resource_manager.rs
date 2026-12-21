@@ -18,6 +18,15 @@ fn issue(operation: u32, operand: u32) {
     assert_eq!(__cpuid_count(operation, operand).eax, 0);
 }
 
+// A missing override uses the whole grant, including high-numbered CPUs.
+fn place(schedule: u32, override_mask: u32) {
+    if override_mask == 0 {
+        issue(calls::USE_GRANTED_CPUS + schedule, 0);
+    } else {
+        issue(calls::SET_AFFINITY + schedule, override_mask);
+    }
+}
+
 #[track_caller]
 fn expect_rejection(operation: u32, operand: u32) {
     assert_eq!(__cpuid_count(operation, operand).eax, u32::MAX);
@@ -219,10 +228,9 @@ fn pair_available(pair: RuntimePair) -> bool {
 fn start_staged(pair: RuntimePair, pool: u32) -> Option<ContainerId> {
     let RuntimePair { application, service, endpoint } = pair;
     for (schedule, default) in [(application, 4), (service, 1)] {
-        let affinity = __cpuid_count(calls::CAPACITY.checked_add(schedule)?, 0).ebx;
         let quantum = scheduling_policy::QUANTA.get(usize::try_from(schedule).ok()?)
             .unwrap_or(scheduling_policy::QUANTA.get(default)?);
-        issue(calls::SET_AFFINITY + schedule, affinity);
+        place(schedule, 0);
         issue(calls::SET_QUANTUM + schedule, *quantum);
     }
     let owner = create_container(application, ContainerGrants::default());
@@ -279,7 +287,7 @@ fn configure_cpus() -> (CpuCounts, u32) {
         let grant = __cpuid_count(calls::CAPACITY + vm_index as u32, 0);
         assert!(grant.eax != u32::MAX && grant.ebx != 0);
         let mask = if LAUNCH.vm_cpu_masks.unwrap_or("").is_empty() {
-            grant.ebx
+            0
         } else {
             scheduling_policy::MASKS[vm_index]
         };
@@ -295,9 +303,9 @@ fn configure_cpus() -> (CpuCounts, u32) {
         if vm_index == 4 {
             linux_mask = mask;
         }
-        for (op, value) in [(calls::SET_AFFINITY, mask), (calls::SET_QUANTUM, quantum)] {
-            issue(op + vm_index as u32, value);
-        }
+        let schedule = vm_index as u32;
+        place(schedule, mask);
+        issue(calls::SET_QUANTUM + schedule, quantum);
     }
     (counts, linux_mask)
 }
@@ -521,7 +529,7 @@ fn launch_services(linux_mask: u32) -> (Option<ManagedProcess>, Option<ManagedPr
         for (schedule, quantum) in
             [(process, scheduling_policy::QUANTA[4]), (service, scheduling_policy::QUANTA[1])]
         {
-            issue(calls::SET_AFFINITY + schedule, linux_mask);
+            place(schedule, linux_mask);
             issue(calls::SET_QUANTUM + schedule, quantum);
         }
         let owner = create_container(
@@ -601,7 +609,7 @@ fn start_fork_pool(linux_mask: u32) {
     let masks = OVERRIDES.unwrap_or([linux_mask; FORK_VMS]);
     for (fork_vm, mask) in masks.into_iter().enumerate() {
         let schedule = guest_memory_layout::FORK_VM_SCHEDULE as u32 + fork_vm as u32;
-        issue(calls::SET_AFFINITY + schedule, mask);
+        place(schedule, mask);
         issue(calls::SET_QUANTUM + schedule, scheduling_policy::QUANTA[4]);
         reserve_page_pool(schedule);
         create_suspended(schedule, launch_packet_limits::MAIN, false);

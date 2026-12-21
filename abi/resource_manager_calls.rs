@@ -7,7 +7,9 @@ pub const HANDLE_BITS: u32 = 15;
 pub const HANDLE_MASK: u32 = (1 << HANDLE_BITS) - 1;
 pub const SET_QUANTUM: u32 = 0x4071_0000;
 pub const SET_AFFINITY: u32 = 0x4072_0000;
-// EAX returns the vCPU limit and EBX the allowed logical-core mask.
+// Select every CPU in this schedule grant, including those above bit 31.
+pub const USE_GRANTED_CPUS: u32 = 0x4073_0000;
+// EAX returns the vCPU limit and EBX the low 32 bits of the CPU mask.
 pub const CAPACITY: u32 = 0x4074_0000;
 pub const WAIT: u32 = 0x4076_0000;
 pub const WAIT_HANDLE: u32 = 5;

@@ -10,6 +10,7 @@ Subfolders: [boot/](boot/) (firmware handoff, CPU and PCI bring-up), [guest_memo
 - [fork_state.rs](fork_state.rs) — ownership and lifecycle of a reserved exec image.
 - [child_processes.rs](thread_group/child_processes.rs) — child process table and wait status for forked processes.
 - [cpu_rendezvous.rs](cpu_rendezvous.rs) — tracks CPUs using a VM's translations so they can be revoked.
+- [processor_discovery.rs](processor_discovery.rs) selects one enabled CPU per physical core from the firmware MADT. The boot CPU comes first. The rendezvous word leaves 63 CPU bits on x86-64. `SMP_CORES` can lower this ceiling.
 - [dma_grant.rs](dma_grant.rs) — guest-RAM-to-frame conversion for DMA. The [page table](guest_memory/page_table.rs) type is shared with EPT.
 - [exec_arguments.rs](exec_arguments.rs) — execve argument capture, interpreter lookup, /proc/self/exe and cmdline.
 - [exit_dispatch.rs](exit_dispatch.rs) — interrupt handling and emulated clock, CPU and random-word exits.

@@ -137,7 +137,8 @@ set `WORKER_CPU_MASKS` to one decimal bitmask per worker, in peer, second
 stream, loopback, then primary order. Omit groups with no workers. For
 example, with one peer worker and two primary workers, `2,4,4` assigns
 the peer worker to core 1 and both primary workers to core 2. Each mask
-must select at least one core and stay within `SMP_CORES`.
+must select at least one available core. Explicit masks address the first
+32 CPUs. Omit them to use the full CPU grant discovered at boot.
 
 A single-threaded subprocess can use `vfork` to launch another program
 in a free worker VM. The parent waits for descriptor inheritance and
