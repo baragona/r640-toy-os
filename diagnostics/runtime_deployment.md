@@ -330,3 +330,21 @@ that reservation, then accepted and reclaimed 128 pages.
 The private base now reserves 4 MiB per service for file contents. Lower
 budgets limit allocations within that pool. They do not reduce the RAM
 reservation. Larger database workloads still need a scalable backing pool.
+
+## Cold HTTP launch observation
+
+On December 21, QEMU/KVM booted base SHA-256
+`6cb30949029fad9b9e7baff8559ce6b56397606bdf4ff3ea03f20fe8b8fc3191`
+with 2 GiB and detected all 40 virtual CPUs. QEMU shared eight host CPU
+threads. The concurrent probe timed one cold launch with the host monotonic
+clock. It observed the start acknowledgement after 173.3 ms and verified
+the first complete HTTP response after 446.7 ms. This includes client
+preparation, image transfer, polling and scheduling. Neither timestamp
+identifies first user entry or accept. This single sample cannot establish
+a percentile or measure cloning.
+
+Seven HTTP servers ran together, followed by ten offline containers.
+Replacement, stale stop, duplicate address and survivor checks passed.
+The same boot rejected grants for 1025 files and 1025 pages separately,
+then accepted 1024 files and 1024 pages together. The monitor reported
+22 reclamations including rejected reservations.

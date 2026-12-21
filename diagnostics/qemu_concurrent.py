@@ -6,6 +6,7 @@ import fcntl
 import ipaddress
 import json
 import mmap
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -49,7 +50,15 @@ def exercise(args):
             raise RuntimeError(f"unexpected HTTP response for {token}")
         return {peer.rx, peer.tx}
 
+    # One host clock. Include upload and client polling. The manager reply
+    # does not prove user entry, and TCP handshake does not prove accept.
+    submitted = time.monotonic_ns()
     first = start(args.image[0])
+    started = time.monotonic_ns()
+    check(first)
+    responded = time.monotonic_ns()
+    print(json.dumps(dict(submitted_ns=submitted, started_observed_ns=started,
+                          http_observed_ns=responded, token=first[0])))
     expect(packet(Path(args.image[0][0]), Path(args.image[0][1])), 4)
     survivors = [start(source) for source in args.image[1:]]
     def check_all(containers):
