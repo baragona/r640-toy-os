@@ -71,5 +71,5 @@ pub const DUP_DISTINCT: u64 = 1 << 32;
 
 // SENDMSG appends little-endian fd words after its counted payload.
 // RECVMSG carries control capacity in the upper half of the flags word.
-// A rights reply ends with a count byte, with the high bit marking truncation.
+// A rights reply ends with a count byte followed by a separate flags byte.
 pub const RIGHTS_TRUNCATED: u8 = 0x80;

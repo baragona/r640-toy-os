@@ -90,7 +90,7 @@ const RPC_RESERVED_BYTES: usize = 4096
     - 8 * (3 + DESCRIPTIONS_PER_PAGE)
     - 4 * (9 + DESCRIPTIONS_PER_PAGE + PACKAGE_HANDLES * TABLES_PER_PAGE)
     - size_of::<AtomicU32>() * FILE_REFS
-    - MAX_FRAME - PATH_BYTES - 7;
+    - RPC_FRAME_BYTES - PATH_BYTES - 7;
 #[repr(C, align(4096))]
 pub struct RpcPage {
     published: AtomicU32,
@@ -111,7 +111,7 @@ pub struct RpcPage {
     pub file_table: PublishedValue<AtomicU16>,
     pub fork_parent_table: PublishedValue<AtomicU16>,
     pub mapped_files: [AtomicU32; FILE_REFS],
-    payload: [AtomicU8; MAX_FRAME],
+    payload: [AtomicU8; RPC_FRAME_BYTES],
     pub canary: AtomicU8,
     pub writer_closed: AtomicU8,
     pub waiting_for_reply: AtomicU8,
@@ -178,7 +178,7 @@ impl RpcPage {
             acknowledged: AtomicU32::new(0),
             interrupted: AtomicU64::new(0),
             length: AtomicU32::new(0),
-            payload: [const { AtomicU8::new(0) }; MAX_FRAME],
+            payload: [const { AtomicU8::new(0) }; RPC_FRAME_BYTES],
             canary: AtomicU8::new(0),
             writer_closed: AtomicU8::new(0),
             waiting_for_reply: AtomicU8::new(0),
@@ -203,7 +203,7 @@ impl RpcPage {
 fn retired_page_discards_messages_and_process_metadata() {
     let page = RpcPage::empty();
     page.published.store(1, Relaxed);
-    page.payload[MAX_FRAME - 1].store(42, Relaxed);
+    page.payload[RPC_FRAME_BYTES - 1].store(42, Relaxed);
     page.package_handles[0][0].store(5, Relaxed);
     page.file_table.store(513, Relaxed);
     page.fork_parent_table.store(257, Relaxed);

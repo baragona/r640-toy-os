@@ -446,9 +446,9 @@ impl SocketService<'_> {
                 effects.copied += 4;
             }
             if used != 0 || truncated {
-                self.reply[8 + effects.copied] =
-                    used as u8 | if truncated { RIGHTS_TRUNCATED } else { 0 };
-                effects.copied += 1;
+                self.reply[8 + effects.copied..].split_at_mut(2).0
+                    .copy_from_slice(&[used as u8, if truncated { RIGHTS_TRUNCATED } else { 0 }]);
+                effects.copied += 2;
             }
             n
         };

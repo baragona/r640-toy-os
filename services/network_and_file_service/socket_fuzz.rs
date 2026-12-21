@@ -1877,6 +1877,7 @@ fn socket_packets_and_ethernet_frames() {
         shared_file_mappings,
         epoll_registration_wakes_parked_waiter,
         zero_length_socket_reads,
+        full_descriptor_batch,
         empty_packet_releases_blocked_writer,
         packet_flags_and_descriptor_passing,
         inherited_directory_handles,
@@ -2040,6 +2041,38 @@ fn shared_file_mappings(service: &mut sockets::SocketService<'_>) {
     }
 }
 
+fn full_descriptor_batch(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::{CLOSE, RECVMSG, SENDMSG, SOCKETPAIR, RIGHTS_TRUNCATED};
+    let mut pair = || {
+        let (rc, data) = request(service, 0, [SOCKETPAIR, 1, 1, 0], &[]);
+        assert_eq!(rc, 0);
+        [0, 4].map(|i| u64::from(u32::from_le_bytes(data[i..i + 4].try_into().unwrap())))
+    };
+    let [tx, rx] = pair();
+    let [source, peer] = pair();
+    let word = u32::try_from(source).unwrap().to_le_bytes();
+    let mut body = vec![b'x'];
+    body.extend(word.repeat(253));
+    assert_eq!(request(service, 0, [SENDMSG, tx, 0, 1], &body).0, 1);
+    let (n, data) = request(service, 0, [RECVMSG, rx, 1032 << 32, 1], &[]);
+    assert_eq!(n, 1);
+    assert_eq!(data[0], b'x');
+    let (words, tag) = data[1..].split_last_chunk::<2>().unwrap();
+    let count = words.len() / 4;
+    assert!(count > 0);
+    if shared_memory_mappings::guest_memory_layout::EVENT_DESCRIPTORS >= 257 {
+        assert_eq!(count, 253);
+    }
+    assert_eq!(*tag, [count as u8, if count < 253 { RIGHTS_TRUNCATED } else { 0 }]);
+    for fd in words.chunks_exact(4) {
+        let fd = u64::from(u32::from_le_bytes(fd.try_into().unwrap()));
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    }
+    for fd in [tx, rx, source, peer] {
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    }
+}
+
 fn zero_length_socket_reads(service: &mut sockets::SocketService<'_>) {
     use service_request_encoding::{CLOSE, READ, RECVMSG, SENDMSG, SOCKETPAIR, SOCK_NONBLOCK};
     for kind in [1, 5] {
@@ -2056,8 +2089,8 @@ fn zero_length_socket_reads(service: &mut sockets::SocketService<'_>) {
         assert_eq!(request(service, 0, [READ, rx, 0, 0], &[]), (0, vec![]));
         let (n, control) = request(service, 0, [RECVMSG, rx, 24 << 32, 0], &[]);
         assert_eq!(n, 0);
-        assert_eq!(control.len(), 5);
-        assert_eq!(control[4], 1);
+        assert_eq!(control.len(), 6);
+        assert_eq!(&control[4..], &[1, 0]);
         let received = u32::from_le_bytes(control[..4].try_into().unwrap()) as u64;
         let remaining = if kind == 1 { (1, vec![b'x']) } else { (-11, vec![]) };
         assert_eq!(request(service, 0, [READ, rx, 0, 1], &[]), remaining);
@@ -2163,7 +2196,7 @@ fn packet_flags_and_descriptor_passing(service: &mut sockets::SocketService<'_>)
     assert_eq!(n, 1);
     assert_eq!(&data[..1], b"f");
     assert_eq!(&data[1..13], &received[1..]);
-    assert_eq!(&data[17..], &[1]);
+    assert_eq!(&data[17..], &[1, 0]);
     let got = u32::from_le_bytes(data[13..17].try_into().unwrap()) as u64;
     assert_eq!(request(service, 0, [service_request_encoding::FCNTL, got, 1, 0], &[]).0, 1);
     assert_eq!(request(service, 0, [service_request_encoding::WRITE, got, 0, 1], b"r").0, 1);

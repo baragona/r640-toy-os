@@ -99,7 +99,8 @@ pub const EVENT_OBJECTS: usize = LAUNCH.event_objects.resolve(
 pub const LOCAL_STREAM_BUFFERS: usize = LAUNCH.local_stream_buffers.resolve(EVENT_OBJECTS, EVENT_OBJECTS);
 // Includes each description, two watches, queued rights and discard tracking.
 // The service verifies the bound against the actual Rust types.
-pub const EVENT_METADATA_BYTES: usize = EVENT_OBJECTS * 512;
+const QUEUED_RIGHTS_BYTES: usize = EVENT_OBJECTS * RIGHTS_LIMIT * 4;
+pub const EVENT_METADATA_BYTES: usize = EVENT_OBJECTS * 512 + QUEUED_RIGHTS_BYTES;
 const EVENT_STORAGE_BYTES: usize = EVENT_METADATA_BYTES
     + LOCAL_STREAM_BUFFERS * (LOCAL_SOCKET_BYTES.next_multiple_of(4) + 8);
 pub const PIPE_BUFFERS: usize = LAUNCH.pipe_buffers.resolve(EVENT_DESCRIPTORS / 2, EVENT_OBJECTS / 2);
@@ -177,7 +178,9 @@ pub const SERVICE_STACK_BYTES: usize = if !LARGE_SERVICE_STACK { 0 }
         // Construction can hold both the service and its return value.
         // Include per-process open descriptions and descriptor tables as
         // well as event objects, whose budget is shared across processes.
-        let tables = PROCESS_TABLES * EVENT_DESCRIPTORS * 128;
+        // The stack guard policy leaves half the stack for nested calls.
+        // Account for both live copies of the per-object descriptor batches.
+        let tables = QUEUED_RIGHTS_BYTES + PROCESS_TABLES * EVENT_DESCRIPTORS * 128;
         // Each connection can carry two outbound TCP states and listener state.
         let stream_bytes = (1 + EXTRA_STREAM_CONNECTIONS) * 8192;
         service_stack_bytes(base, SOCKET_STACK_RESERVE + 2 * (EVENT_STORAGE_BYTES + tables + stream_bytes))
@@ -515,10 +518,11 @@ pub const PREFIX_BYTES: usize = 4;
 pub const REQUEST_LIMIT_BYTES: usize = 1024;
 // A local packet and its credentials, descriptor words and count must fit
 // in one reply. The request header is larger and sets the frame ceiling.
-const CONTROL_RESERVE: usize = 12 + 4 * RIGHTS_LIMIT + 1;
-const MAX_SOCKET_PAYLOAD: usize = FRAME_CAPACITY - 32;
-pub const LOCAL_SOCKET_BYTES: usize = LAUNCH.local_socket_bytes.resolve(256, MAX_SOCKET_PAYLOAD - CONTROL_RESERVE);
+const CONTROL_RESERVE: usize = 12 + 4 * RIGHTS_LIMIT + 2;
+// The RPC page layout checks that the selected payload and metadata fit together.
+pub const LOCAL_SOCKET_BYTES: usize = LAUNCH.local_socket_bytes.resolve(256, 4096 - 32 - CONTROL_RESERVE);
 pub const SOCKET_PAYLOAD: usize = maximum(&[1024, (LOCAL_SOCKET_BYTES + CONTROL_RESERVE).next_multiple_of(8)]);
+pub const RPC_FRAME_BYTES: usize = maximum(&[MAX_FRAME, 32 + SOCKET_PAYLOAD]);
 pub const REQUEST_BYTES: usize = PREFIX_START + PREFIX_BYTES;
 pub const RESPONSE_BYTES: usize = TOKEN_BYTES + PREFIX_BYTES;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1053,7 +1057,8 @@ pub fn command_index(pid: u32) -> Option<usize> {
     let index = CMDLINE_BASE + pid as usize;
     (pid != 0 && index < PROC_MAPS_INDEX).then_some(index)
 }
-pub const RIGHTS_LIMIT: usize = 8;
+/// Linux SCM_MAX_FD, per sendmsg.
+pub const RIGHTS_LIMIT: usize = 253;
 
 #[test]
 fn reserved_process_lookup_requires_one_matching_grant_in_any_position() {

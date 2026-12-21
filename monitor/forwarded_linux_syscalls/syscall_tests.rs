@@ -262,7 +262,7 @@ fn io_preserves_send_flags_and_advances_only_acknowledged_bytes() {
     assert_eq!(&control[28..], &[0; 4]);
     let mut both = sender.clone();
     both.extend_from_slice(&42i32.to_ne_bytes());
-    both.push(1);
+    both.extend([1, 0]);
     let mut rights = [0; RIGHTS_BYTES];
     assert_eq!(receive_control(&MAPPED, (base, 52), &both), Some((52, 0)));
     assert_eq!(send_rights(&MAPPED, base + 32, 20, &mut rights), Ok(4));
@@ -270,14 +270,14 @@ fn io_preserves_send_flags_and_advances_only_acknowledged_bytes() {
     assert_eq!(send_rights(&MAPPED, base, 20, &mut rights), Err(95));
     assert_eq!(send_rights(&MAPPED, usize::MAX, 20, &mut rights), Err(14));
     assert_eq!(receive_control(&MAPPED, (base, 32), &both), Some((32, 8)));
-    assert_eq!(receive_control(&MAPPED, (0, 0), &[RIGHTS_TRUNCATED]), Some((0, 8)));
+    assert_eq!(receive_control(&MAPPED, (0, 0), &[0, RIGHTS_TRUNCATED]), Some((0, 8)));
     let fds = [33u32, 16, 24, 17, 34].map(u32::to_ne_bytes).concat();
     let mut batch = fds.clone();
-    batch.push(5);
+    batch.extend([5, 0]);
     assert_eq!(receive_control(&MAPPED, (base, 40), &batch), Some((40, 0)));
     assert_eq!(send_rights(&MAPPED, base, 40, &mut rights), Ok(20));
     assert_eq!(&rights[..20], fds.as_slice());
-    batch[20] = 5 | RIGHTS_TRUNCATED;
+    batch[21] = RIGHTS_TRUNCATED;
     assert_eq!(receive_control(&MAPPED, (base, 36), &batch), Some((36, 8)));
     batch[20] = 6;
     assert_eq!(receive_control(&MAPPED, (base, 40), &batch), None);

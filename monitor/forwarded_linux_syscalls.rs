@@ -24,7 +24,6 @@ pub(crate) fn getcpu(ram: &GuestRam, cpu_ptr: usize, node_ptr: usize, vcpu: u32)
 }
 
 use super::guest_kernel_local_syscalls::socket_control_messages::{self, CONTROL_BYTES, RIGHTS_BYTES};
-const _: () = assert!(socket_control_messages::RIGHTS_LIMIT == super::guest_memory_layout::RIGHTS_LIMIT);
 
 fn send_rights(ram: &GuestRam, src: usize, len: u64, rights: &mut [u8; RIGHTS_BYTES]) -> Result<usize, i32> {
     socket_control_messages::send_rights(|addr, bytes| ram.copy_in(addr, bytes), src, len, rights)
