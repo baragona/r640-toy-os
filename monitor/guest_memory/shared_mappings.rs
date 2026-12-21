@@ -21,7 +21,7 @@ pub(super) const ENABLED: bool = guest_memory_layout::LAUNCH.auxiliary.has_fork_
 // private heap space. Larger requests borrow whole tables from the heap.
 // Initialization checks the actual image and per-process memory grant.
 pub(crate) const FRAME_COUNT: usize = LAUNCH.shared_memory_pages.resolve(
-    PAGES_PER_TABLE, super::HeapBudget::FULL.0 / PAGE,
+    guest_memory_layout::DEFAULT_SHARED_MEMORY_PAGES, super::HeapBudget::FULL.0 / PAGE,
 );
 const PAGES_PER_TABLE: usize = STACK_TOP / PAGE;
 pub(super) const TABLES: usize = FRAME_COUNT.div_ceil(PAGES_PER_TABLE);

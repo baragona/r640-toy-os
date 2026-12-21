@@ -79,18 +79,65 @@ use process_state::PublishedValue;
 // A service can back different windows in multiple processes. Its aggregate
 // file pool is bounded by the frame index and control-page space, independently
 // of how many pages one process can map at once.
-pub const FILE_PAGES: usize = LAUNCH.shared_file_pages.resolve(0, u16::MAX as usize);
+const fn default_file_pages(mounts: [usize; 3], window: usize, capacity: usize) -> usize {
+    // A private snapshot needs space for both the original and its copy.
+    // Every service uses the same RPC layout, including those without a mount.
+    let mut pages = 0;
+    let mut remaining = mounts.as_slice();
+    while let [size, rest @ ..] = remaining {
+        let half = *size / 2;
+        if half != 0 && (pages == 0 || half < pages) {
+            pages = half;
+        }
+        remaining = rest;
+    }
+    if pages > window { pages = window; }
+    if pages > capacity { pages = capacity; }
+    pages
+}
+
+const fn mount_pages(mib: Option<&str>) -> usize {
+    budget(mib, 0, MAX_TMPFS_MIB).checked_mul(1024 * 1024 / 4096).expect("tmpfs page count overflow")
+}
+
+// One x86-64 leaf table covers the gap below the executable.
+pub const DEFAULT_SHARED_MEMORY_PAGES: usize = 4096 / size_of::<u64>();
+const FILE_REF_CAPACITY: usize = {
+    let counters = RPC_SPARE_BYTES / size_of::<AtomicU32>() * SOCKET_ENDPOINTS;
+    let limit = u16::MAX as usize;
+    if counters < limit { counters } else { limit }
+};
+pub const FILE_PAGES: usize = LAUNCH.shared_file_pages.resolve(
+    default_file_pages(
+        [
+            mount_pages(LAUNCH.workload_tmpfs_mib),
+            mount_pages(LAUNCH.peer_tmpfs_mib),
+            mount_pages(LAUNCH.loopback_tmpfs_mib),
+        ],
+        LAUNCH.shared_memory_pages.resolve(DEFAULT_SHARED_MEMORY_PAGES, usize::MAX),
+        FILE_REF_CAPACITY,
+    ),
+    FILE_REF_CAPACITY,
+);
+
+#[test]
+fn file_mapping_budget_leaves_room_for_the_source_and_fits_the_control_pages() {
+    assert_eq!(default_file_pages([0; 3], 512, 1000), 0);
+    assert_eq!(default_file_pages([0, 256, 4096], 512, 1000), 128);
+    assert_eq!(default_file_pages([4096, 0, 0], 512, 1000), 512);
+    assert_eq!(default_file_pages([0, 0, 4096], 512, 300), 300);
+}
 // Internal MAP_TMPFS mode, distinct from shared permission bits.
 pub const PRIVATE_SNAPSHOT: u64 = 1 << 32;
 const PATH_BYTES: usize = 256;
 const FILE_REFS: usize = FILE_PAGES.div_ceil(SOCKET_ENDPOINTS);
 // Keep every byte addressable, including the unused tail. Guest writers
 // can fill padding too. Group fields by alignment and reject any hidden gap.
-const RPC_RESERVED_BYTES: usize = 4096
+const RPC_SPARE_BYTES: usize = 4096
     - 8 * (3 + DESCRIPTIONS_PER_PAGE)
     - 4 * (9 + DESCRIPTIONS_PER_PAGE + PACKAGE_HANDLES * TABLES_PER_PAGE)
-    - size_of::<AtomicU32>() * FILE_REFS
     - RPC_FRAME_BYTES - PATH_BYTES - 7;
+const RPC_RESERVED_BYTES: usize = RPC_SPARE_BYTES - size_of::<AtomicU32>() * FILE_REFS;
 #[repr(C, align(4096))]
 pub struct RpcPage {
     published: AtomicU32,

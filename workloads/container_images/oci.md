@@ -184,7 +184,11 @@ Explicit PROT_NONE reservations still defer allocation.
 fills one 2 MiB page table below the image. Larger windows use whole page
 tables from the top of the process memory budget. Leave space for the
 executable, private heap and supervisor mappings.
-`SHARED_FILE_PAGES` reserves backing in each sufficiently large tmpfs.
+Mounted tmpfs files support shared mappings and private snapshots by
+default. Each service reserves up to one mapping window, bounded by the
+space for reference counts and half the smallest mounted tmpfs so a
+snapshot and its source can coexist. Without a mounted tmpfs the default
+reservation is zero. `SHARED_FILE_PAGES` overrides the reservation.
 The backing can be larger than one window when several processes map
 different files. Leave room in the tmpfs for ordinary files as well.
 

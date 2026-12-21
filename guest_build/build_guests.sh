@@ -131,6 +131,8 @@ for image in $images; do (
             export CONTAINER_TMPFS_PATH_BYTES=${WORKLOAD_TMPFS_PATH_BYTES:-}
         fi
     fi
+    # Keep deployment-wide mount budgets identical in every RPC layout.
+    peer_mib=${PEER_TMPFS_MIB:-}
     role=$image
     files=$WORKLOAD_FILES
     executable=$LINUX_EXECUTABLE
@@ -143,7 +145,7 @@ for image in $images; do (
                 PEER_PROGRAM=$LOOPBACK_PROGRAM
                 PEER_LISTEN_PORT=$primary_port
                 PEER_TMPFS_PATH=${LOOPBACK_TMPFS_PATH:-}
-                PEER_TMPFS_MIB=${LOOPBACK_TMPFS_MIB:-}
+                peer_mib=${LOOPBACK_TMPFS_MIB:-}
                 unset PEER_RUNTIME_DIR CONTAINER_WAIT_FOR_PEER ;;
         esac
     fi
@@ -152,7 +154,8 @@ for image in $images; do (
         PEER_PROGRAM=$SECOND_STREAM_PROGRAM
         PEER_IPV4=$SECOND_STREAM_IPV4
         PEER_LISTEN_PORT=$SECOND_STREAM_PORT
-        unset PEER_RUNTIME_DIR PEER_TMPFS_PATH PEER_TMPFS_MIB CONTAINER_WAIT_FOR_PEER
+        peer_mib=
+        unset PEER_RUNTIME_DIR PEER_TMPFS_PATH CONTAINER_WAIT_FOR_PEER
     fi
     if [ "$image" = peer-service ] || [ "$image" = second-service ] || [ "$image" = loopback-service ]; then
         test "$LINUX_MODE" = container
@@ -184,7 +187,7 @@ PYNET
             export CONTAINER_RUNTIME_DIR=$PEER_RUNTIME_DIR
         fi
         mount=${PEER_TMPFS_PATH:-}
-        mib=${PEER_TMPFS_MIB:-}
+        mib=$peer_mib
         role=service
         files=$PEER_IMAGE_FILES
         executable=${PEER_PROGRAM##*/}
