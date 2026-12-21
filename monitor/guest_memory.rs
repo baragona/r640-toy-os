@@ -287,7 +287,8 @@ const _: () = assert!(LINUX_END / STACK_TOP + FILE_BANKS <= 512 * EPT_DIRECTORIE
 const _: () = assert!(!HAS_JIT_RESERVATION || LINUX_END / STACK_TOP + FILE_BANKS <= jit_reservation::BASE / STACK_TOP);
 
 #[repr(C, align(4096))]
-struct EptLeafTable([AtomicLeaf; 512]);
+pub(crate) struct EptLeafTable([AtomicLeaf; 512]);
+const _: () = assert!(size_of::<EptLeafTable>() == PAGE);
 impl EptLeafTable {
     const fn empty() -> Self { Self([const { AtomicLeaf::empty() }; 512]) }
 }
@@ -646,8 +647,8 @@ impl GuestRam {
         self.10.wait(|storage| storage.filter(|grant| grant.data.len() == mem))
     }
     pub(crate) fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.9 }
-    pub(crate) fn mount_runtime_files(&self, directory: &[u8], payload: &[u8], ipv4: [u8; 4], listen_port: Option<core::num::NonZeroU16>, writable_pages: u64) -> Option<()> {
-        self.rpc_endpoints().runtime_files.wait(|files| files.install(directory, payload, ipv4, listen_port, writable_pages))
+    pub(crate) fn mount_runtime_files(&self, directory: &[u8], payload: &[u8], limits: toy_abi::image_handoff::ImageLimits) -> Option<()> {
+        self.rpc_endpoints().runtime_files.wait(|files| files.install(directory, payload, limits))
     }
 
     pub(crate) fn has_image_files(&self) -> bool {
@@ -1427,6 +1428,9 @@ pub(crate) struct ExtendedPageTable {
     directories: [EptDirectory; EPT_DIRECTORIES],
     storage: Option<StorageGrant>,
     grant_base: usize,
+    #[cfg(not(test))]
+    ram: &'static [EptLeafTable],
+    #[cfg(test)]
     ram: [EptLeafTable; LINUX_END / STACK_TOP],
     #[cfg(test)]
     views: Option<&'static FileViews>,
@@ -1449,6 +1453,9 @@ impl ExtendedPageTable {
             directories: [const { EptDirectory::empty() }; EPT_DIRECTORIES],
             storage: None,
             grant_base: super::resource_manager_calls::PAGE_WINDOW,
+            #[cfg(not(test))]
+            ram: &[],
+            #[cfg(test)]
             ram: [const { EptLeafTable::empty() }; LINUX_END / STACK_TOP],
             #[cfg(test)]
             views: None,
@@ -1456,6 +1463,30 @@ impl ExtendedPageTable {
             shared_bank: None,
         } }
     }
+    // Service storage owns its own leaf tables. The service EPT only
+    // needs low memory and the separate RPC and stream window.
+    fn leaf_count(kind: DomainKind) -> usize {
+        match kind {
+            DomainKind::ResourceManager | DomainKind::NicDriver => 1,
+            DomainKind::Service => 2,
+            DomainKind::Process(_) => LINUX_END / STACK_TOP,
+        }
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn reserve_leaves(
+        &mut self, kind: DomainKind,
+        allocate: &mut impl FnMut(usize) -> Option<&'static mut [AtomicU8]>,
+        into_tables: fn(&'static mut [AtomicU8]) -> Option<&'static mut [EptLeafTable]>,
+    ) -> Option<()> {
+        if !self.ram.is_empty() { return None; }
+        let count = Self::leaf_count(kind);
+        let tables = into_tables(allocate(count.checked_mul(PAGE)?)?)?;
+        if tables.len() != count { return None; }
+        self.ram = tables;
+        Some(())
+    }
+
     pub(crate) fn pointer(&self) -> u64 {
         self.root.addr() | (3 << 3) | 6
     }
@@ -1466,7 +1497,7 @@ impl ExtendedPageTable {
         if index >= GRANT_PAGE_COUNT { return None; }
         let address = self.grant_base.checked_add(index.checked_mul(PAGE)?)?;
         let page = address / PAGE;
-        let leaf = &self.ram[0].0[page];
+        let leaf = &self.ram.first()?.0[page];
         let next = match writable {
             Some(write) => HostFrame::ram(ram, GuestPhysAddr(address))?.leaf(if write { EptPermissions::Write } else { EptPermissions::Read }),
             None => EptLeaf::EMPTY,
@@ -1488,7 +1519,7 @@ impl ExtendedPageTable {
             return None;
         }
         for page in (addr..end).step_by(PAGE) {
-            let leaf = &mut self.ram[page / STACK_TOP].0[(page % STACK_TOP) / PAGE];
+            let leaf = &self.ram.get(page / STACK_TOP)?.0[(page % STACK_TOP) / PAGE];
             if leaf.get() != EptLeaf::EMPTY {
                 return None;
             }

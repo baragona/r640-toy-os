@@ -122,6 +122,7 @@ fn runtime_file_ids_exclude_hidden_extents_and_non_files() {
 pub(super) struct RuntimeFiles {
     bytes: [u8; toy_abi::resource_manager_calls::IMPORT_BYTES],
     writable_pages: u64,
+    writable_files: u64,
     ipv4: [u8; 4],
     listen_port: u16,
     directory_len: usize,
@@ -132,13 +133,16 @@ impl RuntimeFiles {
     pub(super) const EMPTY: Self = Self {
         bytes: [0; toy_abi::resource_manager_calls::IMPORT_BYTES],
         writable_pages: 0,
+        writable_files: 0,
         ipv4: [0; 4],
         listen_port: 0,
         directory_len: 0,
         used: 0,
     };
 
-    pub(super) fn install(&mut self, directory: &[u8], payload: &[u8], ipv4: [u8; 4], listen_port: Option<core::num::NonZeroU16>, writable_pages: u64) -> Option<()> {
+    pub(super) fn install(&mut self, directory: &[u8], payload: &[u8], limits: toy_abi::image_handoff::ImageLimits) -> Option<()> {
+        let toy_abi::image_handoff::ImageLimits { writable_pages, writable_files, ipv4, listen_port, .. } = limits;
+        if usize::try_from(writable_files).ok()? > toy_abi::guest_layout::RUNTIME_TMPFS_FILES { return None; }
         if writable_pages > toy_abi::guest_layout::RUNTIME_TMPFS_PAGES as u64 { return None; }
         if self.is_mounted() { return None; }
         let view = toy_abi::image_directory::ImageDirectoryView::parse(directory, payload.len() as u64)?;
@@ -149,6 +153,7 @@ impl RuntimeFiles {
         contents.copy_from_slice(payload);
         self.directory_len = directory.len();
         self.writable_pages = writable_pages;
+        self.writable_files = writable_files;
         self.ipv4 = ipv4;
         self.listen_port = listen_port.map_or(0, core::num::NonZeroU16::get);
         self.used = used;
@@ -174,6 +179,7 @@ impl RuntimeFiles {
         let bytes = self.directory_len.to_le_bytes().into_iter()
             .chain((self.used - self.directory_len).to_le_bytes())
             .chain(self.writable_pages.to_le_bytes())
+            .chain(self.writable_files.to_le_bytes())
             .chain(self.ipv4)
             .chain(self.listen_port.to_le_bytes())
             .chain(self.bytes[..self.directory_len].iter().copied());
@@ -184,6 +190,7 @@ impl RuntimeFiles {
         self.bytes[..self.used].fill(0);
         self.used = 0;
         self.writable_pages = 0;
+        self.writable_files = 0;
         self.ipv4 = [0; 4];
         self.listen_port = 0;
         self.directory_len = 0;

@@ -194,7 +194,11 @@ outside the tmpfs grant. It assigns regular file IDs in the same order used
 for monitor reads and mappings. End-to-end shared library loading still
 needs a dynamic workload. The gateway and pool capacity remain build settings.
 The monitor rejects requests exceeding the private file pool. Each service
-limits tmpfs data to the accepted writable page budget. Metadata and
+limits tmpfs data to the accepted writable page budget (up to 1024 pages).
+The optional budget.writable_files limits live temporary file inodes,
+including unlinked open files. It defaults to the runtime file capacity
+(1024 with the default descriptor budget). Zero grants no file creation.
+Metadata and
 allocator links are separate. Cloning remains open.
 
 ## Stop and reuse
@@ -257,7 +261,8 @@ and service storage. Only backed pairs receive schedule, namespace, RPC
 and page pool rights. CPU count controls execution independently.
 Schedule and namespace selectors use 15 bits, including the schedule
 packed into CREATE_VM. The monitor still reserves static VM metadata.
-RUNTIME_EPT_LEAF_MIB budgets the two sets of EPT leaf tables per extra
+Firmware allocates RAM leaf tables when it provisions a VM at boot.
+RUNTIME_EPT_LEAF_MIB budgets the two static file alias views per extra
 pair. The default 64 MiB covers 128 extra pairs with 128 MiB address
 spaces. Other VM metadata and guest RAM cost additional memory.
 Increasing RAM after boot does not grow those tables.
@@ -322,6 +327,6 @@ One requested a single 4 KiB page and the other requested two. Replacement
 and survivor checks passed. The same boot rejected 129 pages, reclaimed
 that reservation, then accepted and reclaimed 128 pages.
 
-The private base reserves 512 KiB per service for file contents. Lower
+The private base now reserves 4 MiB per service for file contents. Lower
 budgets limit allocations within that pool. They do not reduce the RAM
 reservation. Larger database workloads still need a scalable backing pool.

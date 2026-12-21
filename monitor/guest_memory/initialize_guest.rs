@@ -49,6 +49,9 @@ impl ExtendedPageTable {
         &mut self, ram: &GuestRam, domain_kind: DomainKind, elf: &[u8],
         resolve: impl Fn(&[u8]) -> Option<&'a [u8]>,
     ) -> Option<usize> {
+        if self.ram.len() < Self::leaf_count(domain_kind) || ram.limit() / STACK_TOP > self.ram.len() {
+            return None;
+        }
         self.grant_base = if domain_kind.uses_guest_kernel() {
             PROCESS_GRANT_BASE
         } else {
@@ -99,7 +102,7 @@ impl ExtendedPageTable {
             self.pointers.link(i, self.directories.get(i)?);
         }
         for n in 0..ram.limit() / STACK_TOP {
-            self.directories[n / 512].link_leaves(n % 512, &self.ram[n]);
+            self.directories[n / 512].link_leaves(n % 512, self.ram.get(n)?);
         }
         if let Some(mappings) = ram.shared().filter(|_| domain_kind.uses_guest_kernel()) {
             let window = ram.shared_range();
@@ -144,14 +147,14 @@ impl ExtendedPageTable {
 
     fn install_guest_kernel_pages(&mut self, ram: &GuestRam, domain_kind: DomainKind) -> Option<()> {
         if domain_kind.uses_guest_kernel() {
-            self.ram[0].0[CLOCK_PAGE / PAGE].set(HostFrame::clock());
-            self.ram[0].0[VDSO / PAGE].set(HostFrame::vdso());
+            self.ram.first()?.0[CLOCK_PAGE / PAGE].set(HostFrame::clock());
+            self.ram.first()?.0[VDSO / PAGE].set(HostFrame::vdso());
             for addr in [CLOCK_PAGE, VDSO] {
                 ram.word(guest_pte_address(GuestVirtAddr(addr)), GuestPage::Read.encode(GuestPhysAddr(addr)));
             }
-            self.ram[0].0[GUEST_KERNEL_ENTRY / PAGE].set(HostFrame::guest_kernel_code());
+            self.ram.first()?.0[GUEST_KERNEL_ENTRY / PAGE].set(HostFrame::guest_kernel_code());
             for index in 2..5 {
-                self.ram[0].0[GUEST_KERNEL_ENTRY / PAGE + index].set(HostFrame::guest_kernel_data(index)?);
+                self.ram.first()?.0[GUEST_KERNEL_ENTRY / PAGE + index].set(HostFrame::guest_kernel_data(index)?);
             }
             self.map(ram, GUEST_KERNEL_ENTRY + PAGE, GUEST_KERNEL_STACK_TOP, EptPermissions::Write)?;
             self.map(ram, SIGNAL_ACTIONS, SIGNAL_ACTIONS + PAGE, EptPermissions::Write)?;
@@ -405,7 +408,7 @@ impl ExtendedPageTable {
                         let data = views.data.get(table_index)?;
                         let exec = views.exec.get(table_index)?;
                         let prefix = heap.saturating_sub(table_index * STACK_TOP) / PAGE;
-                        for (leaf, initial) in data.0.iter().zip(&self.ram[table_index].0).take(prefix) {
+                        for (leaf, initial) in data.0.iter().zip(&self.ram.get(table_index)?.0).take(prefix) {
                             leaf.set(initial.get());
                         }
                         self.directories[table_index / 512].link_leaves(table_index % 512, data);
@@ -420,7 +423,7 @@ impl ExtendedPageTable {
                 } else {
                     // Fixed tables cannot be edited by the running process.
                     HostFrame::visit_heap(ram, heap, end, |page, host_frame| {
-                        let leaf = &self.ram[page / STACK_TOP].0[(page % STACK_TOP) / PAGE];
+                        let leaf = &self.ram.get(page / STACK_TOP)?.0[(page % STACK_TOP) / PAGE];
                         if leaf.get() != EptLeaf::EMPTY { return None; }
                         leaf.set(host_frame.leaf(EptPermissions::Write));
                         ram.1[page / PAGE].store(0, Relaxed);
@@ -435,7 +438,7 @@ impl ExtendedPageTable {
     fn install_shared_grants(&mut self, ram: &GuestRam, domain_kind: DomainKind) -> Option<()> {
         for region_index in 0..guest_memory_layout::REGION_PAGES {
             if let Some(leaf) = HostFrame::control(ram, domain_kind, region_index) {
-                let entry = &self.ram[0].0[guest_memory_layout::REGION_BASE / PAGE + region_index];
+                let entry = &self.ram.first()?.0[guest_memory_layout::REGION_BASE / PAGE + region_index];
                 entry.set(leaf);
                 debug_assert_eq!(entry.get().bits() & 7, EptPermissions::Read as u64);
             }
@@ -443,7 +446,7 @@ impl ExtendedPageTable {
         if domain_kind == DomainKind::Service {
             if ram.limit() != STACK_TOP { return None; }
             self.map(ram, SOCKET_TABLE, SOCKET_TABLE + PAGE, EptPermissions::Read)?;
-            self.directories[0].link_leaves(1, &self.ram[1]);
+            self.directories[0].link_leaves(1, self.ram.get(1)?);
             ram.word(0x3000 + 8, SOCKET_TABLE as u64 | 0x27);
             for i in 0..512 {
                 let access = if i < guest_memory_layout::SOCKET_ENDPOINTS { GuestPage::Read }
@@ -459,7 +462,7 @@ impl ExtendedPageTable {
                         let address = guest_memory_layout::STREAM_BASE + page * PAGE;
                         let page_index = (address - STACK_TOP) / PAGE;
                         let access = if peer { GuestPage::Read } else { GuestPage::Write };
-                        self.ram[1].0[page_index].set(leaf);
+                        self.ram.get(1)?.0[page_index].set(leaf);
                         ram.word(SOCKET_TABLE + page_index * 8, access.encode(GuestPhysAddr(address)));
                     }
                 }
@@ -469,7 +472,7 @@ impl ExtendedPageTable {
             for page_index in 0..direction.pages() {
                 if let Some(leaf) = HostFrame::rpc_page(ram, domain_kind, direction, page_index) {
                     let address = direction.address() + page_index * PAGE;
-                    let entry = &self.ram[address / STACK_TOP].0[address % STACK_TOP / PAGE];
+                    let entry = &self.ram.get(address / STACK_TOP)?.0[address % STACK_TOP / PAGE];
                     entry.set(leaf);
                     let writer = direction.guest_writer() == Some(domain_kind);
                     debug_assert_eq!(entry.get().bits() & 7,

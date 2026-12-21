@@ -63,6 +63,7 @@ mod runtime_directory {
         length: usize,
         payload_bytes: u64,
         writable_pages: u64,
+        writable_files: usize,
         ipv4: [u8; 4],
         listen_port: u16,
         directory: [u8; IMPORT_BYTES],
@@ -82,7 +83,7 @@ mod runtime_directory {
         unsafe { items.assume_init_mut() }
     }
 
-    pub(crate) fn take_directory() -> Option<(ImageDirectory, u64)> {
+    pub(crate) fn take_directory() -> Option<(ImageDirectory, u64, usize)> {
         static TAKEN: AtomicBool = AtomicBool::new(false);
         assert!(!TAKEN.swap(true, Ordering::Relaxed));
         let location = core::ptr::addr_of_mut!(super::service_directory).cast::<DirectoryWorkspace>();
@@ -104,7 +105,7 @@ mod runtime_directory {
             directories: initialize(&mut workspace.directories, (0, "")),
             executables: initialize(&mut workspace.executables, ""),
         };
-        Some((storage.mount(&directory, b"/").expect("invalid image metadata"), workspace.writable_pages))
+        Some((storage.mount(&directory, b"/").expect("invalid image metadata"), workspace.writable_pages, workspace.writable_files))
     }
 }
 

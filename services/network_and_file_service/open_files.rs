@@ -256,6 +256,7 @@ pub(crate) struct OpenFiles {
     references: [usize; DESCRIPTIONS],
     process: usize,
     pipes: [named_pipe::NamedPipe; NAMED_PIPES],
+    writable_files: usize,
     temporary: [tmpfs_file_storage::TemporaryFile; TEMP_FILES],
     blocks: tmpfs_file_storage::TmpfsBlocks<BACKING_BLOCKS>,
     // umask affects the mode returned by stat. It never authorizes file access.
@@ -344,9 +345,10 @@ impl OpenFiles {
     pub(crate) fn with_packages(packages: crate::shared_memory_mappings::guest_memory_layout::PackageDescriptorPool<'static>) -> Self {
         #[cfg(not(test))]
         let mut files = match crate::file_storage_mappings::take_directory() {
-            Some((image, pages)) => {
+            Some((image, pages, writable_files)) => {
                 let mut files = Self::for_image(image, WritableStorage::new());
                 files.blocks.limit_pages(pages).expect("invalid runtime storage grant");
+                files.writable_files = writable_files;
                 files
             }
             None => Self::new(),
@@ -377,6 +379,7 @@ impl OpenFiles {
             blocks: tmpfs_file_storage::TmpfsBlocks::new(storage.blocks),
             databases: storage.databases,
             pipes: [const { named_pipe::NamedPipe::new() }; NAMED_PIPES],
+            writable_files: TEMP_FILES,
             temporary: [const { tmpfs_file_storage::TemporaryFile::empty() }; TEMP_FILES],
             masks: [0o022; PROCESS_TABLES],
             directories: [WorkingDirectory::Image(image.cwd); PROCESS_TABLES],
@@ -741,7 +744,7 @@ impl OpenFiles {
     }
 
     fn free_inode(&self) -> Option<usize> {
-        self.temporary.iter().enumerate().position(|(i, file)| file.name().is_empty()
+        self.temporary.iter().take(self.writable_files).enumerate().position(|(i, file)| file.name().is_empty()
             && !self.descriptions.iter().flatten().any(|h| h.node == FileNode::Temporary(i)))
     }
 

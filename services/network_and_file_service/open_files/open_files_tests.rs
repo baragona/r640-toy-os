@@ -1449,3 +1449,18 @@ fn mounted_directory_keeps_payload_ids_across_links_and_directories() {
     let fd = files.open(u64::from(AT_FDCWD), b"/empty", 0x10000);
     assert_eq!(files.directory_name(fd as u64), Some(b"/empty".as_slice()));
 }
+
+#[test]
+fn file_budget_counts_unlinked_open_files_until_last_close() {
+    let mut files = OpenFiles::new();
+    let cwd = u64::from(AT_FDCWD);
+    let create = |files: &mut OpenFiles| files.create_temp(cwd, b"/tmp/name", 0xc2, 0o600);
+    files.writable_files = 0;
+    assert_eq!(create(&mut files), Some(-28));
+    files.writable_files = 1;
+    assert_eq!(create(&mut files), Some(FILE_FD as i64));
+    assert_eq!(files.unlink(b"/tmp/name"), 0);
+    assert_eq!(create(&mut files), Some(-28));
+    assert_eq!(files.close(FILE_FD), 0);
+    assert_eq!(create(&mut files), Some(FILE_FD as i64));
+}

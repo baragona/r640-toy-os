@@ -165,7 +165,7 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
         unsafe { base.write_bytes(0, len) };
         // SAFETY: the mapped, initialized bank is permanently reserved and has no other Rust references.
         Some(unsafe { core::slice::from_raw_parts_mut(base, len) })
-    }).is_none() { return Status::OUT_OF_RESOURCES; }
+    }, ept_leaf_tables).is_none() { return Status::OUT_OF_RESOURCES; }
     tables.root[0].store(tables.pointers.as_ptr() as u64 | 3, Relaxed);
     if let Err(status) = boot.prepare() {
         return status;
@@ -187,6 +187,20 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable)
             Err((_, status)) => return status,
         }
     }
+}
+
+// Consume the exclusive, zeroed firmware allocation before any EPT
+// pointer is published. The monitor never maps these pages into a guest.
+#[allow(unsafe_code)]
+fn ept_leaf_tables(bytes: &'static mut [AtomicU8]) -> Option<&'static mut [guest_memory::EptLeafTable]> {
+    let count = bytes.len().checked_div(size_of::<guest_memory::EptLeafTable>())?;
+    let ptr = bytes.as_mut_ptr().cast::<guest_memory::EptLeafTable>();
+    if !ptr.is_aligned() || !bytes.len().is_multiple_of(size_of::<guest_memory::EptLeafTable>()) {
+        return None;
+    }
+    // SAFETY: the aligned slice contains exactly count full tables of
+    // AtomicU64 words. All bit patterns are valid and no byte alias survives.
+    Some(unsafe { core::slice::from_raw_parts_mut(ptr, count) })
 }
 
 // This token is private to EFI entry. A successful exit consumes it.

@@ -9,6 +9,7 @@ use serde::Deserialize;
 pub struct LaunchBudget {
     pub memory_pages: NonZeroU64,
     pub writable_pages: u64,
+    pub writable_files: Option<u64>,
     pub vcpus: NonZeroU64,
 }
 

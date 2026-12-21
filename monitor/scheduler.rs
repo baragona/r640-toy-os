@@ -246,7 +246,9 @@ fn service_image(vm: usize) -> Option<&'static [u8]> {
 
 pub(crate) fn reserve_guest_memory(
     mut allocate: impl FnMut(usize) -> Option<&'static mut [AtomicU8]>,
+    into_tables: fn(&'static mut [AtomicU8]) -> Option<&'static mut [guest_memory::EptLeafTable]>,
 ) -> Option<()> {
+    MANAGER.wait(|manager| manager.ept.reserve_leaves(DomainKind::ResourceManager, &mut allocate, into_tables))?;
     manager_dispatch::MANAGER_RAM.bind_low_memory(allocate(guest_memory::STACK_TOP)?)?;
     let required = guest_memory::PAGE_POOLS.checked_sub(guest_memory_layout::RUNTIME_EXTRA_PAIRS)?;
     for index in 0..required {
@@ -254,6 +256,7 @@ pub(crate) fn reserve_guest_memory(
     }
     for (vm, (role, ram)) in DOMAIN_KINDS.iter().zip(&RAM).enumerate() {
         if vm >= UPSTREAM_PROCESS && guest_memory_layout::RUNTIME_EXTRA_PAIRS != 0 { break; }
+        EPTS.get(vm)?.wait(|ept| ept.reserve_leaves(*role, &mut allocate, into_tables))?;
         ram.bind_low_memory(allocate(guest_memory::STACK_TOP)?)?;
         if *role != DomainKind::Service {
             continue;
@@ -270,7 +273,12 @@ pub(crate) fn reserve_guest_memory(
             let (process_low, service_low) = frames.split_at_mut_checked(guest_memory::STACK_TOP)?;
             RAM.get(app)?.bind_low_memory(process_low)?;
             ram.bind_low_memory(service_low)?;
-            if manager.storage.provision(ram, image, &mut allocate).is_none()
+            let mut provision = |vm: usize| {
+                let role = *DOMAIN_KINDS.get(vm)?;
+                EPTS.get(vm)?.wait(|ept| ept.reserve_leaves(role, &mut allocate, into_tables))
+            };
+            if provision(app).is_none() || provision(service).is_none()
+                || manager.storage.provision(ram, image, &mut allocate).is_none()
                 || guest_memory::reserve_page_pool(index, &mut allocate).is_none()
             {
                 break;

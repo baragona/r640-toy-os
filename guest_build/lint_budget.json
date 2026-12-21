@@ -164,9 +164,9 @@
     "clippy::collapsible_if": 4,
     "clippy::fn_to_numeric_cast_any": 4,
     "clippy::if_same_then_else": 1,
-    "clippy::indexing_slicing": 698,
+    "clippy::indexing_slicing": 694,
     "clippy::large_enum_variant": 1,
-    "clippy::large_stack_arrays": 9,
+    "clippy::large_stack_arrays": 8,
     "clippy::let_underscore_must_use": 4,
     "clippy::manual_is_multiple_of": 28,
     "clippy::manual_map": 1,
@@ -289,7 +289,7 @@
     "dead_code": 2,
     "elided_lifetimes_in_paths": 34,
     "unused_imports": 2,
-    "unused_qualifications": 56
+    "unused_qualifications": 54
   },
   "service/shared_memory_mappings": {
     "clippy::arithmetic_side_effects": 2,

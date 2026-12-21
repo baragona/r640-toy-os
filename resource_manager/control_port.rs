@@ -148,6 +148,7 @@ fn verify_request(frame: &[u8], scratch: &mut [u8], dispatch: impl FnOnce(Contro
                     let limits = toy_abi::image_handoff::ImageLimits {
                         memory_pages: request.budget.memory_pages.get(),
                         writable_pages: request.budget.writable_pages,
+                        writable_files: request.budget.writable_files.unwrap_or(u64::try_from(toy_abi::guest_layout::RUNTIME_TMPFS_FILES).expect("file count fits the launch ABI")),
                         vcpus: request.budget.vcpus.get(),
                         listen_port: request.network.as_ref().and_then(|link| link.listen_port),
                         ipv4: request.network.map_or([0; 4], |link| link.ipv4),

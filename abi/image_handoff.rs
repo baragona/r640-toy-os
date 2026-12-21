@@ -2,12 +2,13 @@
 //! A manager publishes one compact snapshot. All lengths count bytes.
 use crate::image_directory::{ImageDirectoryView, ImageEntry, ImageKind};
 
-pub const HEADER_BYTES: usize = 11 * 8;
+pub const HEADER_BYTES: usize = 12 * 8;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ImageLimits {
     pub memory_pages: u64,
     pub writable_pages: u64,
+    pub writable_files: u64,
     pub vcpus: u64,
     pub ipv4: [u8; 4],
     pub listen_port: Option<core::num::NonZeroU16>,
@@ -23,6 +24,7 @@ impl ImageLimits {
             total as u64,
             self.memory_pages,
             self.writable_pages,
+            self.writable_files,
             self.vcpus,
             u64::from(u32::from_be_bytes(self.ipv4)),
             self.listen_port.map_or(0, |port| u64::from(port.get())),
@@ -60,6 +62,7 @@ impl<'a> ImageHandoff<'a> {
         let limits = ImageLimits {
             memory_pages: next()?,
             writable_pages: next()?,
+            writable_files: next()?,
             vcpus: next()?,
             ipv4: u32::try_from(next()?).ok()?.to_be_bytes(),
             listen_port: core::num::NonZeroU16::new(u16::try_from(next()?).ok()?),

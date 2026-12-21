@@ -155,6 +155,7 @@ const fn metadata_units(files: Option<&str>, dirs: launch_config::ResourceBudget
 }
 
 const MAX_METADATA_UNITS: usize = maximum(&[
+    RUNTIME_TMPFS_FILES,
     metadata_units(LAUNCH.workload_tmpfs_files, LAUNCH.workload_tmpfs_dirs),
     metadata_units(LAUNCH.peer_tmpfs_files, LAUNCH.peer_tmpfs_dirs),
     metadata_units(LAUNCH.loopback_tmpfs_files, LAUNCH.loopback_tmpfs_dirs),
@@ -193,8 +194,11 @@ pub const SERVICE_STACK_BYTES: usize = if !LARGE_SERVICE_STACK { 0 }
 pub const SERVICE_DIRECTORY_BYTES: usize = 4 * crate::resource_manager_calls::IMPORT_BYTES;
 // Runtime pairs lease a private file pool alongside the directory. Charge
 // only payload pages to the launch, keeping allocator links private.
+pub const RUNTIME_TMPFS_FILES: usize = if PRIVATE_ETHERNET && !LAUNCH.container {
+    EVENT_DESCRIPTORS
+} else { 0 };
 pub const RUNTIME_TMPFS_PAGES: usize = if PRIVATE_ETHERNET && !LAUNCH.container {
-    SERVICE_DIRECTORY_BYTES / 4096
+    1024
 } else { 0 };
 const RUNTIME_TMPFS_BYTES: usize = RUNTIME_TMPFS_PAGES * (4096 + 8 * 2 * size_of::<usize>());
 pub const SERVICE_PRIVATE_BYTES: usize = SERVICE_DIRECTORY_BYTES + RUNTIME_TMPFS_BYTES.next_multiple_of(4096) + SERVICE_STACK_BYTES;
@@ -360,9 +364,8 @@ const _: () = assert!(!PAIR_COPY || UPSTREAM_SERVICE);
 pub const LOOPBACK_SERVICE: bool = matches!(LAUNCH.loopback_image_files, Some(path) if !path.is_empty());
 const _: () = assert!(!LOOPBACK_SERVICE || UPSTREAM_SERVICE && !PAIR_COPY);
 pub const COMPANION_SERVICE: bool = PAIR_COPY || LOOPBACK_SERVICE;
-// Firmware backs only the pairs it can provision. Until the EPT arrays
-// themselves move to firmware allocation, charge each extra pair for the
-// two sets of 4 KiB leaf tables covering its 2 MiB banks.
+// Firmware allocates guest RAM leaf tables for each admitted VM. The
+// two file alias views still reserve static leaf tables per page pool.
 pub const RUNTIME_EXTRA_PAIRS: usize = if PRIVATE_ETHERNET && !LAUNCH.container {
     let memory_mib = budget(LAUNCH.process_memory_mib, 128, 2048);
     let leaf_pages = LAUNCH.runtime_ept_leaf_mib.resolve(64, usize::MAX / 256) * 256;

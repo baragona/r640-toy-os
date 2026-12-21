@@ -34,7 +34,7 @@ pub(super) struct ResourceManagerState {
     dma_size: usize,
     created: [bool; VCPUS],
     cpu: vmx::VirtualCpu,
-    ept: ExtendedPageTable,
+    pub(super) ept: ExtendedPageTable,
     authority: RightTable<{ MANAGER_HANDLES }>,
 }
 pub(super) static MANAGER: MonitorLock<ResourceManagerState> = MonitorLock::new(ResourceManagerState {
@@ -550,7 +550,7 @@ impl ResourceManagerState {
             return None;
         }
         self.exec_request.capture_image_launch(image.packet, image.path).ok()?;
-        RAM[vm].mount_runtime_files(image.directory, image.payload, image.limits.ipv4, image.limits.listen_port, image.limits.writable_pages)?;
+        RAM[vm].mount_runtime_files(image.directory, image.payload, image.limits)?;
         let loaded = super::initialize_address_space(vm, u64::from(argument), |ept, ram, kind| {
             ept.init_with_loader(ram, kind, image.executable, |path| image.resolve_executable(path))
         }).filter(|_| self.exec_request.install(&RAM[vm], 1).is_ok());
