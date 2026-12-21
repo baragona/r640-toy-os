@@ -1278,7 +1278,7 @@ fn check_syscall_numbers(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) 
         // Use independent x86-64 ABI numbers as the allowlist oracle.
         match nr {
             0 | 1 | 3 | 7 | 8 | 16 | 17 | 18 | 19 | 20 | 23 | 32 | 33 | 270 | 271 | 41 | 43 | 44 | 45 | 48 | 49 | 50 | 53 | 54 | 232 | 233 | 281 | 72
-            | 73 | 74 | 75 | 77 | 79 | 81 | 91 | 93 | 95 | EPOLL_CREATE | 217 | 280 | 285 | 288 | 290 | 291 | 292 | 295 | 296 | 327 | 328 => {
+            | 73 | 74 | 75 | 77 | 79 | 81 | 91 | 93 | 95 | EPOLL_CREATE | 217 | 280 | 285 | 288 | 290 | 291 | 292 | 295 | 296 | 327 | 328 | 434 => {
                 assert!(alive && process.pending.is_some());
                 assert_eq!(
                     received,

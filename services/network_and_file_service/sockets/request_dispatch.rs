@@ -32,7 +32,7 @@ impl SocketService<'_> {
             SETSOCKOPT => return self.set_socket_option(request),
             GETDENTS64 => return self.list_directory(request, effects),
             DUP | FCNTL => return self.descriptor_control(request, effects),
-            EPOLL_CREATE1 | EVENTFD2 | SOCKETPAIR | PIPE2 => {
+            EPOLL_CREATE1 | EVENTFD2 | PIDFD_OPEN | SOCKETPAIR | PIPE2 => {
                 return self.create_event_descriptors(request, effects)
             }
             GETCWD | PRLIMIT64 => return self.process_info(request, effects),

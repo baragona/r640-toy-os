@@ -244,6 +244,13 @@ fn list_open_descriptors(service: &mut sockets::SocketService) {
     for name in [b"/proc/0".as_slice(), b"/proc/01", b"/proc/4294967296"] {
         assert_eq!(request(service, 0, stat_pid, name).0, -2);
     }
+    for (pid, flags, error) in [(0, 0, -22), (1, 1, -22), (2147483647, 0, -3)] {
+        assert_eq!(request(service, 0, [434, pid, flags, 0], &[]).0, error);
+    }
+    let pidfd = u64::try_from(request(service, 0, [434, 1, 0, 0], &[]).0).unwrap();
+    assert_eq!(request(service, 0, [FCNTL, pidfd, 1, 0], &[]).0, 1);
+    assert_eq!(poll_one(service, 0, pidfd, 1).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, pidfd, 0, 0], &[]).0, 0);
     check_process_stat(service, b"/proc/self/stat", "1 (app) R 0");
     check_process_stat(service, b"/proc/1/stat", "1 (app) R 0");
     assert_eq!(request(service, 0, [OPENAT, (-100i64) as u64, 0, 0], b"/proc/0/stat").0, -2);
@@ -768,6 +775,7 @@ fn fork_vm_processes_share_inherited_pipe(service: &mut sockets::SocketService) 
     assert_eq!(request(service, utility, stat_pid, b"/proc/206").0, 0);
     assert_eq!(request(service, 0, stat_pid, b"/proc/101").0, -2);
     check_process_stat(service, b"/proc/206/stat", "206 (app) R 102");
+    let pidfd = u64::try_from(request(service, 0, [434, 206, 0, 0], &[]).0).unwrap();
     let open = [OPENAT, (-100i64) as u64, 0, 0];
     assert_eq!(request(service, 0, open, b"/proc/101/stat").0, -2);
     if shared_memory_mappings::guest_memory_layout::LAUNCH.has_fork_pool() {
@@ -789,8 +797,11 @@ fn fork_vm_processes_share_inherited_pipe(service: &mut sockets::SocketService) 
     }
     assert_eq!(request(service, 0, [OPENAT, open[1], 0, 1], b"/proc/206/stat").0, -30);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]), (1, b"u".to_vec()));
+    assert_eq!(poll_one(service, 0, pidfd, 1).0, 0);
     shared_memory_mappings::SOCKET_CALL[utility].fork_generation.store(0, std::sync::atomic::Ordering::Release);
     shared_memory_mappings::SOCKET_CALL[fork_vm_endpoint_index(2)].fork_generation.store(0, std::sync::atomic::Ordering::Release);
+    assert_eq!(poll_one(service, 0, pidfd, 1).0, 1);
+    assert_eq!(request(service, 0, [CLOSE, pidfd, 0, 0], &[]).0, 0);
     assert_eq!(request(service, 0, open, b"/proc/206/stat").0, -2);
     assert_eq!(request(service, 0, [READLINK, 0, 0, 256], b"/proc/206/exe").0, -2);
     assert_eq!(request(service, parent, [READ, reader, 0, 1], &[]).0, 0);

@@ -29,6 +29,7 @@ pub const EPOLL_CTL: u64 = 233;
 pub const EPOLL_WAIT: u64 = 232;
 pub const EPOLL_PWAIT: u64 = 281;
 pub const EVENTFD2: u64 = 290;
+pub const PIDFD_OPEN: u64 = 434;
 pub const EPOLL_CREATE: u64 = 213;
 pub const EPOLL_CREATE1: u64 = 291;
 pub const CHOWN: u64 = 92;

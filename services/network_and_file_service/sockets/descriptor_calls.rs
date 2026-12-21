@@ -196,6 +196,13 @@ impl SocketService<'_> {
         let DescriptorRequest { nr, fd, b, c, .. } = *request;
         let result = match nr {
             EPOLL_CREATE1 => self.events.create(fd),
+            PIDFD_OPEN => {
+                let target = (0..PROCESS_TABLES).find(|&i| {
+                    u64::from(self.process_id(i)) == fd
+                        && (i != 0 || self.exited_generation != self.service_generation.max(1))
+                });
+                self.events.open_process(fd, target, b)
+            }
             EVENTFD2 => self.events.counter(fd, b),
             SOCKETPAIR if fd != 1 || c != 0 => -97,
             PIPE2 | SOCKETPAIR => {

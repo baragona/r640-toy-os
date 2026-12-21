@@ -81,7 +81,7 @@ static CALLS: [Option<SyscallSpec>; COUNT] = {
         PREADV2 => READV, PWRITEV2 => WRITEV);
     register!(Exclusive, Three, SOCKET, LSEEK, FCHOWN, ACCEPT, GETSOCKNAME, GETPEERNAME, EPOLL_WAIT => EPOLL_PWAIT);
     register!(Exclusive, EpollSize, EPOLL_CREATE => EPOLL_CREATE1);
-    register!(Exclusive, Two, DUP2, EVENTFD2, LISTEN, SHUTDOWN, FLOCK, FCHMOD, FTRUNCATE);
+    register!(Exclusive, Two, DUP2, EVENTFD2, PIDFD_OPEN, LISTEN, SHUTDOWN, FLOCK, FCHMOD, FTRUNCATE);
     register!(Exclusive, DupFlags, DUP3 => DUP2);
     register!(Exclusive, One, CLOSE, DUP, FSYNC, FDATASYNC, UMASK, 22 => PIPE2);
     register!(Exclusive, Owner, CHOWN, LCHOWN => CHOWN, FCHOWNAT => CHOWN);

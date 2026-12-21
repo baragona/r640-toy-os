@@ -115,6 +115,7 @@ impl MessageDelivery {
 enum EventObject {
     Epoll,
     Counter(u64),
+    Process(Option<usize>),
     Reader { buffer: usize, writer: Option<usize> },
     Writer(Option<usize>),
     LocalSocket { backlog: usize, pending: Option<usize> },
@@ -241,7 +242,7 @@ impl<'a> EventDescriptors<'a> {
         match object.object {
             EventObject::LocalStream { .. } if target < BASE => {}
             _ if object.pipe_inode.is_some() && (matches!(target, 0..=4 | 8..=15) || (BASE..FD_LIMIT).contains(&target)) => {}
-            EventObject::Epoll | EventObject::Counter(_) | EventObject::Reader { .. }
+            EventObject::Epoll | EventObject::Process(_) | EventObject::Counter(_) | EventObject::Reader { .. }
                 | EventObject::Writer(_) | EventObject::LocalSocket { .. }
                 | EventObject::LocalStream { .. } => return -9,
         }
@@ -288,6 +289,28 @@ impl<'a> EventDescriptors<'a> {
         self.add(EventObject::Epoll, flags)
             .map_or_else(|e| e, |fd| fd as i64)
     }
+    pub(crate) fn open_process(&mut self, pid: u64, target: Option<usize>, flags: u64) -> i64 {
+        if pid == 0 || i32::try_from(pid).is_err() || flags & !NONBLOCK != 0 {
+            return -22;
+        }
+        let Some(table) = target else { return -3 };
+        self.add(EventObject::Process(Some(table)), CLOEXEC | flags | 2)
+            .and_then(|fd| i64::try_from(fd).map_err(|_| -24))
+            .unwrap_or_else(|error| error)
+    }
+
+    // Retire the open description before the table can name another process.
+    // Duplicated and inherited handles all observe the same permanent exit.
+    pub(crate) fn process_exited(&mut self, table: usize) {
+        for entry in self.objects.iter_mut().flatten() {
+            if let EventObject::Process(target) = &mut entry.object {
+                if *target == Some(table) {
+                    *target = None;
+                }
+            }
+        }
+    }
+
     pub(crate) fn counter(&mut self, value: u64, flags: u64) -> i64 {
         if flags & !(CLOEXEC | NONBLOCK) != 0 {
             return -22;
@@ -337,7 +360,7 @@ impl<'a> EventDescriptors<'a> {
         let Some(entry) = self.entry(fd) else { return EventKind::Other; };
         match entry.object {
             EventObject::LocalSocket { .. } | EventObject::LocalStream { .. } => EventKind::Local,
-            EventObject::Epoll | EventObject::Counter(_) | EventObject::Reader { .. }
+            EventObject::Epoll | EventObject::Process(_) | EventObject::Counter(_) | EventObject::Reader { .. }
                 | EventObject::Writer(_) => entry.pipe_inode.map_or(EventKind::Other, EventKind::Pipe),
         }
     }
@@ -435,7 +458,7 @@ impl<'a> EventDescriptors<'a> {
         if self.entry(fd).and_then(|d| d.address).is_none() { return -22; }
         match &mut self.objects[i].as_mut().unwrap().object {
             EventObject::LocalSocket { backlog, .. } => { *backlog = (limit as u32 as usize).clamp(1, OBJECTS); 0 }
-            EventObject::Epoll | EventObject::Counter(_) | EventObject::Reader { .. }
+            EventObject::Epoll | EventObject::Process(_) | EventObject::Counter(_) | EventObject::Reader { .. }
                 | EventObject::Writer(_) | EventObject::LocalStream { .. } => -22,
         }
     }
@@ -659,7 +682,7 @@ impl<'a> EventDescriptors<'a> {
                     *reader = None;
                 }
             }
-            EventObject::Epoll | EventObject::Counter(_) | EventObject::Reader { .. }
+            EventObject::Epoll | EventObject::Process(_) | EventObject::Counter(_) | EventObject::Reader { .. }
                 | EventObject::Writer(_) | EventObject::LocalStream { .. } => {}
         }
         self.objects[index] = None;
@@ -672,7 +695,7 @@ impl<'a> EventDescriptors<'a> {
         match self.entry(fd)?.object {
             EventObject::LocalStream { delivery: MessageDelivery::Queued(pid), passcred, .. } => Some((passcred, Some(pid))),
             EventObject::LocalStream { delivery: MessageDelivery::Empty, passcred, .. } => Some((passcred, None)),
-            EventObject::Epoll | EventObject::Counter(_) | EventObject::Reader { .. }
+            EventObject::Epoll | EventObject::Process(_) | EventObject::Counter(_) | EventObject::Reader { .. }
                 | EventObject::Writer(_) | EventObject::LocalSocket { .. }
                 | EventObject::LocalStream { .. } => None,
         }
@@ -684,7 +707,7 @@ impl<'a> EventDescriptors<'a> {
                 *passcred = enabled;
                 0
             }
-            EventObject::Epoll | EventObject::Counter(_) | EventObject::Reader { .. }
+            EventObject::Epoll | EventObject::Process(_) | EventObject::Counter(_) | EventObject::Reader { .. }
                 | EventObject::Writer(_) | EventObject::LocalSocket { .. }
                 | EventObject::LocalStream { .. } => -92,
         }
@@ -717,7 +740,7 @@ impl<'a> EventDescriptors<'a> {
                     | match d.object {
                         EventObject::Writer(_) => 1,
                         EventObject::Reader { .. } => 0,
-                        EventObject::Epoll | EventObject::Counter(_)
+                        EventObject::Epoll | EventObject::Process(_) | EventObject::Counter(_)
                             | EventObject::LocalSocket { .. }
                             | EventObject::LocalStream { .. } => 2,
                     }
@@ -863,7 +886,7 @@ impl<'a> EventDescriptors<'a> {
                 if !input.is_empty() { self.rearm_target(WatchTarget::Event(r), 1); }
                 input.len() as i64
             }
-            EventObject::Epoll | EventObject::Reader { .. }
+            EventObject::Epoll | EventObject::Process(_) | EventObject::Reader { .. }
                 | EventObject::LocalSocket { .. } => -22,
         }
     }
@@ -889,6 +912,7 @@ impl<'a> EventDescriptors<'a> {
                 let EventObject::Reader { buffer, .. } = &self.objects.get(*reader)?.as_ref()?.object else { return None };
                 self.pipes.0[*buffer].poll_writer()?
             }
+            EventObject::Process(target) => if target.is_none() { 1 | 16 } else { 0 },
             EventObject::Epoll => 0,
         })
     }

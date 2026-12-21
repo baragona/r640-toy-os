@@ -701,6 +701,7 @@ impl<'a> SocketService<'a> {
 
     fn inherit_process_descriptors(&mut self, parent: usize, child_table: usize) -> Option<()> {
         let fork = DescriptorFork::new(parent, child_table)?;
+        self.events.process_exited(child_table);
         self.release_listener(child_table);
         self.files.inherit(fork);
         self.events.inherit(fork)?;
@@ -720,6 +721,7 @@ impl<'a> SocketService<'a> {
     // The monitor installs inherited package handles before publishing a fork.
     // Only close that shared table on exit, never during replacement.
     fn release_descriptors(&mut self, process: usize) -> Option<()> {
+        self.events.process_exited(process);
         self.files.reset_process(process)?;
         self.events.close_all(process)?;
         self.release_listener(process);

@@ -503,7 +503,7 @@ impl SyscallState {
             EPOLL_CTL => request.marshal_epoll_control(ram, gpr),
             EPOLL_PWAIT if option != 0 => Some(22), // no temporary signal mask
             EPOLL_PWAIT => request.marshal_epoll_wait(ram, gpr),
-            SOCKET | LISTEN | CLOSE | SHUTDOWN | DUP | EVENTFD2 | EPOLL_CREATE1 => None,
+            SOCKET | LISTEN | CLOSE | SHUTDOWN | DUP | EVENTFD2 | PIDFD_OPEN | EPOLL_CREATE1 => None,
             ACCEPT if b == 0 => {
                 request.args = [ACCEPT, a, 0, option];
                 None
