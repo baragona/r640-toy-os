@@ -42,6 +42,8 @@ pub const PROCESS_MEMORY_MIB: usize = match LAUNCH.process_memory_mib {
     }
 };
 pub const LARGE_PROCESS: bool = PROCESS_MEMORY_MIB > 128;
+// The access byte follows the contiguous base field in each GDT descriptor.
+pub const TSS_BASE_MASK: usize = 0x00ff_ffff;
 // At most 256 leaf tables live below the guest kernel. Larger banks split the tables.
 pub const GUEST_KERNEL_ENTRY: usize = match PROCESS_MEMORY_MIB {
     128 => 0x80000,

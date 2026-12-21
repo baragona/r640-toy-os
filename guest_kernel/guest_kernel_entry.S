@@ -38,6 +38,35 @@ guest_kernel_start:
 .Linvalid:
     ud2
 
+/* SysV (dst, src, len). Both exits clear AC before returning to Rust. */
+.global copy_output
+copy_output:
+    mov %rdx, %rcx
+    stac
+.global copy_store
+copy_store:
+    rep movsb
+    mov $1, %al
+    clac
+    ret
+.global copy_failed
+copy_failed:
+    clac
+    xor %eax, %eax
+    ret
+
+/* SysV (private destination, user source, length). */
+.global copy_input
+copy_input:
+    mov %rdx, %rcx
+    stac
+.global copy_load
+copy_load:
+    rep movsb
+    mov $1, %al
+    clac
+    ret
+
 .org 144
 .global guest_kernel_forward
 guest_kernel_forward:
@@ -47,12 +76,13 @@ guest_kernel_forward:
 .global guest_kernel_lstar
 guest_kernel_lstar:
     /* No use of the user stack or user GS. TR indexes the fixed GDT.
-     * TSS bases fit in 16 bits. CR2 is saved across VM exits and is
-     * scratch until we have a stack (all these reads are pinned). */
+     * TSS bases occupy the 24 bits before the access byte. CR2 is
+     * saved on VM exit and is scratch until we have a stack. */
     mov %rax, %cr2
     xor %eax, %eax
     str %ax
-    movzwq 0x4002(%rax), %rax
+    movl 0x4002(%rax), %eax
+    andl ${tss_base_mask}, %eax
     mov 4(%rax), %rax
     xchg %rsp, %rax
     pushq $27
@@ -100,32 +130,3 @@ guest_kernel_lstar:
     andq $-65537, 16(%rsp) /* discard RF added by fault delivery */
     mov 16(%rsp), %r11
     iretq
-
-/* SysV (dst, src, len). Both exits clear AC before returning to Rust. */
-.global copy_output
-copy_output:
-    mov %rdx, %rcx
-    stac
-.global copy_store
-copy_store:
-    rep movsb
-    mov $1, %al
-    clac
-    ret
-.global copy_failed
-copy_failed:
-    clac
-    xor %eax, %eax
-    ret
-
-/* SysV (private destination, user source, length). */
-.global copy_input
-copy_input:
-    mov %rdx, %rcx
-    stac
-.global copy_load
-copy_load:
-    rep movsb
-    mov $1, %al
-    clac
-    ret

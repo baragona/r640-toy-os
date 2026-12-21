@@ -35,6 +35,7 @@ mod entry_assembly {
     core::arch::global_asm!(
         include_str!("guest_kernel_entry.S"),
         load_base = const guest_kernel_local_syscalls::GUEST_KERNEL_ENTRY,
+        tss_base_mask = const guest_kernel_local_syscalls::TSS_BASE_MASK,
         signal_actions = const guest_kernel_local_syscalls::SIGNAL_ACTIONS,
         user_sp = const launch_packet_limits::INITIAL_SP,
         first_table = const guest_page_tables::FIRST_USER_TABLE,

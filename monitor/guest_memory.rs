@@ -124,6 +124,7 @@ const fn extra_stacks(limit: usize) -> core::ops::Range<usize> {
 }
 const _: () = assert!(super::guest_memory_layout::MAX_THREAD_CONTEXTS <= TSS_CAPACITY
     && FIRST_TSS_SELECTOR + super::guest_memory_layout::MAX_THREAD_CONTEXTS * 16 <= PAGE
+    && EXTRA_TSS.end <= guest_kernel_local_syscalls::TSS_BASE_MASK + 1
     && EXTRA_TSS.end <= super::resource_manager_calls::PAGE_WINDOW
     && (EXTRA_STACK_BYTES == 0 || super::guest_memory_layout::RPC_ENDPOINT_END <= extra_stacks(LINUX_END).start)
     && (HIGH_TRAP_STACKS || extra_stacks(LINUX_END).end <= super::resource_manager_calls::PAGE_WINDOW)
@@ -140,6 +141,8 @@ fn task_segments_fit_their_supervisor_pages() {
     let mut end = TSS;
     for index in 0..TSS_CAPACITY {
         let start = tss_address(index);
+        let descriptor = (start << 16) | (0x8b << 40) | (TSS_BYTES - 1);
+        assert_eq!((descriptor >> 16) & guest_kernel_local_syscalls::TSS_BASE_MASK, start);
         assert!(start >= end && start % 16 == 0);
         end = start + TSS_BYTES;
         assert_eq!(start / PAGE, (end - 1) / PAGE);
