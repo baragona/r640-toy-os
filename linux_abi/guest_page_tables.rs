@@ -13,10 +13,10 @@ pub const FIRST_USER_TABLE: usize = 0x6000;
 // The first 256 leaf tables fit below the guest kernel. A larger bank puts
 // the remaining tables above the workload heap, below the trap stacks.
 pub const LOW_LEAF_BANKS: usize = 256;
-// Allow one page for the second directory and two pages per trap
-// stack for up to 64 contexts. Keep the heap boundary bank-aligned.
+// Reserve a second directory and room for both trap-stack pages of
+// every context, even when some stacks fit below the guest kernel.
 const UPPER_TABLE_PAGES: usize = MAX_BANKS - LOW_LEAF_BANKS + 1;
-const STACK_PAGES: usize = 2 * 64;
+const STACK_PAGES: usize = 2 * toy_abi::guest_layout::MAX_THREAD_CONTEXTS;
 const RESERVED_BYTES: usize = ((UPPER_TABLE_PAGES + STACK_PAGES) * PAGE).next_multiple_of(BANK_MIB << 20);
 const MEMORY_END: usize = super::guest_kernel_local_syscalls::PROCESS_MEMORY_MIB << 20;
 pub const UPPER_LEAF_BASE: usize = MEMORY_END - RESERVED_BYTES;
@@ -178,10 +178,10 @@ fn additional_directory_stays_outside_the_gdt_and_leaf_tables() {
     };
     reject(MAX_BANKS + 1);
     let banks = MAX_BANKS;
+    assert!(UPPER_PAGE_DIRECTORY + PAGE + 2 * toy_abi::guest_layout::MAX_THREAD_CONTEXTS * PAGE <= MEMORY_END);
     if banks <= 512 { return; }
 
     assert_eq!(UPPER_PAGE_DIRECTORY, UPPER_LEAF_BASE + (banks - LOW_LEAF_BANKS) * PAGE);
-    assert!(UPPER_PAGE_DIRECTORY + PAGE + STACK_PAGES * PAGE <= MEMORY_END);
     assert_eq!(UPPER_LEAF_BASE % (BANK_MIB << 20), 0);
     let mut low = [[0; 512]; DIRECTORY_PAGES];
     let mut high = [u64::MAX; 512];
