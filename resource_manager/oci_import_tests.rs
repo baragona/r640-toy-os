@@ -429,6 +429,8 @@ fn launch_sources_are_exclusive_and_budgets_are_required() {
         clone.replace("10.0.2.15", "0.0.0.0"),
         clone.replace("10.0.2.15", "127.0.0.1"),
         clone.replace("10.0.2.15", "10.0.2.256"),
+        clone.replace(r#""ipv4""#, r#""listen_port":0,"ipv4""#),
+        clone.replace(r#""ipv4""#, r#""listen_port":65536,"ipv4""#),
         clone.replace("4096", "0"),
         clone.replace("vcpus", "unknown"),
         clone + "{}",
@@ -510,6 +512,7 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
                 assert_eq!(image.cwd, b"/");
                 assert_eq!(image.limits.memory_pages, 256);
                     assert_eq!(image.limits.ipv4, [10, 0, 2, 15]);
+                    assert_eq!(image.limits.listen_port.unwrap().get(), 9123);
                 assert!(ImageHandoff::parse(&bytes[..bytes.len()-1]).is_none());
                 for word in [0, 4, 5, 6, 7, 8, 9] {
                     let mut damaged = bytes.to_vec();
@@ -535,7 +538,7 @@ fn control_ring_validates_deployment_and_recovers_after_bad_input() {
     let layer = tar.stdout.as_slice();
     let deployment = |config: &[u8]| {
         let doc = manifest(config, &[layer]);
-        let request = format!(r#"{{"source":{{"run":"{}"}},"network":{{"ipv4":"10.0.2.15"}},"budget":{{"memory_pages":256,"writable_pages":0,"vcpus":1}}}}"#, digest(doc.as_bytes()));
+        let request = format!(r#"{{"source":{{"run":"{}"}},"network":{{"ipv4":"10.0.2.15","listen_port":9123}},"budget":{{"memory_pages":256,"writable_pages":0,"vcpus":1}}}}"#, digest(doc.as_bytes()));
         let mut packet = Vec::from((request.len() as u64).to_le_bytes());
         packet.extend_from_slice(request.as_bytes());
         packet.extend(frame(doc.as_bytes(), config, &[layer]));

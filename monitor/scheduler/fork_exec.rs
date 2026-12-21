@@ -29,7 +29,7 @@ pub(super) fn fork_child(
     } else {
         let _stopped = VM_SCHEDULES[fork].translations.stop(start_application_processors::kick);
         thread_group(fork).wait(|fork_group| {
-            if fork_group.live_mask() != 0 {
+            if !fork_group.is_empty() {
                 return Some((-11i64) as u64);
             }
             if handoff(vm_index(id)).group.uses_exec_image() != from_exec_group {
@@ -125,7 +125,7 @@ fn exec_from_fork_group(
     let ram = &RAM[vm];
     // This handoff installs a fresh leader VMCS. Only the
     // single surviving thread after fork can use it.
-    if thread_index != 0 || group.live_mask() != 1 {
+    if thread_index != 0 || !group.only_leader() {
         cpu.regs.gpr[0] = (-11i64) as u64;
         return Some(true);
     }

@@ -18,6 +18,7 @@ use super::{
     monitor_lock::MonitorLock,
     nic_driver_calls, pci_configuration,
     resource_manager_calls::{
+        HANDLE_MASK,
         ContainerGrants,
         ASSIGN_DEVICE, ASSIGN_MEMORY, ATTACH_PROCESS_VM, ATTACH_SERVICE_VM, BIND_REPLY,
         CANCEL_MEMORY, CONTAINER_EXEC_STATUS, CONTAINER_TOKEN, CREATE_CONTAINER, EXEC_CONTAINER,
@@ -510,19 +511,38 @@ const RIGHT_COUNT: usize =
     guest_memory_layout::SOCKET_BELL_BASE as usize + guest_memory_layout::SOCKET_ENDPOINTS;
 static RIGHT_TABLES: [MonitorLock<RightTable<RIGHT_COUNT>>; VM_COUNT] = [const { MonitorLock::new(RightTable::new()) }; VM_COUNT];
 
-// A queue bank is a VM namespace. The current images retain their original
-// external vCPU numbers for the guest ABI and hardware diagnostics.
-const QUEUE_MASKS: [usize; VM_COUNT + 1] = {
-    let mut queue_masks = [1; VM_COUNT + 1];
-    let mut vm = ORIGINAL_VMS;
-    while vm < VM_COUNT {
-        queue_masks[vm] = (1 << guest_memory_layout::FORK_VM_VCPU_COUNT) - 1;
+// Each VM owns as many queue words as its vCPU grant requires.
+const WORD_BITS: usize = usize::BITS as usize;
+const QUEUE_WORDS: usize = VM_COUNT + 1
+    + (guest_memory_layout::APPLICATION_THREADS - 1) / WORD_BITS
+    + guest_memory_layout::FORK_VM_COUNT * ((guest_memory_layout::FORK_VM_VCPU_COUNT - 1) / WORD_BITS);
+struct QueueLayout {
+    owners: [usize; QUEUE_WORDS],
+    bases: [usize; QUEUE_WORDS],
+    masks: [usize; QUEUE_WORDS],
+}
+const QUEUES: QueueLayout = {
+    let mut layout = QueueLayout {
+        owners: [0; QUEUE_WORDS], bases: [0; QUEUE_WORDS], masks: [0; QUEUE_WORDS],
+    };
+    let mut word = 0;
+    let mut vm = 0;
+    while vm <= MANAGER_BANK {
+        let mut base = QUEUE_BASES[vm];
+        let end = if vm == MANAGER_BANK { VCPUS + 1 } else { QUEUE_BASES[vm + 1] };
+        while base < end {
+            layout.owners[word] = vm;
+            layout.bases[word] = base;
+            layout.masks[word] = usize::MAX >> WORD_BITS.saturating_sub(end - base);
+            base += WORD_BITS;
+            word += 1;
+        }
         vm += 1;
     }
-    queue_masks[LINUX_ID] = (1 << guest_memory_layout::APPLICATION_THREADS) - 1;
-    queue_masks
+    assert!(word == QUEUE_WORDS);
+    layout
 };
-static CPU_RUN_QUEUE: cpu_run_queue::CpuRunQueue<{ VM_COUNT + 1 }> = cpu_run_queue::CpuRunQueue::new(QUEUE_MASKS);
+static CPU_RUN_QUEUE: cpu_run_queue::CpuRunQueue<QUEUE_WORDS> = cpu_run_queue::CpuRunQueue::new(QUEUES.masks);
 const MANAGER_BANK: usize = VM_COUNT;
 const MANAGER_VCPU: usize = VCPUS;
 const QUEUE_BASES: [usize; VM_COUNT + 1] = {
@@ -548,11 +568,11 @@ fn publish_fork_vm_helpers(vm: usize, group: &thread_group::ThreadGroup) {
     for assignment in 1..count {
         let helper_vcpu = QUEUE_BASES[vm] + assignment;
         let ready = cpu_run_queue::assigned_threads(
-            group.live_mask(),
+            group.live_threads(),
             guest_memory_layout::MAX_THREAD_CONTEXTS,
             assignment,
             count,
-        ) != 0;
+        ).next().is_some();
         VCPU_SCHEDULES[helper_vcpu].admission.set_context_ready(ready);
         if ready {
             BELLS.ring(helper_vcpu);
@@ -561,9 +581,8 @@ fn publish_fork_vm_helpers(vm: usize, group: &thread_group::ThreadGroup) {
 }
 
 fn publish_thread_contexts(group: &thread_group::ThreadGroup) {
-    let live = group.live_mask();
     for (thread_index, admission) in VCPU_SCHEDULES[LINUX_ID..FORK_VM_QUEUE_BASE].iter().map(|vcpu| &vcpu.admission).enumerate() {
-        admission.set_context_ready(live & (1 << thread_index) != 0);
+        admission.set_context_ready(group.is_live(thread_index));
     }
     BELLS.tick();
 }
@@ -694,7 +713,7 @@ fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usiz
             } else {
                 1
             };
-            let live = cpu_run_queue::assigned_threads(group.live_mask(), limit, cpu_assignment, cpu_assignments);
+            let live = cpu_run_queue::assigned_threads(group.live_threads(), limit, cpu_assignment, cpu_assignments);
             // The queue claim owns the cursor until yield, even after migration.
             let turn = &VCPU_SCHEDULES[id].cursor;
             let mut cursor = turn.load(Ordering::Relaxed);
@@ -730,7 +749,7 @@ fn run_cpu_assignment(hw: &vmx::VmxHardware, cpu: &mut vmx::VirtualCpu, id: usiz
                 let (index, tid) = group.pooled_helper(thread_index)?;
                 Some((thread_index, &POOLED_PTHREADS[index], Some(tid), threads))
             } else {
-                (group.live_mask() & (1 << thread_index) != 0).then_some((
+                group.is_live(thread_index).then_some((
                     thread_index,
                     RESERVED_HELPERS.get(RESERVED_GROUPS.ranges[vm_index(id)].clone())?.get(thread_index - 1)?,
                     None,
@@ -1687,14 +1706,14 @@ fn handle_mapping_call(cpu: &mut vmx::VirtualCpu, id: usize, op: u32) -> Option<
     let right_table = &RIGHT_TABLES[vm_index(id)];
     let ram = &RAM[vm_index(id)];
     let vm = vm_index(id);
-    let access = match op & !255 {
+    let access = match op & !HANDLE_MASK {
         MAP_READ => Some(false),
         MAP_WRITE => Some(true),
         _ => None,
     };
     // Close admission before checking the handle. An authorized call
     // and its EPT update are serialized against right revocation.
-    let handle = u64::from(op & 255);
+    let handle = u64::from(op & HANDLE_MASK);
     if cpu.regs.gpr[2] != 0
         || !right_table.wait(
             |s| matches!(s.get(handle), Some(GrantRight::Page { vm: VmId(owner), .. }) if owner == vm),
@@ -1791,7 +1810,7 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
     let role = DOMAIN_KINDS[vm_index(id)];
     let right_table = &RIGHT_TABLES[vm_index(id)];
     let op = cpu.regs.gpr[0] as u32;
-    if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
+    if matches!(op & !HANDLE_MASK, MAP_READ | MAP_WRITE | UNMAP) {
         handle_mapping_call(cpu, id, op)?;
     } else if op == guest_memory_layout::WAIT_FOR_REQUEST_LEAF && role == DomainKind::Service {
         vmx::advance()?;

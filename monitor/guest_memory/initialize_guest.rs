@@ -22,7 +22,7 @@ fn initialize_leaf_tables(ram: &GuestRam, guest_kernel: bool) -> Option<()> {
         ram.with_backing(guest_leaf_table(base / STACK_TOP), PAGE, |table| {
             for (i, entry) in table.chunks_exact(size_of::<u64>()).enumerate() {
                 let addr = base + i * PAGE;
-                let access = if addr < user_start || guest_kernel && stacks.contains(&addr) {
+                let access = if addr < user_start || guest_kernel && (stacks.contains(&addr) || EXTRA_TSS.contains(&addr)) {
                     GuestPage::Supervisor
                 } else if guest_kernel && (addr < guest_memory_layout::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
                     // ELF, stack and heap acquire user access only when backed.
@@ -49,6 +49,11 @@ impl ExtendedPageTable {
         &mut self, ram: &GuestRam, domain_kind: DomainKind, elf: &[u8],
         resolve: impl Fn(&[u8]) -> Option<&'a [u8]>,
     ) -> Option<usize> {
+        self.grant_base = if domain_kind.uses_guest_kernel() {
+            PROCESS_GRANT_BASE
+        } else {
+            resource_manager_calls::PAGE_WINDOW
+        };
         self.prepare_backing(ram, domain_kind, elf)?;
         self.link_guest_memory(ram, domain_kind)?;
         self.install_guest_paging(ram, domain_kind)?;
@@ -167,6 +172,9 @@ impl ExtendedPageTable {
         .enumerate()
         {
             ram.word(GDT + i * 8, desc);
+        }
+        if domain_kind.uses_guest_kernel() && EXTRA_TSS_PAGES != 0 {
+            self.map(ram, EXTRA_TSS.start, EXTRA_TSS.end, EptPermissions::Read)?;
         }
         for thread_index in 0..context_count(domain_kind) {
             let base = tss_address(thread_index);
@@ -509,7 +517,7 @@ fn rebuilding_leaf_tables_removes_old_user_permissions() {
     initialize_leaf_tables(&RAM, true).unwrap();
     for addr in (0..RAM.limit()).step_by(PAGE) {
         let entry = RAM.table_word(guest_pte_address(GuestVirtAddr(addr)));
-        let expected = if addr < LINUX_USER_START || stacks.contains(&addr) {
+        let expected = if addr < LINUX_USER_START || stacks.contains(&addr) || EXTRA_TSS.contains(&addr) {
             GuestPage::Supervisor
         } else if (guest_memory_layout::BASE..STACK_TOP - LINUX_STACK_BYTES).contains(&addr) {
             GuestPage::Write

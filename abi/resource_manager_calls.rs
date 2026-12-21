@@ -1,62 +1,65 @@
 #![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-2.0-only
 // Private CPUID hypercall ABI for the resource manager: quanta, affinity, grants, revocation, page maps and waits.
-// Subleaf is the requested value. The low byte of each leaf selects a
+// Subleaf is the requested value. The low 15 bits of a handle-bearing leaf select a
 // scheduling right in the manager's private namespace.
-pub const SET_QUANTUM: u32 = 0x4000_7100;
-pub const SET_AFFINITY: u32 = 0x4000_7200;
+pub const HANDLE_BITS: u32 = 15;
+pub const HANDLE_MASK: u32 = (1 << HANDLE_BITS) - 1;
+pub const SET_QUANTUM: u32 = 0x4071_0000;
+pub const SET_AFFINITY: u32 = 0x4072_0000;
 // EAX returns the vCPU limit and EBX the allowed logical-core mask.
-pub const CAPACITY: u32 = 0x4000_7400;
-pub const WAIT: u32 = 0x4000_7600;
+pub const CAPACITY: u32 = 0x4074_0000;
+pub const WAIT: u32 = 0x4076_0000;
 pub const WAIT_HANDLE: u32 = 5;
-pub const REMAINING_COUNT: u32 = 0x4000_7700;
-pub const GRANT: u32 = 0x4000_7800;
-pub const REVOKE: u32 = 0x4000_7900;
+pub const REMAINING_COUNT: u32 = 0x4077_0000;
+pub const GRANT: u32 = 0x4078_0000;
+pub const REVOKE: u32 = 0x4079_0000;
 // The selected scheduling right identifies the VM. Return the handle of
 // its namespace if the caller holds one.
-pub const FIND_NAMESPACE: u32 = 0x4000_8f00;
+pub const FIND_NAMESPACE: u32 = 0x408f_0000;
 // Select a scheduling handle. EAX and EBX return the signal and retire
 // handles for its VM, independently returning u32::MAX for an absent right.
-pub const FIND_CONTROL: u32 = 0x4000_9000;
-pub const MAP_READ: u32 = 0x4000_7b00;
-pub const MAP_WRITE: u32 = 0x4000_7c00;
-pub const UNMAP: u32 = 0x4000_7d00;
+pub const FIND_CONTROL: u32 = 0x4090_0000;
+pub const MAP_READ: u32 = 0x407b_0000;
+pub const MAP_WRITE: u32 = 0x407c_0000;
+pub const UNMAP: u32 = 0x407d_0000;
 pub const PAGE_BASE: u32 = 20;
 pub const GRANT_PAGE_COUNT: usize = 4;
 pub const PAGE_WINDOW: usize = 0x1c0000;
-pub const SUSPEND: u32 = 0x4000_7e00;
-pub const RESUME: u32 = 0x4000_7f00;
-pub const CREATE_VCPU: u32 = 0x4000_8000;
-pub const EXIT_STATUS: u32 = 0x4000_8100;
-pub const BIND_REPLY: u32 = 0x4000_8500;
+pub const SUSPEND: u32 = 0x407e_0000;
+pub const RESUME: u32 = 0x407f_0000;
+pub const CREATE_VCPU: u32 = 0x4080_0000;
+pub const EXIT_STATUS: u32 = 0x4081_0000;
+pub const BIND_REPLY: u32 = 0x4085_0000;
 // ECX selects the logical endpoint. EAX is its handle, EBX the bound reply
 // handle. A missing right is reported as u32::MAX.
-pub const FIND_RPC_ENDPOINT: u32 = 0x4000_8e00;
+pub const FIND_RPC_ENDPOINT: u32 = 0x408e_0000;
 // ECX carries the endpoint handle returned by FIND_RPC_ENDPOINT.
-pub const UNBIND_REPLY: u32 = 0x4000_8600;
-pub const CREATE_VM: u32 = 0x4000_8700;
-pub const ASSIGN_DEVICE: u32 = 0x4000_8800;
+pub const UNBIND_REPLY: u32 = 0x4086_0000;
+pub const CREATE_VM: u32 = 0x4087_0000;
+pub const ASSIGN_DEVICE: u32 = 0x4088_0000;
 // Return the live device assignment handle for the selected namespace.
-pub const FIND_DEVICE: u32 = 0x4000_8d00;
+pub const FIND_DEVICE: u32 = 0x408d_0000;
 
 // CREATE_VM packs the scheduling handle, workload argument and initial wait
-// bit into ECX. Bits 24..30 are reserved and must be zero.
+// bit into ECX. The handle width matches the leaf selector.
 pub const CREATE_PARKED: u32 = 1 << 31;
-pub const fn create_operand(handle: u8, argument: u16, parked: bool) -> u32 {
-    handle as u32 | ((argument as u32) << 8) | if parked { CREATE_PARKED } else { 0 }
+pub const fn create_operand(handle: u32, argument: u16, parked: bool) -> u32 {
+    assert!(handle <= HANDLE_MASK);
+    handle | ((argument as u32) << HANDLE_BITS) | if parked { CREATE_PARKED } else { 0 }
 }
 
 // Maximum ordinary heap growth after loading the ELF and its interpreter, in 4 KiB pages.
-pub const SET_HEAP_PAGES: u32 = 0x4000_8900;
+pub const SET_HEAP_PAGES: u32 = 0x4089_0000;
 
-pub const ASSIGN_MEMORY: u32 = 0x4000_8a00;
+pub const ASSIGN_MEMORY: u32 = 0x408a_0000;
 // Return a currently available memory-bank handle in the manager namespace.
-pub const FREE_PAGE_POOL: u32 = 0x4000_8c00;
-pub const CANCEL_MEMORY: u32 = 0x4000_8b00;
+pub const FREE_PAGE_POOL: u32 = 0x408c_0000;
+pub const CANCEL_MEMORY: u32 = 0x408b_0000;
 
 // CREATE_CONTAINER takes a namespace and grants; ATTACH_PROCESS_VM takes
 // the returned container handle and another unstarted VM namespace.
-pub const CREATE_CONTAINER: u32 = 0x4000_9100;
+pub const CREATE_CONTAINER: u32 = 0x4091_0000;
 // Container operations use the high byte for the operation and the low
 // 24 bits for a manager-local token. ECX remains available for the operand.
 pub const CONTAINER_TOKEN: u32 = 0x00ff_ffff;
@@ -161,8 +164,8 @@ fn launch_grants_are_independent_of_namespace_bits() {
 // The first two bytes are the host wake generation and manager completion.
 // Byte 3 acknowledges dispatch so an in-flight stop can sleep on retirement
 // events. The host reads the returned container token only at completion.
-pub const REGISTER_CONTROL: u32 = 0x4000_9200;
+pub const REGISTER_CONTROL: u32 = 0x4092_0000;
 pub const CONTROL_BYTES: usize = 4096 - CONTROL_HEADER;
 pub const IMPORT_BYTES: usize = 128 * 1024;
 pub const CONTROL_HEADER: usize = 20;
-pub const STAGE_IMAGE: u32 = 0x4000_9300;
+pub const STAGE_IMAGE: u32 = 0x4093_0000;

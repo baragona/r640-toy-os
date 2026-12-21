@@ -72,22 +72,22 @@ pub(crate) enum RuntimeRequest {
 
 impl RuntimeRequest {
     pub(crate) fn decode<const S: usize>(space: &RightTable<S>, op: u32, value: u32) -> Option<Self> {
-        if matches!(op & !255, MAP_READ | MAP_WRITE | UNMAP) {
-            let GrantRight::Namespace(vm) = space.get(u64::from(op & 255))? else { return None };
+        if matches!(op & !HANDLE_MASK, MAP_READ | MAP_WRITE | UNMAP) {
+            let GrantRight::Namespace(vm) = space.get(u64::from(op & HANDLE_MASK))? else { return None };
             let GrantRight::Page { vm: owner, index } = space.get(u64::from(value))? else { return None };
             if vm != owner || index >= GRANT_PAGE_COUNT { return None; }
-            return Some(Self::Page { vm, index, writable: match op & !255 {
+            return Some(Self::Page { vm, index, writable: match op & !HANDLE_MASK {
                 MAP_READ => Some(false), MAP_WRITE => Some(true), _ => None,
             }});
         }
-        match (op & !255, space.get(u64::from(op & 255))?) {
+        match (op & !HANDLE_MASK, space.get(u64::from(op & HANDLE_MASK))?) {
             (CREATE_VM, GrantRight::Namespace(vm))
-                if value & !(CREATE_PARKED | 0x00ff_ffff) == 0 && matches!(space.get(u64::from(value as u8)), Some(GrantRight::Schedule { vm: owner, vcpus: 1.., .. }) if owner == vm) =>
-                Some(Self::Create { target: VcpuRef { vm, index: 0 }, argument: (value >> 8) as u16, parked: value & CREATE_PARKED != 0 }),
+                if matches!(space.get(u64::from(value & HANDLE_MASK)), Some(GrantRight::Schedule { vm: owner, vcpus: 1.., .. }) if owner == vm) =>
+                Some(Self::Create { target: VcpuRef { vm, index: 0 }, argument: ((value & !CREATE_PARKED) >> HANDLE_BITS) as u16, parked: value & CREATE_PARKED != 0 }),
             (CREATE_VCPU, GrantRight::Schedule { vm, vcpus, .. }) if value > 0 =>
                 Some(Self::Create { target: VcpuRef::new(vm, value as usize, vcpus)?, argument: 0, parked: false }),
             (SUSPEND | RESUME, GrantRight::Schedule { vm, vcpus, .. }) =>
-                Some(Self::Activate { target: VcpuRef::new(vm, value as usize, vcpus)?, enabled: op & !255 == RESUME }),
+                Some(Self::Activate { target: VcpuRef::new(vm, value as usize, vcpus)?, enabled: op & !HANDLE_MASK == RESUME }),
             (WAIT, GrantRight::Wait) => Some(Self::Wait),
             (EXIT_STATUS, GrantRight::Schedule { vm, .. }) => Some(Self::ExitStatus(vm)),
             (REMAINING_COUNT, GrantRight::Schedule { vm, .. }) => Some(Self::Count(vm)),
@@ -230,6 +230,19 @@ mod tests {
         }
     }
     #[test]
+    fn creation_distinguishes_handles_with_identical_low_bytes() {
+        let mut rights = RightTable::<258>::new();
+        for (base, vm) in [(0, VmId(1)), (256, VmId(2))] {
+            rights.install(base, GrantRight::Namespace(vm)).unwrap();
+            rights.install(base + 1, GrantRight::Schedule { vm, vcpus: 1, cpu_mask: 1 }).unwrap();
+        }
+        let operand = create_operand(257, u16::MAX, false);
+        assert_eq!(RuntimeRequest::decode(&rights, CREATE_VM | 256, operand),
+            Some(RuntimeRequest::Create { target: VcpuRef { vm: VmId(2), index: 0 }, argument: u16::MAX, parked: false }));
+        assert_eq!(RuntimeRequest::decode(&rights, CREATE_VM, operand), None);
+        assert_eq!(RuntimeRequest::decode(&rights, CREATE_VM | 256, create_operand(1, 0, true)), None);
+    }
+    #[test]
     fn creation_options_require_matching_grants_and_reject_reserved_bits() {
         let mut right_table = RightTable::<3>::new();
         right_table.install(0, GrantRight::Namespace(VmId(1))).unwrap();
@@ -237,7 +250,7 @@ mod tests {
         let operand = create_operand(1, u16::MAX, true);
         assert_eq!(RuntimeRequest::decode(&right_table, CREATE_VM, operand),
             Some(RuntimeRequest::Create { target: VcpuRef { vm: VmId(1), index: 0 }, argument: u16::MAX, parked: true }));
-        assert_eq!(RuntimeRequest::decode(&right_table, CREATE_VM, operand | (1 << 24)), None);
+        assert_eq!(RuntimeRequest::decode(&right_table, CREATE_VM | (1 << HANDLE_BITS), operand), None);
         assert_eq!(RuntimeRequest::decode(&right_table, CREATE_VM, create_operand(2, 5, true)), None);
     }
     #[test]

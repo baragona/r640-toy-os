@@ -143,7 +143,7 @@ impl ImageExec {
         let ram = &RAM[vm_index(id)];
         let arg = cpu.regs.gpr[5];
         let fork_vm = domain_kind.fork_vm_index().is_some() && guest_memory_layout::FORK_VM_VCPU_COUNT == 1;
-        if thread_index != 0 || (!fork_vm && group.live_mask() != 1) {
+        if thread_index != 0 || (!fork_vm && !group.only_leader()) {
             cpu.regs.gpr[0] = (-11i64) as u64;
             return Some(true);
         }
@@ -172,7 +172,7 @@ impl ImageExec {
                 Ok(index) => index,
                 // Only an idle single-threaded worker can retry without
                 // a sibling changing the address space during lookup.
-                Err(2) if script.is_none() && fork_vm && group.live_mask() == 1 => {
+                Err(2) if script.is_none() && fork_vm && group.only_leader() => {
                     match group
                         .syscall()
                         .request_script(ram, arg as usize, rip as u64)

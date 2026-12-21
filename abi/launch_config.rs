@@ -8,7 +8,9 @@ pub const BASE_THREAD_CAPACITY: usize = 4;
 
 // The monitor checks this ceiling against the TSS and selector layout.
 // RpcEndpoint numbers are independent of the local thread context index.
-pub const THREAD_CONTEXT_LIMIT: usize = 61;
+pub const FIRST_TSS_SELECTOR: usize = 5 * 8;
+// One GDT page, with two eight-byte descriptor entries per task.
+pub const THREAD_CONTEXT_LIMIT: usize = (4096 - FIRST_TSS_SELECTOR) / 16;
 
 const fn enabled(value: Option<&str>) -> bool {
     matches!(value, Some(text) if matches!(text.as_bytes(), b"1"))
@@ -195,6 +197,7 @@ pub struct LaunchConfig {
     pub pipe_buffers: ResourceBudget,
     pub private_pair_copy: bool,
     pub private_stream: Option<&'static str>,
+    pub runtime_ept_leaf_mib: ResourceBudget,
     pub process_memory_mib: Option<&'static str>,
     pub reserve_jit_range: bool,
     pub shared_anon_frames: Option<&'static str>,
@@ -293,6 +296,7 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     pipe_buffers: ResourceBudget::parse(option_env!("PIPE_BUFFERS")),
     private_pair_copy: enabled(option_env!("PRIVATE_PAIR_COPY")),
     private_stream: option_env!("PRIVATE_STREAM"),
+    runtime_ept_leaf_mib: ResourceBudget::parse(option_env!("RUNTIME_EPT_LEAF_MIB")),
     process_memory_mib: option_env!("LINUX_PREFORK_MIB"),
     reserve_jit_range: option_env!("RESERVE_JIT_RANGE").is_some(),
     shared_anon_frames: option_env!("SHARED_ANON_FRAMES"),

@@ -77,12 +77,16 @@ const TSS: usize = 0x5000;
 const TSS_BYTES: usize = 104;
 // Keep each hardware task-state segment 16-byte aligned.
 const TSS_STRIDE: usize = TSS_BYTES.next_multiple_of(16);
-// Reserve the first KiB for GDT descriptors.
-const EXTRA_TSS: usize = GDT + 1024;
+use toy_abi::launch_config::FIRST_TSS_SELECTOR;
+// Keep the boot TSS page. Reserve additional supervisor pages only for
+// process contexts that do not fit there. No record crosses a page.
 const TSS_RECORDS_PER_PAGE: usize = PAGE / TSS_STRIDE;
-const TSS_CAPACITY: usize = TSS_RECORDS_PER_PAGE + (TSS - EXTRA_TSS) / TSS_STRIDE;
-const _: () = assert!(EXTRA_TSS % 16 == 0 && super::guest_memory_layout::THREAD_CONTEXT_LIMIT <= TSS_CAPACITY);
-const FIRST_TSS_SELECTOR: usize = 5 * 8;
+const TSS_CAPACITY: usize = super::guest_memory_layout::THREAD_CONTEXT_LIMIT;
+const EXTRA_TSS_BASE: usize = super::guest_memory_layout::TEST_REPORT + PAGE;
+const EXTRA_TSS_PAGES: usize = super::guest_memory_layout::MAX_THREAD_CONTEXTS
+    .div_ceil(TSS_RECORDS_PER_PAGE) - 1;
+pub(super) const EXTRA_TSS: core::ops::Range<usize> =
+    EXTRA_TSS_BASE..EXTRA_TSS_BASE + EXTRA_TSS_PAGES * PAGE;
 use guest_kernel_local_syscalls::VDSO;
 use super::guest_kernel_local_syscalls::{ClockPage, CLOCK_PAGE};
 const _: () = assert!(CLOCK_PAGE == GUEST_KERNEL_ENTRY + size_of::<SharedCode>());
@@ -109,7 +113,7 @@ const _: () = assert!(SESSION_LEADER + 8 <= SIGNAL_ACTIONS + PAGE);
 const PREFIX_STACKS: usize = (SIGNAL_ACTIONS - TRAP_STACK_BASE) / (2 * PAGE);
 // A large peer uses the top of its private bank for trap stacks. Exclude
 // these supervisor pages from ELF loading, heap grants and fork copies.
-const LOW_STACK_BASE: usize = super::guest_memory_layout::TEST_REPORT + PAGE;
+const LOW_STACK_BASE: usize = EXTRA_TSS.end;
 const HIGH_TRAP_STACKS: bool = LOW_STACK_BASE + EXTRA_STACK_BYTES > super::resource_manager_calls::PAGE_WINDOW;
 const EXTRA_STACK_BYTES: usize = super::guest_memory_layout::MAX_THREAD_CONTEXTS.saturating_sub(PREFIX_STACKS) * 2 * PAGE;
 // High stacks must end at the current bank's limit. A sibling with a
@@ -119,27 +123,33 @@ const fn extra_stacks(limit: usize) -> core::ops::Range<usize> {
     base..base + EXTRA_STACK_BYTES
 }
 const _: () = assert!(super::guest_memory_layout::MAX_THREAD_CONTEXTS <= TSS_CAPACITY
-    && FIRST_TSS_SELECTOR + super::guest_memory_layout::MAX_THREAD_CONTEXTS * 16 <= EXTRA_TSS - GDT
+    && FIRST_TSS_SELECTOR + super::guest_memory_layout::MAX_THREAD_CONTEXTS * 16 <= PAGE
+    && EXTRA_TSS.end <= super::resource_manager_calls::PAGE_WINDOW
     && (EXTRA_STACK_BYTES == 0 || super::guest_memory_layout::RPC_ENDPOINT_END <= extra_stacks(LINUX_END).start)
     && (HIGH_TRAP_STACKS || extra_stacks(LINUX_END).end <= super::resource_manager_calls::PAGE_WINDOW)
     && SIGNAL_ACTIONS + PAGE <= LINUX_USER_START
     && size_of::<super::guest_kernel_local_syscalls::SignalAction>() * super::guest_kernel_local_syscalls::SIGNAL_COUNT <= PAGE);
 pub(crate) fn tss_address(thread_index: usize) -> usize {
-    if thread_index < TSS_RECORDS_PER_PAGE { TSS + thread_index * TSS_STRIDE }
-    else { EXTRA_TSS + (thread_index - TSS_RECORDS_PER_PAGE) * TSS_STRIDE }
+    let page = thread_index / TSS_RECORDS_PER_PAGE;
+    let base = if page == 0 { TSS } else { EXTRA_TSS_BASE + (page - 1) * PAGE };
+    base + thread_index % TSS_RECORDS_PER_PAGE * TSS_STRIDE
 }
 
 #[test]
-fn thread_task_segments_fit_between_descriptor_and_leaf_tables() {
-    let mut segments: Vec<_> = (0..TSS_CAPACITY).map(|thread_index| {
-        let start = tss_address(thread_index);
-        start..start + TSS_BYTES
-    }).collect();
-    segments.sort_by_key(|segment| segment.start);
-    assert!(segments.iter().all(|s| s.start % 16 == 0));
-    assert!(segments.first().unwrap().start >= EXTRA_TSS);
-    assert!(segments.last().unwrap().end <= guest_page_tables::FIRST_USER_TABLE);
-    assert!(segments.windows(2).all(|pair| pair[0].end <= pair[1].start));
+fn task_segments_fit_their_supervisor_pages() {
+    let mut end = TSS;
+    for index in 0..TSS_CAPACITY {
+        let start = tss_address(index);
+        assert!(start >= end && start % 16 == 0);
+        end = start + TSS_BYTES;
+        assert_eq!(start / PAGE, (end - 1) / PAGE);
+        assert!(tss_selector(index) + 16 <= PAGE);
+        if index < TSS_RECORDS_PER_PAGE {
+            assert!(end <= guest_page_tables::FIRST_USER_TABLE);
+        } else if index < super::guest_memory_layout::MAX_THREAD_CONTEXTS {
+            assert!(EXTRA_TSS.contains(&start) && end <= PROCESS_GRANT_BASE);
+        }
+    }
 }
 pub(crate) fn tss_selector(thread_index: usize) -> usize { FIRST_TSS_SELECTOR + thread_index * 16 }
 impl GuestRam {
@@ -177,19 +187,22 @@ pub(crate) const LINUX_USER_START: usize = if guest_kernel_local_syscalls::PROCE
 const _: () = assert!(LINUX_USER_START == guest_kernel_local_syscalls::COPY_START
     && LINUX_USER_START <= super::guest_memory_layout::BASE && guest_kernel_local_syscalls::COPY_END <= super::guest_memory_layout::BASE
     && GDT == 0x4000 && TSS + PAGE <= 1 << 16);
-// The initial stack grows down within the private low bank. Keep the
-// grant window and a guard page below even the largest requested stack.
-// The default reserves 16 pages for strings plus the original 26 pages for
-// the launch header, fixed ELF page and downward-growing runtime stack.
-pub(super) const LINUX_STACK_BYTES: usize = LAUNCH.initial_stack_pages.resolve(42, STACK_TOP / PAGE,
-) * PAGE;
+// Keep the device window clear. A process needs no service file storage,
+// so its grants can follow the DMA range and any low supervisor stacks.
+// Leave a guard below the user stack and use the remaining low pages.
+pub(super) const PROCESS_GRANT_BASE: usize = {
+    let after_dma = DMA + super::guest_memory_layout::DMA_BYTES;
+    let after_stacks = if HIGH_TRAP_STACKS { LOW_STACK_BASE } else { LOW_STACK_BASE + EXTRA_STACK_BYTES };
+    if after_stacks > after_dma { after_stacks } else { after_dma }
+};
+const STACK_CAPACITY: usize = (STACK_TOP - PROCESS_GRANT_BASE) / PAGE
+    - super::resource_manager_calls::GRANT_PAGE_COUNT - 1;
+pub(super) const LINUX_STACK_BYTES: usize =
+    LAUNCH.initial_stack_pages.resolve(STACK_CAPACITY, STACK_CAPACITY) * PAGE;
 const _: () = assert!(STACK_TOP - LINUX_STACK_BYTES <= launch_packet_limits::STACK_COPY_START
-    && launch_packet_limits::STACK_COPY_START < launch_packet_limits::INITIAL_STACK_END && launch_packet_limits::INITIAL_STACK_END <= STACK_TOP &&
-    STACK_TOP - LINUX_STACK_BYTES >= super::resource_manager_calls::PAGE_WINDOW
-        + (super::resource_manager_calls::GRANT_PAGE_COUNT + 1) * PAGE);
-const _: () = assert!(super::guest_memory_layout::TEST_REPORT < super::resource_manager_calls::PAGE_WINDOW ||
-    (super::guest_memory_layout::TEST_REPORT >= super::resource_manager_calls::PAGE_WINDOW + super::resource_manager_calls::GRANT_PAGE_COUNT * PAGE &&
-     super::guest_memory_layout::TEST_REPORT + PAGE <= STACK_TOP - LINUX_STACK_BYTES));
+    && launch_packet_limits::STACK_COPY_START < launch_packet_limits::INITIAL_STACK_END
+    && launch_packet_limits::INITIAL_STACK_END <= STACK_TOP
+    && super::guest_memory_layout::TEST_REPORT + PAGE <= PROCESS_GRANT_BASE);
 // The fixed-address ELF exception begins beyond the entire IPC window.
 const _: () = assert!(launch_packet_limits::INITIAL_STACK_END >= super::guest_memory_layout::RPC_ENDPOINT_END);
 const HIGH_BASE: usize = super::guest_memory_layout::SERVICE_STORAGE_BASE;
@@ -630,8 +643,8 @@ impl GuestRam {
         self.10.wait(|storage| storage.filter(|grant| grant.data.len() == mem))
     }
     pub(crate) fn rpc_endpoints(&self) -> &'static RpcEndpointTable { self.9 }
-    pub(crate) fn mount_runtime_files(&self, directory: &[u8], payload: &[u8], ipv4: [u8; 4], writable_pages: u64) -> Option<()> {
-        self.rpc_endpoints().runtime_files.wait(|files| files.install(directory, payload, ipv4, writable_pages))
+    pub(crate) fn mount_runtime_files(&self, directory: &[u8], payload: &[u8], ipv4: [u8; 4], listen_port: Option<core::num::NonZeroU16>, writable_pages: u64) -> Option<()> {
+        self.rpc_endpoints().runtime_files.wait(|files| files.install(directory, payload, ipv4, listen_port, writable_pages))
     }
 
     pub(crate) fn has_image_files(&self) -> bool {
@@ -1374,6 +1387,7 @@ impl GuestRam {
         }
         addr >= if self.high().is_some() { LINUX_USER_START } else { ENTRY }
             && end < self.user_memory_end()
+            && !(self.high().is_some() && EXTRA_TSS_PAGES != 0 && addr < EXTRA_TSS.end && end >= EXTRA_TSS.start)
             && !(self.high().is_some() && EXTRA_STACK_BYTES != 0 && addr < self.extra_stacks().end && end >= self.extra_stacks().start)
             && (addr / PAGE..=end / PAGE).all(|p| self.1[p].load(Relaxed) & perm as u8 != 0)
     }
@@ -1409,6 +1423,7 @@ pub(crate) struct ExtendedPageTable {
     pointers: EptDirectory,
     directories: [EptDirectory; EPT_DIRECTORIES],
     storage: Option<StorageGrant>,
+    grant_base: usize,
     ram: [EptLeafTable; LINUX_END / STACK_TOP],
     #[cfg(test)]
     views: Option<&'static FileViews>,
@@ -1430,6 +1445,7 @@ impl ExtendedPageTable {
             pointers: EptDirectory::empty(),
             directories: [const { EptDirectory::empty() }; EPT_DIRECTORIES],
             storage: None,
+            grant_base: super::resource_manager_calls::PAGE_WINDOW,
             ram: [const { EptLeafTable::empty() }; LINUX_END / STACK_TOP],
             #[cfg(test)]
             views: None,
@@ -1443,9 +1459,9 @@ impl ExtendedPageTable {
     // The caller holds this VM's translation rendezvous. The reserved frame
     // remains owned by this RAM even while unmapped, and has no DMA grant.
     pub(crate) fn set_grant(&self, ram: &GuestRam, index: usize, writable: Option<bool>) -> Option<()> {
-        use super::resource_manager_calls::{GRANT_PAGE_COUNT, PAGE_WINDOW};
+        use super::resource_manager_calls::GRANT_PAGE_COUNT;
         if index >= GRANT_PAGE_COUNT { return None; }
-        let address = PAGE_WINDOW + index * PAGE;
+        let address = self.grant_base.checked_add(index.checked_mul(PAGE)?)?;
         let page = address / PAGE;
         let leaf = &self.ram[0].0[page];
         let next = match writable {
@@ -1459,8 +1475,8 @@ impl ExtendedPageTable {
         Some(())
     }
     fn map(&mut self, ram: &GuestRam, addr: usize, end: usize, perms: EptPermissions) -> Option<()> {
-        use super::resource_manager_calls::{GRANT_PAGE_COUNT, PAGE_WINDOW};
-        if (addr < PAGE_WINDOW + GRANT_PAGE_COUNT * PAGE && end > PAGE_WINDOW)
+        use super::resource_manager_calls::GRANT_PAGE_COUNT;
+        if (addr < self.grant_base.checked_add(GRANT_PAGE_COUNT * PAGE)? && end > self.grant_base)
             || addr % PAGE != 0
             || end > ram.limit()
             || addr >= end
@@ -1531,6 +1547,7 @@ impl ExtendedPageTable {
         self.scrub(ram, MemoryReset::Reclaim)?;
         self.root = EptDirectory::empty();
         self.storage = None;
+        self.grant_base = super::resource_manager_calls::PAGE_WINDOW;
         let storage = ram.revoke_storage();
         ram.11.wait(SparsePages::reset);
         if let Some(page_pool_index) = expected {
@@ -1542,11 +1559,11 @@ impl ExtendedPageTable {
     }
 
     fn scrub(&mut self, ram: &GuestRam, reset: MemoryReset) -> Option<()> {
-        use super::resource_manager_calls::{GRANT_PAGE_COUNT, PAGE_WINDOW};
+        use super::resource_manager_calls::GRANT_PAGE_COUNT;
         // Exec retains the same Ram and its immutable address limit. Only
         // reclaim can release a bank to a VM with a larger address space.
         let (grants, end) = match reset {
-            MemoryReset::Exec => (PAGE_WINDOW / PAGE..PAGE_WINDOW / PAGE + GRANT_PAGE_COUNT, ram.limit()),
+            MemoryReset::Exec => (self.grant_base / PAGE..(self.grant_base / PAGE).checked_add(GRANT_PAGE_COUNT)?, ram.limit()),
             MemoryReset::Reclaim => (0..0, LINUX_END),
         };
         ram.release_shared();
@@ -1673,8 +1690,8 @@ mod private_ethernet_tests {
     #[test]
     fn separate_server_grants_have_independent_data_and_lifetimes() {
         use super::super::guest_memory_layout::local_stream::{StreamId, LocalStream};
-        static FIRST: EthernetPair = EthernetPair::new();
-        static SECOND: EthernetPair = EthernetPair::new();
+        static FIRST: EthernetPair = EthernetPair::EMPTY;
+        static SECOND: EthernetPair = EthernetPair::EMPTY;
         static CLIENT: RpcEndpointTable = RpcEndpointTable::with_streams(&FIRST, &SECOND);
         static A: RpcEndpointTable = RpcEndpointTable::with_ethernet(&FIRST, EthernetEnd::Second);
         static B: RpcEndpointTable = RpcEndpointTable::with_ethernet(&SECOND, EthernetEnd::Second);
@@ -1767,8 +1784,8 @@ mod private_ethernet_tests {
 
     #[test]
     fn ethernet_grants_connect_only_the_selected_services() {
-        static FIRST: EthernetPair = EthernetPair::new();
-        static SECOND: EthernetPair = EthernetPair::new();
+        static FIRST: EthernetPair = EthernetPair::EMPTY;
+        static SECOND: EthernetPair = EthernetPair::EMPTY;
         static A: RpcEndpointTable = RpcEndpointTable::with_ethernet(&FIRST, EthernetEnd::First);
         static B: RpcEndpointTable = RpcEndpointTable::with_ethernet(&FIRST, EthernetEnd::Second);
         static C: RpcEndpointTable = RpcEndpointTable::with_ethernet(&SECOND, EthernetEnd::First);

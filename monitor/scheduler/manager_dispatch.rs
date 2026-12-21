@@ -18,7 +18,7 @@ use super::{
     thread_group, vcpu_lifecycle, vmx,
 };
 
-use toy_abi::resource_manager_calls::{IMPORT_BYTES, REGISTER_CONTROL, STAGE_IMAGE};
+use toy_abi::resource_manager_calls::{HANDLE_MASK, IMPORT_BYTES, REGISTER_CONTROL, STAGE_IMAGE};
 
 pub(super) struct ResourceManagerState {
     // One serialized control request. No running domain borrows this scratch.
@@ -191,7 +191,7 @@ impl ResourceManagerState {
             return Some(0);
         }
         {
-            let GrantRight::Schedule { vm: VmId(vm), .. } = self.authority.get(u64::from(op & 255))? else {
+            let GrantRight::Schedule { vm: VmId(vm), .. } = self.authority.get(u64::from(op & HANDLE_MASK))? else {
                 return None;
             };
             let GrantRight::RpcEndpoint(EndpointIndex(endpoint_index)) = self.authority.get(u64::from(value >> 8))? else {
@@ -207,7 +207,7 @@ impl ResourceManagerState {
         }
         vcpu_lifecycle::bind_reply(
             &mut self.authority,
-            op & 255,
+            op & HANDLE_MASK,
             value,
             &QUEUE_BASES,
             &self.created,
@@ -215,10 +215,10 @@ impl ResourceManagerState {
         Some(0)
     }
     fn transfer(&self, op: u32, operand: u32) -> Option<u32> {
-        let t = rights::RightTransfer::resolve(&self.authority, u64::from(op & 255), operand)?;
+        let t = rights::RightTransfer::resolve(&self.authority, u64::from(op & HANDLE_MASK), operand)?;
         let vm = t.vm.0;
         let right_table = RIGHT_TABLES.get(vm)?;
-        if op & !255 == REVOKE {
+        if op & !HANDLE_MASK == REVOKE {
             let _closed = t
                 .is_page()
                 .then(|| VM_SCHEDULES[vm].translations.stop(start_application_processors::kick));
@@ -474,7 +474,7 @@ impl ResourceManagerState {
             None => self.handle_right_call(nic, op, value)?,
         };
         if DIAGNOSTIC && result != u32::MAX {
-            let offset = match op & !255 {
+            let offset = match op & !HANDLE_MASK {
                 WAIT => Some(5),
                 REMAINING_COUNT => Some(6),
                 SET_QUANTUM => Some(7),
@@ -550,7 +550,7 @@ impl ResourceManagerState {
             return None;
         }
         self.exec_request.capture_image_launch(image.packet, image.path).ok()?;
-        RAM[vm].mount_runtime_files(image.directory, image.payload, image.limits.ipv4, image.limits.writable_pages)?;
+        RAM[vm].mount_runtime_files(image.directory, image.payload, image.limits.ipv4, image.limits.listen_port, image.limits.writable_pages)?;
         let loaded = super::initialize_address_space(vm, u64::from(argument), |ept, ram, kind| {
             ept.init_with_loader(ram, kind, image.executable, |path| image.resolve_executable(path))
         }).filter(|_| self.exec_request.install(&RAM[vm], 1).is_ok());
@@ -679,14 +679,14 @@ impl ResourceManagerState {
     fn handle_right_call(&mut self, nic: &mut NicAssignment, op: u32, value: u32) -> Option<(u32, u32)> {
         let mut secondary_result = 0;
         let result = match op {
-            _ if op & !255 == FIND_CONTROL && value == 0 => {
-                let (signal, retire) = self.authority.control_handles(u64::from(op & 255));
+            _ if op & !HANDLE_MASK == FIND_CONTROL && value == 0 => {
+                let (signal, retire) = self.authority.control_handles(u64::from(op & HANDLE_MASK));
                 secondary_result = retire;
                 signal
             }
-            _ if op & !255 == FIND_NAMESPACE && value == 0 => self
+            _ if op & !HANDLE_MASK == FIND_NAMESPACE && value == 0 => self
                 .authority
-                .namespace_for_schedule(u64::from(op & 255))
+                .namespace_for_schedule(u64::from(op & HANDLE_MASK))
                 .unwrap_or(u32::MAX),
             _ if op == FIND_RPC_ENDPOINT => {
                 let (handle, reply) = self.authority.endpoint_handles(EndpointIndex(value as usize));
@@ -721,13 +721,13 @@ impl ResourceManagerState {
             _ if op == FREE_PAGE_POOL && value == 0 => {
                 self.authority.free_page_pool().unwrap_or(u32::MAX)
             }
-            _ if matches!(op & !255, ASSIGN_MEMORY | CANCEL_MEMORY) => {
-                match self.authority.get(u64::from(op & 255)) {
+            _ if matches!(op & !HANDLE_MASK, ASSIGN_MEMORY | CANCEL_MEMORY) => {
+                match self.authority.get(u64::from(op & HANDLE_MASK)) {
                     Some(GrantRight::Namespace(VmId(vm)))
                         if DOMAIN_KINDS[vm].uses_guest_kernel() && !self.created[QUEUE_BASES[vm]] =>
                     {
                         let reservation = &mut self.page_pools[vm];
-                        if op & !255 == ASSIGN_MEMORY {
+                        if op & !HANDLE_MASK == ASSIGN_MEMORY {
                             PagePoolReservation::reserve(
                                 reservation,
                                 &mut self.authority,
@@ -745,15 +745,15 @@ impl ResourceManagerState {
                     _ => u32::MAX,
                 }
             }
-            _ if op & !255 == FIND_DEVICE && value == 0 => self
+            _ if op & !HANDLE_MASK == FIND_DEVICE && value == 0 => self
                 .authority
-                .device_grant(u64::from(op & 255))
+                .device_grant(u64::from(op & HANDLE_MASK))
                 .unwrap_or(u32::MAX),
-            _ if op & !255 == ASSIGN_DEVICE => self.assign_device(nic, op, value),
-            _ if op & !255 == BIND_REPLY || op == UNBIND_REPLY => {
+            _ if op & !HANDLE_MASK == ASSIGN_DEVICE => self.assign_device(nic, op, value),
+            _ if op & !HANDLE_MASK == BIND_REPLY || op == UNBIND_REPLY => {
                 self.reply_binding(op, value).unwrap_or(u32::MAX)
             }
-            _ if matches!(op & !255, GRANT | REVOKE) => {
+            _ if matches!(op & !HANDLE_MASK, GRANT | REVOKE) => {
                 self.transfer(op, value).unwrap_or(u32::MAX)
             }
             _ => u32::MAX,
@@ -762,7 +762,7 @@ impl ResourceManagerState {
     }
 
     fn assign_device(&mut self, nic: &mut NicAssignment, op: u32, value: u32) -> u32 {
-        let ns = u64::from(op & 255);
+        let ns = u64::from(op & HANDLE_MASK);
         match self.authority.get(ns) {
             Some(GrantRight::Namespace(VmId(vm)))
                 if DOMAIN_KINDS[vm] == DomainKind::NicDriver && VM_SCHEDULES[vm].remaining.load(Ordering::Relaxed) != 0 =>

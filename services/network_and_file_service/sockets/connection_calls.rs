@@ -90,7 +90,7 @@ impl SocketService<'_> {
                 )));
             }
             if TcpServer::local_address(ip) {
-                if self.listener != ListenerState::Listening || port != LISTEN_PORT {
+                if self.listener != ListenerState::Listening || port != listen_port() {
                     return Some(CallOutcome::Complete(-111));
                 }
             } else if [
@@ -250,7 +250,7 @@ impl SocketService<'_> {
                     || ((fd == DIAL_FD || extra) && self.streams[dial].client == Some(0)))
                 && body[..2] == [2, 0]
                 && body[4..8] == crate::ethernet_ipv4_udp::LOOPBACK
-                && body[2..4] != LISTEN_PORT.to_be_bytes() =>
+                && body[2..4] != listen_port().to_be_bytes() =>
             {
                 let port = u16::from_be_bytes([body[2], body[3]]);
                 self.loopback_socket(
@@ -262,7 +262,7 @@ impl SocketService<'_> {
             BIND | LISTEN if fd != listener_fd || self.listener == ListenerState::Closed => -9,
             BIND if self.listener != ListenerState::Created || c != 16 || body.len() != 16 => -22,
             BIND if body[..2] != [2, 0]
-                || body[2..4] != LISTEN_PORT.to_be_bytes()
+                || body[2..4] != listen_port().to_be_bytes()
                 || !REACHABILITY.permits_bind(&body[4..8]) =>
             {
                 -99
@@ -279,7 +279,7 @@ impl SocketService<'_> {
                 if crate::event_loop_descriptors::PRIVATE_INET
                     && (self.bound_address == [0; 4] || self.bound_address == LOOPBACK)
                 {
-                    if let Err(error) = self.events.listen_on_loopback(LISTEN_PORT, request.b) {
+                    if let Err(error) = self.events.listen_on_loopback(listen_port(), request.b) {
                         return Some(CallOutcome::Complete(error));
                     }
                 }

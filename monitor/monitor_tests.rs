@@ -423,6 +423,11 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
             let sp = RAM[i].start(role).1 as usize;
             let stack_base = STACK_TOP - guest_memory::LINUX_STACK_BYTES;
             assert_eq!(ept.permissions(stack_base - PAGE), 0);
+            let grants_end = guest_memory::PROCESS_GRANT_BASE + resource_manager_calls::GRANT_PAGE_COUNT * PAGE;
+            assert!(grants_end <= stack_base - PAGE);
+            if LAUNCH.initial_stack_pages.resolve(0, STACK_TOP / PAGE) == 0 {
+                assert_eq!(grants_end, stack_base - PAGE);
+            }
             for page in (stack_base..sp).step_by(PAGE) {
                 assert_eq!(ept.permissions(page), 3);
                 assert_eq!(entry(guest_memory::guest_pte_address(GuestVirtAddr(page))) & 7, 7);
@@ -454,7 +459,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 entry(guest_memory::guest_pte_address(GuestVirtAddr(addr))) & 4 != 0,
                 (role.uses_guest_kernel() && [guest_kernel_local_syscalls::VDSO - PAGE, guest_kernel_local_syscalls::VDSO].contains(&addr))
                     || (addr >= (if role.uses_guest_kernel() { guest_memory::LINUX_USER_START } else { ENTRY }) && (!role.uses_guest_kernel()
-                    || !RAM[i].extra_stacks().contains(&addr)
+                    || !guest_memory::EXTRA_TSS.contains(&addr) && !RAM[i].extra_stacks().contains(&addr)
                         && ((guest_memory_layout::BASE..STACK_TOP - guest_memory::LINUX_STACK_BYTES).contains(&addr)
                             || ept.permissions(addr) & 1 != 0)))
                     || (role == guest_memory_layout::DomainKind::Service
@@ -1049,7 +1054,7 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     regs.gpr[7] = sp - 128;
     vmx::CURRENT_CR3.set(0x34000);
     assert_eq!(pool.call(&RAM, &mut regs), Some(2));
-    assert_eq!(pool.live_mask(), 0b101);
+    assert!(pool.live_threads().eq([0, 2]));
     let mut parent_generation = 1;
     let mut child_generation = 0;
     let mut fork_regs = vmx::GuestRegisters::new();
@@ -1089,7 +1094,7 @@ fn pthread_clone_wait_wake_and_exit_share_only_the_process_memory() {
     );
     fork_regs.gpr[0] = 60;
     assert_eq!(pool.call(&RAM, &mut fork_regs), Some(0));
-    assert_eq!(pool.live_mask(), 1);
+    assert!(pool.live_threads().eq([0]));
     let mut tid = [255; 4];
     RAM.read(sp as usize - 16, &mut tid);
     assert_eq!(tid, [0; 4]);
@@ -1521,10 +1526,10 @@ fn runtime_file_read_and_mapping_survive_staging_and_retire_with_private_service
     };
     let len = write_directory([entry].into_iter(), &mut directory).unwrap();
     let mut payload = *b"-first";
-    assert!(RAM.mount_runtime_files(&directory[..len], &payload, [0; 4], u64::MAX).is_none());
-    RAM.mount_runtime_files(&directory[..len], &payload, [10, 0, 2, 15], 0).unwrap();
+    assert!(RAM.mount_runtime_files(&directory[..len], &payload, [0; 4], None, u64::MAX).is_none());
+    RAM.mount_runtime_files(&directory[..len], &payload, [10, 0, 2, 15], core::num::NonZeroU16::new(9123), 0).unwrap();
     payload.fill(0);
-    assert!(RAM.mount_runtime_files(&directory[..len], &payload, [10, 0, 2, 15], 0).is_none());
+    assert!(RAM.mount_runtime_files(&directory[..len], &payload, [10, 0, 2, 15], core::num::NonZeroU16::new(9123), 0).is_none());
     let mut ept = ExtendedPageTable::new();
     let kind = guest_memory_layout::DomainKind::Process(LaunchGrants::APPLICATION);
     ept.init_with_loader(&RAM, kind, crate::TEST_PROGRAM, |path| {
@@ -1546,7 +1551,7 @@ fn runtime_file_read_and_mapping_survive_staging_and_retire_with_private_service
     assert!(RAM.with_image_file(1, |_, _| ()).is_none());
     ENDPOINTS.reset_retired();
     assert!(!RAM.has_image_files());
-    RAM.mount_runtime_files(&directory[..len], b"-fresh", [10, 0, 2, 16], 0).unwrap();
+    RAM.mount_runtime_files(&directory[..len], b"-fresh", [10, 0, 2, 16], None, 0).unwrap();
     assert_eq!(RAM.with_image_file(0, |_, data| data == b"fresh"), Some(true));
     ENDPOINTS.reset_retired();
 }
@@ -1759,7 +1764,7 @@ fn fork_image_copies_private_data_and_rebuilds_file_execute_grants() {
     assert!(!TARGET.user_range(code, 1, true));
     if LAUNCH.container || LAUNCH.auxiliary.has_fork_group() {
         let old_generation = TARGET.ept_generation();
-        let grant = resource_manager_calls::PAGE_WINDOW;
+        let grant = guest_memory::PROCESS_GRANT_BASE;
         fork_ept.set_grant(&TARGET, 0, Some(true)).unwrap();
         TARGET.write(grant, b"keep");
         fork_ept.reload_process(&TARGET, guest_memory_layout::DomainKind::Process(LaunchGrants::APPLICATION), elf).unwrap();

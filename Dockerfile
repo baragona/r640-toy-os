@@ -20,6 +20,7 @@ COPY --from=http-build /tmp/linux/httpd /httpd
 ENTRYPOINT ["/httpd"]
 
 FROM http-build AS build
+ENV RUST_MIN_STACK=16777216
 COPY ipc ./ipc
 COPY guest_build ./guest_build
 COPY services ./services
@@ -32,6 +33,7 @@ ARG PEER_EXECUTABLE
 ARG LINUX_EXECUTABLE=
 ARG LINUX_MODE=arithmetic
 ARG LINUX_PREFORK_MIB=128
+ARG RUNTIME_EPT_LEAF_MIB
 ARG PRIMARY_MEMORY_MIB
 ARG LINUX_RESTART_ON_TEMPFAIL=0
 ARG LINUX_SQLITE_FILE=0
@@ -181,6 +183,7 @@ COPY --from=production-check /tmp/lint-report.json /
 
 # Independent of the deployment image. Keep model-checker dependencies out of it.
 FROM http-build AS local-check
+ENV RUST_MIN_STACK=16777216
 ENV CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
 COPY ipc ./ipc
 RUN cd ipc/loom_models && RUSTFLAGS='--cfg loom' cargo test --locked --release && \

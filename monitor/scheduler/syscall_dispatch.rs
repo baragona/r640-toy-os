@@ -78,7 +78,7 @@ fn handle_process_call(
             let _closed = VM_SCHEDULES[vm].translations.stop(start_application_processors::kick);
             result = destination
                 .wait(|fork_group| {
-                    if fork_group.live_mask() != 0 {
+                    if !fork_group.is_empty() {
                         return Some((-11i64) as u64);
                     }
                     initialize_image(vm, guest_memory::launch_packet_limits::MAIN, true)?;
@@ -154,7 +154,7 @@ fn handle_placement_call(
             cpu.regs.gpr[4] as usize,
             cpu.regs.gpr[3] as usize,
             if role.fork_vm_index().is_some() {
-                (1 << guest_memory_layout::FORK_VM_VCPU_COUNT) - 1
+                usize::MAX >> (usize::BITS as usize).saturating_sub(guest_memory_layout::FORK_VM_VCPU_COUNT)
             } else if matches!(
                 role,
                 DomainKind::Process(LaunchGrants::EXEC_GROUP) | DomainKind::Process(LaunchGrants::FORK_GROUP) | DomainKind::Process(LaunchGrants { image: Some(_), .. })
@@ -441,13 +441,11 @@ fn publish_syscall_effects(group: &thread_group::ThreadGroup, id: usize, nr: u64
         if is_auxiliary_process {
             wake_finished_futex(group, id);
         } else if nr == 202 {
-            let mut wake_mask = group.last_futex_wake();
-            while wake_mask != 0 {
-                let peer = LINUX_ID + wake_mask.trailing_zeros() as usize;
+            for index in group.last_futex_wake() {
+                let peer = LINUX_ID + index;
                 if peer < FORK_VM_QUEUE_BASE {
                     wake_finished_futex(group, peer);
                 }
-                wake_mask &= wake_mask - 1;
             }
         } else {
             for peer in LINUX_ID..FORK_VM_QUEUE_BASE {
@@ -469,10 +467,10 @@ fn retire_process(group: &mut thread_group::ThreadGroup, id: usize, nr: u64, arg
     if LAUNCH.auxiliary.restart_status().map(u64::from) == Some(arg)
         && id == LINUX_ID
         && nr == 231
-        && group.live_mask() == 1
+        && group.only_leader()
         && handoff(vm_index(id)).lease.state() == ForkState::Idle
         && reserved_process(vm_index(id), LaunchGrants::FORK_GROUP)
-            .is_some_and(|VmId(fork)| thread_group(fork).wait(|g| g.live_mask() == 0))
+            .is_some_and(|VmId(fork)| thread_group(fork).wait(|g| g.is_empty()))
     {
         RESTART_REQUESTED.store(true, Ordering::Release);
     }

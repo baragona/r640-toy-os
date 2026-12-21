@@ -92,37 +92,22 @@ pub(crate) fn eligible<const N: usize>(
 
 /// A thread keeps its CPU assignment across exits. Limit the live set before
 /// scheduling so a borrowed helper outside this process cannot be selected.
-pub(crate) fn assigned_threads(live: usize, limit: usize, cpu_assignment: usize, cpu_assignments: usize) -> usize {
-    let Some(shift) = (usize::BITS as usize).checked_sub(limit) else { return 0 };
-    let bounded = live & usize::MAX.checked_shr(shift as u32).unwrap_or(0);
-    match (cpu_assignment, cpu_assignments) {
-        (0, 1) => bounded,
-        (index, count) if index < count => (index..limit)
-            .step_by(count)
-            .fold(0, |mask, thread| mask | (bounded & (1 << thread))),
-        _ => 0,
-    }
-}
-
-fn thread_for_turn(mut eligible: usize, turn: usize) -> Option<usize> {
-    for _ in 0..turn.checked_rem(eligible.count_ones() as usize)? {
-        eligible &= eligible - 1;
-    }
-    Some(eligible.trailing_zeros() as usize)
+pub(crate) fn assigned_threads(
+    live: impl Iterator<Item = usize> + Clone, limit: usize, assignment: usize, count: usize,
+) -> impl Iterator<Item = usize> + Clone {
+    live.take_while(move |&i| i < limit)
+        .filter(move |&i| i.checked_rem(count) == Some(assignment))
 }
 
 // A syscall can exit several times before the thread returns to user code.
 // Keep a short run of turns on one thread, giving up the rest on a wait.
 // The outer run queue still arbitrates between VMs on every exit.
 const THREAD_TURNS: usize = 16;
-pub(crate) fn next_runnable(live: usize, cursor: &mut usize, blocked: impl Fn(usize) -> bool) -> Option<usize> {
-    // Resolve the starting rank once. Walk the remaining bits in circular
-    // order so a bank of sleeping helpers takes one linear scan under lock.
-    let first = thread_for_turn(live, *cursor / THREAD_TURNS)?;
-    let mut pending = live.rotate_right(first as u32);
-    while pending != 0 {
-        let thread_index = (first + pending.trailing_zeros() as usize) % usize::BITS as usize;
-        pending &= pending - 1;
+pub(crate) fn next_runnable(
+    live: impl Iterator<Item = usize> + Clone, cursor: &mut usize, blocked: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let first = (*cursor / THREAD_TURNS).checked_rem(live.clone().count())?;
+    for thread_index in live.clone().skip(first).chain(live.take(first)) {
         if !blocked(thread_index) {
             *cursor = cursor.wrapping_add(1);
             return Some(thread_index);
@@ -157,6 +142,32 @@ impl<'a> QueueTurn<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn indices(mask: usize) -> impl Iterator<Item = usize> + Clone {
+        (0..usize::BITS as usize).filter(move |i| mask & (1 << i) != 0)
+    }
+    fn assigned_threads(mask: usize, limit: usize, assignment: usize, count: usize) -> usize {
+        if limit > usize::BITS as usize { return 0; }
+        super::assigned_threads(indices(mask), limit, assignment, count)
+            .fold(0, |bits, i| bits | (1 << i))
+    }
+    fn thread_for_turn(mask: usize, turn: usize) -> Option<usize> {
+        super::next_runnable(indices(mask), &mut (turn * THREAD_TURNS), |_| false)
+    }
+    fn next_runnable(mask: usize, cursor: &mut usize, blocked: impl Fn(usize) -> bool) -> Option<usize> {
+        super::next_runnable(indices(mask), cursor, blocked)
+    }
+
+    #[test]
+    fn assignments_span_multiple_words() {
+        let live = super::assigned_threads(0..253, 251, 1, 3);
+        let mut cursor = 0;
+        assert_eq!(super::next_runnable(live.clone(), &mut cursor, |i| i < 250), Some(250));
+        for _ in 1..THREAD_TURNS {
+            assert_eq!(super::next_runnable(live.clone(), &mut cursor, |_| false), Some(250));
+        }
+        assert_eq!(super::next_runnable(live, &mut cursor, |_| false), Some(1));
+    }
+
     #[test]
     fn assignments_partition_every_live_thread_once() {
         let width = usize::BITS as usize;

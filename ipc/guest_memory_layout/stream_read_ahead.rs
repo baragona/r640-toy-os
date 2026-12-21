@@ -65,9 +65,9 @@ impl ReadAhead {
 
 #[test]
 fn concurrent_writers_can_finish_records_on_every_stream_id() {
-    use super::local_stream::{StreamEndpoints as RpcPage, StreamId};
+    use super::local_stream::{StreamEndpoints, StreamId};
     for stream_id in StreamId::all() {
-        let (a, b) = (RpcPage::empty(), RpcPage::empty());
+        let (a, b) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let (x, y) = (LocalStream::on(&a,&b,stream_id), LocalStream::on(&b,&a,stream_id));
         y.set_listening(true);
         x.connect().unwrap();
@@ -93,8 +93,8 @@ fn concurrent_writers_can_finish_records_on_every_stream_id() {
 
 #[test]
 fn region_close_discards_pending_bytes_before_reuse() {
-    use super::{local_stream::StreamEndpoints as RpcPage, shared_region::RegionControl};
-    let (a, b) = (RpcPage::empty(), RpcPage::empty());
+    use super::{local_stream::StreamEndpoints, shared_region::RegionControl};
+    let (a, b) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
     let control = RegionControl::pair();
     let x = LocalStream::new(&a, &b).with_control(&control);
     let y = LocalStream::new(&b, &a).with_control(&control);
@@ -116,9 +116,9 @@ fn region_close_discards_pending_bytes_before_reuse() {
 
 #[test]
 fn simultaneous_full_rpc_writes_finish_before_either_application_reads() {
-    use super::local_stream::{StreamEndpoints as RpcPage, StreamId};
+    use super::local_stream::{StreamEndpoints, StreamId};
     for stream_id in StreamId::all() {
-        let (a, b) = (RpcPage::empty(), RpcPage::empty());
+        let (a, b) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let x = LocalStream::on(&a, &b, stream_id);
         let y = LocalStream::on(&b, &a, stream_id);
         y.set_listening(true);

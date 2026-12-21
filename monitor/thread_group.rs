@@ -264,7 +264,7 @@ impl ThreadGroup {
                      regs: &GuestRegisters, child_tid: Option<usize>, target: ForkTarget) -> Option<u64> {
         // The translation rendezvous has stopped all parent vCPUs. The child
         // inherits the calling thread alone, even when another thread owns slot 0.
-        if self.contexts[self.active].id == ThreadId::VACANT || fork_group.live_mask() != 0 { return Some(EAGAIN); }
+        if self.contexts[self.active].id == ThreadId::VACANT || !fork_group.is_empty() { return Some(EAGAIN); }
         if child_tid.is_some_and(|addr| !source.user_range(addr, 4, true)) { return Some(EFAULT); }
         let parent_pid = read64(source, source.process_ids_address(self.active)) as u32;
         if parent_pid == 0 { return None; }
@@ -443,7 +443,7 @@ impl ThreadGroup {
     }
 
     pub(crate) fn limit_before_start(&mut self, count: usize) -> Option<()> {
-        if !(1..=self.admitted.iter().take_while(|&&v| v).count()).contains(&count) || self.live_mask() != 1 { return None; }
+        if !(1..=self.admitted.iter().take_while(|&&v| v).count()).contains(&count) || !self.only_leader() { return None; }
         self.admitted[count..].fill(false);
         Some(())
     }
@@ -477,14 +477,16 @@ impl ThreadGroup {
         (tid != 0).then_some((lease.ordinal(), tid))
     }
 
-    pub(crate) fn live_mask(&self) -> usize {
-        self.contexts
-            .iter()
-            .enumerate()
-            .fold(0, |mask, (thread_index, t)| mask | (usize::from(t.id != ThreadId::VACANT) << thread_index))
+    pub(crate) fn is_live(&self, index: usize) -> bool {
+        self.contexts.get(index).is_some_and(|t| t.id != ThreadId::VACANT)
     }
+    pub(crate) fn live_threads(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+        (0..MAX_THREADS).filter(|&index| self.is_live(index))
+    }
+    pub(crate) fn only_leader(&self) -> bool { self.live_threads().eq([0]) }
+    pub(crate) fn is_empty(&self) -> bool { self.live_threads().next().is_none() }
     pub(crate) fn relaunch(&mut self) -> Option<u32> {
-        if self.live_mask() != 0 { return None; }
+        if !self.is_empty() { return None; }
         let pid = self.next_id;
         let next = pid.checked_add(1).filter(|&n| n <= i32::MAX as u32)?;
         let admitted = self.admitted;
@@ -783,7 +785,7 @@ impl ThreadGroup {
 
     pub(crate) fn forward_syscall(&mut self, ram: &GuestRam, regs: &mut GuestRegisters) -> Option<bool> {
         let thread_index = self.active;
-        let threads = self.live_mask().count_ones();
+        let threads = u32::try_from(self.live_threads().count()).ok()?;
         self.contexts[thread_index].syscall.call_for_thread(ram, &mut regs.gpr, threads)
     }
     pub(crate) fn syscall(&mut self) -> &mut super::forwarded_linux_syscalls::SyscallState {
@@ -795,7 +797,7 @@ impl ThreadGroup {
         assert_eq!(self.futexes.apply(self.active, addr, request, &mut self.contexts, |t| &mut t.wait), Some(0));
     }
 
-    pub(crate) fn last_futex_wake(&self) -> usize { self.futexes.last_wake() }
+    pub(crate) fn last_futex_wake(&self) -> impl Iterator<Item = usize> + '_ { self.futexes.last_wake() }
 
     fn wake(&mut self, addr: usize, max: u32, bits: u32) -> u64 {
         self.futexes.wake(addr, max, bits, &mut self.contexts, |thread_index| &mut thread_index.wait)

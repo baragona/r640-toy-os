@@ -37,7 +37,7 @@ pub struct FutexQueue<const N: usize> {
     order: [(u8, u8); N],
     len: usize,
     buckets: u64,
-    last_wake: usize,
+    last_wake: [bool; N],
 }
 
 pub const WORD_SHIFT: usize = 2;
@@ -49,8 +49,8 @@ pub fn bucket(addr: usize) -> u8 {
 
 impl<const N: usize> FutexQueue<N> {
     pub const fn new() -> Self {
-        assert!(N <= usize::BITS as usize);
-        Self { order: [(0, 0); N], len: 0, buckets: 0, last_wake: 0 }
+        assert!(N <= u8::MAX as usize);
+        Self { order: [(0, 0); N], len: 0, buckets: 0, last_wake: [false; N] }
     }
 
     // Caller holds the same lock from the futex word comparison through
@@ -89,12 +89,14 @@ impl<const N: usize> FutexQueue<N> {
 
     // Valid until the next wake under the same group lock. Logical slots
     // map directly to queue entries only for dedicated thread contexts.
-    pub fn last_wake(&self) -> usize { self.last_wake }
+    pub fn last_wake(&self) -> impl Iterator<Item = usize> + '_ {
+        self.last_wake.iter().enumerate().filter_map(|(i, &woken)| woken.then_some(i))
+    }
 
     pub fn wake<T>(&mut self, addr: usize, max: u32, bits: u32, waiters: &mut [T; N],
         mut wait: impl FnMut(&mut T) -> &mut Option<ThreadWait>) -> u64 {
         let key = bucket(addr);
-        self.last_wake = 0;
+        self.last_wake.fill(false);
         if max == 0 || self.buckets & (1 << key) == 0 { return 0; }
         let mut remaining = 0;
         let mut woke = 0;
@@ -104,11 +106,12 @@ impl<const N: usize> FutexQueue<N> {
             // can wait for a matching wake or the next enqueue of that slot.
             let (thread_index, tag) = self.order[i];
             if woke < max && tag == key {
-                let entry = wait(&mut waiters[usize::from(thread_index)]);
+                let index = usize::from(thread_index);
+                let entry = wait(waiters.get_mut(index).expect("queued thread must belong to this group"));
                 let Some(ThreadWait::Futex { addr: target, bits: mask, .. }) = *entry else { continue };
                 if target == addr && mask & bits != 0 {
                     *entry = None;
-                    self.last_wake |= 1usize << thread_index;
+                    *self.last_wake.get_mut(index).expect("wake array has one entry per thread") = true;
                     woke += 1;
                     continue;
                 }
@@ -152,6 +155,20 @@ fn wait_deadline_uses_selected_clock_and_preserves_errors() {
 }
 
 #[test]
+fn wakes_distinguish_threads_in_different_machine_words() {
+    let mut queue = FutexQueue::<253>::new();
+    let mut waiters = [None; 253];
+    for index in [1, 65, 252] {
+        waiters[index] = Some(ThreadWait::Futex { addr: 4, bits: 1, deadline: None });
+        queue.enqueue(index, 4);
+    }
+    assert_eq!(queue.wake(4, 2, 1, &mut waiters, |s| s), 2);
+    assert!(queue.last_wake().eq([1, 65]));
+    assert_eq!(queue.wake(4, 2, 1, &mut waiters, |s| s), 1);
+    assert!(queue.last_wake().eq([252]));
+}
+
+#[test]
 fn partial_wake_only_visits_queued_entries_and_preserves_requeue_order() {
     let mut queue = FutexQueue::<64>::new();
     let mut waiters = [None; 64];
@@ -165,7 +182,7 @@ fn partial_wake_only_visits_queued_entries_and_preserves_requeue_order() {
         let mut scanned = 0;
         assert_eq!(queue.wake(4, 1, 1, &mut waiters, |s| { scanned += 1; s }), 1);
         assert_eq!(scanned, visits);
-        assert_eq!(queue.last_wake(), 1usize << expected);
+        assert!(queue.last_wake().eq([expected]));
         assert!(waiters[expected].is_none());
     }
 }

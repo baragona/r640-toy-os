@@ -67,12 +67,13 @@ impl StreamEndpoints {
         for byte in &self.flags.0 { byte.store(0, Relaxed); }
     }
 
-    pub const fn empty() -> Self {
+    #[expect(clippy::declare_interior_mutable_const, reason = "each static grant needs its own atomic storage")]
+    pub const EMPTY: Self = {
         Self {
             data: [const { StreamPage::empty() }; StreamId::COUNT],
             flags: StreamFlags([const { AtomicU8::new(0) }; 4096]),
         }
-    }
+    };
 }
 const _: () = assert!(StreamId::COUNT <= 4096);
 const _: () = assert!(size_of::<StreamEndpoints>() == StreamEndpoints::PAGES * 4096);
@@ -345,7 +346,7 @@ mod tests {
 
     #[test]
     fn application_stream_accepts_crossed_bursts_with_all_connections_configured() {
-        let (a, b) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (a, b) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let client = LocalStream::new(&a, &b);
         let server = LocalStream::new(&b, &a);
         server.set_listening(true);
@@ -365,7 +366,7 @@ mod tests {
 
     #[test]
     fn every_connection_can_exchange_a_burst_before_either_side_reads() {
-        let (a, b) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (a, b) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         for stream_id in StreamId::all() {
             let byte = stream_id.index() as u8 + 1;
             let client = LocalStream::on(&a, &b, stream_id);
@@ -388,7 +389,7 @@ mod tests {
 
     #[test]
     fn two_connections_share_only_the_service_lifetime() {
-        let (a, b) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (a, b) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let (client, server) = (LocalStream::new(&a, &b), LocalStream::new(&b, &a));
         let (other, accepted) = (LocalStream::on(&a, &b, StreamId::all()[1]), LocalStream::on(&b, &a, StreamId::all()[1]));
         let control = super::super::shared_region::RegionControl::pair();
@@ -427,7 +428,7 @@ mod tests {
 
     #[test]
     fn partial_io_wraparound_peek_and_half_close() {
-        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (first, second) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let a = LocalStream::new(&first, &second);
         let b = LocalStream::new(&second, &first);
         first.data[0].published.store(u32::MAX - 1, Relaxed);
@@ -452,7 +453,7 @@ mod tests {
 
     #[test]
     fn concurrent_reader_drains_the_last_write_before_eof() {
-        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (first, second) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let input: Vec<_> = (0..65_537usize).map(|i| (i % 251) as u8).collect();
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -484,7 +485,7 @@ mod tests {
 
     #[test]
     fn connection_request_can_queue_data_before_accept() {
-        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (first, second) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let client = LocalStream::new(&first, &second);
         let server = LocalStream::new(&second, &first);
         assert_eq!(client.connect(), Err(ConnectError::Refused));
@@ -506,7 +507,7 @@ mod tests {
 
     #[test]
     fn reconnect_discards_unread_bytes_only_after_both_last_closes() {
-        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (first, second) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let client = LocalStream::new(&first, &second);
         let server = LocalStream::new(&second, &first);
         server.set_listening(true);
@@ -537,7 +538,7 @@ mod tests {
 
     #[test]
     fn either_listener_can_dial_after_both_descriptors_close() {
-        let (a, b) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (a, b) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let left = LocalStream::new(&a, &b);
         let right = LocalStream::new(&b, &a);
         left.set_listening(true);
@@ -564,7 +565,7 @@ mod tests {
 
     #[test]
     fn reverse_connect_cannot_replace_an_accepted_stream() {
-        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (first, second) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let client = LocalStream::new(&first, &second);
         let server = LocalStream::new(&second, &first);
         client.set_listening(true);
@@ -591,7 +592,7 @@ mod tests {
 
     #[test]
     fn readiness_tracks_credit_data_and_independent_shutdown() {
-        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (first, second) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let a = LocalStream::new(&first, &second);
         let b = LocalStream::new(&second, &first);
         assert_eq!(a.readiness(), 4);
@@ -612,7 +613,7 @@ mod tests {
 
     #[test]
     fn final_close_reports_eof_without_a_spurious_socket_error() {
-        let (first, second) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (first, second) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let server = LocalStream::new(&first, &second);
         let client = LocalStream::new(&second, &first);
         assert_eq!(server.write(b"ok"), Ok(2));
@@ -628,7 +629,7 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range_peer_positions() {
-        let (own, peer) = (StreamEndpoints::empty(), StreamEndpoints::empty());
+        let (own, peer) = (StreamEndpoints::EMPTY, StreamEndpoints::EMPTY);
         let stream = LocalStream::new(&own, &peer);
         peer.data[0].published.store(CAPACITY as u32 + 1, Relaxed);
         peer.data[0].acknowledged.store(1, Relaxed);

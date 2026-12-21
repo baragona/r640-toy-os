@@ -3,7 +3,7 @@
 use super::{
     BELLS, DOMAIN_KINDS, DomainKind, DIAGNOSTIC, EXIT_PAGES, I350Device, IDLE_RETURNS, LAUNCH,
     MANAGER, MANAGER_BANK, MANAGER_VCPU, MemoryMap, NicAssignment, Ordering, PROFILE, PageTable,
-    QUEUE_BASES, QUEUE_MASKS, RAM, CPU_RUN_QUEUE, VCPUS, VCPU_SCHEDULES, VM_SCHEDULES, affinity,
+    QUEUE_BASES, QUEUES, RAM, CPU_RUN_QUEUE, VCPUS, VCPU_SCHEDULES, VM_SCHEDULES, affinity,
     apply_exec_generation, cpu_storage, cpu_tables_and_registers, deliver_fork_signal,
     finish_exec_group, guest_memory, guest_memory_layout, pci_configuration, restart_application,
     run_cpu_assignment, cpu_run_queue, serial_progress_log, service_timers, start_application_processors,
@@ -120,16 +120,20 @@ fn run_cpu(
             if cpu_index == 0 && BELLS.is_sleeping(id) {
                 super::poll_socket_reply(id);
             }
-            VCPU_SCHEDULES[id].admission.retiring() || (VCPU_SCHEDULES[id].admission.runnable()
+            let Some(cpu) = VCPU_SCHEDULES.get(id) else { return false };
+            cpu.admission.retiring() || (cpu.admission.runnable()
                 && !BELLS.is_sleeping(id)
                 && !RAM[vm].rpc_endpoints().poll_wait(DOMAIN_KINDS[vm]).is_some_and(|wait| wait.is_parked()))
         };
-        let ready = cpu_run_queue::eligible(&QUEUE_BASES, QUEUE_MASKS, placed, runnable);
+        let ready = cpu_run_queue::eligible(&QUEUES.bases, QUEUES.masks,
+            |word| QUEUES.owners.get(word).copied().is_some_and(placed),
+            |word, id| QUEUES.owners.get(word).is_some_and(|&vm| runnable(vm, id)));
         if let Some(turn) = CPU_RUN_QUEUE.claim(ready, cursor) {
             let banked = turn.id();
             cursor = banked + 1;
-            let vm = banked / usize::BITS as usize;
-            let id = QUEUE_BASES[vm] + banked % usize::BITS as usize;
+            let word = banked / usize::BITS as usize;
+            let vm = *QUEUES.owners.get(word)?;
+            let id = QUEUES.bases.get(word)?.checked_add(banked % usize::BITS as usize)?;
             let Some(turn) = turn.recheck(|_| placed(vm) && runnable(vm, id)) else {
                 continue;
             };
@@ -165,16 +169,16 @@ fn run_cpu(
                     if guest_memory_layout::PRIVATE_ETHERNET {
                         cpu_storage(id)?.wait(|cpu| cpu.detach())?;
                     }
-                    VCPU_SCHEDULES[id].admission.retire();
-                    if DOMAIN_KINDS[vm] == DomainKind::Service {
-                        RAM[vm].rpc_endpoints().close_ethernet();
+                    VCPU_SCHEDULES.get(id)?.admission.retire();
+                    let role = *DOMAIN_KINDS.get(vm)?;
+                    let endpoints = RAM.get(vm)?.rpc_endpoints();
+                    if role == DomainKind::Service {
+                        endpoints.close_ethernet();
                     }
-                    let role = DOMAIN_KINDS[vm_index(id)];
                     if let Some(endpoint) = role.stream_writer_endpoint() {
                         // The vCPU owns the stream writer. Dropping
                         // its final queue claim must publish EOF on every path.
-                        RAM[vm]
-                            .rpc_endpoints()
+                        endpoints
                             .socket_endpoint(endpoint)?
                             .own
                             .writer_closed
@@ -184,7 +188,7 @@ fn run_cpu(
                     // Return the claim before the manager sees the last exit.
                     previous = None;
                     turn.yield_now();
-                    VM_SCHEDULES[vm].remaining.fetch_sub(1, Ordering::AcqRel);
+                    VM_SCHEDULES.get(vm)?.remaining.fetch_sub(1, Ordering::AcqRel);
                     BELLS.ring(MANAGER_VCPU);
                     if retired.is_none() {
                         if role == DomainKind::NicDriver {

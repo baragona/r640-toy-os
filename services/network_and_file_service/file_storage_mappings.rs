@@ -64,6 +64,7 @@ mod runtime_directory {
         payload_bytes: u64,
         writable_pages: u64,
         ipv4: [u8; 4],
+        listen_port: u16,
         directory: [u8; IMPORT_BYTES],
         paths: [u8; IMPORT_BYTES + 2 * ENTRIES],
         special: [MaybeUninit<SpecialEntry>; ENTRIES],
@@ -91,6 +92,7 @@ mod runtime_directory {
         let workspace = unsafe { &mut *location };
         if workspace.length == 0 { return None; }
         crate::ethernet_ipv4_udp::set_local_ipv4(workspace.ipv4);
+        crate::ethernet_ipv4_udp::set_listen_port(workspace.listen_port);
         let directory = ImageDirectoryView::parse(
             &workspace.directory[..workspace.length], workspace.payload_bytes,
         ).expect("invalid service directory");

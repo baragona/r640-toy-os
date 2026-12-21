@@ -88,7 +88,7 @@ pub const SERVICE_LIBRARY_BASE: usize = 0xb000;
 // Leave room for the service startup frame, nested calls and a guard below the stack.
 // Services without a mount share the same image and use the low stack.
 pub const EVENT_DESCRIPTORS: usize = LAUNCH.event_descriptors.resolve(
-    if CORE_THREADS > 1 { 96 } else if EXEC_THREADS > 2 { 32 } else { 16 },
+    1024,
     u16::MAX as usize,
 );
 // Every process can allocate a distinct object for each event descriptor.
@@ -169,12 +169,18 @@ const fn metadata_stack_bytes(files: usize) -> usize {
 // Wide records scale with endpoint count. Keep their backing storage out
 // of the fixed low image when the service has a guarded stack grant.
 pub const STACK_SOCKET_BUFFERS: bool = LARGE_SERVICE_STACK
-    && (SOCKET_PAYLOAD > 1024 || SOCKET_PAYLOAD * SOCKET_ENDPOINTS >= 48 * 1024);
+    && (SOCKET_PAYLOAD > 1024 || socket_buffer_bytes(SOCKET_ENDPOINTS, PIPE_BUFFERS, SOCKET_PAYLOAD) >= 48 * 1024);
 pub const SERVICE_STACK_BYTES: usize = if !LARGE_SERVICE_STACK { 0 }
     else {
         let wide = LAUNCH.workload_tmpfs_path_bytes.resolve(112, 256) > 112 || STACK_SOCKET_BUFFERS;
         let base = maximum(&[metadata_stack_bytes(MAX_METADATA_UNITS), if wide { 2 << 20 } else { 1 << 20 }]);
-        service_stack_bytes(base, SOCKET_STACK_RESERVE + EVENT_STORAGE_BYTES)
+        // Construction can hold both the service and its return value.
+        // Include per-process open descriptions and descriptor tables as
+        // well as event objects, whose budget is shared across processes.
+        let tables = PROCESS_TABLES * EVENT_DESCRIPTORS * 128;
+        // Each connection can carry two outbound TCP states and listener state.
+        let stream_bytes = (1 + EXTRA_STREAM_CONNECTIONS) * 8192;
+        service_stack_bytes(base, SOCKET_STACK_RESERVE + 2 * (EVENT_STORAGE_BYTES + tables + stream_bytes))
     };
 
 // The two service page directories cover 2 GiB. Storage follows the
@@ -302,7 +308,7 @@ pub const PEER_ENDPOINTS: usize = endpoints(PEER_THREAD_CAPACITY, PEER_CHILDREN)
 pub const DEVICE_HANDLE: usize = 45;
 const BASE_BANKS: usize = 3 + PRIVATE_ETHERNET as usize;
 const BANK_CAPACITY: usize = BASE_BANKS + ADDITIONAL_PROCESSES + FORK_VM_COUNT;
-// Scheduling and namespace operations use the low byte of the
+// Scheduling and namespace operations use the low HANDLE_BITS of the
 // CPUID leaf. Keep endpoint handles outside that range.
 pub const FORK_VM_SCHEDULE: usize = DEVICE_HANDLE + 1 + BANK_CAPACITY;
 pub const ADDITIONAL_SCHEDULE: usize = FORK_VM_SCHEDULE + 2 * FORK_VM_COUNT;
@@ -310,12 +316,12 @@ pub const ADDITIONAL_SCHEDULE: usize = FORK_VM_SCHEDULE + 2 * FORK_VM_COUNT;
 pub const RPC_ENDPOINT_BASE: usize = ADDITIONAL_SCHEDULE + 4 * ADDITIONAL_PROCESSES;
 pub const PEER_RPC_ENDPOINT_HANDLE: usize = RPC_ENDPOINT_BASE + APPLICATION_ENDPOINTS;
 pub const EXTRA_REPLIES: usize = PEER_RPC_ENDPOINT_HANDLE + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS;
-// FIND_RPC_ENDPOINT returns a 24-bit binding handle. Only schedules and namespaces use the low byte.
-const _: () = assert!(RPC_ENDPOINT_BASE <= 256 && REPLY_END <= 1 << 24);
+// FIND_RPC_ENDPOINT returns a 24-bit binding handle.
+const _: () = assert!(RPC_ENDPOINT_BASE <= crate::resource_manager_calls::HANDLE_MASK as usize + 1 && REPLY_END <= 1 << 24);
 // The first four replies already have handles 16..20.
 pub const REPLY_END: usize = EXTRA_REPLIES + APPLICATION_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
 pub const SOCKET_ENDPOINTS: usize = maximum(&[APPLICATION_ENDPOINTS, PEER_ENDPOINTS, endpoints(UPSTREAM_ENDPOINTS, UPSTREAM_CHILDREN), endpoints(COMPANION_ENDPOINTS, COMPANION_CHILDREN)]);
-const _: () = assert!(SOCKET_ENDPOINTS <= u8::MAX as usize);
+const _: () = assert!(SOCKET_ENDPOINTS + SOCKET_BELL_BASE as usize <= 256);
 pub const fn core_thread_endpoint_index(thread_index: usize) -> usize {
     assert!(thread_index < CORE_THREADS);
     if thread_index == 0 { BASE_THREAD_CAPACITY - 1 } else { EXEC_ENDPOINTS + thread_index - 1 }
@@ -351,11 +357,13 @@ const _: () = assert!(!PAIR_COPY || UPSTREAM_SERVICE);
 pub const LOOPBACK_SERVICE: bool = matches!(LAUNCH.loopback_image_files, Some(path) if !path.is_empty());
 const _: () = assert!(!LOOPBACK_SERVICE || UPSTREAM_SERVICE && !PAIR_COPY);
 pub const COMPANION_SERVICE: bool = PAIR_COPY || LOOPBACK_SERVICE;
-// Only reserve metadata here. Each extra pair needs one pool handle and
-// two schedules with matching namespaces in the low byte of a manager call.
-// Firmware determines how many of these names get backing and launch rights.
+// Firmware backs only the pairs it can provision. Until the EPT arrays
+// themselves move to firmware allocation, charge each extra pair for the
+// two sets of 4 KiB leaf tables covering its 2 MiB banks.
 pub const RUNTIME_EXTRA_PAIRS: usize = if PRIVATE_ETHERNET && !LAUNCH.container {
-    (256 - (DEVICE_HANDLE + 1 + BASE_BANKS + 3 * FORK_VM_COUNT)) / 5
+    let memory_mib = budget(LAUNCH.process_memory_mib, 128, 2048);
+    let leaf_pages = LAUNCH.runtime_ept_leaf_mib.resolve(64, usize::MAX / 256) * 256;
+    leaf_pages / (2 * memory_mib.div_ceil(2))
 } else { 0 };
 pub const ADDITIONAL_PROCESSES: usize = UPSTREAM_SERVICE as usize + COMPANION_SERVICE as usize + RUNTIME_EXTRA_PAIRS;
 pub const COMPANION_ENDPOINTS: usize = if LOOPBACK_SERVICE {
@@ -453,7 +461,8 @@ pub const REGION_PAGES: usize = PRIVATE_ETHERNET as usize
 pub const STREAM_BASE: usize = SOCKET_BASE + 2 * SOCKET_ENDPOINTS * 4096;
 // Each grant has two endpoints. Each endpoint needs a control page
 // and one data page per connection, including the initial connection.
-const STREAM_LIMIT: usize = 0x400000;
+// Keep the guard immediately below the service storage at 4 MiB unmapped.
+const STREAM_LIMIT: usize = 0x400000 - 4096;
 const FIXED_ENDPOINT_PAGES: usize = 2;
 const fn extra_stream_capacity(base: usize, grants: usize) -> usize {
     let pages = STREAM_LIMIT.saturating_sub(base) / 4096;

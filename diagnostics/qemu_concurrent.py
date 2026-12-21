@@ -28,21 +28,22 @@ def exercise(args):
 
     def start(source):
         path, layout, expected = source
-        ip = ipaddress.IPv4Address(json.loads(Path(path).read_bytes())["network"]["ipv4"])
+        network = json.loads(Path(path).read_bytes())["network"]
+        ip = ipaddress.IPv4Address(network["ipv4"])
         token = expect(packet(Path(path), Path(layout)), 5)
         if token in seen:
             raise RuntimeError("reused token")
         seen.add(token)
         # Capture the grant before staging another image. Never use it after stop.
-        return token, ip.packed, expected.encode(), args.serial.read_bytes()
+        return token, ip.packed, network.get("listen_port", args.port), expected.encode(), args.serial.read_bytes()
 
     def check(container):
-        token, ip, expected, records = container
+        token, ip, port, expected, records = container
         with args.ram.open("r+b") as file:
             fcntl.flock(file, fcntl.LOCK_EX)
             with mmap.mmap(file.fileno(), 0) as memory:
                 peer = EthernetPeer(memory, records)
-                response = request(peer, ip, args.port)
+                response = request(peer, ip, port)
         header, _, body = response.partition(b"\r\n\r\n")
         if not header.startswith(b"HTTP/1.1 200 OK\r\n") or body != expected:
             raise RuntimeError(f"unexpected HTTP response for {token}")

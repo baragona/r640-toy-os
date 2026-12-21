@@ -13,7 +13,8 @@ pub(crate) struct EthernetPair(pub(super) [RpcPage; 2], pub(super) toy_ipc::shar
     // translations until its last vCPU and EPT have been reclaimed.
     AtomicU8);
 impl EthernetPair {
-    pub(crate) const fn new() -> Self { Self([const { RpcPage::empty() }; 2], toy_ipc::shared_region::RegionControl::pair(), [const { StreamEndpoints::empty() }; 2], AtomicU8::new(0)) }
+    #[expect(clippy::declare_interior_mutable_const, reason = "each link needs independent static pages")]
+    pub(crate) const EMPTY: Self = Self([const { RpcPage::empty() }; 2], toy_ipc::shared_region::RegionControl::pair(), [const { StreamEndpoints::EMPTY }; 2], AtomicU8::new(0));
 
     // Called serially by the manager. Neither a departure nor one fenced
     // mapping alone authorizes writes to the surviving peer's pages.
@@ -48,22 +49,22 @@ pub(crate) struct RpcEndpointTable {
     pub(super) pages: [RpcPage; RPC_ENDPOINT_COUNT],
     timed_endpoints: timed_endpoints::TimedEndpoints<{ timed_endpoints::words(guest_memory_layout::SOCKET_ENDPOINTS) }>,
 }
-static DEPLOYMENT_ETHERNET: EthernetPair = EthernetPair::new();
+static DEPLOYMENT_ETHERNET: EthernetPair = EthernetPair::EMPTY;
 // A bundled pair has an explicit link. Runtime namespaces start unpaired.
 pub(crate) static PEER_ENDPOINTS: RpcEndpointTable = if LAUNCH.container {
     RpcEndpointTable::with_ethernet(&DEPLOYMENT_ETHERNET, EthernetEnd::Second)
 } else {
-    static UPLINK: EthernetPair = EthernetPair::new();
+    static UPLINK: EthernetPair = EthernetPair::EMPTY;
     RpcEndpointTable::with_ethernet(&UPLINK, EthernetEnd::First)
 };
-static UPSTREAM_LINK: EthernetPair = EthernetPair::new();
+static UPSTREAM_LINK: EthernetPair = EthernetPair::EMPTY;
 pub(crate) static UPSTREAM_ENDPOINTS: RpcEndpointTable = RpcEndpointTable::with_ethernet(&UPSTREAM_LINK, EthernetEnd::Second);
-static LOOPBACK_LINK: EthernetPair = EthernetPair::new();
+static LOOPBACK_LINK: EthernetPair = EthernetPair::EMPTY;
 pub(crate) static COMPANION_ENDPOINTS: RpcEndpointTable = if guest_memory_layout::LOOPBACK_SERVICE {
     RpcEndpointTable::with_ethernet(&LOOPBACK_LINK, EthernetEnd::Second)
 } else { RpcEndpointTable::with_ethernet(&UPSTREAM_LINK, EthernetEnd::First) };
 const EXTRA: usize = guest_memory_layout::RUNTIME_EXTRA_PAIRS;
-static LINKS: [EthernetPair; EXTRA] = [const { EthernetPair::new() }; EXTRA];
+static LINKS: [EthernetPair; EXTRA] = [const { EthernetPair::EMPTY }; EXTRA];
 static TABLES: [RpcEndpointTable; EXTRA] = {
     let mut tables = [const { RpcEndpointTable::new() }; EXTRA];
     let mut links = LINKS.as_slice();
@@ -399,7 +400,7 @@ fn request_only_service_wait_checks_both_sides_of_publication() {
 
 #[test]
 fn service_retirement_scrubs_local_rpc_without_resetting_shared_ethernet() {
-    static PAIR: EthernetPair = EthernetPair::new();
+    static PAIR: EthernetPair = EthernetPair::EMPTY;
     static TABLE: RpcEndpointTable = RpcEndpointTable::with_ethernet(&PAIR, EthernetEnd::First);
     let call = TABLE.socket_endpoint(0).unwrap();
     assert!(call.send(&[42; 32]));
@@ -417,7 +418,7 @@ fn service_retirement_scrubs_local_rpc_without_resetting_shared_ethernet() {
 #[test]
 fn stream_pages_are_reusable_only_after_both_services_are_fenced() {
     use guest_memory_layout::local_stream::{StreamData, StreamError};
-    static LINK: EthernetPair = EthernetPair::new();
+    static LINK: EthernetPair = EthernetPair::EMPTY;
     static A: RpcEndpointTable = RpcEndpointTable::with_ethernet(&LINK, EthernetEnd::First);
     static B: RpcEndpointTable = RpcEndpointTable::with_ethernet(&LINK, EthernetEnd::Second);
     let stream = || StreamData::granted(&LINK.2[0].data[0], &LINK.2[1].data[0], &LINK.1);
@@ -449,7 +450,7 @@ fn stream_pages_are_reusable_only_after_both_services_are_fenced() {
 
 #[test]
 fn unpaired_service_reclaims_both_pages_only_without_a_peer_mapping() {
-    static LINK: EthernetPair = EthernetPair::new();
+    static LINK: EthernetPair = EthernetPair::EMPTY;
     static A: RpcEndpointTable = RpcEndpointTable::with_ethernet(&LINK, EthernetEnd::First);
     static B: RpcEndpointTable = RpcEndpointTable::with_ethernet(&LINK, EthernetEnd::Second);
     for service in [&A, &B] {

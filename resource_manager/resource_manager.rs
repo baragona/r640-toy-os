@@ -78,11 +78,10 @@ fn grant_reply(endpoint_index: u32, vm: u32, vcpu_index: u32) -> (u32, u32) {
     (available.eax, grant)
 }
 
-fn create_suspended(vm: u8, argument: u64, parked: bool) {
+fn create_suspended(vm: u32, argument: u64, parked: bool) {
     let operand = calls::create_operand(vm, u16::try_from(argument).unwrap(), parked);
-    let vm = u32::from(vm);
     let create = calls::CREATE_VM + namespace(vm);
-    assert_eq!(__cpuid_count(calls::REMAINING_COUNT + vm, 0).eax, 0);
+    assert_eq!(__cpuid_count(calls::REMAINING_COUNT | vm, 0).eax, 0);
     issue(create, operand);
     #[cfg(linux_diagnostic)]
     expect_rejection(create, operand);
@@ -228,13 +227,13 @@ fn start_staged(pair: RuntimePair, pool: u32) -> Option<ContainerId> {
     }
     let owner = create_container(application, ContainerGrants::default());
     assign_page_pool(application, pool);
-    let operand = calls::create_operand(application as u8, launch_packet_limits::EXEC as u16, false);
+    let operand = calls::create_operand(application, launch_packet_limits::EXEC as u16, false);
     if __cpuid_count(calls::CREATE_VM + namespace(application), operand).eax != 0 {
         issue(owner.call_leaf(calls::STOP_CONTAINER), 0);
         return None;
     }
     issue(owner.call_leaf(calls::ATTACH_SERVICE_VM), namespace(service));
-    create_suspended(service as u8, launch_packet_limits::MAIN, false);
+    create_suspended(service, launch_packet_limits::MAIN, false);
     grant_reply(endpoint, application, 0);
     issue(calls::RESUME + service, 0);
     issue(calls::RESUME + application, 0);
@@ -544,7 +543,7 @@ fn launch_services(linux_mask: u32) -> (Option<ManagedProcess>, Option<ManagedPr
         }
         issue(owner.call_leaf(calls::ATTACH_SERVICE_VM), namespace(service));
         reserve_page_pool(process);
-        create_suspended(service as u8, launch_packet_limits::MAIN, false);
+        create_suspended(service, launch_packet_limits::MAIN, false);
         let replica = page_pool_index == 1 && guest_memory_layout::PAIR_COPY;
         let parked = if page_pool_index == 0 {
             guest_memory_layout::PAIR_COPY
@@ -552,7 +551,7 @@ fn launch_services(linux_mask: u32) -> (Option<ManagedProcess>, Option<ManagedPr
             guest_memory_layout::LOOPBACK_SERVICE
         };
         create_suspended(
-            process as u8,
+            process,
             if replica { launch_packet_limits::MAIN } else { launch_packet_limits::EXEC },
             parked,
         );
@@ -605,7 +604,7 @@ fn start_fork_pool(linux_mask: u32) {
         issue(calls::SET_AFFINITY + schedule, mask);
         issue(calls::SET_QUANTUM + schedule, scheduling_policy::QUANTA[4]);
         reserve_page_pool(schedule);
-        create_suspended(schedule as u8, launch_packet_limits::MAIN, false);
+        create_suspended(schedule, launch_packet_limits::MAIN, false);
         for vcpu_index in 1..guest_memory_layout::FORK_VM_VCPU_COUNT as u32 {
             issue(calls::CREATE_VCPU + schedule, vcpu_index);
             issue(calls::RESUME + schedule, vcpu_index);

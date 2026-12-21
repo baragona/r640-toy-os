@@ -163,7 +163,7 @@ check that there are no `toy created` records. Put the selected amd64
 manifest digest from the layout in `request.json` in place of the placeholder.
 
 ```json
-{"source":{"run":"sha256:<manifest hex>"},"network":{"ipv4":"10.0.2.15"},"budget":{"memory_pages":32768,"writable_pages":32,"vcpus":1}}
+{"source":{"run":"sha256:<manifest hex>"},"network":{"ipv4":"10.0.2.15","listen_port":8080},"budget":{"memory_pages":32768,"writable_pages":32,"vcpus":1}}
 ```
 
 ```sh
@@ -255,9 +255,18 @@ The private base reserves its two base pairs, then provisions extra
 process and service pairs while firmware can supply both a page pool
 and service storage. Only backed pairs receive schedule, namespace, RPC
 and page pool rights. CPU count controls execution independently.
-Metadata is still static. The eight-bit control handle space permits 41
-extra pairs in the default private layout. Increasing RAM after boot
-does not change capacity.
+Schedule and namespace selectors use 15 bits, including the schedule
+packed into CREATE_VM. The monitor still reserves static VM metadata.
+RUNTIME_EPT_LEAF_MIB budgets the two sets of EPT leaf tables per extra
+pair. The default 64 MiB covers 128 extra pairs with 128 MiB address
+spaces. Other VM metadata and guest RAM cost additional memory.
+Increasing RAM after boot does not grow those tables.
+
+Each private link can specify one TCP listener with `network.listen_port`
+(1 through 65535). The application must bind that port. The grant does
+not rewrite its command or translate port numbers. Omitting the port
+retains the base image's listener default. The concurrent HTTP probe
+uses each request's port when present, falling back to its port argument.
 
 The manager leases a free pair by its RPC endpoint range, tracks its
 token and IPv4 grant, and releases both on stop. Omit `network` for local

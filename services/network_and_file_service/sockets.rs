@@ -112,6 +112,10 @@ const fn port(value: Option<&str>, default: u16) -> u16 {
     }
 }
 pub(super) const LISTEN_PORT: u16 = port(LAUNCH.linux_listen_port, 8080);
+fn listen_port() -> u16 {
+    crate::ethernet_ipv4_udp::listen_port(LISTEN_PORT)
+}
+
 pub(super) const STREAM_PEER_PORT: u16 = port(LAUNCH.stream_peer_port, LISTEN_PORT);
 use crate::file_storage::package::STDIN;
 const HAS_INPUT: bool = !STDIN.is_empty();
@@ -257,12 +261,12 @@ impl StreamConnection {
         } else {
             let local = REACHABILITY.listen?;
             let remote = if local == LOOPBACK { LOOPBACK } else { crate::ethernet_ipv4_udp::STREAM_PEER? };
-            (local, remote, LISTEN_PORT)
+            (local, remote, listen_port())
         };
         let mut address = [0; SOCKADDR_BYTES];
         let port = match (outbound, peer) {
             (true, true) => port,
-            (false, false) => LISTEN_PORT,
+            (false, false) => listen_port(),
             _ => 49152 + self.stream_id.index() as u16,
         };
         address[..2].copy_from_slice(&2u16.to_ne_bytes());
@@ -304,7 +308,7 @@ struct SocketStream {
 impl SocketStream {
     fn vacant(stream_index: usize) -> Self {
         Self { fd: STREAM_FDS[stream_index], native: LocalConnectionState::Inactive, incoming: stream_read_ahead::ReadAhead::new(), outgoing: false,
-            client: None, nonblocking: false, tcp: TcpServer::new(LISTEN_PORT) }
+            client: None, nonblocking: false, tcp: TcpServer::new(listen_port()) }
     }
 
     // Close and deferred cleanup after exec, exit or dup2 must release
@@ -620,7 +624,7 @@ impl<'a> SocketService<'a> {
         if self.descriptors.iter().filter(|d| owned(d).is_some()).count() > 1 { return -16; }
         let nonblock = if listener { self.listener_nonblocking } else { self.streams[dial].nonblocking };
         let flags = u64::from(cloexec) * SOCK_CLOEXEC | u64::from(nonblock) * SOCK_NONBLOCK;
-        let rc = self.events.loopback_socket(fd, flags, LISTEN_PORT, operation);
+        let rc = self.events.loopback_socket(fd, flags, listen_port(), operation);
         if rc == 0 {
             if listener {
                 self.release_listener(process);

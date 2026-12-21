@@ -31,6 +31,21 @@ pub(crate) fn set_local_ipv4(address: [u8; 4]) {
     LOCAL_IPV4.store(u32::from_be_bytes(address), core::sync::atomic::Ordering::Relaxed);
 }
 
+// Installed once from the private service's directory before creating TCP state.
+static GRANTED_PORT: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+
+#[cfg(not(test))]
+pub(crate) fn set_listen_port(port: u16) {
+    GRANTED_PORT.store(port, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn listen_port(default: u16) -> u16 {
+    match GRANTED_PORT.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => default,
+        port => port,
+    }
+}
+
 pub(crate) fn local_ipv4() -> [u8; 4] {
     LOCAL_IPV4.load(core::sync::atomic::Ordering::Relaxed).to_be_bytes()
 }

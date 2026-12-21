@@ -258,7 +258,14 @@ PYMOUNT
     if [ "$role" = service ] && [ "$service_stack_bytes" -gt 2097152 ]; then
         lint_config="$(realpath "$out")/service-lints"
         mkdir -p "$lint_config"
-        { cat clippy.toml; echo "stack-size-threshold = $((service_stack_bytes / 2))"; } > "$lint_config/clippy.toml"
+        # Keep any single by-value buffer below one eighth of the guarded
+        # stack, including when the descriptor budget grows. The frame
+        # check above still covers all buffers and temporaries together.
+        {
+            cat clippy.toml
+            echo "stack-size-threshold = $((service_stack_bytes / 2))"
+            echo "array-size-threshold = $((service_stack_bytes / 8))"
+        } > "$lint_config/clippy.toml"
     fi
     CLIPPY_CONF_DIR="$lint_config" RUSTFLAGS="$guest_flags" python3 guest_build/lint_budget.py "$image" --locked --profile guest $features -p "$package" --target x86_64-unknown-none
     RUSTFLAGS="$guest_flags" cargo rustc --locked --profile guest $features -p "$package" --bin "$package" --target x86_64-unknown-none -- \

@@ -167,36 +167,38 @@ fn select_copies_high_words_and_masks_padding_before_publish() {
     let mut process = SyscallState::with_rpc_endpoints(0, &RPC_ENDPOINTS);
     let mut regs = [0; 15];
     regs[0] = SELECT;
-    regs[5] = 1025;
+    regs[5] = (FD_SET_BYTES * 8 + 1) as u64;
     assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
     assert_eq!(regs[0] as i64, -22);
-    for (returned, expected) in [(1, 2), (2, -5)] {
-        let mut input = [0; 256];
-        input[16] = 2; // read fd 129
-        input[255] = 0xff; // only write fd 1016 is below nfds
-        assert!(MAPPED.write(base, &input));
-        regs[0] = 270; // pselect6
-        regs[5] = 1017;
-        regs[4] = base as u64;
-        regs[3] = (base + 128) as u64;
-        assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
-        let mut request = [0; HEADER + 240];
-        assert_eq!(service.receive(&mut request), ReceiveResult::Message(request.len()));
-        assert_eq!(word(&request, 0), Some(SELECT));
-        assert_eq!(request[HEADER + 8], 2);
-        assert_eq!(request[HEADER + 239], 1);
-        let mut reply = [0; 8 + 256];
-        reply[0] = 2;
-        reply[8 + 16] = 2;
-        reply[8 + 255] = returned;
-        assert!(service.send(&reply));
-        let mut result = 0;
-        assert!(process.ready(&MAPPED, &mut result));
-        assert_eq!(result as i64, expected);
-        let mut output = [0; 256];
-        assert!(MAPPED.read(base, &mut output));
-        if expected == 2 { input[255] = 1; }
-        assert_eq!(output, input);
+    for width in [128, FD_SET_BYTES] {
+        for (returned, expected) in [(1, 2), (2, -5)] {
+            let mut input = vec![0; 2 * width];
+            input[16] = 2; // read fd 129
+            input[2 * width - 1] = 0xff; // only the first bit of the last byte is below nfds
+            assert!(MAPPED.write(base, &input));
+            regs[0] = 270; // pselect6
+            regs[5] = (8 * width - 7) as u64;
+            regs[4] = base as u64;
+            regs[3] = (base + width) as u64;
+            assert_eq!(process.call(&MAPPED, &mut regs), Some(true));
+            let mut request = vec![0; HEADER + 2 * (width - 8)];
+            assert_eq!(service.receive(&mut request), ReceiveResult::Message(request.len()));
+            assert_eq!(word(&request, 0), Some(SELECT));
+            assert_eq!(request[HEADER + 8], 2);
+            assert_eq!(request[request.len() - 1], 1);
+            let mut reply = vec![0; 8 + 2 * width];
+            reply[0] = 2;
+            reply[8 + 16] = 2;
+            reply[8 + 2 * width - 1] = returned;
+            assert!(service.send(&reply));
+            let mut result = 0;
+            assert!(process.ready(&MAPPED, &mut result));
+            assert_eq!(result as i64, expected);
+            let mut output = vec![0; 2 * width];
+            assert!(MAPPED.read(base, &mut output));
+            if expected == 2 { input[2 * width - 1] = 1; }
+            assert_eq!(output, input);
+        }
     }
 }
 

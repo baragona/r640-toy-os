@@ -194,7 +194,8 @@ impl ExtendedPageTable {
                     self.ram[table_index].0[i].get().bits()
                 };
                 use super::super::resource_manager_calls::{GRANT_PAGE_COUNT, PAGE_WINDOW};
-                if (PAGE_WINDOW..PAGE_WINDOW + GRANT_PAGE_COUNT * PAGE).contains(&gpa) {
+                let grant_base = if domain_kind.uses_guest_kernel() { PROCESS_GRANT_BASE } else { PAGE_WINDOW };
+                if gpa.checked_sub(grant_base).is_some_and(|offset| offset < GRANT_PAGE_COUNT * PAGE) {
                     let rights = ram.1[gpa / PAGE].load(Relaxed);
                     assert!(matches!(rights, 0 | 1 | 3));
                     assert_eq!(leaf, if rights == 0 { 0 } else { ram.physical(gpa).unwrap() | WB | u64::from(rights) });
@@ -250,7 +251,7 @@ impl ExtendedPageTable {
         // Direct guest kernel copies rely on these pages remaining private and RW.
         if domain_kind.uses_guest_kernel() && launch_packet_limits::stack_buffer(gpa as u64, PAGE) {
             assert_eq!(pte, GuestPage::Write.encode(GuestPhysAddr(gpa)));
-            assert_eq!(self.ram[table_index].0[i].get().bits(), ram.physical(gpa).unwrap() | WB | READ | WRITE);
+            assert_eq!(self.ram[table_index].0[i].get().bits(), ram.physical(gpa).expect("missing supervisor backing") | WB | READ | WRITE);
         }
         if domain_kind.uses_guest_kernel() && matches!(gpa, CLOCK_PAGE | VDSO) {
             let expected = if gpa == CLOCK_PAGE {
@@ -283,6 +284,12 @@ impl ExtendedPageTable {
 
     fn check_private_page(&self, ram: &GuestRam, domain_kind: DomainKind, gpa: usize, page: usize, leaf: u64) {
         let banks = ram.limit() / STACK_TOP;
+        if domain_kind.uses_guest_kernel() && EXTRA_TSS.contains(&gpa) {
+            assert_eq!(ram.table_word(guest_pte_address(GuestVirtAddr(gpa))), gpa as u64 | 0x63);
+            assert_eq!(leaf, ram.physical(gpa).expect("missing supervisor backing") | WB | READ);
+            assert!(!ram.user_range(gpa, PAGE, false));
+            return;
+        }
         let trap_thread_index = if (TRAP_STACK_BASE..SIGNAL_ACTIONS).contains(&gpa) {
             Some((gpa - TRAP_STACK_BASE) / (2 * PAGE))
         } else if ram.extra_stacks().contains(&gpa) {
@@ -294,13 +301,13 @@ impl ExtendedPageTable {
             assert_eq!(rsp0 % 16, 0);
             assert_eq!(rsp0.checked_add(size_of::<super::super::guest_kernel_local_syscalls::ThreadContext>()), Some(top));
             assert_eq!(ram.table_word(guest_pte_address(GuestVirtAddr(gpa))), gpa as u64 | 0x63);
-            let expected = if gpa == top - PAGE { ram.physical(gpa).unwrap() | WB | 3 } else { 0 };
+            let expected = if gpa == top - PAGE { ram.physical(gpa).expect("missing stack backing") | WB | 3 } else { 0 };
             assert_eq!(leaf, expected);
             return;
         }
         if ram.limit() / STACK_TOP > guest_page_tables::LOW_LEAF_BANKS
             && ((guest_page_tables::UPPER_LEAF_BASE..guest_leaf_table(ram.limit() / STACK_TOP)).contains(&gpa) || (banks > 512 && gpa == guest_page_tables::UPPER_PAGE_DIRECTORY)) {
-            assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | READ);
+            assert_eq!(leaf, ram.physical(gpa).expect("missing supervisor backing") | WB | READ);
             assert!(!ram.user_range(gpa, PAGE, false));
             return;
         }
@@ -309,7 +316,7 @@ impl ExtendedPageTable {
         }
         if domain_kind.uses_guest_kernel() && (gpa == SIGNAL_ACTIONS || gpa == GUEST_KERNEL_STACK_TOP - PAGE) {
             assert_eq!(ram.table_word(guest_pte_address(GuestVirtAddr(gpa))), gpa as u64 | 0x63);
-            assert_eq!(leaf, ram.physical(gpa).unwrap() | WB | 3);
+            assert_eq!(leaf, ram.physical(gpa).expect("missing stack backing") | WB | 3);
             return;
         }
         if domain_kind.uses_guest_kernel() && (GUEST_KERNEL_STACK_TOP..GUEST_KERNEL_STACK_TOP + 3 * PAGE).contains(&gpa) {

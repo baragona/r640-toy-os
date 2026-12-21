@@ -13,6 +13,20 @@ impl SocketPaths for NoSocketPaths {
 }
 
 #[test]
+fn ordinary_files_can_use_the_entire_descriptor_budget() {
+    let mut files = OpenFiles::new();
+    let mut handles = Vec::new();
+    for _ in 0..crate::descriptor_layout::N {
+        let fd = files.open(u64::from(AT_FDCWD), b"/dev/null", 0);
+        assert!(fd >= 0, "failed after {} opens: {fd}", handles.len());
+        handles.push(fd as u64);
+    }
+    for fd in handles {
+        assert_eq!(files.close(fd), 0);
+    }
+}
+
+#[test]
 fn packaged_stat_preserves_the_linux_record_layout() {
     let mut files = OpenFiles::new();
     let mut record = [0xff; 144];

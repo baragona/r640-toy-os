@@ -168,11 +168,11 @@ fn faulted_process_waits_for_service_ack_before_reuse() {
     assert!(matches!(service.receive(&mut [0; 64]), ReceiveResult::Message(_)));
     for _ in 0..2 {
         assert!(!group.try_retire_signalled_group(endpoints));
-        assert_eq!(group.live_mask(), 3);
+        assert!(group.live_threads().eq([0, 1]));
     }
     assert!(service.send(&(-4i64).to_le_bytes()));
     assert!(group.try_retire_signalled_group(endpoints));
-    assert_eq!(group.live_mask(), 0);
+    assert!(group.live_threads().eq([]));
     assert_eq!(endpoint.try_receive(&mut []), ReceiveResult::Empty);
     for signal in [FatalSignal::Trap, FatalSignal::SegmentationFault, FatalSignal::Arithmetic,
                    FatalSignal::IllegalInstruction, FatalSignal::Interrupt, FatalSignal::Quit, FatalSignal::Terminated] {
@@ -187,9 +187,9 @@ fn signalled_multithreaded_process_releases_all_contexts() {
     let mut group = ThreadGroup::with_rpc_endpoints(0, 2, &ENDPOINTS);
     group.contexts[1].id = ThreadId(2);
     group.next_id = 3;
-    assert_eq!(group.live_mask(), 3);
+    assert!(group.live_threads().eq([0, 1]));
     assert!(group.try_retire_signalled_group(&ENDPOINTS));
-    assert_eq!(group.live_mask(), 0);
+    assert!(group.live_threads().eq([]));
     assert_eq!(group.relaunch(), Some(3));
     assert!(!group.select_live(1, ThreadId(2)));
 }
@@ -228,7 +228,7 @@ fn supervised_relaunch_uses_a_fresh_tid_and_preserves_cpu_admission() {
     group.next_id = 9;
     group.retire_group();
     assert_eq!(group.relaunch(), Some(9));
-    assert_eq!(group.live_mask(), 1);
+    assert!(group.live_threads().eq([0]));
     assert_eq!(group.admitted, admitted);
     assert!(group.select_live(0, ThreadId(9)));
     assert!(!group.select_live(0, ThreadId(1)));
@@ -242,10 +242,10 @@ fn leader_exec_retires_sibling_futex_wait_and_preserves_the_leader() {
     group.contexts[1].wait = Some(ThreadWait::Futex { addr: 4096, bits: 1, deadline: None });
     group.active = 1;
     assert!(!group.retire_exec_siblings());
-    assert_eq!(group.live_mask(), 3);
+    assert!(group.live_threads().eq([0, 1]));
     group.active = 0;
     assert!(group.retire_exec_siblings());
-    assert_eq!(group.live_mask(), 1);
+    assert!(group.live_threads().eq([0]));
     assert!(group.contexts[1].wait.is_none());
 }
 
@@ -362,15 +362,15 @@ fn futex_wakes_follow_arrival_order_even_when_a_low_entry_requeues() {
     group.active = 0;
     group.wait_on_futex(4096, 1, None);
     assert_eq!(group.wake(4096, 1, 1), 1);
-    assert_eq!(group.last_futex_wake(), 1 << 3);
+    assert!(group.last_futex_wake().eq([3]));
     assert!(!group.futex_waiting(3));
     assert!(group.futex_waiting(0) && group.futex_waiting(1) && group.futex_waiting(2));
     assert_eq!(group.wake(4096, 2, u32::MAX), 2);
     assert!(group.futex_waiting(0));
     assert!(!group.futex_waiting(1) && !group.futex_waiting(2));
-    assert_eq!(group.last_futex_wake(), (1 << 1) | (1 << 2));
+    assert!(group.last_futex_wake().eq([1, 2]));
     assert_eq!(group.wake(4100, 1, 1), 0);
-    assert_eq!(group.last_futex_wake(), 0);
+    assert!(group.last_futex_wake().eq([]));
 }
 
 #[test]
@@ -575,7 +575,7 @@ fn check_busy_helper(ram: &'static GuestRam,
         group.contexts[0].id = ThreadId(8);
     }
     assert!(group.retire_exec_siblings());
-    assert_eq!(group.live_mask(), 1);
+    assert!(group.live_threads().eq([0]));
     let drain = |endpoint_index| endpoints.socket_endpoint(endpoint_index).unwrap().try_receive(&mut []) != ReceiveResult::Empty;
     pool.reclaim(drain);
     assert!(pool.acquire().is_none());
@@ -945,17 +945,17 @@ fn container_stop_discards_thread_state_and_admission() {
     group.contexts[1].guest_ticks = 999;
     assert!(group.select_live(1, ThreadId(90)));
     group.discard_process();
-    assert_eq!(group.live_mask(), 0);
+    assert!(group.live_threads().eq([]));
     assert_eq!(group.active, 0);
     assert_eq!(group.next_id, 2);
     assert_eq!(group.running_subprocess, None);
     assert!(group.admitted.iter().all(|&enabled| !enabled));
     assert!(group.contexts.iter().all(|thread| thread.guest_ticks == 0));
     group.prepare_process(0, 1, &crate::guest_memory::PEER_ENDPOINTS, false);
-    assert_eq!(group.live_mask(), 1);
+    assert!(group.live_threads().eq([0]));
     assert_eq!(group.admitted.iter().filter(|&&active| active).count(), 1);
     assert!(core::ptr::eq(group.contexts[0].syscall.rpc_endpoints(), &crate::guest_memory::PEER_ENDPOINTS));
     group.discard_process();
     group.prepare_process(0, 1, &crate::guest_memory::APPLICATION_ENDPOINTS, true);
-    assert_eq!(group.live_mask(), 0);
+    assert!(group.live_threads().eq([]));
 }

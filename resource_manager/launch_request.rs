@@ -49,11 +49,13 @@ struct RequestFields<'a> {
 #[serde(deny_unknown_fields)]
 struct NetworkRequest<'a> {
     ipv4: &'a str,
+    listen_port: Option<core::num::NonZeroU16>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct PrivateLink {
     pub ipv4: [u8; 4],
+    pub listen_port: Option<core::num::NonZeroU16>,
 }
 
 fn manifest_digest(value: &str) -> Option<&str> {
@@ -80,7 +82,7 @@ pub fn decode_launch(bytes: &[u8]) -> Option<LaunchRequest<'_>> {
         if address.is_unspecified() || address.is_loopback() || address.is_multicast() || address.is_broadcast() {
             return None;
         }
-        Some(PrivateLink { ipv4: address.octets() })
+        Some(PrivateLink { ipv4: address.octets(), listen_port: grant.listen_port })
     } else { None };
     Some(LaunchRequest {
         network,

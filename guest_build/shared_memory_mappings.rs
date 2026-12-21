@@ -33,7 +33,7 @@ pub static REGIONS: [toy_ipc::shared_region::RegionControl; guest_memory_layout:
 #[cfg_attr(not(test), link_section = ".stream_ipc")]
 #[used]
 pub static STREAMS: [[guest_memory_layout::local_stream::StreamEndpoints; 2]; guest_memory_layout::REGION_PAGES] =
-    [const { [const { guest_memory_layout::local_stream::StreamEndpoints::empty() }; 2] }; guest_memory_layout::REGION_PAGES];
+    [const { [const { guest_memory_layout::local_stream::StreamEndpoints::EMPTY }; 2] }; guest_memory_layout::REGION_PAGES];
 
 // The linker assigns these atomic objects guest addresses; the VMM supplies
 // their backing pages according to the role's EPT. They occupy no ELF payload.
