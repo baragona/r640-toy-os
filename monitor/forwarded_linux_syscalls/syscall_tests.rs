@@ -35,6 +35,12 @@ fn guest_cpu_only_advertises_available_v2_instructions() {
     assert_eq!(cpuid(0x8000_0001, u32::MAX)[2], LAHF_SAHF);
     assert_eq!(cpuid(0x8000_0001, 0)[2], 0);
     assert_eq!(cpuid(7, u32::MAX), [0; 4]);
+    use toy_abi::resource_manager_calls::{MAP_READ, MAP_WRITE, UNMAP, HANDLE_MASK};
+    use crate::guest_memory_layout::{DOORBELL_LEAF, RETIRE_LEAF};
+    for leaf in [MAP_READ, MAP_WRITE, UNMAP, DOORBELL_LEAF, RETIRE_LEAF] {
+        assert_eq!(cpuid(leaf, u32::MAX), [0; 4]);
+        assert_eq!(cpuid(leaf | HANDLE_MASK, u32::MAX), [0; 4]);
+    }
 }
 
 #[test]

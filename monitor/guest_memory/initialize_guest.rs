@@ -24,7 +24,7 @@ fn initialize_leaf_tables(ram: &GuestRam, guest_kernel: bool) -> Option<()> {
                 let addr = base + i * PAGE;
                 let access = if addr < user_start || guest_kernel && (stacks.contains(&addr) || EXTRA_TSS.contains(&addr)) {
                     GuestPage::Supervisor
-                } else if guest_kernel && (addr < guest_memory_layout::BASE || addr >= STACK_TOP - LINUX_STACK_BYTES) {
+                } else if guest_kernel {
                     // ELF, stack and heap acquire user access only when backed.
                     GuestPage::Absent
                 } else {
@@ -522,8 +522,6 @@ fn rebuilding_leaf_tables_removes_old_user_permissions() {
         let entry = RAM.table_word(guest_pte_address(GuestVirtAddr(addr)));
         let expected = if addr < LINUX_USER_START || stacks.contains(&addr) || EXTRA_TSS.contains(&addr) {
             GuestPage::Supervisor
-        } else if (guest_memory_layout::BASE..STACK_TOP - LINUX_STACK_BYTES).contains(&addr) {
-            GuestPage::Write
         } else {
             GuestPage::Absent
         };

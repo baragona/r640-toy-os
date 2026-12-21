@@ -170,7 +170,7 @@
     "clippy::let_underscore_must_use": 4,
     "clippy::manual_is_multiple_of": 28,
     "clippy::manual_map": 1,
-    "clippy::manual_range_contains": 2,
+    "clippy::manual_range_contains": 1,
     "clippy::needless_range_loop": 1,
     "clippy::needless_return": 2,
     "clippy::nonminimal_bool": 2,

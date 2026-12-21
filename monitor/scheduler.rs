@@ -1670,8 +1670,15 @@ impl GuestExit {
         {
             return exit_dispatch::rdtsc(&mut cpu.regs, &VM_SCHEDULES[vm_index(id)].last_tsc);
         }
-        if ring3 && reason == CPUID_EXIT && handle_cpuid_exit(cpu, id, device)? {
-            return Some(());
+        if ring3 && reason == CPUID_EXIT {
+            // Applications see only the Linux CPU model. Guest kernel calls
+            // have already been dispatched at their ring-0 entry points.
+            if role.uses_guest_kernel() {
+                return exit_dispatch::linux_cpuid(&mut cpu.regs);
+            }
+            if handle_component_call(cpu, id, device)? {
+                return Some(());
+            }
         }
         if ring3
             && (reason == 12
@@ -1814,7 +1821,7 @@ fn park_waiter(id: usize) -> Option<bool> {
     Some(parked)
 }
 
-fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I350Device>) -> Option<bool> {
+fn handle_component_call(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I350Device>) -> Option<bool> {
     let role = DOMAIN_KINDS[vm_index(id)];
     let right_table = &RIGHT_TABLES[vm_index(id)];
     let op = cpu.regs.gpr[0] as u32;
@@ -1836,8 +1843,6 @@ fn handle_cpuid_exit(cpu: &mut vmx::VirtualCpu, id: usize, device: Option<&mut I
         handle_retirement_call(cpu, id)?;
     } else if op == guest_memory_layout::DOORBELL_LEAF && ring_doorbell(cpu, id)? {
         vmx::advance()?;
-    } else if role.uses_guest_kernel() {
-        exit_dispatch::linux_cpuid(&mut cpu.regs)?;
     } else if op == nic_driver_calls::LEAF && right_table.wait(|space| space.get(0)) == Some(GrantRight::Device) {
         let command = cpu.regs.gpr[2] as u32;
         let Some(result) = device.and_then(|d| d.call(command)) else { return Some(false) };

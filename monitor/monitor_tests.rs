@@ -461,8 +461,7 @@ fn built_images_have_disjoint_private_pages_and_role_specific_permissions() {
                 (role.uses_guest_kernel() && [guest_kernel_local_syscalls::VDSO - PAGE, guest_kernel_local_syscalls::VDSO].contains(&addr))
                     || (addr >= (if role.uses_guest_kernel() { guest_memory::LINUX_USER_START } else { ENTRY }) && (!role.uses_guest_kernel()
                     || !guest_memory::EXTRA_TSS.contains(&addr) && !RAM[i].extra_stacks().contains(&addr)
-                        && ((guest_memory_layout::BASE..STACK_TOP - guest_memory::LINUX_STACK_BYTES).contains(&addr)
-                            || ept.permissions(addr) & 1 != 0)))
+                        && ept.permissions(addr) & 1 != 0))
                     || (role == guest_memory_layout::DomainKind::Service
                         && addr >= guest_memory_layout::SERVICE_LIBRARY_BASE
                         && ept.permissions(addr) == 1),
