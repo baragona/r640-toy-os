@@ -2,16 +2,12 @@
 #![forbid(unsafe_code)]
 // Storage types and sizing shared by the filesystem and guest linker mappings.
 use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
-mod in_memory_database_file;
 pub(crate) mod tmpfs_file_storage;
 pub(crate) mod tmpfs;
 
 pub(crate) use tmpfs::TEMP_BLOCKS;
 #[allow(dead_code)]
 pub(crate) mod package { include!(env!("WORKLOAD_FILES")); }
-pub(crate) const HAS_RAM_FILES: bool = LAUNCH.database_file;
-pub(crate) const RAM_FILE_CAPACITY: usize = if HAS_RAM_FILES { 64 * 1024 } else { 0 };
-pub(crate) type DatabaseFile = in_memory_database_file::DatabaseStorage<RAM_FILE_CAPACITY>;
 // Hardware backing is in the owning service VM's private zero-filled ELF
 // segments. Host fixtures own allocations with the same layout.
 #[cfg(not(test))]

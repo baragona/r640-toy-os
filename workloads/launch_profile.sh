@@ -5,7 +5,7 @@ if [ "${LINUX_MODE:-}" = python-prefork ]; then export AUXILIARY_GRANT=fork-grou
 if [ -n "${LINUX_EXEC_CHILD:-}" ]; then export LAUNCH_EXEC=1; fi
 case "${LINUX_MODE:-}" in
     sqlite-contention|sqlite-file)
-        if [ "${LINUX_SQLITE_FILE:-}" = 1 ]; then export GRANT_RAM_FILES=1; fi
+        export WORKLOAD_RUNTIME_DIR=/tmp
         if [ "${LINUX_EXECUTABLE:-}" = sqlite3 ] && [ "${LINUX_DIAGNOSTIC:-}" = 1 ]; then
             export AUXILIARY_GRANT=storage-pair
             if [ "$LINUX_MODE" = sqlite-contention ]; then export STORAGE_BARRIER=/hold; fi
@@ -17,8 +17,6 @@ fi
 if [ "${LINUX_EXECUTABLE:-}" = dropbearmulti ] && [ "${LINUX_MODE:-}" != container ]; then
     export WORKLOAD_RUNTIME_DIR=/usr/local/crosware/etc/dropbear
 fi
-if [ "${LINUX_SQLITE_FILE:-}" = 1 ]; then export GRANT_RAM_FILES=1; fi
-        if [ "${LINUX_EXECUTABLE:-}" = sqlite3 ] && [ "${LINUX_MODE:-}" != container ]; then export GRANT_RAM_FILES=1; fi
 case "${LINUX_MODE:-}" in
     container) export IMAGE_CONTAINER=1 ;;
     python-web) export IMAGE_MEMORY_MIB=128 ;;

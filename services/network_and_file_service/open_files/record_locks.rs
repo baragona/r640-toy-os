@@ -31,6 +31,11 @@ pub(super) struct RecordLocks<const N: usize>([Option<RecordLock>; N]);
 impl<const N: usize> RecordLocks<N> {
     pub(super) const EMPTY: Self = Self([None; N]);
 
+    #[cfg(any(test, linux_diagnostic))]
+    pub(super) fn has_write_lock(&self, owner: usize, inode: u64) -> bool {
+        self.0.iter().flatten().any(|r| r.owner == owner && r.inode == inode && r.exclusive)
+    }
+
     pub(super) fn release(&mut self, owner: usize, inode: Option<u64>) {
         for entry in &mut self.0 {
             if entry.is_some_and(|r| r.owner == owner && inode.is_none_or(|i| i == r.inode)) {

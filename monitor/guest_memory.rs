@@ -48,7 +48,6 @@ pub(super) use rpc_endpoint_table::{
 #[cfg(test)]
 pub(super) use rpc_endpoint_table::{EthernetEnd, EthernetPair, UPSTREAM_ENDPOINTS, COMPANION_ENDPOINTS};
 
-const SERVICE_FILE_STORAGE: usize = 0x1a_0000;
 const _: () = {
     use super::resource_manager_calls::{GRANT_PAGE_COUNT, PAGE_WINDOW};
     assert!(PAGE_WINDOW + GRANT_PAGE_COUNT * PAGE <= STACK_TOP);

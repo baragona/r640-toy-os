@@ -467,7 +467,7 @@ impl<'a> SocketService<'a> {
         }
     }
     #[cfg(linux_diagnostic)]
-    pub fn console(&self, request: &mut [u8]) -> bool {
+    pub(crate) fn console(&self, request: &mut [u8]) -> bool {
         if HAS_INPUT && request.len() == 16 && request.starts_with(b"stdout-check") {
             request[..8].copy_from_slice(&(self.stdout_check.0 as u64).to_le_bytes());
             request[8..].copy_from_slice(&u64::from(self.stdout_check.1).to_le_bytes());

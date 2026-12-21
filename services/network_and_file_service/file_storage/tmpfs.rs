@@ -46,5 +46,5 @@ pub(crate) const TEMP_BLOCKS: usize = match usize::from_str_radix(LAUNCH.contain
     Err(_) => panic!("invalid tmpfs quota"),
 };
 #[cfg(not(large_tmpfs))]
-pub(crate) const TEMP_BLOCKS: usize = if RUNTIME_TMPFS_PAGES != 0 { 0 } else if crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1 { 192 } else if IMAGE_TEMP_FILES == 0 { 0 } else { 64 };
+pub(crate) const TEMP_BLOCKS: usize = if RUNTIME_TMPFS_PAGES != 0 || IMAGE_TEMP_FILES == 0 { 0 } else { 192 };
 pub(crate) const BACKING_BLOCKS: usize = if RUNTIME_TMPFS_PAGES != 0 && !cfg!(large_tmpfs) { RUNTIME_TMPFS_PAGES * 8 } else if cfg!(test) && TEMP_BLOCKS == 0 { 64 } else { TEMP_BLOCKS };

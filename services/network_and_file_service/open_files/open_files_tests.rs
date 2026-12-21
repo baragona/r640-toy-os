@@ -398,11 +398,11 @@ fn temporary_working_directory_supports_chmod_and_nested_logs() {
 }
 
 #[test]
-fn replacing_a_fork_vm_releases_only_that_fork_vms_database_locks() {
+fn replacing_a_fork_vm_releases_only_that_fork_vms_record_locks() {
     let mut files = OpenFiles::new();
     let parent = 0;
     let fork_vm = PROCESS_TABLES - 1;
-    let inode = FileNode::Database.inode();
+    let inode = FileNode::Temporary(0).inode();
     let check = |files: &mut OpenFiles, owner, start: u64, query| {
         let mut bytes = [0; 32];
         bytes[0] = u8::from(query || start != 2);
@@ -425,19 +425,16 @@ fn replacing_a_fork_vm_releases_only_that_fork_vms_database_locks() {
 }
 
 #[test]
-fn configured_database_survives_closing_all_process_descriptors() {
+fn temporary_file_survives_closing_all_process_descriptors() {
     let mut files = OpenFiles::new();
     let cwd = u64::from(AT_FDCWD);
-    let fd = files.open(cwd, b"/db", 0x42);
-    if !HAS_RAM_FILES {
-        assert_eq!(fd, -2);
-        return;
-    }
+    assert_eq!(files.open(cwd, b"/db", 0), -2);
+    let fd = files.create_temp(cwd, b"/tmp/records", 0x42, 0o600).unwrap();
     let fd = u64::try_from(fd).unwrap();
     assert_eq!(files.pwrite(fd, 0, b"record"), Ok(6));
     assert_eq!(files.close(fd), 0);
     files.select_process(3).unwrap();
-    let reader = u64::try_from(files.open(cwd, b"/db", 0)).unwrap();
+    let reader = u64::try_from(files.create_temp(cwd, b"/tmp/records", 0, 0).unwrap()).unwrap();
     let mut data = [0; 6];
     assert_eq!(files.pread(reader, 0, &mut data), Ok(6));
     assert_eq!(&data, b"record");
@@ -554,12 +551,9 @@ fn two_filesystems_can_write_the_same_path_independently() {
     let mut first = OpenFiles::new();
     let mut second = OpenFiles::new();
     let mut surviving = Vec::new();
-    for path in [b"/db".as_slice(), b"/db-journal", b"/tmp/same"] {
-        let temporary = path.starts_with(b"/tmp/");
-        if (temporary && TEMP_FILES == 0) || (!temporary && !HAS_RAM_FILES) { continue; }
+    for path in [b"/tmp/main".as_slice(), b"/tmp/journal", b"/tmp/same"] {
         let open = |files: &mut OpenFiles| -> u64 {
-            let fd = if temporary { files.create_temp(cwd, path, 0x42, 0o600).unwrap() }
-                     else { files.open(cwd, path, 0x42) };
+            let fd = files.create_temp(cwd, path, 0x42, 0o600).unwrap();
             u64::try_from(fd).unwrap()
         };
         let a = open(&mut first);
@@ -1463,4 +1457,19 @@ fn file_budget_counts_unlinked_open_files_until_last_close() {
     assert_eq!(create(&mut files), Some(-28));
     assert_eq!(files.close(FILE_FD), 0);
     assert_eq!(create(&mut files), Some(FILE_FD as i64));
+}
+
+#[test]
+fn overwrite_diagnostic_requires_changed_existing_bytes_and_a_write_lock() {
+    let mut files = OpenFiles::new();
+    let fd = files.create_temp(u64::from(AT_FDCWD), b"/tmp/records", 0x42, 0o600).unwrap() as u64;
+    let data = [1; 1024];
+    assert_eq!(files.pwrite(fd, 0, &data), Ok(data.len()));
+    assert!(!files.locked_overwrite(fd, 0, &[2; 1024]));
+    let mut lock = [0; 32];
+    lock[..2].copy_from_slice(&1i16.to_ne_bytes());
+    assert_eq!(files.record_lock(fd, false, &mut lock), 0);
+    assert!(!files.locked_overwrite(fd, 0, &data));
+    assert!(!files.locked_overwrite(fd, 1, &[2; 1024]));
+    assert!(files.locked_overwrite(fd, 0, &[2; 1024]));
 }

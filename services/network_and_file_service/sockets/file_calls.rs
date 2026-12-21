@@ -192,12 +192,11 @@ impl SocketService<'_> {
                 let interrupt =
                     crate::shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_storage_pair()
                         && self.endpoint_index == 3
-                        && self.files.journaled_overwrite(fd, b, body);
+                        && self.files.locked_overwrite(fd, b, body);
                 let result = self.files.pwrite(fd, b, body);
                 #[cfg(linux_diagnostic)]
                 if interrupt && result == Ok(body.len()) {
-                    // The first changed existing database page reached RAM with
-                    // a hot journal. Model process death before returning to the writer.
+                    // Interrupt the writer after a changed overwrite under a write lock.
                     self.files.drop_process_files();
                     Self::retire_writer();
                     return None;

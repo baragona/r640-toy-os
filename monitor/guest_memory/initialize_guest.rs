@@ -281,11 +281,9 @@ impl ExtendedPageTable {
                     6 => EptPermissions::Write,
                     _ => return None,
                 };
-                // Only the service guest may populate these two zero-filled private storage regions.
+                // Only the service guest may populate this zero-filled private storage region.
                 let temp_blocks = domain_kind == DomainKind::Service && addr == guest_memory_layout::TEMP_BLOCK_BASE && size == 0
                     && end <= guest_memory_layout::TEMP_BLOCK_BASE + 0x20000 && matches!(perms, EptPermissions::Write);
-                let service_files = domain_kind == DomainKind::Service && addr == SERVICE_FILE_STORAGE && size == 0
-                    && end <= resource_manager_calls::PAGE_WINDOW && matches!(perms, EptPermissions::Write);
                 if addr == DMA && domain_kind == DomainKind::NicDriver && end <= DMA + guest_memory_layout::DMA_BYTES && size == 0 && perms as u64 == 3 {
                     dma_len = mem;
                 } else if domain_kind == DomainKind::Service
@@ -301,7 +299,7 @@ impl ExtendedPageTable {
                     }
                 } else if addr < (if domain_kind.uses_guest_kernel() { LINUX_USER_START } else { ENTRY })
                     || (end > guest_memory_layout::BASE
-                        && !service_files && !temp_blocks && !(domain_kind.uses_guest_kernel() && end <= ram.private_end()
+                        && !temp_blocks && !(domain_kind.uses_guest_kernel() && end <= ram.private_end()
                             && (addr >= HIGH_BASE || ram.low_elf() && addr >= launch_packet_limits::INITIAL_STACK_END)))
                 {
                     return None;

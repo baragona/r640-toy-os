@@ -131,8 +131,10 @@ The transfer resumed after the halfway pause and matched the direct nginx digest
 
 Build the test image with `LINUX_EXECUTABLE=sqlite3`, `LINUX_MODE=sqlite-file`
 and `LINUX_DIAGNOSTIC=1`. Each of three process images starts the same static
-SQLite CLI with private RAM and a new register state. The kernel guest retains
-the RAM files `/db` and `/db-journal`, each bounded to 64 KiB.
+SQLite CLI with private RAM and a new register state. The service retains
+`/tmp/db` and `/tmp/db-journal` in the same private tmpfs. The current
+diagnostic interrupts a changed overwrite of a write-locked file. It
+does not parse the journal. The following result predates this change.
 
 On DV768M2 the first process committed the value 17. The second opened the
 database, read 17, began a transaction, updated it to 99 and forced dirty

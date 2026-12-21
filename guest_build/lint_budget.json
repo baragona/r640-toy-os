@@ -268,14 +268,14 @@
   },
   "service/network-and-file-service": {
     "clippy::absurd_extreme_comparisons": 2,
-    "clippy::arithmetic_side_effects": 262,
-    "clippy::as_conversions": 297,
+    "clippy::arithmetic_side_effects": 261,
+    "clippy::as_conversions": 293,
     "clippy::cast_lossless": 6,
-    "clippy::cast_possible_truncation": 132,
+    "clippy::cast_possible_truncation": 129,
     "clippy::cast_possible_wrap": 61,
     "clippy::cast_sign_loss": 25,
     "clippy::cognitive_complexity": 1,
-    "clippy::indexing_slicing": 705,
+    "clippy::indexing_slicing": 695,
     "clippy::manual_is_multiple_of": 1,
     "clippy::mut_range_bound": 1,
     "clippy::needless_range_loop": 1,
@@ -288,8 +288,8 @@
     "clippy::unwrap_used": 37,
     "dead_code": 2,
     "elided_lifetimes_in_paths": 34,
-    "unused_imports": 2,
-    "unused_qualifications": 54
+    "unused_imports": 1,
+    "unused_qualifications": 53
   },
   "service/shared_memory_mappings": {
     "clippy::arithmetic_side_effects": 2,

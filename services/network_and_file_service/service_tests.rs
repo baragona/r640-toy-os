@@ -106,16 +106,15 @@ fn edge_triggered_socket_is_rearmed_after_drain() {
 
 #[test]
 fn record_locks_conflict_and_close_releases_the_owner() {
-    if !LAUNCH.database_file { return; }
     let mut files = open_files::OpenFiles::new();
-    let fd = files.open((-100i64) as u64, b"/db", 0x42) as u64;
+    let fd = files.create_temp((-100i64) as u64, b"/tmp/records", 0x42, 0o600).unwrap() as u64;
     let mut lock = [0; 32];
     lock[..2].copy_from_slice(&1i16.to_ne_bytes());
     lock[8..16].copy_from_slice(&0x40000001i64.to_ne_bytes());
     lock[16..24].copy_from_slice(&1i64.to_ne_bytes());
     assert_eq!(files.record_lock(fd, false, &mut lock), 0);
     files.select_process(1).unwrap();
-    let second = files.open((-100i64) as u64, b"/db", 2) as u64;
+    let second = files.create_temp((-100i64) as u64, b"/tmp/records", 2, 0o600).unwrap() as u64;
     assert_eq!(files.record_lock(second, false, &mut lock), -11);
     let mut unlock = [0; 32];
     unlock[..2].copy_from_slice(&2i16.to_ne_bytes());

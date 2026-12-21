@@ -942,7 +942,7 @@ impl<'a> EventDescriptors<'a> {
         }
     }
     #[cfg(linux_diagnostic)]
-    pub fn describe_epoll(&self, process: usize, ep: u64, out: &mut [u8]) {
+    pub(crate) fn describe_epoll(&self, process: usize, ep: u64, out: &mut [u8]) {
         let Some(descriptor) = self.handles.get(process).and_then(|table| table.get(ep as usize)).copied().flatten() else { return; };
         let Some(d) = self.objects[descriptor.description as usize].as_ref() else { return; };
         if let EventObject::Epoll = &d.object {

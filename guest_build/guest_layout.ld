@@ -8,7 +8,6 @@ PHDRS {
     data PT_LOAD FLAGS(6);
     dma PT_LOAD FLAGS(6);
     blocks PT_LOAD FLAGS(6);
-    files PT_LOAD FLAGS(6);
     storage PT_LOAD FLAGS(6);
     metadata PT_LOAD FLAGS(4);
 }
@@ -44,11 +43,8 @@ SECTIONS {
     ASSERT(SIZEOF(.dma) == 0 || (rx_ring_end == dma_base + 0x100 && tx_ring_end == dma_base + 0x200 && rx_start == dma_base + 0x1000 && tx_start == dma_base + 0x9000 && . == dma_base + 0x11000), "unexpected I350 DMA layout")
     ASSERT(. <= 0x1f8000, "DMA pool overlaps guest stack")
     .temporary_blocks blocks_base (NOLOAD) : { *(.temporary_blocks) } :blocks
-    ASSERT(SIZEOF(.temporary_blocks) <= 0x20000, "temporary storage overlaps database storage")
+    ASSERT(SIZEOF(.temporary_blocks) <= 0x20000, "temporary storage exceeds reserved window")
     ASSERT(SIZEOF(.temporary_blocks) == 0 || blocks_base + SIZEOF(.temporary_blocks) <= 0x1a0000, "temporary blocks overlap grant window")
-    .service_files 0x1a0000 (NOLOAD) : { *(.service_files) } :files
-    ASSERT(SIZEOF(.service_files) == 0 || report_base + 4096 <= 0x1a0000, "service files overlap IPC")
-    ASSERT(SIZEOF(.service_files) <= 0x20000, "service files overlap grant window")
     .grant_probe 0x1c0000 (NOLOAD) : { KEEP(*(.grant_probe)) } :NONE
     .report report_base (NOLOAD) : { KEEP(*(.ipc.report)) } :NONE
     ASSERT(. <= 0x200000, "report exceeds private service RAM")
