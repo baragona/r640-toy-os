@@ -4,6 +4,19 @@
 //! Decode flags and fork counts once so all consumers agree on grants.
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroU32;
+
+const fn clock_divisor(input: Option<&str>, serial: bool) -> NonZeroU32 {
+    let Some(text) = input else { return NonZeroU32::MIN };
+    let value = match u32::from_str_radix(text, 10) {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
+    let divisor = NonZeroU32::new(value).expect("diagnostic clock divisor must be positive");
+    assert!(value == 1 || serial, "slow guest clocks require MONITOR_SERIAL=1");
+    divisor
+}
+
 pub const BASE_THREAD_CAPACITY: usize = 4;
 
 // The monitor checks this ceiling against the TSS and selector layout.
@@ -186,6 +199,7 @@ pub struct LaunchConfig {
     pub loopback_tmpfs_mib: Option<&'static str>,
     pub loopback_tmpfs_path: Option<&'static str>,
     pub monitor_serial: bool,
+    pub diagnostic_clock_divisor: NonZeroU32,
     pub package_descriptions: ResourceBudget,
     pub peer_fork_vms: usize,
     pub peer_threads: ResourceBudget,
@@ -233,6 +247,8 @@ impl LaunchConfig {
             || self.peer_fork_vms + self.upstream_fork_vms + self.loopback_fork_vms != 0
     }
 }
+
+const SERIAL: bool = enabled(option_env!("MONITOR_SERIAL"));
 
 pub const LAUNCH: LaunchConfig = LaunchConfig {
     container_tmpfs_mib: option_env!("CONTAINER_TMPFS_MIB"),
@@ -283,7 +299,8 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     loopback_tmpfs_files: option_env!("LOOPBACK_TMPFS_SLOTS"),
     loopback_tmpfs_mib: option_env!("LOOPBACK_TMPFS_MIB"),
     loopback_tmpfs_path: option_env!("LOOPBACK_TMPFS_PATH"),
-    monitor_serial: enabled(option_env!("MONITOR_SERIAL")),
+    monitor_serial: SERIAL,
+    diagnostic_clock_divisor: clock_divisor(option_env!("DIAGNOSTIC_CLOCK_DIVISOR"), SERIAL),
     package_descriptions: ResourceBudget::parse(option_env!("PACKAGE_DESCRIPTIONS")),
     peer_fork_vms: child_budget(option_env!("PEER_FORK")),
     peer_threads: ResourceBudget::parse(option_env!("PEER_THREADS")),
@@ -367,4 +384,23 @@ fn auxiliary_grants_select_one_owner() {
 #[should_panic]
 fn a_stream_writer_cannot_receive_a_storage_barrier() {
     AuxiliaryGrant::parse(Some("stream-writer"), Some("/ready"), None, Some("9123"));
+}
+
+#[test]
+fn guest_clock_defaults_to_real_time() {
+    assert_eq!(clock_divisor(None, false).get(), 1);
+    assert_eq!(clock_divisor(Some("1"), false).get(), 1);
+    assert_eq!(clock_divisor(Some("20"), true).get(), 20);
+}
+
+#[test]
+#[should_panic(expected = "must be positive")]
+fn guest_clock_cannot_stop() {
+    clock_divisor(Some("0"), true);
+}
+
+#[test]
+#[should_panic(expected = "require MONITOR_SERIAL")]
+fn slow_guest_clock_requires_visible_diagnostics() {
+    clock_divisor(Some("20"), false);
 }

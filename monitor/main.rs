@@ -333,6 +333,10 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 #[no_mangle]
 extern "win64" fn monitor_main() -> ! {
     cpu_tables_and_registers::initialize_idt();
+    let divisor = guest_memory_layout::LAUNCH.diagnostic_clock_divisor.get();
+    if divisor != 1 {
+        serial_progress_log::record(b"clock_divisor", 0, divisor);
+    }
     scheduler::run()
 }
 

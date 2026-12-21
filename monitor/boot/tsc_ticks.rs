@@ -8,6 +8,7 @@ pub(crate) fn read() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
+use crate::guest_memory_layout::LAUNCH;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static BASE: AtomicU64 = AtomicU64::new(0);
 static PER_MS: AtomicU64 = AtomicU64::new(0);
@@ -24,9 +25,12 @@ pub(crate) fn initialize(start: u64, end: u64, boot_unix_seconds: Option<u64>) {
 }
 
 pub(crate) fn clock(id: u64) -> Option<(u64, u64)> {
-    let ms = read()
+    // Scale elapsed guest time only. Hardware waits, CPU accounting and
+    // scheduler quanta still use the calibrated host counter.
+    let host_ms = read()
         .saturating_sub(BASE.load(Relaxed))
         .checked_div(PER_MS.load(Relaxed))?;
+    let ms = host_ms / core::num::NonZeroU64::from(LAUNCH.diagnostic_clock_divisor);
     let base = match id {
         0 if UNIX_SECONDS.load(Relaxed) != 0 => UNIX_SECONDS.load(Relaxed),
         1 | 6 => 0,

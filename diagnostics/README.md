@@ -28,3 +28,19 @@ options; production images reject them.
 - [qemu_http.py](qemu_http.py) sends a TCP request over an unpaired private service Ethernet link in an isolated QEMU test.
 - [qemu_concurrent.py](qemu_concurrent.py) checks concurrent deployment, replacement and independent private HTTP links.
 - [qemu_restart.py](qemu_restart.py) checks repeated runtime launch, HTTP, teardown and stale container tokens on a single boot.
+
+## Diagnosing guest timeouts
+
+Build the Docker `test-image` target with `--build-arg MONITOR_SERIAL=1 --build-arg DIAGNOSTIC_CLOCK_DIVISOR=20`
+to run an unchanged test with 20 host seconds per guest second. Confirm the
+serial log contains `toy clock_divisor 0 00000014` (the divisor in hex).
+The default is 1. Production builds reject any other value.
+
+Guest monotonic and wall clocks advance more slowly, including vDSO reads
+and deadlines based on those clocks. Guest sleeps and readiness retries
+can take correspondingly longer. Host watchdogs, CPU accounting and
+scheduler quanta keep their usual timing.
+
+Record the divisor alongside the result. A pass only with a slower clock
+is evidence of timing sensitivity. Keep it separate from normal test
+results and rerun at divisor 1 before declaring a timeout fixed.

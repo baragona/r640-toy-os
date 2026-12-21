@@ -95,6 +95,7 @@ ARG LINUX_LISTEN_PORT=8080
 ARG PEER_LISTEN_PORT
 ARG LINUX_BIND=10.0.2.15
 ARG MONITOR_SERIAL=0
+ARG DIAGNOSTIC_CLOCK_DIVISOR=1
 ARG LINUX_DIAGNOSTIC=0
 ARG SYSCALL_EXITS=0
 ARG CHECK_GUEST_TABLES=0
@@ -171,7 +172,7 @@ COPY --from=build /src/target/x86_64-unknown-uefi/release/toy.efi /
 COPY --from=build /tmp/selected-linux/ /
 
 FROM build AS production-check
-RUN python3 guest_build/lint_budget.py report >/tmp/lint-report.json && test "$SYSCALL_EXITS" = 0 && test "$MONITOR_SERIAL" = 0 && test "$CHECK_GUEST_TABLES" = 0 && test "$LINUX_DIAGNOSTIC" = 0 && test "$APP_FAULT_TEST" = 0
+RUN python3 guest_build/lint_budget.py report >/tmp/lint-report.json && test "$SYSCALL_EXITS" = 0 && test "$MONITOR_SERIAL" = 0 && test "$DIAGNOSTIC_CLOCK_DIVISOR" = 1 && test "$CHECK_GUEST_TABLES" = 0 && test "$LINUX_DIAGNOSTIC" = 0 && test "$APP_FAULT_TEST" = 0
 
 # Compare like-for-like deployments. Custom image budgets change generated code.
 FROM production-check AS lint-check
