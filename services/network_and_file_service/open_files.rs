@@ -432,7 +432,7 @@ impl OpenFiles {
             Some(FileNode::Tmpfs(root)) => Ok(root.path()),
             Some(_) => Err(-20), // ENOTDIR
             None => {
-                if let Some(i) = self.image.first_child(path) {
+                if let Some(i) = self.visible_child(path) {
                     Ok(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..path.len()])
                 } else if self.visible_file_index(path).is_some() {
                     Err(-20)
@@ -1044,7 +1044,7 @@ impl OpenFiles {
         if matches!(name, b"" | b"." | b"..") { return Err(-22); }
         if mount_for_child(path).is_some() && !self.temporary_parent_exists(path) { return Err(-2); }
         let path = self.writable_file_key(path).ok_or(-2i64)?;
-        if self.image.search_file(path).is_ok() { return Err(-98); }
+        if self.visible_file_index(path).is_some() { return Err(-98); }
         if FileNode::lookup(path).is_some() || self.temporary_index(path).is_some()
             || self.temporary_directory_index(path).is_some() { return Err(-98); }
         Ok(self.creation_mode(0o777))
@@ -1090,7 +1090,7 @@ impl OpenFiles {
     }
     pub(crate) fn mkdir(&mut self, path: &[u8], mode: u32) -> i64 {
         let path = directory_key(path);
-        if FileNode::lookup(path).is_some() || self.image.first_child(path).is_some() { return -17; }
+        if FileNode::lookup(path).is_some() || self.visible_child(path).is_some() { return -17; }
         if Some(path) == extra_mount() || self.visible_file_index(path).is_some()
             || self.image_link(path).is_some() { return -17; }
         let name = match mount_for_child(path) {
@@ -1117,6 +1117,7 @@ impl OpenFiles {
         0
     }
     fn image_link(&self, path: &[u8]) -> Option<(u64, &'static [u8])> {
+        if TmpfsRoot::covers_image(path) { return None; }
         let links = self.image.links;
         let i = links.binary_search_by(|(name, _)| name.cmp(&path)).ok()?;
         if self.temporary_index(path).is_some() || self.temporary_directory_index(path).is_some()
@@ -1330,7 +1331,7 @@ impl OpenFiles {
         if self.temporary_directories.iter().any(|d| below(&d.name[..d.length], path))
             || self.temporary.iter().any(|f| below(f.name(), path))
             || events.named_paths().any(|(_, child_table)| below(child_table, path))
-            || self.image.first_child(path).is_some() { return -39; }
+            || self.visible_child(path).is_some() { return -39; }
         // Unlink the name even when another process still holds the cwd.
         // Reusing either the name or the slot must never reattach that process.
         for cwd in &mut self.directories {
@@ -1429,6 +1430,11 @@ impl OpenFiles {
         }
         0
     }
+    fn visible_child(&self, directory: &[u8]) -> Option<usize> {
+        if TmpfsRoot::covers_image(directory) { return None; }
+        self.image.first_child(directory)
+    }
+
     fn visible_file_index(&self, path: &[u8]) -> Option<usize> {
         self.search_visible_file(path).ok()
     }
@@ -1436,7 +1442,7 @@ impl OpenFiles {
     fn search_visible_file(&self, path: &[u8]) -> Result<usize, usize> {
         let i = self.image.search_file(path)?;
         // Runtime devices cover image placeholders for both open and stat.
-        if matches!(FileNode::lookup(path), Some(FileNode::Null | FileNode::Urandom))
+        if TmpfsRoot::covers_image(path) || matches!(FileNode::lookup(path), Some(FileNode::Null | FileNode::Urandom))
             || self.whiteouts[..self.hidden].contains(&i)
         {
             return Err(i);
@@ -1612,9 +1618,11 @@ impl OpenFiles {
         Ok(())
     }
 
-    fn builtin_entries(node: FileNode) -> Result<&'static [(FileNode, &'static [u8])], i64> {
+    fn builtin_entries(node: FileNode, directory: Option<&[u8]>) -> Result<&'static [(FileNode, &'static [u8])], i64> {
         let children: &[(FileNode, &[u8])] = match node {
             FileNode::Root => &[(FileNode::Root, b"."), (FileNode::Root, b"..")],
+            FileNode::PackageDirectory(..) if TEMP_FILES != 0 && directory == Some(b"/dev") =>
+                &[(FileNode::Tmpfs(TmpfsRoot::SharedMemory), b"shm")],
             FileNode::PackageDirectory(..) | FileNode::Proc | FileNode::ProcFds => &[],
             FileNode::Tmpfs(_) | FileNode::RuntimeDirectory(_) => return Err(-95),
             FileNode::Temporary(_) | FileNode::Null | FileNode::Urandom
@@ -1637,7 +1645,6 @@ impl OpenFiles {
     }
 
     fn list_image_entries(&self, node: FileNode, prefix: usize, output: &mut DirectoryOutput<'_>) -> Result<(), i64> {
-        let children = Self::builtin_entries(node)?;
         let directory: Option<&[u8]> = match node {
             FileNode::PackageDirectory(i, len) => Some(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..len]),
             FileNode::Proc => Some(b"/proc"), FileNode::Root => Some(b""),
@@ -1646,6 +1653,7 @@ impl OpenFiles {
                 | FileNode::Null | FileNode::Urandom
                 | FileNode::Passwd => None,
         };
+        let children = Self::builtin_entries(node, directory)?;
         // After built-ins and dot entries, d_off indexes the sorted image.
         // Resume at the next raw entry even when a directory spans many files.
         let base = children.len() + prefix + if matches!(node, FileNode::PackageDirectory(..)) { 2 } else { 0 };
@@ -1654,7 +1662,7 @@ impl OpenFiles {
             FileNode::RuntimeDirectory(_) | FileNode::Temporary(_) | FileNode::Tmpfs(_)
                 | FileNode::Root | FileNode::Proc | FileNode::ProcFds
                 | FileNode::ProcessStat(..)
-                | FileNode::Null | FileNode::Urandom | FileNode::Passwd => directory.and_then(|path| self.image.first_child(path)).unwrap_or(self.image.file_count() + self.image.empty_dirs.len()),
+                | FileNode::Null | FileNode::Urandom | FileNode::Passwd => directory.and_then(|path| self.visible_child(path)).unwrap_or(self.image.file_count() + self.image.empty_dirs.len()),
         };
         let start = first.max(output.pos.saturating_sub(base));
         let mut next = start;
@@ -1696,7 +1704,7 @@ impl OpenFiles {
             });
         let entries = children.iter().map(|&(node, name)| (name, node.inode(),
             if node.mode() & 0o170000 == 0o040000 { 4 } else { 8 }));
-        let fixed = entries.chain(dots).enumerate().skip(output.pos)
+        let fixed = dots.chain(entries).enumerate().skip(output.pos)
             .map(|(i, (name, inode, kind))| (i + 1, name, inode, kind));
         let link_base = base + self.image.file_count() + self.image.empty_dirs.len();
         let links = self.directory_links(directory, link_base, output.pos);
@@ -1741,12 +1749,13 @@ impl OpenFiles {
     fn package_directory(&self, path: &[u8]) -> Option<FileNode> {
         let directory = path.strip_suffix(b"/").unwrap_or(path);
         if directory.is_empty() { return None; }
-        self.image.first_child(directory).map(|i| FileNode::PackageDirectory(i, directory.len()))
+        self.visible_child(directory).map(|i| FileNode::PackageDirectory(i, directory.len()))
     }
 
     // ELF libraries frequently use $ORIGIN/../lib. Walk only the immutable
     // package namespace; an absent component or regular file cannot be traversed.
     fn image_directory_exists(&self, path: &[u8]) -> bool {
+        if TmpfsRoot::covers_image(path) { return TmpfsRoot::lookup(path).is_some(); }
         if self.image.first_child(path).is_some() { return true; }
         // A directory may contain only links, with no indexed payloads.
         let links = self.image.links;
@@ -1823,7 +1832,7 @@ impl OpenFiles {
                 return Self::write_stat(out, 0, inode, 0o120777, target.len() as u64);
             }
             if let Ok(i) = self.image.special.binary_search_by_key(&path, |entry| entry.path) {
-                if FileNode::lookup(path).is_none() && self.temporary_index(path).is_none() {
+                if !TmpfsRoot::covers_image(path) && FileNode::lookup(path).is_none() && self.temporary_index(path).is_none() {
                     let entry = self.image.special[i];
                     let result = Self::write_stat(out, 2, entry.inode, entry.mode, 0);
                     out[40..48].copy_from_slice(&entry.device.to_ne_bytes());
@@ -1835,7 +1844,7 @@ impl OpenFiles {
                 Err(i) => i,
             };
             let directory = path.strip_suffix(b"/").unwrap_or(path);
-            if !directory.is_empty() && FileNode::lookup(path).is_none() {
+            if !directory.is_empty() && !TmpfsRoot::covers_image(directory) && FileNode::lookup(path).is_none() {
                 if let Some(i) = self.image.first_child_from(directory, start) {
                     let node = FileNode::PackageDirectory(i, directory.len());
                     return Self::write_stat(out, 4, node.inode(), 0o40555, 0);

@@ -15,7 +15,7 @@ impl OpenFiles {
         if [extra_mount(), runtime_directory()].into_iter().flatten()
             .any(|root| in_tree(root, source) || in_tree(root, dest))
             || events.named_paths().any(|(_, path)| in_tree(path, source) || in_tree(path, dest))
-            || self.image.first_child(source).is_some() { return -16; }
+            || self.visible_child(source).is_some() { return -16; }
 
         // The service owns both tables throughout both passes. Check all lengths
         // before touching a single name, even if only a deep child is too long.

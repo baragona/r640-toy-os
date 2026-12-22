@@ -1598,3 +1598,33 @@ fn transferred_memfd_maps_the_same_pages_until_the_last_pin_is_released() {
     assert_eq!(files.map_file(0, next, 4096, 3, |_| true), -12);
     assert_eq!(files.map_file(0, next, 4096, 3, |_| false), 0);
 }
+
+#[test]
+fn shared_memory_mount_covers_image_paths_without_hiding_siblings() {
+    let mut files = OpenFiles::with_test_entries(&[
+        ("/dev/shm/data", 42), ("/dev/shm/sub/file", 1), ("/dev/shm2/data", 2),
+    ]);
+    files.image.links = &[(b"/dev/shm", b"/tmp"), (b"/dev/shm/link", b"/tmp")];
+    let cwd = u64::from(AT_FDCWD);
+    assert_eq!(files.access(cwd, b"/dev/shm/data", 0), -2);
+    assert_eq!(files.package_open(cwd, b"/dev/shm/data", 0), None);
+    assert_eq!(files.access(cwd, b"/dev/shm/sub", 0), -2);
+    assert_eq!(files.access(cwd, b"/dev/shm2/data", 0), 0);
+    assert!(files.image_link(b"/dev/shm").is_none());
+    assert!(files.image_link(b"/dev/shm/link").is_none());
+    let path = b"/dev/shm/data";
+    let fd = u64::try_from(files.create_temp(cwd, path, 0xc2, 0o600).unwrap()).unwrap();
+    assert_eq!(files.close(fd), 0);
+    assert_eq!(files.unlink(path), 0);
+    assert_eq!(files.access(cwd, path, 0), -2);
+    assert_eq!(files.image.search_file(path), Ok(0));
+
+    let dev = u64::try_from(files.open(cwd, b"/dev", 0x10000)).unwrap();
+    let mut record = [0; 32];
+    for name in [b".".as_slice(), b"..", b"shm", b"shm2"] {
+        assert!(files.entries(dev, &mut record).unwrap() > 0);
+        assert_eq!(record[18], 4);
+        assert_eq!(record[19..].split(|&b| b == 0).next(), Some(name));
+    }
+    assert_eq!(files.entries(dev, &mut record), Ok(0));
+}

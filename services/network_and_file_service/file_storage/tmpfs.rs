@@ -45,6 +45,12 @@ impl TmpfsRoot {
         }
     }
 
+    // Unlike writable image directories, this mount starts empty.
+    pub(crate) fn covers_image(path: &[u8]) -> bool {
+        TEMP_FILES != 0 && path.strip_prefix(Self::SharedMemory.path())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+    }
+
     pub(crate) fn lookup(path: &[u8]) -> Option<Self> {
         Self::ALL.into_iter().find(|root| root.path() == directory_key(path))
     }
