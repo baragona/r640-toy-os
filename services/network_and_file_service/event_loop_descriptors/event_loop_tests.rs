@@ -255,7 +255,7 @@ fn pathname_connection_moves_accepted_descriptor_to_server() {
     assert_eq!(&address[2..2+path.len()], path);
     assert_eq!(events.local_address(accepted, true, &mut address), Ok(2));
     assert_eq!(events.close(server), 0);
-    assert!(events.unix_mode(path).is_some());
+    assert!(events.unix_metadata(path).is_some());
     assert_eq!(events.unix_unlink(path), Some(0));
 }
 

@@ -280,6 +280,8 @@ impl SocketService<'_> {
         let result = match nr {
             UTIMENSAT if timed_path && times.is_empty() => -22,
             UTIMENSAT if timed_path && fd as i32 != -100 => -9,
+            UTIMENSAT if timed_path && let Some(modified) = self.events.unix_modified(body) =>
+                crate::open_files::OpenFiles::set_modified(modified, times),
             UTIMENSAT if timed_path => self.files.update_file_time(fd, Some(body), times),
             UTIMENSAT if b == 0 => self.files.update_file_time(fd, None, body),
             UTIMENSAT => -22,
@@ -416,10 +418,10 @@ impl SocketService<'_> {
         let event = self.events.descriptor_flag(fd).is_some();
         let ret = match packages.lookup(fd) {
             _ if fd as i32 == -100 && matches!(c, 0 | 0x100)
-                && let Some((index, mode)) = self.events.unix_mode(body) =>
+                && let Some((index, mode, modified)) = self.events.unix_metadata(body) =>
             {
-                crate::open_files::OpenFiles::owned_stat(
-                    out, crate::open_files::socket_inode(index), 0o140000 | mode, 0,
+                crate::open_files::OpenFiles::modified_stat(
+                    out, crate::open_files::socket_inode(index), 0o140000 | mode, 0, modified,
                 )
             }
             None if target.is_some()

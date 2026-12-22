@@ -144,6 +144,7 @@ struct UnixAddress {
 struct UnixName {
     address: UnixAddress,
     socket: Option<usize>,
+    modified: [i64; 2],
     mode: u32,
 }
 // Open descriptions are shared across processes. Descriptor numbers are local.
@@ -413,7 +414,7 @@ impl<'a> EventDescriptors<'a> {
         let Some(name_entry) = self.names.iter_mut().find(|n| n.is_none()) else { return -28; };
         let mut address = UnixAddress { path: [0; 108], len: path.len() };
         address.path[..path.len()].copy_from_slice(path);
-        *name_entry = Some(UnixName { address, socket: Some(i), mode });
+        *name_entry = Some(UnixName { address, socket: Some(i), mode, modified: [0; 2] });
         self.objects[i].as_mut().unwrap().address = Some(LocalAddress::Path(address));
         0
     }
@@ -428,9 +429,14 @@ impl<'a> EventDescriptors<'a> {
         self.names[index] = None;
         Some(0)
     }
-    pub(crate) fn unix_mode(&self, path: &[u8]) -> Option<(usize, u32)> {
+    pub(crate) fn unix_metadata(&self, path: &[u8]) -> Option<(usize, u32, [i64; 2])> {
         let i = self.name_index(path)?;
-        Some((i, self.names[i]?.mode))
+        let name = self.names.get(i)?.as_ref()?;
+        Some((i, name.mode, name.modified))
+    }
+    pub(crate) fn unix_modified(&mut self, path: &[u8]) -> Option<&mut [i64; 2]> {
+        let i = self.name_index(path)?;
+        Some(&mut self.names.get_mut(i)?.as_mut()?.modified)
     }
     pub(crate) fn unix_chmod(&mut self, path: &[u8], mode: u32) -> i64 {
         let Some(i) = self.name_index(path) else { return -2; };

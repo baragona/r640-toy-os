@@ -2034,6 +2034,9 @@ fn socket_packets_and_ethernet_frames() {
         service = sockets::SocketService::new(&BUFFERS);
         fork_vm_processes_share_inherited_pipe(&mut service);
     }
+    if LAUNCH.auxiliary.has_fork_group() || LAUNCH.container {
+        socket_file_timestamps(&mut service);
+    }
     runtime_socket_paths(&mut service);
     fork_group_requests(&mut service);
     image_descriptor_scope(&mut service);
@@ -2688,6 +2691,30 @@ fn directory_and_pipe_operations(service: &mut sockets::SocketService<'_>) {
     list_open_descriptors(service);
     reopen_inherited_pipe(service);
     blocking_pipe_read_waits_for_data(service);
+}
+
+fn socket_file_timestamps(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::*;
+    let cwd = (-100i64) as u64;
+    let address = b"\x01\0/tmp/time.sock";
+    let path = &address[2..];
+    let fd = u64::try_from(request(service, 0, [SOCKET, 1, 1, 0], &[]).0).unwrap();
+    assert_eq!(request(service, 0, [BIND, fd, 0, address.len() as u64], address).0, 0);
+    assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    let touch = [UTIMENSAT, cwd, 1, 0];
+    let stat = [NEWFSTATAT, cwd, 0, 0];
+    let mut packet = vec![0; 32];
+    packet[16..24].copy_from_slice(&123i64.to_ne_bytes());
+    packet[24..32].copy_from_slice(&456i64.to_ne_bytes());
+    packet.extend_from_slice(path);
+    assert_eq!(request(service, 0, touch, &packet).0, 0);
+    let expected = packet[16..32].to_vec();
+    packet[24..32].copy_from_slice(&1_000_000_000i64.to_ne_bytes());
+    assert_eq!(request(service, 0, touch, &packet).0, -22);
+    assert_eq!(request(service, 0, stat, path).1[88..104], expected);
+    packet[16..32].copy_from_slice(&expected);
+    assert_eq!(request(service, 0, [UNLINK, 0, 0, 0], path).0, 0);
+    assert_eq!(request(service, 0, touch, &packet).0, -2);
 }
 
 fn runtime_socket_paths(service: &mut sockets::SocketService<'_>) {

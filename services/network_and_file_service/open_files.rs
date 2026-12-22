@@ -1568,7 +1568,6 @@ impl OpenFiles {
         if FileNode::lookup(path).is_some() { -30 } else { -2 }
     }
     pub(crate) fn update_file_time(&mut self, fd: u64, path: Option<&[u8]>, times: &[u8]) -> i64 {
-        let Ok(times) = <&[u8; 32]>::try_from(times) else { return -22 };
         let node = if let Some(path) = path {
             if let Some(i) = self.temporary_directory_index(directory_key(path)) {
                 FileNode::RuntimeDirectory(i)
@@ -1579,17 +1578,22 @@ impl OpenFiles {
             let Ok(handle) = self.handle(fd) else { return -9 };
             handle.node
         };
-        let seconds = i64::from_ne_bytes(times[16..24].try_into().unwrap());
-        let nanos = i64::from_ne_bytes(times[24..32].try_into().unwrap());
-        if !(0..1_000_000_000).contains(&nanos) { return -22; }
         match node {
-            FileNode::Temporary(i) => self.temporary[i].modified = [seconds, nanos],
-            FileNode::RuntimeDirectory(i) => self.temporary_directories[i].modified = [seconds, nanos],
+            FileNode::Temporary(i) => Self::set_modified(&mut self.temporary[i].modified, times),
+            FileNode::RuntimeDirectory(i) => Self::set_modified(&mut self.temporary_directories[i].modified, times),
             FileNode::PackageDirectory(..) | FileNode::Tmpfs(_) | FileNode::Root
                 | FileNode::Proc | FileNode::ProcessDirectory(_) | FileNode::ProcFds | FileNode::ProcessStat(..)
                 | FileNode::Null
-                | FileNode::Urandom | FileNode::Passwd => return -95,
+                | FileNode::Urandom | FileNode::Passwd => -95,
         }
+    }
+
+    pub(crate) fn set_modified(modified: &mut [i64; 2], times: &[u8]) -> i64 {
+        let Ok(times) = <&[u8; 32]>::try_from(times) else { return -22 };
+        let seconds = i64::from_ne_bytes(times[16..24].try_into().unwrap());
+        let nanos = i64::from_ne_bytes(times[24..32].try_into().unwrap());
+        if !(0..1_000_000_000).contains(&nanos) { return -22; }
+        *modified = [seconds, nanos];
         0
     }
 
@@ -1930,9 +1934,13 @@ impl OpenFiles {
 
     fn directory_stat(&self, i: usize, out: &mut [u8]) -> i64 {
         let dir = &self.temporary_directories[i];
-        let result = Self::owned_stat(out, FileNode::RuntimeDirectory(i).inode(), 0o040000 | dir.mode, 0);
-        out[88..96].copy_from_slice(&dir.modified[0].to_ne_bytes());
-        out[96..104].copy_from_slice(&dir.modified[1].to_ne_bytes());
+        Self::modified_stat(out, FileNode::RuntimeDirectory(i).inode(), 0o040000 | dir.mode, 0, dir.modified)
+    }
+
+    pub(crate) fn modified_stat(out: &mut [u8], inode: u64, mode: u32, len: u64, modified: [i64; 2]) -> i64 {
+        let result = Self::owned_stat(out, inode, mode, len);
+        out[88..96].copy_from_slice(&modified[0].to_ne_bytes());
+        out[96..104].copy_from_slice(&modified[1].to_ne_bytes());
         result
     }
 
@@ -1994,10 +2002,8 @@ impl OpenFiles {
             if let FileNode::Temporary(i) = node {
                 let file = &self.temporary[i];
                 let kind = if file.symlink { 0o120000 } else if file.fifo.is_some() { 0o010000 } else { 0o100000 };
-                let result = Self::owned_stat(out, node.inode(), kind | file.mode, file.len() as u64);
+                let result = Self::modified_stat(out, node.inode(), kind | file.mode, file.len() as u64, file.modified);
                 if file.name().is_empty() { out[16..24].fill(0); }
-                out[88..96].copy_from_slice(&file.modified[0].to_ne_bytes());
-                out[96..104].copy_from_slice(&file.modified[1].to_ne_bytes());
                 return result;
             }
             (
