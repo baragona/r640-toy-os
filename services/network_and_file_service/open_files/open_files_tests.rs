@@ -1473,3 +1473,35 @@ fn overwrite_diagnostic_requires_changed_existing_bytes_and_a_write_lock() {
     assert!(!files.locked_overwrite(fd, 1, &[2; 1024]));
     assert!(files.locked_overwrite(fd, 0, &[2; 1024]));
 }
+
+#[test]
+fn unlinked_file_budget_follows_queued_rights_across_process_exit() {
+    let mut files = OpenFiles::new();
+    files.writable_files = 1;
+    let path = b"/tmp/shared";
+    let create = |files: &mut OpenFiles| {
+        files.create_temp(u64::from(AT_FDCWD), path, 0xc2, 0o600)
+    };
+    // Outlive the backing pool even if each round leaked just one block.
+    for round in 0..=BACKING_BLOCKS {
+        assert_eq!(create(&mut files), Some(FILE_FD as i64));
+        let mut byte = [0];
+        assert_eq!(files.pread(FILE_FD, 0, &mut byte), Ok(0));
+        assert_eq!(files.pwrite(FILE_FD, 0, b"x"), Ok(1));
+        assert_eq!(files.unlink(path), 0);
+        let held = files.hold_file(FILE_FD).unwrap();
+        files.drop_process_files();
+        files.select_process(1).unwrap();
+        assert_eq!(create(&mut files), Some(-28));
+        if round % 2 == 0 {
+            let received = files.install_file(held, true).unwrap();
+            assert_eq!(files.pread(received, 0, &mut byte), Ok(1));
+            assert_eq!(byte, *b"x");
+            files.close_on_exec();
+        } else {
+            files.drop_file(held);
+        }
+        files.select_process(0).unwrap();
+    }
+    assert_eq!(create(&mut files), Some(FILE_FD as i64));
+}
