@@ -32,8 +32,27 @@ pub(crate) fn directory_key(mut path: &[u8]) -> &[u8] {
     while path.len() > 1 && path.ends_with(b"/") { path = &path[..path.len() - 1]; }
     path
 }
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TmpfsRoot { Temporary, SharedMemory }
+
+impl TmpfsRoot {
+    pub(crate) const ALL: [Self; 2] = [Self::Temporary, Self::SharedMemory];
+
+    pub(crate) fn path(self) -> &'static [u8] {
+        match self {
+            Self::Temporary => b"/tmp",
+            Self::SharedMemory => b"/dev/shm",
+        }
+    }
+
+    pub(crate) fn lookup(path: &[u8]) -> Option<Self> {
+        Self::ALL.into_iter().find(|root| root.path() == directory_key(path))
+    }
+}
+
 pub(crate) fn mount_for_child(path: &[u8]) -> Option<&'static [u8]> {
-    [Some(b"/tmp".as_slice()), extra_mount(), runtime_directory()].into_iter().flatten()
+    TmpfsRoot::ALL.into_iter().map(TmpfsRoot::path)
+        .chain(extra_mount()).chain(runtime_directory())
         .find(|root| path.strip_prefix(*root).is_some_and(|tail| tail.starts_with(b"/")))
 }
 // A mounted tree can shard its files across many small cache directories.

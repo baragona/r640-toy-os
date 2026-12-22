@@ -98,7 +98,7 @@ impl ServiceRequest {
                 Err(errno) => Some(errno),
                 Ok(len) => {
                     self.size = HEADER + len - 1;
-                    self.args[2] = if matches!(nr, CHOWN | FACCESSAT2) { option } else if matches!(nr, OPENAT | MKDIR | CHMOD) { option & 0o777 } else { 0 };
+                    self.args[2] = if matches!(nr, CHOWN | FACCESSAT2 | MEMFD_CREATE) { option } else if matches!(nr, OPENAT | MKDIR | CHMOD) { option & 0o777 } else { 0 };
                     if nr == READLINK {
                         let capacity = option.min(LIMIT as u64) as usize;
                         self.args[3] = capacity as u64;
@@ -485,7 +485,7 @@ impl SyscallState {
             FALLOCATE => request.marshal_allocation(option),
             FCHDIR | FLOCK | FCHMOD | FCHOWN | UMASK | FSYNC | FDATASYNC | FTRUNCATE | LSEEK => None,
             RENAME | SYMLINK => request.marshal_path_pair(ram),
-            OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | READLINK | MKDIR | CHMOD | CHOWN | UNLINK | CHDIR => request.marshal_path(ram, gpr, option, threads),
+            MEMFD_CREATE | OPENAT | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | READLINK | MKDIR | CHMOD | CHOWN | UNLINK | CHDIR => request.marshal_path(ram, gpr, option, threads),
             SELECT | 270 if a > (FD_SET_BYTES * 8) as u64 || (nr == 270 && gpr[8] != 0) => Some(22),
             SELECT | 270 => request.marshal_select(ram, gpr)?.err(),
             PPOLL if gpr[9] != 0 && gpr[7] != 8 => Some(22),

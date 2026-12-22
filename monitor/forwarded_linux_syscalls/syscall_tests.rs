@@ -706,6 +706,7 @@ fn only_allowlisted_syscall_numbers_reach_ipc_or_local_handlers() {
     let cases: &[fn(&GuestRam, &RpcEndpoint<'_>, usize)] = &[
         check_stat_and_mode,
         check_path_updates,
+        check_memfd_name,
         check_socket_options_and_ioctl,
         check_vector_reads_and_offsets,
         check_gathered_writes,
@@ -1336,7 +1337,7 @@ fn check_syscall_numbers(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) 
                 assert_eq!(received, ReceiveResult::Empty);
                 assert!(process.pending.is_none());
                 match nr {
-                    2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 133 | 194 | 195 | 257 | 258 | MKNODAT | 260 | 262 | 263 | 266 | 268 | 293 | 332 | 439 | 452 => {
+                    2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 133 | 194 | 195 | 257 | 258 | MKNODAT | 260 | 262 | 263 | 266 | 268 | 293 | 319 | 332 | 439 | 452 => {
                         assert!(alive && regs[0] as i64 == -14)
                     }
                     9 | 10 | 11 | 42 => assert!(alive && regs[0] as i64 == -22),
@@ -1384,4 +1385,22 @@ fn syscall_registers(ram: &GuestRam, dst: usize, nr: u64) -> [u64; 15] {
         regs[3] = 4;
     }
     regs
+}
+
+fn check_memfd_name(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
+    let mut process = SyscallState::new(0);
+    assert!(ram.write(dst, b"buf\0"));
+    let mut regs = [0; 15];
+    regs[0] = MEMFD_CREATE;
+    regs[5] = dst as u64;
+    regs[4] = 0x8001;
+    assert_eq!(process.call(ram, &mut regs), Some(true));
+    let mut msg = [0; HEADER + 3];
+    assert_eq!(service.receive(&mut msg), ReceiveResult::Message(msg.len()));
+    assert_eq!(word(&msg, 0), Some(MEMFD_CREATE));
+    assert_eq!(word(&msg, 2), Some(0x8001));
+    assert_eq!(&msg[HEADER..], b"buf");
+    assert!(service.send(&(-22i64).to_le_bytes()));
+    assert!(process.ready(ram, &mut regs[0]));
+    assert_eq!(regs[0] as i64, -22);
 }

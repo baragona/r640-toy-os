@@ -381,7 +381,7 @@ fn temporary_directory_mode_survives_duplicate_mkdir() {
 #[test]
 fn temporary_working_directory_supports_chmod_and_nested_logs() {
     let mut files = OpenFiles::new();
-    assert_eq!(FileNode::TmpDir.mode(), 0o41777);
+    assert_eq!(FileNode::Tmpfs(TmpfsRoot::Temporary).mode(), 0o41777);
     assert_eq!(files.mkdir(b"/tmp/service/logs", 0o755), -2);
     assert_eq!(files.mkdir(b"/tmp/service", 0o700), 0);
     assert_eq!(files.chmod_path(b"/tmp/service", 0o755), Some(0));
@@ -1193,7 +1193,7 @@ fn short_directory_reads_preserve_the_next_record_across_backends() {
 
 #[test]
 fn writable_inode_ranges_are_disjoint() {
-    assert!(FileNode::TmpDir.inode() < FileNode::Temporary(0).inode());
+    assert!(FileNode::Tmpfs(TmpfsRoot::Temporary).inode() < FileNode::Temporary(0).inode());
     assert!(FileNode::Temporary(TEMP_FILES - 1).inode() < FileNode::RuntimeDirectory(0).inode());
     assert!(FileNode::RuntimeDirectory(TEMP_DIRS - 1).inode() < socket_inode(0));
 }
@@ -1526,4 +1526,75 @@ fn independent_open_keeps_unlinked_inode_after_queued_right_is_dropped() {
     assert_eq!(byte, *b"x");
     files.drop_process_files();
     assert_eq!(create(&mut files), Some(FILE_FD as i64));
+}
+
+#[test]
+fn anonymous_memory_labels_never_enter_the_directory_and_rights_keep_data_alive() {
+    let mut files = OpenFiles::new();
+    files.writable_files = 2;
+    let cwd = u64::from(AT_FDCWD);
+    assert_eq!(files.create_memfd(b"x", 2), -22);
+    assert_eq!(files.create_memfd(&[b'x'; 250], 0), -22);
+    let first = u64::try_from(files.create_memfd(b"/tmp/a", 1)).unwrap();
+    let second = u64::try_from(files.create_memfd(b"/tmp/a", 0)).unwrap();
+    assert_eq!(files.descriptor_path(0, first), Some((b"/memfd:/tmp/a".as_slice(), true)));
+    assert_eq!(files.access(cwd, b"/tmp/a", 0), -2);
+    assert_eq!(files.create_memfd(b"", 0), -28);
+    assert_eq!(files.write(first, b"first"), Ok(5));
+    assert_eq!(files.read(second, &mut [0]), Ok(0));
+    let held = files.hold_file(first).unwrap();
+    files.close_on_exec();
+    assert_eq!(files.close(first), -9);
+    assert_eq!(files.close(second), 0);
+    let received = files.install_file(held, false).unwrap();
+    let mut data = [0; 5];
+    assert_eq!(files.pread(received, 0, &mut data), Ok(5));
+    assert_eq!(&data, b"first");
+    assert_eq!(files.close(received), 0);
+    assert!(files.create_memfd(&[b'x'; 249], 0) >= 0);
+    assert!(files.create_memfd(b"", 0) >= 0);
+}
+
+#[test]
+fn shared_memory_mount_is_private_and_separate_from_tmp() {
+    let mut files = OpenFiles::new();
+    let cwd = u64::from(AT_FDCWD);
+    let dir = u64::try_from(files.open(cwd, b"/dev/shm", 0x10000)).unwrap();
+    assert_eq!(files.directory_name(dir), Some(b"/dev/shm".as_slice()));
+    assert_eq!(files.access(cwd, b"/dev/shm", 7), 0);
+    let path = b"/dev/shm/buffer";
+    let shared = u64::try_from(files.create_temp(cwd, path, 0xc2, 0o600).unwrap()).unwrap();
+    assert_eq!(files.create_temp(cwd, path, 0xc2, 0o600), Some(-17));
+    assert_eq!(files.access(cwd, b"/tmp/buffer", 0), -2);
+    assert_eq!(OpenFiles::new().access(cwd, path, 0), -2);
+    assert_eq!(files.truncate(shared, 4096), 0);
+    let mut entries = [0; 256];
+    let n = files.entries(dir, &mut entries).unwrap();
+    assert!(entries[..n].windows(7).any(|name| name == b"buffer\0"));
+    assert_eq!(files.unlink(path), 0);
+    assert_eq!(files.access(cwd, path, 0), -2);
+    assert_eq!(files.pwrite(shared, 0, b"x"), Ok(1));
+    assert_eq!(files.close(shared), 0);
+}
+
+#[test]
+#[cfg(large_tmpfs)]
+fn transferred_memfd_maps_the_same_pages_until_the_last_pin_is_released() {
+    use crate::shared_memory_mappings::guest_memory_layout::FILE_PAGES;
+    if FILE_PAGES == 0 || FILE_PAGES >= BACKING_BLOCKS { return; }
+    let mut files = OpenFiles::new();
+    let fd = u64::try_from(files.create_memfd(b"region", 1)).unwrap();
+    assert_eq!(files.truncate(fd, 4096), 0);
+    assert_eq!(files.map_file(0, fd, 4096, 3, |_| false), 0);
+    let right = files.hold_file(fd).unwrap();
+    files.close_on_exec();
+    files.select_process(1).unwrap();
+    let alias = files.install_file(right, false).unwrap();
+    assert_eq!(files.map_file(1, alias, 4096, 1, |_| true), 0);
+    assert_eq!(files.close(alias), 0);
+    files.next_request(0, |_| true);
+    let next = u64::try_from(files.create_memfd(b"region", 0)).unwrap();
+    assert_eq!(files.truncate(next, 4096), 0);
+    assert_eq!(files.map_file(0, next, 4096, 3, |_| true), -12);
+    assert_eq!(files.map_file(0, next, 4096, 3, |_| false), 0);
 }

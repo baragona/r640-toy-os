@@ -85,7 +85,7 @@ static CALLS: [Option<SyscallSpec>; COUNT] = {
     register!(Exclusive, DupFlags, DUP3 => DUP2);
     register!(Exclusive, One, CLOSE, DUP, FSYNC, FDATASYNC, UMASK, 22 => PIPE2);
     register!(Exclusive, Owner, CHOWN, LCHOWN => CHOWN, FCHOWNAT => CHOWN);
-    register!(Exclusive, PathMode, MKDIR, CHMOD);
+    register!(Exclusive, PathMode, MKDIR, CHMOD, MEMFD_CREATE);
     register!(Exclusive, AtMode, MKDIRAT => MKDIR, FCHMODAT => CHMOD, FCHMODAT2 => CHMOD);
     register!(Exclusive, Path, UNLINK, CHDIR);
     register!(Exclusive, AtPathFlags, RENAME, SYMLINK);

@@ -28,7 +28,8 @@ pub(crate) type FileBacking<T> = Box<T>;
 // original per-entry allocations unless the workload requests longer paths.
 pub(crate) const DIRECTORY_BYTES: usize = LAUNCH.container_tmpfs_path_bytes.resolve(112, 256);
 const _: () = assert!(DIRECTORY_BYTES >= 112);
-const FILE_PATH_BYTES: usize = if DIRECTORY_BYTES > 192 { DIRECTORY_BYTES } else { 192 };
+// A memfd label has a seven-byte proc prefix and up to 249 name bytes.
+const FILE_PATH_BYTES: usize = 256;
 
 mod image_filesystem;
 pub(crate) use image_filesystem::{DirectoryStorage, ImageDirectory, SpecialEntry};

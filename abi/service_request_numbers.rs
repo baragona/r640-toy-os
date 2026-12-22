@@ -52,6 +52,7 @@ pub const GETPEERNAME: u64 = 52;
 pub const SELECT: u64 = 23;
 pub const FSYNC: u64 = 74;
 pub const FDATASYNC: u64 = 75;
+pub const MEMFD_CREATE: u64 = 319;
 pub const FALLOCATE: u64 = 285;
 pub const FTRUNCATE: u64 = 77;
 pub const UNLINKAT: u64 = 263;

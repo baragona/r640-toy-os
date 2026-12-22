@@ -46,7 +46,7 @@ enum FileNode {
     PackageDirectory(usize, usize),
     RuntimeDirectory(usize),
     Temporary(usize),
-    TmpDir,
+    Tmpfs(TmpfsRoot),
     Root,
     Proc,
     ProcFds,
@@ -99,8 +99,10 @@ fn process_stat(pid: u32, parent: u32, out: &mut [u8; PROCESS_STAT_BYTES]) -> &[
 impl FileNode {
     fn lookup(path: &[u8]) -> Option<Self> {
         if path == b"/etc/passwd" { return Some(Self::Passwd); }
+        if TEMP_FILES != 0 {
+            if let Some(root) = TmpfsRoot::lookup(path) { return Some(Self::Tmpfs(root)); }
+        }
         match path {
-            b"/tmp" | b"/tmp/" if TEMP_FILES != 0 => Some(Self::TmpDir),
             b"/dev/urandom" => Some(Self::Urandom),
             b"/dev/null" => Some(Self::Null),
             b"/" => Some(Self::Root),
@@ -114,7 +116,8 @@ impl FileNode {
             Self::Temporary(i) => FIRST_FILE_INODE + i as u64,
             Self::PackageDirectory(i, len) => ((i as u64 + 1) << 32) | len as u64,
             Self::RuntimeDirectory(i) => FIRST_DIRECTORY_INODE + i as u64,
-            Self::TmpDir => 31,
+            Self::Tmpfs(TmpfsRoot::Temporary) => 31,
+            Self::Tmpfs(TmpfsRoot::SharedMemory) => 30,
             Self::Passwd => 15,
             Self::Root => 1,
             Self::Proc => 28,
@@ -129,13 +132,13 @@ impl FileNode {
             Self::Passwd => Some(b"toy:x:65534:65534:Toy user:/tmp:/bin/sh\n"),
             Self::Null => Some(b""),
             Self::PackageDirectory(..) | Self::RuntimeDirectory(_)
-                | Self::Temporary(_) | Self::TmpDir | Self::Root | Self::Proc
+                | Self::Temporary(_) | Self::Tmpfs(_) | Self::Root | Self::Proc
                 | Self::ProcFds | Self::ProcessStat(..)
                 | Self::Urandom => None,
         }
     }
     fn mode(self) -> u32 {
-        if self == Self::TmpDir {
+        if matches!(self, Self::Tmpfs(_)) {
             0o41777
         } else if self == Self::Urandom {
             0o20444
@@ -426,7 +429,7 @@ impl OpenFiles {
         }
         match FileNode::lookup(path) {
             Some(FileNode::Root) => Ok(b"/"),
-            Some(FileNode::TmpDir) => Ok(b"/tmp"),
+            Some(FileNode::Tmpfs(root)) => Ok(root.path()),
             Some(_) => Err(-20), // ENOTDIR
             None => {
                 if let Some(i) = self.image.first_child(path) {
@@ -455,7 +458,7 @@ impl OpenFiles {
                 WorkingDirectory::Image(path)
             }
             FileNode::Root => WorkingDirectory::Image(b"/"),
-            FileNode::TmpDir => WorkingDirectory::Image(b"/tmp"),
+            FileNode::Tmpfs(root) => WorkingDirectory::Image(root.path()),
             FileNode::Temporary(_) | FileNode::Proc | FileNode::ProcFds
                 | FileNode::ProcessStat(..)
                 | FileNode::Null | FileNode::Urandom | FileNode::Passwd => return Err(-20),
@@ -501,7 +504,7 @@ impl OpenFiles {
     // a further component or to authorize a mutation outside the mount.
     pub(crate) fn metadata_path<'a>(&self, path: &'a [u8]) -> &'a [u8] {
         let Some(dir) = path.strip_suffix(b"/..") else { return path; };
-        if dir != b"/tmp" && Some(dir) != extra_mount() { return path; }
+        if TmpfsRoot::lookup(dir).is_none() && Some(dir) != extra_mount() { return path; }
         let end = dir.iter().rposition(|&byte| byte == b'/').unwrap_or(0);
         &dir[..end.max(1)]
     }
@@ -733,19 +736,32 @@ impl OpenFiles {
         if flags & O_TMPFILE != O_TMPFILE || !matches!(flags & 3, 1 | 2)
             || flags & !(O_TMPFILE | 3 | 0x80 | 0x8000 | 0x80000) != 0 { return -22; }
         let directory = path.strip_suffix(b"/").unwrap_or(path);
-        if directory != b"/tmp" && Some(directory) != extra_mount() {
+        if TmpfsRoot::lookup(directory).is_none() && Some(directory) != extra_mount() {
             if mount_for_child(directory).is_none() { return -95; }
             if self.temporary_directory_index(directory).is_none()
                 && self.package_directory(directory).is_none() { return -2; }
         }
+        self.create_anonymous(flags, self.creation_mode(mode), None)
+    }
+
+    pub(crate) fn create_memfd(&mut self, name: &[u8], flags: u64) -> i64 {
+        // Sealing and huge pages require semantics ordinary tmpfs cannot supply.
+        if flags & !1 != 0 || name.len() > 249 || name.contains(&0) { return -22; }
+        let open = if flags == 1 { 2 | 0x80000 } else { 2 };
+        self.create_anonymous(open, 0o777, Some(name))
+    }
+
+    fn create_anonymous(&mut self, flags: u64, mode: u32, label: Option<&[u8]>) -> i64 {
         let Some(fd) = self.available_fd(0, false) else { return -24; };
         let Some(description) = self.free_description() else { return -24; };
         let Some(index) = self.free_inode() else { return -28; };
-        self.temporary[index] = tmpfs_file_storage::TemporaryFile::empty();
-        self.temporary[index].mode = self.creation_mode(mode);
+        let Some(file) = self.temporary.get_mut(index) else { return -28; };
+        *file = tmpfs_file_storage::TemporaryFile::empty();
+        file.mode = mode;
+        if let Some(Err(e)) = label.map(|name| file.label_memfd(name)) { return e; }
         self.install(fd, OpenDescription {
             flock: 0, description, node: FileNode::Temporary(index), pos: 0,
-            status_flags: OpenDescription::status_flags(flags) | UNNAMED_FILE_BIT as u32,
+            status_flags: OpenDescription::status_flags(flags) | if label.is_some() { 0 } else { UNNAMED_FILE_BIT as u32 },
         }, flags);
         fd as i64
     }
@@ -817,7 +833,7 @@ impl OpenFiles {
             FileNode::Temporary(i) => self.temporary.get(i)?.proc_link(),
             FileNode::Null => Some((b"/dev/null", false)),
             FileNode::PackageDirectory(..) | FileNode::RuntimeDirectory(_)
-                | FileNode::TmpDir | FileNode::Root | FileNode::Proc | FileNode::ProcFds
+                | FileNode::Tmpfs(_) | FileNode::Root | FileNode::Proc | FileNode::ProcFds
                 | FileNode::ProcessStat(..)
                 | FileNode::Urandom | FileNode::Passwd => None,
         }
@@ -829,6 +845,7 @@ impl OpenFiles {
 
     pub(crate) fn directory_name(&self, fd: u64) -> Option<&[u8]> {
         let h = self.handle(fd).ok()?;
+        if let FileNode::Tmpfs(root) = h.node { return Some(root.path()); }
         if h.node == FileNode::Proc { return Some(b"/proc"); }
         if h.node == FileNode::ProcFds { return Some(b"/proc/self/fd"); }
         if let FileNode::PackageDirectory(i, len) = h.node {
@@ -1217,7 +1234,7 @@ impl OpenFiles {
     }
     pub(crate) fn sync(&mut self, fd: u64) -> i64 {
         match self.handle(fd).map(|h| h.node) {
-            Ok(FileNode::Root | FileNode::TmpDir | FileNode::RuntimeDirectory(_)) => 0,
+            Ok(FileNode::Root | FileNode::Tmpfs(_) | FileNode::RuntimeDirectory(_)) => 0,
             // Regular tmpfs writes have already reached the mount's backing memory.
             Ok(FileNode::Temporary(i)) if self.temporary[i].fifo.is_none() => 0,
             Ok(_) => -22,
@@ -1304,7 +1321,7 @@ impl OpenFiles {
 
     pub(crate) fn remove_directory(&mut self, path: &[u8], events: &impl SocketPaths) -> i64 {
         let path = directory_key(path);
-        if Some(path) == extra_mount() { return -16; }
+        if TmpfsRoot::lookup(path).is_some() || Some(path) == extra_mount() { return -16; }
         let Some(index) = self.temporary_directory_index(path) else {
             if mount_for_child(path).is_none() { return -30; }
             return if self.temporary_index(path).is_some() { -20 } else { -2 };
@@ -1461,7 +1478,7 @@ impl OpenFiles {
         match node {
             FileNode::Temporary(i) => self.temporary[i].modified = [seconds, nanos],
             FileNode::RuntimeDirectory(i) => self.temporary_directories[i].modified = [seconds, nanos],
-            FileNode::PackageDirectory(..) | FileNode::TmpDir | FileNode::Root
+            FileNode::PackageDirectory(..) | FileNode::Tmpfs(_) | FileNode::Root
                 | FileNode::Proc | FileNode::ProcFds | FileNode::ProcessStat(..)
                 | FileNode::Null
                 | FileNode::Urandom | FileNode::Passwd => return -95,
@@ -1473,7 +1490,7 @@ impl OpenFiles {
         let h = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
         if self.fifo_handle(fd).is_some() { return -29; }
         // rewinddir resets the position shared by every duplicate.
-        if whence == 0 && offset == 0 && matches!(h.node, FileNode::TmpDir | FileNode::RuntimeDirectory(_) | FileNode::PackageDirectory(..)) {
+        if whence == 0 && offset == 0 && matches!(h.node, FileNode::Tmpfs(_) | FileNode::RuntimeDirectory(_) | FileNode::PackageDirectory(..)) {
             self.position(h.description, 0);
             return 0;
         }
@@ -1481,7 +1498,7 @@ impl OpenFiles {
             FileNode::Temporary(i) => self.temporary[i].len(),
             FileNode::ProcessStat(pid, parent) => process_stat(pid, parent, &mut [0; PROCESS_STAT_BYTES]).len(),
             other @ (FileNode::PackageDirectory(..) | FileNode::RuntimeDirectory(_)
-                | FileNode::TmpDir | FileNode::Root | FileNode::Proc | FileNode::ProcFds
+                | FileNode::Tmpfs(_) | FileNode::Root | FileNode::Proc | FileNode::ProcFds
                 | FileNode::Null
                 | FileNode::Urandom | FileNode::Passwd) => match other.contents() { Some(bytes) => bytes.len(), None => return -22 },
         };
@@ -1511,7 +1528,7 @@ impl OpenFiles {
                     self.list_image_entries(node, 2 + pids.len(), &mut output)?;
                 }
             }
-            FileNode::TmpDir | FileNode::RuntimeDirectory(_) => {
+            FileNode::Tmpfs(_) | FileNode::RuntimeDirectory(_) => {
                 self.list_writable_entries(node, sockets, &mut output)?;
             }
             node @ (FileNode::PackageDirectory(..) | FileNode::Temporary(_)
@@ -1555,7 +1572,13 @@ impl OpenFiles {
     fn list_writable_entries<'a>(&self, node: FileNode, sockets: impl Iterator<Item=(usize, &'a [u8])>,
         output: &mut DirectoryOutput<'_>) -> Result<(), i64> {
         let (parent, parent_node) = match node {
-            FileNode::TmpDir => (&b"/tmp"[..], FileNode::Root),
+            FileNode::Tmpfs(root) => {
+                let parent = match root {
+                    TmpfsRoot::Temporary => FileNode::Root,
+                    TmpfsRoot::SharedMemory => self.package_directory(b"/dev").unwrap_or(FileNode::Root),
+                };
+                (root.path(), parent)
+            }
             FileNode::RuntimeDirectory(index) => {
                 let d = &self.temporary_directories[index];
                 if d.length == 0 { return Ok(()); }
@@ -1593,7 +1616,7 @@ impl OpenFiles {
         let children: &[(FileNode, &[u8])] = match node {
             FileNode::Root => &[(FileNode::Root, b"."), (FileNode::Root, b"..")],
             FileNode::PackageDirectory(..) | FileNode::Proc | FileNode::ProcFds => &[],
-            FileNode::TmpDir | FileNode::RuntimeDirectory(_) => return Err(-95),
+            FileNode::Tmpfs(_) | FileNode::RuntimeDirectory(_) => return Err(-95),
             FileNode::Temporary(_) | FileNode::Null | FileNode::Urandom
             | FileNode::Passwd
             | FileNode::ProcessStat(..) => return Err(-20),
@@ -1618,7 +1641,7 @@ impl OpenFiles {
         let directory: Option<&[u8]> = match node {
             FileNode::PackageDirectory(i, len) => Some(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..len]),
             FileNode::Proc => Some(b"/proc"), FileNode::Root => Some(b""),
-            FileNode::RuntimeDirectory(_) | FileNode::Temporary(_) | FileNode::TmpDir
+            FileNode::RuntimeDirectory(_) | FileNode::Temporary(_) | FileNode::Tmpfs(_)
                 | FileNode::ProcFds | FileNode::ProcessStat(..)
                 | FileNode::Null | FileNode::Urandom
                 | FileNode::Passwd => None,
@@ -1628,7 +1651,7 @@ impl OpenFiles {
         let base = children.len() + prefix + if matches!(node, FileNode::PackageDirectory(..)) { 2 } else { 0 };
         let first = match node {
             FileNode::PackageDirectory(i, _) => i,
-            FileNode::RuntimeDirectory(_) | FileNode::Temporary(_) | FileNode::TmpDir
+            FileNode::RuntimeDirectory(_) | FileNode::Temporary(_) | FileNode::Tmpfs(_)
                 | FileNode::Root | FileNode::Proc | FileNode::ProcFds
                 | FileNode::ProcessStat(..)
                 | FileNode::Null | FileNode::Urandom | FileNode::Passwd => directory.and_then(|path| self.image.first_child(path)).unwrap_or(self.image.file_count() + self.image.empty_dirs.len()),
@@ -1925,7 +1948,7 @@ pub(crate) fn statx(stat: &[u8; STAT_BYTES]) -> [u8; STATX_BYTES] {
     let inode = u64::from_le_bytes(stat[8..16].try_into().unwrap());
     let directory = stat[25] & 0xf0 == 0x40;
     // The configured tmpfs root owns the first runtime directory entry.
-    let root = directory && ([FileNode::Root, FileNode::TmpDir, FileNode::Proc]
+    let root = directory && ([FileNode::Root, FileNode::Tmpfs(TmpfsRoot::Temporary), FileNode::Tmpfs(TmpfsRoot::SharedMemory), FileNode::Proc]
         .iter().any(|node| inode == node.inode())
         || extra_mount().is_some() && inode == FileNode::RuntimeDirectory(0).inode());
     let mut out = [0; STATX_BYTES];

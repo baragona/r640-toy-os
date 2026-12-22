@@ -21,6 +21,7 @@ impl SocketService<'_> {
         let DescriptorRequest { nr, fd, c, process, body, packages, .. } = *request;
         let DescriptorTarget { alias, file_fd, .. } = request.descriptor;
         let result = match nr {
+            MEMFD_CREATE => self.files.create_memfd(body, request.b),
             SELECT => return self.select_descriptors(request, effects),
             POLL => return self.poll_descriptors(request, effects),
             EPOLL_CTL | EPOLL_PWAIT => return self.epoll_call(request, effects),

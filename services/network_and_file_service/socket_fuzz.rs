@@ -2542,6 +2542,7 @@ fn directory_and_pipe_operations(service: &mut sockets::SocketService<'_>) {
             recursive_directory_cleanup(service);
         }
     }
+    shared_memory_descriptors(service);
     temporary_link_lifecycle(service);
     list_open_descriptors(service);
     reopen_inherited_pipe(service);
@@ -2955,5 +2956,20 @@ fn mount_attributes(service: &mut sockets::SocketService<'_>) {
     check(b"/dev/null", false);
     if let Some(path) = LAUNCH.container_tmpfs_path.filter(|s| !s.is_empty()) {
         check(path.as_bytes(), true);
+    }
+}
+
+fn shared_memory_descriptors(service: &mut sockets::SocketService) {
+    use service_request_encoding::*;
+    let cwd = (-100i64) as u64;
+    let mut call = |args, path: &[u8]| request(service, 0, args, path).0;
+    let dir = u64::try_from(call([OPENAT, cwd, 0, 0x10000], b"/dev/shm")).unwrap();
+    let file = u64::try_from(call([OPENAT, dir, 0o600, 0xc2], b"buf")).unwrap();
+    assert_eq!(call([UNLINKAT, dir, 0, 0], b"buf"), 0);
+    assert_eq!(call([CLOSE, dir, 0, 0], b""), 0);
+    let anon = u64::try_from(call([MEMFD_CREATE, cwd, 1, 0], b"buf")).unwrap();
+    for fd in [file, anon] {
+        assert_eq!(call([FTRUNCATE, fd, 4096, 0], b""), 0);
+        assert_eq!(call([CLOSE, fd, 0, 0], b""), 0);
     }
 }

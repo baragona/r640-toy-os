@@ -168,6 +168,16 @@ impl TemporaryFile {
     pub(crate) fn name(&self) -> &[u8] {
         if self.deleted { b"" } else { &self.name[..self.name_len] }
     }
+    // Keep the label for /proc without ever publishing a directory entry.
+    pub(crate) fn label_memfd(&mut self, name: &[u8]) -> Result<(), i64> {
+        const PREFIX: &[u8] = b"/memfd:";
+        let (prefix, rest) = self.name.split_at_mut(PREFIX.len());
+        rest.get_mut(..name.len()).ok_or(-22)?.copy_from_slice(name);
+        prefix.copy_from_slice(PREFIX);
+        self.name_len = PREFIX.len().saturating_add(name.len());
+        self.unlink();
+        Ok(())
+    }
     pub(crate) fn proc_link(&self) -> Option<(&[u8], bool)> {
         (self.name_len != 0).then_some((&self.name[..self.name_len], self.deleted))
     }
