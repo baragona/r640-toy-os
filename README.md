@@ -4,7 +4,9 @@ See the [project glossary](GLOSSARY.md) for terminology and naming rules.
 
 Can a small Rust microhypervisor and isolated services replace a conventional Linux container host while running existing cloud applications unchanged? That host stack is the Linux kernel, an init system such as systemd, and a container runtime. The aim is a system small enough to understand and audit, with hardware isolation by default. Drivers and services run as sandboxed, restartable VMs, as in a microkernel. A secondary hypothesis is that direct IPC and fewer mode switches can eventually make this smaller stack faster per operation than Linux, as well as safer.
 
-The core is generic. Workloads tell it what they need; it never knows who they are.
+The core has no workload-specific code. A launch request states what a container needs, such as memory, CPUs, ports and mounts, and the OS grants exactly that. It never special-cases a particular application or image.
+
+> **Where this design can excel: fast, dense container creation.** MicroVMs such as Firecracker must boot or restore a whole Linux guest, which takes about 125 ms cold and several milliseconds from a snapshot. Here a container needs no guest Linux. It is a process, a small guest kernel and a set of grants. Immutable images are shared from host memory, and the monitor knows container semantics, so it can keep VM shells ready, clone a frozen template with copy-on-write EPT and scrub pages at stop. The goal is to start a warm web server from an OCI image in under 1 ms, at least ten times faster than a snapshot restore, so that one container per request becomes practical. Protect this advantage. Keep per-container cost independent of the guest, avoid copying image bytes and rebuilding per launch, and close the syscall gap so a clone's first request is also fast.
 
 ## What works today
 
@@ -13,6 +15,8 @@ Diskless Dell PowerEdge R640 servers boot over UEFI PXE. The [workspace build](g
 The [resource manager](resource_manager/resource_manager.rs) assigns resources. The [monitor](monitor/) enforces grants, schedules vCPUs, isolates memory with EPT and confines Intel I350 DMA with VT-d. The [NIC driver](drivers/i350_nic/driver.rs) and [network and file service](services/network_and_file_service/network_and_file_service.rs) run in sibling VMs and communicate through [RPC endpoints](ipc/guest_memory_layout/rpc_endpoint.rs).
 
 Applications run at guest ring 3. A [ring-0 guest kernel](guest_kernel/guest_kernel_entry.S) handles selected syscalls locally and forwards others to the monitor. They share a [dispatch table](linux_abi/guest_kernel_local_syscalls/syscall_table.rs). [LSTAR entry](diagnostics/syscall_exits.md#local-entry) requires SMEP and SMAP. The monitor installs page tables and per-thread stacks, traps CR3 changes and uses a fork VM for each ordinary fork.
+
+> **Largest performance gap.** A Linux syscall that does not block is a mode switch within the calling thread. Here the vDSO answers time calls in ring 3, and the guest kernel answers about 25 calls in ring 0, including identity, signal masks and futex calls that need no wait. The busiest calls still leave the VM: `read`, `write`, `poll`, `epoll`, `openat`, `mmap` and futex waits. Each costs a VM exit, roughly 10 to 20 times a Linux syscall, and file and socket calls also make an RPC to the service VM. Moving descriptors, pipes, polling, private futexes, tmpfs and TCP into the guest kernel closes this gap. See [syscall exits](diagnostics/syscall_exits.md).
 
 The firmware, PXE path, monitor, resource manager and shared network and file service are trusted. Shared-cache and timing side channels remain.
 
@@ -34,6 +38,7 @@ The firmware, PXE path, monitor, resource manager and shared network and file se
 - **Scale with resources.** Available capacity and explicit budgets should determine how many containers, VMs, processes, threads, connections and open files can coexist. Keep image dependencies, topology, startup order and sizing in the workload. Give no special meaning to an application name or index.
 - **Implement just enough Unix.** Add Linux ABI behavior when real programs need it. Present one identity and preserve mode metadata for compatibility. Enforce access through rights, mount boundaries and hardware grants. Leave out Unix account and group management.
 - **Stay ready for live migration.** Keep container state free of host identity so containers can later migrate live between servers. Make network identity a revocable grant. A container can publish ports on a shared address, use its own IP, or keep its own IP and MAC when moving between servers. Containers that only use peer streams need no external network. Keep per-container state in container memory, guest time behind a monitor-controlled offset, and shared-ring streams replaceable by network transport.
+- **Nest containers.** Let containers create nested containers with delegated grants and budgets. Flatten them only inside the monitor.
 
 ### Isolation and communication
 
