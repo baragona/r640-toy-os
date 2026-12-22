@@ -264,9 +264,11 @@ impl TemporaryFile {
         if self.head >= TmpfsBlocks::<N>::RESERVED || length == self.length { return Ok(()); }
         let pages = self.length.div_ceil(BLOCK);
         let end = self.head.checked_add(pages).ok_or(-27)?;
-        // Growth inside the last page changes no translations. Clear any
-        // padding written through an alias before exposing it as file data.
-        if length > self.length && length.div_ceil(BLOCK) == pages {
+        // Resizing inside the last page changes no translations. On shrink
+        // resize clears the discarded tail. On growth clear any padding
+        // written through an alias before exposing it as file data.
+        if length.div_ceil(BLOCK) == pages {
+            if length < self.length { return Ok(()); }
             let page = pool.data.bytes.get(end.saturating_sub(1)).ok_or(-27)?;
             let start = self.length % BLOCK;
             for byte in page.iter().skip(start).take(length.saturating_sub(self.length)) {
@@ -721,4 +723,24 @@ fn mapped_growth_within_the_last_page_preserves_aliases_and_zeroes_gaps() {
     assert_eq!(pool.data.bytes[page][BLOCK - 1].load(Relaxed), b'z');
     assert_eq!(file.map(&mut pool, 1, BLOCK, |_| true), Ok(page));
     assert_eq!(file.resize(&mut pool, BLOCK + 1), Err(-16));
+}
+
+#[test]
+#[cfg(large_tmpfs)]
+fn shrinking_inside_a_mapped_page_keeps_aliases_and_discards_the_tail() {
+    if FILE_PAGES == 0 { return; }
+    let mut pool = TmpfsBlocks::<{ FILE_PAGES + 1 }>::new(Box::new(TmpfsStorage::empty()));
+    let mut file = TemporaryFile::empty();
+    file.write(&mut pool, BLOCK - 2, b"ab").unwrap();
+    let page = file.map(&mut pool, 0, BLOCK, |_| false).unwrap();
+    assert_eq!(file.resize(&mut pool, BLOCK - 1), Ok(()));
+    assert_eq!(pool.data.bytes[page][BLOCK - 2].load(Relaxed), b'a');
+    assert_eq!(pool.data.bytes[page][BLOCK - 1].load(Relaxed), 0);
+    assert_eq!(file.map(&mut pool, 1, BLOCK - 1, |_| true), Ok(page));
+    assert_eq!(file.resize(&mut pool, 0), Err(-16));
+    pool.data.bytes[page][BLOCK - 1].store(99, Relaxed);
+    file.resize(&mut pool, BLOCK).unwrap();
+    let mut tail = [0; 2];
+    assert_eq!(file.read(&pool, BLOCK - 2, &mut tail), 2);
+    assert_eq!(tail, [b'a', 0]);
 }
