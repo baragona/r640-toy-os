@@ -1658,3 +1658,22 @@ fn private_link_in_image_directory_points_to_original_bytes() {
     assert_eq!(files.link_target(path, &mut target), None);
     assert_eq!(files.package_seek_position(0, 0, 0, 2), Ok(17));
 }
+
+#[test]
+fn inode_search_reuses_holes_before_extending_the_initialized_prefix() {
+    let mut files = OpenFiles::new();
+    let cwd = u64::from(AT_FDCWD);
+    assert_eq!(files.inode_high_water, 0);
+    let held = files.create_memfd(b"held", 0);
+    assert!(held >= 0);
+    assert_eq!(files.symlink(cwd, b"value\0/tmp/alias\0", &NoSocketPaths), 0);
+    assert_eq!(files.temporary_index(b"/tmp/alias"), Some(1));
+    assert_eq!(files.inode_high_water, 2);
+    assert_eq!(files.close(held as u64), 0);
+    let fd = files.create_temp(cwd, b"/tmp/value", 0xc2, 0o600).unwrap();
+    assert!(fd >= 0);
+    assert_eq!(files.temporary_index(b"/tmp/value"), Some(0));
+    assert_eq!(files.temporary_index(b"/tmp/alias"), Some(1));
+    assert_eq!(files.inode_high_water, 2);
+    assert_eq!(files.free_inodes().count(), files.writable_files - 2);
+}

@@ -237,6 +237,9 @@ pub(crate) struct OpenFiles {
     process: usize,
     pipes: [named_pipe::NamedPipe; NAMED_PIPES],
     writable_files: usize,
+    // Only this prefix can contain names or unlinked open descriptions.
+    // Keep inode numbers stable across holes and descriptor inheritance.
+    inode_high_water: usize,
     temporary: [tmpfs_file_storage::TemporaryFile; TEMP_FILES],
     blocks: tmpfs_file_storage::TmpfsBlocks<BACKING_BLOCKS>,
     // umask affects the mode returned by stat. It never authorizes file access.
@@ -357,6 +360,7 @@ impl OpenFiles {
             blocks: tmpfs_file_storage::TmpfsBlocks::new(storage.blocks),
             pipes: [const { named_pipe::NamedPipe::new() }; NAMED_PIPES],
             writable_files: TEMP_FILES,
+            inode_high_water: 0,
             temporary: [const { tmpfs_file_storage::TemporaryFile::empty() }; TEMP_FILES],
             masks: [0o022; PROCESS_TABLES],
             directories: [WorkingDirectory::Image(image.cwd); PROCESS_TABLES],
@@ -617,7 +621,7 @@ impl OpenFiles {
 
     fn temporary_index(&self, name: &[u8]) -> Option<usize> {
         if name.is_empty() { return None; }
-        self.temporary.iter().position(|file| file.name() == name)
+        self.temporary.iter().take(self.inode_high_water).position(|file| file.name() == name)
     }
 
     fn has_open_description(&self, index: usize) -> bool {
@@ -728,13 +732,16 @@ impl OpenFiles {
     }
 
     fn free_inodes(&self) -> impl Iterator<Item = usize> + '_ {
-        self.temporary.iter().take(self.writable_files).enumerate()
+        self.temporary.iter().take(self.inode_high_water).enumerate()
             .filter(|(i, file)| file.name().is_empty() && !self.has_open_description(*i))
             .map(|(i, _)| i)
+            .chain(self.inode_high_water..self.writable_files)
     }
 
-    fn free_inode(&self) -> Option<usize> {
-        self.free_inodes().next()
+    fn reserve_inode(&mut self) -> Option<usize> {
+        let index = self.free_inodes().next()?;
+        self.inode_high_water = self.inode_high_water.max(index.checked_add(1)?);
+        Some(index)
     }
 
     fn on_tmpfs(&self, fd: u64, path: &[u8]) -> bool {
@@ -793,7 +800,7 @@ impl OpenFiles {
     fn create_anonymous(&mut self, flags: u64, mode: u32, label: Option<&[u8]>) -> i64 {
         let Some(fd) = self.available_fd(0, false) else { return -24; };
         let Some(description) = self.free_description() else { return -24; };
-        let Some(index) = self.free_inode() else { return -28; };
+        let Some(index) = self.reserve_inode() else { return -28; };
         let Some(file) = self.temporary.get_mut(index) else { return -28; };
         *file = tmpfs_file_storage::TemporaryFile::empty();
         file.mode = mode;
@@ -841,7 +848,7 @@ impl OpenFiles {
             }
             i
         } else {
-            let Some(i) = self.free_inode() else { return Some(-28) };
+            let Some(i) = self.reserve_inode() else { return Some(-28) };
             let mode = self.creation_mode(mode);
             if let Err(e) = self.temporary[i].create(&mut self.blocks, key, mode) { return Some(e); }
             // Commit the replacement only after allocation succeeds. Existing
@@ -1439,7 +1446,7 @@ impl OpenFiles {
             if target.is_empty() { return -2; }
             if target.len() > 256 { return -36; }
             if replaced.is_some() { return -17; }
-            let Some(i) = self.free_inode() else { return -28; };
+            let Some(i) = self.reserve_inode() else { return -28; };
             let file = &mut self.temporary[i];
             if let Err(e) = file.create(&mut self.blocks, dest, 0o777) { return e; }
             if let Err(e) = file.write(&mut self.blocks, 0, target) {
