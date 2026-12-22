@@ -12,9 +12,20 @@ pub(super) const HIDDEN: u8 = 32;
 // one run per 32 pages by default, or up to one per page for fragmented heaps.
 const MAX_RUNS: usize = super::HeapBudget::FULL.0 / PAGE;
 const RUNS: usize = LAUNCH.sparse_runs.resolve(MAX_RUNS / 32, MAX_RUNS);
-// A 1 GiB window needs at most 512 leaf tables and two ancestors.
-// Keep the existing frame budget even when tracking more runs within it.
-const TABLES: usize = match RUNS + 2 { 0..64 => 64, 515.. => 514, n => n };
+// A scattered run can touch two partial tables at each level, plus
+// one per complete span. Every table also consumes a private heap page.
+const TABLES: usize = {
+    let mut count = 0;
+    let mut level = 0;
+    while level < LEVELS.len() {
+        let shift = LEVELS[level];
+        let touched = 2 * RUNS + (super::HeapBudget::FULL.0 >> shift);
+        let prefixes = 1 << (47 - shift);
+        count += if touched < prefixes { touched } else { prefixes };
+        level += 1;
+    }
+    if count < MAX_RUNS { count } else { MAX_RUNS }
+};
 const ENOMEM: i32 = 12;
 // The low permission bits stay clear so the backing frame is never a user alias.
 const STAGING: u8 = HIDDEN | (3 << 6);
@@ -60,7 +71,19 @@ impl PageRun {
 }
 
 #[derive(Clone, Copy)]
-struct SparseTableRecord { shift: usize, prefix: usize, frame: usize }
+struct SparseTableRecord(usize);
+
+// A lower-half address has at most 26 prefix bits. The aligned guest
+// frame fits in the low 32 bits, with the level in its unused low bits.
+impl SparseTableRecord {
+    fn new(prefix: usize, shift: usize, frame: usize) -> Self {
+        debug_assert!(frame < super::LINUX_END && frame.is_multiple_of(PAGE));
+        Self((prefix << 32) | frame | shift)
+    }
+    fn shift(self) -> usize { self.0 & (PAGE - 1) }
+    fn prefix(self) -> usize { self.0 >> 32 }
+    fn frame(self) -> usize { self.0 & 0xffff_f000 }
+}
 
 pub(super) struct SparsePages {
     pub ranges: AddressReservations,
@@ -69,6 +92,7 @@ pub(super) struct SparsePages {
     // One lazy code reservation per address space, bounded by the same
     // physical frame and mapping budgets as ordinary sparse commitments.
     code: Option<(usize, usize)>,
+    table_count: usize,
     tables: [SparseTableRecord; TABLES],
     runs: [PageRun; RUNS],
 }
@@ -78,7 +102,8 @@ impl SparsePages {
         ranges: AddressReservations::EMPTY,
         demand: AddressReservations::EMPTY,
         code: None,
-        tables: [SparseTableRecord { shift: 0, prefix: 0, frame: 0 }; TABLES],
+        table_count: 0,
+        tables: [SparseTableRecord(0); TABLES],
         runs: [PageRun::EMPTY; RUNS],
     };
 
@@ -86,7 +111,8 @@ impl SparsePages {
         self.ranges = source.ranges;
         self.demand = source.demand;
         self.code = source.code;
-        self.tables.copy_from_slice(&source.tables);
+        self.table_count = source.table_count;
+        self.tables.split_at_mut(self.table_count).0.copy_from_slice(source.tables());
         self.runs.copy_from_slice(&source.runs);
     }
 
@@ -94,12 +120,16 @@ impl SparsePages {
         self.ranges = AddressReservations::EMPTY;
         self.demand = AddressReservations::EMPTY;
         self.code = None;
-        self.tables.fill(SparseTableRecord { shift: 0, prefix: 0, frame: 0 });
+        self.table_count = 0;
         self.runs.fill(PageRun::EMPTY);
     }
 
+    fn tables(&self) -> &[SparseTableRecord] {
+        self.tables.split_at(self.table_count).0
+    }
+
     fn table(&self, addr: usize, shift: usize) -> Option<usize> {
-        self.tables.iter().find(|t| t.shift == shift && t.prefix == addr >> shift).map(|t| t.frame)
+        self.tables().iter().find(|t| t.shift() == shift && t.prefix() == addr >> shift).map(|t| t.frame())
     }
 
     fn entry(&self, addr: usize, shift: usize) -> Option<usize> {
@@ -138,7 +168,7 @@ impl SparsePages {
     fn allocate(&mut self, ram: &GuestRam, start: usize, end: usize, auto_flip: bool) -> Result<usize, i32> {
         let index = self.runs.iter().position(|r| r.frame() == 0).ok_or(ENOMEM)?;
         let mut missing = 0;
-        let free = self.tables.iter().filter(|t| t.frame == 0).count();
+        let free = TABLES.saturating_sub(self.table_count);
         for shift in LEVELS {
             for prefix in start >> shift..=(end - 1) >> shift {
                 if self.table(prefix << shift, shift).is_none() {
@@ -155,8 +185,9 @@ impl SparsePages {
                 let addr = prefix << shift;
                 if self.table(addr, shift).is_some() { continue; }
                 let entry = self.entry(addr, shift).ok_or(ENOMEM)?;
-                *self.tables.iter_mut().find(|t| t.frame == 0).ok_or(ENOMEM)? =
-                    SparseTableRecord { shift, prefix, frame };
+                *self.tables.get_mut(self.table_count).ok_or(ENOMEM)? =
+                    SparseTableRecord::new(prefix, shift, frame);
+                self.table_count = self.table_count.saturating_add(1);
                 ram.word(entry, frame as u64 | LINK);
                 frame += PAGE;
             }
@@ -356,17 +387,19 @@ impl SparsePages {
     // Check committed runs, since PROT_NONE leaves have no present PTE.
     fn release_empty_tables(&mut self, ram: &GuestRam, start: usize, end: usize) {
         for shift in LEVELS.into_iter().rev() {
-            for i in 0..self.tables.len() {
+            // Scan backwards so a moved record has already been considered.
+            for i in (0..self.table_count).rev() {
                 let table = self.tables[i];
-                if table.shift != shift { continue; }
-                let base = table.prefix << shift;
+                if table.shift() != shift { continue; }
+                let base = table.prefix() << shift;
                 let limit = base + (1 << shift);
                 if base >= end || start >= limit { continue; }
                 if self.runs.iter().any(|r| r.start < limit && r.end() > base) { continue; }
                 let Some(parent) = self.entry(base, shift) else { continue; };
                 ram.word(parent, 0);
-                self.tables[i] = SparseTableRecord { shift: 0, prefix: 0, frame: 0 };
-                ram.1[table.frame / PAGE].store(0, Relaxed);
+                self.table_count = self.table_count.saturating_sub(1);
+                self.tables.swap(i, self.table_count);
+                ram.1[table.frame() / PAGE].store(0, Relaxed);
             }
         }
     }
@@ -410,14 +443,14 @@ impl SparsePages {
     // Validate every link against monitor records before inspecting its target.
     // This also covers a process whose guest kernel has not populated its low root yet.
     pub(crate) fn check_tables(&self, ram: &GuestRam) {
-        for table in self.tables.iter().filter(|t| t.frame != 0) {
-            let base = table.prefix << table.shift;
-            assert!(base >= START && table.frame < ram.heap_end());
-            assert_eq!(ram.1[table.frame / PAGE].load(Relaxed), HIDDEN);
-            assert_eq!(ram.table_word(super::guest_pte_address(GuestVirtAddr(table.frame))), 0);
-            let parent = self.entry(base, table.shift).unwrap();
-            assert_eq!(ram.table_word(parent), table.frame as u64 | LINK);
-            let shift = table.shift - 9;
+        for table in self.tables() {
+            let base = table.prefix() << table.shift();
+            assert!(base >= START && table.frame() < ram.heap_end());
+            assert_eq!(ram.1[table.frame() / PAGE].load(Relaxed), HIDDEN);
+            assert_eq!(ram.table_word(super::guest_pte_address(GuestVirtAddr(table.frame()))), 0);
+            let parent = self.entry(base, table.shift()).unwrap();
+            assert_eq!(ram.table_word(parent), table.frame() as u64 | LINK);
+            let shift = table.shift() - 9;
             for page_index in 0..512 {
                 let address = base + (page_index << shift);
                 let expected = if shift != 12 {
@@ -447,7 +480,7 @@ impl SparsePages {
                         }
                     }
                 } else { 0 };
-                assert_eq!(ram.table_word(table.frame + page_index * 8), expected);
+                assert_eq!(ram.table_word(table.frame() + page_index * 8), expected);
             }
         }
     }
@@ -880,5 +913,34 @@ fn sparse_metadata_covers_high_addresses_and_full_heap_offsets() {
         assert_eq!(tail.end(), end);
         assert_eq!(tail.frame(), frame + PAGE);
         assert_eq!(tail.auto_flip(), auto_flip);
+    }
+}
+
+#[test]
+fn scattered_commits_have_room_for_independent_page_table_paths() {
+    use super::{DomainKind, ExtendedPageTable, HeapBudget, LinuxPages};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
+    let mut ept = ExtendedPageTable::new();
+    let process = DomainKind::Process(LaunchGrants::APPLICATION);
+    // Each page in a distinct root entry needs all three lower levels.
+    let stride = 1usize << LEVELS[0];
+    let count = RUNS.min((1usize << 47) / stride - 1);
+    RAM.set_heap_budget(HeapBudget::pages((count * (LEVELS.len() + 1)) as u32).unwrap());
+    ept.init(&RAM, process, crate::TEST_PROGRAM).unwrap();
+    for _ in 0..2 {
+        let base = RAM.reserve_address_space(START, count * stride).unwrap();
+        for i in 0..count {
+            let addr = base + i * stride;
+            assert_eq!(RAM.change_anonymous(addr, PAGE, Some(3)), Ok(()), "root entry {i}");
+            assert!(RAM.write(addr, &[i as u8]));
+        }
+        for i in 0..count {
+            let mut byte = [0];
+            assert!(RAM.read(base + i * stride, &mut byte));
+            assert_eq!(byte, [i as u8]);
+        }
+        RAM.change_anonymous(base, count * stride, None).unwrap();
+        assert_eq!(RAM.allocation_stats()[2], count * (LEVELS.len() + 1) * PAGE);
     }
 }
