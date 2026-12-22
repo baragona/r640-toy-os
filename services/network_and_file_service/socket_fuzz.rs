@@ -2999,6 +2999,10 @@ fn temporary_link_lifecycle(service: &mut sockets::SocketService) {
     assert!(fd >= 0);
     assert_eq!(call([CLOSE, fd as u64, 0, 0], b"").0, 0);
     assert_eq!(call([NEWFSTATAT, cwd, 0, 0], link).0, 0);
+    let alias = b"/tmp/alias";
+    assert_eq!(call([SYMLINK, 0, 0, 0], b"link\0/tmp/alias\0").0, 0);
+    assert_eq!(call([NEWFSTATAT, cwd, 0, 0], alias).0, 0);
+    assert_eq!(call([UNLINKAT, cwd, 0, 0], alias).0, 0);
     assert_eq!(call([UNLINKAT, cwd, 0, 0], link).0, 0);
     assert_eq!(call([READLINK, 0, 0, 64], link).0, -2);
     assert_eq!(call([NEWFSTATAT, cwd, 0, 0], b"/tmp/target").0, 0);

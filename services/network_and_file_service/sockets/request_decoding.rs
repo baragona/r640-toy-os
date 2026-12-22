@@ -93,7 +93,7 @@ impl PathScratch {
         } else {
             body
         };
-        let body = if !too_long
+        let (body, depth) = if !too_long
             && (timed_path || matches!(nr, SCRIPT_HEADER | READLINK | CHMOD | CHOWN)
                 || nr == UNLINK
                 || (nr == UNLINKAT && fd as i32 == -100 && c == 0)
@@ -108,13 +108,13 @@ impl PathScratch {
             let body = if nr == NEWFSTATAT { files.metadata_path(body) } else { body };
             files.resolve_path(body, follow_final, &mut self.image, &mut self.resolved)?
         } else {
-            body
+            (body, 0)
         };
-        // Follow one final link inside the writable mount. Never redirect a
+        // Follow final links inside the writable mount. Never redirect a
         // pathname into a device, proc descriptor or another mount.
         let follow = nr == OPENAT || matches!(nr, NEWFSTATAT | CHMOD) && c == 0 || nr == FACCESSAT2;
         let body = if follow && !too_long && fd as i32 == -100 {
-            match files.follow_link(body, nr == OPENAT, c, &mut self.target) {
+            match files.follow_link(body, nr == OPENAT, c, &mut self.target, depth) {
                 Ok(path) => path,
                 Err(errno) => return Err(errno),
             }

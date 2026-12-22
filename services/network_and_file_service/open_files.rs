@@ -11,6 +11,7 @@ use crate::file_storage::{FileBacking, DIRECTORY_BYTES,
 mod record_locks;
 mod named_pipe;
 mod directory_rename;
+const MAX_SYMLINKS: usize = 40; // Linux follows this many across the entire path.
 const UNNAMED_FILE_BIT: u64 = 0o20000000;
 const O_TMPFILE: u64 = UNNAMED_FILE_BIT | 0o200000; // Linux also requires O_DIRECTORY.
 use tmpfs_file_storage::FifoState;
@@ -522,9 +523,9 @@ impl OpenFiles {
     pub(crate) fn resolve_path<'a>(
         &self, path: &'a [u8], follow_final: bool,
         image: &'a mut [u8; 256], mounted: &'a mut [u8; 256],
-    ) -> Result<&'a [u8], i64> {
-        let path = self.resolve_image_links(path, follow_final, image)?;
-        self.mounted_path(path, mounted).map_err(|errno| -errno)
+    ) -> Result<(&'a [u8], usize), i64> {
+        let (path, depth) = self.resolve_image_links(path, follow_final, image)?;
+        Ok((self.mounted_path(path, mounted).map_err(|errno| -errno)?, depth))
     }
 
     fn mounted_path<'a>(&self, path: &'a [u8], out: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
@@ -1182,20 +1183,20 @@ impl OpenFiles {
     // link applies to its target. Writable mounts have their own walker.
     pub(crate) fn resolve_image_links<'a>(
         &self, path: &'a [u8], follow_final: bool, out: &'a mut [u8; 256],
-    ) -> Result<&'a [u8], i64> {
-        if self.image.links.is_empty() || !path.starts_with(b"/") { return Ok(path); }
+    ) -> Result<(&'a [u8], usize), i64> {
+        if self.image.links.is_empty() || !path.starts_with(b"/") { return Ok((path, 0)); }
         if path.len() > out.len() { return Err(36); }
         let mut len = path.len();
         out[..len].copy_from_slice(path);
         let mut scratch = [0; 256];
-        'expand: for depth in 0..=40 {
+        'expand: for depth in 0..=MAX_SYMLINKS {
             for end in 1..=len {
                 if end == len && !follow_final { break; }
                 if end < len && out[end] != b'/' { continue; }
                 let Some(prefix) = self.package_path(&out[..end], &mut scratch) else { continue; };
                 if mount_for_child(prefix).is_some() { break; }
                 let Some((_, target)) = self.image_link(prefix) else { continue; };
-                if depth == 40 { return Err(40); }
+                if depth == MAX_SYMLINKS { return Err(40); }
                 if target.is_empty() { return Err(2); }
                 let parent = if target.starts_with(b"/") { 0 } else {
                     prefix.iter().rposition(|&c| c == b'/').ok_or(2)? + 1
@@ -1221,38 +1222,43 @@ impl OpenFiles {
                     }
                 }
             }
-            return Ok(&out[..len]);
+            return Ok((&out[..len], depth));
         }
         Err(40)
     }
 
-    pub(crate) fn follow_link<'a>(&mut self, path: &'a [u8], opening: bool, flags: u64, out: &'a mut [u8; 256]) -> Result<&'a [u8], i64> {
-        // The package already indexes readable targets. Never redirect an
-        // image link into a writable mount or a synthetic /proc entry.
-        if self.image_link(path).is_some() {
-            if opening && flags & 0xc0 == 0xc0 { return Err(17); }
-            if opening && flags & 0x20000 != 0 { return Err(40); }
-            return Ok(path);
-        }
+    pub(crate) fn follow_link<'a>(
+        &mut self, path: &'a [u8], opening: bool, flags: u64, out: &'a mut [u8; 256], depth: usize,
+    ) -> Result<&'a [u8], i64> {
         let root = mount_for_child(path);
-        let Some(n) = self.link_target(path, out) else { return Ok(path); };
-        if opening && flags & 0xc0 == 0xc0 { return Err(17); } // O_CREAT | O_EXCL
-        if opening && flags & 0x20000 != 0 { return Err(40); } // O_NOFOLLOW
-        let mut len = n;
-        if !out.starts_with(b"/") {
-            let prefix = path.iter().rposition(|&b| b == b'/').ok_or(2)? + 1;
-            len += prefix;
-            if len > out.len() { return Err(36); }
-            out.copy_within(..n, prefix);
-            out[..prefix].copy_from_slice(&path[..prefix]);
+        let mut target = [0; 256];
+        let mut used = 0;
+        for hop in depth..=MAX_SYMLINKS {
+            let current = if hop == depth { path } else { out.get(..used).ok_or(36)? };
+            let image = self.image_link(current).is_some();
+            let link = if image { None } else { self.writable_link_target(current, &mut target) };
+            if image || link.is_some() {
+                if opening && flags & 0xc0 == 0xc0 { return Err(17); }
+                if opening && flags & 0x20000 != 0 { return Err(40); }
+            }
+            let Some(n) = link else { break; };
+            if hop == MAX_SYMLINKS { return Err(40); }
+            let prefix = if target.starts_with(b"/") { 0 } else {
+                current.iter().rposition(|&b| b == b'/').ok_or(2)? + 1
+            };
+            let len = prefix + n;
+            if hop == depth {
+                out.get_mut(..prefix).ok_or(36)?.copy_from_slice(path.get(..prefix).ok_or(36)?);
+            }
+            let key = out.get_mut(..len).ok_or(36)?;
+            key.get_mut(prefix..).ok_or(36)?.copy_from_slice(target.get(..n).ok_or(36)?);
+            if mount_for_child(key) != root || (root.is_none() && self.writable_file_key(key).is_none())
+                || key.split(|&b| b == b'/').any(|p| p == b"..") {
+                return Err(2);
+            }
+            used = len;
         }
-        let next = &out[..len];
-        if mount_for_child(next) != root || (root.is_none() && self.writable_file_key(next).is_none())
-            || next.split(|&b| b == b'/').any(|p| p == b"..") {
-            return Err(2);
-        }
-        if self.temporary_index(next).is_some_and(|i| self.temporary[i].symlink) { return Err(40); }
-        Ok(next)
+        if used == 0 { Ok(path) } else { out.get(..used).ok_or(36) }
     }
 
     pub(crate) fn link_target(&mut self, path: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -1262,8 +1268,12 @@ impl OpenFiles {
             out[..n].copy_from_slice(&target[..n]);
             return Some(n);
         }
+        self.writable_link_target(path, out)
+    }
+
+    fn writable_link_target(&mut self, path: &[u8], out: &mut [u8]) -> Option<usize> {
         let i = self.temporary_index(self.writable_file_key(path)?)?;
-        let file = &mut self.temporary[i];
+        let file = self.temporary.get_mut(i)?;
         file.symlink.then(|| file.read(&self.blocks, 0, out))
     }
 

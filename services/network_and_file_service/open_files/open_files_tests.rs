@@ -1241,12 +1241,12 @@ fn image_link_walk_resolves_parents_before_dotdot_and_preserves_final_nofollow()
     files.image.links = &[(b"/bin", b"usr/bin"), (b"/cycle", b"/cycle"),
                           (b"/usr/bin/app", b"../lib/file")];
     let mut out = [0; 256];
-    assert_eq!(files.resolve_image_links(b"/bin/app", false, &mut out), Ok(&b"/usr/bin/app"[..]));
-    let path = files.resolve_image_links(b"/bin/app", true, &mut out).unwrap();
+    assert_eq!(files.resolve_image_links(b"/bin/app", false, &mut out), Ok((&b"/usr/bin/app"[..], 1)));
+    let path = files.resolve_image_links(b"/bin/app", true, &mut out).unwrap().0;
     assert_eq!(files.package_open(u64::from(AT_FDCWD), path, 0), Some(Ok(0)));
     assert_eq!(files.resolve_image_links(b"/cycle", true, &mut out), Err(40));
     assert_eq!(files.resolve_image_links(b"/cycle/", false, &mut out), Err(40));
-    assert_eq!(files.resolve_image_links(b"/cycle", false, &mut out), Ok(&b"/cycle"[..]));
+    assert_eq!(files.resolve_image_links(b"/cycle", false, &mut out), Ok((&b"/cycle"[..], 0)));
 }
 
 #[test]
@@ -1334,7 +1334,7 @@ fn relative_parent_link_resolves_before_exclusive_creation() {
     files.image.empty_dirs = &[(0, "/run/service/")];
     files.image.links = &[(b"/var/run", b"../run")];
     let mut out = [0; 256];
-    let path = files.resolve_image_links(b"/var/run/service/socket.lock", false, &mut out).unwrap();
+    let path = files.resolve_image_links(b"/var/run/service/socket.lock", false, &mut out).unwrap().0;
     assert_eq!(path, b"/run/service/socket.lock");
     let cwd = u64::from(AT_FDCWD);
     assert!(files.create_temp(cwd, path, 0xc2, 0o600).is_some_and(|fd| fd >= 0));
@@ -1439,7 +1439,7 @@ fn mounted_directory_keeps_payload_ids_across_links_and_directories() {
         assert_eq!(stat[24..28], mode.to_ne_bytes());
         assert_eq!(stat[40..48], device.to_ne_bytes());
     }
-    assert_eq!(files.resolve_image_links(b"/alias", true, &mut [0;256]).unwrap(), b"/lib/tool");
+    assert_eq!(files.resolve_image_links(b"/alias", true, &mut [0;256]).unwrap().0, b"/lib/tool");
     let fd = files.open(u64::from(AT_FDCWD), b"/empty", 0x10000);
     assert_eq!(files.directory_name(fd as u64), Some(b"/empty".as_slice()));
 }
@@ -1640,6 +1640,26 @@ fn shared_memory_mount_covers_image_paths_without_hiding_siblings() {
 }
 
 #[test]
+fn image_and_writable_links_share_one_linux_traversal_limit() {
+    let mut files = OpenFiles::new();
+    let links = (0..39).map(|i| {
+        let name = format!("/alias{i:02}");
+        let target = if i == 38 { "/tmp/a".to_string() } else { format!("/alias{:02}", i + 1) };
+        (name.leak().as_bytes(), target.leak().as_bytes())
+    }).collect::<Vec<_>>();
+    files.image.links = links.leak();
+    let cwd = u64::from(AT_FDCWD);
+    assert_eq!(files.symlink(cwd, b"b\0/tmp/a\0", &NoSocketPaths), 0);
+    assert_eq!(files.symlink(cwd, b"/tmp/value\0/tmp/b\0", &NoSocketPaths), 0);
+    for (start, result) in [(b"/alias01", Ok(b"/tmp/value".as_slice())), (b"/alias00", Err(40))] {
+        let mut image = [0; 256];
+        let mut mounted = [0; 256];
+        let (path, depth) = files.resolve_path(start, true, &mut image, &mut mounted).unwrap();
+        assert_eq!(files.follow_link(path, true, 0, &mut [0; 256], depth), result);
+    }
+}
+
+#[test]
 fn private_link_in_image_directory_points_to_original_bytes() {
     let mut files = OpenFiles::with_test_entries(&[("/settings/default", 17)]);
     let cwd = u64::from(AT_FDCWD);
@@ -1648,8 +1668,8 @@ fn private_link_in_image_directory_points_to_original_bytes() {
     assert_eq!(files.symlink(cwd, packet, &NoSocketPaths), 0);
     assert_eq!(files.symlink(cwd, packet, &NoSocketPaths), -17);
     let mut target = [0; 256];
-    assert_eq!(files.follow_link(path, true, 0, &mut target), Ok(b"/settings/default".as_slice()));
-    assert_eq!(files.follow_link(path, true, 0x20000, &mut target), Err(40));
+    assert_eq!(files.follow_link(path, true, 0, &mut target, 0), Ok(b"/settings/default".as_slice()));
+    assert_eq!(files.follow_link(path, true, 0x20000, &mut target, 0), Err(40));
     let dir = files.open(cwd, b"/settings", 0x10000) as u64;
     let mut data = [0; 256];
     let n = files.entries(dir, &mut data).unwrap();

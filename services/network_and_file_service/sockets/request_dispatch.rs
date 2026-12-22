@@ -210,7 +210,7 @@ impl SocketService<'_> {
         let Some(path) = path else { return -22 };
         let mut image = [0; 256];
         let mut mounted = [0; 256];
-        let path = match self.files.resolve_path(path, nr == CONNECT, &mut image, &mut mounted) {
+        let (path, _) = match self.files.resolve_path(path, nr == CONNECT, &mut image, &mut mounted) {
             Ok(path) => path,
             Err(errno) => return -errno,
         };
