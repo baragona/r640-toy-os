@@ -7,7 +7,7 @@
 // A small writable directory can use a smaller metadata budget without
 // changing the byte quota or reserving database-sized tables on the stack.
 use crate::shared_memory_mappings::guest_memory_layout::{LAUNCH, tmpfs_directory_count};
-pub(crate) const MOUNTED_FILES: usize = crate::shared_memory_mappings::guest_memory_layout::tmpfs_file_count(LAUNCH.container_tmpfs_files);
+pub(crate) const MOUNTED_FILES: usize = crate::shared_memory_mappings::guest_memory_layout::tmpfs_file_count(LAUNCH.container_tmpfs_files, LAUNCH.container_tmpfs_mib);
 use toy_abi::guest_layout::RUNTIME_TMPFS_PAGES;
 const IMAGE_TEMP_FILES: usize = if RUNTIME_TMPFS_PAGES != 0 {
     toy_abi::guest_layout::RUNTIME_TMPFS_FILES

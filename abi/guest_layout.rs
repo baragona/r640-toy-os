@@ -134,35 +134,41 @@ pub const LARGE_SERVICE_STACK: bool = FORK_VM_COUNT != 0
     || mounted(LAUNCH.peer_tmpfs_mib)
     || mounted(LAUNCH.loopback_tmpfs_mib);
 const DEFAULT_TMPFS_FILE_COUNT: usize = 192;
-// Mounted descriptions use u16 indices. Reserve per-process low handles
-// first, then share the remaining index space between files and directories.
 pub const MOUNT_OPEN_FILES: usize = 8;
-const MOUNT_ENTRIES: usize = u16::MAX as usize - PROCESS_TABLES * MOUNT_OPEN_FILES;
+// The stack reserves a MiB per tier, including construction copies. Only
+// simultaneous open descriptions use u16 indices. Inodes use usize.
+const SERVICE_WINDOW_BYTES: usize = 2usize << 30;
+const MOUNT_ENTRIES: usize = (SERVICE_WINDOW_BYTES >> 20) * DEFAULT_TMPFS_FILE_COUNT;
 
-pub const fn tmpfs_file_count(value: Option<&str>) -> usize {
-    let count = budget(value, DEFAULT_TMPFS_FILE_COUNT, MOUNT_ENTRIES);
+pub const fn tmpfs_file_count(value: Option<&str>, mib: Option<&str>) -> usize {
+    let pages = mount_pages(mib);
+    // Large stacks provide two file records per metadata unit. Allow one
+    // nonempty file per payload page, subject to the shared service layout.
+    let desired = maximum(&[DEFAULT_TMPFS_FILE_COUNT, pages / 2]);
+    let default = if desired > AUTO_METADATA_UNITS { AUTO_METADATA_UNITS } else { desired };
+    let count = budget(value, default, MOUNT_ENTRIES);
     assert!(count >= 32);
     count
 }
 
 pub const fn tmpfs_directory_count(files: usize, dirs: launch_config::ResourceBudget) -> usize {
-    let count = dirs.resolve(files / 2, MOUNT_ENTRIES - files);
-    assert!(count >= 16 && count <= MOUNT_ENTRIES - files);
+    let count = dirs.resolve(files / 2, MOUNT_ENTRIES);
+    assert!(count >= 16);
     count
 }
 
 // The stack estimate already includes one directory per two base files.
 // Charge excess directories at the full file rate, including startup copies.
-const fn metadata_units(files: Option<&str>, dirs: launch_config::ResourceBudget) -> usize {
-    let files = tmpfs_file_count(files);
+const fn metadata_units(files: Option<&str>, mib: Option<&str>, dirs: launch_config::ResourceBudget) -> usize {
+    let files = tmpfs_file_count(files, mib);
     files + tmpfs_directory_count(files, dirs).saturating_sub(files / 2)
 }
 
 const MAX_METADATA_UNITS: usize = maximum(&[
     RUNTIME_TMPFS_FILES,
-    metadata_units(LAUNCH.workload_tmpfs_files, LAUNCH.workload_tmpfs_dirs),
-    metadata_units(LAUNCH.peer_tmpfs_files, LAUNCH.peer_tmpfs_dirs),
-    metadata_units(LAUNCH.loopback_tmpfs_files, LAUNCH.loopback_tmpfs_dirs),
+    metadata_units(LAUNCH.workload_tmpfs_files, LAUNCH.workload_tmpfs_mib, LAUNCH.workload_tmpfs_dirs),
+    metadata_units(LAUNCH.peer_tmpfs_files, LAUNCH.peer_tmpfs_mib, LAUNCH.peer_tmpfs_dirs),
+    metadata_units(LAUNCH.loopback_tmpfs_files, LAUNCH.loopback_tmpfs_mib, LAUNCH.loopback_tmpfs_dirs),
 ]);
 
 // All services and the monitor must agree on the offset of the first data
@@ -176,20 +182,38 @@ const fn metadata_stack_bytes(files: usize) -> usize {
 // of the fixed low image when the service has a guarded stack grant.
 pub const STACK_SOCKET_BUFFERS: bool = LARGE_SERVICE_STACK
     && (SOCKET_PAYLOAD > 1024 || socket_buffer_bytes(SOCKET_ENDPOINTS, PIPE_BUFFERS, SOCKET_PAYLOAD) >= 48 * 1024);
-pub const SERVICE_STACK_BYTES: usize = if !LARGE_SERVICE_STACK { 0 }
-    else {
-        let wide = LAUNCH.workload_tmpfs_path_bytes.resolve(112, 256) > 112 || STACK_SOCKET_BUFFERS;
-        let base = maximum(&[metadata_stack_bytes(MAX_METADATA_UNITS), if wide { 2 << 20 } else { 1 << 20 }]);
-        // Construction can hold both the service and its return value.
-        // Include per-process open descriptions and descriptor tables as
-        // well as event objects, whose budget is shared across processes.
-        // The stack guard policy leaves half the stack for nested calls.
-        // Account for both live copies of the per-object descriptor batches.
-        let tables = QUEUED_RIGHTS_BYTES + PROCESS_TABLES * EVENT_DESCRIPTORS * 128;
-        // Each connection can carry two outbound TCP states and listener state.
-        let stream_bytes = (1 + EXTRA_STREAM_CONNECTIONS) * 8192;
-        service_stack_bytes(base, SOCKET_STACK_RESERVE + 2 * (EVENT_STORAGE_BYTES + tables + stream_bytes))
-    };
+const fn stack_with_metadata(units: usize) -> usize {
+    let wide = LAUNCH.workload_tmpfs_path_bytes.resolve(112, 256) > 112 || STACK_SOCKET_BUFFERS;
+    let base = maximum(&[metadata_stack_bytes(units), if wide { 2 << 20 } else { 1 << 20 }]);
+    // Construction can hold both the service and its return value.
+    // Include per-process open descriptions and descriptor tables as
+    // well as event objects, whose budget is shared across processes.
+    // The stack guard policy leaves half the stack for nested calls.
+    // Account for both live copies of the per-object descriptor batches.
+    let tables = QUEUED_RIGHTS_BYTES + PROCESS_TABLES * EVENT_DESCRIPTORS * 128;
+    // Each connection can carry two outbound TCP states and listener state.
+    let stream_bytes = (1 + EXTRA_STREAM_CONNECTIONS) * 8192;
+    service_stack_bytes(base, SOCKET_STACK_RESERVE + 2 * (EVENT_STORAGE_BYTES + tables + stream_bytes))
+}
+
+// The monitor and all service images need the same stack footprint.
+const AUTO_METADATA_UNITS: usize = {
+    let pages = maximum(&[
+        mount_pages(LAUNCH.workload_tmpfs_mib),
+        mount_pages(LAUNCH.peer_tmpfs_mib),
+        mount_pages(LAUNCH.loopback_tmpfs_mib),
+    ]);
+    let fixed = SERVICE_STORAGE_BASE + SERVICE_DIRECTORY_BYTES
+        + RUNTIME_TMPFS_BYTES.next_multiple_of(4096) + pages * (4096 + 2 * size_of::<usize>());
+    let mut units = DEFAULT_TMPFS_FILE_COUNT;
+    while fixed + stack_with_metadata(units * 2) <= SERVICE_WINDOW_BYTES {
+        units *= 2;
+    }
+    units
+};
+pub const SERVICE_STACK_BYTES: usize = if LARGE_SERVICE_STACK {
+    stack_with_metadata(MAX_METADATA_UNITS)
+} else { 0 };
 
 // The two service page directories cover 2 GiB. Storage follows the
 // guarded stack at 4 MiB and uses two index words per 4 KiB data block.
@@ -209,23 +233,27 @@ pub const SERVICE_PRIVATE_BYTES: usize = SERVICE_DIRECTORY_BYTES + RUNTIME_TMPFS
 pub const SERVICE_STORAGE_BASE: usize = 4 << 20;
 pub const TMPFS_BYTES_PER_MIB: usize = 256 * (4096 + 2 * size_of::<usize>());
 pub const MAX_TMPFS_MIB: usize =
-    ((2usize << 30) - SERVICE_STORAGE_BASE - SERVICE_PRIVATE_BYTES) / TMPFS_BYTES_PER_MIB;
+    (SERVICE_WINDOW_BYTES - SERVICE_STORAGE_BASE - SERVICE_PRIVATE_BYTES) / TMPFS_BYTES_PER_MIB;
 
 #[test]
 fn metadata_accounts_for_large_directory_grants() {
     use launch_config::ResourceBudget;
     let dirs = ResourceBudget::parse(Some("4096"));
     assert_eq!(tmpfs_directory_count(8192, dirs), 4096);
-    assert_eq!(metadata_units(Some("8192"), dirs), 8192);
-    assert_eq!(metadata_units(Some("192"), dirs), 4192);
+    assert_eq!(metadata_units(Some("8192"), None, dirs), 8192);
+    assert_eq!(metadata_units(Some("192"), None, dirs), 4192);
     let end = SERVICE_STORAGE_BASE + SERVICE_PRIVATE_BYTES + MAX_TMPFS_MIB * TMPFS_BYTES_PER_MIB;
     assert!(end <= 2usize << 30 && end + TMPFS_BYTES_PER_MIB > 2usize << 30);
 }
 
 #[test]
-#[should_panic(expected = "requested resource exceeds capacity")]
-fn file_and_directory_reservations_share_the_description_index_space() {
-    tmpfs_directory_count(MOUNT_ENTRIES - 16, launch_config::ResourceBudget::parse(Some("17")));
+fn mounted_inodes_are_independent_of_open_description_indices() {
+    let files = tmpfs_file_count(Some("131072"), None);
+    let dirs = launch_config::ResourceBudget::parse(Some("65536"));
+    assert_eq!(tmpfs_directory_count(files, dirs), 65536);
+    assert_eq!(metadata_units(Some("131072"), None, dirs), files);
+    assert_eq!(tmpfs_file_count(None, Some("16")), 2048.min(AUTO_METADATA_UNITS));
+    assert_eq!(tmpfs_file_count(Some("32"), Some("16")), 32);
 }
 
 // Preserve the original stack headroom for descriptor tables and nested calls.

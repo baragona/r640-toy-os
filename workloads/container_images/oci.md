@@ -134,17 +134,25 @@ pending connections and descriptor transfers. `LOCAL_STREAM_BUFFERS` and
 
 For a writable directory in the primary container, set
 `WORKLOAD_TMPFS_PATH=/data`. Its metadata shares the service stack.
-`WORKLOAD_TMPFS_SLOTS` sets the base file count (minimum 32, default 192).
-Large-stack builds double that count. `WORKLOAD_TMPFS_DIRS` sets the directory
-count including the mount point (minimum 16, default half the base count).
-Use the same suffixes with `PEER_` and `LOOPBACK_` to size other mounts independently.
-Each service indexes open descriptions with 16 bits. The base file count,
-directory count and eight reserved handles per process table must fit together
-in 65,535 entries. Extra directories beyond the default count each cost one
-additional base file in the stack estimate.
+By default the mount requests one file entry per 4 KiB of data quota,
+with a minimum of 192 base entries. Large stacks hold two file entries per
+base entry. The automatic request fits the largest metadata tier that leaves
+space for the largest data quota in the shared service layout. For example,
+a 1 GiB mount with a 512 MiB metadata tier can store 196,608 file entries.
+Empty files consume entries without using payload blocks.
+Check both free entries and free blocks with `statfs` when diagnosing ENOSPC.
+
+`WORKLOAD_TMPFS_SLOTS` overrides the base count (minimum 32).
+`WORKLOAD_TMPFS_DIRS` sets the directory count including the mount point
+(minimum 16, default half the base count). Extra directories each cost one
+additional base entry in the stack estimate. Use the same suffixes with
+`PEER_` and `LOOPBACK_` for other mounts. The service uses 16-bit IDs for
+simultaneously open file descriptions. Stored files and directories use
+independent indices and can exceed 65,535 entries.
+
 `WORKLOAD_TMPFS_PATH_BYTES` reserves 112 to
-256 bytes per full directory path (default 112). File paths reserve the larger
-of that setting and 192 bytes. Longer paths increase metadata storage even for
+256 bytes per full directory path (default 112). File paths reserve 256
+bytes. Longer directory paths increase metadata storage even for
 unused slots. The largest mount determines the stack reservation for each
 service VM. Up to 192, 384, 768 and 1,024 base files require 1, 2, 4 and 8 MiB
 respectively. Wide socket buffers or paths longer than 112 bytes require at

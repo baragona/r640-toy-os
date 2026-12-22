@@ -262,20 +262,20 @@ mod tests {
     use super::*;
     #[test]
     fn mounted_file_budget_preserves_defaults_and_accepts_explicit_limits() {
-        assert_eq!(tmpfs_file_count(None), 192);
-        assert_eq!(tmpfs_file_count(Some("")), 192);
-        assert_eq!(tmpfs_file_count(Some("32")), 32);
-        assert_eq!(tmpfs_file_count(Some("384")), 384);
-        assert_eq!(tmpfs_file_count(Some("385")), 385);
-        assert_eq!(tmpfs_file_count(Some("1024")), 1024);
-        assert_eq!(tmpfs_file_count(Some("2048")), 2048);
-        assert_eq!(tmpfs_file_count(Some("8192")), 8192);
+        assert_eq!(tmpfs_file_count(None, None), 192);
+        assert_eq!(tmpfs_file_count(Some(""), None), 192);
+        assert_eq!(tmpfs_file_count(Some("32"), None), 32);
+        assert_eq!(tmpfs_file_count(Some("384"), None), 384);
+        assert_eq!(tmpfs_file_count(Some("385"), None), 385);
+        assert_eq!(tmpfs_file_count(Some("1024"), None), 1024);
+        assert_eq!(tmpfs_file_count(Some("2048"), None), 2048);
+        assert_eq!(tmpfs_file_count(Some("8192"), None), 8192);
     }
 
     #[test]
     #[should_panic(expected = "requested resource exceeds capacity")]
     fn mounted_file_budget_rejects_oversized_tables() {
-        tmpfs_file_count(Some("65536"));
+        tmpfs_file_count(Some("1048576"), None);
     }
 
     #[test]
