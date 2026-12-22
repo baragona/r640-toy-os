@@ -21,7 +21,7 @@
   },
   "app/toy_ipc": {
     "clippy::arithmetic_side_effects": 13,
-    "clippy::as_conversions": 38,
+    "clippy::as_conversions": 37,
     "clippy::cast_lossless": 7,
     "clippy::cast_possible_truncation": 16,
     "clippy::cast_possible_wrap": 1,
@@ -59,7 +59,7 @@
   },
   "driver/toy_ipc": {
     "clippy::arithmetic_side_effects": 13,
-    "clippy::as_conversions": 38,
+    "clippy::as_conversions": 37,
     "clippy::cast_lossless": 7,
     "clippy::cast_possible_truncation": 16,
     "clippy::cast_possible_wrap": 1,
@@ -141,7 +141,7 @@
   },
   "manager/toy_ipc": {
     "clippy::arithmetic_side_effects": 13,
-    "clippy::as_conversions": 38,
+    "clippy::as_conversions": 37,
     "clippy::cast_lossless": 7,
     "clippy::cast_possible_truncation": 16,
     "clippy::cast_possible_wrap": 1,
@@ -164,7 +164,7 @@
     "clippy::collapsible_if": 4,
     "clippy::fn_to_numeric_cast_any": 4,
     "clippy::if_same_then_else": 1,
-    "clippy::indexing_slicing": 694,
+    "clippy::indexing_slicing": 692,
     "clippy::large_enum_variant": 1,
     "clippy::large_stack_arrays": 8,
     "clippy::let_underscore_must_use": 4,
@@ -202,7 +202,7 @@
   },
   "monitor/toy_ipc": {
     "clippy::arithmetic_side_effects": 14,
-    "clippy::as_conversions": 38,
+    "clippy::as_conversions": 37,
     "clippy::cast_lossless": 7,
     "clippy::cast_possible_truncation": 16,
     "clippy::cast_possible_wrap": 1,
@@ -255,7 +255,7 @@
   },
   "responder/toy_ipc": {
     "clippy::arithmetic_side_effects": 13,
-    "clippy::as_conversions": 38,
+    "clippy::as_conversions": 37,
     "clippy::cast_lossless": 7,
     "clippy::cast_possible_truncation": 16,
     "clippy::cast_possible_wrap": 1,
@@ -275,7 +275,7 @@
     "clippy::cast_possible_wrap": 59,
     "clippy::cast_sign_loss": 25,
     "clippy::cognitive_complexity": 1,
-    "clippy::indexing_slicing": 691,
+    "clippy::indexing_slicing": 690,
     "clippy::manual_is_multiple_of": 1,
     "clippy::mut_range_bound": 1,
     "clippy::needless_range_loop": 1,
@@ -312,7 +312,7 @@
   },
   "service/toy_ipc": {
     "clippy::arithmetic_side_effects": 13,
-    "clippy::as_conversions": 38,
+    "clippy::as_conversions": 37,
     "clippy::cast_lossless": 7,
     "clippy::cast_possible_truncation": 16,
     "clippy::cast_possible_wrap": 1,

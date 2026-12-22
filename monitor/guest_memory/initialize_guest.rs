@@ -433,6 +433,16 @@ impl ExtendedPageTable {
         Some(())
     }
 
+    fn install_file_pins(&self, ram: &GuestRam) -> Option<()> {
+        for (index, pins) in ram.rpc_endpoints().file_pins.iter().enumerate() {
+            let address = guest_memory_layout::FILE_PIN_BASE.checked_add(index.checked_mul(PAGE)?)?;
+            let i = address.checked_sub(STACK_TOP)? / PAGE;
+            self.ram.get(1)?.0.get(i)?.set(HostFrame::file_pins(pins));
+            ram.word(SOCKET_TABLE.checked_add(i.checked_mul(8)?)?, GuestPage::Read.encode(GuestPhysAddr(address)));
+        }
+        Some(())
+    }
+
     fn install_shared_grants(&mut self, ram: &GuestRam, domain_kind: DomainKind) -> Option<()> {
         for region_index in 0..guest_memory_layout::REGION_PAGES {
             if let Some(leaf) = HostFrame::control(ram, domain_kind, region_index) {
@@ -452,6 +462,7 @@ impl ExtendedPageTable {
                     else { GuestPage::Absent };
                 ram.word(SOCKET_TABLE + i * 8, access.encode(GuestPhysAddr(STACK_TOP + i * PAGE)));
             }
+            self.install_file_pins(ram)?;
             for grant in 0..guest_memory_layout::REGION_PAGES {
                 for peer in [false, true] {
                     for index in 0..StreamEndpoints::PAGES {

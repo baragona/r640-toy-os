@@ -53,8 +53,9 @@ SECTIONS {
     } :NONE
     ASSERT(SOCKET_CALL == 0x200000 && SOCKET_RETURN == SOCKET_CALL + socket_endpoints * 4096 &&
            SIZEOF(.socket_ipc) == 2 * socket_endpoints * 4096 && . <= 0x400000, "socket window layout mismatch")
+    .file_pins (NOLOAD) : { KEEP(*(.file_pins)) } :NONE
     .stream_ipc (NOLOAD) : { KEEP(*(.stream_ipc)) } :NONE
-    ASSERT(ADDR(.stream_ipc) == SOCKET_RETURN + socket_endpoints * 4096 && . <= 0x400000, "stream page layout mismatch")
+    ASSERT(ADDR(.stream_ipc) == SOCKET_RETURN + socket_endpoints * 4096 + SIZEOF(.file_pins) && . <= 0x400000, "stream page layout mismatch")
     .container_storage 0x400000 (NOLOAD) : {
         service_directory = .;
         . += private_bytes;

@@ -46,6 +46,7 @@ pub(crate) struct RpcEndpointTable {
     ethernet: Option<(&'static EthernetPair, EthernetEnd)>,
     loopback: Option<&'static EthernetPair>,
     upstream_link: Option<&'static EthernetPair>,
+    pub(crate) file_pins: [guest_memory_layout::FilePinPage; guest_memory_layout::FILE_PIN_PAGES],
     pub(super) pages: [RpcPage; RPC_ENDPOINT_COUNT],
     timed_endpoints: timed_endpoints::TimedEndpoints<{ timed_endpoints::words(guest_memory_layout::SOCKET_ENDPOINTS) }>,
 }
@@ -125,6 +126,7 @@ impl RpcEndpointTable {
             service_wait: guest_memory_layout::PollWait::new(),
             driver_wait: guest_memory_layout::PollWait::new(),
             ethernet: None, loopback: None, upstream_link: None,
+            file_pins: [const { guest_memory_layout::FilePinPage::empty() }; guest_memory_layout::FILE_PIN_PAGES],
             pages: [const { RpcPage::empty() }; RPC_ENDPOINT_COUNT],
             timed_endpoints: timed_endpoints::TimedEndpoints::new(),
         }
@@ -185,6 +187,7 @@ impl RpcEndpointTable {
         for command in &self.fork_vm_commands {
             command.wait(|line| *line = CommandLine::new());
         }
+        for page in &self.file_pins { page.reset_retired(); }
         for page in &self.pages { page.reset_retired(); }
     }
 

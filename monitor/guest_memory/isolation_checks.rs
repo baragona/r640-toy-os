@@ -91,6 +91,13 @@ impl ExtendedPageTable {
             }
         }
         if domain_kind == DomainKind::Service {
+            for (index, pins) in ram.rpc_endpoints().file_pins.iter().enumerate() {
+                let i = super::super::guest_memory_layout::FILE_PIN_BASE / PAGE + index;
+                let entry = endpoint_index.get_mut(i).expect("file pins within service window");
+                assert!(entry.is_none());
+                let address = u64::try_from(core::ptr::from_ref(pins).addr()).expect("host address");
+                *entry = Some(address | WB | READ);
+            }
             for region_index in 0..super::super::guest_memory_layout::REGION_PAGES {
                 if let Some((pair, end)) = ram.rpc_endpoints().grant(region_index) {
                     let start = super::super::guest_memory_layout::STREAM_BASE / PAGE + region_index * 2 * StreamEndpoints::PAGES;

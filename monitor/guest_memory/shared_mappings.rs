@@ -71,9 +71,8 @@ fn backing(ram: &GuestRam, index: usize) -> Option<(&'static [AtomicU8], usize)>
 fn references(ram: &GuestRam, index: usize) -> &AtomicU32 {
     if index < FRAMES { return &REFERENCES[index]; }
     let page = index - FRAMES;
-    let endpoint_index = page % guest_memory_layout::SOCKET_ENDPOINTS;
-    &ram.rpc_endpoints().pages[super::RpcDirection::SocketCall.index() + endpoint_index]
-        .mapped_files()[page / guest_memory_layout::SOCKET_ENDPOINTS]
+    guest_memory_layout::FilePinPage::counter(&ram.rpc_endpoints().file_pins, page)
+        .expect("file frame within mapping pool")
 }
 
 pub(super) struct SharedPageMappings {

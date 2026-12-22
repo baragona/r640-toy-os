@@ -2087,7 +2087,7 @@ fn tmpfs_mapping_uses_only_the_serving_banks_payload_and_pins_until_last_unmap()
     let addr = usize::try_from(rw(0)).unwrap();
     let alias = usize::try_from(rw(0)).unwrap();
     assert_ne!(addr, alias);
-    let refs = endpoint.socket_control().mapped_files().first().unwrap();
+    let refs = guest_memory_layout::FilePinPage::counter(&CLIENT.rpc_endpoints().file_pins, 0).unwrap();
     assert_eq!(refs.load(Acquire), 2);
     assert_eq!(ept.permissions(addr), 3);
     if guest_memory_layout::SERVICE_PRIVATE_BYTES != 0 {

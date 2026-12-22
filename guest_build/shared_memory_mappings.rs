@@ -28,6 +28,11 @@ use guest_memory_layout::{RpcDirection, RpcEndpoint, RpcPage, MAX_FRAME};
 pub static REGIONS: [toy_ipc::shared_region::RegionControl; guest_memory_layout::REGION_PAGES] =
     [const { toy_ipc::shared_region::RegionControl::pair() }; guest_memory_layout::REGION_PAGES];
 
+#[cfg_attr(not(test), link_section = ".file_pins")]
+#[used]
+pub static FILE_PINS: [guest_memory_layout::FilePinPage; guest_memory_layout::FILE_PIN_PAGES] =
+    [const { guest_memory_layout::FilePinPage::empty() }; guest_memory_layout::FILE_PIN_PAGES];
+
 // The monitor maps the first array writable and the second read-only.
 // Absent grants leave the corresponding addresses unmapped.
 #[cfg_attr(not(test), link_section = ".stream_ipc")]

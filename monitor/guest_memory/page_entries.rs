@@ -65,6 +65,12 @@ impl HostFrame {
         let page = super::GUEST_KERNEL.0.chunks_exact(PAGE).nth(index)?;
         (index >= 2).then(|| Self(HostPhysAddr(page.as_ptr() as u64)).leaf(EptPermissions::Read))
     }
+    pub(crate) fn file_pins(page: &crate::guest_memory_layout::FilePinPage) -> EptLeaf {
+        Self::shared_page(page, EptPermissions::Read)
+    }
+    fn shared_page<T>(page: &T, perms: EptPermissions) -> EptLeaf {
+        Self(HostPhysAddr(core::ptr::from_ref(page) as u64)).leaf(perms)
+    }
     pub(crate) fn rpc_page(ram: &GuestRam, role: DomainKind, direction: RpcDirection, page_index: usize) -> Option<EptLeaf> {
         if role.uses_guest_kernel() || page_index >= direction.pages() {
             return None;
@@ -77,7 +83,7 @@ impl HostFrame {
             return None;
         };
         let page = ram.rpc_endpoints().guest_page(role, direction, page_index)?;
-        Some(Self(HostPhysAddr(core::ptr::from_ref(page) as u64)).leaf(perms))
+        Some(Self::shared_page(page, perms))
     }
     pub(crate) fn stream(ram: &GuestRam, role: DomainKind, grant: usize, index: usize, peer: bool) -> Option<EptLeaf> {
         if role != DomainKind::Service { return None; }

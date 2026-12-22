@@ -194,5 +194,7 @@ different files. Leave room in the tmpfs for ordinary files as well.
 
 The monitor uses native-width indexes for anonymous frames and file
 aliases. `SHARED_ANON_FRAMES` defaults to one full window per page pool.
-File alias reference counts use four bytes per file page and must fit
-in the service's control pages.
+File alias reference counts use four bytes per file page. The monitor
+maps their pages read-only in the service between the socket and stream
+pages. Larger file pools consume space in that window independently of
+the socket payload size.

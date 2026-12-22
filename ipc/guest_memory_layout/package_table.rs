@@ -309,24 +309,19 @@ fn direct_replacement_preserves_an_unrelated_sparse_alias() {
 }
 
 #[test]
-fn socket_frames_preserve_call_pins_and_reply_descriptors() {
+fn socket_frames_preserve_reply_descriptors() {
     let call = RpcPage::empty();
     let replies = PackageDescriptorPool::test_pages();
     let rpc = RpcEndpoint { outbound: RpcDirection::SocketCall, own: &call, peer: &replies[0] };
     let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: rpc.peer, peer: rpc.own };
     let table = PackageDescriptorPool::replies(&replies).table(0).unwrap();
     let fd = table.open(17, true).unwrap();
-    for pin in rpc.socket_control().mapped_files() {
-        pin.store(7, Release);
-    }
     assert!(rpc.send(&[1; 32 + SOCKET_PAYLOAD]));
     assert!(service.send(&[2; 8 + SOCKET_PAYLOAD]));
     let mut bytes = [0; RPC_FRAME_BYTES];
     assert_eq!(service.receive(&mut bytes), ReceiveResult::Message(32 + SOCKET_PAYLOAD));
     assert_eq!(rpc.receive(&mut bytes), ReceiveResult::Message(8 + SOCKET_PAYLOAD));
-    assert!(service.socket_control().mapped_files().iter().all(|pin| pin.load(Acquire) == 7));
     call.reset_retired();
-    assert!(service.socket_control().mapped_files().iter().all(|pin| pin.load(Acquire) == 0));
     assert_eq!(table.lookup(fd), Some((17, 0)));
     assert_eq!(table.cloexec(fd), Some(true));
     replies[0].reset_retired();

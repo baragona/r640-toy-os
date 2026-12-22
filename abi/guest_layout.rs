@@ -464,7 +464,60 @@ pub const IDLE_UNTIL_TICK_LEAF: u32 = 0x4000_6403;
 pub const WAIT_FOR_REQUEST_LEAF: u32 = 0x4000_6404;
 pub const REGION_PAGES: usize = PRIVATE_ETHERNET as usize
     + (UPSTREAM_SERVICE && !PAIR_COPY) as usize + LOOPBACK_SERVICE as usize;
-pub const STREAM_BASE: usize = SOCKET_BASE + 2 * SOCKET_ENDPOINTS * 4096;
+// Each service observes one monitor-owned
+// reference count per frame, independent of the RPC payload size.
+const fn default_file_pages(mounts: [usize; 3], window: usize, capacity: usize) -> usize {
+    // A private snapshot needs space for both the original and its copy.
+    // Every service uses the same RPC layout, including those without a mount.
+    let mut pages = 0;
+    let mut remaining = mounts.as_slice();
+    while let [size, rest @ ..] = remaining {
+        let half = *size / 2;
+        if half != 0 && (pages == 0 || half < pages) {
+            pages = half;
+        }
+        remaining = rest;
+    }
+    if pages > window { pages = window; }
+    if pages > capacity { pages = capacity; }
+    pages
+}
+
+const fn mount_pages(mib: Option<&str>) -> usize {
+    // The final stack size depends on this layout. Check the tighter mount bound separately.
+    budget(mib, 0, (2usize << 30) / TMPFS_BYTES_PER_MIB).checked_mul(1024 * 1024 / 4096).expect("tmpfs page count overflow")
+}
+
+// One x86-64 leaf table covers the gap below the executable.
+pub const DEFAULT_SHARED_MEMORY_PAGES: usize = 4096 / size_of::<u64>();
+// Reserve the minimum stream layout before assigning pages to counters.
+const FILE_REF_CAPACITY: usize = (STREAM_LIMIT.saturating_sub(FILE_PIN_BASE) / 4096)
+    .saturating_sub(REGION_PAGES * 2 * (FIXED_ENDPOINT_PAGES + 2)) * PINS_PER_PAGE;
+pub const FILE_PAGES: usize = LAUNCH.shared_file_pages.resolve(
+    default_file_pages(
+        [
+            mount_pages(LAUNCH.workload_tmpfs_mib),
+            mount_pages(LAUNCH.peer_tmpfs_mib),
+            mount_pages(LAUNCH.loopback_tmpfs_mib),
+        ],
+        LAUNCH.shared_memory_pages.resolve(DEFAULT_SHARED_MEMORY_PAGES, usize::MAX),
+        FILE_REF_CAPACITY,
+    ),
+    FILE_REF_CAPACITY,
+);
+
+#[test]
+fn file_mapping_budget_leaves_room_for_the_source_and_fits_the_control_pages() {
+    assert_eq!(default_file_pages([0; 3], 512, 1000), 0);
+    assert_eq!(default_file_pages([0, 256, 4096], 512, 1000), 128);
+    assert_eq!(default_file_pages([4096, 0, 0], 512, 1000), 512);
+    assert_eq!(default_file_pages([0, 0, 4096], 512, 300), 300);
+}
+
+pub const PINS_PER_PAGE: usize = 4096 / size_of::<u32>();
+pub const FILE_PIN_BASE: usize = SOCKET_BASE + 2 * SOCKET_ENDPOINTS * 4096;
+pub const FILE_PIN_PAGES: usize = FILE_PAGES.div_ceil(PINS_PER_PAGE);
+pub const STREAM_BASE: usize = FILE_PIN_BASE + FILE_PIN_PAGES * 4096;
 // Each grant has two endpoints. Each endpoint needs a control page
 // and one data page per connection, including the initial connection.
 // Keep the guard immediately below the service storage at 4 MiB unmapped.

@@ -8,11 +8,9 @@ pub(crate) mod tmpfs;
 pub(crate) use tmpfs::TEMP_BLOCKS;
 
 pub(crate) fn is_file_page_mapped(page: usize) -> bool {
-    use crate::shared_memory_mappings::{SharedMappings, guest_memory_layout::SOCKET_ENDPOINTS};
-    SharedMappings::socket_endpoint(page % SOCKET_ENDPOINTS)
-        .socket_control()
-        .mapped_files()[page / SOCKET_ENDPOINTS]
-        .load(core::sync::atomic::Ordering::Acquire) != 0
+    use crate::shared_memory_mappings::{FILE_PINS, guest_memory_layout::FilePinPage};
+    FilePinPage::counter(&FILE_PINS, page)
+        .is_some_and(|pin| pin.load(core::sync::atomic::Ordering::Acquire) != 0)
 }
 
 #[allow(dead_code)]

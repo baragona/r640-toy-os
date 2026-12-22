@@ -74,68 +74,42 @@ mod process_state {
 }
 use process_state::PublishedValue;
 
-// File mappings use the first pages of a mounted tmpfs. Only the monitor
-// updates reference counts. Spread them over the existing control pages.
-// A service can back different windows in multiple processes. Its aggregate
-// file pool is bounded by the frame index and control-page space, independently
-// of how many pages one process can map at once.
-const fn default_file_pages(mounts: [usize; 3], window: usize, capacity: usize) -> usize {
-    // A private snapshot needs space for both the original and its copy.
-    // Every service uses the same RPC layout, including those without a mount.
-    let mut pages = 0;
-    let mut remaining = mounts.as_slice();
-    while let [size, rest @ ..] = remaining {
-        let half = *size / 2;
-        if half != 0 && (pages == 0 || half < pages) {
-            pages = half;
-        }
-        remaining = rest;
+/// The monitor counts mappings across processes. The service reads these
+/// counters before recycling storage for a file with no open descriptors.
+#[repr(C, align(4096))]
+#[derive(Debug)]
+pub struct FilePinPage([AtomicU32; PINS_PER_PAGE]);
+
+impl FilePinPage {
+    pub const fn empty() -> Self { Self([const { AtomicU32::new(0) }; PINS_PER_PAGE]) }
+
+    pub fn counter(pages: &[Self], frame: usize) -> Option<&AtomicU32> {
+        pages.get(frame / PINS_PER_PAGE)?.0.get(frame % PINS_PER_PAGE)
     }
-    if pages > window { pages = window; }
-    if pages > capacity { pages = capacity; }
-    pages
-}
 
-const fn mount_pages(mib: Option<&str>) -> usize {
-    budget(mib, 0, MAX_TMPFS_MIB).checked_mul(1024 * 1024 / 4096).expect("tmpfs page count overflow")
+    #[cfg(not(target_os = "none"))]
+    pub fn reset_retired(&self) {
+        for pin in &self.0 { pin.store(0, Relaxed); }
+    }
 }
-
-// One x86-64 leaf table covers the gap below the executable.
-pub const DEFAULT_SHARED_MEMORY_PAGES: usize = 4096 / size_of::<u64>();
-const FILE_REF_CAPACITY: usize = {
-    let counters = DIRECTION_WORDS * SOCKET_ENDPOINTS;
-    let limit = u16::MAX as usize;
-    if counters < limit { counters } else { limit }
-};
-pub const FILE_PAGES: usize = LAUNCH.shared_file_pages.resolve(
-    default_file_pages(
-        [
-            mount_pages(LAUNCH.workload_tmpfs_mib),
-            mount_pages(LAUNCH.peer_tmpfs_mib),
-            mount_pages(LAUNCH.loopback_tmpfs_mib),
-        ],
-        LAUNCH.shared_memory_pages.resolve(DEFAULT_SHARED_MEMORY_PAGES, usize::MAX),
-        FILE_REF_CAPACITY,
-    ),
-    FILE_REF_CAPACITY,
-);
 
 #[test]
-fn file_mapping_budget_leaves_room_for_the_source_and_fits_the_control_pages() {
-    assert_eq!(default_file_pages([0; 3], 512, 1000), 0);
-    assert_eq!(default_file_pages([0, 256, 4096], 512, 1000), 128);
-    assert_eq!(default_file_pages([4096, 0, 0], 512, 1000), 512);
-    assert_eq!(default_file_pages([0, 0, 4096], 512, 300), 300);
+fn file_pins_span_pages_and_reset_independently() {
+    let pages = [const { FilePinPage::empty() }; 2];
+    let pin = |frame| FilePinPage::counter(&pages, frame).unwrap();
+    pin(PINS_PER_PAGE - 1).store(3, Release);
+    pin(PINS_PER_PAGE).store(7, Release);
+    pages[1].reset_retired();
+    assert_eq!(pin(PINS_PER_PAGE - 1).load(Acquire), 3);
+    assert_eq!(pin(PINS_PER_PAGE).load(Acquire), 0);
+    assert!(FilePinPage::counter(&pages, 2 * PINS_PER_PAGE).is_none());
 }
+
 // Internal MAP_TMPFS mode, distinct from shared permission bits.
 pub const PRIVATE_SNAPSHOT: u64 = 1 << 32;
 const PATH_BYTES: usize = 256;
-const FILE_REFS: usize = FILE_PAGES.div_ceil(SOCKET_ENDPOINTS);
 // Keep every byte addressable, including the unused tail. Guest writers
 // can fill padding too. Group fields by alignment and reject any hidden gap.
-// SocketCall and SocketReturn are distinct pages. Only calls carry mapping
-// pins, and only replies hold image descriptors. Give each direction the
-// entire word budget so increasing one table cannot crowd out the other.
 const DIRECTION_BYTES: usize = 4096
     - 8 * (3 + DESCRIPTIONS_PER_PAGE)
     - 4 * 9
@@ -143,7 +117,6 @@ const DIRECTION_BYTES: usize = 4096
 const DIRECTION_WORDS: usize = DIRECTION_BYTES / size_of::<AtomicU32>();
 const RPC_RESERVED_BYTES: usize = DIRECTION_BYTES % size_of::<AtomicU32>();
 const _: () = assert!(DESCRIPTIONS_PER_PAGE + PACKAGE_HANDLES * TABLES_PER_PAGE <= DIRECTION_WORDS);
-const _: () = assert!(DIRECTION_WORDS.checked_sub(FILE_REFS).is_some());
 #[repr(C, align(4096))]
 pub struct RpcPage {
     published: AtomicU32,
@@ -172,11 +145,6 @@ pub struct RpcPage {
 const _: () = assert!(core::mem::size_of::<RpcPage>() == 4096);
 const _: () = assert!(core::mem::offset_of!(RpcPage, reserved) + RPC_RESERVED_BYTES == 4096);
 impl RpcPage {
-    /// Mapping reference counts on the monitor-owned socket call page.
-    pub fn mapped_files(&self) -> &[AtomicU32] {
-        self.direction_words.split_at(FILE_REFS).0
-    }
-
     // Host diagnostics consume the existing frame fields in a private VM.
     pub const FRAME_OFFSETS: [usize; 4] = [
         core::mem::offset_of!(Self, published), core::mem::offset_of!(Self, acknowledged),
