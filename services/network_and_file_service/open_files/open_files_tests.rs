@@ -1704,3 +1704,36 @@ fn reuse_mapping_space_without_closing_the_original_file() {
     assert_eq!(files.pread(first, len as u64 - 1, &mut byte), Ok(1));
     assert_eq!(byte, *b"x");
 }
+
+#[test]
+fn reclaim_entries_during_paginated_directory_reads() {
+    let mut files = OpenFiles::new();
+    let cwd = u64::from(AT_FDCWD);
+    let mut path = *b"/tmp/out/a";
+    files.writable_files = 3;
+    let initial = files.blocks.space();
+    assert_eq!(files.mkdir(b"/tmp/out", 0o700), 0);
+    for name in b"abc" {
+        *path.last_mut().unwrap() = *name;
+        let fd = u64::try_from(files.create_temp(cwd, &path, 0xc2, 0o600).unwrap()).unwrap();
+        assert_eq!(files.write(fd, b"x"), Ok(1));
+        assert_eq!(files.close(fd), 0);
+    }
+    assert_eq!(files.blocks.space().1, initial.1 - 3);
+    assert_eq!(files.create_memfd(b"full", 0), -28);
+
+    let dir = u64::try_from(files.open(cwd, b"/tmp/out", 0x10000)).unwrap();
+    // Return one dirent at a time so each unlink precedes the next read.
+    let mut record = [0; 24];
+    for _ in 0..files.writable_files + 2 {
+        assert_eq!(files.entries(dir, &mut record), Ok(record.len()));
+        if record[19] == b'.' { continue; }
+        *path.last_mut().unwrap() = record[19];
+        assert_eq!(files.unlink(&path), 0);
+    }
+    assert_eq!(files.entries(dir, &mut record), Ok(0));
+    assert_eq!(files.close(dir), 0);
+    assert_eq!(files.remove_directory(b"/tmp/out", &NoSocketPaths), 0);
+    assert_eq!(files.blocks.space(), initial);
+    assert_eq!(files.free_inodes().count(), files.writable_files);
+}
