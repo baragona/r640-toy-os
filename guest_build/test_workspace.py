@@ -234,6 +234,8 @@ class WorkspaceLayers(unittest.TestCase):
     def check_workload_references(self, relative, text):
         # "node" is also a filesystem term. Match the executable literal only.
         pattern = r'nginx|haproxy|openssl|dropbear|crosware|sqlite|python312|tls-server|"(?:/)?node"'
+        if not relative.name.endswith("_tests.rs"):
+            pattern += r'|"(?:/)?python"'
         pattern += r'|LAUNCH\s*\.\s*linux_(?:executable|mode)'
         hits = defaultdict(set)
         for match in re.finditer(pattern, text, re.I):

@@ -1277,10 +1277,9 @@ impl OpenFiles {
     }
 
     pub(crate) fn readlink(&self, path: &[u8]) -> i64 {
-        // A packaged executable is a regular file even when several names
-        // refer to the same bytes. CPython checks this while resolving argv[0].
+        // Once link lookup misses, only existing nodes return EINVAL.
         if self.temporary_index(path).is_some() || self.temporary_directory_index(path).is_some()
-            || path == b"/python" || FileNode::lookup(path).is_some()
+            || FileNode::lookup(path).is_some()
             || self.package_open(u64::from(AT_FDCWD), path, 0).is_some()
             || self.package_directory(path).is_some() {
             -22

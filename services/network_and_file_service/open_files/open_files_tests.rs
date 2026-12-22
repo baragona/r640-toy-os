@@ -27,6 +27,14 @@ fn ordinary_files_can_use_the_entire_descriptor_budget() {
 }
 
 #[test]
+fn readlink_distinguishes_missing_and_packaged_executables() {
+    for (entries, expected) in [(&[("/python", 1)][..], -22), (&[][..], -2)] {
+        let files = OpenFiles::with_test_entries(entries);
+        assert_eq!(files.readlink(b"/python"), expected);
+    }
+}
+
+#[test]
 fn packaged_stat_preserves_the_linux_record_layout() {
     let mut files = OpenFiles::new();
     let mut record = [0xff; 144];
