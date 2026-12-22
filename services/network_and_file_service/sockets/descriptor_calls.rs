@@ -285,7 +285,7 @@ impl SocketService<'_> {
             DUP2 if !stream_writer
                 && (b >= crate::event_loop_descriptors::SOCKET_END
                     || (guest_memory_layout::PACKAGE_FD
-                        ..crate::event_loop_descriptors::FD_LIMIT).contains(&b))
+                        ..crate::event_loop_descriptors::PROVISIONAL_END).contains(&b))
                 && packages.lookup(fd).is_some() =>
             {
                 if fd == b {
@@ -295,6 +295,7 @@ impl SocketService<'_> {
                     if result >= 0 {
                         self.events.close(b);
                         self.files.close(b);
+                        self.release_socket_number(process, b, listener_fd);
                     }
                     result
                 }

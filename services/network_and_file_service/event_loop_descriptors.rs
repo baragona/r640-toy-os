@@ -477,7 +477,9 @@ impl<'a> EventDescriptors<'a> {
         }
     }
     pub(crate) fn free_socket_number(&self, occupied: impl Fn(u64) -> bool) -> Option<u64> {
-        (FD_LIMIT..PROVISIONAL_END).find(|&fd| !occupied(fd) && self.index(fd).is_none())
+        let packages = self.packages.table(self.process);
+        (FD_LIMIT..PROVISIONAL_END).find(|&fd| !occupied(fd) && self.index(fd).is_none()
+            && packages.is_none_or(|table| table.lookup(fd).is_none()))
     }
     // A local port is scoped to this service VM. No network grant or path
     // entry is involved. Reserve the published port even if it is ephemeral.

@@ -1846,6 +1846,27 @@ fn image_alias_replaces_event(service: &mut sockets::SocketService<'_>) {
     assert_eq!(request(service, 0, [CLOSE, target, 0, 0], &[]).0, 0);
 }
 
+fn image_alias_reserves_a_provisional_socket_number(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::{BIND, CLOSE, DUP2, SOCKET};
+    if !descriptor_layout::PRIVATE_INET || LAUNCH.auxiliary.has_stream_writer() { return; }
+    let packages = shared_memory_mappings::SharedMappings::packages().table(0).unwrap();
+    let source = packages.open(0, false).unwrap();
+    let target = descriptor_layout::FD_LIMIT;
+    assert_eq!(request(service, 0, [DUP2, source, target, 0], &[]).0, target as i64);
+    let mut addr = [0; 16];
+    addr[0] = 2;
+    addr[4..8].copy_from_slice(&ethernet_ipv4_udp::LOOPBACK);
+    let socket = [SOCKET, 2, 1, 0];
+    let first = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
+    assert_eq!(request(service, 0, [BIND, first, 0, 16], &addr).0, 0);
+    let second = u64::try_from(request(service, 0, socket, &[]).0).unwrap();
+    assert_eq!(second, target + 1);
+    assert_eq!(packages.lookup(target), Some((0, 0)));
+    for fd in [second, target, source, first] {
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    }
+}
+
 fn image_alias_after_streams(service: &mut sockets::SocketService<'_>) {
     use descriptor_layout::{LOW_STREAMS, PROVISIONAL_END, STREAM_COUNT};
     use service_request_encoding::{CLOSE, DUP2};
@@ -1880,6 +1901,7 @@ fn socket_packets_and_ethernet_frames() {
     let cases: &[fn(&mut sockets::SocketService<'_>)] = &[
         mount_attributes,
         image_alias_after_streams,
+        image_alias_reserves_a_provisional_socket_number,
         file_replaces_socket_alias,
         image_alias_inside_package_table,
         image_alias_replaces_event,
