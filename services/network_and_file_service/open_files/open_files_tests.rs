@@ -1788,3 +1788,18 @@ fn reclaim_entries_during_paginated_directory_reads() {
     assert_eq!(files.blocks.space(), initial);
     assert_eq!(files.free_inodes().count(), files.writable_files);
 }
+
+#[test]
+fn directory_uses_every_free_file_descriptor() {
+    let mut files = OpenFiles::new();
+    let path = b"/tmp/many";
+    assert_eq!(files.mkdir(path, 0o700), 0);
+    let open = |files: &mut OpenFiles| files.open(u64::from(AT_FDCWD), path, 0x10000);
+    for i in 0..OPEN_FILES + HIGH_HANDLES {
+        let fd = open(&mut files);
+        assert!(fd >= 0, "open {i} returned {fd}");
+    }
+    assert_eq!(open(&mut files), -24);
+    assert_eq!(files.close(FILE_FD), 0);
+    assert_eq!(open(&mut files), FILE_FD as i64);
+}

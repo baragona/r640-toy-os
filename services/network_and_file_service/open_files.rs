@@ -567,8 +567,9 @@ impl OpenFiles {
 
     fn available_fd(&self, minimum: u64, directory: bool) -> Option<u64> {
         let prefer_high = directory && crate::shared_memory_mappings::guest_memory_layout::CORE_THREADS > 1;
-        (FILE_FD..FILE_FD + OPEN_FILES as u64).filter(|_| !prefer_high)
-            .chain(HIGH_FILE_FDS)
+        let low = FILE_FD..FILE_FD + OPEN_FILES as u64;
+        let ranges = if prefer_high { [HIGH_FILE_FDS, low] } else { [low, HIGH_FILE_FDS] };
+        ranges.into_iter().flatten()
             .find(|&fd| fd >= minimum && self.handles[self.process][Self::index(fd)].is_none()
                 && (!HIGH_FILE_FDS.contains(&fd) || self.packages.and_then(|pool| pool.table(self.process))
                     .is_none_or(|table| table.lookup(fd).is_none())))
