@@ -128,7 +128,10 @@ Use `PRIMARY_FORK`, `PEER_FORK`, `SECOND_STREAM_FORK` and `LOOPBACK_FORK` to res
 VMs for the corresponding images. They default to zero. Each child uses
 its own memory bank and inherits its container’s image and service. The
 primary keeps its dedicated threads and exec slot. Its forked processes
-share `PRIMARY_FORK_THREADS` additional thread contexts (default zero).
+share `PRIMARY_FORK_THREADS` additional thread contexts. By default each
+child contributes the primary thread budget minus its dedicated leader,
+up to the available RPC endpoint capacity. An explicit zero keeps each
+child single-threaded.
 The other containers share their thread budgets between each leader and
 its children. A container cannot borrow workers or threads from another.
 

@@ -296,8 +296,48 @@ pub const MAX_FORK_VMS_PER_BANK: usize = if LAUNCH.has_fork_pool() {
 // Extra thread contexts for forked primary processes follow the dedicated
 // primary and exec endpoints. Worker leaders come after every bank's helpers.
 pub const APPLICATION_HELPERS: usize = if APPLICATION_CHILDREN == 0 { 0 } else {
-    LAUNCH.application_fork_threads
+    // Each helper needs one request and one reply page. Reserve explicit
+    // file and stream grants before sizing the pool shared by all children.
+    let reserved = EXEC_ENDPOINTS + MAX_FORK_VMS_PER_BANK;
+    let capacity = helper_capacity(2).saturating_sub(reserved);
+    // Leave one connection per child on each private link when neither
+    // budget was specified. Explicit requests take precedence.
+    let connections = maximum(&[APPLICATION_CHILDREN, 2]);
+    let available = helper_capacity(connections).saturating_sub(reserved);
+    fork_helpers(LAUNCH.application_fork_threads, APPLICATION_THREADS, APPLICATION_CHILDREN, available, capacity)
 };
+
+const fn fork_helpers(
+    requested: launch_config::ResourceBudget,
+    threads: usize,
+    children: usize,
+    available: usize,
+    capacity: usize,
+) -> usize {
+    let desired = children.saturating_mul(threads.saturating_sub(1));
+    let default = if desired < available { desired } else { available };
+    requested.resolve(default, capacity)
+}
+
+const fn helper_capacity(default_connections: usize) -> usize {
+    let pins = LAUNCH.shared_file_pages.resolve(0, usize::MAX).div_ceil(PINS_PER_PAGE);
+    let extra = LAUNCH.extra_stream_connections.resolve(default_connections, usize::MAX);
+    let streams = (REGION_PAGES * 2).saturating_mul(FIXED_ENDPOINT_PAGES.saturating_add(extra));
+    let pairs = ((STREAM_LIMIT - SOCKET_BASE) / 4096).saturating_sub(pins.saturating_add(streams)) / 2;
+    if pairs < SOCKET_BELL_CAPACITY { pairs } else { SOCKET_BELL_CAPACITY }
+}
+
+#[test]
+fn explicit_zero_disables_inherited_thread_contexts() {
+    use launch_config::ResourceBudget;
+    for (input, expected) in [(None, 141), (Some(""), 141), (Some("0"), 0), (Some("150"), 150)] {
+        let requested = ResourceBudget::parse_allow_zero(input);
+        assert_eq!(fork_helpers(requested, 48, 3, 145, 160), expected);
+    }
+    assert_eq!(fork_helpers(ResourceBudget::parse(None), 48, 24, 130, 174), 130);
+    assert_eq!(fork_helpers(ResourceBudget::parse(None), 1, 24, 130, 174), 0);
+}
+
 pub const APPLICATION_HELPER_BASE: usize = EXEC_ENDPOINTS;
 const FORK_VM_BASE: usize = if LAUNCH.has_fork_pool() {
     maximum(&[EXEC_ENDPOINTS + APPLICATION_HELPERS, PEER_THREAD_CAPACITY,
@@ -360,7 +400,8 @@ const _: () = assert!(RPC_ENDPOINT_BASE <= crate::resource_manager_calls::HANDLE
 // The first four replies already have handles 16..20.
 pub const REPLY_END: usize = EXTRA_REPLIES + APPLICATION_ENDPOINTS + PEER_ENDPOINTS + ADDITIONAL_ENDPOINTS - 4;
 pub const SOCKET_ENDPOINTS: usize = maximum(&[APPLICATION_ENDPOINTS, PEER_ENDPOINTS, endpoints(UPSTREAM_ENDPOINTS, UPSTREAM_CHILDREN), endpoints(COMPANION_ENDPOINTS, COMPANION_CHILDREN)]);
-const _: () = assert!(SOCKET_ENDPOINTS + SOCKET_BELL_BASE as usize <= 256);
+const SOCKET_BELL_CAPACITY: usize = 256 - SOCKET_BELL_BASE as usize;
+const _: () = assert!(SOCKET_ENDPOINTS <= SOCKET_BELL_CAPACITY);
 pub const fn core_thread_endpoint_index(thread_index: usize) -> usize {
     assert!(thread_index < CORE_THREADS);
     if thread_index == 0 { BASE_THREAD_CAPACITY - 1 } else { EXEC_ENDPOINTS + thread_index - 1 }

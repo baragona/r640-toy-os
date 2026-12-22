@@ -251,7 +251,12 @@ image's RPC endpoint and stack layout. `LINUX_WORKER_VCPUS` controls how many
 of those threads can run simultaneously, up to the thread context budget.
 
 Private container images allocate `PRIMARY_FORK_THREADS` helpers separately
-from the primary process and its exec slot. The shared pool can span
+from the primary process and its exec slot. Each child already has a leader.
+By default the pool provides enough extra contexts to match the primary's
+thread budget for every child, leaving space for a connection per child on each
+private link where possible. Explicit budgets take precedence. Endpoint pages and
+doorbell IDs bound the pool. Set an explicit total to reserve fewer or more contexts,
+or zero for single-threaded children. The shared pool can span
 multiple 64-bit words across workers. Each helper needs an RPC endpoint
 and a saved CPU context. The service maps request pages read-only and
 reply pages read-write in its own 2–4 MiB window. Each private stream

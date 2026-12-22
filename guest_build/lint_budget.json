@@ -10,7 +10,7 @@
   "app/toy_abi": {
     "clippy::absurd_extreme_comparisons": 10,
     "clippy::arithmetic_side_effects": 50,
-    "clippy::as_conversions": 43,
+    "clippy::as_conversions": 42,
     "clippy::cast_lossless": 2,
     "clippy::cast_possible_truncation": 3,
     "clippy::indexing_slicing": 26,
@@ -48,7 +48,7 @@
   "driver/toy_abi": {
     "clippy::absurd_extreme_comparisons": 10,
     "clippy::arithmetic_side_effects": 50,
-    "clippy::as_conversions": 43,
+    "clippy::as_conversions": 42,
     "clippy::cast_lossless": 2,
     "clippy::cast_possible_truncation": 3,
     "clippy::indexing_slicing": 26,
@@ -78,7 +78,7 @@
   "guest-kernel/toy_abi": {
     "clippy::absurd_extreme_comparisons": 10,
     "clippy::arithmetic_side_effects": 50,
-    "clippy::as_conversions": 43,
+    "clippy::as_conversions": 42,
     "clippy::cast_lossless": 2,
     "clippy::cast_possible_truncation": 3,
     "clippy::indexing_slicing": 26,
@@ -130,7 +130,7 @@
   "manager/toy_abi": {
     "clippy::absurd_extreme_comparisons": 10,
     "clippy::arithmetic_side_effects": 50,
-    "clippy::as_conversions": 43,
+    "clippy::as_conversions": 42,
     "clippy::cast_lossless": 2,
     "clippy::cast_possible_truncation": 3,
     "clippy::indexing_slicing": 26,
@@ -191,7 +191,7 @@
   "monitor/toy_abi": {
     "clippy::absurd_extreme_comparisons": 10,
     "clippy::arithmetic_side_effects": 50,
-    "clippy::as_conversions": 43,
+    "clippy::as_conversions": 42,
     "clippy::cast_lossless": 2,
     "clippy::cast_possible_truncation": 3,
     "clippy::indexing_slicing": 26,
@@ -244,7 +244,7 @@
   "responder/toy_abi": {
     "clippy::absurd_extreme_comparisons": 10,
     "clippy::arithmetic_side_effects": 50,
-    "clippy::as_conversions": 43,
+    "clippy::as_conversions": 42,
     "clippy::cast_lossless": 2,
     "clippy::cast_possible_truncation": 3,
     "clippy::indexing_slicing": 26,
@@ -301,7 +301,7 @@
   "service/toy_abi": {
     "clippy::absurd_extreme_comparisons": 10,
     "clippy::arithmetic_side_effects": 50,
-    "clippy::as_conversions": 43,
+    "clippy::as_conversions": 42,
     "clippy::cast_lossless": 2,
     "clippy::cast_possible_truncation": 3,
     "clippy::indexing_slicing": 26,

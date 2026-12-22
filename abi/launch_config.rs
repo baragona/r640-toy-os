@@ -35,16 +35,20 @@ const fn child_budget(value: Option<&str>) -> usize {
 }
 
 const fn optional_count(value: Option<&str>, capacity: usize) -> usize {
-    match value {
-        Some(s) if matches!(s.as_bytes(), b"0") => 0,
-        value => budget(value, 0, capacity),
-    }
+    ResourceBudget::parse_allow_zero(value).resolve(0, capacity)
 }
 /// Missing or empty inputs inherit the consumer's layout-dependent default.
 #[derive(Clone, Copy)]
 pub struct ResourceBudget(Option<usize>);
 
 impl ResourceBudget {
+    pub(crate) const fn parse_allow_zero(input: Option<&str>) -> Self {
+        match input {
+            Some(s) if matches!(s.as_bytes(), b"0") => Self(Some(0)),
+            _ => Self::parse(input),
+        }
+    }
+
     pub(crate) const fn parse(input: Option<&str>) -> Self {
         let Some(text) = input else { return Self(None) };
         if text.is_empty() { return Self(None); }
@@ -162,7 +166,7 @@ pub struct LaunchConfig {
     pub image_heap_pages: usize,
     pub container: bool,
     pub application_fork_vms: usize,
-    pub application_fork_threads: usize,
+    pub application_fork_threads: ResourceBudget,
     pub application_memory_mib: Option<&'static str>,
     pub application_threads: usize,
     pub check_guest_tables: bool,
@@ -260,7 +264,7 @@ pub const LAUNCH: LaunchConfig = LaunchConfig {
     image_heap_pages: optional_count(option_env!("IMAGE_HEAP_PAGES"), 32768),
     container: enabled(option_env!("IMAGE_CONTAINER")),
     application_fork_vms: child_budget(option_env!("PRIMARY_FORK")),
-    application_fork_threads: optional_count(option_env!("PRIMARY_FORK_THREADS"), u8::MAX as usize),
+    application_fork_threads: ResourceBudget::parse_allow_zero(option_env!("PRIMARY_FORK_THREADS")),
     application_memory_mib: option_env!("PRIMARY_MEMORY_MIB"),
     application_threads: budget(option_env!("PRIMARY_THREADS"), BASE_THREAD_CAPACITY, THREAD_CONTEXT_LIMIT),
     check_guest_tables: enabled(option_env!("CHECK_GUEST_TABLES")),
