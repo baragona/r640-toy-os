@@ -293,6 +293,22 @@ fn list_open_descriptors(service: &mut sockets::SocketService) {
     for fd in [root, listing] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
 }
 
+fn root_directory_cleanup(service: &mut sockets::SocketService) {
+    use service_request_encoding::*;
+    let cwd = (-100i64) as u64;
+    let root = request(service, 0, [OPENAT, cwd, 0, 0x90000], b"/").0;
+    let root = u64::try_from(root).unwrap();
+    let path = b"tmp/root-child";
+    let file = request(service, 0, [OPENAT, root, 0o600, 0xc2], path).0;
+    let file = u64::try_from(file).unwrap_or_else(|_| panic!("open relative to root returned {file}"));
+    assert_eq!(request(service, 0, [CLOSE, file, 0, 0], &[]).0, 0);
+    let stat = [NEWFSTATAT, cwd, 0, 0];
+    assert_eq!(request(service, 0, stat, b"/tmp/root-child").0, 0);
+    assert_eq!(request(service, 0, [UNLINKAT, root, 0, 0], path).0, 0);
+    assert_eq!(request(service, 0, stat, b"/tmp/root-child").0, -2);
+    assert_eq!(request(service, 0, [CLOSE, root, 0, 0], &[]).0, 0);
+}
+
 // Recursive removal keeps the ancestor descriptors open and scans a duplicate
 // at the leaf. Cross the low descriptor range and reuse the slots on each pass.
 fn recursive_directory_cleanup(service: &mut sockets::SocketService) {
@@ -2600,6 +2616,7 @@ fn directory_and_pipe_operations(service: &mut sockets::SocketService<'_>) {
     if shared_memory_mappings::guest_memory_layout::LAUNCH.container && !shared_memory_mappings::guest_memory_layout::LAUNCH.auxiliary.has_storage_pair() {
         save_stdin_for_here_document(service);
         scan_directory_by_descriptor(service);
+        root_directory_cleanup(service);
         if LAUNCH.container_tmpfs_path.is_some() {
             recursive_directory_cleanup(service);
         }

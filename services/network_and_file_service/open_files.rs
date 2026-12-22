@@ -845,6 +845,7 @@ impl OpenFiles {
 
     pub(crate) fn directory_name(&self, fd: u64) -> Option<&[u8]> {
         let h = self.handle(fd).ok()?;
+        if h.node == FileNode::Root { return Some(b"/"); }
         if let FileNode::Tmpfs(root) = h.node { return Some(root.path()); }
         if h.node == FileNode::Proc { return Some(b"/proc"); }
         if h.node == FileNode::ProcFds { return Some(b"/proc/self/fd"); }
