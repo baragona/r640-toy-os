@@ -16,6 +16,23 @@ fn matches_path(ram: &GuestRam, path: usize, expected: &[u8]) -> Result<bool, i3
     Ok(true)
 }
 
+fn program_index(grants: &[&str], current: &[u8], cwd: &[u8], mut name: &[u8]) -> Option<usize> {
+    if name.starts_with(b"/") {
+        let target = if name == SELF_EXE { current } else { name };
+        return grants.iter().position(|path| path.as_bytes() == target);
+    }
+    if !cwd.starts_with(b"/") { return None; }
+    while let Some(rest) = name.strip_prefix(b"./") { name = rest; }
+    if name.is_empty() { return None; }
+
+    // The service supplies only the parent directory. Always launch the
+    // immutable grant selected by the exact path components.
+    let parent = if cwd == b"/" { &[][..] } else { cwd };
+    grants.iter().position(|path| {
+        path.as_bytes().strip_prefix(parent).and_then(|s| s.strip_prefix(b"/")) == Some(name)
+    })
+}
+
 /// Read the immutable exec path recorded by the monitor. Ordinary filesystem
 /// symlinks continue through the service guest's pathname handling.
 pub(crate) fn read_exe_link(ram: &GuestRam, path: usize, dst: usize, capacity: usize, executable: &str) -> Option<i64> {
@@ -110,36 +127,15 @@ impl ExecArguments {
     /// executable is also in this image's explicit exec grants.
     pub(crate) fn capture_program(&mut self, source: &GuestRam, grants: &[&str], current: &[u8], cwd: &[u8],
         path: usize, vectors: [usize; 2]) -> Result<usize, i32> {
-        let mut first = [0];
-        source.copy_in(path, &mut first)?;
-        let relative = first[0] != b'/';
-        let mut start = path;
-        if relative {
-            if first[0] == 0 || !cwd.starts_with(b"/") { return Err(2); }
-            while first[0] == b'.' {
-                if start - path >= 255 { return Err(36); }
-                source.copy_in(start.checked_add(1).ok_or(14)?, &mut first)?;
-                if first[0] != b'/' { break; }
-                start = start.checked_add(2).ok_or(14)?;
-                source.copy_in(start, &mut first)?;
-            }
-        }
-        let reexec = !relative && matches_path(source, path, SELF_EXE)?;
-        for (index, program) in grants.iter().enumerate() {
-            let allowed = program.as_bytes();
-            // The service can only narrow the search to a directory. Always
-            // launch the immutable grant, never a path supplied by the peer.
-            let selected = if relative {
-                let parent = if cwd == b"/" { &[][..] } else { cwd };
-                let Some(name) = allowed.strip_prefix(parent).and_then(|s| s.strip_prefix(b"/")) else { continue };
-                !name.is_empty() && matches_path(source, start, name)?
-            } else if reexec { allowed == current } else { matches_path(source, path, allowed)? };
-            if selected {
-                self.capture_vectors(source, allowed, vectors)?;
-                return Ok(index);
-            }
-        }
-        Err(2)
+        // Snapshot the name once for the whole search. Reuse argument storage
+        // until a grant is selected, keeping PATH_MAX off the monitor stack.
+        const PATH_MAX: usize = 4096;
+        let buffer = self.strings.get_mut(..PATH_MAX).ok_or(7)?;
+        let length = super::guest_memory::copy_cstr(source, path, buffer)?;
+        let name = buffer.get(..length).and_then(|s| s.strip_suffix(&[0])).ok_or(14)?;
+        let index = program_index(grants, current, cwd, name).ok_or(2)?;
+        self.capture_vectors(source, grants.get(index).ok_or(2)?.as_bytes(), vectors)?;
+        Ok(index)
     }
 
     fn capture_vectors(&mut self, source: &GuestRam, allowed: &[u8], vectors: [usize; 2]) -> Result<(), i32> {
@@ -362,6 +358,26 @@ fn exec_copies_a_large_single_argument_across_pages() {
     let mut copied = vec![0; script.len()];
     assert!(CHILD_RAM.read(STRINGS, &mut copied));
     assert_eq!(copied, script);
+}
+
+#[test]
+fn exec_path_limit_applies_to_the_whole_name_including_the_terminator() {
+    use super::guest_memory::{ExtendedPageTable, LinuxPages, PAGE};
+    static HIGH: LinuxPages = LinuxPages::new();
+    static RAM: GuestRam = GuestRam::with_linux_pages(&HIGH);
+    ExtendedPageTable::new().init(&RAM, super::guest_memory_layout::DomainKind::Process(LaunchGrants::APPLICATION), crate::TEST_PROGRAM).unwrap();
+    let base = RAM.map_anonymous(2 * PAGE, 3).unwrap();
+    RAM.change_anonymous(base + PAGE, PAGE, None).unwrap();
+    let mut args = ExecArguments::new();
+    let grants = ["/bin/other", "/bin/x"];
+    let mut lookup = |addr| args.capture_program(&RAM, &grants, b"", b"/bin", addr, [0, 0]);
+    let mut path = b"./".repeat(2047);
+    path.extend_from_slice(b"x\0");
+    assert!(RAM.write(base, &path));
+    assert_eq!(lookup(base), Ok(1));
+    assert!(RAM.write(base + PAGE - 1, b"y"));
+    assert_eq!(lookup(base), Err(36));
+    assert_eq!(lookup(base + 2), Err(14));
 }
 
 #[test]
