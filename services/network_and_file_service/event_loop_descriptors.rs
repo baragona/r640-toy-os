@@ -150,7 +150,7 @@ struct UnixName {
 // Pending descriptor transfers use one discard bit per description.
 // Both ends reserve receive space at connection time. Only streams consume it.
 use crate::shared_memory_mappings::guest_memory_layout::{
-    PackageDescriptorPool, EVENT_METADATA_BYTES, LOCAL_STREAM_BUFFERS as STREAM_BUFFERS,
+    PACKAGE_FD, PackageDescriptorPool, EVENT_METADATA_BYTES, LOCAL_STREAM_BUFFERS as STREAM_BUFFERS,
 };
 const _: () = assert!(
     OBJECTS * (size_of::<Option<EventDescriptor>>() + 2 * size_of::<PollWatch>())
@@ -212,6 +212,13 @@ impl<'a> EventDescriptors<'a> {
         let child_table = fork.child_table();
         self.close_all(child_table)?;
         fork.copy(&mut self.handles);
+        // The monitor copied the image descriptions. Rebuild the reservations
+        // from the inherited event descriptors after closing the old table.
+        for fd in PACKAGE_FD..BASE {
+            if self.table_description(child_table, fd).is_some() {
+                self.packages.table(child_table)?.reserve_event(fd)?;
+            }
+        }
         for handle in self.handles[child_table].iter().flatten() {
             self.objects[usize::from(handle.description)].as_mut()?.references += 1;
         }
@@ -241,16 +248,21 @@ impl<'a> EventDescriptors<'a> {
         let Some(object) = &self.objects[index] else { return -9; };
         match object.object {
             EventObject::LocalStream { .. } if target < BASE => {}
-            _ if object.pipe_inode.is_some() && (matches!(target, 0..=4 | 8..=15) || (BASE..FD_LIMIT).contains(&target)) => {}
+            _ if object.pipe_inode.is_some() && (matches!(target, 0..=4 | 8..=15) || (PACKAGE_FD..FD_LIMIT).contains(&target)) => {}
             EventObject::Epoll | EventObject::Process(_) | EventObject::Counter(_) | EventObject::Reader { .. }
                 | EventObject::Writer(_) | EventObject::LocalSocket { .. }
                 | EventObject::LocalStream { .. } => return -9,
         }
         if source != target {
-            self.close(target);
-            self.handles[self.process][target as usize] = Some(DescriptorEntry {
+            if (PACKAGE_FD..BASE).contains(&target) && !self.contains(target)
+                && self.packages.table(self.process).and_then(|t| t.reserve_event(target)).is_none() {
+                return -24;
+            }
+            // Replacing an event preserves its number reservation.
+            let old = self.handles[self.process][target as usize].replace(DescriptorEntry {
                 description, cloexec: target >= 3 && cloexec,
             });
+            if let Some(old) = old { self.release(usize::from(old.description)); }
             self.objects[index].as_mut().unwrap().references += 1;
         }
         target as i64
@@ -648,6 +660,9 @@ impl<'a> EventDescriptors<'a> {
     pub(crate) fn pipe_inode(&self, fd: u64) -> Option<u64> { self.entry(fd)?.pipe_inode }
     pub(crate) fn close(&mut self, fd: u64) -> i64 {
         let Some(index) = self.index(fd) else { return -9; };
+        if (PACKAGE_FD..BASE).contains(&fd) {
+            if let Some(table) = self.packages.table(self.process) { table.release_event(fd); }
+        }
         self.handles[self.process][fd as usize] = None;
         self.release(index);
         0

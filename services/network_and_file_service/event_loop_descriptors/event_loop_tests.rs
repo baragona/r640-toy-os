@@ -1131,3 +1131,28 @@ fn epoll_waiters_follow_inherited_descriptions_not_reused_numbers() {
     events.select_process(0).unwrap();
     assert!(!events.shares_description(ep, 1, ep));
 }
+
+#[test]
+fn pipe_alias_reservation_follows_fork_and_exec() {
+    let pages = PackageDescriptorPool::test_pages();
+    let pool = PackageDescriptorPool::replies(&pages);
+    let mut events = EventDescriptors::new();
+    events.packages = pool;
+    let [reader, writer] = events.pipe(0).unwrap().map(|fd| fd as u64);
+    let target = PACKAGE_FD;
+    assert_eq!(events.duplicate_at(reader, target, false), target as i64);
+    assert_eq!(events.duplicate_at(writer, target, true), target as i64);
+    pool.inherit(0, 1).unwrap();
+    events.inherit(DescriptorFork::new(0, 1).unwrap()).unwrap();
+    let parent = pool.table(0).unwrap();
+    let child = pool.table(1).unwrap();
+    assert_ne!(child.open(0, false).unwrap(), target);
+    events.close_on_exec(1).unwrap();
+    assert_eq!(child.open(1, false), Some(target));
+    let source = parent.open(2, false).unwrap();
+    assert_ne!(source, target);
+    assert_eq!(parent.duplicate_at(source, target, false), Some(target as i64));
+    assert_eq!(events.close(target), 0);
+    assert_eq!(parent.lookup(target), Some((2, 0)));
+    assert_eq!(child.lookup(target), Some((1, 0)));
+}

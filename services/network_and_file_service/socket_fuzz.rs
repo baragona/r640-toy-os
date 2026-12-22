@@ -1808,6 +1808,28 @@ fn file_replaces_socket_alias(service: &mut sockets::SocketService<'_>) {
     }
 }
 
+fn pipe_replaces_image_handle(service: &mut sockets::SocketService<'_>) {
+    use service_request_encoding::{CLOSE, DUP2, PIPE2, READ, WRITE};
+    let table = shared_memory_mappings::SharedMappings::packages().table(0).unwrap();
+    let target = table.open(0, false).unwrap();
+    let (status, pair) = request(service, 0, [PIPE2, 0, 0, 0], &[]);
+    assert_eq!(status, 0);
+    let reader = u64::from(u32::from_le_bytes(pair[..4].try_into().unwrap()));
+    let writer = u64::from(u32::from_le_bytes(pair[4..].try_into().unwrap()));
+    assert_eq!(request(service, 0, [DUP2, reader, target, 0], &[]).0, target as i64);
+    assert_eq!(table.lookup(target), None);
+    let other = table.open(1, false).unwrap();
+    assert_ne!(other, target);
+    assert_eq!(request(service, 0, [CLOSE, reader, 0, 0], &[]).0, 0);
+    assert_eq!(request(service, 0, [WRITE, writer, 0, 1], b"x").0, 1);
+    assert_eq!(request(service, 0, [READ, target, 0, 1], &[]), (1, b"x".to_vec()));
+    for fd in [writer, target, other] {
+        assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    }
+    assert_eq!(table.open(2, false), Some(target));
+    assert!(table.close(target));
+}
+
 fn image_alias_inside_package_table(service: &mut sockets::SocketService<'_>) {
     use service_request_encoding::{CLOSE, DUP2, SOCK_CLOEXEC};
     let table = shared_memory_mappings::SharedMappings::packages().table(0).unwrap();
@@ -1904,6 +1926,7 @@ fn socket_packets_and_ethernet_frames() {
         image_alias_reserves_a_provisional_socket_number,
         file_replaces_socket_alias,
         image_alias_inside_package_table,
+        pipe_replaces_image_handle,
         image_alias_replaces_event,
         preferred_socket_numbers,
         rpc_reply_backpressure,

@@ -330,7 +330,7 @@ impl SocketService<'_> {
                 let backing = if unix
                     || (pipe
                         && (b < 3
-                            || (crate::event_loop_descriptors::BASE
+                            || (guest_memory_layout::PACKAGE_FD
                                 ..crate::event_loop_descriptors::FD_LIMIT)
                                 .contains(&b)
                             || (fork_vm && matches!(b, LISTENER | CLIENT))))
@@ -341,7 +341,7 @@ impl SocketService<'_> {
                     }
                     if b >= 3 {
                         self.release_socket_number(process, b, listener_fd);
-                        packages.close(b);
+                        if b >= crate::event_loop_descriptors::BASE { packages.close(b); }
                         self.files.close(b);
                         break 'duplicate result;
                     }

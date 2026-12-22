@@ -4,6 +4,11 @@
 // service's reply pages; handles, shared descriptions and close-on-exec flags.
 use super::*;
 
+// Description zero never names an image file. Mark its number as occupied
+// so open and SCM_RIGHTS skip it while the event table owns the descriptor.
+const EVENT_HANDLE: u32 = 1 << 15;
+const _: () = assert!(CLOSE_ON_EXEC == 1 << 15);
+
 fn description(handle: u16) -> Option<usize> {
     (handle & !CLOSE_ON_EXEC).checked_sub(1).map(usize::from)
 }
@@ -99,6 +104,25 @@ impl PackageTable<'_> {
         let dest = self.handle(u64::from(target)).map(|(entry, _)| entry)
             .or_else(|| handles.iter().find(|entry| entry.load(Acquire) == 0))?;
         Some((dest, u32::from(target) << 16))
+    }
+
+    // The service serializes replacement with open and descriptor passing.
+    // A sparse image alias in the same storage must survive the replacement.
+    pub fn reserve_event(&self, fd: u64) -> Option<()> {
+        let index = usize::try_from(fd.checked_sub(PACKAGE_FD)?).ok()?;
+        if index >= PACKAGE_HANDLE_COUNT { return None; }
+        let (dest, _) = self.duplicate_target(u16::try_from(fd).ok()?)?;
+        let old = dest.swap(EVENT_HANDLE, core::sync::atomic::Ordering::AcqRel);
+        self.drop_package(u16::try_from(old).ok()?);
+        Some(())
+    }
+
+    pub fn release_event(&self, fd: u64) {
+        // An image dup2 may already have replaced the event.
+        if let Some((dest, EVENT_HANDLE)) = self.handle(fd) {
+            // Replacement is serialized by the service.
+            dest.store(0, Release);
+        }
     }
 
     pub fn duplicate_at(&self, source: u64, target: u64, cloexec: bool) -> Option<i64> {
