@@ -302,10 +302,28 @@ pub const APPLICATION_HELPERS: usize = if APPLICATION_CHILDREN == 0 { 0 } else {
     let capacity = helper_capacity(2).saturating_sub(reserved);
     // Leave one connection per child on each private link when neither
     // budget was specified. Explicit requests take precedence.
-    let connections = maximum(&[APPLICATION_CHILDREN, 2]);
+    let connections = fork_connections(APPLICATION_CHILDREN, REGION_PAGES, capacity);
     let available = helper_capacity(connections).saturating_sub(reserved);
     fork_helpers(LAUNCH.application_fork_threads, APPLICATION_THREADS, APPLICATION_CHILDREN, available, capacity)
 };
+
+// The minimum stream layout is already reserved. If capacity is tight,
+// give each link and the helper pool an equal share of the remaining
+// page pairs, with any remainder available to helpers.
+const fn fork_connections(children: usize, links: usize, capacity: usize) -> usize {
+    let share = capacity.checked_div(links.saturating_add(1)).expect("at least one pool");
+    let limit = share.saturating_add(2);
+    let desired = maximum(&[children, 2]);
+    if desired < limit { desired } else { limit }
+}
+
+#[test]
+fn default_stream_reservations_leave_room_for_fork_threads() {
+    assert_eq!(fork_connections(24, 2, 174), 24);
+    assert_eq!(fork_connections(100, 2, 98), 34);
+    assert_eq!(fork_connections(100, 2, 1), 2);
+    assert_eq!(fork_connections(1, 1, 0), 2);
+}
 
 const fn fork_helpers(
     requested: launch_config::ResourceBudget,

@@ -254,7 +254,9 @@ Private container images allocate `PRIMARY_FORK_THREADS` helpers separately
 from the primary process and its exec slot. Each child already has a leader.
 By default the pool provides enough extra contexts to match the primary's
 thread budget for every child, leaving space for a connection per child on each
-private link where possible. Explicit budgets take precedence. Endpoint pages and
+private link where possible. When space is tight, the pool and each link
+split the remaining page pairs equally after the minimum stream reservation.
+Explicit budgets take precedence. Endpoint pages and
 doorbell IDs bound the pool. Set an explicit total to reserve fewer or more contexts,
 or zero for single-threaded children. The shared pool can span
 multiple 64-bit words across workers. Each helper needs an RPC endpoint
