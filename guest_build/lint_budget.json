@@ -155,11 +155,11 @@
   "monitor/toy": {
     "clippy::absurd_extreme_comparisons": 8,
     "clippy::arithmetic_side_effects": 496,
-    "clippy::as_conversions": 754,
+    "clippy::as_conversions": 753,
     "clippy::cast_lossless": 10,
     "clippy::cast_possible_truncation": 314,
     "clippy::cast_possible_wrap": 21,
-    "clippy::cast_sign_loss": 82,
+    "clippy::cast_sign_loss": 81,
     "clippy::cognitive_complexity": 7,
     "clippy::collapsible_if": 4,
     "clippy::fn_to_numeric_cast_any": 4,
