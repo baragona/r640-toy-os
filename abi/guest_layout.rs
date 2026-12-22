@@ -101,7 +101,11 @@ pub const LOCAL_STREAM_BUFFERS: usize = LAUNCH.local_stream_buffers.resolve(EVEN
 // The service verifies the bound against the actual Rust types.
 const QUEUED_RIGHTS_BYTES: usize = EVENT_OBJECTS * RIGHTS_LIMIT * 4;
 pub const EVENT_METADATA_BYTES: usize = EVENT_OBJECTS * 512 + QUEUED_RIGHTS_BYTES;
-const EVENT_STORAGE_BYTES: usize = EVENT_METADATA_BYTES
+// A process can name every local socket. Unlinked names release capacity
+// independently of open descriptions, so recipes may budget more or fewer.
+pub const UNIX_NAMES: usize = LAUNCH.unix_socket_names.resolve(EVENT_DESCRIPTORS, usize::MAX);
+pub const UNIX_NAME_BYTES: usize = UNIX_NAMES * 144;
+const EVENT_STORAGE_BYTES: usize = EVENT_METADATA_BYTES + UNIX_NAME_BYTES
     + LOCAL_STREAM_BUFFERS * (LOCAL_SOCKET_BYTES.next_multiple_of(4) + 8);
 pub const PIPE_BUFFERS: usize = LAUNCH.pipe_buffers.resolve(EVENT_DESCRIPTORS / 2, EVENT_OBJECTS / 2);
 const _: () = assert!(EVENT_DESCRIPTORS >= 16 && EVENT_DESCRIPTORS % 2 == 0 && EVENT_OBJECTS >= EVENT_DESCRIPTORS);

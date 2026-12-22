@@ -3,7 +3,7 @@
 // Event loop descriptors: per-process epoll, pipe and local Unix socket objects for Linux event loops.
 // Process-local descriptors for the Linux event loop. The bounded tables
 // belong to the service sibling, which already owns file and socket state.
-use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
+use crate::shared_memory_mappings::guest_memory_layout::{UNIX_NAMES, UNIX_NAME_BYTES};
 mod descriptor_passing_scm_rights;
 use crate::open_descriptions::{DescriptorClose, DescriptorPool, DescriptorFork, DescriptorEntry, DescriptorTables};
 use crate::shared_memory_mappings::guest_memory_layout::PROCESS_TABLES;
@@ -32,7 +32,7 @@ pub(crate) enum EventKind { Pipe(u64), Local, Other }
 const EDGE: u32 = 1 << 31;
 // Closing a socket leaves its pathname behind until unlink. Budget these
 // directory entries independently of live descriptors and stream buffers.
-const UNIX_NAMES: usize = LAUNCH.unix_socket_names.resolve(5, 255);
+const _: () = assert!(size_of::<[Option<UnixName>; UNIX_NAMES]>() <= UNIX_NAME_BYTES);
 const NONBLOCK: u64 = 0x800;
 const ASYNC: u64 = 0x2000;
 const CLOEXEC: u64 = 0x80000;

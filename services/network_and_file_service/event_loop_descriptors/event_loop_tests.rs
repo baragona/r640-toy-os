@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::*;
+use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 
 #[test]
 fn both_pipe_ends_identify_the_same_inode_across_descriptor_reuse() {
@@ -355,30 +356,31 @@ fn closing_a_fork_vms_pipe_preserves_its_siblings_inherited_writer() {
 #[test]
 fn unix_names_outlive_descriptors_and_unlink_releases_capacity() {
     let mut events = EventDescriptors::new();
-    let names = LAUNCH.unix_socket_names.resolve(UNIX_NAMES, 255);
+    let names = LAUNCH.unix_socket_names.resolve(N, usize::MAX);
     for i in 0..names {
         let fd = events.unix_socket(0);
         assert!(fd >= 0);
-        let path = [b'/', b'a' + (i / 16) as u8, b'a' + (i % 16) as u8];
-        assert_eq!(events.unix_bind(fd as u64, &path, 0o600), 0);
+        let path = format!("/socket-{i}");
+        assert_eq!(events.unix_bind(fd as u64, path.as_bytes(), 0o600), 0);
         assert_eq!(events.close(fd as u64), 0);
     }
     assert_eq!(events.named_paths().count(), names);
     let fd = events.unix_socket(0);
     assert!(fd >= 0);
     assert_eq!(events.unix_bind(fd as u64, b"/next", 0o600), -28);
-    assert_eq!(events.unix_unlink(b"/aa"), Some(0));
+    assert_eq!(events.unix_unlink(b"/socket-0"), Some(0));
     assert_eq!(events.unix_bind(fd as u64, b"/next", 0o600), 0);
 }
 
 #[test]
 fn configured_named_listeners_can_be_bound_simultaneously() {
     let mut events = EventDescriptors::new();
-    let listeners = UNIX_NAMES.min(N).min(OBJECTS);
+    let listeners = LAUNCH.unix_socket_names.resolve(N, usize::MAX).min(N).min(OBJECTS);
     for i in 0..listeners {
         let fd = events.unix_socket(0);
         assert!(fd >= 0);
-        assert_eq!(events.unix_bind(fd as u64, &[b'/', b'a' + i as u8], 0o700), 0);
+        let path = format!("/listener-{i}");
+        assert_eq!(events.unix_bind(fd as u64, path.as_bytes(), 0o700), 0);
         assert_eq!(events.local_listen(fd as u64, 1), 0);
     }
 }
