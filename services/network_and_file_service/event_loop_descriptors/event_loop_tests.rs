@@ -1145,14 +1145,14 @@ fn pipe_alias_reservation_follows_fork_and_exec() {
     pool.inherit(0, 1).unwrap();
     events.inherit(DescriptorFork::new(0, 1).unwrap()).unwrap();
     let parent = pool.table(0).unwrap();
-    let child = pool.table(1).unwrap();
-    assert_ne!(child.open(0, false).unwrap(), target);
+    let inherited = pool.table(1).unwrap();
+    assert_ne!(inherited.open(0, false).unwrap(), target);
     events.close_on_exec(1).unwrap();
-    assert_eq!(child.open(1, false), Some(target));
+    assert_eq!(inherited.open(1, false), Some(target));
     let source = parent.open(2, false).unwrap();
     assert_ne!(source, target);
     assert_eq!(parent.duplicate_at(source, target, false), Some(target as i64));
     assert_eq!(events.close(target), 0);
     assert_eq!(parent.lookup(target), Some((2, 0)));
-    assert_eq!(child.lookup(target), Some((1, 0)));
+    assert_eq!(inherited.lookup(target), Some((1, 0)));
 }
