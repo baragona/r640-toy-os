@@ -1681,6 +1681,12 @@ fn fork_shares_only_explicit_anonymous_frames_and_last_unmap_releases_them() {
         assert_eq!(fork_ept.permissions(start + PAGE), 0);
         assert_eq!(fork_ept.permissions(start + 2 * PAGE), 1);
         fork_ept.check_isolation(&CHILD_RAM, child_role);
+        CHILD_RAM.change_anonymous(start, pages * PAGE, None).unwrap();
+        CHILD_RAM.change_anonymous(start, pages * PAGE, None).unwrap();
+        assert_eq!(fork_ept.permissions(start), 0);
+        assert_eq!(fork_ept.permissions(start + 2 * PAGE), 0);
+        assert_eq!(parent.permissions(start), 3);
+        fork_ept.check_isolation(&CHILD_RAM, child_role);
         CHILD_RAM.release_shared();
         SOURCE.change_anonymous(start, pages * PAGE, None).unwrap();
         let cleared = SOURCE.map_shared(pages * PAGE, 3).unwrap();
