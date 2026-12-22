@@ -1990,6 +1990,11 @@ impl OpenFiles {
         Self::write_stat(out, 3, inode, 0o010600, 0)
     }
 
+    pub(crate) fn process_stat_metadata(pid: u32, parent: u32, out: &mut [u8]) -> i64 {
+        let node = FileNode::ProcessStat(pid, parent);
+        Self::write_stat(out, 0, node.inode(), node.mode(), 0)
+    }
+
     pub(crate) fn process_maps_stat(out: &mut [u8]) -> i64 { Self::write_stat(out, 5, 1, 0o100444, 0) }
 
     pub(crate) fn package_stat(&self, index: u64, out: &mut [u8]) -> i64 {

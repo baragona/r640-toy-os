@@ -204,6 +204,12 @@ fn check_process_stat(service: &mut sockets::SocketService, path: &[u8], prefix:
     let expected = expected.as_bytes();
     let open = [OPENAT, (-100i64) as u64, 0, 0x80000];
     let fd = u64::try_from(request(service, 0, open, path).0).unwrap();
+    let metadata = request(service, 0, [NEWFSTATAT, fd, 0, 0x1000], &[]);
+    assert_eq!(metadata.0, 0);
+    for flags in [0, 0x100] {
+        let stat = [NEWFSTATAT, open[1], 0, flags];
+        assert_eq!(request(service, 0, stat, path), metadata);
+    }
     let mut data = Vec::new();
     loop {
         let (n, bytes) = request(service, 0, [READ, fd, 0, 5], &[]);

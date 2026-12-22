@@ -327,16 +327,8 @@ impl SocketService<'_> {
                 return None;
             }
             OPENAT if body.starts_with(b"/proc/") && body.ends_with(b"/stat") => {
-                let table = body
-                    .strip_prefix(b"/proc/")
-                    .and_then(|p| p.strip_suffix(b"/stat"))
-                    .and_then(|name| self.proc_table(process, name));
-                match table {
-                    Some(i) => self.files.open_process_stat(
-                        self.process_id(i),
-                        self.descriptors[i].parent_pid,
-                        c,
-                    ),
+                match self.process_stat_ids(process, body) {
+                    Some((pid, parent)) => self.files.open_process_stat(pid, parent, c),
                     None => -2,
                 }
             }
@@ -380,6 +372,12 @@ impl SocketService<'_> {
         Some(CallOutcome::Complete(result))
     }
 
+    fn process_stat_ids(&self, caller: usize, path: &[u8]) -> Option<(u32, u32)> {
+        let name = path.strip_prefix(b"/proc/")?.strip_suffix(b"/stat")?;
+        let table = self.proc_table(caller, name)?;
+        Some((self.process_id(table), self.descriptors.get(table)?.parent_pid))
+    }
+
     fn stat_file(
         &mut self,
         request: &DescriptorRequest,
@@ -394,6 +392,7 @@ impl SocketService<'_> {
             .filter(|name| matches!(c, 0 | 0x100) && name.first().is_some_and(u8::is_ascii_digit))
             .and_then(|name| self.proc_table(process, name))
             .map(|table| self.process_id(table));
+        let stat_ids = self.process_stat_ids(process, body);
         let out = &mut self.reply[8..8 + STAT_BYTES];
         use crate::open_descriptions::DescriptorPool;
         // Follow numeric proc links through the caller's live fd table.
@@ -417,6 +416,9 @@ impl SocketService<'_> {
             }
             _ if target.is_some() && nofollow => {
                 crate::open_files::OpenFiles::write_stat(out, 5, 0x10000 + fd, 0o120700, 0)
+            }
+            _ if matches!(c, 0 | 0x100) && let Some((id, parent)) = stat_ids => {
+                crate::open_files::OpenFiles::process_stat_metadata(id, parent, out)
             }
             _ if let Some(id) = directory_pid => crate::open_files::OpenFiles::write_stat(
                 out, 5, crate::open_files::process_directory_inode(u64::from(id)), 0o40555, 0,
