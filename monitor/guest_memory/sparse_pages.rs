@@ -19,8 +19,9 @@ const TABLES: usize = {
     let mut level = 0;
     while level < LEVELS.len() {
         let shift = LEVELS[level];
+        SparseTableRecord::check_level(shift);
         let touched = 2 * RUNS + (super::HeapBudget::FULL.0 >> shift);
-        let prefixes = 1 << (47 - shift);
+        let prefixes = super::reservations::END >> shift;
         count += if touched < prefixes { touched } else { prefixes };
         level += 1;
     }
@@ -34,8 +35,7 @@ const LINK: u64 = 0x27;
 const LEVELS: [usize; 3] = [39, 30, 21];
 
 // Only the virtual start can exceed 32 bits. Backing and length are
-// bounded by the private heap. Page alignment leaves bit zero for policy.
-const _: () = assert!(super::LINUX_END <= u32::MAX as usize);
+// bounded by the private heap. Page alignment leaves two bits for policy.
 #[derive(Clone, Copy)]
 struct PageRun {
     start: usize,
@@ -73,16 +73,29 @@ impl PageRun {
 #[derive(Clone, Copy)]
 struct SparseTableRecord(usize);
 
+// Both packed records store the frame below bit 32. The table level
+// occupies the page offset and the virtual prefix occupies the upper word.
+const FRAME_MASK: usize = u32::MAX as usize;
+const _: () = {
+    assert!(super::LINUX_END <= FRAME_MASK);
+    assert!(PAGE.is_power_of_two());
+};
+
 // A lower-half address has at most 26 prefix bits. The aligned guest
 // frame fits in the low 32 bits, with the level in its unused low bits.
 impl SparseTableRecord {
+    const fn check_level(shift: usize) {
+        assert!(shift < PAGE);
+        assert!((super::reservations::END - 1) >> shift <= usize::MAX >> u32::BITS);
+    }
+
     fn new(prefix: usize, shift: usize, frame: usize) -> Self {
         debug_assert!(frame < super::LINUX_END && frame.is_multiple_of(PAGE));
-        Self((prefix << 32) | frame | shift)
+        Self((prefix << u32::BITS) | frame | shift)
     }
     fn shift(self) -> usize { self.0 & (PAGE - 1) }
-    fn prefix(self) -> usize { self.0 >> 32 }
-    fn frame(self) -> usize { self.0 & 0xffff_f000 }
+    fn prefix(self) -> usize { self.0 >> u32::BITS }
+    fn frame(self) -> usize { self.0 & FRAME_MASK & !(PAGE - 1) }
 }
 
 pub(super) struct SparsePages {
@@ -901,7 +914,14 @@ fn sparse_partial_unmap_preserves_neighbors_and_recycles_frames() {
 fn sparse_metadata_covers_high_addresses_and_full_heap_offsets() {
     // A full record budget must fit even when every page is committed separately.
     assert_eq!(MAX_RUNS * PAGE, super::HeapBudget::FULL.0);
-    let end = 1usize << 47;
+    let end = super::reservations::END;
+    for shift in LEVELS {
+        let prefix = (end - 1) >> shift;
+        let record = SparseTableRecord::new(prefix, shift, super::LINUX_END - PAGE);
+        assert_eq!(record.prefix(), prefix);
+        assert_eq!(record.shift(), shift);
+        assert_eq!(record.frame(), super::LINUX_END - PAGE);
+    }
     let frame = super::LINUX_END - 2 * PAGE;
     for auto_flip in [false, true] {
         let mut run = PageRun::new(end - 2 * PAGE, end, frame, auto_flip);
@@ -925,7 +945,7 @@ fn scattered_commits_have_room_for_independent_page_table_paths() {
     let process = DomainKind::Process(LaunchGrants::APPLICATION);
     // Each page in a distinct root entry needs all three lower levels.
     let stride = 1usize << LEVELS[0];
-    let count = RUNS.min((1usize << 47) / stride - 1);
+    let count = RUNS.min(super::reservations::END / stride - 1);
     RAM.set_heap_budget(HeapBudget::pages((count * (LEVELS.len() + 1)) as u32).unwrap());
     ept.init(&RAM, process, crate::TEST_PROGRAM).unwrap();
     for _ in 0..2 {
