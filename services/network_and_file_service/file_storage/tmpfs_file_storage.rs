@@ -105,6 +105,53 @@ impl<const N: usize> TmpfsBlocks<N> {
             self.data.links[i].next.load(Relaxed) != 0 || pinned(i)
         })
     }
+    // An open file may outlive every mapping of it. Under mapping pressure
+    // move just the overlapping, idle files back to ordinary tmpfs blocks.
+    // Check whole files before copying anything, including pins outside the
+    // requested window. A pending reply can still introduce a new pin.
+    pub(crate) fn reclaim_window(
+        &mut self,
+        files: &mut [TemporaryFile],
+        len: usize,
+        pinned: impl Fn(usize) -> bool,
+    ) -> Option<()> {
+        let pages = len.div_ceil(BLOCK);
+        if pages == 0 || pages > Self::RESERVED { return None; }
+        let mut skip = 0;
+        loop {
+            let first = first_free_run(Self::RESERVED, pages, &self.pending, |i| i < skip || pinned(i))?;
+            let end = first.checked_add(pages)?;
+            let overlaps = |file: &TemporaryFile| {
+                let last = file.head.saturating_add(file.length.div_ceil(BLOCK));
+                (file.head < end && first < last).then_some(file.head..last)
+            };
+            let mut remaining = self.available;
+            let mut earliest_end = Self::RESERVED;
+            for range in files.iter().filter_map(overlaps) {
+                let pending = self.pending.iter().any(|r| !r.is_empty() && r.start < range.end && range.start < r.end);
+                if pending || range.clone().any(&pinned) {
+                    skip = range.end;
+                    break;
+                }
+                // Directory order need not match page order. A cheaper
+                // candidate can begin as soon as the first file ends.
+                earliest_end = earliest_end.min(range.end);
+                let Some(left) = remaining.checked_sub(range.len()) else {
+                    skip = earliest_end;
+                    break;
+                };
+                remaining = left;
+            }
+            if skip > first { continue; }
+            for file in files.iter_mut() {
+                if let Some(range) = overlaps(file) {
+                    file.demote(self, range.end, range.len(), 0).ok()?;
+                }
+            }
+            return Some(());
+        }
+    }
+
     fn initialize_run(&mut self, first: usize, start: usize, end: usize) {
         for i in start..end {
             for byte in &self.data.bytes[i] { byte.store(0, Relaxed); }

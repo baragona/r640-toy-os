@@ -269,13 +269,13 @@
   "service/network-and-file-service": {
     "clippy::absurd_extreme_comparisons": 2,
     "clippy::arithmetic_side_effects": 260,
-    "clippy::as_conversions": 293,
+    "clippy::as_conversions": 291,
     "clippy::cast_lossless": 6,
     "clippy::cast_possible_truncation": 129,
-    "clippy::cast_possible_wrap": 61,
+    "clippy::cast_possible_wrap": 59,
     "clippy::cast_sign_loss": 25,
     "clippy::cognitive_complexity": 1,
-    "clippy::indexing_slicing": 693,
+    "clippy::indexing_slicing": 691,
     "clippy::manual_is_multiple_of": 1,
     "clippy::mut_range_bound": 1,
     "clippy::needless_range_loop": 1,
@@ -289,7 +289,7 @@
     "dead_code": 2,
     "elided_lifetimes_in_paths": 34,
     "unused_imports": 1,
-    "unused_qualifications": 53
+    "unused_qualifications": 52
   },
   "service/shared_memory_mappings": {
     "clippy::arithmetic_side_effects": 2,

@@ -1677,3 +1677,30 @@ fn inode_search_reuses_holes_before_extending_the_initialized_prefix() {
     assert_eq!(files.inode_high_water, 2);
     assert_eq!(files.free_inodes().count(), files.writable_files - 2);
 }
+
+#[test]
+#[cfg(large_tmpfs)]
+fn reuse_mapping_space_without_closing_the_original_file() {
+    use crate::shared_memory_mappings::guest_memory_layout::FILE_PAGES;
+    if FILE_PAGES == 0 || FILE_PAGES > BACKING_BLOCKS / 2 { return; }
+    let mut files = OpenFiles::new();
+    let first = u64::try_from(files.create_memfd(b"first", 0)).unwrap();
+    let next = u64::try_from(files.create_memfd(b"next", 0)).unwrap();
+    let len = FILE_PAGES * 4096;
+    assert_eq!(files.truncate(first, len as u64), 0);
+    assert_eq!(files.truncate(next, 4096), 0);
+    assert_eq!(files.map_file(0, first, len, 3, |_| false), 0);
+    assert_eq!(files.pwrite(first, len as u64 - 1, b"x"), Ok(1));
+    // A pending reply or even one surviving alias keeps the whole file in place.
+    assert_eq!(files.map_file(1, next, 4096, 3, |_| false), -12);
+    files.next_request(0, |_| true);
+    assert_eq!(files.map_file(1, next, 4096, 3, |i| i == FILE_PAGES - 1), -12);
+    assert_eq!(files.map_file(1, next, 4096, 3, |_| false), 0);
+    let mut byte = [0];
+    assert_eq!(files.pread(first, len as u64 - 1, &mut byte), Ok(1));
+    assert_eq!(byte, *b"x");
+    files.next_request(0, |_| true);
+    assert_eq!(files.map_file(0, first, len, 3, |_| false), 0);
+    assert_eq!(files.pread(first, len as u64 - 1, &mut byte), Ok(1));
+    assert_eq!(byte, *b"x");
+}

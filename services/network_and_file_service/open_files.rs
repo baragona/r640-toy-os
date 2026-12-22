@@ -4,7 +4,7 @@
 // and private tmpfs files. Tracks working directories, cursors and locks per process.
 // Each open has a cursor and lock shared by its duplicates and inherited handles.
 use toy_ipc::service_request_encoding::{STAT_BYTES, STATFS_BYTES, STATX_BYTES};
-use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
+use crate::shared_memory_mappings::guest_memory_layout::{LAUNCH, PRIVATE_SNAPSHOT};
 pub(crate) use crate::file_storage::{package, ImageDirectory};
 use crate::file_storage::{FileBacking, DIRECTORY_BYTES,
     tmpfs_file_storage, tmpfs::*};
@@ -1342,12 +1342,28 @@ impl OpenFiles {
     pub(crate) fn map_file(&mut self, endpoint_index: usize, fd: u64, len: usize, prot: u64, pinned: impl Fn(usize) -> bool) -> i64 {
         let handle = match self.handle(fd) { Ok(h) => *h, Err(e) => return e };
         let FileNode::Temporary(index) = handle.node else { return -19 };
-        if prot == crate::shared_memory_mappings::guest_memory_layout::PRIVATE_SNAPSHOT {
-            if !matches!(handle.status_flags & 3, 0 | 2) { return -13; }
-            return self.temporary[index].snapshot(&mut self.blocks, endpoint_index, len, pinned).map_or_else(|e| e, |i| i as i64);
+        let snapshot = prot == PRIVATE_SNAPSHOT;
+        let access = handle.status_flags & 3;
+        if !matches!((access, prot), (0 | 2, 1 | PRIVATE_SNAPSHOT) | (2, 3)) {
+            return -13;
         }
-        if !matches!((handle.status_flags & 3, prot), (0, 1) | (2, 1 | 3)) { return -13; }
-        self.temporary[index].map(&mut self.blocks, endpoint_index, len, pinned).map_or_else(|e| e, |i| i as i64)
+        let map = |storage: &mut Self| {
+            let file = storage.temporary.get_mut(index).ok_or(-9i64)?;
+            if snapshot {
+                file.snapshot(&mut storage.blocks, endpoint_index, len, &pinned)
+            } else {
+                file.map(&mut storage.blocks, endpoint_index, len, &pinned)
+            }
+        };
+        let result = match map(self) {
+            Err(-12) => {
+                let Some(files) = self.temporary.get_mut(..self.inode_high_water) else { return -12; };
+                if self.blocks.reclaim_window(files, len, &pinned).is_none() { return -12; }
+                map(self)
+            }
+            result => result,
+        };
+        result.map_or_else(|e| e, |i| i64::try_from(i).unwrap_or(-12))
     }
     pub(crate) fn truncate(&mut self, fd: u64, len: u64) -> i64 {
         let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
