@@ -1223,7 +1223,7 @@ impl OpenFiles {
             if opening && flags & 0x20000 != 0 { return Err(40); }
             return Ok(path);
         }
-        let Some(root) = mount_for_child(path) else { return Ok(path); };
+        let root = mount_for_child(path);
         let Some(n) = self.link_target(path, out) else { return Ok(path); };
         if opening && flags & 0xc0 == 0xc0 { return Err(17); } // O_CREAT | O_EXCL
         if opening && flags & 0x20000 != 0 { return Err(40); } // O_NOFOLLOW
@@ -1236,7 +1236,8 @@ impl OpenFiles {
             out[..prefix].copy_from_slice(&path[..prefix]);
         }
         let next = &out[..len];
-        if mount_for_child(next) != Some(root) || next.split(|&b| b == b'/').any(|p| p == b"..") {
+        if mount_for_child(next) != root || (root.is_none() && self.writable_file_key(next).is_none())
+            || next.split(|&b| b == b'/').any(|p| p == b"..") {
             return Err(2);
         }
         if self.temporary_index(next).is_some_and(|i| self.temporary[i].symlink) { return Err(40); }
@@ -1425,7 +1426,7 @@ impl OpenFiles {
         if name.split(|&b| b == b'/').any(|p| matches!(p, b"" | b"." | b"..")) { return -22; }
         if mount.is_some() {
             if !self.temporary_parent_exists(dest) { return -2; }
-        } else if link_dir.is_some() || self.writable_file_key(dest) != Some(dest) {
+        } else if self.writable_file_key(dest) != Some(dest) {
             return -30;
         }
         if self.temporary_directory_index(dest).is_some() || self.package_directory(dest).is_some() { return -21; }
@@ -1644,7 +1645,7 @@ impl OpenFiles {
         let dirs = self.temporary_directories.iter().enumerate().map(|(i, d)|
             (2 + i, &d.name[..d.length], FileNode::RuntimeDirectory(i).inode(), 4));
         let files = self.temporary.iter().enumerate().map(|(i, f)|
-            (2 + TEMP_DIRS + i, f.name(), FileNode::Temporary(i).inode(), if f.symlink {10} else if f.fifo.is_some() {1} else {8}));
+            (2 + TEMP_DIRS + i, f.name(), FileNode::Temporary(i).inode(), f.directory_type()));
         let sockets = sockets.map(|(i, name)|
             (2 + TEMP_DIRS + TEMP_FILES + i, name, socket_inode(i), 12));
         let dots = [(0, b".".as_slice(), node.inode(), 4), (1, b"..".as_slice(), parent_node.inode(), 4)];
@@ -1725,7 +1726,7 @@ impl OpenFiles {
                 // A recreated name keeps its directory position but has a new inode.
                 let index = self.temporary_index(self.image.file(file_index)?.0.as_bytes())?;
                 let file = &self.temporary[index];
-                (rest, FileNode::Temporary(index).inode(), if file.symlink { 10 } else if file.fifo.is_some() { 1 } else { 8 })
+                (rest, FileNode::Temporary(index).inode(), file.directory_type())
             } else { (rest, file_index as u64 + 1, 8) };
             if children.iter().any(|(_, n)| *n == name) { return None; }
             // Resolved aliases are listed once, alongside dangling links.
@@ -1770,7 +1771,7 @@ impl OpenFiles {
                 if name.is_empty() || name.contains(&b'/') || self.image.search_file(path).is_ok() {
                     return None;
                 }
-                Some((private_base + i + 1, name, FileNode::Temporary(i).inode(), 8))
+                Some((private_base + i + 1, name, FileNode::Temporary(i).inode(), file.directory_type()))
             });
         let dir_base = private_base + self.temporary.len();
         let dirs = self.temporary_directories.iter().enumerate().skip(output.pos.saturating_sub(dir_base))

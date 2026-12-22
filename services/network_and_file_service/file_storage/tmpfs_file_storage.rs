@@ -189,6 +189,10 @@ pub(crate) struct TemporaryFile {
     pub modified: [i64; 2],
 }
 impl TemporaryFile {
+    pub(crate) fn directory_type(&self) -> u8 {
+        if self.symlink { 10 } else if self.fifo.is_some() { 1 } else { 8 }
+    }
+
     pub(crate) const fn empty() -> Self {
         Self { name: [0; super::FILE_PATH_BYTES], name_len: 0, deleted: false, mode: 0, symlink: false, fifo: None, head: NONE, cursor: NONE, length: 0, modified: [0; 2] }
     }

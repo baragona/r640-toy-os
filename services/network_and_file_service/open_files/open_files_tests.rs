@@ -1638,3 +1638,23 @@ fn shared_memory_mount_covers_image_paths_without_hiding_siblings() {
     }
     assert_eq!(files.entries(dev, &mut record), Ok(0));
 }
+
+#[test]
+fn private_link_in_image_directory_points_to_original_bytes() {
+    let mut files = OpenFiles::with_test_entries(&[("/settings/default", 17)]);
+    let cwd = u64::from(AT_FDCWD);
+    let path = b"/settings/local";
+    let packet = b"default\0/settings/local\0";
+    assert_eq!(files.symlink(cwd, packet, &NoSocketPaths), 0);
+    assert_eq!(files.symlink(cwd, packet, &NoSocketPaths), -17);
+    let mut target = [0; 256];
+    assert_eq!(files.follow_link(path, true, 0, &mut target), Ok(b"/settings/default".as_slice()));
+    assert_eq!(files.follow_link(path, true, 0x20000, &mut target), Err(40));
+    let dir = files.open(cwd, b"/settings", 0x10000) as u64;
+    let mut data = [0; 256];
+    let n = files.entries(dir, &mut data).unwrap();
+    assert!(data[..n].windows(7).any(|entry| entry == b"\x0alocal\0"));
+    assert_eq!(files.unlink(path), 0);
+    assert_eq!(files.link_target(path, &mut target), None);
+    assert_eq!(files.package_seek_position(0, 0, 0, 2), Ok(17));
+}
