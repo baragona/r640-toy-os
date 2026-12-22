@@ -275,7 +275,7 @@
     "clippy::cast_possible_wrap": 59,
     "clippy::cast_sign_loss": 25,
     "clippy::cognitive_complexity": 1,
-    "clippy::indexing_slicing": 689,
+    "clippy::indexing_slicing": 684,
     "clippy::manual_is_multiple_of": 1,
     "clippy::mut_range_bound": 1,
     "clippy::needless_range_loop": 1,
