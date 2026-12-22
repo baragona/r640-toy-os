@@ -86,12 +86,16 @@ impl ServiceRequest {
 
     fn marshal_path(&mut self, ram: &GuestRam, gpr: &[u64; 15], option: u64, threads: u32) -> Option<i32> {
         let [nr, _, b, c] = self.args;
-        let extended = gpr[0] == 332;
-        if extended && (gpr[3] & !0x1900 != 0 || gpr[9] & 0x80000000 != 0) {
+        let (format, stat_bytes) = match gpr[0] {
+            137 => (STAT_FILESYSTEM, STATFS_BYTES),
+            332 => (STAT_EXTENDED, STATX_BYTES),
+            _ => (0, STAT_BYTES),
+        };
+        if format == STAT_EXTENDED && (gpr[3] & !0x1900 != 0 || gpr[9] & 0x80000000 != 0) {
             Some(22)
         } else if nr == READLINK && option != 0 && !ram.user_range(c as usize, option.min(LIMIT as u64) as usize, true) {
             Some(14)
-        } else if nr == NEWFSTATAT && !ram.user_range(c as usize, if extended { STATX_BYTES } else { STAT_BYTES }, true) {
+        } else if nr == NEWFSTATAT && !ram.user_range(c as usize, stat_bytes, true) {
             Some(14)
         } else {
             match copy_cstr(ram, b as usize, &mut self.packet[HEADER..]) {
@@ -104,10 +108,9 @@ impl ServiceRequest {
                         self.args[3] = capacity as u64;
                         self.expected = PendingReply::buffer(OutputLayout::Bytes, c as usize, capacity);
                     } else if nr == NEWFSTATAT {
-                        self.args[2] = u64::from(threads) | if extended { STAT_EXTENDED } else { 0 };
+                        self.args[2] = u64::from(threads) | format;
                         self.args[3] = option;
-                        let bytes = if extended { STATX_BYTES } else { STAT_BYTES };
-                        self.expected = PendingReply::buffer(OutputLayout::Fixed, c as usize, bytes);
+                        self.expected = PendingReply::buffer(OutputLayout::Fixed, c as usize, stat_bytes);
                     }
                     None
                 }

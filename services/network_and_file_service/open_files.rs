@@ -3,7 +3,7 @@
 // Open files: Linux file calls served by the network and file service, over packaged image files, named pipes
 // and private tmpfs files. Tracks working directories, cursors and locks per process.
 // Each open has a cursor and lock shared by its duplicates and inherited handles.
-use toy_ipc::service_request_encoding::{STAT_BYTES, STATX_BYTES};
+use toy_ipc::service_request_encoding::{STAT_BYTES, STATFS_BYTES, STATX_BYTES};
 use crate::shared_memory_mappings::guest_memory_layout::LAUNCH;
 pub(crate) use crate::file_storage::{package, ImageDirectory};
 use crate::file_storage::{FileBacking, DIRECTORY_BYTES,
@@ -727,9 +727,48 @@ impl OpenFiles {
             self.fifo_peers(inode)[peer] || self.pipes[pipe].opened[peer] != h.pos as u64
     }
 
+    fn free_inodes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.temporary.iter().take(self.writable_files).enumerate()
+            .filter(|(i, file)| file.name().is_empty() && !self.has_open_description(*i))
+            .map(|(i, _)| i)
+    }
+
     fn free_inode(&self) -> Option<usize> {
-        self.temporary.iter().take(self.writable_files).enumerate().position(|(i, file)| file.name().is_empty()
-            && !self.has_open_description(i))
+        self.free_inodes().next()
+    }
+
+    fn on_tmpfs(&self, fd: u64, path: &[u8]) -> bool {
+        let key = if path.is_empty() {
+            // Unlinked files and memfds have no path to look up.
+            if self.handle(fd).is_ok_and(|h| matches!(h.node,
+                FileNode::Temporary(_) | FileNode::RuntimeDirectory(_))) {
+                return true;
+            }
+            let Some(name) = self.directory_name(fd) else { return false; };
+            name
+        } else {
+            directory_key(path)
+        };
+        TmpfsRoot::lookup(key).is_some() || mount_for_child(key).is_some()
+            || Some(key) == extra_mount() || Some(key) == runtime_directory()
+            || self.temporary_directory_index(key).is_some()
+            || self.writable_file_key(key).and_then(|name| self.temporary_index(name)).is_some()
+    }
+
+    // Called after stat resolves the path or validates the descriptor. All
+    // writable mounts share one block grant and one table of file entries.
+    pub(crate) fn statfs(&self, fd: u64, path: &[u8], out: &mut [u8]) -> Result<(), i64> {
+        if !self.on_tmpfs(fd, path) { return Err(-95); }
+        let (blocks, free) = self.blocks.space();
+        let size = tmpfs_file_storage::BLOCK;
+        // x86-64 statfs. The inode count describes allocatable file entries.
+        let fields = [0x0102_1994, size, blocks, free, free, self.writable_files,
+            self.free_inodes().count(), 0, 255, size, 0x20, 0, 0, 0, 0];
+        const _: () = assert!(STATFS_BYTES == size_of::<[usize; 15]>());
+        for (dst, value) in out.chunks_exact_mut(size_of::<usize>()).zip(fields) {
+            dst.copy_from_slice(&value.to_ne_bytes());
+        }
+        Ok(())
     }
 
     fn open_unnamed(&mut self, path: &[u8], flags: u64, mode: u32) -> i64 {

@@ -469,7 +469,12 @@ impl SocketService<'_> {
             }
             None => self.files.stat(fd, body, c, out),
         };
-        if ret == 0 {
+        if ret == 0 && b & STAT_FILESYSTEM != 0 {
+            if let Err(errno) = self.files.statfs(fd, body, out) {
+                return Some(CallOutcome::Complete(errno));
+            }
+            effects.copied = STATFS_BYTES;
+        } else if ret == 0 {
             effects.copied = STAT_BYTES;
         }
         Some(CallOutcome::Complete(ret))

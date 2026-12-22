@@ -76,7 +76,7 @@ static CALLS: [Option<SyscallSpec>; COUNT] = {
         SELECT, 270, PPOLL, CONNECT, SENDMSG, RECVMSG, BIND,
         SOCKETPAIR, SETSOCKOPT, GETSOCKOPT,
         GETCWD, FCHDIR, GETDENTS64, OPENAT, MKNODAT, NEWFSTATAT,
-        UNLINKAT, UTIMENSAT, FALLOCATE, PIPE2, PRLIMIT64, FACCESSAT2, 5,
+        UNLINKAT, UTIMENSAT, FALLOCATE, PIPE2, PRLIMIT64, FACCESSAT2, 5, 138,
         ACCEPT4 => ACCEPT, PREADV => READV, PWRITEV => WRITEV,
         PREADV2 => READV, PWRITEV2 => WRITEV);
     register!(Exclusive, Three, SOCKET, LSEEK, FCHOWN, ACCEPT, GETSOCKNAME, GETPEERNAME, EPOLL_WAIT => EPOLL_PWAIT);
@@ -91,7 +91,7 @@ static CALLS: [Option<SyscallSpec>; COUNT] = {
     register!(Exclusive, AtPathFlags, RENAME, SYMLINK);
     register!(Exclusive, LinkAt, SYMLINKAT => SYMLINK);
     register!(Exclusive, PathOutput, READLINK);
-    register!(Exclusive, AtPath, 21 => FACCESSAT2, 4 => NEWFSTATAT, 6 => NEWFSTATAT);
+    register!(Exclusive, AtPath, 21 => FACCESSAT2, 4 => NEWFSTATAT, 6 => NEWFSTATAT, 137 => NEWFSTATAT);
     // No extended attributes are stored. listxattr and llistxattr return
     // an empty list for existing paths and preserve the service's lookup errors.
     register!(Exclusive, AtPathOnly, 194 => FACCESSAT2, 195 => FACCESSAT2);

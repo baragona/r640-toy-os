@@ -66,22 +66,28 @@ pub(crate) struct TmpfsBlocks<const N: usize> {
     // Released blocks reuse their inode link until the next allocation.
     released: usize,
     unused: usize,
+    capacity: usize,
     available: usize,
     modification_ns: u64,
 }
 impl<const N: usize> TmpfsBlocks<N> {
     pub(crate) fn new(data: super::FileBacking<TmpfsStorage<N>>) -> Self {
         let reserved = Self::RESERVED;
+        let capacity = N - reserved;
         Self { data, modification_ns: 0, pending: [const { 0..0 }; PENDING],
-            released: NONE, unused: reserved, available: N - reserved }
+            released: NONE, unused: reserved, capacity, available: capacity }
     }
     // Apply once before the first allocation. Runtime pools are private
     // and have no separately mapped file pages.
     pub(crate) fn limit_pages(&mut self, pages: u64) -> Option<()> {
         let blocks = usize::try_from(pages).ok()?.checked_mul(4096 / BLOCK)?;
         if Self::RESERVED != 0 || self.unused != 0 || blocks > self.available { return None; }
+        self.capacity = blocks;
         self.available = blocks;
         Some(())
+    }
+    pub(crate) fn space(&self) -> (usize, usize) {
+        (self.capacity, self.available)
     }
     const RESERVED: usize = if BLOCK == 4096 && N > FILE_PAGES { FILE_PAGES } else { 0 };
     pub(crate) fn sample_clock(&mut self, wall_ms: u64) {
@@ -750,15 +756,19 @@ fn runtime_budget_is_shared_by_files_and_recovered_on_truncate() {
     assert!(pool.limit_pages(u64::MAX).is_none());
     assert!(pool.limit_pages(3).is_none());
     pool.limit_pages(1).unwrap();
+    assert_eq!(pool.space(), (PER_PAGE, PER_PAGE));
     let mut a = TemporaryFile::empty();
     let mut b = TemporaryFile::empty();
     a.write(&mut pool, 0, &[1; 4096]).unwrap();
     assert_eq!(b.write(&mut pool, 0, &[2]), Err(-28));
+    assert_eq!(pool.space(), (PER_PAGE, 0));
     a.resize(&mut pool, 0).unwrap();
+    assert_eq!(pool.space(), (PER_PAGE, PER_PAGE));
     b.write(&mut pool, 0, &[2; 4096]).unwrap();
     assert_eq!(a.write(&mut pool, 0, &[3]), Err(-28));
     let mut empty = TmpfsBlocks::<1>::new(Box::new(TmpfsStorage::empty()));
     empty.limit_pages(0).unwrap();
+    assert_eq!(empty.space(), (0, 0));
     assert_eq!(a.write(&mut empty, 0, &[4]), Err(-28));
 }
 

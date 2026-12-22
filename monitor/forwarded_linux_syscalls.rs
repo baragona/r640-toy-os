@@ -143,6 +143,7 @@ fn record_layout(nr: u64, a: u64, b: u64, c: u64, d: u64) -> Option<RecordLayout
         PRLIMIT64 if c != 0 || d != 0 =>
             ([nr, a, b, u64::from(d != 0)], (c != 0).then_some(c), (d != 0).then_some(d), RLIMIT_BYTES),
         FCNTL if matches!(b, 5 | 6) => ([nr, a, b, 0], Some(c), (b == 5).then_some(c), FLOCK_BYTES),
+        138 => ([NEWFSTATAT, a, STAT_FILESYSTEM, 0x1000], None, Some(b), STATFS_BYTES),
         5 => ([NEWFSTATAT, a, 0, 0x1000], None, Some(b), STAT_BYTES),
         SOCKETPAIR => ([nr, a, b, c], None, Some(d), 8),
         PIPE2 => ([nr, 0, b, 0], None, Some(a), 8),

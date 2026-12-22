@@ -1449,13 +1449,23 @@ fn file_budget_counts_unlinked_open_files_until_last_close() {
     let mut files = OpenFiles::new();
     let cwd = u64::from(AT_FDCWD);
     let create = |files: &mut OpenFiles| files.create_temp(cwd, b"/tmp/name", 0xc2, 0o600);
+    let counts = |files: &OpenFiles| {
+        let mut record = [0; STATFS_BYTES];
+        files.statfs(cwd, b"/tmp", &mut record).unwrap();
+        let field = |n: usize| u64::from_ne_bytes(record[n*8..n*8+8].try_into().unwrap());
+        (field(5), field(6))
+    };
     files.writable_files = 0;
+    assert_eq!(counts(&files), (0, 0));
     assert_eq!(create(&mut files), Some(-28));
     files.writable_files = 1;
+    assert_eq!(counts(&files), (1, 1));
     assert_eq!(create(&mut files), Some(FILE_FD as i64));
     assert_eq!(files.unlink(b"/tmp/name"), 0);
     assert_eq!(create(&mut files), Some(-28));
+    assert_eq!(counts(&files), (1, 0));
     assert_eq!(files.close(FILE_FD), 0);
+    assert_eq!(counts(&files), (1, 1));
     assert_eq!(create(&mut files), Some(FILE_FD as i64));
 }
 

@@ -705,6 +705,7 @@ fn only_allowlisted_syscall_numbers_reach_ipc_or_local_handlers() {
     // so the tests cannot race one another for endpoint zero.
     let cases: &[fn(&GuestRam, &RpcEndpoint<'_>, usize)] = &[
         check_stat_and_mode,
+        check_filesystem_stats,
         check_path_updates,
         check_memfd_name,
         check_socket_options_and_ioctl,
@@ -721,6 +722,31 @@ fn only_allowlisted_syscall_numbers_reach_ipc_or_local_handlers() {
     ];
     for check in cases {
         check(&MAPPED, &service, dst);
+    }
+}
+
+fn check_filesystem_stats(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) {
+    for (nr, arg, path) in [(137, dst as u64, &b"/tmp"[..]), (138, 7, &b""[..])] {
+        let mut process = SyscallState::new(0);
+        let mut regs = [0; 15];
+        regs[0] = nr;
+        regs[5] = arg;
+        regs[4] = dst as u64;
+        assert!(ram.write(dst, b"/tmp\0"));
+        let mut msg = [0; HEADER + 4];
+        assert_eq!(process.call(ram, &mut regs), Some(true));
+        assert_eq!(service.receive(&mut msg), ReceiveResult::Message(HEADER + path.len()));
+        assert_eq!(word(&msg, 0), Some(NEWFSTATAT));
+        assert_ne!(word(&msg, 2).unwrap() & STAT_FILESYSTEM, 0);
+        assert_eq!(&msg[HEADER..HEADER + path.len()], path);
+        let mut reply = [0; 8 + STATFS_BYTES];
+        reply[8..].fill(17);
+        assert!(service.send(&reply));
+        assert!(process.ready(ram, &mut regs[0]));
+        assert_eq!(regs[0], 0);
+        let mut record = [0; STATFS_BYTES];
+        assert!(ram.read(dst, &mut record));
+        assert_eq!(record, [17; STATFS_BYTES]);
     }
 }
 
@@ -1337,7 +1363,7 @@ fn check_syscall_numbers(ram: &GuestRam, service: &RpcEndpoint<'_>, dst: usize) 
                 assert_eq!(received, ReceiveResult::Empty);
                 assert!(process.pending.is_none());
                 match nr {
-                    2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 133 | 194 | 195 | 257 | 258 | MKNODAT | 260 | 262 | 263 | 266 | 268 | 293 | 319 | 332 | 439 | 452 => {
+                    2 | 4 | 5 | 6 | 21 | 22 | 46 | 47 | 51 | 52 | 55 | 80 | 82 | 83 | 84 | 87 | 88 | 89 | 90 | 92 | 94 | 133 | 137 | 138 | 194 | 195 | 257 | 258 | MKNODAT | 260 | 262 | 263 | 266 | 268 | 293 | 319 | 332 | 439 | 452 => {
                         assert!(alive && regs[0] as i64 == -14)
                     }
                     9 | 10 | 11 | 42 => assert!(alive && regs[0] as i64 == -22),

@@ -293,6 +293,33 @@ fn list_open_descriptors(service: &mut sockets::SocketService) {
     for fd in [root, listing] { assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0); }
 }
 
+fn tmpfs_space_accounting(service: &mut sockets::SocketService) {
+    use service_request_encoding::*;
+    let cwd = (-100i64) as u64;
+    let stats = |s: &mut sockets::SocketService, fd, path: &[u8]| {
+        let flags = if path.is_empty() { 0x1000 } else { 0 };
+        let (rc, record) = request(s, 0, [NEWFSTATAT, fd, STAT_FILESYSTEM, flags], path);
+        assert_eq!((rc, record.len()), (0, STATFS_BYTES));
+        let field = |n: usize| u64::from_ne_bytes(record[n*8..n*8+8].try_into().unwrap());
+        assert_eq!(field(0), 0x01021994);
+        assert_eq!(field(3), field(4));
+        assert!(field(2) >= field(3) && field(5) >= field(6));
+        (field(3), field(6))
+    };
+    let before = stats(service, cwd, b"/dev/shm");
+    let path = b"/tmp/space-check";
+    let fd = request(service, 0, [OPENAT, cwd, 0o600, 0xc2], path).0;
+    let fd = u64::try_from(fd).unwrap();
+    assert_eq!(request(service, 0, [WRITE, fd, 0, 1], b"x").0, 1);
+    let used = (before.0 - 1, before.1 - 1);
+    assert_eq!(stats(service, cwd, path), used);
+    assert_eq!(request(service, 0, [UNLINKAT, cwd, 0, 0], path).0, 0);
+    assert_eq!(stats(service, fd, b""), used);
+    assert_eq!(request(service, 0, [NEWFSTATAT, cwd, STAT_FILESYSTEM, 0], path).0, -2);
+    assert_eq!(request(service, 0, [CLOSE, fd, 0, 0], &[]).0, 0);
+    assert_eq!(stats(service, cwd, b"/tmp"), before);
+}
+
 fn root_directory_cleanup(service: &mut sockets::SocketService) {
     use service_request_encoding::*;
     let cwd = (-100i64) as u64;
@@ -2617,6 +2644,7 @@ fn directory_and_pipe_operations(service: &mut sockets::SocketService<'_>) {
         save_stdin_for_here_document(service);
         scan_directory_by_descriptor(service);
         root_directory_cleanup(service);
+        tmpfs_space_accounting(service);
         if LAUNCH.container_tmpfs_path.is_some() {
             recursive_directory_cleanup(service);
         }
