@@ -19,7 +19,23 @@ fn initialize_leaf_tables(ram: &GuestRam, guest_kernel: bool) -> Option<()> {
     let stacks = ram.extra_stacks();
     let user_start = if guest_kernel { LINUX_USER_START } else { ENTRY };
     for base in (0..ram.limit()).step_by(STACK_TOP) {
-        ram.with_backing(guest_leaf_table(base / STACK_TOP), PAGE, |table| {
+        let table_addr = guest_leaf_table(base / STACK_TOP);
+        // A whole table of absent entries encodes as zero. Clear private
+        // backing in bulk even on reuse, keeping mixed tables on the path below.
+        let overlaps = |range: &core::ops::Range<usize>| {
+            range.start < base.saturating_add(STACK_TOP) && base < range.end
+        };
+        if guest_kernel && base >= user_start && !overlaps(&stacks) && !overlaps(&EXTRA_TSS) {
+            if table_addr >= HIGH_BASE {
+                ram.high()?.clear_bytes(table_addr, table_addr.checked_add(PAGE)?)?;
+            } else {
+                for byte in ram.low_bytes(table_addr, PAGE)? {
+                    byte.store(0, Relaxed);
+                }
+            }
+            continue;
+        }
+        ram.with_backing(table_addr, PAGE, |table| {
             for (i, entry) in table.chunks_exact(size_of::<u64>()).enumerate() {
                 let addr = base + i * PAGE;
                 let access = if addr < user_start || guest_kernel && (stacks.contains(&addr) || EXTRA_TSS.contains(&addr)) {
