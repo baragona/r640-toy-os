@@ -996,7 +996,7 @@ impl GuestRam {
     // windows occupy whole banks below the supervisor reservations instead.
     fn shared_range(&self) -> core::ops::Range<usize> {
         if self.shared().is_none() { return 0..0; }
-        if shared_mappings::TABLES == 1 { return STACK_TOP..HIGH_BASE; }
+        if shared_mappings::TABLES == 1 && !self.low_elf() { return STACK_TOP..HIGH_BASE; }
         let end = self.user_memory_end() / STACK_TOP * STACK_TOP;
         end.saturating_sub(shared_mappings::TABLES * STACK_TOP)..end
     }
@@ -1090,9 +1090,7 @@ impl GuestRam {
         PAGE_POOL_BASE == STACK_TOP && self.high().is_some_and(|backing_pages| backing_pages.7.load(Relaxed))
     }
     fn shared(&self) -> Option<&'static shared_mappings::SharedPageMappings> {
-        // Only the single-table window competes with a low ET_EXEC segment.
-        // Larger windows sit above private_end(), outside the image and heap.
-        if self.low_elf() && shared_mappings::TABLES == 1 { None } else { self.high()?.6.first() }
+        self.high()?.6.first()
     }
     // Whole-process exit and image replacement both exclude all guest vCPUs.
     pub(super) fn release_shared(&self) {

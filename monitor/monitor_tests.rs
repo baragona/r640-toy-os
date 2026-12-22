@@ -1852,28 +1852,25 @@ fn fixed_fork_vm_elf_uses_private_pages_across_the_shared_mapping_window() {
     assert_eq!(before, after);
     assert_eq!(RAM.copy_in(usize::MAX, &mut after), Err(14));
     assert!(!RAM.copy_out(usize::MAX, &before));
-    if guest_memory::SHARED_PAGES * PAGE > STACK_TOP {
-        let shared = RAM.map_shared(PAGE, 3).unwrap();
-        assert!(shared >= 2 * STACK_TOP);
-        assert!(RAM.write(shared, b"shared"));
-        assert_eq!(ept.permissions(shared), 3);
-        assert_eq!(ept.permissions(STACK_TOP), 5);
-        ept.check_isolation(&RAM, role);
-        static CHILD_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
-        static CHILD_RAM: GuestRam = fork_vm(&CHILD_BANK);
-        let mut fork_ept = ExtendedPageTable::new();
-        fork_ept.init(&CHILD_RAM, role, &elf).unwrap();
-        RAM.copy_process_image(&CHILD_RAM).unwrap();
-        RAM.release_shared();
-        assert_eq!(ept.permissions(shared), 0);
-        let mut bytes = [0; 6];
-        CHILD_RAM.copy_in(shared, &mut bytes).unwrap();
-        assert_eq!(&bytes, b"shared");
-        fork_ept.check_isolation(&CHILD_RAM, role);
-        CHILD_RAM.release_shared();
-    } else {
-        assert_eq!(RAM.map_shared(PAGE, 3), Err(22));
-    }
+    // Even a single shared table must relocate when text occupies the low gap.
+    let shared = RAM.map_shared(PAGE, 3).unwrap();
+    assert!(shared >= 2 * STACK_TOP);
+    assert!(RAM.write(shared, b"shared"));
+    assert_eq!(ept.permissions(shared), 3);
+    assert_eq!(ept.permissions(STACK_TOP), 5);
+    ept.check_isolation(&RAM, role);
+    static CHILD_BANK: guest_memory::LinuxPages = guest_memory::LinuxPages::new();
+    static CHILD_RAM: GuestRam = fork_vm(&CHILD_BANK);
+    let mut fork_ept = ExtendedPageTable::new();
+    fork_ept.init(&CHILD_RAM, role, &elf).unwrap();
+    RAM.copy_process_image(&CHILD_RAM).unwrap();
+    RAM.release_shared();
+    assert_eq!(ept.permissions(shared), 0);
+    let mut bytes = [0; 6];
+    CHILD_RAM.copy_in(shared, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"shared");
+    fork_ept.check_isolation(&CHILD_RAM, role);
+    CHILD_RAM.release_shared();
     ept.check_isolation(&RAM, role);
     let loader = b"/lib64/ld-linux-x86-64.so.2";
     if !guest_memory::workload::FILES.iter().any(|(name, _)| name.as_bytes() == loader) { return; }
