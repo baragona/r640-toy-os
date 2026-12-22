@@ -2041,7 +2041,11 @@ fn shared_file_mappings(service: &mut sockets::SocketService<'_>) {
         assert_eq!(request(service, 0, map(rw), &[]), (0, vec![]));
         assert_eq!(request(service, 0, [service_request_encoding::MAP_TMPFS, ro, len, 1], &[]), (0, vec![]));
         assert_eq!(request(service, 0, map(ro), &[]).0, -13);
+        // Model the monitor holding the last page after the RPC completes.
+        let pin = &shared_memory_mappings::SOCKET_CALL[1].mapped_files()[0];
+        pin.store(1, Relaxed);
         assert_eq!(request(service, 0, open(0x202), path).0, -16);
+        pin.store(0, Relaxed);
         assert_eq!(request(service, 0, [service_request_encoding::UNLINK, 0, 0, 0], path).0, 0);
         assert_eq!(request(service, 0, map(ro), &[]).0, -13);
         assert_eq!(request(service, 0, map(rw), &[]), (0, vec![]));

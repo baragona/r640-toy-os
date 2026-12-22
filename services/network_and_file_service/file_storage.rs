@@ -6,6 +6,15 @@ pub(crate) mod tmpfs_file_storage;
 pub(crate) mod tmpfs;
 
 pub(crate) use tmpfs::TEMP_BLOCKS;
+
+pub(crate) fn is_file_page_mapped(page: usize) -> bool {
+    use crate::shared_memory_mappings::{SharedMappings, guest_memory_layout::SOCKET_ENDPOINTS};
+    SharedMappings::socket_endpoint(page % SOCKET_ENDPOINTS)
+        .socket_control()
+        .mapped_files()[page / SOCKET_ENDPOINTS]
+        .load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
 #[allow(dead_code)]
 pub(crate) mod package { include!(env!("WORKLOAD_FILES")); }
 // Hardware backing is in the owning service VM's private zero-filled ELF

@@ -115,6 +115,13 @@ impl<const N: usize> TmpfsBlocks<N> {
         for byte in &self.data.bytes[index] { byte.store(0, Relaxed); }
         index
     }
+    // Both allocation paths zero the destination. Never copy the writable
+    // padding beyond EOF from a formerly shared mapping into a growing file.
+    fn copy_block(&self, source: usize, dest: usize, count: usize) {
+        for (dst, src) in self.data.bytes[dest].iter().zip(&self.data.bytes[source]).take(count) {
+            dst.store(src.load(Relaxed), Relaxed);
+        }
+    }
     fn release(&mut self, index: usize) -> usize {
         if index < Self::RESERVED {
             return self.data.links[index].next.swap(0, Relaxed);
@@ -240,9 +247,7 @@ impl TemporaryFile {
             let mut source = self.head;
             while source != NONE {
                 let dest = first + pool.data.links[source].logical.load(Relaxed);
-                for (dst, src) in pool.data.bytes[dest].iter().zip(&pool.data.bytes[source]) {
-                    dst.store(src.load(Relaxed), Relaxed);
-                }
+                pool.copy_block(source, dest, BLOCK);
                 source = pool.release(source);
             }
             self.cursor = NONE;
@@ -251,9 +256,33 @@ impl TemporaryFile {
         pool.pending[endpoint_index] = self.head..self.head + pages;
         Ok(self.head)
     }
+    // A promotion survives the final unmap. Only the monitor's pins and
+    // replies awaiting delivery prevent the service from reclaiming it.
+    fn prepare_resize<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, length: usize,
+        additional: usize, pinned: impl Fn(usize) -> bool) -> Result<(), i64> {
+        if self.head >= TmpfsBlocks::<N>::RESERVED || length == self.length { return Ok(()); }
+        let pages = self.length.div_ceil(BLOCK);
+        let end = self.head.checked_add(pages).ok_or(-27)?;
+        if pool.pending.iter().any(|r| !r.is_empty() && r.start < end && self.head < r.end)
+            || (self.head..end).any(pinned) { return Err(-16); }
+        // Shrinking already releases a suffix. Growth needs a sparse chain
+        // because the adjacent shared pages may belong to another file.
+        if length < self.length { return Ok(()); }
+        if pages.saturating_add(additional) > pool.available { return Err(-28); }
+        let mut head = NONE;
+        for (logical, source) in (self.head..end).enumerate().rev() {
+            head = pool.take(logical, head);
+            let remaining = self.length.saturating_sub(logical.saturating_mul(BLOCK));
+            pool.copy_block(source, head, remaining);
+            pool.release(source);
+        }
+        self.head = head;
+        self.cursor = NONE;
+        Ok(())
+    }
     pub(crate) fn resize<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, length: usize) -> Result<(), i64> {
-        if self.head < TmpfsBlocks::<N>::RESERVED && length != self.length { return Err(-16); }
         if length > i64::MAX as usize { return Err(-27); }
+        self.prepare_resize(pool, length, 0, super::is_file_page_mapped)?;
         if length < self.length {
             self.release_from(pool, length.div_ceil(BLOCK));
             let tail = length % BLOCK;
@@ -331,8 +360,14 @@ impl TemporaryFile {
 
     fn reserve<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, start: usize, end: usize,
         mut visit: impl FnMut(usize, &[AtomicU8; BLOCK])) -> Result<(), i64> {
-        if self.head < TmpfsBlocks::<N>::RESERVED && end > self.length { return Err(-16); }
         let range = start / BLOCK..end.div_ceil(BLOCK);
+        if end > self.length && self.head < TmpfsBlocks::<N>::RESERVED {
+            // Charge the promoted prefix and only the new blocks touched by
+            // this write. A sparse seek past EOF leaves the gap unallocated.
+            let first = range.start.max(self.length.div_ceil(BLOCK));
+            let additional = range.end.saturating_sub(first);
+            self.prepare_resize(pool, end, additional, super::is_file_page_mapped)?;
+        }
         let (mut previous, mut current) = self.seek(pool, range.start);
         let mut needed = range.len();
         let mut index = current;
@@ -605,4 +640,48 @@ fn runtime_budget_is_shared_by_files_and_recovered_on_truncate() {
     let mut empty = TmpfsBlocks::<1>::new(Box::new(TmpfsStorage::empty()));
     empty.limit_pages(0).unwrap();
     assert_eq!(a.write(&mut empty, 0, &[4]), Err(-28));
+}
+
+#[test]
+#[cfg(large_tmpfs)]
+fn unmapped_file_can_grow_and_return_to_sparse_storage() {
+    if FILE_PAGES == 0 { return; }
+    let mut pool = TmpfsBlocks::<{ FILE_PAGES + 1 }>::new(Box::new(TmpfsStorage::empty()));
+    let mut file = TemporaryFile::empty();
+    file.write(&mut pool, BLOCK - 2, b"x").unwrap();
+    assert_eq!(file.map(&mut pool, 0, BLOCK - 1, |_| false), Ok(0));
+    assert_eq!(file.resize(&mut pool, BLOCK * 2), Err(-16));
+    pool.received_next(0);
+    assert_eq!(file.prepare_resize(&mut pool, BLOCK * 2, 0, |_| true), Err(-16));
+    pool.data.bytes[0][BLOCK - 2].store(7, Relaxed);
+    pool.data.bytes[0][BLOCK - 1].store(99, Relaxed);
+    file.resize(&mut pool, BLOCK * 2).unwrap();
+    let mut pair = [1; 2];
+    assert_eq!(file.read(&pool, BLOCK - 2, &mut pair), 2);
+    assert_eq!(pair, [7, 0]);
+    assert_eq!(pool.free_run(FILE_PAGES, |_| false), Some(0));
+    file.resize(&mut pool, 0).unwrap();
+    assert_eq!(pool.available, 1);
+}
+
+#[test]
+#[cfg(large_tmpfs)]
+fn extending_a_former_mapping_reserves_the_entire_write_before_copying() {
+    if FILE_PAGES == 0 { return; }
+    let mut pool = TmpfsBlocks::<{ FILE_PAGES + 2 }>::new(Box::new(TmpfsStorage::empty()));
+    let mut file = TemporaryFile::empty();
+    file.write(&mut pool, 0, b"x").unwrap();
+    file.map(&mut pool, 0, 1, |_| false).unwrap();
+    assert_eq!(file.write(&mut pool, BLOCK, b"y"), Err(-16));
+    pool.received_next(0);
+    assert_eq!(file.allocate(&mut pool, BLOCK, BLOCK * 2), Err(-28));
+    assert_eq!(file.len(), 1);
+    assert_eq!(pool.available, 2);
+    file.write(&mut pool, 4 * BLOCK, b"z").unwrap();
+    assert_eq!(pool.available, 0);
+    let mut byte = [0];
+    for (offset, expected) in [(0, b'x'), (BLOCK, 0), (4 * BLOCK, b'z')] {
+        assert_eq!(file.read(&pool, offset, &mut byte), 1);
+        assert_eq!(byte, [expected]);
+    }
 }

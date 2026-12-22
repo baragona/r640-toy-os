@@ -91,13 +91,7 @@ impl SocketService<'_> {
             FCHMOD => self.files.fchmod(fd, b as u32),
             FALLOCATE => self.files.allocate(fd, b as i64, c as i64),
             MAP_TMPFS if body.is_empty() => {
-                self.files.map_file(self.endpoint_index, fd, b as usize, c, |page| {
-                    SharedMappings::socket_endpoint(page % SOCKET_ENDPOINTS)
-                        .socket_control()
-                        .mapped_files()[page / SOCKET_ENDPOINTS]
-                        .load(core::sync::atomic::Ordering::Acquire)
-                        != 0
-                })
+                self.files.map_file(self.endpoint_index, fd, b as usize, c, crate::file_storage::is_file_page_mapped)
             }
             FTRUNCATE => self.files.truncate(fd, b),
             _ => -38,
