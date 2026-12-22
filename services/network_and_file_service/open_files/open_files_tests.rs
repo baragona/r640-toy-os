@@ -1148,6 +1148,29 @@ fn queued_and_inherited_file_references_survive_table_replacement() {
 }
 
 #[test]
+fn independent_fifo_opens_scale_with_files_and_descriptors() {
+    let mut files = OpenFiles::new();
+    let dir = u64::from(AT_FDCWD);
+    let count = TEMP_FILES.min(crate::descriptor_layout::N);
+    let mut handles = Vec::new();
+    for i in 0..count {
+        let path = format!("/tmp/p{i}");
+        assert_eq!(files.make_fifo(dir, path.as_bytes(), 0o10600), 0);
+        let fd = files.create_temp(dir, path.as_bytes(), 2 | 0x800, 0).unwrap();
+        assert!(fd >= 0, "opening FIFO {i} returned {fd}");
+        let fd = u64::try_from(fd).unwrap();
+        assert_eq!(files.write(fd, &i.to_ne_bytes()), Ok(size_of::<usize>()));
+        handles.push(fd);
+    }
+    for (i, fd) in handles.into_iter().enumerate().rev() {
+        let mut bytes = [0; size_of::<usize>()];
+        assert_eq!(files.read(fd, &mut bytes), Ok(size_of::<usize>()));
+        assert_eq!(usize::from_ne_bytes(bytes), i);
+        assert_eq!(files.close(fd), 0);
+    }
+}
+
+#[test]
 fn fifo_names_outlive_buffers_and_unlinked_handles_keep_their_bytes() {
     let mut files = OpenFiles::new();
     let dir = u64::from(AT_FDCWD);

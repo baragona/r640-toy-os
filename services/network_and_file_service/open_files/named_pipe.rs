@@ -6,11 +6,16 @@
 const CAPACITY: usize = 4096; // Linux PIPE_BUF
 pub(super) struct NamedPipe {
     queue: toy_ipc::pipe_queue::PipeQueue<CAPACITY>,
+    reserved: bool,
     pub opened: [u64; 2],
 }
 
 impl NamedPipe {
-    pub(crate) const fn new() -> Self { Self { queue: toy_ipc::pipe_queue::PipeQueue::EMPTY, opened: [0; 2] } }
+    pub(crate) const fn new() -> Self { Self { queue: toy_ipc::pipe_queue::PipeQueue::EMPTY, reserved: false, opened: [0; 2] } }
+
+    pub(super) fn reserve(&mut self) -> bool {
+        !core::mem::replace(&mut self.reserved, true)
+    }
 
     pub(crate) fn read(&mut self, dst: &mut [u8], has_writer: bool) -> Result<usize, i64> {
         self.queue.read_pipe(dst, has_writer)
@@ -23,7 +28,11 @@ impl NamedPipe {
 
     pub(crate) fn readable(&self) -> bool { self.queue.is_readable() == Some(true) }
     pub(crate) fn writable(&self) -> bool { self.queue.is_writable() == Some(true) }
-    pub(crate) fn clear(&mut self) { self.queue.discard(); }
+    pub(crate) fn clear(&mut self) {
+        self.queue.discard();
+        self.opened = [0; 2];
+        self.reserved = false;
+    }
 }
 
 #[test]

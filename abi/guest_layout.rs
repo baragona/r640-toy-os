@@ -125,6 +125,7 @@ const fn mounted(size: Option<&str>) -> bool {
     matches!(size, Some(value) if !value.is_empty())
 }
 pub const LARGE_SERVICE_STACK: bool = FORK_VM_COUNT != 0
+    || CORE_THREADS > 1
     || RUNTIME_TMPFS_PAGES != 0
     || EVENT_STORAGE_BYTES > 256 * 1024
     || mounted(LAUNCH.workload_tmpfs_path)
@@ -182,6 +183,9 @@ const fn metadata_stack_bytes(files: usize) -> usize {
 // of the fixed low image when the service has a guarded stack grant.
 pub const STACK_SOCKET_BUFFERS: bool = LARGE_SERVICE_STACK
     && (SOCKET_PAYLOAD > 1024 || socket_buffer_bytes(SOCKET_ENDPOINTS, PIPE_BUFFERS, SOCKET_PAYLOAD) >= 48 * 1024);
+// One open FIFO consumes one descriptor and one writable inode. Include
+// its atomic write buffer, cursors, open generations and allocation state.
+pub const NAMED_PIPE_BYTES: usize = 4096 + 32;
 const fn stack_with_metadata(units: usize) -> usize {
     let wide = LAUNCH.workload_tmpfs_path_bytes.resolve(112, 256) > 112 || STACK_SOCKET_BUFFERS;
     let base = maximum(&[metadata_stack_bytes(units), if wide { 2 << 20 } else { 1 << 20 }]);
@@ -190,7 +194,8 @@ const fn stack_with_metadata(units: usize) -> usize {
     // well as event objects, whose budget is shared across processes.
     // The stack guard policy leaves half the stack for nested calls.
     // Account for both live copies of the per-object descriptor batches.
-    let tables = QUEUED_RIGHTS_BYTES + PROCESS_TABLES * EVENT_DESCRIPTORS * 128;
+    let named_pipes = EVENT_DESCRIPTORS * NAMED_PIPE_BYTES;
+    let tables = QUEUED_RIGHTS_BYTES + PROCESS_TABLES * EVENT_DESCRIPTORS * 128 + named_pipes;
     // Each connection can carry two outbound TCP states and listener state.
     let stream_bytes = (1 + EXTRA_STREAM_CONNECTIONS) * 8192;
     service_stack_bytes(base, SOCKET_STACK_RESERVE + 2 * (EVENT_STORAGE_BYTES + tables + stream_bytes))

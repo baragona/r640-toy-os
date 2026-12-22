@@ -15,10 +15,11 @@ const MAX_SYMLINKS: usize = 40; // Linux follows this many across the entire pat
 const UNNAMED_FILE_BIT: u64 = 0o20000000;
 const O_TMPFILE: u64 = UNNAMED_FILE_BIT | 0o200000; // Linux also requires O_DIRECTORY.
 use tmpfs_file_storage::FifoState;
-use crate::shared_memory_mappings::guest_memory_layout::MAX_FORK_VMS_PER_BANK;
+use crate::descriptor_layout::N as DESCRIPTOR_BUDGET;
 
 // Reserve payloads for concurrent opens. Closed FIFOs cost only an inode.
-const NAMED_PIPES: usize = if TEMP_FILES == 0 { 0 } else { 2 + MAX_FORK_VMS_PER_BANK };
+const NAMED_PIPES: usize = if TEMP_FILES < DESCRIPTOR_BUDGET { TEMP_FILES } else { DESCRIPTOR_BUDGET };
+const _: () = assert!(size_of::<named_pipe::NamedPipe>() <= toy_abi::guest_layout::NAMED_PIPE_BYTES);
 struct WritableStorage {
     blocks: FileBacking<tmpfs_file_storage::TmpfsStorage<BACKING_BLOCKS>>,
 }
@@ -685,9 +686,7 @@ impl OpenFiles {
         let pipe = match state {
             FifoState::Open(pipe) => pipe,
             FifoState::Closed => {
-                let pipe = (0..NAMED_PIPES).find(|&p|
-                    !self.temporary.iter().any(|f| f.fifo == Some(FifoState::Open(p))))
-                    .ok_or(-23i64)?;
+                let pipe = self.pipes.iter_mut().position(named_pipe::NamedPipe::reserve).ok_or(-23i64)?;
                 self.temporary[inode].fifo = Some(FifoState::Open(pipe));
                 pipe
             }
