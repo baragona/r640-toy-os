@@ -99,6 +99,31 @@ impl<const N: usize> TmpfsBlocks<N> {
             self.data.links[i].next.load(Relaxed) != 0 || pinned(i)
         })
     }
+    fn initialize_run(&mut self, first: usize, start: usize, end: usize) {
+        for i in start..end {
+            for byte in &self.data.bytes[i] { byte.store(0, Relaxed); }
+            self.data.links[i].logical.store(i - first, Relaxed);
+            let next = if i + 1 == end { NONE } else { i + 1 };
+            self.data.links[i].next.store(next, Relaxed);
+        }
+    }
+
+    // Existing mappings must keep their original physical pages. Claim the
+    // whole suffix only if no file, mapping or pending reply uses it.
+    fn extend_run(&mut self, first: usize, start: usize, end: usize,
+        pinned: impl Fn(usize) -> bool) -> Result<(), i64> {
+        if end > Self::RESERVED
+            || self.pending.iter().any(|r| !r.is_empty() && r.start < end && start < r.end)
+            || (start..end).any(|i| self.data.links.get(i).is_none_or(|link| link.next.load(Relaxed) != 0) || pinned(i))
+        {
+            return Err(-16);
+        }
+        self.initialize_run(first, start, end);
+        let last = self.data.links.get(start.saturating_sub(1)).ok_or(-27)?;
+        last.next.store(start, Relaxed);
+        Ok(())
+    }
+
     // reserve checks the entire operation against available before taking blocks.
     fn take(&mut self, logical: usize, next: usize) -> usize {
         let index = if self.released != NONE {
@@ -248,12 +273,7 @@ impl TemporaryFile {
         let pages = len.div_ceil(BLOCK);
         if self.head >= TmpfsBlocks::<N>::RESERVED {
             let first = pool.free_run(pages, pinned).ok_or(-12)?;
-            for i in first..first + pages {
-                for byte in &pool.data.bytes[i] { byte.store(0, Relaxed); }
-                pool.data.links[i].logical.store(i - first, Relaxed);
-                let next = if i + 1 == first + pages { NONE } else { i + 1 };
-                pool.data.links[i].next.store(next, Relaxed);
-            }
+            pool.initialize_run(first, first, first + pages);
             // Preserve any preallocated or written blocks and leave holes zero.
             let mut source = self.head;
             while source != NONE {
@@ -274,23 +294,34 @@ impl TemporaryFile {
         if self.head >= TmpfsBlocks::<N>::RESERVED || length == self.length { return Ok(()); }
         let pages = self.length.div_ceil(BLOCK);
         let end = self.head.checked_add(pages).ok_or(-27)?;
-        // Resizing inside the last page changes no translations. On shrink
-        // resize clears the discarded tail. On growth clear any padding
-        // written through an alias before exposing it as file data.
-        if length.div_ceil(BLOCK) == pages {
-            if length < self.length { return Ok(()); }
+        let new_pages = length.div_ceil(BLOCK);
+        if new_pages != pages {
+            // A reply in flight still describes the original range.
+            if pool.pending.iter().any(|r| !r.is_empty() && r.start < end && self.head < r.end) {
+                return Err(-16);
+            }
+            let new_end = self.head.checked_add(new_pages).ok_or(-27)?;
+            if new_pages < pages {
+                // Only the discarded suffix needs to be unpinned.
+                return if (new_end..end).any(pinned) { Err(-16) } else { Ok(()) };
+            }
+            if !(self.head..end).any(&pinned) {
+                return self.demote(pool, end, pages, additional);
+            }
+            pool.extend_run(self.head, end, new_end, pinned)?;
+        }
+        // Never expose padding written through an alias as new file data.
+        if length > self.length && !self.length.is_multiple_of(BLOCK) {
             let page = pool.data.bytes.get(end.saturating_sub(1)).ok_or(-27)?;
-            let start = self.length % BLOCK;
-            for byte in page.iter().skip(start).take(length.saturating_sub(self.length)) {
+            for byte in page.iter().skip(self.length % BLOCK).take(length.saturating_sub(self.length)) {
                 byte.store(0, Relaxed);
             }
-            return Ok(());
         }
-        if pool.pending.iter().any(|r| !r.is_empty() && r.start < end && self.head < r.end)
-            || (self.head..end).any(pinned) { return Err(-16); }
-        // Shrinking already releases a suffix. Growth needs a sparse chain
-        // because the adjacent shared pages may belong to another file.
-        if length < self.length { return Ok(()); }
+        Ok(())
+    }
+
+    fn demote<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, end: usize,
+        pages: usize, additional: usize) -> Result<(), i64> {
         if pages.saturating_add(additional) > pool.available { return Err(-28); }
         let mut head = NONE;
         for (logical, source) in (self.head..end).enumerate().rev() {
@@ -304,8 +335,13 @@ impl TemporaryFile {
         Ok(())
     }
     pub(crate) fn resize<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, length: usize) -> Result<(), i64> {
+        self.resize_with_pins(pool, length, super::is_file_page_mapped)
+    }
+
+    fn resize_with_pins<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, length: usize,
+        pinned: impl Fn(usize) -> bool) -> Result<(), i64> {
         if length > i64::MAX as usize { return Err(-27); }
-        self.prepare_resize(pool, length, 0, super::is_file_page_mapped)?;
+        self.prepare_resize(pool, length, 0, pinned)?;
         if length < self.length {
             self.release_from(pool, length.div_ceil(BLOCK));
             let tail = length % BLOCK;
@@ -753,4 +789,46 @@ fn shrinking_inside_a_mapped_page_keeps_aliases_and_discards_the_tail() {
     let mut tail = [0; 2];
     assert_eq!(file.read(&pool, BLOCK - 2, &mut tail), 2);
     assert_eq!(tail, [b'a', 0]);
+}
+
+#[test]
+#[cfg(large_tmpfs)]
+fn live_mapping_can_extend_into_free_frames_without_moving_the_prefix() {
+    if FILE_PAGES < 2 { return; }
+    let mut pool = TmpfsBlocks::<{ FILE_PAGES + 1 }>::new(Box::new(TmpfsStorage::empty()));
+    let mut file = TemporaryFile::empty();
+    file.write(&mut pool, 0, b"x").unwrap();
+    assert_eq!(file.map(&mut pool, 0, 1, |_| false), Ok(0));
+    pool.release_replies(|_| true);
+    pool.data.bytes[0][1].store(99, Relaxed);
+    pool.data.bytes[1][0].store(98, Relaxed);
+    pool.pending[1] = 1..2;
+    let pinned = |i| i == 0;
+    let length = BLOCK + 1;
+    assert_eq!(file.resize_with_pins(&mut pool, length, pinned), Err(-16));
+    assert_eq!(pool.data.bytes[0][1].load(Relaxed), 99);
+    assert_eq!(pool.data.bytes[1][0].load(Relaxed), 98);
+    pool.release_replies(|_| true);
+    assert_eq!(file.resize_with_pins(&mut pool, length, |_| true), Err(-16));
+    let mut neighbor = TemporaryFile::empty();
+    neighbor.resize(&mut pool, BLOCK).unwrap();
+    assert_eq!(neighbor.map(&mut pool, 1, BLOCK, pinned), Ok(1));
+    pool.release_replies(|_| true);
+    neighbor.write(&mut pool, 0, b"z").unwrap();
+    assert_eq!(file.resize_with_pins(&mut pool, length, pinned), Err(-16));
+    assert_eq!(pool.data.bytes[1][0].load(Relaxed), b'z');
+    assert_eq!(file.len(), 1);
+    neighbor.resize(&mut pool, 0).unwrap();
+    assert_eq!(file.resize_with_pins(&mut pool, length, pinned), Ok(()));
+    assert_eq!(file.map(&mut pool, 0, length, pinned), Ok(0));
+    assert_eq!(pool.available, 1);
+    assert_eq!(pool.data.bytes[0][0].load(Relaxed), b'x');
+    assert_eq!(pool.data.bytes[0][1].load(Relaxed), 0);
+    assert_eq!(pool.data.bytes[1][0].load(Relaxed), 0);
+    file.write(&mut pool, BLOCK, b"y").unwrap();
+    assert_eq!(pool.data.bytes[1][0].load(Relaxed), b'y');
+    pool.release_replies(|_| true);
+    assert_eq!(file.resize_with_pins(&mut pool, BLOCK, |_| true), Err(-16));
+    assert_eq!(file.resize_with_pins(&mut pool, BLOCK, pinned), Ok(()));
+    assert_eq!(pool.free_run(1, pinned), Some(1));
 }

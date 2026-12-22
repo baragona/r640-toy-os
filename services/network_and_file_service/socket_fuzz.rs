@@ -2060,6 +2060,16 @@ fn shared_file_mappings(service: &mut sockets::SocketService<'_>) {
         let pin = &shared_memory_mappings::SOCKET_CALL[1].mapped_files()[0];
         pin.store(1, Relaxed);
         assert_eq!(request(service, 0, open(0x202), path).0, -16);
+        if shared_memory_mappings::guest_memory_layout::FILE_PAGES >= 3 {
+            // A write can grow the file past a live mapping. Removing the new
+            // page must leave the mapped prefix at the same frame numbers.
+            let write = [service_request_encoding::PWRITE, rw, len, 1];
+            let read = [service_request_encoding::PREAD, ro, len, 1];
+            assert_eq!(request(service, 0, write, b"z").0, 1);
+            assert_eq!(request(service, 0, read, &[]), (1, vec![b'z']));
+            assert_eq!(request(service, 0, [service_request_encoding::FTRUNCATE, rw, len, 0], &[]).0, 0);
+            assert_eq!(request(service, 0, map(rw), &[]), (0, vec![]));
+        }
         pin.store(0, Relaxed);
         assert_eq!(request(service, 0, [service_request_encoding::UNLINK, 0, 0, 0], path).0, 0);
         assert_eq!(request(service, 0, map(ro), &[]).0, -13);
