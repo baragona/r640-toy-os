@@ -368,7 +368,6 @@ impl OpenFiles {
         for descriptor in self.handles[child_table].iter().flatten() {
             self.references[usize::from(descriptor.description)] += 1;
         }
-        self.reclaim_unlinked();
         fork.copy(&mut self.masks);
         fork.copy(&mut self.directories);
     }
@@ -575,7 +574,10 @@ impl OpenFiles {
     fn release_reference(&mut self, id: u16) {
         let i = usize::from(id);
         self.references[i] -= 1;
-        if self.references[i] == 0 { self.descriptions[i] = None; }
+        if self.references[i] != 0 { return; }
+        if let Some(OpenDescription { node: FileNode::Temporary(index), .. }) = self.descriptions[i].take() {
+            self.reclaim_inode(index);
+        }
     }
     fn clear_handles(&mut self, process: usize) {
         for i in 0..HANDLE_COUNT {
@@ -615,18 +617,24 @@ impl OpenFiles {
         self.temporary.iter().position(|file| file.name() == name)
     }
 
-    fn reclaim_unlinked(&mut self) {
-        for (index, file) in self.temporary.iter_mut().enumerate() {
-            if (file.fifo.is_some() || file.len() != 0 && file.name().is_empty()) &&
-                !self.descriptions.iter().flatten().any(|h| h.node == FileNode::Temporary(index)) {
-                if let Some(FifoState::Open(pipe)) = file.fifo {
-                    self.pipes[pipe].clear();
-                    file.fifo = Some(FifoState::Closed);
-                }
-                if file.name().is_empty() { file.clear_contents(&mut self.blocks); }
-            }
-        }
+    fn has_open_description(&self, index: usize) -> bool {
+        self.descriptions.iter().flatten().any(|h| h.node == FileNode::Temporary(index))
     }
+
+    // Only unlink, replacement and the final release of an open description
+    // can make this inode reclaimable. Independent opens still own it.
+    fn reclaim_inode(&mut self, index: usize) {
+        let Some(file) = self.temporary.get(index) else { return };
+        if file.fifo.is_none() && !file.name().is_empty() { return; }
+        if self.has_open_description(index) { return; }
+        let Some(file) = self.temporary.get_mut(index) else { return };
+        if let Some(FifoState::Open(pipe)) = file.fifo {
+            self.pipes[pipe].clear();
+            file.fifo = Some(FifoState::Closed);
+        }
+        if file.name().is_empty() { file.clear_contents(&mut self.blocks); }
+    }
+
     fn temporary_parent_exists(&self, path: &[u8]) -> bool {
         let Some(index) = path.iter().rposition(|&b| b == b'/') else { return false; };
         let parent = &path[..index];
@@ -718,7 +726,7 @@ impl OpenFiles {
 
     fn free_inode(&self) -> Option<usize> {
         self.temporary.iter().take(self.writable_files).enumerate().position(|(i, file)| file.name().is_empty()
-            && !self.descriptions.iter().flatten().any(|h| h.node == FileNode::Temporary(i)))
+            && !self.has_open_description(i))
     }
 
     fn open_unnamed(&mut self, path: &[u8], flags: u64, mode: u32) -> i64 {
@@ -886,7 +894,6 @@ impl OpenFiles {
     }
     pub(crate) fn drop_file(&mut self, id: u16) {
         self.release_reference(id);
-        self.reclaim_unlinked();
     }
 
     pub(crate) fn redirect_low(&mut self, source: u64, destination: u64, cloexec: bool) -> Option<i64> {
@@ -908,7 +915,6 @@ impl OpenFiles {
         let Some(handle) = self.descriptions[index] else { return -9; };
         self.release_reference(entry.description);
         self.locks.release(self.process, Some(handle.node.inode()));
-        if matches!(handle.node, FileNode::Temporary(_)) { self.reclaim_unlinked(); }
         0
     }
     fn descriptor(&self, fd: u64) -> Option<DescriptorEntry<u16>> {
@@ -1243,7 +1249,6 @@ impl OpenFiles {
     }
     pub(crate) fn drop_process_files(&mut self) {
         self.clear_handles(self.process);
-        self.reclaim_unlinked();
         self.release_process_locks(self.process);
     }
     pub(crate) fn reset_process(&mut self, process: usize) -> Option<()> {
@@ -1403,7 +1408,7 @@ impl OpenFiles {
         }
         if let Some(i) = replaced {
             self.temporary[i].unlink();
-            self.reclaim_unlinked();
+            self.reclaim_inode(i);
         }
         0
     }
@@ -1425,7 +1430,7 @@ impl OpenFiles {
     pub(crate) fn unlink(&mut self, path: &[u8]) -> i64 {
         if let Some(i) = self.writable_file_key(path).and_then(|key| self.temporary_index(key)) {
             self.temporary[i].unlink();
-            self.reclaim_unlinked();
+            self.reclaim_inode(i);
             return 0;
         }
         if mount_for_child(path).is_some() {

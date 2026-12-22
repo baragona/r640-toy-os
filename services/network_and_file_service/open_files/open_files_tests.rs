@@ -1505,3 +1505,25 @@ fn unlinked_file_budget_follows_queued_rights_across_process_exit() {
     }
     assert_eq!(create(&mut files), Some(FILE_FD as i64));
 }
+
+#[test]
+fn independent_open_keeps_unlinked_inode_after_queued_right_is_dropped() {
+    let mut files = OpenFiles::new();
+    files.writable_files = 1;
+    let cwd = u64::from(AT_FDCWD);
+    let path = b"/tmp/held";
+    let create = |files: &mut OpenFiles| files.create_temp(cwd, path, 0xc2, 0o600);
+    assert_eq!(create(&mut files), Some(FILE_FD as i64));
+    assert_eq!(files.pwrite(FILE_FD, 0, b"x"), Ok(1));
+    let held = files.hold_file(FILE_FD).unwrap();
+    files.drop_process_files();
+    let reader = u64::try_from(files.create_temp(cwd, path, 0, 0).unwrap()).unwrap();
+    assert_eq!(files.unlink(path), 0);
+    files.drop_file(held);
+    assert_eq!(create(&mut files), Some(-28));
+    let mut byte = [0];
+    assert_eq!(files.pread(reader, 0, &mut byte), Ok(1));
+    assert_eq!(byte, *b"x");
+    files.drop_process_files();
+    assert_eq!(create(&mut files), Some(FILE_FD as i64));
+}
