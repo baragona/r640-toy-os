@@ -133,7 +133,6 @@ impl DescriptorRequest<'_> {
             _ if continuation && !self.can_continue => Err(-9),
             DUP2 if c & !SOCK_CLOEXEC != 0 || (fd == b && (distinct || c != 0)) => Err(-22),
             EPOLL_CREATE1 if c != 0 && b as i32 <= 0 => Err(-22),
-            FALLOCATE if body != [0; 4] => Err(-95),
             ACCEPT if c & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 => Err(-22),
             EPOLL_CTL if !matches!(b, 1..=3) => Err(-22),
             GETSOCKOPT if body != 4u32.to_le_bytes() => Err(-22),

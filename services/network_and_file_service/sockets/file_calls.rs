@@ -89,7 +89,16 @@ impl SocketService<'_> {
             FSYNC | FDATASYNC => self.files.sync(fd),
             FCHOWN => self.files.fchown(fd, b as u32, c as u32),
             FCHMOD => self.files.fchmod(fd, b as u32),
-            FALLOCATE => self.files.allocate(fd, b as i64, c as i64),
+            FALLOCATE => {
+                use crate::file_storage::tmpfs_file_storage::AllocationMode;
+                let mode = match body {
+                    [0, 0, 0, 0] => AllocationMode::Reserve,
+                    [3, 0, 0, 0] => AllocationMode::PunchHoleKeepSize,
+                    [16, 0, 0, 0] => AllocationMode::ZeroRange,
+                    _ => return Some(CallOutcome::Complete(-95)),
+                };
+                self.files.allocate(fd, b as i64, c as i64, mode)
+            }
             MAP_TMPFS if body.is_empty() => {
                 self.files.map_file(self.endpoint_index, fd, b as usize, c, crate::file_storage::is_file_page_mapped)
             }

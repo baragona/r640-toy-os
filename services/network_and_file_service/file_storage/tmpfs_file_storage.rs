@@ -164,6 +164,12 @@ pub(crate) enum FifoState {
     Open(usize),
 }
 
+pub(crate) enum AllocationMode {
+    Reserve,
+    PunchHoleKeepSize,
+    ZeroRange,
+}
+
 pub(crate) struct TemporaryFile {
     name: [u8; super::FILE_PATH_BYTES],
     name_len: usize,
@@ -411,10 +417,58 @@ impl TemporaryFile {
         Ok(())
     }
 
-    pub(crate) fn allocate<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, start: usize, length: usize) -> Result<(), i64> {
+    pub(crate) fn allocate<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, start: usize,
+        length: usize, mode: AllocationMode) -> Result<(), i64> {
         if length == 0 { return Err(-22); }
         let end = start.checked_add(length).filter(|&n| n <= i64::MAX as usize).ok_or(-27)?;
-        self.reserve(pool, start, end, |_, _| {})
+        match mode {
+            AllocationMode::Reserve => return self.reserve(pool, start, end, |_, _| {}),
+            AllocationMode::ZeroRange => self.reserve(pool, start, end, |logical, block| {
+                Self::zero_part(block, logical, start, end);
+            })?,
+            AllocationMode::PunchHoleKeepSize => {
+                if start >= self.length { return Ok(()); }
+                self.punch_hole(pool, start, end);
+            }
+        }
+        self.touch(pool);
+        Ok(())
+    }
+
+    fn zero_part(block: &[AtomicU8; BLOCK], logical: usize, start: usize, end: usize) {
+        let base = logical.saturating_mul(BLOCK);
+        for byte in block.iter().take(end.saturating_sub(base)).skip(start.saturating_sub(base)) {
+            byte.store(0, Relaxed);
+        }
+    }
+
+    fn punch_hole<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, start: usize, end: usize) {
+        // Sparse blocks can be returned immediately. A shared mapping needs
+        // the same contiguous frames until unmap, so zero them in place.
+        let mapped = self.head < TmpfsBlocks::<N>::RESERVED;
+        self.cursor = NONE;
+        let mut previous = NONE;
+        let mut current = self.head;
+        while let Some(link) = pool.data.links.get(current) {
+            let logical = link.logical.load(Relaxed);
+            if logical >= end.div_ceil(BLOCK) { break; }
+            if !mapped && (start.div_ceil(BLOCK)..end / BLOCK).contains(&logical) {
+                current = pool.release(current);
+                if let Some(prev) = pool.data.links.get(previous) {
+                    prev.next.store(current, Relaxed);
+                } else {
+                    self.head = current;
+                }
+            } else {
+                if logical >= start / BLOCK {
+                    if let Some(block) = pool.data.bytes.get(current) {
+                        Self::zero_part(block, logical, start, end);
+                    }
+                }
+                previous = current;
+                current = link.next.load(Relaxed);
+            }
+        }
     }
 
     fn reserve<const N: usize>(&mut self, pool: &mut TmpfsBlocks<N>, start: usize, end: usize,
@@ -521,17 +575,17 @@ fn reservations_charge_only_holes_and_fail_atomically() {
     let mut pool = TmpfsBlocks::<{ fixture_blocks(3) }>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     file.write(&mut pool, BLOCK, &[42]).unwrap();
-    assert_eq!(file.allocate(&mut pool, 0, 4 * BLOCK), Err(-28));
+    assert_eq!(file.allocate(&mut pool, 0, 4 * BLOCK, AllocationMode::Reserve), Err(-28));
     assert_eq!(file.len(), BLOCK + 1);
-    file.allocate(&mut pool, 0, 3 * BLOCK).unwrap();
-    file.allocate(&mut pool, 1, 2 * BLOCK).unwrap();
+    file.allocate(&mut pool, 0, 3 * BLOCK, AllocationMode::Reserve).unwrap();
+    file.allocate(&mut pool, 1, 2 * BLOCK, AllocationMode::Reserve).unwrap();
     let mut other = TemporaryFile::empty();
-    assert_eq!(other.allocate(&mut pool, 0, 1), Err(-28));
+    assert_eq!(other.allocate(&mut pool, 0, 1, AllocationMode::Reserve), Err(-28));
     let mut bytes = [1; 3];
     assert_eq!(file.read(&pool, BLOCK - 1, &mut bytes), 3);
     assert_eq!(bytes, [0, 42, 0]);
     file.resize(&mut pool, BLOCK).unwrap();
-    other.allocate(&mut pool, 0, 2 * BLOCK).unwrap();
+    other.allocate(&mut pool, 0, 2 * BLOCK, AllocationMode::Reserve).unwrap();
 }
 
 #[test]
@@ -740,7 +794,7 @@ fn extending_a_former_mapping_reserves_the_entire_write_before_copying() {
     file.map(&mut pool, 0, 1, |_| false).unwrap();
     assert_eq!(file.write(&mut pool, BLOCK, b"y"), Err(-16));
     pool.release_replies(|i| i == 0);
-    assert_eq!(file.allocate(&mut pool, BLOCK, BLOCK * 2), Err(-28));
+    assert_eq!(file.allocate(&mut pool, BLOCK, BLOCK * 2, AllocationMode::Reserve), Err(-28));
     assert_eq!(file.len(), 1);
     assert_eq!(pool.available, 2);
     file.write(&mut pool, 4 * BLOCK, b"z").unwrap();
@@ -831,4 +885,49 @@ fn live_mapping_can_extend_into_free_frames_without_moving_the_prefix() {
     assert_eq!(file.resize_with_pins(&mut pool, BLOCK, |_| true), Err(-16));
     assert_eq!(file.resize_with_pins(&mut pool, BLOCK, pinned), Ok(()));
     assert_eq!(pool.free_run(1, pinned), Some(1));
+}
+
+#[test]
+fn punching_a_hole_releases_only_whole_blocks_and_preserves_eof() {
+    use AllocationMode::{PunchHoleKeepSize, ZeroRange};
+    let mut pool = TmpfsBlocks::<{ fixture_blocks(4) }>::new(Box::new(TmpfsStorage::empty()));
+    let mut file = TemporaryFile::empty();
+    file.write(&mut pool, 0, &[7; BLOCK * 4]).unwrap();
+    assert_eq!(pool.available, 0);
+    file.allocate(&mut pool, BLOCK - 1, BLOCK * 2 + 2, PunchHoleKeepSize).unwrap();
+    assert_eq!(pool.available, 2);
+    assert_eq!(file.len(), BLOCK * 4);
+    let mut pair = [9; 2];
+    for (offset, expected) in [(BLOCK - 2, [7, 0]), (BLOCK, [0, 0]), (BLOCK * 3, [0, 7])] {
+        assert_eq!(file.read(&pool, offset, &mut pair), 2);
+        assert_eq!(pair, expected);
+    }
+    assert_eq!(file.allocate(&mut pool, 0, BLOCK * 5, ZeroRange), Err(-28));
+    assert_eq!(file.len(), BLOCK * 4);
+    assert_eq!(file.read(&pool, 0, &mut pair), 2);
+    assert_eq!(pair, [7; 2]);
+    file.allocate(&mut pool, 0, BLOCK * 5, PunchHoleKeepSize).unwrap();
+    assert_eq!(pool.available, 4);
+    file.allocate(&mut pool, BLOCK * 5, 1, ZeroRange).unwrap();
+    assert_eq!(pool.available, 3);
+    assert_eq!(file.len(), BLOCK * 5 + 1);
+    assert_eq!(file.read(&pool, BLOCK * 5 - 1, &mut pair), 2);
+    assert_eq!(pair, [0; 2]);
+}
+
+#[test]
+#[cfg(large_tmpfs)]
+fn hole_punch_keeps_shared_aliases_coherent() {
+    if FILE_PAGES == 0 { return; }
+    let mut pool = TmpfsBlocks::<{ FILE_PAGES + 1 }>::new(Box::new(TmpfsStorage::empty()));
+    let mut file = TemporaryFile::empty();
+    file.write(&mut pool, 0, &[1; BLOCK]).unwrap();
+    let page = file.map(&mut pool, 0, BLOCK, |_| false).unwrap();
+    file.allocate(&mut pool, 0, BLOCK, AllocationMode::PunchHoleKeepSize).unwrap();
+    assert!(pool.data.bytes[page].iter().all(|byte| byte.load(Relaxed) == 0));
+    assert_eq!(file.map(&mut pool, 1, BLOCK, |_| true), Ok(page));
+    pool.data.bytes[page][0].store(5, Relaxed);
+    let mut data = [0];
+    assert_eq!(file.read(&pool, 0, &mut data), 1);
+    assert_eq!(data, [5]);
 }

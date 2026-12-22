@@ -2033,6 +2033,13 @@ fn shared_file_mappings(service: &mut sockets::SocketService<'_>) {
         let open = |flags| [service_request_encoding::OPENAT, (-100i64) as u64, 0o600, flags];
         let rw = u64::try_from(request(service, 0, open(0xc2), path).0).unwrap();
         let ro = u64::try_from(request(service, 0, open(0), path).0).unwrap();
+        use service_request_encoding::{FALLOCATE, PREAD, PWRITE};
+        assert_eq!(request(service, 0, [PWRITE, rw, 0, 4], b"abcd").0, 4);
+        assert_eq!(request(service, 0, [FALLOCATE, rw, 1, 1], &16u32.to_le_bytes()).0, 0);
+        assert_eq!(request(service, 0, [FALLOCATE, rw, 2, 1], &3u32.to_le_bytes()).0, 0);
+        assert_eq!(request(service, 0, [PREAD, ro, 0, 5], &[]), (4, b"a\0\0d".to_vec()));
+        assert_eq!(request(service, 0, [FALLOCATE, ro, 0, 4], &3u32.to_le_bytes()).0, -9);
+        assert_eq!(request(service, 0, [FALLOCATE, rw, 0, 4], &[3]).0, -95);
         let len = 8192;
         assert_eq!(request(service, 0, [service_request_encoding::FTRUNCATE, rw, len, 0], &[]).0, 0);
         let map = |fd| [service_request_encoding::MAP_TMPFS, fd, len, 3];

@@ -1279,13 +1279,13 @@ impl OpenFiles {
     fn release_process_locks(&mut self, process: usize) {
         self.locks.release(process, None);
     }
-    pub(crate) fn allocate(&mut self, fd: u64, offset: i64, length: i64) -> i64 {
+    pub(crate) fn allocate(&mut self, fd: u64, offset: i64, length: i64, mode: tmpfs_file_storage::AllocationMode) -> i64 {
         if offset < 0 || length <= 0 { return -22; }
         let h = match self.handle(fd) { Ok(h) => h, Err(e) => return e };
         if !h.writable() { return -9; }
         let FileNode::Temporary(i) = h.node else { return -95; };
         if self.temporary[i].fifo.is_some() { return -29; }
-        self.temporary[i].allocate(&mut self.blocks, offset as usize, length as usize).err().unwrap_or(0)
+        self.temporary[i].allocate(&mut self.blocks, offset as usize, length as usize, mode).err().unwrap_or(0)
     }
     pub(crate) fn next_request(&mut self, wall_ms: u64, acknowledged: impl Fn(usize) -> bool) {
         self.blocks.release_replies(acknowledged);
