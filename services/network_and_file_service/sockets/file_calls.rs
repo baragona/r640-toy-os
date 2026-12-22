@@ -94,7 +94,7 @@ impl SocketService<'_> {
                 self.files.map_file(self.endpoint_index, fd, b as usize, c, |page| {
                     SharedMappings::socket_endpoint(page % SOCKET_ENDPOINTS)
                         .socket_control()
-                        .mapped_files[page / SOCKET_ENDPOINTS]
+                        .mapped_files()[page / SOCKET_ENDPOINTS]
                         .load(core::sync::atomic::Ordering::Acquire)
                         != 0
                 })

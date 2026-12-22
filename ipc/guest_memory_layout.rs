@@ -103,7 +103,7 @@ const fn mount_pages(mib: Option<&str>) -> usize {
 // One x86-64 leaf table covers the gap below the executable.
 pub const DEFAULT_SHARED_MEMORY_PAGES: usize = 4096 / size_of::<u64>();
 const FILE_REF_CAPACITY: usize = {
-    let counters = RPC_SPARE_BYTES / size_of::<AtomicU32>() * SOCKET_ENDPOINTS;
+    let counters = DIRECTION_WORDS * SOCKET_ENDPOINTS;
     let limit = u16::MAX as usize;
     if counters < limit { counters } else { limit }
 };
@@ -133,11 +133,17 @@ const PATH_BYTES: usize = 256;
 const FILE_REFS: usize = FILE_PAGES.div_ceil(SOCKET_ENDPOINTS);
 // Keep every byte addressable, including the unused tail. Guest writers
 // can fill padding too. Group fields by alignment and reject any hidden gap.
-const RPC_SPARE_BYTES: usize = 4096
+// SocketCall and SocketReturn are distinct pages. Only calls carry mapping
+// pins, and only replies hold image descriptors. Give each direction the
+// entire word budget so increasing one table cannot crowd out the other.
+const DIRECTION_BYTES: usize = 4096
     - 8 * (3 + DESCRIPTIONS_PER_PAGE)
-    - 4 * (9 + DESCRIPTIONS_PER_PAGE + PACKAGE_HANDLES * TABLES_PER_PAGE)
+    - 4 * 9
     - RPC_FRAME_BYTES - PATH_BYTES - 7;
-const RPC_RESERVED_BYTES: usize = RPC_SPARE_BYTES - size_of::<AtomicU32>() * FILE_REFS;
+const DIRECTION_WORDS: usize = DIRECTION_BYTES / size_of::<AtomicU32>();
+const RPC_RESERVED_BYTES: usize = DIRECTION_BYTES % size_of::<AtomicU32>();
+const _: () = assert!(DESCRIPTIONS_PER_PAGE + PACKAGE_HANDLES * TABLES_PER_PAGE <= DIRECTION_WORDS);
+const _: () = assert!(DIRECTION_WORDS.checked_sub(FILE_REFS).is_some());
 #[repr(C, align(4096))]
 pub struct RpcPage {
     published: AtomicU32,
@@ -146,8 +152,7 @@ pub struct RpcPage {
     pub realtime_ms: AtomicU64, // Service wall clock, published on endpoint zero.
     pub monotonic_ms: AtomicU64, // Monitor-written while waiting for readiness or an outbound connection.
     package_descriptions: [AtomicU64; DESCRIPTIONS_PER_PAGE],
-    package_references: [AtomicU32; DESCRIPTIONS_PER_PAGE],
-    package_handles: [[AtomicU32; PACKAGE_HANDLES]; TABLES_PER_PAGE],
+    direction_words: [AtomicU32; DIRECTION_WORDS],
     length: AtomicU32,
     pub inherited_pid: AtomicU32, // reply page: file descriptors installed by the service
     pub fork_vm_program: PublishedValue<AtomicU32>, // one-based executable grant, zero before exec
@@ -157,7 +162,6 @@ pub struct RpcPage {
     pub vfork_generation: PublishedValue<AtomicU32>, // child borrowing this process address space, including its exec phase
     pub file_table: PublishedValue<AtomicU16>,
     pub fork_parent_table: PublishedValue<AtomicU16>,
-    pub mapped_files: [AtomicU32; FILE_REFS],
     payload: [AtomicU8; RPC_FRAME_BYTES],
     pub canary: AtomicU8,
     pub writer_closed: AtomicU8,
@@ -168,6 +172,11 @@ pub struct RpcPage {
 const _: () = assert!(core::mem::size_of::<RpcPage>() == 4096);
 const _: () = assert!(core::mem::offset_of!(RpcPage, reserved) + RPC_RESERVED_BYTES == 4096);
 impl RpcPage {
+    /// Mapping reference counts on the monitor-owned socket call page.
+    pub fn mapped_files(&self) -> &[AtomicU32] {
+        self.direction_words.split_at(FILE_REFS).0
+    }
+
     // Host diagnostics consume the existing frame fields in a private VM.
     pub const FRAME_OFFSETS: [usize; 4] = [
         core::mem::offset_of!(Self, published), core::mem::offset_of!(Self, acknowledged),
@@ -185,11 +194,10 @@ impl RpcPage {
         for word in [&self.published, &self.acknowledged, &self.length, &self.inherited_pid,
                      &*self.fork_vm_program, &*self.service_generation, &*self.exited_generation,
                      &*self.fork_generation, &*self.vfork_generation]
-            .into_iter().chain(&self.package_references).chain(self.package_handles.iter().flatten())
+            .into_iter().chain(&self.direction_words)
         {
             word.store(0, Relaxed);
         }
-        for word in &self.mapped_files { word.store(0, Relaxed); }
         for byte in [&self.canary, &self.writer_closed, &self.waiting_for_reply]
             .into_iter().chain(&self.payload).chain(&self.working_directory).chain(&self.reserved)
         {
@@ -220,7 +228,7 @@ impl RpcPage {
     pub const fn empty() -> Self {
         Self {
             working_directory: [const { AtomicU8::new(0) }; PATH_BYTES],
-            mapped_files: [const { AtomicU32::new(0) }; FILE_REFS],
+            direction_words: [const { AtomicU32::new(0) }; DIRECTION_WORDS],
             published: AtomicU32::new(0),
             acknowledged: AtomicU32::new(0),
             interrupted: AtomicU64::new(0),
@@ -237,9 +245,7 @@ impl RpcPage {
             exited_generation: PublishedValue::new(AtomicU32::new(0)),
             fork_generation: PublishedValue::new(AtomicU32::new(0)),
             vfork_generation: PublishedValue::new(AtomicU32::new(0)),
-            package_handles: [const { [const { AtomicU32::new(0) }; PACKAGE_HANDLES] }; TABLES_PER_PAGE],
             package_descriptions: [const { AtomicU64::new(0) }; DESCRIPTIONS_PER_PAGE],
-            package_references: [const { AtomicU32::new(0) }; DESCRIPTIONS_PER_PAGE],
             reserved: [const { AtomicU8::new(0) }; RPC_RESERVED_BYTES],
             realtime_ms: AtomicU64::new(0),
             monotonic_ms: AtomicU64::new(0),
@@ -251,7 +257,7 @@ fn retired_page_discards_messages_and_process_metadata() {
     let page = RpcPage::empty();
     page.published.store(1, Relaxed);
     page.payload[RPC_FRAME_BYTES - 1].store(42, Relaxed);
-    page.package_handles[0][0].store(5, Relaxed);
+    for word in &page.direction_words { word.store(5, Relaxed); }
     page.file_table.store(513, Relaxed);
     page.fork_parent_table.store(257, Relaxed);
     assert_eq!(page.file_table.load(Relaxed), 513);
@@ -264,7 +270,7 @@ fn retired_page_discards_messages_and_process_metadata() {
     assert_eq!(page.file_table.load(Relaxed), u16::MAX);
     assert_eq!(page.fork_parent_table.load(Relaxed), 0);
     assert_eq!(page.fork_generation.load(Relaxed), 0);
-    assert_eq!(page.package_handles[0][0].load(Relaxed), 0);
+    assert!(page.direction_words.iter().all(|word| word.load(Relaxed) == 0));
     assert!(page.payload.iter().chain(&page.working_directory).chain(&page.reserved)
         .all(|byte| byte.load(Relaxed) == 0));
 }

@@ -73,7 +73,7 @@ fn references(ram: &GuestRam, index: usize) -> &AtomicU32 {
     let page = index - FRAMES;
     let endpoint_index = page % guest_memory_layout::SOCKET_ENDPOINTS;
     &ram.rpc_endpoints().pages[super::RpcDirection::SocketCall.index() + endpoint_index]
-        .mapped_files[page / guest_memory_layout::SOCKET_ENDPOINTS]
+        .mapped_files()[page / guest_memory_layout::SOCKET_ENDPOINTS]
 }
 
 pub(super) struct SharedPageMappings {

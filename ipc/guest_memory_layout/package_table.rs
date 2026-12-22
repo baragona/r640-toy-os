@@ -33,13 +33,15 @@ impl<'a> PackageDescriptorPool<'a> {
     pub fn table(self, process: usize) -> Option<PackageTable<'a>> {
         if process >= PROCESS_TABLES { return None; }
         let (page, offset) = self.locate(process, TABLES_PER_PAGE)?;
-        Some(PackageTable { pool: self, handles: &page.package_handles[offset] })
+        let words = page.direction_words.get(DESCRIPTIONS_PER_PAGE..)?;
+        let (tables, _) = words.as_chunks::<PACKAGE_HANDLES>();
+        Some(PackageTable { pool: self, handles: tables.get(offset)? })
     }
 
     fn entry(self, index: usize) -> Option<(&'a AtomicU64, &'a AtomicU32)> {
         if index >= PACKAGE_DESCRIPTIONS { return None; }
         let (page, offset) = self.locate(index, DESCRIPTIONS_PER_PAGE)?;
-        Some((&page.package_descriptions[offset], &page.package_references[offset]))
+        Some((page.package_descriptions.get(offset)?, page.direction_words.get(offset)?))
     }
     /// Called with the single-threaded parent stopped and the child unpublished.
     pub fn inherit(&self, parent: usize, child_table: usize) -> Option<()> {
@@ -280,4 +282,29 @@ fn direct_replacement_preserves_an_unrelated_sparse_alias() {
     assert!(table.close(high));
     assert_eq!(table.lookup(direct), Some((7, 4)));
     assert!(table.close(direct));
+}
+
+#[test]
+fn socket_frames_preserve_call_pins_and_reply_descriptors() {
+    let call = RpcPage::empty();
+    let replies = PackageDescriptorPool::test_pages();
+    let rpc = RpcEndpoint { outbound: RpcDirection::SocketCall, own: &call, peer: &replies[0] };
+    let service = RpcEndpoint { outbound: RpcDirection::SocketReturn, own: rpc.peer, peer: rpc.own };
+    let table = PackageDescriptorPool::replies(&replies).table(0).unwrap();
+    let fd = table.open(17, true).unwrap();
+    for pin in rpc.socket_control().mapped_files() {
+        pin.store(7, Release);
+    }
+    assert!(rpc.send(&[1; 32 + SOCKET_PAYLOAD]));
+    assert!(service.send(&[2; 8 + SOCKET_PAYLOAD]));
+    let mut bytes = [0; RPC_FRAME_BYTES];
+    assert_eq!(service.receive(&mut bytes), ReceiveResult::Message(32 + SOCKET_PAYLOAD));
+    assert_eq!(rpc.receive(&mut bytes), ReceiveResult::Message(8 + SOCKET_PAYLOAD));
+    assert!(service.socket_control().mapped_files().iter().all(|pin| pin.load(Acquire) == 7));
+    call.reset_retired();
+    assert!(service.socket_control().mapped_files().iter().all(|pin| pin.load(Acquire) == 0));
+    assert_eq!(table.lookup(fd), Some((17, 0)));
+    assert_eq!(table.cloexec(fd), Some(true));
+    replies[0].reset_retired();
+    assert_eq!(table.lookup(fd), None);
 }
