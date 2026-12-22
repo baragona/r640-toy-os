@@ -90,6 +90,14 @@ impl<'a> RpcEndpoint<'a> {
         self.receive_from(dst, self.outbound.reverse())
     }
 
+    /// Acknowledge only after the caller has pinned or rejected the payload.
+    pub fn consume_reply<T>(&self, dst: &mut [u8], consume: impl FnOnce(&[u8]) -> T)
+        -> Result<Option<T>, byte_ring::InvalidRingPosition>
+    {
+        let source = self.outbound.reverse();
+        self.incoming().consume_frame(dst, &self.peer.length, |len| source.permits(len), consume)
+    }
+
     // Both endpoints of a private Ethernet pair publish raw transmit frames.
     // Physical NIC receive messages additionally carry the local MAC prefix.
     pub fn receive_ethernet_peer(&self, dst: &mut [u8]) -> ReceiveResult {

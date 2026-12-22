@@ -176,17 +176,27 @@ impl RingReader<'_> {
     pub fn read_frame(&self, dst: &mut [u8], length: &AtomicU32, permits: impl FnOnce(usize) -> bool)
         -> Result<Option<usize>, InvalidRingPosition>
     {
+        self.consume_frame(dst, length, permits, <[u8]>::len)
+    }
+
+    /// Keep the producer's storage reserved until the consumer has finished
+    /// with the snapshot, including references to any out-of-line payload.
+    pub fn consume_frame<T>(&self, dst: &mut [u8], length: &AtomicU32,
+        permits: impl FnOnce(usize) -> bool, consume: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, InvalidRingPosition> {
         let acknowledged = self.acknowledged.load(Relaxed);
         let published = RingEvent(self.published).observe();
         if published == acknowledged { return Ok(None); }
         let n = length.load(Relaxed) as usize;
         let valid = distance(published, acknowledged, 1) == Ok(1)
             && n <= self.bytes.len() && n <= dst.len() && permits(n);
-        if valid {
-            for (out, cell) in dst[..n].iter_mut().zip(self.bytes) { *out = cell.load(Relaxed); }
-        }
+        let result = if valid {
+            let frame = &mut dst[..n];
+            for (out, cell) in frame.iter_mut().zip(self.bytes) { *out = cell.load(Relaxed); }
+            Ok(Some(consume(frame)))
+        } else { Err(InvalidRingPosition) };
         RingEvent(self.acknowledged).publish(published);
-        if valid { Ok(Some(n)) } else { Err(InvalidRingPosition) }
+        result
     }
 
     fn pending(&self, acknowledged: u32) -> Result<usize, InvalidRingPosition> {

@@ -61,8 +61,7 @@ fn first_free_run(
 // zero-filled RAM, so building the socket service never copies it on the stack.
 pub(crate) struct TmpfsBlocks<const N: usize> {
     data: super::FileBacking<TmpfsStorage<N>>,
-    // Pages in an outstanding reply cannot be recycled before
-    // the client receives it. A new request on that endpoint proves receipt.
+    // Reserve reply pages until the monitor acknowledges pinning or rejection.
     pending: [core::ops::Range<usize>; PENDING],
     // Released blocks reuse their inode link until the next allocation.
     released: usize,
@@ -90,8 +89,10 @@ impl<const N: usize> TmpfsBlocks<N> {
             self.modification_ns = self.modification_ns.max(ns);
         }
     }
-    pub(crate) fn received_next(&mut self, endpoint_index: usize) {
-        if let Some(range) = self.pending.get_mut(endpoint_index) { *range = 0..0; }
+    pub(crate) fn release_replies(&mut self, acknowledged: impl Fn(usize) -> bool) {
+        for (endpoint, range) in self.pending.iter_mut().enumerate() {
+            if range.start < range.end && acknowledged(endpoint) { *range = 0..0; }
+        }
     }
     fn free_run(&self, pages: usize, pinned: impl Fn(usize) -> bool) -> Option<usize> {
         first_free_run(Self::RESERVED, pages, &self.pending, |i| {
@@ -403,9 +404,16 @@ impl TemporaryFile {
     }
 }
 
+// Keep sparse-file fixtures independent of small mapping windows. When
+// the shared prefix fits, provide its storage in addition to the test quota.
+#[cfg(test)]
+const fn fixture_blocks(sparse: usize) -> usize {
+    if BLOCK == 4096 && FILE_PAGES < sparse { FILE_PAGES + sparse } else { sparse }
+}
+
 #[test]
 fn pool_exhaustion_is_atomic_and_reused_blocks_hide_old_contents() {
-    let mut blocks = TmpfsBlocks::<2>::new(Box::new(TmpfsStorage::empty()));
+    let mut blocks = TmpfsBlocks::<{ fixture_blocks(2) }>::new(Box::new(TmpfsStorage::empty()));
     let mut first = TemporaryFile::empty();
     let mut second = TemporaryFile::empty();
     first.write(&mut blocks, 0, &[0xa5; BLOCK]).unwrap();
@@ -424,7 +432,7 @@ fn pool_exhaustion_is_atomic_and_reused_blocks_hide_old_contents() {
 
 #[test]
 fn truncate_releases_blocks_and_regrowth_reads_zeroes() {
-    let mut pool = TmpfsBlocks::<2>::new(Box::new(TmpfsStorage::empty()));
+    let mut pool = TmpfsBlocks::<{ fixture_blocks(2) }>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     file.write(&mut pool, 0, &[7; BLOCK * 2]).unwrap();
     file.resize(&mut pool, 1).unwrap();
@@ -447,7 +455,7 @@ fn truncate_releases_blocks_and_regrowth_reads_zeroes() {
 
 #[test]
 fn sparse_writes_in_reverse_order_preserve_holes() {
-    let mut pool = TmpfsBlocks::<2>::new(Box::new(TmpfsStorage::empty()));
+    let mut pool = TmpfsBlocks::<{ fixture_blocks(2) }>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     let offset = 1500 * 1024 * 1024 - 1;
     file.write(&mut pool, offset, &[9]).unwrap();
@@ -462,7 +470,7 @@ fn sparse_writes_in_reverse_order_preserve_holes() {
 
 #[test]
 fn reservations_charge_only_holes_and_fail_atomically() {
-    let mut pool = TmpfsBlocks::<3>::new(Box::new(TmpfsStorage::empty()));
+    let mut pool = TmpfsBlocks::<{ fixture_blocks(3) }>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     file.write(&mut pool, BLOCK, &[42]).unwrap();
     assert_eq!(file.allocate(&mut pool, 0, 4 * BLOCK), Err(-28));
@@ -495,11 +503,11 @@ fn mapped_file_bytes_are_separate_from_links_and_stay_pinned_after_close() {
     assert_eq!(file.snapshot(&mut pool, 1, len, |_| false), Err(-12));
     file.write(&mut pool, len - 1, b"x").unwrap();
     assert_eq!(pool.data.bytes[FILE_PAGES - 1][BLOCK - 1].load(Relaxed), b'z');
-    pool.received_next(0);
+    pool.release_replies(|i| i == 0);
     assert_eq!(file.snapshot(&mut pool, 1, len, |i| i == 0), Err(-12));
     assert_eq!(file.snapshot(&mut pool, 0, len - 1, |_| false), Ok(0));
     assert_eq!(pool.data.bytes[FILE_PAGES - 1][BLOCK - 1].load(Relaxed), 0);
-    pool.received_next(0);
+    pool.release_replies(|i| i == 0);
     file.write(&mut pool, len - 1, b"z").unwrap();
     file.unlink();
     assert_eq!(file.map(&mut pool, 0, len, |_| false), Ok(0));
@@ -514,7 +522,7 @@ fn mapped_file_bytes_are_separate_from_links_and_stay_pinned_after_close() {
     file.clear_contents(&mut pool);
     file.resize(&mut pool, len).unwrap();
     assert_eq!(file.map(&mut pool, 1, len, |_| false), Err(-12));
-    pool.received_next(0);
+    pool.release_replies(|i| i == 0);
     assert_eq!(file.map(&mut pool, 1, len, |i| i == 0), Err(-12));
     assert_eq!(file.map(&mut pool, 1, len, |_| false), Ok(0));
     assert_eq!(pool.data.bytes[0][0].load(Relaxed), 0);
@@ -522,7 +530,7 @@ fn mapped_file_bytes_are_separate_from_links_and_stay_pinned_after_close() {
 
 #[test]
 fn read_cursor_handles_backward_seeks_and_sparse_insertion() {
-    let mut pool = TmpfsBlocks::<4>::new(Box::new(TmpfsStorage::empty()));
+    let mut pool = TmpfsBlocks::<{ fixture_blocks(4) }>::new(Box::new(TmpfsStorage::empty()));
     let mut file = TemporaryFile::empty();
     for i in [0, 2, 3] {
         file.write(&mut pool, i * BLOCK, &[i as u8 + 1]).unwrap();
@@ -584,7 +592,7 @@ fn named_file_maps_share_bytes_across_open_and_unlink() {
     file.create(&mut pool, b"/tmp/index", 0o600).unwrap();
     file.write(&mut pool, BLOCK - 1, b"x").unwrap();
     assert_eq!(file.map(&mut pool, 0, BLOCK, |_| false), Ok(0));
-    pool.received_next(0);
+    pool.release_replies(|i| i == 0);
     assert_eq!(file.name(), b"/tmp/index");
     assert_eq!(pool.data.bytes[0][BLOCK - 1].load(Relaxed), b'x');
     pool.data.bytes[0][0].store(7, Relaxed);
@@ -661,7 +669,7 @@ fn unmapped_file_can_grow_and_return_to_sparse_storage() {
     file.write(&mut pool, BLOCK - 2, b"x").unwrap();
     assert_eq!(file.map(&mut pool, 0, BLOCK - 1, |_| false), Ok(0));
     assert_eq!(file.resize(&mut pool, BLOCK * 2), Err(-16));
-    pool.received_next(0);
+    pool.release_replies(|i| i == 0);
     assert_eq!(file.prepare_resize(&mut pool, BLOCK * 2, 0, |_| true), Err(-16));
     pool.data.bytes[0][BLOCK - 2].store(7, Relaxed);
     pool.data.bytes[0][BLOCK - 1].store(99, Relaxed);
@@ -683,7 +691,7 @@ fn extending_a_former_mapping_reserves_the_entire_write_before_copying() {
     file.write(&mut pool, 0, b"x").unwrap();
     file.map(&mut pool, 0, 1, |_| false).unwrap();
     assert_eq!(file.write(&mut pool, BLOCK, b"y"), Err(-16));
-    pool.received_next(0);
+    pool.release_replies(|i| i == 0);
     assert_eq!(file.allocate(&mut pool, BLOCK, BLOCK * 2), Err(-28));
     assert_eq!(file.len(), 1);
     assert_eq!(pool.available, 2);

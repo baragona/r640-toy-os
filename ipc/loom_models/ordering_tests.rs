@@ -439,3 +439,27 @@ fn request_only_parking_survives_ticks_but_never_loses_a_send() {
         assert!(state.0.notify());
     });
 }
+
+#[test]
+fn reply_credit_publishes_mapping_pins() {
+    use loom::sync::atomic::Ordering::{Acquire, Relaxed};
+    loom::model(|| {
+        let ring = Arc::new(([AtomicU8::new(7)], AtomicU32::new(0),
+            AtomicU32::new(u32::MAX), AtomicU32::new(1), AtomicU32::new(0)));
+        let consumer = ring.clone();
+        let monitor = thread::spawn(move || {
+            let (bytes, published, acknowledged, length, pins) = &*consumer;
+            let rx = byte_ring::RingReader { bytes, published, acknowledged };
+            let result = rx.consume_frame(&mut [0], length, |_| true, |frame| {
+                assert_eq!(frame, &[7]);
+                assert_eq!(acknowledged.load(Relaxed), u32::MAX);
+                pins.store(1, Relaxed);
+            });
+            assert_eq!(result, Ok(Some(())));
+        });
+        if ring.2.load(Acquire) == 0 {
+            assert_eq!(ring.4.load(Relaxed), 1);
+        }
+        monitor.join().unwrap();
+    });
+}

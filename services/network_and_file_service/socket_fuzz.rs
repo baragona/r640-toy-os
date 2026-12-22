@@ -2037,7 +2037,22 @@ fn shared_file_mappings(service: &mut sockets::SocketService<'_>) {
         assert_eq!(request(service, 0, [service_request_encoding::FTRUNCATE, rw, len, 0], &[]).0, 0);
         let map = |fd| [service_request_encoding::MAP_TMPFS, fd, len, 3];
         assert_eq!(request(service, 0, [service_request_encoding::MAP_TMPFS, rw, len - 1, 3], &[]).0, -22);
-        assert_eq!(request(service, 0, [service_request_encoding::MAP_TMPFS, ro, len, service_request_encoding::PRIVATE_SNAPSHOT], &[]), (0, vec![]));
+        let snapshot = [service_request_encoding::MAP_TMPFS, ro, len, service_request_encoding::PRIVATE_SNAPSHOT];
+        let caller = RpcEndpoint {
+            outbound: RpcDirection::SocketCall,
+            own: &shared_memory_mappings::SOCKET_CALL[0],
+            peer: &shared_memory_mappings::SOCKET_RETURN[0],
+        };
+        assert!(caller.send(&Vec::from_iter(snapshot.into_iter().flat_map(u64::to_le_bytes))));
+        poll_rpc_endpoints(service, &mut [0; shared_memory_mappings::guest_memory_layout::FRAME_CAPACITY]);
+        // Until the first caller acknowledges, its two pages are unavailable.
+        let other = if shared_memory_mappings::guest_memory_layout::FILE_PAGES >= 4 { 2 } else { -12 };
+        assert_eq!(request(service, 1, snapshot, &[]), (other, vec![]));
+        let mut reply = [0; 8];
+        assert_eq!(caller.receive(&mut reply), ReceiveResult::Message(8));
+        assert_eq!(i64::from_le_bytes(reply), 0);
+        // The first caller retained no mapping and sends no further requests.
+        assert_eq!(request(service, 1, snapshot, &[]), (0, vec![]));
         assert_eq!(request(service, 0, map(rw), &[]), (0, vec![]));
         assert_eq!(request(service, 0, [service_request_encoding::MAP_TMPFS, ro, len, 1], &[]), (0, vec![]));
         assert_eq!(request(service, 0, map(ro), &[]).0, -13);

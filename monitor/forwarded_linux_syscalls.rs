@@ -345,30 +345,38 @@ impl SyscallState {
         if !core::ptr::eq(self.rpc_endpoints, ram.rpc_endpoints()) { return; }
         let Some(endpoint) = self.rpc_endpoints.socket_endpoint(self.endpoint_index) else { return };
         let mut reply = [0; 8 + LIMIT];
-        let result = match endpoint.receive(&mut reply) {
-            ReceiveResult::Empty => return,
-            ReceiveResult::Message(n) if n >= 8 => {
-                let ret = word(&reply, 0).unwrap_or_default() as i64;
-                let data = &reply[8..n];
-                let mapped = match (mapping, ret) {
-                    (_, -4095..=-1) if data.is_empty() => Err(-ret as i32),
-                    (FileMapping::Shared(prot), 0..) if data.is_empty() =>
-                        ram.map_tmpfs(ret as usize, len, prot),
-                    (FileMapping::PrivateCopy, 1..) if data.len() == len && ret as usize == len =>
-                        ram.map_anonymous(len, 1).and_then(|addr| {
-                            if ram.write(addr, data) { Ok(addr) } else {
-                                let _ = ram.change_anonymous(addr, len, None);
-                                Err(12)
-                            }
-                        }),
-                    _ => Err(5),
-                };
-                mapped.map_or_else(|e| (-i64::from(e)) as u64, |addr| addr as u64)
-            }
-            ReceiveResult::Invalid | ReceiveResult::Message(_) => (-5i64) as u64,
+        // The service may recycle an unpinned range as soon as it observes
+        // the acknowledgement. Install every pin before returning credit.
+        let result = match endpoint.consume_reply(&mut reply, |frame| {
+            Self::install_mapping(ram, mapping, len, frame)
+        }) {
+            Ok(None) => return,
+            Ok(Some(value)) => value,
+            Err(_) => (-5i64).cast_unsigned(),
         };
         self.pending = Some(PendingReply::Mapped(result));
     }
+
+    fn install_mapping(ram: &GuestRam, mapping: FileMapping, len: usize, reply: &[u8]) -> u64 {
+        if reply.len() < 8 { return (-5i64).cast_unsigned(); }
+        let ret = word(reply, 0).unwrap_or_default() as i64;
+        let data = &reply[8..];
+        let mapped = match (mapping, ret) {
+            (_, -4095..=-1) if data.is_empty() => Err(-ret as i32),
+            (FileMapping::Shared(prot), 0..) if data.is_empty() =>
+                ram.map_tmpfs(ret as usize, len, prot),
+            (FileMapping::PrivateCopy, 1..) if data.len() == len && ret as usize == len =>
+                ram.map_anonymous(len, 1).and_then(|addr| {
+                    if ram.write(addr, data) { Ok(addr) } else {
+                        let _ = ram.change_anonymous(addr, len, None);
+                        Err(12)
+                    }
+                }),
+            _ => Err(5),
+        };
+        mapped.map_or_else(|e| (-i64::from(e)) as u64, |addr| addr as u64)
+    }
+
     pub(crate) fn ready(&mut self, ram: &GuestRam, result: &mut u64) -> bool {
         let Some(expected) = self.pending else {
             return true;

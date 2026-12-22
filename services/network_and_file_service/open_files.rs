@@ -1264,8 +1264,8 @@ impl OpenFiles {
         if self.temporary[i].fifo.is_some() { return -29; }
         self.temporary[i].allocate(&mut self.blocks, offset as usize, length as usize).err().unwrap_or(0)
     }
-    pub(crate) fn next_request(&mut self, endpoint_index: usize, wall_ms: u64) {
-        self.blocks.received_next(endpoint_index);
+    pub(crate) fn next_request(&mut self, wall_ms: u64, acknowledged: impl Fn(usize) -> bool) {
+        self.blocks.release_replies(acknowledged);
         self.blocks.sample_clock(wall_ms);
     }
     pub(crate) fn map_file(&mut self, endpoint_index: usize, fd: u64, len: usize, prot: u64, pinned: impl Fn(usize) -> bool) -> i64 {

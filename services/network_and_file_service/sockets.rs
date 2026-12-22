@@ -1070,7 +1070,13 @@ impl<'a> SocketService<'a> {
                 return self.reject(4);
             }
             let wall_ms = SharedMappings::socket_endpoint(0).socket_control().realtime_ms.load(Relaxed);
-            self.files.next_request(self.endpoint_index, wall_ms);
+            // An unsent reply has no ring position yet. For published replies,
+            // acquiring credit observes the monitor's pins, even on idle peers.
+            let waiting = &self.waiting;
+            self.files.next_request(wall_ms, |i| {
+                !matches!(waiting.get(i), Some(Some(PendingMessage::Reply(..))))
+                    && SharedMappings::socket_endpoint(i).has_send_credit()
+            });
             Some(n)
         }
     }
