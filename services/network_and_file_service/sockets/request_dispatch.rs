@@ -40,12 +40,12 @@ impl SocketService<'_> {
             FLOCK | FSYNC | FDATASYNC | FCHOWN | FCHMOD | FALLOCATE | MAP_TMPFS | FTRUNCATE => {
                 return self.file_control(request)
             }
-            SYMLINK | RENAME | UNLINKAT | UNLINK | SCRIPT_HEADER | FACCESSAT2 | CHDIR | FCHDIR
+            SYMLINK | RENAME | UNLINKAT | UNLINK | SCRIPT_HEADER | CHDIR | FCHDIR
             | MKDIR => return self.path_operation(request, effects),
             PREAD | PWRITE => return self.positioned_io(request, effects),
             READLINK => return self.read_link(request, effects),
             UTIMENSAT | UMASK | LSEEK => return self.file_metadata(request),
-            OPENAT | NEWFSTATAT => return self.lookup_file(request, effects),
+            OPENAT | NEWFSTATAT | FACCESSAT2 => return self.lookup_file(request, effects),
             CLOSE if alias.is_some() => {
                 *self.descriptors[process].alias_entry(fd)? = None;
                 0
@@ -163,20 +163,6 @@ impl SocketService<'_> {
                         .ok()?;
                 }
                 accepted
-            }
-            NEWFSTATAT
-                if fd as i32 == -100
-                    && matches!(c, 0 | 0x100)
-                    && self.events.unix_mode(body).is_some() =>
-            {
-                let (index, mode) = self.events.unix_mode(body)?;
-                effects.copied = STAT_BYTES;
-                crate::open_files::OpenFiles::owned_stat(
-                    &mut self.reply[8..8 + effects.copied],
-                    crate::open_files::socket_inode(index),
-                    0o140000 | mode,
-                    0,
-                )
             }
             CHOWN => self.files.chown_path(body, b as u32, c as u32),
             CHMOD => self

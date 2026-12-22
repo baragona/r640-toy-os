@@ -48,8 +48,9 @@ impl PathScratch {
         let at_path = (timed_path
             || matches!(nr, OPENAT | MKDIR | MKNODAT | UNLINKAT | NEWFSTATAT | FACCESSAT2 | CHMOD | CHOWN))
             && !body.is_empty();
+        let mut proc_path = [0; 26];
         let open_dir =
-            (at_path && !body.starts_with(b"/")).then(|| files.directory_name(fd)).flatten();
+            (at_path && !body.starts_with(b"/")).then(|| files.relative_directory(fd, &mut proc_path)).flatten();
         let fd = if at_path && (body.starts_with(b"/") || open_dir.is_some()) {
             (-100i64) as u64
         } else {

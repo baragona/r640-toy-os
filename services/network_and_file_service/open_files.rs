@@ -40,6 +40,7 @@ pub(crate) trait SocketPaths {
     fn named_paths(&self) -> impl Iterator<Item = (usize, &[u8])>;
 }
 const AT_FDCWD: u32 = (-100i32) as u32;
+const O_PATH: u32 = 0x200000;
 const AT_EMPTY_PATH: u64 = 0x1000;
 // The Linux guest kernel reports this identity for both effective user and group.
 const TEMP_OWNER: u32 = 65534;
@@ -52,6 +53,7 @@ enum FileNode {
     Root,
     Proc,
     ProcFds,
+    ProcessDirectory(u32),
     ProcessStat(u32, u32),
     Null,
     Urandom,
@@ -124,6 +126,7 @@ impl FileNode {
             Self::Root => 1,
             Self::Proc => 28,
             Self::ProcFds => 29,
+            Self::ProcessDirectory(pid) => process_directory_inode(u64::from(pid)),
             Self::ProcessStat(pid, _) => (1 << 32) + u64::from(pid),
             Self::Null => 19,
             Self::Urandom => 27,
@@ -135,7 +138,7 @@ impl FileNode {
             Self::Null => Some(b""),
             Self::PackageDirectory(..) | Self::RuntimeDirectory(_)
                 | Self::Temporary(_) | Self::Tmpfs(_) | Self::Root | Self::Proc
-                | Self::ProcFds | Self::ProcessStat(..)
+                | Self::ProcFds | Self::ProcessDirectory(_) | Self::ProcessStat(..)
                 | Self::Urandom => None,
         }
     }
@@ -165,9 +168,11 @@ struct OpenDescription {
 
 impl OpenDescription {
     fn status_flags(flags: u64) -> u32 {
+        let flags = flags as u32;
+        if flags & O_PATH != 0 { return flags & (O_PATH | 0x30000); }
         // x86-64 open adds O_LARGEFILE. Creation and descriptor flags are separate.
         const RETAINED: u32 = 3 | 0x400 | 0x800 | 0x10000 | 0x20000; // access, NONBLOCK, DIRECTORY, NOFOLLOW
-        (flags as u32 & RETAINED) | 0x8000
+        (flags & RETAINED) | 0x8000
     }
     fn writable(self) -> bool { matches!(self.status_flags & 3, 1 | 2) }
 }
@@ -469,7 +474,7 @@ impl OpenFiles {
             }
             FileNode::Root => WorkingDirectory::Image(b"/"),
             FileNode::Tmpfs(root) => WorkingDirectory::Image(root.path()),
-            FileNode::Temporary(_) | FileNode::Proc | FileNode::ProcFds
+            FileNode::Temporary(_) | FileNode::Proc | FileNode::ProcessDirectory(_) | FileNode::ProcFds
                 | FileNode::ProcessStat(..)
                 | FileNode::Null | FileNode::Urandom | FileNode::Passwd => return Err(-20),
         })
@@ -883,7 +888,7 @@ impl OpenFiles {
             FileNode::Temporary(i) => self.temporary.get(i)?.proc_link(),
             FileNode::Null => Some((b"/dev/null", false)),
             FileNode::PackageDirectory(..) | FileNode::RuntimeDirectory(_)
-                | FileNode::Tmpfs(_) | FileNode::Root | FileNode::Proc | FileNode::ProcFds
+                | FileNode::Tmpfs(_) | FileNode::Root | FileNode::Proc | FileNode::ProcessDirectory(_) | FileNode::ProcFds
                 | FileNode::ProcessStat(..)
                 | FileNode::Urandom | FileNode::Passwd => None,
         }
@@ -891,6 +896,20 @@ impl OpenFiles {
 
     pub(crate) fn program_path(&self, program: u32) -> Option<&'static [u8]> {
         Some(self.image.executables.get(program.checked_sub(1)? as usize)?.as_bytes())
+    }
+
+    // Store the resolved pid in the open description. A fork inheriting
+    // /proc/self must still address the original process, not the caller.
+    pub(crate) fn relative_directory<'a>(&'a self, fd: u64, scratch: &'a mut [u8; 26]) -> Option<&'a [u8]> {
+        if let FileNode::ProcessDirectory(pid) = self.handle(fd).ok()?.node {
+            let (prefix, rest) = scratch.split_at_mut(b"/proc/".len());
+            prefix.copy_from_slice(b"/proc/");
+            let mut digits = [0; 20];
+            let name = decimal(usize::try_from(pid).ok()?, &mut digits);
+            rest.get_mut(..name.len())?.copy_from_slice(name);
+            return scratch.get(..b"/proc/".len().checked_add(name.len())?);
+        }
+        self.directory_name(fd)
     }
 
     pub(crate) fn directory_name(&self, fd: u64) -> Option<&[u8]> {
@@ -919,6 +938,10 @@ impl OpenFiles {
         };
         self.open_node(node, flags)
     }
+    pub(crate) fn open_process_directory(&mut self, pid: u32, flags: u64) -> i64 {
+        self.open_node(FileNode::ProcessDirectory(pid), flags)
+    }
+
     pub(crate) fn open_process_stat(&mut self, pid: u32, parent: u32, flags: u64) -> i64 {
         self.open_node(FileNode::ProcessStat(pid, parent), flags)
     }
@@ -927,6 +950,8 @@ impl OpenFiles {
         const O_NOCTTY: u64 = 0x100;
         let writable = if node == FileNode::Null {
             3 | 0x40 | 0x200 | 0x400 // O_APPEND has no offset effect on /dev/null.
+        } else if matches!(node, FileNode::ProcessDirectory(_)) {
+            u64::from(O_PATH) | 0x20000
         } else if matches!(node, FileNode::RuntimeDirectory(_)) {
             0x20000 // O_NOFOLLOW on a directory we created.
         } else {
@@ -1063,7 +1088,7 @@ impl OpenFiles {
     pub(crate) fn pread(&mut self, fd: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
         if self.fifo_handle(fd).is_some() { return Err(-29); }
         let handle = self.handle(fd)?;
-        if handle.status_flags & 3 == 1 { return Err(-9); }
+        if handle.status_flags & 3 == 1 || handle.status_flags & O_PATH != 0 { return Err(-9); }
         let node = handle.node;
         if offset > i64::MAX as u64 {
             return Err(-22);
@@ -1561,7 +1586,7 @@ impl OpenFiles {
             FileNode::Temporary(i) => self.temporary[i].modified = [seconds, nanos],
             FileNode::RuntimeDirectory(i) => self.temporary_directories[i].modified = [seconds, nanos],
             FileNode::PackageDirectory(..) | FileNode::Tmpfs(_) | FileNode::Root
-                | FileNode::Proc | FileNode::ProcFds | FileNode::ProcessStat(..)
+                | FileNode::Proc | FileNode::ProcessDirectory(_) | FileNode::ProcFds | FileNode::ProcessStat(..)
                 | FileNode::Null
                 | FileNode::Urandom | FileNode::Passwd => return -95,
         }
@@ -1580,7 +1605,7 @@ impl OpenFiles {
             FileNode::Temporary(i) => self.temporary[i].len(),
             FileNode::ProcessStat(pid, parent) => process_stat(pid, parent, &mut [0; PROCESS_STAT_BYTES]).len(),
             other @ (FileNode::PackageDirectory(..) | FileNode::RuntimeDirectory(_)
-                | FileNode::Tmpfs(_) | FileNode::Root | FileNode::Proc | FileNode::ProcFds
+                | FileNode::Tmpfs(_) | FileNode::Root | FileNode::Proc | FileNode::ProcessDirectory(_) | FileNode::ProcFds
                 | FileNode::Null
                 | FileNode::Urandom | FileNode::Passwd) => match other.contents() { Some(bytes) => bytes.len(), None => return -22 },
         };
@@ -1602,9 +1627,18 @@ impl OpenFiles {
     pub(crate) fn directory_entries<'a>(&mut self, fd: u64, out: &mut [u8], sockets: impl Iterator<Item=(usize, &'a [u8])>,
         descriptors: impl Iterator<Item=(u64, bool)>, pids: &[u32]) -> Result<usize, i64> {
         let h = *self.handle(fd)?;
+        if h.status_flags & O_PATH != 0 { return Err(-9); }
         let mut output = DirectoryOutput { bytes: out, used: 0, pos: h.pos };
         let node = h.node;
         match node {
+            FileNode::ProcessDirectory(pid) => {
+                let entries = [(b".".as_slice(), node), (b"..", FileNode::Proc),
+                    (b"stat", FileNode::ProcessStat(pid, 0))];
+                for (i, (name, entry)) in entries.into_iter().enumerate().skip(output.pos) {
+                    let kind = if entry.mode() & 0o040000 != 0 { 4 } else { 8 };
+                    if !output.push(i.saturating_add(1), name, entry.inode(), kind)? { break; }
+                }
+            }
             FileNode::Proc | FileNode::ProcFds => {
                 if self.list_process_entries(node, descriptors, pids, &mut output)? && node == FileNode::Proc {
                     self.list_image_entries(node, 2 + pids.len(), &mut output)?;
@@ -1673,7 +1707,7 @@ impl OpenFiles {
                 (parent, parent_node)
             }
             FileNode::PackageDirectory(..) | FileNode::Temporary(_) | FileNode::Root
-                | FileNode::Proc | FileNode::ProcFds | FileNode::ProcessStat(..)
+                | FileNode::Proc | FileNode::ProcessDirectory(_) | FileNode::ProcFds | FileNode::ProcessStat(..)
                 | FileNode::Null
                 | FileNode::Urandom | FileNode::Passwd => return Err(-95),
         };
@@ -1699,7 +1733,7 @@ impl OpenFiles {
             FileNode::Root => &[(FileNode::Root, b"."), (FileNode::Root, b"..")],
             FileNode::PackageDirectory(..) if TEMP_FILES != 0 && directory == Some(b"/dev") =>
                 &[(FileNode::Tmpfs(TmpfsRoot::SharedMemory), b"shm")],
-            FileNode::PackageDirectory(..) | FileNode::Proc | FileNode::ProcFds => &[],
+            FileNode::PackageDirectory(..) | FileNode::Proc | FileNode::ProcessDirectory(_) | FileNode::ProcFds => &[],
             FileNode::Tmpfs(_) | FileNode::RuntimeDirectory(_) => return Err(-95),
             FileNode::Temporary(_) | FileNode::Null | FileNode::Urandom
             | FileNode::Passwd
@@ -1725,7 +1759,7 @@ impl OpenFiles {
             FileNode::PackageDirectory(i, len) => Some(&self.image.entry(i).ok_or(-2)?.0.as_bytes()[..len]),
             FileNode::Proc => Some(b"/proc"), FileNode::Root => Some(b""),
             FileNode::RuntimeDirectory(_) | FileNode::Temporary(_) | FileNode::Tmpfs(_)
-                | FileNode::ProcFds | FileNode::ProcessStat(..)
+                | FileNode::ProcessDirectory(_) | FileNode::ProcFds | FileNode::ProcessStat(..)
                 | FileNode::Null | FileNode::Urandom
                 | FileNode::Passwd => None,
         };
@@ -1736,7 +1770,7 @@ impl OpenFiles {
         let first = match node {
             FileNode::PackageDirectory(i, _) => i,
             FileNode::RuntimeDirectory(_) | FileNode::Temporary(_) | FileNode::Tmpfs(_)
-                | FileNode::Root | FileNode::Proc | FileNode::ProcFds
+                | FileNode::Root | FileNode::Proc | FileNode::ProcessDirectory(_) | FileNode::ProcFds
                 | FileNode::ProcessStat(..)
                 | FileNode::Null | FileNode::Urandom | FileNode::Passwd => directory.and_then(|path| self.visible_child(path)).unwrap_or(self.image.file_count() + self.image.empty_dirs.len()),
         };
@@ -1877,10 +1911,15 @@ impl OpenFiles {
         Ok(file.read(&self.blocks, 0, out))
     }
 
+    #[cfg(test)]
     pub(crate) fn access(&self, dir: u64, path: &[u8], mode: u64) -> i64 {
         if mode & !7 != 0 { return -22; }
         let mut record = [0; 144];
         let result = self.stat(dir, path, 0, &mut record);
+        Self::access_result(mode, result, &record)
+    }
+
+    pub(crate) fn access_result(mode: u64, result: i64, record: &[u8]) -> i64 {
         // Single identity. Only executable discovery needs mode bits.
         // Actual opens still enforce read-only images and mount boundaries.
         const X_OK: u64 = 1;
@@ -1945,6 +1984,9 @@ impl OpenFiles {
             };
             if let FileNode::RuntimeDirectory(i) = node {
                 return self.directory_stat(i, out);
+            }
+            if let FileNode::ProcessDirectory(_) = node {
+                return Self::write_stat(out, 5, node.inode(), node.mode(), 0);
             }
             if let FileNode::PackageDirectory(..) = node {
                 return Self::write_stat(out, 4, node.inode(), node.mode(), 0);

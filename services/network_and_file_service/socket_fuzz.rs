@@ -200,6 +200,10 @@ fn local_listener_round_trip(service: &mut sockets::SocketService) {
 
 fn check_process_stat(service: &mut sockets::SocketService, path: &[u8], prefix: &str) {
     use service_request_encoding::*;
+    let cwd = (-100i64) as u64;
+    for (mode, result) in [(0, 0), (4, 0), (1, -13)] {
+        assert_eq!(request(service, 0, [FACCESSAT2, cwd, 0, mode], path), (result, vec![]));
+    }
     let expected = format!("{prefix}{}\n", " 0".repeat(52 - 4));
     let expected = expected.as_bytes();
     let open = [OPENAT, (-100i64) as u64, 0, 0x80000];
@@ -209,6 +213,27 @@ fn check_process_stat(service: &mut sockets::SocketService, path: &[u8], prefix:
     for flags in [0, 0x100] {
         let stat = [NEWFSTATAT, open[1], 0, flags];
         assert_eq!(request(service, 0, stat, path), metadata);
+    }
+    let directory = path.strip_suffix(b"/stat").unwrap();
+    for flags in [0x10000, 0x210000] {
+        let dir = request(service, 0, [OPENAT, cwd, 0, flags], directory).0;
+        assert!(dir >= 0, "opening process directory returned {dir}");
+        let dir = u64::try_from(dir).unwrap();
+        let stat = request(service, 0, [NEWFSTATAT, cwd, 0, 0], directory);
+        assert_eq!(stat.0, 0);
+        assert_eq!(request(service, 0, [NEWFSTATAT, dir, 0, 0x1000], b""), stat);
+        assert_eq!(request(service, 0, [NEWFSTATAT, dir, 0, 0], b"stat"), metadata);
+        let stat_fd = request(service, 0, [OPENAT, dir, 0, 0], b"stat").0;
+        let stat_fd = u64::try_from(stat_fd).unwrap();
+        assert_eq!(request(service, 0, [READ, stat_fd, 0, 256], b"").1, expected);
+        assert_eq!(request(service, 0, [CLOSE, stat_fd, 0, 0], b"").0, 0);
+        let entries = request(service, 0, [GETDENTS64, dir, 0, 256], b"");
+        if flags == 0x10000 {
+            assert!(entries.1.windows(5).any(|name| name == b"stat\0"));
+        } else {
+            assert_eq!(entries.0, -9);
+        }
+        assert_eq!(request(service, 0, [CLOSE, dir, 0, 0], b"").0, 0);
     }
     let mut data = Vec::new();
     loop {
@@ -2685,6 +2710,8 @@ fn runtime_socket_paths(service: &mut sockets::SocketService<'_>) {
         let server = server as u64;
         assert_eq!(request(service, 0, [service_request_encoding::BIND, server, 0, address.len() as u64], &address).0, 0);
         assert_eq!(request(service, 0, [service_request_encoding::LISTEN, server, 1, 0], &[]).0, 0);
+        let access = [service_request_encoding::FACCESSAT2, (-100i64) as u64, 0, 0];
+        assert_eq!(request(service, 0, access, path.as_bytes()), (0, vec![]));
         let client = request(service, 2, [service_request_encoding::SOCKET, 1, 1, 0], &[]).0 as u64;
         assert_eq!(request(service, 2, [service_request_encoding::CONNECT, client, 0, address.len() as u64], &address).0, 0);
         let accepted = request(service, 0, [service_request_encoding::ACCEPT, server, 0, 0], &[]).0 as u64;
@@ -2694,6 +2721,7 @@ fn runtime_socket_paths(service: &mut sockets::SocketService<'_>) {
             assert_eq!(request(service, endpoint_index, [service_request_encoding::CLOSE, fd, 0, 0], &[]).0, 0);
         }
         assert_eq!(request(service, 0, [service_request_encoding::UNLINK, 0, 0, 0], path.as_bytes()).0, 0);
+        assert_eq!(request(service, 0, access, path.as_bytes()), (-2, vec![]));
     }
 }
 

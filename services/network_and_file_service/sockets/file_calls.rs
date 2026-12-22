@@ -148,7 +148,6 @@ impl SocketService<'_> {
                 }
                 Err(errno) => errno,
             },
-            FACCESSAT2 => self.files.access(fd, body, c),
             CHDIR | FCHDIR => {
                 let result = if nr == CHDIR {
                     self.files.change_directory(body)
@@ -326,6 +325,9 @@ impl SocketService<'_> {
                 );
                 return None;
             }
+            OPENAT if let Some(pid) = self.process_directory_id(process, body) => {
+                self.files.open_process_directory(pid, c)
+            }
             OPENAT if body.starts_with(b"/proc/") && body.ends_with(b"/stat") => {
                 match self.process_stat_ids(process, body) {
                     Some((pid, parent)) => self.files.open_process_stat(pid, parent, c),
@@ -366,10 +368,16 @@ impl SocketService<'_> {
                     .create_temp(fd, body, c, b as u32)
                     .unwrap_or_else(|| self.files.open(fd, body, c)),
             },
-            NEWFSTATAT => return self.stat_file(request, effects),
+            NEWFSTATAT | FACCESSAT2 => return self.stat_file(request, effects),
             _ => -38,
         };
         Some(CallOutcome::Complete(result))
+    }
+
+    fn process_directory_id(&self, caller: usize, path: &[u8]) -> Option<u32> {
+        let name = path.strip_prefix(b"/proc/")?;
+        let table = self.proc_table(caller, name.strip_suffix(b"/").unwrap_or(name))?;
+        Some(self.process_id(table))
     }
 
     fn process_stat_ids(&self, caller: usize, path: &[u8]) -> Option<(u32, u32)> {
@@ -384,14 +392,14 @@ impl SocketService<'_> {
         effects: &mut ReplyEffects,
     ) -> Option<CallOutcome> {
         let DescriptorRequest { fd, b, c, process, body, packages, .. } = *request;
+        // access uses the same lookup as stat, but its mode is not a stat flag
+        // and the caller must receive only a status code.
+        let access = (request.nr == FACCESSAT2).then_some(c);
+        let c = if access.is_some() { 0 } else { c };
         let StreamTarget { listener_fd, .. } = request.stream;
         let DescriptorTarget { pipe, pipe_inode, .. } = request.descriptor;
         let pid = self.process_id(process);
-        let directory_pid = body.strip_prefix(b"/proc/")
-            .map(|name| name.strip_suffix(b"/").unwrap_or(name))
-            .filter(|name| matches!(c, 0 | 0x100) && name.first().is_some_and(u8::is_ascii_digit))
-            .and_then(|name| self.proc_table(process, name))
-            .map(|table| self.process_id(table));
+        let directory_pid = self.process_directory_id(process, body).filter(|_| matches!(c, 0 | 0x100));
         let stat_ids = self.process_stat_ids(process, body);
         let out = &mut self.reply[8..8 + STAT_BYTES];
         use crate::open_descriptions::DescriptorPool;
@@ -407,6 +415,13 @@ impl SocketService<'_> {
         let native = table.contains(fd, listener_fd, &self.streams);
         let event = self.events.descriptor_flag(fd).is_some();
         let ret = match packages.lookup(fd) {
+            _ if fd as i32 == -100 && matches!(c, 0 | 0x100)
+                && let Some((index, mode)) = self.events.unix_mode(body) =>
+            {
+                crate::open_files::OpenFiles::owned_stat(
+                    out, crate::open_files::socket_inode(index), 0o140000 | mode, 0,
+                )
+            }
             None if target.is_some()
                 && !native
                 && !event
@@ -471,6 +486,9 @@ impl SocketService<'_> {
             }
             None => self.files.stat(fd, body, c, out),
         };
+        if let Some(mode) = access {
+            return Some(CallOutcome::Complete(crate::open_files::OpenFiles::access_result(mode, ret, out)));
+        }
         if ret == 0 && b & STAT_FILESYSTEM != 0 {
             if let Err(errno) = self.files.statfs(fd, body, out) {
                 return Some(CallOutcome::Complete(errno));
